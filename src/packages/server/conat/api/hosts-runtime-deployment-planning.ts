@@ -292,6 +292,18 @@ export function computeHostRuntimeDeploymentReconcilePlan({
     ? normalizeManagedComponentKindsForDedupe(components ?? [])
     : [...effectiveComponentTargets.keys()].sort();
   const currentArtifactVersion = installedProjectHostArtifactVersion(row);
+  // The build id of the installed project-host bundle, when the host reports
+  // the same current version as the hub row. It identifies which ACP worker
+  // the desired artifact version should run.
+  const observedProjectHost = (status.observed_artifacts ?? []).find(
+    (artifact) => artifact.artifact === "project-host",
+  );
+  const currentArtifactBuildId =
+    currentArtifactVersion &&
+    `${observedProjectHost?.current_version ?? ""}`.trim() ===
+      currentArtifactVersion
+      ? `${observedProjectHost?.current_build_id ?? ""}`.trim() || undefined
+      : undefined;
   const decisions: HostRuntimeDeploymentReconcileResult["decisions"] = [];
   const reconciled_components: ManagedComponentKind[] = [];
 
@@ -371,10 +383,19 @@ export function computeHostRuntimeDeploymentReconcilePlan({
       });
       continue;
     }
+    // The host's own ACP worker target can still name the previous bundle
+    // (it moves only when a rollout rewrites it). Then its "desired" worker is
+    // the old one, so it being running says nothing about the replacement.
+    const hostAcpTargetIsStale =
+      !!currentArtifactBuildId &&
+      !!observed.desired_version &&
+      observed.desired_version !== currentArtifactBuildId &&
+      observed.desired_version !== deployment.desired_version;
     const drainingAcpReplacementIsReady =
       component === "acp-worker" &&
       observed.upgrade_policy === "drain_then_replace" &&
       !!observed.desired_version &&
+      !hostAcpTargetIsStale &&
       observed.running_versions.includes(observed.desired_version);
     if (drainingAcpReplacementIsReady) {
       decisions.push({

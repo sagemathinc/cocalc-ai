@@ -142,4 +142,100 @@ describe("computeHostRuntimeDeploymentReconcilePlan", () => {
 
     expect(result.reconciled_components).toEqual(["acp-worker"]);
   });
+
+  function acpWorkerStatus({
+    desiredBuild,
+    runningBuilds,
+    currentBuild,
+  }: {
+    desiredBuild: string;
+    runningBuilds: string[];
+    currentBuild: string;
+  }) {
+    return {
+      host_id: "host-1",
+      configured: [],
+      effective: [deployment],
+      observed_components: [
+        {
+          component: "acp-worker" as const,
+          artifact: "project-host" as const,
+          upgrade_policy: "drain_then_replace" as const,
+          enabled: true,
+          managed: true,
+          desired_version: desiredBuild,
+          runtime_state: "running" as const,
+          version_state:
+            runningBuilds.length > 1
+              ? ("mixed" as const)
+              : runningBuilds[0] === desiredBuild
+                ? ("aligned" as const)
+                : ("drifted" as const),
+          running_versions: runningBuilds,
+          running_pids: runningBuilds.map((_, i) => 100 + i),
+        },
+      ],
+      observed_targets: [
+        {
+          target_type: "component" as const,
+          target: "acp-worker" as const,
+          desired_version: "project-host-v2",
+          observed_version_state: "drifted" as const,
+          running_versions: runningBuilds,
+        },
+      ],
+      observed_artifacts: [
+        {
+          artifact: "project-host" as const,
+          current_version: "project-host-v2",
+          current_build_id: currentBuild,
+          installed_versions: ["project-host-v1", "project-host-v2"],
+        },
+      ],
+      rollback_targets: [],
+    };
+  }
+
+  it("replaces an ACP worker whose host target still names the previous bundle", () => {
+    // After an artifact upgrade the host's worker target still points at the
+    // old build, which is the one running: that is not a draining replacement.
+    const result = computeHostRuntimeDeploymentReconcilePlan({
+      row: {
+        metadata: { software: { project_host: "project-host-v2" } },
+      },
+      status: acpWorkerStatus({
+        desiredBuild: "build-v1",
+        runningBuilds: ["build-v1"],
+        currentBuild: "build-v2",
+      }),
+    });
+
+    expect(result.reconciled_components).toEqual(["acp-worker"]);
+    expect(result.decisions).toEqual([
+      expect.objectContaining({
+        component: "acp-worker",
+        decision: "rollout",
+      }),
+    ]);
+  });
+
+  it("still waits while the current bundle's worker runs and its predecessor drains", () => {
+    const result = computeHostRuntimeDeploymentReconcilePlan({
+      row: {
+        metadata: { software: { project_host: "project-host-v2" } },
+      },
+      status: acpWorkerStatus({
+        desiredBuild: "build-v2",
+        runningBuilds: ["build-v1", "build-v2"],
+        currentBuild: "build-v2",
+      }),
+    });
+
+    expect(result.reconciled_components).toEqual([]);
+    expect(result.decisions).toEqual([
+      expect.objectContaining({
+        reason: "desired_worker_running_while_previous_worker_drains",
+      }),
+    ]);
+  });
 });
