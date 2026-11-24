@@ -1850,8 +1850,10 @@ describe("host report sanitizer (054 C containment)", () => {
       expect(written).not.toHaveProperty("tier");
       expect(written).not.toHaveProperty("deleted");
       expect(written).not.toHaveProperty("starred_by");
-      // the registry's own values, never the reported ones
-      expect(written.bay_id).toBe("bay-1");
+      // the registry's own values, never the reported ones: this suite's
+      // stored row and configured bay are both "bay-0"
+      expect(written.bay_id).not.toBe("bay-other");
+      expect(written.bay_id).toBe("bay-0");
       expect(written.status).toBe("running");
       expect(written.last_seen).not.toEqual(new Date(0));
       expect(written.name).toBe("host one");
