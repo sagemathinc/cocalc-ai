@@ -152,6 +152,27 @@ describe("upsertProjectHost", () => {
     });
   });
 
+  it("an observation without tier keeps the stored tier, set or NULL", async () => {
+    const readTier = async () =>
+      (
+        await getPool().query("SELECT tier FROM project_hosts WHERE id=$1", [
+          HOST_ID,
+        ])
+      ).rows[0]?.tier;
+    // a new row from an observation has no tier
+    await upsertProjectHost({ id: HOST_ID, status: "running", metadata: {} });
+    expect(await readTier()).toBeNull();
+    // a later observation leaves it NULL
+    await upsertProjectHost({ id: HOST_ID, status: "running", metadata: {} });
+    expect(await readTier()).toBeNull();
+    // a tier set bay-side survives a later observation
+    await getPool().query("UPDATE project_hosts SET tier=2 WHERE id=$1", [
+      HOST_ID,
+    ]);
+    await upsertProjectHost({ id: HOST_ID, status: "running", metadata: {} });
+    expect(await readTier()).toBe(2);
+  });
+
   it("atomically merges one metadata object without replacing siblings", async () => {
     await upsertProjectHost({
       id: HOST_ID,
