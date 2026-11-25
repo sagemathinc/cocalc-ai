@@ -858,6 +858,341 @@ test("a Claude subscription run in the project is a normal session whose billing
   }
 });
 
+// The host's proof for one turn, as the in-project launcher answers it.
+function hostProof(overrides = {}) {
+  return async ({ nonce }) => ({
+    kind: "in-project-relay",
+    projectId: "project-a",
+    accountId: "account-a",
+    credentialId: "11111111-1111-4111-8111-111111111111",
+    nonce,
+    ...overrides,
+  });
+}
+
+async function inProjectProofClient(t, flags, extra, sessionId) {
+  const child = spawn(
+    process.execPath,
+    [...profile.args, "--claude-adapter", "--in-project", ...flags],
+    { env: {}, stdio: "pipe" },
+  );
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  const client = await AcpHarnessClient.start(
+    {
+      projectId: "project-a",
+      accountId: "account-a",
+      profile: {
+        version: 2,
+        kind: "acp",
+        id: "claude-code",
+        revision: "0.93.0",
+        cwd: "/home/user/work",
+        credentialMode: "project-managed",
+        executionPolicy: "full-access",
+      },
+      credential: {
+        version: 1,
+        provider: "anthropic",
+        mode: "account-subscription",
+        credentialId: "11111111-1111-4111-8111-111111111111",
+      },
+    },
+    async () => ({
+      sessionPolicy: "default",
+      subscriptionAuth: "oauth-token",
+      pinnedSettingsEnv: pinnedRelayEnv,
+      stdin: child.stdin,
+      stdout: child.stdout,
+      stderr: child.stderr,
+      closed,
+      stop: async () => {
+        child.kill("SIGKILL");
+        await closed;
+      },
+      ...extra,
+    }),
+    // like the other identity tests: the identity wait is min(timeout, 6 s),
+    // and the whole file must finish within harness-integration's 90 s
+    1500,
+    undefined,
+    "claude-subscription-controller",
+  );
+  t.after(() => client.dispose());
+  await client.open(sessionId);
+  return client;
+}
+
+test("in the project, a silent agent's turn runs on the host's proof for this turn, asked again each turn", async (t) => {
+  const nonces = [];
+  const client = await inProjectProofClient(t, [], {
+    hostSubscriptionIdentity: async ({ nonce }) => {
+      nonces.push(nonce);
+      return hostProof()({ nonce });
+    },
+  });
+  for (let turn = 0; turn < 2; turn++) {
+    const events = [];
+    await client.prompt("hello", async (event) => events.push(event));
+    assert.ok(events.some((event) => event.type === "message"));
+  }
+  // asked once per turn, with a fresh nonce each time: never cached
+  assert.equal(nonces.length, 2);
+  assert.notEqual(nonces[0], nonces[1]);
+});
+
+for (const [label, flags] of [
+  ["a silent agent", []],
+  // the relay token's normal report
+  ['an agent reporting "none"', ["--none-status"]],
+]) {
+  test(`in the project, ${label}: a turn after the host's credential is revoked fails, though the turn before ran`, async (t) => {
+    let revoked = false;
+    const client = await inProjectProofClient(t, flags, {
+      hostSubscriptionIdentity: async ({ nonce }) => {
+        if (revoked)
+          throw Error("Claude subscription credential is unavailable or revoked");
+        return hostProof()({ nonce });
+      },
+    });
+    const events = [];
+    await client.prompt("hello", async (event) => events.push(event));
+    assert.ok(events.some((event) => event.type === "message"));
+    revoked = true;
+    const after = [];
+    await assert.rejects(
+      () => client.prompt("hello again", async (event) => after.push(event)),
+      /could not be verified for this turn/,
+    );
+    assert.ok(!after.some((event) => event.type === "message"));
+  });
+}
+
+// An "account" the agent reports in the project is a reporting artefact (it
+// can come from config in the project): billing goes through the relay with
+// the host's credential, so with the host's proof the turn runs.
+test("in the project, an agent reporting an account runs on the host's proof", async (t) => {
+  const client = await inProjectProofClient(t, ["--subscription-status"], {
+    hostSubscriptionIdentity: hostProof(),
+  });
+  const events = [];
+  await client.prompt("hello", async (event) => events.push(event));
+  assert.ok(events.some((event) => event.type === "message"));
+});
+
+test('in the project, an agent reporting "none" runs on the host\'s proof', async (t) => {
+  const client = await inProjectProofClient(t, ["--none-status"], {
+    hostSubscriptionIdentity: hostProof(),
+  });
+  const events = [];
+  await client.prompt("hello", async (event) => events.push(event));
+  assert.ok(events.some((event) => event.type === "message"));
+});
+
+for (const [name, extra, flags, rejected] of [
+  // no host proof at all: silence still fails closed
+  ["no host proof", {}, [], /not reported a verifiable subscription identity/],
+  [
+    "a proof for another project",
+    { hostSubscriptionIdentity: hostProof({ projectId: "project-b" }) },
+    [],
+    /could not be verified for this turn/,
+  ],
+  [
+    "a proof for another account",
+    { hostSubscriptionIdentity: hostProof({ accountId: "account-b" }) },
+    [],
+    /could not be verified for this turn/,
+  ],
+  [
+    "a proof for another credential",
+    {
+      hostSubscriptionIdentity: hostProof({
+        credentialId: "22222222-2222-4222-8222-222222222222",
+      }),
+    },
+    [],
+    /could not be verified for this turn/,
+  ],
+  [
+    "a proof for another turn (stale nonce)",
+    { hostSubscriptionIdentity: hostProof({ nonce: "an-earlier-turn" }) },
+    [],
+    /could not be verified for this turn/,
+  ],
+  [
+    "a proof of another kind",
+    { hostSubscriptionIdentity: hostProof({ kind: "controller" }) },
+    [],
+    /could not be verified for this turn/,
+  ],
+  [
+    "a host that cannot resolve the credential now",
+    {
+      hostSubscriptionIdentity: async () => {
+        throw Error("Claude subscription credential is unavailable or revoked");
+      },
+    },
+    [],
+    /could not be verified for this turn/,
+  ],
+  [
+    "a valid proof with a different billing method reported by the agent",
+    { hostSubscriptionIdentity: hostProof() },
+    ["--api-key-status"],
+    /different billing method/,
+  ],
+]) {
+  test(`in the project, ${name} does not pass a turn`, async (t) => {
+    const client = await inProjectProofClient(t, flags, extra);
+    const events = [];
+    await assert.rejects(
+      () => client.prompt("hello", async (event) => events.push(event)),
+      rejected,
+    );
+    assert.ok(!events.some((event) => event.type === "message"));
+  });
+}
+
+test("the controller path ignores a host proof: a silent controller agent still fails", async (t) => {
+  let asked = 0;
+  const client = await start(
+    t,
+    ["--claude-adapter"],
+    undefined,
+    [],
+    undefined,
+    undefined,
+    {
+      hostSubscriptionIdentity: async ({ nonce }) => {
+        asked++;
+        return hostProof()({ nonce });
+      },
+    },
+    "claude-subscription-controller",
+  );
+  await client.open();
+  await assert.rejects(
+    client.prompt("hello", async () => {}),
+    /not reported a verifiable subscription identity/,
+  );
+  assert.equal(asked, 0);
+});
+
+test("the project's instructions cancel the controller's and name the built-in tools", () => {
+  const {
+    harnessSessionGuidance,
+    harnessProjectSessionInstructions,
+    PROJECT_MODE_SESSION_NOTE,
+  } = require("../../dist/acp/harness-context");
+  // what a new session in the project starts with: no controller tools
+  const guidance = harnessSessionGuidance(false);
+  assert.doesNotMatch(
+    guidance,
+    /mcp__|cocalc_project_|project_exec|\/workspace/,
+  );
+  const instructions = harnessProjectSessionInstructions();
+  assert.ok(instructions.startsWith(`${guidance}\n\n`));
+  assert.ok(instructions.endsWith(PROJECT_MODE_SESSION_NOTE));
+  // the controller's rule, named as no longer valid
+  const rule =
+    "Project files and CLI commands are accessible only through the project tools described in these instructions.";
+  assert.ok(harnessSessionGuidance(true).includes(rule));
+  assert.ok(
+    PROJECT_MODE_SESSION_NOTE.includes(`"${rule}" None of that applies`),
+  );
+  assert.match(PROJECT_MODE_SESSION_NOTE, /those tools are not attached/);
+  assert.match(
+    PROJECT_MODE_SESSION_NOTE,
+    /built-in tools \(Bash, Read, Edit, Write\)/,
+  );
+  // no release-specific server name is presented as available
+  assert.doesNotMatch(PROJECT_MODE_SESSION_NOTE, /cocalc_project_[0-9a-f]{12}/);
+});
+
+test("in the project, a session moved from the controller gets the project's instructions once", async (t) => {
+  const { createHash } = require("node:crypto");
+  const {
+    harnessProjectSessionInstructions,
+  } = require("../../dist/acp/harness-context");
+  const current = createHash("sha256")
+    .update(harnessProjectSessionInstructions())
+    .digest("hex");
+  // the controller recorded its own instructions for this session
+  const versions = new Map([["fixture-session", "controller-version"]]);
+  const sets = [];
+  const store = {
+    get: (id) => versions.get(id),
+    set: (id, version) => {
+      sets.push([id, version]);
+      versions.set(id, version);
+    },
+  };
+  const firstLine = async (client) => {
+    const events = [];
+    await client.prompt("hello", async (event) => events.push(event));
+    return events
+      .filter((event) => event.type === "message")
+      .map((event) => event.text)
+      .join("");
+  };
+  const resumeOnce = async () => {
+    const client = await inProjectProofClient(
+      t,
+      ["--subscription-status", "--echo-prompt-start"],
+      { hostSubscriptionIdentity: hostProof(), sessionInstructions: store },
+      "fixture-session",
+    );
+    const lines = [await firstLine(client), await firstLine(client)];
+    await client.dispose();
+    return lines;
+  };
+  // the first turn after the move carries them; the next is plain
+  assert.deepEqual(await resumeOnce(), [
+    "[CoCalc session instructions update]",
+    "hello",
+  ]);
+  assert.deepEqual(sets, [["fixture-session", current]]);
+  // resumed again: recorded, so not sent again
+  assert.deepEqual(await resumeOnce(), ["hello", "hello"]);
+  assert.deepEqual(sets, [["fixture-session", current]]);
+});
+
+test("in the project, a new session starts with the project's instructions recorded", async (t) => {
+  const { createHash } = require("node:crypto");
+  const {
+    harnessProjectSessionInstructions,
+  } = require("../../dist/acp/harness-context");
+  const sets = [];
+  const client = await inProjectProofClient(
+    t,
+    ["--subscription-status", "--echo-prompt-start"],
+    {
+      hostSubscriptionIdentity: hostProof(),
+      sessionInstructions: {
+        get: () => undefined,
+        set: (id, version) => sets.push([id, version]),
+      },
+    },
+  );
+  const events = [];
+  await client.prompt("hello", async (event) => events.push(event));
+  assert.equal(
+    events
+      .filter((event) => event.type === "message")
+      .map((event) => event.text)
+      .join(""),
+    "hello",
+  );
+  assert.deepEqual(sets, [
+    [
+      "fixture-session",
+      createHash("sha256")
+        .update(harnessProjectSessionInstructions())
+        .digest("hex"),
+    ],
+  ]);
+});
+
 test("a resumed session gets newer CoCalc instructions with its next turn, once", async (t) => {
   for (const [resume, stored, expectUpdate] of [
     [true, undefined, true], // a session from before versions were recorded

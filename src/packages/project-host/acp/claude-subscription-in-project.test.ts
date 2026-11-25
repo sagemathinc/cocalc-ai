@@ -44,12 +44,20 @@ import { startProviderRelaySession } from "../codex/site-funded-proxy";
 import { getClaudeSubscriptionCredential } from "./claude-subscription-registry";
 import { localPath } from "@cocalc/project-runner/run/filesystem";
 import { podmanEnv } from "@cocalc/backend/podman/env";
+import {
+  getSessionInstructionsVersion,
+  setSessionInstructionsVersion,
+} from "@cocalc/lite/hub/sqlite/acp-session-instructions";
 
 jest.mock("node:child_process", () => {
   const actual = jest.requireActual("node:child_process");
   return { ...actual, execFile: jest.fn(), spawn: jest.fn() };
 });
 jest.mock("@cocalc/lite/hub/api", () => ({ hubApi: {} }));
+jest.mock("@cocalc/lite/hub/sqlite/acp-session-instructions", () => ({
+  getSessionInstructionsVersion: jest.fn(),
+  setSessionInstructionsVersion: jest.fn(),
+}));
 jest.mock("../codex/codex-project", () => ({
   createProjectCliTokenLease: jest.fn(),
   ensureProjectContainerRunning: jest.fn(async () => {}),
@@ -772,10 +780,32 @@ describe("launchClaudeSubscriptionInProject", () => {
     );
   });
 
+  it("records each session's instructions where the controller does", async () => {
+    // A session moved here from the controller keeps its record: the
+    // project's instructions then differ from it and go with the next turn.
+    const proc = await launchClaudeSubscriptionInProject(binding, conversation);
+    expect(proc.sessionInstructions?.get).toBe(getSessionInstructionsVersion);
+    expect(proc.sessionInstructions?.set).toBe(setSessionInstructionsVersion);
+    // nothing in the controller's settings or tools comes with it
+    expect(proc.systemPromptAppend).toBeUndefined();
+    expect(proc.projectToolServerName).toBeUndefined();
+    await proc.stop();
+  });
+
   it("execs the adapter in the project with only a relay token", async () => {
     const proc = await launchClaudeSubscriptionInProject(binding, conversation);
     expect(proc.sessionPolicy).toBe("default");
     expect(proc.subscriptionAuth).toBe("oauth-token");
+    // the host's proof for a turn: this binding, the turn's nonce
+    await expect(
+      proc.hostSubscriptionIdentity!({ nonce: "turn-1" }),
+    ).resolves.toEqual({
+      kind: "in-project-relay",
+      projectId,
+      accountId,
+      credentialId,
+      nonce: "turn-1",
+    });
     // the route pinned at the flag-settings tier; never the token
     const noProxy = "localhost,127.0.0.1,::1,host.containers.internal";
     expect(proc.pinnedSettingsEnv).toEqual({
@@ -999,6 +1029,53 @@ describe("launchClaudeSubscriptionInProject", () => {
       cb(Object.assign(Error("gone"), { code: 125 }), "", ""),
     );
     await expect(proc.hasBackgroundWork!()).rejects.toThrow();
+  });
+
+  it("proves the host identity per turn: resolved again now, and never after release", async () => {
+    const proc = await launchClaudeSubscriptionInProject(binding, conversation);
+    const calls = (getClaudeSubscriptionCredential as jest.Mock).mock.calls
+      .length;
+    await expect(
+      proc.hostSubscriptionIdentity!({ nonce: "a" }),
+    ).resolves.toMatchObject({ nonce: "a" });
+    // asked again: the credential is resolved again, not cached
+    expect(
+      (getClaudeSubscriptionCredential as jest.Mock).mock.calls.length,
+    ).toBe(calls + 1);
+    // revoked since: no proof
+    (getClaudeSubscriptionCredential as jest.Mock).mockRejectedValueOnce(
+      Error("Claude subscription credential is unavailable or revoked"),
+    );
+    await expect(
+      proc.hostSubscriptionIdentity!({ nonce: "b" }),
+    ).rejects.toThrow(/revoked/);
+    // released (relay closed): no proof, without asking the hub
+    await proc.stop();
+    const before = (getClaudeSubscriptionCredential as jest.Mock).mock.calls
+      .length;
+    await expect(
+      proc.hostSubscriptionIdentity!({ nonce: "c" }),
+    ).resolves.toBeUndefined();
+    expect(
+      (getClaudeSubscriptionCredential as jest.Mock).mock.calls.length,
+    ).toBe(before);
+  });
+
+  it("a turn's proof hands a replaced credential to the relay at once", async () => {
+    const proc = await launchClaudeSubscriptionInProject(binding, conversation);
+    const policy = (startProviderRelaySession as jest.Mock).mock.calls[0][0];
+    expect(await policy.credentialValue()).toBe(`Bearer ${REAL_TOKEN}`);
+    // Reconnected under the same credential id: a new token.
+    (getClaudeSubscriptionCredential as jest.Mock).mockResolvedValue({
+      payload: "token:sk-ant-oat01-REPLACED-token",
+    });
+    // Within the minute the relay alone would keep the old token...
+    expect(await policy.credentialValue()).toBe(`Bearer ${REAL_TOKEN}`);
+    // ...but the turn's proof renews it, so the proof and the relay agree.
+    await proc.hostSubscriptionIdentity!({ nonce: "t" });
+    expect(await policy.credentialValue()).toBe(
+      "Bearer sk-ant-oat01-REPLACED-token",
+    );
   });
 
   it("revalidates the subscription token at most every minute", async () => {
