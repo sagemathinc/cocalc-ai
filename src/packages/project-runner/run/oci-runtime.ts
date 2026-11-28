@@ -51,6 +51,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  unlinkSync,
   writeSync,
 } from "node:fs";
 import { access, lstat, open, readFile } from "node:fs/promises";
@@ -86,6 +87,7 @@ export type OciRuntimeReason =
   | "runtime-by-name"
   | "runtime-mismatch"
   | "runtime-quarantine-unreadable"
+  | "hold-not-persisted"
   | "mode-invalid";
 
 export const OCI_RUNTIME_UNAVAILABLE =
@@ -806,6 +808,8 @@ export interface OciRuntimeReport {
   keepid_observed?: string;
   // projects whose container is quarantined after a mismatch
   quarantined?: string[];
+  // holds whose sentinel couldn't be written yet (the host is refused)
+  hold_not_persisted?: string[];
 }
 
 let state: OciRuntimeReport | null = null;
@@ -822,12 +826,26 @@ export function ociRuntimeReport(): OciRuntimeReport | null {
 // A container stopped after a mismatch stays quarantined across daemon
 // restarts (a restart doesn't fix the runtime): one sentinel file per
 // project in the daemon's private state directory, written before the stop.
-// While any is there the host refuses starts, and no podman call may act on
-// that container (backend/podman/launch-policy.ts), since podman stop, rm or
-// start would run the runtime Podman recorded for it. The operator recovery
-// removes the sentinel; the daemon reads the directory at load (before any
-// cleanup can run), at every evaluation and before each start. A directory
-// it can't read is treated as quarantining every project container.
+// While any is there, the host refuses starts and the podman gate
+// (backend/podman/launch-policy.ts) refuses every podman call except ps,
+// inspect and logs, host-wide: podman stop, rm, start, --latest, an id, a
+// prune or system migrate could all run the runtime Podman recorded for
+// that container. The operator recovery removes the sentinel. The daemon
+// reads the directory at load (before any cleanup can run), at every
+// evaluation and before each start.
+//
+// UNKNOWN is the same refusal, for every project: the directory can't be
+// read, isn't the daemon's private directory, holds anything but valid
+// sentinels (a leftover temp file included), or can't be written (a probe
+// at each load). A sentinel whose write failed ("hold-not-persisted") is
+// held in memory and retried about every 30 s and at each evaluation; only
+// a durable write clears it, never a successful listing.
+//
+// Residual: if that write failed and the filesystem is healthy again by the
+// next daemon restart, before any retry succeeded, that one hold is lost.
+// The container is already stopped; the next start re-runs the preflight
+// and the post-start check; and the operator recovery must look for the
+// hold-not-persisted alert before clearing anything.
 
 export interface QuarantineEntry {
   project_id: string;
@@ -842,14 +860,59 @@ export interface QuarantineEntry {
 }
 
 export interface QuarantineStore {
-  // every entry; throws when the directory can't be read exactly
+  // every entry; throws when the directory isn't exactly valid sentinels
   list(): QuarantineEntry[];
   // write (or replace) one entry durably
   put(entry: QuarantineEntry): void;
+  // throws when the directory exists but can't be written
+  probe(): void;
 }
 
 const PROJECT_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const DECIMAL = /^[0-9]{1,20}$/;
+const TOKEN = /^[a-z0-9][a-z0-9:._-]{0,63}$/;
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+const ENTRY_KEYS = new Set([
+  "project_id",
+  "container",
+  "quarantined_at",
+  "reason",
+  "init_pid",
+  "init_starttime",
+  "conmon_pid",
+  "conmon_starttime",
+  "container_stopped",
+]);
+
+/** A sentinel exactly as the daemon writes it, for that file name. */
+export function validQuarantineEntry(raw: unknown, id: string): boolean {
+  if (raw == null || typeof raw !== "object" || Array.isArray(raw))
+    return false;
+  const e = raw as Record<string, unknown>;
+  if (Object.keys(e).some((k) => !ENTRY_KEYS.has(k))) return false;
+  const pid = (v: unknown) =>
+    v === undefined || (Number.isSafeInteger(v) && (v as number) > 0);
+  const decimal = (v: unknown) =>
+    v === undefined || (typeof v === "string" && DECIMAL.test(v));
+  return (
+    PROJECT_ID.test(id) &&
+    e.project_id === id &&
+    e.container === `project-${id}` &&
+    typeof e.quarantined_at === "string" &&
+    ISO_TIME.test(e.quarantined_at) &&
+    Number.isFinite(Date.parse(e.quarantined_at)) &&
+    typeof e.reason === "string" &&
+    TOKEN.test(e.reason) &&
+    pid(e.init_pid) &&
+    pid(e.conmon_pid) &&
+    decimal(e.init_starttime) &&
+    decimal(e.conmon_starttime) &&
+    (e.container_stopped === undefined ||
+      e.container_stopped === "yes" ||
+      e.container_stopped === "unknown")
+  );
+}
 
 /** The daemon state directory (runtime-hardening.ts daemonStateDir). */
 export function ociRuntimeQuarantineDir(env = process.env): string {
@@ -876,32 +939,43 @@ export function fileQuarantineStore(
       throw new Error(`${dir} is not a private directory of the daemon`);
     return true;
   };
+  const fsyncDir = () => {
+    const dfd = openSync(dir, fsConstants.O_RDONLY);
+    try {
+      fsyncSync(dfd);
+    } finally {
+      closeSync(dfd);
+    }
+  };
   return {
     list() {
       if (!checkDir()) return [];
       const entries: QuarantineEntry[] = [];
       for (const name of readdirSync(dir)) {
-        if (name.startsWith(".")) continue; // a write in progress
+        // a leftover temp file (a crash mid-write) is unknown too
         const id = name.endsWith(".json") ? name.slice(0, -5) : "";
         if (!PROJECT_ID.test(id)) throw new Error(`unexpected entry ${name}`);
         const fd = openSync(
           join(dir, name),
           fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW,
         );
-        let entry: QuarantineEntry;
+        let entry: unknown;
         try {
-          entry = JSON.parse(readFileSync(fd, "utf8"));
+          const text = readFileSync(fd, "utf8");
+          if (text.length > 4096) throw new Error(`entry ${name} too large`);
+          entry = JSON.parse(text);
         } finally {
           closeSync(fd);
         }
-        if (entry?.project_id !== id) throw new Error(`bad entry ${name}`);
-        entries.push(entry);
+        if (!validQuarantineEntry(entry, id))
+          throw new Error(`bad entry ${name}`);
+        entries.push(entry as QuarantineEntry);
       }
       return entries;
     },
     put(entry) {
-      if (!PROJECT_ID.test(entry.project_id))
-        throw new Error("not a project id");
+      if (!validQuarantineEntry(entry, entry.project_id))
+        throw new Error("not a valid quarantine entry");
       if (!checkDir()) {
         mkdirSync(dir, { mode: 0o700 });
         checkDir();
@@ -925,72 +999,145 @@ export function fileQuarantineStore(
         closeSync(fd);
       }
       renameSync(tmp, join(dir, `${entry.project_id}.json`));
-      const dfd = openSync(dir, fsConstants.O_RDONLY);
-      try {
-        fsyncSync(dfd);
-      } finally {
-        closeSync(dfd);
-      }
+      fsyncDir();
+    },
+    probe() {
+      if (!checkDir()) return; // nothing held; a put creates it
+      const tmp = join(dir, `.probe.${process.pid}.${Date.now()}.tmp`);
+      closeSync(
+        openSync(
+          tmp,
+          fsConstants.O_WRONLY |
+            fsConstants.O_CREAT |
+            fsConstants.O_EXCL |
+            fsConstants.O_NOFOLLOW,
+          0o600,
+        ),
+      );
+      unlinkSync(tmp);
     },
   };
 }
 
 let quarantineStore: QuarantineStore = fileQuarantineStore();
+// the durable holds, as last listed
 let quarantine = new Map<string, QuarantineEntry>();
-// entries whose write failed: kept (in memory) until the daemon restarts
+// holds whose write failed: never cleared by a listing, only by a durable
+// write (retried) or the daemon's restart
 const unpersisted = new Map<string, QuarantineEntry>();
 let quarantineUnreadable = false;
+let retryTimer: ReturnType<typeof setInterval> | undefined;
+const RETRY_PUT_MS = 30_000;
+
+function quarantineUnknown(): boolean {
+  return quarantineUnreadable || unpersisted.size > 0;
+}
+
+function applyQuarantine(): void {
+  setPodmanQuarantine(
+    [...quarantine.values(), ...unpersisted.values()].map((e) => e.container),
+    { unknown: quarantineUnknown() },
+  );
+}
+
+/** Write the unpersisted holds again; true when none is left. */
+function retryUnpersisted(): boolean {
+  for (const [id, entry] of [...unpersisted]) {
+    try {
+      quarantineStore.put(entry);
+      unpersisted.delete(id);
+      quarantine.set(id, entry);
+      logger.warn("oci-runtime: the quarantine sentinel is now written", {
+        project_id: id,
+      });
+    } catch {
+      // still not durable; tried again later
+    }
+  }
+  if (unpersisted.size === 0 && retryTimer != null) {
+    clearInterval(retryTimer);
+    retryTimer = undefined;
+  }
+  return unpersisted.size === 0;
+}
 
 /** Re-read the quarantine and hand it to the podman gate. */
 export function loadOciRuntimeQuarantine(): void {
+  retryUnpersisted();
   try {
+    quarantineStore.probe();
     quarantine = new Map(
       quarantineStore.list().map((e) => [e.project_id, e] as const),
     );
     quarantineUnreadable = false;
   } catch (err) {
     quarantineUnreadable = true;
-    logger.error("oci-runtime: the quarantine directory can't be read", {
+    logger.error("oci-runtime: the quarantine directory can't be used", {
       err: `${err}`,
     });
   }
-  for (const [id, e] of unpersisted)
-    if (!quarantine.has(id)) quarantine.set(id, e);
-  setPodmanQuarantine(
-    [...quarantine.values()].map((e) => e.container),
-    { unknown: quarantineUnreadable },
-  );
+  applyQuarantine();
 }
 
 function quarantineProject(entry: QuarantineEntry): void {
-  quarantine.set(entry.project_id, entry);
-  try {
-    quarantineStore.put(entry);
-    unpersisted.delete(entry.project_id);
-  } catch (err) {
-    unpersisted.set(entry.project_id, entry);
-    logger.error("oci-runtime: writing the quarantine sentinel failed", {
-      project_id: entry.project_id,
-      err: `${err}`,
-    });
+  // held in memory first (and refused host-wide while not durable), then
+  // written; the stop never waits on, or is skipped for, the write
+  unpersisted.set(entry.project_id, entry);
+  applyQuarantine();
+  if (retryUnpersisted()) {
+    applyQuarantine();
+    return;
   }
-  setPodmanQuarantine(
-    [...quarantine.values()].map((e) => e.container),
-    { unknown: quarantineUnreadable },
+  logger.error(
+    "oci-runtime: CRITICAL: writing the quarantine sentinel failed; the host is refused (hold-not-persisted) until it is written",
+    { project_id: entry.project_id },
   );
+  if (retryTimer == null) {
+    retryTimer = setInterval(() => {
+      if (retryUnpersisted()) applyQuarantine();
+    }, RETRY_PUT_MS);
+    retryTimer.unref?.();
+  }
+}
+
+/** The quarantine's reasons for refusing starts (none when clear). */
+function quarantineReasons(): OciRuntimeReason[] {
+  const reasons: OciRuntimeReason[] = [];
+  if (quarantineUnreadable) reasons.push("runtime-quarantine-unreadable");
+  if (unpersisted.size > 0) reasons.push("hold-not-persisted");
+  if (quarantine.size > 0) reasons.push("runtime-mismatch");
+  return reasons;
+}
+
+/** The report's quarantine fields: durable holds and, apart, the ones whose
+ * write failed (never shown as durable). */
+function quarantineReport(): {
+  quarantined?: string[];
+  hold_not_persisted?: string[];
+} {
+  return {
+    ...(quarantine.size ? { quarantined: [...quarantine.keys()].sort() } : {}),
+    ...(unpersisted.size
+      ? { hold_not_persisted: [...unpersisted.keys()].sort() }
+      : {}),
+  };
 }
 
 /** Starts are refused while any container is quarantined (or unknown). */
 export function ociRuntimeHeld(): boolean {
-  return quarantine.size > 0 || quarantineUnreadable;
+  return quarantine.size > 0 || quarantineUnknown();
 }
 
 /** Whether this project's container is quarantined (no podman call). */
 export function ociRuntimeQuarantined(project_id: string): boolean {
-  return quarantineUnreadable || quarantine.has(project_id);
+  return (
+    quarantineUnknown() ||
+    quarantine.has(project_id) ||
+    unpersisted.has(project_id)
+  );
 }
 
-/** The quarantined projects (for the report). */
+/** The durable holds (for the report). */
 export function ociRuntimeQuarantine(): QuarantineEntry[] {
   return [...quarantine.values()];
 }
@@ -999,7 +1146,14 @@ export function ociRuntimeQuarantine(): QuarantineEntry[] {
 export function setOciRuntimeQuarantineStore(store: QuarantineStore): void {
   quarantineStore = store;
   unpersisted.clear();
+  if (retryTimer != null) clearInterval(retryTimer);
+  retryTimer = undefined;
   loadOciRuntimeQuarantine();
+}
+
+/** Tests: run one retry now (as the timer would). */
+export function retryOciRuntimeQuarantineNow(): void {
+  if (retryUnpersisted()) applyQuarantine();
 }
 
 // before anything in this daemon can run podman on a project container
@@ -1024,6 +1178,8 @@ export function resetOciRuntimeState(): void {
   lastLogged = undefined;
   quarantine = new Map();
   unpersisted.clear();
+  if (retryTimer != null) clearInterval(retryTimer);
+  retryTimer = undefined;
   quarantineUnreadable = false;
   setPodmanQuarantine([]);
 }
@@ -1080,8 +1236,7 @@ export async function evaluateOciRuntime({
   if (override) reasons.push(override);
   const file = await checkRuntimeFile({ lastVerified: verifiedIdentity, deps });
   reasons.push(...file.reasons);
-  if (quarantineUnreadable) reasons.push("runtime-quarantine-unreadable");
-  else if (quarantine.size > 0) reasons.push("runtime-mismatch");
+  reasons.push(...quarantineReasons());
   const sorted = [...new Set(reasons)].sort();
   if (sorted.length === 0) verifiedIdentity = file.identity;
   state = {
@@ -1094,7 +1249,7 @@ export async function evaluateOciRuntime({
       ...(file.identity ? { identity: file.identity } : {}),
     },
     last_start: state?.last_start ?? null,
-    ...(quarantine.size ? { quarantined: [...quarantine.keys()].sort() } : {}),
+    ...quarantineReport(),
   };
   logOnce(
     sorted.length === 0
@@ -1187,17 +1342,30 @@ export async function verifyStartedRuntime({
     );
     // refused now (the heartbeat's health condition reads this), not only
     // at the next evaluation
+    // (runtime-mismatch for a durable hold, hold-not-persisted when its
+    // write failed: never shown as durable)
+    const { quarantined: _q, hold_not_persisted: _h, ...rest } = state;
+    const quarantineCauses: OciRuntimeReason[] = [
+      "runtime-mismatch",
+      "hold-not-persisted",
+      "runtime-quarantine-unreadable",
+    ];
     state = {
-      ...state,
+      ...rest,
       preflight: {
         ...(state.preflight ?? {}),
         status: "refused",
         checked_at: new Date().toISOString(),
         reasons: [
-          ...new Set([...(state.preflight?.reasons ?? []), "runtime-mismatch"]),
+          ...new Set([
+            ...(state.preflight?.reasons ?? []).filter(
+              (r) => !quarantineCauses.includes(r),
+            ),
+            ...quarantineReasons(),
+          ]),
         ].sort() as OciRuntimeReason[],
       },
-      quarantined: [...quarantine.keys()].sort(),
+      ...quarantineReport(),
     };
   }
   return last;

@@ -1571,6 +1571,23 @@ describe("the OCI runtime condition", () => {
     ).toBe("critical");
   });
 
+  it("fires for a hold whose sentinel couldn't be written (hold-not-persisted)", () => {
+    const [c] = conditions(
+      row(
+        oci(
+          {
+            status: "refused",
+            reasons: ["hold-not-persisted"],
+            checked_at: ago(0),
+          },
+          { hold_not_persisted: ["11111111-2222-4333-8444-555555555555"] },
+        ),
+      ),
+    );
+    expect(c).toMatchObject({ kind: "oci-runtime", level: "critical" });
+    expect(c.facts[0]).toContain("reason: hold-not-persisted");
+  });
+
   it("is silent when verified, on keep-id, when stale, and drops odd reasons", () => {
     expect(
       conditions(row(oci({ status: "verified", checked_at: ago(0) }))),

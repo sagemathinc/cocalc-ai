@@ -458,49 +458,54 @@ describe("checkPodmanLaunch: every --userns* option is a user namespace flag", (
 describe("the OCI runtime quarantine", () => {
   afterEach(() => setPodmanQuarantine([]));
   const q = "project-11111111-2222-4333-8444-555555555555";
+  const refusedWhileHeld = [
+    ["rm", "-f", q],
+    ["rm", "-f", "project-another"],
+    ["stop", "--latest"],
+    ["rm", "-l"],
+    ["kill", "--cidfile", "/tmp/cid"],
+    ["rm", "-f", "0123456789ab"],
+    ["stop", "--all"],
+    ["rm", "-a"],
+    ["start", q],
+    ["wait", q],
+    ["container", "stop", q],
+    ["container", "inspect", q],
+    ["system", "migrate"],
+    ["images"],
+    ["pull", "img"],
+    ["unshare", "true"],
+  ];
+  const reads = [
+    ["ps", "-a"],
+    ["inspect", q],
+    ["logs", q],
+    ["logs", "-l"],
+  ];
 
-  it("refuses every call that acts on a quarantined container, but reads", () => {
+  for (const unknown of [false, true]) {
+    it(`while ${unknown ? "the quarantine is unknown" : "a container is held"}, only ps, inspect and logs run, for every container`, () => {
+      setPodmanQuarantine(unknown ? [] : [q], { unknown });
+      for (const args of refusedWhileHeld)
+        expect(() => checkPodmanLaunch(args, undefined)).toThrow(
+          /OCI runtime mismatch/,
+        );
+      expect(() =>
+        checkPodmanLaunch(["create", ...KEEP_ID, "img"], policy("create")),
+      ).toThrow(/OCI runtime mismatch/);
+      for (const args of reads)
+        expect(() => checkPodmanLaunch(args, undefined)).not.toThrow();
+    });
+  }
+
+  it("cleared, everything is as before", () => {
     setPodmanQuarantine([q]);
+    setPodmanQuarantine([]);
     for (const args of [
       ["rm", "-f", q],
-      ["stop", "-t", "5", q],
-      ["kill", q],
-      ["start", q],
-      ["wait", q],
-      ["container", "stop", q],
+      ["system", "migrate"],
       ["stop", "--all"],
-      ["rm", "-a"],
-    ])
-      expect(() => checkPodmanLaunch(args, undefined)).toThrow(
-        /OCI runtime mismatch/,
-      );
-    expect(() =>
-      checkPodmanLaunch(
-        ["create", ...KEEP_ID, `--name=${q}`, "--replace", "img"],
-        policy("create"),
-      ),
-    ).toThrow(/OCI runtime mismatch/);
-    for (const args of [
-      ["inspect", q],
-      ["container", "inspect", q],
-      ["ps", "-a"],
-      ["logs", q],
-      ["rm", "-f", "project-other"],
     ])
       expect(() => checkPodmanLaunch(args, undefined)).not.toThrow();
-  });
-
-  it("an unreadable quarantine covers every project container", () => {
-    setPodmanQuarantine([], { unknown: true });
-    expect(() =>
-      checkPodmanLaunch(["rm", "-f", "project-x"], undefined),
-    ).toThrow(/OCI runtime mismatch/);
-    expect(() =>
-      checkPodmanLaunch(["rm", "-f", "codex-x"], undefined),
-    ).not.toThrow();
-    setPodmanQuarantine([]);
-    expect(() =>
-      checkPodmanLaunch(["rm", "-f", "project-x"], undefined),
-    ).not.toThrow();
   });
 });

@@ -402,53 +402,32 @@ function isUsernsFlag(arg: string): boolean {
 }
 
 // Containers stopped after their OCI runtime failed the check
-// (project-runner's oci-runtime.ts): podman stop, kill, rm, start, ... would
-// run the runtime Podman recorded for them, which is exactly the one that
-// failed. Only these verbs, which read Podman's own state, may name them.
-const QUARANTINE_READ_ONLY = new Set([
-  "ps",
-  "inspect",
-  "logs",
-  "container exists",
-  "container inspect",
-  "container ps",
-  "container list",
-  "container ls",
-  "container logs",
-]);
-let quarantined: ReadonlySet<string> = new Set();
-// true while the quarantine couldn't be read: no project container may be
-// acted on at all
+// (project-runner's oci-runtime.ts). podman stop, kill, rm or start would
+// run the runtime Podman recorded for one, and so could whatever reaches it
+// another way: --latest, --cidfile, its id, --all, a prune, system migrate.
+// So while any is quarantined, or the quarantine can't be read or written
+// ("unknown"), every podman call is refused host-wide except these, which
+// only read Podman's own state.
+const QUARANTINE_READ_ONLY = new Set(["ps", "inspect", "logs"]);
+let quarantined: readonly string[] = [];
 let quarantineUnknown = false;
 
-/** Set the containers no podman call may act on (see above). */
+/** Set the quarantined containers (see above); unknown refuses the same. */
 export function setPodmanQuarantine(
   names: Iterable<string>,
   { unknown = false }: { unknown?: boolean } = {},
 ): void {
-  quarantined = new Set(names);
+  quarantined = [...names];
   quarantineUnknown = unknown;
 }
 
-function checkQuarantine(args: readonly string[], key: string | undefined) {
-  if (quarantined.size === 0 && !quarantineUnknown) return;
+function checkQuarantine(key: string | undefined) {
+  if (quarantined.length === 0 && !quarantineUnknown) return;
   if (key != null && QUARANTINE_READ_ONLY.has(key)) return;
-  const named = (arg: string) => {
-    const value = arg.startsWith("--name=") ? arg.slice(7) : arg;
-    return quarantineUnknown
-      ? value.startsWith("project-")
-      : quarantined.has(value);
-  };
-  if (
-    args.some(named) ||
-    // every container, a quarantined one included
-    args.some((arg) => arg === "--all" || arg === "-a")
-  ) {
-    throw new PodmanLaunchRefused(
-      "container-quarantined",
-      "podman: this container was stopped after an OCI runtime mismatch; an operator removes it",
-    );
-  }
+  throw new PodmanLaunchRefused(
+    "container-quarantined",
+    "podman: a container was stopped after an OCI runtime mismatch; until an operator clears it only ps, inspect and logs run",
+  );
 }
 
 /**
@@ -467,7 +446,7 @@ export function checkPodmanLaunch(
       `podman: the global option ${parsed.badOption} is not allowed`,
     );
   }
-  checkQuarantine(args, parsed.key);
+  checkQuarantine(parsed.key);
   const verb = parsed.key == null ? undefined : LAUNCH_VERBS[parsed.key];
   if (verb == null) {
     if (parsed.key == null || !NON_LAUNCH_VERBS.has(parsed.key)) {

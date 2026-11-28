@@ -42,6 +42,7 @@ import {
   ociRuntimeQuarantineDir,
   fileQuarantineStore,
   setOciRuntimeQuarantineStore,
+  validQuarantineEntry,
   type QuarantineEntry,
   ociRuntimeReport,
   parseConmonArgv,
@@ -69,6 +70,7 @@ function memoryStore() {
     entries,
     list: () => [...entries.values()],
     put: (e: QuarantineEntry) => void entries.set(e.project_id, e),
+    probe: () => {},
   };
 }
 beforeEach(() => setOciRuntimeQuarantineStore(memoryStore()));
@@ -1140,6 +1142,198 @@ describe("the quarantine survives a daemon restart", () => {
     expect(() => store.list()).toThrow(/not a private directory/);
     expect(() =>
       fileQuarantineStore(join(data, "q")).put({ project_id: "../x" } as any),
-    ).toThrow(/not a project id/);
+    ).toThrow(/not a valid quarantine entry/);
+  });
+});
+
+describe("the quarantine store is exact, and a failed write holds the host", () => {
+  const id = "11111111-2222-4333-8444-555555555555";
+  let data: string;
+  const saved = process.env.COCALC_DATA;
+  beforeEach(async () => {
+    resetOciRuntimeState();
+    data = await mkdtemp(join(tmpdir(), "oci-quarantine-"));
+    process.env.COCALC_DATA = data;
+  });
+  afterEach(async () => {
+    if (saved == null) delete process.env.COCALC_DATA;
+    else process.env.COCALC_DATA = saved;
+    await rm(data, { recursive: true, force: true });
+  });
+  const restart = () => {
+    let mods: any;
+    jest.isolateModules(() => {
+      mods = {
+        oci: require("./oci-runtime"),
+        gate: require("@cocalc/backend/podman/launch-policy"),
+      };
+    });
+    return mods as {
+      oci: typeof import("./oci-runtime");
+      gate: typeof import("@cocalc/backend/podman/launch-policy");
+    };
+  };
+  const good: QuarantineEntry = {
+    project_id: id,
+    container: `project-${id}`,
+    quarantined_at: "2026-11-28T16:00:00.000Z",
+    reason: "conmon-runtime",
+    init_pid: 600,
+    init_starttime: "1001",
+    conmon_pid: 500,
+    conmon_starttime: "1000",
+    container_stopped: "yes",
+  };
+  const dir = () => ociRuntimeQuarantineDir();
+  const writeEntry = (name: string, body: unknown) => {
+    mkdirSync(dir(), { mode: 0o700 });
+    writeFileSync(
+      join(dir(), name),
+      typeof body === "string" ? body : JSON.stringify(body),
+    );
+  };
+  const unknownAfterRestart = () => {
+    const { oci, gate } = restart();
+    expect(oci.ociRuntimeHeld()).toBe(true);
+    expect(() =>
+      gate.checkPodmanLaunch(["system", "migrate"], undefined),
+    ).toThrow(/OCI runtime mismatch/);
+    return oci;
+  };
+
+  it("a valid sentinel is a durable hold", () => {
+    writeEntry(`${id}.json`, good);
+    const { oci } = restart();
+    expect(oci.ociRuntimeQuarantine()).toEqual([good]);
+  });
+
+  it.each([
+    ["no container", { ...good, container: undefined }],
+    ["another container", { ...good, container: "project-other" }],
+    [
+      "another project id",
+      { ...good, project_id: "99999999-2222-4333-8444-555555555555" },
+    ],
+    ["a pid that isn't one", { ...good, init_pid: "600" }],
+    ["a negative pid", { ...good, conmon_pid: -1 }],
+    ["a start time that isn't decimal", { ...good, init_starttime: "10x" }],
+    ["an unbounded reason", { ...good, reason: "x".repeat(500) }],
+    ["a reason that isn't a token", { ...good, reason: "two words" }],
+    ["a bad time", { ...good, quarantined_at: "yesterday" }],
+    ["an unknown field", { ...good, note: "hi" }],
+    ["an odd stop result", { ...good, container_stopped: "maybe" }],
+    ["an array", [good]],
+    ["not JSON", "{"],
+  ])("a sentinel with %s makes the store unknown", (_what, body) => {
+    writeEntry(`${id}.json`, body);
+    const oci = unknownAfterRestart();
+    expect(oci.ociRuntimeQuarantine()).toEqual([]);
+  });
+
+  it("a leftover temp file (a crash mid-write) makes the store unknown", () => {
+    writeEntry(`.${id}.123.456.tmp`, good);
+    unknownAfterRestart();
+  });
+
+  it("a directory that can't be written makes the store unknown at load", () => {
+    mkdirSync(dir(), { mode: 0o700 });
+    chmodSync(dir(), 0o500);
+    try {
+      if (process.getuid?.() === 0) return; // root writes anyway
+      const oci = unknownAfterRestart();
+      expect(oci.ociRuntimeHeld()).toBe(true);
+    } finally {
+      chmodSync(dir(), 0o700);
+    }
+  });
+
+  it("a failed write: the stop still runs, the host is unknown, sticky, and a retry makes it durable", async () => {
+    const { oci, gate } = restart();
+    let fail = true;
+    const real = oci.fileQuarantineStore();
+    const flaky = {
+      list: () => real.list(),
+      probe: () => real.probe(),
+      put: (e: QuarantineEntry) => {
+        if (fail) throw new Error("EIO");
+        real.put(e);
+      },
+    };
+    oci.setOciRuntimeQuarantineStore(flaky);
+    mockLog.length = 0;
+    const stop = jest.fn(async () => "yes" as const);
+    await oci.verifyStartedRuntime({
+      project_id: id,
+      init_pid: 600,
+      conmon_pid: 500,
+      deps: {
+        readProc: async () => undefined,
+        runtimeFile: async () => ({
+          verified: true,
+          reasons: [],
+          hashed: false,
+        }),
+        sleep: async () => {},
+        runtimeUid: 3000,
+      },
+      stop,
+    });
+    expect(stop).toHaveBeenCalledTimes(1);
+    const report = oci.ociRuntimeReport()!;
+    expect(report.preflight?.reasons).toContain("hold-not-persisted");
+    expect(report.preflight?.reasons).not.toContain("runtime-mismatch");
+    expect(report.hold_not_persisted).toEqual([id]);
+    expect(report.quarantined).toBeUndefined();
+    expect(
+      mockLog.some(([, line]) =>
+        /CRITICAL: writing the quarantine sentinel failed/.test(line),
+      ),
+    ).toBe(true);
+    expect(mockLog.some(([, line]) => /now written/.test(line))).toBe(false);
+    expect(() =>
+      gate.checkPodmanLaunch(["rm", "-f", "project-other"], undefined),
+    ).toThrow(/OCI runtime mismatch/);
+    // listing (which succeeds) and evaluating again don't clear it
+    for (let i = 0; i < 2; i++) {
+      oci.loadOciRuntimeQuarantine();
+      expect(
+        await oci.evaluateOciRuntime({
+          mode: "separate",
+          env: {},
+          deps: fsOf({}, { sha: pinnedCrunSha256()! }),
+        }),
+      ).toEqual(["hold-not-persisted"]);
+      expect(oci.ociRuntimeHeld()).toBe(true);
+    }
+    // the filesystem recovers: the retry writes the sentinel
+    fail = false;
+    oci.retryOciRuntimeQuarantineNow();
+    expect(existsSync(join(dir(), `${id}.json`))).toBe(true);
+    expect(
+      await oci.evaluateOciRuntime({
+        mode: "separate",
+        env: {},
+        deps: fsOf({}, { sha: pinnedCrunSha256()! }),
+      }),
+    ).toEqual(["runtime-mismatch"]);
+    expect(oci.ociRuntimeReport()?.quarantined).toEqual([id]);
+    expect(oci.ociRuntimeReport()?.hold_not_persisted).toBeUndefined();
+    // and a restart keeps the hold
+    const after = restart();
+    expect(after.oci.ociRuntimeQuarantined(id)).toBe(true);
+    expect(after.oci.ociRuntimeQuarantine()[0]).toMatchObject({
+      project_id: id,
+      container_stopped: "yes",
+    });
+  });
+
+  it("the entry is validated before it is written", () => {
+    expect(() =>
+      fileQuarantineStore(join(data, "q")).put({
+        ...good,
+        reason: "two words",
+      }),
+    ).toThrow(/not a valid quarantine entry/);
+    expect(validQuarantineEntry(good, id)).toBe(true);
   });
 });
