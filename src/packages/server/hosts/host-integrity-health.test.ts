@@ -1491,6 +1491,7 @@ describe("the OCI runtime condition", () => {
     oci_runtime: oci,
   });
   const oci = (preflight: any, extra = {}) => ({
+    reported_at: ago(0),
     mode: "separate",
     expected: {
       path: "/usr/local/libexec/cocalc/crun",
@@ -1540,6 +1541,7 @@ describe("the OCI runtime condition", () => {
     const id = "11111111-2222-4333-8444-555555555555";
     // the shape project-runner/run/oci-runtime.test.ts pins for this state
     const held = {
+      reported_at: ago(0),
       mode: "separate",
       expected: {
         path: "/usr/local/libexec/cocalc/crun",
@@ -1612,11 +1614,16 @@ describe("the OCI runtime condition", () => {
     expect(
       conditions(
         row(
-          oci({
-            status: "refused",
-            reasons: ["runtime-digest"],
-            checked_at: ago(60 * 60_000),
-          }),
+          // a stale report: no heartbeat refreshed it (checked_at is the
+          // evaluation time, never freshness)
+          oci(
+            {
+              status: "refused",
+              reasons: ["runtime-digest"],
+              checked_at: ago(0),
+            },
+            { reported_at: ago(60 * 60_000) },
+          ),
         ),
       ),
     ).toEqual([]);

@@ -58,7 +58,7 @@ import {
 import { invalidateBackupConfigReply } from "./backup-profile";
 import { getHostIntegrity, refreshHostIntegrity } from "./host-integrity";
 import { runtimeUidModeHeartbeat } from "@cocalc/project-runner/run/runtime-hardening";
-import { ociRuntimeReport } from "@cocalc/project-runner/run/oci-runtime";
+import { ociRuntimeHeartbeat } from "@cocalc/project-runner/run/oci-runtime";
 import { getInstalledRuntimeArtifacts, getSoftwareVersions } from "./software";
 import { getBootstrapLifecycle } from "./bootstrap-lifecycle";
 import { upgradeSoftware } from "./upgrade";
@@ -2224,6 +2224,7 @@ export async function startMasterRegistration({
     const hostAgentState = readHostAgentState();
     const currentMetrics = hostMetrics.getCurrentSnapshot();
     const fileServerStatus = getFileServerRuntimeStatus();
+    const reportedAt = new Date();
     const pressureState: HostPressureState | undefined =
       pressureController?.getCurrentState();
     const bootstrapLifecycle = getBootstrapLifecycle();
@@ -2243,8 +2244,9 @@ export async function startMasterRegistration({
         acp_worker_health: acpWorkerHealth,
         bees: fileServerStatus?.bees,
         host_integrity: getHostIntegrity(),
-        runtime_uid_mode: runtimeUidModeHeartbeat(),
-        oci_runtime: ociRuntimeReport(),
+        // one time for both reports, so they are bound to this heartbeat
+        runtime_uid_mode: runtimeUidModeHeartbeat(reportedAt),
+        oci_runtime: ociRuntimeHeartbeat(reportedAt),
         observed_components: observedComponents,
         rootfs_scanner: rootfsScanner,
         software: versions,

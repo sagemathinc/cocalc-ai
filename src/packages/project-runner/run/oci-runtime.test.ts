@@ -41,6 +41,7 @@ import {
   judgeConmonArgv,
   keepIdObserved,
   OCI_RUNTIME_PATH,
+  ociRuntimeHeartbeat,
   ociRuntimeHeld,
   ociRuntimeQuarantined,
   ociRuntimeQuarantineDir,
@@ -894,6 +895,21 @@ describe("the hold is set before the stop", () => {
       "preflight",
       "quarantined",
     ]);
+  });
+});
+
+describe("the heartbeat stamp", () => {
+  beforeEach(() => resetOciRuntimeState());
+  it("is null before the first evaluation, then carries the heartbeat's own time", async () => {
+    expect(ociRuntimeHeartbeat(new Date("2026-11-28T10:00:00Z"))).toBeNull();
+    await evaluateOciRuntime({ mode: "keep-id", keepIdArgs: async () => [] });
+    const t1 = new Date("2026-11-28T10:00:00Z");
+    const t2 = new Date("2026-11-28T10:00:30Z");
+    expect(ociRuntimeHeartbeat(t1)?.reported_at).toBe(t1.toISOString());
+    // a new heartbeat, a new stamp, though nothing was evaluated again
+    expect(ociRuntimeHeartbeat(t2)?.reported_at).toBe(t2.toISOString());
+    // the stored report itself has no stamp (only the heartbeat adds it)
+    expect(ociRuntimeReport()).not.toHaveProperty("reported_at");
   });
 });
 

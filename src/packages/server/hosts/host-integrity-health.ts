@@ -486,10 +486,7 @@ export function ociRuntimeCondition(
     return undefined;
   }
   const preflight = raw.preflight;
-  if (
-    preflight?.status !== "refused" ||
-    !freshReport(preflight.checked_at, now)
-  )
+  if (preflight?.status !== "refused" || !freshReport(raw.reported_at, now))
     return undefined;
   const reasons = (Array.isArray(preflight.reasons) ? preflight.reasons : [])
     .filter((r: unknown): r is string => typeof r === "string")

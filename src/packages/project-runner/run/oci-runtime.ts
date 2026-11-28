@@ -824,6 +824,20 @@ export function ociRuntimeReport(): OciRuntimeReport | null {
   return state;
 }
 
+/**
+ * The report as one heartbeat sends it, stamped with that heartbeat's time
+ * (reported_at; the caller passes the same time as runtime_uid_mode's, so the
+ * two are bound to one report). The hub merges heartbeat metadata, so a
+ * stored report that no new heartbeat refreshed keeps an old reported_at.
+ * preflight.checked_at is the evaluation time, not freshness. Null until the
+ * first evaluation.
+ */
+export function ociRuntimeHeartbeat(
+  now = new Date(),
+): (OciRuntimeReport & { reported_at: string }) | null {
+  return state == null ? null : { ...state, reported_at: now.toISOString() };
+}
+
 // ---------------------------------------------------------------------------
 // the quarantine
 //
