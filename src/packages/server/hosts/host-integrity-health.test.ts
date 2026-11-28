@@ -1476,3 +1476,103 @@ describe("the watcher's own findings", () => {
     );
   });
 });
+
+describe("the OCI runtime condition", () => {
+  const row = (oci: unknown): HostIntegrityRow => ({
+    id: "h1",
+    name: "host-h1",
+    integrity: null,
+    runtime_uid_mode: {
+      configured: "separate",
+      effective: "separate",
+      label: "separate (verified)",
+      reported_at: ago(0),
+    },
+    oci_runtime: oci,
+  });
+  const oci = (preflight: any, extra = {}) => ({
+    mode: "separate",
+    expected: {
+      path: "/usr/local/libexec/cocalc/crun",
+      sha256: "d".repeat(64),
+    },
+    preflight,
+    last_start: null,
+    ...extra,
+  });
+  const conditions = (r: HostIntegrityRow) =>
+    summarizeHostIntegrity([r], NOW).conditions.filter(
+      (c) => c.kind === "oci-runtime",
+    );
+
+  it("is critical when a separate host refuses starts, with the reasons", () => {
+    const [c] = conditions(
+      row(
+        oci({
+          status: "refused",
+          reasons: ["runtime-digest", "runtime-override"],
+          checked_at: ago(0),
+        }),
+      ),
+    );
+    expect(c.level).toBe("critical");
+    expect(c.subject).toBe("Host integrity: h1: OCI runtime refused");
+    expect(c.facts[0]).toContain("reason: runtime-digest,runtime-override");
+  });
+
+  it("says whether the mismatched container was stopped", () => {
+    const [c] = conditions(
+      row(
+        oci(
+          {
+            status: "refused",
+            reasons: ["runtime-mismatch"],
+            checked_at: ago(0),
+          },
+          { last_start: { matched: false, container_stopped: "unknown" } },
+        ),
+      ),
+    );
+    expect(c.facts[0]).toContain("container stopped: unknown");
+  });
+
+  it("is silent when verified, on keep-id, when stale, and drops odd reasons", () => {
+    expect(
+      conditions(row(oci({ status: "verified", checked_at: ago(0) }))),
+    ).toEqual([]);
+    expect(
+      conditions(row({ mode: "keep-id", keepid_observed: "podman-default" })),
+    ).toEqual([]);
+    expect(
+      conditions(
+        row(
+          oci({
+            status: "refused",
+            reasons: ["runtime-digest"],
+            checked_at: ago(60 * 60_000),
+          }),
+        ),
+      ),
+    ).toEqual([]);
+    const [c] = conditions(
+      row(
+        oci({
+          status: "refused",
+          reasons: ["<b>x</b>", 7],
+          checked_at: ago(0),
+        }),
+      ),
+    );
+    expect(c.facts[0]).toContain("reason: unknown");
+  });
+
+  it("is a reporting subject of a reporting host, so it clears", () => {
+    const summary = summarizeHostIntegrity(
+      [row(oci({ status: "verified", checked_at: ago(0) }))],
+      NOW,
+    );
+    expect(summary.reporting_subjects).toContain(
+      "Host integrity: h1: OCI runtime refused",
+    );
+  });
+});

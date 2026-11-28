@@ -119,7 +119,19 @@ import {
 } from "./runtime-host";
 import { checkDaemonStateAfterSeparateStart } from "./runtime-hardening";
 import { keepIdUsernsArgs, type RuntimeIdentity } from "./runtime-identity";
-import { projectLaunchPolicy } from "./podman-launch";
+import {
+  hostRuntimeUidMode,
+  policyRuntimeArgs,
+  projectLaunchPolicy,
+} from "./podman-launch";
+import {
+  noteKeepIdRuntime,
+  OciRuntimeUnavailableError,
+  ociRuntimeHeldProject,
+  REAL_POST_START_DEPS,
+  requireOciRuntimeForStart,
+  verifyStartedRuntime,
+} from "./oci-runtime";
 import { mintPodmanLauncher } from "@cocalc/backend/podman/launcher-mint";
 import { scheduleRuntimeUidCheck } from "./runtime-uid-monitor";
 import { projectPoolCgroupPath } from "./project-pool-cgroup";
@@ -989,6 +1001,8 @@ type StartedContainerRuntime = {
   init_pid: number;
   conmon_pid: number;
   sandbox_path?: string;
+  // what Podman's database records (an observation, not evidence)
+  oci_runtime?: string;
 };
 
 async function inspectStartedContainerRuntime(
@@ -1001,7 +1015,7 @@ async function inspectStartedContainerRuntime(
       [
         "inspect",
         "--format",
-        "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}",
+        "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}|{{.OCIRuntime}}",
         name,
       ],
       { timeout: timeoutS },
@@ -1009,11 +1023,13 @@ async function inspectStartedContainerRuntime(
   } catch {
     return undefined;
   }
-  const [running, initPidText, conmonPidText, sandboxPath = ""] = `${
-    stdout ?? ""
-  }`
-    .trim()
-    .split("|", 4);
+  const [
+    running,
+    initPidText,
+    conmonPidText,
+    sandboxPath = "",
+    ociRuntime = "",
+  ] = `${stdout ?? ""}`.trim().split("|", 5);
   if (running !== "true") return undefined;
   const initPid = Number(initPidText);
   const conmonPid = Number(conmonPidText);
@@ -1031,6 +1047,7 @@ async function inspectStartedContainerRuntime(
     init_pid: initPid,
     conmon_pid: conmonPid,
     ...(sandboxPath ? { sandbox_path: sandboxPath } : {}),
+    ...(ociRuntime ? { oci_runtime: ociRuntime } : {}),
   };
 }
 
@@ -2458,6 +2475,16 @@ async function startUnlocked(
           sharedScratch: sharedScratchMount?.source,
         }),
     );
+    // The pinned OCI runtime (oci-runtime.ts): on a separate (or invalid)
+    // host, checked here before any podman create, refusing with the reason.
+    const uidState = hostRuntimeUidMode().state;
+    if (uidState !== "keep-id") {
+      await timings.measure(
+        "check_oci_runtime",
+        async () =>
+          await requireOciRuntimeForStart(project_id, { mode: uidState }),
+      );
+    }
     // The launch gate: a host configured for separate (or misconfigured)
     // refuses here, before any mount or podman create, instead of starting
     // the project as keep-id.
@@ -2699,12 +2726,17 @@ async function startUnlocked(
 
     const args: string[] = [];
     args.push("create");
-    args.push(
-      ...(await timings.measure(
+    // a separate host: exactly the policy's pinned runtime; keep-id: today's
+    // choice, reported
+    const pinnedRuntime = policyRuntimeArgs(launchPolicy);
+    const runtimeArgs =
+      pinnedRuntime ??
+      (await timings.measure(
         "resolve_podman_runtime",
         async () => await podmanRuntimeArgs(),
-      )),
-    );
+      ));
+    if (pinnedRuntime == null) noteKeepIdRuntime(runtimeArgs);
+    args.push(...runtimeArgs);
     // Podman 4.9 cannot reliably enforce rootless per-container limits on the
     // production cgroup layout. Keep it from moving descendants out of the
     // root-owned aggregate pool; the pre-exec launcher provides containment.
@@ -2947,6 +2979,24 @@ async function startUnlocked(
           : `project container ${name} exited before reporting a running state${detail ? `\n${detail}` : ""}`,
       );
     }
+    if (launchPolicy.runtime != null) {
+      // conmon was told to run exactly the pinned runtime, which is still the
+      // verified file; otherwise the container is stopped without running
+      // any runtime (no podman rm here) and the host refuses further starts
+      const last = await timings.measure(
+        "verify_oci_runtime",
+        async () =>
+          await verifyStartedRuntime({
+            project_id,
+            init_pid: runtime.init_pid,
+            conmon_pid: runtime.conmon_pid,
+            inspect_oci_runtime: runtime.oci_runtime,
+            deps: REAL_POST_START_DEPS(),
+          }),
+      );
+      if (last.matched !== true)
+        throw new OciRuntimeUnavailableError(["runtime-mismatch"]);
+    }
     try {
       await timings.measure(
         "finalize_project_cgroup",
@@ -3068,6 +3118,13 @@ export async function stop(opts: { project_id?: string; force?: boolean }) {
 
 async function stopUnlocked({ project_id }: { project_id: string }) {
   logger.debug("stop", { project_id });
+  if (ociRuntimeHeldProject() === project_id) {
+    // podman stop/rm would run the container's recorded runtime, the one
+    // that failed the check: removing it is an operator step
+    throw Error(
+      "this project's container was started with an unexpected runtime and was stopped without it; an operator removes it after fixing the runtime",
+    );
+  }
   if (stopping.has(project_id) || starting.has(project_id)) {
     return;
   }

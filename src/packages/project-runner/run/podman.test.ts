@@ -115,6 +115,18 @@ const mockProjectHasViews = jest.fn(async () => false);
 const mockUmountProjectViews = jest.fn(async () => {});
 
 // the runtime uid monitor reads the real /proc: not in these tests
+// The pinned-runtime checks read the host's files and /proc: here they are
+// stubs (oci-runtime.test.ts tests them), recording what the start asked.
+import { OCI_RUNTIME_PATH, OciRuntimeUnavailableError } from "./oci-runtime";
+const mockRequireOciRuntime = jest.fn(async (..._args: any[]) => {});
+const mockVerifyStartedRuntime = jest.fn(async (..._args: any[]) => ({
+  matched: true,
+}));
+jest.mock("./oci-runtime", () => ({
+  ...jest.requireActual("./oci-runtime"),
+  requireOciRuntimeForStart: (...args: any[]) => mockRequireOciRuntime(...args),
+  verifyStartedRuntime: (...args: any[]) => mockVerifyStartedRuntime(...args),
+}));
 jest.mock("./runtime-uid-monitor", () => ({
   scheduleRuntimeUidCheck: jest.fn(),
 }));
@@ -193,6 +205,24 @@ import {
 } from "./podman";
 
 describe("project-runner Podman runtime selection", () => {
+  // keep-id hosts keep exactly today's chain (the pinned runtime is only
+  // for separate hosts)
+  it("takes COCALC_PODMAN_RUNTIME as given, and default as no --runtime", async () => {
+    try {
+      process.env.COCALC_PODMAN_RUNTIME = "/opt/x/crun";
+      await expect(podmanRuntimeArgs()).resolves.toEqual([
+        "--runtime",
+        "/opt/x/crun",
+      ]);
+      process.env.COCALC_PODMAN_RUNTIME = "runc";
+      await expect(podmanRuntimeArgs()).resolves.toEqual(["--runtime", "runc"]);
+      process.env.COCALC_PODMAN_RUNTIME = "default";
+      await expect(podmanRuntimeArgs()).resolves.toEqual([]);
+    } finally {
+      delete process.env.COCALC_PODMAN_RUNTIME;
+    }
+  });
+
   it("uses crun from the active CoCalc container runtime", async () => {
     const current = await mkdtemp("/tmp/cocalc-container-runtime-");
     try {
@@ -269,7 +299,7 @@ function mockProjectStartPodman(project_id: string) {
     if (
       args[0] === "inspect" &&
       args.includes(
-        "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}",
+        "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}|{{.OCIRuntime}}",
       ) &&
       args.includes(name)
     ) {
@@ -1292,7 +1322,7 @@ describe("project-runner podman orphan fallback", () => {
 
   describe("checking that a started container is running", () => {
     const runningFormat =
-      "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}";
+      "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}|{{.OCIRuntime}}";
     let skew = 0;
     let dateNowSpy: jest.SpyInstance;
     beforeEach(() => {
@@ -1666,6 +1696,69 @@ describe("project-runner podman orphan fallback", () => {
       expect(args.some((a) => `${a}`.startsWith("--userns=keep-id"))).toBe(
         false,
       );
+    });
+
+    it("passes exactly the pinned runtime, checks it first, and verifies the start", async () => {
+      mockRequireOciRuntime.mockClear();
+      mockVerifyStartedRuntime.mockClear();
+      await startProject();
+      const args = createArgs();
+      const i = args.indexOf("--runtime");
+      expect(args[i + 1]).toBe(OCI_RUNTIME_PATH);
+      expect(args.filter((a) => a === "--runtime")).toHaveLength(1);
+      expect(mockRequireOciRuntime).toHaveBeenCalledWith(project1, {
+        mode: "separate",
+      });
+      expect(mockVerifyStartedRuntime).toHaveBeenCalledWith(
+        expect.objectContaining({ project_id: project1 }),
+      );
+    });
+
+    it.each([
+      "runtime-missing",
+      "runtime-symlink",
+      "runtime-not-regular",
+      "runtime-owner",
+      "runtime-mode",
+      "runtime-ancestor",
+      "runtime-writable",
+      "runtime-digest",
+      "runtime-override",
+      "runtime-by-name",
+      "runtime-mismatch",
+    ] as const)(
+      "refuses before any create when the pinned runtime isn't verified (%s)",
+      async (reason) => {
+        mockRequireOciRuntime.mockImplementationOnce(async () => {
+          throw new OciRuntimeUnavailableError([reason]);
+        });
+        await expect(startProject()).rejects.toThrow(
+          "This host can't start projects right now",
+        );
+        expect(
+          mockPodman.mock.calls.some(([args]) =>
+            ["create", "run"].includes((args as string[])[0]),
+          ),
+        ).toBe(false);
+        expect(mountRootFs).not.toHaveBeenCalled();
+      },
+    );
+
+    it("after a post-start mismatch, runs no podman rm and refuses the start", async () => {
+      mockVerifyStartedRuntime.mockImplementationOnce(async () => ({
+        matched: false,
+      }));
+      await expect(startProject()).rejects.toThrow(
+        "This host can't start projects right now",
+      );
+      const afterCreate = mockPodman.mock.calls
+        .map(([args]) => args as string[])
+        .slice(
+          mockPodman.mock.calls.findIndex(
+            ([args]) => (args as string[])[0] === "create",
+          ),
+        );
+      expect(afterCreate.some((args) => args[0] === "rm")).toBe(false);
     });
 
     // A host configured for separate never starts a project as keep-id: the

@@ -92,6 +92,53 @@ describe("checkPodmanLaunch", () => {
       );
   });
 
+  it("a policy with a runtime binds create/run to exactly that runtime", () => {
+    const P = "/usr/local/libexec/cocalc/crun";
+    const pinned = (verb: "create" | "run") =>
+      mintPodmanLaunchPolicy({
+        kind: "project",
+        verb,
+        usernsArgs: KEEP_ID,
+        runtime: P,
+      });
+    for (const verb of ["create", "run"] as const) {
+      expect(() =>
+        checkPodmanLaunch(
+          [verb, ...KEEP_ID, "--runtime", P, "img"],
+          pinned(verb),
+        ),
+      ).not.toThrow();
+      expect(() =>
+        checkPodmanLaunch(
+          [verb, ...KEEP_ID, `--runtime=${P}`, "img"],
+          pinned(verb),
+        ),
+      ).not.toThrow();
+      for (const runtime of [
+        [],
+        ["--runtime", "crun"],
+        ["--runtime", "runc"],
+        ["--runtime", "/usr/bin/crun"],
+        ["--runtime", P, "--runtime", P],
+        ["--runtime", P, `--runtime=${P}`],
+        ["--runtime=/opt/x/crun"],
+      ])
+        expect(() =>
+          checkPodmanLaunch(
+            [verb, ...KEEP_ID, ...runtime, "img"],
+            pinned(verb),
+          ),
+        ).toThrow(/exactly the launch policy's OCI runtime/);
+    }
+    // without a pinned runtime (keep-id) nothing changes
+    expect(() =>
+      checkPodmanLaunch(
+        ["create", ...KEEP_ID, "--runtime", "crun", "img"],
+        policy("create"),
+      ),
+    ).not.toThrow();
+  });
+
   it("an empty policy allows no user namespace flags at all", () => {
     expect(() =>
       checkPodmanLaunch(["run", "--rm", "img"], policy("run", [])),

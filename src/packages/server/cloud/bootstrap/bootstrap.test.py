@@ -61,6 +61,10 @@ bootstrap.configure_host_integrity_watch = _only_with_temp_paths(
 bootstrap.configure_btrfs_scrub = _only_with_temp_paths(
     REAL_CONFIGURE_BTRFS_SCRUB, {"script_path", "service_path", "timer_path"}
 )
+# install_oci_runtime writes /usr/local/libexec/cocalc/crun: never from a
+# whole-reconcile test (OciRuntimeInstallTest calls the real one with temp paths).
+REAL_INSTALL_OCI_RUNTIME = bootstrap.install_oci_runtime
+bootstrap.install_oci_runtime = lambda *_args, **_kwargs: None
 # update_fstab always writes /etc/fstab (no path parameter): never from tests.
 REAL_UPDATE_FSTAB = bootstrap.update_fstab
 bootstrap.update_fstab = lambda *_args, **_kwargs: None
@@ -16475,6 +16479,221 @@ class PersistTmpfilesTest(unittest.TestCase):
         self.assertIsNotNone(pattern.search("[Service]\nRuntimeDirectory=x\n"))  # can fail
         self.assertIsNone(pattern.search(source))
 
+class OciRuntimeInstallTest(unittest.TestCase):
+    """The root step for the pinned crun (option A): one open of the archive,
+    every member checked, the copy hashed against the pinned digest."""
+
+    CRUN = b"\x7fELF pretend crun\n" * 64
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.dest = self.base / "libexec" / "cocalc" / "crun"
+        self.dest.parent.parent.mkdir()
+        self.expected = hashlib.sha256(self.CRUN).hexdigest()
+
+    def archive(self, members) -> Path:
+        """members: (name, kind, data) with kind file, dir, symlink or hardlink."""
+        path = self.base / f"container-runtime-{len(list(self.base.iterdir()))}.tar.xz"
+        with tarfile.open(path, mode="w:xz") as archive:
+            for name, kind, data in members:
+                info = tarfile.TarInfo(name)
+                info.mode = 0o755
+                if kind == "dir":
+                    info.type = tarfile.DIRTYPE
+                    archive.addfile(info)
+                elif kind == "symlink":
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = "/usr/bin/crun"
+                    archive.addfile(info)
+                elif kind == "hardlink":
+                    info.type = tarfile.LNKTYPE
+                    info.linkname = "container-runtime/bin/other"
+                    archive.addfile(info)
+                else:
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+        return path
+
+    def real_layout(self, crun=None):
+        return [
+            ("container-runtime", "dir", None),
+            ("container-runtime/bin", "dir", None),
+            ("container-runtime/bin/conmon", "file", b"conmon"),
+            ("container-runtime/bin/crun", "file", crun or self.CRUN),
+            ("container-runtime/bin/other", "file", b"other"),
+        ]
+
+    def install(self, archive: Path, **kwargs):
+        opts = dict(
+            archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+            expected=self.expected,
+            destination=self.dest,
+            owner_uid=os.geteuid(),
+            owner_gid=os.getegid(),
+            trusted_parents=lambda _path: True,
+        )
+        opts.update(kwargs)
+        return bootstrap.install_oci_runtime_from_archive(archive, **opts)
+
+    def assertRefused(self, members, pattern: str) -> None:
+        with self.assertRaisesRegex(RuntimeError, pattern):
+            self.install(self.archive(members))
+        self.assertFalse(self.dest.exists())
+        if self.dest.parent.exists():
+            self.assertEqual(list(self.dest.parent.iterdir()), [])
+
+    def test_installs_the_real_layout_once(self) -> None:
+        self.assertTrue(self.install(self.archive(self.real_layout())))
+        self.assertEqual(self.dest.read_bytes(), self.CRUN)
+        self.assertEqual(stat.S_IMODE(self.dest.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(self.dest.parent.stat().st_mode), 0o755)
+        self.assertEqual(sorted(p.name for p in self.dest.parent.iterdir()), ["crun"])
+        # already the pinned crun: nothing is rewritten
+        inode = self.dest.stat().st_ino
+        self.assertFalse(self.install(self.archive(self.real_layout())))
+        self.assertEqual(self.dest.stat().st_ino, inode)
+
+    def test_replaces_a_wrong_crun(self) -> None:
+        self.dest.parent.mkdir(mode=0o755)
+        os.chmod(self.dest.parent, 0o755)
+        self.dest.write_bytes(b"not crun")
+        os.chmod(self.dest, 0o755)
+        self.assertTrue(self.install(self.archive(self.real_layout())))
+        self.assertEqual(self.dest.read_bytes(), self.CRUN)
+
+    def test_refuses_a_top_level_bin_crun(self) -> None:
+        self.assertRefused([("bin", "dir", None), ("bin/crun", "file", self.CRUN)], "exactly one")
+
+    def test_refuses_two_cruns_including_a_dot_slash_alias(self) -> None:
+        crun = ("container-runtime/bin/crun", "file", self.CRUN)
+        self.assertRefused(self.real_layout() + [crun], "twice")
+        self.assertRefused(
+            self.real_layout() + [("./container-runtime/bin/crun", "file", self.CRUN)],
+            "bad member name",
+        )
+
+    def test_refuses_bad_member_names(self) -> None:
+        for name in (
+            "container-runtime/../bin/crun",
+            "/container-runtime/bin/crun",
+            "container-runtime//bin/crun",
+            "container-runtime/./bin/crun",
+        ):
+            with self.subTest(name=name):
+                self.assertRefused(self.real_layout() + [(name, "file", b"x")], "bad member name")
+
+    def test_refuses_a_link_or_oversize_crun(self) -> None:
+        layout = [m for m in self.real_layout() if m[0] != "container-runtime/bin/crun"]
+        for kind in ("symlink", "hardlink"):
+            with self.subTest(kind=kind):
+                self.assertRefused(
+                    layout + [("container-runtime/bin/crun", kind, None)], "not a regular file"
+                )
+        with mock.patch.object(bootstrap, "OCI_RUNTIME_MAX_BYTES", 16):
+            self.assertRefused(self.real_layout(), "too large")
+
+    def test_refuses_a_crun_that_is_not_the_pinned_digest(self) -> None:
+        self.assertRefused(self.real_layout(crun=b"another crun"), "not the pinned crun")
+
+    def test_refuses_an_archive_with_another_checksum_or_behind_a_link(self) -> None:
+        archive = self.archive(self.real_layout())
+        with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+            self.install(archive, archive_sha256="0" * 64)
+        link = self.base / "link.tar.xz"
+        link.symlink_to(archive)
+        with self.assertRaises(OSError):
+            self.install(link)
+        self.assertFalse(self.dest.exists())
+
+    def test_refuses_a_destination_directory_in_another_shape(self) -> None:
+        archive = self.archive(self.real_layout())
+        self.dest.parent.mkdir()
+        os.chmod(self.dest.parent, 0o755)
+        # not root-owned (the default owner is root)
+        with self.assertRaisesRegex(RuntimeError, "is not 0:0 0755"):
+            self.install(archive, owner_uid=0, owner_gid=0)
+        os.chmod(self.dest.parent, 0o775)
+        with self.assertRaisesRegex(RuntimeError, "0755"):
+            self.install(archive)
+        os.rmdir(self.dest.parent)
+        self.dest.parent.symlink_to(self.base)
+        with self.assertRaisesRegex(RuntimeError, "not a directory"):
+            self.install(archive)
+        self.dest.parent.unlink()
+        # a directory above that isn't root-owned
+        with self.assertRaisesRegex(RuntimeError, "isn't root-owned"):
+            self.install(archive, trusted_parents=None)
+
+    def test_opens_the_archive_exactly_once(self) -> None:
+        archive = self.archive(self.real_layout())
+        real_open = os.open
+        opened = []
+
+        def spy(path, *args, **kwargs):
+            if str(path) == str(archive):
+                opened.append(path)
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(bootstrap.os, "open", spy), mock.patch(
+            "builtins.open", side_effect=AssertionError("open by path")
+        ):
+            self.assertTrue(self.install(archive))
+        self.assertEqual(len(opened), 1)
+
+    def test_the_pinned_digest_is_the_repository_pins_file(self) -> None:
+        source = Path(__file__).resolve().parents[3] / "backend" / "podman" / "container-runtime-pins.json"
+        raw = source.read_bytes()
+        self.assertEqual(bootstrap.CONTAINER_RUNTIME_PINS, json.loads(raw))
+        generated = (Path(__file__).resolve().parent / "bootstrap.py").read_bytes()
+        quote = b"'" * 3
+        self.assertIn(b"CONTAINER_RUNTIME_PINS = json.loads(r" + quote + raw + quote + b")", generated)
+        pins = json.loads(raw)["crun"]["sha256"]
+        self.assertEqual(bootstrap.pinned_crun_sha256("x86_64"), pins["amd64"])
+        self.assertEqual(bootstrap.pinned_crun_sha256("aarch64"), pins["arm64"])
+        with self.assertRaisesRegex(RuntimeError, "no pinned crun"):
+            bootstrap.pinned_crun_sha256("riscv64")
+        self.assertEqual(str(bootstrap.OCI_RUNTIME_PATH), "/usr/local/libexec/cocalc/crun")
+
+    def test_a_failure_fails_bootstrap_only_on_a_separate_host(self) -> None:
+        cfg = make_cfg(self.tmp.name)
+        bundle = replace(
+            cfg.tools_bundle, url="https://example.invalid/c.tar.xz", sha256="a" * 64,
+            remote=str(self.base / "missing.tar.xz"),
+        )
+        failing = mock.patch.object(
+            bootstrap, "install_oci_runtime_from_archive",
+            side_effect=RuntimeError("not the pinned crun"),
+        )
+        with failing:
+            REAL_INSTALL_OCI_RUNTIME(replace(cfg, project_runtime_uid_mode="keep-id"), bundle)
+            with self.assertRaisesRegex(RuntimeError, "not the pinned crun"):
+                REAL_INSTALL_OCI_RUNTIME(replace(cfg, project_runtime_uid_mode="separate"), bundle)
+        self.assertIn("could not install the pinned crun", Path(cfg.log_file).read_text())
+
+    def test_downloads_the_archive_when_it_is_missing_or_older(self) -> None:
+        cfg = replace(make_cfg(self.tmp.name), project_runtime_uid_mode="separate")
+        bundle = replace(
+            cfg.tools_bundle, url="https://example.invalid/c.tar.xz", sha256="a" * 64,
+            remote=str(self.base / "c.tar.xz"),
+        )
+        calls = []
+
+        def install(*_args, **_kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("container runtime bundle checksum mismatch")
+            return True
+
+        with mock.patch.object(bootstrap, "install_oci_runtime_from_archive", install), mock.patch.object(
+            bootstrap, "download_file"
+        ) as download:
+            REAL_INSTALL_OCI_RUNTIME(cfg, bundle)
+        download.assert_called_once_with(cfg, bundle.url, bundle.remote)
+        self.assertEqual(len(calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
+

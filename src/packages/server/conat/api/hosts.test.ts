@@ -8597,6 +8597,11 @@ describe("hosts.listHosts bootstrap normalization", () => {
               last_seen: new Date("2026-04-01T21:03:00Z"),
               metadata: {
                 owner: ACCOUNT_ID,
+                runtime_uid_mode: { mode: "separate", reason: "configured" },
+                oci_runtime: {
+                  mode: "separate",
+                  preflight: { status: "verified" },
+                },
                 observed_components: [
                   {
                     component: "conat-router",
@@ -8683,6 +8688,29 @@ describe("hosts.listHosts bootstrap normalization", () => {
         { target_type: "component", target: "project-host" },
       ],
     });
+  });
+
+  it("reports the runtime uid mode and OCI runtime to the admin view only", async () => {
+    const { listHosts } = await import("./hosts");
+    const [admin] = await listHosts({
+      account_id: ACCOUNT_ID,
+      admin_view: true,
+    });
+    expect(admin.runtime_uid_mode).toEqual({
+      mode: "separate",
+      reason: "configured",
+    });
+    expect(admin.oci_runtime).toEqual({
+      mode: "separate",
+      preflight: { status: "verified" },
+    });
+    // the owner, without the admin view
+    isAdminMock = jest.fn(async () => false);
+    const [owner] = await listHosts({ account_id: ACCOUNT_ID, catalog: true });
+    expect(owner.id).toBe(HOST_ID);
+    expect(owner).not.toHaveProperty("runtime_uid_mode");
+    expect(owner).not.toHaveProperty("oci_runtime");
+    expect(JSON.stringify(owner)).not.toMatch(/oci_runtime|preflight/);
   });
 
   it("uses a lightweight admin-only listing for route health", async () => {
@@ -10273,15 +10301,17 @@ describe("hosts.recordAgentTurnUsage", () => {
     expect(rows[0].host_id).toBe(HOST_UUID);
     // One authorization query for the owner/project pair, one for OTHER.
     expect(
-      queryMock.mock.calls.filter(([sql]) => sql.includes("SELECT owning_bay_id")),
+      queryMock.mock.calls.filter(([sql]) =>
+        sql.includes("SELECT owning_bay_id"),
+      ),
     ).toHaveLength(2);
   });
 
   it("bounds a report and requires a host", async () => {
     const { recordAgentTurnUsage } = await import("./hosts");
-    await expect(
-      recordAgentTurnUsage({ reports: [] } as any),
-    ).rejects.toThrow("host_id");
+    await expect(recordAgentTurnUsage({ reports: [] } as any)).rejects.toThrow(
+      "host_id",
+    );
     await expect(
       recordAgentTurnUsage({
         host_id: HOST_UUID,

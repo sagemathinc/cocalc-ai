@@ -58,6 +58,7 @@ import {
 import { invalidateBackupConfigReply } from "./backup-profile";
 import { getHostIntegrity, refreshHostIntegrity } from "./host-integrity";
 import { runtimeUidModeHeartbeat } from "@cocalc/project-runner/run/runtime-hardening";
+import { ociRuntimeReport } from "@cocalc/project-runner/run/oci-runtime";
 import { getInstalledRuntimeArtifacts, getSoftwareVersions } from "./software";
 import { getBootstrapLifecycle } from "./bootstrap-lifecycle";
 import { upgradeSoftware } from "./upgrade";
@@ -2243,6 +2244,7 @@ export async function startMasterRegistration({
         bees: fileServerStatus?.bees,
         host_integrity: getHostIntegrity(),
         runtime_uid_mode: runtimeUidModeHeartbeat(),
+        oci_runtime: ociRuntimeReport(),
         observed_components: observedComponents,
         rootfs_scanner: rootfsScanner,
         software: versions,

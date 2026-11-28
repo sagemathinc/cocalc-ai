@@ -184,7 +184,9 @@ def run_reconcile(cfg: BootstrapConfig, restart_if_changed: bool = False) -> int
             report_bootstrap_status(
                 cfg, "running", "Installing container runtime"
             )
-            extract_bundle(cfg, cfg.container_runtime_bundle)
+            install_oci_runtime(
+                cfg, extract_bundle(cfg, cfg.container_runtime_bundle)
+            )
         # stopped before the config changes, so no root podman runs meanwhile
         disable_root_podman_units(cfg)
         configure_podman(cfg)
@@ -379,7 +381,9 @@ def main(argv: list[str]) -> int:
                     "container_runtime_bundle" in only
                     and cfg.container_runtime_bundle is not None
                 ):
-                    extract_bundle(cfg, cfg.container_runtime_bundle)
+                    install_oci_runtime(
+                        cfg, extract_bundle(cfg, cfg.container_runtime_bundle)
+                    )
                 if "project_bundle" in only:
                     extract_bundle(cfg, cfg.project_bundle)
                 if "tools_bundle" in only:

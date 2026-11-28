@@ -188,6 +188,15 @@ export function hostReportFixture(): Record<string, unknown> {
       reason: "configured",
       sidecars: true,
     },
+    oci_runtime: {
+      mode: "separate",
+      expected: {
+        path: "/usr/local/libexec/cocalc/crun",
+        sha256: "d".repeat(64),
+      },
+      preflight: { status: "verified", checked_at: "2026-11-28T00:00:00.000Z" },
+      last_start: null,
+    },
     observed_components: Array.from({ length: 20 }, (_, i) => ({
       component: `component-${i}`,
       state: "running",
@@ -633,7 +642,7 @@ export const REVIEWED_METADATA_WRITE_TEMPLATES: readonly string[] = [
   // WRITE: keys visible in the SQL: SELECT metadata->>'desired_state' AS desired_state, desired_stat
   "server/hosts/desired-state.ts#ffded3c8891df156cc8df3319de6f79d69a17682e5ed7934181cf7ae12d1c9f1",
   // READ (pinned because detection is over-inclusive): SELECT id, name, metadata->'host_integrity' AS integrity, metada
-  "server/hosts/host-integrity-health.ts#4800a90146c4fc7d8911172a06a27bc1e777b1e39e47eec995458bb9d608ccc1",
+  "server/hosts/host-integrity-health.ts#98bf3d86453c9537826e1cde2b2c01fdf0fb5b972883de02c747ae0497139430",
   // READ (pinned because detection is over-inclusive): SELECT id AS host_id, name AS host_name, metadata->'metrics'->'c
   "server/hosts/kernel-hardening-health.ts#4428d73dd9847a65e5d24b47f2b70ebd9d1909cab1ebfdedccaa690eb39b2c69",
   // DYNAMIC (G2a; ${FENCED_STATES_SQL} in WHERE): writes the maintenance column, not metadata

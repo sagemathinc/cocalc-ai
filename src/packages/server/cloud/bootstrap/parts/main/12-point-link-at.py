@@ -103,6 +103,242 @@ def install_privileged_tool_binaries(
     )
 
 
+# The pinned crun (version and per-arch sha256), embedded from
+# src/packages/backend/podman/container-runtime-pins.json: the daemon checks
+# the copy installed below against the same digest.
+CONTAINER_RUNTIME_PINS = json.loads(r'''
+@@bootstrap-include embedded/container-runtime-pins.json@@
+''')
+# The one OCI runtime a separate-uid host runs projects with. Root-owned, so
+# the runtime user (who owns everything else of Podman's) can't replace it.
+OCI_RUNTIME_PATH = Path("/usr/local/libexec/cocalc/crun")
+OCI_RUNTIME_MEMBER = "container-runtime/bin/crun"
+OCI_RUNTIME_MAX_BYTES = 32 * 1024 * 1024
+OCI_RUNTIME_ARCHES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+
+
+def pinned_crun_sha256(machine: str | None = None) -> str:
+    arch = OCI_RUNTIME_ARCHES.get(machine or os.uname().machine)
+    value = CONTAINER_RUNTIME_PINS["crun"]["sha256"].get(arch or "")
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise RuntimeError(f"no pinned crun digest for {machine or os.uname().machine}")
+    return value
+
+
+def _hash_fd(fd: int) -> str:
+    h = hashlib.sha256()
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        chunk = os.read(fd, 1024 * 1024)
+        if not chunk:
+            return h.hexdigest()
+        h.update(chunk)
+
+
+def open_oci_runtime_dir(
+    path: Path, *, owner_uid: int = 0, owner_gid: int = 0, trusted_parents=None
+) -> int:
+    """A descriptor of P's directory: created owner:owner 0755 if absent;
+    refused if it exists in any other shape or a directory above it isn't
+    root-owned and unwritable by others."""
+    trusted_parents = trusted_parents or root_owned_parents
+    if not trusted_parents(path):
+        raise RuntimeError(f"a directory above {path} isn't root-owned")
+    try:
+        os.mkdir(path, 0o700)
+        created = True
+    except FileExistsError:
+        created = False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as err:
+        raise RuntimeError(f"{path} is not a directory: {err.strerror}") from None
+    try:
+        if created:
+            os.fchown(fd, owner_uid, owner_gid)
+            os.fchmod(fd, 0o755)
+        st = os.fstat(fd)
+        if (
+            st.st_uid != owner_uid
+            or st.st_gid != owner_gid
+            or stat.S_IMODE(st.st_mode) != 0o755
+        ):
+            raise RuntimeError(
+                f"{path} exists, but is not {owner_uid}:{owner_gid} 0755; not installing crun"
+            )
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def installed_oci_runtime_ok(dirfd: int, name: str, expected: str, owner_uid: int = 0) -> bool:
+    """P is a regular owner-owned 0755 file (not a link) with digest D."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        return (
+            stat.S_ISREG(st.st_mode)
+            and st.st_uid == owner_uid
+            and stat.S_IMODE(st.st_mode) == 0o755
+            and st.st_nlink == 1
+            and _hash_fd(fd) == expected
+        )
+    finally:
+        os.close(fd)
+
+
+def crun_member(archive: tarfile.TarFile) -> tarfile.TarInfo:
+    """The one container-runtime/bin/crun of the archive, after walking every
+    member: no absolute, "..", "." or empty component, no "./" prefix, no
+    duplicates, and crun a regular file within the size bound."""
+    seen: set[str] = set()
+    found: list[tarfile.TarInfo] = []
+    for member in archive:
+        name = member.name
+        components = name.split("/")
+        if (
+            not name
+            or name.startswith("/")
+            or name.startswith("./")
+            or any(c in ("", ".", "..") for c in components)
+        ):
+            raise RuntimeError(f"container runtime bundle has a bad member name {name!r}")
+        if name in seen:
+            raise RuntimeError(f"container runtime bundle has {name!r} twice")
+        seen.add(name)
+        if name == OCI_RUNTIME_MEMBER:
+            found.append(member)
+    if len(found) != 1:
+        raise RuntimeError(f"container runtime bundle must contain exactly one {OCI_RUNTIME_MEMBER}")
+    member = found[0]
+    if not member.isreg():
+        raise RuntimeError(f"{OCI_RUNTIME_MEMBER} in the container runtime bundle is not a regular file")
+    if member.size > OCI_RUNTIME_MAX_BYTES:
+        raise RuntimeError(f"{OCI_RUNTIME_MEMBER} in the container runtime bundle is too large")
+    return member
+
+
+def install_oci_runtime_from_archive(
+    archive_path: Path | str,
+    *,
+    archive_sha256: str,
+    expected: str,
+    destination: Path = OCI_RUNTIME_PATH,
+    owner_uid: int = 0,
+    owner_gid: int = 0,
+    trusted_parents=None,
+) -> bool:
+    """Install crun from the container runtime bundle as a root-owned P.
+
+    The archive is opened once, without following a link, and everything
+    (its digest, the member walk, the copy) reads that one descriptor. The
+    copy is hashed while it is written and must be the pinned digest
+    `expected`: that, not the bundle, is the authority. Returns True if P
+    was (re)written, False if it already was the pinned crun."""
+    dirfd = open_oci_runtime_dir(
+        destination.parent,
+        owner_uid=owner_uid,
+        owner_gid=owner_gid,
+        trusted_parents=trusted_parents,
+    )
+    try:
+        if installed_oci_runtime_ok(dirfd, destination.name, expected, owner_uid):
+            return False
+        fd = os.open(archive_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise RuntimeError("container runtime bundle is not a regular file")
+            if _hash_fd(fd) != archive_sha256.strip().lower():
+                raise RuntimeError("container runtime bundle checksum mismatch")
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), "rb") as handle, tarfile.open(fileobj=handle, mode="r:xz") as archive:
+                member = crun_member(archive)
+                source = archive.extractfile(member)
+                if source is None:
+                    raise RuntimeError(f"could not read {OCI_RUNTIME_MEMBER}")
+                tmp: str | None = f".{destination.name}.{os.getpid()}.{os.urandom(4).hex()}"
+                out = os.open(
+                    tmp,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=dirfd,
+                )
+                try:
+                    h = hashlib.sha256()
+                    written = 0
+                    try:
+                        while True:
+                            chunk = source.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > OCI_RUNTIME_MAX_BYTES:
+                                raise RuntimeError(f"{OCI_RUNTIME_MEMBER} is too large")
+                            h.update(chunk)
+                            os.write(out, chunk)
+                        if h.hexdigest() != expected:
+                            raise RuntimeError(
+                                f"{OCI_RUNTIME_MEMBER} in the container runtime bundle is not the pinned crun"
+                            )
+                        os.fsync(out)
+                        os.fchown(out, owner_uid, owner_gid)
+                        os.fchmod(out, 0o755)
+                    finally:
+                        os.close(out)
+                    os.rename(tmp, destination.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+                    tmp = None
+                finally:
+                    source.close()
+                    if tmp is not None:
+                        try:
+                            os.unlink(tmp, dir_fd=dirfd)
+                        except OSError:
+                            pass
+        finally:
+            os.close(fd)
+        os.fsync(dirfd)
+        if not installed_oci_runtime_ok(dirfd, destination.name, expected, owner_uid):
+            raise RuntimeError(f"{destination} is not the pinned crun after installing it")
+        return True
+    finally:
+        os.close(dirfd)
+
+
+def install_oci_runtime(cfg: BootstrapConfig, bundle: BundleSpec) -> None:
+    """The root step for the pinned OCI runtime (see the daemon's
+    oci-runtime.ts). A separate-uid host refuses starts without it, so there
+    a failure fails bootstrap; elsewhere it is logged."""
+    try:
+        expected = pinned_crun_sha256()
+        if not bundle.sha256 or not bundle.sha256.strip():
+            raise RuntimeError("container runtime bundle checksum is required for crun")
+        remote = Path(bundle.remote)
+        try:
+            changed = install_oci_runtime_from_archive(
+                remote, archive_sha256=bundle.sha256, expected=expected
+            )
+        except (FileNotFoundError, RuntimeError) as err:
+            if not isinstance(err, FileNotFoundError) and "bundle checksum mismatch" not in str(err):
+                raise
+            # not downloaded (the bundle was already current) or an older one
+            download_file(cfg, bundle.url, str(remote))
+            changed = install_oci_runtime_from_archive(
+                remote, archive_sha256=bundle.sha256, expected=expected
+            )
+        log_line(
+            cfg,
+            f"bootstrap: pinned crun {'installed' if changed else 'already installed'} at {OCI_RUNTIME_PATH}",
+        )
+    except Exception as err:
+        if cfg.project_runtime_uid_mode == "separate":
+            raise
+        log_line(cfg, f"bootstrap: WARNING: could not install the pinned crun: {err}")
+
+
 ROOT_UID = 0
 
 

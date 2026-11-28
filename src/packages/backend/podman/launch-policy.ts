@@ -48,6 +48,9 @@ export class PodmanLaunchPolicy {
   readonly usernsArgs: readonly string[];
   // exec: the container it may target
   readonly container?: string;
+  // create/run: the one OCI runtime the container must get ("--runtime P",
+  // an absolute path), when the gate pins it
+  readonly runtime?: string;
 
   constructor(
     token: symbol,
@@ -56,6 +59,7 @@ export class PodmanLaunchPolicy {
       verb: PodmanLaunchVerb;
       usernsArgs: readonly string[];
       container?: string;
+      runtime?: string;
     },
   ) {
     if (token !== MINT) {
@@ -65,6 +69,7 @@ export class PodmanLaunchPolicy {
     this.verb = opts.verb;
     this.usernsArgs = Object.freeze([...opts.usernsArgs]);
     this.container = opts.container;
+    this.runtime = opts.runtime;
     Object.freeze(this);
     MINTED.add(this);
   }
@@ -480,6 +485,21 @@ export function checkPodmanLaunch(
       throw new PodmanLaunchRefused(
         "userns-placement",
         "podman: the launch policy's user namespace flags must come before the image or container",
+      );
+    }
+  }
+  // A pinned runtime: exactly one --runtime, with exactly that value (an
+  // absolute path, never a name), anywhere in the argv.
+  if (policy.runtime != null && (verb === "create" || verb === "run")) {
+    const values: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === "--runtime") values.push(args[i + 1] ?? "");
+      else if (args[i].startsWith("--runtime=")) values.push(args[i].slice(10));
+    }
+    if (values.length !== 1 || values[0] !== policy.runtime) {
+      throw new PodmanLaunchRefused(
+        "runtime-not-from-policy",
+        "podman: the container must get exactly the launch policy's OCI runtime",
       );
     }
   }

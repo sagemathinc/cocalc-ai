@@ -31,6 +31,7 @@ import {
   DEFAULT_PROJECT_RUNTIME_UID,
 } from "@cocalc/util/project-runtime";
 import type { RuntimeIdentity } from "./runtime-identity";
+import { OCI_RUNTIME_PATH } from "./oci-runtime";
 
 export type HostRuntimeUidState = "keep-id" | "separate" | "invalid";
 
@@ -99,7 +100,17 @@ export function projectLaunchPolicy(
     kind: "project",
     verb: "create",
     usernsArgs: [...identity.usernsArgs, ...extraUserArgs],
+    // a separate host runs exactly the pinned runtime (oci-runtime.ts);
+    // keep-id hosts keep today's choice
+    ...(state === "separate" ? { runtime: OCI_RUNTIME_PATH } : {}),
   });
+}
+
+/** The --runtime arguments a project create must carry under policy. */
+export function policyRuntimeArgs(
+  policy: PodmanLaunchPolicy,
+): string[] | undefined {
+  return policy.runtime != null ? ["--runtime", policy.runtime] : undefined;
 }
 
 const KEEP_ID_PROJECT_USER = [

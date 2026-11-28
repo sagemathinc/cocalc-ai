@@ -48,6 +48,8 @@ export type HostIntegrityRow = {
   integrity: HostIntegrityStatus | null;
   // the project runtime uid mode report from the heartbeat; untrusted
   runtime_uid_mode?: unknown;
+  // the OCI runtime report from the heartbeat; untrusted
+  oci_runtime?: unknown;
 };
 
 export type HostIntegrityCondition = {
@@ -64,7 +66,8 @@ export type HostIntegrityCondition = {
     | "watcher-mode"
     | "hardening"
     | "ranges"
-    | "exec-monitor";
+    | "exec-monitor"
+    | "oci-runtime";
   level: "critical" | "warning";
   subject: string;
   // stable facts only (the alert dedupe compares bodies)
@@ -104,6 +107,7 @@ const SUBJECTS: Record<HostIntegrityCondition["kind"], string> = {
   hardening: "project data layout",
   ranges: "subordinate uid ranges not current",
   "exec-monitor": "exec monitor not available",
+  "oci-runtime": "OCI runtime refused",
 };
 // reported by the integrity watcher (the rest come from project-host)
 const WATCHER_KINDS: HostIntegrityCondition["kind"][] = [
@@ -117,6 +121,7 @@ const RUNTIME_UID_KINDS: HostIntegrityCondition["kind"][] = [
   "runtime-uid-fallback",
   "runtime-uid-violation",
   "daemon-state",
+  "oci-runtime",
 ];
 const MAX_REPORT_TEXT = 200;
 
@@ -467,6 +472,47 @@ function runtimeUidConditions(
   return conditions;
 }
 
+const OCI_REASON = /^[a-z][a-z-]{0,39}$/;
+
+/** A separate host that refuses starts because its OCI runtime isn't the
+ * pinned one (preflight), or because a started container's conmon ran
+ * another runtime (that container was stopped). From a fresh report only. */
+export function ociRuntimeCondition(
+  row: HostIntegrityRow,
+  now: number,
+): HostIntegrityCondition | undefined {
+  const raw = row.oci_runtime as any;
+  if (raw == null || typeof raw !== "object" || raw.mode !== "separate") {
+    return undefined;
+  }
+  const preflight = raw.preflight;
+  if (
+    preflight?.status !== "refused" ||
+    !freshReport(preflight.checked_at, now)
+  )
+    return undefined;
+  const reasons = (Array.isArray(preflight.reasons) ? preflight.reasons : [])
+    .filter((r: unknown): r is string => typeof r === "string")
+    .filter((r: string) => OCI_REASON.test(r));
+  const reason = reasons.length ? reasons.join(",") : "unknown";
+  const label = hostLabel(row);
+  const stopped =
+    reasons.includes("runtime-mismatch") &&
+    ["yes", "unknown"].includes(raw.last_start?.container_stopped)
+      ? `; container stopped: ${raw.last_start.container_stopped}`
+      : "";
+  const fact = `${label}: the OCI runtime is not the pinned one, so project starts are refused (reason: ${reason})${stopped}`;
+  return {
+    host_id: row.id,
+    host_name: row.name,
+    kind: "oci-runtime",
+    level: "critical",
+    subject: subject(row, "oci-runtime"),
+    facts: [fact],
+    details: [`${fact} (checked ${text(preflight.checked_at)})`],
+  };
+}
+
 // Keyed on the host id, which never changes (a name can be renamed or
 // shared): alerts dedupe and clear by subject. The name is in the facts.
 function subject(
@@ -529,6 +575,8 @@ export function summarizeHostIntegrity(
         reporting_subjects.push(subject(row, kind));
       }
       conditions.push(...runtimeUidConditions(row, mode));
+      const oci = ociRuntimeCondition(row, now);
+      if (oci) conditions.push(oci);
     } else {
       runtime_uid_modes.unreported = (runtime_uid_modes.unreported ?? 0) + 1;
     }
@@ -715,7 +763,8 @@ export async function getHostIntegritySummary(): Promise<HostIntegritySummary> {
   const bayId = getConfiguredBayId();
   const { rows } = await getPool().query<HostIntegrityRow>(
     `SELECT id, name, metadata->'host_integrity' AS integrity,
-            metadata->'runtime_uid_mode' AS runtime_uid_mode
+            metadata->'runtime_uid_mode' AS runtime_uid_mode,
+            metadata->'oci_runtime' AS oci_runtime
      FROM project_hosts
      WHERE deleted IS NULL
        AND status = 'running'

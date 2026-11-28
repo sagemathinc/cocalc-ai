@@ -1,0 +1,969 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+/*
+The OCI runtime on a separate host: one pinned binary, checked before every
+project start and bound to the container after it.
+
+- P (OCI_RUNTIME_PATH) is a code constant: no setting, env value or hub
+  value selects it. D is crun's pinned digest for this arch
+  (@cocalc/backend/podman/container-runtime-pins.json). Bootstrap installs P
+  as a root-owned copy of the bundled crun.
+- Before a start (and at daemon startup), P must be: an absolute path with
+  no symlink anywhere on it; a regular file owned by root with no group or
+  other write bit; every ancestor a root-owned directory with no group or
+  other write bit; not writable by this process's real uid (access(2), no
+  AT_EACCESS: a file capability can't mask a writable path); and its content
+  digest D, read through an O_NOFOLLOW fd. The (dev, inode, size, mtime,
+  ctime) of the last verified read is kept: a start re-stats, and re-hashes
+  only when one of them changed.
+- The launch gate passes "--runtime P" in the project policy; the podman
+  wrappers refuse a create without exactly that.
+- After a start, conmon (the container's monitor, the init's kernel parent)
+  must have been told to run exactly P, and P must still be the verified
+  file. Both pids are bound by their start times across the reads. What this
+  proves, and what it does not: conmon's "-r P" is the path Podman passed,
+  not a record of crun's execution; a root-level swap of P between the check
+  and the exec, put back before the re-stat, is outside the boundary (root
+  and the host services are trusted).
+- A mismatch (or a post-start check that stays unknown) stops that
+  container without running any runtime: SIGKILL to conmon first (so its
+  exit command, Podman's cleanup through the runtime, never runs), then to
+  the init, each through a pidfd bound by its start time. The host then
+  refuses further starts until the daemon restarts with a verified runtime;
+  removing the container's record is an operator step.
+
+Keep-id hosts only report what podmanRuntimeArgs() picks; nothing changes
+there.
+*/
+
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
+import { access, lstat, open, readFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import getLogger from "@cocalc/backend/logger";
+import { PodmanLaunchRefused } from "@cocalc/backend/podman/launch-policy";
+import { pinnedCrunSha256 } from "@cocalc/backend/podman/container-runtime-pins";
+
+const logger = getLogger("project-runner:oci-runtime");
+
+/** The one runtime a separate host runs (installed by bootstrap, root-owned).
+ * Its basename must be "crun": Podman decides what a runtime supports (such
+ * as --cgroups=disabled) by its name. */
+export const OCI_RUNTIME_PATH = "/usr/local/libexec/cocalc/crun";
+
+export const DEFAULT_CONTAINER_RUNTIME_CURRENT =
+  "/opt/cocalc/container-runtime/current";
+
+export type OciRuntimeReason =
+  | "runtime-missing"
+  | "runtime-symlink"
+  | "runtime-not-regular"
+  | "runtime-owner"
+  | "runtime-mode"
+  | "runtime-ancestor"
+  | "runtime-writable"
+  | "runtime-digest"
+  | "runtime-override"
+  | "runtime-by-name"
+  | "runtime-mismatch"
+  | "mode-invalid";
+
+export const OCI_RUNTIME_UNAVAILABLE =
+  "This host can't start projects right now. Please try again later or contact support.";
+
+export class OciRuntimeUnavailableError extends PodmanLaunchRefused {
+  readonly reasons: OciRuntimeReason[];
+  constructor(reasons: OciRuntimeReason[]) {
+    super(reasons.join(","), OCI_RUNTIME_UNAVAILABLE);
+    this.name = "OciRuntimeUnavailableError";
+    this.reasons = reasons;
+  }
+}
+
+/** The identity of a verified read: a change of any of these re-hashes. */
+export interface FileIdentity {
+  dev: string;
+  ino: string;
+  size: string;
+  mtime: string;
+  ctime: string;
+}
+
+export interface PathFacts {
+  type: "file" | "dir" | "symlink" | "other";
+  uid: number;
+  mode: number;
+  identity: FileIdentity;
+}
+
+/** What the check reads from the filesystem (replaced in tests). */
+export interface RuntimeFileDeps {
+  /** lstat: never follows a symlink; undefined if it doesn't exist */
+  lstat(path: string): Promise<PathFacts | undefined>;
+  /** access(path, W_OK) for this process's real uid and gid */
+  writable(path: string): Promise<boolean>;
+  /** sha256 of the file, read through an O_RDONLY|O_NOFOLLOW fd, with the
+   * identity from fstat on that same fd */
+  hash(path: string): Promise<{ sha256: string; identity: FileIdentity }>;
+}
+
+function identityOf(st: {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}): FileIdentity {
+  return {
+    dev: `${st.dev}`,
+    ino: `${st.ino}`,
+    size: `${st.size}`,
+    mtime: `${st.mtimeNs}`,
+    ctime: `${st.ctimeNs}`,
+  };
+}
+
+export const REAL_RUNTIME_FILE_DEPS: RuntimeFileDeps = {
+  async lstat(path) {
+    try {
+      const st = await lstat(path, { bigint: true });
+      return {
+        type: st.isSymbolicLink()
+          ? "symlink"
+          : st.isFile()
+            ? "file"
+            : st.isDirectory()
+              ? "dir"
+              : "other",
+        uid: Number(st.uid),
+        mode: Number(st.mode),
+        identity: identityOf(st),
+      };
+    } catch (err) {
+      if ((err as { code?: string })?.code === "ENOENT") return undefined;
+      throw err;
+    }
+  },
+  async writable(path) {
+    // fs.access is access(2) (libuv), the real uid's view: never faccessat
+    // with AT_EACCESS, and never computed from mode bits.
+    try {
+      await access(path, fsConstants.W_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  async hash(path) {
+    const fh = await open(
+      path,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NOCTTY,
+    );
+    try {
+      const st = await fh.stat({ bigint: true });
+      if (!st.isFile()) throw new Error("not a regular file");
+      const hash = createHash("sha256");
+      for await (const chunk of fh.createReadStream({ autoClose: false }))
+        hash.update(chunk);
+      return { sha256: hash.digest("hex"), identity: identityOf(st) };
+    } finally {
+      await fh.close();
+    }
+  },
+};
+
+function sameIdentity(a?: FileIdentity, b?: FileIdentity): boolean {
+  return (
+    a != null &&
+    b != null &&
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtime === b.mtime &&
+    a.ctime === b.ctime
+  );
+}
+
+/** Every ancestor directory of an absolute, normalised path, from "/". */
+function ancestors(path: string): string[] {
+  const out: string[] = [];
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    out.unshift(dir);
+    if (dir === "/") break;
+  }
+  return out;
+}
+
+export interface RuntimeFileCheck {
+  verified: boolean;
+  reasons: OciRuntimeReason[];
+  identity?: FileIdentity;
+  hashed: boolean;
+}
+
+/**
+ * Check P's identity (section 2 (a)-(f)). All reasons found are returned,
+ * sorted; hashing happens only when everything else passed and the identity
+ * differs from the last verified one.
+ */
+export async function checkRuntimeFile({
+  path = OCI_RUNTIME_PATH,
+  expectedSha256 = pinnedCrunSha256(),
+  lastVerified,
+  deps = REAL_RUNTIME_FILE_DEPS,
+}: {
+  path?: string;
+  expectedSha256?: string;
+  lastVerified?: FileIdentity;
+  deps?: RuntimeFileDeps;
+} = {}): Promise<RuntimeFileCheck> {
+  const reasons = new Set<OciRuntimeReason>();
+  if (!path.startsWith("/") || path !== normalizePath(path)) {
+    return { verified: false, reasons: ["runtime-by-name"], hashed: false };
+  }
+  for (const dir of ancestors(path)) {
+    const facts = await deps.lstat(dir);
+    if (facts == null) {
+      reasons.add("runtime-missing");
+      break;
+    }
+    if (facts.type === "symlink") reasons.add("runtime-symlink");
+    else if (facts.type !== "dir") reasons.add("runtime-ancestor");
+    else if (facts.uid !== 0 || (facts.mode & 0o022) !== 0)
+      reasons.add("runtime-ancestor");
+    if (await deps.writable(dir)) reasons.add("runtime-writable");
+  }
+  let identity: FileIdentity | undefined;
+  if (!reasons.has("runtime-missing")) {
+    const facts = await deps.lstat(path);
+    if (facts == null) reasons.add("runtime-missing");
+    else {
+      identity = facts.identity;
+      if (facts.type === "symlink") reasons.add("runtime-symlink");
+      else if (facts.type !== "file") reasons.add("runtime-not-regular");
+      else {
+        if (facts.uid !== 0) reasons.add("runtime-owner");
+        if ((facts.mode & 0o022) !== 0) reasons.add("runtime-mode");
+      }
+      if (await deps.writable(path)) reasons.add("runtime-writable");
+    }
+  }
+  let hashed = false;
+  if (reasons.size === 0 && !sameIdentity(identity, lastVerified)) {
+    hashed = true;
+    const read = await deps.hash(path).catch(() => undefined);
+    if (
+      read == null ||
+      expectedSha256 == null ||
+      read.sha256 !== expectedSha256 ||
+      !sameIdentity(read.identity, identity)
+    )
+      reasons.add("runtime-digest");
+    else identity = read.identity;
+  }
+  const sorted = [...reasons].sort();
+  return {
+    verified: sorted.length === 0,
+    reasons: sorted,
+    ...(identity ? { identity } : {}),
+    hashed,
+  };
+}
+
+function normalizePath(path: string): string {
+  const parts: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") parts.pop();
+    else parts.push(part);
+  }
+  return `/${parts.join("/")}`;
+}
+
+/** A separate host takes no runtime override (P is a code constant). */
+export function runtimeOverrideReason(
+  env: NodeJS.ProcessEnv = process.env,
+): "runtime-override" | undefined {
+  const runtime = env.COCALC_PODMAN_RUNTIME;
+  const current = env.COCALC_CONTAINER_RUNTIME_CURRENT;
+  if (runtime != null && runtime !== "" && runtime !== OCI_RUNTIME_PATH)
+    return "runtime-override";
+  if (
+    current != null &&
+    current !== "" &&
+    current !== DEFAULT_CONTAINER_RUNTIME_CURRENT
+  )
+    return "runtime-override";
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// conmon's argv
+
+// conmon's options, from its source at the version the runtime bundle pins
+// (containers/conmon v2.2.1, src/cli.c, opt_entries): long name, short
+// letter, and whether it takes a value. A test fails when the bundle's
+// conmon version changes, so this table is redone with it.
+export const CONMON_OPTIONS_VERSION = "2.2.1";
+const CONMON_OPTIONS: [long: string, short: string | null, value: boolean][] = [
+  ["api-version", null, false],
+  ["bundle", "b", true],
+  ["cid", "c", true],
+  ["conmon-pidfile", "P", true],
+  ["container-pidfile", "p", true],
+  ["cuuid", "u", true],
+  ["exec", "e", false],
+  ["exec-attach", null, false],
+  ["exec-process-spec", null, true],
+  ["exit-command", null, true],
+  ["exit-command-arg", null, true],
+  ["exit-delay", null, true],
+  ["exit-dir", null, true],
+  ["leave-stdin-open", null, false],
+  ["log-level", null, true],
+  ["log-path", "l", true],
+  ["log-size-max", null, true],
+  ["log-global-size-max", null, true],
+  ["log-tag", null, true],
+  ["log-label", null, true],
+  ["no-container-partial-message", null, false],
+  ["name", "n", true],
+  ["no-new-keyring", null, false],
+  ["no-pivot", null, false],
+  ["no-sync-log", null, false],
+  ["persist-dir", "0", true],
+  ["pidfile", null, true],
+  ["replace-listen-pid", null, false],
+  ["restore", null, true],
+  ["restore-arg", null, true],
+  ["runtime", "r", true],
+  ["runtime-arg", null, true],
+  ["runtime-opt", null, true],
+  ["sdnotify-socket", null, true],
+  ["socket-dir-path", null, true],
+  ["stdin", "i", false],
+  ["sync", null, false],
+  ["syslog", null, false],
+  ["systemd-cgroup", "s", false],
+  ["terminal", "t", false],
+  ["timeout", "T", true],
+  ["version", null, false],
+  ["full-attach", null, false],
+  ["seccomp-notify-socket", null, true],
+  ["seccomp-notify-plugins", null, true],
+  ["log-rotate", null, false],
+  ["log-max-files", null, true],
+  ["log-allowlist-dir", null, true],
+];
+const BY_LONG = new Map(CONMON_OPTIONS.map((o) => [o[0], o]));
+const BY_SHORT = new Map(
+  CONMON_OPTIONS.filter((o) => o[1] != null).map((o) => [o[1]!, o]),
+);
+
+export interface ConmonArgv {
+  // the values of -r/--runtime at option positions
+  runtimes: string[];
+  // the values of -n/--name
+  names: string[];
+  // Podman's cleanup command (the --exit-command-arg values, in order)
+  exitArgs: string[];
+  // set when the argv can't be read with conmon's table: nothing here is
+  // trusted then
+  unknown?: string;
+}
+
+/** conmon's argv (without argv[0]), read with conmon's own option table. */
+export function parseConmonArgv(argv: readonly string[]): ConmonArgv {
+  const out: ConmonArgv = { runtimes: [], names: [], exitArgs: [] };
+  const fail = (why: string) => ({ ...out, unknown: why });
+  for (let i = 0; i < argv.length; i++) {
+    const word = argv[i];
+    let option: (typeof CONMON_OPTIONS)[number] | undefined;
+    let attached: string | undefined;
+    if (word === "--") return fail("end-of-options");
+    if (word.startsWith("--")) {
+      const eq = word.indexOf("=");
+      option = BY_LONG.get(eq > 0 ? word.slice(2, eq) : word.slice(2));
+      if (eq > 0) attached = word.slice(eq + 1);
+    } else if (word.startsWith("-") && word.length === 2) {
+      option = BY_SHORT.get(word[1]);
+    } else if (word.startsWith("-")) {
+      // an attached short value (-rP, -r=P) or a cluster: not how Podman
+      // writes it
+      return fail(`option:${word.slice(0, 3)}`);
+    } else {
+      // Podman passes "--api-version 1", but conmon's api-version takes no
+      // value: that "1" is a stray word conmon ignores. Only that one.
+      if (word === "1" && argv[i - 1] === "--api-version") continue;
+      return fail("positional");
+    }
+    if (option == null) return fail(`option:${word.slice(0, 32)}`);
+    const [long, , takesValue] = option;
+    if (!takesValue) {
+      if (attached != null) return fail(`value:${long}`);
+      continue;
+    }
+    let value = attached;
+    if (value == null) {
+      if (i + 1 >= argv.length) return fail(`missing:${long}`);
+      value = argv[++i];
+    }
+    if (long === "runtime") out.runtimes.push(value);
+    else if (long === "name") out.names.push(value);
+    else if (long === "exit-command-arg") out.exitArgs.push(value);
+  }
+  return out;
+}
+
+/**
+ * The runtime Podman's cleanup command would use: exactly one "--runtime"
+ * followed by the expected path. "--runtime=..." there is unknown.
+ */
+export function exitCommandRuntime(
+  exitArgs: readonly string[],
+  path: string,
+): "ok" | "mismatch" | "unknown" {
+  let count = 0;
+  for (let i = 0; i < exitArgs.length; i++) {
+    const a = exitArgs[i];
+    if (a.startsWith("--runtime=")) return "unknown";
+    if (a !== "--runtime") continue;
+    count++;
+    if (exitArgs[i + 1] !== path) return "mismatch";
+  }
+  return count === 1 ? "ok" : "mismatch";
+}
+
+/**
+ * conmon's argv against the expected runtime and container name: the one
+ * reading used by the post-start check (and anything that counts).
+ */
+export function judgeConmonArgv(
+  argv: readonly string[],
+  { path, name }: { path: string; name: string },
+): { matched: true | false | "unknown"; reason?: string; runtime?: string } {
+  const parsed = parseConmonArgv(argv);
+  if (parsed.unknown != null)
+    return { matched: "unknown", reason: `conmon-argv:${parsed.unknown}` };
+  const runtime = parsed.runtimes.length === 1 ? parsed.runtimes[0] : undefined;
+  if (parsed.names.length !== 1 || parsed.names[0] !== name)
+    return { matched: "unknown", reason: "conmon-name" };
+  if (parsed.runtimes.length !== 1)
+    return { matched: false, reason: "conmon-runtime-count" };
+  // the full path, never the basename
+  if (runtime !== path)
+    return { matched: false, reason: "conmon-runtime", runtime };
+  const cleanup = exitCommandRuntime(parsed.exitArgs, path);
+  if (cleanup === "unknown")
+    return { matched: "unknown", reason: "cleanup-runtime-syntax", runtime };
+  if (cleanup === "mismatch")
+    return { matched: false, reason: "cleanup-runtime", runtime };
+  return { matched: true, runtime };
+}
+
+// ---------------------------------------------------------------------------
+// /proc
+
+export interface ProcSnapshot {
+  pid: number;
+  ppid: number;
+  uid: number;
+  state: string;
+  starttime: string;
+  cmdline: string[];
+}
+
+/** Field 22 of /proc/PID/stat, and the state (field 3). */
+export function parseProcStat(
+  stat: string,
+): { state: string; starttime: string } | undefined {
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return undefined;
+  const fields = stat.slice(close + 2).split(" ");
+  if (fields.length < 20) return undefined;
+  return { state: fields[0], starttime: fields[19] };
+}
+
+export async function readProcSnapshot(
+  pid: number,
+  procRoot = "/proc",
+): Promise<ProcSnapshot | undefined> {
+  try {
+    const dir = `${procRoot}/${pid}`;
+    const before = parseProcStat(await readFile(`${dir}/stat`, "utf8"));
+    const status = await readFile(`${dir}/status`, "utf8");
+    const cmdline = (await readFile(`${dir}/cmdline`, "utf8"))
+      .split("\0")
+      .filter((x, i, all) => x !== "" || i < all.length - 1);
+    const after = parseProcStat(await readFile(`${dir}/stat`, "utf8"));
+    if (before == null || after == null) return undefined;
+    // a different process between the reads: not this one
+    if (before.starttime !== after.starttime) return undefined;
+    const ppid = Number(/^PPid:\s+(\d+)/m.exec(status)?.[1]);
+    const uid = Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]);
+    if (!Number.isInteger(ppid) || !Number.isInteger(uid)) return undefined;
+    return {
+      pid,
+      ppid,
+      uid,
+      state: after.state,
+      starttime: after.starttime,
+      cmdline,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// the post-start check
+
+export interface LastStart {
+  init_pid: number;
+  init_starttime?: string;
+  conmon_pid: number;
+  conmon_starttime?: string;
+  conmon_runtime_path?: string;
+  matched: true | false | "unknown";
+  reason?: string;
+  tries: number;
+  checked_at: string;
+  inspect_oci_runtime?: string;
+  container_stopped?: "yes" | "unknown" | "not needed";
+}
+
+export interface PostStartDeps {
+  readProc(pid: number): Promise<ProcSnapshot | undefined>;
+  runtimeFile(): Promise<RuntimeFileCheck>;
+  sleep(ms: number): Promise<void>;
+  runtimeUid: number;
+}
+
+// tries, at 0, 0.5 s and 1.5 s: at most 2 s in all
+const POST_START_DELAYS_MS = [0, 500, 1000];
+
+/**
+ * After a start: conmon (the init's parent, the runtime uid's) was told to
+ * run exactly P, P is still the verified file, and both pids are the same
+ * processes across the reads. A definite mismatch answers at once; an
+ * unknown result is read again, up to 3 tries.
+ */
+export async function checkStartedRuntime({
+  init_pid,
+  conmon_pid,
+  container_name,
+  path = OCI_RUNTIME_PATH,
+  inspect_oci_runtime,
+  deps,
+  now = () => new Date(),
+}: {
+  init_pid: number;
+  conmon_pid: number;
+  // the container's name, which conmon's -n must be
+  container_name: string;
+  path?: string;
+  inspect_oci_runtime?: string;
+  deps: PostStartDeps;
+  now?: () => Date;
+}): Promise<LastStart> {
+  let last: LastStart | undefined;
+  // the start times first seen bind the pids across every try: a later try
+  // that sees another start time is looking at another process
+  let boundInit: string | undefined;
+  let boundConmon: string | undefined;
+  for (let i = 0; i < POST_START_DELAYS_MS.length; i++) {
+    if (POST_START_DELAYS_MS[i] > 0) await deps.sleep(POST_START_DELAYS_MS[i]);
+    const result = await checkOnce();
+    last = { ...result, tries: i + 1 };
+    if (result.matched !== "unknown") return last;
+  }
+  return last!;
+
+  async function checkOnce(): Promise<Omit<LastStart, "tries">> {
+    const base = {
+      init_pid,
+      conmon_pid,
+      checked_at: now().toISOString(),
+      ...(inspect_oci_runtime ? { inspect_oci_runtime } : {}),
+    };
+    const unknown = (reason: string, extra = {}) => ({
+      ...base,
+      ...extra,
+      matched: "unknown" as const,
+      reason,
+    });
+    const init1 = await deps.readProc(init_pid);
+    const conmon = await deps.readProc(conmon_pid);
+    const init2 = await deps.readProc(init_pid);
+    if (init1 == null || init2 == null) return unknown("init-unreadable");
+    boundInit ??= init1.starttime;
+    if (init1.starttime !== init2.starttime || init1.starttime !== boundInit)
+      return unknown("init-reused", { init_starttime: boundInit });
+    const bound = {
+      init_starttime: init1.starttime,
+      ...(conmon ? { conmon_starttime: conmon.starttime } : {}),
+    };
+    if (conmon == null) return unknown("conmon-unreadable", bound);
+    boundConmon ??= conmon.starttime;
+    if (conmon.starttime !== boundConmon)
+      return unknown("conmon-reused", {
+        ...bound,
+        conmon_starttime: boundConmon,
+      });
+    if (init1.ppid !== conmon_pid) return unknown("init-parent", bound);
+    if (conmon.uid !== deps.runtimeUid) return unknown("conmon-owner", bound);
+    const conmon2 = await deps.readProc(conmon_pid);
+    if (conmon2 == null || conmon2.starttime !== conmon.starttime)
+      return unknown("conmon-reused", bound);
+    const judged = judgeConmonArgv(conmon.cmdline.slice(1), {
+      path,
+      name: container_name,
+    });
+    const withPath = {
+      ...base,
+      ...bound,
+      ...(judged.runtime ? { conmon_runtime_path: judged.runtime } : {}),
+    };
+    if (judged.matched === "unknown")
+      return { ...withPath, matched: "unknown", reason: judged.reason };
+    if (judged.matched === false)
+      return { ...withPath, matched: false, reason: judged.reason };
+    // and P is still the verified file (re-hashed if its identity changed)
+    const file = await deps.runtimeFile();
+    if (!file.verified)
+      return { ...withPath, matched: false, reason: file.reasons.join(",") };
+    return { ...withPath, matched: true };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// the stop on a mismatch
+
+/**
+ * SIGKILL a process through a pidfd, only if it is still the process with
+ * that start time, then wait (poll on the pidfd, 2 s) for it to exit. Runs
+ * as the runtime user (python3: Node has no pidfd API). Exit status: 0
+ * killed and exited; 3 already gone (or a zombie); 4 another process has
+ * that pid now (not signalled); 5 error or timeout. Only a start-time match
+ * is ever signalled, and nothing is waited for with waitpid.
+ */
+export const PIDFD_KILL_SCRIPT = `
+import os, select, signal, sys
+def fail(code):
+    sys.exit(code)
+args = sys.argv[1:]
+if len(args) != 2 or not all(a.isdigit() and a.isascii() for a in args):
+    fail(5)
+pid, want = int(args[0]), args[1]
+def stat():
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            s = f.read().decode("ascii", "replace")
+    except FileNotFoundError:
+        return None
+    # comm (in parentheses) can hold spaces and parentheses: split after the last ")"
+    f = s[s.rindex(")") + 2:].split(" ")
+    return f[0], f[19]
+try:
+    fd = os.pidfd_open(pid)
+except ProcessLookupError:
+    fail(3)
+except OSError:
+    fail(5)
+s = stat()
+if s is None:
+    fail(3)
+if s[1] != want:
+    fail(4)
+if s[0] in ("Z", "X"):
+    fail(3)
+try:
+    signal.pidfd_send_signal(fd, signal.SIGKILL)
+except ProcessLookupError:
+    fail(3)
+except OSError:
+    fail(5)
+p = select.poll()
+p.register(fd, select.POLLIN)
+if not p.poll(2000):
+    fail(5)
+sys.exit(0)
+`;
+
+export type KillResult = "killed" | "gone" | "reused" | "unknown";
+
+export async function pidfdKill(
+  pid: number,
+  starttime: string,
+): Promise<KillResult> {
+  if (!Number.isInteger(pid) || pid <= 1 || !/^\d+$/.test(starttime))
+    return "unknown";
+  const code = await new Promise<number | null>((resolve) => {
+    // as the daemon itself (the runtime user), with nothing inherited
+    const child = spawn(
+      "/usr/bin/python3",
+      ["-I", "-c", PIDFD_KILL_SCRIPT, `${pid}`, starttime],
+      { stdio: "ignore", env: {}, cwd: "/" },
+    );
+    child.on("error", () => resolve(null));
+    child.on("close", (status) => resolve(status));
+  });
+  return code === 0
+    ? "killed"
+    : code === 3
+      ? "gone"
+      : code === 4
+        ? "reused"
+        : "unknown";
+}
+
+/**
+ * Stop a container started with an unexpected runtime, without running any
+ * runtime or podman: conmon first, then the init, each bound by its start
+ * time. "yes" when both are gone; "unknown" when a pid was reused (nothing is
+ * signalled for it) or a kill couldn't be confirmed.
+ */
+export async function stopMismatchedContainer(
+  start: Pick<
+    LastStart,
+    "init_pid" | "init_starttime" | "conmon_pid" | "conmon_starttime"
+  >,
+  kill: (pid: number, starttime: string) => Promise<KillResult> = pidfdKill,
+): Promise<"yes" | "unknown"> {
+  if (start.conmon_starttime == null || start.init_starttime == null)
+    return "unknown";
+  const conmon = await kill(start.conmon_pid, start.conmon_starttime);
+  // a reused conmon pid: signal nothing at all
+  if (conmon === "reused" || conmon === "unknown") return "unknown";
+  const init = await kill(start.init_pid, start.init_starttime);
+  if (init === "reused" || init === "unknown") return "unknown";
+  return "yes";
+}
+
+// ---------------------------------------------------------------------------
+// the host's state, for the gate and the heartbeat
+
+export interface OciRuntimePreflight {
+  status: "verified" | "refused" | "unverified";
+  reasons?: OciRuntimeReason[];
+  checked_at: string;
+  identity?: FileIdentity;
+}
+
+export interface OciRuntimeReport {
+  mode: "keep-id" | "separate" | "invalid";
+  expected: { path: string; sha256: string | null } | null;
+  preflight: OciRuntimePreflight | null;
+  last_start: LastStart | null;
+  keepid_observed?: string;
+}
+
+let state: OciRuntimeReport | null = null;
+let verifiedIdentity: FileIdentity | undefined;
+// a mismatch holds the host refused until the daemon restarts
+let held: LastStart | undefined;
+let heldProject: string | undefined;
+let lastLogged: string | undefined;
+
+export function ociRuntimeReport(): OciRuntimeReport | null {
+  return state;
+}
+
+/** A start after a mismatch is refused until the daemon restarts. */
+export function ociRuntimeHeld(): boolean {
+  return held != null;
+}
+
+/** The project whose container was stopped after a mismatch, if any. */
+export function ociRuntimeHeldProject(): string | undefined {
+  return heldProject;
+}
+
+/** keep-id: record what podmanRuntimeArgs() picked for a start. */
+export function noteKeepIdRuntime(args: readonly string[]): void {
+  const observed = keepIdObserved(args);
+  state = {
+    mode: "keep-id",
+    expected: null,
+    preflight: null,
+    last_start: state?.last_start ?? null,
+    keepid_observed: observed,
+  };
+}
+
+/** Forget everything (tests). */
+export function resetOciRuntimeState(): void {
+  state = null;
+  verifiedIdentity = undefined;
+  held = undefined;
+  heldProject = undefined;
+  lastLogged = undefined;
+}
+
+function logOnce(line: string, level: "info" | "error") {
+  if (line === lastLogged) return;
+  lastLogged = line;
+  logger[level](line);
+}
+
+/** keep-id: what podmanRuntimeArgs() picked, for the report only. */
+export function keepIdObserved(args: readonly string[]): string {
+  if (args.length === 0) return "podman-default";
+  const value = args[1] ?? "";
+  return value.startsWith("/") ? value : `name:${value}`;
+}
+
+/**
+ * Evaluate the runtime (at daemon startup, on each re-evaluation, and before
+ * each separate start). Returns the refusal reasons, empty when verified.
+ */
+export async function evaluateOciRuntime({
+  mode,
+  keepIdArgs,
+  env = process.env,
+  deps = REAL_RUNTIME_FILE_DEPS,
+  now = () => new Date(),
+}: {
+  mode: "keep-id" | "separate" | "invalid";
+  keepIdArgs?: () => Promise<string[]>;
+  env?: NodeJS.ProcessEnv;
+  deps?: RuntimeFileDeps;
+  now?: () => Date;
+}): Promise<OciRuntimeReason[]> {
+  const checked_at = now().toISOString();
+  if (mode !== "separate") {
+    const observed =
+      mode === "keep-id" && keepIdArgs
+        ? keepIdObserved(await keepIdArgs())
+        : undefined;
+    state = {
+      mode,
+      expected: null,
+      preflight: null,
+      last_start: state?.last_start ?? null,
+      ...(observed ? { keepid_observed: observed } : {}),
+    };
+    if (observed) logOnce(`oci-runtime: keep-id observed=${observed}`, "info");
+    return mode === "invalid" ? ["mode-invalid"] : [];
+  }
+  const reasons: OciRuntimeReason[] = [];
+  const override = runtimeOverrideReason(env);
+  if (override) reasons.push(override);
+  const file = await checkRuntimeFile({ lastVerified: verifiedIdentity, deps });
+  reasons.push(...file.reasons);
+  if (held) reasons.push("runtime-mismatch");
+  const sorted = [...new Set(reasons)].sort();
+  if (sorted.length === 0) verifiedIdentity = file.identity;
+  state = {
+    mode,
+    expected: { path: OCI_RUNTIME_PATH, sha256: pinnedCrunSha256() ?? null },
+    preflight: {
+      status: sorted.length === 0 ? "verified" : "refused",
+      ...(sorted.length ? { reasons: sorted } : {}),
+      checked_at,
+      ...(file.identity ? { identity: file.identity } : {}),
+    },
+    last_start: state?.last_start ?? null,
+  };
+  logOnce(
+    sorted.length === 0
+      ? "oci-runtime: preflight verified"
+      : `oci-runtime: refused reason=${sorted.join(",")}`,
+    sorted.length === 0 ? "info" : "error",
+  );
+  return sorted;
+}
+
+/**
+ * The gate's pre-create check on a separate host: throws, and logs the
+ * project, before any podman create can run.
+ */
+export async function requireOciRuntimeForStart(
+  project_id: string,
+  opts: Parameters<typeof evaluateOciRuntime>[0],
+): Promise<void> {
+  const reasons = await evaluateOciRuntime(opts);
+  if (reasons.length === 0) return;
+  logger.error(
+    `oci-runtime: refused reason=${reasons.join(",")} project=${project_id}`,
+  );
+  // an invalid mode is refused by the launch gate itself (#1687's error)
+  if (opts.mode === "invalid") return;
+  throw new OciRuntimeUnavailableError(reasons);
+}
+
+/** After a separate start: check, and on anything but a match, stop the
+ * container (no runtime call) and hold the host refused. */
+export async function verifyStartedRuntime({
+  project_id,
+  init_pid,
+  conmon_pid,
+  inspect_oci_runtime,
+  deps,
+  stop = stopMismatchedContainer,
+}: {
+  project_id: string;
+  init_pid: number;
+  conmon_pid: number;
+  inspect_oci_runtime?: string;
+  deps: PostStartDeps;
+  stop?: typeof stopMismatchedContainer;
+}): Promise<LastStart> {
+  const result = await checkStartedRuntime({
+    init_pid,
+    conmon_pid,
+    container_name: `project-${project_id}`,
+    inspect_oci_runtime,
+    deps,
+  });
+  let last = result;
+  if (result.matched !== true) {
+    const stopped = await stop(result);
+    last = { ...result, matched: false, container_stopped: stopped };
+    held = last;
+    heldProject = project_id;
+  }
+  // only separate hosts check a start (before the first evaluation too)
+  state = {
+    ...(state ?? {
+      mode: "separate",
+      expected: { path: OCI_RUNTIME_PATH, sha256: pinnedCrunSha256() ?? null },
+      preflight: null,
+    }),
+    last_start: last,
+  };
+  const line = `oci-runtime: last_start matched=${result.matched} init_pid=${init_pid} conmon_pid=${conmon_pid} init_starttime=${result.init_starttime ?? "unknown"} conmon_starttime=${result.conmon_starttime ?? "unknown"} tries=${result.tries} project=${project_id}`;
+  if (result.matched === true) logger.info(line);
+  else {
+    logger.error(line);
+    logger.error(
+      `oci-runtime: refused reason=runtime-mismatch container_stopped=${last.container_stopped} project=${project_id}`,
+    );
+    if (state?.preflight)
+      state = {
+        ...state,
+        preflight: {
+          ...state.preflight,
+          status: "refused",
+          reasons: [
+            ...new Set([
+              ...(state.preflight.reasons ?? []),
+              "runtime-mismatch",
+            ]),
+          ].sort() as OciRuntimeReason[],
+        },
+      };
+  }
+  return last;
+}
+
+export const REAL_POST_START_DEPS = (): PostStartDeps => ({
+  readProc: (pid) => readProcSnapshot(pid),
+  runtimeFile: () => checkRuntimeFile({ lastVerified: verifiedIdentity }),
+  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  runtimeUid: process.getuid?.() ?? -1,
+});

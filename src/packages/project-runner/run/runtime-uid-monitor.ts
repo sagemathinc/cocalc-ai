@@ -8,7 +8,9 @@ Keeps the host's runtime uid state current without waiting for a project
 start: at daemon startup, every minute, and after each project start or
 stop, it evaluates the configured mode (the decision a start would make) and
 runs the self-check over the host's processes (runtime-uid-check.ts). The
-heartbeat reports both.
+heartbeat reports both. It also checks the pinned OCI runtime then
+(oci-runtime.ts), so a separate host reports a wrong runtime before any
+project starts.
 
 At daemon startup on a host configured for separate (or misconfigured), side
 containers left from an earlier mode are stopped: they would run project
@@ -21,6 +23,7 @@ import getLogger from "@cocalc/backend/logger";
 import { configuredContainerRuntimeCurrent } from "@cocalc/backend/podman/env";
 import { podman } from "@cocalc/backend/podman";
 import { SHARED_BROWSER_APP_ID } from "@cocalc/util/shared-browser";
+import { evaluateOciRuntime } from "./oci-runtime";
 import { hostRuntimeUidMode } from "./podman-launch";
 import {
   noteRuntimeUidCheck,
@@ -142,6 +145,21 @@ export async function evaluateRuntimeUidMode(): Promise<void> {
   }
 }
 
+/** Check the OCI runtime (preflight, or the keep-id report); never throws. */
+export async function evaluateOciRuntimeNow(): Promise<void> {
+  try {
+    const { state } = hostRuntimeUidMode();
+    await evaluateOciRuntime({
+      mode: state,
+      // what a keep-id start would pass (podman.ts imports this module)
+      keepIdArgs: async () =>
+        await (await import("./podman")).podmanRuntimeArgs(),
+    });
+  } catch (err) {
+    logger.warn("evaluating the OCI runtime failed", { err: `${err}` });
+  }
+}
+
 /** Stop side containers left from an earlier mode (daemon startup only). */
 export async function stopLeftoverSideContainers({
   list = async () =>
@@ -207,6 +225,7 @@ let timer: ReturnType<typeof setInterval> | undefined;
 
 const tick = serialRunner(async () => {
   await evaluateRuntimeUidMode();
+  await evaluateOciRuntimeNow();
   await runRuntimeUidCheck();
 });
 
