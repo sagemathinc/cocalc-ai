@@ -5221,3 +5221,211 @@ describe("ChatStreamWriter activity log storage failures", () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 });
+
+// #1694: the live document reaches the .chat file when a turn finishes, even
+// with no browser client to save it.
+describe("chat file saved to disk at turn end", () => {
+  function withDisk(fake: ReturnType<typeof makeFakeSyncDB>) {
+    const disk: { rows: any[] | undefined } = { rows: undefined };
+    const snapshot = () => JSON.parse(JSON.stringify(fake.syncdb.get()));
+    fake.syncdb.save_to_disk = jest.fn(async () => {
+      disk.rows = snapshot();
+    });
+    fake.syncdb.has_unsaved_changes = () =>
+      JSON.stringify(snapshot()) !== JSON.stringify(disk.rows);
+    const diskChatRow = () =>
+      disk.rows?.find(
+        (row) =>
+          row.event === "chat" && row.message_id === baseMetadata.message_id,
+      );
+    return { disk, diskChatRow };
+  }
+
+  function placeholder() {
+    return {
+      event: "chat",
+      date: baseMetadata.message_date,
+      sender_id: baseMetadata.sender_id,
+      message_id: baseMetadata.message_id,
+      thread_id: baseMetadata.thread_id,
+      history: [],
+      generating: true,
+    };
+  }
+
+  function makeWriter(syncdb: any, extra: Record<string, unknown> = {}) {
+    return new ChatStreamWriter({
+      metadata: baseMetadata,
+      client: makeFakeClient(),
+      approverAccountId: "u",
+      syncdbOverride: syncdb as any,
+      logStoreFactory: () => ({ set: async () => {} }) as any,
+      ...extra,
+    } as any);
+  }
+
+  it("a successful turn leaves the reply in the file", async () => {
+    const fake = makeFakeSyncDB();
+    fake.setCurrent(placeholder());
+    const { diskChatRow } = withDisk(fake);
+    const writer = makeWriter(fake.syncdb);
+    await writer.handle({
+      type: "event",
+      event: { type: "message", text: "hi" },
+      seq: 0,
+    } as AcpStreamMessage);
+    await writer.handle({
+      type: "summary",
+      finalResponse: "the final answer",
+      seq: 1,
+    } as AcpStreamMessage);
+    // written by the turn itself, before any dispose or browser close
+    expect(fake.syncdb.save_to_disk).toHaveBeenCalled();
+    expect(diskChatRow()?.generating).toBe(false);
+    expect(diskChatRow()?.history?.[0]?.content).toContain("the final answer");
+    writer.dispose(true);
+  });
+
+  it("a failed turn leaves the error reply in the file", async () => {
+    const fake = makeFakeSyncDB();
+    fake.setCurrent(placeholder());
+    const { diskChatRow } = withDisk(fake);
+    const writer = makeWriter(fake.syncdb);
+    await writer.handle({
+      type: "event",
+      event: { type: "message", text: "partial" },
+      seq: 0,
+    } as AcpStreamMessage);
+    await writer.handle({
+      type: "error",
+      error: "the turn failed",
+      seq: 1,
+    } as AcpStreamMessage);
+    expect(writer.getTerminalState()).toBe("error");
+    expect(diskChatRow()?.generating).toBe(false);
+    expect(diskChatRow()?.history?.[0]?.content).toContain("the turn failed");
+    writer.dispose(true);
+  });
+
+  it("an interrupted turn leaves the interrupted reply in the file", async () => {
+    const fake = makeFakeSyncDB();
+    fake.setCurrent(placeholder());
+    const { diskChatRow } = withDisk(fake);
+    const writer = makeWriter(fake.syncdb, { runtimeKind: "acp" });
+    await writer.handle({
+      type: "event",
+      event: { type: "message", text: "partial result", delta: true },
+    } as any);
+    writer.notifyInterruptRequested("Conversation interrupted.");
+    await writer.handle({
+      type: "event",
+      event: {
+        type: "harness",
+        source: "acp",
+        kind: "stop",
+        data: { stopReason: "cancelled" },
+      },
+    } as any);
+    expect(writer.getTerminalState()).toBe("interrupted");
+    expect(diskChatRow()?.generating).toBe(false);
+    expect(diskChatRow()?.acp_interrupted).toBe(true);
+    expect(diskChatRow()?.history?.[0]?.content).toContain("partial result");
+    writer.dispose(true);
+  });
+
+  it("a failing save to disk does not fail the turn", async () => {
+    const fake = makeFakeSyncDB();
+    fake.setCurrent(placeholder());
+    fake.syncdb.save_to_disk = jest.fn(async () => {
+      throw new Error("EACCES: permission denied");
+    });
+    const writer = makeWriter(fake.syncdb);
+    await writer.handle({
+      type: "event",
+      event: { type: "message", text: "hi" },
+      seq: 0,
+    } as AcpStreamMessage);
+    await expect(
+      writer.handle({
+        type: "summary",
+        finalResponse: "done anyway",
+        seq: 1,
+      } as AcpStreamMessage),
+    ).resolves.toBeUndefined();
+    expect(fake.syncdb.save_to_disk).toHaveBeenCalled();
+    expect(writer.getTerminalState()).toBe("completed");
+    expect(findLastChatSet(fake.sets)?.generating).toBe(false);
+    expect(turns.finalizeAcpTurnLease).toHaveBeenCalledWith(
+      expect.objectContaining({ state: "completed" }),
+    );
+    expect(queue.clearAcpPayloads).toHaveBeenCalledTimes(1);
+    writer.dispose(true);
+    await writer.waitUntilDisposed();
+  });
+
+  it("dispose saves a writer that never got a terminal payload, and does not rewrite an up-to-date file", async () => {
+    const fake = makeFakeSyncDB();
+    fake.setCurrent(placeholder());
+    const { diskChatRow } = withDisk(fake);
+    const aborted = makeWriter(fake.syncdb);
+    await aborted.handle({
+      type: "event",
+      event: { type: "message", text: "partial output" },
+      seq: 0,
+    } as AcpStreamMessage);
+    aborted.dispose(true);
+    await aborted.waitUntilDisposed();
+    expect(fake.syncdb.save_to_disk).toHaveBeenCalledTimes(1);
+    expect(diskChatRow()?.generating).toBe(false);
+
+    const fake2 = makeFakeSyncDB();
+    fake2.setCurrent(placeholder());
+    withDisk(fake2);
+    const finished = makeWriter(fake2.syncdb);
+    await finished.handle({
+      type: "summary",
+      finalResponse: "done",
+      seq: 0,
+    } as AcpStreamMessage);
+    expect(fake2.syncdb.save_to_disk).toHaveBeenCalledTimes(1);
+    finished.dispose(true);
+    await finished.waitUntilDisposed();
+    expect(fake2.syncdb.save_to_disk).toHaveBeenCalledTimes(1);
+  });
+
+  it("completed-turn repair writes the repaired reply to the file", async () => {
+    const fake = makeFakeSyncDB();
+    const messageDate = "2026-07-31T19:33:55.502Z";
+    fake.setCurrent({
+      event: "chat",
+      date: messageDate,
+      sender_id: "codex-agent",
+      message_id: "msg-repair-disk",
+      thread_id: "thread-repair-disk",
+      generating: true,
+      history: [{ content: ":robot: Thinking..." }],
+    });
+    const { disk } = withDisk(fake);
+    (chatServer.acquireChatSyncDB as any).mockResolvedValue(fake.syncdb);
+    (queue.listAcpPayloads as any).mockReturnValue([
+      { type: "summary", finalResponse: "repaired answer", seq: 0 },
+    ]);
+    const repaired = await repairCompletedAcpTurn({
+      client: makeFakeClient() as any,
+      turn: {
+        project_id: "p",
+        path: "chat",
+        message_date: messageDate,
+        sender_id: "codex-agent",
+        message_id: "msg-repair-disk",
+        thread_id: "thread-repair-disk",
+      },
+    });
+    expect(repaired).toBe(true);
+    const row = disk.rows?.find(
+      (r) => r.event === "chat" && r.message_id === "msg-repair-disk",
+    );
+    expect(row?.generating).toBe(false);
+    expect(row?.history?.[0]?.content).toBe("repaired answer");
+  });
+});
