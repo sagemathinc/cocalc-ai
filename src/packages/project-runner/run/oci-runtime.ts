@@ -1105,7 +1105,8 @@ function quarantineReasons(): OciRuntimeReason[] {
   const reasons: OciRuntimeReason[] = [];
   if (quarantineUnreadable) reasons.push("runtime-quarantine-unreadable");
   if (unpersisted.size > 0) reasons.push("hold-not-persisted");
-  if (quarantine.size > 0) reasons.push("runtime-mismatch");
+  if (quarantine.size > 0 || unpersisted.size > 0)
+    reasons.push("runtime-mismatch");
   return reasons;
 }
 
@@ -1302,73 +1303,84 @@ export async function verifyStartedRuntime({
     inspect_oci_runtime,
     deps,
   });
-  let last = result;
-  if (result.matched !== true) {
-    // quarantined first: if the daemon dies during the stop, it stays so
-    const entry: QuarantineEntry = {
-      project_id,
-      container: `project-${project_id}`,
-      quarantined_at: new Date().toISOString(),
-      reason: result.reason ?? "runtime-mismatch",
-      init_pid,
-      conmon_pid,
-      ...(result.init_starttime
-        ? { init_starttime: result.init_starttime }
-        : {}),
-      ...(result.conmon_starttime
-        ? { conmon_starttime: result.conmon_starttime }
-        : {}),
-    };
-    quarantineProject(entry);
-    const stopped = await stop(result);
-    last = { ...result, matched: false, container_stopped: stopped };
-    quarantineProject({ ...entry, container_stopped: stopped });
-  }
-  // only separate hosts check a start (before the first evaluation too)
-  state = {
-    ...(state ?? {
-      mode: "separate",
-      expected: { path: OCI_RUNTIME_PATH, sha256: pinnedCrunSha256() ?? null },
-      preflight: null,
-    }),
-    last_start: last,
-  };
   const line = `oci-runtime: last_start matched=${result.matched} init_pid=${init_pid} conmon_pid=${conmon_pid} init_starttime=${result.init_starttime ?? "unknown"} conmon_starttime=${result.conmon_starttime ?? "unknown"} tries=${result.tries} project=${project_id}`;
-  if (result.matched === true) logger.info(line);
-  else {
-    logger.error(line);
-    logger.error(
-      `oci-runtime: refused reason=runtime-mismatch container_stopped=${last.container_stopped} project=${project_id}`,
-    );
-    // refused now (the heartbeat's health condition reads this), not only
-    // at the next evaluation
-    // (runtime-mismatch for a durable hold, hold-not-persisted when its
-    // write failed: never shown as durable)
-    const { quarantined: _q, hold_not_persisted: _h, ...rest } = state;
-    const quarantineCauses: OciRuntimeReason[] = [
-      "runtime-mismatch",
-      "hold-not-persisted",
-      "runtime-quarantine-unreadable",
-    ];
-    state = {
-      ...rest,
-      preflight: {
-        ...(state.preflight ?? {}),
-        status: "refused",
-        checked_at: new Date().toISOString(),
-        reasons: [
-          ...new Set([
-            ...(state.preflight?.reasons ?? []).filter(
-              (r) => !quarantineCauses.includes(r),
-            ),
-            ...quarantineReasons(),
-          ]),
-        ].sort() as OciRuntimeReason[],
-      },
-      ...quarantineReport(),
-    };
+  if (result.matched === true) {
+    publishLastStart(result, false);
+    logger.info(line);
+    return result;
   }
+  // Held first (the gate refuses at once), and the report says so before the
+  // stop runs (the two pidfd polls can take seconds); then the stop's result.
+  // If the daemon dies during the stop, the hold stays.
+  const entry: QuarantineEntry = {
+    project_id,
+    container: `project-${project_id}`,
+    quarantined_at: new Date().toISOString(),
+    reason: result.reason ?? "runtime-mismatch",
+    init_pid,
+    conmon_pid,
+    ...(result.init_starttime ? { init_starttime: result.init_starttime } : {}),
+    ...(result.conmon_starttime
+      ? { conmon_starttime: result.conmon_starttime }
+      : {}),
+  };
+  quarantineProject(entry);
+  publishLastStart({ ...result, matched: false }, true);
+  logger.error(line);
+  const stopped = await stop(result);
+  const last: LastStart = {
+    ...result,
+    matched: false,
+    container_stopped: stopped,
+  };
+  quarantineProject({ ...entry, container_stopped: stopped });
+  publishLastStart(last, true);
+  logger.error(
+    `oci-runtime: refused reason=runtime-mismatch container_stopped=${stopped} project=${project_id}`,
+  );
   return last;
+}
+
+/** The report after a start's check: on a mismatch, refused at once (the
+ * heartbeat's health condition reads it), not only at the next evaluation:
+ * runtime-mismatch, plus hold-not-persisted while the hold's write failed
+ * (listed apart from the durable holds). */
+function publishLastStart(last: LastStart, refused: boolean): void {
+  // only separate hosts check a start (before the first evaluation too)
+  const base: OciRuntimeReport = state ?? {
+    mode: "separate",
+    expected: { path: OCI_RUNTIME_PATH, sha256: pinnedCrunSha256() ?? null },
+    preflight: null,
+    last_start: null,
+  };
+  if (!refused) {
+    state = { ...base, last_start: last };
+    return;
+  }
+  const { quarantined: _q, hold_not_persisted: _h, ...rest } = base;
+  const quarantineCauses: OciRuntimeReason[] = [
+    "runtime-mismatch",
+    "hold-not-persisted",
+    "runtime-quarantine-unreadable",
+  ];
+  state = {
+    ...rest,
+    last_start: last,
+    preflight: {
+      ...(base.preflight ?? {}),
+      status: "refused",
+      checked_at: new Date().toISOString(),
+      reasons: [
+        ...new Set([
+          ...(base.preflight?.reasons ?? []).filter(
+            (r) => !quarantineCauses.includes(r),
+          ),
+          ...quarantineReasons(),
+        ]),
+      ].sort() as OciRuntimeReason[],
+    },
+    ...quarantineReport(),
+  };
 }
 
 export const REAL_POST_START_DEPS = (): PostStartDeps => ({

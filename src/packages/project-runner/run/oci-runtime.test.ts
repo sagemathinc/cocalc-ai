@@ -784,6 +784,13 @@ describe("the hold is set before the stop", () => {
     await inStop;
     // the stop hasn't finished: another project's start is already refused
     expect(store.entries.has(id)).toBe(true);
+    // and the report already says refused, with its reasons
+    expect(ociRuntimeReport()).toMatchObject({
+      preflight: { status: "refused", reasons: ["runtime-mismatch"] },
+      last_start: { matched: false },
+      quarantined: [id],
+    });
+    expect(ociRuntimeReport()?.last_start?.container_stopped).toBeUndefined();
     await expect(
       requireOciRuntimeForStart(other, {
         mode: "separate",
@@ -1261,7 +1268,11 @@ describe("the quarantine store is exact, and a failed write holds the host", () 
     };
     oci.setOciRuntimeQuarantineStore(flaky);
     mockLog.length = 0;
-    const stop = jest.fn(async () => "yes" as const);
+    let duringStop: any;
+    const stop = jest.fn(async () => {
+      duringStop = structuredClone(oci.ociRuntimeReport());
+      return "yes" as const;
+    });
     await oci.verifyStartedRuntime({
       project_id: id,
       init_pid: 600,
@@ -1279,9 +1290,20 @@ describe("the quarantine store is exact, and a failed write holds the host", () 
       stop,
     });
     expect(stop).toHaveBeenCalledTimes(1);
+    // already refused, with both reasons, while the stop ran
+    expect(duringStop).toMatchObject({
+      preflight: {
+        status: "refused",
+        reasons: ["hold-not-persisted", "runtime-mismatch"],
+      },
+      hold_not_persisted: [id],
+    });
+    expect(duringStop.quarantined).toBeUndefined();
     const report = oci.ociRuntimeReport()!;
-    expect(report.preflight?.reasons).toContain("hold-not-persisted");
-    expect(report.preflight?.reasons).not.toContain("runtime-mismatch");
+    expect(report.preflight?.reasons).toEqual([
+      "hold-not-persisted",
+      "runtime-mismatch",
+    ]);
     expect(report.hold_not_persisted).toEqual([id]);
     expect(report.quarantined).toBeUndefined();
     expect(
@@ -1302,7 +1324,7 @@ describe("the quarantine store is exact, and a failed write holds the host", () 
           env: {},
           deps: fsOf({}, { sha: pinnedCrunSha256()! }),
         }),
-      ).toEqual(["hold-not-persisted"]);
+      ).toEqual(["hold-not-persisted", "runtime-mismatch"]);
       expect(oci.ociRuntimeHeld()).toBe(true);
     }
     // the filesystem recovers: the retry writes the sentinel
