@@ -10,7 +10,16 @@ jest.mock("@cocalc/backend/logger", () => ({
 }));
 
 import { spawn, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,7 +37,11 @@ import {
   keepIdObserved,
   OCI_RUNTIME_PATH,
   ociRuntimeHeld,
-  ociRuntimeHeldProject,
+  ociRuntimeQuarantined,
+  ociRuntimeQuarantineDir,
+  fileQuarantineStore,
+  setOciRuntimeQuarantineStore,
+  type QuarantineEntry,
   ociRuntimeReport,
   parseConmonArgv,
   parseProcStat,
@@ -47,6 +60,17 @@ import {
 } from "./oci-runtime";
 
 const P = OCI_RUNTIME_PATH;
+
+// the quarantine in memory, except where a test uses the real file store
+function memoryStore() {
+  const entries = new Map<string, QuarantineEntry>();
+  return {
+    entries,
+    list: () => [...entries.values()],
+    put: (e: QuarantineEntry) => void entries.set(e.project_id, e),
+  };
+}
+beforeEach(() => setOciRuntimeQuarantineStore(memoryStore()));
 const D = "d".repeat(64);
 const ID: FileIdentity = {
   dev: "1",
@@ -557,8 +581,11 @@ describe("the host's state, the gate and the report", () => {
 
   it("a mismatch stops the container, holds the host and its project", async () => {
     const stop = jest.fn(async () => "yes" as const);
+    const store = memoryStore();
+    setOciRuntimeQuarantineStore(store);
+    const p1 = "11111111-2222-4333-8444-555555555555";
     const r = await verifyStartedRuntime({
-      project_id: "p1",
+      project_id: p1,
       init_pid: 600,
       conmon_pid: 500,
       deps: {
@@ -580,7 +607,11 @@ describe("the host's state, the gate and the report", () => {
     });
     expect(stop).toHaveBeenCalledTimes(1);
     expect(ociRuntimeHeld()).toBe(true);
-    expect(ociRuntimeHeldProject()).toBe("p1");
+    expect(ociRuntimeQuarantined(p1)).toBe(true);
+    expect(store.entries.get(p1)).toMatchObject({
+      container: `project-${p1}`,
+      container_stopped: "yes",
+    });
     // further starts are refused
     await expect(
       requireOciRuntimeForStart("p2", {
@@ -759,5 +790,148 @@ describe("read-only checks", () => {
     expect(spawns).toEqual(['spawn(\n      "/usr/bin/python3"']);
     // and nothing asks a binary for its version (that would execute P)
     expect(src).not.toMatch(/--version/);
+  });
+});
+
+describe("the quarantine survives a daemon restart", () => {
+  const id = "11111111-2222-4333-8444-555555555555";
+  const container = `project-${id}`;
+  let data: string;
+  const saved = process.env.COCALC_DATA;
+  beforeEach(async () => {
+    data = await mkdtemp(join(tmpdir(), "oci-quarantine-"));
+    process.env.COCALC_DATA = data;
+  });
+  afterEach(async () => {
+    if (saved == null) delete process.env.COCALC_DATA;
+    else process.env.COCALC_DATA = saved;
+    await rm(data, { recursive: true, force: true });
+  });
+
+  // a fresh daemon: every module loaded anew (the gate included)
+  const restart = () => {
+    let mods: any;
+    jest.isolateModules(() => {
+      mods = {
+        oci: require("./oci-runtime"),
+        gate: require("@cocalc/backend/podman/launch-policy"),
+      };
+    });
+    return mods as {
+      oci: typeof import("./oci-runtime");
+      gate: typeof import("@cocalc/backend/podman/launch-policy");
+    };
+  };
+  const mismatch = (oci: typeof import("./oci-runtime"), stop: any) =>
+    oci.verifyStartedRuntime({
+      project_id: id,
+      init_pid: 600,
+      conmon_pid: 500,
+      deps: {
+        readProc: async () => undefined,
+        runtimeFile: async () => ({
+          verified: true,
+          reasons: [],
+          hashed: false,
+        }),
+        sleep: async () => {},
+        runtimeUid: 3000,
+      },
+      stop,
+    });
+  const refusedOps = (
+    gate: typeof import("@cocalc/backend/podman/launch-policy"),
+  ) => {
+    for (const args of [
+      ["rm", "-f", "-t", "0", container],
+      ["stop", container],
+      ["kill", container],
+      ["start", container],
+      ["container", "rm", container],
+      ["rm", "-a"],
+    ])
+      expect(() => gate.checkPodmanLaunch(args, undefined)).toThrow(
+        /OCI runtime mismatch/,
+      );
+    // reading Podman's state is fine
+    expect(() =>
+      gate.checkPodmanLaunch(["inspect", container], undefined),
+    ).not.toThrow();
+    expect(() => gate.checkPodmanLaunch(["ps", "-a"], undefined)).not.toThrow();
+  };
+
+  it("mismatch, restart: stop and starts still refused; recovery clears both", async () => {
+    const first = restart();
+    const dir = first.oci.ociRuntimeQuarantineDir();
+    expect(dir).toBe(join(data, "oci-runtime-quarantine"));
+    // the sentinel is written before the stop
+    let sentinelAtStop = false;
+    await mismatch(first.oci, async () => {
+      sentinelAtStop = existsSync(join(dir, `${id}.json`));
+      return "yes";
+    });
+    expect(sentinelAtStop).toBe(true);
+    expect((statSync(dir).mode & 0o777).toString(8)).toBe("700");
+    refusedOps(first.gate);
+
+    // the daemon restarts: nothing in memory survives
+    const second = restart();
+    expect(second.oci.ociRuntimeQuarantined(id)).toBe(true);
+    refusedOps(second.gate);
+    await expect(
+      second.oci.requireOciRuntimeForStart(
+        "99999999-2222-4333-8444-555555555555",
+        { mode: "separate", env: {}, deps: fsOf() },
+      ),
+    ).rejects.toMatchObject({
+      reasons: expect.arrayContaining(["runtime-mismatch"]),
+    });
+
+    // the operator recovery: the sentinel removed (after the runtime is fixed
+    // and the container dealt with)
+    unlinkSync(join(dir, `${id}.json`));
+    await second.oci.evaluateOciRuntime({
+      mode: "separate",
+      env: {},
+      deps: fsOf({}, { sha: pinnedCrunSha256()! }),
+    });
+    expect(second.oci.ociRuntimeHeld()).toBe(false);
+    expect(second.oci.ociRuntimeQuarantined(id)).toBe(false);
+    expect(second.oci.ociRuntimeReport()?.preflight?.status).toBe("verified");
+    expect(() =>
+      second.gate.checkPodmanLaunch(["rm", "-f", container], undefined),
+    ).not.toThrow();
+  });
+
+  it("a quarantine it can't read refuses starts and every project container", async () => {
+    const dir = ociRuntimeQuarantineDir();
+    mkdirSync(dir, { mode: 0o755 });
+    chmodSync(dir, 0o755); // not private
+    const mods = restart();
+    expect(mods.oci.ociRuntimeHeld()).toBe(true);
+    expect(() =>
+      mods.gate.checkPodmanLaunch(["rm", "-f", "project-anything"], undefined),
+    ).toThrow(/OCI runtime mismatch/);
+    expect(
+      await mods.oci.evaluateOciRuntime({
+        mode: "separate",
+        env: {},
+        deps: fsOf(),
+      }),
+    ).toContain("runtime-quarantine-unreadable");
+    // a stray file in it is the same
+    chmodSync(dir, 0o700);
+    writeFileSync(join(dir, "notes.txt"), "x");
+    expect(restart().oci.ociRuntimeHeld()).toBe(true);
+  });
+
+  it("the store refuses a link, and keeps nothing but project ids", () => {
+    const dir = ociRuntimeQuarantineDir();
+    symlinkSync(tmpdir(), dir);
+    const store = fileQuarantineStore(dir);
+    expect(() => store.list()).toThrow(/not a private directory/);
+    expect(() =>
+      fileQuarantineStore(join(data, "q")).put({ project_id: "../x" } as any),
+    ).toThrow(/not a project id/);
   });
 });

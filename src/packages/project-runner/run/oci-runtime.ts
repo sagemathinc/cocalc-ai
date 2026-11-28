@@ -41,11 +41,25 @@ there.
 
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { constants as fsConstants } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeSync,
+} from "node:fs";
 import { access, lstat, open, readFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import getLogger from "@cocalc/backend/logger";
-import { PodmanLaunchRefused } from "@cocalc/backend/podman/launch-policy";
+import {
+  PodmanLaunchRefused,
+  setPodmanQuarantine,
+} from "@cocalc/backend/podman/launch-policy";
 import { pinnedCrunSha256 } from "@cocalc/backend/podman/container-runtime-pins";
 
 const logger = getLogger("project-runner:oci-runtime");
@@ -70,6 +84,7 @@ export type OciRuntimeReason =
   | "runtime-override"
   | "runtime-by-name"
   | "runtime-mismatch"
+  | "runtime-quarantine-unreadable"
   | "mode-invalid";
 
 export const OCI_RUNTIME_UNAVAILABLE =
@@ -760,28 +775,206 @@ export interface OciRuntimeReport {
   preflight: OciRuntimePreflight | null;
   last_start: LastStart | null;
   keepid_observed?: string;
+  // projects whose container is quarantined after a mismatch
+  quarantined?: string[];
 }
 
 let state: OciRuntimeReport | null = null;
 let verifiedIdentity: FileIdentity | undefined;
-// a mismatch holds the host refused until the daemon restarts
-let held: LastStart | undefined;
-let heldProject: string | undefined;
 let lastLogged: string | undefined;
 
 export function ociRuntimeReport(): OciRuntimeReport | null {
   return state;
 }
 
-/** A start after a mismatch is refused until the daemon restarts. */
-export function ociRuntimeHeld(): boolean {
-  return held != null;
+// ---------------------------------------------------------------------------
+// the quarantine
+//
+// A container stopped after a mismatch stays quarantined across daemon
+// restarts (a restart doesn't fix the runtime): one sentinel file per
+// project in the daemon's private state directory, written before the stop.
+// While any is there the host refuses starts, and no podman call may act on
+// that container (backend/podman/launch-policy.ts), since podman stop, rm or
+// start would run the runtime Podman recorded for it. The operator recovery
+// removes the sentinel; the daemon reads the directory at load (before any
+// cleanup can run), at every evaluation and before each start. A directory
+// it can't read is treated as quarantining every project container.
+
+export interface QuarantineEntry {
+  project_id: string;
+  container: string;
+  quarantined_at: string;
+  reason: string;
+  init_pid?: number;
+  init_starttime?: string;
+  conmon_pid?: number;
+  conmon_starttime?: string;
+  container_stopped?: "yes" | "unknown";
 }
 
-/** The project whose container was stopped after a mismatch, if any. */
-export function ociRuntimeHeldProject(): string | undefined {
-  return heldProject;
+export interface QuarantineStore {
+  // every entry; throws when the directory can't be read exactly
+  list(): QuarantineEntry[];
+  // write (or replace) one entry durably
+  put(entry: QuarantineEntry): void;
 }
+
+const PROJECT_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The daemon state directory (runtime-hardening.ts daemonStateDir). */
+export function ociRuntimeQuarantineDir(env = process.env): string {
+  return join(
+    `${env.COCALC_DATA ?? env.DATA ?? "/mnt/cocalc/data"}`,
+    "oci-runtime-quarantine",
+  );
+}
+
+export function fileQuarantineStore(
+  dir = ociRuntimeQuarantineDir(),
+  uid = process.getuid?.() ?? -1,
+): QuarantineStore {
+  // the directory must be the daemon's own, private, and not a link
+  const checkDir = (): boolean => {
+    let st;
+    try {
+      st = lstatSync(dir);
+    } catch (err: any) {
+      if (err?.code === "ENOENT") return false;
+      throw err;
+    }
+    if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o077) !== 0)
+      throw new Error(`${dir} is not a private directory of the daemon`);
+    return true;
+  };
+  return {
+    list() {
+      if (!checkDir()) return [];
+      const entries: QuarantineEntry[] = [];
+      for (const name of readdirSync(dir)) {
+        if (name.startsWith(".")) continue; // a write in progress
+        const id = name.endsWith(".json") ? name.slice(0, -5) : "";
+        if (!PROJECT_ID.test(id)) throw new Error(`unexpected entry ${name}`);
+        const fd = openSync(
+          join(dir, name),
+          fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW,
+        );
+        let entry: QuarantineEntry;
+        try {
+          entry = JSON.parse(readFileSync(fd, "utf8"));
+        } finally {
+          closeSync(fd);
+        }
+        if (entry?.project_id !== id) throw new Error(`bad entry ${name}`);
+        entries.push(entry);
+      }
+      return entries;
+    },
+    put(entry) {
+      if (!PROJECT_ID.test(entry.project_id))
+        throw new Error("not a project id");
+      if (!checkDir()) {
+        mkdirSync(dir, { mode: 0o700 });
+        checkDir();
+      }
+      const tmp = join(
+        dir,
+        `.${entry.project_id}.${process.pid}.${Date.now()}.tmp`,
+      );
+      const fd = openSync(
+        tmp,
+        fsConstants.O_WRONLY |
+          fsConstants.O_CREAT |
+          fsConstants.O_EXCL |
+          fsConstants.O_NOFOLLOW,
+        0o600,
+      );
+      try {
+        writeSync(fd, `${JSON.stringify(entry)}\n`);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(tmp, join(dir, `${entry.project_id}.json`));
+      const dfd = openSync(dir, fsConstants.O_RDONLY);
+      try {
+        fsyncSync(dfd);
+      } finally {
+        closeSync(dfd);
+      }
+    },
+  };
+}
+
+let quarantineStore: QuarantineStore = fileQuarantineStore();
+let quarantine = new Map<string, QuarantineEntry>();
+// entries whose write failed: kept (in memory) until the daemon restarts
+const unpersisted = new Map<string, QuarantineEntry>();
+let quarantineUnreadable = false;
+
+/** Re-read the quarantine and hand it to the podman gate. */
+export function loadOciRuntimeQuarantine(): void {
+  try {
+    quarantine = new Map(
+      quarantineStore.list().map((e) => [e.project_id, e] as const),
+    );
+    quarantineUnreadable = false;
+  } catch (err) {
+    quarantineUnreadable = true;
+    logger.error("oci-runtime: the quarantine directory can't be read", {
+      err: `${err}`,
+    });
+  }
+  for (const [id, e] of unpersisted)
+    if (!quarantine.has(id)) quarantine.set(id, e);
+  setPodmanQuarantine(
+    [...quarantine.values()].map((e) => e.container),
+    { unknown: quarantineUnreadable },
+  );
+}
+
+function quarantineProject(entry: QuarantineEntry): void {
+  quarantine.set(entry.project_id, entry);
+  try {
+    quarantineStore.put(entry);
+    unpersisted.delete(entry.project_id);
+  } catch (err) {
+    unpersisted.set(entry.project_id, entry);
+    logger.error("oci-runtime: writing the quarantine sentinel failed", {
+      project_id: entry.project_id,
+      err: `${err}`,
+    });
+  }
+  setPodmanQuarantine(
+    [...quarantine.values()].map((e) => e.container),
+    { unknown: quarantineUnreadable },
+  );
+}
+
+/** Starts are refused while any container is quarantined (or unknown). */
+export function ociRuntimeHeld(): boolean {
+  return quarantine.size > 0 || quarantineUnreadable;
+}
+
+/** Whether this project's container is quarantined (no podman call). */
+export function ociRuntimeQuarantined(project_id: string): boolean {
+  return quarantineUnreadable || quarantine.has(project_id);
+}
+
+/** The quarantined projects (for the report). */
+export function ociRuntimeQuarantine(): QuarantineEntry[] {
+  return [...quarantine.values()];
+}
+
+/** Tests: use another store (and read it). */
+export function setOciRuntimeQuarantineStore(store: QuarantineStore): void {
+  quarantineStore = store;
+  unpersisted.clear();
+  loadOciRuntimeQuarantine();
+}
+
+// before anything in this daemon can run podman on a project container
+loadOciRuntimeQuarantine();
 
 /** keep-id: record what podmanRuntimeArgs() picked for a start. */
 export function noteKeepIdRuntime(args: readonly string[]): void {
@@ -799,9 +992,11 @@ export function noteKeepIdRuntime(args: readonly string[]): void {
 export function resetOciRuntimeState(): void {
   state = null;
   verifiedIdentity = undefined;
-  held = undefined;
-  heldProject = undefined;
   lastLogged = undefined;
+  quarantine = new Map();
+  unpersisted.clear();
+  quarantineUnreadable = false;
+  setPodmanQuarantine([]);
 }
 
 function logOnce(line: string, level: "info" | "error") {
@@ -835,6 +1030,7 @@ export async function evaluateOciRuntime({
   now?: () => Date;
 }): Promise<OciRuntimeReason[]> {
   const checked_at = now().toISOString();
+  loadOciRuntimeQuarantine();
   if (mode !== "separate") {
     const observed =
       mode === "keep-id" && keepIdArgs
@@ -855,7 +1051,8 @@ export async function evaluateOciRuntime({
   if (override) reasons.push(override);
   const file = await checkRuntimeFile({ lastVerified: verifiedIdentity, deps });
   reasons.push(...file.reasons);
-  if (held) reasons.push("runtime-mismatch");
+  if (quarantineUnreadable) reasons.push("runtime-quarantine-unreadable");
+  else if (quarantine.size > 0) reasons.push("runtime-mismatch");
   const sorted = [...new Set(reasons)].sort();
   if (sorted.length === 0) verifiedIdentity = file.identity;
   state = {
@@ -868,6 +1065,7 @@ export async function evaluateOciRuntime({
       ...(file.identity ? { identity: file.identity } : {}),
     },
     last_start: state?.last_start ?? null,
+    ...(quarantine.size ? { quarantined: [...quarantine.keys()].sort() } : {}),
   };
   logOnce(
     sorted.length === 0
@@ -922,10 +1120,25 @@ export async function verifyStartedRuntime({
   });
   let last = result;
   if (result.matched !== true) {
+    // quarantined first: if the daemon dies during the stop, it stays so
+    const entry: QuarantineEntry = {
+      project_id,
+      container: `project-${project_id}`,
+      quarantined_at: new Date().toISOString(),
+      reason: result.reason ?? "runtime-mismatch",
+      init_pid,
+      conmon_pid,
+      ...(result.init_starttime
+        ? { init_starttime: result.init_starttime }
+        : {}),
+      ...(result.conmon_starttime
+        ? { conmon_starttime: result.conmon_starttime }
+        : {}),
+    };
+    quarantineProject(entry);
     const stopped = await stop(result);
     last = { ...result, matched: false, container_stopped: stopped };
-    held = last;
-    heldProject = project_id;
+    quarantineProject({ ...entry, container_stopped: stopped });
   }
   // only separate hosts check a start (before the first evaluation too)
   state = {

@@ -14,6 +14,12 @@ Only the gate mints policies (./launch-policy-mint.ts; a structural test
 checks that nothing else imports it).
 */
 
+import {
+  parsePodmanCreatePrefix,
+  PODMAN_ROOT_BOOLEAN_OPTIONS,
+  PODMAN_ROOT_VALUE_OPTIONS,
+} from "./create-options";
+
 export type PodmanLaunchVerb = "create" | "run" | "exec" | "build";
 
 export const PODMAN_LAUNCH_VERBS: readonly PodmanLaunchVerb[] = [
@@ -395,6 +401,56 @@ function isUsernsFlag(arg: string): boolean {
   return false;
 }
 
+// Containers stopped after their OCI runtime failed the check
+// (project-runner's oci-runtime.ts): podman stop, kill, rm, start, ... would
+// run the runtime Podman recorded for them, which is exactly the one that
+// failed. Only these verbs, which read Podman's own state, may name them.
+const QUARANTINE_READ_ONLY = new Set([
+  "ps",
+  "inspect",
+  "logs",
+  "container exists",
+  "container inspect",
+  "container ps",
+  "container list",
+  "container ls",
+  "container logs",
+]);
+let quarantined: ReadonlySet<string> = new Set();
+// true while the quarantine couldn't be read: no project container may be
+// acted on at all
+let quarantineUnknown = false;
+
+/** Set the containers no podman call may act on (see above). */
+export function setPodmanQuarantine(
+  names: Iterable<string>,
+  { unknown = false }: { unknown?: boolean } = {},
+): void {
+  quarantined = new Set(names);
+  quarantineUnknown = unknown;
+}
+
+function checkQuarantine(args: readonly string[], key: string | undefined) {
+  if (quarantined.size === 0 && !quarantineUnknown) return;
+  if (key != null && QUARANTINE_READ_ONLY.has(key)) return;
+  const named = (arg: string) => {
+    const value = arg.startsWith("--name=") ? arg.slice(7) : arg;
+    return quarantineUnknown
+      ? value.startsWith("project-")
+      : quarantined.has(value);
+  };
+  if (
+    args.some(named) ||
+    // every container, a quarantined one included
+    args.some((arg) => arg === "--all" || arg === "-a")
+  ) {
+    throw new PodmanLaunchRefused(
+      "container-quarantined",
+      "podman: this container was stopped after an OCI runtime mismatch; an operator removes it",
+    );
+  }
+}
+
 /**
  * Throws unless args may run with policy: a gated verb needs a policy for
  * that verb, and the only user namespace flags allowed are the policy's own,
@@ -411,6 +467,7 @@ export function checkPodmanLaunch(
       `podman: the global option ${parsed.badOption} is not allowed`,
     );
   }
+  checkQuarantine(args, parsed.key);
   const verb = parsed.key == null ? undefined : LAUNCH_VERBS[parsed.key];
   if (verb == null) {
     if (parsed.key == null || !NON_LAUNCH_VERBS.has(parsed.key)) {
@@ -488,15 +545,30 @@ export function checkPodmanLaunch(
       );
     }
   }
-  // A pinned runtime: exactly one --runtime, with exactly that value (an
-  // absolute path, never a name), anywhere in the argv.
+  // A pinned runtime: exactly one --runtime among the options before the
+  // image (the global ones before the verb allow only --log-level), with
+  // exactly that value (an absolute path, never a name). What follows the
+  // image is the container's command and never counts. A prefix that can't
+  // be read exactly, or another root flag there that changes what Podman
+  // runs (--conmon, --runtime-flag, --root, ...), is refused.
   if (policy.runtime != null && (verb === "create" || verb === "run")) {
-    const values: string[] = [];
-    for (let i = 0; i < args.length; i++) {
-      if (args[i] === "--runtime") values.push(args[i + 1] ?? "");
-      else if (args[i].startsWith("--runtime=")) values.push(args[i].slice(10));
-    }
-    if (values.length !== 1 || values[0] !== policy.runtime) {
+    const prefix = parsePodmanCreatePrefix(args, parsed.index + 1, verb);
+    const values = (prefix?.options ?? [])
+      .filter((o) => o.name === "--runtime")
+      .map((o) => o.value);
+    const otherRoot = (prefix?.options ?? []).some(
+      (o) =>
+        o.name !== "--runtime" &&
+        o.name !== "--log-level" &&
+        (PODMAN_ROOT_VALUE_OPTIONS.includes(o.name) ||
+          PODMAN_ROOT_BOOLEAN_OPTIONS.includes(o.name)),
+    );
+    if (
+      prefix == null ||
+      otherRoot ||
+      values.length !== 1 ||
+      values[0] !== policy.runtime
+    ) {
       throw new PodmanLaunchRefused(
         "runtime-not-from-policy",
         "podman: the container must get exactly the launch policy's OCI runtime",

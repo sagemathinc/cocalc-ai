@@ -36,7 +36,7 @@
   "--conmon-pidfile",
   "/run/cocalc/containers/rootless/runtime-user/overlay-containers/aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbccccccccccccccccdddddddddddddddd/userdata/conmon.pid",
   "--exit-command",
-  "/opt/cocalc/container-runtime/current/bin/podman",
+  "/opt/cocalc/container-runtime/20261014T214914Z-e2b488dd-github-6/bin/podman",
   "--exit-command-arg",
   "--root",
   "--exit-command-arg",

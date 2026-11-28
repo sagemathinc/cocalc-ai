@@ -3,6 +3,7 @@ import {
   PodmanLaunchRefused,
   podmanExecTarget,
   podmanLaunchVerb,
+  setPodmanQuarantine,
 } from "./launch-policy";
 import { mintPodmanLaunchPolicy } from "./launch-policy-mint";
 import { PodmanLaunchPolicy } from "./launch-policy";
@@ -92,7 +93,7 @@ describe("checkPodmanLaunch", () => {
       );
   });
 
-  it("a policy with a runtime binds create/run to exactly that runtime", () => {
+  describe("a policy with a runtime binds create/run to exactly that runtime", () => {
     const P = "/usr/local/libexec/cocalc/crun";
     const pinned = (verb: "create" | "run") =>
       mintPodmanLaunchPolicy({
@@ -101,42 +102,137 @@ describe("checkPodmanLaunch", () => {
         usernsArgs: KEEP_ID,
         runtime: P,
       });
+    const ok = (verb: "create" | "run", args: string[]) =>
+      expect(() =>
+        checkPodmanLaunch([verb, ...args], pinned(verb)),
+      ).not.toThrow();
+    const refused = (verb: "create" | "run", args: string[]) =>
+      expect(() =>
+        checkPodmanLaunch(
+          args[0] === verb ? args : [verb, ...args],
+          pinned(verb),
+        ),
+      ).toThrow(/exactly the launch policy's OCI runtime/);
+
     for (const verb of ["create", "run"] as const) {
-      expect(() =>
-        checkPodmanLaunch(
-          [verb, ...KEEP_ID, "--runtime", P, "img"],
-          pinned(verb),
-        ),
-      ).not.toThrow();
-      expect(() =>
-        checkPodmanLaunch(
-          [verb, ...KEEP_ID, `--runtime=${P}`, "img"],
-          pinned(verb),
-        ),
-      ).not.toThrow();
-      for (const runtime of [
-        [],
-        ["--runtime", "crun"],
-        ["--runtime", "runc"],
-        ["--runtime", "/usr/bin/crun"],
-        ["--runtime", P, "--runtime", P],
-        ["--runtime", P, `--runtime=${P}`],
-        ["--runtime=/opt/x/crun"],
-      ])
+      it(`${verb}: the runtime before the image`, () => {
+        ok(verb, [...KEEP_ID, "--runtime", P, "img"]);
+        ok(verb, [
+          "--runtime",
+          P,
+          ...KEEP_ID,
+          "--name",
+          "x",
+          "-e",
+          "A=1",
+          "img",
+        ]);
+        ok(verb, [...KEEP_ID, `--runtime=${P}`, "img"]);
+      });
+
+      it(`${verb}: (a) the runtime only after the image is refused`, () => {
+        refused(verb, [...KEEP_ID, "img", "--runtime", P]);
+        refused(verb, [...KEEP_ID, "img", `--runtime=${P}`]);
+      });
+
+      it(`${verb}: (b) one before the image, another value after it, is allowed`, () => {
+        ok(verb, [
+          ...KEEP_ID,
+          "--runtime",
+          P,
+          "img",
+          "--runtime",
+          "/usr/bin/runc",
+        ]);
+      });
+
+      it(`${verb}: (c) a global --runtime before the verb is refused`, () => {
         expect(() =>
           checkPodmanLaunch(
-            [verb, ...KEEP_ID, ...runtime, "img"],
+            [
+              "--runtime",
+              "/usr/bin/runc",
+              verb,
+              ...KEEP_ID,
+              "img",
+              "--runtime",
+              P,
+            ],
             pinned(verb),
           ),
-        ).toThrow(/exactly the launch policy's OCI runtime/);
+        ).toThrow(/global option --runtime/);
+      });
+
+      it(`${verb}: (d) two in the prefix are refused`, () => {
+        refused(verb, [...KEEP_ID, "--runtime", P, "--runtime", P, "img"]);
+        refused(verb, [...KEEP_ID, "--runtime", P, `--runtime=${P}`, "img"]);
+        refused(verb, [
+          "--runtime",
+          "/usr/bin/runc",
+          ...KEEP_ID,
+          "--runtime",
+          P,
+          "img",
+        ]);
+      });
+
+      it(`${verb}: (e) a container command containing --runtime is allowed`, () => {
+        ok(verb, [
+          ...KEEP_ID,
+          "--runtime",
+          P,
+          "img",
+          "sh",
+          "-c",
+          "x --runtime=y",
+        ]);
+      });
+
+      it(`${verb}: a wrong or missing runtime, or by name, is refused`, () => {
+        for (const runtime of [
+          [],
+          ["--runtime", "crun"],
+          ["--runtime", "runc"],
+          ["--runtime", "/usr/bin/crun"],
+          ["--runtime=/opt/x/crun"],
+        ])
+          refused(verb, [...KEEP_ID, ...runtime, "img"]);
+      });
+
+      it(`${verb}: an unreadable prefix, or a root flag that changes what runs, is refused`, () => {
+        for (const extra of [
+          ["--mystery"],
+          ["--name"],
+          ["--"],
+          ["-"],
+          ["-Z"],
+          ["--rm=maybe"],
+          ["--conmon", "/tmp/x"],
+          ["--runtime-flag", "debug"],
+          ["--root", "/tmp/x"],
+          ["--remote"],
+        ])
+          refused(verb, [...KEEP_ID, "--runtime", P, ...extra, "img"]);
+        // the value of an option is not an option, and no image at all
+        refused(verb, [...KEEP_ID, "--label", "--runtime", "img"]);
+        refused(verb, [...KEEP_ID, "--runtime", P]);
+      });
     }
-    // without a pinned runtime (keep-id) nothing changes
-    expect(() =>
-      checkPodmanLaunch(
-        ["create", ...KEEP_ID, "--runtime", "crun", "img"],
-        policy("create"),
-      ),
-    ).not.toThrow();
+
+    it("without a pinned runtime (keep-id) nothing changes", () => {
+      expect(() =>
+        checkPodmanLaunch(
+          ["create", ...KEEP_ID, "--runtime", "crun", "img"],
+          policy("create"),
+        ),
+      ).not.toThrow();
+      expect(() =>
+        checkPodmanLaunch(
+          ["create", ...KEEP_ID, "img", "--runtime", "x"],
+          policy("create"),
+        ),
+      ).not.toThrow();
+    });
   });
 
   it("an empty policy allows no user namespace flags at all", () => {
@@ -356,5 +452,55 @@ describe("checkPodmanLaunch: every --userns* option is a user namespace flag", (
         checkPodmanLaunch(["build", flag.split("=")[0], "x", "."], b),
       ).toThrow(PodmanLaunchRefused);
     }
+  });
+});
+
+describe("the OCI runtime quarantine", () => {
+  afterEach(() => setPodmanQuarantine([]));
+  const q = "project-11111111-2222-4333-8444-555555555555";
+
+  it("refuses every call that acts on a quarantined container, but reads", () => {
+    setPodmanQuarantine([q]);
+    for (const args of [
+      ["rm", "-f", q],
+      ["stop", "-t", "5", q],
+      ["kill", q],
+      ["start", q],
+      ["wait", q],
+      ["container", "stop", q],
+      ["stop", "--all"],
+      ["rm", "-a"],
+    ])
+      expect(() => checkPodmanLaunch(args, undefined)).toThrow(
+        /OCI runtime mismatch/,
+      );
+    expect(() =>
+      checkPodmanLaunch(
+        ["create", ...KEEP_ID, `--name=${q}`, "--replace", "img"],
+        policy("create"),
+      ),
+    ).toThrow(/OCI runtime mismatch/);
+    for (const args of [
+      ["inspect", q],
+      ["container", "inspect", q],
+      ["ps", "-a"],
+      ["logs", q],
+      ["rm", "-f", "project-other"],
+    ])
+      expect(() => checkPodmanLaunch(args, undefined)).not.toThrow();
+  });
+
+  it("an unreadable quarantine covers every project container", () => {
+    setPodmanQuarantine([], { unknown: true });
+    expect(() =>
+      checkPodmanLaunch(["rm", "-f", "project-x"], undefined),
+    ).toThrow(/OCI runtime mismatch/);
+    expect(() =>
+      checkPodmanLaunch(["rm", "-f", "codex-x"], undefined),
+    ).not.toThrow();
+    setPodmanQuarantine([]);
+    expect(() =>
+      checkPodmanLaunch(["rm", "-f", "project-x"], undefined),
+    ).not.toThrow();
   });
 });

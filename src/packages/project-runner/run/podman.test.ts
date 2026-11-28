@@ -1698,6 +1698,38 @@ describe("project-runner podman orphan fallback", () => {
       );
     });
 
+    it("the real create argv passes the launch gate with its policy", async () => {
+      await startProject();
+      const call = mockPodman.mock.calls.find(([args]) =>
+        (args as string[]).includes("--name"),
+      )!;
+      const [mocked, opts] = call as [string[], { policy?: any }];
+      // what the mocks leave out: mountArg's --mount=... and the rootfs path
+      const args = mocked.map((a) =>
+        a === ""
+          ? "--mount=type=bind,source=/src,target=/dst,rw"
+          : a == null
+            ? "/rootfs"
+            : a,
+      );
+      const { checkPodmanLaunch } = jest.requireActual(
+        "@cocalc/backend/podman/launch-policy",
+      );
+      expect(opts.policy?.runtime).toBe(OCI_RUNTIME_PATH);
+      expect(() => checkPodmanLaunch(args, opts.policy)).not.toThrow();
+      // and the same argv with the runtime only after the image is refused
+      const i = args.indexOf("--runtime");
+      const moved = [
+        ...args.slice(0, i),
+        ...args.slice(i + 2),
+        "--runtime",
+        OCI_RUNTIME_PATH,
+      ];
+      expect(() => checkPodmanLaunch(moved, opts.policy)).toThrow(
+        /exactly the launch policy's OCI runtime/,
+      );
+    });
+
     it("passes exactly the pinned runtime, checks it first, and verifies the start", async () => {
       mockRequireOciRuntime.mockClear();
       mockVerifyStartedRuntime.mockClear();

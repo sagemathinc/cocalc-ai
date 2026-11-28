@@ -127,7 +127,7 @@ import {
 import {
   noteKeepIdRuntime,
   OciRuntimeUnavailableError,
-  ociRuntimeHeldProject,
+  ociRuntimeQuarantined,
   REAL_POST_START_DEPS,
   requireOciRuntimeForStart,
   verifyStartedRuntime,
@@ -3118,9 +3118,10 @@ export async function stop(opts: { project_id?: string; force?: boolean }) {
 
 async function stopUnlocked({ project_id }: { project_id: string }) {
   logger.debug("stop", { project_id });
-  if (ociRuntimeHeldProject() === project_id) {
+  if (ociRuntimeQuarantined(project_id)) {
     // podman stop/rm would run the container's recorded runtime, the one
-    // that failed the check: removing it is an operator step
+    // that failed the check: removing it is an operator step (the podman
+    // gate refuses it too)
     throw Error(
       "this project's container was started with an unexpected runtime and was stopped without it; an operator removes it after fixing the runtime",
     );
