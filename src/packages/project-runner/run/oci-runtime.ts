@@ -844,7 +844,10 @@ export function ociRuntimeReport(): OciRuntimeReport | null {
 //
 // The store is created at the daemon's first start, with a marker beside it
 // in the data directory: a missing store with the marker present is UNKNOWN
-// (it was deleted, perhaps with holds), never a fresh host.
+// (it was deleted, perhaps with holds), never a fresh host. A crash during
+// that first start can leave the (empty) store without its marker, which is
+// UNKNOWN too: the operator checks that the store holds no sentinels, then
+// creates the marker (the daemon's own, 0600) or removes the empty store.
 //
 // Residual: the store and its marker belong to the daemon's uid, which is
 // the runtime uid, so a compromise of that uid can remove both (and so the
@@ -1025,8 +1028,17 @@ export function fileQuarantineStore(
       if (st == null) return false;
       if (!st.isDirectory() || st.uid !== uid)
         throw new Error(`${parent} is not the daemon's own directory`);
-    } else if (!ownDir(parent)) {
-      throw new Error(`${parent} is missing on a separate-uid host`);
+    } else {
+      // provisioned: there, the daemon's own directory (not a link), and no
+      // group or other write. Not 0700: Podman relaxes it on a separate
+      // start and bootstrap creates it 0755; the store inside is private.
+      const st = stat(parent);
+      if (st == null)
+        throw new Error(`${parent} is missing on a separate-uid host`);
+      if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o022) !== 0)
+        throw new Error(
+          `${parent} is not the daemon's own directory without group/other write`,
+        );
     }
     const hasDir = ownDir(dir);
     const hasMarker = ownMarker();
@@ -1093,10 +1105,23 @@ export function fileQuarantineStore(
       const tmp = join(dir, `.probe.${process.pid}.${Date.now()}.tmp`);
       const fd = openSync(tmp, CREATE_NEW, 0o600);
       try {
-        writeAll(fd, "probe\n", write);
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
+        try {
+          writeAll(fd, "probe\n", write);
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+      } catch (err) {
+        // a failed probe leaves nothing behind (a leftover would hold the
+        // host unknown for good); a failed put's temp file stays, as the
+        // signal it is
+        try {
+          unlinkSync(tmp);
+          fsyncPath(dir);
+        } catch {
+          // the original error is the one that counts
+        }
+        throw err;
       }
       unlinkSync(tmp);
       fsyncPath(dir);

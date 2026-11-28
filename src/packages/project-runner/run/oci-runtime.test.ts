@@ -16,6 +16,7 @@ import {
   mkdirSync,
   closeSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmdirSync,
   statSync,
@@ -46,6 +47,7 @@ import {
   fileQuarantineStore,
   setOciRuntimeQuarantineStore,
   validQuarantineEntry,
+  SEPARATE_UID_ROOT_MARKER,
   type QuarantineEntry,
   ociRuntimeReport,
   parseConmonArgv,
@@ -1441,12 +1443,31 @@ describe("the quarantine store is exact, and a failed write holds the host", () 
       expect(existsSync(data)).toBe(false);
     });
 
-    it("a data directory others can write is unknown", () => {
-      chmodSync(data, 0o770);
+    it("the data directory may be 0711 or 0755 (the real shapes), not group/other-writable", () => {
       try {
-        expect(start().oci.ociRuntimeHeld()).toBe(true);
+        for (const mode of [0o711, 0o755, 0o700]) {
+          chmodSync(data, mode);
+          expect(start().oci.ociRuntimeHeld()).toBe(false);
+        }
+        for (const mode of [0o770, 0o757, 0o775]) {
+          chmodSync(data, mode);
+          expect(start().oci.ociRuntimeHeld()).toBe(true);
+        }
       } finally {
         chmodSync(data, 0o700);
+      }
+    });
+
+    it("a data directory that is a link is unknown", async () => {
+      const real = await mkdtemp(join(tmpdir(), "oci-real-"));
+      try {
+        await rm(data, { recursive: true, force: true });
+        symlinkSync(real, data);
+        expect(start().oci.ociRuntimeHeld()).toBe(true);
+      } finally {
+        await rm(data, { force: true });
+        mkdirSync(data, { mode: 0o700 });
+        await rm(real, { recursive: true, force: true });
       }
     });
 
@@ -1507,6 +1528,36 @@ describe("the quarantine store is exact, and a failed write holds the host", () 
     expect(() => stuck.put(good)).toThrow(/short write/);
     expect(() => stuck.probe()).toThrow(/short write/);
     expect(existsSync(join(dir(), `${id}.json`))).toBe(false);
+  });
+
+  it("a failed probe leaves nothing behind, and the next load is clear", () => {
+    const { oci } = restart();
+    let fail = true;
+    const { writeSync } = require("node:fs");
+    const store = fileQuarantineStore(
+      dir(),
+      process.getuid!(),
+      join(data, "none"),
+      (fd, buf, off, len) => (fail ? 0 : writeSync(fd, buf, off, len)),
+    );
+    oci.setOciRuntimeQuarantineStore(store);
+    expect(oci.ociRuntimeHeld()).toBe(true); // the probe failed
+    expect(readdirSync(dir())).toEqual([]);
+    fail = false;
+    oci.loadOciRuntimeQuarantine();
+    expect(oci.ociRuntimeHeld()).toBe(false);
+    expect(readdirSync(dir())).toEqual([]); // a good probe leaves nothing either
+  });
+
+  it("an oversize sentinel (more than 4096 bytes) is unknown", () => {
+    writeEntry(`${id}.json`, JSON.stringify(good).padEnd(5000, " "));
+    unknownAfterRestart();
+  });
+
+  it("the root marker path is the one bootstrap writes", () => {
+    expect(SEPARATE_UID_ROOT_MARKER).toBe(
+      "/usr/local/libexec/cocalc/.separate-uid-installed",
+    );
   });
 
   it("the entry is validated before it is written", () => {
