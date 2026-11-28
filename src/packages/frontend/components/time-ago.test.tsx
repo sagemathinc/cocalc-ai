@@ -203,4 +203,27 @@ describe("TimeAgo", () => {
     expect(screen.getByText("1 minute ago")).toBeInTheDocument();
     expect(screen.getByText("6 minutes ago")).toBeInTheDocument();
   });
+
+  it("unmounting many live timestamps arms no timers", () => {
+    const { unmount } = render(
+      <>
+        {Array.from({ length: 200 }).map((_, i) => (
+          <TimeAgo
+            key={i}
+            date={new Date(Date.parse("2026-04-30T18:20:00.000Z") - i * 7_000)}
+            click_to_toggle={false}
+          />
+        ))}
+      </>,
+    );
+    const setTimeoutSpy = jest.spyOn(global, "setTimeout");
+    unmount();
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+    // the pending timer fires once, finds nothing due and arms nothing
+    setTimeoutSpy.mockClear();
+    act(() => {
+      jest.advanceTimersByTime(2 * 60 * 1000);
+    });
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+  });
 });

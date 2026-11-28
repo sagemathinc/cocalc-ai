@@ -443,11 +443,13 @@ export function RelativeTimeText({
     entryRef.current = entry;
     relativeTimeEntries.add(entry);
     return () => {
+      // No reschedule here: if this was the earliest deadline, the timer
+      // fires early, finds nothing due and reschedules once. Rescanning on
+      // every unmount made unmounting a long list quadratic.
       relativeTimeEntries.delete(entry);
       if (entryRef.current === entry) {
         entryRef.current = null;
       }
-      scheduleRelativeTimeTimer();
     };
   }, [live]);
 
