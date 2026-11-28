@@ -68,6 +68,29 @@ import {
 
 const P = OCI_RUNTIME_PATH;
 
+// conmon's argv as captured on a dev host (podman 5.8.6, conmon 2.2.1),
+// scrubbed, one token per line (an empty line is an empty token). Its two
+// runtime paths (the top-level -r, line 9, and the exit command's --runtime,
+// line 84) are the bundle's crun there; here they become P.
+const CAPTURED_ARGV = join(
+  __dirname,
+  "fixtures",
+  "conmon-argv-lite1-podman586-scrubbed.txt",
+);
+function capturedConmonArgv(): string[] {
+  const text = readFileSync(CAPTURED_ARGV, "utf8");
+  const tokens = text.endsWith("\n")
+    ? text.slice(0, -1).split("\n")
+    : text.split("\n");
+  for (const line of [9, 84]) {
+    expect(tokens[line - 1]).toBe(
+      "/opt/cocalc/container-runtime/current/bin/crun",
+    );
+    tokens[line - 1] = P;
+  }
+  return tokens;
+}
+
 // the quarantine in memory, except where a test uses the real file store
 function memoryStore() {
   const entries = new Map<string, QuarantineEntry>();
@@ -335,12 +358,28 @@ os.setxattr(sys.argv[1],"system.posix_acl_access",struct.pack("<I",2)+b"".join(s
 });
 
 describe("conmon's argv", () => {
-  const real: string[] = JSON.parse(
-    readFileSync(join(__dirname, "fixtures", "conmon-argv.json"), "utf8"),
-  );
+  const real = capturedConmonArgv();
   const argv = real.slice(1);
   const name = "project-11111111-2222-4333-8444-555555555555";
   const judge = (a: string[]) => judgeConmonArgv(a, { path: P, name });
+
+  it("the fixture is the scrubbed capture, byte for byte", () => {
+    const sha = require("node:crypto")
+      .createHash("sha256")
+      .update(readFileSync(CAPTURED_ARGV))
+      .digest("hex");
+    expect(sha).toBe(
+      "fc0995f1a8c432b6933d94df62ce9e9e0ca9141c976e2232075564125ff0e808",
+    );
+    expect(real).toHaveLength(100);
+  });
+
+  it("a podman flag at a top-level position is unknown", () => {
+    expect(judge(["--root", "/x", ...argv]).matched).toBe("unknown");
+    expect(judge([...argv, "--storage-driver", "overlay"]).matched).toBe(
+      "unknown",
+    );
+  });
 
   it("matches the real argv (podman 5.8.6, conmon 2.2.1) with P", () => {
     expect(judge(argv)).toEqual({ matched: true, runtime: P });
@@ -472,9 +511,7 @@ describe("conmon's argv", () => {
 });
 
 describe("the post-start check", () => {
-  const real: string[] = JSON.parse(
-    readFileSync(join(__dirname, "fixtures", "conmon-argv.json"), "utf8"),
-  );
+  const real = capturedConmonArgv();
   const name = "project-11111111-2222-4333-8444-555555555555";
   const conmon = (over: Partial<ProcSnapshot> = {}): ProcSnapshot => ({
     pid: 500,
@@ -951,9 +988,7 @@ describe("no create on any refusal, and the log lines", () => {
   });
 
   it("logs the last start with both bound start times and the project", async () => {
-    const real: string[] = JSON.parse(
-      readFileSync(join(__dirname, "fixtures", "conmon-argv.json"), "utf8"),
-    );
+    const real = capturedConmonArgv();
     const proc = (pid: number): ProcSnapshot =>
       pid === 600
         ? {
@@ -1456,6 +1491,15 @@ describe("the quarantine store is exact, and a failed write holds the host", () 
       } finally {
         chmodSync(data, 0o700);
       }
+    });
+
+    it("a data directory owned by another uid is unknown", () => {
+      const { oci } = restart();
+      // the same tree, seen by a daemon running as another uid
+      oci.setOciRuntimeQuarantineStore(
+        oci.fileQuarantineStore(dir(), process.getuid!() + 1, rootMarker),
+      );
+      expect(oci.ociRuntimeHeld()).toBe(true);
     });
 
     it("a data directory that is a link is unknown", async () => {

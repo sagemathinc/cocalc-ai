@@ -18402,9 +18402,10 @@ def _write_all(fd: int, data: bytes) -> None:
 def open_oci_runtime_dir(
     path: Path, *, owner_uid: int = 0, owner_gid: int = 0, trusted_parents=None
 ) -> int:
-    """A descriptor of P's directory: created owner:owner 0755 if absent;
-    refused if it exists in any other shape or a directory above it isn't
-    root-owned and unwritable by others."""
+    """A descriptor of P's directory: created owner:owner 0755 if absent.
+    An existing one must be a real directory, owner:owner, with no group or
+    other write; it is never chowned or chmodded into shape. Refused too if a
+    directory above it isn't root-owned and unwritable by others."""
     trusted_parents = trusted_parents or root_owned_parents
     if not trusted_parents(path):
         raise RuntimeError(f"a directory above {path} isn't root-owned")
@@ -18425,10 +18426,10 @@ def open_oci_runtime_dir(
         if (
             st.st_uid != owner_uid
             or st.st_gid != owner_gid
-            or stat.S_IMODE(st.st_mode) != 0o755
+            or st.st_mode & 0o022
         ):
             raise RuntimeError(
-                f"{path} exists, but is not {owner_uid}:{owner_gid} 0755; not installing crun"
+                f"{path} exists, but is not {owner_uid}:{owner_gid} without group/other write; not installing crun"
             )
         return fd
     except BaseException:
@@ -18607,8 +18608,10 @@ def install_separate_uid_marker(
     owner_gid: int = 0,
     trusted_parents=None,
 ) -> bool:
-    """Write the marker (through P's directory descriptor, never following a
-    link), then verify it. Returns True if it was written."""
+    """Create the (empty) marker through P's directory descriptor with
+    O_CREAT|O_EXCL|O_NOFOLLOW, set it owner:owner 0444 on its fd and fsync
+    the directory; an existing one is verified, never fixed up. Returns True
+    if it was created."""
     dirfd = open_oci_runtime_dir(
         destination.parent,
         owner_uid=owner_uid,
@@ -18618,28 +18621,24 @@ def install_separate_uid_marker(
     try:
         if separate_uid_marker_ok(dirfd, destination.name, owner_uid, owner_gid):
             return False
-        tmp: str | None = f".{destination.name}.{os.getpid()}.{os.urandom(4).hex()}"
-        fd = os.open(
-            tmp,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o600,
-            dir_fd=dirfd,
-        )
         try:
-            try:
-                _write_all(fd, b"separate\n")
-                os.fsync(fd)
-                os.fchown(fd, owner_uid, owner_gid)
-                os.fchmod(fd, 0o444)
-            finally:
-                os.close(fd)
-            # never over something that appeared meanwhile
-            os.link(tmp, destination.name, src_dir_fd=dirfd, dst_dir_fd=dirfd, follow_symlinks=False)
+            fd = os.open(
+                destination.name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o400,
+                dir_fd=dirfd,
+            )
+        except FileExistsError:
+            # appeared meanwhile: verified like any existing one
+            if not separate_uid_marker_ok(dirfd, destination.name, owner_uid, owner_gid):
+                raise RuntimeError(f"{destination} is missing after it appeared") from None
+            return False
+        try:
+            os.fchown(fd, owner_uid, owner_gid)
+            os.fchmod(fd, 0o444)
+            os.fsync(fd)
         finally:
-            try:
-                os.unlink(tmp, dir_fd=dirfd)
-            except OSError:
-                pass
+            os.close(fd)
         os.fsync(dirfd)
         if not separate_uid_marker_ok(dirfd, destination.name, owner_uid, owner_gid):
             raise RuntimeError(f"{destination} is missing after writing it")

@@ -16611,6 +16611,7 @@ class OciRuntimeInstallTest(unittest.TestCase):
         self.assertTrue(stat.S_ISREG(st.st_mode))
         self.assertEqual(stat.S_IMODE(st.st_mode), 0o444)
         self.assertEqual(st.st_nlink, 1)
+        self.assertEqual(st.st_size, 0)
         self.assertEqual(sorted(p.name for p in self.dest.parent.iterdir()), [".separate-uid-installed"])
         self.assertFalse(self.marker())  # already there: verified, not rewritten
 
@@ -16698,11 +16699,21 @@ class OciRuntimeInstallTest(unittest.TestCase):
         self.dest.parent.mkdir()
         os.chmod(self.dest.parent, 0o755)
         # not root-owned (the default owner is root)
-        with self.assertRaisesRegex(RuntimeError, "is not 0:0 0755"):
+        with self.assertRaisesRegex(RuntimeError, "is not 0:0 without group/other write"):
             self.install(archive, owner_uid=0, owner_gid=0)
         os.chmod(self.dest.parent, 0o775)
-        with self.assertRaisesRegex(RuntimeError, "0755"):
+        with self.assertRaisesRegex(RuntimeError, "without group/other write"):
             self.install(archive)
+        os.chmod(self.dest.parent, 0o757)
+        with self.assertRaisesRegex(RuntimeError, "without group/other write"):
+            self.install(archive)
+        # any other mode without group/other write is a valid existing
+        # directory, and is left as it is
+        for mode in (0o700, 0o711, 0o755):
+            os.chmod(self.dest.parent, mode)
+            self.install(archive)
+            self.assertEqual(stat.S_IMODE(os.stat(self.dest.parent).st_mode), mode)
+            os.unlink(self.dest)
         os.rmdir(self.dest.parent)
         self.dest.parent.symlink_to(self.base)
         with self.assertRaisesRegex(RuntimeError, "not a directory"):
