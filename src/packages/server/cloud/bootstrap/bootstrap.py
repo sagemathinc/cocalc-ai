@@ -18389,6 +18389,16 @@ def _hash_fd(fd: int) -> str:
         h.update(chunk)
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """os.write until every byte is written (a write may be short)."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise RuntimeError("short write")
+        view = view[n:]
+
+
 def open_oci_runtime_dir(
     path: Path, *, owner_uid: int = 0, owner_gid: int = 0, trusted_parents=None
 ) -> int:
@@ -18517,7 +18527,7 @@ def install_oci_runtime_from_archive(
                 tmp: str | None = f".{destination.name}.{os.getpid()}.{os.urandom(4).hex()}"
                 out = os.open(
                     tmp,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                     0o600,
                     dir_fd=dirfd,
                 )
@@ -18533,12 +18543,16 @@ def install_oci_runtime_from_archive(
                             if written > OCI_RUNTIME_MAX_BYTES:
                                 raise RuntimeError(f"{OCI_RUNTIME_MEMBER} is too large")
                             h.update(chunk)
-                            os.write(out, chunk)
+                            _write_all(out, chunk)
                         if h.hexdigest() != expected:
                             raise RuntimeError(
                                 f"{OCI_RUNTIME_MEMBER} in the container runtime bundle is not the pinned crun"
                             )
                         os.fsync(out)
+                        # what is on disk, not what was meant to be written:
+                        # a bad copy is unlinked and the old P stays
+                        if os.fstat(out).st_size != written or _hash_fd(out) != expected:
+                            raise RuntimeError(f"the copy of {OCI_RUNTIME_MEMBER} is not the pinned crun")
                         os.fchown(out, owner_uid, owner_gid)
                         os.fchmod(out, 0o755)
                     finally:

@@ -1536,6 +1536,41 @@ describe("the OCI runtime condition", () => {
     expect(c.facts[0]).toContain("container stopped: unknown");
   });
 
+  it("fires after a post-start mismatch hold (the report verifyStartedRuntime leaves)", () => {
+    const id = "11111111-2222-4333-8444-555555555555";
+    // the shape project-runner/run/oci-runtime.test.ts pins for this state
+    const held = {
+      mode: "separate",
+      expected: {
+        path: "/usr/local/libexec/cocalc/crun",
+        sha256: "d".repeat(64),
+      },
+      preflight: {
+        status: "refused",
+        reasons: ["runtime-mismatch"],
+        checked_at: ago(0),
+      },
+      last_start: {
+        matched: false,
+        container_stopped: "unknown",
+        tries: 3,
+        init_pid: 600,
+        conmon_pid: 500,
+      },
+      quarantined: [id],
+    };
+    const [c] = conditions(row(held));
+    expect(c).toMatchObject({ kind: "oci-runtime", level: "critical" });
+    expect(c.facts[0]).toContain("reason: runtime-mismatch");
+    expect(c.facts[0]).toContain("container stopped: unknown");
+    expect(
+      hostIntegrityHealth({
+        status: "fulfilled",
+        value: summarizeHostIntegrity([row(held)], NOW),
+      }).level,
+    ).toBe("critical");
+  });
+
   it("is silent when verified, on keep-id, when stale, and drops odd reasons", () => {
     expect(
       conditions(row(oci({ status: "verified", checked_at: ago(0) }))),

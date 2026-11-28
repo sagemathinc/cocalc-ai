@@ -16563,6 +16563,37 @@ class OciRuntimeInstallTest(unittest.TestCase):
         self.assertTrue(self.install(self.archive(self.real_layout())))
         self.assertEqual(self.dest.read_bytes(), self.CRUN)
 
+    def test_completes_short_writes(self) -> None:
+        real_write = os.write
+
+        def short(fd, data):
+            return real_write(fd, bytes(data[: max(1, len(data) // 3)]))
+
+        with mock.patch.object(bootstrap.os, "write", short):
+            self.assertTrue(self.install(self.archive(self.real_layout())))
+        self.assertEqual(self.dest.read_bytes(), self.CRUN)
+
+    def test_a_bad_copy_keeps_the_old_crun(self) -> None:
+        self.dest.parent.mkdir(mode=0o755)
+        os.chmod(self.dest.parent, 0o755)
+        self.dest.write_bytes(b"old crun")
+        os.chmod(self.dest, 0o755)
+        real_write = os.write
+        # the bytes reach the disk wrong (hashing the intended bytes misses it)
+        def corrupting(fd, data):
+            return real_write(fd, bytes(data).replace(b"pretend", b"PRETEND"))
+
+        with mock.patch.object(bootstrap.os, "write", corrupting):
+            with self.assertRaisesRegex(RuntimeError, "copy of .* is not the pinned crun"):
+                self.install(self.archive(self.real_layout()))
+        self.assertEqual(self.dest.read_bytes(), b"old crun")
+        self.assertEqual(sorted(p.name for p in self.dest.parent.iterdir()), ["crun"])
+        # a write that makes no progress fails too
+        with mock.patch.object(bootstrap.os, "write", lambda fd, data: 0):
+            with self.assertRaisesRegex(RuntimeError, "short write"):
+                self.install(self.archive(self.real_layout()))
+        self.assertEqual(self.dest.read_bytes(), b"old crun")
+
     def test_refuses_a_top_level_bin_crun(self) -> None:
         self.assertRefused([("bin", "dir", None), ("bin/crun", "file", self.CRUN)], "exactly one")
 
@@ -16696,4 +16727,3 @@ class OciRuntimeInstallTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -1754,10 +1754,12 @@ describe("project-runner podman orphan fallback", () => {
       "runtime-mode",
       "runtime-ancestor",
       "runtime-writable",
+      "runtime-writable-unknown",
       "runtime-digest",
       "runtime-override",
       "runtime-by-name",
       "runtime-mismatch",
+      "runtime-quarantine-unreadable",
     ] as const)(
       "refuses before any create when the pinned runtime isn't verified (%s)",
       async (reason) => {

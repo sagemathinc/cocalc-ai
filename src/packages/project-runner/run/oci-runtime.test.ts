@@ -28,6 +28,7 @@ import {
   pinnedCrunSha256,
 } from "@cocalc/backend/podman/container-runtime-pins";
 import {
+  accessErrorWritable,
   checkRuntimeFile,
   checkStartedRuntime,
   CONMON_OPTIONS_VERSION,
@@ -188,6 +189,29 @@ describe("the pinned runtime file (preflight)", () => {
     ]);
   });
 
+  it("only EACCES, EPERM and EROFS prove a path unwritable; other errors refuse", async () => {
+    const err = (code: string) => Object.assign(new Error(code), { code });
+    for (const code of ["EACCES", "EPERM", "EROFS"])
+      expect(accessErrorWritable(err(code))).toBe(false);
+    for (const code of ["EIO", "ENOENT", "ELOOP", "ENOTDIR", "EINVAL"])
+      expect(accessErrorWritable(err(code))).toBe("unknown");
+    expect(accessErrorWritable(new Error("no code"))).toBe("unknown");
+    // in the check: an unknown answer refuses, for P and for an ancestor
+    const unknownAt = (where: string) => {
+      const deps = fsOf();
+      return {
+        ...deps,
+        writable: async (path: string) =>
+          path === where ? ("unknown" as const) : false,
+      };
+    };
+    for (const where of [P, "/usr/local"])
+      expect(
+        (await checkRuntimeFile({ expectedSha256: D, deps: unknownAt(where) }))
+          .reasons,
+      ).toEqual(["runtime-writable-unknown"]);
+  });
+
   it("compares the full path, never a name", async () => {
     expect(
       (await checkRuntimeFile({ path: "crun", deps: fsOf() })).reasons,
@@ -225,6 +249,60 @@ describe("the pinned runtime file (preflight)", () => {
     );
     expect(writable).toMatch(/await access\(path, fsConstants\.W_OK\)/);
     expect(writable).not.toMatch(/mode|uid|getuid|geteuid/);
+  });
+
+  it("a named-user write ACL (mask rwx) is refused, without root", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "oci-acl-"));
+    try {
+      const file = join(dir, "crun");
+      await writeFile(file, "x", { mode: 0o755 });
+      // an access ACL (user::rwx, user:nobody:rwx, group::r-x, mask, other::r-x)
+      // set as the owner (no root needed), through python3's os.setxattr
+      const setAcl = (mask: number) =>
+        spawnSync(
+          "/usr/bin/python3",
+          [
+            "-I",
+            "-c",
+            `import os,struct,sys
+e=[(1,7,0xffffffff),(2,7,65534),(4,5,0xffffffff),(16,int(sys.argv[2]),0xffffffff),(32,5,0xffffffff)]
+os.setxattr(sys.argv[1],"system.posix_acl_access",struct.pack("<I",2)+b"".join(struct.pack("<HHI",*x) for x in e))`,
+            file,
+            `${mask}`,
+          ],
+          { env: {}, encoding: "utf8" },
+        );
+      const first = setAcl(7);
+      if (first.status !== 0) {
+        console.log("SKIPPED: acl-xattr (this filesystem has no POSIX ACLs)");
+        return;
+      }
+      const facts = (await REAL_RUNTIME_FILE_DEPS.lstat(file))!;
+      // the mask shows as the group bits: write for someone other than root
+      expect(facts.mode & 0o777).toBe(0o775);
+      expect(
+        (
+          await checkRuntimeFile({
+            expectedSha256: D,
+            deps: fsOf({ [P]: { mode: facts.mode } }),
+          })
+        ).reasons,
+      ).toEqual(["runtime-mode"]);
+      // masked to r-x, the named user's write isn't effective, and the mode is clean
+      expect(setAcl(5).status).toBe(0);
+      const masked = (await REAL_RUNTIME_FILE_DEPS.lstat(file))!;
+      expect(masked.mode & 0o777).toBe(0o755);
+      expect(
+        (
+          await checkRuntimeFile({
+            expectedSha256: D,
+            deps: fsOf({ [P]: { mode: masked.mode } }),
+          })
+        ).reasons,
+      ).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("refuses for a distinct uid with a named-user write ACL, or SKIPS by name", async () => {
@@ -321,6 +399,51 @@ describe("conmon's argv", () => {
       matched: false,
       reason: "cleanup-runtime",
     });
+  });
+
+  it("--api-version: exactly Podman's stray 1, right after it", () => {
+    const rest = argv.slice(argv.indexOf("-c"));
+    expect(argv.slice(0, 2)).toEqual(["--api-version", "1"]);
+    // adjacent: accepted (the real argv)
+    expect(parseConmonArgv(argv).unknown).toBeUndefined();
+    // without the stray word: accepted (conmon's own form)
+    expect(parseConmonArgv(["--api-version", ...rest]).unknown).toBeUndefined();
+    // another value: a stray positional
+    expect(parseConmonArgv(["--api-version", "2", ...rest]).unknown).toBe(
+      "positional",
+    );
+    // an attached value
+    expect(parseConmonArgv(["--api-version=1", ...rest]).unknown).toBe(
+      "value:api-version",
+    );
+    // a "1" anywhere else
+    expect(parseConmonArgv(["1", "--api-version", ...rest]).unknown).toBe(
+      "positional",
+    );
+    expect(parseConmonArgv([...argv, "1"]).unknown).toBe("positional");
+    expect(parseConmonArgv(["--api-version", "1", "1", ...rest]).unknown).toBe(
+      "positional",
+    );
+    // a value that reads "--api-version" is a value, not the option
+    expect(parseConmonArgv([...rest, "-n", "--api-version", "1"]).unknown).toBe(
+      "positional",
+    );
+    // twice
+    expect(
+      parseConmonArgv(["--api-version", "1", "--api-version", "1", ...rest])
+        .unknown,
+    ).toBe("duplicate:api-version");
+    for (const a of [
+      ["--api-version", "2", ...rest],
+      ["--api-version=1", ...rest],
+      ["--api-version", "1", "--api-version", "1", ...rest],
+    ])
+      expect(
+        judgeConmonArgv(a, {
+          path: P,
+          name: "project-11111111-2222-4333-8444-555555555555",
+        }).matched,
+      ).toBe("unknown");
   });
 
   it("another container's conmon is unknown", () => {
@@ -622,6 +745,91 @@ describe("the host's state, the gate and the report", () => {
     ).rejects.toMatchObject({
       reasons: expect.arrayContaining(["runtime-mismatch"]),
     });
+  });
+});
+
+describe("the hold is set before the stop", () => {
+  beforeEach(() => resetOciRuntimeState());
+  const id = "11111111-2222-4333-8444-555555555555";
+  const other = "99999999-2222-4333-8444-555555555555";
+
+  it("a concurrent start during the stop is refused", async () => {
+    const store = memoryStore();
+    setOciRuntimeQuarantineStore(store);
+    let finishStop!: (v: "yes") => void;
+    let stopStarted!: () => void;
+    const inStop = new Promise<void>((r) => (stopStarted = r));
+    const verifying = verifyStartedRuntime({
+      project_id: id,
+      init_pid: 600,
+      conmon_pid: 500,
+      deps: {
+        readProc: async () => undefined,
+        runtimeFile: async () => ({
+          verified: true,
+          reasons: [],
+          hashed: false,
+        }),
+        sleep: async () => {},
+        runtimeUid: 3000,
+      },
+      stop: () =>
+        new Promise((resolve) => {
+          finishStop = resolve;
+          stopStarted();
+        }),
+    });
+    await inStop;
+    // the stop hasn't finished: another project's start is already refused
+    expect(store.entries.has(id)).toBe(true);
+    await expect(
+      requireOciRuntimeForStart(other, {
+        mode: "separate",
+        env: {},
+        deps: fsOf({}, { sha: pinnedCrunSha256()! }),
+      }),
+    ).rejects.toMatchObject({ reasons: ["runtime-mismatch"] });
+    finishStop("yes");
+    await verifying;
+    expect(store.entries.get(id)?.container_stopped).toBe("yes");
+  });
+
+  it("the report is refused at once, as the health condition reads it", async () => {
+    setOciRuntimeQuarantineStore(memoryStore());
+    await verifyStartedRuntime({
+      project_id: id,
+      init_pid: 600,
+      conmon_pid: 500,
+      deps: {
+        readProc: async () => undefined,
+        runtimeFile: async () => ({
+          verified: true,
+          reasons: [],
+          hashed: false,
+        }),
+        sleep: async () => {},
+        runtimeUid: 3000,
+      },
+      stop: async () => "unknown",
+    });
+    const report = ociRuntimeReport()!;
+    expect(report).toMatchObject({
+      mode: "separate",
+      preflight: { status: "refused", reasons: ["runtime-mismatch"] },
+      last_start: { matched: false, container_stopped: "unknown" },
+      quarantined: [id],
+    });
+    expect(Date.now() - Date.parse(report.preflight!.checked_at)).toBeLessThan(
+      60_000,
+    );
+    // the shape server/hosts/host-integrity-health.test.ts feeds the condition
+    expect(Object.keys(report).sort()).toEqual([
+      "expected",
+      "last_start",
+      "mode",
+      "preflight",
+      "quarantined",
+    ]);
   });
 });
 

@@ -80,6 +80,7 @@ export type OciRuntimeReason =
   | "runtime-mode"
   | "runtime-ancestor"
   | "runtime-writable"
+  | "runtime-writable-unknown"
   | "runtime-digest"
   | "runtime-override"
   | "runtime-by-name"
@@ -115,12 +116,31 @@ export interface PathFacts {
   identity: FileIdentity;
 }
 
+/** What an access(W_OK) error says: only EACCES, EPERM and EROFS prove the
+ * path unwritable; any other error (EIO, ENOENT racing a swap, ...) is
+ * unknown, and refuses. */
+export function accessErrorWritable(err: unknown): false | "unknown" {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EACCES" || code === "EPERM" || code === "EROFS"
+    ? false
+    : "unknown";
+}
+
 /** What the check reads from the filesystem (replaced in tests). */
+function addWritable(
+  reasons: Set<OciRuntimeReason>,
+  writable: boolean | "unknown",
+) {
+  if (writable === true) reasons.add("runtime-writable");
+  else if (writable === "unknown") reasons.add("runtime-writable-unknown");
+}
+
 export interface RuntimeFileDeps {
   /** lstat: never follows a symlink; undefined if it doesn't exist */
   lstat(path: string): Promise<PathFacts | undefined>;
-  /** access(path, W_OK) for this process's real uid and gid */
-  writable(path: string): Promise<boolean>;
+  /** access(path, W_OK) for this process's real uid and gid: "unknown"
+   * when its error doesn't prove the path unwritable */
+  writable(path: string): Promise<boolean | "unknown">;
   /** sha256 of the file, read through an O_RDONLY|O_NOFOLLOW fd, with the
    * identity from fstat on that same fd */
   hash(path: string): Promise<{ sha256: string; identity: FileIdentity }>;
@@ -169,8 +189,8 @@ export const REAL_RUNTIME_FILE_DEPS: RuntimeFileDeps = {
     try {
       await access(path, fsConstants.W_OK);
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      return accessErrorWritable(err);
     }
   },
   async hash(path) {
@@ -250,7 +270,7 @@ export async function checkRuntimeFile({
     else if (facts.type !== "dir") reasons.add("runtime-ancestor");
     else if (facts.uid !== 0 || (facts.mode & 0o022) !== 0)
       reasons.add("runtime-ancestor");
-    if (await deps.writable(dir)) reasons.add("runtime-writable");
+    addWritable(reasons, await deps.writable(dir));
   }
   let identity: FileIdentity | undefined;
   if (!reasons.has("runtime-missing")) {
@@ -264,7 +284,7 @@ export async function checkRuntimeFile({
         if (facts.uid !== 0) reasons.add("runtime-owner");
         if ((facts.mode & 0o022) !== 0) reasons.add("runtime-mode");
       }
-      if (await deps.writable(path)) reasons.add("runtime-writable");
+      addWritable(reasons, await deps.writable(path));
     }
   }
   let hashed = false;
@@ -395,6 +415,10 @@ export interface ConmonArgv {
 export function parseConmonArgv(argv: readonly string[]): ConmonArgv {
   const out: ConmonArgv = { runtimes: [], names: [], exitArgs: [] };
   const fail = (why: string) => ({ ...out, unknown: why });
+  // the index of the --api-version option just read (not a value), and how
+  // many there were
+  let apiVersionAt = -1;
+  let apiVersions = 0;
   for (let i = 0; i < argv.length; i++) {
     const word = argv[i];
     let option: (typeof CONMON_OPTIONS)[number] | undefined;
@@ -412,14 +436,19 @@ export function parseConmonArgv(argv: readonly string[]): ConmonArgv {
       return fail(`option:${word.slice(0, 3)}`);
     } else {
       // Podman passes "--api-version 1", but conmon's api-version takes no
-      // value: that "1" is a stray word conmon ignores. Only that one.
-      if (word === "1" && argv[i - 1] === "--api-version") continue;
+      // value: that "1" is a stray word conmon ignores. Only "1", only right
+      // after the option itself (not after a value that reads the same).
+      if (word === "1" && apiVersionAt >= 0 && apiVersionAt === i - 1) continue;
       return fail("positional");
     }
     if (option == null) return fail(`option:${word.slice(0, 32)}`);
     const [long, , takesValue] = option;
     if (!takesValue) {
       if (attached != null) return fail(`value:${long}`);
+      if (long === "api-version") {
+        if (++apiVersions > 1) return fail("duplicate:api-version");
+        apiVersionAt = i;
+      }
       continue;
     }
     let value = attached;
@@ -1156,20 +1185,20 @@ export async function verifyStartedRuntime({
     logger.error(
       `oci-runtime: refused reason=runtime-mismatch container_stopped=${last.container_stopped} project=${project_id}`,
     );
-    if (state?.preflight)
-      state = {
-        ...state,
-        preflight: {
-          ...state.preflight,
-          status: "refused",
-          reasons: [
-            ...new Set([
-              ...(state.preflight.reasons ?? []),
-              "runtime-mismatch",
-            ]),
-          ].sort() as OciRuntimeReason[],
-        },
-      };
+    // refused now (the heartbeat's health condition reads this), not only
+    // at the next evaluation
+    state = {
+      ...state,
+      preflight: {
+        ...(state.preflight ?? {}),
+        status: "refused",
+        checked_at: new Date().toISOString(),
+        reasons: [
+          ...new Set([...(state.preflight?.reasons ?? []), "runtime-mismatch"]),
+        ].sort() as OciRuntimeReason[],
+      },
+      quarantined: [...quarantine.keys()].sort(),
+    };
   }
   return last;
 }
