@@ -1577,7 +1577,7 @@ describe("the OCI runtime condition", () => {
         oci(
           {
             status: "refused",
-            reasons: ["hold-not-persisted"],
+            reasons: ["hold-not-persisted", "runtime-mismatch"],
             checked_at: ago(0),
           },
           { hold_not_persisted: ["11111111-2222-4333-8444-555555555555"] },
@@ -1585,7 +1585,21 @@ describe("the OCI runtime condition", () => {
       ),
     );
     expect(c).toMatchObject({ kind: "oci-runtime", level: "critical" });
-    expect(c.facts[0]).toContain("reason: hold-not-persisted");
+    expect(c.facts[0]).toContain("reason: hold-not-persisted,runtime-mismatch");
+    expect(c.facts[0]).toContain(
+      "the quarantine was not persisted (a daemon restart would lose it): operator action is needed",
+    );
+    // a durable hold doesn't say so
+    const [durable] = conditions(
+      row(
+        oci({
+          status: "refused",
+          reasons: ["runtime-mismatch"],
+          checked_at: ago(0),
+        }),
+      ),
+    );
+    expect(durable.facts[0]).not.toContain("not persisted");
   });
 
   it("is silent when verified, on keep-id, when stale, and drops odd reasons", () => {

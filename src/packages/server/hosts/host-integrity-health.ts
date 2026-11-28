@@ -501,7 +501,11 @@ export function ociRuntimeCondition(
     ["yes", "unknown"].includes(raw.last_start?.container_stopped)
       ? `; container stopped: ${raw.last_start.container_stopped}`
       : "";
-  const fact = `${label}: the OCI runtime is not the pinned one, so project starts are refused (reason: ${reason})${stopped}`;
+  // a hold that never reached disk: lost if the daemon restarts first
+  const notPersisted = reasons.includes("hold-not-persisted")
+    ? "; the quarantine was not persisted (a daemon restart would lose it): operator action is needed"
+    : "";
+  const fact = `${label}: the OCI runtime is not the pinned one, so project starts are refused (reason: ${reason})${stopped}${notPersisted}`;
   return {
     host_id: row.id,
     host_name: row.name,
