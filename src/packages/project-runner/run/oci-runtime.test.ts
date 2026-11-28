@@ -219,6 +219,15 @@ describe("the pinned runtime file (preflight)", () => {
     ]);
   });
 
+  it("run as root, the writability check is unknown (it answers for the runtime uid only)", async () => {
+    const spy = jest.spyOn(process, "getuid").mockReturnValue(0);
+    try {
+      expect(await REAL_RUNTIME_FILE_DEPS.writable("/")).toBe("unknown");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("only EACCES, EPERM and EROFS prove a path unwritable; other errors refuse", async () => {
     const err = (code: string) => Object.assign(new Error(code), { code });
     for (const code of ["EACCES", "EPERM", "EROFS"])
@@ -278,7 +287,11 @@ describe("the pinned runtime file (preflight)", () => {
       src.indexOf("async hash(path) {"),
     );
     expect(writable).toMatch(/await access\(path, fsConstants\.W_OK\)/);
-    expect(writable).not.toMatch(/mode|uid|getuid|geteuid/);
+    // the one uid fact it may use: a daemon running as root can't answer for
+    // the runtime uid, so it says unknown; no euid or mode arithmetic
+    const guard = 'if (process.getuid?.() === 0) return "unknown";';
+    expect(writable).toContain(guard);
+    expect(writable.replace(guard, "")).not.toMatch(/mode|uid|getuid|geteuid/);
   });
 
   it("a named-user write ACL (mask rwx) is refused, without root", async () => {

@@ -188,7 +188,10 @@ export const REAL_RUNTIME_FILE_DEPS: RuntimeFileDeps = {
   },
   async writable(path) {
     // fs.access is access(2) (libuv), the real uid's view: never faccessat
-    // with AT_EACCESS, and never computed from mode bits.
+    // with AT_EACCESS, and never computed from mode bits. The daemon runs AS
+    // the runtime uid, so this is that uid's answer; as root it would say
+    // nothing about the runtime uid, so it is unknown (and refuses).
+    if (process.getuid?.() === 0) return "unknown";
     try {
       await access(path, fsConstants.W_OK);
       return true;
