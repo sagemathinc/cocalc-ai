@@ -1349,6 +1349,51 @@ describe("the quarantine store is exact, and a failed write holds the host", () 
     });
   });
 
+  it("a fresh host (no marker, no store) starts empty, and creates both", () => {
+    const { oci } = restart();
+    expect(oci.ociRuntimeHeld()).toBe(false);
+    expect((statSync(dir()).mode & 0o777).toString(8)).toBe("700");
+    expect(existsSync(join(data, ".oci-runtime-quarantine.initialized"))).toBe(
+      true,
+    );
+    // and the next start of the daemon is still clear
+    expect(restart().oci.ociRuntimeHeld()).toBe(false);
+  });
+
+  it("a deleted store (with holds in it) is unknown after a restart, and isn't recreated", async () => {
+    const first = restart();
+    await first.oci.verifyStartedRuntime({
+      project_id: id,
+      init_pid: 600,
+      conmon_pid: 500,
+      deps: {
+        readProc: async () => undefined,
+        runtimeFile: async () => ({
+          verified: true,
+          reasons: [],
+          hashed: false,
+        }),
+        sleep: async () => {},
+        runtimeUid: 3000,
+      },
+      stop: async () => "yes",
+    });
+    expect(existsSync(join(dir(), `${id}.json`))).toBe(true);
+    await rm(dir(), { recursive: true, force: true });
+    const oci = unknownAfterRestart();
+    expect(
+      await oci.evaluateOciRuntime({
+        mode: "separate",
+        env: {},
+        deps: fsOf({}, { sha: pinnedCrunSha256()! }),
+      }),
+    ).toContain("runtime-quarantine-unreadable");
+    // a new hold can't quietly recreate it (that would look fresh)
+    expect(() => oci.fileQuarantineStore().put(good)).toThrow(/is missing/);
+    expect(existsSync(dir())).toBe(false);
+    expect(restart().oci.ociRuntimeHeld()).toBe(true);
+  });
+
   it("the entry is validated before it is written", () => {
     expect(() =>
       fileQuarantineStore(join(data, "q")).put({

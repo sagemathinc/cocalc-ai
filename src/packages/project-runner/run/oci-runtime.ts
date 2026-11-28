@@ -55,7 +55,7 @@ import {
   writeSync,
 } from "node:fs";
 import { access, lstat, open, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import getLogger from "@cocalc/backend/logger";
 import {
   PodmanLaunchRefused,
@@ -841,6 +841,15 @@ export function ociRuntimeReport(): OciRuntimeReport | null {
 // held in memory and retried about every 30 s and at each evaluation; only
 // a durable write clears it, never a successful listing.
 //
+// The store is created at the daemon's first start, with a marker beside it
+// in the data directory: a missing store with the marker present is UNKNOWN
+// (it was deleted, perhaps with holds), never a fresh host.
+//
+// Residual: the store and its marker belong to the daemon's uid, which is
+// the runtime uid, so a compromise of that uid can remove both (and so the
+// holds). Root-owned persistence would need a root helper, which this
+// doesn't add.
+//
 // Residual: if that write failed and the filesystem is healthy again by the
 // next daemon restart, before any retry succeeded, that one hold is lost.
 // The container is already stopped; the next start re-runs the preflight
@@ -864,7 +873,8 @@ export interface QuarantineStore {
   list(): QuarantineEntry[];
   // write (or replace) one entry durably
   put(entry: QuarantineEntry): void;
-  // throws when the directory exists but can't be written
+  // creates the store on a fresh host; throws when it can't be used
+  // (missing after it was created, or not writable)
   probe(): void;
 }
 
@@ -947,9 +957,63 @@ export function fileQuarantineStore(
       closeSync(dfd);
     }
   };
+  // Created once, with a marker beside it in the data directory: a store
+  // missing while the marker is there was deleted (perhaps with holds in it)
+  // and is unknown, never a fresh host. Without a data directory at all
+  // nothing can be held (a put fails: hold-not-persisted).
+  const parent = dirname(dir);
+  const marker = join(parent, `.${basename(dir)}.initialized`);
+  const own = (path: string, kind: "dir" | "file"): boolean => {
+    let st;
+    try {
+      st = lstatSync(path);
+    } catch (err: any) {
+      if (err?.code === "ENOENT") return false;
+      throw err;
+    }
+    if ((kind === "dir" ? !st.isDirectory() : !st.isFile()) || st.uid !== uid)
+      throw new Error(`${path} is not the daemon's own ${kind}`);
+    return true;
+  };
+  const ensureStore = (): boolean => {
+    if (!own(parent, "dir")) return false;
+    const hasDir = checkDir();
+    const hasMarker = own(marker, "file");
+    if (!hasDir && hasMarker)
+      throw new Error(`${dir} is missing, but it was created on this host`);
+    if (!hasDir) {
+      mkdirSync(dir, { mode: 0o700 });
+      checkDir();
+    }
+    if (!hasMarker) {
+      closeSync(
+        openSync(
+          marker,
+          fsConstants.O_WRONLY |
+            fsConstants.O_CREAT |
+            fsConstants.O_EXCL |
+            fsConstants.O_NOFOLLOW,
+          0o600,
+        ),
+      );
+    }
+    if (!hasDir || !hasMarker) {
+      const pfd = openSync(parent, fsConstants.O_RDONLY);
+      try {
+        fsyncSync(pfd);
+      } finally {
+        closeSync(pfd);
+      }
+    }
+    return true;
+  };
   return {
     list() {
-      if (!checkDir()) return [];
+      if (!checkDir()) {
+        if (own(marker, "file"))
+          throw new Error(`${dir} is missing, but it was created on this host`);
+        return [];
+      }
       const entries: QuarantineEntry[] = [];
       for (const name of readdirSync(dir)) {
         // a leftover temp file (a crash mid-write) is unknown too
@@ -976,10 +1040,7 @@ export function fileQuarantineStore(
     put(entry) {
       if (!validQuarantineEntry(entry, entry.project_id))
         throw new Error("not a valid quarantine entry");
-      if (!checkDir()) {
-        mkdirSync(dir, { mode: 0o700 });
-        checkDir();
-      }
+      ensureStore();
       const tmp = join(
         dir,
         `.${entry.project_id}.${process.pid}.${Date.now()}.tmp`,
@@ -1002,7 +1063,7 @@ export function fileQuarantineStore(
       fsyncDir();
     },
     probe() {
-      if (!checkDir()) return; // nothing held; a put creates it
+      if (!ensureStore()) return;
       const tmp = join(dir, `.probe.${process.pid}.${Date.now()}.tmp`);
       closeSync(
         openSync(
