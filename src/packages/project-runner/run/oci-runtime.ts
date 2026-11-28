@@ -849,7 +849,10 @@ export function ociRuntimeReport(): OciRuntimeReport | null {
 // Residual: the store and its marker belong to the daemon's uid, which is
 // the runtime uid, so a compromise of that uid can remove both (and so the
 // holds). Root-owned persistence would need a root helper, which this
-// doesn't add.
+// doesn't add. Deleting both the store and its marker while keeping (or
+// recreating) the data directory looks like a first start, which is that
+// same residual; deleting the whole data directory is caught by the root
+// marker.
 //
 // Residual: if that write failed and the filesystem is healthy again by the
 // next daemon restart, before any retry succeeded, that one hold is lost.
