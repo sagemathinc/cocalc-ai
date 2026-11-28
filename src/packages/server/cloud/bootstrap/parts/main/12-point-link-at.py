@@ -322,6 +322,78 @@ def install_oci_runtime_from_archive(
         os.close(dirfd)
 
 
+# Beside P, on a host configured for separate: the daemon then treats its
+# data directory (and its quarantine store) as provisioned state, so a
+# deleted one is refused instead of looking like a fresh host.
+SEPARATE_UID_MARKER = OCI_RUNTIME_PATH.parent / ".separate-uid-installed"
+
+
+def separate_uid_marker_ok(dirfd: int, name: str, owner_uid: int = 0, owner_gid: int = 0) -> bool:
+    """False if absent; True if a regular owner:owner 0444 file (one link);
+    raises for anything else (a symlink, another mode or owner)."""
+    try:
+        st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_uid != owner_uid
+        or st.st_gid != owner_gid
+        or stat.S_IMODE(st.st_mode) != 0o444
+        or st.st_nlink != 1
+    ):
+        raise RuntimeError(f"{name} beside the pinned crun is not a {owner_uid}:{owner_gid} 0444 regular file")
+    return True
+
+
+def install_separate_uid_marker(
+    destination: Path = SEPARATE_UID_MARKER,
+    *,
+    owner_uid: int = 0,
+    owner_gid: int = 0,
+    trusted_parents=None,
+) -> bool:
+    """Write the marker (through P's directory descriptor, never following a
+    link), then verify it. Returns True if it was written."""
+    dirfd = open_oci_runtime_dir(
+        destination.parent,
+        owner_uid=owner_uid,
+        owner_gid=owner_gid,
+        trusted_parents=trusted_parents,
+    )
+    try:
+        if separate_uid_marker_ok(dirfd, destination.name, owner_uid, owner_gid):
+            return False
+        tmp: str | None = f".{destination.name}.{os.getpid()}.{os.urandom(4).hex()}"
+        fd = os.open(
+            tmp,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dirfd,
+        )
+        try:
+            try:
+                _write_all(fd, b"separate\n")
+                os.fsync(fd)
+                os.fchown(fd, owner_uid, owner_gid)
+                os.fchmod(fd, 0o444)
+            finally:
+                os.close(fd)
+            # never over something that appeared meanwhile
+            os.link(tmp, destination.name, src_dir_fd=dirfd, dst_dir_fd=dirfd, follow_symlinks=False)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=dirfd)
+            except OSError:
+                pass
+        os.fsync(dirfd)
+        if not separate_uid_marker_ok(dirfd, destination.name, owner_uid, owner_gid):
+            raise RuntimeError(f"{destination} is missing after writing it")
+        return True
+    finally:
+        os.close(dirfd)
+
+
 def install_oci_runtime(cfg: BootstrapConfig, bundle: BundleSpec) -> None:
     """The root step for the pinned OCI runtime (see the daemon's
     oci-runtime.ts). A separate-uid host refuses starts without it, so there
@@ -347,6 +419,9 @@ def install_oci_runtime(cfg: BootstrapConfig, bundle: BundleSpec) -> None:
             cfg,
             f"bootstrap: pinned crun {'installed' if changed else 'already installed'} at {OCI_RUNTIME_PATH}",
         )
+        if cfg.project_runtime_uid_mode == "separate":
+            install_separate_uid_marker()
+            log_line(cfg, f"bootstrap: separate-uid marker verified at {SEPARATE_UID_MARKER}")
     except Exception as err:
         if cfg.project_runtime_uid_mode == "separate":
             raise

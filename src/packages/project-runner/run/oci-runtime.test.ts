@@ -14,7 +14,10 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  closeSync,
+  openSync,
   readFileSync,
+  rmdirSync,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -1124,6 +1127,9 @@ describe("the quarantine survives a daemon restart", () => {
     const dir = ociRuntimeQuarantineDir();
     mkdirSync(dir, { mode: 0o755 });
     chmodSync(dir, 0o755); // not private
+    writeFileSync(join(data, ".oci-runtime-quarantine.initialized"), "", {
+      mode: 0o600,
+    });
     const mods = restart();
     expect(mods.oci.ociRuntimeHeld()).toBe(true);
     expect(() =>
@@ -1192,8 +1198,14 @@ describe("the quarantine store is exact, and a failed write holds the host", () 
     container_stopped: "yes",
   };
   const dir = () => ociRuntimeQuarantineDir();
+  const marker = () => join(data, ".oci-runtime-quarantine.initialized");
+  // a store as the daemon creates it: the directory and its marker
+  const initStore = () => {
+    if (!existsSync(dir())) mkdirSync(dir(), { mode: 0o700 });
+    if (!existsSync(marker())) writeFileSync(marker(), "", { mode: 0o600 });
+  };
   const writeEntry = (name: string, body: unknown) => {
-    mkdirSync(dir(), { mode: 0o700 });
+    initStore();
     writeFileSync(
       join(dir(), name),
       typeof body === "string" ? body : JSON.stringify(body),
@@ -1243,7 +1255,7 @@ describe("the quarantine store is exact, and a failed write holds the host", () 
   });
 
   it("a directory that can't be written makes the store unknown at load", () => {
-    mkdirSync(dir(), { mode: 0o700 });
+    initStore();
     chmodSync(dir(), 0o500);
     try {
       if (process.getuid?.() === 0) return; // root writes anyway
@@ -1392,6 +1404,109 @@ describe("the quarantine store is exact, and a failed write holds the host", () 
     expect(() => oci.fileQuarantineStore().put(good)).toThrow(/is missing/);
     expect(existsSync(dir())).toBe(false);
     expect(restart().oci.ociRuntimeHeld()).toBe(true);
+  });
+
+  describe("on a separate-uid host (bootstrap's root marker present)", () => {
+    let rootMarker: string;
+    beforeEach(() => {
+      rootMarker = join(tmpdir(), `sep-marker-${process.pid}-${Date.now()}`);
+      writeFileSync(rootMarker, "", { mode: 0o444 });
+    });
+    afterEach(() => rm(rootMarker, { force: true }));
+    // a daemon start with this store
+    const start = () => {
+      const { oci, gate } = restart();
+      oci.setOciRuntimeQuarantineStore(
+        oci.fileQuarantineStore(dir(), process.getuid!(), rootMarker),
+      );
+      return { oci, gate };
+    };
+
+    it("a fresh first start (private data dir, no marker, no store) is clear", () => {
+      const { oci } = start();
+      expect(oci.ociRuntimeHeld()).toBe(false);
+      expect(existsSync(dir())).toBe(true);
+      expect((statSync(marker()).mode & 0o777).toString(8)).toBe("600");
+      expect(start().oci.ociRuntimeHeld()).toBe(false);
+    });
+
+    it("the whole data directory deleted: unknown, and never recreated", async () => {
+      start();
+      await rm(data, { recursive: true, force: true });
+      const { oci, gate } = start();
+      expect(oci.ociRuntimeHeld()).toBe(true);
+      expect(() =>
+        gate.checkPodmanLaunch(["system", "migrate"], undefined),
+      ).toThrow(/OCI runtime mismatch/);
+      expect(existsSync(data)).toBe(false);
+    });
+
+    it("a data directory others can write is unknown", () => {
+      chmodSync(data, 0o770);
+      try {
+        expect(start().oci.ociRuntimeHeld()).toBe(true);
+      } finally {
+        chmodSync(data, 0o700);
+      }
+    });
+
+    it("the marker without the store, the store without the marker, or a marker not 0600: unknown", () => {
+      start();
+      chmodSync(marker(), 0o644);
+      expect(start().oci.ociRuntimeHeld()).toBe(true);
+      chmodSync(marker(), 0o600);
+      unlinkSync(marker());
+      expect(start().oci.ociRuntimeHeld()).toBe(true);
+      writeFileSync(marker(), "", { mode: 0o600 });
+      expect(start().oci.ociRuntimeHeld()).toBe(false);
+      rmdirSync(dir());
+      expect(start().oci.ociRuntimeHeld()).toBe(true);
+    });
+  });
+
+  it("without the root marker (not a separate-uid host), no data directory means an empty store", async () => {
+    await rm(data, { recursive: true, force: true });
+    const { oci } = restart();
+    oci.setOciRuntimeQuarantineStore(
+      oci.fileQuarantineStore(
+        dir(),
+        process.getuid!(),
+        join(data, "no-root-marker"),
+      ),
+    );
+    expect(oci.ociRuntimeHeld()).toBe(false);
+    expect(oci.ociRuntimeQuarantine()).toEqual([]);
+  });
+
+  it("put writes every byte (a short write is completed, a stuck one fails)", () => {
+    const { writeSync } = require("node:fs");
+    let calls = 0;
+    // at most 7 bytes per write: the sentinel is still whole
+    const short = fileQuarantineStore(
+      dir(),
+      process.getuid!(),
+      join(data, "none"),
+      (fd, buf, off, len) => {
+        calls++;
+        return writeSync(fd, buf, off, Math.min(7, len));
+      },
+    );
+    short.put(good);
+    expect(calls).toBeGreaterThan(10);
+    expect(JSON.parse(readFileSync(join(dir(), `${id}.json`), "utf8"))).toEqual(
+      good,
+    );
+    // a write that makes no progress fails, and nothing is renamed into place
+    unlinkSync(join(dir(), `${id}.json`));
+    const stuck = fileQuarantineStore(
+      dir(),
+      process.getuid!(),
+      join(data, "none"),
+      () => 0,
+    );
+    expect(() => stuck.put(good)).toThrow(/short write/);
+    expect(() => stuck.probe()).toThrow(/short write/);
+    expect(existsSync(join(dir(), `${id}.json`))).toBe(false);
   });
 
   it("the entry is validated before it is written", () => {

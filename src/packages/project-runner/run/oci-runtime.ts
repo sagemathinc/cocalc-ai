@@ -44,6 +44,7 @@ import { spawn } from "node:child_process";
 import {
   closeSync,
   constants as fsConstants,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -932,88 +933,114 @@ export function ociRuntimeQuarantineDir(env = process.env): string {
   );
 }
 
+/** Written by bootstrap (root) beside P on a host configured for separate:
+ * the daemon's data directory there is provisioned state, never optional. */
+export const SEPARATE_UID_ROOT_MARKER = join(
+  dirname(OCI_RUNTIME_PATH),
+  ".separate-uid-installed",
+);
+
+type WriteFn = (
+  fd: number,
+  data: Buffer,
+  offset: number,
+  length: number,
+) => number;
+
+function writeAll(fd: number, text: string, write: WriteFn = writeSync): void {
+  const data = Buffer.from(text);
+  let off = 0;
+  while (off < data.length) {
+    const n = write(fd, data, off, data.length - off);
+    if (n <= 0) throw new Error("short write");
+    off += n;
+  }
+}
+
+function fsyncPath(path: string): void {
+  const fd = openSync(path, fsConstants.O_RDONLY);
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const CREATE_NEW =
+  fsConstants.O_WRONLY |
+  fsConstants.O_CREAT |
+  fsConstants.O_EXCL |
+  fsConstants.O_NOFOLLOW;
+
 export function fileQuarantineStore(
   dir = ociRuntimeQuarantineDir(),
   uid = process.getuid?.() ?? -1,
+  rootMarker = SEPARATE_UID_ROOT_MARKER,
+  // tests: the write(2) the store uses
+  write: WriteFn = writeSync,
 ): QuarantineStore {
-  // the directory must be the daemon's own, private, and not a link
-  const checkDir = (): boolean => {
-    let st;
-    try {
-      st = lstatSync(dir);
-    } catch (err: any) {
-      if (err?.code === "ENOENT") return false;
-      throw err;
-    }
-    if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o077) !== 0)
-      throw new Error(`${dir} is not a private directory of the daemon`);
-    return true;
-  };
-  const fsyncDir = () => {
-    const dfd = openSync(dir, fsConstants.O_RDONLY);
-    try {
-      fsyncSync(dfd);
-    } finally {
-      closeSync(dfd);
-    }
-  };
-  // Created once, with a marker beside it in the data directory: a store
-  // missing while the marker is there was deleted (perhaps with holds in it)
-  // and is unknown, never a fresh host. Without a data directory at all
-  // nothing can be held (a put fails: hold-not-persisted).
+  // Created once, with a marker (0600) beside it in the data directory: a
+  // store or marker missing while the other is there was deleted (perhaps
+  // with holds in it) and is unknown, never a fresh host. On a separate-uid
+  // host (bootstrap's root marker beside P) the data directory itself must
+  // be there, the daemon's own and private (0700); it is never created
+  // here. Elsewhere (dev, tests, keep-id hosts) a missing data directory
+  // means nothing can be held, and a put fails (hold-not-persisted).
   const parent = dirname(dir);
   const marker = join(parent, `.${basename(dir)}.initialized`);
-  const own = (path: string, kind: "dir" | "file"): boolean => {
-    let st;
+  const stat = (path: string) => {
     try {
-      st = lstatSync(path);
+      return lstatSync(path);
     } catch (err: any) {
-      if (err?.code === "ENOENT") return false;
+      if (err?.code === "ENOENT") return undefined;
       throw err;
     }
-    if ((kind === "dir" ? !st.isDirectory() : !st.isFile()) || st.uid !== uid)
-      throw new Error(`${path} is not the daemon's own ${kind}`);
+  };
+  // the store, the data directory and the marker: the daemon's own, private
+  const ownDir = (path: string): boolean => {
+    const st = stat(path);
+    if (st == null) return false;
+    if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o077) !== 0)
+      throw new Error(`${path} is not a private directory of the daemon`);
     return true;
   };
+  const ownMarker = (): boolean => {
+    const st = stat(marker);
+    if (st == null) return false;
+    if (!st.isFile() || st.uid !== uid || (st.mode & 0o777) !== 0o600)
+      throw new Error(`${marker} is not the daemon's own 0600 file`);
+    return true;
+  };
+  const separateHost = (): boolean => stat(rootMarker) != null;
+  const missing = (what: string) =>
+    new Error(`${what} is missing, but the store was created on this host`);
+  // whether the store can be used; throws when it is unknown
   const ensureStore = (): boolean => {
-    if (!own(parent, "dir")) return false;
-    const hasDir = checkDir();
-    const hasMarker = own(marker, "file");
-    if (!hasDir && hasMarker)
-      throw new Error(`${dir} is missing, but it was created on this host`);
+    const separate = separateHost();
+    if (!separate) {
+      const st = stat(parent);
+      if (st == null) return false;
+      if (!st.isDirectory() || st.uid !== uid)
+        throw new Error(`${parent} is not the daemon's own directory`);
+    } else if (!ownDir(parent)) {
+      throw new Error(`${parent} is missing on a separate-uid host`);
+    }
+    const hasDir = ownDir(dir);
+    const hasMarker = ownMarker();
+    if (hasDir !== hasMarker) throw missing(hasDir ? marker : dir);
     if (!hasDir) {
+      // a fresh first start: both, then the data directory synced
       mkdirSync(dir, { mode: 0o700 });
-      checkDir();
-    }
-    if (!hasMarker) {
-      closeSync(
-        openSync(
-          marker,
-          fsConstants.O_WRONLY |
-            fsConstants.O_CREAT |
-            fsConstants.O_EXCL |
-            fsConstants.O_NOFOLLOW,
-          0o600,
-        ),
-      );
-    }
-    if (!hasDir || !hasMarker) {
-      const pfd = openSync(parent, fsConstants.O_RDONLY);
-      try {
-        fsyncSync(pfd);
-      } finally {
-        closeSync(pfd);
-      }
+      ownDir(dir);
+      closeSync(openSync(marker, CREATE_NEW, 0o600));
+      ownMarker();
+      fsyncPath(parent);
     }
     return true;
   };
   return {
     list() {
-      if (!checkDir()) {
-        if (own(marker, "file"))
-          throw new Error(`${dir} is missing, but it was created on this host`);
-        return [];
-      }
+      if (!ensureStore()) return [];
       const entries: QuarantineEntry[] = [];
       for (const name of readdirSync(dir)) {
         // a leftover temp file (a crash mid-write) is unknown too
@@ -1025,9 +1052,10 @@ export function fileQuarantineStore(
         );
         let entry: unknown;
         try {
-          const text = readFileSync(fd, "utf8");
-          if (text.length > 4096) throw new Error(`entry ${name} too large`);
-          entry = JSON.parse(text);
+          const st = fstatSync(fd);
+          if (!st.isFile() || st.size > 4096)
+            throw new Error(`entry ${name} is not a small regular file`);
+          entry = JSON.parse(readFileSync(fd, "utf8"));
         } finally {
           closeSync(fd);
         }
@@ -1040,42 +1068,35 @@ export function fileQuarantineStore(
     put(entry) {
       if (!validQuarantineEntry(entry, entry.project_id))
         throw new Error("not a valid quarantine entry");
-      ensureStore();
+      if (!ensureStore()) throw new Error(`no data directory for ${dir}`);
       const tmp = join(
         dir,
         `.${entry.project_id}.${process.pid}.${Date.now()}.tmp`,
       );
-      const fd = openSync(
-        tmp,
-        fsConstants.O_WRONLY |
-          fsConstants.O_CREAT |
-          fsConstants.O_EXCL |
-          fsConstants.O_NOFOLLOW,
-        0o600,
-      );
+      const fd = openSync(tmp, CREATE_NEW, 0o600);
       try {
-        writeSync(fd, `${JSON.stringify(entry)}\n`);
+        // every byte, then synced: a short write is never renamed into place
+        writeAll(fd, `${JSON.stringify(entry)}\n`, write);
         fsyncSync(fd);
       } finally {
         closeSync(fd);
       }
       renameSync(tmp, join(dir, `${entry.project_id}.json`));
-      fsyncDir();
+      fsyncPath(dir);
     },
     probe() {
       if (!ensureStore()) return;
+      // what a put needs: write, fsync the file, then the directory
       const tmp = join(dir, `.probe.${process.pid}.${Date.now()}.tmp`);
-      closeSync(
-        openSync(
-          tmp,
-          fsConstants.O_WRONLY |
-            fsConstants.O_CREAT |
-            fsConstants.O_EXCL |
-            fsConstants.O_NOFOLLOW,
-          0o600,
-        ),
-      );
+      const fd = openSync(tmp, CREATE_NEW, 0o600);
+      try {
+        writeAll(fd, "probe\n", write);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
       unlinkSync(tmp);
+      fsyncPath(dir);
     },
   };
 }

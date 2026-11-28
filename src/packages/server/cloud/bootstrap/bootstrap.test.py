@@ -16594,6 +16594,61 @@ class OciRuntimeInstallTest(unittest.TestCase):
                 self.install(self.archive(self.real_layout()))
         self.assertEqual(self.dest.read_bytes(), b"old crun")
 
+    def marker(self, **kwargs):
+        opts = dict(
+            destination=self.dest.parent / ".separate-uid-installed",
+            owner_uid=os.geteuid(),
+            owner_gid=os.getegid(),
+            trusted_parents=lambda _path: True,
+        )
+        opts.update(kwargs)
+        return bootstrap.install_separate_uid_marker(**opts)
+
+    def test_writes_and_verifies_the_separate_uid_marker(self) -> None:
+        self.assertTrue(self.marker())
+        path = self.dest.parent / ".separate-uid-installed"
+        st = os.lstat(path)
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o444)
+        self.assertEqual(st.st_nlink, 1)
+        self.assertEqual(sorted(p.name for p in self.dest.parent.iterdir()), [".separate-uid-installed"])
+        self.assertFalse(self.marker())  # already there: verified, not rewritten
+
+    def test_the_marker_check_fails_on_a_wrong_mode_or_a_link(self) -> None:
+        self.assertTrue(self.marker())
+        path = self.dest.parent / ".separate-uid-installed"
+        os.chmod(path, 0o644)
+        with self.assertRaisesRegex(RuntimeError, "0444 regular file"):
+            self.marker()
+        os.chmod(path, 0o444)
+        os.unlink(path)
+        os.symlink(self.base / "elsewhere", path)
+        with self.assertRaisesRegex(RuntimeError, "0444 regular file"):
+            self.marker()
+        os.unlink(path)
+        (self.base / "other").write_text("x")
+        os.chmod(self.base / "other", 0o444)
+        os.link(self.base / "other", path)  # a second link to another file
+        with self.assertRaisesRegex(RuntimeError, "0444 regular file"):
+            self.marker()
+
+    def test_the_marker_only_on_a_separate_host(self) -> None:
+        cfg = make_cfg(self.tmp.name)
+        bundle = replace(cfg.tools_bundle, url="https://example.invalid/c.tar.xz", sha256="a" * 64, remote=str(self.base / "c.tar.xz"))
+        with mock.patch.object(bootstrap, "install_oci_runtime_from_archive", return_value=False), mock.patch.object(
+            bootstrap, "install_separate_uid_marker"
+        ) as marker:
+            REAL_INSTALL_OCI_RUNTIME(replace(cfg, project_runtime_uid_mode="keep-id"), bundle)
+            marker.assert_not_called()
+            REAL_INSTALL_OCI_RUNTIME(replace(cfg, project_runtime_uid_mode="separate"), bundle)
+            marker.assert_called_once_with()
+            marker.side_effect = RuntimeError("not a 0:0 0444 regular file")
+            with self.assertRaisesRegex(RuntimeError, "0444"):
+                REAL_INSTALL_OCI_RUNTIME(replace(cfg, project_runtime_uid_mode="separate"), bundle)
+
+    def test_the_marker_path_is_the_daemons(self) -> None:
+        self.assertEqual(str(bootstrap.SEPARATE_UID_MARKER), "/usr/local/libexec/cocalc/.separate-uid-installed")
+
     def test_refuses_a_top_level_bin_crun(self) -> None:
         self.assertRefused([("bin", "dir", None), ("bin/crun", "file", self.CRUN)], "exactly one")
 
@@ -16719,7 +16774,7 @@ class OciRuntimeInstallTest(unittest.TestCase):
 
         with mock.patch.object(bootstrap, "install_oci_runtime_from_archive", install), mock.patch.object(
             bootstrap, "download_file"
-        ) as download:
+        ) as download, mock.patch.object(bootstrap, "install_separate_uid_marker"):
             REAL_INSTALL_OCI_RUNTIME(cfg, bundle)
         download.assert_called_once_with(cfg, bundle.url, bundle.remote)
         self.assertEqual(len(calls), 2)
