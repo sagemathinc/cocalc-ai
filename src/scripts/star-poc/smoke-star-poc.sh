@@ -51,6 +51,18 @@ require_json_field_equals() {
   [ "$actual" = "$expected" ] || die "${field} in ${file} was '${actual}', expected '${expected}'"
 }
 
+# The stdout and stderr of a failed `project exec` (its JSON), bounded.
+print_exec_output() {
+  node -e '
+const fs = require("fs");
+const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))?.data ?? {};
+const tail = (text) => String(text ?? "").slice(-4000);
+console.error(`[star-smoke] exec exit_code=${data.exit_code}`);
+console.error(`[star-smoke] --- exec stdout ---\n${tail(data.stdout)}`);
+console.error(`[star-smoke] --- exec stderr ---\n${tail(data.stderr)}`);
+' "$1" || true
+}
+
 cookie_header_from_headers() {
   node -e '
 const fs = require("fs");
@@ -326,6 +338,8 @@ main() {
   quoted_marker="$(shell_quote "$marker")"
   cocalc_cli --timeout 2m --rpc-timeout 1m project exec -w "$project_id" -- \
     bash -lc 'set -e
+# name the failing check (the exec output is printed when it fails)
+trap '"'"'echo "star-smoke: check failed (exit $?): $BASH_COMMAND" >&2'"'"' ERR
 marker='"${quoted_marker}"'
 pwd
 whoami
@@ -349,6 +363,9 @@ print("star-python-ok", sys.version_info.major, os.path.isdir("/scratch"))
 PY
 echo star-ok' \
     >"${STATE_DIR}/project-exec.json"
+  if [ "$(json_field "${STATE_DIR}/project-exec.json" data.exit_code || true)" != "0" ]; then
+    print_exec_output "${STATE_DIR}/project-exec.json"
+  fi
   require_json_field_equals "${STATE_DIR}/project-exec.json" data.exit_code 0
 
   create_viewer_smoke_files "$project_id"
