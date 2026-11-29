@@ -1,8 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtempSync, readFileSync, writeFileSync, rmSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } = require("node:fs");
 const { tmpdir } = require("node:os");
-const { join } = require("node:path");
+const { dirname, join } = require("node:path");
 const {
   PATCHES,
   patchSource,
@@ -12,6 +12,7 @@ const {
 
 const byName = (name) => PATCHES.find((patch) => patch.name.startsWith(name));
 const steerPriority = byName("steer delivery");
+const rateLimit = byName("rate_limit_event");
 const protocolDefault = byName("ACP protocol default");
 
 // Each target file's pinned text, as the adapter ships it.
@@ -37,6 +38,33 @@ test("is idempotent and refuses an unknown adapter version", () => {
     );
   }
   assert.throws(() => patchSource("acp-agent.js", ""), /no CoCalc patch targets/);
+});
+
+test("forwards rate limits at once, even before the first assistant message", async () => {
+  const source = patchSource(rateLimit.file, before(rateLimit.file));
+  assert.ok(!source.includes("pendingRateLimit = message.rate_limit_info"));
+  const sent = [];
+  const run = new Function(
+    "sendUpdate",
+    "attachUsageModel",
+    "params",
+    "session",
+    "message",
+    "lastAssistantTotalUsage",
+    `return (async () => {\n${source}\n})();`,
+  );
+  const info = { status: "allowed", utilization: 0.5 };
+  await run(
+    async (update) => sent.push(update),
+    (update) => update,
+    { sessionId: "s1" },
+    { contextWindowSize: 1000, contextUsedTokens: 42 },
+    { rate_limit_info: info },
+    null,
+  );
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].update.used, 42);
+  assert.deepEqual(sent[0].update._meta, { "_claude/rateLimit": info });
 });
 
 test("delivers guidance at the next step instead of aborting Claude", () => {
@@ -67,7 +95,10 @@ test("serves ACP v1 only, whatever CLAUDE_AGENT_ACP_PROTOCOL says", () => {
 test("patches every target file under a dist directory", () => {
   const dist = mkdtempSync(join(tmpdir(), "claude-agent-acp-dist-"));
   try {
-    for (const file of patchedFiles()) writeFileSync(join(dist, file), before(file));
+    for (const file of patchedFiles()) {
+      mkdirSync(dirname(join(dist, file)), { recursive: true });
+      writeFileSync(join(dist, file), before(file));
+    }
     const written = patchDist(dist);
     assert.deepEqual(
       written,
@@ -82,6 +113,9 @@ test("patches every target file under a dist directory", () => {
       readFileSync(join(dist, protocolDefault.file), "utf8").includes(
         protocolDefault.patched,
       ),
+    );
+    assert.ok(
+      readFileSync(join(dist, rateLimit.file), "utf8").includes(rateLimit.patched),
     );
   } finally {
     rmSync(dist, { recursive: true, force: true });

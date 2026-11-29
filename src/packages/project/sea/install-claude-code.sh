@@ -55,8 +55,9 @@ if (pkg.version !== expectedVersion || entry?.integrity !== expectedIntegrity) {
 NODE
 
 # CoCalc's patches to the pinned adapter (managed-harnesses/patch-claude-agent-acp.cjs):
-# deliver guidance at the next step (as Claude Code does) instead of aborting
-# the current generation, and serve the reviewed ACP v1 path alone.
+# forward subscription rate limits at once, even before the first assistant
+# message, deliver guidance at the next step (as Claude Code does) instead of
+# aborting the current generation, and serve the reviewed ACP v1 path alone.
 ACP_DIST="$INSTALL/app/node_modules/@agentclientprotocol/claude-agent-acp/dist"
 node "$SOURCE/patch-claude-agent-acp.cjs" "$ACP_DIST" | while IFS= read -r patched; do
   node --check "$patched"

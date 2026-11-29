@@ -22,14 +22,45 @@
 // for. CoCalc speaks v1 only and has reviewed only the v1 path, so serve v1
 // alone, whatever the environment says: any other value fails at startup.
 //
-// Fixed upstream by 0.113.0, so no longer patched here: the rate_limit_event
-// that arrived before the turn's first assistant message was dropped; the
-// adapter now holds it and attaches it to the first usage update.
+// rate-limit: The adapter forwards Claude's rate_limit_event (subscription
+// 5-hour and weekly utilization) at once only after the turn's first
+// assistant message; before that, 0.113.0 holds it as pending and attaches it
+// to the next usage update, if one comes. Forward it at once, with the last
+// known context usage, so CoCalc learns the limits without depending on
+// later updates.
 
 const { readFileSync, writeFileSync } = require("node:fs");
 const { join } = require("node:path");
 
 const PATCHES = [
+  {
+    name: "rate_limit_event forwarding",
+    file: "v1/acp-agent.js",
+    original: `                        if (lastAssistantTotalUsage === null) {
+                            pendingRateLimit = message.rate_limit_info;
+                        }
+                        else {
+                            await sendUpdate({
+                                sessionId: params.sessionId,
+                                update: attachUsageModel({
+                                    sessionUpdate: "usage_update",
+                                    used: lastAssistantTotalUsage,
+                                    size: session.contextWindowSize,
+                                    _meta: { "_claude/rateLimit": message.rate_limit_info },
+                                }),
+                            });
+                        }`,
+    patched: `                        // CoCalc patch: forward at once, even before the first assistant message.
+                        await sendUpdate({
+                            sessionId: params.sessionId,
+                            update: attachUsageModel({
+                                sessionUpdate: "usage_update",
+                                used: lastAssistantTotalUsage ?? session.contextUsedTokens ?? 0,
+                                size: session.contextWindowSize,
+                                _meta: { "_claude/rateLimit": message.rate_limit_info },
+                            }),
+                        });`,
+  },
   {
     name: "steer delivery priority",
     file: "steering-priority.js",
