@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runtimeUidModeFromEnvFiles } from "@cocalc/project-runner/run/env-file";
 import { hostRuntimeUidMode } from "@cocalc/project-runner/run/podman-launch";
-import { baseDaemonEnv } from "./daemon";
+import { __test__, baseDaemonEnv } from "./daemon";
 
 // The runtime uid mode as project-host reads it from its env files
 // (project-host.env, then project-host.local.env, which wins). bootstrap.py's
@@ -39,22 +39,36 @@ describe("the runtime uid mode from the env files (shared with project-exec)", (
 
 describe("project-host takes the mode from its env files only", () => {
   const K = "COCALC_PROJECT_RUNTIME_UID_MODE";
+  const [BASE, LOCAL] = __test__.RUNTIME_UID_MODE_FILES;
   const saved = { ...process.env };
   let dir = "";
+  // the fixed mode files' contents, as the daemon's reader sees them
+  let files: Record<string, string | null | undefined> = {};
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "daemon-env-mode-"));
+    // the selectors still choose the other settings' files
     process.env.COCALC_PROJECT_HOST_DAEMON_ENV_FILE = join(dir, "base.env");
     process.env.COCALC_PROJECT_HOST_DAEMON_LOCAL_ENV_FILE = join(
       dir,
       "local.env",
     );
     writeFileSync(join(dir, "base.env"), `COCALC_DATA=${dir}\n`);
+    files = {};
+    __test__.setReadModeFile((path) => (path in files ? files[path] : null));
   });
   afterEach(() => {
     process.env = { ...saved };
+    __test__.resetReadModeFile();
     rmSync(dir, { recursive: true, force: true });
   });
   const mode = () => hostRuntimeUidMode(baseDaemonEnv()).state;
+
+  it("the mode files are the two fixed paths the helper reads", () => {
+    expect(__test__.RUNTIME_UID_MODE_FILES).toEqual([
+      "/etc/cocalc/project-host.env",
+      "/etc/cocalc/project-host.local.env",
+    ]);
+  });
 
   it("an inherited separate never overrides the files' default (keep-id)", () => {
     process.env[K] = "separate";
@@ -64,19 +78,19 @@ describe("project-host takes the mode from its env files only", () => {
 
   it("an inherited separate never overrides a file's keep-id", () => {
     process.env[K] = "separate";
-    writeFileSync(join(dir, "local.env"), `${K}=keep-id\n`);
+    files[LOCAL] = `${K}=keep-id\n`;
     expect(mode()).toBe("keep-id");
   });
 
   it("an inherited keep-id never overrides a file's separate", () => {
     process.env[K] = "keep-id";
-    writeFileSync(join(dir, "local.env"), `${K}=separate\n`);
+    files[LOCAL] = `${K}=separate\n`;
     expect(mode()).toBe("separate");
   });
 
   it("local wins over base", () => {
-    writeFileSync(join(dir, "base.env"), `COCALC_DATA=${dir}\n${K}=separate\n`);
-    writeFileSync(join(dir, "local.env"), `${K}=keep-id\n`);
+    files[BASE] = `${K}=separate\n`;
+    files[LOCAL] = `${K}=keep-id\n`;
     expect(mode()).toBe("keep-id");
   });
 
@@ -86,8 +100,21 @@ describe("project-host takes the mode from its env files only", () => {
     expect(mode()).toBe("keep-id");
   });
 
+  it("selectors pointing at files that say separate never make the daemon separate", () => {
+    writeFileSync(join(dir, "base.env"), `COCALC_DATA=${dir}\n${K}=separate\n`);
+    writeFileSync(join(dir, "local.env"), `${K}=separate\n`);
+    expect(mode()).toBe("keep-id");
+    files[LOCAL] = `${K}=keep-id\n`;
+    expect(mode()).toBe("keep-id");
+  });
+
   it("a key line that is not printable ASCII makes the mode invalid", () => {
-    writeFileSync(join(dir, "local.env"), `\u00a0${K}=separate\n`);
+    files[LOCAL] = `\u00a0${K}=separate\n`;
+    expect(mode()).toBe("invalid");
+  });
+
+  it("an unreadable mode file makes the mode invalid", () => {
+    files[LOCAL] = undefined;
     expect(mode()).toBe("invalid");
   });
 });

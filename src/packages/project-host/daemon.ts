@@ -689,6 +689,13 @@ function readEnvFileText(envFile: string): string | null | undefined {
   }
 }
 
+// The runtime uid mode's env files: ALWAYS the two fixed paths the
+// operator's project-exec helper reads, whatever the env-file selectors
+// (COCALC_PROJECT_HOST_DAEMON_ENV_FILE, ..._LOCAL_ENV_FILE) say for the other
+// settings. Tests replace the reader, never the paths.
+const RUNTIME_UID_MODE_FILES = [DEFAULT_ENV_FILE, DEFAULT_LOCAL_ENV_FILE];
+let readModeFile: (path: string) => string | null | undefined = readEnvFileText;
+
 export function baseDaemonEnv(): Record<string, string> {
   const fileEnv = loadEnvFromFile(daemonEnvFilePath());
   const localFileEnv = loadEnvFromFile(daemonLocalEnvFilePath());
@@ -705,10 +712,9 @@ export function baseDaemonEnv(): Record<string, string> {
   // closed rules the operator's project-exec helper also applies: never from
   // the inherited environment, which the helper can't see.
   delete env[RUNTIME_UID_MODE_KEY];
-  const mode = runtimeUidModeFromEnvFiles([
-    readEnvFileText(daemonEnvFilePath()),
-    readEnvFileText(daemonLocalEnvFilePath()),
-  ]);
+  const mode = runtimeUidModeFromEnvFiles(
+    RUNTIME_UID_MODE_FILES.map((path) => readModeFile(path)),
+  );
   if (mode !== undefined) env[RUNTIME_UID_MODE_KEY] = mode;
   const dataDir = env.COCALC_DATA ?? env.DATA;
   if (!dataDir) {
@@ -3347,6 +3353,13 @@ export function handleDaemonCli(argv: string[]): boolean {
 }
 
 export const __test__ = {
+  RUNTIME_UID_MODE_FILES,
+  setReadModeFile(read: (path: string) => string | null | undefined) {
+    readModeFile = read;
+  },
+  resetReadModeFile() {
+    readModeFile = readEnvFileText;
+  },
   waitForHealthCheckSync,
   archivePreviousComponentLog,
   captureDirFromRootctlOutput,

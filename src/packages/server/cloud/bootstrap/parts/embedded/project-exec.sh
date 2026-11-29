@@ -31,7 +31,8 @@ for env_file in "$base_env" "$local_env"; do
     echo "project-exec: can't read $env_file to find the runtime uid mode" >&2
     exit 1
   fi
-  found="$(awk -v q="'" '
+  # C locale, one awk: the byte class and the trim don't depend on either
+  found="$(LC_ALL=C /usr/bin/awk -v q="'" '
     function trim(s) { sub(/^[ \t\r\v\f]+/, "", s); sub(/[ \t\r\v\f]+$/, "", s); return s }
     index($0, "COCALC_PROJECT_RUNTIME_UID_MODE") > 0 && $0 ~ /[^\t\r -~]/ { bad = 1 }
     {

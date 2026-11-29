@@ -28,7 +28,7 @@ import {
 
 /** sha256 of bootstrap.py's project-exec render (a test keeps them equal). */
 export const PROJECT_EXEC_SHA256 =
-  "bf81253494f1df9195ad1951cb58128bc2204b1ea74ddfd29647a6bb2878367d";
+  "6ee71157acca4380a5af1c506c3b85efcc855b743e251386eb5e4a93c59aba78";
 
 export const PROJECT_EXEC_IDENTITY_PATH = "/etc/cocalc/project-exec-identity";
 // the env files the helper reads its mode from (its own fixed paths)

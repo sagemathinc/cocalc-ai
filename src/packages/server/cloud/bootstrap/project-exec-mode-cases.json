@@ -184,5 +184,23 @@
     "base": null,
     "local": "# \u00a0COCALC_PROJECT_RUNTIME_UID_MODE=separate\nCOCALC_PROJECT_RUNTIME_UID_MODE=keep-id\n",
     "mode": "invalid"
+  },
+  {
+    "name": "a NUL byte on the key line",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=separate\u0000\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "a key line without = is skipped (both sides)",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE separate\n",
+    "mode": "keep-id"
+  },
+  {
+    "name": "a key line without = does not hide a later assignment",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE keep-id\nCOCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "separate"
   }
 ]
