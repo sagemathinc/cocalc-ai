@@ -130,5 +130,59 @@
     "base": null,
     "local": "COCALC_PROJECT_RUNTIME_UID_MODE_X=separate\n",
     "mode": "keep-id"
+  },
+  {
+    "name": "NBSP before the key",
+    "base": null,
+    "local": "\u00a0COCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "NBSP after the value",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=separate\u00a0\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "em space before the key",
+    "base": null,
+    "local": "\u2003COCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "BOM before the key",
+    "base": null,
+    "local": "\ufeffCOCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "ideographic space around =",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE\u3000=\u3000separate\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "vertical tab on the key line",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=separate\u000b\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "a bad base line wins over a good local",
+    "base": "\u00a0COCALC_PROJECT_RUNTIME_UID_MODE=keep-id\n",
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "non-ASCII on another line is fine",
+    "base": null,
+    "local": "OTHER=\u00e9\nCOCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "separate"
+  },
+  {
+    "name": "NBSP on a commented key line",
+    "base": null,
+    "local": "# \u00a0COCALC_PROJECT_RUNTIME_UID_MODE=separate\nCOCALC_PROJECT_RUNTIME_UID_MODE=keep-id\n",
+    "mode": "invalid"
   }
 ]

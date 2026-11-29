@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   checkProjectExec,
+  helperRuntimeUidMode,
   parseProjectExecIdentity,
+  PROJECT_EXEC_ENV_FILES,
   PROJECT_EXEC_IDENTITY_PATH,
   PROJECT_EXEC_SHA256,
   type ProjectExecDeps,
@@ -90,6 +92,12 @@ function fs(entries: Record<string, Partial<Entry> & { data?: string }>) {
         sha256: createHash("sha256").update(e.data).digest("hex"),
         identity: e.identity,
       };
+    },
+    async envFile(path) {
+      const e = table.get(path);
+      if (e == null) return null;
+      if (e.type !== "file" || e.data == null) return undefined;
+      return e.data.toString("utf8");
     },
   };
   return { table, deps };
@@ -383,5 +391,73 @@ describe("the preflight: separate refuses, keep-id reports", () => {
       status: "stale",
       reason: "record-unsafe",
     });
+  });
+});
+
+describe("the mode the helper reads must be the daemon's (mode-source)", () => {
+  const [BASE, LOCAL] = PROJECT_EXEC_ENV_FILES;
+  const K = "COCALC_PROJECT_RUNTIME_UID_MODE";
+  const check = (h: ReturnType<typeof host>, effectiveMode?: any) =>
+    checkProjectExec({
+      deps: h.deps,
+      expectedSha256: h.expected,
+      effectiveMode,
+    });
+
+  it("separate, and the files say separate: the rest of the checks decide", async () => {
+    expect(
+      await check(host({ [LOCAL]: { data: `${K}=separate\n` } }), "separate"),
+    ).toEqual({ ok: true });
+    expect(
+      await check(host({ [BASE]: { data: `${K}=separate\n` } }), "separate"),
+    ).toEqual({ ok: true });
+  });
+
+  it.each([
+    ["no env files (the daemon got separate elsewhere)", {}],
+    ["the files say keep-id", { [LOCAL]: { data: `${K}=keep-id\n` } }],
+    [
+      "local keep-id over base separate",
+      {
+        [BASE]: { data: `${K}=separate\n` },
+        [LOCAL]: { data: `${K}=keep-id\n` },
+      },
+    ],
+    [
+      "export prefix (another key for both)",
+      { [LOCAL]: { data: `export ${K}=separate\n` } },
+    ],
+    ["an unreadable env file", { [LOCAL]: { type: "other" } }],
+  ])("separate, %s -> mode-source", async (_name, over) => {
+    expect(await check(host(over as any), "separate")).toEqual({
+      ok: false,
+      reason: "mode-source",
+    });
+  });
+
+  it("keep-id: not checked (nothing to pin)", async () => {
+    expect(await check(host(), "keep-id")).toEqual({ ok: true });
+  });
+
+  it("the shared env-file table gives the same mode here as for the daemon and the helper", () => {
+    const cases: {
+      name: string;
+      base: string | null;
+      local: string | null;
+      mode: string;
+    }[] = JSON.parse(
+      readFileSync(
+        join(
+          __dirname,
+          "../../server/cloud/bootstrap/project-exec-mode-cases.json",
+        ),
+        "utf8",
+      ),
+    );
+    for (const c of cases)
+      expect([c.name, helperRuntimeUidMode([c.base, c.local])]).toEqual([
+        c.name,
+        c.mode,
+      ]);
   });
 });

@@ -15,6 +15,11 @@ import {
   assertBundleKeepsPersistVolumes,
   projectHostCurrentLink,
 } from "./persist-layout-guard";
+import {
+  parseEnvFile,
+  RUNTIME_UID_MODE_KEY,
+  runtimeUidModeFromEnvFiles,
+} from "@cocalc/project-runner/run/env-file";
 
 type DaemonAction = "start" | "stop" | "ensure" | "restart-project-host";
 
@@ -167,29 +172,9 @@ function parseDaemonArgs(args: string[]): DaemonCommand | null {
   return null;
 }
 
-export function parseEnvFile(content: string): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const rawLine of content.split("\n")) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) {
-      continue;
-    }
-    const eq = line.indexOf("=");
-    if (eq === -1) {
-      continue;
-    }
-    const key = line.slice(0, eq).trim();
-    let value = line.slice(eq + 1).trim();
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
-    }
-    env[key] = value;
-  }
-  return env;
-}
+// The one env-file parser: project-runner's separate preflight reads the
+// operator's project-exec mode with it too.
+export { parseEnvFile };
 
 function loadEnvFromFile(envFile: string): Record<string, string> {
   if (!fs.existsSync(envFile)) {
@@ -694,6 +679,16 @@ function isSupportedManagedLocalRouterUrl(
 // COCALC_DATA and DATA set (throws if neither is known): what every process
 // of the daemon starts from.  Also used by the persist-records-recover
 // command (028 ALT-D2), which acts for the persist on these paths.
+/** An env file's text: null if it doesn't exist, undefined if it can't be
+ * read. */
+function readEnvFileText(envFile: string): string | null | undefined {
+  try {
+    return fs.readFileSync(envFile, "utf8");
+  } catch (err) {
+    return (err as { code?: string })?.code === "ENOENT" ? null : undefined;
+  }
+}
+
 export function baseDaemonEnv(): Record<string, string> {
   const fileEnv = loadEnvFromFile(daemonEnvFilePath());
   const localFileEnv = loadEnvFromFile(daemonLocalEnvFilePath());
@@ -706,6 +701,15 @@ export function baseDaemonEnv(): Record<string, string> {
       }
     : { ...fileEnv, ...localFileEnv, ...inheritedEnv };
   delete env[RELOAD_ENV_FILES];
+  // The runtime uid mode comes ONLY from the env files (local wins), by the
+  // closed rules the operator's project-exec helper also applies: never from
+  // the inherited environment, which the helper can't see.
+  delete env[RUNTIME_UID_MODE_KEY];
+  const mode = runtimeUidModeFromEnvFiles([
+    readEnvFileText(daemonEnvFilePath()),
+    readEnvFileText(daemonLocalEnvFilePath()),
+  ]);
+  if (mode !== undefined) env[RUNTIME_UID_MODE_KEY] = mode;
   const dataDir = env.COCALC_DATA ?? env.DATA;
   if (!dataDir) {
     throw new Error(

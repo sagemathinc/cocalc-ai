@@ -19,6 +19,7 @@ table both sides are tested against.
 import { constants as fsConstants } from "node:fs";
 import { open } from "node:fs/promises";
 import { dirname } from "node:path";
+import { runtimeUidModeFromEnvFiles } from "./env-file";
 import {
   REAL_RUNTIME_FILE_DEPS,
   type FileIdentity,
@@ -27,13 +28,19 @@ import {
 
 /** sha256 of bootstrap.py's project-exec render (a test keeps them equal). */
 export const PROJECT_EXEC_SHA256 =
-  "59c5b61cfadf609d1eac7a866ee7716caaf39d37352ce27147e57e47513ace03";
+  "bf81253494f1df9195ad1951cb58128bc2204b1ea74ddfd29647a6bb2878367d";
 
 export const PROJECT_EXEC_IDENTITY_PATH = "/etc/cocalc/project-exec-identity";
+// the env files the helper reads its mode from (its own fixed paths)
+export const PROJECT_EXEC_ENV_FILES = [
+  "/etc/cocalc/project-host.env",
+  "/etc/cocalc/project-host.local.env",
+];
 export const PROJECT_EXEC_IDENTITY_MAX_BYTES = 512;
 const HELPER_MAX_BYTES = 64 * 1024;
 
 export type ProjectExecSubReason =
+  | "mode-source"
   | "record-missing"
   | "record-unsafe"
   | "record-malformed"
@@ -99,6 +106,16 @@ export function parseProjectExecIdentity(
   return { name, uid: Number(uid), gid: Number(gid), home, sha256 };
 }
 
+/** The runtime uid mode the helper reads from the env files, by the shared
+ * rules (runtimeUidModeFromEnvFiles): unset or empty is keep-id. */
+export function helperRuntimeUidMode(
+  files: (string | null | undefined)[],
+): "keep-id" | "separate" | "invalid" {
+  const value = runtimeUidModeFromEnvFiles(files);
+  if (value == null || value === "" || value === "keep-id") return "keep-id";
+  return value === "separate" ? "separate" : "invalid";
+}
+
 export interface ProjectExecDeps {
   lstat: RuntimeFileDeps["lstat"];
   hash: RuntimeFileDeps["hash"];
@@ -108,12 +125,23 @@ export interface ProjectExecDeps {
     path: string,
     limit: number,
   ): Promise<{ data: Buffer; identity: FileIdentity }>;
+  /** an env file's text; null if it doesn't exist, undefined if it can't
+   * be read */
+  envFile(path: string): Promise<string | null | undefined>;
 }
 
 // (lazy: oci-runtime imports this module)
 export const REAL_PROJECT_EXEC_DEPS: ProjectExecDeps = {
   lstat: (path) => REAL_RUNTIME_FILE_DEPS.lstat(path),
   hash: (path) => REAL_RUNTIME_FILE_DEPS.hash(path),
+  async envFile(path) {
+    try {
+      const { readFile } = await import("node:fs/promises");
+      return await readFile(path, "utf8");
+    } catch (err) {
+      return (err as { code?: string })?.code === "ENOENT" ? null : undefined;
+    }
+  },
   async read(path, limit) {
     const fh = await open(
       path,
@@ -173,10 +201,14 @@ const NO_GROUP_OTHER_WRITE = 0o022;
 export async function checkProjectExec({
   recordPath = PROJECT_EXEC_IDENTITY_PATH,
   expectedSha256 = PROJECT_EXEC_SHA256,
+  effectiveMode,
   deps = REAL_PROJECT_EXEC_DEPS,
 }: {
   recordPath?: string;
   expectedSha256?: string;
+  // the daemon's own mode (its process env, which may also come from where
+  // the helper can't see): on a separate host the helper must read the same
+  effectiveMode?: "keep-id" | "separate" | "invalid";
   deps?: ProjectExecDeps;
 } = {}): Promise<ProjectExecCheck> {
   const fail = (reason: ProjectExecSubReason): ProjectExecCheck => ({
@@ -187,6 +219,13 @@ export async function checkProjectExec({
   // part being checked
   let stage: "record" | "helper" = "record";
   try {
+    if (effectiveMode === "separate") {
+      const files = await Promise.all(
+        PROJECT_EXEC_ENV_FILES.map((path) => deps.envFile(path)),
+      );
+      if (helperRuntimeUidMode(files) !== "separate")
+        return fail("mode-source");
+    }
     // the record: root's, in root-owned directories, mode 0644
     for (const dir of directories(recordPath)) {
       const facts = await deps.lstat(dir);

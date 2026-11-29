@@ -852,20 +852,24 @@ export interface OciRuntimeReport {
   project_exec?: { status: "ok" } | { status: "stale"; reason: string };
 }
 
-let projectExecChecker: () => Promise<ProjectExecCheck> = () =>
-  checkProjectExec();
+let projectExecChecker: (
+  mode: "keep-id" | "separate" | "invalid",
+) => Promise<ProjectExecCheck> = (mode) =>
+  checkProjectExec({ effectiveMode: mode });
 
 /** Replace the project-exec check (tests). */
 export function setProjectExecChecker(
-  check: () => Promise<ProjectExecCheck>,
+  check: (
+    mode: "keep-id" | "separate" | "invalid",
+  ) => Promise<ProjectExecCheck>,
 ): void {
   projectExecChecker = check;
 }
 
-async function projectExecReport(): Promise<
-  NonNullable<OciRuntimeReport["project_exec"]>
-> {
-  const check = await projectExecChecker().catch(
+async function projectExecReport(
+  mode: "keep-id" | "separate" | "invalid",
+): Promise<NonNullable<OciRuntimeReport["project_exec"]>> {
+  const check = await projectExecChecker(mode).catch(
     (): ProjectExecCheck => ({ ok: false, reason: "record-unsafe" }),
   );
   return check.ok
@@ -1414,7 +1418,7 @@ export async function evaluateOciRuntime({
         ? keepIdObserved(await keepIdArgs())
         : undefined;
     // report only: a keep-id host's project-exec has no pin to carry
-    const project_exec = await projectExecReport();
+    const project_exec = await projectExecReport(mode);
     state = {
       mode,
       expected: null,
@@ -1433,7 +1437,7 @@ export async function evaluateOciRuntime({
   reasons.push(...file.reasons);
   reasons.push(...quarantineReasons());
   reasons.push(...containerReasons());
-  const project_exec = await projectExecReport();
+  const project_exec = await projectExecReport(mode);
   if (project_exec.status !== "ok") reasons.push("project-exec-stale");
   const sorted = [...new Set(reasons)].sort();
   if (sorted.length === 0) verifiedIdentity = file.identity;

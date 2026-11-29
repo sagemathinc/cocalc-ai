@@ -21226,9 +21226,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The mode is read the way project-host reads it (daemon.ts parseEnvFile):
 # project-host.env, then project-host.local.env, which wins; in each, every
 # line trimmed, comments and lines without "=" skipped, the key and the value
-# trimmed, one pair of outer quotes removed, and the last assignment wins. An
-# env file that exists but can't be read refuses, and so does any mode but
-# exactly keep-id or separate (an empty value is keep-id, as for project-host).
+# trimmed, one pair of outer quotes removed, and the last assignment wins. A
+# line that mentions the key must be printable ASCII (tab and CR allowed). An
+# env file that exists but can't be read refuses, so does a line breaking that
+# rule, and so does any mode but exactly keep-id or separate (an empty value
+# is keep-id). project-host takes its mode from these files only, by the same
+# rules (project-runner's runtimeUidModeFromEnvFiles).
 base_env=/etc/cocalc/project-host.env
 local_env=/etc/cocalc/project-host.local.env
 mode=keep-id
@@ -21240,6 +21243,7 @@ for env_file in "$base_env" "$local_env"; do
   fi
   found="$(awk -v q="'" '
     function trim(s) { sub(/^[ \t\r\v\f]+/, "", s); sub(/[ \t\r\v\f]+$/, "", s); return s }
+    index($0, "COCALC_PROJECT_RUNTIME_UID_MODE") > 0 && $0 ~ /[^\t\r -~]/ { bad = 1 }
     {
       line = trim($0)
       if (line == "" || substr(line, 1, 1) == "#") next
@@ -21252,8 +21256,12 @@ for env_file in "$base_env" "$local_env"; do
         v = substr(v, 2, length(v) - 2)
       value = v; set = 1
     }
-    END { if (set) printf "set:%s", value }
+    END { if (bad) printf "bad"; else if (set) printf "set:%s", value }
   ' "$env_file")"
+  if [ "$found" = bad ]; then
+    echo "project-exec: refused: $env_file sets the runtime uid mode on a line that is not printable ASCII" >&2
+    exit 1
+  fi
   if [ -n "$found" ]; then
     mode="${found#set:}"
     [ -n "$mode" ] || mode=keep-id
@@ -21292,6 +21300,7 @@ class ProjectExecInstallError(RuntimeError):
         # every status and log line that shows the error names project-exec
         super().__init__(f"project-exec-install:{reason}: {detail}")
         self.reason = reason
+        self.detail = detail
 
 
 def project_exec_text() -> str:
@@ -21565,7 +21574,7 @@ def install_project_exec(
             create=(os.path.basename(identity_dir),),
         )
     except ProjectExecInstallError as err:
-        raise ProjectExecInstallError("record", str(err)) from err
+        raise ProjectExecInstallError("record", err.detail) from err
     try:
         try:
             write_synced_at(dir_fd, PROJECT_EXEC_IDENTITY_NAME, record, 0o644, (0, 0) if as_root else None)

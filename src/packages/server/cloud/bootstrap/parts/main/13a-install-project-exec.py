@@ -33,6 +33,7 @@ class ProjectExecInstallError(RuntimeError):
         # every status and log line that shows the error names project-exec
         super().__init__(f"project-exec-install:{reason}: {detail}")
         self.reason = reason
+        self.detail = detail
 
 
 def project_exec_text() -> str:
@@ -306,7 +307,7 @@ def install_project_exec(
             create=(os.path.basename(identity_dir),),
         )
     except ProjectExecInstallError as err:
-        raise ProjectExecInstallError("record", str(err)) from err
+        raise ProjectExecInstallError("record", err.detail) from err
     try:
         try:
             write_synced_at(dir_fd, PROJECT_EXEC_IDENTITY_NAME, record, 0o644, (0, 0) if as_root else None)
