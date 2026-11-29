@@ -177,6 +177,27 @@ describe("resolveLocalHarnessCommand", () => {
     expect(command.args).toEqual(["/adapter/dist/index.js"]);
     expect(command.args).not.toContain("--hide-claude-auth");
     expect(command.env.CLAUDE_CODE_EXECUTABLE).toBe("/bin/claude");
+    expect(command.env.CLAUDE_AGENT_ACP_PROTOCOL).toBe("v1");
+  });
+
+  it("pins the adapter to ACP v1 over the user's own environment", async () => {
+    const command = await resolveLocalHarnessCommand(
+      claudeProfile,
+      "project-secret",
+      { ...deps, env: { COCALC_CLAUDE_AGENT_ACP: "/adapter/dist/index.js" } },
+    );
+    // The child's environment, built as the spawn builds it.
+    for (const value of ["auto", "v2", ""]) {
+      const env = localHarnessEnv({
+        base: { PATH: "/usr/bin", CLAUDE_AGENT_ACP_PROTOCOL: value },
+        projectId: PROJECT,
+        accountId: ACCOUNT,
+        path: "a.chat",
+        threadId: "t1",
+        extra: command.env,
+      });
+      expect(env.CLAUDE_AGENT_ACP_PROTOCOL).toBe("v1");
+    }
   });
 
   it("explains how to install Claude Code when it is missing", async () => {

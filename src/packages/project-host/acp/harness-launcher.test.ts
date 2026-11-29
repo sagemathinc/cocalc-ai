@@ -21,7 +21,7 @@ const claude = {
   version: 2 as const,
   kind: "acp" as const,
   id: "claude-code",
-  revision: "0.93.0",
+  revision: "0.113.0",
   cwd: "/home/user",
   credentialMode: "project-managed" as const,
   executionPolicy: "full-access" as const,

@@ -51,9 +51,10 @@ if (native.length) throw Error(`native Claude binaries included: ${native}`);
 NODE
 
 # CoCalc's patches to the pinned adapter (see install-claude-code.sh).
-ACP_AGENT="$DEST/node_modules/@agentclientprotocol/claude-agent-acp/dist/acp-agent.js"
-node "$SOURCE/patch-claude-agent-acp.cjs" "$ACP_AGENT"
-node --check "$ACP_AGENT"
+ACP_DIST="$DEST/node_modules/@agentclientprotocol/claude-agent-acp/dist"
+node "$SOURCE/patch-claude-agent-acp.cjs" "$ACP_DIST" | while IFS= read -r patched; do
+  node --check "$patched"
+done
 rm -f "$DEST/package.json" "$DEST/package-lock.json"
 # Runtime files only: this halves its size (to about 36 MB).
 find "$DEST" -type f \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' \
