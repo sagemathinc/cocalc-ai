@@ -306,7 +306,7 @@ def run_reconcile_environment(cfg: BootstrapConfig) -> int:
         # the env files it loaded on its first pass after starting.
         record_operation_success(cfg, "reconcile")
         report_bootstrap_status(
-            cfg, "done", "Managed project-host environment reconciled"
+            cfg, "done", "Managed project-host environment reconciled (environment only; helpers not reconciled)"
         )
         log_line(cfg, "bootstrap: environment-only reconcile completed successfully")
         return 0
@@ -377,6 +377,10 @@ def main(argv: list[str]) -> int:
                     extract_bundle(cfg, cfg.project_host_bundle)
                     write_wrapper(cfg)
                     write_helpers(cfg)
+                    if PROJECT_EXEC_WARNINGS:
+                        report_bootstrap_status(
+                            cfg, "done", with_project_exec_warnings("Project-host bundle refreshed")
+                        )
                 if (
                     "container_runtime_bundle" in only
                     and cfg.container_runtime_bundle is not None

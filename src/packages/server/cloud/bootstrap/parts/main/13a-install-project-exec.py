@@ -30,7 +30,8 @@ class ProjectExecInstallError(RuntimeError):
     verified; reason is a short token (identity, record, helper)."""
 
     def __init__(self, reason: str, detail: str):
-        super().__init__(f"{reason}: {detail}")
+        # every status and log line that shows the error names project-exec
+        super().__init__(f"project-exec-install:{reason}: {detail}")
         self.reason = reason
 
 
@@ -250,15 +251,24 @@ def write_synced_at(dirfd: int, name: str, data: bytes, mode: int, owner: tuple[
 
 
 def read_back_at(dirfd: int, name: str, limit: int) -> tuple[os.stat_result, bytes]:
+    """The file's fstat and bytes (at most limit + 1, read until EOF: a read
+    may legally return less), opened without following a symlink."""
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY, dir_fd=dirfd)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise OSError(errno.EINVAL, "not a regular file of the expected size")
-        data = os.read(fd, limit + 1)
+        chunks: list[bytes] = []
+        size = 0
+        while size <= limit:
+            chunk = os.read(fd, limit + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
     finally:
         os.close(fd)
-    return info, data
+    return info, b"".join(chunks)
 
 
 def install_project_exec(

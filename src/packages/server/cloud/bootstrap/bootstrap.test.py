@@ -17171,6 +17171,87 @@ class ProjectExecInstallTest(unittest.TestCase):
                         self.assertEqual(len(bootstrap.PROJECT_EXEC_WARNINGS), 1)
         bootstrap.PROJECT_EXEC_WARNINGS.clear()
 
+    def run_scope(self, argv: list[str], mode: str) -> tuple[int, list[tuple[str, str]], list[str]]:
+        """main(argv) with every step stubbed except write_helpers' project-exec
+        step, whose install fails; returns rc, the statuses and the failures."""
+        cfg = replace(self.cfg, project_runtime_uid_mode=mode)
+        statuses: list[tuple[str, str]] = []
+        failures: list[str] = []
+        keep = {
+            "main", "run_reconcile", "run_reconcile_helpers", "run_reconcile_environment", "run_bootstrap",
+            "parse_only", "project_exec_step", "with_project_exec_warnings", "install_project_exec",
+            "write_helpers", "log_line", "report_bootstrap_status", "record_operation_failure",
+        }
+        scope_fns = [bootstrap.main, bootstrap.run_reconcile, bootstrap.run_reconcile_helpers,
+                     bootstrap.run_bootstrap, bootstrap.run_provision]
+        called = set()
+        for fn in scope_fns:
+            called |= set(re.findall(r"\b([a-z_][a-z0-9_]*)\(", inspect.getsource(fn)))
+        stubs = [
+            n for n in sorted(called - keep)
+            if inspect.isfunction(getattr(bootstrap, n, None))
+        ]
+        with ExitStack() as stack:
+            for n in stubs:
+                stack.enter_context(mock.patch.object(bootstrap, n, lambda *a, **k: 0))
+            stack.enter_context(mock.patch.object(bootstrap, "load_config", lambda *_a, **_k: cfg))
+            stack.enter_context(mock.patch.object(bootstrap, "bootstrap_operation_lock", lambda *_a, **_k: contextlib.nullcontext()))
+            stack.enter_context(mock.patch.object(bootstrap, "project_exec_step", REAL_PROJECT_EXEC_STEP))
+            stack.enter_context(mock.patch.object(bootstrap, "write_helpers", lambda c: bootstrap.project_exec_step(c)))
+            stack.enter_context(mock.patch.object(
+                bootstrap, "install_project_exec",
+                side_effect=bootstrap.ProjectExecInstallError("identity", "injected"),
+            ))
+            stack.enter_context(mock.patch.object(bootstrap, "report_bootstrap_status", lambda _c, st, msg: statuses.append((st, msg))))
+            stack.enter_context(mock.patch.object(bootstrap, "record_operation_failure", lambda _c, _op, why: failures.append(why)))
+            rc = bootstrap.main(argv)
+        return rc, statuses, failures
+
+    def test_each_installing_scope_reports_the_outcome_by_mode(self) -> None:
+        d = ["--bootstrap-dir", self.base]
+        scopes = {
+            "full": (["reconcile", *d], "Host software reconciled"),
+            "helpers": (["helpers", *d], "Privileged host helpers reconciled"),
+            "first bootstrap": ([*d], "Finalizing bootstrap"),
+            "project_host_bundle": (["--only", "project_host_bundle", *d], "Project-host bundle refreshed"),
+        }
+        for scope, (argv, message) in scopes.items():
+            for mode in ("keep-id", "separate", "invalid"):
+                with self.subTest(scope=scope, mode=mode):
+                    rc, statuses, failures = self.run_scope(argv, mode)
+                    if mode == "keep-id":
+                        self.assertEqual(rc, 0)
+                        self.assertIn(f"{message} (completed with warning project-exec-install:identity)", [m for _s, m in statuses])
+                        self.assertNotIn("error", [s for s, _m in statuses])
+                    else:
+                        self.assertEqual(rc, 1)
+                        errors = [m for st, m in statuses if st == "error"]
+                        self.assertTrue(errors and errors[-1].startswith("project-exec-install:identity"), statuses)
+                        self.assertNotIn(message, [m for _s, m in statuses])
+                        if scope in ("full", "helpers"):
+                            self.assertTrue(any(f.startswith("project-exec-install:identity") for f in failures), failures)
+        bootstrap.PROJECT_EXEC_WARNINGS.clear()
+
+    def test_the_environment_scope_says_it_did_not_reconcile_the_helpers(self) -> None:
+        source = inspect.getsource(bootstrap.run_reconcile_environment)
+        self.assertIn("(environment only; helpers not reconciled)", source)
+        self.assertNotIn("write_helpers", source)
+
+    def test_a_short_read_back_is_read_to_the_end(self) -> None:
+        self.install()
+        real = os.read
+
+        def short(fd, n):
+            return real(fd, min(n, 7))
+
+        dir_fd = os.open(self.helper().parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with mock.patch.object(bootstrap.os, "read", short):
+                _info, data = bootstrap.read_back_at(dir_fd, "project-exec", len(bootstrap.project_exec_text()))
+        finally:
+            os.close(dir_fd)
+        self.assertEqual(hashlib.sha256(data).hexdigest(), bootstrap.project_exec_sha256())
+
     def test_every_installing_scope_runs_the_step_and_environment_does_not(self) -> None:
         self.assertIn("project_exec_step(cfg)", inspect.getsource(bootstrap.write_helpers))
         for fn in (bootstrap.run_reconcile, bootstrap.run_reconcile_helpers):
