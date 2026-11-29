@@ -64,6 +64,7 @@ import {
   setPodmanQuarantine,
 } from "@cocalc/backend/podman/launch-policy";
 import { pinnedCrunSha256 } from "@cocalc/backend/podman/container-runtime-pins";
+import { checkProjectExec, type ProjectExecCheck } from "./project-exec-gate";
 
 const logger = getLogger("project-runner:oci-runtime");
 
@@ -93,6 +94,7 @@ export type OciRuntimeReason =
   | "unpinned-containers"
   | "unknown-containers"
   | "stale-unknown"
+  | "project-exec-stale"
   | "mode-invalid";
 
 export const OCI_RUNTIME_UNAVAILABLE =
@@ -845,6 +847,30 @@ export interface OciRuntimeReport {
   // containers the startup scan stopped (their podman record is left for
   // the operator's `podman rm`, as after a mismatch)
   unpinned_stopped?: string[];
+  // the operator's project-exec helper (project-exec-gate.ts): refuses on a
+  // separate host when stale, reported only on keep-id
+  project_exec?: { status: "ok" } | { status: "stale"; reason: string };
+}
+
+let projectExecChecker: () => Promise<ProjectExecCheck> = () =>
+  checkProjectExec();
+
+/** Replace the project-exec check (tests). */
+export function setProjectExecChecker(
+  check: () => Promise<ProjectExecCheck>,
+): void {
+  projectExecChecker = check;
+}
+
+async function projectExecReport(): Promise<
+  NonNullable<OciRuntimeReport["project_exec"]>
+> {
+  const check = await projectExecChecker().catch(
+    (): ProjectExecCheck => ({ ok: false, reason: "record-unsafe" }),
+  );
+  return check.ok
+    ? { status: "ok" }
+    : { status: "stale", reason: check.reason };
 }
 
 let state: OciRuntimeReport | null = null;
@@ -1387,12 +1413,15 @@ export async function evaluateOciRuntime({
       mode === "keep-id" && keepIdArgs
         ? keepIdObserved(await keepIdArgs())
         : undefined;
+    // report only: a keep-id host's project-exec has no pin to carry
+    const project_exec = await projectExecReport();
     state = {
       mode,
       expected: null,
       preflight: null,
       last_start: state?.last_start ?? null,
       ...(observed ? { keepid_observed: observed } : {}),
+      project_exec,
     };
     if (observed) logOnce(`oci-runtime: keep-id observed=${observed}`, "info");
     return mode === "invalid" ? ["mode-invalid"] : [];
@@ -1404,6 +1433,8 @@ export async function evaluateOciRuntime({
   reasons.push(...file.reasons);
   reasons.push(...quarantineReasons());
   reasons.push(...containerReasons());
+  const project_exec = await projectExecReport();
+  if (project_exec.status !== "ok") reasons.push("project-exec-stale");
   const sorted = [...new Set(reasons)].sort();
   if (sorted.length === 0) verifiedIdentity = file.identity;
   state = {
@@ -1418,6 +1449,7 @@ export async function evaluateOciRuntime({
     last_start: state?.last_start ?? null,
     ...quarantineReport(),
     ...unpinnedReport(),
+    project_exec,
   };
   logOnce(
     sorted.length === 0

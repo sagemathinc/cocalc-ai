@@ -234,112 +234,26 @@ describe("bootstrap-host shell templates", () => {
     );
     expect(source).toContain(`exec sudo -Hiu "$RUNTIME_USER" bash -lc`);
     expect(source).toContain(`> "$BOOTSTRAP_ROOT/bin/podman"`);
-    expect(source).toContain(`> "$BOOTSTRAP_ROOT/bin/project-exec"`);
+    // project-exec is bootstrap.py's (installed and verified on every run
+    // that writes the helpers), not cloud-init's
+    expect(source).not.toContain(`> "$BOOTSTRAP_ROOT/bin/project-exec"`);
     expect(source).toContain(
       `$HOME/cocalc-host/bin/project-exec <project-id> pwd`,
     );
   });
 
-  it("project-exec passes the pinned runtime on a separate host, and refuses an invalid mode", () => {
-    const source = fs.readFileSync(
-      path.join(__dirname, "bootstrap-host.ts"),
-      "utf8",
-    );
-    const script = source.slice(
-      source.indexOf("cat <<'EOF_COCALC_PROJECT_EXEC'"),
-      source.indexOf(
-        "EOF_COCALC_PROJECT_EXEC\n",
-        source.indexOf("cat <<'EOF_COCALC_PROJECT_EXEC'") + 40,
-      ),
-    );
-    expect(script).toContain(
-      'separate)\n    exec "$SCRIPT_DIR/as-runtime" podman --runtime ${OCI_RUNTIME_PATH_FOR_BOOTSTRAP} exec "$container" "$@" ;;',
-    );
-    expect(script).toContain(
-      'keep-id) exec "$SCRIPT_DIR/as-runtime" podman exec "$container" "$@" ;;',
-    );
-    expect(script).toContain("refused: the runtime uid mode is invalid");
-    // one podman exec per mode, and none outside the case
-    expect(script.match(/podman( --runtime \S+)? exec/g)).toHaveLength(2);
-  });
-
-  it("project-exec runs: keep-id unchanged, separate with --runtime P, an invalid mode refused", () => {
-    const source = fs.readFileSync(
-      path.join(__dirname, "bootstrap-host.ts"),
-      "utf8",
-    );
-    const start = source.indexOf("cat <<'EOF_COCALC_PROJECT_EXEC'");
-    // the heredoc as the template literal renders it
-    const raw = source.slice(
-      source.indexOf("\n", start) + 1,
-      source.indexOf("\nEOF_COCALC_PROJECT_EXEC", start),
-    );
-    const body: string = new Function(
-      "OCI_RUNTIME_PATH_FOR_BOOTSTRAP",
-      "return `" + raw + "`;",
-    )(bootstrapHost.OCI_RUNTIME_PATH_FOR_BOOTSTRAP);
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "project-exec-"));
-    try {
-      const envFile = path.join(dir, "project-host.local.env");
-      fs.writeFileSync(
-        path.join(dir, "project-exec"),
-        body.replace(
-          "local_env=/etc/cocalc/project-host.local.env",
-          `local_env=${envFile}`,
-        ),
-        { mode: 0o755 },
-      );
-      // the fake as-runtime prints what it would run
-      fs.writeFileSync(path.join(dir, "as-runtime"), '#!/bin/sh\necho "$@"\n', {
-        mode: 0o755,
-      });
-      const run = (env: string | null) => {
-        if (env == null) fs.rmSync(envFile, { force: true });
-        else fs.writeFileSync(envFile, env);
-        return spawnSync(
-          "bash",
-          [path.join(dir, "project-exec"), "1111", "ls", "-l"],
-          {
-            encoding: "utf8",
-          },
-        );
-      };
-      const P = bootstrapHost.OCI_RUNTIME_PATH_FOR_BOOTSTRAP;
-      expect(run(null).stdout).toBe("podman exec project-1111 ls -l\n");
-      expect(run("OTHER=1\n").stdout).toBe("podman exec project-1111 ls -l\n");
-      expect(run("COCALC_PROJECT_RUNTIME_UID_MODE=keep-id\n").stdout).toBe(
-        "podman exec project-1111 ls -l\n",
-      );
-      for (const line of [
-        "COCALC_PROJECT_RUNTIME_UID_MODE=separate",
-        'export COCALC_PROJECT_RUNTIME_UID_MODE="separate"',
-        "COCALC_PROJECT_RUNTIME_UID_MODE=keep-id\nCOCALC_PROJECT_RUNTIME_UID_MODE=separate",
-      ])
-        expect(run(`${line}\n`).stdout).toBe(
-          `podman --runtime ${P} exec project-1111 ls -l\n`,
-        );
-      const bad = run("COCALC_PROJECT_RUNTIME_UID_MODE=separte\n");
-      expect(bad.status).toBe(1);
-      expect(bad.stdout).toBe("");
-      expect(bad.stderr).toContain("refused");
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("the bootstrap's pinned runtime path is project-runner's and bootstrap.py's", () => {
+  it("bootstrap.py's pinned runtime path is project-runner's", () => {
     const pr = fs.readFileSync(
       path.join(__dirname, "../../project-runner/run/oci-runtime.ts"),
       "utf8",
     );
-    expect(pr).toContain(
-      `export const OCI_RUNTIME_PATH = "${bootstrapHost.OCI_RUNTIME_PATH_FOR_BOOTSTRAP}";`,
-    );
+    const P = pr.match(/export const OCI_RUNTIME_PATH = "([^"]+)";/)?.[1];
+    expect(P).toBe("/usr/local/libexec/cocalc/crun");
     const py = fs.readFileSync(
       path.join(__dirname, "bootstrap/parts/main/12-point-link-at.py"),
       "utf8",
     );
-    expect(py).toContain(`"${bootstrapHost.OCI_RUNTIME_PATH_FOR_BOOTSTRAP}"`);
+    expect(py).toContain(`OCI_RUNTIME_PATH = Path("${P}")`);
   });
 
   it("supports inlining the rendered bootstrap payload for ssh reconcile", () => {

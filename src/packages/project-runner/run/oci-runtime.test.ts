@@ -47,6 +47,7 @@ import {
   ociRuntimeQuarantineDir,
   fileQuarantineStore,
   setOciRuntimeQuarantineStore,
+  setProjectExecChecker,
   validQuarantineEntry,
   SEPARATE_UID_ROOT_MARKER,
   type QuarantineEntry,
@@ -74,6 +75,10 @@ import {
   type RunningContainer,
   type RuntimeFileDeps,
 } from "./oci-runtime";
+
+// project-exec's gate (project-exec-gate.test.ts) reads the host's /etc: here
+// it is a stub that passes, unless a test sets another
+beforeEach(() => setProjectExecChecker(async () => ({ ok: true })));
 
 const P = OCI_RUNTIME_PATH;
 
@@ -1185,6 +1190,8 @@ describe("the quarantine survives a daemon restart", () => {
     });
     // its running containers judged (none running)
     mods.oci.resetOciRuntimeScan(true);
+    // and its project-exec gate stubbed, as above
+    mods.oci.setProjectExecChecker(async () => ({ ok: true }));
     return mods as {
       oci: typeof import("./oci-runtime");
       gate: typeof import("@cocalc/backend/podman/launch-policy");
@@ -1331,6 +1338,8 @@ describe("the quarantine store is exact, and a failed write holds the host", () 
     });
     // its running containers judged (none running)
     mods.oci.resetOciRuntimeScan(true);
+    // and its project-exec gate stubbed, as above
+    mods.oci.setProjectExecChecker(async () => ({ ok: true }));
     return mods as {
       oci: typeof import("./oci-runtime");
       gate: typeof import("@cocalc/backend/podman/launch-policy");

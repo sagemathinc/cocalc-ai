@@ -1,0 +1,255 @@
+/*
+ *  This file is part of CoCalc: Copyright (c) 2026 Sagemath, Inc.
+ *  License: MS-RSL - see LICENSE.md for details
+ */
+
+/*
+The operator's project-exec helper on a separate host. bootstrap.py renders
+and installs it (in every run that writes the helpers) and records whose it is
+in a root-owned identity record; a host whose installed copy is not the
+current render would run an operator's `podman exec` without the pinned
+runtime. So a separate host refuses project starts until the record and the
+helper both check out ("project-exec-stale"); a keep-id host only reports it.
+
+The record's grammar is closed and shared with bootstrap.py
+(parse_identity_record); fixtures/project-exec-identity-cases.json is the
+table both sides are tested against.
+*/
+
+import { constants as fsConstants } from "node:fs";
+import { open } from "node:fs/promises";
+import { dirname } from "node:path";
+import {
+  REAL_RUNTIME_FILE_DEPS,
+  type FileIdentity,
+  type RuntimeFileDeps,
+} from "./oci-runtime";
+
+/** sha256 of bootstrap.py's project-exec render (a test keeps them equal). */
+export const PROJECT_EXEC_SHA256 =
+  "f779af89a5f90cbf4ebbb879397b5033c4e52f9c27764bef0578d98d5b534ca6";
+
+export const PROJECT_EXEC_IDENTITY_PATH = "/etc/cocalc/project-exec-identity";
+export const PROJECT_EXEC_IDENTITY_MAX_BYTES = 512;
+const HELPER_MAX_BYTES = 64 * 1024;
+
+export type ProjectExecSubReason =
+  | "record-missing"
+  | "record-unsafe"
+  | "record-malformed"
+  | "record-version"
+  | "path-unsafe"
+  | "helper-missing"
+  | "helper-unsafe"
+  | "sha-mismatch";
+
+export type ProjectExecCheck =
+  | { ok: true }
+  | { ok: false; reason: ProjectExecSubReason };
+
+export interface ProjectExecIdentity {
+  name: string;
+  uid: number;
+  gid: number;
+  home: string;
+  sha256: string;
+}
+
+const NAME = /^[a-z_][a-z0-9_-]{0,31}$/;
+const ID = /^(0|[1-9][0-9]{0,9})$/;
+const ID_MAX = 4294967294;
+const HOME = /^\/[A-Za-z0-9._/-]{1,255}$/;
+const SHA = /^[0-9a-f]{64}$/;
+
+function homeOk(home: string): boolean {
+  if (!HOME.test(home) || home === "/" || home.endsWith("/")) return false;
+  return home
+    .split("/")
+    .slice(1)
+    .every((part) => part !== "" && part !== "." && part !== "..");
+}
+
+function idOk(value: string): boolean {
+  return ID.test(value) && Number(value) <= ID_MAX;
+}
+
+/** The record's fields, or undefined if data is not exactly one line in the
+ * closed grammar (bootstrap.py's parse_identity_record does the same). */
+export function parseProjectExecIdentity(
+  data: Buffer,
+): ProjectExecIdentity | undefined {
+  if (data.length > PROJECT_EXEC_IDENTITY_MAX_BYTES) return undefined;
+  if (data.length === 0 || data[data.length - 1] !== 0x0a) return undefined;
+  const line = data.subarray(0, data.length - 1);
+  for (const byte of line) {
+    // ASCII only; the grammar below excludes control bytes and "\n"
+    if (byte > 0x7f) return undefined;
+  }
+  const fields = line.toString("ascii").split(" ");
+  if (fields.length !== 6 || fields[0] !== "v1") return undefined;
+  const [, name, uid, gid, home, sha256] = fields;
+  if (
+    !NAME.test(name) ||
+    !idOk(uid) ||
+    !idOk(gid) ||
+    !homeOk(home) ||
+    !SHA.test(sha256)
+  )
+    return undefined;
+  return { name, uid: Number(uid), gid: Number(gid), home, sha256 };
+}
+
+export interface ProjectExecDeps {
+  lstat: RuntimeFileDeps["lstat"];
+  hash: RuntimeFileDeps["hash"];
+  /** the bytes of a regular file read through an O_RDONLY|O_NOFOLLOW fd
+   * (at most limit + 1), with the identity from fstat on that fd */
+  read(
+    path: string,
+    limit: number,
+  ): Promise<{ data: Buffer; identity: FileIdentity }>;
+}
+
+// (lazy: oci-runtime imports this module)
+export const REAL_PROJECT_EXEC_DEPS: ProjectExecDeps = {
+  lstat: (path) => REAL_RUNTIME_FILE_DEPS.lstat(path),
+  hash: (path) => REAL_RUNTIME_FILE_DEPS.hash(path),
+  async read(path, limit) {
+    const fh = await open(
+      path,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NOCTTY,
+    );
+    try {
+      const st = await fh.stat({ bigint: true });
+      if (!st.isFile()) throw new Error("not a regular file");
+      const buffer = Buffer.alloc(limit + 1);
+      let length = 0;
+      while (length < buffer.length) {
+        const { bytesRead } = await fh.read(
+          buffer,
+          length,
+          buffer.length - length,
+          null,
+        );
+        if (bytesRead === 0) break;
+        length += bytesRead;
+      }
+      return {
+        data: buffer.subarray(0, length),
+        identity: {
+          dev: `${st.dev}`,
+          ino: `${st.ino}`,
+          size: `${st.size}`,
+          mtime: `${st.mtimeNs}`,
+          ctime: `${st.ctimeNs}`,
+        },
+      };
+    } finally {
+      await fh.close();
+    }
+  },
+};
+
+function sameFile(a: FileIdentity, b: FileIdentity): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+/** Every directory from "/" down to path's parent. */
+function directories(path: string): string[] {
+  const out: string[] = [];
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    out.unshift(dir);
+    if (dir === "/") break;
+  }
+  return out;
+}
+
+const NO_GROUP_OTHER_WRITE = 0o022;
+
+/**
+ * Check the identity record, then the helper it names, as the daemon's uid,
+ * never following a symlink: the first failure found is the sub-reason.
+ */
+export async function checkProjectExec({
+  recordPath = PROJECT_EXEC_IDENTITY_PATH,
+  expectedSha256 = PROJECT_EXEC_SHA256,
+  deps = REAL_PROJECT_EXEC_DEPS,
+}: {
+  recordPath?: string;
+  expectedSha256?: string;
+  deps?: ProjectExecDeps;
+} = {}): Promise<ProjectExecCheck> {
+  const fail = (reason: ProjectExecSubReason): ProjectExecCheck => ({
+    ok: false,
+    reason,
+  });
+  // an unexpected error (EACCES on a component, ...) is unsafe, for the
+  // part being checked
+  let stage: "record" | "helper" = "record";
+  try {
+    // the record: root's, in root-owned directories, mode 0644
+    for (const dir of directories(recordPath)) {
+      const facts = await deps.lstat(dir);
+      if (facts == null) return fail("record-missing");
+      if (
+        facts.type !== "dir" ||
+        facts.uid !== 0 ||
+        facts.mode & NO_GROUP_OTHER_WRITE
+      )
+        return fail("record-unsafe");
+    }
+    const recordFacts = await deps.lstat(recordPath);
+    if (recordFacts == null) return fail("record-missing");
+    if (
+      recordFacts.type !== "file" ||
+      recordFacts.uid !== 0 ||
+      (recordFacts.mode & 0o7777) !== 0o644
+    )
+      return fail("record-unsafe");
+    const read = await deps
+      .read(recordPath, PROJECT_EXEC_IDENTITY_MAX_BYTES)
+      .catch(() => undefined);
+    if (read == null || !sameFile(read.identity, recordFacts.identity))
+      return fail("record-unsafe");
+    const identity = parseProjectExecIdentity(read.data);
+    if (identity == null) return fail("record-malformed");
+    if (identity.sha256 !== expectedSha256) return fail("record-version");
+
+    // the helper: home/cocalc-host/bin/project-exec, every directory
+    // root's (or, from home down, the record's user's), none writable by
+    // group or other, and the file the record's user's
+    stage = "helper";
+    const helper = `${identity.home}/cocalc-host/bin/project-exec`;
+    for (const dir of directories(helper)) {
+      const facts = await deps.lstat(dir);
+      if (facts == null) return fail("helper-missing");
+      const owners =
+        dir === identity.home || dir.startsWith(`${identity.home}/`)
+          ? [0, identity.uid]
+          : [0];
+      if (
+        facts.type !== "dir" ||
+        !owners.includes(facts.uid) ||
+        facts.mode & NO_GROUP_OTHER_WRITE
+      )
+        return fail("path-unsafe");
+    }
+    const helperFacts = await deps.lstat(helper);
+    if (helperFacts == null) return fail("helper-missing");
+    if (
+      helperFacts.type !== "file" ||
+      helperFacts.uid !== identity.uid ||
+      helperFacts.mode & NO_GROUP_OTHER_WRITE
+    )
+      return fail("helper-unsafe");
+    if (Number(helperFacts.identity.size) > HELPER_MAX_BYTES)
+      return fail("sha-mismatch");
+    const hashed = await deps.hash(helper).catch(() => undefined);
+    if (hashed == null || !sameFile(hashed.identity, helperFacts.identity))
+      return fail("helper-unsafe");
+    if (hashed.sha256 !== expectedSha256) return fail("sha-mismatch");
+    return { ok: true };
+  } catch {
+    return fail(stage === "record" ? "record-unsafe" : "path-unsafe");
+  }
+}

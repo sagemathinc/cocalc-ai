@@ -391,6 +391,8 @@ exec python3 -I "{bootstrap_py}" --bootstrap-dir "{bootstrap_dir}" --only {only}
                 [admin_bin, *admin_paths],
                 "chown admin helper scripts",
             )
+    # project-exec (and the record the daemon checks it against)
+    project_exec_step(cfg)
 
 
 PERSIST_TMPFILES_CONF = "/etc/tmpfiles.d/cocalc-persist.conf"

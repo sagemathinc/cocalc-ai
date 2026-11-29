@@ -243,7 +243,7 @@ def run_reconcile(cfg: BootstrapConfig, restart_if_changed: bool = False) -> int
         # covers both files), so rebuild the rules for the env it now runs with.
         reconcile_project_network_limits(cfg)
         record_operation_success(cfg, "reconcile")
-        report_bootstrap_status(cfg, "done", "Host software reconciled")
+        report_bootstrap_status(cfg, "done", with_project_exec_warnings("Host software reconciled"))
         log_line(cfg, "bootstrap: reconcile completed successfully")
         return 0
     except Exception as exc:
@@ -279,7 +279,7 @@ def run_reconcile_helpers(cfg: BootstrapConfig) -> int:
         reconcile_host_service_cgroup(cfg)
         configure_cloudflared_with_options(cfg, install_package=False)
         record_operation_success(cfg, "reconcile")
-        report_bootstrap_status(cfg, "done", "Privileged host helpers reconciled")
+        report_bootstrap_status(cfg, "done", with_project_exec_warnings("Privileged host helpers reconciled"))
         log_line(cfg, "bootstrap: helper-only reconcile completed successfully")
         return 0
     except Exception as exc:
@@ -320,7 +320,7 @@ def run_bootstrap(cfg: BootstrapConfig) -> int:
     run_reconcile(cfg)
     report_bootstrap_status(cfg, "running", "Starting project-host services")
     start_project_host(cfg)
-    report_bootstrap_status(cfg, "running", "Finalizing bootstrap")
+    report_bootstrap_status(cfg, "running", with_project_exec_warnings("Finalizing bootstrap"))
     mark_bootstrap_done(cfg)
     write_bootstrap_state_files(cfg)
     log_line(cfg, "bootstrap: completed successfully")
