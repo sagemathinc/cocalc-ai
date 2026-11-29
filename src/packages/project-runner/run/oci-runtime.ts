@@ -60,6 +60,7 @@ import { basename, dirname, join } from "node:path";
 import getLogger from "@cocalc/backend/logger";
 import {
   PodmanLaunchRefused,
+  setPodmanPinnedRuntime,
   setPodmanQuarantine,
 } from "@cocalc/backend/podman/launch-policy";
 import { pinnedCrunSha256 } from "@cocalc/backend/podman/container-runtime-pins";
@@ -1286,6 +1287,13 @@ export function retryOciRuntimeQuarantineNow(): void {
 
 // before anything in this daemon can run podman on a project container
 loadOciRuntimeQuarantine();
+// A start or exec on a separate host runs with P too, so the cleanup command
+// Podman hands conmon names P (the post-start check requires it).
+setPodmanPinnedRuntime(
+  process.env.COCALC_PROJECT_RUNTIME_UID_MODE === "separate"
+    ? OCI_RUNTIME_PATH
+    : undefined,
+);
 
 /** keep-id: record what podmanRuntimeArgs() picked for a start. */
 export function noteKeepIdRuntime(args: readonly string[]): void {

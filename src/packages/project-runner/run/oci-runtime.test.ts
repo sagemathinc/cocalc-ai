@@ -395,6 +395,30 @@ describe("conmon's argv", () => {
     );
   });
 
+  // A live capture on a separate host (sep-uid-1, podman 5.8.6) of a project
+  // created with "--runtime P" and then started by a bare "podman start": -r is
+  // P, but the cleanup command carries the bundle's crun, from the start's own
+  // configuration. The negative control for passing P on the start too.
+  it("a live bare start: -r is P, the cleanup is the bundle's crun, a mismatch", () => {
+    const file = join(
+      __dirname,
+      "fixtures",
+      "conmon-argv-sepuid1-bare-start-podman586-scrubbed.txt",
+    );
+    const bytes = readFileSync(file);
+    expect(
+      require("node:crypto").createHash("sha256").update(bytes).digest("hex"),
+    ).toBe("091e2f282c4cb2b377157d00b31e3a1afec0a18d29b029729393e83a8ad4799b");
+    const tokens = `${bytes}`.slice(0, -1).split("\n");
+    expect(tokens[8]).toBe(P);
+    expect(tokens[83]).toBe("/opt/cocalc/container-runtime/current/bin/crun");
+    expect(judge(tokens.slice(1))).toEqual({
+      matched: false,
+      reason: "cleanup-runtime",
+      runtime: P,
+    });
+  });
+
   it("matches the real argv (podman 5.8.6, conmon 2.2.1) with P", () => {
     expect(judge(argv)).toEqual({ matched: true, runtime: P });
     // conmon's own --runtime-arg and the cleanup's --runtime are not counted

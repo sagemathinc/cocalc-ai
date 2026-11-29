@@ -11,6 +11,7 @@ import getLogger from "@cocalc/backend/logger";
 import { podmanEnv } from "./env";
 import {
   checkPodmanLaunch,
+  withPinnedRuntime,
   checkPodmanLauncher,
   PODMAN_ENV_OVERRIDES_REFUSED,
   PodmanLaunchRefused,
@@ -78,6 +79,7 @@ export default async function podman(args: string[], opts: PodmanOpts = {}) {
     : opts;
   // Every podman invocation goes through here or spawnPodman: the place that
   // refuses a launch without the gate's decision.
+  args = withPinnedRuntime(args);
   checkPodmanLaunch(args, policy);
   checkPodmanLauncher(launcher);
   const timeout = normalizeTimeoutSeconds(rawTimeout);
@@ -137,6 +139,7 @@ export function spawnPodman(
   } = {},
 ): ChildProcess {
   const { launcher, policy, env, ...spawnOptions } = opts;
+  args = withPinnedRuntime(args);
   checkPodmanLaunch(args, policy);
   checkPodmanLauncher(launcher);
   refuseEnvOverrides(env);
@@ -166,6 +169,7 @@ export async function executePodman(
   } = {},
 ) {
   const { sudo, launcher, policy, env, verbose = false, ...rest } = opts;
+  args = withPinnedRuntime(args);
   checkPodmanLaunch(args, policy);
   checkPodmanLauncher(launcher);
   refuseEnvOverrides(env);
@@ -229,6 +233,7 @@ export function execFilePodman(
   ) => void,
 ): ChildProcess {
   const { launcher, policy, env, ...execOptions } = opts;
+  args = withPinnedRuntime(args);
   checkPodmanLaunch(args, policy);
   checkPodmanLauncher(launcher);
   refuseEnvOverrides(env);

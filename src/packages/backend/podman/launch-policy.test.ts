@@ -3,7 +3,9 @@ import {
   PodmanLaunchRefused,
   podmanExecTarget,
   podmanLaunchVerb,
+  setPodmanPinnedRuntime,
   setPodmanQuarantine,
+  withPinnedRuntime,
 } from "./launch-policy";
 import { mintPodmanLaunchPolicy } from "./launch-policy-mint";
 import { PodmanLaunchPolicy } from "./launch-policy";
@@ -507,5 +509,94 @@ describe("the OCI runtime quarantine", () => {
       ["stop", "--all"],
     ])
       expect(() => checkPodmanLaunch(args, undefined)).not.toThrow();
+  });
+});
+
+describe("the pinned runtime on start and exec (separate hosts)", () => {
+  const P = "/usr/local/libexec/cocalc/crun";
+  const c = "project-11111111-2222-4333-8444-555555555555";
+  const execPolicy = () => policy("exec", ["-u", "2001"], c);
+  afterEach(() => setPodmanPinnedRuntime(undefined));
+
+  it("unpinned (keep-id), every argv is unchanged and a global --runtime is refused", () => {
+    for (const args of [
+      ["start", c],
+      ["exec", "-u", "2001", c, "ls"],
+      ["create", ...KEEP_ID, "img"],
+      ["rm", "-f", c],
+    ])
+      expect(withPinnedRuntime(args)).toEqual(args);
+    expect(() =>
+      checkPodmanLaunch(["--runtime", P, "start", c], undefined),
+    ).toThrow(/global option --runtime/);
+  });
+
+  it("pinned, start and exec get --runtime P in front; nothing else changes", () => {
+    setPodmanPinnedRuntime(P);
+    expect(withPinnedRuntime(["start", c])).toEqual([
+      "--runtime",
+      P,
+      "start",
+      c,
+    ]);
+    expect(withPinnedRuntime(["container", "start", c])).toEqual([
+      "--runtime",
+      P,
+      "container",
+      "start",
+      c,
+    ]);
+    expect(withPinnedRuntime(["exec", "-u", "2001", c, "ls"])).toEqual([
+      "--runtime",
+      P,
+      "exec",
+      "-u",
+      "2001",
+      c,
+      "ls",
+    ]);
+    for (const args of [
+      ["create", ...KEEP_ID, "img"],
+      ["run", ...KEEP_ID, "img"],
+      ["rm", "-f", c],
+      ["stop", c],
+      ["ps", "-a"],
+    ])
+      expect(withPinnedRuntime(args)).toEqual(args);
+    // one already there is not added twice
+    expect(withPinnedRuntime(["--runtime", P, "start", c])).toEqual([
+      "--runtime",
+      P,
+      "start",
+      c,
+    ]);
+    expect(() =>
+      checkPodmanLaunch(withPinnedRuntime(["start", c]), undefined),
+    ).not.toThrow();
+    expect(() =>
+      checkPodmanLaunch(
+        withPinnedRuntime(["exec", "-u", "2001", c, "ls"]),
+        execPolicy(),
+      ),
+    ).not.toThrow();
+  });
+
+  it("pinned, any other global --runtime is refused", () => {
+    setPodmanPinnedRuntime(P);
+    for (const args of [
+      ["--runtime", "/usr/bin/runc", "start", c],
+      ["--runtime", P, "--runtime", P, "start", c],
+      [`--runtime=${P}`, "start", c],
+      ["--runtime", P, "rm", "-f", c],
+      ["--runtime", P, "stop", c],
+    ])
+      expect(() => checkPodmanLaunch(args, undefined)).toThrow(/global option/);
+    // create and run take the runtime from their policy, never globally
+    expect(() =>
+      checkPodmanLaunch(
+        ["--runtime", P, "create", ...KEEP_ID, "img"],
+        policy("create"),
+      ),
+    ).toThrow(/global option --runtime/);
   });
 });

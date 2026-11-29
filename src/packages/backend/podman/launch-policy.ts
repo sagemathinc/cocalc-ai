@@ -136,6 +136,33 @@ export class PodmanLaunchRefused extends Error {
 // --connection, --url, ...). Each takes a value, attached or as the next word.
 const GLOBAL_OPTIONS_ALLOWED = new Set(["--log-level"]);
 
+// A separate host's pinned OCI runtime (project-runner's oci-runtime.ts).
+// Podman puts the runtime of the invocation that STARTS a container, or runs
+// an exec in one, into that process's cleanup command, not the runtime the
+// container was created with. So those verbs carry "--runtime P" as a global
+// option too: added by the wrappers, and the only global --runtime allowed.
+let pinnedRuntime: string | undefined;
+const PINNED_RUNTIME_VERBS = new Set([
+  "start",
+  "container start",
+  "exec",
+  "container exec",
+]);
+
+/** Set (separate hosts) or clear the pinned runtime. */
+export function setPodmanPinnedRuntime(path: string | undefined): void {
+  pinnedRuntime = path;
+}
+
+/** args with "--runtime P" in front when the pin applies to their verb. */
+export function withPinnedRuntime(args: readonly string[]): string[] {
+  if (pinnedRuntime == null) return [...args];
+  const { key, badOption, runtimes } = parsePodmanVerb(args);
+  if (badOption != null || runtimes.length > 0) return [...args];
+  if (key == null || !PINNED_RUNTIME_VERBS.has(key)) return [...args];
+  return ["--runtime", pinnedRuntime, ...args];
+}
+
 // Verbs grouped under a first word ("container run", "image build", ...).
 const VERB_GROUPS = new Set([
   "container",
@@ -223,28 +250,38 @@ interface ParsedVerb {
   index: number;
   // a leading option that isn't allowed
   badOption?: string;
+  // the values of global --runtime options (see withPinnedRuntime)
+  runtimes: string[];
 }
 
 /** The verb of a podman argv, after the allowed global options. */
 export function parsePodmanVerb(args: readonly string[]): ParsedVerb {
+  const runtimes: string[] = [];
   let i = 0;
   while (i < args.length && args[i].startsWith("-")) {
     const arg = args[i];
     const name = arg.split("=")[0];
     if (args.length === 1 && arg === "--version")
-      return { key: "version", index: 0 };
-    if (!GLOBAL_OPTIONS_ALLOWED.has(name)) return { index: i, badOption: name };
+      return { key: "version", index: 0, runtimes };
+    // only "--runtime P" as two words: checked against the pin by the gate
+    if (arg === "--runtime" && i + 1 < args.length) {
+      runtimes.push(args[i + 1]);
+      i += 2;
+      continue;
+    }
+    if (!GLOBAL_OPTIONS_ALLOWED.has(name))
+      return { index: i, badOption: name, runtimes };
     i += arg.includes("=") ? 1 : 2;
   }
   const first = args[i];
-  if (first == null) return { index: i };
+  if (first == null) return { index: i, runtimes };
   if (VERB_GROUPS.has(first)) {
     const sub = args[i + 1];
     return sub == null || sub.startsWith("-")
-      ? { key: first, index: i }
-      : { key: `${first} ${sub}`, index: i + 1 };
+      ? { key: first, index: i, runtimes }
+      : { key: `${first} ${sub}`, index: i + 1, runtimes };
   }
-  return { key: first, index: i };
+  return { key: first, index: i, runtimes };
 }
 
 /** The verb of a podman argv ("container run" counts as "run"), if gated. */
@@ -444,6 +481,19 @@ export function checkPodmanLaunch(
     throw new PodmanLaunchRefused(
       "global-option",
       `podman: the global option ${parsed.badOption} is not allowed`,
+    );
+  }
+  if (
+    parsed.runtimes.length > 0 &&
+    (pinnedRuntime == null ||
+      parsed.runtimes.length !== 1 ||
+      parsed.runtimes[0] !== pinnedRuntime ||
+      parsed.key == null ||
+      !PINNED_RUNTIME_VERBS.has(parsed.key))
+  ) {
+    throw new PodmanLaunchRefused(
+      "global-option",
+      "podman: the global option --runtime is not allowed",
     );
   }
   checkQuarantine(parsed.key);
