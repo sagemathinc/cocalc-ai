@@ -1614,7 +1614,29 @@ export async function scanRunningContainers({
       container_name: c.name,
       deps,
     });
-  let containers = await list();
+  // A container whose init and conmon are both gone runs nothing: after a
+  // stop here (or after a mismatch's), podman's record still says running
+  // until the operator's `podman rm`, so it is listed apart, not judged.
+  const live = async (all: RunningContainer[]) => {
+    const out: RunningContainer[] = [];
+    for (const c of all) {
+      const init = c.init_pid > 1 ? await deps.readProc(c.init_pid) : undefined;
+      const conmon =
+        c.conmon_pid > 1 ? await deps.readProc(c.conmon_pid) : undefined;
+      if (
+        init == null &&
+        conmon == null &&
+        c.init_pid > 1 &&
+        c.conmon_pid > 1
+      ) {
+        unpinnedStopped = [...new Set([...unpinnedStopped, c.name])];
+        continue;
+      }
+      out.push(c);
+    }
+    return out;
+  };
+  let containers = await live(await list());
   const next = new Map<string, LastStart>();
   if (phase === "startup") {
     for (const c of containers) {
@@ -1626,7 +1648,7 @@ export async function scanRunningContainers({
         `oci-runtime: stopped a container not shown to run P matched=${result.matched} reason=${result.reason ?? "unknown"} container_stopped=${stopped} container=${c.name}`,
       );
     }
-    containers = await list();
+    containers = await live(await list());
     for (const c of containers) {
       const result = await judge(c);
       if (result.matched !== true) next.set(c.name, result);

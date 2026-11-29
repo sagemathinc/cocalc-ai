@@ -1809,6 +1809,48 @@ describe("the running containers of a separate host", () => {
     expect(ociRuntimeHeld()).toBe(false);
   });
 
+  it("a container whose processes are both gone (podman's record not yet removed) is not counted", async () => {
+    const stop = jest.fn(async () => "yes" as const);
+    const gone: PostStartDeps = {
+      ...depsWith(bare),
+      readProc: async () => undefined,
+    };
+    for (const phase of ["startup", "periodic"] as const) {
+      expect(
+        await scanRunningContainers({
+          phase,
+          list: async () => running,
+          deps: gone,
+          stop,
+        }),
+      ).toBe(0);
+    }
+    expect(stop).not.toHaveBeenCalled();
+    expect(await separate()).not.toContain("unpinned-containers");
+    expect(ociRuntimeReport()?.unpinned_stopped).toEqual([name]);
+  });
+
+  it("startup: a stopped container whose podman record remains is not counted again", async () => {
+    // the stop kills both processes; podman still lists the container
+    let killed = false;
+    const d = depsWith(bare);
+    const deps: PostStartDeps = {
+      ...d,
+      readProc: async (pid) => (killed ? undefined : await d.readProc(pid)),
+    };
+    const n = await scanRunningContainers({
+      phase: "startup",
+      list: async () => running,
+      deps,
+      stop: async () => {
+        killed = true;
+        return "yes";
+      },
+    });
+    expect(n).toBe(0);
+    expect(await separate()).not.toContain("unpinned-containers");
+  });
+
   it("startup: one that can't be stopped keeps the host refusing", async () => {
     const n = await scanRunningContainers({
       phase: "startup",
