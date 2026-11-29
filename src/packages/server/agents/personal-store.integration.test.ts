@@ -292,6 +292,52 @@ describeDb("account-home Agent Networks", () => {
     });
   });
 
+  test("the member limit is the caller's, with no fixed ceiling of 64", async () => {
+    const endpoints = Array.from({ length: 66 }, () => ({
+      project_id: project,
+      agent_id: randomUUID(),
+    }));
+    for (const [i, endpoint] of endpoints.entries())
+      await store.name(account, { endpoint, name: `member-${i}` });
+    const members = endpoints
+      .slice(0, 65)
+      .map((endpoint) => ({ kind: "registered" as const, endpoint }));
+
+    await expect(
+      store.createNetwork(
+        account,
+        { request_id: randomUUID(), title: "Too many", members },
+        64,
+      ),
+    ).rejects.toThrow("agent_network_member_limit_reached:64");
+
+    const network = await store.createNetwork(
+      account,
+      { request_id: randomUUID(), title: "Large", members },
+      66,
+    );
+    expect(network.members).toHaveLength(65);
+
+    const add = (memberLimit: number) =>
+      store.updateNetwork(
+        account,
+        {
+          request_id: randomUUID(),
+          agent_network_id: network.agent_network_id,
+          action: "add-member",
+          member: { kind: "registered", endpoint: endpoints[65] },
+        },
+        memberLimit,
+      );
+    await expect(add(65)).rejects.toThrow(
+      "agent_network_member_limit_reached:65",
+    );
+    const full = await add(66);
+    expect(full.members.filter(({ removed_at }) => !removed_at)).toHaveLength(
+      66,
+    );
+  });
+
   test("a network can be created empty, populated, and emptied again", async () => {
     const network = await store.createNetwork(
       account,
