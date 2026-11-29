@@ -174,6 +174,7 @@ import getPort from "@cocalc/backend/get-port";
 import { mountArg } from "@cocalc/backend/podman";
 import { mount as mountRootFs } from "./rootfs";
 import { projectViewPath, runtimeUidModeReport } from "./runtime-host";
+import { PROJECT_SECCOMP_HOST_ROOT } from "./project-seccomp";
 import {
   mkdir,
   mkdtemp,
@@ -2444,8 +2445,34 @@ describe("item 4: the project start at the executor boundary", () => {
     return { stdout: "", stderr: "", exit_code: 0 };
   };
 
+  // The fixture's host: Podman's default runtime for the create, and a
+  // project bundle at bundle/index.js. (The runner's own host differs: CI
+  // has /usr/bin/crun and no /opt/cocalc/project-bundles.)
+  let bundlesRoot = "";
+  const savedEnv = {
+    COCALC_PODMAN_RUNTIME: process.env.COCALC_PODMAN_RUNTIME,
+    COCALC_PROJECT_BUNDLES: process.env.COCALC_PROJECT_BUNDLES,
+  };
+  beforeAll(async () => {
+    bundlesRoot = await mkdtemp("/tmp/cocalc-executor-bundles-");
+    await mkdir(join(bundlesRoot, "current", "bundle"), { recursive: true });
+    await writeFile(join(bundlesRoot, "current", "bundle", "index.js"), "");
+  });
+  afterAll(async () => {
+    await rm(bundlesRoot, { recursive: true, force: true });
+  });
+  // the seccomp profile's host path is under the runner's tmpdir()
+  const hostIndependent = (calls: any[]) =>
+    JSON.parse(
+      JSON.stringify(calls)
+        .split(PROJECT_SECCOMP_HOST_ROOT)
+        .join("/tmp/cocalc-project-seccomp"),
+    );
+
   beforeEach(() => {
     jest.clearAllMocks();
+    process.env.COCALC_PODMAN_RUNTIME = "default";
+    process.env.COCALC_PROJECT_BUNDLES = bundlesRoot;
     mockUnmountAll.mockResolvedValue(undefined);
     mockFileServerClient.mockReturnValue({
       beginRestoreStaging: jest.fn(async () => null),
@@ -2474,6 +2501,10 @@ describe("item 4: the project start at the executor boundary", () => {
     processKillSpy = jest.spyOn(process, "kill").mockImplementation(() => true);
   });
   afterEach(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v == null) delete process.env[k];
+      else process.env[k] = v;
+    }
     processKillSpy.mockRestore();
     gate.setPodmanPinnedRuntime(undefined);
     mockPodman.mockReset();
@@ -2488,7 +2519,7 @@ describe("item 4: the project start at the executor boundary", () => {
       localPath: async () => ({ home }),
       config: { image: "docker.io/library/ubuntu:latest" },
     });
-    const calls = executorCalls();
+    const calls = hostIndependent(executorCalls());
     const fixture = join(
       __dirname,
       "fixtures",
