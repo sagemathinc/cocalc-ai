@@ -91,6 +91,8 @@ export type OciRuntimeReason =
   | "runtime-quarantine-unreadable"
   | "hold-not-persisted"
   | "unpinned-containers"
+  | "unknown-containers"
+  | "stale-unknown"
   | "mode-invalid";
 
 export const OCI_RUNTIME_UNAVAILABLE =
@@ -540,6 +542,21 @@ export function parseProcStat(
   return { state: fields[0], starttime: fields[19] };
 }
 
+/** True only when /proc has no entry for the pid (ENOENT); any other error,
+ * or an entry, is false: not evidence that the process is gone. */
+export async function procAbsent(
+  pid: number,
+  procRoot = "/proc",
+): Promise<boolean> {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    await lstat(`${procRoot}/${pid}`);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+  }
+}
+
 export async function readProcSnapshot(
   pid: number,
   procRoot = "/proc",
@@ -590,6 +607,9 @@ export interface LastStart {
 
 export interface PostStartDeps {
   readProc(pid: number): Promise<ProcSnapshot | undefined>;
+  // true only on positive evidence that the pid has no process (ENOENT);
+  // false when it exists or can't be told
+  procAbsent?(pid: number): Promise<boolean>;
   runtimeFile(): Promise<RuntimeFileCheck>;
   sleep(ms: number): Promise<void>;
   runtimeUid: number;
@@ -816,9 +836,12 @@ export interface OciRuntimeReport {
   quarantined?: string[];
   // holds whose sentinel couldn't be written yet (the host is refused)
   hold_not_persisted?: string[];
-  // running project containers not (yet) shown to run P: the host is not
-  // separate while any remain, or before the startup scan has run
+  // running project containers shown not to run P, that could not be judged
+  // (also before a scan has completed), and unknown for many evaluations in a
+  // row: the host is not separate while any is reported
   unpinned_containers?: number;
+  unknown_containers?: number;
+  stale_unknown_containers?: number;
   // containers the startup scan stopped (their podman record is left for
   // the operator's `podman rm`, as after a mismatch)
   unpinned_stopped?: string[];
@@ -1380,7 +1403,7 @@ export async function evaluateOciRuntime({
   const file = await checkRuntimeFile({ lastVerified: verifiedIdentity, deps });
   reasons.push(...file.reasons);
   reasons.push(...quarantineReasons());
-  if (!runningScanned || unpinned.size > 0) reasons.push("unpinned-containers");
+  reasons.push(...containerReasons());
   const sorted = [...new Set(reasons)].sort();
   if (sorted.length === 0) verifiedIdentity = file.identity;
   state = {
@@ -1542,6 +1565,7 @@ function publishLastStart(last: LastStart, refused: boolean): void {
 
 export const REAL_POST_START_DEPS = (): PostStartDeps => ({
   readProc: (pid) => readProcSnapshot(pid),
+  procAbsent: (pid) => procAbsent(pid),
   runtimeFile: () => checkRuntimeFile({ lastVerified: verifiedIdentity }),
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   runtimeUid: process.getuid?.() ?? -1,
@@ -1557,31 +1581,79 @@ export interface RunningContainer {
   conmon_pid: number;
 }
 
-// Until the startup scan has run, a separate host can't know that every
-// running container runs P, so it refuses starts ("unpinned-containers").
+// After this many consecutive evaluations with the same container still
+// unknown, the host reports it as stale (still not stopped).
+export const STALE_UNKNOWN_EVALUATIONS = 10;
+
+// Until a scan has completed, a separate host can't know that every running
+// container runs P, so it refuses starts ("unknown-containers").
 let runningScanned = false;
-// running containers not shown to run P, by name
+// running containers shown NOT to run P (and not stopped), by name
 let unpinned = new Map<string, LastStart>();
+// running containers that could not be judged, by name, with how many
+// consecutive evaluations they have been unknown
+let unknownContainers = new Map<string, { last: LastStart; streak: number }>();
 let unpinnedStopped: string[] = [];
+
+export interface OciRuntimeContainerState {
+  // false before a scan has completed (or after one failed)
+  scanned: boolean;
+  unpinned: number;
+  unknown: number;
+  // unknown for STALE_UNKNOWN_EVALUATIONS or more evaluations in a row
+  stale: number;
+}
+
+/** The running containers' state, as the last scan left it. */
+export function ociRuntimeContainerState(): OciRuntimeContainerState {
+  return {
+    scanned: runningScanned,
+    unpinned: unpinned.size,
+    unknown: unknownContainers.size,
+    stale: [...unknownContainers.values()].filter(
+      (u) => u.streak >= STALE_UNKNOWN_EVALUATIONS,
+    ).length,
+  };
+}
+
+/** The refusal reasons the running containers add (empty: none). */
+function containerReasons(): OciRuntimeReason[] {
+  const s = ociRuntimeContainerState();
+  const reasons: OciRuntimeReason[] = [];
+  if (!s.scanned || s.unknown > 0) reasons.push("unknown-containers");
+  if (s.unpinned > 0) reasons.push("unpinned-containers");
+  if (s.stale > 0) reasons.push("stale-unknown");
+  return reasons;
+}
+
+/** How the runtime uid report names them: e.g. "unpinned-containers:1",
+ * "unknown-containers:unchecked"; empty when the host is clear. */
+export function ociRuntimeContainerReason(): string {
+  const s = ociRuntimeContainerState();
+  const parts: string[] = [];
+  if (!s.scanned) parts.push("unknown-containers:unchecked");
+  if (s.unpinned > 0) parts.push(`unpinned-containers:${s.unpinned}`);
+  if (s.scanned && s.unknown > 0) parts.push(`unknown-containers:${s.unknown}`);
+  if (s.stale > 0) parts.push(`stale-unknown:${s.stale}`);
+  return parts.join(",");
+}
 
 function unpinnedReport(): Pick<
   OciRuntimeReport,
-  "unpinned_containers" | "unpinned_stopped"
+  | "unpinned_containers"
+  | "unknown_containers"
+  | "stale_unknown_containers"
+  | "unpinned_stopped"
 > {
+  const s = ociRuntimeContainerState();
   return {
-    ...(!runningScanned || unpinned.size > 0
-      ? { unpinned_containers: unpinned.size }
-      : {}),
+    ...(s.unpinned > 0 ? { unpinned_containers: s.unpinned } : {}),
+    ...(!s.scanned || s.unknown > 0 ? { unknown_containers: s.unknown } : {}),
+    ...(s.stale > 0 ? { stale_unknown_containers: s.stale } : {}),
     ...(unpinnedStopped.length
       ? { unpinned_stopped: [...unpinnedStopped] }
       : {}),
   };
-}
-
-/** Running project containers not shown to run P (null before the startup
- * scan has run). */
-export function ociRuntimeUnpinnedContainers(): number | null {
-  return runningScanned ? unpinned.size : null;
 }
 
 const PROJECT_CONTAINER_NAME =
@@ -1595,8 +1667,11 @@ const PROJECT_CONTAINER_NAME =
  *   and left for the operator's `podman rm`; then all are judged again.
  * - periodic: a definite mismatch is held and stopped as after a start; an
  *   unknown one is not stopped (a judge error could hit every container),
- *   but the host stays not separate.
- * While any remains, the host refuses starts ("unpinned-containers").
+ *   but the host stays not separate, and after STALE_UNKNOWN_EVALUATIONS in a
+ *   row it is reported stale.
+ * The daemon never removes a container's record: that is the operator's.
+ * Unknown never counts as matched: a container is set aside as stopped only
+ * on positive evidence that both its processes are gone.
  */
 export async function scanRunningContainers({
   phase,
@@ -1608,7 +1683,7 @@ export async function scanRunningContainers({
   list: () => Promise<RunningContainer[]>;
   deps: PostStartDeps;
   stop?: typeof stopMismatchedContainer;
-}): Promise<number> {
+}): Promise<OciRuntimeContainerState> {
   const judge = async (c: RunningContainer) =>
     await checkStartedRuntime({
       init_pid: c.init_pid,
@@ -1616,21 +1691,17 @@ export async function scanRunningContainers({
       container_name: c.name,
       deps,
     });
-  // A container whose init and conmon are both gone runs nothing: after a
-  // stop here (or after a mismatch's), podman's record still says running
-  // until the operator's `podman rm`, so it is listed apart, not judged.
+  // A container whose init and conmon are both positively gone (no such
+  // process) runs nothing: after a stop here (or after a mismatch's), podman's
+  // record still says running until the operator's `podman rm`, so it is
+  // listed apart, not judged. A read error is not evidence: it is judged
+  // (and so unknown).
+  const absent = async (pid: number) =>
+    pid > 1 && deps.procAbsent != null && (await deps.procAbsent(pid));
   const live = async (all: RunningContainer[]) => {
     const out: RunningContainer[] = [];
     for (const c of all) {
-      const init = c.init_pid > 1 ? await deps.readProc(c.init_pid) : undefined;
-      const conmon =
-        c.conmon_pid > 1 ? await deps.readProc(c.conmon_pid) : undefined;
-      if (
-        init == null &&
-        conmon == null &&
-        c.init_pid > 1 &&
-        c.conmon_pid > 1
-      ) {
+      if ((await absent(c.init_pid)) && (await absent(c.conmon_pid))) {
         unpinnedStopped = [...new Set([...unpinnedStopped, c.name])];
         continue;
       }
@@ -1639,7 +1710,13 @@ export async function scanRunningContainers({
     return out;
   };
   let containers = await live(await list());
-  const next = new Map<string, LastStart>();
+  const nextUnpinned = new Map<string, LastStart>();
+  const nextUnknown = new Map<string, { last: LastStart; streak: number }>();
+  const noteUnknown = (name: string, last: LastStart) =>
+    nextUnknown.set(name, {
+      last,
+      streak: (unknownContainers.get(name)?.streak ?? 0) + 1,
+    });
   if (phase === "startup") {
     for (const c of containers) {
       const result = await judge(c);
@@ -1653,7 +1730,8 @@ export async function scanRunningContainers({
     containers = await live(await list());
     for (const c of containers) {
       const result = await judge(c);
-      if (result.matched !== true) next.set(c.name, result);
+      if (result.matched === false) nextUnpinned.set(c.name, result);
+      else if (result.matched === "unknown") noteUnknown(c.name, result);
     }
   } else {
     for (const c of containers) {
@@ -1667,23 +1745,24 @@ export async function scanRunningContainers({
           stop,
           `oci-runtime: running container matched=false reason=${result.reason ?? "unknown"} project=${id}`,
         );
+      } else if (result.matched === false) {
+        nextUnpinned.set(c.name, result);
       } else {
-        next.set(c.name, result);
+        noteUnknown(c.name, result);
       }
     }
   }
-  unpinned = next;
+  unpinned = nextUnpinned;
+  unknownContainers = nextUnknown;
   runningScanned = true;
-  if (next.size > 0)
-    logOnce(
-      `oci-runtime: refused reason=unpinned-containers count=${next.size}`,
-      "error",
-    );
-  return next.size;
+  const reason = ociRuntimeContainerReason();
+  if (reason) logOnce(`oci-runtime: refused reason=${reason}`, "error");
+  return ociRuntimeContainerState();
 }
 
 /** The running containers are not known now (a listing or a judge failed):
- * the host refuses starts until a scan completes. */
+ * the host refuses starts until a scan completes. The unknown streaks are
+ * kept, so a container can still become stale. */
 export function markOciRuntimeScanUnknown(): void {
   runningScanned = false;
   unpinned = new Map();
@@ -1693,5 +1772,6 @@ export function markOciRuntimeScanUnknown(): void {
 export function resetOciRuntimeScan(scanned = false): void {
   runningScanned = scanned;
   unpinned = new Map();
+  unknownContainers = new Map();
   unpinnedStopped = [];
 }

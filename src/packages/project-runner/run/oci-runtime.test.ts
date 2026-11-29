@@ -60,7 +60,9 @@ import {
   resetOciRuntimeScan,
   markOciRuntimeScanUnknown,
   scanRunningContainers,
-  ociRuntimeUnpinnedContainers,
+  ociRuntimeContainerReason,
+  ociRuntimeContainerState,
+  STALE_UNKNOWN_EVALUATIONS,
   runtimeOverrideReason,
   stopMismatchedContainer,
   verifyStartedRuntime,
@@ -1739,8 +1741,12 @@ describe("the running containers of a separate host", () => {
   )}`
     .slice(0, -1)
     .split("\n");
-  // conmon 500 with the given argv (undefined: unreadable), init 600 its child
-  const depsWith = (conmonArgv: string[] | undefined): PostStartDeps => ({
+  // conmon 500 with the given argv (undefined: unreadable), init 600 its
+  // child; procAbsent as given (default: no evidence)
+  const depsWith = (
+    conmonArgv: string[] | undefined,
+    absent: (pid: number) => boolean = () => false,
+  ): PostStartDeps => ({
     readProc: async (pid) =>
       pid === 600
         ? {
@@ -1761,11 +1767,17 @@ describe("the running containers of a separate host", () => {
               starttime: "1000",
               cmdline: conmonArgv,
             },
+    procAbsent: async (pid) => absent(pid),
     runtimeFile: async () =>
       ({ verified: true, reasons: [], hashed: false }) as any,
     sleep: async () => {},
     runtimeUid: 3000,
   });
+  // nothing readable, and no evidence that anything is gone
+  const unreadable: PostStartDeps = {
+    ...depsWith(undefined),
+    readProc: async () => undefined,
+  };
   const running: RunningContainer[] = [
     { name, init_pid: 600, conmon_pid: 500 },
   ];
@@ -1777,97 +1789,56 @@ describe("the running containers of a separate host", () => {
         lstat: async () => undefined,
       } as unknown as RuntimeFileDeps,
     });
+  const scan = async (
+    phase: "startup" | "periodic",
+    deps: PostStartDeps,
+    stop: any = jest.fn(async () => "yes" as const),
+  ) =>
+    await scanRunningContainers({
+      phase,
+      list: async () => running,
+      deps,
+      stop,
+    });
 
   beforeEach(() => {
     resetOciRuntimeState();
     resetOciRuntimeScan();
   });
 
-  it("an unknown inventory (a failed listing) refuses starts again", async () => {
+  it("before any scan the inventory is unknown: starts refused (unknown-containers)", async () => {
+    expect(ociRuntimeContainerState().scanned).toBe(false);
+    expect(ociRuntimeContainerReason()).toBe("unknown-containers:unchecked");
+    expect(await separate()).toContain("unknown-containers");
+  });
+
+  it("a failed listing makes the inventory unknown again", async () => {
     resetOciRuntimeScan(true);
-    expect(await separate()).not.toContain("unpinned-containers");
+    expect(await separate()).not.toContain("unknown-containers");
     markOciRuntimeScanUnknown();
-    expect(ociRuntimeUnpinnedContainers()).toBeNull();
-    expect(await separate()).toContain("unpinned-containers");
+    expect(await separate()).toContain("unknown-containers");
   });
 
-  it("before the startup scan the host refuses starts and is not separate", async () => {
-    expect(ociRuntimeUnpinnedContainers()).toBeNull();
-    expect(await separate()).toContain("unpinned-containers");
-  });
-
-  it("startup: a container not running P (a keep-id leftover) is stopped, then judged again", async () => {
-    const stop = jest.fn(async () => "yes" as const);
-    let alive = true;
-    const n = await scanRunningContainers({
-      phase: "startup",
-      list: async () => (alive ? running : []),
-      deps: depsWith(bare),
-      stop: async (r) => {
-        alive = false;
-        return await stop(r);
-      },
+  it("startup: a container not running P (a keep-id leftover) is stopped, not quarantined, then judged again", async () => {
+    let killed = false;
+    const d = depsWith(bare, () => killed);
+    const stop = jest.fn(async () => {
+      killed = true;
+      return "yes" as const;
     });
+    const state = await scan("startup", d, stop);
     expect(stop).toHaveBeenCalledTimes(1);
-    expect(n).toBe(0);
-    expect(ociRuntimeUnpinnedContainers()).toBe(0);
-    expect(ociRuntimeReport()).toBeNull();
-    expect(await separate()).not.toContain("unpinned-containers");
+    expect(state).toEqual({ scanned: true, unpinned: 0, unknown: 0, stale: 0 });
+    const reasons = await separate();
+    expect(reasons).not.toContain("unpinned-containers");
+    expect(reasons).not.toContain("unknown-containers");
     expect(ociRuntimeReport()?.unpinned_stopped).toEqual([name]);
-    // no quarantine for these: they were started legitimately earlier
     expect(ociRuntimeHeld()).toBe(false);
   });
 
-  it("a container whose processes are both gone (podman's record not yet removed) is not counted", async () => {
-    const stop = jest.fn(async () => "yes" as const);
-    const gone: PostStartDeps = {
-      ...depsWith(bare),
-      readProc: async () => undefined,
-    };
-    for (const phase of ["startup", "periodic"] as const) {
-      expect(
-        await scanRunningContainers({
-          phase,
-          list: async () => running,
-          deps: gone,
-          stop,
-        }),
-      ).toBe(0);
-    }
-    expect(stop).not.toHaveBeenCalled();
-    expect(await separate()).not.toContain("unpinned-containers");
-    expect(ociRuntimeReport()?.unpinned_stopped).toEqual([name]);
-  });
-
-  it("startup: a stopped container whose podman record remains is not counted again", async () => {
-    // the stop kills both processes; podman still lists the container
-    let killed = false;
-    const d = depsWith(bare);
-    const deps: PostStartDeps = {
-      ...d,
-      readProc: async (pid) => (killed ? undefined : await d.readProc(pid)),
-    };
-    const n = await scanRunningContainers({
-      phase: "startup",
-      list: async () => running,
-      deps,
-      stop: async () => {
-        killed = true;
-        return "yes";
-      },
-    });
-    expect(n).toBe(0);
-    expect(await separate()).not.toContain("unpinned-containers");
-  });
-
-  it("startup: one that can't be stopped keeps the host refusing", async () => {
-    const n = await scanRunningContainers({
-      phase: "startup",
-      list: async () => running,
-      deps: depsWith(bare),
-      stop: async () => "unknown",
-    });
-    expect(n).toBe(1);
+  it("startup: one that can't be stopped keeps the host refusing (unpinned-containers)", async () => {
+    const state = await scan("startup", depsWith(bare), async () => "unknown");
+    expect(state.unpinned).toBe(1);
     expect(await separate()).toContain("unpinned-containers");
     expect(ociRuntimeReport()?.unpinned_containers).toBe(1);
   });
@@ -1875,14 +1846,12 @@ describe("the running containers of a separate host", () => {
   it("a container running P is left alone, in either phase", async () => {
     for (const phase of ["startup", "periodic"] as const) {
       const stop = jest.fn(async () => "yes" as const);
-      expect(
-        await scanRunningContainers({
-          phase,
-          list: async () => running,
-          deps: depsWith(pinned),
-          stop,
-        }),
-      ).toBe(0);
+      expect(await scan(phase, depsWith(pinned), stop)).toEqual({
+        scanned: true,
+        unpinned: 0,
+        unknown: 0,
+        stale: 0,
+      });
       expect(stop).not.toHaveBeenCalled();
     }
     expect(ociRuntimeHeld()).toBe(false);
@@ -1890,28 +1859,105 @@ describe("the running containers of a separate host", () => {
 
   it("periodic: a definite mismatch is held and stopped, as after a start", async () => {
     const stop = jest.fn(async () => "yes" as const);
-    await scanRunningContainers({
-      phase: "periodic",
-      list: async () => running,
-      deps: depsWith(bare),
-      stop,
-    });
+    await scan("periodic", depsWith(bare), stop);
     expect(stop).toHaveBeenCalledTimes(1);
     expect(ociRuntimeQuarantined(id)).toBe(true);
     expect(await separate()).toContain("runtime-mismatch");
   });
 
-  it("periodic: an unknown one is NOT stopped, but the host is not separate", async () => {
+  it("item 2: unreadable processes are UNKNOWN, never gone and never matched", async () => {
+    for (const phase of ["startup", "periodic"] as const) {
+      resetOciRuntimeScan();
+      const stop = jest.fn(async () => "unknown" as const);
+      const state = await scan(phase, unreadable, stop);
+      expect(state.unknown).toBe(1);
+      expect(state.unpinned).toBe(0);
+      expect(await separate()).toContain("unknown-containers");
+      // the startup phase tries to stop it; the periodic one never does
+      expect(stop).toHaveBeenCalledTimes(phase === "startup" ? 1 : 0);
+    }
+  });
+
+  it("item 2: only positive evidence (no such process, both pids) sets a container aside as stopped", async () => {
     const stop = jest.fn(async () => "yes" as const);
-    const n = await scanRunningContainers({
-      phase: "periodic",
-      list: async () => running,
-      deps: depsWith(undefined),
-      stop,
-    });
-    expect(n).toBe(1);
+    // both gone: set aside, not counted, not stopped again
+    const gone = { ...unreadable, procAbsent: async () => true };
+    expect((await scan("periodic", gone, stop)).unknown).toBe(0);
     expect(stop).not.toHaveBeenCalled();
-    expect(ociRuntimeHeld()).toBe(false);
-    expect(await separate()).toContain("unpinned-containers");
+    await separate();
+    expect(ociRuntimeReport()?.unpinned_stopped).toEqual([name]);
+    // only one of them gone: judged, so unknown
+    resetOciRuntimeScan();
+    const half = {
+      ...unreadable,
+      procAbsent: async (pid: number) => pid === 600,
+    };
+    expect((await scan("periodic", half, stop)).unknown).toBe(1);
+  });
+
+  it("item 3: unpinned and unknown are distinct reasons, and the counts are separate", async () => {
+    const twoRunning: RunningContainer[] = [
+      { name, init_pid: 600, conmon_pid: 500 },
+      { name: "project-other", init_pid: 0, conmon_pid: 0 },
+    ];
+    await scanRunningContainers({
+      phase: "startup",
+      list: async () => twoRunning,
+      deps: depsWith(bare),
+      stop: async () => "unknown",
+    });
+    expect(ociRuntimeContainerState()).toEqual({
+      scanned: true,
+      unpinned: 1,
+      unknown: 1,
+      stale: 0,
+    });
+    expect(ociRuntimeContainerReason()).toBe(
+      "unpinned-containers:1,unknown-containers:1",
+    );
+    const reasons = await separate();
+    expect(reasons).toContain("unpinned-containers");
+    expect(reasons).toContain("unknown-containers");
+    expect(ociRuntimeReport()).toMatchObject({
+      unpinned_containers: 1,
+      unknown_containers: 1,
+    });
+  });
+
+  it("item 3: stale-unknown after 10 consecutive unknown evaluations, still never stopped", async () => {
+    const stop = jest.fn(async () => "yes" as const);
+    for (let i = 1; i <= STALE_UNKNOWN_EVALUATIONS - 1; i++)
+      await scan("periodic", unreadable, stop);
+    expect(ociRuntimeContainerState().stale).toBe(0);
+    expect(await separate()).not.toContain("stale-unknown");
+    await scan("periodic", unreadable, stop);
+    expect(ociRuntimeContainerState()).toMatchObject({ unknown: 1, stale: 1 });
+    expect(ociRuntimeContainerReason()).toBe(
+      "unknown-containers:1,stale-unknown:1",
+    );
+    await scan("periodic", unreadable, stop);
+    expect(ociRuntimeContainerState().stale).toBe(1);
+    expect(await separate()).toContain("stale-unknown");
+    expect(stop).not.toHaveBeenCalled();
+    // a judged result resets the streak
+    await scan("periodic", depsWith(pinned), stop);
+    expect(ociRuntimeContainerState()).toMatchObject({ unknown: 0, stale: 0 });
+  });
+
+  it("item 5: the daemon never removes a container record (no podman here at all)", () => {
+    const src = readFileSync(join(__dirname, "oci-runtime.ts"), "utf8");
+    expect(src).not.toMatch(/["']rm["']/);
+    const monitor = readFileSync(
+      join(__dirname, "runtime-uid-monitor.ts"),
+      "utf8",
+    );
+    // the only podman rm in the monitor is for side containers (an earlier
+    // mode's), never a project container's record
+    const rms = monitor.match(/\["rm"/g) ?? [];
+    expect(rms).toHaveLength(1);
+    expect(monitor).toMatch(
+      /remove = async \(name: string\) => \{\n\s+await podman\(\["rm", "-f", "-t", "5", name\]/,
+    );
+    expect(monitor).toMatch(/isSideContainerName\(x\)/);
   });
 });

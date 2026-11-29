@@ -86,6 +86,10 @@ import { observedRuntimeArtifactsFromMetadata } from "../conat/api/hosts-runtime
 const logger = getLogger("server:cloud:bootstrap-host");
 const pool = () => getPool();
 export const DEFAULT_PROJECT_HOST_NODE_VERSION = "26";
+// The pinned OCI runtime of a separate host: project-runner's OCI_RUNTIME_PATH
+// and bootstrap.py's (a test keeps the three equal). Not imported: that module
+// acts on the daemon's state when loaded.
+export const OCI_RUNTIME_PATH_FOR_BOOTSTRAP = "/usr/local/libexec/cocalc/crun";
 
 type HostBootstrapState = {
   status?: "pending" | "running" | "done";
@@ -2300,7 +2304,32 @@ case "$project" in
   *) container="project-$project" ;;
 esac
 SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
-exec "$SCRIPT_DIR/as-runtime" podman exec "$container" "$@"
+# A separate host runs project containers only with the pinned runtime, and
+# an exec's cleanup takes the runtime of the exec's own invocation: pass it.
+# The mode is the one project-host reads (its local env file); anything but
+# exactly keep-id or separate is refused.
+local_env=/etc/cocalc/project-host.local.env
+mode=keep-id
+if [ -e "$local_env" ]; then
+  if [ ! -r "$local_env" ]; then
+    echo "project-exec: can't read $local_env to find the runtime uid mode" >&2
+    exit 1
+  fi
+  line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?COCALC_PROJECT_RUNTIME_UID_MODE=' "$local_env" | tail -n 1 || true)"
+  if [ -n "$line" ]; then
+    # the value, without the quotes an env file may put around it
+    mode="$(printf '%s' "\${line#*=}" | tr -d "\\"'")"
+    [ -n "$mode" ] || mode=keep-id
+  fi
+fi
+case "$mode" in
+  keep-id) exec "$SCRIPT_DIR/as-runtime" podman exec "$container" "$@" ;;
+  separate)
+    exec "$SCRIPT_DIR/as-runtime" podman --runtime ${OCI_RUNTIME_PATH_FOR_BOOTSTRAP} exec "$container" "$@" ;;
+  *)
+    echo "project-exec: refused: the runtime uid mode is invalid" >&2
+    exit 1 ;;
+esac
 EOF_COCALC_PROJECT_EXEC
 sudo chmod +x "$BOOTSTRAP_ROOT/bin/project-exec"
 sudo chown "$BOOTSTRAP_USER":"$BOOTSTRAP_USER" "$BOOTSTRAP_ROOT/bin/project-exec"

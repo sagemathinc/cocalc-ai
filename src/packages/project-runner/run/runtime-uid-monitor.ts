@@ -26,7 +26,7 @@ projects until it resolves. The operator still drains before a mode switch
 import { join } from "node:path";
 import getLogger from "@cocalc/backend/logger";
 import { configuredContainerRuntimeCurrent } from "@cocalc/backend/podman/env";
-import { podman } from "@cocalc/backend/podman";
+import { executePodman, podman } from "@cocalc/backend/podman";
 import { SHARED_BROWSER_APP_ID } from "@cocalc/util/shared-browser";
 import {
   evaluateOciRuntime,
@@ -174,10 +174,17 @@ export async function evaluateOciRuntimeNow(): Promise<void> {
 
 /** The host's running project containers with their init and conmon pids
  * (ps and inspect only: both run even while a container is quarantined). */
-export async function listRunningProjectContainers(): Promise<
-  RunningContainer[]
-> {
-  const { stdout } = await podman(
+export async function listRunningProjectContainers({
+  run = podman,
+  exists = containerExists,
+}: {
+  run?: (
+    args: string[],
+    opts: { timeout: number },
+  ) => Promise<{ stdout?: string }>;
+  exists?: (name: string) => Promise<boolean | undefined>;
+} = {}): Promise<RunningContainer[]> {
+  const { stdout } = await run(
     ["ps", "--filter", "name=^project-", "--format", "{{.Names}}"],
     { timeout: 30 },
   );
@@ -191,7 +198,7 @@ export async function listRunningProjectContainers(): Promise<
     try {
       pids = `${
         (
-          await podman(
+          await run(
             [
               "inspect",
               "--format",
@@ -203,19 +210,37 @@ export async function listRunningProjectContainers(): Promise<
         ).stdout ?? ""
       }`.trim();
     } catch {
-      // gone meanwhile
+      // Gone meanwhile only if podman says so (exists: 1). Any other answer
+      // is no evidence: the container is listed with unknown pids (0), and
+      // the judge reports it unknown.
+      if ((await exists(name)) === false) continue;
+      out.push({ name, init_pid: 0, conmon_pid: 0 });
       continue;
     }
     const [running, init, conmon] = pids.split("|");
-    if (running !== "true") continue;
-    // unreadable pids are kept as 0: the judge reports them unknown
-    out.push({
-      name,
-      init_pid: Number.isInteger(Number(init)) ? Number(init) : 0,
-      conmon_pid: Number.isInteger(Number(conmon)) ? Number(conmon) : 0,
-    });
+    // podman's own answer that it no longer runs
+    if (running === "false") continue;
+    // anything else unreadable is kept with pid 0: the judge reports it unknown
+    const pid = (x: string | undefined) =>
+      running === "true" && x != null && /^\d+$/.test(x) ? Number(x) : 0;
+    out.push({ name, init_pid: pid(init), conmon_pid: pid(conmon) });
   }
   return out;
+}
+
+/** `podman container exists`: true (0), false (1), or undefined for any
+ * other result (an error is not evidence either way). */
+export async function containerExists(
+  name: string,
+  run: (args: string[]) => Promise<{ exit_code?: number }> = async (args) =>
+    await executePodman(args, { timeout: 30, err_on_exit: false }),
+): Promise<boolean | undefined> {
+  try {
+    const { exit_code } = await run(["container", "exists", name]);
+    return exit_code === 0 ? true : exit_code === 1 ? false : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Judge the running project containers of a separate host; never throws.

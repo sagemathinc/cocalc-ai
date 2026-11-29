@@ -3,14 +3,13 @@ import {
   isSideContainerName,
   serialRunner,
   pastaBinaries,
+  containerExists,
   containerScanner,
+  listRunningProjectContainers,
   scanRunningContainersNow,
   stopLeftoverSideContainers,
 } from "./runtime-uid-monitor";
-import {
-  ociRuntimeUnpinnedContainers,
-  resetOciRuntimeScan,
-} from "./oci-runtime";
+import { ociRuntimeContainerState, resetOciRuntimeScan } from "./oci-runtime";
 
 jest.mock("@cocalc/backend/podman", () => ({
   ...jest.requireActual("@cocalc/backend/podman"),
@@ -166,7 +165,7 @@ describe("the running project containers' scan", () => {
       },
     });
     expect(ok).toBe(false);
-    expect(ociRuntimeUnpinnedContainers()).toBeNull();
+    expect(ociRuntimeContainerState().scanned).toBe(false);
     const phases: string[] = [];
     const results = [false, true, true];
     const scan = containerScanner(async (phase) => {
@@ -185,7 +184,10 @@ describe("the running project containers' scan", () => {
     expect(
       await scanRunningContainersNow("startup", { list: async () => [] }),
     ).toBe(true);
-    expect(ociRuntimeUnpinnedContainers()).toBe(0);
+    expect(ociRuntimeContainerState()).toMatchObject({
+      scanned: true,
+      unknown: 0,
+    });
     expect(
       await scanRunningContainersNow("periodic", {
         list: async () => {
@@ -193,7 +195,7 @@ describe("the running project containers' scan", () => {
         },
       }),
     ).toBe(false);
-    expect(ociRuntimeUnpinnedContainers()).toBeNull();
+    expect(ociRuntimeContainerState().scanned).toBe(false);
   });
 
   it("keep-id: no scan at all (podman is never asked)", async () => {
@@ -203,5 +205,52 @@ describe("the running project containers' scan", () => {
     await scanRunningContainersNow("startup");
     await scanRunningContainersNow("periodic");
     expect(podman).not.toHaveBeenCalled();
+  });
+});
+
+describe("item 2: listing running project containers fails closed", () => {
+  const ps = { stdout: "project-a\nproject-b\nproject-c\nproject-d\n" };
+  it("only podman's own answers (not running; exists = 1) drop a container; errors keep it with unknown pids", async () => {
+    const run = jest.fn(async (args: string[]) => {
+      if (args[0] === "ps") return ps;
+      const name = args[args.length - 1];
+      if (name === "project-a") return { stdout: "true|600|500\n" };
+      if (name === "project-b") return { stdout: "false|0|0\n" };
+      if (name === "project-c") throw Error("inspect failed");
+      if (name === "project-d") throw Error("inspect timed out");
+      return { stdout: "" };
+    });
+    const exists = jest.fn(async (name: string) =>
+      name === "project-c" ? false : undefined,
+    );
+    expect(await listRunningProjectContainers({ run, exists })).toEqual([
+      { name: "project-a", init_pid: 600, conmon_pid: 500 },
+      { name: "project-d", init_pid: 0, conmon_pid: 0 },
+    ]);
+  });
+
+  it("unparseable pids are kept as 0 (unknown to the judge)", async () => {
+    const run = async (args: string[]) =>
+      args[0] === "ps" ? { stdout: "project-a\n" } : { stdout: "true|x|\n" };
+    expect(
+      await listRunningProjectContainers({ run, exists: async () => false }),
+    ).toEqual([{ name: "project-a", init_pid: 0, conmon_pid: 0 }]);
+  });
+
+  it("container exists: 0 is true, 1 is false, anything else (or a throw) is no evidence", async () => {
+    expect(await containerExists("x", async () => ({ exit_code: 0 }))).toBe(
+      true,
+    );
+    expect(await containerExists("x", async () => ({ exit_code: 1 }))).toBe(
+      false,
+    );
+    expect(
+      await containerExists("x", async () => ({ exit_code: 125 })),
+    ).toBeUndefined();
+    expect(
+      await containerExists("x", async () => {
+        throw Error("boom");
+      }),
+    ).toBeUndefined();
   });
 });
