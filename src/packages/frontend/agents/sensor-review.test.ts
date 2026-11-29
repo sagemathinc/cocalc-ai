@@ -129,7 +129,7 @@ test("the default reviewer is the agent's own model", () => {
     agent_runtime: { profile: { id: "my-harness" } },
   });
   expect(custom.value).toBe("same");
-  expect(defaultReviewer(custom)).toBe("codex:gpt-6.1-sol");
+  expect(defaultReviewer(custom)).toBe("codex:gpt-6.2-sol");
 });
 
 test("a reviewer never has more access than the agent", () => {
@@ -305,7 +305,7 @@ describe("starting a review", () => {
     await start();
     expect(review.createEmptyThread).toHaveBeenCalledWith(
       expect.objectContaining({
-        threadAgent: expect.objectContaining({ model: "gpt-6.1-sol" }),
+        threadAgent: expect.objectContaining({ model: "gpt-6.2-sol" }),
       }),
     );
     expect(mockCopyPayment).not.toHaveBeenCalled();

@@ -48,8 +48,11 @@ describe("DEFAULT_CODEX_MODELS", () => {
     },
   );
 
-  it("offers exactly the current seven Codex models", () => {
+  it("offers exactly the current ten Codex models", () => {
     expect(DEFAULT_CODEX_MODELS.map((model) => model.name)).toEqual([
+      "gpt-6.2-sol",
+      "gpt-6.2-astra",
+      "gpt-6.1-terra",
       "gpt-6.1-sol",
       "gpt-6-astra",
       "gpt-6-sol",
@@ -89,20 +92,43 @@ describe("DEFAULT_CODEX_MODELS", () => {
     expect(isCodexModelName("gpt-5.5")).toBe(true);
   });
 
-  it("defaults new chats to GPT-6.1 Sol with upstream low reasoning", () => {
+  it("defaults new chats to GPT-6.2 Sol with upstream low reasoning", () => {
     expect(DEFAULT_CODEX_MODEL_INFO).toMatchObject({
-      name: "gpt-6.1-sol",
+      name: "gpt-6.2-sol",
       reasoning: expect.arrayContaining([
         expect.objectContaining({ id: "low", default: true }),
         expect.objectContaining({ id: "max" }),
         expect.objectContaining({ id: "ultra" }),
       ]),
     });
-    expect(isCodexModelName("gpt-6.1-sol")).toBe(true);
+    expect(isCodexModelName("gpt-6.2-sol")).toBe(true);
     expect(
-      resolveCodexServiceTier({ model: "gpt-6.1-sol", serviceTier: "fast" }),
+      resolveCodexServiceTier({ model: "gpt-6.2-sol", serviceTier: "fast" }),
     ).toBe("fast");
   });
+
+  // The 0.172.0 bundled catalog (codex-rs/models-manager/models.json) gives
+  // each of these low..ultra reasoning, a low default and a Fast tier.
+  it.each(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol"])(
+    "offers %s with low..ultra reasoning, a low default and Fast mode",
+    (name) => {
+      const model = DEFAULT_CODEX_MODELS.find((entry) => entry.name === name);
+      expect(model?.reasoning?.map(({ id }) => id)).toEqual([
+        "low",
+        "medium",
+        "high",
+        "extra_high",
+        "max",
+        "ultra",
+      ]);
+      expect(
+        model?.reasoning?.filter(({ default: selected }) => selected),
+      ).toEqual([expect.objectContaining({ id: "low" })]);
+      expect(resolveCodexServiceTier({ model: name, serviceTier: "fast" })).toBe(
+        "fast",
+      );
+    },
+  );
 
   it("exposes the newly advertised ultra effort on GPT-6 Sol", () => {
     expect(

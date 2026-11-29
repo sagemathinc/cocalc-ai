@@ -171,7 +171,7 @@ describe("new agent defaults", () => {
         paymentSource,
         useSubscriptionDefault: true,
       }),
-    ).toMatchObject({ model: "gpt-6.1-sol", reasoning: "low" });
+    ).toMatchObject({ model: "gpt-6.2-sol", reasoning: "low" });
     expect(
       newAgentFundingConfig({
         config,
