@@ -27,7 +27,7 @@ import {
 
 /** sha256 of bootstrap.py's project-exec render (a test keeps them equal). */
 export const PROJECT_EXEC_SHA256 =
-  "f779af89a5f90cbf4ebbb879397b5033c4e52f9c27764bef0578d98d5b534ca6";
+  "59c5b61cfadf609d1eac7a866ee7716caaf39d37352ce27147e57e47513ace03";
 
 export const PROJECT_EXEC_IDENTITY_PATH = "/etc/cocalc/project-exec-identity";
 export const PROJECT_EXEC_IDENTITY_MAX_BYTES = 512;

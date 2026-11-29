@@ -167,7 +167,7 @@ function parseDaemonArgs(args: string[]): DaemonCommand | null {
   return null;
 }
 
-function parseEnvFile(content: string): Record<string, string> {
+export function parseEnvFile(content: string): Record<string, string> {
   const env: Record<string, string> = {};
   for (const rawLine of content.split("\n")) {
     const line = rawLine.trim();

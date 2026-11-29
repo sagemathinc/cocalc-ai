@@ -341,13 +341,22 @@ def project_exec_step(cfg: BootstrapConfig, **kwargs: Any) -> None:
     PROJECT_EXEC_WARNINGS.clear()
     try:
         install_project_exec(cfg, **kwargs)
-    except ProjectExecInstallError as err:
+    except Exception as exc:
+        # any failure, not only the expected ones (an OSError from a mkdir,
+        # chown or read the code doesn't wrap), has the same outcome
+        err = (
+            exc
+            if isinstance(exc, ProjectExecInstallError)
+            else ProjectExecInstallError("unexpected", f"{type(exc).__name__}: {exc}")
+        )
         if cfg.project_runtime_uid_mode == "keep-id":
             log_line(cfg, f"bootstrap: project-exec install failed (keep-id, not fatal): {err}")
             PROJECT_EXEC_WARNINGS.append(f"project-exec-install:{err.reason}")
             return
         log_line(cfg, f"bootstrap: project-exec install failed: {err}")
-        raise
+        if err is exc:
+            raise
+        raise err from exc
 
 
 def with_project_exec_warnings(message: str) -> str:

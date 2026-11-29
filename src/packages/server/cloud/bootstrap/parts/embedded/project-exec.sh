@@ -13,22 +13,42 @@ esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # A separate host runs project containers only with the pinned runtime, and
 # an exec's cleanup takes the runtime of the exec's own invocation: pass it.
-# The mode is the one project-host reads (its local env file); anything but
-# exactly keep-id or separate is refused.
+# The mode is read the way project-host reads it (daemon.ts parseEnvFile):
+# project-host.env, then project-host.local.env, which wins; in each, every
+# line trimmed, comments and lines without "=" skipped, the key and the value
+# trimmed, one pair of outer quotes removed, and the last assignment wins. An
+# env file that exists but can't be read refuses, and so does any mode but
+# exactly keep-id or separate (an empty value is keep-id, as for project-host).
+base_env=/etc/cocalc/project-host.env
 local_env=/etc/cocalc/project-host.local.env
 mode=keep-id
-if [ -e "$local_env" ]; then
-  if [ ! -r "$local_env" ]; then
-    echo "project-exec: can't read $local_env to find the runtime uid mode" >&2
+for env_file in "$base_env" "$local_env"; do
+  [ -e "$env_file" ] || continue
+  if [ ! -r "$env_file" ]; then
+    echo "project-exec: can't read $env_file to find the runtime uid mode" >&2
     exit 1
   fi
-  line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?COCALC_PROJECT_RUNTIME_UID_MODE=' "$local_env" | tail -n 1 || true)"
-  if [ -n "$line" ]; then
-    # the value, without the quotes an env file may put around it
-    mode="$(printf '%s' "${line#*=}" | tr -d "\"'")"
+  found="$(awk -v q="'" '
+    function trim(s) { sub(/^[ \t\r\v\f]+/, "", s); sub(/[ \t\r\v\f]+$/, "", s); return s }
+    {
+      line = trim($0)
+      if (line == "" || substr(line, 1, 1) == "#") next
+      eq = index(line, "=")
+      if (eq == 0) next
+      if (trim(substr(line, 1, eq - 1)) != "COCALC_PROJECT_RUNTIME_UID_MODE") next
+      v = trim(substr(line, eq + 1))
+      first = substr(v, 1, 1); last = substr(v, length(v), 1)
+      if (length(v) >= 1 && ((first == "\"" && last == "\"") || (first == q && last == q)))
+        v = substr(v, 2, length(v) - 2)
+      value = v; set = 1
+    }
+    END { if (set) printf "set:%s", value }
+  ' "$env_file")"
+  if [ -n "$found" ]; then
+    mode="${found#set:}"
     [ -n "$mode" ] || mode=keep-id
   fi
-fi
+done
 case "$mode" in
   keep-id) exec "$SCRIPT_DIR/as-runtime" podman exec "$container" "$@" ;;
   separate)

@@ -16870,8 +16870,10 @@ class ProjectExecInstallTest(unittest.TestCase):
         d = Path(self.base) / "run"
         d.mkdir()
         env_file = d / "project-host.local.env"
-        script = bootstrap.project_exec_text().replace(
-            "local_env=/etc/cocalc/project-host.local.env", f"local_env={env_file}"
+        script = (
+            bootstrap.project_exec_text()
+            .replace("base_env=/etc/cocalc/project-host.env", f"base_env={d}/project-host.env")
+            .replace("local_env=/etc/cocalc/project-host.local.env", f"local_env={env_file}")
         )
         (d / "project-exec").write_text(script, encoding="utf-8")
         (d / "as-runtime").write_text('#!/bin/sh\necho "$@"\n', encoding="utf-8")
@@ -16892,9 +16894,14 @@ class ProjectExecInstallTest(unittest.TestCase):
         self.assertEqual(run("COCALC_PROJECT_RUNTIME_UID_MODE=keep-id\n").stdout, "podman exec project-1111 ls -l\n")
         for line in [
             "COCALC_PROJECT_RUNTIME_UID_MODE=separate",
-            'export COCALC_PROJECT_RUNTIME_UID_MODE="separate"',
+            'COCALC_PROJECT_RUNTIME_UID_MODE="separate"',
         ]:
             self.assertEqual(run(line + "\n").stdout, f"podman --runtime {P} exec project-1111 ls -l\n")
+        # as project-host reads it, "export KEY=..." is another key (the full
+        # table is test_the_helper_reads_the_mode_as_project_host_does)
+        self.assertEqual(
+            run('export COCALC_PROJECT_RUNTIME_UID_MODE="separate"\n').stdout, "podman exec project-1111 ls -l\n"
+        )
         bad = run("COCALC_PROJECT_RUNTIME_UID_MODE=separte\n")
         self.assertEqual((bad.returncode, bad.stdout), (1, ""))
         self.assertIn("refused", bad.stderr)
@@ -16903,6 +16910,41 @@ class ProjectExecInstallTest(unittest.TestCase):
             os.chmod(env_file, 0)
             unreadable = subprocess.run(["bash", str(d / "project-exec"), "1", "x"], capture_output=True, text=True)
             self.assertEqual((unreadable.returncode, unreadable.stdout), (1, ""))
+
+    def test_the_helper_reads_the_mode_as_project_host_does(self) -> None:
+        # the table project-host's daemon-env-mode.test.ts checks parseEnvFile on
+        cases = json.loads(
+            (Path(__file__).resolve().parent / "project-exec-mode-cases.json").read_text(encoding="utf-8")
+        )
+        d = Path(self.base) / "mode"
+        d.mkdir()
+        base, local = d / "project-host.env", d / "project-host.local.env"
+        script = (
+            bootstrap.project_exec_text()
+            .replace("base_env=/etc/cocalc/project-host.env", f"base_env={base}")
+            .replace("local_env=/etc/cocalc/project-host.local.env", f"local_env={local}")
+        )
+        self.assertNotIn("/etc/cocalc/project-host", script)
+        (d / "project-exec").write_text(script, encoding="utf-8")
+        (d / "as-runtime").write_text('#!/bin/sh\necho "$@"\n', encoding="utf-8")
+        os.chmod(d / "project-exec", 0o755)
+        os.chmod(d / "as-runtime", 0o755)
+        P = str(bootstrap.OCI_RUNTIME_PATH)
+        expected = {
+            "keep-id": (0, "podman exec project-1 true\n"),
+            "separate": (0, f"podman --runtime {P} exec project-1 true\n"),
+            "invalid": (1, ""),
+        }
+        self.assertEqual({c["mode"] for c in cases}, set(expected))
+        for case in cases:
+            with self.subTest(case["name"]):
+                for path, text in ((base, case["base"]), (local, case["local"])):
+                    if text is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_text(text, encoding="utf-8")
+                run = subprocess.run(["bash", str(d / "project-exec"), "1", "true"], capture_output=True, text=True)
+                self.assertEqual((run.returncode, run.stdout), expected[case["mode"]], run.stderr)
 
     # the shared grammar
     def test_the_record_grammar_matches_project_runner_case_for_case(self) -> None:
@@ -17084,6 +17126,50 @@ class ProjectExecInstallTest(unittest.TestCase):
                     self.assertTrue(any("keep-id, not fatal" in l for l in self.logged))
         bootstrap.PROJECT_EXEC_WARNINGS.clear()
         self.assertEqual(bootstrap.with_project_exec_warnings("done"), "done")
+
+    def test_an_unexpected_os_error_has_the_same_outcome_by_mode(self) -> None:
+        # raw OSErrors the install doesn't wrap: a mkdir, a chown (as root), the
+        # anchor open, the passwd read
+        points = {
+            "mkdir": (bootstrap.os, "mkdir"),
+            "open": (bootstrap.os, "open"),
+            "read": (bootstrap.os, "read"),
+            "fstat": (bootstrap.os, "fstat"),
+        }
+        for point, (module, attr) in points.items():
+            for err in (errno.EACCES, errno.ENOSPC):
+                for mode, fatal in [("keep-id", False), ("separate", True), ("invalid", True)]:
+                    with self.subTest(point=point, err=err, mode=mode):
+                        shutil.rmtree(Path(self.home) / "cocalc-host", ignore_errors=True)
+                        cfg = replace(self.cfg, project_runtime_uid_mode=mode)
+                        with mock.patch.object(module, attr, side_effect=OSError(err, "injected")):
+                            if fatal:
+                                with self.assertRaises(bootstrap.ProjectExecInstallError):
+                                    REAL_PROJECT_EXEC_STEP(cfg, **self.kwargs())
+                            else:
+                                REAL_PROJECT_EXEC_STEP(cfg, **self.kwargs())
+                                self.assertEqual(len(bootstrap.PROJECT_EXEC_WARNINGS), 1)
+                                self.assertTrue(
+                                    bootstrap.PROJECT_EXEC_WARNINGS[0].startswith("project-exec-install:")
+                                )
+        bootstrap.PROJECT_EXEC_WARNINGS.clear()
+
+    def test_a_chown_error_has_the_same_outcome_by_mode(self) -> None:
+        # as root the walk chowns what it creates; simulate root for that call
+        for mode, fatal in [("keep-id", False), ("separate", True)]:
+            with self.subTest(mode):
+                shutil.rmtree(Path(self.home) / "cocalc-host", ignore_errors=True)
+                cfg = replace(self.cfg, project_runtime_uid_mode=mode)
+                with mock.patch.object(bootstrap.os, "geteuid", return_value=0), mock.patch.object(
+                    bootstrap.os, "fchown", side_effect=OSError(errno.EPERM, "injected")
+                ):
+                    if fatal:
+                        with self.assertRaises(bootstrap.ProjectExecInstallError):
+                            REAL_PROJECT_EXEC_STEP(cfg, **self.kwargs())
+                    else:
+                        REAL_PROJECT_EXEC_STEP(cfg, **self.kwargs())
+                        self.assertEqual(len(bootstrap.PROJECT_EXEC_WARNINGS), 1)
+        bootstrap.PROJECT_EXEC_WARNINGS.clear()
 
     def test_every_installing_scope_runs_the_step_and_environment_does_not(self) -> None:
         self.assertIn("project_exec_step(cfg)", inspect.getsource(bootstrap.write_helpers))
