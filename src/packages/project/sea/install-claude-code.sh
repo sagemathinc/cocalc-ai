@@ -15,7 +15,7 @@ ARCH="${1:?architecture required}"
 DEST="${2:?destination required}"
 OS="linux"
 CLAUDE_VERSION="0.113.0"
-CLAUDE_INTEGRITY="sha512-Uec78bLVFgzXrJMxzg8b5r3WkgIEeo+yv2MrQBTAEXFK5E4Jzzd1XPbN3Khsd9EFIewWkbVOZ5PeStdPykaCHQ=="
+CLAUDE_INTEGRITY="sha512-fXX8ulGhIg8qHNsy8iQgPV1ZtISwUSqIAmc0/CN2CgiAeMP1wOn0xbzwwOIKLXqoiNoOkvreT2dqvMhwSFKClw=="
 
 case "$ARCH" in
   amd64) NPM_CPU="x64" ;;

@@ -59,7 +59,7 @@ export const CLAUDE_CODE_QUALIFICATION: QualifiedHarnessCandidate = {
       "sha512-fXX8ulGhIg8qHNsy8iQgPV1ZtISwUSqIAmc0/CN2CgiAeMP1wOn0xbzwwOIKLXqoiNoOkvreT2dqvMhwSFKClw==",
     gitHead: "764fb84f9f668dc1b490aa726ee982c1e53ccd7e",
     node: ">=22",
-    supersededVersions: ["0.81.1", "0.85.1", "0.113.0"],
+    supersededVersions: ["0.81.1", "0.85.1", "0.93.0"],
   },
   launch: {
     binary: "claude-agent-acp",

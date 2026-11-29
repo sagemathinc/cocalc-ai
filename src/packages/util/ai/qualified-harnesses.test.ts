@@ -49,3 +49,32 @@ test("candidate IDs and package coordinates are unique", () => {
     ).size,
   ).toBe(QUALIFIED_HARNESS_CANDIDATES.length);
 });
+
+test("the superseded versions never include the current pin", () => {
+  const { version, supersededVersions = [] } = CLAUDE_CODE_QUALIFICATION.package;
+  expect(supersededVersions).not.toContain(version);
+  expect(supersededVersions).toContain("0.93.0");
+});
+
+test("the tools installer pins the catalog's version and integrity", () => {
+  // The installer refuses a lockfile entry that differs from the catalog,
+  // so all three must name the same package identity.
+  const { readFileSync } = require("node:fs");
+  const { join } = require("node:path");
+  const installer = readFileSync(
+    join(__dirname, "../../project/sea/install-claude-code.sh"),
+    "utf8",
+  );
+  const lock = JSON.parse(
+    readFileSync(
+      join(__dirname, "../../project/managed-harnesses/package-lock.json"),
+      "utf8",
+    ),
+  );
+  const { version, integrity } = CLAUDE_CODE_QUALIFICATION.package;
+  expect(installer).toContain(`CLAUDE_VERSION="${version}"\n`);
+  expect(installer).toContain(`CLAUDE_INTEGRITY="${integrity}"\n`);
+  expect(
+    lock.packages["node_modules/@agentclientprotocol/claude-agent-acp"],
+  ).toMatchObject({ version, integrity });
+});
