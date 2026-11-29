@@ -57,6 +57,9 @@ import {
   REAL_RUNTIME_FILE_DEPS,
   requireOciRuntimeForStart,
   resetOciRuntimeState,
+  resetOciRuntimeScan,
+  scanRunningContainers,
+  ociRuntimeUnpinnedContainers,
   runtimeOverrideReason,
   stopMismatchedContainer,
   verifyStartedRuntime,
@@ -64,6 +67,8 @@ import {
   type FileIdentity,
   type PathFacts,
   type ProcSnapshot,
+  type PostStartDeps,
+  type RunningContainer,
   type RuntimeFileDeps,
 } from "./oci-runtime";
 
@@ -102,7 +107,12 @@ function memoryStore() {
     probe: () => {},
   };
 }
-beforeEach(() => setOciRuntimeQuarantineStore(memoryStore()));
+beforeEach(async () => {
+  setOciRuntimeQuarantineStore(memoryStore());
+  // a host whose running containers were judged (none running), unless a
+  // test resets it
+  resetOciRuntimeScan(true);
+});
 const D = "d".repeat(64);
 const ID: FileIdentity = {
   dev: "1",
@@ -1170,6 +1180,8 @@ describe("the quarantine survives a daemon restart", () => {
         gate: require("@cocalc/backend/podman/launch-policy"),
       };
     });
+    // its running containers judged (none running)
+    mods.oci.resetOciRuntimeScan(true);
     return mods as {
       oci: typeof import("./oci-runtime");
       gate: typeof import("@cocalc/backend/podman/launch-policy");
@@ -1314,6 +1326,8 @@ describe("the quarantine store is exact, and a failed write holds the host", () 
         gate: require("@cocalc/backend/podman/launch-policy"),
       };
     });
+    // its running containers judged (none running)
+    mods.oci.resetOciRuntimeScan(true);
     return mods as {
       oci: typeof import("./oci-runtime");
       gate: typeof import("@cocalc/backend/podman/launch-policy");
@@ -1708,5 +1722,145 @@ describe("the quarantine store is exact, and a failed write holds the host", () 
       }),
     ).toThrow(/not a valid quarantine entry/);
     expect(validQuarantineEntry(good, id)).toBe(true);
+  });
+});
+
+describe("the running containers of a separate host", () => {
+  const id = "11111111-2222-4333-8444-555555555555";
+  const name = `project-${id}`;
+  const pinned = capturedConmonArgv();
+  const bare = `${readFileSync(
+    join(
+      __dirname,
+      "fixtures",
+      "conmon-argv-sepuid1-bare-start-podman586-scrubbed.txt",
+    ),
+  )}`
+    .slice(0, -1)
+    .split("\n");
+  // conmon 500 with the given argv (undefined: unreadable), init 600 its child
+  const depsWith = (conmonArgv: string[] | undefined): PostStartDeps => ({
+    readProc: async (pid) =>
+      pid === 600
+        ? {
+            pid,
+            ppid: 500,
+            uid: 1,
+            state: "S",
+            starttime: "1001",
+            cmdline: ["/sbin/init"],
+          }
+        : conmonArgv == null
+          ? undefined
+          : {
+              pid,
+              ppid: 1,
+              uid: 3000,
+              state: "S",
+              starttime: "1000",
+              cmdline: conmonArgv,
+            },
+    runtimeFile: async () =>
+      ({ verified: true, reasons: [], hashed: false }) as any,
+    sleep: async () => {},
+    runtimeUid: 3000,
+  });
+  const running: RunningContainer[] = [
+    { name, init_pid: 600, conmon_pid: 500 },
+  ];
+  const separate = async () =>
+    await evaluateOciRuntime({
+      mode: "separate",
+      env: {},
+      deps: {
+        lstat: async () => undefined,
+      } as unknown as RuntimeFileDeps,
+    });
+
+  beforeEach(() => {
+    resetOciRuntimeState();
+    resetOciRuntimeScan();
+  });
+
+  it("before the startup scan the host refuses starts and is not separate", async () => {
+    expect(ociRuntimeUnpinnedContainers()).toBeNull();
+    expect(await separate()).toContain("unpinned-containers");
+  });
+
+  it("startup: a container not running P (a keep-id leftover) is stopped, then judged again", async () => {
+    const stop = jest.fn(async () => "yes" as const);
+    let alive = true;
+    const n = await scanRunningContainers({
+      phase: "startup",
+      list: async () => (alive ? running : []),
+      deps: depsWith(bare),
+      stop: async (r) => {
+        alive = false;
+        return await stop(r);
+      },
+    });
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(n).toBe(0);
+    expect(ociRuntimeUnpinnedContainers()).toBe(0);
+    expect(ociRuntimeReport()).toBeNull();
+    expect(await separate()).not.toContain("unpinned-containers");
+    expect(ociRuntimeReport()?.unpinned_stopped).toEqual([name]);
+    // no quarantine for these: they were started legitimately earlier
+    expect(ociRuntimeHeld()).toBe(false);
+  });
+
+  it("startup: one that can't be stopped keeps the host refusing", async () => {
+    const n = await scanRunningContainers({
+      phase: "startup",
+      list: async () => running,
+      deps: depsWith(bare),
+      stop: async () => "unknown",
+    });
+    expect(n).toBe(1);
+    expect(await separate()).toContain("unpinned-containers");
+    expect(ociRuntimeReport()?.unpinned_containers).toBe(1);
+  });
+
+  it("a container running P is left alone, in either phase", async () => {
+    for (const phase of ["startup", "periodic"] as const) {
+      const stop = jest.fn(async () => "yes" as const);
+      expect(
+        await scanRunningContainers({
+          phase,
+          list: async () => running,
+          deps: depsWith(pinned),
+          stop,
+        }),
+      ).toBe(0);
+      expect(stop).not.toHaveBeenCalled();
+    }
+    expect(ociRuntimeHeld()).toBe(false);
+  });
+
+  it("periodic: a definite mismatch is held and stopped, as after a start", async () => {
+    const stop = jest.fn(async () => "yes" as const);
+    await scanRunningContainers({
+      phase: "periodic",
+      list: async () => running,
+      deps: depsWith(bare),
+      stop,
+    });
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(ociRuntimeQuarantined(id)).toBe(true);
+    expect(await separate()).toContain("runtime-mismatch");
+  });
+
+  it("periodic: an unknown one is NOT stopped, but the host is not separate", async () => {
+    const stop = jest.fn(async () => "yes" as const);
+    const n = await scanRunningContainers({
+      phase: "periodic",
+      list: async () => running,
+      deps: depsWith(undefined),
+      stop,
+    });
+    expect(n).toBe(1);
+    expect(stop).not.toHaveBeenCalled();
+    expect(ociRuntimeHeld()).toBe(false);
+    expect(await separate()).toContain("unpinned-containers");
   });
 });

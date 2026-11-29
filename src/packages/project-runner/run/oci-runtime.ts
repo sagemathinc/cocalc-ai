@@ -90,6 +90,7 @@ export type OciRuntimeReason =
   | "runtime-mismatch"
   | "runtime-quarantine-unreadable"
   | "hold-not-persisted"
+  | "unpinned-containers"
   | "mode-invalid";
 
 export const OCI_RUNTIME_UNAVAILABLE =
@@ -815,6 +816,12 @@ export interface OciRuntimeReport {
   quarantined?: string[];
   // holds whose sentinel couldn't be written yet (the host is refused)
   hold_not_persisted?: string[];
+  // running project containers not (yet) shown to run P: the host is not
+  // separate while any remain, or before the startup scan has run
+  unpinned_containers?: number;
+  // containers the startup scan stopped (their podman record is left for
+  // the operator's `podman rm`, as after a mismatch)
+  unpinned_stopped?: string[];
 }
 
 let state: OciRuntimeReport | null = null;
@@ -1373,6 +1380,7 @@ export async function evaluateOciRuntime({
   const file = await checkRuntimeFile({ lastVerified: verifiedIdentity, deps });
   reasons.push(...file.reasons);
   reasons.push(...quarantineReasons());
+  if (!runningScanned || unpinned.size > 0) reasons.push("unpinned-containers");
   const sorted = [...new Set(reasons)].sort();
   if (sorted.length === 0) verifiedIdentity = file.identity;
   state = {
@@ -1386,6 +1394,7 @@ export async function evaluateOciRuntime({
     },
     last_start: state?.last_start ?? null,
     ...quarantineReport(),
+    ...unpinnedReport(),
   };
   logOnce(
     sorted.length === 0
@@ -1444,6 +1453,18 @@ export async function verifyStartedRuntime({
     logger.info(line);
     return result;
   }
+  logger.error(line);
+  return await holdAndStop(project_id, result, stop);
+}
+
+/** A definite or unresolved mismatch: hold the host refused, then stop the
+ * container without running any runtime. */
+async function holdAndStop(
+  project_id: string,
+  result: LastStart,
+  stop: typeof stopMismatchedContainer,
+): Promise<LastStart> {
+  const { init_pid, conmon_pid } = result;
   // Held first (the gate refuses at once), and the report says so before the
   // stop runs (the two pidfd polls can take seconds); then the stop's result.
   // If the daemon dies during the stop, the hold stays.
@@ -1461,7 +1482,6 @@ export async function verifyStartedRuntime({
   };
   quarantineProject(entry);
   publishLastStart({ ...result, matched: false }, true);
-  logger.error(line);
   const stopped = await stop(result);
   const last: LastStart = {
     ...result,
@@ -1524,3 +1544,121 @@ export const REAL_POST_START_DEPS = (): PostStartDeps => ({
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   runtimeUid: process.getuid?.() ?? -1,
 });
+
+// ---------------------------------------------------------------------------
+// the running containers of a separate host
+
+/** A running project container, as podman reports it. */
+export interface RunningContainer {
+  name: string;
+  init_pid: number;
+  conmon_pid: number;
+}
+
+// Until the startup scan has run, a separate host can't know that every
+// running container runs P, so it refuses starts ("unpinned-containers").
+let runningScanned = false;
+// running containers not shown to run P, by name
+let unpinned = new Map<string, LastStart>();
+let unpinnedStopped: string[] = [];
+
+function unpinnedReport(): Pick<
+  OciRuntimeReport,
+  "unpinned_containers" | "unpinned_stopped"
+> {
+  return {
+    ...(!runningScanned || unpinned.size > 0
+      ? { unpinned_containers: unpinned.size }
+      : {}),
+    ...(unpinnedStopped.length
+      ? { unpinned_stopped: [...unpinnedStopped] }
+      : {}),
+  };
+}
+
+/** Running project containers not shown to run P (null before the startup
+ * scan has run). */
+export function ociRuntimeUnpinnedContainers(): number | null {
+  return runningScanned ? unpinned.size : null;
+}
+
+const PROJECT_CONTAINER_NAME =
+  /^project-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+
+/**
+ * Judge every running project container of a separate host (the post-start
+ * check, run on each), at daemon startup and at each evaluation.
+ * - startup (after a mode switch: containers started earlier may run another
+ *   runtime): each one not matched is stopped without running any runtime,
+ *   and left for the operator's `podman rm`; then all are judged again.
+ * - periodic: a definite mismatch is held and stopped as after a start; an
+ *   unknown one is not stopped (a judge error could hit every container),
+ *   but the host stays not separate.
+ * While any remains, the host refuses starts ("unpinned-containers").
+ */
+export async function scanRunningContainers({
+  phase,
+  list,
+  deps,
+  stop = stopMismatchedContainer,
+}: {
+  phase: "startup" | "periodic";
+  list: () => Promise<RunningContainer[]>;
+  deps: PostStartDeps;
+  stop?: typeof stopMismatchedContainer;
+}): Promise<number> {
+  const judge = async (c: RunningContainer) =>
+    await checkStartedRuntime({
+      init_pid: c.init_pid,
+      conmon_pid: c.conmon_pid,
+      container_name: c.name,
+      deps,
+    });
+  let containers = await list();
+  const next = new Map<string, LastStart>();
+  if (phase === "startup") {
+    for (const c of containers) {
+      const result = await judge(c);
+      if (result.matched === true) continue;
+      const stopped = await stop(result);
+      unpinnedStopped = [...new Set([...unpinnedStopped, c.name])];
+      logger.warn(
+        `oci-runtime: stopped a container not shown to run P matched=${result.matched} reason=${result.reason ?? "unknown"} container_stopped=${stopped} container=${c.name}`,
+      );
+    }
+    containers = await list();
+    for (const c of containers) {
+      const result = await judge(c);
+      if (result.matched !== true) next.set(c.name, result);
+    }
+  } else {
+    for (const c of containers) {
+      const result = await judge(c);
+      if (result.matched === true) continue;
+      const id = PROJECT_CONTAINER_NAME.exec(c.name)?.[1];
+      if (result.matched === false && id != null) {
+        logger.error(
+          `oci-runtime: running container matched=false reason=${result.reason ?? "unknown"} project=${id}`,
+        );
+        await holdAndStop(id, result, stop);
+      } else {
+        next.set(c.name, result);
+      }
+    }
+  }
+  unpinned = next;
+  runningScanned = true;
+  if (next.size > 0)
+    logOnce(
+      `oci-runtime: refused reason=unpinned-containers count=${next.size}`,
+      "error",
+    );
+  return next.size;
+}
+
+/** Tests: forget the scans (or, scanned, as after one that found nothing). */
+export function resetOciRuntimeScan(scanned = false): void {
+  runningScanned = scanned;
+  unpinned = new Map();
+  unpinnedStopped = [];
+}

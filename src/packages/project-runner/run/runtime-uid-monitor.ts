@@ -14,8 +14,13 @@ project starts.
 
 At daemon startup on a host configured for separate (or misconfigured), side
 containers left from an earlier mode are stopped: they would run project
-code as the host-services uid. Projects are never stopped here; they are left
-to the operator's drain (see the transition label in runtime-host.ts).
+code as the host-services uid. On a separate host every running project
+container is then judged like a start (oci-runtime.ts scanRunningContainers):
+at startup the ones not shown to run the pinned runtime are stopped (without
+running any runtime); at each evaluation a definite mismatch is held and
+stopped as after a start, and an unknown one keeps the host from starting
+projects until it resolves. The operator still drains before a mode switch
+(see the transition label in runtime-host.ts); this is the backstop.
 */
 
 import { join } from "node:path";
@@ -23,7 +28,12 @@ import getLogger from "@cocalc/backend/logger";
 import { configuredContainerRuntimeCurrent } from "@cocalc/backend/podman/env";
 import { podman } from "@cocalc/backend/podman";
 import { SHARED_BROWSER_APP_ID } from "@cocalc/util/shared-browser";
-import { evaluateOciRuntime } from "./oci-runtime";
+import {
+  evaluateOciRuntime,
+  REAL_POST_START_DEPS,
+  scanRunningContainers,
+  type RunningContainer,
+} from "./oci-runtime";
 import { hostRuntimeUidMode } from "./podman-launch";
 import {
   noteRuntimeUidCheck,
@@ -160,6 +170,71 @@ export async function evaluateOciRuntimeNow(): Promise<void> {
   }
 }
 
+/** The host's running project containers with their init and conmon pids
+ * (ps and inspect only: both run even while a container is quarantined). */
+export async function listRunningProjectContainers(): Promise<
+  RunningContainer[]
+> {
+  const { stdout } = await podman(
+    ["ps", "--filter", "name=^project-", "--format", "{{.Names}}"],
+    { timeout: 30 },
+  );
+  const names = `${stdout ?? ""}`
+    .split("\n")
+    .map((x) => x.trim())
+    .filter((x) => x.startsWith("project-"));
+  const out: RunningContainer[] = [];
+  for (const name of names) {
+    let pids = "";
+    try {
+      pids = `${
+        (
+          await podman(
+            [
+              "inspect",
+              "--format",
+              "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}",
+              name,
+            ],
+            { timeout: 30 },
+          )
+        ).stdout ?? ""
+      }`.trim();
+    } catch {
+      // gone meanwhile
+      continue;
+    }
+    const [running, init, conmon] = pids.split("|");
+    if (running !== "true") continue;
+    // unreadable pids are kept as 0: the judge reports them unknown
+    out.push({
+      name,
+      init_pid: Number.isInteger(Number(init)) ? Number(init) : 0,
+      conmon_pid: Number.isInteger(Number(conmon)) ? Number(conmon) : 0,
+    });
+  }
+  return out;
+}
+
+/** Judge the running project containers of a separate host; never throws
+ * (a failed listing leaves the host refusing starts). */
+export async function scanRunningContainersNow(
+  phase: "startup" | "periodic",
+): Promise<void> {
+  if (hostRuntimeUidMode().state !== "separate") return;
+  try {
+    await scanRunningContainers({
+      phase,
+      list: listRunningProjectContainers,
+      deps: REAL_POST_START_DEPS(),
+    });
+  } catch (err) {
+    logger.warn("judging the running project containers failed", {
+      err: `${err}`,
+    });
+  }
+}
+
 /** Stop side containers left from an earlier mode (daemon startup only). */
 export async function stopLeftoverSideContainers({
   list = async () =>
@@ -223,8 +298,13 @@ export function serialRunner(run: () => Promise<void>): () => Promise<void> {
 
 let timer: ReturnType<typeof setInterval> | undefined;
 
+let startupScanned = false;
 const tick = serialRunner(async () => {
   await evaluateRuntimeUidMode();
+  // the startup scan once, then the periodic one; before the evaluation, so
+  // the report and the start gate see its result
+  await scanRunningContainersNow(startupScanned ? "periodic" : "startup");
+  startupScanned = true;
   await evaluateOciRuntimeNow();
   await runRuntimeUidCheck();
 });

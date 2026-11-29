@@ -3,8 +3,14 @@ import {
   isSideContainerName,
   serialRunner,
   pastaBinaries,
+  scanRunningContainersNow,
   stopLeftoverSideContainers,
 } from "./runtime-uid-monitor";
+
+jest.mock("@cocalc/backend/podman", () => ({
+  ...jest.requireActual("@cocalc/backend/podman"),
+  podman: jest.fn(async () => ({ stdout: "", stderr: "", exit_code: 0 })),
+}));
 
 const P = "11111111-2222-4333-8444-555555555555";
 
@@ -136,5 +142,22 @@ describe("completeScan", () => {
       scans: 1,
     });
     expect(scan).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the running project containers' scan", () => {
+  const saved = process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+  afterEach(() => {
+    if (saved == null) delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+    else process.env.COCALC_PROJECT_RUNTIME_UID_MODE = saved;
+  });
+
+  it("keep-id: no scan at all (podman is never asked)", async () => {
+    delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+    const podman = jest.requireMock("@cocalc/backend/podman").podman;
+    podman.mockClear();
+    await scanRunningContainersNow("startup");
+    await scanRunningContainersNow("periodic");
+    expect(podman).not.toHaveBeenCalled();
   });
 });
