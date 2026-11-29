@@ -419,6 +419,49 @@ describe("conmon's argv", () => {
     });
   });
 
+  // The same host after the fix: the daemon starts with "--runtime P", and
+  // both runtime paths are P. Exec conmons (captured with a direct podman
+  // exec, without and with "--runtime P") show the same rule for an exec's
+  // cleanup, which is why the wrappers pin exec too.
+  const sepuid1 = (name: string, sha: string) => {
+    const bytes = readFileSync(
+      join(
+        __dirname,
+        "fixtures",
+        `conmon-argv-sepuid1-${name}-podman586-scrubbed.txt`,
+      ),
+    );
+    expect(
+      require("node:crypto").createHash("sha256").update(bytes).digest("hex"),
+    ).toBe(sha);
+    return `${bytes}`.slice(0, -1).split("\n").slice(1);
+  };
+  const exitArgsOf = (argv: string[]) =>
+    argv.flatMap((a, i) => (a === "--exit-command-arg" ? [argv[i + 1]] : []));
+
+  it("a live pinned start matches: -r and the cleanup are both P", () => {
+    const argv = sepuid1(
+      "pinned-start",
+      "2d81afc4ea5f3ef5af26f4e5a10543487013fc8aa822ab8586feab0f0451983a",
+    );
+    expect(judge(argv)).toEqual({ matched: true, runtime: P });
+  });
+
+  it("an exec's cleanup follows the exec's own --runtime too", () => {
+    const bare = sepuid1(
+      "exec-bare",
+      "a3ab8090ffc562b4c50faba6f073e6492383f8ff946bc08ad7d64c916f7680fb",
+    );
+    const pinned = sepuid1(
+      "exec-pinned",
+      "207696fd71026db1500e89586d70ba295226381607e7b99e12f1224b6bd48fa4",
+    );
+    for (const argv of [bare, pinned])
+      expect(argv[argv.indexOf("-r") + 1]).toBe(P);
+    expect(exitCommandRuntime(exitArgsOf(bare), P)).toBe("mismatch");
+    expect(exitCommandRuntime(exitArgsOf(pinned), P)).toBe("ok");
+  });
+
   it("matches the real argv (podman 5.8.6, conmon 2.2.1) with P", () => {
     expect(judge(argv)).toEqual({ matched: true, runtime: P });
     // conmon's own --runtime-arg and the cleanup's --runtime are not counted
