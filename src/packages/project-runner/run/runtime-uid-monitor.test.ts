@@ -3,9 +3,14 @@ import {
   isSideContainerName,
   serialRunner,
   pastaBinaries,
+  containerScanner,
   scanRunningContainersNow,
   stopLeftoverSideContainers,
 } from "./runtime-uid-monitor";
+import {
+  ociRuntimeUnpinnedContainers,
+  resetOciRuntimeScan,
+} from "./oci-runtime";
 
 jest.mock("@cocalc/backend/podman", () => ({
   ...jest.requireActual("@cocalc/backend/podman"),
@@ -150,6 +155,45 @@ describe("the running project containers' scan", () => {
   afterEach(() => {
     if (saved == null) delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
     else process.env.COCALC_PROJECT_RUNTIME_UID_MODE = saved;
+  });
+
+  it("separate: a failed first listing leaves the inventory unknown and does not use up the startup phase", async () => {
+    process.env.COCALC_PROJECT_RUNTIME_UID_MODE = "separate";
+    resetOciRuntimeScan();
+    const ok = await scanRunningContainersNow("startup", {
+      list: async () => {
+        throw Error("podman ps failed");
+      },
+    });
+    expect(ok).toBe(false);
+    expect(ociRuntimeUnpinnedContainers()).toBeNull();
+    const phases: string[] = [];
+    const results = [false, true, true];
+    const scan = containerScanner(async (phase) => {
+      phases.push(phase);
+      return results.shift()!;
+    });
+    await scan();
+    await scan();
+    await scan();
+    expect(phases).toEqual(["startup", "startup", "periodic"]);
+  });
+
+  it("separate: a failed listing after a good scan makes the inventory unknown again (refused)", async () => {
+    process.env.COCALC_PROJECT_RUNTIME_UID_MODE = "separate";
+    resetOciRuntimeScan();
+    expect(
+      await scanRunningContainersNow("startup", { list: async () => [] }),
+    ).toBe(true);
+    expect(ociRuntimeUnpinnedContainers()).toBe(0);
+    expect(
+      await scanRunningContainersNow("periodic", {
+        list: async () => {
+          throw Error("podman inspect failed");
+        },
+      }),
+    ).toBe(false);
+    expect(ociRuntimeUnpinnedContainers()).toBeNull();
   });
 
   it("keep-id: no scan at all (podman is never asked)", async () => {

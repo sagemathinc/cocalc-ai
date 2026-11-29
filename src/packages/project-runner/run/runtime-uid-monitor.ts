@@ -30,8 +30,10 @@ import { podman } from "@cocalc/backend/podman";
 import { SHARED_BROWSER_APP_ID } from "@cocalc/util/shared-browser";
 import {
   evaluateOciRuntime,
+  markOciRuntimeScanUnknown,
   REAL_POST_START_DEPS,
   scanRunningContainers,
+  type PostStartDeps,
   type RunningContainer,
 } from "./oci-runtime";
 import { hostRuntimeUidMode } from "./podman-launch";
@@ -216,22 +218,29 @@ export async function listRunningProjectContainers(): Promise<
   return out;
 }
 
-/** Judge the running project containers of a separate host; never throws
- * (a failed listing leaves the host refusing starts). */
+/** Judge the running project containers of a separate host; never throws.
+ * A failed listing or judge makes the inventory unknown (the host refuses
+ * starts) and returns false, so the startup phase is not used up by it. */
 export async function scanRunningContainersNow(
   phase: "startup" | "periodic",
-): Promise<void> {
-  if (hostRuntimeUidMode().state !== "separate") return;
+  {
+    list = listRunningProjectContainers,
+    deps = REAL_POST_START_DEPS,
+  }: {
+    list?: () => Promise<RunningContainer[]>;
+    deps?: () => PostStartDeps;
+  } = {},
+): Promise<boolean> {
+  if (hostRuntimeUidMode().state !== "separate") return true;
   try {
-    await scanRunningContainers({
-      phase,
-      list: listRunningProjectContainers,
-      deps: REAL_POST_START_DEPS(),
-    });
+    await scanRunningContainers({ phase, list, deps: deps() });
+    return true;
   } catch (err) {
+    markOciRuntimeScanUnknown();
     logger.warn("judging the running project containers failed", {
       err: `${err}`,
     });
+    return false;
   }
 }
 
@@ -298,13 +307,24 @@ export function serialRunner(run: () => Promise<void>): () => Promise<void> {
 
 let timer: ReturnType<typeof setInterval> | undefined;
 
-let startupScanned = false;
+/** The startup scan until one completes, then the periodic one. */
+export function containerScanner(
+  scan: (
+    phase: "startup" | "periodic",
+  ) => Promise<boolean> = scanRunningContainersNow,
+): () => Promise<void> {
+  let startupScanned = false;
+  return async () => {
+    if (await scan(startupScanned ? "periodic" : "startup"))
+      startupScanned = true;
+  };
+}
+
+const scanContainers = containerScanner();
 const tick = serialRunner(async () => {
   await evaluateRuntimeUidMode();
-  // the startup scan once, then the periodic one; before the evaluation, so
-  // the report and the start gate see its result
-  await scanRunningContainersNow(startupScanned ? "periodic" : "startup");
-  startupScanned = true;
+  // before the evaluation, so the report and the start gate see its result
+  await scanContainers();
   await evaluateOciRuntimeNow();
   await runRuntimeUidCheck();
 });

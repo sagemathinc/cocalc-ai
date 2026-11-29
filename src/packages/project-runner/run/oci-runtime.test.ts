@@ -58,6 +58,7 @@ import {
   requireOciRuntimeForStart,
   resetOciRuntimeState,
   resetOciRuntimeScan,
+  markOciRuntimeScanUnknown,
   scanRunningContainers,
   ociRuntimeUnpinnedContainers,
   runtimeOverrideReason,
@@ -1780,6 +1781,14 @@ describe("the running containers of a separate host", () => {
   beforeEach(() => {
     resetOciRuntimeState();
     resetOciRuntimeScan();
+  });
+
+  it("an unknown inventory (a failed listing) refuses starts again", async () => {
+    resetOciRuntimeScan(true);
+    expect(await separate()).not.toContain("unpinned-containers");
+    markOciRuntimeScanUnknown();
+    expect(ociRuntimeUnpinnedContainers()).toBeNull();
+    expect(await separate()).toContain("unpinned-containers");
   });
 
   it("before the startup scan the host refuses starts and is not separate", async () => {

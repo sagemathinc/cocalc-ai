@@ -1453,8 +1453,7 @@ export async function verifyStartedRuntime({
     logger.info(line);
     return result;
   }
-  logger.error(line);
-  return await holdAndStop(project_id, result, stop);
+  return await holdAndStop(project_id, result, stop, line);
 }
 
 /** A definite or unresolved mismatch: hold the host refused, then stop the
@@ -1463,6 +1462,8 @@ async function holdAndStop(
   project_id: string,
   result: LastStart,
   stop: typeof stopMismatchedContainer,
+  // logged once the hold is in place, before the stop
+  line: string,
 ): Promise<LastStart> {
   const { init_pid, conmon_pid } = result;
   // Held first (the gate refuses at once), and the report says so before the
@@ -1482,6 +1483,7 @@ async function holdAndStop(
   };
   quarantineProject(entry);
   publishLastStart({ ...result, matched: false }, true);
+  logger.error(line);
   const stopped = await stop(result);
   const last: LastStart = {
     ...result,
@@ -1659,10 +1661,12 @@ export async function scanRunningContainers({
       if (result.matched === true) continue;
       const id = PROJECT_CONTAINER_NAME.exec(c.name)?.[1];
       if (result.matched === false && id != null) {
-        logger.error(
+        await holdAndStop(
+          id,
+          result,
+          stop,
           `oci-runtime: running container matched=false reason=${result.reason ?? "unknown"} project=${id}`,
         );
-        await holdAndStop(id, result, stop);
       } else {
         next.set(c.name, result);
       }
@@ -1676,6 +1680,13 @@ export async function scanRunningContainers({
       "error",
     );
   return next.size;
+}
+
+/** The running containers are not known now (a listing or a judge failed):
+ * the host refuses starts until a scan completes. */
+export function markOciRuntimeScanUnknown(): void {
+  runningScanned = false;
+  unpinned = new Map();
 }
 
 /** Tests: forget the scans (or, scanned, as after one that found nothing). */
