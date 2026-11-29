@@ -10,8 +10,11 @@ import getLogger from "@cocalc/backend/logger";
 import { podmanEnv } from "@cocalc/backend/podman/env";
 import {
   checkPodmanLaunch,
+  PodmanLaunchRefused,
   type PodmanLaunchPolicy,
+  withPinnedRuntime,
 } from "@cocalc/backend/podman/launch-policy";
+import { hostRuntimeUidMode } from "./podman-launch";
 import type { SandboxExecResult } from "./sandbox-exec";
 
 const logger = getLogger("project-runner:sandbox-command-containment");
@@ -230,6 +233,18 @@ export function runContainedSandboxCommand({
   onOutput: (stream: "stdout" | "stderr", data: string) => void;
   onCleanupConfirmed?: () => void;
 }): Promise<SandboxExecResult> {
+  // The root helper runs exactly "podman exec ..." with no global options,
+  // so it can't carry the pinned runtime ("--runtime P") that an exec needs
+  // on a host that isn't keep-id: refuse there.
+  if (
+    hostRuntimeUidMode().state !== "keep-id" ||
+    withPinnedRuntime(args).length !== args.length
+  ) {
+    throw new PodmanLaunchRefused(
+      "managed-exec-unpinned",
+      "Managed commands are not available on this host yet.",
+    );
+  }
   // The root helper runs these podman args: the same launch rules apply.
   checkPodmanLaunch(args, policy);
   if (signal.aborted)
