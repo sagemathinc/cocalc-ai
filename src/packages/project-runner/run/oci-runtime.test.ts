@@ -1961,3 +1961,38 @@ describe("the running containers of a separate host", () => {
     expect(monitor).toMatch(/isSideContainerName\(x\)/);
   });
 });
+
+describe("item 4: the pin is set when the module loads, on separate hosts only", () => {
+  const saved = process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+  afterEach(() => {
+    if (saved == null) delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+    else process.env.COCALC_PROJECT_RUNTIME_UID_MODE = saved;
+  });
+  const load = () => {
+    let gate: any;
+    jest.isolateModules(() => {
+      gate = require("@cocalc/backend/podman/launch-policy");
+      require("./oci-runtime");
+    });
+    return gate;
+  };
+  it("separate: start gets --runtime P", () => {
+    process.env.COCALC_PROJECT_RUNTIME_UID_MODE = "separate";
+    expect(load().withPinnedRuntime(["start", "project-x"])).toEqual([
+      "--runtime",
+      OCI_RUNTIME_PATH,
+      "start",
+      "project-x",
+    ]);
+  });
+  it("keep-id (or unset): unchanged", () => {
+    for (const mode of ["keep-id", undefined]) {
+      if (mode == null) delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+      else process.env.COCALC_PROJECT_RUNTIME_UID_MODE = mode;
+      expect(load().withPinnedRuntime(["start", "project-x"])).toEqual([
+        "start",
+        "project-x",
+      ]);
+    }
+  });
+});
