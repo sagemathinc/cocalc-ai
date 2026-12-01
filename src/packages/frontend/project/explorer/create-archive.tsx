@@ -148,21 +148,15 @@ export async function createArchive({ path, files, target, format, actions }) {
   );
   try {
     await fs.rm(tmpPath, { force: true });
-    const output = await fs.ouch(["compress", ...files, tmpPath], {
-      timeout: ARCHIVE_TIMEOUT_MS,
+    const output = await compressInProject({
+      project_id: actions.project_id,
+      files,
+      out: tmpPath,
     });
-    const stderr = Buffer.from(output.stderr ?? Buffer.alloc(0)).toString();
-    if (output.truncated) {
+    if (output.exit_code) {
       throw Error(
-        stderr ||
-          `Archive creation exceeded the ${Math.round(
-            ARCHIVE_TIMEOUT_MS / 60_000,
-          )} minute timeout.`,
-      );
-    }
-    if (output.code) {
-      throw Error(
-        stderr || `Archive creation failed with code ${output.code}.`,
+        output.stderr ||
+          `Archive creation failed with code ${output.exit_code}.`,
       );
     }
     await fs.rename(tmpPath, finalPath);
@@ -175,6 +169,27 @@ export async function createArchive({ path, files, target, format, actions }) {
     }
     throw err;
   }
+}
+
+// ouch runs inside the running project, as the project's own user, like the
+// archive editor's extract; relative paths are relative to the home directory.
+async function compressInProject({
+  project_id,
+  files,
+  out,
+}: {
+  project_id: string;
+  files: string[];
+  out: string;
+}) {
+  return await webapp_client.exec({
+    project_id,
+    path: "",
+    command: "ouch",
+    args: ["compress", "--yes", "--quiet", "--", ...files, out],
+    err_on_exit: false,
+    timeout: ARCHIVE_TIMEOUT_MS / 1000,
+  });
 }
 
 export async function createDownloadArchive({

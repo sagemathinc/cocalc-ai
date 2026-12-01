@@ -9,9 +9,11 @@ import {
 } from "./create-archive";
 
 const ensureProjectScratchVolume = jest.fn();
+const exec = jest.fn();
 
 jest.mock("@cocalc/frontend/webapp-client", () => ({
   webapp_client: {
+    exec: (...args: any[]) => exec(...args),
     conat_client: {
       hub: {
         projects: {
@@ -27,13 +29,35 @@ describe("createArchive", () => {
   beforeEach(() => {
     ensureProjectScratchVolume.mockReset();
     ensureProjectScratchVolume.mockResolvedValue(undefined);
+    exec.mockReset();
+    exec.mockResolvedValue({ stdout: "", stderr: "", exit_code: 0 });
   });
 
+  function expectCompressInProject(files: string[], out: RegExp) {
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(exec).toHaveBeenCalledWith({
+      project_id: "project-1",
+      path: "",
+      command: "ouch",
+      args: [
+        "compress",
+        "--yes",
+        "--quiet",
+        "--",
+        ...files,
+        expect.stringMatching(out),
+      ],
+      err_on_exit: false,
+      timeout: ARCHIVE_TIMEOUT_MS / 1000,
+    });
+  }
+
   it("normalizes zip archive targets so existing archive suffixes do not produce invalid paths", async () => {
-    const ouch = jest.fn(async () => ({ code: 0, stderr: Buffer.alloc(0) }));
+    const ouch = jest.fn();
     const rename = jest.fn(async () => undefined);
     const rm = jest.fn(async () => undefined);
     const actions = {
+      project_id: "project-1",
       fs: () => ({ ouch, rename, rm }),
     };
 
@@ -45,18 +69,11 @@ describe("createArchive", () => {
       actions,
     });
 
-    expect(ouch).toHaveBeenCalledWith(
-      [
-        "compress",
-        "cowasm.tar",
-        expect.stringMatching(
-          /^\/btrfs\/project-1\/\.cocalc-archive-.*-cowasm\.zip$/,
-        ),
-      ],
-      {
-        timeout: ARCHIVE_TIMEOUT_MS,
-      },
+    expectCompressInProject(
+      ["cowasm.tar"],
+      /^\/btrfs\/project-1\/\.cocalc-archive-.*-cowasm\.zip$/,
     );
+    expect(ouch).not.toHaveBeenCalled();
     expect(rename).toHaveBeenCalledWith(
       expect.stringMatching(
         /^\/btrfs\/project-1\/\.cocalc-archive-.*-cowasm\.zip$/,
@@ -67,10 +84,11 @@ describe("createArchive", () => {
   });
 
   it("preserves ordinary dotted target names when adding an archive suffix", async () => {
-    const ouch = jest.fn(async () => ({ code: 0, stderr: Buffer.alloc(0) }));
+    const ouch = jest.fn();
     const rename = jest.fn(async () => undefined);
     const rm = jest.fn(async () => undefined);
     const actions = {
+      project_id: "project-1",
       fs: () => ({ ouch, rename, rm }),
     };
 
@@ -82,18 +100,11 @@ describe("createArchive", () => {
       actions,
     });
 
-    expect(ouch).toHaveBeenCalledWith(
-      [
-        "compress",
-        "report.md",
-        expect.stringMatching(
-          /^\/btrfs\/project-1\/\.cocalc-archive-.*-release\.v1\.zip$/,
-        ),
-      ],
-      {
-        timeout: ARCHIVE_TIMEOUT_MS,
-      },
+    expectCompressInProject(
+      ["report.md"],
+      /^\/btrfs\/project-1\/\.cocalc-archive-.*-release\.v1\.zip$/,
     );
+    expect(ouch).not.toHaveBeenCalled();
     expect(rename).toHaveBeenCalledWith(
       expect.stringMatching(
         /^\/btrfs\/project-1\/\.cocalc-archive-.*-release\.v1\.zip$/,
@@ -102,16 +113,42 @@ describe("createArchive", () => {
     );
   });
 
-  it("cleans up the temporary archive and reports truncated commands as failures", async () => {
-    const ouch = jest.fn(async () => ({
-      code: 0,
-      stderr: Buffer.from("timeout"),
-      truncated: true,
-    }));
+  it("cleans up the temporary archive and reports a failed compress", async () => {
+    exec.mockResolvedValue({ stdout: "", stderr: "disk full", exit_code: 1 });
     const rename = jest.fn(async () => undefined);
     const rm = jest.fn(async () => undefined);
     const actions = {
-      fs: () => ({ ouch, rename, rm }),
+      project_id: "project-1",
+      fs: () => ({ rename, rm }),
+    };
+
+    await expect(
+      createArchive({
+        path: "/btrfs/project-1",
+        files: ["big"],
+        target: "backup",
+        format: "tar.gz",
+        actions,
+      }),
+    ).rejects.toThrow("disk full");
+
+    expect(rename).not.toHaveBeenCalled();
+    expect(rm).toHaveBeenCalledTimes(2);
+    expect(rm).toHaveBeenLastCalledWith(
+      expect.stringMatching(
+        /^\/btrfs\/project-1\/\.cocalc-archive-.*-backup\.tar\.gz$/,
+      ),
+      { force: true },
+    );
+  });
+
+  it("cleans up the temporary archive when the project exec itself fails", async () => {
+    exec.mockRejectedValue(new Error("timeout"));
+    const rename = jest.fn(async () => undefined);
+    const rm = jest.fn(async () => undefined);
+    const actions = {
+      project_id: "project-1",
+      fs: () => ({ rename, rm }),
     };
 
     await expect(
@@ -135,7 +172,7 @@ describe("createArchive", () => {
   });
 
   it("creates download archives in project scratch storage", async () => {
-    const ouch = jest.fn(async () => ({ code: 0, stderr: Buffer.alloc(0) }));
+    const ouch = jest.fn();
     const rename = jest.fn(async () => undefined);
     const rm = jest.fn(async () => undefined);
     const onProgress = jest.fn();
@@ -160,6 +197,11 @@ describe("createArchive", () => {
     expect(ensureProjectScratchVolume).toHaveBeenCalledWith({
       project_id: "project-1",
     });
+    expectCompressInProject(
+      ["a", "b"],
+      /^\/tmp\/\.cocalc-archive-.*-\.cocalc-download-archive-.*-selection\.zip$/,
+    );
+    expect(ouch).not.toHaveBeenCalled();
     expect(rename).toHaveBeenCalledWith(
       expect.stringMatching(
         /^\/tmp\/\.cocalc-archive-.*-\.cocalc-download-archive-.*-selection\.zip$/,
@@ -178,7 +220,7 @@ describe("createArchive", () => {
   });
 
   it("sanitizes download archive filenames but preserves the requested suffix", async () => {
-    const ouch = jest.fn(async () => ({ code: 0, stderr: Buffer.alloc(0) }));
+    const ouch = jest.fn();
     const rename = jest.fn(async () => undefined);
     const rm = jest.fn(async () => undefined);
     const actions = {
