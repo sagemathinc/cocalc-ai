@@ -192,6 +192,41 @@ async function compressInProject({
   });
 }
 
+// The host filesystem's /tmp is the project's scratch volume, but inside the
+// project /tmp is that volume only if it existed when the project started.
+// The archive is written inside the project and renamed on the host, so both
+// must see the same /tmp.
+async function assertProjectTmpIsScratch(actions) {
+  const fs = actions.fs();
+  const marker = join(
+    DOWNLOAD_ARCHIVE_PATH,
+    `${TEMPORARY_DOWNLOAD_ARCHIVE_PREFIX}check-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2)}`,
+  );
+  await fs.writeFile(marker, "");
+  try {
+    const output = await webapp_client.exec({
+      project_id: actions.project_id,
+      path: "",
+      command: "/usr/bin/test",
+      args: ["-e", marker],
+      err_on_exit: false,
+    });
+    if (output.exit_code) {
+      throw Error(
+        "Downloading as an archive needs the project's scratch storage in /tmp, which this project does not see yet. Restart the project and try again.",
+      );
+    }
+  } finally {
+    try {
+      await fs.rm(marker, { force: true });
+    } catch {
+      // Best effort; stale markers are removed with stale download archives.
+    }
+  }
+}
+
 export async function createDownloadArchive({
   files,
   target,
@@ -201,6 +236,7 @@ export async function createDownloadArchive({
 }) {
   onProgress?.("scratch");
   await ensureProjectScratchVolume(actions.project_id);
+  await assertProjectTmpIsScratch(actions);
   onProgress?.("cleanup");
   await removeStaleDownloadArchives({ actions });
   const filename = getSafeDownloadArchiveFilename(target, format);

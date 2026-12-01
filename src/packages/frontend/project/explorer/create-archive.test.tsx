@@ -34,7 +34,9 @@ describe("createArchive", () => {
   });
 
   function expectCompressInProject(files: string[], out: RegExp) {
-    expect(exec).toHaveBeenCalledTimes(1);
+    expect(
+      exec.mock.calls.filter(([opts]) => opts.command === "ouch"),
+    ).toHaveLength(1);
     expect(exec).toHaveBeenCalledWith({
       project_id: "project-1",
       path: "",
@@ -199,10 +201,11 @@ describe("createArchive", () => {
     const ouch = jest.fn();
     const rename = jest.fn(async () => undefined);
     const rm = jest.fn(async () => undefined);
+    const writeFile = jest.fn(async () => undefined);
     const onProgress = jest.fn();
     const actions = {
       project_id: "project-1",
-      fs: () => ({ ouch, rename, rm }),
+      fs: () => ({ ouch, rename, rm, writeFile }),
     };
 
     const archive = await createDownloadArchive({
@@ -221,6 +224,19 @@ describe("createArchive", () => {
     expect(ensureProjectScratchVolume).toHaveBeenCalledWith({
       project_id: "project-1",
     });
+    expect(writeFile).toHaveBeenCalledWith(
+      expect.stringMatching(/^\/tmp\/\.cocalc-download-archive-check-/),
+      "",
+    );
+    const marker = writeFile.mock.calls[0][0];
+    expect(exec).toHaveBeenCalledWith({
+      project_id: "project-1",
+      path: "",
+      command: "/usr/bin/test",
+      args: ["-e", marker],
+      err_on_exit: false,
+    });
+    expect(rm).toHaveBeenCalledWith(marker, { force: true });
     expectCompressInProject(
       ["a", "b"],
       /^\/tmp\/\.cocalc-archive-.*-\.cocalc-download-archive-.*-selection\.zip$/,
@@ -243,13 +259,47 @@ describe("createArchive", () => {
     expect(archive.path).toContain(".cocalc-download-archive-");
   });
 
+  it("refuses a download archive when the project does not see the scratch /tmp", async () => {
+    exec.mockImplementation(async (opts) => ({
+      stdout: "",
+      stderr: "",
+      exit_code: opts.command === "/usr/bin/test" ? 1 : 0,
+    }));
+    const rename = jest.fn(async () => undefined);
+    const rm = jest.fn(async () => undefined);
+    const writeFile = jest.fn(async () => undefined);
+    const readdir = jest.fn(async () => []);
+    const actions = {
+      project_id: "project-1",
+      fs: () => ({ rename, rm, writeFile, readdir }),
+    };
+
+    await expect(
+      createDownloadArchive({
+        files: ["a"],
+        target: "selection",
+        format: "zip",
+        actions,
+      }),
+    ).rejects.toThrow("Restart the project");
+
+    const marker = writeFile.mock.calls[0][0];
+    expect(rm).toHaveBeenCalledWith(marker, { force: true });
+    expect(
+      exec.mock.calls.filter(([opts]) => opts.command === "ouch"),
+    ).toHaveLength(0);
+    expect(readdir).not.toHaveBeenCalled();
+    expect(rename).not.toHaveBeenCalled();
+  });
+
   it("sanitizes download archive filenames but preserves the requested suffix", async () => {
     const ouch = jest.fn();
     const rename = jest.fn(async () => undefined);
     const rm = jest.fn(async () => undefined);
+    const writeFile = jest.fn(async () => undefined);
     const actions = {
       project_id: "project-1",
-      fs: () => ({ ouch, rename, rm }),
+      fs: () => ({ ouch, rename, rm, writeFile }),
     };
 
     const archive = await createDownloadArchive({
