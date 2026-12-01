@@ -95,7 +95,10 @@ jest.mock("@cocalc/project-runner/run/podman", () => ({
   projectSecretsHostPath: () => "/project-secrets",
   forceKillContainerProcesses: (...args) => mockForceKill(...args),
   projectPoolPodmanLauncher: () =>
-    require("@cocalc/backend/podman/launcher-mint").mintPodmanLauncher("pool-launcher", ["project-pool", "podman"]),
+    require("@cocalc/backend/podman/launcher-mint").mintPodmanLauncher(
+      "pool-launcher",
+      ["project-pool", "podman"],
+    ),
 }));
 jest.mock("../codex/codex-project", () => ({
   ensureProjectContainerRunning: (...args) => mockStart(...args),
@@ -351,6 +354,41 @@ test("a site that runs subscriptions in the project skips the controller", async
   );
   expect(launchClaudeSubscriptionController).not.toHaveBeenCalled();
   expect(mockLease).not.toHaveBeenCalled();
+});
+
+test("a separate host runs subscriptions in the project, whatever the site says", async () => {
+  const subscription = {
+    ...binding,
+    profile: {
+      version: 2 as const,
+      kind: "acp" as const,
+      id: "claude-code" as const,
+      revision: "0.93.0",
+      cwd: "/home/user",
+      credentialMode: "project-managed" as const,
+      executionPolicy: "full-access" as const,
+    },
+    credential: {
+      version: 1 as const,
+      provider: "anthropic" as const,
+      mode: "account-subscription" as const,
+      credentialId: "13ba1a66-881b-4fe1-b732-15088f82434f",
+    },
+  };
+  const saved = process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+  try {
+    process.env.COCALC_PROJECT_RUNTIME_UID_MODE = "separate";
+    // the site says controller (the mock's default)
+    await launch(subscription, conversation);
+    expect(launchClaudeSubscriptionInProject).toHaveBeenCalledWith(
+      subscription,
+      conversation,
+    );
+    expect(launchClaudeSubscriptionController).not.toHaveBeenCalled();
+  } finally {
+    if (saved == null) delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+    else process.env.COCALC_PROJECT_RUNTIME_UID_MODE = saved;
+  }
 });
 
 test("qualified profiles resolve only through the trusted entry point", () => {

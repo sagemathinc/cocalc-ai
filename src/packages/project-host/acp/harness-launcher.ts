@@ -14,7 +14,10 @@ import {
   mountArg,
   spawnPodmanPiped,
 } from "@cocalc/backend/podman";
-import { sideLaunchPolicy } from "@cocalc/project-runner/run/podman-launch";
+import {
+  hostRuntimeUidMode,
+  sideLaunchPolicy,
+} from "@cocalc/project-runner/run/podman-launch";
 import { localPath } from "@cocalc/project-runner/run/filesystem";
 import {
   getImageNamePath,
@@ -122,7 +125,12 @@ export async function launchHarnessInProject(
       threadId,
       ...(conversation.sessionId ? { sessionId: conversation.sessionId } : {}),
     };
-    if ((await claudeSubscriptionRuntime()) === "project")
+    // A separate host runs no side container for it: Claude Code runs in
+    // the project's own container, under the project's ids.
+    if (
+      hostRuntimeUidMode().state === "separate" ||
+      (await claudeSubscriptionRuntime()) === "project"
+    )
       return await launchClaudeSubscriptionInProject(
         binding,
         sessionConversation,

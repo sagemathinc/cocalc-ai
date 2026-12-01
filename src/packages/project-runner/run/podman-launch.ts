@@ -14,7 +14,9 @@ The host's mode (COCALC_PROJECT_RUNTIME_UID_MODE):
 - exactly "separate": project containers run their user as the separate
   uid, or don't start; every side container (agent harness, Claude
   controller, Codex, shared browser, sandbox exec, rootfs scan, rootfs
-  build) is refused, until each is moved onto the project's ids.
+  build) is refused, until each is moved onto the project's ids. Agents
+  that run inside the project's own container (Codex's app server, Claude
+  Code in the project) run there, under the project's ids.
 - anything else: invalid, treated as the strictest case. Project starts and
   side containers are all refused.
 */
@@ -183,15 +185,22 @@ export function sideLaunchPolicy(
 const PROJECT_CONTAINER =
   /^project-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+// Agents whose exec runs inside the project's own container (Codex's app
+// server; Claude Code in the project): nothing of theirs runs outside it.
+const IN_PROJECT_FEATURES: ReadonlySet<SideKind> = new Set([
+  "codex",
+  "acp-harness",
+]);
+
 /**
  * podman exec into an existing container. Exec inherits the container's user
  * namespace, so a project container is fine in any mode (on a separate host
  * it runs under the separate map). Any other container is a side container:
  * refused on a separate or invalid host, as its launch would be.
- * userArgs is the exec's own --user/-u choice, if any. feature names a side
- * feature the exec runs (Codex, an agent, sandbox exec): those are refused
- * on a separate or invalid host even inside the project's own container,
- * until each is moved onto the project's ids.
+ * userArgs is the exec's own --user/-u choice, if any. feature names the
+ * agent the exec runs: Codex and the ACP harness (Claude Code) run inside the
+ * project's own container, so on a separate host under the project's ids
+ * like any other exec into it; any other feature is refused there.
  */
 export function execLaunchPolicy(
   container: string,
@@ -218,8 +227,10 @@ export function execLaunchPolicy(
   const projectContainer = PROJECT_CONTAINER.test(container);
   const { state } = hostRuntimeUidMode(env);
   // An invalid mode refuses every exec (the strictest case); a separate host
-  // allows only a plain exec into a project's own container (its own map).
-  if (state === "invalid" || !projectContainer || feature != null) {
+  // allows an exec into a project's own container (its own map): plain, or
+  // an agent that runs there.
+  const inProjectFeature = feature == null || IN_PROJECT_FEATURES.has(feature);
+  if (state === "invalid" || !projectContainer || !inProjectFeature) {
     if (state !== "keep-id") {
       throw new SideLaunchUnavailableError(
         feature ?? "exec-sidecar",

@@ -69,7 +69,10 @@ jest.mock("@cocalc/project-runner/run/podman", () => ({
   networkArgument: jest.fn(() => "--network=pasta:--map-gw"),
   podmanRuntimeArgs: jest.fn(async () => []),
   projectPoolPodmanLauncher: jest.fn(() =>
-    require("@cocalc/backend/podman/launcher-mint").mintPodmanLauncher("podman", []),
+    require("@cocalc/backend/podman/launcher-mint").mintPodmanLauncher(
+      "podman",
+      [],
+    ),
   ),
   resolveHostContainersInternalAddress: (...args: any[]) =>
     resolveHostContainersInternalAddressMock(...args),
@@ -276,7 +279,7 @@ describe("initCodexProjectRunner", () => {
     setCodexProjectSpawner(null);
   });
 
-  it("Codex is refused on a separate or invalid host, without any podman call", async () => {
+  it("Codex in a side container is refused on a separate or invalid host, and the app server on an invalid one, without any podman call", async () => {
     const saved = process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
     try {
       const { initCodexProjectRunner, spawnCodexInProjectContainer } =
@@ -284,15 +287,18 @@ describe("initCodexProjectRunner", () => {
       initCodexProjectRunner();
       for (const mode of ["separate", "invalid"]) {
         process.env.COCALC_PROJECT_RUNTIME_UID_MODE = mode;
-        await expect(
-          getCodexProjectSpawner()!.spawnCodexAppServer!({
-            projectId: "6bc2c387-4c80-4a79-aa68-65d8e68a6a52",
-            accountId: "00000000-0000-4000-8000-000000000001",
-            agentSessionKey: "thread-1\0turn-1",
-            cwd: "/home/user",
-            env: {},
-          }),
-        ).rejects.toThrow("not available on this host yet");
+        // (the app server runs in the project's own container: a separate
+        // host runs it, see the test below)
+        if (mode === "invalid")
+          await expect(
+            getCodexProjectSpawner()!.spawnCodexAppServer!({
+              projectId: "6bc2c387-4c80-4a79-aa68-65d8e68a6a52",
+              accountId: "00000000-0000-4000-8000-000000000001",
+              agentSessionKey: "thread-1\0turn-1",
+              cwd: "/home/user",
+              env: {},
+            }),
+          ).rejects.toThrow("not available on this host yet");
         await expect(
           spawnCodexInProjectContainer({
             projectId: "6bc2c387-4c80-4a79-aa68-65d8e68a6a52",

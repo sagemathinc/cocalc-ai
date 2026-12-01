@@ -356,7 +356,9 @@ export function resolveProjectRuntimeApiUrl(explicit?: string): string {
   );
 }
 
-// Throws on a host not on keep-id (SideLaunchUnavailableError).
+// Throws where Codex can't run in the project's container: an invalid mode
+// (SideLaunchUnavailableError). A separate host runs it there, under the
+// project's ids.
 function refuseCodexOffKeepId(projectId: string): void {
   execLaunchPolicy(projectContainerName(projectId), {
     userArgs: ["-u", CODEX_EXEC_USER],
@@ -2288,9 +2290,9 @@ export async function spawnCodexInProjectContainer({
   credentialId,
   syncSubscriptionAuthOnExit = true,
 }: SpawnCodexInProjectContainerOptions): Promise<SpawnCodexInProjectContainerResult> {
-  // The launch gate, before anything else: Codex is refused on a separate
-  // host for now (no podman call at all).
-  refuseCodexOffKeepId(projectId);
+  // The launch gate, before anything else: this path runs Codex in a side
+  // container, which a separate host refuses (no podman call at all).
+  sideLaunchPolicy("codex", "run");
   const authRuntime =
     explicitAuthRuntime ??
     (await resolveCodexAuthRuntime({

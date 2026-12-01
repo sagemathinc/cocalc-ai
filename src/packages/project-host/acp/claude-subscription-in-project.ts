@@ -350,7 +350,8 @@ export function claudeInProjectBackgroundWorkScript(
 const MANAGED_POLICY_CHECK_TIMEOUT_MS = 15_000;
 
 // The user Claude runs as in the project container, and the gate's decision
-// for each exec: an agent feature, refused on a separate host for now.
+// for each exec: an agent that runs in the project's own container (under
+// the project's ids on a separate host); refused on an invalid one.
 const CLAUDE_EXEC_USER = `${DEFAULT_PROJECT_RUNTIME_UID}:${DEFAULT_PROJECT_RUNTIME_GID}`;
 function claudeExecPolicy(container: string) {
   return execLaunchPolicy(container, {
@@ -592,8 +593,7 @@ export async function launchClaudeSubscriptionInProject(
     })());
 
   const name = `project-${projectId}`;
-  // The launch gate: agents are refused on a separate host for now (no
-  // podman call at all).
+  // The launch gate: an invalid host refuses it (no podman call at all).
   claudeExecPolicy(name);
   await ensureProjectContainerRunning({ projectId, accountId });
   const launcher = projectPoolPodmanLauncher(projectId);

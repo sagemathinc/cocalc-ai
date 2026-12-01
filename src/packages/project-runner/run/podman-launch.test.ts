@@ -196,13 +196,30 @@ describe("execLaunchPolicy", () => {
     }
   });
 
+  it("an agent that runs inside the project's own container: allowed on a separate host", () => {
+    for (const feature of ["codex", "acp-harness"] as const) {
+      const p = execLaunchPolicy(PROJECT, {
+        userArgs: ["-u", "2001:2001"],
+        feature,
+        env: env("separate"),
+      });
+      expect(p.kind).toBe("exec-project");
+    }
+  });
+
   it("into a side container, or for a side feature: refused off keep-id", () => {
     expect(() => execLaunchPolicy("codex-x", { env: env("separate") })).toThrow(
       SideLaunchUnavailableError,
     );
+    // an in-project agent, but not in a project's container
     expect(() =>
-      execLaunchPolicy(PROJECT, { feature: "codex", env: env("separate") }),
+      execLaunchPolicy("codex-x", { feature: "codex", env: env("separate") }),
     ).toThrow(SideLaunchUnavailableError);
+    // features that are not in-project agents
+    for (const feature of ["sandbox-exec", "shared-browser"] as const)
+      expect(() =>
+        execLaunchPolicy(PROJECT, { feature, env: env("separate") }),
+      ).toThrow(SideLaunchUnavailableError);
     // an invalid mode refuses every exec, even a plain one into the
     // project's own container
     expect(() => execLaunchPolicy(PROJECT, { env: env("bogus") })).toThrow(

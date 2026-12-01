@@ -89,7 +89,10 @@ jest.mock("@cocalc/project-runner/run/filesystem", () => ({
 }));
 jest.mock("@cocalc/project-runner/run/podman", () => ({
   projectPoolPodmanLauncher: () =>
-    require("@cocalc/backend/podman/launcher-mint").mintPodmanLauncher("podman", []),
+    require("@cocalc/backend/podman/launcher-mint").mintPodmanLauncher(
+      "podman",
+      [],
+    ),
 }));
 jest.mock("@cocalc/backend/podman/env", () => ({
   podmanEnv: () => ({
@@ -869,10 +872,10 @@ describe("launchClaudeSubscriptionInProject", () => {
     expect(lease.close).toHaveBeenCalled();
   });
 
-  it("is refused on a separate or invalid host, before any podman call or credential", async () => {
+  it("is refused on an invalid host, before any podman call or credential", async () => {
     const saved = process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
     try {
-      for (const mode of ["separate", "separate\n"]) {
+      for (const mode of ["separte", "separate\n"]) {
         process.env.COCALC_PROJECT_RUNTIME_UID_MODE = mode;
         await expect(
           launchClaudeSubscriptionInProject(binding, conversation),
