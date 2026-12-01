@@ -10,9 +10,6 @@ jest.mock("../../frame-editors/generic/client", () => ({
   exec: (opts) => exec(opts),
 }));
 jest.mock("@cocalc/frontend/webapp-client", () => ({ webapp_client: {} }));
-jest.mock("@cocalc/frontend/project/home-directory", () => ({
-  getProjectHomeDirectory: () => "/home/user",
-}));
 
 import { exportEditHistory, studentFilename } from "./edit-history";
 import {
@@ -51,7 +48,10 @@ const students = fromJS({
 }) as any;
 const names = { s1: "Ada Lovelace", s2: "Bob", s3: "Gone" };
 
-async function run(open: OpenHistoryDoc) {
+// The student's project reports its own home: not this browser's default.
+const studentHome = async () => ({ home: "/srv/student", reported: true });
+
+async function run(open: OpenHistoryDoc, resolveHome = studentHome) {
   exec.mockResolvedValue({
     stdout: "./a.ipynb\n./notes/b.md\n./.hidden/c.md\n./.d.md\n",
   });
@@ -59,7 +59,9 @@ async function run(open: OpenHistoryDoc) {
   const ensureAccess = jest.fn(async () => {});
   const result = await exportEditHistory({
     course_project_id: "course",
-    src_path: "hw1",
+    // the assignment's files in the course project ...
+    src_path: "src/hw1",
+    // ... and where they are in each student's project
     target_path: "hw1",
     students,
     get_name: (id) => names[id],
@@ -68,6 +70,7 @@ async function run(open: OpenHistoryDoc) {
       written[filename] = JSON.parse(content);
     },
     open,
+    resolveHome,
     now: () => new Date(0),
   });
   return { result, written, ensureAccess };
@@ -84,7 +87,7 @@ describe("export of an assignment's edit history", () => {
     const { result, written, ensureAccess } = await run(open);
 
     expect(exec).toHaveBeenCalledWith(
-      expect.objectContaining({ args: [".", "-type", "f"], path: "hw1" }),
+      expect.objectContaining({ args: [".", "-type", "f"], path: "src/hw1" }),
     );
     // hidden files are not assignment files; a notebook's history is in its
     // hidden syncdb
@@ -92,7 +95,7 @@ describe("export of an assignment's edit history", () => {
       [
         "p1",
         {
-          history_path: "/home/user/hw1/.a.ipynb.sage-jupyter2",
+          history_path: "/srv/student/hw1/.a.ipynb.sage-jupyter2",
           doctype: "syncdb",
           primary_keys: ["type", "id"],
           string_cols: ["input"],
@@ -100,7 +103,7 @@ describe("export of an assignment's edit history", () => {
       ],
       [
         "p1",
-        { history_path: "/home/user/hw1/notes/b.md", doctype: "syncstring" },
+        { history_path: "/srv/student/hw1/notes/b.md", doctype: "syncstring" },
       ],
     ]);
     expect(docs.every(({ d }) => d.closed)).toBe(true);
@@ -114,7 +117,9 @@ describe("export of an assignment's edit history", () => {
       student_name: "Ada Lovelace",
       account_id: "a1",
       project_id: "p1",
+      home: "/srv/student",
     });
+    expect(ada.warnings).toBeUndefined();
     expect(ada.files.map((f) => f.path)).toEqual([
       "hw1/a.ipynb",
       "hw1/notes/b.md",
@@ -157,7 +162,7 @@ describe("export of an assignment's edit history", () => {
         },
       ],
     });
-    expect(result).toEqual({ students: 2, errors: 1 });
+    expect(result).toEqual({ students: 2, errors: 1, warnings: 0 });
   });
 
   it("records a file whose history can't be read, and goes on", async () => {
@@ -169,7 +174,7 @@ describe("export of an assignment's edit history", () => {
     const ada = written["Ada-Lovelace-s1.json"];
     expect(ada.files[0]).toEqual({
       path: "hw1/a.ipynb",
-      history_path: "/home/user/hw1/.a.ipynb.sage-jupyter2",
+      history_path: "/srv/student/hw1/.a.ipynb.sage-jupyter2",
       doctype: "syncdb",
       error: "Error: timed out opening its history",
     });
@@ -180,6 +185,28 @@ describe("export of an assignment's edit history", () => {
       "hw1/a.ipynb: Error: timed out opening its history",
     ]);
     expect(result.errors).toBe(2);
+  });
+});
+
+describe("warnings", () => {
+  it("reports history that is incomplete or under a home the project didn't report", async () => {
+    const open: OpenHistoryDoc = async () => ({
+      ...fakeDoc(3),
+      hasFullHistory: () => false,
+    });
+    const { written, result } = await run(open, async () => ({
+      home: "/home/user",
+      reported: false,
+    }));
+    const warnings = [
+      "the project didn't report its home directory (is it running?), so relative paths were taken to be in /home/user",
+      "hw1/a.ipynb: older history could not be loaded",
+      "hw1/notes/b.md: older history could not be loaded",
+    ];
+    expect(written["Ada-Lovelace-s1.json"].warnings).toEqual(warnings);
+    expect(written["index.json"].students[0]).toMatchObject({ warnings });
+    expect(written["index.json"].students[0].errors).toBeUndefined();
+    expect(result).toEqual({ students: 2, errors: 1, warnings: 1 });
   });
 });
 

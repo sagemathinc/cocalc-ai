@@ -18,24 +18,37 @@ import {
   EDIT_HISTORY_FORMAT_VERSION,
   fileEditHistory,
   HISTORY_FORMAT_DESCRIPTION,
+  homeNotReportedWarning,
+  INCOMPLETE_WARNING,
   openHistoryDoc,
+  projectHomeDirectory,
   type FileEditHistory,
   type OpenHistoryDoc,
 } from "@cocalc/conat/sync-doc/history-export";
-import { getProjectHomeDirectory } from "@cocalc/frontend/project/home-directory";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { exec } from "../../frame-editors/generic/client";
 import type { StudentsMap } from "../store";
 
-// Opens a document in a student's project, over the direct route to its host.
+// The direct route to a student project's host (never through the hub).
+const studentProjectClient = async (project_id: string) =>
+  await webapp_client.conat_client.projectConat({
+    project_id,
+    caller: "course.exportEditHistory",
+    requireRouting: true,
+  });
+
 const openStudentHistoryDoc: OpenHistoryDoc = async ({ project_id, doc }) =>
   await openHistoryDoc({
-    client: await webapp_client.conat_client.projectConat({
-      project_id,
-      caller: "course.exportEditHistory",
-    }),
+    client: await studentProjectClient(project_id),
     project_id,
     doc,
+  });
+
+// A student project's home, as that project reports it.
+const studentProjectHome = async (project_id: string) =>
+  await projectHomeDirectory({
+    client: await studentProjectClient(project_id),
+    project_id,
   });
 
 export interface StudentEditHistory {
@@ -47,8 +60,12 @@ export interface StudentEditHistory {
   student_name: string;
   account_id?: string;
   project_id?: string;
+  // the student project's home, which the paths are relative to
+  home?: string;
   files: FileEditHistory[];
   error?: string;
+  // e.g., that some older history could not be loaded
+  warnings?: string[];
 }
 
 // The assignment's files (not directories, nor hidden ones), as paths in a
@@ -96,6 +113,7 @@ export async function exportEditHistory({
   write,
   progress,
   open = openStudentHistoryDoc,
+  resolveHome = studentProjectHome,
   now = () => new Date(),
 }: {
   course_project_id: string;
@@ -109,19 +127,24 @@ export async function exportEditHistory({
   write: (filename: string, content: string) => Promise<void>;
   progress?: (done: number, total: number) => void;
   open?: OpenHistoryDoc;
+  resolveHome?: (
+    project_id: string,
+  ) => Promise<{ home: string; reported: boolean }>;
   now?: () => Date;
-}): Promise<{ students: number; errors: number }> {
+}): Promise<{ students: number; errors: number; warnings: number }> {
   const files = await assignmentFiles(course_project_id, src_path, target_path);
   const active = Array.from(students.values()).filter(
     (student) => !student.get("deleted"),
   );
   const index: any[] = [];
   let errors = 0;
+  let warned = 0;
   for (let i = 0; i < active.length; i++) {
     progress?.(i, active.length);
     const student = active[i];
     const student_id: string = student.get("student_id");
     const project_id: string | undefined = student.get("project_id");
+    const warnings: string[] = [];
     const x: StudentEditHistory = {
       format: EDIT_HISTORY_FORMAT,
       format_version: EDIT_HISTORY_FORMAT_VERSION,
@@ -138,23 +161,25 @@ export async function exportEditHistory({
     } else {
       try {
         await ensureAccess(project_id);
-        // One at a time: a notebook's whole history can be large.
+        const { home, reported } = await resolveHome(project_id);
+        x.home = home;
+        if (!reported) warnings.push(homeNotReportedWarning(home));
+        // One student at a time: a notebook's whole history can be large.
         for (const path of files) {
-          x.files.push(
-            await fileEditHistory({
-              project_id,
-              path,
-              home: getProjectHomeDirectory(project_id),
-              open,
-            }),
-          );
+          const file = await fileEditHistory({ project_id, path, home, open });
+          if (file.complete === false) {
+            warnings.push(`${path}: ${INCOMPLETE_WARNING}`);
+          }
+          x.files.push(file);
         }
       } catch (err) {
         x.error = `${err}`;
       }
     }
+    if (warnings.length > 0) x.warnings = warnings;
     const failed = x.error != null || x.files.some((f) => f.error != null);
     if (failed) errors += 1;
+    if (warnings.length > 0) warned += 1;
     const filename = studentFilename(x.student_name, student_id);
     await write(filename, JSON.stringify(x));
     index.push({
@@ -172,6 +197,7 @@ export async function exportEditHistory({
             ],
           }
         : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     });
   }
   progress?.(active.length, active.length);
@@ -194,5 +220,5 @@ export async function exportEditHistory({
       2,
     ),
   );
-  return { students: active.length, errors };
+  return { students: active.length, errors, warnings: warned };
 }

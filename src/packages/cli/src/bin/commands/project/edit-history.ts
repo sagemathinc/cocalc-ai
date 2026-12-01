@@ -26,10 +26,12 @@ import {
   EDIT_HISTORY_FORMAT_VERSION,
   fileEditHistory,
   HISTORY_FORMAT_DESCRIPTION,
+  homeNotReportedWarning,
+  INCOMPLETE_WARNING,
   openHistoryDoc,
+  projectHomeDirectory,
 } from "@cocalc/conat/sync-doc/history-export";
 import { humanSize } from "@cocalc/util/misc";
-import { DEFAULT_PROJECT_RUNTIME_HOME } from "@cocalc/util/project-runtime";
 import type { ProjectCommandDeps } from "../project";
 
 const KINDS: PersistStreamKind[] = [
@@ -270,13 +272,32 @@ export function registerProjectEditHistoryCommands(
               opts.project,
             );
             const project_id = project.project_id;
+            const warnings: string[] = [];
+            let home = "/";
+            if (!path.startsWith("/")) {
+              const resolved = await projectHomeDirectory({
+                client,
+                project_id,
+              });
+              home = resolved.home;
+              if (!resolved.reported) {
+                warnings.push(homeNotReportedWarning(home));
+              }
+            }
             const file = await fileEditHistory({
               project_id,
               path,
-              home: DEFAULT_PROJECT_RUNTIME_HOME,
+              home,
               open: async ({ doc }) =>
                 await openHistoryDoc({ client, project_id, doc }),
             });
+            if (file.error != null) {
+              throw new Error(`${path}: ${file.error}`);
+            }
+            if (file.complete === false) warnings.push(INCOMPLETE_WARNING);
+            for (const warning of warnings) {
+              process.stderr.write(`warning: ${warning}\n`);
+            }
             const result = {
               format: EDIT_HISTORY_FORMAT,
               format_version: EDIT_HISTORY_FORMAT_VERSION,
@@ -284,10 +305,8 @@ export function registerProjectEditHistoryCommands(
               project_id,
               description: HISTORY_FORMAT_DESCRIPTION,
               ...file,
+              ...(warnings.length > 0 ? { warnings } : {}),
             };
-            if (file.error != null) {
-              throw new Error(`${path}: ${file.error}`);
-            }
             if (opts.output == null) {
               return result;
             }
@@ -298,6 +317,7 @@ export function registerProjectEditHistoryCommands(
               output: opts.output,
               versions: file.versions?.length ?? 0,
               complete: file.complete,
+              ...(warnings.length > 0 ? { warnings } : {}),
             };
           },
         );

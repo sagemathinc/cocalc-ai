@@ -12,6 +12,9 @@ the CLI.
 
 import { filename_extension } from "@cocalc/util/misc";
 import { normalizeAbsolutePath } from "@cocalc/util/path-model";
+import { DEFAULT_PROJECT_RUNTIME_HOME } from "@cocalc/util/project-runtime";
+import { projectApiClient } from "@cocalc/conat/project/api";
+import type { Client as ConatClient } from "@cocalc/conat/core/client";
 import { syncdbPath } from "@cocalc/util/jupyter/names";
 import type { HistoryEntry } from "@cocalc/sync/editor/generic/export";
 
@@ -175,13 +178,49 @@ export async function fileEditHistory({
   return result;
 }
 
+// The project's home directory as its runtime reports it: what its editors
+// use for the absolute paths its documents' histories are kept under.  A
+// project that isn't running can't report it; then this is the home that
+// project hosts' file servers give every project (homeAliases in
+// project-host/file-server-sandbox-policy.ts), and reported is false.
+export async function projectHomeDirectory({
+  client,
+  project_id,
+  timeout = 15_000,
+}: {
+  client: ConatClient;
+  project_id: string;
+  timeout?: number;
+}): Promise<{ home: string; reported: boolean }> {
+  try {
+    const api = projectApiClient({ client, project_id, timeout });
+    if (await api.isReady()) {
+      const config: any = await api.system.configuration("main");
+      const home = `${config?.capabilities?.homeDirectory ?? ""}`.trim();
+      if (home.startsWith("/")) {
+        return { home: normalizeAbsolutePath(home), reported: true };
+      }
+    }
+  } catch {
+    // not running, or too old to say
+  }
+  return { home: DEFAULT_PROJECT_RUNTIME_HOME, reported: false };
+}
+
+export function homeNotReportedWarning(home: string): string {
+  return `the project didn't report its home directory (is it running?), so relative paths were taken to be in ${home}`;
+}
+
+export const INCOMPLETE_WARNING = "older history could not be loaded";
+
 // What is used of a conat client: opening sync documents in a project.
 export interface SyncDocClient {
   sync: { string(opts: any): any; db(opts: any): any };
 }
 
-// Opens a document only to read its history: it never saves, writes to disk
-// or records file use.  The client must be routed to the project's host.
+// Opens a document only to read its history: nothing is written to its
+// history (historyReadOnly), the file isn't touched and no file use is
+// recorded.  The client must be routed to the project's host.
 export async function openHistoryDoc({
   client,
   project_id,
@@ -194,7 +233,7 @@ export async function openHistoryDoc({
   const opts = {
     project_id,
     path: doc.history_path,
-    noAutosave: true,
+    historyReadOnly: true,
     noSaveToDisk: true,
     noBackendFsWatch: true,
     document_activity_interval: 0,
@@ -224,7 +263,7 @@ export async function openHistoryDoc({
         });
       });
     } catch (err) {
-      syncdoc.close();
+      await syncdoc.close();
       throw err;
     }
   }

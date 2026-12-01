@@ -3267,7 +3267,7 @@ ${details}
     assignment_id: string,
     dir: string,
     progress?: (done: number, total: number) => void,
-  ): Promise<{ students: number; errors: number }> => {
+  ): Promise<{ students: number; errors: number; warnings: number }> => {
     const { assignment, store } = this.course_actions.resolve({
       assignment_id,
     });
@@ -3278,7 +3278,8 @@ ${details}
     return await exportEditHistory({
       course_project_id,
       src_path: this.assignment_src_path(assignment),
-      target_path: this.assignment_path(assignment, "path"),
+      // where the assignment is in each student's project
+      target_path: this.assignment_path(assignment, "target_path"),
       students: store.get("students"),
       get_name: store.get_student_name.bind(store),
       ensureAccess: (project_id) =>

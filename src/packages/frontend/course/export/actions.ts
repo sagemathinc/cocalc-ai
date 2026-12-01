@@ -215,7 +215,7 @@ export class ExportActions {
       const dir = this.dir(
         "edit-history/" + replace_all(assignment.get("path"), "/", "-"),
       );
-      const { students, errors } =
+      const { students, errors, warnings } =
         await actions.assignments.export_edit_history(
           assignment_id,
           dir,
@@ -226,9 +226,9 @@ export class ExportActions {
             }),
         );
       if (actions.is_closed()) return;
-      if (errors > 0) {
+      if (errors > 0 || warnings > 0) {
         actions.set_error(
-          `The edit history of ${errors} of ${students} students could not be fully exported; see ${dir}/index.json`,
+          `The edit history of some of the ${students} students could not be fully exported (errors for ${errors}, warnings for ${warnings}); see ${dir}/index.json`,
         );
       }
       this.open_file(`${dir}/index.json`);
