@@ -6025,7 +6025,10 @@ export class SyncDoc extends EventEmitter {
     const patches = this.requirePatchflowSession().history({
       includeSnapshots: true,
     });
-    return export_history(account_ids, patches, options);
+    return export_history(account_ids, patches, {
+      project_id: this.project_id,
+      ...options,
+    });
   };
 
   private update_has_unsaved_changes = (): void => {

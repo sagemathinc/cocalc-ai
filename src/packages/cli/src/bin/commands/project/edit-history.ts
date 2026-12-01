@@ -20,7 +20,16 @@ import {
   type PersistStreamInfo,
   type PersistStreamKind,
 } from "@cocalc/conat/project/persist-storage";
+import { writeFile } from "node:fs/promises";
+import {
+  EDIT_HISTORY_FORMAT,
+  EDIT_HISTORY_FORMAT_VERSION,
+  fileEditHistory,
+  HISTORY_FORMAT_DESCRIPTION,
+  openHistoryDoc,
+} from "@cocalc/conat/sync-doc/history-export";
 import { humanSize } from "@cocalc/util/misc";
+import { DEFAULT_PROJECT_RUNTIME_HOME } from "@cocalc/util/project-runtime";
 import type { ProjectCommandDeps } from "../project";
 
 const KINDS: PersistStreamKind[] = [
@@ -170,6 +179,7 @@ export function registerProjectEditHistoryCommands(
   const {
     withContext,
     resolveProjectFromArgOrContext,
+    resolveProjectConatClient,
     durationToMs,
     parsePositiveInteger,
   } = deps;
@@ -232,7 +242,66 @@ export function registerProjectEditHistoryCommands(
   const history = project
     .command("edit-history")
     .description(
-      "a project's edit history and logs (TimeTravel, agent logs, notebook state): list, delete, trim",
+      "a project's edit history and logs (TimeTravel, agent logs, notebook state): list, export, delete, trim",
+    );
+
+  history
+    .command("export <path>")
+    .description(
+      "export a file's edit history (TimeTravel) as JSON: every change (when, by whom, the patch) and the whole document every 100 versions; path is absolute or relative to the project's home",
+    )
+    .option("-w, --project <project>", "project id or name")
+    .option(
+      "-o, --output <file>",
+      "write the history to this local file (and print a summary)",
+    )
+    .action(
+      async (
+        path: string,
+        opts: { project?: string; output?: string },
+        command: Command,
+      ) => {
+        await withContext(
+          command,
+          "project edit-history export",
+          async (ctx) => {
+            const { project, client } = await resolveProjectConatClient(
+              ctx,
+              opts.project,
+            );
+            const project_id = project.project_id;
+            const file = await fileEditHistory({
+              project_id,
+              path,
+              home: DEFAULT_PROJECT_RUNTIME_HOME,
+              open: async ({ doc }) =>
+                await openHistoryDoc({ client, project_id, doc }),
+            });
+            const result = {
+              format: EDIT_HISTORY_FORMAT,
+              format_version: EDIT_HISTORY_FORMAT_VERSION,
+              exported: new Date().toISOString(),
+              project_id,
+              description: HISTORY_FORMAT_DESCRIPTION,
+              ...file,
+            };
+            if (file.error != null) {
+              throw new Error(`${path}: ${file.error}`);
+            }
+            if (opts.output == null) {
+              return result;
+            }
+            await writeFile(opts.output, JSON.stringify(result));
+            return {
+              project_id,
+              path,
+              output: opts.output,
+              versions: file.versions?.length ?? 0,
+              complete: file.complete,
+            };
+          },
+        );
+      },
     );
 
   history

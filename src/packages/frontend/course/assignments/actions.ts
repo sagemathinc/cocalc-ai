@@ -40,6 +40,7 @@ import {
 import { CourseActions } from "../actions";
 import { export_assignment } from "../export/export-assignment";
 import { export_student_file_use_times } from "../export/file-use-times";
+import { exportEditHistory } from "../export/edit-history";
 import { grading_state } from "../nbgrader/util";
 import {
   AssignmentRecord,
@@ -3260,6 +3261,38 @@ ${details}
       json_filename,
       store.get_student_name.bind(store),
     );
+  };
+
+  export_edit_history = async (
+    assignment_id: string,
+    dir: string,
+    progress?: (done: number, total: number) => void,
+  ): Promise<{ students: number; errors: number }> => {
+    const { assignment, store } = this.course_actions.resolve({
+      assignment_id,
+    });
+    if (assignment == null) {
+      throw Error("no such assignment");
+    }
+    const course_project_id = store.get("course_project_id");
+    return await exportEditHistory({
+      course_project_id,
+      src_path: this.assignment_src_path(assignment),
+      target_path: this.assignment_path(assignment, "path"),
+      students: store.get("students"),
+      get_name: store.get_student_name.bind(store),
+      ensureAccess: (project_id) =>
+        this.course_actions.student_projects.ensure_course_manager_access({
+          project_ids: [project_id],
+        }),
+      write: (filename, content) =>
+        webapp_client.project_client.write_text_file({
+          project_id: course_project_id,
+          path: `${dir}/${filename}`,
+          content,
+        }),
+      progress,
+    });
   };
 
   export_collected = async (assignment_id: string): Promise<void> => {

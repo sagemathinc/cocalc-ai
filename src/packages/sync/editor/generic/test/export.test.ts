@@ -40,4 +40,27 @@ describe("export_history", () => {
     );
     expect(entries[0].time_utc.getTime()).toBe(0);
   });
+
+  it("adds version details and attributes disk loads to the project", () => {
+    const t = Date.UTC(2026, 11, 1);
+    const id = legacyPatchId(t);
+    const entries = export_history(
+      ["acct-0", "acct-1"],
+      [
+        { time: id, userId: 1, version: 3, patch: [] },
+        { time: id, userId: 0, file: true, patch: [] },
+        { time: id, userId: 1, isSnapshot: true, snapshot: "x" },
+      ],
+      { details: true, project_id: "proj" },
+    );
+    expect(entries.map(({ account_id }) => account_id)).toEqual([
+      "acct-1",
+      "proj",
+      "acct-1",
+    ]);
+    expect(entries[0]).toMatchObject({ id: `${id}`, version: 3 });
+    expect(entries[1].from_file).toBe(true);
+    expect(entries[2].is_snapshot).toBe(true);
+    expect(entries[0].is_snapshot).toBeUndefined();
+  });
 });
