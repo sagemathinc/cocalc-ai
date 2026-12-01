@@ -1,4 +1,12 @@
-import { readFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   checkProjectExec,
@@ -6,7 +14,9 @@ import {
   parseProjectExecIdentity,
   PROJECT_EXEC_ENV_FILES,
   PROJECT_EXEC_IDENTITY_PATH,
+  PROJECT_EXEC_PATH,
   PROJECT_EXEC_SHA256,
+  REAL_PROJECT_EXEC_DEPS,
   type ProjectExecDeps,
 } from "./project-exec-gate";
 import {
@@ -19,8 +29,9 @@ import {
 } from "./oci-runtime";
 
 const SHA = PROJECT_EXEC_SHA256;
-const record = (home = "/home/ubuntu", sha = SHA, uid = 1000) =>
-  `v1 ubuntu ${uid} ${uid} ${home} ${sha}\n`;
+const UID = 2000;
+const record = (sha = SHA, uid = UID, path = PROJECT_EXEC_PATH) =>
+  `v2 cocalc-host ${uid} ${uid} ${path} ${sha}\n`;
 
 describe("the identity record's grammar (shared with bootstrap.py)", () => {
   const cases: { name: string; record: string; valid: boolean }[] = JSON.parse(
@@ -42,18 +53,20 @@ describe("the identity record's grammar (shared with bootstrap.py)", () => {
 
   it("returns the fields", () => {
     expect(parseProjectExecIdentity(Buffer.from(record()))).toEqual({
-      name: "ubuntu",
-      uid: 1000,
-      gid: 1000,
-      home: "/home/ubuntu",
+      name: "cocalc-host",
+      uid: UID,
+      gid: UID,
+      path: PROJECT_EXEC_PATH,
       sha256: SHA,
     });
   });
 });
 
 // a fake filesystem: path -> facts (and bytes for files)
-type Entry = PathFacts & { data?: Buffer };
-function fs(entries: Record<string, Partial<Entry> & { data?: string }>) {
+type Entry = PathFacts & { data?: Buffer; error?: string };
+function fs(
+  entries: Record<string, Partial<Entry> & { data?: string; error?: string }>,
+) {
   const table = new Map<string, Entry>();
   let ino = 1;
   for (const [path, e] of Object.entries(entries)) {
@@ -70,11 +83,16 @@ function fs(entries: Record<string, Partial<Entry> & { data?: string }>) {
         ctime: "1",
       },
       data,
+      error: e.error,
     });
   }
+  const fail = (e?: Entry) => {
+    if (e?.error) throw Object.assign(new Error(e.error), { code: e.error });
+  };
   const deps: ProjectExecDeps = {
     async lstat(path) {
       const e = table.get(path);
+      fail(e);
       return (
         e && { type: e.type, uid: e.uid, mode: e.mode, identity: e.identity }
       );
@@ -108,6 +126,7 @@ function fs(entries: Record<string, Partial<Entry> & { data?: string }>) {
 import { createHash } from "node:crypto";
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const HELPER = "#!/usr/bin/env bash\n# the render\n";
+const LIBEXEC = "/usr/local/libexec/cocalc";
 
 function host(over: Record<string, any> = {}, recordText?: string) {
   const expected = sha(HELPER);
@@ -115,18 +134,15 @@ function host(over: Record<string, any> = {}, recordText?: string) {
     "/": {},
     "/etc": {},
     "/etc/cocalc": {},
-    [PROJECT_EXEC_IDENTITY_PATH]: {
-      data: recordText ?? record("/home/ubuntu", expected),
-    },
+    [PROJECT_EXEC_IDENTITY_PATH]: { data: recordText ?? record(expected) },
+    "/usr": {},
+    "/usr/local": {},
+    "/usr/local/libexec": {},
+    [LIBEXEC]: {},
+    [PROJECT_EXEC_PATH]: { data: HELPER, mode: 0o755 },
+    // the operator's launcher: never looked at
     "/home": {},
-    "/home/ubuntu": { uid: 1000 },
-    "/home/ubuntu/cocalc-host": { uid: 1000 },
-    "/home/ubuntu/cocalc-host/bin": { uid: 1000 },
-    "/home/ubuntu/cocalc-host/bin/project-exec": {
-      data: HELPER,
-      uid: 1000,
-      mode: 0o755,
-    },
+    "/home/ubuntu": { uid: 1000, mode: 0o750 },
     ...over,
   };
   for (const [k, v] of Object.entries(entries))
@@ -134,9 +150,9 @@ function host(over: Record<string, any> = {}, recordText?: string) {
   return { ...fs(entries), expected };
 }
 
-describe("the gate: the record, then the helper it names", () => {
-  const check = (h: ReturnType<typeof host>) =>
-    checkProjectExec({ deps: h.deps, expectedSha256: h.expected });
+describe("the gate: the record, then the canonical helper", () => {
+  const check = (h: ReturnType<typeof host>, daemonUid = UID) =>
+    checkProjectExec({ deps: h.deps, expectedSha256: h.expected, daemonUid });
 
   it("ok", async () => {
     expect(await check(host())).toEqual({ ok: true });
@@ -165,6 +181,11 @@ describe("the gate: the record, then the helper it names", () => {
       "record-unsafe",
     ],
     [
+      "/etc/cocalc can't be entered",
+      { "/etc/cocalc": { error: "EACCES" } },
+      "record-unreadable",
+    ],
+    [
       "the record a symlink",
       { [PROJECT_EXEC_IDENTITY_PATH]: { type: "symlink" } },
       "record-unsafe",
@@ -181,80 +202,73 @@ describe("the gate: the record, then the helper it names", () => {
     ],
     [
       "the record malformed",
-      { [PROJECT_EXEC_IDENTITY_PATH]: { data: "v1 ubuntu\n" } },
+      { [PROJECT_EXEC_IDENTITY_PATH]: { data: "v2 cocalc-host\n" } },
       "record-malformed",
     ],
-    ["/home a symlink", { "/home": { type: "symlink" } }, "path-unsafe"],
-    ["/home the user's", { "/home": { uid: 1000 } }, "path-unsafe"],
     [
-      "the home group-writable",
-      { "/home/ubuntu": { uid: 1000, mode: 0o775 } },
+      "/usr/local a symlink",
+      { "/usr/local": { type: "symlink" } },
       "path-unsafe",
     ],
     [
-      "cocalc-host a symlink",
-      { "/home/ubuntu/cocalc-host": { type: "symlink", uid: 1000 } },
+      "/usr/local someone else's",
+      { "/usr/local": { uid: 1000 } },
       "path-unsafe",
     ],
     [
-      "bin another user's",
-      { "/home/ubuntu/cocalc-host/bin": { uid: 1001 } },
+      "the helper's directory the runtime user's",
+      { [LIBEXEC]: { uid: UID } },
       "path-unsafe",
     ],
     [
-      "no bin",
-      {
-        "/home/ubuntu/cocalc-host/bin": null,
-        "/home/ubuntu/cocalc-host/bin/project-exec": null,
-      },
+      "the helper's directory group-writable",
+      { [LIBEXEC]: { mode: 0o775 } },
+      "path-unsafe",
+    ],
+    [
+      "the helper's directory can't be entered",
+      { [LIBEXEC]: { error: "EACCES" } },
+      "path-unreadable",
+    ],
+    [
+      "the helper's directory can't be entered (EPERM)",
+      { [LIBEXEC]: { error: "EPERM" } },
+      "path-unreadable",
+    ],
+    [
+      "another error on a component is unsafe",
+      { [LIBEXEC]: { error: "EIO" } },
+      "path-unsafe",
+    ],
+    [
+      "no directory",
+      { [LIBEXEC]: null, [PROJECT_EXEC_PATH]: null },
       "helper-missing",
     ],
-    [
-      "no helper",
-      { "/home/ubuntu/cocalc-host/bin/project-exec": null },
-      "helper-missing",
-    ],
+    ["no helper", { [PROJECT_EXEC_PATH]: null }, "helper-missing"],
     [
       "the helper a symlink",
-      {
-        "/home/ubuntu/cocalc-host/bin/project-exec": {
-          type: "symlink",
-          uid: 1000,
-        },
-      },
+      { [PROJECT_EXEC_PATH]: { type: "symlink" } },
       "helper-unsafe",
     ],
     [
-      "the helper root's",
-      {
-        "/home/ubuntu/cocalc-host/bin/project-exec": {
-          data: HELPER,
-          uid: 0,
-          mode: 0o755,
-        },
-      },
+      "the helper the runtime user's",
+      { [PROJECT_EXEC_PATH]: { data: HELPER, uid: UID, mode: 0o755 } },
+      "helper-unsafe",
+    ],
+    [
+      "the helper the operator's",
+      { [PROJECT_EXEC_PATH]: { data: HELPER, uid: 1000, mode: 0o755 } },
       "helper-unsafe",
     ],
     [
       "the helper group-writable",
-      {
-        "/home/ubuntu/cocalc-host/bin/project-exec": {
-          data: HELPER,
-          uid: 1000,
-          mode: 0o775,
-        },
-      },
+      { [PROJECT_EXEC_PATH]: { data: HELPER, mode: 0o775 } },
       "helper-unsafe",
     ],
     [
       "the helper an old render",
-      {
-        "/home/ubuntu/cocalc-host/bin/project-exec": {
-          data: "old\n",
-          uid: 1000,
-          mode: 0o755,
-        },
-      },
+      { [PROJECT_EXEC_PATH]: { data: "old\n", mode: 0o755 } },
       "sha-mismatch",
     ],
   ])("%s -> %s", async (_name, over, reason) => {
@@ -262,28 +276,32 @@ describe("the gate: the record, then the helper it names", () => {
   });
 
   it("a record from another release (its digest is not this daemon's)", async () => {
-    const h = host({}, record("/home/ubuntu", "f".repeat(64)));
+    const h = host({}, record("f".repeat(64)));
     expect(await check(h)).toEqual({ ok: false, reason: "record-version" });
   });
 
-  it("an exact copy elsewhere is never consulted: the record names the stale one", async () => {
-    // the record says ubuntu; a correct copy sits under another user's home
-    const h = host({
-      "/home/ubuntu/cocalc-host/bin/project-exec": {
-        data: "old\n",
-        uid: 1000,
-        mode: 0o755,
-      },
-      "/home/other": { uid: 1001 },
-      "/home/other/cocalc-host": { uid: 1001 },
-      "/home/other/cocalc-host/bin": { uid: 1001 },
-      "/home/other/cocalc-host/bin/project-exec": {
-        data: HELPER,
-        uid: 1001,
-        mode: 0o755,
-      },
+  it("a record naming another runtime user", async () => {
+    const h = host();
+    expect(await check(h, UID + 1)).toEqual({
+      ok: false,
+      reason: "record-user",
     });
-    expect(await check(h)).toEqual({ ok: false, reason: "sha-mismatch" });
+    expect(
+      await checkProjectExec({
+        deps: h.deps,
+        expectedSha256: h.expected,
+        daemonUid: undefined,
+      }),
+    ).toEqual({ ok: false, reason: "record-user" });
+  });
+
+  it("the operator's home and its launcher are never consulted", async () => {
+    // a 0750 home the daemon can't enter, and a stale launcher in it
+    const h = host({
+      "/home/ubuntu": { uid: 1000, mode: 0o750, error: "EACCES" },
+      "/home/ubuntu/cocalc-host/bin/project-exec": { data: "old\n" },
+    });
+    expect(await check(h)).toEqual({ ok: true });
   });
 
   it("an unexpected error is unsafe, never ok", async () => {
@@ -291,11 +309,15 @@ describe("the gate: the record, then the helper it names", () => {
     const deps = {
       ...h.deps,
       lstat: async () => {
-        throw Error("EACCES");
+        throw Error("boom");
       },
     };
     expect(
-      await checkProjectExec({ deps, expectedSha256: h.expected }),
+      await checkProjectExec({
+        deps,
+        expectedSha256: h.expected,
+        daemonUid: UID,
+      }),
     ).toEqual({
       ok: false,
       reason: "record-unsafe",
@@ -306,8 +328,90 @@ describe("the gate: the record, then the helper it names", () => {
     expect(PROJECT_EXEC_IDENTITY_PATH).toBe(
       "/etc/cocalc/project-exec-identity",
     );
+    expect(PROJECT_EXEC_PATH).toBe("/usr/local/libexec/cocalc/project-exec");
   });
 });
+
+// the real filesystem, the real deps: a directory the daemon's uid can't
+// enter, as a 0750 home of another user is for it
+const asRoot = process.getuid?.() === 0;
+(asRoot ? describe.skip : describe)(
+  "the gate on a real filesystem (a non-owner, or no search permission)",
+  () => {
+    let dir: string;
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), "project-exec-gate-"));
+    });
+    afterEach(() => {
+      chmodSync(dir, 0o700);
+      for (const sub of ["libexec", "etc"])
+        try {
+          chmodSync(join(dir, sub), 0o700);
+        } catch {}
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    // the real deps. Two facts are rewritten so the case can run unprivileged:
+    // this test's uid stands in for root (the files can't be root's), and the
+    // ancestors of the test directory (/tmp is 1777) are reported safe. Every
+    // component under the test directory is the real lstat, open and hash.
+    const me = process.getuid!();
+    const deps = (): ProjectExecDeps => ({
+      ...REAL_PROJECT_EXEC_DEPS,
+      async lstat(path) {
+        if (path !== dir && !path.startsWith(`${dir}/`)) return dirFacts;
+        const facts = await REAL_PROJECT_EXEC_DEPS.lstat(path);
+        return facts && { ...facts, uid: facts.uid === me ? 0 : facts.uid };
+      },
+    });
+
+    function install(helperText: string) {
+      mkdirSync(join(dir, "etc"), { mode: 0o755 });
+      mkdirSync(join(dir, "libexec"), { mode: 0o755 });
+      writeFileSync(join(dir, "libexec", "project-exec"), helperText);
+      chmodSync(join(dir, "libexec", "project-exec"), 0o755);
+      writeFileSync(
+        join(dir, "etc", "project-exec-identity"),
+        `v2 tester ${me} ${me} ${PROJECT_EXEC_PATH} ${sha(HELPER)}\n`,
+      );
+      chmodSync(join(dir, "etc", "project-exec-identity"), 0o644);
+    }
+    const check = () =>
+      checkProjectExec({
+        recordPath: join(dir, "etc", "project-exec-identity"),
+        helperPath: join(dir, "libexec", "project-exec"),
+        expectedSha256: sha(HELPER),
+        daemonUid: me,
+        deps: deps(),
+      });
+
+    it("ok, then a mutated helper is sha-mismatch", async () => {
+      install(HELPER);
+      expect(await check()).toEqual({ ok: true });
+      writeFileSync(join(dir, "libexec", "project-exec"), "old\n");
+      expect(await check()).toEqual({ ok: false, reason: "sha-mismatch" });
+    });
+
+    it("a helper directory the daemon can't search is path-unreadable", async () => {
+      install(HELPER);
+      // 0750 of another owner and 0600 of this one deny the same search
+      chmodSync(join(dir, "libexec"), 0o600);
+      expect(await check()).toEqual({ ok: false, reason: "path-unreadable" });
+    });
+
+    it("a record directory the daemon can't search is record-unreadable", async () => {
+      install(HELPER);
+      chmodSync(join(dir, "etc"), 0o600);
+      expect(await check()).toEqual({ ok: false, reason: "record-unreadable" });
+    });
+  },
+);
+const dirFacts: PathFacts = {
+  type: "dir",
+  uid: 0,
+  mode: 0o755,
+  identity: { dev: "1", ino: "1", size: "0", mtime: "1", ctime: "1" },
+};
 
 describe("the preflight: separate refuses, keep-id reports", () => {
   afterEach(() => {
@@ -401,6 +505,7 @@ describe("the mode the helper reads must be the daemon's (mode-source)", () => {
     checkProjectExec({
       deps: h.deps,
       expectedSha256: h.expected,
+      daemonUid: UID,
       effectiveMode,
     });
 

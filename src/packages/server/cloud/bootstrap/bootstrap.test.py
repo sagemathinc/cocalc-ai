@@ -16797,8 +16797,9 @@ class OciRuntimeInstallTest(unittest.TestCase):
 
 
 class ProjectExecInstallTest(unittest.TestCase):
-    """bootstrap.py renders and installs project-exec, with the root-owned
-    identity record project-runner's separate-mode gate reads."""
+    """bootstrap.py renders and installs project-exec (root's, at the
+    canonical path), then the root-owned identity record project-runner's
+    separate-mode gate reads, then the operator's launcher."""
 
     ROOT = Path(__file__).resolve().parents[3]
 
@@ -16809,6 +16810,7 @@ class ProjectExecInstallTest(unittest.TestCase):
         self.home = f"{self.base}/home/tester"
         os.makedirs(self.home)
         os.makedirs(f"{self.base}/etc")
+        os.makedirs(f"{self.base}/usr/local")
         self.passwd = f"{self.base}/passwd"
         self.write_passwd(f"tester:x:{os.getuid()}:{os.getgid()}::{self.home}:/bin/bash\n")
         self.cfg = replace(
@@ -16816,6 +16818,7 @@ class ProjectExecInstallTest(unittest.TestCase):
             bootstrap_user="tester",
             bootstrap_home=self.home,
             bootstrap_root=self.home + "/cocalc-host",
+            ssh_user="tester",
             project_runtime_uid_mode="keep-id",
         )
         self.logged: list[str] = []
@@ -16830,6 +16833,7 @@ class ProjectExecInstallTest(unittest.TestCase):
     def kwargs(self) -> dict:
         return dict(
             anchor=self.base,
+            exec_dir=f"{self.base}/usr/local/libexec/cocalc",
             identity_dir=f"{self.base}/etc/cocalc",
             passwd_path=self.passwd,
             trusted={os.getuid()},
@@ -16839,6 +16843,9 @@ class ProjectExecInstallTest(unittest.TestCase):
         bootstrap.install_project_exec(cfg or self.cfg, **self.kwargs())
 
     def helper(self) -> Path:
+        return Path(self.base) / "usr" / "local" / "libexec" / "cocalc" / "project-exec"
+
+    def launcher(self) -> Path:
         return Path(self.home) / "cocalc-host" / "bin" / "project-exec"
 
     def record(self) -> Path:
@@ -16850,15 +16857,18 @@ class ProjectExecInstallTest(unittest.TestCase):
         self.assertEqual(ctx.exception.reason, reason, str(ctx.exception))
 
     # the render
-    def test_the_render_is_the_cloud_init_helper_with_the_pinned_runtime(self) -> None:
+    def test_the_render_pins_the_runtime_and_depends_on_no_caller_state(self) -> None:
         text = bootstrap.project_exec_text()
-        self.assertIn(
-            f'separate)\n    exec "$SCRIPT_DIR/as-runtime" podman --runtime {bootstrap.OCI_RUNTIME_PATH} exec "$container" "$@" ;;',
-            text,
-        )
-        self.assertIn('keep-id) exec "$SCRIPT_DIR/as-runtime" podman exec "$container" "$@" ;;', text)
-        self.assertNotIn("__OCI_RUNTIME_PATH__", text)
-        self.assertEqual(len(re.findall(r"podman( --runtime \S+)? exec", text)), 2)
+        self.assertIn(f"separate) runtime=(--runtime {bootstrap.OCI_RUNTIME_PATH}) ;;", text)
+        self.assertIn("keep-id) runtime=() ;;", text)
+        self.assertNotIn("__", text)
+        # no sibling script, no PATH lookup of podman, no caller HOME
+        for absent in ("as-runtime", "SCRIPT_DIR", "BASH_SOURCE", "$HOME", "command -v"):
+            self.assertNotIn(absent, text)
+        self.assertIn(f"record={bootstrap.PROJECT_EXEC_IDENTITY_DIR}/{bootstrap.PROJECT_EXEC_IDENTITY_NAME}\n", text)
+        self.assertIn(f'!= {bootstrap.PROJECT_EXEC_PATH} ]', text)
+        self.assertEqual(text.count('"${runtime[@]}" exec "$container" "$@"'), 2)
+        self.assertEqual(os.path.dirname(bootstrap.PROJECT_EXEC_PATH), str(bootstrap.OCI_RUNTIME_PATH.parent))
 
     def test_project_runner_pins_this_render(self) -> None:
         gate = (self.ROOT / "project-runner" / "run" / "project-exec-gate.ts").read_text(encoding="utf-8")
@@ -16866,19 +16876,44 @@ class ProjectExecInstallTest(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), bootstrap.project_exec_sha256())
 
+    def rendered(self, d: Path, base_env: Path, local_env: Path, *, uid: int | None = None) -> Path:
+        """The render with its fixed paths moved under d: the record (this
+        test's uid stands in for root), the env files, sudo and the managed
+        podman, a stub that prints its environment's runtime dir and argv."""
+        uid = os.getuid() if uid is None else uid
+        rec = d / "project-exec-identity"
+        rec.write_bytes(
+            bootstrap.identity_record_bytes("tester", uid, os.getgid(), bootstrap.PROJECT_EXEC_PATH, "0" * 64)
+        )
+        os.chmod(rec, 0o644)
+        current = d / "container-runtime"
+        (current / "bin").mkdir(parents=True)
+        (current / "bin" / "podman").write_text(
+            '#!/bin/sh\necho "podman $@"\necho "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >&2\n', encoding="utf-8"
+        )
+        os.chmod(current / "bin" / "podman", 0o755)
+        (d / "sudo").write_text('#!/bin/sh\necho "sudo $1 $2 $3 $4" >&2\nshift 4\nexec "$@"\n', encoding="utf-8")
+        os.chmod(d / "sudo", 0o755)
+        script = (
+            bootstrap.project_exec_text()
+            .replace(f"record={bootstrap.PROJECT_EXEC_IDENTITY_DIR}/{bootstrap.PROJECT_EXEC_IDENTITY_NAME}", f"record={rec}")
+            .replace('!= "0 644"', f'!= "{os.getuid()} 644"')
+            .replace("base_env=/etc/cocalc/project-host.env", f"base_env={base_env}")
+            .replace("local_env=/etc/cocalc/project-host.local.env", f"local_env={local_env}")
+            .replace("runtime_current=/opt/cocalc/container-runtime/current", f"runtime_current={current}")
+            .replace("exec /usr/bin/sudo ", f"exec {d}/sudo ")
+        )
+        for fixed in ("/etc/cocalc/", "/opt/cocalc/container-runtime", "/usr/bin/sudo", '"0 644"'):
+            self.assertNotIn(fixed, script)
+        (d / "project-exec").write_text(script, encoding="utf-8")
+        os.chmod(d / "project-exec", 0o755)
+        return d / "project-exec"
+
     def test_the_rendered_script_runs_each_mode(self) -> None:
         d = Path(self.base) / "run"
         d.mkdir()
         env_file = d / "project-host.local.env"
-        script = (
-            bootstrap.project_exec_text()
-            .replace("base_env=/etc/cocalc/project-host.env", f"base_env={d}/project-host.env")
-            .replace("local_env=/etc/cocalc/project-host.local.env", f"local_env={env_file}")
-        )
-        (d / "project-exec").write_text(script, encoding="utf-8")
-        (d / "as-runtime").write_text('#!/bin/sh\necho "$@"\n', encoding="utf-8")
-        os.chmod(d / "project-exec", 0o755)
-        os.chmod(d / "as-runtime", 0o755)
+        self.rendered(d, d / "project-host.env", env_file)
 
         def run(env):
             if env is None:
@@ -16890,7 +16925,11 @@ class ProjectExecInstallTest(unittest.TestCase):
             )
 
         P = str(bootstrap.OCI_RUNTIME_PATH)
-        self.assertEqual(run(None).stdout, "podman exec project-1111 ls -l\n")
+        first = run(None)
+        self.assertEqual(first.stdout, "podman exec project-1111 ls -l\n")
+        # the runtime user's own runtime dir, from the record's uid
+        self.assertIn(f"XDG_RUNTIME_DIR=/mnt/cocalc/data/tmp/cocalc-podman-runtime-{os.getuid()}\n", first.stderr)
+        self.assertNotIn("sudo", first.stderr)
         self.assertEqual(run("COCALC_PROJECT_RUNTIME_UID_MODE=keep-id\n").stdout, "podman exec project-1111 ls -l\n")
         for line in [
             "COCALC_PROJECT_RUNTIME_UID_MODE=separate",
@@ -16911,6 +16950,38 @@ class ProjectExecInstallTest(unittest.TestCase):
             unreadable = subprocess.run(["bash", str(d / "project-exec"), "1", "x"], capture_output=True, text=True)
             self.assertEqual((unreadable.returncode, unreadable.stdout), (1, ""))
 
+    def test_the_rendered_script_runs_podman_as_the_recorded_runtime_user(self) -> None:
+        d = Path(self.base) / "other"
+        d.mkdir()
+        script = self.rendered(d, d / "project-host.env", d / "project-host.local.env", uid=os.getuid() + 1)
+        run = subprocess.run(["bash", str(script), "1", "id"], capture_output=True, text=True, cwd=self.home)
+        self.assertEqual(run.stdout, "podman exec project-1 id\n", run.stderr)
+        self.assertIn("sudo -H -u tester --", run.stderr)
+        self.assertIn(f"cocalc-podman-runtime-{os.getuid() + 1}", run.stderr)
+
+    def test_the_rendered_script_refuses_without_a_good_record(self) -> None:
+        d = Path(self.base) / "rec"
+        d.mkdir()
+        script = self.rendered(d, d / "project-host.env", d / "project-host.local.env")
+        rec = d / "project-exec-identity"
+        good = rec.read_bytes()
+        for name, change in [
+            ("missing", lambda: rec.unlink()),
+            ("mode 0664", lambda: os.chmod(rec, 0o664)),
+            ("another helper", lambda: rec.write_bytes(good.replace(bootstrap.PROJECT_EXEC_PATH.encode(), b"/tmp/x"))),
+            ("the old version", lambda: rec.write_bytes(b"v1" + good[2:])),
+            ("a symlink", lambda: (rec.unlink(), (d / "elsewhere").write_bytes(good), rec.symlink_to(d / "elsewhere"))),
+        ]:
+            with self.subTest(name):
+                change()
+                run = subprocess.run(["bash", str(script), "1", "id"], capture_output=True, text=True)
+                self.assertEqual((run.returncode, run.stdout), (1, ""), run.stderr)
+                for p in (rec, d / "elsewhere"):
+                    if p.is_symlink() or p.exists():
+                        p.unlink()
+                rec.write_bytes(good)
+                os.chmod(rec, 0o644)
+
     def test_the_helper_reads_the_mode_as_project_host_does(self) -> None:
         # the table project-host's daemon-env-mode.test.ts checks parseEnvFile on
         cases = json.loads(
@@ -16919,16 +16990,7 @@ class ProjectExecInstallTest(unittest.TestCase):
         d = Path(self.base) / "mode"
         d.mkdir()
         base, local = d / "project-host.env", d / "project-host.local.env"
-        script = (
-            bootstrap.project_exec_text()
-            .replace("base_env=/etc/cocalc/project-host.env", f"base_env={base}")
-            .replace("local_env=/etc/cocalc/project-host.local.env", f"local_env={local}")
-        )
-        self.assertNotIn("/etc/cocalc/project-host", script)
-        (d / "project-exec").write_text(script, encoding="utf-8")
-        (d / "as-runtime").write_text('#!/bin/sh\necho "$@"\n', encoding="utf-8")
-        os.chmod(d / "project-exec", 0o755)
-        os.chmod(d / "as-runtime", 0o755)
+        self.rendered(d, base, local)
         P = str(bootstrap.OCI_RUNTIME_PATH)
         expected = {
             "keep-id": (0, "podman exec project-1 true\n"),
@@ -16960,79 +17022,103 @@ class ProjectExecInstallTest(unittest.TestCase):
 
     def test_the_writer_never_writes_what_the_reader_rejects(self) -> None:
         sha = "0" * 64
-        for home in ["/home/a b", "/home/a\tb", "/home/\u00e9", "home/x", "/", "/a//b", "/a/./b", "/a/../b", "/a/"]:
-            with self.assertRaises(bootstrap.ProjectExecInstallError, msg=repr(home)):
-                bootstrap.identity_record_bytes("tester", 1, 1, home, sha)
+        P = bootstrap.PROJECT_EXEC_PATH
+        for path in ["/home/a b", "/home/a\tb", "/home/\u00e9", "home/x", "/", "/a//b", "/a/./b", "/a/../b", "/a/", "/home/x", P + "/"]:
+            with self.assertRaises(bootstrap.ProjectExecInstallError, msg=repr(path)):
+                bootstrap.identity_record_bytes("tester", 1, 1, path, sha)
         with self.assertRaises(bootstrap.ProjectExecInstallError):
-            bootstrap.identity_record_bytes("tester", 4294967295, 1, "/home/x", sha)
+            bootstrap.identity_record_bytes("tester", 4294967295, 1, P, sha)
         with self.assertRaises(bootstrap.ProjectExecInstallError):
-            bootstrap.identity_record_bytes("Tester", 1, 1, "/home/x", sha)
-        data = bootstrap.identity_record_bytes("tester", 0, 7, "/home/x", sha)
-        self.assertEqual(bootstrap.parse_identity_record(data), ("tester", 0, 7, "/home/x", sha))
+            bootstrap.identity_record_bytes("Tester", 1, 1, P, sha)
+        data = bootstrap.identity_record_bytes("tester", 0, 7, P, sha)
+        self.assertEqual(bootstrap.parse_identity_record(data), ("tester", 0, 7, P, sha))
 
     # a fresh install
-    def test_installs_the_record_then_the_helper(self) -> None:
+    def test_installs_the_helper_then_the_record_then_the_launcher(self) -> None:
         self.install()
         data = self.record().read_bytes()
         self.assertEqual(
             bootstrap.parse_identity_record(data),
-            ("tester", os.getuid(), os.getgid(), self.home, bootstrap.project_exec_sha256()),
+            ("tester", os.getuid(), os.getgid(), bootstrap.PROJECT_EXEC_PATH, bootstrap.project_exec_sha256()),
         )
         self.assertEqual(stat.S_IMODE(self.record().stat().st_mode), 0o644)
         self.assertEqual(hashlib.sha256(self.helper().read_bytes()).hexdigest(), bootstrap.project_exec_sha256())
         self.assertEqual(stat.S_IMODE(self.helper().stat().st_mode), 0o755)
+        self.assertEqual(
+            self.launcher().read_text(encoding="utf-8"),
+            f'#!/bin/sh\nexec {bootstrap.PROJECT_EXEC_PATH} "$@"\n',
+        )
+        self.assertEqual(stat.S_IMODE(self.launcher().stat().st_mode), 0o755)
         # no temporary file left anywhere
         self.assertEqual(sorted(os.listdir(self.helper().parent)), ["project-exec"])
         self.assertEqual(sorted(os.listdir(self.record().parent)), ["project-exec-identity"])
+        self.assertEqual(sorted(os.listdir(self.launcher().parent)), ["project-exec"])
 
-    def test_an_old_helper_is_replaced(self) -> None:
-        self.helper().parent.mkdir(parents=True)
-        self.helper().write_text("old\n", encoding="utf-8")
+    def test_the_record_names_the_runtime_user_not_the_operator(self) -> None:
+        uid, gid = os.getuid(), os.getgid()
+        self.write_passwd(
+            f"tester:x:{uid}:{gid}::{self.home}:/bin/bash\nrunner:x:{uid + 7}:{gid + 7}::/home/runner:/bin/sh\n"
+        )
+        self.install(replace(self.cfg, ssh_user="runner"))
+        name, ruid, rgid, path, _sha = bootstrap.parse_identity_record(self.record().read_bytes())
+        self.assertEqual((name, ruid, rgid, path), ("runner", uid + 7, gid + 7, bootstrap.PROJECT_EXEC_PATH))
+
+    def test_an_old_helper_and_an_old_home_helper_are_replaced(self) -> None:
+        for path in (self.helper(), self.launcher()):
+            path.parent.mkdir(parents=True)
+            path.write_text("old\n", encoding="utf-8")
         self.install()
         self.assertEqual(hashlib.sha256(self.helper().read_bytes()).hexdigest(), bootstrap.project_exec_sha256())
+        self.assertIn(bootstrap.PROJECT_EXEC_PATH, self.launcher().read_text(encoding="utf-8"))
 
     def test_a_symlink_at_the_helper_or_record_is_replaced_not_followed(self) -> None:
         victim = Path(self.base) / "victim"
         victim.write_text("victim\n", encoding="utf-8")
-        self.helper().parent.mkdir(parents=True)
-        self.helper().symlink_to(victim)
-        self.record().parent.mkdir(parents=True)
-        self.record().symlink_to(victim)
+        for path in (self.helper(), self.record(), self.launcher()):
+            path.parent.mkdir(parents=True)
+            path.symlink_to(victim)
         self.install()
         self.assertEqual(victim.read_text(encoding="utf-8"), "victim\n")
-        self.assertFalse(self.helper().is_symlink())
-        self.assertFalse(self.record().is_symlink())
+        for path in (self.helper(), self.record(), self.launcher()):
+            self.assertFalse(path.is_symlink())
 
     # refusals, each component
     def test_a_symlinked_or_writable_component_is_refused_at_each_level(self) -> None:
-        for level in ["home", "cocalc-host", "bin"]:
+        for level in ["local", "libexec", "cocalc"]:
             for kind in ["symlink", "writable"]:
                 with self.subTest(level=level, kind=kind):
-                    shutil.rmtree(self.home, ignore_errors=True)
-                    os.makedirs(self.home)
-                    paths = {
-                        "home": Path(self.home),
-                        "cocalc-host": Path(self.home) / "cocalc-host",
-                        "bin": Path(self.home) / "cocalc-host" / "bin",
-                    }
+                    local = Path(self.base) / "usr" / "local"
+                    shutil.rmtree(local, ignore_errors=True)
+                    local.mkdir()
+                    paths = {"local": local, "libexec": local / "libexec", "cocalc": local / "libexec" / "cocalc"}
                     target = paths[level]
-                    if level != "home":
+                    if level != "local":
                         target.parent.mkdir(parents=True, exist_ok=True)
                     if kind == "symlink":
                         elsewhere = Path(self.base) / f"elsewhere-{level}"
                         elsewhere.mkdir(exist_ok=True)
-                        if level == "home":
-                            os.rmdir(self.home)
+                        if level == "local":
+                            os.rmdir(local)
                         target.symlink_to(elsewhere, target_is_directory=True)
                     else:
                         target.mkdir(exist_ok=True)
                         os.chmod(target, 0o775)
                     self.assertRefused("helper")
+                    # refused before the record
+                    self.assertFalse(self.record().exists())
                     if kind == "symlink":
                         self.assertEqual(list(elsewhere.iterdir()), [])
                         target.unlink()
                     else:
                         os.chmod(target, 0o755)
+
+    def test_the_launcher_is_never_fatal_and_is_logged(self) -> None:
+        # the operator's home is unsafe: the helper and the record install
+        os.chmod(self.home, 0o775)
+        self.install()
+        self.assertTrue(self.record().exists())
+        self.assertFalse(self.launcher().exists())
+        self.assertTrue(any("project-exec launcher not installed (not fatal)" in l for l in self.logged), self.logged)
 
     def test_a_symlinked_identity_dir_is_refused(self) -> None:
         elsewhere = Path(self.base) / "elsewhere"
@@ -17050,15 +17136,14 @@ class ProjectExecInstallTest(unittest.TestCase):
             ("malformed", f"tester:x:{uid}:{gid}:{self.home}:/bin/sh\n"),
             ("uid overflow", f"tester:x:99999999999:{gid}::{self.home}:/bin/sh\n"),
             ("control byte", f"tester:x:{uid}:{gid}::{self.home}:/bin/sh\x01\n"),
-            ("home with a space", f"tester:x:{uid}:{gid}::{self.home} x:/bin/sh\n"),
         ]:
             with self.subTest(name):
                 self.write_passwd(passwd)
                 self.assertRefused("identity")
 
-    def test_the_facts_must_agree_with_passwd(self) -> None:
-        self.assertRefused("identity", replace(self.cfg, bootstrap_home=self.home + "x"))
-        self.assertRefused("identity", replace(self.cfg, bootstrap_root=self.home + "/other"))
+    def test_the_runtime_user_must_have_one_passwd_line(self) -> None:
+        self.assertRefused("identity", replace(self.cfg, ssh_user="nobody-here"))
+        self.assertRefused("identity", replace(self.cfg, ssh_user="Bad Name"))
 
     def test_nss_is_never_consulted(self) -> None:
         with mock.patch.object(bootstrap.pwd, "getpwnam", side_effect=AssertionError("NSS")):
@@ -17084,28 +17169,42 @@ class ProjectExecInstallTest(unittest.TestCase):
 
         def failing(fd):
             calls["n"] += 1
-            if calls["n"] == 3:  # the helper's file fsync
+            if calls["n"] == 1:  # the helper's file fsync, the first
                 raise OSError(errno.EIO, "injected")
             return real(fd)
 
         with mock.patch.object(bootstrap.os, "fsync", failing):
             self.assertRefused("helper")
         self.assertEqual(os.listdir(self.helper().parent), [])
+        self.assertFalse(self.record().exists())
 
-    def test_a_helper_failure_after_the_record_leaves_the_new_record_and_no_new_helper(self) -> None:
+    def test_a_helper_failure_leaves_no_new_record(self) -> None:
         self.helper().parent.mkdir(parents=True)
         self.helper().write_text("old\n", encoding="utf-8")
-        real = bootstrap.write_synced_at
+        self.record().parent.mkdir(parents=True)
+        self.record().write_text("old record\n", encoding="utf-8")
+        for failure in ("write", "read-back"):
+            with self.subTest(failure):
+                if failure == "write":
+                    real = bootstrap.write_synced_at
 
-        def second_fails(dirfd, name, *args):
-            if name == "project-exec":
-                raise OSError(errno.EIO, "injected")
-            return real(dirfd, name, *args)
+                    def fail_helper(dirfd, name, *args):
+                        if name == "project-exec":
+                            raise OSError(errno.EIO, "injected")
+                        return real(dirfd, name, *args)
 
-        with mock.patch.object(bootstrap, "write_synced_at", second_fails):
-            self.assertRefused("helper")
-        self.assertIsNotNone(bootstrap.parse_identity_record(self.record().read_bytes()))
-        self.assertEqual(self.helper().read_text(encoding="utf-8"), "old\n")
+                    patch = mock.patch.object(bootstrap, "write_synced_at", fail_helper)
+                else:
+                    real_read = bootstrap.read_back_at
+                    patch = mock.patch.object(
+                        bootstrap, "read_back_at",
+                        lambda dirfd, name, limit: (lambda info_data: (info_data[0], b"tampered"))(
+                            real_read(dirfd, name, limit)
+                        ) if name == "project-exec" else real_read(dirfd, name, limit),
+                    )
+                with patch:
+                    self.assertRefused("helper")
+                self.assertEqual(self.record().read_text(encoding="utf-8"), "old record\n")
 
     # the outcome by mode
     def test_keep_id_warns_separate_and_invalid_fail(self) -> None:
@@ -17140,7 +17239,7 @@ class ProjectExecInstallTest(unittest.TestCase):
             for err in (errno.EACCES, errno.ENOSPC):
                 for mode, fatal in [("keep-id", False), ("separate", True), ("invalid", True)]:
                     with self.subTest(point=point, err=err, mode=mode):
-                        shutil.rmtree(Path(self.home) / "cocalc-host", ignore_errors=True)
+                        shutil.rmtree(Path(self.base) / "usr" / "local" / "libexec", ignore_errors=True)
                         cfg = replace(self.cfg, project_runtime_uid_mode=mode)
                         with mock.patch.object(module, attr, side_effect=OSError(err, "injected")):
                             if fatal:
@@ -17158,7 +17257,7 @@ class ProjectExecInstallTest(unittest.TestCase):
         # as root the walk chowns what it creates; simulate root for that call
         for mode, fatal in [("keep-id", False), ("separate", True)]:
             with self.subTest(mode):
-                shutil.rmtree(Path(self.home) / "cocalc-host", ignore_errors=True)
+                shutil.rmtree(Path(self.base) / "usr" / "local" / "libexec", ignore_errors=True)
                 cfg = replace(self.cfg, project_runtime_uid_mode=mode)
                 with mock.patch.object(bootstrap.os, "geteuid", return_value=0), mock.patch.object(
                     bootstrap.os, "fchown", side_effect=OSError(errno.EPERM, "injected")

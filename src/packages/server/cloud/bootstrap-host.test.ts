@@ -240,6 +240,9 @@ describe("bootstrap-host shell templates", () => {
     expect(source).toContain(
       `$HOME/cocalc-host/bin/project-exec <project-id> pwd`,
     );
+    expect(source).toContain(
+      "root-owned /usr/local/libexec/cocalc/project-exec",
+    );
   });
 
   it("bootstrap.py's pinned runtime path is project-runner's", () => {

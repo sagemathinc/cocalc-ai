@@ -10,7 +10,27 @@ case "$project" in
   project-*) container="$project" ;;
   *) container="project-$project" ;;
 esac
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Whose podman runs the containers: the runtime user named in the root-owned
+# identity record bootstrap.py writes after installing this helper. The
+# daemon parses the record by its full grammar; here only its one line.
+record=__IDENTITY_PATH__
+if [ -L "$record" ] || [ ! -f "$record" ]; then
+  echo "project-exec: $record is missing; reconcile the host's helpers" >&2
+  exit 1
+fi
+if [ "$(/usr/bin/stat -c '%u %a' -- "$record")" != "0 644" ]; then
+  echo "project-exec: refused: $record is not root's with mode 0644" >&2
+  exit 1
+fi
+line=""
+IFS= read -r line < "$record" || true
+re='^v2 ([a-z_][a-z0-9_-]{0,31}) (0|[1-9][0-9]{0,9}) (0|[1-9][0-9]{0,9}) ([^ ]+) [0-9a-f]{64}$'
+if ! [[ "$line" =~ $re ]] || [ "${BASH_REMATCH[4]}" != __PROJECT_EXEC_PATH__ ]; then
+  echo "project-exec: refused: $record is malformed or names another helper" >&2
+  exit 1
+fi
+runtime_user="${BASH_REMATCH[1]}"
+runtime_uid="${BASH_REMATCH[2]}"
 # A separate host runs project containers only with the pinned runtime, and
 # an exec's cleanup takes the runtime of the exec's own invocation: pass it.
 # The mode is read the way project-host reads it (daemon.ts parseEnvFile):
@@ -59,10 +79,34 @@ for env_file in "$base_env" "$local_env"; do
   fi
 done
 case "$mode" in
-  keep-id) exec "$SCRIPT_DIR/as-runtime" podman exec "$container" "$@" ;;
-  separate)
-    exec "$SCRIPT_DIR/as-runtime" podman --runtime __OCI_RUNTIME_PATH__ exec "$container" "$@" ;;
+  keep-id) runtime=() ;;
+  separate) runtime=(--runtime __OCI_RUNTIME_PATH__) ;;
   *)
     echo "project-exec: refused: the runtime uid mode is invalid" >&2
     exit 1 ;;
 esac
+# The managed podman with the environment bootstrap gives project-host's own
+# podman calls (fixed paths, nothing from the caller's PATH or HOME); a
+# keep-id host without the managed runtime uses the system podman.
+runtime_current=/opt/cocalc/container-runtime/current
+runtime_dir="/mnt/cocalc/data/tmp/cocalc-podman-runtime-$runtime_uid"
+run=(/usr/bin/env
+  "XDG_RUNTIME_DIR=$runtime_dir"
+  "COCALC_PODMAN_RUNTIME_DIR=$runtime_dir"
+  CONTAINERS_CGROUP_MANAGER=cgroupfs)
+if [ -x "$runtime_current/bin/podman" ]; then
+  run+=("PATH=$runtime_current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    "CONTAINERS_CONF_OVERRIDE=$runtime_current/etc/containers/containers.conf"
+    "$runtime_current/bin/podman")
+elif [ "$mode" = keep-id ] && [ -x /usr/bin/podman ]; then
+  run+=(PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/podman)
+else
+  echo "project-exec: refused: the managed podman ($runtime_current/bin/podman) is missing" >&2
+  exit 1
+fi
+# the runtime user can't always enter the caller's working directory
+cd /
+if [ "$(/usr/bin/id -u)" = "$runtime_uid" ]; then
+  exec "${run[@]}" "${runtime[@]}" exec "$container" "$@"
+fi
+exec /usr/bin/sudo -H -u "$runtime_user" -- "${run[@]}" "${runtime[@]}" exec "$container" "$@"

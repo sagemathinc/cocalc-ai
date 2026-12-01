@@ -1,147 +1,157 @@
 [
   {
     "name": "valid",
-    "record": "v1 ubuntu 1000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": true
+    "valid": true,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
     "name": "valid: root, uid 0",
-    "record": "v1 root 0 0 /root 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": true
+    "valid": true,
+    "record": "v2 root 0 0 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
-    "name": "valid: underscore, dot and dash in the home",
-    "record": "v1 _svc-1 4294967294 7 /srv/a.b_c-d 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": true
+    "name": "valid: underscore and dash in the name, the largest uid",
+    "valid": true,
+    "record": "v2 _svc-1 4294967294 7 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
     "name": "no final newline",
-    "record": "v1 ubuntu 1000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    "valid": false
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   },
   {
     "name": "two lines",
-    "record": "v1 ubuntu 1000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nv1 ubuntu 1000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nv2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
     "name": "trailing space",
-    "record": "v1 ubuntu 1000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \n",
-    "valid": false
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \n"
   },
   {
     "name": "double space",
-    "record": "v1 ubuntu  1000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "valid": false,
+    "record": "v2 cocalc-host  2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
     "name": "extra field",
-    "record": "v1 ubuntu 1000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef x\n",
-    "valid": false
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef x\n"
   },
   {
     "name": "missing field",
-    "record": "v1 ubuntu 1000 1000 /home/ubuntu\n",
-    "valid": false
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec\n"
   },
   {
-    "name": "wrong version",
-    "record": "v2 ubuntu 1000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "name": "the old version (a home, not the helper)",
+    "valid": false,
+    "record": "v1 ubuntu 1000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "unknown version",
+    "valid": false,
+    "record": "v3 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
     "name": "uppercase name",
-    "record": "v1 Ubuntu 1000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "valid": false,
+    "record": "v2 Cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
     "name": "name too long",
-    "record": "v1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "valid": false,
+    "record": "v2 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
     "name": "uid leading zero",
-    "record": "v1 ubuntu 01000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "valid": false,
+    "record": "v2 cocalc-host 02000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
     "name": "uid overflow",
-    "record": "v1 ubuntu 4294967295 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "valid": false,
+    "record": "v2 cocalc-host 4294967295 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
     "name": "gid not decimal",
-    "record": "v1 ubuntu 1000 1e3 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2e3 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
-    "name": "home with a space",
-    "record": "v1 ubuntu 1000 1000 /home/u x 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "name": "another helper path",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /home/ubuntu/cocalc-host/bin/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
-    "name": "home with a tab",
-    "record": "v1 ubuntu 1000 1000 /home/u\tx 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "name": "the helper path with a space",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/co calc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
-    "name": "home with a control byte",
-    "record": "v1 ubuntu 1000 1000 /home/u\u0001x 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "name": "the helper path with a tab",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project\texec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
-    "name": "home with a non-ASCII byte",
-    "record": "v1 ubuntu 1000 1000 /home/\u00e9 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "name": "the helper path with a control byte",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project\u0001exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
-    "name": "home relative",
-    "record": "v1 ubuntu 1000 1000 home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "name": "the helper path with a non-ASCII byte",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-éxec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
-    "name": "home is /",
-    "record": "v1 ubuntu 1000 1000 / 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "name": "the helper path relative",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
-    "name": "home with a trailing slash",
-    "record": "v1 ubuntu 1000 1000 /home/ubuntu/ 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "name": "the helper path is /",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 / 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
-    "name": "home with //",
-    "record": "v1 ubuntu 1000 1000 /home//ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "name": "the helper path with a trailing slash",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec/ 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
-    "name": "home with ..",
-    "record": "v1 ubuntu 1000 1000 /home/../root 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "name": "the helper path with //",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local//libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
-    "name": "home with .",
-    "record": "v1 ubuntu 1000 1000 /home/./ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "name": "the helper path with ..",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/../cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "the helper path with .",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/./cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
     "name": "uppercase sha",
-    "record": "v1 ubuntu 1000 1000 /home/ubuntu 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\n",
-    "valid": false
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\n"
   },
   {
     "name": "short sha",
-    "record": "v1 ubuntu 1000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n",
-    "valid": false
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n"
   },
   {
     "name": "oversized",
-    "record": "v1 ubuntu 1000 1000 /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
-    "valid": false
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
   },
   {
     "name": "empty",
-    "record": "",
-    "valid": false
+    "valid": false,
+    "record": ""
   }
 ]

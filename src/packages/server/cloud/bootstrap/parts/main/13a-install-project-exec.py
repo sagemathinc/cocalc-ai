@@ -1,14 +1,19 @@
-# project-exec, the operator's `podman exec` helper in the bootstrap user's
-# cocalc-host/bin (the README names $HOME/cocalc-host/bin/project-exec). It
-# used to be written only by the cloud-init startup script, so a reconcile
-# never updated it; bootstrap.py now renders and installs it in every run that
-# writes the helpers, together with a root-owned record of whose helper it is.
-# project-runner's separate-mode preflight reads that record, checks the
-# installed helper against PROJECT_EXEC_SHA256 and refuses separate starts
-# until they match.
+# project-exec, the operator's `podman exec` helper. It used to be written
+# only by the cloud-init startup script, into the bootstrap user's home, so a
+# reconcile never updated it, and the daemon (another uid) can't always enter
+# that home to check it. bootstrap.py now installs it, root's, at
+# PROJECT_EXEC_PATH next to the pinned runtime, in every run that writes the
+# helpers; then a root-owned record naming the runtime user and the helper's
+# digest; then, for the operator, a launcher at the README's
+# $HOME/cocalc-host/bin/project-exec. project-runner's separate-mode preflight
+# reads the record, checks the helper at PROJECT_EXEC_PATH against
+# PROJECT_EXEC_SHA256 and refuses separate starts until they match; it never
+# looks at the launcher.
 PROJECT_EXEC_TEMPLATE = r'''
 @@bootstrap-include embedded/project-exec.sh@@
 '''
+PROJECT_EXEC_PATH = "/usr/local/libexec/cocalc/project-exec"
+PROJECT_EXEC_LAUNCHER = '#!/bin/sh\nexec /usr/local/libexec/cocalc/project-exec "$@"\n'
 PROJECT_EXEC_IDENTITY_DIR = "/etc/cocalc"
 PROJECT_EXEC_IDENTITY_NAME = "project-exec-identity"
 PROJECT_EXEC_IDENTITY_MAX_BYTES = 512
@@ -18,7 +23,7 @@ PASSWD_MAX_LINE = 4096
 IDENTITY_NAME_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 IDENTITY_ID_RE = re.compile(r"0|[1-9][0-9]{0,9}")
 IDENTITY_ID_MAX = 4294967294
-IDENTITY_HOME_RE = re.compile(r"/[A-Za-z0-9._/-]{1,255}")
+IDENTITY_PATH_RE = re.compile(r"/[A-Za-z0-9._/-]{1,255}")
 IDENTITY_SHA_RE = re.compile(r"[0-9a-f]{64}")
 # Warnings a keep-id host's run reports instead of failing (see
 # project_exec_step); the final status of the run names them.
@@ -27,7 +32,7 @@ PROJECT_EXEC_WARNINGS: list[str] = []
 
 class ProjectExecInstallError(RuntimeError):
     """project-exec or its identity record could not be installed and
-    verified; reason is a short token (identity, record, helper)."""
+    verified; reason is a short token (identity, helper, record)."""
 
     def __init__(self, reason: str, detail: str):
         # every status and log line that shows the error names project-exec
@@ -37,17 +42,21 @@ class ProjectExecInstallError(RuntimeError):
 
 
 def project_exec_text() -> str:
-    return PROJECT_EXEC_TEMPLATE.replace("__OCI_RUNTIME_PATH__", str(OCI_RUNTIME_PATH))
+    return (
+        PROJECT_EXEC_TEMPLATE.replace("__OCI_RUNTIME_PATH__", str(OCI_RUNTIME_PATH))
+        .replace("__PROJECT_EXEC_PATH__", PROJECT_EXEC_PATH)
+        .replace("__IDENTITY_PATH__", f"{PROJECT_EXEC_IDENTITY_DIR}/{PROJECT_EXEC_IDENTITY_NAME}")
+    )
 
 
 def project_exec_sha256() -> str:
     return hashlib.sha256(project_exec_text().encode("utf-8")).hexdigest()
 
 
-def identity_home_ok(home: str) -> bool:
-    if not IDENTITY_HOME_RE.fullmatch(home) or home == "/" or home.endswith("/"):
+def identity_path_ok(path: str) -> bool:
+    if not IDENTITY_PATH_RE.fullmatch(path) or path == "/" or path.endswith("/"):
         return False
-    parts = home.split("/")[1:]
+    parts = path.split("/")[1:]
     return all(part not in ("", ".", "..") for part in parts)
 
 
@@ -55,16 +64,17 @@ def identity_id_ok(value: str) -> bool:
     return bool(IDENTITY_ID_RE.fullmatch(value)) and int(value) <= IDENTITY_ID_MAX
 
 
-def identity_record_bytes(name: str, uid: int, gid: int, home: str, sha256: str) -> bytes:
-    """The record's exact bytes; every field is checked against the closed
-    grammar first, so a value the reader would reject is never written."""
-    fields = ["v1", name, str(uid), str(gid), home, sha256]
+def identity_record_bytes(name: str, uid: int, gid: int, path: str, sha256: str) -> bytes:
+    """The record's exact bytes: the runtime user, its ids, the helper's
+    path and digest. Every field is checked against the closed grammar
+    first, so a value the reader would reject is never written."""
+    fields = ["v2", name, str(uid), str(gid), path, sha256]
     if not IDENTITY_NAME_RE.fullmatch(name):
-        raise ProjectExecInstallError("identity", "the bootstrap user's name is outside the grammar")
+        raise ProjectExecInstallError("identity", "the runtime user's name is outside the grammar")
     if not (identity_id_ok(fields[2]) and identity_id_ok(fields[3])):
-        raise ProjectExecInstallError("identity", "the bootstrap user's uid or gid is out of range")
-    if not identity_home_ok(home):
-        raise ProjectExecInstallError("identity", "the bootstrap user's home is outside the grammar")
+        raise ProjectExecInstallError("identity", "the runtime user's uid or gid is out of range")
+    if path != PROJECT_EXEC_PATH or not identity_path_ok(path):
+        raise ProjectExecInstallError("identity", "the helper path is not the canonical one")
     if not IDENTITY_SHA_RE.fullmatch(sha256):
         raise ProjectExecInstallError("identity", "the helper digest is malformed")
     data = (" ".join(fields) + "\n").encode("ascii")
@@ -74,8 +84,9 @@ def identity_record_bytes(name: str, uid: int, gid: int, home: str, sha256: str)
 
 
 def parse_identity_record(data: bytes) -> tuple[str, int, int, str, str] | None:
-    """(name, uid, gid, home, sha256), or None if data is not exactly one
-    record line in the closed grammar (project-runner parses the same way)."""
+    """(name, uid, gid, path, sha256), or None if data is not exactly one
+    record line in the closed grammar, naming the canonical helper
+    (project-runner parses the same way)."""
     if len(data) > PROJECT_EXEC_IDENTITY_MAX_BYTES or not data.endswith(b"\n"):
         return None
     line = data[:-1]
@@ -86,18 +97,19 @@ def parse_identity_record(data: bytes) -> tuple[str, int, int, str, str] | None:
     except UnicodeDecodeError:
         return None
     fields = text.split(" ")
-    if len(fields) != 6 or fields[0] != "v1":
+    if len(fields) != 6 or fields[0] != "v2":
         return None
-    _, name, uid, gid, home, sha256 = fields
+    _, name, uid, gid, path, sha256 = fields
     if not (
         IDENTITY_NAME_RE.fullmatch(name)
         and identity_id_ok(uid)
         and identity_id_ok(gid)
-        and identity_home_ok(home)
+        and identity_path_ok(path)
+        and path == PROJECT_EXEC_PATH
         and IDENTITY_SHA_RE.fullmatch(sha256)
     ):
         return None
-    return name, int(uid), int(gid), home, sha256
+    return name, int(uid), int(gid), path, sha256
 
 
 def read_passwd_identity(name: str, passwd_path: str = PASSWD_PATH) -> tuple[int, int, str]:
@@ -148,17 +160,17 @@ def read_passwd_identity(name: str, passwd_path: str = PASSWD_PATH) -> tuple[int
             matches.append(fields)
     if len(matches) != 1:
         raise ProjectExecInstallError(
-            "identity", f"{passwd_path} has {len(matches)} lines for the bootstrap user, not 1"
+            "identity", f"{passwd_path} has {len(matches)} lines for {name}, not 1"
         )
     fields = matches[0]
     if len(fields) != 7:
-        raise ProjectExecInstallError("identity", f"{passwd_path}'s line for the bootstrap user is malformed")
+        raise ProjectExecInstallError("identity", f"{passwd_path}'s line for {name} is malformed")
     try:
         uid_text, gid_text, home = (f.decode("ascii") for f in (fields[2], fields[3], fields[5]))
     except UnicodeDecodeError as err:
-        raise ProjectExecInstallError("identity", "the bootstrap user's passwd fields are not ASCII") from err
+        raise ProjectExecInstallError("identity", f"{name}'s passwd fields are not ASCII") from err
     if not (identity_id_ok(uid_text) and identity_id_ok(gid_text)):
-        raise ProjectExecInstallError("identity", "the bootstrap user's uid or gid is out of range")
+        raise ProjectExecInstallError("identity", f"{name}'s uid or gid is out of range")
     return int(uid_text), int(gid_text), home
 
 
@@ -276,31 +288,51 @@ def install_project_exec(
     cfg: BootstrapConfig,
     *,
     anchor: str = "/",
+    exec_dir: str | None = None,
     identity_dir: str | None = None,
     passwd_path: str | None = None,
     trusted: set[int] | None = None,
 ) -> None:
-    """Resolve the bootstrap user's identity, write the record, then install
-    and verify project-exec, all in this run; any failure raises
-    ProjectExecInstallError (project_exec_step decides whether that is
-    fatal)."""
+    """Install and verify project-exec (root's), then write the record, all
+    in this run: a helper that fails its read-back leaves no new record. Any
+    failure raises ProjectExecInstallError (project_exec_step decides whether
+    that is fatal). Last, the operator's launcher, whose failure is only
+    logged: nothing checks or depends on it."""
     trusted = {0} if trusted is None else trusted
+    exec_dir = os.path.dirname(PROJECT_EXEC_PATH) if exec_dir is None else exec_dir
     identity_dir = PROJECT_EXEC_IDENTITY_DIR if identity_dir is None else identity_dir
     passwd_path = PASSWD_PATH if passwd_path is None else passwd_path
-    name = cfg.bootstrap_user
+    name = cfg.ssh_user
     if not IDENTITY_NAME_RE.fullmatch(name or ""):
-        raise ProjectExecInstallError("identity", "the bootstrap user's name is outside the grammar")
-    uid, gid, home = read_passwd_identity(name, passwd_path)
-    if not identity_home_ok(home):
-        raise ProjectExecInstallError("identity", "the bootstrap user's home is outside the grammar")
-    if cfg.bootstrap_home != home or cfg.bootstrap_root != home + "/cocalc-host":
-        raise ProjectExecInstallError("identity", "the bootstrap facts disagree with passwd")
+        raise ProjectExecInstallError("identity", "the runtime user's name is outside the grammar")
+    uid, gid, _home = read_passwd_identity(name, passwd_path)
     text = project_exec_text().encode("utf-8")
     expected = hashlib.sha256(text).hexdigest()
-    record = identity_record_bytes(name, uid, gid, home, expected)
+    record = identity_record_bytes(name, uid, gid, PROJECT_EXEC_PATH, expected)
     as_root = os.geteuid() == 0
+    me = 0 if as_root else os.geteuid()
 
-    # 1. the record, root's
+    # 1. the helper, root's, in root-owned directories
+    exec_fd = open_checked_dirs(
+        exec_dir, anchor=anchor, trusted=trusted, owner_from=None, owner=0,
+        create=("libexec", os.path.basename(exec_dir)),
+    )
+    try:
+        try:
+            write_synced_at(exec_fd, "project-exec", text, 0o755, (0, 0) if as_root else None)
+            info, data = read_back_at(exec_fd, "project-exec", len(text))
+        except OSError as err:
+            raise ProjectExecInstallError("helper", err.strerror or str(err)) from err
+        if (
+            stat.S_IMODE(info.st_mode) != 0o755
+            or info.st_uid != me
+            or hashlib.sha256(data).hexdigest() != expected
+        ):
+            raise ProjectExecInstallError("helper", "the installed helper does not read back")
+    finally:
+        os.close(exec_fd)
+
+    # 2. only now the record, root's
     try:
         dir_fd = open_checked_dirs(
             identity_dir, anchor=anchor, trusted=trusted, owner_from=None, owner=0,
@@ -316,31 +348,38 @@ def install_project_exec(
             raise ProjectExecInstallError("record", err.strerror or str(err)) from err
         if (
             stat.S_IMODE(info.st_mode) != 0o644
-            or info.st_uid != (0 if as_root else os.geteuid())
-            or parse_identity_record(data) != (name, uid, gid, home, expected)
+            or info.st_uid != me
+            or parse_identity_record(data) != (name, uid, gid, PROJECT_EXEC_PATH, expected)
         ):
             raise ProjectExecInstallError("record", "the written record does not read back")
     finally:
         os.close(dir_fd)
 
-    # 2. the helper, the bootstrap user's
-    bin_dir = home + "/cocalc-host/bin"
+    # 3. the operator's launcher (README path)
+    try:
+        install_project_exec_launcher(cfg, anchor=anchor, passwd_path=passwd_path, trusted=trusted)
+    except Exception as err:
+        log_line(cfg, f"bootstrap: project-exec launcher not installed (not fatal): {err}")
+
+
+def install_project_exec_launcher(
+    cfg: BootstrapConfig, *, anchor: str, passwd_path: str, trusted: set[int]
+) -> None:
+    """$HOME/cocalc-host/bin/project-exec of the bootstrap user: a two-line
+    script that runs PROJECT_EXEC_PATH, the bootstrap user's."""
+    name = cfg.bootstrap_user
+    if not IDENTITY_NAME_RE.fullmatch(name or ""):
+        raise ProjectExecInstallError("launcher", "the bootstrap user's name is outside the grammar")
+    uid, gid, home = read_passwd_identity(name, passwd_path)
+    if not identity_path_ok(home):
+        raise ProjectExecInstallError("launcher", "the bootstrap user's home is outside the grammar")
+    data = PROJECT_EXEC_LAUNCHER.encode("utf-8")
     bin_fd = open_checked_dirs(
-        bin_dir, anchor=anchor, trusted=trusted, owner_from=home, owner=uid,
+        home + "/cocalc-host/bin", anchor=anchor, trusted=trusted, owner_from=home, owner=uid,
         create=("cocalc-host", "bin"),
     )
     try:
-        try:
-            write_synced_at(bin_fd, "project-exec", text, 0o755, (uid, gid) if as_root else None)
-            info, data = read_back_at(bin_fd, "project-exec", len(text))
-        except OSError as err:
-            raise ProjectExecInstallError("helper", err.strerror or str(err)) from err
-        if (
-            stat.S_IMODE(info.st_mode) != 0o755
-            or info.st_uid != (uid if as_root else os.geteuid())
-            or hashlib.sha256(data).hexdigest() != expected
-        ):
-            raise ProjectExecInstallError("helper", "the installed helper does not read back")
+        write_synced_at(bin_fd, "project-exec", data, 0o755, (uid, gid) if os.geteuid() == 0 else None)
     finally:
         os.close(bin_fd)
 

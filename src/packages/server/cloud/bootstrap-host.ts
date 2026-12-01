@@ -2306,7 +2306,8 @@ bin/
   acp-logs [lines]        - tail ACP worker log
   as-runtime <cmd>        - run a command as the runtime user with podman env
   podman ...              - rootless podman helper for operator debugging
-  project-exec <id> ...   - podman exec helper for a project container
+  project-exec <id> ...   - podman exec in a project container (runs the
+                            root-owned /usr/local/libexec/cocalc/project-exec)
   logs-cf                 - tail cloudflared logs (if enabled; runtime user)
   ctl-cf                  - cloudflared {start|stop|restart|status} (runtime user)
   fetch-project-bundle.sh - refresh project bundle from software endpoint
