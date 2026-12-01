@@ -151,8 +151,17 @@ function host(over: Record<string, any> = {}, recordText?: string) {
 }
 
 describe("the gate: the record, then the canonical helper", () => {
-  const check = (h: ReturnType<typeof host>, daemonUid = UID) =>
-    checkProjectExec({ deps: h.deps, expectedSha256: h.expected, daemonUid });
+  const check = (
+    h: ReturnType<typeof host>,
+    daemonUid = UID,
+    daemonGid = UID,
+  ) =>
+    checkProjectExec({
+      deps: h.deps,
+      expectedSha256: h.expected,
+      daemonUid,
+      daemonGid,
+    });
 
   it("ok", async () => {
     expect(await check(host())).toEqual({ ok: true });
@@ -267,6 +276,31 @@ describe("the gate: the record, then the canonical helper", () => {
       "helper-unsafe",
     ],
     [
+      "the helper not executable (0644)",
+      { [PROJECT_EXEC_PATH]: { data: HELPER, mode: 0o644 } },
+      "helper-unsafe",
+    ],
+    [
+      "the helper 0744",
+      { [PROJECT_EXEC_PATH]: { data: HELPER, mode: 0o744 } },
+      "helper-unsafe",
+    ],
+    [
+      "the helper setuid (04755)",
+      { [PROJECT_EXEC_PATH]: { data: HELPER, mode: 0o4755 } },
+      "helper-unsafe",
+    ],
+    [
+      "the helper setgid (02755)",
+      { [PROJECT_EXEC_PATH]: { data: HELPER, mode: 0o2755 } },
+      "helper-unsafe",
+    ],
+    [
+      "the helper sticky (01755)",
+      { [PROJECT_EXEC_PATH]: { data: HELPER, mode: 0o1755 } },
+      "helper-unsafe",
+    ],
+    [
       "the helper an old render",
       { [PROJECT_EXEC_PATH]: { data: "old\n", mode: 0o755 } },
       "sha-mismatch",
@@ -280,19 +314,27 @@ describe("the gate: the record, then the canonical helper", () => {
     expect(await check(h)).toEqual({ ok: false, reason: "record-version" });
   });
 
-  it("a record naming another runtime user", async () => {
+  it("a record naming another runtime uid or gid", async () => {
     const h = host();
-    expect(await check(h, UID + 1)).toEqual({
-      ok: false,
-      reason: "record-user",
-    });
-    expect(
-      await checkProjectExec({
-        deps: h.deps,
-        expectedSha256: h.expected,
-        daemonUid: undefined,
-      }),
-    ).toEqual({ ok: false, reason: "record-user" });
+    for (const [uid, gid] of [
+      [UID + 1, UID],
+      [UID, UID + 1],
+    ])
+      expect(await check(h, uid, gid)).toEqual({
+        ok: false,
+        reason: "record-user",
+      });
+    for (const ids of [
+      { daemonUid: undefined, daemonGid: UID },
+      { daemonUid: UID, daemonGid: undefined },
+    ])
+      expect(
+        await checkProjectExec({
+          deps: h.deps,
+          expectedSha256: h.expected,
+          ...ids,
+        }),
+      ).toEqual({ ok: false, reason: "record-user" });
   });
 
   it("the operator's home and its launcher are never consulted", async () => {
@@ -317,6 +359,7 @@ describe("the gate: the record, then the canonical helper", () => {
         deps,
         expectedSha256: h.expected,
         daemonUid: UID,
+        daemonGid: UID,
       }),
     ).toEqual({
       ok: false,
@@ -356,6 +399,7 @@ const asRoot = process.getuid?.() === 0;
     // ancestors of the test directory (/tmp is 1777) are reported safe. Every
     // component under the test directory is the real lstat, open and hash.
     const me = process.getuid!();
+    const myGid = process.getgid!();
     const deps = (): ProjectExecDeps => ({
       ...REAL_PROJECT_EXEC_DEPS,
       async lstat(path) {
@@ -372,7 +416,7 @@ const asRoot = process.getuid?.() === 0;
       chmodSync(join(dir, "libexec", "project-exec"), 0o755);
       writeFileSync(
         join(dir, "etc", "project-exec-identity"),
-        `v2 tester ${me} ${me} ${PROJECT_EXEC_PATH} ${sha(HELPER)}\n`,
+        `v2 tester ${me} ${myGid} ${PROJECT_EXEC_PATH} ${sha(HELPER)}\n`,
       );
       chmodSync(join(dir, "etc", "project-exec-identity"), 0o644);
     }
@@ -382,6 +426,7 @@ const asRoot = process.getuid?.() === 0;
         helperPath: join(dir, "libexec", "project-exec"),
         expectedSha256: sha(HELPER),
         daemonUid: me,
+        daemonGid: myGid,
         deps: deps(),
       });
 
@@ -506,6 +551,7 @@ describe("the mode the helper reads must be the daemon's (mode-source)", () => {
       deps: h.deps,
       expectedSha256: h.expected,
       daemonUid: UID,
+      daemonGid: UID,
       effectiveMode,
     });
 

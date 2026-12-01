@@ -32,7 +32,7 @@ import {
 
 /** sha256 of bootstrap.py's project-exec render (a test keeps them equal). */
 export const PROJECT_EXEC_SHA256 =
-  "186ceaf6f2c27392003d4ff102994ea09719f654f7cf1333de2a622dac92b44f";
+  "a46567951ddcfa48925a75aaf9d1f6627040e97c6ff14f213eaf04f3ea3b4521";
 
 export const PROJECT_EXEC_PATH = "/usr/local/libexec/cocalc/project-exec";
 export const PROJECT_EXEC_IDENTITY_PATH = "/etc/cocalc/project-exec-identity";
@@ -220,6 +220,7 @@ export async function checkProjectExec({
   helperPath = PROJECT_EXEC_PATH,
   expectedSha256 = PROJECT_EXEC_SHA256,
   daemonUid = process.getuid?.(),
+  daemonGid = process.getgid?.(),
   effectiveMode,
   deps = REAL_PROJECT_EXEC_DEPS,
 }: {
@@ -227,8 +228,9 @@ export async function checkProjectExec({
   /** tests only: the record always names PROJECT_EXEC_PATH */
   helperPath?: string;
   expectedSha256?: string;
-  /** the runtime user the record must name */
+  /** the runtime user's ids, which the record must name */
   daemonUid?: number;
+  daemonGid?: number;
   // the daemon's own mode (its process env, which may also come from where
   // the helper can't see): on a separate host the helper must read the same
   effectiveMode?: "keep-id" | "separate" | "invalid";
@@ -275,7 +277,12 @@ export async function checkProjectExec({
     if (identity == null) return fail("record-malformed");
     if (identity.sha256 !== expectedSha256) return fail("record-version");
     // the helper runs podman as the runtime user, which is this daemon
-    if (daemonUid == null || identity.uid !== daemonUid)
+    if (
+      daemonUid == null ||
+      daemonGid == null ||
+      identity.uid !== daemonUid ||
+      identity.gid !== daemonGid
+    )
       return fail("record-user");
 
     // the helper: every directory and the file root's, none writable by
@@ -297,7 +304,7 @@ export async function checkProjectExec({
     if (
       helperFacts.type !== "file" ||
       helperFacts.uid !== 0 ||
-      helperFacts.mode & NO_GROUP_OTHER_WRITE
+      (helperFacts.mode & 0o7777) !== 0o755
     )
       return fail("helper-unsafe");
     if (Number(helperFacts.identity.size) > HELPER_MAX_BYTES)

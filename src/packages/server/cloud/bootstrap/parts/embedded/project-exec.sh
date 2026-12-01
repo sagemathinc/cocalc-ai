@@ -11,8 +11,8 @@ case "$project" in
   *) container="project-$project" ;;
 esac
 # Whose podman runs the containers: the runtime user named in the root-owned
-# identity record bootstrap.py writes after installing this helper. The
-# daemon parses the record by its full grammar; here only its one line.
+# identity record bootstrap.py writes after installing this helper, read by
+# the same closed grammar as the daemon's: one line, its newline, then EOF.
 record=__IDENTITY_PATH__
 if [ -L "$record" ] || [ ! -f "$record" ]; then
   echo "project-exec: $record is missing; reconcile the host's helpers" >&2
@@ -22,15 +22,34 @@ if [ "$(/usr/bin/stat -c '%u %a' -- "$record")" != "0 644" ]; then
   echo "project-exec: refused: $record is not root's with mode 0644" >&2
   exit 1
 fi
-line=""
-IFS= read -r line < "$record" || true
-re='^v2 ([a-z_][a-z0-9_-]{0,31}) (0|[1-9][0-9]{0,9}) (0|[1-9][0-9]{0,9}) ([^ ]+) [0-9a-f]{64}$'
-if ! [[ "$line" =~ $re ]] || [ "${BASH_REMATCH[4]}" != __PROJECT_EXEC_PATH__ ]; then
+# bytes, not characters, for the length check and the patterns below
+LC_ALL=C
+malformed() {
   echo "project-exec: refused: $record is malformed or names another helper" >&2
   exit 1
-fi
+}
+size="$(/usr/bin/stat -c %s -- "$record")"
+[ "$size" -ge 1 ] && [ "$size" -le 512 ] || malformed
+# exactly one newline, and it is the last byte
+[ "$(LC_ALL=C /usr/bin/tr -cd '\n' < "$record" | /usr/bin/wc -c)" = 1 ] || malformed
+[ "$(/usr/bin/tail -c 1 -- "$record" | /usr/bin/od -An -tx1 | /usr/bin/tr -d ' \n')" = 0a ] || malformed
+line=""
+IFS= read -r line < "$record" || malformed
+[ "${#line}" = "$((size - 1))" ] || malformed
+re='^v2 ([a-z_][a-z0-9_-]{0,31}) (0|[1-9][0-9]{0,9}) (0|[1-9][0-9]{0,9}) ([^ ]+) [0-9a-f]{64}$'
+[[ "$line" =~ $re ]] || malformed
+[ "${BASH_REMATCH[4]}" = __PROJECT_EXEC_PATH__ ] || malformed
 runtime_user="${BASH_REMATCH[1]}"
 runtime_uid="${BASH_REMATCH[2]}"
+runtime_gid="${BASH_REMATCH[3]}"
+(( runtime_uid <= 4294967294 && runtime_gid <= 4294967294 )) || malformed
+# the name must still be that uid and gid: no passwd change since bootstrap
+# wrote the record
+if [ "$(/usr/bin/id -u -- "$runtime_user" 2>/dev/null)" != "$runtime_uid" ] ||
+  [ "$(/usr/bin/id -g -- "$runtime_user" 2>/dev/null)" != "$runtime_gid" ]; then
+  echo "project-exec: refused: $runtime_user is no longer uid $runtime_uid gid $runtime_gid; reconcile the host's helpers" >&2
+  exit 1
+fi
 # A separate host runs project containers only with the pinned runtime, and
 # an exec's cleanup takes the runtime of the exec's own invocation: pass it.
 # The mode is read the way project-host reads it (daemon.ts parseEnvFile):
@@ -107,6 +126,10 @@ fi
 # the runtime user can't always enter the caller's working directory
 cd /
 if [ "$(/usr/bin/id -u)" = "$runtime_uid" ]; then
+  if [ "$(/usr/bin/id -g)" != "$runtime_gid" ]; then
+    echo "project-exec: refused: running as uid $runtime_uid but not gid $runtime_gid" >&2
+    exit 1
+  fi
   exec "${run[@]}" "${runtime[@]}" exec "$container" "$@"
 fi
 exec /usr/bin/sudo -H -u "$runtime_user" -- "${run[@]}" "${runtime[@]}" exec "$container" "$@"

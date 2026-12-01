@@ -16866,7 +16866,7 @@ class ProjectExecInstallTest(unittest.TestCase):
         for absent in ("as-runtime", "SCRIPT_DIR", "BASH_SOURCE", "$HOME", "command -v"):
             self.assertNotIn(absent, text)
         self.assertIn(f"record={bootstrap.PROJECT_EXEC_IDENTITY_DIR}/{bootstrap.PROJECT_EXEC_IDENTITY_NAME}\n", text)
-        self.assertIn(f'!= {bootstrap.PROJECT_EXEC_PATH} ]', text)
+        self.assertIn(f'= {bootstrap.PROJECT_EXEC_PATH} ] || malformed', text)
         self.assertEqual(text.count('"${runtime[@]}" exec "$container" "$@"'), 2)
         self.assertEqual(os.path.dirname(bootstrap.PROJECT_EXEC_PATH), str(bootstrap.OCI_RUNTIME_PATH.parent))
 
@@ -16876,11 +16876,26 @@ class ProjectExecInstallTest(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), bootstrap.project_exec_sha256())
 
-    def rendered(self, d: Path, base_env: Path, local_env: Path, *, uid: int | None = None) -> Path:
+    def rendered(
+        self, d: Path, base_env: Path, local_env: Path, *, uid: int | None = None, users: dict | None = None
+    ) -> Path:
         """The render with its fixed paths moved under d: the record (this
-        test's uid stands in for root), the env files, sudo and the managed
-        podman, a stub that prints its environment's runtime dir and argv."""
+        test's uid stands in for root), the env files, sudo, id (users maps a
+        name to its live "uid gid"; the record's tester by default) and the
+        managed podman, a stub that prints its environment's runtime dir and
+        argv."""
         uid = os.getuid() if uid is None else uid
+        users = {"tester": f"{uid} {os.getgid()}"} if users is None else users
+        (d / "users").write_text("".join(f"{k} {v}\n" for k, v in users.items()), encoding="utf-8")
+        (d / "id").write_text(
+            "#!/bin/sh\n"
+            '[ "$#" = 1 ] && exec /usr/bin/id "$1"\n'
+            f'line=$(grep "^$3 " {d}/users) || {{ echo "id: $3: no such user" >&2; exit 1; }}\n'
+            'set -- "$1" $line\n'
+            'case "$1" in -u) echo "$3";; -g) echo "$4";; esac\n',
+            encoding="utf-8",
+        )
+        os.chmod(d / "id", 0o755)
         rec = d / "project-exec-identity"
         rec.write_bytes(
             bootstrap.identity_record_bytes("tester", uid, os.getgid(), bootstrap.PROJECT_EXEC_PATH, "0" * 64)
@@ -16902,8 +16917,9 @@ class ProjectExecInstallTest(unittest.TestCase):
             .replace("local_env=/etc/cocalc/project-host.local.env", f"local_env={local_env}")
             .replace("runtime_current=/opt/cocalc/container-runtime/current", f"runtime_current={current}")
             .replace("exec /usr/bin/sudo ", f"exec {d}/sudo ")
+            .replace("/usr/bin/id ", f"{d}/id ")
         )
-        for fixed in ("/etc/cocalc/", "/opt/cocalc/container-runtime", "/usr/bin/sudo", '"0 644"'):
+        for fixed in ("/etc/cocalc/", "/opt/cocalc/container-runtime", "/usr/bin/sudo", '"0 644"', "/usr/bin/id"):
             self.assertNotIn(fixed, script)
         (d / "project-exec").write_text(script, encoding="utf-8")
         os.chmod(d / "project-exec", 0o755)
@@ -16954,10 +16970,47 @@ class ProjectExecInstallTest(unittest.TestCase):
         d = Path(self.base) / "other"
         d.mkdir()
         script = self.rendered(d, d / "project-host.env", d / "project-host.local.env", uid=os.getuid() + 1)
+        # (the default users table maps tester to the record's uid)
         run = subprocess.run(["bash", str(script), "1", "id"], capture_output=True, text=True, cwd=self.home)
         self.assertEqual(run.stdout, "podman exec project-1 id\n", run.stderr)
         self.assertIn("sudo -H -u tester --", run.stderr)
         self.assertIn(f"cocalc-podman-runtime-{os.getuid() + 1}", run.stderr)
+
+    def test_the_rendered_script_reads_the_record_by_the_shared_grammar(self) -> None:
+        # every case of the table the daemon's and bootstrap.py's parsers use
+        cases = json.loads(
+            (self.ROOT / "project-runner" / "run" / "fixtures" / "project-exec-identity-cases.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        d = Path(self.base) / "grammar"
+        d.mkdir()
+        script = self.rendered(d, d / "project-host.env", d / "project-host.local.env")
+        rec = d / "project-exec-identity"
+        for case in cases:
+            with self.subTest(case["name"]):
+                rec.write_bytes(case["record"].encode("utf-8"))
+                os.chmod(rec, 0o644)
+                run = subprocess.run(["bash", str(script), "1", "id"], capture_output=True, text=True)
+                malformed = "is malformed or names another helper" in run.stderr
+                self.assertEqual(malformed, not case["valid"], run.stderr)
+                if not case["valid"]:
+                    self.assertEqual((run.returncode, run.stdout), (1, ""))
+
+    def test_the_rendered_script_refuses_a_name_whose_ids_changed(self) -> None:
+        uid, gid = os.getuid(), os.getgid()
+        for name, users in [
+            ("the name now another uid", {"tester": f"{uid + 1} {gid}"}),
+            ("the name now another gid", {"tester": f"{uid} {gid + 1}"}),
+            ("the name gone", {}),
+        ]:
+            with self.subTest(name):
+                d = Path(self.base) / f"ids-{len(users)}-{abs(hash(name)) % 1000}"
+                d.mkdir()
+                script = self.rendered(d, d / "project-host.env", d / "project-host.local.env", users=users)
+                run = subprocess.run(["bash", str(script), "1", "id"], capture_output=True, text=True)
+                self.assertEqual((run.returncode, run.stdout), (1, ""), run.stderr)
+                self.assertIn("is no longer uid", run.stderr)
 
     def test_the_rendered_script_refuses_without_a_good_record(self) -> None:
         d = Path(self.base) / "rec"
@@ -16970,6 +17023,9 @@ class ProjectExecInstallTest(unittest.TestCase):
             ("mode 0664", lambda: os.chmod(rec, 0o664)),
             ("another helper", lambda: rec.write_bytes(good.replace(bootstrap.PROJECT_EXEC_PATH.encode(), b"/tmp/x"))),
             ("the old version", lambda: rec.write_bytes(b"v1" + good[2:])),
+            ("a second line", lambda: rec.write_bytes(good + good)),
+            ("no final newline", lambda: rec.write_bytes(good[:-1])),
+            ("a NUL byte", lambda: rec.write_bytes(good[:-1] + b"\x00\n")),
             ("a symlink", lambda: (rec.unlink(), (d / "elsewhere").write_bytes(good), rec.symlink_to(d / "elsewhere"))),
         ]:
             with self.subTest(name):
