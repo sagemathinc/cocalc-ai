@@ -64,7 +64,7 @@ describe("createArchive", () => {
     };
 
     const finalPath = await createArchive({
-      path: "/btrfs/project-1",
+      path: "/home/user",
       files: ["cowasm.tar"],
       target: "cowasm.tar",
       format: "zip",
@@ -73,16 +73,16 @@ describe("createArchive", () => {
 
     expectCompressInProject(
       ["cowasm.tar"],
-      /^\/btrfs\/project-1\/\.cocalc-archive-.*-cowasm\.zip$/,
+      /^\/home\/user\/\.cocalc-archive-.*-cowasm\.zip$/,
     );
     expect(ouch).not.toHaveBeenCalled();
     expect(rename).toHaveBeenCalledWith(
       expect.stringMatching(
-        /^\/btrfs\/project-1\/\.cocalc-archive-.*-cowasm\.zip$/,
+        /^\/home\/user\/\.cocalc-archive-.*-cowasm\.zip$/,
       ),
-      "/btrfs/project-1/cowasm.zip",
+      "/home/user/cowasm.zip",
     );
-    expect(finalPath).toBe("/btrfs/project-1/cowasm.zip");
+    expect(finalPath).toBe("/home/user/cowasm.zip");
   });
 
   it("preserves ordinary dotted target names when adding an archive suffix", async () => {
@@ -95,7 +95,7 @@ describe("createArchive", () => {
     };
 
     await createArchive({
-      path: "/btrfs/project-1",
+      path: "/home/user",
       files: ["report.md"],
       target: "release.v1",
       format: "zip",
@@ -104,14 +104,14 @@ describe("createArchive", () => {
 
     expectCompressInProject(
       ["report.md"],
-      /^\/btrfs\/project-1\/\.cocalc-archive-.*-release\.v1\.zip$/,
+      /^\/home\/user\/\.cocalc-archive-.*-release\.v1\.zip$/,
     );
     expect(ouch).not.toHaveBeenCalled();
     expect(rename).toHaveBeenCalledWith(
       expect.stringMatching(
-        /^\/btrfs\/project-1\/\.cocalc-archive-.*-release\.v1\.zip$/,
+        /^\/home\/user\/\.cocalc-archive-.*-release\.v1\.zip$/,
       ),
-      "/btrfs/project-1/release.v1.zip",
+      "/home/user/release.v1.zip",
     );
   });
 
@@ -124,7 +124,7 @@ describe("createArchive", () => {
     };
 
     await createArchive({
-      path: "/btrfs/project-1",
+      path: "/home/user",
       files: ["-x", "--help"],
       target: "dashes",
       format: "zip",
@@ -133,7 +133,7 @@ describe("createArchive", () => {
 
     expectCompressInProject(
       ["-x", "--help"],
-      /^\/btrfs\/project-1\/\.cocalc-archive-.*-dashes\.zip$/,
+      /^\/home\/user\/\.cocalc-archive-.*-dashes\.zip$/,
     );
     const args = exec.mock.calls[0][0].args;
     expect(args.indexOf("--")).toBeLessThan(args.indexOf("-x"));
@@ -150,7 +150,7 @@ describe("createArchive", () => {
 
     await expect(
       createArchive({
-        path: "/btrfs/project-1",
+        path: "/home/user",
         files: ["big"],
         target: "backup",
         format: "tar.gz",
@@ -162,7 +162,7 @@ describe("createArchive", () => {
     expect(rm).toHaveBeenCalledTimes(2);
     expect(rm).toHaveBeenLastCalledWith(
       expect.stringMatching(
-        /^\/btrfs\/project-1\/\.cocalc-archive-.*-backup\.tar\.gz$/,
+        /^\/home\/user\/\.cocalc-archive-.*-backup\.tar\.gz$/,
       ),
       { force: true },
     );
@@ -179,7 +179,7 @@ describe("createArchive", () => {
 
     await expect(
       createArchive({
-        path: "/btrfs/project-1",
+        path: "/home/user",
         files: ["big"],
         target: "backup",
         format: "tar.gz",
@@ -191,7 +191,7 @@ describe("createArchive", () => {
     expect(rm).toHaveBeenCalledTimes(2);
     expect(rm).toHaveBeenLastCalledWith(
       expect.stringMatching(
-        /^\/btrfs\/project-1\/\.cocalc-archive-.*-backup\.tar\.gz$/,
+        /^\/home\/user\/\.cocalc-archive-.*-backup\.tar\.gz$/,
       ),
       { force: true },
     );
