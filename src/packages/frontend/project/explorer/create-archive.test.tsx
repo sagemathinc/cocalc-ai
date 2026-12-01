@@ -113,6 +113,30 @@ describe("createArchive", () => {
     );
   });
 
+  it("passes file names that look like options after --", async () => {
+    const rename = jest.fn(async () => undefined);
+    const rm = jest.fn(async () => undefined);
+    const actions = {
+      project_id: "project-1",
+      fs: () => ({ rename, rm }),
+    };
+
+    await createArchive({
+      path: "/btrfs/project-1",
+      files: ["-x", "--help"],
+      target: "dashes",
+      format: "zip",
+      actions,
+    });
+
+    expectCompressInProject(
+      ["-x", "--help"],
+      /^\/btrfs\/project-1\/\.cocalc-archive-.*-dashes\.zip$/,
+    );
+    const args = exec.mock.calls[0][0].args;
+    expect(args.indexOf("--")).toBeLessThan(args.indexOf("-x"));
+  });
+
   it("cleans up the temporary archive and reports a failed compress", async () => {
     exec.mockResolvedValue({ stdout: "", stderr: "disk full", exit_code: 1 });
     const rename = jest.fn(async () => undefined);
