@@ -77,9 +77,7 @@ describe("createArchive", () => {
     );
     expect(ouch).not.toHaveBeenCalled();
     expect(rename).toHaveBeenCalledWith(
-      expect.stringMatching(
-        /^\/home\/user\/\.cocalc-archive-.*-cowasm\.zip$/,
-      ),
+      expect.stringMatching(/^\/home\/user\/\.cocalc-archive-.*-cowasm\.zip$/),
       "/home/user/cowasm.zip",
     );
     expect(finalPath).toBe("/home/user/cowasm.zip");
