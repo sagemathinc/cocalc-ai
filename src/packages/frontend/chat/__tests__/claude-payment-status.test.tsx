@@ -15,8 +15,6 @@ import {
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { fromJS } from "immutable";
 
-// the controller runtime unless a test says otherwise: no shared-project link
-let mockRuntime = "controller";
 jest.mock("@cocalc/frontend/app-framework", () => ({
   useTypedRedux: () => "account-a",
   useAccountOtherSetting: () => undefined,
@@ -25,12 +23,7 @@ jest.mock("@cocalc/frontend/app-framework", () => ({
     getStore: (name: string) =>
       name === "customize"
         ? {
-            get: (key: string) =>
-              key === "claude_subscription_runtime"
-                ? mockRuntime
-                : key === "_is_configured"
-                  ? true
-                  : undefined,
+            get: (key: string) => (key === "_is_configured" ? true : undefined),
           }
         : name === "projects"
           ? {
@@ -39,6 +32,7 @@ jest.mock("@cocalc/frontend/app-framework", () => ({
                   "project-a": {
                     users: { "account-a": {}, "account-b": {} },
                   },
+                  "project-solo": { users: { "account-a": {} } },
                 }).getIn(path.slice(1)),
             }
           : undefined,
@@ -62,10 +56,11 @@ const listCredentials = jest.mocked(
 const credentialId = "00000000-0000-4000-8000-000000000001";
 function choose(
   mode: "account-subscription" | "account-api-key" | "project-secret",
+  projectId = "project-a",
 ) {
   writeHarnessCredentialSelection({
     accountId: "account-a",
-    projectId: "project-a",
+    projectId,
     threadKey: "thread-a",
     credential:
       mode === "project-secret"
@@ -81,7 +76,6 @@ beforeEach(() => {
   localStorage.clear();
   jest.clearAllMocks();
   clearClaudeCredentialsForTests();
-  mockRuntime = "controller";
 });
 
 test("payment status shows saved subscription limits on focus and dismisses with Escape", async () => {
@@ -315,18 +309,41 @@ test("an Auto agent's footer says Auto, and its details summarize the pool", asy
   ).toBeTruthy();
 });
 
-test("in a shared project under the project runtime, the subscription details link to the docs", async () => {
+test("in a shared project, the subscription details link to the docs", async () => {
   choose("account-subscription");
   listCredentials.mockResolvedValue(credential({}));
-  const { unmount } = render(
+  render(
     <ClaudePaymentStatus
       projectId="project-a"
       threadKey="thread-a"
       onConfigure={jest.fn()}
     />,
   );
-  // the controller runtime (the default): no link, and no banner either
-  let button = await screen.findByRole("button", {
+  const button = await screen.findByRole("button", {
+    name: /payment settings/,
+  });
+  act(() => button.focus());
+  const link = await screen.findByRole("link", {
+    name: "Using your subscription in a shared project",
+  });
+  expect(link.getAttribute("href")).toMatch(
+    /\/docs\/ai\/claude-subscription-in-project$/,
+  );
+  // no banner: the only prompt is the first-turn dialog
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("alone in the project, the subscription details have no shared-project link", async () => {
+  choose("account-subscription", "project-solo");
+  listCredentials.mockResolvedValue(credential({}));
+  render(
+    <ClaudePaymentStatus
+      projectId="project-solo"
+      threadKey="thread-a"
+      onConfigure={jest.fn()}
+    />,
+  );
+  const button = await screen.findByRole("button", {
     name: /payment settings/,
   });
   act(() => button.focus());
@@ -336,24 +353,4 @@ test("in a shared project under the project runtime, the subscription details li
       name: "Using your subscription in a shared project",
     }),
   ).toBeNull();
-  expect(screen.queryByRole("alert")).toBeNull();
-  unmount();
-  mockRuntime = "project";
-  render(
-    <ClaudePaymentStatus
-      projectId="project-a"
-      threadKey="thread-a"
-      onConfigure={jest.fn()}
-    />,
-  );
-  button = await screen.findByRole("button", { name: /payment settings/ });
-  act(() => button.focus());
-  const link = await screen.findByRole("link", {
-    name: "Using your subscription in a shared project",
-  });
-  expect(link.getAttribute("href")).toMatch(
-    /\/docs\/ai\/claude-subscription-in-project$/,
-  );
-  // still no banner: the only prompt is the first-turn dialog
-  expect(screen.queryByRole("alert")).toBeNull();
 });
