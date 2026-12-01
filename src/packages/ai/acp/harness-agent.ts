@@ -3,13 +3,7 @@ import {
   HarnessError,
   disposeFailedHarness,
 } from "./harness-client";
-import { siteFundedTurnUsageWarning } from "@cocalc/util/ai/site-funded-codex";
-import type {
-  HarnessBinding,
-  HarnessFundedTurnEnd,
-  HarnessFundedTurnStart,
-  HarnessLauncher,
-} from "./harness-client";
+import type { HarnessBinding, HarnessLauncher } from "./harness-client";
 import type {
   AcpAgent,
   AcpEvaluateRequest,
@@ -36,7 +30,6 @@ import {
   type TurnFailure,
 } from "@cocalc/conat/ai/acp/turn-outcome";
 import { assertSameTurnPrincipal } from "./turn-principal";
-import { normalizeCodexAsyncQuestions } from "./codex-attention";
 import type {
   CodexAttentionContext,
   CodexAttentionHandler,
@@ -167,9 +160,6 @@ export class HarnessAgent implements AcpAgent {
     // The client whose CoCalc connector credential this turn issued.
     let connectorClient: AcpHarnessClient | undefined;
     let connectorContext: string | undefined;
-    // The client funding this turn (site-funded Claude), and how it ended.
-    let fundedClient: AcpHarnessClient | undefined;
-    let fundedEnd: HarnessFundedTurnEnd = { status: "failed" };
     // Claude subagents seen this turn; a failed turn still ends them.
     const subagents = new ClaudeSubagentTracker();
     try {
@@ -185,57 +175,7 @@ export class HarnessAgent implements AcpAgent {
       if (!this.client) {
         const client = await AcpHarnessClient.start(
           this.binding,
-          async (binding) => {
-            const process = await this.launch(binding, request.session_id);
-            process.setAsyncQuestionHandler?.(async (input) => {
-              const context = this.attentionContext;
-              if (
-                !context ||
-                !this.attention ||
-                !this.busy ||
-                this.closed ||
-                this.interrupted
-              )
-                throw Error("Async questions require an active agent turn");
-              if (!this.client?.supportsSteering)
-                throw Error(
-                  "This adapter does not support asynchronous answers",
-                );
-              if (!input || typeof input !== "object" || Array.isArray(input))
-                throw Error("Invalid async question request");
-              const { request_id, questions } = input as Record<
-                string,
-                unknown
-              >;
-              if (
-                typeof request_id !== "string" ||
-                !/^[a-zA-Z0-9_-]{1,128}$/.test(request_id)
-              )
-                throw Error(
-                  "Provide a unique request_id; reuse it only for an identical question",
-                );
-              const normalized = normalizeCodexAsyncQuestions({
-                type: "agentMessage",
-                delivery: "async",
-                id: request_id,
-                questions,
-              });
-              if (!normalized) throw Error("Provide one to three questions");
-              await this.validateAuthority?.(this.binding);
-              if (
-                this.attentionContext !== context ||
-                this.closed ||
-                this.interrupted
-              )
-                throw Error("The question's turn has ended");
-              const record = await this.attention.createAsyncQuestion({
-                ...normalized,
-                context,
-              });
-              return { question_id: record.attention_id, status: "pending" };
-            });
-            return process;
-          },
+          (binding) => this.launch(binding, request.session_id),
           30_000,
           this.attention
             ? async (questions, signal, validate) => {
@@ -260,9 +200,6 @@ export class HarnessAgent implements AcpAgent {
                 return answers;
               }
             : undefined,
-          this.binding.credential.mode === "account-subscription"
-            ? "claude-subscription-controller"
-            : "default",
         );
         this.client = client;
         // Disposal may race with launch/initialization.
@@ -311,14 +248,6 @@ export class HarnessAgent implements AcpAgent {
           "rejected",
           "ACP prompt interrupted before submission",
         );
-      const turnChat = request.chat;
-      if (turnChat?.path && turnChat.thread_id && turnChat.message_date)
-        client.setTurnPublicationContext({
-          path: turnChat.path,
-          thread_id: turnChat.thread_id,
-          message_date: turnChat.message_date,
-          workbench: turnChat.workbench !== false,
-        });
       if (request.chat && isQualifiedClaudeCodeProfile(this.binding.profile)) {
         // The agent's scoped CoCalc connector credential lives only as long
         // as this turn (as for Codex); it is revoked in finally. Only the
@@ -326,27 +255,6 @@ export class HarnessAgent implements AcpAgent {
         connectorClient = client;
         connectorContext =
           (await client.beginConnectorTurn(request.chat)) || undefined;
-      }
-      let fundedStart: HarnessFundedTurnStart;
-      try {
-        fundedStart = await client.beginFundedTurn(request.chat);
-        fundedClient = client;
-      } catch (error) {
-        // Not admitted (no allowance left, say): this turn fails with the
-        // reason; the harness itself is fine.
-        throw Object.assign(
-          new HarnessError("rejected", `${(error as Error)?.message ?? error}`),
-          { fundedTurnRefused: true },
-        );
-      }
-      if (fundedStart.usageWarning) {
-        await request.stream({
-          type: "event",
-          event: {
-            type: "usage_warning",
-            ...siteFundedTurnUsageWarning(fundedStart.usageWarning),
-          },
-        });
       }
       const promptStarted = Date.now();
       const result = await client.prompt(
@@ -490,14 +398,11 @@ export class HarnessAgent implements AcpAgent {
           "outcome_unknown",
           "ACP prompt completed after interruption was requested; cancellation was not confirmed",
         );
-      // Persist the completed turn (e.g. staged transcripts) before success.
-      await client.turnCompleted();
       await request.stream({
         type: "summary",
         finalResponse,
         threadId: client.sessionId,
       });
-      fundedEnd = { status: "committed" };
     } catch (error) {
       // Subagents the turn started must not stay "working" after it failed.
       for (const subagent of subagents.finish(
@@ -508,21 +413,10 @@ export class HarnessAgent implements AcpAgent {
         } catch {
           // best effort: the turn is failing anyway
         }
-      fundedEnd = this.interrupted
-        ? { status: "interrupted" }
-        : {
-            status: "failed",
-            outcome: `${(error as Error)?.message ?? error}`,
-          };
-      if ((error as { fundedTurnRefused?: boolean })?.fundedTurnRefused)
-        throw error;
       if (this.limitRejection) withTurnFailure(error, this.limitRejection);
       // Never silently start a fresh native session after an ambiguous failure.
       return await disposeFailedHarness(error, () => this.dispose());
     } finally {
-      await fundedClient?.endFundedTurn(fundedEnd).catch((error) => {
-        logger.warn("funded turn not settled", { error: `${error}` });
-      });
       await connectorClient?.endConnectorTurn().catch((error) => {
         logger.warn("managed CoCalc connector revocation unconfirmed", {
           error: `${error}`,
@@ -530,7 +424,6 @@ export class HarnessAgent implements AcpAgent {
       });
       this.attentionContext = undefined;
       this.limitRejection = undefined;
-      this.client?.setTurnPublicationContext(undefined);
       this.busy = false;
     }
   }

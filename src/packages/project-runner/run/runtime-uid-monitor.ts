@@ -42,7 +42,6 @@ const logger = getLogger("project-runner:runtime-uid-monitor");
 // the self-check measures the result by kernel facts.
 export const SIDE_CONTAINER_PREFIXES = [
   "acp-",
-  "claude-controller-",
   "codex-",
   "sandbox-",
   "cocalc-rootfs-scan-",

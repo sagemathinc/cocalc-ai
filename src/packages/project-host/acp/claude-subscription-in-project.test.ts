@@ -28,20 +28,25 @@ import { promisify } from "node:util";
 import { execFile, spawn } from "node:child_process";
 import {
   MANAGED_POLICY_MESSAGE,
+  PROJECT_SECRET_MESSAGE,
   claudeInProjectBackgroundWorkScript,
   claudeInProjectScript,
   claudeInProjectStopScript,
   claudeManagedPolicyCheck,
+  claudeProjectSecretCheck,
   superviseInProjectProcess,
   claudeProjectsKey,
-  claudeSubscriptionRuntime,
-  launchClaudeSubscriptionInProject,
+  launchClaudeInProject,
   migrateClaudeSession,
-  resetClaudeSubscriptionRuntimeCache,
 } from "./claude-subscription-in-project";
 import { createProjectCliTokenLease } from "../codex/codex-project";
 import { startProviderRelaySession } from "../codex/site-funded-proxy";
 import { getClaudeSubscriptionCredential } from "./claude-subscription-registry";
+import {
+  getAnthropicAccountCredential,
+  touchAnthropicAccountCredential,
+} from "./anthropic-credential-relay";
+import { startClaudeRestrictedEgress } from "./claude-restricted-egress";
 import { localPath } from "@cocalc/project-runner/run/filesystem";
 import { podmanEnv } from "@cocalc/backend/podman/env";
 import {
@@ -53,7 +58,6 @@ jest.mock("node:child_process", () => {
   const actual = jest.requireActual("node:child_process");
   return { ...actual, execFile: jest.fn(), spawn: jest.fn() };
 });
-jest.mock("@cocalc/lite/hub/api", () => ({ hubApi: {} }));
 jest.mock("@cocalc/lite/hub/sqlite/acp-session-instructions", () => ({
   getSessionInstructionsVersion: jest.fn(),
   setSessionInstructionsVersion: jest.fn(),
@@ -80,6 +84,13 @@ jest.mock("../codex/site-funded-proxy", () => ({
 jest.mock("./claude-subscription-registry", () => ({
   getClaudeSubscriptionCredential: jest.fn(),
 }));
+jest.mock("./anthropic-credential-relay", () => ({
+  getAnthropicAccountCredential: jest.fn(),
+  touchAnthropicAccountCredential: jest.fn(),
+}));
+jest.mock("./claude-restricted-egress", () => ({
+  startClaudeRestrictedEgress: jest.fn(),
+}));
 jest.mock("./claude-subscription-token", () => ({
   claudeSubscriptionToken: (payload: string) =>
     payload.startsWith("token:") ? payload.slice(6) : undefined,
@@ -89,7 +100,10 @@ jest.mock("@cocalc/project-runner/run/filesystem", () => ({
 }));
 jest.mock("@cocalc/project-runner/run/podman", () => ({
   projectPoolPodmanLauncher: () =>
-    require("@cocalc/backend/podman/launcher-mint").mintPodmanLauncher("podman", []),
+    require("@cocalc/backend/podman/launcher-mint").mintPodmanLauncher(
+      "podman",
+      [],
+    ),
 }));
 jest.mock("@cocalc/backend/podman/env", () => ({
   podmanEnv: () => ({
@@ -227,37 +241,6 @@ describe("migrateClaudeSession", () => {
   });
 });
 
-describe("claudeSubscriptionRuntime", () => {
-  beforeEach(() => resetClaudeSubscriptionRuntimeCache());
-
-  it("is the controller unless the site chose the project", async () => {
-    expect(
-      await claudeSubscriptionRuntime(async () => ({
-        claudeSubscriptionRuntime: "project",
-      })),
-    ).toBe("project");
-    resetClaudeSubscriptionRuntimeCache();
-    expect(await claudeSubscriptionRuntime(async () => ({}))).toBe(
-      "controller",
-    );
-    resetClaudeSubscriptionRuntimeCache();
-    expect(
-      await claudeSubscriptionRuntime(async () => {
-        throw Error("hub down");
-      }),
-    ).toBe("controller");
-  });
-
-  it("caches the setting for a minute", async () => {
-    const get = jest.fn(async () => ({ claudeSubscriptionRuntime: "project" }));
-    expect(await claudeSubscriptionRuntime(get, 1_000)).toBe("project");
-    expect(await claudeSubscriptionRuntime(get, 30_000)).toBe("project");
-    expect(get).toHaveBeenCalledTimes(1);
-    await claudeSubscriptionRuntime(get, 62_000);
-    expect(get).toHaveBeenCalledTimes(2);
-  });
-});
-
 describe("in-project scripts", () => {
   // The start script up to the adapter: the skill link and the pid file.
   const prelude = (pidFile: string) =>
@@ -299,6 +282,48 @@ describe("in-project scripts", () => {
     expect(claudeInProjectScript("/tmp/p")).toContain(
       "unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN",
     );
+  });
+
+  it("with an account API key, keeps the project's keys and tokens from Claude Code", () => {
+    expect(
+      claudeInProjectScript("/tmp/p", undefined, {
+        credential: "account-api-key",
+      }),
+    ).toContain("unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN");
+  });
+
+  it("with the project's own key, gives Claude Code the project secret, or refuses", async () => {
+    const home = join(root, "home");
+    const secrets = join(root, "secrets");
+    await mkdir(home, { recursive: true });
+    await mkdir(secrets, { recursive: true });
+    const script = claudeInProjectScript(join(root, "pid"), undefined, {
+      credential: "project-secret",
+      secretsRoot: secrets,
+    }).replace(/\nexec [^\n]*$/, '\necho "key=$ANTHROPIC_API_KEY"');
+    const start = async () => {
+      try {
+        const { stdout } = await run("/bin/sh", ["-c", script], {
+          env: {
+            HOME: home,
+            PATH: process.env.PATH,
+            ANTHROPIC_API_KEY: "from-image",
+          },
+        });
+        return stdout.trim();
+      } catch (err) {
+        return (err as { code?: number }).code;
+      }
+    };
+    // missing, empty, or too large: refused
+    expect(await start()).toBe(79);
+    await writeFile(join(secrets, "ANTHROPIC_API_KEY"), " \n");
+    expect(await start()).toBe(79);
+    await writeFile(join(secrets, "ANTHROPIC_API_KEY"), "x".repeat(16385));
+    expect(await start()).toBe(79);
+    // the secret, trimmed, wins over the image's environment
+    await writeFile(join(secrets, "ANTHROPIC_API_KEY"), "sk-ant-project\n");
+    expect(await start()).toBe("key=sk-ant-project");
   });
 
   it("does not pass on settings-location overrides", () => {
@@ -710,7 +735,7 @@ setInterval(() => {}, 1000);
   });
 });
 
-describe("launchClaudeSubscriptionInProject", () => {
+describe("launchClaudeInProject", () => {
   const binding = {
     projectId,
     accountId,
@@ -784,18 +809,14 @@ describe("launchClaudeSubscriptionInProject", () => {
   it("records each session's instructions where the controller does", async () => {
     // A session moved here from the controller keeps its record: the
     // project's instructions then differ from it and go with the next turn.
-    const proc = await launchClaudeSubscriptionInProject(binding, conversation);
+    const proc = await launchClaudeInProject(binding, conversation);
     expect(proc.sessionInstructions?.get).toBe(getSessionInstructionsVersion);
     expect(proc.sessionInstructions?.set).toBe(setSessionInstructionsVersion);
-    // nothing in the controller's settings or tools comes with it
-    expect(proc.systemPromptAppend).toBeUndefined();
-    expect(proc.projectToolServerName).toBeUndefined();
     await proc.stop();
   });
 
   it("execs the adapter in the project with only a relay token", async () => {
-    const proc = await launchClaudeSubscriptionInProject(binding, conversation);
-    expect(proc.sessionPolicy).toBe("default");
+    const proc = await launchClaudeInProject(binding, conversation);
     expect(proc.subscriptionAuth).toBe("oauth-token");
     // the host's proof for a turn: this binding, the turn's nonce
     await expect(
@@ -875,7 +896,7 @@ describe("launchClaudeSubscriptionInProject", () => {
       for (const mode of ["separate", "separate\n"]) {
         process.env.COCALC_PROJECT_RUNTIME_UID_MODE = mode;
         await expect(
-          launchClaudeSubscriptionInProject(binding, conversation),
+          launchClaudeInProject(binding, conversation),
         ).rejects.toThrow("not available on this host yet");
       }
       expect(execFile).not.toHaveBeenCalled();
@@ -893,9 +914,9 @@ describe("launchClaudeSubscriptionInProject", () => {
       (_cmd, _args, _opts, cb) =>
         cb(Object.assign(Error("exit 78"), { code: 78 }), "", ""),
     );
-    await expect(
-      launchClaudeSubscriptionInProject(binding, conversation),
-    ).rejects.toThrow(MANAGED_POLICY_MESSAGE);
+    await expect(launchClaudeInProject(binding, conversation)).rejects.toThrow(
+      MANAGED_POLICY_MESSAGE,
+    );
     expect(startProviderRelaySession).not.toHaveBeenCalled();
     expect(createProjectCliTokenLease).not.toHaveBeenCalled();
     expect(spawn).not.toHaveBeenCalled();
@@ -906,15 +927,15 @@ describe("launchClaudeSubscriptionInProject", () => {
       (_cmd, _args, _opts, cb) =>
         cb(Object.assign(Error("no container"), { code: 125 }), "", ""),
     );
-    await expect(
-      launchClaudeSubscriptionInProject(binding, conversation),
-    ).rejects.toThrow(/managed settings/);
+    await expect(launchClaudeInProject(binding, conversation)).rejects.toThrow(
+      /managed settings/,
+    );
     expect(startProviderRelaySession).not.toHaveBeenCalled();
     expect(spawn).not.toHaveBeenCalled();
   });
 
   it("runs every podman exec with the podman environment of the project containers", async () => {
-    const proc = await launchClaudeSubscriptionInProject(binding, conversation);
+    const proc = await launchClaudeInProject(binding, conversation);
     await proc.beginConnectorTurn!({ path: "a.chat" } as any);
     await proc.endConnectorTurn!();
     const calls = (execFile as unknown as jest.Mock).mock.calls;
@@ -934,7 +955,7 @@ describe("launchClaudeSubscriptionInProject", () => {
         `Error: no container with name or ID "project-${projectId}" found: no such container\nmore\n`,
       ),
     );
-    const failed = launchClaudeSubscriptionInProject(binding, conversation);
+    const failed = launchClaudeInProject(binding, conversation);
     await expect(failed).rejects.toThrow(
       /podman exec exited 125: Error: no container with name or ID/,
     );
@@ -951,9 +972,9 @@ describe("launchClaudeSubscriptionInProject", () => {
         "",
       ),
     );
-    await expect(
-      launchClaudeSubscriptionInProject(binding, conversation),
-    ).rejects.toThrow(/in time; try again/);
+    await expect(launchClaudeInProject(binding, conversation)).rejects.toThrow(
+      /in time; try again/,
+    );
     expect(startProviderRelaySession).not.toHaveBeenCalled();
     expect(spawn).not.toHaveBeenCalled();
   });
@@ -968,7 +989,7 @@ describe("launchClaudeSubscriptionInProject", () => {
         ),
     );
     let message = "";
-    await launchClaudeSubscriptionInProject(binding, conversation).catch(
+    await launchClaudeInProject(binding, conversation).catch(
       (err) => (message = `${err.message}`),
     );
     expect(message).toMatch(/podman exec exited 1: Error: see/);
@@ -987,7 +1008,7 @@ describe("launchClaudeSubscriptionInProject", () => {
         ),
     );
     let message = "";
-    await launchClaudeSubscriptionInProject(binding, conversation).catch(
+    await launchClaudeInProject(binding, conversation).catch(
       (err) => (message = `${err.message}`),
     );
     expect(message).toMatch(/podman exec exited 2: badfake linesecondtail/);
@@ -995,7 +1016,7 @@ describe("launchClaudeSubscriptionInProject", () => {
   });
 
   it("checks for a managed policy again at each turn start, failing the turn before the relay accepts it", async () => {
-    const proc = await launchClaudeSubscriptionInProject(binding, conversation);
+    const proc = await launchClaudeInProject(binding, conversation);
     const mock = execFile as unknown as jest.Mock;
     await proc.beginConnectorTurn!({ path: "a.chat" } as any);
     await proc.endConnectorTurn!();
@@ -1017,14 +1038,14 @@ describe("launchClaudeSubscriptionInProject", () => {
   it("stops only the agent between turns, and its running commands too during a turn", async () => {
     const mock = execFile as unknown as jest.Mock;
     const stopScript = () => mock.mock.calls.at(-1)[1].at(-1) as string;
-    const idle = await launchClaudeSubscriptionInProject(binding, conversation);
+    const idle = await launchClaudeInProject(binding, conversation);
     await idle.beginConnectorTurn!({ path: "a.chat" } as any);
     await idle.endConnectorTurn!();
     await idle.stop();
     expect(stopScript()).toContain("agent() {");
     expect(stopScript()).not.toContain("tree() {");
 
-    const busy = await launchClaudeSubscriptionInProject(binding, conversation);
+    const busy = await launchClaudeInProject(binding, conversation);
     await busy.beginConnectorTurn!({ path: "a.chat" } as any);
     await busy.stop();
     expect(stopScript()).toContain("tree() {");
@@ -1032,7 +1053,7 @@ describe("launchClaudeSubscriptionInProject", () => {
 
   it("asks the container for background work with the run's marker", async () => {
     const mock = execFile as unknown as jest.Mock;
-    const proc = await launchClaudeSubscriptionInProject(binding, conversation);
+    const proc = await launchClaudeInProject(binding, conversation);
     const args = (spawn as unknown as jest.Mock).mock.calls[0][1] as string[];
     const run = args
       .find((a) => a.startsWith("COCALC_AGENT_RUN="))!
@@ -1052,7 +1073,7 @@ describe("launchClaudeSubscriptionInProject", () => {
   });
 
   it("proves the host identity per turn: resolved again now, and never after release", async () => {
-    const proc = await launchClaudeSubscriptionInProject(binding, conversation);
+    const proc = await launchClaudeInProject(binding, conversation);
     const calls = (getClaudeSubscriptionCredential as jest.Mock).mock.calls
       .length;
     await expect(
@@ -1082,7 +1103,7 @@ describe("launchClaudeSubscriptionInProject", () => {
   });
 
   it("a turn's proof hands a replaced credential to the relay at once", async () => {
-    const proc = await launchClaudeSubscriptionInProject(binding, conversation);
+    const proc = await launchClaudeInProject(binding, conversation);
     const policy = (startProviderRelaySession as jest.Mock).mock.calls[0][0];
     expect(await policy.credentialValue()).toBe(`Bearer ${REAL_TOKEN}`);
     // Reconnected under the same credential id: a new token.
@@ -1099,7 +1120,7 @@ describe("launchClaudeSubscriptionInProject", () => {
   });
 
   it("revalidates the subscription token at most every minute", async () => {
-    await launchClaudeSubscriptionInProject(binding, conversation);
+    await launchClaudeInProject(binding, conversation);
     const policy = (startProviderRelaySession as jest.Mock).mock.calls[0][0];
     const now = Date.now();
     const spy = jest.spyOn(Date, "now");
@@ -1117,7 +1138,7 @@ describe("launchClaudeSubscriptionInProject", () => {
   });
 
   it("starts a relay turn with each turn, and ends it even when the connector's end fails (B2)", async () => {
-    const proc = await launchClaudeSubscriptionInProject(binding, conversation);
+    const proc = await launchClaudeInProject(binding, conversation);
     expect(relay.beginTurn).not.toHaveBeenCalled();
     const order: string[] = [];
     relay.beginTurn.mockImplementation(() => order.push("relay begin"));
@@ -1147,7 +1168,7 @@ describe("launchClaudeSubscriptionInProject", () => {
   });
 
   it("ends the relay turn when the connector cannot begin (B2)", async () => {
-    const proc = await launchClaudeSubscriptionInProject(binding, conversation);
+    const proc = await launchClaudeInProject(binding, conversation);
     lease.beginConnectorTurn.mockRejectedValue(Error("connector unavailable"));
     await expect(
       proc.beginConnectorTurn!({ path: "a.chat" } as any),
@@ -1157,7 +1178,7 @@ describe("launchClaudeSubscriptionInProject", () => {
   });
 
   it("closes the relay when the adapter exits", async () => {
-    await launchClaudeSubscriptionInProject(binding, conversation);
+    await launchClaudeInProject(binding, conversation);
     child.emit("close");
     await new Promise((r) => setImmediate(r));
     expect(relay.close).toHaveBeenCalled();
@@ -1168,32 +1189,223 @@ describe("launchClaudeSubscriptionInProject", () => {
     (getClaudeSubscriptionCredential as jest.Mock).mockResolvedValue({
       payload: JSON.stringify({ version: 1, files: [] }),
     });
-    await expect(
-      launchClaudeSubscriptionInProject(binding, conversation),
-    ).rejects.toThrow(/Reconnect it/);
+    await expect(launchClaudeInProject(binding, conversation)).rejects.toThrow(
+      /Reconnect it/,
+    );
     expect(startProviderRelaySession).not.toHaveBeenCalled();
     expect(spawn).not.toHaveBeenCalled();
   });
 
   it("closes the relay if the CLI lease fails", async () => {
     (createProjectCliTokenLease as jest.Mock).mockResolvedValue(undefined);
-    await expect(
-      launchClaudeSubscriptionInProject(binding, conversation),
-    ).rejects.toThrow(/CLI credentials/);
+    await expect(launchClaudeInProject(binding, conversation)).rejects.toThrow(
+      /CLI credentials/,
+    );
     expect(relay.close).toHaveBeenCalled();
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  it("rejects bindings that are not a Claude subscription", async () => {
+  it("rejects bindings that are not Claude Code with an Anthropic credential", async () => {
+    for (const credential of [
+      { mode: "site-funded", provider: "anthropic" },
+      { mode: "project-managed", provider: "project" },
+    ])
+      await expect(
+        launchClaudeInProject({ ...binding, credential }, conversation),
+      ).rejects.toThrow(/Unsupported/);
     await expect(
-      launchClaudeSubscriptionInProject(
-        {
-          ...binding,
-          credential: { mode: "account-api-key", provider: "anthropic" },
-        },
+      launchClaudeInProject(
+        { ...binding, profile: { ...binding.profile, id: "other" } },
         conversation,
       ),
     ).rejects.toThrow(/Unsupported/);
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  describe("with an account API key", () => {
+    const KEY = "sk-ant-api03-REAL-account-key";
+    const apiKeyBinding = {
+      ...binding,
+      credential: {
+        version: 1,
+        mode: "account-api-key",
+        provider: "anthropic",
+        credentialId,
+      },
+    };
+
+    beforeEach(() => {
+      (getAnthropicAccountCredential as jest.Mock).mockResolvedValue(KEY);
+      (touchAnthropicAccountCredential as jest.Mock).mockResolvedValue(
+        undefined,
+      );
+    });
+
+    it("execs the adapter in the project with only a relay token, the key added on the host", async () => {
+      const proc = await launchClaudeInProject(apiKeyBinding, conversation);
+      // Not a subscription: no subscription proof, but the route is pinned.
+      expect(proc.subscriptionAuth).toBeUndefined();
+      expect(proc.hostSubscriptionIdentity).toBeUndefined();
+      expect(proc.pinnedSettingsEnv?.ANTHROPIC_BASE_URL).toBe(relay.baseUrl);
+      const [command, args, options] = (spawn as unknown as jest.Mock).mock
+        .calls[0];
+      expect(command).toBe("podman");
+      expect(args).toContain(`project-${projectId}`);
+      // The relay token as a bearer (ANTHROPIC_AUTH_TOKEN), by name only.
+      expect(args).toContain("ANTHROPIC_AUTH_TOKEN");
+      expect(args).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
+      expect(args.join(" ")).not.toContain(relay.token);
+      expect(options.env.ANTHROPIC_AUTH_TOKEN).toBe(relay.token);
+      expect(args).toContain(`ANTHROPIC_BASE_URL=${relay.baseUrl}`);
+      // The key goes nowhere near the project.
+      expect(JSON.stringify([args, options])).not.toContain(KEY);
+      // ...and nothing else from the project stands in for the relay token.
+      expect(args.at(-1)).toContain(
+        "unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN",
+      );
+      const policy = (startProviderRelaySession as jest.Mock).mock.calls[0][0];
+      expect(policy).toMatchObject({
+        upstream: "https://api.anthropic.com",
+        allowedPathPrefix: "/v1/",
+        allowedMethods: ["GET", "POST"],
+        credentialHeader: "x-api-key",
+      });
+      expect(policy.allowedPaths).toBeUndefined();
+      expect(await policy.credentialValue()).toBe(KEY);
+      // the key's use is recorded once, at launch
+      expect(touchAnthropicAccountCredential).toHaveBeenCalledWith({
+        projectId,
+        accountId,
+        credentialId,
+      });
+      // a turn opens the relay session, after the managed-policy check
+      await proc.beginConnectorTurn!({ path: "a.chat" } as any);
+      expect(relay.beginTurn).toHaveBeenCalledTimes(1);
+      await proc.endConnectorTurn!();
+      expect(relay.endTurn).toHaveBeenCalledTimes(1);
+      await proc.stop();
+      expect(relay.close).toHaveBeenCalled();
+      expect(lease.close).toHaveBeenCalled();
+    });
+
+    it("revalidates the key at most every minute", async () => {
+      await launchClaudeInProject(apiKeyBinding, conversation);
+      const policy = (startProviderRelaySession as jest.Mock).mock.calls[0][0];
+      const now = Date.now();
+      const spy = jest.spyOn(Date, "now");
+      try {
+        (getAnthropicAccountCredential as jest.Mock).mockRejectedValue(
+          Error("Anthropic credential is unavailable or revoked"),
+        );
+        spy.mockReturnValue(now + 10_000);
+        expect(await policy.credentialValue()).toBe(KEY);
+        spy.mockReturnValue(now + 61_000);
+        await expect(policy.credentialValue()).rejects.toThrow(/revoked/);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("starts nothing when the key is unavailable, and closes the relay if it is revoked at admission", async () => {
+      (getAnthropicAccountCredential as jest.Mock).mockRejectedValueOnce(
+        Error("Anthropic credential is unavailable or revoked"),
+      );
+      await expect(
+        launchClaudeInProject(apiKeyBinding, conversation),
+      ).rejects.toThrow(/revoked/);
+      expect(startProviderRelaySession).not.toHaveBeenCalled();
+      (touchAnthropicAccountCredential as jest.Mock).mockRejectedValueOnce(
+        Error("Anthropic credential is unavailable or revoked"),
+      );
+      await expect(
+        launchClaudeInProject(apiKeyBinding, conversation),
+      ).rejects.toThrow(/revoked/);
+      expect(relay.close).toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+    });
+
+    it("refuses a project with a Claude Code managed policy", async () => {
+      (execFile as unknown as jest.Mock).mockImplementation(
+        (_cmd, _args, _opts, cb) =>
+          cb(Object.assign(Error("exit 78"), { code: 78 }), "", ""),
+      );
+      await expect(
+        launchClaudeInProject(apiKeyBinding, conversation),
+      ).rejects.toThrow(MANAGED_POLICY_MESSAGE);
+      expect(startProviderRelaySession).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("with the project's own ANTHROPIC_API_KEY secret", () => {
+    const secretBinding = {
+      ...binding,
+      credential: { version: 1, mode: "project-secret", provider: "anthropic" },
+    };
+
+    beforeEach(() => {
+      (startClaudeRestrictedEgress as jest.Mock).mockResolvedValue(undefined);
+    });
+
+    it("execs the adapter with the key from the project secret, and no relay", async () => {
+      const proc = await launchClaudeInProject(secretBinding, conversation);
+      expect(startProviderRelaySession).not.toHaveBeenCalled();
+      expect(proc.pinnedSettingsEnv).toBeUndefined();
+      expect(proc.subscriptionAuth).toBeUndefined();
+      expect(proc.hostSubscriptionIdentity).toBeUndefined();
+      const calls = (execFile as unknown as jest.Mock).mock.calls;
+      // the secret is checked before launch, not a managed policy
+      expect(calls.map((c) => c[1].at(-1))).toEqual([
+        claudeProjectSecretCheck(),
+      ]);
+      const [, args] = (spawn as unknown as jest.Mock).mock.calls[0];
+      expect(args).toContain(`project-${projectId}`);
+      expect(args.some((a: string) => a.startsWith("ANTHROPIC_BASE_URL"))).toBe(
+        false,
+      );
+      expect(args).not.toContain("ANTHROPIC_AUTH_TOKEN");
+      expect(args).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
+      expect(args.at(-1)).toContain('export ANTHROPIC_API_KEY="$k"');
+      expect(args.at(-1)).not.toContain(claudeManagedPolicyCheck());
+      // a turn needs no relay
+      await proc.beginConnectorTurn!({ path: "a.chat" } as any);
+      await proc.endConnectorTurn!();
+      expect(lease.beginConnectorTurn).toHaveBeenCalledTimes(1);
+      await proc.stop();
+      expect(lease.close).toHaveBeenCalled();
+    });
+
+    it("says plainly when the secret is missing, before starting anything", async () => {
+      (execFile as unknown as jest.Mock).mockImplementation(
+        (_cmd, _args, _opts, cb) =>
+          cb(Object.assign(Error("exit 79"), { code: 79 }), "", ""),
+      );
+      await expect(
+        launchClaudeInProject(secretBinding, conversation),
+      ).rejects.toThrow(PROJECT_SECRET_MESSAGE);
+      expect(createProjectCliTokenLease).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+    });
+
+    it("reaches Anthropic through the restricted proxy in a project without internet access", async () => {
+      const close = jest.fn();
+      (startClaudeRestrictedEgress as jest.Mock).mockResolvedValue({
+        env: {
+          HTTPS_PROXY: "http://u:p@host.containers.internal:1",
+          NO_PROXY: "localhost",
+        },
+        close,
+      });
+      const proc = await launchClaudeInProject(secretBinding, conversation);
+      const [, args, options] = (spawn as unknown as jest.Mock).mock.calls[0];
+      expect(startClaudeRestrictedEgress).toHaveBeenCalledWith({ projectId });
+      // the proxy credential by name only
+      expect(args).toContain("HTTPS_PROXY");
+      expect(options.env.HTTPS_PROXY).toBe(
+        "http://u:p@host.containers.internal:1",
+      );
+      await proc.stop();
+      expect(close).toHaveBeenCalled();
+    });
   });
 });
 
