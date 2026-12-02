@@ -3243,23 +3243,30 @@ secret_access_key = "secret"
             self.assertEqual(capabilities(str(new), {}), self.HOLE_AWARE)
 
     def rustic_restore(self, root: Path, capabilities: dict | None) -> list[str]:
+        """The rustic argv of a confined project restore."""
         (root / "dest").mkdir()
-        fake_rustic, invocation = self.write_rustic_fixture(root, capabilities)
-        self.helper_namespace()["run_rustic"](
-            [
-                "rustic-project-restore",
-                "--root", str(root),
-                "--path", "dest",
-                "--profile-root", str(root),
-                "--profile-path", "profile.toml",
-                "--snapshot", "backup-id:data",
-            ],
-            allowed_roots={str(root)},
-            rustic_candidates=[str(fake_rustic)],
-            profile_run_dir=str(root / "run"),
-            profile_run_dir_uid=os.getuid(),
-        )
-        return invocation.read_text(encoding="utf-8").split("\n")
+        fake_rustic, _invocation = self.write_rustic_fixture(root, capabilities)
+        namespace = self.helper_namespace()
+        namespace["runtime_user_ids"] = lambda *_args: (os.getuid(), os.getgid())
+        calls = []
+        # Root hands the profile to the runtime group; not as a test user.
+        with mock.patch.object(namespace["os"], "fchown"):
+            namespace["run_rustic"](
+                [
+                    "rustic-project-restore",
+                    "--root", str(root),
+                    "--path", "dest",
+                    "--profile-root", str(root),
+                    "--profile-path", "profile.toml",
+                    "--snapshot", "backup-id:data",
+                ],
+                allowed_roots={str(root)},
+                rustic_candidates=[str(fake_rustic)],
+                profile_run_dir=str(root / "run"),
+                profile_run_dir_uid=os.getuid(),
+                confined=self.fake_confined(calls),
+            )
+        return calls[0][0]
 
     def test_restore_is_sparse_where_rustic_supports_it(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -3295,7 +3302,28 @@ secret_access_key = "secret"
                 self.assertEqual(json.loads(stdout.getvalue())["count"], count)
 
     def test_preserving_copy_keeps_holes(self) -> None:
-        run = self.helper_run()
+        namespace = self.helper_namespace()
+        namespace["runtime_user_ids"] = lambda *_args: (os.getuid(), os.getgid())
+        self.assertIn("--sparse", namespace["CONFINED_RSYNC"])
+        calls = []
+
+        def real_rsync(argv, binds, **_kwargs):
+            # The helper's own rsync argv, run on the bound directories;
+            # --super is dropped when not root (no chowns), as elsewhere.
+            calls.append(argv)
+            paths = {target: os.readlink(f"/proc/self/fd/{fd}") for fd, target, _w in binds}
+            mapped = []
+            for arg in argv:
+                for target, path in paths.items():
+                    if arg == target or arg.startswith(target + "/"):
+                        arg = path + arg[len(target):]
+                        break
+                if arg == "--super" and os.geteuid() != 0:
+                    continue
+                mapped.append(arg)
+            return subprocess.run(mapped, check=False).returncode
+
+        run = functools.partial(namespace["run"], confined=real_rsync)
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             (root / "source").mkdir()
