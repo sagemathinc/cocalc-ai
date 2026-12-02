@@ -2401,6 +2401,8 @@ export interface Hosts {
   getHostRuntimeDeploymentStatus: (opts: {
     account_id?: string;
     id: string;
+    // admin only: also measure installed artifact sizes on the host (slow)
+    include_sizes?: boolean;
   }) => Promise<HostRuntimeDeploymentStatus>;
   setHostRuntimeDeployments: (opts: {
     account_id?: string;

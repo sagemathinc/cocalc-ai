@@ -405,6 +405,7 @@ import {
   getHostRuntimeDeploymentStatusInternal,
   listRunningHostIdsForAutomaticRuntimeDeploymentReconcile,
   loadHostRowForRuntimeDeploymentsInternal,
+  resolveRuntimeStatusIncludeSizes,
 } from "./hosts-runtime-deployment-status";
 import {
   bestEffortQueueAutomaticArtifactDeploymentReconcileForHostsInternal,
@@ -10008,9 +10009,11 @@ export async function listHostRuntimeDeployments({
 export async function getHostRuntimeDeploymentStatus({
   account_id,
   id,
+  include_sizes,
 }: {
   account_id?: string;
   id: string;
+  include_sizes?: boolean;
 }): Promise<HostRuntimeDeploymentStatus> {
   // Routed to the host's owning bay (see @cocalc/conat/hub/api/routes).
   await assertHostOwnedHere(id);
@@ -10020,6 +10023,11 @@ export async function getHostRuntimeDeploymentStatus({
     row,
     running_statuses: HOST_RUNNING_STATUSES,
     hostControlClient,
+    include_sizes: await resolveRuntimeStatusIncludeSizes({
+      include_sizes,
+      account_id,
+      isAdmin,
+    }),
   });
 }
 

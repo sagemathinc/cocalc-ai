@@ -149,7 +149,7 @@ const HELPER_CALLS: Record<string, number> = {
   "backend/sandbox/exec.ts": 1,
   "backend/sandbox/fd.ts": 1,
   "backend/sandbox/find.ts": 1,
-  "backend/sandbox/index.ts": 12,
+  "backend/sandbox/index.ts": 11,
   "backend/sandbox/install.ts": 2,
   "backend/sandbox/ouch.ts": 1,
   "backend/sandbox/ripgrep.ts": 1,
