@@ -45,6 +45,7 @@ describe("sandbox tool install scripts", () => {
     expect(script).toContain("codex-rs/vendor/bubblewrap/COPYING");
     expect(script).toContain("share/licenses/codex/NOTICE");
     expect(script).toContain("share/licenses/codex/SOURCE");
+    expect(script).toMatch(/chmod 0644 "[^"]*share\/licenses\/codex\/SOURCE"/);
     expect(script.lastIndexOf("sha256sum -c -")).toBeLessThan(
       script.indexOf("mv "),
     );

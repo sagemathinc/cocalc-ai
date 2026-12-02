@@ -50,6 +50,25 @@ describe.each(["x64", "arm64"])("upstream Codex identity (%s)", (arch) => {
     },
   );
 
+  it("treats a missing SOURCE file as not installed", async () => {
+    const { matchesBinarySha256 } = require("./binary-integrity");
+    matchesBinarySha256.mockResolvedValue(true);
+    const { stat } = require("fs/promises");
+    stat.mockImplementation(async (path: string) => {
+      if (path.endsWith("/share/licenses/codex/SOURCE")) {
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      }
+      return {};
+    });
+    try {
+      const { alreadyInstalled } = require("./install");
+      expect(await alreadyInstalled("codex")).toBe(false);
+    } finally {
+      stat.mockReset();
+      stat.mockResolvedValue({});
+    }
+  });
+
   it("rejects a same-version stock CLI before running it", async () => {
     const { matchesBinarySha256 } = require("./binary-integrity");
     matchesBinarySha256.mockImplementation(

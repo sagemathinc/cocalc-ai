@@ -230,7 +230,8 @@ function getCodexLicenseInstallScript(version: string): string[] {
       `chmod 0644 "${licenseDir}/${name}.tmp"`,
       `mv "${licenseDir}/${name}.tmp" "${licenseDir}/${name}"`,
     ]),
-    `printf '%s\\n' 'OpenAI Codex ${version} (official upstream binaries: codex, codex-code-mode-host, bwrap)' 'Source: https://github.com/openai/codex/tree/${CODEX_SOURCE_COMMIT}' 'Binaries: https://github.com/openai/codex/releases/tag/rust-v${version}' 'bwrap is bubblewrap (LGPL-2.0-or-later), source: https://github.com/openai/codex/tree/${CODEX_SOURCE_COMMIT}/codex-rs/vendor/bubblewrap' > "${licenseDir}/SOURCE"`,
+    `printf '%s\\n' 'OpenAI Codex ${version} (official upstream binaries: codex, codex-code-mode-host, bwrap)' 'Source: https://github.com/openai/codex/tree/${CODEX_SOURCE_COMMIT}' 'Binaries: https://github.com/openai/codex/releases/tag/rust-v${version}' 'bwrap is bubblewrap (LGPL-2.0-or-later); upstream source reference: https://github.com/openai/codex/tree/${CODEX_SOURCE_COMMIT}/codex-rs/vendor/bubblewrap' 'The binaries are upstream release assets; that they were built from this source was not independently verified.' > "${licenseDir}/SOURCE"`,
+    `chmod 0644 "${licenseDir}/SOURCE"`,
   ];
 }
 
