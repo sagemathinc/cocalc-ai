@@ -441,19 +441,50 @@ export function podmanExecFailureReason(
   return `podman exec failed${detail}`;
 }
 
+/** Tries of a container check that runs out of time, in all. */
+const CONTAINER_CHECK_ATTEMPTS = 3;
+
+type ContainerCheck = {
+  script: string;
+  refusal: number;
+  message: string;
+  what: string;
+};
+
 /**
  * Runs a check script in the project container: its `refusal` exit status
- * means `message`; any other failure says the check could not run.
+ * means `message`; any other failure says the check could not run. A check
+ * that runs out of time (a busy host, a container just started) is tried
+ * again, up to CONTAINER_CHECK_ATTEMPTS times in all; any other failure, and
+ * a refusal, are final.
  */
 async function checkInContainer(
   launcher: PodmanLauncher,
   name: string,
-  {
-    script,
-    refusal,
-    message,
-    what,
-  }: { script: string; refusal: number; message: string; what: string },
+  check: ContainerCheck,
+): Promise<void> {
+  const timeoutMessage = `Could not check the project for ${check.what} in time; try again.`;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await checkInContainerOnce(launcher, name, check, timeoutMessage);
+    } catch (err) {
+      if (
+        (err as Error)?.message !== timeoutMessage ||
+        attempt >= CONTAINER_CHECK_ATTEMPTS
+      )
+        throw err;
+      logger.warn(`Claude Code check for ${check.what} timed out; trying again`, {
+        attempt,
+      });
+    }
+  }
+}
+
+async function checkInContainerOnce(
+  launcher: PodmanLauncher,
+  name: string,
+  { script, refusal, message, what }: ContainerCheck,
+  timeoutMessage: string,
 ): Promise<void> {
   const failure = await new Promise<
     | undefined
@@ -492,7 +523,7 @@ async function checkInContainer(
     stderrBytes: Buffer.byteLength(failure.stderr),
   });
   if (failure.killed && failure.signal === "SIGKILL")
-    throw Error(`Could not check the project for ${what} in time; try again.`);
+    throw Error(timeoutMessage);
   throw Error(`Could not check the project for ${what} (${reason}).`);
 }
 

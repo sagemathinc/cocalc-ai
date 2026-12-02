@@ -1503,6 +1503,61 @@ test("agent adapter persists streaming and stop before summary and reuses its se
   assert.equal(launches(), 1);
 });
 
+test("a completed turn's summary names its last assistant message, for copies", async (t) => {
+  const { agent, request, events } = adapter(t, ["--message-ids"]);
+  await agent.evaluate(request);
+  assert.match(events.at(-1).lastMessageId, /^msg_fixture_\d+$/);
+  // Without message ids from the harness, there is none.
+  const plain = adapter(t);
+  await plain.agent.evaluate(plain.request);
+  assert.equal("lastMessageId" in plain.events.at(-1), false);
+});
+
+test("a completed turn is persisted (turnCompleted) before its summary", async (t) => {
+  const seen = [];
+  let events;
+  const created = adapter(
+    t,
+    [],
+    undefined,
+    false,
+    undefined,
+    false,
+    undefined,
+    {
+      turnCompleted: async () => {
+        seen.push(events.filter((event) => event.type === "summary").length);
+      },
+    },
+  );
+  events = created.events;
+  await created.agent.evaluate(created.request);
+  assert.deepEqual(seen, [0]);
+  assert.equal(events.at(-1).type, "summary");
+});
+
+test("a turn whose completion cannot be persisted fails instead of reporting success", async (t) => {
+  const { agent, request, events } = adapter(
+    t,
+    [],
+    undefined,
+    false,
+    undefined,
+    false,
+    undefined,
+    {
+      turnCompleted: async () => {
+        throw Error("transcripts were not saved");
+      },
+    },
+  );
+  await assert.rejects(agent.evaluate(request), /transcripts were not saved/);
+  assert.equal(
+    events.some((event) => event.type === "summary"),
+    false,
+  );
+});
+
 test("explicit context reset retires the warm harness before opening a fresh session", async (t) => {
   const { agent, request, events, launches, stops, launchedSessions } =
     adapter(t);
@@ -3168,6 +3223,11 @@ test("native session forks negotiate support, preserve the source and never load
         sessionId: "forked-fixture-session",
       });
       assert.equal(client.sessionId, undefined);
+      // Up to a message: the fork point goes in the adapter's _meta field.
+      assert.deepEqual(
+        await client.fork("source-session", { upToMessageId: "msg_01abc" }),
+        { sessionId: "forked-at-1-msg_01abc" },
+      );
     }
     await client.dispose();
   }
