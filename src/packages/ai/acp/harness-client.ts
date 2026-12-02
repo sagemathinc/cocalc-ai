@@ -61,6 +61,10 @@ import type {
 import type { SiteFundedUsageWarning } from "@cocalc/util/ai/site-funded-codex";
 import { CLAUDE_CODE_QUALIFICATION } from "@cocalc/util/ai/qualified-harnesses";
 import {
+  claudeTurnModelUsage,
+  type AgentTurnModelUsage,
+} from "@cocalc/util/ai/agent-turn-usage";
+import {
   isSupportedClaudeSubscriptionPlan,
   CLAUDE_SUBSCRIPTION_PLAN_ERROR,
 } from "@cocalc/util/ai/claude-subscription-plan";
@@ -644,8 +648,16 @@ export class AcpHarnessClient {
     return harnessSessionControls(this.session ?? {});
   }
 
-  /** Clone persisted native context without loading it or starting inference. */
-  async fork(sessionId: string): Promise<{ sessionId: string }> {
+  /**
+   * Clone persisted native context without loading it or starting inference.
+   * With upToMessageId (an assistant message's ACP message id), the copy ends
+   * at that message: Claude Code's adapter takes the fork point in the
+   * _meta.jetbrains.air.fork field it defines for this.
+   */
+  async fork(
+    sessionId: string,
+    { upToMessageId }: { upToMessageId?: string } = {},
+  ): Promise<{ sessionId: string }> {
     this.assertRuntimeOpen();
     if (this.session || this.active || this.opening)
       throw new HarnessError("unavailable", "ACP fork requires a fresh client");
@@ -664,6 +676,15 @@ export class AcpHarnessClient {
             this.sessionPolicy === "claude-subscription-controller"
               ? "/workspace"
               : this.binding.profile.cwd,
+          ...(upToMessageId
+            ? {
+                _meta: {
+                  jetbrains: {
+                    air: { fork: { version: 1, messageId: upToMessageId } },
+                  },
+                },
+              }
+            : {}),
         }),
         "session/fork",
         false,
@@ -1058,7 +1079,8 @@ export class AcpHarnessClient {
         // answers, and onUpdate ignores that phase. session/resume restores the
         // same session without the replay, so prefer it whenever the agent
         // offers it: a long conversation then resumes in constant time.
-        const resume = !!this.info.agentCapabilities?.sessionCapabilities?.resume;
+        const resume =
+          !!this.info.agentCapabilities?.sessionCapabilities?.resume;
         if (!resume && !this.info.agentCapabilities?.loadSession)
           throw new HarnessError(
             "unsupported",
@@ -1136,7 +1158,7 @@ export class AcpHarnessClient {
     listener: (event: HarnessEvent) => Promise<void>,
     images: readonly AcpImageAttachment[] = [],
     beforeSend?: () => Promise<void>,
-  ): Promise<{ stopReason: StopReason }> {
+  ): Promise<{ stopReason: StopReason; models: AgentTurnModelUsage[] }> {
     this.assertRuntimeOpen();
     if (!this.session || this.active || this.configuring)
       throw Error("ACP session must be idle and open");
@@ -1204,7 +1226,11 @@ export class AcpHarnessClient {
           "outcome_unknown",
           "ACP output could not be persisted",
         );
-      return { stopReason: result.stopReason };
+      return {
+        stopReason: result.stopReason,
+        // What the turn used, by model (claude-agent-acp's quota metadata).
+        models: claudeTurnModelUsage(result),
+      };
     } finally {
       if (this.cancelTimer) clearTimeout(this.cancelTimer);
       this.cancelTimer = undefined;

@@ -15,7 +15,7 @@ Maybe.  Perhaps we'll have two modes.
 
 */
 
-import { mountArg } from "@cocalc/backend/podman";
+import { executePodman, mountArg } from "@cocalc/backend/podman";
 import {
   existsBeneathHome,
   readFileBeneathHome,
@@ -77,10 +77,7 @@ import {
   getConmonContainerProcessLists,
   getConmonContainerProcesses,
 } from "@cocalc/backend/podman/conmon";
-import {
-  configuredContainerRuntimeCurrent,
-  podmanEnv,
-} from "@cocalc/backend/podman/env";
+import { configuredContainerRuntimeCurrent } from "@cocalc/backend/podman/env";
 import {
   type LocalPathFunction,
   type SshServersFunction,
@@ -122,6 +119,9 @@ import {
 } from "./runtime-host";
 import { checkDaemonStateAfterSeparateStart } from "./runtime-hardening";
 import { keepIdUsernsArgs, type RuntimeIdentity } from "./runtime-identity";
+import { projectLaunchPolicy } from "./podman-launch";
+import { mintPodmanLauncher } from "@cocalc/backend/podman/launcher-mint";
+import { scheduleRuntimeUidCheck } from "./runtime-uid-monitor";
 import { projectPoolCgroupPath } from "./project-pool-cgroup";
 import { projectSeccompProfilePath } from "./project-seccomp";
 
@@ -146,6 +146,17 @@ const START_FAILURE_DETAIL_MAX_BYTES = 12_000;
 const VERIFY_PROJECT_POOL_TIMEOUT_S = 10;
 const VERIFY_PROJECT_IO_TIMEOUT_S = 10;
 const ATTACH_PROJECT_CGROUP_TIMEOUT_S = 10;
+// Above the helper's own worst cases, so a slow but successful helper is not
+// reported as a failure: finalization waits up to 15 s for the host cgroup
+// lock before activating job admission, and cleanup waits up to 5 s for it,
+// then 2 s for the startup leaf and 10 s for the job scopes to empty.
+const FINALIZE_PROJECT_RUNTIME_TIMEOUT_S = 30;
+const CLEANUP_PROJECT_CGROUP_TIMEOUT_S = 30;
+const CLEANUP_PROJECT_CGROUP_RETRY_DELAY_MS = 1000;
+// The managed-job helper's only stderr line on any failure; when finalization
+// fails with it, job admission refused to open for this project.
+const MANAGED_JOB_CONTAINMENT_ERROR =
+  "Managed job containment unavailable or cleanup unconfirmed";
 const RECONCILE_PROJECT_NETWORK_TIMEOUT_S = 30;
 const PROJECT_STARTUP_CPU_WEIGHT = "10000";
 const PROJECT_STARTUP_IO_WEIGHT = "10000";
@@ -815,53 +826,60 @@ export function projectPoolPodmanLauncher(project_id: string) {
   if (!isValidUUID(project_id)) {
     throw Error("project pool launcher: project_id must be valid");
   }
-  return {
-    command: "bash",
-    argsPrefix: [
-      "-c",
-      PROJECT_POOL_LAUNCHER_SCRIPT,
-      "cocalc-project-podman",
-      project_id,
-    ],
-  };
+  return mintPodmanLauncher("bash", [
+    "-c",
+    PROJECT_POOL_LAUNCHER_SCRIPT,
+    "cocalc-project-podman",
+    project_id,
+  ]);
+}
+
+/**
+ * The project pool launcher under the host's AppArmor "podman" profile
+ * (aa-exec), for the shared browser, whose Chromium sandbox needs a user
+ * namespace (see shared-browser-containers.ts).
+ */
+export function projectPoolPodmanLauncherUnderAppArmor(project_id: string) {
+  const pool = projectPoolPodmanLauncher(project_id);
+  return mintPodmanLauncher("aa-exec", [
+    "-p",
+    "podman",
+    "--",
+    pool.command,
+    ...pool.argsPrefix,
+  ]);
 }
 
 function projectCgroupPodmanLauncher(
   project_id: string,
   limits: ProjectCgroupLimits,
 ) {
-  return {
-    command: "bash",
-    argsPrefix: [
-      "-c",
-      PROJECT_CGROUP_LAUNCHER_SCRIPT,
-      "cocalc-project-podman",
-      project_id,
-      limits.memory_max,
-      limits.memory_high,
-      limits.memory_low,
-      limits.memory_swap_max,
-      limits.pids_max,
-      limits.cpu_max_quota,
-      limits.cpu_max_period,
-      limits.cpu_weight,
-      limits.io_weight,
-      limits.io_class,
-      PROJECT_STARTUP_IO_WEIGHT,
-    ],
-  };
+  return mintPodmanLauncher("bash", [
+    "-c",
+    PROJECT_CGROUP_LAUNCHER_SCRIPT,
+    "cocalc-project-podman",
+    project_id,
+    limits.memory_max,
+    limits.memory_high,
+    limits.memory_low,
+    limits.memory_swap_max,
+    limits.pids_max,
+    limits.cpu_max_quota,
+    limits.cpu_max_period,
+    limits.cpu_weight,
+    limits.io_weight,
+    limits.io_class,
+    PROJECT_STARTUP_IO_WEIGHT,
+  ]);
 }
 
-function projectStartupPodmanLauncher(project_id: string) {
-  return {
-    command: "bash",
-    argsPrefix: [
-      "-c",
-      PROJECT_STARTUP_LAUNCHER_SCRIPT,
-      "cocalc-project-podman-create",
-      project_id,
-    ],
-  };
+export function projectStartupPodmanLauncher(project_id: string) {
+  return mintPodmanLauncher("bash", [
+    "-c",
+    PROJECT_STARTUP_LAUNCHER_SCRIPT,
+    "cocalc-project-podman-create",
+    project_id,
+  ]);
 }
 
 export async function verifyProjectContainerInPool({
@@ -1116,13 +1134,13 @@ async function collectStartFailureDetail(name: string): Promise<string> {
 }
 
 async function inspectContainerPids(name: string): Promise<number[]> {
-  const { stdout } = await executeCode({
-    command: "podman",
-    args: ["inspect", "--format", "{{.State.Pid}} {{.State.ConmonPid}}", name],
-    timeout: STOP_INSPECT_TIMEOUT_S,
-    err_on_exit: false,
-    env: podmanEnv(),
-  });
+  const { stdout } = await executePodman(
+    ["inspect", "--format", "{{.State.Pid}} {{.State.ConmonPid}}", name],
+    {
+      timeout: STOP_INSPECT_TIMEOUT_S,
+      err_on_exit: false,
+    },
+  );
   const conmonContainers = await getConmonContainers(name);
   const out = `${stdout ?? ""}`.trim();
   if (!out) {
@@ -1166,13 +1184,13 @@ async function inspectContainerSandboxPath(
   name: string,
 ): Promise<string | undefined> {
   try {
-    const { stdout } = await executeCode({
-      command: "podman",
-      args: ["inspect", "--format", "{{.NetworkSettings.SandboxKey}}", name],
-      timeout: STOP_INSPECT_TIMEOUT_S,
-      err_on_exit: false,
-      env: podmanEnv(),
-    });
+    const { stdout } = await executePodman(
+      ["inspect", "--format", "{{.NetworkSettings.SandboxKey}}", name],
+      {
+        timeout: STOP_INSPECT_TIMEOUT_S,
+        err_on_exit: false,
+      },
+    );
     return `${stdout ?? ""}`.trim() || undefined;
   } catch (err) {
     logger.warn("start: failed to inspect project network namespace", {
@@ -1246,13 +1264,29 @@ async function attachPreparedProjectRuntime({
       cpu_weight,
       io_weight,
     ],
-    timeout: ATTACH_PROJECT_CGROUP_TIMEOUT_S,
+    timeout: FINALIZE_PROJECT_RUNTIME_TIMEOUT_S,
     err_on_exit: false,
   });
   if (result.exit_code != null && result.exit_code !== 0) {
-    throw Error(
-      `failed to finalize project runtime cgroup for ${project_id}: ${result.stderr || result.stdout || `helper exited ${result.exit_code}`}`,
+    const detail = `${result.stderr || result.stdout || `helper exited ${result.exit_code}`}`;
+    throw new ProjectRuntimeFinalizeError(
+      `failed to finalize project runtime cgroup for ${project_id}: ${detail}`,
+      detail.includes(MANAGED_JOB_CONTAINMENT_ERROR),
     );
+  }
+}
+
+// Job admission is refused when a previous stop of the project did not
+// confirm its cleanup (its state is still "stopping", or "active" for a dead
+// generation). The failed start's own cleanup can resolve that.
+class ProjectRuntimeFinalizeError extends Error {
+  // Set by the failed start once its cleanup of the project cgroup confirmed.
+  cleanupConfirmed = false;
+  constructor(
+    message: string,
+    readonly admissionRefused: boolean,
+  ) {
+    super(message);
   }
 }
 
@@ -1444,25 +1478,70 @@ export async function reconcileProjectNetworkLimits(): Promise<void> {
   }
 }
 
-async function cleanupProjectCgroup(project_id: string): Promise<void> {
-  const result = await executeCode({
-    command: "sudo",
-    args: [
-      "-n",
-      "/usr/local/sbin/cocalc-runtime-storage",
-      "cleanup-project-cgroup",
-      project_id,
-    ],
-    timeout: ATTACH_PROJECT_CGROUP_TIMEOUT_S,
-    err_on_exit: false,
-  });
-  if (result.exit_code != null && result.exit_code !== 0) {
-    logger.warn("stop: failed to clean project cgroup", {
-      project_id,
-      exit_code: result.exit_code,
-      stderr: `${result.stderr ?? ""}`.trim(),
+// Kills and removes the project's cgroup and job scopes and closes its job
+// admission. The helper confirms the scopes are empty before it reports
+// success, so only exit 0 means the cleanup happened. Returns the failure
+// detail, or undefined on success.
+async function cleanupProjectCgroupOnce(
+  project_id: string,
+): Promise<string | undefined> {
+  let result: Awaited<ReturnType<typeof executeCode>>;
+  try {
+    result = await executeCode({
+      command: "sudo",
+      args: [
+        "-n",
+        "/usr/local/sbin/cocalc-runtime-storage",
+        "cleanup-project-cgroup",
+        project_id,
+      ],
+      timeout: CLEANUP_PROJECT_CGROUP_TIMEOUT_S,
+      err_on_exit: false,
     });
+  } catch (err) {
+    // executeCode rejects (often with a plain string) on a timeout or when
+    // the helper cannot be launched, even with err_on_exit: false.
+    return `${(err as Error)?.message ?? err}`.trim() || "helper call failed";
   }
+  if (result.exit_code === 0) {
+    return undefined;
+  }
+  return (
+    `${result.stderr ?? ""}`.trim() ||
+    `${result.stdout ?? ""}`.trim() ||
+    `helper exited ${result.exit_code ?? "without a code"}`
+  );
+}
+
+// One retry: a failure is usually the host cgroup lock being busy for a
+// moment. Throws if the cleanup still cannot be confirmed, since the
+// project's processes are then not known to be gone.
+async function cleanupProjectCgroup(project_id: string): Promise<void> {
+  let detail = await cleanupProjectCgroupOnce(project_id);
+  if (detail == null) return;
+  logger.warn("failed to clean project cgroup; retrying once", {
+    project_id,
+    detail,
+  });
+  await wait(CLEANUP_PROJECT_CGROUP_RETRY_DELAY_MS);
+  detail = await cleanupProjectCgroupOnce(project_id);
+  if (detail == null) return;
+  // The helper's own diagnostics stay in the host log; the error, which
+  // reaches users, names only the kind of failure.
+  logger.warn("failed to clean project cgroup", { project_id, detail });
+  throw Error(
+    `cleanup of the project's processes could not be confirmed (${describeCleanupFailure(detail)}); starting the project again retries it`,
+  );
+}
+
+function describeCleanupFailure(detail: string): string {
+  if (/lock[- ]timeout/i.test(detail)) {
+    return "the host was busy starting or stopping another project";
+  }
+  if (/killed command|timed out|timeout/i.test(detail)) {
+    return "the cleanup did not finish in time";
+  }
+  return "the cleanup helper reported an error";
 }
 
 function tryKillPid(pid: number, signal: NodeJS.Signals): void {
@@ -2072,13 +2151,59 @@ export async function start(opts: StartOptions): Promise<StartResult> {
   const lockRequestedAt = Date.now();
   return await withProjectLifecycleLock(opts.project_id, async () => {
     const lifecycleLockWait = Date.now() - lockRequestedAt;
-    const result = await startUnlocked(opts);
+    // the runtime uid self-check runs again after each start, whatever its
+    // outcome
+    const result = await startUnlockedResolvingStaleAdmission(opts).finally(
+      scheduleRuntimeUidCheck,
+    );
     result.phase_timings_ms = {
       ...result.phase_timings_ms,
       lifecycle_lock_wait: lifecycleLockWait,
     };
     return result;
   });
+}
+
+// A previous stop that could not confirm its cleanup leaves job admission
+// closed, and the next start then fails to finalize. That failed start cleans
+// the project cgroup up; only when that cleanup is confirmed is the start
+// retried, once. Containment is never assumed: anything else fails the start.
+async function startUnlockedResolvingStaleAdmission(
+  opts: StartOptions,
+): Promise<StartResult> {
+  try {
+    return await startUnlocked(opts, { mayRetry: true });
+  } catch (err) {
+    if (!isRetryableRefusal(err)) {
+      throw explainRefusedAdmission(err);
+    }
+    logger.warn(
+      "start: job admission was refused after an unconfirmed earlier cleanup; cleaned up, retrying the start once",
+      { project_id: opts.project_id, err: err.message },
+    );
+  }
+  try {
+    return await startUnlocked(opts, { mayRetry: false });
+  } catch (err) {
+    throw explainRefusedAdmission(err);
+  }
+}
+
+function isRefusedAdmission(err: unknown): err is ProjectRuntimeFinalizeError {
+  return err instanceof ProjectRuntimeFinalizeError && err.admissionRefused;
+}
+
+function isRetryableRefusal(err: unknown): err is ProjectRuntimeFinalizeError {
+  return isRefusedAdmission(err) && err.cleanupConfirmed;
+}
+
+function explainRefusedAdmission(err: unknown): unknown {
+  if (!isRefusedAdmission(err)) return err;
+  return Error(
+    err.cleanupConfirmed
+      ? `${err.message} -- job admission still could not be confirmed after cleaning up this project's processes; try starting the project again in a minute`
+      : `${err.message} -- a previous run of this project did not finish cleaning up its processes, and that cleanup could not be confirmed yet; try starting the project again in a minute`,
+  );
 }
 
 // Container states that hold no mount in use.
@@ -2127,7 +2252,8 @@ async function umountViewsIfAny(project_id: string): Promise<void> {
 /**
  * The start's runtime identity. Separate only if, beyond the host-wide gates
  * (runtime-host.ts), this project's dirs are where the root helper accepts
- * view sources; otherwise keep-id, with the reason.
+ * view sources; otherwise keep-id with the reason, which the launch gate
+ * (podman-launch.ts) refuses on a host configured for separate.
  */
 async function separateIdentityForStart({
   project_id,
@@ -2169,7 +2295,7 @@ async function separateIdentityForStart({
     reason: "host-unsafe" as const,
     detail: wrong.join("; ").slice(0, 500),
   };
-  logger.warn("separate runtime uid not used for this start", {
+  logger.warn("separate runtime uid unavailable for this start; refusing it", {
     project_id,
     ...status,
   });
@@ -2204,12 +2330,12 @@ async function projectMountSources({
   return views;
 }
 
-async function startUnlocked({
-  project_id,
-  config = {},
-  localPath,
-  sshServers: _sshServers,
-}: StartOptions): Promise<StartResult> {
+async function startUnlocked(
+  { project_id, config = {}, localPath, sshServers: _sshServers }: StartOptions,
+  // Whether the caller retries a refused admission whose cleanup confirmed;
+  // such a failure is then not reported as the start's outcome.
+  { mayRetry }: { mayRetry: boolean },
+): Promise<StartResult> {
   logger.debug("start", {
     project_id,
     config: redactConfigurationForLog(config),
@@ -2332,6 +2458,12 @@ async function startUnlocked({
           sharedScratch: sharedScratchMount?.source,
         }),
     );
+    // The launch gate: a host configured for separate (or misconfigured)
+    // refuses here, before any mount or podman create, instead of starting
+    // the project as keep-id.
+    const launchPolicy = projectLaunchPolicy(identity, {
+      extraUserArgs: ["--user", "0:0"],
+    });
     const separate = identity.mode === "separate" ? identity : undefined;
     if (separate != null) {
       await timings.measure("prepare_separate_runtime", async () => {
@@ -2772,6 +2904,7 @@ async function startUnlocked({
         async () =>
           await podman(args, {
             launcher: projectStartupPodmanLauncher(project_id),
+            policy: launchPolicy,
           }),
       );
       await timings.measure(
@@ -2865,7 +2998,6 @@ async function startUnlocked({
       phase_timings_ms: timings.phase_timings_ms,
     };
   } catch (err) {
-    report({ type: "start-project", error: err });
     // Undo only what this start mounted: a start refused because the rootfs
     // or the views may still be in use must not take them down itself.
     if (mountedHere.rootfs) {
@@ -2893,12 +3025,22 @@ async function startUnlocked({
         err: `${cleanupErr}`,
       });
     });
-    await cleanupProjectCgroup(project_id).catch((cleanupErr) => {
+    const cleanupDetail = await cleanupProjectCgroupOnce(project_id).catch(
+      (cleanupErr) => `${cleanupErr}`,
+    );
+    if (cleanupDetail != null) {
       logger.warn("start: failed to clean project cgroup after error", {
         project_id,
-        err: `${cleanupErr}`,
+        err: cleanupDetail,
       });
-    });
+    } else if (err instanceof ProjectRuntimeFinalizeError) {
+      err.cleanupConfirmed = true;
+    }
+    // Progress events publish asynchronously, so an attempt that will be
+    // retried must not report an error that could land after its success.
+    if (!(mayRetry && isRetryableRefusal(err))) {
+      report({ type: "start-project", error: explainRefusedAdmission(err) });
+    }
     throw err;
   } finally {
     starting.delete(project_id);
@@ -2917,7 +3059,10 @@ export async function stop(opts: { project_id?: string; force?: boolean }) {
   }
   return await withProjectLifecycleLock(
     opts.project_id,
-    async () => await stopUnlocked({ project_id: opts.project_id! }),
+    async () =>
+      await stopUnlocked({ project_id: opts.project_id! }).finally(
+        scheduleRuntimeUidCheck,
+      ),
   );
 }
 
@@ -3007,7 +3152,10 @@ async function stopUnlocked({ project_id }: { project_id: string }) {
       }
       await cleanupProjectSecretsHostPath(project_id);
       await cleanupProjectBrowserRunHostPath(project_id);
-      await cleanupProjectCgroup(project_id);
+      // Never report a stop whose processes are not known to be gone.
+      await cleanupProjectCgroup(project_id).catch((err) => {
+        throw Error(`the project container stopped, but ${err.message}`);
+      });
     } catch (err) {
       logger.debug("stop", { err });
       throw err;

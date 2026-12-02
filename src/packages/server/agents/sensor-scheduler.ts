@@ -20,6 +20,7 @@ import {
   parseSensorWake,
   reminderText,
   scheduledPromptText,
+  sensorRunReplyTimeoutMs,
   sensorKind,
   sensorUses,
   sensorDelivery,
@@ -331,10 +332,21 @@ export async function runClaimedSensor(row: ClaimedSensor): Promise<void> {
       return;
     }
     const agent = await db.get(row.agent_id);
-    const host = await hostFor({
-      project_id: row.project_id,
-      agent_id: row.agent_id,
-    });
+    // One host for a run's credentials and the run itself. A script may take
+    // its whole limit: its calls wait that long for the host's reply (the
+    // default call timeout is far shorter).
+    const host = await hostFor(
+      { project_id: row.project_id, agent_id: row.agent_id },
+      spec.kind === "prompt"
+        ? undefined
+        : {
+            timeout: sensorRunReplyTimeoutMs(
+              spec.kind === "watch"
+                ? SENSOR_LIMITS.defaultTimeoutSeconds
+                : (spec as any).timeout_seconds,
+            ),
+          },
+    );
     let prompt: string | undefined;
     if (spec.kind === "prompt") {
       // The previous scheduled turn is still waiting: one is enough.

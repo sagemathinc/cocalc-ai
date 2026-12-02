@@ -6,6 +6,7 @@ import {
   parseMemoryExpiry,
   validateMemoryNamespace,
   agentMemoryTurnContext,
+  agentMemoryAccountLimits,
   buildMemoryIndex,
   detectSecret,
   isUnusedMemoryNote,
@@ -20,6 +21,7 @@ import {
   searchMemoryNotes,
   validateAgentMemoryOwnerRequest,
   validateAgentMemoryRequest,
+  validateAgentMemoryCuratorRequest,
   validateMemoryWrite,
   type AgentMemoryIndexNote,
 } from "./memory";
@@ -361,6 +363,36 @@ test("the index never exceeds its byte cap, even with huge descriptions", () => 
       }),
     ),
   ).toBeLessThanOrEqual(AGENT_MEMORY_LIMITS.maxIndexBytes);
+});
+
+test("an account's limits come from its membership, else the defaults", () => {
+  const defaults = {
+    maxNotes: AGENT_MEMORY_LIMITS.maxNotes,
+    maxAccountBytes: AGENT_MEMORY_LIMITS.maxAccountBytes,
+  };
+  expect(agentMemoryAccountLimits(undefined)).toEqual(defaults);
+  expect(agentMemoryAccountLimits({})).toEqual(defaults);
+  expect(
+    agentMemoryAccountLimits({
+      agent_memory_max_notes: 10_000,
+      agent_memory_max_mb: 40,
+    }),
+  ).toEqual({ maxNotes: 10_000, maxAccountBytes: 40_000_000 });
+  // Zero is a limit; nonsense is ignored.
+  expect(agentMemoryAccountLimits({ agent_memory_max_notes: 0 }).maxNotes).toBe(
+    0,
+  );
+  for (const bad of [-1, "5000", NaN, null])
+    expect(
+      agentMemoryAccountLimits({
+        agent_memory_max_notes: bad,
+        agent_memory_max_mb: bad,
+      }),
+    ).toEqual(defaults);
+  // The turn context states the account's own limit.
+  expect(agentMemoryTurnContext("", "cocalc", 10_000)).toContain(
+    "Memory keeps up to 10000 notes, 500 per namespace",
+  );
 });
 
 test("the turn context names every command and keeps the notes as data", () => {
@@ -755,4 +787,29 @@ describe("batch delete and prune requests", () => {
       prune({ expiring_within: "14d", namespace: "global" }),
     ).toThrow(/unknown/);
   });
+});
+
+test("a curator names notes and scopes in full, and deletes only with revisions", () => {
+  const ok = (r: Record<string, unknown>) =>
+    expect(() => validateAgentMemoryCuratorRequest(r)).not.toThrow();
+  const bad = (r: Record<string, unknown>, message: RegExp) =>
+    expect(() => validateAgentMemoryCuratorRequest(r)).toThrow(message);
+  ok({ op: "list" });
+  ok({ op: "list", scope: "@review" });
+  ok({ op: "read", name: "@review/verdict" });
+  ok({ op: "read", name: "global/prefs" });
+  ok({
+    op: "delete",
+    notes: [{ name: "dev/x", expected_revision: "0123456789abcdef" }],
+  });
+  ok({ op: "prune", scope: "global", unused_for: "90d", dry_run: true });
+  bad({ op: "read", name: "prefs" }, /name the note in full: global\/prefs/);
+  bad({ op: "read", name: "agent/plan" }, /@agent-name/);
+  bad({ op: "list", scope: "agent" }, /@agent-name/);
+  bad({ op: "delete", notes: [{ name: "dev/x" }] }, /needs the revision/);
+  bad({ op: "prune", unused_for: "30d" }, /namespace|scope|text/);
+  bad({ op: "prune", scope: "global" }, /expiring_within/);
+  // Memory settings are the owner's, never a curator's.
+  for (const op of ["set-enabled", "delete-all", "namespace-save", "move"])
+    bad({ op }, /unsupported/);
 });

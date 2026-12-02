@@ -1,4 +1,7 @@
-import type { AgentMemoryOwnerRequest } from "@cocalc/conat/agents/memory";
+import type {
+  AgentMemoryCuratorRequest,
+  AgentMemoryOwnerRequest,
+} from "@cocalc/conat/agents/memory";
 import {
   createLaunchpadAgentSdkBridge,
   type AgentActionEnvelope,
@@ -78,6 +81,19 @@ export async function manageAgentMemory(
   delete request.browser_id;
   return await withMemoryHome(account_id, { kind: "owner", request });
 }
+/** The whole account's memory, for a memory:manage key or the owner. */
+export async function curateAgentMemory(
+  opts: { account_id?: string } & AgentMemoryCuratorRequest,
+) {
+  if (!opts.account_id) throw new Error("must be signed in");
+  const { withMemoryHome } = await import("@cocalc/server/agents/memory-home");
+  const { account_id, ...request } = opts as any;
+  // The hub binds the caller's session (null for an API key); it is not a
+  // field of the memory request, which rejects unknown fields.
+  delete request.session_hash;
+  delete request.browser_id;
+  return await withMemoryHome(account_id, { kind: "curator", request });
+}
 export const authorizeRpcExecution = rpc.authorizeRpcExecution;
 export const reportRpcTurnFailure = rpc.reportRpcTurnFailure;
 export const authorizeRpcReportExecution = rpc.authorizeRpcReportExecution;
@@ -100,6 +116,7 @@ export const getIdentity = forCaller(identities.getIdentity);
 export const resolveIdentity = forCaller(identities.resolveIdentity);
 export const getPaymentSelections = payments.getPaymentSelections;
 export const listPaymentSelections = payments.listPaymentSelections;
+export const agentUsage = payments.agentUsage;
 export const setPaymentSelections = payments.setPaymentSelections;
 export const copyPaymentSelection = payments.copyPaymentSelection;
 export const resolvePaymentSelection = payments.resolvePaymentSelection;

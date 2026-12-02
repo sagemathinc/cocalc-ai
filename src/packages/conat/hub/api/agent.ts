@@ -61,6 +61,9 @@ export const agent = {
   // Owner-only: enabling memory and viewing or deleting notes need a human
   // session, never an agent's credential.
   manageAgentMemory: authFirstRequireAccountWithBoundSession,
+  // The whole account's memory for a memory:manage API key (an agent's
+  // CoCalc access) or the signed-in owner; never memory settings.
+  curateAgentMemory: authFirstRequireAccount,
   nameAgent: authFirstRequireAccountWithBoundSession,
   retireNamedAgent: authFirstRequireAccountWithBoundSession,
   listAgentNetworks: authFirstRequireAccount,
@@ -90,6 +93,7 @@ export const agent = {
   resolveIdentity: authFirstRequireAccount,
   getPaymentSelections: authFirstRequireAccount,
   listPaymentSelections: authFirstRequireAccount,
+  agentUsage: authFirstRequireAccount,
   setPaymentSelections: authFirstRequireAccount,
   copyPaymentSelection: authFirstRequireAccount,
   resolvePaymentSelection: authFirstRequireHostWithAccountTarget,
@@ -527,6 +531,11 @@ export interface AgentApi {
     opts: AgentHumanAuth &
       import("@cocalc/conat/agents/memory").AgentMemoryOwnerRequest,
   ): Promise<any>;
+  curateAgentMemory(
+    opts: {
+      account_id?: string;
+    } & import("@cocalc/conat/agents/memory").AgentMemoryCuratorRequest,
+  ): Promise<any>;
   nameAgent(opts: AgentHumanAuth & NameAgentOptions): Promise<NamedAgent>;
   retireNamedAgent(
     opts: AgentHumanAuth & RetireNamedAgentOptions,
@@ -636,6 +645,12 @@ export interface AgentApi {
     /** Record that a turn is being sent with these selections. */
     touch?: boolean;
   }): Promise<AgentPaymentSelectionsResult>;
+  /** What this account's agents used (tokens by model) over the last
+   * `hours` (default 24), recorded on this site. */
+  agentUsage(opts: {
+    account_id?: string;
+    hours?: number;
+  }): Promise<import("@cocalc/util/ai/agent-turn-usage").AgentUsageReport>;
   /** All of this account's payment selections, for the Agents page. */
   listPaymentSelections(opts: {
     account_id?: string;

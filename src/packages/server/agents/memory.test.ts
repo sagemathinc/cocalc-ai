@@ -17,6 +17,10 @@ import {
   createAgentMemory,
   defaultAgentMemoryDeps,
 } from "./memory";
+import {
+  agentMemoryAccountLimits,
+  type AgentMemoryAccountLimits,
+} from "@cocalc/conat/agents/memory";
 
 // Identity "encryption" for the default first-version reader.
 jest.mock("@cocalc/database/settings/secret-settings", () => ({
@@ -45,7 +49,11 @@ class LegacyStore {
   }
 }
 
-function setup() {
+function setup({
+  accountLimits,
+}: {
+  accountLimits?: (account_id: string) => Promise<AgentMemoryAccountLimits>;
+} = {}) {
   const legacy = new LegacyStore();
   let beforeCharge: (() => Promise<void>) | undefined;
   let encryptGate: { text: string; wait: Promise<void> } | undefined;
@@ -73,6 +81,7 @@ function setup() {
       },
     },
     assertWritable: writable,
+    accountLimits,
     charge: async (_account, op, bytes = 0) => {
       charges.push(`${op}:${bytes}`);
       const hook = beforeCharge;
@@ -875,6 +884,74 @@ describeDb("agent memory", () => {
     expect(error).not.toMatch(/hidden|480|8\.16/);
   });
 
+  test("the account's membership sets its note and size limits", async () => {
+    const limits = new Map<string, AgentMemoryAccountLimits>();
+    const accountLimits = async (account_id: string) =>
+      limits.get(account_id) ?? agentMemoryAccountLimits(undefined);
+    const small = await newAccount(setup({ accountLimits }).memory);
+    const large = await newAccount(setup({ accountLimits }).memory, {
+      namespaces: [{ name: "hidden" }],
+    });
+    limits.set(small, agentMemoryAccountLimits({ agent_memory_max_notes: 2 }));
+    limits.set(large, agentMemoryAccountLimits({ agent_memory_max_mb: 20 }));
+    // A hub looks the limits up again after a minute; a new one at once.
+    const { memory } = setup({ accountLimits });
+    await write(memory, small, P1, "a");
+    await write(memory, small, P1, "b");
+    await expect(write(memory, small, P1, "c")).rejects.toThrow(
+      /the account reached its limit of 2 notes/,
+    );
+    expect(
+      (
+        (await memory.agent(small, P1, {
+          action: "memory",
+          op: "namespaces",
+        })) as any
+      ).limits,
+    ).toMatchObject({ account_notes: 2, account_bytes: 8_000_000 });
+    expect((await memory.turnIndex(small, P1))!.max_notes).toBe(2);
+
+    // A larger size limit: 8.16 MB of notes, then one more.
+    await getPool().query(
+      `INSERT INTO agent_memory_notes (account_id, namespace, name, description, body, bytes)
+       SELECT $1, 'hidden', 'n-' || i, 'x', 'x', 17000 FROM generate_series(1, 480) AS i`,
+      [large],
+    );
+    expect(await write(memory, large, P1, "one-more")).toMatchObject({
+      saved: "created",
+    });
+  });
+
+  test("memory keeps working with the default limits when they can't be looked up", async () => {
+    let lookups = 0;
+    const accountLimits = async () => {
+      lookups += 1;
+      throw new Error("membership unavailable");
+    };
+    const account = await newAccount(setup({ accountLimits }).memory, {
+      namespaces: [{ name: "dev" }],
+    });
+    // A fresh hub: the failed lookup is made once, at the request's start,
+    // and its defaults serve the checks inside the transaction (no second
+    // lookup while it holds a connection and the account's lock).
+    const { memory } = setup({ accountLimits });
+    lookups = 0;
+    expect(await write(memory, account, P1, "a")).toMatchObject({
+      saved: "created",
+    });
+    expect(lookups).toBe(1);
+    expect(
+      await memory.agent(account, P1, {
+        action: "memory",
+        op: "move",
+        name: "a",
+        to: "global",
+      }),
+    ).toMatchObject({ to: "global" });
+    expect((await memory.turnIndex(account, P1))!.max_notes).toBe(2000);
+    expect(lookups).toBe(1);
+  });
+
   test("a move fits when the account is exactly full", async () => {
     const { memory } = setup();
     const account = await newAccount(memory, { namespaces: [{ name: "dev" }] });
@@ -1609,6 +1686,7 @@ describeDb("agent memory: authorship, agent scopes and expiry", () => {
       assertWritable: async () => {},
       charge: async () => {},
       soloProject: async (_account, project) => solo.has(project),
+      accountLimits: async () => agentMemoryAccountLimits(undefined),
     });
     const account = await newAccount(memory);
     await as(memory, account, OPS, note("agent/mine"));
@@ -1625,5 +1703,108 @@ describeDb("agent memory: authorship, agent scopes and expiry", () => {
       global_notes: 1,
     });
     expect(alone.account_bytes).toBeGreaterThan(0);
+  });
+  test("a memory:manage caller reads, replaces, deletes and prunes any scope, with revisions", async () => {
+    const { memory, charges } = setup();
+    const account = await newAccount(memory, { namespaces: [{ name: "dev" }] });
+    await as(memory, account, OPS, note("agent/plan"));
+    await as(memory, account, OPS, note("agent/old"));
+    await as(memory, account, REVIEW, note("agent/verdict"));
+    await as(memory, account, OPS, note("shared"));
+    const curate = (request: Record<string, unknown>) =>
+      memory.curator(account, request as any) as Promise<any>;
+    // Every scope, named in full.
+    charges.length = 0;
+    expect(
+      (await curate({ op: "list" })).notes.map((n: any) => n.name),
+    ).toEqual(["@ops3/old", "@ops3/plan", "@review/verdict", "global/shared"]);
+    expect(
+      (await curate({ op: "list", scope: "@review" })).notes.map(
+        (n: any) => n.name,
+      ),
+    ).toEqual(["@review/verdict"]);
+    expect(charges).toEqual(["read:0", "read:0"]);
+    // Reading another agent's own note gives its revision...
+    const read = await curate({ op: "read", name: "@review/verdict" });
+    expect(read).toMatchObject({
+      name: "@review/verdict",
+      body: "about agent/verdict",
+      written_by: "review",
+    });
+    // ...which replacing and deleting need.
+    await expect(
+      curate({
+        op: "write",
+        name: "@review/verdict",
+        description: "d",
+        body: "rewritten",
+      }),
+    ).rejects.toThrow(/exists; to replace it, read it and pass the revision/);
+    const replaced = await curate({
+      op: "write",
+      name: "@review/verdict",
+      description: "the verdict note",
+      body: "rewritten",
+      expected_revision: read.revision,
+    });
+    expect(replaced).toMatchObject({
+      name: "@review/verdict",
+      saved: "updated",
+    });
+    const created = await curate({
+      op: "write",
+      name: "dev/new-fact",
+      description: "a fact",
+      body: "body",
+    });
+    expect(created.saved).toBe("created");
+    const plan = await curate({ op: "read", name: "@ops3/plan" });
+    charges.length = 0;
+    const deleted = await curate({
+      op: "delete",
+      notes: [
+        { name: "@ops3/plan", expected_revision: plan.revision },
+        // The revision from before the rewrite: refused.
+        { name: "@review/verdict", expected_revision: read.revision },
+        { name: "global/missing", expected_revision: plan.revision },
+      ],
+    });
+    expect(charges).toEqual(["delete:0"]);
+    expect(deleted.deleted).toBe(1);
+    expect(deleted.results).toEqual([
+      { name: "@ops3/plan", deleted: true },
+      {
+        name: "@review/verdict",
+        error: expect.stringMatching(/changed since you read it/),
+      },
+      { name: "global/missing", error: "no memory note named global/missing" },
+    ]);
+    // Prune any one scope: a dry run lists, the real run deletes.
+    await getPool().query(
+      `UPDATE agent_memory_notes SET expires_at = now() + interval '2 days'
+        WHERE account_id=$1 AND name='old'`,
+      [account],
+    );
+    const dry = await curate({
+      op: "prune",
+      scope: "@ops3",
+      expiring_within: "14d",
+      dry_run: true,
+    });
+    expect(dry.notes.map((n: any) => n.name)).toEqual(["@ops3/old"]);
+    expect(
+      await curate({ op: "prune", scope: "@ops3", expiring_within: "14d" }),
+    ).toEqual({ deleted: 1, notes: ["@ops3/old"] });
+    const exported = await curate({ op: "export" });
+    expect(exported.notes).toBe(3);
+    // Unknown scopes and agents are errors, and nothing works while memory is off.
+    await expect(curate({ op: "list", scope: "nope" })).rejects.toThrow(
+      /no memory namespace named nope/,
+    );
+    await expect(curate({ op: "list", scope: "@ghost" })).rejects.toThrow(
+      /no agent @ghost/,
+    );
+    await memory.owner(account, { op: "set-enabled", enabled: false });
+    await expect(curate({ op: "list" })).rejects.toThrow(/Agent memory is off/);
   });
 });

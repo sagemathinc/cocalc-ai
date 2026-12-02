@@ -181,6 +181,7 @@ still working:
 cocalc sensor watch exit -- <command>           # e.g. a script that waits for CI
 cocalc sensor watch file --path build.log --match 'BUILD DONE'
 cocalc sensor watch at --at <ISO time> --note "<what to check>"
+cocalc sensor watch inbox --external-agent <profile>   # an external member's inbox
 ```
 
 For watching over time (a script that runs on a schedule), propose a script
@@ -206,6 +207,10 @@ subscription once Codex has reported its limits (they may be stale: check
 `observed_at`). A week that will reset with room left is unused capacity; one
 that runs out before its reset is a reason to slow down. Use them to plan large work, e.g. to
 wait for a reset instead of starting a long run that will be cut off.
+`cocalc account agent-usage [--hours N]` shows what each agent used, tokens by
+model, from this site's recorded turns (not shares of a weekly limit: cache
+reads cost far less than new input or output, and other sites are not
+included).
 
 ## Shared Browser And Terminal
 

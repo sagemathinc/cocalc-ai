@@ -104,6 +104,8 @@ import {
   setHarnessLauncher,
 } from "@cocalc/lite/hub/acp/harness-runtime";
 import { recordHarnessRateLimit } from "./acp/claude-subscription-usage";
+import { setAgentTurnUsageRecorder } from "@cocalc/ai/acp";
+import { recordAgentTurnUsageOnHub } from "./acp/agent-turn-usage";
 import { launchHarnessInProject } from "./acp/harness-launcher";
 import { validateHarnessAuthority } from "./acp/harness-authority";
 import { initCodexSiteKeyGovernor } from "./codex/codex-site-metering";
@@ -194,6 +196,7 @@ import { runPrivilegedRmHelper } from "./privileged-rm-helper";
 import { initProjectTouchService } from "./touch-service";
 import { initProjectStorageInfoService } from "./storage-info-service";
 import { initSharedBrowserService } from "./shared-browser-containers";
+import { startRuntimeUidMonitor } from "@cocalc/project-runner/run/runtime-uid-monitor";
 import { initProjectDocumentActivityService } from "./document-activity-service";
 import { initProjectChatSessionService } from "./project-chat-session-service";
 import { initProjectEditJournalService } from "./edit-journal-service";
@@ -559,6 +562,12 @@ export async function main(
   const projectArchiveInfoService =
     await initProjectArchiveInfoService(conatClient);
   const sharedBrowserService = await initSharedBrowserService(conatClient);
+  // The host's runtime uid state, reported without waiting for a project
+  // start; on a host not on keep-id it also stops side containers left from
+  // an earlier mode (never projects).
+  void startRuntimeUidMonitor().catch((err) =>
+    logger.warn("runtime uid monitor failed to start", { err: `${err}` }),
+  );
 
   // ACP runs inside project-host in container mode (no env flag needed).
   setPreferContainerExecutor(true);
@@ -578,6 +587,8 @@ export async function main(
   setHarnessLauncher(launchHarnessInProject);
   setHarnessAuthorityValidator(validateHarnessAuthority);
   setHarnessRateLimitRecorder(recordHarnessRateLimit);
+  // What each agent turn used, for usage by agent (Claude and Codex).
+  setAgentTurnUsageRecorder(recordAgentTurnUsageOnHub);
   initCodexSiteKeyGovernor();
   initAcpProjectMembership();
   setAcpAdmissionLimitsProvider(async ({ account_id, project_id }) => {
