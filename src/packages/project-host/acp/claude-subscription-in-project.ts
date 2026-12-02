@@ -434,7 +434,7 @@ async function checkNoManagedPolicy(
 }
 
 async function checkNoManagedPolicyOnce(
-  launcher: { command: string; argsPrefix: string[] },
+  launcher: PodmanLauncher,
   name: string,
 ): Promise<void> {
   const failure = await new Promise<
