@@ -104,21 +104,42 @@ export const HOST_REPORT_DENIED_METADATA_KEYS = [
 const HOST_REPORT_URL_FIELDS = ["public_url", "internal_url"] as const;
 type HostReportUrlField = (typeof HOST_REPORT_URL_FIELDS)[number];
 
+// The top-level fields a register or heartbeat report may carry: the
+// host-owned subset of what project-host/master.ts sends (its
+// HostRegistration). Every other column of the host row is bay-owned, and a
+// report is reduced to these fields, so it can never change a bay-owned field.
+export const HOST_REPORTED_TOP_LEVEL_FIELDS = [
+  "id",
+  "name",
+  "region",
+  "public_url",
+  "internal_url",
+  "ssh_server",
+  "sshpiperd_public_key",
+  "project_host_auth_public_key",
+  "version",
+  "capacity",
+  "metadata",
+] as const;
+
 // The one place a register or heartbeat report is cleaned before any use: the
-// metadata is reduced to host-owned keys with valid values, a local self-host
-// reports no URLs, and a URL naming a loopback, link-local or metadata address
-// is refused (the caller keeps the stored value for a refused field). Values
-// are never logged.
+// report is reduced to the host-reported top-level fields, the metadata to
+// host-owned keys with valid values, a local self-host reports no URLs, and a
+// URL naming a loopback, link-local or metadata address is refused (the caller
+// keeps the stored value for a refused field). Values are never logged.
 export function sanitizeHostReport<
   T extends { metadata?: any; public_url?: string; internal_url?: string },
 >(
   info: T,
   { isLocalSelfHost }: { isLocalSelfHost: boolean },
 ): { report: T; refusedUrlFields: HostReportUrlField[] } {
-  const report: T = {
-    ...info,
-    metadata: pickHostReportedMetadata(info.metadata),
-  };
+  const report = {} as T;
+  for (const field of HOST_REPORTED_TOP_LEVEL_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(info ?? {}, field)) {
+      (report as any)[field] = (info as any)[field];
+    }
+  }
+  report.metadata = pickHostReportedMetadata(info?.metadata);
   if (isLocalSelfHost) {
     report.public_url = undefined;
     report.internal_url = undefined;
