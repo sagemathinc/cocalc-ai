@@ -28,16 +28,15 @@ function request(workbench?: boolean) {
 }
 
 test("session guidance carries both publication modes once", () => {
-  for (const subscription of [true, false]) {
-    const guidance = harnessSessionGuidance(subscription);
-    expect(guidance).toContain(artifactPublicationGuidance(CLI, true));
-    expect(guidance).toContain(artifactPublicationGuidance(CLI, false));
-    // The retained process never sees a turn's COCALC_WORKBENCH.
-    expect(guidance).toContain(
-      `COCALC_WORKBENCH=1 ${CLI} project chat artifact publish`,
-    );
-    expect(guidance.includes("request_user_input_async")).toBe(subscription);
-  }
+  const guidance = harnessSessionGuidance();
+  expect(guidance).toContain(artifactPublicationGuidance(CLI, true));
+  expect(guidance).toContain(artifactPublicationGuidance(CLI, false));
+  // The retained process never sees a turn's COCALC_WORKBENCH.
+  expect(guidance).toContain(
+    `COCALC_WORKBENCH=1 ${CLI} project chat artifact publish`,
+  );
+  // Claude runs in the project: no controller-only project tools.
+  expect(guidance.includes("request_user_input_async")).toBe(false);
 });
 
 test("a turn carries only its changing values", () => {
@@ -97,7 +96,7 @@ test("custom ACP harnesses that may ignore _meta keep the guidance inline", () =
   );
   expect(harnessHasSessionGuidance({ version: 1, id: "custom" })).toBe(false);
   const prompt = harnessPrompt(request(true), { inlineSessionGuidance: true });
-  expect(prompt.startsWith(harnessSessionGuidance(false))).toBe(true);
+  expect(prompt.startsWith(harnessSessionGuidance())).toBe(true);
   expect(prompt).toContain("[CoCalc turn context]");
   expect(prompt.endsWith("Write a script that prints primes.")).toBe(true);
 });

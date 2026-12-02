@@ -3851,6 +3851,10 @@ runtime actions.
       (value, prev: string[] = []) => [...prev, value],
       [],
     )
+    .option(
+      "--sizes",
+      "admin only: also measure installed artifact sizes on the host (slow; see below)",
+    )
     .addHelpText(
       "after",
       `
@@ -3861,12 +3865,17 @@ Status shows two views:
 - \`observed_components\`: live component status reported by the host when it is online
 - \`observed_host_agent\`: local rollback / last-known-good state reported by host-agent
 - \`observed_targets\`: desired-vs-observed comparison for each effective runtime target
+
+Artifact sizes are omitted by default. Pass --sizes (admins only) to measure them.
+Measuring walks every installed version on the host. On a host with a long version
+history this can take minutes and block the host's other control calls. The walk
+keeps running on the host even after this command stops waiting (30 s).
 `,
     )
     .action(
       async (
         hostIdentifier: string,
-        opts: { component?: string[] },
+        opts: { component?: string[]; sizes?: boolean },
         command: Command,
       ) => {
         const selectedComponents = opts.component?.length
@@ -3876,6 +3885,7 @@ Status shows two views:
           const host = await resolveHost(ctx, hostIdentifier);
           const status = await ctx.hub.hosts.getHostRuntimeDeploymentStatus({
             id: host.id,
+            ...(opts.sizes === true ? { include_sizes: true } : {}),
           });
           const data = filterHostDeployStatusData(
             {

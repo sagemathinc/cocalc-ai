@@ -140,4 +140,90 @@ describe("TimeAgo", () => {
       ),
     ).toBe(false);
   });
+
+  it("keeps one timer for many live timestamps", () => {
+    render(
+      <>
+        {Array.from({ length: 100 }).map((_, i) => (
+          <TimeAgo
+            key={i}
+            date={new Date(Date.parse("2026-04-30T18:20:00.000Z") - i * 7_000)}
+            click_to_toggle={false}
+          />
+        ))}
+      </>,
+    );
+    // the shared next-change timeout plus the shared safety interval
+    expect(jest.getTimerCount()).toBeLessThanOrEqual(2);
+  });
+
+  it("does not re-arm a timer per label on every tick", () => {
+    const setTimeoutSpy = jest.spyOn(global, "setTimeout");
+    render(
+      <>
+        {Array.from({ length: 80 }).map((_, i) => (
+          <TimeAgo
+            key={i}
+            date={new Date("2026-04-30T18:19:00.000Z")}
+            click_to_toggle={false}
+          />
+        ))}
+      </>,
+    );
+    setTimeoutSpy.mockClear();
+
+    act(() => {
+      jest.advanceTimersByTime(3 * 60 * 1000);
+    });
+
+    expect(screen.getAllByText("4 minutes ago")).toHaveLength(80);
+    // one shared timer per text change, not one per label (80 x 3 or more)
+    expect(setTimeoutSpy.mock.calls.length).toBeLessThan(20);
+  });
+
+  it("re-renders labels whose text changes at different times", () => {
+    render(
+      <>
+        <TimeAgo
+          date={new Date("2026-04-30T18:19:30.000Z")}
+          click_to_toggle={false}
+        />
+        <TimeAgo
+          date={new Date("2026-04-30T18:15:00.000Z")}
+          click_to_toggle={false}
+        />
+      </>,
+    );
+    expect(screen.getByText("less than a minute ago")).toBeInTheDocument();
+    expect(screen.getByText("5 minutes ago")).toBeInTheDocument();
+
+    act(() => {
+      jest.advanceTimersByTime(31 * 1000);
+    });
+    expect(screen.getByText("1 minute ago")).toBeInTheDocument();
+    expect(screen.getByText("6 minutes ago")).toBeInTheDocument();
+  });
+
+  it("unmounting many live timestamps arms no timers", () => {
+    const { unmount } = render(
+      <>
+        {Array.from({ length: 200 }).map((_, i) => (
+          <TimeAgo
+            key={i}
+            date={new Date(Date.parse("2026-04-30T18:20:00.000Z") - i * 7_000)}
+            click_to_toggle={false}
+          />
+        ))}
+      </>,
+    );
+    const setTimeoutSpy = jest.spyOn(global, "setTimeout");
+    unmount();
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+    // the pending timer fires once, finds nothing due and arms nothing
+    setTimeoutSpy.mockClear();
+    act(() => {
+      jest.advanceTimersByTime(2 * 60 * 1000);
+    });
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+  });
 });

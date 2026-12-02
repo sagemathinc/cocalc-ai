@@ -191,7 +191,7 @@ an independent copy of the files or software environment. Inviting someone who
 is not already a collaborator also invites them to its project. Each person can
 start turns and send guidance. A turn uses the initiating participant's payment
 selection: this may draw on a connected subscription, an account API key, a
-shared project key, or available CoCalc membership funding. Check the selected
+shared project key, or, for Codex, available CoCalc membership funding. Check the selected
 funding source before sending.
 
 ## Choose payment methods across your agents
@@ -303,9 +303,9 @@ index, Agent Networks, workbench results, and Claude differences, see
 export const AI_CREDENTIALS_BODY = String.raw`
 ## What AI credentials are for
 
-Codex and Claude Code have separate payment settings. Choose membership
-funding where included, connect a personal subscription, or configure an API
-key. Codex uses ChatGPT or OpenAI access; Claude Code uses Claude Pro/Max or
+Codex and Claude Code have separate payment settings. For Codex, choose
+membership funding where included; for either, connect a personal
+subscription or configure an API key. CoCalc-funded Claude is not available. Codex uses ChatGPT or OpenAI access; Claude Code uses Claude Pro/Max or
 Anthropic access. Connecting one provider does not connect the other.
 
 A model credential pays for agent work. It does not grant access to other
@@ -392,6 +392,9 @@ For unavailable-model messages, see
 5. Check the selected payment method and available model before sending work.
    Changes apply to future turns, not work already admitted.
 
+CoCalc-funded Claude (CoCalc Membership) is not available: use your own
+Claude subscription or an Anthropic API key.
+
 A personal subscription uses that provider plan's allowance;
 API-key usage is billed by Anthropic. These modes have different credential
 and tool boundaries: see [Claude Code access and billing](/docs/ai/claude-code).
@@ -404,7 +407,7 @@ account connectors. CoCalc project tools are separate from those connectors.
 For code that calls a provider directly from a script, terminal, or notebook,
 store its API key as a project secret, such as \`OPENAI_API_KEY\` or
 \`ANTHROPIC_API_KEY\`. Project collaborators and project code can use these
-keys. An account subscription or isolated account-key relay is not a general
+keys. An account subscription or account-key relay is not a general
 API key for arbitrary project code. Do not paste keys into notebooks, chat
 messages, shell history, or committed files.
 

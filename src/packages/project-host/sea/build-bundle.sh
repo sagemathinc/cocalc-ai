@@ -150,8 +150,6 @@ ncc_bundle "persistent app supervisor" packages/project-host/dist/app-supervisor
   --source-map
 ncc_bundle "bounded chat search worker" packages/backend/dist/chat-store/search-worker.js \
   -o "$OUT"/chat-search-worker
-ncc_bundle "qualified ACP harness launcher" packages/project-host/dist/acp/qualified-harness-entry.js \
-  -o "$OUT"/qualified-harness
 NCC_FAILED=0
 for pid in "${NCC_PIDS[@]}"; do
   wait "$pid" || NCC_FAILED=1

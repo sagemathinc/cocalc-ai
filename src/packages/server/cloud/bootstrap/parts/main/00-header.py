@@ -47,10 +47,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 STATE_SCHEMA_VERSION = 1
-HELPER_SCHEMA_VERSION = "20261120-r24"
-HOST_INTRUSION_SNAPSHOT_HELPER = r'''
-@@bootstrap-include embedded/host-intrusion-snapshot.py@@
-'''
+HELPER_SCHEMA_VERSION = "20261202-r25"
 RUNTIME_WRAPPER_VERSION = "20260926-v19"
 BOOTSTRAP_LIFECYCLE_EXPORT_DIR = Path("/var/lib/cocalc/bootstrap-lifecycle")
 NVM_VERSION = "0.40.4"

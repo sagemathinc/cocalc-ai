@@ -23,8 +23,10 @@ model access, installed software, and compute availability still apply.
 options. Unless a row specifies another payment method, the remaining
 Claude qualifications refer to **integrated Claude Code with a personal Pro/Max
 subscription on an enabled managed project host** and retain the assessment above.
-They do not qualify generic ACP adapters or Claude running independently in a
-terminal, or establish feature parity across payment methods. The status
+Claude Code runs in the project's own container as the project user, like
+Codex. Custom ACP harnesses and CoCalc-funded Claude are not available. These
+qualifications do not cover Claude running independently in a terminal, or
+establish feature parity across payment methods. The status
 of each row describes that capability, not Claude Code as a whole.
 
 | Status | Meaning |
@@ -42,51 +44,51 @@ of each row describes that capability, not Claude Code as a whole.
 | [Start a named agent in a selected project](/docs/ai/my-agents) | Supported | Supported | Creating an agent can start project compute and consume model allowance. Claude Code also needs one of its access options set up; see [Claude Code](/docs/ai/claude-code). |
 | [Name an existing chat; pin, order, group, and retire agents](/docs/ai/my-agents) | Supported | Supported | Naming does not grant messaging access; retiring a name keeps the conversation and results. |
 | [Use project chats with collaborators](/docs/collaboration/chat) | Supported | Supported | The project is the collaboration boundary, not a private workspace for each agent. |
-| [Choose a working directory](/docs/ai/codex-conversations) | Supported | Limited | Use the composer directory control. A directory is not an access restriction. Claude Code's project commands start in this directory unless it names another; in the default subscription runtime, Claude's own session runs in a separate workspace. |
+| [Choose a working directory](/docs/ai/codex-conversations) | Supported | Limited | Use the composer directory control. A directory is not an access restriction. Claude Code's commands start in this directory unless it names another. |
 | [Open a terminal from an agent](/docs/terminal/use-terminal) | Supported | Supported | New agent terminals use the agent's configured working directory on current builds. Existing terminals keep their shell state. |
 | [Connect personal subscription access](/docs/ai/connect-credentials) | Supported | Supported | ChatGPT for Codex; verified personal Claude Pro/Max for Claude. These are separate connections. |
-| [Choose API-key or membership funding](/docs/ai/connect-credentials) | Supported | Supported | An account Anthropic API key or a project API-key secret is supported, as is a personal Claude Pro/Max subscription; Anthropic bills API-key usage. See [Claude access and billing](/docs/ai/claude-code). |
+| [Choose API-key or membership funding](/docs/ai/connect-credentials) | Supported | Limited | An account Anthropic API key or a project API-key secret is supported, as is a personal Claude Pro/Max subscription; Anthropic bills API-key usage. CoCalc-funded (membership) Claude is not available. See [Claude access and billing](/docs/ai/claude-code). |
 | [Choose model, reasoning/effort, and Standard/Fast speed](/docs/ai/codex-settings) | Conditional | Conditional | Only options advertised for the selected model and credential are usable. Fast can consume additional allowance. |
 | [Save account defaults and refresh available models](/docs/ai/codex-settings) | Supported | Limited | Claude offers model refresh and remembers payment choices, but does not share all Codex account-default controls. Changes do not rewrite admitted work. |
 | [Inspect subscription usage and reconnect](/docs/ai/connect-credentials) | Supported | Supported | Provider-reported usage, not a per-agent hard spending limit. Claude offers Reconnect Claude in settings. |
 | [Restrict command execution modes](/docs/ai/codex-settings) | Conditional | Not supported | Hosted UI defaults to full project access; Codex Lite offers sandbox choices. Integrated Claude currently has full project access. |
-| [Use provider account connectors](/docs/ai/claude-code) | Conditional | Limited | Subscriptions connected now use a long-lived token that cannot load claude.ai connectors; earlier full sign-ins still can, controlled by Use my claude.ai connectors. This is not a common connector catalog across providers. |
+| [Use provider account connectors](/docs/ai/claude-code) | Conditional | Limited | Claude Code leaves claude.ai account connectors disabled; it can use the project's own configured MCP servers. This is not a common connector catalog across providers. |
 
 ## Conversations and control
 
 | Feature and guide | Codex | Claude Code | Conditions and differences |
 | --- | --- | --- | --- |
-| [Stream responses and inspect tool activity](/docs/ai/codex-chat) | Supported | Supported | Activity and final response are separate. Claude project commands show readable input/output rather than raw job JSON on current builds. |
+| [Stream responses and inspect tool activity](/docs/ai/codex-chat) | Supported | Supported | Activity and final response are separate. |
 | [Continue a saved conversation](/docs/ai/codex-conversations) | Supported | Supported | Native session storage must still exist; Claude keeps its transcripts in the project's home. Visible chat history alone cannot reconstruct all native context. |
 | [Copy/fork an agent with conversation context](/docs/ai/codex-conversations) | Supported | Supported | If the Claude adapter cannot copy a session, CoCalc refuses the copy rather than starting one without context. A fork is not a copy of project files or a separate Git worktree. |
 | [Queue follow-up messages and manage drafts](/docs/ai/codex-conversations) | Supported | Supported | A queued human message waits for execution; editing or canceling unsent work is different from interrupting admitted work. |
 | [Guide a running turn](/docs/ai/codex-conversations) | Supported | Supported | Requires adapter steering support; without it, messages queue. Claude reads guidance at its next step, after the current step finishes. |
-| [Stop the current turn](/docs/ai/codex-notifications) | Supported | Supported | Stops are not rollbacks of file changes, external requests, or provider usage. Claude also cancels its managed project commands. |
+| [Stop the current turn](/docs/ai/codex-notifications) | Supported | Supported | Stops are not rollbacks of file changes, external requests, or provider usage. |
 | [Return after a browser disconnect](/docs/ai/codex-conversations) | Supported | Supported | Closing a browser is not cancellation. Project/host loss is different: do not assume running commands are replayed or recovered automatically. |
 | [Paste images and attach project context](/docs/ai/editor-agent) | Conditional | Conditional | Model, attachment type, size, and transport limits apply. Claude accepts up to 8 pasted PNG, JPEG, GIF or WebP images (5 MiB each, 10 MiB total); this does not imply arbitrary binary attachments or native PDF understanding. |
 | [Ask from an editor selection, notebook cell, error, or terminal](/docs/ai/editor-agent) | Supported | Unverified | These shortcuts are built to ask Codex: one that starts a new conversation starts a Codex conversation. Sending one into an open Claude conversation has not been verified. |
 | [Preview/edit a generated prompt before submission](/docs/ai/editor-agent) | Supported | Unverified | Agent Prompt appears only for workflows that prepare one; it is not the complete runtime instruction set. |
 | [Answer structured blocking questions](/docs/ai/codex-goals) | Supported | Limited | ACP supports a bounded subset of form questions when the adapter requests it; not all provider question tools map to it. |
-| [Answer asynchronous questions while work continues](/docs/ai/codex-goals) | Supported | Conditional | Only in the default Claude subscription runtime, where Claude's project tools use the same durable question cards and answer delivery as Codex. Answers guide active work or resume the conversation after its turn finishes. Not available for API-key Claude or when a site runs Claude subscriptions inside the project. |
+| [Answer asynchronous questions while work continues](/docs/ai/codex-goals) | Supported | Not supported | Codex's durable question cards guide active work or resume the conversation after its turn finishes. Claude Code in the project does not have this tool. |
 | [Dictate or use voice controls](/docs/ai/codex-chat) | Conditional | Unverified | Depends on the site's voice service, browser permission, and UI mode; a microphone icon is not evidence of provider feature parity. |
 
 ## Project work and tools
 
 These are CoCalc workspace capabilities exposed through project-aware tools,
-not promises that a model will use them correctly without instructions. Claude
-subscription commands run through its project tool bridge, not inside its
-isolated login controller. Both agents remain subject to CLI authorization.
+not promises that a model will use them correctly without instructions. Both
+agents run their commands in the project and remain subject to CLI
+authorization.
 
 | Feature and guide | Codex | Claude Code | Conditions and differences |
 | --- | --- | --- | --- |
 | [Inspect/edit files and run project commands](/docs/files/project-files) | Supported | Supported | Both can change the shared project and run tests/builds. Review results rather than relying only on the final answer. |
-| [Honor project instructions and use CoCalc skills](/docs/cli/use-cocalc-cli) | Supported | Limited | In the default subscription runtime, an isolated controller, Claude receives the CoCalc skill as preloaded instructions, not as a separate Skill tool, and reads project CLAUDE.md through project tools. Other Claude runs install it as a Claude Code skill in ~/.claude/skills/cocalc unless the project has its own. |
+| [Honor project instructions and use CoCalc skills](/docs/cli/use-cocalc-cli) | Supported | Supported | Claude reads project CLAUDE.md files as Claude Code does. CoCalc installs its skill as a Claude Code skill in ~/.claude/skills/cocalc unless the project has its own. |
 | [Remember notes across sessions and projects](/docs/ai/agent-memory) | Supported | Supported | Off by default; the account owner turns it on in Settings -> AI. Codex and Claude share one account-wide set of notes. |
 | [Edit live collaborative text](/docs/cli/collaborative-text) | Supported | Conditional | Use the live text API so unsaved collaborative state is respected; a raw filesystem edit is not equivalent. |
 | [Read/edit/run live notebooks and inspect outputs](/docs/cli/notebook-workflows) | Supported | Conditional | Shared project CLI capability. Use live notebook APIs rather than rewriting an open .ipynb file. |
 | [Build LaTeX, documents, and other supported formats](/docs/cli/builds-and-versions) | Supported | Conditional | Requires the format's installed toolchain. Use the document build pipeline rather than assuming a shell command reproduces editor behavior. |
-| [Run long foreground commands and inspect partial output](/docs/ai/claude-code) | Supported | Limited | In the default subscription runtime, Claude uses managed jobs with wait/cancel/list and bounded output. A short tool wait is not a process deadline. Very large output can leave a job unconfirmed and block project commands until the project restarts. |
-| [Interact with terminals and run persistent services](/docs/terminal/use-terminal) | Supported | Conditional | Use project-owned terminal/service facilities. Detaching a Claude managed command does not make it persistent. |
+| [Run long foreground commands and inspect partial output](/docs/ai/claude-code) | Supported | Limited | Claude Code runs commands with its own tools as ordinary project processes; Claude Code's own tool limits apply. |
+| [Interact with terminals and run persistent services](/docs/terminal/use-terminal) | Supported | Conditional | Use project-owned terminal/service facilities rather than detaching a command from an agent turn. |
 | [Inspect Git changes, commit, and work with repositories](/docs/files/git) | Supported | Conditional | Git is shared project tooling. Pushes and pull requests require separately configured repository access. |
 | [Use browser-session automation](/docs/cli/browser-workflows) | Conditional | Conditional | Requires an authorized browser target and the appropriate runtime tools; it does not grant access to an arbitrary user's browser. |
 | [Use versioned CLI commands and scripting](/docs/cli/scripting-and-results) | Supported | Conditional | Claude receives scoped project CLI access. Individual commands may still require human approval, fresh authentication, or a different scope. |
@@ -98,7 +100,7 @@ isolated login controller. Both agents remain subject to CLI authorization.
 
 | Feature | Codex | Claude Code | Conditions and differences |
 | --- | --- | --- | --- |
-| Registered agent identity and peer discovery | Supported | Supported | Claude project tools receive the registered thread's identity on updated hosts. Discovery does not itself start work. |
+| Registered agent identity and peer discovery | Supported | Supported | Claude's CoCalc CLI receives the registered thread's identity on updated hosts. Discovery does not itself start work. |
 | Agent-to-agent messaging in one project | Supported | Supported | Claude-to-Claude delivery and replies are live-verified. Mixed Claude/Codex routing has automated coverage; live mixed-runtime qualification remains outstanding. |
 | Agent-to-agent messaging across projects | Supported | Unverified | The shared routing path supports Claude and has automated cross-project coverage; live cross-project Claude subscription delivery has not yet been qualified. |
 | Queued Agent Networks that wake idle recipients | Supported | Supported | Claude resumes using the recipient's previously admitted subscription selection, not the sender's credentials. Idle-recipient execution is live-verified. |
@@ -152,9 +154,10 @@ is none or the runtime has changed since, asking you to send one message with
 the selected payment method. A disconnected subscription or an authorization
 mismatch also rejects delivery.
 
-A live check on 2026-09-28 verified a Claude-to-Claude round trip: a busy Claude
-received a network ping during a foreground command and replied to an idle
-Claude, which resumed and confirmed receipt. Cross-project and mixed
+A live check on 2026-09-28, before Claude Code ran in the project's own
+container, verified a Claude-to-Claude round trip: a busy Claude received a
+network ping during a foreground command and replied to an idle Claude, which
+resumed and confirmed receipt; it has not been repeated since. Cross-project and mixed
 Claude/Codex combinations have automated routing coverage but still need live
 qualification. Network visibility or an accepted receipt alone is not proof
 that recipient execution completed.
@@ -209,8 +212,8 @@ GitHub permissions, and fresh-auth requirements remain separate checks.
 ## Choosing a workflow
 
 Use Codex when the task depends on continuing goals or scheduled agent work.
-Both integrations provide asynchronous question cards and Agent Network
-delivery, subject to the qualification notes above. Use Claude Code for
+Use Codex for asynchronous question cards. Both integrations provide Agent
+Network delivery, subject to the qualification notes above. Use Claude Code for
 interactive project work when its listed limitations are acceptable. Shared CoCalc tools can provide notebook, document, Git, terminal,
 and browser workflows without implying that every native Codex feature exists
 in Claude.
