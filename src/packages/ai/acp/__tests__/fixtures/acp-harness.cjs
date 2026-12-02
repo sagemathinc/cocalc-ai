@@ -215,10 +215,7 @@ lineReader.on("line", (line) => {
           id: message.id,
           error: { code: -32602, message: "no source transcript" },
         });
-      require("node:assert/strict").equal(
-        message.params.cwd,
-        process.argv.includes("--claude-adapter") ? "/workspace" : "/tmp",
-      );
+      require("node:assert/strict").equal(message.params.cwd, "/tmp");
       {
         // A fork point, as Claude Code's adapter takes it.
         const upTo = message.params._meta?.jetbrains?.air?.fork;
@@ -259,104 +256,53 @@ lineReader.on("line", (line) => {
           id: message.id,
           error: { code: -32603, message: "private startup secret" },
         });
-      if (
-        process.argv.includes("--expect-skill") &&
-        !(
-          message.params._meta?.systemPrompt?.append?.startsWith(
-            "CoCalc skill fixture: use project_exec for CLI commands.\n\n[CoCalc session guidance]",
-          ) &&
-          message.params._meta.systemPrompt.append.endsWith(
-            "[/CoCalc session guidance]",
-          )
-        )
-      )
-        return send({
-          id: message.id,
-          error: { code: -32602, message: "preloaded skill missing" },
-        });
       if (process.argv.includes("--claude-adapter")) {
         const options = message.params._meta?.claudeCode?.options;
-        if (process.argv.includes("--in-project")) {
-          // A subscription session run in the project: a normal session
-          // there, without the controller's tools or settings overrides.
-          if (
-            message.params.cwd !== "/home/user/work" ||
-            message.params.mcpServers.length !== 0 ||
-            options?.tools !== undefined ||
-            options?.settingSources !== undefined ||
-            // no parent managed-settings tier from the client
-            options?.managedSettings !== undefined ||
-            options?.settings?.env?.CLAUDE_CODE_USE_FOUNDRY !== "0" ||
-            !message.params._meta?.systemPrompt?.append?.startsWith(
-              "[CoCalc session guidance]",
-            )
+        // A Claude session runs in the project: a normal session there,
+        // without tools or settings overrides from CoCalc (--in-project: in
+        // the in-project tests' working directory).
+        if (
+          (process.argv.includes("--in-project") &&
+            message.params.cwd !== "/home/user/work") ||
+          message.params.mcpServers.length !== 0 ||
+          options?.tools !== undefined ||
+          options?.settingSources !== undefined ||
+          // no parent managed-settings tier from the client
+          options?.managedSettings !== undefined ||
+          options?.settings?.env?.CLAUDE_CODE_USE_FOUNDRY !== "0" ||
+          !message.params._meta?.systemPrompt?.append?.startsWith(
+            "[CoCalc session guidance]",
           )
-            return send({
-              id: message.id,
-              error: { code: -32602, message: "in-project policy missing" },
-            });
-          // The relay route pinned at the flag-settings tier, on session/new
-          // and session/load alike; never the token itself.
-          const pin = process.argv
-            .find((arg) => arg.startsWith("--expect-pin="))
-            ?.slice("--expect-pin=".length);
-          const env = options?.settings?.env ?? {};
-          if (
-            pin &&
-            (env.ANTHROPIC_BASE_URL !== pin ||
-              options.settings.apiKeyHelper !== "" ||
-              !`${env.NO_PROXY}`.includes("host.containers.internal") ||
-              !`${env.no_proxy}`.includes("host.containers.internal") ||
-              env.HTTPS_PROXY !== "" ||
-              env.https_proxy !== "" ||
-              env.HTTP_PROXY !== "" ||
-              env.http_proxy !== "" ||
-              env.ALL_PROXY !== "" ||
-              env.all_proxy !== "" ||
-              env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC !== "1" ||
-              env.CLAUDE_CODE_ENABLE_TELEMETRY !== "0" ||
-              JSON.stringify(message).includes("CLAUDE_CODE_OAUTH_TOKEN"))
-          )
-            return send({
-              id: message.id,
-              error: { code: -32602, message: "relay route not pinned" },
-            });
-        } else if (
-          message.params.cwd !== "/workspace" ||
-          !options ||
-          JSON.stringify(options.tools) !==
-            JSON.stringify([
-              "WebSearch",
-              "WebFetch",
-              "TaskCreate",
-              "TaskUpdate",
-              "TaskList",
-              "TaskGet",
-            ]) ||
-          JSON.stringify(options.allowedTools) !==
-            JSON.stringify([
-              "WebSearch",
-              "WebFetch",
-              `mcp__${message.params.mcpServers[0]?.name}`,
-            ]) ||
-          !Array.isArray(options.settingSources) ||
-          options.settingSources.length ||
-          !Array.isArray(options.skills) ||
-          options.skills.length ||
-          !Array.isArray(options.plugins) ||
-          options.plugins.length ||
-          message.params.mcpServers.length !== 1 ||
-          message.params.mcpServers[0]?.name !==
-            (process.argv.includes("--versioned-tools")
-              ? "cocalc_project_fixture_v2"
-              : "cocalc_project") ||
-          message.params.mcpServers[0]?.command !== "/opt/cocalc/bin/node" ||
-          message.params.mcpServers[0]?.args?.[0] !==
-            "/run/cocalc/agent-tools/bridge.cjs"
         )
           return send({
             id: message.id,
-            error: { code: -32602, message: "subscription policy missing" },
+            error: { code: -32602, message: "in-project policy missing" },
+          });
+        // The relay route pinned at the flag-settings tier, on session/new
+        // and session/load alike; never the token itself.
+        const pin = process.argv
+          .find((arg) => arg.startsWith("--expect-pin="))
+          ?.slice("--expect-pin=".length);
+        const env = options?.settings?.env ?? {};
+        if (
+          pin &&
+          (env.ANTHROPIC_BASE_URL !== pin ||
+            options.settings.apiKeyHelper !== "" ||
+            !`${env.NO_PROXY}`.includes("host.containers.internal") ||
+            !`${env.no_proxy}`.includes("host.containers.internal") ||
+            env.HTTPS_PROXY !== "" ||
+            env.https_proxy !== "" ||
+            env.HTTP_PROXY !== "" ||
+            env.http_proxy !== "" ||
+            env.ALL_PROXY !== "" ||
+            env.all_proxy !== "" ||
+            env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC !== "1" ||
+            env.CLAUDE_CODE_ENABLE_TELEMETRY !== "0" ||
+            JSON.stringify(message).includes("CLAUDE_CODE_OAUTH_TOKEN"))
+        )
+          return send({
+            id: message.id,
+            error: { code: -32602, message: "relay route not pinned" },
           });
         if (process.argv.includes("--delayed-status"))
           setTimeout(

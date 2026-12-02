@@ -171,8 +171,6 @@ export interface Customize {
   strategies?: Strategy[];
   openaiEnabled?: boolean;
   cliConnectors?: ("github" | "cloudflare")[];
-  /** Where subscription-paid Claude agents run (site-defaults). */
-  claudeSubscriptionRuntime?: "controller" | "project";
   federatedCliConnectors?: "gcloud"[];
   googleVertexaiEnabled?: boolean;
   mistralEnabled?: boolean;

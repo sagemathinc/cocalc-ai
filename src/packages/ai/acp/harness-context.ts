@@ -12,17 +12,13 @@ const COCALC_CLI = '"/opt/cocalc/bin/node" "/opt/cocalc/bin2/cocalc-cli.js"';
  * session's system prompt: repeating it in each user message costs thousands
  * of context tokens per turn and is the part compaction summarizes away.
  */
-export function harnessSessionGuidance(subscription: boolean): string {
+export function harnessSessionGuidance(): string {
   return `[CoCalc session guidance]
 Each user message starts with a [CoCalc turn context] block carrying that turn's working directory, workbench state and publication context. Those values change between turns; always use the latest block.
 This session runs inside a CoCalc project. The installed CoCalc CLI is:
 ${COCALC_CLI}
-${
-  subscription
-    ? "Project files and CLI commands are accessible only through the project tools described in these instructions. Read applicable project CLAUDE.md instructions through them before editing. Do not assume the controller has project files or credentials."
-    : "Read applicable project CLAUDE.md instructions before editing. The CoCalc skill is at /home/user/.claude/skills/cocalc/SKILL.md; use it for CoCalc-native workflows. The scoped CoCalc CLI token is available in the project runtime."
-}
-${subscription ? "Use request_user_input_async on the project tools server for clarification when useful independent work can continue. It saves a question card and returns immediately; the answer arrives as a new user message. Continue working without polling, and incorporate the answer when it arrives. Use blocking questions only when the answer is required before any useful work. Never use questions for secrets, authentication or permission escalation.\nTo look at an image saved in the project (a screenshot, plot or rendered page), use project_read_image instead of describing or measuring it indirectly.\n" : ""}${cocalcAccessGuidance(COCALC_CLI)}
+Read applicable project CLAUDE.md instructions before editing. The CoCalc skill is at /home/user/.claude/skills/cocalc/SKILL.md; use it for CoCalc-native workflows. The scoped CoCalc CLI token is available in the project runtime.
+${cocalcAccessGuidance(COCALC_CLI)}
 ${MATH_FORMATTING_GUIDANCE}
 Complete foreground work before ending the turn: a background command finishing does not wake you. To be woken when something finishes or happens (CI checks, a long command, a set time), set a watcher with \`${COCALC_CLI} sensor watch ...\` (see \`${COCALC_CLI} sensor --help\`) and end the turn instead of waiting or polling; a watcher's wake starts your next turn. Without a watcher, do not promise a later notification.
 Use the scoped runtime identity and credentials already provided in the environment. Do not fall back to account credentials when a scoped operation fails.
@@ -33,8 +29,8 @@ When the turn context says workbench is not enabled: ${artifactPublicationGuidan
 }
 
 /**
- * A Claude subscription session that ran in the isolated controller can be
- * resumed in the project (its transcript is moved there). Its system prompt
+ * A Claude subscription session that ran in the former isolated controller
+ * (removed) can be resumed in the project (its transcript is moved there). Its system prompt
  * still holds the controller's instructions, which say to reach the project
  * only through tools that are not attached in the project.
  */
@@ -48,7 +44,7 @@ This session runs inside the CoCalc project itself, not in an isolated subscript
  * controller. Sent once to a resumed session that has not had them.
  */
 export function harnessProjectSessionInstructions(): string {
-  return `${harnessSessionGuidance(false)}\n\n${PROJECT_MODE_SESSION_NOTE}`;
+  return `${harnessSessionGuidance()}\n\n${PROJECT_MODE_SESSION_NOTE}`;
 }
 
 /**
@@ -107,7 +103,7 @@ export function harnessPrompt(
   // On unless a surface explicitly turned it off: turns started by agent
   // messages, sensor wakes and scheduled prompts carry no surface flag.
   const workbench = request.chat?.workbench !== false;
-  return `${inlineSessionGuidance ? `${harnessSessionGuidance(false)}\n` : ""}[CoCalc turn context]
+  return `${inlineSessionGuidance ? `${harnessSessionGuidance()}\n` : ""}[CoCalc turn context]
 ${request.runtime ? `Project working directory for this turn: ${JSON.stringify(request.runtime.profile.cwd)}. Use this directory for project commands unless the task requires another directory.\n` : ""}Workbench is ${workbench ? "enabled" : "not enabled"} for this turn.
 Publication context: ${JSON.stringify(context)}
 ${turnEssentials(workbench, context)}${request.agent_memory_context ? `\n${request.agent_memory_context}` : ""}

@@ -1,16 +1,13 @@
 /** @jest-environment jsdom */
 
-import { fireEvent, render, screen } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import { SetPaymentModal } from "./agent-payments";
 
-jest.mock("@cocalc/frontend/agents/site-funded-claude", () => ({
-  useSiteFundedClaudeAvailable: () => true,
-}));
 jest.mock("@cocalc/frontend/chat/claude-subscription-connect", () => ({
   ClaudeSubscriptionConnect: () => <button>Connect a subscription</button>,
 }));
 
-test("without a Claude credential, included Claude can still be chosen", () => {
+test("without a Claude credential, CoCalc-funded Claude is not offered", () => {
   render(
     <SetPaymentModal
       open
@@ -34,10 +31,11 @@ test("without a Claude credential, included Claude can still be chosen", () => {
   );
   // Connecting a subscription stays possible...
   expect(screen.getByText("Connect a subscription")).toBeTruthy();
-  // ...and the choice of membership is offered.
-  const select = screen.getByLabelText("Claude credential for selected agents");
-  fireEvent.mouseDown(select);
+  // ...but Claude runs only in the project, where CoCalc-funded Claude is
+  // not available, so there is no credential to choose, and the membership
+  // is never offered.
   expect(
-    screen.getAllByText("CoCalc Membership (Claude Haiku 5.5)").length,
-  ).toBeGreaterThan(0);
+    screen.queryByLabelText("Claude credential for selected agents"),
+  ).toBeNull();
+  expect(screen.queryByText("CoCalc Membership (Claude Haiku 5.5)")).toBeNull();
 });
