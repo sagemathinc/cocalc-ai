@@ -2040,6 +2040,31 @@ describe("project-runner podman orphan fallback", () => {
         expect(sandboxHolderCount(project1)).toBe(1);
       });
 
+      it("after a daemon restart, a sandbox first takes the running container's rootfs lease again", async () => {
+        mockMountinfo = mountinfo("home");
+        // the container runs from before the restart: no lease in this daemon
+        mockPodman.mockImplementation(async (args: string[]) =>
+          args[0] === "ps" && args.includes("label=role=project")
+            ? { stdout: `project-${project1} running` }
+            : { stdout: "" },
+        );
+        await acquire();
+        // one for the container (its stop gives it back), one for the run
+        expect(mountRootFs).toHaveBeenCalledTimes(2);
+        expect(sandboxHolderCount(project1)).toBe(1);
+        // a second run, or a run while this daemon holds the container's
+        // lease, takes only its own
+        (mountRootFs as jest.Mock).mockClear();
+        await acquire();
+        expect(mountRootFs).toHaveBeenCalledTimes(1);
+        await releaseSeparateSandbox(project1);
+        await releaseSeparateSandbox(project1);
+        (mountRootFs as jest.Mock).mockClear();
+        mockHeldLeases.mockReturnValue(1);
+        await acquire();
+        expect(mountRootFs).toHaveBeenCalledTimes(1);
+      });
+
       it("the last sandbox takes the rootfs and views down when no container of the project is alive", async () => {
         mockMountinfo = mountinfo();
         await acquire();

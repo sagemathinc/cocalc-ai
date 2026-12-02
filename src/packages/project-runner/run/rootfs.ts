@@ -6,7 +6,7 @@ mount lifecycle operations only.
 import { dirname, join } from "path";
 import { data } from "@cocalc/backend/data";
 import { executeCode } from "@cocalc/backend/execute-code";
-import { mkdir, rm, stat, writeFile, readFile } from "fs/promises";
+import { lstat, mkdir, rm, stat, writeFile, readFile } from "fs/promises";
 import { type Configuration } from "@cocalc/conat/project/runner/types";
 import { PROJECT_IMAGE_PATH } from "@cocalc/util/db-schema/defaults";
 import { getImage } from "./podman";
@@ -19,7 +19,7 @@ import {
 import { lroProgress } from "@cocalc/conat/lro/progress";
 import { RefcountLeaseManager } from "@cocalc/util/refcount/lease";
 import { hostPathForProjectPath } from "./project-path";
-import { projectIdmappedRootfsPath } from "./runtime-host";
+import { PROJECT_VIEW_ROOT, projectIdmappedRootfsPath } from "./runtime-host";
 
 import getLogger from "@cocalc/backend/logger";
 import { getConatClient } from "./conat-client";
@@ -63,6 +63,30 @@ function getMergedPath(project_id: string, idmapUid?: number) {
   return idmapUid == null
     ? join(PROJECT_ROOTS, project_id)
     : projectIdmappedRootfsPath(project_id);
+}
+
+// The uid an idmapped rootfs is mounted for. After a daemon restart
+// idmapUids is empty while the project's container (and its rootfs) may
+// still run: the overlay's upper is the root helper's idmapped view of the
+// upper's parent (on disk the runtime user's), whose root shows as the uid
+// the view, and so the overlay, was mounted for. Unknown if that view isn't
+// mounted.
+async function mountedIdmapUid(
+  project_id: string,
+): Promise<number | undefined> {
+  const known = idmapUids.get(project_id);
+  if (known != null) return known;
+  const upper = join(PROJECT_VIEW_ROOT, project_id, "rootfs-upper");
+  if (!(await isMounted({ project_id, mountpoint: upper }))) return;
+  try {
+    return (await lstat(upper)).uid;
+  } catch (err) {
+    logger.warn("could not read the idmapped rootfs upper's owner", {
+      project_id,
+      err: `${err}`,
+    });
+    return;
+  }
 }
 
 export function getRootfsMountpoint(project_id: string): string {
@@ -405,7 +429,9 @@ export async function mount({
           mountedPlain,
           mountedIdmap,
           idmapUid,
-          currentIdmapUid: idmapUids.get(project_id),
+          currentIdmapUid: mountedIdmap
+            ? await mountedIdmapUid(project_id)
+            : idmapUids.get(project_id),
           sameImage: mountedImage.trim() === image,
           holders: leases.getCount(project_id),
         };
@@ -429,6 +455,9 @@ export async function mount({
         if (decision.action === "reuse") {
           // Already mounted against the requested lowerdir. A quick restart can
           // cancel delayed disposal and safely reuse this mount.
+          // (Recorded again: after a daemon restart, so it is unmounted where
+          // it is.)
+          if (idmapUid != null) idmapUids.set(project_id, idmapUid);
           release = await leases.acquire(project_id);
           addRelease(project_id, release);
           return merged;

@@ -3460,12 +3460,25 @@ export async function acquireSeparateSandbox({
           ? projectViewPath(project_id, kind)
           : await mountProjectView({ project_id, kind, uid });
       }
-      const rootfs = await mountRootFs({
-        project_id,
-        home,
-        config: { image },
-        idmapUid: uid,
-      });
+      const lease = async () =>
+        await mountRootFs({
+          project_id,
+          home,
+          config: { image },
+          idmapUid: uid,
+        });
+      if (
+        holders === 0 &&
+        heldRootfsLeases(project_id) === 0 &&
+        (await state(project_id, true)) === "running"
+      ) {
+        // The project's container runs from before a daemon restart, so its
+        // start's rootfs lease is not in this daemon: take it again for it
+        // (its stop gives it back). Else this run's release would leave no
+        // holder, and the rootfs would be detached under the container.
+        await lease();
+      }
+      const rootfs = await lease();
       sandboxHolders.set(project_id, holders + 1);
       return {
         rootfs,

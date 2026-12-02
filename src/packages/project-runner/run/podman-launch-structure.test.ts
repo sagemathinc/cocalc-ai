@@ -200,7 +200,7 @@ const HELPER_CALLS: Record<string, number> = {
   "project-host/snapshot-backup-maintenance.ts": 22,
   "project-host/storage-admission.ts": 4,
   "project-host/upgrade.ts": 60,
-  "project-runner/run/podman.ts": 40,
+  "project-runner/run/podman.ts": 41,
   "project-runner/run/rootfs-base.ts": 1,
   "project-runner/run/runtime-backend.ts": 1,
   "project-runner/run/sandbox-command-containment.ts": 3,
