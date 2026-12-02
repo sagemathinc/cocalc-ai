@@ -1144,7 +1144,14 @@ test("a session whose process stopped mid-turn is told so with its next resumed 
     /^\[CoCalc note\]\n[^]*that may or may not have been a person\. Do not resume them on your own: ask, or follow the person's latest message\.\n\[\/CoCalc note\]\n\n$/,
   );
   // a person's deliberate stop must always win: never claim nobody stopped it
-  assert.doesNotMatch(interruptedTurnPrompt(), /nobody|not a person/);
+  assert.doesNotMatch(
+    interruptedTurnPrompt(),
+    /nobody asked|nobody|not a person/,
+  );
+  assert.match(
+    interruptedTurnPrompt(),
+    /Do not resume them on your own: ask, or follow the person.s latest message\./,
+  );
   assert.ok(!open.has("fixture-session"));
   assert.equal(await text(resumed), "hello");
   await resumed.dispose();
