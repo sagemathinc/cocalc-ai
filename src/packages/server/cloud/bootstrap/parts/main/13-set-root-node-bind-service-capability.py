@@ -287,9 +287,6 @@ esac
         str(PROJECT_POOL_CPU_PERIOD_US),
     )
     rootctl = rootctl.replace("__HELPER_SCHEMA_VERSION__", HELPER_SCHEMA_VERSION)
-    rootctl = rootctl.replace(
-        "__HOST_INTRUSION_SNAPSHOT_HELPER__", HOST_INTRUSION_SNAPSHOT_HELPER
-    )
     runtime_scripts = {
         "ctl": ctl,
         "start-project-host": start_ph,
