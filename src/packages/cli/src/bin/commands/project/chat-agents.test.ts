@@ -94,6 +94,64 @@ test("friendly discovery omits internal identifiers", () => {
   assert.doesNotMatch(JSON.stringify(value), /agent_network_id|project_id/);
 });
 
+test("discovery and status say which runtime, model and effort a peer uses", () => {
+  const peer = (name: string, runtime?: any) => ({
+    member: {
+      kind: "registered" as const,
+      member_id: randomUUID(),
+      endpoint: { project_id: randomUUID(), agent_id: randomUUID() },
+      name,
+      ...(runtime ? { runtime } : {}),
+      available: true,
+      added_at: new Date().toISOString(),
+    },
+    networks: [],
+  });
+  const directory = {
+    peers: [
+      peer("claude", {
+        kind: "claude-code",
+        model: "opus",
+        model_name: "Opus 5.5",
+        effort: "high",
+      }),
+      peer("codex", { kind: "codex", model: "gpt-6-luna" }),
+      peer("new", { kind: "claude-code" }),
+      peer("old"),
+    ],
+  };
+  const pick = ({ name, runtime, model, effort }: any) => ({
+    name,
+    runtime,
+    model,
+    effort,
+  });
+  const expected = [
+    {
+      name: "claude",
+      runtime: "Claude Code",
+      model: "Opus 5.5 (opus)",
+      effort: "high",
+    },
+    { name: "codex", runtime: "Codex", model: "gpt-6-luna", effort: undefined },
+    {
+      name: "new",
+      runtime: "Claude Code",
+      model: undefined,
+      effort: undefined,
+    },
+    { name: "old", runtime: undefined, model: undefined, effort: undefined },
+  ];
+  assert.deepEqual(
+    friendlyAgentDestinations(directory).peers.map(pick),
+    expected,
+  );
+  assert.deepEqual(
+    agentStatusReport(directory, Date.now()).agents.map(pick),
+    expected,
+  );
+});
+
 test("friendly discovery names an external agent by what agent send takes", () => {
   const member = (label: string, member_id = randomUUID()) => ({
     member: {
@@ -165,9 +223,11 @@ test("network proposal and broadcast carry explicit bounded topology", async () 
   const transport = mock.method(
     require("../../core/agent-message"),
     "sendIdentityMessage",
-    async (request: unknown) => {
+    async (request: any) => {
       requests.push(request);
-      return request;
+      return request.action === "broadcast"
+        ? broadcastResult(request)
+        : request;
     },
   );
   const source = { project_id: randomUUID(), agent_id: randomUUID() };
@@ -273,9 +333,44 @@ function fakeHub(directory: unknown, requests: any[]) {
           observed_at: Date.now(),
           chat_effect: "saved",
         };
+      if (request.action === "broadcast") return broadcastResult(request);
       return request;
     },
   );
+}
+
+/** A hub's broadcast result; each child's outcome is given by its index. */
+function broadcastResult(
+  request: any,
+  outcomes: (Record<string, unknown> | undefined)[] = [],
+) {
+  const children = request.targets.flatMap((target: unknown, index: number) =>
+    outcomes[index] === undefined && index < outcomes.length
+      ? []
+      : [
+          {
+            version: 3,
+            attempt_id: randomUUID(),
+            agent_network_id: request.agent_network_id,
+            target,
+            observed_at: Date.now(),
+            ...(outcomes[index] ?? {
+              outcome: "accepted",
+              chat_effect: "saved",
+            }),
+          },
+        ],
+  );
+  return {
+    version: 3,
+    broadcast_id: request.broadcast_id,
+    agent_network_id: request.agent_network_id,
+    outcome: children.every((child: any) => child.outcome === "accepted")
+      ? "accepted"
+      : "unknown",
+    observed_at: Date.now(),
+    children,
+  };
 }
 
 test("cocalc agent send takes a name and reports a readable outcome", async () => {
@@ -395,6 +490,152 @@ test("broadcast --to resolves names and the shared network", async () => {
     ]);
     assert.equal(broadcast.body, "Release tonight");
     assert.match(broadcast.broadcast_id, /^[0-9a-f-]{36}$/);
+  } finally {
+    transport.mock.restore();
+  }
+});
+
+test("broadcast names every recipient and exits non-zero unless all accepted", async () => {
+  const network = randomUUID();
+  const names = ["reviewer", "tester", "builder", "auditor", "writer"];
+  const directory = {
+    peers: names.map((name) => ({
+      member: {
+        kind: "registered",
+        member_id: randomUUID(),
+        endpoint: { project_id: randomUUID(), agent_id: randomUUID() },
+        name,
+        project_title: "Support",
+        available: true,
+        added_at: new Date().toISOString(),
+      },
+      networks: [
+        {
+          agent_network_id: network,
+          title: "cocalc",
+          delivery_mode: "live",
+          generation: randomUUID(),
+        },
+      ],
+    })),
+  };
+  const marker = `private-body-marker-${randomUUID()}`;
+  const run = async (outcomes: (Record<string, unknown> | undefined)[]) => {
+    const output: any[] = [];
+    const transport = mock.method(
+      require("../../core/agent-message"),
+      "sendIdentityMessage",
+      async (request: any) =>
+        request.action === "destinations"
+          ? directory
+          : broadcastResult(request, outcomes),
+    );
+    try {
+      process.exitCode = 0;
+      await topLevel(output).parseAsync(
+        ["agent", "broadcast", "--to", names.join(","), marker],
+        { from: "user" },
+      );
+      return { result: output[0], exitCode: process.exitCode };
+    } finally {
+      transport.mock.restore();
+      process.exitCode = 0;
+    }
+  };
+  const busy = {
+    outcome: "rejected",
+    code: "host_overloaded",
+    chat_effect: "none",
+    reason: "host_overloaded",
+  };
+  const refused = {
+    outcome: "rejected",
+    code: "autostart_disabled",
+    chat_effect: "none",
+  };
+  const accepted = { outcome: "accepted", chat_effect: "saved" };
+
+  // accepted + busy + refused + unknown + no result at all
+  const mixed = await run([
+    accepted,
+    busy,
+    refused,
+    { outcome: "unknown", reason: "timeout" },
+    undefined,
+  ]);
+  assert.equal(mixed.exitCode, 3);
+  assert.deepEqual(
+    mixed.result.recipients.map(({ name, outcome, retryable }: any) => [
+      name,
+      outcome,
+      retryable,
+    ]),
+    [
+      ["reviewer", "accepted", false],
+      ["tester", "rejected", true],
+      ["builder", "rejected", false],
+      ["auditor", "unknown", false],
+      ["writer", "unknown", false],
+    ],
+  );
+  assert.deepEqual(
+    mixed.result.recipients.map(({ target }: any) => target),
+    directory.peers.map(({ member }) => member.endpoint),
+  );
+  assert.match(mixed.result.summary, /^Delivered to 1 of 5: @reviewer\./);
+  assert.match(
+    mixed.result.summary,
+    /Busy, nothing saved \(retryable\): @tester;/,
+  );
+  assert.match(
+    mixed.result.summary,
+    /Not delivered \(not retryable\): @builder\./,
+  );
+  assert.match(mixed.result.summary, /UNCONFIRMED: @auditor, @writer;/);
+  assert.match(mixed.result.summary, /sends nothing/);
+  assert.doesNotMatch(JSON.stringify(mixed.result), new RegExp(marker));
+
+  // Rejections only, no unknown: 2.
+  const rejected = await run([accepted, busy, refused, accepted, accepted]);
+  assert.equal(rejected.exitCode, 2);
+
+  // Everyone accepted: 0, and the summary names them all.
+  const all = await run([]);
+  assert.equal(all.exitCode, 0);
+  assert.equal(
+    all.result.summary,
+    `Delivered to 5 of 5: ${names.map((name) => `@${name}`).join(", ")}.`,
+  );
+  assert.ok(all.result.recipients.every(({ retryable }: any) => !retryable));
+});
+
+test("group-like names that match no peer say how to message several peers", async () => {
+  const { directory } = peers();
+  const transport = fakeHub(directory, []);
+  try {
+    for (const name of ["all", "@everyone", "All", "*", "group"])
+      await assert.rejects(
+        topLevel([]).parseAsync(["agent", "send", name, "hello"], {
+          from: "user",
+        }),
+        /There are no group destinations; use `cocalc agent broadcast --to a,b`/,
+        name,
+      );
+    await assert.rejects(
+      topLevel([]).parseAsync(["agent", "send", "nobody", "hello"], {
+        from: "user",
+      }),
+      (error: Error) =>
+        /No approved destination/.test(error.message) &&
+        !/group destinations/.test(error.message),
+    );
+    await assert.rejects(
+      topLevel([]).parseAsync(
+        ["agent", "broadcast", "--to", "reviewer,all", "hello"],
+        { from: "user" },
+      ),
+      /no network peer named @all.*There are no group destinations; list each peer by name/,
+    );
   } finally {
     transport.mock.restore();
   }
@@ -969,4 +1210,93 @@ test("rpc inspect reaches an external member by account and installation", async
   } finally {
     transport.mock.restore();
   }
+});
+
+async function memoryRequests(args: string[]) {
+  const requests: unknown[] = [];
+  const transport = mock.method(
+    require("../../core/agent-message"),
+    "sendIdentityMessage",
+    async (request: unknown) => {
+      requests.push(request);
+      return {};
+    },
+  );
+  try {
+    await program([]).parseAsync(["chat", "memory", ...args], {
+      from: "user",
+    });
+  } finally {
+    transport.mock.restore();
+  }
+  return requests;
+}
+
+test("memory delete: one name is a single delete, several are one delete-many", async () => {
+  assert.deepEqual(
+    await memoryRequests([
+      "delete",
+      "agent/a",
+      "--expect-revision",
+      "0123456789abcdef",
+    ]),
+    [
+      {
+        action: "memory",
+        op: "delete",
+        name: "agent/a",
+        expected_revision: "0123456789abcdef",
+      },
+    ],
+  );
+  assert.deepEqual(
+    await memoryRequests(["delete", "agent/a", "agent/b", "c"]),
+    [
+      {
+        action: "memory",
+        op: "delete-many",
+        notes: [{ name: "agent/a" }, { name: "agent/b" }, { name: "c" }],
+      },
+    ],
+  );
+  await assert.rejects(
+    memoryRequests([
+      "delete",
+      "a",
+      "b",
+      "--expect-revision",
+      "0123456789abcdef",
+    ]),
+    /--expect-revision goes with one name/,
+  );
+  await assert.rejects(memoryRequests(["delete"]), /name at least one note/);
+});
+
+test("memory prune sends its selectors and dry run; stats is namespaces", async () => {
+  assert.deepEqual(
+    await memoryRequests([
+      "prune",
+      "--expiring-within",
+      "14d",
+      "--unused-for",
+      "30d",
+      "--dry-run",
+    ]),
+    [
+      {
+        action: "memory",
+        op: "prune",
+        expiring_within: "14d",
+        unused_for: "30d",
+        dry_run: true,
+      },
+    ],
+  );
+  await assert.rejects(
+    memoryRequests(["prune"]),
+    /--expiring-within, --unused-for/,
+  );
+  assert.deepEqual(await memoryRequests(["stats"]), [
+    { action: "memory", op: "namespaces" },
+  ]);
 });

@@ -19,6 +19,7 @@ import {
   PROJECT_HOST_SOFTWARE_LIFECYCLE_BODY,
   PROJECT_HOST_SPOT_RECOVERY_BODY,
   PROJECT_HOST_STORAGE_BODY,
+  PROJECT_BACKUPS_BODY,
 } from "../content/hosts";
 
 export const HOSTS_ENTRIES: DocsEntry[] = [
@@ -31,12 +32,12 @@ export const HOSTS_ENTRIES: DocsEntry[] = [
     noActionReason:
       "Decision guide; follow the linked setup workflow for the chosen compute route.",
     searchKeywords:
-      "research compute more RAM CPU cores GPU capacity machine type architecture region provider quota availability project host managed VM remote kernel",
+      "research compute notebooks jobs services agents more RAM CPU cores GPU capacity machine type architecture region provider quota availability project host managed VM remote kernel",
     slug: "hosts/choose-compute",
     status: "ready",
     summary:
       "Compare project hosts, managed VMs, and remote kernels, then check machine fit, availability, permissions, and readiness.",
-    title: "Choose compute for research",
+    title: "Choose compute",
   },
   {
     actions: [
@@ -163,10 +164,11 @@ export const HOSTS_ENTRIES: DocsEntry[] = [
       "A project host with start stop restart deprovision and delete controls",
     ),
     lastReviewed: "2026-05-27",
+    searchKeywords: "browser runtime idle timeout stop restart maintenance",
     slug: "hosts/lifecycle",
     status: "ready",
     summary:
-      "Understand start, stop, restart, drain, deprovision, and delete actions for project hosts.",
+      "Understand project and browser runtime limits, stop or restart a host, and verify work after maintenance.",
     title: "Project host lifecycle actions",
   },
   {
@@ -191,7 +193,7 @@ export const HOSTS_ENTRIES: DocsEntry[] = [
     slug: "hosts/spot-recovery",
     status: "ready",
     summary:
-      "Explain spot retry windows, standard fallback, probes, and returning from fallback to spot.",
+      "Recover interrupted workloads, identify the active machine and pricing, and prepare for a return from fallback to spot.",
     title: "Spot recovery strategy for project hosts",
   },
   {
@@ -293,6 +295,22 @@ export const HOSTS_ENTRIES: DocsEntry[] = [
     summary:
       "Understand host disk capacity, storage mode, backups, snapshots, and online disk growth.",
     title: "Project host storage, backups, and snapshots",
+  },
+  {
+    audiences: ["agents", "instructors", "researchers", "students", "teams"],
+    body: PROJECT_BACKUPS_BODY.trim(),
+    category: "Project hosts",
+    id: "hosts.backups",
+    lastReviewed: "2026-10-31",
+    noActionReason:
+      "Explains how snapshots and backups work and what they guarantee.",
+    searchKeywords:
+      "backup backups snapshot snapshots rustic restore retention schedule deduplication slow backup reflink worktree ctime guarantees",
+    slug: "hosts/backups",
+    status: "ready",
+    summary:
+      "Choose a recovery layer, understand backup coverage and checks, and verify restored work before using it.",
+    title: "How snapshots and backups work",
   },
   {
     actions: [

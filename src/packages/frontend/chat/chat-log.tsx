@@ -109,6 +109,8 @@ import {
   assistantFinishedAt,
   isImmediateAcpSteerMessage,
   resolveSteerAssistantMessageId,
+  supersededGeneratingDates,
+  turnRunningUntil,
 } from "./turn-span";
 
 export { getSortedDates } from "./sorted-dates";
@@ -420,6 +422,10 @@ function collectSteers({
       message,
       byMessageId,
     });
+    const threadTurns =
+      turnsByThread.get(
+        `${field<string>(message, "thread_id") ?? ""}`.trim(),
+      ) ?? [];
     // The turn this row arrived during: the one its parents lead to, else (e.g.
     // a parent chain into an earlier turn, after a recovery restart) the latest
     // turn in the thread that started before it and was then still going.
@@ -428,9 +434,12 @@ function collectSteers({
       if (!assistant || !assistantDate) return undefined;
       if (assistantDate.valueOf() >= messageDate.valueOf()) return undefined;
       // Thread-level "running" does not identify which assistant turn owns a row.
+      // Running ends at the latest when the thread's next turn starts.
       const active =
-        field(assistant, "generating") === true ||
-        resolvedMessageAcpState({ message: assistant, acpState }) === "running";
+        (field(assistant, "generating") === true ||
+          resolvedMessageAcpState({ message: assistant, acpState }) ===
+            "running") &&
+        messageDate.valueOf() < turnRunningUntil(assistant, threadTurns);
       const completed =
         !active && messageDate.valueOf() <= assistantFinishedAt(assistant);
       return active || completed
@@ -442,10 +451,6 @@ function collectSteers({
       byMessageId,
       includeMidturnMessages: true,
     });
-    const threadTurns =
-      turnsByThread.get(
-        `${field<string>(message, "thread_id") ?? ""}`.trim(),
-      ) ?? [];
     let latestBefore: ChatMessageTyped | undefined;
     for (const turn of threadTurns) {
       if (dateValue(turn)!.valueOf() >= messageDate.valueOf()) break;
@@ -1180,6 +1185,10 @@ export function MessageList({
   virtualized?: boolean;
 }) {
   const useVirtuoso = virtualized && USE_VIRTUOSO;
+  const supersededDates = useMemo(
+    () => supersededGeneratingDates(messages),
+    [messages],
+  );
   const defaultVirtuosoRef = useRef<VirtuosoHandle>(null);
   const listVirtuosoRef = virtuosoRef ?? defaultVirtuosoRef;
   const virtuosoHeightsRef = useRef<{ [rowKey: string]: number }>({});
@@ -1948,6 +1957,7 @@ export function MessageList({
             }
             onOpenGitBrowser={readOnly ? undefined : onOpenGitBrowser}
             suppressInlineCodexStatus={suppressInlineCodexStatusDate === date}
+            turnSuperseded={supersededDates.has(date)}
             read_only={readOnly}
           />
         </DivTempHeight>

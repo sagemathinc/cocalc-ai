@@ -11,9 +11,13 @@ const { pathToFileURL } = require("node:url");
 const {
   AcpHarnessClient,
   isClaudeSubscriptionStatus,
+  claudeAccountApiKeySessionMeta,
+  DEFAULT_SESSION_LOAD_TIMEOUT_MS,
+  resolveSessionLoadTimeoutMs,
 } = require("../../dist/acp/harness-client.js");
 const { parseAcpHarnessProfile } = require("@cocalc/util/ai/runtime");
 const { HarnessAgent } = require("../../dist/acp/harness-agent.js");
+const { setAgentTurnUsageRecorder } = require("../../dist/acp/turn-usage.js");
 const {
   harnessPrompt,
   harnessSessionGuidance,
@@ -262,40 +266,42 @@ test(
       credentialMode: "project-managed",
       executionPolicy: "full-access",
     };
-    const client = await AcpHarnessClient.start(
-      {
-        projectId: "qualification-project",
-        accountId: "qualification-account",
-        profile: probeProfile,
-      },
-      async ({ profile }) => {
-        const child = spawn(profile.executable, profile.args, {
-          cwd: profile.cwd,
-          env: {
-            HOME:
-              process.env.CLAUDE_AGENT_ACP_PROBE_HOME ??
-              "/tmp/cocalc-claude-agent-acp-probe",
-            PATH: process.env.PATH,
-            LANG: "C.UTF-8",
-          },
-          stdio: "pipe",
-        });
-        const closed = new Promise((resolve) => {
-          child.once("close", resolve);
-          child.once("error", resolve);
-        });
-        return {
-          stdin: child.stdin,
-          stdout: child.stdout,
-          stderr: child.stderr,
-          closed,
-          stop: async () => {
-            child.kill("SIGKILL");
-            await closed;
-          },
-        };
-      },
-    );
+    const start = (profile) =>
+      AcpHarnessClient.start(
+        {
+          projectId: "qualification-project",
+          accountId: "qualification-account",
+          profile,
+        },
+        async ({ profile }) => {
+          const child = spawn(claudeAgentAcpBin, ["--hide-claude-auth"], {
+            cwd: profile.cwd,
+            env: {
+              HOME:
+                process.env.CLAUDE_AGENT_ACP_PROBE_HOME ??
+                "/tmp/cocalc-claude-agent-acp-probe",
+              PATH: process.env.PATH,
+              LANG: "C.UTF-8",
+            },
+            stdio: "pipe",
+          });
+          const closed = new Promise((resolve) => {
+            child.once("close", resolve);
+            child.once("error", resolve);
+          });
+          return {
+            stdin: child.stdin,
+            stdout: child.stdout,
+            stderr: child.stderr,
+            closed,
+            stop: async () => {
+              child.kill("SIGKILL");
+              await closed;
+            },
+          };
+        },
+      );
+    const client = await start(probeProfile);
     t.after(() => client.dispose());
 
     const info = client.capabilities;
@@ -308,7 +314,28 @@ test(
     assert.deepEqual(info.authMethods, []);
     assert.equal(info.agentCapabilities.loadSession, true);
     assert.equal(info.agentCapabilities.promptCapabilities.image, true);
-    assert.deepEqual(info.agentCapabilities.sessionCapabilities.subagents, {});
+    // The adapter advertises its subagents capability only to a client that
+    // negotiates the AIR extension (claude-agent-acp dist/acp-agent.js,
+    // sessionCapabilities): this version 1 profile does not, a version 2
+    // Claude Code profile does.
+    assert.equal(
+      info.agentCapabilities.sessionCapabilities.subagents,
+      undefined,
+    );
+    const air = await start({
+      version: 2,
+      kind: "acp",
+      id: "claude-code",
+      revision: "0.93.0",
+      cwd: "/tmp",
+      credentialMode: "project-managed",
+      executionPolicy: "full-access",
+    });
+    t.after(() => air.dispose());
+    assert.deepEqual(
+      air.capabilities.agentCapabilities.sessionCapabilities.subagents,
+      {},
+    );
   },
 );
 
@@ -641,6 +668,532 @@ test("subscription policy exposes only mediated project tools and refuses unknow
     }
     await client.dispose();
   }
+});
+
+const PINNED_RELAY = "http://host.containers.internal:9301";
+const pinnedRelayEnv = {
+  ANTHROPIC_BASE_URL: PINNED_RELAY,
+  NO_PROXY: "localhost,127.0.0.1,::1,host.containers.internal",
+  no_proxy: "localhost,127.0.0.1,::1,host.containers.internal",
+  HTTP_PROXY: "",
+  HTTPS_PROXY: "",
+  ALL_PROXY: "",
+  http_proxy: "",
+  https_proxy: "",
+  all_proxy: "",
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+  CLAUDE_CODE_ENABLE_TELEMETRY: "0",
+};
+
+async function inProjectClient(t, { flags = [], pinned } = {}) {
+  const child = spawn(
+    process.execPath,
+    [...profile.args, "--claude-adapter", "--in-project", ...flags],
+    { env: {}, stdio: "pipe" },
+  );
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  const client = await AcpHarnessClient.start(
+    {
+      projectId: "project-a",
+      accountId: "account-a",
+      profile: {
+        version: 2,
+        kind: "acp",
+        id: "claude-code",
+        revision: "0.93.0",
+        cwd: "/home/user/work",
+        credentialMode: "project-managed",
+        executionPolicy: "full-access",
+      },
+      credential: {
+        version: 1,
+        provider: "anthropic",
+        mode: "account-subscription",
+        credentialId: "11111111-1111-4111-8111-111111111111",
+      },
+    },
+    async () => ({
+      sessionPolicy: "default",
+      subscriptionAuth: "oauth-token",
+      ...(pinned ? { pinnedSettingsEnv: pinned } : {}),
+      stdin: child.stdin,
+      stdout: child.stdout,
+      stderr: child.stderr,
+      closed,
+      stop: async () => {
+        child.kill("SIGKILL");
+        await closed;
+      },
+    }),
+    30_000,
+    undefined,
+    "claude-subscription-controller",
+  );
+  t.after(() => client.dispose());
+  return client;
+}
+
+test("a Claude subscription in the project pins its relay route on new and resumed sessions", async (t) => {
+  for (const resume of [undefined, "fixture-session"]) {
+    const client = await inProjectClient(t, {
+      flags: ["--subscription-status", `--expect-pin=${PINNED_RELAY}`],
+      pinned: pinnedRelayEnv,
+    });
+    await client.open(resume);
+    const events = [];
+    await client.prompt("hello", async (event) => events.push(event));
+    assert.ok(events.some((event) => event.type === "message"));
+    await client.dispose();
+  }
+  // the fixture refuses a session with any one pin missing or weakened
+  for (const weakened of [
+    { ANTHROPIC_BASE_URL: "http://elsewhere.example" },
+    { NO_PROXY: "" },
+    { no_proxy: "" },
+    { HTTP_PROXY: "http://proxy.example" },
+    { HTTPS_PROXY: "http://proxy.example" },
+    { ALL_PROXY: "http://proxy.example" },
+    { http_proxy: "http://proxy.example" },
+    { https_proxy: "http://proxy.example" },
+    { all_proxy: "http://proxy.example" },
+    { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "0" },
+    { CLAUDE_CODE_ENABLE_TELEMETRY: "1" },
+    { CLAUDE_CODE_OAUTH_TOKEN: "fake-relay-token" },
+  ]) {
+    const unpinned = await inProjectClient(t, {
+      flags: ["--subscription-status", `--expect-pin=${PINNED_RELAY}`],
+      pinned: { ...pinnedRelayEnv, ...weakened },
+    });
+    // the fixture's refusal (-32602), surfaced by the harness's own message;
+    // the only difference from the accepted session is the weakened pin
+    await assert.rejects(() => unpinned.open(), /code -32602/);
+    await unpinned.dispose();
+  }
+});
+
+test("a Claude subscription in the project without a pinned relay route refuses to start", async (t) => {
+  const client = await inProjectClient(t, { flags: ["--subscription-status"] });
+  await assert.rejects(() => client.open(), /no pinned relay route/);
+  await client.dispose();
+});
+
+test("an account API-key session is unchanged: no pinned route, no apiKeyHelper override", () => {
+  const meta = claudeAccountApiKeySessionMeta("guidance");
+  assert.deepEqual(meta.claudeCode.options.settings, {
+    env: { CLAUDE_CODE_USE_FOUNDRY: "0" },
+  });
+  // the merged flag settings: apiKeyHelper is a top-level setting, the
+  // pins sit beside CLAUDE_CODE_USE_FOUNDRY, and no token is among them
+  const pinned = claudeAccountApiKeySessionMeta("guidance", pinnedRelayEnv);
+  assert.deepEqual(pinned.claudeCode.options.settings, {
+    env: { CLAUDE_CODE_USE_FOUNDRY: "0", ...pinnedRelayEnv },
+    apiKeyHelper: "",
+  });
+});
+
+test("a Claude subscription run in the project is a normal session whose billing is still verified", async (t) => {
+  for (const [flag, permitted] of [
+    ["--subscription-status", true],
+    // A relay token reports no plan, like the controller's token.
+    ["--none-status", true],
+    ["--api-key-status", false],
+  ]) {
+    const child = spawn(
+      process.execPath,
+      [...profile.args, "--claude-adapter", "--in-project", flag],
+      { env: {}, stdio: "pipe" },
+    );
+    const closed = new Promise((resolve) => child.once("close", resolve));
+    const client = await AcpHarnessClient.start(
+      {
+        projectId: "project-a",
+        accountId: "account-a",
+        profile: {
+          version: 2,
+          kind: "acp",
+          id: "claude-code",
+          revision: "0.93.0",
+          cwd: "/home/user/work",
+          credentialMode: "project-managed",
+          executionPolicy: "full-access",
+        },
+        credential: {
+          version: 1,
+          provider: "anthropic",
+          mode: "account-subscription",
+          credentialId: "11111111-1111-4111-8111-111111111111",
+        },
+      },
+      async () => ({
+        sessionPolicy: "default",
+        subscriptionAuth: "oauth-token",
+        pinnedSettingsEnv: pinnedRelayEnv,
+        stdin: child.stdin,
+        stdout: child.stdout,
+        stderr: child.stderr,
+        closed,
+        stop: async () => {
+          child.kill("SIGKILL");
+          await closed;
+        },
+      }),
+      30_000,
+      undefined,
+      // The caller still picks the controller from the credential: the
+      // launcher's own policy wins.
+      "claude-subscription-controller",
+    );
+    t.after(() => client.dispose());
+    await client.open();
+    if (permitted) {
+      const events = [];
+      await client.prompt("hello", async (event) => events.push(event));
+      assert.ok(events.some((event) => event.type === "message"));
+    } else {
+      await assert.rejects(
+        () => client.prompt("hello", async () => {}),
+        /different billing method/,
+      );
+    }
+    await client.dispose();
+  }
+});
+
+// The host's proof for one turn, as the in-project launcher answers it.
+function hostProof(overrides = {}) {
+  return async ({ nonce }) => ({
+    kind: "in-project-relay",
+    projectId: "project-a",
+    accountId: "account-a",
+    credentialId: "11111111-1111-4111-8111-111111111111",
+    nonce,
+    ...overrides,
+  });
+}
+
+async function inProjectProofClient(t, flags, extra, sessionId) {
+  const child = spawn(
+    process.execPath,
+    [...profile.args, "--claude-adapter", "--in-project", ...flags],
+    { env: {}, stdio: "pipe" },
+  );
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  const client = await AcpHarnessClient.start(
+    {
+      projectId: "project-a",
+      accountId: "account-a",
+      profile: {
+        version: 2,
+        kind: "acp",
+        id: "claude-code",
+        revision: "0.93.0",
+        cwd: "/home/user/work",
+        credentialMode: "project-managed",
+        executionPolicy: "full-access",
+      },
+      credential: {
+        version: 1,
+        provider: "anthropic",
+        mode: "account-subscription",
+        credentialId: "11111111-1111-4111-8111-111111111111",
+      },
+    },
+    async () => ({
+      sessionPolicy: "default",
+      subscriptionAuth: "oauth-token",
+      pinnedSettingsEnv: pinnedRelayEnv,
+      stdin: child.stdin,
+      stdout: child.stdout,
+      stderr: child.stderr,
+      closed,
+      stop: async () => {
+        child.kill("SIGKILL");
+        await closed;
+      },
+      ...extra,
+    }),
+    // like the other identity tests: the identity wait is min(timeout, 6 s),
+    // and the whole file must finish within harness-integration's 90 s
+    1500,
+    undefined,
+    "claude-subscription-controller",
+  );
+  t.after(() => client.dispose());
+  await client.open(sessionId);
+  return client;
+}
+
+test("in the project, a silent agent's turn runs on the host's proof for this turn, asked again each turn", async (t) => {
+  const nonces = [];
+  const client = await inProjectProofClient(t, [], {
+    hostSubscriptionIdentity: async ({ nonce }) => {
+      nonces.push(nonce);
+      return hostProof()({ nonce });
+    },
+  });
+  for (let turn = 0; turn < 2; turn++) {
+    const events = [];
+    await client.prompt("hello", async (event) => events.push(event));
+    assert.ok(events.some((event) => event.type === "message"));
+  }
+  // asked once per turn, with a fresh nonce each time: never cached
+  assert.equal(nonces.length, 2);
+  assert.notEqual(nonces[0], nonces[1]);
+});
+
+for (const [label, flags] of [
+  ["a silent agent", []],
+  // the relay token's normal report
+  ['an agent reporting "none"', ["--none-status"]],
+]) {
+  test(`in the project, ${label}: a turn after the host's credential is revoked fails, though the turn before ran`, async (t) => {
+    let revoked = false;
+    const client = await inProjectProofClient(t, flags, {
+      hostSubscriptionIdentity: async ({ nonce }) => {
+        if (revoked)
+          throw Error(
+            "Claude subscription credential is unavailable or revoked",
+          );
+        return hostProof()({ nonce });
+      },
+    });
+    const events = [];
+    await client.prompt("hello", async (event) => events.push(event));
+    assert.ok(events.some((event) => event.type === "message"));
+    revoked = true;
+    const after = [];
+    await assert.rejects(
+      () => client.prompt("hello again", async (event) => after.push(event)),
+      /could not be verified for this turn/,
+    );
+    assert.ok(!after.some((event) => event.type === "message"));
+  });
+}
+
+// An "account" the agent reports in the project is a reporting artefact (it
+// can come from config in the project): billing goes through the relay with
+// the host's credential, so with the host's proof the turn runs.
+test("in the project, an agent reporting an account runs on the host's proof", async (t) => {
+  const client = await inProjectProofClient(t, ["--subscription-status"], {
+    hostSubscriptionIdentity: hostProof(),
+  });
+  const events = [];
+  await client.prompt("hello", async (event) => events.push(event));
+  assert.ok(events.some((event) => event.type === "message"));
+});
+
+test('in the project, an agent reporting "none" runs on the host\'s proof', async (t) => {
+  const client = await inProjectProofClient(t, ["--none-status"], {
+    hostSubscriptionIdentity: hostProof(),
+  });
+  const events = [];
+  await client.prompt("hello", async (event) => events.push(event));
+  assert.ok(events.some((event) => event.type === "message"));
+});
+
+for (const [name, extra, flags, rejected] of [
+  // no host proof at all: silence still fails closed
+  ["no host proof", {}, [], /not reported a verifiable subscription identity/],
+  [
+    "a proof for another project",
+    { hostSubscriptionIdentity: hostProof({ projectId: "project-b" }) },
+    [],
+    /could not be verified for this turn/,
+  ],
+  [
+    "a proof for another account",
+    { hostSubscriptionIdentity: hostProof({ accountId: "account-b" }) },
+    [],
+    /could not be verified for this turn/,
+  ],
+  [
+    "a proof for another credential",
+    {
+      hostSubscriptionIdentity: hostProof({
+        credentialId: "22222222-2222-4222-8222-222222222222",
+      }),
+    },
+    [],
+    /could not be verified for this turn/,
+  ],
+  [
+    "a proof for another turn (stale nonce)",
+    { hostSubscriptionIdentity: hostProof({ nonce: "an-earlier-turn" }) },
+    [],
+    /could not be verified for this turn/,
+  ],
+  [
+    "a proof of another kind",
+    { hostSubscriptionIdentity: hostProof({ kind: "controller" }) },
+    [],
+    /could not be verified for this turn/,
+  ],
+  [
+    "a host that cannot resolve the credential now",
+    {
+      hostSubscriptionIdentity: async () => {
+        throw Error("Claude subscription credential is unavailable or revoked");
+      },
+    },
+    [],
+    /could not be verified for this turn/,
+  ],
+  [
+    "a valid proof with a different billing method reported by the agent",
+    { hostSubscriptionIdentity: hostProof() },
+    ["--api-key-status"],
+    /different billing method/,
+  ],
+]) {
+  test(`in the project, ${name} does not pass a turn`, async (t) => {
+    const client = await inProjectProofClient(t, flags, extra);
+    const events = [];
+    await assert.rejects(
+      () => client.prompt("hello", async (event) => events.push(event)),
+      rejected,
+    );
+    assert.ok(!events.some((event) => event.type === "message"));
+  });
+}
+
+test("the controller path ignores a host proof: a silent controller agent still fails", async (t) => {
+  let asked = 0;
+  const client = await start(
+    t,
+    ["--claude-adapter"],
+    undefined,
+    [],
+    undefined,
+    undefined,
+    {
+      hostSubscriptionIdentity: async ({ nonce }) => {
+        asked++;
+        return hostProof()({ nonce });
+      },
+    },
+    "claude-subscription-controller",
+  );
+  await client.open();
+  await assert.rejects(
+    client.prompt("hello", async () => {}),
+    /not reported a verifiable subscription identity/,
+  );
+  assert.equal(asked, 0);
+});
+
+test("the project's instructions cancel the controller's and name the built-in tools", () => {
+  const {
+    harnessSessionGuidance,
+    harnessProjectSessionInstructions,
+    PROJECT_MODE_SESSION_NOTE,
+  } = require("../../dist/acp/harness-context");
+  // what a new session in the project starts with: no controller tools
+  const guidance = harnessSessionGuidance(false);
+  assert.doesNotMatch(
+    guidance,
+    /mcp__|cocalc_project_|project_exec|\/workspace/,
+  );
+  const instructions = harnessProjectSessionInstructions();
+  assert.ok(instructions.startsWith(`${guidance}\n\n`));
+  assert.ok(instructions.endsWith(PROJECT_MODE_SESSION_NOTE));
+  // the controller's rule, named as no longer valid
+  const rule =
+    "Project files and CLI commands are accessible only through the project tools described in these instructions.";
+  assert.ok(harnessSessionGuidance(true).includes(rule));
+  assert.ok(
+    PROJECT_MODE_SESSION_NOTE.includes(`"${rule}" None of that applies`),
+  );
+  assert.match(PROJECT_MODE_SESSION_NOTE, /those tools are not attached/);
+  assert.match(
+    PROJECT_MODE_SESSION_NOTE,
+    /built-in tools \(Bash, Read, Edit, Write\)/,
+  );
+  // no release-specific server name is presented as available
+  assert.doesNotMatch(PROJECT_MODE_SESSION_NOTE, /cocalc_project_[0-9a-f]{12}/);
+});
+
+test("in the project, a session moved from the controller gets the project's instructions once", async (t) => {
+  const { createHash } = require("node:crypto");
+  const {
+    harnessProjectSessionInstructions,
+  } = require("../../dist/acp/harness-context");
+  const current = createHash("sha256")
+    .update(harnessProjectSessionInstructions())
+    .digest("hex");
+  // the controller recorded its own instructions for this session
+  const versions = new Map([["fixture-session", "controller-version"]]);
+  const sets = [];
+  const store = {
+    get: (id) => versions.get(id),
+    set: (id, version) => {
+      sets.push([id, version]);
+      versions.set(id, version);
+    },
+  };
+  const firstLine = async (client) => {
+    const events = [];
+    await client.prompt("hello", async (event) => events.push(event));
+    return events
+      .filter((event) => event.type === "message")
+      .map((event) => event.text)
+      .join("");
+  };
+  const resumeOnce = async () => {
+    const client = await inProjectProofClient(
+      t,
+      ["--subscription-status", "--echo-prompt-start"],
+      { hostSubscriptionIdentity: hostProof(), sessionInstructions: store },
+      "fixture-session",
+    );
+    const lines = [await firstLine(client), await firstLine(client)];
+    await client.dispose();
+    return lines;
+  };
+  // the first turn after the move carries them; the next is plain
+  assert.deepEqual(await resumeOnce(), [
+    "[CoCalc session instructions update]",
+    "hello",
+  ]);
+  assert.deepEqual(sets, [["fixture-session", current]]);
+  // resumed again: recorded, so not sent again
+  assert.deepEqual(await resumeOnce(), ["hello", "hello"]);
+  assert.deepEqual(sets, [["fixture-session", current]]);
+});
+
+test("in the project, a new session starts with the project's instructions recorded", async (t) => {
+  const { createHash } = require("node:crypto");
+  const {
+    harnessProjectSessionInstructions,
+  } = require("../../dist/acp/harness-context");
+  const sets = [];
+  const client = await inProjectProofClient(
+    t,
+    ["--subscription-status", "--echo-prompt-start"],
+    {
+      hostSubscriptionIdentity: hostProof(),
+      sessionInstructions: {
+        get: () => undefined,
+        set: (id, version) => sets.push([id, version]),
+      },
+    },
+  );
+  const events = [];
+  await client.prompt("hello", async (event) => events.push(event));
+  assert.equal(
+    events
+      .filter((event) => event.type === "message")
+      .map((event) => event.text)
+      .join(""),
+    "hello",
+  );
+  assert.deepEqual(sets, [
+    [
+      "fixture-session",
+      createHash("sha256")
+        .update(harnessProjectSessionInstructions())
+        .digest("hex"),
+    ],
+  ]);
 });
 
 test("a resumed session gets newer CoCalc instructions with its next turn, once", async (t) => {
@@ -1186,6 +1739,16 @@ test("agent adapter persists streaming and stop before summary and reuses its se
   await agent.evaluate({ ...request, session_id: "fixture-session" });
   assert.equal(events.at(-1).finalResponse, "Hello world 2");
   assert.equal(launches(), 1);
+});
+
+test("a completed turn's summary names its last assistant message, for copies", async (t) => {
+  const { agent, request, events } = adapter(t, ["--message-ids"]);
+  await agent.evaluate(request);
+  assert.match(events.at(-1).lastMessageId, /^msg_fixture_\d+$/);
+  // Without message ids from the harness, there is none.
+  const plain = adapter(t);
+  await plain.agent.evaluate(plain.request);
+  assert.equal("lastMessageId" in plain.events.at(-1), false);
 });
 
 test("a completed turn is persisted (turnCompleted) before its summary", async (t) => {
@@ -1841,6 +2404,62 @@ test("adapter preserves generic tool lifecycle updates for activity rendering", 
     updates[1].content[0].content.text,
     "Fixture tool output verified.",
   );
+});
+
+test("Claude's Agent tool calls become subagent events; subagent text stays out of the reply", async (t) => {
+  const { agent, request, events } = adapter(t);
+  await agent.evaluate({ ...request, prompt: "subagents" });
+  const subagents = events
+    .filter((event) => event.event?.type === "subagent")
+    .map((event) => event.event);
+  assert.deepEqual(
+    subagents.map(({ threadId, state, tool }) => [threadId, state, tool]),
+    [
+      ["agent-1", "running", "spawn"],
+      ["agent-1", "running", "activity"],
+      ["agent-1", "running", "activity"],
+      ["agent-1", "completed", "activity"],
+    ],
+  );
+  assert.equal(subagents[2].task, "Count .conf files under /etc");
+  assert.equal(subagents[3].task, "Count .conf files under /etc");
+  assert.equal(subagents[3].message, "There are 43.");
+  // The child tool call keeps its parent stamp for grouping in the activity.
+  const child = events.find(
+    (event) =>
+      event.event?.kind === "update" &&
+      event.event.data.toolCallId === "child-1",
+  );
+  assert.equal(child.event.data._meta.claudeCode.parentToolUseId, "agent-1");
+  // The subagent's narration is activity, not part of Claude's reply.
+  const replies = events
+    .filter((event) => event.event?.type === "message")
+    .map((event) => event.event.text)
+    .join("");
+  assert.equal(replies, "Both subagents finished.");
+  assert.equal(events.at(-1).finalResponse, "Both subagents finished.");
+  assert.ok(
+    events.some(
+      (event) =>
+        event.event?.kind === "update" &&
+        event.event.data.sessionUpdate === "agent_message_chunk" &&
+        event.event.data.content.text === "subagent narration",
+    ),
+  );
+});
+
+test("a failed turn doesn't leave its Claude subagents working", async (t) => {
+  const { agent, request, events } = adapter(t);
+  await assert.rejects(
+    agent.evaluate({ ...request, prompt: "subagent-crash" }),
+  );
+  const states = events
+    .filter((event) => event.event?.type === "subagent")
+    .map((event) => [event.event.threadId, event.event.state]);
+  assert.deepEqual(states, [
+    ["agent-crash", "running"],
+    ["agent-crash", "unknown"],
+  ]);
 });
 
 test("agent applies admitted settings and publishes controls while retaining its process", async (t) => {
@@ -2921,6 +3540,11 @@ test("native session forks negotiate support, preserve the source and never load
         sessionId: "forked-fixture-session",
       });
       assert.equal(client.sessionId, undefined);
+      // Up to a message: the fork point goes in the adapter's _meta field.
+      assert.deepEqual(
+        await client.fork("source-session", { upToMessageId: "msg_01abc" }),
+        { sessionId: "forked-at-1-msg_01abc" },
+      );
     }
     await client.dispose();
   }
@@ -3079,6 +3703,44 @@ for (const [flag, code] of [
     assert.equal(launches(), 1);
     assert.equal(stops(), 1);
     assert.ok(!events.some((event) => event.type === "summary"));
+    assert.ok(!events.some((event) => event.event?.type === "message"));
+    await assert.rejects(agent.evaluate(request), /not idle/);
+    assert.equal(launches(), 1);
+  });
+}
+// The same failures through session/resume (an agent that offers it): the
+// errors name session/resume, and a missing session is still never recreated.
+for (const [flag, code] of [
+  ["--reject-resume", "rejected"],
+  ["--missing-resume", "rejected"],
+  ["--crash-resume", "unavailable"],
+]) {
+  test(`${flag} through session/resume closes the adapter without fallback`, async (t) => {
+    const { agent, request, events, launches, stops } = adapter(t, [
+      "--resume-cap",
+      flag,
+    ]);
+    await assert.rejects(
+      agent.evaluate({ ...request, session_id: "fixture-session" }),
+      (error) => {
+        assert.equal(error.code, code);
+        assert.ok(!error.message.includes("private fixture resume detail"));
+        assert.ok(!error.message.includes("session/load"));
+        if (flag === "--missing-resume") {
+          assert.match(
+            error.message,
+            /Reconnecting will not recreate a missing session/,
+          );
+          assert.match(error.message, /chat history has been kept/);
+          assert.match(error.message, /session\/resume, code -32002/);
+        }
+        if (flag === "--reject-resume")
+          assert.match(error.message, /session\/resume, code -32603/);
+        return true;
+      },
+    );
+    assert.equal(launches(), 1);
+    assert.equal(stops(), 1);
     assert.ok(!events.some((event) => event.event?.type === "message"));
     await assert.rejects(agent.evaluate(request), /not idle/);
     assert.equal(launches(), 1);
@@ -3301,6 +3963,36 @@ test("invalid project directory has actionable guidance without exposing the ret
     assert.match(error.message, /folder control/);
     assert.match(error.message, /existing project directory/);
     assert.match(error.message, /ACP session\/new, code -32602/);
+    assert.ok(!error.message.includes("secret"));
+    return true;
+  });
+});
+test("an unavailable directory on session/resume gets the directory guidance", async (t) => {
+  const client = await start(t, ["--resume-cap", "--reject-cwd"]);
+  await assert.rejects(client.open("fixture-session"), (error) => {
+    assert.equal(error.code, "rejected");
+    assert.match(error.message, /existing project directory/);
+    assert.match(error.message, /ACP session\/resume, code -32602/);
+    assert.ok(!error.message.includes("secret"));
+    return true;
+  });
+});
+test("a subscription resume with an unavailable workspace keeps the saved conversation", async (t) => {
+  const client = await start(
+    t,
+    ["--claude-adapter", "--resume-cap", "--reject-cwd"],
+    undefined,
+    [],
+    undefined,
+    undefined,
+    {},
+    "claude-subscription-controller",
+  );
+  await assert.rejects(client.open("fixture-session"), (error) => {
+    assert.equal(error.code, "rejected");
+    assert.match(error.message, /isolated Claude workspace is unavailable/);
+    assert.match(error.message, /saved conversation has not been replaced/);
+    assert.match(error.message, /ACP session\/resume, code -32602/);
     assert.ok(!error.message.includes("secret"));
     return true;
   });
@@ -3705,4 +4397,191 @@ test("a site-funded Claude turn near its allowance shows the usage warning", asy
     [{ type: "usage_warning", window: "5h", threshold: 80 }],
   );
   assert.equal(events.at(-1).type, "summary");
+});
+
+test("session/load has its own budget: default, configured and never below the request timeout", () => {
+  assert.equal(DEFAULT_SESSION_LOAD_TIMEOUT_MS, 180_000);
+  assert.equal(resolveSessionLoadTimeoutMs(30_000, {}), 180_000);
+  assert.equal(
+    resolveSessionLoadTimeoutMs(30_000, {
+      COCALC_ACP_SESSION_LOAD_TIMEOUT_MS: "600000",
+    }),
+    600_000,
+  );
+  for (const bad of ["", "abc", "0", "-5"]) {
+    assert.equal(
+      resolveSessionLoadTimeoutMs(30_000, {
+        COCALC_ACP_SESSION_LOAD_TIMEOUT_MS: bad,
+      }),
+      180_000,
+      bad,
+    );
+  }
+  // Above the largest timer delay Node would fire at once: capped instead.
+  for (const huge of ["2147483648", "9999999999", "1e12"]) {
+    assert.equal(
+      resolveSessionLoadTimeoutMs(30_000, {
+        COCALC_ACP_SESSION_LOAD_TIMEOUT_MS: huge,
+      }),
+      2_147_483_647,
+      huge,
+    );
+  }
+  // A configured value below the general request timeout never shortens it.
+  assert.equal(
+    resolveSessionLoadTimeoutMs(30_000, {
+      COCALC_ACP_SESSION_LOAD_TIMEOUT_MS: "1000",
+    }),
+    30_000,
+  );
+});
+
+async function startDelayedLoad(t, timeoutMs, loadDelayMs, extra = []) {
+  const child = spawn(
+    process.execPath,
+    [...profile.args, `--load-delay-ms=${loadDelayMs}`, ...extra],
+    { env: {}, stdio: "pipe" },
+  );
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  const client = await AcpHarnessClient.start(
+    { projectId: "project-a", accountId: "account-a", profile },
+    async () => ({
+      stdin: child.stdin,
+      stdout: child.stdout,
+      stderr: child.stderr,
+      closed,
+      stop: async () => {
+        child.kill("SIGKILL");
+        await closed;
+      },
+    }),
+    timeoutMs,
+  );
+  t.after(() => client.dispose());
+  return client;
+}
+
+test("resuming a session whose replay outlasts the request timeout still succeeds", async (t) => {
+  // The general bound is 300 ms; replaying the saved history takes 1.2 s.
+  const client = await startDelayedLoad(t, 300, 1200);
+  await client.open("fixture-session");
+  await client.dispose();
+});
+
+test("session/load still times out at its own configured budget", async (t) => {
+  const previous = process.env.COCALC_ACP_SESSION_LOAD_TIMEOUT_MS;
+  process.env.COCALC_ACP_SESSION_LOAD_TIMEOUT_MS = "500";
+  t.after(() => {
+    if (previous === undefined)
+      delete process.env.COCALC_ACP_SESSION_LOAD_TIMEOUT_MS;
+    else process.env.COCALC_ACP_SESSION_LOAD_TIMEOUT_MS = previous;
+  });
+  // Request timeout 300 ms, load budget 500 ms, replay 3 s: the load must fail.
+  const client = await startDelayedLoad(t, 300, 3000);
+  await assert.rejects(client.open("fixture-session"));
+  await client.dispose();
+});
+
+test("only session/load gets the longer budget: a slow session/new still fails at the request timeout", async (t) => {
+  // Request timeout 300 ms; session/new answers after 1.2 s (no replay involved).
+  const client = await startDelayedLoad(t, 300, 0, ["--new-delay-ms=1200"]);
+  await assert.rejects(client.open());
+  await client.dispose();
+});
+
+test("an agent that offers session/resume is resumed without the history replay", async (t) => {
+  // session/load would take 5 s (a long replay); session/resume answers at once.
+  const client = await startDelayedLoad(t, 300, 5000, ["--resume-cap"]);
+  const started = Date.now();
+  await client.open("fixture-session");
+  assert.ok(
+    Date.now() - started < 1000,
+    `resume took ${Date.now() - started} ms`,
+  );
+  await client.dispose();
+});
+
+test("a slow session/resume gets the session/load budget, not the request timeout", async (t) => {
+  // Request timeout 300 ms; session/resume answers after 1.2 s (slow storage).
+  const client = await startDelayedLoad(t, 300, 0, [
+    "--resume-cap",
+    "--resume-delay-ms=1200",
+  ]);
+  await client.open("fixture-session");
+  await client.dispose();
+});
+
+test("without session/resume the client still falls back to session/load", async (t) => {
+  // No --resume-cap: the 1.2 s load is used (within its own budget).
+  const client = await startDelayedLoad(t, 300, 1200);
+  const started = Date.now();
+  await client.open("fixture-session");
+  assert.ok(
+    Date.now() - started >= 1000,
+    "expected the slow session/load path",
+  );
+  await client.dispose();
+});
+
+test("a Claude turn reports what it used, by model, with its subscription", async (t) => {
+  const recorded = [];
+  setAgentTurnUsageRecorder((account_id, usage) => {
+    recorded.push({ account_id, usage });
+  });
+  t.after(() => setAgentTurnUsageRecorder());
+  const { agent, request } = adapter(
+    t,
+    ["--claude-adapter", "--subscription-status"],
+    undefined,
+    false,
+    undefined,
+    true,
+  );
+  await agent.evaluate({
+    ...request,
+    prompt: "report-usage",
+    harness_pool: {},
+  });
+  assert.equal(recorded.length, 1);
+  const [{ account_id, usage }] = recorded;
+  assert.equal(account_id, "account-a");
+  assert.equal(usage.provider, "claude");
+  assert.equal(usage.payment, "account-subscription");
+  assert.equal(usage.credential_id, "11111111-1111-4111-8111-111111111111");
+  assert.equal(usage.pool, true);
+  assert.equal(usage.path, "a.chat");
+  assert.equal(usage.thread_id, "conversation-a");
+  assert.equal(usage.outcome, "completed");
+  assert.ok(usage.ended_at >= usage.started_at);
+  // One identity per turn, so a resent report is stored once.
+  assert.match(usage.turn_id, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(usage.models, [
+    {
+      model: "claude-opus-5-5",
+      input_tokens: 10,
+      cached_input_tokens: 1000,
+      cache_write_tokens: 200,
+      output_tokens: 50,
+      reasoning_output_tokens: 0,
+    },
+    {
+      model: "claude-haiku-5-5",
+      input_tokens: 5,
+      cached_input_tokens: 0,
+      cache_write_tokens: 0,
+      output_tokens: 1,
+      reasoning_output_tokens: 0,
+    },
+  ]);
+});
+
+test("project-configured ACP agents report no usage", async (t) => {
+  const recorded = [];
+  setAgentTurnUsageRecorder((account_id, usage) => {
+    recorded.push(usage);
+  });
+  t.after(() => setAgentTurnUsageRecorder());
+  const { agent, request } = adapter(t);
+  await agent.evaluate({ ...request, prompt: "report-usage" });
+  assert.deepEqual(recorded, []);
 });

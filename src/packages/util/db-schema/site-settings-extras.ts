@@ -13,6 +13,7 @@ import { isEmpty } from "lodash";
 
 import { hasSiteFundedCodexPrice } from "@cocalc/util/ai/site-funded-codex-prices";
 import { EMAIL_LANE_BACKENDS } from "@cocalc/util/notification-email";
+import { scannerImageDigest } from "@cocalc/util/rootfs-scan";
 import {
   expire_time,
   isValidUUID,
@@ -224,6 +225,7 @@ function custom_ai_model_display(value: string): string {
 
 export type SiteSettingsExtrasKeys =
   | "pii_retention"
+  | "password_kdf"
   | "launch_emergency_heading"
   | "launch_read_mostly_maintenance"
   | "launch_disable_project_creation"
@@ -361,6 +363,9 @@ export type SiteSettingsExtrasKeys =
   | "github_connector_app_url"
   | "cloudflare_connector_client_id"
   | "cloudflare_connector_client_secret"
+  | "federated_cli_connectors"
+  | "federated_broker_signer"
+  | "federated_issuer_key_pins"
   | "sagebrush_heading"
   | "sagebrush_client_secret"
   | "sagebrush_redirect_uris"
@@ -889,9 +894,10 @@ export const EXTRAS: SettingsExtras = {
   },
   rootfs_scan_container_image: {
     name: "RootFS Scan: Trivy Container Image",
-    desc: "Pinned Trivy scanner container image used by project hosts for official RootFS vulnerability scans. Blank uses docker.io/aquasec/trivy:latest; production should use an internal image reference pinned by digest.",
+    desc: "Trivy scanner container image used by project hosts for RootFS vulnerability scans, pinned by digest (<image>@sha256:<digest>). A reference without a digest is refused. Blank uses the built-in pinned Trivy release.",
     default: "",
-    valid: () => true,
+    valid: (value: string) =>
+      !`${value ?? ""}`.trim() || scannerImageDigest(value) != null,
     to_val: to_trimmed_str,
     tags: ["RootFS", "Security", "Project Hosts"],
     group: "Compute / Project Hosts",
@@ -1041,6 +1047,15 @@ export const EXTRAS: SettingsExtras = {
     "Cloudflare OAuth Client Secret",
     { password: true },
   ),
+  federated_cli_connectors: connectorSetting("Federated Cloud Connectors", {
+    desc: "Cloud CLI connectors that use workload identity federation (gcloud). Changed only through the federated connector gate, which needs fresh authentication and is audited; this form can't change it.",
+  }),
+  federated_broker_signer: connectorSetting("Federated Broker Signer", {
+    desc: "The token broker's signer service account and its unique id, from the GCP setup record. Changed only through the audited federated connector path; this form can't change it.",
+  }),
+  federated_issuer_key_pins: connectorSetting("Federated Issuer Key Pins", {
+    desc: "SPKI sha256 of the issuer keys the public JWKS may serve. Changed only through the audited federated connector path; this form can't change it.",
+  }),
   sagebrush_heading: sagebrushSetting("Sagebrush", {
     desc: "Sign in to sagebrush.space with CoCalc, its upload limits and purging its data when an account is deleted. See docs/sagebrush.md.",
     type: "header",
@@ -1338,7 +1353,7 @@ export const EXTRAS: SettingsExtras = {
   },
   site_funded_claude_heading: {
     name: "Site-Funded Claude",
-    desc: "Claude Code agents on Claude Haiku 5.5 paid for by the site, from the same membership allowance and weekly pools as site-funded Codex. The site's Anthropic API keys, each with its own monthly limit, are managed on the AI Pool page.",
+    desc: "Claude Code agents on Claude Haiku 5.5 paid for by the site, from the same membership allowance and weekly pools as site-funded Codex. The site's Anthropic API keys, each with its own monthly limit, are managed on the AI Pool page. Before enabling it, read Anthropic's [Claude Code legal and compliance terms](https://code.claude.com/docs/en/legal-and-compliance): unless you have agreed otherwise with Anthropic, a site may not pay for Claude Code usage on its users' behalf.",
     default: "",
     type: "header",
     tags: ["AI", "Commercialization", "Security"],
@@ -1507,6 +1522,14 @@ export const EXTRAS: SettingsExtras = {
     ],
     to_val: pii_retention_parse,
     to_display: pii_retention_display,
+  },
+  password_kdf: {
+    name: "Password Hashing",
+    desc: "How new account passwords and recovery codes are hashed. A fresh standalone (single-bay) install starts on 'scrypt'; an existing standalone deployment that already had password hashes starts on 'legacy'. A multibay cluster stays 'legacy' until an admin sets this on the seed bay (also do that after turning a standalone install into a cluster, so the value propagates to every bay). Every release since password hashing gained scrypt can verify all formats. 'legacy' writes the old format, which older releases can also verify. 'scrypt' writes scrypt hashes, upgrades a password's hash when its owner signs in, and strengthens every remaining legacy hash in the background (scrypt over the old hash). The switch is one-way: once it is 'scrypt' it cannot be set back, so new hashes stay strong and failed sign-ins keep a uniform cost. Once 'scrypt' is on, do not roll the bay back to a release that cannot verify scrypt hashes: those accounts could no longer sign in.",
+    default: "legacy",
+    valid: ["legacy", "scrypt"],
+    tags: ["Security"],
+    group: "System / Advanced",
   },
   stripe_heading: {
     // this is consmetic, otherwise it looks weird.

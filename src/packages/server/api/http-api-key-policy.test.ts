@@ -101,6 +101,92 @@ describe("HTTP API key policy audit", () => {
     }
   });
 
+  it("lets usage:read and ai-subscriptions:read call only their curated RPCs", async () => {
+    const reader = {
+      ...principal,
+      capabilities: ["usage:read" as const, "ai-subscriptions:read" as const],
+    };
+    for (const name of [
+      "system.getMembershipUsage",
+      "system.getAiSubscriptionStatus",
+      "agent.agentUsage",
+    ]) {
+      await expect(
+        assertHttpHubApiKeyAllowed({ principal: reader, name, args: [{}] }),
+      ).resolves.toBeUndefined();
+    }
+    // All are solo-project privileges for an agent's key.
+    expect(mockSoloCheck).toHaveBeenCalledTimes(3);
+    // Each needs its own capability.
+    await expect(
+      assertHttpHubApiKeyAllowed({
+        principal: { ...principal, capabilities: ["usage:read"] },
+        name: "system.getAiSubscriptionStatus",
+        args: [{}],
+      }),
+    ).rejects.toThrow();
+    await expect(
+      assertHttpHubApiKeyAllowed({
+        principal: { ...principal, capabilities: ["ai-subscriptions:read"] },
+        name: "system.getMembershipUsage",
+        args: [{}],
+      }),
+    ).rejects.toThrow();
+    await expect(
+      assertHttpHubApiKeyAllowed({
+        principal: { ...principal, capabilities: ["usage:read"] },
+        name: "agent.agentUsage",
+        args: [{}],
+      }),
+    ).rejects.toThrow();
+    // Not the raw membership details (purchases, grants, licenses, events),
+    // nor the credentials themselves.
+    for (const name of [
+      "purchases.getMembershipDetails",
+      "system.listExternalCredentials",
+    ]) {
+      await expect(
+        assertHttpHubApiKeyAllowed({ principal: reader, name, args: [{}] }),
+      ).rejects.toThrow("API keys are not allowed");
+    }
+  });
+
+  it("lets memory:manage curate all agent memory, in a solo project, never memory settings", async () => {
+    const curator = { ...principal, capabilities: ["memory:manage" as const] };
+    await expect(
+      assertHttpHubApiKeyAllowed({
+        principal: curator,
+        name: "agent.curateAgentMemory",
+        args: [{ op: "list" }],
+      }),
+    ).resolves.toBeUndefined();
+    expect(mockSoloCheck).toHaveBeenCalledTimes(1);
+    // Without the capability, no; and never the owner's settings.
+    await expect(
+      assertHttpHubApiKeyAllowed({
+        principal,
+        name: "agent.curateAgentMemory",
+        args: [{ op: "list" }],
+      }),
+    ).rejects.toThrow();
+    await expect(
+      assertHttpHubApiKeyAllowed({
+        principal: curator,
+        name: "agent.manageAgentMemory",
+        args: [{ op: "delete-all" }],
+      }),
+    ).rejects.toThrow("API keys are not allowed");
+    // A shared project refuses it.
+    mockSoloCheck.mockRejectedValueOnce(new Error("project has collaborators"));
+    await expect(
+      assertHttpHubApiKeyAllowed({
+        principal: curator,
+        name: "agent.curateAgentMemory",
+        args: [{ op: "list" }],
+      }),
+    ).rejects.toThrow("project has collaborators");
+  });
+
   it("audits unreviewed hub RPC denials", async () => {
     await expect(
       assertHttpHubApiKeyAllowed({

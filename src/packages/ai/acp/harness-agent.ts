@@ -29,6 +29,7 @@ import {
   joinTurnContext,
 } from "./harness-context";
 import { takeRateLimit } from "./harness-rate-limit";
+import { ClaudeSubagentTracker } from "./claude-subagents";
 import {
   turnFailureFromRateLimit,
   withTurnFailure,
@@ -45,6 +46,8 @@ import {
   countTrailingChars,
 } from "@cocalc/util/linear-text";
 import { hasBlobImageReference } from "./blob-image-reference";
+import { recordAgentTurnUsage } from "./turn-usage";
+import type { AgentTurnModelUsage } from "@cocalc/util/ai/agent-turn-usage";
 
 const logger = getLogger("ai:acp:harness-agent");
 
@@ -85,6 +88,37 @@ export class HarnessAgent implements AcpAgent {
     this.conversation = { ...conversation };
     if (!conversation.path || !conversation.threadId)
       throw Error("ACP conversation binding is required");
+  }
+
+  /** What the turn used, for usage by agent; never fails the turn. */
+  private recordUsage(
+    request: AcpEvaluateRequest,
+    result: { stopReason: string; models: AgentTurnModelUsage[] },
+    startedAt: number,
+  ): void {
+    // Project-configured ACP agents report no comparable usage.
+    if (this.binding.profile.id !== "claude-code") return;
+    const credential = this.binding.credential;
+    recordAgentTurnUsage(request.account_id, {
+      project_id: this.binding.projectId,
+      path: this.conversation.path,
+      thread_id: this.conversation.threadId,
+      provider: "claude",
+      payment: credential.mode,
+      ...("credentialId" in credential
+        ? { credential_id: credential.credentialId }
+        : {}),
+      ...(request.harness_pool ? { pool: true } : {}),
+      models: result.models,
+      started_at: startedAt,
+      ended_at: Date.now(),
+      outcome:
+        result.stopReason === "end_turn"
+          ? "completed"
+          : result.stopReason === "cancelled"
+            ? "interrupted"
+            : "failed",
+    });
   }
 
   async evaluate(request: AcpEvaluateRequest): Promise<void> {
@@ -136,6 +170,8 @@ export class HarnessAgent implements AcpAgent {
     // The client funding this turn (site-funded Claude), and how it ended.
     let fundedClient: AcpHarnessClient | undefined;
     let fundedEnd: HarnessFundedTurnEnd = { status: "failed" };
+    // Claude subagents seen this turn; a failed turn still ends them.
+    const subagents = new ClaudeSubagentTracker();
     try {
       await this.validateAuthority?.(this.binding);
       // The service preserves the authoritative empty reset marker. Missing
@@ -312,6 +348,7 @@ export class HarnessAgent implements AcpAgent {
           },
         });
       }
+      const promptStarted = Date.now();
       const result = await client.prompt(
         harnessPrompt(
           {
@@ -404,6 +441,10 @@ export class HarnessAgent implements AcpAgent {
                 data: data as Record<string, unknown>,
               },
             });
+            const subagent =
+              event.type === "update" ? subagents.observe(data) : undefined;
+            if (subagent)
+              await request.stream({ type: "event", event: subagent });
           }
         },
         request.image_attachments ?? [],
@@ -423,6 +464,7 @@ export class HarnessAgent implements AcpAgent {
             );
         },
       );
+      this.recordUsage(request, result, promptStarted);
       await publishControls();
       await request.stream({
         type: "event",
@@ -433,6 +475,8 @@ export class HarnessAgent implements AcpAgent {
           data: { stopReason: result.stopReason },
         },
       });
+      for (const subagent of subagents.finish(result.stopReason))
+        await request.stream({ type: "event", event: subagent });
       if (result.stopReason !== "end_turn") {
         throw new HarnessError(
           "rejected",
@@ -452,9 +496,21 @@ export class HarnessAgent implements AcpAgent {
         type: "summary",
         finalResponse,
         threadId: client.sessionId,
+        // Where a copy made while a later turn runs ends: this turn's last
+        // assistant message.
+        ...(lastMessageId ? { lastMessageId } : {}),
       });
       fundedEnd = { status: "committed" };
     } catch (error) {
+      // Subagents the turn started must not stay "working" after it failed.
+      for (const subagent of subagents.finish(
+        this.interrupted ? "cancelled" : undefined,
+      ))
+        try {
+          await request.stream({ type: "event", event: subagent });
+        } catch {
+          // best effort: the turn is failing anyway
+        }
       fundedEnd = this.interrupted
         ? { status: "interrupted" }
         : {
@@ -530,6 +586,11 @@ export class HarnessAgent implements AcpAgent {
     this.interrupted = true;
     await this.client!.cancel();
     return true;
+  }
+
+  async hasBackgroundWork(): Promise<boolean> {
+    if (this.closed || !this.client) return false;
+    return await this.client.hasBackgroundWork();
   }
 
   async dispose(): Promise<void> {

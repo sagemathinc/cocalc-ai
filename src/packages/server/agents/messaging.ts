@@ -1,5 +1,9 @@
 import { acceptAgentRpc, acceptExternalAgentRpc } from "./rpc";
 import {
+  AGENT_RPC_ADMISSION_CAPACITY_CODE,
+  AGENT_RPC_ADMISSION_CAPACITY_MESSAGE,
+} from "@cocalc/conat/agents/rpc";
+import {
   parseExternalAgentSubject,
   externalAgentInbox,
 } from "@cocalc/conat/agents/external";
@@ -16,6 +20,7 @@ import { agentStore } from "./store";
 import { withOwnTurnStatus } from "@cocalc/conat/agents/agent-status";
 import { assertAgent, assertRun } from "./access";
 import { startAgentMessagingMaintenance } from "./maintenance";
+import { startClaudeUsageProbes } from "./claude-usage-probe";
 import { retireLegacyAgentMessagingAuthority } from "./session-cutover";
 import { withMemoryHome } from "./memory-home";
 import { agentSensorRequest } from "./sensors";
@@ -93,6 +98,9 @@ export async function startAgentMessaging(
     ? startAgentMessagingMaintenance()
     : undefined;
   const stopSensors = !external ? startSensorScheduler() : undefined;
+  const stopClaudeUsageProbes = !external
+    ? startClaudeUsageProbes()
+    : undefined;
   const subscription = await client.subscribe(
     external ? "agent-external.*.*" : "agent-messaging.*.*",
     {
@@ -137,8 +145,10 @@ export async function startAgentMessaging(
         const request = message.data;
         if (request?.version === 3) {
           if (activeRpc.size >= (binary ? 4 : 32)) {
+            // A fixed message and code only: callers may retry after a pause.
             await message.respond({
-              error: "agent RPC admission capacity reached",
+              error: AGENT_RPC_ADMISSION_CAPACITY_MESSAGE,
+              code: AGENT_RPC_ADMISSION_CAPACITY_CODE,
             });
             continue;
           }
@@ -187,6 +197,7 @@ export async function startAgentMessaging(
     closed = true;
     stopMaintenance?.();
     stopSensors?.();
+    stopClaudeUsageProbes?.();
     subscription.close();
     await requests;
     await Promise.allSettled(activeRpc);

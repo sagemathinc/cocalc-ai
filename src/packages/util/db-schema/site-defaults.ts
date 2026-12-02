@@ -86,6 +86,7 @@ export type SiteSettingsKeys =
   | "codex_notification_toast_enabled"
   | "codex_notification_browser_enabled"
   | "computers_enabled"
+  | "claude_subscription_runtime"
   | "google_vertexai_enabled"
   | "mistral_enabled"
   | "anthropic_enabled"
@@ -185,6 +186,7 @@ export type SiteSettingsKeys =
   | "project_hosts_funding_mode"
   | "project_hosts_gcp_surcharge_percent"
   | "project_hosts_nebius_surcharge_percent"
+  | "nebius_spot_headroom_percent"
   | "cloudflare_mode"
   | "automatic_project_archiving_enabled"
   | "automatic_project_archiving_report_only"
@@ -421,7 +423,9 @@ const PROJECT_HOSTS_FUNDING_MODES = [
   "site-funded",
 ] as const;
 export type ProjectHostsFundingMode =
-  "account-prepaid" | "account-postpaid" | "site-funded";
+  | "account-prepaid"
+  | "account-postpaid"
+  | "site-funded";
 
 const project_hosts_funding_mode_to_val: ToValFunc<ProjectHostsFundingMode> = (
   val?,
@@ -1654,6 +1658,15 @@ export const site_settings_conf: SiteSettings = {
     group: "AI & Agents",
     subgroup: "Computers",
   },
+  claude_subscription_runtime: {
+    name: "Claude Subscription Runtime",
+    desc: "Where Claude agents paid by a person's Claude subscription run. 'project': Claude Code runs in the project like Codex (its processes show in the project, MCP servers and skills work as configured there), and the subscription token stays on the host, swapped in by a relay. 'controller': the isolated controller container, with project access through CoCalc's tool bridge.",
+    default: "controller",
+    valid: ["controller", "project"],
+    tags: ["AI"],
+    group: "AI & Agents",
+    subgroup: "Claude",
+  },
   codex_notification_browser_enabled: {
     name: "Codex Browser Notifications",
     desc: "Allow privacy-safe native browser notifications for Codex attention and completion events. Users must also enable the channel and grant browser permission.",
@@ -1909,6 +1922,16 @@ export const site_settings_conf: SiteSettings = {
     desc: "Percentage markup applied to Nebius dedicated-host prices shown in the UI and used for dedicated-host billing. Use this to publish customer-facing prices at or above Nebius list pricing.",
     default: "0",
     valid: onlyNonnegFloat,
+    to_val: toFloat,
+    tags: ["Project Hosts", "Cloud", "Nebius", "Commercialization"],
+    group: "Compute / Project Hosts",
+    subgroup: "Billing",
+  },
+  nebius_spot_headroom_percent: {
+    name: "Dedicated VMs: Nebius Spot - Cap Headroom (%)",
+    desc: "A new Nebius Spot VM's price cap is Nebius's live spot price plus this percentage (default 20). The VM is billed at the cap plus the Nebius surcharge, and Nebius stops it if its spot price rises above the cap. More headroom means fewer price stops and a higher price. From 0 to 200.",
+    default: "20",
+    valid: (value) => onlyNonnegFloat(value) && toFloat(value) <= 200,
     to_val: toFloat,
     tags: ["Project Hosts", "Cloud", "Nebius", "Commercialization"],
     group: "Compute / Project Hosts",

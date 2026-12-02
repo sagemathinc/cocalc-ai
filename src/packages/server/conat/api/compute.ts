@@ -8,6 +8,7 @@ import {
   NEBIUS_SPOT_OFFERED,
   NEBIUS_SPOT_UNAVAILABLE_MESSAGE,
 } from "@cocalc/util/consts/nebius-spot";
+import { computeCallerAccountId } from "@cocalc/util/compute-agent-auth";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import type { ComputeProjectSshRequest } from "@cocalc/conat/inter-bay/api";
@@ -133,6 +134,11 @@ import { assertDedicatedHostAdmissionForAccount } from "@cocalc/server/project-h
 import type { DedicatedHostFundingMode } from "@cocalc/server/project-host/admission";
 import { estimateDedicatedHostRate } from "@cocalc/server/project-host/spend";
 import {
+  assertNebiusSpotFundingAllowed,
+  nebiusSpotRunningRate,
+  type NebiusSpotBilling,
+} from "@cocalc/server/compute/nebius-spot";
+import {
   GCP_WINDOWS_SERVER_LICENSE_USD_PER_VCPU_HOUR,
   getDedicatedHostSurchargeFraction,
   gcpMachineArchitecture,
@@ -224,9 +230,7 @@ function resolveComputeActor(
   },
   expectedProjectId?: string,
 ) {
-  const accountId = requireAccount(
-    opts.agent_auth?.account_id ?? opts.account_id,
-  );
+  const accountId = requireAccount(computeCallerAccountId(opts));
   if (opts.agent_auth) {
     const projectId = expectedProjectId ?? `${opts.project_id ?? ""}`.trim();
     if (!projectId || opts.agent_auth.project_id !== projectId) {
@@ -1115,12 +1119,30 @@ export async function createVm(
   const authorizedFallbackHours = allowOnDemandFallback ? 24 : 0;
   const id = randomUUID();
   const settings = await getServerSettings();
+  assertNebiusSpotFundingAllowed({
+    provider,
+    pricing_model: pricingModel,
+    course_funded: fundingSource != null,
+  });
+  // Nebius Spot is max-price only (#684): its rate comes from a live quote and
+  // the VM's cap, never the daily catalog's spot price.
+  let nebiusSpot: NebiusSpotBilling | undefined;
+  let customerSpot = customerSpotRate;
+  if (provider === "nebius" && pricingModel === "spot") {
+    const priced = await nebiusSpotRunningRate({
+      rate_input: rateInput,
+      on_demand_rate: customerOnDemandRate,
+      settings,
+    });
+    customerSpot = priced.rate;
+    nebiusSpot = priced.spot;
+  }
   // The database keeps both rates on every VM. For an on-demand-only Nebius
   // shape, use the on-demand rate as the inert Spot placeholder; admission
   // above still rejects selecting Spot for that machine.
   const spotRate = rateWithProviderCost(
     provider,
-    customerSpotRate ?? customerOnDemandRate,
+    customerSpot ?? customerOnDemandRate,
     settings,
   );
   const onDemandRate = rateWithProviderCost(
@@ -1290,6 +1312,7 @@ export async function createVm(
             on_demand: onDemandRate,
           },
           stopped_rate: stoppedRate,
+          ...(nebiusSpot ? { nebius_spot: nebiusSpot } : {}),
         },
       },
     },
@@ -1587,9 +1610,7 @@ async function resizeVolumeLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
-  const accountId = requireAccount(
-    opts.agent_auth?.account_id ?? opts.account_id,
-  );
+  const accountId = requireAccount(computeCallerAccountId(opts));
   const config = await getComputeVmConfig();
   requireComputeVmCreateAllowed(config, accountId);
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
@@ -1745,9 +1766,7 @@ async function setVolumeFundingModeLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
-  const accountId = requireAccount(
-    opts.agent_auth?.account_id ?? opts.account_id,
-  );
+  const accountId = requireAccount(computeCallerAccountId(opts));
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
   if (hasCourseVolumeFunding(volume))
     throw new Error(
@@ -1824,9 +1843,7 @@ async function deleteVolumeLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
-  const accountId = requireAccount(
-    opts.agent_auth?.account_id ?? opts.account_id,
-  );
+  const accountId = requireAccount(computeCallerAccountId(opts));
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
   const { actorKind } = resolveComputeActor(opts, volume.project_id ?? "");
   await authorizeComputeMutation({
@@ -2575,9 +2592,7 @@ async function requestState(opts: {
   stop_after_minutes?: number | null;
   agent_auth?: ComputeAgentAuth;
 }) {
-  const accountId = requireAccount(
-    opts.agent_auth?.account_id ?? opts.account_id,
-  );
+  const accountId = requireAccount(computeCallerAccountId(opts));
   if (opts.desired_state === "running") {
     requireComputeVmStartAllowed(await getComputeVmConfig(), accountId);
   }
@@ -2705,9 +2720,7 @@ async function setVmTtlLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
-  const accountId = requireAccount(
-    opts.agent_auth?.account_id ?? opts.account_id,
-  );
+  const accountId = requireAccount(computeCallerAccountId(opts));
   const config = await getComputeVmConfig();
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
@@ -2833,9 +2846,7 @@ async function setVmFundingModeLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
-  const accountId = requireAccount(
-    opts.agent_auth?.account_id ?? opts.account_id,
-  );
+  const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   denyCourseVmMutation(vm, "Funding source change");
@@ -2936,9 +2947,7 @@ async function setVmMachineTypeLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
-  const accountId = requireAccount(
-    opts.agent_auth?.account_id ?? opts.account_id,
-  );
+  const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   denyCourseVmMutation(vm, "Machine or pricing change");
@@ -3038,9 +3047,21 @@ async function setVmMachineTypeLocal(opts: {
     );
   }
   const settings = await getServerSettings();
+  // a Nebius Spot VM gets a new cap for its new machine (#684)
+  let nebiusSpot: NebiusSpotBilling | undefined;
+  let customerSpot = customerSpotRate;
+  if (vm.provider === "nebius" && vm.desired_pricing_model === "spot") {
+    const priced = await nebiusSpotRunningRate({
+      rate_input: rateInput,
+      on_demand_rate: customerOnDemandRate,
+      settings,
+    });
+    customerSpot = priced.rate;
+    nebiusSpot = priced.spot;
+  }
   const spotRate = rateWithProviderCost(
     vm.provider,
-    customerSpotRate ?? customerOnDemandRate,
+    customerSpot ?? customerOnDemandRate,
     settings,
   );
   const onDemandRate = rateWithProviderCost(
@@ -3106,6 +3127,8 @@ async function setVmMachineTypeLocal(opts: {
           on_demand: onDemandRate,
         },
         stopped_rate: stoppedRate,
+        // a cap from the previous machine no longer matches the Spot rate
+        nebius_spot: nebiusSpot,
       },
     },
   }))!;
@@ -3136,9 +3159,7 @@ async function setVmPricingModelLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
-  const accountId = requireAccount(
-    opts.agent_auth?.account_id ?? opts.account_id,
-  );
+  const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (vm.state !== "stopped" || vm.desired_state !== "stopped") {
@@ -3165,9 +3186,52 @@ async function setVmPricingModelLocal(opts: {
   ) {
     throw new Error(`machine '${vm.machine_type}' does not support Spot`);
   }
+  // Switching a stopped Nebius VM to Spot sets a new cap and Spot rate from a
+  // live quote (#684); the stored Spot rate may be the daily catalog's.
+  let nebiusSpotUpdate:
+    | { spot_hourly_price: string; metadata: ComputeVmRow["metadata"] }
+    | undefined;
+  if (opts.pricing_model === "spot" && vm.provider === "nebius") {
+    const onDemand = vm.metadata?.billing?.running_rates?.on_demand;
+    if (!onDemand) {
+      throw new Error(`pricing is unavailable for '${vm.machine_type}'`);
+    }
+    const settings = await getServerSettings();
+    const priced = await nebiusSpotRunningRate({
+      rate_input: {
+        provider: "nebius",
+        region: vm.region,
+        zone: vm.zone,
+        machine_type: vm.machine_type,
+        provider_platform: vm.provider_spec?.platform,
+        gpu_type: vm.gpu_type ?? undefined,
+        gpu_count: vm.gpu_count,
+        disk_gb: vm.boot_disk_gb,
+        disk_type: defaultComputeVolumeDiskType("nebius"),
+        operating_system: vm.operating_system,
+      },
+      on_demand_rate: onDemand,
+      settings,
+    });
+    const spotRate = rateWithProviderCost("nebius", priced.rate, settings);
+    nebiusSpotUpdate = {
+      spot_hourly_price: `${spotRate.hourly_cost_usd}`,
+      metadata: {
+        ...vm.metadata,
+        billing: {
+          ...vm.metadata?.billing,
+          running_rates: {
+            ...vm.metadata?.billing?.running_rates,
+            spot: spotRate,
+          },
+          nebius_spot: priced.spot,
+        },
+      },
+    };
+  }
   const hourlyRate = Number(
     opts.pricing_model === "spot"
-      ? vm.spot_hourly_price
+      ? (nebiusSpotUpdate?.spot_hourly_price ?? vm.spot_hourly_price)
       : vm.on_demand_hourly_price,
   );
   if (!Number.isFinite(hourlyRate) || hourlyRate < 0) {
@@ -3190,6 +3254,7 @@ async function setVmPricingModelLocal(opts: {
     require_fresh_auth: true,
   });
   const next = (await updateComputeVm(vm.id, {
+    ...(nebiusSpotUpdate ?? {}),
     desired_pricing_model: opts.pricing_model,
     effective_pricing_model: opts.pricing_model,
     spot_recovery_state: { phase: "idle" },
@@ -3217,9 +3282,7 @@ async function deleteVmLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
-  const accountId = requireAccount(
-    opts.agent_auth?.account_id ?? opts.account_id,
-  );
+  const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   await authorizeComputeMutation({

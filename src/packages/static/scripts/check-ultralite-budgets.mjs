@@ -274,7 +274,7 @@ const surfaces = [
   {
     label: "Codex chat",
     chunks: [...initial, ...workspace, ...chat],
-    max: 600 * KiB,
+    max: 604 * KiB,
   },
   {
     label: "Codex chat with mathematics",
@@ -329,7 +329,11 @@ const surfaces = [
     // collaborator" guide (#1243) brings it to 335.8 KiB, and markdown-it
     // 14.3.3 (#1291, a security fix) to 336.0 KiB. The Jupyter notebook
     // security guide (Trust switch removal) brings it to about 342.4 KiB.
-    max: 345 * KiB,
+    // "How long a verification lasts" (#1550) brings it to 345.1 KiB, and the
+    // guide to Claude subscriptions run in the project (#1590) to 348.0 KiB.
+    // Pending agent and Claude Code documentation updates need about 3.4 KiB
+    // more; allow 353 KiB.
+    max: 353 * KiB,
   },
   {
     label: "minimal project settings",

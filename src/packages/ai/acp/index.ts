@@ -19,14 +19,17 @@ export type {
 } from "./adapters";
 
 export { EchoAgent, echoAgent } from "./echo";
+export { agentBaseEnv } from "./agent-env";
 export { assertSameTurnPrincipal } from "./turn-principal";
 export {
   CODEX_ACP_RECOVERY_ERROR_CODE,
   CodexAppServerAgent,
   forkCodexAppServerSession,
   getCodexAppServerAccountStatus,
+  setCodexRateLimitRecorder,
   type CodexAcpRecoveryErrorCode,
   type CodexAppServerAccountStatus,
+  type CodexRateLimitReport,
 } from "./codex-app-server";
 export {
   findSessionFile,
@@ -62,6 +65,11 @@ export {
   type CodexSiteKeyCheckPhase,
 } from "./codex-site-key-governor";
 export { codexAuthJsonToAppServerLogin } from "./codex-auth-json";
+export {
+  recordAgentTurnUsage,
+  setAgentTurnUsageRecorder,
+  type AgentTurnUsageRecorder,
+} from "./turn-usage";
 export {
   TURN_MENTION_FILE_ENV,
   turnMentionFilePath,

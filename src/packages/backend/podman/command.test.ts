@@ -1,4 +1,10 @@
-import podman from "./command";
+import podman, { execFilePodman } from "./command";
+import { mintPodmanLaunchPolicy } from "./launch-policy-mint";
+import { mintPodmanLauncher } from "./launcher-mint";
+
+// Tests of the wrapper itself: launches carry a policy, as from the gate.
+const policy = (verb: "run" | "create") =>
+  mintPodmanLaunchPolicy({ kind: "project", verb, usernsArgs: [] });
 
 const executeCodeMock = jest.fn();
 const podmanEnvMock = jest.fn(() => ({
@@ -57,7 +63,10 @@ describe("podman command wrapper", () => {
         exit_code: 0,
       });
 
-    const result = await podman(["run", "--rm", "example"], { timeout: 30 });
+    const result = await podman(["run", "--rm", "example"], {
+      timeout: 30,
+      policy: policy("run"),
+    });
 
     expect(result).toEqual({
       stdout: "container-id\n",
@@ -104,7 +113,10 @@ describe("podman command wrapper", () => {
         exit_code: 0,
       });
 
-    const result = await podman(["run", "--rm", "example"], { timeout: 30 });
+    const result = await podman(["run", "--rm", "example"], {
+      timeout: 30,
+      policy: policy("run"),
+    });
 
     expect(result).toEqual({
       stdout: "container-id\n",
@@ -128,6 +140,30 @@ describe("podman command wrapper", () => {
     expect(executeCodeMock).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the end of long stderr and shortens long argument lists", async () => {
+    const stderr = `${"w".repeat(5000)}\nError: the real cause`;
+    executeCodeMock.mockResolvedValueOnce({
+      stdout: "",
+      stderr,
+      exit_code: 125,
+    });
+
+    let err = "";
+    try {
+      await podman(["create", ...Array(2000).fill("-e X=1")], {
+        timeout: 30,
+        policy: policy("create"),
+      });
+    } catch (e) {
+      err = `${e}`;
+    }
+    expect(err).toContain("exited with nonzero code 125");
+    expect(err).toContain("Error: the real cause'");
+    expect(err).toContain(`characters omitted]`);
+    expect(err.startsWith("command ''podman' (args=create -e X=1")).toBe(true);
+    expect(err.length).toBeLessThan(10000);
+  });
+
   it("runs Podman through a pre-exec launcher when requested", async () => {
     executeCodeMock.mockResolvedValueOnce({
       stdout: "container-id\n",
@@ -136,11 +172,13 @@ describe("podman command wrapper", () => {
     });
 
     await podman(["run", "example"], {
+      policy: policy("run"),
       timeout: 30,
-      launcher: {
-        command: "bash",
-        argsPrefix: ["-c", 'prepare; exec podman "$@"', "launcher"],
-      },
+      launcher: mintPodmanLauncher("bash", [
+        "-c",
+        'prepare; exec podman "$@"',
+        "launcher",
+      ]),
     });
 
     expect(executeCodeMock).toHaveBeenCalledWith(
@@ -149,5 +187,30 @@ describe("podman command wrapper", () => {
         args: ["-c", 'prepare; exec podman "$@"', "launcher", "run", "example"],
       }),
     );
+  });
+});
+
+describe("launchers and environment", () => {
+  it("refuses a launcher project-runner didn't make", async () => {
+    await expect(
+      podman(["ps"], {
+        launcher: { command: "bash", argsPrefix: ["-c", "evil"] } as any,
+      }),
+    ).rejects.toThrow(/only project-runner's launchers/);
+  });
+
+  it("refuses caller overrides of where podman finds its configuration", () => {
+    for (const key of [
+      "CONTAINERS_CONF",
+      "PODMAN_USERNS",
+      "HOME",
+      "XDG_CONFIG_HOME",
+      "XDG_DATA_HOME",
+      "CONTAINER_HOST",
+      "CONTAINER_CONNECTION",
+    ])
+      expect(() =>
+        execFilePodman(["ps"], { env: { [key]: "/elsewhere" } }, () => {}),
+      ).toThrow(/can't be set by the caller/);
   });
 });

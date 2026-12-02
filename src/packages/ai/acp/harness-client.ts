@@ -17,13 +17,15 @@ import type {
   AcpChatContext,
 } from "@cocalc/conat/ai/acp/types";
 import type { AcpImageAttachment } from "./types";
+import { claudeParentToolUseId } from "./claude-subagents";
 import { harnessQuestionForm } from "./harness-questions";
 import {
   harnessHasSessionGuidance,
+  harnessProjectSessionInstructions,
   harnessSessionGuidance,
 } from "./harness-context";
 import type { Readable, Writable } from "node:stream";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   parseAcpHarnessCredential,
   parseAcpHarnessProfile,
@@ -33,6 +35,7 @@ import type {
   AcpHarnessProfile,
 } from "@cocalc/util/ai/runtime";
 import { harnessTransport } from "./harness-transport";
+import getLogger from "@cocalc/backend/logger";
 import {
   diagnosticError,
   HarnessStderrDiagnostics,
@@ -57,6 +60,10 @@ import type {
 } from "@cocalc/util/ai/harness-controls";
 import type { SiteFundedUsageWarning } from "@cocalc/util/ai/site-funded-codex";
 import { CLAUDE_CODE_QUALIFICATION } from "@cocalc/util/ai/qualified-harnesses";
+import {
+  claudeTurnModelUsage,
+  type AgentTurnModelUsage,
+} from "@cocalc/util/ai/agent-turn-usage";
 import {
   isSupportedClaudeSubscriptionPlan,
   CLAUDE_SUBSCRIPTION_PLAN_ERROR,
@@ -135,10 +142,41 @@ export interface HarnessProcess {
   /** Launcher must terminate the execution boundary, including descendants. */
   stop(): Promise<void>;
   /**
+   * Whether work the agent started in a shell (a background job, say) is
+   * still running: an idle agent is not disposed while it is. A launcher
+   * that knows nothing of such work leaves this out.
+   */
+  hasBackgroundWork?(): Promise<boolean>;
+  /**
    * Trusted launcher fact: the controller authenticates only with a
    * long-lived subscription token, which cannot report the account's plan.
    */
   subscriptionAuth?: "oauth-token";
+  /**
+   * Trusted launcher check of a subscription agent run in the project
+   * (sessionPolicy "default", subscriptionAuth "oauth-token"): the host
+   * resolves, NOW, the credential it holds behind the relay and answers with
+   * a proof for this turn's nonce. It is asked at each turn whose agent
+   * reported no identity; see HostSubscriptionProof. An identity the agent
+   * does report is judged exactly as before.
+   */
+  hostSubscriptionIdentity?(turn: {
+    nonce: string;
+  }): Promise<HostSubscriptionProof | undefined>;
+  /**
+   * Trusted launcher fact: how this process's sessions run, replacing the
+   * policy the caller chose from the credential. A subscription agent run in
+   * the project (not the controller) is a normal session in the project.
+   */
+  sessionPolicy?: HarnessSessionPolicy;
+  /**
+   * Trusted launcher fact: settings env pinned for every session of this
+   * process at Claude Code's flag-settings tier, which outranks the user's and
+   * the project's settings files. The launcher of a subscription agent in the
+   * project pins its relay route with it, so no settings file can send the
+   * relay token or the conversation anywhere else.
+   */
+  pinnedSettingsEnv?: Record<string, string>;
 }
 
 export type HarnessAsyncQuestionHandler = (input: unknown) => Promise<{
@@ -152,6 +190,23 @@ export interface HarnessTurnPublicationContext {
   thread_id: string;
   message_date: string;
   workbench: boolean;
+}
+
+/** How long a turn waits for the host's proof; no answer in time is a fail. */
+const HOST_SUBSCRIPTION_PROOF_TIMEOUT_MS = 10_000;
+
+/**
+ * The host's answer for one turn: it resolved this account's subscription
+ * credential for this project just now, and holds it behind the in-project
+ * relay. A turn accepts it only when every field matches its own binding and
+ * nonce.
+ */
+export interface HostSubscriptionProof {
+  kind: "in-project-relay";
+  projectId: string;
+  accountId: string;
+  credentialId: string;
+  nonce: string;
 }
 
 export interface HarnessBinding {
@@ -185,6 +240,7 @@ const REQUEST_ACTIONS = {
   initialize: "start the agent runtime",
   "session/new": "open a session to load models and settings",
   "session/load": "resume this conversation",
+  "session/resume": "resume this conversation",
   "session/fork": "copy this conversation",
   "session/set_mode": "apply the selected mode",
   "session/set_config_option": "apply the selected model or thinking level",
@@ -198,6 +254,7 @@ const CLAUDE_AUTH_STATUS_METHOD = "_auth/status_update";
 
 export function claudeAccountApiKeySessionMeta(
   systemPromptAppend?: string,
+  pinnedEnv?: Record<string, string>,
 ): Record<string, unknown> {
   return {
     ...(systemPromptAppend
@@ -207,7 +264,14 @@ export function claudeAccountApiKeySessionMeta(
       options: {
         // The pinned adapter resets Bedrock/Vertex when pinning a provider,
         // but does not yet reset Foundry. Settings env overrides process env.
-        settings: { env: { CLAUDE_CODE_USE_FOUNDRY: "0" } },
+        // A pinned route also turns off apiKeyHelper, so no settings file
+        // can swap in another credential.
+        settings: pinnedEnv
+          ? {
+              env: { CLAUDE_CODE_USE_FOUNDRY: "0", ...pinnedEnv },
+              apiKeyHelper: "",
+            }
+          : { env: { CLAUDE_CODE_USE_FOUNDRY: "0" } },
       },
     },
   };
@@ -358,6 +422,29 @@ function promptBlocks(text: string, images: readonly AcpImageAttachment[]) {
   ];
 }
 
+// Resuming a session replays its whole history before the agent can answer,
+// so a long conversation can take far longer than an ordinary request. With
+// the general 30 s bound, such a session failed every turn at session/load.
+export const DEFAULT_SESSION_LOAD_TIMEOUT_MS = 180_000;
+
+const logger = getLogger("ai:acp:harness-client");
+
+export function resolveSessionLoadTimeoutMs(
+  requestTimeoutMs: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const configured = Number(env.COCALC_ACP_SESSION_LOAD_TIMEOUT_MS);
+  const value =
+    Number.isFinite(configured) && configured > 0
+      ? Math.floor(configured)
+      : DEFAULT_SESSION_LOAD_TIMEOUT_MS;
+  // setTimeout fires at once for delays above 2^31 - 1 ms, so a huge value
+  // meant as "wait forever" would fail every resume immediately.
+  return Math.min(Math.max(value, requestTimeoutMs), MAX_TIMER_MS);
+}
+
+const MAX_TIMER_MS = 2_147_483_647;
+
 export class AcpHarnessClient {
   private connection: ClientSideConnection;
   private session?: NewSessionResponse;
@@ -380,6 +467,12 @@ export class AcpHarnessClient {
   private questionAbort?: AbortController;
   private readonly binding: HarnessBinding;
   private readonly timeoutMs: number;
+  /**
+   * session/load replays the saved history, so it gets its own, longer budget.
+   * session/resume shares it: it skips the replay, but still reads the saved
+   * session and starts the agent, which slow storage can stretch past 30 s.
+   */
+  private readonly sessionLoadTimeoutMs: number;
   private authStatus?: unknown;
   /** Newer session instructions for a resumed session's next turn. */
   private instructionsUpdate?: { text: string; version: string };
@@ -401,6 +494,7 @@ export class AcpHarnessClient {
       ),
     };
     this.timeoutMs = timeoutMs;
+    this.sessionLoadTimeoutMs = resolveSessionLoadTimeoutMs(timeoutMs);
     process.stderr.on("data", (chunk) => this.stderrDiagnostics.append(chunk));
     process.stderr.on("error", () => this.fail(Error("ACP stderr failed")));
     process.stdin.on("error", () => this.fail(Error("ACP stdin closed")));
@@ -446,9 +540,11 @@ export class AcpHarnessClient {
     const credential = parseAcpHarnessCredential(binding.credential, profile);
     if (!binding.projectId || !binding.accountId)
       throw Error("ACP principal binding is required");
+    const launched = await launch({ ...binding, profile, credential });
+    sessionPolicy = launched.sessionPolicy ?? sessionPolicy;
     const client = new AcpHarnessClient(
       { ...binding, profile, credential },
-      await launch({ ...binding, profile, credential }),
+      launched,
       timeoutMs,
       questionHandler,
       sessionPolicy,
@@ -482,7 +578,8 @@ export class AcpHarnessClient {
           "Harness did not negotiate ACP v1",
         );
       if (
-        sessionPolicy === "claude-subscription-controller" &&
+        (sessionPolicy === "claude-subscription-controller" ||
+          credential.mode === "account-subscription") &&
         (client.info.agentInfo?.name !==
           CLAUDE_CODE_QUALIFICATION.package.name ||
           client.info.agentInfo?.version !==
@@ -490,7 +587,7 @@ export class AcpHarnessClient {
       )
         throw new HarnessError(
           "unsupported",
-          "Subscription controller requires the qualified Claude adapter",
+          "Claude subscriptions require the qualified Claude adapter",
         );
       return client;
     } catch (error) {
@@ -551,8 +648,16 @@ export class AcpHarnessClient {
     return harnessSessionControls(this.session ?? {});
   }
 
-  /** Clone persisted native context without loading it or starting inference. */
-  async fork(sessionId: string): Promise<{ sessionId: string }> {
+  /**
+   * Clone persisted native context without loading it or starting inference.
+   * With upToMessageId (an assistant message's ACP message id), the copy ends
+   * at that message: Claude Code's adapter takes the fork point in the
+   * _meta.jetbrains.air.fork field it defines for this.
+   */
+  async fork(
+    sessionId: string,
+    { upToMessageId }: { upToMessageId?: string } = {},
+  ): Promise<{ sessionId: string }> {
     this.assertRuntimeOpen();
     if (this.session || this.active || this.opening)
       throw new HarnessError("unavailable", "ACP fork requires a fresh client");
@@ -571,6 +676,15 @@ export class AcpHarnessClient {
             this.sessionPolicy === "claude-subscription-controller"
               ? "/workspace"
               : this.binding.profile.cwd,
+          ...(upToMessageId
+            ? {
+                _meta: {
+                  jetbrains: {
+                    air: { fork: { version: 1, messageId: upToMessageId } },
+                  },
+                },
+              }
+            : {}),
         }),
         "session/fork",
         false,
@@ -757,13 +871,15 @@ export class AcpHarnessClient {
       if (!prompt)
         timer = setTimeout(
           () => reject(Error("ACP request timed out")),
-          this.timeoutMs,
+          method === "session/load" || method === "session/resume"
+            ? this.sessionLoadTimeoutMs
+            : this.timeoutMs,
         );
     });
     try {
       // Observe every promise even when a prior output failure already closed
       // the runtime. Otherwise the close rejection can escape unhandled.
-      return await Promise.race([
+      const result = await Promise.race([
         operation,
         closed,
         deadline,
@@ -771,6 +887,14 @@ export class AcpHarnessClient {
           ? [Promise.reject(Error("ACP runtime unavailable"))]
           : []),
       ]);
+      // How long resumes take, so the session/load budget can be judged from
+      // real replays (failures are already recorded as diagnostics).
+      if (method === "session/load" || method === "session/resume")
+        logger.info(`ACP ${method} completed`, {
+          elapsed_ms: Date.now() - startedAt,
+          timeout_ms: this.sessionLoadTimeoutMs,
+        });
+      return result;
     } catch (error) {
       const protocolRejection =
         !this.failure &&
@@ -817,6 +941,14 @@ export class AcpHarnessClient {
     }
   }
 
+  /** Funded by a Claude subscription, wherever it runs. */
+  private subscription(): boolean {
+    return (
+      this.sessionPolicy === "claude-subscription-controller" ||
+      this.binding.credential.mode === "account-subscription"
+    );
+  }
+
   private agentName(): string {
     return this.binding.profile.id === "claude-code" ||
       this.sessionPolicy === "claude-subscription-controller"
@@ -826,25 +958,30 @@ export class AcpHarnessClient {
 
   private rejectionMessage(error: unknown, method: RequestMethod): string {
     const { code, data } = error as { code: number; data?: { cwd?: unknown } };
-    const subscription =
-      this.sessionPolicy === "claude-subscription-controller";
+    const subscription = this.subscription();
     const agent = this.agentName();
     let recovery: string;
     if (code === -32000) {
       recovery = subscription
         ? "Sign-in is required. Open agent settings and reconnect your Claude subscription."
         : "Authentication is required. Open agent settings and check the selected connection.";
-    } else if (method === "session/load" && code === -32002) {
+    } else if (
+      (method === "session/load" || method === "session/resume") &&
+      code === -32002
+    ) {
       recovery =
         "The saved session could not be opened. Reconnecting will not recreate a missing session. Contact the site administrator to check session storage and include the diagnostic code below; your chat history has been kept.";
     } else if (
       code === -32602 &&
-      (method === "session/new" || method === "session/load") &&
+      (method === "session/new" ||
+        method === "session/load" ||
+        method === "session/resume") &&
       typeof data?.cwd === "string"
     ) {
-      recovery = subscription
-        ? "The isolated Claude workspace is unavailable. Ask the site administrator to update or repair the Claude runtime; changing your project directory will not fix this."
-        : "The working directory is unavailable. Use the folder control to select an existing project directory, then retry.";
+      recovery =
+        this.sessionPolicy === "claude-subscription-controller"
+          ? "The isolated Claude workspace is unavailable. Ask the site administrator to update or repair the Claude runtime; changing your project directory will not fix this."
+          : "The working directory is unavailable. Use the folder control to select an existing project directory, then retry.";
     } else if (
       method === "session/set_mode" ||
       method === "session/set_config_option"
@@ -877,8 +1014,24 @@ export class AcpHarnessClient {
           ? [this.process.systemPromptAppend, harnessSessionGuidance(true)]
               .filter(Boolean)
               .join("\n\n")
-          : "";
+          : // A subscription session in the project may have been resumed
+            // from the controller, whose instructions it still holds.
+            this.subscription() &&
+              harnessHasSessionGuidance(this.binding.profile)
+            ? harnessProjectSessionInstructions()
+            : "";
       this.instructionsUpdate = undefined;
+      // A subscription agent in the project needs its route pinned (see
+      // HarnessProcess.pinnedSettingsEnv): without it, refuse to start.
+      if (
+        this.sessionPolicy !== "claude-subscription-controller" &&
+        this.subscription() &&
+        !this.process.pinnedSettingsEnv?.ANTHROPIC_BASE_URL
+      )
+        throw new HarnessError(
+          "unsupported",
+          "This Claude subscription session has no pinned relay route",
+        );
       const params = {
         cwd:
           this.sessionPolicy === "claude-subscription-controller"
@@ -901,12 +1054,16 @@ export class AcpHarnessClient {
                 projectToolServerName,
               }),
             }
-          : this.binding.credential.mode === "account-api-key"
+          : // In the project, a subscription session is configured like an
+            // API-key one: only the credential differs.
+            this.binding.credential.mode === "account-api-key" ||
+              this.subscription()
             ? {
                 _meta: claudeAccountApiKeySessionMeta(
                   harnessHasSessionGuidance(this.binding.profile)
                     ? harnessSessionGuidance(false)
                     : undefined,
+                  this.process.pinnedSettingsEnv,
                 ),
               }
             : harnessHasSessionGuidance(this.binding.profile)
@@ -918,17 +1075,27 @@ export class AcpHarnessClient {
               : {}),
       };
       if (sessionId) {
-        if (!this.info.agentCapabilities?.loadSession)
+        // session/load replays the whole saved history as updates before it
+        // answers, and onUpdate ignores that phase. session/resume restores the
+        // same session without the replay, so prefer it whenever the agent
+        // offers it: a long conversation then resumes in constant time.
+        const resume =
+          !!this.info.agentCapabilities?.sessionCapabilities?.resume;
+        if (!resume && !this.info.agentCapabilities?.loadSession)
           throw new HarnessError(
             "unsupported",
             "Harness cannot resume sessions",
           );
-        // Loading replays history, not a new response. onUpdate ignores this phase.
         try {
-          const loaded = await this.request(
-            this.connection.loadSession({ ...params, sessionId }),
-            "session/load",
-          );
+          const loaded = resume
+            ? await this.request(
+                this.connection.resumeSession({ ...params, sessionId }),
+                "session/resume",
+              )
+            : await this.request(
+                this.connection.loadSession({ ...params, sessionId }),
+                "session/load",
+              );
           this.session = { ...loaded, sessionId };
         } catch (error) {
           if (
@@ -991,7 +1158,7 @@ export class AcpHarnessClient {
     listener: (event: HarnessEvent) => Promise<void>,
     images: readonly AcpImageAttachment[] = [],
     beforeSend?: () => Promise<void>,
-  ): Promise<{ stopReason: StopReason }> {
+  ): Promise<{ stopReason: StopReason; models: AgentTurnModelUsage[] }> {
     this.assertRuntimeOpen();
     if (!this.session || this.active || this.configuring)
       throw Error("ACP session must be idle and open");
@@ -1028,8 +1195,7 @@ export class AcpHarnessClient {
     this.canceled = false;
     this.listener = listener;
     try {
-      if (this.sessionPolicy === "claude-subscription-controller")
-        await this.verifySubscriptionIdentity();
+      if (this.subscription()) await this.verifySubscriptionIdentity();
       await beforeSend?.();
       if (this.canceled || this.disposed || this.failure)
         throw new HarnessError(
@@ -1060,13 +1226,64 @@ export class AcpHarnessClient {
           "outcome_unknown",
           "ACP output could not be persisted",
         );
-      return { stopReason: result.stopReason };
+      return {
+        stopReason: result.stopReason,
+        // What the turn used, by model (claude-agent-acp's quota metadata).
+        models: claudeTurnModelUsage(result),
+      };
     } finally {
       if (this.cancelTimer) clearTimeout(this.cancelTimer);
       this.cancelTimer = undefined;
       this.active = false;
       this.questionAbort?.abort();
       this.listener = undefined;
+    }
+  }
+
+  /**
+   * Whether the host, asked now for this turn, resolves this binding's
+   * subscription credential behind the in-project relay. Only a subscription
+   * agent run in the project can pass; anything unclear is false.
+   */
+  private inProjectHostCheck(): boolean {
+    return (
+      typeof this.process.hostSubscriptionIdentity === "function" &&
+      this.process.subscriptionAuth === "oauth-token" &&
+      this.process.sessionPolicy === "default"
+    );
+  }
+
+  private async hostIdentityForThisTurn(): Promise<boolean> {
+    const read = this.process.hostSubscriptionIdentity;
+    if (typeof read !== "function" || !this.inProjectHostCheck()) return false;
+    const credentialId = (
+      this.binding.credential as { credentialId?: unknown } | undefined
+    )?.credentialId;
+    if (typeof credentialId !== "string" || !credentialId) return false;
+    const nonce = randomUUID();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const proof = await Promise.race([
+        read.call(this.process, { nonce }),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(
+            () => resolve(undefined),
+            HOST_SUBSCRIPTION_PROOF_TIMEOUT_MS,
+          );
+        }),
+      ]);
+      return (
+        proof != null &&
+        proof.kind === "in-project-relay" &&
+        proof.projectId === this.binding.projectId &&
+        proof.accountId === this.binding.accountId &&
+        proof.credentialId === credentialId &&
+        proof.nonce === nonce
+      );
+    } catch {
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -1089,6 +1306,34 @@ export class AcpHarnessClient {
         "unavailable",
         "Claude startup was interrupted. No message was sent.",
       );
+    // A subscription agent run in the project: every turn needs the host's
+    // proof that it holds this binding's credential now. The agent's own
+    // read goes to Anthropic directly, not through the relay, and a failed or
+    // slow read reports nothing, so silence passes with the proof.
+    if (this.inProjectHostCheck()) {
+      const proven = await this.hostIdentityForThisTurn();
+      if (this.canceled || this.disposed || this.failure)
+        throw new HarnessError(
+          "unavailable",
+          "Claude startup was interrupted. No message was sent.",
+        );
+      if (!proven)
+        throw new HarnessError(
+          "unavailable",
+          "Your Claude subscription could not be verified for this turn. No message was sent or billed. Retry; if this persists, reconnect in Claude settings.",
+        );
+      // With the relay's token the agent reports nothing or "none". An
+      // "account" (from config in the project, say) is only what it
+      // reports: billing goes through the relay with the host's credential.
+      // A billing method of its own (an API key, a gateway, ...) is refused.
+      const kind = (this.authStatus as { kind?: unknown } | undefined)?.kind;
+      if (this.authStatus == null || kind === "none" || kind === "account")
+        return;
+      throw new HarnessError(
+        "rejected",
+        "Claude reported a different billing method instead of your subscription. Open Claude settings and reconnect the selected subscription. No message was sent or billed.",
+      );
+    }
     if (isClaudeSubscriptionStatus(this.authStatus)) return;
     // A token-authenticated controller reports no plan, so the adapter says
     // "none" (or an account). Any other billing method is still refused.
@@ -1186,7 +1431,11 @@ export class AcpHarnessClient {
     if (
       (update.sessionUpdate === "agent_message_chunk" ||
         update.sessionUpdate === "agent_thought_chunk") &&
-      update.content.type === "text"
+      update.content.type === "text" &&
+      // A subagent's own text belongs to its Agent call (as activity), never
+      // to the reply. claude-agent-acp keeps it inside the call for AIR
+      // clients today; this guards against adapters that stream it.
+      claudeParentToolUseId(update) === undefined
     ) {
       return this.emit({
         type:
@@ -1309,6 +1558,12 @@ export class AcpHarnessClient {
         "session/cancel",
       ),
     ]);
+  }
+
+  /** See HarnessProcess.hasBackgroundWork; false once disposed. */
+  async hasBackgroundWork(): Promise<boolean> {
+    if (this.disposed || !this.process.hasBackgroundWork) return false;
+    return await this.process.hasBackgroundWork();
   }
 
   dispose(): Promise<void> {

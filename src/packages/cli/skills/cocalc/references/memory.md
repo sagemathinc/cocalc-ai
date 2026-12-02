@@ -41,7 +41,9 @@ cocalc project chat memory write <name> --description "<one line>" --stdin \
   [--expect-revision <revision>] [--expires 7d|never]
 cocalc project chat memory move <name> <namespace|global|agent> [--expect-revision <revision>]
 cocalc project chat memory delete <name> [--expect-revision <revision>]
-cocalc project chat memory namespaces
+cocalc project chat memory delete <name> <name>...   # or --stdin: "<name> [revision]" lines
+cocalc project chat memory prune --expiring-within 14d [--unused-for 30d] --dry-run
+cocalc project chat memory namespaces                # also: memory stats
 cocalc project chat memory export [--out notes.md]
 ```
 
@@ -51,9 +53,12 @@ cocalc project chat memory export [--out notes.md]
   exactly one. Write `global/<name>` for facts that apply everywhere, such as
   the user's general preferences. In a project with namespaces, every name
   comes back in full (`global/name` too): use names as listed.
-- Memory keeps up to 2,000 notes, 500 per namespace (the global notes count
-  as one) and 100 in each agent's own scope; `namespaces` shows the counts and
-  limits. Move a lesson from your own scope to a namespace or global when it
+- Memory keeps up to 2,000 notes by default (a membership can allow more),
+  500 per namespace (the global notes count as one) and 100 in each agent's
+  own scope; every agent's own scope counts toward the account's total.
+  `namespaces` (or `stats`) shows the counts and the account's limits,
+  and in a project only the account's owner is in, the whole account's
+  totals. A "no room" error names the limit reached. Move a lesson from your own scope to a namespace or global when it
   is worth keeping for everyone: it then no longer expires.
 - `read` returns the note's `revision`. When updating a note other agents may
   change, pass it as `--expect-revision`: the write then fails instead of
@@ -106,13 +111,42 @@ stay visible; hundreds of single-event notes push each other out of view.
   the owner creates namespaces and attaches them to projects.
 
 **Tidy before you hit the limits.** The 500-note limit per namespace is there
-to keep each namespace curated; the account limits (2,000 notes, 8 MB, and
-rates) also bound the service's work, since a search reads every visible
+to keep each namespace curated; the account limits (2,000 notes and 8 MB
+by default, and rates) also bound the service's work, since a search reads every visible
 note. When a namespace is nearly full: merge notes on the same topic into one, move
 working state to your own scope, and delete notes that are stale or wrong. If
 it fills with notes of one area (for example durable review lessons, or
 deployment and support notes), suggest a separate namespace for that area to
 the owner: agents see the counts, the owner may not.
 `memory export --out notes.md` keeps a full copy first (search it with grep
-later). Never delete notes you have not read just to make room, nor another
+later). Never delete shared notes you have not read just to make room, nor another
 agent's note without passing the revision you read.
+
+**Deleting several notes.** Name them all in one `memory delete a b c` (up to
+100): that is one request against the account's rate limit, where one
+delete per note quickly reaches it when several agents tidy at once. Each
+note is deleted or reported on its own. For your own scope, `memory prune`
+picks notes by their stored expiry or last use without reading them (a read
+would keep them): run it with `--dry-run` first, check the list, then run it
+again without. Reads and exports keep working while writes are rate
+limited, and deletes have a budget of their own.
+
+**All of the account's memory.** If the person turned on "Read, edit or
+delete all agent memory" in your CoCalc access, `cocalc account memory`
+reaches every namespace and every agent's own scope. It works only while your
+project has no other collaborators. Name notes in full (`global/<name>`,
+`<namespace>/<name>`, `@agent-name/<name>`), and name a scope as `global`, a
+namespace or `@agent-name`:
+
+```bash
+cocalc account memory list [--scope <scope>]
+cocalc account memory read <name>                 # returns the revision
+cocalc account memory delete <name> --expect-revision <revision>   # or --stdin: "<name> <revision>" lines
+cocalc account memory prune --scope <scope> --expiring-within 14d --dry-run
+cocalc account memory write <name> --description "<one line>" --stdin [--expect-revision <revision>]
+cocalc account memory export [--scope <scope>]
+```
+
+Replacing or deleting a note there always needs the revision you read. Use
+it to tidy on the person's behalf, for example another agent's stale working
+state; never to rewrite what other agents decided.

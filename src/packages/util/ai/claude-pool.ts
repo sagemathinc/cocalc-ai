@@ -24,6 +24,10 @@ export const CLAUDE_TURN_COSTS_METADATA_KEY = "claude_turn_costs";
  * { [turn]: { amount, expires } } (expires in ms). */
 export const CLAUDE_POOL_RESERVATIONS_METADATA_KEY = "claude_pool_reservations";
 const MAX_RESERVATIONS = 100;
+/** Credential metadata: recent weekly-usage readings, oldest first:
+ * [{ at (ms), week (utilization), resets_at (s) }], so the forecast can use
+ * the recent rate. Appended by Auto's picks, which see every member. */
+export const CLAUDE_USAGE_HISTORY_METADATA_KEY = "claude_usage_history";
 
 const HOUR_MS = 3600_000;
 const FIVE_HOURS_MS = 5 * HOUR_MS;
@@ -36,8 +40,11 @@ export const DEFAULT_HEAVY_TURN_COST = 0.1;
 const MIN_TURN_COST_SAMPLES = 5;
 const MAX_TURN_COST = 0.5;
 // Keep the thread's subscription unless another scores this much better:
-// moving makes the next turn reread the whole conversation uncached.
-const STICKY_FACTOR = 1.5;
+// moving makes the next turn reread the whole conversation uncached (Claude's
+// prompt cache is per account), which costs agents that take many small
+// turns far more than spreading usage gains. A subscription that can no
+// longer take a turn is left regardless.
+const STICKY_FACTOR = 3;
 // Running turns count against a subscription for at most this long.
 export const CLAUDE_POOL_RESERVATION_MS = 10 * 60_000;
 
@@ -104,6 +111,71 @@ export function claudePoolReservedAmount(
   return Object.values(reservations).reduce((sum, r) => sum + r.amount, 0);
 }
 
+export interface ClaudeUsageReading {
+  at: number;
+  week: number;
+  resets_at: number;
+}
+
+// At most one reading per this long, kept this long (about 5 KB).
+const USAGE_HISTORY_SPACING_MS = 30 * 60_000;
+const USAGE_HISTORY_KEEP_MS = 48 * HOUR_MS;
+const MAX_USAGE_HISTORY = 120;
+
+export function parseClaudeUsageHistory(value: unknown): ClaudeUsageReading[] {
+  if (!Array.isArray(value)) return [];
+  const ok = (x: unknown) => typeof x === "number" && Number.isFinite(x);
+  return value
+    .filter(
+      (r) =>
+        r &&
+        ok(r.at) &&
+        r.at > 0 &&
+        ok(r.week) &&
+        r.week >= 0 &&
+        r.week <= 2 &&
+        ok(r.resets_at) &&
+        r.resets_at > 0,
+    )
+    .map(({ at, week, resets_at }) => ({ at, week, resets_at }))
+    .sort((a, b) => a.at - b.at)
+    .slice(-MAX_USAGE_HISTORY);
+}
+
+/**
+ * The history with the latest weekly reading added (when it is newer than
+ * the last one and far enough from it, or the week reset) and old readings
+ * dropped; undefined when that changes nothing.
+ */
+export function appendClaudeUsageHistory(
+  stored: unknown,
+  usage: ClaudeRateLimitSnapshot | undefined,
+  now = Date.now(),
+): ClaudeUsageReading[] | undefined {
+  const parsed = parseClaudeUsageHistory(stored);
+  const history = parsed.filter((r) => r.at > now - USAGE_HISTORY_KEEP_MS);
+  const week = usage?.windows.seven_day;
+  const at = usage ? Date.parse(usage.observed_at) : NaN;
+  const last = history[history.length - 1];
+  if (
+    week &&
+    Number.isFinite(at) &&
+    at <= now + 60_000 &&
+    at > now - USAGE_HISTORY_KEEP_MS &&
+    (!last ||
+      (at > last.at &&
+        (at - last.at >= USAGE_HISTORY_SPACING_MS ||
+          week.resets_at !== last.resets_at)))
+  ) {
+    history.push({ at, week: week.utilization, resets_at: week.resets_at });
+  }
+  const next = history.slice(-MAX_USAGE_HISTORY);
+  if (next.length === 0 && stored == null) return undefined;
+  return JSON.stringify(next) === JSON.stringify(stored ?? null)
+    ? undefined
+    : next;
+}
+
 export interface ClaudeTurnCostEstimate {
   /** Average share of a 5-hour limit one turn uses: what a turn reserves. */
   typical: number;
@@ -147,6 +219,8 @@ export interface ClaudePoolMember {
   limited_until?: number;
   /** Usage reserved by turns running on it now. */
   reserved?: number;
+  /** Recent weekly readings (CLAUDE_USAGE_HISTORY_METADATA_KEY). */
+  history?: ClaudeUsageReading[];
 }
 
 /** A member as stored on its credential. */
@@ -164,10 +238,14 @@ export function claudePoolMemberFromMetadata(
     | undefined;
   const until =
     typeof limited?.until === "string" ? Date.parse(limited.until) : NaN;
+  const history = parseClaudeUsageHistory(
+    metadata?.[CLAUDE_USAGE_HISTORY_METADATA_KEY],
+  );
   return {
     credential_id,
     ...(usage ? { usage } : {}),
     ...(Number.isFinite(until) && until > now ? { limited_until: until } : {}),
+    ...(history.length ? { history } : {}),
   };
 }
 
@@ -287,46 +365,109 @@ export interface ClaudePoolForecast {
   members: number;
   /** Weekly limits left, summed (1 = one subscription's whole week). */
   remaining: number;
-  /** Weekly limits used per hour, at the rate of each current week. */
+  /** Weekly limits used per hour: over the recent readings (`recent`), or
+   * before there are enough of them, each current week's average (`week`,
+   * which overstates it when weeks are staggered and turns concentrate on
+   * a few subscriptions). */
   ratePerHour: number;
+  rateFrom?: "recent" | "week";
+  /** For `recent`: how many hours the rate is measured over (at most a day). */
+  rateHours?: number;
   /** When every subscription would be at its weekly limit at that rate;
    * absent if not within a week. */
   runsOutAt?: number;
+  /** The highest steady rate (weekly limits per hour) that does not run out
+   * within a week: what the subscriptions can sustain, counting the room
+   * each loses unused at its reset and the resets on the way. */
+  maxRatePerHour?: number;
+  /** Of those with weekly room left, the soonest to reset: where unused room
+   * is lost first. About weekly room only; Auto's next pick also weighs
+   * five-hour room, limits and the agent's current subscription
+   * (pickClaudePoolCredential), so it may be another. */
+  useFirst?: { credential_id: string; left: number; resetsAt: number };
 }
 
 // A week's rate means little before this much of it has passed.
 const MIN_RATE_ELAPSED_MS = 12 * HOUR_MS;
+// The recent rate: weekly usage over this much time, once readings cover at
+// least the minimum.
+const RECENT_RATE_MS = 24 * HOUR_MS;
+const MIN_RECENT_RATE_MS = 2 * HOUR_MS;
 
 /**
- * When the pool runs out at the recent rate: turns spend the capacity that
- * resets soonest first (as Auto does), and each subscription is full again
- * when its week resets. A linear estimate.
+ * Weekly limits used per hour across the members over a common recent
+ * window: the last RECENT_RATE_MS, or less when some member's readings
+ * (with its latest report) start later, since its usage before them is
+ * unknown. Each member's increases from the window's start are added (a
+ * week that reset counts from zero; the reading interval across the start
+ * counts in proportion). Members with a single reading say nothing and are
+ * left out. Undefined until the window covers MIN_RECENT_RATE_MS.
  */
-export function claudePoolForecast(
+export function claudePoolRecentRate(
   members: ClaudePoolMember[],
   now = Date.now(),
-): ClaudePoolForecast {
-  let ratePerHour = 0;
-  const state = members.map((member) => {
-    const w = claudePoolWindows(member, now);
+): { ratePerHour: number; hours: number } | undefined {
+  const series: ClaudeUsageReading[][] = [];
+  for (const member of members) {
+    const points = [...(member.history ?? [])];
     const week = member.usage?.windows.seven_day;
-    if (w.weekResetsAt && week) {
-      const observed = Date.parse(member.usage!.observed_at);
-      const elapsed = observed - (w.weekResetsAt - WEEK_MS);
-      ratePerHour +=
-        week.utilization / (Math.max(MIN_RATE_ELAPSED_MS, elapsed) / HOUR_MS);
+    const observed = member.usage ? Date.parse(member.usage.observed_at) : NaN;
+    if (
+      week &&
+      Number.isFinite(observed) &&
+      observed <= now &&
+      (points.length === 0 || observed > points[points.length - 1].at)
+    )
+      points.push({
+        at: observed,
+        week: week.utilization,
+        resets_at: week.resets_at,
+      });
+    if (points.length >= 2) series.push(points);
+  }
+  if (series.length === 0) return;
+  const from = Math.max(
+    now - RECENT_RATE_MS,
+    ...series.map((points) => points[0].at),
+  );
+  const span = now - from;
+  if (!(span >= MIN_RECENT_RATE_MS)) return;
+  let used = 0;
+  for (const points of series) {
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1];
+      const b = points[i];
+      if (b.at <= from) continue;
+      const reset = a.resets_at !== b.resets_at;
+      const added = reset ? b.week : Math.max(0, b.week - a.week);
+      // Only the part of this interval inside the window. After a reset,
+      // the new week's usage accrued from the reset on.
+      const accrual = reset
+        ? Math.min(b.at, Math.max(a.at, a.resets_at * 1000))
+        : a.at;
+      const share =
+        accrual >= from ? 1 : (b.at - from) / Math.max(1, b.at - accrual);
+      used += added * share;
     }
-    return { left: 1 - w.week, resetsAt: w.weekResetsAt };
-  });
-  const remaining = state.reduce((sum, s) => sum + s.left, 0);
-  const result: ClaudePoolForecast = {
-    members: members.length,
-    remaining,
-    ratePerHour,
-  };
-  if (!(ratePerHour > 0) || members.length === 0) return result;
+  }
+  return { ratePerHour: used / (span / HOUR_MS), hours: span / HOUR_MS };
+}
+
+type PoolState = { left: number; resetsAt?: number };
+
+/**
+ * When pooled use at `ratePerHour` (weekly limits per hour) runs out before
+ * `horizon`: turns spend the capacity that resets soonest first (as Auto
+ * does), and each subscription is full again when its week resets.
+ */
+function poolRunsOutAt(
+  initial: PoolState[],
+  ratePerHour: number,
+  now: number,
+  horizon: number,
+): number | undefined {
+  const state = initial.map((s) => ({ ...s }));
   const rate = ratePerHour / HOUR_MS;
-  const horizon = now + WEEK_MS;
   let t = now;
   while (t < horizon) {
     const open = state
@@ -337,10 +478,7 @@ export function claudePoolForecast(
         .filter((s) => s.resetsAt != null && s.left < 1)
         .map((s) => s.resetsAt!),
     );
-    if (!open) {
-      result.runsOutAt = t;
-      return result;
-    }
+    if (!open) return t;
     const exhaustAt = t + open.left / rate;
     const next = Math.min(exhaustAt, nextReset, horizon);
     open.left = Math.max(0, open.left - (next - t) * rate);
@@ -352,5 +490,75 @@ export function claudePoolForecast(
       }
     }
   }
+  return undefined;
+}
+
+/**
+ * When the pool runs out at the recent rate (see poolRunsOutAt), and the
+ * highest steady rate that lasts a week. A linear estimate.
+ */
+export function claudePoolForecast(
+  members: ClaudePoolMember[],
+  now = Date.now(),
+): ClaudePoolForecast {
+  const recent = claudePoolRecentRate(members, now);
+  let ratePerHour = 0;
+  const state: (PoolState & { credential_id: string })[] = members.map(
+    (member) => {
+      const w = claudePoolWindows(member, now);
+      const week = member.usage?.windows.seven_day;
+      if (!recent && w.weekResetsAt && week) {
+        const observed = Date.parse(member.usage!.observed_at);
+        const elapsed = observed - (w.weekResetsAt - WEEK_MS);
+        ratePerHour +=
+          week.utilization / (Math.max(MIN_RATE_ELAPSED_MS, elapsed) / HOUR_MS);
+      }
+      return {
+        credential_id: member.credential_id,
+        left: 1 - w.week,
+        resetsAt: w.weekResetsAt,
+      };
+    },
+  );
+  const remaining = state.reduce((sum, s) => sum + s.left, 0);
+  if (recent) ratePerHour = recent.ratePerHour;
+  const result: ClaudePoolForecast = {
+    members: members.length,
+    remaining,
+    ratePerHour,
+    ...(members.length ? { rateFrom: recent ? "recent" : "week" } : {}),
+    ...(recent ? { rateHours: recent.hours } : {}),
+  };
+  if (members.length === 0) return result;
+  const horizon = now + WEEK_MS;
+  // A subscription with no known reset (its week has not started, or its
+  // reading is from before the last reset) counts as full and, to stay on
+  // the safe side, as not resetting again within the week.
+  const known = state.filter((s) => s.resetsAt != null);
+  {
+    // Upper bound: everything left plus every reset within the week, spent
+    // at once; the answer is found by bisection between 0 and that.
+    let lo = 0;
+    let hi = (remaining + members.length) / (WEEK_MS / HOUR_MS);
+    if (poolRunsOutAt(state, hi, now, horizon) == null) lo = hi;
+    for (let i = 0; i < 40 && hi - lo > 1e-7; i++) {
+      const mid = (lo + hi) / 2;
+      if (poolRunsOutAt(state, mid, now, horizon) == null) lo = mid;
+      else hi = mid;
+    }
+    result.maxRatePerHour = lo;
+    const first = known
+      .filter((s) => s.left > 0.005)
+      .sort((a, b) => a.resetsAt! - b.resetsAt!)[0];
+    if (first)
+      result.useFirst = {
+        credential_id: first.credential_id,
+        left: first.left,
+        resetsAt: first.resetsAt!,
+      };
+  }
+  if (!(ratePerHour > 0)) return result;
+  const runsOutAt = poolRunsOutAt(state, ratePerHour, now, horizon);
+  if (runsOutAt != null) result.runsOutAt = runsOutAt;
   return result;
 }

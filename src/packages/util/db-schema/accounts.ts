@@ -192,7 +192,7 @@ Table({
     password_hash: {
       type: "string",
       pg_type: "VARCHAR(173)",
-      desc: "Hash of the password. This is 1000 iterations of sha512 with salt of length 32.",
+      desc: "Hash of the password (see backend/auth/password-hash.ts for the formats).",
     },
     deleted: {
       type: "boolean",
@@ -611,6 +611,7 @@ Table({
             low_credit_threshold_usd: 10,
             low_sponsored_compute_notifications: false,
             low_sponsored_compute_threshold_usd: 10,
+            claude_usage_refresh: false,
             cookie_consent: null,
           },
           display_name: "",

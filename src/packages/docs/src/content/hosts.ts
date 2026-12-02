@@ -14,11 +14,11 @@ hosts are only appropriate in self-hosted Star, Launchpad, or Rocket
 deployments. CoCalc Star includes one local project host by default; Launchpad
 and Rocket expose the broader operator workflows for managing hosts.
 
-Use project hosts for heavier workloads such as long-running research
-computations, courses, or agent sandboxes.
+Use project hosts for heavier workloads such as long-running computations,
+agent sandboxes, or courses.
 
 For a comparison with managed VMs and remote notebook kernels, see
-[Choose compute for research](/docs/hosts/choose-compute).
+[Choose compute](/docs/hosts/choose-compute).
 
 The host is not just a label. It controls where the project filesystem lives,
 where project processes run, where host-local snapshots are stored, what runtime
@@ -523,9 +523,11 @@ powers off after **Cleanup grace (minutes)** to stop spending.
 ### Billing
 
 The host owner pays the host's normal compute and network charges for as long
-as the host runs, including during the exam. There is no special exam billing
-and no automatic spending limit. In practice mode, the host keeps running, and
-billing, until you stop it yourself, including after you end the run.
+as the host runs, including during the exam. There is no special exam billing.
+If the host owner's dedicated-host spending limit is exceeded, CoCalc stops the
+host, which interrupts a running exam. In practice mode, the host keeps
+running, and billing, until you stop it yourself, including after you end the
+run.
 
 ### Automate with the CLI
 
@@ -671,7 +673,8 @@ the destination host, restores it there, and updates the project-host
 assignment.
 
 Use a move when a project needs more RAM, GPUs, a different region, a quieter
-host, or a host that a specific group can access.
+host, or a host that a specific group can access. A move to another region needs
+an explicit backup-region cutover: \`cocalc project move ... --cutover-backup-region\`.
 
 ## Before moving
 
@@ -687,7 +690,7 @@ Check these items before starting the move:
    skipped-file warning before confirming the move.
 6. SSH access must be reconfigured after the move.
 
-If the move changes backup region, CoCalc restores from the current backup
+With the requested backup-region cutover, CoCalc restores from the current backup
 region, creates a new backup in the destination region, then switches the
 project's backup region after that backup succeeds.
 
@@ -792,6 +795,13 @@ check project and host status before deciding how to recover. Host maintenance,
 provider interruptions, and billing enforcement can interrupt availability
 independently of the browser-idle policy.
 
+During host-pressure cleanup, CoCalc treats a detected running agent turn as
+activity. This does not prevent stopping a project that is causing resource
+pressure, or a last-resort stop in a memory emergency. Browser-idle limits,
+explicit operator stops, and maintenance can still interrupt the turn. Save
+checkpoints to project files and inspect the last saved result before
+resubmitting work.
+
 ## Deprovision and delete
 
 Deprovisioning is destructive for provider resources. It removes the cloud
@@ -829,64 +839,80 @@ advise deprovisioning a host with important unbacked work.
 `;
 
 export const PROJECT_HOST_SPOT_RECOVERY_BODY = String.raw`
-## Why spot recovery exists
+## Recover work after a spot interruption
 
-Spot hosts can be much cheaper than standard on-demand hosts, but the cloud
-provider can reclaim them at any time. CoCalc's spot recovery strategy controls
-what happens after that interruption: retry spot, optionally fall back to a
-standard VM, and later probe whether spot capacity is available again.
+A cloud provider can reclaim a spot host at any time. CoCalc can restore host
+capacity; an interrupted analysis, training run, or agent task still needs to
+resume from saved work. Keep checkpoints and required results in project files
+or separately retained storage. [Shared scratch](/docs/hosts/shared-scratch)
+is not included in project backups.
 
-Spot recovery is active only when the host uses **spot** pricing and
-**Interruption restore** is set to **Restore immediately**. The **Spot Recovery
-Strategy** modal shows the recovery states as a diagram, but the diagram is
-read-only; the settings below it control behavior.
+Spot recovery is active only with **spot** pricing and **Interruption restore**
+set to **Restore immediately**. Open **Spot Recovery Strategy** in the host
+settings. Its diagram shows recovery states; the settings below it control
+behavior and are saved with the host form.
 
 ## Retry spot first
 
-After a spot interruption, CoCalc first tries to restore the same kind of spot
-capacity. The key settings are:
+CoCalc first tries the configured spot machine type. These settings control
+when recovery advances to fallback:
 
-- **Spot retry window (minutes)**: how long CoCalc keeps retrying spot before
-  moving on.
-- **Retry backoff (seconds)**: the base delay between spot restore attempts.
-  The worker adds exponential backoff up to a cap.
-- **Max restore attempts before fallback**: a count-based limit. Use a positive
-  value. Entering \`0\` currently uses the default count instead of disabling
-  the attempt limit.
+- **Spot retry window (minutes)**: the time allowed for spot retries.
+- **Retry backoff (seconds)**: the base delay between attempts, with
+  exponential backoff up to a cap.
+- **Max restore attempts before fallback**: the count-based limit. Enter a
+  positive value; \`0\` currently uses the default count rather than disabling
+  the limit.
 
-Use a short window when user-facing uptime matters. Use a longer window when
-cost matters more than immediate recovery.
+## Check which machine is running
+
+On site-funded GCP hosts, recovery can try alternate spot machine types before
+standard capacity. These automatic machine-type alternatives are not used for
+pay-as-you-go hosts. Provider availability, compatible hardware and quota still
+limit which machine can start.
+
+Host details show when the active machine differs from the configured one:
+**Running … instead of … on Spot**, or **on Standard pricing**. A recovery phase
+of \`idle\` can still mean an alternate spot machine is running. Check the
+active machine, available memory and required software before resuming a
+workload; a configured machine type alone does not establish current capacity
+or equivalent performance.
 
 ## Standard fallback
 
-When **Allow standard fallback** is enabled, CoCalc can temporarily switch the
-host to a standard on-demand VM if spot recovery fails. The host remains
-configured as a spot host, but it is running as a standard fallback. The UI
-shows this as **standard fallback** and explains the current standard rate and
-the spot rate when restored.
+With **Allow standard fallback** enabled, CoCalc can use a standard on-demand
+VM after spot attempts fail. The host remains configured for spot while its
+effective pricing is standard. The fallback indicator explains the current
+standard rate and the spot rate when restored.
 
-The fallback settings are:
+- **Minimum standard runtime (minutes)** delays probes after fallback.
+- **Spot probe interval (minutes)** controls checks for the configured spot
+  machine type in the same zone.
+- **Require successful probe before returning to spot** requires a matching
+  probe VM to start before a return.
+- **Rapid-preemption window (minutes)** and **Circuit-breaker hold (minutes)**
+  keep a repeatedly interrupted host on standard capacity longer.
 
-- **Minimum standard runtime (minutes)**: how long the standard fallback should
-  run before CoCalc starts trying to return to spot.
-- **Spot probe interval (minutes)**: how often to check the same zone and
-  machine type for spot availability.
-- **Require successful probe before returning to spot**: when enabled, CoCalc
-  only switches back after a matching probe VM starts successfully.
+## Returning to the configured spot machine
 
-## Returning to spot
+Returning from standard capacity or an alternate spot machine restarts the
+host. After the required hold and a successful probe, CoCalc can defer that
+restart while projects are active. It prefers a quiet period or the region's
+overnight window, but can also return when the configured fallback runtime cap
+is reached. That cap is not a deadline by which spot capacity is guaranteed.
 
-While a host is on standard fallback, CoCalc probes for spot availability.
-After a successful probe and the minimum runtime window, it can move back to
-spot. Returning to spot is itself disruptive because the underlying VM changes,
-so schedule sensitive workloads accordingly.
+Save checkpoints before a planned return as well as before an interruption.
+After recovery, check both host readiness and the workload's saved results;
+restoring a host does not restore a process's in-memory state. See
+[Project host lifecycle actions](/docs/hosts/lifecycle) for status checks.
 
 ## Agent notes
 
-When explaining spot recovery, distinguish three states: desired pricing
-(spot), effective pricing (possibly standard fallback), and recovery phase.
-Use spot for cost-sensitive workloads that tolerate interruption. Use standard
-hosts for workloads that must not be interrupted by cloud spot reclamation.
+Report configured and active machine types, desired and effective pricing,
+and recovery phase separately. Resume from verified saved work rather than
+assuming a completed infrastructure operation means the computation finished.
+Standard hosts avoid spot reclamation, but can still stop for maintenance,
+billing or other failures.
 `;
 
 export const PROJECT_HOST_CHANGE_RULES_BODY = String.raw`
@@ -1098,7 +1124,9 @@ the disk again.
 ## Backups and snapshots
 
 Use project backups for portable project recovery, cross-host moves, and
-protection before lifecycle actions.
+protection before lifecycle actions. For how snapshots and backups are made,
+their default schedule and what they guarantee, see
+[How snapshots and backups work](/docs/hosts/backups).
 
 Snapshots in \`~/.snapshots\` are host-local copies of the project's files. They
 do not include the edit history (TimeTravel), which CoCalc stores separately.
@@ -1413,4 +1441,131 @@ When helping with host debugging:
 4. Use \`cocalc host logs HOST_ID --tail 200\` for a focused first pass.
 5. Route host inspection to the host-owning bay; do not assume the browser's
    current project bay owns the host.
+`;
+
+export const PROJECT_BACKUPS_BODY = String.raw`
+## Three layers of history
+
+CoCalc keeps three different kinds of history for a project. They answer
+different questions, so it helps to know which one you need.
+
+| Layer | Where it lives | What it is for |
+| --- | --- | --- |
+| Edit history (TimeTravel) | Stored separately on the project host | Recorded revisions of supported files |
+| Snapshots | \`~/.snapshots\` on the project host | Fast, read-only, point-in-time copies of HOME |
+| Backups | Encrypted, off-host object storage | Recovery when the host or its disk is gone, moves, archives |
+
+Snapshots are cheap and frequent, but they live on the same disk as the
+project. Backups are the copy that survives losing the host.
+
+## Default schedule
+
+By default CoCalc keeps snapshots taken every 15 minutes (the newest 4), plus
+7 daily, 4 weekly and 2 monthly snapshots. Backups default to 1 daily, 3
+weekly and 4 monthly. A new snapshot or backup is only made when something
+changed. Project owners can change these schedules, and can allow
+collaborators to manage them.
+
+Scheduled snapshots and backups are background work. They run with
+constrained CPU and I/O to reduce interference with running projects, which
+also means they can be delayed when the host is busy. CoCalc tracks overdue snapshots and backups
+and works through them as the host frees up.
+
+## How a backup is made
+
+1. CoCalc first captures the project's separately stored edit history, then
+   takes a temporary read-only btrfs snapshot of the project's HOME and adds
+   that captured history to it. HOME is one consistent moment in time even
+   while you keep working; the edit history can be slightly older than the
+   files, and a restore reconciles the two.
+2. The backup tool ([rustic](https://rustic.cli.rs)) walks the snapshot and
+   compares every file with the previous backup.
+3. A file whose path, size, modification time and change time (ctime) all
+   match the previous backup is unchanged and is **not read again**.
+4. Every other file is read in full, split into content-defined chunks, and
+   each chunk is identified by its hash. Chunks already in the backup
+   repository are not stored again (deduplication), so only genuinely new data
+   is uploaded.
+5. Everything is encrypted before it leaves the host. The temporary snapshot
+   is deleted afterwards.
+
+## What you can rely on
+
+- **An included file whose contents or metadata change is re-read.** Files
+  over the backup file-size limit are the exception (see below). The
+  unchanged-file check uses the ctime, which the Linux kernel updates on every change to a file's
+  contents or metadata and which programs cannot set back. Even a tool that
+  restores a file's old modification time after editing it changes the ctime.
+- **HOME in a backup is a consistent point in time**, because it is read
+  from a btrfs snapshot rather than from files that are still changing. It is
+  crash-consistent: like the state after a sudden power loss, so data a
+  program had not yet written to disk is not included. The edit history is
+  captured just before that snapshot.
+- **Stored data is content-addressed and encrypted.** Each chunk is identified
+  by the hash of its contents, and btrfs verifies its own data checksums when
+  files are read for a backup.
+- **Recovery checks are tracked.** CoCalc records test-restore results for
+  active backup repositories and sampled integrity checks for sealed and
+  draining repositories. These checks do not validate every file or establish
+  that your application can resume correctly.
+
+## What is not in a backup
+
+- \`~/.snapshots\` itself, which would only duplicate what the backup already
+  holds.
+- Files larger than the backup file-size limit, which normally follows the
+  project's disk quota. A skipped-file report lists them; see
+  [Project host storage, backups, and snapshots](/docs/hosts/storage).
+- Shared scratch (\`/scratch\`), \`/tmp\`, and anything outside the project's
+  HOME.
+
+## What makes a backup slow
+
+The work a backup does depends on how much data is **new or changed by
+path**, not on how much disk the project uses. These patterns are cheap on
+disk but expensive to back up, because every file at a new path is read in
+full before deduplication can discard it:
+
+- Many full copies of a large directory, such as one copy of a website per
+  release. btrfs copies files with reflinks, so ten copies of a 10 GB folder
+  use almost no extra disk but are 100 GB to read.
+- Many git worktrees or checkouts of the same repository, each with its own
+  \`node_modules\`, build output and caches.
+- Renaming or moving a large directory: its files are new paths to the
+  backup.
+- **Moving a project to another host.** The move rewrites every file, so all
+  change times are new and the first backup on the new host re-reads the
+  whole project.
+
+Deleting obsolete copies, and keeping only the releases or worktrees you
+actually need, makes backups much faster. A project's disk usage can be far
+smaller than what a backup has to read, because copies that share disk
+blocks are counted once.
+
+## Restoring
+
+Use a snapshot to recover recent files quickly, and a backup when the
+snapshot is gone or you need an older version.
+[Recover research files and environments](/docs/research/recover-work)
+explains how to choose the smallest recovery operation, and
+[Project host storage, backups, and snapshots](/docs/hosts/storage) covers
+restore behaviour and the file-size limit.
+
+Before relying on recovered work, check the backup's date and skipped-file
+report. Restore selected files to a separate comparison path, inspect their
+contents, and rerun the smallest useful application check before replacing
+current work. For an analysis or training run, confirm that the saved inputs,
+checkpoints and results belong to the intended run. Files that were only in
+memory or excluded storage cannot be recovered from that backup.
+
+## Agent notes
+
+- Do not judge a backup's cost from disk usage or quota. Logical size is what
+  matters: the backup reads every byte of every new or changed file, and
+  shared (reflinked) copies count in full.
+- When a backup of a large project seems stuck, check for recent bulk
+  copies, new worktrees, renamed directories or a recent host move before
+  anything else.
+- To speed up a project's backups, remove obsolete copies of large
+  directories rather than growing the disk.
 `;

@@ -1,4 +1,9 @@
 import { randomUUID } from "node:crypto";
+import {
+  assertHostSshMetadataAllowed,
+  canonicalSelfHostSshTarget,
+  withCanonicalSshTarget,
+} from "@cocalc/server/cloud/host-ssh-metadata";
 import { isCliConnectorCredentialKind } from "@cocalc/util/ai/cli-connectors";
 import { delay } from "awaiting";
 import type {
@@ -146,6 +151,15 @@ import {
 import { sendSelfHostCommand } from "@cocalc/server/self-host/commands";
 import isAdmin from "@cocalc/server/accounts/is-admin";
 import {
+  assertSafeHostSoftwareSelection,
+  HOST_SOFTWARE_ADMIN_ONLY,
+  loadTrustedEffectiveRuntimeDeployments,
+  safeHostSoftwareVersionOrUndefined,
+  UNSAFE_HOST_SOFTWARE_SELECTION,
+  unsafeHostSoftwareSelection,
+} from "./host-software-admin";
+import { isIP } from "node:net";
+import {
   gcpSafeName,
   getProviderPrefix,
   getServerProvider,
@@ -153,7 +167,7 @@ import {
 } from "@cocalc/server/cloud/providers";
 import { getProviderContext } from "@cocalc/server/cloud/provider-context";
 import { getNebiusComputeCapacityAdvice } from "@cocalc/server/compute/provider";
-import { assertNebiusSpotOffered } from "@cocalc/util/consts/nebius-spot";
+import { assertNebiusProjectHostSpotRefused } from "@cocalc/util/consts/nebius-spot";
 import { assertProjectHostProviderOffered } from "@cocalc/server/cloud/project-host-provider-offered";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import { revokeProjectHostTokensForHost } from "@cocalc/server/project-host/bootstrap-token";
@@ -203,6 +217,12 @@ import {
   CLAUDE_USAGE_METADATA_KEY,
   parseClaudeRateLimitSnapshot,
 } from "@cocalc/util/ai/claude-usage";
+import { appendClaudeUsageHistory } from "@cocalc/util/ai/claude-pool";
+import {
+  CODEX_USAGE_HISTORY_METADATA_KEY,
+  CODEX_USAGE_METADATA_KEY,
+  mergeCodexUsage,
+} from "@cocalc/util/ai/codex-usage";
 import { type ExternalCredentialScope } from "@cocalc/server/external-credentials/store";
 import {
   ensureSelfHostReverseTunnel,
@@ -216,7 +236,6 @@ import {
   clearProjectHostRuntimeDeployments,
   ensureProjectHostRuntimeDeploymentsSchema,
   listProjectHostRuntimeDeployments,
-  loadEffectiveProjectHostRuntimeDeployments,
   setProjectHostRuntimeDeployments,
 } from "@cocalc/database/postgres/project-host-runtime-deployments";
 import {
@@ -243,6 +262,8 @@ import {
 } from "@cocalc/server/projects/change-tracking";
 import { to_bool } from "@cocalc/util/db-schema/site-defaults";
 import { is_valid_email_address, isValidUUID } from "@cocalc/util/misc";
+import { parseAgentTurnUsage } from "@cocalc/util/ai/agent-turn-usage";
+import { recordAgentTurnUsageForAccount } from "@cocalc/server/agents/payment-selections";
 import { displayNameFromAccount } from "@cocalc/util/accounts/display-name";
 import { getAIUsageStatus } from "@cocalc/server/ai/usage-status";
 import {
@@ -1051,10 +1072,108 @@ async function loadHostForRootfsManagement(
   if (await isAdmin(owner)) {
     return row;
   }
-  if (row.metadata?.owner && row.metadata.owner !== owner) {
+  // A host without a recorded owner is managed by admins only.
+  if (`${row.metadata?.owner ?? ""}`.trim() !== owner) {
     throw new Error("not authorized");
   }
   return row;
+}
+
+export { HOST_SOFTWARE_ADMIN_ONLY };
+
+// Checked first, before any host lookup, so that a non-admin learns nothing
+// about the host either.
+async function assertHostSoftwareAdmin(account_id?: string): Promise<string> {
+  const actor = requireAccount(account_id);
+  if (!(await isAdmin(actor))) {
+    throw new Error(HOST_SOFTWARE_ADMIN_ONLY);
+  }
+  return actor;
+}
+
+// The software lifecycle of a host -- what it runs or boots: upgrades,
+// reconciles, rollouts, rollbacks, runtime deployments, rootfs images and the
+// connector -- is managed by site admins only, whoever owns the host.
+async function loadHostForSoftwareLifecycle(
+  id: string,
+  account_id?: string,
+): Promise<any> {
+  const actor = await assertHostSoftwareAdmin(account_id);
+  return await loadHostForRootfsManagement(id, actor);
+}
+
+const HOST_SOFTWARE_LIFECYCLE_OP_KINDS = new Set<string>([
+  HOST_UPGRADE_LRO_KIND,
+  HOST_RECONCILE_LRO_KIND,
+  HOST_ROLLOUT_MANAGED_COMPONENTS_LRO_KIND,
+  HOST_RECONCILE_RUNTIME_DEPLOYMENTS_LRO_KIND,
+  HOST_ROLLBACK_RUNTIME_DEPLOYMENTS_LRO_KIND,
+]);
+
+// Why a queued host operation must not run, checked again when it runs (an
+// operation may have been queued before the software lifecycle became
+// admin-only). A lifecycle operation runs only for an admin, or as the
+// site's own automatic convergence, which names no software source.
+export async function hostSoftwareLifecycleOpRefusal({
+  kind,
+  account_id,
+  input,
+}: {
+  kind: string;
+  account_id?: string;
+  input?: any;
+}): Promise<string | undefined> {
+  if (!HOST_SOFTWARE_LIFECYCLE_OP_KINDS.has(kind)) return undefined;
+  if (unsafeHostSoftwareSelection(input)) {
+    logger.warn("host software operation with an unsafe version refused", {
+      kind,
+      account_id,
+      host_id: input?.id,
+    });
+    return UNSAFE_HOST_SOFTWARE_SELECTION;
+  }
+  if (input?.automatic === true && input?.base_url == null) return undefined;
+  if (account_id && (await isAdmin(account_id))) return undefined;
+  logger.warn("host software operation refused", {
+    kind,
+    account_id,
+    host_id: input?.id,
+  });
+  return HOST_SOFTWARE_ADMIN_ONLY;
+}
+
+// The host of a software base URL for a log line: never the path or the
+// query, and a fixed token for a non-https URL or an address literal.
+function softwareBaseUrlHostForLog(value: unknown): string {
+  try {
+    const parsed = new URL(`${value}`);
+    if (parsed.protocol !== "https:") return "non-https";
+    if (isIP(parsed.hostname.replace(/^\[|\]$/g, ""))) return "ip-literal";
+    return parsed.hostname;
+  } catch {
+    return "invalid-url";
+  }
+}
+
+// Every software source an admin chooses is logged.
+function logAdminSoftwareBaseUrl({
+  account_id,
+  host_id,
+  base_url,
+  entry,
+}: {
+  account_id?: string;
+  host_id?: string;
+  base_url?: string;
+  entry: string;
+}): void {
+  if (base_url == null) return;
+  logger.warn("host software base url from admin", {
+    account_id,
+    host_id,
+    entry,
+    source_host: softwareBaseUrlHostForLog(base_url),
+  });
 }
 
 async function loadHostForStartStop(
@@ -1615,6 +1734,8 @@ export async function getBackupConfig({
     host_machine,
   });
 }
+
+export { getPressurePolicy } from "@cocalc/server/project-host/pressure-policy";
 
 export async function getBackupConfigLocal({
   host_id,
@@ -2185,6 +2306,63 @@ export async function touchProject({
     project_id,
     default_bay_id: getConfiguredBayId(),
   });
+}
+
+// An agent turn is running on the project's host. Unlike touchProject this
+// moves last_edited only: a running turn is activity, not a content change
+// (last_changed drives backups) and not any account's own activity
+// (last_active). With summary, the project's summary event is queued in the
+// same transaction, so collaborators' project lists (fed by the outbox, not
+// by this table) get the new last_edited; the host sends it at the start and
+// end of a turn and at most every 30 minutes in between.
+export async function touchProjectActivity({
+  host_id,
+  project_id,
+  summary,
+}: {
+  host_id?: string;
+  project_id: string;
+  summary?: boolean;
+}): Promise<void> {
+  if (!host_id) {
+    throw new Error("host_id must be specified");
+  }
+  if (!isValidUUID(project_id)) {
+    throw new Error("project_id must be a valid uuid");
+  }
+  // Routed to the project's owning bay (see @cocalc/conat/hub/api/routes).
+  const client = await pool().connect();
+  try {
+    await client.query("BEGIN");
+    const { rowCount } = await client.query(
+      `UPDATE projects
+          SET last_edited=NOW()
+        WHERE project_id=$1
+          AND host_id=$2
+          AND deleted IS NOT true`,
+      [project_id, host_id],
+    );
+    if (rowCount && summary === true) {
+      await appendProjectOutboxEventForProject({
+        db: client,
+        event_type: "project.summary_changed",
+        project_id,
+        default_bay_id: getConfiguredBayId(),
+      });
+    }
+    await client.query("COMMIT");
+    if (!rowCount) {
+      logger.debug("touchProjectActivity ignored (host mismatch)", {
+        host_id,
+        project_id,
+      });
+    }
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export async function markProjectChanged({
@@ -2964,7 +3142,13 @@ export async function getAgentMemoryContext({
   chat_path?: string;
   thread_id?: string;
   report_off?: boolean;
-}): Promise<{ notes: number; index: string; off?: true } | null> {
+}): Promise<{
+  notes: number;
+  index: string;
+  off?: true;
+  /** The account's note limit (its membership may raise it). */
+  max_notes?: number;
+} | null> {
   if (!host_id) throw new Error("host_id must be specified");
   if (!project_id) throw new Error("project_id must be specified");
   if (!isValidUUID(owner_account_id))
@@ -3287,6 +3471,139 @@ export async function recordClaudeSubscriptionUsage({
     key: CLAUDE_USAGE_METADATA_KEY,
     value: snapshot,
   });
+}
+
+export async function recordCodexSubscriptionUsage({
+  host_id,
+  project_id,
+  owner_account_id,
+  credential_id,
+  usage,
+}: {
+  host_id?: string;
+  project_id: string;
+  owner_account_id: string;
+  credential_id: string;
+  usage: unknown;
+}): Promise<boolean> {
+  if (!host_id) throw new Error("host_id must be specified");
+  if (!project_id) throw new Error("project_id must be specified");
+  if (!isValidUUID(owner_account_id))
+    throw new Error("owner_account_id must be a UUID");
+  assertExternalCredentialId(credential_id);
+  if (!credential_id) throw new Error("credential_id must be specified");
+  // Store only revalidated numbers, never what the host sent.
+  const snapshot = parseClaudeRateLimitSnapshot(usage);
+  if (!snapshot) throw new Error("invalid Codex usage");
+  // Trusted-host attribution, exactly as for Claude usage: a host running one
+  // of the owner's projects may report usage for the owner's Codex
+  // subscriptions, so it can at worst misstate the numbers shown.
+  await assertHostCredentialProjectAccess({
+    host_id,
+    project_id,
+    owner_account_id,
+  });
+  const selector = {
+    provider: "openai",
+    kind: CODEX_SUBSCRIPTION_KIND,
+    scope: "account" as const,
+    owner_account_id,
+  };
+  // The stored values, from the metadata-only listing (no credential payload
+  // leaves its bay). An unknown or revoked credential changes nothing.
+  const current = (
+    await listAccountExternalCredentialsRouted({
+      owner_account_id,
+      provider: selector.provider,
+      kind: selector.kind,
+      scope: selector.scope,
+    })
+  ).find((row) => row.id === credential_id && !row.revoked);
+  if (!current) return false;
+  const now = Date.now();
+  // Rolling updates may carry one window: keep the other until it resets.
+  // The history takes only what this report carries, so a kept weekly
+  // reading is never recorded as a new one. Concurrent reports for one
+  // subscription may each drop the other's history point (one in 30
+  // minutes); the snapshot itself is always a reported value.
+  const history = appendClaudeUsageHistory(
+    current.metadata?.[CODEX_USAGE_HISTORY_METADATA_KEY],
+    snapshot,
+    now,
+  );
+  const saved = await setExternalCredentialMetadataValueByIdRouted({
+    id: credential_id,
+    selector,
+    key: CODEX_USAGE_METADATA_KEY,
+    value: mergeCodexUsage(
+      current.metadata?.[CODEX_USAGE_METADATA_KEY],
+      snapshot,
+      now,
+    ),
+  });
+  if (saved && history)
+    await setExternalCredentialMetadataValueByIdRouted({
+      id: credential_id,
+      selector,
+      key: CODEX_USAGE_HISTORY_METADATA_KEY,
+      value: history,
+    });
+  return saved;
+}
+
+/** At most this many turns per report (the host batches 50). */
+const MAX_AGENT_TURN_USAGE_REPORTS = 50;
+
+export async function recordAgentTurnUsage({
+  host_id,
+  reports,
+}: {
+  host_id?: string;
+  reports: Array<{ owner_account_id: string; usage: unknown }>;
+}): Promise<{ recorded: number }> {
+  if (!host_id) throw new Error("host_id must be specified");
+  if (!Array.isArray(reports)) throw new Error("reports must be an array");
+  if (reports.length > MAX_AGENT_TURN_USAGE_REPORTS)
+    throw new Error("too many turn usage reports");
+  // Trusted-host attribution, as for subscription usage: a host reports only
+  // for owners of projects it runs. A host can at worst misstate the numbers.
+  const allowed = new Map<string, boolean>();
+  const byOwner = new Map<string, Array<{ usage: unknown; host_id: string }>>();
+  for (const report of reports) {
+    const owner = report?.owner_account_id;
+    const usage = parseAgentTurnUsage(report?.usage);
+    if (!usage || !isValidUUID(owner)) continue;
+    const key = `${owner}/${usage.project_id}`;
+    if (!allowed.has(key)) {
+      allowed.set(
+        key,
+        await assertHostCredentialProjectAccess({
+          host_id,
+          project_id: usage.project_id,
+          owner_account_id: owner,
+        }).then(
+          () => true,
+          () => false,
+        ),
+      );
+    }
+    if (!allowed.get(key)) continue;
+    const rows = byOwner.get(owner) ?? [];
+    rows.push({ usage, host_id });
+    byOwner.set(owner, rows);
+  }
+  let recorded = 0;
+  for (const [owner, rows] of byOwner) {
+    try {
+      recorded += await recordAgentTurnUsageForAccount(owner, rows);
+    } catch (error) {
+      logger.debug("agent turn usage not stored", {
+        owner_account_id: owner,
+        error: `${error}`,
+      });
+    }
+  }
+  return { recorded };
 }
 
 export async function touchExternalCredential({
@@ -4563,14 +4880,35 @@ export async function listHostsLocal({
   );
 }
 
+// Options only server code may set: a caller's request never carries them.
+function withoutTrustedOptions(opts: ListHostsOptions): ListHostsOptions {
+  return Object.fromEntries(
+    Object.entries(opts ?? {}).filter(([key]) => !key.startsWith("trusted_")),
+  ) as ListHostsOptions;
+}
+
+// The hub API method: the caller's options, without the trusted_* ones.
 export async function listHosts(opts: ListHostsOptions): Promise<Host[]> {
+  return await listHostsInternal(withoutTrustedOptions(opts));
+}
+
+// For server code, which may set trusted_* options.
+export async function listHostsInternal(
+  opts: ListHostsOptions,
+): Promise<Host[]> {
+  // Local authorization first: listHostsLocal refuses a request this account
+  // may not make before any remote bay is asked.  The remote bays get the
+  // options without trusted_* (each decides what it trusts).
   const local = await listHostsLocal(opts);
+  const remoteOpts = withoutTrustedOptions(opts);
   const remoteHosts = await Promise.all(
     getConfiguredClusterBayIdsForStaticEnumerationOnly()
       .filter((bay_id) => bay_id !== getConfiguredBayId())
       .map(async (bay_id) => {
         try {
-          return await getInterBayBridge().hostConnection(bay_id).list(opts);
+          return await getInterBayBridge()
+            .hostConnection(bay_id)
+            .list(remoteOpts);
         } catch (err) {
           logger.warn(
             `listHosts: failed to load hosts from remote bay ${bay_id} -- ${err}`,
@@ -5894,6 +6232,7 @@ export async function pullHostRootfsImage({
   id: string;
   image: string;
 }): Promise<HostRootfsImage> {
+  await assertHostSoftwareAdmin(account_id);
   await requireDangerousHostMutationAuth({
     account_id,
     session_hash,
@@ -5901,7 +6240,7 @@ export async function pullHostRootfsImage({
   });
   // Routed to the host's owning bay (see @cocalc/conat/hub/api/routes).
   await assertHostOwnedHere(id);
-  const row = await loadHostForRootfsManagement(id, account_id);
+  const row = await loadHostForSoftwareLifecycle(id, account_id);
   const availability = computeHostOperationalAvailability(row);
   if (!availability.operational) {
     throw new Error(
@@ -5937,6 +6276,7 @@ export async function deleteHostRootfsImage({
   id: string;
   image: string;
 }): Promise<{ removed: boolean }> {
+  await assertHostSoftwareAdmin(account_id);
   await requireDangerousHostMutationAuth({
     account_id,
     session_hash,
@@ -5944,7 +6284,7 @@ export async function deleteHostRootfsImage({
   });
   // Routed to the host's owning bay (see @cocalc/conat/hub/api/routes).
   await assertHostOwnedHere(id);
-  const row = await loadHostForRootfsManagement(id, account_id);
+  const row = await loadHostForSoftwareLifecycle(id, account_id);
   const availability = computeHostOperationalAvailability(row);
   if (!availability.operational) {
     throw new Error(
@@ -5967,6 +6307,7 @@ export async function gcDeletedHostRootfsImages({
   internalAuth?: typeof HOST_DANGEROUS_INTERNAL_AUTH;
   id: string;
 }): Promise<HostRootfsGcResult> {
+  await assertHostSoftwareAdmin(account_id);
   await requireDangerousHostMutationAuth({
     account_id,
     session_hash,
@@ -5974,7 +6315,7 @@ export async function gcDeletedHostRootfsImages({
   });
   // Routed to the host's owning bay (see @cocalc/conat/hub/api/routes).
   await assertHostOwnedHere(id);
-  const row = await loadHostForRootfsManagement(id, account_id);
+  const row = await loadHostForSoftwareLifecycle(id, account_id);
   const availability = computeHostOperationalAvailability(row);
   if (!availability.operational) {
     throw new Error(
@@ -6531,6 +6872,10 @@ export async function createHost({
   machine?: Host["machine"];
 }): Promise<Host> {
   const owner = requireAccount(account_id);
+  // The bay later runs ssh with machine metadata values: refuse bad ones
+  // first, and store a self-host target in its canonical form.
+  assertHostSshMetadataAllowed(machine?.metadata);
+  machine = withCanonicalSshTarget(machine);
   const title = normalizeProjectHostTitle(name);
   const requestedFundingMode = normalizeRequestedHostFundingMode(funding_mode);
   await assertUserHostCreateAllowed({ account_id: owner });
@@ -6538,6 +6883,13 @@ export async function createHost({
     cloud: machine?.cloud,
     disk_type: machine?.disk_type,
   });
+  if (normalizeProviderId(machine?.cloud) === "local") {
+    // A development/test provider with no VM; its runtime comes from the
+    // request, so it is never offered to non-admins.
+    if (!(await isAdmin(owner))) {
+      throw new Error("local hosts are limited to admins");
+    }
+  }
   if (normalizeProviderId(machine?.cloud) === "self-host") {
     if (!(await isAdmin(owner))) {
       throw new Error("self-hosted hosts are limited to admins");
@@ -6856,6 +7208,14 @@ export async function startHost({
   // Routed to the host's owning bay (see @cocalc/conat/hub/api/routes).
   await assertHostOwnedHere(id);
   const row = await loadHostForStartStop(id, actor);
+  // A local host's runtime comes from its stored request values; only an
+  // admin may start one (the start worker checks this again).
+  if (
+    normalizeProviderId(row.metadata?.machine?.cloud) === "local" &&
+    !(await isAdmin(actor))
+  ) {
+    throw new Error("local hosts are limited to admins");
+  }
   assertHostNotUnderMaintenance(row);
   assertNoUnfinishedMachineChange(row);
   const billingOwner = hostBillingOwnerAccountId(row, actor);
@@ -7645,6 +8005,18 @@ async function updateHostMachineLocked({
   ) {
     throw new Error("self-hosted hosts are limited to admins");
   }
+  if (
+    (requestedCloud === "local" || machineCloud === "local") &&
+    !(await isAdmin(actor))
+  ) {
+    throw new Error("local hosts are limited to admins");
+  }
+  // The bay later runs ssh with this target: refuse one that is not allowed,
+  // and store it in its canonical form.
+  const canonicalTarget =
+    typeof self_host_ssh_target === "string" && self_host_ssh_target.trim()
+      ? canonicalSelfHostSshTarget(self_host_ssh_target)
+      : "";
   if (requestedCloud === "self-host" && machineCloud !== "self-host") {
     const settings = await getServerSettings();
     if (settings.project_hosts_self_host_alpha_enabled !== true) {
@@ -7789,7 +8161,7 @@ async function updateHostMachineLocked({
   }
   const nextPricingModel = requestedPricingModel ?? currentPricingModel;
   if (requestedPricingModel || requestedCloud) {
-    assertNebiusSpotOffered(effectiveFundingCloud, nextPricingModel);
+    assertNebiusProjectHostSpotRefused(effectiveFundingCloud, nextPricingModel);
   }
   const currentInterruptionRestorePolicy =
     normalizeHostInterruptionRestorePolicy(
@@ -7863,7 +8235,7 @@ async function updateHostMachineLocked({
     nonDiskChange = true;
   }
   if (isSelfHost && typeof self_host_ssh_target === "string") {
-    const nextTarget = self_host_ssh_target.trim();
+    const nextTarget = canonicalTarget;
     const currentTarget = String(machine.metadata?.self_host_ssh_target ?? "");
     if (nextTarget !== currentTarget) {
       nextMachine.metadata = {
@@ -8983,6 +9355,12 @@ export async function rolloutHostRuntimeFleet({
   account_id?: string;
 }): Promise<HostRuntimeFleetRolloutResponse> {
   const requested_by = await assertRuntimeDeploymentGlobalAccess(account_id);
+  assertSafeHostSoftwareSelection({ version });
+  logAdminSoftwareBaseUrl({
+    account_id: requested_by,
+    base_url: `${base_url ?? ""}`.trim() || undefined,
+    entry: "rolloutHostRuntimeFleet",
+  });
   const latencyGate = normalizeFleetRolloutLatencyGate(latency_gate);
   if (artifact !== "project-host") {
     throw new Error("paced fleet rollout currently supports project-host only");
@@ -9197,10 +9575,18 @@ export async function upgradeHostSoftware({
   align_runtime_stack?: boolean;
   record_runtime_deployments?: boolean;
 }): Promise<HostLroResponse> {
+  await assertHostSoftwareAdmin(account_id);
+  assertSafeHostSoftwareSelection({ targets });
   // Routed to the host's owning bay (see @cocalc/conat/hub/api/routes).
   await assertHostOwnedHere(id);
-  const row = await loadHostForRootfsManagement(id, account_id);
+  const row = await loadHostForSoftwareLifecycle(id, account_id);
   assertHostRunningForUpgrade(row);
+  logAdminSoftwareBaseUrl({
+    account_id,
+    host_id: row.id,
+    base_url,
+    entry: "upgradeHostSoftware",
+  });
   return await createHostLro({
     kind: HOST_UPGRADE_LRO_KIND,
     row,
@@ -9233,6 +9619,7 @@ export async function reconcileHostSoftware({
   force_bootstrap?: boolean;
   bootstrap_scope?: HostBootstrapReconcileScope;
 }): Promise<HostLroResponse> {
+  await assertHostSoftwareAdmin(account_id);
   if (
     bootstrap_scope != null &&
     bootstrap_scope !== "full" &&
@@ -9246,7 +9633,7 @@ export async function reconcileHostSoftware({
   }
   // Routed to the host's owning bay (see @cocalc/conat/hub/api/routes).
   await assertHostOwnedHere(id);
-  const row = await loadHostForRootfsManagement(id, account_id);
+  const row = await loadHostForSoftwareLifecycle(id, account_id);
   assertHostRunningForUpgrade(row);
   return await createHostLro({
     kind: HOST_RECONCILE_LRO_KIND,
@@ -9542,7 +9929,7 @@ function bootstrapLifecycleSummaryStatus(row: any): string | undefined {
   return summary || undefined;
 }
 
-function desiredSoftwareTargetsForReconcile(
+export function desiredSoftwareTargetsForReconcile(
   row: any,
   desiredArtifacts?: HostRuntimeDesiredArtifactsSummary,
 ): HostSoftwareUpgradeTarget[] {
@@ -9559,7 +9946,13 @@ function desiredSoftwareTargetsForReconcile(
     observedArtifact: HostRuntimeArtifact,
     desiredVersion?: string,
   ) => {
-    const desired = `${desiredVersion ?? ""}`.trim();
+    // The fallbacks (row.version, metadata.software) are host-reported, so
+    // a version that is not safe is skipped, never sent.
+    const desired = safeHostSoftwareVersionOrUndefined(
+      `${desiredVersion ?? ""}`.trim(),
+      row?.id,
+      `reconcile ${artifact}`,
+    );
     if (!desired) return;
     if ((observed.get(observedArtifact) ?? "") === desired) return;
     targets.push({ artifact, version: desired });
@@ -9645,6 +10038,8 @@ export async function setHostRuntimeDeployments({
   replace?: boolean;
   align_runtime_stack?: boolean;
 }): Promise<HostRuntimeDeploymentRecord[]> {
+  await assertHostSoftwareAdmin(account_id);
+  assertSafeHostSoftwareSelection({ deployments });
   const expandedDeployments = (deployments ?? []).flatMap((deployment) => {
     if (
       align_runtime_stack &&
@@ -9682,7 +10077,7 @@ export async function setHostRuntimeDeployments({
   }
   // Routed to the host's owning bay (see @cocalc/conat/hub/api/routes).
   await assertHostOwnedHere(id ?? "");
-  const row = await loadHostForRootfsManagement(id ?? "", account_id);
+  const row = await loadHostForSoftwareLifecycle(id ?? "", account_id);
   const before = await listProjectHostRuntimeDeployments({
     scope_type: "host",
     host_id: row.id,
@@ -9713,9 +10108,10 @@ export async function reconcileHostRuntimeDeployments({
   components?: ManagedComponentKind[];
   reason?: string;
 }): Promise<HostLroResponse> {
+  await assertHostSoftwareAdmin(account_id);
   // Routed to the host's owning bay (see @cocalc/conat/hub/api/routes).
   await assertHostOwnedHere(id);
-  const row = await loadHostForRootfsManagement(id, account_id);
+  const row = await loadHostForSoftwareLifecycle(id, account_id);
   assertHostRunningForUpgrade(row);
   return await createHostLro({
     kind: HOST_RECONCILE_RUNTIME_DEPLOYMENTS_LRO_KIND,
@@ -9944,9 +10340,11 @@ export async function rollbackHostRuntimeDeployments({
   last_known_good?: boolean;
   reason?: string;
 }): Promise<HostLroResponse> {
+  await assertHostSoftwareAdmin(account_id);
+  assertSafeHostSoftwareSelection({ version });
   // Routed to the host's owning bay (see @cocalc/conat/hub/api/routes).
   await assertHostOwnedHere(id);
-  const row = await loadHostForRootfsManagement(id, account_id);
+  const row = await loadHostForSoftwareLifecycle(id, account_id);
   assertHostRunningForUpgrade(row);
   const normalizedTarget =
     target_type === "component"
@@ -10015,10 +10413,18 @@ export async function rolloutHostManagedComponents({
   base_url?: string;
   reason?: string;
 }): Promise<HostLroResponse> {
+  await assertHostSoftwareAdmin(account_id);
+  assertSafeHostSoftwareSelection({ desired_version });
   // Routed to the host's owning bay (see @cocalc/conat/hub/api/routes).
   await assertHostOwnedHere(id);
-  const row = await loadHostForRootfsManagement(id, account_id);
+  const row = await loadHostForSoftwareLifecycle(id, account_id);
   assertHostRunningForUpgrade(row);
+  logAdminSoftwareBaseUrl({
+    account_id,
+    host_id: row.id,
+    base_url,
+    entry: "rolloutHostManagedComponents",
+  });
   return await createHostLro({
     kind: HOST_ROLLOUT_MANAGED_COMPONENTS_LRO_KIND,
     row,
@@ -10052,11 +10458,13 @@ export async function upgradeHostConnector({
   id: string;
   version?: string;
 }): Promise<void> {
+  await assertHostSoftwareAdmin(account_id);
+  assertSafeHostSoftwareSelection({ version });
   await upgradeHostConnectorInternalHelper({
     account_id,
     id,
     version,
-    loadHostForStartStop: loadHostForRootfsManagement,
+    loadHostForStartStop: loadHostForSoftwareLifecycle,
     ensureSelfHostReverseTunnel,
     createPairingTokenForHost,
     getServerSettings,
@@ -10103,7 +10511,7 @@ export async function reconcileHostSoftwareInternal({
 
   if (availability.online) {
     try {
-      const effective = await loadEffectiveProjectHostRuntimeDeployments({
+      const effective = await loadTrustedEffectiveRuntimeDeployments({
         host_id: row.id,
       });
       const desiredArtifacts: HostRuntimeDesiredArtifactsSummary = {};
@@ -10379,7 +10787,18 @@ export async function listHostSoftwareVersions({
   arch?: "amd64" | "arm64";
   history_limit?: number;
 }): Promise<HostSoftwareAvailableVersion[]> {
-  requireAccount(account_id);
+  const actor = requireAccount(account_id);
+  if (base_url != null) {
+    // Only a site admin chooses where host software comes from.
+    if (!(await isAdmin(actor))) {
+      throw new Error(HOST_SOFTWARE_ADMIN_ONLY);
+    }
+    logAdminSoftwareBaseUrl({
+      account_id: actor,
+      base_url,
+      entry: "listHostSoftwareVersions",
+    });
+  }
   return await listHostSoftwareVersionsInternal({
     base_url,
     artifacts,
@@ -10644,7 +11063,7 @@ export async function rolloutHostManagedComponentsInternal({
     runtimeDeploymentsForComponentRollout,
     requestedByForRuntimeDeployments,
     setProjectHostRuntimeDeployments,
-    loadEffectiveRuntimeDeployments: loadEffectiveProjectHostRuntimeDeployments,
+    loadEffectiveRuntimeDeployments: loadTrustedEffectiveRuntimeDeployments,
     base_url,
     onProgress,
   });

@@ -37,6 +37,10 @@ import {
   syncTableSchemaColumnInvariants,
 } from "./column-invariants";
 import { getIndexActions, syncTableSchemaIndexes } from "./index-convergence";
+import {
+  artifactCatalogChangeCheckNeedsSync,
+  ensureArtifactCatalogChangeCheck,
+} from "./artifact-catalog-change-check";
 import { backfillComputeVmProjectAccess } from "./compute-vm-project-access";
 import { cleanupLegacyCrmBeforeSchemaSync } from "./crm-legacy-cleanup";
 import {
@@ -64,6 +68,14 @@ import {
   ensureProjectMembershipAuditSchema,
   projectMembershipAuditSchemaNeedsSync,
 } from "./project-membership-audit";
+import {
+  ensureFederatedMintLogSchema,
+  federatedMintLogSchemaNeedsSync,
+} from "./federated-connector-mint-log";
+import {
+  ensureFederatedConnectorGuards,
+  federatedConnectorGuardsNeedSync,
+} from "./federated-connector-guards";
 
 const log = getLogger("db:schema:sync");
 
@@ -499,6 +511,10 @@ export async function syncSchema(
     ) {
       await ensureProjectMembershipAuditSchema(db);
     }
+    if (dbSchema.federated_connector_mint_log != null) {
+      await ensureFederatedMintLogSchema(db);
+    }
+    await ensureFederatedConnectorGuards(db, new Set(Object.keys(dbSchema)));
     if (dbSchema.purchases != null) {
       await ensurePurchaseCostCentsSchema(db);
     }
@@ -513,6 +529,9 @@ export async function syncSchema(
     }
     if (dbSchema.commercial_orders != null) {
       await ensureCommercialNextActionSchema(db);
+    }
+    if (dbSchema.artifact_catalog_changes != null) {
+      await ensureArtifactCatalogChangeCheck(db);
     }
     if (dbSchema.commercial_quotes != null) {
       await ensureCommercialQuoteLifecycleSchema(db);
@@ -636,6 +655,19 @@ export async function schemaNeedsSync(
       return true;
     }
     if (
+      dbSchema.federated_connector_mint_log != null &&
+      (await federatedMintLogSchemaNeedsSync(db))
+    ) {
+      dbg("detected missing federated connector mint log guard");
+      return true;
+    }
+    if (
+      await federatedConnectorGuardsNeedSync(db, new Set(Object.keys(dbSchema)))
+    ) {
+      dbg("detected missing federated connector table guard");
+      return true;
+    }
+    if (
       dbSchema.purchases != null &&
       (await purchaseCostCentsSchemaNeedsSync(db))
     ) {
@@ -654,6 +686,13 @@ export async function schemaNeedsSync(
       (await projectHostDesiredStateSchemaNeedsSync(db))
     ) {
       dbg("detected missing project host desired-state guard");
+      return true;
+    }
+    if (
+      dbSchema.artifact_catalog_changes != null &&
+      (await artifactCatalogChangeCheckNeedsSync(db))
+    ) {
+      dbg("detected missing artifact catalog change check");
       return true;
     }
     if (

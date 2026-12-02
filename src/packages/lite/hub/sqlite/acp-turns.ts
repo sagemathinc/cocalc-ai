@@ -75,6 +75,31 @@ function init(): void {
   }
   ensureAcpTableMigrated(TABLE);
   installThreadSuccessorFence(TABLE);
+  installTurnStartSequence(db);
+}
+
+/**
+ * A per-thread count of turn starts, bumped by triggers whenever a lease row
+ * is inserted or (re)started, whichever code path writes it. Unlike the
+ * started_at times it never repeats: it does not depend on the clock.
+ */
+function installTurnStartSequence(db: ReturnType<typeof getAcpDatabase>) {
+  db.exec(`CREATE TABLE IF NOT EXISTS acp_thread_turn_starts (
+      project_id TEXT NOT NULL,
+      path TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      PRIMARY KEY (project_id, path, thread_id)
+    )`);
+  const bump = `INSERT INTO acp_thread_turn_starts (project_id, path, thread_id, seq)
+      VALUES (NEW.project_id, NEW.path, NEW.thread_id, 1)
+      ON CONFLICT(project_id, path, thread_id) DO UPDATE SET seq = seq + 1;`;
+  db.exec(`CREATE TRIGGER IF NOT EXISTS ${TABLE}_start_seq_insert
+      AFTER INSERT ON ${TABLE} WHEN NEW.thread_id IS NOT NULL
+      BEGIN ${bump} END`);
+  db.exec(`CREATE TRIGGER IF NOT EXISTS ${TABLE}_start_seq_update
+      AFTER UPDATE OF started_at ON ${TABLE} WHEN NEW.thread_id IS NOT NULL
+      BEGIN ${bump} END`);
 }
 
 let initialized = false;
@@ -298,6 +323,29 @@ export function listRunningAcpTurnLeases({
   return db.prepare(query).all(...params) as AcpTurnLeaseRow[];
 }
 
+/**
+ * A mark that changes whenever a turn of the thread starts, including one
+ * that started and ended between two reads: its turn-start sequence.
+ */
+export function acpThreadTurnStartMark({
+  project_id,
+  path,
+  thread_id,
+}: {
+  project_id: string;
+  path: string;
+  thread_id: string;
+}): string {
+  ensureInit();
+  const row = getAcpDatabase()
+    .prepare(
+      `SELECT seq FROM acp_thread_turn_starts
+       WHERE project_id = ? AND path = ? AND thread_id = ?`,
+    )
+    .get(project_id, path, thread_id) as { seq?: number } | undefined;
+  return `${row?.seq ?? 0}`;
+}
+
 export function countRunningAcpTurnLeasesForWorker(
   owner_instance_id: string,
 ): number {
@@ -313,6 +361,58 @@ export function countRunningAcpTurnLeasesForWorker(
     )
     .get(ownerId) as { count?: number } | undefined;
   return Number(row?.count ?? 0) || 0;
+}
+
+/**
+ * The leases a project-host reads to protect projects with a running agent
+ * turn: running leases whose heartbeat is in [heartbeat_since, now], and,
+ * when ended_after is given, leases that ended in (ended_after, now], oldest
+ * first and at most ended_limit of them (ended_truncated says the limit was
+ * reached, so the caller advances its cursor only to the last row).
+ */
+export function listAcpTurnLeasesForProtection({
+  now,
+  heartbeat_since,
+  ended_after,
+  ended_limit = 5_000,
+}: {
+  now: number;
+  heartbeat_since: number;
+  ended_after?: number;
+  ended_limit?: number;
+}): {
+  running: AcpTurnLeaseRow[];
+  ended: AcpTurnLeaseRow[];
+  ended_truncated: boolean;
+} {
+  ensureInit();
+  const db = getAcpDatabase();
+  const running = db
+    .prepare(
+      selectLeaseByWhere(
+        `WHERE state = 'running'
+           AND heartbeat_at >= ?
+           AND heartbeat_at <= ?`,
+      ),
+    )
+    .all(heartbeat_since, now) as AcpTurnLeaseRow[];
+  if (ended_after == null) {
+    return { running, ended: [], ended_truncated: false };
+  }
+  const limit = Math.max(1, Math.floor(ended_limit));
+  const ended = db
+    .prepare(
+      selectLeaseByWhere(
+        `WHERE state IN ('completed', 'error', 'aborted')
+           AND ended_at IS NOT NULL
+           AND ended_at > ?
+           AND ended_at <= ?
+         ORDER BY ended_at ASC
+         LIMIT ?`,
+      ),
+    )
+    .all(ended_after, now, limit) as AcpTurnLeaseRow[];
+  return { running, ended, ended_truncated: ended.length >= limit };
 }
 
 export function listRecentTerminalAcpTurnLeases({

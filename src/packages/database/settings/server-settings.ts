@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { FEDERATED_PROTECTED_SETTINGS } from "@cocalc/util/ai/federated-connectors";
 import LRU from "lru-cache";
 
 import getLogger from "@cocalc/backend/logger";
@@ -11,6 +12,7 @@ import type { PostgreSQL } from "@cocalc/database/postgres/types";
 import { PassportStrategyDB } from "@cocalc/database/settings/auth-sso-types";
 import { callback2 as cb2 } from "@cocalc/util/async-utils";
 import { SERVER_SETTINGS_ENV_PREFIX } from "@cocalc/util/consts";
+import { isPasswordKdfOneWayError } from "@cocalc/util/db-schema/password-kdf";
 import { EXTRAS } from "@cocalc/util/db-schema/site-settings-extras";
 import {
   AllSiteSettingsKeys,
@@ -120,6 +122,18 @@ export async function load_server_settings_from_env(
     return;
   }
 
+  // The federated connector gate changes only on the seed, with admin fresh
+  // authentication and an audit row (server/federated-connectors/site-gate.ts),
+  // never from the environment. Refused before anything is written.
+  for (const name of FEDERATED_PROTECTED_SETTINGS) {
+    const envVar = `${PREFIX}_${name.toUpperCase()}`;
+    if (process.env[envVar] != null) {
+      throw new Error(
+        `$${envVar} is not allowed: the federated connector gate changes only through its audited admin path`,
+      );
+    }
+  }
+
   L.debug("load_server_settings_from_env variables prefixed by ", PREFIX);
   // reset all readonly values
   await db.async_query({
@@ -150,11 +164,18 @@ export async function load_server_settings_from_env(
         }
       }
 
-      await cb2(db.set_server_setting, {
-        name: key,
-        value: envval,
-        readonly: true,
-      });
+      try {
+        await cb2(db.set_server_setting, {
+          name: key,
+          value: envval,
+          readonly: true,
+        });
+      } catch (err) {
+        // password_kdf is one-way: a stale env value must not stop the hub.
+        // Anything else (database, encryption) is a real failure.
+        if (!isPasswordKdfOneWayError(err)) throw err;
+        L.error(`ignoring $${envvar}: ${err}`);
+      }
     }
   }
 }

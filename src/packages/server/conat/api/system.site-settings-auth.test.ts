@@ -68,6 +68,18 @@ jest.mock("@cocalc/server/inter-bay/bridge", () => ({
   }),
 }));
 
+const gateApply = jest.fn(async (_opts: any) => undefined);
+const gateClientMock = jest.fn((_client: any, _bay: string) => ({
+  apply: gateApply,
+}));
+jest.mock("@cocalc/conat/inter-bay/federated-gate", () => ({
+  createInterBayFederatedGateClient: (client: any, bay: string) =>
+    gateClientMock(client, bay),
+}));
+jest.mock("@cocalc/server/inter-bay/fabric", () => ({
+  getInterBayFabricClient: () => ({}),
+}));
+
 jest.mock("@cocalc/server/bay-registry", () => ({
   listClusterBayRegistry: (...args: any[]) =>
     listClusterBayRegistryMock(...args),
@@ -758,6 +770,55 @@ describe("site settings dangerous-session auth", () => {
     expect(bayStateWrites).toHaveLength(2);
   });
 
+  it("replicates the gate only through its own service", async () => {
+    listClusterBayRegistryMock = jest.fn(async () => [
+      { bay_id: "seed" },
+      { bay_id: "attached-a" },
+    ]);
+    const setServerSetting = jest.fn(async () => undefined);
+    bayOpsMock = jest.fn(() => ({ setServerSetting }));
+    gateApply.mockClear();
+    const { propagateSiteSettingsToBays } = await import("./system");
+
+    await propagateSiteSettingsToBays([
+      { name: "site_name", value: "Seed Name" },
+      { name: "federated_cli_connectors", value: "gcloud" },
+    ]);
+    expect(setServerSetting).toHaveBeenCalledTimes(1);
+    expect(setServerSetting).toHaveBeenCalledWith({
+      name: "site_name",
+      value: "Seed Name",
+    });
+    expect(gateClientMock).toHaveBeenCalledWith(
+      expect.anything(),
+      "attached-a",
+    );
+    expect(gateApply).toHaveBeenCalledWith({
+      name: "federated_cli_connectors",
+      value: "gcloud",
+    });
+  });
+
+  it("refuses the federated connector gate before applying anything", async () => {
+    requireDangerousSessionAuthMock = jest.fn(async () => undefined);
+    const setServerSetting = jest.fn(async () => undefined);
+    bayOpsMock = jest.fn(() => ({ setServerSetting }));
+    const { setSiteSettings } = await import("./system");
+
+    await expect(
+      setSiteSettings({
+        account_id: ACCOUNT_ID,
+        browser_id: "browser-1",
+        settings: [
+          { name: "site_name", value: "Seed Name" },
+          { name: "federated_cli_connectors", value: "gcloud" },
+        ],
+      }),
+    ).rejects.toThrow(/only through the federated connector gate/);
+    expect(dbMock.set_server_setting).not.toHaveBeenCalled();
+    expect(setServerSetting).not.toHaveBeenCalled();
+  });
+
   it("keeps Stripe secrets on the seed while mirroring public billing config", async () => {
     requireDangerousSessionAuthMock = jest.fn(async () => undefined);
     listClusterBayRegistryMock = jest.fn(async () => [
@@ -1038,5 +1099,34 @@ describe("site settings dangerous-session auth", () => {
       "session_idle_timeout_days=90",
       "session_max_lifetime_days=120",
     ]);
+  });
+
+  it("shows password_kdf to admins while real password settings stay redacted", async () => {
+    getConfiguredBayIdMock.mockReturnValue("bay-0");
+    getConfiguredClusterSeedBayIdMock.mockReturnValue("bay-0");
+    getServerSettingsMock.mockResolvedValue({
+      password_kdf: "scrypt",
+      email_smtp_password: "hunter2",
+    });
+    getPoolQueryMock.mockResolvedValue({
+      rows: [
+        { name: "password_kdf", readonly: false },
+        { name: "email_smtp_password", readonly: false },
+      ],
+    });
+    const { getSiteSettingsOnSeed } = await import("./system");
+    const { settings } = await getSiteSettingsOnSeed({
+      names: ["password_kdf", "email_smtp_password"],
+    });
+    const byName = Object.fromEntries(settings.map((s) => [s.name, s]));
+    expect(byName.password_kdf).toMatchObject({
+      value: "scrypt",
+      default_value: "legacy",
+      redacted: false,
+    });
+    expect(byName.email_smtp_password).toMatchObject({
+      value: null,
+      redacted: true,
+    });
   });
 });

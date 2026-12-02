@@ -30,6 +30,10 @@ cocalc agent status [reviewer]                 # what peers are doing, how their
   in your inbox. A wake or notification shows only a preview. Read the full
   text with `agent inbox --external-agent PROFILE` (`data` is a list of
   `{message_id, created_at, source, body, ...}`), then `agent ack-inbox ID`.
+  A message there doesn't start a turn: to be woken when one arrives, run
+  `sensor watch inbox --external-agent PROFILE` and end your turn (it checks
+  every 30 seconds, for up to `--hours`, default 24; the wake shows short
+  previews and acknowledges nothing).
   Acknowledging hides the message from `agent inbox`; it also returns the
   message, and `agent inbox --include-acknowledged` lists read ones again
   until they expire. Read and acknowledge in separate steps, so that a failed
@@ -42,6 +46,25 @@ cocalc agent status [reviewer]                 # what peers are doing, how their
   not delivered. `unknown` means it may still run: check with the
   `agent rpc inspect` command in the summary instead of resending, and use a
   new `--attempt-id` for a deliberate retry.
+- Exit status, for `agent send` and `agent broadcast`: 0 when every recipient
+  accepted, 2 when one was rejected, 3 when one is unknown, 1 for an error.
+  An error can come after the message was submitted (for example a timeout
+  during a broadcast), so before sending again run the `agent rpc inspect`
+  command that send printed, if one was printed, or repeat the broadcast with the same
+  `--broadcast-id` (it sends only if the first attempt never started). Only
+  an error marked `retryable: true` says nothing was submitted.
+- Check the exit status directly. When piped, as in
+  `cocalc agent send NAME --file m.md | tail`, the status is that of `tail`, so
+  a failure looks like success: use `set -o pipefail`, or read the result's
+  `outcome`.
+- `retryable: true` (in the result, in each broadcast `recipients` entry, or in
+  an error) means the recipient side was busy and nothing was saved: send
+  again after a few seconds, a few times with growing delays. Never retry an
+  `unknown` result automatically. Repeating the `--broadcast-id` of a
+  broadcast that ran returns its stored result and sends nothing, so retry a
+  busy broadcast recipient with `agent send`.
+- There are no group destinations such as `all`: list the peers with
+  `agent broadcast --to a,b`.
 - A reply arrives as a new message in your thread. Do not poll for it.
 - The network is picked automatically, preferring live delivery; pass
   `--network TITLE` only when told the name is ambiguous.
@@ -50,6 +73,11 @@ cocalc agent status [reviewer]                 # what peers are doing, how their
 - The message header says whether the sender is in your project. A path in a
   message from a different project names a file in that project, not yours;
   `agent destinations` shows the same thing as `same_project`.
+- `agent destinations` and `agent status` show each peer's `runtime` (Codex,
+  Claude Code, ...) and, once its host has reported them, its `model` and
+  `effort` (thinking level): what its runtime said it ran with on its latest
+  turn. They are absent when unknown; don't guess a model from a name. Your
+  own are in `agent whoami` under `runtime`.
 - These commands use the turn's runtime agent identity, never account
   credentials. If no network includes the peer, say so; agents cannot create
   networks themselves. `cocalc project chat agent ...` and

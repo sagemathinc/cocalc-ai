@@ -5,6 +5,7 @@ import os from "node:os";
 
 let spawnMock: jest.Mock;
 let queryMock: jest.Mock;
+let recordAgentTurnUsageForAccountMock: jest.Mock = jest.fn(async () => 0);
 let isAdminMock: jest.Mock;
 let getClusterAccountsByIdsDirectMock: jest.Mock;
 let isBannedMock: jest.Mock;
@@ -130,6 +131,12 @@ jest.mock("node:child_process", () => {
   };
 });
 
+jest.mock("@cocalc/server/agents/payment-selections", () => ({
+  __esModule: true,
+  recordAgentTurnUsageForAccount: (...args: any[]) =>
+    recordAgentTurnUsageForAccountMock(...args),
+}));
+
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
   default: jest.fn(() => ({ query: queryMock })),
@@ -169,11 +176,12 @@ jest.mock("@cocalc/server/lro/stream", () => ({
   publishLroSummary: jest.fn(async () => undefined),
 }));
 
+const loggerWarnMock = jest.fn();
 jest.mock("@cocalc/backend/logger", () => {
   const factory = () => ({
     debug: jest.fn(),
     info: jest.fn(),
-    warn: jest.fn(),
+    warn: (...args: any[]) => loggerWarnMock(...args),
     error: jest.fn(),
   });
   return {
@@ -350,6 +358,14 @@ jest.mock("@cocalc/server/cloud/bootstrap-host", () => ({
   __esModule: true,
   buildCloudInitStartupScript: (...args: any[]) =>
     buildCloudInitStartupScriptMock(...args),
+  // the real one is tested in cloud/bootstrap-host.test.ts
+  buildBootstrapReconcileSshScript: ({
+    launcher,
+    scope,
+  }: {
+    launcher: string;
+    scope: string;
+  }) => `ssh-reconcile scope=${scope}\n${launcher}`,
 }));
 
 jest.mock("@cocalc/server/cloud/ssh-key", () => ({
@@ -1809,6 +1825,48 @@ describe("hosts.createHost", () => {
     expect(insertedMetadata.bootstrap_version).toBeUndefined();
   });
 
+  it("stores a self-host ssh target in canonical form (057)", async () => {
+    let insertedMetadata: any;
+    queryMock = jest.fn(async (sql: string, params: any[]) => {
+      if (sql.includes("INSERT INTO project_hosts")) {
+        insertedMetadata = params[4];
+        return { rows: [] };
+      }
+      if (sql.includes("INSERT INTO cloud_vm_work")) {
+        return { rows: [] };
+      }
+      if (sql.includes("SELECT * FROM project_hosts")) {
+        return {
+          rows: [
+            {
+              id: params[0],
+              name: "host-name",
+              region: "us-central1",
+              status: "off",
+              metadata: insertedMetadata,
+              bay_id: "bay-0",
+            },
+          ],
+        };
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    });
+    const { createHost } = await import("./hosts");
+    await createHost({
+      account_id: ACCOUNT_ID,
+      name: "host-name",
+      region: "us-central1",
+      size: "small",
+      machine: {
+        cloud: "local",
+        metadata: { self_host_ssh_target: "  ubuntu@[2001:db8::1]:022 " },
+      },
+    });
+    expect(insertedMetadata.machine.metadata.self_host_ssh_target).toBe(
+      "ubuntu@[2001:db8::1]:22",
+    );
+  });
+
   it("preserves explicit per-host bootstrap overrides", async () => {
     let insertedMetadata: any;
     getServerSettingsMock = jest.fn(async () => ({
@@ -1948,6 +2006,98 @@ describe("hosts.createHost", () => {
       }),
     ).rejects.toThrow("self-hosted hosts are limited to admins");
     expect(queryMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects local host creation for non-admins (057)", async () => {
+    isAdminMock = jest.fn(async () => false);
+    queryMock = jest.fn(async (sql: string) => {
+      throw new Error(`unexpected query: ${sql}`);
+    });
+    const { createHost } = await import("./hosts");
+
+    await expect(
+      createHost({
+        account_id: ACCOUNT_ID,
+        name: "local",
+        region: "pending",
+        size: "custom",
+        machine: { cloud: "local", metadata: {} },
+      }),
+    ).rejects.toThrow("local hosts are limited to admins");
+    expect(queryMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects machine ssh fields that are not allowed, for every cloud (057)", async () => {
+    isAdminMock = jest.fn(async () => true);
+    queryMock = jest.fn(async (sql: string) => {
+      throw new Error(`unexpected query: ${sql}`);
+    });
+    const { createHost } = await import("./hosts");
+    const cases: [string, any, string][] = [
+      ["gcp", { ssh_user: "-oProxyCommand=touch /tmp/x" }, "ssh_user"],
+      ["gcp", { ssh_user: "Ubuntu" }, "ssh_user"],
+      ["local", { ssh_user: "x;id" }, "ssh_user"],
+      ["gcp", { public_ip: "169.254.169.254" }, "public_ip"],
+      ["local", { public_ip: "-oProxyCommand=id" }, "public_ip"],
+      ["lambda", { public_ip: "host.example.com" }, "public_ip"],
+      [
+        "self-host",
+        { self_host_ssh_target: "-oProxyCommand=id" },
+        "self_host_ssh_target",
+      ],
+      [
+        "self-host",
+        { self_host_ssh_target: "u@-oProxyCommand=id" },
+        "self_host_ssh_target",
+      ],
+    ];
+    for (const [cloud, metadata, field] of cases) {
+      await expect(
+        createHost({
+          account_id: ACCOUNT_ID,
+          name: "h",
+          region: "pending",
+          size: "custom",
+          machine: { cloud, metadata },
+        }),
+      ).rejects.toThrow(field);
+    }
+    expect(queryMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses to start a local host for non-admins (057)", async () => {
+    isAdminMock = jest.fn(async () => false);
+    queryMock = jest.fn(async (sql: string) => {
+      if (sql.includes("SELECT * FROM project_hosts WHERE id=$1")) {
+        return {
+          rows: [
+            {
+              id: HOST_ID,
+              name: "local",
+              region: "pending",
+              status: "off",
+              metadata: {
+                owner: ACCOUNT_ID,
+                machine: {
+                  cloud: "local",
+                  metadata: { ssh_user: "local", public_ip: "10.0.0.5" },
+                },
+              },
+            },
+          ],
+        };
+      }
+      return { rows: [] };
+    });
+    const { startHost, startHostInternal } = await import("./hosts");
+    await expect(
+      startHost({ account_id: ACCOUNT_ID, id: HOST_ID }),
+    ).rejects.toThrow("local hosts are limited to admins");
+    expect(createLroMock).not.toHaveBeenCalled();
+    // the start worker checks again, for a start queued some other way
+    await expect(
+      startHostInternal({ account_id: ACCOUNT_ID, id: HOST_ID }),
+    ).rejects.toThrow("local hosts are limited to admins");
   });
 
   it("rejects self-hosted host creation when disabled in site settings", async () => {
@@ -2162,6 +2312,48 @@ describe("hosts browser fresh auth gating", () => {
     });
   });
 
+  it("refuses Nebius Spot for a project host machine update (#684)", async () => {
+    queryMock = jest.fn(async (sql: string) => {
+      if (sql.includes("SELECT * FROM project_hosts WHERE id=$1")) {
+        return {
+          rows: [
+            {
+              id: HOST_ID,
+              name: "host-name",
+              region: "eu-north1",
+              status: "off",
+              metadata: {
+                owner: ACCOUNT_ID,
+                machine: {
+                  cloud: "nebius",
+                  machine_type: "gpu-h100-sxm-1gpu",
+                  metadata: { cpu: 16, ram_gb: 200 },
+                },
+                pricing_model: "on_demand",
+              },
+            },
+          ],
+        };
+      }
+      if (sql.includes("FROM account_impersonation_sessions")) {
+        return { rows: [] };
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    });
+
+    getBrowserAuthSessionHashMock = jest.fn(() => "session-hash");
+
+    const { updateHostMachine } = await import("./hosts");
+    await expect(
+      updateHostMachine({
+        account_id: ACCOUNT_ID,
+        browser_id: "browser-1",
+        id: HOST_ID,
+        pricing_model: "spot",
+      }),
+    ).rejects.toThrow(/Nebius Spot/);
+  });
+
   it("rejects self-hosted host machine updates for non-admins", async () => {
     queryMock = jest.fn(async (sql: string) => {
       if (sql.includes("SELECT * FROM project_hosts WHERE id=$1")) {
@@ -2194,6 +2386,147 @@ describe("hosts browser fresh auth gating", () => {
         disk_gb: 100,
       }),
     ).rejects.toThrow("self-hosted hosts are limited to admins");
+  });
+
+  it("rejects local host machine updates for non-admins (057)", async () => {
+    queryMock = jest.fn(async (sql: string) => {
+      if (sql.includes("SELECT * FROM project_hosts WHERE id=$1")) {
+        return {
+          rows: [
+            {
+              id: HOST_ID,
+              name: "host-name",
+              region: "pending",
+              status: "off",
+              metadata: {
+                owner: ACCOUNT_ID,
+                machine: { cloud: "local", metadata: {} },
+              },
+            },
+          ],
+        };
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    });
+    const { updateHostMachine } = await import("./hosts");
+    await expect(
+      updateHostMachine({ account_id: ACCOUNT_ID, id: HOST_ID, disk_gb: 100 }),
+    ).rejects.toThrow("local hosts are limited to admins");
+  });
+
+  it("rejects switching a host to local for non-admins (057)", async () => {
+    queryMock = jest.fn(async (sql: string) => {
+      if (sql.includes("SELECT * FROM project_hosts WHERE id=$1")) {
+        return {
+          rows: [
+            {
+              id: HOST_ID,
+              name: "host-name",
+              region: "us-west1",
+              status: "off",
+              metadata: {
+                owner: ACCOUNT_ID,
+                machine: { cloud: "gcp", metadata: {} },
+              },
+            },
+          ],
+        };
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    });
+    const { updateHostMachine } = await import("./hosts");
+    await expect(
+      updateHostMachine({
+        account_id: ACCOUNT_ID,
+        session_hash: "session-hash",
+        id: HOST_ID,
+        cloud: "local",
+      }),
+    ).rejects.toThrow("local hosts are limited to admins");
+  });
+
+  it("stores an updated self-host ssh target in canonical form (057)", async () => {
+    isAdminMock = jest.fn(async () => true);
+    const seen: string[] = [];
+    let stored: any;
+    queryMock = jest.fn(async (sql: string, params: any[]) => {
+      seen.push(sql.replace(/\s+/g, " ").slice(0, 80));
+      if (sql.includes("SELECT * FROM project_hosts WHERE id=$1")) {
+        return {
+          rows: [
+            {
+              id: HOST_ID,
+              name: "host-name",
+              region: "pending",
+              status: "off",
+              metadata: {
+                owner: ACCOUNT_ID,
+                machine: {
+                  cloud: "self-host",
+                  metadata: { self_host_ssh_target: "old@10.0.0.1" },
+                },
+              },
+            },
+          ],
+        };
+      }
+      if (/UPDATE project_hosts/.test(sql)) {
+        for (const p of params ?? []) {
+          const m = typeof p === "string" ? safeJson(p) : p;
+          const t = m?.machine?.metadata?.self_host_ssh_target;
+          if (t != null) stored = t;
+        }
+      }
+      return { rows: [] };
+    });
+    const { updateHostMachine } = await import("./hosts");
+    await updateHostMachine({
+      account_id: ACCOUNT_ID,
+      id: HOST_ID,
+      self_host_ssh_target: "  ubuntu@[2001:db8::1]:022 ",
+    }).catch((err) => {
+      throw new Error(`${err}\n${seen.join("\n")}`);
+    });
+    expect(stored).toBe("ubuntu@[2001:db8::1]:22");
+  });
+
+  it("rejects a self-host ssh target that is not allowed (057)", async () => {
+    isAdminMock = jest.fn(async () => true);
+    queryMock = jest.fn(async (sql: string) => {
+      if (sql.includes("SELECT * FROM project_hosts WHERE id=$1")) {
+        return {
+          rows: [
+            {
+              id: HOST_ID,
+              name: "host-name",
+              region: "pending",
+              status: "off",
+              metadata: {
+                owner: ACCOUNT_ID,
+                machine: { cloud: "self-host", metadata: {} },
+              },
+            },
+          ],
+        };
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    });
+    const { updateHostMachine } = await import("./hosts");
+    for (const target of [
+      "-oProxyCommand=touch /tmp/x",
+      "user@-oProxyCommand=id",
+      "User@host",
+      "user@host:0",
+      "user@169.254.169.254",
+    ]) {
+      await expect(
+        updateHostMachine({
+          account_id: ACCOUNT_ID,
+          id: HOST_ID,
+          self_host_ssh_target: target,
+        }),
+      ).rejects.toThrow("self_host_ssh_target");
+    }
   });
 
   it("rejects converting a host to self-hosted when disabled", async () => {
@@ -6305,6 +6638,507 @@ describe("hosts.upgradeHostSoftware", () => {
       }),
     );
   });
+
+  // The host's owner (or anyone else) who is not a site admin.
+  const lifecycleCalls: Array<[string, (hosts: any) => Promise<unknown>]> = [
+    [
+      "pullHostRootfsImage",
+      (h) =>
+        h.pullHostRootfsImage({
+          account_id: ACCOUNT_ID,
+          id: HOST_ID,
+          image: "x",
+        }),
+    ],
+    [
+      "deleteHostRootfsImage",
+      (h) =>
+        h.deleteHostRootfsImage({
+          account_id: ACCOUNT_ID,
+          id: HOST_ID,
+          image: "x",
+        }),
+    ],
+    [
+      "gcDeletedHostRootfsImages",
+      (h) =>
+        h.gcDeletedHostRootfsImages({ account_id: ACCOUNT_ID, id: HOST_ID }),
+    ],
+    [
+      "upgradeHostSoftware",
+      (h) =>
+        h.upgradeHostSoftware({
+          account_id: ACCOUNT_ID,
+          id: HOST_ID,
+          targets: [{ artifact: "project-host", version: "ph-v2" }],
+        }),
+    ],
+    [
+      "reconcileHostSoftware",
+      (h) => h.reconcileHostSoftware({ account_id: ACCOUNT_ID, id: HOST_ID }),
+    ],
+    [
+      "setHostRuntimeDeployments",
+      (h) =>
+        h.setHostRuntimeDeployments({
+          account_id: ACCOUNT_ID,
+          scope_type: "host",
+          id: HOST_ID,
+          deployments: [],
+        }),
+    ],
+    [
+      "reconcileHostRuntimeDeployments",
+      (h) =>
+        h.reconcileHostRuntimeDeployments({
+          account_id: ACCOUNT_ID,
+          id: HOST_ID,
+        }),
+    ],
+    [
+      "rollbackHostRuntimeDeployments",
+      (h) =>
+        h.rollbackHostRuntimeDeployments({
+          account_id: ACCOUNT_ID,
+          id: HOST_ID,
+          target_type: "artifact",
+          target: "project-host",
+          version: "ph-v1",
+        }),
+    ],
+    [
+      "rolloutHostManagedComponents",
+      (h) =>
+        h.rolloutHostManagedComponents({
+          account_id: ACCOUNT_ID,
+          id: HOST_ID,
+          components: ["project-host"],
+        }),
+    ],
+    [
+      "upgradeHostConnector",
+      (h) => h.upgradeHostConnector({ account_id: ACCOUNT_ID, id: HOST_ID }),
+    ],
+  ];
+
+  it.each(lifecycleCalls)(
+    "%s refuses the host's owner who is not an admin, before looking at the host",
+    async (_name, call) => {
+      isAdminMock = jest.fn(async () => false);
+      const hosts = await import("./hosts");
+      await expect(call(hosts)).rejects.toThrow(
+        "host software maintenance is limited to site admins",
+      );
+      expect(isAdminMock).toHaveBeenCalledWith(ACCOUNT_ID);
+      expect(queryMock).not.toHaveBeenCalled();
+      expect(resolveHostBayMock).not.toHaveBeenCalled();
+      expect(createLroMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(lifecycleCalls)(
+    "%s refuses an unknown host id with the admin-only error for a non-admin",
+    async (_name, call) => {
+      isAdminMock = jest.fn(async () => false);
+      queryMock = jest.fn(async () => ({ rows: [] }));
+      const hosts = await import("./hosts");
+      await expect(call(hosts)).rejects.toThrow(
+        "host software maintenance is limited to site admins",
+      );
+    },
+  );
+
+  it("still lets a site admin upgrade a host's software, and logs the admin's software source", async () => {
+    loggerWarnMock.mockReset();
+    const { upgradeHostSoftware } = await import("./hosts");
+    await upgradeHostSoftware({
+      account_id: ACCOUNT_ID,
+      id: HOST_ID,
+      targets: [{ artifact: "project-host", version: "ph-v2" }],
+      base_url: "http://10.1.2.3:8080/software",
+    });
+    expect(createLroMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "host-upgrade-software",
+        input: expect.objectContaining({
+          base_url: "http://10.1.2.3:8080/software",
+        }),
+      }),
+    );
+    expect(
+      loggerWarnMock.mock.calls.filter(
+        ([message]) => message === "host software base url from admin",
+      ),
+    ).toEqual([
+      [
+        "host software base url from admin",
+        {
+          account_id: ACCOUNT_ID,
+          host_id: HOST_ID,
+          entry: "upgradeHostSoftware",
+          source_host: "non-https",
+        },
+      ],
+    ]);
+  });
+
+  it.each([
+    ["no owner", {}],
+    ["a blank owner", { owner: "  " }],
+    ["another owner", { owner: "acct-other" }],
+  ])("refuses a non-admin read of a host with %s", async (_label, metadata) => {
+    isAdminMock = jest.fn(async () => false);
+    queryMock = jest.fn(async (sql: string) => {
+      if (sql.includes("FROM project_hosts")) {
+        return { rows: [{ id: HOST_ID, status: "running", metadata }] };
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    });
+    const { listHostRuntimeDeployments } = await import("./hosts");
+    await expect(
+      listHostRuntimeDeployments({
+        account_id: ACCOUNT_ID,
+        scope_type: "host",
+        id: HOST_ID,
+      }),
+    ).rejects.toThrow("not authorized");
+    expect(listProjectHostRuntimeDeploymentsMock).not.toHaveBeenCalled();
+  });
+
+  it("lets the host's owner read its runtime deployments", async () => {
+    isAdminMock = jest.fn(async () => false);
+    const { listHostRuntimeDeployments } = await import("./hosts");
+    await expect(
+      listHostRuntimeDeployments({
+        account_id: ACCOUNT_ID,
+        scope_type: "host",
+        id: HOST_ID,
+      }),
+    ).resolves.toEqual([]);
+    expect(listProjectHostRuntimeDeploymentsMock).toHaveBeenCalled();
+  });
+
+  it("refuses a non-admin's software source for the version list, fetching nothing", async () => {
+    isAdminMock = jest.fn(async () => false);
+    const { listHostSoftwareVersions } = await import("./hosts");
+    await expect(
+      listHostSoftwareVersions({
+        account_id: ACCOUNT_ID,
+        base_url: "https://evil.example.test/software",
+        artifacts: ["tools"],
+        channels: ["latest"],
+      }),
+    ).rejects.toThrow("host software maintenance is limited to site admins");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("lists the site's own versions for a non-admin who names no source", async () => {
+    isAdminMock = jest.fn(async () => false);
+    getServerSettingsMock.mockResolvedValue({
+      project_hosts_software_base_url: "https://software.example.test/software",
+    });
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            url: "https://software.example.test/software/tools/v7/tools-linux-amd64.tar.xz",
+          }),
+        ),
+    );
+    const { listHostSoftwareVersions } = await import("./hosts");
+    await expect(
+      listHostSoftwareVersions({
+        account_id: ACCOUNT_ID,
+        artifacts: ["tools"],
+        channels: ["latest"],
+      }),
+    ).resolves.toEqual([
+      expect.objectContaining({ artifact: "tools", available: true }),
+    ]);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "https://software.example.test/software/tools/latest-linux-amd64.json",
+    ]);
+  });
+
+  it("lets a site admin name any software source for the version list", async () => {
+    loggerWarnMock.mockReset();
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            url: "http://10.1.2.3/software/tools/v7/tools-linux-amd64.tar.xz",
+          }),
+        ),
+    );
+    const { listHostSoftwareVersions } = await import("./hosts");
+    await listHostSoftwareVersions({
+      account_id: ACCOUNT_ID,
+      base_url: "http://10.1.2.3/software",
+      artifacts: ["tools"],
+      channels: ["latest"],
+    });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "http://10.1.2.3/software/tools/latest-linux-amd64.json",
+    ]);
+    expect(loggerWarnMock).toHaveBeenCalledWith(
+      "host software base url from admin",
+      expect.objectContaining({
+        account_id: ACCOUNT_ID,
+        entry: "listHostSoftwareVersions",
+        source_host: "non-https",
+      }),
+    );
+  });
+});
+
+describe("hosts software versions and channels at the entry points", () => {
+  const UNSAFE = "invalid host software version or channel";
+  beforeEach(() => {
+    isAdminMock = jest.fn(async () => true);
+    queryMock = jest.fn(async () => {
+      throw new Error("no host lookup expected");
+    });
+  });
+
+  it.each([
+    [
+      "upgradeHostSoftware with an unsafe version",
+      (h: any) =>
+        h.upgradeHostSoftware({
+          account_id: ACCOUNT_ID,
+          id: HOST_ID,
+          targets: [{ artifact: "project-host", version: "../x" }],
+        }),
+    ],
+    [
+      "upgradeHostSoftware with an unknown channel",
+      (h: any) =>
+        h.upgradeHostSoftware({
+          account_id: ACCOUNT_ID,
+          id: HOST_ID,
+          targets: [{ artifact: "project-host", channel: "x?y" }],
+        }),
+    ],
+    [
+      "setHostRuntimeDeployments",
+      (h: any) =>
+        h.setHostRuntimeDeployments({
+          account_id: ACCOUNT_ID,
+          scope_type: "host",
+          id: HOST_ID,
+          deployments: [
+            {
+              target_type: "artifact",
+              target: "project-host",
+              desired_version: "a/b",
+            },
+          ],
+        }),
+    ],
+    [
+      "rolloutHostManagedComponents",
+      (h: any) =>
+        h.rolloutHostManagedComponents({
+          account_id: ACCOUNT_ID,
+          id: HOST_ID,
+          components: ["project-host"],
+          desired_version: "current",
+        }),
+    ],
+    [
+      "rollbackHostRuntimeDeployments",
+      (h: any) =>
+        h.rollbackHostRuntimeDeployments({
+          account_id: ACCOUNT_ID,
+          id: HOST_ID,
+          target_type: "artifact",
+          target: "project-host",
+          version: "a#b",
+        }),
+    ],
+    [
+      "upgradeHostConnector",
+      (h: any) =>
+        h.upgradeHostConnector({
+          account_id: ACCOUNT_ID,
+          id: HOST_ID,
+          version: "a:b",
+        }),
+    ],
+    [
+      "rolloutHostRuntimeFleet",
+      (h: any) =>
+        h.rolloutHostRuntimeFleet({
+          account_id: ACCOUNT_ID,
+          host_ids: [HOST_ID],
+          artifact: "project-host",
+          version: "%2e%2e",
+        }),
+    ],
+  ])("refuses %s, even for an admin", async (_label, call) => {
+    const hosts = await import("./hosts");
+    await expect(call(hosts)).rejects.toThrow(UNSAFE);
+    expect(queryMock).not.toHaveBeenCalled();
+    expect(createLroMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["an upgrade target version", { targets: [{ version: "../x" }] }],
+    ["an upgrade target channel", { targets: [{ channel: "x/y" }] }],
+    ["a desired version", { desired_version: "a b" }],
+    ["a rollback version", { version: ".hidden" }],
+  ])(
+    "refuses a queued automatic operation that names %s",
+    async (_label, extra) => {
+      isAdminMock = jest.fn(async () => true);
+      const { hostSoftwareLifecycleOpRefusal } = await import("./hosts");
+      await expect(
+        hostSoftwareLifecycleOpRefusal({
+          kind: "host-upgrade-software",
+          account_id: ACCOUNT_ID,
+          input: { id: HOST_ID, automatic: true, ...extra },
+        }),
+      ).resolves.toBe(UNSAFE);
+    },
+  );
+});
+
+describe("hosts.desiredSoftwareTargetsForReconcile", () => {
+  // What the host reports it runs now, so every desired version below differs.
+  const software_inventory = [
+    { artifact: "project-host", current_version: "ph-v0" },
+    { artifact: "tools", current_version: "tools-0" },
+  ];
+
+  it("never targets an unsafe host-reported fallback version", async () => {
+    const { desiredSoftwareTargetsForReconcile } = await import("./hosts");
+    expect(
+      desiredSoftwareTargetsForReconcile({
+        id: HOST_ID,
+        version: "../x",
+        metadata: { software_inventory, software: { tools: "t:1" } },
+      }),
+    ).toEqual([]);
+    expect(
+      desiredSoftwareTargetsForReconcile({
+        id: HOST_ID,
+        version: "ph-v1",
+        metadata: { software_inventory, software: { project_host: "a/b" } },
+      }),
+    ).toEqual([]);
+  });
+
+  it("still targets a safe version", async () => {
+    const { desiredSoftwareTargetsForReconcile } = await import("./hosts");
+    expect(
+      desiredSoftwareTargetsForReconcile({
+        id: HOST_ID,
+        version: "ph-v1",
+        metadata: { software_inventory, software: { tools: "tools-7" } },
+      }),
+    ).toEqual([
+      { artifact: "project-host", version: "ph-v1" },
+      { artifact: "tools", version: "tools-7" },
+    ]);
+  });
+});
+
+describe("hosts.hostSoftwareLifecycleOpRefusal", () => {
+  const LIFECYCLE_KINDS = [
+    "host-upgrade-software",
+    "host-reconcile-software",
+    "host-rollout-managed-components",
+    "host-reconcile-runtime-deployments",
+    "host-rollback-runtime-deployments",
+  ];
+
+  it.each(LIFECYCLE_KINDS)(
+    "refuses a queued %s requested by a non-admin",
+    async (kind) => {
+      isAdminMock = jest.fn(async () => false);
+      const { hostSoftwareLifecycleOpRefusal } = await import("./hosts");
+      await expect(
+        hostSoftwareLifecycleOpRefusal({
+          kind,
+          account_id: ACCOUNT_ID,
+          input: { id: HOST_ID, account_id: ACCOUNT_ID },
+        }),
+      ).resolves.toBe("host software maintenance is limited to site admins");
+      expect(isAdminMock).toHaveBeenCalledWith(ACCOUNT_ID);
+    },
+  );
+
+  it.each(LIFECYCLE_KINDS)("runs a %s requested by an admin", async (kind) => {
+    isAdminMock = jest.fn(async () => true);
+    const { hostSoftwareLifecycleOpRefusal } = await import("./hosts");
+    await expect(
+      hostSoftwareLifecycleOpRefusal({
+        kind,
+        account_id: ACCOUNT_ID,
+        input: { id: HOST_ID, base_url: "http://10.1.2.3/software" },
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("runs the site's own automatic convergence, whoever it is attributed to", async () => {
+    isAdminMock = jest.fn(async () => false);
+    const { hostSoftwareLifecycleOpRefusal } = await import("./hosts");
+    await expect(
+      hostSoftwareLifecycleOpRefusal({
+        kind: "host-upgrade-software",
+        account_id: ACCOUNT_ID,
+        input: { id: HOST_ID, automatic: true },
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it.each([
+    [
+      "names a software source",
+      { automatic: true, base_url: "https://x.test" },
+    ],
+    ["is only truthy", { automatic: "true" }],
+  ])(
+    "refuses an automatic-looking operation by a non-admin that %s",
+    async (_label, extra) => {
+      isAdminMock = jest.fn(async () => false);
+      const { hostSoftwareLifecycleOpRefusal } = await import("./hosts");
+      await expect(
+        hostSoftwareLifecycleOpRefusal({
+          kind: "host-upgrade-software",
+          account_id: ACCOUNT_ID,
+          input: { id: HOST_ID, ...extra },
+        }),
+      ).resolves.toBe("host software maintenance is limited to site admins");
+    },
+  );
+
+  it("refuses a lifecycle operation with no requester", async () => {
+    isAdminMock = jest.fn(async () => true);
+    const { hostSoftwareLifecycleOpRefusal } = await import("./hosts");
+    await expect(
+      hostSoftwareLifecycleOpRefusal({
+        kind: "host-upgrade-software",
+        input: { id: HOST_ID },
+      }),
+    ).resolves.toBe("host software maintenance is limited to site admins");
+    expect(isAdminMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["host-start", "host-stop", "host-public-route", "host-drain"])(
+    "leaves %s to its own checks",
+    async (kind) => {
+      isAdminMock = jest.fn(async () => false);
+      const { hostSoftwareLifecycleOpRefusal } = await import("./hosts");
+      await expect(
+        hostSoftwareLifecycleOpRefusal({
+          kind,
+          account_id: ACCOUNT_ID,
+          input: { id: HOST_ID },
+        }),
+      ).resolves.toBeUndefined();
+    },
+  );
 });
 
 describe("hosts.stopHostProjects / restartHostProjects", () => {
@@ -7933,6 +8767,42 @@ describe("hosts.listHosts bootstrap normalization", () => {
     expect(hosts[0].id).toBe(HOST_ID);
   });
 
+  it("refuses a caller's admin view, whatever options it sends, before asking other bays", async () => {
+    process.env.COCALC_CLUSTER_BAY_IDS = "bay-0,bay-1";
+    process.env.COCALC_BAY_ID = "bay-0";
+    isAdminMock = jest.fn(async () => false);
+    hostConnectionListMock = jest.fn(async () => []);
+    const { listHosts } = await import("./hosts");
+    for (const extra of [{}, { trusted_admin_view: true }]) {
+      await expect(
+        listHosts({
+          account_id: ACCOUNT_ID,
+          admin_view: true,
+          ...extra,
+        } as any),
+      ).rejects.toThrow("not authorized");
+    }
+    expect(hostConnectionListMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps trusted options for server code, but never forwards them", async () => {
+    process.env.COCALC_CLUSTER_BAY_IDS = "bay-0,bay-1";
+    process.env.COCALC_BAY_ID = "bay-0";
+    isAdminMock = jest.fn(async () => false);
+    hostConnectionListMock = jest.fn(async () => []);
+    const { listHostsInternal } = await import("./hosts");
+    const hosts = await listHostsInternal({
+      account_id: ACCOUNT_ID,
+      admin_view: true,
+      trusted_admin_view: true,
+    });
+    expect(hosts.map((host) => host.id)).toEqual([HOST_ID]);
+    expect(hostConnectionListMock).toHaveBeenCalledWith({
+      account_id: ACCOUNT_ID,
+      admin_view: true,
+    });
+  });
+
   it("keeps machine and pricing fields for cross-owner admin host lists", async () => {
     getClusterAccountsByIdsDirectMock = jest.fn(async () => [
       {
@@ -8980,6 +9850,169 @@ describe("hosts.recordClaudeSubscriptionUsage", () => {
   });
 });
 
+describe("hosts.recordCodexSubscriptionUsage", () => {
+  const HOST_UUID = "00000000-0000-4000-8000-000000000301";
+  const ACCOUNT_UUID = "00000000-0000-4000-8000-000000000302";
+  const PROJECT_UUID = "00000000-0000-4000-8000-000000000303";
+  const CREDENTIAL_UUID = "00000000-0000-4000-8000-000000000304";
+  const now = Date.now();
+  const five = { utilization: 0.3, resets_at: Math.floor(now / 1000) + 3600 };
+  const week = {
+    utilization: 0.6,
+    resets_at: Math.floor(now / 1000) + 3 * 86400,
+  };
+  const observed_at = new Date(now - 60_000).toISOString();
+  const request = (usage: unknown) => ({
+    host_id: HOST_UUID,
+    project_id: PROJECT_UUID,
+    owner_account_id: ACCOUNT_UUID,
+    credential_id: CREDENTIAL_UUID,
+    usage,
+  });
+  const credentialRow = (metadata: Record<string, unknown>, extra = {}) => ({
+    id: CREDENTIAL_UUID,
+    provider: "openai",
+    kind: "codex-subscription-auth-json",
+    scope: "account",
+    owner_account_id: ACCOUNT_UUID,
+    metadata,
+    created: new Date(),
+    updated: new Date(),
+    revoked: null,
+    last_used: null,
+    ...extra,
+  });
+  const writes = () =>
+    queryMock.mock.calls
+      .filter(([sql]) => `${sql}`.includes("jsonb_set"))
+      .map(([, params]) => [params.at(-2), JSON.parse(params.at(-1))]);
+
+  it("merges the report into the stored snapshot and appends its weekly reading", async () => {
+    const stored = {
+      observed_at: new Date(now - 3600_000).toISOString(),
+      windows: { five_hour: five, seven_day: { ...week, utilization: 0.5 } },
+    };
+    queryMock = jest.fn(async (sql: string, params?: any[]) => {
+      if (sql.includes("SELECT owning_bay_id"))
+        return { rows: [{ owning_bay_id: null }], rowCount: 1 };
+      if (sql.includes("FROM external_credentials")) {
+        expect(params?.slice(0, 4)).toEqual([
+          ACCOUNT_UUID,
+          "openai",
+          "codex-subscription-auth-json",
+          "account",
+        ]);
+        return {
+          rows: [credentialRow({ label: "Work", codex_usage: stored })],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes("jsonb_set")) return { rows: [], rowCount: 1 };
+      throw Error(`unexpected query ${sql}`);
+    });
+    const { recordCodexSubscriptionUsage } = await import("./hosts");
+    // A rolling update with only the weekly window (and something extra).
+    await expect(
+      recordCodexSubscriptionUsage(
+        request({
+          observed_at,
+          windows: { seven_day: week },
+          provider_response: "private",
+        }),
+      ),
+    ).resolves.toBe(true);
+    const [snapshot, history] = writes();
+    expect(snapshot).toEqual([
+      "codex_usage",
+      { observed_at, windows: { five_hour: five, seven_day: week } },
+    ]);
+    expect(history).toEqual([
+      "codex_usage_history",
+      [
+        {
+          at: Date.parse(observed_at),
+          week: 0.6,
+          resets_at: week.resets_at,
+        },
+      ],
+    ]);
+    expect(JSON.stringify(writes())).not.toMatch(/private/);
+  });
+
+  it("records no weekly reading from a report without one", async () => {
+    queryMock = jest.fn(async (sql: string) => {
+      if (sql.includes("SELECT owning_bay_id"))
+        return { rows: [{ owning_bay_id: null }], rowCount: 1 };
+      if (sql.includes("FROM external_credentials"))
+        return {
+          rows: [
+            credentialRow({
+              codex_usage: {
+                observed_at: new Date(now - 3600_000).toISOString(),
+                windows: { seven_day: week },
+              },
+            }),
+          ],
+          rowCount: 1,
+        };
+      if (sql.includes("jsonb_set")) return { rows: [], rowCount: 1 };
+      throw Error(`unexpected query ${sql}`);
+    });
+    const { recordCodexSubscriptionUsage } = await import("./hosts");
+    await expect(
+      recordCodexSubscriptionUsage(
+        request({ observed_at, windows: { five_hour: five } }),
+      ),
+    ).resolves.toBe(true);
+    // The kept weekly reading is in the snapshot, not in the history.
+    expect(writes()).toEqual([
+      [
+        "codex_usage",
+        { observed_at, windows: { five_hour: five, seven_day: week } },
+      ],
+    ]);
+  });
+
+  it("changes nothing for a credential the owner does not have", async () => {
+    queryMock = jest.fn(async (sql: string) => {
+      if (sql.includes("SELECT owning_bay_id"))
+        return { rows: [{ owning_bay_id: null }], rowCount: 1 };
+      if (sql.includes("FROM external_credentials"))
+        return {
+          rows: [
+            credentialRow({}, { id: "00000000-0000-4000-8000-000000000399" }),
+          ],
+          rowCount: 1,
+        };
+      throw Error(`unexpected query ${sql}`);
+    });
+    const { recordCodexSubscriptionUsage } = await import("./hosts");
+    await expect(
+      recordCodexSubscriptionUsage(
+        request({ observed_at, windows: { five_hour: five } }),
+      ),
+    ).resolves.toBe(false);
+    expect(writes()).toEqual([]);
+  });
+
+  it("rejects invalid usage and unauthorized hosts before writing", async () => {
+    queryMock = jest.fn(async () => ({ rows: [], rowCount: 0 }));
+    resolveProjectReferenceAllowRemoteMock = jest.fn(async () => ({
+      host_id: "another-host",
+    }));
+    const { recordCodexSubscriptionUsage } = await import("./hosts");
+    await expect(
+      recordCodexSubscriptionUsage(request({ windows: {} })),
+    ).rejects.toThrow("invalid Codex usage");
+    await expect(
+      recordCodexSubscriptionUsage(
+        request({ observed_at, windows: { five_hour: five } }),
+      ),
+    ).rejects.toThrow("host is not authorized");
+    expect(writes()).toEqual([]);
+  });
+});
+
 describe("hosts.recordConvergedProjectHostUpgradeInternal", () => {
   let installedArtifacts: any[];
   beforeEach(() => {
@@ -9159,5 +10192,121 @@ describe("hosts.recordConvergedProjectHostUpgradeInternal", () => {
     expect(deployments.every((d: any) => d.desired_version === "ph-v2")).toBe(
       true,
     );
+  });
+});
+
+function safeJson(value: string): any {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+}
+
+describe("hosts.recordAgentTurnUsage", () => {
+  const HOST_UUID = "00000000-0000-4000-8000-000000000401";
+  const OWNER = "00000000-0000-4000-8000-000000000402";
+  const OTHER = "00000000-0000-4000-8000-000000000405";
+  const PROJECT_UUID = "00000000-0000-4000-8000-000000000403";
+  const usage = (over: Record<string, unknown> = {}) => ({
+    project_id: PROJECT_UUID,
+    path: "a.chat",
+    thread_id: "t1",
+    provider: "claude",
+    payment: "account-subscription",
+    models: [
+      {
+        model: "claude-opus-5-5",
+        input_tokens: 1,
+        cached_input_tokens: 2,
+        cache_write_tokens: 3,
+        output_tokens: 4,
+        reasoning_output_tokens: 0,
+      },
+    ],
+    started_at: Date.now() - 60_000,
+    ended_at: Date.now() - 1_000,
+    outcome: "completed",
+    ...over,
+  });
+
+  beforeEach(() => {
+    recordAgentTurnUsageForAccountMock = jest.fn(
+      async (_owner: string, rows: unknown[]) => rows.length,
+    );
+  });
+
+  it("stores revalidated turns for owners of the host's projects", async () => {
+    queryMock = jest.fn(async (sql: string, params: any[]) => {
+      if (sql.includes("SELECT owning_bay_id"))
+        return params[2] === OWNER
+          ? { rows: [{ owning_bay_id: null }], rowCount: 1 }
+          : { rows: [], rowCount: 0 };
+      throw Error(`unexpected query ${sql}`);
+    });
+    resolveProjectReferenceAllowRemoteMock = jest.fn(async () => undefined);
+    const { recordAgentTurnUsage } = await import("./hosts");
+    await expect(
+      recordAgentTurnUsage({
+        host_id: HOST_UUID,
+        reports: [
+          { owner_account_id: OWNER, usage: usage({ prompt: "secret" }) },
+          { owner_account_id: OWNER, usage: usage({ thread_id: "t2" }) },
+          // Not a collaborator on the host's project: dropped.
+          { owner_account_id: OTHER, usage: usage() },
+          // Invalid: dropped.
+          { owner_account_id: OWNER, usage: usage({ models: [] }) },
+          // Dated far in the future: dropped.
+          {
+            owner_account_id: OWNER,
+            usage: usage({ ended_at: Date.now() + 365 * 86_400_000 }),
+          },
+          { owner_account_id: "nope", usage: usage() },
+        ],
+      }),
+    ).resolves.toEqual({ recorded: 2 });
+    expect(recordAgentTurnUsageForAccountMock).toHaveBeenCalledTimes(1);
+    const [owner, rows] = recordAgentTurnUsageForAccountMock.mock.calls[0];
+    expect(owner).toBe(OWNER);
+    expect(rows.map((r: any) => r.usage.thread_id)).toEqual(["t1", "t2"]);
+    expect(rows[0].usage).not.toHaveProperty("prompt");
+    expect(rows[0].host_id).toBe(HOST_UUID);
+    // One authorization query for the owner/project pair, one for OTHER.
+    expect(
+      queryMock.mock.calls.filter(([sql]) => sql.includes("SELECT owning_bay_id")),
+    ).toHaveLength(2);
+  });
+
+  it("bounds a report and requires a host", async () => {
+    const { recordAgentTurnUsage } = await import("./hosts");
+    await expect(
+      recordAgentTurnUsage({ reports: [] } as any),
+    ).rejects.toThrow("host_id");
+    await expect(
+      recordAgentTurnUsage({
+        host_id: HOST_UUID,
+        reports: Array.from({ length: 51 }, () => ({
+          owner_account_id: OWNER,
+          usage: usage(),
+        })),
+      }),
+    ).rejects.toThrow("too many");
+  });
+
+  it("does not fail the report when one owner's home bay is unreachable", async () => {
+    queryMock = jest.fn(async () => ({
+      rows: [{ owning_bay_id: null }],
+      rowCount: 1,
+    }));
+    recordAgentTurnUsageForAccountMock = jest.fn(async () => {
+      throw Error("home bay down");
+    });
+    const { recordAgentTurnUsage } = await import("./hosts");
+    await expect(
+      recordAgentTurnUsage({
+        host_id: HOST_UUID,
+        reports: [{ owner_account_id: OWNER, usage: usage() }],
+      }),
+    ).resolves.toEqual({ recorded: 0 });
   });
 });

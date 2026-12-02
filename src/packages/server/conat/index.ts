@@ -69,8 +69,11 @@ import { startShareViewsRetentionMaintenance } from "@cocalc/server/public-direc
 import { startUsageRetentionMaintenance } from "@cocalc/server/membership/usage-retention-maintenance";
 import { startProjectApiKeyRevocationMaintenance } from "@cocalc/server/api/project-membership-maintenance";
 import { startApiKeyActionMaintenance } from "@cocalc/server/api/key-action-maintenance";
+import { startArtifactCatalogMaintenance } from "@cocalc/server/artifacts/catalog-maintenance";
+import { startArtifactCatalogHintDrainer } from "@cocalc/server/artifacts/catalog-changes";
 import { startApiRelayQuotaMaintenance } from "@cocalc/server/membership/api-relay-maintenance";
 import initDeletedAccountRetention from "@cocalc/server/accounts/deleted-account-retention";
+import { initPasswordHashMigration } from "@cocalc/server/auth/password-hash-migration";
 import { startOAuthClientPurgeMaintenance } from "@cocalc/server/auth/oauth/purge";
 import { startSagebrushSyncRetentionMaintenance } from "@cocalc/server/sagebrush/sync-retention";
 import { startActiveUserMapHistoryMaintenance } from "@cocalc/server/active-user-map-history";
@@ -152,7 +155,10 @@ export function startConatApiBackgroundWorkers(): void {
   startProjectApiKeyRevocationMaintenance();
   startApiKeyActionMaintenance();
   startRestoreLroWorker();
+  // On every worker: a change committed by any worker wakes its own drainer.
+  startArtifactCatalogHintDrainer();
   if (isPrimaryBayWorker()) {
+    startArtifactCatalogMaintenance();
     startLegacyMigrationProjectRestoreWorker();
     startLegacyMigrationArtifactRefreshMaintenance();
   } else {
@@ -191,6 +197,7 @@ export function startConatApiBackgroundWorkers(): void {
     startOAuthClientPurgeMaintenance();
     startSagebrushSyncRetentionMaintenance();
     initDeletedAccountRetention();
+    initPasswordHashMigration();
   }
   startMembershipSideEffectsMaintenance();
   startSiteLicenseAffiliationReleaseMaintenance();
