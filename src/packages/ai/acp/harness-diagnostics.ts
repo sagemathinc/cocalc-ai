@@ -188,10 +188,13 @@ export class HarnessStderrDiagnostics {
    * can arrive just after its reply: wait for it before a snapshot.
    */
   async quiet({ idleMs = 150, maxMs = 1000 } = {}): Promise<void> {
-    const until = Date.now() + maxMs;
+    const startedAt = Date.now();
+    const until = startedAt + maxMs;
     while (!this.summary) {
       const now = Date.now();
-      const idle = now - this.lastAppendAt;
+      // At least one idle interval from now: the reason may arrive just
+      // after the reply even when stderr was empty or long quiet before.
+      const idle = now - Math.max(this.lastAppendAt, startedAt);
       if (idle >= idleMs || now >= until) return;
       await new Promise((resolve) =>
         setTimeout(resolve, Math.min(idleMs - idle, until - now)),

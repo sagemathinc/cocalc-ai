@@ -194,6 +194,21 @@ test("quiet waits for stderr that is still arriving, within a bound", async () =
   );
   await tail.quiet({ idleMs: 100, maxMs: 1000 });
   assert.ok(tail.snapshot().signals.includes("agent_process_died"));
+  // no stderr before, or none for a while: the reason still arrives just
+  // after the reply and is waited for
+  for (const prior of ["", "old line\n"]) {
+    const late = new HarnessStderrDiagnostics();
+    if (prior) late.append(prior);
+    await new Promise((resolve) => setTimeout(resolve, prior ? 300 : 0));
+    const waited = Date.now();
+    setTimeout(
+      () => late.append("Claude Agent process died: terminated by signal\n"),
+      40,
+    );
+    await late.quiet({ idleMs: 100, maxMs: 1000 });
+    assert.ok(Date.now() - waited >= 100);
+    assert.ok(late.snapshot().signals.includes("agent_process_died"), prior);
+  }
   // a stream that never goes quiet still resolves at maxMs
   const busy = new HarnessStderrDiagnostics();
   const timer = setInterval(() => busy.append("x"), 10);
