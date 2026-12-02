@@ -13,6 +13,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readFile,
   rm,
   stat,
   symlink,
@@ -227,32 +228,48 @@ describe("sandbox run directory handoff", () => {
         expect((await stat(join(dir, sub))).mode & 0o7777).toBe(0o700);
     });
 
-    it("removes the whole directory and fails on a symlink", async () => {
-      await symlink("/etc/shadow", join(dir, "auth.json"));
+    it("removes the symlinks a run made (never following them), keeping the rest", async () => {
+      // what Codex's login leaves: helper names linked to its binary, and a
+      // link an attacker might plant where the daemon later reads
+      const arg0 = join(dir, "tmp", "arg0", "codex-arg0abc");
+      await mkdir(arg0, { recursive: true });
+      await writeFile(join(arg0, ".lock"), "");
+      for (const name of ["apply_patch", "codex-linux-sandbox"])
+        await symlink("/opt/codex/bin/codex", join(arg0, name));
+      const outside = join(root, "outside-secret");
+      await writeFile(outside, "secret", { mode: 0o640 });
+      await symlink(outside, join(dir, "auth.json"));
       const d = takeBackDeps();
-      await expect(takeBackRunDir(dir, d)).rejects.toThrow(
-        "untrusted and removed (sandbox handoff: an entry is not a file or a directory)",
-      );
+      await takeBackRunDir(dir, d);
       expect(d.calls).toEqual([
         ["unshare", "chown", "-R", "-P", "-h", "--", "0:0", dir],
-        ["unshare", "rm", "-rf", "--one-file-system", "--", dir],
       ]);
-      await expect(lstat(dir)).rejects.toMatchObject({ code: "ENOENT" });
+      for (const link of [
+        join(arg0, "apply_patch"),
+        join(arg0, "codex-linux-sandbox"),
+        join(dir, "auth.json"),
+      ])
+        await expect(lstat(link)).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await stat(join(arg0, ".lock"))).mode & 0o7777).toBe(0o600);
+      // the link's target is untouched
+      expect((await stat(outside)).mode & 0o7777).toBe(0o640);
+      expect(await readFile(outside, "utf8")).toBe("secret");
     });
 
-    it("removes the whole directory and fails on a socket", async () => {
+    it("removes a socket a run made", async () => {
       const server: Server = createServer();
       await new Promise<void>((resolve) =>
         server.listen(join(dir, "cli", "sock"), resolve),
       );
       try {
-        await expect(takeBackRunDir(dir, takeBackDeps())).rejects.toThrow(
-          "not a file or a directory",
-        );
+        await takeBackRunDir(dir, takeBackDeps());
       } finally {
         await new Promise((resolve) => server.close(resolve));
       }
-      await expect(lstat(dir)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(lstat(join(dir, "cli", "sock"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect((await lstat(dir)).isDirectory()).toBe(true);
     });
 
     it("fails on an entry still not the daemon's, or a hard link", async () => {
