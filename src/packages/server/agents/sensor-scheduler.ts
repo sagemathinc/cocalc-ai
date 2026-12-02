@@ -20,6 +20,7 @@ import {
   parseSensorWake,
   reminderText,
   scheduledPromptText,
+  sensorRunReplyTimeoutMs,
   sensorKind,
   sensorUses,
   sensorDelivery,
@@ -430,7 +431,13 @@ export async function runClaimedSensor(row: ClaimedSensor): Promise<void> {
                   await changed();
                   return;
                 }
-                result = await host.api.runAgentSensor({
+                // The run may take its whole limit: wait that long for the
+                // reply (the host's default call timeout is far shorter).
+                const runner = await hostFor(
+                  { project_id: row.project_id, agent_id: row.agent_id },
+                  { timeout: sensorRunReplyTimeoutMs(timeout_seconds) },
+                );
+                result = await runner.api.runAgentSensor({
                   project_id: row.project_id,
                   sensor_id: row.sensor_id,
                   run_id,
