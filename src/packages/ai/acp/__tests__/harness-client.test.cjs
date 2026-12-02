@@ -1141,8 +1141,10 @@ test("a session whose process stopped mid-turn is told so with its next resumed 
   const { interruptedTurnPrompt } = require("../../dist/acp/harness-client");
   assert.match(
     interruptedTurnPrompt(),
-    /^\[CoCalc note\]\n[^]*nobody rejected them or asked you to stop[^]*\n\[\/CoCalc note\]\n\n$/,
+    /^\[CoCalc note\]\n[^]*that may or may not have been a person\. Do not resume them on your own: ask, or follow the person's latest message\.\n\[\/CoCalc note\]\n\n$/,
   );
+  // a person's deliberate stop must always win: never claim nobody stopped it
+  assert.doesNotMatch(interruptedTurnPrompt(), /nobody|not a person/);
   assert.ok(!open.has("fixture-session"));
   assert.equal(await text(resumed), "hello");
   await resumed.dispose();

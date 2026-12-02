@@ -56,9 +56,11 @@ test("a retry of a retry still carries the message, and the warning", () => {
   expect(second.match(/snapshots in \/tmp/g)?.length).toBeGreaterThanOrEqual(1);
 });
 
-test("the retry is told its cut-off tool calls were not rejected by a person", () => {
-  // Claude Code records them as rejected by the user, with "STOP and wait".
-  expect(build("Fix the build.", false)).toContain(
-    "may show as rejected or interrupted by the user: that was the interruption, not a person, and nobody asked you to stop.",
+test("the retry is told cut-off tool calls may or may not have been a person's doing", () => {
+  const prompt = build("Fix the build.", false);
+  expect(prompt).toContain(
+    "Tool calls cut off then may show as rejected or interrupted; that may or may not have been a person. Do not resume them on your own: ask, or follow the person's latest message.",
   );
+  // a person's deliberate stop must always win: never claim nobody stopped it
+  expect(prompt).not.toMatch(/nobody asked you to stop|not a person/);
 });

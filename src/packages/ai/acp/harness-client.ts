@@ -241,11 +241,12 @@ ${instructions}
  * Sent with the first turn of a resumed session whose previous process
  * stopped while a turn was running: the agent's tools then still running were
  * cut off, and Claude Code records them as rejected or interrupted by the
- * user, with an instruction to stop and wait. No person did that.
+ * user. That may or may not have been a person (a person may restart a
+ * project to stop an agent), so the note says so and never claims otherwise.
  */
 export function interruptedTurnPrompt(): string {
   return `[CoCalc note]
-Your previous turn in this session did not finish: the process running it was stopped (for example by a project or host restart). Tool calls that were still running then show as rejected or interrupted by the user, with an instruction to stop and wait. That was the process stopping, not a person: nobody rejected them or asked you to stop. Check what that work completed, then go on with the message below.
+Your previous turn ended because the process stopped (for example a restart). Tool calls cut off then may show as rejected or interrupted; that may or may not have been a person. Do not resume them on your own: ask, or follow the person's latest message.
 [/CoCalc note]
 
 `;
