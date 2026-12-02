@@ -300,7 +300,10 @@ describe("in-project scripts", () => {
     const script = claudeInProjectScript(join(root, "pid"), undefined, {
       credential: "project-secret",
       secretsRoot: secrets,
-    }).replace(/\nexec [^\n]*$/, '\necho "key=$ANTHROPIC_API_KEY"');
+    }).replace(
+      /\nexec [^\n]*$/,
+      '\necho "key=$ANTHROPIC_API_KEY auth=${ANTHROPIC_AUTH_TOKEN-unset} oauth=${CLAUDE_CODE_OAUTH_TOKEN-unset}"',
+    );
     const start = async () => {
       try {
         const { stdout } = await run("/bin/sh", ["-c", script], {
@@ -308,6 +311,8 @@ describe("in-project scripts", () => {
             HOME: home,
             PATH: process.env.PATH,
             ANTHROPIC_API_KEY: "from-image",
+            ANTHROPIC_AUTH_TOKEN: "token-from-image",
+            CLAUDE_CODE_OAUTH_TOKEN: "oauth-from-image",
           },
         });
         return stdout.trim();
@@ -321,9 +326,10 @@ describe("in-project scripts", () => {
     expect(await start()).toBe(79);
     await writeFile(join(secrets, "ANTHROPIC_API_KEY"), "x".repeat(16385));
     expect(await start()).toBe(79);
-    // the secret, trimmed, wins over the image's environment
+    // the secret, trimmed, wins over the image's environment, and no other
+    // Claude credential from it is left to override it or go along with it
     await writeFile(join(secrets, "ANTHROPIC_API_KEY"), "sk-ant-project\n");
-    expect(await start()).toBe("key=sk-ant-project");
+    expect(await start()).toBe("key=sk-ant-project auth=unset oauth=unset");
   });
 
   it("does not pass on settings-location overrides", () => {

@@ -277,6 +277,9 @@ export function claudeInProjectScript(
           claudeProjectSecretCheck(secretsRoot),
           `export ${PROJECT_SECRET_NAME}="$k"`,
           "unset k",
+          // only that key: no token from the project's environment may
+          // override it or be sent alongside it
+          "unset ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN",
         ]
       : [
           // checked again here, right before the adapter reads managed policy
