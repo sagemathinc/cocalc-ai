@@ -130,10 +130,6 @@ export default async function getCustomize(
 
       // Agent connectors this site has set up (names only).
       cliConnectors: enabledCliConnectors(settings as Record<string, unknown>),
-      claudeSubscriptionRuntime:
-        settings.claude_subscription_runtime === "project"
-          ? "project"
-          : "controller",
       // Federated connectors the site gate lists (names only); the hub also
       // refuses their turns server-side when the gate is off.
       federatedCliConnectors: parseFederatedGate(

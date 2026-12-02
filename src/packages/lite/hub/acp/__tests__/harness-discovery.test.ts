@@ -165,7 +165,7 @@ test("failed forks clean up without falling back to an empty session", async () 
   expect(client.prompt).not.toHaveBeenCalled();
 });
 
-test("revoked fork authority never launches a controller", async () => {
+test("revoked fork authority never launches the harness", async () => {
   setHarnessAuthorityValidator(async () => {
     throw Error("revoked");
   });
@@ -235,10 +235,6 @@ test.each(["account-api-key", "account-subscription"] as const)(
       }),
       expect.any(Function),
       30_000,
-      undefined,
-      mode === "account-subscription"
-        ? "claude-subscription-controller"
-        : "default",
     );
     expect(client.prompt).not.toHaveBeenCalled();
     expect(client.dispose).toHaveBeenCalledTimes(1);
@@ -263,10 +259,6 @@ test.each(["account-api-key", "account-subscription"] as const)(
       expect.objectContaining({ credential }),
       expect.any(Function),
       30_000,
-      undefined,
-      mode === "account-subscription"
-        ? "claude-subscription-controller"
-        : "default",
     );
   },
 );
