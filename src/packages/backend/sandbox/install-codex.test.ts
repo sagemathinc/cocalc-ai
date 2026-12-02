@@ -25,7 +25,7 @@ describe.each(["x64", "arm64"])("upstream Codex identity (%s)", (arch) => {
     matchesBinarySha256.mockResolvedValue(true);
     const { alreadyInstalled, SPEC } = require("./install");
     expect(await alreadyInstalled("codex")).toBe(true);
-    expect(matchesBinarySha256).toHaveBeenCalledTimes(3);
+    expect(matchesBinarySha256).toHaveBeenCalledTimes(6);
     expect(matchesBinarySha256.mock.calls[0][0]).toMatch(
       /codex-code-mode-host$/,
     );
@@ -37,6 +37,18 @@ describe.each(["x64", "arm64"])("upstream Codex identity (%s)", (arch) => {
       `${arch === "x64" ? "x86_64" : "aarch64"}-unknown-linux-musl.tar.gz`,
     );
   });
+
+  it.each(["LICENSE", "NOTICE", "BUBBLEWRAP-COPYING"])(
+    "treats a missing or changed license file %s as not installed",
+    async (name) => {
+      const { matchesBinarySha256 } = require("./binary-integrity");
+      matchesBinarySha256.mockImplementation(
+        async (path: string) => !path.endsWith(`/share/licenses/codex/${name}`),
+      );
+      const { alreadyInstalled } = require("./install");
+      expect(await alreadyInstalled("codex")).toBe(false);
+    },
+  );
 
   it("rejects a same-version stock CLI before running it", async () => {
     const { matchesBinarySha256 } = require("./binary-integrity");

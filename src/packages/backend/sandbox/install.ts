@@ -704,6 +704,17 @@ export async function alreadyInstalled(app: App) {
         return false;
       }
     }
+    // An install from before the license texts were shipped is incomplete.
+    for (const { name, sha256 } of CODEX_LICENSE_FILES) {
+      if (
+        !(await matchesBinarySha256(join(getCodexLicenseDir(), name), sha256))
+      ) {
+        return false;
+      }
+    }
+    if (!(await exists(join(getCodexLicenseDir(), "SOURCE")))) {
+      return false;
+    }
   }
   if (isCrossBuild()) {
     return true;
