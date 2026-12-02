@@ -4,18 +4,14 @@
  */
 
 /*
-When a Claude agent paid by the user's own Claude subscription runs in the
-project (the site's "project" Claude subscription runtime), another process
-in that project could deliberately use the session while it runs. CoCalc
-cannot protect against a collaborator who sets out to do that, so the user is
-told briefly before the first turn in a project with other collaborators, and
-again whenever the collaborators change, with a link to the docs page that
-explains it in full. If the collaborators cannot be read, the warning is
-shown. Like the backend (project-host's claudeSubscriptionRuntime), only the
-"project" runtime counts: any other value, or none, is the controller, which
-keeps the session out of the project, so there is nothing to warn about.
+A Claude agent paid by the user's own Claude subscription runs in the
+project's own container, so another process in that project could
+deliberately use the session while it runs. CoCalc cannot protect against a
+collaborator who sets out to do that, so the user is told briefly before the
+first turn in a project with other collaborators, and again whenever the
+collaborators change, with a link to the docs page that explains it in full.
+If the collaborators cannot be read, the warning is shown.
 */
-
 import { Modal } from "antd";
 import { redux } from "@cocalc/frontend/app-framework";
 import { appBasePath } from "@cocalc/frontend/customize/app-base-path";
@@ -61,15 +57,6 @@ export function claudeSubscriptionSharingRisk({
   accountId?: string;
   projectId?: string;
 }): { show: boolean; key: string } {
-  // The public site setting, under its site-settings name (the camelCase
-  // name exists only in the server-side customize object). Once /customize
-  // has loaded, the store always holds it (process_customize fills the site
-  // default, "controller"); before that, fail toward showing, so a very early
-  // first turn on a "project" site is not sent without the warning.
-  const customize = redux.getStore?.("customize");
-  const loaded = !!customize?.get?.("_is_configured");
-  const runtime = customize?.get?.("claude_subscription_runtime");
-  if (loaded && runtime !== "project") return { show: false, key: "" };
   if (!projectId) return { show: true, key: "unknown" };
   const users = projectCollaborators(projectId);
   if (users == null) return { show: true, key: "unknown" };

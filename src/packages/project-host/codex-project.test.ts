@@ -69,7 +69,10 @@ jest.mock("@cocalc/project-runner/run/podman", () => ({
   networkArgument: jest.fn(() => "--network=pasta:--map-gw"),
   podmanRuntimeArgs: jest.fn(async () => []),
   projectPoolPodmanLauncher: jest.fn(() =>
-    require("@cocalc/backend/podman/launcher-mint").mintPodmanLauncher("podman", []),
+    require("@cocalc/backend/podman/launcher-mint").mintPodmanLauncher(
+      "podman",
+      [],
+    ),
   ),
   resolveHostContainersInternalAddress: (...args: any[]) =>
     resolveHostContainersInternalAddressMock(...args),
@@ -3393,7 +3396,7 @@ describe("getBuiltinLaunchpadSkillMounts", () => {
     const projectHome = path.join(tmp, "project-home");
     await fs.mkdir(projectHome, { recursive: true });
 
-    const { getBuiltinLaunchpadSkillMounts, getBuiltinClaudeSkillText } =
+    const { getBuiltinLaunchpadSkillMounts } =
       await import("./codex/codex-project");
     const mounts = await getBuiltinLaunchpadSkillMounts(projectHome);
     const canonicalSkill = path.join(
@@ -3410,9 +3413,6 @@ describe("getBuiltinLaunchpadSkillMounts", () => {
     await expect(
       fs.readFile(path.join(mounts[0].source, "SKILL.md"), "utf8"),
     ).resolves.toBe(await fs.readFile(canonicalSkill, "utf8"));
-    await expect(getBuiltinClaudeSkillText()).resolves.toBe(
-      await fs.readFile(canonicalSkill, "utf8"),
-    );
   });
 });
 
@@ -3438,19 +3438,14 @@ describe("project skill overrides never follow a project's symlinks", () => {
 
   it("a symlinked SKILL.md to a host file is not an override", async () => {
     const { projectHome, packagedSkills, host } = await setup();
-    const { getBuiltinClaudeSkillMount, getBuiltinLaunchpadSkillMounts } =
+    const { getBuiltinLaunchpadSkillMounts } =
       await import("./codex/codex-project");
-    for (const tool of [".claude", ".codex"]) {
-      const dir = path.join(projectHome, tool, "skills", "cocalc");
-      await fs.mkdir(dir, { recursive: true });
-      await fs.symlink(
-        path.join(host, "cocalc", "SKILL.md"),
-        path.join(dir, "SKILL.md"),
-      );
-    }
-    await expect(
-      getBuiltinClaudeSkillMount(projectHome, packagedSkills),
-    ).resolves.toHaveLength(1);
+    const dir = path.join(projectHome, ".codex", "skills", "cocalc");
+    await fs.mkdir(dir, { recursive: true });
+    await fs.symlink(
+      path.join(host, "cocalc", "SKILL.md"),
+      path.join(dir, "SKILL.md"),
+    );
     await expect(
       getBuiltinLaunchpadSkillMounts(projectHome, packagedSkills),
     ).resolves.toHaveLength(1);
@@ -3458,28 +3453,28 @@ describe("project skill overrides never follow a project's symlinks", () => {
 
   it("a symlinked directory on the way is not followed either", async () => {
     const { projectHome, packagedSkills, host } = await setup();
-    const { getBuiltinClaudeSkillMount } =
+    const { getBuiltinLaunchpadSkillMounts } =
       await import("./codex/codex-project");
     // The skill directory itself, then a higher ancestor.
-    await fs.mkdir(path.join(projectHome, ".claude", "skills"), {
+    await fs.mkdir(path.join(projectHome, ".codex", "skills"), {
       recursive: true,
     });
     await fs.symlink(
       path.join(host, "cocalc"),
-      path.join(projectHome, ".claude", "skills", "cocalc"),
+      path.join(projectHome, ".codex", "skills", "cocalc"),
     );
     await expect(
-      getBuiltinClaudeSkillMount(projectHome, packagedSkills),
+      getBuiltinLaunchpadSkillMounts(projectHome, packagedSkills),
     ).resolves.toHaveLength(1);
-    await fs.rm(path.join(projectHome, ".claude"), { recursive: true });
+    await fs.rm(path.join(projectHome, ".codex"), { recursive: true });
     await fs.mkdir(path.join(host, "skills"));
     await fs.rename(
       path.join(host, "cocalc"),
       path.join(host, "skills", "cocalc"),
     );
-    await fs.symlink(host, path.join(projectHome, ".claude"));
+    await fs.symlink(host, path.join(projectHome, ".codex"));
     await expect(
-      getBuiltinClaudeSkillMount(projectHome, packagedSkills),
+      getBuiltinLaunchpadSkillMounts(projectHome, packagedSkills),
     ).resolves.toHaveLength(1);
   });
 
@@ -3515,58 +3510,23 @@ describe("project skill overrides never follow a project's symlinks", () => {
 
   it("creates the skills directory, but never through a symlink", async () => {
     const { projectHome, packagedSkills, tmp } = await setup();
-    const { getBuiltinClaudeSkillMount } =
+    const { getBuiltinLaunchpadSkillMounts } =
       await import("./codex/codex-project");
-    await getBuiltinClaudeSkillMount(projectHome, packagedSkills);
+    await getBuiltinLaunchpadSkillMounts(projectHome, packagedSkills);
     expect(
       (
-        await fs.lstat(path.join(projectHome, ".claude", "skills"))
+        await fs.lstat(path.join(projectHome, ".codex", "skills"))
       ).isDirectory(),
     ).toBe(true);
     const elsewhere = path.join(tmp, "elsewhere");
     await fs.mkdir(elsewhere);
     const other = path.join(tmp, "other-home");
     await fs.mkdir(other);
-    await fs.symlink(elsewhere, path.join(other, ".claude"));
+    await fs.symlink(elsewhere, path.join(other, ".codex"));
     await expect(
-      getBuiltinClaudeSkillMount(other, packagedSkills),
+      getBuiltinLaunchpadSkillMounts(other, packagedSkills),
     ).resolves.toHaveLength(1);
     await expect(fs.readdir(elsewhere)).resolves.toEqual([]);
-  });
-});
-
-describe("getBuiltinClaudeSkillMount", () => {
-  it("mounts the canonical skill unless the project provides one", async () => {
-    const tmp = await mkTempDir("claude-skill-test-");
-    const projectHome = path.join(tmp, "project-home");
-    const packagedSkills = path.join(tmp, "packaged-skills");
-    const packagedSkill = path.join(packagedSkills, "cocalc");
-    const projectSkill = path.join(projectHome, ".claude", "skills", "cocalc");
-    await fs.mkdir(packagedSkill, { recursive: true });
-    await fs.mkdir(projectHome, { recursive: true });
-    await fs.writeFile(path.join(packagedSkill, "SKILL.md"), "# cocalc\n");
-    const { getBuiltinClaudeSkillMount } =
-      await import("./codex/codex-project");
-    await expect(
-      getBuiltinClaudeSkillMount(projectHome, packagedSkills),
-    ).resolves.toEqual([
-      {
-        source: packagedSkill,
-        target: "/home/user/.claude/skills/cocalc",
-        readOnly: true,
-      },
-    ]);
-    // The mount point left by an earlier start (an empty directory, maybe
-    // root-owned) is not an override: the skill still mounts.
-    await fs.mkdir(projectSkill, { recursive: true });
-    await expect(
-      getBuiltinClaudeSkillMount(projectHome, packagedSkills),
-    ).resolves.toHaveLength(1);
-    // A real project skill is.
-    await fs.writeFile(path.join(projectSkill, "SKILL.md"), "# mine\n");
-    await expect(
-      getBuiltinClaudeSkillMount(projectHome, packagedSkills),
-    ).resolves.toEqual([]);
   });
 });
 

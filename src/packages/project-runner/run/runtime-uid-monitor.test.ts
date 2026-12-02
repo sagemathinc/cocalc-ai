@@ -12,7 +12,6 @@ describe("side containers left from an earlier mode", () => {
   it("names every side launcher's containers, and never a project's", () => {
     for (const name of [
       `acp-${P}-x`,
-      `claude-controller-${P}-x`,
       `codex-${P}-abc`,
       `sandbox-${P}-1-ab`,
       "cocalc-rootfs-scan-1",

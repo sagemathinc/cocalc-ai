@@ -4,18 +4,16 @@
  */
 
 export const CLAUDE_SUBSCRIPTION_IN_PROJECT_BODY = String.raw`
-When you pay for Claude Code with your own Claude Pro or Max subscription, a
-site can run the agent in one of two places. This page explains the one where
-Claude Code runs **inside your project**: how your subscription is kept out of
-the project, what the agent does get, when that works, and what it means to
-share the project with collaborators.
+Claude Code runs **inside your project**: in the project's own container as
+the project user, like Codex. Its processes show in the project, and the
+project's MCP servers and skills work as configured there. This page explains
+how your Claude Pro or Max subscription, or an Anthropic API key stored in
+your account, is kept out of the project, what the agent does get, when that
+works, and what it means to share the project with collaborators.
 
-Which place is used is a site setting, **Claude Subscription Runtime**. Its
-default is **controller**, where Claude Code runs in a separate, isolated
-container and reaches your project through CoCalc's tools. With **project**,
-Claude Code runs in your project's own container as the project user, like
-Codex: its processes show in the project, and the project's MCP servers and
-skills work as configured there.
+A project-secret ANTHROPIC_API_KEY is different: Claude Code uses it directly
+in the project, where every collaborator and all project code can read it.
+See [Claude Code in CoCalc](/docs/ai/claude-code#project-api-key-secret).
 
 ## Using your subscription in a shared project
 
@@ -28,15 +26,16 @@ accident: it takes intentional circumvention, which violates Anthropic's terms
 of service. Your Claude subscription credential itself never enters the
 project. CoCalc cannot protect you from a collaborator who sets out to do
 this, so use your subscription only in projects where you trust every
-collaborator. With the default **controller** runtime, Claude Code does not
-run in your project, and none of this applies. The details are in
+collaborator. The details are in
 [Sharing a project with collaborators](/docs/ai/claude-subscription-in-project#sharing-a-project-with-collaborators)
 below; for everything a collaborator can do in a project, see
 [Collaborators and what they can do](/docs/projects/collaborator-trust).
 
 ## Your subscription stays outside the project
 
-Your Claude subscription credential never enters the project. Instead:
+Your Claude subscription credential never enters the project. Neither does an
+Anthropic API key stored in your account: its requests go through a relay on
+the host in the same way. Instead:
 
 1. When CoCalc starts Claude Code in your project, it creates a **relay
    token**: a random 256-bit stand-in, made new for that start.

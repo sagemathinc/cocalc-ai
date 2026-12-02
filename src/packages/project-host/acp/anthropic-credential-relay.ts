@@ -13,14 +13,13 @@ import {
 } from "@cocalc/util/ai/external-credential-profiles";
 import { getMasterConatClient } from "../master-conat-client";
 import { getLocalHostId } from "../sqlite/hosts";
-import {
-  createCredentialHttpRelay,
-  type CredentialHttpRelay,
-} from "./credential-http-relay";
 
-const ANTHROPIC_API_ORIGIN = "https://api.anthropic.com";
-
-async function getAnthropicAccountCredential({
+/**
+ * The account's Anthropic API key, resolved now from the hub. It stays on the
+ * host: Claude Code in the project reaches it only through a relay session
+ * (claude-subscription-in-project.ts).
+ */
+export async function getAnthropicAccountCredential({
   projectId,
   accountId,
   credentialId,
@@ -81,59 +80,42 @@ export async function validateAnthropicAccountCredentialAuthority(args: {
   await getAnthropicAccountCredential(args);
 }
 
-export async function createAnthropicAccountCredentialRelay({
+/** Records the credential's use; throws when it is no longer this account's. */
+export async function touchAnthropicAccountCredential({
   projectId,
   accountId,
   credentialId,
-  socketPath,
 }: {
   projectId: string;
   accountId: string;
   credentialId: string;
-  socketPath: string;
-}): Promise<CredentialHttpRelay> {
-  const payload = await getAnthropicAccountCredential({
-    projectId,
-    accountId,
-    credentialId,
-  });
+}): Promise<void> {
   const client = getMasterConatClient();
   const host_id = getLocalHostId();
   if (!client || !host_id)
-    throw Error("Anthropic credential authority changed");
-  const selector = {
-    provider: ANTHROPIC_API_PROVIDER,
-    kind: ANTHROPIC_API_KEY_KIND,
-    scope: "account" as const,
-    owner_account_id: accountId,
-  };
-  const relay = await createCredentialHttpRelay({
-    socketPath,
-    upstream: ANTHROPIC_API_ORIGIN,
-    allowedPathPrefix: "/v1/",
-    allowedMethods: ["GET", "POST"],
-    credential: { header: "x-api-key", value: payload },
-    authorize: () =>
-      getAnthropicAccountCredential({ projectId, accountId, credentialId }),
-  });
+    throw Error("Anthropic credential is unavailable or revoked");
+  let touched: unknown;
   try {
-    const touched = await callHub({
+    touched = await callHub({
       client,
       host_id,
       name: "hosts.touchExternalCredential",
       args: [
         {
           project_id: projectId,
-          selector,
+          selector: {
+            provider: ANTHROPIC_API_PROVIDER,
+            kind: ANTHROPIC_API_KEY_KIND,
+            scope: "account" as const,
+            owner_account_id: accountId,
+          },
           credential_id: credentialId,
         },
       ],
       timeout: 15_000,
     });
-    if (!touched) throw Error("credential authority changed during admission");
-    return relay;
   } catch {
-    await relay.close();
-    throw Error("Anthropic credential is unavailable or revoked");
+    touched = false;
   }
+  if (!touched) throw Error("Anthropic credential is unavailable or revoked");
 }
