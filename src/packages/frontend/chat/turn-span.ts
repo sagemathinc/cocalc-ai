@@ -8,12 +8,76 @@
 
 import { isLanguageModelService } from "@cocalc/util/db-schema/ai-models";
 import {
+  dateValue,
   field,
   historyArray,
   isAcpAssistantMessage,
   parentMessageId,
 } from "./access";
 import type { ChatMessageTyped } from "./types";
+
+/**
+ * Whether an agent turn has started: it is running, has a start time, or the
+ * agent has written its reply. Not a placeholder row for a queued prompt.
+ */
+export function turnHasStarted(turn: ChatMessageTyped): boolean {
+  return (
+    field<boolean>(turn, "generating") === true ||
+    Number(field(turn, "acp_started_at_ms")) > 0 ||
+    assistantFinishedAt(turn) > 0
+  );
+}
+
+/**
+ * Until when (ms) a turn can have been running: the start of the next started
+ * turn of its thread, or Infinity. A thread's turns run one at a time, so a
+ * turn whose end was never recorded (generating left on) ended by then at the
+ * latest. Without this it would count as running forever: a timer counting
+ * from its start, and every later message counted as arriving during it.
+ */
+export function turnRunningUntil(
+  turn: ChatMessageTyped,
+  turns: readonly ChatMessageTyped[],
+): number {
+  const start = dateValue(turn)?.valueOf();
+  if (start == null) return Infinity;
+  let until = Infinity;
+  for (const other of turns) {
+    const otherStart = dateValue(other)?.valueOf();
+    if (otherStart == null || otherStart <= start || otherStart >= until)
+      continue;
+    if (turnHasStarted(other)) until = otherStart;
+  }
+  return until;
+}
+
+/**
+ * The dates (ms, as strings) of agent turns still marked generating although
+ * a newer turn of the same thread has started: they are not running.
+ */
+export function supersededGeneratingDates(
+  messages: Iterable<[unknown, ChatMessageTyped | undefined]>,
+): Set<string> {
+  const newestByThread = new Map<string, number>();
+  const generating: { thread: string; start: number }[] = [];
+  for (const [, message] of messages) {
+    if (message == null || !isAcpAssistantMessage(message)) continue;
+    const thread = `${field<string>(message, "thread_id") ?? ""}`.trim();
+    const start = dateValue(message)?.valueOf();
+    if (!thread || start == null || !turnHasStarted(message)) continue;
+    newestByThread.set(
+      thread,
+      Math.max(newestByThread.get(thread) ?? -Infinity, start),
+    );
+    if (field<boolean>(message, "generating") === true)
+      generating.push({ thread, start });
+  }
+  const dates = new Set<string>();
+  for (const { thread, start } of generating) {
+    if (start < newestByThread.get(thread)!) dates.add(`${start}`);
+  }
+  return dates;
+}
 
 /** The time of the assistant's last edit of its reply (0 if none). */
 export function assistantFinishedAt(assistant: ChatMessageTyped): number {

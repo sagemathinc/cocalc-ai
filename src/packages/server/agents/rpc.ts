@@ -271,7 +271,11 @@ async function hostAgentRpcReportVersion(host_id: string): Promise<number> {
   return row?.for_build && row.for_build === row.build ? version : 1;
 }
 
-export async function hostFor(endpoint: AgentEndpoint) {
+export async function hostFor(
+  endpoint: AgentEndpoint,
+  // how long a call waits for the host's reply
+  { timeout = 35_000 }: { timeout?: number } = {},
+) {
   const project = (
     await agentStore().query(
       "SELECT host_id,state FROM projects WHERE project_id=$1 AND deleted IS NOT TRUE",
@@ -288,7 +292,7 @@ export async function hostFor(endpoint: AgentEndpoint) {
     api: createHostControlClient({
       host_id: project.host_id,
       client: await getExplicitHostControlClient({ host_id: project.host_id }),
-      timeout: 35_000,
+      timeout,
       noRetry: true,
     }),
   };

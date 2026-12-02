@@ -389,13 +389,16 @@ export function resolveEffectiveGenerating({
   isCodexThread,
   generating,
   acpInterrupted,
+  superseded = false,
 }: {
   isCodexThread: boolean;
   generating?: boolean;
   acpInterrupted: boolean;
+  /** A newer turn of the thread started: this one can't still be running. */
+  superseded?: boolean;
 }): boolean {
   if (!isCodexThread) return generating === true;
-  if (acpInterrupted) return false;
+  if (acpInterrupted || superseded) return false;
   return generating === true;
 }
 
