@@ -260,8 +260,11 @@ describeDb("agent sensors", () => {
     mockHostFor.mockClear();
     expect(await runDue()).toBe(1);
     expect(host.runAgentSensor).toHaveBeenCalledTimes(1);
-    // not the host client's default (35 s): the run's limit, the host's
+    // one host for the run's credentials and the run; its calls wait not
+    // the host client's default (35 s) but the run's limit, the host's
     // container overhead and a margin
+    expect(mockHostFor).toHaveBeenCalledTimes(1);
+    expect(lease.issued.at(-1)).toMatchObject({ host_id: "host" });
     expect(mockHostFor).toHaveBeenCalledWith(
       { project_id, agent_id },
       { timeout: sensorRunReplyTimeoutMs(240) },
