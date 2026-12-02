@@ -49,6 +49,10 @@ const INVENTORY: Record<string, { verbs: string[]; why: string }> = {
     verbs: ["run"],
     why: "L4 shared browser (sideLaunchPolicy shared-browser)",
   },
+  "project-host/codex/codex-device-login-separate.ts": {
+    verbs: ["run"],
+    why: "L5 Codex device login on a separate host: a one-off sandbox run (sandboxLaunchPolicy with the separate identity's map, --user 2001:2001, --runtime P)",
+  },
   "project-runner/run/sandbox-exec.ts": {
     verbs: ["run", "run", "exec"],
     why: "L5 sandbox exec: ephemeral run (sandboxLaunchPolicy: keep-id's side policy, or the separate identity's map) or exec into the own container (execLaunchPolicy)",
@@ -179,13 +183,20 @@ const HELPER_CALLS: Record<string, number> = {
   "project-host/acp/harness-reaper.ts": 3,
   "project-host/acp/qualified-harness-entry.ts": 1,
   "project-host/app-supervisor.ts": 2,
+  // Codex device login on a separate host: startCodexDeviceAuth starts the
+  // separate login (codex-device-login-separate.ts), which calls the separate
+  // sandbox run's steps (identity, OCI runtime check, acquire/release of the
+  // project's views and rootfs); hub/projects.ts's calls of
+  // startCodexDeviceAuth and cancelCodexDeviceAuth count through them.
+  "project-host/codex/codex-device-auth.ts": 1,
+  "project-host/codex/codex-device-login-separate.ts": 6,
   "project-host/conat-persist-daemon.ts": 2,
   "project-host/conat-persist.ts": 1,
   "project-host/exam/controller.ts": 2,
   "project-host/file-server.ts": 19,
   "project-host/host-agent.ts": 3,
   "project-host/hub/acp/worker-manager.ts": 7,
-  "project-host/hub/projects.ts": 2,
+  "project-host/hub/projects.ts": 4,
   "project-host/legacy-migration/project-archive.ts": 13,
   "project-host/main.ts": 28,
   "project-host/managed-component-rollout.ts": 2,
@@ -228,8 +239,8 @@ const UNSHARE_SITES: Record<string, { count: number; why: string }> = {
     why: "reads Podman's live maps (cat /proc/self/uid_map, gid_map)",
   },
   "project-runner/run/sandbox-handoff.ts": {
-    count: 2,
-    why: "a separate sandbox run's private run dir: chown -R -P -h to the run's inner ids, and rm -rf of exactly that dir after the run",
+    count: 3,
+    why: "a separate sandbox run's private run dir: chown -R -P -h to the run's inner ids, rm -rf of exactly that dir after the run, and (a writable one, the Codex login's staging home) chown -R -P -h back to 0:0 (the daemon) once the run's container is gone",
   },
 };
 

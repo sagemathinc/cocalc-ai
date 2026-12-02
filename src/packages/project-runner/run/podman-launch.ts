@@ -12,8 +12,10 @@ The host's mode (COCALC_PROJECT_RUNTIME_UID_MODE):
 - unset or exactly "keep-id": today's behavior. Every launcher gets exactly
   the arguments it always had.
 - exactly "separate": project containers run their user as the separate
-  uid, or don't start. The ephemeral sandbox run (sandbox-exec.ts) runs
-  under the project's own map and ids (sandboxLaunchPolicy). Every other
+  uid, or don't start. The ephemeral sandbox run (sandbox-exec.ts), and
+  Codex's device login (project-host codex-device-login-separate.ts, a
+  one-off sandbox run), run under the project's own map and ids
+  (sandboxLaunchPolicy). Every other
   side container (agent harness, Claude controller, Codex, shared browser,
   rootfs scan, rootfs build) is refused, until each is moved onto the
   project's ids. Agents that run inside the project's own container

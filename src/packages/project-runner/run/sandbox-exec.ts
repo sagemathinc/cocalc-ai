@@ -620,8 +620,11 @@ async function containerGone(name: string): Promise<boolean> {
 }
 
 /** A separate run's container is gone (removed once more if it isn't); no
- * name: it was never started. */
-async function separateRunGone(name: string | undefined): Promise<boolean> {
+ * name: it was never started. Also used by the Codex device login on a
+ * separate host (project-host codex-device-login-separate.ts). */
+export async function separateRunGone(
+  name: string | undefined,
+): Promise<boolean> {
   if (!name) return true;
   if (await containerGone(name)) return true;
   await removeContainer(name);
@@ -629,7 +632,7 @@ async function separateRunGone(name: string | undefined): Promise<boolean> {
 }
 
 /** Best effort: a killed run's container is removed, never left behind. */
-async function removeContainer(name: string): Promise<void> {
+export async function removeContainer(name: string): Promise<void> {
   await new Promise<void>((resolve) =>
     execFilePodman(
       ["rm", "--force", "--time", "0", name],
