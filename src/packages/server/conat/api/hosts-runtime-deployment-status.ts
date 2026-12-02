@@ -52,6 +52,96 @@ function pool() {
   return getPool();
 }
 
+// Artifact sizes are measured on the host by walking every installed version,
+// which takes many seconds on a host with a long version history and holds up
+// the host's other control calls while it runs.  So sizes are opt-in and only
+// for admins (see resolveRuntimeStatusIncludeSizes).  Within this hub process,
+// per host:
+// - concurrent callers share one pending sized read;
+// - a new sized read starts at most once per SIZED_INVENTORY_MIN_INTERVAL_MS,
+//   whatever the outcome of the previous one;
+// - a successful result is reused within that interval;
+// - callers stop waiting after SIZED_INVENTORY_MAX_WAIT_MS.  This does NOT
+//   cancel the walk on the host, which may keep running, and a later read
+//   may queue behind it there.
+// The state is per hub process: with several hub processes serving the API,
+// up to one sized read may start per process per interval.
+export const SIZED_INVENTORY_MIN_INTERVAL_MS = 60_000;
+export const SIZED_INVENTORY_MAX_WAIT_MS = 30_000;
+const sizedInventoryInFlight = new Map<string, Promise<any[]>>();
+const sizedInventoryLastStart = new Map<string, number>();
+const sizedInventoryRecent = new Map<string, { at: number; value: any[] }>();
+
+export function sizedInventoryForHost(
+  host_id: string,
+  read: () => Promise<any[]>,
+  now: () => number = Date.now,
+): Promise<any[]> {
+  const inFlight = sizedInventoryInFlight.get(host_id);
+  if (inFlight) {
+    return inFlight;
+  }
+  const recent = sizedInventoryRecent.get(host_id);
+  if (recent && now() - recent.at < SIZED_INVENTORY_MIN_INTERVAL_MS) {
+    return Promise.resolve(recent.value);
+  }
+  const lastStart = sizedInventoryLastStart.get(host_id);
+  if (
+    lastStart != null &&
+    now() - lastStart < SIZED_INVENTORY_MIN_INTERVAL_MS
+  ) {
+    return Promise.reject(
+      new Error("sized artifact inventory was read recently; try again later"),
+    );
+  }
+  sizedInventoryLastStart.set(host_id, now());
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("sized artifact inventory timed out")),
+      SIZED_INVENTORY_MAX_WAIT_MS,
+    );
+    timer.unref?.();
+  });
+  const result = Promise.race([Promise.resolve().then(read), timeout])
+    .then((value) => {
+      sizedInventoryRecent.set(host_id, { at: now(), value });
+      return value;
+    })
+    .finally(() => {
+      clearTimeout(timer);
+      sizedInventoryInFlight.delete(host_id);
+    });
+  sizedInventoryInFlight.set(host_id, result);
+  return result;
+}
+
+export function resetSizedInventoryStateForTests(): void {
+  sizedInventoryInFlight.clear();
+  sizedInventoryLastStart.clear();
+  sizedInventoryRecent.clear();
+}
+
+// Any account that can list a host may read its deployment status, but only an
+// admin may ask for artifact sizes.
+export async function resolveRuntimeStatusIncludeSizes({
+  include_sizes,
+  account_id,
+  isAdmin,
+}: {
+  include_sizes?: boolean;
+  account_id?: string;
+  isAdmin: (account_id: string) => Promise<boolean>;
+}): Promise<boolean> {
+  if (include_sizes !== true) {
+    return false;
+  }
+  if (!account_id || !(await isAdmin(account_id))) {
+    throw Error("artifact sizes are only available to admins");
+  }
+  return true;
+}
+
 export async function loadHostRowForRuntimeDeploymentsInternal(
   host_id: string,
 ): Promise<any | undefined> {
@@ -84,6 +174,7 @@ export async function getHostRuntimeDeploymentStatusInternal({
   row,
   running_statuses,
   hostControlClient,
+  include_sizes = false,
 }: {
   id: string;
   row: any;
@@ -92,6 +183,8 @@ export async function getHostRuntimeDeploymentStatusInternal({
     id: string,
     timeout_ms: number,
   ) => Promise<RuntimeStatusHostControlClient>;
+  // Callers must only set this for admins (resolveRuntimeStatusIncludeSizes).
+  include_sizes?: boolean;
 }): Promise<HostRuntimeDeploymentStatus> {
   const [configured, effective] = await Promise.all([
     listProjectHostRuntimeDeployments({
@@ -110,7 +203,11 @@ export async function getHostRuntimeDeploymentStatusInternal({
       const [componentsResult, artifactsResult, hostAgentResult] =
         await Promise.allSettled([
           client.getManagedComponentStatus(),
-          client.getInstalledRuntimeArtifacts({ include_sizes: true }),
+          include_sizes
+            ? sizedInventoryForHost(`${row?.id ?? id}`, () =>
+                client.getInstalledRuntimeArtifacts({ include_sizes: true }),
+              )
+            : client.getInstalledRuntimeArtifacts({ include_sizes: false }),
           client.getHostAgentStatus(),
         ]);
       if (componentsResult.status === "fulfilled") {
