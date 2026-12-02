@@ -100,9 +100,11 @@ jest.mock("./filesystem", () => ({
 const mockDetachLeftovers = jest.fn(async (..._args: any[]) => {});
 const mockUnmountOne = jest.fn(async (..._args: any[]) => {});
 const mockHeldLeases = jest.fn((..._args: any[]) => 0);
+const mockRetainLease = jest.fn(async (..._args: any[]) => true);
 jest.mock("./rootfs", () => ({
   detachLeftovers: (...args: any[]) => mockDetachLeftovers(...args),
   heldLeases: (...args: any[]) => mockHeldLeases(...args),
+  retainLease: (...args: any[]) => mockRetainLease(...args),
   mount: jest.fn(),
   unmount: (...args: any[]) => mockUnmountOne(...args),
   unmountAll: (...args: any[]) => mockUnmountAll(...args),
@@ -2473,6 +2475,74 @@ describe("project-runner podman orphan fallback", () => {
         expect(mockUmountProjectViews).not.toHaveBeenCalled();
         expect(mockUnmountOne).not.toHaveBeenCalled();
         expect(separateBrowserHolds(project1, NAME)).toBe(true);
+      });
+
+      it("a browser that outlived a daemon restart gets a lease at stop, never losing the last one", async () => {
+        const NAME2 = `${NAME}-0123456789abcdef`;
+        mockProjectHasViews.mockResolvedValue(true);
+        mockRetainLease.mockReset().mockResolvedValue(true);
+        // after a restart: a sandbox run adopts the project container's
+        // lease and takes its own, then ends (its lease goes back)
+        mockHeldLeases.mockReturnValue(0);
+        mockMountinfo = [
+          SAFE,
+          `30 22 8:1 / ${projectViewPath(project1, "home")} rw - ext4 /dev/sda1 rw`,
+        ].join("\n");
+        listed = [NAME];
+        await acquireSeparateSandbox({
+          project_id: project1,
+          home,
+          image: "docker.io/library/ubuntu:latest",
+          uid: P,
+        });
+        expect(mountRootFs).toHaveBeenCalledTimes(2);
+        await releaseSeparateSandbox(project1);
+        expect(mockUnmountOne).toHaveBeenCalledTimes(1);
+        mockUnmountOne.mockClear();
+        // left: the adopted lease; the browser, unknown to this daemon,
+        // can't be removed by the stop
+        mockHeldLeases.mockReturnValue(1);
+        await stop({ project_id: project1 });
+        // the spare lease became the browser's: nothing is released
+        expect(mockUnmountOne).not.toHaveBeenCalled();
+        expect(mockUnmountAll).not.toHaveBeenCalled();
+        expect(mockUmountProjectViews).not.toHaveBeenCalled();
+        expect(separateBrowserHolds(project1, NAME)).toBe(true);
+        expect(mockRetainLease).not.toHaveBeenCalled();
+
+        // a second unknown browser gets a new lease on the mounted rootfs
+        listed = [NAME, NAME2];
+        await stop({ project_id: project1 });
+        expect(mockRetainLease).toHaveBeenCalledTimes(1);
+        expect(separateBrowserHolds(project1, NAME2)).toBe(true);
+        expect(mockUnmountOne).not.toHaveBeenCalled();
+        listed = [];
+        expect(await releaseSeparateBrowser(project1, NAME2)).toBe(true);
+        mockUnmountOne.mockClear();
+        listed = [NAME];
+      });
+
+      it("a stop that can't give an unknown browser a lease, or can't list browsers, releases none", async () => {
+        const NAME2 = `${NAME}-0123456789abcdef`;
+        mockProjectHasViews.mockResolvedValue(true);
+        // no spare lease, and none can be retained
+        mockHeldLeases.mockReturnValue(0);
+        mockRetainLease.mockReset().mockResolvedValue(false);
+        listed = [NAME2];
+        await stop({ project_id: project1 });
+        expect(separateBrowserHolds(project1, NAME2)).toBe(false);
+        expect(mockUnmountOne).not.toHaveBeenCalled();
+        expect(mockUnmountAll).not.toHaveBeenCalled();
+        expect(mockUmountProjectViews).not.toHaveBeenCalled();
+        // Podman can't list them: one spare lease, still kept
+        mockHeldLeases.mockReturnValue(1);
+        listingFails = true;
+        await stop({ project_id: project1 });
+        expect(mockUnmountOne).not.toHaveBeenCalled();
+        expect(mockUnmountAll).not.toHaveBeenCalled();
+        listingFails = false;
+        listed = [];
+        mockRetainLease.mockReset().mockResolvedValue(true);
       });
 
       it("a stop whose browsers are gone gives their leases back and takes everything down", async () => {

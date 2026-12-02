@@ -69,6 +69,7 @@ import {
   projectPoolPodmanLauncherUnderAppArmor,
   releaseSeparateBrowser,
   resolveSharedScratchMount,
+  adoptSeparateBrowser,
   runSeparateBrowser,
   separateBrowserHolds,
   separateIdentityForStart,
@@ -531,7 +532,22 @@ async function startContainer(
       (await containerLabel(name, "cocalc.browser.network")) === network &&
       (await containerLabel(name, "cocalc.browser.key")) ===
         (keyFingerprint ?? "");
-    if (same) return { name, network, socket };
+    if (same) {
+      if (separate != null && !separateBrowserHolds(project_id, name)) {
+        // it outlived a daemon restart: it gets its rootfs lease here
+        const image = (
+          await readFile(getImageNamePath(separate.home), "utf8")
+        ).trim();
+        await adoptSeparateBrowser({
+          project_id,
+          name,
+          home: separate.home,
+          image,
+          uid: separate.identity.uid,
+        });
+      }
+      return { name, network, socket };
+    }
     await removeContainer(project_id, name);
   } else if (running.length >= MAX_BROWSERS_PER_PROJECT) {
     throw Error(

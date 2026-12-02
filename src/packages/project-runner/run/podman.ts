@@ -61,6 +61,7 @@ import { basename, join, relative, isAbsolute } from "node:path";
 import {
   detachLeftovers as detachRootfsLeftovers,
   heldLeases as heldRootfsLeases,
+  retainLease as retainRootfsLease,
   mount as mountRootFs,
   unmount as unmountRootFs,
   unmountAll as unmountAllRootFs,
@@ -3325,7 +3326,19 @@ async function stopUnlocked({ project_id }: { project_id: string }) {
           );
         }
         viewsHeld = browsersHold || (await sandboxesHoldViews(project_id));
-        if (viewsHeld) {
+        // A browser Podman lists that holds no lease here outlived a daemon
+        // restart: it gets one now (a spare lease, i.e. the container's own,
+        // first), so the release below never takes the last lease from
+        // under it. Podman can't tell: no lease goes at all.
+        const keepEveryLease =
+          browsersLeft == null ||
+          !(await adoptListedBrowsersLocked(project_id, browsersLeft));
+        if (viewsHeld && keepEveryLease) {
+          logger.error(
+            "stop: a browser of this project may run without a lease here; keeping every rootfs lease",
+            { project_id, browsers: browsersLeft },
+          );
+        } else if (viewsHeld) {
           // A sandbox (or a browser) of this project still runs on the views
           // and the rootfs: only the project container's own rootfs lease
           // goes (never one a sandbox or a browser holds); the last sandbox
@@ -3644,6 +3657,102 @@ export async function browserContainerGone(name: string): Promise<boolean> {
   return await containerNameUnlisted(name);
 }
 
+// Under the lifecycle lock: each of names (browsers Podman lists) that
+// holds no lease here gets one, a spare lease first (one no sandbox or
+// browser holds: the project container's own), else a new one on the
+// mounted rootfs. Resolves false if one could not get a lease.
+async function adoptListedBrowsersLocked(
+  project_id: string,
+  names: string[],
+): Promise<boolean> {
+  let spare =
+    heldRootfsLeases(project_id) -
+    sandboxHolderCount(project_id) -
+    browserHolderCount(project_id);
+  for (const name of names) {
+    if (separateBrowserHolds(project_id, name)) continue;
+    if (spare > 0) {
+      spare -= 1;
+    } else if (!(await retainRootfsLease(project_id))) {
+      return false;
+    }
+    const held = browserHolders.get(project_id) ?? new Set<string>();
+    held.add(name);
+    browserHolders.set(project_id, held);
+    logger.warn("browser: adopted a running browser's rootfs lease", {
+      project_id,
+      name,
+    });
+  }
+  return true;
+}
+
+/**
+ * A browser container found running (its start returns it as it is) that
+ * holds no lease here (it outlived a daemon restart): it gets one, as
+ * runSeparateBrowser would have given it, so that nothing releases the last
+ * lease under it.
+ */
+export async function adoptSeparateBrowser({
+  project_id,
+  name,
+  home,
+  image,
+  uid,
+}: {
+  project_id: string;
+  name: string;
+  home: string;
+  image: string;
+  uid: number;
+}): Promise<void> {
+  if (!isValidUUID(project_id)) throw Error("invalid project id");
+  await withProjectLifecycleLock(project_id, async () => {
+    if (separateBrowserHolds(project_id, name)) return;
+    await takeBrowserLeaseLocked({ project_id, name, home, image, uid });
+  });
+}
+
+// Under the lifecycle lock: a rootfs lease for the browser name (and, when
+// this daemon holds none, first one for the project's container, which then
+// runs from before a daemon restart), recorded for name.
+async function takeBrowserLeaseLocked({
+  project_id,
+  name,
+  home,
+  image,
+  uid,
+}: {
+  project_id: string;
+  name: string;
+  home: string;
+  image: string;
+  uid: number;
+}): Promise<string> {
+  const lease = async () =>
+    await mountRootFs({
+      project_id,
+      home,
+      config: { image },
+      idmapUid: uid,
+    });
+  if (
+    sandboxHolderCount(project_id) === 0 &&
+    browserHolderCount(project_id) === 0 &&
+    heldRootfsLeases(project_id) === 0
+  ) {
+    // The project's container runs from before a daemon restart, so its
+    // start's rootfs lease is not in this daemon: take it again for it (its
+    // stop gives it back), as a sandbox run does.
+    await lease();
+  }
+  const rootfs = await lease();
+  const held = browserHolders.get(project_id) ?? new Set<string>();
+  held.add(name);
+  browserHolders.set(project_id, held);
+  return rootfs;
+}
+
 /**
  * Run a project's browser container on a separate host (see above): under
  * the project's lifecycle lock, refused unless the project is running with
@@ -3686,27 +3795,13 @@ export async function runSeparateBrowser<T>(
         );
       }
     }
-    const lease = async () =>
-      await mountRootFs({
-        project_id,
-        home,
-        config: { image },
-        idmapUid: uid,
-      });
-    if (
-      sandboxHolderCount(project_id) === 0 &&
-      browserHolderCount(project_id) === 0 &&
-      heldRootfsLeases(project_id) === 0
-    ) {
-      // The project's container runs from before a daemon restart, so its
-      // start's rootfs lease is not in this daemon: take it again for it (its
-      // stop gives it back), as a sandbox run does.
-      await lease();
-    }
-    const rootfs = await lease();
-    const held = browserHolders.get(project_id) ?? new Set<string>();
-    held.add(name);
-    browserHolders.set(project_id, held);
+    const rootfs = await takeBrowserLeaseLocked({
+      project_id,
+      name,
+      home,
+      image,
+      uid,
+    });
     try {
       return await launch({
         rootfs,

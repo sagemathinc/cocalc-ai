@@ -26,6 +26,7 @@ const mockRequireOci = jest.fn();
 const mockRunSeparateBrowser = jest.fn();
 const mockReleaseSeparateBrowser = jest.fn();
 const mockSeparateBrowserHolds = jest.fn();
+const mockAdoptSeparateBrowser = jest.fn(async (..._args: any[]) => {});
 const mockHandOffPersistent = jest.fn();
 const mockDaemonStateCheck = jest.fn();
 const LAUNCHER = { name: "pool-launcher" };
@@ -96,6 +97,7 @@ jest.mock("@cocalc/project-runner/run/podman", () => ({
   releaseSeparateBrowser: (...args: any[]) =>
     mockReleaseSeparateBrowser(...args),
   separateBrowserHolds: (...args: any[]) => mockSeparateBrowserHolds(...args),
+  adoptSeparateBrowser: (...args: any[]) => mockAdoptSeparateBrowser(...args),
 }));
 jest.mock("@cocalc/project-runner/run/oci-runtime", () => ({
   ...jest.requireActual("@cocalc/project-runner/run/oci-runtime"),
@@ -481,6 +483,38 @@ describe("a separate host's browser", () => {
     ]);
     expect(mockUnmountRootFs).not.toHaveBeenCalled();
     expect(mockReleaseSeparateBrowser).not.toHaveBeenCalled();
+  });
+
+  it("a same browser found running without a lease here (it outlived a daemon restart) gets one", async () => {
+    mockAdoptSeparateBrowser.mockReset().mockResolvedValue(undefined);
+    // Podman lists it, with this network and key
+    mockPodman.mockImplementation(async (args: string[]) => {
+      if (args[0] === "ps") return { stdout: `${NAME}\n` };
+      if (args[0] === "inspect")
+        return {
+          stdout: args[2].includes("network") ? "project\n" : `${FP}\n`,
+        };
+      return { stdout: "" };
+    });
+    const request = {
+      appId: "cocalc-browser",
+      network: "project" as const,
+      keyFingerprint: FP,
+    };
+    await startSharedBrowserContainer(PROJECT, request);
+    expect(mockAdoptSeparateBrowser).toHaveBeenCalledWith({
+      project_id: PROJECT,
+      name: NAME,
+      home: expect.any(String),
+      image: "img:1",
+      uid: P,
+    });
+    expect(mockRunSeparateBrowser).not.toHaveBeenCalled();
+    // one this daemon already holds: nothing to adopt
+    mockAdoptSeparateBrowser.mockClear();
+    mockSeparateBrowserHolds.mockReturnValue(true);
+    await startSharedBrowserContainer(PROJECT, request);
+    expect(mockAdoptSeparateBrowser).not.toHaveBeenCalled();
   });
 
   it("its stop gives the lease back through the proof that it is gone", async () => {
