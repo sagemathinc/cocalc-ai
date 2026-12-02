@@ -1501,35 +1501,6 @@ async function hasProjectSkill(
   }
 }
 
-/** First-party skill text only: never load controller instructions from project HOME. */
-export async function getBuiltinClaudeSkillText(
-  packagedSkillsRoot?: string,
-): Promise<string> {
-  const root = await resolvePackagedSkillsRoot(packagedSkillsRoot);
-  const text = await fs.readFile(join(root, "cocalc", "SKILL.md"), "utf8");
-  if (!text.trim() || Buffer.byteLength(text) > 128 * 1024)
-    throw Error("Invalid packaged CoCalc skill");
-  return text;
-}
-
-export async function getBuiltinClaudeSkillMount(
-  projectHome: string,
-  packagedSkillsRoot?: string,
-): Promise<OptionalBindMount[]> {
-  // Best effort: the project home mount may already provide this path.
-  await ensureDirectoryBeneath(projectHome, [".claude", "skills"]);
-  if (await hasProjectSkill(projectHome, [".claude", "skills", "cocalc"]))
-    return [];
-  const skillsRoot = await resolvePackagedSkillsRoot(packagedSkillsRoot);
-  return [
-    {
-      source: join(skillsRoot, "cocalc"),
-      target: join(PROJECT_RUNTIME_HOME, ".claude", "skills", "cocalc"),
-      readOnly: true,
-    },
-  ];
-}
-
 function truncateForLog(value: string | undefined, max = 500): string {
   if (!value) return "";
   const text = value.trim();

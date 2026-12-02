@@ -3,11 +3,8 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
-import { createServer, request as httpRequest } from "node:http";
+import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { randomBytes } from "node:crypto";
-import { chmod, mkdir, unlink } from "node:fs/promises";
-import { dirname } from "node:path";
 import type {
   ClientRequest,
   IncomingHttpHeaders,
@@ -16,6 +13,7 @@ import type {
 } from "node:http";
 
 const MAX_REQUEST_BYTES = 128 * 1024 * 1024;
+// The header of the former per-sidecar socket relay: never forwarded.
 const RELAY_HEADER = "x-cocalc-credential-relay";
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -27,24 +25,6 @@ const HOP_BY_HOP_HEADERS = new Set([
   "transfer-encoding",
   "upgrade",
 ]);
-
-export interface CredentialHttpRelayOptions {
-  socketPath: string;
-  upstream: string;
-  allowedPathPrefix: string;
-  credential: { header: string; value: string };
-  /** Revalidate the exact credential for each request, including retained sessions. */
-  authorize?: () => Promise<string>;
-  allowedMethods?: readonly string[];
-  /** Tests only. Production provider relays must use HTTPS. */
-  allowHttpForTests?: boolean;
-}
-
-export interface CredentialHttpRelay {
-  socketPath: string;
-  token: string;
-  close(): Promise<void>;
-}
 
 function safeHeaders(
   source: IncomingHttpHeaders,
@@ -100,7 +80,7 @@ export interface ProviderRelayPolicy {
   credentialValue: () => Promise<string> | string;
 }
 
-/** Checked once when a relay or relay session is created. */
+/** Checked once when a relay session is created. */
 export function validateProviderRelayPolicy(options: {
   upstream: string;
   allowedPathPrefix: string;
@@ -143,8 +123,8 @@ export function validateProviderRelayPolicy(options: {
 /**
  * Forward one already-authorized request to the provider with the
  * credential header set, never forwarding the caller's own credentials or
- * hop-by-hop headers. Shared by the socket relay below and the relay sessions
- * on the project-reachable provider proxy (site-funded-proxy.ts).
+ * hop-by-hop headers. Used by the relay sessions on the project-reachable
+ * provider proxy (site-funded-proxy.ts).
  */
 export async function forwardProviderRequest({
   request,
@@ -244,81 +224,3 @@ export async function forwardProviderRequest({
   );
   request.pipe(providerRequest);
 }
-
-export async function createCredentialHttpRelay(
-  options: CredentialHttpRelayOptions,
-): Promise<CredentialHttpRelay> {
-  const { upstream, allowedMethods } = validateProviderRelayPolicy({
-    upstream: options.upstream,
-    allowedPathPrefix: options.allowedPathPrefix,
-    credentialHeader: options.credential.header,
-    allowedMethods: options.allowedMethods,
-    allowHttpForTests: options.allowHttpForTests,
-  });
-  if (!options.credential.value || /[\r\n]/.test(options.credential.value)) {
-    throw Error("Invalid credential relay policy");
-  }
-  const token = randomBytes(32).toString("base64url");
-  await mkdir(dirname(options.socketPath), { recursive: true, mode: 0o700 });
-  await unlink(options.socketPath).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") throw error;
-  });
-  let closing = false;
-  const requests = new Set<ClientRequest>();
-  const policy: ProviderRelayPolicy = {
-    upstream,
-    allowedPathPrefix: options.allowedPathPrefix,
-    allowedMethods,
-    credentialHeader: options.credential.header,
-    credentialValue: () =>
-      options.authorize ? options.authorize() : options.credential.value,
-  };
-  const server = createServer((request, response) => {
-    void forward(request, response).catch(() => {
-      request.resume();
-      fail(response, 403, "Credential is unavailable or revoked");
-    });
-  });
-  async function forward(request: IncomingMessage, response: ServerResponse) {
-    if (request.headers[RELAY_HEADER] !== token) {
-      request.resume();
-      fail(response, 401, "Credential relay authorization failed");
-      return;
-    }
-    await forwardProviderRequest({
-      request,
-      response,
-      policy,
-      requests,
-      isClosed: () => closing,
-    });
-  }
-  server.on("connect", (_request, socket) => socket.destroy());
-  server.on("upgrade", (_request, socket) => socket.destroy());
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(options.socketPath, () => {
-      server.off("error", reject);
-      resolve();
-    });
-  });
-  await chmod(options.socketPath, 0o600);
-  let closed: Promise<void> | undefined;
-  return {
-    socketPath: options.socketPath,
-    token,
-    close: () =>
-      (closed ??= new Promise<void>((resolve, reject) => {
-        closing = true;
-        for (const request of requests) request.destroy();
-        server.close((error) => (error ? reject(error) : resolve()));
-        server.closeAllConnections();
-      }).finally(() =>
-        unlink(options.socketPath).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error;
-        }),
-      )),
-  };
-}
-
-export const CREDENTIAL_RELAY_AUTH_HEADER = RELAY_HEADER;

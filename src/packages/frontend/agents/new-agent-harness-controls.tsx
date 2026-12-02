@@ -10,7 +10,7 @@ import {
   CLAUDE_POOL_VALUE,
   ClaudePoolPanel,
 } from "@cocalc/frontend/chat/claude-pool";
-import { Button, Modal, Select, Space, Typography } from "antd";
+import { Button, Select, Space, Typography } from "antd";
 import { useEffect, useRef, useState } from "react";
 import type { ExternalCredentialInfo } from "@cocalc/conat/hub/api/system";
 import type { AcpHarnessCredential } from "@cocalc/util/ai/runtime";
@@ -18,16 +18,12 @@ import type { HarnessSessionSettings } from "@cocalc/util/ai/harness-controls";
 import { CLAUDE_SUBSCRIPTION_KIND } from "@cocalc/util/ai/external-credential-profiles";
 import {
   claudeCredentialTrustWarning,
-  HarnessProfileFields,
   HarnessRuntimeControl,
-  harnessRuntimeFromDraft,
   qualifiedHarnessRuntime,
 } from "@cocalc/frontend/chat/harness-profile";
-import type { HarnessProfileDraft } from "@cocalc/frontend/chat/harness-profile";
 import { ClaudeSubscriptionConnect } from "@cocalc/frontend/chat/claude-subscription-connect";
 import { ClaudeSubscriptionManage } from "@cocalc/frontend/chat/claude-subscription-manage";
 import { ClaudeProjectSecretModal } from "@cocalc/frontend/chat/claude-project-secret-modal";
-import { KeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
 import { DocsLink } from "@cocalc/frontend/docs/link";
 import {
   ClaudeConnectorPreference,
@@ -371,67 +367,6 @@ export function NewAgentClaudeControls({
           warning={claudeCredentialTrustWarning("project-secret")}
         />
       )}
-    </>
-  );
-}
-
-export function NewAgentAcpControls({
-  draft,
-  onChange,
-  cwd,
-  disabled,
-  onCreate,
-  createDisabled,
-}: {
-  draft: HarnessProfileDraft;
-  onChange: (draft: HarnessProfileDraft) => void;
-  cwd: string;
-  disabled?: boolean;
-  onCreate: () => void;
-  createDisabled?: boolean;
-}) {
-  const [open, setOpen] = useState(false);
-  let configured = false;
-  try {
-    harnessRuntimeFromDraft(draft, cwd);
-    configured = true;
-  } catch {
-    /* Incomplete draft. */
-  }
-  return (
-    <>
-      <Button
-        type={configured ? "text" : "primary"}
-        size="small"
-        disabled={disabled}
-        aria-haspopup="dialog"
-        onClick={() => setOpen(true)}
-      >
-        Configure ACP harness
-      </Button>
-      <Modal
-        open={open}
-        title="Configure ACP harness"
-        footer={null}
-        onCancel={() => setOpen(false)}
-        modalRender={(modal) => <KeyboardBoundary>{modal}</KeyboardBoundary>}
-        styles={{ body: { maxHeight: "70vh", overflowY: "auto" } }}
-      >
-        <Space orientation="vertical" style={{ width: "100%" }}>
-          <HarnessProfileFields
-            value={draft}
-            onChange={onChange}
-            disabled={disabled}
-          />
-          <Button disabled={disabled || createDisabled} onClick={onCreate}>
-            Create and configure first
-          </Button>
-          <Typography.Text type="secondary">
-            Create without starting a turn, then load model and mode options.
-            Any prompt above is kept as a draft.
-          </Typography.Text>
-        </Space>
-      </Modal>
     </>
   );
 }
