@@ -518,6 +518,12 @@ export async function unmount(
   await release(opts);
 }
 
+/** How many leases this daemon's callers hold on the project's rootfs (each
+ * mount() not yet given back by unmount()). */
+export function heldLeases(project_id: string): number {
+  return leaseReleases.get(project_id)?.length ?? 0;
+}
+
 export async function unmountAll(
   project_id: string,
   opts: { immediate?: boolean } = {},

@@ -12,11 +12,13 @@ The host's mode (COCALC_PROJECT_RUNTIME_UID_MODE):
 - unset or exactly "keep-id": today's behavior. Every launcher gets exactly
   the arguments it always had.
 - exactly "separate": project containers run their user as the separate
-  uid, or don't start; every side container (agent harness, Claude
-  controller, Codex, shared browser, sandbox exec, rootfs scan, rootfs
-  build) is refused, until each is moved onto the project's ids. Agents
-  that run inside the project's own container (Codex's app server, Claude
-  Code in the project) run there, under the project's ids.
+  uid, or don't start. The ephemeral sandbox run (sandbox-exec.ts) runs
+  under the project's own map and ids (sandboxLaunchPolicy). Every other
+  side container (agent harness, Claude controller, Codex, shared browser,
+  rootfs scan, rootfs build) is refused, until each is moved onto the
+  project's ids. Agents that run inside the project's own container
+  (Codex's app server, Claude Code in the project) run there, under the
+  project's ids.
 - anything else: invalid, treated as the strictest case. Project starts and
   side containers are all refused.
 */
@@ -179,6 +181,43 @@ export function sideLaunchPolicy(
     kind,
     verb,
     usernsArgs: keepIdSideUsernsArgs(kind, opts),
+  });
+}
+
+/**
+ * The ephemeral sandbox run (sandbox-exec.ts useEphemeral). On a keep-id host:
+ * exactly sideLaunchPolicy("sandbox-exec", "run"), so its argv is unchanged.
+ * On a separate host: the project's own user namespace map (identity is the
+ * one the project's start computes: podman.ts separateIdentityForStart), its
+ * user (--user 2001:2001) and the pinned OCI runtime, like the project
+ * container; refused when the identity isn't separate. An invalid mode is
+ * refused. A refusal issues no podman command at all.
+ */
+export function sandboxLaunchPolicy(
+  identity: RuntimeIdentity | undefined,
+  { env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+): PodmanLaunchPolicy {
+  const { state } = hostRuntimeUidMode(env);
+  if (state === "keep-id")
+    return sideLaunchPolicy("sandbox-exec", "run", { env });
+  if (state === "invalid") {
+    throw new SideLaunchUnavailableError("sandbox-exec", "mode-invalid");
+  }
+  if (identity?.mode !== "separate") {
+    throw new RuntimeUidModeUnavailableError(
+      identity?.status.reason ?? "unknown",
+      identity?.status.detail,
+    );
+  }
+  return mintPodmanLaunchPolicy({
+    kind: "sandbox-exec",
+    verb: "run",
+    usernsArgs: [
+      ...identity.usernsArgs,
+      "--user",
+      `${DEFAULT_PROJECT_RUNTIME_UID}:${DEFAULT_PROJECT_RUNTIME_GID}`,
+    ],
+    runtime: OCI_RUNTIME_PATH,
   });
 }
 

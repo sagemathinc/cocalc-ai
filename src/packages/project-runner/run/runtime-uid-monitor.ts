@@ -54,7 +54,13 @@ const logger = getLogger("project-runner:runtime-uid-monitor");
 
 // Containers that run project code beside the project's own (side
 // containers), by name prefix. Selecting by name only chooses what to stop;
-// the self-check measures the result by kernel facts.
+// the self-check measures the result by kernel facts. On a separate host a
+// sandbox run (sandbox-*) runs under the project's own ids; one left from
+// before a daemon restart is still removed at startup, since the daemon's
+// count of the views it shares (podman.ts sandboxHolderCount) starts empty.
+// The OCI runtime scan below judges project-* containers only: a sandbox run
+// gets the pinned runtime from its launch policy, and is not checked again
+// after it starts.
 export const SIDE_CONTAINER_PREFIXES = [
   "acp-",
   "claude-controller-",

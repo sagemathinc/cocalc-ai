@@ -97,7 +97,8 @@ export async function runSensor(
   const path = posix.resolve(HOME, request.path);
   const dir = SENSOR_CREDENTIALS_DIR;
   // The run's credentials, on the host, private to the host user (which the
-  // container's project user maps to) and removed when the run ends.
+  // container's project user is on a keep-id host; on a separate host the
+  // run is handed them) and removed when the run ends.
   const hostDir = join(runsRoot, request.run_id);
   await fs.mkdir(runsRoot, { recursive: true, mode: 0o700 });
   await fs.mkdir(hostDir, { mode: 0o700 });
@@ -147,7 +148,11 @@ export async function runSensor(
       // The project's software, named by the hub's project record rather
       // than the image file in the project's home.
       image: request.image,
-      extraMounts: [{ source: hostDir, target: dir, readOnly: true }],
+      // Made for this run only: on a separate host it is handed to the
+      // run's ids, and removed, by the sandbox run (sandbox-handoff.ts).
+      extraMounts: [
+        { source: hostDir, target: dir, readOnly: true, handoff: true },
+      ],
       // Other turns' credentials (in scratch /tmp or the runtime directory)
       // are not this run's: hide them.
       tmpfs: ["/tmp", `${HOME}/.local/share/cocalc/runtime`],

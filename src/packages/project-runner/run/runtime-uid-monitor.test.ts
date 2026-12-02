@@ -229,6 +229,29 @@ describe("item 2: listing running project containers fails closed", () => {
     ]);
   });
 
+  it("a separate host's sandbox runs are not judged as project containers (no false hold)", async () => {
+    // they run the project's map and the pinned runtime (sandbox-exec.ts);
+    // the OCI runtime scan judges project-* containers only
+    const run = jest.fn(async (args: string[]) =>
+      args[0] === "ps"
+        ? { stdout: `project-a\nsandbox-${P}-1-ab\n` }
+        : { stdout: "true|600|500\n" },
+    );
+    expect(
+      await listRunningProjectContainers({ run, exists: async () => true }),
+    ).toEqual([{ name: "project-a", init_pid: 600, conmon_pid: 500 }]);
+    expect(run.mock.calls[0][0]).toEqual([
+      "ps",
+      "--filter",
+      "name=^project-",
+      "--format",
+      "{{.Names}}",
+    ]);
+    expect(
+      run.mock.calls.some(([args]) => args.includes(`sandbox-${P}-1-ab`)),
+    ).toBe(false);
+  });
+
   it("unparseable pids are kept as 0 (unknown to the judge)", async () => {
     const run = async (args: string[]) =>
       args[0] === "ps" ? { stdout: "project-a\n" } : { stdout: "true|x|\n" };

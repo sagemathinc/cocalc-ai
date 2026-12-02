@@ -50,8 +50,8 @@ const INVENTORY: Record<string, { verbs: string[]; why: string }> = {
     why: "L4 shared browser (sideLaunchPolicy shared-browser)",
   },
   "project-runner/run/sandbox-exec.ts": {
-    verbs: ["run", "exec"],
-    why: "L5 sandbox exec: ephemeral run (sideLaunchPolicy) or exec into the own container (execLaunchPolicy)",
+    verbs: ["run", "run", "exec"],
+    why: "L5 sandbox exec: ephemeral run (sandboxLaunchPolicy: keep-id's side policy, or the separate identity's map) or exec into the own container (execLaunchPolicy)",
   },
   "project-host/rootfs-scan.ts": {
     verbs: ["run"],
@@ -200,11 +200,11 @@ const HELPER_CALLS: Record<string, number> = {
   "project-host/snapshot-backup-maintenance.ts": 22,
   "project-host/storage-admission.ts": 4,
   "project-host/upgrade.ts": 60,
-  "project-runner/run/podman.ts": 36,
+  "project-runner/run/podman.ts": 40,
   "project-runner/run/rootfs-base.ts": 1,
   "project-runner/run/runtime-backend.ts": 1,
   "project-runner/run/sandbox-command-containment.ts": 3,
-  "project-runner/run/sandbox-exec.ts": 2,
+  "project-runner/run/sandbox-exec.ts": 4,
   "project-runner/run/workspace.ts": 1,
 };
 
@@ -226,6 +226,10 @@ const UNSHARE_SITES: Record<string, { count: number; why: string }> = {
   "project-host/rootfs-runtime-contract.ts": {
     count: 2,
     why: "reads Podman's live maps (cat /proc/self/uid_map, gid_map)",
+  },
+  "project-runner/run/sandbox-handoff.ts": {
+    count: 2,
+    why: "a separate sandbox run's private run dir: chown -R -P -h to the run's inner ids, and rm -rf of exactly that dir after the run",
   },
 };
 
