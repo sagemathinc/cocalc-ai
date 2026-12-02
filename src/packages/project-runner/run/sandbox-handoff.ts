@@ -34,7 +34,7 @@ takeBackRunDir chowns it back to the daemon and checks every entry before
 the daemon reads anything in it; a result it can't trust is removed.
 */
 
-import { lstat as fsLstat, chmod, readdir } from "node:fs/promises";
+import { lstat as fsLstat, chmod, readdir, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { podman } from "@cocalc/backend/podman";
 
@@ -228,10 +228,14 @@ async function handOff(
  * uid; -P -h: no symlink is followed, a symlink itself is chowned), then an
  * lstat walk: every entry must be a directory or a regular file with a
  * single link, owned by the daemon, within the entry, depth and size bounds;
- * directories become 0700 and files 0600. Anything else (a symlink, fifo,
- * socket or device the run made, ...) makes the whole result untrusted: the
- * directory is removed (podman unshare rm -rf) and this throws, so the
- * sign-in fails. Only after this resolves may the daemon read the directory.
+ * directories become 0700 and files 0600. A symlink, fifo, socket or device
+ * the run made is removed (unlinked, never followed): the run's own tools
+ * make some (Codex links helper names to its binary under tmp/arg0), and the
+ * daemon only ever reads regular files from the result. Anything else (a
+ * foreign owner, a hard-linked file, too much) makes the whole result
+ * untrusted: the directory is removed (podman unshare rm -rf) and this
+ * throws, so the sign-in fails. Only after this resolves may the daemon read
+ * the directory.
  */
 export async function takeBackRunDir(
   dir: string,
@@ -277,8 +281,12 @@ export async function takeBackRunDir(
           throw Error("sandbox handoff: the run directory is too large");
         }
         await chmod(path, 0o600);
+      } else if (depth > 0) {
+        // not a file or a directory: removed, the link itself (unlink never
+        // follows one); the daemon never reads such an entry
+        await unlink(path);
       } else {
-        throw Error("sandbox handoff: an entry is not a file or a directory");
+        throw Error("sandbox handoff: the run directory is not a directory");
       }
     };
     await visit(dir, 0);
