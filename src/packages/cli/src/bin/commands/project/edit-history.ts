@@ -20,6 +20,17 @@ import {
   type PersistStreamInfo,
   type PersistStreamKind,
 } from "@cocalc/conat/project/persist-storage";
+import { writeFile } from "node:fs/promises";
+import {
+  EDIT_HISTORY_FORMAT,
+  EDIT_HISTORY_FORMAT_VERSION,
+  fileEditHistory,
+  HISTORY_FORMAT_DESCRIPTION,
+  homeNotReportedWarning,
+  INCOMPLETE_WARNING,
+  openHistoryDoc,
+  projectHomeDirectory,
+} from "@cocalc/conat/sync-doc/history-export";
 import { humanSize } from "@cocalc/util/misc";
 import type { ProjectCommandDeps } from "../project";
 
@@ -170,6 +181,7 @@ export function registerProjectEditHistoryCommands(
   const {
     withContext,
     resolveProjectFromArgOrContext,
+    resolveProjectConatClient,
     durationToMs,
     parsePositiveInteger,
   } = deps;
@@ -232,7 +244,84 @@ export function registerProjectEditHistoryCommands(
   const history = project
     .command("edit-history")
     .description(
-      "a project's edit history and logs (TimeTravel, agent logs, notebook state): list, delete, trim",
+      "a project's edit history and logs (TimeTravel, agent logs, notebook state): list, export, delete, trim",
+    );
+
+  history
+    .command("export <path>")
+    .description(
+      "export a file's edit history (TimeTravel) as JSON: every change (when, by whom, the patch) and the final document once; path is absolute or relative to the project's home",
+    )
+    .option("-w, --project <project>", "project id or name")
+    .option(
+      "-o, --output <file>",
+      "write the history to this local file (and print a summary)",
+    )
+    .action(
+      async (
+        path: string,
+        opts: { project?: string; output?: string },
+        command: Command,
+      ) => {
+        await withContext(
+          command,
+          "project edit-history export",
+          async (ctx) => {
+            const { project, client } = await resolveProjectConatClient(
+              ctx,
+              opts.project,
+            );
+            const project_id = project.project_id;
+            const warnings: string[] = [];
+            let home = "/";
+            if (!path.startsWith("/")) {
+              const resolved = await projectHomeDirectory({
+                client,
+                project_id,
+              });
+              home = resolved.home;
+              if (!resolved.reported) {
+                warnings.push(homeNotReportedWarning(home));
+              }
+            }
+            const file = await fileEditHistory({
+              project_id,
+              path,
+              home,
+              open: async ({ doc }) =>
+                await openHistoryDoc({ client, project_id, doc }),
+            });
+            if (file.error != null) {
+              throw new Error(`${path}: ${file.error}`);
+            }
+            if (file.complete === false) warnings.push(INCOMPLETE_WARNING);
+            for (const warning of warnings) {
+              process.stderr.write(`warning: ${warning}\n`);
+            }
+            const result = {
+              format: EDIT_HISTORY_FORMAT,
+              format_version: EDIT_HISTORY_FORMAT_VERSION,
+              exported: new Date().toISOString(),
+              project_id,
+              description: HISTORY_FORMAT_DESCRIPTION,
+              ...file,
+              ...(warnings.length > 0 ? { warnings } : {}),
+            };
+            if (opts.output == null) {
+              return result;
+            }
+            await writeFile(opts.output, JSON.stringify(result));
+            return {
+              project_id,
+              path,
+              output: opts.output,
+              versions: file.versions?.length ?? 0,
+              complete: file.complete,
+              ...(warnings.length > 0 ? { warnings } : {}),
+            };
+          },
+        );
+      },
     );
 
   history
