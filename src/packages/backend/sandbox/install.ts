@@ -112,34 +112,38 @@ const CODEX_BINARIES = ["codex-code-mode-host", "bwrap", "codex"] as const;
 type CodexBinary = (typeof CODEX_BINARIES)[number];
 type CodexArch = "x64" | "arm64";
 
+// Official upstream release archives (github.com/openai/codex, tag
+// rust-v<VERSION>, the musl builds), pinned by archive and executable hash.
+// GitHub's published asset digests match the archive hashes.
 const CODEX_RELEASE_SHA256: Record<CodexArch, Record<CodexBinary, string>> = {
   x64: {
-    bwrap: "3ed21b52f82cff34c770051be6b629f34395d60920ef34edbb808d3fe7cb1535",
-    codex: "4a7f064507ef52c3be5cd80c4b0f64db7f4d24d8761b99a15ff778a33f1ce61d",
+    bwrap: "7fea0a2cca5be1448fb729457e26c96c2486ffb27ddea19fac0aebf0a959943e",
+    codex: "9f2e6e3cc1979d74c262aab702db9c1140d3c7480594e7bc02955544ccd24619",
     "codex-code-mode-host":
-      "780f2fb1964a274012a33b5d5b1307d16a6373cd40f49a02557d188a80312c41",
+      "637c7ff464ad1fc2bc5f21cafb4ceef4a638f9d247f762b754d295bb10faa61d",
   },
   arm64: {
-    bwrap: "9b02232e501f494b37a88078b217a614d8774496e12cd7c60530322564dbe061",
-    codex: "48c91d03b10f0793b567937db4a0b4fa771feb8eba0c998a88d7957f3a5a7953",
+    bwrap: "030656aeb4d3677a26d38635f664e34ac23d0e3cb41fca50a851eb608b771a6b",
+    codex: "a85c2cbc13783d191e1828c2474e86099a6d9350dddff42aa5fd88b6d07c39cc",
     "codex-code-mode-host":
-      "47a9d08e58e0ac1c4d7f555437f2db544968fb149ee75c0f703198451bce04b1",
+      "7cfb7a5aa5d80639a0986cb1b4efc12c73468aaf5cf8dbf381c4c1badb60305b",
   },
 };
 
-// Stock and patched Codex report the same version; verify the matched set.
+// The version string can't tell a tampered build from the release; verify
+// the matched set of executables.
 const CODEX_BINARY_SHA256: Record<CodexArch, Record<CodexBinary, string>> = {
   x64: {
-    bwrap: "925ee97249f7e98087ce438f00a5fab6dbacc79df351dd0047d635c01a50e4e0",
-    codex: "dadc2487a19335898cd1fafee95e329c37b11b8375574a8d43b1c5c0973a4349",
+    bwrap: "da9054d94cd60449bc998be430706ccd9d3fb8a1fcde0df86cbf134150e2848a",
+    codex: "fd23df981d9e8453e0ce40dd40017ea0d171bc46d78e47dde3ce793ee31d9d63",
     "codex-code-mode-host":
-      "38f6b0be8cdc7918aad813429c52dd871d88eb8866e5b0d46b34361e12877538",
+      "ce6427e9edfadc3bf1fbc0c60b4724eff534e4dabd1193185897c87ce5838da8",
   },
   arm64: {
-    bwrap: "6f345780f44a37c12df38ebda789b1120e51d254b4bf856597ecc82b4cc6d0c9",
-    codex: "987e5becb09d0ab43587aa0c4d50fda71008306a39fc392220fb655d78dc27c8",
+    bwrap: "0d784834f1674ff02aee25b42f2cbcfd27c5305863806cd6475d0eac8e33c378",
+    codex: "873b852e63cd9f3b0fb7da3f7429c74ab5fd8a5b0fb84f8d227f517da031415a",
     "codex-code-mode-host":
-      "4e417cfe98df787d1240ed79808df643dbf5ffcc0f19f8ea62bbf2da94e0cc4c",
+      "27b20a221a2a90f86771caa3d7a0856134ab7ccd8a6415a597bb78683200ac86",
   },
 };
 
@@ -154,11 +158,23 @@ function getCodexArch(): CodexArch {
   return currentArch;
 }
 
+function getCodexTargetTriple(currentArch: CodexArch): string {
+  return `${currentArch === "x64" ? "x86_64" : "aarch64"}-unknown-linux-musl`;
+}
+
+// Each archive holds one executable named <binary>-<target triple>.
+function getCodexReleaseMemberName(
+  binary: CodexBinary,
+  currentArch: CodexArch,
+): string {
+  return `${binary}-${getCodexTargetTriple(currentArch)}`;
+}
+
 function getCodexReleaseAssetName(
   binary: CodexBinary,
   currentArch: CodexArch,
 ): string {
-  return `${binary}-v${SPEC.codex.VERSION}-linux-${currentArch}.xz`;
+  return `${getCodexReleaseMemberName(binary, currentArch)}.tar.gz`;
 }
 
 function getCodexBinaryPath(binary: CodexBinary): string {
@@ -168,21 +184,21 @@ function getCodexBinaryPath(binary: CodexBinary): string {
 }
 
 function getCodexInstallScript(version: string): string {
-  const releaseBase = `https://github.com/sagemathinc/codex/releases/download/v${version}-cocalc-musl-1`;
+  const releaseBase = `https://github.com/openai/codex/releases/download/rust-v${version}`;
   const currentArch = getCodexArch();
   const binaries = CODEX_BINARIES;
   const paths = Object.fromEntries(
     binaries.map((binary) => [binary, getCodexBinaryPath(binary)]),
   );
   const archives = Object.fromEntries(
-    binaries.map((binary) => [binary, `${paths[binary]}.xz.tmp`]),
+    binaries.map((binary) => [binary, `${paths[binary]}.tar.gz.tmp`]),
   );
   const downloads = binaries.flatMap((binary) => {
     const assetName = getCodexReleaseAssetName(binary, currentArch);
     return [
       `curl -fL "${releaseBase}/${assetName}" -o "${archives[binary]}"`,
       `printf '%s  %s\\n' "${CODEX_RELEASE_SHA256[currentArch][binary]}" "${archives[binary]}" | sha256sum -c -`,
-      `xz -dc "${archives[binary]}" > "${paths[binary]}.tmp"`,
+      `tar -xzOf "${archives[binary]}" "${getCodexReleaseMemberName(binary, currentArch)}" > "${paths[binary]}.tmp"`,
       `printf '%s  %s\\n' "${CODEX_BINARY_SHA256[currentArch][binary]}" "${paths[binary]}.tmp" | sha256sum -c -`,
     ];
   });
@@ -453,16 +469,17 @@ export const SPEC = {
     },
     BASE: "https://github.com/sagemathinc/sshpiper-binaries/releases",
   },
-  // Patched portable binaries, including the matching code-mode companion.
+  // Official upstream portable (musl) binaries, including the matching
+  // code-mode companion and bwrap.
   codex: {
     optional: false,
     desc: "codex",
     path: join(binPath, "codex"),
     getVersion: "codex --version | awk '{print $2}'",
-    VERSION: "0.159.2",
+    VERSION: "0.173.0",
     platforms: ["linux"],
     script: () => getCodexInstallScript(SPEC.codex.VERSION),
-    BASE: "https://github.com/sagemathinc/codex/releases",
+    BASE: "https://github.com/openai/codex/releases",
   },
   blit: {
     optional: false,

@@ -20,20 +20,25 @@ describe("sandbox tool install scripts", () => {
     );
   });
 
-  it("verifies all patched Codex binaries before replacing installed files", () => {
+  it("verifies all upstream Codex binaries before replacing installed files", () => {
     const script = SPEC.codex.script();
     expect(script).toContain(
-      "https://github.com/sagemathinc/codex/releases/download/v0.159.2-cocalc-musl-1/",
+      "https://github.com/openai/codex/releases/download/rust-v0.173.0/",
     );
-    expect(script).toMatch(/codex-v0\.159\.2-linux-(?:x64|arm64)\.xz/);
     expect(script).toMatch(
-      /codex-code-mode-host-v0\.159\.2-linux-(?:x64|arm64)\.xz/,
+      /codex-(?:x86_64|aarch64)-unknown-linux-musl\.tar\.gz/,
     );
-    expect(script).toMatch(/bwrap-v0\.159\.2-linux-(?:x64|arm64)\.xz/);
+    expect(script).toMatch(
+      /codex-code-mode-host-(?:x86_64|aarch64)-unknown-linux-musl\.tar\.gz/,
+    );
+    expect(script).toMatch(
+      /bwrap-(?:x86_64|aarch64)-unknown-linux-musl\.tar\.gz/,
+    );
     expect(script).toContain("codex-resources/bwrap");
     expect(script).toContain("sha256sum -c -");
     expect(script.match(/sha256sum -c -/g)).toHaveLength(6);
-    expect(script).toContain("xz -dc");
+    expect(script).toContain("tar -xzOf");
+    expect(script).not.toContain("sagemathinc/codex");
     expect(script.lastIndexOf("sha256sum -c -")).toBeLessThan(
       script.indexOf("mv "),
     );
