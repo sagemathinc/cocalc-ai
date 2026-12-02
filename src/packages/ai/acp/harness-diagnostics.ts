@@ -41,6 +41,9 @@ const SIGNALS = {
   budget: /error_max_budget_usd|budget exceeded/i,
   cancelled: /aborterror|cancelled|canceled|SIGTERM/i,
   killed: /SIGKILL/i,
+  crashed: /SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE|core dumped/i,
+  agent_process_died:
+    /Claude Agent process died|terminated by signal|process exited unexpectedly/i,
   internal_error: /internal error|internal_error/i,
   type_error: /\bTypeError\b/,
   range_error: /\bRangeError\b/,
@@ -142,10 +145,12 @@ export function diagnosticError(error: unknown) {
 export class HarnessStderrDiagnostics {
   private tail = Buffer.alloc(0);
   private bytes = 0;
+  private lastAppendAt = 0;
   private summary?: ReturnType<HarnessStderrDiagnostics["snapshot"]>;
 
   append(chunk: Buffer | string): void {
     if (this.summary) return;
+    this.lastAppendAt = Date.now();
     const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     this.bytes = Math.min(Number.MAX_SAFE_INTEGER, this.bytes + data.length);
     this.tail = Buffer.from(
@@ -175,6 +180,23 @@ export class HarnessStderrDiagnostics {
         reported_exit_codes: parsed.reported_exit_codes,
       }
     );
+  }
+
+  /**
+   * Resolves once nothing has arrived for idleMs, or after maxMs. An agent
+   * that fails a request writes why to stderr in the same moment, and that
+   * can arrive just after its reply: wait for it before a snapshot.
+   */
+  async quiet({ idleMs = 150, maxMs = 1000 } = {}): Promise<void> {
+    const until = Date.now() + maxMs;
+    while (!this.summary) {
+      const now = Date.now();
+      const idle = now - this.lastAppendAt;
+      if (idle >= idleMs || now >= until) return;
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(idleMs - idle, until - now)),
+      );
+    }
   }
 
   seal(): void {

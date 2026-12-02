@@ -757,6 +757,10 @@ export class AcpHarnessClient {
         !this.failure &&
         !this.connection.signal.aborted &&
         typeof (error as any)?.code === "number";
+      // An agent's internal error (e.g. its Claude Code process died) is
+      // explained on its stderr, written as it answers: let that arrive.
+      if (protocolRejection && (error as any).code === -32603)
+        await this.stderrDiagnostics.quiet();
       const diagnosticId = this.recordFailure(
         error,
         method,
