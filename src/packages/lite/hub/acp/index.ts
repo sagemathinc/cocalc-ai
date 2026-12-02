@@ -33,6 +33,7 @@ import { agentRpcReportCapabilityExpiresAt } from "@cocalc/conat/agents/rpc-repo
 import { SENSOR_WAKE_CLAIM_LEASE_MS } from "@cocalc/conat/agents/sensors";
 import { toolUseTracker } from "./tool-use";
 import { logStaleWorkerTreatedAsLive } from "./stale-worker-log";
+import { saveChatFileToDiskBestEffort } from "./chat-file-save";
 import { sweepAgentStatus } from "./agent-status-report";
 import { reportAgentModelFromEvent } from "./agent-runtime-report";
 import {
@@ -3006,11 +3007,11 @@ export class ChatStreamWriter {
         this.setThreadState("error");
         this.finalizeLease("error", this.lastErrorText ?? undefined);
         await this.publishTurnErrorNoticeBestEffort();
-        return;
+        break;
       case "interrupt":
         this.setThreadState("interrupted");
         this.finalizeLease("completed");
-        return;
+        break;
       case "summary":
         // A finished turn is not a notification: the sidebar shows unseen
         // results. Only failures, which need someone, notify.
@@ -3023,10 +3024,32 @@ export class ChatStreamWriter {
             promise: this.summarySessionSave,
           }).catch((err) => logger.debug("summary session save", err));
         this.finalizeLease("completed");
-        return;
+        break;
       default:
         return;
     }
+    await this.saveChatFileToDisk(`terminal-${this.finishedBy}`);
+  }
+
+  // Write the live chat document to its .chat file (#1694). Never fails the
+  // turn: see saveChatFileToDiskBestEffort.
+  private async saveChatFileToDisk(
+    reason: string,
+    { onlyIfUnsaved = false }: { onlyIfUnsaved?: boolean } = {},
+  ): Promise<void> {
+    if (
+      this.syncdbError != null &&
+      isProjectAcpStorageError(this.syncdbError)
+    ) {
+      return;
+    }
+    await saveChatFileToDiskBestEffort({
+      syncdb: this.syncdb as any,
+      reason,
+      project_id: this.metadata.project_id,
+      path: this.metadata.path,
+      onlyIfUnsaved,
+    });
   }
 
   private async publishTurnErrorNoticeBestEffort(): Promise<void> {
@@ -4366,6 +4389,7 @@ export class ChatStreamWriter {
           )
         ) {
           await this.syncdb!.save();
+          await this.saveChatFileToDisk("dispose", { onlyIfUnsaved: true });
         }
       } catch (err) {
         logger.warn("failed to save chat syncdb", err);
@@ -6007,6 +6031,12 @@ async function repairCompletedAcpTurnOnce({
         }
         syncdb.commit();
         await syncdb.save();
+        await saveChatFileToDiskBestEffort({
+          syncdb,
+          reason: "repair-completed",
+          project_id,
+          path,
+        });
         chatDurable = true;
       },
     });
@@ -6371,6 +6401,12 @@ async function repairInterruptedAcpTurnOnce({
         if (touched) {
           syncdb.commit();
           await syncdb.save();
+          await saveChatFileToDiskBestEffort({
+            syncdb,
+            reason: "repair-interrupted",
+            project_id,
+            path,
+          });
           repairedChat = true;
         }
         chatDurable = current != null || queuedPayloads.length === 0;
@@ -6810,6 +6846,12 @@ export async function recoverOrphanedAcpTurns(
           }
           syncdb.commit();
           await syncdb.save();
+          await saveChatFileToDiskBestEffort({
+            syncdb,
+            reason: "recover-orphaned",
+            project_id: turn.project_id,
+            path: turn.path,
+          });
         }
       } finally {
         await releaseChatSyncDB(turn.project_id, turn.path);
@@ -9394,6 +9436,12 @@ async function markRecoveryMessageSuperseded({
       );
       syncdb.commit();
       await syncdb.save();
+      await saveChatFileToDiskBestEffort({
+        syncdb,
+        reason: "recovery-superseded",
+        project_id,
+        path,
+      });
     },
   });
 }
@@ -9511,6 +9559,12 @@ async function enqueueRecoveryContinuationForJob({
       );
       syncdb.commit();
       await syncdb.save();
+      await saveChatFileToDiskBestEffort({
+        syncdb,
+        reason: "recovery-continuation",
+        project_id,
+        path,
+      });
     },
   });
   const resumedRequest: AcpJobRequest = {
@@ -12667,6 +12721,12 @@ async function deliverAsyncAttentionAnswer(
       });
       syncdb.commit();
       await syncdb.save();
+      await saveChatFileToDiskBestEffort({
+        syncdb,
+        reason: "attention-answer",
+        project_id: record.project_id,
+        path: record.path,
+      });
     },
   });
   if (alreadyDelivered) {
