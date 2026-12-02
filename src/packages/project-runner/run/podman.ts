@@ -308,27 +308,36 @@ async function cleanupProjectBrowserRunHostPath(project_id: string) {
   });
 }
 
-/** Stop the project's browser containers (they use its rootfs and network). */
+/**
+ * Stop the project's browser containers (they use its rootfs and network).
+ * Resolves with the names Podman still lists afterwards (none: all gone), or
+ * undefined when it can't tell.
+ */
 export async function stopProjectBrowserContainers(
   project_id: string,
-): Promise<void> {
+): Promise<string[] | undefined> {
   const prefix = sharedBrowserContainerName(project_id, SHARED_BROWSER_APP_ID);
-  let names: string[] = [];
-  try {
+  const list = async (): Promise<string[]> => {
     const { stdout } = await podman(
       ["ps", "-a", "--format", "{{.Names}}", "--filter", `name=^${prefix}`],
       { timeout: 30 },
     );
-    names = `${stdout ?? ""}`
+    return `${stdout ?? ""}`
       .split("\n")
       .map((name) => name.trim())
       .filter((name) => name === prefix || name.startsWith(`${prefix}-`));
+  };
+  let names: string[] = [];
+  try {
+    names = await list();
   } catch (err) {
     logger.warn("stop: listing browser containers failed", {
       project_id,
       err: `${err}`,
     });
+    return undefined;
   }
+  if (names.length === 0) return [];
   for (const name of names)
     await podman(["rm", "-f", "-t", "5", name], { timeout: 30 }).catch((err) =>
       logger.warn("stop: removing browser container failed", {
@@ -337,6 +346,15 @@ export async function stopProjectBrowserContainers(
         err: `${err}`,
       }),
     );
+  try {
+    return await list();
+  } catch (err) {
+    logger.warn("stop: listing browser containers failed", {
+      project_id,
+      err: `${err}`,
+    });
+    return undefined;
+  }
 }
 
 export async function cleanupProjectSecretsHostPath(
@@ -2566,6 +2584,9 @@ async function startUnlocked(
         // under this lifecycle lock, see acquireSeparateSandbox) are shared
         // instead: reused, and never taken down by this start.
         await hardenProjectDataRoot();
+        // a browser left from before this start holds the leftovers only
+        // while Podman lists it
+        await releaseGoneBrowserLeases(project_id, "check");
         if (sandboxHolderCount(project_id) > 0) {
           sharedViews = mountedProjectViewKinds(
             project_id,
@@ -3224,7 +3245,7 @@ async function stopUnlocked({ project_id }: { project_id: string }) {
     stopping.add(project_id);
     try {
       // First its browsers: they use its rootfs, and may share its network.
-      await stopProjectBrowserContainers(project_id);
+      const browsersLeft = await stopProjectBrowserContainers(project_id);
       const name = projectContainerName(project_id);
       if (await containerExists(name)) {
         try {
@@ -3290,28 +3311,45 @@ async function stopUnlocked({ project_id }: { project_id: string }) {
       // unmount while holding the project lifecycle lock. A quick restart can
       // cancel the delayed disposal and reuse the image-validated mount;
       // otherwise the lease manager detaches it after its grace period.
-      let sandboxHolds = false;
+      let viewsHeld = false;
       if (await projectHasViews(project_id)) {
-        sandboxHolds = await sandboxesHoldViews(project_id);
-        if (sandboxHolds) {
-          // A sandbox of this project still runs on the views and the
-          // rootfs: only the project container's own rootfs lease goes
-          // (never one a sandbox holds); the last sandbox takes them down
-          // (releaseSeparateSandbox).
-          if (heldRootfsLeases(project_id) > sandboxHolderCount(project_id)) {
+        // The leases of the browsers Podman no longer lists go back; a
+        // browser it still lists (or any, when it can't tell) keeps its
+        // lease, and the views and rootfs stay mounted for it.
+        await releaseGoneBrowserLeases(project_id, browsersLeft ?? "unknown");
+        const browsersHold = browsersLeft == null || browsersLeft.length > 0;
+        if (browsersHold) {
+          logger.error(
+            "stop: a browser container of this project may still be alive; keeping its views and rootfs",
+            { project_id, browsers: browsersLeft },
+          );
+        }
+        viewsHeld = browsersHold || (await sandboxesHoldViews(project_id));
+        if (viewsHeld) {
+          // A sandbox (or a browser) of this project still runs on the views
+          // and the rootfs: only the project container's own rootfs lease
+          // goes (never one a sandbox or a browser holds); the last sandbox
+          // or browser takes them down (releaseSeparateSandbox,
+          // releaseSeparateBrowser), or the next start's proven detach.
+          if (
+            heldRootfsLeases(project_id) >
+            sandboxHolderCount(project_id) + browserHolderCount(project_id)
+          ) {
             await unmountRootFs(project_id, { immediate: false });
           }
         } else {
           // Separate runtime uid: the rootfs's idmapped upper is one of the
           // project's views, so the rootfs goes now (no quick-restart
           // reuse), then the views, before their sources are removed below.
+          browserHolders.delete(project_id);
           await unmountAllRootFs(project_id, { immediate: true });
           await umountProjectViews(project_id);
         }
       } else {
+        browserHolders.delete(project_id);
         await unmountAllRootFs(project_id, { immediate: false });
       }
-      if (sandboxHolds) {
+      if (viewsHeld) {
         // their views stay mounted: empty the dirs they show, keep the dirs
         await emptyDirInPlace(projectSecretsHostPath(project_id)).catch(
           (err) => {
@@ -3532,6 +3570,8 @@ async function takeDownSeparateRuntimeIfUnused(project_id: string) {
   }
   if (!gone) return;
   try {
+    // no browser of the project is alive: their leases go with the rest
+    browserHolders.delete(project_id);
     await unmountAllRootFs(project_id, { immediate: true });
     await umountViewsIfAny(project_id);
     await cleanupProjectSecretsHostPath(project_id);
@@ -3542,6 +3582,218 @@ async function takeDownSeparateRuntimeIfUnused(project_id: string) {
       err: `${err}`,
     });
   }
+}
+
+/*
+A project's shared browsers on a separate host (project-host
+shared-browser-containers.ts) run on the project's idmapped rootfs and its
+browser-run view, like a sandbox run, but only while the project runs: they
+never mount a view, they need the project's (mounted, current) browser-run
+view. Each holds a rootfs lease, recorded here by container name, and
+taken, like the run itself, under the project's lifecycle lock, so a stop
+can't take the views down between the checks and the run.
+
+A browser's lease is given back only once Podman lists no container of its
+name (removed once more if it does): otherwise it is kept, and so are the
+views (a stop keeps them while Podman lists a browser of the project, or
+can't tell). The next start, or the stop, gives back the leases of browsers
+no longer listed; the last holder takes the rootfs and views down when none
+of the project's containers is alive.
+*/
+const browserHolders = new Map<string, Set<string>>();
+
+/** How many browser containers of the project hold a rootfs lease here. */
+export function browserHolderCount(project_id: string): number {
+  return browserHolders.get(project_id)?.size ?? 0;
+}
+
+/** Whether the browser container name holds a lease on the project's
+ * rootfs (see above). */
+export function separateBrowserHolds(
+  project_id: string,
+  name: string,
+): boolean {
+  return browserHolders.get(project_id)?.has(name) ?? false;
+}
+
+/** Whether Podman certainly lists no container named name (any failure is
+ * no proof). */
+async function containerNameUnlisted(name: string): Promise<boolean> {
+  try {
+    const { stdout } = await podman(
+      ["ps", "-a", "--filter", `name=^${name}$`, "--format", "{{.Names}}"],
+      { timeout: 30 },
+    );
+    return `${stdout ?? ""}`.trim() === "";
+  } catch {
+    return false;
+  }
+}
+
+/** A browser container is gone: unlisted, or removed once more and then
+ * unlisted. */
+export async function browserContainerGone(name: string): Promise<boolean> {
+  if (await containerNameUnlisted(name)) return true;
+  await podman(["rm", "--force", "-t", "0", name], { timeout: 60 }).catch(
+    (err) =>
+      logger.warn("could not remove a browser container", {
+        name,
+        err: `${err}`,
+      }),
+  );
+  return await containerNameUnlisted(name);
+}
+
+/**
+ * Run a project's browser container on a separate host (see above): under
+ * the project's lifecycle lock, refused unless the project is running with
+ * its browser-run view mounted and current for uid, it takes a lease on the
+ * project's idmapped rootfs for the container name and calls launch, which
+ * runs the container. If launch throws, the lease goes back only once the
+ * container is proven gone.
+ */
+export async function runSeparateBrowser<T>(
+  {
+    project_id,
+    name,
+    home,
+    image,
+    uid,
+  }: {
+    project_id: string;
+    name: string;
+    home: string;
+    image: string;
+    uid: number;
+  },
+  launch: (share: { rootfs: string; browserRun: string }) => Promise<T>,
+): Promise<T> {
+  if (!isValidUUID(project_id)) throw Error("invalid project id");
+  return await withProjectLifecycleLock(project_id, async () => {
+    if ((await state(project_id, true)) !== "running") {
+      throw Error("this project is not running: start it, then its browser");
+    }
+    if (!(await projectViewCurrent(project_id, "browser-run", uid))) {
+      throw Error(
+        "this project's browser directory is not mounted for its runtime user: restart the project",
+      );
+    }
+    if (separateBrowserHolds(project_id, name)) {
+      // an earlier container of this name not proven gone
+      if (!(await releaseBrowserLocked(project_id, name))) {
+        throw Error(
+          "an earlier browser container of this name may still be running; try again later",
+        );
+      }
+    }
+    const lease = async () =>
+      await mountRootFs({
+        project_id,
+        home,
+        config: { image },
+        idmapUid: uid,
+      });
+    if (
+      sandboxHolderCount(project_id) === 0 &&
+      browserHolderCount(project_id) === 0 &&
+      heldRootfsLeases(project_id) === 0
+    ) {
+      // The project's container runs from before a daemon restart, so its
+      // start's rootfs lease is not in this daemon: take it again for it (its
+      // stop gives it back), as a sandbox run does.
+      await lease();
+    }
+    const rootfs = await lease();
+    const held = browserHolders.get(project_id) ?? new Set<string>();
+    held.add(name);
+    browserHolders.set(project_id, held);
+    try {
+      return await launch({
+        rootfs,
+        browserRun: projectViewPath(project_id, "browser-run"),
+      });
+    } catch (err) {
+      await releaseBrowserLocked(project_id, name);
+      throw err;
+    }
+  });
+}
+
+/**
+ * The end of a browser container on a separate host: its rootfs lease goes
+ * back once Podman lists no container of its name; resolves false (the lease
+ * is kept, and logged) if that can't be proven. Never throws.
+ */
+export async function releaseSeparateBrowser(
+  project_id: string,
+  name: string,
+): Promise<boolean> {
+  if (!isValidUUID(project_id)) return false;
+  return await withProjectLifecycleLock(
+    project_id,
+    async () => await releaseBrowserLocked(project_id, name),
+  );
+}
+
+// Under the lifecycle lock.
+async function releaseBrowserLocked(
+  project_id: string,
+  name: string,
+): Promise<boolean> {
+  const held = browserHolders.get(project_id);
+  if (!held?.has(name)) return true;
+  if (!(await browserContainerGone(name))) {
+    logger.error(
+      "browser: the container may still be alive; keeping its rootfs lease",
+      { project_id, name },
+    );
+    return false;
+  }
+  held.delete(name);
+  if (held.size === 0) browserHolders.delete(project_id);
+  await unmountRootFs(project_id).catch((err) =>
+    logger.warn("browser: releasing the rootfs failed", {
+      project_id,
+      err: `${err}`,
+    }),
+  );
+  if (
+    sandboxHolderCount(project_id) === 0 &&
+    browserHolderCount(project_id) === 0 &&
+    heldRootfsLeases(project_id) === 0
+  ) {
+    // the last holder of a stopped project's views and rootfs (the stop kept
+    // them for this browser): down, if none of its containers is alive
+    await takeDownSeparateRuntimeIfUnused(project_id);
+  }
+  return true;
+}
+
+// Under the lifecycle lock: the leases of the project's browsers Podman no
+// longer lists go back. listed: the names a stop just found still listed, or
+// "unknown" (it couldn't tell: nothing goes back), or "check" (each recorded
+// browser is looked up).
+async function releaseGoneBrowserLeases(
+  project_id: string,
+  listed: string[] | "unknown" | "check",
+): Promise<void> {
+  const held = browserHolders.get(project_id);
+  if (held == null || listed === "unknown") return;
+  for (const name of [...held]) {
+    const gone =
+      listed === "check"
+        ? await containerNameUnlisted(name)
+        : !listed.includes(name);
+    if (!gone) continue;
+    held.delete(name);
+    await unmountRootFs(project_id, { immediate: false }).catch((err) =>
+      logger.warn("browser: releasing the rootfs failed", {
+        project_id,
+        err: `${err}`,
+      }),
+    );
+  }
+  if (held.size === 0) browserHolders.delete(project_id);
 }
 
 export async function state(

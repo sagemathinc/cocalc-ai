@@ -25,7 +25,9 @@ import {
   checkRunDir,
   handOffRunDir,
   handOffWritableRunDir,
+  handOffPersistentDir,
   removeHandedOffRunDir,
+  takeBackPersistentDir,
   takeBackRunDir,
   type HandoffDeps,
 } from "./sandbox-handoff";
@@ -284,5 +286,179 @@ describe("sandbox run directory handoff", () => {
       expect(d.calls).toEqual([]);
       await chmod(root, 0o700);
     });
+  });
+});
+
+// A persistent directory (a project's browser profiles): the run writes what
+// it likes there, symlinks included, so the tree is never walked; only the
+// directory itself is checked, before and after the chown.
+describe("persistent directory handoff", () => {
+  let root: string;
+  let dir: string;
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "persistent-"));
+    await chmod(root, 0o700);
+    dir = join(root, "profiles");
+    await mkdir(join(dir, "cocalc-browser"), {
+      recursive: true,
+      mode: 0o755,
+    });
+    // what Chromium leaves in a profile: a dangling symlink, a file
+    await symlink("host-12345", join(dir, "cocalc-browser", "SingletonLock"));
+    await writeFile(join(dir, "cocalc-browser", "Preferences"), "{}");
+  });
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // the owner the host shows for dir: `owner` before podman unshare chown,
+  // then whatever the chown makes it (unless `chowns` is false)
+  const persistentDeps = ({
+    owner = { uid: UID, gid: UID },
+    mode,
+    chowns = true,
+  }: {
+    owner?: { uid: number; gid: number };
+    mode?: number;
+    chowns?: boolean;
+  } = {}): HandoffDeps & { calls: string[][] } => {
+    const calls: string[][] = [];
+    let shown = owner;
+    return {
+      calls,
+      daemonUid: UID,
+      podman: async (args) => {
+        calls.push(args);
+        if (args[1] === "chown" && chowns)
+          shown =
+            args.at(-2) === "0:0"
+              ? { uid: UID, gid: UID }
+              : { uid: IDS.uid, gid: IDS.gid };
+        return { stdout: "" };
+      },
+      lstat: (async (path: string) => {
+        const info = await lstat(path);
+        if (path !== dir) return info;
+        return Object.assign(Object.create(Object.getPrototypeOf(info)), info, {
+          ...shown,
+          ...(mode == null ? {} : { mode: (info.mode & ~0o7777) | mode }),
+        });
+      }) as any,
+    };
+  };
+
+  it("hands the daemon's directory over, symlinks and all, without walking it", async () => {
+    const d = persistentDeps();
+    await expect(handOffPersistentDir(dir, IDS, d)).resolves.toBe(
+      "handed-over",
+    );
+    expect(d.calls).toEqual([
+      ["unshare", "chown", "-R", "-P", "-h", "--", "4194305:4194305", dir],
+    ]);
+    expect((await stat(dir)).mode & 0o7777).toBe(0o700);
+    // nothing inside was touched
+    expect((await stat(join(dir, "cocalc-browser"))).mode & 0o7777).toBe(0o755);
+    expect(
+      (
+        await lstat(join(dir, "cocalc-browser", "SingletonLock"))
+      ).isSymbolicLink(),
+    ).toBe(true);
+  });
+
+  it("refuses when the host doesn't show the run's ids afterwards", async () => {
+    await expect(
+      handOffPersistentDir(dir, IDS, persistentDeps({ chowns: false })),
+    ).rejects.toThrow(`not the run's ${IDS.uid}:${IDS.gid}`);
+  });
+
+  it("uses an earlier run's directory as it is, if nobody else may write it", async () => {
+    const d = persistentDeps({ owner: { uid: IDS.uid, gid: IDS.gid } });
+    await expect(handOffPersistentDir(dir, IDS, d)).resolves.toBe("kept");
+    expect(d.calls).toEqual([]);
+    for (const mode of [0o720, 0o702, 0o777]) {
+      const open = persistentDeps({
+        owner: { uid: IDS.uid, gid: IDS.gid },
+        mode,
+      });
+      await expect(handOffPersistentDir(dir, IDS, open)).rejects.toThrow(
+        "others may write it",
+      );
+      expect(open.calls).toEqual([]);
+    }
+    // the run's uid, another group
+    await expect(
+      handOffPersistentDir(
+        dir,
+        IDS,
+        persistentDeps({ owner: { uid: IDS.uid, gid: 4242 } }),
+      ),
+    ).rejects.toThrow("others may write it");
+  });
+
+  it("refuses another owner, a symlink, a parent that isn't private, and the daemon's uid, before any podman call", async () => {
+    const other = persistentDeps({ owner: { uid: 12345, gid: 12345 } });
+    await expect(handOffPersistentDir(dir, IDS, other)).rejects.toThrow(
+      "neither the daemon's nor the run's",
+    );
+    expect(other.calls).toEqual([]);
+
+    await symlink(dir, join(root, "alias"));
+    const alias = persistentDeps();
+    await expect(
+      handOffPersistentDir(join(root, "alias"), IDS, alias),
+    ).rejects.toThrow("not a directory");
+    await expect(
+      takeBackPersistentDir(join(root, "alias"), alias),
+    ).rejects.toThrow("not a directory");
+    expect(alias.calls).toEqual([]);
+
+    for (const mode of [0o750, 0o777]) {
+      await chmod(root, mode);
+      const d = persistentDeps();
+      await expect(handOffPersistentDir(dir, IDS, d)).rejects.toThrow(
+        "parent is not private",
+      );
+      await expect(takeBackPersistentDir(dir, d)).rejects.toThrow(
+        "parent is not private",
+      );
+      expect(d.calls).toEqual([]);
+    }
+    await chmod(root, 0o700);
+
+    await expect(
+      handOffPersistentDir(dir, { ...IDS, uid: UID }, persistentDeps()),
+    ).rejects.toThrow("daemon's");
+    await expect(
+      handOffPersistentDir(dir, { ...IDS, innerGid: 0 }, persistentDeps()),
+    ).rejects.toThrow("ids are unknown");
+  });
+
+  it("takes a directory back from the run's ids, or leaves the daemon's as it is", async () => {
+    const mine = persistentDeps();
+    await expect(takeBackPersistentDir(dir, mine)).resolves.toBe("kept");
+    expect(mine.calls).toEqual([]);
+
+    await chmod(dir, 0o755);
+    const theirs = persistentDeps({ owner: { uid: IDS.uid, gid: IDS.gid } });
+    await expect(takeBackPersistentDir(dir, theirs)).resolves.toBe(
+      "taken-back",
+    );
+    expect(theirs.calls).toEqual([
+      ["unshare", "chown", "-R", "-P", "-h", "--", "0:0", dir],
+    ]);
+    expect((await stat(dir)).mode & 0o7777).toBe(0o700);
+    expect(
+      (
+        await lstat(join(dir, "cocalc-browser", "SingletonLock"))
+      ).isSymbolicLink(),
+    ).toBe(true);
+
+    const stuck = persistentDeps({
+      owner: { uid: IDS.uid, gid: IDS.gid },
+      chowns: false,
+    });
+    await expect(takeBackPersistentDir(dir, stuck)).rejects.toThrow(
+      `still ${IDS.uid}'s, not the daemon's`,
+    );
   });
 });

@@ -6,6 +6,7 @@ import {
   projectLaunchPolicy,
   RuntimeUidModeUnavailableError,
   sandboxLaunchPolicy,
+  sharedBrowserLaunchPolicy,
   sideLaunchPolicy,
   SideLaunchUnavailableError,
 } from "./podman-launch";
@@ -339,5 +340,81 @@ describe("sandboxLaunchPolicy (the ephemeral sandbox run)", () => {
       expect(() =>
         sideLaunchPolicy(kind, "create", { env: env("separate") }),
       ).toThrow(SideLaunchUnavailableError);
+  });
+});
+
+describe("sharedBrowserLaunchPolicy (a project's shared browser)", () => {
+  it("keep-id host: exactly the side policy it always had, whatever the identity", () => {
+    for (const identity of [undefined, keepId(), separate]) {
+      const p = sharedBrowserLaunchPolicy(identity, { env: env() });
+      const side = sideLaunchPolicy("shared-browser", "run", { env: env() });
+      expect([p.kind, p.verb, p.usernsArgs, p.runtime]).toEqual([
+        side.kind,
+        side.verb,
+        side.usernsArgs,
+        side.runtime,
+      ]);
+      expect(p.runtime).toBeUndefined();
+    }
+  });
+
+  it("separate host: the project's own map, its user and the pinned runtime", () => {
+    const p = sharedBrowserLaunchPolicy(separate, { env: env("separate") });
+    expect(p.kind).toBe("shared-browser");
+    expect(p.verb).toBe("run");
+    expect(p.usernsArgs).toEqual([
+      ...separate.usernsArgs,
+      "--user",
+      "2001:2001",
+    ]);
+    expect(p.runtime).toBe(OCI_RUNTIME_PATH);
+    const argv = [
+      "run",
+      "--runtime",
+      OCI_RUNTIME_PATH,
+      "--cgroups=disabled",
+      "--detach",
+      "--rm",
+      ...p.usernsArgs,
+      "--network=container:project-x",
+      "--cap-drop=all",
+      "--cap-add=SYS_CHROOT",
+      "--rootfs",
+      "/run/cocalc/project-rootfs/x/root",
+      "/opt/cocalc/bin/node",
+    ];
+    expect(() => checkPodmanLaunch(argv, p)).not.toThrow();
+    expect(() =>
+      checkPodmanLaunch(
+        argv.map((a) => (a === OCI_RUNTIME_PATH ? "crun" : a)),
+        p,
+      ),
+    ).toThrow();
+    // not keep-id's map
+    const i = argv.indexOf(p.usernsArgs[0]);
+    expect(() =>
+      checkPodmanLaunch(
+        [
+          ...argv.slice(0, i),
+          ...keepIdSideUsernsArgs("shared-browser"),
+          ...argv.slice(i + p.usernsArgs.length),
+        ],
+        p,
+      ),
+    ).toThrow();
+  });
+
+  it("separate host: refused unless the identity is separate; invalid mode refused", () => {
+    for (const identity of [undefined, keepId("host-unsafe")])
+      expect(() =>
+        sharedBrowserLaunchPolicy(identity, { env: env("separate") }),
+      ).toThrow(RuntimeUidModeUnavailableError);
+    expect(() =>
+      sharedBrowserLaunchPolicy(separate, { env: env("x") }),
+    ).toThrow(SideLaunchUnavailableError);
+    // the plain side policy stays refused there
+    expect(() =>
+      sideLaunchPolicy("shared-browser", "run", { env: env("separate") }),
+    ).toThrow(SideLaunchUnavailableError);
   });
 });

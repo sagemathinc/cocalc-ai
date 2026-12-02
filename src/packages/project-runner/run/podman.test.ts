@@ -192,8 +192,12 @@ import {
 } from "node:fs/promises";
 import {
   acquireSeparateSandbox,
+  browserHolderCount,
+  releaseSeparateBrowser,
   releaseSeparateSandbox,
+  runSeparateBrowser,
   sandboxHolderCount,
+  separateBrowserHolds,
   cleanupProjectSecretsHostPath,
   cleanupStaleProjectContainers,
   cleanupStaleProjectSecretsHostPaths,
@@ -2266,6 +2270,262 @@ describe("project-runner podman orphan fallback", () => {
         await expect(acquire()).rejects.toThrow("another image");
         expect(sandboxHolderCount(project1)).toBe(0);
         expect(mockUmountProjectViews).toHaveBeenCalledWith(project1);
+      });
+    });
+
+    // A project's shared browsers (project-host shared-browser-containers.ts)
+    describe("sharing the views and rootfs with the project's browsers", () => {
+      const NAME = `cocalc-browser-${project1}`;
+      let listed: string[] = [];
+      let listingFails = false;
+      let running = true;
+      beforeEach(() => {
+        listed = [];
+        listingFails = false;
+        running = true;
+        (mountRootFs as jest.Mock).mockReset();
+        (mountRootFs as jest.Mock).mockResolvedValue("/rootfs");
+        for (const m of [
+          mockUmountProjectViews,
+          mockUnmountAll,
+          mockUnmountOne,
+          mockDetachLeftovers,
+        ])
+          m.mockClear();
+        mockViewCurrent.mockReset().mockResolvedValue(true);
+        mockHeldLeases.mockReset().mockReturnValue(1);
+        mockUnmountAll.mockResolvedValue(undefined);
+        mockExecuteCode.mockResolvedValue({ stdout: "", exit_code: 0 });
+        mockGetConmonContainerProcessLists.mockResolvedValue(new Map());
+        // the project's state, the browsers Podman lists (by a name
+        // filter: a prefix, or exactly one with ^...$), and every
+        // container of the project (the containers-gone proof)
+        mockPodman.mockImplementation(async (args: string[]) => {
+          if (args[0] !== "ps") return { stdout: "" };
+          if (args.includes("label=role=project"))
+            return { stdout: running ? `project-${project1} running` : "" };
+          const i = args.indexOf("--filter");
+          const filter = i < 0 ? "" : args[i + 1];
+          if (filter.startsWith("name=^cocalc-browser-")) {
+            if (listingFails) throw new Error("podman failed");
+            const pattern = filter.slice("name=^".length);
+            return {
+              stdout: listed
+                .filter((name) =>
+                  pattern.endsWith("$")
+                    ? name === pattern.slice(0, -1)
+                    : name.startsWith(pattern),
+                )
+                .join("\n"),
+            };
+          }
+          if (i < 0)
+            return {
+              stdout: [...listed, ...(running ? [`project-${project1}`] : [])]
+                .map((name) => `${name}|running`)
+                .join("\n"),
+            };
+          return { stdout: "" };
+        });
+      });
+      afterEach(async () => {
+        listed = [];
+        listingFails = false;
+        mockProjectHasViews.mockResolvedValue(false);
+        while (browserHolderCount(project1) > 0)
+          await releaseSeparateBrowser(project1, NAME);
+      });
+      const browser = async (
+        launch: (share: any) => Promise<void> = async () => {
+          listed = [NAME];
+        },
+      ) =>
+        await runSeparateBrowser(
+          {
+            project_id: project1,
+            name: NAME,
+            home,
+            image: "docker.io/library/ubuntu:latest",
+            uid: P,
+          },
+          launch,
+        );
+
+      it("a browser runs on the idmapped rootfs and the browser-run view, only while the project runs with that view current", async () => {
+        let share: any;
+        await browser(async (s) => {
+          share = s;
+          listed = [NAME];
+        });
+        expect(share).toEqual({
+          rootfs: "/rootfs",
+          browserRun: projectViewPath(project1, "browser-run"),
+        });
+        expect(mockViewCurrent).toHaveBeenCalledWith(
+          project1,
+          "browser-run",
+          P,
+        );
+        expect(mountRootFs).toHaveBeenCalledTimes(1);
+        expect(mountRootFs).toHaveBeenCalledWith({
+          project_id: project1,
+          home,
+          config: { image: "docker.io/library/ubuntu:latest" },
+          idmapUid: P,
+        });
+        expect(separateBrowserHolds(project1, NAME)).toBe(true);
+        // it never mounts a view
+        expect(mockMountProjectView).not.toHaveBeenCalled();
+
+        (mountRootFs as jest.Mock).mockClear();
+        const other = `${NAME}-0123456789abcdef`;
+        mockViewCurrent.mockResolvedValue(false);
+        await expect(
+          runSeparateBrowser(
+            { project_id: project1, name: other, home, image: "i", uid: P },
+            async () => {},
+          ),
+        ).rejects.toThrow("not mounted for its runtime user");
+        mockViewCurrent.mockResolvedValue(true);
+        running = false;
+        await expect(
+          runSeparateBrowser(
+            { project_id: project1, name: other, home, image: "i", uid: P },
+            async () => {},
+          ),
+        ).rejects.toThrow("not running");
+        expect(mountRootFs).not.toHaveBeenCalled();
+        expect(browserHolderCount(project1)).toBe(1);
+      });
+
+      it("after a daemon restart, a browser first takes the running container's rootfs lease again", async () => {
+        mockHeldLeases.mockReturnValue(0);
+        await browser();
+        expect(mountRootFs).toHaveBeenCalledTimes(2);
+      });
+
+      it("a browser's lease goes back only once Podman lists no container of its name", async () => {
+        await browser();
+        // still listed, even after rm --force: kept
+        expect(await releaseSeparateBrowser(project1, NAME)).toBe(false);
+        expect(mockUnmountOne).not.toHaveBeenCalled();
+        expect(separateBrowserHolds(project1, NAME)).toBe(true);
+        expect(mockPodman).toHaveBeenCalledWith(
+          ["rm", "--force", "-t", "0", NAME],
+          { timeout: 60 },
+        );
+        // podman can't tell: kept
+        listingFails = true;
+        expect(await releaseSeparateBrowser(project1, NAME)).toBe(false);
+        expect(mockUnmountOne).not.toHaveBeenCalled();
+        // gone: released (the project still runs: nothing is taken down)
+        listingFails = false;
+        listed = [];
+        expect(await releaseSeparateBrowser(project1, NAME)).toBe(true);
+        expect(mockUnmountOne).toHaveBeenCalledTimes(1);
+        expect(browserHolderCount(project1)).toBe(0);
+        expect(mockUnmountAll).not.toHaveBeenCalled();
+      });
+
+      it("a failed launch keeps the lease while its container is listed", async () => {
+        await expect(
+          browser(async () => {
+            listed = [NAME];
+            throw new Error("verify failed");
+          }),
+        ).rejects.toThrow("verify failed");
+        expect(mockUnmountOne).not.toHaveBeenCalled();
+        expect(separateBrowserHolds(project1, NAME)).toBe(true);
+        // a new start of the same name is refused while it is listed
+        await expect(browser()).rejects.toThrow("may still be running");
+        // and a failed launch whose container is gone gives it back
+        listed = [];
+        await expect(
+          browser(async () => {
+            throw new Error("run failed");
+          }),
+        ).rejects.toThrow("run failed");
+        expect(browserHolderCount(project1)).toBe(0);
+        expect(mockUnmountOne).toHaveBeenCalledTimes(2);
+      });
+
+      it("a stop doesn't take the views or rootfs down while a browser of the project is listed", async () => {
+        await browser();
+        mockProjectHasViews.mockResolvedValue(true);
+        // the container's lease and the browser's
+        mockHeldLeases.mockReturnValue(2);
+        await stop({ project_id: project1 });
+        expect(mockUnmountAll).not.toHaveBeenCalled();
+        expect(mockUmountProjectViews).not.toHaveBeenCalled();
+        // only the container's own lease
+        expect(mockUnmountOne).toHaveBeenCalledTimes(1);
+        expect(mockUnmountOne).toHaveBeenCalledWith(project1, {
+          immediate: false,
+        });
+        expect(separateBrowserHolds(project1, NAME)).toBe(true);
+
+        // Podman can't tell: the same
+        mockUnmountOne.mockClear();
+        mockHeldLeases.mockReturnValue(1);
+        listingFails = true;
+        await stop({ project_id: project1 });
+        expect(mockUnmountAll).not.toHaveBeenCalled();
+        expect(mockUmountProjectViews).not.toHaveBeenCalled();
+        expect(mockUnmountOne).not.toHaveBeenCalled();
+        expect(separateBrowserHolds(project1, NAME)).toBe(true);
+      });
+
+      it("a stop whose browsers are gone gives their leases back and takes everything down", async () => {
+        await browser();
+        mockProjectHasViews.mockResolvedValue(true);
+        // stop removes it
+        mockPodman.mockImplementation(
+          ((impl) => async (args: string[]) => {
+            if (args[0] === "rm" && args.includes(NAME)) listed = [];
+            return await impl(args);
+          })(mockPodman.getMockImplementation()!),
+        );
+        await stop({ project_id: project1 });
+        expect(mockUnmountOne).toHaveBeenCalledWith(project1, {
+          immediate: false,
+        });
+        expect(browserHolderCount(project1)).toBe(0);
+        expect(mockUnmountAll).toHaveBeenCalledWith(project1, {
+          immediate: true,
+        });
+        expect(mockUmountProjectViews).toHaveBeenCalledWith(project1);
+      });
+
+      it("the last browser of a stopped project takes the views down, once nothing of it is alive", async () => {
+        await browser();
+        mockProjectHasViews.mockResolvedValue(true);
+        mockHeldLeases.mockReturnValue(1);
+        running = false;
+        await stop({ project_id: project1 });
+        expect(mockUmountProjectViews).not.toHaveBeenCalled();
+        listed = [];
+        mockHeldLeases.mockReturnValue(0);
+        expect(await releaseSeparateBrowser(project1, NAME)).toBe(true);
+        expect(mockUnmountAll).toHaveBeenCalledWith(project1, {
+          immediate: true,
+        });
+        expect(mockUmountProjectViews).toHaveBeenCalledWith(project1);
+      });
+
+      it("a start gives back the leases of browsers no longer listed before its proven detach", async () => {
+        await browser();
+        listed = [];
+        mockProjectHasViews.mockResolvedValue(true);
+        const order: string[] = [];
+        mockUnmountOne.mockImplementationOnce(async () => {
+          order.push("browser lease");
+        });
+        mockDetachLeftovers.mockImplementationOnce(async () => {
+          order.push("detach");
+        });
+        await startProject().catch(() => {});
+        expect(order.slice(0, 2)).toEqual(["browser lease", "detach"]);
+        expect(browserHolderCount(project1)).toBe(0);
       });
     });
 

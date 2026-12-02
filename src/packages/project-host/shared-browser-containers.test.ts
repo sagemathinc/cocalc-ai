@@ -17,11 +17,12 @@ import {
   validateStartRequest,
 } from "./shared-browser-containers";
 
-describe("on a separate or invalid host", () => {
+// A separate host's browser: shared-browser-containers-launch.test.ts.
+describe("on an invalid host", () => {
   it("is refused, without any podman call", async () => {
     const saved = process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
     try {
-      for (const mode of ["separate", "nonsense"]) {
+      for (const mode of ["nonsense", "separate "]) {
         process.env.COCALC_PROJECT_RUNTIME_UID_MODE = mode;
         await expect(
           startSharedBrowserContainer("33333333-3333-4333-8333-333333333333", {
