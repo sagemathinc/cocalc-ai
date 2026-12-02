@@ -12,7 +12,7 @@ export function ExportEditHistory({ onExport }: { onExport: () => void }) {
       <Col xs={4}>
         <Tip
           title="Export the edit history of student files"
-          tip="Export the complete edit history (TimeTravel) of this assignment's files in each student's project: one JSON file per student with every change (when, by whom, and what changed) and the whole document every 100 changes, for analysis outside CoCalc. The files are written to a directory in the course-exports folder, whose index.json describes the format."
+          tip="Export the complete edit history (TimeTravel) of this assignment's files in each student's project: one JSON file per student with every change (when, by whom, and what changed) and the final version of each file, for analysis outside CoCalc. The files are written to a directory in the course-exports folder, whose index.json describes the format."
         >
           Export edit history
         </Tip>

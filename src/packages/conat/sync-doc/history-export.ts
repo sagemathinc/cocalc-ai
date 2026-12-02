@@ -21,18 +21,14 @@ import type { HistoryEntry } from "@cocalc/sync/editor/generic/export";
 export const EDIT_HISTORY_FORMAT = "cocalc-edit-history";
 export const EDIT_HISTORY_FORMAT_VERSION = 1;
 
-// The whole document is included every this many versions (and at the last
-// one), so its state over time can be read without replaying patches.
-export const STATE_EVERY = 100;
-
 // For people analyzing an export: what FileEditHistory holds.
 export const HISTORY_FORMAT_DESCRIPTION = [
   "For each file, versions[] is its edit history, oldest first.",
   "A version: time_utc, account_id (who made it; the project's id for a change loaded from the file on disk, from_file), id (the version), patch_length (a measure of how much changed) and patch.",
   "A patch is CoCalc's compressed diff of the document. For text: a list of [diffs, start1, start2, length1, length2], with diffs a list of [op, text] (op -1 deleted, 0 kept, 1 inserted).",
   "For a notebook (a table of records: cells and settings): [1, records] sets those records' fields, where a string field such as a cell's input may be a text diff as above; [-1, records] deletes records.",
-  "A version with is_snapshot holds the whole document, not a change.",
-  `states[] holds the whole document every ${STATE_EVERY} versions and at the last one (a notebook as one JSON record per line).`,
+  "is_snapshot marks a version at which CoCalc also stored the whole document (not exported); its patch is still only the change.",
+  "final holds the document at its last version, once (a notebook as one JSON record per line): the history itself is only changes.",
   "complete is false if older history could not be loaded.",
 ];
 
@@ -108,8 +104,8 @@ export interface FileEditHistory {
   complete?: boolean;
   // every change, oldest first: when, by whom, and the patch
   versions?: HistoryEntry[];
-  // the whole document at some versions (see STATE_EVERY)
-  states?: { id: string; index: number; content: string }[];
+  // the document at its last version (only once: versions are changes)
+  final?: { id: string; content: string };
   error?: string;
 }
 
@@ -155,16 +151,12 @@ export async function fileEditHistory({
       patch_lengths: true,
       details: true,
     });
-    const ids = syncdoc.versions();
-    result.states = [];
-    for (let index = 0; index < ids.length; index++) {
-      if ((index + 1) % STATE_EVERY == 0 || index == ids.length - 1) {
-        result.states.push({
-          id: `${ids[index]}`,
-          index,
-          content: syncdoc.version(ids[index]).to_str(),
-        });
-      }
+    const last = syncdoc.versions().at(-1);
+    if (last != null) {
+      result.final = {
+        id: `${last}`,
+        content: syncdoc.version(last).to_str(),
+      };
     }
   } catch (err) {
     result.error = `${err}`;

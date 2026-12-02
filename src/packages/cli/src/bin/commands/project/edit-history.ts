@@ -250,7 +250,7 @@ export function registerProjectEditHistoryCommands(
   history
     .command("export <path>")
     .description(
-      "export a file's edit history (TimeTravel) as JSON: every change (when, by whom, the patch) and the whole document every 100 versions; path is absolute or relative to the project's home",
+      "export a file's edit history (TimeTravel) as JSON: every change (when, by whom, the patch) and the final document once; path is absolute or relative to the project's home",
     )
     .option("-w, --project <project>", "project id or name")
     .option(

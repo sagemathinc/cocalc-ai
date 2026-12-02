@@ -13,7 +13,6 @@ jest.mock("@cocalc/frontend/webapp-client", () => ({ webapp_client: {} }));
 
 import { exportEditHistory, studentFilename } from "./edit-history";
 import {
-  STATE_EVERY,
   type HistoryDoc,
   type OpenHistoryDoc,
 } from "@cocalc/conat/sync-doc/history-export";
@@ -132,13 +131,9 @@ describe("export of an assignment's edit history", () => {
       account_id: "student-account",
       patch_length: 20,
     });
-    // the whole document every STATE_EVERY versions and at the last one
-    expect(STATE_EVERY).toBe(100);
-    expect(notebook.states).toEqual([
-      { id: "id99", index: 99, content: "v99" },
-      { id: "id199", index: 199, content: "v199" },
-      { id: "id249", index: 249, content: "v249" },
-    ]);
+    // the history is changes; the whole document only once, at the end
+    expect(notebook.final).toEqual({ id: "id249", content: "v249" });
+    expect(Object.keys(notebook)).not.toContain("states");
 
     expect(written["Bob-s2.json"]).toMatchObject({
       error: "the student has no project",
@@ -178,9 +173,7 @@ describe("export of an assignment's edit history", () => {
       doctype: "syncdb",
       error: "Error: timed out opening its history",
     });
-    expect(ada.files[1].states).toEqual([
-      { id: "id0", index: 0, content: "v0" },
-    ]);
+    expect(ada.files[1].final).toEqual({ id: "id0", content: "v0" });
     expect(written["index.json"].students[0].errors).toEqual([
       "hw1/a.ipynb: Error: timed out opening its history",
     ]);
