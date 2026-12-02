@@ -183,6 +183,57 @@ function getCodexBinaryPath(binary: CodexBinary): string {
     : join(binPath, binary);
 }
 
+// License texts shipped with the upstream Codex binaries (Apache-2.0 for
+// Codex, LGPL-2.0+ for the bundled bubblewrap), from the commit that tag
+// rust-v<VERSION> points to. Update with VERSION.
+const CODEX_SOURCE_COMMIT = "fcff6f6317b59220fa4a928b10c8f75cc706960d";
+const CODEX_LICENSE_FILES = [
+  {
+    path: "LICENSE",
+    name: "LICENSE",
+    sha256: "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
+  },
+  {
+    path: "NOTICE",
+    name: "NOTICE",
+    sha256: "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915",
+  },
+  {
+    path: "codex-rs/vendor/bubblewrap/COPYING",
+    name: "BUBBLEWRAP-COPYING",
+    sha256: "b7993225104d90ddd8024fd838faf300bea5e83d91203eab98e29512acebd69c",
+  },
+] as const;
+
+function getCodexLicenseDir(): string {
+  return join(binPath, "..", "share", "licenses", "codex");
+}
+
+// Download and verify the license texts next to the binaries, before any
+// installed file is replaced.
+function getCodexLicenseFetchScript(): string[] {
+  const licenseDir = getCodexLicenseDir();
+  const sourceBase = `https://raw.githubusercontent.com/openai/codex/${CODEX_SOURCE_COMMIT}`;
+  return [
+    `mkdir -p "${licenseDir}"`,
+    ...CODEX_LICENSE_FILES.flatMap(({ path, name, sha256 }) => [
+      `curl -fL "${sourceBase}/${path}" -o "${licenseDir}/${name}.tmp"`,
+      `printf '%s  %s\\n' "${sha256}" "${licenseDir}/${name}.tmp" | sha256sum -c -`,
+    ]),
+  ];
+}
+
+function getCodexLicenseInstallScript(version: string): string[] {
+  const licenseDir = getCodexLicenseDir();
+  return [
+    ...CODEX_LICENSE_FILES.flatMap(({ name }) => [
+      `chmod 0644 "${licenseDir}/${name}.tmp"`,
+      `mv "${licenseDir}/${name}.tmp" "${licenseDir}/${name}"`,
+    ]),
+    `printf '%s\\n' 'OpenAI Codex ${version} (official upstream binaries: codex, codex-code-mode-host, bwrap)' 'Source: https://github.com/openai/codex/tree/${CODEX_SOURCE_COMMIT}' 'Binaries: https://github.com/openai/codex/releases/tag/rust-v${version}' 'bwrap is bubblewrap (LGPL-2.0-or-later), source: https://github.com/openai/codex/tree/${CODEX_SOURCE_COMMIT}/codex-rs/vendor/bubblewrap' > "${licenseDir}/SOURCE"`,
+  ];
+}
+
 function getCodexInstallScript(version: string): string {
   const releaseBase = `https://github.com/openai/codex/releases/download/rust-v${version}`;
   const currentArch = getCodexArch();
@@ -206,9 +257,11 @@ function getCodexInstallScript(version: string): string {
     `mkdir -p "${join(binPath, "codex-resources")}"`,
     `rm -f ${binaries.map((binary) => `"${paths[binary]}.tmp" "${archives[binary]}"`).join(" ")}`,
     ...downloads,
+    ...getCodexLicenseFetchScript(),
     `rm -f ${binaries.map((binary) => `"${archives[binary]}"`).join(" ")}`,
     `chmod a+x ${binaries.map((binary) => `"${paths[binary]}.tmp"`).join(" ")}`,
     ...binaries.map((binary) => `mv "${paths[binary]}.tmp" "${paths[binary]}"`),
+    ...getCodexLicenseInstallScript(version),
   ].join(" && ");
 }
 

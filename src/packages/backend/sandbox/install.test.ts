@@ -36,9 +36,15 @@ describe("sandbox tool install scripts", () => {
     );
     expect(script).toContain("codex-resources/bwrap");
     expect(script).toContain("sha256sum -c -");
-    expect(script.match(/sha256sum -c -/g)).toHaveLength(6);
+    expect(script.match(/sha256sum -c -/g)).toHaveLength(9);
     expect(script).toContain("tar -xzOf");
     expect(script).not.toContain("sagemathinc/codex");
+    expect(script).toContain(
+      "https://raw.githubusercontent.com/openai/codex/fcff6f6317b59220fa4a928b10c8f75cc706960d/LICENSE",
+    );
+    expect(script).toContain("codex-rs/vendor/bubblewrap/COPYING");
+    expect(script).toContain("share/licenses/codex/NOTICE");
+    expect(script).toContain("share/licenses/codex/SOURCE");
     expect(script.lastIndexOf("sha256sum -c -")).toBeLessThan(
       script.indexOf("mv "),
     );
