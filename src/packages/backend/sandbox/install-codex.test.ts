@@ -6,10 +6,10 @@ jest.mock("fs/promises", () => ({
 jest.mock("@cocalc/backend/execute-code", () => ({
   executeCode: jest
     .fn()
-    .mockResolvedValue({ stdout: "codex-cli 0.159.2", stderr: "" }),
+    .mockResolvedValue({ stdout: "codex-cli 0.173.0", stderr: "" }),
 }));
 
-describe.each(["x64", "arm64"])("patched Codex identity (%s)", (arch) => {
+describe.each(["x64", "arm64"])("upstream Codex identity (%s)", (arch) => {
   const original = process.env.COCALC_TOOL_ARCH;
   beforeEach(() => {
     jest.resetModules();
@@ -33,7 +33,9 @@ describe.each(["x64", "arm64"])("patched Codex identity (%s)", (arch) => {
       /codex-resources\/bwrap$/,
     );
     expect(matchesBinarySha256.mock.calls[2][0]).toMatch(/\/codex$/);
-    expect(SPEC.codex.script()).toContain(`linux-${arch}.xz`);
+    expect(SPEC.codex.script()).toContain(
+      `${arch === "x64" ? "x86_64" : "aarch64"}-unknown-linux-musl.tar.gz`,
+    );
   });
 
   it("rejects a same-version stock CLI before running it", async () => {
