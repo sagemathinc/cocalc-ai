@@ -951,7 +951,7 @@ describe("launchClaudeInProject", () => {
     (execFile as unknown as jest.Mock)
       .mockImplementationOnce(timedOut)
       .mockImplementationOnce(timedOut);
-    const proc = await launchClaudeSubscriptionInProject(binding, conversation);
+    const proc = await launchClaudeInProject(binding, conversation);
     expect(execFile).toHaveBeenCalledTimes(3);
     expect(spawn).toHaveBeenCalled();
     await proc.stop();
@@ -967,7 +967,7 @@ describe("launchClaudeInProject", () => {
         ),
     );
     await expect(
-      launchClaudeSubscriptionInProject(binding, conversation),
+      launchClaudeInProject(binding, conversation),
     ).rejects.toThrow(/managed settings in time/);
     expect(execFile).toHaveBeenCalledTimes(3);
     expect(startProviderRelaySession).not.toHaveBeenCalled();
@@ -982,7 +982,7 @@ describe("launchClaudeInProject", () => {
           cb(Object.assign(Error(`exit ${code}`), { code }), "", ""),
       );
       await expect(
-        launchClaudeSubscriptionInProject(binding, conversation),
+        launchClaudeInProject(binding, conversation),
       ).rejects.toThrow(/managed settings|managed polic/i);
       expect(execFile).toHaveBeenCalledTimes(1);
     }
