@@ -94,6 +94,9 @@ const PROCESS_INVENTORY: Record<string, number> = {
   "backend/sandbox/exec.ts": 3,
   "backend/sandbox/install.ts": 2,
   "backend/sandbox/privileged-delete.ts": 1,
+  // `rustic version --json` (fixed args, PATH-only env, 30 s timeout) to
+  // detect sparse-restore support.
+  "backend/sandbox/rustic.ts": 1,
   "project-runner/run/pull-image.ts": 1,
   "project-runner/run/sandbox-command-containment.ts": 3,
   "project-runner/run/sandbox-command-stream.ts": 1,
@@ -153,7 +156,7 @@ const HELPER_CALLS: Record<string, number> = {
   "backend/sandbox/install.ts": 2,
   "backend/sandbox/ouch.ts": 1,
   "backend/sandbox/ripgrep.ts": 1,
-  "backend/sandbox/rustic.ts": 19,
+  "backend/sandbox/rustic.ts": 22,
   "lite/acp-worker.ts": 2,
   "lite/http.ts": 4,
   "lite/hub/acp/index.ts": 45,
