@@ -31,6 +31,7 @@ import { canMovePostedMessageToAgent } from "./post-to-agent";
 import {
   assistantFinishedAt,
   resolveSteerAssistantMessageId,
+  turnRunningUntil,
 } from "./turn-span";
 import type { ChatMessageTyped } from "./types";
 
@@ -124,15 +125,16 @@ function midTurnOwner(
   )
     return undefined;
   // It arrived during the turn: started before it, and running or written
-  // since.
+  // since. Running ends at the latest when the thread's next turn starts (a
+  // turn whose end was never recorded would claim every later message).
   const spans = (turn: ChatMessageTyped | undefined) => {
     const start = turn ? dateValue(turn)?.valueOf() : undefined;
     if (!turn || start == null || start >= date) return false;
-    return (
-      field<boolean>(turn, "generating") === true ||
-      acpStateOf(turn, acpState) === "running" ||
-      date <= assistantFinishedAt(turn)
-    );
+    const running =
+      (field<boolean>(turn, "generating") === true ||
+        acpStateOf(turn, acpState) === "running") &&
+      date < turnRunningUntil(turn, turns);
+    return running || date <= assistantFinishedAt(turn);
   };
   // First the turn its parents lead to, as the log does; else the newest
   // by start time (the thread's order can differ from it).

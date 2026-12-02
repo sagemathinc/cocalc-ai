@@ -14,6 +14,7 @@ import { data } from "@cocalc/backend/data";
 import {
   SENSOR_LANGUAGES,
   SENSOR_LIMITS,
+  SENSOR_RUN_CONTAINER_OVERHEAD_MS,
   sensorInterpreterArgv,
   type RunSensorRequest,
   type RunSensorResult,
@@ -30,8 +31,6 @@ import { BeneathDir } from "./beneath-copy";
 
 /** Output beyond this kills the run; scripts should print little. */
 const MAX_OUTPUT_BYTES = 1_000_000;
-/** Allowance for starting and stopping the container. */
-const CONTAINER_OVERHEAD_MS = 60_000;
 const TIMEOUT_EXIT = 124;
 /** Where the run's credentials appear inside its container (read-only). */
 export const SENSOR_CREDENTIALS_DIR = "/run/cocalc-sensor";
@@ -154,7 +153,7 @@ export async function runSensor(
       // Like agent commands: no sudo or setuid.
       noNewPrivileges: true,
       pathPrefix,
-      timeoutMs: seconds * 1000 + CONTAINER_OVERHEAD_MS,
+      timeoutMs: seconds * 1000 + SENSOR_RUN_CONTAINER_OVERHEAD_MS,
       maxOutputBytes: MAX_OUTPUT_BYTES,
       useEphemeral: true,
     });
