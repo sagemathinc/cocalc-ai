@@ -212,14 +212,14 @@ const HELPER_CALLS: Record<string, number> = {
   // proven release of its rootfs lease (runSeparateBrowser,
   // releaseSeparateBrowser), the daemon state check after the run, and the
   // profiles' handoff, take-back and removal (sandbox-handoff.ts).
-  "project-host/shared-browser-containers.ts": 15,
+  "project-host/shared-browser-containers.ts": 16,
   "project-host/snapshot-backup-maintenance.ts": 22,
   "project-host/storage-admission.ts": 4,
   "project-host/upgrade.ts": 60,
   // the browsers' rootfs leases (runSeparateBrowser and its release): the
   // proof a browser container is gone, the release of the leases of
   // browsers no longer listed (stop, start), the last holder's take-down
-  "project-runner/run/podman.ts": 46,
+  "project-runner/run/podman.ts": 47,
   "project-runner/run/rootfs-base.ts": 1,
   "project-runner/run/runtime-backend.ts": 1,
   "project-runner/run/sandbox-command-containment.ts": 3,

@@ -194,6 +194,7 @@ import {
 } from "node:fs/promises";
 import {
   acquireSeparateSandbox,
+  adoptSeparateBrowser,
   browserHolderCount,
   releaseSeparateBrowser,
   releaseSeparateSandbox,
@@ -2520,6 +2521,54 @@ describe("project-runner podman orphan fallback", () => {
         expect(await releaseSeparateBrowser(project1, NAME2)).toBe(true);
         mockUnmountOne.mockClear();
         listed = [NAME];
+      });
+
+      it("adopts a browser seen running only if, under the lock, it still runs in a running project with a current view", async () => {
+        const adopt = async () =>
+          await adoptSeparateBrowser({
+            project_id: project1,
+            name: NAME,
+            home,
+            image: "docker.io/library/ubuntu:latest",
+            uid: P,
+          });
+        // the start saw it listed (with its labels); then a stop completed:
+        // the browser, the project and its views are gone
+        listed = [NAME];
+        mockProjectHasViews.mockResolvedValue(true);
+        mockPodman.mockImplementation(
+          ((impl) => async (args: string[]) => {
+            if (args[0] === "rm" && args.includes(NAME)) listed = [];
+            return await impl(args);
+          })(mockPodman.getMockImplementation()!),
+        );
+        await stop({ project_id: project1 });
+        running = false;
+        mockViewCurrent.mockResolvedValue(false);
+        (mountRootFs as jest.Mock).mockClear();
+        expect(await adopt()).toBe(false);
+        // each check alone refuses, and so does one that can't be told
+        running = true;
+        expect(await adopt()).toBe(false); // view not current
+        mockViewCurrent.mockResolvedValue(true);
+        expect(await adopt()).toBe(false); // not listed
+        listed = [NAME];
+        listingFails = true;
+        expect(await adopt()).toBe(false); // podman can't tell
+        listingFails = false;
+        running = false;
+        expect(await adopt()).toBe(false); // project not running
+        expect(mountRootFs).not.toHaveBeenCalled();
+        expect(separateBrowserHolds(project1, NAME)).toBe(false);
+        // all hold: adopted (with the container's lease, none held here)
+        running = true;
+        mockHeldLeases.mockReturnValue(0);
+        expect(await adopt()).toBe(true);
+        expect(mountRootFs).toHaveBeenCalledTimes(2);
+        expect(separateBrowserHolds(project1, NAME)).toBe(true);
+        // already held: nothing more
+        expect(await adopt()).toBe(true);
+        expect(mountRootFs).toHaveBeenCalledTimes(2);
       });
 
       it("a stop that can't give an unknown browser a lease, or can't list browsers, releases none", async () => {

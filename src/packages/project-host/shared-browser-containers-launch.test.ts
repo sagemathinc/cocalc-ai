@@ -26,7 +26,7 @@ const mockRequireOci = jest.fn();
 const mockRunSeparateBrowser = jest.fn();
 const mockReleaseSeparateBrowser = jest.fn();
 const mockSeparateBrowserHolds = jest.fn();
-const mockAdoptSeparateBrowser = jest.fn(async (..._args: any[]) => {});
+const mockAdoptSeparateBrowser = jest.fn(async (..._args: any[]) => true);
 const mockHandOffPersistent = jest.fn();
 const mockDaemonStateCheck = jest.fn();
 const LAUNCHER = { name: "pool-launcher" };
@@ -486,7 +486,7 @@ describe("a separate host's browser", () => {
   });
 
   it("a same browser found running without a lease here (it outlived a daemon restart) gets one", async () => {
-    mockAdoptSeparateBrowser.mockReset().mockResolvedValue(undefined);
+    mockAdoptSeparateBrowser.mockReset().mockResolvedValue(true);
     // Podman lists it, with this network and key
     mockPodman.mockImplementation(async (args: string[]) => {
       if (args[0] === "ps") return { stdout: `${NAME}\n` };
@@ -510,6 +510,12 @@ describe("a separate host's browser", () => {
       uid: P,
     });
     expect(mockRunSeparateBrowser).not.toHaveBeenCalled();
+    // it stopped meanwhile (the adoption's checks under the lock): no
+    // stale success
+    mockAdoptSeparateBrowser.mockResolvedValueOnce(false);
+    await expect(startSharedBrowserContainer(PROJECT, request)).rejects.toThrow(
+      "stopped while it was being started",
+    );
     // one this daemon already holds: nothing to adopt
     mockAdoptSeparateBrowser.mockClear();
     mockSeparateBrowserHolds.mockReturnValue(true);

@@ -538,13 +538,17 @@ async function startContainer(
         const image = (
           await readFile(getImageNamePath(separate.home), "utf8")
         ).trim();
-        await adoptSeparateBrowser({
+        const adopted = await adoptSeparateBrowser({
           project_id,
           name,
           home: separate.home,
           image,
           uid: separate.identity.uid,
         });
+        if (!adopted)
+          throw Error(
+            "this project's browser stopped while it was being started; start it again",
+          );
       }
       return { name, network, socket };
     }

@@ -3643,6 +3643,16 @@ async function containerNameUnlisted(name: string): Promise<boolean> {
   }
 }
 
+/** Whether Podman certainly lists a container named name (a failure
+ * throws). */
+async function containerNameListed(name: string): Promise<boolean> {
+  const { stdout } = await podman(
+    ["ps", "-a", "--filter", `name=^${name}$`, "--format", "{{.Names}}"],
+    { timeout: 30 },
+  );
+  return `${stdout ?? ""}`.split("\n").some((line) => line.trim() === name);
+}
+
 /** A browser container is gone: unlisted, or removed once more and then
  * unlisted. */
 export async function browserContainerGone(name: string): Promise<boolean> {
@@ -3691,7 +3701,9 @@ async function adoptListedBrowsersLocked(
  * A browser container found running (its start returns it as it is) that
  * holds no lease here (it outlived a daemon restart): it gets one, as
  * runSeparateBrowser would have given it, so that nothing releases the last
- * lease under it.
+ * lease under it. Only if, under the project's lifecycle lock, the project
+ * still runs with its browser-run view current for uid and Podman lists the
+ * browser: else (or if that can't be told) no lease, and false.
  */
 export async function adoptSeparateBrowser({
   project_id,
@@ -3705,11 +3717,28 @@ export async function adoptSeparateBrowser({
   home: string;
   image: string;
   uid: number;
-}): Promise<void> {
+}): Promise<boolean> {
   if (!isValidUUID(project_id)) throw Error("invalid project id");
-  await withProjectLifecycleLock(project_id, async () => {
-    if (separateBrowserHolds(project_id, name)) return;
+  return await withProjectLifecycleLock(project_id, async () => {
+    if (separateBrowserHolds(project_id, name)) return true;
+    // Seen running before this lock: a stop may have taken the browser, the
+    // project and its views down since. Checked again here; anything not
+    // certain takes no lease.
+    try {
+      if ((await state(project_id, true)) !== "running") return false;
+      if (!(await projectViewCurrent(project_id, "browser-run", uid)))
+        return false;
+      if (!(await containerNameListed(name))) return false;
+    } catch (err) {
+      logger.warn("browser: could not check a running browser to adopt", {
+        project_id,
+        name,
+        err: `${err}`,
+      });
+      return false;
+    }
     await takeBrowserLeaseLocked({ project_id, name, home, image, uid });
+    return true;
   });
 }
 
