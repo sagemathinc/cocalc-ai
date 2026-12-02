@@ -35,6 +35,7 @@ import { CourseActions } from "../actions";
 import { BigTime, Progress } from "../common";
 import { STEP_NAMES, STEPS_INTL } from "../common/consts";
 import { NbgraderButton } from "../nbgrader/nbgrader-button";
+import { ExportEditHistory } from "./export-edit-history";
 import type {
   AssignmentRecord,
   CourseStore,
@@ -460,6 +461,12 @@ export function Assignment({
           <hr />
           <br />
           {render_export_file_use_times()}
+          <br />
+          <ExportEditHistory
+            onExport={() =>
+              actions.export.edit_history(assignment.get("assignment_id"))
+            }
+          />
           <br />
           {render_export_assignment()}
         </>
