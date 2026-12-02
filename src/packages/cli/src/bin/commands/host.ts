@@ -119,6 +119,22 @@ function parseBootstrapReconcileScope(
   throw new Error("--bootstrap-scope must be full, helpers, or environment");
 }
 
+/**
+ * The status to show for a host. A cloud host whose VM is gone keeps status
+ * "off" with no provider instance; the web UI shows it as not provisioned,
+ * and so does this (as "deprovisioned", the status such a host would have).
+ */
+export function hostDisplayStatus(host: {
+  status?: string | null;
+  provider_instance_id?: string | null;
+}): string {
+  const status = `${host?.status ?? ""}`;
+  if (status === "off" && !`${host?.provider_instance_id ?? ""}`.trim()) {
+    return "deprovisioned";
+  }
+  return status;
+}
+
 export function assertHostRehomeConfirmed({
   host_id,
   dest_bay_id,
@@ -1688,7 +1704,7 @@ export function registerHostCommand(
           return rows.slice(0, limitNum).map((row) => ({
             host_id: row.id,
             name: row.name,
-            status: row.status ?? "",
+            status: hostDisplayStatus(row),
             bay_id: row.bay_id ?? null,
             region: row.region ?? "",
             pricing_model: row.pricing_model ?? "on_demand",
@@ -1824,7 +1840,7 @@ export function registerHostCommand(
         const result = {
           host_id: h.id,
           name: h.name,
-          status: h.status ?? "",
+          status: hostDisplayStatus(h),
           bay_id: h.bay_id ?? null,
           region: h.region ?? "",
           pricing_model: h.pricing_model ?? "on_demand",
