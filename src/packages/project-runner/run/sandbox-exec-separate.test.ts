@@ -91,6 +91,9 @@ jest.mock("@cocalc/backend/logger", () => {
 });
 
 const RUN_DIR = "/mnt/cocalc/data/cache/sensor-runs/r1";
+const isPs = (args: string[]) => args.includes("ps") && args.includes("-a");
+const isRm = (args: string[]) =>
+  args.includes("rm") && args.includes("--force");
 const sensor = (extra: any = {}) =>
   sandboxExec({
     project_id: PROJECT,
@@ -123,10 +126,11 @@ describe("sandboxExec on a separate host", () => {
       usernsArgs: SEPARATE_ARGS,
       status: { configured: "separate", effective: "separate" },
     };
+    // podman ps (is the run's container gone?) lists nothing
     execFileMock
       .mockReset()
-      .mockImplementation((_c, _a, _o, callback) =>
-        callback(undefined, "ok\n", ""),
+      .mockImplementation((_c, a, _o, callback) =>
+        callback(undefined, isPs(a) ? "" : "ok\n", ""),
       );
     mockAcquire.mockReset().mockImplementation(async ({ scratch }) => ({
       rootfs: ROOTFS,
@@ -297,6 +301,51 @@ describe("sandboxExec on a separate host", () => {
       cb(Object.assign(new Error("exit 3"), { code: 3 }), "", "bad"),
     );
     await expect(sensor()).resolves.toMatchObject({ code: 3 });
+    expect(mockRelease).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps its share while its container may still be alive", async () => {
+    // the run returns, but podman still lists its container and can't remove it
+    let listed = true;
+    execFileMock.mockImplementation((_c, a, _o, cb) => {
+      if (isPs(a)) {
+        const name = a[a.indexOf("--filter") + 1].replace(/^name=\^|\$$/g, "");
+        return cb(undefined, listed ? `${name}\n` : "", "");
+      }
+      if (isRm(a)) return cb(new Error("container is busy"), "", "");
+      cb(undefined, "", "");
+    });
+    await sensor();
+    const ps = execFileMock.mock.calls.filter(([, a]) => isPs(a));
+    expect(ps).toHaveLength(2);
+    // the very container this run started
+    expect(ps[0][1]).toContain(
+      `name=^${runArgs()[runArgs().indexOf("--name") + 1]}$`,
+    );
+    expect(execFileMock.mock.calls.filter(([, a]) => isRm(a))).toHaveLength(1);
+    expect(mockRelease).not.toHaveBeenCalled();
+    // the run directory is removed all the same (the run loses access)
+    expect(mockRemove).toHaveBeenCalledWith(RUN_DIR);
+
+    // podman can't tell: no proof, kept too
+    execFileMock
+      .mockReset()
+      .mockImplementation((_c, a, _o, cb) =>
+        isPs(a)
+          ? cb(new Error("podman failed"), "", "")
+          : cb(undefined, "", ""),
+      );
+    await sensor();
+    expect(mockRelease).not.toHaveBeenCalled();
+
+    // removed on the second try: released
+    listed = true;
+    execFileMock.mockReset().mockImplementation((_c, a, _o, cb) => {
+      if (isPs(a)) return cb(undefined, listed ? "x\n" : "", "");
+      if (isRm(a)) listed = false;
+      cb(undefined, "", "");
+    });
+    await sensor();
     expect(mockRelease).toHaveBeenCalledTimes(1);
   });
 

@@ -584,13 +584,48 @@ export async function sandboxExec({
         }),
       );
     }
-    if (separateRuntime) await releaseSeparateSandbox(project_id);
+    if (separateRuntime) {
+      // The run's share of the views and rootfs is given back only once its
+      // container is certainly gone: a still-live container (a killed client
+      // whose removal failed) keeps it, until the daemon's next start removes
+      // leftover sandbox containers. A kept share is safer than a rootfs
+      // detached under a live container.
+      if (await separateRunGone(containerName)) {
+        await releaseSeparateSandbox(project_id);
+      } else {
+        logger.error(
+          "sandbox: the run's container may still be alive; keeping its views and rootfs",
+          { project_id, containerName },
+        );
+      }
+    }
     if (rootfs) {
       // Decrement overlay mount refcount; actual unmount happens only when
       // no other users (e.g., the main project container) are using it.
       await unmount(project_id);
     }
   }
+}
+
+/** Whether podman certainly lists no container named name (any failure is
+ * no proof). */
+async function containerGone(name: string): Promise<boolean> {
+  return await new Promise<boolean>((resolve) =>
+    execFilePodman(
+      ["ps", "-a", "--filter", `name=^${name}$`, "--format", "{{.Names}}"],
+      { cwd: "/", timeout: 30_000 },
+      (error, stdout) => resolve(!error && `${stdout ?? ""}`.trim() === ""),
+    ),
+  );
+}
+
+/** A separate run's container is gone (removed once more if it isn't); no
+ * name: it was never started. */
+async function separateRunGone(name: string | undefined): Promise<boolean> {
+  if (!name) return true;
+  if (await containerGone(name)) return true;
+  await removeContainer(name);
+  return await containerGone(name);
 }
 
 /** Best effort: a killed run's container is removed, never left behind. */
