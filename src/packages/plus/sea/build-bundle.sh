@@ -79,44 +79,10 @@ echo "- Bundle entry point with @vercel/ncc"
   --external node-pty \
   --external bufferutil \
   --external utf-8-validate \
-  --external reflect-sync
-
-# zeromq expects its build manifest next to the native addon; ncc copies the
-# compiled .node file but not the manifest.json, so copy it manually.
-# Ensure zeromq native addon files are available where the loader expects them.
-ZEROMQ_BUILD=""
-for base in plus jupyter project backend conat; do
-  candidate="$ROOT/packages/$base/node_modules/zeromq/build"
-  if [ -d "$candidate" ]; then
-    ZEROMQ_BUILD="$candidate"
-    break
-  fi
-done
-if [ -n "$ZEROMQ_BUILD" ]; then
-  mkdir -p "$OUT"/bundle/build
-  cp -r "$ZEROMQ_BUILD/"* "$OUT"/bundle/build/
-  # Keep only target OS + arch for SEA output.
-  find "$OUT"/bundle/build -mindepth 1 -maxdepth 1 -type d \
-    ! -name "$TARGET_OS" -exec rm -rf {} +
-  if [ -d "$OUT"/bundle/build/"$TARGET_OS" ]; then
-    find "$OUT"/bundle/build/"$TARGET_OS" -mindepth 1 -maxdepth 1 -type d \
-      ! -name "$TARGET_ARCH" -exec rm -rf {} +
-  fi
-  if [ "$TARGET_OS" = "linux" ]; then
-    # SEA target is glibc-based; drop musl payloads.
-    rm -rf "$OUT"/bundle/build/linux/"$TARGET_ARCH"/node/musl-* || true
-  fi
-  # Keep the legacy sibling build path available. Windows archives cannot
-  # reliably preserve symlinks, so materialize it there.
-  rm -rf "$OUT"/build
-  if [ "$TARGET_OS" = "win32" ]; then
-    cp -r "$OUT"/bundle/build "$OUT/build"
-  else
-    ln -s "bundle/build" "$OUT/build"
-  fi
-else
-  echo "zeromq build directory not found; skipping copy"
-fi
+  --external reflect-sync \
+  --external @cocalc/http-api \
+  --external ws \
+  --minify
 
 copy_native_pkg() {
   local pkg="$1"
@@ -141,6 +107,20 @@ copy_native_pkg() {
 
 echo "- Copy node-pty package"
 copy_native_pkg "node-pty"
+
+# ws stays outside the bundle: Node loads this copy, while Bun replaces any
+# require("ws") with its own implementation, which is the only one that can
+# take over Bun's HTTP upgrade sockets.  It is the ws that engine.io uses.
+echo "- Copy ws package"
+WS_DIR="$(cd "$ROOT/packages/conat" && node -e '
+  const { createRequire } = require("node:module");
+  const { dirname } = require("node:path");
+  const fromSocketIo = createRequire(require.resolve("socket.io"));
+  const fromEngineIo = createRequire(fromSocketIo.resolve("engine.io"));
+  console.log(dirname(fromEngineIo.resolve("ws/package.json")));
+')"
+mkdir -p "$OUT"/bundle/node_modules/ws
+cp -r "$WS_DIR"/. "$OUT"/bundle/node_modules/ws/
 
 echo "- Prune node-pty package"
 NODE_PTY_DIR="$OUT/bundle/node_modules/node-pty"
@@ -271,6 +251,9 @@ if [ ! -f "$OUT/bundle/node_modules/reflect-sync/dist/index.js" ]; then
   exit 1
 fi
 
+echo "- Install the Claude Code ACP adapter (runs the user's own claude)"
+"$ROOT/packages/plus/sea/install-claude-agent-acp.sh" "$OUT/bundle/claude-agent-acp"
+
 echo "- Copy static frontend assets"
 mkdir -p "$OUT"/static
 rsync -a --delete \
@@ -279,18 +262,16 @@ rsync -a --delete \
   packages/static/dist/ "$OUT/static/"
 
 echo "- Copy public assets"
+# features/ and about/ are the cocalc.ai marketing pages' images and videos
+# (about 26 MB); only the public website (frontend/public) uses them.
 mkdir -p "$OUT"/public
-rsync -a --delete \
+rsync -a --delete --exclude /features/ --exclude /about/ \
   packages/assets/public/ "$OUT/public/"
 
 echo "- Verify target native addons"
 if [ ! -f "$OUT/bundle/node_modules/node-pty/prebuilds/$TARGET_PREBUILDS_DIR/conpty.node" ] &&
    [ ! -f "$OUT/bundle/node_modules/node-pty/prebuilds/$TARGET_PREBUILDS_DIR/pty.node" ]; then
   echo "ERROR: missing node-pty prebuild for $TARGET_PREBUILDS_DIR" >&2
-  exit 1
-fi
-if ! find "$OUT/bundle/build/$TARGET_OS/$TARGET_ARCH" -name addon.node -print -quit | grep -q .; then
-  echo "ERROR: missing zeromq addon for $TARGET_OS/$TARGET_ARCH" >&2
   exit 1
 fi
 

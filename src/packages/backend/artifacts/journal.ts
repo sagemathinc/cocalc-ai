@@ -4,7 +4,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "@cocalc/backend/sqlite";
 import {
   deferWalCheckpoints,
   forgetWalCheckpoints,
@@ -78,7 +78,7 @@ export class ArtifactCatalogJournal {
       );
     `);
     // Commits stay synchronous=FULL; only checkpoints move off the event loop.
-    deferWalCheckpoints(this.db, filename);
+    deferWalCheckpoints(this.db, filename, { label: "artifacts-journal" });
   }
 
   close() {

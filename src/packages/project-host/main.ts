@@ -6,6 +6,10 @@
  * Security: intentionally insecure for now. No auth, no TLS.
  */
 import { createServer as createHttpServer } from "http";
+import {
+  PERSIST_RECORDS_RECOVER_COMMAND,
+  mainPersistRecordsRecover,
+} from "./persist-records-recover-cli";
 import { initAcpProjectMembership } from "./acp/project-membership";
 import type { IncomingMessage, ServerResponse } from "http";
 import { createServer as createHttpsServer } from "https";
@@ -27,7 +31,10 @@ import {
 } from "@cocalc/conat/core/client";
 import { setConatClient } from "@cocalc/conat/client";
 import { formatManagedEgressBlockedMessage } from "@cocalc/util/managed-egress-message";
-import { server as createPersistServer } from "@cocalc/backend/conat/persist";
+import {
+  server as createPersistServer,
+  installPersistExitGuard,
+} from "@cocalc/backend/conat/persist";
 import { installProjectPersistVolumes } from "./persist-volume";
 import { BOARD_WRITE_SERVICE } from "@cocalc/conat/persist/board-policy";
 import { initPersistFenceService } from "@cocalc/conat/persist/fence";
@@ -97,6 +104,8 @@ import {
   setHarnessLauncher,
 } from "@cocalc/lite/hub/acp/harness-runtime";
 import { recordHarnessRateLimit } from "./acp/claude-subscription-usage";
+import { setAgentTurnUsageRecorder } from "@cocalc/ai/acp";
+import { recordAgentTurnUsageOnHub } from "./acp/agent-turn-usage";
 import { launchHarnessInProject } from "./acp/harness-launcher";
 import { validateHarnessAuthority } from "./acp/harness-authority";
 import { initCodexSiteKeyGovernor } from "./codex/codex-site-metering";
@@ -187,6 +196,7 @@ import { runPrivilegedRmHelper } from "./privileged-rm-helper";
 import { initProjectTouchService } from "./touch-service";
 import { initProjectStorageInfoService } from "./storage-info-service";
 import { initSharedBrowserService } from "./shared-browser-containers";
+import { startRuntimeUidMonitor } from "@cocalc/project-runner/run/runtime-uid-monitor";
 import { initProjectDocumentActivityService } from "./document-activity-service";
 import { initProjectChatSessionService } from "./project-chat-session-service";
 import { initProjectEditJournalService } from "./edit-journal-service";
@@ -383,6 +393,8 @@ export async function main(
   _config: ProjectHostConfig = {},
 ): Promise<ProjectHostContext> {
   configureProjectHostAcpWorkerLauncher({ entryPoint: __filename });
+  // 028 E-1: a natural exit must not close (and checkpoint) the disk streams
+  installPersistExitGuard();
   const runnerId = process.env.PROJECT_RUNNER_NAME || "project-host";
   const host = _config.host ?? process.env.HOST ?? "127.0.0.1";
   const port = _config.port ?? (Number(process.env.PORT) || (await getPort()));
@@ -550,6 +562,12 @@ export async function main(
   const projectArchiveInfoService =
     await initProjectArchiveInfoService(conatClient);
   const sharedBrowserService = await initSharedBrowserService(conatClient);
+  // The host's runtime uid state, reported without waiting for a project
+  // start; on a host not on keep-id it also stops side containers left from
+  // an earlier mode (never projects).
+  void startRuntimeUidMonitor().catch((err) =>
+    logger.warn("runtime uid monitor failed to start", { err: `${err}` }),
+  );
 
   // ACP runs inside project-host in container mode (no env flag needed).
   setPreferContainerExecutor(true);
@@ -569,6 +587,8 @@ export async function main(
   setHarnessLauncher(launchHarnessInProject);
   setHarnessAuthorityValidator(validateHarnessAuthority);
   setHarnessRateLimitRecorder(recordHarnessRateLimit);
+  // What each agent turn used, for usage by agent (Claude and Codex).
+  setAgentTurnUsageRecorder(recordAgentTurnUsageOnHub);
   initCodexSiteKeyGovernor();
   initAcpProjectMembership();
   setAcpAdmissionLimitsProvider(async ({ account_id, project_id }) => {
@@ -1798,7 +1818,11 @@ export async function main(
 }
 
 // Allow running directly via `node dist/main.js`.
-if (require.main === module) {
+if (require.main === module && process.argv[2] === PERSIST_RECORDS_RECOVER_COMMAND) {
+  // an operator command (028 ALT-D2): nothing else starts; the process ends
+  // once its report is written
+  mainPersistRecordsRecover(process.argv.slice(3));
+} else if (require.main === module) {
   applyProjectHostProcessTitle();
   process.env.COCALC_CONAT_CLUSTER_NODE_ENTRYPOINT = __filename;
   if (`${process.env.COCALC_CONAT_CLUSTER_NODE ?? ""}`.trim() === "1") {

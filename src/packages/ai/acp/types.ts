@@ -51,6 +51,8 @@ export interface AcpEvaluateRequest {
   // enabled agent memory. Supplied by the host, never by the wire.
   agent_memory_context?: string;
   harness_credential?: AcpHarnessCredential;
+  // Claude Auto picked this turn's subscription (from the request).
+  harness_pool?: { claude_ai_connectors?: false };
   // Internal, validated by the execution service for this human's current input.
   mentionReferences?: AgentMentionReference[];
   // Internal project-local chat replica accessor, never a wire-supplied callback.
@@ -99,5 +101,8 @@ export interface AcpAgent {
     backgroundTerminals: number;
     activeDescendants: number;
   };
+  /** Work the agent started in a shell is still running: an idle agent is
+   * not disposed while it is. */
+  hasBackgroundWork?(): Promise<boolean>;
   dispose?(): Promise<void>;
 }

@@ -38,6 +38,9 @@ jest.mock("@cocalc/backend/logger", () => {
 jest.mock("@cocalc/backend/podman", () => ({
   mountArg: jest.fn(() => ""),
   podman: (...args: any[]) => mockPodman(...args),
+  // the wrapper runs podman through executeCode
+  executePodman: (args: string[], opts: any = {}) =>
+    mockExecuteCode({ command: "podman", args, ...opts }),
 }));
 
 jest.mock("@cocalc/backend/execute-code", () => ({
@@ -94,10 +97,44 @@ jest.mock("./filesystem", () => ({
   setQuota: jest.fn(),
 }));
 
+const mockDetachLeftovers = jest.fn(async () => {});
 jest.mock("./rootfs", () => ({
+  detachLeftovers: (...args: any[]) => mockDetachLeftovers(...args),
   mount: jest.fn(),
   unmountAll: (...args: any[]) => mockUnmountAll(...args),
 }));
+
+// Separate-runtime-uid starts: the host's decision, the helper's views and
+// the view sources are replaced here; everything else is the real module.
+let mockRuntimeIdentity: any;
+let mockViewSources: Record<string, string> | undefined;
+let mockMountinfo: string | undefined;
+const mockMountProjectView = jest.fn();
+const mockHardenProjectDataRoot = jest.fn(async () => {});
+const mockProjectHasViews = jest.fn(async () => false);
+const mockUmountProjectViews = jest.fn(async () => {});
+
+// the runtime uid monitor reads the real /proc: not in these tests
+jest.mock("./runtime-uid-monitor", () => ({
+  scheduleRuntimeUidCheck: jest.fn(),
+}));
+
+jest.mock("./runtime-host", () => {
+  const actual = jest.requireActual("./runtime-host");
+  return {
+    ...actual,
+    projectViewSource: (project_id: string, kind: string) =>
+      mockViewSources?.[kind] ?? actual.projectViewSource(project_id, kind),
+    readMountinfo: async () => mockMountinfo ?? (await actual.readMountinfo()),
+    runtimeIdentityForStart: async (...args: any[]) =>
+      mockRuntimeIdentity ?? (await actual.runtimeIdentityForStart(...args)),
+    mountProjectView: (...args: any[]) => mockMountProjectView(...args),
+    hardenProjectDataRoot: (...args: any[]) =>
+      mockHardenProjectDataRoot(...args),
+    projectHasViews: (...args: any[]) => mockProjectHasViews(...args),
+    umountProjectViews: (...args: any[]) => mockUmountProjectViews(...args),
+  };
+});
 
 jest.mock("./limits", () => ({
   podmanLimits: (...args: any[]) => mockPodmanLimits(...args),
@@ -114,8 +151,15 @@ jest.mock("./conat-client", () => ({
   getConatClient: jest.fn(),
 }));
 
+const mockLroProgress = jest.fn();
+jest.mock("@cocalc/conat/lro/progress", () => ({
+  lroProgress: (...args: any[]) => mockLroProgress(...args),
+}));
+
 import getPort from "@cocalc/backend/get-port";
 import { mountArg } from "@cocalc/backend/podman";
+import { mount as mountRootFs } from "./rootfs";
+import { projectViewPath, runtimeUidModeReport } from "./runtime-host";
 import {
   mkdir,
   mkdtemp,
@@ -138,6 +182,8 @@ import {
   refreshProjectSecretsHostPath,
   resolveHostContainersInternalAddress,
   podmanRuntimeArgs,
+  projectBrowserRunHostPath,
+  projectContainersGone,
   redactConfigurationForLog,
   start,
   state,
@@ -332,6 +378,69 @@ describe("project-runner podman orphan fallback", () => {
       expect.arrayContaining(["rm", `project-${project1}`]),
       expect.anything(),
     );
+  });
+
+  // PR S (OOM Phase 0): the REAL limits translation gives a project with no
+  // swap allowance memory.swap.max = 0, in the helper's swap position, both on
+  // reconcile and at startup (podman itself runs with --cgroups=disabled).
+  async function withRealLimits<T>(fn: () => Promise<T>): Promise<T> {
+    const actual = jest.requireActual("./limits");
+    const podmanLimitsImpl = mockPodmanLimits.getMockImplementation();
+    const cgroupLimitsImpl =
+      mockProjectCgroupLimitsFromPodmanArgs.getMockImplementation();
+    mockPodmanLimits.mockImplementation(actual.podmanLimits);
+    mockProjectCgroupLimitsFromPodmanArgs.mockImplementation(
+      actual.projectCgroupLimitsFromPodmanArgs,
+    );
+    try {
+      return await fn();
+    } finally {
+      mockPodmanLimits.mockImplementation(podmanLimitsImpl!);
+      mockProjectCgroupLimitsFromPodmanArgs.mockImplementation(
+        cgroupLimitsImpl!,
+      );
+    }
+  }
+
+  it("reconciles a project with no swap allowance to memory.swap.max 0", async () => {
+    mockGetConmonContainerProcessLists.mockResolvedValue(
+      new Map([
+        [
+          `project-${project1}`,
+          [
+            {
+              name: `project-${project1}`,
+              project_id: project1,
+              conmon_pid: 400,
+              child_pids: [401],
+            },
+          ],
+        ],
+      ]),
+    );
+    await withRealLimits(async () => {
+      await expect(
+        reconcileProjectCgroup({
+          project_id: project1,
+          config: { memory: 2_000_000_000, swap: false },
+          force: true,
+        }),
+      ).resolves.toMatchObject({ status: "repaired" });
+    });
+    const attach = mockExecuteCode.mock.calls
+      .map(([opts]) => opts)
+      .find((opts) => opts?.args?.[2] === "attach-project-cgroup");
+    expect(attach).toBeDefined();
+    // args: -n, helper, attach-project-cgroup, project, sandbox, memory.max,
+    // memory.high, memory.low, memory.swap.max, ...
+    expect(attach.args.slice(3, 9)).toEqual([
+      project1,
+      expect.any(String),
+      "2000000000",
+      "max",
+      "1600000000",
+      "0",
+    ]);
   });
 
   it("reconciles network containment once at host scope", async () => {
@@ -732,6 +841,39 @@ describe("project-runner podman orphan fallback", () => {
     }
   });
 
+  it("starts a project with no swap allowance with memory.swap.max 0", async () => {
+    mockProjectStartPodman(project1);
+    await withRealLimits(async () => {
+      await start({
+        project_id: project1,
+        localPath: async () => ({ home: `/tmp/project-${project1}` }),
+        config: {
+          image: "docker.io/library/ubuntu:latest",
+          memory: 2_000_000_000,
+          swap: false,
+        },
+      });
+    });
+    const startCall = mockPodman.mock.calls.find(
+      ([args]) => args?.[0] === "start" && args?.[1] === `project-${project1}`,
+    );
+    expect(startCall).toBeDefined();
+    const { argsPrefix } = startCall![1].launcher;
+    // The launcher script hands "$2".."$12" to the helper after "$1" "$$":
+    // memory.max, memory.high, memory.low, memory.swap.max, ...
+    expect(argsPrefix[1]).toContain(
+      'prepare-project-startup-runtime-cgroup "$1" "$$" "$2" "$3" "$4" "$5"',
+    );
+    expect(argsPrefix.slice(2, 8)).toEqual([
+      "cocalc-project-podman",
+      project1,
+      "2000000000",
+      "max",
+      "1600000000",
+      "0",
+    ]);
+  });
+
   it("uses caller-provided host ports when starting a project", async () => {
     mockProjectStartPodman(project1);
     const libatomic = `/tmp/cocalc-test-libatomic-${project1}`;
@@ -816,6 +958,14 @@ describe("project-runner podman orphan fallback", () => {
         }),
       }),
     );
+    expect(mockPodman).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        "create",
+        "--security-opt",
+        expect.stringMatching(/^seccomp=.*cocalc-project-[0-9a-f]{16}\.json$/),
+      ]),
+      expect.anything(),
+    );
     expect(mockExecuteCode).toHaveBeenCalledWith(
       expect.objectContaining({
         command: "sudo",
@@ -899,6 +1049,183 @@ describe("project-runner podman orphan fallback", () => {
     );
   });
 
+  describe("an earlier stop whose cgroup cleanup was not confirmed", () => {
+    const refused = {
+      exit_code: 1,
+      stdout: "",
+      stderr: "Managed job containment unavailable or cleanup unconfirmed\n",
+    };
+    const lockBusy = {
+      exit_code: 1,
+      stdout: "",
+      stderr: "project cgroup lock timeout\n",
+    };
+    const ok = { exit_code: 0, stdout: "", stderr: "" };
+
+    function helperCalls(subcommand: string) {
+      return mockExecuteCode.mock.calls.filter(([opts]) =>
+        opts?.args?.includes(subcommand),
+      );
+    }
+
+    function startProject() {
+      return start({
+        project_id: project1,
+        localPath: async () => ({
+          home: `/tmp/project-${project1}`,
+          quota_applied: true,
+        }),
+        config: {
+          image: "docker.io/library/ubuntu:latest",
+          ssh_port: 30123,
+          http_port: 45123,
+          lro_op_id: "op-1",
+        },
+      });
+    }
+
+    function reportedErrors() {
+      return mockLroProgress.mock.calls
+        .map(([opts]) => opts)
+        .filter((opts) => opts?.op_id === "op-1" && opts.error != null)
+        .map((opts) => `${opts.error?.message ?? opts.error}`);
+    }
+
+    it("retries the cleanup once when the helper call itself rejects", async () => {
+      noBrowserContainers();
+      let calls = 0;
+      mockExecuteCode.mockImplementation(async ({ args }) => {
+        if (!args?.includes("cleanup-project-cgroup")) return ok;
+        calls += 1;
+        if (calls === 1) {
+          throw "killed command 'sudo -n cleanup-project-cgroup'";
+        }
+        return ok;
+      });
+
+      await stop({ project_id: project1 });
+
+      expect(helperCalls("cleanup-project-cgroup")).toHaveLength(2);
+    });
+
+    it("names a rejected helper call in a failed stop's error without its raw output", async () => {
+      noBrowserContainers();
+      mockExecuteCode.mockImplementation(async ({ args }) => {
+        if (args?.includes("cleanup-project-cgroup")) {
+          throw "killed command 'sudo -n cleanup-project-cgroup'";
+        }
+        return ok;
+      });
+
+      const err = await stop({ project_id: project1 }).catch((e) => e);
+      expect(err.message).toBe(
+        "the project container stopped, but cleanup of the project's processes could not be confirmed (the cleanup did not finish in time); starting the project again retries it",
+      );
+      expect(err.message).not.toContain("sudo");
+      expect(helperCalls("cleanup-project-cgroup")).toHaveLength(2);
+    });
+
+    it("names an unrecognized helper failure generically", async () => {
+      noBrowserContainers();
+      mockExecuteCode.mockImplementation(async ({ args }) =>
+        args?.includes("cleanup-project-cgroup")
+          ? { exit_code: 1, stdout: "", stderr: "internal helper detail\n" }
+          : ok,
+      );
+
+      const err = await stop({ project_id: project1 }).catch((e) => e);
+      expect(err.message).toContain("(the cleanup helper reported an error)");
+      expect(err.message).not.toContain("internal helper detail");
+    });
+
+    it("retries the cleanup once when a stop finds the host cgroup lock busy", async () => {
+      noBrowserContainers();
+      const cleanup = [lockBusy, ok];
+      mockExecuteCode.mockImplementation(async ({ args }) =>
+        args?.includes("cleanup-project-cgroup") ? cleanup.shift() : ok,
+      );
+
+      await stop({ project_id: project1 });
+
+      const calls = helperCalls("cleanup-project-cgroup");
+      expect(calls).toHaveLength(2);
+      expect(calls[0][0]).toMatchObject({ timeout: 30 });
+    });
+
+    it("reports a stop as failed when the cleanup cannot be confirmed", async () => {
+      noBrowserContainers();
+      mockExecuteCode.mockImplementation(async ({ args }) =>
+        args?.includes("cleanup-project-cgroup") ? lockBusy : ok,
+      );
+
+      const err = await stop({ project_id: project1 }).catch((e) => e);
+      expect(err.message).toBe(
+        "the project container stopped, but cleanup of the project's processes could not be confirmed (the host was busy starting or stopping another project); starting the project again retries it",
+      );
+      expect(helperCalls("cleanup-project-cgroup")).toHaveLength(2);
+    });
+
+    it("cleans up and retries a start once when job admission is refused", async () => {
+      mockProjectStartPodman(project1);
+      const attach = [refused, ok];
+      mockExecuteCode.mockImplementation(async ({ args }) =>
+        args?.includes("attach-prepared-project-runtime") ? attach.shift() : ok,
+      );
+
+      await expect(startProject()).resolves.toMatchObject({
+        state: "running",
+      });
+
+      const attachCalls = helperCalls("attach-prepared-project-runtime");
+      expect(attachCalls).toHaveLength(2);
+      expect(attachCalls[0][0]).toMatchObject({ timeout: 30 });
+      // The failed first start removed its container and confirmed the
+      // cleanup before the second start launched a new one.
+      expect(helperCalls("cleanup-project-cgroup")).toHaveLength(1);
+      expect(mockPodman).toHaveBeenCalledWith(
+        ["rm", "-f", "-t", "0", `project-${project1}`],
+        { timeout: 10 },
+      );
+      // The recovered attempt is not reported as an error.
+      expect(reportedErrors()).toEqual([]);
+    });
+
+    it("does not retry a start when its cleanup is not confirmed", async () => {
+      mockProjectStartPodman(project1);
+      mockExecuteCode.mockImplementation(async ({ args }) =>
+        args?.includes("attach-prepared-project-runtime")
+          ? refused
+          : args?.includes("cleanup-project-cgroup")
+            ? lockBusy
+            : ok,
+      );
+
+      const message =
+        "a previous run of this project did not finish cleaning up its processes, and that cleanup could not be confirmed yet";
+      await expect(startProject()).rejects.toThrow(message);
+      expect(helperCalls("attach-prepared-project-runtime")).toHaveLength(1);
+      const errors = reportedErrors();
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toContain(message);
+    });
+
+    it("retries a start only once", async () => {
+      mockProjectStartPodman(project1);
+      mockExecuteCode.mockImplementation(async ({ args }) =>
+        args?.includes("attach-prepared-project-runtime") ? refused : ok,
+      );
+
+      const message =
+        "job admission still could not be confirmed after cleaning up this project's processes; try starting the project again in a minute";
+      await expect(startProject()).rejects.toThrow(message);
+      expect(helperCalls("attach-prepared-project-runtime")).toHaveLength(2);
+      // Only the final attempt reports its failure.
+      const errors = reportedErrors();
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toContain(message);
+    });
+  });
+
   it("removes a partial container when podman create fails", async () => {
     mockProjectStartPodman(project1);
     const defaultPodman = mockPodman.getMockImplementation()!;
@@ -970,10 +1297,12 @@ describe("project-runner podman orphan fallback", () => {
     let dateNowSpy: jest.SpyInstance;
     beforeEach(() => {
       skew = 0;
-      const realNow = Date.now.bind(Date);
+      // The clock moves only by skew: a real millisecond between the
+      // deadline and the first inspect would make its timeout 59s, not 60s.
+      const base = Date.now();
       dateNowSpy = jest
         .spyOn(Date, "now")
-        .mockImplementation(() => realNow() + skew);
+        .mockImplementation(() => base + skew);
     });
     afterEach(() => dateNowSpy.mockRestore());
 
@@ -1233,6 +1562,278 @@ describe("project-runner podman orphan fallback", () => {
     ).rejects.toThrow(
       "shared scratch is enabled but host mount /tmp/missing-scratch-11111111-1111-4111-8111-111111111111 does not exist",
     );
+  });
+
+  describe("with a separate runtime uid", () => {
+    // the host is configured for separate: the launch gate allows the start
+    const previousMode = process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+    beforeEach(() => {
+      process.env.COCALC_PROJECT_RUNTIME_UID_MODE = "separate";
+    });
+    afterEach(() => {
+      if (previousMode == null)
+        delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+      else process.env.COCALC_PROJECT_RUNTIME_UID_MODE = previousMode;
+    });
+    const P = 1073741824;
+    const SEPARATE_ARGS = ["--uidmap=0:1:2001", "--uidmap=2001:4194305:1"];
+    const separate = {
+      mode: "separate",
+      uid: P,
+      gid: P,
+      usernsArgs: SEPARATE_ARGS,
+      status: { configured: "separate", effective: "separate" },
+    };
+    const home = `/tmp/project-${project1}`;
+    const SAFE =
+      "22 1 8:1 / / rw,nosuid,nodev,relatime shared:1 - ext4 /dev/sda1 rw";
+    const raw = () => [
+      home,
+      projectSecretsHostPath(project1),
+      projectBrowserRunHostPath(project1),
+    ];
+
+    beforeEach(() => {
+      mockRuntimeIdentity = separate;
+      mockViewSources = {
+        home,
+        secrets: projectSecretsHostPath(project1),
+        "browser-run": projectBrowserRunHostPath(project1),
+      };
+      mockMountinfo = SAFE;
+      mockMountProjectView.mockImplementation(async ({ project_id, kind }) =>
+        projectViewPath(project_id, kind),
+      );
+      mockProjectHasViews.mockResolvedValue(false);
+      mockGetConmonContainerProcesses.mockResolvedValue(new Map());
+    });
+
+    afterEach(() => {
+      mockRuntimeIdentity = undefined;
+      mockViewSources = undefined;
+      mockMountinfo = undefined;
+      // no test here may leave a failing podman or conmon behind
+      mockPodman.mockReset();
+      mockPodman.mockResolvedValue({ stdout: "" });
+      mockGetConmonContainerProcesses.mockReset();
+      mockGetConmonContainerProcesses.mockResolvedValue(new Map());
+    });
+
+    const startProject = async () => {
+      mockProjectStartPodman(project1);
+      await start({
+        project_id: project1,
+        localPath: async () => ({ home }),
+        config: { image: "docker.io/library/ubuntu:latest" },
+      });
+    };
+    const sources = () =>
+      (mountArg as jest.Mock).mock.calls.map(([arg]) => arg.source);
+    const createArgs = (): string[] =>
+      mockPodman.mock.calls
+        .map(([args]) => args as string[])
+        .find((args) => args.includes("--name"))!;
+
+    it("hands Podman only the views, the idmapped rootfs and the separate map", async () => {
+      process.env.COCALC_SHARED_SCRATCH_ENABLED = "1";
+      process.env.COCALC_SHARED_SCRATCH_HOST_MOUNT = "/";
+      await startProject();
+
+      expect(mockHardenProjectDataRoot).toHaveBeenCalled();
+      for (const kind of ["home", "secrets", "browser-run"]) {
+        expect(mockMountProjectView).toHaveBeenCalledWith({
+          project_id: project1,
+          kind,
+          uid: P,
+        });
+        expect(sources()).toContain(projectViewPath(project1, kind));
+      }
+      expect(mountArg).toHaveBeenCalledWith({
+        source: projectViewPath(project1, "secrets"),
+        target: expect.any(String),
+        readOnly: true,
+      });
+      // no raw project dir and no shared scratch reaches the container
+      for (const path of raw()) expect(sources()).not.toContain(path);
+      expect(mountArg).not.toHaveBeenCalledWith(
+        expect.objectContaining({ target: "/scratch" }),
+      );
+      expect(mountRootFs).toHaveBeenCalledWith(
+        expect.objectContaining({ project_id: project1, idmapUid: P }),
+      );
+      const args = createArgs();
+      expect(args).toEqual(expect.arrayContaining(SEPARATE_ARGS));
+      expect(args.some((a) => `${a}`.startsWith("--userns=keep-id"))).toBe(
+        false,
+      );
+    });
+
+    // A host configured for separate never starts a project as keep-id: the
+    // launch gate refuses, before any view, rootfs mount or podman create.
+    const expectRefused = async (detail: RegExp) => {
+      let err: any;
+      try {
+        await startProject();
+      } catch (e) {
+        err = e;
+      }
+      expect(err?.name).toBe("RuntimeUidModeUnavailableError");
+      expect(err.reason).toBe("host-unsafe");
+      expect(err.detail).toMatch(detail);
+      expect(err.message).toBe(
+        "This host can't start projects right now. Please try again later or contact support.",
+      );
+      expect(mockMountProjectView).not.toHaveBeenCalled();
+      expect(mountRootFs).not.toHaveBeenCalled();
+      expect(
+        mockPodman.mock.calls.some(([args]) =>
+          ["create", "run"].includes((args as string[])[0]),
+        ),
+      ).toBe(false);
+      expect(runtimeUidModeReport()).toMatchObject({ reason: "host-unsafe" });
+    };
+
+    it("refuses the start when a source is not where the helper takes it", async () => {
+      mockViewSources!.home = "/mnt/cocalc/elsewhere";
+      await expectRefused(/is not/);
+    });
+
+    it("refuses the start when a view source's mount allows setuid", async () => {
+      mockMountinfo = SAFE.replace("rw,nosuid,nodev,relatime", "rw,relatime");
+      await expectRefused(/not mounted nosuid/);
+    });
+
+    it("proves the rootfs unused only when none of the project's containers is alive", async () => {
+      const ps = (rows: string[]) =>
+        mockPodman.mockImplementation(async (args: string[]) =>
+          args[0] === "ps" && args.includes("{{.Names}}|{{.State}}")
+            ? { stdout: rows.join("\n") }
+            : { stdout: "" },
+        );
+      mockGetConmonContainerProcesses.mockResolvedValue(new Map());
+      const other = "22222222-2222-4222-8222-222222222222";
+
+      ps([`project-${project1}|exited`, `project-${other}|running`]);
+      expect(await projectContainersGone(project1)).toBe(true);
+      // a sidecar still running (e.g. after a daemon restart)
+      for (const name of [
+        `codex-${project1}-0123456789ab`,
+        `sandbox-${project1}-1-ab`,
+        `acp-${project1}-x`,
+        `cocalc-browser-${project1}-app`,
+        `project-${project1}`,
+      ]) {
+        ps([`${name}|running`]);
+        expect(await projectContainersGone(project1)).toBe(false);
+      }
+      ps([`codex-${project1}-0123456789ab|paused`]);
+      expect(await projectContainersGone(project1)).toBe(false);
+      ps([`codex-${project1}-0123456789ab|some-new-state`]);
+      expect(await projectContainersGone(project1)).toBe(false);
+      // conmon still sees one that Podman doesn't
+      ps([]);
+      mockGetConmonContainerProcesses.mockResolvedValue(
+        new Map([[`project-${project1}`, { project_id: project1 }]]),
+      );
+      expect(await projectContainersGone(project1)).toBe(false);
+      // a conmon process known by its project id, whatever its name
+      mockGetConmonContainerProcesses.mockResolvedValue(
+        new Map([["some-other-name", { project_id: project1 }]]),
+      );
+      expect(await projectContainersGone(project1)).toBe(false);
+      mockGetConmonContainerProcesses.mockResolvedValue(new Map());
+      // not a project id: never "gone"
+      expect(await projectContainersGone("not-a-uuid")).toBe(false);
+      expect(await projectContainersGone("")).toBe(false);
+      // podman failing is not a proof
+      mockPodman.mockRejectedValue(new Error("podman failed"));
+      await expect(projectContainersGone(project1)).rejects.toThrow();
+    });
+
+    it("takes down leftover views only through the locked, proven detach", async () => {
+      mockProjectHasViews.mockResolvedValue(true);
+      await startProject();
+      expect(mockDetachLeftovers).toHaveBeenCalledTimes(1);
+      const [id, opts] = mockDetachLeftovers.mock.calls[0] as any[];
+      expect(id).toBe(project1);
+      // nothing else takes them down
+      expect(mockUmountProjectViews).not.toHaveBeenCalled();
+      expect(mockUnmountAll).not.toHaveBeenCalledWith(project1, {
+        immediate: true,
+      });
+      // its proof is the containers' absence
+      mockGetConmonContainerProcesses.mockResolvedValue(new Map());
+      mockPodman.mockImplementation(async (args: string[]) =>
+        args[0] === "ps" && args.includes("{{.Names}}|{{.State}}")
+          ? { stdout: `sandbox-${project1}-1-ab|running\n` }
+          : { stdout: "" },
+      );
+      expect(await opts.proveUnused()).toBe(false);
+      mockPodman.mockImplementation(async () => ({ stdout: "" }));
+      expect(await opts.proveUnused()).toBe(true);
+      // and what it also takes down is the views
+      await opts.alsoDetach();
+      expect(mockUmountProjectViews).toHaveBeenCalledWith(project1);
+    });
+
+    it("fails the start, and takes down nothing, when the leftovers may be in use", async () => {
+      mockProjectHasViews.mockResolvedValue(true);
+      mockDetachLeftovers.mockRejectedValueOnce(
+        new Error(
+          "this project's earlier views and RootFS may still be in use",
+        ),
+      );
+      await expect(startProject()).rejects.toThrow("may still be in use");
+      expect(mockUmountProjectViews).not.toHaveBeenCalled();
+      expect(mockUnmountAll).not.toHaveBeenCalled();
+    });
+
+    it("lets only the start prove the rootfs unused, by its containers", async () => {
+      await startProject();
+      const [opts] = (mountRootFs as jest.Mock).mock.calls.at(-1)!;
+      mockGetConmonContainerProcesses.mockResolvedValue(new Map());
+      mockPodman.mockImplementation(async (args: string[]) =>
+        args[0] === "ps" && args.includes("{{.Names}}|{{.State}}")
+          ? { stdout: `codex-${project1}-0123456789ab|running\n` }
+          : { stdout: "" },
+      );
+      expect(await opts.proveUnused()).toBe(false);
+      mockPodman.mockImplementation(async () => ({ stdout: "" }));
+      expect(await opts.proveUnused()).toBe(true);
+    });
+
+    it("takes the views down at stop only after the idmapped rootfs is detached", async () => {
+      noBrowserContainers();
+      mockProjectHasViews.mockResolvedValue(true);
+      let detached = false;
+      let detachedFirst: boolean | undefined;
+      mockUnmountAll.mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        detached = true;
+      });
+      mockUmountProjectViews.mockImplementationOnce(async () => {
+        detachedFirst = detached;
+      });
+      await stop({ project_id: project1 });
+
+      expect(mockUnmountAll).toHaveBeenCalledWith(project1, {
+        immediate: true,
+      });
+      expect(mockUmountProjectViews).toHaveBeenCalledWith(project1);
+      expect(detachedFirst).toBe(true);
+    });
+
+    it("leaves the views mounted when the rootfs couldn't be detached at stop", async () => {
+      noBrowserContainers();
+      mockProjectHasViews.mockResolvedValue(true);
+      mockUnmountAll.mockRejectedValueOnce(
+        new Error("could not unmount this project's RootFS"),
+      );
+      await expect(stop({ project_id: project1 })).rejects.toThrow(
+        "could not unmount",
+      );
+      expect(mockUmountProjectViews).not.toHaveBeenCalled();
+    });
   });
 
   it("materializes project secrets as private runtime files", async () => {

@@ -52,6 +52,13 @@ import {
 import { readCodexSubscriptionSelection } from "./codex-subscription-selection";
 import { fetchPaymentSelectionForSend } from "./payment-selection-store";
 import { healedHarnessCredential } from "./harness-credential-heal";
+import { lite } from "@cocalc/frontend/lite";
+import type { AcpHarnessCredential } from "@cocalc/util/ai/runtime";
+import {
+  confirmClaudeSubscriptionSharing,
+  needsClaudeSubscriptionSharingConfirm,
+} from "./claude-subscription-sharing";
+import { readClaudePoolSelection } from "./harness-credential-selection";
 
 let lastGeneratedAcpMessageMs = 0;
 const ACP_ACK_TIMEOUT_MS = 2 * 60 * 1000;
@@ -416,14 +423,41 @@ export async function processAcpLLM({
     projectId: project_id,
     threadKey: thread_id,
   });
-  const harnessCredential =
-    runtime?.profile.version === 2 && runtime.profile.id === "claude-code"
-      ? await healedHarnessCredential({
+  const claudeRuntime =
+    runtime?.profile.version === 2 && runtime.profile.id === "claude-code";
+  const harnessCredential: AcpHarnessCredential | undefined = !claudeRuntime
+    ? undefined
+    : lite
+      ? // CoCalc Plus has one: this computer's own Claude Code sign-in.
+        { version: 1, provider: "anthropic", mode: "project-secret" }
+      : await healedHarnessCredential({
           accountId: redux.getStore("account")?.get("account_id"),
           projectId: project_id,
           threadKey: thread_id,
-        })
-      : undefined;
+        });
+  // Before every turn: with other collaborators here, a session paid by the
+  // user's own subscription is usable by them; the user is told first.
+  const sharingCheck = {
+    accountId: redux.getStore("account")?.get("account_id"),
+    projectId: project_id,
+    credential: harnessCredential,
+    pool:
+      runtime?.profile.id === "claude-code" &&
+      !!readClaudePoolSelection({
+        accountId: redux.getStore("account")?.get("account_id"),
+        projectId: project_id,
+        threadKey: thread_id,
+      }),
+  };
+  if (
+    !lite &&
+    needsClaudeSubscriptionSharingConfirm(sharingCheck) &&
+    !(await confirmClaudeSubscriptionSharing(sharingCheck))
+  ) {
+    throw new Error(
+      "Not sent: the warning about collaborators using your Claude subscription was not accepted.",
+    );
+  }
   if (
     !isHarnessThread &&
     selectedCredentialId &&

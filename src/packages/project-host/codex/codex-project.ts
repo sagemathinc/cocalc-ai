@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import {
   cliConnectorTurnContext,
   type CliConnectorTurnToken,
@@ -11,13 +11,21 @@ import {
   writeCliConnectorTools,
 } from "./cli-connector-files";
 import { agentNetworkSelfContext } from "./agent-network-self";
-import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, promises as fs } from "node:fs";
 import { basename, dirname, join, isAbsolute } from "node:path";
 import { URL } from "node:url";
 import getLogger from "@cocalc/backend/logger";
 import { podmanEnv } from "@cocalc/backend/podman/env";
+import {
+  execFilePodman,
+  spawnPodmanPiped,
+  type PodmanLaunchPolicy,
+} from "@cocalc/backend/podman";
+import {
+  execLaunchPolicy,
+  sideLaunchPolicy,
+} from "@cocalc/project-runner/run/podman-launch";
 import { argsJoin } from "@cocalc/util/args";
 import { CODEX_APP_SERVER_FEATURE_ARGS } from "@cocalc/util/ai/codex";
 import { RefcountLeaseManager } from "@cocalc/util/refcount/lease";
@@ -347,6 +355,17 @@ export function resolveProjectRuntimeApiUrl(explicit?: string): string {
     `http://host.containers.internal:${`${process.env.HUB_PORT ?? process.env.PORT ?? "9100"}`.trim() || "9100"}`
   );
 }
+
+// Throws on a host not on keep-id (SideLaunchUnavailableError).
+function refuseCodexOffKeepId(projectId: string): void {
+  execLaunchPolicy(projectContainerName(projectId), {
+    userArgs: ["-u", CODEX_EXEC_USER],
+    feature: "codex",
+  });
+}
+
+// The user Codex execs run as (inside the container's own map).
+const CODEX_EXEC_USER = `${DEFAULT_PROJECT_RUNTIME_UID}:${DEFAULT_PROJECT_RUNTIME_GID}`;
 
 function projectContainerName(projectId: string): string {
   return `project-${projectId}`;
@@ -749,7 +768,9 @@ export async function createProjectCliTokenLease({
         run_id: string;
         turn_id: string;
         turn_ref: CocalcConnectorTurnRef;
+        idempotency_key: string;
         secret: string;
+        stillCurrent: () => boolean;
       }
     | undefined;
   let connectorTimer: NodeJS.Timeout | undefined;
@@ -804,9 +825,19 @@ export async function createProjectCliTokenLease({
     cliTimer = setInterval(() => {
       if (closed || renewalPending || !stillCurrent()) return;
       void sweepStaleTokens();
+      // The agent's identity run can be replaced during a long turn (after a
+      // gap that let it expire), and the hub only accepts a live run. Renew
+      // under the current run, but only for the same agent.
+      const identity = identityLease?.currentRun;
+      if (!identity || identity.agent_id !== request.agent_id) {
+        if (cliTimer) clearInterval(cliTimer);
+        cliTimer = undefined;
+        void setCliTokens([], stillCurrent).catch(() => undefined);
+        return;
+      }
       renewalPending = true;
       void hubApi.agent
-        .beginCliConnectorTurn(request)
+        .beginCliConnectorTurn({ ...request, run_id: identity.run_id })
         .then((next) => setCliTokens(next ?? [], stillCurrent))
         .catch(async (error) => {
           // Any failure removes the tokens: the hub could not confirm the
@@ -816,6 +847,9 @@ export async function createProjectCliTokenLease({
             err: `${error}`,
           });
           await setCliTokens([], stillCurrent);
+          // An expired run is replaced on the identity's next refresh; do it
+          // now, so the next renewal can use the new run.
+          void prepareIdentity().catch(() => undefined);
         })
         .catch((error) =>
           logger.error("CLI connector tokens could not be removed", {
@@ -969,35 +1003,54 @@ export async function createProjectCliTokenLease({
       run_id: identity.run_id,
       turn_id: issued.turn_id,
       turn_ref,
+      idempotency_key,
       secret: issued.secret,
+      stillCurrent,
     };
     let renewalPending = false;
     connectorTimer = setInterval(() => {
       const active = connectorTurn;
       if (!active || closed || renewalPending) return;
       renewalPending = true;
-      void hubApi.agent
-        .renewCocalcConnectorTurn({
-          account_id: resolvedAccountId,
-          agent_id: active.agent_id,
-          source_project_id: projectId,
-          run_id: active.run_id,
-          turn_id: active.turn_id,
-          turn_ref: active.turn_ref,
-        })
-        .then(async () => {
-          if (connectorTurn === active && !closed) {
-            await setConnectorKey(
-              active.secret,
-              () => connectorTurn === active,
-            );
-          }
-        })
+      const identity = identityLease?.currentRun;
+      const renewal =
+        identity && identity.run_id !== active.run_id
+          ? rebindConnectorTurn(active)
+          : hubApi.agent
+              .renewCocalcConnectorTurn({
+                account_id: resolvedAccountId,
+                agent_id: active.agent_id,
+                source_project_id: projectId,
+                run_id: active.run_id,
+                turn_id: active.turn_id,
+                turn_ref: active.turn_ref,
+              })
+              .then(async () => {
+                if (connectorTurn === active && !closed) {
+                  await setConnectorKey(
+                    active.secret,
+                    () => connectorTurn === active,
+                  );
+                }
+              });
+      void renewal
         .catch(async (error) => {
           logger.warn("managed CoCalc connector renewal failed", {
             projectId,
             err: `${error}`,
           });
+          if (connectorTurn !== active) return;
+          // The run may have expired during a gap: refresh the identity (which
+          // replaces an expired run) and, if the run changed, issue the turn
+          // again under it rather than ending it.
+          await prepareIdentity().catch(() => undefined);
+          if (
+            connectorTurn === active &&
+            identityLease?.currentRun.run_id !== active.run_id
+          ) {
+            await rebindConnectorTurn(active);
+            return;
+          }
           if (connectorTurn === active) {
             await endConnectorTurn().catch((err) => {
               logger.warn("managed CoCalc connector revocation unconfirmed", {
@@ -1007,11 +1060,86 @@ export async function createProjectCliTokenLease({
             });
           }
         })
+        .catch((err) =>
+          logger.warn("managed CoCalc connector could not be reissued", {
+            projectId,
+            err: `${err}`,
+          }),
+        )
         .finally(() => {
           renewalPending = false;
         });
     }, 60_000);
     connectorTimer.unref();
+  };
+  // A managed connector turn is bound to the identity run it was issued
+  // under. When that run is replaced, end the old turn (under its own run)
+  // and issue the same chat turn again under the current run. Fail closed:
+  // the key file is removed first, nothing is issued unless the old turn was
+  // ended, and only a newly issued key is written.
+  const rebindConnectorTurn = async (
+    active: NonNullable<typeof connectorTurn>,
+  ): Promise<void> => {
+    if (connectorTurn !== active) return;
+    connectorTurn = undefined;
+    await clearConnectorKey();
+    await hubApi.agent
+      .endCocalcConnectorTurn({
+        account_id: resolvedAccountId,
+        agent_id: active.agent_id,
+        source_project_id: projectId,
+        run_id: active.run_id,
+        turn_id: active.turn_id,
+      })
+      .catch((err) => {
+        logger.warn("managed CoCalc connector revocation unconfirmed", {
+          projectId,
+          err: `${err}`,
+        });
+        throw err;
+      });
+    // Read the run only now: it may have been replaced again meanwhile.
+    const identity = identityLease?.currentRun;
+    if (
+      closed ||
+      !active.stillCurrent() ||
+      !identity ||
+      identity.agent_id !== active.agent_id
+    )
+      return;
+    const issued = await hubApi.agent.beginCocalcConnectorTurn({
+      account_id: resolvedAccountId,
+      agent_id: active.agent_id,
+      source_project_id: projectId,
+      run_id: identity.run_id,
+      idempotency_key: active.idempotency_key,
+      turn_ref: active.turn_ref,
+    });
+    if (!issued) return;
+    const next = {
+      ...active,
+      run_id: identity.run_id,
+      turn_id: issued.turn_id,
+      secret: issued.secret,
+    };
+    try {
+      if (closed || !active.stillCurrent() || connectorTurn)
+        throw Error("connector turn was superseded");
+      connectorTurn = next;
+      await setConnectorKey(issued.secret, () => connectorTurn === next);
+    } catch (error) {
+      if (connectorTurn === next) connectorTurn = undefined;
+      await hubApi.agent
+        .endCocalcConnectorTurn({
+          account_id: resolvedAccountId,
+          agent_id: active.agent_id,
+          source_project_id: projectId,
+          run_id: identity.run_id,
+          turn_id: issued.turn_id,
+        })
+        .catch(() => undefined);
+      throw error;
+    }
   };
   let identityPreparation: Promise<void> | undefined;
   const prepareIdentity = (): Promise<void> => {
@@ -1147,6 +1275,11 @@ export async function createProjectCliTokenLease({
       if (closed) return;
       closed = true;
       if (timer) clearTimeout(timer);
+      // The bearer goes first, before anything below that may wait on the
+      // hub: no refresh writes once closed is set, so it stays gone.
+      try {
+        leaseDir.unlink("token");
+      } catch {}
       await refreshPromise?.catch(() => undefined);
       await endConnectorTurn().catch((err) => {
         logger.warn("managed CoCalc connector revocation unconfirmed", {
@@ -1551,19 +1684,22 @@ async function podman(
     timeoutMs = PODMAN_TIMEOUT_MS,
     label,
     launcher,
-    env = podmanEnv(),
+    env,
+    policy,
   }: {
     timeoutMs?: number;
     label?: string;
     launcher?: ReturnType<typeof projectPoolPodmanLauncher>;
     env?: NodeJS.ProcessEnv;
+    policy?: PodmanLaunchPolicy;
   } = {},
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    execFile(
-      launcher?.command ?? "podman",
-      launcher ? [...launcher.argsPrefix, ...args] : args,
+    execFilePodman(
+      args,
       {
+        launcher,
+        policy,
         timeout: timeoutMs,
         maxBuffer: 8 * 1024 * 1024,
         env,
@@ -1598,13 +1734,11 @@ async function podmanOutput(
   }: { timeoutMs?: number; label?: string } = {},
 ): Promise<string> {
   return await new Promise<string>((resolve, reject) => {
-    execFile(
-      "podman",
+    execFilePodman(
       args,
       {
         timeout: timeoutMs,
         maxBuffer: 8 * 1024 * 1024,
-        env: podmanEnv(),
       },
       (err, stdout, stderr) => {
         if (!err) {
@@ -1830,6 +1964,8 @@ async function ensureContainer({
     home,
     config: { image },
   });
+  // The launch gate: refused on a separate host (no podman call at all).
+  const launchPolicy = sideLaunchPolicy("codex", "run");
   const name = codexContainerName(projectId, authRuntime.contextId);
   const { containerPath, mount } = await resolveCodexBinary();
   const codexHome =
@@ -1895,13 +2031,7 @@ async function ensureContainer({
     "--rm",
   );
   // Codex should see the same sudo-capable project environment as terminals.
-  args.push(
-    `--userns=keep-id:uid=${DEFAULT_PROJECT_RUNTIME_UID},gid=${DEFAULT_PROJECT_RUNTIME_GID}`,
-  );
-  args.push(
-    "--user",
-    `${DEFAULT_PROJECT_RUNTIME_UID}:${DEFAULT_PROJECT_RUNTIME_GID}`,
-  );
+  args.push(...launchPolicy.usernsArgs);
   const selectedNetwork = networkArgument();
   args.push(selectedNetwork);
   const hostAliasAddress =
@@ -2087,6 +2217,7 @@ async function ensureContainer({
     label: "container run",
     launcher: projectPoolPodmanLauncher(projectId),
     env: spawnEnv,
+    policy: launchPolicy,
   });
   try {
     await verifyProjectContainerInPool({ project_id: projectId, name });
@@ -2133,7 +2264,7 @@ export type SpawnCodexInProjectContainerOptions = {
 };
 
 export type SpawnCodexInProjectContainerResult = {
-  proc: ReturnType<typeof spawn>;
+  proc: ChildProcessWithoutNullStreams;
   cmd: string;
   args: string[];
   cwd?: string;
@@ -2157,6 +2288,9 @@ export async function spawnCodexInProjectContainer({
   credentialId,
   syncSubscriptionAuthOnExit = true,
 }: SpawnCodexInProjectContainerOptions): Promise<SpawnCodexInProjectContainerResult> {
+  // The launch gate, before anything else: Codex is refused on a separate
+  // host for now (no podman call at all).
+  refuseCodexOffKeepId(projectId);
   const authRuntime =
     explicitAuthRuntime ??
     (await resolveCodexAuthRuntime({
@@ -2212,7 +2346,7 @@ export async function spawnCodexInProjectContainer({
     "exec",
     "-i",
     "-u",
-    `${DEFAULT_PROJECT_RUNTIME_UID}:${DEFAULT_PROJECT_RUNTIME_GID}`,
+    CODEX_EXEC_USER,
     "--workdir",
     normalizeProjectRuntimeCwd(cwd),
     "-e",
@@ -2261,11 +2395,15 @@ export async function spawnCodexInProjectContainer({
   execArgs.push(info.name, info.codexPath, ...codexArgs);
   logger.debug("codex project: podman exec", redactPodmanArgs(execArgs));
   const launcher = projectPoolPodmanLauncher(projectId);
-  let proc: ReturnType<typeof spawn>;
+  let proc: ChildProcessWithoutNullStreams;
   try {
-    proc = spawn(launcher.command, [...launcher.argsPrefix, ...execArgs], {
-      stdio: ["pipe", "pipe", "pipe"],
+    proc = spawnPodmanPiped(execArgs, {
+      launcher,
       env: spawnEnv,
+      policy: execLaunchPolicy(info.name, {
+        userArgs: ["-u", CODEX_EXEC_USER],
+        feature: "codex",
+      }),
     });
   } catch (err) {
     restrictedEgress?.close();
@@ -2333,7 +2471,7 @@ type SpawnCodexAppServerInProjectRuntimeOptions = {
 };
 
 type SpawnCodexAppServerInProjectRuntimeResult = {
-  proc: ReturnType<typeof spawn>;
+  proc: ChildProcessWithoutNullStreams;
   cmd: string;
   args: string[];
   logArgs: string;
@@ -2385,6 +2523,7 @@ async function spawnCodexAppServerInProjectRuntime({
   credentialId,
   codexHome,
 }: SpawnCodexAppServerInProjectRuntimeOptions): Promise<SpawnCodexAppServerInProjectRuntimeResult> {
+  refuseCodexOffKeepId(projectId);
   const authRuntime =
     codexHome && accountId
       ? subscriptionRuntime({
@@ -2466,7 +2605,7 @@ async function spawnCodexAppServerInProjectRuntime({
     "exec",
     "-i",
     "-u",
-    `${DEFAULT_PROJECT_RUNTIME_UID}:${DEFAULT_PROJECT_RUNTIME_GID}`,
+    CODEX_EXEC_USER,
     "--workdir",
     normalizeProjectRuntimeCwd(cwd),
     "-e",
@@ -2633,11 +2772,15 @@ async function spawnCodexAppServerInProjectRuntime({
     cmd: redactPodmanArgs(execArgs),
   });
   const launcher = projectPoolPodmanLauncher(projectId);
-  let proc: ReturnType<typeof spawn>;
+  let proc: ChildProcessWithoutNullStreams;
   try {
-    proc = spawn(launcher.command, [...launcher.argsPrefix, ...execArgs], {
-      stdio: ["pipe", "pipe", "pipe"],
+    proc = spawnPodmanPiped(execArgs, {
+      launcher,
       env: spawnEnv,
+      policy: execLaunchPolicy(name, {
+        userArgs: ["-u", CODEX_EXEC_USER],
+        feature: "codex",
+      }),
     });
   } catch (err) {
     restrictedEgress?.close();

@@ -31,6 +31,9 @@ const ACCOUNT_CAPABILITIES = new Set<ApiKeyCapability>([
   "account:read",
   "api-key:revoke:request",
   "notifications:manage",
+  "usage:read",
+  "ai-subscriptions:read",
+  "memory:manage",
   "project:create",
   "project:list",
 ]);

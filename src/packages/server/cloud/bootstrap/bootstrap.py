@@ -33,6 +33,7 @@ import signal
 import shutil
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -43,10 +44,10 @@ import urllib.request
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 
 STATE_SCHEMA_VERSION = 1
-HELPER_SCHEMA_VERSION = "20261031-v61"
+HELPER_SCHEMA_VERSION = "20261120-r24"
 HOST_INTRUSION_SNAPSHOT_HELPER = r'''import collections
 import datetime
 import hashlib
@@ -899,6 +900,7 @@ APT_LOCK_TIMEOUT_S = 120
 APT_UPDATE_TIMEOUT_S = 180
 APT_INSTALL_TIMEOUT_S = 600
 RUNTIME_USERNS_MAP_PROBE_TIMEOUT_S = 10
+RUNTIME_TREE_REMOVE_TIMEOUT_S = 120
 APPARMOR_PROFILE_PROBE_TIMEOUT_S = 2
 PODMAN_STALE_BOOT_ERROR_PATTERNS = (
     re.compile(r"current system boot ID differs from cached boot ID", re.IGNORECASE),
@@ -922,6 +924,14 @@ Unattended-Upgrade::SyslogEnable "true";
 GCE_UBUNTU_MIRROR_RE = re.compile(
     r"https?://[A-Za-z0-9.-]*gce(?:\.clouds)?\.archive\.ubuntu\.com/ubuntu/?"
 )
+DATA_ROOT = "/mnt/cocalc/data"
+# The bay's startup script keeps bootstrap state (this script, host facts, the
+# desired state with the bootstrap token, the log) in this root-only directory
+# and trusts only root-owned markers to skip first boot. Older scripts kept it
+# in DATA_ROOT/.host-bootstrap, which the runtime user can rename.
+BOOTSTRAP_STATE_ROOT = "/var/lib/cocalc-host-bootstrap"
+OLD_BOOTSTRAP_STATE_NAME = ".host-bootstrap"
+FINGERPRINT_MAX_FILE_BYTES = 1 << 20
 HOST_OWNED_DATA_TREE_DIRS = (
     "secrets",
     "sync",
@@ -1652,6 +1662,8 @@ class BundleSpec:
 
 COCALC_INSTALL_ROOT = Path("/opt/cocalc")
 COCALC_INSTALL_OWNER = (0, 0)
+# Root keeps its state here and mounts the loop image from here by name.
+COCALC_STATE_ROOT = Path("/var/lib/cocalc")
 
 
 @dataclass(frozen=True)
@@ -2098,18 +2110,22 @@ def effective_project_runtime_uid_mode(desired_value: Any, env_file: Any) -> str
 
 
 def parse_project_runtime_uid_mode(value: Any) -> str:
-    """A valid mode, or keep-id: a typo must not stop a host's bootstrap.
-    project-host reports an invalid configured mode in its health."""
+    """A valid mode, or "invalid": a typo must not stop a host's bootstrap.
+    project-host refuses project starts on an invalid mode and reports it in
+    its health; here it keeps the separate block, the strictest allocation
+    (the block comes after the container ranges, so keep-id is unaffected)."""
     if value is None or value == "":
         return "keep-id"
     if isinstance(value, str) and value in PROJECT_RUNTIME_UID_MODES:
         return value
     print(
-        f"bootstrap: ignoring invalid project runtime uid mode {value!r} "
-        f"(expected one of {', '.join(PROJECT_RUNTIME_UID_MODES)}); using keep-id",
+        # never the value as set: it is environment content
+        "bootstrap: invalid project runtime uid mode "
+        f"(expected one of {', '.join(PROJECT_RUNTIME_UID_MODES)}); keeping the "
+        "separate uid block, and project-host refuses project starts",
         file=sys.stderr,
     )
-    return "keep-id"
+    return "invalid"
 
 
 def parse_only(arg: str | None) -> set[str] | None:
@@ -2460,7 +2476,8 @@ def resolve_runtime_user_identity(cfg: BootstrapConfig) -> tuple[int, int]:
 
 def runtime_subid_ranges(cfg: BootstrapConfig) -> tuple[tuple[int, int], ...]:
     """The runtime user's subuid/subgid allocation, in /etc/subuid order."""
-    if getattr(cfg, "project_runtime_uid_mode", "keep-id") == "separate":
+    # separate, or invalid (the strictest case): with the block
+    if getattr(cfg, "project_runtime_uid_mode", "keep-id") != "keep-id":
         return (*PROJECT_HOST_RUNTIME_SUBID_RANGES, PROJECT_RUNTIME_UID_BLOCK)
     return PROJECT_HOST_RUNTIME_SUBID_RANGES
 
@@ -2579,7 +2596,13 @@ def podman_has_stale_boot_state(proc: subprocess.CompletedProcess[str]) -> bool:
 
 
 def repair_stale_podman_boot_state(
-    cfg: BootstrapConfig, *, uid: int, gid: int, runtime_dir: str
+    cfg: BootstrapConfig,
+    *,
+    uid: int,
+    gid: int,
+    runtime_dir: str,
+    run_as_runtime_user: Callable[[list[str]], Any],
+    podman_unshare: list[str] | None = None,
 ) -> None:
     if project_host_runtime_is_active():
         raise RuntimeError(
@@ -2603,9 +2626,12 @@ def repair_stale_podman_boot_state(
             raise RuntimeError(
                 f"refusing to clear stale Podman boot state through symlink {path}"
             )
-    for path in (rootless_run, runtime_tmp):
-        if path.exists():
-            shutil.rmtree(path)
+    # runtime_tmp first: it holds the stale pause state, which `podman
+    # unshare` would otherwise try to join.
+    for path in (runtime_tmp, rootless_run):
+        remove_runtime_tree(
+            path, run_as_runtime_user, podman_unshare, runtime_ids=(uid, gid)
+        )
     ensure_owned_runtime_dir(rootless_run, uid, gid)
     ensure_owned_runtime_dir(expected_runtime_dir, uid, gid)
     log_line(
@@ -2671,12 +2697,21 @@ def read_current_runtime_user_contract(cfg: BootstrapConfig) -> dict[str, Any]:
         RUNTIME_USERNS_MAP_PROBE_TIMEOUT_S,
     )
     if uid_proc.returncode != 0 and podman_has_stale_boot_state(uid_proc):
+
+        def run_as_runtime_user(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            return run_bounded_capture(
+                prefix + ["bash", "-lc", f'cd "$HOME" && exec {shlex.join(argv)}'],
+                RUNTIME_TREE_REMOVE_TIMEOUT_S,
+            )
+
         try:
             repair_stale_podman_boot_state(
                 cfg,
                 uid=pw.pw_uid,
                 gid=pw.pw_gid,
                 runtime_dir=runtime_dir,
+                run_as_runtime_user=run_as_runtime_user,
+                podman_unshare=[*apparmor_prefix, podman, "unshare"],
             )
             uid_proc = run_bounded_capture(
                 prefix + ["bash", "-lc", f'cd "$HOME" && exec {podman_command}'],
@@ -3045,6 +3080,7 @@ def run_cmd(
     as_user: str | None = None,
     env: dict[str, str] | None = None,
     cwd: str | Path | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     cmd = args
     if as_user and os.geteuid() == 0 and as_user != "root":
@@ -3060,6 +3096,7 @@ def run_cmd(
         timeout=timeout,
         env=env,
         cwd=run_cwd,
+        pass_fds=pass_fds,
     )
     if result.stdout:
         for line in result.stdout.splitlines():
@@ -6190,9 +6227,98 @@ def enable_linger(cfg: BootstrapConfig) -> None:
 
 
 def ensure_owned_runtime_dir(path: Path, uid: int, gid: int) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    os.chown(path, uid, gid)
-    os.chmod(path, 0o700)
+    """Created if missing and handed to the runtime user through a
+    descriptor: parents such as /mnt/cocalc/data/tmp are the runtime user's,
+    so nothing on the way is followed (UnsafeRuntimePath)."""
+    fd = open_dir_nofollow(path, create=True)
+    try:
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def remove_empty_dir_at(path: Path) -> bool:
+    """Removes the directory path through its parent's descriptor (no symlink
+    followed on the way; a symlink or file at path is refused), but only if
+    it is empty: False if it still has entries, True once it is gone."""
+    try:
+        parent_fd = open_dir_nofollow(path.parent)
+    except FileNotFoundError:
+        return True
+    try:
+        try:
+            info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        if not stat.S_ISDIR(info.st_mode):
+            raise UnsafeRuntimePath(f"{path} is not a directory")
+        try:
+            os.rmdir(path.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            if err.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY):
+                return False
+            raise
+        return True
+    finally:
+        os.close(parent_fd)
+
+
+def remove_runtime_tree(
+    path: Path,
+    run_as_runtime_user: Callable[[list[str]], Any],
+    podman_unshare: list[str] | None = None,
+    *,
+    runtime_ids: tuple[int, int] | None = None,
+) -> None:
+    """Removes a directory the runtime user can write. Root never walks into
+    it, since anything inside could have been moved in from elsewhere: the
+    runtime user empties it (then, for files of its subordinate ids, through
+    `podman unshare`), and root only removes the emptied directory. Nothing
+    falls back to deleting as root."""
+    if remove_empty_dir_at(path):
+        return
+    rm = ["rm", "-rf", "--one-file-system", "--", str(path)]
+    attempts = [rm]
+    if podman_unshare:
+        attempts.append([*podman_unshare, *rm])
+    for argv in attempts:
+        run_as_runtime_user(argv)
+        if remove_empty_dir_at(path):
+            return
+    runtime = f"{runtime_ids[0]}:{runtime_ids[1]}" if runtime_ids else "unknown"
+    raise RuntimeError(
+        f"could not empty {path} as runtime uid:gid {runtime} (left: "
+        f"{runtime_tree_residue(path)}); refusing root fallback (#94)"
+    )
+
+
+def runtime_tree_residue(path: Path, limit: int = 3) -> str:
+    """At most limit top-level entries left in path, as name (uid:gid), for
+    the operator: one lazy scan, lstat only, nothing opened below path."""
+    found: list[str] = []
+    try:
+        fd = open_dir_nofollow(path)
+    except (OSError, UnsafeRuntimePath):
+        return "unknown"
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if len(found) >= limit:
+                    break
+                try:
+                    info = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+                    owner = f"{info.st_uid}:{info.st_gid}"
+                except OSError:
+                    owner = "?"
+                found.append(f"{ascii(entry.name[:64])} ({owner})")
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return ", ".join(found) or "unknown"
 
 
 def default_podman_runtime_dir(uid: int) -> str:
@@ -6235,15 +6361,119 @@ def ensure_runtime_user_manager(cfg: BootstrapConfig) -> None:
         or default_podman_runtime_dir(uid)
     ).strip()
     if Path(configured_runtime).is_absolute():
-        ensure_owned_runtime_dir(Path(configured_runtime), uid, gid)
+        try:
+            ensure_owned_runtime_dir(Path(configured_runtime), uid, gid)
+        except UnsafeRuntimePath as err:
+            log_line(cfg, f"bootstrap: refusing podman runtime dir: {err}")
 
 
 def prepare_dirs(cfg: BootstrapConfig) -> None:
     log_line(cfg, "bootstrap: preparing cocalc directories")
     ensure_cocalc_install_root()
-    for path in ["/var/lib/cocalc", "/etc/cocalc", "/mnt/cocalc"]:
+    for path in ["/etc/cocalc", "/mnt/cocalc"]:
         Path(path).mkdir(parents=True, exist_ok=True)
-    run_best_effort(cfg, ["chown", f"{cfg.ssh_user}:{cfg.ssh_user}", "/var/lib/cocalc"], "chown cocalc dirs")
+    ensure_cocalc_state_root(cfg)
+
+
+IMAGE_CACHE_ROOT = Path("/mnt/cocalc/data/cache/images")
+IMAGE_ROOT_LINKS = (("etc", "mtab"), ("var", "run"))
+
+
+def open_pinned_directory(path: Path) -> int:
+    """Open an absolute directory one component at a time, never following
+    a symlink (a symlinked component raises)."""
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in path.parts[1:]:
+            nextfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = nextfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def migrate_image_root_links(cfg: BootstrapConfig, cache_root: Path = IMAGE_CACHE_ROOT,
+                             subuid: Path = Path("/etc/subuid"), subgid: Path = Path("/etc/subgid")) -> int:
+    """Images normalized before the fix hold root-owned etc/mtab and
+    var/run links, which a confined copy cannot reproduce (it fails
+    closed).  Hand exactly those to the container root: per image, only
+    where each is a symlink owned by uid or gid 0, resolved without
+    following symlinks.  Nothing else is touched.  A few stat calls per
+    image, so it runs on every reconcile."""
+    try:
+        rootfd = open_pinned_directory(cache_root)
+    except FileNotFoundError:
+        return 0
+    except OSError as err:
+        log_line(cfg, f"bootstrap: not migrating image links: {cache_root}: {err}")
+        return 0
+    owner = []
+    for path in (subuid, subgid):
+        _raw, entries = parse_subid_entries(path)
+        starts = sorted(start for name, start, _length in entries if name == cfg.ssh_user)
+        if not starts:
+            os.close(rootfd)
+            log_line(cfg, f"bootstrap: not migrating image links: no {path} entry for {cfg.ssh_user}")
+            return 0
+        owner.append(starts[0])
+    changed = 0
+    try:
+        for image in os.listdir(rootfd):
+            if image.startswith("."):
+                continue
+            try:
+                imagefd = os.open(image, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=rootfd)
+            except OSError:
+                continue
+            try:
+                for parent, name in IMAGE_ROOT_LINKS:
+                    try:
+                        parentfd = os.open(parent, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=imagefd)
+                    except OSError:
+                        continue
+                    try:
+                        info = os.stat(name, dir_fd=parentfd, follow_symlinks=False)
+                        if stat.S_ISLNK(info.st_mode) and (info.st_uid == 0 or info.st_gid == 0):
+                            os.chown(name, owner[0], owner[1], dir_fd=parentfd, follow_symlinks=False)
+                            changed += 1
+                    except OSError as err:
+                        if err.errno != errno.ENOENT:
+                            log_line(cfg, f"bootstrap: image link {image}/{parent}/{name}: {err}")
+                    finally:
+                        os.close(parentfd)
+            finally:
+                os.close(imagefd)
+    finally:
+        os.close(rootfd)
+    if changed:
+        log_line(cfg, f"bootstrap: handed {changed} root-owned image links to the container root")
+    return changed
+
+
+def ensure_cocalc_state_root(cfg: BootstrapConfig) -> None:
+    """Root-owned and not writable by others: root scripts keep state in
+    /var/lib/cocalc and mount the loop image from it by name, so the runtime
+    user must not be able to rename or replace anything there.  The runtime
+    user only reads the published bootstrap-lifecycle view."""
+    if os.geteuid() != 0:
+        log_line(cfg, f"bootstrap: not root; leaving {COCALC_STATE_ROOT} ownership unchanged")
+        return
+    path = COCALC_STATE_ROOT
+    _require(path.resolve() == path, f"CoCalc state root contains a symlink: {path}")
+    path.mkdir(mode=0o755, parents=True, exist_ok=True)
+    # Older bootstrap made /var/lib/cocalc runtime-owned. Migrate only that
+    # inode; its children keep their ownership.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if (info.st_uid, info.st_gid) != (0, 0) or info.st_mode & 0o022:
+            log_line(cfg, f"bootstrap: making {path} root-owned (was {info.st_uid}:{info.st_gid} {stat.S_IMODE(info.st_mode):o})")
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o755)
+    finally:
+        os.close(fd)
 
 
 def tree_has_unexpected_ownership(path: Path, uid: int, gid: int) -> bool:
@@ -6287,54 +6517,83 @@ def path_has_unexpected_ownership(path: Path, uid: int, gid: int) -> bool:
 
 
 def repair_host_data_ownership(cfg: BootstrapConfig) -> None:
+    """Hands host-owned data back to the runtime user, through descriptors
+    of the data dir (the runtime user's own): no symlink is followed, and a
+    hard-linked file is never chowned."""
     if cfg.ssh_user == "root":
         return
     desired_uid, desired_gid = resolve_runtime_user_identity(cfg)
-    data_root = Path("/mnt/cocalc/data")
-    recursive_targets: list[str] = []
-    top_level_dir_targets: list[str] = []
-    file_targets: list[str] = []
-
-    for dirname in HOST_OWNED_DATA_TREE_DIRS:
-        path = data_root / dirname
-        if tree_has_unexpected_ownership(path, desired_uid, desired_gid):
-            recursive_targets.append(str(path))
-    for dirname in HOST_OWNED_DATA_TOPLEVEL_DIRS:
-        path = data_root / dirname
-        if path_has_unexpected_ownership(path, desired_uid, desired_gid):
-            top_level_dir_targets.append(str(path))
-
+    data_root = Path(DATA_ROOT)
     try:
-        for child in data_root.iterdir():
-            if not child.is_file():
-                continue
-            if child.name not in HOST_OWNED_DATA_FILES and not HOST_OWNED_SQLITE_RE.match(
-                child.name
-            ):
-                continue
-            if path_has_unexpected_ownership(child, desired_uid, desired_gid):
-                file_targets.append(str(child))
+        data_fd = open_dir_nofollow(data_root)
     except FileNotFoundError:
         return
+    except UnsafeRuntimePath as err:
+        log_line(cfg, f"bootstrap: refusing to repair {data_root}: {err}")
+        return
+    try:
+        for dirname in HOST_OWNED_DATA_TREE_DIRS:
+            # the descriptor walk itself decides what needs changing (a check
+            # by path first would follow a symlink at the top)
+            chown_tree_at(cfg, data_fd, dirname, desired_uid, desired_gid)
+        for dirname in HOST_OWNED_DATA_TOPLEVEL_DIRS:
+            try:
+                fd = os.open(dirname, O_DIR_NOFOLLOW, dir_fd=data_fd)
+            except OSError:
+                continue
+            try:
+                info = os.fstat(fd)
+                if (info.st_uid, info.st_gid) != (desired_uid, desired_gid):
+                    os.fchown(fd, desired_uid, desired_gid)
+            finally:
+                os.close(fd)
+        for name in os.listdir(data_fd):
+            if name not in HOST_OWNED_DATA_FILES and not HOST_OWNED_SQLITE_RE.match(name):
+                continue
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=data_fd)
+            except OSError:
+                continue
+            try:
+                info = os.fstat(fd)
+                if (
+                    stat.S_ISREG(info.st_mode)
+                    and info.st_nlink == 1
+                    and (info.st_uid, info.st_gid) != (desired_uid, desired_gid)
+                ):
+                    os.fchown(fd, desired_uid, desired_gid)
+            finally:
+                os.close(fd)
+    finally:
+        os.close(data_fd)
 
-    if recursive_targets:
-        run_best_effort(
-            cfg,
-            ["chown", "-R", f"{cfg.ssh_user}:{cfg.ssh_user}", *recursive_targets],
-            "repair host data dir ownership",
-        )
-    if top_level_dir_targets:
-        run_best_effort(
-            cfg,
-            ["chown", f"{cfg.ssh_user}:{cfg.ssh_user}", *top_level_dir_targets],
-            "repair host data top-level dir ownership",
-        )
-    if file_targets:
-        run_best_effort(
-            cfg,
-            ["chown", f"{cfg.ssh_user}:{cfg.ssh_user}", *file_targets],
-            "repair host data file ownership",
-        )
+
+def chown_tree_at(cfg: BootstrapConfig, parent_fd: int, name: str, uid: int, gid: int) -> None:
+    """chown -R, through descriptors: the tree is walked without following a
+    symlink, and a hard-linked file (which could be another file's inode)
+    is left alone."""
+    try:
+        top = os.open(name, O_DIR_NOFOLLOW, dir_fd=parent_fd)
+    except OSError as err:
+        if err.errno in (errno.ELOOP, errno.ENOTDIR):
+            log_line(cfg, f"bootstrap: refusing to repair {name}: a symlink or not a directory")
+        return
+    try:
+        info = os.fstat(top)
+        if (info.st_uid, info.st_gid) != (uid, gid):
+            os.fchown(top, uid, gid)
+        for _dir, dirs, files, dfd in os.fwalk(dir_fd=top, follow_symlinks=False):
+            for entry in [*dirs, *files]:
+                try:
+                    info = os.stat(entry, dir_fd=dfd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                    continue
+                if (info.st_uid, info.st_gid) != (uid, gid):
+                    os.chown(entry, uid, gid, dir_fd=dfd, follow_symlinks=False)
+    finally:
+        os.close(top)
 
 
 def ensure_legacy_btrfs_link(cfg: BootstrapConfig) -> None:
@@ -6395,6 +6654,403 @@ def chown_paths_best_effort(
     run_best_effort(cfg, ["sudo", *args], f"sudo {desc}")
 
 
+# Runtime-owned trees (the project-host root and its bin, bundle roots) are
+# written through descriptors: the runtime user controls their entries, so a
+# root write, chmod or chown by path could be sent through a symlink to any
+# file on the host.
+O_DIR_NOFOLLOW = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class UnsafeRuntimePath(RuntimeError):
+    """A runtime-owned path bootstrap refuses to write through."""
+
+
+def runtime_file_owner(cfg: BootstrapConfig) -> tuple[int, int] | None:
+    """(uid, gid) for runtime files, as `chown user:user` gave them; None when
+    not root (nothing to hand over) or the user doesn't exist."""
+    if os.geteuid() != 0 or not cfg.ssh_user or cfg.ssh_user == "root":
+        return None
+    try:
+        pw = pwd.getpwnam(cfg.ssh_user)
+    except KeyError:
+        return None
+    try:
+        gid = grp.getgrnam(cfg.ssh_user).gr_gid
+    except KeyError:
+        gid = pw.pw_gid
+    return pw.pw_uid, gid
+
+
+def open_dir_nofollow(path: str | Path, *, create: bool = False) -> int:
+    """A descriptor for the directory path, opened one component at a time
+    from / without following a symlink anywhere on the way."""
+    path = Path(os.path.abspath(path))
+    fd = os.open("/", O_DIR_NOFOLLOW)
+    try:
+        for part in path.parts[1:]:
+            try:
+                try:
+                    next_fd = os.open(part, O_DIR_NOFOLLOW, dir_fd=fd)
+                except FileNotFoundError:
+                    if not create:
+                        raise
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    next_fd = os.open(part, O_DIR_NOFOLLOW, dir_fd=fd)
+            except OSError as err:
+                if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise UnsafeRuntimePath(
+                        f"{path}: {part} is a symlink or not a directory"
+                    ) from err
+                raise
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def require_dir_owner(fd: int, path: str | Path, owners: set[int]) -> None:
+    owner = os.fstat(fd).st_uid
+    if owner not in owners:
+        raise UnsafeRuntimePath(f"{path} is owned by uid {owner}")
+
+
+def write_file_at(
+    dirfd: int,
+    name: str,
+    text: str | bytes,
+    mode: int,
+    owner: tuple[int, int] | None,
+) -> None:
+    """Writes name in the directory dirfd as a new file (a temporary name,
+    then renamed over name), so whatever is at name, a symlink or a hard link,
+    is replaced and never written through."""
+    tmp = f".{name}.{os.getpid()}.{os.urandom(4).hex()}"
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=dirfd,
+    )
+    try:
+        try:
+            data = text.encode("utf-8") if isinstance(text, str) else text
+            while data:
+                data = data[os.write(fd, data) :]
+            os.fchmod(fd, mode)
+            if owner is not None:
+                os.fchown(fd, *owner)
+        finally:
+            os.close(fd)
+        os.rename(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dirfd)
+        except OSError:
+            pass
+        raise
+
+
+@contextmanager
+def runtime_bin_dir(cfg: BootstrapConfig):
+    """The project-host root's bin as a descriptor, both opened without
+    following a symlink, owned by root or the runtime user; bin is handed to
+    the runtime user as before."""
+    root = project_host_runtime_root(cfg)
+    owner = runtime_file_owner(cfg)
+    owners = {0, os.geteuid()} | ({owner[0]} if owner else set())
+    root_fd = open_dir_nofollow(root, create=True)
+    try:
+        require_dir_owner(root_fd, root, owners)
+        try:
+            os.mkdir("bin", 0o755, dir_fd=root_fd)
+        except FileExistsError:
+            pass
+        try:
+            bin_fd = os.open("bin", O_DIR_NOFOLLOW, dir_fd=root_fd)
+        except OSError as err:
+            if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise UnsafeRuntimePath(
+                    f"{root}/bin is a symlink or not a directory"
+                ) from err
+            raise
+    finally:
+        os.close(root_fd)
+    try:
+        require_dir_owner(bin_fd, root / "bin", owners)
+        if owner is not None:
+            os.fchown(bin_fd, *owner)
+        yield bin_fd
+    finally:
+        os.close(bin_fd)
+
+
+def ensure_runtime_owned_dirs(cfg: BootstrapConfig, root: Path, children: list[str]) -> None:
+    """root and its direct children, created if missing and handed to the
+    runtime user through descriptors (no symlink followed on the way)."""
+    owner = runtime_file_owner(cfg)
+    try:
+        root_fd = open_dir_nofollow(root, create=True)
+    except UnsafeRuntimePath as err:
+        log_line(cfg, f"bootstrap: refusing to set up {root}: {err}")
+        return
+    try:
+        if owner is not None:
+            os.fchown(root_fd, *owner)
+        for child in children:
+            try:
+                os.mkdir(child, 0o755, dir_fd=root_fd)
+            except FileExistsError:
+                pass
+            try:
+                fd = os.open(child, O_DIR_NOFOLLOW, dir_fd=root_fd)
+            except OSError as err:
+                if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                    log_line(cfg, f"bootstrap: refusing to set up {root}/{child}: a symlink or not a directory")
+                    continue
+                raise
+            try:
+                if owner is not None:
+                    os.fchown(fd, *owner)
+            finally:
+                os.close(fd)
+    finally:
+        os.close(root_fd)
+
+
+def in_root_only_bootstrap_state(path: str | Path) -> bool:
+    root = os.path.normpath(BOOTSTRAP_STATE_ROOT)
+    path = os.path.normpath(str(path))
+    return path == root or path.startswith(root + "/")
+
+
+def ensure_root_bootstrap_done_marker(cfg: BootstrapConfig) -> None:
+    """The marker the bay's startup script trusts to skip first boot: in the
+    root-only state root, which is created root 0700 if it doesn't exist."""
+    if os.geteuid() != 0:
+        return
+    root_fd = open_dir_nofollow(BOOTSTRAP_STATE_ROOT, create=True)
+    try:
+        info = os.fstat(root_fd)
+        if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (0, 0, 0o700):
+            os.fchown(root_fd, 0, 0)
+            os.fchmod(root_fd, 0o700)
+        fd = os.open(
+            ".bootstrap_done",
+            os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=root_fd,
+        )
+        os.close(fd)
+    finally:
+        os.close(root_fd)
+
+
+def mark_bootstrap_done(cfg: BootstrapConfig) -> None:
+    """After a completed first boot: only the root-only marker. The other
+    markers older scripts listed (in the runtime user's data dir, or in
+    /var/lib/cocalc, which was the runtime user's before r19) are read-only
+    transition input for the startup script and never written here: a root
+    write by path there goes wherever that user points it."""
+    ensure_root_bootstrap_done_marker(cfg)
+
+
+# What older startup scripts and bootstrap.py left in DATA_ROOT/.host-bootstrap:
+# only this tree is removed, nothing that merely looks harmless.
+OLD_BOOTSTRAP_STATE_DIRS = ("bootstrap", "tmp")
+OLD_BOOTSTRAP_STATE_FILES = frozenset(
+    {
+        "bootstrap.py",
+        "bootstrap.py.sha256",
+        "bootstrap-host-facts.json",
+        "bootstrap-desired-state.json",
+        "bootstrap-state.json",
+        "bootstrap-config.json",
+        "bootstrap.lock",
+        "bootstrap.log",
+        "bootstrap.log.1",
+        "bootstrap.payload.sh",
+        "bootstrap.sh",
+    }
+)
+# text_write_atomic's temp names, left behind by an interrupted write
+OLD_BOOTSTRAP_STATE_TEMP = re.compile(
+    r"\.bootstrap-(host-facts|desired-state|state)\.json\.[A-Za-z0-9_]{1,16}\.tmp"
+)
+
+
+def old_bootstrap_state_problem(
+    top_fd: int, runtime_uid: int, runtime_gid: int, admin_uids: set[int]
+) -> str | None:
+    """Why the tree open as top_fd isn't exactly an old bootstrap state dir
+    (None if it is), read only through top_fd. An allow-list: the top holds
+    only bootstrap/ and tmp/; bootstrap/ only the files bootstrap wrote there,
+    including bootstrap.py; tmp/ nothing. Every entry is a directory or
+    regular file of root or the bootstrap user, not in the runtime user's
+    group, on one filesystem, and no directory is writable by group or
+    others (so nothing can be added while it is removed)."""
+
+    def entry_problem(st: os.stat_result, rel: str) -> str | None:
+        if st.st_uid not in admin_uids:
+            return f"{rel} is owned by uid {st.st_uid}"
+        if st.st_uid == runtime_uid or st.st_gid == runtime_gid:
+            return f"{rel} belongs to the runtime user"
+        if st.st_dev != top.st_dev:
+            return f"{rel} is on another filesystem"
+        if stat.S_ISDIR(st.st_mode) and st.st_mode & 0o022:
+            return f"{rel} is writable by group or others"
+        return None
+
+    top = os.fstat(top_fd)
+    if not stat.S_ISDIR(top.st_mode):
+        return "not a directory"
+    if top.st_uid not in admin_uids:
+        return f"owned by uid {top.st_uid}"
+    if top.st_gid == runtime_gid:
+        return "its group is the runtime user's"
+    if top.st_mode & 0o022:
+        return "writable by group or others"
+    names = os.listdir(top_fd)
+    unexpected = sorted(set(names) - set(OLD_BOOTSTRAP_STATE_DIRS))
+    if unexpected:
+        return f"unexpected entries {unexpected[:5]}"
+    if "bootstrap" not in names:
+        return "no bootstrap/"
+    for sub in names:
+        st = os.lstat(sub, dir_fd=top_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            return f"{sub} is not a directory"
+        problem = entry_problem(st, sub)
+        if problem:
+            return problem
+        sub_fd = os.open(sub, O_DIR_NOFOLLOW, dir_fd=top_fd)
+        try:
+            opened = os.fstat(sub_fd)
+            if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
+                return f"{sub} changed while being checked"
+            entries = os.listdir(sub_fd)
+            for entry in entries:
+                rel = f"{sub}/{entry}"
+                if sub == "tmp" or not (
+                    entry in OLD_BOOTSTRAP_STATE_FILES
+                    or OLD_BOOTSTRAP_STATE_TEMP.fullmatch(entry)
+                ):
+                    return f"unexpected entry {rel}"
+                est = os.lstat(entry, dir_fd=sub_fd)
+                if not stat.S_ISREG(est.st_mode):
+                    return f"{rel} is not a regular file"
+                problem = entry_problem(est, rel)
+                if problem:
+                    return problem
+            if sub == "bootstrap" and "bootstrap.py" not in entries:
+                return "no bootstrap/bootstrap.py"
+        finally:
+            os.close(sub_fd)
+    return None
+
+
+def remove_dir_contents_at(dir_fd: int, dev: int) -> None:
+    """Empties the directory open as dir_fd, through descriptors: each
+    subdirectory is opened without following a symlink and must still be the
+    entry that was listed, on the same filesystem."""
+    for entry in os.listdir(dir_fd):
+        st = os.lstat(entry, dir_fd=dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            os.unlink(entry, dir_fd=dir_fd)
+            continue
+        if st.st_dev != dev:
+            raise UnsafeRuntimePath(f"{entry} is on another filesystem")
+        child = os.open(entry, O_DIR_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            opened = os.fstat(child)
+            if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
+                raise UnsafeRuntimePath(f"{entry} changed while being removed")
+            remove_dir_contents_at(child, dev)
+        finally:
+            os.close(child)
+        os.rmdir(entry, dir_fd=dir_fd)
+
+
+def remove_old_bootstrap_state(cfg: BootstrapConfig) -> None:
+    """Retires DATA_ROOT/.host-bootstrap once this run used the root-only state
+    root: it held root's bootstrap.py and a bootstrap token, under a directory
+    the runtime user owns. The tree is opened once, checked and emptied through
+    that descriptor, and its name removed only if it still names the same
+    directory; anything else is left in place for inspection."""
+    if os.geteuid() != 0 or not in_root_only_bootstrap_state(cfg.bootstrap_dir):
+        return
+    old = f"{DATA_ROOT}/{OLD_BOOTSTRAP_STATE_NAME}"
+    try:
+        data_fd = open_dir_nofollow(DATA_ROOT)
+    except FileNotFoundError:
+        return
+    except UnsafeRuntimePath as err:
+        log_line(cfg, f"bootstrap: refusing to remove old bootstrap dir {old}: {err}")
+        return
+    top_fd = None
+    try:
+        try:
+            top_fd = os.open(OLD_BOOTSTRAP_STATE_NAME, O_DIR_NOFOLLOW, dir_fd=data_fd)
+        except FileNotFoundError:
+            return
+        except OSError as err:
+            if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                log_line(cfg, f"bootstrap: refusing to remove old bootstrap dir {old}: a symlink or not a directory")
+                return
+            raise
+        runtime = runtime_file_owner(cfg)
+        admin_uids = {0}
+        try:
+            admin_uids.add(pwd.getpwnam(cfg.bootstrap_user).pw_uid)
+        except (KeyError, TypeError):
+            pass
+        problem = old_bootstrap_state_problem(
+            top_fd,
+            runtime[0] if runtime else -1,
+            runtime[1] if runtime else -1,
+            admin_uids,
+        )
+        if problem:
+            log_line(cfg, f"bootstrap: refusing to remove old bootstrap dir {old}: {problem}")
+            return
+        top = os.fstat(top_fd)
+        remove_dir_contents_at(top_fd, top.st_dev)
+        current = os.lstat(OLD_BOOTSTRAP_STATE_NAME, dir_fd=data_fd)
+        if (current.st_dev, current.st_ino) != (top.st_dev, top.st_ino):
+            log_line(
+                cfg,
+                f"bootstrap: refusing to remove old bootstrap dir {old}: it was replaced while being removed (its contents are gone; the name now holds something else)",
+            )
+            return
+        # Only an empty directory can go: rmdir by name can't take more.
+        os.rmdir(OLD_BOOTSTRAP_STATE_NAME, dir_fd=data_fd)
+        log_line(cfg, f"bootstrap: removed old bootstrap dir {old}")
+    except (OSError, UnsafeRuntimePath) as err:
+        log_line(cfg, f"bootstrap: refusing to remove old bootstrap dir {old}: {err}")
+    finally:
+        if top_fd is not None:
+            os.close(top_fd)
+        os.close(data_fd)
+
+
+def finish_successful_run(cfg: BootstrapConfig) -> None:
+    """After a successful run: the root-only marker (so the bay's script keeps
+    taking the reconcile path once it stops trusting the data disk's marker),
+    then the old state dir. Neither may fail the run."""
+    for label, step in (
+        ("root-only bootstrap marker", ensure_root_bootstrap_done_marker),
+        ("old bootstrap dir cleanup", remove_old_bootstrap_state),
+    ):
+        try:
+            step(cfg)
+        except Exception as err:
+            log_line(cfg, f"bootstrap: {label} failed (ignored): {err}")
+
+
 def ensure_bootstrap_paths(cfg: BootstrapConfig) -> None:
     Path(cfg.bootstrap_root).mkdir(parents=True, exist_ok=True)
     Path(cfg.bootstrap_dir).mkdir(parents=True, exist_ok=True)
@@ -6402,11 +7058,17 @@ def ensure_bootstrap_paths(cfg: BootstrapConfig) -> None:
     Path(cfg.log_file).parent.mkdir(parents=True, exist_ok=True)
     rotate_bootstrap_log(cfg)
     if cfg.bootstrap_user and cfg.bootstrap_user != "root":
+        # Root-only state stays root's; only older state roots are handed to
+        # the bootstrap user, as before.
         owner_paths = [
-            cfg.bootstrap_root,
-            cfg.bootstrap_dir,
-            cfg.bootstrap_tmp,
-            str(Path(cfg.log_file).parent),
+            path
+            for path in (
+                cfg.bootstrap_root,
+                cfg.bootstrap_dir,
+                cfg.bootstrap_tmp,
+                str(Path(cfg.log_file).parent),
+            )
+            if not in_root_only_bootstrap_state(path)
         ]
         chown_paths_best_effort(
             cfg,
@@ -6427,6 +7089,24 @@ def prune_bundle_versions(
     root = Path(bundle.root)
     if not root.is_dir():
         return
+    # The root is the runtime user's: list and delete through a descriptor
+    # opened without following a symlink, so nothing outside it is touched.
+    try:
+        root_fd = open_dir_nofollow(root)
+    except UnsafeRuntimePath as err:
+        log_line(cfg, f"bootstrap: refusing to prune {root}: {err}")
+        chown_runtime_bundle_roots(cfg)
+        return
+    try:
+        prune_bundle_versions_at(cfg, bundle, root, root_fd, keep)
+    finally:
+        os.close(root_fd)
+    chown_runtime_bundle_roots(cfg)
+
+
+def prune_bundle_versions_at(
+    cfg: BootstrapConfig, bundle: BundleSpec, root: Path, root_fd: int, keep: int
+) -> None:
     keep_resolved: set[Path] = set()
     try:
         live_versions = live_mounted_bundle_versions(root)
@@ -6460,20 +7140,20 @@ def prune_bundle_versions(
     except Exception:
         pass
     candidates: list[Path] = []
-    for child in root.iterdir():
-        if child.name.startswith(".") or child.name == "current":
+    mtimes: dict[str, float] = {}
+    for name in os.listdir(root_fd):
+        if name.startswith(".") or name == "current":
             continue
         try:
-            if child.is_symlink() or not child.is_dir():
-                continue
+            info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
         except OSError:
             continue
-        candidates.append(child)
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        mtimes[name] = info.st_mtime
+        candidates.append(root / name)
     candidates.sort(
-        key=lambda child: (
-            child.stat().st_mtime if child.exists() else 0,
-            child.name,
-        ),
+        key=lambda child: (mtimes.get(child.name, 0), child.name),
         reverse=True,
     )
     for child in candidates:
@@ -6490,7 +7170,12 @@ def prune_bundle_versions(
                 keep_resolved.add(resolved)
             continue
         log_line(cfg, f"bootstrap: pruning old bundle dir {child}")
-        shutil.rmtree(child, ignore_errors=True)
+        shutil.rmtree(child.name, dir_fd=root_fd, ignore_errors=True)
+
+
+def chown_runtime_bundle_roots(cfg: BootstrapConfig) -> None:
+    """The bundle roots belong to the runtime user. As root each is handed
+    over through its own descriptor, opened without following a symlink."""
     runtime_paths = [
         cfg.project_host_bundle.root,
         cfg.project_bundle.root,
@@ -6505,17 +7190,23 @@ def prune_bundle_versions(
     if not runtime_paths:
         return
     if os.geteuid() == 0:
-        run_best_effort(
-            cfg,
-            ["chown", f"{cfg.ssh_user}:{cfg.ssh_user}", *runtime_paths],
-            "chown runtime dir roots",
-        )
+        owner = runtime_file_owner(cfg)
+        if owner is None:
+            return
+        for path in runtime_paths:
+            try:
+                fd = open_dir_nofollow(path)
+            except (UnsafeRuntimePath, FileNotFoundError) as err:
+                log_line(cfg, f"bootstrap: not handing over {path}: {err}")
+                continue
+            try:
+                os.fchown(fd, *owner)
+            finally:
+                os.close(fd)
     else:
-        run_best_effort(
-            cfg,
-            ["sudo", "chown", f"{cfg.ssh_user}:{cfg.ssh_user}", *runtime_paths],
-            "sudo chown runtime dir roots",
-        )
+        # A privileged chown by path would follow a symlink in any component;
+        # without root there is no safe way to hand these over.
+        log_line(cfg, "bootstrap: not root; runtime bundle roots keep their owner")
 
 
 def decode_mountinfo_path(value: str) -> str:
@@ -7724,12 +8415,15 @@ installed below /usr/local with root ownership.
 import contextlib
 import ctypes
 import errno
+import fcntl
 import json
 import os
+import pwd
 import re
 import select
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -7749,6 +8443,26 @@ ALLOWED_ROOTS = {
     "/var/lib/cocalc/star/project-host/0/cache",
     "/var/lib/cocalc/star/project-host/0/secrets/rustic",
 }
+# Backup credentials are read only by the rustic verbs.
+SECRET_ROOTS = {"/var/lib/cocalc/star/project-host/0/secrets/rustic"}
+# Beneath these roots generic verbs reach only the listed paths with the
+# listed verbs, or nothing within the listed protected subtrees.  Owning the
+# image behind /mnt/cocalc would be raw access to that filesystem, so the
+# images only take truncate, and only to create a new one.
+GENERIC_ONLY_PATHS = {"/var/lib/cocalc": ({"btrfs.img", "cocalc.img"}, {"truncate"})}
+CREATE_ONLY_ROOTS = {"/var/lib/cocalc"}
+GENERIC_PROTECTED_PATHS = {"/mnt/cocalc": ("data/secrets", ".cocalc-confined-restore")}
+# The data filesystem's root stays root-owned: BEES and the R1 project-root
+# hardening rely on it, so no generic verb may change it.
+GENERIC_FIXED_ROOTS = {"/mnt/cocalc"}
+# Verbs that act on a whole tree must not take a protected subtree with them.
+TREE_COMMANDS = {"copy-tree-preserve", "copy-tree-reflink", "rename", "rm", "rmdir"}
+STICKY_ROOTS = {"/mnt/cocalc-scratch"}
+RUNTIME_USER = "__RUNTIME_USER__"
+# R1 project runtime ids (P), outside every subordinate range.
+PROJECT_RUNTIME_ID_START = 1073741824
+PROJECT_RUNTIME_ID_COUNT = 65536
+SUBID_FILES = ("/etc/subuid", "/etc/subgid")
 COMMANDS = {
     "chmod",
     "chattr-cow",
@@ -7813,6 +8527,8 @@ RESOLVE_NO_MAGICLINKS = 0x02
 RESOLVE_NO_SYMLINKS = 0x04
 RESOLVE_BENEATH = 0x08
 RESOLVE_FLAGS = RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH
+RESOLVE_NO_XDEV = 0x01
+RESOLVE_IN_ROOT = 0x10
 O_PATH = getattr(os, "O_PATH", 0o10000000)
 LIBC = ctypes.CDLL(None, use_errno=True)
 
@@ -7834,11 +8550,11 @@ def validate_relative(path, *, allow_root=False):
         fail(f"path must stay beneath root: {path!r}")
 
 
-def openat2(dirfd, path, flags, mode=0):
+def openat2(dirfd, path, flags, mode=0, resolve=RESOLVE_FLAGS):
     encoded = os.fsencode(path)
     if b"\0" in encoded:
         fail("path contains NUL")
-    how = OpenHow(flags=flags, mode=mode, resolve=RESOLVE_FLAGS)
+    how = OpenHow(flags=flags, mode=mode, resolve=resolve)
     result = LIBC.syscall(
         SYS_OPENAT2,
         ctypes.c_int(dirfd),
@@ -8136,9 +8852,12 @@ def write_private_rustic_profile(
     return path
 
 
+RUSTIC_CANDIDATES = ("/usr/local/libexec/cocalc-rustic",)
+
+
 def select_privileged_rustic_binary(candidates=None):
     require_root_ownership = candidates is None
-    candidates = candidates or ("/usr/local/libexec/cocalc-rustic",)
+    candidates = candidates or RUSTIC_CANDIDATES
     for candidate in candidates:
         try:
             info = os.stat(candidate)
@@ -8583,6 +9302,1029 @@ def run_scan_oversized_files(argv, allowed_roots=ALLOWED_ROOTS):
     print(json.dumps(report, ensure_ascii=True, separators=(",", ":")))
 
 
+# Restores and tree copies write content that cocalc-host controls (its own
+# backup repositories and trees), so they never run as real root.  A
+# confined child sees only a private mount namespace (a tmpfs root with the
+# read-only system binds below and the pinned work directories, but no host
+# /proc), and runs as the runtime user in a user namespace that maps the
+# runtime ids and their subordinate extents to themselves and leaves uid 0
+# unmapped.  It keeps only the capabilities below.  Root writes the id maps
+# itself (newuidmap would check them against root's own subordinate ids).
+CONFINED_RUN_DIR = "/run/cocalc-confined"
+CONFINED_CAPS = (0, 1, 2, 3, 4)  # CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID
+CAP_SETFCAP = 31
+CONFINED_SYSTEM_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32")
+CONFINED_ETC_FILES = ("passwd", "group", "nsswitch.conf", "hosts", "host.conf", "gai.conf", "resolv.conf", "ld.so.cache")
+CONFINED_ETC_DIRS = ("ssl",)
+CONFINED_DEVICES = ("null", "zero", "urandom")
+CONFINED_WORK_TARGETS = {"/staging", "/home", "/src", "/dest"}
+CONFINED_PROFILE_TARGET = "/profile.toml"
+CONFINED_RSYNC = ["/usr/bin/rsync", "-aAX", "--super", "--numeric-ids"]
+# cp writes regular files through existing destination symlinks, so reflink
+# copies run confined too.  Across the jail's two bind mounts FICLONE gives
+# EXDEV and cp falls back to copy_file_range, which btrfs still clones.
+CONFINED_CP = ["/usr/bin/cp", "-a", "--reflink=auto", "--remove-destination"]
+CONFINED_ENV = {
+    "HOME": "/tmp",
+    "LANG": "C.UTF-8",
+    "PATH": "/usr/bin:/bin",
+    "RUSTIC_PROGRESS_INTERVAL": "1s",
+    "SSL_CERT_DIR": "/etc/ssl/certs",
+    "TMPDIR": "/tmp",
+}
+# rsync exit 23 ("partial transfer") is tolerated for project restores only
+# when every error is one the confinement causes on purpose: an entry owned
+# by an unmapped id (uid 0), a device node, or a host-global file capability.
+# Such entries are suspicious in project trees, so the caller logs them.
+CONFINED_SKIP_PATTERNS = (
+    re.compile(r'^rsync: \[[a-z]+\] chown ".*" failed: Invalid argument \(22\)$'),
+    re.compile(r'^rsync: \[[a-z]+\] send_files failed to open ".*": Permission denied \(13\)$'),
+    re.compile(r'^rsync: \[[a-z]+\] mknod ".*" failed: Operation not permitted \(1\)$'),
+    re.compile(r'^rsync: \[[a-z]+\] rsync_xal_set: lsetxattr\(".*","security\.capability"\) failed: (Operation not permitted \(1\)|Invalid argument \(22\))$'),
+)
+CONFINED_PARTIAL_LINE = re.compile(r"^rsync error: some files/attrs were not transferred .*\(code 23\).*$")
+CONFINED_SKIPPED_MARKER = "COCALC_CONFINED_SKIPPED_ENTRIES"
+MS_RDONLY = 1
+MS_NOSUID = 2
+MS_NODEV = 4
+MS_NOEXEC = 8
+MS_REMOUNT = 32
+MS_BIND = 4096
+MS_REC = 16384
+MS_PRIVATE = 1 << 18
+CLONE_NEWNS = 0x00020000
+CLONE_NEWPID = 0x20000000
+# The jail's own procfs (Rustic needs /proc/self/exe): a fresh instance for
+# the child's PID namespace, showing only the jail's processes and none of
+# the system files.
+CONFINED_PROC_OPTIONS = "hidepid=invisible,subset=pid"
+# The new mount API (same numbers on x86_64 and arm64).  The pinned work
+# directories were opened in the host mount namespace, and a classic bind
+# from another namespace fails with EINVAL; a detached clone (open_tree)
+# taken before unshare can be attached inside the new one (move_mount).
+# pivot_root has no glibc wrapper and an arch-specific number.
+SYS_PIVOT_ROOT = {"x86_64": 155, "aarch64": 41}
+MNT_DETACH = 2
+SYS_OPEN_TREE = 428
+SYS_MOVE_MOUNT = 429
+SYS_MOUNT_SETATTR = 442
+OPEN_TREE_CLONE = 1
+AT_EMPTY_PATH = 0x1000
+AT_FDCWD = -100
+MOVE_MOUNT_F_EMPTY_PATH = 0x4
+MOUNT_ATTR_RDONLY = 0x1
+MOUNT_ATTR_NOSUID = 0x2
+MOUNT_ATTR_NODEV = 0x4
+MOUNT_ATTR_NOEXEC = 0x8
+# No symlink is followed in any path walk on the work directories (copies
+# still read and create links as links): a second layer under the jail.
+MOUNT_ATTR_NOSYMFOLLOW = 0x00200000
+CLONE_NEWUSER = 0x10000000
+PR_SET_KEEPCAPS = 8
+PR_CAPBSET_DROP = 24
+PR_SET_NO_NEW_PRIVS = 38
+PR_CAP_AMBIENT = 47
+PR_CAP_AMBIENT_RAISE = 2
+PR_CAP_AMBIENT_CLEAR_ALL = 4
+LINUX_CAPABILITY_VERSION_3 = 0x20080522
+
+
+class CapHeader(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
+
+
+class CapData(ctypes.Structure):
+    _fields_ = [
+        ("effective", ctypes.c_uint32),
+        ("permitted", ctypes.c_uint32),
+        ("inheritable", ctypes.c_uint32),
+    ]
+
+
+def libc_check(result, what):
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, f"{what}: {os.strerror(error)}")
+
+
+def confined_id_maps(user=RUNTIME_USER, subid_files=SUBID_FILES):
+    """Identity uid and gid maps: the runtime ids and their subordinate
+    extents, each mapped to itself.  Never 0, never overlapping."""
+    uid, gid = runtime_user_ids(user)
+    maps = []
+    for own, path in ((uid, subid_files[0]), (gid, subid_files[1])):
+        extents = sorted({(own, 1), *subordinate_ranges(path, user, uid)})
+        for start, count in extents:
+            if start <= 0 or count <= 0 or start + count > 2**32 - 1:
+                fail(f"invalid id extent {start}:{count}")
+        for (a, n), (b, _m) in zip(extents, extents[1:]):
+            if a + n > b:
+                fail("overlapping id extents")
+        maps.append("".join(f"{start} {start} {count}\n" for start, count in extents))
+    return uid, gid, maps[0], maps[1]
+
+
+def confined_mount_plan(jail, binds, executable_dirs, path_exists=os.path.lexists,
+                        is_link=os.path.islink, read_link=os.readlink, real_path=os.path.realpath):
+    """The mounts that make up the jail, in order: (kind, source, target,
+    flags).  kind is tmpfs, bind (then remounted with flags), mkdir, file
+    (an empty mountpoint), or symlink (source is the link text)."""
+    plan = [("tmpfs", "tmpfs", jail, MS_NOSUID | MS_NODEV, "mode=0755,size=16m")]
+    system = MS_RDONLY | MS_NOSUID | MS_NODEV
+    for path in CONFINED_SYSTEM_DIRS:
+        if not path_exists(path):
+            continue
+        if is_link(path):
+            plan.append(("symlink", read_link(path), jail + path, 0, None))
+        else:
+            plan.append(("mkdir", None, jail + path, 0, None))
+            plan.append(("bind", path, jail + path, system, None))
+    plan.append(("mkdir", None, jail + "/etc", 0, None))
+    for name in CONFINED_ETC_FILES:
+        source = "/etc/" + name
+        if path_exists(source):
+            plan.append(("file", None, f"{jail}/etc/{name}", 0, None))
+            # resolv.conf is often a link into /run: bind its target only.
+            plan.append(("bind", real_path(source), f"{jail}/etc/{name}", system, None))
+    for name in CONFINED_ETC_DIRS:
+        if path_exists("/etc/" + name):
+            plan.append(("mkdir", None, f"{jail}/etc/{name}", 0, None))
+            plan.append(("bind", "/etc/" + name, f"{jail}/etc/{name}", system, None))
+    plan.append(("mkdir", None, jail + "/dev", 0, None))
+    for name in CONFINED_DEVICES:
+        plan.append(("file", None, f"{jail}/dev/{name}", 0, None))
+        plan.append(("bind", "/dev/" + name, f"{jail}/dev/{name}", MS_NOSUID | MS_NOEXEC, None))
+    plan.append(("mkdir", None, jail + "/proc", 0, None))
+    plan.append(("proc", "proc", jail + "/proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, CONFINED_PROC_OPTIONS))
+    plan.append(("mkdir", None, jail + "/tmp", 0, None))
+    plan.append(("tmpfs", "tmpfs", jail + "/tmp", MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=1777,size=256m"))
+    for path in executable_dirs:
+        plan.append(("mkdirs", None, jail + path, 0, None))
+        plan.append(("bind", path, jail + path, MS_RDONLY | MS_NOSUID | MS_NODEV, None))
+    for fd, target, writable in binds:
+        if target == CONFINED_PROFILE_TARGET:
+            plan.append(("file", None, jail + target, 0, None))
+        else:
+            plan.append(("mkdir", None, jail + target, 0, None))
+        flags = MS_NOSUID | MS_NODEV | MS_NOEXEC | (0 if writable else MS_RDONLY)
+        # source is the pinned fd itself: never re-resolved by path.
+        plan.append(("tree", fd, jail + target, flags, None))
+    return plan
+
+
+def confined_mount(source, target, fstype, flags, data=None):
+    encode = lambda value: None if value is None else os.fsencode(value)
+    libc_check(
+        LIBC.mount(encode(source), encode(target), encode(fstype), ctypes.c_ulong(flags), encode(data)),
+        f"mount {target}",
+    )
+
+
+class MountAttr(ctypes.Structure):
+    _fields_ = [
+        ("attr_set", ctypes.c_uint64),
+        ("attr_clr", ctypes.c_uint64),
+        ("propagation", ctypes.c_uint64),
+        ("userns_fd", ctypes.c_uint64),
+    ]
+
+
+def clone_pinned_trees(plan):
+    """Before unshare: a detached, non-recursive clone of each pinned work
+    directory, with its mount flags already set.  Returns {plan index:
+    tree fd}, so one pinned fd may be bound at several targets."""
+    trees = {}
+    for index, (kind, source, _target, flags, _data) in enumerate(plan):
+        if kind != "tree":
+            continue
+        tree = LIBC.syscall(
+            SYS_OPEN_TREE, ctypes.c_int(source), b"",
+            ctypes.c_uint(OPEN_TREE_CLONE | os.O_CLOEXEC | AT_EMPTY_PATH),
+        )
+        if tree < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, f"open_tree: {os.strerror(error)}")
+        attr = MountAttr(
+            (MOUNT_ATTR_NOSUID if flags & MS_NOSUID else 0)
+            | (MOUNT_ATTR_NODEV if flags & MS_NODEV else 0)
+            | (MOUNT_ATTR_NOEXEC if flags & MS_NOEXEC else 0)
+            | (MOUNT_ATTR_RDONLY if flags & MS_RDONLY else 0)
+            | MOUNT_ATTR_NOSYMFOLLOW,
+            0, 0, 0,
+        )
+        libc_check(
+            LIBC.syscall(SYS_MOUNT_SETATTR, ctypes.c_int(tree), b"", ctypes.c_uint(AT_EMPTY_PATH),
+                         ctypes.byref(attr), ctypes.c_size_t(ctypes.sizeof(attr))),
+            "mount_setattr",
+        )
+        trees[index] = tree
+    return trees
+
+
+def build_jail(plan, trees=None):
+    confined_mount(None, "/", None, MS_REC | MS_PRIVATE)
+    for index, (kind, source, target, flags, data) in enumerate(plan):
+        if kind == "tmpfs":
+            confined_mount(source, target, "tmpfs", flags, data)
+        elif kind == "proc":
+            confined_mount(source, target, "proc", flags, data)
+        elif kind == "mkdir":
+            os.mkdir(target, 0o755)
+        elif kind == "mkdirs":
+            os.makedirs(target, 0o755, exist_ok=True)
+        elif kind == "file":
+            os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644))
+        elif kind == "symlink":
+            os.symlink(source, target)
+        elif kind == "bind":
+            confined_mount(source, target, None, MS_BIND)
+            confined_mount(None, target, None, MS_REMOUNT | MS_BIND | flags)
+        elif kind == "tree":
+            tree = trees.pop(index)
+            try:
+                libc_check(
+                    LIBC.syscall(SYS_MOVE_MOUNT, ctypes.c_int(tree), b"", ctypes.c_int(AT_FDCWD),
+                                 os.fsencode(target), ctypes.c_uint(MOVE_MOUNT_F_EMPTY_PATH)),
+                    f"move_mount {target}",
+                )
+            finally:
+                os.close(tree)
+            # A clone may share the source's peer group: never propagate.
+            confined_mount(None, target, None, MS_PRIVATE)
+
+
+def enter_jail(jail):
+    """Make the jail the mount namespace's root (pivot_root, not chroot:
+    the kernel refuses CLONE_NEWUSER from a chroot), then detach the old
+    root, so no host mount is left in the namespace."""
+    number = SYS_PIVOT_ROOT.get(os.uname().machine)
+    if number is None:
+        fail(f"pivot_root: unsupported machine {os.uname().machine}")
+    os.mkdir(os.path.join(jail, ".old"), 0o700)
+    os.chdir(jail)
+    libc_check(LIBC.syscall(number, b".", b".old"), "pivot_root")
+    os.chdir("/")
+    libc_check(LIBC.umount2(b"/.old", MNT_DETACH), "detach old root")
+    os.rmdir("/.old")
+
+
+def confined_drop(uid, gid, caps, last_cap):
+    libc_check(LIBC.prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0), "keepcaps")
+    os.setresgid(gid, gid, gid)
+    os.setresuid(uid, uid, uid)
+    last = last_cap
+    for cap in range(last + 1):
+        if cap not in caps:
+            libc_check(LIBC.prctl(PR_CAPBSET_DROP, cap, 0, 0, 0), f"bounding drop {cap}")
+    mask = sum(1 << cap for cap in caps)
+    header = CapHeader(LINUX_CAPABILITY_VERSION_3, 0)
+    data = (CapData * 2)(CapData(mask, mask, mask), CapData(0, 0, 0))
+    libc_check(LIBC.capset(ctypes.byref(header), data), "capset")
+    libc_check(LIBC.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0), "ambient clear")
+    for cap in caps:
+        libc_check(LIBC.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap, 0, 0), f"ambient {cap}")
+    libc_check(LIBC.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "no_new_privs")
+
+
+def parse_confined_spec(text, rustic_candidates=None):
+    spec = json.loads(text)
+    if set(spec) != {"argv", "binds", "setfcap", "tolerate_skips"}:
+        fail("invalid confined spec")
+    argv, binds = spec["argv"], spec["binds"]
+    if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+        fail("invalid confined argv")
+    allowed_programs = {CONFINED_RSYNC[0], CONFINED_CP[0], *(rustic_candidates or RUSTIC_CANDIDATES)}
+    if argv[0] == CONFINED_EXEC_PATH:
+        # Only the capability walker, with its fixed arguments.
+        if len(argv) != 4 or argv[1:3] != [IMAGE_CAPS_WALK, "--rootid"] or not re.fullmatch(r"[1-9][0-9]{0,9}", argv[3]):
+            fail("only the image capability walker may run the helper confined")
+    elif argv[0] not in allowed_programs:
+        fail(f"program is not allowed in confinement: {argv[0]!r}")
+    targets = set()
+    parsed = []
+    for bind in binds:
+        fd, target, writable = bind
+        if (
+            not isinstance(fd, int)
+            or fd < 3
+            or target not in CONFINED_WORK_TARGETS | {CONFINED_PROFILE_TARGET}
+            or target in targets
+            or not isinstance(writable, bool)
+            or (target == CONFINED_PROFILE_TARGET and writable)
+        ):
+            fail("invalid confined bind")
+        targets.add(target)
+        parsed.append((fd, target, writable))
+    if not isinstance(spec["setfcap"], bool) or not isinstance(spec["tolerate_skips"], bool):
+        fail("invalid confined spec")
+    return argv, parsed, spec["setfcap"], spec["tolerate_skips"]
+
+
+class ConfinedErrors:
+    """Classifies rsync's stderr as it streams, every line, no cap.  Exit 23
+    is tolerable only if every rsync error line was a deliberate confinement
+    skip, there was at least one, and rsync ended with its partial-transfer
+    line."""
+
+    def __init__(self):
+        self.skipped = 0
+        self.unexpected = False
+        self.partial = False
+
+    def feed(self, line):
+        line = line.rstrip("\n")
+        if not line.startswith("rsync"):
+            return
+        if CONFINED_PARTIAL_LINE.match(line):
+            self.partial = True
+        elif any(pattern.match(line) for pattern in CONFINED_SKIP_PATTERNS):
+            self.skipped += 1
+        else:
+            self.unexpected = True
+
+    def tolerable(self):
+        return not self.unexpected and self.skipped > 0 and self.partial
+
+
+def classify_confined_errors(lines):
+    """Return (tolerable, skipped) for rsync stderr lines (see ConfinedErrors)."""
+    errors = ConfinedErrors()
+    for line in lines:
+        errors.feed(line)
+    return errors.tolerable(), errors.skipped
+
+
+def run_confined_exec(argv, run_dir=CONFINED_RUN_DIR, id_maps=None, rustic_candidates=None):
+    """_confined-exec SPEC: run SPEC's program confined (see above).  Started
+    by run_confined through run_supervised, which owns the deadline."""
+    if len(argv) != 2:
+        fail("usage: _confined-exec SPEC")
+    program_argv, binds, setfcap, tolerate_skips = parse_confined_spec(argv[1], rustic_candidates)
+    uid, gid, uid_map, gid_map = id_maps or confined_id_maps()
+    caps = CONFINED_CAPS + ((CAP_SETFCAP,) if setfcap else ())
+    program_dir = os.path.dirname(program_argv[0])
+    executable_dirs = (
+        []
+        if any(program_dir == top or program_dir.startswith(top + "/") for top in CONFINED_SYSTEM_DIRS)
+        else [program_dir]
+    )
+    ensure_private_root_directory(run_dir, 0, 0o700)
+    jail = tempfile.mkdtemp(prefix="jail-", dir=run_dir)
+    plan = confined_mount_plan(jail, binds, executable_dirs)
+    ready_r, ready_w = os.pipe()
+    go_r, go_w = os.pipe()
+    err_r, err_w = os.pipe()
+    # The child is PID 1 of a new PID namespace (its procfs shows only the
+    # jail); this helper stays outside, keeps its real pid for the id maps,
+    # and supervises it directly.  PID 1 cannot ignore SIGKILL from here.
+    os.unshare(CLONE_NEWPID)
+    pid = os.fork()
+    if pid == 0:
+        step = "setup"
+        try:
+            os.close(ready_r)
+            os.close(go_w)
+            os.close(err_r)
+            os.dup2(err_w, 2)
+            step = "setgroups"
+            os.setgroups([])
+            step = "pinned trees"
+            trees = clone_pinned_trees(plan)
+            step = "mount namespace"
+            os.unshare(CLONE_NEWNS)
+            step = "jail"
+            build_jail(plan, trees)
+            # The pinned fds point into the host mount namespace; once bound
+            # they are not needed, and kept open they would lead back to the
+            # host tree after pivot_root.
+            # Read while the host /proc is still visible (the jail's procfs
+            # has no /proc/sys).
+            with open("/proc/sys/kernel/cap_last_cap") as handle:
+                last_cap = int(handle.read())
+            keep = {0, 1, 2, ready_w, go_r}
+            for name in os.listdir("/proc/self/fd"):
+                if int(name) not in keep:
+                    try:
+                        os.close(int(name))
+                    except OSError:
+                        pass
+            step = "pivot root"
+            enter_jail(jail)
+            step = "user namespace"
+            os.unshare(CLONE_NEWUSER)
+            os.write(ready_w, b"1")
+            if os.read(go_r, 1) != b"1":
+                os._exit(125)
+            step = "drop"
+            confined_drop(uid, gid, caps, last_cap)
+            step = "exec"
+            os.execve(program_argv[0], program_argv, CONFINED_ENV)
+        except BaseException as err:
+            os.write(2, f"SECURITY_DENY code=confined-{step.replace(' ', '-')} detail={err}\n".encode())
+            os._exit(126)
+    os.close(ready_w)
+    os.close(go_r)
+    os.close(err_w)
+    status = None
+    try:
+        try:
+            if os.read(ready_r, 1) == b"1":
+                with open(f"/proc/{pid}/setgroups", "w") as f:
+                    f.write("deny")
+                with open(f"/proc/{pid}/uid_map", "w") as f:
+                    f.write(uid_map)
+                with open(f"/proc/{pid}/gid_map", "w") as f:
+                    f.write(gid_map)
+                os.write(go_w, b"1")
+        finally:
+            os.close(go_w)
+            os.close(ready_r)
+        errors = ConfinedErrors()
+        with os.fdopen(err_r, "r", errors="replace") as stream:
+            for line in stream:
+                sys.stderr.write(line)
+                errors.feed(line)
+        sys.stderr.flush()
+        _pid, status = os.waitpid(pid, 0)
+    finally:
+        if status is None:
+            # Stopped (deadline, caller gone, signal): the child is PID 1 of
+            # its namespace and ignores SIGTERM, so kill it, which ends
+            # every process in the namespace.
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(pid, 0)
+        try:
+            os.rmdir(jail)
+        except OSError:
+            if status is not None:
+                raise  # only after a clean run; never mask the original error
+    code = os.waitstatus_to_exitcode(status)
+    if code == 23 and tolerate_skips and errors.tolerable():
+        print(f"{CONFINED_SKIPPED_MARKER} count={errors.skipped}", file=sys.stderr, flush=True)
+        return 0
+    return code
+
+
+CONFINED_EXEC_PATH = "/usr/local/libexec/cocalc-runtime-storage-path-helper"
+
+
+def run_confined(program_argv, binds, *, deadline, setfcap=False, tolerate_skips=False, exec_path=CONFINED_EXEC_PATH):
+    """Run program_argv confined, binding each (fd, target, writable)."""
+    spec = json.dumps(
+        {
+            "argv": program_argv,
+            "binds": [[fd, target, writable] for fd, target, writable in binds],
+            "setfcap": setfcap,
+            "tolerate_skips": tolerate_skips,
+        }
+    )
+    return run_supervised(
+        [exec_path, "_confined-exec", spec],
+        deadline=deadline,
+        pass_fds=tuple(fd for fd, _target, _writable in binds),
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"},
+    )
+
+
+# normalize-rootfs (re)creates these links as root; in a container tree they
+# belong to the container root.  A confined copy cannot recreate a uid-0
+# owner and fails closed, so they are handed to the container root first.
+ROOT_OWNED_IMAGE_LINKS = (("etc", "mtab"), ("var", "run"))
+
+
+def container_root_ids(user=RUNTIME_USER, subid_files=SUBID_FILES):
+    uid, gid = runtime_user_ids(user)
+    uids = sorted(subordinate_ranges(subid_files[0], user, uid))
+    gids = sorted(subordinate_ranges(subid_files[1], user, gid))
+    if not uids or not gids:
+        fail("the runtime user has no subordinate ids")
+    return uids[0][0], gids[0][0]
+
+
+def own_root_links(treefd, owner):
+    """lchown etc/mtab and var/run beneath the pinned tree to owner, only
+    where each is a symlink owned by uid or gid 0.  Their parents are
+    resolved without following symlinks; nothing else is touched.  Returns
+    how many links changed."""
+    changed = 0
+    for parent, name in ROOT_OWNED_IMAGE_LINKS:
+        try:
+            parentfd = openat2(treefd, parent, O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            info = os.stat(name, dir_fd=parentfd, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode) and (info.st_uid == 0 or info.st_gid == 0):
+                os.chown(name, *owner, dir_fd=parentfd, follow_symlinks=False)
+                changed += 1
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(parentfd)
+    return changed
+
+
+# File capabilities in image trees (finding 014).  Image extraction ran as
+# root and kept host-global (v2) capabilities, which are effective when the
+# host runs the file.  Each image is walked once, confined with SETFCAP over
+# a writable bind (see run_confined): v1/v2 become v3 rooted at the container
+# root, keeping the permitted, inheritable and effective bits; v3 rooted at
+# the container root is kept; any other rootid is removed, never re-rooted.
+VFS_CAP_REVISION_MASK = 0xFF000000
+VFS_CAP_FLAGS_EFFECTIVE = 0x000001
+VFS_CAP_SIZES = {0x01000000: 12, 0x02000000: 20, 0x03000000: 24}
+VFS_CAP_REVISION_3 = 0x03000000
+IMAGE_CAPS_VERSION = 1
+IMAGE_CAPS_WALK = "_image-caps-walk"
+IMAGE_CAPS_TARGET = "/dest"
+IMAGE_CAPS_STATE = "/var/lib/cocalc/image-caps.json"
+IMAGE_CAPS_STATE_MAX_BYTES = 4 * 1024 * 1024
+IMAGE_CAPS_STATE_MAX_IMAGES = 20000
+BTRFS_IOC_GET_SUBVOL_INFO = (2 << 30) | (504 << 16) | (0x94 << 8) | 60
+
+
+def parse_file_capability(value):
+    """(revision, flags, (p0, i0, p1, i1), rootid or None); strict."""
+    if len(value) < 4:
+        fail("malformed file capability")
+    magic = struct.unpack_from("<I", value)[0]
+    revision = magic & VFS_CAP_REVISION_MASK
+    flags = magic & ~VFS_CAP_REVISION_MASK
+    if revision not in VFS_CAP_SIZES or len(value) != VFS_CAP_SIZES[revision]:
+        fail("malformed file capability")
+    if flags & ~VFS_CAP_FLAGS_EFFECTIVE:
+        fail("file capability has unknown flags")
+    if revision == 0x01000000:
+        p0, i0 = struct.unpack_from("<II", value, 4)
+        return revision, flags, (p0, i0, 0, 0), None
+    words = struct.unpack_from("<IIII", value, 4)
+    rootid = struct.unpack_from("<I", value, 20)[0] if revision == VFS_CAP_REVISION_3 else None
+    return revision, flags, words, rootid
+
+
+def v3_file_capability(flags, words, rootid):
+    return struct.pack("<IIIIII", VFS_CAP_REVISION_3 | flags, *words, rootid)
+
+
+def image_caps_walk(top, rootid):
+    """Inside the confinement: convert or remove the capabilities beneath
+    top (see above).  Regular files only; any traversal error, malformed
+    value or unexpected errno fails the walk."""
+    counts = {"converted": 0, "kept": 0, "stripped": 0}
+
+    def raise_error(err):
+        raise err
+
+    for _dirpath, _dirnames, filenames, dirfd in os.fwalk(top, follow_symlinks=False, onerror=raise_error):
+        for name in filenames:
+            info = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
+            try:
+                opened = os.fstat(fd)
+                if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    fail(f"file changed during the capability walk: {name!r}")
+                try:
+                    value = os.getxattr(fd, "security.capability")
+                except OSError as err:
+                    if err.errno == errno.ENODATA:
+                        continue
+                    if err.errno == errno.EOVERFLOW:
+                        # Rooted outside this namespace: not ours to keep.
+                        os.removexattr(fd, "security.capability")
+                        counts["stripped"] += 1
+                        continue
+                    raise
+                revision, flags, words, current = parse_file_capability(value)
+                if revision == VFS_CAP_REVISION_3 and current == rootid:
+                    counts["kept"] += 1
+                elif revision == VFS_CAP_REVISION_3:
+                    os.removexattr(fd, "security.capability")
+                    counts["stripped"] += 1
+                else:
+                    os.setxattr(fd, "security.capability", v3_file_capability(flags, words, rootid))
+                    counts["converted"] += 1
+            finally:
+                os.close(fd)
+    return counts
+
+
+def run_image_caps_walk_entry(argv):
+    """The confined walker's entry point: exactly
+    _image-caps-walk --rootid N, always on /dest."""
+    if len(argv) != 3 or argv[:2] != [IMAGE_CAPS_WALK, "--rootid"] or not re.fullmatch(r"[1-9][0-9]{0,9}", argv[2]):
+        fail("usage: _image-caps-walk --rootid N")
+    counts = image_caps_walk(IMAGE_CAPS_TARGET, int(argv[2]))
+    print(json.dumps(counts, sort_keys=True), flush=True)
+    return 0
+
+
+def image_identity(fd):
+    """A key for an image root that survives remounts: a btrfs subvolume
+    root is named by its UUID (subvolume roots all have inode 256 and their
+    device numbers are reassigned); anything else by device, inode and
+    ctime.  After a walk only root extraction could add a host-global
+    capability again, and normalize-rootfs then forces a walk."""
+    info = os.fstat(fd)
+    if info.st_ino == BTRFS_FIRST_FREE_OBJECTID:
+        # ioctl needs a real fd; the pinned one may be O_PATH.
+        realfd = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            args = bytearray(504)
+            try:
+                fcntl.ioctl(realfd, BTRFS_IOC_GET_SUBVOL_INFO, args)
+            except OSError as err:
+                # Only "not btrfs" may fall back to the inode key.
+                if err.errno != errno.ENOTTY:
+                    raise
+            else:
+                uuid = bytes(args[296:312]).hex()
+                if uuid == "0" * 32:
+                    fail("btrfs subvolume without a UUID")
+                return f"subvol:{uuid}"
+        finally:
+            os.close(realfd)
+    return f"inode:{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}"
+
+
+def read_image_caps_state(path=IMAGE_CAPS_STATE):
+    """{identity: version}; anything unreadable or malformed counts as
+    empty (images are walked again, never skipped)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:  # missing, or a symlink (O_NOFOLLOW)
+        return {}
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 \
+                or info.st_size > IMAGE_CAPS_STATE_MAX_BYTES:
+            return {}
+        data = os.read(fd, IMAGE_CAPS_STATE_MAX_BYTES + 1)
+    finally:
+        os.close(fd)
+    try:
+        state = json.loads(data)
+    except ValueError:
+        return {}
+    images = state.get("images") if isinstance(state, dict) else None
+    if not isinstance(images, dict) or len(images) > IMAGE_CAPS_STATE_MAX_IMAGES:
+        return {}
+    return {
+        key: value
+        for key, value in images.items()
+        if isinstance(key, str) and len(key) <= 128 and isinstance(value, int)
+    }
+
+
+def write_image_caps_state(images, path=IMAGE_CAPS_STATE):
+    directory, name = os.path.split(path)
+    data = json.dumps({"images": images}, sort_keys=True).encode()
+    for _attempt in range(16):
+        temp = f".{name}.{os.urandom(8).hex()}"
+        try:
+            fd = os.open(os.path.join(directory, temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(os.path.join(directory, temp), path)
+        dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+        return
+    fail("could not write the image capability state")
+
+
+def subvolume_readonly(treefd):
+    if os.fstat(treefd).st_ino != BTRFS_FIRST_FREE_OBJECTID:
+        return False
+    fd = os.open(f"/proc/self/fd/{treefd}", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        flags = bytearray(8)
+        try:
+            fcntl.ioctl(fd, BTRFS_IOC_SUBVOL_GETFLAGS, flags)
+        except OSError:
+            return False
+        return bool(struct.unpack("<Q", flags)[0] & BTRFS_SUBVOL_RDONLY)
+    finally:
+        os.close(fd)
+
+
+def set_subvolume_readonly(treefd, readonly):
+    fd = os.open(f"/proc/self/fd/{treefd}", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        flags = bytearray(8)
+        fcntl.ioctl(fd, BTRFS_IOC_SUBVOL_GETFLAGS, flags)
+        value = struct.unpack("<Q", flags)[0]
+        value = value | BTRFS_SUBVOL_RDONLY if readonly else value & ~BTRFS_SUBVOL_RDONLY
+        fcntl.ioctl(fd, BTRFS_IOC_SUBVOL_SETFLAGS, bytearray(struct.pack("<Q", value)))
+    finally:
+        os.close(fd)
+
+
+# normalize-rootfs before helper schema 20261120-r23 created apt's partial
+# dirs (and a missing lists or archives) as host root, after the ownership
+# bridge (the root cause found with finding 093).  An unmapped owner's 0700
+# dir cannot be read by the confined walk, so exactly these dirs, while
+# still 0:0, go to the container root first, which is the owner the step
+# meant them to have.
+HOST_ROOT_APT_REPAIRS = (
+    "var/lib/apt/lists",
+    "var/lib/apt/lists/partial",
+    "var/lib/apt/lists/auxfiles",
+    "var/cache/apt/archives",
+    "var/cache/apt/archives/partial",
+)
+
+
+def repair_host_root_apt_dirs(treefd, owner=None):
+    """Give the allowlisted apt dirs that are real directories owned 0:0 on
+    the tree's device to the container root.  No symlink is followed and no
+    mount crossed; anything else, their contents included, is left to the
+    walk, which fails closed on what it cannot read.  Returns the relative
+    paths changed."""
+    dev = os.fstat(treefd).st_dev
+    repaired = []
+    for rel in HOST_ROOT_APT_REPAIRS:
+        try:
+            fd = openat2(
+                treefd,
+                rel,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                resolve=RESOLVE_FLAGS | RESOLVE_NO_XDEV,
+            )
+        except OSError:
+            continue  # absent, a symlink on the way, not a directory, a mount
+        try:
+            info = os.fstat(fd)
+            if info.st_dev != dev or (info.st_uid, info.st_gid) != (0, 0):
+                continue
+            if owner is None:
+                owner = container_root_ids()
+            if 0 in owner:
+                fail("the container root must not be host root")
+            os.fchown(fd, *owner)
+            repaired.append(rel)
+        finally:
+            os.close(fd)
+    return repaired
+
+
+def image_caps_preflight(treefd, *, deadline, state_path=IMAGE_CAPS_STATE, confined=None, rootid=None, force=False):
+    """Walk an image root once (see image_caps_walk) unless its identity is
+    stamped for this version; stamp the identity read again from the same
+    pinned fd after a successful walk.  Returns the walk's outcome, or
+    "stamped"."""
+    confined = confined or run_confined
+    lockfd = os.open(state_path + ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lockfd, fcntl.LOCK_EX)
+        if not force and read_image_caps_state(state_path).get(image_identity(treefd)) == IMAGE_CAPS_VERSION:
+            return "stamped"
+        rootid = rootid or container_root_ids()[0]
+        # A read-only subvolume is made writable for the walk only.
+        readonly = subvolume_readonly(treefd)
+        if readonly:
+            set_subvolume_readonly(treefd, False)
+        try:
+            repaired = repair_host_root_apt_dirs(treefd)
+            status = confined(
+                [CONFINED_EXEC_PATH, IMAGE_CAPS_WALK, "--rootid", str(rootid)],
+                [(treefd, IMAGE_CAPS_TARGET, True)],
+                deadline=deadline,
+                setfcap=True,
+            )
+        finally:
+            if readonly:
+                set_subvolume_readonly(treefd, True)
+        if status != 0:
+            raise subprocess.CalledProcessError(status, [IMAGE_CAPS_WALK])
+        images = read_image_caps_state(state_path)
+        key = image_identity(treefd)
+        images.pop(key, None)
+        images[key] = IMAGE_CAPS_VERSION
+        # Oldest first out: entries for deleted images age out, and a new
+        # image is always stamped (an evicted one is just walked again).
+        if len(images) > IMAGE_CAPS_STATE_MAX_IMAGES:
+            images = dict(list(images.items())[-IMAGE_CAPS_STATE_MAX_IMAGES:])
+        write_image_caps_state(images, state_path)
+        if repaired:
+            return "walked; repaired host-root apt dirs: " + ", ".join(repaired)
+        return "walked"
+    finally:
+        os.close(lockfd)
+
+
+IMAGE_CACHE_RELATIVE = "data/cache/images"
+
+
+def open_image_cache(cache_root, cache_relative):
+    rootfd = open_root(cache_root, {cache_root})
+    try:
+        return openat2(rootfd, cache_relative, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    finally:
+        os.close(rootfd)
+
+
+def run_image_caps_preflight(argv, cache_root="/mnt/cocalc", cache_relative=IMAGE_CACHE_RELATIVE, preflight=None):
+    """image-caps-preflight --root /mnt/cocalc --path data/cache/images/NAME:
+    an image workflow's explicit preflight of one image root.  Only image
+    roots directly in the pinned image cache: a host-global capability
+    anywhere else (a project home) is evidence of a crafted restore
+    (finding 011) to investigate, and the runtime user must not be able to
+    convert it away."""
+    values, _flags = parse_named_options(argv, "image-caps-preflight", {"--root", "--path"}, {"--root", "--path"})
+    prefix = cache_relative + "/"
+    name = values["path"][len(prefix):] if values["path"].startswith(prefix) else ""
+    if values["root"] != cache_root or not name or "/" in name or name in (".", ".."):
+        fail("image-caps-preflight only takes an image root in the image cache")
+    preflight = preflight or image_caps_preflight
+    cachefd = open_image_cache(cache_root, cache_relative)
+    try:
+        treefd = openat2(cachefd, name, O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    finally:
+        os.close(cachefd)
+    try:
+        outcome = preflight(treefd, deadline=time.monotonic() + RUSTIC_MAX_RUNTIME_SECONDS)
+    finally:
+        os.close(treefd)
+    print(json.dumps({"image_caps": outcome}), flush=True)
+    return 0
+
+
+def run_migrate_image_caps(argv, cache_root="/mnt/cocalc", cache_relative=IMAGE_CACHE_RELATIVE, preflight=None):
+    """migrate-image-caps: preflight every image under the pinned image
+    cache (a one-off after rollout; stamped images are skipped).  Reports
+    each entry.  Only regular metadata files are skipped; an entry that
+    cannot be examined, opened or walked, one that vanished during the pass,
+    or any other type (a symlink) counts as failed (exit 1): the cache is
+    writable by the runtime user, so a pass that met any of these is rerun."""
+    if argv != ["migrate-image-caps"]:
+        fail("usage: migrate-image-caps")
+    preflight = preflight or image_caps_preflight
+    cachefd = open_image_cache(cache_root, cache_relative)
+    failed = 0
+
+    def report(name, outcome):
+        print(json.dumps({"image": name, "image_caps": outcome}), flush=True)
+
+    try:
+        for name in sorted(os.listdir(cachefd)):
+            try:
+                info = os.stat(name, dir_fd=cachefd, follow_symlinks=False)
+            except FileNotFoundError:
+                failed += 1
+                report(name, "vanished")
+                continue
+            except OSError as err:
+                failed += 1
+                report(name, f"failed: {err}")
+                continue
+            if stat.S_ISREG(info.st_mode):
+                continue  # metadata files (.<image>.json)
+            if not stat.S_ISDIR(info.st_mode):
+                failed += 1
+                report(name, "failed: not a directory")
+                continue
+            try:
+                treefd = openat2(cachefd, name, O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+            except FileNotFoundError:
+                failed += 1
+                report(name, "vanished")
+                continue
+            except OSError as err:
+                failed += 1
+                report(name, f"failed: {err}")
+                continue
+            try:
+                outcome = preflight(treefd, deadline=time.monotonic() + RUSTIC_MAX_RUNTIME_SECONDS)
+            except (OSError, ValueError, subprocess.CalledProcessError) as err:
+                failed += 1
+                outcome = f"failed: {err}"
+            finally:
+                os.close(treefd)
+            report(name, outcome)
+    finally:
+        os.close(cachefd)
+    return 1 if failed else 0
+
+
+def make_staging_directory(parentfd, prefix, uid, gid):
+    """A fresh, empty directory for the confined runtime user: created by
+    root beneath a pinned parent, then handed to the runtime user."""
+    for _attempt in range(16):
+        name = f"{prefix}{os.urandom(8).hex()}"
+        try:
+            os.mkdir(name, 0o700, dir_fd=parentfd)
+        except FileExistsError:
+            continue
+        fd = openat2(parentfd, name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        os.fchown(fd, uid, gid)
+        return name, fd
+    fail("could not create a staging directory")
+
+
+# Project restores stage here, beneath the data root and on the same
+# filesystem; generic verbs never reach it (GENERIC_PROTECTED_PATHS).
+RESTORE_STAGING_DIR = ".cocalc-confined-restore"
+
+
+def open_restore_staging_parent(rootfd):
+    try:
+        os.mkdir(RESTORE_STAGING_DIR, 0o711, dir_fd=rootfd)
+    except FileExistsError:
+        pass
+    fd = openat2(rootfd, RESTORE_STAGING_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o022:
+        os.close(fd)
+        fail("unsafe restore staging directory")
+    return fd
+
+
+def restore_project_confined(rootfd, destfd, profile_fd, program, delete, uid, gid, deadline,
+                             confined=None):
+    """Restore into a fresh staging directory, then merge it into the
+    destination with rsync, both confined.  The destination is the pinned
+    directory itself, so no symlink in it or above it leaves the jail."""
+    confined = confined or run_confined
+    parentfd = open_restore_staging_parent(rootfd)
+    name, stagefd = make_staging_directory(parentfd, "restore-", uid, gid)
+    try:
+        status = confined(
+            program,
+            [(stagefd, "/staging", True), (profile_fd, CONFINED_PROFILE_TARGET, False)],
+            deadline=deadline,
+        )
+        if status != 0:
+            raise subprocess.CalledProcessError(status, program[:1])
+        # Finding 015 on the confined path: the rustic step restores into an
+        # EMPTY staging directory, so the merge is the only place an existing
+        # file could be trusted by size and modification time (both are easy
+        # to keep while changing the bytes).  --checksum compares content and
+        # still leaves identical files in place; --ignore-times would rewrite
+        # every file.
+        merge = [*CONFINED_RSYNC, "--checksum", *(["--delete"] if delete else []), "--", "/staging/", "/home/"]
+        status = confined(
+            merge,
+            [(stagefd, "/staging", False), (destfd, "/home", True)],
+            deadline=deadline,
+            tolerate_skips=True,
+        )
+        if status != 0:
+            raise subprocess.CalledProcessError(status, merge[:1])
+    finally:
+        os.close(stagefd)
+        try:
+            remove_entry(parentfd, name, True, True)
+        finally:
+            os.close(parentfd)
+
+
+def restore_tree_confined(rootfd, path, profile_fd, program, uid, gid, deadline, confined=None):
+    """Whole-tree (RootFS) restore: confined into a fresh directory beside
+    the destination, which then replaces it.  File capabilities namespaced
+    to a mapped root (container images) are kept; host-global ones cannot be
+    written from the confinement."""
+    confined = confined or run_confined
+    parentfd, name = open_parent(rootfd, path)
+    stage_name, stagefd = make_staging_directory(parentfd, f".{name}.confined-", uid, gid)
+    try:
+        status = confined(
+            program,
+            [(stagefd, "/staging", True), (profile_fd, CONFINED_PROFILE_TARGET, False)],
+            deadline=deadline,
+            setfcap=True,
+        )
+        if status != 0:
+            raise subprocess.CalledProcessError(status, program[:1])
+        old = f".{name}.replaced-{os.urandom(8).hex()}"
+        try:
+            os.rename(name, old, src_dir_fd=parentfd, dst_dir_fd=parentfd)
+        except FileNotFoundError:
+            old = None
+        os.rename(stage_name, name, src_dir_fd=parentfd, dst_dir_fd=parentfd)
+        stage_name = None
+        if old is not None:
+            remove_entry(parentfd, old, True, True)
+    finally:
+        os.close(stagefd)
+        try:
+            if stage_name is not None:
+                remove_entry(parentfd, stage_name, True, True)
+        finally:
+            os.close(parentfd)
+
+
 def run_rustic(
     argv,
     allowed_roots=ALLOWED_ROOTS,
@@ -8590,6 +10332,7 @@ def run_rustic(
     profile_run_dir="/run/cocalc-rustic-profiles",
     profile_run_dir_uid=0,
     allow_loopback_rest=ALLOW_LOOPBACK_RUSTIC_REST,
+    confined=None,
 ):
     command, values = parse_rustic(argv)
     rootfd = open_root(values["root"], allowed_roots)
@@ -8613,6 +10356,11 @@ def run_rustic(
         profile_arg = profile_path[: -len(".toml")]
         rustic = select_privileged_rustic_binary(rustic_candidates)
         base = [rustic, "-P", profile_arg]
+        # Root's cache is pinned twice on purpose: the flag here, and
+        # RUSTIC_CACHE_DIR below (with HOME=/root as the last fallback). The
+        # flag conflicts with --no-cache, so it is left out when that is asked.
+        if not values["no-cache"]:
+            base += ["--cache-dir", "/root/.cache/rustic"]
         env = {
             "HOME": "/root",
             "LANG": "C.UTF-8",
@@ -8699,15 +10447,36 @@ def run_rustic(
                 raise subprocess.CalledProcessError(status, base)
             return
 
-        restore = ["restore"]
-        if values["no-cache"]:
-            restore.append("--no-cache")
-        if values["delete"]:
-            restore.append("--delete")
-        restore.extend([values["snapshot"], f"/proc/self/fd/{datafd}"])
-        status = invoke(restore)
-        if status != 0:
-            raise subprocess.CalledProcessError(status, base)
+        # Restores never run as root and never write into an existing tree:
+        # Rustic restores confined into a fresh staging directory (it fails,
+        # and would follow symlinks, in a tree it did not create).
+        uid, gid = runtime_user_ids()
+        profile_fd = os.open(profile_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            # Readable by the confined runtime user only through the jail.
+            os.fchown(profile_fd, 0, gid)
+            os.fchmod(profile_fd, 0o640)
+            program = [
+                rustic,
+                "-P",
+                CONFINED_PROFILE_TARGET[: -len(".toml")],
+                "restore",
+                "--no-cache",
+                "--numeric-id",
+                values["snapshot"],
+                "/staging",
+            ]
+            if command == "rustic-project-restore":
+                restore_project_confined(
+                    rootfd, datafd, profile_fd, program, values["delete"], uid, gid, deadline,
+                    confined=confined,
+                )
+            else:
+                restore_tree_confined(
+                    rootfd, values["path"], profile_fd, program, uid, gid, deadline, confined=confined
+                )
+        finally:
+            os.close(profile_fd)
     finally:
         if profile_path is not None:
             os.unlink(profile_path)
@@ -8878,6 +10647,553 @@ def ensure_private_root_directory(path, required_uid=0, mode=0o700):
         fail(f"unsafe privileged runtime directory: {path}")
 
 
+# normalize-rootfs changes an image tree as host root (finding 093).  The
+# tree's content is the image's, so every path in it is resolved against the
+# pinned tree as its root (RESOLVE_IN_ROOT: absolute and ".." symlinks stay
+# inside), never across a mount, and each mutation goes through a pinned fd
+# whose type, device and link count were checked first.  A refusal fails the
+# normalize; nothing falls back to a path-based operation.
+RESOLVE_IMAGE = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV
+# One component beneath a held directory: no symlink is followed, no mount crossed.
+RESOLVE_WALK = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV
+IMAGE_RESOLVE_ATTEMPTS = 8
+IMAGE_WALK_MAX_DEPTH = 256
+AT_EMPTY_PATH = 0x1000
+AT_SYMLINK_NOFOLLOW = 0x100
+NORMALIZE_REFUSED = "normalize-image-path-refused"
+NORMALIZE_SHELLS = ("/bin/bash", "/bin/sh")
+NORMALIZE_PACKAGE_MANAGERS = (
+    ("apt-get", "debian"),
+    ("dnf", "rhel"),
+    ("microdnf", "rhel"),
+    ("yum", "rhel"),
+    ("zypper", "sles"),
+)
+NORMALIZE_CA_PATHS = (
+    ("etc/ssl/certs", stat.S_IFDIR),
+    ("etc/ssl/cert.pem", stat.S_IFREG),
+    ("etc/pki/tls/certs/ca-bundle.crt", stat.S_IFREG),
+    ("etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", stat.S_IFREG),
+    ("etc/ssl/ca-bundle.pem", stat.S_IFREG),
+)
+NORMALIZE_GLIBC_PATHS = (
+    "lib64/ld-linux-x86-64.so.2",
+    "lib/x86_64-linux-gnu/libc.so.6",
+    "lib/ld-linux-aarch64.so.1",
+    "lib64/ld-linux-aarch64.so.1",
+    "lib/aarch64-linux-gnu/libc.so.6",
+)
+APT_STATE_TREES = ("var/lib/apt/lists", "var/cache/apt/archives")
+APT_STATE_DIRS = (
+    ("var/lib/apt/lists", 0o755),
+    ("var/lib/apt/lists/auxfiles", 0o755),
+    ("var/cache/apt/archives", 0o755),
+    ("var/lib/apt/lists/partial", 0o700),
+    ("var/cache/apt/archives/partial", 0o700),
+)
+
+
+class NormalizeRefused(ValueError):
+    """A stable SECURITY_DENY line; detail names a path inside the image only."""
+
+    def __init__(self, code, rel, reason):
+        # ascii() escapes newlines and control bytes in image names, so
+        # the line stays one record.
+        super().__init__(f"SECURITY_DENY code={code} detail={ascii(rel)[1:-1]}: {reason}")
+        self.code = code
+
+
+class NormalizePreflightFailed(Exception):
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
+
+
+class ImageTree:
+    """The pinned image root: its device, and once inventoried, how many
+    links inside the tree each multiply linked nondirectory has."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self.dev = os.fstat(fd).st_dev
+        self.links = None
+        self.changed = set()
+
+
+def image_resolve(tree, rel, flags, mode=0):
+    """openat2 rel with the pinned tree as its root.  Missing paths raise
+    FileNotFoundError or NotADirectoryError; everything else refuses."""
+    for _attempt in range(IMAGE_RESOLVE_ATTEMPTS):
+        try:
+            return openat2(tree.fd, rel, flags | os.O_CLOEXEC, mode, resolve=RESOLVE_IMAGE)
+        except (FileNotFoundError, NotADirectoryError):
+            raise
+        except OSError as err:
+            if err.errno == errno.EAGAIN:
+                continue
+            if err.errno in (errno.ENOSYS, errno.EINVAL):
+                raise NormalizeRefused("normalize-openat2-unavailable", rel, os.strerror(err.errno)) from None
+            raise NormalizeRefused(NORMALIZE_REFUSED, rel, os.strerror(err.errno)) from None
+    raise NormalizeRefused(NORMALIZE_REFUSED, rel, "resolution kept racing")
+
+
+def image_check(tree, fd, rel, kind=None):
+    info = os.fstat(fd)
+    if info.st_dev != tree.dev:
+        raise NormalizeRefused(NORMALIZE_REFUSED, rel, "on another filesystem")
+    if kind is not None and stat.S_IFMT(info.st_mode) != kind:
+        raise NormalizeRefused(NORMALIZE_REFUSED, rel, "unexpected file type")
+    return info
+
+
+def image_open(tree, rel, flags, kind=None):
+    fd = image_resolve(tree, rel, flags)
+    try:
+        return fd, image_check(tree, fd, rel, kind)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def image_stat(tree, rel):
+    """What rel resolves to inside the tree (symlinks followed inside it), or None."""
+    try:
+        fd, info = image_open(tree, rel, O_PATH)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    os.close(fd)
+    return info
+
+
+def image_executable(tree, rel):
+    info = image_stat(tree, rel)
+    return info is not None and stat.S_ISREG(info.st_mode) and bool(info.st_mode & 0o111)
+
+
+def image_probe(tree):
+    """The facts the old shell probes read, resolved inside the image."""
+    shell = next((path for path in NORMALIZE_SHELLS if image_executable(tree, path.lstrip("/"))), None)
+    if shell is None:
+        raise NormalizeRefused("rootfs-shell-missing", ".", "no executable bin/bash or bin/sh")
+    sudo_present = image_executable(tree, "usr/bin/sudo") or image_executable(tree, "bin/sudo")
+    ca_present = False
+    for rel, kind in NORMALIZE_CA_PATHS:
+        info = image_stat(tree, rel)
+        if info is not None and stat.S_IFMT(info.st_mode) == kind:
+            ca_present = True
+            break
+    distro_family, package_manager = "unknown", "none"
+    for name, family in NORMALIZE_PACKAGE_MANAGERS:
+        if image_executable(tree, f"usr/bin/{name}") or image_executable(tree, f"bin/{name}"):
+            distro_family, package_manager = family, name
+            break
+    if not any(image_stat(tree, rel) is not None for rel in NORMALIZE_GLIBC_PATHS):
+        raise NormalizePreflightFailed("rootfs preflight failed: glibc is required", 43)
+    if (not sudo_present or not ca_present) and package_manager == "none":
+        raise NormalizePreflightFailed(
+            "rootfs preflight failed: startup bootstrap requires sudo and CA certificates, but this image has neither a supported package manager nor the required packages preinstalled",
+            44,
+        )
+    return {
+        "ok": True,
+        "distro_family": distro_family,
+        "package_manager": package_manager,
+        "shell": shell,
+        "glibc": True,
+        "sudo_present": sudo_present,
+        "ca_certificates_present": ca_present,
+    }
+
+
+def fchown_pinned(fd, uid, gid):
+    """Change the owner of exactly the inode fd pins (O_PATH fds included;
+    a symlink itself, never its target)."""
+    if LIBC.fchownat(ctypes.c_int(fd), b"", ctypes.c_uint(uid), ctypes.c_uint(gid), AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def chmod_pinned(fd, mode):
+    # The magic link names the pinned inode, which is never a symlink here.
+    os.chmod(f"/proc/self/fd/{fd}", mode)
+
+
+def image_split(rel):
+    parent, _, name = rel.rpartition("/")
+    return parent or ".", name
+
+
+def image_ensure_dir(tree, rel, owner, mode=0o755):
+    """mkdir -p inside the image.  Existing components resolve inside the
+    tree; only a directory created here is given owner and mode."""
+    parts = rel.split("/")
+    for index in range(len(parts)):
+        sub = "/".join(parts[: index + 1])
+        try:
+            fd, _info = image_open(tree, sub, O_PATH | os.O_DIRECTORY, stat.S_IFDIR)
+            os.close(fd)
+            continue
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        parent, name = image_split(sub)
+        parentfd, _info = image_open(tree, parent, os.O_RDONLY | os.O_DIRECTORY, stat.S_IFDIR)
+        try:
+            try:
+                os.mkdir(name, 0o700, dir_fd=parentfd)
+            except FileExistsError:
+                # A dangling symlink or a non-directory is in the way.
+                raise NormalizeRefused(NORMALIZE_REFUSED, sub, "not a directory") from None
+            fd = image_open_child(parentfd, name, os.O_RDONLY | os.O_DIRECTORY, sub)
+            try:
+                image_check(tree, fd, sub, stat.S_IFDIR)
+                fchown_pinned(fd, *owner)
+                os.fchmod(fd, mode)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parentfd)
+
+
+def image_chmod_dir(tree, rel, mode):
+    """chmod an existing directory resolved inside the tree; absent is fine."""
+    try:
+        fd, _info = image_open(tree, rel, os.O_RDONLY | os.O_DIRECTORY, stat.S_IFDIR)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def image_remove_tree(tree, parentfd, name, rel, depth=0):
+    if depth > IMAGE_WALK_MAX_DEPTH:
+        raise NormalizeRefused(NORMALIZE_REFUSED, rel, "too deep")
+    fd = image_open_child(parentfd, name, os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK, rel)
+    try:
+        image_check(tree, fd, rel, stat.S_IFDIR)
+        for child in os.listdir(fd):
+            info = os.stat(child, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                image_remove_tree(tree, fd, child, f"{rel}/{child}", depth + 1)
+            else:
+                os.unlink(child, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=parentfd)
+
+
+def image_replace_with_symlink(tree, rel, target, owner):
+    """ln -snf target rel, where rel's parent resolves inside the tree and
+    rel itself is never followed.  A host-root link ends with owner (as
+    own_root_links does where the parent is not itself a symlink)."""
+    parent, name = image_split(rel)
+    parentfd, _info = image_open(tree, parent, os.O_RDONLY | os.O_DIRECTORY, stat.S_IFDIR)
+    try:
+        try:
+            info = os.stat(name, dir_fd=parentfd, follow_symlinks=False)
+        except FileNotFoundError:
+            info = None
+        if not (info is not None and stat.S_ISLNK(info.st_mode) and os.readlink(name, dir_fd=parentfd) == target):
+            if info is not None and stat.S_ISDIR(info.st_mode):
+                image_remove_tree(tree, parentfd, name, rel)
+            elif info is not None:
+                os.unlink(name, dir_fd=parentfd)
+            os.symlink(target, name, dir_fd=parentfd)
+        fd = image_open_child(parentfd, name, O_PATH | os.O_NOFOLLOW, rel)
+        try:
+            link = image_check(tree, fd, rel, stat.S_IFLNK)
+            if link.st_uid == 0 or link.st_gid == 0:
+                set_pinned_owner(tree, fd, link, rel, *owner)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parentfd)
+
+
+def image_empty_file(tree, rel, mode, owner):
+    """The equivalent of ': >rel; chmod mode rel' without truncating anything
+    before it is known to be a singly linked regular file in the tree."""
+    parent, name = image_split(rel)
+    parentfd, _info = image_open(tree, parent, os.O_RDONLY | os.O_DIRECTORY, stat.S_IFDIR)
+    try:
+        try:
+            pathfd = image_open_child(parentfd, name, O_PATH | os.O_NOFOLLOW, rel)
+        except FileNotFoundError:
+            fd = image_open_child(parentfd, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, rel, mode)
+            try:
+                image_check(tree, fd, rel, stat.S_IFREG)
+                fchown_pinned(fd, *owner)
+                os.fchmod(fd, mode)
+            finally:
+                os.close(fd)
+            return
+        try:
+            info = image_check(tree, pathfd, rel, stat.S_IFREG)
+            if info.st_size == 0 and stat.S_IMODE(info.st_mode) == mode:
+                return
+            if info.st_nlink != 1:
+                raise NormalizeRefused(NORMALIZE_REFUSED, rel, "hard linked")
+            fd = os.open(f"/proc/self/fd/{pathfd}", os.O_WRONLY | os.O_NOCTTY | os.O_CLOEXEC)
+        finally:
+            os.close(pathfd)
+        try:
+            again = os.fstat(fd)
+            if (again.st_dev, again.st_ino) != (info.st_dev, info.st_ino) or again.st_nlink != 1:
+                raise NormalizeRefused(NORMALIZE_REFUSED, rel, "changed while opening")
+            os.ftruncate(fd, 0)
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parentfd)
+
+
+def walk_image_tree(tree, dirfd, rel, visit, depth=0):
+    """Visit every entry beneath the held directory dirfd.  Each entry is
+    opened without following it, beneath dirfd, on the tree's device, and
+    must still be the inode lstat saw; visit gets that pinned fd."""
+    if depth > IMAGE_WALK_MAX_DEPTH:
+        raise NormalizeRefused(NORMALIZE_REFUSED, rel, "too deep")
+    for name in os.listdir(dirfd):
+        child = name if rel == "." else f"{rel}/{name}"
+        seen = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+        if seen.st_dev != tree.dev:
+            raise NormalizeRefused(NORMALIZE_REFUSED, child, "on another filesystem")
+        directory = stat.S_ISDIR(seen.st_mode)
+        flags = (os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK) if directory else (O_PATH | os.O_NOFOLLOW)
+        try:
+            fd = image_open_child(dirfd, name, flags, child)
+        except FileNotFoundError:
+            raise NormalizeRefused(NORMALIZE_REFUSED, child, "changed during the walk") from None
+        try:
+            info = image_check(tree, fd, child, stat.S_IFMT(seen.st_mode))
+            if info.st_ino != seen.st_ino:
+                raise NormalizeRefused(NORMALIZE_REFUSED, child, "changed during the walk")
+            visit(fd, info, child)
+            if directory:
+                walk_image_tree(tree, fd, child, visit, depth + 1)
+        finally:
+            os.close(fd)
+
+
+def image_open_child(parentfd, name, flags, rel, mode=0):
+    """One component beneath a held directory; a missing one raises
+    FileNotFoundError, anything else refuses."""
+    try:
+        return openat2(parentfd, name, flags | os.O_CLOEXEC, mode, resolve=RESOLVE_WALK)
+    except FileNotFoundError:
+        raise
+    except OSError as err:
+        raise NormalizeRefused(NORMALIZE_REFUSED, rel, os.strerror(err.errno)) from None
+
+
+def image_open_root(tree):
+    fd, _info = image_open(tree, ".", os.O_RDONLY | os.O_DIRECTORY, stat.S_IFDIR)
+    return fd
+
+
+def inventory_image_links(tree):
+    """Count each multiply linked nondirectory's links inside the tree.  A
+    link count above that means a link outside it: refuse before any change."""
+    seen = {}
+    nlinks = {}
+
+    def count(_fd, info, _rel):
+        if not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
+            key = (info.st_dev, info.st_ino)
+            seen[key] = seen.get(key, 0) + 1
+            nlinks[key] = info.st_nlink
+
+    rootfd = image_open_root(tree)
+    try:
+        walk_image_tree(tree, rootfd, ".", count)
+    finally:
+        os.close(rootfd)
+    for key, links in seen.items():
+        if nlinks[key] != links:
+            raise NormalizeRefused(NORMALIZE_REFUSED, ".", "a file is hard linked outside the image")
+    tree.links = seen
+
+
+def image_claim_inode(tree, info, rel):
+    """True when this pinned inode should be changed now: once per inode,
+    and a multiply linked one only while all its links are in the tree."""
+    if stat.S_ISDIR(info.st_mode) or info.st_nlink == 1:
+        return True
+    key = (info.st_dev, info.st_ino)
+    if tree.links is None or tree.links.get(key) != info.st_nlink:
+        raise NormalizeRefused(NORMALIZE_REFUSED, rel, "hard linked outside the image")
+    if key in tree.changed:
+        return False
+    tree.changed.add(key)
+    return True
+
+
+def set_pinned_owner(tree, fd, info, rel, uid, gid):
+    # Fresh at the change: the link count, owner and mode the claim and the
+    # chown act on are read from the pinned fd now, not when it was opened.
+    # (A writer racing after this check is outside the model: nothing but
+    # this helper writes an image tree while it is being normalized.)
+    fresh = os.fstat(fd)
+    if (fresh.st_dev, fresh.st_ino, stat.S_IFMT(fresh.st_mode)) != (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)):
+        raise NormalizeRefused(NORMALIZE_REFUSED, rel, "changed during the walk")
+    info = fresh
+    if (info.st_uid, info.st_gid) == (uid, gid) or not image_claim_inode(tree, info, rel):
+        return
+    fchown_pinned(fd, uid, gid)
+    # chown clears setuid/setgid; put them back as the old remap did.
+    if not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o6000:
+        chmod_pinned(fd, stat.S_IMODE(info.st_mode))
+
+
+def parse_id_map(text):
+    ranges = []
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if len(parts) != 3 or not all(part.isdigit() for part in parts):
+            fail("unexpected rootless podman id map")
+        ranges.append(tuple(int(part) for part in parts))
+    if not ranges:
+        fail("missing rootless podman id map")
+    return ranges
+
+
+def rootfs_id_mapper(ranges, runtime_id, ownership_source):
+    """The old to-canonical pass followed by its to-host pass, as one
+    function of an inode's current id (both passes were per inode)."""
+    if ownership_source not in ("keep-id", "oci-extract"):
+        fail("unsupported RootFS ownership source")
+
+    def host_to_intermediate(identifier):
+        for ns_start, host_start, length in ranges:
+            if host_start <= identifier < host_start + length:
+                return ns_start + (identifier - host_start)
+        return None
+
+    def intermediate_to_host(identifier):
+        for ns_start, host_start, length in ranges:
+            if ns_start <= identifier < ns_start + length:
+                return host_start + (identifier - ns_start)
+        fail(f"id {identifier} is not covered by the rootless podman map; the host subuid/subgid allocation is too small for this image")
+
+    def to_canonical(identifier):
+        intermediate = host_to_intermediate(identifier)
+        if intermediate is None or ownership_source == "oci-extract":
+            return identifier if intermediate is None else intermediate
+        if intermediate == 0:
+            return runtime_id
+        if 0 < intermediate <= runtime_id:
+            return intermediate - 1
+        return intermediate
+
+    def to_host(identifier):
+        intermediate = host_to_intermediate(identifier)
+        if intermediate is None:
+            intermediate = identifier
+        if intermediate < runtime_id:
+            intermediate += 1
+        elif intermediate == runtime_id:
+            intermediate = 0
+        return intermediate_to_host(intermediate)
+
+    return lambda identifier: to_host(to_canonical(identifier))
+
+
+def remap_image_ids(tree, uid_ranges, gid_ranges, ownership_source, runtime_id=2001):
+    map_uid = rootfs_id_mapper(uid_ranges, runtime_id, ownership_source)
+    map_gid = rootfs_id_mapper(gid_ranges, runtime_id, ownership_source)
+    if tree.links is None:
+        inventory_image_links(tree)
+    tree.changed = set()
+
+    def remap(fd, info, rel):
+        set_pinned_owner(tree, fd, info, rel, map_uid(info.st_uid), map_gid(info.st_gid))
+
+    rootfd = image_open_root(tree)
+    try:
+        remap(rootfd, os.fstat(rootfd), ".")
+        walk_image_tree(tree, rootfd, ".", remap)
+    finally:
+        os.close(rootfd)
+
+
+def normalize_apt_state(tree, owner):
+    """The apt state trees go to the container root, then the partial dirs
+    apt needs exist with the modes apt expects."""
+
+    def own(fd, info, rel):
+        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+            raise NormalizeRefused(NORMALIZE_REFUSED, rel, "special file in apt state")
+        set_pinned_owner(tree, fd, info, rel, *owner)
+
+    if tree.links is None:
+        inventory_image_links(tree)
+    tree.changed = set()
+    for rel in APT_STATE_TREES:
+        parent, name = image_split(rel)
+        try:
+            parentfd, _info = image_open(tree, parent, os.O_RDONLY | os.O_DIRECTORY, stat.S_IFDIR)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        try:
+            try:
+                info = os.stat(name, dir_fd=parentfd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            try:
+                fd = image_open_child(parentfd, name, os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK, rel)
+            except FileNotFoundError:
+                raise NormalizeRefused(NORMALIZE_REFUSED, rel, "changed during the walk") from None
+            try:
+                top = image_check(tree, fd, rel, stat.S_IFDIR)
+                if top.st_ino != info.st_ino:
+                    raise NormalizeRefused(NORMALIZE_REFUSED, rel, "changed during the walk")
+                own(fd, top, rel)
+                walk_image_tree(tree, fd, rel, own)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parentfd)
+    for rel, _mode in APT_STATE_DIRS:
+        image_ensure_dir(tree, rel, owner)
+    for rel, mode in APT_STATE_DIRS:
+        image_chmod_dir(tree, rel, mode)
+
+
+def normalize_image_layout(tree, owner):
+    """The directories, links and marker files every project image needs."""
+    for rel in ("home", "home/user", "tmp", "var/tmp", "run", "etc", "var"):
+        image_ensure_dir(tree, rel, owner)
+    for rel in ("tmp", "var/tmp"):
+        image_chmod_dir(tree, rel, 0o1777)
+    tree.changed = set()
+    image_replace_with_symlink(tree, "var/run", "/run", owner)
+    image_replace_with_symlink(tree, "etc/mtab", "/proc/mounts", owner)
+    image_empty_file(tree, "run/podman-init", 0o755, owner)
+    image_empty_file(tree, "run/.containerenv", 0o644, owner)
+
+
+def normalize_image_tree(tree, ownership_source, skip_bridge, read_id_maps, owner):
+    """Everything normalize-rootfs does to the tree as host root, in order.
+    Returns the probe result the caller prints."""
+    result = image_probe(tree)
+    # Before any change, on both paths: every multiply linked nondirectory
+    # has all its links inside the tree.
+    inventory_image_links(tree)
+    if not skip_bridge:
+        uid_ranges, gid_ranges = read_id_maps()
+        remap_image_ids(tree, uid_ranges, gid_ranges, ownership_source)
+    normalize_image_layout(tree, owner)
+    if not skip_bridge and result["package_manager"] == "apt-get":
+        normalize_apt_state(tree, owner)
+    return result
+
+
 def run_normalize_rootfs(
     argv,
     allowed_roots=ALLOWED_ROOTS,
@@ -8924,16 +11240,46 @@ def run_normalize_rootfs(
             stdin=subprocess.DEVNULL,
         )
         mounted = True
-        args = [
-            "/usr/local/sbin/cocalc-runtime-storage",
-            "_normalize-rootfs-anchored",
-            "--ownership-source",
-            ownership_source,
-        ]
-        if "--skip-ownership-bridge" in flags:
-            args.append("--skip-ownership-bridge")
-        args.extend(["--podman-user", podman_user, mountpoint])
-        subprocess.run(args, check=True, stdin=subprocess.DEVNULL)
+        wrapper = "/usr/local/sbin/cocalc-runtime-storage"
+        skip_bridge = "--skip-ownership-bridge" in flags
+
+        def read_id_maps():
+            maps = []
+            for kind in ("uid", "gid"):
+                output = subprocess.run(
+                    [wrapper, "_normalize-rootfs-idmap", "--podman-user", podman_user, kind],
+                    check=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                ).stdout
+                maps.append(parse_id_map(output))
+            return maps
+
+        owner = container_root_ids()
+        if 0 in owner:
+            fail("the container root must not be host root")
+        result = normalize_image_tree(ImageTree(datafd), ownership_source, skip_bridge, read_id_maps, owner)
+        if not skip_bridge:
+            # Setuid helpers and sudo go back to the container root inside a
+            # rootless container, where host paths cannot be reached.
+            subprocess.run(
+                [
+                    wrapper,
+                    "_normalize-rootfs-setid",
+                    "--podman-user",
+                    podman_user,
+                    "--shell",
+                    result["shell"],
+                    mountpoint,
+                ],
+                check=True,
+                stdin=subprocess.DEVNULL,
+            )
+        own_root_links(datafd, owner)
+        # A newly normalized image never keeps host-global capabilities.
+        image_caps_preflight(datafd, deadline=time.monotonic() + RUSTIC_MAX_RUNTIME_SECONDS, force=True)
+        print(json.dumps(result, separators=(",", ":")), flush=True)
     finally:
         if mounted:
             subprocess.run(
@@ -9043,7 +11389,6 @@ def parse_uint(value, name, maximum=(2**53 - 1)):
 # the per-project dirs are root-owned 0710 with the runtime group, so the
 # runtime user can reach the views to hand them to Podman but can't rename or
 # replace what this helper mounts on, and the view uid can't enter at all.
-RUNTIME_USER = "__RUNTIME_USER__"
 PROJECT_VIEW_ROOT = "/run/cocalc/project-views"
 # Serializes every change beneath PROJECT_VIEW_ROOT (mounts, unmounts, gc and
 # idmapped overlay uppers), so a check for an existing mount and the mount
@@ -9091,10 +11436,8 @@ PROJECT_HOME_RE = re.compile(r"project-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 
 
 def runtime_ids():
-    import pwd
-
-    entry = pwd.getpwnam(RUNTIME_USER)
-    return entry.pw_uid, entry.pw_gid
+    # the stricter check (unknown user or uid/gid 0 is a failure)
+    return runtime_user_ids()
 
 
 def validate_project_id(value):
@@ -9497,7 +11840,377 @@ def mount_idmapped_upper(project_id, upperfd, workfd, view_uid):
                 os.close(fd)
 
 
-def run(argv, allowed_roots=ALLOWED_ROOTS, rustic_candidates=None):
+def runtime_user_ids(user=RUNTIME_USER):
+    try:
+        entry = pwd.getpwnam(user)
+    except KeyError:
+        fail(f"runtime user is unknown: {user!r}")
+    if entry.pw_uid == 0 or entry.pw_gid == 0:
+        fail("runtime user must not be root")
+    return entry.pw_uid, entry.pw_gid
+
+
+def subordinate_ranges(path, user, uid):
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    ranges = []
+    for line in lines:
+        parts = line.strip().split(":")
+        if len(parts) != 3 or parts[0] not in (user, str(uid)):
+            continue
+        if all(re.fullmatch(r"[0-9]{1,10}", part) for part in parts[1:]):
+            ranges.append((int(parts[1]), int(parts[2])))
+    return ranges
+
+
+def owner_policy(user=RUNTIME_USER, subid_files=SUBID_FILES):
+    """Ids that generic chown may assign: the runtime user, its subordinate
+    ranges (container root and project ranges) and the R1 project ids."""
+    uid, gid = runtime_user_ids(user)
+    project = (PROJECT_RUNTIME_ID_START, PROJECT_RUNTIME_ID_COUNT)
+    return {
+        "uid": [(uid, 1), project, *subordinate_ranges(subid_files[0], user, uid)],
+        "gid": [(gid, 1), project, *subordinate_ranges(subid_files[1], user, uid)],
+    }
+
+
+def parse_owner_id(value, name, ranges):
+    if not re.fullmatch(r"[0-9]{1,10}", value):
+        fail(f"{name} must be a non-negative integer")
+    result = int(value)
+    if result == 0 or not any(start <= result < start + count for start, count in ranges):
+        fail(f"{name} {result} is not an allowed owner")
+    return result
+
+
+def parse_mode(value, root, sticky_roots=STICKY_ROOTS):
+    if not re.fullmatch(r"[0-7]{3,4}", value):
+        fail(f"mode must be 3 or 4 octal digits: {value!r}")
+    mode = int(value, 8)
+    if mode & 0o6000:
+        fail(f"setuid and setgid modes are not allowed: {value!r}")
+    if mode & 0o1000 and root not in sticky_roots:
+        fail(f"the sticky bit is only allowed beneath scratch: {value!r}")
+    return mode
+
+
+def check_generic_path(root, path, command, generic_roots):
+    if root not in generic_roots:
+        fail(f"root is not allowed: {root!r}")
+    only = GENERIC_ONLY_PATHS.get(root)
+    if only is not None and (path not in only[0] or command not in only[1]):
+        fail(f"{command} of this path is not allowed beneath {root}: {path!r}")
+    if path == "." and root in GENERIC_FIXED_ROOTS:
+        fail(f"{command} of {root} itself is not allowed")
+    for protected in GENERIC_PROTECTED_PATHS.get(root, ()):
+        if path == protected or path.startswith(protected + "/"):
+            fail(f"path is protected: {path!r}")
+        if command in TREE_COMMANDS and (path == "." or protected.startswith(path + "/")):
+            fail(f"path contains a protected path: {path!r}")
+
+
+def open_single_link(rootfd, path):
+    # A second hard link would let a path outside a protected subtree reach
+    # an inode inside it.
+    fd = open_existing(rootfd, path)
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) and info.st_nlink != 1:
+        os.close(fd)
+        fail(f"path has more than one hard link: {path!r}")
+    return fd
+
+
+def btrfs_ioc(direction, nr, size):
+    return (direction << 30) | (size << 16) | (0x94 << 8) | nr
+
+
+# btrfs takes only the command shapes callers use.  Every path operand is
+# pinned beneath BTRFS_ROOTS without following symlinks and must be on btrfs.
+# Subvolume create, snapshot and delete and the ro property are ioctls on the
+# pinned descriptors (btrfs-progs re-resolves some of these paths by name);
+# the remaining shapes run btrfs-progs on /proc/self/fd/N.
+BTRFS_ROOTS = ("/mnt/cocalc", "/mnt/cocalc-scratch")
+BTRFS_SUPER_MAGIC = 0x9123683E
+BTRFS_FIRST_FREE_OBJECTID = 256
+BTRFS_SUBVOL_RDONLY = 1 << 1
+BTRFS_NAME_MAX = 255
+BTRFS_IOC_SUBVOL_CREATE = btrfs_ioc(1, 14, 4096)
+BTRFS_IOC_SNAP_DESTROY = btrfs_ioc(1, 15, 4096)
+BTRFS_IOC_SNAP_CREATE_V2 = btrfs_ioc(1, 23, 4096)
+BTRFS_IOC_SUBVOL_GETFLAGS = btrfs_ioc(2, 25, 8)
+BTRFS_IOC_SUBVOL_SETFLAGS = btrfs_ioc(1, 26, 8)
+BTRFS_EXECUTABLE = "/usr/bin/btrfs"
+MKFS_IMAGE_ROOT = "/var/lib/cocalc"
+MKFS_IMAGES = {"btrfs.img", "cocalc.img"}
+
+
+def is_qgroup_id(value):
+    # Only a project's quota group, never a subvolume's own (level 0).
+    return re.fullmatch(r"1/[0-9]{1,15}", value) is not None
+
+
+def parse_btrfs(argv):
+    """Return (action, operands) for an allowed btrfs command line.  Operands
+    are literal strings or (kind, path): "dir" an existing directory, "new" a
+    name to create, "dest" a snapshot destination, "old" a name to delete."""
+
+    def dirs(*paths):
+        return [("dir", path) for path in paths]
+
+    match argv:
+        case ["subvolume", "create", path]:
+            return "create", [("new", path)]
+        case ["subvolume", "snapshot", "-r", source, dest]:
+            return "snapshot-ro", [("dir", source), ("dest", dest)]
+        case ["subvolume", "snapshot", source, dest]:
+            return "snapshot", [("dir", source), ("dest", dest)]
+        case ["subvolume", "delete", path]:
+            return "delete", [("old", path)]
+        case ["property", "get", "-ts", path, "ro"]:
+            return "get-ro", dirs(path)
+        case ["property", "set", "-ts", path, "ro", ("true" | "false") as value]:
+            return "set-ro", [*dirs(path), value]
+        case ["subvolume", "show", path] | ["subvolume", "list", path]:
+            return "exec", [*argv[:2], *dirs(path)]
+        case ["subvolume", "list", ("-o" | "-u") as flag, path]:
+            return "exec", ["subvolume", "list", flag, *dirs(path)]
+        case ["filesystem", ("show" | "sync") as sub, path]:
+            return "exec", ["filesystem", sub, *dirs(path)]
+        case ["filesystem", "usage", "-b", path] | ["filesystem", "du", "-s", path]:
+            return "exec", [*argv[:3], *dirs(path)]
+        case ["qgroup", "show", *flags, path] if len(flags) <= 3 and all(
+            re.fullmatch(r"-[pcreFf]{1,6}|--raw|--sync", flag) for flag in flags
+        ):
+            return "exec", ["qgroup", "show", *flags, *dirs(path)]
+        case ["qgroup", ("create" | "destroy") as sub, group, path] if is_qgroup_id(group):
+            return "exec", ["qgroup", sub, group, *dirs(path)]
+        case ["qgroup", "assign", "--no-rescan", source, group, path] if is_qgroup_id(group):
+            return "exec", ["qgroup", "assign", "--no-rescan", *dirs(source), group, *dirs(path)]
+        case ["qgroup", "limit", size, target, path] if re.fullmatch(
+            r"[0-9]{1,20}[KMGTPEkmgtpe]?|none", size
+        ):
+            target_operand = target if is_qgroup_id(target) else ("dir", target)
+            return "exec", ["qgroup", "limit", size, target_operand, *dirs(path)]
+        case ["quota", "enable", "--simple", path] | ["quota", "disable", path]:
+            return "exec", [*argv[:-1], *dirs(path)]
+    fail(f"btrfs command is not allowed: {' '.join(argv[:3])!r}")
+
+
+def btrfs_root_and_rel(path, roots):
+    if not path.startswith("/"):
+        fail(f"btrfs path must be absolute: {path!r}")
+    for root in roots:
+        if path == root:
+            return root, "."
+        if path.startswith(root + "/"):
+            rel = path[len(root) + 1 :]
+            validate_relative(rel)
+            return root, rel
+    fail(f"btrfs path is not allowed: {path!r}")
+
+
+def require_btrfs(fd, path):
+    buf = ctypes.create_string_buffer(512)
+    if LIBC.fstatfs(fd, buf) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), path)
+    if ctypes.c_long.from_buffer(buf).value & 0xFFFFFFFF != BTRFS_SUPER_MAGIC:
+        fail(f"Not a Btrfs filesystem: {path!r}")
+
+
+def open_btrfs_directory(path, roots):
+    root, rel = btrfs_root_and_rel(path, roots)
+    rootfd = open_root(root, set(roots))
+    try:
+        fd = openat2(rootfd, rel, os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK | os.O_CLOEXEC)
+    finally:
+        os.close(rootfd)
+    try:
+        require_btrfs(fd, path)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def open_btrfs_parent(path, roots):
+    root, rel = btrfs_root_and_rel(path, roots)
+    if rel == ".":
+        fail(f"btrfs path needs a parent beneath {root}: {path!r}")
+    parent, _, name = rel.rpartition("/")
+    if len(os.fsencode(name)) > BTRFS_NAME_MAX:
+        fail(f"btrfs name is too long: {path!r}")
+    return open_btrfs_directory(root if not parent else f"{root}/{parent}", roots), name
+
+
+def btrfs_vol_args(name, fd=0, flags=None):
+    # struct btrfs_ioctl_vol_args (fd, name[4088]) or, with flags,
+    # btrfs_ioctl_vol_args_v2 (fd, transid, flags, unused[4], name[4040]).
+    args = bytearray(4096)
+    encoded = os.fsencode(name)
+    if flags is None:
+        struct.pack_into("q", args, 0, fd)
+        args[8 : 8 + len(encoded)] = encoded
+    else:
+        struct.pack_into("qQQ", args, 0, fd, 0, flags)
+        args[56 : 56 + len(encoded)] = encoded
+    return args
+
+
+def require_subvolume(info, path):
+    if not stat.S_ISDIR(info.st_mode) or info.st_ino != BTRFS_FIRST_FREE_OBJECTID:
+        fail(f"Not a Btrfs subvolume: {path!r}")
+
+
+def run_btrfs(argv, roots=BTRFS_ROOTS, executable=BTRFS_EXECUTABLE):
+    action, operands = parse_btrfs(argv)
+    fds = []
+
+    def pin(path):
+        fd = open_btrfs_directory(path, roots)
+        fds.append(fd)
+        return fd
+
+    def pin_parent(path):
+        fd, name = open_btrfs_parent(path, roots)
+        fds.append(fd)
+        return fd, name
+
+    try:
+        if action == "create":
+            path = operands[0][1]
+            parentfd, name = pin_parent(path)
+            fcntl.ioctl(parentfd, BTRFS_IOC_SUBVOL_CREATE, btrfs_vol_args(name))
+            print(f"Create subvolume '{path}'")
+        elif action in ("snapshot", "snapshot-ro"):
+            source, dest = operands[0][1], operands[1][1]
+            sourcefd = pin(source)
+            require_subvolume(os.fstat(sourcefd), source)
+            parentfd, name = pin_parent(dest)
+            try:
+                info = os.stat(name, dir_fd=parentfd, follow_symlinks=False)
+            except FileNotFoundError:
+                info = None
+            if info is not None:
+                if not stat.S_ISDIR(info.st_mode):
+                    fail(f"snapshot destination exists: {dest!r}")
+                # As btrfs-progs: an existing directory receives the snapshot
+                # under the source's name.
+                parentfd = openat2(parentfd, name, os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK | os.O_CLOEXEC)
+                fds.append(parentfd)
+                name = source.rstrip("/").rpartition("/")[2]
+            flags = BTRFS_SUBVOL_RDONLY if action == "snapshot-ro" else 0
+            fcntl.ioctl(parentfd, BTRFS_IOC_SNAP_CREATE_V2, btrfs_vol_args(name, sourcefd, flags))
+            kind = "a readonly snapshot" if flags else "a snapshot"
+            print(f"Create {kind} of '{source}' in '{dest}'")
+        elif action == "delete":
+            path = operands[0][1]
+            parentfd, name = pin_parent(path)
+            require_subvolume(os.stat(name, dir_fd=parentfd, follow_symlinks=False), path)
+            # The kernel looks the name up in the pinned parent; a symlink
+            # there is not a subvolume.
+            fcntl.ioctl(parentfd, BTRFS_IOC_SNAP_DESTROY, btrfs_vol_args(name))
+            print(f"Delete subvolume (no-commit): '{path}'")
+        elif action in ("get-ro", "set-ro"):
+            path = operands[0][1]
+            fd = pin(path)
+            require_subvolume(os.fstat(fd), path)
+            buf = bytearray(8)
+            fcntl.ioctl(fd, BTRFS_IOC_SUBVOL_GETFLAGS, buf)
+            flags = struct.unpack("Q", buf)[0]
+            if action == "get-ro":
+                print(f"ro={'true' if flags & BTRFS_SUBVOL_RDONLY else 'false'}")
+            else:
+                if operands[1] == "true":
+                    flags |= BTRFS_SUBVOL_RDONLY
+                else:
+                    flags &= ~BTRFS_SUBVOL_RDONLY
+                fcntl.ioctl(fd, BTRFS_IOC_SUBVOL_SETFLAGS, bytearray(struct.pack("Q", flags)))
+        else:
+            args = [executable]
+            for operand in operands:
+                args.append(operand if isinstance(operand, str) else f"/proc/self/fd/{pin(operand[1])}")
+            sys.stdout.flush()
+            return subprocess.run(args, pass_fds=tuple(fds), stdin=subprocess.DEVNULL).returncode
+        sys.stdout.flush()
+        return 0
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def run_mkfs_btrfs(argv, image_root=MKFS_IMAGE_ROOT, owner_uid=0, executable=None):
+    """mkfs.btrfs only on a new image: a root-owned regular file with one link
+    and no allocated blocks (as truncate creates it), opened without
+    following symlinks.  mkfs.btrfs itself refuses an existing filesystem
+    without -f, which is never passed."""
+    values, _flags = parse_named_options(argv, "mkfs-btrfs", {"--root", "--path"}, {"--root", "--path"})
+    if values["root"] != image_root or values["path"] not in MKFS_IMAGES:
+        fail(f"mkfs.btrfs is only allowed on {image_root}/{{{','.join(sorted(MKFS_IMAGES))}}}")
+    rootfd = open_root(image_root, {image_root})
+    try:
+        fd = openat2(rootfd, values["path"], os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+    finally:
+        os.close(rootfd)
+    try:
+        # Two concurrent calls must not both see a fresh image.
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fail("mkfs.btrfs is already running on this image")
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != owner_uid
+            or info.st_nlink != 1
+            or info.st_blocks != 0
+            or info.st_size == 0
+        ):
+            fail("mkfs.btrfs needs a new, empty image file")
+        if executable is None:
+            executable = "/usr/sbin/mkfs.btrfs" if os.path.exists("/usr/sbin/mkfs.btrfs") else "/sbin/mkfs.btrfs"
+        sys.stdout.flush()
+        return subprocess.run([executable, f"/proc/self/fd/{fd}"], pass_fds=(fd,), stdin=subprocess.DEVNULL).returncode
+    finally:
+        os.close(fd)
+
+
+# Read-only tree tools the wrapper runs as root.  The helper pins the tree
+# without following symlinks and re-enters the wrapper's internal verb with
+# /proc/self/fd/N; that verb refuses to run under sudo.
+PIN_EXEC_VERBS = {"du-bytes", "rootfs-manifest", "tar-sha256-tree"}
+STORAGE_WRAPPER = "/usr/local/sbin/cocalc-runtime-storage"
+
+
+def run_pin_exec(argv, allowed_roots=ALLOWED_ROOTS, wrapper=STORAGE_WRAPPER):
+    values, _flags = parse_named_options(
+        argv, "pin-exec", {"--root", "--path", "--verb"}, {"--root", "--path", "--verb"}
+    )
+    if values["verb"] not in PIN_EXEC_VERBS:
+        fail(f"pin-exec verb is not allowed: {values['verb']!r}")
+    validate_relative(values["path"], allow_root=True)
+    rootfd = open_root(values["root"], set(allowed_roots) - SECRET_ROOTS)
+    try:
+        fd = openat2(rootfd, values["path"], O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    finally:
+        os.close(rootfd)
+    try:
+        env = {key: value for key, value in os.environ.items() if not key.startswith("SUDO_")}
+        sys.stdout.flush()
+        return subprocess.run(
+            [wrapper, f"_{values['verb']}-pinned", f"/proc/self/fd/{fd}"],
+            pass_fds=(fd,),
+            env=env,
+            stdin=subprocess.DEVNULL,
+        ).returncode
+    finally:
+        os.close(fd)
+
+
+def run(argv, allowed_roots=ALLOWED_ROOTS, rustic_candidates=None, owners=None, confined=None):
     if argv and argv[0] == "scan-oversized-files":
         return run_scan_oversized_files(argv, allowed_roots)
     if argv and argv[0] == "scan-changed-since":
@@ -9511,10 +12224,21 @@ def run(argv, allowed_roots=ALLOWED_ROOTS, rustic_candidates=None):
             return run_normalize_rootfs(argv, allowed_roots)
         return run_overlay(argv, allowed_roots)
     command, root, path, values = parse(argv)
-    rootfd = open_root(root, allowed_roots)
+    generic_roots = set(allowed_roots) - SECRET_ROOTS
+    check_generic_path(root, path, command, generic_roots)
+    if command == "rename":
+        check_generic_path(root, values["dest"], command, generic_roots)
+    elif command in ("copy-tree-preserve", "copy-tree-reflink"):
+        check_generic_path(values["dest-root"], values["dest"], command, generic_roots)
+    if command in ("chmod", "mkdir"):
+        mode = parse_mode(values["mode"], root)
+    elif command == "chown":
+        owners = owners or owner_policy()
+        uid = parse_owner_id(values["uid"], "uid", owners["uid"])
+        gid = parse_owner_id(values["gid"], "gid", owners["gid"])
+    rootfd = open_root(root, generic_roots)
     try:
         if command == "mkdir":
-            mode = int(values["mode"], 8)
             mkdir_beneath(rootfd, path, values["recursive"], mode)
         elif command == "rename":
             sourcefd, source = open_parent(rootfd, path)
@@ -9534,21 +12258,26 @@ def run(argv, allowed_roots=ALLOWED_ROOTS, rustic_candidates=None):
             finally:
                 os.close(parentfd)
         elif command == "chmod":
-            fd = open_existing(rootfd, path)
+            fd = open_single_link(rootfd, path)
             try:
-                os.fchmod(fd, int(values["mode"], 8))
+                os.fchmod(fd, mode)
             finally:
                 os.close(fd)
         elif command == "chown":
-            fd = open_existing(rootfd, path)
+            fd = open_single_link(rootfd, path)
             try:
-                os.fchown(fd, parse_uint(values["uid"], "uid", 2**32 - 1), parse_uint(values["gid"], "gid", 2**32 - 1))
+                os.fchown(fd, uid, gid)
             finally:
                 os.close(fd)
         elif command in ("copy-tree-preserve", "copy-tree-reflink"):
-            dest_rootfd = open_root(values["dest-root"], allowed_roots)
+            dest_rootfd = open_root(values["dest-root"], generic_roots)
             try:
+                created = False
                 if values["dest"] != ".":
+                    try:
+                        os.stat(values["dest"], dir_fd=dest_rootfd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        created = True
                     mkdir_beneath(dest_rootfd, values["dest"], True, 0o755)
                 sourcefd = openat2(
                     rootfd,
@@ -9564,41 +12293,44 @@ def run(argv, allowed_roots=ALLOWED_ROOTS, rustic_candidates=None):
                     source = f"/proc/self/fd/{sourcefd}"
                     dest = f"/proc/self/fd/{destfd}"
                     if command == "copy-tree-preserve":
-                        args = [
-                            "/usr/bin/rsync",
-                            "-aAX",
-                            "--numeric-ids",
-                            "--",
-                            f"{source}/",
-                            f"{dest}/",
-                        ]
-                    else:
-                        args = [
-                            "/bin/cp",
-                            "-a",
-                            "--reflink=auto",
-                            "--",
-                            f"{source}/.",
-                            f"{dest}/",
-                        ]
-                    subprocess.run(
-                        args,
-                        pass_fds=(sourcefd, destfd),
-                        check=True,
-                        stdin=subprocess.DEVNULL,
+                        # Owners, modes and namespaced file capabilities are
+                        # kept, confined (see run_confined); a tree of the
+                        # runtime user's cannot become root's.
+                        uid, gid = runtime_user_ids()
+                        if created:
+                            # destfd is O_PATH: chown through its magic link.
+                            os.chown(dest, uid, gid)
+                        status = (confined or run_confined)(
+                            [*CONFINED_RSYNC, "--", "/src/", "/dest/"],
+                            [(sourcefd, "/src", False), (destfd, "/dest", True)],
+                            deadline=time.monotonic() + RUSTIC_MAX_RUNTIME_SECONDS,
+                            setfcap=True,
+                        )
+                        if status != 0:
+                            raise subprocess.CalledProcessError(status, CONFINED_RSYNC[:1])
+                        return
+                    # copy-tree-reflink: confined as well (see CONFINED_CP).
+                    uid, gid = runtime_user_ids()
+                    if created:
+                        os.chown(dest, uid, gid)
+                    status = (confined or run_confined)(
+                        [*CONFINED_CP, "--", "/src/.", "/dest/"],
+                        [(sourcefd, "/src", False), (destfd, "/dest", True)],
+                        deadline=time.monotonic() + RUSTIC_MAX_RUNTIME_SECONDS,
+                        setfcap=True,
                     )
+                    if status != 0:
+                        raise subprocess.CalledProcessError(status, CONFINED_CP[:1])
                 finally:
                     os.close(sourcefd)
                     os.close(destfd)
             finally:
                 os.close(dest_rootfd)
         elif command == "truncate":
-            fd = openat2(
-                rootfd,
-                path,
-                os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | os.O_CLOEXEC,
-                0o600,
-            )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | os.O_CLOEXEC
+            if root in CREATE_ONLY_ROOTS:
+                flags |= os.O_EXCL
+            fd = openat2(rootfd, path, flags, 0o600)
             try:
                 os.ftruncate(fd, parse_uint(values["length"], "length"))
             finally:
@@ -9620,15 +12352,44 @@ def run(argv, allowed_roots=ALLOWED_ROOTS, rustic_candidates=None):
 
 def main(argv=None, allowed_roots=ALLOWED_ROOTS):
     if os.geteuid() != 0:
+        # The capability walker runs confined as the runtime user; nothing
+        # else runs without root.
+        walker = sys.argv[1:] if argv is None else argv
+        if walker and walker[0] == IMAGE_CAPS_WALK:
+            try:
+                return run_image_caps_walk_entry(walker)
+            except (OSError, ValueError) as err:
+                print(f"SECURITY_DENY code=image-caps-walk-failed detail={err}", file=sys.stderr)
+                return 2
         print("cocalc runtime storage path helper must run as root", file=sys.stderr)
         return 1
     # sudo relays these; turning them into exceptions lets supervised
     # children be stopped instead of orphaned.
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, raise_on_signal)
+    argv = sys.argv[1:] if argv is None else argv
     try:
-        run(sys.argv[1:] if argv is None else argv, allowed_roots)
+        # These two pass the tool's own exit status through.
+        if argv and argv[0] == "btrfs":
+            return run_btrfs(argv[1:])
+        if argv and argv[0] == "mkfs-btrfs":
+            return run_mkfs_btrfs(argv)
+        if argv and argv[0] == "pin-exec":
+            return run_pin_exec(argv, allowed_roots)
+        if argv and argv[0] == "image-caps-preflight":
+            return run_image_caps_preflight(argv)
+        if argv and argv[0] == "migrate-image-caps":
+            return run_migrate_image_caps(argv)
+        if argv and argv[0] == "_confined-exec":
+            return run_confined_exec(argv)
+        run(argv, allowed_roots)
         return 0
+    except NormalizeRefused as err:
+        print(err, file=sys.stderr)
+        return 2
+    except NormalizePreflightFailed as err:
+        print(err, file=sys.stderr)
+        return err.status
     except (OSError, ValueError, subprocess.CalledProcessError) as err:
         print(f"SECURITY_DENY code=path-helper-failed detail={err}", file=sys.stderr)
         return 2
@@ -11293,8 +14054,35 @@ poweroff_exam_host() {
     current="$(cat "$(exam_current_run_file)" 2>/dev/null || true)"
   fi
   [ "$current" = "$run_id" ] || deny "exam-run-id-mismatch" "$run_id"
-  printf 'exam-deadline:%s\\n' "$run_id" > /mnt/cocalc/data/host-shutdown-intent
+  write_data_dir_file host-shutdown-intent "exam-deadline:${run_id}"
   /usr/bin/systemctl poweroff --no-block
+}
+
+write_data_dir_file() {
+  # /mnt/cocalc/data is the runtime user's: the file is written through
+  # descriptors (no symlink followed anywhere), as a new file renamed over
+  # the name, and owned like the data dir.
+  /usr/bin/python3 -I - "$1" "$2" <<'PY'
+import os
+import sys
+
+name, text = sys.argv[1], sys.argv[2]
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+fd = os.open("/", flags)
+for part in ("mnt", "cocalc", "data"):
+    next_fd = os.open(part, flags, dir_fd=fd)
+    os.close(fd)
+    fd = next_fd
+info = os.fstat(fd)
+tmp = ".%s.%d.%s" % (name, os.getpid(), os.urandom(4).hex())
+out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=fd)
+try:
+    os.write(out, (text + chr(10)).encode())
+    os.fchown(out, info.st_uid, info.st_gid)
+finally:
+    os.close(out)
+os.rename(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+PY
 }
 
 project_network_policy_file() {
@@ -11857,6 +14645,52 @@ reconcile_project_network_limits() {
   return 1
 }
 
+# du-bytes, rootfs-manifest and tar-sha256-tree: the path helper pins the
+# tree (pin-exec) and re-enters as _<verb>-pinned /proc/self/fd/N, which only
+# root can do: sudo always sets SUDO_UID and closes descriptors above 2.
+pin_tree_and_reenter() {
+  require_allowed_path_parts "$1"
+  exec /usr/local/libexec/cocalc-runtime-storage-path-helper pin-exec --root "$ALLOWED_PATH_ROOT" --path "$ALLOWED_PATH_REL" --verb "$cmd"
+}
+
+enter_pinned_tree() {
+  if [ -n "${SUDO_UID:-}${SUDO_USER:-}${SUDO_COMMAND:-}" ]; then
+    deny "pinned-verb-not-allowed" "$cmd"
+  fi
+  if ! [[ "$1" =~ ^/proc/self/fd/([0-9]{1,4})$ ]] || [ "${BASH_REMATCH[1]}" -lt 3 ]; then
+    deny "pinned-path-invalid" "$1"
+  fi
+  cd -- "$1" || deny "pinned-path-invalid" "$1"
+}
+
+# BEES runs only on the data filesystem's root.  It and its .beeshome must be
+# root-owned real directories that nobody else can write: root opens files
+# beneath them by name.
+root_only_directory() {
+  local path="$1" mode
+  [ ! -L "$path" ] && [ -d "$path" ] || return 1
+  [ "$(stat -c '%u' "$path" 2>/dev/null)" = "0" ] || return 1
+  mode="$(stat -c '%a' "$path" 2>/dev/null)"
+  [[ "$mode" =~ ^[0-7]{3,4}$ ]] && [ "$((8#$mode & 022))" -eq 0 ]
+}
+
+require_bees_mountpoint() {
+  local mountpoint="$1"
+  if [ "$mountpoint" != "/mnt/cocalc" ]; then
+    deny "bees-mountpoint-not-allowed" "$mountpoint"
+  fi
+  if ! root_only_directory "$mountpoint"; then
+    deny "bees-mountpoint-not-root-owned" "$mountpoint"
+  fi
+}
+
+require_bees_home() {
+  local beeshome="$1/.beeshome"
+  if ! root_only_directory "$beeshome"; then
+    deny "bees-home-invalid" "$beeshome"
+  fi
+}
+
 find_bees_pid() {
   local mountpoint="$1" proc pid
   for proc in /proc/[0-9]*; do
@@ -12100,8 +14934,6 @@ set_allowed_path_parts() {
       ALLOWED_PATH_ROOT="/opt/cocalc/tools"; ALLOWED_PATH_REL="." ;;
     /opt/cocalc/tools/*)
       ALLOWED_PATH_ROOT="/opt/cocalc/tools"; ALLOWED_PATH_REL="${path#/opt/cocalc/tools/}" ;;
-    /dev/loop[0-9]*)
-      ALLOWED_PATH_ROOT="/dev"; ALLOWED_PATH_REL="${path#/dev/}" ;;
     *) return 1 ;;
   esac
   return 0
@@ -12955,22 +15787,19 @@ PY
     reconcile_project_network_limits
     ;;
   btrfs|btrfs-maintenance)
-    if [ "${1:-}" = "qgroup" ]; then
-      check_qgroup_args "$@"
-    else
-      check_args "$@"
-    fi
+    # The path helper allows only the command shapes callers use and pins
+    # every path operand without following symlinks.
     if [ "$cmd" = "btrfs-maintenance" ]; then
       attach_maintenance_worker
     fi
-    exec /usr/bin/btrfs "$@"
+    exec /usr/local/libexec/cocalc-runtime-storage-path-helper btrfs "$@"
     ;;
   mkfs.btrfs)
-    check_args "$@"
-    if command -v /usr/sbin/mkfs.btrfs >/dev/null 2>&1; then
-      exec /usr/sbin/mkfs.btrfs "$@"
+    if [ "$#" -ne 1 ]; then
+      deny "mkfs-btrfs-args-invalid" "$*"
     fi
-    exec /sbin/mkfs.btrfs "$@"
+    require_allowed_path_parts "$1"
+    exec /usr/local/libexec/cocalc-runtime-storage-path-helper mkfs-btrfs --root "$ALLOWED_PATH_ROOT" --path "$ALLOWED_PATH_REL"
     ;;
   mount-overlay-project)
     # Optional: --idmap <uid> mounts the upper through an idmapped view.
@@ -13104,13 +15933,6 @@ PY
       umount-overlay-project \
       --merged-root "$merged_root" --merged-path "$merged_rel"
     ;;
-  losetup)
-    check_args "$@"
-    if command -v /usr/sbin/losetup >/dev/null 2>&1; then
-      exec /usr/sbin/losetup "$@"
-    fi
-    exec /sbin/losetup "$@"
-    ;;
   mknod)
     if [ "$#" -ne 5 ] || [ "$1" != "-m660" ] || [ "$3" != "b" ] || [ "$4" != "7" ]; then
       deny "mknod-args-invalid" "$*"
@@ -13149,10 +15971,6 @@ PY
       deny "chown-owner-not-runtime-user" "$owner"
     fi
     for path in "$@"; do
-      if echo "$path" | grep -Eq '^/dev/loop[0-9]+$'; then
-        /bin/chown "$owner_uid:$owner_gid" -- "$path"
-        continue
-      fi
       require_allowed_path_parts "$path"
       path_helper chown --root "$ALLOWED_PATH_ROOT" --path "$ALLOWED_PATH_REL" --uid "$owner_uid" --gid "$owner_gid"
     done
@@ -13426,38 +16244,31 @@ PY
     fi
     exec /usr/local/libexec/cocalc-runtime-storage-path-helper "${helper_args[@]}"
     ;;
-  _normalize-rootfs-anchored)
-    skip_ownership_bridge=false
-    ownership_source="keep-id"
-    podman_user=""
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --skip-ownership-bridge)
-          skip_ownership_bridge=true
-          shift
-          ;;
-        --ownership-source)
-          [ "$#" -ge 2 ] || deny "rootfs-anchored-args-invalid" "ownership-source"
-          ownership_source="$2"
-          shift 2
-          ;;
-        --podman-user)
-          [ "$#" -ge 2 ] || deny "rootfs-anchored-args-invalid" "podman-user"
-          podman_user="$2"
-          shift 2
-          ;;
-        --)
-          shift
-          break
-          ;;
-        -*) deny "rootfs-anchored-args-invalid" "$1" ;;
-        *) break ;;
-      esac
-    done
-    if [ "$#" -ne 1 ] || [ "$podman_user" != "$RUNTIME_USER" ]; then
-      deny "rootfs-anchored-args-invalid" "$*"
+  _normalize-rootfs-idmap)
+    # The rootless Podman id map normalize-rootfs remaps an image with
+    # (finding 093: the image itself is changed by the path helper, by fd).
+    if [ "$#" -ne 3 ] || [ "$1" != "--podman-user" ] || [ "$2" != "$RUNTIME_USER" ]; then
+      deny "rootfs-idmap-args-invalid" "$*"
     fi
-    rootfs="$1"
+    case "$3" in
+      uid|gid) ;;
+      *) deny "rootfs-idmap-args-invalid" "$3" ;;
+    esac
+    run_rootfs_podman_as_user "$2" unshare cat "/proc/self/${3}_map"
+    ;;
+  _normalize-rootfs-setid)
+    # Setuid helpers and sudo go to the container root inside a rootless
+    # container over the helper's private bind mount of the image.
+    if [ "$#" -ne 5 ] || [ "$1" != "--podman-user" ] || [ "$2" != "$RUNTIME_USER" ] || [ "$3" != "--shell" ]; then
+      deny "rootfs-setid-args-invalid" "$*"
+    fi
+    podman_user="$2"
+    shell_path="$4"
+    rootfs="$5"
+    case "$shell_path" in
+      /bin/bash|/bin/sh) ;;
+      *) deny "rootfs-setid-args-invalid" "$shell_path" ;;
+    esac
     case "$rootfs" in
       /run/cocalc-rootfs-normalize/rootfs-*) ;;
       *) deny "rootfs-anchored-path-invalid" "$rootfs" ;;
@@ -13473,150 +16284,6 @@ PY
        [ "$((8#$runtime_dir_mode & 022))" -ne 0 ]; then
       deny "rootfs-anchored-owner-invalid" "$rootfs"
     fi
-    case "$ownership_source" in
-      keep-id|oci-extract) ;;
-      *) deny "rootfs-ownership-source-invalid" "$ownership_source" ;;
-    esac
-    unset COCALC_ROOTFS_OWNERSHIP_SOURCE COCALC_ROOTFS_SKIP_OWNERSHIP_BRIDGE
-    shell_path=""
-    if [ -x "$rootfs/bin/bash" ]; then
-      shell_path="/bin/bash"
-    elif [ -x "$rootfs/bin/sh" ]; then
-      shell_path="/bin/sh"
-    else
-      deny "rootfs-shell-missing" "$rootfs"
-    fi
-    fail() {
-      echo "$1" >&2
-      exit "${2:-1}"
-    }
-    case "$ownership_source" in
-      keep-id|oci-extract)
-        ;;
-      *)
-        fail "rootfs preflight failed: unsupported ownership source '$ownership_source'" 78
-        ;;
-    esac
-    remap_rootfs_ids_script="$(mktemp)"
-    rewrite_uid_map_file="$(mktemp)"
-    rewrite_gid_map_file="$(mktemp)"
-    cat >"$remap_rootfs_ids_script" <<'EOF_COCALC_REWRITE_ROOTFS_IDS'
-#!/usr/bin/env python3
-import os
-import stat
-import sys
-
-mode = sys.argv[1]
-rootfs = sys.argv[2]
-runtime_uid = int(sys.argv[3])
-runtime_gid = int(sys.argv[4])
-uid_map_path = sys.argv[5]
-gid_map_path = sys.argv[6]
-ownership_source = sys.argv[7]
-
-def parse_map(path: str) -> list[tuple[int, int, int]]:
-    ranges: list[tuple[int, int, int]] = []
-    with open(path, encoding="utf-8") as handle:
-        for line in handle:
-            parts = line.split()
-            if len(parts) != 3:
-                continue
-            ranges.append((int(parts[0]), int(parts[1]), int(parts[2])))
-    if not ranges:
-        raise RuntimeError(f"missing uid/gid map in {path}")
-    return ranges
-
-uid_ranges = parse_map(uid_map_path)
-gid_ranges = parse_map(gid_map_path)
-
-def map_keep_id(identifier: int, runtime_id: int) -> int:
-    if identifier < 0:
-        return identifier
-    if identifier < runtime_id:
-        return identifier + 1
-    if identifier == runtime_id:
-        return 0
-    return identifier
-
-def reverse_keep_id(identifier: int, runtime_id: int) -> int:
-    if identifier < 0:
-        return identifier
-    if identifier == 0:
-        return runtime_id
-    if 0 < identifier <= runtime_id:
-        return identifier - 1
-    return identifier
-
-def host_to_intermediate(identifier: int, ranges: list[tuple[int, int, int]]) -> int:
-    for ns_start, host_start, length in ranges:
-        if host_start <= identifier < host_start + length:
-            return ns_start + (identifier - host_start)
-    raise RuntimeError(
-        f"id {identifier} is not covered by the current rootless podman host map; the host subuid/subgid allocation is too small for this image"
-    )
-
-def extracted_to_intermediate(identifier: int, ranges: list[tuple[int, int, int]]) -> int:
-    try:
-        return host_to_intermediate(identifier, ranges)
-    except RuntimeError:
-        return identifier
-
-def intermediate_to_host(identifier: int, ranges: list[tuple[int, int, int]]) -> int:
-    for ns_start, host_start, length in ranges:
-        if ns_start <= identifier < ns_start + length:
-            return host_start + (identifier - ns_start)
-    raise RuntimeError(
-        f"id {identifier} is not covered by the rootless podman map; the host subuid/subgid allocation is too small for this image"
-    )
-
-def current_host_to_canonical(identifier: int, ranges: list[tuple[int, int, int]], runtime_id: int) -> int:
-    try:
-        intermediate = host_to_intermediate(identifier, ranges)
-    except RuntimeError:
-        return identifier
-    if ownership_source == "oci-extract":
-        return intermediate
-    if ownership_source != "keep-id":
-        raise RuntimeError(f"unknown ownership source {ownership_source}")
-    return reverse_keep_id(intermediate, runtime_id)
-
-def remap(path: str) -> None:
-    st = os.lstat(path)
-    if mode == "to-canonical":
-        mapped_uid = current_host_to_canonical(st.st_uid, uid_ranges, runtime_uid)
-        mapped_gid = current_host_to_canonical(st.st_gid, gid_ranges, runtime_gid)
-    elif mode == "to-host":
-        mapped_uid = intermediate_to_host(
-            map_keep_id(extracted_to_intermediate(st.st_uid, uid_ranges), runtime_uid),
-            uid_ranges,
-        )
-        mapped_gid = intermediate_to_host(
-            map_keep_id(extracted_to_intermediate(st.st_gid, gid_ranges), runtime_gid),
-            gid_ranges,
-        )
-    else:
-        raise RuntimeError(f"unknown remap mode: {mode}")
-    if mapped_uid == st.st_uid and mapped_gid == st.st_gid:
-        pass
-    else:
-        file_mode = stat.S_IMODE(st.st_mode)
-        os.lchown(path, mapped_uid, mapped_gid)
-        if not stat.S_ISLNK(st.st_mode) and (st.st_mode & 0o6000):
-            os.chmod(path, file_mode, follow_symlinks=False)
-    if stat.S_ISDIR(st.st_mode):
-        with os.scandir(path) as entries:
-            for entry in entries:
-                remap(entry.path)
-
-remap(rootfs)
-EOF_COCALC_REWRITE_ROOTFS_IDS
-chmod 0755 "$remap_rootfs_ids_script"
-    cleanup_rewrite_script() {
-      rm -f "$remap_rootfs_ids_script"
-      rm -f "$rewrite_uid_map_file"
-      rm -f "$rewrite_gid_map_file"
-    }
-    trap cleanup_rewrite_script EXIT
     fix_setid_runtime_helpers_script="$(cat <<'EOF_COCALC_FIX_SETID_RUNTIME_HELPERS'
 set -euo pipefail
 runtime_uid="${COCALC_RUNTIME_UID:?}"
@@ -13645,131 +16312,19 @@ if [ -d /etc/sudoers.d ]; then
 fi
 EOF_COCALC_FIX_SETID_RUNTIME_HELPERS
 )"
-    normalize_runtime_package_state_rootfs() {
-      case "$package_manager" in
-        apt-get)
-          root_owner_uid="$(stat -c '%u' "$rootfs/etc")"
-          root_owner_gid="$(stat -c '%g' "$rootfs/etc")"
-          for dir in \
-            "$rootfs/var/lib/apt/lists" \
-            "$rootfs/var/cache/apt/archives"
-          do
-            [ -d "$dir" ] || continue
-            chown -R "$root_owner_uid:$root_owner_gid" "$dir"
-          done
-          mkdir -p \
-            "$rootfs/var/lib/apt/lists/partial" \
-            "$rootfs/var/lib/apt/lists/auxfiles" \
-            "$rootfs/var/cache/apt/archives/partial"
-          chmod 0755 \
-            "$rootfs/var/lib/apt/lists" \
-            "$rootfs/var/lib/apt/lists/auxfiles" \
-            "$rootfs/var/cache/apt/archives" || true
-          chmod 0700 \
-            "$rootfs/var/lib/apt/lists/partial" \
-            "$rootfs/var/cache/apt/archives/partial" || true
-          ;;
-      esac
-    }
-    has_ca_certificates_rootfs() {
-      [ -d "$rootfs/etc/ssl/certs" ] || \
-        [ -f "$rootfs/etc/ssl/cert.pem" ] || \
-        [ -f "$rootfs/etc/pki/tls/certs/ca-bundle.crt" ] || \
-        [ -f "$rootfs/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem" ] || \
-        [ -f "$rootfs/etc/ssl/ca-bundle.pem" ]
-    }
-    sudo_present=false
-    if [ -x "$rootfs/usr/bin/sudo" ] || [ -x "$rootfs/bin/sudo" ]; then
-      sudo_present=true
-    fi
-    ca_certificates_present=false
-    if has_ca_certificates_rootfs; then
-      ca_certificates_present=true
-    fi
-    distro_family="unknown"
-    package_manager="none"
-    if [ -x "$rootfs/usr/bin/apt-get" ] || [ -x "$rootfs/bin/apt-get" ]; then
-      distro_family="debian"
-      package_manager="apt-get"
-    elif [ -x "$rootfs/usr/bin/dnf" ] || [ -x "$rootfs/bin/dnf" ]; then
-      distro_family="rhel"
-      package_manager="dnf"
-    elif [ -x "$rootfs/usr/bin/microdnf" ] || [ -x "$rootfs/bin/microdnf" ]; then
-      distro_family="rhel"
-      package_manager="microdnf"
-    elif [ -x "$rootfs/usr/bin/yum" ] || [ -x "$rootfs/bin/yum" ]; then
-      distro_family="rhel"
-      package_manager="yum"
-    elif [ -x "$rootfs/usr/bin/zypper" ] || [ -x "$rootfs/bin/zypper" ]; then
-      distro_family="sles"
-      package_manager="zypper"
-    fi
-    if [ ! -e "$rootfs/lib64/ld-linux-x86-64.so.2" ] && \
-       [ ! -e "$rootfs/lib/x86_64-linux-gnu/libc.so.6" ] && \
-       [ ! -e "$rootfs/lib/ld-linux-aarch64.so.1" ] && \
-       [ ! -e "$rootfs/lib64/ld-linux-aarch64.so.1" ] && \
-       [ ! -e "$rootfs/lib/aarch64-linux-gnu/libc.so.6" ]; then
-      fail "rootfs preflight failed: glibc is required" 43
-    fi
-    if [ "$sudo_present" = false ] || [ "$ca_certificates_present" = false ]; then
-      if [ "$package_manager" = "none" ]; then
-        fail "rootfs preflight failed: startup bootstrap requires sudo and CA certificates, but this image has neither a supported package manager nor the required packages preinstalled" 44
-      fi
-    fi
-    mkdir -p "$rootfs/home" "$rootfs/home/user" "$rootfs/tmp" "$rootfs/var/tmp" "$rootfs/run" "$rootfs/etc" "$rootfs/var"
-    chmod 1777 "$rootfs/tmp" "$rootfs/var/tmp" || true
-    if [ -e "$rootfs/var/run" ] && [ ! -L "$rootfs/var/run" ]; then
-      rm -rf "$rootfs/var/run"
-    fi
-    ln -snf /run "$rootfs/var/run"
-    if [ -e "$rootfs/etc/mtab" ] && [ ! -L "$rootfs/etc/mtab" ]; then
-      rm -f "$rootfs/etc/mtab"
-    fi
-    ln -snf /proc/mounts "$rootfs/etc/mtab"
-    : >"$rootfs/run/podman-init"
-    chmod 0755 "$rootfs/run/podman-init" || true
-    : >"$rootfs/run/.containerenv"
-    chmod 0644 "$rootfs/run/.containerenv" || true
-    if [ "$skip_ownership_bridge" = false ]; then
-      run_rootfs_podman_as_user "$podman_user" \
-        unshare cat /proc/self/uid_map >"$rewrite_uid_map_file"
-      run_rootfs_podman_as_user "$podman_user" \
-        unshare cat /proc/self/gid_map >"$rewrite_gid_map_file"
-      /usr/bin/python3 "$remap_rootfs_ids_script" \
-        "to-canonical" \
-        "$rootfs" \
-        "2001" \
-        "2001" \
-        "$rewrite_uid_map_file" \
-        "$rewrite_gid_map_file" \
-        "$ownership_source"
-      /usr/bin/python3 "$remap_rootfs_ids_script" \
-        "to-host" \
-        "$rootfs" \
-        "2001" \
-        "2001" \
-        "$rewrite_uid_map_file" \
-        "$rewrite_gid_map_file" \
-        "$ownership_source"
-      normalize_runtime_package_state_rootfs
-      run_rootfs_podman_as_user "$podman_user" \
-        run --rm --network host \
-          --userns=keep-id:uid=2001,gid=2001 \
-          --user 0:0 \
-          --workdir / \
-          -e HOME=/root \
-          -e USER=root \
-          -e LOGNAME=root \
-          -e COCALC_RUNTIME_UID=2001 \
-          -e COCALC_RUNTIME_GID=2001 \
-          --security-opt label=disable \
-          --rootfs "$rootfs" "$shell_path" -lc \
-          "$fix_setid_runtime_helpers_script" >/dev/null
-    fi
-    normalize_result="$(printf '{"ok":true,"distro_family":"%s","package_manager":"%s","shell":"%s","glibc":true,"sudo_present":%s,"ca_certificates_present":%s}\n' \
-      "$distro_family" "$package_manager" "$shell_path" "$sudo_present" "$ca_certificates_present")"
-    printf '%s\n' "$normalize_result"
-    exit 0
+    run_rootfs_podman_as_user "$podman_user" \
+      run --rm --network host \
+        --userns=keep-id:uid=2001,gid=2001 \
+        --user 0:0 \
+        --workdir / \
+        -e HOME=/root \
+        -e USER=root \
+        -e LOGNAME=root \
+        -e COCALC_RUNTIME_UID=2001 \
+        -e COCALC_RUNTIME_GID=2001 \
+        --security-opt label=disable \
+        --rootfs "$rootfs" "$shell_path" -lc \
+        "$fix_setid_runtime_helpers_script" >/dev/null
     ;;
   rootfs-rustic-backup)
     if [ "$#" -lt 3 ]; then
@@ -13995,13 +16550,16 @@ EOF_COCALC_FIX_SETID_RUNTIME_HELPERS
       --snapshot "$snapshot" \
       "${no_cache_args[@]}"
     ;;
-  rootfs-manifest)
+  rootfs-manifest|_rootfs-manifest-pinned)
     if [ "$#" -ne 1 ]; then
       echo "usage: cocalc-runtime-storage rootfs-manifest <path>" >&2
       exit 2
     fi
-    tree="$1"
-    check_args "$tree"
+    if [ "$cmd" = "rootfs-manifest" ]; then
+      pin_tree_and_reenter "$1"
+    fi
+    enter_pinned_tree "$1"
+    tree="."
     exec /bin/bash -lc 'set -euo pipefail; python3 - "$1" <<'"'"'PY'"'"'
 import hashlib
 import json
@@ -14044,7 +16602,8 @@ def detect_type(st):
 
 def sha256_file(path):
     h = hashlib.sha256()
-    with open(path, "rb") as handle:
+    # The entry was lstat-ed as a regular file; never follow a swapped-in link.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
@@ -14171,23 +16730,51 @@ json.dump(result, sys.stdout, ensure_ascii=False, separators=(",", ":"))
 sys.stdout.write("\\n")
 PY' bash "$tree"
     ;;
-  tar-sha256-tree)
+  tar-sha256-tree|_tar-sha256-tree-pinned)
     if [ "$#" -ne 1 ]; then
       echo "usage: cocalc-runtime-storage tar-sha256-tree <path>" >&2
       exit 2
     fi
-    tree="$1"
-    check_args "$tree"
+    if [ "$cmd" = "tar-sha256-tree" ]; then
+      pin_tree_and_reenter "$1"
+    fi
+    enter_pinned_tree "$1"
+    tree="."
     exec /bin/bash -lc 'set -euo pipefail; tar --sort=name --mtime='"'"'UTC 1970-01-01'"'"' --numeric-owner --owner=0 --group=0 --format=posix --acls --xattrs --xattrs-include='"'"'*'"'"' -cf - -C "$1" . | sha256sum | awk '"'"'{print $1}'"'"'' bash "$tree"
     ;;
-  du-bytes)
+  image-caps-preflight)
+    # One image root: convert or remove its file capabilities (finding 014).
+    # Image roots in the image cache only, never project homes: a
+    # host-global capability there is incident evidence (finding 011).
+    if [ "$#" -ne 1 ]; then
+      deny "image-caps-preflight-args-invalid" "$*"
+    fi
+    case "$1" in
+      /mnt/cocalc/data/cache/images/*/*|/mnt/cocalc/data/cache/images/.|/mnt/cocalc/data/cache/images/..)
+        deny "image-caps-preflight-not-an-image" "$1" ;;
+      /mnt/cocalc/data/cache/images/?*) ;;
+      *) deny "image-caps-preflight-not-an-image" "$1" ;;
+    esac
+    require_allowed_path_parts "$1"
+    exec /usr/local/libexec/cocalc-runtime-storage-path-helper image-caps-preflight --root "$ALLOWED_PATH_ROOT" --path "$ALLOWED_PATH_REL"
+    ;;
+  migrate-image-caps)
+    # The one-off pass over the whole image cache, at idle priority.
+    if [ "$#" -ne 0 ]; then
+      deny "migrate-image-caps-args-invalid" "$*"
+    fi
+    exec /usr/bin/nice -n 19 /usr/bin/ionice -c3 /usr/local/libexec/cocalc-runtime-storage-path-helper migrate-image-caps
+    ;;
+  du-bytes|_du-bytes-pinned)
     if [ "$#" -ne 1 ]; then
       echo "usage: cocalc-runtime-storage du-bytes <path>" >&2
       exit 2
     fi
-    path="$1"
-    check_args "$path"
-    exec /usr/bin/du -sb "$path"
+    if [ "$cmd" = "du-bytes" ]; then
+      pin_tree_and_reenter "$1"
+    fi
+    enter_pinned_tree "$1"
+    exec /usr/bin/du -sb .
     ;;
   df)
     check_args "$@"
@@ -14199,14 +16786,7 @@ PY' bash "$tree"
       exit 2
     fi
     mountpoint="$1"
-    check_args "$mountpoint"
-    case "$mountpoint" in
-      /mnt/cocalc|/mnt/cocalc/*)
-        ;;
-      *)
-        deny "bees-mountpoint-not-allowed" "$mountpoint"
-        ;;
-    esac
+    require_bees_mountpoint "$mountpoint"
     existing_pid="$(find_bees_pid "$mountpoint")"
     if [ -n "$existing_pid" ] && kill -0 "$existing_pid" 2>/dev/null; then
       apply_bees_runtime_policy "$existing_pid" "$mountpoint"
@@ -14221,14 +16801,8 @@ PY' bash "$tree"
       exit 2
     fi
     mountpoint="$1"
-    check_args "$mountpoint"
-    case "$mountpoint" in
-      /mnt/cocalc|/mnt/cocalc/*)
-        ;;
-      *)
-        deny "bees-mountpoint-not-allowed" "$mountpoint"
-        ;;
-    esac
+    require_bees_mountpoint "$mountpoint"
+    require_bees_home "$mountpoint"
     emit_bees_status "$mountpoint"
     ;;
   bees-gate)
@@ -14242,14 +16816,7 @@ PY' bash "$tree"
     fi
     mountpoint="$1"
     action="$2"
-    check_args "$mountpoint" "$action"
-    case "$mountpoint" in
-      /mnt/cocalc|/mnt/cocalc/*)
-        ;;
-      *)
-        deny "bees-mountpoint-not-allowed" "$mountpoint"
-        ;;
-    esac
+    require_bees_mountpoint "$mountpoint"
     pool="$(bees_cgroup)"
     case "$action" in
       freeze)
@@ -14303,22 +16870,21 @@ PY' bash "$tree"
     echo "BEES_GATE action=${action} mountpoint=${mountpoint}" >&2
     ;;
   bees)
-    check_args "$@"
-    mountpoint=""
-    for arg in "$@"; do
-      mountpoint="$arg"
-    done
-    case "$mountpoint" in
-      /mnt/cocalc|/mnt/cocalc/*)
-        ;;
-      *)
-        deny "bees-mountpoint-not-allowed" "$mountpoint"
-        ;;
-    esac
-    beeshome="$mountpoint/.beeshome"
-    if [ ! -d "$beeshome" ]; then
-      deny "bees-home-missing" "$beeshome"
+    # Only the shape project-host sends: -v N [-c N] /mnt/cocalc.
+    if ! [[ "$#" -ge 3 && "$1" == "-v" && "$2" =~ ^[0-9]{1,2}$ ]]; then
+      deny "bees-args-invalid" "$*"
     fi
+    if [ "$#" -eq 5 ]; then
+      if ! [[ "$3" == "-c" && "$4" =~ ^[1-9][0-9]{0,3}$ ]]; then
+        deny "bees-args-invalid" "$*"
+      fi
+    elif [ "$#" -ne 3 ]; then
+      deny "bees-args-invalid" "$*"
+    fi
+    mountpoint="${!#}"
+    require_bees_mountpoint "$mountpoint"
+    require_bees_home "$mountpoint"
+    beeshome="$mountpoint/.beeshome"
     if ! command -v flock >/dev/null 2>&1; then
       deny "flock-missing" "flock"
     fi
@@ -14630,20 +17196,39 @@ def ensure_btrfs_data(cfg: BootstrapConfig) -> None:
         run_cmd(cfg, ["btrfs", "subvolume", "show", "/mnt/cocalc/data"], "btrfs subvolume show", check=False)
     except Exception:
         pass
-    if not Path("/mnt/cocalc/data").exists():
+    if not Path(DATA_ROOT).exists():
         try:
-            run_cmd(cfg, ["btrfs", "subvolume", "create", "/mnt/cocalc/data"], "btrfs subvolume create", check=False)
+            run_cmd(cfg, ["btrfs", "subvolume", "create", DATA_ROOT], "btrfs subvolume create", check=False)
         except Exception:
-            Path("/mnt/cocalc/data").mkdir(parents=True, exist_ok=True)
-    Path("/mnt/cocalc/data/secrets").mkdir(parents=True, exist_ok=True)
-    Path("/mnt/cocalc/data/tmp").mkdir(parents=True, exist_ok=True)
-    os.chmod("/mnt/cocalc/data/tmp", 0o1777)
-    for path in ["/mnt/cocalc/data", "/mnt/cocalc/data/secrets", "/mnt/cocalc/data/tmp"]:
-        run_best_effort(
-            cfg,
-            ["chown", f"{cfg.ssh_user}:{cfg.ssh_user}", path],
-            f"chown {path}",
-        )
+            Path(DATA_ROOT).mkdir(parents=True, exist_ok=True)
+    # The data dir is handed to the runtime user, so its entries are theirs:
+    # set them up through descriptors, refusing a symlink.
+    owner = runtime_file_owner(cfg)
+    data_fd = open_dir_nofollow(DATA_ROOT)
+    try:
+        if owner is not None:
+            os.fchown(data_fd, *owner)
+        for name, mode in (("secrets", None), ("tmp", 0o1777)):
+            try:
+                os.mkdir(name, 0o755, dir_fd=data_fd)
+            except FileExistsError:
+                pass
+            try:
+                fd = os.open(name, O_DIR_NOFOLLOW, dir_fd=data_fd)
+            except OSError as err:
+                if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                    log_line(cfg, f"bootstrap: refusing {DATA_ROOT}/{name}: a symlink or not a directory")
+                    continue
+                raise
+            try:
+                if mode is not None:
+                    os.fchmod(fd, mode)
+                if owner is not None:
+                    os.fchown(fd, *owner)
+            finally:
+                os.close(fd)
+    finally:
+        os.close(data_fd)
     repair_host_data_ownership(cfg)
 
 
@@ -14667,12 +17252,56 @@ def project_host_runtime_is_active() -> bool:
 
 
 def configured_podman_runroot(path: Path) -> str | None:
+    # In the runtime user's home: no symlink followed on the way, only a file.
     try:
-        text = path.read_text(encoding="utf-8")
-    except (FileNotFoundError, OSError):
+        dir_fd = open_dir_nofollow(path.parent)
+    except (OSError, UnsafeRuntimePath):
         return None
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError:
+        return None
+    finally:
+        os.close(dir_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as f:
+            text = f.read(1 << 20)
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
     match = re.search(r'^\s*runroot\s*=\s*"([^"]+)"', text, re.MULTILINE)
     return match.group(1) if match else None
+
+
+ROOT_PODMAN_UNITS_TO_STOP = ("podman-auto-update.timer", "podman.socket")
+ROOT_PODMAN_UNITS_TO_MASK = (
+    "podman-auto-update.timer",
+    "podman-auto-update.service",
+    "podman.service",
+    "podman.socket",
+    "podman-clean-transient.service",
+)
+
+
+def disable_root_podman_units(cfg: BootstrapConfig) -> None:
+    """The distribution's root podman units (auto-update, the API socket,
+    boot-time prune) aren't used by CoCalc: stopped and masked, on every
+    reconcile. Our own podman calls are unaffected."""
+    if shutil.which("systemctl") is None:
+        return
+    run_best_effort(
+        cfg,
+        ["systemctl", "disable", "--now", *ROOT_PODMAN_UNITS_TO_STOP],
+        "stop the distribution's root podman units",
+    )
+    run_best_effort(
+        cfg,
+        ["systemctl", "mask", *ROOT_PODMAN_UNITS_TO_MASK],
+        "mask the distribution's root podman units",
+    )
 
 
 def configure_podman(cfg: BootstrapConfig) -> None:
@@ -14686,26 +17315,30 @@ def configure_podman(cfg: BootstrapConfig) -> None:
     user_config = user_config_root / "containers"
     user_storage_conf = user_config / "storage.conf"
     current_rootless_run = configured_podman_runroot(user_storage_conf)
-    migration_pending = Path(
-        "/mnt/cocalc/data/containers/runroot-migration-pending"
-    )
+    migration_pending = Path(DATA_ROOT) / "containers" / "runroot-migration-pending"
     if (
         current_rootless_run
         and current_rootless_run != str(rootless_run)
         and project_host_runtime_is_active()
     ):
-        migration_pending.parent.mkdir(parents=True, exist_ok=True)
-        migration_pending.write_text(
-            f"current={current_rootless_run}\ndesired={rootless_run}\n",
-            encoding="utf-8",
-        )
+        # under the runtime user's data dir: written through a descriptor
+        marker_dir = open_dir_nofollow(migration_pending.parent, create=True)
+        try:
+            write_file_at(
+                marker_dir,
+                migration_pending.name,
+                f"current={current_rootless_run}\ndesired={rootless_run}\n",
+                0o644,
+                None,
+            )
+        finally:
+            os.close(marker_dir)
         log_line(
             cfg,
             "bootstrap: deferring Podman runroot migration until the next safe host boot",
         )
         return
 
-    Path("/mnt/cocalc/data/containers/root/storage").mkdir(parents=True, exist_ok=True)
     runtime_run_root.mkdir(parents=True, exist_ok=True)
     container_run_root.mkdir(parents=True, exist_ok=True)
     rootless_run_root.mkdir(parents=True, exist_ok=True)
@@ -14731,7 +17364,9 @@ def configure_podman(cfg: BootstrapConfig) -> None:
         '[storage]\n'
         'driver = "overlay"\n'
         f'runroot = "{root_run}"\n'
-        'graphroot = "/mnt/cocalc/data/containers/root/storage"\n',
+        # root's own store stays root's (the distribution default), never
+        # under the runtime user's data dir; CoCalc doesn't run root podman
+        'graphroot = "/var/lib/containers/storage"\n',
         encoding="utf-8",
     )
     Path("/etc/containers/containers.conf").write_text(
@@ -14743,34 +17378,8 @@ def configure_podman(cfg: BootstrapConfig) -> None:
         desired_uid, desired_gid = resolve_runtime_user_identity(cfg)
         rootless_root = Path(f"/mnt/cocalc/data/containers/rootless/{cfg.ssh_user}")
         rootless_storage = rootless_root / "storage"
-        user_config_root.mkdir(parents=True, exist_ok=True)
-        run_best_effort(
-            cfg,
-            ["chown", f"{cfg.ssh_user}:{cfg.ssh_user}", str(user_config_root)],
-            "chown user config",
-        )
-        user_config.mkdir(parents=True, exist_ok=True)
-        rootless_storage.mkdir(parents=True, exist_ok=True)
+        ensure_runtime_owned_dirs(cfg, rootless_root, ["storage"])
         rootless_run.mkdir(parents=True, exist_ok=True)
-        run_best_effort(
-            cfg,
-            [
-                "chown",
-                f"{cfg.ssh_user}:{cfg.ssh_user}",
-                str(user_config),
-            ],
-            "chown rootless podman config",
-        )
-        run_best_effort(
-            cfg,
-            [
-                "chown",
-                f"{cfg.ssh_user}:{cfg.ssh_user}",
-                str(rootless_root),
-                str(rootless_storage),
-            ],
-            "chown rootless podman persistent paths",
-        )
         run_best_effort(
             cfg,
             [
@@ -14785,37 +17394,41 @@ def configure_podman(cfg: BootstrapConfig) -> None:
             ["chmod", "0700", str(rootless_run)],
             "restrict rootless Podman runroot",
         )
-        (user_config / "storage.conf").write_text(
-            '[storage]\n'
-            'driver = "overlay"\n'
-            f'runroot = "{rootless_run}"\n'
-            f'graphroot = "{rootless_storage}"\n',
-            encoding="utf-8",
-        )
-        run_best_effort(
-            cfg,
-            [
-                "chown",
-                f"{cfg.ssh_user}:{cfg.ssh_user}",
-                str(user_config / "storage.conf"),
-            ],
-            "chown storage.conf",
-        )
-        (user_config / "containers.conf").write_text(
-            '[engine]\n'
-            'cgroup_manager = "cgroupfs"\n',
-            encoding="utf-8",
-        )
-        run_best_effort(
-            cfg,
-            [
-                "chown",
-                f"{cfg.ssh_user}:{cfg.ssh_user}",
-                str(user_config / "containers.conf"),
-            ],
-            "chown containers.conf",
-        )
-    migration_pending.unlink(missing_ok=True)
+        user_files = {
+            str(user_config / "storage.conf"): (
+                '[storage]\n'
+                'driver = "overlay"\n'
+                f'runroot = "{rootless_run}"\n'
+                f'graphroot = "{rootless_storage}"\n'
+            ),
+            str(user_config / "containers.conf"): (
+                '[engine]\n'
+                'cgroup_manager = "cgroupfs"\n'
+            ),
+        }
+        if os.geteuid() == 0:
+            # In the runtime user's home: written by that user, not by root.
+            run_python_as_user(
+                cfg,
+                cfg.ssh_user,
+                USER_FILES_WRITE,
+                "write_user_files",
+                {"files": user_files},
+                "writing podman user config",
+            )
+        else:
+            _user_files_namespace["write_user_files"](user_files)
+    try:
+        marker_dir = open_dir_nofollow(migration_pending.parent)
+    except (FileNotFoundError, UnsafeRuntimePath):
+        marker_dir = -1
+    if marker_dir >= 0:
+        try:
+            os.unlink(migration_pending.name, dir_fd=marker_dir)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(marker_dir)
 
 
 def write_env(cfg: BootstrapConfig, image_size_gb: int) -> None:
@@ -14847,8 +17460,16 @@ def write_env(cfg: BootstrapConfig, image_size_gb: int) -> None:
     uid = pwd.getpwnam(cfg.ssh_user).pw_uid if cfg.ssh_user else None
     if uid is not None:
         runtime_dir = default_podman_runtime_dir(uid)
-        Path(runtime_dir).mkdir(parents=True, exist_ok=True)
-        run_best_effort(cfg, ["chown", f"{cfg.ssh_user}:{cfg.ssh_user}", runtime_dir], "chown runtime dir")
+        owner = runtime_file_owner(cfg)
+        if owner is not None:
+            try:
+                fd = open_dir_nofollow(runtime_dir, create=True)
+                try:
+                    os.fchown(fd, *owner)
+                finally:
+                    os.close(fd)
+            except UnsafeRuntimePath as err:
+                log_line(cfg, f"bootstrap: refusing podman runtime dir: {err}")
         env_assignments["COCALC_PODMAN_RUNTIME_DIR"] = runtime_dir
     env_assignments["COCALC_BTRFS_ROOT_RESERVE_GB"] = str(compute_root_reserve_gb(cfg))
     env_assignments["COCALC_PROJECT_HOST_BOOTSTRAP_DIR"] = str(
@@ -14951,17 +17572,24 @@ def runtime_podman_env_lines(cfg: BootstrapConfig) -> list[str]:
     return lines
 
 
-def upsert_managed_bashrc_block(path: Path, lines: list[str]) -> None:
+# The managed-block edit, self-contained: configure_runtime_shell_env runs it
+# in its own interpreter as the runtime user (nothing of bootstrap's state or
+# open locks inherited) when bootstrap is root.
+BASHRC_BLOCK_UPSERT = r"""
+def upsert_bashrc_block(path, start, end, comment, lines):
+    import os
+
     existing_lines = []
-    if path.exists():
-        existing_lines = path.read_text(encoding="utf-8").splitlines()
-    out: list[str] = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            existing_lines = f.read().splitlines()
+    out = []
     in_block = False
     for line in existing_lines:
-        if line == PODMAN_BASHRC_BLOCK_START:
+        if line == start:
             in_block = True
             continue
-        if line == PODMAN_BASHRC_BLOCK_END:
+        if line == end:
             in_block = False
             continue
         if not in_block:
@@ -14970,17 +17598,92 @@ def upsert_managed_bashrc_block(path: Path, lines: list[str]) -> None:
         out.pop()
     if out:
         out.append("")
-    out.extend(
+    out.extend([start, comment, *lines, end, ""])
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out))
+"""
+_bashrc_block_namespace: dict[str, Any] = {}
+exec(BASHRC_BLOCK_UPSERT, _bashrc_block_namespace)
+PODMAN_BASHRC_COMMENT = (
+    "# Added by CoCalc project-host bootstrap so rootless podman works in login shells."
+)
+
+
+def bashrc_block_args(path: Path, lines: list[str]) -> dict[str, Any]:
+    return {
+        "path": str(path),
+        "start": PODMAN_BASHRC_BLOCK_START,
+        "end": PODMAN_BASHRC_BLOCK_END,
+        "comment": PODMAN_BASHRC_COMMENT,
+        "lines": list(lines),
+    }
+
+
+def upsert_managed_bashrc_block(path: Path, lines: list[str]) -> None:
+    _bashrc_block_namespace["upsert_bashrc_block"](**bashrc_block_args(path, lines))
+
+
+# Writes files (creating their directories) as whoever runs it: used for the
+# runtime user's own config files.
+USER_FILES_WRITE = r"""
+def write_user_files(files):
+    import os
+
+    for path, text in files.items():
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.tmp-%d" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+"""
+_user_files_namespace: dict[str, Any] = {}
+exec(USER_FILES_WRITE, _user_files_namespace)
+
+
+def run_python_as_user(
+    cfg: BootstrapConfig, user: str, source: str, call: str, args: dict[str, Any], desc: str
+) -> bool:
+    """Runs call(**args), defined in source, in a separate interpreter with the
+    user's uid and gid (no extra groups, a minimal environment): their home
+    is theirs, so nothing there is written, or chowned, as root."""
+    pw = pwd.getpwnam(user)
+    result = subprocess.run(
         [
-            PODMAN_BASHRC_BLOCK_START,
-            "# Added by CoCalc project-host bootstrap so rootless podman works in login shells.",
-            *lines,
-            PODMAN_BASHRC_BLOCK_END,
-            "",
-        ]
+            sys.executable,
+            "-I",
+            "-c",
+            source + f"\nimport json, sys\n{call}(**json.load(sys.stdin))\n",
+        ],
+        input=json.dumps(args),
+        text=True,
+        capture_output=True,
+        user=pw.pw_uid,
+        group=pw.pw_gid,
+        extra_groups=[],
+        env={"PATH": "/usr/bin:/bin", "HOME": pw.pw_dir, "LANG": "C.UTF-8"},
+        cwd="/",
+        close_fds=True,
+        timeout=60,
     )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(out), encoding="utf-8")
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip().splitlines()[-1:] or [""]
+        log_line(cfg, f"bootstrap: {desc} as {user} failed (ignored): {detail[0][:300]}")
+        return False
+    return True
+
+
+def upsert_bashrc_block_as_user(
+    cfg: BootstrapConfig, user: str, path: Path, lines: list[str]
+) -> None:
+    run_python_as_user(
+        cfg,
+        user,
+        BASHRC_BLOCK_UPSERT,
+        "upsert_bashrc_block",
+        bashrc_block_args(path, lines),
+        f"updating {path}",
+    )
 
 
 def configure_runtime_shell_env(cfg: BootstrapConfig) -> None:
@@ -14990,13 +17693,13 @@ def configure_runtime_shell_env(cfg: BootstrapConfig) -> None:
     if not lines:
         return
     bashrc = Path(runtime_home(cfg)) / ".bashrc"
-    upsert_managed_bashrc_block(bashrc, lines)
-    run_best_effort(
-        cfg,
-        ["chown", f"{cfg.ssh_user}:{cfg.ssh_user}", str(bashrc)],
-        "chown runtime bashrc podman env",
-    )
-
+    if os.geteuid() != 0:
+        upsert_managed_bashrc_block(bashrc, lines)
+        return
+    try:
+        upsert_bashrc_block_as_user(cfg, cfg.ssh_user, bashrc, lines)
+    except (KeyError, OSError, subprocess.SubprocessError) as err:
+        log_line(cfg, f"bootstrap: could not update {bashrc} as {cfg.ssh_user} (ignored): {err}")
 
 def upsert_env(path: str, key: str, value: str) -> None:
     env = read_env_assignments(path)
@@ -15056,20 +17759,38 @@ def report_bootstrap_status(
 def setup_master_conat_token(cfg: BootstrapConfig) -> None:
     if not cfg.conat_url or not cfg.bootstrap_token:
         return
-    path = Path("/mnt/cocalc/data/secrets/master-conat-token")
-    if path.exists():
-        log_line(cfg, "bootstrap: master conat token already present")
-        if cfg.ssh_user and cfg.ssh_user != "root":
-            run_best_effort(
-                cfg,
-                ["chown", f"{cfg.ssh_user}:{cfg.ssh_user}", str(path)],
-                "chown master conat token",
-            )
+    path = Path(DATA_ROOT) / "secrets" / "master-conat-token"
+    owner = runtime_file_owner(cfg)
+    # The data disk is the runtime user's: the token is read, written and
+    # handed over through a descriptor of secrets/, never by path.
+    secrets_fd = open_dir_nofollow(path.parent, create=True)
+    try:
         try:
-            os.chmod(path, 0o600)
-        except Exception:
-            pass
-        return
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=secrets_fd)
+        except FileNotFoundError:
+            fd = -1
+        except OSError as err:
+            if err.errno != errno.ELOOP:
+                raise
+            fd = -1  # a symlink at the name: replaced below
+        if fd >= 0:
+            try:
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    log_line(cfg, "bootstrap: master conat token already present")
+                    os.fchmod(fd, 0o600)
+                    if owner is not None:
+                        os.fchown(fd, *owner)
+                    return
+            finally:
+                os.close(fd)
+        data = fetch_master_conat_token(cfg)
+        write_file_at(secrets_fd, path.name, data, 0o600, owner)
+    finally:
+        os.close(secrets_fd)
+
+
+def fetch_master_conat_token(cfg: BootstrapConfig) -> bytes:
     log_line(cfg, "bootstrap: fetching master conat token")
     headers = {
         "Authorization": f"Bearer {cfg.bootstrap_token}",
@@ -15085,21 +17806,28 @@ def setup_master_conat_token(cfg: BootstrapConfig) -> None:
     try:
         request = urllib.request.Request(cfg.conat_url, headers=headers)
         with urllib.request.urlopen(request, context=context) as resp:
-            data = resp.read()
-        path.write_bytes(data)
+            return resp.read()
     except Exception as err:
         log_line(cfg, f"bootstrap: master-conat-token fetch failed via urllib ({err}); trying curl")
         if shutil.which("curl") is None:
             raise
+    # to a private temp file of root's, then read back; the bearer token goes
+    # in a header file, not in argv (readable by anyone via /proc)
+    with tempfile.TemporaryDirectory(prefix="cocalc-token-") as tmpdir:
+        dest = Path(tmpdir) / "token"
+        header_file = Path(tmpdir) / "auth-header"
+        fd = os.open(header_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"Authorization: Bearer {cfg.bootstrap_token}\n")
         run_cmd(
             cfg,
             [
                 "curl",
                 "-fsSL",
                 "-o",
-                str(path),
+                str(dest),
                 "-H",
-                f"Authorization: Bearer {cfg.bootstrap_token}",
+                f"@{header_file}",
                 "-H",
                 "User-Agent: cocalc-bootstrap/1.0 (master-conat-token)",
                 "-H",
@@ -15108,13 +17836,7 @@ def setup_master_conat_token(cfg: BootstrapConfig) -> None:
             ],
             "fetch master conat token via curl",
         )
-    os.chmod(path, 0o600)
-    if cfg.ssh_user and cfg.ssh_user != "root":
-        run_best_effort(
-            cfg,
-            ["chown", f"{cfg.ssh_user}:{cfg.ssh_user}", str(path)],
-            "chown master conat token",
-        )
+        return dest.read_bytes()
 
 
 def download_file(
@@ -15277,8 +17999,8 @@ def extract_bundle(cfg: BootstrapConfig, bundle: BundleSpec) -> BundleSpec:
 def tools_artifact_lock(root: str):
     """Coordinate tools extraction/activation with the project-host collector.
 
-    The tools directory isn't trusted, so nothing in it is opened, created
-    or changed by path: the lock is opened relative to a
+    The tools root may belong to the runtime user, so nothing in it is
+    opened, created or changed by path: the lock is opened relative to a
     descriptor of the root without following a symlink, and a lock file that
     isn't bootstrap's own (root's) regular file is replaced, never followed.
     """
@@ -15372,76 +18094,176 @@ def _replace_tools_lock(dirfd: int) -> None:
 def extract_bundle_unlocked(cfg: BootstrapConfig, bundle: BundleSpec) -> BundleSpec:
     bundle = resolve_bundle_spec(cfg, bundle)
     Path(cfg.bootstrap_tmp).mkdir(parents=True, exist_ok=True)
-    if cfg.bootstrap_user and cfg.bootstrap_user != "root":
+    if (
+        cfg.bootstrap_user
+        and cfg.bootstrap_user != "root"
+        and not in_root_only_bootstrap_state(cfg.bootstrap_tmp)
+    ):
         run_best_effort(
             cfg,
             ["chown", f"{cfg.bootstrap_user}:{cfg.bootstrap_user}", cfg.bootstrap_tmp],
             "chown bootstrap tmp",
         )
-    Path(bundle.root).mkdir(parents=True, exist_ok=True)
+    root = Path(bundle.root)
     desired_dir = Path(bundle.dir)
     current_path = Path(bundle.current)
-    if desired_dir.exists():
-        if current_path.is_symlink():
+    if desired_dir.parent != root:
+        raise RuntimeError(f"bundle dir {desired_dir} must be an entry of {root}")
+    # The root is the runtime user's: everything below happens through a
+    # descriptor opened without following a symlink, never by path.
+    root_fd = open_dir_nofollow(root, create=True)
+    try:
+        if entry_is_dir(root_fd, desired_dir.name):
             try:
-                if current_path.resolve() == desired_dir.resolve():
-                    log_line(
-                        cfg,
-                        f"bootstrap: bundle already current version={bundle.version or desired_dir.name} root={bundle.root}",
-                    )
-                    prune_bundle_versions(cfg, bundle)
-                    return bundle
-            except Exception:
-                pass
-        log_line(
-            cfg,
-            f"bootstrap: reusing existing bundle version={bundle.version or desired_dir.name} root={bundle.root}",
-        )
-    else:
-        try:
-            if bundle.fallback_manifest_url and not bundle.sha256:
-                # A kept version the store no longer serves: there is no
-                # checksum to verify a download against, so don't try one.
-                raise RuntimeError("no checksum for a kept version that is not installed")
-            download_file(cfg, bundle.url, bundle.remote)
-            verify_sha256(cfg, bundle.remote, bundle.sha256)
-        except Exception as err:
-            if not bundle.fallback_manifest_url:
-                raise
+                target = read_link_at(current_path)
+            except OSError:
+                target = None
+            if target in (str(desired_dir), desired_dir.name):
+                log_line(
+                    cfg,
+                    f"bootstrap: bundle already current version={bundle.version or desired_dir.name} root={bundle.root}",
+                )
+                os.close(root_fd)
+                root_fd = -1
+                prune_bundle_versions(cfg, bundle)
+                return bundle
             log_line(
                 cfg,
-                f"bootstrap: desired bundle version={bundle.version} is not installed and could not be downloaded ({err}); falling back to {bundle.fallback_manifest_url}",
+                f"bootstrap: reusing existing bundle version={bundle.version or desired_dir.name} root={bundle.root}",
             )
-            return extract_bundle_unlocked(
-                cfg,
-                replace(
-                    bundle,
-                    manifest_url=bundle.fallback_manifest_url,
-                    fallback_manifest_url=None,
-                ),
-            )
-        if desired_dir.exists():
-            shutil.rmtree(desired_dir)
-        desired_dir.mkdir(parents=True, exist_ok=True)
-        run_cmd(
-            cfg,
-            ["tar", "-xJf", bundle.remote, "--strip-components=1", "-C", bundle.dir],
-            f"extract {bundle.url}",
-        )
-    if cfg.ssh_user and cfg.ssh_user != "root":
-        run_best_effort(
-            cfg,
-            ["chown", "-R", f"{cfg.ssh_user}:{cfg.ssh_user}", bundle.dir],
-            f"chown {bundle.dir}",
-        )
-    if current_path.is_symlink() or current_path.exists():
-        if current_path.is_dir() and not current_path.is_symlink():
-            shutil.rmtree(current_path)
         else:
-            current_path.unlink()
-    current_path.symlink_to(desired_dir, target_is_directory=True)
+            try:
+                if bundle.fallback_manifest_url and not bundle.sha256:
+                    # A kept version the store no longer serves: there is no
+                    # checksum to verify a download against, so don't try one.
+                    raise RuntimeError("no checksum for a kept version that is not installed")
+                download_file(cfg, bundle.url, bundle.remote)
+                verify_sha256(cfg, bundle.remote, bundle.sha256)
+            except Exception as err:
+                if not bundle.fallback_manifest_url:
+                    raise
+                log_line(
+                    cfg,
+                    f"bootstrap: desired bundle version={bundle.version} is not installed and could not be downloaded ({err}); falling back to {bundle.fallback_manifest_url}",
+                )
+                os.close(root_fd)
+                root_fd = -1
+                return extract_bundle_unlocked(
+                    cfg,
+                    replace(
+                        bundle,
+                        manifest_url=bundle.fallback_manifest_url,
+                        fallback_manifest_url=None,
+                    ),
+                )
+            install_bundle_tree(cfg, bundle, root_fd, desired_dir.name)
+        # current may live elsewhere (project-host: next to bundles/)
+        if current_path.parent == root:
+            point_link_at(root_fd, current_path.name, str(desired_dir))
+        else:
+            link_dir_fd = open_dir_nofollow(current_path.parent, create=True)
+            try:
+                point_link_at(link_dir_fd, current_path.name, str(desired_dir))
+            finally:
+                os.close(link_dir_fd)
+    finally:
+        if root_fd >= 0:
+            os.close(root_fd)
     prune_bundle_versions(cfg, bundle)
     return bundle
+
+
+def read_link_at(path: Path) -> str:
+    """The target of the symlink path, read through its parent's descriptor."""
+    dir_fd = open_dir_nofollow(path.parent)
+    try:
+        return os.readlink(path.name, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def entry_is_dir(dirfd: int, name: str) -> bool:
+    try:
+        return stat.S_ISDIR(os.stat(name, dir_fd=dirfd, follow_symlinks=False).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def install_bundle_tree(
+    cfg: BootstrapConfig, bundle: BundleSpec, root_fd: int, version: str
+) -> None:
+    """Extracts the verified archive into a fresh root-only dir inside the
+    root (reached through its descriptor, so a rename of the name can't
+    redirect tar), strips setuid/setgid bits, hands the tree to the runtime
+    user, then renames it into place as version."""
+    staging = f".staging-{version}-{os.getpid()}-{os.urandom(4).hex()}"
+    os.mkdir(staging, 0o700, dir_fd=root_fd)
+    staging_fd = os.open(staging, O_DIR_NOFOLLOW, dir_fd=root_fd)
+    try:
+        try:
+            run_cmd(
+                cfg,
+                [
+                    "tar",
+                    "-xJf",
+                    bundle.remote,
+                    "--strip-components=1",
+                    "--no-same-owner",
+                    "-C",
+                    f"/proc/self/fd/{staging_fd}",
+                ],
+                f"extract {bundle.url}",
+                pass_fds=(staging_fd,),
+            )
+            owner = runtime_file_owner(cfg)
+            for _dir, dirs, files, dfd in os.fwalk(dir_fd=staging_fd, follow_symlinks=False):
+                for name in [*dirs, *files]:
+                    info = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    if (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)) and info.st_mode & (
+                        stat.S_ISUID | stat.S_ISGID
+                    ):
+                        os.chmod(name, stat.S_IMODE(info.st_mode) & ~(stat.S_ISUID | stat.S_ISGID), dir_fd=dfd)
+                    if owner is not None:
+                        os.chown(name, *owner, dir_fd=dfd, follow_symlinks=False)
+            # whatever is at the version's name is replaced, never followed
+            if entry_is_dir(root_fd, version):
+                shutil.rmtree(version, dir_fd=root_fd)
+            else:
+                try:
+                    os.unlink(version, dir_fd=root_fd)
+                except FileNotFoundError:
+                    pass
+            os.rename(staging, version, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        except BaseException:
+            shutil.rmtree(staging, dir_fd=root_fd, ignore_errors=True)
+            raise
+        # through the descriptor: the name may have changed since the rename
+        os.fchmod(staging_fd, 0o755)
+        if owner is not None:
+            os.fchown(staging_fd, *owner)
+    finally:
+        os.close(staging_fd)
+
+
+def point_link_at(dirfd: int, name: str, target: str) -> None:
+    """Makes name in dirfd a symlink to target: a new link renamed over the
+    name, so whatever is there is replaced (a directory is removed first)."""
+    tmp = f".{name}.{os.getpid()}.{os.urandom(4).hex()}"
+    os.symlink(target, tmp, dir_fd=dirfd)
+    try:
+        try:
+            os.rename(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+        except OSError as err:
+            if err.errno not in (errno.EISDIR, errno.ENOTEMPTY, errno.EEXIST) or not entry_is_dir(dirfd, name):
+                raise
+            shutil.rmtree(name, dir_fd=dirfd)
+            os.rename(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dirfd)
+        except OSError:
+            pass
+        raise
 
 
 def install_privileged_tool_binaries_from_archive(
@@ -15844,6 +18666,12 @@ def install_node_runtime_libs(
     log_line(cfg, f"bootstrap: published {source} as {target}")
 
 
+# `setcap cap_net_bind_service=+ep` as the kernel stores it (struct
+# vfs_cap_data, revision 2): the effective flag, then permitted and inheritable
+# for capabilities 0-31 and 32-63. CAP_NET_BIND_SERVICE is 10.
+NODE_BIND_SERVICE_CAPABILITY = struct.pack("<5I", 0x02000001, 1 << 10, 0, 0, 0)
+
+
 def configure_node_bind_service_capability(cfg: BootstrapConfig) -> None:
     direct_port = next(
         (
@@ -15855,24 +18683,113 @@ def configure_node_bind_service_capability(cfg: BootstrapConfig) -> None:
     )
     if not direct_port:
         return
-    if shutil.which("setcap") is None:
-        raise RuntimeError(
-            "setcap is required for the unprivileged project-host HTTPS listener"
-        )
-    node_path = (NODE_ROOT / "current" / "bin" / "node").resolve()
-    if not node_path.is_file() or not node_path.is_relative_to(NODE_ROOT.resolve()):
+    # Everything this step depends on (the node binary and its tree) is
+    # checked first, so any failure skips only the capability: the HTTPS
+    # listener then can't bind, and the rest of the reconcile still runs.
+    try:
+        set_node_bind_service_capability(cfg)
+    except Exception as err:
+        log_line(cfg, f"bootstrap: refusing to set the node bind capability: {err}")
+
+
+def set_node_bind_service_capability(cfg: BootstrapConfig) -> None:
+    # The capability must be on the binary the project-host wrapper runs: the
+    # root-owned node under NODE_ROOT (#1526) when it is executable, else the
+    # runtime user's nvm node (the wrapper's fallback).
+    if os.access(NODE_ROOT / "current" / "bin" / "node", os.X_OK):
+        set_root_node_bind_service_capability(cfg)
+    else:
+        set_nvm_node_bind_service_capability(cfg)
+
+
+def set_root_node_bind_service_capability(cfg: BootstrapConfig) -> None:
+    # NODE_ROOT is root's, so resolving its "current" link is safe; bin/ and the
+    # binary are then opened without following a symlink and must be root's own regular,
+    # not group/other-writable file, and the capability is set on that
+    # descriptor (setcap takes only a path).
+    root = NODE_ROOT.resolve()
+    release = (NODE_ROOT / "current").resolve()  # only the "current" link is followed
+    if not release.is_relative_to(root) or release == root:
         raise RuntimeError("unable to resolve the project-host node binary")
-    run_cmd(
+    node_path = release / "bin" / "node"
+    dirfd = open_dir_nofollow(str(release / "bin"))
+    try:
+        try:
+            fd = os.open(
+                "node",
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=dirfd,
+            )
+        except OSError as err:
+            if err.errno == errno.ELOOP:
+                raise UnsafeRuntimePath(f"{node_path} is a symlink") from err
+            raise
+    finally:
+        os.close(dirfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise UnsafeRuntimePath(f"{node_path} is not a regular file")
+        if st.st_uid != 0:
+            raise UnsafeRuntimePath(f"{node_path} is owned by uid {st.st_uid}")
+        if st.st_mode & 0o022:
+            raise UnsafeRuntimePath(f"{node_path} is group/other-writable")
+        log_line(cfg, f"bootstrap: allow project-host node to bind HTTPS port 443: {node_path}")
+        os.setxattr(fd, "security.capability", NODE_BIND_SERVICE_CAPABILITY)
+    finally:
+        os.close(fd)
+
+
+def set_nvm_node_bind_service_capability(cfg: BootstrapConfig) -> None:
+    # Fallback when the root-owned node isn't installed (the wrapper falls back to nvm too).
+    nvm_dir = Path(runtime_home(cfg)) / ".nvm"
+    result = run_cmd(
         cfg,
-        ["setcap", "cap_net_bind_service=+ep", str(node_path)],
-        "allow project-host node to bind HTTPS port 443",
+        [
+            "bash",
+            "-lc",
+            f'export NVM_DIR="{nvm_dir}"; . "$NVM_DIR/nvm.sh"; nvm which default',
+        ],
+        "resolve project-host node binary",
+        timeout=120,
+        as_user=cfg.ssh_user,
     )
+    output_lines = [line.strip() for line in (result.stdout or "").splitlines()]
+    node_path = os.path.normpath(output_lines[-1]) if output_lines else ""
+    versions_root = str(nvm_dir / "versions" / "node")
+    if not node_path.startswith(versions_root + "/"):
+        raise RuntimeError("unable to resolve the project-host nvm node binary")
+    # The runtime user owns everything under its home, so the binary is opened
+    # without following a symlink anywhere on its path, and the capability is
+    # set on that descriptor (setcap takes only a path).
+    dirfd = open_dir_nofollow(os.path.dirname(node_path))
+    try:
+        try:
+            fd = os.open(
+                os.path.basename(node_path),
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=dirfd,
+            )
+        except OSError as err:
+            if err.errno == errno.ELOOP:
+                raise UnsafeRuntimePath(f"{node_path} is a symlink") from err
+            raise
+    finally:
+        os.close(dirfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise UnsafeRuntimePath(f"{node_path} is not a regular file")
+        if st.st_uid != pwd.getpwnam(cfg.ssh_user).pw_uid:
+            raise UnsafeRuntimePath(f"{node_path} is owned by uid {st.st_uid}")
+        log_line(cfg, f"bootstrap: allow project-host node to bind HTTPS port 443: {node_path}")
+        os.setxattr(fd, "security.capability", NODE_BIND_SERVICE_CAPABILITY)
+    finally:
+        os.close(fd)
 
 
 def write_wrapper(cfg: BootstrapConfig) -> None:
     host_dir = project_host_runtime_root(cfg)
-    bin_dir = host_dir / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
     bundle_root = cfg.project_host_bundle.current
     if not bundle_root:
         bundle_root = str(host_dir / "bundles" / "current")
@@ -15913,21 +18830,16 @@ fi
 export UV_THREADPOOL_SIZE="${{UV_THREADPOOL_SIZE:-64}}"
 exec "$NODE_BIN" "{bundle_entry}" "$@"
 """
-    wrapper_path = bin_dir / "project-host"
-    wrapper_path.write_text(wrapper, encoding="utf-8")
-    wrapper_path.chmod(0o755)
-    if cfg.ssh_user and cfg.ssh_user != "root":
-        run_best_effort(
-            cfg,
-            ["chown", f"{cfg.ssh_user}:{cfg.ssh_user}", str(bin_dir), str(wrapper_path)],
-            "chown project-host wrapper",
-        )
+    try:
+        with runtime_bin_dir(cfg) as bin_fd:
+            write_file_at(bin_fd, "project-host", wrapper, 0o755, runtime_file_owner(cfg))
+    except UnsafeRuntimePath as err:
+        # Skip only this write; the running services are left alone.
+        log_line(cfg, f"bootstrap: refusing to write the project-host wrapper: {err}")
 
 
 def write_helpers(cfg: BootstrapConfig) -> None:
     runtime_root = project_host_runtime_root(cfg)
-    bin_dir = runtime_root / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
     rootctl_path = project_host_rootctl_path(cfg)
     core_handler_path = rootctl_path.with_name("cocalc-project-host-core-handler")
     ctl = """#!/usr/bin/env bash
@@ -16007,7 +18919,7 @@ exit 1
 """
     acp_status_script = """#!/usr/bin/env bash
 set -euo pipefail
-data_dir="${DATA:-${COCALC_DATA:-/btrfs/data}}"
+data_dir="${DATA:-${COCALC_DATA:-/mnt/cocalc/data}}"
 pid_file="$data_dir/acp-worker.pid"
 log_file="$data_dir/logs/acp-worker.log"
 
@@ -16052,7 +18964,7 @@ fi
 """
     acp_logs_script = """#!/usr/bin/env bash
 set -euo pipefail
-data_dir="${DATA:-${COCALC_DATA:-/btrfs/data}}"
+data_dir="${DATA:-${COCALC_DATA:-/mnt/cocalc/data}}"
 log_file="$data_dir/logs/acp-worker.log"
 lines="${1:-80}"
 if ! [[ "$lines" =~ ^[0-9]+$ ]]; then
@@ -16102,14 +19014,19 @@ timestamp="${5:-}"
 executable="${6:-project-host}"
 runtime_user="__RUNTIME_USER__"
 pid_file="/mnt/cocalc/data/project-host-app.pid"
-core_dir="/mnt/cocalc/data/forensics/core-dumps"
+# root's own dir: the data disk belongs to the runtime user, whose process
+# crash runs this handler as root
+core_dir="/var/lib/cocalc-project-host-core-dumps"
 max_bytes=$((1024 * 1024 * 1024))
 
 if ! [[ "${pid}" =~ ^[0-9]+$ ]] || ! [[ "${uid}" =~ ^[0-9]+$ ]]; then
   exit 0
 fi
 expected_uid="$(id -u "${runtime_user}" 2>/dev/null || true)"
-expected_pid="$(cat "${pid_file}" 2>/dev/null || true)"
+expected_pid=""
+if [ -f "${pid_file}" ] && [ ! -L "${pid_file}" ]; then
+  expected_pid="$(head -c 32 -- "${pid_file}" 2>/dev/null | tr -d '[:space:]' || true)"
+fi
 if [ -z "${expected_uid}" ] || [ "${uid}" != "${expected_uid}" ] || [ "${pid}" != "${expected_pid}" ]; then
   exit 0
 fi
@@ -16119,6 +19036,15 @@ if ! [[ "${supervisor_pid}" =~ ^[0-9]+$ ]] || [ "${parent_pid}" != "${supervisor
   exit 0
 fi
 
+if [ -L "${core_dir}" ] || [ "$(stat -c %u /var/lib)" != "0" ]; then
+  exit 0
+fi
+# on the root filesystem now: never let crashes fill it
+reserve_bytes=$((5 * 1024 * 1024 * 1024))
+avail_bytes="$(df --output=avail -B1 /var/lib 2>/dev/null | tail -n1 | tr -d '[:space:]' || true)"
+if ! [[ "${avail_bytes}" =~ ^[0-9]+$ ]] || [ "${avail_bytes}" -lt $((max_bytes + reserve_bytes)) ]; then
+  exit 0
+fi
 install -d -o root -g root -m 0700 "${core_dir}"
 exec 9>"${core_dir}/capture.lock"
 flock -x 9
@@ -16171,7 +19097,9 @@ PID_FILE="/mnt/cocalc/data/daemon.pid"
 HOST_AGENT_PID_FILE="/mnt/cocalc/data/host-agent.pid"
 CONAT_ROUTER_PID_FILE="/mnt/cocalc/data/conat-router.pid"
 CONAT_PERSIST_PID_FILE="/mnt/cocalc/data/conat-persist.pid"
-DAEMON_CONTROL_LOCK="/mnt/cocalc/data/tmp/project-host-daemon-control.lock"
+# root's alone, in a root-owned dir: a lock file in the runtime user's tmp
+# could be swapped for a symlink, and opening it by path would follow it.
+DAEMON_CONTROL_LOCK="/run/cocalc/project-host-daemon-control.lock"
 DAEMON_CONTROL_LOCK_WAIT_SECONDS="${COCALC_PROJECT_HOST_CONTROL_LOCK_WAIT_SECONDS:-30}"
 BOOTSTRAP_USER="__BOOTSTRAP_USER__"
 BOOTSTRAP_LIFECYCLE_LOCK="__BOOTSTRAP_LIFECYCLE_LOCK__"
@@ -16217,8 +19145,22 @@ run_daemon() {
 }
 
 acquire_daemon_control_lock() {
-  install -d -o "${RUNTIME_USER}" -g "${RUNTIME_USER}" -m 0700 "$(dirname "${DAEMON_CONTROL_LOCK}")"
-  exec 8>"${DAEMON_CONTROL_LOCK}"
+  local lock_dir old_umask
+  ensure_owned_runtime_dir /mnt/cocalc/data/tmp
+  lock_dir="$(dirname "${DAEMON_CONTROL_LOCK}")"
+  # /run is a tmpfs: (re)create the dir each time, and use it only if it is
+  # exactly root's 0711 directory.
+  install -d -o root -g root -m 0711 "${lock_dir}"
+  if [ -L "${lock_dir}" ] || [ "$(stat -c '%u:%g %a %F' "${lock_dir}")" != "0:0 711 directory" ]; then
+    echo "refusing daemon control lock dir ${lock_dir}: not root's 0711 directory" >&2
+    exit 1
+  fi
+  # root-only, so the runtime user can't open it and hold the lock
+  old_umask="$(umask)"
+  umask 077
+  exec 8>>"${DAEMON_CONTROL_LOCK}"
+  umask "${old_umask}"
+  chmod 0600 "${DAEMON_CONTROL_LOCK}"
   if ! flock -x -w "${DAEMON_CONTROL_LOCK_WAIT_SECONDS}" 8; then
     echo "timed out waiting for project-host daemon control lock" >&2
     exit 1
@@ -16235,6 +19177,21 @@ acquire_bootstrap_lifecycle_lock() {
   if ! flock -x -w "${BOOTSTRAP_LIFECYCLE_LOCK_WAIT_SECONDS}" 7; then
     echo "timed out waiting for bootstrap lifecycle lock" >&2
     exit 1
+  fi
+}
+
+# Like acquire_bootstrap_lifecycle_lock, but never waits: returns 1 (and
+# holds nothing) if bootstrap holds the lock.
+try_acquire_bootstrap_lifecycle_lock() {
+  install -d -o "${BOOTSTRAP_USER}" -g "${BOOTSTRAP_USER}" -m 0700 \
+    "$(dirname "${BOOTSTRAP_LIFECYCLE_LOCK}")"
+  touch "${BOOTSTRAP_LIFECYCLE_LOCK}"
+  chown "${BOOTSTRAP_USER}:${BOOTSTRAP_USER}" "${BOOTSTRAP_LIFECYCLE_LOCK}"
+  chmod 0600 "${BOOTSTRAP_LIFECYCLE_LOCK}"
+  exec 7>>"${BOOTSTRAP_LIFECYCLE_LOCK}"
+  if ! flock -x -n 7; then
+    exec 7>&-
+    return 1
   fi
 }
 
@@ -16417,13 +19374,141 @@ run_podman_as_runtime() {
     "${podman_prefix[@]}" podman "$@"
 }
 
+run_as_runtime_user() {
+  (cd / && sudo -n -u "${RUNTIME_USER}" -H "$@")
+}
+
+remove_runtime_path() {
+  # Parents such as /mnt/cocalc/data are the runtime user's, so root never
+  # walks into a directory here: anything inside could have been moved in
+  # from elsewhere. The runtime user empties it (then, for files of its
+  # subordinate ids, through `podman unshare`); root only removes the top
+  # entry (a file, a link, or the emptied directory) through its parent's
+  # descriptor. A symlinked parent is refused (nothing removed). Nothing
+  # falls back to deleting as root.
+  local path="$1" cgroup_manager
+  remove_runtime_path_entry "${path}" && return 0
+  run_as_runtime_user rm -rf --one-file-system -- "${path}" >/dev/null 2>&1 || true
+  remove_runtime_path_entry "${path}" && return 0
+  cgroup_manager="$(read_env_value CONTAINERS_CGROUP_MANAGER)"
+  run_podman_as_runtime 60s "$(podman_runtime_dir)" "${cgroup_manager:-cgroupfs}" \\
+    unshare rm -rf --one-file-system -- "${path}" >/dev/null 2>&1 || true
+  remove_runtime_path_entry "${path}" && return 0
+  echo "could not empty ${path} as runtime uid:gid $(runtime_uid):$(runtime_gid) (left: $(remove_runtime_path_entry "${path}" residue)); refusing root fallback (#94)" >&2
+  return 1
+}
+
+remove_runtime_path_entry() {
+  # Exit 0 once the path is gone (or refused), 3 while it is a directory
+  # with entries: never recursive. With "residue", it only prints at most
+  # 3 top-level entries left, as name (uid:gid), for the operator: one lazy
+  # scan, lstat only, nothing opened below the path.
+  python3 -I - "$1" "${2:-remove}" <<'PY'
+import errno
+import os
+import stat
+import sys
+
+path, mode = sys.argv[1], sys.argv[2]
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+parts = [part for part in path.split("/") if part]
+if not parts:
+    sys.exit("refusing to remove /")
+
+
+def residue(top_fd, limit=3):
+    found = []
+    try:
+        with os.scandir(top_fd) as entries:
+            for entry in entries:
+                if len(found) >= limit:
+                    break
+                try:
+                    info = os.stat(entry.name, dir_fd=top_fd, follow_symlinks=False)
+                    owner = f"{info.st_uid}:{info.st_gid}"
+                except OSError:
+                    owner = "?"
+                found.append(f"{ascii(entry.name[:64])} ({owner})")
+    except OSError:
+        pass
+    return ", ".join(found) or "unknown"
+
+
+fd = os.open("/", flags)
+try:
+    for part in parts[:-1]:
+        try:
+            next_fd = os.open(part, flags, dir_fd=fd)
+        except FileNotFoundError:
+            sys.exit(0)
+        except OSError as err:
+            if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                print(f"refusing to remove {path}: {part} is a symlink or not a directory", file=sys.stderr)
+                sys.exit(0)
+            raise
+        os.close(fd)
+        fd = next_fd
+    name = parts[-1]
+    if mode == "residue":
+        try:
+            top_fd = os.open(name, flags, dir_fd=fd)
+        except OSError:
+            print("unknown")
+            sys.exit(0)
+        try:
+            print(residue(top_fd))
+        finally:
+            os.close(top_fd)
+        sys.exit(0)
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode):
+            os.unlink(name, dir_fd=fd)
+        else:
+            os.rmdir(name, dir_fd=fd)
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        if err.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY):
+            sys.exit(3)
+        raise
+finally:
+    os.close(fd)
+PY
+}
+
 ensure_owned_runtime_dir() {
-  local path="$1" uid gid
-  uid="$(runtime_uid)"
-  gid="$(runtime_gid)"
-  install -d -o "${uid}" -g "${gid}" -m 0700 "${path}"
-  chown "${uid}:${gid}" "${path}"
-  chmod 0700 "${path}"
+  # Through descriptors, without following a symlink anywhere: a parent may
+  # be the runtime user's own (e.g. /run/user/<uid>), so a chown or chmod by
+  # path could be sent to any file.
+  python3 -I - "$1" "$(runtime_uid)" "$(runtime_gid)" <<'PY'
+import errno
+import os
+import sys
+
+path, uid, gid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+parts = [part for part in path.split("/") if part]
+fd = os.open("/", flags)
+try:
+    for index, part in enumerate(parts):
+        try:
+            try:
+                next_fd = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                os.mkdir(part, 0o700 if index == len(parts) - 1 else 0o755, dir_fd=fd)
+                next_fd = os.open(part, flags, dir_fd=fd)
+        except OSError as err:
+            if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                sys.exit(f"refusing runtime dir {path}: {part} is a symlink or not a directory")
+            raise
+        os.close(fd)
+        fd = next_fd
+    os.fchown(fd, uid, gid)
+    os.fchmod(fd, 0o700)
+finally:
+    os.close(fd)
+PY
 }
 
 ensure_podman_runroot() {
@@ -16494,7 +19579,7 @@ remove_safe_runtime_dir() {
   legacy_dir="/mnt/cocalc/data/tmp/cocalc-podman-runtime-${uid}"
   case "${path}" in
     "${run_dir}/cocalc-podman-runtime"|${legacy_dir})
-      rm -rf --one-file-system "${path}"
+      remove_runtime_path "${path}"
       ;;
     *)
       echo "refusing to remove unsafe Podman runtime dir: ${path}" >&2
@@ -16512,11 +19597,11 @@ cleanup_podman_runtime_state() {
   remove_safe_runtime_dir "${runtime_dir}"
   runroot="/run/cocalc/containers/rootless/${RUNTIME_USER}"
   if [ -e "${runroot}" ]; then
-    rm -rf --one-file-system "${runroot}"
+    remove_runtime_path "${runroot}"
   fi
   legacy_runroot="/mnt/cocalc/data/containers/rootless/${RUNTIME_USER}/run"
   if [ -e "${legacy_runroot}" ]; then
-    rm -rf --one-file-system "${legacy_runroot}"
+    remove_runtime_path "${legacy_runroot}"
   fi
   repair_runtime_environment
 }
@@ -16608,9 +19693,79 @@ PY
   )
 }
 
+# A failed boot preparation (typically a disk too busy at boot for its Podman
+# calls) used to keep project-host down until someone restarted the prepare
+# unit by hand. The watchdog's ensure retries it here, at most once per
+# PODMAN_BOOT_PREPARE_RETRY_SECONDS. The caller already holds the daemon
+# control lock, and bootstrap takes the lifecycle lock before that one, so
+# never wait for the lifecycle lock here: if bootstrap holds it, skip this
+# attempt without spending the retry interval (bootstrap prepares the host
+# itself, and the watchdog comes back a minute later).
+# Only retry while the project-host daemon is NOT running: preparation removes
+# the rootless Podman runroot and migrates storage, which must never happen
+# under a live daemon. With the daemon up, ensure (and restart, which checks
+# before it stops the daemon) refuses exactly as before this retry existed and
+# the daemon keeps running; the next ensure after it is gone retries.
+# (prepare_podman_boot also refuses while project processes are active; this
+# check does not depend on process titles.)
+# A retrying ensure holds the daemon control lock for the whole preparation,
+# up to about 600 s (the watchdog unit's TimeoutStartSec): a start, stop,
+# restart or protect issued meanwhile waits for it.
+# Sets PODMAN_BOOT_PREPARE_RETRY_OK=1 on success. It reports through that
+# variable, not its status, because it must never run as a condition: bash
+# ignores errexit for everything inside one, even a subshell that sets -e, and
+# prepare_podman_boot relies on errexit to stop at its first failing step.
+retry_failed_podman_boot_preparation() {
+  # Fixed path: this runs as root, so the stamp location is not taken from
+  # the environment.
+  local stamp="/run/cocalc/podman-boot-prepare-retry"
+  local interval="${PODMAN_BOOT_PREPARE_RETRY_SECONDS:-300}"
+  local now last status
+  PODMAN_BOOT_PREPARE_RETRY_OK=0
+  if project_host_app_running; then
+    echo "project-host is running; not retrying Podman boot preparation under it" >&2
+    return 0
+  fi
+  now="$(date +%s)"
+  last="$(cat "${stamp}" 2>/dev/null || true)"
+  case "${last}" in
+    ""|*[!0-9]*) last=0 ;;
+  esac
+  if [ $((now - last)) -lt "${interval}" ]; then
+    return 0
+  fi
+  if ! try_acquire_bootstrap_lifecycle_lock; then
+    echo "bootstrap is running; not retrying Podman boot preparation now" >&2
+    return 0
+  fi
+  # The stamp's dir is /run/cocalc itself, which the runtime user must be able
+  # to traverse to its rootless runroot and the project views (0711, as
+  # ensure_podman_runroot makes it): never tighten it here (install -d sets the
+  # mode of an existing dir too).
+  install -d -o root -g root -m 0711 "$(dirname "${stamp}")"
+  echo "${now}" > "${stamp}"
+  echo "Podman boot preparation failed earlier; retrying it" >&2
+  set +e
+  ( set -e; prepare_podman_boot )
+  status="$?"
+  set -e
+  exec 7>&-
+  if [ "${status}" -ne 0 ]; then
+    echo "Podman boot preparation retry failed (status ${status})" >&2
+    return 0
+  fi
+  systemctl reset-failed cocalc-project-host-prepare.service >/dev/null 2>&1 || true
+  echo "Podman boot preparation succeeded on retry" >&2
+  PODMAN_BOOT_PREPARE_RETRY_OK=1
+}
+
 require_podman_boot_preparation_not_failed() {
   if command -v systemctl >/dev/null 2>&1 && \
      systemctl is-failed --quiet cocalc-project-host-prepare.service; then
+    retry_failed_podman_boot_preparation
+    if [ "${PODMAN_BOOT_PREPARE_RETRY_OK}" = 1 ]; then
+      return 0
+    fi
     echo "Podman boot preparation failed; refusing to start project-host" >&2
     return 1
   fi
@@ -16639,7 +19794,8 @@ prepare_podman_boot() {
   legacy_runroot="/mnt/cocalc/data/containers/rootless/${RUNTIME_USER}/run"
   graphroot="/mnt/cocalc/data/containers/rootless/${RUNTIME_USER}/storage"
   db_path="${graphroot}/db.sql"
-  current_runroot="$(sed -n 's/^[[:space:]]*runroot[[:space:]]*=[[:space:]]*"\\([^"]*\\)".*/\\1/p' "${storage_conf}" 2>/dev/null | head -n1)"
+  # Read as the runtime user: the file is in their home.
+  current_runroot="$(cd /tmp && sudo -n -u "${RUNTIME_USER}" -H sed -n 's/^[[:space:]]*runroot[[:space:]]*=[[:space:]]*"\\([^"]*\\)".*/\\1/p' "${storage_conf}" 2>/dev/null | head -n1)"
   case "${current_runroot}" in
     ""|"${desired_runroot}"|"${legacy_runroot}")
       ;;
@@ -16651,22 +19807,32 @@ prepare_podman_boot() {
 
   runtime_dir="$(podman_runtime_dir)"
   remove_safe_runtime_dir "${runtime_dir}"
-  rm -rf --one-file-system "${desired_runroot}"
-  rm -rf --one-file-system "${legacy_runroot}"
+  remove_runtime_path "${desired_runroot}"
+  remove_runtime_path "${legacy_runroot}"
   repair_runtime_environment
 
-  install -d -o "${RUNTIME_USER}" -g "${RUNTIME_USER}" -m 0700 "${config_dir}"
-  tmp="$(mktemp "${config_dir}/storage.conf.tmp.XXXXXX")"
-  cat > "${tmp}" <<EOF
+  # The runtime user's home is theirs: storage.conf is written by that user,
+  # so nothing there is created, written or chowned as root.
+  (
+    cd /tmp
+    sudo -n -u "${RUNTIME_USER}" -H /bin/sh -s -- \
+      "${config_dir}" "${desired_runroot}" "${graphroot}" <<'SH'
+set -eu
+umask 077
+mkdir -p "$1"
+chmod 0700 "$1"
+tmp="$(mktemp "$1/storage.conf.tmp.XXXXXX")"
+cat > "$tmp" <<EOF
 [storage]
 driver = "overlay"
-runroot = "${desired_runroot}"
-graphroot = "${graphroot}"
+runroot = "$2"
+graphroot = "$3"
 EOF
-  chown "${RUNTIME_USER}:${RUNTIME_USER}" "${tmp}"
-  chmod 0600 "${tmp}"
-  mv -f "${tmp}" "${storage_conf}"
-  rm -f /mnt/cocalc/data/containers/runroot-migration-pending
+chmod 0600 "$tmp"
+mv -f "$tmp" "$1/storage.conf"
+SH
+  )
+  remove_runtime_path /mnt/cocalc/data/containers/runroot-migration-pending
 
   migrate_podman_database_runroot \
     "${db_path}" "${desired_runroot}" "${legacy_runroot}"
@@ -16675,7 +19841,9 @@ EOF
   if [ -z "${cgroup_manager}" ]; then
     cgroup_manager="cgroupfs"
   fi
-  run_podman_as_runtime 60s "${runtime_dir}" "${cgroup_manager}" system migrate
+  # A disk busy at boot (btrfs cleanup after a crash or mass delete) can make
+  # these first Podman calls slow; a timeout here keeps project-host down.
+  run_podman_as_runtime 120s "${runtime_dir}" "${cgroup_manager}" system migrate
   # `system migrate` tears down the rootless pause process, and on Ubuntu the
   # next Podman invocation is transitioned into the unprivileged_userns
   # AppArmor profile, where re-executing /proc/self/exe is denied.  The
@@ -16689,7 +19857,7 @@ EOF
   for _attempt in 1 2; do
     set +e
     reported_runroot="$(
-      run_podman_as_runtime 60s "${runtime_dir}" "${cgroup_manager}" \
+      run_podman_as_runtime 120s "${runtime_dir}" "${cgroup_manager}" \
         info --format '{{.Store.RunRoot}}' 2>"${probe_errors}"
     )"
     status="$?"
@@ -16978,9 +20146,15 @@ attach_external_pid_tree_to_project_pool() {
 }
 
 read_pid_file() {
-  local file="$1"
-  if [ -r "${file}" ]; then
-    tr -d '[:space:]' < "${file}" 2>/dev/null || true
+  # The pid files are in the runtime user's data dir: only a regular file,
+  # at most a few bytes, and only digits count.
+  local file="$1" value
+  if [ -f "${file}" ] && [ ! -L "${file}" ]; then
+    value="$(head -c 32 -- "${file}" 2>/dev/null | tr -d '[:space:]' || true)"
+    case "${value}" in
+      ""|*[!0-9]*) ;;
+      *) printf '%s' "${value}" ;;
+    esac
   fi
 }
 
@@ -17240,15 +20414,17 @@ __HOST_INTRUSION_SNAPSHOT_HELPER__
 PY
 }
 
+# Lock order, everywhere: bootstrap lifecycle lock, then daemon control lock
+# (bootstrap holds the former while it stops and starts the daemon).
+if [ "${cmd}" = "prepare-podman-boot" ]; then
+  acquire_bootstrap_lifecycle_lock
+fi
+
 case "${cmd}" in
   start|ensure|restart|stop|protect|prepare-podman-boot)
     acquire_daemon_control_lock
     ;;
 esac
-
-if [ "${cmd}" = "prepare-podman-boot" ]; then
-  acquire_bootstrap_lifecycle_lock
-fi
 
 case "${cmd}" in
   start|ensure)
@@ -17388,77 +20564,56 @@ esac
     rootctl = rootctl.replace(
         "__HOST_INTRUSION_SNAPSHOT_HELPER__", HOST_INTRUSION_SNAPSHOT_HELPER
     )
-    (bin_dir / "ctl").write_text(ctl, encoding="utf-8")
-    (bin_dir / "start-project-host").write_text(start_ph, encoding="utf-8")
-    (bin_dir / "logs").write_text(logs_script, encoding="utf-8")
-    (bin_dir / "acp-status").write_text(acp_status_script, encoding="utf-8")
-    (bin_dir / "acp-logs").write_text(acp_logs_script, encoding="utf-8")
-    (bin_dir / "logs-cf").write_text(logs_cf_script, encoding="utf-8")
-    (bin_dir / "ctl-cf").write_text(ctl_cf_script, encoding="utf-8")
+    runtime_scripts = {
+        "ctl": ctl,
+        "start-project-host": start_ph,
+        "logs": logs_script,
+        "acp-status": acp_status_script,
+        "acp-logs": acp_logs_script,
+        "logs-cf": logs_cf_script,
+        "ctl-cf": ctl_cf_script,
+    }
     rootctl_path.parent.mkdir(parents=True, exist_ok=True)
     rootctl_path.write_text(rootctl, encoding="utf-8")
     core_handler_path.parent.mkdir(parents=True, exist_ok=True)
     core_handler_path.write_text(core_handler, encoding="utf-8")
-    for name in [
-        "ctl",
-        "start-project-host",
-        "logs",
-        "acp-status",
-        "acp-logs",
-        "logs-cf",
-        "ctl-cf",
-    ]:
-        (bin_dir / name).chmod(0o755)
     rootctl_path.chmod(0o755)
     core_handler_path.chmod(0o755)
-    if cfg.ssh_user and cfg.ssh_user != "root":
-        helper_paths = [
-            bin_dir / "ctl",
-            bin_dir / "start-project-host",
-            bin_dir / "logs",
-            bin_dir / "acp-status",
-            bin_dir / "acp-logs",
-            bin_dir / "logs-cf",
-            bin_dir / "ctl-cf",
-        ]
-        chown_paths_best_effort(
-            cfg,
-            cfg.ssh_user,
-            [bin_dir, *helper_paths],
-            "chown runtime helper scripts",
-        )
 
+    # The fetch-*.sh tools run bootstrap.py, which is root's: they are admin
+    # wrappers only (below), never runtime-owned scripts that root might run.
     bootstrap_dir = Path(cfg.bootstrap_dir)
     bootstrap_py = bootstrap_dir / "bootstrap.py"
-    fetch_project_bundle = f"""#!/usr/bin/env bash
+    fetch_scripts = {
+        f"fetch-{label}.sh": f"""#!/usr/bin/env bash
 set -euo pipefail
-exec python3 "{bootstrap_py}" --bootstrap-dir "{bootstrap_dir}" --only project_bundle
+# bootstrap.py and its state are root's: run as root
+if [ "$(id -u)" -ne 0 ]; then
+  exec sudo -n "$0" "$@"
+fi
+cd /
+exec python3 -I "{bootstrap_py}" --bootstrap-dir "{bootstrap_dir}" --only {only}
 """
-    fetch_project_host = f"""#!/usr/bin/env bash
-set -euo pipefail
-exec python3 "{bootstrap_py}" --bootstrap-dir "{bootstrap_dir}" --only project_host_bundle
-"""
-    fetch_tools = f"""#!/usr/bin/env bash
-set -euo pipefail
-exec python3 "{bootstrap_py}" --bootstrap-dir "{bootstrap_dir}" --only tools_bundle
-"""
-    (bin_dir / "fetch-project-bundle.sh").write_text(fetch_project_bundle, encoding="utf-8")
-    (bin_dir / "fetch-project-host.sh").write_text(fetch_project_host, encoding="utf-8")
-    (bin_dir / "fetch-tools.sh").write_text(fetch_tools, encoding="utf-8")
-    for name in ["fetch-project-bundle.sh", "fetch-project-host.sh", "fetch-tools.sh"]:
-        (bin_dir / name).chmod(0o755)
-    if cfg.ssh_user and cfg.ssh_user != "root":
-        fetch_paths = [
-            bin_dir / "fetch-project-bundle.sh",
-            bin_dir / "fetch-project-host.sh",
-            bin_dir / "fetch-tools.sh",
-        ]
-        chown_paths_best_effort(
-            cfg,
-            cfg.ssh_user,
-            fetch_paths,
-            "chown runtime fetch helpers",
+        for label, only in (
+            ("project-bundle", "project_bundle"),
+            ("project-host", "project_host_bundle"),
+            ("tools", "tools_bundle"),
         )
+    }
+    owner = runtime_file_owner(cfg)
+    try:
+        with runtime_bin_dir(cfg) as bin_fd:
+            for name, script in runtime_scripts.items():
+                write_file_at(bin_fd, name, script, 0o755, owner)
+            for name in fetch_scripts:
+                # copies from older bootstraps (runtime-owned)
+                try:
+                    os.unlink(name, dir_fd=bin_fd)
+                except FileNotFoundError:
+                    pass
+    except UnsafeRuntimePath as err:
+        # Skip only these writes; the running services are left alone.
+        log_line(cfg, f"bootstrap: refusing to write runtime helper scripts: {err}")
 
     admin_root = Path(cfg.bootstrap_root)
     if admin_root != runtime_root:
@@ -17472,9 +20627,6 @@ exec python3 "{bootstrap_py}" --bootstrap-dir "{bootstrap_dir}" --only tools_bun
             "acp-logs",
             "logs-cf",
             "ctl-cf",
-            "fetch-project-bundle.sh",
-            "fetch-project-host.sh",
-            "fetch-tools.sh",
         ]:
             script = (
                 "#!/usr/bin/env bash\n"
@@ -17487,6 +20639,10 @@ exec python3 "{bootstrap_py}" --bootstrap-dir "{bootstrap_dir}" --only tools_bun
                 "cd /\n"
                 'exec sudo -n -u "$RUNTIME_USER" -H "$RUNTIME_SCRIPT" "$@"\n'
             )
+            target = admin_bin / name
+            target.write_text(script, encoding="utf-8")
+            target.chmod(0o755)
+        for name, script in fetch_scripts.items():
             target = admin_bin / name
             target.write_text(script, encoding="utf-8")
             target.chmod(0o755)
@@ -17509,6 +20665,16 @@ exec python3 "{bootstrap_py}" --bootstrap-dir "{bootstrap_dir}" --only tools_bun
                 [admin_bin, *admin_paths],
                 "chown admin helper scripts",
             )
+
+
+PERSIST_TMPFILES_CONF = "/etc/tmpfiles.d/cocalc-persist.conf"
+
+
+def persist_tmpfiles_conf(user: str) -> str:
+    """tmpfiles.d line for /run/cocalc-persist (finding 028 B-3a)."""
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+        raise ValueError(f"unexpected account name for tmpfiles.d: {user!r}")
+    return f"d /run/cocalc-persist 0700 {user} {user} -\n"
 
 
 def configure_autostart(cfg: BootstrapConfig) -> None:
@@ -17535,7 +20701,8 @@ Group={cfg.ssh_user}
 WorkingDirectory=/
 ExecStart=/bin/bash -lc "{watchdog_command}"
 KillMode=process
-TimeoutStartSec=180
+# ensure may retry a failed boot preparation (see the rootctl).
+TimeoutStartSec=600
 """
     watchdog_timer = """[Unit]
 Description=Run CoCalc project-host watchdog every minute
@@ -17564,7 +20731,7 @@ User=root
 Group=root
 WorkingDirectory=/
 ExecStart={rootctl} prepare-podman-boot
-TimeoutStartSec=180
+TimeoutStartSec=600
 RemainAfterExit=yes
 
 [Install]
@@ -17630,6 +20797,21 @@ WantedBy=multi-user.target
     os.chmod("/etc/systemd/system/cocalc-project-host-prepare.service", 0o644)
     os.chmod("/etc/systemd/system/cocalc-project-host-start.service", 0o644)
     os.chmod("/etc/systemd/system/cocalc-project-host-shutdown.service", 0o644)
+    # The persist server's durability records (finding 028): a per-boot tmpfs
+    # directory that only the project-host account can write, provisioned by
+    # tmpfiles.d (never a unit's RuntimeDirectory=, which a restart removes).
+    # The persist server refuses disk streams (and pages) if it is missing or
+    # unsafe, so a failure here is caught there.
+    Path("/etc/tmpfiles.d").mkdir(parents=True, exist_ok=True)
+    Path(PERSIST_TMPFILES_CONF).write_text(
+        persist_tmpfiles_conf(cfg.ssh_user), encoding="utf-8"
+    )
+    os.chmod(PERSIST_TMPFILES_CONF, 0o644)
+    run_best_effort(
+        cfg,
+        ["systemd-tmpfiles", "--create", PERSIST_TMPFILES_CONF],
+        "create the persist records directory",
+    )
     run_best_effort(cfg, ["systemctl", "daemon-reload"], "reload systemd")
     # The distribution unit manages rootful containers and races with CoCalc's
     # dedicated rootless runtime during boot. Managed hosts must never use it.
@@ -17805,6 +20987,9 @@ OOMScoreAdjust={HOST_CRITICAL_OOM_SCORE_ADJ}
         )
 
 
+CLOUDFLARED_NO_MPTCP_DROPIN = "[Service]\nEnvironment=GODEBUG=multipathtcp=0\n"
+
+
 def configure_cloudflared(cfg: BootstrapConfig) -> None:
     if not cfg.cloudflared.enabled:
         return
@@ -17971,8 +21156,16 @@ Type=simple
         recovery_dropin_dir / "cocalc-recovery.conf",
         "[Service]\nTimeoutStopSec=30\n",
     )
+    # cloudflared is a Go program, and Go listeners use MPTCP by default; its
+    # metrics listener is loopback-only, but MPTCP is surface it doesn't
+    # need. A drop-in of its own, and not a service change: it takes effect at
+    # the next restart instead of forcing one.
+    no_mptcp_dropin_changed = write_text_if_changed(
+        recovery_dropin_dir / "cocalc-no-mptcp.conf",
+        CLOUDFLARED_NO_MPTCP_DROPIN,
+    )
     service_changed = unit_changed or service_changed
-    if unit_changed or recovery_dropin_changed:
+    if unit_changed or recovery_dropin_changed or no_mptcp_dropin_changed:
         run_cmd(cfg, ["systemctl", "daemon-reload"], "daemon-reload", timeout=30)
     run_cmd(cfg, ["systemctl", "enable", "cocalc-cloudflared"], "enable cloudflared")
     active = run_cmd(
@@ -18122,9 +21315,27 @@ def project_host_restart_fingerprint(cfg: BootstrapConfig) -> dict[str, str]:
     def digest_bytes(data: bytes) -> str:
         return hashlib.sha256(data).hexdigest()
 
-    def add_file(key: str, path: Path | str) -> None:
+    def add_file(key: str, path: Path | str, dir_fd: int | None = None) -> None:
+        # Some of these are in runtime-owned dirs: never follow a symlink
+        # there, read only regular files, and at most a bounded size.
         try:
-            parts[key] = digest_bytes(Path(path).read_bytes())
+            fd = os.open(
+                path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd
+            )
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    parts[key] = "not-a-regular-file"
+                    return
+                info = os.fstat(fd)
+                with os.fdopen(fd, "rb", closefd=False) as f:
+                    data = f.read(FINGERPRINT_MAX_FILE_BYTES + 1)
+                if len(data) > FINGERPRINT_MAX_FILE_BYTES:
+                    # stable, so an unchanged big file isn't a change
+                    parts[key] = f"too-large:{info.st_size}:{info.st_mtime_ns}"
+                    return
+                parts[key] = digest_bytes(data)
+            finally:
+                os.close(fd)
         except FileNotFoundError:
             parts[key] = "missing"
         except OSError as exc:
@@ -18154,13 +21365,32 @@ def project_host_restart_fingerprint(cfg: BootstrapConfig) -> dict[str, str]:
         parts["node_binary"] = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_size}"
     except OSError:
         parts["node_binary"] = "missing"
-    bin_dir = project_host_runtime_root(cfg) / "bin"
+    # R/bin through the same no-follow descriptors as the writes
+    bin_fd = -1
     try:
-        for entry in sorted(bin_dir.iterdir()):
-            if entry.is_file():
-                add_file(f"bin:{entry.name}", entry)
+        root_fd = open_dir_nofollow(project_host_runtime_root(cfg))
+        try:
+            bin_fd = os.open("bin", O_DIR_NOFOLLOW, dir_fd=root_fd)
+        except OSError as err:
+            if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise UnsafeRuntimePath("bin is a symlink or not a directory") from err
+            raise
+        finally:
+            os.close(root_fd)
+        for name in sorted(os.listdir(bin_fd)):
+            info = os.stat(name, dir_fd=bin_fd, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode):
+                add_file(f"bin:{name}", name, dir_fd=bin_fd)
     except FileNotFoundError:
         parts["bin"] = "missing"
+    except UnsafeRuntimePath:
+        parts["bin"] = "unsafe"  # stable: refused the same way every time
+    except OSError as exc:
+        # Unknown is a change: never skip a restart on a read failure.
+        parts["bin"] = f"unreadable:{os.urandom(8).hex()}:{exc.errno}"
+    finally:
+        if bin_fd >= 0:
+            os.close(bin_fd)
     env_path = Path(cfg.env_file)
     local_env_path = env_path.with_name(
         env_path.name[:-4] + ".local.env"
@@ -18305,6 +21535,8 @@ def touch_paths(paths: list[str]) -> None:
 
 def run_provision(cfg: BootstrapConfig) -> int:
     log_line(cfg, "bootstrap: starting provision")
+    # Before anything is written beneath /var/lib/cocalc by name.
+    ensure_cocalc_state_root(cfg)
     report_bootstrap_status(cfg, "running", "Preparing bootstrap environment")
     record_operation_start(cfg, "provision")
     try:
@@ -18341,6 +21573,8 @@ def run_provision(cfg: BootstrapConfig) -> int:
 
 def run_reconcile(cfg: BootstrapConfig, restart_if_changed: bool = False) -> int:
     log_line(cfg, "bootstrap: starting reconcile")
+    # Before anything is written beneath /var/lib/cocalc by name.
+    ensure_cocalc_state_root(cfg)
     report_bootstrap_status(cfg, "running", "Reconciling host software")
     record_operation_start(cfg, "reconcile")
     # At boot, systemd has already started the stack; restarting it again
@@ -18364,6 +21598,7 @@ def run_reconcile(cfg: BootstrapConfig, restart_if_changed: bool = False) -> int
         image_size_gb = compute_image_size(cfg)
         install_btrfs_helper(cfg)
         install_privileged_wrappers(cfg)
+        migrate_image_root_links(cfg)
         reconcile_storage_and_containment(cfg)
         ensure_subuids(cfg)
         ensure_runtime_user_manager(cfg)
@@ -18372,6 +21607,8 @@ def run_reconcile(cfg: BootstrapConfig, restart_if_changed: bool = False) -> int
                 cfg, "running", "Installing container runtime"
             )
             extract_bundle(cfg, cfg.container_runtime_bundle)
+        # stopped before the config changes, so no root podman runs meanwhile
+        disable_root_podman_units(cfg)
         configure_podman(cfg)
         verify_runtime_user_contract(cfg)
         write_env(cfg, image_size_gb)
@@ -18436,6 +21673,8 @@ def run_reconcile(cfg: BootstrapConfig, restart_if_changed: bool = False) -> int
 
 def run_reconcile_helpers(cfg: BootstrapConfig) -> int:
     log_line(cfg, "bootstrap: starting helper-only reconcile")
+    # Before anything is written beneath /var/lib/cocalc by name.
+    ensure_cocalc_state_root(cfg)
     report_bootstrap_status(cfg, "running", "Reconciling privileged host helpers")
     record_operation_start(cfg, "reconcile")
     try:
@@ -18446,7 +21685,9 @@ def run_reconcile_helpers(cfg: BootstrapConfig) -> int:
         configure_host_integrity_watch(cfg)
         configure_btrfs_scrub(cfg)
         configure_kernel_sysctl_hardening(cfg)
+        disable_root_podman_units(cfg)
         install_privileged_wrappers(cfg)
+        migrate_image_root_links(cfg)
         install_privileged_tool_binaries(cfg)
         write_helpers(cfg)
         configure_runtime_sudoers(cfg)
@@ -18468,6 +21709,8 @@ def run_reconcile_helpers(cfg: BootstrapConfig) -> int:
 
 def run_reconcile_environment(cfg: BootstrapConfig) -> int:
     log_line(cfg, "bootstrap: starting environment-only reconcile")
+    # Before anything is written beneath /var/lib/cocalc by name.
+    ensure_cocalc_state_root(cfg)
     report_bootstrap_status(
         cfg, "running", "Reconciling managed project-host environment"
     )
@@ -18498,7 +21741,7 @@ def run_bootstrap(cfg: BootstrapConfig) -> int:
     report_bootstrap_status(cfg, "running", "Starting project-host services")
     start_project_host(cfg)
     report_bootstrap_status(cfg, "running", "Finalizing bootstrap")
-    touch_paths(cfg.bootstrap_done_paths)
+    mark_bootstrap_done(cfg)
     write_bootstrap_state_files(cfg)
     log_line(cfg, "bootstrap: completed successfully")
     return 0
@@ -18537,6 +21780,9 @@ def main(argv: list[str]) -> int:
     if not bootstrap_dir:
         parser.error("one of --bootstrap-dir or --config is required")
     cfg = load_config(bootstrap_dir)
+    # Every mode writes beneath /var/lib/cocalc by name (lifecycle export,
+    # status): make it root's first.
+    ensure_cocalc_state_root(cfg)
     only = parse_only(args.only)
     log_line(cfg, "bootstrap: starting python bootstrap")
     log_line(cfg, f"bootstrap: user={cfg.bootstrap_user} home={cfg.bootstrap_home} root={cfg.bootstrap_root}")
@@ -18583,19 +21829,32 @@ def main(argv: list[str]) -> int:
             with bootstrap_operation_lock(cfg):
                 cfg = load_config(bootstrap_dir)
                 if args.restart_if_changed:
-                    return run_reconcile(cfg, restart_if_changed=True)
-                return run_reconcile(cfg)
+                    rc = run_reconcile(cfg, restart_if_changed=True)
+                else:
+                    rc = run_reconcile(cfg)
+                if rc == 0:
+                    finish_successful_run(cfg)
+                return rc
         if args.mode == "helpers":
             with bootstrap_operation_lock(cfg):
                 cfg = load_config(bootstrap_dir)
-                return run_reconcile_helpers(cfg)
+                rc = run_reconcile_helpers(cfg)
+                if rc == 0:
+                    finish_successful_run(cfg)
+                return rc
         if args.mode == "environment":
             with bootstrap_operation_lock(cfg):
                 cfg = load_config(bootstrap_dir)
-                return run_reconcile_environment(cfg)
+                rc = run_reconcile_environment(cfg)
+                if rc == 0:
+                    finish_successful_run(cfg)
+                return rc
         with bootstrap_operation_lock(cfg):
             cfg = load_config(bootstrap_dir)
-            return run_bootstrap(cfg)
+            rc = run_bootstrap(cfg)
+            if rc == 0:
+                finish_successful_run(cfg)
+            return rc
     except Exception as exc:
         log_line(cfg, f"bootstrap: failed: {exc}")
         # Bootstrap may fail before the host can heartbeat its local state.

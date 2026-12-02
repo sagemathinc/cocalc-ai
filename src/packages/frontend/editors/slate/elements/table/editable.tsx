@@ -10,6 +10,14 @@ import { padLeft, padRight, padCenter } from "../../util";
 import { serialize } from "../../slate-to-markdown";
 import getStyles from "./style";
 
+// A pipe in a cell's content would end the cell (even inside code). Splitting
+// a row into cells turns "\\|" into "|" by dropping the character before the
+// pipe, whatever it is, so every pipe gets one more backslash: a backslash
+// already in front of it is part of the cell's own markdown.
+function escapeCellPipes(markdown: string): string {
+  return markdown.replace(/\|/g, "\\|");
+}
+
 function fromSlate({ node, children, info, childInfo }) {
   switch (node.type) {
     case "table": // a table
@@ -54,6 +62,7 @@ function fromSlate({ node, children, info, childInfo }) {
 
     case "th": // a heading entry in a row in the thead
     case "td": // a data entry in a row
+      children = escapeCellPipes(children);
       if (info.index != null) {
         const data = info.table?.[info.index];
         if (data != null) {
@@ -103,21 +112,35 @@ export const Element = ({ attributes, children, element }) => {
     case "tr":
       return <tr {...attributes}>{children}</tr>;
     case "th":
-      backgroundColor = focused && selected ? "#e8f2ff" : undefined;
+      backgroundColor =
+        focused && selected ? "var(--cocalc-ui-selected, #e8f2ff)" : undefined;
       return (
         <th
           {...attributes}
-          style={{ backgroundColor, textAlign: element.align ?? "left" } as CSS}
+          style={
+            {
+              ...getStyles().cellStyle,
+              backgroundColor,
+              textAlign: element.align ?? "left",
+            } as CSS
+          }
         >
           {children}
         </th>
       );
     case "td":
-      backgroundColor = focused && selected ? "#e8f2ff" : undefined;
+      backgroundColor =
+        focused && selected ? "var(--cocalc-ui-selected, #e8f2ff)" : undefined;
       return (
         <td
           {...attributes}
-          style={{ backgroundColor, textAlign: element.align ?? "left" } as CSS}
+          style={
+            {
+              ...getStyles().cellStyle,
+              backgroundColor,
+              textAlign: element.align ?? "left",
+            } as CSS
+          }
         >
           {children}
         </td>

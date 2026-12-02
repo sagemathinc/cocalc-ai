@@ -1,5 +1,10 @@
 import getLogger from "@cocalc/backend/logger";
+import { executePodman } from "@cocalc/backend/podman";
 import { AGENT_RPC_REPORT_VERSION } from "@cocalc/conat/agents/rpc-reports";
+import {
+  buildHostBaseMetadata,
+  buildHostReportMetadata,
+} from "./host-report-payload";
 import { getProjectContentDomain } from "./content-origin";
 import { randomUUID } from "crypto";
 import { readFileSync } from "node:fs";
@@ -50,7 +55,9 @@ import {
   invalidateBackupConfig,
   releaseProjectArchiveFreeze,
 } from "./file-server";
+import { invalidateBackupConfigReply } from "./backup-profile";
 import { getHostIntegrity, refreshHostIntegrity } from "./host-integrity";
+import { runtimeUidModeHeartbeat } from "@cocalc/project-runner/run/runtime-hardening";
 import { getInstalledRuntimeArtifacts, getSoftwareVersions } from "./software";
 import { getBootstrapLifecycle } from "./bootstrap-lifecycle";
 import { upgradeSoftware } from "./upgrade";
@@ -98,7 +105,7 @@ import {
 import {
   ensureRootfsTrivyScannerPrepared,
   getRootfsTrivyScannerProvisioningStatus,
-  prepareDefaultRootfsTrivyScanner,
+  startRootfsScannerBackgroundPreparation,
   runRootfsTrivyScan,
 } from "./rootfs-scan";
 import {
@@ -137,6 +144,7 @@ import { upsertProjectStopPolicy } from "./sqlite/stop-policy";
 import { querySqlite } from "./sqlite/admin-query";
 import { readAgentTurns } from "./agent-turns";
 import { startHostPressureController } from "./host-pressure";
+import { startPressurePolicyRefresh } from "./pressure-policy";
 import { redactRuntimeLogText } from "./runtime-diagnostics-redaction";
 import {
   cancelRootfsBuild as cancelRootfsBuildOnHost,
@@ -725,22 +733,17 @@ async function readRuntimeLogTail(
 async function runPodmanCommand(
   args: string[],
 ): Promise<{ stdout: string; stderr: string; exit_code: number }> {
-  let result = await executeCode({
-    command: "podman",
-    args,
+  let result = await executePodman(args, {
     timeout: 30,
-    env: podmanEnv(),
     err_on_exit: false,
   });
   if (result.exit_code === 0) return result;
   if (containerMissingError(String(result.stderr ?? result.stdout ?? ""))) {
     return result;
   }
-  result = await executeCode({
-    command: "sudo",
-    args: ["-n", "podman", ...args],
+  result = await executePodman(args, {
+    sudo: true,
     timeout: 30,
-    env: podmanEnv(),
     err_on_exit: false,
   });
   return result;
@@ -766,14 +769,20 @@ async function runDiagnosticCommand({
   let executedCommand = command;
   let executedArgs = args;
   let result: { stdout: string; stderr: string; exit_code: number };
+  // podman goes through its wrapper (the launch rules), never executeCode
+  const run = (command: string, args: string[]) =>
+    command === "podman"
+      ? executePodman(args, { timeout, env, err_on_exit: false })
+      : command === "sudo" && args[0] === "-n" && args[1] === "podman"
+        ? executePodman(args.slice(2), {
+            sudo: true,
+            timeout,
+            env,
+            err_on_exit: false,
+          })
+        : executeCode({ command, args, timeout, env, err_on_exit: false });
   try {
-    result = await executeCode({
-      command,
-      args,
-      timeout,
-      env,
-      err_on_exit: false,
-    });
+    result = await run(command, args);
   } catch (err) {
     return diagnosticCommandError({
       command: executedCommand,
@@ -785,13 +794,7 @@ async function runDiagnosticCommand({
     executedCommand = "sudo";
     executedArgs = ["-n", command, ...args];
     try {
-      result = await executeCode({
-        command: executedCommand,
-        args: executedArgs,
-        timeout,
-        env,
-        err_on_exit: false,
-      });
+      result = await run(executedCommand, executedArgs);
     } catch (err) {
       return diagnosticCommandError({
         command: executedCommand,
@@ -1598,6 +1601,23 @@ export async function startMasterRegistration({
         after,
       };
     },
+    async probeClaudeSubscriptionUsage({
+      project_id,
+      account_id,
+      credential_id,
+    }) {
+      await awaitReadyForControl(
+        "probeClaudeSubscriptionUsage",
+        waitUntilReady,
+      );
+      const { probeClaudeSubscriptionUsage } =
+        await import("./acp/claude-usage-probe");
+      return await probeClaudeSubscriptionUsage({
+        projectId: project_id,
+        accountId: account_id,
+        credentialId: credential_id,
+      });
+    },
     async runSyntheticRuntimeProbe() {
       await awaitReadyForControl("runSyntheticRuntimeProbe", waitUntilReady);
       if (syntheticRuntimeProbeInflight) {
@@ -2052,8 +2072,9 @@ export async function startMasterRegistration({
       return querySqlite(opts);
     },
     async invalidateBackupConfig({ project_id } = {}) {
-      await invalidateBackupConfig(project_id);
-      return { ok: true };
+      return invalidateBackupConfigReply(
+        await invalidateBackupConfig(project_id),
+      );
     },
     async getManagedComponentStatus() {
       return getManagedComponentStatus();
@@ -2113,7 +2134,7 @@ export async function startMasterRegistration({
     internal_url,
     ssh_server,
     sshpiperd_public_key: sshpiperdKey.publicKey,
-    metadata: {
+    metadata: buildHostBaseMetadata({
       runnerId,
       host_session_id: randomUUID(),
       host_boot_id: readHostBootId(),
@@ -2123,7 +2144,7 @@ export async function startMasterRegistration({
       ).toISOString(),
       host_cpu_count: availableParallelism(),
       host_ram_gb: Math.max(1, Math.round(totalmem() / 1024 ** 3)),
-    },
+    }),
   };
 
   setMasterStatusClient({
@@ -2165,6 +2186,7 @@ export async function startMasterRegistration({
     ) {
       return;
     }
+    startPressurePolicyRefresh();
     pressureController = startHostPressureController({
       refreshMetrics: hostMetrics.refresh,
       getCurrentMetrics: hostMetrics.getCurrentSnapshot,
@@ -2207,46 +2229,27 @@ export async function startMasterRegistration({
     return {
       ...basePayload,
       version: versions.project_host ?? basePayload.version,
-      metadata: {
-        ...(basePayload.metadata ?? {}),
-        cloudflared_restart_supported: true,
-        cloudflared_diagnostics_supported: true,
+      metadata: buildHostReportMetadata({
+        base: basePayload.metadata,
         cloudflared: cloudflaredHeartbeatSummary(latestCloudflaredDiagnostic),
         host_uptime_s: Math.max(0, Math.floor(uptime())),
-        ...(currentMetrics
-          ? {
-              metrics: {
-                current: currentMetrics,
-              },
-            }
-          : {}),
-        ...(pressureState ? { pressure: pressureState } : {}),
-        ...(placementSnapshot ? { placement: placementSnapshot } : {}),
-        ...(bootstrapLifecycle
-          ? {
-              bootstrap_lifecycle: bootstrapLifecycle,
-            }
-          : {}),
+        currentMetrics,
+        pressureState,
+        placementSnapshot,
+        bootstrapLifecycle,
         host_agent: hostAgentState,
         runtime_health: runtimeHealth.getSnapshot(),
         acp_worker_health: acpWorkerHealth,
         bees: fileServerStatus?.bees,
         host_integrity: getHostIntegrity(),
+        runtime_uid_mode: runtimeUidModeHeartbeat(),
         observed_components: observedComponents,
         rootfs_scanner: rootfsScanner,
         software: versions,
         software_inventory: softwareInventory,
-        // The delivery reports this host can render (the hub downgrades or
-        // holds others for it). Tied to this build: the hub merges heartbeat
-        // metadata, so after a rollback a stale value must not count.
-        agent_rpc_report: {
-          version: AGENT_RPC_REPORT_VERSION,
-          project_host: versions.project_host ?? null,
-        },
-        // The content domain this host actually serves (null when off), so
-        // the hub only issues content links the host will accept.
-        content_origin_domain: getProjectContentDomain() ?? null,
-      },
+        agent_rpc_report_version: AGENT_RPC_REPORT_VERSION,
+        content_origin_domain: getProjectContentDomain(),
+      }),
     };
   };
 
@@ -2834,7 +2837,9 @@ export async function startMasterRegistration({
   } catch (err) {
     logger.warn("initial managed RootFS cache GC failed", { err });
   }
-  void prepareDefaultRootfsTrivyScanner({ reason: "startup" }).catch(() => {});
+  const stopRootfsScannerPreparation = startRootfsScannerBackgroundPreparation({
+    intervalMs: ROOTFS_SCANNER_PREPARE_MS,
+  });
   const timer = setInterval(() => void send("heartbeat"), 30_000);
   const deltaTimer = setInterval(() => {
     void syncUserDeltas("interval").catch((err) =>
@@ -2870,12 +2875,6 @@ export async function startMasterRegistration({
       .catch((err) => logger.debug("managed RootFS cache GC failed", { err }));
   }, ROOTFS_CACHE_GC_MS);
   rootfsGcTimer.unref?.();
-  const rootfsScannerPrepareTimer = setInterval(() => {
-    void prepareDefaultRootfsTrivyScanner({ reason: "interval" }).catch(
-      () => {},
-    );
-  }, ROOTFS_SCANNER_PREPARE_MS);
-  rootfsScannerPrepareTimer.unref?.();
   let tokenRotationRetryStep = 0;
   let tokenRotationTimer: NodeJS.Timeout | undefined;
   const scheduleTokenRotation = (delayMs: number) => {
@@ -2922,7 +2921,7 @@ export async function startMasterRegistration({
     clearInterval(stopPolicyReconcileTimer);
     pressureController?.stop();
     clearInterval(rootfsGcTimer);
-    clearInterval(rootfsScannerPrepareTimer);
+    stopRootfsScannerPreparation();
     clearInterval(missingTokenProbe);
     if (tokenRotationTimer) {
       clearTimeout(tokenRotationTimer);

@@ -24,9 +24,11 @@ import {
   AGENT_MEMORY_AGENT_SCOPE,
   AGENT_MEMORY_GLOBAL,
   AGENT_MEMORY_LIMITS,
+  agentMemoryAccountLimits,
   agentMemoryMarkdown,
   agentMemoryNamespace,
   agentOfMemoryNamespace,
+  parseMemoryDuration,
   parseMemoryExpiry,
   buildMemoryIndex,
   memoryBytes,
@@ -37,12 +39,16 @@ import {
   projectMemoryNamespaces,
   rankMemoryNotes,
   searchMemoryNotes,
+  parseCuratorMemoryRef,
+  validateAgentMemoryCuratorRequest,
   validateAgentMemoryOwnerRequest,
   validateAgentMemoryRequest,
   validateMemoryNamespace,
   validateMemoryNamespaceDescription,
   validateMemoryWrite,
+  type AgentMemoryAccountLimits,
   type AgentMemoryCaller,
+  type AgentMemoryCuratorRequest,
   type AgentMemoryNamespace,
   type AgentMemoryNote,
   type AgentMemoryNoteSummary,
@@ -54,7 +60,10 @@ import {
   type LegacyAgentMemoryRecord,
 } from "@cocalc/conat/agents/memory";
 import { isValidUUID } from "@cocalc/util/misc";
-import { chargeAgentMemoryUsage } from "./memory-limits";
+import {
+  chargeAgentMemoryUsage,
+  type AgentMemoryUsageKind,
+} from "./memory-limits";
 
 const logger = getLogger("agents:memory");
 
@@ -100,10 +109,21 @@ export type AgentMemoryDeps = {
     remove(account_id: string, db?: MemoryDb): Promise<void>;
   };
   assertWritable(db: MemoryDb, account_id: string): Promise<void>;
+  /**
+   * Whether the account is the project's only member. Only then do its
+   * agents see whole-account totals: in a shared project, what a turn
+   * reports can be seen by the project's other members. Absent means no.
+   */
+  soloProject?(account_id: string, project_id: string): Promise<boolean>;
+  /**
+   * The account's note and size limits: its membership's, or the defaults.
+   * Absent means the defaults.
+   */
+  accountLimits?(account_id: string): Promise<AgentMemoryAccountLimits>;
   /** Rate limits for agent operations; the owner is never charged. */
   charge(
     account_id: string,
-    op: "read" | "write",
+    op: AgentMemoryUsageKind,
     bytes?: number,
   ): Promise<void>;
 };
@@ -163,6 +183,17 @@ export const defaultAgentMemoryDeps: AgentMemoryDeps = {
     }),
   charge: (account_id, op, bytes) =>
     chargeAgentMemoryUsage(account_id, op, bytes),
+  soloProject: async (account_id, project_id) => {
+    const { isSoloProject } = await import("./cocalc-connector-scope");
+    return await isSoloProject(account_id, project_id);
+  },
+  accountLimits: async (account_id) => {
+    const { resolveMembershipForAccount } =
+      await import("@cocalc/server/membership/resolve");
+    return agentMemoryAccountLimits(
+      (await resolveMembershipForAccount(account_id)).effective_limits,
+    );
+  },
 };
 
 /** Identifies one note's content in the first version's record. */
@@ -307,6 +338,38 @@ export function createAgentMemory(
   deps: AgentMemoryDeps = defaultAgentMemoryDeps,
 ) {
   const pool = () => deps.pool();
+
+  // The account's limits, looked up at the start of each request (before
+  // any transaction) and kept a minute, so checks inside a transaction
+  // never wait for another database connection.
+  const LIMITS_TTL_MS = 60_000;
+  const limitsCache = new Map<
+    string,
+    { at: number; value: Promise<AgentMemoryAccountLimits> }
+  >();
+  function accountLimits(
+    account_id: string,
+  ): Promise<AgentMemoryAccountLimits> {
+    const cached = limitsCache.get(account_id);
+    if (cached && Date.now() - cached.at < LIMITS_TTL_MS) return cached.value;
+    const value = (
+      deps.accountLimits
+        ? deps.accountLimits(account_id)
+        : Promise.resolve(agentMemoryAccountLimits(undefined))
+    ).catch((err) => {
+      // The defaults, rather than failing memory over a membership lookup;
+      // kept like a result, so a check later in the request (inside its
+      // transaction) does not look them up again.
+      logger.warn("agent memory limits unavailable; using defaults", {
+        account_id,
+        err: `${err}`,
+      });
+      return agentMemoryAccountLimits(undefined);
+    });
+    if (limitsCache.size > 10_000) limitsCache.clear();
+    limitsCache.set(account_id, { at: Date.now(), value });
+    return value;
+  }
 
   async function transaction<T>(
     account_id: string,
@@ -672,9 +735,10 @@ export function createAgentMemory(
   }
 
   /**
-   * Room for a change. The namespace's own limit is reported in full; the
-   * account-wide limits count notes in namespaces this caller may not see,
-   * so agents get no numbers for those (the owner does).
+   * Room for a change, naming the limit that was reached. The account's
+   * agents all act for its owner, so they are told which account-wide limit
+   * it is; they still get no per-namespace numbers for namespaces their
+   * project does not see.
    */
   async function checkRoom(
     db: MemoryDb,
@@ -684,6 +748,7 @@ export function createAgentMemory(
     owner: boolean,
   ) {
     const now = await usage(db, account_id, namespace);
+    const { maxNotes, maxAccountBytes } = await accountLimits(account_id);
     const full = (what: string) =>
       new Error(
         `agent memory ${what}; merge notes on the same topic into one, or delete stale ones first (memory export keeps a copy)`,
@@ -704,19 +769,21 @@ export function createAgentMemory(
         }`,
       );
     const accountFull =
-      (add.accountNotes > 0 &&
-        now.notes + add.accountNotes > AGENT_MEMORY_LIMITS.maxNotes) ||
-      (add.bytes > 0 &&
-        now.bytes + add.bytes > AGENT_MEMORY_LIMITS.maxAccountBytes);
+      (add.accountNotes > 0 && now.notes + add.accountNotes > maxNotes) ||
+      (add.bytes > 0 && now.bytes + add.bytes > maxAccountBytes);
     if (!accountFull) return;
     if (!owner)
       throw new Error(
-        "agent memory has no room for this note; the account owner can review and tidy it in Settings > AI",
+        `agent memory has no room for this note: the account reached its limit of ${
+          now.notes + add.accountNotes > maxNotes
+            ? `${maxNotes} notes`
+            : `${maxAccountBytes / 1_000_000} MB`
+        }, which every namespace and every agent's own scope (agent/) count toward. Delete stale notes (several at once: memory delete a b c; your own scope: memory prune --expiring-within 14d --dry-run first), or the account owner can tidy it in Settings > AI`,
       );
     throw full(
-      now.notes + add.accountNotes > AGENT_MEMORY_LIMITS.maxNotes
-        ? `already has ${AGENT_MEMORY_LIMITS.maxNotes} notes`
-        : `would exceed ${AGENT_MEMORY_LIMITS.maxAccountBytes / 1_000_000} MB`,
+      now.notes + add.accountNotes > maxNotes
+        ? `already has ${maxNotes} notes`
+        : `would exceed ${maxAccountBytes / 1_000_000} MB`,
     );
   }
 
@@ -1098,14 +1165,20 @@ export function createAgentMemory(
     ): Promise<unknown> {
       validateAgentMemoryRequest(request);
       if (!isValidUUID(project_id)) throw new Error("invalid project");
+      const limits = await accountLimits(account_id);
       const settings = await settingsOf(account_id);
-      const writes =
-        request.op === "write" ||
-        request.op === "delete" ||
-        request.op === "move";
+      // A batch (delete-many, prune) is one request; a dry run only reads.
+      const kind: AgentMemoryUsageKind =
+        request.op === "write" || request.op === "move"
+          ? "write"
+          : request.op === "delete" ||
+              request.op === "delete-many" ||
+              (request.op === "prune" && !request.dry_run)
+            ? "delete"
+            : "read";
       await deps.charge(
         account_id,
-        writes ? "write" : "read",
+        kind,
         request.op === "write"
           ? memoryBytes(request.description) + memoryBytes(request.body)
           : 0,
@@ -1160,6 +1233,56 @@ export function createAgentMemory(
       // Only the caller's own scope and shared notes are ever changed, and
       // memoryRef names the own scope agent/<name>.
       const shown = memoryRef;
+      // One note's deletion, under the account's lock: what delete and
+      // delete-many check. Throws, before changing anything, when the note
+      // cannot be deleted.
+      const deleteOne = async (
+        tx: MemoryDb,
+        now: { namespaces: AgentMemoryNamespace[]; visible: string[] },
+        name: string,
+        expected_revision: string | undefined,
+      ): Promise<{ name: string; namespace: string; deleted: true }> => {
+        const ref = parseMemoryRef(name);
+        const scoped = await scope(tx, ref);
+        if (scoped?.agent && scoped.namespace !== own)
+          throw readOnlyScope(scoped.agent);
+        // A missing note is an error, as for read and move, so it is not
+        // mistaken for a deletion.
+        const namespace =
+          scoped?.namespace ??
+          (await mustLocate(
+            tx,
+            account_id,
+            ref,
+            now.visible.filter((ns) => ns !== own),
+          ));
+        const existing = await liveNote(tx, account_id, namespace, ref.name);
+        const fullNames = now.namespaces.length > 0;
+        if (!existing) throw new Error(`no memory note named ${name}`);
+        if (expected_revision !== undefined)
+          await checkRevision(
+            account_id,
+            existing,
+            expected_revision,
+            shown(namespace, ref.name, fullNames),
+          );
+        else if (writtenByOther(existing, caller))
+          throw otherWriter(
+            shown(namespace, ref.name, fullNames),
+            existing,
+            caller,
+            "delete",
+          );
+        await tx.query(
+          "DELETE FROM agent_memory_notes WHERE account_id=$1 AND namespace=$2 AND name=$3",
+          [account_id, namespace, ref.name],
+        );
+        return {
+          name: shown(namespace, ref.name, fullNames),
+          namespace: namespace === own ? AGENT_MEMORY_AGENT_SCOPE : namespace,
+          deleted: true,
+        };
+      };
       switch (request.op) {
         case "list": {
           let namespaces = visible;
@@ -1256,8 +1379,26 @@ export function createAgentMemory(
           };
         }
         case "namespaces": {
-          const { counts } = await namespaceCounts(db, account_id);
+          const { counts, notes, bytes } = await namespaceCounts(
+            db,
+            account_id,
+          );
+          const agentScopeNotes = Object.entries(counts)
+            .filter(([ns]) => agentOfMemoryNamespace(ns) != null)
+            .reduce((sum, [, n]) => sum + n, 0);
+          // Whole-account totals count notes in namespaces this project does
+          // not see, so they are shown only where no one else can read the
+          // turn: a project whose only member is the account.
+          const solo =
+            (await deps.soloProject?.(account_id, project_id)) ?? false;
           return {
+            ...(solo
+              ? {
+                  account_notes: notes,
+                  account_bytes: bytes,
+                  agent_scope_notes: agentScopeNotes,
+                }
+              : {}),
             global_notes: counts[GLOBAL] ?? 0,
             ...(own
               ? {
@@ -1273,11 +1414,11 @@ export function createAgentMemory(
               projectNamespaces.length <= 1
                 ? (projectNamespaces[0]?.name ?? GLOBAL)
                 : undefined,
-            // Whole-account usage is not shown: it would count notes in
-            // namespaces this project does not see.
             limits: {
-              account_notes: AGENT_MEMORY_LIMITS.maxNotes,
+              account_notes: limits.maxNotes,
+              account_bytes: limits.maxAccountBytes,
               namespace_notes: AGENT_MEMORY_LIMITS.maxNotesPerNamespace,
+              agent_notes: AGENT_MEMORY_LIMITS.maxNotesPerAgent,
               description_bytes: AGENT_MEMORY_LIMITS.maxDescriptionBytes,
               body_bytes: AGENT_MEMORY_LIMITS.maxBodyBytes,
             },
@@ -1386,56 +1527,95 @@ export function createAgentMemory(
           });
         }
         case "delete": {
-          const ref = parseMemoryRef(request.name);
           return await transaction(account_id, async (tx) => {
             const now = await current(tx);
-            const scoped = await scope(tx, ref);
-            if (scoped?.agent && scoped.namespace !== own)
-              throw readOnlyScope(scoped.agent);
-            // A missing note is an error, as for read and move, so it is
-            // not mistaken for a deletion.
-            const namespace =
-              scoped?.namespace ??
-              (await mustLocate(
-                tx,
-                account_id,
-                ref,
-                now.visible.filter((ns) => ns !== own),
-              ));
-            const existing = await liveNote(
-              tx,
-              account_id,
-              namespace,
-              ref.name,
-            );
-            const fullNames = now.namespaces.length > 0;
-            if (!existing)
-              throw new Error(`no memory note named ${request.name}`);
-            if (request.expected_revision !== undefined)
-              await checkRevision(
-                account_id,
-                existing,
-                request.expected_revision,
-                shown(namespace, ref.name, fullNames),
-              );
-            else if (writtenByOther(existing, caller))
-              throw otherWriter(
-                shown(namespace, ref.name, fullNames),
-                existing,
-                caller,
-                "delete",
-              );
             await deps.assertWritable(tx, account_id);
-            await tx.query(
-              "DELETE FROM agent_memory_notes WHERE account_id=$1 AND namespace=$2 AND name=$3",
-              [account_id, namespace, ref.name],
+            return await deleteOne(
+              tx,
+              now,
+              request.name,
+              request.expected_revision,
             );
+          });
+        }
+        case "delete-many": {
+          return await transaction(account_id, async (tx) => {
+            const now = await current(tx);
+            await deps.assertWritable(tx, account_id);
+            // Each note is checked as a single delete would be; one that
+            // cannot be deleted is reported and does not stop the others.
+            const results: (
+              | { name: string; namespace: string; deleted: true }
+              | { name: string; error: string }
+            )[] = [];
+            for (const note of request.notes) {
+              try {
+                results.push(
+                  await deleteOne(tx, now, note.name, note.expected_revision),
+                );
+              } catch (err) {
+                results.push({
+                  name: note.name,
+                  error: `${(err as Error)?.message ?? err}`,
+                });
+              }
+            }
             return {
-              name: shown(namespace, ref.name, fullNames),
-              namespace:
-                namespace === own ? AGENT_MEMORY_AGENT_SCOPE : namespace,
-              deleted: true,
+              deleted: results.filter((r) => "deleted" in r).length,
+              failed: results.filter((r) => "error" in r).length,
+              results,
             };
+          });
+        }
+        case "prune": {
+          if (!own) throw noAgentScope();
+          const expiring =
+            request.expiring_within === undefined
+              ? null
+              : parseMemoryDuration(request.expiring_within, "expiring_within");
+          const unused =
+            request.unused_for === undefined
+              ? null
+              : parseMemoryDuration(request.unused_for, "unused_for");
+          // Only the caller's own scope. Chosen by stored expiry and last use,
+          // never by reading notes (a read would push their expiry out).
+          const selected = `account_id=$1 AND namespace=$2 AND ${LIVE} AND (
+              ($3::int IS NOT NULL AND expires_at IS NOT NULL AND ${ATTRIBUTED}
+                AND expires_at <= now() + make_interval(secs => $3::int))
+              OR ($4::int IS NOT NULL
+                AND GREATEST(updated_at, COALESCE(last_read_at, updated_at))
+                    <= now() - make_interval(secs => $4::int)))`;
+          const params = [account_id, own, expiring, unused];
+          if (request.dry_run) {
+            const { rows } = await db.query(
+              `SELECT ${NOTE_COLUMNS} FROM agent_memory_notes WHERE ${selected}
+                ORDER BY expires_at NULLS LAST, name`,
+              params,
+            );
+            const notes = await summaries(account_id, rows);
+            return {
+              dry_run: true,
+              would_delete: notes.length,
+              notes: notes.map((note) => ({
+                name: memoryRef(own, note.name, qualified),
+                description: note.description,
+                updated_at: note.updated_at,
+                last_read_at: note.last_read_at,
+                ...(note.expires_at ? { expires_at: note.expires_at } : {}),
+              })),
+            };
+          }
+          return await transaction(account_id, async (tx) => {
+            await current(tx);
+            await deps.assertWritable(tx, account_id);
+            const { rows } = await tx.query(
+              `DELETE FROM agent_memory_notes WHERE ${selected} RETURNING name`,
+              params,
+            );
+            const names = rows
+              .map((row) => memoryRef(own, row.name, qualified))
+              .sort();
+            return { deleted: names.length, notes: names };
           });
         }
         case "move": {
@@ -1513,7 +1693,11 @@ export function createAgentMemory(
       project_id: string,
       agent?: AgentMemoryCaller,
       { reportOff = false }: { reportOff?: boolean } = {},
-    ): Promise<{ notes: number; index: string; off?: true } | undefined> {
+    ): Promise<
+      | { notes: number; index: string; off?: true; max_notes?: number }
+      | undefined
+    > {
+      const limits = await accountLimits(account_id);
       const settings = await settingsOf(account_id);
       // A host that asks gets { off: true }, so its agents can mention that
       // memory exists; older hosts keep getting nothing.
@@ -1556,6 +1740,7 @@ export function createAgentMemory(
       for (const row of rows) counts[row.namespace] += 1;
       return {
         notes: rows.length,
+        max_notes: limits.maxNotes,
         index: buildMemoryIndex({
           notes,
           total: rows.length,
@@ -1640,12 +1825,289 @@ export function createAgentMemory(
       };
     },
 
+    /**
+     * A caller holding memory:manage ("Read, edit or delete all agent
+     * memory": an agent's CoCalc access, or an API key): the whole account's
+     * memory, every namespace and every agent's own scope. Charged like an
+     * agent's operations. Replacing or deleting a note needs the revision a
+     * read returned; prune chooses by stored expiry and last use, and its
+     * dry run changes nothing.
+     */
+    async curator(
+      account_id: string,
+      request: AgentMemoryCuratorRequest,
+    ): Promise<any> {
+      validateAgentMemoryCuratorRequest(request);
+      await accountLimits(account_id);
+      await deps.charge(
+        account_id,
+        request.op === "write"
+          ? "write"
+          : request.op === "delete" ||
+              (request.op === "prune" && !request.dry_run)
+            ? "delete"
+            : "read",
+        request.op === "write"
+          ? memoryBytes(request.description) + memoryBytes(request.body)
+          : 0,
+      );
+      const settings = await settingsOf(account_id);
+      if (!settings.enabled) throw new Error(AGENT_MEMORY_DISABLED);
+      const db = pool();
+      const agents = await agentScopes(db, account_id);
+      const agentName = new Map(agents.map((a) => [a.agent_id, a.name]));
+      // How a curator names a scope and a note: global, a namespace, or
+      // @agent-name for an agent's own scope.
+      const scopeLabel = (namespace: string) => {
+        const agent_id = agentOfMemoryNamespace(namespace);
+        if (!agent_id) return namespace;
+        return `@${agentName.get(agent_id) ?? agent_id}`;
+      };
+      const fullName = (namespace: string, name: string) =>
+        `${scopeLabel(namespace)}/${name}`;
+      const scopeNamespace = async (
+        tx: MemoryDb,
+        scope: string,
+      ): Promise<string> => {
+        if (scope === GLOBAL) return GLOBAL;
+        if (scope.startsWith("@")) {
+          const agent_id = await agentByName(tx, account_id, scope.slice(1));
+          if (!agent_id)
+            throw new Error(`no agent ${scope} has memory notes here`);
+          return agentMemoryNamespace(agent_id);
+        }
+        const now = await loadSettings(tx, account_id);
+        if (!now?.namespaces.some((ns) => ns.name === scope))
+          throw new Error(`no memory namespace named ${scope}`);
+        return scope;
+      };
+      const noteNamespace = (tx: MemoryDb, ref: AgentMemoryRef) =>
+        scopeNamespace(tx, ref.agent ? `@${ref.agent}` : ref.namespace!);
+      const enabled = async (tx: MemoryDb) => {
+        const now = await loadSettings(tx, account_id);
+        if (!now?.enabled) throw new Error(AGENT_MEMORY_DISABLED);
+      };
+      switch (request.op) {
+        case "list": {
+          const namespaces =
+            request.scope === undefined
+              ? undefined
+              : [await scopeNamespace(db, request.scope)];
+          const notes = await summaries(
+            account_id,
+            await noteRows(db, account_id, namespaces),
+          );
+          return {
+            notes: notes
+              .map((note) => ({
+                name: fullName(note.namespace, note.name),
+                description: note.description,
+                updated_at: note.updated_at,
+                last_read_at: note.last_read_at,
+                bytes: note.bytes,
+                ...(note.written_by ? { written_by: note.written_by } : {}),
+                ...(note.expires_at ? { expires_at: note.expires_at } : {}),
+              }))
+              .sort((a, b) => a.name.localeCompare(b.name)),
+          };
+        }
+        case "read": {
+          const ref = parseCuratorMemoryRef(request.name);
+          const namespace = await noteNamespace(db, ref);
+          // As for an agent's read: reading a note keeps it.
+          const { rows } = await db.query(
+            `UPDATE agent_memory_notes SET last_read_at=now(), read_count=read_count+1,
+                    expires_at=now() + make_interval(secs => ttl_seconds)
+              WHERE account_id=$1 AND namespace=$2 AND name=$3 AND ${LIVE}
+              RETURNING namespace, name, description, body, updated_at,
+                        written_by_name, expires_at, ${ATTRIBUTED_COLUMN}`,
+            [account_id, namespace, ref.name],
+          );
+          if (!rows[0]) throw new Error(`no memory note named ${request.name}`);
+          const [note] = await decryptRows(account_id, rows);
+          return {
+            name: fullName(namespace, ref.name),
+            description: note.description,
+            body: note.body,
+            updated_at: note.updated_at,
+            ...(note.written_by ? { written_by: note.written_by } : {}),
+            ...(note.expires_at ? { expires_at: note.expires_at } : {}),
+            revision: memoryRevision(note.description, note.body),
+          };
+        }
+        case "write": {
+          const valid = validateMemoryWrite(request);
+          const ref = parseCuratorMemoryRef(request.name);
+          const ttl =
+            request.expires_in === undefined
+              ? undefined
+              : parseMemoryExpiry(request.expires_in);
+          return await transaction(account_id, async (tx) => {
+            await enabled(tx);
+            const namespace = await noteNamespace(tx, ref);
+            const existing = await liveNote(
+              tx,
+              account_id,
+              namespace,
+              ref.name,
+            );
+            const shown = fullName(namespace, ref.name);
+            if (existing) {
+              if (request.expected_revision === undefined)
+                throw new Error(
+                  `memory note ${shown} exists; to replace it, read it and pass the revision you read`,
+                );
+              await checkRevision(
+                account_id,
+                existing,
+                request.expected_revision,
+                shown,
+              );
+            } else if (request.expected_revision !== undefined)
+              throw new Error(
+                `memory note ${shown} no longer exists: it was deleted or moved since you read it`,
+              );
+            await deps.assertWritable(tx, account_id);
+            const saved = await writeNote(
+              tx,
+              account_id,
+              namespace,
+              ref.name,
+              valid.description,
+              valid.body,
+              null,
+              undefined,
+              ttl,
+            );
+            return {
+              name: shown,
+              saved,
+              revision: memoryRevision(valid.description, valid.body),
+            };
+          });
+        }
+        case "delete": {
+          return await transaction(account_id, async (tx) => {
+            await enabled(tx);
+            await deps.assertWritable(tx, account_id);
+            const results: (
+              | { name: string; deleted: true }
+              | { name: string; error: string }
+            )[] = [];
+            for (const note of request.notes) {
+              try {
+                const ref = parseCuratorMemoryRef(note.name);
+                const namespace = await noteNamespace(tx, ref);
+                const existing = await liveNote(
+                  tx,
+                  account_id,
+                  namespace,
+                  ref.name,
+                );
+                if (!existing)
+                  throw new Error(`no memory note named ${note.name}`);
+                await checkRevision(
+                  account_id,
+                  existing,
+                  note.expected_revision,
+                  fullName(namespace, ref.name),
+                );
+                await tx.query(
+                  "DELETE FROM agent_memory_notes WHERE account_id=$1 AND namespace=$2 AND name=$3",
+                  [account_id, namespace, ref.name],
+                );
+                results.push({
+                  name: fullName(namespace, ref.name),
+                  deleted: true,
+                });
+              } catch (err) {
+                results.push({
+                  name: note.name,
+                  error: `${(err as Error)?.message ?? err}`,
+                });
+              }
+            }
+            return {
+              deleted: results.filter((r) => "deleted" in r).length,
+              failed: results.filter((r) => "error" in r).length,
+              results,
+            };
+          });
+        }
+        case "prune": {
+          const expiring =
+            request.expiring_within === undefined
+              ? null
+              : parseMemoryDuration(request.expiring_within, "expiring_within");
+          const unused =
+            request.unused_for === undefined
+              ? null
+              : parseMemoryDuration(request.unused_for, "unused_for");
+          const selected = `account_id=$1 AND namespace=$2 AND ${LIVE} AND (
+              ($3::int IS NOT NULL AND expires_at IS NOT NULL AND ${ATTRIBUTED}
+                AND expires_at <= now() + make_interval(secs => $3::int))
+              OR ($4::int IS NOT NULL
+                AND GREATEST(updated_at, COALESCE(last_read_at, updated_at))
+                    <= now() - make_interval(secs => $4::int)))`;
+          if (request.dry_run) {
+            const namespace = await scopeNamespace(db, request.scope);
+            const { rows } = await db.query(
+              `SELECT ${NOTE_COLUMNS} FROM agent_memory_notes WHERE ${selected}
+                ORDER BY expires_at NULLS LAST, name`,
+              [account_id, namespace, expiring, unused],
+            );
+            const notes = await summaries(account_id, rows);
+            return {
+              dry_run: true,
+              would_delete: notes.length,
+              notes: notes.map((note) => ({
+                name: fullName(namespace, note.name),
+                description: note.description,
+                updated_at: note.updated_at,
+                last_read_at: note.last_read_at,
+                ...(note.expires_at ? { expires_at: note.expires_at } : {}),
+              })),
+            };
+          }
+          return await transaction(account_id, async (tx) => {
+            await enabled(tx);
+            const namespace = await scopeNamespace(tx, request.scope);
+            await deps.assertWritable(tx, account_id);
+            const { rows } = await tx.query(
+              `DELETE FROM agent_memory_notes WHERE ${selected} RETURNING name`,
+              [account_id, namespace, expiring, unused],
+            );
+            const names = rows
+              .map((row) => fullName(namespace, row.name))
+              .sort();
+            return { deleted: names.length, notes: names };
+          });
+        }
+        case "export": {
+          const namespaces =
+            request.scope === undefined
+              ? undefined
+              : [await scopeNamespace(db, request.scope)];
+          const notes = await decryptRows(
+            account_id,
+            await noteRows(db, account_id, namespaces, true),
+          );
+          return {
+            notes: notes.length,
+            markdown: exportMarkdown(notes, settings.namespaces, agents),
+          };
+        }
+      }
+      throw new Error("unsupported agent memory operation");
+    },
+
     /** The account owner's settings page. Never charged. */
     async owner(
       account_id: string,
       request: AgentMemoryOwnerRequest,
     ): Promise<any> {
       validateAgentMemoryOwnerRequest(request);
+      await accountLimits(account_id);
       const db = pool();
       switch (request.op) {
         case "status": {

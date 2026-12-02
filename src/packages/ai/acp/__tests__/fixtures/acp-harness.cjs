@@ -104,11 +104,56 @@ const update = (text, sessionId = "fixture-session") =>
       update: {
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text },
+        // --message-ids: tag chunks with an ACP message id, as
+        // Claude Code's adapter does (its API message id).
+        ...(process.argv.includes("--message-ids")
+          ? { messageId: `msg_fixture_${counter}` }
+          : {}),
       },
     },
   });
-readline.createInterface({ input: process.stdin }).on("line", (line) => {
+const lineReader = readline.createInterface({ input: process.stdin });
+// --load-delay-ms=N: answer session/load only after N ms, like an agent that
+// replays a long saved history before it can respond.
+const loadDelayMs = Number(
+  (
+    process.argv.find((arg) => arg.startsWith("--load-delay-ms=")) ?? "=0"
+  ).split("=")[1],
+);
+// --new-delay-ms=N: the same for session/new (a slow agent that is not replaying).
+const newDelayMs = Number(
+  (process.argv.find((arg) => arg.startsWith("--new-delay-ms=")) ?? "=0").split(
+    "=",
+  )[1],
+);
+// --resume-delay-ms=N: the same for session/resume (reading the saved session
+// on slow storage, without a replay).
+const resumeDelayMs = Number(
+  (
+    process.argv.find((arg) => arg.startsWith("--resume-delay-ms=")) ?? "=0"
+  ).split("=")[1],
+);
+lineReader.on("line", (line) => {
   const message = JSON.parse(line);
+  const delayMs =
+    message.method === "session/load"
+      ? loadDelayMs
+      : message.method === "session/new"
+        ? newDelayMs
+        : message.method === "session/resume"
+          ? resumeDelayMs
+          : 0;
+  if (delayMs > 0 && !message.delayedLoad) {
+    setTimeout(
+      () =>
+        lineReader.emit(
+          "line",
+          JSON.stringify({ ...message, delayedLoad: true }),
+        ),
+      delayMs,
+    );
+    return;
+  }
   if (message.id === "question") {
     if (questionPrompt == null) return;
     update(JSON.stringify(message.result ?? { rejected: true }));
@@ -145,8 +190,17 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         },
         agentCapabilities: {
           loadSession: !process.argv.includes("--no-resume"),
-          ...(process.argv.includes("--fork")
-            ? { sessionCapabilities: { fork: {} } }
+          ...(process.argv.includes("--fork") ||
+          process.argv.includes("--resume-cap")
+            ? {
+                sessionCapabilities: {
+                  ...(process.argv.includes("--fork") ? { fork: {} } : {}),
+                  // --resume-cap: offers session/resume (no history replay).
+                  ...(process.argv.includes("--resume-cap")
+                    ? { resume: {} }
+                    : {}),
+                },
+              }
             : {}),
         },
         ...(process.argv.includes("--steering")
@@ -165,13 +219,20 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         message.params.cwd,
         process.argv.includes("--claude-adapter") ? "/workspace" : "/tmp",
       );
-      return result(message.id, {
-        sessionId: process.argv.includes("--fork-same-id")
-          ? message.params.sessionId
-          : "forked-fixture-session",
-      });
+      {
+        // A fork point, as Claude Code's adapter takes it.
+        const upTo = message.params._meta?.jetbrains?.air?.fork;
+        return result(message.id, {
+          sessionId: process.argv.includes("--fork-same-id")
+            ? message.params.sessionId
+            : upTo
+              ? `forked-at-${upTo.version}-${upTo.messageId}`
+              : "forked-fixture-session",
+        });
+      }
     case "session/new":
     case "session/load":
+    case "session/resume":
       if (
         process.argv.includes("--reject-auth") ||
         process.argv.includes("--reject-params")
@@ -215,7 +276,52 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         });
       if (process.argv.includes("--claude-adapter")) {
         const options = message.params._meta?.claudeCode?.options;
-        if (
+        if (process.argv.includes("--in-project")) {
+          // A subscription session run in the project: a normal session
+          // there, without the controller's tools or settings overrides.
+          if (
+            message.params.cwd !== "/home/user/work" ||
+            message.params.mcpServers.length !== 0 ||
+            options?.tools !== undefined ||
+            options?.settingSources !== undefined ||
+            // no parent managed-settings tier from the client
+            options?.managedSettings !== undefined ||
+            options?.settings?.env?.CLAUDE_CODE_USE_FOUNDRY !== "0" ||
+            !message.params._meta?.systemPrompt?.append?.startsWith(
+              "[CoCalc session guidance]",
+            )
+          )
+            return send({
+              id: message.id,
+              error: { code: -32602, message: "in-project policy missing" },
+            });
+          // The relay route pinned at the flag-settings tier, on session/new
+          // and session/load alike; never the token itself.
+          const pin = process.argv
+            .find((arg) => arg.startsWith("--expect-pin="))
+            ?.slice("--expect-pin=".length);
+          const env = options?.settings?.env ?? {};
+          if (
+            pin &&
+            (env.ANTHROPIC_BASE_URL !== pin ||
+              options.settings.apiKeyHelper !== "" ||
+              !`${env.NO_PROXY}`.includes("host.containers.internal") ||
+              !`${env.no_proxy}`.includes("host.containers.internal") ||
+              env.HTTPS_PROXY !== "" ||
+              env.https_proxy !== "" ||
+              env.HTTP_PROXY !== "" ||
+              env.http_proxy !== "" ||
+              env.ALL_PROXY !== "" ||
+              env.all_proxy !== "" ||
+              env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC !== "1" ||
+              env.CLAUDE_CODE_ENABLE_TELEMETRY !== "0" ||
+              JSON.stringify(message).includes("CLAUDE_CODE_OAUTH_TOKEN"))
+          )
+            return send({
+              id: message.id,
+              error: { code: -32602, message: "relay route not pinned" },
+            });
+        } else if (
           message.params.cwd !== "/workspace" ||
           !options ||
           JSON.stringify(options.tools) !==
@@ -299,7 +405,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
           sessionId: "fixture-session",
           ...controls(),
         });
-      update("old replayed answer");
+      // session/load replays the saved history first; session/resume does not.
+      if (message.method === "session/load") update("old replayed answer");
       if (process.argv.includes("--crash-resume")) return process.exit(2);
       if (
         process.argv.includes("--reject-resume") ||
@@ -369,6 +476,32 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
           });
         }
         return result(message.id, { stopReason: "end_turn" });
+      }
+      if (text === "report-usage") {
+        // claude-agent-acp's prompt response: tokens by model for the turn.
+        return result(message.id, {
+          stopReason: "end_turn",
+          usage: { inputTokens: 15, outputTokens: 51, totalTokens: 1266 },
+          _meta: {
+            quota: {
+              model_usage: [
+                {
+                  model: "claude-opus-5-5",
+                  token_count: {
+                    inputTokens: 10,
+                    cachedInputTokens: 1000,
+                    cachedWriteTokens: 200,
+                    outputTokens: 50,
+                  },
+                },
+                {
+                  model: "claude-haiku-5-5",
+                  token_count: { inputTokens: 5, outputTokens: 1 },
+                },
+              ],
+            },
+          },
+        });
       }
       if (text === "limit-rejected" || text === "limit-warning") {
         // Claude reports the credential's limits with the turn, then fails
@@ -539,7 +672,9 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
           claudeCode: { toolName: "Agent" },
           jetbrains: { air: { version: 1, subagent: true } },
         };
-        const child = { claudeCode: { toolName: "Bash", parentToolUseId: "agent-1" } };
+        const child = {
+          claudeCode: { toolName: "Bash", parentToolUseId: "agent-1" },
+        };
         for (const item of [
           {
             sessionUpdate: "tool_call",
@@ -590,7 +725,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
             toolCallId: "agent-1",
             status: "completed",
             content: [
-              { type: "content", content: { type: "text", text: "There are 43." } },
+              {
+                type: "content",
+                content: { type: "text", text: "There are 43." },
+              },
             ],
             _meta: {},
           },
