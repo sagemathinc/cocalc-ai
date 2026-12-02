@@ -34,6 +34,9 @@ export function buildRecoveryContinuationPrompt({
     "Resume the work from the current workspace state.",
     "Before repeating any expensive, destructive, or externally visible action, inspect what already completed and avoid duplicating side effects.",
     "If commands, calculations, or scripts may have been interrupted, determine their state first and then continue safely.",
+    // Claude Code records the tool calls cut off by the interruption as
+    // rejected by the user, with an instruction to stop and wait.
+    "Tool calls that were still running when it stopped may show as rejected or interrupted by the user: that was the interruption, not a person, and nobody asked you to stop.",
     recoveryGuidance,
     snapshots
       ? "The original message came with file snapshots in /tmp. They are temporary and are gone if the project restarted since: check that each listed path still exists before using it. If any is missing, do not guess its contents; tell the sender, so they can send it again."

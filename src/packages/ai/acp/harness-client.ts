@@ -84,6 +84,17 @@ export interface HarnessProcess {
     get(sessionId: string): string | undefined | Promise<string | undefined>;
     set(sessionId: string, version: string): void | Promise<void>;
   };
+  /**
+   * Which saved sessions have a turn the agent never ended: marked when a
+   * turn is sent, cleared once the agent ends it. A mark found when a session
+   * is resumed means its process stopped in the middle of a turn (a project
+   * or host restart, say), and the tools it was running were cut off.
+   */
+  sessionOpenTurns?: {
+    isOpen(sessionId: string): boolean | Promise<boolean>;
+    open(sessionId: string): void | Promise<void>;
+    close(sessionId: string): void | Promise<void>;
+  };
   stdout: Readable;
   stdin: Writable;
   stderr: Readable;
@@ -222,6 +233,20 @@ CoCalc's session instructions changed after this session started, and your syste
 
 ${instructions}
 [/CoCalc session instructions update]
+
+`;
+}
+
+/**
+ * Sent with the first turn of a resumed session whose previous process
+ * stopped while a turn was running: the agent's tools then still running were
+ * cut off, and Claude Code records them as rejected or interrupted by the
+ * user, with an instruction to stop and wait. No person did that.
+ */
+export function interruptedTurnPrompt(): string {
+  return `[CoCalc note]
+Your previous turn in this session did not finish: the process running it was stopped (for example by a project or host restart). Tool calls that were still running then show as rejected or interrupted by the user, with an instruction to stop and wait. That was the process stopping, not a person: nobody rejected them or asked you to stop. Check what that work completed, then go on with the message below.
+[/CoCalc note]
 
 `;
 }
@@ -365,6 +390,9 @@ export class AcpHarnessClient {
   private authStatus?: unknown;
   /** Newer session instructions for a resumed session's next turn. */
   private instructionsUpdate?: { text: string; version: string };
+  /** A resumed session whose previous process stopped mid-turn: its next
+   * turn says so (see interruptedTurnPrompt). */
+  private interruptedTurn = false;
   private finishAuthWait?: () => void;
 
   private constructor(
@@ -925,6 +953,7 @@ export class AcpHarnessClient {
         );
       }
       await this.checkInstructions(instructions, !!sessionId);
+      if (sessionId) await this.checkOpenTurn(sessionId);
       return structuredClone(this.session);
     } finally {
       this.opening = false;
@@ -961,6 +990,28 @@ export class AcpHarnessClient {
       this.instructionsUpdate = { text: instructions, version };
   }
 
+  private async markOpenTurn(sessionId: string, open: boolean) {
+    const store = this.process.sessionOpenTurns;
+    if (!store) return;
+    try {
+      await (open ? store.open(sessionId) : store.close(sessionId));
+    } catch {
+      // Best effort: at worst a later resume says nothing, or says it once
+      // more.
+    }
+  }
+
+  /** Note whether the resumed session's previous process stopped mid-turn. */
+  private async checkOpenTurn(sessionId: string) {
+    try {
+      this.interruptedTurn =
+        (await this.process.sessionOpenTurns?.isOpen(sessionId)) === true;
+    } catch {
+      // Unknown: say nothing rather than claim an interruption.
+      this.interruptedTurn = false;
+    }
+  }
+
   async prompt(
     text: string,
     listener: (event: HarnessEvent) => Promise<void>,
@@ -979,10 +1030,13 @@ export class AcpHarnessClient {
     assertValidImages(images);
     const update = this.instructionsUpdate;
     // Not before a native command (e.g. /compact), which must come first.
-    const updated =
-      update && !/^\s*\/\w+/.test(text)
-        ? `${instructionsUpdatePrompt(update.text)}${text}`
-        : text;
+    const native = /^\s*\/\w+/.test(text);
+    const interrupted = this.interruptedTurn && !native;
+    const updated = native
+      ? text
+      : `${interrupted ? interruptedTurnPrompt() : ""}${
+          update ? instructionsUpdatePrompt(update.text) : ""
+        }${text}`;
     const sent =
       Buffer.byteLength(updated) <= ACP_MAX_PROMPT_BYTES ? updated : text;
     const params = {
@@ -1010,11 +1064,17 @@ export class AcpHarnessClient {
           "rejected",
           "ACP prompt interrupted before submission",
         );
+      // Until the agent ends this turn: a process that stops before then
+      // leaves the mark for the session's next resume (checkOpenTurn).
+      await this.markOpenTurn(params.sessionId, true);
       const result = await this.request(
         this.connection.prompt(params),
         "session/prompt",
         true,
       );
+      // The agent ended the turn (also when it was cancelled on request).
+      await this.markOpenTurn(params.sessionId, false);
+      if (interrupted && sent !== text) this.interruptedTurn = false;
       await this.request(this.output, "session/prompt", true);
       if (update && sent !== text) {
         // The session has them now; a failed turn sends them again.

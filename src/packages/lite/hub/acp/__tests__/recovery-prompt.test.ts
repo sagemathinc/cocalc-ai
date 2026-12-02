@@ -55,3 +55,10 @@ test("a retry of a retry still carries the message, and the warning", () => {
   expect(second).toContain("Please review the attached plan.");
   expect(second.match(/snapshots in \/tmp/g)?.length).toBeGreaterThanOrEqual(1);
 });
+
+test("the retry is told its cut-off tool calls were not rejected by a person", () => {
+  // Claude Code records them as rejected by the user, with "STOP and wait".
+  expect(build("Fix the build.", false)).toContain(
+    "may show as rejected or interrupted by the user: that was the interruption, not a person, and nobody asked you to stop.",
+  );
+});

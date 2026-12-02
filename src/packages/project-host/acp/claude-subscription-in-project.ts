@@ -75,6 +75,11 @@ import {
   getSessionInstructionsVersion,
   setSessionInstructionsVersion,
 } from "@cocalc/lite/hub/sqlite/acp-session-instructions";
+import {
+  closeSessionTurn,
+  isSessionTurnOpen,
+  openSessionTurn,
+} from "@cocalc/lite/hub/sqlite/acp-session-open-turns";
 import { getClaudeSubscriptionCredential } from "./claude-subscription-registry";
 import { claudeSubscriptionToken } from "./claude-subscription-token";
 import {
@@ -473,9 +478,12 @@ async function checkInContainer(
         attempt >= CONTAINER_CHECK_ATTEMPTS
       )
         throw err;
-      logger.warn(`Claude Code check for ${check.what} timed out; trying again`, {
-        attempt,
-      });
+      logger.warn(
+        `Claude Code check for ${check.what} timed out; trying again`,
+        {
+          attempt,
+        },
+      );
     }
   }
 }
@@ -958,6 +966,13 @@ export async function launchClaudeInProject(
       sessionInstructions: {
         get: getSessionInstructionsVersion,
         set: setSessionInstructionsVersion,
+      },
+      // Also there: the sessions whose process stopped mid-turn (a restart),
+      // so their next turn says the cut-off tools were not a person's doing.
+      sessionOpenTurns: {
+        isOpen: isSessionTurnOpen,
+        open: openSessionTurn,
+        close: closeSessionTurn,
       },
       // The harness calls these around every turn of the qualified Claude
       // Code harness (endConnectorTurn in its finally): a turn makes the

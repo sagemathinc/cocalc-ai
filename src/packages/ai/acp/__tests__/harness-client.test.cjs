@@ -1083,6 +1083,91 @@ test("in the project, a session moved from the controller gets the project's ins
   assert.deepEqual(sets, [["fixture-session", current]]);
 });
 
+test("a session whose process stopped mid-turn is told so with its next resumed turn, once", async (t) => {
+  // The host's marks (sessionOpenTurns): a turn the agent never ended.
+  const open = new Set();
+  const calls = [];
+  let unreadable = false;
+  const sessionOpenTurns = {
+    isOpen: (id) => {
+      if (unreadable) throw Error("SQLITE_BUSY");
+      return open.has(id);
+    },
+    open: (id) => {
+      calls.push(["open", id]);
+      open.add(id);
+    },
+    close: (id) => {
+      calls.push(["close", id]);
+      open.delete(id);
+    },
+  };
+  const client = async (sessionId, echo = true) =>
+    await inProjectProofClient(
+      t,
+      ["--subscription-status", ...(echo ? ["--echo-prompt-start"] : [])],
+      { hostSubscriptionIdentity: hostProof(), sessionOpenTurns },
+      sessionId,
+    );
+  const text = async (c, prompt = "hello") => {
+    const events = [];
+    await c.prompt(prompt, async (event) => events.push(event));
+    return events
+      .filter((event) => event.type === "message")
+      .map((event) => event.text)
+      .join("");
+  };
+
+  // A turn the agent ends closes its mark.
+  const first = await client("fixture-session", false);
+  await text(first);
+  assert.deepEqual(calls, [
+    ["open", "fixture-session"],
+    ["close", "fixture-session"],
+  ]);
+  // The process stops mid-turn (a restart, say): the mark stays.
+  calls.length = 0;
+  await assert.rejects(first.prompt("heap-exhaustion", async () => {}));
+  await first.dispose();
+  assert.deepEqual(calls, [["open", "fixture-session"]]);
+  assert.ok(open.has("fixture-session"));
+
+  // Resumed: its next turn says what happened, before the message; then the
+  // mark is gone and later turns are plain.
+  const resumed = await client("fixture-session");
+  const told = await text(resumed);
+  assert.ok(told.startsWith("[CoCalc note]"), told);
+  // (the fixture echoes a prompt's first line; the note is all of this)
+  const { interruptedTurnPrompt } = require("../../dist/acp/harness-client");
+  assert.match(
+    interruptedTurnPrompt(),
+    /^\[CoCalc note\]\n[^]*nobody rejected them or asked you to stop[^]*\n\[\/CoCalc note\]\n\n$/,
+  );
+  assert.ok(!open.has("fixture-session"));
+  assert.equal(await text(resumed), "hello");
+  await resumed.dispose();
+  // ... and the session's next resume says nothing.
+  const again = await client("fixture-session");
+  assert.equal(await text(again), "hello");
+  await again.dispose();
+
+  // Never before a native command (it must come first); a store that can't
+  // be read claims nothing; a new session has no previous turn.
+  open.add("fixture-session");
+  const native = await client("fixture-session");
+  assert.ok(!(await text(native, "/compact")).startsWith("[CoCalc note]"));
+  await native.dispose();
+  unreadable = true;
+  const unknown = await client("fixture-session");
+  assert.equal(await text(unknown), "hello");
+  await unknown.dispose();
+  unreadable = false;
+  open.add("fixture-session");
+  const fresh = await client(undefined);
+  assert.equal(await text(fresh), "hello");
+  await fresh.dispose();
+});
+
 test("in the project, a new session starts with the project's instructions recorded", async (t) => {
   const { createHash } = require("node:crypto");
   const {
