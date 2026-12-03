@@ -255,8 +255,9 @@ describe("codex device auth", () => {
     spawnCodexInProjectContainerMock.mockResolvedValue({ proc });
     pushSubscriptionAuthToRegistryMock.mockResolvedValue({
       ok: false,
+      reason: "account_mismatch",
       error:
-        "reconnect must use the same ChatGPT account; add a new subscription instead",
+        "this sign-in is for a different ChatGPT account or workspace than the subscription being reconnected; sign in to that one, or add a new subscription",
     });
     const { startCodexDeviceAuth, getCodexDeviceAuthStatus } =
       await import("./codex/codex-device-auth");
@@ -269,7 +270,7 @@ describe("codex device auth", () => {
       state: "failed",
       syncedToRegistry: false,
       error:
-        "ChatGPT sign-in succeeded, but CoCalc could not save the credential: reconnect must use the same ChatGPT account; add a new subscription instead",
+        "ChatGPT sign-in succeeded, but CoCalc could not save the credential: this sign-in is for a different ChatGPT account or workspace than the subscription being reconnected; sign in to that one, or add a new subscription",
     });
   });
 });
