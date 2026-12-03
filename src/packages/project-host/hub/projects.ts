@@ -3264,7 +3264,11 @@ export function wireProjectsApi(runnerApi: RunnerApi) {
           typeof synced.id !== "string" ||
           !isValidUUID(synced.id)
         ) {
-          throw new Error("unable to save uploaded credential");
+          throw new Error(
+            synced.error
+              ? `unable to save uploaded credential: ${synced.error}`
+              : "unable to save uploaded credential",
+          );
         }
         const credentialId = synced.id;
         invalidateCodexModelCatalog(account_id);

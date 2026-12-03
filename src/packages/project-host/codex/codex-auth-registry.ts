@@ -280,6 +280,15 @@ async function writeLocalAuth({
   }
 }
 
+// The hub's error message only (no stack, bounded): the hub never puts the
+// payload in its errors, and this is shown to the person signing in.
+function hubErrorMessage(err: unknown): string {
+  const message = `${(err as any)?.message ?? err ?? ""}`
+    .replace(/^(Error:\s*)+/, "")
+    .trim();
+  return (message || "unknown error").slice(0, 300);
+}
+
 export async function pushSubscriptionAuthToRegistry({
   projectId,
   accountId,
@@ -296,10 +305,20 @@ export async function pushSubscriptionAuthToRegistry({
   codexHome: string;
   content?: string;
   descriptorMetadata?: { email?: string; label?: string };
-}): Promise<{ ok: boolean; id?: string; created?: boolean }> {
+}): Promise<{
+  ok: boolean;
+  id?: string;
+  created?: boolean;
+  // Why it was not saved, for the person signing in: never a payload or token.
+  error?: string;
+}> {
   const caller = getHubCaller();
   if (!caller) {
-    return { ok: false };
+    logger.warn("unable to sync subscription auth: no hub connection", {
+      projectId,
+      accountId,
+    });
+    return { ok: false, error: "this project host is not connected to CoCalc" };
   }
   const payload = content ?? (await readLocalAuth(codexHome));
   const login = payload ? codexAuthJsonToAppServerLogin(payload) : undefined;
@@ -312,7 +331,10 @@ export async function pushSubscriptionAuthToRegistry({
       projectId,
       accountId,
     });
-    return { ok: false };
+    return {
+      ok: false,
+      error: "Codex did not save a usable ChatGPT sign-in",
+    };
   }
   try {
     const result = await callHub({
@@ -353,12 +375,15 @@ export async function pushSubscriptionAuthToRegistry({
     });
     return { ok: true, id: result?.id, created: result?.created };
   } catch (err) {
-    logger.debug("pushSubscriptionAuthToRegistry failed", {
+    const error = hubErrorMessage(err);
+    logger.warn("hub refused to save subscription auth", {
       projectId,
       accountId,
-      err: `${err}`,
+      credentialId,
+      create,
+      error,
     });
-    return { ok: false };
+    return { ok: false, error };
   }
 }
 

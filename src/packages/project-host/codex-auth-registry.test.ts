@@ -10,14 +10,15 @@ import path from "node:path";
 
 const callHubMock = jest.fn();
 const getMasterConatClientMock = jest.fn(() => ({ request: jest.fn() }));
-const getLocalHostIdMock = jest.fn(() => "host-1");
+const getLocalHostIdMock = jest.fn<string | undefined, []>(() => "host-1");
+const warnMock = jest.fn();
 
 jest.mock("@cocalc/backend/logger", () => ({
   __esModule: true,
   default: () => ({
     debug: jest.fn(),
     info: jest.fn(),
-    warn: jest.fn(),
+    warn: (...args) => warnMock(...args),
     error: jest.fn(),
   }),
 }));
@@ -58,7 +59,9 @@ describe("syncSubscriptionAuthToRegistryIfChanged", () => {
     tempDirs = [];
     callHubMock.mockReset();
     getMasterConatClientMock.mockClear();
-    getLocalHostIdMock.mockClear();
+    getLocalHostIdMock.mockReset();
+    getLocalHostIdMock.mockImplementation(() => "host-1");
+    warnMock.mockReset();
     jest.resetModules();
   });
 
@@ -80,8 +83,100 @@ describe("syncSubscriptionAuthToRegistryIfChanged", () => {
         accountId: "account-placeholder",
         codexHome: root,
       }),
-    ).resolves.toEqual({ ok: false });
+    ).resolves.toEqual({
+      ok: false,
+      error: "Codex did not save a usable ChatGPT sign-in",
+    });
     expect(callHubMock).not.toHaveBeenCalled();
+    expect(warnMock).toHaveBeenCalledWith(
+      "refusing to sync unusable subscription auth",
+      expect.anything(),
+    );
+  });
+
+  it("reports and logs a missing hub connection", async () => {
+    getLocalHostIdMock.mockImplementation(() => undefined);
+    const root = mkTempDir("cocalc-auth-no-hub-");
+    writeFileSync(path.join(root, "auth.json"), authPayload("token"));
+    const { pushSubscriptionAuthToRegistry } =
+      await import("./codex/codex-auth-registry");
+
+    await expect(
+      pushSubscriptionAuthToRegistry({
+        projectId: "project-no-hub",
+        accountId: "account-no-hub",
+        codexHome: root,
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      error: "this project host is not connected to CoCalc",
+    });
+    expect(callHubMock).not.toHaveBeenCalled();
+    expect(warnMock).toHaveBeenCalledWith(
+      "unable to sync subscription auth: no hub connection",
+      { projectId: "project-no-hub", accountId: "account-no-hub" },
+    );
+  });
+
+  // "Sign in again" targets the credential's id; the hub refuses a different
+  // ChatGPT account, and a revoked (or missing) credential is "unavailable".
+  it.each([
+    "reconnect must use the same ChatGPT account; add a new subscription instead",
+    "credential is unavailable",
+  ])(
+    "returns and logs the hub's reason when a reconnect is refused: %s",
+    async (reason) => {
+      const root = mkTempDir("cocalc-auth-reconnect-");
+      const payload = authPayload("secret-access-token");
+      writeFileSync(path.join(root, "auth.json"), payload);
+      callHubMock.mockRejectedValue(new Error(reason));
+      const { pushSubscriptionAuthToRegistry } =
+        await import("./codex/codex-auth-registry");
+
+      await expect(
+        pushSubscriptionAuthToRegistry({
+          projectId: "project-reconnect",
+          accountId: "account-reconnect",
+          credentialId: "11111111-1111-4111-8111-111111111111",
+          codexHome: root,
+        }),
+      ).resolves.toEqual({ ok: false, error: reason });
+      expect(callHubMock.mock.calls[0][0]).toMatchObject({
+        name: "hosts.upsertExternalCredential",
+        args: [{ credential_id: "11111111-1111-4111-8111-111111111111" }],
+      });
+      expect(warnMock).toHaveBeenCalledWith(
+        "hub refused to save subscription auth",
+        {
+          projectId: "project-reconnect",
+          accountId: "account-reconnect",
+          credentialId: "11111111-1111-4111-8111-111111111111",
+          create: undefined,
+          error: reason,
+        },
+      );
+      // Never the credential itself.
+      expect(JSON.stringify(warnMock.mock.calls)).not.toContain(
+        "secret-access-token",
+      );
+    },
+  );
+
+  it("keeps only the hub's bounded message", async () => {
+    const root = mkTempDir("cocalc-auth-long-error-");
+    writeFileSync(path.join(root, "auth.json"), authPayload("token"));
+    callHubMock.mockRejectedValue(new Error(`Error: ${"x".repeat(1000)}`));
+    const { pushSubscriptionAuthToRegistry } =
+      await import("./codex/codex-auth-registry");
+
+    const result = await pushSubscriptionAuthToRegistry({
+      projectId: "project-long",
+      accountId: "account-long",
+      create: true,
+      codexHome: root,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe("x".repeat(300));
   });
 
   it("pushes local auth once and skips unchanged content", async () => {
