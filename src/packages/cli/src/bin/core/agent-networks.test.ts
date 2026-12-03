@@ -216,7 +216,46 @@ test("a fresh-auth refusal mid-batch says what was already changed", async () =>
     }),
     (err: any) =>
       err.code === "fresh_auth_required" &&
-      /added before it: carol; not done: dave, gone/.test(err.message),
+      /before it: carol: added; not done: dave, gone/.test(err.message),
+  );
+  assert.equal(calls.length, 2);
+});
+
+// Review (#1720): an earlier non-change result must stay reported, and a
+// repeat of a handled name is not "not done".
+test("a fresh-auth stop reports every handled member and de-duplicates what's left", async () => {
+  const { hub, calls } = fakeHub({
+    networks,
+    agents,
+    fail: (opts) =>
+      opts.member.endpoint.agent_id === "dd"
+        ? Object.assign(new Error("fresh authentication required"), {
+            code: "fresh_auth_required",
+          })
+        : undefined,
+  });
+  await assert.rejects(
+    changeAgentNetworkMembers(hub, {
+      network: "n1",
+      members: ["nobody", "carol", "dave", "@carol", "gone", "Gone"],
+      action: "add",
+    }),
+    (err: any) => {
+      assert.equal(err.code, "fresh_auth_required");
+      assert.match(
+        err.message,
+        /before it: nobody: unknown, carol: added; not done: dave, gone\)$/,
+      );
+      assert.deepEqual(
+        err.results.map(({ member, status }) => [member, status]),
+        [
+          ["nobody", "unknown"],
+          ["carol", "added"],
+        ],
+      );
+      assert.deepEqual(err.not_done, ["dave", "gone"]);
+      return true;
+    },
   );
   assert.equal(calls.length, 2);
 });
@@ -238,7 +277,7 @@ test("a fresh-auth refusal stops the batch and is thrown (so the CLI says how to
     }),
     (err: any) =>
       err.code === "fresh_auth_required" &&
-      /added before it: none; not done: carol, dave/.test(err.message),
+      /before it: none; not done: carol, dave/.test(err.message),
   );
   assert.equal(calls.length, 1);
 });

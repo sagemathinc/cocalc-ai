@@ -185,7 +185,8 @@ export async function changeAgentNetworkMembers(
       : [];
   const results: MemberChangeResult[] = [];
   const seen = new Set<string>();
-  for (const ref of members) {
+  for (let index = 0; index < members.length; index++) {
+    const ref = members[index];
     const key = normalizedRef(ref);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -230,17 +231,30 @@ export async function changeAgentNetworkMembers(
       });
     } catch (err) {
       if (isFreshAuthRequiredError(err)) {
-        // Say what this batch already changed, and what it didn't try.
-        const done = results
-          .filter(({ status }) => status === "added" || status === "removed")
-          .map(({ member }) => member);
-        const index = members.indexOf(ref);
-        const notTried = members.slice(index);
+        // Report every member this batch already handled (with its status),
+        // and the ones it didn't try: this one and later names, de-duplicated
+        // as the loop does (a repeat of a handled name is not "not done").
+        const later = new Set<string>();
+        const notDone = [ref];
+        for (const next of members.slice(index + 1)) {
+          const nextKey = normalizedRef(next);
+          if (seen.has(nextKey) || later.has(nextKey)) continue;
+          later.add(nextKey);
+          notDone.push(next);
+        }
+        const handled = results.map(
+          ({ member, status }) => `${member}: ${status}`,
+        );
         throw Object.assign(
           new Error(
-            `${(err as any)?.message ?? err} (${action === "add" ? "added" : "removed"} before it: ${done.length ? done.join(", ") : "none"}; not done: ${notTried.join(", ")})`,
+            `${(err as any)?.message ?? err} (before it: ${handled.length ? handled.join(", ") : "none"}; not done: ${notDone.join(", ")})`,
           ),
-          { code: "fresh_auth_required" },
+          {
+            code: "fresh_auth_required",
+            agent_network_id: network.agent_network_id,
+            results,
+            not_done: notDone,
+          },
         );
       }
       results.push({
