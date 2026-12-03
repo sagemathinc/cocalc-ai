@@ -11,13 +11,14 @@ import path from "node:path";
 const callHubMock = jest.fn();
 const getMasterConatClientMock = jest.fn(() => ({ request: jest.fn() }));
 const getLocalHostIdMock = jest.fn(() => "host-1");
+const warnMock = jest.fn();
 
 jest.mock("@cocalc/backend/logger", () => ({
   __esModule: true,
   default: () => ({
     debug: jest.fn(),
     info: jest.fn(),
-    warn: jest.fn(),
+    warn: (...args) => warnMock(...args),
     error: jest.fn(),
   }),
 }));
@@ -59,6 +60,7 @@ describe("syncSubscriptionAuthToRegistryIfChanged", () => {
     callHubMock.mockReset();
     getMasterConatClientMock.mockClear();
     getLocalHostIdMock.mockClear();
+    warnMock.mockReset();
     jest.resetModules();
   });
 
@@ -66,6 +68,64 @@ describe("syncSubscriptionAuthToRegistryIfChanged", () => {
     for (const dir of tempDirs.reverse()) {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("says a sign-in holds the lease when the hub refuses for its limit", async () => {
+    callHubMock.mockRejectedValue(
+      new Error(
+        "at most 1 active credentials are allowed - callHub: subject='hub.host.host-1.api', name='hosts.upsertExternalCredential', code='unknown'",
+      ),
+    );
+    const { acquireCodexDeviceAuthLease } =
+      await import("./codex/codex-auth-registry");
+    const err = await acquireCodexDeviceAuthLease({
+      projectId: "project-1",
+      accountId: "account-1",
+      sessionId: "session-1",
+    }).catch((err) => err);
+    expect(err.message).toBe(
+      "A ChatGPT sign-in is already in progress for this CoCalc account (maybe in another project). It ends within 25 minutes, or when it is canceled.",
+    );
+    expect(warnMock).toHaveBeenCalledWith(
+      "failed to acquire codex device-auth lease",
+      { projectId: "project-1", accountId: "account-1", reason: "held" },
+    );
+  });
+
+  it("does not claim a sign-in is in progress when the lease can't be checked", async () => {
+    callHubMock.mockRejectedValue(new Error("timeout"));
+    const { acquireCodexDeviceAuthLease } =
+      await import("./codex/codex-auth-registry");
+    const err = await acquireCodexDeviceAuthLease({
+      projectId: "project-1",
+      accountId: "account-1",
+      sessionId: "session-1",
+    }).catch((err) => err);
+    expect(err.message).toBe(
+      "CoCalc could not check whether a ChatGPT sign-in is already in progress for this account. Please try again.",
+    );
+    expect(warnMock.mock.calls[0][1]).toEqual({
+      projectId: "project-1",
+      accountId: "account-1",
+      reason: "unavailable",
+    });
+  });
+
+  it("asks the hub for a lease that expires after one sign-in's bound", async () => {
+    callHubMock.mockResolvedValue({ id: "lease-1", created: true });
+    const { acquireCodexDeviceAuthLease } =
+      await import("./codex/codex-auth-registry");
+    const before = Date.now();
+    await acquireCodexDeviceAuthLease({
+      projectId: "project-1",
+      accountId: "account-1",
+      sessionId: "session-1",
+    });
+    const expires = Date.parse(
+      callHubMock.mock.calls[0][0].args[0].metadata.lease_expires_at,
+    );
+    expect(expires - before).toBeGreaterThanOrEqual(25 * 60_000);
+    expect(expires - before).toBeLessThan(26 * 60_000);
   });
 
   it("refuses to upload an auth placeholder as a credential", async () => {
