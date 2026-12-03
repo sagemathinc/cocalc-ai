@@ -229,7 +229,20 @@ export async function changeAgentNetworkMembers(
         status: action === "add" ? "added" : "removed",
       });
     } catch (err) {
-      if (isFreshAuthRequiredError(err)) throw err;
+      if (isFreshAuthRequiredError(err)) {
+        // Say what this batch already changed, and what it didn't try.
+        const done = results
+          .filter(({ status }) => status === "added" || status === "removed")
+          .map(({ member }) => member);
+        const index = members.indexOf(ref);
+        const notTried = members.slice(index);
+        throw Object.assign(
+          new Error(
+            `${(err as any)?.message ?? err} (${action === "add" ? "added" : "removed"} before it: ${done.length ? done.join(", ") : "none"}; not done: ${notTried.join(", ")})`,
+          ),
+          { code: "fresh_auth_required" },
+        );
+      }
       results.push({
         member: ref,
         status: "failed",

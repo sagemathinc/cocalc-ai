@@ -197,6 +197,30 @@ test("a refused change is reported and the rest continue", async () => {
   assert.equal(calls.length, 2);
 });
 
+test("a fresh-auth refusal mid-batch says what was already changed", async () => {
+  const { hub, calls } = fakeHub({
+    networks,
+    agents,
+    fail: (opts) =>
+      opts.member.endpoint.agent_id === "dd"
+        ? Object.assign(new Error("fresh authentication required"), {
+            code: "fresh_auth_required",
+          })
+        : undefined,
+  });
+  await assert.rejects(
+    changeAgentNetworkMembers(hub, {
+      network: "n1",
+      members: ["carol", "dave", "gone"],
+      action: "add",
+    }),
+    (err: any) =>
+      err.code === "fresh_auth_required" &&
+      /added before it: carol; not done: dave, gone/.test(err.message),
+  );
+  assert.equal(calls.length, 2);
+});
+
 test("a fresh-auth refusal stops the batch and is thrown (so the CLI says how to elevate)", async () => {
   const { hub, calls } = fakeHub({
     networks,
@@ -212,7 +236,9 @@ test("a fresh-auth refusal stops the batch and is thrown (so the CLI says how to
       members: ["carol", "dave"],
       action: "add",
     }),
-    (err: any) => err.code === "fresh_auth_required",
+    (err: any) =>
+      err.code === "fresh_auth_required" &&
+      /added before it: none; not done: carol, dave/.test(err.message),
   );
   assert.equal(calls.length, 1);
 });
