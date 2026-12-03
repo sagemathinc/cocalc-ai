@@ -435,6 +435,72 @@ describeDb("account-home Agent Networks", () => {
     ).rejects.toThrow("not_a_member");
   });
 
+  // A message runs only if the network generation it was admitted under is
+  // unchanged. Adding a member or renaming retracts no authority, so they
+  // keep the generation; otherwise adding agents one by one failed every
+  // message still waiting to run with network_stale.
+  test("adding a member or renaming keeps messages' authority; removing or pausing retracts it", async () => {
+    const network = await store.createNetwork(
+      account,
+      {
+        request_id: randomUUID(),
+        title: "Stable authority",
+        members: [
+          { kind: "registered", endpoint: source },
+          { kind: "registered", endpoint: peer },
+        ],
+      },
+      8,
+    );
+    const admitted = await store.checkNetwork(
+      account,
+      network.agent_network_id,
+      source,
+      run_id,
+      peer,
+    );
+    const update = (options: any) =>
+      store.updateNetwork(
+        account,
+        {
+          request_id: randomUUID(),
+          agent_network_id: network.agent_network_id,
+          ...options,
+        },
+        8,
+        true,
+      );
+    const now = async () =>
+      (
+        await store.checkNetwork(
+          account,
+          network.agent_network_id,
+          source,
+          run_id,
+          peer,
+        )
+      ).network_generation;
+
+    const added = await update({
+      action: "add-member",
+      member: { kind: "registered", endpoint: secondPeer },
+    });
+    expect(added.generation).toBe(network.generation);
+    const renamed = await update({ action: "set-title", title: "Renamed" });
+    expect(renamed.generation).toBe(network.generation);
+    expect(await now()).toBe(admitted.network_generation);
+
+    const removed = await update({
+      action: "remove-member",
+      member: { kind: "registered", endpoint: secondPeer },
+    });
+    expect(removed.generation).not.toBe(network.generation);
+    expect(await now()).not.toBe(admitted.network_generation);
+
+    const paused = await update({ action: "pause" });
+    expect(paused.generation).not.toBe(removed.generation);
+  });
+
   test("retiring a named agent frees its slot without deleting network history", async () => {
     const network = await store.createNetwork(
       account,
