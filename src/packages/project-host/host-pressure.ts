@@ -1359,13 +1359,18 @@ export function startHostPressureController({
   // stopping round once it has settled: did available memory rise by a fair
   // share of what the stopped projects held?
   const trackMemoryEpisode = (
-    classified: HostPressureState,
     metrics: HostCurrentMetrics | undefined,
     now: number,
   ) => {
+    // Memory's own zone, from the memory metrics alone: an I/O or resource
+    // emergency outranks memory in the published zone, but memory is not
+    // calm while it lasts (review, #1722).
+    const memoryOnly = classifyHostPressure(metrics, now, {
+      resourcePressureMode: "metrics",
+      ioPressureMode: "metrics",
+    });
     const memoryZone =
-      (classified.zone === "pressure" || classified.zone === "emergency") &&
-      hasMemoryPressureReason(classified.reason);
+      memoryOnly?.zone === "pressure" || memoryOnly?.zone === "emergency";
     if (memoryZone) {
       memoryEpisode ??= {
         started_ms: now,
@@ -1375,7 +1380,7 @@ export function startHostPressureController({
         not_freeing: false,
       };
       memoryEpisode.calm_since_ms = undefined;
-      if (classified.zone === "emergency") {
+      if (memoryOnly?.zone === "emergency") {
         memoryEpisode.reached_emergency = true;
       }
     } else if (memoryEpisode) {
@@ -1494,7 +1499,7 @@ export function startHostPressureController({
       currentState = undefined;
       return;
     }
-    trackMemoryEpisode(classified, metrics, now);
+    trackMemoryEpisode(metrics, now);
     if (classified.zone === "normal") {
       clearLastAction();
       pressureSinceMs = undefined;
@@ -1770,6 +1775,8 @@ export function startHostPressureController({
     }
     let stoppedCount = 0;
     let rankStops = 0;
+    // What the stops so far gave back, direct offenders included: they are
+    // outside the stop budget, not outside the byte target (review, #1722).
     let projectedBytes = 0;
     for (const candidate of batch) {
       if (memoryPath && candidate.direct_resource_score <= 0) {
@@ -1815,9 +1822,9 @@ export function startHostPressureController({
         stopFailedAtMs.delete(candidate.project_id);
         recentPressureStopsMs.push(now);
         stoppedCount += 1;
-        if (memoryPath && candidate.direct_resource_score <= 0) {
-          rankStops += 1;
+        if (memoryPath) {
           projectedBytes += candidate.memory_bytes ?? 0;
+          if (candidate.direct_resource_score <= 0) rankStops += 1;
         }
         lastActionAtMs = now;
         lastActionProjectId = candidate.project_id;
@@ -1923,9 +1930,11 @@ export function startHostPressureController({
         }
       }
     }
-    if (memoryPath && memoryEpisode && rankStops > 0) {
+    if (memoryPath && memoryEpisode && (rankStops > 0 || projectedBytes > 0)) {
       memoryEpisode.stops += rankStops;
-      if (allowance?.trickle) memoryEpisode.last_trickle_ms = now;
+      if (allowance?.trickle && rankStops > 0) {
+        memoryEpisode.last_trickle_ms = now;
+      }
       if (memoryAvailable != null) {
         memoryEpisode.pending_check = {
           available_before: memoryAvailable,
