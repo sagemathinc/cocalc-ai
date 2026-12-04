@@ -18,10 +18,7 @@ import {
   clearHarnessCatalogsForTests,
   qualifiedHarnessRuntime,
 } from "@cocalc/frontend/chat/harness-profile";
-import {
-  NewAgentClaudeControls,
-  NewAgentAcpControls,
-} from "./new-agent-harness-controls";
+import { NewAgentClaudeControls } from "./new-agent-harness-controls";
 import { discoverNewAgentHarness } from "./discover-new-agent-harness";
 
 // rc-util's constant test ID aliases nested modal labels and Escape handlers.
@@ -415,35 +412,6 @@ test("directory edits discover only the settled profile and tolerate incomplete 
   expect(
     jest.mocked(discoverNewAgentHarness).mock.calls[0][0].runtime.profile.cwd,
   ).toBe("/home/user/abc");
-});
-
-test("custom ACP fields are hidden in a keyboard-accessible configuration dialog", async () => {
-  const onCreate = jest.fn();
-  const onChange = jest.fn();
-  render(
-    <NewAgentAcpControls
-      draft={{ id: "", revision: "", executable: "", args: "" }}
-      onChange={onChange}
-      cwd="/home/user"
-      onCreate={onCreate}
-    />,
-  );
-  expect(screen.queryByRole("textbox", { name: "Harness name" })).toBeNull();
-  const trigger = screen.getByRole("button", { name: "Configure ACP harness" });
-  expect(trigger.className).toContain("ant-btn-primary");
-  const user = userEvent.setup();
-  await user.tab();
-  await user.keyboard("{Enter}");
-  await screen.findByRole("dialog", { name: "Configure ACP harness" });
-  await user.type(screen.getByRole("textbox", { name: "Harness name" }), "x");
-  expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ id: "x" }));
-  await user.click(
-    screen.getByRole("button", { name: "Create and configure first" }),
-  );
-  expect(onCreate).toHaveBeenCalledTimes(1);
-  await user.keyboard("{Escape}");
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  expect(document.activeElement).toBe(trigger);
 });
 
 test("first-use Claude offers connection instead of runtime errors or project-secret payment", async () => {

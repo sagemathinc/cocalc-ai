@@ -169,3 +169,54 @@ test("method vocabulary is enforced at the logging boundary", (t) => {
   assert.equal(records[0].method, "unknown");
   assert.doesNotMatch(JSON.stringify(records), /Bearer|private-token/);
 });
+
+test("an agent's process death is recognized, also by a crash signal", () => {
+  const tail = new HarnessStderrDiagnostics();
+  tail.append(
+    "Session s1: Claude Agent process died: Claude Code process exited with code 134\n",
+  );
+  tail.append("Claude Code process terminated by signal SIGSEGV\n");
+  const { signals, reported_exit_codes } = tail.snapshot();
+  assert.ok(signals.includes("agent_process_died"));
+  assert.ok(signals.includes("crashed"));
+  assert.ok(signals.includes("process_exit"));
+  assert.deepEqual(reported_exit_codes, [134]);
+});
+
+test("quiet waits for stderr that is still arriving, within a bound", async () => {
+  const tail = new HarnessStderrDiagnostics();
+  tail.append("started\n");
+  // the agent's reason arrives just after its reply
+  setTimeout(
+    () =>
+      tail.append("Claude Agent process died: process exited with code 1\n"),
+    50,
+  );
+  await tail.quiet({ idleMs: 100, maxMs: 1000 });
+  assert.ok(tail.snapshot().signals.includes("agent_process_died"));
+  // no stderr before, or none for a while: the reason still arrives just
+  // after the reply and is waited for
+  for (const prior of ["", "old line\n"]) {
+    const late = new HarnessStderrDiagnostics();
+    if (prior) late.append(prior);
+    await new Promise((resolve) => setTimeout(resolve, prior ? 300 : 0));
+    const waited = Date.now();
+    setTimeout(
+      () => late.append("Claude Agent process died: terminated by signal\n"),
+      40,
+    );
+    await late.quiet({ idleMs: 100, maxMs: 1000 });
+    assert.ok(Date.now() - waited >= 100);
+    assert.ok(late.snapshot().signals.includes("agent_process_died"), prior);
+  }
+  // a stream that never goes quiet still resolves at maxMs
+  const busy = new HarnessStderrDiagnostics();
+  const timer = setInterval(() => busy.append("x"), 10);
+  const started = Date.now();
+  await busy.quiet({ idleMs: 100, maxMs: 200 });
+  clearInterval(timer);
+  assert.ok(Date.now() - started < 600);
+  // a sealed tail is quiet at once
+  busy.seal();
+  await busy.quiet({ idleMs: 10_000, maxMs: 10_000 });
+});

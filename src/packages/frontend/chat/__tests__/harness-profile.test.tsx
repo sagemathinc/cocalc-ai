@@ -12,16 +12,16 @@ import { useState } from "react";
 import { redux } from "@cocalc/frontend/app-framework";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { harnessSessionControls } from "@cocalc/util/ai/harness-controls";
+import { parseAcpHarnessProfile } from "@cocalc/util/ai/runtime";
+import type { AcpHarnessRuntime } from "@cocalc/util/ai/runtime";
 import {
   readHarnessCredentialSelection,
   writeHarnessCredentialSelection,
 } from "../harness-credential-selection";
 import {
   claudeCredentialTrustWarning,
-  HarnessProfileFields,
   HarnessRuntimeSummary,
   HarnessRuntimeControl,
-  harnessRuntimeFromDraft,
   qualifiedHarnessRuntime,
 } from "../harness-profile";
 import { listClaudeCredentials } from "../claude-payment-status";
@@ -41,6 +41,27 @@ const draft = {
   executable: "/home/user/bin/pi-acp",
   args: "--flag\nvalue with spaces",
 };
+
+// The runtime of an existing thread with a custom (version 1) ACP harness
+// profile. Such profiles can no longer be created, but their threads still
+// display.
+function customRuntime(value: typeof draft, cwd: string): AcpHarnessRuntime {
+  return {
+    version: 1,
+    kind: "acp",
+    profile: parseAcpHarnessProfile({
+      version: 1,
+      kind: "acp",
+      id: value.id,
+      revision: value.revision,
+      executable: value.executable,
+      args: value.args === "" ? [] : value.args.split("\n"),
+      cwd,
+      executionPolicy: "full-access",
+      credentialMode: "project-managed",
+    }),
+  };
+}
 
 const accountStore = {
   get: () => "account-a",
@@ -329,7 +350,7 @@ test("existing harness settings explain limitations before capability discovery"
   render(
     <HarnessRuntimeControl
       compact
-      runtime={harnessRuntimeFromDraft(draft, "/home/user")}
+      runtime={customRuntime(draft, "/home/user")}
     />,
   );
   const user = userEvent.setup();
@@ -352,7 +373,7 @@ test("existing harness settings explain limitations before capability discovery"
 });
 
 test("advertised model selector supports keyboard selection for future submissions", async () => {
-  const runtime = harnessRuntimeFromDraft(draft, "/home/user");
+  const runtime = customRuntime(draft, "/home/user");
   const longModelName =
     "customer/private-model-with-a-very-long-unbroken-version-and-configuration-name-2026";
   const onSettings = jest.fn();
@@ -407,42 +428,8 @@ test("advertised model selector supports keyboard selection for future submissio
   expect(screen.queryByRole("combobox", { name: "Model" })).toBeNull();
 });
 
-test("profile fields have visible labels and support keyboard editing", async () => {
-  function Form() {
-    const [value, setValue] = useState(draft);
-    return <HarnessProfileFields value={value} onChange={setValue} />;
-  }
-  render(<Form />);
-  expect(
-    screen.getByText(/Live guidance works when the harness advertises it/),
-  ).toBeTruthy();
-  expect(screen.getByText(/otherwise messages queue/)).toBeTruthy();
-  const user = userEvent.setup();
-  await user.tab();
-  expect(document.activeElement).toBe(
-    screen.getByRole("textbox", { name: "Harness name" }),
-  );
-  await user.keyboard("{End} test");
-  expect(
-    (screen.getByRole("textbox", { name: "Harness name" }) as HTMLInputElement)
-      .value,
-  ).toBe("Pi test");
-  await user.tab();
-  expect(document.activeElement).toBe(
-    screen.getByRole("textbox", { name: "Installed version / revision" }),
-  );
-  expect(
-    screen.getByRole("textbox", { name: "Executable (absolute project path)" }),
-  ).toBeTruthy();
-  expect(
-    screen.getByRole("textbox", {
-      name: "Arguments (one per line, no shell quoting)",
-    }),
-  ).toBeTruthy();
-});
-
 test("discovery is explicit, keyboard accessible and does not select a model", async () => {
-  const runtime = harnessRuntimeFromDraft(draft, "/home/user");
+  const runtime = customRuntime(draft, "/home/user");
   const onSettings = jest.fn();
   const onDiscover = jest.fn(async () => ({
     profile: runtime.profile,
@@ -744,9 +731,7 @@ test("only custom ACP harness settings are labelled an experimental preview", as
   expect(document.body.textContent).not.toMatch(/preview/i);
   unmount();
   render(
-    <HarnessRuntimeControl
-      runtime={harnessRuntimeFromDraft(draft, "/home/user")}
-    />,
+    <HarnessRuntimeControl runtime={customRuntime(draft, "/home/user")} />,
   );
   expect(screen.getByText("Experimental preview")).toBeTruthy();
 });
@@ -916,7 +901,7 @@ test("changing payment refreshes options and discards the previous credential's 
 });
 
 test("discovery errors are announced instead of supplying invented controls", async () => {
-  const runtime = harnessRuntimeFromDraft(draft, "/home/user");
+  const runtime = customRuntime(draft, "/home/user");
   const onSettings = jest.fn();
   const onDiscover = jest
     .fn()
@@ -962,10 +947,10 @@ test("discovery errors are announced instead of supplying invented controls", as
 });
 
 test("arguments remain structured and unknown runtimes do not display Codex controls", () => {
-  const runtime = harnessRuntimeFromDraft(draft, "/home/user");
+  const runtime = customRuntime(draft, "/home/user");
   expect(runtime.profile.args).toEqual(["--flag", "value with spaces"]);
   expect(() =>
-    harnessRuntimeFromDraft({ ...draft, executable: "pi" }, "/home/user"),
+    customRuntime({ ...draft, executable: "pi" }, "/home/user"),
   ).toThrow("absolute");
   const { rerender } = render(<HarnessRuntimeSummary runtime={runtime} />);
   expect(screen.getByText("ACP: Pi · Full project access")).toBeTruthy();
@@ -976,8 +961,8 @@ test("arguments remain structured and unknown runtimes do not display Codex cont
 test.each(["revision", "cwd"])(
   "profile %s changes discard pending discovery status and late results",
   async (field) => {
-    const first = harnessRuntimeFromDraft(draft, "/home/user");
-    const second = harnessRuntimeFromDraft(
+    const first = customRuntime(draft, "/home/user");
+    const second = customRuntime(
       { ...draft, revision: field === "revision" ? "new" : draft.revision },
       field === "cwd" ? "/home/user/work" : "/home/user",
     );
@@ -1021,7 +1006,7 @@ test("compact runtime settings open by keyboard and restore focus on Escape", as
   render(
     <HarnessRuntimeControl
       compact
-      runtime={harnessRuntimeFromDraft(draft, "/home/user")}
+      runtime={customRuntime(draft, "/home/user")}
       onDiscover={jest.fn()}
     />,
   );
@@ -1139,7 +1124,7 @@ test("a model catalog saved under a superseded Claude pin is rediscovered", asyn
 
 test("an agent thread's config button stays a button without compact (an agents flyout header)", async () => {
   const { CodexConfigButton } = require("../codex");
-  const runtime = harnessRuntimeFromDraft(draft, "/home/user");
+  const runtime = customRuntime(draft, "/home/user");
   render(
     <CodexConfigButton
       threadKey="thread-flyout"

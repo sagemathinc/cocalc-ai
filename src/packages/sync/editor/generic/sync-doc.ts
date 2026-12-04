@@ -199,6 +199,13 @@ export interface SyncOpts0 {
   // if true, never saves to disk or loads from disk -- this is NOT
   // ephemeral -- the history is tracked in the conat database!
   noSaveToDisk?: boolean;
+
+  // if true, this only reads the document's history (e.g., to export it):
+  // nothing is written to its history -- no patches, snapshots, checkpoint
+  // repairs or metadata (not even this client in its list of users).
+  // Implies noAutosave; combine with noSaveToDisk and noBackendFsWatch so
+  // the file is not touched either.
+  historyReadOnly?: boolean;
   // Where the patches stream is written: a persist service, and the identity
   // to ask it as. A board's manager writes its board stream through the host's
   // board write service, as the hub (conat/persist/board-policy.ts).
@@ -898,6 +905,7 @@ export class SyncDoc extends EventEmitter {
   public readonly fs: Filesystem;
 
   private noAutosave?: boolean;
+  private historyReadOnly?: boolean;
   private backendFsWatchTimer?: NodeJS.Timeout;
   private readonly openStartedAtMs: number = Date.now();
 
@@ -982,10 +990,14 @@ export class SyncDoc extends EventEmitter {
       "ephemeral",
       "fs",
       "noAutosave",
+      "historyReadOnly",
     ]) {
       if (opts[field] != undefined) {
         this[field] = opts[field];
       }
+    }
+    if (this.historyReadOnly) {
+      this.noAutosave = true;
     }
     this.syncPath = this.path;
 
@@ -2895,7 +2907,7 @@ export class SyncDoc extends EventEmitter {
             ...(this.opts.patchesPersist ?? {}),
           });
           let repaired = false;
-          let n = synctable.dstream.length - 1;
+          let n = this.historyReadOnly ? -1 : synctable.dstream.length - 1;
           for (; n >= 0; n--) {
             const x = synctable.dstream[n];
             if (x?.is_snapshot) {
@@ -2918,13 +2930,14 @@ export class SyncDoc extends EventEmitter {
               break;
             }
           }
-          if (!repaired) {
+          // (only read: the checkpoint is left as it is)
+          if (!repaired && !this.historyReadOnly) {
             await synctable.dstream.deleteCheckpoint(
               LATEST_SNAPSHOT_CHECKPOINT,
             );
           }
         }
-      } else {
+      } else if (!this.historyReadOnly) {
         await repairLatestSnapshotCheckpoint(synctable.dstream);
       }
     } else if (this.useConat && query.syncstrings) {
@@ -3570,7 +3583,7 @@ export class SyncDoc extends EventEmitter {
   save = reuseInFlight(async () => {
     const dbg = this.dbg("save");
     dbg();
-    if (this.historyTransition != null) {
+    if (this.historyTransition != null || this.historyReadOnly) {
       return;
     }
     // We just keep trying while syncdoc is ready and there
@@ -3661,6 +3674,7 @@ export class SyncDoc extends EventEmitter {
   private publishFileProof = async (proof?: FileProof): Promise<void> => {
     if (
       proof == null ||
+      this.historyReadOnly ||
       this.isClosed() ||
       (this.history_epoch ?? 0) !== proof.epoch
     ) {
@@ -3745,6 +3759,7 @@ export class SyncDoc extends EventEmitter {
      case we should never record a snapshot with this bad property.
   */
   private snapshot = reuseInFlight(async (time: PatchId): Promise<boolean> => {
+    if (this.historyReadOnly) return false;
     let user_id = this.my_user_id ?? 0;
     let snapshot: string | undefined;
     if (!this.patchflowReady() || this.patchflowSession == null) {
@@ -4118,7 +4133,7 @@ export class SyncDoc extends EventEmitter {
   // snapshots too frequently, as making them is always optional and
   // now part of the UI.
   private snapshotIfNecessary = throttle(async (): Promise<void> => {
-    if (this.get_state() !== "ready") {
+    if (this.get_state() !== "ready" || this.historyReadOnly) {
       // especially important due to throttle
       return;
     }
@@ -5755,6 +5770,9 @@ export class SyncDoc extends EventEmitter {
     if (!this.patchflowReady() || this.patchflowSession == null) {
       return false;
     }
+    if (this.historyReadOnly) {
+      return false;
+    }
     if (this.historyTransition != null) {
       // the draft is kept (see runHistoryTransition)
       return false;
@@ -5791,6 +5809,9 @@ export class SyncDoc extends EventEmitter {
       );
     }
     this.assert_is_ready("commitExactPatch");
+    if (this.historyReadOnly) {
+      throw new Error("this document only reads its history");
+    }
     if (this.historyTransition != null) {
       throw new Error(
         "the edit history was reset; nothing more is committed to this session",
@@ -6025,7 +6046,10 @@ export class SyncDoc extends EventEmitter {
     const patches = this.requirePatchflowSession().history({
       includeSnapshots: true,
     });
-    return export_history(account_ids, patches, options);
+    return export_history(account_ids, patches, {
+      project_id: this.project_id,
+      ...options,
+    });
   };
 
   private update_has_unsaved_changes = (): void => {
@@ -6061,6 +6085,7 @@ export class SyncDoc extends EventEmitter {
   );
 
   private setDocumentMetadata = async (obj, save = true) => {
+    if (this.historyReadOnly) save = false;
     const value0 = this.getDocumentMetadataState();
     const value = mergeDeep(value0, fromJS(obj));
     if (value0.equals(value)) {

@@ -72,12 +72,8 @@ import { useArtifactNames } from "./artifact-names";
 import type { ForeignArtifactTarget } from "@cocalc/frontend/frame-editors/chat-editor/foreign-artifact-source";
 import { agentMessageFragment } from "./message-fragment";
 import type { AgentSearchHit } from "./search-runner";
-import {
-  harnessRuntimeFromDraft,
-  qualifiedHarnessRuntime,
-} from "@cocalc/frontend/chat/harness-profile";
+import { qualifiedHarnessRuntime } from "@cocalc/frontend/chat/harness-profile";
 import { CLAUDE_SUBSCRIPTION_KIND } from "@cocalc/util/ai/external-credential-profiles";
-import type { HarnessProfileDraft } from "@cocalc/frontend/chat/harness-profile";
 import { parseAcpHarnessRuntime } from "@cocalc/util/ai/runtime";
 import type { AcpHarnessCredential } from "@cocalc/util/ai/runtime";
 import {
@@ -93,10 +89,7 @@ import {
 import { preferredClaudeCredential } from "./claude-credential-options";
 import { siteFundedClaudeAvailable } from "./site-funded-claude";
 import { useClaudeRuntimeDefault } from "./use-claude-runtime-default";
-import {
-  NewAgentClaudeControls,
-  NewAgentAcpControls,
-} from "./new-agent-harness-controls";
+import { NewAgentClaudeControls } from "./new-agent-harness-controls";
 import type { HarnessSessionSettings } from "@cocalc/util/ai/harness-controls";
 import { ChatEmbeddingOptionsProvider } from "@cocalc/frontend/chat/embedding-options";
 import { ThreadBadge } from "@cocalc/frontend/chat/thread-badge";
@@ -637,25 +630,29 @@ function NewAgentPanel({
       ?.getThreadMetadata?.(sourceAgent.thread_id)?.agent_runtime;
     return raw == null ? undefined : raw;
   });
+  // Whether the source agent is Claude. Any other ACP runtime (a custom
+  // harness profile, which can no longer be created) is not copied: the new
+  // agent gets the default runtime choice instead.
+  const [sourceIsClaude] = useState(() => {
+    if (sourceRuntime == null) return false;
+    try {
+      const profile = parseAcpHarnessRuntime(sourceRuntime).profile;
+      return profile.version === 2 && profile.id === "claude-code";
+    } catch {
+      return false;
+    }
+  });
   const [runtimeKind, setRuntimeKind] = useState<NewAgentRuntimeKind>(() => {
     // A first-run agent prepared before a reload keeps its type.
     if (restoredPreparation)
-      return restoredPreparation.runtimeKind ?? "codex-native";
-    if (sourceRuntime == null) return "codex-native";
-    try {
-      const profile = parseAcpHarnessRuntime(sourceRuntime).profile;
-      return profile.version === 2 && profile.id === "claude-code"
+      return restoredPreparation.runtimeKind === "claude-code"
         ? "claude-code"
-        : "acp";
-    } catch {
-      return "acp";
-    }
+        : "codex-native";
+    return sourceIsClaude ? "claude-code" : "codex-native";
   });
   // Whether the runtime came from the source agent or the user's choice,
   // rather than the default.
-  const runtimeChosen = useRef(
-    sourceRuntime != null || restoredPreparation != null,
-  );
+  const runtimeChosen = useRef(sourceIsClaude || restoredPreparation != null);
   const [harnessSettings, setHarnessSettings] =
     useState<HarnessSessionSettings>(() => {
       try {
@@ -668,19 +665,6 @@ function NewAgentPanel({
         return {};
       }
     });
-  const [harnessDraft, setHarnessDraft] = useState<HarnessProfileDraft>(() => {
-    try {
-      const profile = parseAcpHarnessRuntime(sourceRuntime).profile;
-      return {
-        id: profile.id,
-        revision: profile.revision,
-        executable: profile.version === 1 ? profile.executable : "",
-        args: profile.version === 1 ? profile.args.join("\n") : "",
-      };
-    } catch {
-      return { id: "", revision: "", executable: "", args: "" };
-    }
-  });
   // People who get this agent too ("New agent with ..." from People).
   const [participants, setParticipants] = useState<string[]>(() =>
     isFirstRun ? [] : takeRequestedParticipants(),
@@ -1121,17 +1105,14 @@ function NewAgentPanel({
         const threadId = chatActions.createEmptyThread({
           name: agentName.trim(),
           threadAgent:
-            runtimeKind !== "codex-native"
+            runtimeKind === "claude-code"
               ? {
                   mode: "acp",
-                  runtime:
-                    runtimeKind === "claude-code"
-                      ? qualifiedHarnessRuntime(
-                          "claude-code",
-                          workingDirectory,
-                          harnessSettings,
-                        )
-                      : harnessRuntimeFromDraft(harnessDraft, workingDirectory),
+                  runtime: qualifiedHarnessRuntime(
+                    "claude-code",
+                    workingDirectory,
+                    harnessSettings,
+                  ),
                 }
               : {
                   mode: "codex",
@@ -1333,7 +1314,8 @@ function NewAgentPanel({
           project_title:
             projectTitleOverride ??
             (projectMap?.getIn([created.projectId, "title"]) as
-              string | undefined),
+              | string
+              | undefined),
           thread_title: candidate,
         });
       };
@@ -2205,7 +2187,6 @@ function NewAgentPanel({
             <NewAgentRuntimeSelect
               value={runtimeKind}
               disabled={busy || !!pending}
-              includeCustom={!isFirstRun}
               onChange={chooseRuntime}
             />
             {runtimeKind === "codex-native" && (
@@ -2406,16 +2387,6 @@ function NewAgentPanel({
                 connectRequested={claudeConnectRequested}
                 onConnectRequestHandled={() => setClaudeConnectRequested(false)}
                 onNeedsConnection={setClaudeNeedsConnection}
-              />
-            )}
-            {runtimeKind === "acp" && (
-              <NewAgentAcpControls
-                draft={harnessDraft}
-                onChange={setHarnessDraft}
-                cwd={directory.trim() || projectHome || "/home/user"}
-                disabled={busy || !!pending}
-                createDisabled={uploading || !!problem || atLimit}
-                onCreate={() => void create(undefined, true)}
               />
             )}
             {!isFirstRun && (
@@ -3767,7 +3738,8 @@ export function MyAgentsWorkspacePage({
   const { directory: networkDirectory, error: networkError } =
     useAgentNetworks();
   const accountId = useTypedRedux("account", "account_id") as
-    string | undefined;
+    | string
+    | undefined;
   const searchNavigation = useNavigationIntent(
     active && !contentOpen,
     accountId,
@@ -3852,7 +3824,8 @@ export function MyAgentsWorkspacePage({
     setMobileList(false);
   }
   const activeAgentId = useTypedRedux("page", "active_agent_id") as
-    string | undefined;
+    | string
+    | undefined;
   const [creating, setCreating] = useState(activeAgentId === "new");
   const [creatingSourceAgentId, setCreatingSourceAgentId] = useState<string>();
   const [copyingAgent, setCopyingAgent] = useState<NamedAgent>();
@@ -4724,7 +4697,8 @@ export function MyAgentsWorkspacePage({
     const projectTitle = agentProjectTitle(
       agent,
       liveProjects?.getIn([agent.endpoint.project_id, "title"]) as
-        string | undefined,
+        | string
+        | undefined,
     );
     // Only one sidebar entry is current: Projects, the Library or an agent.
     const active =

@@ -1325,12 +1325,6 @@ doctor() {
   return "${status}"
 }
 
-intrusion_snapshot() {
-  /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 /usr/bin/python3 - <<'PY'
-__HOST_INTRUSION_SNAPSHOT_HELPER__
-PY
-}
-
 # Lock order, everywhere: bootstrap lifecycle lock, then daemon control lock
 # (bootstrap holds the former while it stops and starts the daemon).
 if [ "${cmd}" = "prepare-podman-boot" ]; then
@@ -1379,13 +1373,6 @@ case "${cmd}" in
     fi
     capture_forensics "$1" "$2" "$3"
     ;;
-  intrusion-snapshot)
-    if [ "$#" -ne 0 ]; then
-      echo "usage: ${0} intrusion-snapshot" >&2
-      exit 2
-    fi
-    intrusion_snapshot
-    ;;
   apply-sysctls)
     apply_project_host_sysctls
     reconcile_app_core_dumps
@@ -1419,7 +1406,7 @@ case "${cmd}" in
     doctor
     ;;
   *)
-    echo "usage: ${0} {start|stop|restart|ensure|status|doctor|protect|capture-forensics|intrusion-snapshot|apply-sysctls|prepare-podman-boot|noop}" >&2
+    echo "usage: ${0} {start|stop|restart|ensure|status|doctor|protect|capture-forensics|apply-sysctls|prepare-podman-boot|noop}" >&2
     exit 2
     ;;
 esac

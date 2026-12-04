@@ -1,4 +1,5 @@
 import { isQualifiedClaudeCodeProfile } from "@cocalc/util/ai/qualified-harnesses";
+import { agentTurnRefusalMessage } from "./turn-refusal-message";
 import { parseAcpHarnessRuntime } from "@cocalc/util/ai/runtime";
 import {
   agentMemoryOffTurnContext,
@@ -32,6 +33,8 @@ import {
 import { agentRpcReportCapabilityExpiresAt } from "@cocalc/conat/agents/rpc-reports";
 import { SENSOR_WAKE_CLAIM_LEASE_MS } from "@cocalc/conat/agents/sensors";
 import { toolUseTracker } from "./tool-use";
+import { logStaleWorkerTreatedAsLive } from "./stale-worker-log";
+import { saveChatFileToDiskBestEffort } from "./chat-file-save";
 import { sweepAgentStatus } from "./agent-status-report";
 import { reportAgentModelFromEvent } from "./agent-runtime-report";
 import {
@@ -209,6 +212,7 @@ import {
   heartbeatAcpTurnLease,
   countRunningAcpTurnLeasesForWorker,
   listRecentTerminalAcpTurnLeases,
+  acpThreadTurnStartMark,
   listRunningAcpTurnLeases,
   startAcpTurnLease,
   updateAcpTurnLeaseSessionId,
@@ -388,6 +392,8 @@ import {
   discoverHarnessControls,
   forkHarnessSession,
   harnessForkSource,
+  harnessForkPoint,
+  forkWithoutPartialTurn,
   assertAnswerHarnessProfile,
   assertConfiguredHarnessRuntime,
   queuedAgentSession,
@@ -482,7 +488,13 @@ type AgentMemoryContextProvider = (opts: {
   /** The turn's chat, so the index can list its agent's own notes. */
   chatPath?: string;
   threadId?: string;
-}) => Promise<{ notes: number; index: string; off?: true } | null>;
+}) => Promise<{
+  notes: number;
+  index: string;
+  off?: true;
+  /** The account's note limit (its membership may raise it). */
+  max_notes?: number;
+} | null>;
 let agentMemoryContextProvider: AgentMemoryContextProvider | undefined;
 
 export function setAgentMemoryContextProvider(
@@ -524,6 +536,7 @@ async function loadAgentMemoryContext(
       context: agentMemoryTurnContext(
         result.index,
         '"/opt/cocalc/bin/node" "/opt/cocalc/bin2/cocalc-cli.js"',
+        result.max_notes,
       ),
       event: { type: "memory", state: "loaded", notes: result.notes },
     };
@@ -1252,15 +1265,12 @@ function workerRowStillLikelyOwnsTurns({
     referenceAt > 0 &&
     now - referenceAt < ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS
   ) {
-    logger.debug(
-      "treating stale ACP worker as still live because its pid exists",
-      {
-        worker_id,
-        pid,
-        age_ms: now - referenceAt,
-        grace_ms: ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS,
-      },
-    );
+    logStaleWorkerTreatedAsLive(logger, {
+      worker_id,
+      pid,
+      age_ms: now - referenceAt,
+      grace_ms: ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS,
+    });
     return true;
   }
   return false;
@@ -2470,6 +2480,7 @@ export class ChatStreamWriter {
   private readonly timeTravelOps = new Set<Promise<void>>();
   private timeTravelDisposePromise?: Promise<void>;
   private leaseFinalized = false;
+  private summarySessionSave?: Promise<void>;
   private leaseHeartbeatTimer?: NodeJS.Timeout;
   private lastActivityAt = Date.now();
   private terminalStorageTimeoutMs = ACP_TERMINAL_STORAGE_TIMEOUT_MS;
@@ -2997,20 +3008,49 @@ export class ChatStreamWriter {
         this.setThreadState("error");
         this.finalizeLease("error", this.lastErrorText ?? undefined);
         await this.publishTurnErrorNoticeBestEffort();
-        return;
+        break;
       case "interrupt":
         this.setThreadState("interrupted");
         this.finalizeLease("completed");
-        return;
+        break;
       case "summary":
         // A finished turn is not a notification: the sidebar shows unseen
         // results. Only failures, which need someone, notify.
         this.setThreadState("complete");
+        // The completed turn's fork point, bounded like the terminal save.
+        if (this.summarySessionSave)
+          await withTimeout({
+            phase: "terminal-session",
+            timeoutMs: this.terminalStorageTimeoutMs,
+            promise: this.summarySessionSave,
+          }).catch((err) => logger.debug("summary session save", err));
         this.finalizeLease("completed");
-        return;
+        break;
       default:
         return;
     }
+    await this.saveChatFileToDisk(`terminal-${this.finishedBy}`);
+  }
+
+  // Write the live chat document to its .chat file (#1694). Never fails the
+  // turn: see saveChatFileToDiskBestEffort.
+  private async saveChatFileToDisk(
+    reason: string,
+    { onlyIfUnsaved = false }: { onlyIfUnsaved?: boolean } = {},
+  ): Promise<void> {
+    if (
+      this.syncdbError != null &&
+      isProjectAcpStorageError(this.syncdbError)
+    ) {
+      return;
+    }
+    await saveChatFileToDiskBestEffort({
+      syncdb: this.syncdb as any,
+      reason,
+      project_id: this.metadata.project_id,
+      path: this.metadata.path,
+      onlyIfUnsaved,
+    });
   }
 
   private async publishTurnErrorNoticeBestEffort(): Promise<void> {
@@ -3661,7 +3701,20 @@ export class ChatStreamWriter {
           this.threadId = liveThreadId;
           this.registerThreadKey(liveThreadId);
           this.timeTravel?.setThreadId(liveThreadId);
-          void this.persistSessionId(liveThreadId).catch((err) => {
+          // A completed turn's last message is where a copy made during a
+          // later turn ends.
+          const forkMessageId =
+            this.finishedBy === "summary" &&
+            typeof payload.lastMessageId === "string" &&
+            payload.lastMessageId.trim()
+              ? payload.lastMessageId.trim()
+              : undefined;
+          // Saved before the turn's lease is released (finalizeFinishedTurn),
+          // so the next turn never runs before its point is readable.
+          this.summarySessionSave = this.persistSessionId(
+            liveThreadId,
+            forkMessageId,
+          ).catch((err) => {
             logger.debug("persistSessionId(summary) failed", err);
           });
         }
@@ -4337,6 +4390,7 @@ export class ChatStreamWriter {
           )
         ) {
           await this.syncdb!.save();
+          await this.saveChatFileToDisk("dispose", { onlyIfUnsaved: true });
         }
       } catch (err) {
         logger.warn("failed to save chat syncdb", err);
@@ -5060,7 +5114,10 @@ export class ChatStreamWriter {
     }
   }
 
-  public async persistSessionId(sessionId: string): Promise<void> {
+  public async persistSessionId(
+    sessionId: string,
+    forkMessageId?: string,
+  ): Promise<void> {
     await this.ready;
     if (this.closed || !this.syncdb) return;
     const threadId = this.resolvedThreadId();
@@ -5070,11 +5127,29 @@ export class ChatStreamWriter {
     const sameContext = () => !this.contextClearedSinceStart();
     const currentRow = preferredThreadConfigRow(this.syncdb, threadId);
     if (this.runtimeKind === "acp") {
-      if (this.recordField(currentRow, "agent_session_id") !== sessionId)
+      const forkPoint: any = this.toPlainRecord(
+        this.recordField(currentRow, "agent_session_fork_point"),
+      );
+      const newForkPoint =
+        forkMessageId &&
+        (forkPoint?.session_id !== sessionId ||
+          forkPoint?.message_id !== forkMessageId);
+      if (
+        this.recordField(currentRow, "agent_session_id") !== sessionId ||
+        newForkPoint
+      )
         await this.patchThreadConfig(
           {
             agent_session_id: sessionId,
             agent_session_generation: this.contextGeneration,
+            ...(newForkPoint
+              ? {
+                  agent_session_fork_point: {
+                    session_id: sessionId,
+                    message_id: forkMessageId,
+                  },
+                }
+              : {}),
           },
           false,
           sameContext,
@@ -5957,6 +6032,12 @@ async function repairCompletedAcpTurnOnce({
         }
         syncdb.commit();
         await syncdb.save();
+        await saveChatFileToDiskBestEffort({
+          syncdb,
+          reason: "repair-completed",
+          project_id,
+          path,
+        });
         chatDurable = true;
       },
     });
@@ -6321,6 +6402,12 @@ async function repairInterruptedAcpTurnOnce({
         if (touched) {
           syncdb.commit();
           await syncdb.save();
+          await saveChatFileToDiskBestEffort({
+            syncdb,
+            reason: "repair-interrupted",
+            project_id,
+            path,
+          });
           repairedChat = true;
         }
         chatDurable = current != null || queuedPayloads.length === 0;
@@ -6760,6 +6847,12 @@ export async function recoverOrphanedAcpTurns(
           }
           syncdb.commit();
           await syncdb.save();
+          await saveChatFileToDiskBestEffort({
+            syncdb,
+            reason: "recover-orphaned",
+            project_id: turn.project_id,
+            path: turn.path,
+          });
         }
       } finally {
         await releaseChatSyncDB(turn.project_id, turn.path);
@@ -9344,6 +9437,12 @@ async function markRecoveryMessageSuperseded({
       );
       syncdb.commit();
       await syncdb.save();
+      await saveChatFileToDiskBestEffort({
+        syncdb,
+        reason: "recovery-superseded",
+        project_id,
+        path,
+      });
     },
   });
 }
@@ -9461,6 +9560,12 @@ async function enqueueRecoveryContinuationForJob({
       );
       syncdb.commit();
       await syncdb.save();
+      await saveChatFileToDiskBestEffort({
+        syncdb,
+        reason: "recovery-continuation",
+        project_id,
+        path,
+      });
     },
   });
   const resumedRequest: AcpJobRequest = {
@@ -11328,7 +11433,7 @@ async function runQueuedAcpJob(job: AcpJobRow): Promise<void> {
       );
   } catch (err) {
     noteDetachedWorkerExecutionSettled(job.op_id);
-    const message = `This agent turn could not run: ${(err as Error)?.message ?? err}`;
+    const message = agentTurnRefusalMessage(err);
     // Whether anything ran before it threw is not known here.
     const outcome = turnOutcomeOf({
       terminalState: "error",
@@ -12617,6 +12722,12 @@ async function deliverAsyncAttentionAnswer(
       });
       syncdb.commit();
       await syncdb.save();
+      await saveChatFileToDiskBestEffort({
+        syncdb,
+        reason: "attention-answer",
+        project_id: record.project_id,
+        path: record.path,
+      });
     },
   });
   if (alreadyDelivered) {
@@ -13683,17 +13794,13 @@ async function handleAcpControlRequestNow(
   }
   const client = conatClient;
   if (request.action === "fork_harness_v1") {
-    if (
+    const running = () =>
       hasRunningAcpJobForThread({ project_id, path, thread_id }) ||
       listRunningAcpTurnLeases().some(
         (turn) =>
           turn.project_id === project_id &&
           turn.path === path &&
           turn.thread_id === thread_id,
-      )
-    )
-      throw Error(
-        "Wait for this agent's running turn to finish before copying it",
       );
     const source = await withChatSyncDB({
       client,
@@ -13704,27 +13811,44 @@ async function handleAcpControlRequestNow(
         const value: any = syncdbField(row, "agent_runtime");
         // Never copy a session from before the latest clear.
         const context = hubThreadContext(syncdb, thread_id);
-        return harnessForkSource({
-          runtime: value?.toJS?.() ?? value,
-          sessionId: storedSessionInContext(row, context)
-            ? syncdbField(row, "agent_session_id")
-            : undefined,
-          expectedRuntime: request.expected_runtime,
-          expectedSessionId: request.expected_session_id,
-        });
+        const forkPoint: any = syncdbField(row, "agent_session_fork_point");
+        return {
+          ...harnessForkSource({
+            runtime: value?.toJS?.() ?? value,
+            sessionId: storedSessionInContext(row, context)
+              ? syncdbField(row, "agent_session_id")
+              : undefined,
+            expectedRuntime: request.expected_runtime,
+            expectedSessionId: request.expected_session_id,
+          }),
+          forkPoint: forkPoint?.toJS?.() ?? forkPoint,
+        };
       },
     });
-    const result = await forkHarnessSession(
-      await withClaudePoolControlCredential({
-        project_id,
-        account_id: request.account_id,
-        runtime: source.runtime,
-        session_id: source.sessionId,
-        harness_credential: request.harness_credential,
-        prompt: "",
-        chat: { project_id, path, thread_id },
-      } as AcpRequest),
-    );
+    const claude = isQualifiedClaudeCodeProfile(source.runtime.profile);
+    const result = await forkWithoutPartialTurn({
+      claude,
+      upToMessageId: harnessForkPoint({
+        claude,
+        sessionId: source.sessionId,
+        forkPoint: source.forkPoint,
+      }),
+      running,
+      turnMark: () => acpThreadTurnStartMark({ project_id, path, thread_id }),
+      fork: async (upToMessageId) =>
+        await forkHarnessSession(
+          await withClaudePoolControlCredential({
+            project_id,
+            account_id: request.account_id,
+            runtime: source.runtime,
+            session_id: source.sessionId,
+            harness_credential: request.harness_credential,
+            prompt: "",
+            chat: { project_id, path, thread_id },
+          } as AcpRequest),
+          { upToMessageId },
+        ),
+    });
     return { ok: true, forked_session_id: result.sessionId };
   }
   if (request.action === "discover_harness_v1") {
@@ -14763,6 +14887,7 @@ export const acpTestInternals = {
   failureRecoveryDirective,
   recoverPendingFailureRecoveryIntents,
   hasOtherWorkerRunningAcpTurn,
+  workerRowStillLikelyOwnsTurns,
   nextQueuedAcpJobForThread,
   noteDetachedWorkerQueuePoll,
   setDetachedWorkerContextForTests: (

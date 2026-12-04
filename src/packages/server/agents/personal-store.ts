@@ -587,7 +587,7 @@ export class PersonalAgentStore {
     memberLimit: number,
   ) {
     if (!Array.isArray(members)) throw new Error("invalid_network_members");
-    if (members.length > Math.min(memberLimit, 64))
+    if (members.length > memberLimit)
       throw new Error(`agent_network_member_limit_reached:${memberLimit}`);
     const seen = new Set<string>();
     for (const member of members) {
@@ -1363,7 +1363,7 @@ export class PersonalAgentStore {
         )
           throw new Error("fresh_auth_required");
         if (options.action === "add-member") {
-          if (activeMembers.length >= Math.min(memberLimit, 64))
+          if (activeMembers.length >= memberLimit)
             throw new Error(
               `agent_network_member_limit_reached:${memberLimit}`,
             );
@@ -1433,7 +1433,16 @@ export class PersonalAgentStore {
               row.title,
               row.state,
               row.delivery_mode,
-              randomUUID(),
+              // A message carries the generation it was admitted under, and
+              // runs only if it is unchanged (network_stale otherwise). Adding
+              // a member or renaming takes no authority from any existing
+              // pair, so they keep it: otherwise every message still waiting
+              // to run fails each time someone adds an agent. Removing a
+              // member, pause, resume, close and delivery changes do retract
+              // or change authority, and still invalidate.
+              options.action === "add-member" || options.action === "set-title"
+                ? row.generation
+                : randomUUID(),
             ],
           )
         ).rows[0];

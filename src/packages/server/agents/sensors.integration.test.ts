@@ -29,8 +29,12 @@ jest.mock("@cocalc/server/conat/api/project-host-token-auth", () => ({
   assertProjectHostAgentTokenAccess: (...args: unknown[]) =>
     assertHost(...(args as [])),
 }));
+const mockHostFor = jest.fn(async (..._args: unknown[]) => ({
+  host_id: "host",
+  api: host,
+}));
 jest.mock("./rpc", () => ({
-  hostFor: async () => ({ host_id: "host", api: host }),
+  hostFor: (...args: unknown[]) => mockHostFor(...args),
 }));
 // The credentials a run gets (sensor-credentials.test.ts covers issuance).
 const lease = {
@@ -114,6 +118,7 @@ import { pruneSensorEvents, WATCHERS_PER_WAKE } from "./sensor-budget";
 import {
   SENSOR_LIMITS,
   SENSOR_WAKE_CLAIM_WINDOW_MINUTES,
+  sensorRunReplyTimeoutMs,
 } from "@cocalc/conat/agents/sensors";
 
 const HOST = "44444444-4444-4444-8444-444444444444";
@@ -246,6 +251,25 @@ describeDb("agent sensors", () => {
     });
     expect(approved.script_hash).toMatch(/^[0-9a-f]{64}$/);
     expect(approved.next_run_at).not.toBeNull();
+  });
+
+  test("the hub waits for a run's reply as long as the run may take", async () => {
+    const { sensor } = await propose({ ...spec, timeout_seconds: 240 });
+    await approve(sensor);
+    await makeDue(sensor.sensor_id);
+    mockHostFor.mockClear();
+    expect(await runDue()).toBe(1);
+    expect(host.runAgentSensor).toHaveBeenCalledTimes(1);
+    // one host for the run's credentials and the run; its calls wait not
+    // the host client's default (35 s) but the run's limit, the host's
+    // container overhead and a margin
+    expect(mockHostFor).toHaveBeenCalledTimes(1);
+    expect(lease.issued.at(-1)).toMatchObject({ host_id: "host" });
+    expect(mockHostFor).toHaveBeenCalledWith(
+      { project_id, agent_id },
+      { timeout: sensorRunReplyTimeoutMs(240) },
+    );
+    expect(sensorRunReplyTimeoutMs(240)).toBe(330_000);
   });
 
   test("proposals respect internet access and the tier's minimum interval", async () => {

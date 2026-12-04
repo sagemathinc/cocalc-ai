@@ -12,8 +12,7 @@ across several projects, compare their results, or ask it to carry out work
 elsewhere. You do not need to create or copy an API key for the agent.
 
 This connector works with native Codex agents and with Claude Code agents.
-Custom ACP harnesses cannot use it; their Agent Networks
-remain available. Claude's provider-side connectors are a separate feature.
+Claude's provider-side connectors are a separate feature.
 Switching an agent's runtime does not delete its saved CoCalc access settings.
 
 For example, you could ask: "Compare the results in these three projects

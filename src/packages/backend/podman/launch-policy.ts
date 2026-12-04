@@ -33,7 +33,6 @@ export const PODMAN_LAUNCH_VERBS: readonly PodmanLaunchVerb[] = [
 export type PodmanLaunchKind =
   | "project"
   | "acp-harness"
-  | "claude-controller"
   | "codex"
   | "shared-browser"
   | "sandbox-exec"

@@ -2405,6 +2405,8 @@ export interface Hosts {
   getHostRuntimeDeploymentStatus: (opts: {
     account_id?: string;
     id: string;
+    // admin only: also measure installed artifact sizes on the host (slow)
+    include_sizes?: boolean;
   }) => Promise<HostRuntimeDeploymentStatus>;
   setHostRuntimeDeployments: (opts: {
     account_id?: string;
@@ -2587,7 +2589,13 @@ export interface Hosts {
     chat_path?: string;
     thread_id?: string;
     report_off?: boolean;
-  }) => Promise<{ notes: number; index: string; off?: true } | null>;
+  }) => Promise<{
+    notes: number;
+    index: string;
+    off?: true;
+    /** The account's note limit (its membership may raise it). */
+    max_notes?: number;
+  } | null>;
   // Claude subscription limits reported during a turn, saved on the
   // credential. The owner is owner_account_id: host auth strips account_id.
   recordClaudeSubscriptionUsage: (opts: {

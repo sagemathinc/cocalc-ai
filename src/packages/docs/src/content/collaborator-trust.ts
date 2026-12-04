@@ -50,10 +50,11 @@ collaborator who sets out to do it.
 
 - Your CoCalc password and your account settings are not stored in the
   project.
-- With the site's default Claude subscription runtime, Claude Code paid by
-  your own Claude subscription runs outside the project, and your Claude
-  subscription credential is never placed in the project. If a site runs it
-  in the project instead, see
+- Your Claude subscription credential, and an Anthropic API key stored in
+  your account, are never placed in the project: Claude Code runs in the
+  project, but its model requests go through a relay on the host that adds
+  them. While your agent's session is open, a collaborator could still
+  deliberately use it: see
   [Using your subscription in a shared project](/docs/ai/claude-subscription-in-project#using-your-subscription-in-a-shared-project).
 
 ## Simple rules

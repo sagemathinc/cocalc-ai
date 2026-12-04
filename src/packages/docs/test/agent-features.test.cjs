@@ -11,7 +11,7 @@ test("agent feature reference is ordered, public, and searchable in both catalog
     const entry = registry.getDocsEntry(slug);
     assert.ok(entry);
     assert.equal(entry.category, "AI");
-    assert.equal(entry.lastReviewed, "2026-11-23");
+    assert.equal(entry.lastReviewed, "2026-12-01");
     assert.ok(entry.noActionReason);
     const entries = registry.listDocsEntries();
     assert.equal(
@@ -67,11 +67,12 @@ test("assessment distinguishes Claude ratings from full parity and unknown evide
   for (const phrase of [
     "describes that capability, not Claude Code as a whole",
     "Access options reviewed 2026-10-26",
-    "Choose API-key or membership funding](/docs/ai/connect-credentials) | Supported | Supported",
+    "Choose API-key or membership funding](/docs/ai/connect-credentials) | Supported | Limited",
     "Live Agent Networks that guide busy recipients | Supported | Supported",
     "Agent-to-agent messaging in one project | Supported | Supported",
     "Return after a browser disconnect](/docs/ai/codex-conversations) | Supported | Supported",
-    "Answer asynchronous questions while work continues](/docs/ai/codex-goals) | Supported | Conditional",
+    "Answer asynchronous questions while work continues](/docs/ai/codex-goals) | Supported | Not supported",
+    "Custom ACP harnesses and CoCalc-funded Claude are not available",
     "Agent-to-agent messaging across projects | Supported | Unverified",
     "Registered agent identity and peer discovery | Supported | Supported",
     "Start a named agent in a selected project](/docs/ai/my-agents) | Supported | Supported",
@@ -92,11 +93,11 @@ test("assessment distinguishes Claude ratings from full parity and unknown evide
   assert.doesNotMatch(body, /\|\s*Preview\s*\|/);
   assert.doesNotMatch(body, /Codex workflow/);
   const claude = full.getDocsEntry("ai/claude-code").body;
-  assert.match(claude, /still need live qualification/);
   assert.match(claude, /stored payment selection/);
   assert.match(claude, /including its claude\.ai connector preference/);
   assert.match(claude, /most recent human turn in the recipient/);
-  assert.match(claude, /request_user_input_async/);
-  assert.match(claude, /if that turn has already finished/);
+  // Claude Code runs in the project: no controller-only tools.
+  assert.doesNotMatch(claude, /request_user_input_async|project_exec/);
+  assert.doesNotMatch(body, /controller|isolated/i);
   assert.doesNotMatch(claude, /recipient path rejects ACP guidance/);
 });
