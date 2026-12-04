@@ -133,21 +133,14 @@ describe("sideLaunchPolicy (L1-L6)", () => {
       "--user",
       "2001:2001",
     ],
-    "claude-controller": ["--userns=keep-id", "--user", "2000:2000"],
     "rootfs-scan": [],
   };
 
   it("keep-id host: each launcher's arguments from main", () => {
     for (const [kind, args] of Object.entries(MAIN)) {
-      const p = sideLaunchPolicy(kind as any, "run", {
-        env: env(),
-        hostUid: 2000,
-        hostGid: 2000,
-      });
+      const p = sideLaunchPolicy(kind as any, "run", { env: env() });
       expect([kind, [...p.usernsArgs]]).toEqual([kind, args]);
-      expect(
-        keepIdSideUsernsArgs(kind as any, { hostUid: 2000, hostGid: 2000 }),
-      ).toEqual(args);
+      expect(keepIdSideUsernsArgs(kind as any)).toEqual(args);
     }
   });
 
@@ -156,11 +149,7 @@ describe("sideLaunchPolicy (L1-L6)", () => {
       for (const kind of Object.keys(MAIN)) {
         let err: any;
         try {
-          sideLaunchPolicy(kind as any, "run", {
-            env: env(mode),
-            hostUid: 2000,
-            hostGid: 2000,
-          });
+          sideLaunchPolicy(kind as any, "run", { env: env(mode) });
         } catch (e) {
           err = e;
         }

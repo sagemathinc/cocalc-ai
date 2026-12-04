@@ -13,6 +13,7 @@ describe("reconcileHostRuntimeDeploymentsInternalHelper", () => {
     const rolloutHostManagedComponentsInternal = jest.fn(async () => ({
       results: [],
     }));
+    const getHostRuntimeDeploymentStatus = jest.fn(async (_opts: any) => ({}));
 
     const result = await reconcileHostRuntimeDeploymentsInternalHelper({
       account_id: "account-1",
@@ -24,7 +25,7 @@ describe("reconcileHostRuntimeDeploymentsInternalHelper", () => {
         status: "running",
       }),
       assertHostRunningForUpgrade: () => undefined,
-      getHostRuntimeDeploymentStatus: async () => ({}),
+      getHostRuntimeDeploymentStatus,
       computeHostRuntimeDeploymentReconcilePlan: () => ({
         requested_components: ["project-host"],
         reconciled_components: ["project-host"],
@@ -33,6 +34,13 @@ describe("reconcileHostRuntimeDeploymentsInternalHelper", () => {
       rolloutHostManagedComponentsInternal,
     });
 
+    // status reads here never ask the host for (slow) artifact sizes
+    expect(getHostRuntimeDeploymentStatus.mock.calls).toEqual([
+      [{ account_id: "account-1", id: "host-1" }],
+    ]);
+    expect(getHostRuntimeDeploymentStatus.mock.calls[0][0]).not.toHaveProperty(
+      "include_sizes",
+    );
     expect(rolloutHostManagedComponentsInternal).toHaveBeenCalledWith({
       account_id: "account-1",
       id: "host-1",
@@ -88,6 +96,7 @@ describe("rollbackHostRuntimeDeploymentsInternalHelper", () => {
     const reconcileProjectHostComponent = jest.fn();
     const rolloutProjectHostArtifact = jest.fn();
     const rollbackProjectHostOverSsh = jest.fn();
+    let getRollbackStatus: jest.Mock | undefined;
 
     const result = await rollbackHostRuntimeDeploymentsInternalHelper({
       account_id: "account-1",
@@ -98,25 +107,27 @@ describe("rollbackHostRuntimeDeploymentsInternalHelper", () => {
       reason: "test bootstrap rollback",
       loadHostForStartStop: async () => row,
       assertHostRunningForUpgrade: () => undefined,
-      getHostRuntimeDeploymentStatus: async () => ({
-        effective: [
-          {
-            target_type: "artifact",
-            target: "bootstrap-environment",
-            desired_version: "bootstrap-v2",
-          },
-        ],
-        rollback_targets: [
-          {
-            target_type: "artifact",
-            target: "bootstrap-environment",
-            artifact: "bootstrap-environment",
-            desired_version: "bootstrap-v2",
-            last_known_good_version: "bootstrap-v1",
-            retained_versions: [],
-          },
-        ],
-      }),
+      getHostRuntimeDeploymentStatus: (getRollbackStatus = jest.fn(
+        async (_opts: any) => ({
+          effective: [
+            {
+              target_type: "artifact",
+              target: "bootstrap-environment",
+              desired_version: "bootstrap-v2",
+            },
+          ],
+          rollback_targets: [
+            {
+              target_type: "artifact",
+              target: "bootstrap-environment",
+              artifact: "bootstrap-environment",
+              desired_version: "bootstrap-v2",
+              last_known_good_version: "bootstrap-v1",
+              retained_versions: [],
+            },
+          ],
+        }),
+      )),
       targetKeyForRuntimeDeployment,
       resolveRollbackVersion,
       requestedByForRuntimeDeployments: () => "tester",
@@ -167,6 +178,12 @@ describe("rollbackHostRuntimeDeploymentsInternalHelper", () => {
     expect(reconcileProjectHostComponent).not.toHaveBeenCalled();
     expect(rolloutProjectHostArtifact).not.toHaveBeenCalled();
     expect(rollbackProjectHostOverSsh).not.toHaveBeenCalled();
+    expect(getRollbackStatus?.mock.calls).toEqual([
+      [{ account_id: "account-1", id: "host-1" }],
+    ]);
+    expect(getRollbackStatus?.mock.calls[0][0]).not.toHaveProperty(
+      "include_sizes",
+    );
   });
 
   it("does not rewrite component desired state when artifact preflight fails", async () => {

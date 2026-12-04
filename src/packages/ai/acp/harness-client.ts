@@ -58,7 +58,6 @@ import type {
   HarnessSessionControls,
   HarnessSessionSettings,
 } from "@cocalc/util/ai/harness-controls";
-import type { SiteFundedUsageWarning } from "@cocalc/util/ai/site-funded-codex";
 import { CLAUDE_CODE_QUALIFICATION } from "@cocalc/util/ai/qualified-harnesses";
 import {
   claudeTurnModelUsage,
@@ -75,21 +74,7 @@ function unsupportedCallback(method: string): () => Promise<never> {
   };
 }
 
-/** What admitting a funded turn reported, shown on the turn. */
-export type HarnessFundedTurnStart = {
-  /** The account is close to an included-AI window limit. */
-  usageWarning?: SiteFundedUsageWarning;
-};
-
-/** How a funded turn ended, for its settlement. */
-export type HarnessFundedTurnEnd = {
-  status: "committed" | "interrupted" | "failed" | "released";
-  outcome?: string;
-};
-
 export interface HarnessProcess {
-  /** Trusted launcher-owned instructions, never a user-supplied session option. */
-  systemPromptAppend?: string;
   /**
    * Which version of the session instructions each saved session last
    * received. A resumed Claude Code session keeps the system prompt it
@@ -99,46 +84,28 @@ export interface HarnessProcess {
     get(sessionId: string): string | undefined | Promise<string | undefined>;
     set(sessionId: string, version: string): void | Promise<void>;
   };
-  projectToolServerName?: string;
+  /**
+   * Which saved sessions have a turn the agent never ended: marked when a
+   * turn is sent, cleared once the agent ends it. A mark found when a session
+   * is resumed means its process stopped in the middle of a turn (a project
+   * or host restart, say), and the tools it was running were cut off.
+   */
+  sessionOpenTurns?: {
+    isOpen(sessionId: string): boolean | Promise<boolean>;
+    open(sessionId: string): void | Promise<void>;
+    close(sessionId: string): void | Promise<void>;
+  };
   stdout: Readable;
   stdin: Writable;
   stderr: Readable;
   /** Must resolve on process exit, including startup errors. */
   closed: Promise<void>;
-  cancelTools?(): Promise<void>;
-  resumeTools?(): void;
-  /** End pending project job waits early so queued guidance is delivered. */
-  releaseToolWaits?(): void;
-  /** Trusted tool bridge callback, scoped to this process's admitted conversation. */
-  setAsyncQuestionHandler?(handler: HarnessAsyncQuestionHandler): void;
   /**
    * Managed CoCalc connector: issue the agent's scoped credential for one
    * turn (if its connector is enabled) and revoke it when the turn ends.
    */
   beginConnectorTurn?(chat: AcpChatContext): Promise<string | void>;
   endConnectorTurn?(): Promise<void>;
-  /**
-   * Site-funded Claude: admit and fund one turn (it throws, with the reason,
-   * when the turn is not admitted), and settle it when the turn ends.
-   */
-  beginFundedTurn?(chat?: AcpChatContext): Promise<HarnessFundedTurnStart>;
-  endFundedTurn?(end: HarnessFundedTurnEnd): Promise<void>;
-  /**
-   * The running turn's publication context, or undefined between turns. A
-   * launcher whose processes outlive turns (the Claude controller) gives it
-   * to every project command, so a turn can publish even after the agent's
-   * context lost the prompt that carried it.
-   */
-  setTurnPublicationContext?(
-    context: HarnessTurnPublicationContext | undefined,
-  ): void;
-  /**
-   * The turn's prompt completed; awaited before the turn reports success. A
-   * launcher that keeps turn state outside the project (the Claude
-   * controller's staged transcripts) persists it here. Rejecting fails the
-   * turn.
-   */
-  turnCompleted?(): Promise<void>;
   /** Launcher must terminate the execution boundary, including descendants. */
   stop(): Promise<void>;
   /**
@@ -148,13 +115,13 @@ export interface HarnessProcess {
    */
   hasBackgroundWork?(): Promise<boolean>;
   /**
-   * Trusted launcher fact: the controller authenticates only with a
-   * long-lived subscription token, which cannot report the account's plan.
+   * Trusted launcher fact: the agent authenticates only with a long-lived
+   * subscription token (the relay's), which cannot report the account's plan.
    */
   subscriptionAuth?: "oauth-token";
   /**
    * Trusted launcher check of a subscription agent run in the project
-   * (sessionPolicy "default", subscriptionAuth "oauth-token"): the host
+   * (subscriptionAuth "oauth-token"): the host
    * resolves, NOW, the credential it holds behind the relay and answers with
    * a proof for this turn's nonce. It is asked at each turn whose agent
    * reported no identity; see HostSubscriptionProof. An identity the agent
@@ -164,12 +131,6 @@ export interface HarnessProcess {
     nonce: string;
   }): Promise<HostSubscriptionProof | undefined>;
   /**
-   * Trusted launcher fact: how this process's sessions run, replacing the
-   * policy the caller chose from the credential. A subscription agent run in
-   * the project (not the controller) is a normal session in the project.
-   */
-  sessionPolicy?: HarnessSessionPolicy;
-  /**
    * Trusted launcher fact: settings env pinned for every session of this
    * process at Claude Code's flag-settings tier, which outranks the user's and
    * the project's settings files. The launcher of a subscription agent in the
@@ -177,19 +138,6 @@ export interface HarnessProcess {
    * relay token or the conversation anywhere else.
    */
   pinnedSettingsEnv?: Record<string, string>;
-}
-
-export type HarnessAsyncQuestionHandler = (input: unknown) => Promise<{
-  question_id: string;
-  status: "pending";
-}>;
-
-/** Where an artifact a turn publishes goes: its chat, thread and message. */
-export interface HarnessTurnPublicationContext {
-  path: string;
-  thread_id: string;
-  message_date: string;
-  workbench: boolean;
 }
 
 /** How long a turn waits for the host's proof; no answer in time is a fail. */
@@ -234,8 +182,6 @@ export type HarnessEvent =
       outcome: "allowed" | "cancelled";
     };
 
-export type HarnessSessionPolicy = "default" | "claude-subscription-controller";
-
 const REQUEST_ACTIONS = {
   initialize: "start the agent runtime",
   "session/new": "open a session to load models and settings",
@@ -278,22 +224,6 @@ export function claudeAccountApiKeySessionMeta(
 }
 
 /**
- * Built-in Claude Code tools the isolated controller may use. None of them
- * touch the controller filesystem or run commands. WebSearch runs on
- * Anthropic's side; WebFetch downloads pages from the controller (through the
- * public-host egress proxy in projects without internet access). The Task*
- * tools keep Claude's task list, which the adapter reports as ACP plan updates.
- */
-export const CLAUDE_CONTROLLER_TOOLS = [
-  "WebSearch",
-  "WebFetch",
-  "TaskCreate",
-  "TaskUpdate",
-  "TaskList",
-  "TaskGet",
-] as const;
-
-/**
  * Sent with the first turn of a resumed session whose system prompt holds
  * older CoCalc instructions: the current ones, replacing those.
  */
@@ -307,34 +237,19 @@ ${instructions}
 `;
 }
 
-export function claudeSubscriptionSessionMeta(
-  systemPromptAppend?: string,
-  options: { projectToolServerName?: string } = {},
-): Record<string, unknown> {
-  return {
-    ...(systemPromptAppend
-      ? { systemPrompt: { append: systemPromptAppend } }
-      : {}),
-    claudeCode: {
-      options: {
-        tools: [...CLAUDE_CONTROLLER_TOOLS],
-        // CoCalc approves every call to these anyway. Pre-approving them
-        // saves a permission round trip and a persisted event per call.
-        allowedTools: [
-          "WebSearch",
-          "WebFetch",
-          ...(options.projectToolServerName
-            ? [`mcp__${options.projectToolServerName}`]
-            : []),
-        ],
-        settingSources: [],
-        skills: [],
-        plugins: [],
-        agents: {},
-        mcpServers: {},
-      },
-    },
-  };
+/**
+ * Sent with the first turn of a resumed session whose previous process
+ * stopped while a turn was running: the agent's tools then still running were
+ * cut off, and Claude Code records them as rejected or interrupted by the
+ * user. That may or may not have been a person (a person may restart a
+ * project to stop an agent), so the note says so and never claims otherwise.
+ */
+export function interruptedTurnPrompt(): string {
+  return `[CoCalc note]
+Your previous turn ended because the process stopped (for example a restart). Tool calls cut off then may show as rejected or interrupted; that may or may not have been a person. Do not resume them on your own: ask, or follow the person's latest message.
+[/CoCalc note]
+
+`;
 }
 
 export function isClaudeSubscriptionStatus(value: unknown): boolean {
@@ -476,6 +391,9 @@ export class AcpHarnessClient {
   private authStatus?: unknown;
   /** Newer session instructions for a resumed session's next turn. */
   private instructionsUpdate?: { text: string; version: string };
+  /** A resumed session whose previous process stopped mid-turn: its next
+   * turn says so (see interruptedTurnPrompt). */
+  private interruptedTurn = false;
   private finishAuthWait?: () => void;
 
   private constructor(
@@ -483,7 +401,6 @@ export class AcpHarnessClient {
     private process: HarnessProcess,
     timeoutMs: number,
     private readonly questionHandler?: HarnessQuestionHandler,
-    private readonly sessionPolicy: HarnessSessionPolicy = "default",
   ) {
     this.binding = {
       ...binding,
@@ -534,20 +451,17 @@ export class AcpHarnessClient {
     launch: HarnessLauncher,
     timeoutMs = 30_000,
     questionHandler?: HarnessQuestionHandler,
-    sessionPolicy: HarnessSessionPolicy = "default",
   ): Promise<AcpHarnessClient> {
     const profile = parseAcpHarnessProfile(binding.profile);
     const credential = parseAcpHarnessCredential(binding.credential, profile);
     if (!binding.projectId || !binding.accountId)
       throw Error("ACP principal binding is required");
     const launched = await launch({ ...binding, profile, credential });
-    sessionPolicy = launched.sessionPolicy ?? sessionPolicy;
     const client = new AcpHarnessClient(
       { ...binding, profile, credential },
       launched,
       timeoutMs,
       questionHandler,
-      sessionPolicy,
     );
     try {
       client.info = await client.request(
@@ -578,8 +492,7 @@ export class AcpHarnessClient {
           "Harness did not negotiate ACP v1",
         );
       if (
-        (sessionPolicy === "claude-subscription-controller" ||
-          credential.mode === "account-subscription") &&
+        credential.mode === "account-subscription" &&
         (client.info.agentInfo?.name !==
           CLAUDE_CODE_QUALIFICATION.package.name ||
           client.info.agentInfo?.version !==
@@ -615,41 +528,25 @@ export class AcpHarnessClient {
     return await this.process.beginConnectorTurn?.(chat);
   }
 
-  /** Persist the completed turn (see HarnessProcess.turnCompleted). */
-  async turnCompleted(): Promise<void> {
-    await this.process.turnCompleted?.();
-  }
-
   /** Revoke the current turn's CoCalc connector credential. */
   async endConnectorTurn(): Promise<void> {
     await this.process.endConnectorTurn?.();
-  }
-
-  /** Admit and fund this turn, if the launcher funds turns (site-funded). */
-  async beginFundedTurn(
-    chat?: AcpChatContext,
-  ): Promise<HarnessFundedTurnStart> {
-    return (await this.process.beginFundedTurn?.(chat)) ?? {};
-  }
-
-  /** Settle the current funded turn. */
-  async endFundedTurn(end: HarnessFundedTurnEnd): Promise<void> {
-    await this.process.endFundedTurn?.(end);
-  }
-
-  /** The running turn's publication context, for the launcher's commands. */
-  setTurnPublicationContext(
-    context: HarnessTurnPublicationContext | undefined,
-  ): void {
-    this.process.setTurnPublicationContext?.(context);
   }
 
   get controls(): HarnessSessionControls {
     return harnessSessionControls(this.session ?? {});
   }
 
-  /** Clone persisted native context without loading it or starting inference. */
-  async fork(sessionId: string): Promise<{ sessionId: string }> {
+  /**
+   * Clone persisted native context without loading it or starting inference.
+   * With upToMessageId (an assistant message's ACP message id), the copy ends
+   * at that message: Claude Code's adapter takes the fork point in the
+   * _meta.jetbrains.air.fork field it defines for this.
+   */
+  async fork(
+    sessionId: string,
+    { upToMessageId }: { upToMessageId?: string } = {},
+  ): Promise<{ sessionId: string }> {
     this.assertRuntimeOpen();
     if (this.session || this.active || this.opening)
       throw new HarnessError("unavailable", "ACP fork requires a fresh client");
@@ -664,10 +561,16 @@ export class AcpHarnessClient {
       const result = await this.request(
         this.connection.unstable_forkSession({
           sessionId,
-          cwd:
-            this.sessionPolicy === "claude-subscription-controller"
-              ? "/workspace"
-              : this.binding.profile.cwd,
+          cwd: this.binding.profile.cwd,
+          ...(upToMessageId
+            ? {
+                _meta: {
+                  jetbrains: {
+                    air: { fork: { version: 1, messageId: upToMessageId } },
+                  },
+                },
+              }
+            : {}),
         }),
         "session/fork",
         false,
@@ -883,6 +786,10 @@ export class AcpHarnessClient {
         !this.failure &&
         !this.connection.signal.aborted &&
         typeof (error as any)?.code === "number";
+      // An agent's internal error (e.g. its Claude Code process died) is
+      // explained on its stderr, written as it answers: let that arrive.
+      if (protocolRejection && (error as any).code === -32603)
+        await this.stderrDiagnostics.quiet();
       const diagnosticId = this.recordFailure(
         error,
         method,
@@ -924,19 +831,13 @@ export class AcpHarnessClient {
     }
   }
 
-  /** Funded by a Claude subscription, wherever it runs. */
+  /** Funded by a Claude subscription. */
   private subscription(): boolean {
-    return (
-      this.sessionPolicy === "claude-subscription-controller" ||
-      this.binding.credential.mode === "account-subscription"
-    );
+    return this.binding.credential.mode === "account-subscription";
   }
 
   private agentName(): string {
-    return this.binding.profile.id === "claude-code" ||
-      this.sessionPolicy === "claude-subscription-controller"
-      ? "Claude"
-      : "The agent";
+    return this.binding.profile.id === "claude-code" ? "Claude" : "The agent";
   }
 
   private rejectionMessage(error: unknown, method: RequestMethod): string {
@@ -962,9 +863,7 @@ export class AcpHarnessClient {
       typeof data?.cwd === "string"
     ) {
       recovery =
-        this.sessionPolicy === "claude-subscription-controller"
-          ? "The isolated Claude workspace is unavailable. Ask the site administrator to update or repair the Claude runtime; changing your project directory will not fix this."
-          : "The working directory is unavailable. Use the folder control to select an existing project directory, then retry.";
+        "The working directory is unavailable. Use the folder control to select an existing project directory, then retry.";
     } else if (
       method === "session/set_mode" ||
       method === "session/set_config_option"
@@ -990,24 +889,16 @@ export class AcpHarnessClient {
       throw Error("ACP session is already open or opening");
     this.opening = true;
     try {
-      const projectToolServerName =
-        this.process.projectToolServerName ?? "cocalc_project";
+      // A subscription session may have been resumed from the former
+      // isolated controller, whose instructions it still holds.
       const instructions =
-        this.sessionPolicy === "claude-subscription-controller"
-          ? [this.process.systemPromptAppend, harnessSessionGuidance(true)]
-              .filter(Boolean)
-              .join("\n\n")
-          : // A subscription session in the project may have been resumed
-            // from the controller, whose instructions it still holds.
-            this.subscription() &&
-              harnessHasSessionGuidance(this.binding.profile)
-            ? harnessProjectSessionInstructions()
-            : "";
+        this.subscription() && harnessHasSessionGuidance(this.binding.profile)
+          ? harnessProjectSessionInstructions()
+          : "";
       this.instructionsUpdate = undefined;
       // A subscription agent in the project needs its route pinned (see
       // HarnessProcess.pinnedSettingsEnv): without it, refuse to start.
       if (
-        this.sessionPolicy !== "claude-subscription-controller" &&
         this.subscription() &&
         !this.process.pinnedSettingsEnv?.ANTHROPIC_BASE_URL
       )
@@ -1016,82 +907,50 @@ export class AcpHarnessClient {
           "This Claude subscription session has no pinned relay route",
         );
       const params = {
-        cwd:
-          this.sessionPolicy === "claude-subscription-controller"
-            ? "/workspace"
-            : this.binding.profile.cwd,
-        mcpServers:
-          this.sessionPolicy === "claude-subscription-controller"
-            ? [
-                {
-                  name: projectToolServerName,
-                  command: "/opt/cocalc/bin/node",
-                  args: ["/run/cocalc/agent-tools/bridge.cjs"],
-                  env: [],
-                },
-              ]
-            : [],
-        ...(this.sessionPolicy === "claude-subscription-controller"
+        cwd: this.binding.profile.cwd,
+        mcpServers: [],
+        // A subscription session is configured like an API-key one: only
+        // the credential differs.
+        ...(this.binding.credential.mode === "account-api-key" ||
+        this.subscription()
           ? {
-              _meta: claudeSubscriptionSessionMeta(instructions, {
-                projectToolServerName,
-              }),
+              _meta: claudeAccountApiKeySessionMeta(
+                harnessHasSessionGuidance(this.binding.profile)
+                  ? harnessSessionGuidance()
+                  : undefined,
+                this.process.pinnedSettingsEnv,
+              ),
             }
-          : // In the project, a subscription session is configured like an
-            // API-key one: only the credential differs.
-            this.binding.credential.mode === "account-api-key" ||
-              this.subscription()
+          : harnessHasSessionGuidance(this.binding.profile)
             ? {
-                _meta: claudeAccountApiKeySessionMeta(
-                  harnessHasSessionGuidance(this.binding.profile)
-                    ? harnessSessionGuidance(false)
-                    : undefined,
-                  this.process.pinnedSettingsEnv,
-                ),
+                _meta: {
+                  systemPrompt: { append: harnessSessionGuidance() },
+                },
               }
-            : harnessHasSessionGuidance(this.binding.profile)
-              ? {
-                  _meta: {
-                    systemPrompt: { append: harnessSessionGuidance(false) },
-                  },
-                }
-              : {}),
+            : {}),
       };
       if (sessionId) {
         // session/load replays the whole saved history as updates before it
         // answers, and onUpdate ignores that phase. session/resume restores the
         // same session without the replay, so prefer it whenever the agent
         // offers it: a long conversation then resumes in constant time.
-        const resume = !!this.info.agentCapabilities?.sessionCapabilities?.resume;
+        const resume =
+          !!this.info.agentCapabilities?.sessionCapabilities?.resume;
         if (!resume && !this.info.agentCapabilities?.loadSession)
           throw new HarnessError(
             "unsupported",
             "Harness cannot resume sessions",
           );
-        try {
-          const loaded = resume
-            ? await this.request(
-                this.connection.resumeSession({ ...params, sessionId }),
-                "session/resume",
-              )
-            : await this.request(
-                this.connection.loadSession({ ...params, sessionId }),
-                "session/load",
-              );
-          this.session = { ...loaded, sessionId };
-        } catch (error) {
-          if (
-            this.sessionPolicy === "claude-subscription-controller" &&
-            error instanceof HarnessError &&
-            error.code === "rejected"
-          ) {
-            throw new HarnessError(
-              "rejected",
-              `${error.message} The saved conversation has not been replaced.`,
+        const loaded = resume
+          ? await this.request(
+              this.connection.resumeSession({ ...params, sessionId }),
+              "session/resume",
+            )
+          : await this.request(
+              this.connection.loadSession({ ...params, sessionId }),
+              "session/load",
             );
-          }
-          throw error;
-        }
+        this.session = { ...loaded, sessionId };
       } else {
         this.session = await this.request(
           this.connection.newSession(params),
@@ -1099,6 +958,7 @@ export class AcpHarnessClient {
         );
       }
       await this.checkInstructions(instructions, !!sessionId);
+      if (sessionId) await this.checkOpenTurn(sessionId);
       return structuredClone(this.session);
     } finally {
       this.opening = false;
@@ -1135,6 +995,28 @@ export class AcpHarnessClient {
       this.instructionsUpdate = { text: instructions, version };
   }
 
+  private async markOpenTurn(sessionId: string, open: boolean) {
+    const store = this.process.sessionOpenTurns;
+    if (!store) return;
+    try {
+      await (open ? store.open(sessionId) : store.close(sessionId));
+    } catch {
+      // Best effort: at worst a later resume says nothing, or says it once
+      // more.
+    }
+  }
+
+  /** Note whether the resumed session's previous process stopped mid-turn. */
+  private async checkOpenTurn(sessionId: string) {
+    try {
+      this.interruptedTurn =
+        (await this.process.sessionOpenTurns?.isOpen(sessionId)) === true;
+    } catch {
+      // Unknown: say nothing rather than claim an interruption.
+      this.interruptedTurn = false;
+    }
+  }
+
   async prompt(
     text: string,
     listener: (event: HarnessEvent) => Promise<void>,
@@ -1153,10 +1035,13 @@ export class AcpHarnessClient {
     assertValidImages(images);
     const update = this.instructionsUpdate;
     // Not before a native command (e.g. /compact), which must come first.
-    const updated =
-      update && !/^\s*\/\w+/.test(text)
-        ? `${instructionsUpdatePrompt(update.text)}${text}`
-        : text;
+    const native = /^\s*\/\w+/.test(text);
+    const interrupted = this.interruptedTurn && !native;
+    const updated = native
+      ? text
+      : `${interrupted ? interruptedTurnPrompt() : ""}${
+          update ? instructionsUpdatePrompt(update.text) : ""
+        }${text}`;
     const sent =
       Buffer.byteLength(updated) <= ACP_MAX_PROMPT_BYTES ? updated : text;
     const params = {
@@ -1184,12 +1069,17 @@ export class AcpHarnessClient {
           "rejected",
           "ACP prompt interrupted before submission",
         );
-      this.process.resumeTools?.();
+      // Until the agent ends this turn: a process that stops before then
+      // leaves the mark for the session's next resume (checkOpenTurn).
+      await this.markOpenTurn(params.sessionId, true);
       const result = await this.request(
         this.connection.prompt(params),
         "session/prompt",
         true,
       );
+      // The agent ended the turn (also when it was cancelled on request).
+      await this.markOpenTurn(params.sessionId, false);
+      if (interrupted && sent !== text) this.interruptedTurn = false;
       await this.request(this.output, "session/prompt", true);
       if (update && sent !== text) {
         // The session has them now; a failed turn sends them again.
@@ -1230,8 +1120,7 @@ export class AcpHarnessClient {
   private inProjectHostCheck(): boolean {
     return (
       typeof this.process.hostSubscriptionIdentity === "function" &&
-      this.process.subscriptionAuth === "oauth-token" &&
-      this.process.sessionPolicy === "default"
+      this.process.subscriptionAuth === "oauth-token"
     );
   }
 
@@ -1317,7 +1206,7 @@ export class AcpHarnessClient {
       );
     }
     if (isClaudeSubscriptionStatus(this.authStatus)) return;
-    // A token-authenticated controller reports no plan, so the adapter says
+    // A token-authenticated agent reports no plan, so the adapter says
     // "none" (or an account). Any other billing method is still refused.
     if (this.process.subscriptionAuth === "oauth-token") {
       const kind = (this.authStatus as { kind?: unknown } | undefined)?.kind;
@@ -1385,11 +1274,7 @@ export class AcpHarnessClient {
       "session/steering",
       true,
     )) as { outcome?: string };
-    if (response.outcome === "injected") {
-      // Claude reads guidance at its next step, which a long job wait delays.
-      this.process.releaseToolWaits?.();
-      return "injected";
-    }
+    if (response.outcome === "injected") return "injected";
     if (response.outcome === "promptRequired") return "idle";
     throw new HarnessError("outcome_unknown", "Unexpected ACP guidance result");
   }
@@ -1533,13 +1418,10 @@ export class AcpHarnessClient {
       () => this.fail(Error("ACP cancellation was not confirmed")),
       this.timeoutMs,
     );
-    await Promise.all([
-      this.process.cancelTools?.(),
-      this.request(
-        this.connection.cancel({ sessionId: this.session.sessionId }),
-        "session/cancel",
-      ),
-    ]);
+    await this.request(
+      this.connection.cancel({ sessionId: this.session.sessionId }),
+      "session/cancel",
+    );
   }
 
   /** See HarnessProcess.hasBackgroundWork; false once disposed. */

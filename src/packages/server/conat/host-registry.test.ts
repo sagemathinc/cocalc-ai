@@ -1691,6 +1691,45 @@ describe("host report sanitizer (054 C containment)", () => {
     );
   });
 
+  it("a report keeps only the host-reported top-level fields", async () => {
+    const { sanitizeHostReport, HOST_REPORTED_TOP_LEVEL_FIELDS } =
+      await import("./host-registry");
+    const report: Record<string, unknown> = {};
+    for (const field of HOST_REPORTED_TOP_LEVEL_FIELDS) {
+      report[field] = field === "metadata" ? {} : `v-${field}`;
+    }
+    for (const field of [
+      "tier",
+      "bay_id",
+      "status",
+      "last_seen",
+      "host_session_id",
+      "deleted",
+      "starred_by",
+      "created",
+      "updated",
+    ]) {
+      report[field] = field === "tier" ? 0 : `bay-owned-${field}`;
+    }
+    const cleaned = sanitizeHostReport(report as any, {
+      isLocalSelfHost: true,
+    }).report as Record<string, unknown>;
+    // (a local self-host report keeps the URL keys, cleared to undefined)
+    expect(Object.keys(cleaned).sort()).toEqual(
+      [...HOST_REPORTED_TOP_LEVEL_FIELDS].sort(),
+    );
+    expect(cleaned).not.toHaveProperty("tier");
+    expect(cleaned).not.toHaveProperty("bay_id");
+    expect(cleaned).not.toHaveProperty("status");
+    expect(cleaned.name).toBe("v-name");
+    // a report without the field does not gain it
+    const minimal = sanitizeHostReport({ id: "h" } as any, {
+      isLocalSelfHost: false,
+    }).report as Record<string, unknown>;
+    expect(minimal).not.toHaveProperty("tier");
+    expect(minimal.metadata).toEqual({});
+  });
+
   it("refuses each bad URL class and keeps good URLs", async () => {
     const { sanitizeHostReport } = await import("./host-registry");
     for (const bad of [
@@ -1787,6 +1826,37 @@ describe("host report sanitizer (054 C containment)", () => {
       expect(written.public_url).toBe(STORED_URLS.public_url);
       expect(written.internal_url).toBe(STORED_URLS.internal_url);
       expect(storedUrlQueries).toBe(1);
+    });
+
+    it(`${method}: a host report can't write a bay-owned column of its row`, async () => {
+      const { initHostRegistryService } = await import("./host-registry");
+      const service = await initHostRegistryService();
+      await service[method]({
+        id: "host-1",
+        name: "host one",
+        metadata: { host_session_id: "session-1", host_boot_id: "boot-1" },
+        // bay-owned columns a host must never set
+        tier: 0,
+        bay_id: "bay-other",
+        last_seen: new Date(0),
+        deleted: null,
+        starred_by: ["someone"],
+        status: "deprovisioned",
+      } as any);
+      expect(upsertProjectHostMock).toHaveBeenCalledTimes(1);
+      const written = upsertProjectHostMock.mock.calls[0][0];
+      // tier is not passed, so the stored value is kept (database test in
+      // database/postgres/project-hosts.test.ts).
+      expect(written).not.toHaveProperty("tier");
+      expect(written).not.toHaveProperty("deleted");
+      expect(written).not.toHaveProperty("starred_by");
+      // the registry's own values, never the reported ones: this suite's
+      // stored row and configured bay are both "bay-0"
+      expect(written.bay_id).not.toBe("bay-other");
+      expect(written.bay_id).toBe("bay-0");
+      expect(written.status).toBe("running");
+      expect(written.last_seen).not.toEqual(new Date(0));
+      expect(written.name).toBe("host one");
     });
 
     it(`${method}: no accepted or refused URL text reaches the logger (R2)`, async () => {

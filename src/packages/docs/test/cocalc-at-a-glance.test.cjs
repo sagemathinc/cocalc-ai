@@ -14,9 +14,9 @@ test("the overview and access guide both describe the integrated Claude connecto
   const { body } = getDocsEntry("ai/cocalc-access", COCALC_AI);
   assert.match(
     body,
-    /native Codex agents and with Claude Code agents\.\s+Custom ACP harnesses/,
+    /native Codex agents and with Claude Code agents\.\s+Claude's provider-side/,
   );
-  assert.match(body, /Custom ACP harnesses cannot use it/);
+  assert.doesNotMatch(body, /Custom ACP harnesses/);
   assert.doesNotMatch(
     body,
     /native Codex agents only|Claude Code and other ACP agents cannot/,

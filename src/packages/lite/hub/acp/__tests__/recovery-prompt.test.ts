@@ -55,3 +55,13 @@ test("a retry of a retry still carries the message, and the warning", () => {
   expect(second).toContain("Please review the attached plan.");
   expect(second.match(/snapshots in \/tmp/g)?.length).toBeGreaterThanOrEqual(1);
 });
+
+test("the retry is told cut-off tool calls may or may not have been a person's doing", () => {
+  const prompt = build("Fix the build.", false);
+  expect(prompt).toContain(
+    "Tool calls cut off then may show as rejected or interrupted; that may or may not have been a person. Do not resume them on your own: ask, or follow the person's latest message.",
+  );
+  // a person's deliberate stop must always win: never claim nobody stopped it
+  expect(prompt).not.toMatch(/nobody asked|not a person/);
+  expect(prompt).toContain("Do not resume them on your own");
+});

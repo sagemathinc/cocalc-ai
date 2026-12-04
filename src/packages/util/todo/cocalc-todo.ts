@@ -30,6 +30,11 @@ share one reading of the format.
 
 Items keep the file's order within their section; sections keep theirs, and
 items without a section (or with an unknown one) come last.
+
+A list written over time by different agents drifts, so two slips are named
+but never hide an item: a `category` that is not a key of `categories` is
+shown as a plain label with its raw value, and an item whose `id` repeats an
+earlier one is still shown (parseTodo gives it a `key` of its own).
 */
 
 export const TODO_FORMAT = "cocalc-todo";
@@ -70,6 +75,12 @@ export interface TodoItem {
   waiting_for?: string;
   links?: TodoLink[];
   due?: string;
+  /**
+   * Not part of the format: set by parseTodo only on an item whose `id`
+   * repeats an earlier item's, a key unique within the list ("x~2"; "~" is
+   * never in an id). Use todoItemKey to tell items apart.
+   */
+  key?: string;
 }
 
 export interface TodoSection {
@@ -98,6 +109,8 @@ export interface CocalcTodo {
 export interface TodoProblem {
   path: string;
   message: string;
+  /** The value or item is still shown; this only needs fixing in the file. */
+  kept?: true;
 }
 
 /** Only web and mail links open from a card. */
@@ -134,8 +147,8 @@ export function parseTodo(text: string): {
   problems: TodoProblem[];
 } {
   const problems: TodoProblem[] = [];
-  const problem = (path: string, message: string) =>
-    problems.push({ path, message });
+  const problem = (path: string, message: string, kept?: true) =>
+    problems.push({ path, message, ...(kept ? { kept } : {}) });
   if (text.length > TODO_LIMITS.maxTextBytes)
     return {
       ok: false,
@@ -252,7 +265,8 @@ export function parseTodo(text: string): {
   else {
     if (value.items.length > TODO_LIMITS.maxItems)
       problem("items", `only the first ${TODO_LIMITS.maxItems} are shown`);
-    const seen = new Set<string>();
+    // How often each id was seen, to key the repeats.
+    const seen = new Map<string, number>();
     value.items
       .slice(0, TODO_LIMITS.maxItems)
       .forEach((raw: any, i: number) => {
@@ -263,10 +277,6 @@ export function parseTodo(text: string): {
         }
         if (!isId(raw.id)) {
           problem(`${path}.id`, "must be an id");
-          return;
-        }
-        if (seen.has(raw.id)) {
-          problem(`${path}.id`, `"${raw.id}" is used twice`);
           return;
         }
         if (!nonEmpty(raw.title, TODO_LIMITS.maxTitle)) {
@@ -280,23 +290,37 @@ export function parseTodo(text: string): {
           );
           return;
         }
-        seen.add(raw.id);
+        const uses = (seen.get(raw.id) ?? 0) + 1;
+        seen.set(raw.id, uses);
         const item: TodoItem = {
           id: raw.id,
           title: raw.title,
           status: raw.status,
         };
+        if (uses > 1) {
+          problem(
+            `${path}.id`,
+            `"${raw.id}" is used more than once; all are shown, but each item needs its own id`,
+            true,
+          );
+          item.key = `${raw.id}~${uses}`;
+        }
         if (raw.section != null) {
           if (typeof raw.section === "string") item.section = raw.section;
           else problem(`${path}.section`, "must be a section id");
         }
         if (raw.category != null) {
-          if (
-            typeof raw.category === "string" &&
-            Object.prototype.hasOwnProperty.call(categories, raw.category)
-          )
+          if (!nonEmpty(raw.category, 100))
+            problem(`${path}.category`, "must be one of the categories");
+          else {
             item.category = raw.category;
-          else problem(`${path}.category`, "must be one of the categories");
+            if (!Object.prototype.hasOwnProperty.call(categories, raw.category))
+              problem(
+                `${path}.category`,
+                `"${raw.category}" is not one of the categories; shown as a plain label`,
+                true,
+              );
+          }
         }
         if (raw.priority != null) {
           if (["high", "normal", "low"].includes(raw.priority))
@@ -369,6 +393,26 @@ export function parseTodo(text: string): {
       : {}),
     problems,
   };
+}
+
+/** Tells items apart, even two that (wrongly) share an id. */
+export function todoItemKey(item: TodoItem): string {
+  return item.key ?? item.id;
+}
+
+/**
+ * An item's category as shown: the list's own (with its label and color), or
+ * a category the list does not define, as a plain label of its raw value.
+ */
+export function todoItemCategory(
+  todo: CocalcTodo,
+  item: TodoItem,
+): (TodoCategory & { known: boolean }) | undefined {
+  if (!item.category) return undefined;
+  const categories = todo.categories ?? {};
+  if (Object.prototype.hasOwnProperty.call(categories, item.category))
+    return { ...categories[item.category], known: true };
+  return { label: item.category, known: false };
 }
 
 export interface TodoGroup {

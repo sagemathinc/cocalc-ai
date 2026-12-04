@@ -27,6 +27,14 @@ import {
   listNamedAgentsSummary,
   removeNamedAgent,
 } from "../../core/agent-create";
+import {
+  activeMembers,
+  changeAgentNetworkMembers,
+  findAgentNetwork,
+  listAllAgentNetworks,
+  memberSummary,
+  networkSummary,
+} from "../../core/agent-networks";
 import { akv } from "@cocalc/conat/sync/akv";
 import { externalAgentHandle } from "@cocalc/conat/agents/external";
 import {
@@ -192,6 +200,10 @@ export function registerAgentCommands(
     )
     .option("--stdin", "read the message from standard input")
     .option("--file <path>", "read the message from a UTF-8 file")
+    .option(
+      "--skip-unknown",
+      "send to the names that match a peer and report the others as not_found (default: send nothing if any name is unknown)",
+    )
     .option("--external-agent <profile>", "use an enrolled external agent")
     .description("send one message to several network members")
     .action(async (message: string[], opts, cmd) => {
@@ -225,6 +237,7 @@ export function registerAgentCommands(
               action: "destinations",
             })) as AgentNetworkDiscovery,
             opts.agentNetwork,
+            { skipUnknown: !!opts.skipUnknown },
           )
         : resolveBroadcastTargets(entries, undefined, opts.agentNetwork);
       const request = {
@@ -241,12 +254,22 @@ export function registerAgentCommands(
         resolved.names,
         result,
       );
+      const notFound = resolved.not_found ?? [];
       emitSuccess({ globals }, `${prefix} broadcast`, {
-        summary: agentBroadcastSummary(recipients),
+        summary: [
+          agentBroadcastSummary(recipients),
+          ...(notFound.length
+            ? [`No such peer, not sent: ${notFound.join(", ")}.`]
+            : []),
+        ].join(" "),
         ...result,
         recipients,
+        ...(notFound.length ? { not_found: notFound } : {}),
       });
-      process.exitCode = agentBroadcastExitCode(recipients);
+      process.exitCode = Math.max(
+        agentBroadcastExitCode(recipients),
+        notFound.length ? 2 : 0,
+      );
     });
   const rpc = agent
     .command("rpc")
@@ -729,6 +752,68 @@ the composer for you to review and send.
         {},
       ),
     );
+  const network = agent
+    .command("network")
+    .description(
+      "your Agent Networks: list them, show members, add or remove members",
+    );
+  network
+    .command("list")
+    .description("list your Agent Networks")
+    .action(async (_opts, cmd) =>
+      deps.withContext(
+        cmd,
+        `${prefix} network list`,
+        async (ctx) =>
+          (await listAllAgentNetworks(ctx.hub)).map(networkSummary),
+        {},
+      ),
+    );
+  network
+    .command("members <network>")
+    .description("list a network's members (network: its title or id)")
+    .action(async (networkRef, _opts, cmd) =>
+      deps.withContext(
+        cmd,
+        `${prefix} network members`,
+        async (ctx) => {
+          const found = findAgentNetwork(
+            await listAllAgentNetworks(ctx.hub),
+            networkRef,
+          );
+          return {
+            ...networkSummary(found),
+            members: activeMembers(found).map(memberSummary),
+          };
+        },
+        {},
+      ),
+    );
+  for (const action of ["add", "remove"] as const) {
+    network
+      .command(`${action} <network> <members...>`)
+      .description(
+        action === "add"
+          ? "add named agents to a network (each reported; needs `cocalc auth elevate`)"
+          : "remove members from a network (each reported; needs `cocalc auth elevate`)",
+      )
+      .action(async (networkRef, members, _opts, cmd) =>
+        deps.withContext(
+          cmd,
+          `${prefix} network ${action}`,
+          async (ctx) => {
+            const result = await changeAgentNetworkMembers(ctx.hub, {
+              network: networkRef,
+              members,
+              action,
+            });
+            if (!result.ok) process.exitCode = 1;
+            return result;
+          },
+          {},
+        ),
+      );
+  }
   agent
     .command("remove <name>")
     .description(

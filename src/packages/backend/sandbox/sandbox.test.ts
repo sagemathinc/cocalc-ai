@@ -1235,7 +1235,7 @@ describeIfLinux("safe mode mutator escape checks", () => {
     );
   });
 
-  it("blocks ouch --dir when destination resolves outside sandbox", async () => {
+  it("refuses host-side ouch decompress, also toward a dir outside the sandbox", async () => {
     const ouchSandbox = join(tempDir, "test-safe-mutator-escapes-ouch");
     const ouchOutside = join(tempDir, "test-safe-mutator-escapes-ouch-outside");
     await rm(ouchSandbox, { force: true, recursive: true });
@@ -1251,7 +1251,7 @@ describeIfLinux("safe mode mutator escape checks", () => {
       ouchFs.ouch(["decompress", "inside.txt"], {
         options: ["--dir", "escape-dir"],
       }),
-    ).rejects.toThrow("outside of sandbox");
+    ).rejects.toThrow("is not available here; run it in the project");
   });
 
   it("blocks metadata mutators when target resolves outside sandbox", async () => {

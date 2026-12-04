@@ -21,6 +21,28 @@ import { isValidUUID } from "@cocalc/util/misc";
 
 export type { SensorSchedule };
 
+/** A host's allowance for starting and stopping a run's container, on top
+ * of the script's own limit. */
+export const SENSOR_RUN_CONTAINER_OVERHEAD_MS = 60_000;
+
+/**
+ * How long the hub waits for a host's reply to runAgentSensor: the longest
+ * the host lets the run take (the script's clamped limit plus the container
+ * overhead), and a margin for the host's setup and the reply.
+ */
+export function sensorRunReplyTimeoutMs(timeout_seconds: number): number {
+  const seconds = Math.min(
+    SENSOR_LIMITS.maxTimeoutSeconds,
+    Math.max(
+      SENSOR_LIMITS.minTimeoutSeconds,
+      Math.floor(
+        Number(timeout_seconds) || SENSOR_LIMITS.defaultTimeoutSeconds,
+      ),
+    ),
+  );
+  return seconds * 1000 + SENSOR_RUN_CONTAINER_OVERHEAD_MS + 30_000;
+}
+
 export const SENSOR_LIMITS = {
   maxTitleBytes: 100,
   maxPurposeBytes: 1_000,
