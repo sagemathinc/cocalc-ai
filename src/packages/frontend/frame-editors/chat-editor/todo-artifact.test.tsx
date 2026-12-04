@@ -129,6 +129,69 @@ test("a broken item is named, the rest still shown", async () => {
   expect(screen.getByText("items[4].status")).toBeTruthy();
 });
 
+test("an unknown category is a plain chip and the item is still shown", async () => {
+  readFile.mockResolvedValue(
+    JSON.stringify({
+      ...todo,
+      items: [
+        ...todo.items,
+        {
+          id: "ask",
+          title: "Ask about naming",
+          status: "todo",
+          category: "needs-you",
+        },
+      ],
+    }),
+  );
+  render(<TodoArtifact path="/home/user/a.todo.json" historical={false} />);
+  await screen.findByText("Agents polish");
+  expect(screen.getByText("Ask about naming")).toBeTruthy();
+  const chip = screen.getByText("needs-you");
+  expect(chip.closest("[title]")?.getAttribute("title")).toBe(
+    "Not one of this list's categories",
+  );
+  // The list's own category keeps its color and has no such note.
+  expect(screen.getByText("In review").closest("[title]")).toBeNull();
+  expect(
+    screen.getByText(
+      "All of this todo list is shown, but the file needs fixing.",
+    ),
+  ).toBeTruthy();
+  expect(screen.getByText("items[4].category")).toBeTruthy();
+});
+
+test("items sharing an id are all shown and open on their own", async () => {
+  readFile.mockResolvedValue(
+    JSON.stringify({
+      ...todo,
+      items: [
+        { id: "dup", title: "First", status: "todo", details: "first details" },
+        {
+          id: "dup",
+          title: "Second",
+          status: "done",
+          details: "second details",
+        },
+      ],
+    }),
+  );
+  render(<TodoArtifact path="/home/user/a.todo.json" historical={false} />);
+  await screen.findByText("Agents polish");
+  expect(screen.getByText("1 of 2 done")).toBeTruthy();
+  expect(screen.getByText("items[1].id")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Second" }));
+  expect(screen.getByText("second details")).toBeTruthy();
+  expect(screen.queryByText("first details")).toBeNull();
+  expect(
+    screen.getByRole("button", { name: "First" }).getAttribute("aria-expanded"),
+  ).toBe("false");
+  // Hiding finished items hides only the finished one of the two.
+  fireEvent.click(screen.getByLabelText("Hide finished (1)"));
+  expect(screen.queryByText("Second")).toBeNull();
+  expect(screen.getByText("First")).toBeTruthy();
+});
+
 test("refresh follows the file; a file that disappears is not shown", async () => {
   const onToolbarActions = jest.fn();
   render(

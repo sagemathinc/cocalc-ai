@@ -4,23 +4,31 @@
  */
 
 /*
-A Claude subscription agent run in the project, like Codex: Claude Code is
+Claude Code runs in the project, like Codex, and only there: it is
 `podman exec`'d into the project's own container as the project user, so it
 and everything it starts are ordinary project processes (visible in ps/top,
 using the project's MCP servers, skills and settings in ~/.claude).
 
-The subscription token never enters the project. Claude Code gets
-CLAUDE_CODE_OAUTH_TOKEN set to a per-session relay token and
-ANTHROPIC_BASE_URL set to the host's project-reachable provider proxy
-(site-funded-proxy.ts), which swaps in the real token on each model request.
-With non-essential traffic off, model requests are all Claude Code sends
-(design: "Running in the project" in
-src/.agents/claude-subscription-support-plan-2026-09-23.md).
+How it is paid for (the binding's credential):
 
-What project code can do while a session is open is use that session, as
-with the account API-key relay; never obtain the token. That includes the
-project's other collaborators: the user is to be warned before any turn in a
-project with other collaborators.
+- A Claude subscription ("account-subscription"): the token never enters the
+  project. Claude Code gets CLAUDE_CODE_OAUTH_TOKEN set to a per-session relay
+  token and ANTHROPIC_BASE_URL set to the host's project-reachable provider
+  proxy (site-funded-proxy.ts), which swaps in the real token on each model
+  request. With non-essential traffic off, model requests are all Claude Code
+  sends (design: "Running in the project" in
+  src/.agents/claude-subscription-support-plan-2026-09-23.md).
+- An account API key ("account-api-key"): the same relay, with the key sent
+  as x-api-key on the host side; Claude Code gets ANTHROPIC_AUTH_TOKEN set to
+  the relay token. The key never enters the project.
+- The project's own key ("project-secret"): the project secret
+  ANTHROPIC_API_KEY, which the project can read anyway, given to Claude Code
+  as ANTHROPIC_API_KEY.
+
+What project code can do while a relay session is open is use that session;
+never obtain the token or key. That includes the project's other
+collaborators: the user is to be warned before any turn in a project with
+other collaborators.
 */
 
 import type { ChildProcess } from "node:child_process";
@@ -33,6 +41,7 @@ import {
   type PodmanLauncher,
 } from "@cocalc/backend/podman";
 import { execLaunchPolicy } from "@cocalc/project-runner/run/podman-launch";
+import { PROJECT_SECRETS_MOUNT_PATH } from "@cocalc/util/project-secrets-constants";
 import { parseAcpHarnessProfile } from "@cocalc/util/ai/runtime";
 import {
   CLAUDE_CODE_INSTALL_ROOT,
@@ -66,8 +75,21 @@ import {
   getSessionInstructionsVersion,
   setSessionInstructionsVersion,
 } from "@cocalc/lite/hub/sqlite/acp-session-instructions";
+import {
+  closeSessionTurn,
+  isSessionTurnOpen,
+  openSessionTurn,
+} from "@cocalc/lite/hub/sqlite/acp-session-open-turns";
 import { getClaudeSubscriptionCredential } from "./claude-subscription-registry";
 import { claudeSubscriptionToken } from "./claude-subscription-token";
+import {
+  getAnthropicAccountCredential,
+  touchAnthropicAccountCredential,
+} from "./anthropic-credential-relay";
+import {
+  startClaudeRestrictedEgress,
+  type ClaudeRestrictedEgress,
+} from "./claude-restricted-egress";
 
 const logger = getLogger("project-host:acp:claude-subscription-in-project");
 
@@ -103,8 +125,13 @@ const ANTHROPIC_API_ORIGIN = "https://api.anthropic.com";
 // Looks like a setup token, so Claude Code takes the OAuth path; it is only
 // this session's relay token.
 const RELAY_TOKEN_PREFIX = "sk-ant-oat01-cocalc-";
-// The real token is revalidated at most this often (revocation lag).
+// An account API key's relay token (Claude Code sends it as a bearer).
+const API_KEY_RELAY_TOKEN_PREFIX = "cocalc-relay-";
+// The real token or key is revalidated at most this often (revocation lag).
 const CREDENTIAL_RECHECK_MS = 60_000;
+/** The project secret a "project-secret" session uses, and its size limit. */
+export const PROJECT_SECRET_NAME = "ANTHROPIC_API_KEY";
+const PROJECT_SECRET_MAX_BYTES = 16 * 1024;
 const ADAPTER_ENTRY = `${CLAUDE_CODE_INSTALL_ROOT}/app/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js`;
 const PROJECT_SKILL = "/opt/cocalc/project-bundle/skills/cocalc";
 const STOP_GRACE_MS = 3_000;
@@ -113,36 +140,11 @@ const STOP_GRACE_MS = 3_000;
 const START_TIME_FN =
   'st() { s=$(cat /proc/$1/stat 2>/dev/null) || return 1; set -- ${s##*) }; echo "${20}"; }';
 
-export type ClaudeSubscriptionRuntime = "controller" | "project";
-
-let runtimeCache: { at: number; value: ClaudeSubscriptionRuntime } | undefined;
-
-/**
- * The site's claude_subscription_runtime, cached briefly. Anything unclear is
- * the controller, the existing path.
- */
-export async function claudeSubscriptionRuntime(
-  getCustomize?: (fields: string[]) => Promise<any>,
-  now = Date.now(),
-): Promise<ClaudeSubscriptionRuntime> {
-  if (runtimeCache && now - runtimeCache.at < 60_000) return runtimeCache.value;
-  let value: ClaudeSubscriptionRuntime = "controller";
-  try {
-    getCustomize ??= (await import("@cocalc/lite/hub/api")).hubApi.system
-      ?.getCustomize;
-    const customize = await getCustomize?.(["claudeSubscriptionRuntime"]);
-    if (customize?.claudeSubscriptionRuntime === "project") value = "project";
-  } catch {
-    return "controller";
-  }
-  runtimeCache = { at: now, value };
-  return value;
-}
-
-/** For tests. */
-export function resetClaudeSubscriptionRuntimeCache(): void {
-  runtimeCache = undefined;
-}
+/** How a Claude Code session in the project is paid for. */
+export type ClaudeInProjectCredential =
+  | "account-subscription"
+  | "account-api-key"
+  | "project-secret";
 
 /** Claude Code's directory name under ~/.claude/projects for a cwd. */
 export function claudeProjectsKey(cwd: string): string {
@@ -151,10 +153,11 @@ export function claudeProjectsKey(cwd: string): string {
 
 /**
  * Before resuming `sessionId` in the project, make sure Claude Code finds it
- * in ~/.claude/projects/<cwd key>/. Sessions started by the subscription
- * controller live in .local/share/cocalc/claude-sessions/<account>/<tree>/
- * -workspace/ (the controller's cwd was /workspace): copy that session's
- * transcript and its own directory once. Never follows a symlink.
+ * in ~/.claude/projects/<cwd key>/. Sessions started by the former Claude
+ * subscription controller (an isolated container, removed) live in
+ * .local/share/cocalc/claude-sessions/<account>/<tree>/-workspace/ (its cwd
+ * was /workspace): copy that session's transcript and its own directory
+ * once. Never follows a symlink.
  */
 export async function migrateClaudeSession({
   projectHome,
@@ -219,7 +222,10 @@ const MANAGED_POLICY_ROOT = "/etc/claude-code";
 /** The exit status of the managed-policy check when a policy is present. */
 export const MANAGED_POLICY_EXIT = 78;
 export const MANAGED_POLICY_MESSAGE =
-  "This project's image contains Claude Code managed settings (/etc/claude-code), which take precedence over the settings CoCalc uses to keep a Claude subscription's requests on its relay. Remove /etc/claude-code from the project to use a Claude subscription here.";
+  "This project's image contains Claude Code managed settings (/etc/claude-code), which take precedence over the settings CoCalc uses to keep the requests of a Claude subscription or account API key on its relay. Remove /etc/claude-code from the project to use them here.";
+/** The exit status of the project-secret check when the secret is unusable. */
+export const PROJECT_SECRET_EXIT = 79;
+export const PROJECT_SECRET_MESSAGE = `Claude Code is set to use this project's ${PROJECT_SECRET_NAME} secret, which is missing, empty or too large. Add it under Secrets in project settings, or choose another way to pay for Claude.`;
 
 /**
  * Exits with MANAGED_POLICY_EXIT when the container has Claude Code's
@@ -236,23 +242,64 @@ export function claudeManagedPolicyCheck(
 }
 
 /**
- * The command run in the project container: refuse a managed policy, put
- * the CoCalc skill where Claude Code looks (unless the project has its own),
- * record the adapter's pid so stop can end its process tree, then run the
- * ACP adapter.
+ * Exits with PROJECT_SECRET_EXIT unless the project secret ANTHROPIC_API_KEY
+ * is a regular file of at most 16 KiB; else, sets `k` to its content without
+ * whitespace and exits with PROJECT_SECRET_EXIT if that is empty. Runs as the
+ * project user, who can read the secret anyway.
+ */
+export function claudeProjectSecretCheck(
+  root: string = PROJECT_SECRETS_MOUNT_PATH,
+): string {
+  const file = `${root}/${PROJECT_SECRET_NAME}`;
+  return [
+    `[ -f ${file} ] && [ $(wc -c < ${file}) -le ${PROJECT_SECRET_MAX_BYTES} ] || exit ${PROJECT_SECRET_EXIT}`,
+    `k=$(tr -d '[:space:]' < ${file}) && [ -n "$k" ] || exit ${PROJECT_SECRET_EXIT}`,
+  ].join("\n");
+}
+
+/**
+ * The command run in the project container: for a relay session, refuse a
+ * managed policy and keep any other Anthropic credential away from Claude
+ * Code; for the project's own key, export it from the project secret. Then
+ * put the CoCalc skill where Claude Code looks (unless the project has its
+ * own), record the adapter's pid so stop can end its process tree, and run
+ * the ACP adapter.
  */
 export function claudeInProjectScript(
   pidFile: string,
   managedPolicyRoot: string = MANAGED_POLICY_ROOT,
+  {
+    credential = "account-subscription",
+    secretsRoot = PROJECT_SECRETS_MOUNT_PATH,
+  }: {
+    credential?: ClaudeInProjectCredential;
+    secretsRoot?: string;
+  } = {},
 ): string {
+  const credentialLines =
+    credential === "project-secret"
+      ? [
+          claudeProjectSecretCheck(secretsRoot),
+          `export ${PROJECT_SECRET_NAME}="$k"`,
+          "unset k",
+          // only that key: no token from the project's environment may
+          // override it or be sent alongside it
+          "unset ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN",
+        ]
+      : [
+          // checked again here, right before the adapter reads managed policy
+          claudeManagedPolicyCheck(managedPolicyRoot),
+          // only the relay token: never another key or token from the project
+          credential === "account-subscription"
+            ? "unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN"
+            : "unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN",
+        ];
   return [
-    // checked again here, right before the adapter reads managed policy
-    claudeManagedPolicyCheck(managedPolicyRoot),
+    ...credentialLines,
     'skills="$HOME/.claude/skills"',
     'mkdir -p "$skills" 2>/dev/null',
     // An empty directory is a stale mount point from the old sidecar.
     `if [ ! -e "$skills/cocalc/SKILL.md" ]; then rmdir "$skills/cocalc" 2>/dev/null; [ -e "$skills/cocalc" ] || [ -L "$skills/cocalc" ] || ln -s ${PROJECT_SKILL} "$skills/cocalc" 2>/dev/null; fi`,
-    "unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN",
     // policy locations and overrides only an administrator may choose
     "unset CLAUDE_CODE_MANAGED_SETTINGS_PATH CLAUDE_CODE_REMOTE_SETTINGS_PATH CLAUDE_CODE_MOCK_REMOTE_SETTINGS CLAUDE_CODE_MANAGED_CONFIG_PREFETCH",
     // The adapter's identity: its pid and start time (exec keeps both).
@@ -347,7 +394,7 @@ export function claudeInProjectBackgroundWorkScript(
   ].join("\n");
 }
 
-const MANAGED_POLICY_CHECK_TIMEOUT_MS = 15_000;
+const CONTAINER_CHECK_TIMEOUT_MS = 15_000;
 
 // The user Claude runs as in the project container, and the gate's decision
 // for each exec: an agent feature, refused on a separate host for now.
@@ -399,30 +446,65 @@ export function podmanExecFailureReason(
   return `podman exec failed${detail}`;
 }
 
-/** Runs claudeManagedPolicyCheck in the project container. */
-async function checkNoManagedPolicy(
+/** Tries of a container check that runs out of time, in all. */
+const CONTAINER_CHECK_ATTEMPTS = 3;
+
+type ContainerCheck = {
+  script: string;
+  refusal: number;
+  message: string;
+  what: string;
+};
+
+/**
+ * Runs a check script in the project container: its `refusal` exit status
+ * means `message`; any other failure says the check could not run. A check
+ * that runs out of time (a busy host, a container just started) is tried
+ * again, up to CONTAINER_CHECK_ATTEMPTS times in all; any other failure, and
+ * a refusal, are final.
+ */
+async function checkInContainer(
   launcher: PodmanLauncher,
   name: string,
+  check: ContainerCheck,
+): Promise<void> {
+  const timeoutMessage = `Could not check the project for ${check.what} in time; try again.`;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await checkInContainerOnce(launcher, name, check, timeoutMessage);
+    } catch (err) {
+      if (
+        (err as Error)?.message !== timeoutMessage ||
+        attempt >= CONTAINER_CHECK_ATTEMPTS
+      )
+        throw err;
+      logger.warn(
+        `Claude Code check for ${check.what} timed out; trying again`,
+        {
+          attempt,
+        },
+      );
+    }
+  }
+}
+
+async function checkInContainerOnce(
+  launcher: PodmanLauncher,
+  name: string,
+  { script, refusal, message, what }: ContainerCheck,
+  timeoutMessage: string,
 ): Promise<void> {
   const failure = await new Promise<
     | undefined
     | { code: unknown; signal: unknown; killed: boolean; stderr: string }
   >((resolve) =>
     execFilePodman(
-      [
-        "exec",
-        "-u",
-        CLAUDE_EXEC_USER,
-        name,
-        "/bin/sh",
-        "-c",
-        claudeManagedPolicyCheck(),
-      ],
+      ["exec", "-u", CLAUDE_EXEC_USER, name, "/bin/sh", "-c", script],
       {
         launcher,
         policy: claudeExecPolicy(name),
         cwd: "/",
-        timeout: MANAGED_POLICY_CHECK_TIMEOUT_MS,
+        timeout: CONTAINER_CHECK_TIMEOUT_MS,
         killSignal: "SIGKILL",
       },
       (error, _stdout, stderr) =>
@@ -439,9 +521,9 @@ async function checkNoManagedPolicy(
     ),
   );
   if (failure == null) return;
-  if (failure.code === MANAGED_POLICY_EXIT) throw Error(MANAGED_POLICY_MESSAGE);
+  if (failure.code === refusal) throw Error(message);
   const reason = podmanExecFailureReason(failure, failure.stderr);
-  logger.warn("Claude Code managed-settings check failed", {
+  logger.warn(`Claude Code check for ${what} failed`, {
     reason,
     code: failure.code,
     signal: failure.signal,
@@ -449,12 +531,62 @@ async function checkNoManagedPolicy(
     stderrBytes: Buffer.byteLength(failure.stderr),
   });
   if (failure.killed && failure.signal === "SIGKILL")
-    throw Error(
-      "Could not check the project for Claude Code managed settings in time; try again.",
-    );
-  throw Error(
-    `Could not check the project for Claude Code managed settings (${reason}).`,
-  );
+    throw Error(timeoutMessage);
+  throw Error(`Could not check the project for ${what} (${reason}).`);
+}
+
+/** Runs claudeManagedPolicyCheck in the project container. */
+function checkNoManagedPolicy(
+  launcher: PodmanLauncher,
+  name: string,
+): Promise<void> {
+  return checkInContainer(launcher, name, {
+    script: claudeManagedPolicyCheck(),
+    refusal: MANAGED_POLICY_EXIT,
+    message: MANAGED_POLICY_MESSAGE,
+    what: "Claude Code managed settings",
+  });
+}
+
+/** Runs claudeProjectSecretCheck in the project container. */
+function checkProjectSecret(
+  launcher: PodmanLauncher,
+  name: string,
+): Promise<void> {
+  return checkInContainer(launcher, name, {
+    script: claudeProjectSecretCheck(),
+    refusal: PROJECT_SECRET_EXIT,
+    message: PROJECT_SECRET_MESSAGE,
+    what: `the ${PROJECT_SECRET_NAME} secret`,
+  });
+}
+
+/**
+ * A credential the relay sends: resolved at most every
+ * CREDENTIAL_RECHECK_MS, or now by refresh(). Concurrent callers share one
+ * resolution.
+ */
+function recheckedCredential(resolve: () => Promise<string>) {
+  let value: string | undefined;
+  let checkedAt = 0;
+  let refreshing: Promise<void> | undefined;
+  const refresh = (): Promise<void> =>
+    (refreshing ??= (async () => {
+      try {
+        value = await resolve();
+        checkedAt = Date.now();
+      } finally {
+        refreshing = undefined;
+      }
+    })());
+  return {
+    refresh,
+    current: async (): Promise<string> => {
+      if (value == null || Date.now() - checkedAt > CREDENTIAL_RECHECK_MS)
+        await refresh();
+      return value!;
+    },
+  };
 }
 
 /**
@@ -535,23 +667,34 @@ export function superviseInProjectProcess({
   return { closed, stop };
 }
 
-export async function launchClaudeSubscriptionInProject(
+/**
+ * Starts Claude Code (the ACP adapter) in the project's own container. The
+ * only way Claude Code runs on a project host.
+ */
+export async function launchClaudeInProject(
   binding: HarnessBinding,
   conversation: { path: string; threadId: string; sessionId?: string },
 ): Promise<HarnessProcess> {
   const { projectId, accountId, credential } = binding;
   const profile = parseAcpHarnessProfile(binding.profile);
   const candidate = getQualifiedHarnessCandidate("claude-code");
+  const mode = credential.mode;
   if (
     !isValidUUID(projectId) ||
     !isValidUUID(accountId) ||
-    credential.mode !== "account-subscription" ||
+    (mode !== "account-subscription" &&
+      mode !== "account-api-key" &&
+      mode !== "project-secret") ||
     credential.provider !== "anthropic" ||
     profile.version !== 2 ||
     profile.id !== "claude-code" ||
     candidate?.package.version !== profile.revision
   )
-    throw Error("Unsupported Claude subscription profile");
+    throw Error(
+      mode === "account-subscription"
+        ? "Unsupported Claude subscription profile"
+        : "Unsupported Claude Code profile or credential",
+    );
   if (
     typeof conversation?.path !== "string" ||
     !conversation.path ||
@@ -559,37 +702,42 @@ export async function launchClaudeSubscriptionInProject(
     !conversation.threadId
   )
     throw Error("ACP launch requires an admitted conversation");
-  const credentialId = credential.credentialId;
-  const tokenOf = async () => {
-    const registered = await getClaudeSubscriptionCredential({
-      projectId,
-      accountId,
-      credentialId,
+  const credentialId =
+    credential.mode === "account-subscription" ||
+    credential.mode === "account-api-key"
+      ? credential.credentialId
+      : undefined;
+  // The credential the relay sends; none for the project's own key.
+  let relayCredential: ReturnType<typeof recheckedCredential> | undefined;
+  if (mode === "account-subscription") {
+    relayCredential = recheckedCredential(async () => {
+      const registered = await getClaudeSubscriptionCredential({
+        projectId,
+        accountId,
+        credentialId: credentialId!,
+      });
+      const token = claudeSubscriptionToken(registered.payload);
+      if (!token)
+        throw Error(
+          "This Claude subscription uses an older sign-in that is no longer supported. Reconnect it in Claude settings.",
+        );
+      return `Bearer ${token}`;
     });
-    const token = claudeSubscriptionToken(registered.payload);
-    if (!token)
-      throw Error(
-        "This Claude subscription uses an older sign-in that is no longer supported. Reconnect it in Claude settings.",
-      );
-    return token;
-  };
-  // Fail now, with a clear message, rather than at the first request.
-  let token = await tokenOf();
-  let checkedAt = Date.now();
-  // The one way the token is renewed: the relay's periodic recheck and each
-  // turn's host proof both use it, so the proof attests exactly the token the
-  // relay sends next.
-  // Concurrent callers share one resolution.
-  let refreshing: Promise<void> | undefined;
-  const refreshToken = (): Promise<void> =>
-    (refreshing ??= (async () => {
-      try {
-        token = await tokenOf();
-        checkedAt = Date.now();
-      } finally {
-        refreshing = undefined;
-      }
-    })());
+  } else if (mode === "account-api-key") {
+    relayCredential = recheckedCredential(
+      async () =>
+        await getAnthropicAccountCredential({
+          projectId,
+          accountId,
+          credentialId: credentialId!,
+        }),
+    );
+  }
+  // Fail now, with a clear message, rather than at the first request. For a
+  // subscription, the one way the token is renewed is refresh(): the relay's
+  // periodic recheck and each turn's host proof both use it, so the proof
+  // attests exactly the token the relay sends next.
+  await relayCredential?.refresh();
 
   const name = `project-${projectId}`;
   // The launch gate: agents are refused on a separate host for now (no
@@ -597,10 +745,15 @@ export async function launchClaudeSubscriptionInProject(
   claudeExecPolicy(name);
   await ensureProjectContainerRunning({ projectId, accountId });
   const launcher = projectPoolPodmanLauncher(projectId);
-  // A managed policy in the container would outrank the relay route pinned
-  // in the session's settings: refuse before any credential exists. The
-  // launch script checks again right before the adapter starts.
-  await checkNoManagedPolicy(launcher, name);
+  if (relayCredential) {
+    // A managed policy in the container would outrank the relay route pinned
+    // in the session's settings: refuse before any relay session exists. The
+    // launch script checks again right before the adapter starts.
+    await checkNoManagedPolicy(launcher, name);
+  } else {
+    // Say plainly when the project has no usable key, before starting.
+    await checkProjectSecret(launcher, name);
+  }
   const { home, scratch } = await localPath({ project_id: projectId });
   if (conversation.sessionId) {
     const migrated = await migrateClaudeSession({
@@ -616,24 +769,43 @@ export async function launchClaudeSubscriptionInProject(
       });
   }
 
-  const relay = await startProviderRelaySession({
-    upstream: ANTHROPIC_API_ORIGIN,
-    allowedPathPrefix: "/v1/",
-    // Only the model endpoints Claude Code uses, as sent (S1)
-    allowedPaths: ["/v1/messages", "/v1/messages/count_tokens"],
-    allowedMethods: ["POST"],
-    credentialHeader: "authorization",
-    credentialValue: async () => {
-      if (Date.now() - checkedAt > CREDENTIAL_RECHECK_MS) await refreshToken();
-      return `Bearer ${token}`;
-    },
-    tokenPrefix: RELAY_TOKEN_PREFIX,
-  });
+  const relay = relayCredential
+    ? await startProviderRelaySession(
+        mode === "account-subscription"
+          ? {
+              upstream: ANTHROPIC_API_ORIGIN,
+              allowedPathPrefix: "/v1/",
+              // Only the model endpoints Claude Code uses, as sent (S1)
+              allowedPaths: ["/v1/messages", "/v1/messages/count_tokens"],
+              allowedMethods: ["POST"],
+              credentialHeader: "authorization",
+              credentialValue: relayCredential.current,
+              tokenPrefix: RELAY_TOKEN_PREFIX,
+            }
+          : {
+              // What the account API-key relay has always allowed.
+              upstream: ANTHROPIC_API_ORIGIN,
+              allowedPathPrefix: "/v1/",
+              allowedMethods: ["GET", "POST"],
+              credentialHeader: "x-api-key",
+              credentialValue: relayCredential.current,
+              tokenPrefix: API_KEY_RELAY_TOKEN_PREFIX,
+            },
+      )
+    : undefined;
   // Until this launch is released (its relay closed).
   let relayOpen = true;
 
   let cliLease: Awaited<ReturnType<typeof createProjectCliTokenLease>>;
+  let restrictedEgress: ClaudeRestrictedEgress | undefined;
   try {
+    if (mode === "account-api-key")
+      // Records the key's use; refused if it is no longer this account's.
+      await touchAnthropicAccountCredential({
+        projectId,
+        accountId,
+        credentialId: credentialId!,
+      });
     const identityContext = {
       COCALC_CODEX_CHAT_PATH: conversation.path,
       COCALC_CODEX_THREAD_ID: conversation.threadId,
@@ -660,22 +832,34 @@ export async function launchClaudeSubscriptionInProject(
       LOGNAME: "user",
       LANG: "C.UTF-8",
       NO_BROWSER: "1",
-      // The relay session: not the subscription token.
-      CLAUDE_CODE_OAUTH_TOKEN: relay.token,
-      ANTHROPIC_BASE_URL: relay.baseUrl,
-      // Only model requests, all through the relay: no telemetry, bootstrap,
-      // MCP registry or claude.ai connectors (which an inference-only token
-      // cannot use anyway).
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-      ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+      ...(relay
+        ? {
+            // The relay session: not the subscription token or the key.
+            ...(mode === "account-subscription"
+              ? { CLAUDE_CODE_OAUTH_TOKEN: relay.token }
+              : { ANTHROPIC_AUTH_TOKEN: relay.token }),
+            ANTHROPIC_BASE_URL: relay.baseUrl,
+            // Only model requests, all through the relay: no telemetry,
+            // bootstrap, MCP registry or claude.ai connectors (which an
+            // inference-only token cannot use anyway).
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+            ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+            NO_PROXY: RELAY_NO_PROXY,
+            no_proxy: RELAY_NO_PROXY,
+          }
+        : {}),
       // CoCalc agent memory is these sessions' memory.
       CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
-      NO_PROXY: RELAY_NO_PROXY,
-      no_proxy: RELAY_NO_PROXY,
       COCALC_BEARER_TOKEN_FILE: cliLease.containerPath,
       COCALC_AGENT_TOKEN_FILE: cliLease.containerPath,
       COCALC_API_URL: resolveProjectRuntimeApiUrl(),
     };
+    if (!relay) {
+      // The project's own key: a project without internet access reaches
+      // Anthropic (only) through the host's allowlisting proxy.
+      restrictedEgress = await startClaudeRestrictedEgress({ projectId });
+      if (restrictedEgress) Object.assign(env, restrictedEgress.env);
+    }
     if (cliLease.identityContainerPath)
       env.COCALC_AGENT_IDENTITY_FILE = cliLease.identityContainerPath;
     if (cliLease.connectorContainerPath)
@@ -697,7 +881,14 @@ export async function launchClaudeSubscriptionInProject(
     ];
     // Values of credential-like names go by name only (pushPodmanEnv).
     const spawnEnv = pushPodmanEnv(execArgs, env);
-    execArgs.push(name, "/bin/sh", "-c", claudeInProjectScript(pidFile));
+    execArgs.push(
+      name,
+      "/bin/sh",
+      "-c",
+      claudeInProjectScript(pidFile, MANAGED_POLICY_ROOT, {
+        credential: mode,
+      }),
+    );
     const proc = spawnPodmanPiped(execArgs, {
       launcher,
       policy: claudeExecPolicy(name),
@@ -705,6 +896,7 @@ export async function launchClaudeSubscriptionInProject(
       env: spawnEnv,
     });
     const lease = cliLease;
+    const egress = restrictedEgress;
     const inContainer = (script: string) =>
       new Promise<string>((resolve, reject) => {
         execFilePodman(
@@ -731,39 +923,56 @@ export async function launchClaudeSubscriptionInProject(
       proc,
       release: async () => {
         relayOpen = false;
-        relay.close();
+        relay?.close();
+        egress?.close();
         await lease.close().catch(() => {});
       },
       stopInContainer,
     });
     return {
-      // Not the controller: a normal session in the project's cwd.
-      sessionPolicy: "default",
-      pinnedSettingsEnv: claudeRelaySettingsEnv(relay.baseUrl),
-      subscriptionAuth: "oauth-token",
-      // The same record as the controller's (by session id, in the host's
-      // ACP database): a session moved here from the controller still holds
-      // the controller's instructions, so its next turn gets these once.
+      ...(relay
+        ? {
+            // The relay route, pinned at the flag-settings tier.
+            pinnedSettingsEnv: claudeRelaySettingsEnv(relay.baseUrl),
+          }
+        : {}),
+      ...(relay && mode === "account-subscription"
+        ? {
+            subscriptionAuth: "oauth-token" as const,
+            // Asked before every turn: this account's credential, resolved
+            // again now and handed to the relay, since the agent's own
+            // identity read goes to Anthropic directly (not through the
+            // relay) and can fail.
+            hostSubscriptionIdentity: async ({ nonce }: { nonce: string }) => {
+              // Only while this launch's relay serves the turn. Revoked:
+              // throws. Replaced under the same id: the relay sends the new
+              // token next.
+              if (!relayOpen) return undefined;
+              await relayCredential!.refresh();
+              if (!relayOpen) return undefined;
+              return {
+                kind: "in-project-relay" as const,
+                projectId,
+                accountId,
+                credentialId: credentialId!,
+                nonce,
+              };
+            },
+          }
+        : {}),
+      // By session id, in the host's ACP database: a session moved here from
+      // the former controller still holds the controller's instructions, so
+      // its next turn gets these once.
       sessionInstructions: {
         get: getSessionInstructionsVersion,
         set: setSessionInstructionsVersion,
       },
-      // Asked before every turn: this account's credential, resolved again
-      // now and handed to the relay, since the agent's own identity read
-      // goes to Anthropic directly (not through the relay) and can fail.
-      hostSubscriptionIdentity: async ({ nonce }) => {
-        // Only while this launch's relay serves the turn. Revoked: throws.
-        // Replaced under the same id: the relay sends the new token next.
-        if (!relayOpen) return undefined;
-        await refreshToken();
-        if (!relayOpen) return undefined;
-        return {
-          kind: "in-project-relay",
-          projectId,
-          accountId,
-          credentialId,
-          nonce,
-        };
+      // Also there: the sessions whose process stopped mid-turn (a restart),
+      // so their next turn says the cut-off tools were not a person's doing.
+      sessionOpenTurns: {
+        isOpen: isSessionTurnOpen,
+        open: openSessionTurn,
+        close: closeSessionTurn,
       },
       // The harness calls these around every turn of the qualified Claude
       // Code harness (endConnectorTurn in its finally): a turn makes the
@@ -772,15 +981,15 @@ export async function launchClaudeSubscriptionInProject(
       beginConnectorTurn: async (chat) => {
         // A managed policy added since the start (an install run with sudo,
         // say) fails the turn before the relay accepts it.
-        await checkNoManagedPolicy(launcher, name);
-        relay.beginTurn();
+        if (relay) await checkNoManagedPolicy(launcher, name);
+        relay?.beginTurn();
         inTurn = true;
         try {
           return await lease.beginConnectorTurn(chat);
         } catch (error) {
           // the harness ends only turns that began
           inTurn = false;
-          relay.endTurn();
+          relay?.endTurn();
           throw error;
         }
       },
@@ -789,7 +998,7 @@ export async function launchClaudeSubscriptionInProject(
           await lease.endConnectorTurn();
         } finally {
           inTurn = false;
-          relay.endTurn();
+          relay?.endTurn();
         }
       },
       hasBackgroundWork: async () =>
@@ -803,7 +1012,8 @@ export async function launchClaudeSubscriptionInProject(
       stop,
     };
   } catch (error) {
-    relay.close();
+    relay?.close();
+    restrictedEgress?.close();
     await cliLease?.close().catch(() => {});
     throw error;
   }

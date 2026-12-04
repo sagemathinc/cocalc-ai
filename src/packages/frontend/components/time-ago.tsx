@@ -12,6 +12,8 @@ import { Popover, Radio } from "antd";
 import React, {
   CSSProperties as CSS,
   useEffect,
+  useReducer,
+  useRef,
   useSyncExternalStore,
 } from "react";
 import { is_date, is_different as misc_is_different } from "@cocalc/util/misc";
@@ -256,6 +258,72 @@ function notifyRelativeTimeListeners() {
   }
 }
 
+// One timer for every live relative time. Each mounted label registers when
+// its text next changes; the timer is set to the earliest of those, and when it
+// fires only the labels that are due re-render. (Each label used to arm its own
+// timer that re-rendered every label, and each re-render re-armed every label's
+// timer, so the cost grew with the square of the number of visible times.)
+interface RelativeTimeEntry {
+  deadline: number;
+  rerender: () => void;
+}
+const relativeTimeEntries = new Set<RelativeTimeEntry>();
+let relativeTimeTimer: ReturnType<typeof setTimeout> | undefined;
+let relativeTimeTimerAt: number | undefined;
+
+function scheduleRelativeTimeTimer(): void {
+  let next = Infinity;
+  for (const entry of relativeTimeEntries) {
+    if (entry.deadline < next) {
+      next = entry.deadline;
+    }
+  }
+  if (next === relativeTimeTimerAt) {
+    return;
+  }
+  if (relativeTimeTimer != null) {
+    clearTimeout(relativeTimeTimer);
+    relativeTimeTimer = undefined;
+    relativeTimeTimerAt = undefined;
+  }
+  if (next === Infinity) {
+    return;
+  }
+  relativeTimeTimerAt = next;
+  relativeTimeTimer = setTimeout(
+    fireRelativeTimeTimer,
+    Math.max(0, next - Date.now()),
+  );
+}
+
+function fireRelativeTimeTimer(): void {
+  relativeTimeTimer = undefined;
+  relativeTimeTimerAt = undefined;
+  const now = Date.now();
+  const due: RelativeTimeEntry[] = [];
+  for (const entry of relativeTimeEntries) {
+    if (entry.deadline <= now) {
+      // set again when the label renders its new text
+      entry.deadline = Infinity;
+      due.push(entry);
+    }
+  }
+  for (const entry of due) {
+    entry.rerender();
+  }
+  scheduleRelativeTimeTimer();
+}
+
+function setRelativeTimeDeadline(
+  entry: RelativeTimeEntry,
+  deadline: number,
+): void {
+  entry.deadline = deadline;
+  if (relativeTimeTimerAt == null || deadline < relativeTimeTimerAt) {
+    scheduleRelativeTimeTimer();
+  }
+}
+
 function getRelativeTimeSnapshot() {
   return relativeTimeVersion;
 }
@@ -356,21 +424,46 @@ export function RelativeTimeText({
   date: Date;
   live: boolean;
 }): React.JSX.Element {
+  // Focus, visibility and the safety interval re-render every live label.
   useSyncExternalStore(
     live ? subscribeRelativeTime : subscribeStaticRelativeTime,
     live ? getRelativeTimeSnapshot : getStaticRelativeTimeSnapshot,
     getStaticRelativeTimeSnapshot,
   );
+  const [, rerender] = useReducer((n: number) => n + 1, 0);
+  const entryRef = useRef<RelativeTimeEntry | null>(null);
   const epochMs = date.valueOf();
   const { refreshMs, text } = relativeTimeParts(epochMs, Date.now());
 
   useEffect(() => {
-    if (!live || refreshMs == null) {
+    if (!live) {
       return;
     }
-    const timeoutId = setTimeout(notifyRelativeTimeListeners, refreshMs);
-    return () => clearTimeout(timeoutId);
-  }, [epochMs, live, refreshMs]);
+    const entry: RelativeTimeEntry = { deadline: Infinity, rerender };
+    entryRef.current = entry;
+    relativeTimeEntries.add(entry);
+    return () => {
+      // No reschedule here: if this was the earliest deadline, the timer
+      // fires early, finds nothing due and reschedules once. Rescanning on
+      // every unmount made unmounting a long list quadratic.
+      relativeTimeEntries.delete(entry);
+      if (entryRef.current === entry) {
+        entryRef.current = null;
+      }
+    };
+  }, [live]);
+
+  // After each render: when this label's text changes next.
+  useEffect(() => {
+    const entry = entryRef.current;
+    if (entry == null) {
+      return;
+    }
+    setRelativeTimeDeadline(
+      entry,
+      refreshMs == null ? Infinity : Date.now() + refreshMs,
+    );
+  });
 
   return (
     <time dateTime={date.toISOString()} title="">

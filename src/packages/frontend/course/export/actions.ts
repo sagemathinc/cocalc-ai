@@ -22,11 +22,15 @@ export class ExportActions {
   };
 
   private path = (ext: string, what: string): string => {
+    return `${this.dir(what)}.${ext}`;
+  };
+
+  private dir = (what: string): string => {
     // make path more likely to be python-readable...
     const path = this.get_store().get("course_filename");
     const p: string = split(replace_all(path, "-", "_")).join("_");
     const i: number = p.lastIndexOf(".");
-    return `course-exports/${p.slice(0, i)}/${what}.${ext}`;
+    return `course-exports/${p.slice(0, i)}/${what}`;
   };
 
   private open_file = (path: string): void => {
@@ -196,6 +200,44 @@ export class ExportActions {
       content += `${key} = ${JSON.stringify(obj[key], undefined, 2)}\n`;
     }
     this.write_file(this.path("py", "grades"), content);
+  };
+
+  // One JSON file per student with the edit history (TimeTravel) of the
+  // assignment's files in their project, in a directory for the assignment.
+  edit_history = async (assignment_id: string): Promise<void> => {
+    const actions = this.course_actions;
+    const id = actions.set_activity({ desc: "Exporting edit history..." });
+    try {
+      const { assignment } = actions.resolve({ assignment_id });
+      if (assignment == null) {
+        throw Error(`Unknown assignment "${assignment_id}"`);
+      }
+      const dir = this.dir(
+        "edit-history/" + replace_all(assignment.get("path"), "/", "-"),
+      );
+      const { students, errors, warnings } =
+        await actions.assignments.export_edit_history(
+          assignment_id,
+          dir,
+          (done, total) =>
+            actions.set_activity({
+              id,
+              desc: `Exporting edit history (${done}/${total} students)...`,
+            }),
+        );
+      if (actions.is_closed()) return;
+      if (errors > 0 || warnings > 0) {
+        actions.set_error(
+          `The edit history of some of the ${students} students could not be fully exported (errors for ${errors}, warnings for ${warnings}); see ${dir}/index.json`,
+        );
+      }
+      this.open_file(`${dir}/index.json`);
+    } catch (err) {
+      if (actions.is_closed()) return;
+      actions.set_error(`Error exporting edit history -- ${err}`);
+    } finally {
+      if (!actions.is_closed()) actions.set_activity({ id });
+    }
   };
 
   file_use_times = async (assignment_or_handout_id: string): Promise<void> => {

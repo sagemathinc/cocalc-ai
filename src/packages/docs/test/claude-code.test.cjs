@@ -10,14 +10,23 @@ test("Claude access options and security model are public and searchable in both
     // Not a preview since 2026-10-27 (William).
     assert.equal(entry.title, "Claude Code in CoCalc");
     assert.doesNotMatch(entry.body, /experimental preview/i);
-    // Site-funded Claude has its own entry, shown only where a site enables it.
+    // Site-funded Claude has its own entry, shown only where a site enables
+    // it, and it now says that CoCalc-funded Claude is not available.
     assert.doesNotMatch(entry.body, /CoCalc Membership \(Claude Haiku/);
     assert.equal(registry.getDocsEntry("ai/claude-membership"), undefined);
     const membership = registry.getDocsEntry("ai/claude-membership", {
       features: ["site-funded-claude"],
     });
     assert.ok(membership);
-    assert.match(membership.body, /membership includes AI usage/);
+    assert.match(membership.body, /\*\*CoCalc Membership\*\*\) is not available/);
+    assert.match(entry.body, /CoCalc-funded Claude \(CoCalc Membership\) is not available/);
+    // Claude Code runs only in the project; no controller, no custom harness.
+    assert.match(
+      entry.body,
+      /it runs in the project's own container as the project user/,
+    );
+    assert.match(entry.body, /Custom ACP harnesses/);
+    assert.doesNotMatch(entry.body, /controller|project_exec|tool bridge/i);
     assert.match(entry.body, /Account API key/);
     assert.match(entry.body, /Project API-key secret/);
     const access = registry.getDocsEntry("ai/connect-credentials");
@@ -36,8 +45,6 @@ test("Claude access options and security model are public and searchable in both
     assert.match(entry.body, /Agent Network authorization/);
     assert.match(entry.body, /authorization rechecked\s+at delivery/);
     assert.match(entry.body, /does\s+not ask for approval before each tool/);
-    assert.match(entry.body, /project_exec_wait/);
-    assert.match(entry.body, /not automatically replayed/);
     assert.match(entry.body, /project terminal --help/);
     assert.ok(
       registry

@@ -3,7 +3,11 @@ import test from "node:test";
 import { Command } from "commander";
 
 import { HOST_RUNTIME_LOG_SOURCES } from "@cocalc/conat/project-host/api";
-import { registerHostCommand, type HostCommandDeps } from "./host";
+import {
+  hostDisplayStatus,
+  registerHostCommand,
+  type HostCommandDeps,
+} from "./host";
 
 type Capture = {
   data?: any;
@@ -4109,4 +4113,25 @@ test("host logs --all returns all sources and preserves per-source errors", asyn
   assert.ok(bootstrap);
   assert.equal(bootstrap.source, "bootstrap-reconcile");
   assert.equal(bootstrap.lines, 5);
+});
+
+test("a host with no provider instance shows as deprovisioned", () => {
+  assert.equal(
+    hostDisplayStatus({ status: "off", provider_instance_id: null }),
+    "deprovisioned",
+  );
+  assert.equal(
+    hostDisplayStatus({ status: "off", provider_instance_id: "" }),
+    "deprovisioned",
+  );
+  assert.equal(
+    hostDisplayStatus({ status: "off", provider_instance_id: "i-123" }),
+    "off",
+  );
+  assert.equal(
+    hostDisplayStatus({ status: "running", provider_instance_id: null }),
+    "running",
+  );
+  assert.equal(hostDisplayStatus({ status: "deprovisioned" }), "deprovisioned");
+  assert.equal(hostDisplayStatus({}), "");
 });

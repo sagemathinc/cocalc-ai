@@ -260,9 +260,45 @@ test("broadcast target errors name the entry and the field", () => {
   );
   assert.throws(
     () => resolveBroadcastTargets(["auditor"], directory()),
-    /--targets\[0\]: no network peer named @auditor/,
+    /no network peer named @auditor \(--targets\[0\]\).*No message was sent/,
   );
   assert.throws(() => resolveBroadcastTargets([], directory()), /non-empty/);
+});
+
+test("broadcast names every unknown target at once and, by default, sends nothing", () => {
+  assert.throws(
+    () =>
+      resolveBroadcastTargets(["reviewer", "auditor", "@nobody"], directory()),
+    (err: any) =>
+      /named @auditor \(--targets\[1\]\), named @nobody \(--targets\[2\]\)/.test(
+        err.message,
+      ) && /No message was sent/.test(err.message),
+  );
+});
+
+test("with skipUnknown, broadcast keeps the known targets and lists the rest", () => {
+  const resolved = resolveBroadcastTargets(
+    ["reviewer", "auditor", "@nobody"],
+    directory(),
+    undefined,
+    { skipUnknown: true },
+  );
+  assert.deepEqual(resolved.targets, [target]);
+  assert.deepEqual(resolved.names, ["reviewer"]);
+  assert.deepEqual(resolved.not_found, ["@auditor", "@nobody"]);
+  assert.equal(
+    resolveBroadcastTargets(["reviewer"], directory(), undefined, {
+      skipUnknown: true,
+    }).not_found,
+    undefined,
+  );
+  assert.throws(
+    () =>
+      resolveBroadcastTargets(["auditor"], directory(), undefined, {
+        skipUnknown: true,
+      }),
+    /no network peer matches any target/,
+  );
 });
 
 test("broadcast picks the one network all targets share", () => {

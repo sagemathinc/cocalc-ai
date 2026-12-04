@@ -405,6 +405,7 @@ import {
   getHostRuntimeDeploymentStatusInternal,
   listRunningHostIdsForAutomaticRuntimeDeploymentReconcile,
   loadHostRowForRuntimeDeploymentsInternal,
+  resolveRuntimeStatusIncludeSizes,
 } from "./hosts-runtime-deployment-status";
 import {
   bestEffortQueueAutomaticArtifactDeploymentReconcileForHostsInternal,
@@ -3142,7 +3143,13 @@ export async function getAgentMemoryContext({
   chat_path?: string;
   thread_id?: string;
   report_off?: boolean;
-}): Promise<{ notes: number; index: string; off?: true } | null> {
+}): Promise<{
+  notes: number;
+  index: string;
+  off?: true;
+  /** The account's note limit (its membership may raise it). */
+  max_notes?: number;
+} | null> {
   if (!host_id) throw new Error("host_id must be specified");
   if (!project_id) throw new Error("project_id must be specified");
   if (!isValidUUID(owner_account_id))
@@ -10003,9 +10010,11 @@ export async function listHostRuntimeDeployments({
 export async function getHostRuntimeDeploymentStatus({
   account_id,
   id,
+  include_sizes,
 }: {
   account_id?: string;
   id: string;
+  include_sizes?: boolean;
 }): Promise<HostRuntimeDeploymentStatus> {
   // Routed to the host's owning bay (see @cocalc/conat/hub/api/routes).
   await assertHostOwnedHere(id);
@@ -10015,6 +10024,11 @@ export async function getHostRuntimeDeploymentStatus({
     row,
     running_statuses: HOST_RUNNING_STATUSES,
     hostControlClient,
+    include_sizes: await resolveRuntimeStatusIncludeSizes({
+      include_sizes,
+      account_id,
+      isAdmin,
+    }),
   });
 }
 

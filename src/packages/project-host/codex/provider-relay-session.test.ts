@@ -157,6 +157,42 @@ describe("provider relay sessions on the project-reachable proxy", () => {
     }
   });
 
+  it("an account API-key session sends the key as x-api-key, never the caller's credentials", async () => {
+    const seen: Seen[] = [];
+    const upstream = await upstreamServer(seen);
+    const port = (upstream.address() as AddressInfo).port;
+    const session = await startProviderRelaySession({
+      upstream: `http://127.0.0.1:${port}`,
+      allowedPathPrefix: "/v1/",
+      allowedMethods: ["GET", "POST"],
+      credentialHeader: "x-api-key",
+      credentialValue: () => "sk-ant-api03-real-key",
+      tokenPrefix: "cocalc-relay-",
+      allowHttpForTests: true,
+    });
+    try {
+      expect(
+        (await send(session.baseUrl, "/v1/messages", session.token)).status,
+      ).toBe(200);
+      expect(
+        (await send(session.baseUrl, "/v1/models", session.token, "GET"))
+          .status,
+      ).toBe(200);
+      expect(seen.map(({ headers }) => headers?.["x-api-key"])).toEqual([
+        "sk-ant-api03-real-key",
+        "sk-ant-api03-real-key",
+      ]);
+      // the relay token (the caller's bearer) never reaches the provider
+      expect(seen.map(({ authorization }) => authorization)).toEqual([
+        undefined,
+        undefined,
+      ]);
+    } finally {
+      session.close();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
+  });
+
   it("refuses when the credential is no longer available", async () => {
     const seen: Seen[] = [];
     const upstream = await upstreamServer(seen);

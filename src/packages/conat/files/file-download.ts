@@ -64,7 +64,13 @@ function getDownloadQueryOptions(url: string): {
 
 // A weak validator: the same size and modification time mean the same file
 // for caching purposes.
-export function fileETag({ size, mtime }: { size: number; mtime: Date }): string {
+export function fileETag({
+  size,
+  mtime,
+}: {
+  size: number;
+  mtime: Date;
+}): string {
   return `W/"${size.toString(36)}-${mtime.valueOf().toString(36)}"`;
 }
 
@@ -248,7 +254,8 @@ export async function handleFileDownload({
   }
   const { project_id, path } = parseDownloadUrl(url);
   logger.debug("conat: get file", { project_id, path, url });
-  const { explicitDownload, deleteAfterDownload } = getDownloadQueryOptions(url);
+  const { explicitDownload, deleteAfterDownload } =
+    getDownloadQueryOptions(url);
   const { fileName, contentType } = projectFileResponseName({ path, url });
   const passive = isPassiveInlineType(contentType);
   if (nonPassive != null) {
@@ -281,7 +288,9 @@ export async function handleFileDownload({
       `attachment; filename*=UTF-8''${fileNameEncoded}`,
     );
   }
-  res.setHeader("Content-type", contentType);
+  // mime.lookup gives false for a name without a known extension: never
+  // send that as the header's value.
+  res.setHeader("Content-type", contentType || "application/octet-stream");
   if (explicitDownload) {
     res.setHeader("Cache-Control", "private, no-store");
   }
@@ -327,7 +336,8 @@ export async function handleFileDownload({
       if (typeof stat.size === "number" && Number.isSafeInteger(stat.size)) {
         res.setHeader("Accept-Ranges", "bytes");
         const parsedRange = parseByteRange(
-          revalidate && !ifRangeMatches({ headers: req.headers, mtime: stat.mtime })
+          revalidate &&
+            !ifRangeMatches({ headers: req.headers, mtime: stat.mtime })
             ? undefined
             : req.headers?.range,
           stat.size,
@@ -361,7 +371,10 @@ export async function handleFileDownload({
         const etag = fileETag({ size: stat.size, mtime });
         res.setHeader("ETag", etag);
         res.setHeader("Cache-Control", "private, no-cache");
-        if (range == null && isNotModified({ headers: req.headers, etag, mtime })) {
+        if (
+          range == null &&
+          isNotModified({ headers: req.headers, etag, mtime })
+        ) {
           res.statusCode = 304;
           res.removeHeader?.("Content-Length");
           res.end();

@@ -1,4 +1,4 @@
-import { Button, Input, Modal, Select, Space, Tag, Typography } from "antd";
+import { Button, Modal, Select, Space, Tag, Typography } from "antd";
 import { AgentMemoryButton } from "@cocalc/frontend/account/agent-memory-settings";
 import { ClaudeUsageRefreshSetting } from "@cocalc/frontend/account/claude-usage-refresh-setting";
 import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
@@ -418,13 +418,6 @@ function ClaudeCredentialControl({
 
 export function HarnessRuntimeControl(props: HarnessRuntimeSummaryProps) {
   return <HarnessRuntimeSummary {...props} />;
-}
-
-export interface HarnessProfileDraft {
-  id: string;
-  revision: string;
-  executable: string;
-  args: string;
 }
 
 export function qualifiedHarnessRuntime(
@@ -1106,78 +1099,5 @@ function HarnessRuntimeSummaryContent({
         {form}
       </Modal>
     </>
-  );
-}
-
-export function harnessRuntimeFromDraft(
-  draft: HarnessProfileDraft,
-  cwd: string,
-): AcpHarnessRuntime {
-  return {
-    version: 1,
-    kind: "acp",
-    profile: parseAcpHarnessProfile({
-      version: 1,
-      kind: "acp",
-      id: draft.id.trim(),
-      revision: draft.revision.trim(),
-      executable: draft.executable.trim(),
-      args: draft.args === "" ? [] : draft.args.split("\n"),
-      cwd,
-      executionPolicy: "full-access",
-      credentialMode: "project-managed",
-    }),
-  };
-}
-
-export function HarnessProfileFields({
-  value,
-  onChange,
-  disabled,
-}: {
-  value: HarnessProfileDraft;
-  onChange: (value: HarnessProfileDraft) => void;
-  disabled?: boolean;
-}) {
-  const id = useId();
-  return (
-    <Space orientation="vertical" style={{ width: "100%" }}>
-      <Typography.Text type="secondary">
-        Experimental: an operator must enable ACP harnesses on the project host.
-        Install and configure the harness in this project first. It runs with
-        full project access and project-managed credentials. Do not put secrets
-        in these fields. Load advertised model/mode options before the first
-        turn, or use the harness configuration. {HARNESS_LIMITATIONS}
-      </Typography.Text>
-      {(
-        [
-          ["id", "Harness name"],
-          ["revision", "Installed version / revision"],
-          ["executable", "Executable (absolute project path)"],
-        ] as const
-      ).map(([key, label]) => (
-        <div key={key}>
-          <label htmlFor={`${id}-${key}`}>{label}</label>
-          <Input
-            id={`${id}-${key}`}
-            value={value[key]}
-            disabled={disabled}
-            onChange={(e) => onChange({ ...value, [key]: e.target.value })}
-          />
-        </div>
-      ))}
-      <div>
-        <label htmlFor={`${id}-args`}>
-          Arguments (one per line, no shell quoting)
-        </label>
-        <Input.TextArea
-          id={`${id}-args`}
-          value={value.args}
-          disabled={disabled}
-          rows={3}
-          onChange={(e) => onChange({ ...value, args: e.target.value })}
-        />
-      </div>
-    </Space>
   );
 }
