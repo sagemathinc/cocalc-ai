@@ -234,10 +234,29 @@ describe("bootstrap-host shell templates", () => {
     );
     expect(source).toContain(`exec sudo -Hiu "$RUNTIME_USER" bash -lc`);
     expect(source).toContain(`> "$BOOTSTRAP_ROOT/bin/podman"`);
-    expect(source).toContain(`> "$BOOTSTRAP_ROOT/bin/project-exec"`);
+    // project-exec is bootstrap.py's (installed and verified on every run
+    // that writes the helpers), not cloud-init's
+    expect(source).not.toContain(`> "$BOOTSTRAP_ROOT/bin/project-exec"`);
     expect(source).toContain(
       `$HOME/cocalc-host/bin/project-exec <project-id> pwd`,
     );
+    expect(source).toContain(
+      "root-owned /usr/local/libexec/cocalc/project-exec",
+    );
+  });
+
+  it("bootstrap.py's pinned runtime path is project-runner's", () => {
+    const pr = fs.readFileSync(
+      path.join(__dirname, "../../project-runner/run/oci-runtime.ts"),
+      "utf8",
+    );
+    const P = pr.match(/export const OCI_RUNTIME_PATH = "([^"]+)";/)?.[1];
+    expect(P).toBe("/usr/local/libexec/cocalc/crun");
+    const py = fs.readFileSync(
+      path.join(__dirname, "bootstrap/parts/main/12-point-link-at.py"),
+      "utf8",
+    );
+    expect(py).toContain(`OCI_RUNTIME_PATH = Path("${P}")`);
   });
 
   it("supports inlining the rendered bootstrap payload for ssh reconcile", () => {

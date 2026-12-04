@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True  # leave no __pycache__ beside the parts
@@ -46,6 +47,21 @@ class Identity(unittest.TestCase):
         self.assertEqual(assemble.main(["--check"]), 0)
         after = os.stat(HERE / "bootstrap.py")
         self.assertEqual(before.st_mtime_ns, after.st_mtime_ns)
+
+    def test_generated_copies_match_their_sources(self):
+        for name, source in assemble.GENERATED.items():
+            with self.subTest(name=name):
+                copy = assemble.PARTS / "embedded" / name
+                self.assertEqual(copy.read_bytes(), source.read_bytes())
+
+    def test_check_fails_on_a_stale_generated_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "pins.json"
+            source.write_bytes(b'{"crun": {}}\n')
+            with mock.patch.dict(
+                assemble.GENERATED, {"container-runtime-pins.json": source}
+            ):
+                self.assertEqual(assemble.main(["--check"]), 1)
 
 
 class Markers(unittest.TestCase):

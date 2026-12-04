@@ -1733,6 +1733,12 @@ export function registerHostCommand(
             project_host_auto_rollback_finished_at:
               row.observed_host_agent?.project_host?.last_automatic_rollback
                 ?.finished_at ?? null,
+            ...(opts.adminView
+              ? {
+                  runtime_uid_mode: row.runtime_uid_mode ?? null,
+                  oci_runtime: row.oci_runtime ?? null,
+                }
+              : {}),
           }));
         });
       },

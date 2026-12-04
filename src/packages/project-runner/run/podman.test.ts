@@ -115,6 +115,18 @@ const mockProjectHasViews = jest.fn(async () => false);
 const mockUmountProjectViews = jest.fn(async () => {});
 
 // the runtime uid monitor reads the real /proc: not in these tests
+// The pinned-runtime checks read the host's files and /proc: here they are
+// stubs (oci-runtime.test.ts tests them), recording what the start asked.
+import { OCI_RUNTIME_PATH, OciRuntimeUnavailableError } from "./oci-runtime";
+const mockRequireOciRuntime = jest.fn(async (..._args: any[]) => {});
+const mockVerifyStartedRuntime = jest.fn(async (..._args: any[]) => ({
+  matched: true,
+}));
+jest.mock("./oci-runtime", () => ({
+  ...jest.requireActual("./oci-runtime"),
+  requireOciRuntimeForStart: (...args: any[]) => mockRequireOciRuntime(...args),
+  verifyStartedRuntime: (...args: any[]) => mockVerifyStartedRuntime(...args),
+}));
 jest.mock("./runtime-uid-monitor", () => ({
   scheduleRuntimeUidCheck: jest.fn(),
 }));
@@ -156,10 +168,13 @@ jest.mock("@cocalc/conat/lro/progress", () => ({
   lroProgress: (...args: any[]) => mockLroProgress(...args),
 }));
 
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import getPort from "@cocalc/backend/get-port";
 import { mountArg } from "@cocalc/backend/podman";
 import { mount as mountRootFs } from "./rootfs";
 import { projectViewPath, runtimeUidModeReport } from "./runtime-host";
+import { PROJECT_SECCOMP_HOST_ROOT } from "./project-seccomp";
 import {
   mkdir,
   mkdtemp,
@@ -193,6 +208,24 @@ import {
 } from "./podman";
 
 describe("project-runner Podman runtime selection", () => {
+  // keep-id hosts keep exactly today's chain (the pinned runtime is only
+  // for separate hosts)
+  it("takes COCALC_PODMAN_RUNTIME as given, and default as no --runtime", async () => {
+    try {
+      process.env.COCALC_PODMAN_RUNTIME = "/opt/x/crun";
+      await expect(podmanRuntimeArgs()).resolves.toEqual([
+        "--runtime",
+        "/opt/x/crun",
+      ]);
+      process.env.COCALC_PODMAN_RUNTIME = "runc";
+      await expect(podmanRuntimeArgs()).resolves.toEqual(["--runtime", "runc"]);
+      process.env.COCALC_PODMAN_RUNTIME = "default";
+      await expect(podmanRuntimeArgs()).resolves.toEqual([]);
+    } finally {
+      delete process.env.COCALC_PODMAN_RUNTIME;
+    }
+  });
+
   it("uses crun from the active CoCalc container runtime", async () => {
     const current = await mkdtemp("/tmp/cocalc-container-runtime-");
     try {
@@ -269,7 +302,7 @@ function mockProjectStartPodman(project_id: string) {
     if (
       args[0] === "inspect" &&
       args.includes(
-        "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}",
+        "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}|{{.OCIRuntime}}",
       ) &&
       args.includes(name)
     ) {
@@ -1292,7 +1325,7 @@ describe("project-runner podman orphan fallback", () => {
 
   describe("checking that a started container is running", () => {
     const runningFormat =
-      "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}";
+      "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}|{{.OCIRuntime}}";
     let skew = 0;
     let dateNowSpy: jest.SpyInstance;
     beforeEach(() => {
@@ -1666,6 +1699,103 @@ describe("project-runner podman orphan fallback", () => {
       expect(args.some((a) => `${a}`.startsWith("--userns=keep-id"))).toBe(
         false,
       );
+    });
+
+    it("the real create argv passes the launch gate with its policy", async () => {
+      await startProject();
+      const call = mockPodman.mock.calls.find(([args]) =>
+        (args as string[]).includes("--name"),
+      )!;
+      const [mocked, opts] = call as [string[], { policy?: any }];
+      // what the mocks leave out: mountArg's --mount=... and the rootfs path
+      const args = mocked.map((a) =>
+        a === ""
+          ? "--mount=type=bind,source=/src,target=/dst,rw"
+          : a == null
+            ? "/rootfs"
+            : a,
+      );
+      const { checkPodmanLaunch } = jest.requireActual(
+        "@cocalc/backend/podman/launch-policy",
+      );
+      expect(opts.policy?.runtime).toBe(OCI_RUNTIME_PATH);
+      expect(() => checkPodmanLaunch(args, opts.policy)).not.toThrow();
+      // and the same argv with the runtime only after the image is refused
+      const i = args.indexOf("--runtime");
+      const moved = [
+        ...args.slice(0, i),
+        ...args.slice(i + 2),
+        "--runtime",
+        OCI_RUNTIME_PATH,
+      ];
+      expect(() => checkPodmanLaunch(moved, opts.policy)).toThrow(
+        /exactly the launch policy's OCI runtime/,
+      );
+    });
+
+    it("passes exactly the pinned runtime, checks it first, and verifies the start", async () => {
+      mockRequireOciRuntime.mockClear();
+      mockVerifyStartedRuntime.mockClear();
+      await startProject();
+      const args = createArgs();
+      const i = args.indexOf("--runtime");
+      expect(args[i + 1]).toBe(OCI_RUNTIME_PATH);
+      expect(args.filter((a) => a === "--runtime")).toHaveLength(1);
+      expect(mockRequireOciRuntime).toHaveBeenCalledWith(project1, {
+        mode: "separate",
+      });
+      expect(mockVerifyStartedRuntime).toHaveBeenCalledWith(
+        expect.objectContaining({ project_id: project1 }),
+      );
+    });
+
+    it.each([
+      "runtime-missing",
+      "runtime-symlink",
+      "runtime-not-regular",
+      "runtime-owner",
+      "runtime-mode",
+      "runtime-ancestor",
+      "runtime-writable",
+      "runtime-writable-unknown",
+      "runtime-digest",
+      "runtime-override",
+      "runtime-by-name",
+      "runtime-mismatch",
+      "runtime-quarantine-unreadable",
+    ] as const)(
+      "refuses before any create when the pinned runtime isn't verified (%s)",
+      async (reason) => {
+        mockRequireOciRuntime.mockImplementationOnce(async () => {
+          throw new OciRuntimeUnavailableError([reason]);
+        });
+        await expect(startProject()).rejects.toThrow(
+          "This host can't start projects right now",
+        );
+        expect(
+          mockPodman.mock.calls.some(([args]) =>
+            ["create", "run"].includes((args as string[])[0]),
+          ),
+        ).toBe(false);
+        expect(mountRootFs).not.toHaveBeenCalled();
+      },
+    );
+
+    it("after a post-start mismatch, runs no podman rm and refuses the start", async () => {
+      mockVerifyStartedRuntime.mockImplementationOnce(async () => ({
+        matched: false,
+      }));
+      await expect(startProject()).rejects.toThrow(
+        "This host can't start projects right now",
+      );
+      const afterCreate = mockPodman.mock.calls
+        .map(([args]) => args as string[])
+        .slice(
+          mockPodman.mock.calls.findIndex(
+            ([args]) => (args as string[])[0] === "create",
+          ),
+        );
+      expect(afterCreate.some((args) => args[0] === "rm")).toBe(false);
     });
 
     // A host configured for separate never starts a project as keep-id: the
@@ -2263,4 +2393,215 @@ describe("project-runner podman orphan fallback", () => {
         expect(finalizeRestoreStaging).not.toHaveBeenCalled();
     },
   );
+});
+
+// The project start's podman calls as they reach the executor: the real
+// backend wrappers (and their launch gate) run, only executeCode is replaced.
+describe("item 4: the project start at the executor boundary", () => {
+  const project1 = "11111111-1111-4111-8111-111111111111";
+  const name = `project-${project1}`;
+  const home = `/tmp/project-${project1}`;
+  const actual = jest.requireActual("@cocalc/backend/podman");
+  const gate = jest.requireActual("@cocalc/backend/podman/launch-policy");
+  // every executeCode call (podman directly, or through a launcher, whose
+  // own argv prefixes podman's)
+  const executorCalls = () =>
+    mockExecuteCode.mock.calls
+      .map(([o]) => o)
+      .map((o) => ({
+        command: o.command,
+        args: o.args as string[],
+        env: o.env,
+      }))
+      // as JSON stores it (an undefined argument becomes null)
+      .map((c) => JSON.parse(JSON.stringify(c)));
+  // the podman argv inside a call (after a launcher's prefix)
+  // (a launcher runs `bash -c <script> <$0> <params...> <podman argv...>`;
+  // its params are ids and numbers, so podman's argv starts at the first
+  // podman word)
+  const PODMAN_FIRST = new Set(["--runtime", "create", "start", "exec", "run"]);
+  const podmanArgv = (c: { command: string; args: string[] }): string[] => {
+    if (c.command === "podman") return c.args;
+    if (c.command !== "bash") return [];
+    const i = c.args.findIndex((a, j) => j >= 3 && PODMAN_FIRST.has(a));
+    return i >= 0 ? c.args.slice(i) : [];
+  };
+  const answer = async ({ args }: { args: string[] }) => {
+    // the pinned runtime, when set, comes first: answer by the verb
+    const a = args[0] === "--runtime" ? args.slice(2) : args;
+    if (
+      a[0] === "inspect" &&
+      a.some((x) =>
+        x.startsWith(
+          "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}",
+        ),
+      )
+    )
+      return { stdout: "true|4242|4241|\n", stderr: "", exit_code: 0 };
+    if (a[0] === "inspect" && a.includes("{{.State.Pid}}"))
+      return { stdout: "4242\n", stderr: "", exit_code: 0 };
+    if (a[0] === "ps" && a.includes("{{.Names}} {{.State}}"))
+      return { stdout: `${name} running\n`, stderr: "", exit_code: 0 };
+    return { stdout: "", stderr: "", exit_code: 0 };
+  };
+
+  // The fixture's host: Podman's default runtime for the create, and a
+  // project bundle at bundle/index.js. (The runner's own host differs: CI
+  // has /usr/bin/crun and no /opt/cocalc/project-bundles.)
+  let bundlesRoot = "";
+  const savedEnv = {
+    COCALC_PODMAN_RUNTIME: process.env.COCALC_PODMAN_RUNTIME,
+    COCALC_PROJECT_BUNDLES: process.env.COCALC_PROJECT_BUNDLES,
+  };
+  beforeAll(async () => {
+    bundlesRoot = await mkdtemp("/tmp/cocalc-executor-bundles-");
+    await mkdir(join(bundlesRoot, "current", "bundle"), { recursive: true });
+    await writeFile(join(bundlesRoot, "current", "bundle", "index.js"), "");
+  });
+  afterAll(async () => {
+    await rm(bundlesRoot, { recursive: true, force: true });
+  });
+  // the seccomp profile's host path is under the runner's tmpdir()
+  const hostIndependent = (calls: any[]) =>
+    JSON.parse(
+      JSON.stringify(calls)
+        .split(PROJECT_SECCOMP_HOST_ROOT)
+        .join("/tmp/cocalc-project-seccomp"),
+    );
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    process.env.COCALC_PODMAN_RUNTIME = "default";
+    process.env.COCALC_PROJECT_BUNDLES = bundlesRoot;
+    mockUnmountAll.mockResolvedValue(undefined);
+    mockFileServerClient.mockReturnValue({
+      beginRestoreStaging: jest.fn(async () => null),
+    });
+    mockGetConmonContainerProcessLists.mockResolvedValue(new Map());
+    mockGetConmonContainerProcesses.mockResolvedValue(new Map());
+    // the defaults (earlier tests set other limits)
+    mockPodmanLimits.mockResolvedValue([]);
+    mockProjectCgroupLimitsFromPodmanArgs.mockReturnValue({
+      memory_max: "max",
+      memory_high: "max",
+      memory_low: "0",
+      memory_swap_max: "max",
+      pids_max: "max",
+      cpu_max_quota: "max",
+      cpu_max_period: "100000",
+      cpu_weight: "100",
+      io_weight: "100",
+    });
+    // podman() is the real wrapper here
+    mockPodman.mockImplementation((args: string[], opts: any) =>
+      actual.podman(args, opts),
+    );
+    (mountRootFs as jest.Mock).mockResolvedValue(`/tmp/rootfs-${project1}`);
+    mockExecuteCode.mockImplementation(answer);
+    processKillSpy = jest.spyOn(process, "kill").mockImplementation(() => true);
+  });
+  afterEach(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v == null) delete process.env[k];
+      else process.env[k] = v;
+    }
+    processKillSpy.mockRestore();
+    gate.setPodmanPinnedRuntime(undefined);
+    mockPodman.mockReset();
+    mockPodman.mockResolvedValue({ stdout: "" });
+    mockExecuteCode.mockReset();
+    mockExecuteCode.mockResolvedValue({ stdout: "", exit_code: 0 });
+  });
+
+  it("keep-id: every podman argv and env is byte-identical to main's", async () => {
+    await start({
+      project_id: project1,
+      localPath: async () => ({ home }),
+      config: { image: "docker.io/library/ubuntu:latest" },
+    });
+    const calls = hostIndependent(executorCalls());
+    const fixture = join(
+      __dirname,
+      "fixtures",
+      "project-start-executor-keepid-main.json",
+    );
+    // The fixture is this test's capture on main (92e0e538), unchanged. The
+    // one difference this branch makes on a keep-id host is a read: the
+    // post-start inspect also asks for .OCIRuntime (the report's observation).
+    // The create, the start and every other call are byte-identical.
+    const MAIN_INSPECT =
+      "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}";
+    const THIS_INSPECT = `${MAIN_INSPECT}|{{.OCIRuntime}}`;
+    let differences = 0;
+    const asOnMain = calls.map((c: { args: string[] }) => {
+      if (!c.args.includes(THIS_INSPECT)) return c;
+      differences++;
+      return {
+        ...c,
+        args: c.args.map((a) => (a === THIS_INSPECT ? MAIN_INSPECT : a)),
+      };
+    });
+    if (process.env.RECORD_EXECUTOR_FIXTURE === "1")
+      writeFileSync(fixture, JSON.stringify(calls, null, 2) + "\n");
+    expect(asOnMain).toEqual(JSON.parse(readFileSync(fixture, "utf8")));
+    expect(differences).toBe(1);
+    expect(JSON.stringify(calls)).not.toContain(OCI_RUNTIME_PATH);
+  });
+
+  it("separate: exactly one global --runtime P reaches the executor for the start, and the create takes P from its policy", async () => {
+    const previousMode = process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+    process.env.COCALC_PROJECT_RUNTIME_UID_MODE = "separate";
+    // as oci-runtime.ts does at import on a separate host
+    gate.setPodmanPinnedRuntime(OCI_RUNTIME_PATH);
+    mockRuntimeIdentity = {
+      mode: "separate",
+      uid: 1073741824,
+      gid: 1073741824,
+      usernsArgs: ["--uidmap=0:1:2001", "--uidmap=2001:4194305:1"],
+      status: { configured: "separate", effective: "separate" },
+    };
+    mockViewSources = {
+      home,
+      secrets: projectSecretsHostPath(project1),
+      "browser-run": projectBrowserRunHostPath(project1),
+    };
+    mockMountinfo =
+      "22 1 8:1 / / rw,nosuid,nodev,relatime shared:1 - ext4 /dev/sda1 rw";
+    mockMountProjectView.mockImplementation(async ({ project_id, kind }) =>
+      projectViewPath(project_id, kind),
+    );
+    mockProjectHasViews.mockResolvedValue(false);
+    try {
+      await start({
+        project_id: project1,
+        localPath: async () => ({ home }),
+        config: { image: "docker.io/library/ubuntu:latest" },
+      });
+      const calls = executorCalls().map((c) => ({ ...c, argv: podmanArgv(c) }));
+      const startCalls = calls.filter((c) => c.argv.includes("start"));
+      expect(startCalls.map((c) => c.argv)).toEqual([
+        ["--runtime", OCI_RUNTIME_PATH, "start", name],
+      ]);
+      const creates = calls.filter((c) => c.argv[0] === "create");
+      expect(creates).toHaveLength(1);
+      const create = creates[0].argv;
+      // the create's own --runtime (from its policy), once, and no global one
+      expect(create[0]).toBe("create");
+      expect(create.filter((a) => a === "--runtime")).toHaveLength(1);
+      expect(create[create.indexOf("--runtime") + 1]).toBe(OCI_RUNTIME_PATH);
+      // no other call carries a global --runtime
+      for (const c of calls)
+        if (c.argv[0] === "--runtime")
+          expect(["start", "exec"]).toContain(c.argv[2]);
+      // the env is the wrapper's, unchanged by the pin
+      for (const c of startCalls) expect(c.env).toEqual(creates[0].env);
+    } finally {
+      if (previousMode == null)
+        delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+      else process.env.COCALC_PROJECT_RUNTIME_UID_MODE = previousMode;
+      mockRuntimeIdentity = undefined;
+      mockViewSources = undefined;
+      mockMountinfo = undefined;
+    }
+  });
 });

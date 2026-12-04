@@ -60,7 +60,12 @@ const INVENTORY: Record<string, { verbs: string[]; why: string }> = {
 };
 
 // Argvs that start with a gated word but are not podman, by file.
-const NOT_PODMAN: Record<string, { verbs: string[]; why: string }> = {};
+const NOT_PODMAN: Record<string, { verbs: string[]; why: string }> = {
+  "project-runner/run/oci-runtime.ts": {
+    verbs: ["exec"],
+    why: "conmon's option table (its --exec option), not a podman argv",
+  },
+};
 
 // Every place that can start a process (a reference to child_process or
 // node-pty, however imported or aliased), by file: a new one fails here until
@@ -72,6 +77,9 @@ const PROCESS_MODULES = new Set([
   "node-pty",
 ]);
 const PROCESS_INVENTORY: Record<string, number> = {
+  // the pidfd kill helper (/usr/bin/python3, as the runtime user) of a
+  // post-start runtime mismatch: the only spawn site PR 2 adds
+  "project-runner/run/oci-runtime.ts": 1,
   "backend/bash.ts": 2,
   "backend/computers/exec.ts": 1,
   "backend/conat/persist-durability.ts": 1,
@@ -222,6 +230,10 @@ const PODMAN_LITERALS: Record<string, { count: number; why: string }> = {
   "project-runner/run/runtime-backend.ts": {
     count: 5,
     why: "the runtime mode's name, not a command",
+  },
+  "project-runner/run/runtime-uid-monitor.ts": {
+    count: 1,
+    why: "a dynamic import of ./podman (podmanRuntimeArgs, for the keep-id OCI runtime report), not a command",
   },
   "project-runner/run/sandbox-exec.ts": {
     count: 1,

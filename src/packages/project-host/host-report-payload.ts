@@ -47,6 +47,7 @@ export interface HostReportMetadataInput {
   bees: unknown;
   host_integrity: unknown;
   runtime_uid_mode: unknown;
+  oci_runtime: unknown;
   observed_components: unknown;
   rootfs_scanner: unknown;
   software: { project_host?: string } & Record<string, unknown>;
@@ -86,6 +87,9 @@ export function buildHostReportMetadata(input: HostReportMetadataInput) {
     // separate uid), why, whether sidecars follow yet, and whether the
     // daemon state stayed private after a separate start.
     runtime_uid_mode: input.runtime_uid_mode,
+    // the pinned OCI runtime on a separate host (path, digest, preflight
+    // and the last start's conmon check); on keep-id what Podman was given
+    oci_runtime: input.oci_runtime,
     observed_components: input.observed_components,
     rootfs_scanner: input.rootfs_scanner,
     software: input.software,

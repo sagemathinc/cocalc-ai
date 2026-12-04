@@ -39,6 +39,7 @@ const HOST_REPORTED_METADATA: Record<string, readonly Kind[]> = {
   agent_rpc_report: ["object"],
   software: ["object"],
   runtime_uid_mode: ["object"],
+  oci_runtime: ["object"],
   host_integrity: ["object"],
   runtime_health: ["object"],
   bootstrap_lifecycle: ["object"],

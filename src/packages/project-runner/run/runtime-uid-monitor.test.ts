@@ -3,8 +3,18 @@ import {
   isSideContainerName,
   serialRunner,
   pastaBinaries,
+  containerExists,
+  containerScanner,
+  listRunningProjectContainers,
+  scanRunningContainersNow,
   stopLeftoverSideContainers,
 } from "./runtime-uid-monitor";
+import { ociRuntimeContainerState, resetOciRuntimeScan } from "./oci-runtime";
+
+jest.mock("@cocalc/backend/podman", () => ({
+  ...jest.requireActual("@cocalc/backend/podman"),
+  podman: jest.fn(async () => ({ stdout: "", stderr: "", exit_code: 0 })),
+}));
 
 const P = "11111111-2222-4333-8444-555555555555";
 
@@ -135,5 +145,111 @@ describe("completeScan", () => {
       scans: 1,
     });
     expect(scan).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the running project containers' scan", () => {
+  const saved = process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+  afterEach(() => {
+    if (saved == null) delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+    else process.env.COCALC_PROJECT_RUNTIME_UID_MODE = saved;
+  });
+
+  it("separate: a failed first listing leaves the inventory unknown and does not use up the startup phase", async () => {
+    process.env.COCALC_PROJECT_RUNTIME_UID_MODE = "separate";
+    resetOciRuntimeScan();
+    const ok = await scanRunningContainersNow("startup", {
+      list: async () => {
+        throw Error("podman ps failed");
+      },
+    });
+    expect(ok).toBe(false);
+    expect(ociRuntimeContainerState().scanned).toBe(false);
+    const phases: string[] = [];
+    const results = [false, true, true];
+    const scan = containerScanner(async (phase) => {
+      phases.push(phase);
+      return results.shift()!;
+    });
+    await scan();
+    await scan();
+    await scan();
+    expect(phases).toEqual(["startup", "startup", "periodic"]);
+  });
+
+  it("separate: a failed listing after a good scan makes the inventory unknown again (refused)", async () => {
+    process.env.COCALC_PROJECT_RUNTIME_UID_MODE = "separate";
+    resetOciRuntimeScan();
+    expect(
+      await scanRunningContainersNow("startup", { list: async () => [] }),
+    ).toBe(true);
+    expect(ociRuntimeContainerState()).toMatchObject({
+      scanned: true,
+      unknown: 0,
+    });
+    expect(
+      await scanRunningContainersNow("periodic", {
+        list: async () => {
+          throw Error("podman inspect failed");
+        },
+      }),
+    ).toBe(false);
+    expect(ociRuntimeContainerState().scanned).toBe(false);
+  });
+
+  it("keep-id: no scan at all (podman is never asked)", async () => {
+    delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+    const podman = jest.requireMock("@cocalc/backend/podman").podman;
+    podman.mockClear();
+    await scanRunningContainersNow("startup");
+    await scanRunningContainersNow("periodic");
+    expect(podman).not.toHaveBeenCalled();
+  });
+});
+
+describe("item 2: listing running project containers fails closed", () => {
+  const ps = { stdout: "project-a\nproject-b\nproject-c\nproject-d\n" };
+  it("only podman's own answers (not running; exists = 1) drop a container; errors keep it with unknown pids", async () => {
+    const run = jest.fn(async (args: string[]) => {
+      if (args[0] === "ps") return ps;
+      const name = args[args.length - 1];
+      if (name === "project-a") return { stdout: "true|600|500\n" };
+      if (name === "project-b") return { stdout: "false|0|0\n" };
+      if (name === "project-c") throw Error("inspect failed");
+      if (name === "project-d") throw Error("inspect timed out");
+      return { stdout: "" };
+    });
+    const exists = jest.fn(async (name: string) =>
+      name === "project-c" ? false : undefined,
+    );
+    expect(await listRunningProjectContainers({ run, exists })).toEqual([
+      { name: "project-a", init_pid: 600, conmon_pid: 500 },
+      { name: "project-d", init_pid: 0, conmon_pid: 0 },
+    ]);
+  });
+
+  it("unparseable pids are kept as 0 (unknown to the judge)", async () => {
+    const run = async (args: string[]) =>
+      args[0] === "ps" ? { stdout: "project-a\n" } : { stdout: "true|x|\n" };
+    expect(
+      await listRunningProjectContainers({ run, exists: async () => false }),
+    ).toEqual([{ name: "project-a", init_pid: 0, conmon_pid: 0 }]);
+  });
+
+  it("container exists: 0 is true, 1 is false, anything else (or a throw) is no evidence", async () => {
+    expect(await containerExists("x", async () => ({ exit_code: 0 }))).toBe(
+      true,
+    );
+    expect(await containerExists("x", async () => ({ exit_code: 1 }))).toBe(
+      false,
+    );
+    expect(
+      await containerExists("x", async () => ({ exit_code: 125 })),
+    ).toBeUndefined();
+    expect(
+      await containerExists("x", async () => {
+        throw Error("boom");
+      }),
+    ).toBeUndefined();
   });
 });

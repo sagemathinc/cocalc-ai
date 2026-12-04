@@ -1,0 +1,157 @@
+[
+  {
+    "name": "valid",
+    "valid": true,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "valid: root, uid 0",
+    "valid": true,
+    "record": "v2 root 0 0 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "valid: underscore and dash in the name, the largest uid",
+    "valid": true,
+    "record": "v2 _svc-1 4294967294 7 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "no final newline",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  {
+    "name": "two lines",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nv2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "trailing space",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \n"
+  },
+  {
+    "name": "double space",
+    "valid": false,
+    "record": "v2 cocalc-host  2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "extra field",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef x\n"
+  },
+  {
+    "name": "missing field",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec\n"
+  },
+  {
+    "name": "the old version (a home, not the helper)",
+    "valid": false,
+    "record": "v1 ubuntu 1000 1000 /home/ubuntu 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "unknown version",
+    "valid": false,
+    "record": "v3 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "uppercase name",
+    "valid": false,
+    "record": "v2 Cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "name too long",
+    "valid": false,
+    "record": "v2 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "uid leading zero",
+    "valid": false,
+    "record": "v2 cocalc-host 02000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "uid overflow",
+    "valid": false,
+    "record": "v2 cocalc-host 4294967295 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "gid not decimal",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2e3 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "another helper path",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /home/ubuntu/cocalc-host/bin/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "the helper path with a space",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/co calc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "the helper path with a tab",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project\texec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "the helper path with a control byte",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project\u0001exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "the helper path with a non-ASCII byte",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-éxec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "the helper path relative",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "the helper path is /",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 / 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "the helper path with a trailing slash",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec/ 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "the helper path with //",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local//libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "the helper path with ..",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/../cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "the helper path with .",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/./cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "uppercase sha",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\n"
+  },
+  {
+    "name": "short sha",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /usr/local/libexec/cocalc/project-exec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n"
+  },
+  {
+    "name": "oversized",
+    "valid": false,
+    "record": "v2 cocalc-host 2000 2000 /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  },
+  {
+    "name": "empty",
+    "valid": false,
+    "record": ""
+  }
+]

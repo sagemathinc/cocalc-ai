@@ -8,19 +8,34 @@ Keeps the host's runtime uid state current without waiting for a project
 start: at daemon startup, every minute, and after each project start or
 stop, it evaluates the configured mode (the decision a start would make) and
 runs the self-check over the host's processes (runtime-uid-check.ts). The
-heartbeat reports both.
+heartbeat reports both. It also checks the pinned OCI runtime then
+(oci-runtime.ts), so a separate host reports a wrong runtime before any
+project starts.
 
 At daemon startup on a host configured for separate (or misconfigured), side
 containers left from an earlier mode are stopped: they would run project
-code as the host-services uid. Projects are never stopped here; they are left
-to the operator's drain (see the transition label in runtime-host.ts).
+code as the host-services uid. On a separate host every running project
+container is then judged like a start (oci-runtime.ts scanRunningContainers):
+at startup the ones not shown to run the pinned runtime are stopped (without
+running any runtime); at each evaluation a definite mismatch is held and
+stopped as after a start, and an unknown one keeps the host from starting
+projects until it resolves. The operator still drains before a mode switch
+(see the transition label in runtime-host.ts); this is the backstop.
 */
 
 import { join } from "node:path";
 import getLogger from "@cocalc/backend/logger";
 import { configuredContainerRuntimeCurrent } from "@cocalc/backend/podman/env";
-import { podman } from "@cocalc/backend/podman";
+import { executePodman, podman } from "@cocalc/backend/podman";
 import { SHARED_BROWSER_APP_ID } from "@cocalc/util/shared-browser";
+import {
+  evaluateOciRuntime,
+  markOciRuntimeScanUnknown,
+  REAL_POST_START_DEPS,
+  scanRunningContainers,
+  type PostStartDeps,
+  type RunningContainer,
+} from "./oci-runtime";
 import { hostRuntimeUidMode } from "./podman-launch";
 import {
   noteRuntimeUidCheck,
@@ -141,6 +156,118 @@ export async function evaluateRuntimeUidMode(): Promise<void> {
   }
 }
 
+/** Check the OCI runtime (preflight, or the keep-id report); never throws. */
+export async function evaluateOciRuntimeNow(): Promise<void> {
+  try {
+    const { state } = hostRuntimeUidMode();
+    await evaluateOciRuntime({
+      mode: state,
+      // what a keep-id start would pass (podman.ts imports this module)
+      keepIdArgs: async () =>
+        await (await import("./podman")).podmanRuntimeArgs(),
+    });
+  } catch (err) {
+    logger.warn("evaluating the OCI runtime failed", { err: `${err}` });
+  }
+}
+
+/** The host's running project containers with their init and conmon pids
+ * (ps and inspect only: both run even while a container is quarantined). */
+export async function listRunningProjectContainers({
+  run = podman,
+  exists = containerExists,
+}: {
+  run?: (
+    args: string[],
+    opts: { timeout: number },
+  ) => Promise<{ stdout?: string }>;
+  exists?: (name: string) => Promise<boolean | undefined>;
+} = {}): Promise<RunningContainer[]> {
+  const { stdout } = await run(
+    ["ps", "--filter", "name=^project-", "--format", "{{.Names}}"],
+    { timeout: 30 },
+  );
+  const names = `${stdout ?? ""}`
+    .split("\n")
+    .map((x) => x.trim())
+    .filter((x) => x.startsWith("project-"));
+  const out: RunningContainer[] = [];
+  for (const name of names) {
+    let pids = "";
+    try {
+      pids = `${
+        (
+          await run(
+            [
+              "inspect",
+              "--format",
+              "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}",
+              name,
+            ],
+            { timeout: 30 },
+          )
+        ).stdout ?? ""
+      }`.trim();
+    } catch {
+      // Gone meanwhile only if podman says so (exists: 1). Any other answer
+      // is no evidence: the container is listed with unknown pids (0), and
+      // the judge reports it unknown.
+      if ((await exists(name)) === false) continue;
+      out.push({ name, init_pid: 0, conmon_pid: 0 });
+      continue;
+    }
+    const [running, init, conmon] = pids.split("|");
+    // podman's own answer that it no longer runs
+    if (running === "false") continue;
+    // anything else unreadable is kept with pid 0: the judge reports it unknown
+    const pid = (x: string | undefined) =>
+      running === "true" && x != null && /^\d+$/.test(x) ? Number(x) : 0;
+    out.push({ name, init_pid: pid(init), conmon_pid: pid(conmon) });
+  }
+  return out;
+}
+
+/** `podman container exists`: true (0), false (1), or undefined for any
+ * other result (an error is not evidence either way). */
+export async function containerExists(
+  name: string,
+  run: (args: string[]) => Promise<{ exit_code?: number }> = async (args) =>
+    await executePodman(args, { timeout: 30, err_on_exit: false }),
+): Promise<boolean | undefined> {
+  try {
+    const { exit_code } = await run(["container", "exists", name]);
+    return exit_code === 0 ? true : exit_code === 1 ? false : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Judge the running project containers of a separate host; never throws.
+ * A failed listing or judge makes the inventory unknown (the host refuses
+ * starts) and returns false, so the startup phase is not used up by it. */
+export async function scanRunningContainersNow(
+  phase: "startup" | "periodic",
+  {
+    list = listRunningProjectContainers,
+    deps = REAL_POST_START_DEPS,
+  }: {
+    list?: () => Promise<RunningContainer[]>;
+    deps?: () => PostStartDeps;
+  } = {},
+): Promise<boolean> {
+  if (hostRuntimeUidMode().state !== "separate") return true;
+  try {
+    await scanRunningContainers({ phase, list, deps: deps() });
+    return true;
+  } catch (err) {
+    markOciRuntimeScanUnknown();
+    logger.warn("judging the running project containers failed", {
+      err: `${err}`,
+    });
+    return false;
+  }
+}
+
 /** Stop side containers left from an earlier mode (daemon startup only). */
 export async function stopLeftoverSideContainers({
   list = async () =>
@@ -204,8 +331,25 @@ export function serialRunner(run: () => Promise<void>): () => Promise<void> {
 
 let timer: ReturnType<typeof setInterval> | undefined;
 
+/** The startup scan until one completes, then the periodic one. */
+export function containerScanner(
+  scan: (
+    phase: "startup" | "periodic",
+  ) => Promise<boolean> = scanRunningContainersNow,
+): () => Promise<void> {
+  let startupScanned = false;
+  return async () => {
+    if (await scan(startupScanned ? "periodic" : "startup"))
+      startupScanned = true;
+  };
+}
+
+const scanContainers = containerScanner();
 const tick = serialRunner(async () => {
   await evaluateRuntimeUidMode();
+  // before the evaluation, so the report and the start gate see its result
+  await scanContainers();
+  await evaluateOciRuntimeNow();
   await runRuntimeUidCheck();
 });
 

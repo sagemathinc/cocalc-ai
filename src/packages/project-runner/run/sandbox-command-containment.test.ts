@@ -1,4 +1,8 @@
 import { mintPodmanLaunchPolicy } from "@cocalc/backend/podman/launch-policy-mint";
+import {
+  PodmanLaunchRefused,
+  setPodmanPinnedRuntime,
+} from "@cocalc/backend/podman/launch-policy";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import {
@@ -445,5 +449,43 @@ test("contained Podman cannot move itself into the user's systemd session", () =
   expect(containedPodmanEnv()).toEqual({
     PATH: "/usr/bin",
     DBUS_SESSION_BUS_ADDRESS: "unix:path=/dev/null/cocalc-no-user-bus",
+  });
+});
+
+describe("off keep-id, a managed exec is refused before the helper runs", () => {
+  const saved = process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+  afterEach(() => {
+    if (saved == null) delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+    else process.env.COCALC_PROJECT_RUNTIME_UID_MODE = saved;
+    setPodmanPinnedRuntime(undefined);
+  });
+  const run = () =>
+    runContainedSandboxCommand({
+      project_id: "00000000-0000-4000-8000-000000000001",
+      args: ["exec", "project-fixture", "command"],
+      policy: execPolicy("project-fixture"),
+      signal: new AbortController().signal,
+      timeoutMs: 10000,
+      onOutput: jest.fn(),
+    });
+
+  it.each(["separate", "invalid-mode"])("mode %s", (mode) => {
+    process.env.COCALC_PROJECT_RUNTIME_UID_MODE = mode;
+    expect(run).toThrow(PodmanLaunchRefused);
+    expect(run).toThrow("Managed commands are not available on this host yet.");
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it("a pinned runtime refuses it too (the helper can't carry the pin)", () => {
+    delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+    setPodmanPinnedRuntime("/usr/local/libexec/cocalc/crun");
+    expect(run).toThrow(PodmanLaunchRefused);
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it("keep-id with no pin runs the helper as before", () => {
+    delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+    fixture();
+    expect(mockSpawn.mock.calls[0][0]).toBe("sudo");
   });
 });

@@ -14,6 +14,12 @@ Only the gate mints policies (./launch-policy-mint.ts; a structural test
 checks that nothing else imports it).
 */
 
+import {
+  parsePodmanCreatePrefix,
+  PODMAN_ROOT_BOOLEAN_OPTIONS,
+  PODMAN_ROOT_VALUE_OPTIONS,
+} from "./create-options";
+
 export type PodmanLaunchVerb = "create" | "run" | "exec" | "build";
 
 export const PODMAN_LAUNCH_VERBS: readonly PodmanLaunchVerb[] = [
@@ -47,6 +53,9 @@ export class PodmanLaunchPolicy {
   readonly usernsArgs: readonly string[];
   // exec: the container it may target
   readonly container?: string;
+  // create/run: the one OCI runtime the container must get ("--runtime P",
+  // an absolute path), when the gate pins it
+  readonly runtime?: string;
 
   constructor(
     token: symbol,
@@ -55,6 +64,7 @@ export class PodmanLaunchPolicy {
       verb: PodmanLaunchVerb;
       usernsArgs: readonly string[];
       container?: string;
+      runtime?: string;
     },
   ) {
     if (token !== MINT) {
@@ -64,6 +74,7 @@ export class PodmanLaunchPolicy {
     this.verb = opts.verb;
     this.usernsArgs = Object.freeze([...opts.usernsArgs]);
     this.container = opts.container;
+    this.runtime = opts.runtime;
     Object.freeze(this);
     MINTED.add(this);
   }
@@ -123,6 +134,33 @@ export class PodmanLaunchRefused extends Error {
 // be read as the verb, and several change what podman runs (--module,
 // --connection, --url, ...). Each takes a value, attached or as the next word.
 const GLOBAL_OPTIONS_ALLOWED = new Set(["--log-level"]);
+
+// A separate host's pinned OCI runtime (project-runner's oci-runtime.ts).
+// Podman puts the runtime of the invocation that STARTS a container, or runs
+// an exec in one, into that process's cleanup command, not the runtime the
+// container was created with. So those verbs carry "--runtime P" as a global
+// option too: added by the wrappers, and the only global --runtime allowed.
+let pinnedRuntime: string | undefined;
+const PINNED_RUNTIME_VERBS = new Set([
+  "start",
+  "container start",
+  "exec",
+  "container exec",
+]);
+
+/** Set (separate hosts) or clear the pinned runtime. */
+export function setPodmanPinnedRuntime(path: string | undefined): void {
+  pinnedRuntime = path;
+}
+
+/** args with "--runtime P" in front when the pin applies to their verb. */
+export function withPinnedRuntime(args: readonly string[]): string[] {
+  if (pinnedRuntime == null) return [...args];
+  const { key, badOption, runtimes } = parsePodmanVerb(args);
+  if (badOption != null || runtimes.length > 0) return [...args];
+  if (key == null || !PINNED_RUNTIME_VERBS.has(key)) return [...args];
+  return ["--runtime", pinnedRuntime, ...args];
+}
 
 // Verbs grouped under a first word ("container run", "image build", ...).
 const VERB_GROUPS = new Set([
@@ -211,28 +249,38 @@ interface ParsedVerb {
   index: number;
   // a leading option that isn't allowed
   badOption?: string;
+  // the values of global --runtime options (see withPinnedRuntime)
+  runtimes: string[];
 }
 
 /** The verb of a podman argv, after the allowed global options. */
 export function parsePodmanVerb(args: readonly string[]): ParsedVerb {
+  const runtimes: string[] = [];
   let i = 0;
   while (i < args.length && args[i].startsWith("-")) {
     const arg = args[i];
     const name = arg.split("=")[0];
     if (args.length === 1 && arg === "--version")
-      return { key: "version", index: 0 };
-    if (!GLOBAL_OPTIONS_ALLOWED.has(name)) return { index: i, badOption: name };
+      return { key: "version", index: 0, runtimes };
+    // only "--runtime P" as two words: checked against the pin by the gate
+    if (arg === "--runtime" && i + 1 < args.length) {
+      runtimes.push(args[i + 1]);
+      i += 2;
+      continue;
+    }
+    if (!GLOBAL_OPTIONS_ALLOWED.has(name))
+      return { index: i, badOption: name, runtimes };
     i += arg.includes("=") ? 1 : 2;
   }
   const first = args[i];
-  if (first == null) return { index: i };
+  if (first == null) return { index: i, runtimes };
   if (VERB_GROUPS.has(first)) {
     const sub = args[i + 1];
     return sub == null || sub.startsWith("-")
-      ? { key: first, index: i }
-      : { key: `${first} ${sub}`, index: i + 1 };
+      ? { key: first, index: i, runtimes }
+      : { key: `${first} ${sub}`, index: i + 1, runtimes };
   }
-  return { key: first, index: i };
+  return { key: first, index: i, runtimes };
 }
 
 /** The verb of a podman argv ("container run" counts as "run"), if gated. */
@@ -389,6 +437,35 @@ function isUsernsFlag(arg: string): boolean {
   return false;
 }
 
+// Containers stopped after their OCI runtime failed the check
+// (project-runner's oci-runtime.ts). podman stop, kill, rm or start would
+// run the runtime Podman recorded for one, and so could whatever reaches it
+// another way: --latest, --cidfile, its id, --all, a prune, system migrate.
+// So while any is quarantined, or the quarantine can't be read or written
+// ("unknown"), every podman call is refused host-wide except these, which
+// only read Podman's own state.
+const QUARANTINE_READ_ONLY = new Set(["ps", "inspect", "logs"]);
+let quarantined: readonly string[] = [];
+let quarantineUnknown = false;
+
+/** Set the quarantined containers (see above); unknown refuses the same. */
+export function setPodmanQuarantine(
+  names: Iterable<string>,
+  { unknown = false }: { unknown?: boolean } = {},
+): void {
+  quarantined = [...names];
+  quarantineUnknown = unknown;
+}
+
+function checkQuarantine(key: string | undefined) {
+  if (quarantined.length === 0 && !quarantineUnknown) return;
+  if (key != null && QUARANTINE_READ_ONLY.has(key)) return;
+  throw new PodmanLaunchRefused(
+    "container-quarantined",
+    "podman: a container was stopped after an OCI runtime mismatch; until an operator clears it only ps, inspect and logs run",
+  );
+}
+
 /**
  * Throws unless args may run with policy: a gated verb needs a policy for
  * that verb, and the only user namespace flags allowed are the policy's own,
@@ -405,6 +482,20 @@ export function checkPodmanLaunch(
       `podman: the global option ${parsed.badOption} is not allowed`,
     );
   }
+  if (
+    parsed.runtimes.length > 0 &&
+    (pinnedRuntime == null ||
+      parsed.runtimes.length !== 1 ||
+      parsed.runtimes[0] !== pinnedRuntime ||
+      parsed.key == null ||
+      !PINNED_RUNTIME_VERBS.has(parsed.key))
+  ) {
+    throw new PodmanLaunchRefused(
+      "global-option",
+      "podman: the global option --runtime is not allowed",
+    );
+  }
+  checkQuarantine(parsed.key);
   const verb = parsed.key == null ? undefined : LAUNCH_VERBS[parsed.key];
   if (verb == null) {
     if (parsed.key == null || !NON_LAUNCH_VERBS.has(parsed.key)) {
@@ -479,6 +570,36 @@ export function checkPodmanLaunch(
       throw new PodmanLaunchRefused(
         "userns-placement",
         "podman: the launch policy's user namespace flags must come before the image or container",
+      );
+    }
+  }
+  // A pinned runtime: exactly one --runtime among the options before the
+  // image (the global ones before the verb allow only --log-level), with
+  // exactly that value (an absolute path, never a name). What follows the
+  // image is the container's command and never counts. A prefix that can't
+  // be read exactly, or another root flag there that changes what Podman
+  // runs (--conmon, --runtime-flag, --root, ...), is refused.
+  if (policy.runtime != null && (verb === "create" || verb === "run")) {
+    const prefix = parsePodmanCreatePrefix(args, parsed.index + 1, verb);
+    const values = (prefix?.options ?? [])
+      .filter((o) => o.name === "--runtime")
+      .map((o) => o.value);
+    const otherRoot = (prefix?.options ?? []).some(
+      (o) =>
+        o.name !== "--runtime" &&
+        o.name !== "--log-level" &&
+        (PODMAN_ROOT_VALUE_OPTIONS.includes(o.name) ||
+          PODMAN_ROOT_BOOLEAN_OPTIONS.includes(o.name)),
+    );
+    if (
+      prefix == null ||
+      otherRoot ||
+      values.length !== 1 ||
+      values[0] !== policy.runtime
+    ) {
+      throw new PodmanLaunchRefused(
+        "runtime-not-from-policy",
+        "podman: the container must get exactly the launch policy's OCI runtime",
       );
     }
   }

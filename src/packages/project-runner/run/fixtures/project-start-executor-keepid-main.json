@@ -1,0 +1,102 @@
+[
+  {
+    "command": "bash",
+    "args": [
+      "-c",
+      "set -euo pipefail\nsudo -n /usr/local/sbin/cocalc-runtime-storage prepare-project-startup-cgroup \"$1\" \"$$\"\nshift\nexec /usr/bin/ionice -c 2 -n 0 podman \"$@\"",
+      "cocalc-project-podman-create",
+      "11111111-1111-4111-8111-111111111111",
+      "create",
+      "--cgroups=disabled",
+      "--userns=keep-id:uid=2001,gid=2001",
+      "--user",
+      "0:0",
+      "--security-opt",
+      "seccomp=/tmp/cocalc-project-seccomp/cocalc-project-9e75b898fe261435.json",
+      "--label",
+      "project_id=11111111-1111-4111-8111-111111111111",
+      "--label",
+      "role=project",
+      "--replace",
+      "--network=pasta:--map-gw",
+      "-p",
+      "127.0.0.1:12345:22",
+      "-p",
+      "127.0.0.1:12345:9000",
+      "--name",
+      "project-11111111-1111-4111-8111-111111111111",
+      "--hostname",
+      "project-11111111-1111-4111-8111-111111111111",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "-e",
+      "PATH=/bundle/bin",
+      "-e",
+      "LD_LIBRARY_PATH=/runtime-lib:/lib",
+      "-e",
+      "COCALC_PROJECT_SSH_START_SCRIPT=/home/user/.ssh/.cocalc/sshd/start-project-ssh.sh",
+      "--init",
+      "--init-path",
+      "/usr/bin/catatonit",
+      "--rootfs",
+      "/tmp/rootfs-11111111-1111-4111-8111-111111111111",
+      "/usr/bin/node",
+      "/bundle/bundle/index.js",
+      "--sshd",
+      "--init",
+      ".local/share/cocalc/startup.sh"
+    ],
+    "env": {}
+  },
+  {
+    "command": "bash",
+    "args": [
+      "-c",
+      "set -euo pipefail\nsudo -n /usr/local/sbin/cocalc-runtime-storage prepare-project-startup-runtime-cgroup \"$1\" \"$$\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" \"$7\" \"$8\" \"$9\" \"${10}\" \"${11}\" \"${12}\"\nshift 12\nexec /usr/bin/ionice -c 2 -n 0 podman \"$@\"",
+      "cocalc-project-podman",
+      "11111111-1111-4111-8111-111111111111",
+      "max",
+      "max",
+      "0",
+      "max",
+      "max",
+      "max",
+      "100000",
+      "10000",
+      "100",
+      null,
+      "10000",
+      "start",
+      "project-11111111-1111-4111-8111-111111111111"
+    ],
+    "env": {}
+  },
+  {
+    "command": "podman",
+    "args": [
+      "inspect",
+      "--format",
+      "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}",
+      "project-11111111-1111-4111-8111-111111111111"
+    ],
+    "env": {}
+  },
+  {
+    "command": "sudo",
+    "args": [
+      "-n",
+      "/usr/local/sbin/cocalc-runtime-storage",
+      "attach-prepared-project-runtime",
+      "11111111-1111-4111-8111-111111111111",
+      "-",
+      "4242",
+      "4241",
+      "100",
+      "100"
+    ]
+  }
+]
