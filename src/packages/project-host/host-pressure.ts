@@ -28,6 +28,7 @@ import {
   sampleProjectWorkloads,
   type ProjectWorkloadRates,
 } from "./project-workload-activity";
+import { readHostMemoryPressure, sampleProjectMemory } from "./project-memory";
 
 const logger = getLogger("project-host:host-pressure");
 
@@ -82,6 +83,63 @@ const MEMORY_PRESSURE_MIN_IDLE_MS = clampNonNegativeInteger(
   process.env.COCALC_PROJECT_HOST_MEMORY_PRESSURE_MIN_IDLE_MS,
   60 * 60_000,
 );
+// Ordinary memory pressure stops a paying project only after this much idle
+// time (William, 2026-12-03: paying customers "should have much higher
+// priority"; 2026-11-12: a stop needs "a good reason, e.g., 'idle for 6+
+// hours'"). Free projects keep MEMORY_PRESSURE_MIN_IDLE_MS.
+const MEMORY_PRESSURE_PAID_MIN_IDLE_MS = clampNonNegativeInteger(
+  process.env.COCALC_PROJECT_HOST_MEMORY_PRESSURE_PAID_MIN_IDLE_MS,
+  6 * 60 * 60_000,
+);
+// For this long after the controller starts (a project-host restart or
+// upgrade), ordinary memory pressure stops nothing: a restart raises memory
+// for a few minutes (the old and new ACP workers overlap, every project's
+// cgroup is repaired) and stopping idle projects does not fix that. An
+// emergency still acts.
+const RESTART_GRACE_MS = clampNonNegativeInteger(
+  process.env.COCALC_PROJECT_HOST_PRESSURE_RESTART_GRACE_MS,
+  10 * 60_000,
+);
+// A memory episode ends once memory has stayed below the pressure zone for
+// this long; a brief dip does not end it.
+const MEMORY_EPISODE_CALM_MS = 10 * 60_000;
+// The most projects one memory episode may stop by rank (direct offenders
+// are not counted): while it has only been pressure, and once it reached an
+// emergency (stops already made count). The budget never resets inside an
+// episode.
+const MEMORY_EPISODE_PRESSURE_BUDGET = clampIntegerRange(
+  process.env.COCALC_PROJECT_HOST_MEMORY_EPISODE_PRESSURE_BUDGET,
+  12,
+  1,
+  1000,
+);
+const MEMORY_EPISODE_EMERGENCY_BUDGET = Math.max(
+  MEMORY_EPISODE_PRESSURE_BUDGET,
+  clampIntegerRange(
+    process.env.COCALC_PROJECT_HOST_MEMORY_EPISODE_EMERGENCY_BUDGET,
+    24,
+    1,
+    1000,
+  ),
+);
+// After the budget is spent (or stops stopped freeing memory), an emergency
+// stops at most one more project per this interval.
+const MEMORY_EMERGENCY_TRICKLE_MS = clampNonNegativeInteger(
+  process.env.COCALC_PROJECT_HOST_MEMORY_EMERGENCY_TRICKLE_MS,
+  5 * 60_000,
+);
+// Under ordinary pressure a project holding less than this is not worth a
+// stop.
+const MEMORY_MIN_USEFUL_BYTES = clampNonNegativeInteger(
+  process.env.COCALC_PROJECT_HOST_MEMORY_MIN_USEFUL_BYTES,
+  64 * 1024 ** 2,
+);
+// Stops "free memory" when, after the settle, available memory rose by at
+// least this share of what the stopped projects held. Two stopping rounds in
+// a row below it end ordinary stops for the episode: the memory is held by
+// something stopping projects does not touch.
+const MEMORY_PROGRESS_RATIO = 0.25;
+const MEMORY_NO_PROGRESS_ROUNDS = 2;
 const PRESSURE_PROJECT_COOLDOWN_MS = Math.max(
   0,
   Number(
@@ -241,7 +299,24 @@ type StopCandidate = {
   authoritative_last_edited_ms?: number;
   last_started_ms: number;
   projected_memory_limit_mb: number;
+  // What stopping it would give back (project-memory.ts), if measured.
+  memory_bytes?: number;
   explanation: string[];
+};
+
+// One memory episode: from the first evaluation in memory pressure or
+// emergency until memory has been calm for MEMORY_EPISODE_CALM_MS.
+type MemoryEpisode = {
+  started_ms: number;
+  reached_emergency: boolean;
+  calm_since_ms?: number;
+  // Projects stopped by rank (not direct offenders).
+  stops: number;
+  last_trickle_ms?: number;
+  // The last stopping round, checked after its settle.
+  pending_check?: { available_before: number; projected_bytes: number };
+  no_progress_rounds: number;
+  not_freeing: boolean;
 };
 
 export interface HostPressureControllerHandle {
@@ -908,6 +983,9 @@ export function buildStopCandidates({
   workloadProtectedProjects,
   agentTurnProjects,
   agentTurnLastResort = false,
+  projectMemoryBytes,
+  paidMinimumIdleMs,
+  rankByMemory = false,
   stats,
 }: {
   projects: ProjectRow[];
@@ -926,6 +1004,14 @@ export function buildStopCandidates({
   // candidates of last resort. Otherwise (pressure, or an emergency that is
   // not about memory) only a direct offender among them is a candidate.
   agentTurnLastResort?: boolean;
+  // What stopping each project would give back (project-memory.ts).
+  projectMemoryBytes?: ReadonlyMap<string, number>;
+  // The idle minimum for a project that isn't known to be free (paid or
+  // unknown tier), when it is longer than minimumIdleMs.
+  paidMinimumIdleMs?: number;
+  // Memory pressure: free projects first, then by tier; within a tier the
+  // project that gives back the most memory first. Otherwise idle-first.
+  rankByMemory?: boolean;
   stats?: { agent_turn_protected: number };
 }): StopCandidate[] {
   const candidates: StopCandidate[] = [];
@@ -976,10 +1062,16 @@ export function buildStopCandidates({
       if (stats) stats.agent_turn_protected += 1;
       continue;
     }
-    if (
+    const idleMinimumMs =
       minimumIdleMs != null &&
+      paidMinimumIdleMs != null &&
+      sharedComputePriority !== 0
+        ? Math.max(minimumIdleMs, paidMinimumIdleMs)
+        : minimumIdleMs;
+    if (
+      idleMinimumMs != null &&
       !directResourceOffender &&
-      (lastEditedMs == null || now - lastEditedMs < minimumIdleMs)
+      (lastEditedMs == null || now - lastEditedMs < idleMinimumMs)
     ) {
       continue;
     }
@@ -1049,6 +1141,12 @@ export function buildStopCandidates({
     explanation.push(
       `browser_presence_age_ms:${stopState?.last_browser_activity_ms != null ? Math.max(0, now - stopState.last_browser_activity_ms) : "unknown"}`,
     );
+    const memoryBytes = projectMemoryBytes?.get(project_id);
+    if (projectMemoryBytes) {
+      explanation.push(
+        `memory_mib:${memoryBytes != null ? Math.round(memoryBytes / 1024 ** 2) : "unknown"}`,
+      );
+    }
     candidates.push({
       project_id,
       state,
@@ -1064,6 +1162,7 @@ export function buildStopCandidates({
       authoritative_last_edited_ms: lastEditedMs,
       last_started_ms: Math.max(0, stopState?.last_started_ms ?? 0),
       projected_memory_limit_mb: projectedMemoryLimitMb,
+      ...(memoryBytes != null ? { memory_bytes: memoryBytes } : {}),
       explanation,
     });
   }
@@ -1077,7 +1176,23 @@ export function buildStopCandidates({
     if (left.direct_resource_score !== right.direct_resource_score) {
       return right.direct_resource_score - left.direct_resource_score;
     }
-    // Ordinary eviction is idle-first across tiers and deprioritize overrides.
+    if (rankByMemory) {
+      // Free projects go first, then the lowest paid tier; an unknown tier
+      // is treated as the highest. Within a tier, the project that gives
+      // back the most memory goes first (fewest projects stopped); an
+      // unmeasured one after every measured one.
+      if (left.shared_compute_priority !== right.shared_compute_priority) {
+        return (
+          (left.shared_compute_priority ?? Infinity) -
+          (right.shared_compute_priority ?? Infinity)
+        );
+      }
+      if (left.memory_bytes !== right.memory_bytes) {
+        return (right.memory_bytes ?? -1) - (left.memory_bytes ?? -1);
+      }
+    }
+    // Otherwise (I/O pressure, and ties above) eviction is idle-first across
+    // tiers and deprioritize overrides.
     // Compare exact timestamps: activity buckets must never let tier outrank idle.
     // Direct offenders still rank first. Unknown activity is not ancient
     // activity: emergency fallback candidates follow known activity.
@@ -1119,6 +1234,9 @@ export function startHostPressureController({
   reportPressureAction,
   readAgentTurns,
   readPressurePolicy = getEffectivePressurePolicy,
+  readProjectMemory = sampleProjectMemory,
+  readMemoryStall = readHostMemoryPressure,
+  restartGraceMs = RESTART_GRACE_MS,
 }: {
   refreshMetrics: () => Promise<HostCurrentMetrics | undefined>;
   getCurrentMetrics: () => HostCurrentMetrics | undefined;
@@ -1144,7 +1262,14 @@ export function startHostPressureController({
   readAgentTurns?: (opts: { now: number }) => AgentTurnRead;
   // Whether this host is watch-only (pressure-policy.ts).
   readPressurePolicy?: (now: number) => EffectivePressurePolicy;
+  // What stopping each project would give back, and host memory stalls
+  // (project-memory.ts).
+  readProjectMemory?: typeof sampleProjectMemory;
+  readMemoryStall?: typeof readHostMemoryPressure;
+  restartGraceMs?: number;
 }): HostPressureControllerHandle {
+  const controllerStartedMs = Date.now();
+  let memoryEpisode: MemoryEpisode | undefined;
   let currentState: HostPressureState | undefined;
   // This evaluation's agent-turn counts, for the published state.
   let agentTurnProtectedCount: number | undefined;
@@ -1230,6 +1355,97 @@ export function startHostPressureController({
     };
   };
 
+  // Starts, continues or ends the memory episode, and judges the last
+  // stopping round once it has settled: did available memory rise by a fair
+  // share of what the stopped projects held?
+  const trackMemoryEpisode = (
+    classified: HostPressureState,
+    metrics: HostCurrentMetrics | undefined,
+    now: number,
+  ) => {
+    const memoryZone =
+      (classified.zone === "pressure" || classified.zone === "emergency") &&
+      hasMemoryPressureReason(classified.reason);
+    if (memoryZone) {
+      memoryEpisode ??= {
+        started_ms: now,
+        reached_emergency: false,
+        stops: 0,
+        no_progress_rounds: 0,
+        not_freeing: false,
+      };
+      memoryEpisode.calm_since_ms = undefined;
+      if (classified.zone === "emergency") {
+        memoryEpisode.reached_emergency = true;
+      }
+    } else if (memoryEpisode) {
+      memoryEpisode.calm_since_ms ??= now;
+      if (now - memoryEpisode.calm_since_ms >= MEMORY_EPISODE_CALM_MS) {
+        memoryEpisode = undefined;
+        return;
+      }
+    }
+    const check = memoryEpisode?.pending_check;
+    if (!memoryEpisode || !check || now < settleUntilMs) return;
+    memoryEpisode.pending_check = undefined;
+    const available = parseNonNegativeNumber(metrics?.memory_available_bytes);
+    if (available == null || check.projected_bytes <= 0) return;
+    const gained = available - check.available_before;
+    if (gained >= MEMORY_PROGRESS_RATIO * check.projected_bytes) {
+      memoryEpisode.no_progress_rounds = 0;
+      return;
+    }
+    memoryEpisode.no_progress_rounds += 1;
+    if (
+      memoryEpisode.no_progress_rounds >= MEMORY_NO_PROGRESS_ROUNDS &&
+      !memoryEpisode.not_freeing
+    ) {
+      memoryEpisode.not_freeing = true;
+      logger.warn(
+        "host pressure: stopping projects is not freeing memory; no more ordinary stops this episode",
+        {
+          gained_bytes: gained,
+          projected_bytes: check.projected_bytes,
+          episode_stops: memoryEpisode.stops,
+        },
+      );
+    }
+  };
+
+  // How many more projects this memory evaluation may stop by rank (direct
+  // offenders are not limited here), and why not, when none.
+  const memoryStopAllowance = (
+    zone: HostPressureZone,
+    now: number,
+  ): { allowed: number; why?: string; trickle?: boolean } => {
+    const episode = memoryEpisode;
+    if (!episode) return { allowed: 0, why: "no_memory_episode" };
+    if (zone !== "emergency") {
+      if (now - controllerStartedMs < restartGraceMs) {
+        return { allowed: 0, why: "restart_grace" };
+      }
+      if (episode.not_freeing) {
+        return { allowed: 0, why: "stops_not_freeing_memory" };
+      }
+      const left = MEMORY_EPISODE_PRESSURE_BUDGET - episode.stops;
+      return left > 0
+        ? { allowed: left }
+        : { allowed: 0, why: "episode_budget_spent" };
+    }
+    const left = MEMORY_EPISODE_EMERGENCY_BUDGET - episode.stops;
+    if (left > 0 && !episode.not_freeing) return { allowed: left };
+    const why = episode.not_freeing
+      ? "stops_not_freeing_memory"
+      : "episode_budget_spent";
+    if (
+      episode.last_trickle_ms == null ||
+      now - episode.last_trickle_ms >= MEMORY_EMERGENCY_TRICKLE_MS
+    ) {
+      return { allowed: 1, why, trickle: true };
+    }
+    return { allowed: 0, why };
+  };
+
   const runOnce = async (trigger: string): Promise<void> => {
     const now = Date.now();
     agentTurnProtectedCount = undefined;
@@ -1278,6 +1494,7 @@ export function startHostPressureController({
       currentState = undefined;
       return;
     }
+    trackMemoryEpisode(classified, metrics, now);
     if (classified.zone === "normal") {
       clearLastAction();
       pressureSinceMs = undefined;
@@ -1370,6 +1587,19 @@ export function startHostPressureController({
     const agentTurns = readAgentTurns?.({ now });
     agentTurnsUnknown = agentTurns != null && !agentTurns.ok;
     const agentTurnStats = { agent_turn_protected: 0 };
+    // Memory pressure (not I/O alone) ranks by tier and by what each stop
+    // gives back, measured now.
+    const memoryPath =
+      !ioOnlyPressure &&
+      hasMemoryPressureReason(classified.reason) &&
+      classified.zone !== "observe";
+    const projectMemory = memoryPath
+      ? await readProjectMemory().catch(() => ({
+          ok: false,
+          bytes: new Map<string, number>(),
+        }))
+      : undefined;
+    const memoryMeasured = projectMemory?.ok === true;
     let candidates = buildStopCandidates({
       projects,
       policies,
@@ -1397,8 +1627,19 @@ export function startHostPressureController({
           }
         : hasMemoryPressureReason(classified.reason) &&
             classified.zone !== "emergency"
-          ? { minimumIdleMs: MEMORY_PRESSURE_MIN_IDLE_MS }
+          ? {
+              minimumIdleMs: MEMORY_PRESSURE_MIN_IDLE_MS,
+              paidMinimumIdleMs: MEMORY_PRESSURE_PAID_MIN_IDLE_MS,
+            }
           : {}),
+      ...(memoryPath
+        ? {
+            rankByMemory: true,
+            ...(memoryMeasured
+              ? { projectMemoryBytes: projectMemory!.bytes }
+              : {}),
+          }
+        : {}),
     });
     agentTurnProtectedCount = agentTurnStats.agent_turn_protected;
     if (agentTurnsUnknown && !memoryEmergency) {
@@ -1487,8 +1728,64 @@ export function startHostPressureController({
         : classified.zone === "emergency"
           ? EMERGENCY_MAX_STOPS_PER_CYCLE
           : PRESSURE_MAX_STOPS_PER_CYCLE;
+    // Memory: stop only enough to get available memory back to the observe
+    // watermark, within the episode's budget. Direct offenders are stopped
+    // for their own usage, outside both.
+    const memoryTotal = parseNonNegativeNumber(metrics?.memory_total_bytes);
+    const memoryAvailable = parseNonNegativeNumber(
+      metrics?.memory_available_bytes,
+    );
+    const needBytes =
+      memoryPath && memoryTotal != null && memoryAvailable != null
+        ? Math.max(
+            0,
+            Math.floor(memoryTotal * OBSERVE_MEMORY_AVAILABLE_RATIO) -
+              memoryAvailable,
+          )
+        : undefined;
+    const allowance = memoryPath
+      ? memoryStopAllowance(classified.zone, now)
+      : undefined;
+    const memoryStall = memoryPath ? await readMemoryStall() : undefined;
+    if (
+      allowance?.allowed === 0 &&
+      !batch.some((candidate) => candidate.direct_resource_score > 0)
+    ) {
+      lastActionStatus = "cooldown";
+      lastActionReason = allowance.why;
+      publishState({
+        zone: classified.zone,
+        reason: [classified.reason, allowance.why].filter(Boolean).join(","),
+        evaluated_at_ms: now,
+        candidate_count: candidates.length,
+      });
+      logger.info("host pressure: not stopping projects", {
+        zone: classified.zone,
+        why: allowance.why,
+        episode_stops: memoryEpisode?.stops,
+        memory_available_bytes: memoryAvailable,
+        memory_stall: memoryStall,
+      });
+      return;
+    }
     let stoppedCount = 0;
+    let rankStops = 0;
+    let projectedBytes = 0;
     for (const candidate of batch) {
+      if (memoryPath && candidate.direct_resource_score <= 0) {
+        if (rankStops >= (allowance?.allowed ?? 0)) continue;
+        if (needBytes != null && projectedBytes >= needBytes) continue;
+        // Under ordinary pressure, a stop must give back something worth
+        // it. Without any measurement (the pool unreadable) the old count
+        // limits apply.
+        if (
+          classified.zone !== "emergency" &&
+          memoryMeasured &&
+          (candidate.memory_bytes ?? 0) < MEMORY_MIN_USEFUL_BYTES
+        ) {
+          continue;
+        }
+      }
       const reason = [classified.reason, candidateExplanation(candidate)]
         .filter(Boolean)
         .join(",");
@@ -1518,6 +1815,10 @@ export function startHostPressureController({
         stopFailedAtMs.delete(candidate.project_id);
         recentPressureStopsMs.push(now);
         stoppedCount += 1;
+        if (memoryPath && candidate.direct_resource_score <= 0) {
+          rankStops += 1;
+          projectedBytes += candidate.memory_bytes ?? 0;
+        }
         lastActionAtMs = now;
         lastActionProjectId = candidate.project_id;
         lastActionStatus = "stopped";
@@ -1529,6 +1830,14 @@ export function startHostPressureController({
           reason,
           memory_used_percent: metrics?.memory_used_percent,
           memory_available_bytes: metrics?.memory_available_bytes,
+          ...(memoryPath
+            ? {
+                memory_bytes: candidate.memory_bytes,
+                need_bytes: needBytes,
+                episode_stops: (memoryEpisode?.stops ?? 0) + rankStops,
+                memory_stall: memoryStall,
+              }
+            : {}),
         });
         if (reportPressureAction) {
           try {
@@ -1614,6 +1923,24 @@ export function startHostPressureController({
         }
       }
     }
+    if (memoryPath && memoryEpisode && rankStops > 0) {
+      memoryEpisode.stops += rankStops;
+      if (allowance?.trickle) memoryEpisode.last_trickle_ms = now;
+      if (memoryAvailable != null) {
+        memoryEpisode.pending_check = {
+          available_before: memoryAvailable,
+          projected_bytes: projectedBytes,
+        };
+      }
+    }
+    if (memoryPath && stoppedCount === 0 && lastActionAtMs !== now) {
+      // Every candidate was too small to be worth a stop (or the target was
+      // already met).
+      lastActionAtMs = now;
+      lastActionProjectId = undefined;
+      lastActionStatus = "no_candidates";
+      lastActionReason = "no_candidate_frees_enough";
+    }
     settleUntilMs =
       now +
       (classified.zone === "emergency"
@@ -1621,7 +1948,14 @@ export function startHostPressureController({
         : PRESSURE_SETTLE_MS);
     publishState({
       zone: classified.zone,
-      reason: classified.reason,
+      reason: [
+        classified.reason,
+        memoryPath && memoryEpisode
+          ? `memory_episode_stops=${memoryEpisode.stops}`
+          : undefined,
+      ]
+        .filter(Boolean)
+        .join(","),
       evaluated_at_ms: now,
       candidate_count: candidates.length,
     });
