@@ -105,6 +105,31 @@ describe("an item is one turn", () => {
     ).toEqual([["p1", "a1", "steer"]]);
   });
 
+  it("a turn left generating takes nothing once a newer turn started", () => {
+    // a0 never recorded its end (generating stays on); a1 started later and
+    // ended. A message after a1 is not "during" a0: its own item.
+    const thread = [
+      said("p0", 1000),
+      turn("a0", "p0", 1100, undefined, { generating: true }),
+      said("p1", 2000),
+      turn("a1", "p1", 2100, 2500),
+      said("later", 9000),
+    ];
+    expect(ids(readerItems(thread))).toEqual([
+      ["p0", "a0"],
+      ["p1", "a1"],
+      ["later"],
+    ]);
+    // The same with a stale "running" state instead.
+    const running = new Map([["message:a0", "running"]]);
+    thread[1] = turn("a0", "p0", 1100);
+    expect(ids(readerItems(thread, { acpState: running }))).toEqual([
+      ["p0", "a0"],
+      ["p1", "a1"],
+      ["later"],
+    ]);
+  });
+
   it("a delivered message goes with its turn, whatever a stale state says", () => {
     expect(
       ids(

@@ -394,6 +394,16 @@ describe("resolveRenderedMessageValue", () => {
         acpInterrupted: false,
       }),
     ).toBe(true);
+
+    // A newer turn of the thread started: this one is not running.
+    expect(
+      resolveEffectiveGenerating({
+        isCodexThread: true,
+        generating: true,
+        acpInterrupted: false,
+        superseded: true,
+      }),
+    ).toBe(false);
   });
 });
 

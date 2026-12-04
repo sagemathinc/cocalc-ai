@@ -402,6 +402,8 @@ interface Props {
   activitySteers?: AttachedSteerMessage[];
   compactActivityMessage?: boolean;
   suppressInlineCodexStatus?: boolean;
+  /** A turn left generating although a newer turn of its thread started. */
+  turnSuperseded?: boolean;
   read_only?: boolean;
   expandedCodexActivity?: boolean;
   onExpandedCodexActivityChange?: (visible: boolean) => void;
@@ -466,6 +468,7 @@ export default function Message({
   activitySteers,
   compactActivityMessage = false,
   suppressInlineCodexStatus = false,
+  turnSuperseded = false,
   read_only = false,
   expandedCodexActivity = false,
   onExpandedCodexActivityChange,
@@ -728,8 +731,9 @@ export default function Message({
       isCodexThread,
       generating,
       acpInterrupted,
+      superseded: turnSuperseded,
     });
-  }, [acpInterrupted, generating, isCodexThread]);
+  }, [acpInterrupted, generating, isCodexThread, turnSuperseded]);
   const showDeleteButton = showEditButton && !effectiveGenerating;
   const codexOverflowMenuLocation = resolveCodexOverflowMenuLocation({
     generating: effectiveGenerating,

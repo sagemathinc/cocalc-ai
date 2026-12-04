@@ -26,6 +26,8 @@ import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import {
   parseTodo,
   todoGroups,
+  todoItemCategory,
+  todoItemKey,
   todoLinkAllowed,
   todoProgress,
   type CocalcTodo,
@@ -256,7 +258,7 @@ export function TodoList({ todo }: { todo: CocalcTodo }) {
               </div>
             )}
             {items.map((item) => (
-              <Item key={item.id} item={item} todo={todo} />
+              <Item key={todoItemKey(item)} item={item} todo={todo} />
             ))}
             {items.length === 0 && (
               <div style={{ color: UI_COLORS.secondary, fontSize: "0.85em" }}>
@@ -325,7 +327,7 @@ function StatusIcon({ status }: { status: TodoStatus }) {
 function Item({ item, todo }: { item: TodoItem; todo: CocalcTodo }) {
   const [open, setOpen] = useState(false);
   const struck = item.status === "done" || item.status === "cancelled";
-  const category = item.category ? todo.categories?.[item.category] : undefined;
+  const category = todoItemCategory(todo, item);
   const hasMore = !!(item.details || item.links?.length || item.due);
   const titleStyle = {
     textDecoration: struck ? "line-through" : undefined,
@@ -364,6 +366,9 @@ function Item({ item, todo }: { item: TodoItem; todo: CocalcTodo }) {
           )}{" "}
           {category && (
             <Tag
+              title={
+                category.known ? undefined : "Not one of this list's categories"
+              }
               style={
                 category.color
                   ? {
@@ -371,7 +376,14 @@ function Item({ item, todo }: { item: TodoItem; todo: CocalcTodo }) {
                       borderColor: category.color,
                       color: readableOn(category.color),
                     }
-                  : undefined
+                  : category.known
+                    ? undefined
+                    : {
+                        // A category the list does not define: a plain chip.
+                        background: UI_COLORS.inset,
+                        borderColor: UI_COLORS.border,
+                        color: UI_COLORS.text,
+                      }
               }
             >
               {category.label}

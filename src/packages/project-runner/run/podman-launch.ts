@@ -135,23 +135,13 @@ type SideKind = Exclude<
  * The user namespace arguments each side launcher has always used on a
  * keep-id host (unchanged, so their argv stay byte-identical).
  */
-export function keepIdSideUsernsArgs(
-  kind: SideKind,
-  opts: { hostUid?: number; hostGid?: number } = {},
-): string[] {
+export function keepIdSideUsernsArgs(kind: SideKind): string[] {
   switch (kind) {
     case "acp-harness":
     case "codex":
     case "shared-browser":
     case "sandbox-exec":
       return [...KEEP_ID_PROJECT_USER];
-    case "claude-controller": {
-      const { hostUid, hostGid } = opts;
-      if (!Number.isInteger(hostUid) || !Number.isInteger(hostGid)) {
-        throw Error("claude-controller needs the host uid and gid");
-      }
-      return ["--userns=keep-id", "--user", `${hostUid}:${hostGid}`];
-    }
     case "rootfs-scan":
     case "rootfs-build":
       // no user namespace flags (the rootless default)
@@ -167,11 +157,7 @@ export function keepIdSideUsernsArgs(
 export function sideLaunchPolicy(
   kind: SideKind,
   verb: Extract<PodmanLaunchVerb, "create" | "run" | "build">,
-  opts: {
-    env?: NodeJS.ProcessEnv;
-    hostUid?: number;
-    hostGid?: number;
-  } = {},
+  opts: { env?: NodeJS.ProcessEnv } = {},
 ): PodmanLaunchPolicy {
   const { state } = hostRuntimeUidMode(opts.env);
   if (state !== "keep-id") {
@@ -183,7 +169,7 @@ export function sideLaunchPolicy(
   return mintPodmanLaunchPolicy({
     kind,
     verb,
-    usernsArgs: keepIdSideUsernsArgs(kind, opts),
+    usernsArgs: keepIdSideUsernsArgs(kind),
   });
 }
 

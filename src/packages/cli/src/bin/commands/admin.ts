@@ -72,8 +72,6 @@ import { registerCrmCommand } from "./admin/crm";
 import { registerParallelOpsCommand } from "./admin/parallel-ops";
 import { registerAdminUsernameCommand } from "./personal-urls";
 
-const ADMIN_HOST_INTRUSION_SNAPSHOT_TIMEOUT_MS = 130_000;
-
 export type AdminCommandDeps = {
   withContext: any;
   resolveAccountByIdentifier: any;
@@ -552,6 +550,18 @@ export function buildEntitlementOverrideSchemaDoc() {
         description:
           descriptions.usage_limits.sensor_max_active_watchers_per_agent
             .adminDescription,
+      }),
+      fieldDoc({
+        path: "usage_limits.agent_memory_max_notes",
+        ...descriptions.usage_limits.agent_memory_max_notes,
+        description:
+          descriptions.usage_limits.agent_memory_max_notes.adminDescription,
+      }),
+      fieldDoc({
+        path: "usage_limits.agent_memory_max_mb",
+        ...descriptions.usage_limits.agent_memory_max_mb,
+        description:
+          descriptions.usage_limits.agent_memory_max_mb.adminDescription,
       }),
       fieldDoc({
         path: "usage_limits.blob_account_total_bytes",
@@ -2877,28 +2887,6 @@ Merge comments are private unless their corresponding --*-comment-public flag is
             reason: opts.reason,
           });
         });
-      },
-    );
-
-  adminHost
-    .command("intrusion-snapshot <host>")
-    .description(
-      "collect an audited, bounded host integrity and persistence snapshot",
-    )
-    .option("--reason <reason>", "human-readable reason for audit")
-    .action(
-      async (host: string, opts: { reason?: string }, command: Command) => {
-        await withContext(
-          command,
-          "admin host intrusion-snapshot",
-          async (ctx) => {
-            return await ctx.hub.adminHost.intrusionSnapshot({
-              host,
-              reason: opts.reason,
-              timeout: ADMIN_HOST_INTRUSION_SNAPSHOT_TIMEOUT_MS,
-            });
-          },
-        );
       },
     );
 

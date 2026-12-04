@@ -6,27 +6,16 @@
 // Shown only on sites that enable site-funded Claude (docs feature
 // "site-funded-claude").
 export const CLAUDE_MEMBERSHIP_BODY = String.raw`
-## Included Claude with CoCalc Membership
+## Included Claude with CoCalc Membership is not available
 
-When your site offers it and your membership includes AI usage, Claude Code
-agents can run on **CoCalc Membership (Claude Haiku 5.5)** without a Claude
-subscription or Anthropic key of your own. It is the default for a new Claude
-agent when you have no Claude credential. Each turn is paid from your
-membership's included AI allowance (shared with Codex); when it is used up, the
-turn says so and you can wait for it to reset or choose your own credential.
+CoCalc-funded Claude (**CoCalc Membership**) is not available. Claude Code runs
+in the project's own container, and a membership-funded Claude turn fails with
+"CoCalc-funded Claude is not available; use your own Claude subscription or API
+key". Your membership's included AI allowance still pays for Codex.
 
-Every request goes through a CoCalc relay on the project host that adds the
-site's key, so no key reaches the project. The relay allows only the model
-included in your membership (Claude Haiku 5.5), caps each request's output and
-web searches, and refuses tools that cost extra, such as remote MCP servers and
-code execution. Each request's context is limited to 100,000 tokens: Claude
-Code compacts the conversation before it gets there. For a larger context, use
-your own Claude subscription or Anthropic key. While a turn runs, project code
-can make requests through the relay too; they count against your allowance and
-that turn's limits. Between turns nothing is funded.
-
-Choose **CoCalc Membership** as the payment method in Claude settings.
-Membership-funded Claude turns cannot answer asynchronous questions while
-work continues, and they can wake from sensors and watchers like
-subscription turns. See [Claude Code in CoCalc](/docs/ai/claude-code).
+To use Claude Code, choose your own Claude Pro/Max subscription, an Anthropic
+API key stored in your account, or a project ANTHROPIC_API_KEY secret as the
+payment method in Claude settings. An agent that was set to CoCalc Membership
+needs a new payment method before its next turn. See
+[Claude Code in CoCalc](/docs/ai/claude-code).
 `;

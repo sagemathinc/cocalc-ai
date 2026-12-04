@@ -111,12 +111,32 @@ export default function Download({
       return;
     }
     const file = checked_files.first();
-    const isDir = !!actions.isDirViaCache(file);
-    setArchiveMode(!!isDir);
-    if (!isDir) {
-      const store = actions?.get_store();
-      setUrl(store?.fileURL(file) ?? "");
+    const apply = (isDir: boolean) => {
+      setArchiveMode(isDir);
+      if (!isDir) {
+        const store = actions?.get_store();
+        setUrl(store?.fileURL(file) ?? "");
+      }
+    };
+    // The listing cache is only a hint: when it doesn't know the path, ask.
+    // A folder taken for a file would be downloaded as one, which fails.
+    const cached = actions.isDirViaCache(file);
+    if (cached != null) {
+      apply(cached);
+      return;
     }
+    let current = true;
+    actions
+      .isDir(file)
+      .then((isDir) => {
+        if (current) apply(isDir);
+      })
+      .catch(() => {
+        // unknown: the download checks again (doDownload)
+      });
+    return () => {
+      current = false;
+    };
   }, [checked_files, effective_current_path]);
 
   useEffect(() => {
@@ -144,7 +164,18 @@ export default function Download({
       setLoading(true);
       setProgress(null);
       const files = checked_files.toArray();
-      const archiveEstimate = archiveMode
+      // A single folder is always archived, also when the listing cache
+      // didn't know it was one when this dialog opened.
+      let useArchive = archiveMode;
+      if (
+        !useArchive &&
+        files.length === 1 &&
+        (await actions.isDir(files[0]))
+      ) {
+        useArchive = true;
+        setArchiveMode(true);
+      }
+      const archiveEstimate = useArchive
         ? estimateArchiveProgress({
             actions,
             files,
@@ -154,7 +185,7 @@ export default function Download({
       let dest;
       let downloadFilename: string | undefined;
       let deleteAfterDownload = false;
-      if (archiveMode) {
+      if (useArchive) {
         const setArchiveProgress = (stage: DownloadArchiveProgressStage) => {
           const next = progressForArchiveStage(stage, archiveEstimate);
           setProgress((prev) => ({
@@ -181,7 +212,7 @@ export default function Download({
       setProgress((prev) => ({
         phase: "Starting browser download",
         detail:
-          archiveMode && downloadFilename != null
+          useArchive && downloadFilename != null
             ? `Created ${downloadFilename}.`
             : undefined,
         percent: Math.max(prev?.percent ?? 0, 92),
