@@ -72,10 +72,12 @@ import {
   adoptSeparateBrowser,
   runSeparateBrowser,
   separateBrowserHolds,
+  separateBrowserProven,
   separateIdentityForStart,
   verifyProjectContainerInPool,
 } from "@cocalc/project-runner/run/podman";
 import { requireOciRuntimeForStart } from "@cocalc/project-runner/run/oci-runtime";
+import { requireSideCleanupForBrowserStart } from "@cocalc/project-runner/run/runtime-uid-monitor";
 import { checkDaemonStateAfterSeparateStart } from "@cocalc/project-runner/run/runtime-hardening";
 import {
   handOffPersistentDir,
@@ -247,6 +249,21 @@ async function runningBrowserContainers(project_id: string): Promise<string[]> {
   const prefix = sharedBrowserContainerName(project_id, SHARED_BROWSER_APP_ID);
   const { stdout } = await podman(
     ["ps", "--format", "{{.Names}}", "--filter", `name=^${prefix}`],
+    { timeout: 30 },
+  );
+  return `${stdout ?? ""}`
+    .split("\n")
+    .map((name) => name.trim())
+    .filter((name) => name === prefix || name.startsWith(`${prefix}-`));
+}
+
+// Every container of the project's browsers Podman has, in any state (ps -a:
+// paused or created ones too), for the checks before the profiles handoff:
+// a paused pre-switch keep-id browser must not escape them. A failure throws.
+async function listedBrowserContainers(project_id: string): Promise<string[]> {
+  const prefix = sharedBrowserContainerName(project_id, SHARED_BROWSER_APP_ID);
+  const { stdout } = await podman(
+    ["ps", "-a", "--format", "{{.Names}}", "--filter", `name=^${prefix}`],
     { timeout: 30 },
   );
   return `${stdout ?? ""}`
@@ -506,6 +523,11 @@ async function startContainer(
   // The launch gate: a separate host runs the browser under the project's
   // ids (or refuses); keep-id gets the side policy it always had; an invalid
   // mode is refused. A refusal issues no podman call at all.
+  // On a separate host, nothing is started or adopted before the daemon's
+  // startup cleanup of containers left from an earlier mode has run and was
+  // ok (a keep-id browser among them would run as the runtime user).
+  if (hostRuntimeUidMode().state === "separate")
+    await requireSideCleanupForBrowserStart();
   const separate =
     hostRuntimeUidMode().state === "separate"
       ? await separateGate(project_id)
@@ -533,8 +555,10 @@ async function startContainer(
       (await containerLabel(name, "cocalc.browser.key")) ===
         (keyFingerprint ?? "");
     if (same) {
-      if (separate != null && !separateBrowserHolds(project_id, name)) {
-        // it outlived a daemon restart: it gets its rootfs lease here
+      if (separate != null && !separateBrowserProven(project_id, name)) {
+        // not known here to be separate (it outlived a daemon restart, or a
+        // stop gave it a lease): proven to run as the project's separate user
+        // with the pinned runtime, or removed and refused (adoptSeparateBrowser)
         const image = (
           await readFile(getImageNamePath(separate.home), "utf8")
         ).trim();
@@ -544,6 +568,7 @@ async function startContainer(
           home: separate.home,
           image,
           uid: separate.identity.uid,
+          gid: separate.identity.gid,
         });
         if (!adopted)
           throw Error(
@@ -565,10 +590,27 @@ async function startContainer(
   const home =
     separate?.home ?? (await localPath({ project_id, ensure: false })).home;
   const image = (await readFile(getImageNamePath(home), "utf8")).trim();
-  const profiles = await prepareSharedBrowserProfiles(
-    project_id,
-    separate?.ids,
-  );
+  if (separate != null) {
+    // The profiles go to the separate uid below; every other browser of the
+    // project Podman has (any state: ps -a) must first be proven separate (or
+    // removed): a pre-switch keep-id browser must never see them handed over.
+    for (const other of await listedBrowserContainers(project_id)) {
+      if (other === name || separateBrowserProven(project_id, other)) continue;
+      const adopted = await adoptSeparateBrowser({
+        project_id,
+        name: other,
+        home,
+        image,
+        uid: separate.identity.uid,
+        gid: separate.identity.gid,
+      });
+      // false: gone meanwhile (fine) or not checkable (refused)
+      if (!adopted && (await listedBrowserContainers(project_id)).includes(other))
+        throw Error(
+          "another browser of this project could not be checked; start it again",
+        );
+    }
+  }
   const launch = async (args: string[]) => {
     logger.debug("starting browser container", {
       project_id,
@@ -587,9 +629,20 @@ async function startContainer(
   const request = { project_id, appId, name, network, keyFingerprint, urls };
 
   if (separate != null) {
+    const ids = separate.ids;
     await runSeparateBrowser(
       { project_id, name, home, image, uid: separate.identity.uid },
       async ({ rootfs, browserRun }) => {
+        // Under the project's lifecycle lock: no profiles handoff while any
+        // other browser of the project Podman lists is not proven separate.
+        const unproven = (await listedBrowserContainers(project_id)).filter(
+          (other) => other !== name && !separateBrowserProven(project_id, other),
+        );
+        if (unproven.length > 0)
+          throw Error(
+            "another browser of this project is not shown to run as the project's own user: its profiles are not handed over; start it again",
+          );
+        const profiles = await prepareSharedBrowserProfiles(project_id, ids);
         const args = await browserRunArgs({
           ...request,
           runtimeArgs: policyRuntimeArgs(launchPolicy)!,
@@ -621,6 +674,7 @@ async function startContainer(
     return { name, network, socket };
   }
 
+  const profiles = await prepareSharedBrowserProfiles(project_id, undefined);
   const rootfs = await mountRootFs({ project_id, home, config: { image } });
   rootfsLeases.add(name);
   const args = await browserRunArgs({

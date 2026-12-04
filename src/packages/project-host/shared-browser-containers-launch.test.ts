@@ -27,6 +27,8 @@ const mockRunSeparateBrowser = jest.fn();
 const mockReleaseSeparateBrowser = jest.fn();
 const mockSeparateBrowserHolds = jest.fn();
 const mockAdoptSeparateBrowser = jest.fn(async (..._args: any[]) => true);
+const mockSeparateBrowserProven = jest.fn((..._args: any[]) => false);
+const mockRequireSideCleanup = jest.fn(async () => {});
 const mockHandOffPersistent = jest.fn();
 const mockDaemonStateCheck = jest.fn();
 const LAUNCHER = { name: "pool-launcher" };
@@ -98,6 +100,10 @@ jest.mock("@cocalc/project-runner/run/podman", () => ({
     mockReleaseSeparateBrowser(...args),
   separateBrowserHolds: (...args: any[]) => mockSeparateBrowserHolds(...args),
   adoptSeparateBrowser: (...args: any[]) => mockAdoptSeparateBrowser(...args),
+  separateBrowserProven: (...args: any[]) => mockSeparateBrowserProven(...args),
+}));
+jest.mock("@cocalc/project-runner/run/runtime-uid-monitor", () => ({
+  requireSideCleanupForBrowserStart: () => mockRequireSideCleanup(),
 }));
 jest.mock("@cocalc/project-runner/run/oci-runtime", () => ({
   ...jest.requireActual("@cocalc/project-runner/run/oci-runtime"),
@@ -324,6 +330,9 @@ describe("a separate host's browser", () => {
     mockDaemonStateCheck.mockReset().mockResolvedValue(undefined);
     mockHandOffPersistent.mockReset().mockResolvedValue("handed-over");
     mockSeparateBrowserHolds.mockReset().mockReturnValue(false);
+    mockSeparateBrowserProven.mockReset().mockReturnValue(false);
+    mockRequireSideCleanup.mockReset().mockResolvedValue(undefined);
+    mockAdoptSeparateBrowser.mockReset().mockResolvedValue(true);
     mockReleaseSeparateBrowser.mockReset().mockResolvedValue(true);
     // the project runs with its browser-run view: the share is given
     mockRunSeparateBrowser
@@ -463,7 +472,9 @@ describe("a separate host's browser", () => {
       startSharedBrowserContainer(PROJECT, { appId: "cocalc-browser" }),
     ).rejects.toThrow("not the run's");
     expect(runArgs()).toBeUndefined();
-    expect(mockRunSeparateBrowser).not.toHaveBeenCalled();
+    // the handoff is made under the project's lifecycle lock (inside
+    // runSeparateBrowser), so the refusal comes from there
+    expect(mockRunSeparateBrowser).toHaveBeenCalledTimes(1);
   });
 
   it("a failed run removes its container, and leaves the lease to runSeparateBrowser", async () => {
@@ -508,6 +519,7 @@ describe("a separate host's browser", () => {
       home: expect.any(String),
       image: "img:1",
       uid: P,
+      gid: P,
     });
     expect(mockRunSeparateBrowser).not.toHaveBeenCalled();
     // it stopped meanwhile (the adoption's checks under the lock): no
@@ -516,10 +528,167 @@ describe("a separate host's browser", () => {
     await expect(startSharedBrowserContainer(PROJECT, request)).rejects.toThrow(
       "stopped while it was being started",
     );
-    // one this daemon already holds: nothing to adopt
+    // a lease alone (e.g. a stop gave it one) is no proof: adopted (proven)
     mockAdoptSeparateBrowser.mockClear();
     mockSeparateBrowserHolds.mockReturnValue(true);
     await startSharedBrowserContainer(PROJECT, request);
+    expect(mockAdoptSeparateBrowser).toHaveBeenCalledTimes(1);
+    // one already proven separate here: nothing to adopt
+    mockAdoptSeparateBrowser.mockClear();
+    mockSeparateBrowserProven.mockReturnValue(true);
+    await startSharedBrowserContainer(PROJECT, request);
+    expect(mockAdoptSeparateBrowser).not.toHaveBeenCalled();
+  });
+
+  it("a same-name pre-switch keep-id browser is refused: no handoff, no run", async () => {
+    mockAdoptSeparateBrowser.mockRejectedValueOnce(
+      new Error(
+        "this project's browser was not running as the project's own user; it was removed: start it again",
+      ),
+    );
+    mockPodman.mockImplementation(async (args: string[]) => {
+      if (args[0] === "ps") return { stdout: `${NAME}\n` };
+      if (args[0] === "inspect")
+        return {
+          stdout: args[2].includes("network") ? "project\n" : `${FP}\n`,
+        };
+      return { stdout: "" };
+    });
+    await expect(
+      startSharedBrowserContainer(PROJECT, {
+        appId: "cocalc-browser",
+        network: "project",
+        keyFingerprint: FP,
+      }),
+    ).rejects.toThrow("it was removed");
+    expect(mockHandOffPersistent).not.toHaveBeenCalled();
+    expect(mockRunSeparateBrowser).not.toHaveBeenCalled();
+    expect(runArgs()).toBeUndefined();
+  });
+
+  describe("a second browser and the profiles handoff while an older one is listed", () => {
+    const OTHER_APP = "cocalc-browser-0123456789abcdef";
+    const OTHER = `${NAME}-0123456789abcdef`;
+    // Podman lists the old (first) browser; the start asks for a second one
+    let listed: string[];
+    beforeEach(() => {
+      listed = [NAME];
+      mockPodman.mockImplementation(async (args: string[]) => {
+        if (args[0] === "ps") return { stdout: listed.join("\n") };
+        return { stdout: "" };
+      });
+    });
+    const second = async () =>
+      await startSharedBrowserContainer(PROJECT, { appId: OTHER_APP });
+
+    it("an old browser not proven separate (keep-id): refused, no handoff, no run", async () => {
+      mockAdoptSeparateBrowser.mockRejectedValueOnce(
+        new Error(
+          "this project's browser was not running as the project's own user; it was removed: start it again",
+        ),
+      );
+      await expect(second()).rejects.toThrow("it was removed");
+      expect(mockAdoptSeparateBrowser).toHaveBeenCalledWith(
+        expect.objectContaining({ name: NAME, uid: P, gid: P }),
+      );
+      expect(mockHandOffPersistent).not.toHaveBeenCalled();
+      expect(mockRunSeparateBrowser).not.toHaveBeenCalled();
+    });
+
+    it("an old browser that can't be checked and is still listed: refused", async () => {
+      mockAdoptSeparateBrowser.mockResolvedValueOnce(false);
+      await expect(second()).rejects.toThrow("could not be checked");
+      expect(mockHandOffPersistent).not.toHaveBeenCalled();
+    });
+
+    it("an old browser that is gone meanwhile: the second starts", async () => {
+      mockAdoptSeparateBrowser.mockImplementationOnce(async () => {
+        listed = [];
+        return false;
+      });
+      await second();
+      expect(mockHandOffPersistent).toHaveBeenCalledTimes(1);
+      expect(runArgs()).toBeDefined();
+    });
+
+    it("under the lock, an old browser still not proven separate: no handoff", async () => {
+      // adopted (true) but, under the lock, not known to be separate
+      await expect(second()).rejects.toThrow("profiles are not handed over");
+      expect(mockHandOffPersistent).not.toHaveBeenCalled();
+      expect(runArgs()).toBeUndefined();
+    });
+
+    it("an old browser proven separate: the handoff and the run go ahead (positive control)", async () => {
+      mockSeparateBrowserProven.mockImplementation(
+        (_project: string, name: string) => name === NAME,
+      );
+      await second();
+      expect(mockAdoptSeparateBrowser).not.toHaveBeenCalled();
+      expect(mockHandOffPersistent).toHaveBeenCalledTimes(1);
+      expect(runArgs()).toContain(OTHER);
+    });
+
+    it("a PAUSED old browser (listed only by ps -a) is checked too: refused if not separate", async () => {
+      // plain ps shows no browser; ps -a shows the paused old one
+      mockPodman.mockImplementation(async (args: string[]) => {
+        if (args[0] === "ps")
+          return { stdout: args.includes("-a") ? NAME : "" };
+        return { stdout: "" };
+      });
+      mockAdoptSeparateBrowser.mockRejectedValueOnce(
+        new Error(
+          "this project's browser was not running as the project's own user; it was removed: start it again",
+        ),
+      );
+      await expect(second()).rejects.toThrow("it was removed");
+      expect(mockAdoptSeparateBrowser).toHaveBeenCalledWith(
+        expect.objectContaining({ name: NAME }),
+      );
+      expect(mockHandOffPersistent).not.toHaveBeenCalled();
+      expect(runArgs()).toBeUndefined();
+    });
+
+    it("an old browser proven by the adoption at this start: the handoff goes ahead (positive control)", async () => {
+      mockAdoptSeparateBrowser.mockImplementationOnce(async () => {
+        mockSeparateBrowserProven.mockImplementation(
+          (_project: string, name: string) => name === NAME,
+        );
+        return true;
+      });
+      await second();
+      expect(mockAdoptSeparateBrowser).toHaveBeenCalledTimes(1);
+      expect(mockHandOffPersistent).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("waits for the startup cleanup; refused, without any podman call, if it failed", async () => {
+    // a start that arrives while the cleanup runs waits for it
+    let finish!: () => void;
+    mockRequireSideCleanup.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (finish = resolve)),
+    );
+    const started = startSharedBrowserContainer(PROJECT, {
+      appId: "cocalc-browser",
+    });
+    await new Promise((r) => setImmediate(r));
+    expect(mockPodman).not.toHaveBeenCalled();
+    expect(mockRunSeparateBrowser).not.toHaveBeenCalled();
+    finish();
+    await started;
+    expect(mockRunSeparateBrowser).toHaveBeenCalledTimes(1);
+    // a failed cleanup refuses every start
+    mockPodman.mockClear();
+    mockRunSeparateBrowser.mockClear();
+    mockRequireSideCleanup.mockRejectedValueOnce(
+      new Error(
+        "containers left from this host's earlier runtime mode could not be removed (remove-failed:1); browsers stay off until they are",
+      ),
+    );
+    await expect(
+      startSharedBrowserContainer(PROJECT, { appId: "cocalc-browser" }),
+    ).rejects.toThrow("browsers stay off");
+    expect(mockPodman).not.toHaveBeenCalled();
+    expect(mockRunSeparateBrowser).not.toHaveBeenCalled();
     expect(mockAdoptSeparateBrowser).not.toHaveBeenCalled();
   });
 

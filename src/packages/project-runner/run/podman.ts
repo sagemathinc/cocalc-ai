@@ -96,7 +96,11 @@ import getLogger from "@cocalc/backend/logger";
 import { writeStartupScripts } from "./startup-scripts";
 import { podman } from "@cocalc/backend/podman";
 import getPort from "@cocalc/backend/get-port";
-import { DEFAULT_PROJECT_RUNTIME_HOME } from "@cocalc/util/project-runtime";
+import {
+  DEFAULT_PROJECT_RUNTIME_GID,
+  DEFAULT_PROJECT_RUNTIME_HOME,
+  DEFAULT_PROJECT_RUNTIME_UID,
+} from "@cocalc/util/project-runtime";
 import { PROJECT_STARTUP_SCRIPT_PATH } from "@cocalc/util/project-startup-script";
 import { getConatClient } from "./conat-client";
 import {
@@ -123,19 +127,27 @@ import {
   type ProjectViewKind,
 } from "./runtime-host";
 import { checkDaemonStateAfterSeparateStart } from "./runtime-hardening";
-import { keepIdUsernsArgs, type RuntimeIdentity } from "./runtime-identity";
+import {
+  keepIdUsernsArgs,
+  parseIdMap,
+  type MapExtent,
+  type RuntimeIdentity,
+} from "./runtime-identity";
 import {
   hostRuntimeUidMode,
   policyRuntimeArgs,
   projectLaunchPolicy,
 } from "./podman-launch";
 import {
+  checkStartedRuntime,
   noteKeepIdRuntime,
   OciRuntimeUnavailableError,
   ociRuntimeQuarantined,
+  readProcSnapshot,
   REAL_POST_START_DEPS,
   requireOciRuntimeForStart,
   verifyStartedRuntime,
+  type LastStart,
 } from "./oci-runtime";
 import { mintPodmanLauncher } from "@cocalc/backend/podman/launcher-mint";
 import { scheduleRuntimeUidCheck } from "./runtime-uid-monitor";
@@ -3354,12 +3366,12 @@ async function stopUnlocked({ project_id }: { project_id: string }) {
           // Separate runtime uid: the rootfs's idmapped upper is one of the
           // project's views, so the rootfs goes now (no quick-restart
           // reuse), then the views, before their sources are removed below.
-          browserHolders.delete(project_id);
+          forgetBrowsers(project_id);
           await unmountAllRootFs(project_id, { immediate: true });
           await umountProjectViews(project_id);
         }
       } else {
-        browserHolders.delete(project_id);
+        forgetBrowsers(project_id);
         await unmountAllRootFs(project_id, { immediate: false });
       }
       if (viewsHeld) {
@@ -3584,7 +3596,7 @@ async function takeDownSeparateRuntimeIfUnused(project_id: string) {
   if (!gone) return;
   try {
     // no browser of the project is alive: their leases go with the rest
-    browserHolders.delete(project_id);
+    forgetBrowsers(project_id);
     await unmountAllRootFs(project_id, { immediate: true });
     await umountViewsIfAny(project_id);
     await cleanupProjectSecretsHostPath(project_id);
@@ -3614,6 +3626,45 @@ no longer listed; the last holder takes the rootfs and views down when none
 of the project's containers is alive.
 */
 const browserHolders = new Map<string, Set<string>>();
+
+/*
+A held browser is not necessarily a separate one: a stop gives a lease to any
+browser Podman lists (adoptListedBrowsersLocked), including one started under
+keep-id before the host was switched. Only these are known to run as the
+project's separate user, with the pinned runtime: the ones runSeparateBrowser
+launched (under the separate launch policy) and the ones proveSeparateBrowser
+proved. Adoption at a start, and the profiles handoff, need this, not a lease.
+*/
+const provenBrowsers = new Map<string, Set<string>>();
+
+function forgetBrowsers(project_id: string): void {
+  browserHolders.delete(project_id);
+  provenBrowsers.delete(project_id);
+}
+
+function forgetBrowser(project_id: string, name: string): void {
+  const proven = provenBrowsers.get(project_id);
+  proven?.delete(name);
+  if (proven?.size === 0) provenBrowsers.delete(project_id);
+}
+
+function markBrowserProven(project_id: string, name: string): void {
+  const proven = provenBrowsers.get(project_id) ?? new Set<string>();
+  proven.add(name);
+  provenBrowsers.set(project_id, proven);
+}
+
+/** Whether the browser container name holds a lease here AND is known to run
+ * as the project's separate user with the pinned runtime (see above). */
+export function separateBrowserProven(
+  project_id: string,
+  name: string,
+): boolean {
+  return (
+    separateBrowserHolds(project_id, name) &&
+    (provenBrowsers.get(project_id)?.has(name) ?? false)
+  );
+}
 
 /** How many browser containers of the project hold a rootfs lease here. */
 export function browserHolderCount(project_id: string): number {
@@ -3689,6 +3740,8 @@ async function adoptListedBrowsersLocked(
     const held = browserHolders.get(project_id) ?? new Set<string>();
     held.add(name);
     browserHolders.set(project_id, held);
+    // a lease, not a proof: a start proves it before using it
+    forgetBrowser(project_id, name);
     logger.warn("browser: adopted a running browser's rootfs lease", {
       project_id,
       name,
@@ -3697,13 +3750,170 @@ async function adoptListedBrowsersLocked(
   return true;
 }
 
+/** Why a running browser was not adopted at a start: it was not shown to run
+ * as the project's separate user with the pinned runtime. */
+export class BrowserNotSeparateError extends Error {
+  constructor(
+    message: string,
+    readonly reason: string,
+  ) {
+    super(message);
+    this.name = "BrowserNotSeparateError";
+  }
+}
+
+export type BrowserProof =
+  | { proven: true }
+  | { proven: false | "unknown"; reason: string };
+
+export interface BrowserProofDeps {
+  // podman inspect of the container: "running|init pid|conmon pid"
+  inspect(name: string): Promise<string>;
+  // the post-start check (oci-runtime.ts checkStartedRuntime): conmon, the
+  // init's parent, was told to run exactly the pinned runtime P
+  checkRuntime(c: {
+    init_pid: number;
+    conmon_pid: number;
+    container_name: string;
+  }): Promise<LastStart>;
+  // the init's start time (binds the pid across the reads)
+  startTime(pid: number): Promise<string | undefined>;
+  // /proc/PID/uid_map or gid_map, as the daemon reads it (host ids outside)
+  readIdMap(pid: number, which: "uid_map" | "gid_map"): Promise<string>;
+  runtimeUid: number;
+  runtimeGid: number;
+}
+
+export const REAL_BROWSER_PROOF_DEPS = (): BrowserProofDeps => ({
+  inspect: async (name) =>
+    `${
+      (
+        await podman(
+          [
+            "inspect",
+            "--format",
+            "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}",
+            name,
+          ],
+          { timeout: 30 },
+        )
+      ).stdout ?? ""
+    }`.trim(),
+  checkRuntime: async (c) =>
+    await checkStartedRuntime({ ...c, deps: REAL_POST_START_DEPS() }),
+  startTime: async (pid) => (await readProcSnapshot(pid))?.starttime,
+  readIdMap: async (pid, which) =>
+    await readFile(`/proc/${pid}/${which}`, "utf8"),
+  runtimeUid: process.getuid?.() ?? -1,
+  runtimeGid: process.getgid?.() ?? -1,
+});
+
+// The host id that container id maps to in extents, if any.
+function mapsTo(extents: MapExtent[], id: number): number | undefined {
+  const e = extents.find((x) => id >= x.inside && id < x.inside + x.length);
+  return e == null ? undefined : e.outside + (id - e.inside);
+}
+
+// Whether any container id maps to host id.
+function reaches(extents: MapExtent[], hostId: number): boolean {
+  return extents.some(
+    (x) => hostId >= x.outside && hostId < x.outside + x.length,
+  );
+}
+
 /**
- * A browser container found running (its start returns it as it is) that
- * holds no lease here (it outlived a daemon restart): it gets one, as
- * runSeparateBrowser would have given it, so that nothing releases the last
- * lease under it. Only if, under the project's lifecycle lock, the project
- * still runs with its browser-run view current for uid and Podman lists the
- * browser: else (or if that can't be told) no lease, and false.
+ * Prove that a running browser container runs as the project's separate
+ * user (uid/gid: its host ids) with the pinned runtime P:
+ * - conmon, the init's parent, runs exactly P (the post-start check,
+ *   judgeConmonArgv: the full path, never the basename), and
+ * - the init's user namespace maps the project user (container id
+ *   DEFAULT_PROJECT_RUNTIME_UID/GID) to uid/gid, and maps no container id to
+ *   the runtime user's own uid/gid (keep-id maps the project user to it).
+ * The init's start time binds every read to one process. Anything that can't
+ * be read or told is "unknown", never proven.
+ */
+export async function proveSeparateBrowser(
+  { name, uid, gid }: { name: string; uid: number; gid: number },
+  deps: BrowserProofDeps = REAL_BROWSER_PROOF_DEPS(),
+): Promise<BrowserProof> {
+  const unknown = (reason: string): BrowserProof => ({
+    proven: "unknown",
+    reason,
+  });
+  let inspected: string;
+  try {
+    inspected = await deps.inspect(name);
+  } catch {
+    return unknown("inspect-failed");
+  }
+  const [running, initText, conmonText] = inspected.split("|");
+  if (running !== "true") return unknown(`inspect-running:${running ?? ""}`);
+  const init_pid = Number(initText);
+  const conmon_pid = Number(conmonText);
+  if (
+    !Number.isInteger(init_pid) ||
+    init_pid <= 1 ||
+    !Number.isInteger(conmon_pid) ||
+    conmon_pid <= 1
+  ) {
+    return unknown("inspect-pids");
+  }
+  let runtime: LastStart;
+  try {
+    runtime = await deps.checkRuntime({
+      init_pid,
+      conmon_pid,
+      container_name: name,
+    });
+  } catch {
+    return unknown("runtime-check-failed");
+  }
+  if (runtime.matched === false)
+    return { proven: false, reason: `runtime:${runtime.reason ?? ""}` };
+  if (runtime.matched !== true)
+    return unknown(`runtime:${runtime.reason ?? ""}`);
+  let uidMap: MapExtent[] | undefined;
+  let gidMap: MapExtent[] | undefined;
+  try {
+    const before = await deps.startTime(init_pid);
+    uidMap = parseIdMap(await deps.readIdMap(init_pid, "uid_map"));
+    gidMap = parseIdMap(await deps.readIdMap(init_pid, "gid_map"));
+    const after = await deps.startTime(init_pid);
+    if (
+      before == null ||
+      before !== after ||
+      (runtime.init_starttime != null && before !== runtime.init_starttime)
+    ) {
+      return unknown("init-reused");
+    }
+  } catch {
+    return unknown("id-map-unreadable");
+  }
+  if (uidMap == null || gidMap == null) return unknown("id-map-unparsed");
+  if (mapsTo(uidMap, DEFAULT_PROJECT_RUNTIME_UID) !== uid)
+    return { proven: false, reason: "uid_map:project-user" };
+  if (mapsTo(gidMap, DEFAULT_PROJECT_RUNTIME_GID) !== gid)
+    return { proven: false, reason: "gid_map:project-group" };
+  if (deps.runtimeUid < 0 || deps.runtimeGid < 0)
+    return unknown("runtime-ids");
+  if (reaches(uidMap, deps.runtimeUid))
+    return { proven: false, reason: "uid_map:runtime-user" };
+  if (reaches(gidMap, deps.runtimeGid))
+    return { proven: false, reason: "gid_map:runtime-group" };
+  return { proven: true };
+}
+
+/**
+ * A browser container found running at a start that is not known here to be
+ * separate (it outlived a daemon restart, or a stop gave it a lease): under
+ * the project's lifecycle lock, only if the project still runs with its
+ * browser-run view current for uid and Podman lists the browser (else, or if
+ * that can't be told, false), it must be proven to run as the project's
+ * separate user with the pinned runtime (proveSeparateBrowser). Proven: it
+ * gets a rootfs lease (unless it holds one) and true. Not proven, or unknown:
+ * it is removed (its lease, if any, goes back once it is proven gone) and the
+ * start is refused (BrowserNotSeparateError), also when the removal can't be
+ * proven.
  */
 export async function adoptSeparateBrowser({
   project_id,
@@ -3711,16 +3921,20 @@ export async function adoptSeparateBrowser({
   home,
   image,
   uid,
+  gid,
+  proofDeps,
 }: {
   project_id: string;
   name: string;
   home: string;
   image: string;
   uid: number;
+  gid: number;
+  proofDeps?: BrowserProofDeps;
 }): Promise<boolean> {
   if (!isValidUUID(project_id)) throw Error("invalid project id");
   return await withProjectLifecycleLock(project_id, async () => {
-    if (separateBrowserHolds(project_id, name)) return true;
+    if (separateBrowserProven(project_id, name)) return true;
     // Seen running before this lock: a stop may have taken the browser, the
     // project and its views down since. Checked again here; anything not
     // certain takes no lease.
@@ -3737,7 +3951,40 @@ export async function adoptSeparateBrowser({
       });
       return false;
     }
-    await takeBrowserLeaseLocked({ project_id, name, home, image, uid });
+    let proof: BrowserProof;
+    try {
+      proof = await proveSeparateBrowser({ name, uid, gid }, proofDeps);
+    } catch (err) {
+      proof = { proven: "unknown", reason: `proof-failed:${err}` };
+    }
+    if (proof.proven !== true) {
+      logger.error(
+        "browser: a running browser is not shown to run as the project's separate user with the pinned runtime; removing it",
+        { project_id, name, proven: proof.proven, reason: proof.reason },
+      );
+      let gone = false;
+      try {
+        gone = separateBrowserHolds(project_id, name)
+          ? await releaseBrowserLocked(project_id, name)
+          : await browserContainerGone(name);
+      } catch (err) {
+        logger.error("browser: removing an unproven browser failed", {
+          project_id,
+          name,
+          err: `${err}`,
+        });
+        gone = false;
+      }
+      throw new BrowserNotSeparateError(
+        gone
+          ? "this project's browser was not running as the project's own user; it was removed: start it again"
+          : "this project's browser is not shown to run as the project's own user and could not be removed; try again later",
+        proof.reason,
+      );
+    }
+    if (!separateBrowserHolds(project_id, name))
+      await takeBrowserLeaseLocked({ project_id, name, home, image, uid });
+    markBrowserProven(project_id, name);
     return true;
   });
 }
@@ -3831,15 +4078,23 @@ export async function runSeparateBrowser<T>(
       image,
       uid,
     });
+    let result: T;
     try {
-      return await launch({
+      result = await launch({
         rootfs,
         browserRun: projectViewPath(project_id, "browser-run"),
       });
     } catch (err) {
+      // never proven: a failed launch whose removal can't be proven keeps
+      // its lease (released once gone) but no proof, so the next start of
+      // this name proves it (adoptSeparateBrowser) or refuses
       await releaseBrowserLocked(project_id, name);
       throw err;
     }
+    // launched (under the lock, with the separate launch policy): separate
+    // by construction
+    markBrowserProven(project_id, name);
+    return result;
   });
 }
 
@@ -3874,6 +4129,7 @@ async function releaseBrowserLocked(
     return false;
   }
   held.delete(name);
+  forgetBrowser(project_id, name);
   if (held.size === 0) browserHolders.delete(project_id);
   await unmountRootFs(project_id).catch((err) =>
     logger.warn("browser: releasing the rootfs failed", {
@@ -3910,6 +4166,7 @@ async function releaseGoneBrowserLeases(
         : !listed.includes(name);
     if (!gone) continue;
     held.delete(name);
+    forgetBrowser(project_id, name);
     await unmountRootFs(project_id, { immediate: false }).catch((err) =>
       logger.warn("browser: releasing the rootfs failed", {
         project_id,

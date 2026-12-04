@@ -195,7 +195,11 @@ import {
 import {
   acquireSeparateSandbox,
   adoptSeparateBrowser,
+  BrowserNotSeparateError,
   browserHolderCount,
+  proveSeparateBrowser,
+  type BrowserProofDeps,
+  separateBrowserProven,
   releaseSeparateBrowser,
   releaseSeparateSandbox,
   runSeparateBrowser,
@@ -2531,6 +2535,8 @@ describe("project-runner podman orphan fallback", () => {
             home,
             image: "docker.io/library/ubuntu:latest",
             uid: P,
+            gid: P,
+            proofDeps: proofDeps(),
           });
         // the start saw it listed (with its labels); then a stop completed:
         // the browser, the project and its views are gone
@@ -2569,6 +2575,334 @@ describe("project-runner podman orphan fallback", () => {
         // already held: nothing more
         expect(await adopt()).toBe(true);
         expect(mountRootFs).toHaveBeenCalledTimes(2);
+      });
+
+      // The proof's reads (podman inspect, the post-start check, /proc maps)
+      // as fakes: a browser that runs as the project's separate user (P)
+      // with the pinned runtime, unless a test says otherwise.
+      const RUNTIME_UID = 1000;
+      const SEPARATE_MAP = [
+        "0 1001 2001", // container 0..2000 -> rootless inner -> host subuids
+        `2001 ${P} 1`, // the project user -> the separate host uid
+        "2002 3002 63535",
+      ].join("\n");
+      // what keep-id gives: the project user is the runtime user
+      const KEEP_ID_MAP = [
+        "0 100001 2001",
+        `2001 ${RUNTIME_UID} 1`,
+        "2002 102002 63535",
+      ].join("\n");
+      const proofDeps = (over: Partial<BrowserProofDeps> = {}) => {
+        const calls: string[] = [];
+        const deps: BrowserProofDeps = {
+          inspect: async (name) => {
+            calls.push(`inspect ${name}`);
+            return "true|4242|4241";
+          },
+          checkRuntime: async (c) => {
+            calls.push(`runtime ${c.container_name}`);
+            return {
+              init_pid: c.init_pid,
+              conmon_pid: c.conmon_pid,
+              init_starttime: "77",
+              matched: true,
+              tries: 1,
+              checked_at: "now",
+            };
+          },
+          startTime: async () => "77",
+          readIdMap: async () => SEPARATE_MAP,
+          runtimeUid: RUNTIME_UID,
+          runtimeGid: RUNTIME_UID,
+          ...over,
+        };
+        return Object.assign(deps, { calls });
+      };
+
+      describe("the proof that a running browser is separate", () => {
+        const prove = async (over: Partial<BrowserProofDeps> = {}) =>
+          await proveSeparateBrowser(
+            { name: NAME, uid: P, gid: P },
+            proofDeps(over),
+          );
+
+        it("proves a browser with the pinned runtime and the project's separate map (positive control)", async () => {
+          expect(await prove()).toEqual({ proven: true });
+        });
+
+        it("a pre-switch keep-id browser (the project user is the runtime user) is not separate", async () => {
+          expect(await prove({ readIdMap: async () => KEEP_ID_MAP })).toEqual(
+            { proven: false, reason: "uid_map:project-user" },
+          );
+        });
+
+        it("a map that also reaches the runtime user is not separate", async () => {
+          expect(
+            await prove({
+              readIdMap: async () => `${SEPARATE_MAP}\n70000 ${RUNTIME_UID} 1`,
+            }),
+          ).toEqual({ proven: false, reason: "uid_map:runtime-user" });
+        });
+
+        it("the wrong group is not separate", async () => {
+          expect(
+            await prove({
+              readIdMap: async (_pid, which) =>
+                which === "gid_map" ? KEEP_ID_MAP : SEPARATE_MAP,
+            }),
+          ).toEqual({ proven: false, reason: "gid_map:project-group" });
+        });
+
+        it("another runtime is not separate; an unjudgeable one is unknown", async () => {
+          const runtime = (matched: false | "unknown") =>
+            prove({
+              checkRuntime: async (c) => ({
+                init_pid: c.init_pid,
+                conmon_pid: c.conmon_pid,
+                matched,
+                reason: "conmon-runtime",
+                tries: 1,
+                checked_at: "now",
+              }),
+            });
+          expect(await runtime(false)).toEqual({
+            proven: false,
+            reason: "runtime:conmon-runtime",
+          });
+          expect((await runtime("unknown")).proven).toBe("unknown");
+        });
+
+        it("anything that can't be read or told is unknown, never proven", async () => {
+          const failing = async () => {
+            throw new Error("podman failed");
+          };
+          for (const over of [
+            { inspect: failing },
+            { inspect: async () => "false|0|0" },
+            { inspect: async () => "true|x|4241" },
+            { checkRuntime: failing },
+            { readIdMap: failing },
+            { readIdMap: async () => "garbage" },
+            // a different process between the reads
+            {
+              startTime: (() => {
+                let n = 0;
+                return async () => `${77 + n++}`;
+              })(),
+            },
+            { startTime: async () => "78" }, // not the one the check saw
+            { runtimeUid: -1 },
+          ] as Partial<BrowserProofDeps>[]) {
+            expect((await prove(over)).proven).toBe("unknown");
+          }
+        });
+      });
+
+      describe("adopting a browser at a start: keep-id -> separate", () => {
+        const adopt = async (deps = proofDeps()) =>
+          await adoptSeparateBrowser({
+            project_id: project1,
+            name: NAME,
+            home,
+            image: "docker.io/library/ubuntu:latest",
+            uid: P,
+            gid: P,
+            proofDeps: deps,
+          });
+        beforeEach(() => {
+          listed = [NAME];
+          running = true;
+          mockHeldLeases.mockReturnValue(0);
+          (mountRootFs as jest.Mock).mockClear();
+          mockPodman.mockClear(); // the calls, not the implementation
+        });
+
+        it("a proven separate browser is adopted, with a lease (positive control)", async () => {
+          expect(await adopt()).toBe(true);
+          expect(separateBrowserProven(project1, NAME)).toBe(true);
+          expect(separateBrowserHolds(project1, NAME)).toBe(true);
+          expect(mockPodman).not.toHaveBeenCalledWith(
+            expect.arrayContaining(["rm"]),
+            expect.anything(),
+          );
+        });
+
+        it("a same-name pre-switch keep-id browser is refused and removed, with no lease", async () => {
+          mockPodman.mockImplementation(
+            ((impl) => async (args: string[]) => {
+              if (args[0] === "rm" && args.includes(NAME)) listed = [];
+              return await impl(args);
+            })(mockPodman.getMockImplementation()!),
+          );
+          const err = await adopt(
+            proofDeps({ readIdMap: async () => KEEP_ID_MAP }),
+          ).catch((e) => e);
+          expect(err).toBeInstanceOf(BrowserNotSeparateError);
+          expect(err.message).toMatch("it was removed");
+          expect(err.reason).toBe("uid_map:project-user");
+          expect(mockPodman).toHaveBeenCalledWith(
+            ["rm", "--force", "-t", "0", NAME],
+            { timeout: 60 },
+          );
+          expect(mountRootFs).not.toHaveBeenCalled();
+          expect(separateBrowserHolds(project1, NAME)).toBe(false);
+          expect(separateBrowserProven(project1, NAME)).toBe(false);
+        });
+
+        it("an unknown proof is refused, and the browser removed", async () => {
+          mockPodman.mockImplementation(
+            ((impl) => async (args: string[]) => {
+              if (args[0] === "rm" && args.includes(NAME)) listed = [];
+              return await impl(args);
+            })(mockPodman.getMockImplementation()!),
+          );
+          const err = await adopt(
+            proofDeps({
+              inspect: async () => {
+                throw new Error("podman failed");
+              },
+            }),
+          ).catch((e) => e);
+          expect(err).toBeInstanceOf(BrowserNotSeparateError);
+          expect(err.reason).toBe("inspect-failed");
+          expect(listed).toEqual([]);
+          expect(separateBrowserHolds(project1, NAME)).toBe(false);
+        });
+
+        it("an EXITED (or created) leftover browser, listed by ps -a, is removed on the first start and does not block the next", async () => {
+          // the real re-check (state, view, containerNameListed = ps -a) runs
+          // here: only the proof's reads are fakes; inspect says not running
+          mockPodman.mockImplementation(
+            ((impl) => async (args: string[]) => {
+              if (args[0] === "rm" && args.includes(NAME)) listed = [];
+              return await impl(args);
+            })(mockPodman.getMockImplementation()!),
+          );
+          const err = await adopt(
+            proofDeps({ inspect: async () => "false|0|0" }),
+          ).catch((e) => e);
+          expect(err).toBeInstanceOf(BrowserNotSeparateError);
+          expect(err.reason).toBe("inspect-running:false");
+          expect(err.message).toMatch("it was removed");
+          expect(mockPodman).toHaveBeenCalledWith(
+            ["ps", "-a", "--filter", `name=^${NAME}$`, "--format", "{{.Names}}"],
+            { timeout: 30 },
+          );
+          expect(listed).toEqual([]);
+          expect(separateBrowserHolds(project1, NAME)).toBe(false);
+          // the next start finds nothing listed: no adoption, no refusal
+          expect(await adopt(proofDeps())).toBe(false);
+        });
+
+        it("a PAUSED browser goes through the real re-check to the proof (podman's Running value for paused decides proven or unknown; both fail closed unless the runtime+map proof passes)", async () => {
+          // listed (ps -a), inspect reports it running: the proof decides
+          const keepId = proofDeps({ readIdMap: async () => KEEP_ID_MAP });
+          mockPodman.mockImplementation(
+            ((impl) => async (args: string[]) => {
+              if (args[0] === "rm" && args.includes(NAME)) listed = [];
+              return await impl(args);
+            })(mockPodman.getMockImplementation()!),
+          );
+          await expect(adopt(keepId)).rejects.toBeInstanceOf(
+            BrowserNotSeparateError,
+          );
+          expect(keepId.calls).toEqual([`inspect ${NAME}`, `runtime ${NAME}`]);
+          expect(listed).toEqual([]);
+        });
+
+        it("a failed or unproven removal is refused too (never adopted)", async () => {
+          // podman rm fails and the browser stays listed
+          mockPodman.mockImplementation(
+            ((impl) => async (args: string[]) => {
+              if (args[0] === "rm") throw new Error("rm failed");
+              return await impl(args);
+            })(mockPodman.getMockImplementation()!),
+          );
+          const err = await adopt(
+            proofDeps({ readIdMap: async () => KEEP_ID_MAP }),
+          ).catch((e) => e);
+          expect(err).toBeInstanceOf(BrowserNotSeparateError);
+          expect(err.message).toMatch("could not be removed");
+          expect(listed).toEqual([NAME]);
+          expect(mountRootFs).not.toHaveBeenCalled();
+          expect(separateBrowserHolds(project1, NAME)).toBe(false);
+          expect(separateBrowserProven(project1, NAME)).toBe(false);
+        });
+
+        it("a lease a stop gave it is not a proof: the start proves it, and removes it if keep-id", async () => {
+          // the stop adopts the listed (pre-switch) browser's lease
+          mockProjectHasViews.mockResolvedValue(true);
+          mockHeldLeases.mockReturnValue(1);
+          await stop({ project_id: project1 });
+          expect(separateBrowserHolds(project1, NAME)).toBe(true);
+          expect(separateBrowserProven(project1, NAME)).toBe(false);
+          // the start proves it: keep-id, so removed, its lease back, refused
+          mockPodman.mockImplementation(
+            ((impl) => async (args: string[]) => {
+              if (args[0] === "rm" && args.includes(NAME)) listed = [];
+              return await impl(args);
+            })(mockPodman.getMockImplementation()!),
+          );
+          const deps = proofDeps({ readIdMap: async () => KEEP_ID_MAP });
+          await expect(adopt(deps)).rejects.toBeInstanceOf(
+            BrowserNotSeparateError,
+          );
+          expect(deps.calls).toContain(`inspect ${NAME}`);
+          expect(separateBrowserHolds(project1, NAME)).toBe(false);
+        });
+
+        it("a lease a stop gave a separate browser: proven at the start, kept (positive control)", async () => {
+          mockProjectHasViews.mockResolvedValue(true);
+          mockHeldLeases.mockReturnValue(1);
+          await stop({ project_id: project1 });
+          expect(separateBrowserProven(project1, NAME)).toBe(false);
+          (mountRootFs as jest.Mock).mockClear();
+          const deps = proofDeps();
+          expect(await adopt(deps)).toBe(true);
+          expect(deps.calls).toContain(`inspect ${NAME}`);
+          // it held its lease already: no second one
+          expect(mountRootFs).not.toHaveBeenCalled();
+          expect(separateBrowserProven(project1, NAME)).toBe(true);
+        });
+
+        it("a failed launch whose removal can't be proven keeps its lease but no proof; the next start proves it", async () => {
+          // the launch fails, and podman keeps listing the container
+          mockPodman.mockImplementation(
+            ((impl) => async (args: string[]) => {
+              if (args[0] === "rm") throw new Error("rm failed");
+              return await impl(args);
+            })(mockPodman.getMockImplementation()!),
+          );
+          await expect(
+            browser(async () => {
+              listed = [NAME];
+              throw new Error("crun failed");
+            }),
+          ).rejects.toThrow("crun failed");
+          expect(separateBrowserHolds(project1, NAME)).toBe(true);
+          expect(separateBrowserProven(project1, NAME)).toBe(false);
+          // the next same-name start: the proof runs (a keep-id-like map
+          // here, so refused), never a silent adoption
+          const deps = proofDeps({ readIdMap: async () => KEEP_ID_MAP });
+          await expect(adopt(deps)).rejects.toBeInstanceOf(
+            BrowserNotSeparateError,
+          );
+          expect(deps.calls).toContain(`inspect ${NAME}`);
+          expect(separateBrowserProven(project1, NAME)).toBe(false);
+          // and a separate one is proven then (positive control)
+          const ok = proofDeps();
+          expect(await adopt(ok)).toBe(true);
+          expect(ok.calls).toContain(`inspect ${NAME}`);
+          expect(separateBrowserProven(project1, NAME)).toBe(true);
+        });
+
+        it("a browser this daemon launched is separate by construction", async () => {
+          await browser();
+          expect(separateBrowserProven(project1, NAME)).toBe(true);
+          const deps = proofDeps();
+          expect(await adopt(deps)).toBe(true);
+          expect(deps.calls).toEqual([]);
+        });
       });
 
       it("a stop that can't give an unknown browser a lease, or can't list browsers, releases none", async () => {
