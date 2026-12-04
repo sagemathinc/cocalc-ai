@@ -17,9 +17,7 @@ const {
 } = require("../../dist/acp/harness-client.js");
 const { parseAcpHarnessProfile } = require("@cocalc/util/ai/runtime");
 const { HarnessAgent } = require("../../dist/acp/harness-agent.js");
-const {
-  setAgentTurnUsageRecorder,
-} = require("../../dist/acp/turn-usage.js");
+const { setAgentTurnUsageRecorder } = require("../../dist/acp/turn-usage.js");
 const {
   harnessPrompt,
   harnessSessionGuidance,
@@ -609,68 +607,28 @@ test("subscription status accepts only an explicit Claude account identity", () 
     assert.equal(isClaudeSubscriptionStatus(status), false);
 });
 
-test("subscription policy exposes only mediated project tools and refuses unknown or API billing", async (t) => {
-  for (const [flag, permitted, resume] of [
-    ["--subscription-status", true, false],
-    ["--api-key-status", false, false],
-    ["--no-status", false, false],
-    ["--subscription-status", true, true],
-    ["--api-key-status", false, true],
-    ["--no-status", false, true],
-  ]) {
-    const child = spawn(
-      process.execPath,
-      [
-        ...profile.args,
-        "--claude-adapter",
-        "--expect-skill",
-        "--versioned-tools",
-        flag,
-      ],
-      {
-        env: {},
-        stdio: "pipe",
-      },
-    );
-    const closed = new Promise((resolve) => child.once("close", resolve));
-    const client = await AcpHarnessClient.start(
-      {
-        projectId: "project-a",
-        accountId: "account-a",
-        profile: { ...profile, cwd: "/home/user/project-only-worktree" },
-      },
-      async () => ({
-        projectToolServerName: "cocalc_project_fixture_v2",
-        systemPromptAppend:
-          "CoCalc skill fixture: use project_exec for CLI commands.",
-        stdin: child.stdin,
-        stdout: child.stdout,
-        stderr: child.stderr,
-        closed,
-        stop: async () => {
-          child.kill("SIGKILL");
-          await closed;
-        },
-      }),
-      30_000,
-      undefined,
-      "claude-subscription-controller",
-    );
-    t.after(() => client.dispose());
-    await client.open(resume ? "fixture-session" : undefined);
-    const events = [];
-    if (permitted) {
-      await client.prompt("hello", async (event) => events.push(event));
-      assert.ok(events.some((event) => event.type === "message"));
-    } else {
-      await assert.rejects(
-        () => client.prompt("hello", async () => {}),
-        /different billing method|not reported a verifiable subscription identity/,
-      );
-    }
-    await client.dispose();
-  }
-});
+// A Claude subscription binding (the qualified Claude Code profile).
+function subscriptionBinding(cwd) {
+  return {
+    projectId: "project-a",
+    accountId: "account-a",
+    profile: {
+      version: 2,
+      kind: "acp",
+      id: "claude-code",
+      revision: "0.93.0",
+      cwd,
+      credentialMode: "project-managed",
+      executionPolicy: "full-access",
+    },
+    credential: {
+      version: 1,
+      provider: "anthropic",
+      mode: "account-subscription",
+      credentialId: "11111111-1111-4111-8111-111111111111",
+    },
+  };
+}
 
 const PINNED_RELAY = "http://host.containers.internal:9301";
 const pinnedRelayEnv = {
@@ -715,7 +673,6 @@ async function inProjectClient(t, { flags = [], pinned } = {}) {
       },
     },
     async () => ({
-      sessionPolicy: "default",
       subscriptionAuth: "oauth-token",
       ...(pinned ? { pinnedSettingsEnv: pinned } : {}),
       stdin: child.stdin,
@@ -728,8 +685,6 @@ async function inProjectClient(t, { flags = [], pinned } = {}) {
       },
     }),
     30_000,
-    undefined,
-    "claude-subscription-controller",
   );
   t.after(() => client.dispose());
   return client;
@@ -796,7 +751,7 @@ test("an account API-key session is unchanged: no pinned route, no apiKeyHelper 
 test("a Claude subscription run in the project is a normal session whose billing is still verified", async (t) => {
   for (const [flag, permitted] of [
     ["--subscription-status", true],
-    // A relay token reports no plan, like the controller's token.
+    // A relay token reports no plan.
     ["--none-status", true],
     ["--api-key-status", false],
   ]) {
@@ -827,7 +782,6 @@ test("a Claude subscription run in the project is a normal session whose billing
         },
       },
       async () => ({
-        sessionPolicy: "default",
         subscriptionAuth: "oauth-token",
         pinnedSettingsEnv: pinnedRelayEnv,
         stdin: child.stdin,
@@ -840,10 +794,6 @@ test("a Claude subscription run in the project is a normal session whose billing
         },
       }),
       30_000,
-      undefined,
-      // The caller still picks the controller from the credential: the
-      // launcher's own policy wins.
-      "claude-subscription-controller",
     );
     t.after(() => client.dispose());
     await client.open();
@@ -901,7 +851,6 @@ async function inProjectProofClient(t, flags, extra, sessionId) {
       },
     },
     async () => ({
-      sessionPolicy: "default",
       subscriptionAuth: "oauth-token",
       pinnedSettingsEnv: pinnedRelayEnv,
       stdin: child.stdin,
@@ -917,8 +866,6 @@ async function inProjectProofClient(t, flags, extra, sessionId) {
     // like the other identity tests: the identity wait is min(timeout, 6 s),
     // and the whole file must finish within harness-integration's 90 s
     1500,
-    undefined,
-    "claude-subscription-controller",
   );
   t.after(() => client.dispose());
   await client.open(sessionId);
@@ -953,7 +900,9 @@ for (const [label, flags] of [
     const client = await inProjectProofClient(t, flags, {
       hostSubscriptionIdentity: async ({ nonce }) => {
         if (revoked)
-          throw Error("Claude subscription credential is unavailable or revoked");
+          throw Error(
+            "Claude subscription credential is unavailable or revoked",
+          );
         return hostProof()({ nonce });
       },
     });
@@ -1056,39 +1005,14 @@ for (const [name, extra, flags, rejected] of [
   });
 }
 
-test("the controller path ignores a host proof: a silent controller agent still fails", async (t) => {
-  let asked = 0;
-  const client = await start(
-    t,
-    ["--claude-adapter"],
-    undefined,
-    [],
-    undefined,
-    undefined,
-    {
-      hostSubscriptionIdentity: async ({ nonce }) => {
-        asked++;
-        return hostProof()({ nonce });
-      },
-    },
-    "claude-subscription-controller",
-  );
-  await client.open();
-  await assert.rejects(
-    client.prompt("hello", async () => {}),
-    /not reported a verifiable subscription identity/,
-  );
-  assert.equal(asked, 0);
-});
-
-test("the project's instructions cancel the controller's and name the built-in tools", () => {
+test("the project's instructions cancel the former controller's and name the built-in tools", () => {
   const {
     harnessSessionGuidance,
     harnessProjectSessionInstructions,
     PROJECT_MODE_SESSION_NOTE,
   } = require("../../dist/acp/harness-context");
   // what a new session in the project starts with: no controller tools
-  const guidance = harnessSessionGuidance(false);
+  const guidance = harnessSessionGuidance();
   assert.doesNotMatch(
     guidance,
     /mcp__|cocalc_project_|project_exec|\/workspace/,
@@ -1099,7 +1023,6 @@ test("the project's instructions cancel the controller's and name the built-in t
   // the controller's rule, named as no longer valid
   const rule =
     "Project files and CLI commands are accessible only through the project tools described in these instructions.";
-  assert.ok(harnessSessionGuidance(true).includes(rule));
   assert.ok(
     PROJECT_MODE_SESSION_NOTE.includes(`"${rule}" None of that applies`),
   );
@@ -1160,6 +1083,100 @@ test("in the project, a session moved from the controller gets the project's ins
   assert.deepEqual(sets, [["fixture-session", current]]);
 });
 
+test("a session whose process stopped mid-turn is told so with its next resumed turn, once", async (t) => {
+  // The host's marks (sessionOpenTurns): a turn the agent never ended.
+  const open = new Set();
+  const calls = [];
+  let unreadable = false;
+  const sessionOpenTurns = {
+    isOpen: (id) => {
+      if (unreadable) throw Error("SQLITE_BUSY");
+      return open.has(id);
+    },
+    open: (id) => {
+      calls.push(["open", id]);
+      open.add(id);
+    },
+    close: (id) => {
+      calls.push(["close", id]);
+      open.delete(id);
+    },
+  };
+  const client = async (sessionId, echo = true) =>
+    await inProjectProofClient(
+      t,
+      ["--subscription-status", ...(echo ? ["--echo-prompt-start"] : [])],
+      { hostSubscriptionIdentity: hostProof(), sessionOpenTurns },
+      sessionId,
+    );
+  const text = async (c, prompt = "hello") => {
+    const events = [];
+    await c.prompt(prompt, async (event) => events.push(event));
+    return events
+      .filter((event) => event.type === "message")
+      .map((event) => event.text)
+      .join("");
+  };
+
+  // A turn the agent ends closes its mark.
+  const first = await client("fixture-session", false);
+  await text(first);
+  assert.deepEqual(calls, [
+    ["open", "fixture-session"],
+    ["close", "fixture-session"],
+  ]);
+  // The process stops mid-turn (a restart, say): the mark stays.
+  calls.length = 0;
+  await assert.rejects(first.prompt("heap-exhaustion", async () => {}));
+  await first.dispose();
+  assert.deepEqual(calls, [["open", "fixture-session"]]);
+  assert.ok(open.has("fixture-session"));
+
+  // Resumed: its next turn says what happened, before the message; then the
+  // mark is gone and later turns are plain.
+  const resumed = await client("fixture-session");
+  const told = await text(resumed);
+  assert.ok(told.startsWith("[CoCalc note]"), told);
+  // (the fixture echoes a prompt's first line; the note is all of this)
+  const { interruptedTurnPrompt } = require("../../dist/acp/harness-client");
+  assert.match(
+    interruptedTurnPrompt(),
+    /^\[CoCalc note\]\n[^]*that may or may not have been a person\. Do not resume them on your own: ask, or follow the person's latest message\.\n\[\/CoCalc note\]\n\n$/,
+  );
+  // a person's deliberate stop must always win: never claim nobody stopped it
+  assert.doesNotMatch(
+    interruptedTurnPrompt(),
+    /nobody asked|nobody|not a person/,
+  );
+  assert.match(
+    interruptedTurnPrompt(),
+    /Do not resume them on your own: ask, or follow the person.s latest message\./,
+  );
+  assert.ok(!open.has("fixture-session"));
+  assert.equal(await text(resumed), "hello");
+  await resumed.dispose();
+  // ... and the session's next resume says nothing.
+  const again = await client("fixture-session");
+  assert.equal(await text(again), "hello");
+  await again.dispose();
+
+  // Never before a native command (it must come first); a store that can't
+  // be read claims nothing; a new session has no previous turn.
+  open.add("fixture-session");
+  const native = await client("fixture-session");
+  assert.ok(!(await text(native, "/compact")).startsWith("[CoCalc note]"));
+  await native.dispose();
+  unreadable = true;
+  const unknown = await client("fixture-session");
+  assert.equal(await text(unknown), "hello");
+  await unknown.dispose();
+  unreadable = false;
+  open.add("fixture-session");
+  const fresh = await client(undefined);
+  assert.equal(await text(fresh), "hello");
+  await fresh.dispose();
+});
+
 test("in the project, a new session starts with the project's instructions recorded", async (t) => {
   const { createHash } = require("node:crypto");
   const {
@@ -1197,6 +1214,14 @@ test("in the project, a new session starts with the project's instructions recor
 });
 
 test("a resumed session gets newer CoCalc instructions with its next turn, once", async (t) => {
+  const { createHash } = require("node:crypto");
+  const {
+    harnessProjectSessionInstructions,
+  } = require("../../dist/acp/harness-context");
+  // The version is the hash of the instructions the session is given.
+  const current = createHash("sha256")
+    .update(harnessProjectSessionInstructions())
+    .digest("hex");
   for (const [resume, stored, expectUpdate] of [
     [true, undefined, true], // a session from before versions were recorded
     [true, "an older version", true],
@@ -1204,32 +1229,15 @@ test("a resumed session gets newer CoCalc instructions with its next turn, once"
     [true, "unreadable", true], // a store that cannot be read: unknown
     [false, undefined, false], // a new session starts with them
   ]) {
-    const child = spawn(
-      process.execPath,
-      [
-        ...profile.args,
-        "--claude-adapter",
-        "--expect-skill",
-        "--versioned-tools",
-        "--subscription-status",
-        "--echo-prompt-start",
-      ],
-      { env: {}, stdio: "pipe" },
-    );
-    const closed = new Promise((resolve) => child.once("close", resolve));
     const versions = new Map();
     const sets = [];
-    let current;
-    const client = await AcpHarnessClient.start(
+    if (stored && stored !== "current" && stored !== "unreadable")
+      versions.set("fixture-session", stored);
+    const client = await inProjectProofClient(
+      t,
+      ["--subscription-status", "--echo-prompt-start"],
       {
-        projectId: "project-a",
-        accountId: "account-a",
-        profile: { ...profile, cwd: "/home/user/project-only-worktree" },
-      },
-      async () => ({
-        projectToolServerName: "cocalc_project_fixture_v2",
-        systemPromptAppend:
-          "CoCalc skill fixture: use project_exec for CLI commands.",
+        hostSubscriptionIdentity: hostProof(),
         sessionInstructions: {
           get: (id) => {
             if (stored === "unreadable") throw Error("SQLITE_BUSY");
@@ -1240,36 +1248,9 @@ test("a resumed session gets newer CoCalc instructions with its next turn, once"
             versions.set(id, version);
           },
         },
-        stdin: child.stdin,
-        stdout: child.stdout,
-        stderr: child.stderr,
-        closed,
-        stop: async () => {
-          child.kill("SIGKILL");
-          await closed;
-        },
-      }),
-      30_000,
-      undefined,
-      "claude-subscription-controller",
+      },
+      resume ? "fixture-session" : undefined,
     );
-    t.after(() => client.dispose());
-    // The version is the hash of the instructions the session is given.
-    const { createHash } = require("node:crypto");
-    const {
-      harnessSessionGuidance,
-    } = require("../../dist/acp/harness-context");
-    current = createHash("sha256")
-      .update(
-        [
-          "CoCalc skill fixture: use project_exec for CLI commands.",
-          harnessSessionGuidance(true),
-        ].join("\n\n"),
-      )
-      .digest("hex");
-    if (stored && stored !== "current" && stored !== "unreadable")
-      versions.set("fixture-session", stored);
-    await client.open(resume ? "fixture-session" : undefined);
     const firstLines = async () => {
       const events = [];
       await client.prompt("hello", async (event) => events.push(event));
@@ -1302,8 +1283,9 @@ test("subscription policy refuses an unqualified adapter", async () => {
   await assert.rejects(
     () =>
       AcpHarnessClient.start(
-        { projectId: "project-a", accountId: "account-a", profile },
+        subscriptionBinding("/tmp"),
         async () => ({
+          pinnedSettingsEnv: pinnedRelayEnv,
           stdin: child.stdin,
           stdout: child.stdout,
           stderr: child.stderr,
@@ -1314,15 +1296,12 @@ test("subscription policy refuses an unqualified adapter", async () => {
           },
         }),
         30_000,
-        undefined,
-        "claude-subscription-controller",
       ),
     /qualified Claude adapter/,
   );
 });
 
-test("subscription waits for delayed identity before sending a prompt or enabling tools", async (t) => {
-  let resumed = false;
+test("subscription waits for delayed identity before sending a prompt", async (t) => {
   const client = await start(
     t,
     ["--claude-adapter", "--delayed-status", "--steering"],
@@ -1330,18 +1309,13 @@ test("subscription waits for delayed identity before sending a prompt or enablin
     [],
     undefined,
     undefined,
-    {
-      resumeTools: () => {
-        resumed = true;
-      },
-    },
-    "claude-subscription-controller",
+    {},
+    true,
   );
   await client.open();
   const events = [];
   const result = client.prompt("hello", async (event) => events.push(event));
   assert.equal(client.running, true);
-  assert.equal(resumed, false);
   assert.equal(events.length, 0);
   assert.equal(await client.steer("wait for verification"), "idle");
   await assert.rejects(
@@ -1349,43 +1323,11 @@ test("subscription waits for delayed identity before sending a prompt or enablin
     /idle and open/,
   );
   assert.equal((await result).stopReason, "end_turn");
-  assert.equal(resumed, true);
   assert.ok(events.some((event) => event.type === "message"));
 });
 
-test("injected guidance ends pending project job waits", async (t) => {
-  let released = 0;
-  const client = await start(
-    t,
-    ["--steering"],
-    undefined,
-    [],
-    undefined,
-    undefined,
-    {
-      releaseToolWaits: () => {
-        released++;
-      },
-    },
-  );
-  await client.open();
-  let ready;
-  const started = new Promise((resolve) => (ready = resolve));
-  const result = client.prompt("hang", async (event) => {
-    if (event.type === "message" && event.text === "working") ready();
-  });
-  await started;
-  assert.equal(released, 0);
-  assert.equal(await client.steer("use the safer path"), "injected");
-  assert.equal(released, 1);
-  await result;
-  assert.equal(await client.steer("too late"), "idle");
-  assert.equal(released, 1);
-});
-
 for (const action of ["cancel", "dispose"]) {
-  test(`${action} interrupts the subscription identity wait without sending or enabling tools`, async (t) => {
-    let resumed = false;
+  test(`${action} interrupts the subscription identity wait without sending`, async (t) => {
     const client = await start(
       t,
       ["--claude-adapter", "--no-status"],
@@ -1393,12 +1335,8 @@ for (const action of ["cancel", "dispose"]) {
       [],
       undefined,
       undefined,
-      {
-        resumeTools: () => {
-          resumed = true;
-        },
-      },
-      "claude-subscription-controller",
+      {},
+      true,
     );
     await client.open();
     const events = [];
@@ -1408,7 +1346,6 @@ for (const action of ["cancel", "dispose"]) {
     );
     await client[action]();
     await rejected;
-    assert.equal(resumed, false);
     assert.deepEqual(events, []);
   });
 }
@@ -1420,7 +1357,6 @@ for (const [flag, message] of [
   ["--unknown-plan", /Unsupported Claude subscription plan/],
 ]) {
   test(`${flag} gives an accurate subscription error without inference`, async (t) => {
-    let resumed = false;
     const client = await start(
       t,
       ["--claude-adapter", flag],
@@ -1428,19 +1364,16 @@ for (const [flag, message] of [
       [],
       undefined,
       undefined,
-      {
-        resumeTools: () => {
-          resumed = true;
-        },
-      },
-      "claude-subscription-controller",
+      {},
+      true,
     );
     await client.open();
+    const events = [];
     await assert.rejects(
-      client.prompt("hello", async () => {}),
+      client.prompt("hello", async (event) => events.push(event)),
       message,
     );
-    assert.equal(resumed, false);
+    assert.ok(!events.some((event) => event.type === "message"));
   });
 }
 
@@ -1457,7 +1390,6 @@ function adapter(
   let launches = 0;
   const launchedSessions = [];
   let stops = 0;
-  let askAsync;
   const agent = new HarnessAgent(
     {
       projectId: "project-a",
@@ -1511,9 +1443,7 @@ function adapter(
           await closed;
           if (cleanupFails) throw Error("test launcher stop failed");
         },
-        setAsyncQuestionHandler: (handler) => {
-          askAsync = handler;
-        },
+        ...(subscription ? { pinnedSettingsEnv: pinnedRelayEnv } : {}),
         ...(connector
           ? {
               beginConnectorTurn: connector.begin,
@@ -1562,82 +1492,8 @@ function adapter(
     launches: () => launches,
     launchedSessions,
     stops: () => stops,
-    askAsync: (input) => askAsync(input),
   };
 }
-
-test("Claude tool questions return before the answer and steer the same running turn", async (t) => {
-  const created = [];
-  const attention = {
-    createAsyncQuestion: async (request) => {
-      created.push(request);
-      return { attention_id: "saved-question" };
-    },
-  };
-  const { agent, request, events, askAsync } = adapter(
-    t,
-    ["--steering"],
-    attention,
-  );
-  let ready;
-  const started = new Promise((resolve) => {
-    ready = resolve;
-  });
-  const run = agent.evaluate({
-    ...request,
-    prompt: "hang",
-    stream: async (event) => {
-      events.push(event);
-      if (event.event?.text === "working") ready();
-    },
-  });
-  await started;
-  await assert.rejects(
-    askAsync({
-      request_id: "bad",
-      questions: [{ title: "Secret?", isSecret: true }],
-    }),
-    /Secret/,
-  );
-  assert.deepEqual(
-    await askAsync({
-      request_id: "color",
-      questions: [{ title: "Which color?", options: ["Blue", "Green"] }],
-    }),
-    {
-      question_id: "saved-question",
-      status: "pending",
-    },
-  );
-  assert.equal(created.length, 1);
-  assert.equal(created[0].context.chat.thread_id, "conversation-a");
-  assert.equal(created[0].context.chat.harness_session_id, "fixture-session");
-  assert.deepEqual(
-    await agent.steer("fixture-session", {
-      ...request,
-      session_id: "replaced-session",
-      prompt: "stale answer",
-    }),
-    { state: "missing" },
-  );
-  assert.equal(agent.hasRunningTurn("fixture-session"), true);
-  assert.deepEqual(
-    await agent.steer("fixture-session", {
-      ...request,
-      prompt: "Answer: Green",
-    }),
-    {
-      state: "steered",
-      threadId: "fixture-session",
-    },
-  );
-  await run;
-  assert.equal(events.at(-1).finalResponse, "workingsteered: Answer: Green");
-  await assert.rejects(
-    askAsync({ request_id: "late", questions: [{ title: "Too late?" }] }),
-    /active agent turn/,
-  );
-});
 
 test("retained harnesses revalidate credential authority before every turn", async (t) => {
   let checks = 0;
@@ -1741,49 +1597,14 @@ test("agent adapter persists streaming and stop before summary and reuses its se
   assert.equal(launches(), 1);
 });
 
-test("a completed turn is persisted (turnCompleted) before its summary", async (t) => {
-  const seen = [];
-  let events;
-  const created = adapter(
-    t,
-    [],
-    undefined,
-    false,
-    undefined,
-    false,
-    undefined,
-    {
-      turnCompleted: async () => {
-        seen.push(events.filter((event) => event.type === "summary").length);
-      },
-    },
-  );
-  events = created.events;
-  await created.agent.evaluate(created.request);
-  assert.deepEqual(seen, [0]);
-  assert.equal(events.at(-1).type, "summary");
-});
-
-test("a turn whose completion cannot be persisted fails instead of reporting success", async (t) => {
-  const { agent, request, events } = adapter(
-    t,
-    [],
-    undefined,
-    false,
-    undefined,
-    false,
-    undefined,
-    {
-      turnCompleted: async () => {
-        throw Error("transcripts were not saved");
-      },
-    },
-  );
-  await assert.rejects(agent.evaluate(request), /transcripts were not saved/);
-  assert.equal(
-    events.some((event) => event.type === "summary"),
-    false,
-  );
+test("a completed turn's summary names its last assistant message, for copies", async (t) => {
+  const { agent, request, events } = adapter(t, ["--message-ids"]);
+  await agent.evaluate(request);
+  assert.match(events.at(-1).lastMessageId, /^msg_fixture_\d+$/);
+  // Without message ids from the harness, there is none.
+  const plain = adapter(t);
+  await plain.agent.evaluate(plain.request);
+  assert.equal("lastMessageId" in plain.events.at(-1), false);
 });
 
 test("explicit context reset retires the warm harness before opening a fresh session", async (t) => {
@@ -1930,49 +1751,6 @@ test("a Claude limit rejection is the failure of the turn it ended", async (t) =
       failure.resets_at > before && failure.resets_at <= before + 3_700_000,
     );
   }
-});
-
-test("each turn gives its publication context to the process, and takes it back after", async (t) => {
-  const contexts = [];
-  const { agent, request } = adapter(
-    t,
-    [],
-    undefined,
-    false,
-    undefined,
-    false,
-    undefined,
-    { setTurnPublicationContext: (context) => contexts.push(context) },
-  );
-  const chat = {
-    ...request.chat,
-    message_date: "2026-10-19T04:24:28.000Z",
-  };
-  await agent.evaluate({ ...request, chat });
-  await agent.evaluate({
-    ...request,
-    chat: {
-      ...chat,
-      message_date: "2026-10-19T05:00:00.000Z",
-      workbench: false,
-    },
-  });
-  assert.deepEqual(contexts, [
-    {
-      path: "a.chat",
-      thread_id: "conversation-a",
-      message_date: "2026-10-19T04:24:28.000Z",
-      workbench: true,
-    },
-    undefined,
-    {
-      path: "a.chat",
-      thread_id: "conversation-a",
-      message_date: "2026-10-19T05:00:00.000Z",
-      workbench: false,
-    },
-    undefined,
-  ]);
 });
 
 const textChunk = (text, messageId) => ({
@@ -2204,10 +1982,7 @@ for (const sizes of [
 }
 
 test("oversized images are rejected before tool execution and leave the session usable", async (t) => {
-  let resumes = 0;
-  const client = await start(t, [], undefined, [], undefined, undefined, {
-    resumeTools: () => resumes++,
-  });
+  const client = await start(t);
   await client.open();
   const image = (size) => ({
     mimeType: "image/png",
@@ -2219,14 +1994,16 @@ test("oversized images are rejected before tool execution and leave the session 
     Array(ACP_MAX_IMAGES + 1).fill(image(1)),
     [{ mimeType: "image/png", data: "not base64" }],
   ]) {
+    const events = [];
     await assert.rejects(
-      client.prompt("images", async () => {}, images),
+      client.prompt("images", async (event) => events.push(event), images),
       (error) => error.code === "rejected",
     );
-    assert.equal(resumes, 0);
+    assert.deepEqual(events, []);
   }
-  await client.prompt("hello", async () => {});
-  assert.equal(resumes, 1);
+  const events = [];
+  await client.prompt("hello", async (event) => events.push(event));
+  assert.ok(events.some((event) => event.type === "message"));
 });
 
 test("outbound bound fits maximum images and JSON-escaped text without raising the inbound bound", async () => {
@@ -2781,31 +2558,23 @@ test("harness context preserves user input and does not invent missing attributi
     }).includes('Project working directory for this turn: "/home/user/work"'),
   );
   // Static guidance is in the session's system prompt, once.
-  const project = harnessSessionGuidance(false);
-  const subscription = harnessSessionGuidance(true);
-  for (const guidance of [project, subscription]) {
-    assert.ok(
-      guidance.includes(
-        '"/opt/cocalc/bin/node" "/opt/cocalc/bin2/cocalc-cli.js"',
-      ),
-    );
-    assert.ok(guidance.includes("not an authorization grant"));
-    // Waiting is done with watchers, not by keeping the turn open.
-    assert.ok(guidance.includes("does not wake you"));
-    assert.ok(
-      guidance.includes(
-        '`"/opt/cocalc/bin/node" "/opt/cocalc/bin2/cocalc-cli.js" sensor watch ...`',
-      ),
-    );
-    assert.ok(!prompt.includes("sensor watch"));
-  }
-  assert.ok(project.includes("/home/user/.claude/skills/cocalc/SKILL.md"));
+  const guidance = harnessSessionGuidance();
   assert.ok(
-    !subscription.includes("/home/user/.claude/skills/cocalc/SKILL.md"),
+    guidance.includes(
+      '"/opt/cocalc/bin/node" "/opt/cocalc/bin2/cocalc-cli.js"',
+    ),
   );
-  assert.ok(subscription.includes("request_user_input_async"));
-  assert.ok(subscription.includes("project_read_image"));
-  assert.ok(!project.includes("request_user_input_async"));
+  assert.ok(guidance.includes("not an authorization grant"));
+  // Waiting is done with watchers, not by keeping the turn open.
+  assert.ok(guidance.includes("does not wake you"));
+  assert.ok(
+    guidance.includes(
+      '`"/opt/cocalc/bin/node" "/opt/cocalc/bin2/cocalc-cli.js" sensor watch ...`',
+    ),
+  );
+  assert.ok(!prompt.includes("sensor watch"));
+  assert.ok(guidance.includes("/home/user/.claude/skills/cocalc/SKILL.md"));
+  assert.ok(!guidance.includes("request_user_input_async"));
   assert.equal(harnessPrompt({ ...request, prompt: "/compact" }), "/compact");
   assert.equal(harnessPrompt({ ...request, chat: undefined }), request.prompt);
   assert.equal(
@@ -2913,19 +2682,18 @@ async function start(
   nodeArgs = [],
   onExit,
   beforeStop,
-  toolHooks = {},
-  sessionPolicy = "default",
+  processExtras = {},
+  subscription = false,
 ) {
   let child;
+  const command = { ...profile, args: [...nodeArgs, ...profile.args, ...args] };
   const client = await AcpHarnessClient.start(
-    {
-      projectId: "project-a",
-      accountId: "account-a",
-      profile: { ...profile, args: [...nodeArgs, ...profile.args, ...args] },
-    },
-    async ({ profile }) => {
-      child = spawn(profile.executable, profile.args, {
-        cwd: profile.cwd,
+    subscription
+      ? subscriptionBinding(profile.cwd)
+      : { projectId: "project-a", accountId: "account-a", profile: command },
+    async () => {
+      child = spawn(command.executable, command.args, {
+        cwd: command.cwd,
         env: {},
         stdio: "pipe",
       });
@@ -2940,7 +2708,8 @@ async function start(
         await closed;
       });
       return {
-        ...toolHooks,
+        ...(subscription ? { pinnedSettingsEnv: pinnedRelayEnv } : {}),
+        ...processExtras,
         stdout: child.stdout,
         stdin: child.stdin,
         stderr: child.stderr,
@@ -2954,34 +2723,10 @@ async function start(
     },
     1500,
     questionHandler,
-    sessionPolicy,
   );
   t.after(() => client.dispose());
   return client;
 }
-test("cancellation fences mediated tools and the next prompt resumes them", async (t) => {
-  const calls = [];
-  const client = await start(t, [], undefined, [], undefined, undefined, {
-    cancelTools: async () => {
-      calls.push("cancel");
-    },
-    resumeTools: () => {
-      calls.push("resume");
-    },
-  });
-  await client.open();
-  let ready;
-  const entered = new Promise((resolve) => {
-    ready = resolve;
-  });
-  const run = client.prompt("hang", async () => ready());
-  await entered;
-  await client.cancel();
-  await run;
-  assert.deepEqual(calls, ["resume", "cancel"]);
-  await client.prompt("hello", async () => {});
-  assert.deepEqual(calls, ["resume", "cancel", "resume"]);
-});
 test("failed process cleanup can be retried without reusing the disposed client", async (t) => {
   let attempts = 0;
   const client = await start(t, [], undefined, [], undefined, async () => {
@@ -3490,17 +3235,13 @@ test("Claude runs the newest Opus unless a model was chosen", async (t) => {
 });
 
 test("native session forks negotiate support, preserve the source and never load or prompt", async (t) => {
-  for (const [flags, policy, code] of [
-    [["--fork"], "default", undefined],
-    [
-      ["--fork", "--claude-adapter"],
-      "claude-subscription-controller",
-      undefined,
-    ],
-    [[], "default", "unsupported"],
-    [["--fork", "--fork-same-id"], "default", "rejected"],
-    [["--fork", "--fork-reject"], "default", "rejected"],
-    [["--fork", "--fork-hang"], "default", "outcome_unknown"],
+  for (const [flags, subscription, code] of [
+    [["--fork"], false, undefined],
+    [["--fork", "--claude-adapter"], true, undefined],
+    [[], false, "unsupported"],
+    [["--fork", "--fork-same-id"], false, "rejected"],
+    [["--fork", "--fork-reject"], false, "rejected"],
+    [["--fork", "--fork-hang"], false, "outcome_unknown"],
   ]) {
     const child = spawn(process.execPath, [...profile.args, ...flags], {
       env: {},
@@ -3508,8 +3249,11 @@ test("native session forks negotiate support, preserve the source and never load
     });
     const closed = new Promise((resolve) => child.once("close", resolve));
     const client = await AcpHarnessClient.start(
-      { projectId: "project", accountId: "account", profile },
+      subscription
+        ? subscriptionBinding(profile.cwd)
+        : { projectId: "project", accountId: "account", profile },
       async () => ({
+        ...(subscription ? { pinnedSettingsEnv: pinnedRelayEnv } : {}),
         stdin: child.stdin,
         stdout: child.stdout,
         stderr: child.stderr,
@@ -3520,8 +3264,6 @@ test("native session forks negotiate support, preserve the source and never load
         },
       }),
       1500,
-      undefined,
-      policy,
     );
     t.after(() => client.dispose());
     if (code) await assert.rejects(client.fork("source-session"), { code });
@@ -3530,6 +3272,11 @@ test("native session forks negotiate support, preserve the source and never load
         sessionId: "forked-fixture-session",
       });
       assert.equal(client.sessionId, undefined);
+      // Up to a message: the fork point goes in the adapter's _meta field.
+      assert.deepEqual(
+        await client.fork("source-session", { upToMessageId: "msg_01abc" }),
+        { sessionId: "forked-at-1-msg_01abc" },
+      );
     }
     await client.dispose();
   }
@@ -3962,28 +3709,8 @@ test("an unavailable directory on session/resume gets the directory guidance", a
     return true;
   });
 });
-test("a subscription resume with an unavailable workspace keeps the saved conversation", async (t) => {
-  const client = await start(
-    t,
-    ["--claude-adapter", "--resume-cap", "--reject-cwd"],
-    undefined,
-    [],
-    undefined,
-    undefined,
-    {},
-    "claude-subscription-controller",
-  );
-  await assert.rejects(client.open("fixture-session"), (error) => {
-    assert.equal(error.code, "rejected");
-    assert.match(error.message, /isolated Claude workspace is unavailable/);
-    assert.match(error.message, /saved conversation has not been replaced/);
-    assert.match(error.message, /ACP session\/resume, code -32602/);
-    assert.ok(!error.message.includes("secret"));
-    return true;
-  });
-});
 for (const [flag, guidance] of [
-  ["--reject-cwd", /isolated Claude workspace is unavailable/],
+  ["--reject-cwd", /existing project directory/],
   ["--reject-auth", /reconnect your Claude subscription/],
   ["--reject-params", /site administrator to update the agent runtime/],
 ]) {
@@ -3996,7 +3723,7 @@ for (const [flag, guidance] of [
       undefined,
       undefined,
       {},
-      "claude-subscription-controller",
+      true,
     );
     await assert.rejects(client.open(), (error) => {
       assert.equal(error.code, "rejected");
@@ -4260,7 +3987,7 @@ test("an arbitrary ACP harness never begins a CoCalc connector turn", async (t) 
   assert.deepEqual(calls, []);
 });
 
-test("a token-authenticated controller is admitted without a reported plan", async (t) => {
+test("a token-authenticated subscription agent is admitted without a reported plan", async (t) => {
   const client = await start(
     t,
     ["--claude-adapter", "--none-status"],
@@ -4269,7 +3996,7 @@ test("a token-authenticated controller is admitted without a reported plan", asy
     undefined,
     undefined,
     { subscriptionAuth: "oauth-token" },
-    "claude-subscription-controller",
+    true,
   );
   await client.open();
   const events = [];
@@ -4277,7 +4004,7 @@ test("a token-authenticated controller is admitted without a reported plan", asy
   assert.ok(events.some((event) => event.type === "message"));
 });
 
-test("a token-authenticated controller still refuses API-key billing", async (t) => {
+test("a token-authenticated subscription agent still refuses API-key billing", async (t) => {
   const client = await start(
     t,
     ["--claude-adapter", "--api-key-status"],
@@ -4286,7 +4013,7 @@ test("a token-authenticated controller still refuses API-key billing", async (t)
     undefined,
     undefined,
     { subscriptionAuth: "oauth-token" },
-    "claude-subscription-controller",
+    true,
   );
   await client.open();
   await assert.rejects(
@@ -4295,105 +4022,20 @@ test("a token-authenticated controller still refuses API-key billing", async (t)
   );
 });
 
-test("a site-funded Claude turn is admitted before its prompt and settled after it", async (t) => {
-  const calls = [];
-  const { agent, request, events, stops } = adapter(
-    t,
-    ["--claude-adapter", "--delayed-status"],
-    undefined,
-    false,
-    undefined,
-    true,
-    undefined,
-    {
-      beginFundedTurn: async (chat) => calls.push(["begin", chat.path]),
-      endFundedTurn: async (end) => calls.push(["end", end.status]),
-    },
-  );
-  await agent.evaluate(request);
-  assert.deepEqual(calls, [
-    ["begin", "a.chat"],
-    ["end", "committed"],
-  ]);
-  assert.equal(events.at(-1).type, "summary");
-  assert.equal(stops(), 0);
-});
-
-test("a site-funded Claude turn that is not admitted fails with the reason, and keeps the harness", async (t) => {
-  let admit = false;
-  const ended = [];
-  const { agent, request, launches, stops } = adapter(
-    t,
-    ["--claude-adapter", "--delayed-status"],
-    undefined,
-    false,
-    undefined,
-    true,
-    undefined,
-    {
-      beginFundedTurn: async () => {
-        if (!admit)
-          throw Error("You have used your weekly included AI allowance.");
-      },
-      endFundedTurn: async (end) => ended.push(end.status),
-    },
-  );
-  await assert.rejects(
-    () => agent.evaluate(request),
-    /weekly included AI allowance/,
-  );
-  // Never admitted, so nothing to settle, and the harness is fine.
-  assert.deepEqual(ended, []);
-  assert.equal(stops(), 0);
-  admit = true;
-  await agent.evaluate({ ...request, session_id: "fixture-session" });
-  assert.deepEqual(ended, ["committed"]);
-  assert.equal(launches(), 1);
-});
-
-test("a site-funded Claude turn near its allowance shows the usage warning", async (t) => {
-  const usageWarning = {
-    window: "5h",
-    percent: 83,
-    threshold: 80,
-    resetAt: "2026-10-27T14:10:00.000Z",
-  };
-  const { agent, request, events } = adapter(
-    t,
-    ["--claude-adapter", "--delayed-status"],
-    undefined,
-    false,
-    undefined,
-    true,
-    undefined,
-    {
-      beginFundedTurn: async () => ({ usageWarning }),
-      endFundedTurn: async () => {},
-    },
-  );
-  await agent.evaluate(request);
-  const warnings = events.filter(
-    (payload) =>
-      payload.type === "event" && payload.event.type === "usage_warning",
-  );
-  assert.deepEqual(
-    warnings.map((payload) => payload.event),
-    // Project-visible: no exact use or reset time.
-    [{ type: "usage_warning", window: "5h", threshold: 80 }],
-  );
-  assert.equal(events.at(-1).type, "summary");
-});
-
 test("session/load has its own budget: default, configured and never below the request timeout", () => {
   assert.equal(DEFAULT_SESSION_LOAD_TIMEOUT_MS, 180_000);
   assert.equal(resolveSessionLoadTimeoutMs(30_000, {}), 180_000);
   assert.equal(
-    resolveSessionLoadTimeoutMs(30_000, { COCALC_ACP_SESSION_LOAD_TIMEOUT_MS: "600000" }),
+    resolveSessionLoadTimeoutMs(30_000, {
+      COCALC_ACP_SESSION_LOAD_TIMEOUT_MS: "600000",
+    }),
     600_000,
   );
   for (const bad of ["", "abc", "0", "-5"]) {
     assert.equal(
-      resolveSessionLoadTimeoutMs(30_000, { COCALC_ACP_SESSION_LOAD_TIMEOUT_MS: bad }),
+      resolveSessionLoadTimeoutMs(30_000, {
+        COCALC_ACP_SESSION_LOAD_TIMEOUT_MS: bad,
+      }),
       180_000,
       bad,
     );
@@ -4401,14 +4043,18 @@ test("session/load has its own budget: default, configured and never below the r
   // Above the largest timer delay Node would fire at once: capped instead.
   for (const huge of ["2147483648", "9999999999", "1e12"]) {
     assert.equal(
-      resolveSessionLoadTimeoutMs(30_000, { COCALC_ACP_SESSION_LOAD_TIMEOUT_MS: huge }),
+      resolveSessionLoadTimeoutMs(30_000, {
+        COCALC_ACP_SESSION_LOAD_TIMEOUT_MS: huge,
+      }),
       2_147_483_647,
       huge,
     );
   }
   // A configured value below the general request timeout never shortens it.
   assert.equal(
-    resolveSessionLoadTimeoutMs(30_000, { COCALC_ACP_SESSION_LOAD_TIMEOUT_MS: "1000" }),
+    resolveSessionLoadTimeoutMs(30_000, {
+      COCALC_ACP_SESSION_LOAD_TIMEOUT_MS: "1000",
+    }),
     30_000,
   );
 });
@@ -4449,7 +4095,8 @@ test("session/load still times out at its own configured budget", async (t) => {
   const previous = process.env.COCALC_ACP_SESSION_LOAD_TIMEOUT_MS;
   process.env.COCALC_ACP_SESSION_LOAD_TIMEOUT_MS = "500";
   t.after(() => {
-    if (previous === undefined) delete process.env.COCALC_ACP_SESSION_LOAD_TIMEOUT_MS;
+    if (previous === undefined)
+      delete process.env.COCALC_ACP_SESSION_LOAD_TIMEOUT_MS;
     else process.env.COCALC_ACP_SESSION_LOAD_TIMEOUT_MS = previous;
   });
   // Request timeout 300 ms, load budget 500 ms, replay 3 s: the load must fail.
@@ -4470,13 +4117,19 @@ test("an agent that offers session/resume is resumed without the history replay"
   const client = await startDelayedLoad(t, 300, 5000, ["--resume-cap"]);
   const started = Date.now();
   await client.open("fixture-session");
-  assert.ok(Date.now() - started < 1000, `resume took ${Date.now() - started} ms`);
+  assert.ok(
+    Date.now() - started < 1000,
+    `resume took ${Date.now() - started} ms`,
+  );
   await client.dispose();
 });
 
 test("a slow session/resume gets the session/load budget, not the request timeout", async (t) => {
   // Request timeout 300 ms; session/resume answers after 1.2 s (slow storage).
-  const client = await startDelayedLoad(t, 300, 0, ["--resume-cap", "--resume-delay-ms=1200"]);
+  const client = await startDelayedLoad(t, 300, 0, [
+    "--resume-cap",
+    "--resume-delay-ms=1200",
+  ]);
   await client.open("fixture-session");
   await client.dispose();
 });
@@ -4486,7 +4139,10 @@ test("without session/resume the client still falls back to session/load", async
   const client = await startDelayedLoad(t, 300, 1200);
   const started = Date.now();
   await client.open("fixture-session");
-  assert.ok(Date.now() - started >= 1000, "expected the slow session/load path");
+  assert.ok(
+    Date.now() - started >= 1000,
+    "expected the slow session/load path",
+  );
   await client.dispose();
 });
 

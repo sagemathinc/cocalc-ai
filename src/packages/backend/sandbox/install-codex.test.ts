@@ -6,10 +6,10 @@ jest.mock("fs/promises", () => ({
 jest.mock("@cocalc/backend/execute-code", () => ({
   executeCode: jest
     .fn()
-    .mockResolvedValue({ stdout: "codex-cli 0.159.2", stderr: "" }),
+    .mockResolvedValue({ stdout: "codex-cli 0.173.0", stderr: "" }),
 }));
 
-describe.each(["x64", "arm64"])("patched Codex identity (%s)", (arch) => {
+describe.each(["x64", "arm64"])("upstream Codex identity (%s)", (arch) => {
   const original = process.env.COCALC_TOOL_ARCH;
   beforeEach(() => {
     jest.resetModules();
@@ -25,7 +25,7 @@ describe.each(["x64", "arm64"])("patched Codex identity (%s)", (arch) => {
     matchesBinarySha256.mockResolvedValue(true);
     const { alreadyInstalled, SPEC } = require("./install");
     expect(await alreadyInstalled("codex")).toBe(true);
-    expect(matchesBinarySha256).toHaveBeenCalledTimes(3);
+    expect(matchesBinarySha256).toHaveBeenCalledTimes(6);
     expect(matchesBinarySha256.mock.calls[0][0]).toMatch(
       /codex-code-mode-host$/,
     );
@@ -33,7 +33,40 @@ describe.each(["x64", "arm64"])("patched Codex identity (%s)", (arch) => {
       /codex-resources\/bwrap$/,
     );
     expect(matchesBinarySha256.mock.calls[2][0]).toMatch(/\/codex$/);
-    expect(SPEC.codex.script()).toContain(`linux-${arch}.xz`);
+    expect(SPEC.codex.script()).toContain(
+      `${arch === "x64" ? "x86_64" : "aarch64"}-unknown-linux-musl.tar.gz`,
+    );
+  });
+
+  it.each(["LICENSE", "NOTICE", "BUBBLEWRAP-COPYING"])(
+    "treats a missing or changed license file %s as not installed",
+    async (name) => {
+      const { matchesBinarySha256 } = require("./binary-integrity");
+      matchesBinarySha256.mockImplementation(
+        async (path: string) => !path.endsWith(`/share/licenses/codex/${name}`),
+      );
+      const { alreadyInstalled } = require("./install");
+      expect(await alreadyInstalled("codex")).toBe(false);
+    },
+  );
+
+  it("treats a missing SOURCE file as not installed", async () => {
+    const { matchesBinarySha256 } = require("./binary-integrity");
+    matchesBinarySha256.mockResolvedValue(true);
+    const { stat } = require("fs/promises");
+    stat.mockImplementation(async (path: string) => {
+      if (path.endsWith("/share/licenses/codex/SOURCE")) {
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      }
+      return {};
+    });
+    try {
+      const { alreadyInstalled } = require("./install");
+      expect(await alreadyInstalled("codex")).toBe(false);
+    } finally {
+      stat.mockReset();
+      stat.mockResolvedValue({});
+    }
   });
 
   it("rejects a same-version stock CLI before running it", async () => {

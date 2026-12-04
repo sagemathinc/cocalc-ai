@@ -43,23 +43,62 @@ test("revalidates the exact account credential on every request", async () => {
   });
 });
 
-test("project-managed credentials require no central authority lookup", async () => {
+test("custom ACP agents and CoCalc-funded Claude are refused with a clear message", async () => {
+  validate.mockClear();
+  await expect(
+    validateHarnessAuthority({
+      projectId: "project",
+      accountId: "account",
+      profile: {
+        version: 1,
+        kind: "acp",
+        id: "custom",
+        revision: "1",
+        executable: "/home/user/custom",
+        args: [],
+        cwd: "/home/user",
+        credentialMode: "project-managed",
+        executionPolicy: "full-access",
+      },
+      credential: { version: 1, provider: "project", mode: "project-managed" },
+    }),
+  ).rejects.toThrow("Custom ACP agents are no longer available");
+  await expect(
+    validateHarnessAuthority({
+      projectId: "project",
+      accountId: "account",
+      profile: {
+        version: 2,
+        kind: "acp",
+        id: "claude-code",
+        revision: "0.93.0",
+        cwd: "/home/user",
+        credentialMode: "project-managed",
+        executionPolicy: "full-access",
+      },
+      credential: { version: 1, provider: "anthropic", mode: "site-funded" },
+    }),
+  ).rejects.toThrow(
+    "CoCalc-funded Claude is not available; use your own Claude subscription or API key",
+  );
+  expect(validate).not.toHaveBeenCalled();
+});
+
+test("a project secret requires no central authority lookup", async () => {
   validate.mockClear();
   await validateHarnessAuthority({
     projectId: "project",
     accountId: "account",
     profile: {
-      version: 1,
+      version: 2,
       kind: "acp",
-      id: "custom",
-      revision: "1",
-      executable: "/home/user/custom",
-      args: [],
+      id: "claude-code",
+      revision: "0.93.0",
       cwd: "/home/user",
       credentialMode: "project-managed",
       executionPolicy: "full-access",
     },
-    credential: { version: 1, provider: "project", mode: "project-managed" },
+    credential: { version: 1, provider: "anthropic", mode: "project-secret" },
   });
   expect(validate).not.toHaveBeenCalled();
 });

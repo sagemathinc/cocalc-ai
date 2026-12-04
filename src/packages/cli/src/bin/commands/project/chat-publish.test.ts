@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Command } from "commander";
 import { registerProjectChatCommands } from "./chat";
 
@@ -106,4 +109,127 @@ test("artifact context can use the current project without first connecting to t
     ],
     { from: "user" },
   );
+});
+
+async function todoFile(name: string, value: unknown): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "cocalc-todo-"));
+  const path = join(dir, name);
+  await writeFile(
+    path,
+    typeof value === "string" ? value : JSON.stringify(value),
+  );
+  return path;
+}
+
+const slippedTodo = {
+  format: "cocalc-todo",
+  version: 1,
+  title: "Polish",
+  categories: { review: { label: "In review" } },
+  items: [
+    { id: "a", title: "A", status: "todo", category: "needs-you" },
+    { id: "a", title: "B", status: "done", category: "review" },
+  ],
+};
+
+test("artifact validate prints every warning; exit 1 only when the card cannot show it", async () => {
+  const emitted: any[] = [];
+  const root = new Command();
+  registerProjectChatCommands(root.command("project"), {
+    globalsFrom: () => ({}),
+    emitSuccess: (_ctx: any, name: string, data: any) =>
+      emitted.push({ name, data }),
+  } as any);
+  const previousExitCode = process.exitCode;
+  try {
+    const slipped = await todoFile("a.todo.json", slippedTodo);
+    await root.parseAsync(
+      ["project", "chat", "artifact", "validate", slipped],
+      {
+        from: "user",
+      },
+    );
+    assert.equal(process.exitCode ?? 0, previousExitCode ?? 0);
+    assert.equal(emitted[0].name, "project chat artifact validate");
+    assert.deepEqual(emitted[0].data, {
+      path: slipped,
+      readable: true,
+      items: 2,
+      warnings: [
+        'items[0].category: "needs-you" is not one of the categories; shown as a plain label',
+        'items[1].id: "a" is used more than once; all are shown, but each item needs its own id',
+      ],
+    });
+
+    const valid = await todoFile("b.todo.json", {
+      ...slippedTodo,
+      items: [{ id: "a", title: "A", status: "todo", category: "review" }],
+    });
+    await root.parseAsync(["project", "chat", "artifact", "validate", valid], {
+      from: "user",
+    });
+    assert.deepEqual(emitted[1].data.warnings, []);
+    assert.equal(process.exitCode ?? 0, previousExitCode ?? 0);
+
+    const broken = await todoFile("c.todo.json", "{not json");
+    await root.parseAsync(["project", "chat", "artifact", "validate", broken], {
+      from: "user",
+    });
+    assert.equal(emitted[2].data.readable, false);
+    assert.match(emitted[2].data.warnings[0], /^not JSON/);
+    assert.equal(process.exitCode, 1);
+
+    process.exitCode = previousExitCode;
+    const shape = await todoFile("d.todo.json", []);
+    await root.parseAsync(["project", "chat", "artifact", "validate", shape], {
+      from: "user",
+    });
+    assert.deepEqual(emitted[3].data.warnings, ["not a JSON object"]);
+    assert.equal(process.exitCode, 1);
+  } finally {
+    process.exitCode = previousExitCode;
+  }
+});
+
+test("publishing a todo list reports its warnings to the writer", async () => {
+  const previous = process.env.COCALC_WORKBENCH;
+  process.env.COCALC_WORKBENCH = "1";
+  try {
+    let returned: any;
+    const root = new Command();
+    registerProjectChatCommands(root.command("project"), {
+      withContext: async (_command: any, _name: any, fn: any) => {
+        returned = await fn({});
+      },
+      projectChatArtifactData: async () => ({ artifact_id: "x" }),
+    } as any);
+    const publish = (source: string) =>
+      root.parseAsync(
+        [
+          "project",
+          "chat",
+          "artifact",
+          "publish",
+          "--source",
+          source,
+          "--path",
+          "/a.chat",
+          "--thread-id",
+          "t",
+        ],
+        { from: "user" },
+      );
+    await publish(await todoFile("a.todo.json", slippedTodo));
+    assert.equal(returned.artifact_id, "x");
+    assert.equal(returned.todo_warnings.length, 2);
+    assert.match(returned.todo_warnings[0], /needs-you/);
+    // A clean list, or one this CLI cannot read, publishes as before.
+    await publish(await todoFile("b.todo.json", { ...slippedTodo, items: [] }));
+    assert.deepEqual(returned, { artifact_id: "x" });
+    await publish("/nonexistent/x.todo.json");
+    assert.deepEqual(returned, { artifact_id: "x" });
+  } finally {
+    if (previous === undefined) delete process.env.COCALC_WORKBENCH;
+    else process.env.COCALC_WORKBENCH = previous;
+  }
 });

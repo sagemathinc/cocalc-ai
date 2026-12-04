@@ -23,6 +23,7 @@ DEVELOPMENT:
 */
 
 import { EventEmitter } from "events";
+import { MissingSeqs } from "./missing-seqs";
 import {
   Message,
   type Headers,
@@ -68,6 +69,8 @@ const PUBLISH_MANY_BATCH_SIZE = 500;
 
 const DEFAULT_GET_ALL_TIMEOUT = 30_000;
 const PERSIST_RECOVERY_WAIT_SLICE_MS = 1_000;
+// Missing seqs are fetched in requests of at most this many seqs.
+const MISSING_FETCH_BATCH = 1_000;
 const GET_ALL_RETRY_START = 1_500;
 const GET_ALL_RETRY_MAX = 30_000;
 const GET_ALL_RETRY_DECAY = 1.5;
@@ -247,6 +250,8 @@ const stats = {
   listenRecoveries: 0,
   missingRecoveryRuns: 0,
   missingRecoveryRetries: 0,
+  // probes made finding where an older message goes (binary search)
+  insertSearchSteps: 0,
 };
 
 export function getCoreStreamDebugStats() {
@@ -878,6 +883,21 @@ export class CoreStream<T = any> extends EventEmitter {
         noEmit,
         noSeqCheck: true,
       });
+      // A complete reply holds every retained message from
+      // effective_start_seq on; seqs before it are outside this stream's view
+      // (pruned, or before the requested start). So a reply with no messages
+      // still means "received through effective_start_seq - 1": without this,
+      // the first live message after an empty load looked like a gap back to 1.
+      const effectiveStart = Number(
+        (result.bootstrap as { effective_start_seq?: number })
+          .effective_start_seq,
+      );
+      if (
+        Number.isFinite(effectiveStart) &&
+        effectiveStart - 1 > this.processPersistentSetLargestSeq
+      ) {
+        this.processPersistentSetLargestSeq = effectiveStart - 1;
+      }
       this.applyPersistentBootstrap(result.bootstrap, { noEmit });
       return result.bootstrap;
     };
@@ -1114,6 +1134,15 @@ export class CoreStream<T = any> extends EventEmitter {
   ) => {
     if (this.raw == null) return;
     const X = new Set<number>(seqs ?? []);
+    // The server deleted these, so they are not coming: not missing.
+    if (!this.missingMessages.isEmpty()) {
+      if (typeof through === "number") {
+        this.missingMessages.delete(Number.MIN_SAFE_INTEGER, through);
+      }
+      for (const seq of seqs ?? []) {
+        this.missingMessages.delete(seq);
+      }
+    }
     // A history reset deletes every message with seq <= through, and lists
     // seqs only for a small history (bounded history plan H1c §2).
     const deleted = (seq: number) =>
@@ -1170,17 +1199,16 @@ export class CoreStream<T = any> extends EventEmitter {
   };
 
   private processPersistentSetLargestSeq: number = 0;
-  private missingMessages = new Set<number>();
+  private missingMessages = new MissingSeqs();
 
   // Every message with seq at most this has been received (or deleted before
   // it could be): the largest seq received, unless the changefeed skipped
   // some that are not recovered yet.
   receivedThroughSeq = (): number => {
-    let through = this.processPersistentSetLargestSeq;
-    for (const seq of this.missingMessages) {
-      through = Math.min(through, seq - 1);
-    }
-    return through;
+    const firstMissing = this.missingMessages.min();
+    return firstMissing == null
+      ? this.processPersistentSetLargestSeq
+      : Math.min(this.processPersistentSetLargestSeq, firstMissing - 1);
   };
 
   // Was seq received (or deleted before it could be)?  Only meaningful for
@@ -1207,10 +1235,8 @@ export class CoreStream<T = any> extends EventEmitter {
           { seq, expected: this.processPersistentSetLargestSeq + 1 },
           this.storage,
         );
-        // We record that some are missing.
-        for (let s = expected; s <= seq - 1; s++) {
-          this.missingMessages.add(s);
-        }
+        // We record that some are missing (one range, however many).
+        this.missingMessages.add(expected, seq - 1);
         this.requestRecovery({
           reason: "missing_messages",
           resetBackoff: true,
@@ -1221,6 +1247,8 @@ export class CoreStream<T = any> extends EventEmitter {
     if (seq > this.processPersistentSetLargestSeq) {
       this.processPersistentSetLargestSeq = seq;
     }
+    // it arrived (e.g. late, after the jump that marked it missing)
+    this.missingMessages.delete(seq);
 
     const mesg = decode({ encoding, data });
     const raw = {
@@ -1236,14 +1264,20 @@ export class CoreStream<T = any> extends EventEmitter {
       this.messages.push(mesg);
       this.raw.push(raw);
     } else {
-      // Insert in the correct place.  This should only
-      // happen when calling load of old data, which happens, e.g., during
-      // automatic failover.  The algorithm below is
-      // dumb and could be replaced by a binary search.  However, we'll
-      // change how we batch load so there's less point.
+      // Insert in the correct place: this happens when older messages
+      // arrive, e.g. loading more history or recovering missing seqs.  A
+      // binary search finds the first entry with seq >= this seq (a scan from
+      // the start made recovering a large hole quadratic).
       let i = 0;
-      while (i < this.raw.length && this.raw[i].seq < seq) {
-        i += 1;
+      let end = this.raw.length;
+      while (i < end) {
+        stats.insertSearchSteps += 1;
+        const mid = (i + end) >> 1;
+        if (this.raw[mid].seq < seq) {
+          i = mid + 1;
+        } else {
+          end = mid;
+        }
       }
       // after the above loop, either:
       //   - this.raw[i] is undefined because i = this.raw.length and every known entry was less than seq,
@@ -1747,22 +1781,37 @@ export class CoreStream<T = any> extends EventEmitter {
     async ({ retry = false }: { retry?: boolean } = {}) => {
       stats.missingRecoveryRuns += 1;
       const fetchMissingOnce = async () => {
-        if (this.client == null || this.missingMessages.size == 0) {
+        if (this.client == null || this.missingMessages.isEmpty()) {
           return;
         }
-        const missing = Array.from(this.missingMessages);
-        missing.sort();
-        log("core-stream: getMissingSeq", missing, this.storage);
-        const messages = await this.persistClient.getAll({
-          start_seq: missing[0],
-          end_seq: missing[missing.length - 1],
-        });
-        this.processPersistentMessages(messages, {
-          noEmit: false,
-          noSeqCheck: true,
-        });
-        for (const seq of missing) {
-          this.missingMessages.delete(seq);
+        log(
+          "core-stream: getMissingSeq",
+          {
+            missing: this.missingMessages.size,
+            ranges: this.missingMessages.rangeCount,
+          },
+          this.storage,
+        );
+        // Fetch exactly the missing ranges, in ascending numeric order and in
+        // bounded requests. A range is marked received only after its request
+        // succeeded: the reply holds every retained message in it, and a seq
+        // the reply lacks was deleted, so it is not coming.
+        for (const [lo, hi] of this.missingMessages.list()) {
+          for (let start = lo; start <= hi; start += MISSING_FETCH_BATCH) {
+            const end = Math.min(hi, start + MISSING_FETCH_BATCH - 1);
+            const messages = await this.persistClient.getAll({
+              start_seq: start,
+              end_seq: end,
+            });
+            if (this.isClosed()) {
+              return;
+            }
+            this.processPersistentMessages(messages, {
+              noEmit: false,
+              noSeqCheck: true,
+            });
+            this.missingMessages.delete(start, end);
+          }
         }
       };
       if (!retry) {
@@ -1771,7 +1820,7 @@ export class CoreStream<T = any> extends EventEmitter {
       }
       await until(
         async () => {
-          if (this.client == null || this.missingMessages.size == 0) {
+          if (this.client == null || this.missingMessages.isEmpty()) {
             return true;
           }
           try {

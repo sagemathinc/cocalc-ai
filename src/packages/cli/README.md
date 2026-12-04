@@ -506,6 +506,23 @@ Agents may use
 `agent propose-network` to place a bounded typed proposal in the Agents page,
 but only a human can approve it. Approval never replays a send.
 
+People (not agents) manage the membership of their own networks from the
+CLI too, with the same checks as the Agents page:
+
+```bash
+cocalc agent network list
+cocalc agent network members "Sagebrush"          # title or id
+cocalc agent network add "Sagebrush" alice @bob carol
+cocalc agent network remove "Sagebrush" carol
+```
+
+`add` takes your named agents (`cocalc agent names`); `remove` takes the
+network's members by name. Each member is reported on its own (`added`,
+`removed`, `already-member`, `not-a-member`, `unknown`, `failed`), an unknown
+name doesn't stop the others, and the exit status is 1 if any was `unknown`
+or `failed`. Changing a network needs fresh authentication: run
+`cocalc auth elevate` first.
+
 Named send returns `accepted`, `rejected`, or `unknown` with an attempt ID
 (exit codes 0, 2, and 3 respectively). Acceptance is admission, not completion;
 a timeout is not rejection. There is no automatic retry or delivery guarantee.
@@ -695,6 +712,11 @@ messages for the record of what happened and the card notice for current status.
 - `project snapshot create`
 - `project snapshot list`
 - `project snapshot restore`
+- `project snapshot schedule get`
+- `project snapshot schedule set` (fresh auth)
+- `project backup schedule get`
+- `project backup schedule set` (fresh auth)
+- `project backup delete` (fresh auth)
 - `host resolve-connection`
 - `host issue-http-token`
 - `admin search`

@@ -63,7 +63,6 @@ const logger = getLogger("project-runner:runtime-uid-monitor");
 // after it starts.
 export const SIDE_CONTAINER_PREFIXES = [
   "acp-",
-  "claude-controller-",
   "codex-",
   "sandbox-",
   "cocalc-rootfs-scan-",

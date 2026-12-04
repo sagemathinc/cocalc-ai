@@ -29,7 +29,7 @@ export const AI_ENTRIES: DocsEntry[] = [
     body: AGENT_FEATURES_BODY.trim(),
     category: "AI",
     id: "ai.agent-features",
-    lastReviewed: "2026-11-23",
+    lastReviewed: "2026-12-01",
     noActionReason:
       "This reference compares workflows; follow its linked guides to configure or start work.",
     slug: "ai/agent-features",
@@ -45,7 +45,7 @@ export const AI_ENTRIES: DocsEntry[] = [
     body: CLAUDE_CODE_BODY.trim(),
     category: "AI",
     id: "ai.claude-code",
-    lastReviewed: "2026-09-28",
+    lastReviewed: "2026-12-01",
     noActionReason:
       "Claude Code availability and payment methods depend on the site and account.",
     slug: "ai/claude-code",
@@ -59,16 +59,16 @@ export const AI_ENTRIES: DocsEntry[] = [
     body: CLAUDE_MEMBERSHIP_BODY.trim(),
     category: "AI",
     id: "ai.claude-membership",
-    lastReviewed: "2026-11-25",
+    lastReviewed: "2026-12-01",
     noActionReason:
-      "Choose CoCalc Membership as the payment method in Claude settings; nothing to start here.",
+      "CoCalc-funded Claude is not available; choose your own Claude subscription or API key in Claude settings.",
     requiredFeatures: ["site-funded-claude"],
     searchKeywords:
       "Claude Code CoCalc Membership included Claude site-funded allowance relay Haiku",
     slug: "ai/claude-membership",
     status: "ready",
     summary:
-      "Run Claude Code agents on your membership's included AI allowance, through a CoCalc relay.",
+      "CoCalc-funded Claude is not available: use your own Claude subscription or Anthropic API key.",
     title: "Included Claude with CoCalc Membership",
   },
   {
@@ -76,15 +76,15 @@ export const AI_ENTRIES: DocsEntry[] = [
     body: CLAUDE_SUBSCRIPTION_IN_PROJECT_BODY.trim(),
     category: "AI",
     id: "ai.claude-subscription-in-project",
-    lastReviewed: "2026-11-06",
+    lastReviewed: "2026-12-01",
     noActionReason:
-      "This explains how a site's Claude Subscription Runtime setting protects your subscription; nothing to start here.",
+      "This explains how your subscription or account API key is kept out of the project when Claude Code runs in it; nothing to start here.",
     slug: "ai/claude-subscription-in-project",
     status: "ready",
     searchKeywords:
       "Claude Pro Max subscription in project relay token credential collaborators shared project terms of service security",
     summary:
-      "How your Claude subscription is kept out of the project when Claude Code runs in it, when its relay token works, and what sharing the project means.",
+      "How your Claude subscription or account API key is kept out of the project when Claude Code runs in it, when its relay token works, and what sharing the project means.",
     title: "Claude subscriptions when Claude Code runs in the project",
   },
   {
@@ -148,7 +148,7 @@ export const AI_ENTRIES: DocsEntry[] = [
     searchKeywords:
       "Codex Claude Code Anthropic OpenAI ChatGPT Pro Max membership subscription payment method API key credentials",
     summary:
-      "Choose subscription, API-key or, where available, membership access for Codex and Claude Code, and configure keys for project code.",
+      "Choose subscription or API-key access for Codex and Claude Code, membership access for Codex where available, and configure keys for project code.",
     title: "Connect AI access",
   },
   {

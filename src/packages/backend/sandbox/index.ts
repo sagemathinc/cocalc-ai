@@ -77,7 +77,7 @@ import du, { type DuOptions } from "./du";
 import rustic from "./rustic";
 import { type ExecOutput } from "./exec";
 import { rusticRepo, data } from "@cocalc/backend/data";
-import ouch, { type OuchOptions } from "./ouch";
+import { type OuchOptions } from "./ouch";
 import cpExec from "./cp";
 import {
   type CopyOptions,
@@ -155,7 +155,6 @@ interface OpenAt2SandboxRoot {
 // max time code can run (in safe mode), e.g., for find,
 // ripgrep, fd, and dust.
 const MAX_TIMEOUT = 5_000;
-const OUCH_MAX_TIMEOUT = 10 * 60_000;
 
 // Maximum amount of memory for the "last value on disk" data, which
 // supports a much better "sync with file state on disk" algorithm.
@@ -380,7 +379,6 @@ const INTERNAL_METHODS = new Set([
   "cpSafeSymlink",
   "cpSafeDirectoryRecursive",
   "cpSafeOne",
-  "resolveOuchOptionPaths",
   "resolveAnchoredPath",
 ]);
 
@@ -2121,38 +2119,16 @@ export class SandboxedFilesystem {
   };
 
   // compression
-  ouch = async (args: string[], options?: OuchOptions): Promise<ExecOutput> => {
-    options = { ...options };
-    if (options.cwd) {
-      options.cwd = await this.resolveSandboxPath(options.cwd);
-    }
-    if (options.options) {
-      options.options = await this.resolveOuchOptionPaths(options.options);
-    }
-    return await ouch(
-      [args[0]].concat(
-        await Promise.all(args.slice(1).map(this.resolveSandboxPath)),
-      ),
-      capTimeout(options, OUCH_MAX_TIMEOUT),
+  ouch = async (args: string[], _options?: OuchOptions): Promise<ExecOutput> => {
+    // ouch runs as this (host) process's uid, and it creates its outputs
+    // itself: archive entry names and symlinks, and, with the -y we pass,
+    // through a dangling symlink at the output path. None of that is
+    // covered by our path checks, so no ouch subcommand runs here.
+    // Extract runs inside the running project (the archive editor);
+    // compress follows.
+    throw new Error(
+      `ouch ${JSON.stringify(args?.[0])} is not available here; run it in the project`,
     );
-  };
-
-  private resolveOuchOptionPaths = async (
-    options: string[],
-  ): Promise<string[]> => {
-    const resolved = options.slice();
-    for (let i = 0; i < resolved.length; i++) {
-      const opt = resolved[i];
-      if (opt !== "-d" && opt !== "--dir") {
-        continue;
-      }
-      if (i + 1 >= resolved.length) {
-        throw new Error(`Option ${opt} requires a value`);
-      }
-      resolved[i + 1] = await this.resolveSandboxPath(resolved[i + 1]);
-      i += 1;
-    }
-    return resolved;
   };
 
   // backups

@@ -143,7 +143,10 @@ describe("handleFileDownload", () => {
   });
 
   describe("non-passive files on a logged-in origin", () => {
-    const headersFor = async (url: string, nonPassive?: "sandbox" | "attachment") => {
+    const headersFor = async (
+      url: string,
+      nonPassive?: "sandbox" | "attachment",
+    ) => {
       mockFsStat.mockResolvedValue({ size: 1 });
       const res: any = {
         statusCode: undefined,
@@ -190,6 +193,16 @@ describe("handleFileDownload", () => {
     it("unchanged without the option (the content origin, sites without one)", async () => {
       const h = await headersFor("/projects/p/files/a.html");
       expect(h["content-security-policy"]).toBeUndefined();
+    });
+
+    it("a name without a known extension is served as octet-stream, never 'false'", async () => {
+      for (const url of [
+        "/projects/p/files/relay-test?download",
+        "/projects/p/files/Makefile",
+      ]) {
+        const h = await headersFor(url, "attachment");
+        expect(h["content-type"]).toBe("application/octet-stream");
+      }
     });
 
     it("downloadFilename can't change an inline response's type", async () => {
@@ -656,7 +669,10 @@ describe("handleFileDownload", () => {
 
     it("sends the file again once it changes", async () => {
       const res = await get("/project-1/files/home/user/a.png", {
-        "if-none-match": fileETag({ size: 1234, mtime: new Date(mtime.valueOf() - 1) }),
+        "if-none-match": fileETag({
+          size: 1234,
+          mtime: new Date(mtime.valueOf() - 1),
+        }),
       });
       expect(res.statusCode).not.toBe(304);
       expect(res.write).toHaveBeenCalled();
@@ -715,9 +731,15 @@ describe("ifRangeMatches", () => {
   const headers = { "if-range": mtime.toUTCString() };
 
   it("trusts a matching date only once it is at least a second old", () => {
-    expect(ifRangeMatches({ headers, mtime, now: mtime.valueOf() + 1000 })).toBe(true);
-    expect(ifRangeMatches({ headers, mtime, now: mtime.valueOf() + 999 })).toBe(false);
-    expect(ifRangeMatches({ headers: {}, mtime, now: mtime.valueOf() })).toBe(true);
+    expect(
+      ifRangeMatches({ headers, mtime, now: mtime.valueOf() + 1000 }),
+    ).toBe(true);
+    expect(ifRangeMatches({ headers, mtime, now: mtime.valueOf() + 999 })).toBe(
+      false,
+    );
+    expect(ifRangeMatches({ headers: {}, mtime, now: mtime.valueOf() })).toBe(
+      true,
+    );
   });
 });
 
@@ -726,15 +748,29 @@ describe("isNotModified", () => {
   const etag = fileETag({ size: 1, mtime });
 
   it("compares entity tags weakly, in lists and with *", () => {
-    expect(isNotModified({ headers: { "if-none-match": etag }, etag, mtime })).toBe(true);
     expect(
-      isNotModified({ headers: { "if-none-match": etag.slice(2) }, etag, mtime }),
+      isNotModified({ headers: { "if-none-match": etag }, etag, mtime }),
     ).toBe(true);
     expect(
-      isNotModified({ headers: { "if-none-match": `W/"x", ${etag}` }, etag, mtime }),
+      isNotModified({
+        headers: { "if-none-match": etag.slice(2) },
+        etag,
+        mtime,
+      }),
     ).toBe(true);
-    expect(isNotModified({ headers: { "if-none-match": "*" }, etag, mtime })).toBe(true);
-    expect(isNotModified({ headers: { "if-none-match": 'W/"x"' }, etag, mtime })).toBe(false);
+    expect(
+      isNotModified({
+        headers: { "if-none-match": `W/"x", ${etag}` },
+        etag,
+        mtime,
+      }),
+    ).toBe(true);
+    expect(
+      isNotModified({ headers: { "if-none-match": "*" }, etag, mtime }),
+    ).toBe(true);
+    expect(
+      isNotModified({ headers: { "if-none-match": 'W/"x"' }, etag, mtime }),
+    ).toBe(false);
   });
 
   it("falls back to If-Modified-Since at one-second resolution", () => {
@@ -746,7 +782,10 @@ describe("isNotModified", () => {
     // If-None-Match wins when both are present.
     expect(
       isNotModified({
-        headers: { "if-none-match": 'W/"x"', "if-modified-since": mtime.toUTCString() },
+        headers: {
+          "if-none-match": 'W/"x"',
+          "if-modified-since": mtime.toUTCString(),
+        },
         etag,
         mtime,
       }),
