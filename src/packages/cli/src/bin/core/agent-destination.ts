@@ -292,11 +292,14 @@ export function resolveBroadcastTargets(
   entries: unknown[],
   directory: AgentNetworkDiscovery | undefined,
   requestedNetwork?: string,
+  { skipUnknown = false }: { skipUnknown?: boolean } = {},
 ): {
   targets: AgentRpcTarget[];
   names: (string | undefined)[];
   agent_network_id: string;
   agent_network_title?: string;
+  /** With skipUnknown: the entries that matched no peer (not sent). */
+  not_found?: string[];
 } {
   if (!Array.isArray(entries) || entries.length === 0)
     throw new Error("--targets must be a non-empty JSON array");
@@ -310,7 +313,10 @@ export function resolveBroadcastTargets(
       agent_network_id: requestedNetwork as string,
     };
   }
-  const peers = parsed.map((p, index) => {
+  // Entries that match no peer: all reported at once. Without skipUnknown
+  // nothing is sent (a typo must not send to only part of the group).
+  const notFound: { where: string; label: string; hint: string }[] = [];
+  const resolvedPeers = parsed.map((p, index) => {
     const where = `--targets[${index}]`;
     const named = directory.peers.filter((peer) =>
       "target" in p
@@ -330,10 +336,17 @@ export function resolveBroadcastTargets(
             ) || peerHandle(peer) === p.name.replace(/^@/, "").toLowerCase(),
     );
     const matches = inRequestedNetwork(named, requestedNetwork);
-    if (matches.length === 0)
-      throw new Error(
-        `${where}: no network peer ${"name" in p ? `named @${p.name}` : "matches this target"}; run agent destinations. No message was sent.${"name" in p && p.name != null ? groupNameHint(p.name, true) : ""}`,
-      );
+    if (matches.length === 0) {
+      notFound.push({
+        where,
+        label:
+          "name" in p && p.name != null
+            ? `@${p.name.replace(/^@/, "")}`
+            : JSON.stringify(entries[index]),
+        hint: "name" in p && p.name != null ? groupNameHint(p.name, true) : "",
+      });
+      return undefined;
+    }
     if (
       new Set(matches.map((peer) => agentRpcSourceKey(peerTarget(peer)))).size >
       1
@@ -341,6 +354,23 @@ export function resolveBroadcastTargets(
       throw new Error(`${where}: ambiguous peer; no message was sent`);
     return matches[0];
   });
+  if (notFound.length > 0 && !skipUnknown) {
+    throw new Error(
+      `no network peer ${notFound
+        .map(
+          ({ where, label }) =>
+            `${label.startsWith("@") ? "named" : "matches"} ${label} (${where})`,
+        )
+        .join(
+          ", ",
+        )}; run agent destinations. No message was sent (or use --skip-unknown to send to the others).${notFound.map(({ hint }) => hint).join("")}`,
+    );
+  }
+  const peers = resolvedPeers.filter(
+    (peer): peer is NonNullable<typeof peer> => peer != null,
+  );
+  if (peers.length === 0)
+    throw new Error("no network peer matches any target; no message was sent");
   const shared = peers[0].networks.filter((network) =>
     peers.every((peer) =>
       peer.networks.some(
@@ -364,5 +394,8 @@ export function resolveBroadcastTargets(
     names: peers.map(peerName),
     agent_network_id: network.agent_network_id,
     agent_network_title: network.title,
+    ...(notFound.length
+      ? { not_found: notFound.map(({ label }) => label) }
+      : {}),
   };
 }

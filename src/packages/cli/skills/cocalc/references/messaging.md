@@ -64,7 +64,9 @@ cocalc agent status [reviewer]                 # what peers are doing, how their
   broadcast that ran returns its stored result and sends nothing, so retry a
   busy broadcast recipient with `agent send`.
 - There are no group destinations such as `all`: list the peers with
-  `agent broadcast --to a,b`.
+  `agent broadcast --to a,b`. If any name matches no peer, nothing is sent
+  and every unknown name is listed; `--skip-unknown` sends to the others and
+  lists the unknown ones in `not_found` (exit status 2).
 - A reply arrives as a new message in your thread. Do not poll for it.
 - The network is picked automatically, preferring live delivery; pass
   `--network TITLE` only when told the name is ambiguous.
