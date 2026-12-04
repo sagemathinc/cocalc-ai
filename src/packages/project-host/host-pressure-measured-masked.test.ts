@@ -119,13 +119,13 @@ it("a non-memory emergency masking memory pressure does not end the memory episo
   });
   try {
     await jest.advanceTimersByTimeAsync(10 * minute);
-    expect(stopped).toHaveLength(12);
+    expect(stopped).toHaveLength(4);
     masked = true;
     await jest.advanceTimersByTimeAsync(11 * minute);
     expect(handle.getCurrentState()?.zone).toBe("emergency");
     masked = false;
     await jest.advanceTimersByTimeAsync(5 * minute);
-    expect(stopped).toHaveLength(12);
+    expect(stopped).toHaveLength(4);
     expect(handle.getCurrentState()?.reason).toContain("episode_budget_spent");
   } finally {
     handle.stop();

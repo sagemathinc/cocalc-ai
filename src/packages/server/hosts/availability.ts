@@ -218,7 +218,7 @@ type HostPressureAlertRow = ProjectHostAvailabilitySnapshot & {
     top_projects?: HostIoProjectMetrics[] | null;
   } | null;
   pressure_zone: "pressure" | "emergency";
-  pressure_action_status: "no_candidates" | "stop_failed";
+  pressure_action_status: "no_candidates" | "stop_failed" | "stops_limited";
   pressure_reason?: string;
   pressure_category: "memory" | "resource" | "storage_io" | "unknown";
   leading_io_project?: HostIoProjectMetrics;
@@ -1147,6 +1147,11 @@ export async function runRunningStaleHostAlertCheck(): Promise<number> {
   return rows.length;
 }
 
+const MEMORY_STOPS_LIMITED_TOKENS = [
+  "episode_budget_spent",
+  "stops_not_freeing_memory",
+];
+
 function pressureAlertHostName(row: ProjectHostAvailabilitySnapshot): string {
   const metadataName =
     `${row.metadata?.name ?? row.metadata?.display_name ?? ""}`.trim();
@@ -1197,9 +1202,23 @@ function pressureAlertRow(
 ): HostPressureAlertRow | undefined {
   const pressure = row.metadata?.pressure ?? {};
   const zone = `${pressure.zone ?? ""}`.trim();
-  const actionStatus = `${pressure.last_action_status ?? ""}`.trim();
+  const reportedStatus = `${pressure.last_action_status ?? ""}`.trim();
   if (zone !== "pressure" && zone !== "emergency") return undefined;
-  if (actionStatus !== "no_candidates" && actionStatus !== "stop_failed") {
+  // The memory controller held back on purpose (project-host
+  // host-pressure.ts): an episode spent its stop budget, or its stops were
+  // not freeing memory. Stopping projects isn't solving it; a person should
+  // look.
+  const stopsLimited =
+    reportedStatus === "cooldown" &&
+    MEMORY_STOPS_LIMITED_TOKENS.some((token) =>
+      `${pressure.last_action_reason ?? ""}`.split(",").includes(token),
+    );
+  const actionStatus = stopsLimited ? "stops_limited" : reportedStatus;
+  if (
+    actionStatus !== "no_candidates" &&
+    actionStatus !== "stop_failed" &&
+    actionStatus !== "stops_limited"
+  ) {
     return undefined;
   }
   const evaluatedAtMs = numericValue(pressure.evaluated_at_ms);
@@ -1270,7 +1289,7 @@ function formatHostPressureAlertBody(rows: HostPressureAlertRow[]): string {
   return [
     `${rows.length} project host${rows.length === 1 ? " has" : "s have"} unresolved host-local pressure actions.`,
     "",
-    "The automatic pressure controller observed sustained memory, process/resource, or storage I/O pressure but either could not find an eligible project to stop or failed to stop one.",
+    "The automatic pressure controller observed sustained memory, process/resource, or storage I/O pressure but could not find an eligible project to stop, failed to stop one, or stopped evicting for memory because the episode's stop budget is spent or its stops were not freeing memory (action=stops_limited).",
     "",
     "Hosts:",
     "",
@@ -1353,6 +1372,9 @@ export async function runHostPressureAlertCheck(): Promise<number> {
   const stopFailedRows = rows.filter(
     ({ pressure_action_status }) => pressure_action_status === "stop_failed",
   );
+  const stopsLimitedRows = rows.filter(
+    ({ pressure_action_status }) => pressure_action_status === "stops_limited",
+  );
   if (noCandidateRows.length) {
     await adminAlert({
       subject: "Project hosts have no eligible pressure stop candidates",
@@ -1365,6 +1387,14 @@ export async function runHostPressureAlertCheck(): Promise<number> {
     await adminAlert({
       subject: "Project hosts failed pressure stop actions",
       body: formatHostPressureAlertBody(stopFailedRows),
+      dedupMinutes: 60,
+      dedupBySubject: true,
+    });
+  }
+  if (stopsLimitedRows.length) {
+    await adminAlert({
+      subject: "Project hosts stopped evicting projects under memory pressure",
+      body: formatHostPressureAlertBody(stopsLimitedRows),
       dedupMinutes: 60,
       dedupBySubject: true,
     });

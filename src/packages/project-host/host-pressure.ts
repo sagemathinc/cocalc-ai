@@ -104,24 +104,43 @@ const RESTART_GRACE_MS = clampNonNegativeInteger(
 // this long; a brief dip does not end it.
 const MEMORY_EPISODE_CALM_MS = 10 * 60_000;
 // The most projects one memory episode may stop by rank (direct offenders
-// are not counted): while it has only been pressure, and once it reached an
-// emergency (stops already made count). The budget never resets inside an
-// episode.
-const MEMORY_EPISODE_PRESSURE_BUDGET = clampIntegerRange(
-  process.env.COCALC_PROJECT_HOST_MEMORY_EPISODE_PRESSURE_BUDGET,
-  12,
+// are not counted), as a share of the projects running when it started:
+// while it has only been pressure, and once it reached an emergency (stops
+// already made count), never fewer than the minimum. The budget never resets
+// inside an episode. (William, 2026-12-03: "make all the changes as you
+// planned": 10%, at least 4; 25% in an emergency.)
+const MEMORY_EPISODE_PRESSURE_BUDGET_RATIO = clampRatio(
+  process.env.COCALC_PROJECT_HOST_MEMORY_EPISODE_PRESSURE_BUDGET_RATIO,
+  0.1,
+);
+const MEMORY_EPISODE_EMERGENCY_BUDGET_RATIO = clampRatio(
+  process.env.COCALC_PROJECT_HOST_MEMORY_EPISODE_EMERGENCY_BUDGET_RATIO,
+  0.25,
+);
+const MEMORY_EPISODE_MIN_BUDGET = clampIntegerRange(
+  process.env.COCALC_PROJECT_HOST_MEMORY_EPISODE_MIN_BUDGET,
+  4,
   1,
   1000,
 );
-const MEMORY_EPISODE_EMERGENCY_BUDGET = Math.max(
-  MEMORY_EPISODE_PRESSURE_BUDGET,
-  clampIntegerRange(
-    process.env.COCALC_PROJECT_HOST_MEMORY_EPISODE_EMERGENCY_BUDGET,
-    24,
-    1,
-    1000,
-  ),
-);
+
+export function memoryEpisodeBudgets(runningProjects: number): {
+  pressure: number;
+  emergency: number;
+} {
+  const running = Math.max(0, Math.floor(runningProjects) || 0);
+  const pressure = Math.max(
+    MEMORY_EPISODE_MIN_BUDGET,
+    Math.ceil(running * MEMORY_EPISODE_PRESSURE_BUDGET_RATIO),
+  );
+  return {
+    pressure,
+    emergency: Math.max(
+      pressure,
+      Math.ceil(running * MEMORY_EPISODE_EMERGENCY_BUDGET_RATIO),
+    ),
+  };
+}
 // After the budget is spent (or stops stopped freeing memory), an emergency
 // stops at most one more project per this interval.
 const MEMORY_EMERGENCY_TRICKLE_MS = clampNonNegativeInteger(
@@ -308,6 +327,8 @@ type StopCandidate = {
 // emergency until memory has been calm for MEMORY_EPISODE_CALM_MS.
 type MemoryEpisode = {
   started_ms: number;
+  // Stop budgets, from the projects running when the episode started.
+  budget: { pressure: number; emergency: number };
   reached_emergency: boolean;
   calm_since_ms?: number;
   // Projects stopped by rank (not direct offenders).
@@ -1374,6 +1395,7 @@ export function startHostPressureController({
     if (memoryZone) {
       memoryEpisode ??= {
         started_ms: now,
+        budget: memoryEpisodeBudgets(listProjectsByStates(["running"]).length),
         reached_emergency: false,
         stops: 0,
         no_progress_rounds: 0,
@@ -1432,12 +1454,12 @@ export function startHostPressureController({
       if (episode.not_freeing) {
         return { allowed: 0, why: "stops_not_freeing_memory" };
       }
-      const left = MEMORY_EPISODE_PRESSURE_BUDGET - episode.stops;
+      const left = episode.budget.pressure - episode.stops;
       return left > 0
         ? { allowed: left }
         : { allowed: 0, why: "episode_budget_spent" };
     }
-    const left = MEMORY_EPISODE_EMERGENCY_BUDGET - episode.stops;
+    const left = episode.budget.emergency - episode.stops;
     if (left > 0 && !episode.not_freeing) return { allowed: left };
     const why = episode.not_freeing
       ? "stops_not_freeing_memory"
@@ -1756,8 +1778,12 @@ export function startHostPressureController({
       allowance?.allowed === 0 &&
       !batch.some((candidate) => candidate.direct_resource_score > 0)
     ) {
+      // The zone's reason stays in front: the bay's pressure alerts read
+      // the category (memory) and the limit (the why) from it.
       lastActionStatus = "cooldown";
-      lastActionReason = allowance.why;
+      lastActionReason = [classified.reason, allowance.why]
+        .filter(Boolean)
+        .join(",");
       publishState({
         zone: classified.zone,
         reason: [classified.reason, allowance.why].filter(Boolean).join(","),
@@ -1948,7 +1974,9 @@ export function startHostPressureController({
       lastActionAtMs = now;
       lastActionProjectId = undefined;
       lastActionStatus = "no_candidates";
-      lastActionReason = "no_candidate_frees_enough";
+      lastActionReason = [classified.reason, "no_candidate_frees_enough"]
+        .filter(Boolean)
+        .join(",");
     }
     settleUntilMs =
       now +

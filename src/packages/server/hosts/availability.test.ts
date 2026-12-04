@@ -545,6 +545,56 @@ describe("classifyHostAvailabilitySnapshot", () => {
     );
   });
 
+  it("alerts when memory stops were limited: budget spent or not freeing memory", () => {
+    const now = 2_000_000;
+    const host = (
+      last_action_reason: string,
+      last_action_status = "cooldown",
+    ) =>
+      _test.pressureAlertRow(
+        {
+          id: "limited-host",
+          name: "us-test-1",
+          status: "running",
+          metric_collected_at: new Date(now - 30_000),
+          metric_memory_used_percent: 86,
+          metric_running_project_count: 40,
+          metadata: {
+            pressure: {
+              zone: "pressure",
+              evaluated_at_ms: now - 30_000,
+              last_action_status,
+              last_action_reason,
+            },
+          },
+        },
+        now,
+      );
+    for (const token of ["episode_budget_spent", "stops_not_freeing_memory"]) {
+      const row = host(`memory_used_percent>=80,${token}`);
+      expect(row).toMatchObject({
+        pressure_action_status: "stops_limited",
+        pressure_category: "memory",
+      });
+      expect(_test.formatHostPressureAlertBody([row!])).toContain(
+        "zone=pressure pressure=memory action=stops_limited",
+      );
+    }
+    // Settling between stops, and the restart grace, are not alerts.
+    expect(host("settling_after_interval")).toBeUndefined();
+    expect(host("memory_used_percent>=80,restart_grace")).toBeUndefined();
+    // Nothing worth stopping is reported like no candidates, as memory.
+    expect(
+      host(
+        "memory_used_percent>=80,no_candidate_frees_enough",
+        "no_candidates",
+      ),
+    ).toMatchObject({
+      pressure_action_status: "no_candidates",
+      pressure_category: "memory",
+    });
+  });
+
   it("ignores stale host pressure actions when recent metrics are normal", () => {
     const now = 2_000_000;
     expect(

@@ -9,7 +9,10 @@
 // memory, and nothing under ordinary pressure right after a restart.
 
 import type { HostCurrentMetrics } from "@cocalc/conat/hub/api/hosts";
-import { startHostPressureController } from "./host-pressure";
+import {
+  memoryEpisodeBudgets,
+  startHostPressureController,
+} from "./host-pressure";
 import { listProjectsByStates } from "./sqlite/projects";
 import {
   getProjectStopState,
@@ -176,9 +179,17 @@ describe("measured memory pressure stops", () => {
     expect(stopped).toEqual(["a"]);
   });
 
+  it("budgets 10% of the running projects (at least 4), 25% in an emergency", () => {
+    expect(memoryEpisodeBudgets(0)).toEqual({ pressure: 4, emergency: 4 });
+    expect(memoryEpisodeBudgets(30)).toEqual({ pressure: 4, emergency: 8 });
+    expect(memoryEpisodeBudgets(100)).toEqual({ pressure: 10, emergency: 25 });
+    expect(memoryEpisodeBudgets(301)).toEqual({ pressure: 31, emergency: 76 });
+  });
+
+  // 100 running projects: a budget of 10.
   it("stops at most the episode budget, even when stops help a little", async () => {
     add(
-      Array.from({ length: 30 }, (_, i) => ({
+      Array.from({ length: 100 }, (_, i) => ({
         id: `p${i}`,
         priority: 0,
         idleMinutes: 120,
@@ -193,13 +204,13 @@ describe("measured memory pressure stops", () => {
     await runFor(10 * minute);
     const state = handle.getCurrentState();
     handle.stop();
-    expect(stopped).toHaveLength(12);
+    expect(stopped).toHaveLength(10);
     expect(state?.reason).toContain("episode_budget_spent");
   });
 
   it("stops stopping when stops do not free memory", async () => {
     add(
-      Array.from({ length: 30 }, (_, i) => ({
+      Array.from({ length: 100 }, (_, i) => ({
         id: `p${i}`,
         priority: 0,
         idleMinutes: 120,
@@ -225,7 +236,7 @@ describe("measured memory pressure stops", () => {
       })),
     );
     const handle = controller({ available: () => 5 * GiB });
-    // Two rounds of 8, then judged not freeing; then one now and one per
+    // Rounds of 8 and 7 (the 25% budget of 60 is 15), then judged not freeing; then one now and one per
     // 5 min.
     await runFor(11 * minute);
     handle.stop();
@@ -247,12 +258,12 @@ describe("measured memory pressure stops", () => {
       available: (freed) => (pressured ? 6.5 * GiB + freed / 3 : 30 * GiB),
     });
     await runFor(10 * minute);
-    expect(stopped).toHaveLength(12);
+    expect(stopped).toHaveLength(4);
     pressured = false;
     await runFor(11 * minute);
     pressured = true;
     await runFor(10 * minute);
     handle.stop();
-    expect(stopped).toHaveLength(24);
+    expect(stopped).toHaveLength(8);
   });
 });
