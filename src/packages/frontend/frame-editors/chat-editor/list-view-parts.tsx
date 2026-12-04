@@ -13,7 +13,8 @@ export function ParseProblems({
   shown,
   what,
 }: {
-  problems: { path: string; message: string }[];
+  /** kept: the value is still shown; it only needs fixing in the file. */
+  problems: { path: string; message: string; kept?: boolean }[];
   shown: boolean;
   what: string;
 }) {
@@ -22,9 +23,11 @@ export function ParseProblems({
     <Alert
       type={shown ? "info" : "error"}
       title={
-        shown
-          ? `Some of this ${what} could not be read; the rest is shown.`
-          : `This is not a ${what} CoCalc can show.`
+        !shown
+          ? `This is not a ${what} CoCalc can show.`
+          : problems.every((p) => p.kept)
+            ? `All of this ${what} is shown, but the file needs fixing.`
+            : `Some of this ${what} could not be read; the rest is shown.`
       }
       description={
         <ul style={{ margin: 0, paddingLeft: 18 }}>
