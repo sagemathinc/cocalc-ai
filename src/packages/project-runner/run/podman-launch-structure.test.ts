@@ -199,16 +199,20 @@ const HELPER_CALLS: Record<string, number> = {
   // The shared browser on a separate host: the separate gate (identity, OCI
   // runtime check), its run under the project's lifecycle lock and the
   // proven release of its rootfs lease (runSeparateBrowser,
-  // releaseSeparateBrowser), the daemon state check after the run, and the
-  // profiles' handoff, take-back and removal (sandbox-handoff.ts).
-  "project-host/shared-browser-containers.ts": 16,
+  // releaseSeparateBrowser), the daemon state check after the run, the
+  // profiles' handoff, take-back and removal (sandbox-handoff.ts), and the
+  // adoption of a listed browser (adoptSeparateBrowser: proof of its
+  // started runtime and uid/gid maps, or removal).
+  "project-host/shared-browser-containers.ts": 17,
   "project-host/snapshot-backup-maintenance.ts": 22,
   "project-host/storage-admission.ts": 4,
   "project-host/upgrade.ts": 60,
   // the browsers' rootfs leases (runSeparateBrowser and its release): the
   // proof a browser container is gone, the release of the leases of
-  // browsers no longer listed (stop, start), the last holder's take-down
-  "project-runner/run/podman.ts": 47,
+  // browsers no longer listed (stop, start), the last holder's take-down;
+  // and the removal of a listed browser not proven separate
+  // (adoptSeparateBrowser -> releaseBrowserLocked)
+  "project-runner/run/podman.ts": 48,
   "project-runner/run/rootfs-base.ts": 1,
   "project-runner/run/runtime-backend.ts": 1,
   "project-runner/run/sandbox-command-containment.ts": 3,
