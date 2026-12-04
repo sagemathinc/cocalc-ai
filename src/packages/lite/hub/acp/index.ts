@@ -1,4 +1,5 @@
 import { isQualifiedClaudeCodeProfile } from "@cocalc/util/ai/qualified-harnesses";
+import { agentTurnRefusalMessage } from "./turn-refusal-message";
 import { parseAcpHarnessRuntime } from "@cocalc/util/ai/runtime";
 import {
   agentMemoryOffTurnContext,
@@ -11432,7 +11433,7 @@ async function runQueuedAcpJob(job: AcpJobRow): Promise<void> {
       );
   } catch (err) {
     noteDetachedWorkerExecutionSettled(job.op_id);
-    const message = `This agent turn could not run: ${(err as Error)?.message ?? err}`;
+    const message = agentTurnRefusalMessage(err);
     // Whether anything ran before it threw is not known here.
     const outcome = turnOutcomeOf({
       terminalState: "error",
