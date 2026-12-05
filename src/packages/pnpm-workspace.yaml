@@ -40,12 +40,15 @@ overrides:
   "cookie@<0.7.0": ">=0.7.0"
   "min-document@<=2.19.0": ">=2.19.1"
   "js-yaml@<4.3.2": "^4.3.2"
-  "glob@>=9.0.0 <=14.0.1": "14.0.2"
-  "node-forge@<1.4.3": "1.4.3"
+  "glob@>=9.0.0 <=14.0.5": "14.0.6"
+  "node-forge@<1.4.4": "1.4.4"
   "lodash@<4.18.0": ">=4.18.0"
   "lodash-es@<4.18.0": ">=4.18.0"
   "handlebars@<4.7.10": ">=4.7.10"
-  "dompurify@<3.4.17": "^3.4.17"
+  "dompurify@<3.5.0": "^3.5.0"
+  "cross-spawn@>=7.0.0 <7.1.1": "^7.1.1"
+  "ws@>=7.0.0 <7.5.14": "^7.5.14"
+  "terser@>=5.0.0 <5.51.3": "^5.51.3"
   "nodemailer@<10.1.4": "^10.1.4"
   "protobufjs@>=7.0.0 <7.6.5": "^7.6.5"
   "@protobufjs/utf8@<1.1.1": "^1.1.1"
@@ -63,14 +66,14 @@ overrides:
   "yaml@<2.8.3": ">=2.8.3"
   "qs@<6.16.1": ">=6.16.1"
   "socket.io-parser@>=4.0.0 <4.2.7": "~4.2.7"
-  "engine.io@>=6.0.0 <6.6.10": "~6.6.10"
+  "engine.io@>=6.0.0 <6.6.13": "~6.6.13"
   "minimatch@<3.1.4": "3.1.4"
-  "minimatch@>=7.0.0 <11.0.1": "11.0.1"
+  "minimatch@>=7.0.0 <11.0.8": "11.0.10"
   "brace-expansion@<1.1.21": "^1.1.21"
   "brace-expansion@>=2.0.0 <2.1.7": "^2.1.7"
   "brace-expansion@>=5.0.0 <5.0.12": "^5.0.12"
   "moment@>=2.0.0 <2.31.0": "^2.31.0"
-  "ws@>=8.0.0 <8.21.0": ">=8.21.0"
+  "ws@>=8.0.0 <8.23.0": "^8.23.0"
   "jws@=4.0.0": ">=4.0.1"
   "jws@<3.2.3": ">=3.2.3"
   "flatted@<3.4.2": ">=3.4.2"
@@ -122,7 +125,7 @@ patchedDependencies:
   fs-ext@2.1.1: patches/fs-ext@2.1.1.patch
   slate-dom@0.123.0: patches/slate-dom@0.123.0.patch
   slate-react@0.124.0: patches/slate-react@0.124.0.patch
-  node-forge@1.4.3: patches/node-forge@1.4.3.patch
+  node-forge@1.4.4: patches/node-forge@1.4.4.patch
   braces@3.0.3: patches/braces@3.0.3.patch
   depcheck@1.4.7: patches/depcheck@1.4.7.patch
 

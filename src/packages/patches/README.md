@@ -22,6 +22,12 @@ certificate generation. The workspace patch also covers Expo's Forge copies.
 The patch is carried forward unchanged to node-forge 1.4.3 (November 2026):
 `lib/rsa.js` is identical in 1.4.2 and 1.4.3, so 1.4.3 still lacks this check.
 
+The patch is carried forward unchanged to node-forge 1.4.4 (December 2026).
+1.4.4 fixes [GHSA-w73w-hhm4-q25p](https://github.com/advisories/GHSA-w73w-hhm4-q25p)
+(multi-prime RSA private keys); its only `lib/rsa.js` change is the private-key
+version check, so the signature-verification code this patch touches is
+unchanged and the hunk applies at the same lines.
+
 ## braces 3.0.3
 
 Mitigates stack exhaustion from deeply nested string patterns,
