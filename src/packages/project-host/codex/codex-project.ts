@@ -142,7 +142,7 @@ type ContainerInfo = {
   scratch?: string;
 };
 
-type OptionalBindMount = {
+export type OptionalBindMount = {
   source: string;
   target: string;
   readOnly?: boolean;
@@ -1311,7 +1311,7 @@ function projectCliSessionId(agentSessionKey?: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-async function getOptionalCertMounts(): Promise<{
+export async function getOptionalCertMounts(): Promise<{
   mounts: OptionalBindMount[];
   env: Record<string, string>;
 }> {
@@ -1863,7 +1863,7 @@ export async function ensureProjectContainerRunning({
   );
 }
 
-async function resolveCodexBinary(): Promise<{
+export async function resolveCodexBinary(): Promise<{
   hostPath: string;
   containerPath: string;
   mount: string;

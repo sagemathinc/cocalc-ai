@@ -9,20 +9,25 @@
 
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
+  readFile,
   rm,
   stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   checkRunDir,
   handOffRunDir,
+  handOffWritableRunDir,
   removeHandedOffRunDir,
+  takeBackRunDir,
   type HandoffDeps,
 } from "./sandbox-handoff";
 
@@ -162,5 +167,139 @@ describe("sandbox run directory handoff", () => {
     const d = deps();
     d.podman = async () => ({ stdout: "" });
     await expect(removeHandedOffRunDir(dir, d)).rejects.toThrow("still there");
+  });
+
+  it("hands a writable run directory over with dirs 0700 and files 0600", async () => {
+    // the host shows the separate ids, and the dir's mode as made
+    const d = deps();
+    await handOffWritableRunDir(dir, IDS, d);
+    expect(d.calls).toEqual([
+      ["unshare", "chown", "-R", "-P", "-h", "--", "4194305:4194305", dir],
+    ]);
+    expect((await stat(join(dir, "token"))).mode & 0o7777).toBe(0o600);
+    expect((await stat(join(dir, "cli", "bin", "gh"))).mode & 0o7777).toBe(
+      0o600,
+    );
+    expect((await stat(join(dir, "cli"))).mode & 0o7777).toBe(0o700);
+    expect((await stat(dir)).mode & 0o7777).toBe(0o700);
+    // refused like the read-only handoff
+    await expect(handOffWritableRunDir(dir, IDS, deps(false))).rejects.toThrow(
+      `not the run's ${IDS.uid}:${IDS.gid}`,
+    );
+    await symlink("/etc/passwd", join(dir, "link"));
+    const refused = deps();
+    await expect(handOffWritableRunDir(dir, IDS, refused)).rejects.toThrow(
+      "not a file or a directory",
+    );
+    expect(refused.calls).toEqual([]);
+  });
+
+  describe("taking a writable run directory back", () => {
+    // podman unshare chown 0:0 makes the tree the daemon's (here it already
+    // is); owners maps a path to the uid the host would still show for it
+    const takeBackDeps = (owners: Record<string, number> = {}) => {
+      const d = deps();
+      d.lstat = (async (path: string) => {
+        const info = await lstat(path);
+        if (owners[path] == null) return info;
+        return Object.assign(Object.create(Object.getPrototypeOf(info)), info, {
+          uid: owners[path],
+        });
+      }) as any;
+      return d;
+    };
+
+    it("chowns it back to the daemon, then normalizes every mode", async () => {
+      // what a login might leave: odd modes, a new subdirectory
+      await chmod(join(dir, "token"), 0o4777);
+      await mkdir(join(dir, "log"), { mode: 0o755 });
+      await writeFile(join(dir, "log", "x.log"), "x", { mode: 0o644 });
+      await chmod(join(dir, "cli"), 0o000);
+      const d = takeBackDeps();
+      await takeBackRunDir(dir, d);
+      expect(d.calls).toEqual([
+        ["unshare", "chown", "-R", "-P", "-h", "--", "0:0", dir],
+      ]);
+      for (const f of ["token", "cli/bin/gh", "log/x.log"])
+        expect((await stat(join(dir, f))).mode & 0o7777).toBe(0o600);
+      for (const sub of ["", "cli", "cli/bin", "log"])
+        expect((await stat(join(dir, sub))).mode & 0o7777).toBe(0o700);
+    });
+
+    it("removes the symlinks a run made (never following them), keeping the rest", async () => {
+      // what Codex's login leaves: helper names linked to its binary, and a
+      // link an attacker might plant where the daemon later reads
+      const arg0 = join(dir, "tmp", "arg0", "codex-arg0abc");
+      await mkdir(arg0, { recursive: true });
+      await writeFile(join(arg0, ".lock"), "");
+      for (const name of ["apply_patch", "codex-linux-sandbox"])
+        await symlink("/opt/codex/bin/codex", join(arg0, name));
+      const outside = join(root, "outside-secret");
+      await writeFile(outside, "secret", { mode: 0o640 });
+      await symlink(outside, join(dir, "auth.json"));
+      const d = takeBackDeps();
+      await takeBackRunDir(dir, d);
+      expect(d.calls).toEqual([
+        ["unshare", "chown", "-R", "-P", "-h", "--", "0:0", dir],
+      ]);
+      for (const link of [
+        join(arg0, "apply_patch"),
+        join(arg0, "codex-linux-sandbox"),
+        join(dir, "auth.json"),
+      ])
+        await expect(lstat(link)).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await stat(join(arg0, ".lock"))).mode & 0o7777).toBe(0o600);
+      // the link's target is untouched
+      expect((await stat(outside)).mode & 0o7777).toBe(0o640);
+      expect(await readFile(outside, "utf8")).toBe("secret");
+    });
+
+    it("removes a socket a run made", async () => {
+      const server: Server = createServer();
+      await new Promise<void>((resolve) =>
+        server.listen(join(dir, "cli", "sock"), resolve),
+      );
+      try {
+        await takeBackRunDir(dir, takeBackDeps());
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+      await expect(lstat(join(dir, "cli", "sock"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect((await lstat(dir)).isDirectory()).toBe(true);
+    });
+
+    it("fails on an entry still not the daemon's, or a hard link", async () => {
+      await expect(
+        takeBackRunDir(dir, takeBackDeps({ [join(dir, "token")]: IDS.uid })),
+      ).rejects.toThrow("an entry is not the daemon's");
+      await expect(lstat(dir)).rejects.toMatchObject({ code: "ENOENT" });
+
+      await mkdir(dir, { mode: 0o700 });
+      await writeFile(join(dir, "a"), "x", { mode: 0o600 });
+      await link(join(dir, "a"), join(dir, "b"));
+      await expect(takeBackRunDir(dir, takeBackDeps())).rejects.toThrow(
+        "more than one link",
+      );
+      await expect(lstat(dir)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it("fails on too many entries", async () => {
+      for (let i = 0; i < 300; i++)
+        await writeFile(join(dir, `f${i}`), "", { mode: 0o600 });
+      await expect(takeBackRunDir(dir, takeBackDeps())).rejects.toThrow(
+        "too large",
+      );
+      await expect(lstat(dir)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it("refuses a parent that isn't private, before any podman call", async () => {
+      await chmod(root, 0o777);
+      const d = takeBackDeps();
+      await expect(takeBackRunDir(dir, d)).rejects.toThrow("not private");
+      expect(d.calls).toEqual([]);
+      await chmod(root, 0o700);
+    });
   });
 });
