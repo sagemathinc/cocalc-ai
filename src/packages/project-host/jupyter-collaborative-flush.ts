@@ -16,9 +16,15 @@ import {
 } from "@cocalc/conat/files/fs";
 import { SyncClient } from "@cocalc/conat/sync-doc/sync-client";
 import { SYNCDB_OPTIONS } from "@cocalc/jupyter/redux/sync";
+import {
+  JUPYTER_RUNTIME_IPYNB_SAVE_KEY_PREFIX,
+  openJupyterRuntimeState,
+  type JupyterRuntimeIpynbSave,
+} from "@cocalc/jupyter/redux/runtime-state";
+import { sha1 } from "@cocalc/util/misc";
 import { SyncDB } from "@cocalc/sync/editor/db";
 import type { DBDocument } from "@cocalc/sync/editor/db/doc";
-import { syncdbPath } from "@cocalc/util/jupyter/names";
+import { ipynbPath, syncdbPath } from "@cocalc/util/jupyter/names";
 import { DEFAULT_PROJECT_RUNTIME_HOME } from "@cocalc/util/project-runtime";
 import { saveJupyterIpynb } from "./jupyter-ipynb";
 import { jupyterNotebookContents } from "./jupyter-notebook-contents";
@@ -110,9 +116,58 @@ async function readBytes(
   return Buffer.isBuffer(value) ? value : Buffer.from(value as string, "utf8");
 }
 
-// When the notebook's newest edit in its live history was made (ms).
-function lastEditMs(doc: SyncDB, version: string): number {
-  return doc.wallTime(version) ?? doc.patchTime(version);
+// When the newest edit in the notebook's live history was made (ms): the
+// latest wall time of any version (with several heads, or an author clock
+// that went back, the newest version is not necessarily the latest).
+function lastEditMs(doc: SyncDB): number {
+  let last = 0;
+  for (const version of doc.versions()) {
+    last = Math.max(last, doc.wallTime(version) ?? doc.patchTime(version));
+  }
+  return last;
+}
+
+// How far the clock of an edit's author may be off the host's: without a
+// record of CoCalc's saves, a file is taken to be newer than the live history
+// unless the history's newest edit is later than the file by more than this.
+export const CLOCK_SKEW_MS = 5 * 60_000;
+
+// What CoCalc records of its own saves of a notebook's .ipynb (the notebook's
+// runtime state, see JupyterRuntimeIpynbSave), kept while it is in use.
+export interface IpynbSaves {
+  // the sha1s of the recorded saves; undefined if they can't be read
+  sha1s(): Promise<Set<string> | undefined>;
+  record(save: { sha1?: string; mtimeMs?: number }): Promise<void>;
+}
+
+// Whether the file on disk must not be saved over, because it is newer than
+// the notebook's live history: a change made outside CoCalc's live editor
+// (JupyterLab, a terminal, an upload, git) that the history has not seen (it
+// is imported when the notebook is next opened).  Saving the history over it
+// would revert that change, both in what is collected and in the file.
+//
+// By content when CoCalc's saves are recorded: a file that isn't one of them
+// was written by something else, whatever the clocks say.  Otherwise by time,
+// as the browser decides whether to load a notebook from disk
+// (decideInitialWatchSource in frontend/jupyter/watch-policy.ts), but erring
+// toward the file by CLOCK_SKEW_MS, since edit times come from their authors'
+// clocks (at worst, edits of the last minutes not yet saved aren't collected).
+export function diskIsNewer({
+  diskSha1,
+  saves,
+  diskModifiedMs,
+  lastEditMs,
+}: {
+  diskSha1: string;
+  saves?: Set<string>;
+  diskModifiedMs?: number;
+  lastEditMs: number;
+}): boolean {
+  if (saves != null && saves.size > 0) {
+    return !saves.has(diskSha1);
+  }
+  if (diskModifiedMs == null) return false;
+  return diskModifiedMs > lastEditMs - CLOCK_SKEW_MS;
 }
 
 // When the file on disk was last modified (ms), if that can be told.
@@ -128,15 +183,9 @@ async function diskModifiedMs(
   }
 }
 
-async function readNotebookMetadata(
-  filesystem: FilesystemClient,
-  notebookPath: string,
-): Promise<any> {
-  const value = await filesystem.readFile(notebookPath, "utf8");
+function parseNotebook(text: string): any {
   try {
-    return JSON.parse(
-      typeof value === "string" ? value : Buffer.from(value).toString("utf8"),
-    );
+    return JSON.parse(text);
   } catch {
     return {};
   }
@@ -148,12 +197,14 @@ export async function flushJupyterNotebook({
   actor_account_id,
   filesystem,
   syncClient,
+  ipynbSaves,
 }: {
   project_id: string;
   notebook_path: string;
   actor_account_id: string;
   filesystem: FilesystemClient;
   syncClient: SyncClient;
+  ipynbSaves?: IpynbSaves;
 }): Promise<CollaborativeNotebookSourceVersion | undefined> {
   // Filesystem scans return paths relative to the project volume, while sync
   // documents use the canonical path visible inside the project runtime.
@@ -172,52 +223,62 @@ export async function flushJupyterNotebook({
   });
   try {
     await doc.wait_until_ready();
-    const newest = doc.newestVersion();
-    if (newest == null) {
+    if (doc.newestVersion() == null) {
       return;
     }
-    // A file written after the newest edit in the live history already is the
-    // newest notebook: a save of that edit, or a change made outside CoCalc's
-    // live editor (JupyterLab, a terminal, an upload, git), which the live
-    // history has not seen (it is imported when the notebook is next opened).
-    // Saving the history over it would revert that change, both in what is
-    // collected and in the file itself, so it is collected as it is.  (The
-    // same rule as the browser's for loading a notebook from disk:
-    // decideInitialWatchSource in frontend/jupyter/watch-policy.ts.)
-    const modified = await diskModifiedMs(filesystem, notebook_path);
-    const lastEdit = modified == null ? undefined : lastEditMs(doc, newest);
-    if (modified != null && lastEdit != null && modified > lastEdit) {
-      logger.warn(
-        "collecting a notebook as it is on disk: it is newer than its live history",
-        { project_id, notebook_path, modified, lastEdit },
-      );
-      return {
-        path: notebook_path,
-        sync_path,
-        version: newest,
-        ...sha256Version(await readBytes(filesystem, notebook_path)),
-        saved_at: new Date(modified).toISOString(),
-        from_disk: true,
-      };
-    }
-    const requestedNotebook = await readNotebookMetadata(
-      filesystem,
-      notebook_path,
-    );
     for (let attempt = 1; attempt <= MAX_SAVE_ATTEMPTS; attempt += 1) {
       await delay(STABILITY_DELAY_MS);
       const version = doc.newestVersion();
       if (version == null) return;
+      // Decided on the file and history as they are now, and again on each
+      // attempt: either may change while this waits.
+      const onDisk = await readBytes(filesystem, notebook_path);
+      const modified = await diskModifiedMs(filesystem, notebook_path);
+      const saves = await ipynbSaves?.sha1s();
+      if (doc.newestVersion() !== version) {
+        continue;
+      }
+      const lastEdit = lastEditMs(doc);
+      const text = onDisk.toString("utf8");
+      if (
+        diskIsNewer({
+          diskSha1: sha1(text),
+          saves,
+          diskModifiedMs: modified,
+          lastEditMs: lastEdit,
+        })
+      ) {
+        logger.warn(
+          "collecting a notebook as it is on disk: it is newer than its live history",
+          {
+            project_id,
+            notebook_path,
+            modified,
+            lastEdit,
+            recordedSaves: saves?.size ?? 0,
+          },
+        );
+        return {
+          path: notebook_path,
+          sync_path,
+          version,
+          ...sha256Version(onDisk),
+          saved_at: new Date(modified ?? Date.now()).toISOString(),
+          from_disk: true,
+        };
+      }
       const contents = jupyterNotebookContents(
         doc.get_doc() as DBDocument,
-        requestedNotebook,
+        parseNotebook(text),
       );
-      await saveJupyterIpynb({
+      const saved = await saveJupyterIpynb({
         project_id,
         path: notebook_path,
         ipynb: JSON.parse(contents),
         fs: filesystem,
       });
+      // so that it is known as CoCalc's save, by clients and later flushes
+      await ipynbSaves?.record(saved ?? {});
       if (doc.newestVersion() !== version) {
         continue;
       }
@@ -239,6 +300,75 @@ export async function flushJupyterNotebook({
   } finally {
     await doc.close();
   }
+}
+
+// CoCalc's recorded saves of a notebook, in its runtime state (opened as its
+// clients open it, under the notebook's path in the project runtime).
+export function runtimeIpynbSaves({
+  client,
+  project_id,
+  notebook_path,
+}: {
+  client: Client;
+  project_id: string;
+  notebook_path: string;
+}): IpynbSaves & { close(): Promise<void> } {
+  let state: Awaited<ReturnType<typeof openJupyterRuntimeState>> | undefined;
+  const open = async () =>
+    (state ??= await openJupyterRuntimeState({
+      project_id,
+      path: ipynbPath(
+        path.posix.join(DEFAULT_PROJECT_RUNTIME_HOME, notebook_path),
+      ),
+      client,
+    }));
+  return {
+    sha1s: async () => {
+      try {
+        const all = (await open()).getAll() as Record<string, any>;
+        const sha1s = new Set<string>();
+        for (const [key, save] of Object.entries(all)) {
+          if (
+            key.startsWith(JUPYTER_RUNTIME_IPYNB_SAVE_KEY_PREFIX) &&
+            save?.sha1
+          ) {
+            sha1s.add(save.sha1);
+          }
+        }
+        return sha1s;
+      } catch (err) {
+        logger.debug("recorded notebook saves are not available", {
+          project_id,
+          notebook_path,
+          err: `${err}`,
+        });
+        return;
+      }
+    },
+    record: async ({ sha1, mtimeMs }) => {
+      if (!sha1) return;
+      try {
+        const save: JupyterRuntimeIpynbSave = { sha1, savedAt: Date.now() };
+        if (Number.isFinite(mtimeMs)) save.mtimeMs = mtimeMs;
+        const runtime = await open();
+        // (the state is typed by its fixed keys; saves are keyed by hash)
+        runtime.set(
+          `${JUPYTER_RUNTIME_IPYNB_SAVE_KEY_PREFIX}${sha1}`,
+          save as any,
+        );
+        await runtime.save();
+      } catch (err) {
+        logger.debug("could not record a notebook save", {
+          project_id,
+          notebook_path,
+          err: `${err}`,
+        });
+      }
+    },
+    close: async () => {
+      await state?.close();
+    },
+  };
 }
 
 export async function flushJupyterNotebooksToDisk({
@@ -267,14 +397,20 @@ export async function flushJupyterNotebooksToDisk({
   try {
     const notebooks: CollaborativeNotebookSourceVersion[] = [];
     for (const notebook_path of notebookPaths) {
-      const result = await flushJupyterNotebook({
-        project_id,
-        notebook_path,
-        actor_account_id,
-        filesystem,
-        syncClient,
-      });
-      if (result) notebooks.push(result);
+      const saves = runtimeIpynbSaves({ client, project_id, notebook_path });
+      try {
+        const result = await flushJupyterNotebook({
+          project_id,
+          notebook_path,
+          actor_account_id,
+          filesystem,
+          syncClient,
+          ipynbSaves: saves,
+        });
+        if (result) notebooks.push(result);
+      } finally {
+        await saves.close();
+      }
     }
     return { notebooks };
   } finally {

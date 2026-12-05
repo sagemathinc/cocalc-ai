@@ -25,7 +25,10 @@ import {
 import { SyncClient } from "@cocalc/conat/sync-doc/sync-client";
 import { syncdbPath } from "@cocalc/util/jupyter/names";
 import { DEFAULT_PROJECT_RUNTIME_HOME } from "@cocalc/util/project-runtime";
-import { flushJupyterNotebook } from "./jupyter-collaborative-flush";
+import {
+  flushJupyterNotebook,
+  runtimeIpynbSaves,
+} from "./jupyter-collaborative-flush";
 
 beforeAll(before);
 afterAll(after);
@@ -56,11 +59,14 @@ describe("collecting a notebook", () => {
   let fs: any;
   let syncClient: SyncClient;
   let live: any;
+  // CoCalc's recorded saves of the notebook, in its real runtime state
+  let saves: ReturnType<typeof runtimeIpynbSaves>;
 
   beforeAll(async () => {
     const client = connect();
     fs = client.fs({ project_id, service: server.service });
     syncClient = new SyncClient(client);
+    saves = runtimeIpynbSaves({ client, project_id, notebook_path: NOTEBOOK });
     await fs.mkdir("hw", { recursive: true });
     // what was on disk when the notebook was last opened, long ago
     await fs.writeFile(NOTEBOOK, ipynb("old"));
@@ -91,6 +97,7 @@ describe("collecting a notebook", () => {
     await live.save();
   });
   afterAll(async () => {
+    await saves?.close();
     await live?.close();
     syncClient.close();
   });
@@ -102,13 +109,17 @@ describe("collecting a notebook", () => {
       actor_account_id: uuid(),
       filesystem: fs,
       syncClient,
+      ipynbSaves: saves,
     });
   const onDisk = async () => `${await fs.readFile(NOTEBOOK, "utf8")}`;
 
-  it("saves live edits newer than the file", async () => {
+  it("saves live edits newer than the file, and records the save", async () => {
+    // no save recorded yet: decided by time (the file is an hour older)
+    expect(await saves.sha1s()).toEqual(new Set());
     const result = await flush();
     expect(result?.from_disk).toBeUndefined();
     expect(await onDisk()).toContain("edited live in CoCalc");
+    expect((await saves.sha1s())?.size).toBe(1);
   });
 
   it("never saves the live history over a newer file", async () => {
@@ -126,14 +137,16 @@ describe("collecting a notebook", () => {
     });
   });
 
-  it("saves again once there is a newer live edit", async () => {
-    await new Promise((resolve) => setTimeout(resolve, 50));
+  it("still never saves over it after a later live edit", async () => {
+    // the external change is not in the live history until it is imported
+    // (when the notebook is next opened), so the history is not newer
     live.set({ type: "cell", id: "c1", input: "edited live again" });
     live.commit();
     await live.save();
+    const external = `${await onDisk()}`;
 
     const result = await flush();
-    expect(result?.from_disk).toBeUndefined();
-    expect(await onDisk()).toContain("edited live again");
+    expect(result?.from_disk).toBe(true);
+    expect(await onDisk()).toBe(external);
   });
 });
