@@ -1796,12 +1796,15 @@ export async function copyProjectFiles({
             timeout: Math.min(options?.timeout ?? Infinity, timeout_ms),
           }
         : options;
-    for (const dest of localDests) {
-      // (a copy from a snapshot reads its source from the backup)
+    // Right before every cp: an archive may begin during an earlier one.
+    // (A copy from a snapshot reads its source from the backup.)
+    const assertDestNotBeingArchived = async (dest: CopyDest) =>
       await assertNotBeingArchived(
         snapshot_id ? [dest.project_id] : [src.project_id, dest.project_id],
       );
+    for (const dest of localDests) {
       if (normalizedBasePath == null) {
+        await assertDestNotBeingArchived(dest);
         await client.cp({
           src: normalizedSrc,
           dest,
@@ -1812,6 +1815,7 @@ export async function copyProjectFiles({
         continue;
       }
       for (const sourcePlan of sourcePlans) {
+        await assertDestNotBeingArchived(dest);
         await client.cp({
           src: { project_id: src.project_id, path: sourcePlan.srcPath },
           dest: {

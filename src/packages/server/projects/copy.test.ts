@@ -425,6 +425,29 @@ describe("projects.copyProjectFiles", () => {
       expect(startMock).not.toHaveBeenCalled();
     });
 
+    it("checks again before each of several same-host copies", async () => {
+      // an archive begins during the first cp: the second must not run
+      const projects: Record<string, ProjectMeta> = {
+        src: { host_id: "h1" },
+        dest: { host_id: "h1" },
+      };
+      queryMock = makeProjectQuery(projects);
+      cpMock = jest.fn(async () => {
+        projects.dest.state = "archiving";
+      });
+      await expect(
+        copy({
+          src: {
+            project_id: "src",
+            base_path: "/root/hw1",
+            path: ["/root/hw1/a.txt", "/root/hw1/nested/b.txt"],
+          },
+          dests: [{ project_id: "dest", path: "/root/submitted" }],
+        }),
+      ).rejects.toThrow("project dest began being archived during the copy");
+      expect(cpMock).toHaveBeenCalledTimes(1);
+    });
+
     it("has no deadline of its own when the copy has none", async () => {
       archived({
         src: { host_id: "h1" },
