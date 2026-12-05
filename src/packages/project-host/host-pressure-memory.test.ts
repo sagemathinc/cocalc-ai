@@ -77,6 +77,11 @@ describe("memory pressure eviction", () => {
       refreshMetrics: async () => metrics,
       getCurrentMetrics: () => metrics,
       stopProject,
+      // At controller start, without cgroup memory readings (the old
+      // count limits apply).
+      restartGraceMs: 0,
+      readProjectMemory: async () => ({ ok: false, bytes: new Map() }),
+      readMemoryStall: async () => undefined,
       reportPressureAction,
       ...(readPressurePolicy ? { readPressurePolicy } : {}),
     });
@@ -97,7 +102,9 @@ describe("memory pressure eviction", () => {
       ["active-free", 0, 1],
       ["just-too-recent", 0, 59.99],
       ["boundary", 0, 60],
-      ["idle-paid", 5, 120],
+      // A paying project needs 6 h idle under ordinary pressure.
+      ["recent-paid", 5, 359],
+      ["idle-paid", 5, 360],
       ["missing-policy", 0, null],
       ["missing-edit", 0, null],
       ["future-edit", 0, -1],
@@ -108,15 +115,16 @@ describe("memory pressure eviction", () => {
     const { stopProject, reportPressureAction, state } = await run({
       memory_used_percent: 81,
     });
+    // Free projects go before paying ones (tier first, then idle).
     expect(stopProject.mock.calls.map(([opts]) => opts.project_id)).toEqual([
-      "idle-paid",
       "boundary",
+      "idle-paid",
     ]);
     expect(state).toMatchObject({ zone: "pressure", candidate_count: 2 });
     expect(reportPressureAction).toHaveBeenCalledWith(
       expect.objectContaining({
         project_id: "idle-paid",
-        reason: expect.stringContaining("idle_ms:7200000"),
+        reason: expect.stringContaining("idle_ms:21600000"),
       }),
     );
   });
@@ -158,9 +166,10 @@ describe("memory pressure eviction", () => {
           : undefined,
       );
       const { stopProject, state } = await run(metrics);
+      // Free first, even when recently active.
       expect(stopProject.mock.calls.map(([opts]) => opts.project_id)).toEqual([
-        "idle-paid",
         "active-free",
+        "idle-paid",
       ]);
       expect(state).toMatchObject({ zone: "emergency", candidate_count: 2 });
     },
@@ -174,9 +183,11 @@ describe("memory pressure eviction", () => {
       ["active-free", 0, 1],
     ]);
     const { stopProject } = await run({ memory_used_percent: 91 });
+    // Free first; within a tier known activity before unknown; an unknown
+    // tier last.
     expect(stopProject.mock.calls.map(([opts]) => opts.project_id)).toEqual([
-      "idle-paid",
       "active-free",
+      "idle-paid",
       "missing-edit",
       "missing-policy",
     ]);
@@ -191,7 +202,7 @@ describe("memory pressure eviction", () => {
 
   it("does not infer tier or inactivity from absent browser presence", async () => {
     projects([
-      ["older-paid", 5, 120],
+      ["older-paid", 5, 420],
       ["newer-free", 0, 90],
       ["active-paid", 5, 30],
     ]);
@@ -204,8 +215,8 @@ describe("memory pressure eviction", () => {
       );
     const { stopProject } = await run({ memory_used_percent: 81 });
     expect(stopProject.mock.calls.map(([opts]) => opts.project_id)).toEqual([
-      "older-paid",
       "newer-free",
+      "older-paid",
     ]);
     expect(stopProject).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -216,17 +227,17 @@ describe("memory pressure eviction", () => {
     );
   });
 
-  it("uses unknown priority only as a conservative tie breaker, not priority zero", async () => {
+  it("treats an unknown tier as the highest, never as free", async () => {
     projects([
-      ["unknown-tier", NaN, 120],
-      ["paid", 5, 120],
+      ["unknown-tier", NaN, 420],
+      ["paid", 5, 420],
       ["newer-free", 0, 90],
     ]);
     const { stopProject } = await run({ memory_used_percent: 81 });
     expect(stopProject.mock.calls.map(([opts]) => opts.project_id)).toEqual([
+      "newer-free",
       "paid",
       "unknown-tier",
-      "newer-free",
     ]);
     expect(stopProject).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -266,6 +277,11 @@ describe("watch-only pressure policy", () => {
       refreshMetrics: async () => metrics,
       getCurrentMetrics: () => metrics,
       stopProject,
+      // At controller start, without cgroup memory readings (the old
+      // count limits apply).
+      restartGraceMs: 0,
+      readProjectMemory: async () => ({ ok: false, bytes: new Map() }),
+      readMemoryStall: async () => undefined,
       readPressurePolicy: () => policy,
     });
     try {
@@ -281,7 +297,11 @@ describe("watch-only pressure policy", () => {
     tokens: ["watch_only_private_host"],
     refreshFailures: 0,
   };
-  const UNKNOWN = { watchOnly: true, tokens: ["policy_unknown"], refreshFailures: 0 };
+  const UNKNOWN = {
+    watchOnly: true,
+    tokens: ["policy_unknown"],
+    refreshFailures: 0,
+  };
   const STALE_SHARED = {
     watchOnly: false,
     tokens: ["policy_stale"],
@@ -323,7 +343,10 @@ describe("watch-only pressure policy", () => {
   });
 
   it("a host the bay has not answered for yet observes without stopping", async () => {
-    const { stopProject, state } = await run({ memory_used_percent: 95 }, UNKNOWN);
+    const { stopProject, state } = await run(
+      { memory_used_percent: 95 },
+      UNKNOWN,
+    );
     expect(stopProject).not.toHaveBeenCalled();
     expect(tokensOf(state?.reason)).toContain("policy_unknown");
   });

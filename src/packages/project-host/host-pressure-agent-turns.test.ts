@@ -83,6 +83,11 @@ function controller(
     refreshMetrics: async () => metrics(),
     getCurrentMetrics: () => metrics(),
     stopProject,
+    // At controller start, without cgroup memory readings (the old
+    // count limits apply).
+    restartGraceMs: 0,
+    readProjectMemory: async () => ({ ok: false, bytes: new Map() }),
+    readMemoryStall: async () => undefined,
     readAgentTurns,
   });
   const stopped = () => stopProject.mock.calls.map(([opts]) => opts.project_id);
