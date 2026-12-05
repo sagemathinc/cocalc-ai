@@ -6038,11 +6038,11 @@ export class SyncDoc extends EventEmitter {
      document to a simple JSON-able object. */
   export_history = (options: HistoryExportOptions = {}): HistoryEntry[] => {
     this.assert_is_ready("export_history");
-    const info = this.getDocumentMetadataState();
-    if (info == null || !info.has("users")) {
-      throw Error("document metadata must define users");
-    }
-    const account_ids: string[] = info.get("users").toJS();
+    // A document whose history was never written by an editor (e.g. a file
+    // copied into the project, read with historyReadOnly) has no users in its
+    // metadata: its changes all come from the file on disk.
+    const users = this.getDocumentMetadataState()?.get("users");
+    const account_ids: string[] = users?.toJS?.() ?? this.users;
     const patches = this.requirePatchflowSession().history({
       includeSnapshots: true,
     });
