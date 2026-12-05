@@ -249,6 +249,10 @@ export async function resolveLocalHarnessCommand(
     args: [entry],
     env: {
       CLAUDE_CODE_EXECUTABLE: claude,
+      // CoCalc speaks and has reviewed ACP v1 only. The installed adapter is
+      // patched to serve v1 alone; this also pins an adapter named by
+      // COCALC_CLAUDE_AGENT_ACP, and wins over the user's own environment.
+      CLAUDE_AGENT_ACP_PROTOCOL: "v1",
       // Under the Bun build of CoCalc Plus, execPath is the CoCalc Plus
       // binary; this makes it run the script as Bun would.
       ...(process.versions.bun ? { BUN_BE_BUN: "1" } : {}),

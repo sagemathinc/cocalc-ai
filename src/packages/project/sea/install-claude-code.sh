@@ -14,8 +14,8 @@ SOURCE="$SEA/../managed-harnesses"
 ARCH="${1:?architecture required}"
 DEST="${2:?destination required}"
 OS="linux"
-CLAUDE_VERSION="0.93.0"
-CLAUDE_INTEGRITY="sha512-Uec78bLVFgzXrJMxzg8b5r3WkgIEeo+yv2MrQBTAEXFK5E4Jzzd1XPbN3Khsd9EFIewWkbVOZ5PeStdPykaCHQ=="
+CLAUDE_VERSION="0.113.0"
+CLAUDE_INTEGRITY="sha512-fXX8ulGhIg8qHNsy8iQgPV1ZtISwUSqIAmc0/CN2CgiAeMP1wOn0xbzwwOIKLXqoiNoOkvreT2dqvMhwSFKClw=="
 
 case "$ARCH" in
   amd64) NPM_CPU="x64" ;;
@@ -55,13 +55,13 @@ if (pkg.version !== expectedVersion || entry?.integrity !== expectedIntegrity) {
 NODE
 
 # CoCalc's patches to the pinned adapter (managed-harnesses/patch-claude-agent-acp.cjs):
-# forward subscription rate limits even before the first assistant message,
-# deliver guidance at the next step (as Claude Code does) instead of aborting
-# the current generation, and do not fail a completed turn over a tool call that
-# a steer stopped before it ran.
-ACP_AGENT="$INSTALL/app/node_modules/@agentclientprotocol/claude-agent-acp/dist/acp-agent.js"
-node "$SOURCE/patch-claude-agent-acp.cjs" "$ACP_AGENT"
-node --check "$ACP_AGENT"
+# forward subscription rate limits at once, even before the first assistant
+# message, deliver guidance at the next step (as Claude Code does) instead of
+# aborting the current generation, and serve the reviewed ACP v1 path alone.
+ACP_DIST="$INSTALL/app/node_modules/@agentclientprotocol/claude-agent-acp/dist"
+node "$SOURCE/patch-claude-agent-acp.cjs" "$ACP_DIST" | while IFS= read -r patched; do
+  node --check "$patched"
+done
 
 cat >"$INSTALL/bin/claude-agent-acp" <<'EOF'
 #!/usr/bin/env sh

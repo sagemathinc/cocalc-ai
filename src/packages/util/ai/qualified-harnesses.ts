@@ -54,12 +54,12 @@ export const CLAUDE_CODE_QUALIFICATION: QualifiedHarnessCandidate = {
   protocolVersion: 1,
   package: {
     name: "@agentclientprotocol/claude-agent-acp",
-    version: "0.93.0",
+    version: "0.113.0",
     integrity:
-      "sha512-Uec78bLVFgzXrJMxzg8b5r3WkgIEeo+yv2MrQBTAEXFK5E4Jzzd1XPbN3Khsd9EFIewWkbVOZ5PeStdPykaCHQ==",
-    gitHead: "dbf386d8d35d2bc30f17f11f15d1a4305c9d391f",
+      "sha512-fXX8ulGhIg8qHNsy8iQgPV1ZtISwUSqIAmc0/CN2CgiAeMP1wOn0xbzwwOIKLXqoiNoOkvreT2dqvMhwSFKClw==",
+    gitHead: "764fb84f9f668dc1b490aa726ee982c1e53ccd7e",
     node: ">=22",
-    supersededVersions: ["0.81.1", "0.85.1"],
+    supersededVersions: ["0.81.1", "0.85.1", "0.93.0"],
   },
   launch: {
     binary: "claude-agent-acp",

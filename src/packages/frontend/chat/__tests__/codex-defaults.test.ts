@@ -38,7 +38,7 @@ describe("codex new chat defaults", () => {
     });
 
     expect(saved).toEqual({
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       reasoning: "extra_high",
       sessionMode: "workspace-write",
       serviceTier: "fast",
@@ -108,9 +108,9 @@ describe("codex new chat defaults", () => {
     const { getDefaultNewThreadSetup } = require("../chatroom-thread-panel");
 
     expect(getDefaultNewThreadSetup()).toMatchObject({
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       codexConfig: {
-        model: "gpt-6.1-sol",
+        model: "gpt-6.2-sol",
         reasoning: "high",
         sessionMode: "full-access",
         serviceTier: "fast",
@@ -155,7 +155,7 @@ describe("codex new chat defaults", () => {
         serviceTier: "fast",
       }),
     ).toMatchObject({
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       sessionMode: "full-access",
       serviceTier: "fast",
     });

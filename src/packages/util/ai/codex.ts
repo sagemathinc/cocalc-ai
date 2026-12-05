@@ -82,7 +82,7 @@ export function resolveCodexSessionMode(
   return "auto";
 }
 
-export const DEFAULT_CODEX_MODEL_NAME = "gpt-6.1-sol";
+export const DEFAULT_CODEX_MODEL_NAME = "gpt-6.2-sol";
 export const CODEX_FAST_SERVICE_TIER_REQUEST_VALUE = "fast";
 // These 0.151 features are disabled by default upstream. Keep every CoCalc
 // app-server launch path on the same rollout format and maintenance policy.
@@ -199,7 +199,7 @@ const FAST_SERVICE_TIER: CodexServiceTierInfo = {
 };
 
 // Credential-specific model/list responses override these fallback capabilities.
-// Match the 0.159.2 bundled catalog, including its reasoning defaults.
+// Match the 0.172.0 bundled catalog, including its reasoning defaults.
 export const DEFAULT_CODEX_MODELS: CodexModelInfo[] = [
   {
     name: DEFAULT_CODEX_MODEL_NAME,
@@ -213,7 +213,7 @@ export const DEFAULT_CODEX_MODELS: CodexModelInfo[] = [
     ],
   },
   {
-    name: "gpt-6-astra",
+    name: "gpt-6.2-astra",
     description: "Frontier intelligence for the most demanding work.",
     reasoning: GPT_5_6_SOL_REASONING_LEVELS,
     serviceTiers: [
@@ -224,8 +224,36 @@ export const DEFAULT_CODEX_MODELS: CodexModelInfo[] = [
     ],
   },
   {
-    name: "gpt-6-sol",
+    name: "gpt-6.1-terra",
+    description: "Efficient model for visual understanding and computer use.",
+    reasoning: GPT_5_6_SOL_REASONING_LEVELS,
+    serviceTiers: [FAST_SERVICE_TIER],
+  },
+  {
+    name: "gpt-6.1-sol",
     description: "Previous generation workhorse model.",
+    reasoning: GPT_5_6_SOL_REASONING_LEVELS,
+    serviceTiers: [
+      {
+        ...FAST_SERVICE_TIER,
+        description: "2x speed with higher Codex credit usage.",
+      },
+    ],
+  },
+  {
+    name: "gpt-6-astra",
+    description: "Previous generation frontier model.",
+    reasoning: GPT_5_6_SOL_REASONING_LEVELS,
+    serviceTiers: [
+      {
+        ...FAST_SERVICE_TIER,
+        description: "2x speed with higher Codex credit usage.",
+      },
+    ],
+  },
+  {
+    name: "gpt-6-sol",
+    description: "Older generation workhorse model.",
     reasoning: GPT_5_6_REASONING_LEVELS,
     serviceTiers: [FAST_SERVICE_TIER],
   },
