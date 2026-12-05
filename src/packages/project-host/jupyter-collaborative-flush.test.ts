@@ -230,6 +230,41 @@ describe("collaborative Jupyter collection flush", () => {
     expect(result?.version).toBe("v1");
   });
 
+  it("saves only over exactly the file it decided on, and decides again if it changed", async () => {
+    // the file is changed outside CoCalc while the save is under way: the
+    // save, only over the bytes decided on, writes nothing
+    let disk = "an earlier save";
+    let mtimeMs = NOW - HOUR;
+    documentMock = {
+      wait_until_ready: jest.fn(async () => undefined),
+      newestVersion: jest.fn(() => "v0"),
+      versions: jest.fn(() => ["v0"]),
+      wallTime: jest.fn(() => NOW - HOUR + 1),
+      patchTime: jest.fn(() => 0),
+      get_doc: jest.fn(() => ({})),
+      close: jest.fn(async () => undefined),
+    };
+    const filesystem: any = {
+      readFile: jest.fn(async () => Buffer.from(disk)),
+      stat: jest.fn(async () => ({ mtimeMs })),
+    };
+    saveJupyterIpynbMock.mockImplementationOnce(async ({ baseContents }) => {
+      expect(baseContents).toBe("an earlier save");
+      disk = "edited in a terminal, meanwhile";
+      mtimeMs = NOW;
+      throw Object.assign(new Error("changed"), { code: "ETAG_MISMATCH" });
+    });
+    const ipynbSaves = {
+      sha1s: jest.fn(async () => new Set([sha1Hex("an earlier save")])),
+      record: jest.fn(async () => undefined),
+    };
+    const result = await flush({ filesystem, ipynbSaves });
+    expect(saveJupyterIpynbMock).toHaveBeenCalledTimes(1);
+    expect(disk).toBe("edited in a terminal, meanwhile");
+    expect(result).toMatchObject({ from_disk: true, version: "v0" });
+    expect(ipynbSaves.record).not.toHaveBeenCalled();
+  });
+
   it("retries when the live history changes during a save", async () => {
     const env = setup({
       walls: [NOW - HOUR],

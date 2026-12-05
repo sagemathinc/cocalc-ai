@@ -248,12 +248,16 @@ export async function saveJupyterIpynb({
   ipynb,
   fs,
   blobStore,
+  baseContents,
 }: {
   project_id: string;
   path: string;
   ipynb: object;
   fs: Filesystem;
   blobStore: JupyterFilesystemBlobStore;
+  // If given, the file is only written if it still is exactly this; if it
+  // changed meanwhile, this throws (code ETAG_MISMATCH) and writes nothing.
+  baseContents?: string;
 }): Promise<JupyterSaveIpynbResult> {
   validateIpynbPath(path);
   const input = validateIpynb(ipynb);
@@ -279,7 +283,17 @@ export async function saveJupyterIpynb({
         "E2BIG",
       );
     }
-    await fs.writeFile(path, serialized, true);
+    if (baseContents == null) {
+      await fs.writeFile(path, serialized, true);
+    } else {
+      const writeIfUnchanged = (fs as any).writeFileIfUnchanged;
+      if (typeof writeIfUnchanged != "function") {
+        throw new Error(
+          "this filesystem can't write a notebook only if it is unchanged",
+        );
+      }
+      await writeIfUnchanged(path, serialized, baseContents, true);
+    }
     let mtimeMs: number | undefined;
     try {
       mtimeMs = (await fs.stat(path))?.mtimeMs;

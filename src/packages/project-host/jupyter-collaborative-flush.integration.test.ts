@@ -122,6 +122,40 @@ describe("collecting a notebook", () => {
     expect((await saves.sha1s())?.size).toBe(1);
   });
 
+  it("never overwrites a file changed outside CoCalc while it is being saved", async () => {
+    // a newer live edit, so the history is saved: but the file is changed
+    // outside CoCalc just before the write lands
+    live.set({ type: "cell", id: "c1", input: "edited live, to be saved" });
+    live.commit();
+    await live.save();
+    const external = ipynb("edited in a terminal during the save");
+    const racing = Object.create(fs);
+    let raced = false;
+    racing.writeFileIfUnchanged = async (...args: any[]) => {
+      if (!raced) {
+        raced = true;
+        await fs.writeFile(NOTEBOOK, external);
+      }
+      return await fs.writeFileIfUnchanged(...args);
+    };
+    let result: any;
+    try {
+      result = await flushJupyterNotebook({
+        project_id,
+        notebook_path: NOTEBOOK,
+        actor_account_id: uuid(),
+        filesystem: racing,
+        syncClient,
+        ipynbSaves: saves,
+      });
+    } catch (err) {
+      expect(`${err}`).toMatch(/changed both in CoCalc/);
+    }
+    expect(raced).toBe(true);
+    expect(await onDisk()).toBe(external);
+    if (result != null) expect(result.from_disk).toBe(true);
+  });
+
   it("refuses to collect a file changed elsewhere too close to the newest edit", async () => {
     // changed outside CoCalc moments after the newest live edit: which is
     // newer can't be told from the times

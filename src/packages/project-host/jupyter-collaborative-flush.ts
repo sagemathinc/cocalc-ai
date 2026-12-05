@@ -312,12 +312,27 @@ export async function flushJupyterNotebook({
         doc.get_doc() as DBDocument,
         parseNotebook(text),
       );
-      const saved = await saveJupyterIpynb({
-        project_id,
-        path: notebook_path,
-        ipynb: JSON.parse(contents),
-        fs: filesystem,
-      });
+      let saved;
+      try {
+        // Only over exactly the file decided on above: one changed since
+        // (e.g., written outside CoCalc meanwhile) is decided on again.
+        saved = await saveJupyterIpynb({
+          project_id,
+          path: notebook_path,
+          ipynb: JSON.parse(contents),
+          fs: filesystem,
+          baseContents: text,
+        });
+      } catch (err) {
+        if ((err as any)?.code === "ETAG_MISMATCH") {
+          logger.debug("notebook changed on disk while being saved; again", {
+            project_id,
+            notebook_path,
+          });
+          continue;
+        }
+        throw err;
+      }
       // so that it is known as CoCalc's save, by clients and later flushes
       await ipynbSaves?.record(saved ?? {});
       if (doc.newestVersion() !== version) {
@@ -437,6 +452,10 @@ export async function flushJupyterNotebooksToDisk({
   const syncClient = new SyncClient(client);
   try {
     const notebooks: CollaborativeNotebookSourceVersion[] = [];
+    // Deliberately not caught per notebook: a notebook that can't be
+    // collected (e.g., NotebookCollectConflict) fails the whole flush, so
+    // nothing of this project is collected rather than collecting it without
+    // that notebook, unnoticed.
     for (const notebook_path of notebookPaths) {
       const saves = runtimeIpynbSaves({ client, project_id, notebook_path });
       try {
