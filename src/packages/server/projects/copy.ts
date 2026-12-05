@@ -818,6 +818,10 @@ async function tryFastRemoteCopyArchive({
       throw copyCanceledError();
     }
     const client = destClients.get(host_id)!;
+    await assertNotBeingArchived([
+      src_project_id,
+      ...group.map(({ project_id }) => project_id),
+    ]);
     const result = await runCopyStep(
       { step: "apply", host_id, project_id: group[0].project_id },
       async () =>
@@ -865,8 +869,8 @@ export async function restoreArchivedProjects({
   timeout_ms?: number;
   shouldAbort?: () => Promise<boolean>;
 }): Promise<string[]> {
-  const archived = await archivedProjects(project_ids);
-  if (archived.length == 0) return [];
+  const unsafe = await projectsAtArchive(project_ids);
+  if (unsafe.size == 0) return [];
   // only now: the projects API is large, and rarely needed here
   const { start } = await import("@cocalc/server/conat/api/projects");
   const deadline = timeout_ms > 0 ? Date.now() + timeout_ms : Infinity;
@@ -883,7 +887,21 @@ export async function restoreArchivedProjects({
       );
     }
   };
-  for (const project_id of archived) {
+  const archived: string[] = [];
+  for (const [project_id, state0] of unsafe) {
+    let state: string | undefined = state0;
+    // Being archived: its final backup may not hold what is copied now, and
+    // its volume is about to be deleted.  Wait for the archive to finish (or
+    // be undone), then restore it if it was archived.
+    while (state === "archiving") {
+      await assertMayGoOn(project_id);
+      await new Promise((resolve) =>
+        setTimeout(resolve, RESTORE_ARCHIVED_POLL_MS),
+      );
+      state = (await projectsAtArchive([project_id])).get(project_id);
+    }
+    if (state !== "archived") continue;
+    archived.push(project_id);
     await assertMayGoOn(project_id);
     report(progress, {
       step: "restore-archived",
@@ -916,7 +934,9 @@ export async function restoreArchivedProjects({
       );
     }
     // its state is written as the start finishes; wait until it is
-    while ((await archivedProjects([project_id])).length > 0) {
+    while (
+      (await projectsAtArchive([project_id])).get(project_id) === "archived"
+    ) {
       await assertMayGoOn(project_id);
       await new Promise((resolve) =>
         setTimeout(resolve, RESTORE_ARCHIVED_POLL_MS),
@@ -932,7 +952,10 @@ export async function restoreArchivedProjects({
 
 const RESTORE_ARCHIVED_POLL_MS = 250;
 
-async function archivedProjects(project_ids: string[]): Promise<string[]> {
+// The projects that are archived or being archived, with which.
+async function projectsAtArchive(
+  project_ids: string[],
+): Promise<Map<string, string>> {
   const { rows } = await getPool().query<{
     project_id: string;
     state: string | null;
@@ -944,9 +967,24 @@ async function archivedProjects(project_ids: string[]): Promise<string[]> {
     `,
     [project_ids],
   );
-  return rows
-    .filter(({ state }) => state === "archived")
-    .map(({ project_id }) => project_id);
+  return new Map(
+    rows
+      .filter(({ state }) => state === "archived" || state === "archiving")
+      .map(({ project_id, state }) => [project_id, state!]),
+  );
+}
+
+// Right before writing to (or reading from) projects: none may have begun
+// being archived since they were restored (an archive's final backup would
+// miss what is written, and its volume is then deleted).  Fails, rather
+// than waiting, so that nothing is written once an archive has begun.  (A
+// write that lands after this check, as an archive begins, is not fenced.)
+async function assertNotBeingArchived(project_ids: string[]): Promise<void> {
+  for (const [project_id] of await projectsAtArchive(project_ids)) {
+    throw new Error(
+      `project ${project_id} began being archived during the copy: copy again once it is restored`,
+    );
+  }
 }
 
 async function getHostIds(project_ids: string[]): Promise<Map<string, string>> {
@@ -1759,6 +1797,10 @@ export async function copyProjectFiles({
           }
         : options;
     for (const dest of localDests) {
+      // (a copy from a snapshot reads its source from the backup)
+      await assertNotBeingArchived(
+        snapshot_id ? [dest.project_id] : [src.project_id, dest.project_id],
+      );
       if (normalizedBasePath == null) {
         await client.cp({
           src: normalizedSrc,

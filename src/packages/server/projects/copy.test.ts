@@ -359,6 +359,72 @@ describe("projects.copyProjectFiles", () => {
       expect(cpMock).not.toHaveBeenCalled();
     });
 
+    it("waits for an archive under way, then restores the archived project", async () => {
+      const projects: Record<string, ProjectMeta> = {
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archiving" },
+      };
+      archived(projects);
+      jest.restoreAllMocks(); // real time for the poll
+      setTimeout(() => (projects.dest.state = "archived"), 300);
+      await copy();
+      expect(starts).toEqual(["dest"]);
+      expect(cpMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("waits for an archive under way that is undone, then copies", async () => {
+      const projects: Record<string, ProjectMeta> = {
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archiving" },
+      };
+      archived(projects);
+      jest.restoreAllMocks();
+      setTimeout(() => (projects.dest.state = "opened"), 300);
+      await copy();
+      expect(startMock).not.toHaveBeenCalled();
+      expect(cpMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("never waits on an archive past the copy's deadline", async () => {
+      archived({
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archiving" },
+      });
+      const base = queryMock;
+      queryMock = jest.fn(async (sql: string, params: any[]) => {
+        if (sql.includes("state->>'state'")) now += 60; // time passes
+        return await base(sql, params);
+      });
+      await expect(copy({ timeout_ms: 100 })).rejects.toThrow(
+        "timed out restoring archived project dest",
+      );
+      expect(startMock).not.toHaveBeenCalled();
+      expect(cpMock).not.toHaveBeenCalled();
+    });
+
+    it("writes nothing into a project that began being archived during the copy", async () => {
+      // the same-host copy's re-check, right before writing: an archive
+      // began after the project was found not archived
+      const projects: Record<string, ProjectMeta> = {
+        src: { host_id: "h1" },
+        dest: { host_id: "h1" },
+      };
+      queryMock = makeProjectQuery(projects);
+      const base = queryMock;
+      let reads = 0;
+      queryMock = jest.fn(async (sql: string, params: any[]) => {
+        if (sql.includes("state->>'state'") && ++reads == 2) {
+          projects.dest.state = "archiving";
+        }
+        return await base(sql, params);
+      });
+      await expect(copy()).rejects.toThrow(
+        "project dest began being archived during the copy: copy again once it is restored",
+      );
+      expect(cpMock).not.toHaveBeenCalled();
+      expect(startMock).not.toHaveBeenCalled();
+    });
+
     it("has no deadline of its own when the copy has none", async () => {
       archived({
         src: { host_id: "h1" },
