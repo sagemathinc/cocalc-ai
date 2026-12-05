@@ -150,3 +150,57 @@ describe("collecting a notebook", () => {
     expect(await onDisk()).toBe(external);
   });
 });
+
+// The common case: the notebook was closed earlier, so nothing records
+// CoCalc's saves any more, and the history is decided on by time.
+describe("collecting a notebook closed earlier and then changed elsewhere", () => {
+  const project_id = uuid();
+  let fs: any;
+  let syncClient: SyncClient;
+  let live: any;
+
+  beforeAll(async () => {
+    const client = connect();
+    fs = client.fs({ project_id, service: server.service });
+    syncClient = new SyncClient(client);
+    await fs.mkdir("hw", { recursive: true });
+    await fs.writeFile(NOTEBOOK, ipynb("old"));
+    const past = new Date(Date.now() - 3600_000);
+    await fs.utimes(NOTEBOOK, past, past);
+    live = client.sync.db({
+      project_id,
+      service: server.service,
+      path: syncdbPath(`${DEFAULT_PROJECT_RUNTIME_HOME}/${NOTEBOOK}`),
+      primary_keys: ["type", "id"],
+      string_cols: ["input"],
+      firstReadLockTimeout: 1,
+    });
+    await once(live, "ready");
+    live.set({ type: "settings", kernel: "python3" });
+    live.set({
+      type: "cell",
+      id: "c1",
+      pos: 0,
+      cell_type: "code",
+      input: "edited live",
+    });
+    live.commit();
+    await live.save();
+    await live.close();
+  });
+  afterAll(() => syncClient.close());
+
+  it("collects the newer file as it is, without recorded saves", async () => {
+    const external = ipynb("edited in a terminal, after CoCalc");
+    await fs.writeFile(NOTEBOOK, external);
+    const result = await flushJupyterNotebook({
+      project_id,
+      notebook_path: NOTEBOOK,
+      actor_account_id: uuid(),
+      filesystem: fs,
+      syncClient,
+    });
+    expect(result?.from_disk).toBe(true);
+    expect(`${await fs.readFile(NOTEBOOK, "utf8")}`).toBe(external);
+  });
+});

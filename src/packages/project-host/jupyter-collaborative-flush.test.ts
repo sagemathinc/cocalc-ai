@@ -235,7 +235,9 @@ describe("collaborative Jupyter collection flush", () => {
 
   describe("without recorded saves, by time with a margin for clock skew", () => {
     it("keeps a file modified after the history's newest edit, or just before it", async () => {
-      for (const mtimeMs of [NOW + 1, NOW - 60_000]) {
+      // e.g., the notebook was closed earlier and then edited elsewhere: no
+      // saves are recorded any more, and the edit times are server-synced
+      for (const mtimeMs of [NOW + 1, NOW - 4 * 60_000]) {
         jest.clearAllMocks();
         const env = setup({ walls: [NOW], disk: "unknown", mtimeMs });
         expect((await flush(env))?.from_disk).toBe(true);
