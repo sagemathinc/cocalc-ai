@@ -2959,7 +2959,31 @@ function assertExternalCredentialId(id: string | undefined): void {
   }
 }
 
-export async function upsertExternalCredential({
+// A refusal is logged here, where the error's own text may be kept: the
+// calling host shows only a fixed reason (project-host codex-auth-registry).
+// Never the payload or metadata.
+export async function upsertExternalCredential(
+  opts: Parameters<typeof upsertExternalCredentialUnlogged>[0],
+): Promise<{ id: string; created: boolean }> {
+  try {
+    return await upsertExternalCredentialUnlogged(opts);
+  } catch (err) {
+    logger.warn("hosts.upsertExternalCredential refused", {
+      host_id: opts?.host_id,
+      project_id: opts?.project_id,
+      provider: opts?.selector?.provider,
+      kind: opts?.selector?.kind,
+      scope: opts?.selector?.scope,
+      owner_account_id: opts?.selector?.owner_account_id,
+      credential_id: opts?.credential_id,
+      create: opts?.create,
+      err: `${(err as any)?.message ?? err}`,
+    });
+    throw err;
+  }
+}
+
+async function upsertExternalCredentialUnlogged({
   host_id,
   project_id,
   selector,

@@ -436,6 +436,32 @@ describe("codex device auth", () => {
       state: "failed",
       syncedToRegistry: false,
       syncError: "unable to sync credentials to central registry",
+      error:
+        "ChatGPT sign-in succeeded, but CoCalc could not save the credential. Please try signing in again.",
+    });
+  });
+
+  it("shows the hub's reason when it refuses to save the credential", async () => {
+    const proc = new FakeProc();
+    spawnCodexInProjectContainerMock.mockResolvedValue({ proc });
+    pushSubscriptionAuthToRegistryMock.mockResolvedValue({
+      ok: false,
+      reason: "account_mismatch",
+      error:
+        "this sign-in is for a different ChatGPT account or workspace than the subscription being reconnected; sign in to that one, or add a new subscription",
+    });
+    const { startCodexDeviceAuth, getCodexDeviceAuthStatus } =
+      await import("./codex/codex-device-auth");
+
+    const started = await startCodexDeviceAuth("project-3", "account-3");
+    proc.emit("exit", 0, null);
+    await Promise.resolve();
+
+    expect(getCodexDeviceAuthStatus(started.id)).toMatchObject({
+      state: "failed",
+      syncedToRegistry: false,
+      error:
+        "ChatGPT sign-in succeeded, but CoCalc could not save the credential: this sign-in is for a different ChatGPT account or workspace than the subscription being reconnected; sign in to that one, or add a new subscription",
     });
   });
 });

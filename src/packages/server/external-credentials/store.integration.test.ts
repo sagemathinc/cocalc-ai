@@ -14,6 +14,7 @@ import {
   ensureDefaultExternalCredential,
   eraseRevokedExternalCredentialPayloads,
   getExternalCredential,
+  getExternalCredentialById,
   hasExternalCredential,
   listExternalCredentials,
   parseStrictIsoUtc,
@@ -252,6 +253,28 @@ describeDb("revoking deletes CoCalc's copy of the credential", () => {
     expect(row.revoked).not.toBeNull();
     expect(row.encrypted_payload).toBeNull();
     expect(await getExternalCredential({ selector })).toBeUndefined();
+  });
+
+  // A reconnect ("Sign in again") targets a credential id; the hub looks it up
+  // with getExternalCredentialById, so a revoked one is "credential is
+  // unavailable", and an update without revive leaves it revoked.
+  test("a revoked credential is not found by id and is not updated without revive", async () => {
+    const { id } = await createExternalCredential({ selector, payload: "old" });
+    await revokeExternalCredential({ id, owner_account_id: accountId });
+    expect(
+      await getExternalCredentialById({ id, selector, touchLastUsed: false }),
+    ).toBeUndefined();
+    await expect(
+      updateExternalCredentialById({
+        id,
+        selector,
+        payload: "new",
+        metadata: {},
+      }),
+    ).resolves.toBe(false);
+    const row = await stored(id);
+    expect(row.revoked).not.toBeNull();
+    expect(row.encrypted_payload).toBeNull();
   });
 
   test("a revoked row can still be revived with a new payload", async () => {

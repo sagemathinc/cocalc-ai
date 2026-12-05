@@ -437,8 +437,9 @@ function onLoginExit(
         if (!result.ok) {
           session.state = "failed";
           session.syncError = "unable to sync credentials to central registry";
-          session.error =
-            "ChatGPT sign-in succeeded, but CoCalc could not save the credential. Please try signing in again.";
+          session.error = result.error
+            ? `ChatGPT sign-in succeeded, but CoCalc could not save the credential: ${result.error}`
+            : "ChatGPT sign-in succeeded, but CoCalc could not save the credential. Please try signing in again.";
           session.updatedAt = Date.now();
           return;
         }
