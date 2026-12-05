@@ -1,0 +1,139 @@
+/*
+ * This file is part of CoCalc: Copyright (c) 2026 Sagemath, Inc.
+ * License: MS-RSL - see LICENSE.md for details
+ */
+
+/*
+Collecting a notebook (flush_collaborative) saves its live history to the
+.ipynb first, so the newest edits are collected.  It must never save an older
+history over a newer file: a student who opened the notebook in CoCalc once,
+then changed it elsewhere (JupyterLab, a terminal, an upload, git), would get
+both the collected copy and their own file reverted.
+
+Real persist and file servers; the notebook's live history is a syncdb like
+the one its editors use.
+*/
+
+import {
+  before,
+  after,
+  uuid,
+  connect,
+  server,
+  once,
+} from "@cocalc/backend/conat/test/sync-doc/setup";
+import { SyncClient } from "@cocalc/conat/sync-doc/sync-client";
+import { syncdbPath } from "@cocalc/util/jupyter/names";
+import { DEFAULT_PROJECT_RUNTIME_HOME } from "@cocalc/util/project-runtime";
+import { flushJupyterNotebook } from "./jupyter-collaborative-flush";
+
+beforeAll(before);
+afterAll(after);
+jest.setTimeout(60_000);
+
+const NOTEBOOK = "hw/a.ipynb";
+
+function ipynb(source: string): string {
+  return JSON.stringify({
+    cells: [
+      {
+        cell_type: "code",
+        id: "c1",
+        metadata: {},
+        execution_count: null,
+        outputs: [],
+        source,
+      },
+    ],
+    metadata: { kernelspec: { name: "python3", display_name: "Python 3" } },
+    nbformat: 4,
+    nbformat_minor: 5,
+  });
+}
+
+describe("collecting a notebook", () => {
+  const project_id = uuid();
+  let fs: any;
+  let syncClient: SyncClient;
+  let live: any;
+
+  beforeAll(async () => {
+    const client = connect();
+    fs = client.fs({ project_id, service: server.service });
+    syncClient = new SyncClient(client);
+    await fs.mkdir("hw", { recursive: true });
+    // what was on disk when the notebook was last opened, long ago
+    await fs.writeFile(NOTEBOOK, ipynb("old"));
+    const past = new Date(Date.now() - 3600_000);
+    await fs.utimes(NOTEBOOK, past, past);
+    // its live history, as an editor in CoCalc left it
+    live = client.sync.db({
+      project_id,
+      service: server.service,
+      path: syncdbPath(`${DEFAULT_PROJECT_RUNTIME_HOME}/${NOTEBOOK}`),
+      primary_keys: ["type", "id"],
+      string_cols: ["input"],
+      noSaveToDisk: true,
+      // (this test's file server has no /home/user to watch)
+      noBackendFsWatch: true,
+      firstReadLockTimeout: 1,
+    });
+    await once(live, "ready");
+    live.set({ type: "settings", kernel: "python3" });
+    live.set({
+      type: "cell",
+      id: "c1",
+      pos: 0,
+      cell_type: "code",
+      input: "edited live in CoCalc",
+    });
+    live.commit();
+    await live.save();
+  });
+  afterAll(async () => {
+    await live?.close();
+    syncClient.close();
+  });
+
+  const flush = async () =>
+    await flushJupyterNotebook({
+      project_id,
+      notebook_path: NOTEBOOK,
+      actor_account_id: uuid(),
+      filesystem: fs,
+      syncClient,
+    });
+  const onDisk = async () => `${await fs.readFile(NOTEBOOK, "utf8")}`;
+
+  it("saves live edits newer than the file", async () => {
+    const result = await flush();
+    expect(result?.from_disk).toBeUndefined();
+    expect(await onDisk()).toContain("edited live in CoCalc");
+  });
+
+  it("never saves the live history over a newer file", async () => {
+    // later, the notebook is changed outside CoCalc's live editor
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const external = ipynb("edited in JupyterLab, after CoCalc");
+    await fs.writeFile(NOTEBOOK, external);
+
+    const result = await flush();
+    expect(await onDisk()).toBe(external);
+    expect(result).toMatchObject({
+      path: NOTEBOOK,
+      from_disk: true,
+      bytes: Buffer.byteLength(external),
+    });
+  });
+
+  it("saves again once there is a newer live edit", async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    live.set({ type: "cell", id: "c1", input: "edited live again" });
+    live.commit();
+    await live.save();
+
+    const result = await flush();
+    expect(result?.from_disk).toBeUndefined();
+    expect(await onDisk()).toContain("edited live again");
+  });
+});

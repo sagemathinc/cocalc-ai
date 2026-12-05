@@ -170,4 +170,80 @@ describe("collaborative Jupyter collection flush", () => {
     ).resolves.toBeUndefined();
     expect(saveJupyterIpynbMock).not.toHaveBeenCalled();
   });
+
+  it("collects a file newer than the live history as it is, never saving over it", async () => {
+    documentMock = {
+      wait_until_ready: jest.fn(async () => undefined),
+      newestVersion: jest.fn(() => "version-1"),
+      wallTime: jest.fn(() => 1_000),
+      patchTime: jest.fn(() => 2_000),
+      get_doc: jest.fn(() => ({})),
+      close: jest.fn(async () => undefined),
+    };
+    const onDisk = Buffer.from("edited outside CoCalc");
+    const stat = jest.fn(async () => ({ mtimeMs: 1_500 }));
+    const readFile = jest.fn(async () => onDisk);
+    const { flushJupyterNotebook } =
+      await import("./jupyter-collaborative-flush");
+
+    const result = await flushJupyterNotebook({
+      project_id: "project",
+      notebook_path: "assignment/work.ipynb",
+      actor_account_id: "instructor",
+      filesystem: { stat, readFile } as any,
+      syncClient: {} as any,
+    });
+
+    expect(saveJupyterIpynbMock).not.toHaveBeenCalled();
+    // compared with when the newest edit was made (its wall time)
+    expect(documentMock.wallTime).toHaveBeenCalledWith("version-1");
+    expect(result).toEqual({
+      path: "assignment/work.ipynb",
+      sync_path: "/home/user/assignment/.work.ipynb.sage-jupyter2",
+      version: "version-1",
+      sha256: createHash("sha256").update(onDisk).digest("hex"),
+      bytes: onDisk.length,
+      saved_at: new Date(1_500).toISOString(),
+      from_disk: true,
+    });
+    expect(documentMock.close).toHaveBeenCalled();
+  });
+
+  it("saves live edits newer than the file, or when its time can't be told", async () => {
+    const saved = Buffer.from("saved");
+    for (const stat of [
+      jest.fn(async () => ({ mtimeMs: 500 })),
+      jest.fn(async () => {
+        throw new Error("no stat");
+      }),
+    ]) {
+      jest.clearAllMocks();
+      documentMock = {
+        wait_until_ready: jest.fn(async () => undefined),
+        newestVersion: jest.fn(() => "version-1"),
+        // no wall time: the version's own time
+        wallTime: jest.fn(() => undefined),
+        patchTime: jest.fn(() => 1_000),
+        get_doc: jest.fn(() => ({})),
+        close: jest.fn(async () => undefined),
+      };
+      const readFile = jest
+        .fn()
+        .mockResolvedValueOnce('{"metadata":{}}')
+        .mockResolvedValueOnce(saved);
+      saveJupyterIpynbMock.mockResolvedValue({ bytes: saved.length });
+      const { flushJupyterNotebook } =
+        await import("./jupyter-collaborative-flush");
+
+      const result = await flushJupyterNotebook({
+        project_id: "project",
+        notebook_path: "assignment/work.ipynb",
+        actor_account_id: "instructor",
+        filesystem: { stat, readFile } as any,
+        syncClient: {} as any,
+      });
+      expect(saveJupyterIpynbMock).toHaveBeenCalledTimes(1);
+      expect(result?.from_disk).toBeUndefined();
+    }
+  });
 });

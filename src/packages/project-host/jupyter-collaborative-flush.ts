@@ -4,6 +4,7 @@
  */
 
 import { createHash } from "node:crypto";
+import getLogger from "@cocalc/backend/logger";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Client } from "@cocalc/conat/core/client";
@@ -21,6 +22,8 @@ import { syncdbPath } from "@cocalc/util/jupyter/names";
 import { DEFAULT_PROJECT_RUNTIME_HOME } from "@cocalc/util/project-runtime";
 import { saveJupyterIpynb } from "./jupyter-ipynb";
 import { jupyterNotebookContents } from "./jupyter-notebook-contents";
+
+const logger = getLogger("project-host:jupyter-collaborative-flush");
 
 const DEFAULT_MAX_NOTEBOOKS = 500;
 const MAX_SCANNED_ENTRIES = 20_000;
@@ -92,6 +95,39 @@ export async function findJupyterNotebooks({
   return Array.from(notebooks).sort();
 }
 
+function sha256Version(bytes: Buffer) {
+  return {
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    bytes: bytes.length,
+  };
+}
+
+async function readBytes(
+  filesystem: FilesystemClient,
+  notebook_path: string,
+): Promise<Buffer> {
+  const value = await filesystem.readFile(notebook_path);
+  return Buffer.isBuffer(value) ? value : Buffer.from(value as string, "utf8");
+}
+
+// When the notebook's newest edit in its live history was made (ms).
+function lastEditMs(doc: SyncDB, version: string): number {
+  return doc.wallTime(version) ?? doc.patchTime(version);
+}
+
+// When the file on disk was last modified (ms), if that can be told.
+async function diskModifiedMs(
+  filesystem: FilesystemClient,
+  notebook_path: string,
+): Promise<number | undefined> {
+  try {
+    const { mtimeMs } = await filesystem.stat(notebook_path);
+    return Number.isFinite(mtimeMs) ? mtimeMs : undefined;
+  } catch {
+    return;
+  }
+}
+
 async function readNotebookMetadata(
   filesystem: FilesystemClient,
   notebookPath: string,
@@ -136,8 +172,33 @@ export async function flushJupyterNotebook({
   });
   try {
     await doc.wait_until_ready();
-    if (doc.newestVersion() == null) {
+    const newest = doc.newestVersion();
+    if (newest == null) {
       return;
+    }
+    // A file written after the newest edit in the live history already is the
+    // newest notebook: a save of that edit, or a change made outside CoCalc's
+    // live editor (JupyterLab, a terminal, an upload, git), which the live
+    // history has not seen (it is imported when the notebook is next opened).
+    // Saving the history over it would revert that change, both in what is
+    // collected and in the file itself, so it is collected as it is.  (The
+    // same rule as the browser's for loading a notebook from disk:
+    // decideInitialWatchSource in frontend/jupyter/watch-policy.ts.)
+    const modified = await diskModifiedMs(filesystem, notebook_path);
+    const lastEdit = modified == null ? undefined : lastEditMs(doc, newest);
+    if (modified != null && lastEdit != null && modified > lastEdit) {
+      logger.warn(
+        "collecting a notebook as it is on disk: it is newer than its live history",
+        { project_id, notebook_path, modified, lastEdit },
+      );
+      return {
+        path: notebook_path,
+        sync_path,
+        version: newest,
+        ...sha256Version(await readBytes(filesystem, notebook_path)),
+        saved_at: new Date(modified).toISOString(),
+        from_disk: true,
+      };
     }
     const requestedNotebook = await readNotebookMetadata(
       filesystem,
@@ -160,10 +221,7 @@ export async function flushJupyterNotebook({
       if (doc.newestVersion() !== version) {
         continue;
       }
-      const saved = await filesystem.readFile(notebook_path);
-      const bytes = Buffer.isBuffer(saved)
-        ? saved
-        : Buffer.from(saved as string, "utf8");
+      const bytes = await readBytes(filesystem, notebook_path);
       if (doc.newestVersion() !== version) {
         continue;
       }
@@ -171,8 +229,7 @@ export async function flushJupyterNotebook({
         path: notebook_path,
         sync_path,
         version,
-        sha256: createHash("sha256").update(bytes).digest("hex"),
-        bytes: bytes.length,
+        ...sha256Version(bytes),
         saved_at: new Date().toISOString(),
       };
     }
