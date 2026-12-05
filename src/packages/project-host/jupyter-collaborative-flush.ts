@@ -127,9 +127,10 @@ function lastEditMs(doc: SyncDB): number {
   return last;
 }
 
-// How far the clock of an edit's author may be off the host's: without a
-// record of CoCalc's saves, a file is taken to be newer than the live history
-// unless the history's newest edit is later than the file by more than this.
+// How far the clock of an edit's author may be off the host's (edit times
+// come from their authors' clocks: SyncClient.server_time is the local clock
+// outside the browser).  A file and an edit closer in time than this can't
+// be ordered by time.
 export const CLOCK_SKEW_MS = 5 * 60_000;
 
 // What CoCalc records of its own saves of a notebook's .ipynb (the notebook's
@@ -140,19 +141,24 @@ export interface IpynbSaves {
   record(save: { sha1?: string; mtimeMs?: number }): Promise<void>;
 }
 
-// Whether the file on disk must not be saved over, because it is newer than
-// the notebook's live history: a change made outside CoCalc's live editor
-// (JupyterLab, a terminal, an upload, git) that the history has not seen (it
-// is imported when the notebook is next opened).  Saving the history over it
-// would revert that change, both in what is collected and in the file.
-//
-// By content when CoCalc's saves are recorded: a file that isn't one of them
-// was written by something else, whatever the clocks say.  Otherwise by time,
-// as the browser decides whether to load a notebook from disk
-// (decideInitialWatchSource in frontend/jupyter/watch-policy.ts), but erring
-// toward the file by CLOCK_SKEW_MS, since edit times come from their authors'
-// clocks (at worst, edits of the last minutes not yet saved aren't collected).
-export function diskIsNewer({
+// Which is newer, the notebook's live history or its file on disk:
+// - "history": the file is one of CoCalc's recorded saves, or (with none
+//   recorded) older than the newest edit by more than the clock skew; the
+//   history is saved over it, so that its newest edits are collected.
+// - "disk": the file was modified more than the clock skew after the newest
+//   edit, so it is a change made outside CoCalc's live editor (JupyterLab, a
+//   terminal, an upload, git) that the history hasn't seen yet (it is
+//   imported when the notebook is next opened).  Saving the history over it
+//   would revert that change, in what is collected and in the file itself.
+// - "conflict": neither can be told (too close in time; or a file CoCalc
+//   didn't write while saves are recorded, but not clearly later than the
+//   newest edit), so the notebook isn't collected rather than losing either.
+// As the browser decides whether to load a notebook from disk
+// (decideInitialWatchSource in frontend/jupyter/watch-policy.ts), but with
+// the clock skew taken into account and by content where it can be.
+export type NotebookAuthority = "history" | "disk" | "conflict";
+
+export function notebookAuthority({
   diskSha1,
   saves,
   diskModifiedMs,
@@ -162,12 +168,35 @@ export function diskIsNewer({
   saves?: Set<string>;
   diskModifiedMs?: number;
   lastEditMs: number;
-}): boolean {
-  if (saves != null && saves.size > 0) {
-    return !saves.has(diskSha1);
+}): NotebookAuthority {
+  if (saves?.has(diskSha1)) return "history";
+  if (diskModifiedMs == null) {
+    // nothing to tell by (as before this check existed)
+    return saves != null && saves.size > 0 ? "conflict" : "history";
   }
-  if (diskModifiedMs == null) return false;
-  return diskModifiedMs > lastEditMs - CLOCK_SKEW_MS;
+  if (diskModifiedMs > lastEditMs + CLOCK_SKEW_MS) return "disk";
+  if (
+    (saves == null || saves.size == 0) &&
+    diskModifiedMs < lastEditMs - CLOCK_SKEW_MS
+  ) {
+    return "history";
+  }
+  return "conflict";
+}
+
+export class NotebookCollectConflict extends Error {
+  constructor(notebook_path: string, lastEditMs: number, modified?: number) {
+    super(
+      `"${notebook_path}" was changed both in CoCalc (newest edit ${new Date(
+        lastEditMs,
+      ).toISOString()}) and outside it (file modified ${
+        modified == null
+          ? "at an unknown time"
+          : new Date(modified).toISOString()
+      }), and which is newer can't be told: open it in CoCalc, which reconciles the two, then collect again`,
+    );
+    this.name = "NotebookCollectConflict";
+  }
 }
 
 // When the file on disk was last modified (ms), if that can be told.
@@ -240,14 +269,26 @@ export async function flushJupyterNotebook({
       }
       const lastEdit = lastEditMs(doc);
       const text = onDisk.toString("utf8");
-      if (
-        diskIsNewer({
-          diskSha1: sha1(text),
-          saves,
-          diskModifiedMs: modified,
-          lastEditMs: lastEdit,
-        })
-      ) {
+      const authority = notebookAuthority({
+        diskSha1: sha1(text),
+        saves,
+        diskModifiedMs: modified,
+        lastEditMs: lastEdit,
+      });
+      if (authority == "conflict") {
+        logger.warn(
+          "not collecting a notebook: changed both in CoCalc and on disk",
+          {
+            project_id,
+            notebook_path,
+            modified,
+            lastEdit,
+            recordedSaves: saves?.size ?? 0,
+          },
+        );
+        throw new NotebookCollectConflict(notebook_path, lastEdit, modified);
+      }
+      if (authority == "disk") {
         logger.warn(
           "collecting a notebook as it is on disk: it is newer than its live history",
           {
@@ -263,7 +304,7 @@ export async function flushJupyterNotebook({
           sync_path,
           version,
           ...sha256Version(onDisk),
-          saved_at: new Date(modified ?? Date.now()).toISOString(),
+          saved_at: new Date(modified!).toISOString(),
           from_disk: true,
         };
       }

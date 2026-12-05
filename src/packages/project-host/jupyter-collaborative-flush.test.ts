@@ -186,6 +186,19 @@ describe("collaborative Jupyter collection flush", () => {
       mtimeMs: NOW,
       recorded: [sha1Hex("an earlier save")],
     });
+    await expect(flush(env)).rejects.toThrow(
+      "open it in CoCalc, which reconciles the two, then collect again",
+    );
+    expect(saveJupyterIpynbMock).not.toHaveBeenCalled();
+  });
+
+  it("collects as it is a file CoCalc didn't write, modified well after the newest edit", async () => {
+    const env = setup({
+      walls: [NOW - HOUR],
+      disk: "edited in JupyterLab",
+      mtimeMs: NOW,
+      recorded: [sha1Hex("an earlier save")],
+    });
     const result = await flush(env);
     expect(saveJupyterIpynbMock).not.toHaveBeenCalled();
     expect(result).toEqual({
@@ -234,13 +247,21 @@ describe("collaborative Jupyter collection flush", () => {
   });
 
   describe("without recorded saves, by time with a margin for clock skew", () => {
-    it("keeps a file modified after the history's newest edit, or just before it", async () => {
+    it("collects as it is a file modified well after the newest edit", async () => {
       // e.g., the notebook was closed earlier and then edited elsewhere: no
-      // saves are recorded any more, and the edit times are server-synced
-      for (const mtimeMs of [NOW + 1, NOW - 4 * 60_000]) {
+      // saves are recorded any more
+      const env = setup({ walls: [NOW], disk: "unknown", mtimeMs: NOW + HOUR });
+      expect((await flush(env))?.from_disk).toBe(true);
+      expect(saveJupyterIpynbMock).not.toHaveBeenCalled();
+    });
+
+    it("refuses, rather than losing either, when the file and the newest edit are too close", async () => {
+      // just after, or 4 minutes before it; or a live edit not yet saved, a
+      // minute newer than the file
+      for (const mtimeMs of [NOW + 1, NOW - 4 * 60_000, NOW - 60_000]) {
         jest.clearAllMocks();
         const env = setup({ walls: [NOW], disk: "unknown", mtimeMs });
-        expect((await flush(env))?.from_disk).toBe(true);
+        await expect(flush(env)).rejects.toThrow(/changed both in CoCalc/);
         expect(saveJupyterIpynbMock).not.toHaveBeenCalled();
       }
     });

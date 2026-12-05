@@ -122,11 +122,19 @@ describe("collecting a notebook", () => {
     expect((await saves.sha1s())?.size).toBe(1);
   });
 
-  it("never saves the live history over a newer file", async () => {
-    // later, the notebook is changed outside CoCalc's live editor
-    await new Promise((resolve) => setTimeout(resolve, 50));
+  it("refuses to collect a file changed elsewhere too close to the newest edit", async () => {
+    // changed outside CoCalc moments after the newest live edit: which is
+    // newer can't be told from the times
     const external = ipynb("edited in JupyterLab, after CoCalc");
     await fs.writeFile(NOTEBOOK, external);
+    await expect(flush()).rejects.toThrow(/changed both in CoCalc/);
+    expect(await onDisk()).toBe(external);
+  });
+
+  it("never saves the live history over a file changed well after it", async () => {
+    const external = await onDisk();
+    const later = new Date(Date.now() + 3600_000);
+    await fs.utimes(NOTEBOOK, later, later);
 
     const result = await flush();
     expect(await onDisk()).toBe(external);
@@ -190,9 +198,11 @@ describe("collecting a notebook closed earlier and then changed elsewhere", () =
   });
   afterAll(() => syncClient.close());
 
-  it("collects the newer file as it is, without recorded saves", async () => {
+  it("collects a file changed well after the newest edit as it is, without recorded saves", async () => {
     const external = ipynb("edited in a terminal, after CoCalc");
     await fs.writeFile(NOTEBOOK, external);
+    const later = new Date(Date.now() + 3600_000);
+    await fs.utimes(NOTEBOOK, later, later);
     const result = await flushJupyterNotebook({
       project_id,
       notebook_path: NOTEBOOK,
