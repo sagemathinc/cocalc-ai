@@ -112,7 +112,6 @@ export type SiteSettingsKeys =
   | "version_min_browser"
   | "version_recommended_browser"
   | "version_min_project"
-  | "iframe_comm_hosts"
   | "onprem_quota_heading"
   | "default_quotas"
   | "max_upgrades"
@@ -402,18 +401,11 @@ export const displayJson = (conf) =>
 export const valid_dns_name = (val) => val.match(/^[a-zA-Z0-9.-]+$/g);
 export const valid_dns_name_or_empty = (val) => !val || valid_dns_name(val);
 
-export const split_iframe_comm_hosts: ToValFunc<string[]> = (hosts) =>
-  (hosts ?? "").match(/[a-z0-9.-]+/g) || [];
-
 const split_csv_tokens: ToValFunc<string[]> = (str) =>
   (str ?? "")
     .split(",")
     .map((s) => s.trim())
     .filter((s) => /^[a-zA-Z0-9_-]+$/.test(s));
-
-function num_dns_hosts(val): string {
-  return `Found ${split_iframe_comm_hosts(val).length} hosts.`;
-}
 
 const PROJECT_HOSTS_FUNDING_MODES = [
   "auto",
@@ -989,15 +981,7 @@ export const site_settings_conf: SiteSettings = {
     group: "System / Advanced",
     subgroup: "On-Prem Quotas",
   },
-  iframe_comm_hosts: {
-    name: "IFrame embedding",
-    desc: "DNS hostnames, which are allowed to embed and communicate with this CoCalc instance. Strings starting with a dot will match subdomains. Hosts are tokens matching `[a-zA-Z0-9.-]+`. In production, this needs `co proxy update-config` & restart.",
-    default: "",
-    to_val: split_iframe_comm_hosts,
-    to_display: num_dns_hosts,
-    group: "Access & Identity",
-    subgroup: "Embedding",
-  },
+
   email_enabled: {
     name: "Email sending enabled",
     desc: "Controls visibility of UI elements and if any emails are sent. This is independent of any particular email configuration!",

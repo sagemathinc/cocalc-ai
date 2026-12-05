@@ -132,7 +132,6 @@ export interface CustomizeState {
   google_analytics: string;
   help_email: string;
   zendesk?: boolean;
-  iframe_comm_hosts: string[];
   index_info_html: string;
   is_cocalc_com: boolean;
   is_personal: boolean;
@@ -221,12 +220,6 @@ export class CustomizeStore extends Store<CustomizeState> {
   async until_configured(): Promise<void> {
     if (this.get("_is_configured")) return;
     await callback2(this.wait, { until: () => this.get("_is_configured") });
-  }
-
-  get_iframe_comm_hosts(): string[] {
-    const hosts = this.get("iframe_comm_hosts");
-    if (hosts == null) return [];
-    return hosts.toJS();
   }
 
   getEnabledAIServices(): AIServicesAvailable {
