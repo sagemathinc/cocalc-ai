@@ -856,39 +856,73 @@ export async function restoreArchivedProjects({
   project_ids,
   progress,
   timeout_ms = COPY_FILES_TIMEOUT_MS,
+  shouldAbort,
 }: {
   account_id: string;
   project_ids: string[];
   progress?: CopyProgress;
+  // the copy's deadline (from now); 0 or less: none, as for the copy
   timeout_ms?: number;
+  shouldAbort?: () => Promise<boolean>;
 }): Promise<string[]> {
   const archived = await archivedProjects(project_ids);
   if (archived.length == 0) return [];
   // only now: the projects API is large, and rarely needed here
   const { start } = await import("@cocalc/server/conat/api/projects");
-  const deadline = Date.now() + timeout_ms;
+  const deadline = timeout_ms > 0 ? Date.now() + timeout_ms : Infinity;
+  // Neither a cancel nor the deadline stops a restore already started (it
+  // runs on, as any start does): they only stop this copy from waiting on it
+  // and from going on.
+  const assertMayGoOn = async (project_id: string) => {
+    if (shouldAbort && (await shouldAbort())) {
+      throw copyCanceledError();
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `timed out restoring archived project ${project_id} before copying (its restore goes on; copy again once it is done)`,
+      );
+    }
+  };
   for (const project_id of archived) {
+    await assertMayGoOn(project_id);
     report(progress, {
       step: "restore-archived",
       message: "restoring an archived project from its backup before copying",
       detail: { project_id },
     });
+    let summary;
     try {
-      await start({ account_id, project_id, wait: true });
-      // a start already in progress is joined without waiting for it
-      while ((await archivedProjects([project_id])).length > 0) {
-        if (Date.now() > deadline) {
-          throw new Error("timed out waiting for it to be restored");
-        }
-        await new Promise((resolve) =>
-          setTimeout(resolve, RESTORE_ARCHIVED_POLL_MS),
-        );
-      }
+      // the start is created (or a start in progress joined), then waited on
+      // for at most what is left of the copy's time
+      const op = await start({ account_id, project_id, wait: false });
+      summary = await waitForDurableLroCompletion({
+        op_id: op.op_id,
+        scope_type: op.scope_type,
+        scope_id: op.scope_id,
+        client: conat(),
+        timeout_ms: Number.isFinite(deadline)
+          ? Math.max(1, deadline - Date.now())
+          : undefined,
+      });
     } catch (err) {
+      await assertMayGoOn(project_id);
       throw new Error(
         `could not restore archived project ${project_id} before copying: ${err}`,
       );
     }
+    if (summary.status !== "succeeded") {
+      throw new Error(
+        `could not restore archived project ${project_id} before copying: ${summary.error ?? summary.status}`,
+      );
+    }
+    // its state is written as the start finishes; wait until it is
+    while ((await archivedProjects([project_id])).length > 0) {
+      await assertMayGoOn(project_id);
+      await new Promise((resolve) =>
+        setTimeout(resolve, RESTORE_ARCHIVED_POLL_MS),
+      );
+    }
+    await assertMayGoOn(project_id);
     logger.info("copy: restored an archived project before copying", {
       project_id,
     });
@@ -896,7 +930,7 @@ export async function restoreArchivedProjects({
   return archived;
 }
 
-const RESTORE_ARCHIVED_POLL_MS = 1000;
+const RESTORE_ARCHIVED_POLL_MS = 250;
 
 async function archivedProjects(project_ids: string[]): Promise<string[]> {
   const { rows } = await getPool().query<{
@@ -1317,6 +1351,7 @@ export async function copyProjectFiles({
       : Array.from(projectIds),
     progress,
     timeout_ms,
+    shouldAbort,
   });
   const hostIds = await getHostIds(Array.from(projectIds));
   const srcHostId = hostIds.get(src.project_id)!;
