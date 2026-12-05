@@ -15,9 +15,10 @@ The host's mode (COCALC_PROJECT_RUNTIME_UID_MODE):
   uid, or don't start. The ephemeral sandbox run (sandbox-exec.ts), and
   Codex's device login (project-host codex-device-login-separate.ts, a
   one-off sandbox run), run under the project's own map and ids
-  (sandboxLaunchPolicy). Every other
-  side container (agent harness, Claude controller, Codex, shared browser,
-  rootfs scan, rootfs build) is refused, until each is moved onto the
+  (sandboxLaunchPolicy), as do the project's shared browsers (project-host
+  shared-browser-containers.ts, sharedBrowserLaunchPolicy). Every other
+  side container (agent harness, Claude controller, Codex, rootfs scan,
+  rootfs build) is refused, until each is moved onto the
   project's ids. Agents that run inside the project's own container
   (Codex's app server, Claude Code in the project) run there, under the
   project's ids.
@@ -185,11 +186,33 @@ export function sandboxLaunchPolicy(
   identity: RuntimeIdentity | undefined,
   { env = process.env }: { env?: NodeJS.ProcessEnv } = {},
 ): PodmanLaunchPolicy {
+  return projectIdsRunPolicy("sandbox-exec", identity, env);
+}
+
+/**
+ * A project's shared browser container (project-host
+ * shared-browser-containers.ts), exactly like sandboxLaunchPolicy: on a
+ * keep-id host sideLaunchPolicy("shared-browser", "run") (its argv
+ * unchanged); on a separate host the project's own map, --user 2001:2001 and
+ * the pinned OCI runtime, or refused.
+ */
+export function sharedBrowserLaunchPolicy(
+  identity: RuntimeIdentity | undefined,
+  { env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+): PodmanLaunchPolicy {
+  return projectIdsRunPolicy("shared-browser", identity, env);
+}
+
+// The side runs that a separate host runs under the project's own ids.
+function projectIdsRunPolicy(
+  kind: "sandbox-exec" | "shared-browser",
+  identity: RuntimeIdentity | undefined,
+  env: NodeJS.ProcessEnv,
+): PodmanLaunchPolicy {
   const { state } = hostRuntimeUidMode(env);
-  if (state === "keep-id")
-    return sideLaunchPolicy("sandbox-exec", "run", { env });
+  if (state === "keep-id") return sideLaunchPolicy(kind, "run", { env });
   if (state === "invalid") {
-    throw new SideLaunchUnavailableError("sandbox-exec", "mode-invalid");
+    throw new SideLaunchUnavailableError(kind, "mode-invalid");
   }
   if (identity?.mode !== "separate") {
     throw new RuntimeUidModeUnavailableError(
@@ -198,7 +221,7 @@ export function sandboxLaunchPolicy(
     );
   }
   return mintPodmanLaunchPolicy({
-    kind: "sandbox-exec",
+    kind,
     verb: "run",
     usernsArgs: [
       ...identity.usernsArgs,

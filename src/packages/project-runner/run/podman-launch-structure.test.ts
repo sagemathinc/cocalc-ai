@@ -39,7 +39,7 @@ const INVENTORY: Record<string, { verbs: string[]; why: string }> = {
   },
   "project-host/shared-browser-containers.ts": {
     verbs: ["run"],
-    why: "L4 shared browser (sideLaunchPolicy shared-browser)",
+    why: "L4 shared browser (sharedBrowserLaunchPolicy: keep-id's side policy, or the separate identity's map, --user 2001:2001, --runtime P)",
   },
   "project-host/codex/codex-device-login-separate.ts": {
     verbs: ["run"],
@@ -196,11 +196,23 @@ const HELPER_CALLS: Record<string, number> = {
   "project-host/runtime-conformance.ts": 10,
   "project-host/runtime-posture.ts": 7,
   "project-host/rustic-backup-browser.ts": 16,
-  "project-host/shared-browser-containers.ts": 5,
+  // The shared browser on a separate host: the separate gate (identity, OCI
+  // runtime check), its run under the project's lifecycle lock and the
+  // proven release of its rootfs lease (runSeparateBrowser,
+  // releaseSeparateBrowser), the daemon state check after the run, the
+  // profiles' handoff, take-back and removal (sandbox-handoff.ts), and the
+  // adoption of a listed browser (adoptSeparateBrowser: proof of its
+  // started runtime and uid/gid maps, or removal).
+  "project-host/shared-browser-containers.ts": 17,
   "project-host/snapshot-backup-maintenance.ts": 22,
   "project-host/storage-admission.ts": 4,
   "project-host/upgrade.ts": 60,
-  "project-runner/run/podman.ts": 41,
+  // the browsers' rootfs leases (runSeparateBrowser and its release): the
+  // proof a browser container is gone, the release of the leases of
+  // browsers no longer listed (stop, start), the last holder's take-down;
+  // and the removal of a listed browser not proven separate
+  // (adoptSeparateBrowser -> releaseBrowserLocked)
+  "project-runner/run/podman.ts": 48,
   "project-runner/run/rootfs-base.ts": 1,
   "project-runner/run/runtime-backend.ts": 1,
   "project-runner/run/sandbox-command-containment.ts": 3,
@@ -228,8 +240,8 @@ const UNSHARE_SITES: Record<string, { count: number; why: string }> = {
     why: "reads Podman's live maps (cat /proc/self/uid_map, gid_map)",
   },
   "project-runner/run/sandbox-handoff.ts": {
-    count: 3,
-    why: "a separate sandbox run's private run dir: chown -R -P -h to the run's inner ids, rm -rf of exactly that dir after the run, and (a writable one, the Codex login's staging home) chown -R -P -h back to 0:0 (the daemon) once the run's container is gone",
+    count: 5,
+    why: "a separate sandbox run's private run dir: chown -R -P -h to the run's inner ids, rm -rf of exactly that dir after the run, and (a writable one, the Codex login's staging home) chown -R -P -h back to 0:0 (the daemon) once the run's container is gone; a persistent dir (a project's browser profiles): chown -R -P -h to the run's inner ids, and back to 0:0 on a keep-id host (never walked; -P -h follow no symlink)",
   },
 };
 

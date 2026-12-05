@@ -547,6 +547,23 @@ export async function unmount(
   await release(opts);
 }
 
+/**
+ * One more lease on a rootfs this daemon already holds (for a holder found
+ * still running, e.g. a browser that outlived a daemon restart): resolves
+ * false, taking nothing, if this daemon holds no lease on it.
+ */
+export async function retainLease(project_id: string): Promise<boolean> {
+  return await withRootfsLock(project_id, async () => {
+    if (
+      leases.getCount(project_id) === 0 ||
+      !leaseReleases.get(project_id)?.length
+    )
+      return false;
+    addRelease(project_id, await leases.acquire(project_id));
+    return true;
+  });
+}
+
 /** How many leases this daemon's callers hold on the project's rootfs (each
  * mount() not yet given back by unmount()). */
 export function heldLeases(project_id: string): number {

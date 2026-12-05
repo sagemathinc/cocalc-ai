@@ -8,6 +8,10 @@ import {
   listRunningProjectContainers,
   scanRunningContainersNow,
   stopLeftoverSideContainers,
+  cleanupLeftoverSideContainers,
+  requireSideCleanupForBrowserStart,
+  resetSideCleanupForTests,
+  startupSideContainerCleanup,
 } from "./runtime-uid-monitor";
 import { ociRuntimeContainerState, resetOciRuntimeScan } from "./oci-runtime";
 
@@ -44,6 +48,111 @@ describe("side containers left from an earlier mode", () => {
     });
     expect(removed).toEqual([`acp-${P}-b`]);
     expect(stopped).toEqual([`acp-${P}-b`]);
+  });
+});
+
+describe("the startup cleanup, before browser starts are served (#1707)", () => {
+  const saved = process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+  beforeEach(() => {
+    process.env.COCALC_PROJECT_RUNTIME_UID_MODE = "separate";
+    resetSideCleanupForTests();
+  });
+  afterEach(() => {
+    if (saved == null) delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+    else process.env.COCALC_PROJECT_RUNTIME_UID_MODE = saved;
+    resetSideCleanupForTests();
+  });
+  // Podman's containers, as a list a removal changes
+  const host = (names: string[], failOn = "") => {
+    const listed = [...names];
+    return {
+      listed,
+      list: async () => listed.join("\n"),
+      remove: async (name: string) => {
+        if (name === failOn) throw Error("busy");
+        listed.splice(listed.indexOf(name), 1);
+      },
+    };
+  };
+
+  it("ok when every side container is removed and none is listed after (positive control)", async () => {
+    const h = host([`project-${P}`, `cocalc-browser-${P}`, `codex-${P}-a`]);
+    expect(await cleanupLeftoverSideContainers(h)).toEqual({
+      ok: true,
+      stopped: [`cocalc-browser-${P}`, `codex-${P}-a`],
+    });
+    expect(h.listed).toEqual([`project-${P}`]);
+  });
+
+  it("a failed removal, a failed listing, or one still listed is not ok", async () => {
+    const h = host([`cocalc-browser-${P}`, `acp-${P}-b`], `cocalc-browser-${P}`);
+    expect(await cleanupLeftoverSideContainers(h)).toEqual({
+      ok: false,
+      stopped: [`acp-${P}-b`],
+      reason: "remove-failed:1",
+    });
+    expect(
+      await cleanupLeftoverSideContainers({
+        list: async () => {
+          throw Error("podman ps failed");
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "list-failed" });
+    // removal "succeeds" but Podman still lists it
+    expect(
+      await cleanupLeftoverSideContainers({
+        list: async () => `cocalc-browser-${P}`,
+        remove: async () => {},
+      }),
+    ).toMatchObject({ ok: false, reason: "still-listed:1" });
+  });
+
+  it("browser starts: refused before the cleanup has started; a start during it waits; ok lets them through", async () => {
+    await expect(requireSideCleanupForBrowserStart()).rejects.toThrow(
+      "still starting",
+    );
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const h = host([`cocalc-browser-${P}`]);
+    const cleanup = startupSideContainerCleanup({
+      list: h.list,
+      remove: async (name) => {
+        await gate;
+        await h.remove(name);
+      },
+    });
+    let passed = false;
+    const start = requireSideCleanupForBrowserStart().then(() => {
+      passed = true;
+    });
+    await new Promise((r) => setImmediate(r));
+    expect(passed).toBe(false); // held while the cleanup runs
+    release();
+    expect((await cleanup).ok).toBe(true);
+    await start;
+    expect(passed).toBe(true);
+    // once only: a later call returns the same result, never runs again
+    const again = jest.fn(async () => "");
+    expect((await startupSideContainerCleanup({ list: again })).ok).toBe(true);
+    expect(again).not.toHaveBeenCalled();
+  });
+
+  it("browser starts: a failed cleanup refuses them (not only logged)", async () => {
+    const h = host([`cocalc-browser-${P}`], `cocalc-browser-${P}`);
+    expect((await startupSideContainerCleanup(h)).ok).toBe(false);
+    await expect(requireSideCleanupForBrowserStart()).rejects.toThrow(
+      "remove-failed:1",
+    );
+  });
+
+  it("keep-id: nothing to clean up, and podman is never asked", async () => {
+    delete process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
+    const list = jest.fn(async () => "");
+    expect(await startupSideContainerCleanup({ list })).toEqual({
+      ok: true,
+      stopped: [],
+    });
+    expect(list).not.toHaveBeenCalled();
   });
 });
 

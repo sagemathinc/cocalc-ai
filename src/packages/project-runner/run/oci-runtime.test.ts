@@ -1960,14 +1960,31 @@ describe("the running containers of a separate host", () => {
       join(__dirname, "runtime-uid-monitor.ts"),
       "utf8",
     );
-    // the only podman rm in the monitor is for side containers (an earlier
-    // mode's), never a project container's record
+    // the only podman rms in the monitor are for side containers (an earlier
+    // mode's), never a project container's record: the startup cleanup
+    // (cleanupLeftoverSideContainers) and stopLeftoverSideContainers, each
+    // the default remove of a list filtered to side container names
     const rms = monitor.match(/\["rm"/g) ?? [];
-    expect(rms).toHaveLength(1);
-    expect(monitor).toMatch(
-      /remove = async \(name: string\) => \{\n\s+await podman\(\["rm", "-f", "-t", "5", name\]/,
-    );
-    expect(monitor).toMatch(/isSideContainerName\(x\)/);
+    expect(rms).toHaveLength(2);
+    const removes =
+      monitor.match(
+        /remove = async \(name: string\) => \{\n\s+await podman\(\["rm", "-f", "-t", "5", name\]/g,
+      ) ?? [];
+    expect(removes).toHaveLength(2);
+    expect(monitor.match(/isSideContainerName\(x\)/g) ?? []).toHaveLength(2);
+    for (const fn of [
+      "cleanupLeftoverSideContainers",
+      "stopLeftoverSideContainers",
+    ]) {
+      const start = monitor.indexOf(`export async function ${fn}(`);
+      expect(start).toBeGreaterThanOrEqual(0);
+      const end = monitor.indexOf("\n}\n", start);
+      const body = monitor.slice(start, end);
+      expect(body).toMatch(/\["rm", "-f", "-t", "5", name\]/);
+      expect(body).toMatch(
+        /\.filter\(\(x\) => x && isSideContainerName\(x\)\)/,
+      );
+    }
   });
 });
 

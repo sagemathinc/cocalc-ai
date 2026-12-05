@@ -394,6 +394,24 @@ describe("mount() with a rootfs that is already mounted", () => {
     expect([...mounted]).toEqual([plainPath]);
   });
 
+  it("retains one more lease only on a rootfs this daemon holds", async () => {
+    const { mount, retainLease, heldLeases, unmount } =
+      await import("./rootfs");
+    trackMounts();
+    expect(await retainLease(PROJECT)).toBe(false);
+    expect(heldLeases(PROJECT)).toBe(0);
+    await mount({ project_id: PROJECT, home });
+    expect(await retainLease(PROJECT)).toBe(true);
+    expect(heldLeases(PROJECT)).toBe(2);
+    // the retained lease keeps the rootfs mounted after the first goes
+    await unmount(PROJECT);
+    await sleep(3 * DELAY_MS);
+    expect(helperCalls("umount-overlay-project")).toHaveLength(0);
+    await unmount(PROJECT);
+    await sleep(3 * DELAY_MS);
+    expect(helperCalls("umount-overlay-project")).toHaveLength(1);
+  });
+
   it("refuses another image while the rootfs is held", async () => {
     const { mount } = await import("./rootfs");
     const plainPath = join(dir, "roots", PROJECT);

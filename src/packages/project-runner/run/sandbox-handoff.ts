@@ -32,8 +32,19 @@ staging CODEX_HOME, which the login writes) is handed over the same way with
 directories 0700 and files 0600. Once the run's container is proven gone,
 takeBackRunDir chowns it back to the daemon and checks every entry before
 the daemon reads anything in it; a result it can't trust is removed.
+
+A persistent directory (handOffPersistentDir / takeBackPersistentDir: a
+project's shared browser profiles, project-host
+shared-browser-containers.ts) lives across runs and across the host's mode.
+The run writes whatever it likes there, symlinks included (Chromium's
+SingletonLock is one), and the daemon never reads or enters it: it only
+chowns the tree, mounts it and removes it. So there is no lstat walk; the
+tree is chowned with -P -h (no symlink is ever followed, a symlink itself is
+chowned), and only the directory itself is checked, before and after, under
+a daemon-private parent.
 */
 
+import type { Stats } from "node:fs";
 import { lstat as fsLstat, chmod, readdir, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { podman } from "@cocalc/backend/podman";
@@ -321,4 +332,123 @@ export async function removeHandedOffRunDir(
     (err) => (err as NodeJS.ErrnoException)?.code !== "ENOENT",
   );
   if (left) throw Error("sandbox handoff: the run directory is still there");
+}
+
+// A persistent directory's parent: the daemon's, private (0700 or less).
+async function checkPersistentParent(
+  dir: string,
+  { daemonUid, lstat }: HandoffDeps,
+): Promise<void> {
+  const parent = await lstat(dirname(dir));
+  if (
+    !parent.isDirectory() ||
+    parent.uid !== daemonUid ||
+    (parent.mode & 0o077) !== 0
+  ) {
+    throw Error("sandbox handoff: the directory's parent is not private");
+  }
+}
+
+/**
+ * Make the persistent directory dir (see above) the run's: if it is the
+ * daemon's (new, or from a keep-id run), it becomes 0700 and
+ * `podman unshare chown -R -P -h` gives the tree to the run's inner ids; the
+ * host must then show dir owned by the run's uid and gid, 0700. If it is the
+ * run's already (an earlier run's), it is used as it is: owned by the run's
+ * uid and gid, a directory nobody else can write. Anything else (another
+ * owner, a symlink, a parent that isn't the daemon's private one) throws, and
+ * the run must not start. Returns what it did.
+ */
+export async function handOffPersistentDir(
+  dir: string,
+  ids: HandoffIds,
+  deps: HandoffDeps = REAL_HANDOFF_DEPS(),
+): Promise<"handed-over" | "kept"> {
+  checkHandoffPath(dir);
+  for (const id of [ids.uid, ids.gid, ids.innerUid, ids.innerGid]) {
+    if (!validId(id)) throw Error("sandbox handoff: the run's ids are unknown");
+  }
+  if (ids.uid === deps.daemonUid) {
+    throw Error("sandbox handoff: the run's uid is the daemon's");
+  }
+  await checkPersistentParent(dir, deps);
+  const { lstat } = deps;
+  const ownedByRun = (info: Stats) =>
+    info.isDirectory() &&
+    info.uid === ids.uid &&
+    info.gid === ids.gid &&
+    (info.mode & 0o022) === 0;
+  const info = await lstat(dir);
+  if (!info.isDirectory()) {
+    throw Error("sandbox handoff: the directory is not a directory");
+  }
+  if (info.uid === ids.uid) {
+    if (!ownedByRun(info)) {
+      throw Error(
+        "sandbox handoff: the directory is the run's, but others may write it",
+      );
+    }
+    return "kept";
+  }
+  if (info.uid !== deps.daemonUid) {
+    throw Error(
+      `sandbox handoff: the directory is ${info.uid}'s, neither the daemon's nor the run's`,
+    );
+  }
+  await chmod(dir, 0o700);
+  await deps.podman(
+    [
+      "unshare",
+      "chown",
+      "-R",
+      "-P",
+      "-h",
+      "--",
+      `${ids.innerUid}:${ids.innerGid}`,
+      dir,
+    ],
+    { timeout: PODMAN_TIMEOUT_S },
+  );
+  const after = await lstat(dir);
+  if (!ownedByRun(after) || (after.mode & 0o7777) !== 0o700) {
+    throw Error(
+      `sandbox handoff: the directory is ${after.uid}:${after.gid}, not the run's ${ids.uid}:${ids.gid}`,
+    );
+  }
+  return "handed-over";
+}
+
+/**
+ * Make a persistent directory handed over with handOffPersistentDir the
+ * daemon's again (a keep-id run's: its project user is the daemon's uid):
+ * nothing to do if it is the daemon's; otherwise
+ * `podman unshare chown -R -P -h -- 0:0` (the namespace's root is the
+ * daemon's uid), after which the host must show dir owned by the daemon; it
+ * is made 0700. The tree is not walked (see above). Call it only while no run
+ * uses the directory. Returns what it did; throws if dir is not the daemon's
+ * afterwards.
+ */
+export async function takeBackPersistentDir(
+  dir: string,
+  deps: HandoffDeps = REAL_HANDOFF_DEPS(),
+): Promise<"taken-back" | "kept"> {
+  checkHandoffPath(dir);
+  await checkPersistentParent(dir, deps);
+  const { lstat } = deps;
+  const info = await lstat(dir);
+  if (!info.isDirectory()) {
+    throw Error("sandbox handoff: the directory is not a directory");
+  }
+  if (info.uid === deps.daemonUid) return "kept";
+  await deps.podman(["unshare", "chown", "-R", "-P", "-h", "--", "0:0", dir], {
+    timeout: PODMAN_TIMEOUT_S,
+  });
+  const after = await lstat(dir);
+  if (!after.isDirectory() || after.uid !== deps.daemonUid) {
+    throw Error(
+      `sandbox handoff: the directory is still ${after.uid}'s, not the daemon's`,
+    );
+  }
+  await chmod(dir, 0o700);
+  return "taken-back";
 }
