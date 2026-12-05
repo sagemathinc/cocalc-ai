@@ -15,7 +15,10 @@ const SUBSCRIPTION_CREDENTIAL_SELECTOR = {
 };
 const OPENAI_API_KEY_KIND = "openai-api-key";
 const DEVICE_AUTH_LEASE_KIND = "codex-device-auth-lease";
-const DEVICE_AUTH_LEASE_MS = 60 * 60 * 1000;
+// Covers one sign-in (pending at most 20 minutes, then saving at most 3; see
+// codex-device-auth.ts), so a lease its host never released (e.g. the host
+// restarted) blocks the account's next sign-in for at most this long.
+export const DEVICE_AUTH_LEASE_MS = 25 * 60 * 1000;
 
 type PullResult = {
   pulled: boolean;
@@ -105,13 +108,21 @@ export async function acquireCodexDeviceAuthLease({
     if (!result?.id) throw new Error("device-auth lease was not created");
     return result.id;
   } catch (err) {
-    logger.debug("failed to acquire codex device-auth lease", {
+    // The hub's limit refusal means another sign-in holds the lease; its text
+    // is matched, never shown or logged (the hub logs refusals itself).
+    const held =
+      /^(Error:\s*)*at most \d+ active credentials are allowed\b/.test(
+        `${(err as any)?.message ?? ""}`,
+      );
+    logger.warn("failed to acquire codex device-auth lease", {
       projectId,
       accountId,
-      err: `${err}`,
+      reason: held ? "held" : "unavailable",
     });
     throw new Error(
-      "A ChatGPT sign-in is already in progress for this CoCalc account, or its status could not be verified.",
+      held
+        ? `A ChatGPT sign-in is already in progress for this CoCalc account (maybe in another project). It ends within ${DEVICE_AUTH_LEASE_MS / 60_000} minutes, or when it is canceled.`
+        : "CoCalc could not check whether a ChatGPT sign-in is already in progress for this account. Please try again.",
     );
   }
 }

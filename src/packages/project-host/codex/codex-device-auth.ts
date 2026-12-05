@@ -80,6 +80,21 @@ const DEVICE_AUTH_TERMINAL_RETENTION_MS = Math.max(
       6 * 60 * 60 * 1000,
   ),
 );
+// A device code expires after about 15 minutes, so Codex normally exits by
+// then; a session still pending (or saving) past these bounds has lost its
+// process or its caller, and would otherwise block the account's next sign-in.
+const DEVICE_AUTH_PENDING_MAX_MS = Math.max(
+  60_000,
+  Number(process.env.COCALC_CODEX_DEVICE_AUTH_PENDING_MAX_MS ?? 20 * 60 * 1000),
+);
+// Verification (45 s) plus saving (15 s) and the lease release, with margin.
+const DEVICE_AUTH_SYNCING_MAX_MS = Math.max(
+  60_000,
+  Number(process.env.COCALC_CODEX_DEVICE_AUTH_SYNCING_MAX_MS ?? 3 * 60 * 1000),
+);
+// How long a new sign-in waits for the one it replaces to end (a separate
+// host's run must be settled before its staging home is removed).
+const DEVICE_AUTH_SUPERSEDE_WAIT_MS = 30_000;
 const DEVICE_AUTH_PRUNE_INTERVAL_MS = Math.max(
   10_000,
   Number(process.env.COCALC_CODEX_DEVICE_AUTH_PRUNE_INTERVAL_MS ?? 5 * 60_000),
@@ -89,8 +104,69 @@ function isTerminal(state: DeviceAuthState): boolean {
   return state === "completed" || state === "failed" || state === "canceled";
 }
 
+// Ends a session that is not finishing by itself (canceled, superseded or
+// timed out): stops its login, then removes its staging home and releases its
+// lease. A separate host's run must be settled first (container gone, staging
+// home the daemon's again); until then nothing removes the staging home.
+async function abandonSession(
+  session: DeviceAuthSession,
+  state: "failed" | "canceled",
+  error?: string,
+): Promise<void> {
+  session.state = state;
+  if (error) session.error = error;
+  session.updatedAt = Date.now();
+  if (session.separate) {
+    session.separate.cancel();
+    await session.separate.settled.catch(() => undefined);
+  } else if (session.proc.exitCode == null && session.proc.signalCode == null) {
+    try {
+      session.proc.kill("SIGTERM");
+    } catch (err) {
+      logger.debug("failed to stop device auth process", {
+        id: session.id,
+        err: `${err}`,
+      });
+    }
+  }
+  await cleanupPendingAuthHome(session);
+}
+
 function pruneSessions(now: number = Date.now()): void {
-  // First pass: drop old terminal sessions.
+  // First: end sessions stuck in a non-terminal state.
+  for (const session of sessions.values()) {
+    if (
+      session.state === "pending" &&
+      now - session.startedAt > DEVICE_AUTH_PENDING_MAX_MS
+    ) {
+      logger.warn("codex device auth timed out while pending", {
+        id: session.id,
+        projectId: session.projectId,
+        accountId: session.accountId,
+      });
+      void abandonSession(
+        session,
+        "failed",
+        "The ChatGPT sign-in timed out. Please start it again.",
+      );
+    } else if (
+      session.state === "syncing" &&
+      now - session.updatedAt > DEVICE_AUTH_SYNCING_MAX_MS
+    ) {
+      logger.warn("codex device auth timed out while saving", {
+        id: session.id,
+        projectId: session.projectId,
+        accountId: session.accountId,
+      });
+      void abandonSession(
+        session,
+        "failed",
+        "Saving the ChatGPT sign-in took too long. Please try again.",
+      );
+    }
+  }
+
+  // Then drop old terminal sessions.
   for (const [id, session] of sessions) {
     if (!isTerminal(session.state)) continue;
     if (now - session.updatedAt > DEVICE_AUTH_TERMINAL_RETENTION_MS) {
@@ -233,15 +309,45 @@ export async function startCodexDeviceAuth(
       "Too many codex device-auth sessions are active on this host; please retry shortly.",
     );
   }
-  if (
-    [...sessions.values()].some(
-      (session) =>
-        session.accountId === accountId && !isTerminal(session.state),
-    )
-  ) {
+  const inProgress = [...sessions.values()].filter(
+    (session) => session.accountId === accountId && !isTerminal(session.state),
+  );
+  if (inProgress.some((session) => session.state === "syncing")) {
     throw new Error(
-      "A ChatGPT sign-in is already in progress for this CoCalc account.",
+      "A ChatGPT sign-in for this CoCalc account is being saved. Please try again in a minute.",
     );
+  }
+  // A newer sign-in replaces one still waiting for its code (e.g. its dialog
+  // was closed); its lease is released before the new one is taken.
+  if (inProgress.length > 0) {
+    for (const session of inProgress) {
+      logger.info("superseding pending codex device auth", {
+        id: session.id,
+        projectId: session.projectId,
+        accountId,
+      });
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ended = await Promise.race([
+      Promise.all(
+        inProgress.map((session) =>
+          abandonSession(
+            session,
+            "canceled",
+            "Replaced by a newer ChatGPT sign-in.",
+          ),
+        ),
+      ).then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), DEVICE_AUTH_SUPERSEDE_WAIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (!ended) {
+      throw new Error(
+        "The previous ChatGPT sign-in is still stopping. Please try again in a moment.",
+      );
+    }
   }
 
   const separate = hostRuntimeUidMode().state === "separate";
@@ -371,8 +477,8 @@ function watchSeparateLogin(
       if (clientError && code !== 0 && !session.error) {
         session.error = clientError;
       }
+      // ended early (canceled, superseded, timed out): abandonSession cleans up
       onLoginExit(session, code, signal, verifySubscriptionAuth);
-      if (session.state === "canceled") void cleanupPendingAuthHome(session);
     },
     (err) => {
       logger.warn("codex device auth: the sign-in's run did not end cleanly", {
@@ -381,11 +487,11 @@ function watchSeparateLogin(
         accountId: session.accountId,
         err: `${err}`,
       });
-      if (session.state !== "canceled") {
-        session.state = "failed";
-        session.error =
-          "ChatGPT sign-in could not be completed on this host. Please try again.";
-      }
+      // ended early: abandonSession cleans up
+      if (isTerminal(session.state)) return;
+      session.state = "failed";
+      session.error =
+        "ChatGPT sign-in could not be completed on this host. Please try again.";
       session.updatedAt = Date.now();
       void cleanupPendingAuthHome(session);
     },
@@ -401,8 +507,9 @@ function onLoginExit(
   const { id, projectId, accountId } = session;
   session.exitCode = code;
   session.signal = signal;
+  // Canceled, superseded or timed out: abandonSession cleans up.
+  if (isTerminal(session.state)) return;
   session.updatedAt = Date.now();
-  if (session.state === "canceled") return;
   if (code === 0) {
     session.state = "syncing";
     void touchSubscriptionCacheUsage(session.codexHome).catch((err) => {
@@ -423,7 +530,8 @@ function onLoginExit(
               credentialId: session.credentialId,
             })
           : undefined;
-        if (sessions.get(session.id)?.state === "canceled") return;
+        // Timed out while verifying: don't publish after it was abandoned.
+        if (isTerminal(session.state)) return;
         const result = await pushSubscriptionAuthToRegistry({
           projectId: session.projectId,
           accountId: session.accountId,
@@ -525,22 +633,6 @@ export function cancelCodexDeviceAuth(id: string): boolean {
   const session = sessions.get(id);
   if (!session) return false;
   if (session.state !== "pending") return false;
-  session.state = "canceled";
-  session.updatedAt = Date.now();
-  if (session.separate) {
-    // kills the client and removes the container; the staging home is
-    // cleaned up once the run is settled (watchSeparateLogin)
-    session.separate.cancel();
-    return true;
-  }
-  try {
-    session.proc.kill("SIGTERM");
-  } catch (err) {
-    logger.debug("failed to cancel device auth process", {
-      id,
-      err: `${err}`,
-    });
-  }
-  void cleanupPendingAuthHome(session);
+  void abandonSession(session, "canceled");
   return true;
 }

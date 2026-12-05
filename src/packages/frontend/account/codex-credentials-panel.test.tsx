@@ -24,6 +24,7 @@ const getCodexPaymentSource = jest.fn();
 const getCodexUsageStatus = jest.fn();
 const codexDeviceAuthStart = jest.fn();
 const codexDeviceAuthStatus = jest.fn();
+const codexDeviceAuthCancel = jest.fn();
 const getCodexCredentialSelectionCapability = jest.fn();
 const mockClipboardWriteText = jest.fn();
 const listExternalCredentials = jest.fn();
@@ -261,6 +262,8 @@ jest.mock("@cocalc/frontend/webapp-client", () => ({
             codexDeviceAuthStart(...args),
           codexDeviceAuthStatus: (...args: any[]) =>
             codexDeviceAuthStatus(...args),
+          codexDeviceAuthCancel: (...args: any[]) =>
+            codexDeviceAuthCancel(...args),
           getCodexCredentialSelectionCapability: (...args: any[]) =>
             getCodexCredentialSelectionCapability(...args),
         },
@@ -617,6 +620,63 @@ describe("CodexCredentialsPanel", () => {
     await waitFor(() => {
       expect(screen.getByText("ABCD-EFGH")).toBeTruthy();
     });
+  });
+
+  it("gives up a sign-in still waiting for its code when the panel closes", async () => {
+    getCodexPaymentSource.mockResolvedValue({ source: "subscription" });
+    getCodexUsageStatus.mockResolvedValue({
+      available: false,
+      checkedAt: "2026-06-10T00:00:00.000Z",
+      paymentSource: { source: "subscription" },
+      reason: "codex account authentication required to read rate limits",
+    });
+    codexDeviceAuthCancel.mockResolvedValue(true);
+    codexDeviceAuthStart.mockResolvedValue({
+      id: "auth-1",
+      projectId: "project-1",
+      accountId: "account-1",
+      codexHome: "/tmp/.codex",
+      state: "pending",
+      verificationUrl: "https://chatgpt.com/device",
+      userCode: "ABCD-EFGH",
+      output: "",
+      startedAt: 1,
+      updatedAt: 1,
+    });
+    const { unmount } = render(
+      <CodexCredentialsPanel embedded defaultProjectId="project-1" />,
+    );
+    await act(async () => {
+      (await screen.findByText(/^Sign in (again )?with ChatGPT$/)).click();
+    });
+    await screen.findByText("ABCD-EFGH");
+    expect(codexDeviceAuthCancel).not.toHaveBeenCalled();
+
+    unmount();
+    await waitFor(() => expect(codexDeviceAuthCancel).toHaveBeenCalled());
+    expect(codexDeviceAuthCancel).toHaveBeenCalledWith({
+      project_id: "project-1",
+      id: "auth-1",
+    });
+  });
+
+  it("does not cancel anything when the panel closes without a pending sign-in", async () => {
+    getCodexPaymentSource.mockResolvedValue({ source: "subscription" });
+    getCodexUsageStatus.mockResolvedValue({
+      available: false,
+      checkedAt: "2026-06-10T00:00:00.000Z",
+      paymentSource: { source: "subscription" },
+      reason: "codex account authentication required to read rate limits",
+    });
+    const { unmount } = render(
+      <CodexCredentialsPanel embedded defaultProjectId="project-1" />,
+    );
+    await screen.findByText(/^Sign in (again )?with ChatGPT$/);
+    unmount();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(codexDeviceAuthCancel).not.toHaveBeenCalled();
   });
 
   it("one button copies the code and opens ChatGPT, then says what it is waiting for", async () => {

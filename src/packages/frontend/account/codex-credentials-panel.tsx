@@ -1333,6 +1333,32 @@ function CodexCredentialsPanelBody({
     }
   }, [deviceAuthPending, embedded, openSubscriptionAuthPanel]);
 
+  // Closing the panel (or its dialog) gives up a sign-in still waiting for
+  // its code; otherwise the host keeps it until the code expires, and the
+  // account's next sign-in has to replace it.
+  const pendingDeviceAuthRef = useRef<
+    { project_id: string; id: string } | undefined
+  >(undefined);
+  pendingDeviceAuthRef.current =
+    authProjectId && deviceAuth?.id && deviceAuth.state === "pending"
+      ? { project_id: authProjectId, id: deviceAuth.id }
+      : undefined;
+  useEffect(
+    () => () => {
+      const pending = pendingDeviceAuthRef.current;
+      if (!pending) return;
+      // Best effort: the host also replaces or times out a pending sign-in.
+      void Promise.resolve()
+        .then(() =>
+          webapp_client.conat_client.hub.projects.codexDeviceAuthCancel(
+            pending,
+          ),
+        )
+        .catch(() => {});
+    },
+    [],
+  );
+
   const codexConnection = getCodexSubscriptionConnection(codexUsageStatus);
   const codexUsageProjectStartBlocked =
     usageSource === `subscription:${codexUsageCredentialId}` &&
