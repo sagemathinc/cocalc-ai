@@ -672,7 +672,9 @@ export class ConatServer extends EventEmitter {
       // Conat clients force websocket transport, and most control-plane
       // messages are tiny. Avoid compression negotiation and zlib overhead on
       // the router hot path.
-      httpCompression: socketIoCompression,
+      httpCompression: socketIoCompression
+        ? { threshold: 1024 }
+        : (false as const),
       perMessageDeflate: socketIoCompression,
     };
     this.log(socketioOptions);
