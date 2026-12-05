@@ -890,6 +890,8 @@ export function parseRow(
     owner_display_name?: string;
     owner_email_address?: string;
     owner_home_bay_id?: string | null;
+    // include the runtime uid mode and OCI runtime reports (admin view)
+    runtime_reports?: boolean;
     project_ram_limit_mb?: number;
     host_ram_mb?: number;
     owner_spend_limit_5h_usd?: number;
@@ -1805,6 +1807,12 @@ export function parseRow(
     owner_display_name: opts.owner_display_name,
     owner_email_address: opts.owner_email_address,
     owner_home_bay_id: opts.owner_home_bay_id,
+    ...(opts.runtime_reports
+      ? {
+          runtime_uid_mode: metadata.runtime_uid_mode ?? null,
+          oci_runtime: metadata.oci_runtime ?? null,
+        }
+      : {}),
     project_ram_limit_mb:
       opts.project_ram_limit_mb ??
       parsePositiveInt(metadata.resources?.project_ram_limit_mb),

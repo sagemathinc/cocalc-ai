@@ -10,7 +10,7 @@ import path from "node:path";
 
 const callHubMock = jest.fn();
 const getMasterConatClientMock = jest.fn(() => ({ request: jest.fn() }));
-const getLocalHostIdMock = jest.fn(() => "host-1");
+const getLocalHostIdMock = jest.fn<string | undefined, []>(() => "host-1");
 const warnMock = jest.fn();
 
 jest.mock("@cocalc/backend/logger", () => ({
@@ -59,7 +59,8 @@ describe("syncSubscriptionAuthToRegistryIfChanged", () => {
     tempDirs = [];
     callHubMock.mockReset();
     getMasterConatClientMock.mockClear();
-    getLocalHostIdMock.mockClear();
+    getLocalHostIdMock.mockReset();
+    getLocalHostIdMock.mockImplementation(() => "host-1");
     warnMock.mockReset();
     jest.resetModules();
   });
@@ -140,8 +141,168 @@ describe("syncSubscriptionAuthToRegistryIfChanged", () => {
         accountId: "account-placeholder",
         codexHome: root,
       }),
-    ).resolves.toEqual({ ok: false });
+    ).resolves.toEqual({
+      ok: false,
+      reason: "unusable_auth",
+      error: "Codex did not save a usable ChatGPT sign-in",
+    });
     expect(callHubMock).not.toHaveBeenCalled();
+    expect(warnMock).toHaveBeenCalledWith(
+      "refusing to sync unusable subscription auth",
+      expect.anything(),
+    );
+  });
+
+  it("reports and logs a missing hub connection", async () => {
+    getLocalHostIdMock.mockImplementation(() => undefined);
+    const root = mkTempDir("cocalc-auth-no-hub-");
+    writeFileSync(path.join(root, "auth.json"), authPayload("token"));
+    const { pushSubscriptionAuthToRegistry } =
+      await import("./codex/codex-auth-registry");
+
+    await expect(
+      pushSubscriptionAuthToRegistry({
+        projectId: "project-no-hub",
+        accountId: "account-no-hub",
+        codexHome: root,
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      reason: "not_connected",
+      error: "this project host is not connected to CoCalc",
+    });
+    expect(callHubMock).not.toHaveBeenCalled();
+    expect(warnMock).toHaveBeenCalledWith(
+      "unable to sync subscription auth: no hub connection",
+      { projectId: "project-no-hub", accountId: "account-no-hub" },
+    );
+  });
+
+  // Real callHub errors carry its context (subject, name, code), as here.
+  function hubError(message: string, code?: string | number): Error {
+    const { annotateCallHubError } = jest.requireActual(
+      "@cocalc/conat/hub/call-hub",
+    );
+    const err: any = new Error(message);
+    if (code != null) err.code = code;
+    return annotateCallHubError({
+      err,
+      subject: "hub.host.host-1.api",
+      name: "hosts.upsertExternalCredential",
+    });
+  }
+
+  // "Sign in again" targets the credential's id; the hub refuses a different
+  // ChatGPT account, and a revoked (or missing) credential is "unavailable".
+  it.each([
+    [
+      "reconnect must use the same ChatGPT account; add a new subscription instead",
+      undefined,
+      "account_mismatch",
+    ],
+    ["credential is unavailable", undefined, "credential_unavailable"],
+    ["default credential is unavailable", undefined, "credential_unavailable"],
+    [
+      "host is not authorized for this credential project",
+      undefined,
+      "access_denied",
+    ],
+    [
+      "at most 10 active credentials are allowed",
+      undefined,
+      "credential_limit",
+    ],
+    ["timeout", 408, "timeout"],
+  ])(
+    "maps the hub's refusal %j to a fixed reason",
+    async (message, code, reason) => {
+      const root = mkTempDir("cocalc-auth-reconnect-");
+      writeFileSync(
+        path.join(root, "auth.json"),
+        authPayload("secret-access-token"),
+      );
+      callHubMock.mockRejectedValue(hubError(message, code));
+      const {
+        pushSubscriptionAuthToRegistry,
+        SUBSCRIPTION_AUTH_SYNC_REASON_TEXT,
+      } = await import("./codex/codex-auth-registry");
+
+      const result = await pushSubscriptionAuthToRegistry({
+        projectId: "project-reconnect",
+        accountId: "account-reconnect",
+        credentialId: "11111111-1111-4111-8111-111111111111",
+        codexHome: root,
+      });
+      expect(result).toEqual({
+        ok: false,
+        reason,
+        error: SUBSCRIPTION_AUTH_SYNC_REASON_TEXT[reason],
+      });
+      expect(callHubMock.mock.calls[0][0]).toMatchObject({
+        name: "hosts.upsertExternalCredential",
+        args: [{ credential_id: "11111111-1111-4111-8111-111111111111" }],
+      });
+      expect(warnMock).toHaveBeenCalledWith(
+        "hub refused to save subscription auth",
+        {
+          projectId: "project-reconnect",
+          accountId: "account-reconnect",
+          credentialId: "11111111-1111-4111-8111-111111111111",
+          create: undefined,
+          reason,
+          code: code == null ? undefined : `${code}`,
+        },
+      );
+      // Neither the hub's text nor callHub's context, nor the credential.
+      const exposed = JSON.stringify([result, warnMock.mock.calls]);
+      expect(exposed).not.toContain("callHub");
+      expect(exposed).not.toContain("hub.host.host-1.api");
+      expect(exposed).not.toContain("secret-access-token");
+    },
+  );
+
+  it("shows only the generic reason for an unknown hub error", async () => {
+    const root = mkTempDir("cocalc-auth-unknown-error-");
+    writeFileSync(path.join(root, "auth.json"), authPayload("token"));
+    callHubMock.mockRejectedValue(
+      hubError(
+        'duplicate key value violates unique constraint "external_credentials_pkey" for account other-account',
+        "23505",
+      ),
+    );
+    const {
+      pushSubscriptionAuthToRegistry,
+      SUBSCRIPTION_AUTH_SYNC_REASON_TEXT,
+    } = await import("./codex/codex-auth-registry");
+
+    const result = await pushSubscriptionAuthToRegistry({
+      projectId: "project-unknown",
+      accountId: "account-unknown",
+      create: true,
+      codexHome: root,
+    });
+    expect(result).toEqual({
+      ok: false,
+      reason: "unknown",
+      error: SUBSCRIPTION_AUTH_SYNC_REASON_TEXT.unknown,
+    });
+    const exposed = JSON.stringify([result, warnMock.mock.calls]);
+    expect(exposed).not.toContain("external_credentials_pkey");
+    expect(exposed).not.toContain("other-account");
+    expect(exposed).not.toContain("callHub");
+    expect(warnMock.mock.calls[0][1]).toMatchObject({
+      reason: "unknown",
+      code: "23505",
+    });
+  });
+
+  it("does not log an unsafe error code", async () => {
+    const { classifyHubSaveError } =
+      await import("./codex/codex-auth-registry");
+    expect(
+      classifyHubSaveError({ message: "x", code: "secret value with spaces" }),
+    ).toEqual({ reason: "unknown", code: undefined });
+    expect(classifyHubSaveError(undefined)).toEqual({ reason: "unknown" });
   });
 
   it("pushes local auth once and skips unchanged content", async () => {

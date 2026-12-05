@@ -1,6 +1,8 @@
 import {
   parseTodo,
   todoGroups,
+  todoItemCategory,
+  todoItemKey,
   todoLinkAllowed,
   todoProgress,
   TODO_LIMITS,
@@ -39,6 +41,16 @@ test("a valid list reads back as written", () => {
   const { ok, todo, problems } = parseTodo(JSON.stringify(list));
   expect(problems).toEqual([]);
   expect(ok).toBe(true);
+  // Nothing is added to a valid list: no keys, the categories as written.
+  expect(todo?.items).toEqual(list.items);
+  expect(todo?.categories).toEqual(list.categories);
+  expect(todo?.items.map(todoItemKey)).toEqual(["b", "a", "c", "d"]);
+  expect(todoItemCategory(todo!, todo!.items[1])).toEqual({
+    label: "In review",
+    color: "#1677ff",
+    known: true,
+  });
+  expect(todoItemCategory(todo!, todo!.items[0])).toBeUndefined();
   expect(todo?.title).toBe("Agents polish");
   expect(todo?.items.map((i) => i.id)).toEqual(["b", "a", "c", "d"]);
   expect(todo?.items[1]).toMatchObject({
@@ -64,7 +76,7 @@ test("progress leaves cancelled items out", () => {
   expect(todoProgress(todo!.items)).toEqual({ done: 1, total: 3 });
 });
 
-test("bad items are named and skipped; the rest is shown", () => {
+test("bad items are named and skipped; slips are named and kept", () => {
   const { ok, todo, problems } = parseTodo(
     JSON.stringify({
       ...list,
@@ -84,16 +96,91 @@ test("bad items are named and skipped; the rest is shown", () => {
     }),
   );
   expect(ok).toBe(false);
-  expect(todo?.items.map((i) => i.id)).toEqual(["x", "w"]);
-  expect(todo?.items[1].category).toBeUndefined();
-  expect(todo?.items[1].links).toBeUndefined();
-  expect(problems.map((p) => p.path)).toEqual([
-    "items[1].id",
-    "items[2].title",
-    "items[3].status",
-    "items[4].category",
-    "items[4].links[0]",
+  expect(todo?.items.map((i) => i.title)).toEqual([
+    "Fine",
+    "Twice",
+    "Bad bits",
   ]);
+  expect(todo?.items[2].category).toBe("nope");
+  expect(todo?.items[2].links).toBeUndefined();
+  expect(problems.map((p) => [p.path, !!p.kept])).toEqual([
+    ["items[1].id", true],
+    ["items[2].title", false],
+    ["items[3].status", false],
+    ["items[4].category", true],
+    ["items[4].links[0]", false],
+  ]);
+});
+
+test("an unknown category is kept, shown as a plain label, and named", () => {
+  const { ok, todo, problems } = parseTodo(
+    JSON.stringify({
+      ...list,
+      items: [
+        { id: "a", title: "A", status: "todo", category: "needs-you" },
+        { id: "b", title: "B", status: "todo", category: "review" },
+        { id: "c", title: "C", status: "todo", category: 3 },
+        { id: "d", title: "D", status: "todo", category: "" },
+      ],
+    }),
+  );
+  expect(ok).toBe(false);
+  expect(todo?.items.map((i) => i.id)).toEqual(["a", "b", "c", "d"]);
+  expect(todo?.items.map((i) => i.category)).toEqual([
+    "needs-you",
+    "review",
+    undefined,
+    undefined,
+  ]);
+  expect(todoItemCategory(todo!, todo!.items[0])).toEqual({
+    label: "needs-you",
+    known: false,
+  });
+  expect(todoItemCategory(todo!, todo!.items[1])?.known).toBe(true);
+  expect(problems).toEqual([
+    {
+      path: "items[0].category",
+      message:
+        '"needs-you" is not one of the categories; shown as a plain label',
+      kept: true,
+    },
+    { path: "items[2].category", message: "must be one of the categories" },
+    { path: "items[3].category", message: "must be one of the categories" },
+  ]);
+});
+
+test("items sharing an id are all shown, each with its own key", () => {
+  const { todo, problems } = parseTodo(
+    JSON.stringify({
+      ...list,
+      items: [
+        { id: "x", title: "First", status: "todo" },
+        { id: "y", title: "Other", status: "done" },
+        { id: "x", title: "Second", status: "doing" },
+        { id: "x", title: "Third", status: "done" },
+      ],
+    }),
+  );
+  expect(todo?.items.map((i) => i.title)).toEqual([
+    "First",
+    "Other",
+    "Second",
+    "Third",
+  ]);
+  // The ids are as written; only the repeats get a key, never a real id.
+  expect(todo?.items.map((i) => i.id)).toEqual(["x", "y", "x", "x"]);
+  expect(todo?.items[0].key).toBeUndefined();
+  const keys = todo!.items.map(todoItemKey);
+  expect(keys).toEqual(["x", "y", "x~2", "x~3"]);
+  expect(new Set(keys).size).toBe(keys.length);
+  expect(problems.map((p) => [p.path, p.kept])).toEqual([
+    ["items[2].id", true],
+    ["items[3].id", true],
+  ]);
+  expect(problems[0].message).toMatch(
+    /"x" is used more than once; all are shown/,
+  );
+  expect(todoProgress(todo!.items)).toEqual({ done: 2, total: 4 });
 });
 
 test("not this format: problems and no list", () => {
@@ -147,7 +234,7 @@ test("ids must be strings; a number never matches a string id", () => {
   ]);
 });
 
-test("a category must be one of the list's own, not an inherited name", () => {
+test("a category is one of the list's own, never an inherited name", () => {
   const { todo, problems } = parseTodo(
     JSON.stringify({
       ...list,
@@ -157,7 +244,18 @@ test("a category must be one of the list's own, not an inherited name", () => {
       ],
     }),
   );
-  expect(todo?.items.map((i) => i.category)).toEqual([undefined, undefined]);
+  // Kept as plain labels, never resolved through the prototype.
+  expect(todo?.items.map((i) => i.category)).toEqual([
+    "constructor",
+    "toString",
+  ]);
+  expect(todo!.items.map((i) => todoItemCategory(todo!, i))).toEqual([
+    { label: "constructor", known: false },
+    { label: "toString", known: false },
+  ]);
+  expect(
+    todoItemCategory({ ...todo!, categories: undefined }, todo!.items[0]),
+  ).toEqual({ label: "constructor", known: false });
   expect(problems.map((p) => p.path)).toEqual([
     "items[0].category",
     "items[1].category",

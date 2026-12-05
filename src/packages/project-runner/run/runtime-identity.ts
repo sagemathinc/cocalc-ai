@@ -70,6 +70,10 @@ export type RuntimeIdentity =
       // the host uid/gid the project user runs as
       uid: number;
       gid: number;
+      // the rootless namespace's ids that map to uid and gid (what
+      // `podman unshare chown` takes to make a file theirs on the host)
+      innerUid?: number;
+      innerGid?: number;
       usernsArgs: string[];
       status: RuntimeUidModeStatus;
     };
@@ -266,6 +270,8 @@ export async function resolveRuntimeIdentity({
     mode: "separate",
     uid: PROJECT_RUNTIME_SEPARATE_UID,
     gid: PROJECT_RUNTIME_SEPARATE_UID,
+    innerUid: uid.inner!,
+    innerGid: gid.inner!,
     usernsArgs: separateUsernsArgs(uid.inner!, gid.inner!),
     status: { configured, effective: "separate" },
   };

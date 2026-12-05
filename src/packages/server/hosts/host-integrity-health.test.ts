@@ -1476,3 +1476,176 @@ describe("the watcher's own findings", () => {
     );
   });
 });
+
+describe("the OCI runtime condition", () => {
+  const row = (oci: unknown): HostIntegrityRow => ({
+    id: "h1",
+    name: "host-h1",
+    integrity: null,
+    runtime_uid_mode: {
+      configured: "separate",
+      effective: "separate",
+      label: "separate (verified)",
+      reported_at: ago(0),
+    },
+    oci_runtime: oci,
+  });
+  const oci = (preflight: any, extra = {}) => ({
+    reported_at: ago(0),
+    mode: "separate",
+    expected: {
+      path: "/usr/local/libexec/cocalc/crun",
+      sha256: "d".repeat(64),
+    },
+    preflight,
+    last_start: null,
+    ...extra,
+  });
+  const conditions = (r: HostIntegrityRow) =>
+    summarizeHostIntegrity([r], NOW).conditions.filter(
+      (c) => c.kind === "oci-runtime",
+    );
+
+  it("is critical when a separate host refuses starts, with the reasons", () => {
+    const [c] = conditions(
+      row(
+        oci({
+          status: "refused",
+          reasons: ["runtime-digest", "runtime-override"],
+          checked_at: ago(0),
+        }),
+      ),
+    );
+    expect(c.level).toBe("critical");
+    expect(c.subject).toBe("Host integrity: h1: OCI runtime refused");
+    expect(c.facts[0]).toContain("reason: runtime-digest,runtime-override");
+  });
+
+  it("says whether the mismatched container was stopped", () => {
+    const [c] = conditions(
+      row(
+        oci(
+          {
+            status: "refused",
+            reasons: ["runtime-mismatch"],
+            checked_at: ago(0),
+          },
+          { last_start: { matched: false, container_stopped: "unknown" } },
+        ),
+      ),
+    );
+    expect(c.facts[0]).toContain("container stopped: unknown");
+  });
+
+  it("fires after a post-start mismatch hold (the report verifyStartedRuntime leaves)", () => {
+    const id = "11111111-2222-4333-8444-555555555555";
+    // the shape project-runner/run/oci-runtime.test.ts pins for this state
+    const held = {
+      reported_at: ago(0),
+      mode: "separate",
+      expected: {
+        path: "/usr/local/libexec/cocalc/crun",
+        sha256: "d".repeat(64),
+      },
+      preflight: {
+        status: "refused",
+        reasons: ["runtime-mismatch"],
+        checked_at: ago(0),
+      },
+      last_start: {
+        matched: false,
+        container_stopped: "unknown",
+        tries: 3,
+        init_pid: 600,
+        conmon_pid: 500,
+      },
+      quarantined: [id],
+    };
+    const [c] = conditions(row(held));
+    expect(c).toMatchObject({ kind: "oci-runtime", level: "critical" });
+    expect(c.facts[0]).toContain("reason: runtime-mismatch");
+    expect(c.facts[0]).toContain("container stopped: unknown");
+    expect(
+      hostIntegrityHealth({
+        status: "fulfilled",
+        value: summarizeHostIntegrity([row(held)], NOW),
+      }).level,
+    ).toBe("critical");
+  });
+
+  it("fires for a hold whose sentinel couldn't be written (hold-not-persisted)", () => {
+    const [c] = conditions(
+      row(
+        oci(
+          {
+            status: "refused",
+            reasons: ["hold-not-persisted", "runtime-mismatch"],
+            checked_at: ago(0),
+          },
+          { hold_not_persisted: ["11111111-2222-4333-8444-555555555555"] },
+        ),
+      ),
+    );
+    expect(c).toMatchObject({ kind: "oci-runtime", level: "critical" });
+    expect(c.facts[0]).toContain("reason: hold-not-persisted,runtime-mismatch");
+    expect(c.facts[0]).toContain(
+      "the quarantine was not persisted (a daemon restart would lose it): operator action is needed",
+    );
+    // a durable hold doesn't say so
+    const [durable] = conditions(
+      row(
+        oci({
+          status: "refused",
+          reasons: ["runtime-mismatch"],
+          checked_at: ago(0),
+        }),
+      ),
+    );
+    expect(durable.facts[0]).not.toContain("not persisted");
+  });
+
+  it("is silent when verified, on keep-id, when stale, and drops odd reasons", () => {
+    expect(
+      conditions(row(oci({ status: "verified", checked_at: ago(0) }))),
+    ).toEqual([]);
+    expect(
+      conditions(row({ mode: "keep-id", keepid_observed: "podman-default" })),
+    ).toEqual([]);
+    expect(
+      conditions(
+        row(
+          // a stale report: no heartbeat refreshed it (checked_at is the
+          // evaluation time, never freshness)
+          oci(
+            {
+              status: "refused",
+              reasons: ["runtime-digest"],
+              checked_at: ago(0),
+            },
+            { reported_at: ago(60 * 60_000) },
+          ),
+        ),
+      ),
+    ).toEqual([]);
+    const [c] = conditions(
+      row(
+        oci({
+          status: "refused",
+          reasons: ["<b>x</b>", 7],
+          checked_at: ago(0),
+        }),
+      ),
+    );
+    expect(c.facts[0]).toContain("reason: unknown");
+  });
+
+  it("is a reporting subject of a reporting host, so it clears", () => {
+    const summary = summarizeHostIntegrity(
+      [row(oci({ status: "verified", checked_at: ago(0) }))],
+      NOW,
+    );
+    expect(summary.reporting_subjects).toContain(
+      "Host integrity: h1: OCI runtime refused",
+    );
+  });
+});

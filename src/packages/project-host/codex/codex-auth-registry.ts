@@ -291,6 +291,68 @@ async function writeLocalAuth({
   }
 }
 
+export type SubscriptionAuthSyncReason =
+  | "not_connected"
+  | "unusable_auth"
+  | "credential_unavailable"
+  | "account_mismatch"
+  | "access_denied"
+  | "credential_limit"
+  | "timeout"
+  | "unknown";
+
+// What the person signing in is told for each reason. Only these fixed texts
+// are shown: a hub error's own text never reaches the person or this log (it
+// may carry infrastructure or other data; the hub logs it under its policy).
+export const SUBSCRIPTION_AUTH_SYNC_REASON_TEXT: Record<
+  SubscriptionAuthSyncReason,
+  string
+> = {
+  not_connected: "this project host is not connected to CoCalc",
+  unusable_auth: "Codex did not save a usable ChatGPT sign-in",
+  credential_unavailable:
+    "the ChatGPT subscription being reconnected is no longer available; add it as a new subscription",
+  account_mismatch:
+    "this sign-in is for a different ChatGPT account or workspace than the subscription being reconnected; sign in to that one, or add a new subscription",
+  access_denied: "this project host may not save credentials for this project",
+  credential_limit: "you have the maximum number of ChatGPT subscriptions",
+  timeout: "CoCalc did not answer in time",
+  unknown: "CoCalc refused to save it",
+};
+
+// Known hub refusals of hosts.upsertExternalCredential, by their fixed text
+// (callHub appends its own context, which is ignored).
+const HUB_REASON_PATTERNS: [RegExp, SubscriptionAuthSyncReason][] = [
+  [/^reconnect must use the same ChatGPT account\b/, "account_mismatch"],
+  [/^(default )?credential is unavailable\b/, "credential_unavailable"],
+  [/^host is not authorized for this credential project\b/, "access_denied"],
+  [/^at most \d+ active credentials are allowed\b/, "credential_limit"],
+  [/^timeout\b/i, "timeout"],
+];
+
+export function classifyHubSaveError(err: unknown): {
+  reason: SubscriptionAuthSyncReason;
+  code?: string;
+} {
+  let message = "";
+  let rawCode: unknown;
+  try {
+    message = `${(err as any)?.message ?? ""}`;
+    rawCode = (err as any)?.code;
+  } catch {}
+  message = message.replace(/^(Error:\s*)+/, "").trim();
+  const code =
+    typeof rawCode === "number" ||
+    (typeof rawCode === "string" && /^[A-Za-z0-9_.-]{1,40}$/.test(rawCode))
+      ? `${rawCode}`
+      : undefined;
+  if (code === "408") return { reason: "timeout", code };
+  for (const [pattern, reason] of HUB_REASON_PATTERNS) {
+    if (pattern.test(message)) return { reason, code };
+  }
+  return { reason: "unknown", code };
+}
+
 export async function pushSubscriptionAuthToRegistry({
   projectId,
   accountId,
@@ -307,10 +369,25 @@ export async function pushSubscriptionAuthToRegistry({
   codexHome: string;
   content?: string;
   descriptorMetadata?: { email?: string; label?: string };
-}): Promise<{ ok: boolean; id?: string; created?: boolean }> {
+}): Promise<{
+  ok: boolean;
+  id?: string;
+  created?: boolean;
+  // Why it was not saved: a fixed text from SUBSCRIPTION_AUTH_SYNC_REASON_TEXT.
+  reason?: SubscriptionAuthSyncReason;
+  error?: string;
+}> {
   const caller = getHubCaller();
   if (!caller) {
-    return { ok: false };
+    logger.warn("unable to sync subscription auth: no hub connection", {
+      projectId,
+      accountId,
+    });
+    return {
+      ok: false,
+      reason: "not_connected",
+      error: SUBSCRIPTION_AUTH_SYNC_REASON_TEXT.not_connected,
+    };
   }
   const payload = content ?? (await readLocalAuth(codexHome));
   const login = payload ? codexAuthJsonToAppServerLogin(payload) : undefined;
@@ -323,7 +400,11 @@ export async function pushSubscriptionAuthToRegistry({
       projectId,
       accountId,
     });
-    return { ok: false };
+    return {
+      ok: false,
+      reason: "unusable_auth",
+      error: SUBSCRIPTION_AUTH_SYNC_REASON_TEXT.unusable_auth,
+    };
   }
   try {
     const result = await callHub({
@@ -364,12 +445,20 @@ export async function pushSubscriptionAuthToRegistry({
     });
     return { ok: true, id: result?.id, created: result?.created };
   } catch (err) {
-    logger.debug("pushSubscriptionAuthToRegistry failed", {
+    const { reason, code } = classifyHubSaveError(err);
+    logger.warn("hub refused to save subscription auth", {
       projectId,
       accountId,
-      err: `${err}`,
+      credentialId,
+      create,
+      reason,
+      code,
     });
-    return { ok: false };
+    return {
+      ok: false,
+      reason,
+      error: SUBSCRIPTION_AUTH_SYNC_REASON_TEXT[reason],
+    };
   }
 }
 

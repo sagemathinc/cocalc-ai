@@ -65,6 +65,7 @@ describe("browser-idle limit with running agent turns", () => {
     const stop = startBrowserIdleStopMaintenance({
       stopProject,
       interval_ms: 60 * minute,
+      startup_grace_ms: 0,
       now: () => now,
     });
     await jest.advanceTimersByTimeAsync(0);

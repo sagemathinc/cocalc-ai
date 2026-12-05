@@ -87,10 +87,11 @@ describe("sandboxExec", () => {
     );
   });
 
-  it("the ephemeral sidecar is refused on a separate or invalid host, without any podman call", async () => {
+  // (a separate host runs it under the project's ids: sandbox-exec-separate.test.ts)
+  it("the ephemeral sidecar is refused on an invalid host, without any podman call", async () => {
     const saved = process.env.COCALC_PROJECT_RUNTIME_UID_MODE;
     try {
-      for (const mode of ["separate", "x"]) {
+      for (const mode of ["Separate", "x", "separate "]) {
         process.env.COCALC_PROJECT_RUNTIME_UID_MODE = mode;
         await expect(
           sandboxExec({

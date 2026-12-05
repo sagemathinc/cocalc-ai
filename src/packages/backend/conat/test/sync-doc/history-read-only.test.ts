@@ -84,6 +84,14 @@ describe("a history reader", () => {
     expect(users).not.toContain(readerId);
   });
 
+  it("exports the history of a document that has no users in its metadata", async () => {
+    // e.g. a file copied into the project and never opened in an editor: a
+    // reader adds no users to the metadata
+    const reader = await open("never-opened.txt", READER);
+    expect((await persisted(reader).getMetadata())?.users).toBeUndefined();
+    expect(reader.export_history({ details: true })).toEqual(expect.any(Array));
+  });
+
   it("leaves a stale checkpoint as it is, and still reads all history", async () => {
     const writer = await written("stale.txt");
     const versions = writer.versions().length;

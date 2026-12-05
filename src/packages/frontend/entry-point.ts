@@ -10,8 +10,6 @@
 import debug from "debug";
 debug.log = console.log.bind(console); // see https://github.com/debug-js/debug#output-streams
 
-import { COCALC_MINIMAL } from "./fullscreen";
-
 // Load/initialize Redux-based react functionality
 import { redux } from "./app-framework";
 
@@ -23,8 +21,6 @@ import { init as initApp } from "./app/init";
 import { init as initProjects } from "./projects";
 import { init as initFileUse } from "./file-use/init";
 import { init as initWebHooks } from "./webapp-hooks";
-// only enable iframe comms in minimal kiosk mode
-import { init as initIframeComm } from "./iframe-communication";
 import { init as initCrashBanner } from "./crash-banner";
 import { init as initCustomize } from "./customize";
 
@@ -55,9 +51,6 @@ export async function init() {
   runInitializer("file_use", initFileUse);
   runInitializer("webapp_hooks", initWebHooks);
   runInitializer("customize", () => void initCustomize());
-  if (COCALC_MINIMAL) {
-    runInitializer("iframe_communication", initIframeComm);
-  }
   window.addEventListener(
     "beforeunload",
     redux.getActions("page").check_unload,

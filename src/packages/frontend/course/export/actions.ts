@@ -3,12 +3,13 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { replace_all, split } from "@cocalc/util/misc";
+import { replace_all } from "@cocalc/util/misc";
 import { redux } from "@cocalc/frontend/app-framework";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 
 import { CourseActions } from "../actions";
 import { CourseStore } from "../store";
+import { courseExportDir } from "./paths";
 
 export class ExportActions {
   private course_actions: CourseActions;
@@ -26,11 +27,7 @@ export class ExportActions {
   };
 
   private dir = (what: string): string => {
-    // make path more likely to be python-readable...
-    const path = this.get_store().get("course_filename");
-    const p: string = split(replace_all(path, "-", "_")).join("_");
-    const i: number = p.lastIndexOf(".");
-    return `course-exports/${p.slice(0, i)}/${what}`;
+    return courseExportDir(this.get_store().get("course_filename"), what);
   };
 
   private open_file = (path: string): void => {

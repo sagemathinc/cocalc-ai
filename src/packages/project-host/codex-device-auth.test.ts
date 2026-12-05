@@ -4,6 +4,8 @@ const pushSubscriptionAuthToRegistryMock = jest.fn();
 const acquireCodexDeviceAuthLeaseMock = jest.fn();
 const releaseCodexDeviceAuthLeaseMock = jest.fn();
 const spawnCodexInProjectContainerMock = jest.fn();
+const spawnCodexDeviceLoginSeparateMock = jest.fn();
+let mockRuntimeUidState = "keep-id";
 const getProjectMock = jest.fn();
 const resolveSubscriptionStagingHomeMock = jest.fn(
   (accountId: string, sessionId: string) =>
@@ -55,6 +57,18 @@ jest.mock("./codex/codex-project", () => ({
     spawnCodexInProjectContainerMock(...args),
 }));
 
+jest.mock("./codex/codex-device-login-separate", () => ({
+  spawnCodexDeviceLoginSeparate: (...args) =>
+    spawnCodexDeviceLoginSeparateMock(...args),
+}));
+
+jest.mock("@cocalc/project-runner/run/podman-launch", () => ({
+  hostRuntimeUidMode: () => ({
+    configured: mockRuntimeUidState,
+    state: mockRuntimeUidState,
+  }),
+}));
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: any) => void;
@@ -79,7 +93,245 @@ describe("codex device auth", () => {
     releaseCodexDeviceAuthLeaseMock.mockReset().mockResolvedValue(undefined);
     resolveSubscriptionStagingHomeMock.mockClear();
     spawnCodexInProjectContainerMock.mockReset();
+    spawnCodexDeviceLoginSeparateMock.mockReset();
+    mockRuntimeUidState = "keep-id";
     getProjectMock.mockReset().mockReturnValue(undefined);
+  });
+
+  it("keeps the keep-id login exactly as it was (the side container's exec)", async () => {
+    const proc = new FakeProc();
+    spawnCodexInProjectContainerMock.mockResolvedValue({ proc });
+    const { startCodexDeviceAuth } = await import("./codex/codex-device-auth");
+    const started = await startCodexDeviceAuth("project-1", "account-1");
+    expect(spawnCodexInProjectContainerMock.mock.calls).toEqual([
+      [
+        {
+          projectId: "project-1",
+          accountId: "account-1",
+          args: ["login", "--device-auth"],
+          execOnlyEnv: { CODEX_HOME: "/run/cocalc/codex-subscription" },
+          authRuntime: {
+            source: "subscription",
+            contextId: "project-1:account-1",
+            codexHome: `/tmp/codex-account-1/.pending/${started.id}`,
+            env: {},
+          },
+          touchReason: "codex-device-auth",
+          syncSubscriptionAuthOnExit: false,
+        },
+      ],
+    ]);
+    expect(spawnCodexDeviceLoginSeparateMock).not.toHaveBeenCalled();
+    proc.emit("exit", 1, null);
+  });
+
+  describe("on a separate host", () => {
+    // the separate login: the outcome counts only once settled
+    const separateLogin = () => {
+      const settled = deferred<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+      }>();
+      const login = {
+        proc: new FakeProc(),
+        containerName: "sandbox-x-codex-login-1-abcd0123",
+        settled: settled.promise,
+        cancel: jest.fn(),
+      };
+      spawnCodexDeviceLoginSeparateMock.mockResolvedValue(login);
+      return { login, settled };
+    };
+    // the cleanup removes the staging home (real fs, a missing path)
+    const flush = async () => {
+      for (let i = 0; i < 5; i++)
+        await new Promise((resolve) => setTimeout(resolve, 5));
+    };
+    beforeEach(async () => {
+      // earlier tests' cleanups (real fs) finish first
+      await flush();
+      releaseCodexDeviceAuthLeaseMock.mockClear();
+      mockRuntimeUidState = "separate";
+      getProjectMock.mockReturnValue({ run_quota: { network: true } });
+    });
+
+    it("runs the separate login, never the side container", async () => {
+      const { login } = separateLogin();
+      const { startCodexDeviceAuth, getCodexDeviceAuthStatus } =
+        await import("./codex/codex-device-auth");
+      const started = await startCodexDeviceAuth("project-1", "account-1");
+      expect(spawnCodexDeviceLoginSeparateMock).toHaveBeenCalledWith({
+        projectId: "project-1",
+        codexHome: `/tmp/codex-account-1/.pending/${started.id}`,
+      });
+      expect(spawnCodexInProjectContainerMock).not.toHaveBeenCalled();
+      // the device code, live from the run's output
+      login.proc.stdout.emit(
+        "data",
+        "Open https://auth.openai.com/codex/device\nEnter this one-time code\n  ABCD-12345\n",
+      );
+      expect(getCodexDeviceAuthStatus(started.id)).toMatchObject({
+        state: "pending",
+        verificationUrl: "https://auth.openai.com/codex/device",
+        userCode: "ABCD-12345",
+      });
+    });
+
+    it("verifies and publishes only after the run is settled", async () => {
+      const { login, settled } = separateLogin();
+      const verify = jest.fn(async () => undefined);
+      pushSubscriptionAuthToRegistryMock.mockResolvedValue({
+        ok: true,
+        id: "cred-1",
+        created: true,
+      });
+      const { startCodexDeviceAuth, getCodexDeviceAuthStatus } =
+        await import("./codex/codex-device-auth");
+      const started = await startCodexDeviceAuth(
+        "project-1",
+        "account-1",
+        verify,
+      );
+      // the client's exit alone counts for nothing
+      login.proc.emit("exit", 0, null);
+      login.proc.emit("close", 0, null);
+      await flush();
+      expect(verify).not.toHaveBeenCalled();
+      expect(getCodexDeviceAuthStatus(started.id)?.state).toBe("pending");
+
+      settled.resolve({ code: 0, signal: null });
+      await flush();
+      expect(verify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          codexHome: `/tmp/codex-account-1/.pending/${started.id}`,
+        }),
+      );
+      expect(getCodexDeviceAuthStatus(started.id)).toMatchObject({
+        state: "completed",
+        credentialId: "cred-1",
+      });
+      expect(releaseCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("fails, without verifying or publishing, when the run doesn't settle cleanly", async () => {
+      const { settled } = separateLogin();
+      const verify = jest.fn(async () => undefined);
+      const { startCodexDeviceAuth, getCodexDeviceAuthStatus } =
+        await import("./codex/codex-device-auth");
+      const started = await startCodexDeviceAuth(
+        "project-1",
+        "account-1",
+        verify,
+      );
+      settled.reject(new Error("the sign-in's container could not be stopped"));
+      await flush();
+      expect(getCodexDeviceAuthStatus(started.id)).toMatchObject({
+        state: "failed",
+        error:
+          "ChatGPT sign-in could not be completed on this host. Please try again.",
+      });
+      expect(verify).not.toHaveBeenCalled();
+      expect(pushSubscriptionAuthToRegistryMock).not.toHaveBeenCalled();
+      expect(releaseCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("cancel stops the run; cleanup waits until it is settled", async () => {
+      const { login, settled } = separateLogin();
+      const { startCodexDeviceAuth, cancelCodexDeviceAuth } =
+        await import("./codex/codex-device-auth");
+      const started = await startCodexDeviceAuth("project-1", "account-1");
+      expect(cancelCodexDeviceAuth(started.id)).toBe(true);
+      expect(login.cancel).toHaveBeenCalledTimes(1);
+      expect(login.proc.kill).not.toHaveBeenCalled();
+      await flush();
+      expect(releaseCodexDeviceAuthLeaseMock).not.toHaveBeenCalled();
+      settled.resolve({ code: null, signal: "SIGTERM" });
+      await flush();
+      expect(releaseCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("a new sign-in replaces a pending one only once its run is settled", async () => {
+      const first = separateLogin();
+      const { startCodexDeviceAuth, getCodexDeviceAuthStatus } =
+        await import("./codex/codex-device-auth");
+      acquireCodexDeviceAuthLeaseMock
+        .mockReset()
+        .mockResolvedValueOnce("lease-1")
+        .mockResolvedValueOnce("lease-2");
+      const a = await startCodexDeviceAuth("project-1", "account-1");
+      const second = separateLogin();
+      const pendingB = startCodexDeviceAuth("project-1", "account-1");
+      await flush();
+      expect(first.login.cancel).toHaveBeenCalledTimes(1);
+      expect(getCodexDeviceAuthStatus(a.id)?.state).toBe("canceled");
+      // nothing is removed or released while the old run may be alive
+      expect(releaseCodexDeviceAuthLeaseMock).not.toHaveBeenCalled();
+      expect(acquireCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
+
+      first.settled.resolve({ code: null, signal: "SIGTERM" });
+      const b = await pendingB;
+      expect(b.state).toBe("pending");
+      expect(releaseCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
+      expect(releaseCodexDeviceAuthLeaseMock).toHaveBeenCalledWith({
+        projectId: "project-1",
+        accountId: "account-1",
+        leaseId: "lease-1",
+      });
+      expect(
+        releaseCodexDeviceAuthLeaseMock.mock.invocationCallOrder[0],
+      ).toBeLessThan(
+        acquireCodexDeviceAuthLeaseMock.mock.invocationCallOrder[1],
+      );
+      expect(getCodexDeviceAuthStatus(a.id)?.state).toBe("canceled");
+      expect(second.login.cancel).not.toHaveBeenCalled();
+    });
+
+    it("refuses a new sign-in while the replaced run is still stopping", async () => {
+      const first = separateLogin();
+      const { startCodexDeviceAuth, getCodexDeviceAuthStatus } =
+        await import("./codex/codex-device-auth");
+      const a = await startCodexDeviceAuth("project-1", "account-1");
+      jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick"] });
+      try {
+        const pendingB = startCodexDeviceAuth("project-1", "account-1");
+        const outcome = expect(pendingB).rejects.toThrow(
+          "The previous ChatGPT sign-in is still stopping",
+        );
+        await jest.advanceTimersByTimeAsync(30_000);
+        await outcome;
+      } finally {
+        jest.useRealTimers();
+      }
+      expect(spawnCodexDeviceLoginSeparateMock).toHaveBeenCalledTimes(1);
+      expect(releaseCodexDeviceAuthLeaseMock).not.toHaveBeenCalled();
+      expect(getCodexDeviceAuthStatus(a.id)?.state).toBe("canceled");
+      // cleaned up once the run is settled
+      first.settled.resolve({ code: null, signal: "SIGTERM" });
+      await flush();
+      expect(releaseCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("refuses a project whose network access is unknown", async () => {
+      getProjectMock.mockReturnValue(undefined);
+      const { startCodexDeviceAuth, CODEX_DEVICE_AUTH_NO_INTERNET_ERROR } =
+        await import("./codex/codex-device-auth");
+      await expect(
+        startCodexDeviceAuth("project-1", "account-1"),
+      ).rejects.toThrow(CODEX_DEVICE_AUTH_NO_INTERNET_ERROR);
+      expect(acquireCodexDeviceAuthLeaseMock).not.toHaveBeenCalled();
+      expect(spawnCodexDeviceLoginSeparateMock).not.toHaveBeenCalled();
+    });
+
+    it("releases the lease when the separate login can't start", async () => {
+      spawnCodexDeviceLoginSeparateMock.mockRejectedValue(
+        new Error("runtime-digest"),
+      );
+      const { startCodexDeviceAuth } =
+        await import("./codex/codex-device-auth");
+      await expect(
+        startCodexDeviceAuth("project-1", "account-1"),
+      ).rejects.toThrow("runtime-digest");
+      expect(releaseCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("refuses device login in a project without internet access", async () => {
@@ -245,6 +497,32 @@ describe("codex device auth", () => {
       state: "failed",
       syncedToRegistry: false,
       syncError: "unable to sync credentials to central registry",
+      error:
+        "ChatGPT sign-in succeeded, but CoCalc could not save the credential. Please try signing in again.",
+    });
+  });
+
+  it("shows the hub's reason when it refuses to save the credential", async () => {
+    const proc = new FakeProc();
+    spawnCodexInProjectContainerMock.mockResolvedValue({ proc });
+    pushSubscriptionAuthToRegistryMock.mockResolvedValue({
+      ok: false,
+      reason: "account_mismatch",
+      error:
+        "this sign-in is for a different ChatGPT account or workspace than the subscription being reconnected; sign in to that one, or add a new subscription",
+    });
+    const { startCodexDeviceAuth, getCodexDeviceAuthStatus } =
+      await import("./codex/codex-device-auth");
+
+    const started = await startCodexDeviceAuth("project-3", "account-3");
+    proc.emit("exit", 0, null);
+    await Promise.resolve();
+
+    expect(getCodexDeviceAuthStatus(started.id)).toMatchObject({
+      state: "failed",
+      syncedToRegistry: false,
+      error:
+        "ChatGPT sign-in succeeded, but CoCalc could not save the credential: this sign-in is for a different ChatGPT account or workspace than the subscription being reconnected; sign in to that one, or add a new subscription",
     });
   });
 

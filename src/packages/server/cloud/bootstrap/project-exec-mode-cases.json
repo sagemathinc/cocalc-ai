@@ -1,0 +1,206 @@
+[
+  {
+    "name": "no files",
+    "base": null,
+    "local": null,
+    "mode": "keep-id"
+  },
+  {
+    "name": "unset in both",
+    "base": "OTHER=1\n",
+    "local": "OTHER=2\n",
+    "mode": "keep-id"
+  },
+  {
+    "name": "local separate",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "separate"
+  },
+  {
+    "name": "base separate only",
+    "base": "COCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "local": null,
+    "mode": "separate"
+  },
+  {
+    "name": "local keep-id wins over base separate",
+    "base": "COCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=keep-id\n",
+    "mode": "keep-id"
+  },
+  {
+    "name": "local empty wins over base separate",
+    "base": "COCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=\n",
+    "mode": "keep-id"
+  },
+  {
+    "name": "double quotes",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=\"separate\"\n",
+    "mode": "separate"
+  },
+  {
+    "name": "single quotes",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE='separate'\n",
+    "mode": "separate"
+  },
+  {
+    "name": "one quote only",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=\"separate\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "a lone quote is empty",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=\"\n",
+    "mode": "keep-id"
+  },
+  {
+    "name": "leading and trailing spaces",
+    "base": null,
+    "local": "   COCALC_PROJECT_RUNTIME_UID_MODE =  separate  \n",
+    "mode": "separate"
+  },
+  {
+    "name": "tab and CRLF",
+    "base": null,
+    "local": "\tCOCALC_PROJECT_RUNTIME_UID_MODE=separate\r\n",
+    "mode": "separate"
+  },
+  {
+    "name": "export prefix is not the key",
+    "base": null,
+    "local": "export COCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "keep-id"
+  },
+  {
+    "name": "commented out",
+    "base": null,
+    "local": "# COCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "keep-id"
+  },
+  {
+    "name": "duplicates: the last wins",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=separate\nCOCALC_PROJECT_RUNTIME_UID_MODE=keep-id\n",
+    "mode": "keep-id"
+  },
+  {
+    "name": "duplicates: the last wins (2)",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=keep-id\nCOCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "separate"
+  },
+  {
+    "name": "a typo",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=separte\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "uppercase value",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=SEPARATE\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "quotes inside",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=sep'arate\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "value with spaces inside",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=separate now\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "no trailing newline",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=separate",
+    "mode": "separate"
+  },
+  {
+    "name": "a similar key",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE_X=separate\n",
+    "mode": "keep-id"
+  },
+  {
+    "name": "NBSP before the key",
+    "base": null,
+    "local": "\u00a0COCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "NBSP after the value",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=separate\u00a0\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "em space before the key",
+    "base": null,
+    "local": "\u2003COCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "BOM before the key",
+    "base": null,
+    "local": "\ufeffCOCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "ideographic space around =",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE\u3000=\u3000separate\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "vertical tab on the key line",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=separate\u000b\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "a bad base line wins over a good local",
+    "base": "\u00a0COCALC_PROJECT_RUNTIME_UID_MODE=keep-id\n",
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "non-ASCII on another line is fine",
+    "base": null,
+    "local": "OTHER=\u00e9\nCOCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "separate"
+  },
+  {
+    "name": "NBSP on a commented key line",
+    "base": null,
+    "local": "# \u00a0COCALC_PROJECT_RUNTIME_UID_MODE=separate\nCOCALC_PROJECT_RUNTIME_UID_MODE=keep-id\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "a NUL byte on the key line",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE=separate\u0000\n",
+    "mode": "invalid"
+  },
+  {
+    "name": "a key line without = is skipped (both sides)",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE separate\n",
+    "mode": "keep-id"
+  },
+  {
+    "name": "a key line without = does not hide a later assignment",
+    "base": null,
+    "local": "COCALC_PROJECT_RUNTIME_UID_MODE keep-id\nCOCALC_PROJECT_RUNTIME_UID_MODE=separate\n",
+    "mode": "separate"
+  }
+]

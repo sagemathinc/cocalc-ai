@@ -13,5 +13,6 @@ main/10-configure-podman.py
 main/11-fetch-master-conat-token.py
 main/12-point-link-at.py
 main/13-set-root-node-bind-service-capability.py
+main/13a-install-project-exec.py
 main/14-configure-runtime-sudoers.py
 main/15-changed-fingerprint-parts.py

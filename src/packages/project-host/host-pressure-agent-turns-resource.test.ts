@@ -127,6 +127,11 @@ async function run(m: any, read: () => AgentTurnRead) {
     refreshMetrics: async () => m,
     getCurrentMetrics: () => m,
     stopProject,
+    // At controller start, without cgroup memory readings (the old
+    // count limits apply).
+    restartGraceMs: 0,
+    readProjectMemory: async () => ({ ok: false, bytes: new Map() }),
+    readMemoryStall: async () => undefined,
     readAgentTurns: read,
   });
   try {
