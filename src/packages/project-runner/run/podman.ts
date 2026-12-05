@@ -60,7 +60,9 @@ import { type RestoreMode } from "@cocalc/conat/files/file-server";
 import { basename, join, relative, isAbsolute } from "node:path";
 import {
   detachLeftovers as detachRootfsLeftovers,
+  heldLeases as heldRootfsLeases,
   mount as mountRootFs,
+  unmount as unmountRootFs,
   unmountAll as unmountAllRootFs,
 } from "./rootfs";
 import { type ProjectState } from "@cocalc/conat/project/runner/state";
@@ -105,9 +107,11 @@ import { resolveSharedScratchMount } from "./shared-scratch";
 import {
   gcProjectViews,
   hardenProjectDataRoot,
+  mountedProjectViewKinds,
   mountProjectView,
   noteRuntimeUidModeStatus,
   projectHasViews,
+  projectViewCurrent,
   projectViewPath,
   projectViewSource,
   PROJECT_VIEW_ROOT,
@@ -266,12 +270,35 @@ export function projectBrowserRunHostPath(project_id: string): string {
 
 async function prepareProjectBrowserRunHostPath(
   project_id: string,
+  // its view is mounted (shared with a running sandbox): empty the dir the
+  // view shows instead of making a new one
+  { inPlace = false }: { inPlace?: boolean } = {},
 ): Promise<string> {
   const path = projectBrowserRunHostPath(project_id);
+  if (inPlace) {
+    await emptyDirInPlace(path);
+    return path;
+  }
   await mkdir(PROJECT_BROWSER_RUN_HOST_ROOT, { recursive: true, mode: 0o711 });
   await rm(path, { recursive: true, force: true });
   await mkdir(path, { mode: 0o700 });
   return path;
+}
+
+/**
+ * Remove everything in the directory path (a daemon-owned runtime dir, never
+ * a symlink), keeping the directory itself: a view mounted from it keeps
+ * showing it. rm never follows a symlink it removes.
+ */
+export async function emptyDirInPlace(path: string): Promise<void> {
+  const info = await lstat(path);
+  if (!info.isDirectory() || info.isSymbolicLink()) {
+    throw Error(`${path} is not a directory`);
+  }
+  for (const name of await readdir(path)) {
+    await rm(join(path, name), { recursive: true, force: true });
+  }
+  await chmod(path, 0o700);
 }
 
 async function cleanupProjectBrowserRunHostPath(project_id: string) {
@@ -465,13 +492,25 @@ export async function cleanupStaleProjectContainers(): Promise<void> {
 export async function writeProjectSecretsHostPath({
   project_id,
   secrets,
+  inPlace = false,
 }: {
   project_id: string;
   secrets?: Record<string, string>;
+  // its view is mounted (shared with a running sandbox): fill the dir the
+  // view shows instead of replacing it
+  inPlace?: boolean;
 }): Promise<string> {
   const path = projectSecretsHostPath(project_id);
   await mkdir(PROJECT_SECRETS_HOST_ROOT, { recursive: true, mode: 0o700 });
   await chmod(PROJECT_SECRETS_HOST_ROOT, 0o700);
+  if (inPlace) {
+    const info = await lstat(path);
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      throw new Error("project secrets runtime path is unavailable");
+    }
+    await syncProjectSecretsInPlace(path, secrets ?? {});
+    return path;
+  }
   const tmpPath = await mkdtemp(join(PROJECT_SECRETS_HOST_ROOT, ".tmp-"));
   try {
     await chmod(tmpPath, 0o700);
@@ -536,37 +575,46 @@ export async function refreshProjectSecretsHostPath({
       throw new Error("running project secrets mount identity mismatch");
     }
 
-    const staging = await mkdtemp(join(PROJECT_SECRETS_HOST_ROOT, ".sync-"));
-    try {
-      await chmod(staging, 0o700);
-      const normalized = new Map<string, string>();
-      for (const [rawName, value] of Object.entries(secrets)) {
-        const name = normalizeProjectSecretName(rawName);
-        normalized.set(name, value);
-        const file = join(staging, name);
-        await writeFile(file, value, { mode: 0o400, flag: "wx" });
-        await chmod(file, 0o400);
-      }
-      for (const name of [...normalized.keys()].sort()) {
-        await rename(join(staging, name), join(path, name));
-        await chmod(join(path, name), 0o400);
-      }
-      const keep = new Set(normalized.keys());
-      for (const entry of await readdir(path, { withFileTypes: true })) {
-        const name = normalizeProjectSecretName(entry.name);
-        if (!entry.isFile() || entry.isSymbolicLink()) {
-          throw new Error("unexpected entry in project secrets runtime path");
-        }
-        if (!keep.has(name)) {
-          await rm(join(path, name), { force: true });
-        }
-      }
-      await chmod(path, 0o700);
-      return "updated_live";
-    } finally {
-      await rm(staging, { recursive: true, force: true }).catch(() => {});
-    }
+    await syncProjectSecretsInPlace(path, secrets);
+    return "updated_live";
   });
+}
+
+// Make the secrets dir at path hold exactly secrets, keeping the dir itself
+// (a running container, or a view, shows that dir).
+async function syncProjectSecretsInPlace(
+  path: string,
+  secrets: Record<string, string>,
+): Promise<void> {
+  const staging = await mkdtemp(join(PROJECT_SECRETS_HOST_ROOT, ".sync-"));
+  try {
+    await chmod(staging, 0o700);
+    const normalized = new Map<string, string>();
+    for (const [rawName, value] of Object.entries(secrets)) {
+      const name = normalizeProjectSecretName(rawName);
+      normalized.set(name, value);
+      const file = join(staging, name);
+      await writeFile(file, value, { mode: 0o400, flag: "wx" });
+      await chmod(file, 0o400);
+    }
+    for (const name of [...normalized.keys()].sort()) {
+      await rename(join(staging, name), join(path, name));
+      await chmod(join(path, name), 0o400);
+    }
+    const keep = new Set(normalized.keys());
+    for (const entry of await readdir(path, { withFileTypes: true })) {
+      const name = normalizeProjectSecretName(entry.name);
+      if (!entry.isFile() || entry.isSymbolicLink()) {
+        throw new Error("unexpected entry in project secrets runtime path");
+      }
+      if (!keep.has(name)) {
+        await rm(join(path, name), { force: true });
+      }
+    }
+    await chmod(path, 0o700);
+  } finally {
+    await rm(staging, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export function redactConfigurationForLog(
@@ -2272,7 +2320,7 @@ async function umountViewsIfAny(project_id: string): Promise<void> {
  * view sources; otherwise keep-id with the reason, which the launch gate
  * (podman-launch.ts) refuses on a host configured for separate.
  */
-async function separateIdentityForStart({
+export async function separateIdentityForStart({
   project_id,
   home,
   scratch,
@@ -2325,19 +2373,34 @@ async function separateIdentityForStart({
   };
 }
 
+const SHARED_VIEW_STALE =
+  "a running sandbox of this project still uses its earlier files; try again when it ends";
+
 async function projectMountSources({
   project_id,
   separate,
   sources,
+  shared,
 }: {
   project_id: string;
   separate?: { uid: number };
   sources: Partial<Record<ProjectViewKind, string>>;
+  // views already mounted and shared with a running sandbox: reused (they
+  // must still show their sources), never mounted again (the helper
+  // refuses a view that is already mounted)
+  shared?: ReadonlySet<ProjectViewKind>;
 }): Promise<Partial<Record<ProjectViewKind, string>>> {
   if (separate == null) return sources;
   const views: Partial<Record<ProjectViewKind, string>> = {};
   for (const kind of Object.keys(sources) as ProjectViewKind[]) {
     if (sources[kind] == null) continue;
+    if (shared?.has(kind)) {
+      if (!(await projectViewCurrent(project_id, kind, separate.uid))) {
+        throw Error(SHARED_VIEW_STALE);
+      }
+      views[kind] = projectViewPath(project_id, kind);
+      continue;
+    }
     views[kind] = await mountProjectView({
       project_id,
       kind,
@@ -2369,6 +2432,8 @@ async function startUnlocked(
   const timings = createPhaseTimingRecorder();
   const totalStarted = Date.now();
   const mountedHere = { rootfs: false, views: false };
+  // the views a running sandbox shares with this start (separate only)
+  let sharedViews: Set<ProjectViewKind> | undefined;
   try {
     starting.add(project_id);
     report({ type: "start-project", progress: 0 });
@@ -2496,9 +2561,17 @@ async function startUnlocked(
       await timings.measure("prepare_separate_runtime", async () => {
         // Every separate start re-applies the data root's hardening, and
         // takes down views a crashed earlier start may have left behind
-        // (with the rootfs, whose idmapped upper is one of them).
+        // (with the rootfs, whose idmapped upper is one of them). Views and
+        // a rootfs that a running sandbox of this project holds (counted
+        // under this lifecycle lock, see acquireSeparateSandbox) are shared
+        // instead: reused, and never taken down by this start.
         await hardenProjectDataRoot();
-        if (await projectHasViews(project_id)) {
+        if (sandboxHolderCount(project_id) > 0) {
+          sharedViews = mountedProjectViewKinds(
+            project_id,
+            await readMountinfo(),
+          );
+        } else if (await projectHasViews(project_id)) {
           // proof and detach in one step under the rootfs lock
           await detachRootfsLeftovers(project_id, {
             proveUnused: async () => await projectContainersGone(project_id),
@@ -2679,11 +2752,15 @@ async function startUnlocked(
         await writeProjectSecretsHostPath({
           project_id,
           secrets: config?.secrets,
+          inPlace: sharedViews?.has("secrets"),
         }),
     );
     const browserRunPath = await timings.measure(
       "prepare_browser_run_dir",
-      async () => await prepareProjectBrowserRunHostPath(project_id),
+      async () =>
+        await prepareProjectBrowserRunHostPath(project_id, {
+          inPlace: sharedViews?.has("browser-run"),
+        }),
     );
     // The container's view of each dir: the dir itself (keep-id), or its
     // idmapped view (separate), so files on disk keep the runtime user as
@@ -2701,6 +2778,7 @@ async function startUnlocked(
             secrets: projectSecretsPath,
             "browser-run": browserRunPath,
           },
+          shared: sharedViews,
         }),
     );
     const configuredSshPort =
@@ -3049,8 +3127,17 @@ async function startUnlocked(
     };
   } catch (err) {
     // Undo only what this start mounted: a start refused because the rootfs
-    // or the views may still be in use must not take them down itself.
-    if (mountedHere.rootfs) {
+    // or the views may still be in use must not take them down itself. While
+    // a sandbox shares them, only this start's own rootfs lease goes.
+    const sandboxShares = sharedViews != null;
+    if (mountedHere.rootfs && sandboxShares) {
+      await unmountRootFs(project_id).catch((unmountErr) => {
+        logger.warn("start: failed to release rootfs after startup error", {
+          project_id,
+          err: `${unmountErr}`,
+        });
+      });
+    } else if (mountedHere.rootfs) {
       await unmountAllRootFs(project_id).catch((unmountErr) => {
         logger.warn("start: failed to unmount rootfs after startup error", {
           project_id,
@@ -3058,7 +3145,7 @@ async function startUnlocked(
         });
       });
     }
-    if (mountedHere.views) {
+    if (mountedHere.views && !sandboxShares) {
       await umountViewsIfAny(project_id).catch((unmountErr) => {
         logger.warn(
           "start: failed to unmount project views after startup error",
@@ -3069,7 +3156,11 @@ async function startUnlocked(
         );
       });
     }
-    await cleanupProjectSecretsHostPath(project_id).catch((cleanupErr) => {
+    await (
+      sandboxShares && sharedViews!.has("secrets")
+        ? emptyDirInPlace(projectSecretsHostPath(project_id))
+        : cleanupProjectSecretsHostPath(project_id)
+    ).catch((cleanupErr) => {
       logger.warn("start: failed to clean up project secrets after error", {
         project_id,
         err: `${cleanupErr}`,
@@ -3199,17 +3290,43 @@ async function stopUnlocked({ project_id }: { project_id: string }) {
       // unmount while holding the project lifecycle lock. A quick restart can
       // cancel the delayed disposal and reuse the image-validated mount;
       // otherwise the lease manager detaches it after its grace period.
+      let sandboxHolds = false;
       if (await projectHasViews(project_id)) {
-        // Separate runtime uid: the rootfs's idmapped upper is one of the
-        // project's views, so the rootfs goes now (no quick-restart reuse),
-        // then the views, before their sources are removed below.
-        await unmountAllRootFs(project_id, { immediate: true });
-        await umountProjectViews(project_id);
+        sandboxHolds = await sandboxesHoldViews(project_id);
+        if (sandboxHolds) {
+          // A sandbox of this project still runs on the views and the
+          // rootfs: only the project container's own rootfs lease goes
+          // (never one a sandbox holds); the last sandbox takes them down
+          // (releaseSeparateSandbox).
+          if (heldRootfsLeases(project_id) > sandboxHolderCount(project_id)) {
+            await unmountRootFs(project_id, { immediate: false });
+          }
+        } else {
+          // Separate runtime uid: the rootfs's idmapped upper is one of the
+          // project's views, so the rootfs goes now (no quick-restart
+          // reuse), then the views, before their sources are removed below.
+          await unmountAllRootFs(project_id, { immediate: true });
+          await umountProjectViews(project_id);
+        }
       } else {
         await unmountAllRootFs(project_id, { immediate: false });
       }
-      await cleanupProjectSecretsHostPath(project_id);
-      await cleanupProjectBrowserRunHostPath(project_id);
+      if (sandboxHolds) {
+        // their views stay mounted: empty the dirs they show, keep the dirs
+        await emptyDirInPlace(projectSecretsHostPath(project_id)).catch(
+          (err) => {
+            if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+          },
+        );
+        await emptyDirInPlace(projectBrowserRunHostPath(project_id)).catch(
+          (err) => {
+            if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+          },
+        );
+      } else {
+        await cleanupProjectSecretsHostPath(project_id);
+        await cleanupProjectBrowserRunHostPath(project_id);
+      }
       // Never report a stop whose processes are not known to be gone.
       await cleanupProjectCgroup(project_id).catch((err) => {
         throw Error(`the project container stopped, but ${err.message}`);
@@ -3220,6 +3337,210 @@ async function stopUnlocked({ project_id }: { project_id: string }) {
     }
   } finally {
     stopping.delete(project_id);
+  }
+}
+
+/*
+The ephemeral sandbox runs of a separate host (sandbox-exec.ts useEphemeral)
+run on the project's own views and idmapped rootfs, shared with the project
+container. Their holders are counted here, in memory, and every change of
+the count, like every start and stop, runs under the project's lifecycle
+lock, so the start, the stop and the sandboxes see one consistent state:
+
+- a sandbox mounts the views it needs that aren't mounted (the helper refuses
+  one that is), takes a rootfs lease and counts itself;
+- a stop while sandboxes run takes down nothing they use: it releases only
+  the container's own rootfs lease and empties the secrets and browser-run
+  dirs in place (their views stay mounted);
+- a start while sandboxes run reuses the mounted views (each must still show
+  its source) and the rootfs, mounting only what is missing;
+- the last sandbox to end, when none of the project's containers is alive
+  (the project container included: projectContainersGone, any doubt is
+  "alive"), takes down the rootfs (now: its idmapped upper is a view), the
+  views and the runtime dirs the stop kept.
+
+The count lives in this daemon only. After a restart it is zero while a
+sandbox launched before it may still run (at daemon startup on a separate
+host, runtime-uid-monitor.ts removes leftover sandbox containers). Before
+taking views down, a stop also asks Podman for live sandbox containers of the
+project; a start in that window is refused by its proof that nothing uses
+the leftovers. What remains: a stop after a restart, racing a sandbox Podman
+doesn't list yet, could take the views from under it. The sandbox then loses
+its files; it never gains access to anything.
+*/
+const sandboxHolders = new Map<string, number>();
+
+/** The sandbox runs holding the project's views now (this daemon's count). */
+export function sandboxHolderCount(project_id: string): number {
+  return sandboxHolders.get(project_id) ?? 0;
+}
+
+// Live sandbox containers of the project, as Podman lists them: for the case
+// the in-memory count can't know (a daemon restart). Any doubt answers true.
+async function sandboxesHoldViews(project_id: string): Promise<boolean> {
+  if (sandboxHolderCount(project_id) > 0) return true;
+  try {
+    const { stdout } = await podman(
+      [
+        "ps",
+        "--filter",
+        `name=^sandbox-${project_id}-`,
+        "--format",
+        "{{.Names}}|{{.State}}",
+      ],
+      { timeout: 30 },
+    );
+    for (const line of `${stdout ?? ""}`.split("\n")) {
+      const [name, state] = line.trim().split("|");
+      if (!name?.startsWith(`sandbox-${project_id}-`)) continue;
+      if (!CONTAINER_STATES_AT_REST.has(`${state ?? ""}`.trim().toLowerCase()))
+        return true;
+    }
+    return false;
+  } catch (err) {
+    logger.warn("stop: could not list sandbox containers; keeping views", {
+      project_id,
+      err: `${err}`,
+    });
+    return true;
+  }
+}
+
+export interface SeparateSandboxRuntime {
+  rootfs: string;
+  views: { home: string; scratch?: string };
+}
+
+/**
+ * A sandbox run's share of the project's views and rootfs (see above):
+ * mounts what is missing, takes a rootfs lease and counts the holder. Every
+ * successful call must be followed by releaseSeparateSandbox.
+ */
+export async function acquireSeparateSandbox({
+  project_id,
+  home,
+  scratch,
+  image,
+  uid,
+}: {
+  project_id: string;
+  home: string;
+  // mount scratch's view too (the run's /tmp)
+  scratch?: boolean;
+  image: string;
+  uid: number;
+}): Promise<SeparateSandboxRuntime> {
+  if (!isValidUUID(project_id)) throw Error("invalid project id");
+  return await withProjectLifecycleLock(project_id, async () => {
+    const kinds: ProjectViewKind[] = scratch ? ["home", "scratch"] : ["home"];
+    const holders = sandboxHolderCount(project_id);
+    let mounted = mountedProjectViewKinds(project_id, await readMountinfo());
+    const stale: ProjectViewKind[] = [];
+    for (const kind of kinds) {
+      if (
+        mounted.has(kind) &&
+        !(await projectViewCurrent(project_id, kind, uid))
+      )
+        stale.push(kind);
+    }
+    if (stale.length > 0) {
+      // leftovers (a crash, a run before a daemon restart): taken down only
+      // with the start's proof that nothing uses them
+      if (holders > 0) throw Error(SHARED_VIEW_STALE);
+      await detachRootfsLeftovers(project_id, {
+        proveUnused: async () => await projectContainersGone(project_id),
+        alsoDetach: async () => await umountProjectViews(project_id),
+      });
+      mounted = new Set();
+    }
+    const views: Partial<Record<ProjectViewKind, string>> = {};
+    try {
+      for (const kind of kinds) {
+        views[kind] = mounted.has(kind)
+          ? projectViewPath(project_id, kind)
+          : await mountProjectView({ project_id, kind, uid });
+      }
+      const lease = async () =>
+        await mountRootFs({
+          project_id,
+          home,
+          config: { image },
+          idmapUid: uid,
+        });
+      if (
+        holders === 0 &&
+        heldRootfsLeases(project_id) === 0 &&
+        (await state(project_id, true)) === "running"
+      ) {
+        // The project's container runs from before a daemon restart, so its
+        // start's rootfs lease is not in this daemon: take it again for it
+        // (its stop gives it back). Else this run's release would leave no
+        // holder, and the rootfs would be detached under the container.
+        await lease();
+      }
+      const rootfs = await lease();
+      sandboxHolders.set(project_id, holders + 1);
+      return {
+        rootfs,
+        views: {
+          home: views.home!,
+          ...(scratch ? { scratch: views.scratch! } : {}),
+        },
+      };
+    } catch (err) {
+      if (holders === 0) await takeDownSeparateRuntimeIfUnused(project_id);
+      throw err;
+    }
+  });
+}
+
+/** The end of a sandbox run (always, after acquireSeparateSandbox): gives
+ * its rootfs lease back; the last one takes the views down if nothing else
+ * uses them. Never throws. */
+export async function releaseSeparateSandbox(
+  project_id: string,
+): Promise<void> {
+  await withProjectLifecycleLock(project_id, async () => {
+    await unmountRootFs(project_id).catch((err) =>
+      logger.warn("sandbox: releasing the rootfs failed", {
+        project_id,
+        err: `${err}`,
+      }),
+    );
+    const holders = Math.max(0, sandboxHolderCount(project_id) - 1);
+    if (holders > 0) {
+      sandboxHolders.set(project_id, holders);
+      return;
+    }
+    sandboxHolders.delete(project_id);
+    await takeDownSeparateRuntimeIfUnused(project_id);
+  });
+}
+
+// Under the lifecycle lock with no sandbox holder: the rootfs (now: its
+// idmapped upper is a view), then the views, then the runtime dirs a stop
+// kept for them, only if none of the project's containers is alive.
+async function takeDownSeparateRuntimeIfUnused(project_id: string) {
+  let gone = false;
+  try {
+    gone = await projectContainersGone(project_id);
+  } catch (err) {
+    logger.warn("sandbox: could not prove the project's views unused", {
+      project_id,
+      err: `${err}`,
+    });
+  }
+  if (!gone) return;
+  try {
+    await unmountAllRootFs(project_id, { immediate: true });
+    await umountViewsIfAny(project_id);
+    await cleanupProjectSecretsHostPath(project_id);
+    await cleanupProjectBrowserRunHostPath(project_id);
+  } catch (err) {
+    logger.warn("sandbox: taking down the project's views failed", {
+      project_id,
+      err: `${err}`,
+    });
   }
 }
 

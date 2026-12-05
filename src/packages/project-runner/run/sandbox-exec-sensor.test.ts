@@ -214,4 +214,133 @@ describe("sandboxExec for sensors", () => {
     });
     expect(execFileMock).toHaveBeenCalledTimes(1);
   });
+
+  // A keep-id host: the whole argv of an ephemeral run, exactly as before
+  // the separate sandbox (the golden arrays were taken from that code). The
+  // handoff flag of a mount changes nothing here.
+  describe("keep-id argv is byte-identical", () => {
+    const run = async (opts: any) => {
+      execFileMock.mockClear();
+      await sandboxExec({ project_id: PROJECT, ...opts });
+      const args = [...(execFileMock.mock.calls[0][1] as string[])];
+      const i = args.indexOf("--name");
+      args[i + 1] = args[i + 1].replace(/-\d+-[0-9a-f]{8}$/, "-NAME");
+      return args;
+    };
+    const MOUNTS = {
+      home: "--mount=type=bind,source=/projects/p/home,target=/home/user,rw",
+      scratch: "--mount=type=bind,source=/scratch/p,target=/tmp,rw",
+    };
+    const ENV = [
+      "-e",
+      "PATH=/home/user/bin:/usr/bin",
+      "-e",
+      "CONAT_SERVER=http://169.254.1.2:9102",
+    ];
+    const HEAD = [
+      "run",
+      "--cgroups=disabled",
+      "--rm",
+      "-i",
+      "--userns=keep-id:uid=2001,gid=2001",
+      "--user",
+      "2001:2001",
+    ];
+    const NET = [
+      "--network=pasta",
+      "--add-host",
+      "host.containers.internal:169.254.1.2",
+    ];
+
+    it("a sensor run", async () => {
+      for (const handoff of [undefined, true]) {
+        expect(
+          await run({
+            script: "",
+            useEphemeral: true,
+            argv: ["/bin/bash", "-lc", "true"],
+            image: "hub-record-image:1",
+            cwd: "/home/user/work",
+            env: { COCALC_SENSOR_ID: "s" },
+            extraMounts: [
+              {
+                source: "/host/run",
+                target: "/run/cocalc-sensor",
+                readOnly: true,
+                ...(handoff ? { handoff } : {}),
+              },
+            ],
+            tmpfs: ["/tmp", "/home/user/.local/share/cocalc/runtime"],
+            noNewPrivileges: true,
+            pathPrefix: ["/run/cocalc-sensor/cli/bin"],
+          }),
+        ).toEqual([
+          ...HEAD,
+          ...NET,
+          "--workdir",
+          "/home/user/work",
+          "-e",
+          "PATH=/run/cocalc-sensor/cli/bin:/home/user/bin:/usr/bin",
+          "-e",
+          "CONAT_SERVER=http://169.254.1.2:9102",
+          "-e",
+          "COCALC_SENSOR_ID=s",
+          MOUNTS.home,
+          "--tmpfs",
+          "/tmp",
+          "--tmpfs",
+          "/home/user/.local/share/cocalc/runtime",
+          "--mount=type=bind,source=/host/run,target=/run/cocalc-sensor,ro",
+          "--security-opt=no-new-privileges",
+          "--name",
+          `sandbox-${PROJECT}-NAME`,
+          "--rootfs",
+          "/roots/project",
+          "/bin/bash",
+          "-lc",
+          "true",
+        ]);
+      }
+    });
+
+    it("an agent's container command (scratch as /tmp, no network)", async () => {
+      expect(
+        await run({ script: "ls", useEphemeral: true, cwd: "work" }),
+      ).toEqual([
+        ...HEAD,
+        ...NET,
+        "--workdir",
+        "/home/user/work",
+        ...ENV,
+        MOUNTS.home,
+        MOUNTS.scratch,
+        "--name",
+        `sandbox-${PROJECT}-NAME`,
+        "--rootfs",
+        "/roots/project",
+        "/bin/bash",
+        "-lc",
+        "ls",
+      ]);
+      expect(
+        await run({ script: "ls", useEphemeral: true, noNetwork: true }),
+      ).toEqual([
+        ...HEAD,
+        "--workdir",
+        "/home/user",
+        ...ENV.slice(0, 2),
+        "-e",
+        "CONAT_SERVER=http://host.containers.internal:9102",
+        MOUNTS.home,
+        MOUNTS.scratch,
+        "--name",
+        `sandbox-${PROJECT}-NAME`,
+        "--rootfs",
+        "/roots/project",
+        "/bin/bash",
+        "-lc",
+        "ls",
+      ]);
+    });
+  });
 });

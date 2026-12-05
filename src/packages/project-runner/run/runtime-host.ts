@@ -538,6 +538,52 @@ export async function umountProjectViews(project_id: string): Promise<void> {
   await storageHelper(["project-view", "umount", project_id]);
 }
 
+const PROJECT_VIEW_KINDS: readonly ProjectViewKind[] = [
+  "home",
+  "scratch",
+  "browser-run",
+  "secrets",
+];
+
+/** The project's views mounted now (mountinfo): the helper's `project-view
+ * mount` refuses a kind that is already mounted, so a caller that shares
+ * them mounts only the missing ones. */
+export function mountedProjectViewKinds(
+  project_id: string,
+  mountinfo: string,
+): Set<ProjectViewKind> {
+  const mounted = new Set(parseMountinfo(mountinfo).map((m) => m.mountpoint));
+  return new Set(
+    PROJECT_VIEW_KINDS.filter((kind) =>
+      mounted.has(projectViewPath(project_id, kind)),
+    ),
+  );
+}
+
+/**
+ * Whether a mounted view still shows its source: the same inode (an
+ * idmapped bind mount keeps the source's device and inode; a source removed
+ * and made again is another), and the runtime user's files shown as uid.
+ * Read with lstat only (the daemon may stat, never enter, a view); any
+ * doubt answers false.
+ */
+export async function projectViewCurrent(
+  project_id: string,
+  kind: ProjectViewKind,
+  uid: number,
+): Promise<boolean> {
+  try {
+    const view = await lstat(projectViewPath(project_id, kind));
+    const source = await lstat(projectViewSource(project_id, kind));
+    if (!view.isDirectory() || !source.isDirectory()) return false;
+    if (view.dev !== source.dev || view.ino !== source.ino) return false;
+    const runtimeUid = process.getuid?.();
+    return source.uid === runtimeUid ? view.uid === uid : true;
+  } catch {
+    return false;
+  }
+}
+
 export async function projectHasViews(project_id: string): Promise<boolean> {
   const prefix = join(PROJECT_VIEW_ROOT, project_id) + "/";
   try {

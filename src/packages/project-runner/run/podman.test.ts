@@ -97,10 +97,14 @@ jest.mock("./filesystem", () => ({
   setQuota: jest.fn(),
 }));
 
-const mockDetachLeftovers = jest.fn(async () => {});
+const mockDetachLeftovers = jest.fn(async (..._args: any[]) => {});
+const mockUnmountOne = jest.fn(async (..._args: any[]) => {});
+const mockHeldLeases = jest.fn((..._args: any[]) => 0);
 jest.mock("./rootfs", () => ({
   detachLeftovers: (...args: any[]) => mockDetachLeftovers(...args),
+  heldLeases: (...args: any[]) => mockHeldLeases(...args),
   mount: jest.fn(),
+  unmount: (...args: any[]) => mockUnmountOne(...args),
   unmountAll: (...args: any[]) => mockUnmountAll(...args),
 }));
 
@@ -113,6 +117,7 @@ const mockMountProjectView = jest.fn();
 const mockHardenProjectDataRoot = jest.fn(async () => {});
 const mockProjectHasViews = jest.fn(async () => false);
 const mockUmountProjectViews = jest.fn(async () => {});
+const mockViewCurrent = jest.fn(async (..._args: any[]) => true);
 
 // the runtime uid monitor reads the real /proc: not in these tests
 // The pinned-runtime checks read the host's files and /proc: here they are
@@ -145,6 +150,7 @@ jest.mock("./runtime-host", () => {
       mockHardenProjectDataRoot(...args),
     projectHasViews: (...args: any[]) => mockProjectHasViews(...args),
     umountProjectViews: (...args: any[]) => mockUmountProjectViews(...args),
+    projectViewCurrent: (...args: any[]) => mockViewCurrent(...args),
   };
 });
 
@@ -185,6 +191,9 @@ import {
   writeFile,
 } from "node:fs/promises";
 import {
+  acquireSeparateSandbox,
+  releaseSeparateSandbox,
+  sandboxHolderCount,
   cleanupProjectSecretsHostPath,
   cleanupStaleProjectContainers,
   cleanupStaleProjectSecretsHostPaths,
@@ -1951,6 +1960,313 @@ describe("project-runner podman orphan fallback", () => {
       });
       expect(mockUmountProjectViews).toHaveBeenCalledWith(project1);
       expect(detachedFirst).toBe(true);
+    });
+
+    describe("sharing the views with ephemeral sandbox runs", () => {
+      const viewLine = (kind: string) =>
+        `30 22 8:1 / ${projectViewPath(project1, kind)} rw,nosuid,nodev - ext4 /dev/sda1 rw`;
+      const mountinfo = (...kinds: string[]) =>
+        [SAFE, ...kinds.map(viewLine)].join("\n");
+      // the podman ps -a the containers-gone proof reads, and the live
+      // sandbox listing a stop reads
+      const containers = (rows: string[]) =>
+        mockPodman.mockImplementation(async (args: string[]) =>
+          args[0] === "ps"
+            ? {
+                stdout: rows
+                  .filter((row) =>
+                    args.includes("name=^sandbox-" + project1 + "-")
+                      ? row.startsWith("sandbox-")
+                      : true,
+                  )
+                  .join("\n"),
+              }
+            : { stdout: "" },
+        );
+      const acquire = async (scratch = false) =>
+        await acquireSeparateSandbox({
+          project_id: project1,
+          home,
+          scratch,
+          image: "docker.io/library/ubuntu:latest",
+          uid: P,
+        });
+      beforeEach(async () => {
+        (mountRootFs as jest.Mock).mockReset();
+        (mountRootFs as jest.Mock).mockResolvedValue("/rootfs");
+        for (const m of [
+          mockMountProjectView,
+          mockUmountProjectViews,
+          mockUnmountAll,
+          mockUnmountOne,
+          mockDetachLeftovers,
+        ])
+          m.mockClear();
+        mockViewCurrent.mockReset().mockResolvedValue(true);
+        mockHeldLeases.mockReset().mockReturnValue(0);
+        mockUnmountAll.mockResolvedValue(undefined);
+        mockExecuteCode.mockResolvedValue({ stdout: "", exit_code: 0 });
+        mockGetConmonContainerProcessLists.mockResolvedValue(new Map());
+        containers([]);
+      });
+      afterEach(async () => {
+        // leave no holder behind for the next test
+        mockProjectHasViews.mockResolvedValue(false);
+        while (sandboxHolderCount(project1) > 0)
+          await releaseSeparateSandbox(project1);
+      });
+
+      it("a sandbox mounts only the missing views, takes a rootfs lease and counts itself", async () => {
+        mockMountinfo = mountinfo("home");
+        const runtime = await acquire(true);
+        expect(runtime).toEqual({
+          rootfs: "/rootfs",
+          views: {
+            home: projectViewPath(project1, "home"),
+            scratch: projectViewPath(project1, "scratch"),
+          },
+        });
+        // home was mounted (and still shows its source): not mounted again
+        expect(mockMountProjectView.mock.calls).toEqual([
+          [{ project_id: project1, kind: "scratch", uid: P }],
+        ]);
+        expect(mockViewCurrent).toHaveBeenCalledWith(project1, "home", P);
+        expect(mountRootFs).toHaveBeenCalledWith({
+          project_id: project1,
+          home,
+          config: { image: "docker.io/library/ubuntu:latest" },
+          idmapUid: P,
+        });
+        expect(sandboxHolderCount(project1)).toBe(1);
+      });
+
+      it("after a daemon restart, a sandbox first takes the running container's rootfs lease again", async () => {
+        mockMountinfo = mountinfo("home");
+        // the container runs from before the restart: no lease in this daemon
+        mockPodman.mockImplementation(async (args: string[]) =>
+          args[0] === "ps" && args.includes("label=role=project")
+            ? { stdout: `project-${project1} running` }
+            : { stdout: "" },
+        );
+        await acquire();
+        // one for the container (its stop gives it back), one for the run
+        expect(mountRootFs).toHaveBeenCalledTimes(2);
+        expect(sandboxHolderCount(project1)).toBe(1);
+        // a second run, or a run while this daemon holds the container's
+        // lease, takes only its own
+        (mountRootFs as jest.Mock).mockClear();
+        await acquire();
+        expect(mountRootFs).toHaveBeenCalledTimes(1);
+        await releaseSeparateSandbox(project1);
+        await releaseSeparateSandbox(project1);
+        (mountRootFs as jest.Mock).mockClear();
+        mockHeldLeases.mockReturnValue(1);
+        await acquire();
+        expect(mountRootFs).toHaveBeenCalledTimes(1);
+      });
+
+      it("the last sandbox takes the rootfs and views down when no container of the project is alive", async () => {
+        mockMountinfo = mountinfo();
+        await acquire();
+        await acquire();
+        expect(sandboxHolderCount(project1)).toBe(2);
+        mockProjectHasViews.mockResolvedValue(true);
+        await releaseSeparateSandbox(project1);
+        expect(mockUnmountOne).toHaveBeenCalledTimes(1);
+        expect(mockUnmountAll).not.toHaveBeenCalled();
+        expect(mockUmountProjectViews).not.toHaveBeenCalled();
+        await releaseSeparateSandbox(project1);
+        expect(sandboxHolderCount(project1)).toBe(0);
+        expect(mockUnmountOne).toHaveBeenCalledTimes(2);
+        expect(mockUnmountAll).toHaveBeenCalledWith(project1, {
+          immediate: true,
+        });
+        expect(mockUmountProjectViews).toHaveBeenCalledWith(project1);
+      });
+
+      it("the last sandbox leaves them to the project container when it is running", async () => {
+        mockMountinfo = mountinfo("home");
+        await acquire();
+        mockProjectHasViews.mockResolvedValue(true);
+        containers([`project-${project1}|running`]);
+        await releaseSeparateSandbox(project1);
+        expect(mockUnmountOne).toHaveBeenCalledTimes(1);
+        expect(mockUnmountAll).not.toHaveBeenCalled();
+        expect(mockUmountProjectViews).not.toHaveBeenCalled();
+        // and when podman can't tell, nothing is taken down either
+        await acquire();
+        mockPodman.mockRejectedValue(new Error("podman failed"));
+        await releaseSeparateSandbox(project1);
+        expect(mockUmountProjectViews).not.toHaveBeenCalled();
+      });
+
+      it("a stop while a sandbox runs keeps its views and rootfs, releasing only the container's lease", async () => {
+        mockMountinfo = mountinfo("home", "secrets", "browser-run");
+        await acquire();
+        mockProjectHasViews.mockResolvedValue(true);
+        // the container's lease and the sandbox's
+        mockHeldLeases.mockReturnValue(2);
+        await writeProjectSecretsHostPath({
+          project_id: project1,
+          secrets: { API_KEY: "x" },
+        });
+        const secretsDir = await stat(projectSecretsHostPath(project1));
+        await stop({ project_id: project1 });
+        expect(mockUnmountAll).not.toHaveBeenCalled();
+        expect(mockUmountProjectViews).not.toHaveBeenCalled();
+        expect(mockUnmountOne).toHaveBeenCalledTimes(1);
+        expect(mockUnmountOne).toHaveBeenCalledWith(project1, {
+          immediate: false,
+        });
+        // the secrets are gone, the dir their view shows is kept
+        const after = await stat(projectSecretsHostPath(project1));
+        expect(after.ino).toBe(secretsDir.ino);
+        await expect(
+          readFile(join(projectSecretsHostPath(project1), "API_KEY")),
+        ).rejects.toMatchObject({ code: "ENOENT" });
+        // the last sandbox then takes everything down, the kept dirs too
+        mockUnmountOne.mockClear();
+        await releaseSeparateSandbox(project1);
+        expect(mockUnmountOne).toHaveBeenCalledTimes(1);
+        expect(mockUnmountAll).toHaveBeenCalledWith(project1, {
+          immediate: true,
+        });
+        expect(mockUmountProjectViews).toHaveBeenCalledWith(project1);
+        await expect(
+          stat(projectSecretsHostPath(project1)),
+        ).rejects.toMatchObject({ code: "ENOENT" });
+      });
+
+      it("a stop never releases a lease a sandbox holds", async () => {
+        mockMountinfo = mountinfo("home");
+        await acquire();
+        mockProjectHasViews.mockResolvedValue(true);
+        // only the sandbox's lease (e.g. the container's went with a daemon
+        // restart)
+        mockHeldLeases.mockReturnValue(1);
+        await stop({ project_id: project1 });
+        expect(mockUnmountOne).not.toHaveBeenCalled();
+        expect(mockUnmountAll).not.toHaveBeenCalled();
+      });
+
+      it("a stop keeps the views while Podman lists a live sandbox the count doesn't know", async () => {
+        mockProjectHasViews.mockResolvedValue(true);
+        containers([`sandbox-${project1}-1-ab|running`]);
+        await stop({ project_id: project1 });
+        expect(mockUnmountAll).not.toHaveBeenCalled();
+        expect(mockUmountProjectViews).not.toHaveBeenCalled();
+        // an exited one holds nothing
+        containers([`sandbox-${project1}-1-ab|exited`]);
+        await stop({ project_id: project1 });
+        expect(mockUnmountAll).toHaveBeenCalledWith(project1, {
+          immediate: true,
+        });
+        expect(mockUmountProjectViews).toHaveBeenCalledWith(project1);
+      });
+
+      it("a start while a sandbox runs reuses its views and rootfs, mounting only the rest", async () => {
+        mockMountinfo = mountinfo("home");
+        await acquire();
+        mockMountProjectView.mockClear();
+        mockProjectHasViews.mockResolvedValue(true);
+        await startProject();
+        // no leftovers detach: the views are in use, by count
+        expect(mockDetachLeftovers).not.toHaveBeenCalled();
+        expect(
+          mockMountProjectView.mock.calls.map(([o]) => o.kind).sort(),
+        ).toEqual(["browser-run", "secrets"]);
+        expect(sources()).toContain(projectViewPath(project1, "home"));
+        expect(mountRootFs).toHaveBeenLastCalledWith(
+          expect.objectContaining({ idmapUid: P }),
+        );
+        // a later stop (the sandbox still runs) keeps them too
+        mockHeldLeases.mockReturnValue(2);
+        await stop({ project_id: project1 });
+        expect(mockUmountProjectViews).not.toHaveBeenCalled();
+      });
+
+      it("a start while a sandbox runs fills the secrets dir its view shows, in place", async () => {
+        mockMountinfo = mountinfo("home", "secrets", "browser-run");
+        await writeProjectSecretsHostPath({
+          project_id: project1,
+          secrets: {},
+        });
+        await mkdir(projectBrowserRunHostPath(project1), { recursive: true });
+        await writeFile(join(projectBrowserRunHostPath(project1), "old"), "x");
+        const before = await stat(projectSecretsHostPath(project1));
+        const browserBefore = await stat(projectBrowserRunHostPath(project1));
+        await acquire();
+        mockMountProjectView.mockClear();
+        mockProjectStartPodman(project1);
+        await start({
+          project_id: project1,
+          localPath: async () => ({ home }),
+          config: {
+            image: "docker.io/library/ubuntu:latest",
+            secrets: { API_KEY: "secret-value" },
+          },
+        });
+        expect(mockMountProjectView).not.toHaveBeenCalled();
+        expect((await stat(projectSecretsHostPath(project1))).ino).toBe(
+          before.ino,
+        );
+        expect(
+          await readFile(
+            join(projectSecretsHostPath(project1), "API_KEY"),
+            "utf8",
+          ),
+        ).toBe("secret-value");
+        expect((await stat(projectBrowserRunHostPath(project1))).ino).toBe(
+          browserBefore.ino,
+        );
+        await expect(
+          stat(join(projectBrowserRunHostPath(project1), "old")),
+        ).rejects.toMatchObject({ code: "ENOENT" });
+      });
+
+      it("a start refuses, and takes nothing down, when a shared view no longer shows its source", async () => {
+        mockMountinfo = mountinfo("home");
+        await acquire();
+        mockViewCurrent.mockResolvedValue(false);
+        await expect(startProject()).rejects.toThrow(
+          "a running sandbox of this project still uses its earlier files",
+        );
+        expect(mockUmountProjectViews).not.toHaveBeenCalled();
+        expect(mockUnmountAll).not.toHaveBeenCalled();
+        // only the start's own rootfs lease went back
+        expect(mockUnmountOne).toHaveBeenCalledTimes(1);
+        expect(sandboxHolderCount(project1)).toBe(1);
+      });
+
+      it("a sandbox replaces stale leftovers only with the proof nothing uses them", async () => {
+        mockMountinfo = mountinfo("home");
+        mockViewCurrent.mockResolvedValue(false);
+        await acquire();
+        expect(mockDetachLeftovers).toHaveBeenCalledTimes(1);
+        expect(mockMountProjectView).toHaveBeenCalledWith({
+          project_id: project1,
+          kind: "home",
+          uid: P,
+        });
+        // with another sandbox holding them, a stale view refuses instead
+        mockDetachLeftovers.mockClear();
+        await expect(acquire()).rejects.toThrow(
+          "a running sandbox of this project still uses its earlier files",
+        );
+        expect(mockDetachLeftovers).not.toHaveBeenCalled();
+        expect(sandboxHolderCount(project1)).toBe(1);
+      });
+
+      it("a sandbox that fails to get its rootfs takes back what it mounted", async () => {
+        mockMountinfo = mountinfo();
+        (mountRootFs as jest.Mock).mockRejectedValueOnce(
+          new Error("is mounted with another image"),
+        );
+        mockProjectHasViews.mockResolvedValue(true);
+        await expect(acquire()).rejects.toThrow("another image");
+        expect(sandboxHolderCount(project1)).toBe(0);
+        expect(mockUmountProjectViews).toHaveBeenCalledWith(project1);
+      });
     });
 
     it("leaves the views mounted when the rootfs couldn't be detached at stop", async () => {

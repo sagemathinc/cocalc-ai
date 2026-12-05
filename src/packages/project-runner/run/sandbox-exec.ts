@@ -9,14 +9,32 @@ import { localPath } from "./filesystem";
 import { getImageNamePath, mount as mountRootFs, unmount } from "./rootfs";
 import { readFile } from "fs/promises";
 import {
+  acquireSeparateSandbox,
   containerConatHostArgs,
   getImage,
   networkArgument,
   podmanRuntimeArgs,
   projectPoolPodmanLauncher,
+  releaseSeparateSandbox,
+  resolveSharedScratchMount,
+  separateIdentityForStart,
+  type SeparateSandboxRuntime,
 } from "./podman";
 import { execFilePodman, mountArg } from "@cocalc/backend/podman";
-import { execLaunchPolicy, sideLaunchPolicy } from "./podman-launch";
+import type { PodmanLaunchPolicy } from "@cocalc/backend/podman/launch-policy";
+import {
+  execLaunchPolicy,
+  hostRuntimeUidMode,
+  policyRuntimeArgs,
+  sandboxLaunchPolicy,
+} from "./podman-launch";
+import { requireOciRuntimeForStart } from "./oci-runtime";
+import {
+  checkRunDir,
+  handOffRunDir,
+  removeHandedOffRunDir,
+} from "./sandbox-handoff";
+import { checkDaemonStateAfterSeparateStart } from "./runtime-hardening";
 import { getEnvironment } from "./env";
 import { join } from "node:path";
 import { getCoCalcMounts } from "./mounts";
@@ -67,8 +85,19 @@ export interface SandboxExecOptions {
    * the image name stored in the project's home.
    */
   image?: string;
-  /** Ephemeral runs only: more bind mounts, e.g. a run's credentials. */
-  extraMounts?: { source: string; target: string; readOnly?: boolean }[];
+  /**
+   * Ephemeral runs only: more bind mounts, e.g. a run's credentials. handoff
+   * marks a private directory the daemon made for this run only: on a
+   * separate host it is given to the run's ids before the run and removed
+   * after it (sandbox-handoff.ts), and only such read-only mounts are
+   * allowed there. On a keep-id host the flag changes nothing.
+   */
+  extraMounts?: {
+    source: string;
+    target: string;
+    readOnly?: boolean;
+    handoff?: boolean;
+  }[];
   /**
    * Ephemeral runs only: empty in-memory directories over these paths; "/tmp"
    * replaces the project's scratch mount.
@@ -161,12 +190,27 @@ export async function sandboxExec({
   if (extraEnv?.COCALC_MANAGED_JOB_SCOPE !== undefined)
     throw Error("Managed job scope is reserved for the trusted runtime");
   const script = sandboxShellScript(requestedScript, extraEnv);
-  // The launch gate: the ephemeral sidecar is refused on a separate host
-  // until it runs under the project's ids (no podman call at all). An exec
+  // On a separate host the ephemeral run gets the project's own ids, views
+  // and rootfs (separateRun below); its policy comes from the identity the
+  // project's start computes. Only private run directories handed to it may
+  // be mounted besides (refused here, before any podman call).
+  const separate = useEphemeral && hostRuntimeUidMode().state === "separate";
+  if (separate) {
+    for (const mount of extraMounts ?? []) {
+      if (!mount.handoff || !mount.readOnly)
+        throw Error(
+          "on this host a sandbox run mounts only its own read-only run directories",
+        );
+    }
+  }
+  // The launch gate: the ephemeral sidecar on a keep-id host gets today's
+  // side policy; an invalid mode refuses it (no podman call at all). An exec
   // into the project's own container runs under that container's map (on a
   // separate host, the separate one), so it is allowed in every valid mode.
-  const launchPolicy = useEphemeral
-    ? sideLaunchPolicy("sandbox-exec", "run")
+  let launchPolicy: PodmanLaunchPolicy | undefined = useEphemeral
+    ? separate
+      ? undefined
+      : sandboxLaunchPolicy(undefined)
     : execLaunchPolicy(`project-${project_id}`, {
         userArgs: [
           "-u",
@@ -213,7 +257,7 @@ export async function sandboxExec({
       return runContainedSandboxCommand({
         project_id,
         args,
-        policy: launchPolicy,
+        policy: launchPolicy!,
         signal,
         timeoutMs: timeoutMs ?? 3_600_000,
         onOutput,
@@ -276,8 +320,118 @@ export async function sandboxExec({
   let rootfs: string | undefined;
   // The one-off container's name, to remove it if its run is killed.
   let containerName: string | undefined;
+  // separate: the run's share of the project's views and rootfs, and the
+  // run directories handed to its ids
+  let separateRuntime: SeparateSandboxRuntime | undefined;
+  const handedOff: string[] = [];
   try {
-    if (useEphemeral) {
+    if (useEphemeral && separate) {
+      const { home, scratch } = await localPath({ project_id });
+      const image =
+        imageOverride != null
+          ? getImage({ image: imageOverride })
+          : await getContainerImage(home);
+      const env = await getEnvironment({ project_id, HOME, image });
+      // The identity the project's start computes: the same map, and the
+      // same checks of the project's view sources.
+      const identity = await separateIdentityForStart({
+        project_id,
+        home,
+        scratch,
+        sharedScratch: (await resolveSharedScratchMount())?.source,
+      });
+      // the pinned OCI runtime, checked as before a project start
+      await requireOciRuntimeForStart(project_id, { mode: "separate" });
+      launchPolicy = sandboxLaunchPolicy(identity);
+      if (identity.mode !== "separate") throw Error("unreachable");
+      const scratchTmp = !!scratch && !tmpfs?.includes("/tmp");
+      separateRuntime = await acquireSeparateSandbox({
+        project_id,
+        home,
+        scratch: scratchTmp,
+        image,
+        uid: identity.uid,
+      });
+      for (const mount of extraMounts ?? []) {
+        // only a private run directory of the daemon is ever removed after
+        await checkRunDir(mount.source);
+        handedOff.push(mount.source);
+        await handOffRunDir(mount.source, {
+          uid: identity.uid,
+          gid: identity.gid,
+          innerUid: identity.innerUid!,
+          innerGid: identity.innerGid!,
+        });
+      }
+      args.push(
+        "run",
+        ...policyRuntimeArgs(launchPolicy)!,
+        "--cgroups=disabled",
+        "--rm",
+        "-i",
+      );
+      args.push(...launchPolicy.usernsArgs);
+      if (!noNetwork) {
+        const network = networkArgument();
+        args.push(network);
+        args.push(...(await containerConatHostArgs(network, env)));
+      }
+      args.push("--workdir", getWorkdir());
+      if (pathPrefix?.length)
+        env.PATH = [...pathPrefix, env.PATH].filter(Boolean).join(":");
+      for (const key in env) {
+        args.push("-e", `${key}=${env[key]}`);
+      }
+      for (const [key, value] of Object.entries(extraEnv ?? {})) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
+          throw Error("Invalid sandbox environment key");
+        args.push("-e", `${key}=${value}`);
+      }
+      // the project's views, never the raw dirs
+      args.push(mountArg({ source: separateRuntime.views.home, target: HOME }));
+      if (scratchTmp) {
+        args.push(
+          mountArg({ source: separateRuntime.views.scratch!, target: "/tmp" }),
+        );
+      }
+      for (const path of tmpfs ?? []) {
+        if (!path.startsWith("/") || /[,:\s]/.test(path))
+          throw Error("Invalid sandbox tmpfs path");
+        args.push("--tmpfs", path);
+      }
+      for (const mount of extraMounts ?? []) {
+        args.push(
+          mountArg({
+            source: mount.source,
+            target: mount.target,
+            readOnly: true,
+          }),
+        );
+      }
+      if (noNewPrivileges) args.push("--security-opt=no-new-privileges");
+      const mounts = getCoCalcMounts();
+      for (const path in mounts) {
+        args.push(
+          mountArg({ source: path, target: mounts[path], readOnly: true }),
+        );
+      }
+      containerName = `sandbox-${project_id}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+      args.push("--name", containerName);
+      args.push("--rootfs", separateRuntime.rootfs);
+      args.push(
+        ...(argv
+          ? argv
+          : signal
+            ? [
+                "/opt/cocalc/bin/node",
+                "-e",
+                SANDBOX_COMMAND_SUPERVISOR,
+                "--",
+                script,
+              ]
+            : ["/bin/bash", "-lc", script]),
+      );
+    } else if (useEphemeral) {
       const { home, scratch } = await localPath({
         project_id,
       });
@@ -303,7 +457,7 @@ export async function sandboxExec({
       );
       // Match the main project runtime so sudo and setuid helpers behave the
       // same way in ephemeral sidecars.
-      args.push(...launchPolicy.usernsArgs);
+      args.push(...launchPolicy!.usernsArgs);
       // execFile timeout still applies; podman itself doesn't have a timeout flag.
       if (!noNetwork) {
         const network = networkArgument();
@@ -413,14 +567,65 @@ export async function sandboxExec({
     // cgroup. Admit both run and exec launchers so no project command escapes.
     const result = await runPodman(args, projectPoolPodmanLauncher(project_id));
     if (containerName && clientKilled) await removeContainer(containerName);
+    if (separateRuntime) {
+      // Podman relaxes the parents of the paths it's given; the daemon's
+      // state must stay private (reported, restored), as after a start.
+      await checkDaemonStateAfterSeparateStart().catch((err) =>
+        logger.warn("sandbox: daemon state check failed", { err: `${err}` }),
+      );
+    }
     return result;
   } finally {
+    for (const dir of handedOff) {
+      await removeHandedOffRunDir(dir).catch((err) =>
+        logger.warn("sandbox: could not remove a handed-over run directory", {
+          dir,
+          err: `${err}`,
+        }),
+      );
+    }
+    if (separateRuntime) {
+      // The run's share of the views and rootfs is given back only once its
+      // container is certainly gone: a still-live container (a killed client
+      // whose removal failed) keeps it, until the daemon's next start removes
+      // leftover sandbox containers. A kept share is safer than a rootfs
+      // detached under a live container.
+      if (await separateRunGone(containerName)) {
+        await releaseSeparateSandbox(project_id);
+      } else {
+        logger.error(
+          "sandbox: the run's container may still be alive; keeping its views and rootfs",
+          { project_id, containerName },
+        );
+      }
+    }
     if (rootfs) {
       // Decrement overlay mount refcount; actual unmount happens only when
       // no other users (e.g., the main project container) are using it.
       await unmount(project_id);
     }
   }
+}
+
+/** Whether podman certainly lists no container named name (any failure is
+ * no proof). */
+async function containerGone(name: string): Promise<boolean> {
+  return await new Promise<boolean>((resolve) =>
+    execFilePodman(
+      ["ps", "-a", "--filter", `name=^${name}$`, "--format", "{{.Names}}"],
+      { cwd: "/", timeout: 30_000 },
+      (error, stdout) => resolve(!error && `${stdout ?? ""}`.trim() === ""),
+    ),
+  );
+}
+
+/** A separate run's container is gone (removed once more if it isn't); no
+ * name: it was never started. */
+async function separateRunGone(name: string | undefined): Promise<boolean> {
+  if (!name) return true;
+  if (await containerGone(name)) return true;
+  await removeContainer(name);
+  return await containerGone(name);
 }
 
 /** Best effort: a killed run's container is removed, never left behind. */
