@@ -194,6 +194,50 @@ describe("projects.copy-db", () => {
     expect(await claim()).toEqual([queued.copy_id]);
   });
 
+  it("lets a held copy expire as any other, not revived by a later restore", async () => {
+    const { claimPendingCopies, upsertCopyRow } = await import("./copy-db");
+    const queued = await upsertCopyRow({
+      op_id: "66666666-6666-4666-8666-666666666666",
+      src_project_id: SRC_PROJECT_ID,
+      src_path: "handout.txt",
+      dest_project_id: DEST_PROJECT_ID,
+      dest_path: "/root/handout.txt",
+      snapshot_id: "snap-1",
+      snapshot_created: false,
+      expires_at: new Date(Date.now() + 60_000),
+    });
+    const set = async (sql: string, ...params: any[]) =>
+      await getPool().query(
+        `UPDATE projects SET ${sql} WHERE project_id = $1`,
+        [DEST_PROJECT_ID, ...params],
+      );
+    await set("state = $2::jsonb", JSON.stringify({ state: "archived" }));
+    expect(await claimPendingCopies({ host_id: HOST_ID, limit: 10 })).toEqual(
+      [],
+    );
+    // it expires while held
+    await getPool().query(
+      "UPDATE project_copies SET expires_at = now() - interval '1 minute' WHERE copy_id = $1",
+      [queued.copy_id],
+    );
+    expect(await claimPendingCopies({ host_id: HOST_ID, limit: 10 })).toEqual(
+      [],
+    );
+    // restored later: the expired copy is not handed out (copy again)
+    await set(
+      "state = $2::jsonb, provisioned = TRUE",
+      JSON.stringify({ state: "running" }),
+    );
+    expect(await claimPendingCopies({ host_id: HOST_ID, limit: 10 })).toEqual(
+      [],
+    );
+    const { rows } = await getPool().query(
+      "SELECT status FROM project_copies WHERE copy_id = $1",
+      [queued.copy_id],
+    );
+    expect(rows[0].status).toBe("expired");
+  });
+
   it("hands out copies into a new project, which has nothing to restore", async () => {
     const { claimPendingCopies, upsertCopyRow } = await import("./copy-db");
     const queued = await upsertCopyRow({
