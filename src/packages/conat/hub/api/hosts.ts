@@ -1495,6 +1495,10 @@ export interface Host {
   owner_display_name?: string;
   owner_email_address?: string;
   owner_home_bay_id?: string | null;
+  // admin view only, as the host's last heartbeat reported them: its
+  // project runtime uid mode and its OCI runtime check
+  runtime_uid_mode?: unknown;
+  oci_runtime?: unknown;
   project_ram_limit_mb?: number;
   host_ram_mb?: number;
   owner_spend_limit_5h_usd?: number;

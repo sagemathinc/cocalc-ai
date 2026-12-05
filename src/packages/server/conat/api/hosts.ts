@@ -4858,6 +4858,7 @@ export async function listHostsLocal({
           : undefined,
         owner_email_address: ownerEntry?.email_address ?? undefined,
         owner_home_bay_id: ownerEntry?.home_bay_id ?? undefined,
+        runtime_reports: isTrustedAdminView,
         backup_status: backupStatus.get(row.id),
         starred,
         owner_spend_5h_usd:

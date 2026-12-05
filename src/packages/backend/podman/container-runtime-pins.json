@@ -1,0 +1,9 @@
+{
+  "crun": {
+    "version": "1.29.1",
+    "sha256": {
+      "amd64": "0a5ea25cafe618bbfbf1c747871155063619f18025ccdd8ad648c97633f35d57",
+      "arm64": "1ea99c6fc7a8e17a4a1d666df09cccb0769a4db0aa738cf38c967a777a731b1d"
+    }
+  }
+}

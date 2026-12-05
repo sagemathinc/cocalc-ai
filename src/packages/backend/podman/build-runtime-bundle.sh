@@ -7,7 +7,6 @@ set -euo pipefail
 
 PODMAN_VERSION="${PODMAN_VERSION:-5.8.6}"
 CONMON_VERSION="${CONMON_VERSION:-2.2.1}"
-CRUN_VERSION="${CRUN_VERSION:-1.29.1}"
 GO_VERSION="${GO_VERSION:-1.25.14}"
 RUST_VERSION="${RUST_VERSION:-1.83.0}"
 NETAVARK_VERSION="${NETAVARK_VERSION:-1.16.1}"
@@ -34,15 +33,35 @@ case "$ARCH" in
     GO_SHA256="a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712"
     RUST_TARGET="x86_64-unknown-linux-gnu"
     RUST_SHA256="bd9d53d09d4b60826288336de19fb9c5c7592081e4e4520d6de2f65ee8d79087"
-    CRUN_SHA256="0a5ea25cafe618bbfbf1c747871155063619f18025ccdd8ad648c97633f35d57"
     ;;
   arm64)
     GO_SHA256="9bf234ea70ffec9347fdf6b22ce4add51717d3386a38a441e8c8743fceb5eaee"
     RUST_TARGET="aarch64-unknown-linux-gnu"
     RUST_SHA256="ec70c500e2744f0db55bd495ef90534a31fd9c0d5f5a2d752182a59e439ddee3"
-    CRUN_SHA256="1ea99c6fc7a8e17a4a1d666df09cccb0769a4db0aa738cf38c967a777a731b1d"
     ;;
 esac
+
+# crun's version and per-arch digest come from one file, which the
+# project-host's runtime check and bootstrap's root-owned copy read too. The
+# builder container gets them from the outer run (there is no override).
+PINS="$SCRIPT_DIR/container-runtime-pins.json"
+if [[ "${1:-}" != "--inner" ]]; then
+  command -v jq >/dev/null 2>&1 || {
+    echo "building the container runtime requires jq (to read $PINS)" >&2
+    exit 1
+  }
+  PINNED_CRUN_VERSION="$(jq -er '.crun.version' "$PINS")"
+  if [[ -n "${CRUN_VERSION:-}" && "$CRUN_VERSION" != "$PINNED_CRUN_VERSION" ]]; then
+    echo "CRUN_VERSION=$CRUN_VERSION disagrees with $PINS ($PINNED_CRUN_VERSION); change the pins file instead" >&2
+    exit 2
+  fi
+  CRUN_VERSION="$PINNED_CRUN_VERSION"
+  CRUN_SHA256="$(jq -er --arg a "$ARCH" '.crun.sha256[$a]' "$PINS")"
+fi
+if [[ ! "${CRUN_SHA256:-}" =~ ^[0-9a-f]{64}$ || -z "${CRUN_VERSION:-}" ]]; then
+  echo "crun's pinned version and digest are missing" >&2
+  exit 2
+fi
 
 PODMAN_SHA256="107eb5b04fa1133a309204b6d888bc21c7750c53d9f714dcca28b81ed38a45eb"
 CONMON_SHA256="814fb5979a3a4b8576b1f901e606b482bebb41cb7e57926e6d5765ee786b96d3"

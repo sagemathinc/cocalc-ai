@@ -48,6 +48,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PARTS = HERE / "parts"
 OUTPUT = HERE / "bootstrap.py"
+# Embedded files that are generated copies of a source elsewhere in the
+# repository (never edit the copy): --write refreshes them, --check fails
+# when one differs from its source.
+GENERATED = {
+    "container-runtime-pins.json": HERE.parents[2]
+    / "backend"
+    / "podman"
+    / "container-runtime-pins.json",
+}
 
 NAME = rb"[A-Za-z0-9][A-Za-z0-9_.-]*"
 # A whole marker line, with the newline before it and its own newline.
@@ -179,6 +188,23 @@ def main(argv: list[str] | None = None) -> int:
         help="read-only: exit 1 if bootstrap.py differs from its parts",
     )
     args = parser.parse_args(argv)
+    stale = []
+    for name, source in GENERATED.items():
+        copy = PARTS / "embedded" / name
+        want = source.read_bytes()
+        if not copy.exists() or copy.read_bytes() != want:
+            if args.write:
+                write_atomically(copy, want)
+                print(f"refreshed embedded/{name} from {source.name}")
+            else:
+                stale.append(name)
+    if stale:
+        print(
+            f"assemble.py: embedded copies differ from their sources: {stale}. "
+            "Run: python3 assemble.py --write",
+            file=sys.stderr,
+        )
+        return 1
     try:
         data = assemble()
     except PartsError as err:

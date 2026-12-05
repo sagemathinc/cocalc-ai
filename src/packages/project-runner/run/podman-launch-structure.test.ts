@@ -39,11 +39,15 @@ const INVENTORY: Record<string, { verbs: string[]; why: string }> = {
   },
   "project-host/shared-browser-containers.ts": {
     verbs: ["run"],
-    why: "L4 shared browser (sideLaunchPolicy shared-browser)",
+    why: "L4 shared browser (sharedBrowserLaunchPolicy: keep-id's side policy, or the separate identity's map, --user 2001:2001, --runtime P)",
+  },
+  "project-host/codex/codex-device-login-separate.ts": {
+    verbs: ["run"],
+    why: "L5 Codex device login on a separate host: a one-off sandbox run (sandboxLaunchPolicy with the separate identity's map, --user 2001:2001, --runtime P)",
   },
   "project-runner/run/sandbox-exec.ts": {
-    verbs: ["run", "exec"],
-    why: "L5 sandbox exec: ephemeral run (sideLaunchPolicy) or exec into the own container (execLaunchPolicy)",
+    verbs: ["run", "run", "exec"],
+    why: "L5 sandbox exec: ephemeral run (sandboxLaunchPolicy: keep-id's side policy, or the separate identity's map) or exec into the own container (execLaunchPolicy)",
   },
   "project-host/rootfs-scan.ts": {
     verbs: ["run"],
@@ -60,7 +64,12 @@ const INVENTORY: Record<string, { verbs: string[]; why: string }> = {
 };
 
 // Argvs that start with a gated word but are not podman, by file.
-const NOT_PODMAN: Record<string, { verbs: string[]; why: string }> = {};
+const NOT_PODMAN: Record<string, { verbs: string[]; why: string }> = {
+  "project-runner/run/oci-runtime.ts": {
+    verbs: ["exec"],
+    why: "conmon's option table (its --exec option), not a podman argv",
+  },
+};
 
 // Every place that can start a process (a reference to child_process or
 // node-pty, however imported or aliased), by file: a new one fails here until
@@ -72,6 +81,9 @@ const PROCESS_MODULES = new Set([
   "node-pty",
 ]);
 const PROCESS_INVENTORY: Record<string, number> = {
+  // the pidfd kill helper (/usr/bin/python3, as the runtime user) of a
+  // post-start runtime mismatch: the only spawn site PR 2 adds
+  "project-runner/run/oci-runtime.ts": 1,
   "backend/bash.ts": 2,
   "backend/computers/exec.ts": 1,
   "backend/conat/persist-durability.ts": 1,
@@ -160,13 +172,20 @@ const HELPER_CALLS: Record<string, number> = {
   "project-host/acp/claude-subscription-login.ts": 1,
   "project-host/acp/harness-reaper.ts": 3,
   "project-host/app-supervisor.ts": 2,
+  // Codex device login on a separate host: startCodexDeviceAuth starts the
+  // separate login (codex-device-login-separate.ts), which calls the separate
+  // sandbox run's steps (identity, OCI runtime check, acquire/release of the
+  // project's views and rootfs); hub/projects.ts's calls of
+  // startCodexDeviceAuth and cancelCodexDeviceAuth count through them.
+  "project-host/codex/codex-device-auth.ts": 1,
+  "project-host/codex/codex-device-login-separate.ts": 6,
   "project-host/conat-persist-daemon.ts": 2,
   "project-host/conat-persist.ts": 1,
   "project-host/exam/controller.ts": 2,
   "project-host/file-server.ts": 19,
   "project-host/host-agent.ts": 3,
   "project-host/hub/acp/worker-manager.ts": 7,
-  "project-host/hub/projects.ts": 2,
+  "project-host/hub/projects.ts": 4,
   "project-host/legacy-migration/project-archive.ts": 13,
   "project-host/main.ts": 28,
   "project-host/managed-component-rollout.ts": 2,
@@ -177,15 +196,27 @@ const HELPER_CALLS: Record<string, number> = {
   "project-host/runtime-conformance.ts": 10,
   "project-host/runtime-posture.ts": 7,
   "project-host/rustic-backup-browser.ts": 16,
-  "project-host/shared-browser-containers.ts": 5,
+  // The shared browser on a separate host: the separate gate (identity, OCI
+  // runtime check), its run under the project's lifecycle lock and the
+  // proven release of its rootfs lease (runSeparateBrowser,
+  // releaseSeparateBrowser), the daemon state check after the run, the
+  // profiles' handoff, take-back and removal (sandbox-handoff.ts), and the
+  // adoption of a listed browser (adoptSeparateBrowser: proof of its
+  // started runtime and uid/gid maps, or removal).
+  "project-host/shared-browser-containers.ts": 17,
   "project-host/snapshot-backup-maintenance.ts": 22,
   "project-host/storage-admission.ts": 4,
   "project-host/upgrade.ts": 60,
-  "project-runner/run/podman.ts": 36,
+  // the browsers' rootfs leases (runSeparateBrowser and its release): the
+  // proof a browser container is gone, the release of the leases of
+  // browsers no longer listed (stop, start), the last holder's take-down;
+  // and the removal of a listed browser not proven separate
+  // (adoptSeparateBrowser -> releaseBrowserLocked)
+  "project-runner/run/podman.ts": 48,
   "project-runner/run/rootfs-base.ts": 1,
   "project-runner/run/runtime-backend.ts": 1,
   "project-runner/run/sandbox-command-containment.ts": 3,
-  "project-runner/run/sandbox-exec.ts": 2,
+  "project-runner/run/sandbox-exec.ts": 4,
   "project-runner/run/workspace.ts": 1,
 };
 
@@ -208,6 +239,10 @@ const UNSHARE_SITES: Record<string, { count: number; why: string }> = {
     count: 2,
     why: "reads Podman's live maps (cat /proc/self/uid_map, gid_map)",
   },
+  "project-runner/run/sandbox-handoff.ts": {
+    count: 5,
+    why: "a separate sandbox run's private run dir: chown -R -P -h to the run's inner ids, rm -rf of exactly that dir after the run, and (a writable one, the Codex login's staging home) chown -R -P -h back to 0:0 (the daemon) once the run's container is gone; a persistent dir (a project's browser profiles): chown -R -P -h to the run's inner ids, and back to 0:0 on a keep-id host (never walked; -P -h follow no symlink)",
+  },
 };
 
 const PODMAN_LITERALS: Record<string, { count: number; why: string }> = {
@@ -222,6 +257,10 @@ const PODMAN_LITERALS: Record<string, { count: number; why: string }> = {
   "project-runner/run/runtime-backend.ts": {
     count: 5,
     why: "the runtime mode's name, not a command",
+  },
+  "project-runner/run/runtime-uid-monitor.ts": {
+    count: 1,
+    why: "a dynamic import of ./podman (podmanRuntimeArgs, for the keep-id OCI runtime report), not a command",
   },
   "project-runner/run/sandbox-exec.ts": {
     count: 1,
