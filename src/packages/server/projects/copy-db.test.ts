@@ -152,6 +152,69 @@ beforeEach(async () => {
 });
 
 describe("projects.copy-db", () => {
+  it("doesn't hand out a copy into an archived project until it is restored", async () => {
+    const { claimPendingCopies, upsertCopyRow } = await import("./copy-db");
+    const queued = await upsertCopyRow({
+      op_id: "33333333-3333-4333-8333-333333333333",
+      src_project_id: SRC_PROJECT_ID,
+      src_path: "handout.txt",
+      dest_project_id: DEST_PROJECT_ID,
+      dest_path: "/root/handout.txt",
+      snapshot_id: "snap-1",
+      snapshot_created: false,
+      expires_at: new Date(Date.now() + 60_000),
+    });
+    const set = async (sql: string, ...params: any[]) =>
+      await getPool().query(
+        `UPDATE projects SET ${sql} WHERE project_id = $1`,
+        [DEST_PROJECT_ID, ...params],
+      );
+    const claim = async () =>
+      (await claimPendingCopies({ host_id: HOST_ID, limit: 10 })).map(
+        ({ copy_id }) => copy_id,
+      );
+    for (const state of ["archived", "archiving"]) {
+      await set("state = $2::jsonb", JSON.stringify({ state }));
+      expect(await claim()).toEqual([]);
+    }
+    // being restored: its start, under way, has not reported it provisioned
+    await set("state = $2::jsonb", JSON.stringify({ state: "starting" }));
+    await set(
+      "backup_repo_id = $2, provisioned = FALSE",
+      "44444444-4444-4444-8444-444444444444",
+    );
+    expect(await claim()).toEqual([]);
+    await set("provisioned = NULL");
+    expect(await claim()).toEqual([]);
+    // restored: still queued, and handed out now
+    await set(
+      "state = $2::jsonb, provisioned = TRUE",
+      JSON.stringify({ state: "running" }),
+    );
+    expect(await claim()).toEqual([queued.copy_id]);
+  });
+
+  it("hands out copies into a new project, which has nothing to restore", async () => {
+    const { claimPendingCopies, upsertCopyRow } = await import("./copy-db");
+    const queued = await upsertCopyRow({
+      op_id: "55555555-5555-4555-8555-555555555555",
+      src_project_id: SRC_PROJECT_ID,
+      src_path: "handout.txt",
+      dest_project_id: DEST_PROJECT_ID,
+      dest_path: "/root/handout.txt",
+      snapshot_id: "snap-1",
+      snapshot_created: false,
+      expires_at: new Date(Date.now() + 60_000),
+    });
+    // never started: no backup, not provisioned
+    await getPool().query(
+      "UPDATE projects SET provisioned = FALSE WHERE project_id = $1",
+      [DEST_PROJECT_ID],
+    );
+    const claimed = await claimPendingCopies({ host_id: HOST_ID, limit: 10 });
+    expect(claimed.map(({ copy_id }) => copy_id)).toEqual([queued.copy_id]);
+  });
+
   it("serializes conflicting destination writes instead of orphaning later ops", async () => {
     const {
       claimPendingCopies,

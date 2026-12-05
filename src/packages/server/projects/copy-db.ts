@@ -865,6 +865,15 @@ export async function claimPendingCopies({
           FROM project_copies pc
           JOIN projects p ON p.project_id = pc.dest_project_id
           WHERE p.host_id=$1
+            -- Not into a project whose files are only in its backup: archived
+            -- (or being archived), or one whose next start restores its backup
+            -- (the same test as that start's, startProjectOnHost in
+            -- project-host/control.ts).  Its host would write into a new,
+            -- empty volume, which the restore then moves aside.  The copy
+            -- stays queued, and is applied once the project is restored (its
+            -- start reports it provisioned).
+            AND COALESCE(p.state->>'state', '') NOT IN ('archived', 'archiving')
+            AND NOT (p.backup_repo_id IS NOT NULL AND p.provisioned IS NOT TRUE)
             AND (
               pc.status = ANY($2::text[])
               OR (
