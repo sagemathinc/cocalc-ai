@@ -19,6 +19,7 @@ let statMock: jest.Mock;
 
 type ProjectMeta = {
   host_id?: string | null;
+  state?: string;
   last_edited?: Date | null;
   last_backup?: Date | null;
 };
@@ -73,6 +74,11 @@ jest.mock("@cocalc/server/lro/lro-db", () => ({
   getLro: (...args: any[]) => getLroMock(...args),
 }));
 
+let startMock: jest.Mock;
+jest.mock("@cocalc/server/conat/api/projects", () => ({
+  start: (...args: any[]) => startMock(...args),
+}));
+
 jest.mock("@cocalc/server/bay-config", () => ({
   ...jest.requireActual("@cocalc/server/bay-config"),
   getConfiguredBayId: () => "bay-0",
@@ -101,6 +107,7 @@ function makeProjectQuery(projects: Record<string, ProjectMeta | string>) {
           return {
             project_id,
             host_id,
+            state: typeof meta === "string" ? undefined : meta?.state,
           };
         }),
       };
@@ -168,6 +175,93 @@ describe("projects.copyProjectFiles", () => {
     }));
     getLroMock = jest.fn(async () => undefined);
     queryMock = makeProjectQuery({});
+    startMock = jest.fn(async () => ({}));
+  });
+
+  describe("into or out of an archived project", () => {
+    // archived until started, as the owning bay leaves it
+    function archived(projects: Record<string, ProjectMeta>) {
+      queryMock = makeProjectQuery(projects);
+      startMock = jest.fn(async ({ project_id }) => {
+        projects[project_id].state = "running";
+        return {};
+      });
+    }
+
+    it("restores an archived destination before copying into it", async () => {
+      archived({
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archived" },
+      });
+      cpMock = jest.fn(async () => {
+        // the restore came first
+        expect(startMock).toHaveBeenCalledWith({
+          account_id: "acct",
+          project_id: "dest",
+          wait: true,
+        });
+      });
+      const steps: string[] = [];
+      const { copyProjectFiles } = await import("./copy");
+      await copyProjectFiles({
+        src: { project_id: "src", path: "/root/a.txt" },
+        dests: [{ project_id: "dest", path: "/root/b.txt" }],
+        account_id: "acct",
+        progress: ({ step }) => steps.push(step),
+      });
+      expect(cpMock).toHaveBeenCalledTimes(1);
+      expect(startMock).toHaveBeenCalledTimes(1);
+      expect(steps).toContain("restore-archived");
+    });
+
+    it("restores an archived source before collecting from it", async () => {
+      archived({
+        src: { host_id: "h1", state: "archived" },
+        dest: { host_id: "h1" },
+      });
+      const { copyProjectFiles } = await import("./copy");
+      await copyProjectFiles({
+        src: { project_id: "src", path: "/root/a.txt" },
+        dests: [{ project_id: "dest", path: "/root/b.txt" }],
+        account_id: "acct",
+      });
+      expect(startMock).toHaveBeenCalledWith(
+        expect.objectContaining({ project_id: "src" }),
+      );
+      expect(cpMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("leaves other projects alone", async () => {
+      queryMock = makeProjectQuery({ src: "h1", dest: "h1" });
+      const { copyProjectFiles } = await import("./copy");
+      await copyProjectFiles({
+        src: { project_id: "src", path: "/root/a.txt" },
+        dests: [{ project_id: "dest", path: "/root/b.txt" }],
+        account_id: "acct",
+      });
+      expect(startMock).not.toHaveBeenCalled();
+    });
+
+    it("copies nothing when the restore fails", async () => {
+      queryMock = makeProjectQuery({
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archived" },
+      });
+      startMock = jest.fn(async () => {
+        throw new Error("no runtime sponsor");
+      });
+      const { copyProjectFiles } = await import("./copy");
+      await expect(
+        copyProjectFiles({
+          src: { project_id: "src", path: "/root/a.txt" },
+          dests: [{ project_id: "dest", path: "/root/b.txt" }],
+          account_id: "acct",
+        }),
+      ).rejects.toThrow(
+        "could not restore archived project dest before copying: Error: no runtime sponsor",
+      );
+      expect(cpMock).not.toHaveBeenCalled();
+    });
   });
 
   it("copies same-host absolute path via local cp", async () => {

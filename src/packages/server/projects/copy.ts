@@ -842,6 +842,79 @@ async function tryFastRemoteCopyArchive({
   };
 }
 
+// An archived project's files are only in its backup: its host no longer has
+// its volume.  A copy into one wrote to an empty home instead.  On the same
+// host, its next start restored the backup over that home, and the copied
+// files (e.g., a handout) were moved aside, lost to the student.  On another
+// host, the copy reported the new, empty volume as provisioned, so the next
+// start skipped the restore and the student saw only the copied files, their
+// work only in the backup.  Copying out of one (collecting) read an empty
+// home.  So archived projects are restored first, as starting them does
+// (routed to their owning bay), and only then copied into or out of.
+export async function restoreArchivedProjects({
+  account_id,
+  project_ids,
+  progress,
+  timeout_ms = COPY_FILES_TIMEOUT_MS,
+}: {
+  account_id: string;
+  project_ids: string[];
+  progress?: CopyProgress;
+  timeout_ms?: number;
+}): Promise<string[]> {
+  const archived = await archivedProjects(project_ids);
+  if (archived.length == 0) return [];
+  // only now: the projects API is large, and rarely needed here
+  const { start } = await import("@cocalc/server/conat/api/projects");
+  const deadline = Date.now() + timeout_ms;
+  for (const project_id of archived) {
+    report(progress, {
+      step: "restore-archived",
+      message: "restoring an archived project from its backup before copying",
+      detail: { project_id },
+    });
+    try {
+      await start({ account_id, project_id, wait: true });
+      // a start already in progress is joined without waiting for it
+      while ((await archivedProjects([project_id])).length > 0) {
+        if (Date.now() > deadline) {
+          throw new Error("timed out waiting for it to be restored");
+        }
+        await new Promise((resolve) =>
+          setTimeout(resolve, RESTORE_ARCHIVED_POLL_MS),
+        );
+      }
+    } catch (err) {
+      throw new Error(
+        `could not restore archived project ${project_id} before copying: ${err}`,
+      );
+    }
+    logger.info("copy: restored an archived project before copying", {
+      project_id,
+    });
+  }
+  return archived;
+}
+
+const RESTORE_ARCHIVED_POLL_MS = 1000;
+
+async function archivedProjects(project_ids: string[]): Promise<string[]> {
+  const { rows } = await getPool().query<{
+    project_id: string;
+    state: string | null;
+  }>(
+    `
+      SELECT project_id, state->>'state' AS state
+      FROM projects
+      WHERE project_id = ANY($1)
+    `,
+    [project_ids],
+  );
+  return rows
+    .filter(({ state }) => state === "archived")
+    .map(({ project_id }) => project_id);
+}
+
 async function getHostIds(project_ids: string[]): Promise<Map<string, string>> {
   const { rows } = await getPool().query<{
     project_id: string;
@@ -1235,6 +1308,16 @@ export async function copyProjectFiles({
   for (const dest of normalizedDests) {
     projectIds.add(dest.project_id);
   }
+  // Before their hosts are looked up: a restore may place a project anew.
+  // (A copy from a snapshot reads the source from its backup.)
+  await restoreArchivedProjects({
+    account_id,
+    project_ids: snapshot_id
+      ? normalizedDests.map(({ project_id }) => project_id)
+      : Array.from(projectIds),
+    progress,
+    timeout_ms,
+  });
   const hostIds = await getHostIds(Array.from(projectIds));
   const srcHostId = hostIds.get(src.project_id)!;
   const srcProjectClient = await getProjectFileServerClient({
