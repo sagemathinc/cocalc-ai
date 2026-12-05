@@ -19,6 +19,11 @@ import {
 
 const logger = getLogger("project-host:browser-runtime");
 const DEFAULT_SWEEP_INTERVAL_MS = 30_000;
+// Browsers publish presence every 45 s, and what they published while this
+// daemon was down (a restart or upgrade) was lost. So the first sweeps after
+// a start wait this long, which gives every open browser several chances to
+// be heard again.
+const DEFAULT_STARTUP_GRACE_MS = 3 * 60_000;
 const STOP_CONCURRENCY = 4;
 
 function positiveIntegerEnv(name: string, fallback: number): number {
@@ -94,21 +99,28 @@ export function startBrowserIdleStopMaintenance({
     "COCALC_PROJECT_HOST_BROWSER_IDLE_SWEEP_INTERVAL_MS",
     DEFAULT_SWEEP_INTERVAL_MS,
   ),
+  startup_grace_ms = positiveIntegerEnv(
+    "COCALC_PROJECT_HOST_BROWSER_IDLE_STARTUP_GRACE_MS",
+    DEFAULT_STARTUP_GRACE_MS,
+  ),
   now = Date.now,
 }: {
   stopProject: (project_id: string) => Promise<void>;
   interval_ms?: number;
+  startup_grace_ms?: number;
   now?: () => number;
 }): () => void {
   let closed = false;
   let sweepRunning = false;
   const stopping = new Set<string>();
+  const startedAt = now();
 
   const sweep = async () => {
     if (closed || sweepRunning) return;
+    const sweepNow = now();
+    if (sweepNow - startedAt < startup_grace_ms) return;
     sweepRunning = true;
     try {
-      const sweepNow = now();
       const due = listProjectsByStates(["running"]).flatMap((project) => {
         const deadline = browserIdleStopDeadline({
           project,

@@ -7,6 +7,8 @@ import { join } from "node:path";
 const PROJECT = "11111111-2222-4333-8444-555555555555";
 const P = 1073741824;
 let mockMountinfo = "";
+// the owner the rootfs upper's idmapped view shows (undefined: not there)
+let mockUpperUid: number | undefined;
 const mockExecuteCode = jest.fn(async (_opts: any) => ({ stdout: "" }));
 
 jest.mock("@cocalc/backend/logger", () => {
@@ -40,10 +42,18 @@ jest.mock("fs/promises", () => {
       path === "/proc/self/mountinfo"
         ? mockMountinfo
         : await actual.readFile(path, ...rest),
+    lstat: async (path: any, ...rest: any[]) => {
+      if (`${path}`.endsWith("/rootfs-upper")) {
+        if (mockUpperUid == null) throw new Error("ENOENT");
+        return { uid: mockUpperUid };
+      }
+      return await actual.lstat(path, ...rest);
+    },
   };
 });
 
 const IDMAPPED = `/run/cocalc/project-rootfs/${PROJECT}/root`;
+const UPPER_VIEW = `/run/cocalc/project-views/${PROJECT}/rootfs-upper`;
 const DELAY_MS = 20;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // fails (instead of hanging) if p doesn't settle: a deadlock
@@ -83,6 +93,7 @@ describe("mount() with a rootfs that is already mounted", () => {
     jest.resetModules();
     mockExecuteCode.mockClear();
     mockMountinfo = "";
+    mockUpperUid = undefined;
     dir = await mkdtemp(join(tmpdir(), "rootfs-mount-"));
     home = join(dir, "home");
     process.env.COCALC_PROJECT_ROOTS = join(dir, "roots");
@@ -156,6 +167,42 @@ describe("mount() with a rootfs that is already mounted", () => {
       [expect.objectContaining({ args: expect.arrayContaining([IDMAPPED]) })],
     ]);
     expect(helperCalls("mount-overlay-project")).toHaveLength(1);
+  });
+
+  it("after a daemon restart, reuses an idmapped rootfs whose upper view shows the requested uid", async () => {
+    const { mount, getImageNamePath, unmountAll } = await import("./rootfs");
+    // a previous daemon mounted it idmapped for P, with this image; the
+    // project's container still runs
+    const mounted = trackMounts([IDMAPPED, UPPER_VIEW]);
+    const imageName = getImageNamePath(home);
+    await mkdir(dirname(imageName), { recursive: true });
+    await writeFile(imageName, "image-a");
+
+    // the view shows another uid, or isn't there: no proof of P, refused
+    mockUpperUid = P + 1;
+    await expect(
+      mount({ project_id: PROJECT, home, idmapUid: P }),
+    ).rejects.toThrow("is mounted for another runtime uid");
+    mockUpperUid = P;
+    mounted.delete(UPPER_VIEW);
+    mockMountinfo = [...mounted].map(line).join("\n");
+    await expect(
+      mount({ project_id: PROJECT, home, idmapUid: P }),
+    ).rejects.toThrow("is mounted for another runtime uid");
+    mounted.add(UPPER_VIEW);
+    mockMountinfo = [...mounted].map(line).join("\n");
+
+    // a sandbox run asks for P: reused, nothing detached or mounted
+    expect(await mount({ project_id: PROJECT, home, idmapUid: P })).toBe(
+      IDMAPPED,
+    );
+    expect(helperCalls("umount-overlay-project")).toHaveLength(0);
+    expect(helperCalls("mount-overlay-project")).toHaveLength(0);
+    // and it is taken down where it is
+    await unmountAll(PROJECT, { immediate: true });
+    expect(helperCalls("umount-overlay-project")).toEqual([
+      [expect.objectContaining({ args: expect.arrayContaining([IDMAPPED]) })],
+    ]);
   });
 
   it("decides, proves, detaches and mounts under one lock: a competing mount can't slip in", async () => {
@@ -345,6 +392,24 @@ describe("mount() with a rootfs that is already mounted", () => {
     ).rejects.toThrow("may still be in use");
     expect(proof).not.toHaveBeenCalled();
     expect([...mounted]).toEqual([plainPath]);
+  });
+
+  it("retains one more lease only on a rootfs this daemon holds", async () => {
+    const { mount, retainLease, heldLeases, unmount } =
+      await import("./rootfs");
+    trackMounts();
+    expect(await retainLease(PROJECT)).toBe(false);
+    expect(heldLeases(PROJECT)).toBe(0);
+    await mount({ project_id: PROJECT, home });
+    expect(await retainLease(PROJECT)).toBe(true);
+    expect(heldLeases(PROJECT)).toBe(2);
+    // the retained lease keeps the rootfs mounted after the first goes
+    await unmount(PROJECT);
+    await sleep(3 * DELAY_MS);
+    expect(helperCalls("umount-overlay-project")).toHaveLength(0);
+    await unmount(PROJECT);
+    await sleep(3 * DELAY_MS);
+    expect(helperCalls("umount-overlay-project")).toHaveLength(1);
   });
 
   it("refuses another image while the rootfs is held", async () => {

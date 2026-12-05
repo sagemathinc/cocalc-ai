@@ -184,7 +184,9 @@ def run_reconcile(cfg: BootstrapConfig, restart_if_changed: bool = False) -> int
             report_bootstrap_status(
                 cfg, "running", "Installing container runtime"
             )
-            extract_bundle(cfg, cfg.container_runtime_bundle)
+            install_oci_runtime(
+                cfg, extract_bundle(cfg, cfg.container_runtime_bundle)
+            )
         # stopped before the config changes, so no root podman runs meanwhile
         disable_root_podman_units(cfg)
         configure_podman(cfg)
@@ -241,7 +243,7 @@ def run_reconcile(cfg: BootstrapConfig, restart_if_changed: bool = False) -> int
         # covers both files), so rebuild the rules for the env it now runs with.
         reconcile_project_network_limits(cfg)
         record_operation_success(cfg, "reconcile")
-        report_bootstrap_status(cfg, "done", "Host software reconciled")
+        report_bootstrap_status(cfg, "done", with_project_exec_warnings("Host software reconciled"))
         log_line(cfg, "bootstrap: reconcile completed successfully")
         return 0
     except Exception as exc:
@@ -277,7 +279,7 @@ def run_reconcile_helpers(cfg: BootstrapConfig) -> int:
         reconcile_host_service_cgroup(cfg)
         configure_cloudflared_with_options(cfg, install_package=False)
         record_operation_success(cfg, "reconcile")
-        report_bootstrap_status(cfg, "done", "Privileged host helpers reconciled")
+        report_bootstrap_status(cfg, "done", with_project_exec_warnings("Privileged host helpers reconciled"))
         log_line(cfg, "bootstrap: helper-only reconcile completed successfully")
         return 0
     except Exception as exc:
@@ -304,7 +306,7 @@ def run_reconcile_environment(cfg: BootstrapConfig) -> int:
         # the env files it loaded on its first pass after starting.
         record_operation_success(cfg, "reconcile")
         report_bootstrap_status(
-            cfg, "done", "Managed project-host environment reconciled"
+            cfg, "done", "Managed project-host environment reconciled (environment only; helpers not reconciled)"
         )
         log_line(cfg, "bootstrap: environment-only reconcile completed successfully")
         return 0
@@ -318,7 +320,7 @@ def run_bootstrap(cfg: BootstrapConfig) -> int:
     run_reconcile(cfg)
     report_bootstrap_status(cfg, "running", "Starting project-host services")
     start_project_host(cfg)
-    report_bootstrap_status(cfg, "running", "Finalizing bootstrap")
+    report_bootstrap_status(cfg, "running", with_project_exec_warnings("Finalizing bootstrap"))
     mark_bootstrap_done(cfg)
     write_bootstrap_state_files(cfg)
     log_line(cfg, "bootstrap: completed successfully")
@@ -375,11 +377,17 @@ def main(argv: list[str]) -> int:
                     extract_bundle(cfg, cfg.project_host_bundle)
                     write_wrapper(cfg)
                     write_helpers(cfg)
+                    if PROJECT_EXEC_WARNINGS:
+                        report_bootstrap_status(
+                            cfg, "done", with_project_exec_warnings("Project-host bundle refreshed")
+                        )
                 if (
                     "container_runtime_bundle" in only
                     and cfg.container_runtime_bundle is not None
                 ):
-                    extract_bundle(cfg, cfg.container_runtime_bundle)
+                    install_oci_runtime(
+                        cfg, extract_bundle(cfg, cfg.container_runtime_bundle)
+                    )
                 if "project_bundle" in only:
                     extract_bundle(cfg, cfg.project_bundle)
                 if "tools_bundle" in only:

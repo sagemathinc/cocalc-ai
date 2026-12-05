@@ -15,6 +15,11 @@ import {
 } from "./codex-auth-registry";
 import { touchSubscriptionCacheUsage } from "./codex-subscription-cache-gc";
 import { spawnCodexInProjectContainer } from "./codex-project";
+import {
+  spawnCodexDeviceLoginSeparate,
+  type SeparateCodexDeviceLogin,
+} from "./codex-device-login-separate";
+import { hostRuntimeUidMode } from "@cocalc/project-runner/run/podman-launch";
 import { PROJECT_RUNTIME_SUBSCRIPTION_CODEX_HOME } from "./codex-runtime-paths";
 import { projectNetworkPolicyFromRunQuota } from "../network-policy-quota";
 import { getProject } from "../sqlite/projects";
@@ -49,6 +54,10 @@ type DeviceAuthSession = {
   registryCreated?: boolean;
   syncError?: string;
   leaseId: string;
+  // a separate host's login (codex-device-login-separate.ts): its container
+  // must be proven gone, and the staging home given back, before anything
+  // reads the staging home or it is removed
+  separate?: SeparateCodexDeviceLogin;
 };
 
 type DeviceAuthVerifier = (opts: {
@@ -135,11 +144,13 @@ export const CODEX_DEVICE_AUTH_NO_INTERNET_ERROR =
 // Device login runs inside the project container and must reach OpenAI, so it
 // cannot succeed in a project without internet access; it would only time out
 // with a bare exit code. Only a known run quota counts: an unknown project is
-// left to the normal path.
-function projectHasNoInternet(projectId: string): boolean {
+// left to the normal path (on a keep-id host, Codex's restricted egress proxy).
+// A separate host's login has no such proxy: there an unknown run quota counts
+// as no internet access.
+function projectHasNoInternet(projectId: string, separate: boolean): boolean {
   const runQuota = getProject(projectId)?.run_quota;
   return (
-    runQuota != null &&
+    (runQuota != null || separate) &&
     projectNetworkPolicyFromRunQuota(runQuota) === "disabled"
   );
 }
@@ -233,7 +244,8 @@ export async function startCodexDeviceAuth(
     );
   }
 
-  if (projectHasNoInternet(projectId)) {
+  const separate = hostRuntimeUidMode().state === "separate";
+  if (projectHasNoInternet(projectId, separate)) {
     throw new Error(CODEX_DEVICE_AUTH_NO_INTERNET_ERROR);
   }
 
@@ -267,23 +279,33 @@ export async function startCodexDeviceAuth(
     credentialId,
   });
 
-  let spawned;
+  let spawned: { proc: ChildProcess };
+  let separateLogin: SeparateCodexDeviceLogin | undefined;
   try {
-    spawned = await spawnCodexInProjectContainer({
-      projectId,
-      accountId,
-      args: ["login", "--device-auth"],
-      // Keep this process-specific. Normal Codex turns retain project-local
-      // sessions, while device login writes only to the protected host cache.
-      execOnlyEnv: {
-        CODEX_HOME: PROJECT_RUNTIME_SUBSCRIPTION_CODEX_HOME,
-      },
-      authRuntime,
-      touchReason: "codex-device-auth",
-      // This is a staging home. The verified lifecycle operation below is the
-      // only path allowed to publish it to the account credential registry.
-      syncSubscriptionAuthOnExit: false,
-    });
+    if (separate) {
+      // a one-off sandbox run under the project's ids: the side container
+      // below is refused on a separate host
+      separateLogin = await spawnCodexDeviceLoginSeparate({
+        projectId,
+        codexHome,
+      });
+      spawned = separateLogin;
+    } else
+      spawned = await spawnCodexInProjectContainer({
+        projectId,
+        accountId,
+        args: ["login", "--device-auth"],
+        // Keep this process-specific. Normal Codex turns retain project-local
+        // sessions, while device login writes only to the protected host cache.
+        execOnlyEnv: {
+          CODEX_HOME: PROJECT_RUNTIME_SUBSCRIPTION_CODEX_HOME,
+        },
+        authRuntime,
+        touchReason: "codex-device-auth",
+        // This is a staging home. The verified lifecycle operation below is the
+        // only path allowed to publish it to the account credential registry.
+        syncSubscriptionAuthOnExit: false,
+      });
   } catch (err) {
     await rm(codexHome, { recursive: true, force: true }).catch(() => {});
     await releaseCodexDeviceAuthLease({ projectId, accountId, leaseId });
@@ -303,11 +325,16 @@ export async function startCodexDeviceAuth(
     state: "pending",
     output: "",
     leaseId,
+    separate: separateLogin,
   };
   sessions.set(id, session);
 
   proc.stdout?.on("data", (chunk) => appendOutput(session, chunk.toString()));
   proc.stderr?.on("data", (chunk) => appendOutput(session, chunk.toString()));
+  if (separateLogin) {
+    watchSeparateLogin(session, separateLogin, verifySubscriptionAuth);
+    return snapshot(session);
+  }
   proc.on("error", (err) => {
     session.state = "failed";
     session.error = `${err}`;
@@ -320,99 +347,146 @@ export async function startCodexDeviceAuth(
     });
     void cleanupPendingAuthHome(session);
   });
-  proc.on("exit", (code, signal) => {
-    session.exitCode = code;
-    session.signal = signal;
-    session.updatedAt = Date.now();
-    if (session.state === "canceled") return;
-    if (code === 0) {
-      session.state = "syncing";
-      void touchSubscriptionCacheUsage(session.codexHome).catch((err) => {
-        logger.warn("failed to touch local codex subscription cache marker", {
+  proc.on("exit", (code, signal) =>
+    onLoginExit(session, code, signal, verifySubscriptionAuth),
+  );
+
+  return snapshot(session);
+}
+
+// A separate host's login: the outcome counts only once the run is settled
+// (container gone, staging home the daemon's again and checked); until then
+// nothing reads or removes the staging home.
+function watchSeparateLogin(
+  session: DeviceAuthSession,
+  login: SeparateCodexDeviceLogin,
+  verifySubscriptionAuth?: DeviceAuthVerifier,
+): void {
+  let clientError: string | undefined;
+  login.proc.on("error", (err) => {
+    clientError = `${err}`;
+  });
+  login.settled.then(
+    ({ code, signal }) => {
+      if (clientError && code !== 0 && !session.error) {
+        session.error = clientError;
+      }
+      onLoginExit(session, code, signal, verifySubscriptionAuth);
+      if (session.state === "canceled") void cleanupPendingAuthHome(session);
+    },
+    (err) => {
+      logger.warn("codex device auth: the sign-in's run did not end cleanly", {
+        id: session.id,
+        projectId: session.projectId,
+        accountId: session.accountId,
+        err: `${err}`,
+      });
+      if (session.state !== "canceled") {
+        session.state = "failed";
+        session.error =
+          "ChatGPT sign-in could not be completed on this host. Please try again.";
+      }
+      session.updatedAt = Date.now();
+      void cleanupPendingAuthHome(session);
+    },
+  );
+}
+
+function onLoginExit(
+  session: DeviceAuthSession,
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  verifySubscriptionAuth?: DeviceAuthVerifier,
+): void {
+  const { id, projectId, accountId } = session;
+  session.exitCode = code;
+  session.signal = signal;
+  session.updatedAt = Date.now();
+  if (session.state === "canceled") return;
+  if (code === 0) {
+    session.state = "syncing";
+    void touchSubscriptionCacheUsage(session.codexHome).catch((err) => {
+      logger.warn("failed to touch local codex subscription cache marker", {
+        id,
+        projectId,
+        accountId,
+        err: `${err}`,
+      });
+    });
+    void (async () => {
+      try {
+        const verification = verifySubscriptionAuth
+          ? await verifySubscriptionAuth({
+              projectId: session.projectId,
+              accountId: session.accountId,
+              codexHome: session.codexHome,
+              credentialId: session.credentialId,
+            })
+          : undefined;
+        if (sessions.get(session.id)?.state === "canceled") return;
+        const result = await pushSubscriptionAuthToRegistry({
+          projectId: session.projectId,
+          accountId: session.accountId,
+          credentialId: session.credentialId,
+          create: session.create,
+          codexHome: session.codexHome,
+          descriptorMetadata: verification?.descriptorMetadata,
+        });
+        if (sessions.get(session.id)?.state === "canceled") return;
+        session.syncedToRegistry = result.ok;
+        if (!result.ok) {
+          session.state = "failed";
+          session.syncError = "unable to sync credentials to central registry";
+          session.error = result.error
+            ? `ChatGPT sign-in succeeded, but CoCalc could not save the credential: ${result.error}`
+            : "ChatGPT sign-in succeeded, but CoCalc could not save the credential. Please try signing in again.";
+          session.updatedAt = Date.now();
+          return;
+        }
+        session.credentialId = result.id;
+        session.registryCreated = result.created;
+        session.syncError = undefined;
+        session.state = "completed";
+        session.updatedAt = Date.now();
+      } catch (err) {
+        const current = sessions.get(session.id);
+        if (!current || current.state === "canceled") return;
+        logger.warn("codex device auth verification failed", {
           id,
           projectId,
           accountId,
+          syncedToRegistry: session.syncedToRegistry,
           err: `${err}`,
         });
-      });
-      void (async () => {
-        try {
-          const verification = verifySubscriptionAuth
-            ? await verifySubscriptionAuth({
-                projectId: session.projectId,
-                accountId: session.accountId,
-                codexHome: session.codexHome,
-                credentialId: session.credentialId,
-              })
-            : undefined;
-          if (sessions.get(session.id)?.state === "canceled") return;
-          const result = await pushSubscriptionAuthToRegistry({
-            projectId: session.projectId,
-            accountId: session.accountId,
-            credentialId: session.credentialId,
-            create: session.create,
-            codexHome: session.codexHome,
-            descriptorMetadata: verification?.descriptorMetadata,
-          });
-          if (sessions.get(session.id)?.state === "canceled") return;
-          session.syncedToRegistry = result.ok;
-          if (!result.ok) {
-            session.state = "failed";
-            session.syncError =
-              "unable to sync credentials to central registry";
-            session.error = result.error
-              ? `ChatGPT sign-in succeeded, but CoCalc could not save the credential: ${result.error}`
-              : "ChatGPT sign-in succeeded, but CoCalc could not save the credential. Please try signing in again.";
-            session.updatedAt = Date.now();
-            return;
-          }
-          session.credentialId = result.id;
-          session.registryCreated = result.created;
-          session.syncError = undefined;
-          session.state = "completed";
-          session.updatedAt = Date.now();
-        } catch (err) {
-          const current = sessions.get(session.id);
-          if (!current || current.state === "canceled") return;
-          logger.warn("codex device auth verification failed", {
-            id,
-            projectId,
-            accountId,
-            syncedToRegistry: session.syncedToRegistry,
-            err: `${err}`,
-          });
-          session.state = "failed";
-          session.syncedToRegistry = session.syncedToRegistry === true;
-          session.syncError = `${err}`;
-          session.error =
-            "ChatGPT sign-in succeeded, but CoCalc could not verify that Codex can use the saved credential. Please try signing in again.";
-          session.updatedAt = Date.now();
-        } finally {
-          await cleanupPendingAuthHome(session);
-        }
-      })();
-    } else {
-      session.state = "failed";
-      if (!session.error) {
-        // Promote common known failures to actionable user-facing errors.
-        session.error = classifyDeviceAuthFailure(session.output, code ?? null);
-        if (session.error.startsWith("codex login exited")) {
-          session.error = `codex login exited with code=${code} signal=${signal}`;
-        }
+        session.state = "failed";
+        session.syncedToRegistry = session.syncedToRegistry === true;
+        session.syncError = `${err}`;
+        session.error =
+          "ChatGPT sign-in succeeded, but CoCalc could not verify that Codex can use the saved credential. Please try signing in again.";
+        session.updatedAt = Date.now();
+      } finally {
+        await cleanupPendingAuthHome(session);
       }
-      void cleanupPendingAuthHome(session);
+    })();
+  } else {
+    session.state = "failed";
+    if (!session.error) {
+      // Promote common known failures to actionable user-facing errors.
+      session.error = classifyDeviceAuthFailure(session.output, code ?? null);
+      if (session.error.startsWith("codex login exited")) {
+        session.error = `codex login exited with code=${code} signal=${signal}`;
+      }
     }
-    logger.debug("codex device auth exited", {
-      id,
-      projectId,
-      accountId,
-      state: session.state,
-      code,
-      signal,
-    });
+    void cleanupPendingAuthHome(session);
+  }
+  logger.debug("codex device auth exited", {
+    id,
+    projectId,
+    accountId,
+    state: session.state,
+    code,
+    signal,
   });
-
-  return snapshot(session);
 }
 
 function snapshot(session: DeviceAuthSession) {
@@ -453,6 +527,12 @@ export function cancelCodexDeviceAuth(id: string): boolean {
   if (session.state !== "pending") return false;
   session.state = "canceled";
   session.updatedAt = Date.now();
+  if (session.separate) {
+    // kills the client and removes the container; the staging home is
+    // cleaned up once the run is settled (watchSeparateLogin)
+    session.separate.cancel();
+    return true;
+  }
   try {
     session.proc.kill("SIGTERM");
   } catch (err) {

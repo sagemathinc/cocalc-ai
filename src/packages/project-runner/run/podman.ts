@@ -60,7 +60,10 @@ import { type RestoreMode } from "@cocalc/conat/files/file-server";
 import { basename, join, relative, isAbsolute } from "node:path";
 import {
   detachLeftovers as detachRootfsLeftovers,
+  heldLeases as heldRootfsLeases,
+  retainLease as retainRootfsLease,
   mount as mountRootFs,
+  unmount as unmountRootFs,
   unmountAll as unmountAllRootFs,
 } from "./rootfs";
 import { type ProjectState } from "@cocalc/conat/project/runner/state";
@@ -93,7 +96,11 @@ import getLogger from "@cocalc/backend/logger";
 import { writeStartupScripts } from "./startup-scripts";
 import { podman } from "@cocalc/backend/podman";
 import getPort from "@cocalc/backend/get-port";
-import { DEFAULT_PROJECT_RUNTIME_HOME } from "@cocalc/util/project-runtime";
+import {
+  DEFAULT_PROJECT_RUNTIME_GID,
+  DEFAULT_PROJECT_RUNTIME_HOME,
+  DEFAULT_PROJECT_RUNTIME_UID,
+} from "@cocalc/util/project-runtime";
 import { PROJECT_STARTUP_SCRIPT_PATH } from "@cocalc/util/project-startup-script";
 import { getConatClient } from "./conat-client";
 import {
@@ -105,9 +112,11 @@ import { resolveSharedScratchMount } from "./shared-scratch";
 import {
   gcProjectViews,
   hardenProjectDataRoot,
+  mountedProjectViewKinds,
   mountProjectView,
   noteRuntimeUidModeStatus,
   projectHasViews,
+  projectViewCurrent,
   projectViewPath,
   projectViewSource,
   PROJECT_VIEW_ROOT,
@@ -118,8 +127,28 @@ import {
   type ProjectViewKind,
 } from "./runtime-host";
 import { checkDaemonStateAfterSeparateStart } from "./runtime-hardening";
-import { keepIdUsernsArgs, type RuntimeIdentity } from "./runtime-identity";
-import { projectLaunchPolicy } from "./podman-launch";
+import {
+  keepIdUsernsArgs,
+  parseIdMap,
+  type MapExtent,
+  type RuntimeIdentity,
+} from "./runtime-identity";
+import {
+  hostRuntimeUidMode,
+  policyRuntimeArgs,
+  projectLaunchPolicy,
+} from "./podman-launch";
+import {
+  checkStartedRuntime,
+  noteKeepIdRuntime,
+  OciRuntimeUnavailableError,
+  ociRuntimeQuarantined,
+  readProcSnapshot,
+  REAL_POST_START_DEPS,
+  requireOciRuntimeForStart,
+  verifyStartedRuntime,
+  type LastStart,
+} from "./oci-runtime";
 import { mintPodmanLauncher } from "@cocalc/backend/podman/launcher-mint";
 import { scheduleRuntimeUidCheck } from "./runtime-uid-monitor";
 import { projectPoolCgroupPath } from "./project-pool-cgroup";
@@ -254,12 +283,35 @@ export function projectBrowserRunHostPath(project_id: string): string {
 
 async function prepareProjectBrowserRunHostPath(
   project_id: string,
+  // its view is mounted (shared with a running sandbox): empty the dir the
+  // view shows instead of making a new one
+  { inPlace = false }: { inPlace?: boolean } = {},
 ): Promise<string> {
   const path = projectBrowserRunHostPath(project_id);
+  if (inPlace) {
+    await emptyDirInPlace(path);
+    return path;
+  }
   await mkdir(PROJECT_BROWSER_RUN_HOST_ROOT, { recursive: true, mode: 0o711 });
   await rm(path, { recursive: true, force: true });
   await mkdir(path, { mode: 0o700 });
   return path;
+}
+
+/**
+ * Remove everything in the directory path (a daemon-owned runtime dir, never
+ * a symlink), keeping the directory itself: a view mounted from it keeps
+ * showing it. rm never follows a symlink it removes.
+ */
+export async function emptyDirInPlace(path: string): Promise<void> {
+  const info = await lstat(path);
+  if (!info.isDirectory() || info.isSymbolicLink()) {
+    throw Error(`${path} is not a directory`);
+  }
+  for (const name of await readdir(path)) {
+    await rm(join(path, name), { recursive: true, force: true });
+  }
+  await chmod(path, 0o700);
 }
 
 async function cleanupProjectBrowserRunHostPath(project_id: string) {
@@ -269,27 +321,36 @@ async function cleanupProjectBrowserRunHostPath(project_id: string) {
   });
 }
 
-/** Stop the project's browser containers (they use its rootfs and network). */
+/**
+ * Stop the project's browser containers (they use its rootfs and network).
+ * Resolves with the names Podman still lists afterwards (none: all gone), or
+ * undefined when it can't tell.
+ */
 export async function stopProjectBrowserContainers(
   project_id: string,
-): Promise<void> {
+): Promise<string[] | undefined> {
   const prefix = sharedBrowserContainerName(project_id, SHARED_BROWSER_APP_ID);
-  let names: string[] = [];
-  try {
+  const list = async (): Promise<string[]> => {
     const { stdout } = await podman(
       ["ps", "-a", "--format", "{{.Names}}", "--filter", `name=^${prefix}`],
       { timeout: 30 },
     );
-    names = `${stdout ?? ""}`
+    return `${stdout ?? ""}`
       .split("\n")
       .map((name) => name.trim())
       .filter((name) => name === prefix || name.startsWith(`${prefix}-`));
+  };
+  let names: string[] = [];
+  try {
+    names = await list();
   } catch (err) {
     logger.warn("stop: listing browser containers failed", {
       project_id,
       err: `${err}`,
     });
+    return undefined;
   }
+  if (names.length === 0) return [];
   for (const name of names)
     await podman(["rm", "-f", "-t", "5", name], { timeout: 30 }).catch((err) =>
       logger.warn("stop: removing browser container failed", {
@@ -298,6 +359,15 @@ export async function stopProjectBrowserContainers(
         err: `${err}`,
       }),
     );
+  try {
+    return await list();
+  } catch (err) {
+    logger.warn("stop: listing browser containers failed", {
+      project_id,
+      err: `${err}`,
+    });
+    return undefined;
+  }
 }
 
 export async function cleanupProjectSecretsHostPath(
@@ -453,13 +523,25 @@ export async function cleanupStaleProjectContainers(): Promise<void> {
 export async function writeProjectSecretsHostPath({
   project_id,
   secrets,
+  inPlace = false,
 }: {
   project_id: string;
   secrets?: Record<string, string>;
+  // its view is mounted (shared with a running sandbox): fill the dir the
+  // view shows instead of replacing it
+  inPlace?: boolean;
 }): Promise<string> {
   const path = projectSecretsHostPath(project_id);
   await mkdir(PROJECT_SECRETS_HOST_ROOT, { recursive: true, mode: 0o700 });
   await chmod(PROJECT_SECRETS_HOST_ROOT, 0o700);
+  if (inPlace) {
+    const info = await lstat(path);
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      throw new Error("project secrets runtime path is unavailable");
+    }
+    await syncProjectSecretsInPlace(path, secrets ?? {});
+    return path;
+  }
   const tmpPath = await mkdtemp(join(PROJECT_SECRETS_HOST_ROOT, ".tmp-"));
   try {
     await chmod(tmpPath, 0o700);
@@ -524,37 +606,46 @@ export async function refreshProjectSecretsHostPath({
       throw new Error("running project secrets mount identity mismatch");
     }
 
-    const staging = await mkdtemp(join(PROJECT_SECRETS_HOST_ROOT, ".sync-"));
-    try {
-      await chmod(staging, 0o700);
-      const normalized = new Map<string, string>();
-      for (const [rawName, value] of Object.entries(secrets)) {
-        const name = normalizeProjectSecretName(rawName);
-        normalized.set(name, value);
-        const file = join(staging, name);
-        await writeFile(file, value, { mode: 0o400, flag: "wx" });
-        await chmod(file, 0o400);
-      }
-      for (const name of [...normalized.keys()].sort()) {
-        await rename(join(staging, name), join(path, name));
-        await chmod(join(path, name), 0o400);
-      }
-      const keep = new Set(normalized.keys());
-      for (const entry of await readdir(path, { withFileTypes: true })) {
-        const name = normalizeProjectSecretName(entry.name);
-        if (!entry.isFile() || entry.isSymbolicLink()) {
-          throw new Error("unexpected entry in project secrets runtime path");
-        }
-        if (!keep.has(name)) {
-          await rm(join(path, name), { force: true });
-        }
-      }
-      await chmod(path, 0o700);
-      return "updated_live";
-    } finally {
-      await rm(staging, { recursive: true, force: true }).catch(() => {});
-    }
+    await syncProjectSecretsInPlace(path, secrets);
+    return "updated_live";
   });
+}
+
+// Make the secrets dir at path hold exactly secrets, keeping the dir itself
+// (a running container, or a view, shows that dir).
+async function syncProjectSecretsInPlace(
+  path: string,
+  secrets: Record<string, string>,
+): Promise<void> {
+  const staging = await mkdtemp(join(PROJECT_SECRETS_HOST_ROOT, ".sync-"));
+  try {
+    await chmod(staging, 0o700);
+    const normalized = new Map<string, string>();
+    for (const [rawName, value] of Object.entries(secrets)) {
+      const name = normalizeProjectSecretName(rawName);
+      normalized.set(name, value);
+      const file = join(staging, name);
+      await writeFile(file, value, { mode: 0o400, flag: "wx" });
+      await chmod(file, 0o400);
+    }
+    for (const name of [...normalized.keys()].sort()) {
+      await rename(join(staging, name), join(path, name));
+      await chmod(join(path, name), 0o400);
+    }
+    const keep = new Set(normalized.keys());
+    for (const entry of await readdir(path, { withFileTypes: true })) {
+      const name = normalizeProjectSecretName(entry.name);
+      if (!entry.isFile() || entry.isSymbolicLink()) {
+        throw new Error("unexpected entry in project secrets runtime path");
+      }
+      if (!keep.has(name)) {
+        await rm(join(path, name), { force: true });
+      }
+    }
+    await chmod(path, 0o700);
+  } finally {
+    await rm(staging, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export function redactConfigurationForLog(
@@ -989,6 +1080,8 @@ type StartedContainerRuntime = {
   init_pid: number;
   conmon_pid: number;
   sandbox_path?: string;
+  // what Podman's database records (an observation, not evidence)
+  oci_runtime?: string;
 };
 
 async function inspectStartedContainerRuntime(
@@ -1001,7 +1094,7 @@ async function inspectStartedContainerRuntime(
       [
         "inspect",
         "--format",
-        "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}",
+        "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}|{{.NetworkSettings.SandboxKey}}|{{.OCIRuntime}}",
         name,
       ],
       { timeout: timeoutS },
@@ -1009,11 +1102,13 @@ async function inspectStartedContainerRuntime(
   } catch {
     return undefined;
   }
-  const [running, initPidText, conmonPidText, sandboxPath = ""] = `${
-    stdout ?? ""
-  }`
-    .trim()
-    .split("|", 4);
+  const [
+    running,
+    initPidText,
+    conmonPidText,
+    sandboxPath = "",
+    ociRuntime = "",
+  ] = `${stdout ?? ""}`.trim().split("|", 5);
   if (running !== "true") return undefined;
   const initPid = Number(initPidText);
   const conmonPid = Number(conmonPidText);
@@ -1031,6 +1126,7 @@ async function inspectStartedContainerRuntime(
     init_pid: initPid,
     conmon_pid: conmonPid,
     ...(sandboxPath ? { sandbox_path: sandboxPath } : {}),
+    ...(ociRuntime ? { oci_runtime: ociRuntime } : {}),
   };
 }
 
@@ -2255,7 +2351,7 @@ async function umountViewsIfAny(project_id: string): Promise<void> {
  * view sources; otherwise keep-id with the reason, which the launch gate
  * (podman-launch.ts) refuses on a host configured for separate.
  */
-async function separateIdentityForStart({
+export async function separateIdentityForStart({
   project_id,
   home,
   scratch,
@@ -2308,19 +2404,34 @@ async function separateIdentityForStart({
   };
 }
 
+const SHARED_VIEW_STALE =
+  "a running sandbox of this project still uses its earlier files; try again when it ends";
+
 async function projectMountSources({
   project_id,
   separate,
   sources,
+  shared,
 }: {
   project_id: string;
   separate?: { uid: number };
   sources: Partial<Record<ProjectViewKind, string>>;
+  // views already mounted and shared with a running sandbox: reused (they
+  // must still show their sources), never mounted again (the helper
+  // refuses a view that is already mounted)
+  shared?: ReadonlySet<ProjectViewKind>;
 }): Promise<Partial<Record<ProjectViewKind, string>>> {
   if (separate == null) return sources;
   const views: Partial<Record<ProjectViewKind, string>> = {};
   for (const kind of Object.keys(sources) as ProjectViewKind[]) {
     if (sources[kind] == null) continue;
+    if (shared?.has(kind)) {
+      if (!(await projectViewCurrent(project_id, kind, separate.uid))) {
+        throw Error(SHARED_VIEW_STALE);
+      }
+      views[kind] = projectViewPath(project_id, kind);
+      continue;
+    }
     views[kind] = await mountProjectView({
       project_id,
       kind,
@@ -2352,6 +2463,8 @@ async function startUnlocked(
   const timings = createPhaseTimingRecorder();
   const totalStarted = Date.now();
   const mountedHere = { rootfs: false, views: false };
+  // the views a running sandbox shares with this start (separate only)
+  let sharedViews: Set<ProjectViewKind> | undefined;
   try {
     starting.add(project_id);
     report({ type: "start-project", progress: 0 });
@@ -2458,6 +2571,16 @@ async function startUnlocked(
           sharedScratch: sharedScratchMount?.source,
         }),
     );
+    // The pinned OCI runtime (oci-runtime.ts): on a separate (or invalid)
+    // host, checked here before any podman create, refusing with the reason.
+    const uidState = hostRuntimeUidMode().state;
+    if (uidState !== "keep-id") {
+      await timings.measure(
+        "check_oci_runtime",
+        async () =>
+          await requireOciRuntimeForStart(project_id, { mode: uidState }),
+      );
+    }
     // The launch gate: a host configured for separate (or misconfigured)
     // refuses here, before any mount or podman create, instead of starting
     // the project as keep-id.
@@ -2469,9 +2592,20 @@ async function startUnlocked(
       await timings.measure("prepare_separate_runtime", async () => {
         // Every separate start re-applies the data root's hardening, and
         // takes down views a crashed earlier start may have left behind
-        // (with the rootfs, whose idmapped upper is one of them).
+        // (with the rootfs, whose idmapped upper is one of them). Views and
+        // a rootfs that a running sandbox of this project holds (counted
+        // under this lifecycle lock, see acquireSeparateSandbox) are shared
+        // instead: reused, and never taken down by this start.
         await hardenProjectDataRoot();
-        if (await projectHasViews(project_id)) {
+        // a browser left from before this start holds the leftovers only
+        // while Podman lists it
+        await releaseGoneBrowserLeases(project_id, "check");
+        if (sandboxHolderCount(project_id) > 0) {
+          sharedViews = mountedProjectViewKinds(
+            project_id,
+            await readMountinfo(),
+          );
+        } else if (await projectHasViews(project_id)) {
           // proof and detach in one step under the rootfs lock
           await detachRootfsLeftovers(project_id, {
             proveUnused: async () => await projectContainersGone(project_id),
@@ -2652,11 +2786,15 @@ async function startUnlocked(
         await writeProjectSecretsHostPath({
           project_id,
           secrets: config?.secrets,
+          inPlace: sharedViews?.has("secrets"),
         }),
     );
     const browserRunPath = await timings.measure(
       "prepare_browser_run_dir",
-      async () => await prepareProjectBrowserRunHostPath(project_id),
+      async () =>
+        await prepareProjectBrowserRunHostPath(project_id, {
+          inPlace: sharedViews?.has("browser-run"),
+        }),
     );
     // The container's view of each dir: the dir itself (keep-id), or its
     // idmapped view (separate), so files on disk keep the runtime user as
@@ -2674,6 +2812,7 @@ async function startUnlocked(
             secrets: projectSecretsPath,
             "browser-run": browserRunPath,
           },
+          shared: sharedViews,
         }),
     );
     const configuredSshPort =
@@ -2699,12 +2838,17 @@ async function startUnlocked(
 
     const args: string[] = [];
     args.push("create");
-    args.push(
-      ...(await timings.measure(
+    // a separate host: exactly the policy's pinned runtime; keep-id: today's
+    // choice, reported
+    const pinnedRuntime = policyRuntimeArgs(launchPolicy);
+    const runtimeArgs =
+      pinnedRuntime ??
+      (await timings.measure(
         "resolve_podman_runtime",
         async () => await podmanRuntimeArgs(),
-      )),
-    );
+      ));
+    if (pinnedRuntime == null) noteKeepIdRuntime(runtimeArgs);
+    args.push(...runtimeArgs);
     // Podman 4.9 cannot reliably enforce rootless per-container limits on the
     // production cgroup layout. Keep it from moving descendants out of the
     // root-owned aggregate pool; the pre-exec launcher provides containment.
@@ -2947,6 +3091,24 @@ async function startUnlocked(
           : `project container ${name} exited before reporting a running state${detail ? `\n${detail}` : ""}`,
       );
     }
+    if (launchPolicy.runtime != null) {
+      // conmon was told to run exactly the pinned runtime, which is still the
+      // verified file; otherwise the container is stopped without running
+      // any runtime (no podman rm here) and the host refuses further starts
+      const last = await timings.measure(
+        "verify_oci_runtime",
+        async () =>
+          await verifyStartedRuntime({
+            project_id,
+            init_pid: runtime.init_pid,
+            conmon_pid: runtime.conmon_pid,
+            inspect_oci_runtime: runtime.oci_runtime,
+            deps: REAL_POST_START_DEPS(),
+          }),
+      );
+      if (last.matched !== true)
+        throw new OciRuntimeUnavailableError(["runtime-mismatch"]);
+    }
     try {
       await timings.measure(
         "finalize_project_cgroup",
@@ -2999,8 +3161,17 @@ async function startUnlocked(
     };
   } catch (err) {
     // Undo only what this start mounted: a start refused because the rootfs
-    // or the views may still be in use must not take them down itself.
-    if (mountedHere.rootfs) {
+    // or the views may still be in use must not take them down itself. While
+    // a sandbox shares them, only this start's own rootfs lease goes.
+    const sandboxShares = sharedViews != null;
+    if (mountedHere.rootfs && sandboxShares) {
+      await unmountRootFs(project_id).catch((unmountErr) => {
+        logger.warn("start: failed to release rootfs after startup error", {
+          project_id,
+          err: `${unmountErr}`,
+        });
+      });
+    } else if (mountedHere.rootfs) {
       await unmountAllRootFs(project_id).catch((unmountErr) => {
         logger.warn("start: failed to unmount rootfs after startup error", {
           project_id,
@@ -3008,7 +3179,7 @@ async function startUnlocked(
         });
       });
     }
-    if (mountedHere.views) {
+    if (mountedHere.views && !sandboxShares) {
       await umountViewsIfAny(project_id).catch((unmountErr) => {
         logger.warn(
           "start: failed to unmount project views after startup error",
@@ -3019,7 +3190,11 @@ async function startUnlocked(
         );
       });
     }
-    await cleanupProjectSecretsHostPath(project_id).catch((cleanupErr) => {
+    await (
+      sandboxShares && sharedViews!.has("secrets")
+        ? emptyDirInPlace(projectSecretsHostPath(project_id))
+        : cleanupProjectSecretsHostPath(project_id)
+    ).catch((cleanupErr) => {
       logger.warn("start: failed to clean up project secrets after error", {
         project_id,
         err: `${cleanupErr}`,
@@ -3068,6 +3243,14 @@ export async function stop(opts: { project_id?: string; force?: boolean }) {
 
 async function stopUnlocked({ project_id }: { project_id: string }) {
   logger.debug("stop", { project_id });
+  if (ociRuntimeQuarantined(project_id)) {
+    // podman stop/rm would run the container's recorded runtime, the one
+    // that failed the check: removing it is an operator step (the podman
+    // gate refuses it too)
+    throw Error(
+      "this project's container was started with an unexpected runtime and was stopped without it; an operator removes it after fixing the runtime",
+    );
+  }
   if (stopping.has(project_id) || starting.has(project_id)) {
     return;
   }
@@ -3075,7 +3258,7 @@ async function stopUnlocked({ project_id }: { project_id: string }) {
     stopping.add(project_id);
     try {
       // First its browsers: they use its rootfs, and may share its network.
-      await stopProjectBrowserContainers(project_id);
+      const browsersLeft = await stopProjectBrowserContainers(project_id);
       const name = projectContainerName(project_id);
       if (await containerExists(name)) {
         try {
@@ -3141,17 +3324,72 @@ async function stopUnlocked({ project_id }: { project_id: string }) {
       // unmount while holding the project lifecycle lock. A quick restart can
       // cancel the delayed disposal and reuse the image-validated mount;
       // otherwise the lease manager detaches it after its grace period.
+      let viewsHeld = false;
       if (await projectHasViews(project_id)) {
-        // Separate runtime uid: the rootfs's idmapped upper is one of the
-        // project's views, so the rootfs goes now (no quick-restart reuse),
-        // then the views, before their sources are removed below.
-        await unmountAllRootFs(project_id, { immediate: true });
-        await umountProjectViews(project_id);
+        // The leases of the browsers Podman no longer lists go back; a
+        // browser it still lists (or any, when it can't tell) keeps its
+        // lease, and the views and rootfs stay mounted for it.
+        await releaseGoneBrowserLeases(project_id, browsersLeft ?? "unknown");
+        const browsersHold = browsersLeft == null || browsersLeft.length > 0;
+        if (browsersHold) {
+          logger.error(
+            "stop: a browser container of this project may still be alive; keeping its views and rootfs",
+            { project_id, browsers: browsersLeft },
+          );
+        }
+        viewsHeld = browsersHold || (await sandboxesHoldViews(project_id));
+        // A browser Podman lists that holds no lease here outlived a daemon
+        // restart: it gets one now (a spare lease, i.e. the container's own,
+        // first), so the release below never takes the last lease from
+        // under it. Podman can't tell: no lease goes at all.
+        const keepEveryLease =
+          browsersLeft == null ||
+          !(await adoptListedBrowsersLocked(project_id, browsersLeft));
+        if (viewsHeld && keepEveryLease) {
+          logger.error(
+            "stop: a browser of this project may run without a lease here; keeping every rootfs lease",
+            { project_id, browsers: browsersLeft },
+          );
+        } else if (viewsHeld) {
+          // A sandbox (or a browser) of this project still runs on the views
+          // and the rootfs: only the project container's own rootfs lease
+          // goes (never one a sandbox or a browser holds); the last sandbox
+          // or browser takes them down (releaseSeparateSandbox,
+          // releaseSeparateBrowser), or the next start's proven detach.
+          if (
+            heldRootfsLeases(project_id) >
+            sandboxHolderCount(project_id) + browserHolderCount(project_id)
+          ) {
+            await unmountRootFs(project_id, { immediate: false });
+          }
+        } else {
+          // Separate runtime uid: the rootfs's idmapped upper is one of the
+          // project's views, so the rootfs goes now (no quick-restart
+          // reuse), then the views, before their sources are removed below.
+          forgetBrowsers(project_id);
+          await unmountAllRootFs(project_id, { immediate: true });
+          await umountProjectViews(project_id);
+        }
       } else {
+        forgetBrowsers(project_id);
         await unmountAllRootFs(project_id, { immediate: false });
       }
-      await cleanupProjectSecretsHostPath(project_id);
-      await cleanupProjectBrowserRunHostPath(project_id);
+      if (viewsHeld) {
+        // their views stay mounted: empty the dirs they show, keep the dirs
+        await emptyDirInPlace(projectSecretsHostPath(project_id)).catch(
+          (err) => {
+            if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+          },
+        );
+        await emptyDirInPlace(projectBrowserRunHostPath(project_id)).catch(
+          (err) => {
+            if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+          },
+        );
+      } else {
+        await cleanupProjectSecretsHostPath(project_id);
+        await cleanupProjectBrowserRunHostPath(project_id);
+      }
       // Never report a stop whose processes are not known to be gone.
       await cleanupProjectCgroup(project_id).catch((err) => {
         throw Error(`the project container stopped, but ${err.message}`);
@@ -3163,6 +3401,780 @@ async function stopUnlocked({ project_id }: { project_id: string }) {
   } finally {
     stopping.delete(project_id);
   }
+}
+
+/*
+The ephemeral sandbox runs of a separate host (sandbox-exec.ts useEphemeral)
+run on the project's own views and idmapped rootfs, shared with the project
+container. Their holders are counted here, in memory, and every change of
+the count, like every start and stop, runs under the project's lifecycle
+lock, so the start, the stop and the sandboxes see one consistent state:
+
+- a sandbox mounts the views it needs that aren't mounted (the helper refuses
+  one that is), takes a rootfs lease and counts itself;
+- a stop while sandboxes run takes down nothing they use: it releases only
+  the container's own rootfs lease and empties the secrets and browser-run
+  dirs in place (their views stay mounted);
+- a start while sandboxes run reuses the mounted views (each must still show
+  its source) and the rootfs, mounting only what is missing;
+- the last sandbox to end, when none of the project's containers is alive
+  (the project container included: projectContainersGone, any doubt is
+  "alive"), takes down the rootfs (now: its idmapped upper is a view), the
+  views and the runtime dirs the stop kept.
+
+The count lives in this daemon only. After a restart it is zero while a
+sandbox launched before it may still run (at daemon startup on a separate
+host, runtime-uid-monitor.ts removes leftover sandbox containers). Before
+taking views down, a stop also asks Podman for live sandbox containers of the
+project; a start in that window is refused by its proof that nothing uses
+the leftovers. What remains: a stop after a restart, racing a sandbox Podman
+doesn't list yet, could take the views from under it. The sandbox then loses
+its files; it never gains access to anything.
+*/
+const sandboxHolders = new Map<string, number>();
+
+/** The sandbox runs holding the project's views now (this daemon's count). */
+export function sandboxHolderCount(project_id: string): number {
+  return sandboxHolders.get(project_id) ?? 0;
+}
+
+// Live sandbox containers of the project, as Podman lists them: for the case
+// the in-memory count can't know (a daemon restart). Any doubt answers true.
+async function sandboxesHoldViews(project_id: string): Promise<boolean> {
+  if (sandboxHolderCount(project_id) > 0) return true;
+  try {
+    const { stdout } = await podman(
+      [
+        "ps",
+        "--filter",
+        `name=^sandbox-${project_id}-`,
+        "--format",
+        "{{.Names}}|{{.State}}",
+      ],
+      { timeout: 30 },
+    );
+    for (const line of `${stdout ?? ""}`.split("\n")) {
+      const [name, state] = line.trim().split("|");
+      if (!name?.startsWith(`sandbox-${project_id}-`)) continue;
+      if (!CONTAINER_STATES_AT_REST.has(`${state ?? ""}`.trim().toLowerCase()))
+        return true;
+    }
+    return false;
+  } catch (err) {
+    logger.warn("stop: could not list sandbox containers; keeping views", {
+      project_id,
+      err: `${err}`,
+    });
+    return true;
+  }
+}
+
+export interface SeparateSandboxRuntime {
+  rootfs: string;
+  views: { home: string; scratch?: string };
+}
+
+/**
+ * A sandbox run's share of the project's views and rootfs (see above):
+ * mounts what is missing, takes a rootfs lease and counts the holder. Every
+ * successful call must be followed by releaseSeparateSandbox.
+ */
+export async function acquireSeparateSandbox({
+  project_id,
+  home,
+  scratch,
+  image,
+  uid,
+}: {
+  project_id: string;
+  home: string;
+  // mount scratch's view too (the run's /tmp)
+  scratch?: boolean;
+  image: string;
+  uid: number;
+}): Promise<SeparateSandboxRuntime> {
+  if (!isValidUUID(project_id)) throw Error("invalid project id");
+  return await withProjectLifecycleLock(project_id, async () => {
+    const kinds: ProjectViewKind[] = scratch ? ["home", "scratch"] : ["home"];
+    const holders = sandboxHolderCount(project_id);
+    let mounted = mountedProjectViewKinds(project_id, await readMountinfo());
+    const stale: ProjectViewKind[] = [];
+    for (const kind of kinds) {
+      if (
+        mounted.has(kind) &&
+        !(await projectViewCurrent(project_id, kind, uid))
+      )
+        stale.push(kind);
+    }
+    if (stale.length > 0) {
+      // leftovers (a crash, a run before a daemon restart): taken down only
+      // with the start's proof that nothing uses them
+      if (holders > 0) throw Error(SHARED_VIEW_STALE);
+      await detachRootfsLeftovers(project_id, {
+        proveUnused: async () => await projectContainersGone(project_id),
+        alsoDetach: async () => await umountProjectViews(project_id),
+      });
+      mounted = new Set();
+    }
+    const views: Partial<Record<ProjectViewKind, string>> = {};
+    try {
+      for (const kind of kinds) {
+        views[kind] = mounted.has(kind)
+          ? projectViewPath(project_id, kind)
+          : await mountProjectView({ project_id, kind, uid });
+      }
+      const lease = async () =>
+        await mountRootFs({
+          project_id,
+          home,
+          config: { image },
+          idmapUid: uid,
+        });
+      if (
+        holders === 0 &&
+        heldRootfsLeases(project_id) === 0 &&
+        (await state(project_id, true)) === "running"
+      ) {
+        // The project's container runs from before a daemon restart, so its
+        // start's rootfs lease is not in this daemon: take it again for it
+        // (its stop gives it back). Else this run's release would leave no
+        // holder, and the rootfs would be detached under the container.
+        await lease();
+      }
+      const rootfs = await lease();
+      sandboxHolders.set(project_id, holders + 1);
+      return {
+        rootfs,
+        views: {
+          home: views.home!,
+          ...(scratch ? { scratch: views.scratch! } : {}),
+        },
+      };
+    } catch (err) {
+      if (holders === 0) await takeDownSeparateRuntimeIfUnused(project_id);
+      throw err;
+    }
+  });
+}
+
+/** The end of a sandbox run (always, after acquireSeparateSandbox): gives
+ * its rootfs lease back; the last one takes the views down if nothing else
+ * uses them. Never throws. */
+export async function releaseSeparateSandbox(
+  project_id: string,
+): Promise<void> {
+  await withProjectLifecycleLock(project_id, async () => {
+    await unmountRootFs(project_id).catch((err) =>
+      logger.warn("sandbox: releasing the rootfs failed", {
+        project_id,
+        err: `${err}`,
+      }),
+    );
+    const holders = Math.max(0, sandboxHolderCount(project_id) - 1);
+    if (holders > 0) {
+      sandboxHolders.set(project_id, holders);
+      return;
+    }
+    sandboxHolders.delete(project_id);
+    await takeDownSeparateRuntimeIfUnused(project_id);
+  });
+}
+
+// Under the lifecycle lock with no sandbox holder: the rootfs (now: its
+// idmapped upper is a view), then the views, then the runtime dirs a stop
+// kept for them, only if none of the project's containers is alive.
+async function takeDownSeparateRuntimeIfUnused(project_id: string) {
+  let gone = false;
+  try {
+    gone = await projectContainersGone(project_id);
+  } catch (err) {
+    logger.warn("sandbox: could not prove the project's views unused", {
+      project_id,
+      err: `${err}`,
+    });
+  }
+  if (!gone) return;
+  try {
+    // no browser of the project is alive: their leases go with the rest
+    forgetBrowsers(project_id);
+    await unmountAllRootFs(project_id, { immediate: true });
+    await umountViewsIfAny(project_id);
+    await cleanupProjectSecretsHostPath(project_id);
+    await cleanupProjectBrowserRunHostPath(project_id);
+  } catch (err) {
+    logger.warn("sandbox: taking down the project's views failed", {
+      project_id,
+      err: `${err}`,
+    });
+  }
+}
+
+/*
+A project's shared browsers on a separate host (project-host
+shared-browser-containers.ts) run on the project's idmapped rootfs and its
+browser-run view, like a sandbox run, but only while the project runs: they
+never mount a view, they need the project's (mounted, current) browser-run
+view. Each holds a rootfs lease, recorded here by container name, and
+taken, like the run itself, under the project's lifecycle lock, so a stop
+can't take the views down between the checks and the run.
+
+A browser's lease is given back only once Podman lists no container of its
+name (removed once more if it does): otherwise it is kept, and so are the
+views (a stop keeps them while Podman lists a browser of the project, or
+can't tell). The next start, or the stop, gives back the leases of browsers
+no longer listed; the last holder takes the rootfs and views down when none
+of the project's containers is alive.
+*/
+const browserHolders = new Map<string, Set<string>>();
+
+/*
+A held browser is not necessarily a separate one: a stop gives a lease to any
+browser Podman lists (adoptListedBrowsersLocked), including one started under
+keep-id before the host was switched. Only these are known to run as the
+project's separate user, with the pinned runtime: the ones runSeparateBrowser
+launched (under the separate launch policy) and the ones proveSeparateBrowser
+proved. Adoption at a start, and the profiles handoff, need this, not a lease.
+*/
+const provenBrowsers = new Map<string, Set<string>>();
+
+function forgetBrowsers(project_id: string): void {
+  browserHolders.delete(project_id);
+  provenBrowsers.delete(project_id);
+}
+
+function forgetBrowser(project_id: string, name: string): void {
+  const proven = provenBrowsers.get(project_id);
+  proven?.delete(name);
+  if (proven?.size === 0) provenBrowsers.delete(project_id);
+}
+
+function markBrowserProven(project_id: string, name: string): void {
+  const proven = provenBrowsers.get(project_id) ?? new Set<string>();
+  proven.add(name);
+  provenBrowsers.set(project_id, proven);
+}
+
+/** Whether the browser container name holds a lease here AND is known to run
+ * as the project's separate user with the pinned runtime (see above). */
+export function separateBrowserProven(
+  project_id: string,
+  name: string,
+): boolean {
+  return (
+    separateBrowserHolds(project_id, name) &&
+    (provenBrowsers.get(project_id)?.has(name) ?? false)
+  );
+}
+
+/** How many browser containers of the project hold a rootfs lease here. */
+export function browserHolderCount(project_id: string): number {
+  return browserHolders.get(project_id)?.size ?? 0;
+}
+
+/** Whether the browser container name holds a lease on the project's
+ * rootfs (see above). */
+export function separateBrowserHolds(
+  project_id: string,
+  name: string,
+): boolean {
+  return browserHolders.get(project_id)?.has(name) ?? false;
+}
+
+/** Whether Podman certainly lists no container named name (any failure is
+ * no proof). */
+async function containerNameUnlisted(name: string): Promise<boolean> {
+  try {
+    const { stdout } = await podman(
+      ["ps", "-a", "--filter", `name=^${name}$`, "--format", "{{.Names}}"],
+      { timeout: 30 },
+    );
+    return `${stdout ?? ""}`.trim() === "";
+  } catch {
+    return false;
+  }
+}
+
+/** Whether Podman certainly lists a container named name (a failure
+ * throws). */
+async function containerNameListed(name: string): Promise<boolean> {
+  const { stdout } = await podman(
+    ["ps", "-a", "--filter", `name=^${name}$`, "--format", "{{.Names}}"],
+    { timeout: 30 },
+  );
+  return `${stdout ?? ""}`.split("\n").some((line) => line.trim() === name);
+}
+
+/** A browser container is gone: unlisted, or removed once more and then
+ * unlisted. */
+export async function browserContainerGone(name: string): Promise<boolean> {
+  if (await containerNameUnlisted(name)) return true;
+  await podman(["rm", "--force", "-t", "0", name], { timeout: 60 }).catch(
+    (err) =>
+      logger.warn("could not remove a browser container", {
+        name,
+        err: `${err}`,
+      }),
+  );
+  return await containerNameUnlisted(name);
+}
+
+// Under the lifecycle lock: each of names (browsers Podman lists) that
+// holds no lease here gets one, a spare lease first (one no sandbox or
+// browser holds: the project container's own), else a new one on the
+// mounted rootfs. Resolves false if one could not get a lease.
+async function adoptListedBrowsersLocked(
+  project_id: string,
+  names: string[],
+): Promise<boolean> {
+  let spare =
+    heldRootfsLeases(project_id) -
+    sandboxHolderCount(project_id) -
+    browserHolderCount(project_id);
+  for (const name of names) {
+    if (separateBrowserHolds(project_id, name)) continue;
+    if (spare > 0) {
+      spare -= 1;
+    } else if (!(await retainRootfsLease(project_id))) {
+      return false;
+    }
+    const held = browserHolders.get(project_id) ?? new Set<string>();
+    held.add(name);
+    browserHolders.set(project_id, held);
+    // a lease, not a proof: a start proves it before using it
+    forgetBrowser(project_id, name);
+    logger.warn("browser: adopted a running browser's rootfs lease", {
+      project_id,
+      name,
+    });
+  }
+  return true;
+}
+
+/** Why a running browser was not adopted at a start: it was not shown to run
+ * as the project's separate user with the pinned runtime. */
+export class BrowserNotSeparateError extends Error {
+  constructor(
+    message: string,
+    readonly reason: string,
+  ) {
+    super(message);
+    this.name = "BrowserNotSeparateError";
+  }
+}
+
+export type BrowserProof =
+  | { proven: true }
+  | { proven: false | "unknown"; reason: string };
+
+export interface BrowserProofDeps {
+  // podman inspect of the container: "running|init pid|conmon pid"
+  inspect(name: string): Promise<string>;
+  // the post-start check (oci-runtime.ts checkStartedRuntime): conmon, the
+  // init's parent, was told to run exactly the pinned runtime P
+  checkRuntime(c: {
+    init_pid: number;
+    conmon_pid: number;
+    container_name: string;
+  }): Promise<LastStart>;
+  // the init's start time (binds the pid across the reads)
+  startTime(pid: number): Promise<string | undefined>;
+  // /proc/PID/uid_map or gid_map, as the daemon reads it (host ids outside)
+  readIdMap(pid: number, which: "uid_map" | "gid_map"): Promise<string>;
+  runtimeUid: number;
+  runtimeGid: number;
+}
+
+export const REAL_BROWSER_PROOF_DEPS = (): BrowserProofDeps => ({
+  inspect: async (name) =>
+    `${
+      (
+        await podman(
+          [
+            "inspect",
+            "--format",
+            "{{.State.Running}}|{{.State.Pid}}|{{.State.ConmonPid}}",
+            name,
+          ],
+          { timeout: 30 },
+        )
+      ).stdout ?? ""
+    }`.trim(),
+  checkRuntime: async (c) =>
+    await checkStartedRuntime({ ...c, deps: REAL_POST_START_DEPS() }),
+  startTime: async (pid) => (await readProcSnapshot(pid))?.starttime,
+  readIdMap: async (pid, which) =>
+    await readFile(`/proc/${pid}/${which}`, "utf8"),
+  runtimeUid: process.getuid?.() ?? -1,
+  runtimeGid: process.getgid?.() ?? -1,
+});
+
+// The host id that container id maps to in extents, if any.
+function mapsTo(extents: MapExtent[], id: number): number | undefined {
+  const e = extents.find((x) => id >= x.inside && id < x.inside + x.length);
+  return e == null ? undefined : e.outside + (id - e.inside);
+}
+
+// Whether any container id maps to host id.
+function reaches(extents: MapExtent[], hostId: number): boolean {
+  return extents.some(
+    (x) => hostId >= x.outside && hostId < x.outside + x.length,
+  );
+}
+
+/**
+ * Prove that a running browser container runs as the project's separate
+ * user (uid/gid: its host ids) with the pinned runtime P:
+ * - conmon, the init's parent, runs exactly P (the post-start check,
+ *   judgeConmonArgv: the full path, never the basename), and
+ * - the init's user namespace maps the project user (container id
+ *   DEFAULT_PROJECT_RUNTIME_UID/GID) to uid/gid, and maps no container id to
+ *   the runtime user's own uid/gid (keep-id maps the project user to it).
+ * The init's start time binds every read to one process. Anything that can't
+ * be read or told is "unknown", never proven.
+ */
+export async function proveSeparateBrowser(
+  { name, uid, gid }: { name: string; uid: number; gid: number },
+  deps: BrowserProofDeps = REAL_BROWSER_PROOF_DEPS(),
+): Promise<BrowserProof> {
+  const unknown = (reason: string): BrowserProof => ({
+    proven: "unknown",
+    reason,
+  });
+  let inspected: string;
+  try {
+    inspected = await deps.inspect(name);
+  } catch {
+    return unknown("inspect-failed");
+  }
+  const [running, initText, conmonText] = inspected.split("|");
+  if (running !== "true") return unknown(`inspect-running:${running ?? ""}`);
+  const init_pid = Number(initText);
+  const conmon_pid = Number(conmonText);
+  if (
+    !Number.isInteger(init_pid) ||
+    init_pid <= 1 ||
+    !Number.isInteger(conmon_pid) ||
+    conmon_pid <= 1
+  ) {
+    return unknown("inspect-pids");
+  }
+  let runtime: LastStart;
+  try {
+    runtime = await deps.checkRuntime({
+      init_pid,
+      conmon_pid,
+      container_name: name,
+    });
+  } catch {
+    return unknown("runtime-check-failed");
+  }
+  if (runtime.matched === false)
+    return { proven: false, reason: `runtime:${runtime.reason ?? ""}` };
+  if (runtime.matched !== true)
+    return unknown(`runtime:${runtime.reason ?? ""}`);
+  let uidMap: MapExtent[] | undefined;
+  let gidMap: MapExtent[] | undefined;
+  try {
+    const before = await deps.startTime(init_pid);
+    uidMap = parseIdMap(await deps.readIdMap(init_pid, "uid_map"));
+    gidMap = parseIdMap(await deps.readIdMap(init_pid, "gid_map"));
+    const after = await deps.startTime(init_pid);
+    if (
+      before == null ||
+      before !== after ||
+      (runtime.init_starttime != null && before !== runtime.init_starttime)
+    ) {
+      return unknown("init-reused");
+    }
+  } catch {
+    return unknown("id-map-unreadable");
+  }
+  if (uidMap == null || gidMap == null) return unknown("id-map-unparsed");
+  if (mapsTo(uidMap, DEFAULT_PROJECT_RUNTIME_UID) !== uid)
+    return { proven: false, reason: "uid_map:project-user" };
+  if (mapsTo(gidMap, DEFAULT_PROJECT_RUNTIME_GID) !== gid)
+    return { proven: false, reason: "gid_map:project-group" };
+  if (deps.runtimeUid < 0 || deps.runtimeGid < 0)
+    return unknown("runtime-ids");
+  if (reaches(uidMap, deps.runtimeUid))
+    return { proven: false, reason: "uid_map:runtime-user" };
+  if (reaches(gidMap, deps.runtimeGid))
+    return { proven: false, reason: "gid_map:runtime-group" };
+  return { proven: true };
+}
+
+/**
+ * A browser container found running at a start that is not known here to be
+ * separate (it outlived a daemon restart, or a stop gave it a lease): under
+ * the project's lifecycle lock, only if the project still runs with its
+ * browser-run view current for uid and Podman lists the browser (else, or if
+ * that can't be told, false), it must be proven to run as the project's
+ * separate user with the pinned runtime (proveSeparateBrowser). Proven: it
+ * gets a rootfs lease (unless it holds one) and true. Not proven, or unknown:
+ * it is removed (its lease, if any, goes back once it is proven gone) and the
+ * start is refused (BrowserNotSeparateError), also when the removal can't be
+ * proven.
+ */
+export async function adoptSeparateBrowser({
+  project_id,
+  name,
+  home,
+  image,
+  uid,
+  gid,
+  proofDeps,
+}: {
+  project_id: string;
+  name: string;
+  home: string;
+  image: string;
+  uid: number;
+  gid: number;
+  proofDeps?: BrowserProofDeps;
+}): Promise<boolean> {
+  if (!isValidUUID(project_id)) throw Error("invalid project id");
+  return await withProjectLifecycleLock(project_id, async () => {
+    if (separateBrowserProven(project_id, name)) return true;
+    // Seen running before this lock: a stop may have taken the browser, the
+    // project and its views down since. Checked again here; anything not
+    // certain takes no lease.
+    try {
+      if ((await state(project_id, true)) !== "running") return false;
+      if (!(await projectViewCurrent(project_id, "browser-run", uid)))
+        return false;
+      if (!(await containerNameListed(name))) return false;
+    } catch (err) {
+      logger.warn("browser: could not check a running browser to adopt", {
+        project_id,
+        name,
+        err: `${err}`,
+      });
+      return false;
+    }
+    let proof: BrowserProof;
+    try {
+      proof = await proveSeparateBrowser({ name, uid, gid }, proofDeps);
+    } catch (err) {
+      proof = { proven: "unknown", reason: `proof-failed:${err}` };
+    }
+    if (proof.proven !== true) {
+      logger.error(
+        "browser: a running browser is not shown to run as the project's separate user with the pinned runtime; removing it",
+        { project_id, name, proven: proof.proven, reason: proof.reason },
+      );
+      let gone = false;
+      try {
+        gone = separateBrowserHolds(project_id, name)
+          ? await releaseBrowserLocked(project_id, name)
+          : await browserContainerGone(name);
+      } catch (err) {
+        logger.error("browser: removing an unproven browser failed", {
+          project_id,
+          name,
+          err: `${err}`,
+        });
+        gone = false;
+      }
+      throw new BrowserNotSeparateError(
+        gone
+          ? "this project's browser was not running as the project's own user; it was removed: start it again"
+          : "this project's browser is not shown to run as the project's own user and could not be removed; try again later",
+        proof.reason,
+      );
+    }
+    if (!separateBrowserHolds(project_id, name))
+      await takeBrowserLeaseLocked({ project_id, name, home, image, uid });
+    markBrowserProven(project_id, name);
+    return true;
+  });
+}
+
+// Under the lifecycle lock: a rootfs lease for the browser name (and, when
+// this daemon holds none, first one for the project's container, which then
+// runs from before a daemon restart), recorded for name.
+async function takeBrowserLeaseLocked({
+  project_id,
+  name,
+  home,
+  image,
+  uid,
+}: {
+  project_id: string;
+  name: string;
+  home: string;
+  image: string;
+  uid: number;
+}): Promise<string> {
+  const lease = async () =>
+    await mountRootFs({
+      project_id,
+      home,
+      config: { image },
+      idmapUid: uid,
+    });
+  if (
+    sandboxHolderCount(project_id) === 0 &&
+    browserHolderCount(project_id) === 0 &&
+    heldRootfsLeases(project_id) === 0
+  ) {
+    // The project's container runs from before a daemon restart, so its
+    // start's rootfs lease is not in this daemon: take it again for it (its
+    // stop gives it back), as a sandbox run does.
+    await lease();
+  }
+  const rootfs = await lease();
+  const held = browserHolders.get(project_id) ?? new Set<string>();
+  held.add(name);
+  browserHolders.set(project_id, held);
+  return rootfs;
+}
+
+/**
+ * Run a project's browser container on a separate host (see above): under
+ * the project's lifecycle lock, refused unless the project is running with
+ * its browser-run view mounted and current for uid, it takes a lease on the
+ * project's idmapped rootfs for the container name and calls launch, which
+ * runs the container. If launch throws, the lease goes back only once the
+ * container is proven gone.
+ */
+export async function runSeparateBrowser<T>(
+  {
+    project_id,
+    name,
+    home,
+    image,
+    uid,
+  }: {
+    project_id: string;
+    name: string;
+    home: string;
+    image: string;
+    uid: number;
+  },
+  launch: (share: { rootfs: string; browserRun: string }) => Promise<T>,
+): Promise<T> {
+  if (!isValidUUID(project_id)) throw Error("invalid project id");
+  return await withProjectLifecycleLock(project_id, async () => {
+    if ((await state(project_id, true)) !== "running") {
+      throw Error("this project is not running: start it, then its browser");
+    }
+    if (!(await projectViewCurrent(project_id, "browser-run", uid))) {
+      throw Error(
+        "this project's browser directory is not mounted for its runtime user: restart the project",
+      );
+    }
+    if (separateBrowserHolds(project_id, name)) {
+      // an earlier container of this name not proven gone
+      if (!(await releaseBrowserLocked(project_id, name))) {
+        throw Error(
+          "an earlier browser container of this name may still be running; try again later",
+        );
+      }
+    }
+    const rootfs = await takeBrowserLeaseLocked({
+      project_id,
+      name,
+      home,
+      image,
+      uid,
+    });
+    let result: T;
+    try {
+      result = await launch({
+        rootfs,
+        browserRun: projectViewPath(project_id, "browser-run"),
+      });
+    } catch (err) {
+      // never proven: a failed launch whose removal can't be proven keeps
+      // its lease (released once gone) but no proof, so the next start of
+      // this name proves it (adoptSeparateBrowser) or refuses
+      await releaseBrowserLocked(project_id, name);
+      throw err;
+    }
+    // launched (under the lock, with the separate launch policy): separate
+    // by construction
+    markBrowserProven(project_id, name);
+    return result;
+  });
+}
+
+/**
+ * The end of a browser container on a separate host: its rootfs lease goes
+ * back once Podman lists no container of its name; resolves false (the lease
+ * is kept, and logged) if that can't be proven. Never throws.
+ */
+export async function releaseSeparateBrowser(
+  project_id: string,
+  name: string,
+): Promise<boolean> {
+  if (!isValidUUID(project_id)) return false;
+  return await withProjectLifecycleLock(
+    project_id,
+    async () => await releaseBrowserLocked(project_id, name),
+  );
+}
+
+// Under the lifecycle lock.
+async function releaseBrowserLocked(
+  project_id: string,
+  name: string,
+): Promise<boolean> {
+  const held = browserHolders.get(project_id);
+  if (!held?.has(name)) return true;
+  if (!(await browserContainerGone(name))) {
+    logger.error(
+      "browser: the container may still be alive; keeping its rootfs lease",
+      { project_id, name },
+    );
+    return false;
+  }
+  held.delete(name);
+  forgetBrowser(project_id, name);
+  if (held.size === 0) browserHolders.delete(project_id);
+  await unmountRootFs(project_id).catch((err) =>
+    logger.warn("browser: releasing the rootfs failed", {
+      project_id,
+      err: `${err}`,
+    }),
+  );
+  if (
+    sandboxHolderCount(project_id) === 0 &&
+    browserHolderCount(project_id) === 0 &&
+    heldRootfsLeases(project_id) === 0
+  ) {
+    // the last holder of a stopped project's views and rootfs (the stop kept
+    // them for this browser): down, if none of its containers is alive
+    await takeDownSeparateRuntimeIfUnused(project_id);
+  }
+  return true;
+}
+
+// Under the lifecycle lock: the leases of the project's browsers Podman no
+// longer lists go back. listed: the names a stop just found still listed, or
+// "unknown" (it couldn't tell: nothing goes back), or "check" (each recorded
+// browser is looked up).
+async function releaseGoneBrowserLeases(
+  project_id: string,
+  listed: string[] | "unknown" | "check",
+): Promise<void> {
+  const held = browserHolders.get(project_id);
+  if (held == null || listed === "unknown") return;
+  for (const name of [...held]) {
+    const gone =
+      listed === "check"
+        ? await containerNameUnlisted(name)
+        : !listed.includes(name);
+    if (!gone) continue;
+    held.delete(name);
+    forgetBrowser(project_id, name);
+    await unmountRootFs(project_id, { immediate: false }).catch((err) =>
+      logger.warn("browser: releasing the rootfs failed", {
+        project_id,
+        err: `${err}`,
+      }),
+    );
+  }
+  if (held.size === 0) browserHolders.delete(project_id);
 }
 
 export async function state(

@@ -10,6 +10,7 @@ import { basename, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { githubPrArtifactPayload } from "../../core/github-pr-artifact";
+import { checkTodo, isTodoPath, todoFileWarnings } from "../../core/todo-check";
 
 import type { ProjectCommandDeps } from "../project";
 
@@ -65,6 +66,21 @@ export function registerProjectChatCommands(
     .description(
       "experimental Markdown, file-reference, proposed-action, GitHub PR, and commit artifacts with shared appearance",
     );
+  artifact
+    .command("validate")
+    .description(
+      "check a .todo.json todo list the way its card reads it; prints every warning, exits 1 if the card cannot show it",
+    )
+    .argument("<file>", "local path of the .todo.json file")
+    .action(async (file: string, _opts, command: Command) => {
+      const check = checkTodo(await readFile(file, "utf8"));
+      deps.emitSuccess(
+        { globals: deps.globalsFrom(command) },
+        "project chat artifact validate",
+        { path: file, ...check },
+      );
+      if (!check.readable) process.exitCode = 1;
+    });
   artifact
     .command("publish")
     .description(
@@ -206,7 +222,13 @@ export function registerProjectChatCommands(
               opts.project,
               `${payload.app.id}`,
             );
-          return deps.projectChatArtifactData({
+          // A todo list still publishes with slips in it; the writer hears
+          // about them here rather than the person on the card.
+          const todoWarnings =
+            opts.source && isTodoPath(opts.source)
+              ? await todoFileWarnings(opts.source)
+              : [];
+          const result = await deps.projectChatArtifactData({
             ctx,
             action: "publish",
             experimental: true,
@@ -222,6 +244,9 @@ export function registerProjectChatCommands(
             artifactId: opts.update,
             payload,
           });
+          return todoWarnings.length
+            ? { ...result, todo_warnings: todoWarnings }
+            : result;
         },
         { projectOnly: { projectIdentifier: opts.project } },
       );

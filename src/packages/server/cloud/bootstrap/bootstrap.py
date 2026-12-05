@@ -17636,6 +17636,337 @@ def install_privileged_tool_binaries(
     )
 
 
+# The pinned crun (version and per-arch sha256), embedded from
+# src/packages/backend/podman/container-runtime-pins.json: the daemon checks
+# the copy installed below against the same digest.
+CONTAINER_RUNTIME_PINS = json.loads(r'''{
+  "crun": {
+    "version": "1.29.1",
+    "sha256": {
+      "amd64": "0a5ea25cafe618bbfbf1c747871155063619f18025ccdd8ad648c97633f35d57",
+      "arm64": "1ea99c6fc7a8e17a4a1d666df09cccb0769a4db0aa738cf38c967a777a731b1d"
+    }
+  }
+}
+''')
+# The one OCI runtime a separate-uid host runs projects with. Root-owned, so
+# the runtime user (who owns everything else of Podman's) can't replace it.
+OCI_RUNTIME_PATH = Path("/usr/local/libexec/cocalc/crun")
+OCI_RUNTIME_MEMBER = "container-runtime/bin/crun"
+OCI_RUNTIME_MAX_BYTES = 32 * 1024 * 1024
+OCI_RUNTIME_ARCHES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+
+
+def pinned_crun_sha256(machine: str | None = None) -> str:
+    arch = OCI_RUNTIME_ARCHES.get(machine or os.uname().machine)
+    value = CONTAINER_RUNTIME_PINS["crun"]["sha256"].get(arch or "")
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise RuntimeError(f"no pinned crun digest for {machine or os.uname().machine}")
+    return value
+
+
+def _hash_fd(fd: int) -> str:
+    h = hashlib.sha256()
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        chunk = os.read(fd, 1024 * 1024)
+        if not chunk:
+            return h.hexdigest()
+        h.update(chunk)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """os.write until every byte is written (a write may be short)."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise RuntimeError("short write")
+        view = view[n:]
+
+
+def open_oci_runtime_dir(
+    path: Path, *, owner_uid: int = 0, owner_gid: int = 0, trusted_parents=None
+) -> int:
+    """A descriptor of P's directory: created owner:owner 0755 if absent.
+    An existing one must be a real directory, owner:owner, with no group or
+    other write; it is never chowned or chmodded into shape. Refused too if a
+    directory above it isn't root-owned and unwritable by others."""
+    trusted_parents = trusted_parents or root_owned_parents
+    if not trusted_parents(path):
+        raise RuntimeError(f"a directory above {path} isn't root-owned")
+    try:
+        os.mkdir(path, 0o700)
+        created = True
+    except FileExistsError:
+        created = False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as err:
+        raise RuntimeError(f"{path} is not a directory: {err.strerror}") from None
+    try:
+        if created:
+            os.fchown(fd, owner_uid, owner_gid)
+            os.fchmod(fd, 0o755)
+        st = os.fstat(fd)
+        if (
+            st.st_uid != owner_uid
+            or st.st_gid != owner_gid
+            or st.st_mode & 0o022
+        ):
+            raise RuntimeError(
+                f"{path} exists, but is not {owner_uid}:{owner_gid} without group/other write; not installing crun"
+            )
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def installed_oci_runtime_ok(dirfd: int, name: str, expected: str, owner_uid: int = 0) -> bool:
+    """P is a regular owner-owned 0755 file (not a link) with digest D."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        return (
+            stat.S_ISREG(st.st_mode)
+            and st.st_uid == owner_uid
+            and stat.S_IMODE(st.st_mode) == 0o755
+            and st.st_nlink == 1
+            and _hash_fd(fd) == expected
+        )
+    finally:
+        os.close(fd)
+
+
+def crun_member(archive: tarfile.TarFile) -> tarfile.TarInfo:
+    """The one container-runtime/bin/crun of the archive, after walking every
+    member: no absolute, "..", "." or empty component, no "./" prefix, no
+    duplicates, and crun a regular file within the size bound."""
+    seen: set[str] = set()
+    found: list[tarfile.TarInfo] = []
+    for member in archive:
+        name = member.name
+        components = name.split("/")
+        if (
+            not name
+            or name.startswith("/")
+            or name.startswith("./")
+            or any(c in ("", ".", "..") for c in components)
+        ):
+            raise RuntimeError(f"container runtime bundle has a bad member name {name!r}")
+        if name in seen:
+            raise RuntimeError(f"container runtime bundle has {name!r} twice")
+        seen.add(name)
+        if name == OCI_RUNTIME_MEMBER:
+            found.append(member)
+    if len(found) != 1:
+        raise RuntimeError(f"container runtime bundle must contain exactly one {OCI_RUNTIME_MEMBER}")
+    member = found[0]
+    if not member.isreg():
+        raise RuntimeError(f"{OCI_RUNTIME_MEMBER} in the container runtime bundle is not a regular file")
+    if member.size > OCI_RUNTIME_MAX_BYTES:
+        raise RuntimeError(f"{OCI_RUNTIME_MEMBER} in the container runtime bundle is too large")
+    return member
+
+
+def install_oci_runtime_from_archive(
+    archive_path: Path | str,
+    *,
+    archive_sha256: str,
+    expected: str,
+    destination: Path = OCI_RUNTIME_PATH,
+    owner_uid: int = 0,
+    owner_gid: int = 0,
+    trusted_parents=None,
+) -> bool:
+    """Install crun from the container runtime bundle as a root-owned P.
+
+    The archive is opened once, without following a link, and everything
+    (its digest, the member walk, the copy) reads that one descriptor. The
+    copy is hashed while it is written and must be the pinned digest
+    `expected`: that, not the bundle, is the authority. Returns True if P
+    was (re)written, False if it already was the pinned crun."""
+    dirfd = open_oci_runtime_dir(
+        destination.parent,
+        owner_uid=owner_uid,
+        owner_gid=owner_gid,
+        trusted_parents=trusted_parents,
+    )
+    try:
+        if installed_oci_runtime_ok(dirfd, destination.name, expected, owner_uid):
+            return False
+        fd = os.open(archive_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise RuntimeError("container runtime bundle is not a regular file")
+            if _hash_fd(fd) != archive_sha256.strip().lower():
+                raise RuntimeError("container runtime bundle checksum mismatch")
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), "rb") as handle, tarfile.open(fileobj=handle, mode="r:xz") as archive:
+                member = crun_member(archive)
+                source = archive.extractfile(member)
+                if source is None:
+                    raise RuntimeError(f"could not read {OCI_RUNTIME_MEMBER}")
+                tmp: str | None = f".{destination.name}.{os.getpid()}.{os.urandom(4).hex()}"
+                out = os.open(
+                    tmp,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=dirfd,
+                )
+                try:
+                    h = hashlib.sha256()
+                    written = 0
+                    try:
+                        while True:
+                            chunk = source.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > OCI_RUNTIME_MAX_BYTES:
+                                raise RuntimeError(f"{OCI_RUNTIME_MEMBER} is too large")
+                            h.update(chunk)
+                            _write_all(out, chunk)
+                        if h.hexdigest() != expected:
+                            raise RuntimeError(
+                                f"{OCI_RUNTIME_MEMBER} in the container runtime bundle is not the pinned crun"
+                            )
+                        os.fsync(out)
+                        # what is on disk, not what was meant to be written:
+                        # a bad copy is unlinked and the old P stays
+                        if os.fstat(out).st_size != written or _hash_fd(out) != expected:
+                            raise RuntimeError(f"the copy of {OCI_RUNTIME_MEMBER} is not the pinned crun")
+                        os.fchown(out, owner_uid, owner_gid)
+                        os.fchmod(out, 0o755)
+                    finally:
+                        os.close(out)
+                    os.rename(tmp, destination.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+                    tmp = None
+                finally:
+                    source.close()
+                    if tmp is not None:
+                        try:
+                            os.unlink(tmp, dir_fd=dirfd)
+                        except OSError:
+                            pass
+        finally:
+            os.close(fd)
+        os.fsync(dirfd)
+        if not installed_oci_runtime_ok(dirfd, destination.name, expected, owner_uid):
+            raise RuntimeError(f"{destination} is not the pinned crun after installing it")
+        return True
+    finally:
+        os.close(dirfd)
+
+
+# Beside P, on a host configured for separate: the daemon then treats its
+# data directory (and its quarantine store) as provisioned state, so a
+# deleted one is refused instead of looking like a fresh host.
+SEPARATE_UID_MARKER = OCI_RUNTIME_PATH.parent / ".separate-uid-installed"
+
+
+def separate_uid_marker_ok(dirfd: int, name: str, owner_uid: int = 0, owner_gid: int = 0) -> bool:
+    """False if absent; True if a regular owner:owner 0444 file (one link);
+    raises for anything else (a symlink, another mode or owner)."""
+    try:
+        st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_uid != owner_uid
+        or st.st_gid != owner_gid
+        or stat.S_IMODE(st.st_mode) != 0o444
+        or st.st_nlink != 1
+    ):
+        raise RuntimeError(f"{name} beside the pinned crun is not a {owner_uid}:{owner_gid} 0444 regular file")
+    return True
+
+
+def install_separate_uid_marker(
+    destination: Path = SEPARATE_UID_MARKER,
+    *,
+    owner_uid: int = 0,
+    owner_gid: int = 0,
+    trusted_parents=None,
+) -> bool:
+    """Create the (empty) marker through P's directory descriptor with
+    O_CREAT|O_EXCL|O_NOFOLLOW, set it owner:owner 0444 on its fd and fsync
+    the directory; an existing one is verified, never fixed up. Returns True
+    if it was created."""
+    dirfd = open_oci_runtime_dir(
+        destination.parent,
+        owner_uid=owner_uid,
+        owner_gid=owner_gid,
+        trusted_parents=trusted_parents,
+    )
+    try:
+        if separate_uid_marker_ok(dirfd, destination.name, owner_uid, owner_gid):
+            return False
+        try:
+            fd = os.open(
+                destination.name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o400,
+                dir_fd=dirfd,
+            )
+        except FileExistsError:
+            # appeared meanwhile: verified like any existing one
+            if not separate_uid_marker_ok(dirfd, destination.name, owner_uid, owner_gid):
+                raise RuntimeError(f"{destination} is missing after it appeared") from None
+            return False
+        try:
+            os.fchown(fd, owner_uid, owner_gid)
+            os.fchmod(fd, 0o444)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(dirfd)
+        if not separate_uid_marker_ok(dirfd, destination.name, owner_uid, owner_gid):
+            raise RuntimeError(f"{destination} is missing after writing it")
+        return True
+    finally:
+        os.close(dirfd)
+
+
+def install_oci_runtime(cfg: BootstrapConfig, bundle: BundleSpec) -> None:
+    """The root step for the pinned OCI runtime (see the daemon's
+    oci-runtime.ts). A separate-uid host refuses starts without it, so there
+    a failure fails bootstrap; elsewhere it is logged."""
+    try:
+        expected = pinned_crun_sha256()
+        if not bundle.sha256 or not bundle.sha256.strip():
+            raise RuntimeError("container runtime bundle checksum is required for crun")
+        remote = Path(bundle.remote)
+        try:
+            changed = install_oci_runtime_from_archive(
+                remote, archive_sha256=bundle.sha256, expected=expected
+            )
+        except (FileNotFoundError, RuntimeError) as err:
+            if not isinstance(err, FileNotFoundError) and "bundle checksum mismatch" not in str(err):
+                raise
+            # not downloaded (the bundle was already current) or an older one
+            download_file(cfg, bundle.url, str(remote))
+            changed = install_oci_runtime_from_archive(
+                remote, archive_sha256=bundle.sha256, expected=expected
+            )
+        log_line(
+            cfg,
+            f"bootstrap: pinned crun {'installed' if changed else 'already installed'} at {OCI_RUNTIME_PATH}",
+        )
+        if cfg.project_runtime_uid_mode == "separate":
+            install_separate_uid_marker()
+            log_line(cfg, f"bootstrap: separate-uid marker verified at {SEPARATE_UID_MARKER}")
+    except Exception as err:
+        if cfg.project_runtime_uid_mode == "separate":
+            raise
+        log_line(cfg, f"bootstrap: WARNING: could not install the pinned crun: {err}")
+
+
 ROOT_UID = 0
 
 
@@ -19935,6 +20266,8 @@ exec python3 -I "{bootstrap_py}" --bootstrap-dir "{bootstrap_dir}" --only {only}
                 [admin_bin, *admin_paths],
                 "chown admin helper scripts",
             )
+    # project-exec (and the record the daemon checks it against)
+    project_exec_step(cfg)
 
 
 PERSIST_TMPFILES_CONF = "/etc/tmpfiles.d/cocalc-persist.conf"
@@ -20137,6 +20470,555 @@ WantedBy=multi-user.target
     )
 
 
+# project-exec, the operator's `podman exec` helper. It used to be written
+# only by the cloud-init startup script, into the bootstrap user's home, so a
+# reconcile never updated it, and the daemon (another uid) can't always enter
+# that home to check it. bootstrap.py now installs it, root's, at
+# PROJECT_EXEC_PATH next to the pinned runtime, in every run that writes the
+# helpers; then a root-owned record naming the runtime user and the helper's
+# digest; then, for the operator, a launcher at the README's
+# $HOME/cocalc-host/bin/project-exec. project-runner's separate-mode preflight
+# reads the record, checks the helper at PROJECT_EXEC_PATH against
+# PROJECT_EXEC_SHA256 and refuses separate starts until they match; it never
+# looks at the launcher.
+PROJECT_EXEC_TEMPLATE = r'''#!/usr/bin/env bash
+set -euo pipefail
+if [ "$#" -lt 2 ]; then
+  echo "Usage: project-exec <project-id|project-container-name> <command> [args...]" >&2
+  exit 2
+fi
+project="$1"
+shift
+case "$project" in
+  project-*) container="$project" ;;
+  *) container="project-$project" ;;
+esac
+# Whose podman runs the containers: the runtime user named in the root-owned
+# identity record bootstrap.py writes after installing this helper, read by
+# the same closed grammar as the daemon's: one line, its newline, then EOF.
+record=__IDENTITY_PATH__
+if [ -L "$record" ] || [ ! -f "$record" ]; then
+  echo "project-exec: $record is missing; reconcile the host's helpers" >&2
+  exit 1
+fi
+if [ "$(/usr/bin/stat -c '%u %a' -- "$record")" != "0 644" ]; then
+  echo "project-exec: refused: $record is not root's with mode 0644" >&2
+  exit 1
+fi
+# bytes, not characters, for the length check and the patterns below
+LC_ALL=C
+malformed() {
+  echo "project-exec: refused: $record is malformed or names another helper" >&2
+  exit 1
+}
+size="$(/usr/bin/stat -c %s -- "$record")"
+[ "$size" -ge 1 ] && [ "$size" -le 512 ] || malformed
+# exactly one newline, and it is the last byte
+[ "$(LC_ALL=C /usr/bin/tr -cd '\n' < "$record" | /usr/bin/wc -c)" = 1 ] || malformed
+[ "$(/usr/bin/tail -c 1 -- "$record" | /usr/bin/od -An -tx1 | /usr/bin/tr -d ' \n')" = 0a ] || malformed
+line=""
+IFS= read -r line < "$record" || malformed
+[ "${#line}" = "$((size - 1))" ] || malformed
+re='^v2 ([a-z_][a-z0-9_-]{0,31}) (0|[1-9][0-9]{0,9}) (0|[1-9][0-9]{0,9}) ([^ ]+) [0-9a-f]{64}$'
+[[ "$line" =~ $re ]] || malformed
+[ "${BASH_REMATCH[4]}" = __PROJECT_EXEC_PATH__ ] || malformed
+runtime_user="${BASH_REMATCH[1]}"
+runtime_uid="${BASH_REMATCH[2]}"
+runtime_gid="${BASH_REMATCH[3]}"
+(( runtime_uid <= 4294967294 && runtime_gid <= 4294967294 )) || malformed
+# the name must still be that uid and gid: no passwd change since bootstrap
+# wrote the record
+if [ "$(/usr/bin/id -u -- "$runtime_user" 2>/dev/null)" != "$runtime_uid" ] ||
+  [ "$(/usr/bin/id -g -- "$runtime_user" 2>/dev/null)" != "$runtime_gid" ]; then
+  echo "project-exec: refused: $runtime_user is no longer uid $runtime_uid gid $runtime_gid; reconcile the host's helpers" >&2
+  exit 1
+fi
+# A separate host runs project containers only with the pinned runtime, and
+# an exec's cleanup takes the runtime of the exec's own invocation: pass it.
+# The mode is read the way project-host reads it (daemon.ts parseEnvFile):
+# project-host.env, then project-host.local.env, which wins; in each, every
+# line trimmed, comments and lines without "=" skipped, the key and the value
+# trimmed, one pair of outer quotes removed, and the last assignment wins. A
+# line that mentions the key must be printable ASCII (tab and CR allowed). An
+# env file that exists but can't be read refuses, so does a line breaking that
+# rule, and so does any mode but exactly keep-id or separate (an empty value
+# is keep-id). project-host takes its mode from these files only, by the same
+# rules (project-runner's runtimeUidModeFromEnvFiles).
+base_env=/etc/cocalc/project-host.env
+local_env=/etc/cocalc/project-host.local.env
+mode=keep-id
+for env_file in "$base_env" "$local_env"; do
+  [ -e "$env_file" ] || continue
+  if [ ! -r "$env_file" ]; then
+    echo "project-exec: can't read $env_file to find the runtime uid mode" >&2
+    exit 1
+  fi
+  # C locale, one awk: the byte class and the trim don't depend on either
+  found="$(LC_ALL=C /usr/bin/awk -v q="'" '
+    function trim(s) { sub(/^[ \t\r\v\f]+/, "", s); sub(/[ \t\r\v\f]+$/, "", s); return s }
+    index($0, "COCALC_PROJECT_RUNTIME_UID_MODE") > 0 && $0 ~ /[^\t\r -~]/ { bad = 1 }
+    {
+      line = trim($0)
+      if (line == "" || substr(line, 1, 1) == "#") next
+      eq = index(line, "=")
+      if (eq == 0) next
+      if (trim(substr(line, 1, eq - 1)) != "COCALC_PROJECT_RUNTIME_UID_MODE") next
+      v = trim(substr(line, eq + 1))
+      first = substr(v, 1, 1); last = substr(v, length(v), 1)
+      if (length(v) >= 1 && ((first == "\"" && last == "\"") || (first == q && last == q)))
+        v = substr(v, 2, length(v) - 2)
+      value = v; set = 1
+    }
+    END { if (bad) printf "bad"; else if (set) printf "set:%s", value }
+  ' "$env_file")"
+  if [ "$found" = bad ]; then
+    echo "project-exec: refused: $env_file sets the runtime uid mode on a line that is not printable ASCII" >&2
+    exit 1
+  fi
+  if [ -n "$found" ]; then
+    mode="${found#set:}"
+    [ -n "$mode" ] || mode=keep-id
+  fi
+done
+case "$mode" in
+  keep-id) runtime=() ;;
+  separate) runtime=(--runtime __OCI_RUNTIME_PATH__) ;;
+  *)
+    echo "project-exec: refused: the runtime uid mode is invalid" >&2
+    exit 1 ;;
+esac
+# The managed podman with the environment bootstrap gives project-host's own
+# podman calls (fixed paths, nothing from the caller's PATH or HOME); a
+# keep-id host without the managed runtime uses the system podman.
+runtime_current=/opt/cocalc/container-runtime/current
+runtime_dir="/mnt/cocalc/data/tmp/cocalc-podman-runtime-$runtime_uid"
+run=(/usr/bin/env
+  "XDG_RUNTIME_DIR=$runtime_dir"
+  "COCALC_PODMAN_RUNTIME_DIR=$runtime_dir"
+  CONTAINERS_CGROUP_MANAGER=cgroupfs)
+if [ -x "$runtime_current/bin/podman" ]; then
+  run+=("PATH=$runtime_current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    "CONTAINERS_CONF_OVERRIDE=$runtime_current/etc/containers/containers.conf"
+    "$runtime_current/bin/podman")
+elif [ "$mode" = keep-id ] && [ -x /usr/bin/podman ]; then
+  run+=(PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/podman)
+else
+  echo "project-exec: refused: the managed podman ($runtime_current/bin/podman) is missing" >&2
+  exit 1
+fi
+# the runtime user can't always enter the caller's working directory
+cd /
+if [ "$(/usr/bin/id -u)" = "$runtime_uid" ]; then
+  if [ "$(/usr/bin/id -g)" != "$runtime_gid" ]; then
+    echo "project-exec: refused: running as uid $runtime_uid but not gid $runtime_gid" >&2
+    exit 1
+  fi
+  exec "${run[@]}" "${runtime[@]}" exec "$container" "$@"
+fi
+exec /usr/bin/sudo -H -u "$runtime_user" -- "${run[@]}" "${runtime[@]}" exec "$container" "$@"
+'''
+PROJECT_EXEC_PATH = "/usr/local/libexec/cocalc/project-exec"
+PROJECT_EXEC_LAUNCHER = '#!/bin/sh\nexec /usr/local/libexec/cocalc/project-exec "$@"\n'
+PROJECT_EXEC_IDENTITY_DIR = "/etc/cocalc"
+PROJECT_EXEC_IDENTITY_NAME = "project-exec-identity"
+PROJECT_EXEC_IDENTITY_MAX_BYTES = 512
+PASSWD_PATH = "/etc/passwd"
+PASSWD_MAX_BYTES = 1024 * 1024
+PASSWD_MAX_LINE = 4096
+IDENTITY_NAME_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+IDENTITY_ID_RE = re.compile(r"0|[1-9][0-9]{0,9}")
+IDENTITY_ID_MAX = 4294967294
+IDENTITY_PATH_RE = re.compile(r"/[A-Za-z0-9._/-]{1,255}")
+IDENTITY_SHA_RE = re.compile(r"[0-9a-f]{64}")
+# Warnings a keep-id host's run reports instead of failing (see
+# project_exec_step); the final status of the run names them.
+PROJECT_EXEC_WARNINGS: list[str] = []
+
+
+class ProjectExecInstallError(RuntimeError):
+    """project-exec or its identity record could not be installed and
+    verified; reason is a short token (identity, helper, record)."""
+
+    def __init__(self, reason: str, detail: str):
+        # every status and log line that shows the error names project-exec
+        super().__init__(f"project-exec-install:{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+
+
+def project_exec_text() -> str:
+    return (
+        PROJECT_EXEC_TEMPLATE.replace("__OCI_RUNTIME_PATH__", str(OCI_RUNTIME_PATH))
+        .replace("__PROJECT_EXEC_PATH__", PROJECT_EXEC_PATH)
+        .replace("__IDENTITY_PATH__", f"{PROJECT_EXEC_IDENTITY_DIR}/{PROJECT_EXEC_IDENTITY_NAME}")
+    )
+
+
+def project_exec_sha256() -> str:
+    return hashlib.sha256(project_exec_text().encode("utf-8")).hexdigest()
+
+
+def identity_path_ok(path: str) -> bool:
+    if not IDENTITY_PATH_RE.fullmatch(path) or path == "/" or path.endswith("/"):
+        return False
+    parts = path.split("/")[1:]
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def identity_id_ok(value: str) -> bool:
+    return bool(IDENTITY_ID_RE.fullmatch(value)) and int(value) <= IDENTITY_ID_MAX
+
+
+def identity_record_bytes(name: str, uid: int, gid: int, path: str, sha256: str) -> bytes:
+    """The record's exact bytes: the runtime user, its ids, the helper's
+    path and digest. Every field is checked against the closed grammar
+    first, so a value the reader would reject is never written."""
+    fields = ["v2", name, str(uid), str(gid), path, sha256]
+    if not IDENTITY_NAME_RE.fullmatch(name):
+        raise ProjectExecInstallError("identity", "the runtime user's name is outside the grammar")
+    if not (identity_id_ok(fields[2]) and identity_id_ok(fields[3])):
+        raise ProjectExecInstallError("identity", "the runtime user's uid or gid is out of range")
+    if path != PROJECT_EXEC_PATH or not identity_path_ok(path):
+        raise ProjectExecInstallError("identity", "the helper path is not the canonical one")
+    if not IDENTITY_SHA_RE.fullmatch(sha256):
+        raise ProjectExecInstallError("identity", "the helper digest is malformed")
+    data = (" ".join(fields) + "\n").encode("ascii")
+    if len(data) > PROJECT_EXEC_IDENTITY_MAX_BYTES:
+        raise ProjectExecInstallError("identity", "the record would be too long")
+    return data
+
+
+def parse_identity_record(data: bytes) -> tuple[str, int, int, str, str] | None:
+    """(name, uid, gid, path, sha256), or None if data is not exactly one
+    record line in the closed grammar, naming the canonical helper
+    (project-runner parses the same way)."""
+    if len(data) > PROJECT_EXEC_IDENTITY_MAX_BYTES or not data.endswith(b"\n"):
+        return None
+    line = data[:-1]
+    if b"\n" in line:
+        return None
+    try:
+        text = line.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    fields = text.split(" ")
+    if len(fields) != 6 or fields[0] != "v2":
+        return None
+    _, name, uid, gid, path, sha256 = fields
+    if not (
+        IDENTITY_NAME_RE.fullmatch(name)
+        and identity_id_ok(uid)
+        and identity_id_ok(gid)
+        and identity_path_ok(path)
+        and path == PROJECT_EXEC_PATH
+        and IDENTITY_SHA_RE.fullmatch(sha256)
+    ):
+        return None
+    return name, int(uid), int(gid), path, sha256
+
+
+def read_passwd_identity(name: str, passwd_path: str = PASSWD_PATH) -> tuple[int, int, str]:
+    """(uid, gid, home) from the ONE local passwd line for name, read through
+    a descriptor (never NSS): zero lines, duplicates, an unsafe or unstable
+    file, or a malformed line refuses."""
+    try:
+        fd = os.open(
+            passwd_path,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOCTTY,
+        )
+    except OSError as err:
+        raise ProjectExecInstallError("identity", f"can't open {passwd_path}: {err.strerror}") from err
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ProjectExecInstallError("identity", f"{passwd_path} is not a regular file")
+        if before.st_uid != 0 and os.geteuid() == 0:
+            raise ProjectExecInstallError("identity", f"{passwd_path} is not root's")
+        if before.st_mode & 0o022:
+            raise ProjectExecInstallError("identity", f"{passwd_path} is group or other writable")
+        if before.st_size > PASSWD_MAX_BYTES:
+            raise ProjectExecInstallError("identity", f"{passwd_path} is too large")
+        chunks: list[bytes] = []
+        remaining = before.st_size
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if remaining != 0 or len(data) != before.st_size or (
+        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns
+    ) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        raise ProjectExecInstallError("identity", f"{passwd_path} changed while it was read")
+    if any(b < 0x20 and b != 0x0A for b in data) or 0x7F in data:
+        raise ProjectExecInstallError("identity", f"{passwd_path} contains control bytes")
+    matches = []
+    for raw in data.split(b"\n"):
+        if len(raw) > PASSWD_MAX_LINE:
+            raise ProjectExecInstallError("identity", f"{passwd_path} has an overlong line")
+        fields = raw.split(b":")
+        if fields and fields[0] == name.encode("ascii", "replace"):
+            matches.append(fields)
+    if len(matches) != 1:
+        raise ProjectExecInstallError(
+            "identity", f"{passwd_path} has {len(matches)} lines for {name}, not 1"
+        )
+    fields = matches[0]
+    if len(fields) != 7:
+        raise ProjectExecInstallError("identity", f"{passwd_path}'s line for {name} is malformed")
+    try:
+        uid_text, gid_text, home = (f.decode("ascii") for f in (fields[2], fields[3], fields[5]))
+    except UnicodeDecodeError as err:
+        raise ProjectExecInstallError("identity", f"{name}'s passwd fields are not ASCII") from err
+    if not (identity_id_ok(uid_text) and identity_id_ok(gid_text)):
+        raise ProjectExecInstallError("identity", f"{name}'s uid or gid is out of range")
+    return int(uid_text), int(gid_text), home
+
+
+def open_checked_dirs(
+    path: str,
+    *,
+    anchor: str,
+    trusted: set[int],
+    owner_from: str | None,
+    owner: int,
+    create: tuple[str, ...] = (),
+) -> int:
+    """A descriptor for directory path, opened one component at a time from
+    anchor (normally "/") with O_DIRECTORY|O_NOFOLLOW. Each directory must be
+    owned by a trusted uid (and, at or below owner_from, owner may own it too)
+    and have no group or other write bit. Components named in create are made
+    (0755, then owned by owner) when missing."""
+    path = os.path.normpath(path)
+    anchor = os.path.normpath(anchor)
+    if path != anchor and not path.startswith(anchor.rstrip("/") + "/"):
+        raise ProjectExecInstallError("helper", f"{path} is not under {anchor}")
+    fd = os.open(anchor, O_DIR_NOFOLLOW)
+    current = anchor
+
+    def check(dir_fd: int, where: str) -> None:
+        info = os.fstat(dir_fd)
+        below = owner_from is not None and (where == owner_from or where.startswith(owner_from + "/"))
+        allowed = trusted | ({owner} if below else set())
+        if info.st_uid not in allowed:
+            raise ProjectExecInstallError("helper", f"{where} has an unexpected owner")
+        if info.st_mode & 0o022:
+            raise ProjectExecInstallError("helper", f"{where} is group or other writable")
+
+    try:
+        check(fd, current)
+        rest = path[len(anchor):].strip("/")
+        for part in rest.split("/") if rest else []:
+            current = os.path.join(current, part)
+            try:
+                next_fd = os.open(part, O_DIR_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                if part not in create:
+                    raise ProjectExecInstallError("helper", f"{current} does not exist") from None
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, O_DIR_NOFOLLOW, dir_fd=fd)
+                if os.geteuid() == 0:
+                    os.fchown(next_fd, owner, -1)
+            except OSError as err:
+                if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ProjectExecInstallError(
+                        "helper", f"{current} is a symlink or not a directory"
+                    ) from err
+                raise ProjectExecInstallError("helper", f"{current}: {err.strerror}") from err
+            os.close(fd)
+            fd = next_fd
+            check(fd, current)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def write_synced_at(dirfd: int, name: str, data: bytes, mode: int, owner: tuple[int, int] | None) -> None:
+    """name in dirfd replaced atomically: a new temporary file (O_EXCL,
+    O_NOFOLLOW), its bytes, mode and owner, fsync, rename, then fsync of the
+    directory. On any failure only that temporary name is removed."""
+    tmp = f".{name}.{os.getpid()}.{os.urandom(4).hex()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dirfd)
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fchmod(fd, mode)
+            if owner is not None:
+                os.fchown(fd, *owner)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+        os.fsync(dirfd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dirfd)
+        except OSError:
+            pass
+        raise
+
+
+def read_back_at(dirfd: int, name: str, limit: int) -> tuple[os.stat_result, bytes]:
+    """The file's fstat and bytes (at most limit + 1, read until EOF: a read
+    may legally return less), opened without following a symlink."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY, dir_fd=dirfd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise OSError(errno.EINVAL, "not a regular file of the expected size")
+        chunks: list[bytes] = []
+        size = 0
+        while size <= limit:
+            chunk = os.read(fd, limit + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    finally:
+        os.close(fd)
+    return info, b"".join(chunks)
+
+
+def install_project_exec(
+    cfg: BootstrapConfig,
+    *,
+    anchor: str = "/",
+    exec_dir: str | None = None,
+    identity_dir: str | None = None,
+    passwd_path: str | None = None,
+    trusted: set[int] | None = None,
+) -> None:
+    """Install and verify project-exec (root's), then write the record, all
+    in this run: a helper that fails its read-back leaves no new record. Any
+    failure raises ProjectExecInstallError (project_exec_step decides whether
+    that is fatal). Last, the operator's launcher, whose failure is only
+    logged: nothing checks or depends on it."""
+    trusted = {0} if trusted is None else trusted
+    exec_dir = os.path.dirname(PROJECT_EXEC_PATH) if exec_dir is None else exec_dir
+    identity_dir = PROJECT_EXEC_IDENTITY_DIR if identity_dir is None else identity_dir
+    passwd_path = PASSWD_PATH if passwd_path is None else passwd_path
+    name = cfg.ssh_user
+    if not IDENTITY_NAME_RE.fullmatch(name or ""):
+        raise ProjectExecInstallError("identity", "the runtime user's name is outside the grammar")
+    uid, gid, _home = read_passwd_identity(name, passwd_path)
+    text = project_exec_text().encode("utf-8")
+    expected = hashlib.sha256(text).hexdigest()
+    record = identity_record_bytes(name, uid, gid, PROJECT_EXEC_PATH, expected)
+    as_root = os.geteuid() == 0
+    me = 0 if as_root else os.geteuid()
+
+    # 1. the helper, root's, in root-owned directories
+    exec_fd = open_checked_dirs(
+        exec_dir, anchor=anchor, trusted=trusted, owner_from=None, owner=0,
+        create=("libexec", os.path.basename(exec_dir)),
+    )
+    try:
+        try:
+            write_synced_at(exec_fd, "project-exec", text, 0o755, (0, 0) if as_root else None)
+            info, data = read_back_at(exec_fd, "project-exec", len(text))
+        except OSError as err:
+            raise ProjectExecInstallError("helper", err.strerror or str(err)) from err
+        if (
+            stat.S_IMODE(info.st_mode) != 0o755
+            or info.st_uid != me
+            or hashlib.sha256(data).hexdigest() != expected
+        ):
+            raise ProjectExecInstallError("helper", "the installed helper does not read back")
+    finally:
+        os.close(exec_fd)
+
+    # 2. only now the record, root's
+    try:
+        dir_fd = open_checked_dirs(
+            identity_dir, anchor=anchor, trusted=trusted, owner_from=None, owner=0,
+            create=(os.path.basename(identity_dir),),
+        )
+    except ProjectExecInstallError as err:
+        raise ProjectExecInstallError("record", err.detail) from err
+    try:
+        try:
+            write_synced_at(dir_fd, PROJECT_EXEC_IDENTITY_NAME, record, 0o644, (0, 0) if as_root else None)
+            info, data = read_back_at(dir_fd, PROJECT_EXEC_IDENTITY_NAME, PROJECT_EXEC_IDENTITY_MAX_BYTES)
+        except OSError as err:
+            raise ProjectExecInstallError("record", err.strerror or str(err)) from err
+        if (
+            stat.S_IMODE(info.st_mode) != 0o644
+            or info.st_uid != me
+            or parse_identity_record(data) != (name, uid, gid, PROJECT_EXEC_PATH, expected)
+        ):
+            raise ProjectExecInstallError("record", "the written record does not read back")
+    finally:
+        os.close(dir_fd)
+
+    # 3. the operator's launcher (README path)
+    try:
+        install_project_exec_launcher(cfg, anchor=anchor, passwd_path=passwd_path, trusted=trusted)
+    except Exception as err:
+        log_line(cfg, f"bootstrap: project-exec launcher not installed (not fatal): {err}")
+
+
+def install_project_exec_launcher(
+    cfg: BootstrapConfig, *, anchor: str, passwd_path: str, trusted: set[int]
+) -> None:
+    """$HOME/cocalc-host/bin/project-exec of the bootstrap user: a two-line
+    script that runs PROJECT_EXEC_PATH, the bootstrap user's."""
+    name = cfg.bootstrap_user
+    if not IDENTITY_NAME_RE.fullmatch(name or ""):
+        raise ProjectExecInstallError("launcher", "the bootstrap user's name is outside the grammar")
+    uid, gid, home = read_passwd_identity(name, passwd_path)
+    if not identity_path_ok(home):
+        raise ProjectExecInstallError("launcher", "the bootstrap user's home is outside the grammar")
+    data = PROJECT_EXEC_LAUNCHER.encode("utf-8")
+    bin_fd = open_checked_dirs(
+        home + "/cocalc-host/bin", anchor=anchor, trusted=trusted, owner_from=home, owner=uid,
+        create=("cocalc-host", "bin"),
+    )
+    try:
+        write_synced_at(bin_fd, "project-exec", data, 0o755, (uid, gid) if os.geteuid() == 0 else None)
+    finally:
+        os.close(bin_fd)
+
+
+def project_exec_step(cfg: BootstrapConfig, **kwargs: Any) -> None:
+    """install_project_exec, by the host's runtime uid mode: on a keep-id host
+    a failure is a visible warning (logged, named in the run's final status);
+    on a separate host, or with an invalid mode, it fails the run."""
+    PROJECT_EXEC_WARNINGS.clear()
+    try:
+        install_project_exec(cfg, **kwargs)
+    except Exception as exc:
+        # any failure, not only the expected ones (an OSError from a mkdir,
+        # chown or read the code doesn't wrap), has the same outcome
+        err = (
+            exc
+            if isinstance(exc, ProjectExecInstallError)
+            else ProjectExecInstallError("unexpected", f"{type(exc).__name__}: {exc}")
+        )
+        if cfg.project_runtime_uid_mode == "keep-id":
+            log_line(cfg, f"bootstrap: project-exec install failed (keep-id, not fatal): {err}")
+            PROJECT_EXEC_WARNINGS.append(f"project-exec-install:{err.reason}")
+            return
+        log_line(cfg, f"bootstrap: project-exec install failed: {err}")
+        if err is exc:
+            raise
+        raise err from exc
+
+
+def with_project_exec_warnings(message: str) -> str:
+    """A run's final status message, naming any project-exec warning."""
+    if not PROJECT_EXEC_WARNINGS:
+        return message
+    return f"{message} (completed with warning {', '.join(sorted(set(PROJECT_EXEC_WARNINGS)))})"
 def configure_runtime_sudoers(cfg: BootstrapConfig) -> None:
     user = cfg.ssh_user
     if not user or user == "root":
@@ -20876,7 +21758,9 @@ def run_reconcile(cfg: BootstrapConfig, restart_if_changed: bool = False) -> int
             report_bootstrap_status(
                 cfg, "running", "Installing container runtime"
             )
-            extract_bundle(cfg, cfg.container_runtime_bundle)
+            install_oci_runtime(
+                cfg, extract_bundle(cfg, cfg.container_runtime_bundle)
+            )
         # stopped before the config changes, so no root podman runs meanwhile
         disable_root_podman_units(cfg)
         configure_podman(cfg)
@@ -20933,7 +21817,7 @@ def run_reconcile(cfg: BootstrapConfig, restart_if_changed: bool = False) -> int
         # covers both files), so rebuild the rules for the env it now runs with.
         reconcile_project_network_limits(cfg)
         record_operation_success(cfg, "reconcile")
-        report_bootstrap_status(cfg, "done", "Host software reconciled")
+        report_bootstrap_status(cfg, "done", with_project_exec_warnings("Host software reconciled"))
         log_line(cfg, "bootstrap: reconcile completed successfully")
         return 0
     except Exception as exc:
@@ -20969,7 +21853,7 @@ def run_reconcile_helpers(cfg: BootstrapConfig) -> int:
         reconcile_host_service_cgroup(cfg)
         configure_cloudflared_with_options(cfg, install_package=False)
         record_operation_success(cfg, "reconcile")
-        report_bootstrap_status(cfg, "done", "Privileged host helpers reconciled")
+        report_bootstrap_status(cfg, "done", with_project_exec_warnings("Privileged host helpers reconciled"))
         log_line(cfg, "bootstrap: helper-only reconcile completed successfully")
         return 0
     except Exception as exc:
@@ -20996,7 +21880,7 @@ def run_reconcile_environment(cfg: BootstrapConfig) -> int:
         # the env files it loaded on its first pass after starting.
         record_operation_success(cfg, "reconcile")
         report_bootstrap_status(
-            cfg, "done", "Managed project-host environment reconciled"
+            cfg, "done", "Managed project-host environment reconciled (environment only; helpers not reconciled)"
         )
         log_line(cfg, "bootstrap: environment-only reconcile completed successfully")
         return 0
@@ -21010,7 +21894,7 @@ def run_bootstrap(cfg: BootstrapConfig) -> int:
     run_reconcile(cfg)
     report_bootstrap_status(cfg, "running", "Starting project-host services")
     start_project_host(cfg)
-    report_bootstrap_status(cfg, "running", "Finalizing bootstrap")
+    report_bootstrap_status(cfg, "running", with_project_exec_warnings("Finalizing bootstrap"))
     mark_bootstrap_done(cfg)
     write_bootstrap_state_files(cfg)
     log_line(cfg, "bootstrap: completed successfully")
@@ -21067,11 +21951,17 @@ def main(argv: list[str]) -> int:
                     extract_bundle(cfg, cfg.project_host_bundle)
                     write_wrapper(cfg)
                     write_helpers(cfg)
+                    if PROJECT_EXEC_WARNINGS:
+                        report_bootstrap_status(
+                            cfg, "done", with_project_exec_warnings("Project-host bundle refreshed")
+                        )
                 if (
                     "container_runtime_bundle" in only
                     and cfg.container_runtime_bundle is not None
                 ):
-                    extract_bundle(cfg, cfg.container_runtime_bundle)
+                    install_oci_runtime(
+                        cfg, extract_bundle(cfg, cfg.container_runtime_bundle)
+                    )
                 if "project_bundle" in only:
                     extract_bundle(cfg, cfg.project_bundle)
                 if "tools_bundle" in only:

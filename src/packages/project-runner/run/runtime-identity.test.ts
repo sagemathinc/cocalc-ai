@@ -173,6 +173,8 @@ describe("runtime identity", () => {
       status: { configured: "separate", effective: "separate" },
     });
     expect(ok.usernsArgs).toContain("2001:4194305:1");
+    // the inner ids the map gives the project user: what a handoff chowns to
+    expect(ok).toMatchObject({ innerUid: 4194305, innerGid: 4194305 });
 
     const cases: [Parameters<typeof inputs>[0], string][] = [
       [{ mode: "keep-id" }, "mode-off"],

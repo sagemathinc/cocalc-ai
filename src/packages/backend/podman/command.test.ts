@@ -1,4 +1,5 @@
 import podman, { execFilePodman } from "./command";
+import { setPodmanPinnedRuntime } from "./launch-policy";
 import { mintPodmanLaunchPolicy } from "./launch-policy-mint";
 import { mintPodmanLauncher } from "./launcher-mint";
 
@@ -187,6 +188,34 @@ describe("podman command wrapper", () => {
         args: ["-c", 'prepare; exec podman "$@"', "launcher", "run", "example"],
       }),
     );
+  });
+});
+
+describe("the pinned runtime (separate hosts)", () => {
+  const P = "/usr/local/libexec/cocalc/crun";
+  beforeEach(() => {
+    executeCodeMock.mockReset();
+    executeCodeMock.mockResolvedValue({ stdout: "", stderr: "", exit_code: 0 });
+  });
+  afterEach(() => setPodmanPinnedRuntime(undefined));
+
+  it("a start runs as `podman --runtime P start`, so the cleanup names P", async () => {
+    setPodmanPinnedRuntime(P);
+    await podman(["start", "project-x"]);
+    expect(executeCodeMock.mock.calls[0][0].args).toEqual([
+      "--runtime",
+      P,
+      "start",
+      "project-x",
+    ]);
+  });
+
+  it("unpinned (keep-id), the start argv is byte-identical", async () => {
+    await podman(["start", "project-x"]);
+    expect(executeCodeMock.mock.calls[0][0].args).toEqual([
+      "start",
+      "project-x",
+    ]);
   });
 });
 

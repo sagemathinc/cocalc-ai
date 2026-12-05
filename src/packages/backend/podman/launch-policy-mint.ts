@@ -19,6 +19,7 @@ export function mintPodmanLaunchPolicy(opts: {
   verb: PodmanLaunchVerb;
   usernsArgs: readonly string[];
   container?: string;
+  runtime?: string;
 }): PodmanLaunchPolicy {
   return new PodmanLaunchPolicy(__mintToken, opts);
 }

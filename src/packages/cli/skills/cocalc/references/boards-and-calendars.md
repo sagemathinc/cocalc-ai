@@ -164,9 +164,34 @@ on Refresh). Set `updated` each time you change it.
 }
 ```
 
-`status` is `todo`, `doing`, `waiting`, `done` or `cancelled`; cancelled
-items don't count toward progress. Items keep the file's order within their
-section, sections keep theirs, and items without a section come last. Keep
-each item's `id` unchanged as it moves. `priority` is `high`, `normal` or
-`low`; `due` is free text. Links must be http(s) or mailto. The card names
-anything it cannot read and still shows the rest.
+An item has these fields and no others; anything else (a `next` or `notes`
+field, say) is ignored and not shown:
+
+- `id` (required): letters, digits, `.`, `_`, `:` or `-`, unique in the
+  list. Keep it unchanged as the item moves.
+- `title` (required): one line, what the item is.
+- `status` (required): `todo`, `doing`, `waiting`, `done` or `cancelled`;
+  cancelled items don't count toward progress.
+- `section`: the `id` of one of `sections`.
+- `category`: a key of `categories`.
+- `priority`: `high`, `normal` or `low`.
+- `details`: Markdown, shown when the item is opened. This is where the next
+  step, notes and context go; there is no `next` field.
+- `waiting_for`: who or what a `waiting` item waits for, shown on its row.
+- `links`: `[{"label", "url"}]`, http(s) or mailto only.
+- `due`: free text.
+
+`categories` is a map keyed by category id (the value items put in
+`category`), each `{"label": "...", "color": "#rrggbb"}` with `color`
+optional. Define every category you use: an item whose `category` is not a
+key of the map is still shown, with its raw value as a neutral chip, and the
+card notes it. Items keep the file's order within their section, sections
+keep theirs, and items without a section come last. The card names anything
+it cannot read and still shows the rest; an item with a repeated `id` is
+shown but noted.
+
+Check a list before publishing with
+`cocalc project chat artifact validate foo.todo.json`: it prints every
+warning and exits 1 only when the card cannot show the file at all (not
+JSON, or not a `cocalc-todo` list with a title and items). Publishing a
+`.todo.json` with `--source` also reports its warnings as `todo_warnings`.

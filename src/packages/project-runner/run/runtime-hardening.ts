@@ -12,6 +12,7 @@ import { open } from "node:fs/promises";
 import getLogger from "@cocalc/backend/logger";
 import { hostRuntimeUidMode } from "./podman-launch";
 import { lastRuntimeUidCheck, runtimeUidModeReport } from "./runtime-host";
+import { ociRuntimeContainerReason } from "./oci-runtime";
 import type { RuntimeUidCheck } from "./runtime-uid-check";
 
 const logger = getLogger("project-runner:runtime-hardening");
@@ -192,6 +193,21 @@ export function runtimeUidModeHeartbeat(
       configured: configuredRuntimeUidMode(),
       effective: "undecided",
       label: "undecided",
+      reported_at: now.toISOString(),
+      ...(daemon_state ? { daemon_state } : {}),
+      ...runtime_uid_check,
+    };
+  }
+  // a separate decision is not the host's mode while a running project
+  // container isn't shown to run the pinned runtime, or before that is known
+  // (oci-runtime.ts scanRunningContainers): starts are refused then too
+  const reason = ociRuntimeContainerReason();
+  if (report.effective === "separate" && reason !== "") {
+    return {
+      configured: report.configured,
+      effective: "undecided",
+      reason,
+      label: `refused (${reason})`,
       reported_at: now.toISOString(),
       ...(daemon_state ? { daemon_state } : {}),
       ...runtime_uid_check,

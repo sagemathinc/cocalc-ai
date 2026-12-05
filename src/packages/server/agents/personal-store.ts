@@ -1433,7 +1433,16 @@ export class PersonalAgentStore {
               row.title,
               row.state,
               row.delivery_mode,
-              randomUUID(),
+              // A message carries the generation it was admitted under, and
+              // runs only if it is unchanged (network_stale otherwise). Adding
+              // a member or renaming takes no authority from any existing
+              // pair, so they keep it: otherwise every message still waiting
+              // to run fails each time someone adds an agent. Removing a
+              // member, pause, resume, close and delivery changes do retract
+              // or change authority, and still invalidate.
+              options.action === "add-member" || options.action === "set-title"
+                ? row.generation
+                : randomUUID(),
             ],
           )
         ).rows[0];

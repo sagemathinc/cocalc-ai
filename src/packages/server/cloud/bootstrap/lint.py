@@ -13,6 +13,7 @@ bootstrap.py itself is also checked by `pnpm lint:py` (mypy).
 from __future__ import annotations
 
 import ast
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -75,6 +76,15 @@ def lint(parts: Path = PARTS) -> list[str]:
                 problems.append(f"{rel}: does not decode: {err}")
                 continue
             problems.append(check_bash(rel, script) or "")
+        elif path.name.endswith(".json"):
+            # embedded in a raw string: it must parse and can't end that string
+            try:
+                json.loads(data)
+            except ValueError as err:
+                problems.append(f"{rel}: not JSON: {err}")
+                continue
+            if b"'''" in data or data.rstrip(b"\n").endswith(b"\\"):
+                problems.append(f"{rel}: can't be embedded in a raw string")
         else:
             problems.append(f"{rel}: unknown part type")
     return [p for p in problems if p]

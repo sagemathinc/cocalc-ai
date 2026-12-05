@@ -75,6 +75,11 @@ import {
   getSessionInstructionsVersion,
   setSessionInstructionsVersion,
 } from "@cocalc/lite/hub/sqlite/acp-session-instructions";
+import {
+  closeSessionTurn,
+  isSessionTurnOpen,
+  openSessionTurn,
+} from "@cocalc/lite/hub/sqlite/acp-session-open-turns";
 import { getClaudeSubscriptionCredential } from "./claude-subscription-registry";
 import { claudeSubscriptionToken } from "./claude-subscription-token";
 import {
@@ -392,7 +397,8 @@ export function claudeInProjectBackgroundWorkScript(
 const CONTAINER_CHECK_TIMEOUT_MS = 15_000;
 
 // The user Claude runs as in the project container, and the gate's decision
-// for each exec: an agent feature, refused on a separate host for now.
+// for each exec: an agent that runs in the project's own container (under
+// the project's ids on a separate host); refused on an invalid one.
 const CLAUDE_EXEC_USER = `${DEFAULT_PROJECT_RUNTIME_UID}:${DEFAULT_PROJECT_RUNTIME_GID}`;
 function claudeExecPolicy(container: string) {
   return execLaunchPolicy(container, {
@@ -473,9 +479,12 @@ async function checkInContainer(
         attempt >= CONTAINER_CHECK_ATTEMPTS
       )
         throw err;
-      logger.warn(`Claude Code check for ${check.what} timed out; trying again`, {
-        attempt,
-      });
+      logger.warn(
+        `Claude Code check for ${check.what} timed out; trying again`,
+        {
+          attempt,
+        },
+      );
     }
   }
 }
@@ -732,8 +741,7 @@ export async function launchClaudeInProject(
   await relayCredential?.refresh();
 
   const name = `project-${projectId}`;
-  // The launch gate: agents are refused on a separate host for now (no
-  // podman call at all).
+  // The launch gate: an invalid host refuses it (no podman call at all).
   claudeExecPolicy(name);
   await ensureProjectContainerRunning({ projectId, accountId });
   const launcher = projectPoolPodmanLauncher(projectId);
@@ -958,6 +966,13 @@ export async function launchClaudeInProject(
       sessionInstructions: {
         get: getSessionInstructionsVersion,
         set: setSessionInstructionsVersion,
+      },
+      // Also there: the sessions whose process stopped mid-turn (a restart),
+      // so their next turn says the cut-off tools were not a person's doing.
+      sessionOpenTurns: {
+        isOpen: isSessionTurnOpen,
+        open: openSessionTurn,
+        close: closeSessionTurn,
       },
       // The harness calls these around every turn of the qualified Claude
       // Code harness (endConnectorTurn in its finally): a turn makes the
