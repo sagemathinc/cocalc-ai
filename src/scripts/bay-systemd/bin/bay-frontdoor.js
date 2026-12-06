@@ -95,6 +95,33 @@ const appProbeUnhealthyThreshold = intEnv(
   3,
 );
 
+function nonNegativeIntEnv(name, fallback) {
+  const value = Number.parseInt(env(name, `${fallback}`), 10);
+  return Number.isInteger(value) && value >= 0 ? value : fallback;
+}
+
+// While no worker is routable (for example while every hub worker restarts
+// during a release or a rollback), a request first waits up to
+// unavailableHoldMs for a worker instead of failing at once. If none comes
+// back, a browser page load gets a small self-reloading "Loading..." page for
+// up to unavailableGraceMs after the outage began, and a clear error page
+// after that; other clients get the plain 503. A hold of 0 disables waiting.
+const unavailableHoldMs = nonNegativeIntEnv(
+  "COCALC_BAY_FRONTDOOR_UNAVAILABLE_HOLD_MS",
+  5000,
+);
+const unavailableGraceMs = intEnv(
+  "COCALC_BAY_FRONTDOOR_UNAVAILABLE_GRACE_MS",
+  60_000,
+);
+const unavailableRetrySeconds = intEnv(
+  "COCALC_BAY_FRONTDOOR_UNAVAILABLE_RETRY_SECONDS",
+  3,
+);
+const unavailableErrorRetrySeconds = 30;
+const maxHeldRequests = intEnv("COCALC_BAY_FRONTDOOR_MAX_HELD_REQUESTS", 1000);
+const heldPollMs = 250;
+
 let nextWorkerOffset = 0;
 const workers = Array.from({ length: workerCount }, (_, index) => ({
   id: index + 1,
@@ -434,6 +461,27 @@ function isRoutable(worker) {
 
 async function refreshHealth() {
   await Promise.all(workers.map(checkWorker));
+  noteRoutableWorkers();
+}
+
+// Start of the current interval with no routable worker, or undefined. The
+// "Loading..." grace period is measured from here, so a visitor who arrives
+// late in a long outage gets the error page rather than another minute of
+// "Loading...".
+let unavailableSince;
+
+function noteRoutableWorkers(now = Date.now()) {
+  if (healthyWorkers().length > 0) {
+    if (unavailableSince != null) {
+      log("routable hub workers restored", {
+        unavailable_ms: now - unavailableSince,
+      });
+      unavailableSince = undefined;
+    }
+  } else if (unavailableSince == null) {
+    unavailableSince = now;
+    log("no routable hub workers");
+  }
 }
 
 let healthRefreshInFlight;
@@ -776,17 +824,190 @@ function writeHealth(res) {
   res.end(`${body}\n`);
 }
 
+// Requests waiting for a worker while none is routable. One shared poll
+// releases them as soon as a worker comes back.
+const heldRequests = new Set();
+let heldPoll;
+
+// Wait up to timeoutMs for a worker to become routable for req. Resolves
+// { selected } with the chosen worker, { selected: undefined } on timeout or
+// when too many requests are already held, and { aborted: true } when the
+// client goes away first (closeEmitter emits "close" or "error").
+function holdForWorker(
+  req,
+  closeEmitter,
+  {
+    choose = chooseWorker,
+    timeoutMs = unavailableHoldMs,
+    pollMs = heldPollMs,
+  } = {},
+) {
+  return new Promise((resolve) => {
+    if (timeoutMs <= 0 || heldRequests.size >= maxHeldRequests) {
+      resolve({ selected: undefined });
+      return;
+    }
+    let timer;
+    const held = { req, choose, finish };
+    function finish(result) {
+      if (!heldRequests.delete(held)) {
+        return;
+      }
+      clearTimeout(timer);
+      closeEmitter.removeListener("close", onClose);
+      closeEmitter.removeListener("error", onClose);
+      if (heldRequests.size === 0 && heldPoll != null) {
+        clearInterval(heldPoll);
+        heldPoll = undefined;
+      }
+      resolve(result);
+    }
+    function onClose() {
+      finish({ aborted: true });
+    }
+    heldRequests.add(held);
+    timer = setTimeout(() => finish({ selected: undefined }), timeoutMs);
+    closeEmitter.once("close", onClose);
+    closeEmitter.once("error", onClose);
+    if (heldPoll == null) {
+      heldPoll = setInterval(() => releaseHeldRequests(), pollMs);
+      heldPoll.unref();
+    }
+  });
+}
+
+// Hand a worker to each held request, oldest first, once one is routable.
+function releaseHeldRequests(available = () => healthyWorkers().length > 0) {
+  if (heldRequests.size === 0 || !available()) {
+    return;
+  }
+  for (const held of [...heldRequests]) {
+    const selected = held.choose(held.req);
+    if (selected == null) {
+      return;
+    }
+    held.finish({ selected });
+  }
+}
+
+// A browser loading a page (not an API call, script or image) gets HTML.
+function wantsHtmlPage(req) {
+  if (isTopLevelDocumentNavigation(req)) {
+    return true;
+  }
+  const method = `${req?.method ?? ""}`.toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    return false;
+  }
+  const destination = `${req?.headers?.["sec-fetch-dest"] ?? ""}`.toLowerCase();
+  if (destination !== "" && destination !== "document") {
+    return false;
+  }
+  return `${req?.headers?.accept ?? ""}`.toLowerCase().includes("text/html");
+}
+
+function unavailablePage({ title, message, retrySeconds }) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="${retrySeconds}">
+<meta name="color-scheme" content="light dark">
+<title>CoCalc</title>
+<style>
+body { font-family: system-ui, sans-serif; margin: 0; min-height: 100vh;
+  display: flex; align-items: center; justify-content: center; }
+main { text-align: center; padding: 1em; }
+p { opacity: 0.75; }
+</style>
+</head>
+<body>
+<main role="status" aria-live="polite">
+<h1>${title}</h1>
+<p>${message}</p>
+</main>
+</body>
+</html>
+`;
+}
+
+// The response for a request that found no routable worker. Within the grace
+// period a page load sees "Loading..." and reloads itself every few seconds,
+// so a restart that takes under a minute looks like a slow page load. Every
+// variant is 503 with Retry-After and no-store, so no cache keeps it.
+function unavailableResponse(req, { now = Date.now(), since = now } = {}) {
+  if (!wantsHtmlPage(req)) {
+    return {
+      status: 503,
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "cache-control": "no-store",
+        "retry-after": `${unavailableRetrySeconds}`,
+      },
+      body: "no healthy hub workers\n",
+    };
+  }
+  const loading = now - since < unavailableGraceMs;
+  const retrySeconds = loading
+    ? unavailableRetrySeconds
+    : unavailableErrorRetrySeconds;
+  return {
+    status: 503,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "retry-after": `${retrySeconds}`,
+    },
+    body: loading
+      ? unavailablePage({
+          title: "Loading&hellip;",
+          message:
+            "CoCalc is restarting. This page will reload automatically in a moment.",
+          retrySeconds,
+        })
+      : unavailablePage({
+          title: "CoCalc is temporarily unavailable",
+          message: `Please try again in a few minutes. This page retries every ${retrySeconds} seconds.`,
+          retrySeconds,
+        }),
+  };
+}
+
+function writeUnavailable(req, res) {
+  const now = Date.now();
+  const { status, headers, body } = unavailableResponse(req, {
+    now,
+    since: unavailableSince ?? now,
+  });
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
 function proxyHttp(req, res) {
   if (req.url === healthPath) {
     writeHealth(res);
     return;
   }
   const selected = chooseWorker(req);
-  if (selected == null) {
-    res.writeHead(503, { "content-type": "text/plain; charset=utf-8" });
-    res.end("no healthy hub workers\n");
+  if (selected != null) {
+    forwardHttp(req, res, selected);
     return;
   }
+  noteRoutableWorkers();
+  holdForWorker(req, res).then(({ selected: later, aborted }) => {
+    if (aborted || res.writableEnded) {
+      return;
+    }
+    if (later != null) {
+      forwardHttp(req, res, later);
+      return;
+    }
+    writeUnavailable(req, res);
+  });
+}
+
+function forwardHttp(req, res, selected) {
   const { worker, changed } = selected;
 
   const headers = proxyRequestHeaders(req, worker);
@@ -857,10 +1078,24 @@ function rejectUpgrade(socket, status, message) {
 
 function proxyUpgrade(req, socket, head) {
   const selected = chooseWorker(req);
-  if (selected == null) {
-    rejectUpgrade(socket, 503, "no healthy hub workers");
+  if (selected != null) {
+    forwardUpgrade(req, socket, head, selected);
     return;
   }
+  noteRoutableWorkers();
+  holdForWorker(req, socket).then(({ selected: later, aborted }) => {
+    if (aborted || socket.destroyed) {
+      return;
+    }
+    if (later == null) {
+      rejectUpgrade(socket, 503, "no healthy hub workers");
+      return;
+    }
+    forwardUpgrade(req, socket, head, later);
+  });
+}
+
+function forwardUpgrade(req, socket, head, selected) {
   const { worker } = selected;
 
   const upstream = net.connect(worker.port, worker.host);
@@ -933,6 +1168,7 @@ module.exports = {
   computeAppProbeIsolation,
   evictWorkerUpgrades,
   formatHealthError,
+  holdForWorker,
   isContentAddressedStaticRequest,
   isImmutableStaticStatus,
   isPubliclyCacheable,
@@ -944,6 +1180,9 @@ module.exports = {
   recordWorkerApplicationTimeout,
   recordWorkerHealth,
   recentApplicationTimeouts,
+  releaseHeldRequests,
   selectWorkerCandidate,
   serializeProxyRequest,
+  unavailableResponse,
+  wantsHtmlPage,
 };
