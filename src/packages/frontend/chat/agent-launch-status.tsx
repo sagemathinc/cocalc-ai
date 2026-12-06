@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Modal, Space } from "antd";
 import { CodexCredentialsPanel } from "@cocalc/frontend/account/codex-credentials-panel";
+import { harnessHostVersionMessage } from "@cocalc/util/ai/runtime";
 
 interface LaunchReceipt {
   state: "pending" | "accepted" | "unknown" | "rejected";
@@ -49,6 +50,8 @@ export function AgentLaunchStatus({
   // Nothing to resubmit yet: the turn is probably queued.
   const slow = launch.state === "unknown" && launch.slow === true;
   const needs = launch.state === "rejected" ? launch.needs : undefined;
+  // The project's host is older than this page; resubmitting cannot help.
+  const hostVersion = harnessHostVersionMessage(launch.error);
   return (
     <Alert
       type={pending || slow ? "info" : "warning"}
@@ -62,7 +65,9 @@ export function AgentLaunchStatus({
               ? "Message saved; this agent needs a ChatGPT plan or API key"
               : needs
                 ? "Message saved; this agent has not been set up yet"
-                : "Message saved; agent launch not confirmed"
+                : hostVersion
+                  ? "Message saved; this project's server needs an upgrade"
+                  : "Message saved; agent launch not confirmed"
       }
       description={
         <div>
@@ -86,12 +91,13 @@ export function AgentLaunchStatus({
           ) : (
             !pending && (
               <p>
-                {launch.error ??
+                {hostVersion ??
+                  launch.error ??
                   "No launch acknowledgment was recorded. Check the recipient's activity before resubmitting; a missing acknowledgment does not prove the turn failed."}
               </p>
             )
           )}
-          {!pending && !slow && !needs && (
+          {!pending && !slow && !needs && !hostVersion && (
             <p>
               A missing acknowledgment does not prove the turn failed.
               Resubmission checks the existing job first.
@@ -104,7 +110,7 @@ export function AgentLaunchStatus({
               </Button>
             </Space>
           )}
-          {!pending && !slow && onResubmit && (
+          {!pending && !slow && !hostVersion && onResubmit && (
             <Button
               loading={busy}
               disabled={busy}

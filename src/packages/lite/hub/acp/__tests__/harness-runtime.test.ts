@@ -108,15 +108,27 @@ test("network Claude admission reuses only this account's private human selectio
       chat: { ...incoming.chat!, thread_id: "another" },
     }),
   ).rejects.toThrow(/selected payment/);
+  // A different revision of the same harness is the same runtime: the host
+  // runs its own pin, and clients send an older revision on purpose.
+  await expect(
+    pinCodexCredentialAtAdmission({
+      ...incoming,
+      runtime: {
+        ...incoming.runtime!,
+        profile: { ...incoming.runtime!.profile, revision: "0.93.0" },
+      },
+    }),
+  ).resolves.toBeDefined();
+  // A different harness is refused (an unknown id fails closed).
   const changed = {
     ...incoming,
     runtime: {
       ...incoming.runtime!,
-      profile: { ...incoming.runtime!.profile, revision: "other" },
+      profile: { ...incoming.runtime!.profile, id: "other-harness" },
     },
   };
   await expect(pinCodexCredentialAtAdmission(changed)).rejects.toThrow(
-    /runtime changed/,
+    /runtime changed|Unsupported qualified ACP harness/,
   );
   setPaymentSelectionResolver();
 });

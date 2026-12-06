@@ -1,5 +1,6 @@
 /** @jest-environment jsdom */
 
+import { hostCompatibleHarnessRuntime } from "@cocalc/util/ai/runtime";
 import { CHAT_THREAD_META_ROW_DATE, threadConfigRecordKey } from "@cocalc/chat";
 import { from_str } from "@cocalc/sync/editor/immer-db/doc";
 import * as readStateModule from "@cocalc/conat/project/read-state";
@@ -1464,7 +1465,8 @@ describe("deleteThread identity targeting", () => {
       expect.objectContaining({
         action: "fork_harness_v1",
         expected_session_id: "claude-source",
-        expected_runtime: runtime,
+        // Sent and stored for hosts that may run an older release.
+        expected_runtime: hostCompatibleHarnessRuntime(runtime),
         harness_credential: credential,
         project_id: "proj-1",
         path: "x.chat",
@@ -1476,7 +1478,7 @@ describe("deleteThread identity targeting", () => {
     const config = rows.find((row) => row.event === "chat-thread-config");
     expect(config).toMatchObject({
       thread_id: copied,
-      agent_runtime: runtime,
+      agent_runtime: hostCompatibleHarnessRuntime(runtime),
       agent_session_id: "claude-copy",
       acp_config: null,
     });

@@ -33,6 +33,7 @@ import type { ImmerDB } from "@cocalc/conat/sync-doc/immer-db";
 import { uuid } from "@cocalc/util/misc";
 import { normalizeCodexSessionId } from "@cocalc/util/ai/codex";
 import {
+  hostCompatibleHarnessRuntime,
   parseAcpHarnessRuntime,
   type AcpHarnessRuntime,
 } from "@cocalc/util/ai/runtime";
@@ -141,7 +142,10 @@ function agentTurn(
   const runtime =
     configRow.agent_runtime == null
       ? undefined
-      : parseAcpHarnessRuntime(configRow.agent_runtime);
+      : // Sent to a host that may run an older release (see the helper).
+        hostCompatibleHarnessRuntime(
+          parseAcpHarnessRuntime(configRow.agent_runtime),
+        );
   const messages = allRows
     .filter((row) => row.event === "chat" && row.thread_id === threadId)
     .sort((a, b) => `${a.date}`.localeCompare(`${b.date}`));

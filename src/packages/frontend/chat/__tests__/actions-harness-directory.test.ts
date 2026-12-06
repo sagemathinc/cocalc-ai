@@ -1,6 +1,7 @@
 /** @jest-environment jsdom */
 import { ChatActions } from "../actions";
 import { qualifiedHarnessRuntime } from "../harness-profile";
+import { hostCompatibleHarnessRuntime } from "@cocalc/util/ai/runtime";
 
 test("directory edits preserve native context and harness settings and update shared directory metadata", () => {
   const actions = new ChatActions("chat", {
@@ -29,10 +30,11 @@ test("directory edits preserve native context and harness settings and update sh
   (actions as any).syncdb = { commit: jest.fn() };
   actions.setHarnessWorkingDirectory("thread", "/home/user/work");
   expect(write).toHaveBeenCalledWith("thread", {
-    agent_runtime: {
+    // Stored for hosts that may run an older release.
+    agent_runtime: hostCompatibleHarnessRuntime({
       ...runtime,
       profile: { ...runtime.profile, cwd: "/home/user/work" },
-    },
+    }),
     acp_config: { ...metadata.acp_config, workingDirectory: "/home/user/work" },
   });
   expect(runtime.profile.cwd).toBe("/home/user");

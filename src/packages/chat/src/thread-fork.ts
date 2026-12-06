@@ -19,6 +19,7 @@ import {
   normalizeCodexSessionId,
 } from "@cocalc/util/ai/codex";
 import {
+  hostCompatibleHarnessRuntime,
   parseAcpHarnessRuntime,
   type AcpHarnessRuntime,
 } from "@cocalc/util/ai/runtime";
@@ -260,7 +261,7 @@ export function buildForkedThread({
     acp_config: nextConfig ?? null,
     ...(harness
       ? {
-          agent_runtime: plan.runtime,
+          agent_runtime: hostCompatibleHarnessRuntime(plan.runtime),
           agent_session_id: forkedSessionId,
           agent_runtime_controls: config.agent_runtime_controls ?? null,
           agent_model: config.agent_model ?? null,

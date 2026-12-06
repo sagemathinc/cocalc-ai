@@ -178,6 +178,43 @@ export function parseAcpHarnessRuntime(value: unknown): AcpHarnessRuntime {
   };
 }
 
+/**
+ * The runtime a client stores or sends to a project host. Parsing rewrites a
+ * qualified profile's revision to this code's pin, but project hosts running
+ * an older release only accept a revision they know, and they reject the
+ * whole turn otherwise. So a qualified profile leaves the client with the
+ * harness's `hostCompatibleRevision`, which every host still in service
+ * accepts. The host runs its own pin either way.
+ */
+export function hostCompatibleHarnessRuntime(
+  runtime: AcpHarnessRuntime,
+): AcpHarnessRuntime {
+  const { profile } = runtime;
+  if (profile.version !== 2) return runtime;
+  const candidate = getQualifiedHarnessCandidate(profile.id);
+  if (!candidate) return runtime;
+  return {
+    ...runtime,
+    profile: {
+      ...profile,
+      revision:
+        candidate.package.hostCompatibleRevision ?? candidate.package.version,
+    },
+  };
+}
+
+/**
+ * A clear message for a host that rejected a qualified harness profile. Hosts
+ * from before the revision rule was relaxed reject a revision newer than
+ * their own pin, which means the project's host runs older CoCalc software.
+ */
+export function harnessHostVersionMessage(
+  error: string | undefined,
+): string | undefined {
+  if (!error?.includes("Unsupported qualified ACP harness or revision")) return;
+  return "This project's server runs an older version of CoCalc than this page, so it cannot run this agent. Upgrading the project's server to the current CoCalc release fixes this; resubmitting does not.";
+}
+
 /** Fail closed instead of interpreting an unknown runtime as native Codex. */
 export function parseAcpHarnessProfile(value: unknown): AcpHarnessProfile {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -227,19 +264,18 @@ export function parseAcpHarnessProfile(value: unknown): AcpHarnessProfile {
   const revision = text("revision", 128);
   if (obj.version === 2) {
     const candidate = getQualifiedHarnessCandidate(id);
-    if (
-      !candidate ||
-      candidate.status === "disabled" ||
-      (revision !== candidate.package.version &&
-        !candidate.package.supersededVersions?.includes(revision))
-    ) {
+    // The revision does not choose what runs: a host installs and runs only
+    // its own pin. So any revision of a known harness is accepted. Clients and
+    // hosts are upgraded at different times, and a revision this code does
+    // not know yet comes from a newer client.
+    if (!candidate || candidate.status === "disabled") {
       throw Error("Unsupported qualified ACP harness or revision");
     }
     return {
       version: 2,
       kind: "acp",
       id,
-      // Profiles saved under an earlier pin run the current one.
+      // The current pin is what runs, whatever revision was saved.
       revision: candidate.package.version,
       cwd,
       executionPolicy: "full-access",

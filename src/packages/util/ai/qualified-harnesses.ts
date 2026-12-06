@@ -14,9 +14,16 @@ export type QualifiedHarnessCandidate = {
     integrity: string;
     gitHead: string;
     node: string;
-    // Earlier pins of this harness. Saved profiles that name one of these are
-    // upgraded to the current version: CoCalc installs and runs only one.
+    // Earlier pins of this harness. CoCalc installs and runs only one pin, so
+    // a profile that names any revision runs the current version.
     supersededVersions?: readonly string[];
+    // The revision clients put in profiles they store or send (see
+    // hostCompatibleHarnessRuntime). Project hosts from before 2026-12
+    // reject a revision that is neither their pin nor one of its superseded
+    // versions, and hosts are upgraded after the frontend. Keep this at a
+    // revision that every host still in service knows; it can follow
+    // `version` once no older host remains.
+    hostCompatibleRevision?: string;
   };
   launch: {
     binary: string;
@@ -60,6 +67,9 @@ export const CLAUDE_CODE_QUALIFICATION: QualifiedHarnessCandidate = {
     gitHead: "764fb84f9f668dc1b490aa726ee982c1e53ccd7e",
     node: ">=22",
     supersededVersions: ["0.81.1", "0.85.1", "0.93.0"],
+    // The previous pin: hosts that still run it accept only 0.81.1, 0.85.1
+    // and 0.93.0.
+    hostCompatibleRevision: "0.93.0",
   },
   launch: {
     binary: "claude-agent-acp",
@@ -93,9 +103,11 @@ export function getQualifiedHarnessCandidate(
 }
 
 /**
- * The exact qualified Claude Code harness (version 2 profile at the current
- * pinned revision). Authority reserved for trusted runtimes, such as the
- * managed CoCalc connector, must require this, never an arbitrary ACP profile.
+ * The qualified Claude Code harness (a version 2 profile with its id). The
+ * revision is not compared: the host runs only its own pin, and clients send
+ * an older revision that older hosts accept (see hostCompatibleRevision).
+ * Authority reserved for trusted runtimes, such as the managed CoCalc
+ * connector, must require this, never an arbitrary ACP profile.
  */
 export function isQualifiedClaudeCodeProfile(
   profile: { version?: unknown; id?: unknown; revision?: unknown } | undefined,
@@ -103,7 +115,8 @@ export function isQualifiedClaudeCodeProfile(
   return (
     profile?.version === 2 &&
     profile.id === CLAUDE_CODE_QUALIFICATION.id &&
-    profile.revision === CLAUDE_CODE_QUALIFICATION.package.version &&
+    typeof profile.revision === "string" &&
+    profile.revision.length > 0 &&
     CLAUDE_CODE_QUALIFICATION.status !== "disabled"
   );
 }
