@@ -11,6 +11,7 @@ process.env.COCALC_BAY_FRONTDOOR_APPLICATION_TIMEOUT_WINDOW_MS = "60000";
 process.env.COCALC_BAY_PUBLIC_INGRESS_MODE = "cloudflare-proxy";
 process.env.COCALC_BAY_FRONTDOOR_APP_PROBE_TIMEOUT_MS = "200";
 process.env.COCALC_BAY_FRONTDOOR_APP_PROBE_UNHEALTHY_THRESHOLD = "3";
+process.env.COCALC_BAY_FRONTDOOR_MAX_HELD_REQUESTS = "3";
 
 const {
   checkWorkerApplication,
@@ -22,6 +23,7 @@ const {
   isPubliclyCacheable,
   isTopLevelDocumentNavigation,
   nextAppProbeIsolation,
+  noteRoutableWorkers,
   prepareResponseHeaders,
   proxyRequestHeaders,
   recordWorkerAppProbe,
@@ -31,7 +33,9 @@ const {
   releaseHeldRequests,
   selectWorkerCandidate,
   serializeProxyRequest,
+  serializeUpgradeRejection,
   unavailableResponse,
+  unavailableUpgradeHeaders,
   wantsHtmlPage,
 } = require("./bay-frontdoor.js");
 
@@ -756,4 +760,63 @@ test("held requests are released oldest first while workers are available", asyn
   for (const result of await Promise.all(pending)) {
     assert.equal(result.selected.worker.id, 1);
   }
+});
+
+test("the WebSocket unavailable rejection carries Retry-After and no-store", () => {
+  const raw = serializeUpgradeRejection(
+    503,
+    "no healthy hub workers",
+    unavailableUpgradeHeaders,
+  );
+  const [head, body] = raw.split("\r\n\r\n");
+  const lines = head.split("\r\n");
+  assert.equal(lines[0], "HTTP/1.1 503 no healthy hub workers");
+  assert.ok(lines.includes("Retry-After: 3"));
+  assert.ok(lines.includes("Cache-Control: no-store"));
+  assert.ok(lines.includes("Connection: close"));
+  assert.ok(lines.includes(`Content-Length: ${Buffer.byteLength(body)}`));
+  assert.equal(body, "no healthy hub workers\n");
+});
+
+test("other upgrade rejections keep their original headers", () => {
+  const raw = serializeUpgradeRejection(502, "upstream hub worker failed");
+  assert.doesNotMatch(raw, /Retry-After|Cache-Control/);
+  assert.match(raw, /^HTTP\/1\.1 502 upstream hub worker failed\r\n/);
+});
+
+test("at most MAX_HELD_REQUESTS wait; the next one fails at once", async () => {
+  const choose = () => undefined;
+  const opts = { ...neverPoll, choose, timeoutMs: 10_000 };
+  const emitters = [1, 2, 3].map(() => new EventEmitter());
+  const held = emitters.map((emitter) => holdForWorker({}, emitter, opts));
+  assert.deepEqual(await holdForWorker({}, new EventEmitter(), opts), {
+    selected: undefined,
+  });
+  for (const emitter of emitters) {
+    emitter.emit("close");
+  }
+  for (const result of await Promise.all(held)) {
+    assert.deepEqual(result, { aborted: true });
+  }
+});
+
+test("a held WebSocket whose socket errors is dropped quietly", async () => {
+  const socket = new EventEmitter();
+  const pending = holdForWorker({}, socket, {
+    ...neverPoll,
+    choose: () => undefined,
+    timeoutMs: 10_000,
+  });
+  socket.emit("error", new Error("reset"));
+  assert.deepEqual(await pending, { aborted: true });
+  assert.equal(socket.listenerCount("error"), 0);
+});
+
+test("the outage clock starts at the first unroutable moment and resets on recovery", () => {
+  assert.equal(noteRoutableWorkers(1000, 2), undefined);
+  assert.equal(noteRoutableWorkers(2000, 0), 2000);
+  assert.equal(noteRoutableWorkers(9000, 0), 2000);
+  assert.equal(noteRoutableWorkers(10_000, 1), undefined);
+  assert.equal(noteRoutableWorkers(11_000, 0), 11_000);
+  assert.equal(noteRoutableWorkers(12_000, 4), undefined);
 });

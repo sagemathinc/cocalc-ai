@@ -470,8 +470,11 @@ async function refreshHealth() {
 // "Loading...".
 let unavailableSince;
 
-function noteRoutableWorkers(now = Date.now()) {
-  if (healthyWorkers().length > 0) {
+function noteRoutableWorkers(
+  now = Date.now(),
+  routable = healthyWorkers().length,
+) {
+  if (routable > 0) {
     if (unavailableSince != null) {
       log("routable hub workers restored", {
         unavailable_ms: now - unavailableSince,
@@ -482,6 +485,7 @@ function noteRoutableWorkers(now = Date.now()) {
     unavailableSince = now;
     log("no routable hub workers");
   }
+  return unavailableSince;
 }
 
 let healthRefreshInFlight;
@@ -1064,17 +1068,32 @@ function forwardHttp(req, res, selected) {
   req.pipe(upstream);
 }
 
-function rejectUpgrade(socket, status, message) {
-  socket.write(
+function serializeUpgradeRejection(status, message, extraHeaders = {}) {
+  const extra = Object.entries(extraHeaders)
+    .map(([name, value]) => `${name}: ${value}\r\n`)
+    .join("");
+  return (
     `HTTP/1.1 ${status} ${message}\r\n` +
-      "Connection: close\r\n" +
-      "Content-Type: text/plain; charset=utf-8\r\n" +
-      `Content-Length: ${Buffer.byteLength(message) + 1}\r\n` +
-      "\r\n" +
-      `${message}\n`,
+    "Connection: close\r\n" +
+    "Content-Type: text/plain; charset=utf-8\r\n" +
+    extra +
+    `Content-Length: ${Buffer.byteLength(message) + 1}\r\n` +
+    "\r\n" +
+    `${message}\n`
   );
+}
+
+function rejectUpgrade(socket, status, message, extraHeaders) {
+  socket.write(serializeUpgradeRejection(status, message, extraHeaders));
   socket.destroy();
 }
+
+// The WebSocket form of the plain unavailable 503: same Retry-After and
+// no-store as unavailableResponse() gives non-page HTTP requests.
+const unavailableUpgradeHeaders = {
+  "Retry-After": `${unavailableRetrySeconds}`,
+  "Cache-Control": "no-store",
+};
 
 function proxyUpgrade(req, socket, head) {
   const selected = chooseWorker(req);
@@ -1088,7 +1107,12 @@ function proxyUpgrade(req, socket, head) {
       return;
     }
     if (later == null) {
-      rejectUpgrade(socket, 503, "no healthy hub workers");
+      rejectUpgrade(
+        socket,
+        503,
+        "no healthy hub workers",
+        unavailableUpgradeHeaders,
+      );
       return;
     }
     forwardUpgrade(req, socket, head, later);
@@ -1174,6 +1198,7 @@ module.exports = {
   isPubliclyCacheable,
   isTopLevelDocumentNavigation,
   nextAppProbeIsolation,
+  noteRoutableWorkers,
   prepareResponseHeaders,
   proxyRequestHeaders,
   recordWorkerAppProbe,
@@ -1183,6 +1208,8 @@ module.exports = {
   releaseHeldRequests,
   selectWorkerCandidate,
   serializeProxyRequest,
+  serializeUpgradeRejection,
   unavailableResponse,
+  unavailableUpgradeHeaders,
   wantsHtmlPage,
 };
