@@ -60,7 +60,7 @@ test("unknown harness ids and invalid revisions still fail closed", () => {
   expect(() =>
     parseAcpHarnessProfile({ ...profile, id: "other", revision: "1.0.0" }),
   ).toThrow("Unsupported qualified ACP harness or revision");
-  for (const revision of ["", " ", "a\nb", "x".repeat(129), 7])
+  for (const revision of ["", " ", "a\nb", "x".repeat(129), 7, "latest", "1.2"])
     expect(() => parseAcpHarnessProfile({ ...profile, revision })).toThrow(
       "Invalid ACP profile revision",
     );

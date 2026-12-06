@@ -215,6 +215,9 @@ export function harnessHostVersionMessage(
   return "This project's server runs an older version of CoCalc than this page, so it cannot run this agent. Upgrading the project's server to the current CoCalc release fixes this; resubmitting does not.";
 }
 
+// A semantic version, as npm package versions are (e.g. 0.113.0, 1.2.3-rc.1).
+const QUALIFIED_REVISION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
 /** Fail closed instead of interpreting an unknown runtime as native Codex. */
 export function parseAcpHarnessProfile(value: unknown): AcpHarnessProfile {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -270,6 +273,10 @@ export function parseAcpHarnessProfile(value: unknown): AcpHarnessProfile {
     // not know yet comes from a newer client.
     if (!candidate || candidate.status === "disabled") {
       throw Error("Unsupported qualified ACP harness or revision");
+    }
+    // A revision names a release of the adapter; words like "latest" do not.
+    if (!QUALIFIED_REVISION.test(revision)) {
+      throw Error("Invalid ACP profile revision");
     }
     return {
       version: 2,
