@@ -11,24 +11,32 @@ process.env.COCALC_BAY_FRONTDOOR_APPLICATION_TIMEOUT_WINDOW_MS = "60000";
 process.env.COCALC_BAY_PUBLIC_INGRESS_MODE = "cloudflare-proxy";
 process.env.COCALC_BAY_FRONTDOOR_APP_PROBE_TIMEOUT_MS = "200";
 process.env.COCALC_BAY_FRONTDOOR_APP_PROBE_UNHEALTHY_THRESHOLD = "3";
+process.env.COCALC_BAY_FRONTDOOR_MAX_HELD_REQUESTS = "3";
 
 const {
   checkWorkerApplication,
   computeAppProbeIsolation,
   formatHealthError,
+  holdForWorker,
   isContentAddressedStaticRequest,
   isImmutableStaticStatus,
   isPubliclyCacheable,
   isTopLevelDocumentNavigation,
   nextAppProbeIsolation,
+  noteRoutableWorkers,
   prepareResponseHeaders,
   proxyRequestHeaders,
   recordWorkerAppProbe,
   recordWorkerApplicationTimeout,
   recordWorkerHealth,
   recentApplicationTimeouts,
+  releaseHeldRequests,
   selectWorkerCandidate,
   serializeProxyRequest,
+  serializeUpgradeRejection,
+  unavailableResponse,
+  unavailableUpgradeHeaders,
+  wantsHtmlPage,
 } = require("./bay-frontdoor.js");
 
 test("recognizes only top-level browser document navigations", () => {
@@ -594,4 +602,221 @@ test("isolation persists through drain and readiness loss until a probe passes",
 test("a never-isolated worker is not isolated by stale failures alone", () => {
   const worker = probeWorker(1, { appProbeFailures: 5 });
   assert.equal(nextAppProbeIsolation(worker, new Set()), false);
+});
+
+const navigation = {
+  method: "GET",
+  url: "/",
+  headers: {
+    "sec-fetch-mode": "navigate",
+    "sec-fetch-dest": "document",
+    accept: "text/html,application/xhtml+xml",
+  },
+};
+const apiCall = {
+  method: "POST",
+  url: "/api/v2/x",
+  headers: {
+    accept: "*/*",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-dest": "empty",
+  },
+};
+
+test("only page loads get the HTML unavailable page", () => {
+  assert.equal(wantsHtmlPage(navigation), true);
+  assert.equal(
+    wantsHtmlPage({ method: "GET", headers: { accept: "text/html" } }),
+    true,
+  );
+  assert.equal(wantsHtmlPage(apiCall), false);
+  assert.equal(
+    wantsHtmlPage({ method: "GET", headers: { accept: "*/*" } }),
+    false,
+  );
+  assert.equal(
+    wantsHtmlPage({
+      method: "GET",
+      headers: { accept: "text/html", "sec-fetch-dest": "script" },
+    }),
+    false,
+  );
+  assert.equal(
+    wantsHtmlPage({ method: "POST", headers: { accept: "text/html" } }),
+    false,
+  );
+});
+
+test("a page load within the grace period gets a self-reloading Loading page", () => {
+  const res = unavailableResponse(navigation, { now: 30_000, since: 0 });
+  assert.equal(res.status, 503);
+  assert.equal(res.headers["content-type"], "text/html; charset=utf-8");
+  assert.equal(res.headers["cache-control"], "no-store");
+  assert.equal(res.headers["retry-after"], "3");
+  assert.match(res.body, /<h1>Loading&hellip;<\/h1>/);
+  assert.match(res.body, /<meta http-equiv="refresh" content="3">/);
+  assert.doesNotMatch(res.body, /no healthy hub workers/);
+});
+
+test("a page load after the grace period gets a clear error page", () => {
+  const res = unavailableResponse(navigation, { now: 60_000, since: 0 });
+  assert.equal(res.status, 503);
+  assert.equal(res.headers["cache-control"], "no-store");
+  assert.equal(res.headers["retry-after"], "30");
+  assert.match(res.body, /CoCalc is temporarily unavailable/);
+  assert.match(res.body, /<meta http-equiv="refresh" content="30">/);
+  assert.doesNotMatch(res.body, /Loading/);
+});
+
+test("non-page requests keep the plain 503, now with Retry-After", () => {
+  const res = unavailableResponse(apiCall, { now: 1000, since: 0 });
+  assert.equal(res.status, 503);
+  assert.equal(res.headers["content-type"], "text/plain; charset=utf-8");
+  assert.equal(res.headers["cache-control"], "no-store");
+  assert.equal(res.headers["retry-after"], "3");
+  assert.equal(res.body, "no healthy hub workers\n");
+});
+
+const neverPoll = { pollMs: 3_600_000 };
+
+test("a held request is forwarded once a worker becomes routable", async () => {
+  const worker = { worker: { id: 2 }, changed: true };
+  let routable = false;
+  const choose = () => (routable ? worker : undefined);
+  const emitter = new EventEmitter();
+  const pending = holdForWorker({}, emitter, {
+    ...neverPoll,
+    choose,
+    timeoutMs: 10_000,
+  });
+  releaseHeldRequests(() => true); // still none routable: stays held
+  routable = true;
+  releaseHeldRequests(() => true);
+  assert.deepEqual(await pending, { selected: worker });
+  assert.equal(emitter.listenerCount("close"), 0);
+  assert.equal(emitter.listenerCount("error"), 0);
+});
+
+test("a held request gives up after the hold time", async () => {
+  const emitter = new EventEmitter();
+  const started = Date.now();
+  const result = await holdForWorker({}, emitter, {
+    ...neverPoll,
+    choose: () => undefined,
+    timeoutMs: 50,
+  });
+  assert.deepEqual(result, { selected: undefined });
+  assert.ok(Date.now() - started >= 40);
+  assert.equal(emitter.listenerCount("close"), 0);
+});
+
+test("a held request ends quietly when the client goes away", async () => {
+  const emitter = new EventEmitter();
+  const pending = holdForWorker({}, emitter, {
+    ...neverPoll,
+    choose: () => ({ worker: { id: 1 }, changed: false }),
+    timeoutMs: 10_000,
+  });
+  emitter.emit("close");
+  assert.deepEqual(await pending, { aborted: true });
+  // A worker appearing later must not resurrect the closed request.
+  releaseHeldRequests(() => true);
+  assert.equal(emitter.listenerCount("close"), 0);
+});
+
+test("a hold of 0 disables waiting", async () => {
+  const result = await holdForWorker({}, new EventEmitter(), {
+    ...neverPoll,
+    choose: () => ({ worker: { id: 1 }, changed: false }),
+    timeoutMs: 0,
+  });
+  assert.deepEqual(result, { selected: undefined });
+});
+
+test("held requests are released oldest first while workers are available", async () => {
+  const order = [];
+  let budget = 0;
+  const choose = (req) => {
+    if (budget <= 0) {
+      return undefined;
+    }
+    budget -= 1;
+    order.push(req.n);
+    return { worker: { id: 1 }, changed: false };
+  };
+  const pending = [1, 2, 3].map((n) =>
+    holdForWorker({ n }, new EventEmitter(), {
+      ...neverPoll,
+      choose,
+      timeoutMs: 10_000,
+    }),
+  );
+  budget = 2;
+  releaseHeldRequests(() => true);
+  assert.deepEqual(order, [1, 2]);
+  budget = 1;
+  releaseHeldRequests(() => true);
+  assert.deepEqual(order, [1, 2, 3]);
+  for (const result of await Promise.all(pending)) {
+    assert.equal(result.selected.worker.id, 1);
+  }
+});
+
+test("the WebSocket unavailable rejection carries Retry-After and no-store", () => {
+  const raw = serializeUpgradeRejection(
+    503,
+    "no healthy hub workers",
+    unavailableUpgradeHeaders,
+  );
+  const [head, body] = raw.split("\r\n\r\n");
+  const lines = head.split("\r\n");
+  assert.equal(lines[0], "HTTP/1.1 503 no healthy hub workers");
+  assert.ok(lines.includes("Retry-After: 3"));
+  assert.ok(lines.includes("Cache-Control: no-store"));
+  assert.ok(lines.includes("Connection: close"));
+  assert.ok(lines.includes(`Content-Length: ${Buffer.byteLength(body)}`));
+  assert.equal(body, "no healthy hub workers\n");
+});
+
+test("other upgrade rejections keep their original headers", () => {
+  const raw = serializeUpgradeRejection(502, "upstream hub worker failed");
+  assert.doesNotMatch(raw, /Retry-After|Cache-Control/);
+  assert.match(raw, /^HTTP\/1\.1 502 upstream hub worker failed\r\n/);
+});
+
+test("at most MAX_HELD_REQUESTS wait; the next one fails at once", async () => {
+  const choose = () => undefined;
+  const opts = { ...neverPoll, choose, timeoutMs: 10_000 };
+  const emitters = [1, 2, 3].map(() => new EventEmitter());
+  const held = emitters.map((emitter) => holdForWorker({}, emitter, opts));
+  assert.deepEqual(await holdForWorker({}, new EventEmitter(), opts), {
+    selected: undefined,
+  });
+  for (const emitter of emitters) {
+    emitter.emit("close");
+  }
+  for (const result of await Promise.all(held)) {
+    assert.deepEqual(result, { aborted: true });
+  }
+});
+
+test("a held WebSocket whose socket errors is dropped quietly", async () => {
+  const socket = new EventEmitter();
+  const pending = holdForWorker({}, socket, {
+    ...neverPoll,
+    choose: () => undefined,
+    timeoutMs: 10_000,
+  });
+  socket.emit("error", new Error("reset"));
+  assert.deepEqual(await pending, { aborted: true });
+  assert.equal(socket.listenerCount("error"), 0);
+});
+
+test("the outage clock starts at the first unroutable moment and resets on recovery", () => {
+  assert.equal(noteRoutableWorkers(1000, 2), undefined);
+  assert.equal(noteRoutableWorkers(2000, 0), 2000);
+  assert.equal(noteRoutableWorkers(9000, 0), 2000);
+  assert.equal(noteRoutableWorkers(10_000, 1), undefined);
+  assert.equal(noteRoutableWorkers(11_000, 0), 11_000);
+  assert.equal(noteRoutableWorkers(12_000, 4), undefined);
 });
