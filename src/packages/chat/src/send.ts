@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { parseAcpHarnessRuntime } from "@cocalc/util/ai/runtime";
+import {
+  hostCompatibleHarnessRuntime,
+  parseAcpHarnessRuntime,
+} from "@cocalc/util/ai/runtime";
 
 import {
   buildAcpChatContext,
@@ -156,7 +159,8 @@ export function prepareChatSend({
     account_id: accountId,
     prompt,
     config: acpConfig,
-    runtime,
+    // Sent to a host that may run an older release (see the helper).
+    runtime: runtime && hostCompatibleHarnessRuntime(runtime),
     session_id: runtime
       ? sessionId
       : (sessionId ?? (context.generation || thread.thread_id)),

@@ -5,6 +5,7 @@ import {
 } from "../send";
 import { buildThreadConfigRecord } from "../core";
 import type { AcpHarnessRuntime } from "@cocalc/util/ai/runtime";
+import { CLAUDE_CODE_QUALIFICATION } from "@cocalc/util/ai/qualified-harnesses";
 
 const runtime: AcpHarnessRuntime = {
   version: 1,
@@ -84,6 +85,42 @@ test("a subscription saved in shared thread config is not used to pay", () => {
     expect(prepared.request.config?.paymentSource).toBe("subscription");
     expect(prepared.request.config).not.toHaveProperty("credentialId");
   }
+});
+
+test("a qualified Claude runtime is sent with the revision older hosts accept", () => {
+  const claude = {
+    version: 1,
+    kind: "acp",
+    profile: {
+      version: 2,
+      kind: "acp",
+      id: "claude-code",
+      revision: CLAUDE_CODE_QUALIFICATION.package.version,
+      cwd: "/home/user",
+      executionPolicy: "full-access",
+      credentialMode: "project-managed",
+    },
+  } as AcpHarnessRuntime;
+  const { request } = prepareChatSend({
+    projectId: "project",
+    accountId: "account",
+    path: "a.chat",
+    rows: [],
+    prompt: "hello",
+    thread: buildThreadConfigRecord({
+      thread_id: "thread",
+      updated_by: "account",
+      agent_kind: "acp",
+      agent_runtime: claude,
+    }),
+  });
+  // Hosts on the previous pin accept only 0.93.0 and its superseded versions.
+  expect(request.runtime?.profile.revision).toBe(
+    CLAUDE_CODE_QUALIFICATION.package.hostCompatibleRevision,
+  );
+  expect(["0.81.1", "0.85.1", "0.93.0"]).toContain(
+    request.runtime?.profile.revision,
+  );
 });
 
 test("ACP guidance preserves the runtime; unknown runtimes do not fall back to Codex", () => {
