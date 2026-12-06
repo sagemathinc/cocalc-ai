@@ -8,7 +8,10 @@ import {
   parseHarnessSessionSettings,
   type HarnessSessionSettings,
 } from "@cocalc/util/ai/harness-controls";
-import { parseAcpHarnessRuntime } from "@cocalc/util/ai/runtime";
+import {
+  hostCompatibleHarnessRuntime,
+  parseAcpHarnessRuntime,
+} from "@cocalc/util/ai/runtime";
 import {
   buildThreadConfigRecord,
   CHAT_PRIMARY_KEYS,
@@ -292,7 +295,7 @@ export class CoCalcHeadlessChatClient implements HeadlessChatClient {
       thread_id: existing.thread_id,
       // The merge replaces nested values, so this keeps the profile and
       // replaces the settings as a whole.
-      agent_runtime: { ...runtime, settings },
+      agent_runtime: hostCompatibleHarnessRuntime({ ...runtime, settings }),
       updated_at: new Date().toISOString(),
       updated_by: this.options.account_id,
     });

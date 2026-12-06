@@ -1,6 +1,9 @@
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { browserAgentUserLocale } from "./agent-user-locale";
-import { parseAcpHarnessRuntime } from "@cocalc/util/ai/runtime";
+import {
+  hostCompatibleHarnessRuntime,
+  parseAcpHarnessRuntime,
+} from "@cocalc/util/ai/runtime";
 import type { AcpHarnessRuntime } from "@cocalc/util/ai/runtime";
 import {
   DEFAULT_CODEX_MODEL_NAME,
@@ -397,7 +400,10 @@ export async function processAcpLLM({
   let runtimeError: unknown;
   try {
     if (isHarnessThread)
-      runtime = parseAcpHarnessRuntime(threadMetadata!.agent_runtime);
+      // Sent to a host that may run an older release (see the helper).
+      runtime = hostCompatibleHarnessRuntime(
+        parseAcpHarnessRuntime(threadMetadata!.agent_runtime),
+      );
   } catch (error) {
     runtimeError = error;
   }

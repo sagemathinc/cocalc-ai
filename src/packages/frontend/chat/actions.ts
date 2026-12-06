@@ -110,7 +110,10 @@ import {
 } from "./access";
 import { ChatMessageCache, type ThreadIndexEntry } from "./message-cache";
 import { processAI as processAIExternal } from "./actions/ai";
-import { parseAcpHarnessRuntime } from "@cocalc/util/ai/runtime";
+import {
+  hostCompatibleHarnessRuntime,
+  parseAcpHarnessRuntime,
+} from "@cocalc/util/ai/runtime";
 import {
   readHarnessCredentialSelection,
   writeHarnessCredentialSelection,
@@ -386,8 +389,9 @@ function buildNewThreadConfig({
     threadConfigPatch.agent_model = null;
     threadConfigPatch.agent_mode = null;
   } else if (agentMode === "acp") {
-    threadConfigPatch.agent_runtime = parseAcpHarnessRuntime(
-      threadAgent?.runtime,
+    // Stored runtimes are read by hosts that may run an older release.
+    threadConfigPatch.agent_runtime = hostCompatibleHarnessRuntime(
+      parseAcpHarnessRuntime(threadAgent?.runtime),
     );
     threadConfigPatch.agent_kind = "acp";
     threadConfigPatch.agent_model = "acp-harness";
@@ -3272,10 +3276,10 @@ export class ChatActions extends Actions<ChatState> {
     const runtime = parseAcpHarnessRuntime(
       this.getThreadMetadata(threadKey).agent_runtime,
     );
-    const next = {
+    const next = hostCompatibleHarnessRuntime({
       ...runtime,
       settings: parseHarnessSessionSettings(settings),
-    };
+    });
     if (!this.setThreadConfigRecord(threadKey, { agent_runtime: next }))
       throw Error("Unable to save ACP settings");
     this.syncdb?.commit();
@@ -3285,10 +3289,12 @@ export class ChatActions extends Actions<ChatState> {
   setHarnessWorkingDirectory = (threadKey: string, cwd: string): void => {
     const metadata = this.getThreadMetadata(threadKey);
     const runtime = parseAcpHarnessRuntime(metadata.agent_runtime);
-    const next = parseAcpHarnessRuntime({
-      ...runtime,
-      profile: { ...runtime.profile, cwd },
-    });
+    const next = hostCompatibleHarnessRuntime(
+      parseAcpHarnessRuntime({
+        ...runtime,
+        profile: { ...runtime.profile, cwd },
+      }),
+    );
     if (
       !this.setThreadConfigRecord(threadKey, {
         agent_runtime: next,
@@ -3420,7 +3426,7 @@ export class ChatActions extends Actions<ChatState> {
         user_message_id: sourceThreadId,
         action: "fork_harness_v1",
         expected_session_id: plan.sessionId,
-        expected_runtime: plan.runtime,
+        expected_runtime: hostCompatibleHarnessRuntime(plan.runtime),
         harness_credential: harnessCredential,
       });
       if (!result.ok) {
