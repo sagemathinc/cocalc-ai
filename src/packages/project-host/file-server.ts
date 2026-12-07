@@ -145,6 +145,7 @@ import {
   type OversizedFilesReport,
 } from "@cocalc/util/consts/backups";
 import { getProject } from "./sqlite/projects";
+import { assertProjectResident } from "./project-residency";
 import {
   acceptProjectVolumeQuotaDesired,
   bootstrapProjectVolumeQuotaLedger,
@@ -1265,6 +1266,13 @@ export async function getVolume(project_id: string, scratch?: boolean) {
     throw new Error(`project volume is not a btrfs subvolume: ${vol.path}`);
   }
   return vol;
+}
+
+// G1 (project-residency.ts): client file access never materializes a project
+// that isn't placed here.
+async function getResidentOrEnsureVolume(project_id: string) {
+  assertProjectResident(project_id);
+  return await getOrEnsureVolume(project_id);
 }
 
 async function getOrEnsureVolume(project_id: string) {
@@ -5651,7 +5659,7 @@ export async function initFsServer({
         throw Error("fsServer requires subject");
       }
       const project_id = projectIdFromSubject(subject);
-      const { path } = await getOrEnsureVolume(project_id);
+      const { path } = await getResidentOrEnsureVolume(project_id);
       return withArtifactCatalog(
         createProjectSandboxFilesystem({
           project_id,
@@ -5711,7 +5719,7 @@ function shareFileDownloadReadServiceName({
 }
 
 async function createProjectFilesystem(project_id: string) {
-  const { path: home } = await getOrEnsureVolume(project_id);
+  const { path: home } = await getResidentOrEnsureVolume(project_id);
   return createProjectSandboxFilesystem({
     project_id,
     home,
@@ -5877,7 +5885,7 @@ export async function ensureFileUploadWriteServer({
       project_id,
       name: PROJECT_HOST_FILE_UPLOAD_WRITE_SERVICE,
       createWriteStream: async (containerPath: string) => {
-        const { path: home } = await getOrEnsureVolume(project_id);
+        const { path: home } = await getResidentOrEnsureVolume(project_id);
         const fs = createProjectSandboxFilesystem({
           project_id,
           home,
@@ -5917,7 +5925,7 @@ export async function initViewerFsServer({
         throw Error("fsReadOnlyServer requires subject");
       }
       const { project_id, account_id } = viewerSubjectFromSubject(subject);
-      const { path } = await getOrEnsureVolume(project_id);
+      const { path } = await getResidentOrEnsureVolume(project_id);
       const projectFs = createProjectSandboxFilesystem({
         project_id,
         home: path,
@@ -5957,7 +5965,7 @@ export async function initApiKeyViewerFsServer({
         args: [binding],
         timeout: 5_000,
       });
-      const { path } = await getOrEnsureVolume(binding.project_id);
+      const { path } = await getResidentOrEnsureVolume(binding.project_id);
       const projectFs = createProjectSandboxFilesystem({
         project_id: binding.project_id,
         home: path,
@@ -5992,7 +6000,7 @@ export async function initShareFsServer({
       }
       const { project_id, share_id, account_id } =
         shareSubjectFromSubject(subject);
-      const { path } = await getOrEnsureVolume(project_id);
+      const { path } = await getResidentOrEnsureVolume(project_id);
       const projectFs = createProjectSandboxFilesystem({
         project_id,
         home: path,
