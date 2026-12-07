@@ -818,6 +818,54 @@ describe("initHostStatusService reportProjectProvisioned", () => {
     expect(update[1].slice(0, 2)).toEqual(["host-1", ["p-own"]]);
   });
 
+  it("never records an archived project provisioned from a host's report", async () => {
+    // the owner host reports a volume it made for an archived project (e.g.,
+    // by a copy into it): its files are only in its backup
+    const ownership = await import("./host-project-ownership");
+    (ownership.shouldDeleteHostProjectUpdate as jest.Mock).mockResolvedValue(
+      false,
+    );
+    queryMock = jest.fn(async () => ({ rows: [], rowCount: 0 }));
+    const { initHostStatusService } = await import("./host-status");
+    const service: any = await initHostStatusService();
+    await expect(
+      service.reportProjectProvisioned({
+        project_id: "p-archived",
+        provisioned: true,
+        host_id: "host-1",
+      }),
+    ).resolves.toBeUndefined();
+    const [sql, params] = queryMock.mock.calls.find(([q]) =>
+      `${q}`.includes("UPDATE projects"),
+    );
+    expect(sql).toContain(
+      "AND NOT ($2 AND COALESCE(state->>'state', '') = 'archived')",
+    );
+    expect(params.slice(0, 2)).toEqual(["p-archived", true]);
+  });
+
+  it("never marks an archived project provisioned from a host's inventory", async () => {
+    const ownership = await import("./host-project-ownership");
+    (
+      ownership.classifyHostProvisionedInventory as jest.Mock
+    ).mockResolvedValueOnce({
+      accepted_project_ids: ["p"],
+      delete_project_ids: [],
+    });
+    const { initHostStatusService } = await import("./host-status");
+    const service = await initHostStatusService();
+    await service.reportHostProvisionedInventory({
+      host_id: "host-1",
+      project_ids: ["p"],
+    });
+    const update = queryMock.mock.calls.find(([sql]) =>
+      `${sql}`.includes("UPDATE projects"),
+    );
+    expect(update[0]).toContain(
+      "AND COALESCE(projects.state->>'state', '') <> 'archived'",
+    );
+  });
+
   it("refuses a provisioned report without the calling host's id, before any database access (068)", async () => {
     const { initHostStatusService } = await import("./host-status");
     const service: any = await initHostStatusService();
