@@ -995,9 +995,12 @@ describeIfLinux("patch write support", () => {
       const updated = "the replacement collaborative document";
       await fs.writeFile(filename, original);
 
-      const originalRename = fs.rename;
+      // The atomic save commits with the unlocked rename: writeFile already
+      // holds the path lock (G6).
+      const target = fs as any;
+      const originalRename = target.renameUnlocked;
       let reachedCommit = false;
-      fs.rename = async (source: string, destination: string) => {
+      target.renameUnlocked = async (source: string, destination: string) => {
         reachedCommit = true;
         expect(source).toContain(`.${filename}.tmp.`);
         expect(destination).toBe(filename);
@@ -1019,7 +1022,7 @@ describeIfLinux("patch write support", () => {
               });
         await expect(save).rejects.toThrow("simulated I/O failure");
       } finally {
-        fs.rename = originalRename;
+        target.renameUnlocked = originalRename;
       }
 
       expect(reachedCommit).toBe(true);

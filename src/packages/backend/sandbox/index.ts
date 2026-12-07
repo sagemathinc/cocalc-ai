@@ -113,6 +113,7 @@ import {
 export { SyncFsWatchStore };
 import { SyncFsService } from "./sync-fs-service";
 import { runNativeFsTask } from "./native-fs-limit";
+import { withPathLocks } from "./path-lock";
 
 const logger = getLogger("sandbox:fs");
 const OPENAT2_SETTING = (process.env.COCALC_SANDBOX_OPENAT2 ?? "")
@@ -1591,6 +1592,20 @@ export class SandboxedFilesystem {
     return { root: sandboxBasePath, path: rel };
   };
 
+  // G6: a patch write's check-then-write, writeFile, rename, unlink and link
+  // hold a lock on every host path they touch (see path-lock.ts).
+  private withMutationLocks = async <T>(
+    paths: string[],
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    const keys = await Promise.all(
+      paths.map(
+        async (path) => (await this.resolvePathInSandbox(path)).pathInSandbox,
+      ),
+    );
+    return await withPathLocks(keys, fn);
+  };
+
   safeAbsPath = async (path: string): Promise<string> => {
     if (typeof path != "string") {
       throw Error(`path must be a string but is of type ${typeof path}`);
@@ -2119,7 +2134,10 @@ export class SandboxedFilesystem {
   };
 
   // compression
-  ouch = async (args: string[], _options?: OuchOptions): Promise<ExecOutput> => {
+  ouch = async (
+    args: string[],
+    _options?: OuchOptions,
+  ): Promise<ExecOutput> => {
     // ouch runs as this (host) process's uid, and it creates its outputs
     // itself: archive entry names and symlinks, and, with the -y we pass,
     // through a dangling symlink at the output path. None of that is
@@ -2176,7 +2194,12 @@ export class SandboxedFilesystem {
   };
 
   // hard link
-  link = async (existingPath: string, newPath: string) => {
+  link = async (existingPath: string, newPath: string) =>
+    await this.withMutationLocks([existingPath, newPath], () =>
+      this.linkUnlocked(existingPath, newPath),
+    );
+
+  private linkUnlocked = async (existingPath: string, newPath: string) => {
     this.assertSafeModeLinkPolicy("link", newPath);
     await Promise.all([
       this.safeAbsPath(existingPath),
@@ -2607,7 +2630,12 @@ export class SandboxedFilesystem {
     return rel;
   };
 
-  rename = async (oldPath: string, newPath: string) => {
+  rename = async (oldPath: string, newPath: string) =>
+    await this.withMutationLocks([oldPath, newPath], () =>
+      this.renameUnlocked(oldPath, newPath),
+    );
+
+  private renameUnlocked = async (oldPath: string, newPath: string) => {
     await Promise.all([this.safeAbsPath(oldPath), this.safeAbsPath(newPath)]);
     const openAt2Target = await this.getOpenAt2DualPathTarget(oldPath, newPath);
     if (openAt2Target != null) {
@@ -2943,7 +2971,10 @@ export class SandboxedFilesystem {
     }
   };
 
-  unlink = async (path: string) => {
+  unlink = async (path: string) =>
+    await this.withMutationLocks([path], () => this.unlinkUnlocked(path));
+
+  private unlinkUnlocked = async (path: string) => {
     this.assertWritable(path);
     // Like removeEntry: unlinkat never follows the entry, so a symlink whose
     // target is outside the sandbox can be removed. Without openat2 the
@@ -3076,12 +3107,13 @@ export class SandboxedFilesystem {
       if (existingMode != null) {
         await this.chmod(tempPath, existingMode);
       }
-      await this.rename(tempPath, path);
+      // The caller (writeFile) already holds this path's lock.
+      await this.renameUnlocked(tempPath, path);
       tempCreated = false;
     } finally {
       if (tempCreated) {
         try {
-          await this.unlink(tempPath);
+          await this.unlinkUnlocked(tempPath);
         } catch (err: any) {
           if (err?.code !== "ENOENT") {
             logger.warn("unable to remove atomic write temporary file", {
@@ -3095,6 +3127,15 @@ export class SandboxedFilesystem {
   }
 
   writeFile = async (
+    path: string,
+    data: string | Buffer | PatchWriteRequest,
+    saveLast?: boolean,
+  ) =>
+    await this.withMutationLocks([path], () =>
+      this.writeFileUnlocked(path, data, saveLast),
+    );
+
+  private writeFileUnlocked = async (
     path: string,
     data: string | Buffer | PatchWriteRequest,
     saveLast?: boolean,
