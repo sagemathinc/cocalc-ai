@@ -319,8 +319,10 @@ export async function applyPendingCopies({
       await reportCopyStatus(row, "done");
     } catch (err) {
       if ((err as any)?.code === PROJECT_NOT_RESIDENT) {
-        // Not failed: left 'applying', the hub reclaims it once the claim
-        // goes stale, and hands it out again once the project is restored.
+        // Not failed: left 'applying', so the hub reclaims it once the claim
+        // goes stale (STALE_APPLYING_MS, 35 minutes; later copies to
+        // the same path wait on it until then), and hands it out again once
+        // the project is restored.
         logger.warn("pending copy into a project not on this host; later", {
           copy_id: row.copy_id,
           dest_project_id: row.dest_project_id,

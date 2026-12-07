@@ -1020,23 +1020,44 @@ describe("startProjectOnHost placement", () => {
   // A start that restores a project's backup records it provisioned itself:
   // the host's own report can arrive while the project is still archived,
   // and is then ignored (host-status.ts).
-  async function startWithStorage(storage: {
-    backup_repo_id: string | null;
-    provisioned: boolean | null;
-  }): Promise<string[]> {
+  async function startWithStorage(
+    storage: {
+      backup_repo_id: string | null;
+      provisioned: boolean | null;
+    },
+    {
+      state = "running",
+      retry = false,
+    }: {
+      // what the host answers: a state name or a {state, time}
+      state?: any;
+      // the start is retried after growing the host's disk
+      retry?: boolean;
+    } = {},
+  ): Promise<string[]> {
     const provisionedUpdates: string[] = [];
     const createProjectMock = jest.fn(async () => ({
       project_id: "proj-1",
       state: "opened",
     }));
-    const startProjectMock = jest.fn(async () => ({
+    const startProjectMock = jest.fn(async () => {
+      if (retry) throw new Error("not enough disk space reserved");
+      return { project_id: "proj-1", state };
+    });
+    const retryStartMock = jest.fn(async () => ({
       project_id: "proj-1",
-      state: "running",
+      state,
     }));
+    if (retry) {
+      maybeAutoGrowHostDiskForReservationFailureMock = jest.fn(async () => ({
+        grown: true,
+        next_disk_gb: 200,
+      }));
+    }
     const getProjectStatusMock = jest.fn();
     createHostControlClientMock = jest.fn(() => ({
       createProject: createProjectMock,
-      startProject: jest.fn(),
+      startProject: retryStartMock,
       startProjectIdempotent: startProjectMock,
       getProjectStatus: getProjectStatusMock,
     }));
@@ -1151,6 +1172,33 @@ describe("startProjectOnHost placement", () => {
     expect(
       await startWithStorage({ backup_repo_id: "repo-1", provisioned: false }),
     ).toEqual(["proj-1"]);
+  });
+
+  it("records it whether the host answers a state name or a {state, time}, on a retry too", async () => {
+    const restoring = { backup_repo_id: "repo-1", provisioned: false };
+    const running = { state: "running", time: "2026-12-07T00:00:00Z" };
+    expect(await startWithStorage(restoring, { state: running })).toEqual([
+      "proj-1",
+    ]);
+    expect(
+      await startWithStorage(restoring, { state: running, retry: true }),
+    ).toEqual(["proj-1"]);
+    expect(await startWithStorage(restoring, { retry: true })).toEqual([
+      "proj-1",
+    ]);
+  });
+
+  it("doesn't record it for a start that isn't running", async () => {
+    const restoring = { backup_repo_id: "repo-1", provisioned: false };
+    expect(await startWithStorage(restoring, { state: "starting" })).toEqual(
+      [],
+    );
+    expect(
+      await startWithStorage(restoring, {
+        state: { state: "opened", time: "2026-12-07T00:00:00Z" },
+        retry: true,
+      }),
+    ).toEqual([]);
   });
 
   it("leaves provisioned to the host when its start restored nothing", async () => {

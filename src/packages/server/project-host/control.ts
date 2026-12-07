@@ -494,7 +494,9 @@ async function recordRestoredStorage(
   restore: "auto" | "recover" | "none",
   state?: unknown,
 ): Promise<void> {
-  if (restore === "none" || (state ?? "running") !== "running") return;
+  // (a host answers with a state name or a {state, time})
+  const name = typeof state === "string" ? state : (state as any)?.state;
+  if (restore === "none" || (name ?? "running") !== "running") return;
   await getPool().query(
     "UPDATE projects SET provisioned=TRUE, provisioned_checked_at=NOW() WHERE project_id=$1",
     [project_id],
