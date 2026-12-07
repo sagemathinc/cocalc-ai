@@ -33,8 +33,8 @@ describe("sagebrush project origin", () => {
   });
 
   it("builds the origin under the configured parent domain", () => {
-    expect(sagebrushProjectOrigin(PROJECT, " Cocalc.Sagebrush.Space ")).toBe(
-      `https://${referenceLabel(PROJECT)}.cocalc.sagebrush.space`,
+    expect(sagebrushProjectOrigin(PROJECT, " SagebrushUserContent.com ")).toBe(
+      `https://${referenceLabel(PROJECT)}.sagebrushusercontent.com`,
     );
   });
 
@@ -44,9 +44,9 @@ describe("sagebrush project origin", () => {
       "  ",
       undefined,
       null,
-      "https://cocalc.sagebrush.space",
-      "cocalc.sagebrush.space/",
-      "cocalc.sagebrush.space:443",
+      "https://sagebrushusercontent.com",
+      "sagebrushusercontent.com/",
+      "sagebrushusercontent.com:443",
       "localhost",
       "*.sagebrush.space",
       "bad_label.sagebrush.space",
@@ -58,9 +58,11 @@ describe("sagebrush project origin", () => {
 
   it("accepts a blank setting or a hostname, and rejects anything else", () => {
     expect(isValidSagebrushOriginsSetting("")).toBe(true);
-    expect(isValidSagebrushOriginsSetting("cocalc.sagebrush.space")).toBe(true);
+    expect(isValidSagebrushOriginsSetting("sagebrushusercontent.com")).toBe(
+      true,
+    );
     expect(
-      isValidSagebrushOriginsSetting("https://cocalc.sagebrush.space"),
+      isValidSagebrushOriginsSetting("https://sagebrushusercontent.com"),
     ).toBe(false);
     expect(isValidSagebrushOriginsSetting("localhost")).toBe(false);
   });

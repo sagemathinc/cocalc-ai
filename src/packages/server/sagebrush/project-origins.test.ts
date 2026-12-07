@@ -27,19 +27,19 @@ describe("Sagebrush in projects: allowlist and kill switch", () => {
   });
 
   it("refuses a malformed setting the same way, rather than deriving a wrong origin", async () => {
-    setting = "https://cocalc.sagebrush.space";
+    setting = "https://sagebrushusercontent.com";
     await expect(assertSagebrushInProjectsEnabled()).rejects.toMatchObject({
       code: SAGEBRUSH_OFF,
     });
   });
 
   it("derives the project's exact origin when the setting is on", async () => {
-    setting = "cocalc.sagebrush.space";
+    setting = "sagebrushusercontent.com";
     await expect(assertSagebrushInProjectsEnabled()).resolves.toBe(
-      "cocalc.sagebrush.space",
+      "sagebrushusercontent.com",
     );
     await expect(expectedSagebrushOrigin(PROJECT)).resolves.toBe(
-      `https://${sagebrushProjectLabel(PROJECT)}.cocalc.sagebrush.space`,
+      `https://${sagebrushProjectLabel(PROJECT)}.sagebrushusercontent.com`,
     );
   });
 });

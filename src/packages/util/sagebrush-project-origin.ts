@@ -8,7 +8,8 @@ Sagebrush inside a cocalc.ai project (plan v3.24, 2.1).
 
 Each project gets its own Sagebrush origin, https://p-<k>.<parent>, where
 <k> = base32(sha256(project_id))[:26] and <parent> is the site setting
-`sagebrush_origins` (for example cocalc.sagebrush.space). An empty setting
+`sagebrush_origins` (sagebrushusercontent.com on PROD, sagebrushusercontent.dev
+on DEV and staging: a root no Sagebrush UI session shares). An empty setting
 turns the whole entry off: the kill switch.
 
 Used by the hub (mint, exchange and renew check the Origin against this) and
