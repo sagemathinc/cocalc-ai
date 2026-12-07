@@ -34,6 +34,7 @@ import { make_patch } from "@cocalc/util/dmp";
 import type { CompressedPatch } from "@cocalc/util/dmp";
 import sha256js from "sha256";
 import { delay } from "awaiting";
+import { FsAdmission, withFsAdmission } from "./fs-admission";
 
 const logger = getLogger("files:fs");
 
@@ -756,272 +757,280 @@ export async function fsServer({
   };
 
   logger.debug("fsServer: starting subscription to ", subject);
+  const admission = new FsAdmission({
+    projectIdOf: (subject) => subject.match(/\.project-([^.]+)$/)?.[1],
+  });
   const sub = await resolvedClient.service<FilesystemWithReceiptMethods>(
     subject,
-    {
-      async appendFile(path: string, data: string | Buffer, encoding?) {
-        await (await fs(this.subject)).appendFile(path, data, encoding);
-        void reportMutation(this.subject, "appendFile", path);
-      },
-      async chmod(path: string, mode: string | number) {
-        await (await fs(this.subject)).chmod(path, mode);
-        void reportMutation(this.subject, "chmod", path);
-      },
-      async constants(): Promise<{ [key: string]: number }> {
-        return await (await fs(this.subject)).constants();
-      },
-      async copyFile(src: string, dest: string) {
-        await (await fs(this.subject)).copyFile(src, dest);
-        void reportMutation(this.subject, "copyFile", dest);
-      },
-      async describeFile(path: string): Promise<FileDescription> {
-        return await (await fs(this.subject)).describeFile(path);
-      },
-      async cp(src: string | string[], dest: string, options?) {
-        await (await fs(this.subject)).cp(src, dest, options);
-        void reportMutation(this.subject, "cp", dest);
-      },
-      async dust(path: string, options?: DustOptions) {
-        return await (await fs(this.subject)).dust(path, options);
-      },
-      async du(path: string, options?: DuOptions) {
-        return await (await fs(this.subject)).du(path, options);
-      },
-      async exists(path: string): Promise<boolean> {
-        return await (await fs(this.subject)).exists(path);
-      },
-      async fd(path: string, options?: FdOptions) {
-        return await (await fs(this.subject)).fd(path, options);
-      },
-      async find(path: string, options?: FindOptions) {
-        return await (await fs(this.subject)).find(path, options);
-      },
-      async getListing(path: string) {
-        return await (await fs(this.subject)).getListing(path);
-      },
-      async link(existingPath: string, newPath: string) {
-        await (await fs(this.subject)).link(existingPath, newPath);
-        void reportMutation(this.subject, "link", newPath);
-      },
-      async lstat(path: string): Promise<IStats> {
-        return await (await fs(this.subject)).lstat(path);
-      },
-      async mkdir(path: string, options?) {
-        await (await fs(this.subject)).mkdir(path, options);
-        void reportMutation(this.subject, "mkdir", path);
-      },
-      async ouch(args: string[], options?: OuchOptions) {
-        return await (await fs(this.subject)).ouch(args, options);
-      },
-      async readFile(path: string, encoding?, lock?) {
-        return await (await fs(this.subject)).readFile(path, encoding, lock);
-      },
-      async lockFile(path: string, lock?: number) {
-        return await (await fs(this.subject)).lockFile(path, lock);
-      },
+    withFsAdmission(
+      {
+        async appendFile(path: string, data: string | Buffer, encoding?) {
+          await (await fs(this.subject)).appendFile(path, data, encoding);
+          void reportMutation(this.subject, "appendFile", path);
+        },
+        async chmod(path: string, mode: string | number) {
+          await (await fs(this.subject)).chmod(path, mode);
+          void reportMutation(this.subject, "chmod", path);
+        },
+        async constants(): Promise<{ [key: string]: number }> {
+          return await (await fs(this.subject)).constants();
+        },
+        async copyFile(src: string, dest: string) {
+          await (await fs(this.subject)).copyFile(src, dest);
+          void reportMutation(this.subject, "copyFile", dest);
+        },
+        async describeFile(path: string): Promise<FileDescription> {
+          return await (await fs(this.subject)).describeFile(path);
+        },
+        async cp(src: string | string[], dest: string, options?) {
+          await (await fs(this.subject)).cp(src, dest, options);
+          void reportMutation(this.subject, "cp", dest);
+        },
+        async dust(path: string, options?: DustOptions) {
+          return await (await fs(this.subject)).dust(path, options);
+        },
+        async du(path: string, options?: DuOptions) {
+          return await (await fs(this.subject)).du(path, options);
+        },
+        async exists(path: string): Promise<boolean> {
+          return await (await fs(this.subject)).exists(path);
+        },
+        async fd(path: string, options?: FdOptions) {
+          return await (await fs(this.subject)).fd(path, options);
+        },
+        async find(path: string, options?: FindOptions) {
+          return await (await fs(this.subject)).find(path, options);
+        },
+        async getListing(path: string) {
+          return await (await fs(this.subject)).getListing(path);
+        },
+        async link(existingPath: string, newPath: string) {
+          await (await fs(this.subject)).link(existingPath, newPath);
+          void reportMutation(this.subject, "link", newPath);
+        },
+        async lstat(path: string): Promise<IStats> {
+          return await (await fs(this.subject)).lstat(path);
+        },
+        async mkdir(path: string, options?) {
+          await (await fs(this.subject)).mkdir(path, options);
+          void reportMutation(this.subject, "mkdir", path);
+        },
+        async ouch(args: string[], options?: OuchOptions) {
+          return await (await fs(this.subject)).ouch(args, options);
+        },
+        async readFile(path: string, encoding?, lock?) {
+          return await (await fs(this.subject)).readFile(path, encoding, lock);
+        },
+        async lockFile(path: string, lock?: number) {
+          return await (await fs(this.subject)).lockFile(path, lock);
+        },
 
-      async readdir(path: string, options?) {
-        const files = await (await fs(this.subject)).readdir(path, options);
-        if (!options?.withFileTypes) {
-          return files;
-        }
-        // Dirent - change the [Symbol(type)] field to something serializable so client can use this:
-        return files.map((x) => {
-          // @ts-ignore
-          return { ...x, type: x[Object.getOwnPropertySymbols(x)[0]] };
-        });
-      },
-      async readlink(path: string) {
-        return await (await fs(this.subject)).readlink(path);
-      },
-      async realpath(path: string) {
-        return await (await fs(this.subject)).realpath(path);
-      },
-      async canonicalSyncFsPath(path: string) {
-        const filesystem = await fs(this.subject);
-        if (typeof filesystem.canonicalSyncFsPath === "function") {
-          return await filesystem.canonicalSyncFsPath(path);
-        }
-        if (typeof filesystem.realpath === "function") {
-          try {
-            return await filesystem.realpath(path);
-          } catch {
-            return path;
+        async readdir(path: string, options?) {
+          const files = await (await fs(this.subject)).readdir(path, options);
+          if (!options?.withFileTypes) {
+            return files;
           }
-        }
-        return path;
-      },
-      async canonicalSyncIdentityPath(path: string) {
-        const filesystem = await fs(this.subject);
-        if (typeof filesystem.canonicalSyncIdentityPath === "function") {
-          return await filesystem.canonicalSyncIdentityPath(path);
-        }
-        if (typeof filesystem.realpath === "function") {
-          try {
-            return await filesystem.realpath(path);
-          } catch {
-            return path;
+          // Dirent - change the [Symbol(type)] field to something serializable so client can use this:
+          return files.map((x) => {
+            // @ts-ignore
+            return { ...x, type: x[Object.getOwnPropertySymbols(x)[0]] };
+          });
+        },
+        async readlink(path: string) {
+          return await (await fs(this.subject)).readlink(path);
+        },
+        async realpath(path: string) {
+          return await (await fs(this.subject)).realpath(path);
+        },
+        async canonicalSyncFsPath(path: string) {
+          const filesystem = await fs(this.subject);
+          if (typeof filesystem.canonicalSyncFsPath === "function") {
+            return await filesystem.canonicalSyncFsPath(path);
           }
-        }
-        return path;
-      },
-      async syncFsWatch(path: string, active: boolean = true, info?: any) {
-        return await (await fs(this.subject)).syncFsWatch(path, active, info);
-      },
-      async syncFsReconcile(path: string, info?: any) {
-        const filesystem = await fs(this.subject);
-        if (typeof filesystem.syncFsReconcile === "function") {
-          return await filesystem.syncFsReconcile(path, info);
-        }
-      },
-      async rename(oldPath: string, newPath: string) {
-        await (await fs(this.subject)).rename(oldPath, newPath);
-        void reportMutation(this.subject, "rename", newPath);
-      },
-      async move(
-        src: string | string[],
-        dest: string,
-        options?: { overwrite?: boolean },
-      ) {
-        const result = await (await fs(this.subject)).move(src, dest, options);
-        void reportMutation(this.subject, "move", dest);
-        return result;
-      },
-      async ripgrep(path: string, pattern: string, options?: RipgrepOptions) {
-        return await (await fs(this.subject)).ripgrep(path, pattern, options);
-      },
-      async rustic(args: string[]) {
-        return await (await fs(this.subject)).rustic(args);
-      },
-      async rm(path: string | string[], options?) {
-        await (await fs(this.subject)).rm(path, options);
-        void reportMutation(
-          this.subject,
-          "rm",
-          typeof path === "string" ? path : undefined,
-        );
-      },
-      async rmdir(path: string, options?) {
-        await (await fs(this.subject)).rmdir(path, options);
-        void reportMutation(this.subject, "rmdir", path);
-      },
-      async stat(path: string): Promise<IStats> {
-        const s = await (await fs(this.subject)).stat(path);
-        return {
-          ...s,
-          // for some reason these times get corrupted on transport from the nodejs datastructure,
-          // so we make them standard Date objects.
-          atime: new Date(s.atime),
-          mtime: new Date(s.mtime),
-          ctime: new Date(s.ctime),
-          birthtime: new Date(s.birthtime),
-        };
-      },
-      async symlink(target: string, path: string) {
-        await (await fs(this.subject)).symlink(target, path);
-        void reportMutation(this.subject, "symlink", path);
-      },
-      async truncate(path: string, len?: number) {
-        await (await fs(this.subject)).truncate(path, len);
-        void reportMutation(this.subject, "truncate", path);
-      },
-      async unlink(path: string) {
-        await (await fs(this.subject)).unlink(path);
-        void reportMutation(this.subject, "unlink", path);
-      },
-      async utimes(
-        path: string,
-        atime: number | string | Date,
-        mtime: number | string | Date,
-      ) {
-        await (await fs(this.subject)).utimes(path, atime, mtime);
-        void reportMutation(this.subject, "utimes", path);
-      },
-      async writeFile(
-        path: string,
-        data: string | Buffer | PatchWriteRequest,
-        saveLast?: boolean,
-      ) {
-        await (await fs(this.subject)).writeFile(path, data, saveLast);
-        void reportMutation(this.subject, "writeFile", path);
-      },
-      async reserveWrite() {
-        return receipts.reserve(writeReceiptScope(this));
-      },
-      async writeReceiptStatus(id: string) {
-        return receipts.status(writeReceiptScope(this), id);
-      },
-      async writeFileWithReceipt(id, path, data, saveLast) {
-        const scope = writeReceiptScope(this);
-        const fingerprint = sha256js(
-          Buffer.from(
-            encode({
-              encoding: DataEncoding.MsgPack,
-              mesg: [path, data, saveLast ?? null],
-            }),
-          ),
-        );
-        await receipts.execute(scope, id, fingerprint, async () => {
+          if (typeof filesystem.realpath === "function") {
+            try {
+              return await filesystem.realpath(path);
+            } catch {
+              return path;
+            }
+          }
+          return path;
+        },
+        async canonicalSyncIdentityPath(path: string) {
+          const filesystem = await fs(this.subject);
+          if (typeof filesystem.canonicalSyncIdentityPath === "function") {
+            return await filesystem.canonicalSyncIdentityPath(path);
+          }
+          if (typeof filesystem.realpath === "function") {
+            try {
+              return await filesystem.realpath(path);
+            } catch {
+              return path;
+            }
+          }
+          return path;
+        },
+        async syncFsWatch(path: string, active: boolean = true, info?: any) {
+          return await (await fs(this.subject)).syncFsWatch(path, active, info);
+        },
+        async syncFsReconcile(path: string, info?: any) {
+          const filesystem = await fs(this.subject);
+          if (typeof filesystem.syncFsReconcile === "function") {
+            return await filesystem.syncFsReconcile(path, info);
+          }
+        },
+        async rename(oldPath: string, newPath: string) {
+          await (await fs(this.subject)).rename(oldPath, newPath);
+          void reportMutation(this.subject, "rename", newPath);
+        },
+        async move(
+          src: string | string[],
+          dest: string,
+          options?: { overwrite?: boolean },
+        ) {
+          const result = await (
+            await fs(this.subject)
+          ).move(src, dest, options);
+          void reportMutation(this.subject, "move", dest);
+          return result;
+        },
+        async ripgrep(path: string, pattern: string, options?: RipgrepOptions) {
+          return await (await fs(this.subject)).ripgrep(path, pattern, options);
+        },
+        async rustic(args: string[]) {
+          return await (await fs(this.subject)).rustic(args);
+        },
+        async rm(path: string | string[], options?) {
+          await (await fs(this.subject)).rm(path, options);
+          void reportMutation(
+            this.subject,
+            "rm",
+            typeof path === "string" ? path : undefined,
+          );
+        },
+        async rmdir(path: string, options?) {
+          await (await fs(this.subject)).rmdir(path, options);
+          void reportMutation(this.subject, "rmdir", path);
+        },
+        async stat(path: string): Promise<IStats> {
+          const s = await (await fs(this.subject)).stat(path);
+          return {
+            ...s,
+            // for some reason these times get corrupted on transport from the nodejs datastructure,
+            // so we make them standard Date objects.
+            atime: new Date(s.atime),
+            mtime: new Date(s.mtime),
+            ctime: new Date(s.ctime),
+            birthtime: new Date(s.birthtime),
+          };
+        },
+        async symlink(target: string, path: string) {
+          await (await fs(this.subject)).symlink(target, path);
+          void reportMutation(this.subject, "symlink", path);
+        },
+        async truncate(path: string, len?: number) {
+          await (await fs(this.subject)).truncate(path, len);
+          void reportMutation(this.subject, "truncate", path);
+        },
+        async unlink(path: string) {
+          await (await fs(this.subject)).unlink(path);
+          void reportMutation(this.subject, "unlink", path);
+        },
+        async utimes(
+          path: string,
+          atime: number | string | Date,
+          mtime: number | string | Date,
+        ) {
+          await (await fs(this.subject)).utimes(path, atime, mtime);
+          void reportMutation(this.subject, "utimes", path);
+        },
+        async writeFile(
+          path: string,
+          data: string | Buffer | PatchWriteRequest,
+          saveLast?: boolean,
+        ) {
           await (await fs(this.subject)).writeFile(path, data, saveLast);
           void reportMutation(this.subject, "writeFile", path);
-        });
-      },
-      async jupyterImportIpynb(ipynb: object) {
-        return await jupyter.importIpynb({
-          subject: this.subject!,
-          ipynb,
-        });
-      },
-      async jupyterSaveIpynb(path: string, ipynb: object) {
-        const result = await jupyter.saveIpynb({
-          subject: this.subject!,
-          path,
-          ipynb,
-          fs: await fs(this.subject),
-        });
-        void reportMutation(this.subject, "jupyterSaveIpynb", path);
-        return result;
-      },
-      async boardOpen(path: string) {
-        if (board == null) {
-          throw Object.assign(new Error("boards are not implemented"), {
-            code: "ENOSYS",
+        },
+        async reserveWrite() {
+          return receipts.reserve(writeReceiptScope(this));
+        },
+        async writeReceiptStatus(id: string) {
+          return receipts.status(writeReceiptScope(this), id);
+        },
+        async writeFileWithReceipt(id, path, data, saveLast) {
+          const scope = writeReceiptScope(this);
+          const fingerprint = sha256js(
+            Buffer.from(
+              encode({
+                encoding: DataEncoding.MsgPack,
+                mesg: [path, data, saveLast ?? null],
+              }),
+            ),
+          );
+          await receipts.execute(scope, id, fingerprint, async () => {
+            await (await fs(this.subject)).writeFile(path, data, saveLast);
+            void reportMutation(this.subject, "writeFile", path);
           });
-        }
-        return await board.open({
-          subject: this.subject!,
-          path,
-          fs: await fs(this.subject),
-        });
-      },
-      async boardSave(path: string) {
-        if (board == null) {
-          throw Object.assign(new Error("boards are not implemented"), {
-            code: "ENOSYS",
+        },
+        async jupyterImportIpynb(ipynb: object) {
+          return await jupyter.importIpynb({
+            subject: this.subject!,
+            ipynb,
           });
-        }
-        const result = await board.save({
-          subject: this.subject!,
-          path,
-          fs: await fs(this.subject),
-        });
-        void reportMutation(this.subject, "boardSave", path);
-        return result;
+        },
+        async jupyterSaveIpynb(path: string, ipynb: object) {
+          const result = await jupyter.saveIpynb({
+            subject: this.subject!,
+            path,
+            ipynb,
+            fs: await fs(this.subject),
+          });
+          void reportMutation(this.subject, "jupyterSaveIpynb", path);
+          return result;
+        },
+        async boardOpen(path: string) {
+          if (board == null) {
+            throw Object.assign(new Error("boards are not implemented"), {
+              code: "ENOSYS",
+            });
+          }
+          return await board.open({
+            subject: this.subject!,
+            path,
+            fs: await fs(this.subject),
+          });
+        },
+        async boardSave(path: string) {
+          if (board == null) {
+            throw Object.assign(new Error("boards are not implemented"), {
+              code: "ENOSYS",
+            });
+          }
+          const result = await board.save({
+            subject: this.subject!,
+            path,
+            fs: await fs(this.subject),
+          });
+          void reportMutation(this.subject, "boardSave", path);
+          return result;
+        },
+        // @ts-ignore
+        async watch() {
+          const subject = this.subject!;
+          if (watches[subject] != null) {
+            return;
+          }
+          const f = await fs(subject);
+          watches[subject] = watchServer({
+            client: resolvedClient,
+            subject: `watch-${subject}`,
+            watch: f.watch,
+          });
+        },
       },
-      // @ts-ignore
-      async watch() {
-        const subject = this.subject!;
-        if (watches[subject] != null) {
-          return;
-        }
-        const f = await fs(subject);
-        watches[subject] = watchServer({
-          client: resolvedClient,
-          subject: `watch-${subject}`,
-          watch: f.watch,
-        });
-      },
-    },
+      admission,
+    ),
   );
   logger.debug("fsServer: created subscription to ", subject);
 
