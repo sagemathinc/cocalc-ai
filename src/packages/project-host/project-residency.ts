@@ -1,25 +1,23 @@
 /*
-G1: whether a project's files may be accessed (and its home volume created on
-first use) on this host.
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
 
-Archive and move delete the host's local `projects` row and report the volume
-as not provisioned, but the bay keeps `host_id`. Without this check, a file
-call after archiving creates an empty volume, a write "succeeds" into it, and
-the next start's restore from backup moves that home aside.
+/*
+Whether this host holds a project's files, so that writing into its home is
+safe.  A project archived (or moved away) from this host has its local row
+deleted (deleteProjectLocal) and its provisioning ledger set to not
+provisioned: its files are only in its backup, and a write would land in a
+new, empty home that its restore later moves aside.  A new project that was
+never started has a local row (placement creates it) and no ledger row: it
+is resident, with nothing to restore.
 
-Resident means:
-- the local `projects` row exists (placement registered it; archive and move
-  delete it), and
-- the provisioning ledger doesn't say the volume was deleted here
-  (`provisioned=0`: archived, evicted, or restoring before its start finishes).
-
-A never-started project has its row and no ledger entry, so it is resident and
-still gets its volume on first use (file browser, uploads, handouts).
+(Shared with the fs factory's guard, plan v3.24 G1: keep the rule the same.)
 */
 
-import { ConatError } from "@cocalc/conat/core/client";
-import { getProjectProvisioning } from "./sqlite/provisioning";
+import { ConatError } from "@cocalc/conat/util";
 import { getProject } from "./sqlite/projects";
+import { getProjectProvisioning } from "./sqlite/provisioning";
 
 export const PROJECT_NOT_RESIDENT = "PROJECT_NOT_RESIDENT";
 
@@ -29,8 +27,10 @@ export function isProjectResident(project_id: string): boolean {
 }
 
 export function assertProjectResident(project_id: string): void {
-  if (isProjectResident(project_id)) return;
-  throw new ConatError(`project ${project_id} is not resident on this host`, {
-    code: PROJECT_NOT_RESIDENT,
-  });
+  if (!isProjectResident(project_id)) {
+    throw new ConatError(
+      `project ${project_id} is not on this host (archived or moved): restore it first`,
+      { code: PROJECT_NOT_RESIDENT },
+    );
+  }
 }
