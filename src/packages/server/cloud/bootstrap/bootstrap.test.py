@@ -2024,8 +2024,75 @@ class RuntimeStoragePathHelperTest(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in (root / "images").iterdir()), ["rootfs"])
             self.assertEqual(sorted(p.name for p in (root / "images" / "rootfs").iterdir()), ["restored"])
             [(_argv, binds, kwargs)] = calls
-            self.assertEqual(binds, [("/staging", True), ("/profile.toml", False)])
+            self.assertEqual(binds, [("/staging", True), ("/profile.toml", False), ("/cache", True)])
             self.assertTrue(kwargs["setfcap"])
+
+    def cache_writing_confined(self, status, seen):
+        """A Rustic step that fills its bound cache (as a real restore does),
+        records the cache directory and returns status."""
+
+        def confined(argv, binds, **kwargs):
+            paths = {target: os.readlink(f"/proc/self/fd/{fd}") for fd, target, _w in binds}
+            if "/cache" in paths:
+                self.assertIn(("/cache", True), [(target, w) for _fd, target, w in binds])
+                self.assertEqual(os.listdir(paths["/cache"]), [], "the cache starts empty")
+                Path(paths["/cache"], "trees").mkdir()
+                Path(paths["/cache"], "trees", "pack").write_bytes(b"tree pack")
+                seen.append(paths["/cache"])
+                Path(paths["/staging"], "restored").write_text("restored\n", encoding="utf-8")
+            return status
+
+        return confined
+
+    def test_confined_restores_get_a_fresh_cache_that_is_always_removed(self) -> None:
+        """Rustic without a cache fetches every tree blob as a separate serial
+        request (a RootFS restore then outlived its caller's timeout), so each
+        confined restore gets its own empty cache, removed with its staging
+        directory whether the restore succeeds or fails."""
+        namespace = self.helper_namespace()
+        tree = namespace["restore_tree_confined"]
+        project = namespace["restore_project_confined"]
+        for status in (0, 1):
+            with self.subTest(kind="tree", status=status), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                (root / "images" / "rootfs").mkdir(parents=True)
+                rootfd = os.open(root, os.O_PATH | os.O_DIRECTORY)
+                seen = []
+                try:
+                    run = lambda: tree(rootfd, "images/rootfs", 3, ["rustic"], os.getuid(), os.getgid(),
+                                       time.monotonic() + 60, confined=self.cache_writing_confined(status, seen))
+                    if status:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            run()
+                    else:
+                        run()
+                finally:
+                    os.close(rootfd)
+                [cache] = seen
+                self.assertEqual(Path(cache).parent, root / "images")
+                self.assertFalse(Path(cache).exists())
+                self.assertEqual(sorted(p.name for p in (root / "images").iterdir()), ["rootfs"])
+            with self.subTest(kind="project", status=status), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                (root / "home").mkdir()
+                rootfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                destfd = os.open(root / "home", os.O_PATH | os.O_DIRECTORY)
+                seen = []
+                try:
+                    run = lambda: project(rootfd, destfd, destfd, ["/usr/local/libexec/cocalc-rustic", "restore"],
+                                          False, os.getuid(), os.getgid(), time.monotonic() + 60,
+                                          confined=self.cache_writing_confined(status, seen))
+                    if status:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            run()
+                    else:
+                        run()
+                finally:
+                    os.close(rootfd)
+                    os.close(destfd)
+                [cache] = seen
+                self.assertEqual(Path(cache).parent, root / ".cocalc-confined-restore")
+                self.assertEqual(list((root / ".cocalc-confined-restore").iterdir()), [])
 
     def test_generic_verbs_never_reach_restore_staging(self) -> None:
         namespace = self.helper_namespace()
@@ -2920,10 +2987,10 @@ secret_access_key = "secret"
             (restore, restore_binds, restore_kwargs), (merge, merge_binds, merge_kwargs) = calls
             self.assertEqual(
                 restore,
-                [str(fake_rustic), "-P", "/profile", "restore", "--no-cache", "--numeric-id",
+                [str(fake_rustic), "-P", "/profile", "--cache-dir", "/cache", "restore", "--numeric-id",
                  "backup-id:data", "/staging"],
             )
-            self.assertEqual(restore_binds, [("/staging", True), ("/profile.toml", False)])
+            self.assertEqual(restore_binds, [("/staging", True), ("/profile.toml", False), ("/cache", True)])
             self.assertFalse(restore_kwargs.get("setfcap", False))
             self.assertEqual(
                 merge,
