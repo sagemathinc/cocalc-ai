@@ -5,7 +5,10 @@ month statement can be created days after its cutoff (an account the 1st's
 bounded runs didn't reach), and a bounded number are sent per round, so its
 creation time decides.  Day statements keep the 24 hour rule: those of accounts
 with daily emails off are never marked sent, and must not hold up the queue for
-a week.  Statements from before "created" existed (null) are never sent now.
+a week.  Statements from before "created" existed (null) keep only the 24 hour
+cutoff rule.  The week is a retention limit, not a queue guarantee: a long
+enough outage can still age out an unsent month statement, and collection does
+not wait for the email.
 
 - For monthly statements we always try to send them out.
 - For daily statements, we check whether or not the account has daily statements disabled.
