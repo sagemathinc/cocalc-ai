@@ -8601,7 +8601,9 @@ CONFINED_WORK_TARGETS = {"/staging", "/home", "/src", "/dest", "/cache"}
 CONFINED_PROFILE_TARGET = "/profile.toml"
 # A confined restore's Rustic cache: a fresh, empty directory per run,
 # removed with its staging directory, so nothing in it outlives the run or is
-# shared.  Without a cache Rustic fetches every tree blob as its own serial
+# shared.  That keeps what --no-cache gives, so a restore's --no-cache only
+# drops root's persistent cache (run_rustic) and the confined step still uses
+# this one.  Without a cache Rustic fetches every tree blob as its own serial
 # range request: a RootFS image with ~14000 directories took ~20 minutes just
 # to walk its trees (3 seconds with a cache), and larger images never
 # finished within the caller's timeout.
@@ -8904,6 +8906,8 @@ def parse_confined_spec(text, rustic_candidates=None):
             fail("invalid confined bind")
         targets.add(target)
         parsed.append((fd, target, writable))
+    if CONFINED_CACHE_TARGET in targets and argv[0] not in (rustic_candidates or RUSTIC_CANDIDATES):
+        fail("only Rustic gets a confined cache")
     if not isinstance(spec["setfcap"], bool) or not isinstance(spec["tolerate_skips"], bool):
         fail("invalid confined spec")
     return argv, parsed, spec["setfcap"], spec["tolerate_skips"]
