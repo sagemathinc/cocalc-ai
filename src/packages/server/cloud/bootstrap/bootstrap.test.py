@@ -2094,6 +2094,50 @@ class RuntimeStoragePathHelperTest(unittest.TestCase):
                 self.assertEqual(Path(cache).parent, root / ".cocalc-confined-restore")
                 self.assertEqual(list((root / ".cocalc-confined-restore").iterdir()), [])
 
+    def test_confined_restore_cache_is_removed_even_if_staging_removal_fails(self) -> None:
+        namespace = self.helper_namespace()
+        real_remove = namespace["remove_entry"]
+
+        def remove_entry(parentfd, name, *args):
+            # Only the staging directory itself (remove_entry also recurses
+            # through this name for the entries inside a directory).
+            if ".confined-" in name or name.startswith("restore-"):
+                raise OSError("staging removal failed")
+            return real_remove(parentfd, name, *args)
+
+        namespace["remove_entry"] = remove_entry
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "images" / "rootfs").mkdir(parents=True)
+            rootfd = os.open(root, os.O_PATH | os.O_DIRECTORY)
+            seen = []
+            try:
+                with self.assertRaisesRegex(OSError, "staging removal failed"):
+                    namespace["restore_tree_confined"](
+                        rootfd, "images/rootfs", 3, ["rustic"], os.getuid(), os.getgid(),
+                        time.monotonic() + 60, confined=self.cache_writing_confined(1, seen))
+            finally:
+                os.close(rootfd)
+            [cache] = seen
+            self.assertFalse(Path(cache).exists())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "home").mkdir()
+            rootfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            destfd = os.open(root / "home", os.O_PATH | os.O_DIRECTORY)
+            seen = []
+            try:
+                with self.assertRaisesRegex(OSError, "staging removal failed"):
+                    namespace["restore_project_confined"](
+                        rootfd, destfd, destfd, ["/usr/local/libexec/cocalc-rustic", "restore"], False,
+                        os.getuid(), os.getgid(), time.monotonic() + 60,
+                        confined=self.cache_writing_confined(1, seen))
+            finally:
+                os.close(rootfd)
+                os.close(destfd)
+            [cache] = seen
+            self.assertFalse(Path(cache).exists())
+
     def test_generic_verbs_never_reach_restore_staging(self) -> None:
         namespace = self.helper_namespace()
         check = namespace["check_generic_path"]

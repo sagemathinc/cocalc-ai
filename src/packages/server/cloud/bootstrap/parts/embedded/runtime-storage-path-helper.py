@@ -1962,9 +1962,11 @@ def restore_project_confined(rootfd, destfd, profile_fd, program, delete, uid, g
         if cachefd is not None:
             os.close(cachefd)
         try:
-            remove_entry(parentfd, name, True, True)
-            if cache_name is not None:
-                remove_entry(parentfd, cache_name, True, True)
+            try:
+                remove_entry(parentfd, name, True, True)
+            finally:
+                if cache_name is not None:
+                    remove_entry(parentfd, cache_name, True, True)
         finally:
             os.close(parentfd)
 
@@ -2006,10 +2008,12 @@ def restore_tree_confined(rootfd, path, profile_fd, program, uid, gid, deadline,
         if cachefd is not None:
             os.close(cachefd)
         try:
-            if stage_name is not None:
-                remove_entry(parentfd, stage_name, True, True)
-            if cache_name is not None:
-                remove_entry(parentfd, cache_name, True, True)
+            try:
+                if stage_name is not None:
+                    remove_entry(parentfd, stage_name, True, True)
+            finally:
+                if cache_name is not None:
+                    remove_entry(parentfd, cache_name, True, True)
         finally:
             os.close(parentfd)
 
