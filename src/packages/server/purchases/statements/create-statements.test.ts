@@ -5,7 +5,11 @@
 
 import { createTestAccount } from "@cocalc/server/purchases/test-data";
 import createPurchase from "@cocalc/server/purchases/create-purchase";
-import { createStatements, _TEST_ } from "./create-statements";
+import {
+  createMonthStatements,
+  createStatements,
+  _TEST_,
+} from "./create-statements";
 import { toDecimal } from "@cocalc/util/money";
 import { uuid } from "@cocalc/util/misc";
 import { delay } from "awaiting";
@@ -230,5 +234,51 @@ describe("bounded statement creation", () => {
       [time],
     );
     expect(second.rows[0].count).toBe(2);
+  });
+});
+
+describe("month statements after the 1st", () => {
+  it("catches up on a later day of the month, dated the 1st, in batches", async () => {
+    // purchases from the previous month, and a maintenance round on the 20th
+    // that the 1st's bounded runs didn't reach
+    const accounts = [uuid(), uuid(), uuid()];
+    for (const account_id of accounts) {
+      await createTestAccount(account_id);
+      await createPurchase({
+        account_id,
+        service: "student-pay",
+        description: {},
+        client: null,
+        cost: 1,
+      });
+    }
+    await getPool().query(
+      "UPDATE purchases SET time='2025-12-20T12:00:00Z' WHERE account_id=ANY($1)",
+      [accounts],
+    );
+    const now = new Date("2026-01-20T08:00:00Z");
+    const statementsOf = async () =>
+      (
+        await getPool().query(
+          "SELECT account_id, time FROM statements WHERE interval='month' AND account_id=ANY($1)",
+          [accounts],
+        )
+      ).rows;
+
+    await createMonthStatements({ now, max_statements: 2 });
+    expect(await statementsOf()).toHaveLength(2);
+
+    await createMonthStatements({ now, max_statements: 2 });
+    const statements = await statementsOf();
+    expect(statements.map((s) => s.account_id).sort()).toEqual(
+      [...accounts].sort(),
+    );
+    for (const { time } of statements) {
+      expect(time.toISOString()).toBe("2026-01-01T00:00:00.000Z");
+    }
+
+    // nothing more to do: a later round makes no second statement
+    await createMonthStatements({ now, max_statements: 2 });
+    expect(await statementsOf()).toHaveLength(3);
   });
 });

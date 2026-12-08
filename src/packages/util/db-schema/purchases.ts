@@ -374,6 +374,16 @@ Table({
         name: "purchases_refund_analytics_backfill_idx",
         query: "(time, id) WHERE service='refund'",
       },
+      // Statement maintenance looks for purchases not yet on a statement on
+      // every round (server/purchases/statements/create-statements.ts).
+      {
+        name: "purchases_without_day_statement_idx",
+        query: "(time) WHERE day_statement_id IS NULL AND cost IS NOT NULL",
+      },
+      {
+        name: "purchases_without_month_statement_idx",
+        query: "(time) WHERE month_statement_id IS NULL AND cost IS NOT NULL",
+      },
     ],
     pg_unique_indexes: [
       // having two entries with same invoice_id or id would be very bad, since that

@@ -28,19 +28,25 @@ export async function createDayStatements({
   });
 }
 
+// Month statements are dated the 1st of the month (UTC).  They are created on
+// the 1st, but also on every later day of that month for any account that
+// doesn't have one yet: a bounded run (max_statements per maintenance round)
+// may not reach every account on the 1st, and an account it misses must still
+// get its statement (and monthly collection) for that month.  Only purchases
+// up to the 1st go on it, so a statement made later is the same one.
 export async function createMonthStatements({
   max_statements,
-}: { max_statements?: number } = {}) {
-  const time = mostRecentMidnight();
-  if (time.getUTCDate() !== 1) {
-    logger.debug(
-      "createMonthStatements",
-      { time },
-      "not the first UTC day of the month, so no-op",
-    );
-    return;
-  }
-  await createStatements({ time, interval: "month", max_statements });
+  now = new Date(),
+}: { max_statements?: number; now?: Date } = {}) {
+  await createStatements({
+    time: mostRecentMonthStart(now),
+    interval: "month",
+    max_statements,
+  });
+}
+
+function mostRecentMonthStart(now: Date): Date {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
 }
 
 function mostRecentMidnight(): Date {
