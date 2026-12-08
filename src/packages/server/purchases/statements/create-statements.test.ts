@@ -14,6 +14,7 @@ import { toDecimal } from "@cocalc/util/money";
 import { uuid } from "@cocalc/util/misc";
 import { delay } from "awaiting";
 import getStatements from "./get-statements";
+import { _TEST_ as EMAIL_TEST } from "./email-new-statements";
 import getPurchases from "../get-purchases";
 import { before, after, getPool } from "@cocalc/server/test";
 
@@ -281,4 +282,57 @@ describe("month statements after the 1st", () => {
     await createMonthStatements({ now, max_statements: 2 });
     expect(await statementsOf()).toHaveLength(3);
   });
+});
+
+describe("emailing statements created after their cutoff", () => {
+  it("selects a month statement created late, once, and not old or day ones", async () => {
+    const [late, old, day] = [uuid(), uuid(), uuid()];
+    for (const account_id of [late, old, day]) {
+      await createTestAccount(account_id);
+      await createPurchase({
+        account_id,
+        service: "student-pay",
+        description: {},
+        client: null,
+        cost: 1,
+      });
+    }
+    await getPool().query(
+      "UPDATE purchases SET time='2026-02-10T12:00:00Z' WHERE account_id=ANY($1)",
+      [[late, old]],
+    );
+    await getPool().query(
+      "UPDATE purchases SET time='2026-03-10T12:00:00Z' WHERE account_id=$1",
+      [day],
+    );
+    // a month statement created weeks after its cutoff (the 1st)
+    await createMonthStatements({
+      now: new Date("2026-03-20T08:00:00Z"),
+      max_statements: 10,
+    });
+    // a day statement with an old cutoff, made now: daily ones keep the 24 hour rule
+    await createStatements({
+      time: new Date("2026-03-11T00:00:00Z"),
+      interval: "day",
+      max_statements: 10,
+    });
+    // a statement from before "created" existed
+    await getPool().query(
+      "UPDATE statements SET created=NULL WHERE account_id=$1 AND interval='month'",
+      [old],
+    );
+    const selected = async () =>
+      (await EMAIL_TEST.getRecentStatements(Number.POSITIVE_INFINITY))
+        .filter((s) => [late, old, day].includes(s.account_id))
+        .map((s) => `${s.interval}:${s.account_id}`);
+
+    expect(await selected()).toEqual([`month:${late}`]);
+
+    // once sent, it isn't sent again
+    await getPool().query(
+      "UPDATE statements SET last_sent=NOW() WHERE account_id=$1 AND interval='month'",
+      [late],
+    );
+    expect(await selected()).toEqual([]);
+  }, 30000);
 });

@@ -1,6 +1,11 @@
 /*
-Send email for each statement that was created in the last 24 hours, and for which
-we have no yet attempted to send out an email.
+Send email for each new statement that we have not yet sent: one whose cutoff
+time is in the last 24 hours, or a month statement created in the last week.  A
+month statement can be created days after its cutoff (an account the 1st's
+bounded runs didn't reach), and a bounded number are sent per round, so its
+creation time decides.  Day statements keep the 24 hour rule: those of accounts
+with daily emails off are never marked sent, and must not hold up the queue for
+a week.  Statements from before "created" existed (null) are never sent now.
 
 - For monthly statements we always try to send them out.
 - For daily statements, we check whether or not the account has daily statements disabled.
@@ -63,13 +68,17 @@ async function getRecentStatements(limit: number) {
   const { rows } = await pool.query(
     `SELECT id, interval, account_id
        FROM statements
-      WHERE time >= NOW() - interval '1 day' AND last_sent IS NULL
-      ORDER BY time, id
+      WHERE last_sent IS NULL
+        AND (time >= NOW() - interval '1 day'
+             OR (interval = 'month' AND created >= NOW() - interval '7 days'))
+      ORDER BY COALESCE(created, time), id
       ${bounded ? "LIMIT $1" : ""}`,
     bounded ? [Math.max(0, Math.floor(limit))] : [],
   );
   return rows;
 }
+export const _TEST_ = { getRecentStatements };
+
 // email_daily_statements
 async function getEmailDaily(account_id: string): Promise<boolean> {
   return (await getBillingAccountPreferences(account_id))

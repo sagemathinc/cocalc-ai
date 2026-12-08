@@ -202,7 +202,7 @@ export async function createStatements({
         " statements into database",
       );
       const { query, values } = multiInsert(
-        "INSERT INTO statements(interval,time,account_id,balance,total_charges,num_charges,total_credits,num_credits) ",
+        "INSERT INTO statements(interval,time,account_id,balance,total_charges,num_charges,total_credits,num_credits,created) ",
         statements.map(
           ({
             account_id,
@@ -220,6 +220,7 @@ export async function createStatements({
             num_charges,
             total_credits,
             num_credits,
+            new Date(),
           ],
         ),
       );
@@ -309,8 +310,8 @@ async function createNextStatement({
     const { rows: statements } = await client.query<{ id: number }>(
       `INSERT INTO statements
          (interval, time, account_id, balance, total_charges, num_charges,
-          total_credits, num_credits)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+          total_credits, num_credits, created)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW())
        RETURNING id`,
       [
         interval,
