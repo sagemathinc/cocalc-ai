@@ -59,6 +59,29 @@ function globMatch(pattern: string, value: string): boolean {
   return re.test(value);
 }
 
+// The only keywords the pinned Host block may use (a strict allowlist; anything
+// else is refused). Refused examples: KnownHostsCommand or GlobalKnownHostsFile
+// (would bypass the pinned known_hosts), LocalCommand/PermitLocalCommand (runs
+// a local command), ProxyJump, ControlMaster/ControlPath, forwarding,
+// SendEnv/SetEnv, RemoteCommand, UpdateHostKeys. ProxyCommand is allowed as
+// reviewed operator config: the sha pin covers the whole file. HostKeyAlias
+// only selects which entry of the pinned known_hosts file is used.
+export const ALLOWED_BLOCK_KEYWORDS = new Set([
+  "hostname",
+  "user",
+  "port",
+  "identityfile",
+  "identitiesonly",
+  "userknownhostsfile",
+  "stricthostkeychecking",
+  "proxycommand",
+  "hostkeyalias",
+  "connecttimeout",
+  "serveraliveinterval",
+  "serveralivecountmax",
+  "loglevel",
+]);
+
 export type SshConfigCheck =
   | { ok: true; knownHostsFile: string }
   | { ok: false; reason: string };
@@ -130,6 +153,15 @@ export function checkSshConfig(text: string, alias: string): SshConfigCheck {
       reason: "UserKnownHostsFile must be one absolute path",
     };
   }
+  const unknown = exact[0].options
+    .map(([k]) => k)
+    .filter((k) => !ALLOWED_BLOCK_KEYWORDS.has(k));
+  if (unknown.length > 0) {
+    return {
+      ok: false,
+      reason: `the Host block uses keywords outside the allowlist: ${[...new Set(unknown)].join(", ")}`,
+    };
+  }
   const strict = exact[0].options.find(([k]) => k === "stricthostkeychecking");
   if (strict && strict[1].toLowerCase() !== "yes") {
     return {
@@ -148,6 +180,9 @@ export function sshArgv(configPath: string, alias: string): string[] {
     "BatchMode=yes",
     "-o",
     "StrictHostKeyChecking=yes",
+    // trust only the Host block's pinned UserKnownHostsFile, not the system file
+    "-o",
+    "GlobalKnownHostsFile=/dev/null",
     "--",
     alias,
     REMOTE_READ,

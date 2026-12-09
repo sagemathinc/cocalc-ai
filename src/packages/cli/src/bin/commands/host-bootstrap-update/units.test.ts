@@ -390,6 +390,20 @@ describe("check with re-reads", () => {
     assert.equal(none.kind, "unobservable");
   });
 
+  it("is a timeout failure, not unobservable, when the lifecycle was readable and then vanished", async () => {
+    const out = await checkWithRereads({
+      deps: deps([
+        lifecycle("old", "r1", "reconciling"),
+        lifecycle("old", "r1", "reconciling"),
+      ]).deps,
+      want,
+      intervalMs: 15_000,
+      timeoutMs: 120_000,
+      label: "c",
+    });
+    assert.equal(out.kind === "fail" && out.why, "timeout");
+  });
+
   it("returns a typed read error", async () => {
     const out = await checkWithRereads({
       deps: deps([Object.assign(new Error("x"), { status: 401 })]).deps,
@@ -668,15 +682,42 @@ describe("ssh read", () => {
     assert.equal(checkSshConfig(config(good), "alias-short").ok, false);
   });
 
+  it("allows only allowlisted keywords in the Host block", () => {
+    const alias = `alias-${HOST}`;
+    const reviewed =
+      "  HostKeyAlias pinned-alias\n  User ops\n  ProxyCommand /usr/bin/true %h %p\n  IdentitiesOnly yes\n  UserKnownHostsFile /pins/known_hosts\n  LogLevel QUIET\n";
+    assert.equal(checkSshConfig(config(reviewed), alias).ok, true);
+    for (const extra of [
+      "  KnownHostsCommand /bin/echo key",
+      "  GlobalKnownHostsFile /tmp/kh",
+      "  LocalCommand touch /tmp/x\n  PermitLocalCommand yes",
+      "  ProxyJump bastion",
+      "  ControlMaster auto",
+      "  ControlPath /tmp/cm",
+      "  UpdateHostKeys yes",
+      "  RemoteCommand id",
+      "  SendEnv *",
+      "  ForwardAgent yes",
+      "  BatchMode no",
+      "  SomeFutureKeyword value",
+    ]) {
+      const result = checkSshConfig(config(`${good}${extra}\n`), alias);
+      assert.equal(result.ok, false, extra);
+      assert.match(!result.ok ? result.reason : "", /allowlist/, extra);
+    }
+  });
+
   it("uses a fixed argv with no shell and the constant remote read", () => {
     const argv = sshArgv("/pins/config", `alias-${HOST}`);
-    assert.deepEqual(argv.slice(0, 7), [
+    assert.deepEqual(argv.slice(0, 9), [
       "-F",
       "/pins/config",
       "-o",
       "BatchMode=yes",
       "-o",
       "StrictHostKeyChecking=yes",
+      "-o",
+      "GlobalKnownHostsFile=/dev/null",
       "--",
     ]);
     assert.equal(argv.at(-1), REMOTE_READ);

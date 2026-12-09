@@ -66,7 +66,7 @@ export const EXIT_MEANING: Record<number, string> = {
   2: "refused before any write",
   3: "stopped with no write on the stopping host",
   4: "FAIL with ROLLBACK OK (the forward change still failed)",
-  5: "ROLLBACK FAILED, a stop after a write, or a main-service restart",
+  5: "ROLLBACK FAILED, a stop after a write, a main-service restart, or an internal error (writes may have happened)",
   6: "record-integrity failure",
   7: "ROLLBACK APPLIED, NOT OBSERVABLE (the restore was written; its result could not be read)",
   8: "every host passed, but the requested helper read was not observed",
@@ -99,11 +99,18 @@ export interface RunApi {
   fetchArtifact: FetchLike;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
+  // the helper read's pin checks for one host, run before any write;
+  // returns null when every pin holds, else the reason
+  preflightHelper?: (hostId: string) => string | null;
   // optional single-host helper read (section 3); undefined when not requested
-  verifyHelper?: (
-    hostId: string,
-    bootstrapPy: Buffer,
-  ) => Promise<HelperVerdict>;
+  verifyHelper?: (hostId: string, bootstrapPy: Buffer) => Promise<HelperRead>;
+}
+
+// The verdict goes into the report; the raw ssh result (exit code, stdout,
+// stderr; never the config or keys) goes only into the private records.
+export interface HelperRead {
+  verdict: HelperVerdict;
+  raw?: { exit_code: number | null; stdout: string; stderr: string };
 }
 
 export interface Recorder {
@@ -155,6 +162,7 @@ export interface HostReport {
   pre_state?: PreState;
   w1_attempted?: boolean;
   helper?: HelperVerdict;
+  pid_checks?: Array<{ label: string; ok: boolean; detail?: string }>;
   steps: string[];
 }
 
@@ -169,6 +177,8 @@ export interface RunReport {
   artifacts: Array<Omit<ArtifactCheck, "body">>;
   hosts: HostReport[];
   unused_expectations?: string[];
+  warnings?: string[];
+  record_failure?: string;
 }
 
 class Refused extends Error {}
@@ -183,8 +193,9 @@ type GatesOutcome =
   | { kind: "skip"; reason: SkipReason; detail: string }
   | { kind: "read-error"; detail: string };
 
+// Full ids, so two hosts that share a prefix never share a record name.
 function hostLabel(hostId: string): string {
-  return hostId.slice(0, 8).toLowerCase();
+  return hostId.toLowerCase();
 }
 
 function resolveHosts(rows: HostRow[], identifiers: string[]): HostRow[] {
@@ -223,8 +234,16 @@ class Engine {
     this.rec = opts.recorder ?? NULL_RECORDER;
   }
 
+  // The first record failure, latched. Recording never throws: a failed
+  // record must not skip the P read or a stop; it only forbids further writes.
+  recordFailure?: string;
+
   record(name: string, data: unknown) {
-    this.rec.write(name, data);
+    try {
+      this.rec.write(name, data);
+    } catch (error) {
+      this.recordFailure ??= `record ${name}: ${errorMessage(error)}`;
+    }
   }
 
   async lifecycle(hostId: string): Promise<HostBootstrapLifecycle | null> {
@@ -261,6 +280,21 @@ class Engine {
 
   // P: a deploy status read compared with the baseline pids.
   async pidCheck(
+    hostId: string,
+    baseline: Record<string, number[]>,
+    label: string,
+    report?: HostReport,
+  ): Promise<{ ok: true } | { ok: false; detail: string }> {
+    const result = await this.pidCheckInner(hostId, baseline, label);
+    report?.pid_checks?.push({
+      label,
+      ok: result.ok,
+      ...(result.ok ? {} : { detail: result.detail }),
+    });
+    return result;
+  }
+
+  async pidCheckInner(
     hostId: string,
     baseline: Record<string, number[]>,
     label: string,
@@ -418,6 +452,13 @@ class Engine {
   }> {
     const L = hostLabel(host.id);
     try {
+      if (this.recordFailure) {
+        return {
+          exit: EXIT.STOP_AFTER_WRITE,
+          outcome: "rollback-failed",
+          detail: `ROLLBACK FAILED: not attempted after a record failure (${this.recordFailure})`,
+        };
+      }
       report.steps.push("R1");
       const r1 = await this.api.setBootstrapEnvironment(
         host.id,
@@ -430,7 +471,7 @@ class Engine {
         error: errorMessage(error),
         error_class: classifyError(error),
       });
-      await this.pidCheck(host.id, baseline, "p-after-r1");
+      await this.pidCheck(host.id, baseline, "p-after-r1", report);
       return {
         exit: EXIT.STOP_AFTER_WRITE,
         outcome: "rollback-failed",
@@ -438,6 +479,14 @@ class Engine {
       };
     }
     try {
+      if (this.recordFailure) {
+        await this.pidCheck(host.id, baseline, "p-before-r2", report);
+        return {
+          exit: EXIT.STOP_AFTER_WRITE,
+          outcome: "rollback-failed",
+          detail: `ROLLBACK FAILED: R2 not attempted after a record failure (${this.recordFailure})`,
+        };
+      }
       report.steps.push("R2");
       await this.reconcile(host.id, "r2-rec");
     } catch (error) {
@@ -452,7 +501,7 @@ class Engine {
       } catch (readError) {
         this.record(`${L}-r2-bs-error`, { error: errorMessage(readError) });
       }
-      await this.pidCheck(host.id, baseline, "p-after-r2");
+      await this.pidCheck(host.id, baseline, "p-after-r2", report);
       return {
         exit: EXIT.STOP_AFTER_WRITE,
         outcome: "rollback-failed",
@@ -464,7 +513,7 @@ class Engine {
       bootstrap12: preState.bootstrap12,
       helperSchema: preState.helper_schema,
     });
-    const p = await this.pidCheck(host.id, baseline, "p-after-r3");
+    const p = await this.pidCheck(host.id, baseline, "p-after-r3", report);
     if (!p.ok) {
       return {
         exit: EXIT.STOP_AFTER_WRITE,
@@ -494,9 +543,46 @@ class Engine {
   }
 }
 
+// Exit precedence with record problems: after a host write, the safety outcome
+// (4, 5 or 7) stands and the record problem is reported with it; otherwise
+// (no write, or a successful run) a record problem is exit 6.
+export function exitWithRecordProblems(
+  exit: ExitCode,
+  recordsOk: boolean,
+): ExitCode {
+  if (recordsOk) return exit;
+  if (
+    exit === EXIT.FAIL_ROLLBACK_OK ||
+    exit === EXIT.STOP_AFTER_WRITE ||
+    exit === EXIT.ROLLBACK_APPLIED_NOT_OBSERVABLE
+  ) {
+    return exit;
+  }
+  return EXIT.RECORD_INTEGRITY;
+}
+
+function finishWithRecords(
+  report: RunReport,
+  engine: Engine,
+  exit: ExitCode,
+  stop?: string,
+): RunReport {
+  if (engine.recordFailure) {
+    report.record_failure = engine.recordFailure;
+  }
+  return finish(
+    report,
+    exitWithRecordProblems(exit, !engine.recordFailure),
+    stop,
+  );
+}
+
 function finish(report: RunReport, exit: ExitCode, stop?: string): RunReport {
   report.exit_code = exit;
-  report.exit_meaning = EXIT_MEANING[exit];
+  report.exit_meaning =
+    report.mode === "rollback" && exit === EXIT.OK
+      ? "every host was rolled back and its pre-state restored (or, in a dry run, would be)"
+      : EXIT_MEANING[exit];
   if (stop) report.stop = stop;
   return report;
 }
@@ -524,6 +610,13 @@ export async function runForward(
     hosts: [],
   };
   const engine = new Engine(api, opts);
+  const done = (exit: ExitCode, stop?: string) =>
+    finishWithRecords(report, engine, exit, stop);
+  if (!opts.requireProjectHost) {
+    report.warnings = [
+      "NO PH GATE: --require-project-host was not given, so the project-host gate is NOT evaluated",
+    ];
+  }
   // ---- validation and R0 (refusals: exit 2, before any write)
   let hosts: HostRow[];
   const expectations = new Map<string, { reason: SkipReason; used: boolean }>();
@@ -550,6 +643,14 @@ export async function runForward(
       );
     }
     hosts = resolveHosts(rows, opts.hosts);
+    if (api.verifyHelper) {
+      const reason = api.preflightHelper
+        ? api.preflightHelper(hosts[0].id)
+        : "no helper preflight";
+      if (reason) {
+        throw new Refused(`--verify-helper-ssh preflight failed: ${reason}`);
+      }
+    }
     engine.record(
       "r0-hosts",
       hosts.map((h) => ({ id: h.id, name: h.name })),
@@ -573,8 +674,7 @@ export async function runForward(
       expectations.set(row.id, { reason: reason as SkipReason, used: false });
     }
   } catch (error) {
-    if (error instanceof Refused)
-      return finish(report, EXIT.REFUSED, error.message);
+    if (error instanceof Refused) return done(EXIT.REFUSED, error.message);
     throw error;
   }
 
@@ -587,6 +687,7 @@ export async function runForward(
       name: host.name,
       outcome: "not-started",
       steps: ["A"],
+      pid_checks: [],
     };
     report.hosts.push(hostReport);
     const result = await engine.gates(host, "a", {
@@ -595,8 +696,7 @@ export async function runForward(
     if (result.kind === "read-error") {
       hostReport.outcome = "stop";
       hostReport.detail = result.detail;
-      return finish(
-        report,
+      return done(
         EXIT.STOPPED_NO_WRITE,
         `Phase A read failed on ${host.id}: ${result.detail}`,
       );
@@ -611,8 +711,7 @@ export async function runForward(
         continue;
       }
       hostReport.outcome = "skip";
-      return finish(
-        report,
+      return done(
         EXIT.STOPPED_NO_WRITE,
         `unexpected SKIP (${result.reason}) on ${host.id}`,
       );
@@ -626,8 +725,7 @@ export async function runForward(
     .map(([id]) => id);
   if (unused.length > 0) {
     report.unused_expectations = unused;
-    return finish(
-      report,
+    return done(
       EXIT.STOPPED_NO_WRITE,
       "an --expect-skip expectation was not used",
     );
@@ -638,10 +736,9 @@ export async function runForward(
   for (const sha of [...new Set(shas)]) {
     const check = await verifyBootstrapArtifact(sha, api.fetchArtifact);
     report.artifacts.push(artifactRecord(check));
-    engine.record(`g0-${sha.slice(0, 12)}`, artifactRecord(check));
+    engine.record(`g0-${sha}`, artifactRecord(check));
     if (!check.ok) {
-      return finish(
-        report,
+      return done(
         EXIT.REFUSED,
         `G0: artifact ${sha} unavailable: ${check.reason}`,
       );
@@ -650,10 +747,13 @@ export async function runForward(
   }
   if (!opts.apply) {
     for (const p of passed) p.report.outcome = "would-pass";
-    return finish(report, EXIT.OK);
+    return done(EXIT.OK);
   }
 
   // ---- Phase B: per host, fresh gates, then writes
+  if (engine.recordFailure) {
+    return done(EXIT.RECORD_INTEGRITY, "a record failed before any write");
+  }
   let helperNotObserved = false;
   for (const p of passed) {
     const { host, report: hostReport } = p;
@@ -666,8 +766,7 @@ export async function runForward(
       hostReport.outcome = "stop";
       hostReport.detail = fresh.detail;
       if (fresh.kind === "skip") hostReport.skip_reason = fresh.reason;
-      return finish(
-        report,
+      return done(
         EXIT.STOPPED_NO_WRITE,
         `Phase B gate on ${host.id}: ${fresh.detail}`,
       );
@@ -676,6 +775,11 @@ export async function runForward(
     const preState = fresh.preState!;
     hostReport.pre_state = preState;
     // W1
+    if (engine.recordFailure) {
+      hostReport.outcome = "stop";
+      hostReport.detail = `record failure before W1: ${engine.recordFailure}`;
+      return done(EXIT.RECORD_INTEGRITY, hostReport.detail);
+    }
     hostReport.w1_attempted = true;
     hostReport.steps.push("W1");
     try {
@@ -693,12 +797,18 @@ export async function runForward(
         error_class: classifyError(error),
       });
       // P's deploy status read is the one read after an ambiguous W1 failure.
-      await engine.pidCheck(host.id, baseline, "p-after-w1");
+      await engine.pidCheck(host.id, baseline, "p-after-w1", hostReport);
       hostReport.outcome = "stop";
       hostReport.detail = `W1 failed (${classifyError(error)}): ${errorMessage(error)}`;
-      return finish(report, EXIT.STOP_AFTER_WRITE, hostReport.detail);
+      return done(EXIT.STOP_AFTER_WRITE, hostReport.detail);
     }
     // W2
+    if (engine.recordFailure) {
+      await engine.pidCheck(host.id, baseline, "p-before-w2", hostReport);
+      hostReport.outcome = "stop";
+      hostReport.detail = `record failure after W1, W2 not attempted: ${engine.recordFailure}`;
+      return done(EXIT.STOP_AFTER_WRITE, hostReport.detail);
+    }
     let w2OpFailed = false;
     hostReport.steps.push("W2");
     try {
@@ -710,10 +820,10 @@ export async function runForward(
         error_class: cls,
       });
       if (cls !== "op-failed") {
-        await engine.pidCheck(host.id, baseline, "p-after-w2");
+        await engine.pidCheck(host.id, baseline, "p-after-w2", hostReport);
         hostReport.outcome = "stop";
         hostReport.detail = `W2 failed (${cls}): ${errorMessage(error)}`;
-        return finish(report, EXIT.STOP_AFTER_WRITE, hostReport.detail);
+        return done(EXIT.STOP_AFTER_WRITE, hostReport.detail);
       }
       w2OpFailed = true;
     }
@@ -726,10 +836,10 @@ export async function runForward(
         helperSchema: opts.expectHelperSchema,
       });
       if (check.kind === "read-error") {
-        await engine.pidCheck(host.id, baseline, "p-after-c");
+        await engine.pidCheck(host.id, baseline, "p-after-c", hostReport);
         hostReport.outcome = "stop";
         hostReport.detail = `C read failed (${check.errorClass}): ${check.message}`;
-        return finish(report, EXIT.STOP_AFTER_WRITE, hostReport.detail);
+        return done(EXIT.STOP_AFTER_WRITE, hostReport.detail);
       }
     }
     let failed = w2OpFailed || check?.kind !== "pass";
@@ -743,15 +853,16 @@ export async function runForward(
     // optional helper read after a passing check (single host only)
     if (!failed && api.verifyHelper && targetBody) {
       hostReport.steps.push("SSH");
+      let read: HelperRead;
       try {
-        hostReport.helper = await api.verifyHelper(host.id, targetBody);
+        read = await api.verifyHelper(host.id, targetBody);
       } catch (error) {
-        hostReport.helper = {
-          result: "not-observed",
-          reason: errorMessage(error),
+        read = {
+          verdict: { result: "not-observed", reason: errorMessage(error) },
         };
       }
-      engine.record(`${L}-ssh-post`, hostReport.helper);
+      hostReport.helper = read.verdict;
+      engine.record(`${L}-ssh-post`, read);
       if (hostReport.helper.result === "mismatch") {
         failed = true;
         failDetail = "the installed helper does not match the expected sha";
@@ -761,12 +872,11 @@ export async function runForward(
     }
     // P, before any rollback decision
     hostReport.steps.push("P");
-    const pAfter = await engine.pidCheck(host.id, baseline, "p");
+    const pAfter = await engine.pidCheck(host.id, baseline, "p", hostReport);
     if (!pAfter.ok) {
       hostReport.outcome = "stop";
       hostReport.detail = pAfter.detail;
-      return finish(
-        report,
+      return done(
         EXIT.STOP_AFTER_WRITE,
         `${host.id}: ${pAfter.detail} (no rollback)`,
       );
@@ -785,9 +895,9 @@ export async function runForward(
     );
     hostReport.outcome = rb.outcome;
     hostReport.detail = `${failDetail}; ${rb.detail}`;
-    return finish(report, rb.exit, `${host.id}: ${hostReport.detail}`);
+    return done(rb.exit, `${host.id}: ${hostReport.detail}`);
   }
-  return finish(report, helperNotObserved ? EXIT.HELPER_NOT_OBSERVED : EXIT.OK);
+  return done(helperNotObserved ? EXIT.HELPER_NOT_OBSERVED : EXIT.OK);
 }
 
 // ---- rollback mode
@@ -822,6 +932,13 @@ export async function runRollback(
     hosts: [],
   };
   const engine = new Engine(api, opts);
+  const done = (exit: ExitCode, stop?: string) =>
+    finishWithRecords(report, engine, exit, stop);
+  if (!opts.requireProjectHost) {
+    report.warnings = [
+      "NO PH GATE: --require-project-host was not given, so the project-host gate is NOT evaluated",
+    ];
+  }
   const targets: Array<{
     host: HostRow;
     m: RollbackManifestHost;
@@ -870,12 +987,12 @@ export async function runRollback(
           name: host.name,
           outcome: "not-started",
           steps: [],
+          pid_checks: [],
         },
       }),
     );
   } catch (error) {
-    if (error instanceof Refused)
-      return finish(report, EXIT.REFUSED, error.message);
+    if (error instanceof Refused) return done(EXIT.REFUSED, error.message);
     throw error;
   }
   report.hosts = targets.map((t) => t.report);
@@ -891,16 +1008,15 @@ export async function runRollback(
       t.report.outcome = g.kind === "skip" ? "skip" : "stop";
       t.report.detail = g.detail;
       if (g.kind === "skip") t.report.skip_reason = g.reason;
-      return finish(report, EXIT.STOPPED_NO_WRITE, `${t.host.id}: ${g.detail}`);
+      return done(EXIT.STOPPED_NO_WRITE, `${t.host.id}: ${g.detail}`);
     }
   }
   for (const sha of new Set(targets.map((t) => t.m.rollback_sha!))) {
     const check = await verifyBootstrapArtifact(sha, api.fetchArtifact);
     report.artifacts.push(artifactRecord(check));
-    engine.record(`g0-${sha.slice(0, 12)}`, artifactRecord(check));
+    engine.record(`g0-${sha}`, artifactRecord(check));
     if (!check.ok) {
-      return finish(
-        report,
+      return done(
         EXIT.REFUSED,
         `G0: artifact ${sha} unavailable: ${check.reason}`,
       );
@@ -908,7 +1024,7 @@ export async function runRollback(
   }
   if (!opts.apply) {
     for (const t of targets) t.report.outcome = "would-pass";
-    return finish(report, EXIT.OK);
+    return done(EXIT.OK);
   }
   // Phase B
   for (const t of targets) {
@@ -921,9 +1037,14 @@ export async function runRollback(
       t.report.outcome = "stop";
       t.report.detail = g.detail;
       if (g.kind === "skip") t.report.skip_reason = g.reason;
-      return finish(report, EXIT.STOPPED_NO_WRITE, `${t.host.id}: ${g.detail}`);
+      return done(EXIT.STOPPED_NO_WRITE, `${t.host.id}: ${g.detail}`);
     }
     const baseline = mainServicePids(g.status);
+    if (engine.recordFailure) {
+      t.report.outcome = "stop";
+      t.report.detail = `record failure before R1: ${engine.recordFailure}`;
+      return done(EXIT.RECORD_INTEGRITY, t.report.detail);
+    }
     t.report.w1_attempted = true;
     const rb = await engine.rollback(
       t.host,
@@ -939,9 +1060,9 @@ export async function runRollback(
     }
     t.report.outcome = rb.outcome;
     t.report.detail = rb.detail;
-    return finish(report, rb.exit, `${t.host.id}: ${rb.detail}`);
+    return done(rb.exit, `${t.host.id}: ${rb.detail}`);
   }
-  return finish(report, EXIT.OK);
+  return done(EXIT.OK);
 }
 
 // The forward manifest that a later --rollback reads.

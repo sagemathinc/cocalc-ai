@@ -88,11 +88,13 @@ export async function checkWithRereads({
   label: string;
 }): Promise<CheckOutcome> {
   const start = deps.now();
-  let lastObservable = false;
+  let anyObservable = false;
   for (let k = 0; ; k++) {
     if (k > 0) {
       if (deps.now() - start + intervalMs > timeoutMs) {
-        return lastObservable
+        // "unobservable" only when NO read in the loop was observable; a
+        // lifecycle that was readable and then vanished is a timeout failure.
+        return anyObservable
           ? {
               kind: "fail",
               why: "timeout",
@@ -116,8 +118,9 @@ export async function checkWithRereads({
       };
     }
     deps.record(`${label}-r${k}`, { bootstrap_lifecycle: lifecycle });
-    lastObservable = lifecycleItems(lifecycle) != null;
-    if (lifecycle && lastObservable && lifecycle.summary_status === "in_sync") {
+    const observable = lifecycleItems(lifecycle) != null;
+    if (observable) anyObservable = true;
+    if (lifecycle && observable && lifecycle.summary_status === "in_sync") {
       const judged = judgeInSync(lifecycle, want);
       return judged.ok
         ? { kind: "pass", lifecycle, reads: k + 1 }

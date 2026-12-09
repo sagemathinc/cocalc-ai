@@ -4,6 +4,10 @@
  */
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { Command } from "commander";
 
@@ -11,7 +15,9 @@ import { registerHostBootstrapUpdateCommand } from "./host-bootstrap-update";
 
 const TARGET = "a".repeat(64);
 
-function harness() {
+const HOST = "00000000-0000-4000-8000-0000000000a1";
+
+function harness(hosts?: Array<{ id: string; name: string }>) {
   const hubCalls: string[] = [];
   let output: any;
   const ctx = {
@@ -45,6 +51,7 @@ function harness() {
         },
         listHosts: async () => {
           hubCalls.push("listHosts");
+          if (hosts) return hosts;
           throw new Error("no hub in this test");
         },
         waitForLro: async () => ({ status: "succeeded" }),
@@ -101,6 +108,15 @@ describe("host bootstrap-update command", () => {
       "x=active-op",
     ]);
     assert.match(out2.stop, /--expect-skip/);
+    const out3 = await h.run([
+      "--rollback",
+      "/nonexistent",
+      "--ssh-config-sha256",
+      "a",
+      "--known-hosts-sha256",
+      "b",
+    ]);
+    assert.match(out3.stop, /--ssh-config-sha256.*--known-hosts-sha256/);
     assert.deepEqual(h.hubCalls, []);
   });
 
@@ -126,6 +142,82 @@ describe("host bootstrap-update command", () => {
       2,
     );
     assert.equal((await h.run(["h1", "--reread-interval", "0"])).exit_code, 2);
+    assert.equal(
+      (await h.run(["h1", "--reread-interval", "0.0004"])).exit_code,
+      2,
+    );
+    assert.equal((await h.run(["h1", "--reread-timeout", "0.5"])).exit_code, 2);
+  });
+
+  it("checks every helper-read pin before any write: template, config and known_hosts each refuse with exit 2", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-update-ssh-"));
+    const known = path.join(dir, "known_hosts");
+    fs.writeFileSync(known, "pinned-alias ssh-ed25519 AAAAexample\n");
+    const knownSha = createHash("sha256")
+      .update(fs.readFileSync(known))
+      .digest("hex");
+    const writeConfig = (name: string, text: string) => {
+      const file = path.join(dir, name);
+      fs.writeFileSync(file, text);
+      return { file, sha: createHash("sha256").update(text).digest("hex") };
+    };
+    const good = writeConfig(
+      "good",
+      `Host alias-${HOST}\n  User ops\n  UserKnownHostsFile ${known}\n`,
+    );
+    const included = writeConfig(
+      "included",
+      `Include /etc/ssh/other\nHost alias-${HOST}\n  User ops\n  UserKnownHostsFile ${known}\n`,
+    );
+    const common = (
+      cfg: { file: string; sha: string },
+      knownHostsSha: string,
+      alias = "alias-{host_id}",
+    ) => [
+      HOST,
+      "--desired-version",
+      TARGET,
+      "--expect-helper-schema",
+      "s",
+      "--verify-helper-ssh",
+      "--ssh-config",
+      cfg.file,
+      "--ssh-config-sha256",
+      cfg.sha,
+      "--known-hosts-sha256",
+      knownHostsSha,
+      "--ssh-alias",
+      alias,
+    ];
+    const cases: Array<[string, string[], string[]]> = [
+      ["bad template", common(good, knownSha, "-oProxyCommand={host_id}"), []],
+      ["Include in the config", common(included, knownSha), ["listHosts"]],
+      ["known_hosts pin mismatch", common(good, "0".repeat(64)), ["listHosts"]],
+    ];
+    for (const [label, args, expectedCalls] of cases) {
+      const h = harness([{ id: HOST, name: "h" }]);
+      const out = await h.run(args);
+      assert.equal(out.exit_code, 2, label);
+      assert.deepEqual(h.hubCalls, expectedCalls, label);
+    }
+  });
+
+  it("refuses --apply with a --timeout shorter than a reconcile", async () => {
+    const h = harness();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-update-rec-"));
+    const out = await h.run([
+      HOST,
+      "--desired-version",
+      TARGET,
+      "--expect-helper-schema",
+      "s",
+      "--apply",
+      "--record-dir",
+      path.join(dir, "run"),
+    ]);
+    assert.equal(out.exit_code, 2);
+    assert.match(out.stop, /--timeout/);
+    assert.deepEqual(h.hubCalls, []);
   });
 
   it("refuses a run whose admin host list cannot be read (never a stub)", async () => {

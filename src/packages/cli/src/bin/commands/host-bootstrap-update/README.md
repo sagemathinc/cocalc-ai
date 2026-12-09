@@ -74,6 +74,11 @@ A SKIP stops the run unless it is listed in advance with its exact reason:
 The same host skipping for any other reason stops the run, and an expectation
 that is never used is an error.
 
+## Without the project-host gate
+
+Off production, the project-host inputs are optional. When they are not given,
+the gate is not evaluated and the report carries a loud `NO PH GATE` warning.
+
 ## Production
 
 A run is production unless `--non-production` is given **and** the API origin
@@ -89,6 +94,23 @@ worktree). Every read and write is one JSON file, created once and made
 read-only; a manifest and `SHA256SUMS` are written and verified at the end.
 Records contain host ids and account ids: keep them private and never commit
 them.
+
+The manifest records the tool version, the full argv, the start and end
+times, and per host the outcome, whether a write was attempted, the rollback
+value and the pre-state. The helper read's raw ssh result (exit code, stdout,
+stderr; never the config or keys) is recorded here and not printed.
+
+A record that cannot be written never skips the pid check or a stop: the
+failure is latched, no further write is made, and the failure is reported.
+Exit precedence: after a host write, the safety outcome (4, 5 or 7) stands and
+the record problem is reported with it; before any write, or after an
+otherwise successful run, a record problem is exit 6.
+
+`SHA256SUMS` protects against accidental change only: whoever owns the
+directory can rewrite it. If the command stops on an internal error (exit 5),
+the directory is not finalized (no manifest or `SHA256SUMS`), so `--rollback`
+cannot use it; recover by hand from the per-step records, which name every
+read and write in order.
 
 ## Rollback from records
 
@@ -115,8 +137,14 @@ only keeps the read narrow:
 - the ssh config and its known_hosts file are pinned by sha256;
 - configs with `Include`, `Match`, global options or several matching blocks
   are refused, so exactly one `Host` block applies;
-- ssh runs without a shell, with `BatchMode=yes`,
-  `StrictHostKeyChecking=yes` and a fixed remote command;
+- the Host block may use only an allowlist of keywords (HostName, User, Port,
+  IdentityFile, IdentitiesOnly, UserKnownHostsFile, StrictHostKeyChecking,
+  HostKeyAlias, ProxyCommand and a few connection settings); anything else,
+  such as KnownHostsCommand, LocalCommand, ProxyJump or ControlMaster, is refused;
+- every pin is checked before any write; a failed pin refuses the run (exit 2);
+- `/usr/bin/ssh` runs with no local shell, with `BatchMode=yes`,
+  `StrictHostKeyChecking=yes`, `GlobalKnownHostsFile=/dev/null` and a fixed
+  remote command;
 - a pinned config may contain a `ProxyCommand`; it is accepted as reviewed
   operator config because the sha pin covers the whole file.
 
@@ -130,19 +158,22 @@ An unreadable `RUNTIME_USER` line is NOT OBSERVED.
   overrides the deployment row and is not visible to this command; the
   post-check is what proves the result.
 - Hosts are handled strictly one after another.
+- Reconcile waits use the global `--timeout` (default 10 minutes); `--apply`
+  refuses a timeout under 180 seconds, because a helpers reconcile takes about
+  two minutes.
 
 ## Exit status
 
-| code | meaning                                                           |
-| ---- | ----------------------------------------------------------------- |
-| 0    | every host passed (or would pass, in a dry run)                   |
-| 1    | usage or internal error before the run started                    |
-| 2    | refused before any write                                          |
-| 3    | stopped with no write on the stopping host                        |
-| 4    | FAIL with ROLLBACK OK (the forward change still failed)           |
-| 5    | ROLLBACK FAILED, a stop after a write, or a main-service restart  |
-| 6    | record-integrity failure                                          |
-| 7    | ROLLBACK APPLIED, NOT OBSERVABLE                                  |
-| 8    | every host passed, but the requested helper read was not observed |
+| code | meaning                                                                                                        |
+| ---- | -------------------------------------------------------------------------------------------------------------- |
+| 0    | every host passed (or would pass, in a dry run); with --rollback: every host was restored to its pre-state     |
+| 1    | CLI startup or login failure, before this command ran                                                          |
+| 2    | refused before any write                                                                                       |
+| 3    | stopped with no write on the stopping host                                                                     |
+| 4    | FAIL with ROLLBACK OK (the forward change still failed)                                                        |
+| 5    | ROLLBACK FAILED, a stop after a write, a main-service restart, or an internal error (writes may have happened) |
+| 6    | record-integrity failure                                                                                       |
+| 7    | ROLLBACK APPLIED, NOT OBSERVABLE                                                                               |
+| 8    | every host passed, but the requested helper read was not observed                                              |
 
 Automation must use the exit status, not the JSON contents.

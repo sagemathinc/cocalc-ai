@@ -23,6 +23,8 @@ import {
   manifestFor,
   runForward,
   runRollback,
+  exitWithRecordProblems,
+  type HelperRead,
   type RunApi,
   type RunReport,
 } from "./host-bootstrap-update/run";
@@ -33,7 +35,6 @@ import {
   parseSshOutput,
   sha256Hex,
   sshArgv,
-  type HelperVerdict,
 } from "./host-bootstrap-update/ssh-read";
 
 type Options = {
@@ -64,9 +65,18 @@ const ROLLBACK_CONFLICTS: Array<[keyof Options, string]> = [
   ["verifyHelperSsh", "--verify-helper-ssh"],
   ["sshConfig", "--ssh-config"],
   ["sshAlias", "--ssh-alias"],
+  ["sshConfigSha256", "--ssh-config-sha256"],
+  ["knownHostsSha256", "--known-hosts-sha256"],
 ];
 
 class UsageError extends Error {}
+
+// An absolute path: never an "ssh" found on PATH.
+const SSH_BINARY = "/usr/bin/ssh";
+// Waits for a reconcile use the CLI's --timeout; a helpers reconcile took
+// about 2 minutes in practice, so a shorter timeout would only produce
+// W2-timeout stops.
+const MIN_APPLY_TIMEOUT_MS = 180_000;
 
 function seconds(
   value: string | undefined,
@@ -75,8 +85,8 @@ function seconds(
 ): number {
   if (value == null) return fallback * 1000;
   const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0 || n > 3600) {
-    throw new UsageError(`${flag} must be a number of seconds in (0, 3600]`);
+  if (!Number.isFinite(n) || n < 1 || n > 3600) {
+    throw new UsageError(`${flag} must be a number of seconds in [1, 3600]`);
   }
   return Math.round(n * 1000);
 }
@@ -134,44 +144,83 @@ function makeHelperVerifier(opts: Options) {
   if (sha256Hex(configText) !== opts.sshConfigSha256.toLowerCase()) {
     throw new UsageError("--ssh-config does not match --ssh-config-sha256");
   }
-  return async (
+  try {
+    // validates the template's charset and placeholder with a synthetic id
+    buildAlias(opts.sshAlias, "00000000-0000-4000-8000-000000000000");
+  } catch (error) {
+    throw new UsageError(`${(error as any)?.message ?? error}`);
+  }
+  // Every pin, for one resolved host. Run before any write (preflight) and
+  // again right before the read.
+  const pins = (
     hostId: string,
-    bootstrapPy: Buffer,
-  ): Promise<HelperVerdict> => {
-    const alias = buildAlias(opts.sshAlias!, hostId);
+  ): { ok: true; alias: string } | { ok: false; reason: string } => {
+    let alias: string;
+    try {
+      alias = buildAlias(opts.sshAlias!, hostId);
+    } catch (error) {
+      return { ok: false, reason: `${(error as any)?.message ?? error}` };
+    }
     const config = checkSshConfig(configText.toString("utf8"), alias);
-    if (!config.ok) return { result: "not-observed", reason: config.reason };
+    if (!config.ok) return { ok: false, reason: config.reason };
     let known: Buffer;
     try {
       known = fs.readFileSync(config.knownHostsFile);
     } catch {
-      return {
-        result: "not-observed",
-        reason: "the pinned known_hosts file is unreadable",
-      };
+      return { ok: false, reason: "the pinned known_hosts file is unreadable" };
     }
     if (sha256Hex(known) !== opts.knownHostsSha256!.toLowerCase()) {
       return {
-        result: "not-observed",
+        ok: false,
         reason: "known_hosts does not match --known-hosts-sha256",
       };
     }
-    const run = spawnSync("ssh", sshArgv(opts.sshConfig!, alias), {
+    return { ok: true, alias };
+  };
+  const preflight = (hostId: string): string | null => {
+    const checked = pins(hostId);
+    return checked.ok ? null : checked.reason;
+  };
+  const verify = async (
+    hostId: string,
+    bootstrapPy: Buffer,
+  ): Promise<HelperRead> => {
+    const checked = pins(hostId);
+    if (!checked.ok) {
+      return { verdict: { result: "not-observed", reason: checked.reason } };
+    }
+    const alias = checked.alias;
+    const run = spawnSync(SSH_BINARY, sshArgv(opts.sshConfig!, alias), {
       shell: false,
       encoding: "utf8",
       timeout: 120_000,
     });
+    const raw = {
+      exit_code: run.status,
+      stdout: `${run.stdout ?? ""}`,
+      stderr: `${run.stderr ?? ""}`,
+    };
     if (run.error || run.status !== 0) {
       return {
-        result: "not-observed",
-        reason: `ssh exited ${run.status ?? "?"}${run.error ? `: ${run.error.message}` : ""}`,
+        verdict: {
+          result: "not-observed",
+          reason: `ssh exited ${run.status ?? "?"}${run.error ? `: ${run.error.message}` : ""}`,
+        },
+        raw,
       };
     }
     const text = bootstrapPy.toString("utf8");
-    return judgeHelper(parseSshOutput(run.stdout ?? ""), (runtimeUser, allow) =>
-      expectedHelperSha(text, { runtimeUser, allowLoopbackRusticRest: allow }),
-    );
+    return {
+      verdict: judgeHelper(parseSshOutput(raw.stdout), (runtimeUser, allow) =>
+        expectedHelperSha(text, {
+          runtimeUser,
+          allowLoopbackRusticRest: allow,
+        }),
+      ),
+      raw,
+    };
   };
+  return { preflight, verify };
 }
 
 export function registerHostBootstrapUpdateCommand({
@@ -247,13 +296,15 @@ Exit status:
 ${Object.entries(EXIT_MEANING)
   .map(([code, meaning]) => `  ${code}  ${meaning}`)
   .join("\n")}
-  1  usage or internal error before the run started
+  1  CLI startup or login failure (before this command ran)
 
 The command never calls host deploy rollback (a full reconcile that restarts
 project-host), software deploy, or resume-default. A host without exactly one
 host-scope bootstrap-environment row is skipped. Production is assumed unless
---non-production is given for an allowlisted API origin. Records hold host
-ids and account ids: keep --record-dir private and never commit it.
+--non-production is given for an allowlisted API origin. Reconcile waits use
+the global --timeout (default 10 minutes); --apply needs at least 180 seconds.
+Records hold host ids and account ids: keep --record-dir private and never
+commit it. See README.md next to the command's source for the full procedure.
 `,
     )
     .action(async (positional: string[], opts: Options, command: Command) => {
@@ -264,7 +315,10 @@ ids and account ids: keep --record-dir private and never commit it.
         const mode = opts.rollback ? "rollback" : "forward";
         const apply = opts.apply === true;
         try {
-          report = await runCommand(ctx, positional, opts);
+          let root: Command = command;
+          while (root.parent) root = root.parent;
+          const toolVersion = `${root.version() ?? "unknown"}`;
+          report = await runCommand(ctx, positional, opts, toolVersion);
         } catch (error) {
           report = refused(mode, apply, `${(error as any)?.message ?? error}`);
           if (!(error instanceof UsageError)) {
@@ -281,11 +335,19 @@ ids and account ids: keep --record-dir private and never commit it.
     ctx: any,
     positional: string[],
     opts: Options,
+    toolVersion: string,
   ): Promise<RunReport> {
     const apply = opts.apply === true;
     const mode = opts.rollback ? "rollback" : "forward";
     if (apply && !opts.recordDir) {
       return refused(mode, apply, "--apply requires --record-dir");
+    }
+    if (apply && !(ctx.timeoutMs >= MIN_APPLY_TIMEOUT_MS)) {
+      return refused(
+        mode,
+        apply,
+        `--apply needs --timeout of at least ${MIN_APPLY_TIMEOUT_MS / 1000}s (reconcile waits use it)`,
+      );
     }
     if (opts.rollback) {
       const conflicts = ROLLBACK_CONFLICTS.filter(
@@ -331,6 +393,7 @@ ids and account ids: keep --record-dir private and never commit it.
     let hosts: string[] = [];
     let expectSkips: Array<{ host: string; reason: string }> = [];
     let verifyHelper: RunApi["verifyHelper"];
+    let preflightHelper: RunApi["preflightHelper"];
     try {
       rereadIntervalMs = seconds(opts.rereadInterval, 15, "--reread-interval");
       rereadTimeoutMs = seconds(opts.rereadTimeout, 120, "--reread-timeout");
@@ -343,7 +406,9 @@ ids and account ids: keep --record-dir private and never commit it.
               "--verify-helper-ssh takes exactly one host and no --batch",
             );
           }
-          verifyHelper = makeHelperVerifier(opts);
+          const helper = makeHelperVerifier(opts);
+          verifyHelper = helper.verify;
+          preflightHelper = helper.preflight;
         }
       }
     } catch (error) {
@@ -403,6 +468,7 @@ ids and account ids: keep --record-dir private and never commit it.
       },
       fetchArtifact: (url, init) => fetch(url, init) as any,
       verifyHelper,
+      preflightHelper,
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       now: () => Date.now(),
     };
@@ -447,21 +513,27 @@ ids and account ids: keep --record-dir private and never commit it.
     }
     (report as any).production_reason = production.reason;
     if (recordDir) {
-      const verified = recordDir.finalize({
-        ...manifestFor(report),
-        started_at: startedAt,
-        finished_at: new Date().toISOString(),
-        rollback_input: opts.rollback,
-      });
+      let problems: string[];
+      try {
+        problems = recordDir.finalize({
+          ...manifestFor(report),
+          tool_version: toolVersion,
+          argv: process.argv,
+          started_at: startedAt,
+          finished_at: new Date().toISOString(),
+          rollback_input: opts.rollback,
+        }).problems;
+      } catch (error) {
+        problems = [`finalize failed: ${(error as any)?.message ?? error}`];
+      }
       (report as any).record_dir = recordDir.dir;
-      if (!verified.ok) {
-        (report as any).record_problems = verified.problems;
-        if (
-          report.exit_code === EXIT.OK ||
-          report.exit_code === EXIT.HELPER_NOT_OBSERVED
-        ) {
-          report.exit_code = EXIT.RECORD_INTEGRITY;
-          report.exit_meaning = EXIT_MEANING[EXIT.RECORD_INTEGRITY];
+      if (problems.length > 0) {
+        // keep the detailed report; apply the documented exit precedence
+        (report as any).record_problems = problems;
+        const exit = exitWithRecordProblems(report.exit_code, false);
+        if (exit !== report.exit_code) {
+          report.exit_code = exit;
+          report.exit_meaning = EXIT_MEANING[exit];
         }
       }
     }

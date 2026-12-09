@@ -9,7 +9,14 @@ import { describe, it } from "node:test";
 
 import type { FetchLike } from "./artifact";
 import { OpFailedError } from "./errors";
-import { EXIT, manifestFor, runForward, runRollback, type RunApi } from "./run";
+import {
+  EXIT,
+  exitWithRecordProblems,
+  manifestFor,
+  runForward,
+  runRollback,
+  type RunApi,
+} from "./run";
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const BODY = {
@@ -602,6 +609,23 @@ describe("forward run: writes, checks and rollback", () => {
     ]);
   });
 
+  it("a lifecycle that was readable during R3 and then vanished is ROLLBACK FAILED, not 7", async () => {
+    const h = harness([{ id: A }], {
+      reconcile: (host, n) => {
+        if (n === 2) {
+          host.lifecycleQueue = [
+            { ...realLifecycle(host, "reconciling") },
+            ...Array.from({ length: 30 }, () => null),
+          ];
+        }
+        return { status: "succeeded" };
+      },
+    });
+    const out = await runForward(h.api, { ...base, hosts: [A] });
+    assert.equal(out.exit_code, EXIT.STOP_AFTER_WRITE);
+    assert.equal(out.hosts[0].outcome, "rollback-failed");
+  });
+
   it("a pid change at the final P after a restore is exit 5", async () => {
     const h = harness([{ id: A }], {
       reconcile: (host, n) => {
@@ -648,12 +672,33 @@ describe("forward run: writes, checks and rollback", () => {
 });
 
 describe("forward run: helper read", () => {
+  it("refuses before any write when the helper read's pins fail (or no preflight exists)", async () => {
+    const h = harness([{ id: A }]);
+    h.api.verifyHelper = async () => ({
+      verdict: { result: "verified", expected: "x", rule: "row" },
+    });
+    h.api.preflightHelper = () =>
+      "known_hosts does not match --known-hosts-sha256";
+    const out = await runForward(h.api, { ...base, hosts: [A] });
+    assert.equal(out.exit_code, EXIT.REFUSED);
+    assert.match(out.stop ?? "", /preflight failed/);
+    assert.deepEqual(h.writes(), []);
+    const h2 = harness([{ id: A }]);
+    h2.api.verifyHelper = async () => ({
+      verdict: { result: "verified", expected: "x", rule: "row" },
+    });
+    assert.equal(
+      (await runForward(h2.api, { ...base, hosts: [A] })).exit_code,
+      EXIT.REFUSED,
+    );
+    assert.deepEqual(h2.writes(), []);
+  });
+
   it("refuses --verify-helper-ssh with more than one host", async () => {
     const h = harness([{ id: A }, { id: B }]);
+    h.api.preflightHelper = () => null;
     h.api.verifyHelper = async () => ({
-      result: "verified",
-      expected: "x",
-      rule: "row",
+      verdict: { result: "verified", expected: "x", rule: "row" },
     });
     const out = await runForward(h.api, { ...base, hosts: [A, B] });
     assert.equal(out.exit_code, EXIT.REFUSED);
@@ -661,19 +706,18 @@ describe("forward run: helper read", () => {
 
   it("a NOT OBSERVED helper read passes with exit 8; a mismatch rolls back", async () => {
     const h = harness([{ id: A }]);
+    h.api.preflightHelper = () => null;
     h.api.verifyHelper = async () => ({
-      result: "not-observed",
-      reason: "ssh exited 255",
+      verdict: { result: "not-observed", reason: "ssh exited 255" },
     });
     assert.equal(
       (await runForward(h.api, { ...base, hosts: [A] })).exit_code,
       EXIT.HELPER_NOT_OBSERVED,
     );
     const h2 = harness([{ id: A }]);
+    h2.api.preflightHelper = () => null;
     h2.api.verifyHelper = async () => ({
-      result: "mismatch",
-      expected: ["x"],
-      observed: "y",
+      verdict: { result: "mismatch", expected: ["x"], observed: "y" },
     });
     const out2 = await runForward(h2.api, { ...base, hosts: [A] });
     assert.equal(out2.exit_code, EXIT.FAIL_ROLLBACK_OK, out2.stop);
@@ -761,5 +805,143 @@ describe("rollback mode", () => {
       (await runRollback(h.api, { ...rb, manifest: noWrite })).exit_code,
       EXIT.REFUSED,
     );
+  });
+});
+
+describe("records, warnings and report shape", () => {
+  function capturing(throwWhen?: (name: string) => boolean) {
+    const names: string[] = [];
+    const data = new Map<string, any>();
+    let throwing = false;
+    return {
+      names,
+      data,
+      recorder: {
+        write: (name: string, value: unknown) => {
+          if (throwing || throwWhen?.(name)) {
+            throwing = true;
+            throw new Error("disk full");
+          }
+          if (names.includes(name)) throw new Error(`duplicate record ${name}`);
+          names.push(name);
+          data.set(name, value);
+        },
+      },
+    };
+  }
+
+  it("a record failure right after W1 still runs P, stops before W2 and reports it: exit 5", async () => {
+    const h = harness([{ id: A }]);
+    const rec = capturing((name) => name.endsWith("-w1-set"));
+    const out = await runForward(h.api, {
+      ...base,
+      hosts: [A],
+      recorder: rec.recorder,
+    });
+    assert.equal(out.exit_code, EXIT.STOP_AFTER_WRITE);
+    assert.match(out.record_failure ?? "", /disk full/);
+    assert.deepEqual(h.writes(), [`SET:a1:${TARGET.slice(0, 6)}`]);
+    const after = h.calls.slice(
+      h.calls.indexOf(`SET:a1:${TARGET.slice(0, 6)}`) + 1,
+    );
+    assert.deepEqual(after, ["ds:a1"]);
+    assert.equal(out.hosts[0].pid_checks?.length, 1);
+  });
+
+  it("a record failure before any write is exit 6 with zero writes", async () => {
+    const h = harness([{ id: A }]);
+    const rec = capturing((name) => name.endsWith("-a-ds"));
+    const out = await runForward(h.api, {
+      ...base,
+      hosts: [A],
+      recorder: rec.recorder,
+    });
+    assert.equal(out.exit_code, EXIT.RECORD_INTEGRITY);
+    assert.deepEqual(h.writes(), []);
+  });
+
+  it("defines exit precedence: after a write 4/5/7 stand, otherwise a record problem is 6", () => {
+    for (const exit of [
+      EXIT.FAIL_ROLLBACK_OK,
+      EXIT.STOP_AFTER_WRITE,
+      EXIT.ROLLBACK_APPLIED_NOT_OBSERVABLE,
+    ]) {
+      assert.equal(exitWithRecordProblems(exit, false), exit);
+    }
+    for (const exit of [
+      EXIT.OK,
+      EXIT.HELPER_NOT_OBSERVED,
+      EXIT.REFUSED,
+      EXIT.STOPPED_NO_WRITE,
+    ]) {
+      assert.equal(exitWithRecordProblems(exit, false), EXIT.RECORD_INTEGRITY);
+      assert.equal(exitWithRecordProblems(exit, true), exit);
+    }
+  });
+
+  it("records the raw ssh result privately and keeps it out of the report", async () => {
+    const h = harness([{ id: A }]);
+    h.api.preflightHelper = () => null;
+    h.api.verifyHelper = async () => ({
+      verdict: { result: "verified", expected: "x", rule: "row" },
+      raw: { exit_code: 0, stdout: "out", stderr: "err" },
+    });
+    const rec = capturing();
+    const out = await runForward(h.api, {
+      ...base,
+      hosts: [A],
+      recorder: rec.recorder,
+    });
+    assert.equal(out.exit_code, EXIT.OK, out.stop);
+    const name = rec.names.find((n) => n.endsWith("-ssh-post"))!;
+    assert.deepEqual(Object.keys(rec.data.get(name).raw).sort(), [
+      "exit_code",
+      "stderr",
+      "stdout",
+    ]);
+    assert.equal((out.hosts[0].helper as any).raw, undefined);
+  });
+
+  it("uses full host ids in record names, so hosts that share a prefix never collide", async () => {
+    const A2 = "00000000-0000-4000-8000-0000000000a2";
+    const h = harness([{ id: A }, { id: A2 }]);
+    const rec = capturing();
+    const out = await runForward(h.api, {
+      ...base,
+      hosts: [A, A2],
+      recorder: rec.recorder,
+    });
+    assert.equal(out.exit_code, EXIT.OK, out.stop);
+    assert.equal(out.record_failure, undefined);
+    assert.ok(rec.names.some((n) => n.startsWith(`${A2}-`)));
+  });
+
+  it("warns loudly when the project-host gate is not supplied", async () => {
+    const h = harness([{ id: A }]);
+    const out = await runForward(h.api, {
+      ...base,
+      production: false,
+      requireProjectHost: undefined,
+      apply: false,
+      hosts: [A],
+    });
+    assert.match((out.warnings ?? []).join(" "), /NO PH GATE/);
+  });
+
+  it("standalone rollback: one observable host and one unobservable host write nothing (exit 3)", async () => {
+    const B2 = B;
+    const h = harness([{ id: A }, { id: B2 }]);
+    const forward = await runForward(h.api, { ...base, hosts: [A, B2] });
+    assert.equal(forward.exit_code, EXIT.OK, forward.stop);
+    h.hosts.get(B2)!.lifecycleQueue = [null];
+    h.calls.length = 0;
+    const out = await runRollback(h.api, {
+      ...base,
+      reason: "rb",
+      manifest: manifestFor(forward),
+    });
+    assert.equal(out.exit_code, EXIT.STOPPED_NO_WRITE);
+    assert.equal(out.hosts[1].skip_reason, "lifecycle-unobservable");
+    assert.deepEqual(h.writes(), []);
   });
 });
