@@ -9745,6 +9745,149 @@ enter_project_launcher 11111111-1111-4111-8111-111111111111 $$
             self.assertRegex(pool_max, r"^[1-9][0-9]*$")
             self.assertRegex((pool / "memory.high").read_text().strip(), r"^[1-9][0-9]*$")
 
+    def test_shared_cgroup_lock_holders_set_the_pool_memory_limit_exclusively(self) -> None:
+        """Storage-worker attach and the project start verbs share the host's
+        cgroup lock (attach-prepared-project-runtime takes none). Setting the
+        pool's memory limit writes global cgroup state, so each of them must
+        do it only under the exclusive lock, once, even when two find it unset
+        at the same time. Runs the real pool memory limit code."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = self.rendered_storage_wrapper(tmpdir)
+
+            def function(name):
+                return f"{name}() {{" + script.split(f"\n{name}() {{", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+
+            def verb(name):
+                body = script.split(f"\n  {name})\n", 1)[1].split("\n    ;;", 1)[0]
+                return f"run_verb() {{\n{body}\n}}\n"
+
+            lock_path = Path(tmpdir) / "project-cgroups.lock"
+            locks = "".join(
+                function(name).replace("/run/lock/cocalc-project-cgroups.lock", str(lock_path))
+                for name in (
+                    "acquire_project_cgroup_shared_lock",
+                    "acquire_project_cgroup_lock",
+                    "acquire_project_storage_cgroup_shared_lock",
+                    "acquire_project_storage_cgroup_lock",
+                    "release_project_lock",
+                )
+            )
+            constants = "".join(
+                line + "\n"
+                for line in script.splitlines()
+                if line.startswith(("PROJECT_POOL_MEMORY_RESERVE_DYNAMIC_", "MIN_PROJECT_POOL_MEMORY_MB="))
+            )
+            self.assertNotIn("__", constants)
+            pool_limit = constants + "".join(
+                function(name)
+                for name in (
+                    "configure_default_project_pool_memory_limit",
+                    "require_finite_project_pool_memory_max",
+                    "project_pool_memory_max_finite",
+                    "valid_positive_cgroup_limit",
+                )
+            )
+            log = Path(tmpdir) / "log"
+            pool = Path(tmpdir) / "pool"
+            pool.mkdir()
+            leaf = Path(tmpdir) / "leaf"
+            leaf.mkdir()
+            project = "11111111-1111-4111-8111-111111111111"
+            args = " ".join(["1"] * 9)
+            targets = {
+                "storage-worker attach": (
+                    function("attach_storage_worker_to_project"),
+                    "attach_storage_worker_to_project /mnt/cocalc/project-x",
+                ),
+                "prepare-project-cgroup": (
+                    verb("prepare-project-cgroup"),
+                    f"run_verb {project} $$ {args} standard",
+                ),
+                "prepare-project-startup-runtime-cgroup": (
+                    verb("prepare-project-startup-runtime-cgroup"),
+                    f"run_verb {project} $$ {args} standard 100",
+                ),
+                "attach-prepared-project-runtime": (
+                    verb("attach-prepared-project-runtime"),
+                    f"run_verb {project} -",
+                ),
+            }
+
+            def harness(code, call):
+                return f"""
+set -euo pipefail
+PROJECT_CGROUP_LOCK_WAIT_SECONDS=5
+PROJECT_STORAGE_CGROUP_LOCK_WAIT_SECONDS=5
+PROJECT_STARTUP_CGROUP_CPU_WEIGHT=100
+LOG={json.dumps(str(log))}
+LOCK_PATH={json.dumps(str(lock_path))}
+LEAF={json.dumps(str(leaf))}
+PROJECT_POOL_CGROUP_DEFAULT={json.dumps(str(pool))}
+PROJECT_IO_CLASS_STATE_DIR={json.dumps(str(Path(tmpdir) / "io-class"))}
+deny() {{ printf 'SECURITY_DENY code=%s detail=%s\\n' "$1" "$2" >&2; exit 2; }}
+# A pass-through probe, not a stub: the real pool memory limit code reads
+# MemTotal with awk just before it writes the limit. Record whether the
+# exclusive lock is held at that point, then run the real awk.
+awk() {{
+  if flock -n -s "$LOCK_PATH" true; then echo "pool-limit-write-NOT-EXCLUSIVE" >> "$LOG";
+  else echo "pool-limit-write-exclusive" >> "$LOG"; fi
+  command awk "$@"
+}}
+# Per-project leaf work and process checks are not under test here.
+is_project_uuid() {{ return 0; }}
+require_runtime_owned_pid() {{ :; }}
+require_live_pid() {{ :; }}
+project_id_from_delete_root() {{ printf '%s\\n' {project}; }}
+project_cgroup() {{ printf '%s\\n' "$LEAF"; }}
+project_startup_runtime_cgroup() {{ printf '%s\\n' "$LEAF/startup"; }}
+project_cgroup_has_processes() {{ return 1; }}
+project_pool_hierarchy_ready() {{ return 0; }}
+project_startup_cgroup_ready() {{ return 0; }}
+configure_project_pool_hierarchy() {{ echo configure >> "$LOG"; }}
+configure_project_cgroup() {{ mkdir -p "$1"; }}
+configure_project_startup_runtime_leaf() {{ mkdir -p "$1"; }}
+set_project_oom_score_adj() {{ :; }}
+verify_project_pid_in_pool() {{ return 0; }}
+verify_project_pid_in_startup_runtime() {{ :; }}
+reserve_project_startup_io_capacity() {{ :; }}
+ensure_project_network_rule() {{ :; }}
+find_project_conmon_pids() {{ :; }}
+{locks}{pool_limit}{code}
+{call}
+echo "done" >> "$LOG"
+"""
+
+            for name, (code, call) in targets.items():
+                with self.subTest(name):
+                    # Unset limit, two at once: set once, exclusively.
+                    log.write_text("")
+                    (pool / "memory.max").write_text("max\n")
+                    (pool / "memory.high").write_text("max\n")
+                    procs = [
+                        subprocess.Popen(["bash", "-c", harness(code, call)], stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True)
+                        for _ in range(2)
+                    ]
+                    for proc in procs:
+                        _out, err = proc.communicate(timeout=20)
+                        self.assertEqual(proc.returncode, 0, err)
+                    text = log.read_text()
+                    self.assertEqual(text.count("done"), 2, text)
+                    self.assertEqual(text.count("pool-limit-write-exclusive"), 1, text)
+                    self.assertNotIn("pool-limit-write-NOT-EXCLUSIVE", text)
+                    # The hierarchy is ready: only the limit is set, no repair.
+                    self.assertNotIn("configure", text)
+                    self.assertRegex((pool / "memory.max").read_text().strip(), r"^[1-9][0-9]*$")
+                    self.assertRegex((pool / "memory.high").read_text().strip(), r"^[1-9][0-9]*$")
+
+                    # Finite limit: nothing is written and no repair happens.
+                    log.write_text("")
+                    [proc] = [subprocess.Popen(["bash", "-c", harness(code, call)], stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, text=True)]
+                    _out, err = proc.communicate(timeout=20)
+                    self.assertEqual(proc.returncode, 0, err)
+                    self.assertEqual(log.read_text(), "done\n")
+
     def test_storage_wrapper_uses_xattr_overlay_mounts_and_project_rustic_commands(
         self,
     ) -> None:
@@ -10468,7 +10611,7 @@ reserve_project_startup_io_capacity
                 storage_attach_body,
             )
             self.assertIn(
-                'if project_pool_hierarchy_ready && [ -d "$target" ]; then',
+                'if project_pool_hierarchy_ready && project_pool_memory_max_finite && [ -d "$target" ]; then',
                 storage_attach_body,
             )
             self.assertLess(
@@ -10504,7 +10647,8 @@ PROJECT_IO_CLASS_STATE_DIR={json.dumps(str(Path(tmpdir) / "io-class"))}
 project_id_from_delete_root() {{ printf '%s\n' test-project; }}
 project_cgroup() {{ printf '%s\n' "$CGROUP_DIR"; }}
 project_pool_hierarchy_ready() {{ return 0; }}
-require_finite_project_pool_memory_max() {{ :; }}
+project_pool_memory_max_finite() {{ return 0; }}
+require_finite_project_pool_memory_max() {{ return 99; }}
 configure_project_pool_hierarchy() {{ return 99; }}
 configure_project_cgroup() {{ return 99; }}
 acquire_project_cgroup_lock() {{
