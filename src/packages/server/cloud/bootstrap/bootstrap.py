@@ -11913,6 +11913,12 @@ PROJECT_STARTUP_CGROUP_LOCK_WAIT_SECONDS="120"
 # recovered host is reconciling its cgroup hierarchy. Existing project cgroups
 # only need a shared lock, but repair must tolerate that bounded maintenance.
 PROJECT_STORAGE_CGROUP_LOCK_WAIT_SECONDS="120"
+# Every podman exec into a project (agent harnesses, their pre-turn checks,
+# Codex, the shared browser) enters the project's cgroup first. Many can run at
+# once on a busy host, so they share the lock; the wait covers a bounded
+# exclusive holder (a start, a cleanup, one project's I/O reconcile) and stays
+# below the callers' own exec timeouts.
+PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS="10"
 PROJECT_IO_RESERVATION_LOCK="/run/lock/cocalc-project-io-reservation.lock"
 PROJECT_IO_NORMAL_LIMITS_SNAPSHOT="/run/cocalc-project-pool-normal-io.max"
 PROJECT_IO_PRESSURE_MODE_STATE="/run/cocalc-project-pool-pressure-mode"
@@ -12127,6 +12133,20 @@ acquire_project_startup_cgroup_shared_lock() {
   exec 9>/run/lock/cocalc-project-cgroups.lock
   if ! flock -s -w "$PROJECT_STARTUP_CGROUP_LOCK_WAIT_SECONDS" 9; then
     deny "project-cgroup-lock-timeout" "$PROJECT_STARTUP_CGROUP_LOCK_WAIT_SECONDS"
+  fi
+}
+
+acquire_project_exec_cgroup_shared_lock() {
+  exec 9>/run/lock/cocalc-project-cgroups.lock
+  if ! flock -s -w "$PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS" 9; then
+    deny "project-cgroup-lock-timeout" "$PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS"
+  fi
+}
+
+acquire_project_exec_cgroup_lock() {
+  exec 9>/run/lock/cocalc-project-cgroups.lock
+  if ! flock -x -w "$PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS" 9; then
+    deny "project-cgroup-lock-timeout" "$PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS"
   fi
 }
 
@@ -13108,6 +13128,31 @@ attach_project_launcher() {
   [ -d "$target" ] || target="$PROJECT_POOL_CGROUP_DEFAULT"
   printf '%s\n' "$pid" > "${target}/cgroup.procs"
   printf '%s\n' "$PROJECT_PROCESS_OOM_SCORE_ADJ" > "/proc/${pid}/oom_score_adj"
+}
+
+enter_project_launcher() {
+  local project_id="$1" pid="$2"
+  # Moving a launcher into its project's cgroup does not change the
+  # hierarchy, so concurrent execs share the global cgroup lock (exclusive
+  # holders, which do change it, still wait for them and vice versa).
+  acquire_project_exec_cgroup_shared_lock
+  if project_pool_hierarchy_ready; then
+    require_finite_project_pool_memory_max
+    attach_project_launcher "$project_id" "$pid"
+    release_project_lock
+    return 0
+  fi
+  release_project_lock
+
+  # Repair changes shared hierarchy state. Recheck after obtaining the
+  # exclusive lock because another helper may have repaired it.
+  acquire_project_exec_cgroup_lock
+  if ! project_pool_hierarchy_ready; then
+    configure_project_pool_hierarchy
+  fi
+  require_finite_project_pool_memory_max
+  attach_project_launcher "$project_id" "$pid"
+  release_project_lock
 }
 
 bees_cgroup() {
@@ -14628,11 +14673,7 @@ case "$cmd" in
       echo "usage: cocalc-runtime-storage enter-project-cgroup <project-id> <launcher-pid>" >&2
       exit 2
     fi
-    acquire_project_cgroup_lock
-    configure_project_pool_hierarchy
-    require_finite_project_pool_memory_max
-    attach_project_launcher "$1" "$2"
-    release_project_lock
+    enter_project_launcher "$1" "$2"
     ;;
   supervise-project-job)
     if [ "$#" -ne 4 ] || ! is_project_uuid "$1" || ! is_project_uuid "$2"; then

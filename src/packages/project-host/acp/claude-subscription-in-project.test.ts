@@ -966,12 +966,63 @@ describe("launchClaudeInProject", () => {
           "",
         ),
     );
-    await expect(
-      launchClaudeInProject(binding, conversation),
-    ).rejects.toThrow(/managed settings in time/);
+    await expect(launchClaudeInProject(binding, conversation)).rejects.toThrow(
+      /managed settings in time/,
+    );
     expect(execFile).toHaveBeenCalledTimes(3);
     expect(startProviderRelaySession).not.toHaveBeenCalled();
     expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it("tries a check again when the host was too busy to enter the project's cgroup", async () => {
+    jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
+    try {
+      const mock = execFile as unknown as jest.Mock;
+      let calls = 0;
+      mock.mockImplementation((_cmd, _args, _opts, cb) => {
+        calls += 1;
+        if (calls === 1)
+          return cb(
+            Object.assign(Error("Command failed"), { code: 2 }),
+            "",
+            "SECURITY_DENY code=project-cgroup-lock-timeout detail=10\n",
+          );
+        return cb(null, "", "");
+      });
+      const launched = launchClaudeInProject(binding, conversation);
+      await jest.advanceTimersByTimeAsync(2_000);
+      await launched;
+      expect(calls).toBeGreaterThanOrEqual(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("says the host is busy, not the raw refusal, when it stays busy", async () => {
+    jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
+    try {
+      (execFile as unknown as jest.Mock).mockImplementation(
+        (_cmd, _args, _opts, cb) =>
+          cb(
+            Object.assign(Error("Command failed"), { code: 2 }),
+            "",
+            "SECURITY_DENY code=project-cgroup-lock-timeout detail=10\n",
+          ),
+      );
+      const launched = launchClaudeInProject(binding, conversation).catch(
+        (err) => err,
+      );
+      await jest.advanceTimersByTimeAsync(10_000);
+      const err = await launched;
+      expect(err.message).toBe(
+        "The project's host is busy right now; try again in a moment.",
+      );
+      expect(execFile).toHaveBeenCalledTimes(3);
+      expect(startProviderRelaySession).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("does not try again when a managed policy is found or podman fails", async () => {

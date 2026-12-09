@@ -33,6 +33,7 @@ other collaborators.
 
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { HarnessBinding, HarnessProcess } from "@cocalc/ai/acp/harness";
 import getLogger from "@cocalc/backend/logger";
 import {
@@ -450,6 +451,14 @@ export function podmanExecFailureReason(
 /** Tries of a container check that runs out of time, in all. */
 const CONTAINER_CHECK_ATTEMPTS = 3;
 
+// The project pool launcher's refusal after its own retries: the host's
+// cgroup lock stayed held (a start, a cleanup, an I/O reconcile). Momentary,
+// so the check is tried again after a pause, like one that ran out of time.
+const HOST_BUSY_REFUSAL = /\bSECURITY_DENY code=project-cgroup-lock-timeout\b/;
+const HOST_BUSY_RETRY_DELAY_MS = 2_000;
+const HOST_BUSY_MESSAGE =
+  "The project's host is busy right now; try again in a moment.";
+
 type ContainerCheck = {
   script: string;
   refusal: number;
@@ -474,17 +483,20 @@ async function checkInContainer(
     try {
       return await checkInContainerOnce(launcher, name, check, timeoutMessage);
     } catch (err) {
+      const message = (err as Error)?.message;
+      const busy = message === HOST_BUSY_MESSAGE;
       if (
-        (err as Error)?.message !== timeoutMessage ||
+        (message !== timeoutMessage && !busy) ||
         attempt >= CONTAINER_CHECK_ATTEMPTS
       )
         throw err;
       logger.warn(
-        `Claude Code check for ${check.what} timed out; trying again`,
+        `Claude Code check for ${check.what} ${busy ? "found the host busy" : "timed out"}; trying again`,
         {
           attempt,
         },
       );
+      if (busy) await delay(HOST_BUSY_RETRY_DELAY_MS);
     }
   }
 }
@@ -523,6 +535,12 @@ async function checkInContainerOnce(
   );
   if (failure == null) return;
   if (failure.code === refusal) throw Error(message);
+  if (HOST_BUSY_REFUSAL.test(failure.stderr)) {
+    logger.warn(`Claude Code check for ${what} found the host busy`, {
+      code: failure.code,
+    });
+    throw Error(HOST_BUSY_MESSAGE);
+  }
   const reason = podmanExecFailureReason(failure, failure.stderr);
   logger.warn(`Claude Code check for ${what} failed`, {
     reason,

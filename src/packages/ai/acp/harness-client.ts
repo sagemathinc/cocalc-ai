@@ -790,6 +790,10 @@ export class AcpHarnessClient {
       // explained on its stderr, written as it answers: let that arrive.
       if (protocolRejection && (error as any).code === -32603)
         await this.stderrDiagnostics.quiet();
+      // A launch refused before the agent ever ran explains itself on stderr
+      // as the connection closes.
+      if (!protocolRejection && !prompt && !mutation)
+        await this.stderrDiagnostics.quiet();
       const diagnosticId = this.recordFailure(
         error,
         method,
@@ -804,6 +808,18 @@ export class AcpHarnessClient {
         ...this.stderrDiagnostics.snapshot().signals,
       ].includes("killed");
       this.fail(Error("ACP operation failed"));
+      // The host's cgroup lock stayed busy past the launcher's retries: a
+      // moment of contention on the host, not a broken agent or project.
+      if (
+        !prompt &&
+        !mutation &&
+        !protocolRejection &&
+        this.stderrDiagnostics.snapshot().signals.includes("host_busy")
+      )
+        throw new HarnessError(
+          "unavailable",
+          `The project's host was too busy to start ${this.binding.profile.id === "claude-code" ? "Claude" : "the agent"}; try again in a moment. [Diagnostic ID: ${diagnosticId}]`,
+        );
       if (killed)
         throw new HarnessError(
           prompt || mutation ? "outcome_unknown" : "unavailable",

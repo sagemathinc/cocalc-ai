@@ -9538,6 +9538,110 @@ normalize_project_io_class_state
         self.assertTrue(rules[0].endswith('comment "cocalc-project-network-metadata-ipv4"'))
         self.assertTrue(rules[1].endswith('comment "cocalc-project-network-metadata-ipv6"'))
 
+    def rendered_storage_wrapper(self, tmpdir) -> str:
+        cfg = replace(
+            make_cfg(tmpdir),
+            container_runtime_bundle=bootstrap.BundleSpec("", None, "", "", "", ""),
+        )
+        captured: dict[str, str] = {}
+
+        def capture_write(path, data, **_kwargs):
+            captured[str(path)] = data
+            return len(data)
+
+        with mock.patch.object(bootstrap, "text_write_atomic", capture_write), \
+                mock.patch.object(bootstrap.os, "chmod", lambda *_a, **_k: None), \
+                mock.patch.object(bootstrap.os, "chown", lambda *_a, **_k: None):
+            bootstrap.install_privileged_wrappers(cfg)
+        return captured["/usr/local/sbin/cocalc-runtime-storage"]
+
+    def test_project_execs_share_the_cgroup_lock(self) -> None:
+        """Every podman exec into a project enters its cgroup first. Execs only
+        move a launcher into an existing leaf, so they share the host's cgroup
+        lock: a burst of execs (many agents in one project) must not queue
+        behind each other and time out. A real repair still takes the lock
+        exclusively, once, and an exclusive holder is waited for."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = self.rendered_storage_wrapper(tmpdir)
+            self.assertIn('PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS="10"', script)
+            verb = script.split("  enter-project-cgroup)", 1)[1].split("\n    ;;", 1)[0]
+            self.assertIn('enter_project_launcher "$1" "$2"', verb)
+            self.assertNotIn("configure_project_pool_hierarchy", verb)
+
+            def function(name):
+                return f"{name}() {{" + script.split(f"\n{name}() {{", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+
+            lock_path = Path(tmpdir) / "project-cgroups.lock"
+            locks = "".join(
+                function(name).replace("/run/lock/cocalc-project-cgroups.lock", str(lock_path))
+                for name in ("acquire_project_exec_cgroup_shared_lock", "acquire_project_exec_cgroup_lock")
+            )
+            marker_dir = Path(tmpdir) / "markers"
+            marker_dir.mkdir()
+            log = Path(tmpdir) / "log"
+
+            def harness(ready, wait="3", rendezvous=False):
+                return f"""
+set -euo pipefail
+PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS={wait}
+MARKER_DIR={json.dumps(str(marker_dir))}
+LOG={json.dumps(str(log))}
+deny() {{ printf 'SECURITY_DENY code=%s detail=%s\\n' "$1" "$2" >&2; exit 2; }}
+release_project_lock() {{ flock -u 9; exec 9>&-; }}
+project_pool_hierarchy_ready() {{ [ "{ready}" = yes ] || [ -e "$MARKER_DIR/repaired" ]; }}
+configure_project_pool_hierarchy() {{ echo configure >> "$LOG"; : > "$MARKER_DIR/repaired"; }}
+require_finite_project_pool_memory_max() {{ :; }}
+attach_project_launcher() {{
+  echo "attach $1 $2" >> "$LOG"
+  if [ "{"yes" if rendezvous else "no"}" = yes ]; then
+    : > "$MARKER_DIR/$$"
+    for _ in $(seq 1 100); do
+      [ "$(find "$MARKER_DIR" -type f | wc -l)" -ge 2 ] && return 0
+      sleep 0.02
+    done
+    return 1
+  fi
+}}
+{locks}{function("enter_project_launcher")}
+enter_project_launcher 11111111-1111-4111-8111-111111111111 $$
+"""
+
+            def run_all(scripts, timeout=10):
+                procs = [subprocess.Popen(["bash", "-c", text], stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, text=True) for text in scripts]
+                return [(proc, *proc.communicate(timeout=timeout)) for proc in procs]
+
+            # Two execs at once both hold the lock: each waits inside the lock
+            # for the other to arrive. With an exclusive lock this times out.
+            for proc, _out, err in run_all([harness("yes", rendezvous=True)] * 2):
+                self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(log.read_text().count("attach "), 2)
+            self.assertNotIn("configure", log.read_text())
+
+            # An exclusive holder (a start, a cleanup, an I/O reconcile) is
+            # waited for, within the exec wait.
+            log.write_text("")
+            holder = subprocess.Popen(["flock", "-x", str(lock_path), "sleep", "1"])
+            time.sleep(0.2)
+            [(proc, _out, err)] = run_all([harness("yes")])
+            holder.wait(timeout=5)
+            self.assertEqual(proc.returncode, 0, err)
+            # ... and refused with the documented code past it.
+            holder = subprocess.Popen(["flock", "-x", str(lock_path), "sleep", "3"])
+            time.sleep(0.2)
+            [(proc, _out, err)] = run_all([harness("yes", wait="1")])
+            holder.wait(timeout=10)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("SECURITY_DENY code=project-cgroup-lock-timeout detail=1", err)
+
+            # A hierarchy that needs repair is repaired once, under the
+            # exclusive lock, even when two execs find it at the same time.
+            log.write_text("")
+            for proc, _out, err in run_all([harness("no")] * 2):
+                self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(log.read_text().count("configure"), 1)
+            self.assertEqual(log.read_text().count("attach "), 2)
+
     def test_storage_wrapper_uses_xattr_overlay_mounts_and_project_rustic_commands(
         self,
     ) -> None:

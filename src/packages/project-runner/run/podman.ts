@@ -191,8 +191,27 @@ const PROJECT_STARTUP_CPU_WEIGHT = "10000";
 const PROJECT_STARTUP_IO_WEIGHT = "10000";
 const PROJECT_LEAF_POOL_HEADROOM_BYTES = 2 * 1024 * 1024 * 1024;
 const MIN_PROJECT_LEAF_MEMORY_MAX_BYTES = 512 * 1024 * 1024;
-const PROJECT_POOL_LAUNCHER_SCRIPT = `set -euo pipefail
-sudo -n /usr/local/sbin/cocalc-runtime-storage enter-project-cgroup "$1" "$$"
+// Enters the project's cgroup, then execs podman. The host's cgroup lock can be
+// held for a moment by a project start, a cleanup or an I/O reconcile; the
+// helper then refuses with project-cgroup-lock-timeout, which is retried
+// twice; a refusal followed by a successful retry leaves no stderr. Any other
+// refusal, and its exit status, pass through unchanged. ($$
+// is this shell, also inside $(...): the process that becomes podman.)
+export const PROJECT_POOL_LAUNCHER_SCRIPT = `set -euo pipefail
+for attempt in 1 2 3; do
+  rc=0
+  err="$(sudo -n /usr/local/sbin/cocalc-runtime-storage enter-project-cgroup "$1" "$$" 2>&1 >/dev/null)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    [ -z "$err" ] || printf '%s\\n' "$err" >&2
+    break
+  fi
+  case "$err" in
+    *"code=project-cgroup-lock-timeout "*)
+      if [ "$attempt" -lt 3 ]; then sleep "$attempt"; continue; fi ;;
+  esac
+  printf '%s\\n' "$err" >&2
+  exit "$rc"
+done
 shift
 exec podman "$@"`;
 const PROJECT_STARTUP_LAUNCHER_SCRIPT = `set -euo pipefail
@@ -3894,8 +3913,7 @@ export async function proveSeparateBrowser(
     return { proven: false, reason: "uid_map:project-user" };
   if (mapsTo(gidMap, DEFAULT_PROJECT_RUNTIME_GID) !== gid)
     return { proven: false, reason: "gid_map:project-group" };
-  if (deps.runtimeUid < 0 || deps.runtimeGid < 0)
-    return unknown("runtime-ids");
+  if (deps.runtimeUid < 0 || deps.runtimeGid < 0) return unknown("runtime-ids");
   if (reaches(uidMap, deps.runtimeUid))
     return { proven: false, reason: "uid_map:runtime-user" };
   if (reaches(gidMap, deps.runtimeGid))

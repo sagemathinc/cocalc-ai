@@ -1,5 +1,13 @@
 // Deterministic stdio harness: no model, credentials or network calls.
 const readline = require("node:readline");
+// The project pool launcher refusing because the host's cgroup lock stayed
+// busy: the storage helper's line on stderr, and no agent at all.
+if (process.argv.includes("--busy-launch")) {
+  process.stderr.write(
+    "SECURITY_DENY code=project-cgroup-lock-timeout detail=10\n",
+  );
+  process.exit(2);
+}
 const send = (message) =>
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
 const result = (id, value) => send({ id, result: value });
