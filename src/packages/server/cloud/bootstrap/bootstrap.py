@@ -13171,9 +13171,10 @@ enter_project_launcher() {
   local project_id="$1" pid="$2"
   # Moving a launcher into its project's cgroup does not change the
   # hierarchy, so concurrent execs share the global cgroup lock (exclusive
-  # holders, which do change it, still wait for them and vice versa). The
-  # shared path only reads: anything that would write global cgroup state (a
-  # hierarchy repair, setting the pool's memory limit) takes the exclusive path.
+  # holders, which do change it, still wait for them and vice versa). Under
+  # the shared lock this function only reads global cgroup state: a hierarchy
+  # repair or setting the pool's memory limit happens below, under the
+  # exclusive lock. (This covers the exec path only, not every shared holder.)
   acquire_project_exec_cgroup_shared_lock
   if project_pool_hierarchy_ready && project_pool_memory_max_finite; then
     attach_project_launcher "$project_id" "$pid"

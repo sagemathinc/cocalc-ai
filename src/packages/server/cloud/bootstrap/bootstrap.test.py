@@ -9640,6 +9640,18 @@ normalize_project_io_class_state
             (pool / "memory.max").write_text("8589934592\n")
             state = Path(tmpdir) / "state"
             state.mkdir()
+            # The real code that sets the pool's memory limit, with the
+            # rendered constants, so the exec path under test is not stubbed.
+            constants = "".join(
+                line + "\n"
+                for line in script.splitlines()
+                if line.startswith(("PROJECT_POOL_MEMORY_RESERVE_DYNAMIC_", "MIN_PROJECT_POOL_MEMORY_MB="))
+            )
+            pool_limit = constants + "".join(
+                function(name)
+                for name in ("configure_default_project_pool_memory_limit", "require_finite_project_pool_memory_max")
+            )
+            self.assertNotIn("__", constants)
 
             def harness(ready, wait="3", rendezvous=False):
                 return f"""
@@ -9654,12 +9666,14 @@ deny() {{ printf 'SECURITY_DENY code=%s detail=%s\\n' "$1" "$2" >&2; exit 2; }}
 release_project_lock() {{ flock -u 9; exec 9>&-; }}
 project_pool_hierarchy_ready() {{ [ "{ready}" = yes ] || [ -e "$STATE_DIR/repaired" ]; }}
 configure_project_pool_hierarchy() {{ echo configure >> "$LOG"; : > "$STATE_DIR/repaired"; }}
-# Like the real one, writes the pool's memory limit; records whether the
-# exclusive lock was held (another shared holder could get in otherwise).
-require_finite_project_pool_memory_max() {{
-  if flock -n -s "$LOCK_PATH" true; then echo "require-finite-NOT-EXCLUSIVE" >> "$LOG";
-  else echo "require-finite-exclusive" >> "$LOG"; fi
-  echo 4294967296 > "$PROJECT_POOL_CGROUP_DEFAULT/memory.max"
+# A pass-through probe, not a stub: the real pool memory limit code reads
+# MemTotal with awk just before it writes the limit. Record whether the
+# exclusive lock is held at that point (another shared holder could get in
+# otherwise), then run the real awk.
+awk() {{
+  if flock -n -s "$LOCK_PATH" true; then echo "pool-limit-write-NOT-EXCLUSIVE" >> "$LOG";
+  else echo "pool-limit-write-exclusive" >> "$LOG"; fi
+  command awk "$@"
 }}
 attach_project_launcher() {{
   echo "attach $1 $2" >> "$LOG"
@@ -9672,7 +9686,7 @@ attach_project_launcher() {{
     return 1
   fi
 }}
-{locks}{function("project_pool_memory_max_finite")}{function("enter_project_launcher")}
+{locks}{pool_limit}{function("project_pool_memory_max_finite")}{function("enter_project_launcher")}
 enter_project_launcher 11111111-1111-4111-8111-111111111111 $$
 """
 
@@ -9687,8 +9701,8 @@ enter_project_launcher 11111111-1111-4111-8111-111111111111 $$
                 self.assertEqual(proc.returncode, 0, err)
             self.assertEqual(log.read_text().count("attach "), 2)
             self.assertNotIn("configure", log.read_text())
-            # The shared path never writes global cgroup state.
-            self.assertNotIn("require-finite", log.read_text())
+            # With a finite limit, the exec path sets nothing.
+            self.assertNotIn("pool-limit-write", log.read_text())
 
             # An exclusive holder (a start, a cleanup, an I/O reconcile) is
             # waited for, within the exec wait.
@@ -9715,18 +9729,21 @@ enter_project_launcher 11111111-1111-4111-8111-111111111111 $$
             self.assertEqual(log.read_text().count("attach "), 2)
 
             # Hostile: the hierarchy is ready but the pool's memory limit is
-            # unbounded. Setting it writes global cgroup state, so it is done
-            # once, under the exclusive lock, never on the shared path; both
-            # execs then attach.
+            # unbounded. The real code sets it, which writes global cgroup
+            # state: once, under the exclusive lock, never while the exec
+            # path holds the lock shared; both execs then attach.
             log.write_text("")
             (pool / "memory.max").write_text("max\n")
+            (pool / "memory.high").write_text("max\n")
             for proc, _out, err in run_all([harness("yes")] * 2):
                 self.assertEqual(proc.returncode, 0, err)
-            self.assertEqual(log.read_text().count("require-finite-exclusive"), 1, log.read_text())
-            self.assertNotIn("require-finite-NOT-EXCLUSIVE", log.read_text())
+            self.assertEqual(log.read_text().count("pool-limit-write-exclusive"), 1, log.read_text())
+            self.assertNotIn("pool-limit-write-NOT-EXCLUSIVE", log.read_text())
             self.assertNotIn("configure", log.read_text())
             self.assertEqual(log.read_text().count("attach "), 2)
-            self.assertEqual((pool / "memory.max").read_text().strip(), "4294967296")
+            pool_max = (pool / "memory.max").read_text().strip()
+            self.assertRegex(pool_max, r"^[1-9][0-9]*$")
+            self.assertRegex((pool / "memory.high").read_text().strip(), r"^[1-9][0-9]*$")
 
     def test_storage_wrapper_uses_xattr_overlay_mounts_and_project_rustic_commands(
         self,
