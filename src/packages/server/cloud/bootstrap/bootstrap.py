@@ -11919,6 +11919,14 @@ PROJECT_STARTUP_CGROUP_LOCK_WAIT_SECONDS="120"
 # recovered host is reconciling its cgroup hierarchy. Existing project cgroups
 # only need a shared lock, but repair must tolerate that bounded maintenance.
 PROJECT_STORAGE_CGROUP_LOCK_WAIT_SECONDS="120"
+# Every podman exec into a project (agent harnesses, their pre-turn checks,
+# Codex, the shared browser) enters the project's cgroup first. Many can run at
+# once on a busy host, so they share the lock. The project pool launcher tries
+# up to three times (project-runner PROJECT_POOL_LAUNCHER_*, which must equal
+# this wait), so a bounded exclusive holder (a start, a cleanup, one project's
+# I/O reconcile) is covered while a busy host is still reported before the
+# callers' own exec timeouts.
+PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS="3"
 PROJECT_IO_RESERVATION_LOCK="/run/lock/cocalc-project-io-reservation.lock"
 PROJECT_IO_NORMAL_LIMITS_SNAPSHOT="/run/cocalc-project-pool-normal-io.max"
 PROJECT_IO_PRESSURE_MODE_STATE="/run/cocalc-project-pool-pressure-mode"
@@ -12133,6 +12141,20 @@ acquire_project_startup_cgroup_shared_lock() {
   exec 9>/run/lock/cocalc-project-cgroups.lock
   if ! flock -s -w "$PROJECT_STARTUP_CGROUP_LOCK_WAIT_SECONDS" 9; then
     deny "project-cgroup-lock-timeout" "$PROJECT_STARTUP_CGROUP_LOCK_WAIT_SECONDS"
+  fi
+}
+
+acquire_project_exec_cgroup_shared_lock() {
+  exec 9>/run/lock/cocalc-project-cgroups.lock
+  if ! flock -s -w "$PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS" 9; then
+    deny "project-cgroup-lock-timeout" "$PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS"
+  fi
+}
+
+acquire_project_exec_cgroup_lock() {
+  exec 9>/run/lock/cocalc-project-cgroups.lock
+  if ! flock -x -w "$PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS" 9; then
+    deny "project-cgroup-lock-timeout" "$PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS"
   fi
 }
 
@@ -13135,6 +13157,43 @@ attach_project_launcher() {
   [ -d "$target" ] || target="$PROJECT_POOL_CGROUP_DEFAULT"
   printf '%s\n' "$pid" > "${target}/cgroup.procs"
   set_project_oom_score_adj "$pid" "$(recorded_project_io_class "$project_id")"
+}
+
+# Read-only: whether the project pool already has a finite memory.max (what
+# require_finite_project_pool_memory_max ensures, writing it when it is not).
+project_pool_memory_max_finite() {
+  local memory_max
+  memory_max="$(cat "${PROJECT_POOL_CGROUP_DEFAULT}/memory.max" 2>/dev/null || true)"
+  echo "$memory_max" | grep -Eq '^[0-9]+$' && [ "$memory_max" -gt 0 ]
+}
+
+enter_project_launcher() {
+  local project_id="$1" pid="$2"
+  # Moving a launcher into its project's cgroup does not change the
+  # hierarchy, so concurrent execs share the global cgroup lock (exclusive
+  # holders, which do change it, still wait for them and vice versa). Under
+  # the shared lock this function only reads global cgroup state: a hierarchy
+  # repair or setting the pool's memory limit happens below, under the
+  # exclusive lock. (This covers the exec path only, not every shared holder.)
+  acquire_project_exec_cgroup_shared_lock
+  if project_pool_hierarchy_ready && project_pool_memory_max_finite; then
+    attach_project_launcher "$project_id" "$pid"
+    release_project_lock
+    return 0
+  fi
+  release_project_lock
+
+  # Repair changes shared hierarchy state. Recheck after obtaining the
+  # exclusive lock because another helper may have repaired it.
+  acquire_project_exec_cgroup_lock
+  if ! project_pool_hierarchy_ready; then
+    configure_project_pool_hierarchy
+  fi
+  if ! project_pool_memory_max_finite; then
+    require_finite_project_pool_memory_max
+  fi
+  attach_project_launcher "$project_id" "$pid"
+  release_project_lock
 }
 
 bees_cgroup() {
@@ -14655,11 +14714,7 @@ case "$cmd" in
       echo "usage: cocalc-runtime-storage enter-project-cgroup <project-id> <launcher-pid>" >&2
       exit 2
     fi
-    acquire_project_cgroup_lock
-    configure_project_pool_hierarchy
-    require_finite_project_pool_memory_max
-    attach_project_launcher "$1" "$2"
-    release_project_lock
+    enter_project_launcher "$1" "$2"
     ;;
   supervise-project-job)
     if [ "$#" -ne 4 ] || ! is_project_uuid "$1" || ! is_project_uuid "$2"; then
