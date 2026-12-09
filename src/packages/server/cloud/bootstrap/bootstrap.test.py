@@ -9635,6 +9635,11 @@ normalize_project_io_class_state
             marker_dir = Path(tmpdir) / "markers"
             marker_dir.mkdir()
             log = Path(tmpdir) / "log"
+            pool = Path(tmpdir) / "pool"
+            pool.mkdir()
+            (pool / "memory.max").write_text("8589934592\n")
+            state = Path(tmpdir) / "state"
+            state.mkdir()
 
             def harness(ready, wait="3", rendezvous=False):
                 return f"""
@@ -9642,11 +9647,20 @@ set -euo pipefail
 PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS={wait}
 MARKER_DIR={json.dumps(str(marker_dir))}
 LOG={json.dumps(str(log))}
+STATE_DIR={json.dumps(str(state))}
+LOCK_PATH={json.dumps(str(lock_path))}
+PROJECT_POOL_CGROUP_DEFAULT={json.dumps(str(pool))}
 deny() {{ printf 'SECURITY_DENY code=%s detail=%s\\n' "$1" "$2" >&2; exit 2; }}
 release_project_lock() {{ flock -u 9; exec 9>&-; }}
-project_pool_hierarchy_ready() {{ [ "{ready}" = yes ] || [ -e "$MARKER_DIR/repaired" ]; }}
-configure_project_pool_hierarchy() {{ echo configure >> "$LOG"; : > "$MARKER_DIR/repaired"; }}
-require_finite_project_pool_memory_max() {{ :; }}
+project_pool_hierarchy_ready() {{ [ "{ready}" = yes ] || [ -e "$STATE_DIR/repaired" ]; }}
+configure_project_pool_hierarchy() {{ echo configure >> "$LOG"; : > "$STATE_DIR/repaired"; }}
+# Like the real one, writes the pool's memory limit; records whether the
+# exclusive lock was held (another shared holder could get in otherwise).
+require_finite_project_pool_memory_max() {{
+  if flock -n -s "$LOCK_PATH" true; then echo "require-finite-NOT-EXCLUSIVE" >> "$LOG";
+  else echo "require-finite-exclusive" >> "$LOG"; fi
+  echo 4294967296 > "$PROJECT_POOL_CGROUP_DEFAULT/memory.max"
+}}
 attach_project_launcher() {{
   echo "attach $1 $2" >> "$LOG"
   if [ "{"yes" if rendezvous else "no"}" = yes ]; then
@@ -9658,7 +9672,7 @@ attach_project_launcher() {{
     return 1
   fi
 }}
-{locks}{function("enter_project_launcher")}
+{locks}{function("project_pool_memory_max_finite")}{function("enter_project_launcher")}
 enter_project_launcher 11111111-1111-4111-8111-111111111111 $$
 """
 
@@ -9673,6 +9687,8 @@ enter_project_launcher 11111111-1111-4111-8111-111111111111 $$
                 self.assertEqual(proc.returncode, 0, err)
             self.assertEqual(log.read_text().count("attach "), 2)
             self.assertNotIn("configure", log.read_text())
+            # The shared path never writes global cgroup state.
+            self.assertNotIn("require-finite", log.read_text())
 
             # An exclusive holder (a start, a cleanup, an I/O reconcile) is
             # waited for, within the exec wait.
@@ -9697,6 +9713,20 @@ enter_project_launcher 11111111-1111-4111-8111-111111111111 $$
                 self.assertEqual(proc.returncode, 0, err)
             self.assertEqual(log.read_text().count("configure"), 1)
             self.assertEqual(log.read_text().count("attach "), 2)
+
+            # Hostile: the hierarchy is ready but the pool's memory limit is
+            # unbounded. Setting it writes global cgroup state, so it is done
+            # once, under the exclusive lock, never on the shared path; both
+            # execs then attach.
+            log.write_text("")
+            (pool / "memory.max").write_text("max\n")
+            for proc, _out, err in run_all([harness("yes")] * 2):
+                self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(log.read_text().count("require-finite-exclusive"), 1, log.read_text())
+            self.assertNotIn("require-finite-NOT-EXCLUSIVE", log.read_text())
+            self.assertNotIn("configure", log.read_text())
+            self.assertEqual(log.read_text().count("attach "), 2)
+            self.assertEqual((pool / "memory.max").read_text().strip(), "4294967296")
 
     def test_storage_wrapper_uses_xattr_overlay_mounts_and_project_rustic_commands(
         self,

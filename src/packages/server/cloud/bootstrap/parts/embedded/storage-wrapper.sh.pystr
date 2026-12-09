@@ -1369,14 +1369,23 @@ attach_project_launcher() {
   set_project_oom_score_adj "$pid" "$(recorded_project_io_class "$project_id")"
 }
 
+# Read-only: whether the project pool already has a finite memory.max (what
+# require_finite_project_pool_memory_max ensures, writing it when it is not).
+project_pool_memory_max_finite() {
+  local memory_max
+  memory_max="$(cat "${PROJECT_POOL_CGROUP_DEFAULT}/memory.max" 2>/dev/null || true)"
+  echo "$memory_max" | grep -Eq '^[0-9]+$' && [ "$memory_max" -gt 0 ]
+}
+
 enter_project_launcher() {
   local project_id="$1" pid="$2"
   # Moving a launcher into its project's cgroup does not change the
   # hierarchy, so concurrent execs share the global cgroup lock (exclusive
-  # holders, which do change it, still wait for them and vice versa).
+  # holders, which do change it, still wait for them and vice versa). The
+  # shared path only reads: anything that would write global cgroup state (a
+  # hierarchy repair, setting the pool's memory limit) takes the exclusive path.
   acquire_project_exec_cgroup_shared_lock
-  if project_pool_hierarchy_ready; then
-    require_finite_project_pool_memory_max
+  if project_pool_hierarchy_ready && project_pool_memory_max_finite; then
     attach_project_launcher "$project_id" "$pid"
     release_project_lock
     return 0
@@ -1389,7 +1398,9 @@ enter_project_launcher() {
   if ! project_pool_hierarchy_ready; then
     configure_project_pool_hierarchy
   fi
-  require_finite_project_pool_memory_max
+  if ! project_pool_memory_max_finite; then
+    require_finite_project_pool_memory_max
+  fi
   attach_project_launcher "$project_id" "$pid"
   release_project_lock
 }
