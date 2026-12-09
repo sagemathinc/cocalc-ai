@@ -1028,11 +1028,14 @@ describe("startProjectOnHost placement", () => {
     {
       state = "running",
       retry = false,
+      live,
     }: {
       // what the host answers: a state name or a {state, time}
       state?: any;
       // the start is retried after growing the host's disk
       retry?: boolean;
+      // a host without idempotent start, whose live status is this
+      live?: string;
     } = {},
   ): Promise<string[]> {
     const provisionedUpdates: string[] = [];
@@ -1041,6 +1044,9 @@ describe("startProjectOnHost placement", () => {
       state: "opened",
     }));
     const startProjectMock = jest.fn(async () => {
+      if (live != null) {
+        throw new Error("startProjectIdempotent: unknown method");
+      }
       if (retry) throw new Error("not enough disk space reserved");
       return { project_id: "proj-1", state };
     });
@@ -1054,7 +1060,7 @@ describe("startProjectOnHost placement", () => {
         next_disk_gb: 200,
       }));
     }
-    const getProjectStatusMock = jest.fn();
+    const getProjectStatusMock = jest.fn(async () => ({ state: live }));
     createHostControlClientMock = jest.fn(() => ({
       createProject: createProjectMock,
       startProject: retryStartMock,
@@ -1186,6 +1192,15 @@ describe("startProjectOnHost placement", () => {
     expect(await startWithStorage(restoring, { retry: true })).toEqual([
       "proj-1",
     ]);
+  });
+
+  it("records it when a host without idempotent start already runs the project", async () => {
+    const restoring = { backup_repo_id: "repo-1", provisioned: false };
+    expect(await startWithStorage(restoring, { live: "running" })).toEqual([
+      "proj-1",
+    ]);
+    // still starting: not recorded yet
+    expect(await startWithStorage(restoring, { live: "starting" })).toEqual([]);
   });
 
   it("doesn't record it for a start that isn't running", async () => {

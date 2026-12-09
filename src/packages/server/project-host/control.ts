@@ -1501,6 +1501,8 @@ export async function startProjectOnHost(
               project_bundle_version: live.project_bundle_version,
               tools_version: live.tools_version,
             });
+            // the host already runs it, so its storage is there
+            await recordRestoredStorage(project_id, restore, live.state);
             return;
           }
         } catch (err) {
