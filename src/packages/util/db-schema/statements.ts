@@ -17,6 +17,7 @@ export interface Statement {
   total_credits: MoneyValue;
   num_credits: number;
   last_sent?: Date;
+  created?: Date;
   // If an automatic payment was created to pay for this statement, then
   // automatic_payment_intent_id is the id of that payment intent.  When the
   // payment is processed, the resulting purchase_id is set in the
@@ -93,6 +94,10 @@ Table({
       title: "Automatic Payment",
       type: "string",
       desc: "If an automatic payment was issued for this statement, then this is the id of the payment intent.   This is only used for monthly statements when the balance is NEGATIVE. If this is issued and the user successfully pays it, then when the payment is processed the paid_purchase_id field above will get set.",
+    },
+    created: {
+      type: "timestamp",
+      desc: "When the statement was created; null for statements created before this field existed.  A month statement can be created after its cutoff time (an account the 1st's bounded runs didn't reach), so new statements are emailed by creation time, not cutoff.",
     },
     last_sent: {
       type: "timestamp",

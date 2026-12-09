@@ -9538,6 +9538,213 @@ normalize_project_io_class_state
         self.assertTrue(rules[0].endswith('comment "cocalc-project-network-metadata-ipv4"'))
         self.assertTrue(rules[1].endswith('comment "cocalc-project-network-metadata-ipv6"'))
 
+    def test_project_oom_scores_put_free_projects_first(self) -> None:
+        """The kernel kills the process with the highest OOM score. Every
+        project launcher gets its tier's adjustment (free well above paying,
+        both above host services), taken from the class passed in or, for an
+        exec into a running project, the class last recorded for it."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = replace(
+                make_cfg(tmpdir),
+                container_runtime_bundle=bootstrap.BundleSpec("", None, "", "", "", ""),
+            )
+            captured: dict[str, str] = {}
+
+            def capture_write(path, data, **_kwargs):
+                captured[str(path)] = data
+                return len(data)
+
+            with mock.patch.object(bootstrap, "text_write_atomic", capture_write), \
+                    mock.patch.object(bootstrap.os, "chmod", lambda *_a, **_k: None), \
+                    mock.patch.object(bootstrap.os, "chown", lambda *_a, **_k: None):
+                bootstrap.install_privileged_wrappers(cfg)
+            script = captured["/usr/local/sbin/cocalc-runtime-storage"]
+
+            # Every write of a project process's score goes through the tier.
+            writes = [line for line in script.splitlines() if "/oom_score_adj" in line]
+            self.assertEqual(
+                [line.strip() for line in writes],
+                ['project_oom_score_adj "$2" > "/proc/$1/oom_score_adj"'],
+            )
+            self.assertEqual(script.count("set_project_oom_score_adj "), 4)
+
+            def function(name):
+                return f"{name}() {{" + script.split(f"\n{name}() {{", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+
+            state = Path(tmpdir) / "classes"
+            state.mkdir()
+            (state / "paid-project").write_text("premium\n")
+            (state / "free-project").write_text("standard\n")
+            (state / "odd-project").write_text("root\n")
+            harness = (
+                'PROJECT_FREE_PROCESS_OOM_SCORE_ADJ="800"\n'
+                'PROJECT_PAID_PROCESS_OOM_SCORE_ADJ="300"\n'
+                f"PROJECT_IO_CLASS_STATE_DIR={json.dumps(str(state))}\n"
+                + function("project_oom_score_adj")
+                + function("recorded_project_io_class")
+                + 'for c in standard member premium "" bogus; do printf "%s=%s\\n" "$c" "$(project_oom_score_adj "$c")"; done\n'
+                + 'for p in paid-project free-project odd-project missing-project; do printf "%s=%s\\n" "$p" "$(project_oom_score_adj "$(recorded_project_io_class "$p")")"; done\n'
+            )
+            out = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(
+                out.split(),
+                [
+                    "standard=800", "member=300", "premium=300", "=800", "bogus=800",
+                    "paid-project=300", "free-project=800", "odd-project=800", "missing-project=800",
+                ],
+            )
+
+    def rendered_storage_wrapper(self, tmpdir) -> str:
+        cfg = replace(
+            make_cfg(tmpdir),
+            container_runtime_bundle=bootstrap.BundleSpec("", None, "", "", "", ""),
+        )
+        captured: dict[str, str] = {}
+
+        def capture_write(path, data, **_kwargs):
+            captured[str(path)] = data
+            return len(data)
+
+        with mock.patch.object(bootstrap, "text_write_atomic", capture_write), \
+                mock.patch.object(bootstrap.os, "chmod", lambda *_a, **_k: None), \
+                mock.patch.object(bootstrap.os, "chown", lambda *_a, **_k: None):
+            bootstrap.install_privileged_wrappers(cfg)
+        return captured["/usr/local/sbin/cocalc-runtime-storage"]
+
+    def test_project_execs_share_the_cgroup_lock(self) -> None:
+        """Every podman exec into a project enters its cgroup first. Execs only
+        move a launcher into an existing leaf, so they share the host's cgroup
+        lock: a burst of execs (many agents in one project) must not queue
+        behind each other and time out. A real repair still takes the lock
+        exclusively, once, and an exclusive holder is waited for."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = self.rendered_storage_wrapper(tmpdir)
+            self.assertIn('PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS="3"', script)
+            verb = script.split("  enter-project-cgroup)", 1)[1].split("\n    ;;", 1)[0]
+            self.assertIn('enter_project_launcher "$1" "$2"', verb)
+            self.assertNotIn("configure_project_pool_hierarchy", verb)
+
+            def function(name):
+                return f"{name}() {{" + script.split(f"\n{name}() {{", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+
+            lock_path = Path(tmpdir) / "project-cgroups.lock"
+            locks = "".join(
+                function(name).replace("/run/lock/cocalc-project-cgroups.lock", str(lock_path))
+                for name in ("acquire_project_exec_cgroup_shared_lock", "acquire_project_exec_cgroup_lock")
+            )
+            marker_dir = Path(tmpdir) / "markers"
+            marker_dir.mkdir()
+            log = Path(tmpdir) / "log"
+            pool = Path(tmpdir) / "pool"
+            pool.mkdir()
+            (pool / "memory.max").write_text("8589934592\n")
+            state = Path(tmpdir) / "state"
+            state.mkdir()
+            # The real code that sets the pool's memory limit, with the
+            # rendered constants, so the exec path under test is not stubbed.
+            constants = "".join(
+                line + "\n"
+                for line in script.splitlines()
+                if line.startswith(("PROJECT_POOL_MEMORY_RESERVE_DYNAMIC_", "MIN_PROJECT_POOL_MEMORY_MB="))
+            )
+            pool_limit = constants + "".join(
+                function(name)
+                for name in ("configure_default_project_pool_memory_limit", "require_finite_project_pool_memory_max")
+            )
+            self.assertNotIn("__", constants)
+
+            def harness(ready, wait="3", rendezvous=False):
+                return f"""
+set -euo pipefail
+PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS={wait}
+MARKER_DIR={json.dumps(str(marker_dir))}
+LOG={json.dumps(str(log))}
+STATE_DIR={json.dumps(str(state))}
+LOCK_PATH={json.dumps(str(lock_path))}
+PROJECT_POOL_CGROUP_DEFAULT={json.dumps(str(pool))}
+deny() {{ printf 'SECURITY_DENY code=%s detail=%s\\n' "$1" "$2" >&2; exit 2; }}
+release_project_lock() {{ flock -u 9; exec 9>&-; }}
+project_pool_hierarchy_ready() {{ [ "{ready}" = yes ] || [ -e "$STATE_DIR/repaired" ]; }}
+configure_project_pool_hierarchy() {{ echo configure >> "$LOG"; : > "$STATE_DIR/repaired"; }}
+# A pass-through probe, not a stub: the real pool memory limit code reads
+# MemTotal with awk just before it writes the limit. Record whether the
+# exclusive lock is held at that point (another shared holder could get in
+# otherwise), then run the real awk.
+awk() {{
+  if flock -n -s "$LOCK_PATH" true; then echo "pool-limit-write-NOT-EXCLUSIVE" >> "$LOG";
+  else echo "pool-limit-write-exclusive" >> "$LOG"; fi
+  command awk "$@"
+}}
+attach_project_launcher() {{
+  echo "attach $1 $2" >> "$LOG"
+  if [ "{"yes" if rendezvous else "no"}" = yes ]; then
+    : > "$MARKER_DIR/$$"
+    for _ in $(seq 1 100); do
+      [ "$(find "$MARKER_DIR" -type f | wc -l)" -ge 2 ] && return 0
+      sleep 0.02
+    done
+    return 1
+  fi
+}}
+{locks}{pool_limit}{function("project_pool_memory_max_finite")}{function("enter_project_launcher")}
+enter_project_launcher 11111111-1111-4111-8111-111111111111 $$
+"""
+
+            def run_all(scripts, timeout=10):
+                procs = [subprocess.Popen(["bash", "-c", text], stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, text=True) for text in scripts]
+                return [(proc, *proc.communicate(timeout=timeout)) for proc in procs]
+
+            # Two execs at once both hold the lock: each waits inside the lock
+            # for the other to arrive. With an exclusive lock this times out.
+            for proc, _out, err in run_all([harness("yes", rendezvous=True)] * 2):
+                self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(log.read_text().count("attach "), 2)
+            self.assertNotIn("configure", log.read_text())
+            # With a finite limit, the exec path sets nothing.
+            self.assertNotIn("pool-limit-write", log.read_text())
+
+            # An exclusive holder (a start, a cleanup, an I/O reconcile) is
+            # waited for, within the exec wait.
+            log.write_text("")
+            holder = subprocess.Popen(["flock", "-x", str(lock_path), "sleep", "1"])
+            time.sleep(0.2)
+            [(proc, _out, err)] = run_all([harness("yes")])
+            holder.wait(timeout=5)
+            self.assertEqual(proc.returncode, 0, err)
+            # ... and refused with the documented code past it.
+            holder = subprocess.Popen(["flock", "-x", str(lock_path), "sleep", "3"])
+            time.sleep(0.2)
+            [(proc, _out, err)] = run_all([harness("yes", wait="1")])
+            holder.wait(timeout=10)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("SECURITY_DENY code=project-cgroup-lock-timeout detail=1", err)
+
+            # A hierarchy that needs repair is repaired once, under the
+            # exclusive lock, even when two execs find it at the same time.
+            log.write_text("")
+            for proc, _out, err in run_all([harness("no")] * 2):
+                self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(log.read_text().count("configure"), 1)
+            self.assertEqual(log.read_text().count("attach "), 2)
+
+            # Hostile: the hierarchy is ready but the pool's memory limit is
+            # unbounded. The real code sets it, which writes global cgroup
+            # state: once, under the exclusive lock, never while the exec
+            # path holds the lock shared; both execs then attach.
+            log.write_text("")
+            (pool / "memory.max").write_text("max\n")
+            (pool / "memory.high").write_text("max\n")
+            for proc, _out, err in run_all([harness("yes")] * 2):
+                self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(log.read_text().count("pool-limit-write-exclusive"), 1, log.read_text())
+            self.assertNotIn("pool-limit-write-NOT-EXCLUSIVE", log.read_text())
+            self.assertNotIn("configure", log.read_text())
+            self.assertEqual(log.read_text().count("attach "), 2)
+            pool_max = (pool / "memory.max").read_text().strip()
+            self.assertRegex(pool_max, r"^[1-9][0-9]*$")
+            self.assertRegex((pool / "memory.high").read_text().strip(), r"^[1-9][0-9]*$")
+
     def test_storage_wrapper_uses_xattr_overlay_mounts_and_project_rustic_commands(
         self,
     ) -> None:
@@ -10471,7 +10678,8 @@ attach_storage_worker_to_project /mnt/cocalc/project-test
             self.assertIn('(parent / "cgroup.kill").write_text', bootstrap.MANAGED_PROJECT_JOB_HELPER)
             self.assertIn('raise RuntimeError("project job cleanup not confirmed")', bootstrap.MANAGED_PROJECT_JOB_HELPER)
             self.assertIn("cocalc-project-cgroups.lock", script)
-            self.assertIn('PROJECT_PROCESS_OOM_SCORE_ADJ="500"', script)
+            self.assertIn('PROJECT_FREE_PROCESS_OOM_SCORE_ADJ="800"', script)
+            self.assertIn('PROJECT_PAID_PROCESS_OOM_SCORE_ADJ="300"', script)
             self.assertIn("/usr/bin/ionice -c3 /usr/bin/nice -n 19", script)
             self.assertIn("find_bees_pid()", script)
             self.assertIn("apply_bees_runtime_policy()", script)

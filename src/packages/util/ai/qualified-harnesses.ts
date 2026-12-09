@@ -102,6 +102,18 @@ export function getQualifiedHarnessCandidate(
   return QUALIFIED_HARNESS_CANDIDATES.find((candidate) => candidate.id === id);
 }
 
+// A semantic version, as npm package versions are (e.g. 0.113.0, 1.2.3-rc.1).
+const QUALIFIED_REVISION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+/** Whether a value can name a release of a qualified harness adapter. */
+export function isQualifiedHarnessRevision(revision: unknown): boolean {
+  return (
+    typeof revision === "string" &&
+    revision.length <= 128 &&
+    QUALIFIED_REVISION.test(revision)
+  );
+}
+
 /**
  * The qualified Claude Code harness (a version 2 profile with its id). The
  * revision is not compared: the host runs only its own pin, and clients send
@@ -115,8 +127,7 @@ export function isQualifiedClaudeCodeProfile(
   return (
     profile?.version === 2 &&
     profile.id === CLAUDE_CODE_QUALIFICATION.id &&
-    typeof profile.revision === "string" &&
-    profile.revision.length > 0 &&
+    isQualifiedHarnessRevision(profile.revision) &&
     CLAUDE_CODE_QUALIFICATION.status !== "disabled"
   );
 }

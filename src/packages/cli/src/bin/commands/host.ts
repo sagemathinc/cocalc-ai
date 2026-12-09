@@ -17,6 +17,7 @@ import {
   isAdminViewNotAuthorizedError,
   type ResolvedHostTarget,
 } from "../core/project-resolve";
+import { registerHostBootstrapUpdateCommand } from "./host-bootstrap-update";
 import { registerHostExamCommands } from "./host-exam";
 
 const HOST_BOOTSTRAP_LIFECYCLE_ABSENT_REASON =
@@ -1677,6 +1678,7 @@ export function registerHostCommand(
   }
   const host = program.command("host").description("host operations");
   registerHostExamCommands({ hostCommand: host, deps });
+  registerHostBootstrapUpdateCommand({ hostCommand: host, deps });
 
   host
     .command("list")

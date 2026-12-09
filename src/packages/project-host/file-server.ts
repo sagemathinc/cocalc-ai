@@ -2,6 +2,7 @@
 // This allows users to browse and generally use the filesystem of any project,
 // without having to run that project.
 
+import { assertProjectResident } from "./project-residency";
 import { createContentPathChecker } from "./content-origin";
 import { createHash, randomUUID } from "node:crypto";
 import { withArtifactCatalog } from "./artifact-catalog";
@@ -2770,6 +2771,9 @@ async function cp({
   if (fs == null) {
     throw Error("file server not initialized");
   }
+  // never into a project whose files are only in its backup (archived or
+  // moved away): restore it first
+  assertProjectResident(dest.project_id);
   const srcVolume = await getVolume(src.project_id);
   const destVolume = await getOrEnsureVolume(dest.project_id);
   // Paths may be project-relative or absolute (/..., /root/..., /tmp/...).
@@ -3101,6 +3105,9 @@ async function applyPathCopyArchive({
   const stagingRoot = join(tmpRoot, "staging");
   await mkdir(stagingRoot, { recursive: true, mode: 0o700 });
   try {
+    // never into a project whose files are only in its backup (archived or
+    // moved away): restore it first
+    for (const dest of dests) assertProjectResident(dest.project_id);
     await writeFile(archivePath, archiveBuffer);
     await validatePathCopyArchiveListing({ archivePath, roots: archive.roots });
     const extract = await execSandbox({
@@ -3117,7 +3124,10 @@ async function applyPathCopyArchive({
       archive.roots.map((root) => [root.archive_path, root]),
     );
     for (const dest of dests) {
-      await ensureVolume(dest.project_id);
+      // not reported provisioned: see applyCopyRow (pending-copies.ts)
+      await ensureVolume(dest.project_id, undefined, {
+        reportProvisioned: false,
+      });
       const volume = await getVolume(dest.project_id);
       const projectRoot = volume.path;
       const destFs = createProjectSandboxFilesystem({
