@@ -2617,10 +2617,11 @@ attach_storage_worker_to_project() {
   target="$(project_cgroup "$project_id")"
 
   # Moving a process into an existing leaf does not mutate the hierarchy, so
-  # concurrent storage helpers can safely share the global cgroup lock.
+  # concurrent storage helpers can safely share the global cgroup lock. Under
+  # the shared lock this only reads global cgroup state; setting the pool's
+  # memory limit happens below, under the exclusive lock.
   acquire_project_storage_cgroup_shared_lock
-  if project_pool_hierarchy_ready && [ -d "$target" ]; then
-    require_finite_project_pool_memory_max
+  if project_pool_hierarchy_ready && project_pool_memory_max_finite && [ -d "$target" ]; then
     printf '%s\n' "$$" > "$target/cgroup.procs"
     verify_project_pid_in_pool "$project_id" "$$" || deny "storage-worker-cgroup-mismatch" "$project_id"
     release_project_lock
@@ -2838,14 +2839,15 @@ case "$cmd" in
     require_runtime_owned_pid "$launcher_pid"
     # Starts operate on distinct project leaves, so they can safely share the
     # hierarchy lock. Take the exclusive repair path only when the parent
-    # hierarchy has drifted or has not yet been initialized.
+    # hierarchy has drifted or has not yet been initialized, or the pool's
+    # memory limit is not yet set: both write global cgroup state.
     acquire_project_cgroup_shared_lock
-    if ! project_pool_hierarchy_ready; then
+    if ! project_pool_hierarchy_ready || ! project_pool_memory_max_finite; then
       release_project_lock
       acquire_project_cgroup_lock
       configure_project_pool_hierarchy
+      require_finite_project_pool_memory_max
     fi
-    require_finite_project_pool_memory_max
     pool="$(project_cgroup "$project_id")"
     configure_project_cgroup \
       "$pool" "$memory_max" "$memory_high" "$memory_low" \
@@ -2888,13 +2890,16 @@ case "$cmd" in
     if ! valid_positive_cgroup_limit "$startup_io_weight" || [ "$startup_io_weight" -gt 10000 ]; then
       deny "project-cgroup-io-weight-invalid" "$startup_io_weight"
     fi
+    # As in prepare-project-cgroup: global cgroup state is written only on
+    # the exclusive path.
     acquire_project_cgroup_shared_lock
-    if ! project_pool_hierarchy_ready || ! project_startup_cgroup_ready; then
+    if ! project_pool_hierarchy_ready || ! project_startup_cgroup_ready ||
+       ! project_pool_memory_max_finite; then
       release_project_lock
       acquire_project_cgroup_lock
       configure_project_pool_hierarchy
+      require_finite_project_pool_memory_max
     fi
-    require_finite_project_pool_memory_max
     pool="$(project_cgroup "$project_id")"
     startup_pool="$(project_startup_runtime_cgroup "$project_id")"
     if [ -d "$startup_pool" ] && project_cgroup_has_processes "$startup_pool"; then
@@ -3032,8 +3037,13 @@ case "$cmd" in
     fi
     # The pre-exec launcher creates this leaf and applies its final policy
     # before Podman starts. Do not repeat global hierarchy convergence here:
-    # concurrent starts otherwise serialize on the global cgroup lock.
-    require_finite_project_pool_memory_max
+    # concurrent starts otherwise serialize on the global cgroup lock. Only
+    # an unset pool memory limit (which writes global state) takes the lock.
+    if ! project_pool_memory_max_finite; then
+      acquire_project_cgroup_lock
+      require_finite_project_pool_memory_max
+      release_project_lock
+    fi
     pool="$(project_cgroup "$project_id")"
     [ -d "$pool" ] || deny "project-cgroup-missing" "$pool"
     if [ -n "$init_pid" ]; then
