@@ -210,6 +210,11 @@ export interface CollaborativeNotebookSourceVersion {
   sha256: string;
   bytes: number;
   saved_at: string;
+  // The file on disk was newer than the notebook's live history (e.g., edited
+  // outside CoCalc's live editor), so it was collected as it is, not saved
+  // over; saved_at is then its modification time, which the project's user
+  // can set: not a trusted time (e.g., of a submission).
+  from_disk?: boolean;
 }
 
 export interface FlushCollaborativePathsResult {
