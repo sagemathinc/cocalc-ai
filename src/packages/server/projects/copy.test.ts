@@ -19,6 +19,7 @@ let statMock: jest.Mock;
 
 type ProjectMeta = {
   host_id?: string | null;
+  state?: string;
   last_edited?: Date | null;
   last_backup?: Date | null;
 };
@@ -73,6 +74,11 @@ jest.mock("@cocalc/server/lro/lro-db", () => ({
   getLro: (...args: any[]) => getLroMock(...args),
 }));
 
+let startMock: jest.Mock;
+jest.mock("@cocalc/server/conat/api/projects", () => ({
+  start: (...args: any[]) => startMock(...args),
+}));
+
 jest.mock("@cocalc/server/bay-config", () => ({
   ...jest.requireActual("@cocalc/server/bay-config"),
   getConfiguredBayId: () => "bay-0",
@@ -101,6 +107,7 @@ function makeProjectQuery(projects: Record<string, ProjectMeta | string>) {
           return {
             project_id,
             host_id,
+            state: typeof meta === "string" ? undefined : meta?.state,
           };
         }),
       };
@@ -168,6 +175,289 @@ describe("projects.copyProjectFiles", () => {
     }));
     getLroMock = jest.fn(async () => undefined);
     queryMock = makeProjectQuery({});
+    startMock = jest.fn(async () => ({}));
+  });
+
+  describe("into or out of an archived project", () => {
+    let now: number;
+    let starts: string[];
+    beforeEach(() => {
+      now = 1_000_000;
+      jest.spyOn(Date, "now").mockImplementation(() => now);
+      starts = [];
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    // Archived until the start op says so (onStart may change that).
+    function archived(
+      projects: Record<string, ProjectMeta>,
+      onStart?: (project_id: string) => void,
+    ) {
+      queryMock = makeProjectQuery(projects);
+      startMock = jest.fn(async ({ project_id }) => {
+        starts.push(project_id);
+        if (onStart) onStart(project_id);
+        else projects[project_id].state = "running";
+        return {
+          op_id: `start-${project_id}`,
+          scope_type: "project",
+          scope_id: project_id,
+        };
+      });
+    }
+
+    const copy = async (opts: any = {}) => {
+      const { copyProjectFiles } = await import("./copy");
+      return await copyProjectFiles({
+        src: { project_id: "src", path: "/root/a.txt" },
+        dests: [{ project_id: "dest", path: "/root/b.txt" }],
+        account_id: "acct",
+        ...opts,
+      });
+    };
+
+    it("restores an archived destination before copying into it", async () => {
+      archived({
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archived" },
+      });
+      cpMock = jest.fn(async () => {
+        expect(starts).toEqual(["dest"]); // the restore came first
+      });
+      const steps: string[] = [];
+      await copy({ progress: ({ step }) => steps.push(step) });
+      expect(startMock).toHaveBeenCalledWith({
+        account_id: "acct",
+        project_id: "dest",
+        wait: false,
+      });
+      // waited on its start operation, within the copy's time
+      expect(waitLroMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          op_id: "start-dest",
+          timeout_ms: 30 * 60 * 1000,
+        }),
+      );
+      expect(cpMock).toHaveBeenCalledTimes(1);
+      expect(steps).toContain("restore-archived");
+    });
+
+    it("restores an archived source before collecting from it", async () => {
+      archived({
+        src: { host_id: "h1", state: "archived" },
+        dest: { host_id: "h1" },
+      });
+      await copy();
+      expect(starts).toEqual(["src"]);
+      expect(cpMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("leaves other projects alone", async () => {
+      queryMock = makeProjectQuery({ src: "h1", dest: "h1" });
+      await copy();
+      expect(startMock).not.toHaveBeenCalled();
+    });
+
+    it("waits for a joined start to finish restoring", async () => {
+      // a start already in progress: the project stays archived a little
+      const projects: Record<string, ProjectMeta> = {
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archived" },
+      };
+      archived(projects, () => {
+        setTimeout(() => (projects.dest.state = "running"), 300);
+      });
+      jest.restoreAllMocks(); // real time for the poll
+      await copy();
+      expect(cpMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("copies nothing when the start is refused or fails", async () => {
+      archived({
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archived" },
+      });
+      startMock.mockImplementationOnce(async () => {
+        throw new Error("no runtime sponsor");
+      });
+      await expect(copy()).rejects.toThrow(
+        "could not restore archived project dest before copying: Error: no runtime sponsor",
+      );
+      waitLroMock = jest.fn(async () => ({ status: "failed", error: "boom" }));
+      await expect(copy()).rejects.toThrow(
+        "could not restore archived project dest before copying: boom",
+      );
+      expect(cpMock).not.toHaveBeenCalled();
+    });
+
+    it("never goes on past the copy's deadline, even if the restore then succeeds", async () => {
+      archived({
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archived" },
+      });
+      waitLroMock = jest.fn(async () => {
+        now += 200; // the start took longer than the copy may
+        return { status: "succeeded" };
+      });
+      await expect(copy({ timeout_ms: 100 })).rejects.toThrow(
+        "timed out restoring archived project dest before copying",
+      );
+      expect(cpMock).not.toHaveBeenCalled();
+    });
+
+    it("reports a timeout waiting for the start as such, without retrying", async () => {
+      archived({
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archived" },
+      });
+      waitLroMock = jest.fn(async () => {
+        now += 200;
+        throw new Error("timeout waiting for lro completion");
+      });
+      await expect(copy({ timeout_ms: 100 })).rejects.toThrow(
+        "its restore goes on; copy again once it is done",
+      );
+      expect(startMock).toHaveBeenCalledTimes(1);
+      expect(cpMock).not.toHaveBeenCalled();
+    });
+
+    it("starts no more restores after the deadline or a cancel", async () => {
+      const dests = [
+        { project_id: "d1", path: "/root/b.txt" },
+        { project_id: "d2", path: "/root/b.txt" },
+      ];
+      archived({
+        src: { host_id: "h1" },
+        d1: { host_id: "h1", state: "archived" },
+        d2: { host_id: "h1", state: "archived" },
+      });
+      waitLroMock = jest.fn(async () => {
+        now += 200;
+        return { status: "succeeded" };
+      });
+      await expect(copy({ dests, timeout_ms: 100 })).rejects.toThrow(
+        "timed out restoring archived project d1",
+      );
+      expect(starts).toEqual(["d1"]);
+
+      starts = [];
+      archived({
+        src: { host_id: "h1" },
+        d1: { host_id: "h1", state: "archived" },
+        d2: { host_id: "h1", state: "archived" },
+      });
+      waitLroMock = jest.fn(async () => ({ status: "succeeded" }));
+      let canceled = false;
+      waitLroMock.mockImplementationOnce(async () => {
+        canceled = true;
+        return { status: "succeeded" };
+      });
+      await expect(
+        copy({ dests, shouldAbort: async () => canceled }),
+      ).rejects.toThrow("copy canceled");
+      expect(starts).toEqual(["d1"]);
+      expect(cpMock).not.toHaveBeenCalled();
+    });
+
+    it("waits for an archive under way, then restores the archived project", async () => {
+      const projects: Record<string, ProjectMeta> = {
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archiving" },
+      };
+      archived(projects);
+      jest.restoreAllMocks(); // real time for the poll
+      setTimeout(() => (projects.dest.state = "archived"), 300);
+      await copy();
+      expect(starts).toEqual(["dest"]);
+      expect(cpMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("waits for an archive under way that is undone, then copies", async () => {
+      const projects: Record<string, ProjectMeta> = {
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archiving" },
+      };
+      archived(projects);
+      jest.restoreAllMocks();
+      setTimeout(() => (projects.dest.state = "opened"), 300);
+      await copy();
+      expect(startMock).not.toHaveBeenCalled();
+      expect(cpMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("never waits on an archive past the copy's deadline", async () => {
+      archived({
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archiving" },
+      });
+      const base = queryMock;
+      queryMock = jest.fn(async (sql: string, params: any[]) => {
+        if (sql.includes("state->>'state'")) now += 60; // time passes
+        return await base(sql, params);
+      });
+      await expect(copy({ timeout_ms: 100 })).rejects.toThrow(
+        "timed out restoring archived project dest",
+      );
+      expect(startMock).not.toHaveBeenCalled();
+      expect(cpMock).not.toHaveBeenCalled();
+    });
+
+    it("writes nothing into a project that began being archived during the copy", async () => {
+      // the same-host copy's re-check, right before writing: an archive
+      // began after the project was found not archived
+      const projects: Record<string, ProjectMeta> = {
+        src: { host_id: "h1" },
+        dest: { host_id: "h1" },
+      };
+      queryMock = makeProjectQuery(projects);
+      const base = queryMock;
+      let reads = 0;
+      queryMock = jest.fn(async (sql: string, params: any[]) => {
+        if (sql.includes("state->>'state'") && ++reads == 2) {
+          projects.dest.state = "archiving";
+        }
+        return await base(sql, params);
+      });
+      await expect(copy()).rejects.toThrow(
+        "project dest began being archived during the copy: copy again once it is restored",
+      );
+      expect(cpMock).not.toHaveBeenCalled();
+      expect(startMock).not.toHaveBeenCalled();
+    });
+
+    it("checks again before each of several same-host copies", async () => {
+      // an archive begins during the first cp: the second must not run
+      const projects: Record<string, ProjectMeta> = {
+        src: { host_id: "h1" },
+        dest: { host_id: "h1" },
+      };
+      queryMock = makeProjectQuery(projects);
+      cpMock = jest.fn(async () => {
+        projects.dest.state = "archiving";
+      });
+      await expect(
+        copy({
+          src: {
+            project_id: "src",
+            base_path: "/root/hw1",
+            path: ["/root/hw1/a.txt", "/root/hw1/nested/b.txt"],
+          },
+          dests: [{ project_id: "dest", path: "/root/submitted" }],
+        }),
+      ).rejects.toThrow("project dest began being archived during the copy");
+      expect(cpMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("has no deadline of its own when the copy has none", async () => {
+      archived({
+        src: { host_id: "h1" },
+        dest: { host_id: "h1", state: "archived" },
+      });
+      await copy({ timeout_ms: 0 });
+      expect(waitLroMock).toHaveBeenCalledWith(
+        expect.objectContaining({ op_id: "start-dest", timeout_ms: undefined }),
+      );
+    });
   });
 
   it("copies same-host absolute path via local cp", async () => {

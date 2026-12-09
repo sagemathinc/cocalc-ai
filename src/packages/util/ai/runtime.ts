@@ -1,7 +1,10 @@
 import type { CodexSessionConfig } from "./codex";
 import { parseHarnessSessionSettings } from "./harness-controls";
 import type { HarnessSessionSettings } from "./harness-controls";
-import { getQualifiedHarnessCandidate } from "./qualified-harnesses";
+import {
+  getQualifiedHarnessCandidate,
+  isQualifiedHarnessRevision,
+} from "./qualified-harnesses";
 import { isValidUUID } from "../misc";
 
 /** Project-managed configuration only. Never store credential values here. */
@@ -215,9 +218,6 @@ export function harnessHostVersionMessage(
   return "This project's server runs an older version of CoCalc than this page, so it cannot run this agent. Upgrading the project's server to the current CoCalc release fixes this; resubmitting does not.";
 }
 
-// A semantic version, as npm package versions are (e.g. 0.113.0, 1.2.3-rc.1).
-const QUALIFIED_REVISION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-
 /** Fail closed instead of interpreting an unknown runtime as native Codex. */
 export function parseAcpHarnessProfile(value: unknown): AcpHarnessProfile {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -275,7 +275,7 @@ export function parseAcpHarnessProfile(value: unknown): AcpHarnessProfile {
       throw Error("Unsupported qualified ACP harness or revision");
     }
     // A revision names a release of the adapter; words like "latest" do not.
-    if (!QUALIFIED_REVISION.test(revision)) {
+    if (!isQualifiedHarnessRevision(revision)) {
       throw Error("Invalid ACP profile revision");
     }
     return {

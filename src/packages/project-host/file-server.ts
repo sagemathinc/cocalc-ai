@@ -3124,7 +3124,10 @@ async function applyPathCopyArchive({
       archive.roots.map((root) => [root.archive_path, root]),
     );
     for (const dest of dests) {
-      await ensureVolume(dest.project_id);
+      // not reported provisioned: see applyCopyRow (pending-copies.ts)
+      await ensureVolume(dest.project_id, undefined, {
+        reportProvisioned: false,
+      });
       const volume = await getVolume(dest.project_id);
       const projectRoot = volume.path;
       const destFs = createProjectSandboxFilesystem({

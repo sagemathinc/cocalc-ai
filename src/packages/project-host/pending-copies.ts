@@ -156,7 +156,12 @@ async function applyCopyRow(
     destPath = path.posix.basename(srcPath);
   }
 
-  await ensureVolume(row.dest_project_id);
+  // A copy only makes the volume to write into: not the project's files.  A
+  // volume it had to make (e.g., the project was archived) is not reported
+  // provisioned, so the project's next start still restores its backup.
+  await ensureVolume(row.dest_project_id, undefined, {
+    reportProvisioned: false,
+  });
   const volume = await getVolume(row.dest_project_id);
   const projectRoot = volume.path;
 
