@@ -241,7 +241,7 @@ export function registerProjectOpsCommands(
     runLocalCommand,
     resolveProjectFromArgOrContext,
     emitProjectFileCatHumanContent,
-    resolveHost,
+    resolveHostTarget,
     waitForLro,
     waitForProjectPlacement,
     resolveProject,
@@ -769,7 +769,8 @@ export function registerProjectOpsCommands(
       ) => {
         await withContext(command, "project move", async (ctx) => {
           const ws = await resolveProjectFromArgOrContext(ctx, opts.project);
-          const host = await resolveHost(ctx, opts.host);
+          // The hub resolves the destination across bays and checks can_place.
+          const host = await resolveHostTarget(ctx, opts.host);
           const op = await ctx.hub.projects.moveProject({
             project_id: ws.project_id,
             dest_host_id: host.id,

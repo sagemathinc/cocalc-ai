@@ -3,11 +3,14 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { Command } from "commander";
+import { requireListedHostTarget } from "../core/project-resolve";
 
 export type DevCommandDeps = {
   runLocalCommand: any;
   withContext: any;
   resolveHost: any;
+  resolveHostTarget: any;
+  resolveHostForDisplay: any;
   resolveProjectFromArgOrContext: any;
   resolveProjectProjectApi: any;
   waitForLro: any;
@@ -18,6 +21,26 @@ type CommandCapture = {
   stdout: string;
   stderr: string;
 };
+
+// The host block of dev trace-url. A host this account cannot list is shown
+// by the project's host id only, marked observed: false.
+function traceUrlHost(
+  host_id: string | null | undefined,
+  host: { id: string; name: string; status?: string | null } | null,
+) {
+  if (!host_id) {
+    return null;
+  }
+  if (host == null) {
+    return { host_id, name: null, status: null, observed: false };
+  }
+  return {
+    host_id: host.id,
+    name: host.name,
+    status: host.status ?? null,
+    observed: true,
+  };
+}
 
 function cliPackageRoot(): string {
   return resolve(__dirname, "../../..");
@@ -280,6 +303,8 @@ export function registerDevCommand(
     runLocalCommand,
     withContext,
     resolveHost,
+    resolveHostTarget,
+    resolveHostForDisplay,
     resolveProjectFromArgOrContext,
     resolveProjectProjectApi,
     waitForLro,
@@ -390,9 +415,13 @@ export function registerDevCommand(
                 target.projectIdentifier,
               )
             : undefined;
-          const host = await resolveHost(
-            ctx,
-            target.hostIdentifier ?? `${project?.host_id ?? ""}`,
+          // The version read after the rollout needs a host row, so a host
+          // this account cannot list is refused here, before any write.
+          const host = requireListedHostTarget(
+            await resolveHostTarget(
+              ctx,
+              target.hostIdentifier ?? `${project?.host_id ?? ""}`,
+            ),
           );
           const steps: Record<string, unknown>[] = [];
 
@@ -520,9 +549,13 @@ export function registerDevCommand(
                 target.projectIdentifier,
               )
             : undefined;
-          const host = await resolveHost(
-            ctx,
-            target.hostIdentifier ?? `${project?.host_id ?? ""}`,
+          // The version read after the rollout needs a host row, so a host
+          // this account cannot list is refused here, before any write.
+          const host = requireListedHostTarget(
+            await resolveHostTarget(
+              ctx,
+              target.hostIdentifier ?? `${project?.host_id ?? ""}`,
+            ),
           );
           const steps: Record<string, unknown>[] = [];
 
@@ -690,7 +723,9 @@ export function registerDevCommand(
             `${project?.host_id ?? ""}`.trim() ||
             undefined;
           if (hostIdentifier) {
-            const host = await resolveHost(ctx, hostIdentifier);
+            const host = await resolveHost(ctx, hostIdentifier, {
+              lookup: "admin-required",
+            });
             const connection = await ctx.hub.hosts.resolveHostConnection({
               host_id: host.id,
             });
@@ -755,7 +790,9 @@ export function registerDevCommand(
           );
           const spec = await api.apps.getAppSpec(appPath.app_id);
           const status = await api.apps.statusApp(appPath.app_id);
-          const host = ws.host_id ? await resolveHost(ctx, ws.host_id) : null;
+          const host = ws.host_id
+            ? await resolveHostForDisplay(ctx, ws.host_id)
+            : null;
           return {
             ...result,
             kind: "project-app-path",
@@ -764,14 +801,7 @@ export function registerDevCommand(
               title: ws.title,
               host_id: ws.host_id,
             },
-            host:
-              host == null
-                ? null
-                : {
-                    host_id: host.id,
-                    name: host.name,
-                    status: host.status ?? null,
-                  },
+            host: traceUrlHost(ws.host_id, host),
             app: {
               app_id: spec.id,
               kind: spec.kind,
@@ -797,7 +827,9 @@ export function registerDevCommand(
           const candidates = statuses.filter(
             (item) => item.port === proxyPath.port,
           );
-          const host = ws.host_id ? await resolveHost(ctx, ws.host_id) : null;
+          const host = ws.host_id
+            ? await resolveHostForDisplay(ctx, ws.host_id)
+            : null;
           return {
             ...result,
             kind: "project-port-path",
@@ -806,14 +838,7 @@ export function registerDevCommand(
               title: ws.title,
               host_id: ws.host_id,
             },
-            host:
-              host == null
-                ? null
-                : {
-                    host_id: host.id,
-                    name: host.name,
-                    status: host.status ?? null,
-                  },
+            host: traceUrlHost(ws.host_id, host),
             route: proxyPath,
             matching_apps: candidates,
           };
