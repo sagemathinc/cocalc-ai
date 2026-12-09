@@ -483,6 +483,26 @@ async function filterRowsPlaceableByAccount<T extends HostRegistryRow>({
   });
 }
 
+// A start that restored a project's backup leaves its files on its host:
+// record that here, as the start finishes.  The host also reports it, but
+// that report can arrive while the project is still archived (before the
+// running state above is written), and is then ignored (host-status.ts);
+// without this the next start would restore again, moving the newer home
+// aside.
+async function recordRestoredStorage(
+  project_id: string,
+  restore: "auto" | "recover" | "none",
+  state?: unknown,
+): Promise<void> {
+  // (a host answers with a state name or a {state, time})
+  const name = typeof state === "string" ? state : (state as any)?.state;
+  if (restore === "none" || (name ?? "running") !== "running") return;
+  await getPool().query(
+    "UPDATE projects SET provisioned=TRUE, provisioned_checked_at=NOW() WHERE project_id=$1",
+    [project_id],
+  );
+}
+
 async function saveProjectStateSnapshot(
   project_id: string,
   state: string | { state?: string; time?: string | Date } | undefined,
@@ -1481,6 +1501,8 @@ export async function startProjectOnHost(
               project_bundle_version: live.project_bundle_version,
               tools_version: live.tools_version,
             });
+            // the host already runs it, so its storage is there
+            await recordRestoredStorage(project_id, restore, live.state);
             return;
           }
         } catch (err) {
@@ -1510,6 +1532,7 @@ export async function startProjectOnHost(
         project_bundle_version: response.project_bundle_version,
         tools_version: response.tools_version,
       });
+      await recordRestoredStorage(project_id, restore, response.state);
       if (opts?.lro_op_id) {
         mergeStartProjectTimings(opts.lro_op_id, {
           ...response.phase_timings_ms,
@@ -1537,6 +1560,7 @@ export async function startProjectOnHost(
           project_bundle_version: retry.project_bundle_version,
           tools_version: retry.tools_version,
         });
+        await recordRestoredStorage(project_id, restore, retry.state);
         if (opts?.lro_op_id) {
           mergeStartProjectTimings(opts.lro_op_id, {
             ...retry.phase_timings_ms,

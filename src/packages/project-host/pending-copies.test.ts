@@ -68,6 +68,18 @@ jest.mock("./master-status", () => ({
   getMasterConatClient: jest.fn(() => ({})),
 }));
 
+let mockResident = true;
+jest.mock("./project-residency", () => ({
+  PROJECT_NOT_RESIDENT: "PROJECT_NOT_RESIDENT",
+  assertProjectResident: jest.fn(() => {
+    if (!mockResident) {
+      throw Object.assign(new Error("not resident"), {
+        code: "PROJECT_NOT_RESIDENT",
+      });
+    }
+  }),
+}));
+
 jest.mock("./sqlite/hosts", () => ({
   getLocalHostId: jest.fn(() => "host-1"),
 }));
@@ -92,6 +104,7 @@ describe("project-host pending copies", () => {
     projectRoot = await mkdtemp(path.join(os.tmpdir(), "cocalc-copy-test-"));
     mockStatusUpdates = [];
     mockExact = true;
+    mockResident = true;
     mockCallHub = jest.fn(async ({ name, args }) => {
       if (name === "hosts.claimPendingCopies") {
         return [
@@ -122,6 +135,18 @@ describe("project-host pending copies", () => {
 
   afterEach(async () => {
     await rm(projectRoot, { recursive: true, force: true });
+  });
+
+  it("leaves a copy into a project not on this host queued, writing nothing", async () => {
+    // archived (or moved away): its files are only in its backup
+    mockResident = false;
+    const { ensureVolume } = await import("./file-server");
+    const volumesBefore = (ensureVolume as jest.Mock).mock.calls.length;
+    const { applyPendingCopies } = await import("./pending-copies");
+    await expect(applyPendingCopies({ limit: 1 })).resolves.toBe(1);
+    // not reported failed: the hub hands it out again once it is restored
+    expect(mockStatusUpdates).toEqual([]);
+    expect((ensureVolume as jest.Mock).mock.calls.length).toBe(volumesBefore);
   });
 
   it("replaces the exact destination instead of nesting a recollection", async () => {

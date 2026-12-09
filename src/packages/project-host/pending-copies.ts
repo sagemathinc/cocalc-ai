@@ -1,3 +1,7 @@
+import {
+  assertProjectResident,
+  PROJECT_NOT_RESIDENT,
+} from "./project-residency";
 import path from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -136,6 +140,9 @@ async function applyCopyRow(
   row: ProjectCopyRow,
   deadline: number,
 ): Promise<void> {
+  // Never into a project whose files are only in its backup (archived or
+  // moved away from this host): its restore would move the copy aside.
+  assertProjectResident(row.dest_project_id);
   const srcPath = normalizeBackupPath(row.src_path);
   let destPath = normalizeCopyPath(row.dest_path, "dest_path");
   const destHomeRelative = projectRuntimeHomeRelativePath(destPath);
@@ -316,6 +323,17 @@ export async function applyPendingCopies({
       await applyCopyRow(row, deadline);
       await reportCopyStatus(row, "done");
     } catch (err) {
+      if ((err as any)?.code === PROJECT_NOT_RESIDENT) {
+        // Not failed: left 'applying', so the hub reclaims it once the claim
+        // goes stale (STALE_APPLYING_MS, 35 minutes; later copies to
+        // the same path wait on it until then), and hands it out again once
+        // the project is restored.
+        logger.warn("pending copy into a project not on this host; later", {
+          copy_id: row.copy_id,
+          dest_project_id: row.dest_project_id,
+        });
+        continue;
+      }
       logger.warn("pending copy failed", {
         src_project_id: row.src_project_id,
         dest_project_id: row.dest_project_id,
