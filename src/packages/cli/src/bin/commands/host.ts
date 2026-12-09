@@ -13,7 +13,14 @@ import { humanSize } from "@cocalc/util/misc";
 import { isValidUUID } from "@cocalc/util/misc";
 
 import { printArrayTable } from "../core/cli-output";
+import {
+  isAdminViewNotAuthorizedError,
+  type ResolvedHostTarget,
+} from "../core/project-resolve";
 import { registerHostExamCommands } from "./host-exam";
+
+const HOST_BOOTSTRAP_LIFECYCLE_ABSENT_REASON =
+  "the host row has no bootstrap lifecycle";
 
 type HostRuntimeLogRow = {
   host_id: string;
@@ -162,6 +169,7 @@ export type HostCommandDeps = {
   withContext: any;
   listHosts: any;
   resolveHost: any;
+  resolveHostTarget: any;
   normalizeHostProviderValue: any;
   summarizeHostCatalogEntries: any;
   emitProjectFileCatHumanContent: any;
@@ -1621,6 +1629,7 @@ export function registerHostCommand(
     withContext,
     listHosts,
     resolveHost,
+    resolveHostTarget,
     normalizeHostProviderValue,
     summarizeHostCatalogEntries,
     emitProjectFileCatHumanContent,
@@ -1656,13 +1665,14 @@ export function registerHostCommand(
         return match;
       }
     } catch (err) {
-      if (!/not authorized/i.test(`${err}`)) {
+      // Only the hub's exact admin_view refusal falls back to the account's
+      // own and granted hosts; every other error propagates.
+      if (!isAdminViewNotAuthorizedError(err)) {
         throw err;
       }
     }
     return await resolveHost(ctx, hostIdentifier, {
       include_deleted: true,
-      admin_view: true,
     });
   }
   const host = program.command("host").description("host operations");
@@ -1908,7 +1918,7 @@ export function registerHostCommand(
       async (hostIdentifier: string, machineType: string, command: Command) => {
         await withContext(command, "host machine-type", async (ctx) => {
           const h = await resolveHost(ctx, hostIdentifier, {
-            admin_view: true,
+            lookup: "admin-required",
           });
           const requestedMachineType = `${machineType}`.trim();
           if (!requestedMachineType) {
@@ -1936,7 +1946,7 @@ export function registerHostCommand(
       async (hostIdentifier: string, diskGb: string, command: Command) => {
         await withContext(command, "host disk-size", async (ctx) => {
           const h = await resolveHost(ctx, hostIdentifier, {
-            admin_view: true,
+            lookup: "admin-required",
           });
           const requestedDiskGb = parseOptionalPositiveInteger(
             diskGb,
@@ -1968,7 +1978,7 @@ export function registerHostCommand(
       async (hostIdentifier: string, fundingMode: string, command: Command) => {
         await withContext(command, "host funding-mode", async (ctx) => {
           const h = await resolveHost(ctx, hostIdentifier, {
-            admin_view: true,
+            lookup: "admin-required",
           });
           const requestedFundingMode = `${fundingMode}`.trim().toLowerCase();
           if (!HOST_CREATE_FUNDING_MODES.has(requestedFundingMode)) {
@@ -2118,14 +2128,32 @@ export function registerHostCommand(
     .description("show desired vs installed bootstrap/tool lifecycle state")
     .action(async (hostIdentifier: string, command: Command) => {
       await withContext(command, "host bootstrap-status", async (ctx) => {
-        const h = await resolveHost(ctx, hostIdentifier);
-        return {
+        // A real host row from the admin list, or an error: there is never
+        // output for a host that was not read.
+        const h = await resolveHost(ctx, hostIdentifier, {
+          lookup: "admin-required",
+        });
+        const lifecycle = h.bootstrap_lifecycle ?? null;
+        const result = {
           host_id: h.id,
           name: h.name,
           status: h.status ?? "",
+          status_observed: `${h.status ?? ""}` !== "",
           bootstrap: h.bootstrap ?? null,
-          bootstrap_lifecycle: h.bootstrap_lifecycle ?? null,
+          bootstrap_lifecycle: lifecycle,
+          lifecycle_observed: lifecycle != null,
+          ...(lifecycle == null
+            ? { absent_reason: HOST_BOOTSTRAP_LIFECYCLE_ABSENT_REASON }
+            : {}),
         };
+        if (!ctx.globals.json && ctx.globals.output !== "json") {
+          return {
+            ...result,
+            bootstrap_lifecycle:
+              lifecycle ?? `absent (${HOST_BOOTSTRAP_LIFECYCLE_ABSENT_REASON})`,
+          };
+        }
+        return result;
       });
     });
 
@@ -2216,7 +2244,7 @@ export function registerHostCommand(
         await withContext(command, "host scratch set", async (ctx) => {
           const h = await resolveHost(ctx, hostIdentifier, {
             include_deleted: true,
-            admin_view: true,
+            lookup: "admin-required",
           });
           const sizeGb = parseOptionalPositiveInteger(opts.sizeGb, "--size-gb");
           if (sizeGb == null) {
@@ -2272,7 +2300,7 @@ export function registerHostCommand(
         await withContext(command, "host scratch delete", async (ctx) => {
           const h = await resolveHost(ctx, hostIdentifier, {
             include_deleted: true,
-            admin_view: true,
+            lookup: "admin-required",
           });
           if (!opts.yes) {
             throw new Error(
@@ -2566,7 +2594,7 @@ export function registerHostCommand(
     command: Command,
   ) {
     await withContext(command, `host projects-${action}`, async (ctx) => {
-      const h = await resolveHost(ctx, hostIdentifier);
+      const h = await resolveHostTarget(ctx, hostIdentifier);
       const { state_filter, project_state } = parseHostProjectsActionFilter(
         opts,
         action,
@@ -2635,7 +2663,7 @@ export function registerHostCommand(
     command: Command,
   ) {
     await withContext(command, "host projects-backup", async (ctx) => {
-      const h = await resolveHost(ctx, hostIdentifier);
+      const h = await resolveHostTarget(ctx, hostIdentifier);
       const parallel =
         parseOptionalPositiveInteger(opts.parallel, "--parallel") ?? undefined;
       const op = await ctx.hub.hosts.backupHostProjects({
@@ -2693,7 +2721,7 @@ export function registerHostCommand(
     command: Command,
   ) {
     await withContext(command, contextLabel, async (ctx) => {
-      const host = await resolveHost(ctx, hostIdentifier);
+      const host = await resolveHostTarget(ctx, hostIdentifier);
       const components = parseManagedComponentKindsOption(opts.component);
       const desiredVersion = opts.preserveDesiredState
         ? desiredManagedComponentRestartVersion({
@@ -2885,7 +2913,7 @@ export function registerHostCommand(
         command: Command,
       ) => {
         await withContext(command, "host logs", async (ctx) => {
-          const h = await resolveHost(ctx, hostIdentifier);
+          const h = await resolveHostTarget(ctx, hostIdentifier);
           const lines = Number(opts.tail ?? "200");
           const sourceRaw = `${opts.source ?? ""}`.trim();
           const fetchAll = opts.all || sourceRaw === "all";
@@ -3289,7 +3317,9 @@ Examples:
           if (bootstrapScope && !opts.forceBootstrap) {
             throw new Error("--bootstrap-scope requires --force-bootstrap");
           }
-          const hosts = opts.allOnline
+          // A row from the admin list, or one resolved target; the loop
+          // below reads only id and name.
+          const hosts: Array<HostRow | ResolvedHostTarget> = opts.allOnline
             ? (
                 (await listHosts(ctx, {
                   include_deleted: false,
@@ -3297,7 +3327,7 @@ Examples:
                   admin_view: true,
                 })) as HostRow[]
               ).filter(isHostOnlineForUpgrade)
-            : [await resolveHost(ctx, hostIdentifier)];
+            : [await resolveHostTarget(ctx, hostIdentifier)];
 
           if (hosts.length === 0) {
             return {
@@ -3440,7 +3470,7 @@ Examples:
           ) {
             throw new Error("--expected-minutes must be a positive number");
           }
-          const hostRow = await resolveHost(ctx, hostIdentifier);
+          const hostRow = await resolveHostTarget(ctx, hostIdentifier);
           const browserId =
             `${opts.browserId ?? process.env.COCALC_BROWSER_ID ?? ""}`.trim();
           const op = await ctx.hub.hosts.relocateHost({
@@ -3523,7 +3553,7 @@ Examples:
           if (!opts.clear && (!opts.at || !opts.minutes)) {
             throw new Error("give --at and --minutes, or --clear");
           }
-          const hostRow = await resolveHost(ctx, hostIdentifier);
+          const hostRow = await resolveHostTarget(ctx, hostIdentifier);
           const browserId =
             `${opts.browserId ?? process.env.COCALC_BROWSER_ID ?? ""}`.trim();
           const notice = await ctx.hub.hosts.setHostMaintenanceNotice({
@@ -3566,7 +3596,7 @@ Examples:
               "mode must be cloudflare-tunnel or cloudflare-proxy",
             );
           }
-          const hostRow = await resolveHost(ctx, hostIdentifier);
+          const hostRow = await resolveHostTarget(ctx, hostIdentifier);
           const op = await ctx.hub.hosts.setHostPublicRouteMode({
             id: hostRow.id,
             mode,
@@ -3722,7 +3752,7 @@ Examples:
               "specify at most one of --to/--to-version or --last-known-good",
             );
           }
-          const host = await resolveHost(ctx, hostIdentifier);
+          const host = await resolveHostTarget(ctx, hostIdentifier);
           const parsedTarget = parseRuntimeDeploymentTarget({
             artifact:
               `${opts.artifact ?? "project-host"}`.trim() || "project-host",
@@ -4005,7 +4035,9 @@ does not yet have the required runtime artifact version installed.
           const components = opts.component?.length
             ? parseManagedComponentKindsOption(opts.component)
             : undefined;
-          const hosts = opts.allOnline
+          // A row from the admin list, or one resolved target; the loop
+          // below reads only id and name.
+          const hosts: Array<HostRow | ResolvedHostTarget> = opts.allOnline
             ? (
                 (await listHosts(ctx, {
                   include_deleted: false,
@@ -4013,7 +4045,7 @@ does not yet have the required runtime artifact version installed.
                   admin_view: true,
                 })) as HostRow[]
               ).filter(isHostOnlineForUpgrade)
-            : [await resolveHost(ctx, hostIdentifier)];
+            : [await resolveHostTarget(ctx, hostIdentifier)];
           if (hosts.length === 0) {
             return {
               status: "skipped",
@@ -4162,7 +4194,7 @@ version when available, or \`--to-version\` to force a specific published versio
               "specify at most one of --to-version or --last-known-good",
             );
           }
-          const host = await resolveHost(ctx, hostIdentifier);
+          const host = await resolveHostTarget(ctx, hostIdentifier);
           const parsedTarget = parseRuntimeDeploymentTarget(opts);
           if (opts.dryRun) {
             return await dryRunHostRuntimeDeploymentRollback({
@@ -4687,7 +4719,7 @@ Examples:
                   "--drain-deadline-seconds",
                 );
           const resolvedHost = opts.host
-            ? await resolveHost(ctx, opts.host)
+            ? await resolveHostTarget(ctx, opts.host)
             : undefined;
           const deployments = await ctx.hub.hosts.setHostRuntimeDeployments({
             scope_type,
@@ -5142,7 +5174,7 @@ Examples:
         command: Command,
       ) => {
         await withContext(command, "host start", async (ctx) => {
-          const h = await resolveHost(ctx, hostIdentifier);
+          const h = await resolveHostTarget(ctx, hostIdentifier);
           const op = await ctx.hub.hosts.startHost({ id: h.id });
           if (!opts.wait) {
             return {
@@ -5208,7 +5240,7 @@ Examples:
         command: Command,
       ) => {
         await withContext(command, "host stop", async (ctx) => {
-          const h = await resolveHost(ctx, hostIdentifier);
+          const h = await resolveHostTarget(ctx, hostIdentifier);
           const op = await ctx.hub.hosts.stopHost({
             id: h.id,
             skip_backups: !!opts.skipBackups,
@@ -5257,7 +5289,7 @@ Examples:
         command: Command,
       ) => {
         await withContext(command, "host restart", async (ctx) => {
-          const h = await resolveHost(ctx, hostIdentifier);
+          const h = await resolveHostTarget(ctx, hostIdentifier);
           const modeRaw = `${opts.mode ?? "reboot"}`.trim().toLowerCase();
           const mode = opts.hard ? "hard" : modeRaw;
           if (mode !== "reboot" && mode !== "hard") {
@@ -5351,9 +5383,9 @@ Examples:
         command: Command,
       ) => {
         await withContext(command, "host drain", async (ctx) => {
-          const source = await resolveHost(ctx, hostIdentifier);
+          const source = await resolveHostTarget(ctx, hostIdentifier);
           const dest = opts.destHost
-            ? await resolveHost(ctx, opts.destHost)
+            ? await resolveHostTarget(ctx, opts.destHost)
             : null;
           let requestedParallel: number | undefined;
           if (opts.parallel != null) {
@@ -5429,7 +5461,7 @@ Examples:
         command: Command,
       ) => {
         await withContext(command, "host delete", async (ctx) => {
-          const h = await resolveHost(ctx, hostIdentifier);
+          const h = await resolveHostTarget(ctx, hostIdentifier);
           const op = await ctx.hub.hosts.deleteHost({
             id: h.id,
             skip_backups: !!opts.skipBackups,
@@ -5480,7 +5512,7 @@ Examples:
         command: Command,
       ) => {
         await withContext(command, "host deletion-protection", async (ctx) => {
-          const h = await resolveHost(ctx, hostIdentifier);
+          const h = await resolveHostTarget(ctx, hostIdentifier);
           const normalized = state.trim().toLowerCase();
           const enabled =
             normalized === "on" ||

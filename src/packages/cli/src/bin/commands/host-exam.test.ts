@@ -8,6 +8,10 @@ import { describe, it } from "node:test";
 import { Command } from "commander";
 
 import type { HostExamState } from "@cocalc/conat/hub/api/hosts";
+import {
+  HostNotFoundError,
+  resolveHost as resolveHostCore,
+} from "../core/project-resolve";
 import { registerHostExamCommands } from "./host-exam";
 
 const host = {
@@ -42,7 +46,9 @@ function initialState(): HostExamState {
   };
 }
 
-function makeHarness() {
+// realHostRows: resolve hosts with the real resolver against this host list
+// instead of the fixed test host.
+function makeHarness(realHostRows?: any[]) {
   let state = initialState();
   let output: any;
   const calls: Record<string, any[]> = {};
@@ -52,6 +58,10 @@ function makeHarness() {
   };
   const hub = {
     hosts: {
+      listHosts: async (opts: any) => {
+        record("listHosts", opts);
+        return realHostRows ?? [];
+      },
       getHostExamState: async (opts: any) => {
         record("status", opts);
         return state;
@@ -162,9 +172,11 @@ function makeHarness() {
     registerHostExamCommands({
       hostCommand,
       deps: {
-        resolveHost: async () => host,
+        resolveHost: realHostRows
+          ? (ctx: any, id: string, opts?: any) => resolveHostCore(ctx, id, opts)
+          : async () => host,
         withContext: async (_command: Command, _label: string, action: any) => {
-          output = await action({ hub });
+          output = await action({ hub, projectCache: new Map() });
         },
       },
     });
@@ -331,5 +343,34 @@ describe("host exam commands", () => {
     ]);
     await assert.rejects(harness.run(["end", "exam-test"]), /without --yes/);
     assert.equal(harness.calls.end, undefined);
+  });
+});
+
+describe("host exam host resolution", () => {
+  it("refuses an exam write on a host this account cannot list, with zero writes", async () => {
+    const harness = makeHarness([]);
+    await assert.rejects(
+      () => harness.run(["configure", host.id, "--enable"]),
+      HostNotFoundError,
+    );
+    assert.deepEqual(Object.keys(harness.calls), ["listHosts"]);
+  });
+
+  it("prints capacity guidance from the real host row", async () => {
+    const harness = makeHarness([
+      { ...host, host_cpu_count: 12, host_ram_gb: 48 },
+    ]);
+    const configured = await harness.run([
+      "configure",
+      host.id,
+      "--enable",
+      "--max-projects",
+      "20",
+    ]);
+    assert.equal(configured.host_id, host.id);
+    assert.equal(configured.host_name, "exam-test");
+    assert.equal(configured.capacity_guidance.actual_cpu, 12);
+    assert.equal(configured.capacity_guidance.actual_ram_gb, 48);
+    assert.equal(harness.calls.configure.length, 1);
   });
 });

@@ -26,6 +26,14 @@ test("project create forwards a reserved UUID to the authorized server API", asy
       }),
     isValidUUID: (value) => value === id,
     resolveHost: async () => ({ id: "host-id" }),
+    resolveHostTarget: async () => ({
+      kind: "host-target",
+      id: "host-id",
+      name: "host-id",
+      bay_id: null,
+      visible: true,
+      visibility: "admin",
+    }),
   } as any);
   await program.parseAsync([
     "node",
