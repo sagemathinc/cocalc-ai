@@ -928,6 +928,25 @@ describe("records, warnings and report shape", () => {
     assert.match((out.warnings ?? []).join(" "), /NO PH GATE/);
   });
 
+  it("standalone rollback: observable in Phase A, unobservable in the Phase B fresh read, writes nothing (exit 3)", async () => {
+    const h = harness([{ id: A }]);
+    const forward = await runForward(h.api, { ...base, hosts: [A] });
+    assert.equal(forward.exit_code, EXIT.OK, forward.stop);
+    // Phase A's lifecycle read is real; Phase B's fresh read is null
+    h.hosts.get(A)!.lifecycleQueue = ["real", null];
+    h.calls.length = 0;
+    const out = await runRollback(h.api, {
+      ...base,
+      reason: "rb",
+      manifest: manifestFor(forward),
+    });
+    assert.equal(out.exit_code, EXIT.STOPPED_NO_WRITE);
+    assert.equal(out.hosts[0].outcome, "stop");
+    assert.equal(out.hosts[0].skip_reason, "lifecycle-unobservable");
+    assert.deepEqual(out.hosts[0].steps, ["A", "B"]);
+    assert.deepEqual(h.writes(), []);
+  });
+
   it("standalone rollback: one observable host and one unobservable host write nothing (exit 3)", async () => {
     const B2 = B;
     const h = harness([{ id: A }, { id: B2 }]);

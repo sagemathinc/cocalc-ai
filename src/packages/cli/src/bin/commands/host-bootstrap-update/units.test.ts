@@ -708,14 +708,20 @@ describe("ssh read", () => {
   });
 
   it("uses a fixed argv with no shell and the constant remote read", () => {
-    const argv = sshArgv("/pins/config", `alias-${HOST}`);
-    assert.deepEqual(argv.slice(0, 9), [
+    const argv = sshArgv(
+      "/stage/config",
+      `alias-${HOST}`,
+      "/stage/known_hosts",
+    );
+    assert.deepEqual(argv.slice(0, 11), [
       "-F",
-      "/pins/config",
+      "/stage/config",
       "-o",
       "BatchMode=yes",
       "-o",
       "StrictHostKeyChecking=yes",
+      "-o",
+      "UserKnownHostsFile=/stage/known_hosts",
       "-o",
       "GlobalKnownHostsFile=/dev/null",
       "--",

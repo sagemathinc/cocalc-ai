@@ -11,7 +11,13 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { Command } from "commander";
 
-import { registerHostBootstrapUpdateCommand } from "./host-bootstrap-update";
+import {
+  makeHelperVerifier,
+  redactArgv,
+  registerHostBootstrapUpdateCommand,
+  type SshSpawn,
+} from "./host-bootstrap-update";
+import { RecordDir } from "./host-bootstrap-update/records";
 
 const TARGET = "a".repeat(64);
 
@@ -232,5 +238,113 @@ describe("host bootstrap-update command", () => {
     assert.equal(out.exit_code, 2);
     assert.match(out.stop, /admin host list/);
     assert.deepEqual(h.hubCalls, ["listHosts"]);
+  });
+
+  it("redacts secret option values from the recorded argv", () => {
+    const argv = [
+      "node",
+      "cocalc",
+      "--api-key",
+      "K-SECRET",
+      "--cookie=C-SECRET",
+      "--api-key=K2-SECRET",
+      "--api-key-file",
+      "/path/kept",
+      "--bearer-token",
+      "T-SECRET",
+      "host",
+      "bootstrap-update",
+      "--record-dir",
+      "/records",
+    ];
+    const out = redactArgv(argv);
+    const text = JSON.stringify(out);
+    for (const secret of ["K-SECRET", "C-SECRET", "K2-SECRET", "T-SECRET"]) {
+      assert.ok(!text.includes(secret), secret);
+    }
+    assert.ok(out.includes("/path/kept"));
+    assert.ok(out.includes("/records"));
+    assert.equal(out.length, argv.length);
+  });
+
+  it("never writes secret argv values into manifest.json", () => {
+    const secrets = ["K1-SECRET", "K2-SECRET", "C1-SECRET", "C2-SECRET"];
+    const argv = [
+      "node",
+      "cocalc",
+      "--api-key",
+      secrets[0],
+      `--api-key=${secrets[1]}`,
+      "--cookie",
+      secrets[2],
+      `--cookie=${secrets[3]}`,
+      "host",
+      "bootstrap-update",
+    ];
+    const dir = path.join(
+      fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-update-argv-")),
+      "run",
+    );
+    const rec = RecordDir.create(dir);
+    rec.finalize({ argv: redactArgv(argv) });
+    const bytes = fs.readFileSync(path.join(dir, "manifest.json"), "utf8");
+    for (const secret of secrets) assert.ok(!bytes.includes(secret), secret);
+    assert.ok(bytes.includes("<redacted>"));
+  });
+
+  it("hands ssh only the bytes that were checked, even if the originals change after preflight", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-update-pin-"));
+    const known = path.join(dir, "known_hosts");
+    const knownOriginal = "pinned-alias ssh-ed25519 AAAAoriginal\n";
+    fs.writeFileSync(known, knownOriginal);
+    const configOriginal = `Host alias-${HOST}\n  User ops\n  UserKnownHostsFile ${known}\n`;
+    const config = path.join(dir, "config");
+    fs.writeFileSync(config, configOriginal);
+    const sha = (text: string) =>
+      createHash("sha256").update(text).digest("hex");
+    let seen:
+      | { args: string[]; config: string; known: string; stagedDir: string }
+      | undefined;
+    const spawn: SshSpawn = (file, args) => {
+      assert.equal(file, "/usr/bin/ssh");
+      const stagedConfig = args[args.indexOf("-F") + 1];
+      const knownArg = args.find((a) => a.startsWith("UserKnownHostsFile="))!;
+      const stagedKnown = knownArg.slice("UserKnownHostsFile=".length);
+      assert.equal(fs.statSync(stagedConfig).mode & 0o777, 0o400);
+      assert.equal(fs.statSync(stagedKnown).mode & 0o777, 0o400);
+      assert.equal(fs.statSync(path.dirname(stagedConfig)).mode & 0o777, 0o700);
+      seen = {
+        args,
+        config: fs.readFileSync(stagedConfig, "utf8"),
+        known: fs.readFileSync(stagedKnown, "utf8"),
+        stagedDir: path.dirname(stagedConfig),
+      };
+      return { status: 255, stdout: "", stderr: "test" };
+    };
+    const helper = makeHelperVerifier(
+      {
+        sshConfig: config,
+        sshConfigSha256: sha(configOriginal),
+        knownHostsSha256: sha(knownOriginal),
+        sshAlias: "alias-{host_id}",
+      },
+      spawn,
+    );
+    assert.equal(helper.preflight(HOST), null);
+    // the operator's files change after the pins were checked
+    fs.writeFileSync(config, `${configOriginal}  ProxyJump evil\n`);
+    fs.writeFileSync(known, "pinned-alias ssh-ed25519 AAAAattacker\n");
+    const read = await helper.verify(HOST, Buffer.from(""));
+    assert.equal(read.verdict.result, "not-observed");
+    assert.ok(seen, "ssh was spawned");
+    assert.equal(seen!.config, configOriginal);
+    assert.equal(seen!.known, knownOriginal);
+    assert.ok(!seen!.args.includes(config) && !seen!.args.includes(known));
+    assert.ok(seen!.args.includes("GlobalKnownHostsFile=/dev/null"));
+    assert.equal(
+      fs.existsSync(seen!.stagedDir),
+      false,
+      "the staging dir is removed",
+    );
   });
 });

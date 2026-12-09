@@ -172,7 +172,13 @@ export function checkSshConfig(text: string, alias: string): SshConfigCheck {
   return { ok: true, knownHostsFile: files[0] };
 }
 
-export function sshArgv(configPath: string, alias: string): string[] {
+// Command-line -o options take precedence over the config file, so the staged
+// known_hosts copy is the only file ssh consults.
+export function sshArgv(
+  configPath: string,
+  alias: string,
+  knownHostsPath: string,
+): string[] {
   return [
     "-F",
     configPath,
@@ -180,6 +186,8 @@ export function sshArgv(configPath: string, alias: string): string[] {
     "BatchMode=yes",
     "-o",
     "StrictHostKeyChecking=yes",
+    "-o",
+    `UserKnownHostsFile=${knownHostsPath}`,
     // trust only the Host block's pinned UserKnownHostsFile, not the system file
     "-o",
     "GlobalKnownHostsFile=/dev/null",

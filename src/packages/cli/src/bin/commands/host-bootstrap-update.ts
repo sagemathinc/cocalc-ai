@@ -11,6 +11,8 @@
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Command } from "commander";
 
 import type { HostCommandDeps } from "./host";
@@ -71,6 +73,36 @@ const ROLLBACK_CONFLICTS: Array<[keyof Options, string]> = [
 
 class UsageError extends Error {}
 
+// Secret-looking option values never reach the records: the value of any
+// option whose name mentions a key, cookie, token, password, secret or bearer
+// (except *-file options, which hold a path) is replaced, in both the
+// "--opt value" and "--opt=value" forms.
+const SECRET_OPTION_RE =
+  /^--[a-z0-9-]*(api-key|apikey|cookie|token|password|passwd|secret|bearer|credential)[a-z0-9-]*$/i;
+
+export function redactArgv(argv: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const eq = arg.indexOf("=");
+    const name = eq > 0 ? arg.slice(0, eq) : arg;
+    if (!SECRET_OPTION_RE.test(name) || name.endsWith("-file")) {
+      out.push(arg);
+      continue;
+    }
+    if (eq > 0) {
+      out.push(`${name}=<redacted>`);
+    } else {
+      out.push(arg);
+      if (i + 1 < argv.length) {
+        out.push("<redacted>");
+        i++;
+      }
+    }
+  }
+  return out;
+}
+
 // An absolute path: never an "ssh" found on PATH.
 const SSH_BINARY = "/usr/bin/ssh";
 // Waits for a reconcile use the CLI's --timeout; a helpers reconcile took
@@ -129,7 +161,36 @@ function refused(
 }
 
 // Validate the ssh pins before any write, and return the per-host read.
-function makeHelperVerifier(opts: Options) {
+export type SshSpawn = (
+  file: string,
+  args: string[],
+) => { status: number | null; stdout: string; stderr: string; error?: Error };
+
+const defaultSshSpawn: SshSpawn = (file, args) => {
+  const run = spawnSync(file, args, {
+    shell: false,
+    encoding: "utf8",
+    timeout: 120_000,
+  });
+  return {
+    status: run.status,
+    stdout: `${run.stdout ?? ""}`,
+    stderr: `${run.stderr ?? ""}`,
+    error: run.error,
+  };
+};
+
+// The helper read. The config and known_hosts bytes are read and sha-checked
+// once, before any write; ssh only ever reads those checked bytes, staged as
+// 0400 files in a private 0700 directory (passed with -F and
+// -o UserKnownHostsFile=), never the operator's paths.
+export function makeHelperVerifier(
+  opts: Pick<
+    Options,
+    "sshConfig" | "sshConfigSha256" | "knownHostsSha256" | "sshAlias"
+  >,
+  spawn: SshSpawn = defaultSshSpawn,
+) {
   if (
     !opts.sshConfig ||
     !opts.sshConfigSha256 ||
@@ -140,8 +201,8 @@ function makeHelperVerifier(opts: Options) {
       "--verify-helper-ssh needs --ssh-config, --ssh-config-sha256, --known-hosts-sha256 and --ssh-alias",
     );
   }
-  const configText = fs.readFileSync(opts.sshConfig);
-  if (sha256Hex(configText) !== opts.sshConfigSha256.toLowerCase()) {
+  const configBytes = fs.readFileSync(opts.sshConfig);
+  if (sha256Hex(configBytes) !== opts.sshConfigSha256.toLowerCase()) {
     throw new UsageError("--ssh-config does not match --ssh-config-sha256");
   }
   try {
@@ -150,8 +211,10 @@ function makeHelperVerifier(opts: Options) {
   } catch (error) {
     throw new UsageError(`${(error as any)?.message ?? error}`);
   }
-  // Every pin, for one resolved host. Run before any write (preflight) and
-  // again right before the read.
+  // the checked known_hosts bytes, read once (at preflight)
+  let knownBytes: Buffer | undefined;
+  // Every pin, for one resolved host: run before any write (preflight) and
+  // again on the cached, checked bytes right before the read.
   const pins = (
     hostId: string,
   ): { ok: true; alias: string } | { ok: false; reason: string } => {
@@ -161,15 +224,19 @@ function makeHelperVerifier(opts: Options) {
     } catch (error) {
       return { ok: false, reason: `${(error as any)?.message ?? error}` };
     }
-    const config = checkSshConfig(configText.toString("utf8"), alias);
+    const config = checkSshConfig(configBytes.toString("utf8"), alias);
     if (!config.ok) return { ok: false, reason: config.reason };
-    let known: Buffer;
-    try {
-      known = fs.readFileSync(config.knownHostsFile);
-    } catch {
-      return { ok: false, reason: "the pinned known_hosts file is unreadable" };
+    if (knownBytes === undefined) {
+      try {
+        knownBytes = fs.readFileSync(config.knownHostsFile);
+      } catch {
+        return {
+          ok: false,
+          reason: "the pinned known_hosts file is unreadable",
+        };
+      }
     }
-    if (sha256Hex(known) !== opts.knownHostsSha256!.toLowerCase()) {
+    if (sha256Hex(knownBytes) !== opts.knownHostsSha256!.toLowerCase()) {
       return {
         ok: false,
         reason: "known_hosts does not match --known-hosts-sha256",
@@ -186,19 +253,35 @@ function makeHelperVerifier(opts: Options) {
     bootstrapPy: Buffer,
   ): Promise<HelperRead> => {
     const checked = pins(hostId);
-    if (!checked.ok) {
-      return { verdict: { result: "not-observed", reason: checked.reason } };
+    if (!checked.ok || knownBytes === undefined) {
+      return {
+        verdict: {
+          result: "not-observed",
+          reason: checked.ok ? "known_hosts was not read" : checked.reason,
+        },
+      };
     }
-    const alias = checked.alias;
-    const run = spawnSync(SSH_BINARY, sshArgv(opts.sshConfig!, alias), {
-      shell: false,
-      encoding: "utf8",
-      timeout: 120_000,
-    });
+    const dir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "cocalc-bootstrap-update-ssh-"),
+    );
+    let run: ReturnType<SshSpawn>;
+    try {
+      fs.chmodSync(dir, 0o700);
+      const stagedConfig = path.join(dir, "config");
+      const stagedKnown = path.join(dir, "known_hosts");
+      fs.writeFileSync(stagedConfig, configBytes, { mode: 0o400, flag: "wx" });
+      fs.writeFileSync(stagedKnown, knownBytes, { mode: 0o400, flag: "wx" });
+      run = spawn(
+        SSH_BINARY,
+        sshArgv(stagedConfig, checked.alias, stagedKnown),
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
     const raw = {
       exit_code: run.status,
-      stdout: `${run.stdout ?? ""}`,
-      stderr: `${run.stderr ?? ""}`,
+      stdout: run.stdout,
+      stderr: run.stderr,
     };
     if (run.error || run.status !== 0) {
       return {
@@ -518,7 +601,7 @@ commit it. See README.md next to the command's source for the full procedure.
         problems = recordDir.finalize({
           ...manifestFor(report),
           tool_version: toolVersion,
-          argv: process.argv,
+          argv: redactArgv(process.argv),
           started_at: startedAt,
           finished_at: new Date().toISOString(),
           rollback_input: opts.rollback,

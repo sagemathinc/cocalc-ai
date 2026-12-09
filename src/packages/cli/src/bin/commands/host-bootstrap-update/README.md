@@ -106,6 +106,19 @@ Exit precedence: after a host write, the safety outcome (4, 5 or 7) stands and
 the record problem is reported with it; before any write, or after an
 otherwise successful run, a record problem is exit 6.
 
+The recorded argv is redacted: the value of any option that names a key,
+cookie, token, password, secret or bearer is replaced (paths of `*-file`
+options are kept).
+
+If a record failure stops a run after W1 but before W2 (exit 5), the host's
+selector may already be on the target without a reconcile: the host applies
+the target at its next bootstrap or reconcile unless it is restored. With
+finalized records, use `--rollback`. Otherwise do R1 by hand from the
+per-step records (`cocalc host deploy set --host <host> --artifact
+bootstrap-environment --desired-version <recorded rollback sha>`), then a
+helpers reconcile (`cocalc host reconcile <host> --force-bootstrap
+--bootstrap-scope helpers --wait`).
+
 `SHA256SUMS` protects against accidental change only: whoever owns the
 directory can rewrite it. If the command stops on an internal error (exit 5),
 the directory is not finalized (no manifest or `SHA256SUMS`), so `--rollback`
@@ -142,9 +155,14 @@ only keeps the read narrow:
   HostKeyAlias, ProxyCommand and a few connection settings); anything else,
   such as KnownHostsCommand, LocalCommand, ProxyJump or ControlMaster, is refused;
 - every pin is checked before any write; a failed pin refuses the run (exit 2);
-- `/usr/bin/ssh` runs with no local shell, with `BatchMode=yes`,
-  `StrictHostKeyChecking=yes`, `GlobalKnownHostsFile=/dev/null` and a fixed
-  remote command;
+- `/usr/bin/ssh` is spawned without a local shell; an allowed ProxyCommand runs
+  via the user's shell as reviewed config;
+- ssh reads only the bytes that were checked: the config and known_hosts are
+  read and sha-checked once before any write, then staged as 0400 files in a
+  private 0700 directory that is removed afterwards, passed with `-F` and
+  `-o UserKnownHostsFile=` (command-line options win over the config), plus
+  `GlobalKnownHostsFile=/dev/null`, `BatchMode=yes`,
+  `StrictHostKeyChecking=yes` and a fixed remote command;
 - a pinned config may contain a `ProxyCommand`; it is accepted as reviewed
   operator config because the sha pin covers the whole file.
 
