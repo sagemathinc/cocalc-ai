@@ -135,14 +135,47 @@ export const CLOCK_SKEW_MS = 5 * 60_000;
 
 // What CoCalc records of its own saves of a notebook's .ipynb (the notebook's
 // runtime state, see JupyterRuntimeIpynbSave), kept while it is in use.
+export interface IpynbSave {
+  sha1: string;
+  // the file's modification time right after the save, if it could be read
+  mtimeMs?: number;
+}
 export interface IpynbSaves {
-  // the sha1s of the recorded saves; undefined if they can't be read
-  sha1s(): Promise<Set<string> | undefined>;
+  // the recorded saves; undefined if they can't be read
+  saves(): Promise<IpynbSave[] | undefined>;
   record(save: { sha1?: string; mtimeMs?: number }): Promise<void>;
 }
 
+// Whether the file on disk is one of CoCalc's recorded saves, by the rule the
+// notebook's editors use (isIpynbSave in jupyter/redux/actions.ts), except
+// that its bytes must always match a recorded save:
+// - with known times, only if it wasn't modified after the newest recorded
+//   save: the bytes of an older save written again later (a git checkout, a
+//   copy of an old file) are a change made outside CoCalc;
+// - by its bytes alone only when the times can't be used (the matching save
+//   or the file has no modification time).
+export function isRecordedSave({
+  diskSha1,
+  diskModifiedMs,
+  saves,
+}: {
+  diskSha1: string;
+  diskModifiedMs?: number;
+  saves: IpynbSave[];
+}): boolean {
+  const matching = saves.filter((save) => save.sha1 === diskSha1);
+  if (matching.length == 0) return false;
+  if (matching.some((save) => !Number.isFinite(save.mtimeMs))) return true;
+  if (diskModifiedMs == null || !Number.isFinite(diskModifiedMs)) return true;
+  const newest = Math.max(
+    ...saves.map((save) => save.mtimeMs ?? Number.NEGATIVE_INFINITY),
+  );
+  return diskModifiedMs <= newest;
+}
+
 // Which is newer, the notebook's live history or its file on disk:
-// - "history": the file is one of CoCalc's recorded saves, or (with none
+// - "history": the file is one of CoCalc's recorded saves (isRecordedSave),
+//   or (with none
 //   recorded) older than the newest edit by more than the clock skew; the
 //   history is saved over it, so that its newest edits are collected.
 // - "disk": the file was modified more than the clock skew after the newest
@@ -165,18 +198,20 @@ export function notebookAuthority({
   lastEditMs,
 }: {
   diskSha1: string;
-  saves?: Set<string>;
+  saves?: IpynbSave[];
   diskModifiedMs?: number;
   lastEditMs: number;
 }): NotebookAuthority {
-  if (saves?.has(diskSha1)) return "history";
+  if (saves != null && isRecordedSave({ diskSha1, diskModifiedMs, saves })) {
+    return "history";
+  }
   if (diskModifiedMs == null) {
     // nothing to tell by (as before this check existed)
-    return saves != null && saves.size > 0 ? "conflict" : "history";
+    return saves != null && saves.length > 0 ? "conflict" : "history";
   }
   if (diskModifiedMs > lastEditMs + CLOCK_SKEW_MS) return "disk";
   if (
-    (saves == null || saves.size == 0) &&
+    (saves == null || saves.length == 0) &&
     diskModifiedMs < lastEditMs - CLOCK_SKEW_MS
   ) {
     return "history";
@@ -263,7 +298,7 @@ export async function flushJupyterNotebook({
       // attempt: either may change while this waits.
       const onDisk = await readBytes(filesystem, notebook_path);
       const modified = await diskModifiedMs(filesystem, notebook_path);
-      const saves = await ipynbSaves?.sha1s();
+      const saves = await ipynbSaves?.saves();
       if (doc.newestVersion() !== version) {
         continue;
       }
@@ -283,7 +318,7 @@ export async function flushJupyterNotebook({
             notebook_path,
             modified,
             lastEdit,
-            recordedSaves: saves?.size ?? 0,
+            recordedSaves: saves?.length ?? 0,
           },
         );
         throw new NotebookCollectConflict(notebook_path, lastEdit, modified);
@@ -296,7 +331,7 @@ export async function flushJupyterNotebook({
             notebook_path,
             modified,
             lastEdit,
-            recordedSaves: saves?.size ?? 0,
+            recordedSaves: saves?.length ?? 0,
           },
         );
         return {
@@ -379,19 +414,23 @@ export function runtimeIpynbSaves({
       client,
     }));
   return {
-    sha1s: async () => {
+    saves: async () => {
       try {
         const all = (await open()).getAll() as Record<string, any>;
-        const sha1s = new Set<string>();
+        const saves: IpynbSave[] = [];
         for (const [key, save] of Object.entries(all)) {
           if (
             key.startsWith(JUPYTER_RUNTIME_IPYNB_SAVE_KEY_PREFIX) &&
             save?.sha1
           ) {
-            sha1s.add(save.sha1);
+            saves.push(
+              Number.isFinite(save.mtimeMs)
+                ? { sha1: save.sha1, mtimeMs: save.mtimeMs }
+                : { sha1: save.sha1 },
+            );
           }
         }
-        return sha1s;
+        return saves;
       } catch (err) {
         logger.debug("recorded notebook saves are not available", {
           project_id,

@@ -96,7 +96,8 @@ describe("collaborative Jupyter collection flush", () => {
     walls: number[];
     disk: string;
     mtimeMs?: number;
-    recorded?: string[];
+    // recorded saves: a sha1, or a sha1 with the file's time after the save
+    recorded?: (string | { sha1: string; mtimeMs?: number })[];
     onRead?: () => void;
   }) {
     const versions = walls.map((_, i) => `v${i}`);
@@ -127,8 +128,10 @@ describe("collaborative Jupyter collection flush", () => {
       return { sha1: sha1Hex(text), mtimeMs: NOW };
     });
     const ipynbSaves = {
-      sha1s: jest.fn(async () =>
-        recorded == null ? undefined : new Set(recorded),
+      saves: jest.fn(async () =>
+        recorded?.map((save) =>
+          typeof save == "string" ? { sha1: save } : save,
+        ),
       ),
       record: jest.fn(async () => undefined),
     };
@@ -255,7 +258,7 @@ describe("collaborative Jupyter collection flush", () => {
       throw Object.assign(new Error("changed"), { code: "ETAG_MISMATCH" });
     });
     const ipynbSaves = {
-      sha1s: jest.fn(async () => new Set([sha1Hex("an earlier save")])),
+      saves: jest.fn(async () => [{ sha1: sha1Hex("an earlier save") }]),
       record: jest.fn(async () => undefined),
     };
     const result = await flush({ filesystem, ipynbSaves });
@@ -279,6 +282,81 @@ describe("collaborative Jupyter collection flush", () => {
     const result = await flush(env);
     expect(saveJupyterIpynbMock).toHaveBeenCalledTimes(2);
     expect(result?.version).toBe("v1");
+  });
+
+  describe("the bytes of an older save written again later", () => {
+    // e.g. a git checkout or a copy of an old file: the bytes match a
+    // recorded save, but the file was modified after the newest save
+    const older = { sha1: "", mtimeMs: NOW - 3 * HOUR };
+    const newest = { sha1: "", mtimeMs: NOW - 2 * HOUR };
+    const recorded = () => [
+      { ...older, sha1: sha1Hex("an older save") },
+      { ...newest, sha1: sha1Hex("the newest save") },
+    ];
+
+    it("collects as it is, without saving over it, when well after the newest edit", async () => {
+      const env = setup({
+        walls: [NOW - 2 * HOUR],
+        disk: "an older save",
+        mtimeMs: NOW,
+        recorded: recorded(),
+      });
+      const result = await flush(env);
+      expect(saveJupyterIpynbMock).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ from_disk: true });
+    });
+
+    it("refuses, rather than losing either, when too close to the newest edit", async () => {
+      const env = setup({
+        walls: [NOW - 60_000],
+        disk: "an older save",
+        mtimeMs: NOW,
+        recorded: recorded(),
+      });
+      await expect(flush(env)).rejects.toThrow(/changed both in CoCalc/);
+      expect(saveJupyterIpynbMock).not.toHaveBeenCalled();
+    });
+
+    it("is still CoCalc's own save when not modified after the newest save", async () => {
+      const env = setup({
+        walls: [NOW],
+        disk: "an older save",
+        mtimeMs: NOW - 3 * HOUR,
+        recorded: recorded(),
+      });
+      await flush(env);
+      expect(saveJupyterIpynbMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("decides by bytes alone only when the times can't be used", async () => {
+    const { isRecordedSave } = await import("./jupyter-collaborative-flush");
+    const diskSha1 = sha1Hex("an older save");
+    const saves = [
+      { sha1: diskSha1, mtimeMs: NOW - 3 * HOUR },
+      { sha1: sha1Hex("the newest save"), mtimeMs: NOW - 2 * HOUR },
+    ];
+    expect(isRecordedSave({ diskSha1, diskModifiedMs: NOW, saves })).toBe(
+      false,
+    );
+    // the file's time is unknown
+    expect(isRecordedSave({ diskSha1, saves })).toBe(true);
+    // the matching save has no time
+    expect(
+      isRecordedSave({
+        diskSha1,
+        diskModifiedMs: NOW,
+        saves: [{ sha1: diskSha1 }, saves[1]],
+      }),
+    ).toBe(true);
+    // bytes CoCalc never saved, however old
+    expect(
+      isRecordedSave({
+        diskSha1: sha1Hex("never saved"),
+        diskModifiedMs: NOW - 4 * HOUR,
+        saves,
+      }),
+    ).toBe(false);
   });
 
   describe("without recorded saves, by time with a margin for clock skew", () => {

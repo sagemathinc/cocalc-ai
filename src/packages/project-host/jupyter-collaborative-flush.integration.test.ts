@@ -115,11 +115,11 @@ describe("collecting a notebook", () => {
 
   it("saves live edits newer than the file, and records the save", async () => {
     // no save recorded yet: decided by time (the file is an hour older)
-    expect(await saves.sha1s()).toEqual(new Set());
+    expect(await saves.saves()).toEqual([]);
     const result = await flush();
     expect(result?.from_disk).toBeUndefined();
     expect(await onDisk()).toContain("edited live in CoCalc");
-    expect((await saves.sha1s())?.size).toBe(1);
+    expect((await saves.saves())?.length).toBe(1);
   });
 
   it("never overwrites a file changed outside CoCalc while it is being saved", async () => {
