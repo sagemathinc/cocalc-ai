@@ -9875,6 +9875,8 @@ echo "done" >> "$LOG"
                     self.assertEqual(text.count("done"), 2, text)
                     self.assertEqual(text.count("pool-limit-write-exclusive"), 1, text)
                     self.assertNotIn("pool-limit-write-NOT-EXCLUSIVE", text)
+                    # The hierarchy is ready: only the limit is set, no repair.
+                    self.assertNotIn("configure", text)
                     self.assertRegex((pool / "memory.max").read_text().strip(), r"^[1-9][0-9]*$")
                     self.assertRegex((pool / "memory.high").read_text().strip(), r"^[1-9][0-9]*$")
 

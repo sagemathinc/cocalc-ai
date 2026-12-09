@@ -2845,7 +2845,10 @@ case "$cmd" in
     if ! project_pool_hierarchy_ready || ! project_pool_memory_max_finite; then
       release_project_lock
       acquire_project_cgroup_lock
-      configure_project_pool_hierarchy
+      # Recheck: another helper may have repaired it while we waited.
+      if ! project_pool_hierarchy_ready; then
+        configure_project_pool_hierarchy
+      fi
       require_finite_project_pool_memory_max
     fi
     pool="$(project_cgroup "$project_id")"
@@ -2890,14 +2893,19 @@ case "$cmd" in
     if ! valid_positive_cgroup_limit "$startup_io_weight" || [ "$startup_io_weight" -gt 10000 ]; then
       deny "project-cgroup-io-weight-invalid" "$startup_io_weight"
     fi
-    # As in prepare-project-cgroup: global cgroup state is written only on
-    # the exclusive path.
+    # As in prepare-project-cgroup: pool hierarchy and memory-limit state is
+    # written only on the exclusive path. (The pool's io.max is changed by the
+    # startup I/O reservation below, under its own exclusive I/O reservation
+    # lock.)
     acquire_project_cgroup_shared_lock
     if ! project_pool_hierarchy_ready || ! project_startup_cgroup_ready ||
        ! project_pool_memory_max_finite; then
       release_project_lock
       acquire_project_cgroup_lock
-      configure_project_pool_hierarchy
+      # Recheck: another helper may have repaired it while we waited.
+      if ! project_pool_hierarchy_ready || ! project_startup_cgroup_ready; then
+        configure_project_pool_hierarchy
+      fi
       require_finite_project_pool_memory_max
     fi
     pool="$(project_cgroup "$project_id")"
