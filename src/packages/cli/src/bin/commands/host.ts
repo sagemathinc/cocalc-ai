@@ -13,6 +13,7 @@ import { humanSize } from "@cocalc/util/misc";
 import { isValidUUID } from "@cocalc/util/misc";
 
 import { printArrayTable } from "../core/cli-output";
+import { registerHostBootstrapUpdateCommand } from "./host-bootstrap-update";
 import { registerHostExamCommands } from "./host-exam";
 
 type HostRuntimeLogRow = {
@@ -1667,6 +1668,7 @@ export function registerHostCommand(
   }
   const host = program.command("host").description("host operations");
   registerHostExamCommands({ hostCommand: host, deps });
+  registerHostBootstrapUpdateCommand({ hostCommand: host, deps });
 
   host
     .command("list")
