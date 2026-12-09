@@ -181,6 +181,7 @@ export function registerProjectBasicCommands(
   const {
     withContext,
     resolveHost,
+    resolveHostTarget,
     queryProjects,
     projectState,
     toIso,
@@ -470,7 +471,11 @@ export function registerProjectBasicCommands(
           if (opts.projectId != null && !isValidUUID(opts.projectId)) {
             throw new Error("--project-id must be a project UUID");
           }
-          const host = opts.host ? await resolveHost(ctx, opts.host) : null;
+          // The hub places the project on a directory-confirmed host on any
+          // bay and checks can_place itself.
+          const host = opts.host
+            ? await resolveHostTarget(ctx, opts.host)
+            : null;
           const rootfs_image = `${opts.rootfsImage ?? ""}`.trim() || undefined;
           const rootfs_image_id =
             `${opts.rootfsImageId ?? ""}`.trim() || undefined;

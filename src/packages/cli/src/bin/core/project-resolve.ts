@@ -2,6 +2,7 @@ import type { HubApi } from "@cocalc/conat/hub/api";
 import { displayNameFromAccount } from "@cocalc/util/accounts/display-name";
 import type { UserSearchResult } from "@cocalc/util/db-schema/accounts";
 import { isValidUUID } from "@cocalc/util/misc";
+import { normalizeUrl } from "../../core/utils";
 import {
   getProjectHostAccessWithApiKey,
   listProjectsWithApiKey,
@@ -25,6 +26,9 @@ export type ProjectLike = {
 export type HostLike = {
   id: string;
   name: string;
+  // Host rows never have a kind; ResolvedHostTarget does, so a target can
+  // never be passed where a host row is required.
+  kind?: never;
 };
 
 export type ProjectCacheContext<W extends ProjectLike = ProjectLike> = {
@@ -600,58 +604,126 @@ export async function resolveAccountByIdentifier(
   return candidates[0];
 }
 
-export async function resolveHost<H extends HostLike = HostLike>(
+/**
+ * Raised when a host id or name is not in the host list this account can
+ * see. It is raised only after a list loaded successfully; a failing list
+ * call propagates its own error instead.
+ */
+export class HostNotFoundError extends Error {
+  readonly code = "HOST_NOT_FOUND";
+  readonly identifier: string;
+  constructor(identifier: string) {
+    super(`host ${identifier} not found (or not visible to this account)`);
+    this.name = "HostNotFoundError";
+    this.identifier = identifier;
+  }
+}
+
+/** Raised by "admin-required" lookups when the account is not an admin. */
+export class HostAdminViewRequiredError extends Error {
+  readonly code = "HOST_ADMIN_VIEW_REQUIRED";
+  constructor(identifier: string) {
+    super(
+      `host ${identifier}: this command requires admin access to the host list`,
+    );
+    this.name = "HostAdminViewRequiredError";
+  }
+}
+
+/**
+ * "admin-preferred" (the default): the admin host list, falling back to the
+ * account's own and granted hosts only when the hub refuses admin_view.
+ * "admin-required": the admin host list only; a refusal is an error.
+ */
+export type HostLookupMode = "admin-preferred" | "admin-required";
+
+export type HostListVisibility = "admin" | "owner";
+
+// call-hub appends this context to errors from the hub.
+const CALL_HUB_ERROR_CONTEXT =
+  / - callHub: subject='[^']*', name='([^']*)', code='[^']*'$/;
+
+/**
+ * True only for the hub's exact answer to admin_view by a non-admin
+ * (listHosts throws Error("not authorized")). Session and auth failures
+ * must not match, even when their text mentions authorization.
+ */
+export function isAdminViewNotAuthorizedError(err: unknown): boolean {
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  let message = `${err.message ?? ""}`;
+  const context = CALL_HUB_ERROR_CONTEXT.exec(message);
+  if (context) {
+    if (context[1] !== "hosts.listHosts") {
+      return false;
+    }
+    message = message.slice(0, context.index);
+  }
+  if (message.startsWith("Error: ")) {
+    message = message.slice("Error: ".length);
+  }
+  return message === "not authorized";
+}
+
+// Command contexts whose account the hub refused admin_view for. A context
+// lives for one command, so a non-admin pays that round trip once per command.
+const adminViewDenied = new WeakSet<object>();
+
+async function loadHostList<H extends HostLike>(
   ctx: ProjectCacheContext,
   identifier: string,
-  opts: {
-    include_deleted?: boolean;
-    admin_view?: boolean;
-  } = {},
-): Promise<H> {
-  const loadHosts = async (): Promise<H[]> => {
-    const base = {
-      include_deleted: !!opts.include_deleted,
-      catalog: !opts.include_deleted,
-    };
-    if (opts.admin_view) {
-      try {
-        return (await ctx.hub.hosts.listHosts({
-          ...base,
-          admin_view: true,
-        })) as unknown as H[];
-      } catch (err) {
-        if (!/not authorized/i.test(`${err}`)) {
-          throw err;
-        }
-      }
-    }
-    return (await ctx.hub.hosts.listHosts(base)) as unknown as H[];
+  opts: { include_deleted?: boolean; lookup?: HostLookupMode },
+): Promise<{ hosts: H[]; visibility: HostListVisibility }> {
+  const lookup = opts.lookup ?? "admin-preferred";
+  if (lookup !== "admin-preferred" && lookup !== "admin-required") {
+    throw new Error(`unknown host lookup mode '${lookup}'`);
+  }
+  const base = {
+    include_deleted: !!opts.include_deleted,
+    catalog: !opts.include_deleted,
   };
-
-  if (isValidUUID(identifier)) {
+  const asList = (hosts: unknown): H[] => {
+    if (!Array.isArray(hosts)) {
+      throw new Error("host list returned an unexpected response");
+    }
+    return hosts as H[];
+  };
+  if (!adminViewDenied.has(ctx)) {
     try {
-      const hosts = await loadHosts();
-      if (Array.isArray(hosts)) {
-        const match = hosts.find((x) => x.id === identifier);
-        if (match) {
-          return match;
-        }
+      return {
+        hosts: asList(
+          await ctx.hub.hosts.listHosts({ ...base, admin_view: true }),
+        ),
+        visibility: "admin",
+      };
+    } catch (err) {
+      if (!isAdminViewNotAuthorizedError(err)) {
+        throw err;
       }
-    } catch {}
-    return {
-      id: identifier,
-      name: identifier,
-    } as H;
+      adminViewDenied.add(ctx);
+    }
   }
-
-  const hosts = await loadHosts();
-  if (!Array.isArray(hosts) || !hosts.length) {
-    throw new Error("no hosts are visible to this account");
+  if (lookup === "admin-required") {
+    throw new HostAdminViewRequiredError(identifier);
   }
+  return {
+    hosts: asList(await ctx.hub.hosts.listHosts(base)),
+    visibility: "owner",
+  };
+}
 
+function matchHost<H extends HostLike>(hosts: H[], identifier: string): H {
+  if (isValidUUID(identifier)) {
+    const match = hosts.find((x) => x.id === identifier);
+    if (!match) {
+      throw new HostNotFoundError(identifier);
+    }
+    return match;
+  }
   const matches = hosts.filter((x) => x.name === identifier);
   if (!matches.length) {
-    throw new Error(`host '${identifier}' not found`);
+    throw new HostNotFoundError(identifier);
   }
   if (matches.length > 1) {
     throw new Error(
@@ -659,6 +731,217 @@ export async function resolveHost<H extends HostLike = HostLike>(
     );
   }
   return matches[0];
+}
+
+export type ResolveHostOptions = {
+  include_deleted?: boolean;
+  lookup?: HostLookupMode;
+};
+
+function checkHostIdentifier(identifier: string, opts: object): string {
+  if (opts != null && "admin_view" in opts) {
+    throw new Error(
+      "resolveHost: the admin_view option was replaced by lookup ('admin-preferred' or 'admin-required')",
+    );
+  }
+  const value = `${identifier ?? ""}`;
+  if (!value.trim()) {
+    throw new Error("host identifier must be non-empty");
+  }
+  return value;
+}
+
+/**
+ * A real host row from the host list this account can see, together with
+ * which list it came from. Never fabricates a row: an id or name that is not
+ * listed is a HostNotFoundError, and a failing list call propagates.
+ */
+export async function resolveHostWithVisibility<H extends HostLike = HostLike>(
+  ctx: ProjectCacheContext,
+  identifier: string,
+  opts: ResolveHostOptions = {},
+): Promise<{ host: H; visibility: HostListVisibility }> {
+  const value = checkHostIdentifier(identifier, opts);
+  const { hosts, visibility } = await loadHostList<H>(ctx, value, opts);
+  return { host: matchHost(hosts, value), visibility };
+}
+
+export async function resolveHost<H extends HostLike = HostLike>(
+  ctx: ProjectCacheContext,
+  identifier: string,
+  opts: ResolveHostOptions = {},
+): Promise<H> {
+  return (await resolveHostWithVisibility<H>(ctx, identifier, opts)).host;
+}
+
+/**
+ * The id-only result of resolveHostTarget. It deliberately has no host row
+ * fields, so it cannot stand in for a row.
+ */
+export type ResolvedHostTarget = {
+  kind: "host-target";
+  id: string;
+  name: string;
+  bay_id: string | null;
+  visible: boolean;
+  visibility: HostListVisibility | "directory";
+};
+
+export const NOT_VISIBLE_HOST_LABEL = "(not visible to you)";
+
+/**
+ * For commands that only need a host id (and at most its name) and whose hub
+ * calls are routed to the host's own bay. A listed host resolves from the
+ * list. A UUID that is not listed is accepted only when the cross-bay
+ * directory confirms it; it is then reported as not visible, and the server
+ * still authorizes every action. Names are never resolved by the directory.
+ */
+export async function resolveHostTarget(
+  ctx: ProjectCacheContext,
+  identifier: string,
+): Promise<ResolvedHostTarget> {
+  const value = checkHostIdentifier(identifier, {});
+  const { hosts, visibility } = await loadHostList<HostLike>(ctx, value, {
+    lookup: "admin-preferred",
+  });
+  if (!isValidUUID(value)) {
+    const host = matchHost(hosts, value);
+    return {
+      kind: "host-target",
+      id: host.id,
+      name: host.name,
+      bay_id: (host as { bay_id?: string | null }).bay_id ?? null,
+      visible: true,
+      visibility,
+    };
+  }
+  const listed = hosts.find((x) => x.id === value);
+  if (listed) {
+    return {
+      kind: "host-target",
+      id: listed.id,
+      name: listed.name,
+      bay_id: (listed as { bay_id?: string | null }).bay_id ?? null,
+      visible: true,
+      visibility,
+    };
+  }
+  let location: { host_id?: string; bay_id?: string } | undefined;
+  try {
+    location = await ctx.hub.system.getHostBay({ host_id: value });
+  } catch {
+    // "not found", "not authorized" and transport errors are reported the
+    // same way. (resolveHostBayAcrossCluster also turns per-bay errors into
+    // "not found", so a directory failure fails closed.)
+    throw new HostNotFoundError(value);
+  }
+  if (!location?.bay_id || (location.host_id && location.host_id !== value)) {
+    throw new HostNotFoundError(value);
+  }
+  return {
+    kind: "host-target",
+    id: value,
+    name: `${value} ${NOT_VISIBLE_HOST_LABEL}`,
+    bay_id: location.bay_id,
+    visible: false,
+    visibility: "directory",
+  };
+}
+
+/**
+ * For a command that resolves a target first and later reads the host's row
+ * (for example, a version check after a deploy): refuse a target this account
+ * cannot list before any write, so the later row read cannot fail after it.
+ */
+export function requireListedHostTarget(
+  target: ResolvedHostTarget,
+): ResolvedHostTarget {
+  if (!target.visible) {
+    throw new HostNotFoundError(target.id);
+  }
+  return target;
+}
+
+/**
+ * Display-only lookup of a project's host: a real row when the account can
+ * list the host; otherwise null (observed: false). Only HostNotFoundError is
+ * absorbed; every other error propagates.
+ */
+export async function resolveHostForDisplay<H extends HostLike = HostLike>(
+  ctx: ProjectCacheContext,
+  host_id: string,
+): Promise<H | null> {
+  try {
+    return await resolveHost<H>(ctx, host_id);
+  } catch (err) {
+    if (err instanceof HostNotFoundError) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+/**
+ * The connection to a project's assigned host, authorized by the hub through
+ * the project (project_id is always passed). An explicit host must be that
+ * same host: a UUID is compared directly; a name must resolve to a real row
+ * with that id. Lists hosts only to resolve an explicit host name.
+ */
+export async function resolveProjectHostConnection(
+  ctx: ProjectCacheContext,
+  opts: {
+    project_id: string;
+    host_id: string | null | undefined;
+    explicitHost?: string | null;
+  },
+): Promise<{
+  host_id: string;
+  connection: Awaited<ReturnType<HubApi["hosts"]["resolveHostConnection"]>>;
+}> {
+  const host_id = `${opts.host_id ?? ""}`.trim();
+  if (!host_id) {
+    throw new Error(
+      "project has no assigned host; start or move the project first",
+    );
+  }
+  const explicit = `${opts.explicitHost ?? ""}`.trim();
+  if (explicit) {
+    const explicitId = isValidUUID(explicit)
+      ? explicit
+      : (await resolveHost(ctx, explicit)).id;
+    if (explicitId !== host_id) {
+      throw new Error(
+        `host '${explicit}' is not this project's host (${host_id})`,
+      );
+    }
+  }
+  const connection = await ctx.hub.hosts.resolveHostConnection({
+    host_id,
+    project_id: opts.project_id,
+  });
+  return { host_id, connection };
+}
+
+/**
+ * The legacy public-IP fallback for a project host URL: only from a real
+ * host row. A host this account cannot list has no fallback (null); every
+ * other error propagates.
+ */
+export async function resolveLegacyHostPublicIp(
+  ctx: ProjectCacheContext,
+  host_id: string,
+): Promise<string | null> {
+  const row = await resolveHostForDisplay<
+    HostLike & {
+      public_ip?: string | null;
+      machine?: { metadata?: { public_ip?: string | null } } | null;
+    }
+  >(ctx, host_id);
+  if (!row) {
+    return null;
+  }
+  const publicIp = row.public_ip ?? row.machine?.metadata?.public_ip;
+  return publicIp ? String(publicIp) : null;
 }
 
 export async function listHosts<H extends HostLike = HostLike>(
@@ -676,4 +959,36 @@ export async function listHosts<H extends HostLike = HostLike>(
   })) as unknown as H[];
   if (!Array.isArray(hosts)) return [];
   return hosts;
+}
+
+/**
+ * The base URL of a project's host for its proxy: the scoped connection's
+ * URL, or the hub when the host is reached through the local proxy. Only
+ * when neither gives a base does it look for the legacy public IP, and only
+ * in a real host row.
+ */
+export async function resolveProjectHostProxyBase(
+  ctx: ProjectCacheContext,
+  opts: {
+    project_id: string;
+    host_id: string | null | undefined;
+    explicitHost?: string | null;
+    apiBaseUrl?: string;
+  },
+): Promise<{ host_id: string; local_proxy: boolean; base: string }> {
+  const { host_id, connection } = await resolveProjectHostConnection(ctx, opts);
+  let base = connection.connect_url ? normalizeUrl(connection.connect_url) : "";
+  if (!base && connection.local_proxy) {
+    base = opts.apiBaseUrl ?? "";
+  }
+  if (!base) {
+    const publicIp = await resolveLegacyHostPublicIp(ctx, host_id);
+    if (publicIp) {
+      base = normalizeUrl(publicIp);
+    }
+  }
+  if (!base) {
+    throw new Error("unable to determine host base url");
+  }
+  return { host_id, local_proxy: !!connection.local_proxy, base };
 }
