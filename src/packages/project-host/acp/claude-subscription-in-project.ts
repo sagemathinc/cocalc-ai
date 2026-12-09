@@ -50,7 +50,10 @@ import {
 } from "@cocalc/util/ai/qualified-harnesses";
 import { isValidUUID } from "@cocalc/util/misc";
 import { localPath } from "@cocalc/project-runner/run/filesystem";
-import { projectPoolPodmanLauncher } from "@cocalc/project-runner/run/podman";
+import {
+  PROJECT_POOL_LAUNCHER_BUSY_BUDGET_MS,
+  projectPoolPodmanLauncher,
+} from "@cocalc/project-runner/run/podman";
 import {
   DEFAULT_PROJECT_RUNTIME_GID,
   DEFAULT_PROJECT_RUNTIME_HOME,
@@ -395,7 +398,12 @@ export function claudeInProjectBackgroundWorkScript(
   ].join("\n");
 }
 
-const CONTAINER_CHECK_TIMEOUT_MS = 15_000;
+// Longer than the project pool launcher takes to report a busy host, so that
+// is reported as busy (and tried again) rather than killed as a timeout.
+export const CONTAINER_CHECK_TIMEOUT_MS = Math.max(
+  15_000,
+  PROJECT_POOL_LAUNCHER_BUSY_BUDGET_MS + 4_000,
+);
 
 // The user Claude runs as in the project container, and the gate's decision
 // for each exec: an agent that runs in the project's own container (under
@@ -923,7 +931,7 @@ export async function launchClaudeInProject(
             launcher,
             policy: claudeExecPolicy(name),
             cwd: "/",
-            timeout: 15_000,
+            timeout: CONTAINER_CHECK_TIMEOUT_MS,
             killSignal: "SIGKILL",
           },
           (error, stdout) => (error ? reject(error) : resolve(`${stdout}`)),

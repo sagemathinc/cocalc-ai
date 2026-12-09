@@ -99,6 +99,9 @@ jest.mock("@cocalc/project-runner/run/filesystem", () => ({
   localPath: jest.fn(),
 }));
 jest.mock("@cocalc/project-runner/run/podman", () => ({
+  PROJECT_POOL_LAUNCHER_BUSY_BUDGET_MS: jest.requireActual(
+    "@cocalc/project-runner/run/podman",
+  ).PROJECT_POOL_LAUNCHER_BUSY_BUDGET_MS,
   projectPoolPodmanLauncher: () =>
     require("@cocalc/backend/podman/launcher-mint").mintPodmanLauncher(
       "podman",
@@ -972,6 +975,18 @@ describe("launchClaudeInProject", () => {
     expect(execFile).toHaveBeenCalledTimes(3);
     expect(startProviderRelaySession).not.toHaveBeenCalled();
     expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it("lets the launcher report a busy host before killing a check", () => {
+    const { PROJECT_POOL_LAUNCHER_BUSY_BUDGET_MS } = jest.requireActual(
+      "@cocalc/project-runner/run/podman",
+    );
+    const { CONTAINER_CHECK_TIMEOUT_MS } = jest.requireActual(
+      "./claude-subscription-in-project",
+    );
+    expect(CONTAINER_CHECK_TIMEOUT_MS).toBeGreaterThanOrEqual(
+      PROJECT_POOL_LAUNCHER_BUSY_BUDGET_MS + 3_000,
+    );
   });
 
   it("tries a check again when the host was too busy to enter the project's cgroup", async () => {

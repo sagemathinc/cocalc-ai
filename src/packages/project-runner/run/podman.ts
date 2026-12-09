@@ -193,12 +193,29 @@ const PROJECT_LEAF_POOL_HEADROOM_BYTES = 2 * 1024 * 1024 * 1024;
 const MIN_PROJECT_LEAF_MEMORY_MAX_BYTES = 512 * 1024 * 1024;
 // Enters the project's cgroup, then execs podman. The host's cgroup lock can be
 // held for a moment by a project start, a cleanup or an I/O reconcile; the
-// helper then refuses with project-cgroup-lock-timeout, which is retried
-// twice; a refusal followed by a successful retry leaves no stderr. Any other
-// refusal, and its exit status, pass through unchanged. ($$
-// is this shell, also inside $(...): the process that becomes podman.)
+// helper then refuses with project-cgroup-lock-timeout after waiting
+// PROJECT_EXEC_CGROUP_LOCK_WAIT_S, and the launcher tries again. A refusal
+// followed by a successful retry leaves no stderr. Any other refusal, and its
+// exit status, pass through unchanged. ($$ is this shell, also inside $(...):
+// the process that becomes podman.)
+//
+// The whole wait is bounded by PROJECT_POOL_LAUNCHER_BUSY_BUDGET_MS, which must
+// stay below every caller's own exec timeout (the Claude checks kill theirs at
+// 15 s, ACP requests time out at 30 s), so a host that stays busy is reported
+// as busy instead of as the caller's timeout.
+
+/** The storage helper's PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS (a test keeps them equal). */
+export const PROJECT_EXEC_CGROUP_LOCK_WAIT_S = 3;
+export const PROJECT_POOL_LAUNCHER_ATTEMPTS = 3;
+export const PROJECT_POOL_LAUNCHER_RETRY_DELAY_S = 1;
+/** Longest time before the launcher reports a busy host (sudo overhead aside). */
+export const PROJECT_POOL_LAUNCHER_BUSY_BUDGET_MS =
+  1000 *
+  (PROJECT_POOL_LAUNCHER_ATTEMPTS * PROJECT_EXEC_CGROUP_LOCK_WAIT_S +
+    (PROJECT_POOL_LAUNCHER_ATTEMPTS - 1) * PROJECT_POOL_LAUNCHER_RETRY_DELAY_S);
+
 export const PROJECT_POOL_LAUNCHER_SCRIPT = `set -euo pipefail
-for attempt in 1 2 3; do
+for attempt in $(seq 1 ${PROJECT_POOL_LAUNCHER_ATTEMPTS}); do
   rc=0
   err="$(sudo -n /usr/local/sbin/cocalc-runtime-storage enter-project-cgroup "$1" "$$" 2>&1 >/dev/null)" || rc=$?
   if [ "$rc" -eq 0 ]; then
@@ -207,7 +224,10 @@ for attempt in 1 2 3; do
   fi
   case "$err" in
     *"code=project-cgroup-lock-timeout "*)
-      if [ "$attempt" -lt 3 ]; then sleep "$attempt"; continue; fi ;;
+      if [ "$attempt" -lt ${PROJECT_POOL_LAUNCHER_ATTEMPTS} ]; then
+        sleep ${PROJECT_POOL_LAUNCHER_RETRY_DELAY_S}
+        continue
+      fi ;;
   esac
   printf '%s\\n' "$err" >&2
   exit "$rc"

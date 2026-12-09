@@ -9563,7 +9563,7 @@ normalize_project_io_class_state
         exclusively, once, and an exclusive holder is waited for."""
         with tempfile.TemporaryDirectory() as tmpdir:
             script = self.rendered_storage_wrapper(tmpdir)
-            self.assertIn('PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS="10"', script)
+            self.assertIn('PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS="3"', script)
             verb = script.split("  enter-project-cgroup)", 1)[1].split("\n    ;;", 1)[0]
             self.assertIn('enter_project_launcher "$1" "$2"', verb)
             self.assertNotIn("configure_project_pool_hierarchy", verb)

@@ -11915,10 +11915,12 @@ PROJECT_STARTUP_CGROUP_LOCK_WAIT_SECONDS="120"
 PROJECT_STORAGE_CGROUP_LOCK_WAIT_SECONDS="120"
 # Every podman exec into a project (agent harnesses, their pre-turn checks,
 # Codex, the shared browser) enters the project's cgroup first. Many can run at
-# once on a busy host, so they share the lock; the wait covers a bounded
-# exclusive holder (a start, a cleanup, one project's I/O reconcile) and stays
-# below the callers' own exec timeouts.
-PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS="10"
+# once on a busy host, so they share the lock. The project pool launcher tries
+# up to three times (project-runner PROJECT_POOL_LAUNCHER_*, which must equal
+# this wait), so a bounded exclusive holder (a start, a cleanup, one project's
+# I/O reconcile) is covered while a busy host is still reported before the
+# callers' own exec timeouts.
+PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS="3"
 PROJECT_IO_RESERVATION_LOCK="/run/lock/cocalc-project-io-reservation.lock"
 PROJECT_IO_NORMAL_LIMITS_SNAPSHOT="/run/cocalc-project-pool-normal-io.max"
 PROJECT_IO_PRESSURE_MODE_STATE="/run/cocalc-project-pool-pressure-mode"
