@@ -11859,7 +11859,13 @@ PROJECT_IO_CLASS_STATE_DIR="/var/lib/cocalc/project-io-classes"
 PROJECT_IO_CLASS_STATE_RETENTION_DAYS="90"
 PROJECT_STORAGE_WORKER_MEMORY_MAX="$((2 * 1024 * 1024 * 1024))"
 PROJECT_STORAGE_WORKER_MEMORY_HIGH="$((1 * 1024 * 1024 * 1024))"
-PROJECT_PROCESS_OOM_SCORE_ADJ="500"
+# The kernel's OOM killer kills the process with the highest score: its share
+# of memory plus this adjustment (of 1000). Project processes always go before
+# host services; free (standard) projects well before paying ones, so a paying
+# process has to use far more memory than a free one to be chosen first. It is
+# inherited by everything a launcher starts, and a project cannot lower it.
+PROJECT_FREE_PROCESS_OOM_SCORE_ADJ="800"
+PROJECT_PAID_PROCESS_OOM_SCORE_ADJ="300"
 RUNTIME_USER="__RUNTIME_USER__"
 CONTAINER_RUNTIME_CURRENT="/opt/cocalc/container-runtime/current"
 CONTAINER_RUNTIME_REQUIRED="__CONTAINER_RUNTIME_REQUIRED__"
@@ -13121,6 +13127,27 @@ verify_project_pid_in_pool() {
   return 1
 }
 
+project_oom_score_adj() {
+  case "$1" in
+    member|premium) printf '%s\n' "$PROJECT_PAID_PROCESS_OOM_SCORE_ADJ" ;;
+    *) printf '%s\n' "$PROJECT_FREE_PROCESS_OOM_SCORE_ADJ" ;;
+  esac
+}
+
+# The class configure_project_cgroup last recorded for the project (root's
+# state file), or standard.
+recorded_project_io_class() {
+  local io_class="standard"
+  if [ -r "${PROJECT_IO_CLASS_STATE_DIR}/$1" ]; then
+    io_class="$(cat "${PROJECT_IO_CLASS_STATE_DIR}/$1")"
+  fi
+  printf '%s\n' "$io_class"
+}
+
+set_project_oom_score_adj() {
+  project_oom_score_adj "$2" > "/proc/$1/oom_score_adj"
+}
+
 attach_project_launcher() {
   local project_id="$1" pid="$2" target
   require_runtime_owned_pid "$pid"
@@ -13129,7 +13156,7 @@ attach_project_launcher() {
   [ -d "$target" ] || target="$(project_legacy_cgroup)"
   [ -d "$target" ] || target="$PROJECT_POOL_CGROUP_DEFAULT"
   printf '%s\n' "$pid" > "${target}/cgroup.procs"
-  printf '%s\n' "$PROJECT_PROCESS_OOM_SCORE_ADJ" > "/proc/${pid}/oom_score_adj"
+  set_project_oom_score_adj "$pid" "$(recorded_project_io_class "$project_id")"
 }
 
 enter_project_launcher() {
@@ -14557,7 +14584,7 @@ case "$cmd" in
       configure_project_startup_cgroup
     fi
     printf '%s\n' "$launcher_pid" > "${PROJECT_STARTUP_CREATE_CGROUP_DEFAULT}/cgroup.procs"
-    printf '%s\n' "$PROJECT_PROCESS_OOM_SCORE_ADJ" > "/proc/${launcher_pid}/oom_score_adj"
+    set_project_oom_score_adj "$launcher_pid" "$(recorded_project_io_class "$project_id")"
     actual_startup_cgroup="$(awk -F: '$1 == "0" {print $3}' "/proc/${launcher_pid}/cgroup" 2>/dev/null || true)"
     [ "$actual_startup_cgroup" = "${PROJECT_STARTUP_CREATE_CGROUP_DEFAULT#/sys/fs/cgroup}" ] ||
       deny "project-startup-cgroup-verification-failed" "pid=${launcher_pid},actual=${actual_startup_cgroup:-missing}"
@@ -14609,7 +14636,7 @@ case "$cmd" in
       printf 'default %s\n' "$startup_io_weight" > "$pool/io.weight"
     fi
     printf '%s\n' "$launcher_pid" > "$pool/cgroup.procs"
-    printf '%s\n' "$PROJECT_PROCESS_OOM_SCORE_ADJ" > "/proc/${launcher_pid}/oom_score_adj"
+    set_project_oom_score_adj "$launcher_pid" "$io_class"
     verify_project_pid_in_pool "$project_id" "$launcher_pid"
     release_project_lock
     ensure_project_network_rule "$project_id"
@@ -14660,7 +14687,7 @@ case "$cmd" in
       "$memory_swap_max" "$pids_max" "$cpu_quota" "$cpu_period" \
       "$PROJECT_STARTUP_CGROUP_CPU_WEIGHT" "$startup_io_weight" "$io_class"
     printf '%s\n' "$launcher_pid" > "$startup_pool/cgroup.procs"
-    printf '%s\n' "$PROJECT_PROCESS_OOM_SCORE_ADJ" > "/proc/${launcher_pid}/oom_score_adj"
+    set_project_oom_score_adj "$launcher_pid" "$io_class"
     verify_project_pid_in_startup_runtime "$project_id" "$launcher_pid"
     # The launcher cannot exec Podman until this helper returns. Mark it as
     # active first so concurrent finalization cannot release the reservation

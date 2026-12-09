@@ -389,4 +389,15 @@ describe("project-host pending copies", () => {
       readFile(path.join(destination, "lecture notes", "new.txt"), "utf8"),
     ).rejects.toMatchObject({ code: "ENOENT" });
   });
+
+  it("never reports the volume it writes into as provisioned", async () => {
+    // e.g., the project is archived: only its backup has its files, and its
+    // next start must still restore them
+    const { applyPendingCopies } = await import("./pending-copies");
+    await expect(applyPendingCopies({ limit: 1 })).resolves.toBe(1);
+    const { ensureVolume } = await import("./file-server");
+    expect(ensureVolume).toHaveBeenCalledWith("dest-project", undefined, {
+      reportProvisioned: false,
+    });
+  });
 });

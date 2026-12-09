@@ -9538,6 +9538,62 @@ normalize_project_io_class_state
         self.assertTrue(rules[0].endswith('comment "cocalc-project-network-metadata-ipv4"'))
         self.assertTrue(rules[1].endswith('comment "cocalc-project-network-metadata-ipv6"'))
 
+    def test_project_oom_scores_put_free_projects_first(self) -> None:
+        """The kernel kills the process with the highest OOM score. Every
+        project launcher gets its tier's adjustment (free well above paying,
+        both above host services), taken from the class passed in or, for an
+        exec into a running project, the class last recorded for it."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = replace(
+                make_cfg(tmpdir),
+                container_runtime_bundle=bootstrap.BundleSpec("", None, "", "", "", ""),
+            )
+            captured: dict[str, str] = {}
+
+            def capture_write(path, data, **_kwargs):
+                captured[str(path)] = data
+                return len(data)
+
+            with mock.patch.object(bootstrap, "text_write_atomic", capture_write), \
+                    mock.patch.object(bootstrap.os, "chmod", lambda *_a, **_k: None), \
+                    mock.patch.object(bootstrap.os, "chown", lambda *_a, **_k: None):
+                bootstrap.install_privileged_wrappers(cfg)
+            script = captured["/usr/local/sbin/cocalc-runtime-storage"]
+
+            # Every write of a project process's score goes through the tier.
+            writes = [line for line in script.splitlines() if "/oom_score_adj" in line]
+            self.assertEqual(
+                [line.strip() for line in writes],
+                ['project_oom_score_adj "$2" > "/proc/$1/oom_score_adj"'],
+            )
+            self.assertEqual(script.count("set_project_oom_score_adj "), 4)
+
+            def function(name):
+                return f"{name}() {{" + script.split(f"\n{name}() {{", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+
+            state = Path(tmpdir) / "classes"
+            state.mkdir()
+            (state / "paid-project").write_text("premium\n")
+            (state / "free-project").write_text("standard\n")
+            (state / "odd-project").write_text("root\n")
+            harness = (
+                'PROJECT_FREE_PROCESS_OOM_SCORE_ADJ="800"\n'
+                'PROJECT_PAID_PROCESS_OOM_SCORE_ADJ="300"\n'
+                f"PROJECT_IO_CLASS_STATE_DIR={json.dumps(str(state))}\n"
+                + function("project_oom_score_adj")
+                + function("recorded_project_io_class")
+                + 'for c in standard member premium "" bogus; do printf "%s=%s\\n" "$c" "$(project_oom_score_adj "$c")"; done\n'
+                + 'for p in paid-project free-project odd-project missing-project; do printf "%s=%s\\n" "$p" "$(project_oom_score_adj "$(recorded_project_io_class "$p")")"; done\n'
+            )
+            out = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(
+                out.split(),
+                [
+                    "standard=800", "member=300", "premium=300", "=800", "bogus=800",
+                    "paid-project=300", "free-project=800", "odd-project=800", "missing-project=800",
+                ],
+            )
+
     def rendered_storage_wrapper(self, tmpdir) -> str:
         cfg = replace(
             make_cfg(tmpdir),
@@ -10575,7 +10631,8 @@ attach_storage_worker_to_project /mnt/cocalc/project-test
             self.assertIn('(parent / "cgroup.kill").write_text', bootstrap.MANAGED_PROJECT_JOB_HELPER)
             self.assertIn('raise RuntimeError("project job cleanup not confirmed")', bootstrap.MANAGED_PROJECT_JOB_HELPER)
             self.assertIn("cocalc-project-cgroups.lock", script)
-            self.assertIn('PROJECT_PROCESS_OOM_SCORE_ADJ="500"', script)
+            self.assertIn('PROJECT_FREE_PROCESS_OOM_SCORE_ADJ="800"', script)
+            self.assertIn('PROJECT_PAID_PROCESS_OOM_SCORE_ADJ="300"', script)
             self.assertIn("/usr/bin/ionice -c3 /usr/bin/nice -n 19", script)
             self.assertIn("find_bees_pid()", script)
             self.assertIn("apply_bees_runtime_policy()", script)
