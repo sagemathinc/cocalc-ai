@@ -4,6 +4,7 @@ import { Command } from "commander";
 
 import { HOST_RUNTIME_LOG_SOURCES } from "@cocalc/conat/project-host/api";
 import {
+  acpWorkerVersionsFromDeployStatus,
   hostDisplayStatus,
   registerHostCommand,
   type HostCommandDeps,
@@ -3288,6 +3289,36 @@ test("host deploy status shows configured and effective desired state", async ()
   assert.equal(capture.data.observed_targets[0].current_version, "bundle-v1");
   assert.equal(capture.data.rollback_targets[0].target, "project-host");
   assert.equal(capture.data.rollback_targets[0].previous_version, "bundle-v0");
+  assert.equal(capture.data.acp_worker.done, true);
+  assert.equal(capture.data.acp_worker.state, "ok");
+});
+
+test("acpWorkerVersionsFromDeployStatus treats draining workers as done", () => {
+  const status = (running_versions: string[]) => ({
+    observed_targets: [
+      {
+        target_type: "component",
+        target: "acp-worker",
+        desired_version: "bundle-v2",
+        observed_version_state: running_versions.length > 1 ? "mixed" : "",
+        running_versions,
+      },
+    ],
+  });
+  const draining = acpWorkerVersionsFromDeployStatus(
+    status(["bundle-v2", "bundle-v1", "bundle-v0"]),
+  );
+  assert.equal(draining?.done, true);
+  assert.equal(draining?.state, "draining");
+  assert.deepEqual(draining?.other_versions, ["bundle-v1", "bundle-v0"]);
+  assert.match(
+    draining?.summary ?? "",
+    /^done: bundle-v2 is running; draining or other: bundle-v1, bundle-v0 \(by design/,
+  );
+  const missing = acpWorkerVersionsFromDeployStatus(status(["bundle-v1"]));
+  assert.equal(missing?.done, false);
+  assert.equal(missing?.state, "missing");
+  assert.equal(acpWorkerVersionsFromDeployStatus({}), undefined);
 });
 
 test("host deploy status renders flattened human-readable sections", async () => {
@@ -3330,6 +3361,7 @@ test("host deploy status renders flattened human-readable sections", async () =>
   assert.match(output, /host_agent_last_known_good_version/);
   assert.match(output, /host_agent_last_automatic_rollback_reason/);
   assert.match(output, /artifact_current_version/);
+  assert.match(output, /acp_worker_rollout/);
   assert.match(output, /acp-worker/);
   assert.doesNotMatch(output, /"scope_type":"host"/);
 });
