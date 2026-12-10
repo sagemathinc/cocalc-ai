@@ -1,7 +1,7 @@
 {
   "name": "@cocalc/static",
   "version": "1.136.7",
-  "description": "CoCalc's static frontend Webpack-based build system and framework",
+  "description": "CoCalc's static frontend Rspack-based build system and framework",
   "main": "./dist-ts/src/index.js",
   "exports": {
     ".": "./dist-ts/src/index.js"

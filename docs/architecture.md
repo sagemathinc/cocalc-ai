@@ -166,7 +166,7 @@ flowchart TB
 
 **User access**
 
-- Browser connects via master; conat subjects routed to the owning host; HTTP/WS proxied via master → host → container.
+- Browser connects via master; conat subjects routed to the owning host. Project HTTP/WS goes from the browser directly to the host's connect URL, then to the container; a host marked `local_proxy` is reached through the hub's own origin instead.
 - SSH goes through host sshpiperd to project sshd; authorized keys merged from master + project files + managed key.
 
 **Backup**
