@@ -11,6 +11,7 @@ import type {
   HostRuntimeHostAgentProjectHostRolloutState,
 } from "@cocalc/conat/hub/api/hosts";
 import type { LroEvent, LroSummary } from "@cocalc/conat/hub/api/lro";
+import { classifyAcpWorkerVersions } from "./acp-worker-versions";
 
 const PROJECT_HOST_ROLLOUT_OP_KINDS = new Set([
   "host-upgrade-software",
@@ -217,11 +218,18 @@ function currentManagedAlignmentPhase(
     };
   }
 
+  // Older acp-workers keep draining after the replacement starts; that is the
+  // normal state, so the phase ends once the desired version is running.
   const acp = observedTargetForComponent(status, "acp-worker");
   if (
     acp &&
-    (acp.observed_version_state !== "aligned" ||
-      acp.observed_runtime_state !== "running")
+    (acp.observed_runtime_state !== "running" ||
+      (acp.observed_version_state !== "aligned" &&
+        !classifyAcpWorkerVersions({
+          desired_version: acp.desired_version,
+          running_versions: acp.running_versions,
+          rollout_policy: acp.rollout_policy,
+        }).done))
   ) {
     return {
       label: "Draining/replacing ACP worker",
