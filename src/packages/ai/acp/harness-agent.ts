@@ -178,26 +178,16 @@ export class HarnessAgent implements AcpAgent {
           (binding) => this.launch(binding, request.session_id),
           30_000,
           this.attention
-            ? async (questions, signal, validate) => {
+            ? async (questions) => {
+                // Post the question and return: the answer arrives later as
+                // a new message, or as guidance to this turn if it still runs.
                 const context = this.attentionContext;
-                if (!context || signal.aborted)
-                  throw Error("ACP attention is unavailable");
-                const requestId = randomUUID();
-                const answers = await this.attention!.requestSyncQuestion({
-                  requestId,
-                  itemId: requestId,
-                  isBlocking: true,
+                if (!context) throw Error("ACP attention is unavailable");
+                await this.attention!.createAsyncQuestion({
+                  itemId: randomUUID(),
                   questions,
                   context,
-                  signal,
                 });
-                if (signal.aborted) throw Error("ACP question was canceled");
-                validate(answers);
-                await this.attention!.serverRequestResolved?.({
-                  requestId,
-                  context,
-                });
-                return answers;
               }
             : undefined,
         );

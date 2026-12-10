@@ -569,6 +569,34 @@ lineReader.on("line", (line) => {
           },
         });
       }
+      if (text === "question-ask") {
+        // Claude Code's AskUserQuestion, as claude-agent-acp asks it.
+        questionPrompt = message.id;
+        pendingPrompt = message.id;
+        return send({
+          id: "question",
+          method: "elicitation/create",
+          params: {
+            mode: "form",
+            sessionId: "fixture-session",
+            message: "Which target?",
+            requestedSchema: {
+              type: "object",
+              properties: {
+                question_0: {
+                  type: "string",
+                  title: "Target",
+                  oneOf: [
+                    { const: "local", title: "local" },
+                    { const: "staging", title: "staging" },
+                  ],
+                },
+                question_0_custom: { type: "string", title: "Other" },
+              },
+            },
+          },
+        });
+      }
       if (text === "tools") {
         for (const tool of [
           {

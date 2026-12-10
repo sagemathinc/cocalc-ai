@@ -880,6 +880,10 @@ agent needs your attention, for example to answer a question or approve an
 action, and when a turn fails. A turn paused by a usage limit gets a shared
 notice instead, described below.
 
+An agent's question never pauses its turn. The agent goes on with other work,
+or ends its turn, and your answer reaches it later as a new message in the
+conversation (or as guidance, if the turn is still running).
+
 In account settings, open **Communication** and find **Codex and agents** under
 **Notifications**. Its table has two rows, **Needs attention** and
 **Turn failed**. Each row has its own **Inbox**, **Toast**, **Browser**, and

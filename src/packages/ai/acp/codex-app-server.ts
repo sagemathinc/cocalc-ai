@@ -68,6 +68,7 @@ import {
   supportsCodexAttentionInput,
 } from "./codex-attention";
 import { getCodexSiteKeyGovernor } from "./codex-site-key-governor";
+import { QUESTION_POSTED_NOTICE } from "./harness-questions";
 import { recordAgentTurnUsage } from "./turn-usage";
 import {
   codexTurnModelUsage,
@@ -752,14 +753,6 @@ export class AppServerClient {
   private stdinError?: Error;
   private attentionContext?: CodexAttentionContext;
   private attentionInputSupported = false;
-  private readonly serverRequestContexts = new Map<
-    string,
-    CodexAttentionContext
-  >();
-  private readonly serverRequestAborts = new Map<
-    string | number,
-    AbortController
-  >();
 
   constructor(
     private readonly proc: ReturnType<typeof spawn>,
@@ -837,26 +830,8 @@ export class AppServerClient {
         if (waiter.timer) clearTimeout(waiter.timer);
         waiter.reject(err);
       }
-      for (const controller of this.serverRequestAborts.values()) {
-        controller.abort(err);
-      }
-      this.serverRequestAborts.clear();
-      const contexts = new Map<string, CodexAttentionContext>();
-      const addContext = (context?: CodexAttentionContext) => {
-        if (!context) return;
-        contexts.set(
-          `${context.projectId}\0${context.threadId}\0${context.turnId}`,
-          context,
-        );
-      };
-      addContext(this.attentionContext);
-      for (const context of this.serverRequestContexts.values()) {
-        addContext(context);
-      }
-      this.serverRequestContexts.clear();
-      for (const context of contexts.values()) {
-        void this.attentionHandler?.runtimeClosed?.(context);
-      }
+      if (this.attentionContext)
+        void this.attentionHandler?.runtimeClosed?.(this.attentionContext);
     });
   }
 
@@ -868,14 +843,7 @@ export class AppServerClient {
     const context = this.attentionContext;
     if (context?.turnId === turnId) {
       this.attentionContext = undefined;
-      const finished = this.attentionHandler?.turnFinished?.(context);
-      for (const [requestId, requestContext] of this.serverRequestContexts) {
-        if (requestContext.turnId !== turnId) continue;
-        this.serverRequestAborts
-          .get(Number(requestId))
-          ?.abort(new Error("Codex turn ended"));
-      }
-      await finished;
+      await this.attentionHandler?.turnFinished?.(context);
     }
   }
 
@@ -1058,27 +1026,27 @@ export class AppServerClient {
         ) {
           throw new Error("request_user_input does not match the active turn");
         }
-        const context = this.attentionContext;
-        const requestKey = `${message.id}`;
-        this.serverRequestContexts.set(requestKey, context);
-        const controller = new AbortController();
-        this.serverRequestAborts.set(message.id, controller);
-        try {
-          const answers = await this.attentionHandler.requestSyncQuestion({
-            requestId: `${message.id}`,
-            itemId: request.itemId,
-            isBlocking: request.isBlocking,
-            autoResolutionMs: request.autoResolutionMs,
-            questions: request.questions,
-            context,
-            signal: controller.signal,
-          });
-          if (this.exited) return;
-          this.send({ id: message.id, result: { answers } });
-          return;
-        } finally {
-          this.serverRequestAborts.delete(message.id);
-        }
+        // Questions never block the turn: post them to the person and answer
+        // Codex at once. The person's answer arrives later as a new message,
+        // or as guidance to this turn if it is still running.
+        await this.attentionHandler.createAsyncQuestion({
+          itemId: request.itemId,
+          questions: request.questions,
+          context: this.attentionContext,
+        });
+        if (this.exited) return;
+        this.send({
+          id: message.id,
+          result: {
+            answers: Object.fromEntries(
+              request.questions.map(({ id }) => [
+                id,
+                { answers: [QUESTION_POSTED_NOTICE] },
+              ]),
+            ),
+          },
+        });
+        return;
       }
       if (!this.requestHandler) {
         throw new Error(`unsupported app-server request: ${message.method}`);
@@ -1095,15 +1063,6 @@ export class AppServerClient {
       });
     } catch (err) {
       if (this.exited) return;
-      const requestKey = `${message.id}`;
-      const context = this.serverRequestContexts.get(requestKey);
-      if (context) {
-        this.serverRequestContexts.delete(requestKey);
-        void this.attentionHandler?.serverRequestResolved?.({
-          requestId: requestKey,
-          context,
-        });
-      }
       this.send({
         id: message.id,
         error: {
@@ -1160,18 +1119,6 @@ export class AppServerClient {
         listener(message);
       } catch {
         // observers never affect delivery
-      }
-    }
-    if (message.method === "serverRequest/resolved") {
-      const requestId = message.params?.requestId;
-      if (requestId != null) {
-        const requestKey = `${requestId}`;
-        const context = this.serverRequestContexts.get(requestKey);
-        this.serverRequestContexts.delete(requestKey);
-        void this.attentionHandler?.serverRequestResolved?.({
-          requestId: requestKey,
-          context,
-        });
       }
     }
     this.notifications.push(message);
@@ -3112,7 +3059,10 @@ export class CodexAppServerAgent implements AcpAgent {
       model?: string;
       threads: Map<
         string,
-        { first: { total?: CodexTokenTotals; last?: CodexTokenTotals }; latest: { total?: CodexTokenTotals } }
+        {
+          first: { total?: CodexTokenTotals; last?: CodexTokenTotals };
+          latest: { total?: CodexTokenTotals };
+        }
       >;
       startedAt: number;
       outcome: AgentTurnUsageOutcome;
@@ -3228,7 +3178,10 @@ export class CodexAppServerAgent implements AcpAgent {
     const turnStartedAt = Date.now();
     const turnTokens = new Map<
       string,
-      { first: { total?: CodexTokenTotals; last?: CodexTokenTotals }; latest: { total?: CodexTokenTotals } }
+      {
+        first: { total?: CodexTokenTotals; last?: CodexTokenTotals };
+        latest: { total?: CodexTokenTotals };
+      }
     >();
     let turnModel: string | undefined;
     let turnOutcome: AgentTurnUsageOutcome = "failed";
