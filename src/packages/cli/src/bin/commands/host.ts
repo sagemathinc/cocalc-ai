@@ -42,11 +42,12 @@ rollout is deferred: no replacement starts, the old worker stays active, and
 The worker supervisor does not retry a deferred rollout on its own; run the
 rollout again, or \`cocalc host deploy reconcile\`, once that work is done.
 
-Check \`acp_worker.done\` from \`cocalc host deploy status\` (a successful
-\`--wait\` that touched acp-worker also prints it as \`acp_worker_rollout\`):
-\`done\` means the desired version is running (state \`ok\`, or \`draining\`
-while older workers finish); state \`missing\` means the old worker is still
-the active one.`;
+Check \`acp_worker.done\` from \`cocalc host deploy status\`: \`done\` means the
+desired version is running (state \`ok\`, or \`draining\` while older workers
+finish); state \`missing\` means the old worker is still the active one. A
+successful \`--wait\` that touched acp-worker normally also prints
+\`acp_worker\` / \`acp_worker_rollout\`, read from a follow-up status request;
+if that read fails they are omitted and the command still succeeds.`;
 
 const HOST_BOOTSTRAP_LIFECYCLE_ABSENT_REASON =
   "the host row has no bootstrap lifecycle";
@@ -4031,7 +4032,7 @@ Status shows two views:
 - \`observed_components\`: live component status reported by the host when it is online
 - \`observed_host_agent\`: local rollback / last-known-good state reported by host-agent
 - \`observed_targets\`: desired-vs-observed comparison for each effective runtime target
-- \`acp_worker\`: acp-worker rollout state; \`done\` is true once the desired version is running
+- \`acp_worker\`: acp-worker rollout state, present when the status includes acp-worker data; \`done\` is true once the desired version is running
 
 acp-worker uses drain_then_replace, so right after an upgrade it normally
 reports more than one running version (version_state \`mixed\`): the new
