@@ -210,7 +210,7 @@ const HOST_RUNTIME_STACK_COMPONENTS: HostManagedSoftwareComponent[] = [
 ];
 
 const ACP_WORKER_DRAIN_NOTE =
-  "acp-worker uses drain_then_replace: a host is done once the desired acp-worker version is running. Older workers keep running until their turns finish, so seeing several acp-worker versions (version_state mixed) is normal and must not fail, block, or be waited on.";
+  "acp-worker uses drain_then_replace: a host is done once the desired acp-worker version is running. Older workers keep running until they have no active work left, so seeing several acp-worker versions (version_state mixed) is normal and must not fail, block, or be waited on. If the active worker cannot be drained yet, the rollout is deferred and the host does not converge; check acp_worker.done from cocalc host deploy status.";
 
 type SoftwareComponentInfo = {
   component: SoftwareInfoComponent;
@@ -975,7 +975,7 @@ function softwareComponentDescription(
     case "host-conat-persist":
       return "This component targets the project-host-local Conat persist managed component, not the bay persist service. It uses a project-host artifact and reconciles only that managed component across online hosts.";
     case "host-acp-worker":
-      return "This component targets the project-host ACP worker managed component. It uses a project-host artifact and applies the worker drain/replacement policy without intentionally restarting project-host, conat-router, or conat-persist. A host is done once the new worker is running; older workers drain in the background and exit when their turns finish, and that never blocks or fails the rollout.";
+      return "This component targets the project-host ACP worker managed component. It uses a project-host artifact and applies the worker drain/replacement policy without intentionally restarting project-host, conat-router, or conat-persist. A host has converged once the new worker is running; older workers drain in the background and exit once they have no active work left, and that never blocks or fails the rollout.";
     case "host-runtime-stack":
       return "This explicit broad target rolls the full project-host managed runtime stack: project-host, host-local conat-router, host-local conat-persist, and acp-worker. Use it only when all host-managed services must move together.";
     case "project-host":

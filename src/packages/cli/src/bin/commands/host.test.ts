@@ -3203,6 +3203,10 @@ test("host rollout queues managed component rollout and waits for completion", a
   assert.equal(capture.data.op_id, "rollout-host-1");
   assert.equal(capture.data.status, "succeeded");
   assert.deepEqual(capture.data.components, ["acp-worker", "project-host"]);
+  // a successful --wait touching acp-worker reports the worker state
+  assert.deepEqual(capture.runtimeDeploymentStatusRequests, ["host-1"]);
+  assert.equal(capture.data.acp_worker.done, true);
+  assert.equal(capture.data.acp_worker_rollout, "done: bundle-v1 is running");
 });
 
 test("host deploy restart reuses managed component rollout without changing desired state", async () => {
@@ -3315,6 +3319,16 @@ test("acpWorkerVersionsFromDeployStatus treats draining workers as done", () => 
     draining?.summary ?? "",
     /^done: bundle-v2 is running; draining or other: bundle-v1, bundle-v0 \(by design/,
   );
+  const restartNow = acpWorkerVersionsFromDeployStatus({
+    observed_targets: [
+      {
+        ...status(["bundle-v2", "bundle-v1"]).observed_targets[0],
+        rollout_policy: "restart_now",
+      },
+    ],
+  });
+  assert.equal(restartNow?.done, false);
+  assert.equal(restartNow?.state, "mixed");
   const missing = acpWorkerVersionsFromDeployStatus(status(["bundle-v1"]));
   assert.equal(missing?.done, false);
   assert.equal(missing?.state, "missing");

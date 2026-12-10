@@ -26,6 +26,28 @@ import {
 import { registerHostBootstrapUpdateCommand } from "./host-bootstrap-update";
 import { registerHostExamCommands } from "./host-exam";
 
+// Shared help text: what --wait means for acp-worker (drain_then_replace).
+const ACP_WORKER_WAIT_HELP = `acp-worker uses drain_then_replace. A rollout asks the active worker to
+drain and starts a replacement from the current project-host bundle; the
+old worker keeps running, with no time limit, until it has no active work
+left. Seeing the new acp-worker version plus one or more older ones
+afterwards is the normal state, not a failure.
+
+A successful \`--wait\` means the desired acp-worker version is running;
+older workers may still be draining, and \`--wait\` never waits for them.
+If the active worker cannot be drained yet (an acp-worker from an older
+build can refuse while it owns an active turn or background command), the
+rollout is deferred: no replacement starts, the old worker stays active, and
+\`--wait\` can finish unsuccessfully because acp-worker did not converge.
+The worker supervisor does not retry a deferred rollout on its own; run the
+rollout again, or \`cocalc host deploy reconcile\`, once that work is done.
+
+Check \`acp_worker.done\` from \`cocalc host deploy status\` (a successful
+\`--wait\` that touched acp-worker also prints it as \`acp_worker_rollout\`):
+\`done\` means the desired version is running (state \`ok\`, or \`draining\`
+while older workers finish); state \`missing\` means the old worker is still
+the active one.`;
+
 const HOST_BOOTSTRAP_LIFECYCLE_ABSENT_REASON =
   "the host row has no bootstrap lifecycle";
 
@@ -1094,6 +1116,10 @@ export function acpWorkerVersionsFromDeployStatus(
     running_versions: Array.isArray(source.running_versions)
       ? (source.running_versions as string[])
       : [],
+    // Host-reported policy first, as the server checks do.
+    rollout_policy: (component?.upgrade_policy ?? target?.rollout_policy) as
+      | string
+      | undefined,
   });
   return {
     ...classification,
@@ -1274,6 +1300,8 @@ function buildHostGetRuntimeSummary({
                 desired_version:
                   observedTarget?.desired_version ?? deployment.desired_version,
                 running_versions: observedTarget?.running_versions,
+                rollout_policy:
+                  deployment.rollout_policy ?? observedTarget?.rollout_policy,
               }),
             )
           : undefined,
@@ -2763,6 +2791,26 @@ export function registerHostCommand(
     });
   }
 
+  // After a successful --wait that touched acp-worker, report whether the
+  // desired worker is running. Best effort: a failed status read only omits
+  // the report, it never fails the command.
+  async function acpWorkerReportAfterWait(
+    ctx: any,
+    host_id: string,
+  ): Promise<Record<string, unknown>> {
+    try {
+      const status = await ctx.hub.hosts.getHostRuntimeDeploymentStatus({
+        id: host_id,
+      });
+      const acpWorker = acpWorkerVersionsFromDeployStatus(status ?? {});
+      return acpWorker
+        ? { acp_worker: acpWorker, acp_worker_rollout: acpWorker.summary }
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
   async function runManagedComponentRolloutCommand(
     contextLabel: string,
     hostIdentifier: string,
@@ -2825,6 +2873,9 @@ export function registerHostCommand(
         op_id: op.op_id,
         status: summary.status,
         components,
+        ...(components.includes("acp-worker")
+          ? await acpWorkerReportAfterWait(ctx, host.id)
+          : {}),
       };
     });
   }
@@ -3148,15 +3199,10 @@ to make the host fully match a selected project-host build. That also records
 the matching desired versions for \`project-host\`, \`conat-router\`,
 \`conat-persist\`, and \`acp-worker\`.
 
-ACP workers use drain_then_replace. When acp-worker moves to a new version,
-a replacement worker starts from the new bundle and takes new turns, while
-each older worker keeps running, with no time limit, until its turns, jobs,
-leases and background terminals finish. Seeing the new acp-worker version
-plus one or more older ones afterwards is the normal state, not a failure,
-and so is a host running a newer project-host with older project/tools
-bundles. \`--wait\` returns once the replacement is running; it does not wait
-for older workers to drain. \`cocalc host deploy status\` reports them as
-\`acp_worker_rollout: done: ...; draining or other: ...\`.
+A host running a newer project-host with older project/tools bundles is
+also a supported state.
+
+${ACP_WORKER_WAIT_HELP}
 
 Use \`--preserve-desired-state\` for a fleet operation that has already set
 the global desired version. The artifacts are installed without creating
@@ -3324,20 +3370,35 @@ Examples:
             );
           }
 
-          if (waited.length === 1) {
+          // --align-runtime-stack also rolls acp-worker.
+          const reported = opts.alignRuntimeStack
+            ? await Promise.all(
+                waited.map(async (entry) => ({
+                  ...entry,
+                  ...(await acpWorkerReportAfterWait(ctx, entry.host_id)),
+                })),
+              )
+            : waited;
+          if (reported.length === 1) {
+            const { host_id, op_id, status, acp_worker, acp_worker_rollout } =
+              reported[0] as (typeof reported)[number] & {
+                acp_worker?: unknown;
+                acp_worker_rollout?: unknown;
+              };
             return {
-              host_id: waited[0].host_id,
-              op_id: waited[0].op_id,
-              status: waited[0].status,
+              host_id,
+              op_id,
+              status,
               targets,
+              ...(acp_worker ? { acp_worker, acp_worker_rollout } : {}),
               ...excludedOverrideResult,
             };
           }
           return {
             status: "succeeded",
-            count: waited.length,
+            count: reported.length,
             targets,
-            hosts: waited,
+            hosts: reported,
             ...excludedOverrideResult,
           };
         });
@@ -3733,11 +3794,7 @@ Component behavior:
 - \`conat-persist\`: restart the managed local persist daemon from the current project-host bundle.
 - \`acp-worker\`: request drain of the active ACP worker and ensure a replacement is running from the current project-host bundle. If no worker is running, spawn one. If the worker is not rolling-capable, terminate it and replace it.
 
-For \`acp-worker\`, \`--wait\` returns as soon as the replacement worker is
-running. It does not wait for the old worker to drain: the old worker keeps
-running, with no time limit, until its turns, jobs, leases and background
-terminals finish. Seeing both versions until then is the normal state, not
-a failure.
+${ACP_WORKER_WAIT_HELP}
 
 Example:
   cocalc host upgrade my-project-host --artifact project-host --hub-source --wait
@@ -3928,6 +3985,9 @@ Use \`cocalc host deploy set\` or \`cocalc host deploy rollback\` when you want
 to change desired versions. Use \`cocalc host deploy reconcile\` when desired
 versions have already changed and you want the backend to apply any required
 runtime actions.
+
+For acp-worker, the drain and \`--wait\` behavior is the same as for
+\`cocalc host rollout --component acp-worker\`; see \`cocalc host rollout --help\`.
 `,
     )
     .action(
@@ -3975,7 +4035,7 @@ Status shows two views:
 
 acp-worker uses drain_then_replace, so right after an upgrade it normally
 reports more than one running version (version_state \`mixed\`): the new
-active worker plus older workers that exit when their turns finish. That is
+active worker plus older workers that exit once they have no active work. That is
 the intended state. Treat \`acp_worker.done\` (desired version running) as
 success; \`acp_worker.other_versions\` lists the older workers ("draining or
 other", since the host does not report per-worker state). Do not wait for
@@ -4511,8 +4571,8 @@ not stop the campaign (for low-traffic windows); recovery, backup, telemetry
 and failed-host gates always stop it.
 
 A host counts as converged for acp-worker once the desired worker version is
-running. Older acp-workers that are still draining their turns do not hold a
-wave back and do not fail the campaign.
+running. Older acp-workers that are still draining their active work do not
+hold a wave back and do not fail the campaign.
 
 The initial implementation is deliberately bay-local. A mixed-bay cohort is
 rejected instead of routing a fleet mutation through a non-authoritative bay.
@@ -4759,9 +4819,10 @@ conat-router, conat-persist, and acp-worker should all move to the same
 project-host artifact version.
 
 acp-worker follows drain_then_replace: once the new acp-worker version is
-running, older workers keep running until their turns finish. The host then
-reports more than one acp-worker version; that is expected and does not mean
-the desired state was not applied.
+running, older workers keep running until they have no active work left.
+The host then reports more than one acp-worker version; that is expected and
+does not mean the desired state was not applied. Check \`acp_worker.done\`
+from \`cocalc host deploy status\` to see whether the new version is running.
 
 Use \`--desired-version\`, not \`--version\`. The CLI reserves \`--version\`
 globally for printing the CLI version.

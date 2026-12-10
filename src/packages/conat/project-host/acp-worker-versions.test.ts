@@ -39,7 +39,7 @@ describe("classifyAcpWorkerVersions", () => {
     expect(c.done).toBe(true);
     expect(c.other_versions).toEqual([OLD1]);
     expect(acpWorkerDrainingNote(c)).toBe(
-      `draining or other: ${OLD1} (by design; old acp-workers exit when their turns finish)`,
+      `draining or other: ${OLD1} (by design; old acp-workers exit when their active work finishes)`,
     );
     expect(describeAcpWorkerVersions(c)).toMatch(/^done: /);
   });
@@ -79,6 +79,32 @@ describe("classifyAcpWorkerVersions", () => {
       expect(c.done).toBe(false);
       expect(describeAcpWorkerVersions(c)).toBe("no acp-worker is running");
     }
+  });
+
+  test("only drain_then_replace lets older workers linger", () => {
+    const drain = classifyAcpWorkerVersions({
+      desired_version: NEW,
+      running_versions: [NEW, OLD1],
+      rollout_policy: "drain_then_replace",
+    });
+    expect(drain.state).toBe("draining");
+    expect(drain.done).toBe(true);
+    const restart = classifyAcpWorkerVersions({
+      desired_version: NEW,
+      running_versions: [NEW, OLD1],
+      rollout_policy: "restart_now",
+    });
+    expect(restart.state).toBe("mixed");
+    expect(restart.done).toBe(false);
+    expect(acpWorkerDrainingNote(restart)).toBeUndefined();
+    // the policy does not matter when only the desired version runs
+    expect(
+      classifyAcpWorkerVersions({
+        desired_version: NEW,
+        running_versions: [NEW],
+        rollout_policy: "restart_now",
+      }).done,
+    ).toBe(true);
   });
 
   test("an unknown desired version is not judged done", () => {

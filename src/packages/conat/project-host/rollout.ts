@@ -225,7 +225,11 @@ function currentManagedAlignmentPhase(
     acp &&
     (acp.observed_runtime_state !== "running" ||
       (acp.observed_version_state !== "aligned" &&
-        !classifyAcpWorkerVersions(acp).done))
+        !classifyAcpWorkerVersions({
+          desired_version: acp.desired_version,
+          running_versions: acp.running_versions,
+          rollout_policy: acp.rollout_policy,
+        }).done))
   ) {
     return {
       label: "Draining/replacing ACP worker",
