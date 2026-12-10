@@ -230,3 +230,52 @@ describe("AgentMessageStatus activity loading", () => {
     }
   });
 });
+
+describe("AgentMessageStatus interrupt", () => {
+  it("asks before interrupting a running turn, by keyboard and pointer", async () => {
+    const user = userEvent.setup();
+    const onInterrupt = jest.fn();
+    render(
+      <AgentMessageStatus
+        show
+        generating
+        durationLabel="0:10"
+        date={1000}
+        logRefs={{}}
+        activityContext={{} as any}
+        onInterrupt={onInterrupt}
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: "Interrupt" });
+
+    // Keyboard: Enter only opens the confirmation; Escape leaves it running.
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    expect(
+      await screen.findByText("Interrupt the agent's turn?"),
+    ).toBeInTheDocument();
+    expect(onInterrupt).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Keep running" })).toBeNull(),
+    );
+    expect(onInterrupt).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(trigger);
+
+    // A stray tap: "Keep running" sends nothing.
+    await user.click(trigger);
+    await user.click(
+      await screen.findByRole("button", { name: "Keep running" }),
+    );
+    expect(onInterrupt).not.toHaveBeenCalled();
+
+    // Confirming interrupts exactly once.
+    await user.click(trigger);
+    const confirm = (
+      await screen.findAllByRole("button", { name: "Interrupt" })
+    ).at(-1)!;
+    expect(confirm).not.toBe(trigger);
+    await user.click(confirm);
+    expect(onInterrupt).toHaveBeenCalledTimes(1);
+  });
+});

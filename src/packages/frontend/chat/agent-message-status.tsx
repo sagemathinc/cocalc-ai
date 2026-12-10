@@ -3,7 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { Button, Drawer } from "antd";
+import { Button, Drawer, Popconfirm } from "antd";
 import { ClockCircleOutlined, LoadingOutlined } from "@ant-design/icons";
 import type { CSSProperties } from "react";
 import {
@@ -922,18 +922,33 @@ export function AgentMessageStatus({
           </Button>
         )}
         {(generating || outstandingWork > 0) && onInterrupt ? (
-          <Button
-            size="small"
+          // Confirm first: a stray tap (e.g. a phone waking up) must not cut
+          // off a running agent, which is then told that you stopped it.
+          <Popconfirm
+            title={
+              outstandingWork > 0
+                ? "Stop this turn and all of its background work?"
+                : "Interrupt the agent's turn?"
+            }
+            description="The agent stops what it is doing and is told that you interrupted it."
+            okText={outstandingWork > 0 ? "Stop all" : "Interrupt"}
+            cancelText="Keep running"
+            okButtonProps={{ danger: true }}
             disabled={interruptRequested}
-            loading={interruptRequested}
-            onClick={onInterrupt}
+            onConfirm={onInterrupt}
           >
-            {interruptRequested
-              ? "Stopping..."
-              : outstandingWork > 0
-                ? "Stop all"
-                : "Interrupt"}
-          </Button>
+            <Button
+              size="small"
+              disabled={interruptRequested}
+              loading={interruptRequested}
+            >
+              {interruptRequested
+                ? "Stopping..."
+                : outstandingWork > 0
+                  ? "Stop all"
+                  : "Interrupt"}
+            </Button>
+          </Popconfirm>
         ) : null}
       </div>
       {!generating && outstandingWork > 0 ? (
