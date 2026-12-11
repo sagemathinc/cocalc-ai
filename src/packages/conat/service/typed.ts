@@ -34,7 +34,7 @@ const TYPED_SERVICE_ENCODING = DataEncoding.MsgPack;
 // the conat payload ceiling. Typed services treat this as a bounded hot path
 // and fall back to legacy request transport whenever either side would exceed
 // this budget.
-const MAX_FAST_RPC_TYPED_SERVICE_BYTES = 4 * 1024 * 1024;
+export const MAX_FAST_RPC_TYPED_SERVICE_BYTES = 4 * 1024 * 1024;
 
 function assertAuthenticatedSourceBayClaims(
   value: unknown,
