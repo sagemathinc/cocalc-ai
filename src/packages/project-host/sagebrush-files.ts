@@ -18,8 +18,10 @@ Rules every call follows:
   unless the path is inside .local/share/sagebrush/ (Sagebrush's own data).
   Listings of other folders leave out dot entries.  A path breaking these rules
   is refused with EACCES (path rules only).
-- Nothing follows a symlink: list reports one (isSymlink), read refuses one
-  with SYMLINK, versions reports it as missing.
+- Nothing follows a symlink, as the file or as any folder on its path: list
+  reports one (isSymlink), list and read through one are refused with SYMLINK,
+  versions reports such a path as missing.  So the path rules apply to where
+  a path really leads.
 - version = "<size>:<mtime_ns>:<ino>", opaque to the client except equality.
 - A project not resident on this host (archived, moved away, or being
   deleted) is refused with PROJECT_NOT_RESIDENT, and its home is never
@@ -172,95 +174,122 @@ async function guarded<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+// Refuses (ELOOP, as a symlink) a path any of whose folders is a symlink, so
+// the path rules hold for where a path really leads: a symlinked folder could
+// otherwise reach dot data (notes -> .ssh) or a file elsewhere in the home.
+// Each folder is opened like the target, beneath the home without following
+// it.  (A symlink swapped in between this check and the open can still lead
+// elsewhere inside the home, never outside it; the page acts for a
+// collaborator, who can read those files in CoCalc anyway.)
+async function assertNoSymlinkedFolders(
+  fs: FacadeFilesystem,
+  path: string,
+  { includeSelf = false }: { includeSelf?: boolean } = {},
+): Promise<void> {
+  const segments = path ? path.split("/") : [];
+  const last = includeSelf ? segments.length : segments.length - 1;
+  for (let i = 1; i <= last; i++) {
+    await fs.statNoFollow(segments.slice(0, i).join("/"));
+  }
+}
+
+type FacadeMethod = (fs: FacadeFilesystem, args: unknown[]) => Promise<unknown>;
+
 export function createSagebrushFilesHandler(deps: SagebrushFilesDeps) {
-  const methods: Record<
-    string,
-    (fs: FacadeFilesystem, args: unknown[]) => Promise<unknown>
-  > = {
-    list: async (fs, [dir]) => {
-      const path = checkFacadePath(dir, { root: true });
-      const segments = path ? path.split("/") : [];
-      const showDot = inSagebrushData(segments);
-      const dirents = await guarded(() =>
-        fs.readdir(path || ".", { withFileTypes: true }),
-      );
-      const entries: unknown[] = [];
-      for (const dirent of dirents) {
-        if (!showDot && dirent.name.startsWith(".")) continue;
-        const child = path ? `${path}/${dirent.name}` : dirent.name;
-        if (dirent.isSymbolicLink()) {
+  // a Map, not an object: a method name from the page must never reach
+  // Object.prototype ("constructor", "__proto__", "toString", ...)
+  const methods = new Map<string, FacadeMethod>(
+    Object.entries({
+      list: async (fs, [dir]) => {
+        const path = checkFacadePath(dir, { root: true });
+        const segments = path ? path.split("/") : [];
+        const showDot = inSagebrushData(segments);
+        const dirents = await guarded(async () => {
+          await assertNoSymlinkedFolders(fs, path, { includeSelf: true });
+          return await fs.readdir(path || ".", { withFileTypes: true });
+        });
+        const entries: unknown[] = [];
+        for (const dirent of dirents) {
+          if (!showDot && dirent.name.startsWith(".")) continue;
+          const child = path ? `${path}/${dirent.name}` : dirent.name;
+          if (dirent.isSymbolicLink()) {
+            entries.push({
+              name: dirent.name,
+              isDir: false,
+              isSymlink: true,
+              size: 0,
+              version: "symlink",
+            });
+            continue;
+          }
+          let identity: PathIdentity;
+          try {
+            identity = await fs.statNoFollow(child);
+          } catch {
+            // gone or changed into something else since readdir: skip it
+            continue;
+          }
           entries.push({
             name: dirent.name,
-            isDir: false,
-            isSymlink: true,
-            size: 0,
-            version: "symlink",
+            isDir: identity.isDirectory,
+            isSymlink: false,
+            size: identity.isDirectory ? 0 : identity.size,
+            version: versionOf(identity),
           });
-          continue;
         }
-        let identity: PathIdentity;
-        try {
-          identity = await fs.statNoFollow(child);
-        } catch {
-          // gone or changed into something else since readdir: skip it
-          continue;
-        }
-        entries.push({
-          name: dirent.name,
-          isDir: identity.isDirectory,
-          isSymlink: false,
-          size: identity.isDirectory ? 0 : identity.size,
-          version: versionOf(identity),
-        });
-      }
-      return { entries };
-    },
+        return { entries };
+      },
 
-    versions: async (fs, [paths]) => {
-      if (!Array.isArray(paths) || paths.length > VERSIONS_MAX_PATHS) {
-        refuse(
-          "EACCES",
-          `versions takes a list of at most ${VERSIONS_MAX_PATHS} paths`,
-        );
-      }
-      const checked = paths.map((path) => checkFacadePath(path));
-      return await Promise.all(
-        checked.map(async (path) => {
-          try {
-            const identity = await fs.statNoFollow(path);
-            if (!identity.isFile) return { path, missing: true };
-            return {
-              path,
-              size: identity.size,
-              mtime_ns: identity.mtime_ns,
-              ino: identity.ino,
-              version: versionOf(identity),
-            };
-          } catch (err: any) {
-            if (
-              ["ENOENT", "ENOTDIR", "ELOOP"].includes(err?.code) ||
-              isSandboxEscape(err)
-            ) {
-              return { path, missing: true };
+      versions: async (fs, [paths]) => {
+        if (!Array.isArray(paths) || paths.length > VERSIONS_MAX_PATHS) {
+          refuse(
+            "EACCES",
+            `versions takes a list of at most ${VERSIONS_MAX_PATHS} paths`,
+          );
+        }
+        const checked = paths.map((path) => checkFacadePath(path));
+        return await Promise.all(
+          checked.map(async (path) => {
+            try {
+              await assertNoSymlinkedFolders(fs, path);
+              const identity = await fs.statNoFollow(path);
+              if (!identity.isFile) return { path, missing: true };
+              return {
+                path,
+                size: identity.size,
+                mtime_ns: identity.mtime_ns,
+                ino: identity.ino,
+                version: versionOf(identity),
+              };
+            } catch (err: any) {
+              if (
+                ["ENOENT", "ENOTDIR", "ELOOP"].includes(err?.code) ||
+                isSandboxEscape(err)
+              ) {
+                return { path, missing: true };
+              }
+              mapFsError(err);
             }
-            mapFsError(err);
-          }
-        }),
-      );
-    },
+          }),
+        );
+      },
 
-    read: async (fs, [path]) => {
-      const checked = checkFacadePath(path);
-      const { bytes, identity } = await guarded(() =>
-        fs.readFileNoFollow(checked, { maxBytes: FACADE_MAX_FILE_BYTES }),
-      );
-      return {
-        bytes,
-        version: versionOf(identity),
-        sha256: createHash("sha256").update(bytes).digest("hex"),
-      };
-    },
-  };
+      read: async (fs, [path]) => {
+        const checked = checkFacadePath(path);
+        const { bytes, identity } = await guarded(async () => {
+          await assertNoSymlinkedFolders(fs, checked);
+          return await fs.readFileNoFollow(checked, {
+            maxBytes: FACADE_MAX_FILE_BYTES,
+          });
+        });
+        return {
+          bytes,
+          version: versionOf(identity),
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+        };
+      },
+    } satisfies Record<string, FacadeMethod>),
+  );
 
   return async (
     payload: any,
@@ -279,7 +308,7 @@ export function createSagebrushFilesHandler(deps: SagebrushFilesDeps) {
     if (WRITE_METHODS.has(method)) {
       refuse("READ_ONLY", "writes through Sagebrush are not enabled yet");
     }
-    const impl = methods[method];
+    const impl = methods.get(method);
     if (impl == null) refuse("EACCES", `unknown method ${method}`);
     const fs = await deps.filesystemOf(project_id);
     return { r: await impl(fs, args) };
