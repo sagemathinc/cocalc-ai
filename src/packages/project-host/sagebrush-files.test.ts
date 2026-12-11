@@ -225,6 +225,25 @@ describe("facade read path over a real sandbox", () => {
     });
   });
 
+  it("refuses a listing too large for one message with TOO_LARGE", async () => {
+    const small = createSagebrushFilesHandler({
+      filesystemOf: async () => new SandboxedFilesystem(home),
+      maxListEntries: 3,
+    });
+    await expect(
+      small(
+        { p: SAGEBRUSH_FILES_PROTOCOL, m: "list", a: [""] },
+        { subject: SUBJECT },
+      ),
+    ).rejects.toMatchObject({ code: "TOO_LARGE" });
+    await expect(
+      small(
+        { p: SAGEBRUSH_FILES_PROTOCOL, m: "list", a: ["hw"] },
+        { subject: SUBJECT },
+      ),
+    ).resolves.toMatchObject({ r: { entries: [{ name: "b.py" }] } });
+  });
+
   it("refuses more than 64 paths in one versions call", async () => {
     const paths = Array.from({ length: 65 }, (_, i) => `f${i}`);
     await expect(call("versions", paths)).rejects.toMatchObject({
