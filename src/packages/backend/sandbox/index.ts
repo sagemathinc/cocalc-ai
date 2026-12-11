@@ -3438,6 +3438,65 @@ export class SandboxedFilesystem {
     }
   };
 
+  // Create path with data, refusing (EEXIST) if anything already has that
+  // name, for "save as a copy" without ever replacing a file.  Only through
+  // openat2, beneath the sandbox root: the data goes to a fresh hidden file,
+  // then is renamed into place without replacing.  Without openat2 it is
+  // refused (ENOTSUP), never done by path.  The open, the rename and the
+  // cleanup are separate root-anchored calls: none can leave the sandbox,
+  // but if a parent directory is swapped (by a writer inside the project)
+  // between them, the rename or cleanup can resolve a different parent in
+  // the sandbox and a partial temp file can be left behind.
+  createFileExclusive = async (path: string, data: string | Buffer) =>
+    await this.withMutationLocks([path], async () => {
+      this.assertWritable(path);
+      const target = await this.getOpenAt2PathTarget(path);
+      if (
+        target == null ||
+        typeof target.root.openWrite !== "function" ||
+        typeof target.root.renameNoReplace !== "function"
+      ) {
+        throw new SandboxError(
+          `ENOTSUP: creating a file exclusively needs openat2, '${path}'`,
+          { errno: -95, code: "ENOTSUP", syscall: "open", path },
+        );
+      }
+      const dir = posix.dirname(target.rel);
+      const temp = posix.join(
+        dir,
+        `.${posix.basename(target.rel)}.${randomUUID()}.partial`,
+      );
+      let fd: number;
+      try {
+        fd = target.root.openWrite(temp, true, true, false, 0o666);
+      } catch (err) {
+        this.throwIfOpenAt2Unavailable(
+          target.sandboxBasePath,
+          "openWrite",
+          err,
+        );
+        this.throwOpenAt2PathError(path, err);
+      }
+      let created = false;
+      try {
+        try {
+          await writeFileByFd(fd!, data);
+        } finally {
+          await closeFd(fd!);
+        }
+        target.root.renameNoReplace(temp, target.rel);
+        created = true;
+      } catch (err) {
+        this.throwOpenAt2PathError(path, err);
+      } finally {
+        if (!created) {
+          try {
+            target.root.unlink(temp);
+          } catch {}
+        }
+      }
+    });
+
   writeFileDelta = async (..._args) => {
     const [path, content, options = {}] = _args as [
       string,

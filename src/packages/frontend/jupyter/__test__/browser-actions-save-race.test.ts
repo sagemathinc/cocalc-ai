@@ -32,10 +32,18 @@ function createActions() {
   actions.setToIpynb = jest.fn(async () => {});
   actions.refreshKernelStatus = jest.fn(async () => {});
   actions.store = { emit: jest.fn() };
-  // These notebooks are loaded: their initial source has settled.
+  // These notebooks are loaded: their initial source has settled, and what
+  // was on disk then is known (a save is conditional on it, see
+  // browser-actions-save-conflict.test.ts).
   actions.resolveInitialSource();
+  actions.ipynbDiskState = { sha256: "a".repeat(64) };
   return actions;
 }
+
+// the condition every save of these notebooks carries
+const onDiskBase = expect.objectContaining({
+  ifDiskSha256: expect.any(Array),
+});
 
 describe("Jupyter browser disk-save reconciliation", () => {
   it("does not write a partial notebook when export is canceled by teardown", async () => {
@@ -97,7 +105,11 @@ describe("Jupyter browser disk-save reconciliation", () => {
     const saving = actions.saveIpynb();
     await Promise.resolve();
     expect(jupyterSaveIpynb).toHaveBeenCalledTimes(1);
-    expect(jupyterSaveIpynb).toHaveBeenLastCalledWith("race.ipynb", oldIpynb);
+    expect(jupyterSaveIpynb).toHaveBeenLastCalledWith(
+      "race.ipynb",
+      oldIpynb,
+      onDiskBase,
+    );
 
     // This is the archive's critical ordering: the kernel commits new output
     // before the browser receives the response for its older disk snapshot.
@@ -111,7 +123,11 @@ describe("Jupyter browser disk-save reconciliation", () => {
     await saving;
 
     expect(jupyterSaveIpynb).toHaveBeenCalledTimes(2);
-    expect(jupyterSaveIpynb).toHaveBeenLastCalledWith("race.ipynb", newIpynb);
+    expect(jupyterSaveIpynb).toHaveBeenLastCalledWith(
+      "race.ipynb",
+      newIpynb,
+      onDiskBase,
+    );
     expect(actions.setToIpynb).not.toHaveBeenCalled();
     expect(actions.hasUnsavedChanges).toBe(false);
   });
@@ -417,6 +433,7 @@ describe("Jupyter browser disk-save reconciliation", () => {
         expect(actions.syncdb.fs.jupyterSaveIpynb).toHaveBeenCalledWith(
           "race.ipynb",
           { cells: ["newer"] },
+          onDiskBase,
         );
       } finally {
         jest.useRealTimers();
@@ -472,6 +489,7 @@ describe("Jupyter browser disk-save reconciliation", () => {
           expect(actions.syncdb.fs.jupyterSaveIpynb).toHaveBeenCalledWith(
             "race.ipynb",
             { cells: ["newer"] },
+            onDiskBase,
           );
         } finally {
           jest.useRealTimers();

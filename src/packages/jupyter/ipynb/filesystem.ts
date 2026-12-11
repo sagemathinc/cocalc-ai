@@ -3,13 +3,16 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { createHash } from "node:crypto";
 import getLogger from "@cocalc/backend/logger";
 import { sha1 } from "@cocalc/util/misc";
 import type {
   Filesystem,
   JupyterImportIpynbResult,
+  JupyterSaveIpynbCondition,
   JupyterSaveIpynbResult,
 } from "@cocalc/conat/files/fs";
+import { writeFileIfUnchangedImpl } from "@cocalc/conat/files/fs";
 import {
   embedCoCalcBlobImages,
   externalizeJupyterAttachments,
@@ -249,6 +252,7 @@ export async function saveJupyterIpynb({
   fs,
   blobStore,
   baseContents,
+  condition,
 }: {
   project_id: string;
   path: string;
@@ -258,7 +262,14 @@ export async function saveJupyterIpynb({
   // If given, the file is only written if it still is exactly this; if it
   // changed meanwhile, this throws (code ETAG_MISMATCH) and writes nothing.
   baseContents?: string;
+  // A notebook editor's conditional save (JupyterSaveIpynbCondition): same
+  // ETAG_MISMATCH refusal, decided on the bytes on disk when the write is
+  // made, never by a read the browser did earlier.
+  condition?: JupyterSaveIpynbCondition;
 }): Promise<JupyterSaveIpynbResult> {
+  if (baseContents != null && condition != null) {
+    throw new Error("give baseContents or condition, not both");
+  }
   validateIpynbPath(path);
   const input = validateIpynb(ipynb);
   const inputBytes = Buffer.byteLength(input);
@@ -283,16 +294,28 @@ export async function saveJupyterIpynb({
         "E2BIG",
       );
     }
-    if (baseContents == null) {
+    if (condition?.createOnly && condition.ifDiskSha256 != null) {
+      throw Object.assign(new Error("invalid notebook save condition"), {
+        code: "EINVAL",
+      });
+    }
+    if (condition?.createOnly) {
+      await createExclusively(fs, path, serialized);
+    } else if (condition?.ifDiskSha256 != null) {
+      const current = await readCurrentText(fs, path);
+      if (current == null) {
+        throw diskChanged(path, current);
+      } else if (condition.ifDiskSha256.includes(sha256Hex(current))) {
+        // the bytes just read are the base: if the file changes again before
+        // the write lands, the sandbox refuses it (under its per-path lock)
+        await writeIfUnchanged(fs, path, serialized, current);
+      } else {
+        throw diskChanged(path, current);
+      }
+    } else if (baseContents == null) {
       await fs.writeFile(path, serialized, true);
     } else {
-      const writeIfUnchanged = (fs as any).writeFileIfUnchanged;
-      if (typeof writeIfUnchanged != "function") {
-        throw new Error(
-          "this filesystem can't write a notebook only if it is unchanged",
-        );
-      }
-      await writeIfUnchanged(path, serialized, baseContents, true);
+      await writeIfUnchanged(fs, path, serialized, baseContents);
     }
     let mtimeMs: number | undefined;
     try {
@@ -307,7 +330,86 @@ export async function saveJupyterIpynb({
       bytes,
       converted: live !== input,
       sha1: sha1(serialized),
+      sha256: sha256Hex(serialized),
       mtimeMs,
     };
   });
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+// The sandbox's own writeFile checks the patch's base sha256 under its
+// per-path lock; a client wrapper may offer writeFileIfUnchanged instead.
+async function writeIfUnchanged(
+  fs: Filesystem,
+  path: string,
+  serialized: string,
+  base: string,
+): Promise<void> {
+  const writeFileIfUnchanged = (fs as any).writeFileIfUnchanged;
+  if (typeof writeFileIfUnchanged == "function") {
+    await writeFileIfUnchanged(path, serialized, base, true);
+    return;
+  }
+  await writeFileIfUnchangedImpl(
+    async (p, data, saveLast) => await fs.writeFile(p, data as any, saveLast),
+    path,
+    serialized,
+    base,
+    true,
+  );
+}
+
+// The file's current text, or undefined if it doesn't exist.
+async function readCurrentText(
+  fs: Filesystem,
+  path: string,
+): Promise<string | undefined> {
+  try {
+    const raw = await fs.readFile(path);
+    return Buffer.isBuffer(raw) ? raw.toString("utf8") : `${raw}`;
+  } catch (err: any) {
+    if (err?.code == "ENOENT") return;
+    throw err;
+  }
+}
+
+function diskChanged(path: string, current?: string): Error {
+  return Object.assign(
+    new Error(`${path} changed on disk since it was loaded`),
+    {
+      code: "ETAG_MISMATCH",
+      // what is on disk now, for "Overwrite" (undefined: the file is gone)
+      diskSha256: current == null ? undefined : sha256Hex(current),
+      exists: current != null,
+    },
+  );
+}
+
+// Create path with this content, refusing (ETAG_MISMATCH) if anything has
+// that name: the sandbox's exclusive create (beneath its root, never by
+// path).  A filesystem without one refuses createOnly.
+async function createExclusively(
+  fs: Filesystem,
+  path: string,
+  serialized: string,
+): Promise<void> {
+  const createFileExclusive = (fs as any).createFileExclusive;
+  if (typeof createFileExclusive != "function") {
+    throw Object.assign(
+      new Error("this filesystem can't create a file exclusively"),
+      { code: "ENOTSUP" },
+    );
+  }
+  try {
+    await createFileExclusive(path, serialized);
+  } catch (err: any) {
+    if (err?.code == "EEXIST") {
+      // what is there, so the caller can tell whose file it is
+      throw diskChanged(path, await readCurrentText(fs, path).catch(() => ""));
+    }
+    throw err;
+  }
 }

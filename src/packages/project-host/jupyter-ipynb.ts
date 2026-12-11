@@ -6,6 +6,7 @@
 import type {
   Filesystem,
   JupyterImportIpynbResult,
+  JupyterSaveIpynbCondition,
   JupyterSaveIpynbResult,
 } from "@cocalc/conat/files/fs";
 import {
@@ -59,6 +60,7 @@ export async function saveJupyterIpynb({
   ipynb,
   fs,
   baseContents,
+  condition,
 }: {
   project_id: string;
   path: string;
@@ -66,6 +68,7 @@ export async function saveJupyterIpynb({
   fs: Filesystem;
   // write only if the file is still exactly this (see saveJupyterIpynb)
   baseContents?: string;
+  condition?: JupyterSaveIpynbCondition;
 }): Promise<JupyterSaveIpynbResult> {
   return await saveFilesystemJupyterIpynb({
     project_id,
@@ -74,5 +77,6 @@ export async function saveJupyterIpynb({
     fs,
     blobStore,
     baseContents,
+    condition,
   });
 }

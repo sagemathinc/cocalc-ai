@@ -143,7 +143,11 @@ export interface IpynbSave {
 export interface IpynbSaves {
   // the recorded saves; undefined if they can't be read
   saves(): Promise<IpynbSave[] | undefined>;
-  record(save: { sha1?: string; mtimeMs?: number }): Promise<void>;
+  record(save: {
+    sha1?: string;
+    sha256?: string;
+    mtimeMs?: number;
+  }): Promise<void>;
 }
 
 // Whether the file on disk is one of CoCalc's recorded saves, by the rule the
@@ -440,10 +444,11 @@ export function runtimeIpynbSaves({
         return;
       }
     },
-    record: async ({ sha1, mtimeMs }) => {
+    record: async ({ sha1, sha256, mtimeMs }) => {
       if (!sha1) return;
       try {
         const save: JupyterRuntimeIpynbSave = { sha1, savedAt: Date.now() };
+        if (sha256) save.sha256 = sha256;
         if (Number.isFinite(mtimeMs)) save.mtimeMs = mtimeMs;
         const runtime = await open();
         // (the state is typed by its fixed keys; saves are keyed by hash)

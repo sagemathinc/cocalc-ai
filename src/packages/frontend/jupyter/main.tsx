@@ -32,6 +32,7 @@ import { About } from "./about";
 import type { JupyterActions } from "./browser-actions";
 import { CellList } from "./cell-list";
 import { ConfirmDialog } from "./confirm-dialog";
+import { IpynbSaveConflict } from "./ipynb-save-conflict";
 import { EditAttachments } from "./edit-attachments";
 import { EditCellMetadata } from "./edit-cell-metadata";
 import { FindAndReplace } from "./find-and-replace";
@@ -160,6 +161,10 @@ export const JupyterEditor: React.FC<Props> = React.memo((props: Props) => {
     name,
     "backend_kernel_info",
   ]);
+  const ipynb_save_conflict: undefined | immutable.Map<string, any> = useRedux([
+    name,
+    "ipynb_save_conflict",
+  ]);
   const confirm_dialog: undefined | immutable.Map<any, any> = useRedux([
     name,
     "confirm_dialog",
@@ -202,7 +207,8 @@ export const JupyterEditor: React.FC<Props> = React.memo((props: Props) => {
     "pendingCells",
   ]);
   const runCellOverlays:
-    undefined | immutable.Map<string, immutable.Map<string, any>> = useRedux([
+    | undefined
+    | immutable.Map<string, immutable.Map<string, any>> = useRedux([
     name,
     "runCellOverlays",
   ]);
@@ -516,6 +522,16 @@ export const JupyterEditor: React.FC<Props> = React.memo((props: Props) => {
             actions={actions}
             editor_actions={editor_actions}
             keyboard_shortcuts={keyboard_shortcuts}
+          />
+        )}
+        {actions != null && (
+          <IpynbSaveConflict
+            actions={actions}
+            conflict={
+              ipynb_save_conflict == null
+                ? undefined
+                : { dismissed: !!ipynb_save_conflict.get?.("dismissed") }
+            }
           />
         )}
         {actions != null && confirm_dialog != null && (

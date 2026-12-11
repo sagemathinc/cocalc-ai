@@ -195,6 +195,9 @@ export interface JupyterStoreState {
   find_and_replace: any;
   has_uncommitted_changes?: boolean;
   has_unsaved_changes?: boolean;
+  // The file changed on disk since this notebook last loaded or saved it, so
+  // it isn't saved until the user chooses what to do (IpynbSaveConflict).
+  ipynb_save_conflict?: { disk_sha256?: string; dismissed?: boolean };
   introspect: any;
   kernel_error?: string;
   kernel_info?: any;

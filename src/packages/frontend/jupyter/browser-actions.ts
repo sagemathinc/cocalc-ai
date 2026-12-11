@@ -44,10 +44,16 @@ import {
   from_json,
   history_path,
   merge_copy,
+  path_split,
   to_json,
   uuid,
   uint8ArrayToBase64,
 } from "@cocalc/util/misc";
+import { sha256Utf8 } from "@cocalc/util/sha256-utf8";
+import type {
+  JupyterSaveIpynbCondition,
+  JupyterSaveIpynbResult,
+} from "@cocalc/conat/files/fs";
 import { reuseInFlight } from "@cocalc/util/reuse-in-flight";
 import { withDeterministicCellIds } from "./deterministic-cell-ids";
 import { JUPYTER_CLASSIC_MODERN } from "@cocalc/util/theme";
@@ -184,7 +190,28 @@ interface DiskIpynbRead {
   bytes: number;
   text: string;
   ipynb?: any;
+  // of the bytes read: what a conditional save then requires on disk
+  sha256?: string;
 }
+
+// What a notebook last saw on disk: the sha256 of its bytes, or no file.
+type IpynbDiskState =
+  | { sha256: string; absent?: undefined }
+  | { absent: true; sha256?: undefined };
+
+// What reloading an empty file gives.
+const EMPTY_IPYNB = { cells: [], metadata: {}, nbformat: 4, nbformat_minor: 5 };
+
+// "a (copy).ipynb" ... "a (copy 20).ipynb"
+const MAX_IPYNB_COPY_NAMES = 20;
+
+// The choices when the file changed on disk since this notebook loaded or
+// saved it (IpynbSaveConflict).
+export type IpynbSaveConflictChoice =
+  | "overwrite"
+  | "reload"
+  | "cancel"
+  | "copy";
 
 function normalizePortableIpynbForComparison(ipynb: any): any {
   if (ipynb == null) return ipynb;
@@ -330,7 +357,8 @@ export class JupyterActions extends JupyterActions0 {
     newCell?: Map<string, any>,
   ) => {
     const overlays = this.store?.get("runCellOverlays") as
-      Map<string, Map<string, any>> | undefined;
+      | Map<string, Map<string, any>>
+      | undefined;
     const overlay = overlays?.get(id);
     if (newCell == null) {
       this.clearRunCellOverlay(id);
@@ -4613,14 +4641,203 @@ export class JupyterActions extends JupyterActions0 {
   private readIpynbFromDisk = async (): Promise<DiskIpynbRead> => {
     const content = Buffer.from(await this.syncdb.fs.readFile(this.path));
     const text = content.toString();
+    const sha256 = sha256Utf8(text)?.sha256;
     if (content.length == 0) {
-      return { bytes: 0, text };
+      return { bytes: 0, text, sha256 };
     }
     return {
       bytes: content.length,
       text,
       ipynb: JSON.parse(text),
+      sha256,
     };
+  };
+
+  // What is on disk, by the hash of its UTF-8-decoded contents (as the server
+  // hashes it; never parsed, so a malformed file still has a state): absent
+  // only on ENOENT; any other error is thrown.  Distinct invalid UTF-8 byte
+  // streams can decode alike and so get the same hash.
+  private readIpynbDiskState = async (): Promise<IpynbDiskState> => {
+    let content: Buffer;
+    try {
+      content = Buffer.from(await this.syncdb.fs.readFile(this.path));
+    } catch (err: any) {
+      if (err?.code == "ENOENT") return { absent: true };
+      throw err;
+    }
+    const sha256 = sha256Utf8(content.toString())?.sha256;
+    if (!sha256) throw Error(`unable to hash ${this.path}`);
+    return { sha256 };
+  };
+
+  // C3: the notebook is saved only over the file it last loaded or saved (or
+  // the newest save any client of it recorded), never over a change another
+  // writer (Sagebrush, JupyterLab, a terminal) made meanwhile: that is a
+  // conflict the user resolves (resolveIpynbSaveConflict).  With no file it
+  // is created exclusively; with nothing known about the file, no save is
+  // made: it asks (fail closed).
+  // What this notebook last saw on disk (loaded or saved), or undefined if
+  // not established: then no save is made (fail closed) until the user
+  // chooses (the conflict dialog).
+  private ipynbDiskState?: IpynbDiskState;
+  private ipynbSaveConflict?: { diskSha256?: string };
+  // a save adopted another client's newest save as its base in this flush
+  private ipynbAdoptedInFlush = false;
+
+  private setIpynbDiskBase = (sha256?: string): void => {
+    if (sha256) this.ipynbDiskState = { sha256 };
+  };
+
+  // undefined: no state known, so no save
+  private ipynbSaveCondition = (): JupyterSaveIpynbCondition | undefined => {
+    const bases = new Set<string>();
+    const state = this.ipynbDiskState;
+    if (state?.sha256) bases.add(state.sha256);
+    // another client's save is no conflict: only the newest, so the bytes of
+    // an older save written again later (a git checkout) are one
+    const newest = this.getIpynbSaves()[0]?.sha256;
+    if (newest) bases.add(newest);
+    if (state?.absent) {
+      // created by this save, never replacing a file that appeared meanwhile
+      return { createOnly: true };
+    }
+    return bases.size > 0 ? { ifDiskSha256: [...bases] } : undefined;
+  };
+
+  private raiseIpynbSaveConflict = (diskSha256?: string): void => {
+    this.ipynbSaveConflict = { diskSha256 };
+    this.hasUnsavedChanges = true;
+    this.saveIpynbRequested = false;
+    this.runDebug("ipynb.save.conflict", { diskSha256 });
+    this.setState({
+      ipynb_save_conflict: { disk_sha256: diskSha256, dismissed: false },
+    });
+  };
+
+  private clearIpynbSaveConflict = (): void => {
+    if (this.ipynbSaveConflict == null) return;
+    this.ipynbSaveConflict = undefined;
+    this.setState({ ipynb_save_conflict: undefined });
+  };
+
+  // A pending conflict resolves itself when what is on disk now is no
+  // conflict any more: another client of this notebook overwrote it (its
+  // save is the newest recorded) or reloaded it (the live notebook matches).
+  private ipynbSaveConflictResolved = async (): Promise<boolean> => {
+    let read: DiskIpynbRead;
+    try {
+      read = await this.readIpynbFromDisk();
+    } catch {
+      return false;
+    }
+    const newest = this.getIpynbSaves()[0]?.sha256;
+    if (
+      (read.sha256 != null && read.sha256 === newest) ||
+      (await this.diskContentMatchesRtc(read)).matches
+    ) {
+      this.setIpynbDiskBase(read.sha256);
+      this.clearIpynbSaveConflict();
+      return true;
+    }
+    return false;
+  };
+
+  resolveIpynbSaveConflict = async (
+    choice: IpynbSaveConflictChoice,
+  ): Promise<string | undefined> => {
+    if (this.isClosed()) return;
+    switch (choice) {
+      case "cancel":
+        // nothing is saved until the conflict is resolved
+        if (this.ipynbSaveConflict != null) {
+          this.setState({
+            ipynb_save_conflict: {
+              disk_sha256: this.ipynbSaveConflict.diskSha256,
+              dismissed: true,
+            },
+          });
+        }
+        return;
+      case "overwrite": {
+        // over what is on disk now, read again (it may have changed again):
+        // a failed read leaves the conflict pending
+        this.ipynbDiskState = await this.readIpynbDiskState();
+        this.clearIpynbSaveConflict();
+        await this.saveIpynb();
+        return;
+      }
+      case "reload": {
+        await this.reloadIpynbForConflict();
+        return;
+      }
+      case "copy": {
+        const ipynb = await this.toIpynb();
+        if (ipynb == null) throw Error("notebook is not loaded");
+        const path = await this.saveIpynbCopy(ipynb);
+        try {
+          // this notebook then shows the file as it is on disk
+          await this.reloadIpynbForConflict();
+        } catch (err) {
+          throw Error(`your version was saved as ${path}, but ${err}`);
+        }
+        return path;
+      }
+    }
+  };
+
+  // Reload, dropping the live notebook's unsaved changes: an empty file is an
+  // empty notebook; a deleted one leaves the conflict pending.
+  private reloadIpynbForConflict = async (): Promise<void> => {
+    let read: DiskIpynbRead;
+    try {
+      read = await this.readIpynbFromDisk();
+    } catch (err: any) {
+      if (err?.code == "ENOENT") {
+        throw Error(
+          "the file was deleted: choose Overwrite to save this notebook to it again",
+        );
+      }
+      throw err;
+    }
+    if (read.bytes == 0) {
+      await this.setToIpynb(EMPTY_IPYNB);
+      this.setIpynbDiskBase(read.sha256);
+      this.clearIpynbSaveConflict();
+      this.markIpynbSaved();
+      return;
+    }
+    this.clearIpynbSaveConflict();
+    await this.loadFromDisk({ diskRead: read });
+  };
+
+  reopenIpynbSaveConflict = (): void => {
+    if (this.ipynbSaveConflict == null) return;
+    this.setState({
+      ipynb_save_conflict: {
+        disk_sha256: this.ipynbSaveConflict.diskSha256,
+        dismissed: false,
+      },
+    });
+  };
+
+  // The live notebook saved under a new name next to the file: "a (copy).ipynb",
+  // "a (copy 2).ipynb", ... -- created exclusively, never replacing a file.
+  private saveIpynbCopy = async (ipynb: object): Promise<string> => {
+    const { head, tail } = path_split(this.path);
+    const stem = tail.replace(/\.ipynb$/i, "");
+    for (let n = 1; n <= MAX_IPYNB_COPY_NAMES; n++) {
+      const name = `${stem} (copy${n == 1 ? "" : ` ${n}`}).ipynb`;
+      const path = head ? `${head}/${name}` : name;
+      try {
+        await this.syncdb.fs.jupyterSaveIpynb!(path, ipynb, {
+          createOnly: true,
+        });
+        return path;
+      } catch (err: any) {
+        if (err?.code != "ETAG_MISMATCH") throw err;
+      }
+    }
+    throw Error(`no free name for a copy of ${this.path}`);
   };
 
   private diskContentMatchesRtc = async (
@@ -4660,6 +4877,7 @@ export class JupyterActions extends JupyterActions0 {
     const read = diskRead ?? (await this.readIpynbFromDisk());
     if (read.bytes == 0) {
       // support empty file to make creating new easy
+      this.setIpynbDiskBase(read.sha256);
       this.runDebug("ipynb.load.empty");
       return;
     }
@@ -4695,6 +4913,9 @@ export class JupyterActions extends JupyterActions0 {
       this.runDebug("ipynb.load.skipped.by_predicate");
       return;
     }
+    // the live notebook now is this file
+    this.setIpynbDiskBase(read.sha256);
+    this.clearIpynbSaveConflict();
     this.markIpynbSaved();
     this.runDebug("ipynb.load.done", { bytes: read.bytes });
     // good time to refresh status
@@ -4746,8 +4967,52 @@ export class JupyterActions extends JupyterActions0 {
       });
       return;
     }
-    const result = await this.syncdb.fs.jupyterSaveIpynb!(this.path, ipynb);
+    if (
+      this.ipynbSaveConflict != null &&
+      !(await this.ipynbSaveConflictResolved())
+    ) {
+      // not saved until the user resolves the conflict
+      this.hasUnsavedChanges = true;
+      this.runDebug("ipynb.save.blocked.conflict");
+      return;
+    }
+    let result: JupyterSaveIpynbResult;
+    try {
+      const condition = this.ipynbSaveCondition();
+      if (condition == null) {
+        // what is on disk isn't known: never save over it blindly
+        this.raiseIpynbSaveConflict();
+        return;
+      }
+      result = await this.syncdb.fs.jupyterSaveIpynb!(
+        this.path,
+        ipynb,
+        condition,
+      );
+    } catch (err: any) {
+      if (err?.code == "ETAG_MISMATCH") {
+        const newest = this.getIpynbSaves()[0]?.sha256;
+        if (
+          !this.ipynbAdoptedInFlush &&
+          err.diskSha256 != null &&
+          err.diskSha256 === newest
+        ) {
+          // what is on disk is another client's newest save (e.g. it created
+          // the file first): no conflict, save over that -- once per flush;
+          // a second mismatch asks the user
+          this.ipynbAdoptedInFlush = true;
+          this.setIpynbDiskBase(newest);
+          this.hasUnsavedChanges = true;
+          this.saveIpynbRequested = true;
+          return;
+        }
+        this.raiseIpynbSaveConflict(err.diskSha256);
+        return;
+      }
+      throw err;
+    }
     if (this.isClosed()) return;
+    this.setIpynbDiskBase(result.sha256);
     // Recorded even if the notebook changed meanwhile: the file is then older
     // than the live notebook, which must never import it.
     this.recordIpynbSave(result);
@@ -4780,6 +5045,7 @@ export class JupyterActions extends JupyterActions0 {
       // a customer report).  The pending load then found nothing to load.  Once
       // settled, the save writes what was loaded or chosen.
       if (!this.initialSourceDone) await this.initialSourceSettled;
+      this.ipynbAdoptedInFlush = false;
       while (this.saveIpynbRequested && !this.isClosed()) {
         this.saveIpynbRequested = false;
         await this.saveIpynbOnce();
@@ -4845,6 +5111,8 @@ export class JupyterActions extends JupyterActions0 {
       return false;
     }
     this.runDebug("watch.load.skipped.own_save", { patchSeq, mtimeMs });
+    // a client of this notebook saved it: no conflict to save over it
+    this.setIpynbDiskBase(read.sha256);
     if (this.saveIpynbInFlight == null) {
       void this.saveIpynb().catch((err) => {
         this.runDebug("ipynb.save.failed", { err: `${err}` });
@@ -4906,6 +5174,8 @@ export class JupyterActions extends JupyterActions0 {
         }
         if (matches) {
           this.isIpynbDeleted = false;
+          // the file is the live notebook: a base for its next save
+          this.setIpynbDiskBase(read.sha256);
           this.runDebug("watch.load.skipped.matches_rtc", { patchSeq });
           return;
         }
@@ -4924,7 +5194,23 @@ export class JupyterActions extends JupyterActions0 {
           this.runDebug("watch.initial_load.skipped.hydrated_by_peer");
           return;
         }
-        const read = diskRead ?? (await this.readIpynbFromDisk());
+        let read = diskRead;
+        if (read == null) {
+          try {
+            read = await this.readIpynbFromDisk();
+          } catch (err: any) {
+            if (intoEmptyRtc && err?.code == "ENOENT") {
+              // A new notebook with no file yet: nothing to load.  Its first
+              // save creates the file (createOnly), and is refused if another
+              // program created it meanwhile.
+              this.ipynbDiskState = { absent: true };
+              this.isIpynbDeleted = false;
+              this.runDebug("watch.initial_load.no_file");
+              return;
+            }
+            throw err;
+          }
+        }
         if (await this.diskIsIpynbSave(read, patchSeq)) return;
         await this.loadFromDisk({
           diskRead: read,
@@ -5071,6 +5357,20 @@ export class JupyterActions extends JupyterActions0 {
         { min: 3000 },
       );
     } else {
+      // The live history is kept: the file as it is now is what this
+      // notebook's next save may replace (and nothing written after this).
+      if (preloadedDiskRead?.sha256) {
+        this.setIpynbDiskBase(preloadedDiskRead.sha256);
+      } else {
+        try {
+          this.ipynbDiskState = await this.readIpynbDiskState();
+        } catch (err) {
+          // unknown: the first save asks instead of writing
+          this.runDebug("watch.initial_load.disk_state.failed", {
+            err: `${err}`,
+          });
+        }
+      }
       this.runDebug("watch.initial_load.skipped", {
         reason: decision.reason,
         hasRtcCells,

@@ -41,13 +41,14 @@ export function createLiteJupyterFilesystemHandlers({
       return await importJupyterIpynb({ project_id, ipynb, blobStore });
     },
 
-    async saveIpynb({ path, ipynb, fs }) {
+    async saveIpynb({ path, ipynb, fs, condition }) {
       return await saveJupyterIpynb({
         project_id,
         path,
         ipynb,
         fs,
         blobStore,
+        condition,
       });
     },
   };
