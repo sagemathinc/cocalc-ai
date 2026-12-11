@@ -169,7 +169,19 @@ export interface JupyterSaveIpynbResult extends JupyterImportIpynbResult {
   // The file as written: its sha1 and modification time, so that whoever
   // saved can record the save and no client mistakes it for an external edit.
   sha1?: string;
+  // sha256 of the bytes written: the base for the next conditional save
+  sha256?: string;
   mtimeMs?: number;
+}
+
+// A conditional notebook save (see saveJupyterIpynb in
+// jupyter/ipynb/filesystem.ts).  Refused with code ETAG_MISMATCH (writing
+// nothing) unless the file on disk still is one of these:
+// - ifDiskSha256: the sha256 of the bytes on disk must be one of these;
+// - createOnly: the file must not exist (it is created, never replaced).
+export interface JupyterSaveIpynbCondition {
+  ifDiskSha256?: string[];
+  createOnly?: boolean;
 }
 
 export interface FilesystemJupyterHandlers {
@@ -182,6 +194,7 @@ export interface FilesystemJupyterHandlers {
     path: string;
     ipynb: object;
     fs: Filesystem;
+    condition?: JupyterSaveIpynbCondition;
   }) => Promise<JupyterSaveIpynbResult>;
 }
 
@@ -349,6 +362,7 @@ export interface Filesystem {
   jupyterSaveIpynb?: (
     path: string,
     ipynb: object,
+    condition?: JupyterSaveIpynbCondition,
   ) => Promise<JupyterSaveIpynbResult>;
   boardOpen?: (path: string) => Promise<BoardOpenResult>;
   boardSave?: (path: string) => Promise<BoardOpenResult>;
@@ -979,12 +993,17 @@ export async function fsServer({
             ipynb,
           });
         },
-        async jupyterSaveIpynb(path: string, ipynb: object) {
+        async jupyterSaveIpynb(
+          path: string,
+          ipynb: object,
+          condition?: JupyterSaveIpynbCondition,
+        ) {
           const result = await jupyter.saveIpynb({
             subject: this.subject!,
             path,
             ipynb,
             fs: await fs(this.subject),
+            condition: validSaveCondition(condition),
           });
           void reportMutation(this.subject, "jupyterSaveIpynb", path);
           return result;
@@ -1168,6 +1187,39 @@ function bufferToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+// Only the documented condition fields, of the documented types: anything
+// else is refused rather than silently ignored (an ignored condition would
+// be an unconditional write).
+export function validSaveCondition(
+  condition: unknown,
+): JupyterSaveIpynbCondition | undefined {
+  if (condition == null) return;
+  const fail = () => {
+    throw Object.assign(new Error("invalid notebook save condition"), {
+      code: "EINVAL",
+    });
+  };
+  if (typeof condition != "object" || Array.isArray(condition)) fail();
+  const { ifDiskSha256, createOnly, ...rest } = condition as any;
+  if (Object.keys(rest).length > 0) fail();
+  if (createOnly != null && typeof createOnly != "boolean") fail();
+  if (ifDiskSha256 != null) {
+    if (
+      !Array.isArray(ifDiskSha256) ||
+      ifDiskSha256.length == 0 ||
+      ifDiskSha256.length > 4 ||
+      !ifDiskSha256.every(
+        (x) => typeof x == "string" && /^[0-9a-f]{64}$/.test(x),
+      )
+    ) {
+      fail();
+    }
+  }
+  if (createOnly && ifDiskSha256 != null) fail();
+  if (!createOnly && ifDiskSha256 == null) return;
+  return createOnly ? { createOnly: true } : { ifDiskSha256 };
 }
 
 export function getService({

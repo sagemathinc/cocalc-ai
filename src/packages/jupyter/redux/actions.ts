@@ -306,13 +306,18 @@ export class JupyterActions extends Actions<JupyterStoreState> {
   // Record a save of the .ipynb file (see JupyterRuntimeIpynbSave).
   protected recordIpynbSave = ({
     sha1,
+    sha256,
     mtimeMs,
   }: {
     sha1?: string;
+    sha256?: string;
     mtimeMs?: number;
   }): void => {
     if (!sha1 || this.is_closed()) return;
     const record: JupyterRuntimeIpynbSave = { sha1, savedAt: Date.now() };
+    if (typeof sha256 === "string" && /^[0-9a-f]{64}$/.test(sha256)) {
+      record.sha256 = sha256;
+    }
     if (typeof mtimeMs === "number" && Number.isFinite(mtimeMs)) {
       record.mtimeMs = mtimeMs;
     }

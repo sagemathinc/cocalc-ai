@@ -5730,12 +5730,13 @@ export async function initFsServer({
           project_id: projectIdFromSubject(subject),
           ipynb,
         }),
-      saveIpynb: async ({ subject, path, ipynb, fs }) =>
+      saveIpynb: async ({ subject, path, ipynb, fs, condition }) =>
         await saveJupyterIpynb({
           project_id: projectIdFromSubject(subject),
           path,
           ipynb,
           fs,
+          condition,
         }),
     },
     board: boardHandlers({

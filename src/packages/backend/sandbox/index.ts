@@ -3438,6 +3438,27 @@ export class SandboxedFilesystem {
     }
   };
 
+  // Create path with data, refusing (EEXIST) if anything already has that
+  // name: an exclusive create (O_EXCL), which no check-then-write (or
+  // rename, which replaces) gives.  For "save as a copy" without ever
+  // replacing a file.
+  createFileExclusive = async (path: string, data: string | Buffer) =>
+    await this.withMutationLocks([path], async () => {
+      this.assertWritable(path);
+      await this.safeAbsPath(path);
+      const { handle } = await this.openVerifiedHandle({
+        path,
+        flags: constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
+        mode: 0o666,
+        verify: false,
+      });
+      try {
+        await handle.writeFile(data);
+      } finally {
+        await handle.close();
+      }
+    });
+
   writeFileDelta = async (..._args) => {
     const [path, content, options = {}] = _args as [
       string,

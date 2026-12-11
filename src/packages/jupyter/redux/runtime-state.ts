@@ -24,6 +24,9 @@ export const JUPYTER_RUNTIME_IPYNB_SAVES_KEPT = 16;
 // the live notebook (which may already have newer edits than the file).
 export interface JupyterRuntimeIpynbSave {
   sha1: string;
+  // sha256 of the bytes written: the newest save's is a base every client's
+  // conditional save accepts (see JupyterSaveIpynbCondition)
+  sha256?: string;
   mtimeMs?: number;
   savedAt: number;
 }
