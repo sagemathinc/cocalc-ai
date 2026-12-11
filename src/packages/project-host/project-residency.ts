@@ -19,8 +19,8 @@ import { ConatError } from "@cocalc/conat/util";
 import { getProject } from "./sqlite/projects";
 import { getProjectProvisioning } from "./sqlite/provisioning";
 import {
-  getProjectVolume,
-  markProjectVolumeAbsent,
+  isProjectHomeRemoved,
+  markProjectHomeRemoved,
 } from "./sqlite/project-volumes";
 import { withProjectVolumeLifecycleLock } from "./project-volume-lifecycle";
 
@@ -58,7 +58,7 @@ export async function removingHome(
   project_id: string,
   remove: () => Promise<void>,
 ): Promise<void> {
-  markProjectVolumeAbsent(project_id, "home");
+  markProjectHomeRemoved(project_id);
   await remove();
 }
 
@@ -70,7 +70,7 @@ export function isProjectResident(project_id: string): boolean {
   // swapping it; the inventory audit finding it gone): not resident until a
   // start or restore records it present again.  (A project never started has
   // no row at all: resident, nothing to restore.)
-  if (getProjectVolume(project_id, "home")?.present === false) return false;
+  if (isProjectHomeRemoved(project_id)) return false;
   return getProjectProvisioning(project_id)?.provisioned !== false;
 }
 

@@ -11,13 +11,9 @@ jest.mock("./sqlite/provisioning", () => ({
 }));
 let homeVolume: any;
 jest.mock("./sqlite/project-volumes", () => ({
-  getProjectVolume: (_id: string, kind: string) =>
-    kind === "home" ? homeVolume : undefined,
-  markProjectVolumeAbsent: (_id: string, kind: string) => {
-    if (kind === "home" && homeVolume?.present !== false) {
-      homeVolume = { present: false };
-    }
-    return true;
+  isProjectHomeRemoved: () => homeVolume?.present === false,
+  markProjectHomeRemoved: () => {
+    homeVolume = { present: false };
   },
 }));
 
