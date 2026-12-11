@@ -368,8 +368,9 @@ describe("an account that can't get its statement doesn't block the others", () 
   }
 
   // Accounts these tests refuse (frozen fence or deleted).  Each refusal is
-  // undone in a finally, and afterAll removes every trace even if a test
-  // failed, so no fence or deleted flag reaches later tests.
+  // undone in a finally (unfrozen or undeleted), and afterAll removes every
+  // trace, fence rows included, so nothing reaches later tests even if a test
+  // failed.
   const refusedAccounts = new Set<string>();
   async function whileRefused(
     account_id: string,
@@ -391,7 +392,14 @@ describe("an account that can't get its statement doesn't block the others", () 
     try {
       await f();
     } finally {
-      await allow(account_id);
+      // undo it the way production does: an unfrozen fence row stays, and
+      // must not be refused
+      await getPool().query(
+        how === "frozen"
+          ? "UPDATE billing_authority_account_fences SET frozen=FALSE WHERE account_id=$1"
+          : "UPDATE accounts SET deleted=FALSE WHERE account_id=$1",
+        [account_id],
+      );
     }
   }
   async function allow(account_id: string) {
