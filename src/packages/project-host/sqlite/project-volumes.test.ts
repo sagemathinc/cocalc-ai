@@ -94,4 +94,45 @@ describe("managed project volume inventory", () => {
     expect(inventory.listProvisionedProjectIds()).toHaveLength(10_000);
     expect(inventory.nextProjectVolumeVerificationBatch(32)).toHaveLength(32);
   });
+
+  it("records a removed home, with or without a volume row, until it is recorded again", async () => {
+    const inventory = await import("./project-volumes");
+    // a home that predates the inventory: no row at all
+    expect(inventory.isProjectHomeRemoved("legacy")).toBe(false);
+    inventory.markProjectHomeRemoved("legacy");
+    expect(inventory.isProjectHomeRemoved("legacy")).toBe(true);
+    // a home with a row: marked absent
+    inventory.recordProjectVolume({
+      project_id: "tracked",
+      volume_kind: "home",
+      mountpoint: "/mnt/cocalc",
+      relative_path: "project-tracked",
+      identity: {
+        filesystem_uuid: filesystemUuid,
+        subvolume_id: 300,
+        volume_uuid: "volume-tracked",
+      },
+    });
+    expect(inventory.isProjectHomeRemoved("tracked")).toBe(false);
+    inventory.markProjectHomeRemoved("tracked");
+    expect(inventory.isProjectHomeRemoved("tracked")).toBe(true);
+    // a start or restore records the home again: no longer removed
+    for (const project_id of ["legacy", "tracked"]) {
+      inventory.recordProjectVolume({
+        project_id,
+        volume_kind: "home",
+        mountpoint: "/mnt/cocalc",
+        relative_path: `project-${project_id}`,
+        identity: {
+          filesystem_uuid: filesystemUuid,
+          subvolume_id: project_id === "legacy" ? 301 : 302,
+          volume_uuid: `volume-${project_id}-2`,
+        },
+      });
+      expect(inventory.isProjectHomeRemoved(project_id)).toBe(false);
+    }
+    // scratch volumes don't count
+    inventory.markProjectVolumeAbsent("tracked", "scratch");
+    expect(inventory.isProjectHomeRemoved("tracked")).toBe(false);
+  });
 });

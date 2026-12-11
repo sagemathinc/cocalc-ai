@@ -14,6 +14,7 @@ import { isEmpty } from "lodash";
 import { hasSiteFundedCodexPrice } from "@cocalc/util/ai/site-funded-codex-prices";
 import { EMAIL_LANE_BACKENDS } from "@cocalc/util/notification-email";
 import { scannerImageDigest } from "@cocalc/util/rootfs-scan";
+import { isValidSagebrushOriginsSetting } from "@cocalc/util/sagebrush-project-origin";
 import {
   expire_time,
   isValidUUID,
@@ -373,6 +374,7 @@ export type SiteSettingsExtrasKeys =
   | "sagebrush_purge_secret"
   | "sagebrush_purge_obligation"
   | "sagebrush_limits_secret"
+  | "sagebrush_origins"
   | "prometheus_metrics"
   | "prometheus_metrics_allowlist"
   | "pay_as_you_go_section"
@@ -1080,6 +1082,10 @@ export const EXTRAS: SettingsExtras = {
   sagebrush_limits_secret: sagebrushSetting("Sagebrush Limits Key", {
     desc: "HMAC-SHA256 key shared with the Sagebrush Worker (its LIMITS_KEY) for the sync notices: CoCalc tells Sagebrush when a membership starts or stops including sync, reads when synced data will be deleted, and emails the user. Blank turns these notices and emails off. See docs/sagebrush.md.",
     password: true,
+  }),
+  sagebrush_origins: sagebrushSetting("Sagebrush in Projects: Parent Domain", {
+    desc: 'Parent domain of the per-project Sagebrush origins (each project opens at https://p-<k>.<this domain>), `sagebrushusercontent.com` on PROD, `sagebrushusercontent.dev` on DEV and staging. It turns on "Open in Sagebrush" for projects with the pilot flag. Blank is the kill switch: minting, exchanging and renewing Sagebrush page tokens are refused, and open Sagebrush tabs stop syncing within 15 minutes. It must be a domain of its own: not the domain of this site or a parent or child of it, and not under the domain this site sets its cookies on (such a value is refused and counts as blank).',
+    valid: isValidSagebrushOriginsSetting,
   }),
   sagebrush_purge_obligation: sagebrushSetting("Sagebrush Purge Obligation", {
     desc: "Set automatically the first time Sagebrush is configured. While set, every deleted account is purged from Sagebrush, even if the secrets above are blank. Clear it only to decommission Sagebrush, after it confirms it holds no data of this site's accounts.",

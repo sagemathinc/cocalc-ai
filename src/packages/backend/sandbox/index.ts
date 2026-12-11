@@ -113,8 +113,28 @@ import {
 export { SyncFsWatchStore };
 import { SyncFsService } from "./sync-fs-service";
 import { runNativeFsTask } from "./native-fs-limit";
+import { withPathLocks } from "./path-lock";
 
 const logger = getLogger("sandbox:fs");
+
+// The path with symlinks resolved, for G6 lock keys: of the path itself if it
+// exists, else of its nearest existing ancestor (the rest appended).  Only a
+// lock key: never used to open anything.
+async function resolvedLockKey(path: string): Promise<string> {
+  let rest = "";
+  let current = path;
+  for (;;) {
+    try {
+      const real = await realpath(current);
+      return rest ? join(real, rest) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return path;
+      rest = rest ? join(basename(current), rest) : basename(current);
+      current = parent;
+    }
+  }
+}
 const OPENAT2_SETTING = (process.env.COCALC_SANDBOX_OPENAT2 ?? "")
   .trim()
   .toLowerCase();
@@ -1364,13 +1384,23 @@ export class SandboxedFilesystem {
         if (err?.code === "ENOENT") {
           const next = dirname(ancestor);
           if (next === ancestor) {
-            return;
+            break;
           }
           ancestor = next;
           continue;
         }
         throw err;
       }
+    }
+    // No folder on the path exists: then the sandbox's own base must, or a
+    // recursive create would make it (and the folders above it).  A sandbox
+    // whose home was deleted (a project archived or moved) fails closed.
+    const { sandboxBasePath } = await this.resolvePathInSandbox(path);
+    if (!(await exists(sandboxBasePath))) {
+      throw new SandboxError(
+        `ENOENT: the sandbox root no longer exists, '${path}'`,
+        { errno: -2, code: "ENOENT", syscall: "mkdir", path },
+      );
     }
   };
 
@@ -1591,6 +1621,25 @@ export class SandboxedFilesystem {
     return { root: sandboxBasePath, path: rel };
   };
 
+  // G6: every single-path mutation holds a lock on each host path it touches
+  // (see path-lock.ts for the list and what is not covered).  Keys are the
+  // lexical path and, when it differs, the path with symlinks resolved, so a
+  // symlink alias of a file (or of a folder above it) takes the same lock.
+  private withMutationLocks = async <T>(
+    paths: string[],
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    const keys = (
+      await Promise.all(
+        paths.map(async (path) => {
+          const lexical = (await this.resolvePathInSandbox(path)).pathInSandbox;
+          return [lexical, await resolvedLockKey(lexical)];
+        }),
+      )
+    ).flat();
+    return await withPathLocks(keys, fn);
+  };
+
   safeAbsPath = async (path: string): Promise<string> => {
     if (typeof path != "string") {
       throw Error(`path must be a string but is of type ${typeof path}`);
@@ -1625,7 +1674,16 @@ export class SandboxedFilesystem {
     }
   };
 
-  appendFile = async (path: string, data: string | Buffer, encoding?) => {
+  appendFile = async (path: string, data: string | Buffer, encoding?) =>
+    await this.withMutationLocks([path], () =>
+      this.appendFileUnlocked(path, data, encoding),
+    );
+
+  private appendFileUnlocked = async (
+    path: string,
+    data: string | Buffer,
+    encoding?,
+  ) => {
     this.assertWritable(path);
     const openWriteFd = await this.openAt2WriteWithRetry({
       path,
@@ -1683,7 +1741,12 @@ export class SandboxedFilesystem {
     return constants;
   };
 
-  copyFile = async (src: string, dest: string) => {
+  copyFile = async (src: string, dest: string) =>
+    await this.withMutationLocks([dest], () =>
+      this.copyFileUnlocked(src, dest),
+    );
+
+  private copyFileUnlocked = async (src: string, dest: string) => {
     this.assertWritable(dest);
     await Promise.all([this.safeAbsPath(src), this.safeAbsPath(dest)]);
     const openAt2Target = await this.getOpenAt2DualPathTarget(src, dest);
@@ -1732,7 +1795,8 @@ export class SandboxedFilesystem {
         }
       }
       const data = await sourceHandle.readFile();
-      await this.writeFile(dest, data);
+      // (copyFile already holds dest's lock)
+      await this.writeFileUnlocked(dest, data);
       try {
         // Through the sandbox, not path-based chmod: a symlink swapped in at
         // dest must not redirect the mode change outside the sandbox.
@@ -2119,7 +2183,10 @@ export class SandboxedFilesystem {
   };
 
   // compression
-  ouch = async (args: string[], _options?: OuchOptions): Promise<ExecOutput> => {
+  ouch = async (
+    args: string[],
+    _options?: OuchOptions,
+  ): Promise<ExecOutput> => {
     // ouch runs as this (host) process's uid, and it creates its outputs
     // itself: archive entry names and symlinks, and, with the -y we pass,
     // through a dangling symlink at the output path. None of that is
@@ -2176,7 +2243,12 @@ export class SandboxedFilesystem {
   };
 
   // hard link
-  link = async (existingPath: string, newPath: string) => {
+  link = async (existingPath: string, newPath: string) =>
+    await this.withMutationLocks([existingPath, newPath], () =>
+      this.linkUnlocked(existingPath, newPath),
+    );
+
+  private linkUnlocked = async (existingPath: string, newPath: string) => {
     this.assertSafeModeLinkPolicy("link", newPath);
     await Promise.all([
       this.safeAbsPath(existingPath),
@@ -2607,7 +2679,12 @@ export class SandboxedFilesystem {
     return rel;
   };
 
-  rename = async (oldPath: string, newPath: string) => {
+  rename = async (oldPath: string, newPath: string) =>
+    await this.withMutationLocks([oldPath, newPath], () =>
+      this.renameUnlocked(oldPath, newPath),
+    );
+
+  private renameUnlocked = async (oldPath: string, newPath: string) => {
     await Promise.all([this.safeAbsPath(oldPath), this.safeAbsPath(newPath)]);
     const openAt2Target = await this.getOpenAt2DualPathTarget(oldPath, newPath);
     if (openAt2Target != null) {
@@ -2626,7 +2703,12 @@ export class SandboxedFilesystem {
     await rename(srcPath, destPath);
   };
 
-  move = async (
+  move = async (src: string, dest: string, options?: { overwrite?: boolean }) =>
+    await this.withMutationLocks([src, dest], () =>
+      this.moveUnlocked(src, dest, options),
+    );
+
+  private moveUnlocked = async (
     src: string,
     dest: string,
     options?: { overwrite?: boolean },
@@ -2731,7 +2813,15 @@ export class SandboxedFilesystem {
     }
   };
 
-  rm = async (path: string | string[], options?: RemoveOptions) => {
+  rm = async (path: string | string[], options?: RemoveOptions) =>
+    await this.withMutationLocks(typeof path == "string" ? [path] : path, () =>
+      this.rmUnlocked(path, options),
+    );
+
+  private rmUnlocked = async (
+    path: string | string[],
+    options?: RemoveOptions,
+  ) => {
     const paths = typeof path == "string" ? [path] : path;
     for (const inputPath of paths) {
       await this.assertNotSandboxRoot(inputPath, "rm");
@@ -2855,7 +2945,12 @@ export class SandboxedFilesystem {
     void this.notifySyncFsLocalDelete(path);
   };
 
-  rmdir = async (path: string, options?: RemoveDirOptions) => {
+  rmdir = async (path: string, options?: RemoveDirOptions) =>
+    await this.withMutationLocks([path], () =>
+      this.rmdirUnlocked(path, options),
+    );
+
+  private rmdirUnlocked = async (path: string, options?: RemoveDirOptions) => {
     await this.assertNotSandboxRoot(path, "rmdir");
     this.assertWritable(path);
     if (options?.sudo) {
@@ -2878,7 +2973,8 @@ export class SandboxedFilesystem {
     );
     if (recursive) {
       // Keep recursive rmdir fail-closed by routing through the hardened rm path.
-      await this.rm(path, { recursive: true, force: false });
+      // (rmdir already holds path's lock)
+      await this.rmUnlocked(path, { recursive: true, force: false });
       return;
     }
     const openAt2Target = await this.getOpenAt2PathTarget(path);
@@ -2899,7 +2995,12 @@ export class SandboxedFilesystem {
     return await stat(await this.resolveSandboxPath(path));
   };
 
-  symlink = async (target: string, path: string) => {
+  symlink = async (target: string, path: string) =>
+    await this.withMutationLocks([path], () =>
+      this.symlinkUnlocked(target, path),
+    );
+
+  private symlinkUnlocked = async (target: string, path: string) => {
     this.assertSafeModeLinkPolicy("symlink", path);
     const [targetPath, linkPath] = await Promise.all([
       this.resolveSandboxPath(target),
@@ -2920,7 +3021,12 @@ export class SandboxedFilesystem {
     return await symlink(targetPath, linkPath);
   };
 
-  truncate = async (path: string, len?: number) => {
+  truncate = async (path: string, len?: number) =>
+    await this.withMutationLocks([path], () =>
+      this.truncateUnlocked(path, len),
+    );
+
+  private truncateUnlocked = async (path: string, len?: number) => {
     this.assertWritable(path);
     await this.safeAbsPath(path);
     const openAt2Target = await this.getOpenAt2PathTarget(path);
@@ -2943,7 +3049,10 @@ export class SandboxedFilesystem {
     }
   };
 
-  unlink = async (path: string) => {
+  unlink = async (path: string) =>
+    await this.withMutationLocks([path], () => this.unlinkUnlocked(path));
+
+  private unlinkUnlocked = async (path: string) => {
     this.assertWritable(path);
     // Like removeEntry: unlinkat never follows the entry, so a symlink whose
     // target is outside the sandbox can be removed. Without openat2 the
@@ -3076,12 +3185,13 @@ export class SandboxedFilesystem {
       if (existingMode != null) {
         await this.chmod(tempPath, existingMode);
       }
-      await this.rename(tempPath, path);
+      // The caller (writeFile) already holds this path's lock.
+      await this.renameUnlocked(tempPath, path);
       tempCreated = false;
     } finally {
       if (tempCreated) {
         try {
-          await this.unlink(tempPath);
+          await this.unlinkUnlocked(tempPath);
         } catch (err: any) {
           if (err?.code !== "ENOENT") {
             logger.warn("unable to remove atomic write temporary file", {
@@ -3095,6 +3205,15 @@ export class SandboxedFilesystem {
   }
 
   writeFile = async (
+    path: string,
+    data: string | Buffer | PatchWriteRequest,
+    saveLast?: boolean,
+  ) =>
+    await this.withMutationLocks([path], () =>
+      this.writeFileUnlocked(path, data, saveLast),
+    );
+
+  private writeFileUnlocked = async (
     path: string,
     data: string | Buffer | PatchWriteRequest,
     saveLast?: boolean,

@@ -18,7 +18,9 @@ export type ServiceAdmissionLimitKey =
   | "conat_inbound_event_block_ms"
   | "app_proxy_max_active_websockets_total"
   | "app_proxy_max_active_websockets_per_target"
-  | "project_exec_stream_max_active";
+  | "project_exec_stream_max_active"
+  | "fs_project_max_active"
+  | "fs_project_max_active_long";
 
 type LimitDefinition = {
   env: string;
@@ -92,6 +94,20 @@ const DEFINITIONS: Record<ServiceAdmissionLimitKey, LimitDefinition> = {
   project_exec_stream_max_active: {
     env: "COCALC_PROJECT_EXEC_STREAM_MAX_ACTIVE",
     fallback: 16,
+  },
+  // In-flight calls per project on a host's fs service (C2). CoCalc's own
+  // file browser and editors share it, so it stays well above what one tab
+  // needs; the host-wide cap is conat_service_max_parallel_active.
+  fs_project_max_active: {
+    env: "COCALC_FS_PROJECT_MAX_ACTIVE",
+    fallback: 32,
+  },
+  // Long-running fs calls (searches, disk usage, backups, tree copies) count
+  // against this smaller per-project budget instead, so they never hold the
+  // slots that stat/read/write need.
+  fs_project_max_active_long: {
+    env: "COCALC_FS_PROJECT_MAX_ACTIVE_LONG",
+    fallback: 4,
   },
 };
 

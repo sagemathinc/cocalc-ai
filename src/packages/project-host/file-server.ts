@@ -2,7 +2,12 @@
 // This allows users to browse and generally use the filesystem of any project,
 // without having to run that project.
 
-import { assertProjectResident } from "./project-residency";
+import {
+  assertProjectResident,
+  getResidentHomeOrCreate,
+  removingHome,
+  whileProjectStorageDeleting,
+} from "./project-residency";
 import { createContentPathChecker } from "./content-origin";
 import { createHash, randomUUID } from "node:crypto";
 import { withArtifactCatalog } from "./artifact-catalog";
@@ -1268,6 +1273,28 @@ export async function getVolume(project_id: string, scratch?: boolean) {
   return vol;
 }
 
+// G1 (project-residency.ts): client file access never materializes a project
+// that isn't placed here.
+async function getResidentOrEnsureVolume(project_id: string) {
+  if (fs == null) {
+    throw Error("file server not initialized");
+  }
+  const files = fs;
+  return await getResidentHomeOrCreate({
+    project_id,
+    existing: async () => {
+      const vol = await files.subvolumes.get(volName(project_id));
+      if (!(await exists(vol.path))) return undefined;
+      if (!(await isBtrfsSubvolume(vol.path))) {
+        throw new Error(`project volume is not a btrfs subvolume: ${vol.path}`);
+      }
+      return vol;
+    },
+    create: async () =>
+      await ensureVolume(project_id, undefined, { reportProvisioned: false }),
+  });
+}
+
 async function getOrEnsureVolume(project_id: string) {
   if (fs == null) {
     throw Error("file server not initialized");
@@ -1423,9 +1450,13 @@ export async function deleteVolume(
         const vol = await fs!.subvolumes.get(name);
         if (!(await exists(vol.path))) {
           if (volume_kind === "home") {
-            await deleteStagedArchiveSnapshots(vol);
+            // marked absent before any cleanup that could fail (G1)
+            await removingHome(project_id, async () => {
+              await deleteStagedArchiveSnapshots(vol);
+            });
+          } else {
+            markProjectVolumeAbsent(project_id, volume_kind);
           }
-          markProjectVolumeAbsent(project_id, volume_kind);
           return;
         }
         if (clearSnapshots) {
@@ -1446,13 +1477,20 @@ export async function deleteVolume(
             });
           }
         }
-        await fs!.subvolumes.delete(name);
         if (volume_kind === "home") {
-          // Automatic archive staging lives outside the project subvolume. This
-          // also covers deferred inventory cleanup after an unavailable host
-          // returns, including the idempotent parent-already-absent case above.
-          await deleteStagedArchiveSnapshots(vol);
+          // G1: recorded absent before the subvolume goes, so a failure in the
+          // delete or in the cleanup after it never leaves a home-less project
+          // counted as resident.
+          await removingHome(project_id, async () => {
+            await fs!.subvolumes.delete(name);
+            // Automatic archive staging lives outside the project subvolume.
+            // This also covers deferred inventory cleanup after an unavailable
+            // host returns, including the parent-already-absent case above.
+            await deleteStagedArchiveSnapshots(vol);
+          });
+          return;
         }
+        await fs!.subvolumes.delete(name);
         markProjectVolumeAbsent(project_id, volume_kind);
       };
 
@@ -1497,11 +1535,13 @@ export async function deleteVolume(
             name: scratchVolName(project_id),
             volume_kind: "scratch",
           });
-          if (status === "present") {
-            await fs!.subvolumes.delete(volName(project_id));
-          }
-          await deleteStagedArchiveSnapshots(volume);
-          markProjectVolumeAbsent(project_id, "home");
+          // G1: recorded absent before the home goes (see removingHome)
+          await removingHome(project_id, async () => {
+            if (status === "present") {
+              await fs!.subvolumes.delete(volName(project_id));
+            }
+            await deleteStagedArchiveSnapshots(volume);
+          });
         } catch (err) {
           // If cleanup did not complete, return the retained volume to a writable
           // state before a retry. A missing volume is the idempotent-success case
@@ -1527,13 +1567,20 @@ export async function deleteVolume(
   await withProjectVolumeLifecycleLock(project_id, async () => {
     // (first without the fence, which would disturb a project running here)
     superseded = opts.superseded?.();
-    if (superseded == null) await deleteFenced();
+    if (superseded != null) return;
+    // G1: from before the caches are invalidated until the ledger says so,
+    // client file access treats the project as not resident here, and a
+    // client's volume creation (getResidentOrEnsureVolume) waits for this
+    // lock, then checks again.
+    await whileProjectStorageDeleting(project_id, async () => {
+      await deleteFenced();
+      if (superseded == null && opts.reportProvisioned !== false) {
+        queueProjectProvisioned(project_id, false);
+      }
+    });
   });
   if (superseded != null) {
     return { superseded };
-  }
-  if (opts.reportProvisioned !== false) {
-    queueProjectProvisioned(project_id, false);
   }
   await deleteBackupIndexCache(project_id);
   return {};
@@ -2773,9 +2820,8 @@ async function cp({
   }
   // never into a project whose files are only in its backup (archived or
   // moved away): restore it first
-  assertProjectResident(dest.project_id);
   const srcVolume = await getVolume(src.project_id);
-  const destVolume = await getOrEnsureVolume(dest.project_id);
+  const destVolume = await getResidentOrEnsureVolume(dest.project_id);
   // Paths may be project-relative or absolute (/..., /root/..., /tmp/...).
   // Resolve using the same home/rootfs/temp-volume policy as the fs server API.
   const srcFs = createProjectSandboxFilesystem({
@@ -3124,10 +3170,9 @@ async function applyPathCopyArchive({
       archive.roots.map((root) => [root.archive_path, root]),
     );
     for (const dest of dests) {
-      // not reported provisioned: see applyCopyRow (pending-copies.ts)
-      await ensureVolume(dest.project_id, undefined, {
-        reportProvisioned: false,
-      });
+      // not reported provisioned: see applyCopyRow (pending-copies.ts); and
+      // never recreated by a deletion racing this copy (G1)
+      await getResidentOrEnsureVolume(dest.project_id);
       const volume = await getVolume(dest.project_id);
       const projectRoot = volume.path;
       const destFs = createProjectSandboxFilesystem({
@@ -5661,7 +5706,7 @@ export async function initFsServer({
         throw Error("fsServer requires subject");
       }
       const project_id = projectIdFromSubject(subject);
-      const { path } = await getOrEnsureVolume(project_id);
+      const { path } = await getResidentOrEnsureVolume(project_id);
       return withArtifactCatalog(
         createProjectSandboxFilesystem({
           project_id,
@@ -5721,7 +5766,7 @@ function shareFileDownloadReadServiceName({
 }
 
 async function createProjectFilesystem(project_id: string) {
-  const { path: home } = await getOrEnsureVolume(project_id);
+  const { path: home } = await getResidentOrEnsureVolume(project_id);
   return createProjectSandboxFilesystem({
     project_id,
     home,
@@ -5887,7 +5932,7 @@ export async function ensureFileUploadWriteServer({
       project_id,
       name: PROJECT_HOST_FILE_UPLOAD_WRITE_SERVICE,
       createWriteStream: async (containerPath: string) => {
-        const { path: home } = await getOrEnsureVolume(project_id);
+        const { path: home } = await getResidentOrEnsureVolume(project_id);
         const fs = createProjectSandboxFilesystem({
           project_id,
           home,
@@ -5927,7 +5972,7 @@ export async function initViewerFsServer({
         throw Error("fsReadOnlyServer requires subject");
       }
       const { project_id, account_id } = viewerSubjectFromSubject(subject);
-      const { path } = await getOrEnsureVolume(project_id);
+      const { path } = await getResidentOrEnsureVolume(project_id);
       const projectFs = createProjectSandboxFilesystem({
         project_id,
         home: path,
@@ -5967,7 +6012,7 @@ export async function initApiKeyViewerFsServer({
         args: [binding],
         timeout: 5_000,
       });
-      const { path } = await getOrEnsureVolume(binding.project_id);
+      const { path } = await getResidentOrEnsureVolume(binding.project_id);
       const projectFs = createProjectSandboxFilesystem({
         project_id: binding.project_id,
         home: path,
@@ -6002,7 +6047,7 @@ export async function initShareFsServer({
       }
       const { project_id, share_id, account_id } =
         shareSubjectFromSubject(subject);
-      const { path } = await getOrEnsureVolume(project_id);
+      const { path } = await getResidentOrEnsureVolume(project_id);
       const projectFs = createProjectSandboxFilesystem({
         project_id,
         home: path,

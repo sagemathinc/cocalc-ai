@@ -29,6 +29,8 @@ export interface ProjectVolumeIdentity {
 
 const TABLE = "project_volumes";
 const META_TABLE = "project_volume_inventory_meta";
+// Homes removed here that had no project_volumes row to mark absent (G1).
+const HOME_REMOVED_TABLE = "project_home_removed";
 let initialized = false;
 
 function ensureTables(): void {
@@ -53,6 +55,12 @@ function ensureTables(): void {
   db.exec(
     `CREATE INDEX IF NOT EXISTS ${TABLE}_present_cursor_idx ON ${TABLE}(present, project_id, volume_kind)`,
   );
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ${HOME_REMOVED_TABLE} (
+      project_id TEXT PRIMARY KEY,
+      removed_at INTEGER NOT NULL
+    )
+  `);
   db.exec(`
     CREATE TABLE IF NOT EXISTS ${META_TABLE} (
       key TEXT PRIMARY KEY,
@@ -160,6 +168,12 @@ export function recordProjectVolume({
       now,
       now,
     );
+  if (volume_kind === "home") {
+    // a home recorded present again is no longer "removed here"
+    getDatabase()
+      .prepare(`DELETE FROM ${HOME_REMOVED_TABLE} WHERE project_id=?`)
+      .run(project_id);
+  }
   return {
     changed,
     row: getProjectVolume(project_id, volume_kind)!,
@@ -357,4 +371,31 @@ function setInventoryMeta(key: string, value: string): void {
 
 export function resetProjectVolumeTablesForTests(): void {
   initialized = false;
+}
+
+// Records that this host removed a project's home: the volume row is marked
+// absent, or, if there is no row (a home that predates the inventory), the
+// removal is recorded on its own.  Cleared when the home is recorded present
+// again (recordProjectVolume).  (G1, project-residency.ts)
+export function markProjectHomeRemoved(project_id: string): void {
+  if (markProjectVolumeAbsent(project_id, "home")) return;
+  if (getProjectVolume(project_id, "home") != null) return; // already absent
+  ensureTables();
+  getDatabase()
+    .prepare(
+      `INSERT INTO ${HOME_REMOVED_TABLE} (project_id, removed_at) VALUES (?, ?)
+       ON CONFLICT(project_id) DO UPDATE SET removed_at=excluded.removed_at`,
+    )
+    .run(project_id, Date.now());
+}
+
+// Whether this host removed the project's home and nothing recorded it since.
+export function isProjectHomeRemoved(project_id: string): boolean {
+  if (getProjectVolume(project_id, "home")?.present === false) return true;
+  ensureTables();
+  return (
+    getDatabase()
+      .prepare(`SELECT 1 FROM ${HOME_REMOVED_TABLE} WHERE project_id=?`)
+      .get(project_id) != null
+  );
 }

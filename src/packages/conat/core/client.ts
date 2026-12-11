@@ -2030,6 +2030,8 @@ export class Client extends EventEmitter {
               path: err.path,
               syscall: err.syscall,
               subject: err.subject,
+              // a refusal that asks the caller to retry later (admission)
+              retry_after_ms: err.retry_after_ms,
             },
           },
         });
