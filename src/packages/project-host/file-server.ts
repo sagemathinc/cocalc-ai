@@ -2,7 +2,11 @@
 // This allows users to browse and generally use the filesystem of any project,
 // without having to run that project.
 
-import { assertProjectResident } from "./project-residency";
+import {
+  assertProjectResident,
+  getResidentHomeOrCreate,
+  whileProjectStorageDeleting,
+} from "./project-residency";
 import { createContentPathChecker } from "./content-origin";
 import { createHash, randomUUID } from "node:crypto";
 import { withArtifactCatalog } from "./artifact-catalog";
@@ -1271,8 +1275,23 @@ export async function getVolume(project_id: string, scratch?: boolean) {
 // G1 (project-residency.ts): client file access never materializes a project
 // that isn't placed here.
 async function getResidentOrEnsureVolume(project_id: string) {
-  assertProjectResident(project_id);
-  return await getOrEnsureVolume(project_id);
+  if (fs == null) {
+    throw Error("file server not initialized");
+  }
+  const files = fs;
+  return await getResidentHomeOrCreate({
+    project_id,
+    existing: async () => {
+      const vol = await files.subvolumes.get(volName(project_id));
+      if (!(await exists(vol.path))) return undefined;
+      if (!(await isBtrfsSubvolume(vol.path))) {
+        throw new Error(`project volume is not a btrfs subvolume: ${vol.path}`);
+      }
+      return vol;
+    },
+    create: async () =>
+      await ensureVolume(project_id, undefined, { reportProvisioned: false }),
+  });
 }
 
 async function getOrEnsureVolume(project_id: string) {
@@ -1534,13 +1553,20 @@ export async function deleteVolume(
   await withProjectVolumeLifecycleLock(project_id, async () => {
     // (first without the fence, which would disturb a project running here)
     superseded = opts.superseded?.();
-    if (superseded == null) await deleteFenced();
+    if (superseded != null) return;
+    // G1: from before the caches are invalidated until the ledger says so,
+    // client file access treats the project as not resident here, and a
+    // client's volume creation (getResidentOrEnsureVolume) waits for this
+    // lock, then checks again.
+    await whileProjectStorageDeleting(project_id, async () => {
+      await deleteFenced();
+      if (superseded == null && opts.reportProvisioned !== false) {
+        queueProjectProvisioned(project_id, false);
+      }
+    });
   });
   if (superseded != null) {
     return { superseded };
-  }
-  if (opts.reportProvisioned !== false) {
-    queueProjectProvisioned(project_id, false);
   }
   await deleteBackupIndexCache(project_id);
   return {};
@@ -2780,9 +2806,8 @@ async function cp({
   }
   // never into a project whose files are only in its backup (archived or
   // moved away): restore it first
-  assertProjectResident(dest.project_id);
   const srcVolume = await getVolume(src.project_id);
-  const destVolume = await getOrEnsureVolume(dest.project_id);
+  const destVolume = await getResidentOrEnsureVolume(dest.project_id);
   // Paths may be project-relative or absolute (/..., /root/..., /tmp/...).
   // Resolve using the same home/rootfs/temp-volume policy as the fs server API.
   const srcFs = createProjectSandboxFilesystem({
@@ -3131,10 +3156,9 @@ async function applyPathCopyArchive({
       archive.roots.map((root) => [root.archive_path, root]),
     );
     for (const dest of dests) {
-      // not reported provisioned: see applyCopyRow (pending-copies.ts)
-      await ensureVolume(dest.project_id, undefined, {
-        reportProvisioned: false,
-      });
+      // not reported provisioned: see applyCopyRow (pending-copies.ts); and
+      // never recreated by a deletion racing this copy (G1)
+      await getResidentOrEnsureVolume(dest.project_id);
       const volume = await getVolume(dest.project_id);
       const projectRoot = volume.path;
       const destFs = createProjectSandboxFilesystem({

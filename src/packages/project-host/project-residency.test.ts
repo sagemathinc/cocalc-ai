@@ -12,9 +12,12 @@ jest.mock("./sqlite/provisioning", () => ({
 
 import {
   assertProjectResident,
+  getResidentHomeOrCreate,
   isProjectResident,
   PROJECT_NOT_RESIDENT,
+  whileProjectStorageDeleting,
 } from "./project-residency";
+import { withProjectVolumeLifecycleLock } from "./project-volume-lifecycle";
 
 describe("whether this host holds a project's files", () => {
   it("does for a provisioned project, and for a new one never started", () => {
@@ -38,5 +41,102 @@ describe("whether this host holds a project's files", () => {
     expect(() => assertProjectResident("p")).toThrow(
       expect.objectContaining({ code: PROJECT_NOT_RESIDENT }),
     );
+  });
+});
+
+describe("G1 against a deletion racing client file access", () => {
+  // a deletion shaped like deleteVolume: the lifecycle lock held from start to
+  // the ledger update, the marker set before the caches are invalidated
+  function startDeletion() {
+    let proceed!: () => void;
+    const paused = new Promise<void>((resolve) => (proceed = resolve));
+    let invalidated!: () => void;
+    const atInvalidation = new Promise<void>((r) => (invalidated = r));
+    const done = withProjectVolumeLifecycleLock("p", async () => {
+      await whileProjectStorageDeleting("p", async () => {
+        home = undefined; // storage removed, caches invalidated
+        invalidated();
+        await paused; // the window before the ledger update
+        ledger = { provisioned: false };
+      });
+    });
+    return { atInvalidation, proceed, done };
+  }
+
+  let home: string | undefined;
+  let created: number;
+  const access = () =>
+    getResidentHomeOrCreate({
+      project_id: "p",
+      existing: async () => home,
+      create: async () => {
+        created += 1;
+        home = "new empty home";
+        return home;
+      },
+    });
+
+  beforeEach(() => {
+    localRow = { project_id: "p" };
+    ledger = { provisioned: true };
+    home = "home";
+    created = 0;
+  });
+
+  it("refuses a call that arrives after the caches were invalidated", async () => {
+    const deletion = startDeletion();
+    await deletion.atInvalidation;
+    // the ledger still says provisioned: only the marker stops this
+    expect(ledger).toEqual({ provisioned: true });
+    await expect(access()).rejects.toMatchObject({
+      code: PROJECT_NOT_RESIDENT,
+    });
+    deletion.proceed();
+    await deletion.done;
+    await expect(access()).rejects.toMatchObject({
+      code: PROJECT_NOT_RESIDENT,
+    });
+    expect(created).toBe(0);
+    expect(home).toBeUndefined();
+  });
+
+  it("never recreates the home for a call that passed the check just before", async () => {
+    // the call checks residency, finds no home, then a deletion starts
+    // before it can create one
+    home = undefined;
+    let deletion: ReturnType<typeof startDeletion> | undefined;
+    const call = getResidentHomeOrCreate({
+      project_id: "p",
+      existing: async () => {
+        deletion ??= startDeletion();
+        return home;
+      },
+      create: async () => {
+        created += 1;
+        return "new empty home";
+      },
+    });
+    await deletion!.atInvalidation;
+    deletion!.proceed();
+    await expect(call).rejects.toMatchObject({ code: PROJECT_NOT_RESIDENT });
+    await deletion!.done;
+    expect(created).toBe(0);
+  });
+
+  it("still creates the home of a resident project with none yet", async () => {
+    home = undefined;
+    await expect(access()).resolves.toBe("new empty home");
+    expect(created).toBe(1);
+  });
+
+  it("lets client access through again when a deletion fails", async () => {
+    await expect(
+      withProjectVolumeLifecycleLock("p", () =>
+        whileProjectStorageDeleting("p", async () => {
+          throw new Error("btrfs said no");
+        }),
+      ),
+    ).rejects.toThrow("btrfs said no");
+    await expect(access()).resolves.toBe("home");
   });
 });
