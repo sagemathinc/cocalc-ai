@@ -3442,7 +3442,11 @@ export class SandboxedFilesystem {
   // name, for "save as a copy" without ever replacing a file.  Only through
   // openat2, beneath the sandbox root: the data goes to a fresh hidden file,
   // then is renamed into place without replacing.  Without openat2 it is
-  // refused (ENOTSUP), never done by path.
+  // refused (ENOTSUP), never done by path.  The open, the rename and the
+  // cleanup are separate root-anchored calls: none can leave the sandbox,
+  // but if a parent directory is swapped (by a writer inside the project)
+  // between them, the rename or cleanup can resolve a different parent in
+  // the sandbox and a partial temp file can be left behind.
   createFileExclusive = async (path: string, data: string | Buffer) =>
     await this.withMutationLocks([path], async () => {
       this.assertWritable(path);

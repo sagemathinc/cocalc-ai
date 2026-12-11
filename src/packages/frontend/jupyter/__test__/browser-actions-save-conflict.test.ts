@@ -321,6 +321,52 @@ describe("conditional notebook save (C3)", () => {
       expect(fresh.fs.unconditional).toEqual([]);
     }, 20000);
 
+    it("a new notebook (no file, empty live notebook) creates its file on the first save, without asking", async () => {
+      const fs: any = filesystem({});
+      let closed = false;
+      fs.watch = jest.fn(async () => {
+        closed = true;
+        throw new Error("not watching");
+      });
+      const actions = createActions(fs);
+      actions.isClosed = jest.fn(() => closed);
+      actions.getDiskMtimeMs = jest.fn(async () => undefined);
+      actions.getRtcLastChangedMs = jest.fn(() => undefined);
+      actions.syncdb.get_one = jest.fn(() => null);
+      actions.initKernel = jest.fn();
+      actions.signalIfFileDeleted = jest.fn(async () => {});
+      actions.settleInitialSource = jest.fn();
+      await actions.watchIpynb(2000);
+      closed = false;
+      actions.editLive("first cell");
+      await actions.saveIpynb();
+      expect(fs.jupyterSaveIpynb.mock.calls.map(([, , c]) => c)).toEqual([
+        { createOnly: true },
+      ]);
+      expect(fs.files["hw/a.ipynb"]).toContain("first cell");
+      expect(conflictShown(actions)).toBe(false);
+    }, 20000);
+
+    it("adopts another tab's newest save as the base at most once per flush", async () => {
+      const { fs, actions } = await opened();
+      // every save attempt races a save from another tab, recorded as newest
+      const save = fs.jupyterSaveIpynb.getMockImplementation()!;
+      let n = 0;
+      fs.jupyterSaveIpynb.mockImplementation(async (...args: any[]) => {
+        const theirs = serialize(notebook(`another tab's save ${++n}`));
+        fs.files["hw/a.ipynb"] = theirs;
+        actions.getIpynbSaves.mockReturnValue([
+          { sha1: sha1(theirs), sha256: sha256(theirs), savedAt: Date.now() },
+        ]);
+        return await (save as any)(...args);
+      });
+      actions.editLive("mine");
+      await actions.saveIpynb();
+      expect(fs.jupyterSaveIpynb).toHaveBeenCalledTimes(2);
+      expect(fs.files["hw/a.ipynb"]).toContain("another tab's save 2");
+      expect(conflictShown(actions)).toBe(true);
+    });
+
     it("a disk state that couldn't be read means the first save asks, writing nothing", async () => {
       const fs: any = filesystem({ "hw/a.ipynb": serialize(notebook("x")) });
       let closed = false;

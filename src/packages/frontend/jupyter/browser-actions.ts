@@ -4653,8 +4653,10 @@ export class JupyterActions extends JupyterActions0 {
     };
   };
 
-  // What is on disk, by its raw bytes only (never parsed, so a malformed file
-  // still has a state): absent only on ENOENT; any other error is thrown.
+  // What is on disk, by the hash of its UTF-8-decoded contents (as the server
+  // hashes it; never parsed, so a malformed file still has a state): absent
+  // only on ENOENT; any other error is thrown.  Distinct invalid UTF-8 byte
+  // streams can decode alike and so get the same hash.
   private readIpynbDiskState = async (): Promise<IpynbDiskState> => {
     let content: Buffer;
     try {
@@ -4671,13 +4673,16 @@ export class JupyterActions extends JupyterActions0 {
   // C3: the notebook is saved only over the file it last loaded or saved (or
   // the newest save any client of it recorded), never over a change another
   // writer (Sagebrush, JupyterLab, a terminal) made meanwhile: that is a
-  // conflict the user resolves (resolveIpynbSaveConflict).  Unknown when the
-  // file has never been read (it didn't exist): such a save is unconditional.
+  // conflict the user resolves (resolveIpynbSaveConflict).  With no file it
+  // is created exclusively; with nothing known about the file, no save is
+  // made: it asks (fail closed).
   // What this notebook last saw on disk (loaded or saved), or undefined if
   // not established: then no save is made (fail closed) until the user
   // chooses (the conflict dialog).
   private ipynbDiskState?: IpynbDiskState;
   private ipynbSaveConflict?: { diskSha256?: string };
+  // a save adopted another client's newest save as its base in this flush
+  private ipynbAdoptedInFlush = false;
 
   private setIpynbDiskBase = (sha256?: string): void => {
     if (sha256) this.ipynbDiskState = { sha256 };
@@ -4987,9 +4992,15 @@ export class JupyterActions extends JupyterActions0 {
     } catch (err: any) {
       if (err?.code == "ETAG_MISMATCH") {
         const newest = this.getIpynbSaves()[0]?.sha256;
-        if (err.diskSha256 != null && err.diskSha256 === newest) {
+        if (
+          !this.ipynbAdoptedInFlush &&
+          err.diskSha256 != null &&
+          err.diskSha256 === newest
+        ) {
           // what is on disk is another client's newest save (e.g. it created
-          // the file first): no conflict, save over that
+          // the file first): no conflict, save over that -- once per flush;
+          // a second mismatch asks the user
+          this.ipynbAdoptedInFlush = true;
           this.setIpynbDiskBase(newest);
           this.hasUnsavedChanges = true;
           this.saveIpynbRequested = true;
@@ -5034,6 +5045,7 @@ export class JupyterActions extends JupyterActions0 {
       // a customer report).  The pending load then found nothing to load.  Once
       // settled, the save writes what was loaded or chosen.
       if (!this.initialSourceDone) await this.initialSourceSettled;
+      this.ipynbAdoptedInFlush = false;
       while (this.saveIpynbRequested && !this.isClosed()) {
         this.saveIpynbRequested = false;
         await this.saveIpynbOnce();
@@ -5182,7 +5194,23 @@ export class JupyterActions extends JupyterActions0 {
           this.runDebug("watch.initial_load.skipped.hydrated_by_peer");
           return;
         }
-        const read = diskRead ?? (await this.readIpynbFromDisk());
+        let read = diskRead;
+        if (read == null) {
+          try {
+            read = await this.readIpynbFromDisk();
+          } catch (err: any) {
+            if (intoEmptyRtc && err?.code == "ENOENT") {
+              // A new notebook with no file yet: nothing to load.  Its first
+              // save creates the file (createOnly), and is refused if another
+              // program created it meanwhile.
+              this.ipynbDiskState = { absent: true };
+              this.isIpynbDeleted = false;
+              this.runDebug("watch.initial_load.no_file");
+              return;
+            }
+            throw err;
+          }
+        }
         if (await this.diskIsIpynbSave(read, patchSeq)) return;
         await this.loadFromDisk({
           diskRead: read,
