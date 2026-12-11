@@ -43,16 +43,26 @@ cocalc agent status [reviewer]                 # what peers are doing, how their
   They stay readable after acknowledging, until the message expires.
 - The result's `summary` says what happened. `accepted` means the recipient's
   turn was admitted (started or queued), not finished. `rejected` means it was
-  not delivered. `unknown` means it may still run: check with the
-  `agent rpc inspect` command in the summary instead of resending, and use a
-  new `--attempt-id` for a deliberate retry.
+  not delivered (`chat_effect` says whether it was saved anyway). `unknown`
+  means it may still run; its `reason` says why there was no answer (a
+  deadline, a refusal, a broken connection). Check with the `agent rpc
+inspect` command in the summary, or `agent rpc inspect ATTEMPT_ID --to
+NAME`, instead of resending, and use a new `--attempt-id` for a deliberate
+  retry.
 - Exit status, for `agent send` and `agent broadcast`: 0 when every recipient
   accepted, 2 when one was rejected, 3 when one is unknown, 1 for an error.
-  An error can come after the message was submitted (for example a timeout
-  during a broadcast), so before sending again run the `agent rpc inspect`
-  command that send printed, if one was printed, or repeat the broadcast with the same
-  `--broadcast-id` (it sends only if the first attempt never started). Only
-  an error marked `retryable: true` says nothing was submitted.
+  An error (1) says nothing was sent ONLY when its JSON error has code
+  `agent_send_not_submitted` (with `details.submitted: false` and the
+  `attempt_id`): then fix the cause and send again. Any other error, from
+  send or broadcast, can come after the message was submitted (for example
+  a timeout, or a failure to write the result), so before sending again run
+  the `agent rpc inspect` command that send printed, or repeat the broadcast
+  with the same `--broadcast-id` (it sends only if the first attempt never
+  started). An error marked `retryable: true` also says nothing was
+  submitted. A failure of the send itself once submission started is
+  reported as `unknown` (3), not as an error.
+- The JSON error goes to stderr and the result to stdout: when capturing
+  output, keep both, or the cause of an error is lost.
 - Check the exit status directly. When piped, as in
   `cocalc agent send NAME --file m.md | tail`, the status is that of `tail`, so
   a failure looks like success: use `set -o pipefail`, or read the result's

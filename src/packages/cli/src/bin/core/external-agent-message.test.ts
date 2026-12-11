@@ -59,10 +59,12 @@ test("external transport pins profile and preserves network send semantics", asy
       "accepted",
     );
     lost = true;
-    assert.equal(
-      ((await sendExternalAgentMessage("security", request)) as any).outcome,
-      "unknown",
-    );
+    const unknown = (await sendExternalAgentMessage(
+      "security",
+      request,
+    )) as any;
+    assert.equal(unknown.outcome, "unknown");
+    assert.match(unknown.reason, /\(lost acknowledgment\)/);
     // A lost answer to a withdraw: it may have been withdrawn.
     const { body: _, ...attempt } = request;
     const withdrawn = (await sendExternalAgentMessage("security", {

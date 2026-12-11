@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { connect } from "@cocalc/conat/core/client";
 import { withTimeout } from "./context";
+import { agentRpcErrorCause } from "./agent-rpc-cause";
 import { selectProjectApiRelayTransport } from "../../core/api-relay";
 import type {
   AgentNetworkDiscovery,
@@ -189,16 +190,14 @@ export async function sendIdentityMessage(
       });
     if ("version" in request && request.action === "withdraw")
       return rpcOutcome(request, "unknown", {
-        reason:
-          "No authoritative response; inspect to see whether it was withdrawn",
+        reason: `No authoritative response (${agentRpcErrorCause(error)}); inspect to see whether it was withdrawn`,
       });
     if (
       "version" in request &&
       (request.action === "send" || request.action === "inspect")
     )
       return rpcOutcome(request, "unknown", {
-        reason:
-          "No authoritative response; inspection is safe, explicit retry may duplicate work",
+        reason: `No authoritative response (${agentRpcErrorCause(error)}); inspection is safe, explicit retry may duplicate work`,
       });
     throw error;
   } finally {
