@@ -290,3 +290,33 @@ describe("sandbox mutations hold the path lock (G6)", () => {
     );
   });
 });
+
+describe("a sandbox whose home vanished (a deleted project)", () => {
+  it("fails writes and folder creation, and never recreates the home", async () => {
+    const parent = await mkdtemp(join(tmpdir(), "cocalc-vanished-"));
+    const home = join(parent, "home");
+    try {
+      await mkdir(home);
+      await writeFile(join(home, "a.txt"), "x");
+      const fs = new SandboxedFilesystem(home);
+      await fs.readFile("a.txt");
+      await rm(home, { recursive: true });
+      for (const op of [
+        () => fs.mkdir("d/e", { recursive: true }),
+        () => fs.writeFile("b.txt", "y"),
+        () => fs.appendFile("c.txt", "y"),
+        () => fs.cp("a.txt", "z.txt"),
+      ]) {
+        await expect(op()).rejects.toBeDefined();
+      }
+      await expect(readFile(join(home, "b.txt"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      await expect(mkdtemp(join(home, "probe-"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    } finally {
+      await rm(parent, { recursive: true, force: true });
+    }
+  });
+});
