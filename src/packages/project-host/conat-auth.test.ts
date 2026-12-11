@@ -67,6 +67,7 @@ import {
   createProjectHostConatAuth,
 } from "./conat-auth";
 import { createProjectHostBrowserSessionToken } from "./browser-session";
+import { computerPrincipalAllows } from "@cocalc/conat/computers/subjects";
 import {
   BROWSER_RUNTIME_PRESENCE_AUTH_SCOPE,
   browserRuntimePresenceSubject,
@@ -1456,7 +1457,12 @@ describe("project-host Conat auth", () => {
     const facade = `files.project-${project_id}`;
     const collaborator = { account_id } as any;
     const projectPrincipal = { project_id } as any;
-    for (const user of [collaborator, projectPrincipal]) {
+    const agent = {
+      account_id,
+      auth_actor: "agent",
+      auth_project_id: project_id,
+    } as any;
+    for (const user of [collaborator, projectPrincipal, agent]) {
       for (const subject of [
         facade,
         "files.*",
@@ -1468,6 +1474,14 @@ describe("project-host Conat auth", () => {
         // "sub" also authorizes registering an rpc service on the subject
         expect(await isAllowed({ user, subject, type: "sub" })).toBe(false);
       }
+    }
+    // a computer may subscribe only to its own computer subjects
+    const computer = {
+      computer_id: "00000000-1000-4000-8000-0000000000c7",
+      computer_project_id: project_id,
+    };
+    for (const subject of [facade, "files.*", `*.project-${project_id}`, ">"]) {
+      expect(computerPrincipalAllows(computer, subject, "sub")).toBe(false);
     }
     expect(
       await isAllowed({
