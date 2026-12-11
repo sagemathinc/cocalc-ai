@@ -1350,15 +1350,18 @@ export async function retryAdmissionRefusal<T>(
 // itself are kept as they are: they reach the remote through the retrying ones.
 function retryingAdmissionRefusals<T extends object>(call: T): T {
   // Only the remote methods the call proxy synthesizes are wrapped: anything
-  // stored on it (fsClient's own overrides, assigned below; plain values) is
-  // returned as is, and assignments land on the proxy as before.
+  // present on it (fsClient's own overrides, assigned below; plain values;
+  // inherited Object methods) is returned as is, and assignments land on the
+  // proxy as before.
   return new Proxy(call, {
     get(target, name, receiver) {
       const value = Reflect.get(target, name, receiver);
       if (
         typeof value !== "function" ||
         typeof name !== "string" ||
-        Object.prototype.hasOwnProperty.call(target, name)
+        // present on the proxy's target or its prototype chain (fsClient's
+        // overrides, toString, valueOf, constructor, ...): as is
+        Reflect.has(target, name)
       ) {
         return value;
       }

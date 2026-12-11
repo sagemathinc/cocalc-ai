@@ -168,3 +168,41 @@ describe("retryAdmissionRefusal", () => {
     }
   });
 });
+
+describe("fsClient's retry wrapper keeps the client an ordinary object", () => {
+  it("passes through inherited methods and overrides, and still retries remote calls", async () => {
+    const calls: string[] = [];
+    let refuse = 1;
+    const fakeClient: any = {
+      call: () =>
+        new Proxy(
+          { subject: "fs.project-x" },
+          {
+            get: (target, name) => {
+              const s = target[String(name)];
+              if (s !== undefined) return s;
+              if (typeof name !== "string" || name == "then") return undefined;
+              return async (...args) => {
+                calls.push(name);
+                if (name === "exists" && refuse-- > 0) {
+                  throw Object.assign(new Error("busy"), {
+                    code: 429,
+                    retry_after_ms: 1,
+                  });
+                }
+                return args.length;
+              };
+            },
+          },
+        ),
+    };
+    const fs: any = fsClient({ client: fakeClient, subject: "fs.project-x" });
+    expect(String(fs)).toBe("[object Object]");
+    expect(`${fs}`).toBe("[object Object]");
+    expect(fs.constructor).toBe(Object);
+    expect(typeof fs.hasOwnProperty).toBe("function");
+    // a synthesized remote method is retried after an admission refusal
+    await expect(fs.exists("a")).resolves.toBe(1);
+    expect(calls).toEqual(["exists", "exists"]);
+  });
+});
