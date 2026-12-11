@@ -5,9 +5,14 @@
 
 import {
   assertNebiusSpotOffered,
-  NEBIUS_SPOT_OFFERED,
   NEBIUS_SPOT_UNAVAILABLE_MESSAGE,
 } from "@cocalc/util/consts/nebius-spot";
+import {
+  getManagedComputeProviderCapabilities,
+  isManagedComputeProviderId,
+  MANAGED_COMPUTE_PROVIDER_IDS,
+  type ManagedComputeProviderId,
+} from "@cocalc/util/compute-vm-providers";
 import { computeCallerAccountId } from "@cocalc/util/compute-agent-auth";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
@@ -127,7 +132,6 @@ import {
 } from "@cocalc/server/compute/volume-db";
 import {
   effectiveComputeVolumeSizeGb,
-  NEBIUS_COMPUTE_VOLUME_INCREMENT_GB,
   validComputeVolumeSizeIncrement,
 } from "@cocalc/server/compute/volume-size";
 import { assertDedicatedHostAdmissionForAccount } from "@cocalc/server/project-host/admission";
@@ -186,7 +190,7 @@ export function rateWithProviderCost<
     pricing_snapshot: Record<string, any>;
   },
 >(
-  provider: "gcp" | "nebius",
+  provider: ManagedComputeProviderId,
   rate: T,
   settings: Record<string, any>,
 ): T & { provider_hourly_cost_usd: string } {
@@ -363,7 +367,9 @@ function cachedEgressSummary(vm: ComputeVmRow) {
   const updatedAt = egress.metered_through_at ?? null;
   const stale =
     !updatedAt || Date.now() - new Date(updatedAt).valueOf() > 20 * 60_000;
-  const free = vm.provider === "nebius" || vm.funding_mode === "site-funded";
+  const free =
+    !getManagedComputeProviderCapabilities(vm.provider).egressBilled ||
+    vm.funding_mode === "site-funded";
   return {
     current_month_bytes: Number(
       egress.current_month_bytes ?? egress.total_bytes ?? 0,
@@ -405,7 +411,9 @@ async function egressSummary(vm: ComputeVmRow) {
     );
     const row = rows[0] ?? {};
     const completeThrough = row.complete_through ?? null;
-    const free = vm.provider === "nebius" || vm.funding_mode === "site-funded";
+    const free =
+      !getManagedComputeProviderCapabilities(vm.provider).egressBilled ||
+      vm.funding_mode === "site-funded";
     return {
       current_month_bytes: Number(row.month_bytes ?? 0),
       current_month_cost_usd: free ? "0" : `${row.month_cost ?? "0"}`,
@@ -569,7 +577,7 @@ async function requireComputeFunding(opts: {
   account_id: string;
   action: "create" | "start" | "resize";
   funding_mode: unknown;
-  provider?: "gcp" | "nebius";
+  provider?: ManagedComputeProviderId;
 }) {
   const candidates: readonly DedicatedHostFundingMode[] =
     opts.funding_mode == null
@@ -608,77 +616,166 @@ function machineEntries(
   return Array.isArray(payload) ? (payload as HostCatalogMachineType[]) : [];
 }
 
-async function getComputeMachine(opts: {
+type ComputeMachineRequest = {
   account_id: string;
-  provider: "gcp" | "nebius";
   region: string;
   zone?: string;
   machine_type: string;
   provider_platform?: string;
-}) {
-  if (opts.provider === "nebius") {
-    const machine = selectNebiusComputeMachine(
-      await loadNebiusInstanceTypes(),
-      {
-        region: opts.region,
-        machineType: opts.machine_type,
-        platform: opts.provider_platform,
-      },
-    );
-    if (!machine?.vcpus || !machine.memory_gib) {
-      throw new Error(
-        `machine '${opts.machine_type}' is not available in ${opts.region}`,
-      );
-    }
-    const gpuCount = machine.gpus ?? 0;
-    return {
-      machine_type: machine.name,
-      architecture: "x86_64" as const,
-      cpu: machine.vcpus,
-      ram_gb: machine.memory_gib,
-      gpu_type: machine.gpus ? (machine.gpu_label ?? machine.platform) : null,
-      gpu_count: gpuCount,
-      minimum_boot_disk_gb: await getNebiusMinimumBootDiskGb({
-        region: opts.region,
-        platform: machine.platform,
-        arch: "x86_64",
-        wantsGpu: gpuCount > 0,
-      }),
-      provider_spec: {
-        platform: machine.platform,
-        platform_label: machine.platform_label,
-        allowed_for_preemptibles: machine.allowed_for_preemptibles !== false,
-      },
+};
+
+type ComputeMachine = {
+  machine_type: string;
+  architecture: "x86_64" | "arm64";
+  cpu: number;
+  ram_gb: number;
+  gpu_type: string | null;
+  gpu_count: number;
+  minimum_boot_disk_gb: number;
+  provider_spec: Record<string, any>;
+};
+
+/** How each provider's catalog describes and validates machines. A new
+ * managed compute provider must add an entry here (enforced by the type). */
+const COMPUTE_MACHINE_CATALOGS: Record<
+  ManagedComputeProviderId,
+  {
+    /** The provider catalog, or undefined if this provider is not set up. */
+    loadCatalog(
+      accountId: string,
+      config: Awaited<ReturnType<typeof getComputeVmConfig>>,
+    ): Promise<HostCatalog | undefined>;
+    /** Default region, zone and machine for a new VM. */
+    defaults(catalog: HostCatalog): {
+      region: string;
+      zone: string;
+      machine_type: string;
     };
+    resolveMachine(opts: ComputeMachineRequest): Promise<ComputeMachine>;
+    /** Machine types offered for managed compute VMs. */
+    supportsMachineType(machineType: string): boolean;
+    /** Smallest existing boot disk a machine change may keep. */
+    minimumBootDiskGbForMachineChange(machine: ComputeMachine): number;
   }
-  if (!opts.zone) throw new Error("zone is required for GCP managed compute");
-  const catalog = await getHostCatalog({
-    account_id: opts.account_id,
-    provider: "gcp",
-  });
-  const machine = machineEntries(catalog, opts.zone).find(
-    ({ name, deprecated }) => name === opts.machine_type && !deprecated,
-  );
-  if (!machine?.name || !machine.guestCpus || !machine.memoryMb) {
-    throw new Error(
-      `machine '${opts.machine_type}' is not available in ${opts.zone}`,
-    );
-  }
-  const gpu = gcpMachineGpu(machine.name);
-  return {
-    machine_type: machine.name,
-    architecture: gcpMachineArchitecture(machine.name),
-    cpu: machine.guestCpus,
-    ram_gb: machine.memoryMb / 1024,
-    gpu_type: gpu?.type ?? null,
-    gpu_count: gpu?.count ?? 0,
-    minimum_boot_disk_gb: gcpMinimumBootDiskGb(machine.name),
-    provider_spec: {},
-  };
+> = {
+  gcp: {
+    loadCatalog: async (accountId, config) => {
+      if (!config.gcp_service_account_json || !config.gcp_project_id) {
+        return undefined;
+      }
+      const configuredRegions = await getProviderComputeRegions();
+      return restrictHostCatalogToRegions(
+        await getHostCatalog({
+          account_id: accountId,
+          provider: "gcp",
+        }),
+        configuredRegions,
+      );
+    },
+    defaults: (catalog) => {
+      const zone = defaultComputeZone(catalog);
+      return {
+        region: regionFromComputeZone(zone),
+        zone,
+        machine_type: "e2-standard-2",
+      };
+    },
+    resolveMachine: async (opts) => {
+      if (!opts.zone)
+        throw new Error("zone is required for GCP managed compute");
+      const catalog = await getHostCatalog({
+        account_id: opts.account_id,
+        provider: "gcp",
+      });
+      const machine = machineEntries(catalog, opts.zone).find(
+        ({ name, deprecated }) => name === opts.machine_type && !deprecated,
+      );
+      if (!machine?.name || !machine.guestCpus || !machine.memoryMb) {
+        throw new Error(
+          `machine '${opts.machine_type}' is not available in ${opts.zone}`,
+        );
+      }
+      const gpu = gcpMachineGpu(machine.name);
+      return {
+        machine_type: machine.name,
+        architecture: gcpMachineArchitecture(machine.name),
+        cpu: machine.guestCpus,
+        ram_gb: machine.memoryMb / 1024,
+        gpu_type: gpu?.type ?? null,
+        gpu_count: gpu?.count ?? 0,
+        minimum_boot_disk_gb: gcpMinimumBootDiskGb(machine.name),
+        provider_spec: {},
+      };
+    },
+    supportsMachineType: (machineType) =>
+      isSupportedCatalogGcpMachineType(machineType),
+    minimumBootDiskGbForMachineChange: (machine) =>
+      gcpMinimumBootDiskGb(machine.machine_type),
+  },
+  nebius: {
+    loadCatalog: async (accountId) => {
+      try {
+        return await getHostCatalog({
+          account_id: accountId,
+          provider: "nebius",
+        });
+      } catch {
+        // Nebius is omitted until its provider credentials/catalog are configured.
+        return undefined;
+      }
+    },
+    defaults: (catalog) => ({
+      ...defaultNebiusCatalogSelection(catalog),
+      zone: "",
+    }),
+    resolveMachine: async (opts) => {
+      const machine = selectNebiusComputeMachine(
+        await loadNebiusInstanceTypes(),
+        {
+          region: opts.region,
+          machineType: opts.machine_type,
+          platform: opts.provider_platform,
+        },
+      );
+      if (!machine?.vcpus || !machine.memory_gib) {
+        throw new Error(
+          `machine '${opts.machine_type}' is not available in ${opts.region}`,
+        );
+      }
+      const gpuCount = machine.gpus ?? 0;
+      return {
+        machine_type: machine.name,
+        architecture: "x86_64" as const,
+        cpu: machine.vcpus,
+        ram_gb: machine.memory_gib,
+        gpu_type: machine.gpus ? (machine.gpu_label ?? machine.platform) : null,
+        gpu_count: gpuCount,
+        minimum_boot_disk_gb: await getNebiusMinimumBootDiskGb({
+          region: opts.region,
+          platform: machine.platform,
+          arch: "x86_64",
+          wantsGpu: gpuCount > 0,
+        }),
+        provider_spec: {
+          platform: machine.platform,
+          platform_label: machine.platform_label,
+          allowed_for_preemptibles: machine.allowed_for_preemptibles !== false,
+        },
+      };
+    },
+    supportsMachineType: () => true,
+    minimumBootDiskGbForMachineChange: () => 10,
+  },
+};
+
+async function getComputeMachine(
+  opts: ComputeMachineRequest & { provider: ManagedComputeProviderId },
+): Promise<ComputeMachine> {
+  return await COMPUTE_MACHINE_CATALOGS[opts.provider].resolveMachine(opts);
 }
 
 function volumeAuthorization(opts: {
-  provider: "gcp" | "nebius";
+  provider: ManagedComputeProviderId;
   size_gb: number;
   max_volume_gb: number;
 }) {
@@ -693,15 +790,17 @@ function volumeAuthorization(opts: {
     );
   }
   if (!validComputeVolumeSizeIncrement(opts.provider, sizeGb)) {
+    const { label, volumeSizeIncrementGb } =
+      getManagedComputeProviderCapabilities(opts.provider);
     throw new Error(
-      `size_gb must be a multiple of ${NEBIUS_COMPUTE_VOLUME_INCREMENT_GB} for Nebius volumes`,
+      `size_gb must be a multiple of ${volumeSizeIncrementGb} for ${label} volumes`,
     );
   }
   return sizeGb;
 }
 
-function defaultComputeVolumeDiskType(provider: "gcp" | "nebius") {
-  return provider === "nebius" ? ("ssd" as const) : ("balanced" as const);
+function defaultComputeVolumeDiskType(provider: ManagedComputeProviderId) {
+  return getManagedComputeProviderCapabilities(provider).defaultVolumeDiskType;
 }
 
 function defaultNebiusCatalogSelection(catalog: HostCatalog): {
@@ -732,25 +831,14 @@ export async function getCatalog(opts: {
   const accountId = requireAccount(opts.account_id);
   const config = await getComputeVmConfig();
   const providerCatalogs: ComputeCatalog["provider_catalogs"] = {};
-  if (config.gcp_service_account_json && config.gcp_project_id) {
-    const configuredRegions = await getProviderComputeRegions();
-    providerCatalogs.gcp = restrictHostCatalogToRegions(
-      await getHostCatalog({
-        account_id: accountId,
-        provider: "gcp",
-      }),
-      configuredRegions,
+  for (const provider of MANAGED_COMPUTE_PROVIDER_IDS) {
+    const catalog = await COMPUTE_MACHINE_CATALOGS[provider].loadCatalog(
+      accountId,
+      config,
     );
+    if (catalog != null) providerCatalogs[provider] = catalog;
   }
-  try {
-    providerCatalogs.nebius = await getHostCatalog({
-      account_id: accountId,
-      provider: "nebius",
-    });
-  } catch {
-    // Nebius is omitted until its provider credentials/catalog are configured.
-  }
-  const providers = (["gcp", "nebius"] as const).filter(
+  const providers = MANAGED_COMPUTE_PROVIDER_IDS.filter(
     (provider) => providerCatalogs[provider] != null,
   );
   if (!providers.length) {
@@ -805,11 +893,13 @@ export async function getCatalog(opts: {
     ),
   );
   const allowedFunding = fundingModes.find(({ allowed }) => allowed);
-  const gcpCatalog = providerCatalogs.gcp;
-  const nebiusDefaults = providerCatalogs.nebius
-    ? defaultNebiusCatalogSelection(providerCatalogs.nebius)
-    : undefined;
-  const zone = gcpCatalog ? defaultComputeZone(gcpCatalog) : "";
+  const defaults = COMPUTE_MACHINE_CATALOGS[defaultProvider].defaults(
+    providerCatalogs[defaultProvider]!,
+  );
+  const windowsProviders = providers.filter(
+    (provider) =>
+      getManagedComputeProviderCapabilities(provider).windowsSupported,
+  );
   let sponsoredHomeVolumes = false;
   try {
     await requireSponsoredVmAdmission();
@@ -833,12 +923,12 @@ export async function getCatalog(opts: {
         minimum_boot_disk_gb: 20,
         license_per_vcpu_hourly_usd: "0.000000",
       },
-      ...(gcpCatalog
+      ...(windowsProviders.length
         ? [
             {
               value: "windows" as const,
               label: "Windows Server 2022",
-              providers: ["gcp" as const],
+              providers: windowsProviders,
               architectures: ["x86_64" as const],
               versions: ["windows-server-2022"],
               minimum_boot_disk_gb: 50,
@@ -852,17 +942,13 @@ export async function getCatalog(opts: {
       provider: defaultProvider,
       operating_system: "linux",
       architecture: "x86_64",
-      region:
-        defaultProvider === "gcp"
-          ? regionFromComputeZone(zone)
-          : (nebiusDefaults?.region ?? ""),
-      zone,
-      machine_type:
-        defaultProvider === "gcp"
-          ? "e2-standard-2"
-          : (nebiusDefaults?.machine_type ?? ""),
+      region: defaults.region,
+      zone: defaults.zone,
+      machine_type: defaults.machine_type,
       ttl_minutes: null,
-      boot_disk_gb: defaultProvider === "gcp" ? 20 : 40,
+      boot_disk_gb:
+        getManagedComputeProviderCapabilities(defaultProvider)
+          .defaultBootDiskGb,
     },
     limits: {
       max_active_per_account: config.max_active_per_account,
@@ -904,14 +990,17 @@ export async function createVm(
     );
   }
   const provider = opts.provider;
-  if (provider !== "gcp" && provider !== "nebius") {
-    throw new Error("provider must be gcp or nebius");
+  if (!isManagedComputeProviderId(provider)) {
+    throw new Error(
+      `provider must be ${MANAGED_COMPUTE_PROVIDER_IDS.join(" or ")}`,
+    );
   }
+  const capabilities = getManagedComputeProviderCapabilities(provider);
   const operatingSystem = opts.operating_system ?? "linux";
   if (operatingSystem !== "linux" && operatingSystem !== "windows") {
     throw new Error("operating_system must be linux or windows");
   }
-  if (operatingSystem === "windows" && provider !== "gcp") {
+  if (operatingSystem === "windows" && !capabilities.windowsSupported) {
     throw new Error(
       "Windows managed compute is currently available only on GCP",
     );
@@ -926,19 +1015,19 @@ export async function createVm(
       });
 
   const name = normalizeName(opts.name);
-  if (provider === "gcp" && !opts.zone) {
-    throw new Error("zone is required for GCP managed compute");
+  if (capabilities.supportsZones && !opts.zone) {
+    throw new Error(
+      `zone is required for ${capabilities.label} managed compute`,
+    );
   }
-  const zone =
-    provider === "gcp"
-      ? normalizeZone(opts.zone!)
-      : opts.zone?.trim() || undefined;
-  const region =
-    provider === "gcp"
-      ? regionFromComputeZone(zone!)
-      : `${opts.region ?? ""}`.trim();
+  const zone = capabilities.supportsZones
+    ? normalizeZone(opts.zone!)
+    : opts.zone?.trim() || undefined;
+  const region = capabilities.supportsZones
+    ? regionFromComputeZone(zone!)
+    : `${opts.region ?? ""}`.trim();
   if (!region) throw new Error("region is required");
-  if (provider === "gcp") {
+  if (capabilities.supportsZones) {
     if (opts.region && opts.region !== region) {
       throw new Error(`zone '${zone}' is not in region '${opts.region}'`);
     }
@@ -1019,8 +1108,9 @@ export async function createVm(
     );
   }
   if (
-    (provider === "gcp" &&
-      !isSupportedCatalogGcpMachineType(machine.machine_type)) ||
+    !COMPUTE_MACHINE_CATALOGS[provider].supportsMachineType(
+      machine.machine_type,
+    ) ||
     (machine.ram_gb < 8 && machine.machine_type !== "t2a-standard-1")
   ) {
     throw new Error(
@@ -1034,9 +1124,9 @@ export async function createVm(
   const spotSupported = computeMachineSupportsSpot(provider, machine);
   if (pricingModel === "spot" && !spotSupported) {
     throw new Error(
-      provider === "nebius" && !NEBIUS_SPOT_OFFERED
+      !capabilities.supportsSpot
         ? NEBIUS_SPOT_UNAVAILABLE_MESSAGE
-        : `Nebius machine '${machine.machine_type}' does not support Spot capacity`,
+        : `${capabilities.label} machine '${machine.machine_type}' does not support Spot capacity`,
     );
   }
   const ttlMinutes =
@@ -1061,11 +1151,7 @@ export async function createVm(
     opts.boot_disk_gb ?? (operatingSystem === "windows" ? 80 : 20),
   );
   const minimumBootDiskGb =
-    operatingSystem === "windows"
-      ? 50
-      : provider === "gcp"
-        ? gcpMinimumBootDiskGb(machine.machine_type)
-        : machine.minimum_boot_disk_gb;
+    operatingSystem === "windows" ? 50 : machine.minimum_boot_disk_gb;
   if (
     !Number.isInteger(bootDiskGb) ||
     bootDiskGb < minimumBootDiskGb ||
@@ -1128,7 +1214,7 @@ export async function createVm(
   // the VM's cap, never the daily catalog's spot price.
   let nebiusSpot: NebiusSpotBilling | undefined;
   let customerSpot = customerSpotRate;
-  if (provider === "nebius" && pricingModel === "spot") {
+  if (capabilities.spotPricing === "max-price" && pricingModel === "spot") {
     const priced = await nebiusSpotRunningRate({
       rate_input: rateInput,
       on_demand_rate: customerOnDemandRate,
@@ -1392,9 +1478,12 @@ export async function createVolume(
     );
   }
   const provider = opts.provider;
-  if (provider !== "gcp" && provider !== "nebius") {
-    throw new Error("provider must be gcp or nebius");
+  if (!isManagedComputeProviderId(provider)) {
+    throw new Error(
+      `provider must be ${MANAGED_COMPUTE_PROVIDER_IDS.join(" or ")}`,
+    );
   }
+  const capabilities = getManagedComputeProviderCapabilities(provider);
   const fundingMode = fundingSource
     ? normalizeFundingMode(opts.funding_mode ?? "account-prepaid")
     : await requireComputeFunding({
@@ -1404,21 +1493,21 @@ export async function createVolume(
         provider,
       });
   const name = normalizeVolumeName(opts.name);
-  const zone =
-    provider === "gcp"
-      ? normalizeZone(
-          opts.zone ??
-            (() => {
-              throw new Error("zone is required for a GCP home volume");
-            })(),
-        )
-      : opts.zone?.trim() || undefined;
-  const region =
-    provider === "gcp"
-      ? regionFromComputeZone(zone!)
-      : `${opts.region ?? ""}`.trim();
+  const zone = capabilities.supportsZones
+    ? normalizeZone(
+        opts.zone ??
+          (() => {
+            throw new Error(
+              `zone is required for a ${capabilities.label} home volume`,
+            );
+          })(),
+      )
+    : opts.zone?.trim() || undefined;
+  const region = capabilities.supportsZones
+    ? regionFromComputeZone(zone!)
+    : `${opts.region ?? ""}`.trim();
   if (!region) throw new Error("region is required");
-  if (provider === "gcp") {
+  if (capabilities.supportsZones) {
     if (opts.region && opts.region !== region) {
       throw new Error(`zone '${zone}' is not in region '${opts.region}'`);
     }
@@ -1437,7 +1526,7 @@ export async function createVolume(
     provider,
     region,
     zone,
-    machine_type: provider === "gcp" ? "e2-standard-2" : undefined,
+    machine_type: capabilities.volumePricingMachineType,
     pricing_model: "on_demand",
     disk_gb: effectiveSizeGb,
     disk_type: diskType,
@@ -1642,7 +1731,8 @@ async function resizeVolumeLocal(opts: {
     provider: volume.provider,
     region: volume.region,
     zone: volume.zone,
-    machine_type: volume.provider === "gcp" ? "e2-standard-2" : undefined,
+    machine_type: getManagedComputeProviderCapabilities(volume.provider)
+      .volumePricingMachineType,
     pricing_model: "on_demand",
     disk_gb: effectiveSizeGb,
     disk_type: volume.disk_type,
@@ -2980,8 +3070,9 @@ async function setVmMachineTypeLocal(opts: {
     );
   }
   if (
-    (vm.provider === "gcp" &&
-      !isSupportedCatalogGcpMachineType(machine.machine_type)) ||
+    !COMPUTE_MACHINE_CATALOGS[vm.provider].supportsMachineType(
+      machine.machine_type,
+    ) ||
     (machine.ram_gb < 8 && machine.machine_type !== "t2a-standard-1")
   ) {
     throw new Error(
@@ -2991,9 +3082,9 @@ async function setVmMachineTypeLocal(opts: {
   const minimumBootDiskGb =
     vm.operating_system === "windows"
       ? 50
-      : vm.provider === "gcp"
-        ? gcpMinimumBootDiskGb(machine.machine_type)
-        : 10;
+      : COMPUTE_MACHINE_CATALOGS[vm.provider].minimumBootDiskGbForMachineChange(
+          machine,
+        );
   if (vm.boot_disk_gb < minimumBootDiskGb) {
     throw new Error(
       `the existing ${vm.boot_disk_gb} GB boot disk is too small for ${machine.machine_type}; ${minimumBootDiskGb} GB is required`,
@@ -3002,9 +3093,9 @@ async function setVmMachineTypeLocal(opts: {
   const spotSupported = computeMachineSupportsSpot(vm.provider, machine);
   if (vm.desired_pricing_model === "spot" && !spotSupported) {
     throw new Error(
-      vm.provider === "nebius" && !NEBIUS_SPOT_OFFERED
+      !getManagedComputeProviderCapabilities(vm.provider).supportsSpot
         ? NEBIUS_SPOT_UNAVAILABLE_MESSAGE
-        : `Nebius machine '${machine.machine_type}' does not support Spot capacity`,
+        : `${getManagedComputeProviderCapabilities(vm.provider).label} machine '${machine.machine_type}' does not support Spot capacity`,
     );
   }
   const rateInput = {
@@ -3050,7 +3141,11 @@ async function setVmMachineTypeLocal(opts: {
   // a Nebius Spot VM gets a new cap for its new machine (#684)
   let nebiusSpot: NebiusSpotBilling | undefined;
   let customerSpot = customerSpotRate;
-  if (vm.provider === "nebius" && vm.desired_pricing_model === "spot") {
+  if (
+    getManagedComputeProviderCapabilities(vm.provider).spotPricing ===
+      "max-price" &&
+    vm.desired_pricing_model === "spot"
+  ) {
     const priced = await nebiusSpotRunningRate({
       rate_input: rateInput,
       on_demand_rate: customerOnDemandRate,
@@ -3174,8 +3269,7 @@ async function setVmPricingModelLocal(opts: {
   }
   if (
     opts.pricing_model === "spot" &&
-    vm.provider === "nebius" &&
-    !NEBIUS_SPOT_OFFERED
+    !getManagedComputeProviderCapabilities(vm.provider).supportsSpot
   ) {
     // a VM created earlier may still record spot_supported: true
     throw new Error(NEBIUS_SPOT_UNAVAILABLE_MESSAGE);
@@ -3191,7 +3285,11 @@ async function setVmPricingModelLocal(opts: {
   let nebiusSpotUpdate:
     | { spot_hourly_price: string; metadata: ComputeVmRow["metadata"] }
     | undefined;
-  if (opts.pricing_model === "spot" && vm.provider === "nebius") {
+  if (
+    opts.pricing_model === "spot" &&
+    getManagedComputeProviderCapabilities(vm.provider).spotPricing ===
+      "max-price"
+  ) {
     const onDemand = vm.metadata?.billing?.running_rates?.on_demand;
     if (!onDemand) {
       throw new Error(`pricing is unavailable for '${vm.machine_type}'`);
@@ -3199,7 +3297,7 @@ async function setVmPricingModelLocal(opts: {
     const settings = await getServerSettings();
     const priced = await nebiusSpotRunningRate({
       rate_input: {
-        provider: "nebius",
+        provider: vm.provider,
         region: vm.region,
         zone: vm.zone,
         machine_type: vm.machine_type,
@@ -3207,13 +3305,13 @@ async function setVmPricingModelLocal(opts: {
         gpu_type: vm.gpu_type ?? undefined,
         gpu_count: vm.gpu_count,
         disk_gb: vm.boot_disk_gb,
-        disk_type: defaultComputeVolumeDiskType("nebius"),
+        disk_type: defaultComputeVolumeDiskType(vm.provider),
         operating_system: vm.operating_system,
       },
       on_demand_rate: onDemand,
       settings,
     });
-    const spotRate = rateWithProviderCost("nebius", priced.rate, settings);
+    const spotRate = rateWithProviderCost(vm.provider, priced.rate, settings);
     nebiusSpotUpdate = {
       spot_hourly_price: `${spotRate.hourly_cost_usd}`,
       metadata: {
@@ -3492,7 +3590,7 @@ export async function resolveOrphan(opts: {
     },
   });
   const resource = {
-    provider: orphan.provider as "gcp" | "nebius",
+    provider: orphan.provider as ManagedComputeProviderId,
     resource_id: orphan.resource_id,
     resource_name: orphan.resource_name,
     region: orphan.region,

@@ -3,95 +3,48 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { NEBIUS_SPOT_OFFERED } from "@cocalc/util/consts/nebius-spot";
-import {
-  GcpProvider,
-  NebiusProvider,
-  type NebiusCapacityAdvice,
-  type HostRuntime,
-  type HostSpec,
-  type RemoteInstance,
-} from "@cocalc/cloud";
-import { GoogleAuth } from "google-auth-library";
+// Generic managed compute VM operations. Everything provider-specific is
+// delegated to the adapter from ./providers (see ./providers/types.ts); this
+// file must not branch on provider ids.
+
+import type { HostRuntime, HostSpec, RemoteInstance } from "@cocalc/cloud";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import {
-  AddressesClient,
-  DisksClient,
-  FirewallsClient,
-  InstancesClient,
-  RegionOperationsClient,
-  SubnetworksClient,
-  ZoneOperationsClient,
-} from "@google-cloud/compute";
-import { getProviderContext } from "@cocalc/server/cloud/provider-context";
-import { getServerSettings } from "@cocalc/database/settings/server-settings";
-import { getNebiusRegionKeys } from "@cocalc/server/cloud/nebius-credentials";
-import {
-  buildHostSpec,
-  getGcpAcceleratorImage,
-} from "@cocalc/server/cloud/host-util";
 import { getHostOwnerBaySshIdentity } from "@cocalc/server/cloud/ssh-key";
-import { managedVmSshHostIdentityScript } from "./ssh-host-identity";
-import {
-  gcpCpuCountForMachineType,
-  gcpMemoryGiBForMachineType,
-} from "@cocalc/util/project-host-pricing";
 import { getComputeVmConfig, type ComputeVmConfig } from "./config";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
-import { assertComputeVmSecurity } from "./security";
-import { regionFromComputeZone } from "./placement";
-import { getComputeVolumeById } from "./volume-db";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import {
-  managedComputeVmProviderPrefix,
   managedComputeVmResourceBelongsToEnvironment,
   computeResourceIsOwned,
   computeDeploymentNamespace,
 } from "./resource-names";
+import {
+  getComputeProviderAdapter,
+  listComputeProviderAdapters,
+  type OrphanProviderResource,
+  type ProviderInventoryAddress,
+  type ProviderInventoryDisk,
+  type ProviderInventoryInstance,
+} from "./providers";
 
-const gcpProvider = new GcpProvider();
-const nebiusProvider = new NebiusProvider();
+// Provider-specific helpers that callers and tests import from here.
+export {
+  gcpInstanceIdForEgress,
+  getProviderComputeRegions,
+  regionalComputeSubnetworks,
+  requireProviderComputeSubnetwork,
+} from "./providers/gcp";
+export {
+  getNebiusComputeCapacityAdvice,
+  mergeManagedNebiusSpec,
+  nebiusInstanceReplacementReason,
+  nebiusManagedSshKeySyncArgs,
+  nebiusSpotSpecMetadata,
+  quoteNebiusComputeSpotPrice,
+} from "./providers/nebius";
+
 const execFileAsync = promisify(execFile);
-let networkSecurityCheck: { key: string; checked_at: number } | undefined;
-let nebiusSecurityGroupCheck:
-  | { key: string; checked_at: number; security_group_id: string }
-  | undefined;
-let subnetInventoryCache:
-  | {
-      key: string;
-      checked_at: number;
-      subnets: Map<string, string>;
-    }
-  | undefined;
-const NETWORK_CACHE_MS = 60_000;
-const NEBIUS_CAPACITY_CACHE_MS = 60_000;
-let nebiusCapacityCache:
-  | { project_id: string; checked_at: number; advice: NebiusCapacityAdvice[] }
-  | undefined;
-const nebiusCapacityRequests = new Map<
-  string,
-  Promise<NebiusCapacityAdvice[]>
->();
-const REQUIRED_NON_PUBLIC_IPV4_RANGES = [
-  "0.0.0.0/8",
-  "10.0.0.0/8",
-  "100.64.0.0/10",
-  "127.0.0.0/8",
-  "169.254.0.0/16",
-  "172.16.0.0/12",
-  "192.0.0.0/24",
-  "192.0.2.0/24",
-  "192.88.99.0/24",
-  "192.168.0.0/16",
-  "198.18.0.0/15",
-  "198.51.100.0/24",
-  "199.36.153.4/30",
-  "199.36.153.8/30",
-  "203.0.113.0/24",
-  "224.0.0.0/4",
-  "240.0.0.0/4",
-];
 
 export function isProviderNotFound(err: unknown): boolean {
   return /not found|was not found|code.?5|404/i.test(`${err}`);
@@ -116,388 +69,6 @@ export function providerComputeSshHost(
   return vm.public_ip || vm.public_hostname || undefined;
 }
 
-function requireGcpZone(resource: ComputeVmRow | ComputeVolumeRow): string {
-  if (resource.provider !== "gcp") {
-    throw new Error(
-      `managed compute resource '${resource.id}' is not a GCP resource`,
-    );
-  }
-  if (!resource.zone) {
-    throw new Error(
-      `managed compute GCP resource '${resource.id}' has no zone`,
-    );
-  }
-  return resource.zone;
-}
-
-function gcpClientOptions(config: ComputeVmConfig) {
-  if (!config.gcp_service_account_json || !config.gcp_project_id) {
-    throw new Error("managed compute GCP credentials are not configured");
-  }
-  return {
-    options: { credentials: JSON.parse(config.gcp_service_account_json) },
-    project: config.gcp_project_id,
-  };
-}
-
-async function waitForRegionalOperation(opts: {
-  response: any;
-  config: ComputeVmConfig;
-  region: string;
-}) {
-  let operation = opts.response?.latestResponse ?? opts.response;
-  if (!operation?.name) return;
-  const { options, project } = gcpClientOptions(opts.config);
-  const client = new RegionOperationsClient(options);
-  while (`${operation.status ?? ""}` !== "DONE") {
-    [operation] = await client.wait({
-      operation: operation.name,
-      project,
-      region: opts.region,
-    });
-  }
-  if (operation.error?.errors?.length) {
-    throw new Error(
-      `GCP regional operation failed: ${JSON.stringify(operation.error.errors)}`,
-    );
-  }
-}
-
-async function waitForZonalOperation(opts: {
-  response: any;
-  config: ComputeVmConfig;
-  zone: string;
-}) {
-  let operation = opts.response?.latestResponse ?? opts.response;
-  if (!operation?.name) return;
-  const { options, project } = gcpClientOptions(opts.config);
-  const client = new ZoneOperationsClient(options);
-  while (`${operation.status ?? ""}` !== "DONE") {
-    [operation] = await client.wait({
-      operation: operation.name,
-      project,
-      zone: opts.zone,
-    });
-  }
-  if (operation.error?.errors?.length) {
-    throw new Error(
-      `GCP zonal operation failed: ${JSON.stringify(operation.error.errors)}`,
-    );
-  }
-}
-
-function includesRanges(rule: any, expected: string[]): boolean {
-  const actual = new Set((rule.destinationRanges ?? []).map(String));
-  return expected.every((range) => actual.has(range));
-}
-
-function hasExactRanges(actualValues: unknown, expected: string[]): boolean {
-  const actual = Array.isArray(actualValues)
-    ? new Set(actualValues.map(String))
-    : new Set<string>();
-  return (
-    actual.size === expected.length &&
-    expected.every((value) => actual.has(value))
-  );
-}
-
-function hasExactTcpPorts(rule: any, ports: string[]): boolean {
-  return (
-    Array.isArray(rule.allowed) &&
-    rule.allowed.length === 1 &&
-    `${rule.allowed[0]?.IPProtocol ?? ""}` === "tcp" &&
-    hasExactRanges(rule.allowed[0]?.ports, ports)
-  );
-}
-
-function allowsProtocol(rule: any, protocol: string, port?: string): boolean {
-  return (rule.allowed ?? []).some((entry: any) => {
-    if (`${entry.IPProtocol ?? ""}` !== protocol) return false;
-    return port == null || (entry.ports ?? []).map(String).includes(port);
-  });
-}
-
-function deniesAll(rule: any): boolean {
-  return (rule.denied ?? []).some(
-    (entry: any) => `${entry.IPProtocol ?? ""}` === "all",
-  );
-}
-
-function normalizeResourceUri(value: unknown): string {
-  return `${value ?? ""}`.replace(/^https:\/\/[^/]+\/compute\/v1\//, "");
-}
-
-function configuredNetworkName(config: ComputeVmConfig): string | undefined {
-  return config.gcp_network?.match(
-    /^projects\/[^/]+\/global\/networks\/([^/]+)$/,
-  )?.[1];
-}
-
-export function regionalComputeSubnetworks(
-  config: ComputeVmConfig,
-  observed: Array<{ regionPath?: string; subnet: any }>,
-): Map<string, string> {
-  if (!config.gcp_project_id || !config.gcp_network) {
-    throw new Error("managed compute dedicated GCP network is not configured");
-  }
-  const networkName = configuredNetworkName(config);
-  if (!networkName) {
-    throw new Error("managed compute GCP network URI is invalid");
-  }
-  const subnets = new Map<string, string>();
-  for (const { regionPath, subnet } of observed) {
-    if (normalizeResourceUri(subnet.network) !== config.gcp_network) continue;
-    if (subnet.purpose && subnet.purpose !== "PRIVATE") continue;
-    const region =
-      normalizeResourceUri(subnet.region).split("/").pop() ||
-      `${regionPath ?? ""}`.split("/").pop();
-    if (!region || subnet.name !== `${networkName}-${region}`) continue;
-    if (subnet.enableFlowLogs !== true && subnet.logConfig?.enable !== true) {
-      throw new Error(
-        `managed compute subnetwork '${subnet.name}' must have VPC Flow Logs enabled`,
-      );
-    }
-    if (subnets.has(region)) {
-      throw new Error(
-        `managed compute has multiple configured subnetworks in ${region}`,
-      );
-    }
-    subnets.set(
-      region,
-      `projects/${config.gcp_project_id}/regions/${region}/subnetworks/${subnet.name}`,
-    );
-  }
-  if (!subnets.size) {
-    throw new Error(
-      `managed compute network '${networkName}' has no flow-log-enabled regional subnetworks`,
-    );
-  }
-  return subnets;
-}
-
-async function discoverProviderComputeSubnetworks(
-  config: ComputeVmConfig,
-): Promise<Map<string, string> | undefined> {
-  if (config.staging_legacy_provider) return undefined;
-  if (
-    !config.gcp_service_account_json ||
-    !config.gcp_project_id ||
-    !config.gcp_network
-  ) {
-    throw new Error("managed compute dedicated GCP network is not configured");
-  }
-  if (!configuredNetworkName(config)) {
-    throw new Error("managed compute GCP network URI is invalid");
-  }
-  const key = `${config.gcp_project_id}:${config.gcp_network}`;
-  if (
-    subnetInventoryCache?.key === key &&
-    Date.now() - subnetInventoryCache.checked_at < NETWORK_CACHE_MS
-  ) {
-    return new Map(subnetInventoryCache.subnets);
-  }
-  const client = new SubnetworksClient({
-    credentials: JSON.parse(config.gcp_service_account_json),
-  });
-  const observed: Array<{ regionPath?: string; subnet: any }> = [];
-  for await (const [regionPath, scoped] of client.aggregatedListAsync({
-    project: config.gcp_project_id,
-  })) {
-    for (const subnet of scoped.subnetworks ?? []) {
-      observed.push({ regionPath, subnet });
-    }
-  }
-  const subnets = regionalComputeSubnetworks(config, observed);
-  subnetInventoryCache = { key, checked_at: Date.now(), subnets };
-  return new Map(subnets);
-}
-
-export async function getProviderComputeRegions(): Promise<
-  Set<string> | undefined
-> {
-  const config = await getComputeVmConfig();
-  const subnets = await discoverProviderComputeSubnetworks(config);
-  return subnets == null ? undefined : new Set(subnets.keys());
-}
-
-export async function getNebiusComputeCapacityAdvice(): Promise<
-  NebiusCapacityAdvice[]
-> {
-  const settings = await getServerSettings();
-  const region = getNebiusRegionKeys(settings)[0];
-  if (!region) return [];
-  const { creds } = await context("nebius", region);
-  const cached = nebiusCapacityCache;
-  if (
-    cached &&
-    cached.project_id === creds.parentId &&
-    Date.now() - cached.checked_at < NEBIUS_CAPACITY_CACHE_MS
-  ) {
-    return cached.advice;
-  }
-  const pending = nebiusCapacityRequests.get(creds.parentId);
-  if (pending) return await pending;
-  const request = nebiusProvider.listCapacityAdvice(creds).then((advice) => {
-    nebiusCapacityCache = {
-      project_id: creds.parentId,
-      checked_at: Date.now(),
-      advice,
-    };
-    return advice;
-  });
-  nebiusCapacityRequests.set(creds.parentId, request);
-  try {
-    return await request;
-  } finally {
-    if (nebiusCapacityRequests.get(creds.parentId) === request) {
-      nebiusCapacityRequests.delete(creds.parentId);
-    }
-  }
-}
-
-export async function requireProviderComputeSubnetwork(
-  zone: string,
-): Promise<string | undefined> {
-  const config = await getComputeVmConfig();
-  const subnets = await discoverProviderComputeSubnetworks(config);
-  if (subnets == null) return undefined;
-  const region = regionFromComputeZone(zone);
-  const subnet = subnets.get(region);
-  if (!subnet) {
-    throw new Error(
-      `managed compute has no configured regional subnetwork for zone '${zone}'`,
-    );
-  }
-  return subnet;
-}
-
-async function assertProviderComputeNetworkSecurity(config: ComputeVmConfig) {
-  if (config.staging_legacy_provider) return;
-  if (
-    !config.gcp_service_account_json ||
-    !config.gcp_project_id ||
-    !config.gcp_network
-  ) {
-    throw new Error("managed compute dedicated GCP network is not configured");
-  }
-  const key = `${config.gcp_project_id}:${config.gcp_network}:${config.gcp_network_tag}`;
-  if (
-    networkSecurityCheck?.key === key &&
-    Date.now() - networkSecurityCheck.checked_at < 5 * 60_000
-  ) {
-    return;
-  }
-  const client = new FirewallsClient({
-    credentials: JSON.parse(config.gcp_service_account_json),
-  });
-  const rules = new Map<string, any>();
-  for await (const rule of client.listAsync({
-    project: config.gcp_project_id,
-  })) {
-    if (rule.name) rules.set(rule.name, rule);
-  }
-  const required = [
-    "cocalc-compute-ssh",
-    "cocalc-compute-https",
-    "cocalc-compute-metadata",
-    "cocalc-compute-deny-private",
-    "cocalc-compute-public-egress",
-  ];
-  for (const name of required) {
-    const rule = rules.get(name);
-    if (!rule || rule.disabled === true) {
-      throw new Error(
-        `managed compute firewall rule '${name}' is missing or disabled`,
-      );
-    }
-    if (!(rule.targetTags ?? []).includes(config.gcp_network_tag)) {
-      throw new Error(
-        `managed compute firewall rule '${name}' has the wrong target tag`,
-      );
-    }
-    if (normalizeResourceUri(rule.network) !== config.gcp_network) {
-      throw new Error(
-        `managed compute firewall rule '${name}' is on the wrong network`,
-      );
-    }
-  }
-  const deny = rules.get("cocalc-compute-deny-private");
-  const metadata = rules.get("cocalc-compute-metadata");
-  const publicEgress = rules.get("cocalc-compute-public-egress");
-  if (
-    deny.direction !== "EGRESS" ||
-    !deniesAll(deny) ||
-    !includesRanges(deny, REQUIRED_NON_PUBLIC_IPV4_RANGES)
-  ) {
-    throw new Error("managed compute private-egress deny rule is invalid");
-  }
-  if (
-    metadata.direction !== "EGRESS" ||
-    !allowsProtocol(metadata, "all") ||
-    !includesRanges(metadata, ["169.254.169.254/32"])
-  ) {
-    throw new Error("managed compute metadata egress rule is invalid");
-  }
-  if (
-    publicEgress.direction !== "EGRESS" ||
-    !allowsProtocol(publicEgress, "all") ||
-    !includesRanges(publicEgress, ["0.0.0.0/0"])
-  ) {
-    throw new Error("managed compute public-egress rule is invalid");
-  }
-  if (
-    Number(metadata.priority) >= Number(deny.priority) ||
-    Number(deny.priority) >= Number(publicEgress.priority)
-  ) {
-    throw new Error("managed compute egress firewall priorities are invalid");
-  }
-  const ssh = rules.get("cocalc-compute-ssh");
-  if (
-    ssh.direction !== "INGRESS" ||
-    !hasExactTcpPorts(ssh, ["22"]) ||
-    !hasExactRanges(ssh.sourceRanges, ["0.0.0.0/0"])
-  ) {
-    throw new Error("managed compute SSH ingress rule is invalid");
-  }
-  const https = rules.get("cocalc-compute-https");
-  if (
-    https.direction !== "INGRESS" ||
-    !hasExactTcpPorts(https, ["443"]) ||
-    !hasExactRanges(https.sourceRanges, ["0.0.0.0/0"])
-  ) {
-    throw new Error("managed compute HTTPS ingress rule is invalid");
-  }
-  for (const [name, rule] of rules) {
-    if (name === "cocalc-compute-ssh" || name === "cocalc-compute-https") {
-      continue;
-    }
-    if (
-      rule.direction === "INGRESS" &&
-      rule.disabled !== true &&
-      (rule.targetTags ?? []).includes(config.gcp_network_tag) &&
-      (rule.allowed ?? []).length > 0 &&
-      (!rule.sourceRanges?.length || rule.sourceRanges.includes("0.0.0.0/0"))
-    ) {
-      throw new Error(
-        `unexpected public ingress firewall rule '${name}' targets managed compute`,
-      );
-    }
-  }
-  networkSecurityCheck = { key, checked_at: Date.now() };
-}
-
-/** Max-price mode only (#684): a Nebius Spot instance is created with the
- * cap that its billed Spot rate was set from. Without one the provider
- * refuses to create it. */
-export function nebiusSpotSpecMetadata(
-  vm: Pick<ComputeVmRow, "metadata">,
-  pricingModel: string,
-): { spot_max_price_per_gpu_hour?: string } {
-  if (pricingModel !== "spot") return {};
-  const cap = vm.metadata?.billing?.nebius_spot?.max_price_per_gpu_hour;
-  return cap ? { spot_max_price_per_gpu_hour: `${cap}` } : {};
-}
-
 export function specFor(
   vm: ComputeVmRow,
   config: ComputeVmConfig,
@@ -505,19 +76,16 @@ export function specFor(
   pricingModel = vm.effective_pricing_model,
   volume?: ComputeVolumeRow,
 ): HostSpec {
+  const adapter = getComputeProviderAdapter(vm.provider);
   const operatingSystem = vm.operating_system ?? "linux";
   const cpu =
     Number(vm.cpu) ||
     Number(vm.metadata?.machine?.cpu) ||
-    (vm.provider === "gcp"
-      ? gcpCpuCountForMachineType(vm.machine_type)
-      : undefined);
+    adapter.machineCpuCount?.(vm.machine_type);
   const ramGb =
     Number(vm.ram_gb) ||
     Number(vm.metadata?.machine?.ram_gb) ||
-    (vm.provider === "gcp"
-      ? gcpMemoryGiBForMachineType(vm.machine_type)
-      : undefined);
+    adapter.machineMemoryGiB?.(vm.machine_type);
   if (!cpu || !ramGb) {
     throw new Error(`missing machine dimensions for '${vm.machine_type}'`);
   }
@@ -536,7 +104,7 @@ export function specFor(
       vm.gpu_type && vm.gpu_count > 0
         ? { type: vm.gpu_type, count: vm.gpu_count }
         : undefined,
-    tags: vm.provider === "gcp" ? [config.gcp_network_tag] : undefined,
+    tags: adapter.specTags(config),
     metadata: {
       ...vm.provider_spec,
       machine_type: vm.machine_type,
@@ -545,30 +113,7 @@ export function specFor(
       boot_disk_name: vm.boot_disk_id,
       boot_disk_provider_id: vm.metadata?.runtime?.diskIds?.boot,
       persistent_boot_disk: true,
-      ...(vm.provider === "gcp" && operatingSystem === "windows"
-        ? {
-            source_image_project: "windows-cloud",
-            source_image_family: "windows-2022",
-            instance_metadata: {
-              "enable-windows-ssh": "TRUE",
-              "sysprep-specialize-script-cmd":
-                "googet -noconfirm=true install google-compute-engine-ssh",
-              "windows-startup-script-ps1": managedWindowsVmBootstrapScript(vm),
-            },
-          }
-        : vm.provider === "gcp"
-          ? {
-              source_image_project: "ubuntu-os-cloud",
-              source_image_family:
-                vm.architecture === "arm64"
-                  ? "ubuntu-2404-lts-arm64"
-                  : "ubuntu-2404-lts-amd64",
-            }
-          : {
-              public_address_id: vm.public_address_id,
-              shared_disk_device_id: "home",
-              ...nebiusSpotSpecMetadata(vm, pricingModel),
-            }),
+      ...adapter.specMetadata(vm, pricingModel),
       ssh_user: vm.ssh_user,
       ssh_public_key: vm.ssh_public_key,
       ssh_public_keys: Array.from(
@@ -610,63 +155,12 @@ async function resolvedSpecFor(
   volume?: ComputeVolumeRow,
 ): Promise<HostSpec> {
   const managed = specFor(vm, config, subnetwork, pricingModel, volume);
-  if (vm.provider === "gcp") {
-    if (!managed.gpu) return managed;
-    const image = await getGcpAcceleratorImage(vm.machine_type, {
-      ubuntuVersion: 2404,
-    });
-    return {
-      ...managed,
-      metadata: {
-        ...(managed.metadata ?? {}),
-        source_image_project: image.project,
-        source_image_family: image.family,
-      },
-    };
-  }
-  const securityGroupId = await ensureNebiusManagedComputeSecurityGroup(
-    vm.region,
+  return await getComputeProviderAdapter(vm.provider).resolveSpec(
+    vm,
+    managed,
+    pricingModel,
+    volume,
   );
-  const base = await buildHostSpec({
-    id: vm.id,
-    name: vm.name,
-    region: vm.region,
-    metadata: {
-      machine: {
-        cloud: "nebius",
-        machine_type: vm.machine_type,
-        disk_gb: 0,
-        disk_type: "balanced",
-        shared_disk_gb: volume?.effective_size_gb,
-        shared_disk_type: volume?.disk_type,
-        gpu_type: vm.gpu_type ?? undefined,
-        gpu_count: vm.gpu_count,
-        metadata: {
-          ...vm.provider_spec,
-          ssh_user: "user",
-          architecture: vm.architecture,
-        },
-      },
-      pricing_model: pricingModel,
-    },
-  });
-  return mergeManagedNebiusSpec(base, managed, securityGroupId);
-}
-
-export function mergeManagedNebiusSpec(
-  base: HostSpec,
-  managed: HostSpec,
-  securityGroupId: string,
-): HostSpec {
-  return {
-    ...base,
-    ...managed,
-    metadata: {
-      ...(base.metadata ?? {}),
-      ...(managed.metadata ?? {}),
-      security_group_ids: [securityGroupId],
-    },
-  };
 }
 
 export function managedVmBootstrapScript(
@@ -689,56 +183,12 @@ export function managedVmBootstrapScript(
     ),
   ).join("\n");
   const encodedKeys = Buffer.from(`${keys}\n`, "utf8").toString("base64");
-  const nebiusKeyRestore =
-    vm.provider === "nebius"
-      ? `install -d -m 0755 /var/lib/cocalc-managed-vm
-printf '%s' '${encodedKeys}' | base64 -d >/var/lib/cocalc-managed-vm/authorized_keys
-chmod 0600 /var/lib/cocalc-managed-vm/authorized_keys
-cat >/usr/local/sbin/cocalc-restore-managed-ssh-keys <<'EOF'
-#!/bin/bash
-set -euo pipefail
-test -f /var/lib/cocalc-managed-vm/authorized_keys || exit 0
-install -d -m 0700 -o user -g user /home/user/.ssh
-install -m 0600 -o user -g user /var/lib/cocalc-managed-vm/authorized_keys /home/user/.ssh/authorized_keys
-EOF
-chmod 0755 /usr/local/sbin/cocalc-restore-managed-ssh-keys
-cat >/etc/systemd/system/cocalc-restore-managed-ssh-keys.service <<'EOF'
-[Unit]
-Description=Restore CoCalc managed SSH keys
-After=local-fs.target
-Before=ssh.service sshd.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/cocalc-restore-managed-ssh-keys
-
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl daemon-reload
-systemctl enable cocalc-restore-managed-ssh-keys.service
-/usr/local/sbin/cocalc-restore-managed-ssh-keys
-`
-      : `printf '%s' '${encodedKeys}' | base64 -d >/home/user/.ssh/authorized_keys
-chown user:user /home/user/.ssh/authorized_keys
-chmod 0600 /home/user/.ssh/authorized_keys
-`;
+  const adapter = getComputeProviderAdapter(vm.provider);
+  const sshKeyInstall = adapter.bootstrapSshKeysScript(encodedKeys);
   const volumeDevice = volume
-    ? vm.provider === "gcp"
-      ? `/dev/disk/by-id/google-${volume.provider_disk_id}`
-      : "/dev/disk/by-id/virtio-home"
+    ? adapter.homeVolumeDevicePath(volume)
     : undefined;
-  const preserveSshHostIdentity =
-    vm.provider === "nebius"
-      ? `${managedVmSshHostIdentityScript()}
-/usr/sbin/sshd -t
-if systemctl is-active --quiet ssh.service; then
-  systemctl reload ssh.service
-elif systemctl is-active --quiet sshd.service; then
-  systemctl reload sshd.service
-fi
-`
-      : "";
+  const preserveSshHostIdentity = adapter.bootstrapSshHostIdentityScript();
   const volumeSetup = volume
     ? `device=${volumeDevice}
 for _ in $(seq 1 60); do
@@ -838,7 +288,7 @@ fi
 
 ${volumeSetup}
 install -d -m 0700 -o user -g user /home/user/.ssh
-${nebiusKeyRestore}
+${sshKeyInstall}
 ${preserveSshHostIdentity}
 install -d -m 0755 /var/lib/cocalc-managed-vm /run/cocalc-managed-vm
 printf '%s\n' '${vm.bootstrap_revision}' >/var/lib/cocalc-managed-vm/bootstrap-ready
@@ -935,14 +385,15 @@ export function providerInstanceIdIsProvisional(
 ): boolean {
   const providerInstanceName = vm.metadata?.provider_instance_name;
   return (
-    vm.provider === "nebius" &&
+    getComputeProviderAdapter(vm.provider).capabilities
+      .provisionalInstanceIds &&
     typeof providerInstanceName === "string" &&
     providerInstanceName.length > 0 &&
     vm.provider_instance_id === providerInstanceName
   );
 }
 
-function runtimeFor(vm: ComputeVmRow): HostRuntime {
+export function runtimeFor(vm: ComputeVmRow): HostRuntime {
   return {
     provider: vm.provider,
     instance_id: vm.provider_instance_id,
@@ -962,56 +413,16 @@ function runtimeFor(vm: ComputeVmRow): HostRuntime {
       ssh_user: vm.ssh_user,
       public_address_id: vm.public_address_id,
       provisional_instance_id: providerInstanceIdIsProvisional(vm),
-      // a Spot start under any other cap than the billed one is refused
-      ...(vm.provider === "nebius" && vm.effective_pricing_model === "spot"
-        ? {
-            expected_spot_max_price_per_gpu_hour:
-              vm.metadata?.billing?.nebius_spot?.max_price_per_gpu_hour,
-          }
-        : {}),
+      ...getComputeProviderAdapter(vm.provider).runtimeMetadata(vm),
     },
   };
 }
 
 async function context(
-  providerId: ComputeVmRow["provider"] | ComputeVolumeRow["provider"] = "gcp",
+  providerId: ComputeVmRow["provider"] | ComputeVolumeRow["provider"],
   region?: string,
 ) {
-  const config = await getComputeVmConfig();
-  if (providerId === "nebius") {
-    const { creds } = await getProviderContext("nebius", { region });
-    return { config, creds };
-  }
-  if (config.gcp_service_account_json) {
-    return {
-      config,
-      creds: {
-        service_account_json: config.gcp_service_account_json,
-        // Production intentionally resolves to the legacy "cocalc-vm"
-        // prefix so existing provider resources keep their original names.
-        prefix: managedComputeVmProviderPrefix(config.environment).replace(
-          /-$/,
-          "",
-        ),
-      },
-    };
-  }
-  if (config.staging_legacy_provider) {
-    const { creds } = await getProviderContext("gcp");
-    return { config, creds };
-  }
-  throw new Error(
-    "managed compute VM provider credentials are not configured for this environment",
-  );
-}
-
-/** Nebius's live spot price for a dedicated VM's cap (#684). */
-export async function quoteNebiusComputeSpotPrice(opts: {
-  region: string;
-  platform: string;
-}) {
-  const { creds } = await context("nebius", opts.region);
-  return await nebiusProvider.quoteSpotPrice(creds, opts);
+  return await getComputeProviderAdapter(providerId).getContext(region);
 }
 
 /** For a Nebius Spot VM that the provider stopped: its cap when the stop was
@@ -1019,41 +430,11 @@ export async function quoteNebiusComputeSpotPrice(opts: {
 export async function nebiusComputeSpotPriceStopCap(
   vm: ComputeVmRow,
 ): Promise<string | undefined> {
-  if (vm.provider !== "nebius" || vm.effective_pricing_model !== "spot") {
+  const adapter = getComputeProviderAdapter(vm.provider);
+  if (!adapter.spotPriceStopCap || vm.effective_pricing_model !== "spot") {
     return undefined;
   }
-  const { creds } = await context("nebius", vm.region);
-  return await nebiusProvider.spotPriceStopCap(runtimeFor(vm), creds);
-}
-
-/** Why a stopped Nebius instance no longer matches its VM and must be
- * replaced before it starts (its disks and address are kept): Nebius can't
- * change an instance's preset, platform or pricing in place. Undefined when
- * it matches. */
-export function nebiusInstanceReplacementReason(
-  vm: Pick<
-    ComputeVmRow,
-    | "provider"
-    | "machine_type"
-    | "provider_spec"
-    | "effective_pricing_model"
-    | "metadata"
-  >,
-  observed: { machine_type?: string; platform?: string; spot_cap?: string },
-): string | undefined {
-  if (vm.provider !== "nebius") return undefined;
-  if (observed.machine_type && observed.machine_type !== vm.machine_type) {
-    return "machine_type";
-  }
-  const platform = vm.provider_spec?.platform;
-  if (observed.platform && platform && observed.platform !== platform) {
-    return "platform";
-  }
-  if (vm.effective_pricing_model === "spot") {
-    const billed = vm.metadata?.billing?.nebius_spot?.max_price_per_gpu_hour;
-    if (!billed || observed.spot_cap !== `${billed}`) return "spot_cap";
-  }
-  return undefined;
+  return await adapter.spotPriceStopCap(vm);
 }
 
 /** nebiusInstanceReplacementReason for an observed instance, reading its
@@ -1062,42 +443,9 @@ export async function nebiusComputeInstanceReplacementReason(
   vm: ComputeVmRow,
   instance: { metadata?: Record<string, any> } | undefined,
 ): Promise<string | undefined> {
-  if (vm.provider !== "nebius" || !instance) return undefined;
-  const metadata = instance.metadata ?? {};
-  let spotCap: string | undefined;
-  if (
-    vm.effective_pricing_model === "spot" &&
-    metadata.spot_pricing_policy_id
-  ) {
-    const { creds } = await context("nebius", vm.region);
-    spotCap = await nebiusProvider.spotPolicyCap(
-      `${metadata.spot_pricing_policy_id}`,
-      creds,
-    );
-  }
-  return nebiusInstanceReplacementReason(vm, {
-    machine_type: metadata.machine_type,
-    platform: metadata.platform,
-    spot_cap: spotCap,
-  });
-}
-
-async function ensureNebiusManagedComputeSecurityGroup(region: string) {
-  const { creds } = await context("nebius", region);
-  const securityKey = `${creds.parentId ?? ""}:${creds.subnetId ?? ""}`;
-  if (
-    !nebiusSecurityGroupCheck ||
-    nebiusSecurityGroupCheck.key !== securityKey ||
-    Date.now() - nebiusSecurityGroupCheck.checked_at > NETWORK_CACHE_MS
-  ) {
-    nebiusSecurityGroupCheck = {
-      key: securityKey,
-      checked_at: Date.now(),
-      security_group_id:
-        await nebiusProvider.ensureManagedComputeSecurityGroup(creds),
-    };
-  }
-  return nebiusSecurityGroupCheck.security_group_id;
+  const adapter = getComputeProviderAdapter(vm.provider);
+  if (!adapter.instanceReplacementReason || !instance) return undefined;
+  return await adapter.instanceReplacementReason(vm, instance);
 }
 
 export async function getProviderComputePublicEgressBytes(opts: {
@@ -1105,94 +453,18 @@ export async function getProviderComputePublicEgressBytes(opts: {
   start: Date;
   end: Date;
 }): Promise<number> {
-  if (opts.vm.provider === "nebius") return 0;
-  const instanceId = gcpInstanceIdForEgress(opts.vm);
-  if (instanceId == null) return 0;
-  const config = await getComputeVmConfig();
-  if (!config.gcp_service_account_json || !config.gcp_project_id) {
-    throw new Error(
-      "managed compute egress metering credentials are not configured",
-    );
-  }
-  const auth = new GoogleAuth({
-    credentials: JSON.parse(config.gcp_service_account_json),
-    scopes: ["https://www.googleapis.com/auth/monitoring.read"],
-  });
-  const client = await auth.getClient();
-  const token = await client.getAccessToken();
-  const headers = { Authorization: `Bearer ${token.token ?? token}` };
-  let pageToken = "";
-  let bytes = 0;
-  do {
-    const url = new URL(
-      `https://monitoring.googleapis.com/v3/projects/${config.gcp_project_id}/timeSeries`,
-    );
-    url.searchParams.set(
-      "filter",
-      [
-        'metric.type="networking.googleapis.com/vm_flow/egress_bytes_count"',
-        `resource.labels.instance_id="${instanceId}"`,
-        'metric.labels.remote_location_type="EXTERNAL"',
-      ].join(" AND "),
-    );
-    url.searchParams.set("interval.startTime", opts.start.toISOString());
-    url.searchParams.set("interval.endTime", opts.end.toISOString());
-    url.searchParams.set("view", "FULL");
-    url.searchParams.set("pageSize", "1000");
-    if (pageToken) url.searchParams.set("pageToken", pageToken);
-    const response = await fetch(url, { headers });
-    if (!response.ok) {
-      throw new Error(
-        `failed to query managed compute public egress: HTTP ${response.status} ${await response.text()}`,
-      );
-    }
-    const payload: any = await response.json();
-    for (const series of payload.timeSeries ?? []) {
-      for (const point of series.points ?? []) {
-        const value = Number(
-          point?.value?.int64Value ?? point?.value?.doubleValue ?? 0,
-        );
-        if (Number.isFinite(value) && value > 0) bytes += value;
-      }
-    }
-    pageToken = `${payload.nextPageToken ?? ""}`;
-  } while (pageToken);
-  return Math.floor(bytes);
-}
-
-export function gcpInstanceIdForEgress(vm: ComputeVmRow): string | undefined {
-  const instanceId = `${vm.metadata?.runtime?.gcp_instance_id ?? ""}`.trim();
-  if (instanceId) return instanceId;
-  if (vm.deleted_at && !vm.ready_at) return undefined;
-  throw new Error(`compute VM '${vm.id}' has no GCP numeric instance id`);
+  return await getComputeProviderAdapter(opts.vm.provider).publicEgressBytes(
+    opts,
+  );
 }
 
 export async function listProviderComputeInventory(opts: {
   vms: ComputeVmRow[];
   volumes: ComputeVolumeRow[];
 }) {
-  const instances: Array<{
-    provider: "gcp" | "nebius";
-    instance_id: string;
-    name?: string;
-    status?: string;
-    region?: string;
-    zone?: string;
-  }> = [];
-  const disks: Array<{
-    provider: "gcp" | "nebius";
-    name: string;
-    id?: string;
-    region?: string;
-    zone?: string;
-  }> = [];
-  const addresses: Array<{
-    provider: "gcp" | "nebius";
-    id: string;
-    name?: string;
-    ip?: string;
-    region?: string;
-  }> = [];
+  const instances: ProviderInventoryInstance[] = [];
+  const disks: ProviderInventoryDisk[] = [];
+  const addresses: ProviderInventoryAddress[] = [];
   const providers = new Set([
     ...opts.vms.map(({ provider }) => provider),
     ...opts.volumes.map(({ provider }) => provider),
@@ -1220,123 +492,29 @@ export async function listProviderComputeInventory(opts: {
     expectedDiskNames.has(`${name ?? ""}`) ||
     computeResourceIsOwned(name, config.environment) ||
     computeResourceIsOwned(name, config.environment, "vol");
+  const includeAddress = ({ name, id }: { name?: string; id: string }) =>
+    computeResourceIsOwned(name, config.environment) ||
+    expectedAddressIds.has(id);
   let disks_observed = false;
   let addresses_observed = false;
-  if (
-    providers.has("gcp") &&
-    config.gcp_service_account_json &&
-    config.gcp_project_id
-  ) {
-    const { creds } = await context("gcp");
-    for (const instance of await gcpProvider.listInstances(creds, {
-      namePrefix: "cocalc-",
-    })) {
-      if (!includeVmName(instance.name)) continue;
-      instances.push({
-        provider: "gcp",
-        instance_id: instance.instance_id,
-        name: instance.name,
-        status: instance.status,
-        zone: instance.zone,
-      });
-    }
-    const client = new DisksClient({
-      credentials: JSON.parse(config.gcp_service_account_json),
+  for (const adapter of listComputeProviderAdapters()) {
+    const observed = await adapter.listInventory({
+      vms: opts.vms,
+      volumes: opts.volumes,
+      providers,
+      config,
+      includeVmName,
+      includeDiskName,
+      includeAddress,
     });
-    for await (const [zonePath, scoped] of client.aggregatedListAsync({
-      project: config.gcp_project_id,
-    })) {
-      const zone = `${zonePath ?? ""}`.split("/").pop();
-      for (const disk of scoped.disks ?? []) {
-        if (includeDiskName(disk.name ?? undefined)) {
-          disks.push({
-            provider: "gcp",
-            id: `${disk.name}`,
-            name: `${disk.name}`,
-            zone,
-          });
-        }
-      }
+    if (!observed) continue;
+    instances.push(...observed.instances);
+    disks.push(...observed.disks);
+    addresses.push(...observed.addresses);
+    if (observed.observed) {
+      disks_observed = true;
+      addresses_observed = true;
     }
-    disks_observed = true;
-    const addressClient = new AddressesClient({
-      credentials: JSON.parse(config.gcp_service_account_json),
-    });
-    for await (const [regionPath, scoped] of addressClient.aggregatedListAsync({
-      project: config.gcp_project_id,
-    })) {
-      const region = `${regionPath ?? ""}`.split("/").pop();
-      for (const address of scoped.addresses ?? []) {
-        if (
-          computeResourceIsOwned(address.name, config.environment) ||
-          expectedAddressIds.has(`${address.name ?? ""}`)
-        ) {
-          addresses.push({
-            provider: "gcp",
-            id: `${address.name}`,
-            name: `${address.name}`,
-            ip: address.address ?? undefined,
-            region,
-          });
-        }
-      }
-    }
-    addresses_observed = true;
-  }
-  const settings = await getServerSettings();
-  const nebiusRegions = new Set([
-    ...getNebiusRegionKeys(settings),
-    ...opts.vms
-      .filter(({ provider }) => provider === "nebius")
-      .map(({ region }) => region),
-    ...opts.volumes
-      .filter(({ provider }) => provider === "nebius")
-      .map(({ region }) => region),
-  ]);
-  for (const region of nebiusRegions) {
-    const { creds } = await context("nebius", region);
-    for (const instance of await nebiusProvider.listInstances(creds, {
-      namePrefix: "cocalc-",
-    })) {
-      if (!includeVmName(instance.name)) continue;
-      instances.push({
-        provider: "nebius",
-        instance_id: instance.instance_id,
-        name: instance.name,
-        status: instance.status,
-        region,
-      });
-    }
-    for (const disk of await nebiusProvider.listPersistentDisks(creds, {
-      namePrefix: "cocalc-",
-    })) {
-      if (!includeDiskName(disk.name)) continue;
-      disks.push({
-        provider: "nebius",
-        id: disk.id,
-        name: disk.name,
-        region,
-      });
-    }
-    for (const address of await nebiusProvider.listPublicAddresses(creds, {
-      namePrefix: "cocalc-",
-    })) {
-      if (
-        !computeResourceIsOwned(address.name, config.environment) &&
-        !expectedAddressIds.has(address.id)
-      ) {
-        continue;
-      }
-      addresses.push({
-        provider: "nebius",
-        id: address.id,
-        name: address.name,
-        ip: address.ip,
-        region,
-      });
-    }
-    disks_observed = true;
-    addresses_observed = true;
   }
   return {
     instances,
@@ -1346,14 +524,6 @@ export async function listProviderComputeInventory(opts: {
     addresses_observed,
   };
 }
-
-type OrphanProviderResource = {
-  provider: "gcp" | "nebius";
-  resource_id: string;
-  resource_name?: string;
-  region?: string;
-  zone?: string;
-};
 
 async function assertOrphanOwnership(
   resource: OrphanProviderResource,
@@ -1383,7 +553,7 @@ export async function stopOrphanProviderComputeInstance(
 ): Promise<void> {
   await assertOrphanOwnership(resource);
   const { creds } = await context(resource.provider, resource.region);
-  const provider = resource.provider === "gcp" ? gcpProvider : nebiusProvider;
+  const provider = getComputeProviderAdapter(resource.provider).cloud;
   try {
     await provider.stopHost(orphanRuntime(resource), creds);
   } catch (err) {
@@ -1401,7 +571,7 @@ export async function deleteOrphanProviderComputeInstance(
 ): Promise<void> {
   await assertOrphanOwnership(resource);
   const { creds } = await context(resource.provider, resource.region);
-  const provider = resource.provider === "gcp" ? gcpProvider : nebiusProvider;
+  const provider = getComputeProviderAdapter(resource.provider).cloud;
   try {
     await provider.deleteHost(orphanRuntime(resource), creds, {
       preserveDataDisk: true,
@@ -1415,28 +585,9 @@ export async function deleteOrphanProviderComputeAddress(
   resource: OrphanProviderResource,
 ): Promise<void> {
   await assertOrphanOwnership(resource);
-  if (resource.provider === "nebius") {
-    const { creds } = await context("nebius", resource.region);
-    await nebiusProvider.releasePublicAddress(resource.resource_id, creds);
-    return;
-  }
-  if (!resource.region) throw new Error("orphan GCP address has no region");
-  const config = await getComputeVmConfig();
-  const { options, project } = gcpClientOptions(config);
-  try {
-    const [operation] = await new AddressesClient(options).delete({
-      project,
-      region: resource.region,
-      address: resource.resource_name ?? resource.resource_id,
-    });
-    await waitForRegionalOperation({
-      response: operation,
-      config,
-      region: resource.region,
-    });
-  } catch (err) {
-    if (!isProviderNotFound(err)) throw err;
-  }
+  await getComputeProviderAdapter(resource.provider).deleteOrphanAddress(
+    resource,
+  );
 }
 
 export async function deleteOrphanProviderComputeBootDisk(
@@ -1448,201 +599,29 @@ export async function deleteOrphanProviderComputeBootDisk(
   if (!managedComputeVmResourceBelongsToEnvironment(name, config.environment)) {
     throw new Error("refusing to automatically delete a non-boot VM disk");
   }
-  if (resource.provider === "nebius") {
-    const { creds } = await context("nebius", resource.region);
-    await nebiusProvider.deletePersistentDisk({ name }, creds);
-    return;
-  }
-  if (!resource.zone) throw new Error("orphan GCP boot disk has no zone");
-  const { options, project } = gcpClientOptions(config);
-  try {
-    const [operation] = await new DisksClient(options).delete({
-      project,
-      zone: resource.zone,
-      disk: name,
-    });
-    await waitForZonalOperation({
-      response: operation,
-      config,
-      zone: resource.zone,
-    });
-  } catch (err) {
-    if (!isProviderNotFound(err)) throw err;
-  }
-}
-
-function gcpPublicAddressName(vm: ComputeVmRow): string {
-  return (
-    `${vm.public_address_id ?? ""}`.trim() ||
-    `${vm.metadata?.provider_instance_name ?? vm.provider_instance_id}-ip`.slice(
-      0,
-      63,
-    )
+  await getComputeProviderAdapter(resource.provider).deleteOrphanBootDisk(
+    resource,
+    config,
+    name,
   );
 }
 
 export async function ensureProviderComputePublicAddress(
   vm: ComputeVmRow,
 ): Promise<{ id: string; ip: string }> {
-  if (vm.provider === "nebius") {
-    const { creds } = await context("nebius", vm.region);
-    return await nebiusProvider.ensurePublicAddress(
-      {
-        id: vm.public_address_id ?? undefined,
-        name: `${vm.metadata?.provider_instance_name ?? vm.provider_instance_id}-ip`,
-      },
-      creds,
-    );
-  }
-  const config = await getComputeVmConfig();
-  const { options, project } = gcpClientOptions(config);
-  const client = new AddressesClient(options);
-  const id = gcpPublicAddressName(vm);
-  let address: any;
-  try {
-    [address] = await client.get({ project, region: vm.region, address: id });
-  } catch (err) {
-    if (!isProviderNotFound(err)) throw err;
-    const [operation] = await client.insert({
-      project,
-      region: vm.region,
-      addressResource: {
-        name: id,
-        addressType: "EXTERNAL",
-        networkTier: "STANDARD",
-        labels: {
-          ...(computeDeploymentNamespace()
-            ? { "cocalc-bay-deployment": computeDeploymentNamespace()! }
-            : {}),
-          "managed-by": "cocalc-compute",
-          "logical-vm": vm.id.replaceAll("-", "").slice(0, 40),
-          owner: vm.owner_account_id.replaceAll("-", "").slice(0, 40),
-          environment: config.environment,
-        },
-      },
-    });
-    await waitForRegionalOperation({
-      response: operation,
-      config,
-      region: vm.region,
-    });
-    [address] = await client.get({ project, region: vm.region, address: id });
-  }
-  const ip = `${address?.address ?? ""}`.trim();
-  if (!ip) throw new Error(`GCP address '${id}' has no IPv4 value`);
-  if (`${address?.networkTier ?? ""}` !== "STANDARD") {
-    throw new Error(`GCP address '${id}' is not Standard Tier`);
-  }
-  return { id, ip };
+  return await getComputeProviderAdapter(vm.provider).ensurePublicAddress(vm);
 }
 
 export async function ensureProviderComputePublicAddressAttached(
   vm: ComputeVmRow,
 ): Promise<void> {
-  if (vm.provider !== "gcp") {
-    // Nebius binds the preallocated address in the immutable instance spec.
-    return;
-  }
-  if (!vm.public_ip) throw new Error("managed compute public IP is missing");
-  if (!vm.zone) throw new Error("GCP managed compute VM zone is missing");
-  const config = await getComputeVmConfig();
-  const { options, project } = gcpClientOptions(config);
-  const client = new InstancesClient(options);
-  let instance: any;
-  try {
-    [instance] = await client.get({
-      project,
-      zone: vm.zone,
-      instance: vm.provider_instance_id,
-    });
-  } catch (err) {
-    if (isProviderNotFound(err)) return;
-    throw err;
-  }
-  const nic = instance?.networkInterfaces?.[0];
-  const access = nic?.accessConfigs?.[0];
-  if (`${access?.natIP ?? ""}` === vm.public_ip) return;
-  if (access?.name) {
-    const [operation] = await client.deleteAccessConfig({
-      project,
-      zone: vm.zone,
-      instance: vm.provider_instance_id,
-      networkInterface: `${nic?.name ?? "nic0"}`,
-      accessConfig: `${access.name}`,
-    });
-    await waitForZonalOperation({ response: operation, config, zone: vm.zone });
-  }
-  const [operation] = await client.addAccessConfig({
-    project,
-    zone: vm.zone,
-    instance: vm.provider_instance_id,
-    networkInterface: `${nic?.name ?? "nic0"}`,
-    accessConfigResource: {
-      name: "External NAT",
-      type: "ONE_TO_ONE_NAT",
-      networkTier: "STANDARD",
-      natIP: vm.public_ip,
-    },
-  });
-  await waitForZonalOperation({ response: operation, config, zone: vm.zone });
+  await getComputeProviderAdapter(vm.provider).ensurePublicAddressAttached(vm);
 }
 
 export async function releaseProviderComputePublicAddress(
   vm: ComputeVmRow,
 ): Promise<void> {
-  if (vm.provider === "nebius") {
-    if (!vm.public_address_id) return;
-    const { creds } = await context("nebius", vm.region);
-    await nebiusProvider.releasePublicAddress(vm.public_address_id, creds);
-    return;
-  }
-  const config = await getComputeVmConfig();
-  const { options, project } = gcpClientOptions(config);
-  if (vm.zone) {
-    const instances = new InstancesClient(options);
-    try {
-      const [instance] = await instances.get({
-        project,
-        zone: vm.zone,
-        instance: vm.provider_instance_id,
-      });
-      const nic = instance?.networkInterfaces?.[0];
-      const access = nic?.accessConfigs?.[0];
-      if (access?.name) {
-        const [operation] = await instances.deleteAccessConfig({
-          project,
-          zone: vm.zone,
-          instance: vm.provider_instance_id,
-          networkInterface: `${nic?.name ?? "nic0"}`,
-          accessConfig: `${access.name}`,
-        });
-        await waitForZonalOperation({
-          response: operation,
-          config,
-          zone: vm.zone,
-        });
-      }
-    } catch (err) {
-      if (!isProviderNotFound(err)) throw err;
-    }
-  }
-  const id = `${vm.public_address_id ?? ""}`.trim();
-  if (!id) return;
-  const addresses = new AddressesClient(options);
-  try {
-    const [operation] = await addresses.delete({
-      project,
-      region: vm.region,
-      address: id,
-    });
-    await waitForRegionalOperation({
-      response: operation,
-      config,
-      region: vm.region,
-    });
-  } catch (err) {
-    if (!isProviderNotFound(err)) throw err;
-  }
+  await getComputeProviderAdapter(vm.provider).releasePublicAddress(vm);
 }
 
 export async function createProviderComputeVm(
@@ -1650,7 +629,7 @@ export async function createProviderComputeVm(
   volume?: ComputeVolumeRow,
 ) {
   const { config, creds } = await context(vm.provider, vm.region);
-  const selectedProvider = vm.provider === "gcp" ? gcpProvider : nebiusProvider;
+  const adapter = getComputeProviderAdapter(vm.provider);
   const controller = await getHostOwnerBaySshIdentity();
   const providerVm: ComputeVmRow = {
     ...vm,
@@ -1664,14 +643,9 @@ export async function createProviderComputeVm(
       ),
     },
   };
-  const subnetwork =
-    vm.provider === "gcp"
-      ? await requireProviderComputeSubnetwork(requireGcpZone(vm))
-      : undefined;
-  if (vm.provider === "gcp") {
-    await assertProviderComputeNetworkSecurity(config);
-  }
-  return await selectedProvider.createHost(
+  const subnetwork = await adapter.resolveSubnetwork(vm);
+  await adapter.assertNetworkSecurity(config);
+  return await adapter.cloud.createHost(
     await resolvedSpecFor(providerVm, config, subnetwork, undefined, volume),
     creds,
   );
@@ -1679,153 +653,34 @@ export async function createProviderComputeVm(
 
 export async function startProviderComputeVm(vm: ComputeVmRow) {
   const { creds } = await context(vm.provider, vm.region);
-  await (vm.provider === "gcp" ? gcpProvider : nebiusProvider).startHost(
+  await getComputeProviderAdapter(vm.provider).cloud.startHost(
     runtimeFor(vm),
     creds,
   );
 }
 
 export async function setProviderComputeMachineType(vm: ComputeVmRow) {
-  if (vm.provider !== "gcp") return;
-  const { creds } = await context("gcp", vm.region);
-  if (!gcpProvider.setMachineType) {
-    throw new Error("GCP machine type changes are unavailable");
-  }
-  await gcpProvider.setMachineType(runtimeFor(vm), vm.machine_type, creds);
+  const adapter = getComputeProviderAdapter(vm.provider);
+  if (!adapter.capabilities.machineTypeChangeInPlace || !adapter.setMachineType)
+    return;
+  const { creds } = await context(vm.provider, vm.region);
+  await adapter.setMachineType(runtimeFor(vm), vm.machine_type, creds);
 }
 
 export async function ensureProviderComputeSshAccess(vm: ComputeVmRow) {
   const { creds } = await context(vm.provider, vm.region);
   const controller = await getHostOwnerBaySshIdentity();
-  if ((vm.operating_system ?? "linux") === "windows") {
-    if (vm.provider !== "gcp") {
-      throw new Error("managed Windows compute currently requires GCP");
-    }
-    const providerVm: ComputeVmRow = {
-      ...vm,
-      metadata: {
-        ...vm.metadata,
-        ssh_public_keys: Array.from(
-          new Set([
-            ...(vm.metadata?.ssh_public_keys ?? []),
-            ...(vm.metadata?.project_ssh_public_keys ?? []),
-            controller.publicKey,
-          ]),
-        ),
-      },
-    };
-    const runtime = runtimeFor(providerVm);
-    runtime.metadata = {
-      ...(runtime.metadata ?? {}),
-      startup_script: managedWindowsVmBootstrapScript(providerVm),
-      startup_script_metadata_key: "windows-startup-script-ps1",
-    };
-    // Persist the same key set that is applied below. Otherwise the next boot
-    // would run stale instance metadata and overwrite authorized_keys.
-    await gcpProvider.ensureStartupScript(runtime, creds);
-    await runProviderComputeWindowsPowerShell(
-      providerVm,
-      managedWindowsSshKeysScript([
-        providerVm.ssh_public_key,
-        ...(providerVm.metadata?.ssh_public_keys ?? []),
-      ]),
-      controller,
-    );
-    return;
+  const adapter = getComputeProviderAdapter(vm.provider);
+  if (
+    (vm.operating_system ?? "linux") === "windows" &&
+    !adapter.capabilities.windowsSupported
+  ) {
+    throw new Error("managed Windows compute currently requires GCP");
   }
-  if (vm.provider === "nebius") {
-    const host = providerComputeSshHost(vm);
-    if (!host) throw new Error("managed compute VM has no SSH address");
-    const keys = Array.from(
-      new Set([
-        vm.ssh_public_key,
-        ...(vm.metadata?.ssh_public_keys ?? []),
-        ...(vm.metadata?.project_ssh_public_keys ?? []),
-        controller.publicKey,
-      ]),
-    )
-      .map((key) => `${key ?? ""}`.trim())
-      .filter(Boolean)
-      .join("\n");
-    const encoded = Buffer.from(`${keys}\n`).toString("base64");
-    await execFileAsync(
-      "ssh",
-      nebiusManagedSshKeySyncArgs({
-        privateKeyPath: controller.privateKeyPath,
-        host,
-        encoded,
-      }),
-      { timeout: 30_000 },
-    );
-    return;
-  }
-  const volume = vm.home_volume_id
-    ? await getComputeVolumeById(vm.home_volume_id)
-    : undefined;
-  if (vm.home_volume_id && !volume) {
-    throw new Error(
-      `managed compute home volume '${vm.home_volume_id}' not found`,
-    );
-  }
-  const providerVm: ComputeVmRow = {
-    ...vm,
-    metadata: {
-      ...vm.metadata,
-      ssh_public_keys: Array.from(
-        new Set([
-          ...(vm.metadata?.ssh_public_keys ?? []),
-          ...(vm.metadata?.project_ssh_public_keys ?? []),
-          controller.publicKey,
-        ]),
-      ),
-      replace_managed_ssh_keys: true,
-    },
-  };
-  const runtime = runtimeFor(providerVm);
-  runtime.metadata = {
-    ...(runtime.metadata ?? {}),
-    // GCP runs this script again after every boot. Keep its embedded key set
-    // synchronized so it cannot overwrite newly delegated project keys with
-    // the keys that existed only when the VM was first provisioned.
-    startup_script: managedVmBootstrapScript(providerVm, volume),
-  };
-  await gcpProvider.ensureSshAccess(runtime, creds);
+  await adapter.ensureSshAccess(vm, creds, controller);
 }
 
-export function nebiusManagedSshKeySyncArgs(opts: {
-  privateKeyPath: string;
-  host: string;
-  encoded: string;
-}): string[] {
-  // OpenSSH concatenates every argument after the host into one remote shell
-  // command. Keep the script in exactly one argument so substitutions and
-  // redirects happen in that shell instead of being split around `bash -lc`.
-  const command =
-    `tmp=$(mktemp) && printf %s ${opts.encoded} | base64 -d > "$tmp"` +
-    ` && sudo install -d -m 0755 /var/lib/cocalc-managed-vm` +
-    ` && sudo install -m 0600 "$tmp" /var/lib/cocalc-managed-vm/authorized_keys` +
-    ` && install -d -m 0700 ~/.ssh` +
-    ` && install -m 0600 "$tmp" ~/.ssh/authorized_keys` +
-    ` && rm -f "$tmp"`;
-  return [
-    "-i",
-    opts.privateKeyPath,
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "IdentitiesOnly=yes",
-    "-o",
-    "StrictHostKeyChecking=accept-new",
-    "-o",
-    "UserKnownHostsFile=/dev/null",
-    // "--" ends the options: the destination can never be read as one.
-    "--",
-    `user@${opts.host}`,
-    command,
-  ];
-}
-
-async function runProviderComputeWindowsPowerShell(
+export async function runProviderComputeWindowsPowerShell(
   vm: ComputeVmRow,
   script: string,
   identity?: { privateKeyPath: string },
@@ -1900,7 +755,7 @@ Write-Output "rdp-ready"`;
 export async function stopProviderComputeVm(vm: ComputeVmRow) {
   const { creds } = await context(vm.provider, vm.region);
   try {
-    await (vm.provider === "gcp" ? gcpProvider : nebiusProvider).stopHost(
+    await getComputeProviderAdapter(vm.provider).cloud.stopHost(
       runtimeFor(vm),
       creds,
     );
@@ -1914,25 +769,22 @@ export async function stopProviderComputeVm(vm: ComputeVmRow) {
   }
 }
 
+/** Providers whose intentional stop does not keep the instance delete it
+ * here, keeping its disks and address. */
 export async function detachNebiusComputeVmForIntentionalStop(
   vm: ComputeVmRow,
 ) {
-  if (vm.provider !== "nebius") return;
-  const { creds } = await context("nebius", vm.region);
-  await nebiusProvider.deleteInstanceOnly(runtimeFor(vm), creds);
+  const adapter = getComputeProviderAdapter(vm.provider);
+  if (adapter.capabilities.stopKeepsInstance || !adapter.deleteInstanceOnly)
+    return;
+  const { creds } = await context(vm.provider, vm.region);
+  await adapter.deleteInstanceOnly(runtimeFor(vm), creds);
 }
 
 export async function deleteProviderComputeVm(vm: ComputeVmRow) {
   const { creds } = await context(vm.provider, vm.region);
   const runtime = runtimeFor(vm);
-  if (vm.provider === "gcp") {
-    await gcpProvider.deleteHost(runtime, creds, { preserveDataDisk: true });
-    await gcpProvider.deletePersistentBootDisk(runtime, creds);
-  } else {
-    await nebiusProvider.deleteHost(runtime, creds, {
-      preserveDataDisk: true,
-    });
-  }
+  await getComputeProviderAdapter(vm.provider).deleteVm(runtime, creds);
 }
 
 export async function inspectProviderComputeVm(vm: ComputeVmRow) {
@@ -1940,12 +792,10 @@ export async function inspectProviderComputeVm(vm: ComputeVmRow) {
     return { status: "missing" as const, instance: undefined };
   }
   const { config, creds } = await context(vm.provider, vm.region);
-  const selectedProvider = vm.provider === "gcp" ? gcpProvider : nebiusProvider;
+  const adapter = getComputeProviderAdapter(vm.provider);
+  const selectedProvider = adapter.cloud;
   try {
-    const subnetwork =
-      vm.provider === "gcp"
-        ? await requireProviderComputeSubnetwork(requireGcpZone(vm))
-        : undefined;
+    const subnetwork = await adapter.resolveSubnetwork(vm);
     const runtime = runtimeFor(vm);
     const [status, instance] = await Promise.all([
       selectedProvider.getStatus(runtime, creds),
@@ -1958,30 +808,7 @@ export async function inspectProviderComputeVm(vm: ComputeVmRow) {
     if (!instance) {
       return { status: "missing" as const, instance: undefined };
     }
-    if (vm.provider === "gcp") {
-      assertComputeVmSecurity(instance, config, subnetwork);
-    } else if (vm.provider === "nebius") {
-      const expectedSecurityGroupId =
-        await ensureNebiusManagedComputeSecurityGroup(vm.region);
-      const observedSecurityGroupIds = Array.isArray(
-        instance.metadata?.security_group_ids,
-      )
-        ? instance.metadata.security_group_ids
-        : [];
-      if (
-        observedSecurityGroupIds.length !== 1 ||
-        observedSecurityGroupIds[0] !== expectedSecurityGroupId
-      ) {
-        throw new Error(
-          `Nebius managed VM '${vm.id}' has invalid security groups`,
-        );
-      }
-      if (instance.metadata?.service_account_id) {
-        throw new Error(
-          `Nebius managed VM '${vm.id}' has a cloud service account`,
-        );
-      }
-    }
+    await adapter.assertInstanceSecurity(vm, instance, config, subnetwork);
     return { status: observedStatus, instance };
   } catch (err) {
     if (/not found|was not found|code.?5/i.test(`${err}`)) {
@@ -1997,40 +824,37 @@ export async function setProviderComputePricing(
 ) {
   if (providerInstanceIdIsProvisional(vm)) return;
   const { creds } = await context(vm.provider, vm.region);
-  if (vm.provider === "gcp") {
-    await gcpProvider.setPricingModel(runtimeFor(vm), pricingModel, creds);
-  } else {
-    // Nebius preemptibility is immutable. Preserve the boot/home disks and
-    // static address, then let the worker provision the replacement instance.
-    await nebiusProvider.deleteInstanceOnly(runtimeFor(vm), creds);
-  }
+  await getComputeProviderAdapter(vm.provider).setPricingModel(
+    runtimeFor(vm),
+    pricingModel,
+    creds,
+  );
 }
 
 export async function replaceProviderComputeInstance(vm: ComputeVmRow) {
-  if (vm.provider !== "nebius") {
+  const adapter = getComputeProviderAdapter(vm.provider);
+  if (!adapter.deleteInstanceOnly) {
     throw new Error(
       "provider instance replacement is only supported on Nebius",
     );
   }
   if (providerInstanceIdIsProvisional(vm)) return;
-  const { creds } = await context("nebius", vm.region);
-  await nebiusProvider.deleteInstanceOnly(runtimeFor(vm), creds);
+  const { creds } = await context(vm.provider, vm.region);
+  await adapter.deleteInstanceOnly(runtimeFor(vm), creds);
 }
 
 export async function probeProviderComputeSpot(vm: ComputeVmRow) {
-  // While Nebius Spot is off (#684) there is no Spot to return to: report it
-  // unavailable, so the worker keeps the Standard VM and deletes nothing.
-  if (vm.provider === "nebius") return NEBIUS_SPOT_OFFERED;
-  if (vm.provider !== "gcp") return true;
-  const { config, creds } = await context();
-  const subnetwork = await requireProviderComputeSubnetwork(requireGcpZone(vm));
-  return await gcpProvider.probeSpotAvailability(
-    specFor(vm, config, subnetwork, "spot"),
-    creds,
-    {
-      stableForMs: 10_000,
-    },
-  );
+  return await getComputeProviderAdapter(vm.provider).probeSpot(vm);
+}
+
+function requireVolumeOps(provider: ComputeVolumeRow["provider"]) {
+  const volumes = getComputeProviderAdapter(provider).volumes;
+  if (!volumes) {
+    throw new Error(
+      `managed compute provider '${provider}' does not support volumes`,
+    );
+  }
+  return volumes;
 }
 
 export async function ensureProviderComputeVolume(volume: ComputeVolumeRow) {
@@ -2048,31 +872,12 @@ export async function ensureProviderComputeVolume(volume: ComputeVolumeRow) {
       owner: volume.owner_account_id.replaceAll("-", "").slice(0, 40),
     },
   };
-  if (volume.provider === "gcp") {
-    if (volume.disk_type !== "balanced") {
-      throw new Error(
-        `managed GCP volume '${volume.id}' has invalid disk type '${volume.disk_type}'`,
-      );
-    }
-    return await gcpProvider.ensurePersistentDisk(
-      { ...spec, disk_type: "balanced", zone: requireGcpZone(volume) },
-      creds,
-    );
-  }
-  return await nebiusProvider.ensurePersistentDisk(spec, creds);
+  return await requireVolumeOps(volume.provider).ensure(volume, spec, creds);
 }
 
 export async function inspectProviderComputeVolume(volume: ComputeVolumeRow) {
   const { creds } = await context(volume.provider, volume.region);
-  return volume.provider === "gcp"
-    ? await gcpProvider.inspectPersistentDisk(
-        { name: volume.provider_disk_id, zone: requireGcpZone(volume) },
-        creds,
-      )
-    : await nebiusProvider.inspectPersistentDisk(
-        { name: volume.provider_disk_id },
-        creds,
-      );
+  return await requireVolumeOps(volume.provider).inspect(volume, creds);
 }
 
 export async function resizeProviderComputeVolume(volume: ComputeVolumeRow) {
@@ -2081,29 +886,12 @@ export async function resizeProviderComputeVolume(volume: ComputeVolumeRow) {
     name: volume.provider_disk_id,
     size_gb: volume.desired_size_gb,
   };
-  if (volume.provider === "gcp") {
-    await gcpProvider.resizePersistentDisk(
-      { ...spec, zone: requireGcpZone(volume) },
-      creds,
-    );
-  } else {
-    await nebiusProvider.resizePersistentDisk(spec, creds);
-  }
+  await requireVolumeOps(volume.provider).resize(volume, spec, creds);
 }
 
 export async function deleteProviderComputeVolume(volume: ComputeVolumeRow) {
   const { creds } = await context(volume.provider, volume.region);
-  if (volume.provider === "gcp") {
-    await gcpProvider.deletePersistentDisk(
-      { name: volume.provider_disk_id, zone: requireGcpZone(volume) },
-      creds,
-    );
-  } else {
-    await nebiusProvider.deletePersistentDisk(
-      { name: volume.provider_disk_id },
-      creds,
-    );
-  }
+  await requireVolumeOps(volume.provider).delete(volume, creds);
 }
 
 /** Funded volume cleanup must preserve the VM boot disk and prove detachment
@@ -2140,45 +928,5 @@ export async function detachProviderComputeHomeVolume(
     throw new Error(
       "Volume detach requires this deployment's provider namespace",
     );
-  if (vm.provider === "nebius") {
-    const observed = await inspectProviderComputeVm(vm);
-    if (observed.status === "missing") return;
-    if (observed.status !== "stopped")
-      throw new Error(
-        "Provider has not confirmed VM shutdown for volume detach",
-      );
-    await detachNebiusComputeVmForIntentionalStop(vm);
-    return;
-  }
-  const { options, project } = gcpClientOptions(config);
-  const zone = requireGcpZone(vm);
-  const instances = new InstancesClient(options);
-  let instance;
-  try {
-    [instance] = await instances.get({
-      project,
-      zone,
-      instance: vm.provider_instance_id,
-    });
-  } catch (err) {
-    const code = (err as { code?: number })?.code;
-    if (code === 404 || code === 5 || isProviderNotFound(err)) return;
-    throw err;
-  }
-  if (instance.status !== "TERMINATED")
-    throw new Error("GCP VM is not stopped for volume detach");
-  const suffix = `/projects/${project}/zones/${zone}/disks/${volume.provider_disk_id}`;
-  const disks = (instance.disks ?? []).filter((d) =>
-    d.source?.endsWith(suffix),
-  );
-  if (!disks.length) return;
-  if (disks.length !== 1 || disks[0].boot || !disks[0].deviceName)
-    throw new Error("GCP home disk attachment is ambiguous");
-  const [operation] = await instances.detachDisk({
-    project,
-    zone,
-    instance: vm.provider_instance_id,
-    deviceName: disks[0].deviceName,
-  });
-  await waitForZonalOperation({ response: operation, config, zone });
+  await requireVolumeOps(vm.provider).detachFromStoppedVm(vm, volume, config);
 }

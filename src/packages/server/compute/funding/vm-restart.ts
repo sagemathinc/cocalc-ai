@@ -2,6 +2,7 @@
  * This file is part of CoCalc: Copyright (c) 2026 Sagemath, Inc.
  * License: MS-RSL - see LICENSE.md for details
  */
+import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import type { PoolClient } from "@cocalc/database/pool";
@@ -52,7 +53,7 @@ export async function prepareCourseVmRestart(
     );
   const egress = vm.metadata.billing.egress;
   if (
-    vm.provider === "gcp" &&
+    getManagedComputeProviderCapabilities(vm.provider).egressBilled &&
     (!egress?.metered_through_at ||
       new Date(egress.metered_through_at) < vm.stopped_at)
   )

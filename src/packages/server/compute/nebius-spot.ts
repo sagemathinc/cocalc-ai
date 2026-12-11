@@ -20,6 +20,7 @@ import {
   nebiusSpotMaxPricePerGpuHour,
   normalizeNebiusSpotHeadroomPercent,
 } from "@cocalc/util/nebius-spot-pricing";
+import { findManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import { quoteNebiusComputeSpotPrice } from "./provider";
 
 export const NEBIUS_SPOT_NOT_CHEAPER_MESSAGE =
@@ -47,7 +48,8 @@ export function assertNebiusSpotFundingAllowed(opts: {
 }): void {
   if (
     opts.course_funded &&
-    `${opts.provider ?? ""}` === "nebius" &&
+    findManagedComputeProviderCapabilities(`${opts.provider ?? ""}`)
+      ?.spotPricing === "max-price" &&
     opts.pricing_model === "spot"
   ) {
     throw new Error(NEBIUS_SPOT_COURSE_MESSAGE);

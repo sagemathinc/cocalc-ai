@@ -2,6 +2,7 @@
  * This file is part of CoCalc: Copyright (c) 2026 Sagemath, Inc.
  * License: MS-RSL - see LICENSE.md for details
  */
+import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import { createHash } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import type { PoolClient } from "@cocalc/database/pool";
@@ -267,7 +268,7 @@ export async function processPersonalVmHandoffOnBay(
         vm.state !== "stopped" ||
         vm.desired_state !== "stopped" ||
         !vm.stopped_at ||
-        (vm.provider === "gcp" &&
+        (getManagedComputeProviderCapabilities(vm.provider).egressBilled &&
           (!vm.metadata.billing.egress?.metered_through_at ||
             new Date(vm.metadata.billing.egress.metered_through_at) <
               vm.stopped_at))

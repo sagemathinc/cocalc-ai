@@ -2,6 +2,7 @@
  * This file is part of CoCalc: Copyright (c) 2026 Sagemath, Inc.
  * License: MS-RSL - see LICENSE.md for details
  */
+import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import type {
   CheckComputeVmFundingRequest,
   ComputeVmFallbackDecision,
@@ -60,7 +61,7 @@ export async function getComputeVmFallbackDecisionLocal(
       for_service: true,
     });
     if (!policy.backing_valid) return decision;
-    if (request.provider === "gcp") {
+    if (getManagedComputeProviderCapabilities(request.provider).egressBilled) {
       const meter = reservation.pricing_snapshot.meter;
       if (
         !meter?.egress_complete_through ||

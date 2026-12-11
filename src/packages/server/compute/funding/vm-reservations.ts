@@ -3,6 +3,10 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
+import {
+  MANAGED_COMPUTE_PROVIDER_IDS,
+  getManagedComputeProviderCapabilities,
+} from "@cocalc/util/compute-vm-providers";
 import { createHash, randomUUID } from "node:crypto";
 import {
   assertFundingExposureAvailable,
@@ -246,7 +250,11 @@ export async function reserveComputeVmFundingLocal(
     request.resource_generation < 1
   )
     fundingConflict("Unsupported sponsored VM source or generation.");
-  if (!["gcp", "nebius"].includes(request.provider))
+  if (
+    !(MANAGED_COMPUTE_PROVIDER_IDS as readonly string[]).includes(
+      request.provider,
+    )
+  )
     fundingConflict("Unsupported sponsored provider.");
   if (
     request.resource_kind != null &&
@@ -346,7 +354,8 @@ export async function reserveComputeVmFundingLocal(
     const until = new Date(baseQuote.authorized_until);
     requireSourceService(pool, grant, request.owner_account_id, now, until);
     const egressUsd =
-      request.provider === "gcp" && request.resource_kind !== "compute-volume"
+      getManagedComputeProviderCapabilities(request.provider).egressBilled &&
+      request.resource_kind !== "compute-volume"
         ? fundingAmount(
             process.env.COCALC_COURSE_VM_EGRESS_RESERVE_USD ?? "1.00",
             { positive: true },
@@ -509,7 +518,9 @@ export async function checkComputeVmFundingLocal(
     )
       fundingConflict("VM service authorization has ended.");
     if (
-      reservation.pricing_snapshot.request.provider === "gcp" &&
+      getManagedComputeProviderCapabilities(
+        reservation.pricing_snapshot.request.provider,
+      ).egressBilled &&
       binding.resource_kind !== "compute-volume"
     ) {
       const meter = reservation.pricing_snapshot.meter;

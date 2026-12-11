@@ -2,6 +2,7 @@
  * This file is part of CoCalc: Copyright (c) 2026 Sagemath, Inc.
  * License: MS-RSL - see LICENSE.md for details
  */
+import { isManagedComputeProviderId } from "@cocalc/util/compute-vm-providers";
 import { createHash } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import type { PoolClient } from "@cocalc/database/pool";
@@ -83,7 +84,7 @@ export async function switchRemotePersonalVolume(
         consent.state !== "approved" ||
         consent.version !== opts.expected_version ||
         !samePersonalVolumeReview(consent.review, review) ||
-        !["gcp", "nebius"].includes(review.provider ?? "")
+        !isManagedComputeProviderId(review.provider)
       )
         fundingConflict(
           "Unchanged, separately approved storage funding is required.",

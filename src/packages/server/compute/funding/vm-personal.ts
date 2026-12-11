@@ -2,6 +2,7 @@
  * This file is part of CoCalc: Copyright (c) 2026 Sagemath, Inc.
  * License: MS-RSL - see LICENSE.md for details
  */
+import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import getPool from "@cocalc/database/pool";
 import type { PoolClient } from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
@@ -437,10 +438,9 @@ export async function reviewVm(
     },
     now,
   );
-  const egress =
-    vm.provider === "gcp"
-      ? (process.env.COCALC_COURSE_VM_EGRESS_RESERVE_USD ?? "1.00")
-      : "0";
+  const egress = getManagedComputeProviderCapabilities(vm.provider).egressBilled
+    ? (process.env.COCALC_COURSE_VM_EGRESS_RESERVE_USD ?? "1.00")
+    : "0";
   const changeVolumeFunding =
     volume?.metadata.billing.course_funding?.binding?.source.kind === "course";
   const volumeQuote =
@@ -867,7 +867,7 @@ export async function processVmPersonalFundingHandoffs(): Promise<void> {
           const oldEgress = vm.metadata.billing.egress ?? {};
           // Do not move a GCP run until the measured watermark covers its confirmed stop.
           if (
-            vm.provider === "gcp" &&
+            getManagedComputeProviderCapabilities(vm.provider).egressBilled &&
             (!oldEgress.metered_through_at ||
               new Date(oldEgress.metered_through_at) < vm.stopped_at)
           )

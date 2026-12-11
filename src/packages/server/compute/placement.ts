@@ -3,7 +3,10 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { NEBIUS_SPOT_OFFERED } from "@cocalc/util/consts/nebius-spot";
+import {
+  getManagedComputeProviderCapabilities,
+  type ManagedComputeProviderId,
+} from "@cocalc/util/compute-vm-providers";
 import type {
   HostCatalog,
   HostCatalogRegion,
@@ -76,15 +79,16 @@ export function defaultComputeZone(catalog: HostCatalog): string {
 }
 
 export function computeMachineSupportsSpot(
-  provider: "gcp" | "nebius",
+  provider: ManagedComputeProviderId,
   machine: {
     gpu_count?: number | null;
     provider_spec?: { allowed_for_preemptibles?: boolean | null };
   },
 ): boolean {
-  if (provider !== "nebius") return true;
-  // on-demand only until Nebius spot pricing is supported (#684)
-  if (!NEBIUS_SPOT_OFFERED) return false;
+  const capabilities = getManagedComputeProviderCapabilities(provider);
+  // e.g. Nebius is on-demand only until its spot pricing is supported (#684)
+  if (!capabilities.supportsSpot) return false;
+  if (!capabilities.spotRequiresPreemptibleGpuMachine) return true;
   return (
     Number(machine.gpu_count ?? 0) > 0 &&
     machine.provider_spec?.allowed_for_preemptibles === true
