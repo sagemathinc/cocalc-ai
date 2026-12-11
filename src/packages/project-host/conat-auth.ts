@@ -28,6 +28,12 @@ import { isProjectViewerRole } from "@cocalc/util/project-access";
 import { isAcpSubject, parseAcpSubject } from "@cocalc/conat/ai/acp/subjects";
 import { verifyProjectHostAuthToken } from "@cocalc/conat/auth/project-host-token";
 import {
+  isPagePrincipal,
+  pagePrincipalAllows,
+  type PagePrincipal,
+} from "@cocalc/conat/auth/page-principal";
+import { ConatError } from "@cocalc/conat/core/client";
+import {
   isComputerPrincipal,
   type ComputerPrincipal,
 } from "@cocalc/conat/computers/principal";
@@ -145,7 +151,7 @@ function userFromBearerToken({
 }: {
   token: string;
   host_id: string;
-}): CoCalcUser | ComputerPrincipal {
+}): CoCalcUser | ComputerPrincipal | PagePrincipal {
   const claims = verifyProjectHostAuthToken({
     token,
     host_id,
@@ -168,6 +174,20 @@ function userFromBearerToken({
       computer_project_id: project_id,
       auth_lease_exp_s: claims.exp,
     };
+  }
+  if (claims.act === "page") {
+    const page = claims.page!;
+    const principal: PagePrincipal = {
+      auth_actor: "page",
+      page_account_id: claims.sub,
+      page_project_id: page.project_id,
+      page_placement_revision: page.placement_revision,
+      page_write: page.caps.write,
+      auth_lease_exp_s: claims.exp,
+      auth_iat_s: claims.iat,
+    };
+    assertPageStillValid(principal);
+    return principal;
   }
   if (claims.act === "hub") {
     return { hub_id: claims.sub || "hub" };
@@ -223,6 +243,37 @@ function userFromBearerToken({
         }
       : {}),
   } satisfies CoCalcUser;
+}
+
+// A Sagebrush page token is good only while the project is still placed here
+// as it was when the token was issued, the account is still a collaborator,
+// and the account hasn't signed out everywhere since.  Refusals carry the
+// contract codes, so the page renews (and finds the new host) or stops.
+function assertPageStillValid(page: PagePrincipal): void {
+  const project = getProject(page.page_project_id);
+  if (
+    project == null ||
+    Number(project.runtime_lifecycle_revision) !== page.page_placement_revision
+  ) {
+    throw new ConatError(
+      "the project is no longer placed here as it was: renew the page token",
+      { code: "PLACEMENT_STALE" },
+    );
+  }
+  const member = project.users?.[page.page_account_id];
+  const group = typeof member === "string" ? member : member?.group;
+  if (
+    !isProjectCollaboratorGroup(group) ||
+    isAccountSessionRevoked({
+      account_id: page.page_account_id,
+      issued_at_s: page.auth_iat_s,
+      auth_actor: "account",
+    })
+  ) {
+    throw new ConatError("this page token is no longer valid: renew it", {
+      code: "TOKEN_EXPIRED",
+    });
+  }
 }
 
 function isProjectCollaboratorLocal({
@@ -499,7 +550,7 @@ export function createProjectHostConatAuth({ host_id }: { host_id: string }): {
     const token = readBearerToken(socket);
     if (token) {
       const user = userFromBearerToken({ token, host_id });
-      if (isComputerPrincipal(user)) return user;
+      if (isComputerPrincipal(user) || isPagePrincipal(user)) return user;
       if (user.account_id) {
         if (getProjectHostManagedEgressBlockedMessage(user.account_id)) {
           throwManagedEgressBlocked(user.account_id);
@@ -598,6 +649,24 @@ export function createProjectHostConatAuth({ host_id }: { host_id: string }): {
         computerStillAllowed(user) &&
         (subject === "" || computerPrincipalAllows(user, subject, type))
       );
+    }
+
+    // A Sagebrush page: only its project's file facade, while its token,
+    // the placement and the membership still hold.  A call refused for
+    // placement or membership gets that code (the server passes it on).
+    if (isPagePrincipal(user)) {
+      if (Date.now() >= user.auth_lease_exp_s * 1000) return false;
+      if (!pagePrincipalAllows(user, subject, type)) return false;
+      if (subject === "") {
+        try {
+          assertPageStillValid(user);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      assertPageStillValid(user);
+      return true;
     }
 
     const userType = getCoCalcUserType(user);

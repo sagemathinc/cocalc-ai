@@ -3,11 +3,16 @@ import {
   isComputerPrincipal,
   type ComputerPrincipal,
 } from "@cocalc/conat/computers/principal";
+import {
+  isPagePrincipal,
+  type PagePrincipal,
+} from "@cocalc/conat/auth/page-principal";
 import { isValidUUID } from "@cocalc/util/misc";
 import { isAcpSubject } from "../ai/acp/subjects";
 
 export type CoCalcUser =
   | ComputerPrincipal
+  | PagePrincipal
   | {
       account_id: string;
       project_id?: string;
@@ -79,6 +84,9 @@ export function getCoCalcUserType(user: CoCalcUser): CoCalcUserType {
   if (isComputerPrincipal(user)) {
     throw Error("a computer principal has no CoCalc user type");
   }
+  if (isPagePrincipal(user)) {
+    throw Error("a page principal has no CoCalc user type");
+  }
   const { account_id, project_id, hub_id, host_id } = user;
   if (account_id) {
     if (project_id || hub_id || host_id) {
@@ -115,6 +123,9 @@ export function getCoCalcUserType(user: CoCalcUser): CoCalcUserType {
 export function getCoCalcUserId(user: CoCalcUser): string {
   if (isComputerPrincipal(user)) {
     throw Error("a computer principal has no CoCalc user id");
+  }
+  if (isPagePrincipal(user)) {
+    throw Error("a page principal has no CoCalc user id");
   }
   const { account_id, project_id, hub_id, host_id } = user;
   if (account_id) {

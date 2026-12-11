@@ -42,6 +42,9 @@ const RESTRICTED_BROWSER_SESSION_TOKEN_VERSION = "phat-v2";
 const API_KEY_TOKEN_VERSION = "phat-v3";
 const API_KEY_HTTP_TOKEN_VERSION = "phat-http-v1";
 const COMPUTER_TOKEN_VERSION = "phat-computer-v1";
+const PAGE_TOKEN_VERSION = "phat-page-v1";
+/** A Sagebrush page token: one project's file facade, for 15 minutes. */
+export const PAGE_TOKEN_TTL_SECONDS = 15 * 60;
 /** A computer's host token: its socket is closed when it expires. */
 export const COMPUTER_TOKEN_TTL_SECONDS = 10 * 60;
 export const COMPUTER_TOKEN_MAX_TTL_SECONDS = 15 * 60;
@@ -51,7 +54,7 @@ const MAX_TTL_SECONDS = 30 * 60;
 const MAX_BROWSER_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
 const MIN_TTL_SECONDS = 60;
 const CLOCK_TOLERANCE_SECONDS = 30;
-export type ProjectHostAuthActor = "account" | "hub" | "computer";
+export type ProjectHostAuthActor = "account" | "hub" | "computer" | "page";
 const DEFAULT_HUB_SUBJECT = "hub";
 
 export interface ProjectHostAuthClaims {
@@ -74,6 +77,14 @@ export interface ProjectHostAuthClaims {
   http_proxy_port?: number;
   /** Computer tokens only: whose computer, and the one project it serves. */
   computer?: { account_id: string; project_id: string };
+  /** Page tokens only (Sagebrush): the one project, its placement, and caps. */
+  page?: ProjectHostPageBinding;
+}
+
+export interface ProjectHostPageBinding {
+  project_id: string;
+  placement_revision: number;
+  caps: { write: boolean };
 }
 
 export interface ProjectHostApiKeyBinding {
@@ -375,6 +386,72 @@ export function issueProjectHostComputerToken({
   };
 }
 
+// A Sagebrush page token (plan v3.24 H): it lets a Sagebrush tab use one
+// project's file facade, files.project-<id>, on that project's host, and
+// nothing else.  sub is the account, sid the Sagebrush session it belongs to
+// (renewal re-checks that session at the hub).  The host re-checks placement
+// and membership on connect and on every call; it lives at most 15 minutes.
+export function issueProjectHostPageToken({
+  host_id,
+  account_id,
+  project_id,
+  sid,
+  placement_revision,
+  write,
+  private_key,
+  ttl_seconds = PAGE_TOKEN_TTL_SECONDS,
+  issuer = "cocalc-hub",
+  now_ms = Date.now(),
+}: {
+  host_id: string;
+  account_id: string;
+  project_id: string;
+  sid: string;
+  placement_revision: number;
+  write: boolean;
+  private_key: string;
+  ttl_seconds?: number;
+  issuer?: string;
+  now_ms?: number;
+}): { token: string; expires_at: number; claims: ProjectHostAuthClaims } {
+  ensureValidHostId(host_id);
+  if (
+    !isValidUUID(account_id) ||
+    !isValidUUID(project_id) ||
+    !isValidUUID(sid)
+  ) {
+    throw new Error("invalid page token identity");
+  }
+  if (!Number.isSafeInteger(placement_revision) || placement_revision < 0) {
+    throw new Error("invalid page token placement");
+  }
+  if (typeof write !== "boolean") {
+    throw new Error("invalid page token caps");
+  }
+  const iat = Math.floor(now_ms / 1000);
+  const ttl = Math.floor(ttl_seconds);
+  if (!(ttl >= MIN_TTL_SECONDS && ttl <= PAGE_TOKEN_TTL_SECONDS)) {
+    throw new Error("invalid page token lifetime");
+  }
+  const claims: ProjectHostAuthClaims = {
+    iss: issuer,
+    sub: account_id,
+    aud: `project-host:${host_id}`,
+    iat,
+    exp: iat + ttl,
+    jti: randomUUID(),
+    v: PAGE_TOKEN_VERSION,
+    act: "page",
+    sid,
+    page: { project_id, placement_revision, caps: { write } },
+  };
+  return {
+    token: signClaims(claims, private_key),
+    expires_at: claims.exp * 1000,
+    claims,
+  };
+}
+
 export interface IssueProjectHostTokenOptions {
   host_id: string;
   private_key: string;
@@ -602,7 +679,8 @@ function verifyHostToken(
       : claims?.v !== TOKEN_VERSION &&
         claims?.v !== RESTRICTED_BROWSER_SESSION_TOKEN_VERSION &&
         claims?.v !== API_KEY_TOKEN_VERSION &&
-        claims?.v !== COMPUTER_TOKEN_VERSION
+        claims?.v !== COMPUTER_TOKEN_VERSION &&
+        claims?.v !== PAGE_TOKEN_VERSION
   ) {
     throw new Error("invalid token version");
   }
@@ -662,6 +740,43 @@ function verifyHostToken(
   }
   if (claims.computer != null) {
     throw new Error("invalid computer token");
+  }
+
+  // A page token is its own kind too: exactly its fields, at most 15 minutes,
+  // ending exactly at exp, and no other token carries a page binding.
+  if (claims.v === PAGE_TOKEN_VERSION || claims.act === "page") {
+    const keys = Object.keys(claims).sort().join(",");
+    const page = claims.page as any;
+    if (
+      claims.v !== PAGE_TOKEN_VERSION ||
+      claims.act !== "page" ||
+      keys !== "act,aud,exp,iat,iss,jti,page,sid,sub,v" ||
+      !isValidUUID(claims.sub) ||
+      !isValidUUID(claims.sid) ||
+      page == null ||
+      typeof page !== "object" ||
+      Object.keys(page).sort().join(",") !==
+        "caps,placement_revision,project_id" ||
+      !isValidUUID(page.project_id) ||
+      !Number.isSafeInteger(page.placement_revision) ||
+      page.placement_revision < 0 ||
+      page.caps == null ||
+      typeof page.caps !== "object" ||
+      Object.keys(page.caps).join(",") !== "write" ||
+      typeof page.caps.write !== "boolean"
+    ) {
+      throw new Error("invalid page token");
+    }
+    if (
+      claims.exp <= nowSec ||
+      claims.exp > claims.iat + PAGE_TOKEN_TTL_SECONDS
+    ) {
+      throw new Error("token expired");
+    }
+    return claims;
+  }
+  if (claims.page != null) {
+    throw new Error("invalid page token");
   }
 
   const actor = claims?.act ?? "account";

@@ -1,8 +1,10 @@
 import type { ProjectHostApiKeyBinding } from "../auth/project-host-token";
 import type { ComputerPrincipal } from "../computers/principal";
+import type { PagePrincipal } from "../auth/page-principal";
 
-/** An authenticated principal: an account/project/hub/host, or a computer. */
-type User = PersonUser | ComputerPrincipal;
+/** An authenticated principal: an account/project/hub/host, a computer, or a
+ * Sagebrush page. */
+type User = PersonUser | ComputerPrincipal | PagePrincipal;
 
 interface PersonUser {
   account_id?: string;

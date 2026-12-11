@@ -5,6 +5,8 @@
 
 import { generateKeyPairSync, sign } from "node:crypto";
 import {
+  issueProjectHostPageToken,
+  PAGE_TOKEN_TTL_SECONDS,
   COMPUTER_TOKEN_MAX_TTL_SECONDS,
   COMPUTER_TOKEN_TTL_SECONDS,
   issueProjectHostComputerToken,
@@ -524,5 +526,129 @@ describe("agent (CLI) bearer lifetime", () => {
     expect(
       verifyAt(issued.token, issued.claims.exp * 1000 + 30_999),
     ).toBeTruthy();
+  });
+});
+
+describe("project-host page tokens (Sagebrush)", () => {
+  const issue = (extra: object = {}) =>
+    issueProjectHostPageToken({
+      host_id: hostId,
+      account_id: accountId,
+      project_id: projectId,
+      sid: sessionId,
+      placement_revision: 3,
+      write: false,
+      private_key: privateKeyPem,
+      now_ms: 1_000_000,
+      ...extra,
+    });
+  const verify = (token: string, now_ms = 1_000_000) =>
+    verifyProjectHostAuthToken({
+      token,
+      host_id: hostId,
+      public_key: publicKeyPem,
+      now_ms,
+    });
+  const resign = (token: string, change: (claims: any) => void) => {
+    const parts = token.split(".");
+    const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString());
+    change(claims);
+    parts[1] = Buffer.from(JSON.stringify(claims)).toString("base64url");
+    parts[2] = sign(
+      null,
+      Buffer.from(`${parts[0]}.${parts[1]}`),
+      privateKey,
+    ).toString("base64url");
+    return parts.join(".");
+  };
+
+  it("binds the account, its session, one project, its placement and caps", () => {
+    const { token, expires_at } = issue({ write: true });
+    expect(verify(token)).toMatchObject({
+      act: "page",
+      v: "phat-page-v1",
+      sub: accountId,
+      sid: sessionId,
+      page: {
+        project_id: projectId,
+        placement_revision: 3,
+        caps: { write: true },
+      },
+    });
+    expect(expires_at).toBe((1000 + PAGE_TOKEN_TTL_SECONDS) * 1000);
+    expect(PAGE_TOKEN_TTL_SECONDS).toBe(15 * 60);
+  });
+
+  it("ends exactly at its expiry, and lives at most 15 minutes", () => {
+    const { token, expires_at } = issue();
+    expect(() => verify(token, expires_at - 1000)).not.toThrow();
+    expect(() => verify(token, expires_at)).toThrow("expired");
+    expect(() => issue({ ttl_seconds: PAGE_TOKEN_TTL_SECONDS + 1 })).toThrow();
+    expect(() =>
+      verify(resign(issue().token, (c) => (c.exp = c.iat + 3600))),
+    ).toThrow("expired");
+  });
+
+  it("refuses a bad identity, placement or caps at issue", () => {
+    for (const extra of [
+      { account_id: "nope" },
+      { project_id: "nope" },
+      { sid: "nope" },
+      { placement_revision: -1 },
+      { placement_revision: 1.5 },
+      { write: "yes" },
+    ]) {
+      expect(() => issue(extra)).toThrow();
+    }
+  });
+
+  it("is its own kind: exactly its fields, and no other token carries a page binding", () => {
+    const { token } = issue();
+    for (const change of [
+      (c) => (c.act = "account"),
+      (c) => (c.v = "phat-v1"),
+      (c) => (c.auth_actor = "agent"),
+      (c) => (c.project_id = projectId),
+      (c) => delete c.sid,
+      (c) => (c.sid = "nope"),
+      (c) => (c.page.extra = 1),
+      (c) => delete c.page.caps,
+      (c) => (c.page.caps.write = "yes"),
+      (c) => (c.page.caps.exec = true),
+      (c) => (c.page.project_id = "nope"),
+      (c) => (c.page.placement_revision = "3"),
+      (c) => (c.api_key = {}),
+      (c) => delete c.page,
+    ]) {
+      expect(() => verify(resign(token, change))).toThrow();
+    }
+    const account = issueProjectHostAuthToken({
+      host_id: hostId,
+      account_id: accountId,
+      private_key: privateKeyPem,
+      now_ms: 1_000_000,
+    }).token;
+    expect(() =>
+      verify(
+        resign(account, (c) => {
+          c.page = {
+            project_id: projectId,
+            placement_revision: 3,
+            caps: { write: true },
+          };
+        }),
+      ),
+    ).toThrow("page");
+  });
+
+  it("is only for its host", () => {
+    expect(() =>
+      verifyProjectHostAuthToken({
+        token: issue().token,
+        host_id: "00000000-0000-4000-8000-000000000009",
+        public_key: publicKeyPem,
+        now_ms: 1_000_000,
+      }),
+    ).toThrow("audience");
   });
 });

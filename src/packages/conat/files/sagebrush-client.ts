@@ -215,6 +215,11 @@ export function replyError(reply: any): FilesError {
       retry_after_ms: retry_after_ms ?? 1000,
     });
   }
+  if (code === "CONNECTION_LOST" || code === "403") {
+    // the host refused before running anything: the page token's lease ended,
+    // or it no longer grants this subject; renewing tells which
+    return new FilesError(message, "TOKEN_EXPIRED", { sent: true });
+  }
   if (code === "503") {
     // no facade answering on this host: the call did not run
     return new FilesError(message, "OFFLINE", { sent: false });
