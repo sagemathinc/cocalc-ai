@@ -1349,20 +1349,23 @@ export async function retryAdmissionRefusal<T>(
 // (safe for any method: a refused call never ran).  Methods fsClient assigns
 // itself are kept as they are: they reach the remote through the retrying ones.
 function retryingAdmissionRefusals<T extends object>(call: T): T {
-  const own = new Map<PropertyKey, unknown>();
+  // Only the remote methods the call proxy synthesizes are wrapped: anything
+  // stored on it (fsClient's own overrides, assigned below; plain values) is
+  // returned as is, and assignments land on the proxy as before.
   return new Proxy(call, {
     get(target, name, receiver) {
-      if (own.has(name)) return own.get(name);
       const value = Reflect.get(target, name, receiver);
-      if (typeof value !== "function" || typeof name === "symbol") {
+      if (
+        typeof value !== "function" ||
+        typeof name !== "string" ||
+        Object.prototype.hasOwnProperty.call(target, name)
+      ) {
         return value;
       }
-      return (...args: unknown[]) =>
-        retryAdmissionRefusal(() => value.apply(target, args));
-    },
-    set(_target, name, value) {
-      own.set(name, value);
-      return true;
+      // (async, like the call proxy's own methods: code that inspects them,
+      // e.g. jest's matcher detection, must see the same kind of function)
+      return async (...args: unknown[]) =>
+        await retryAdmissionRefusal(() => value.apply(target, args));
     },
   });
 }
