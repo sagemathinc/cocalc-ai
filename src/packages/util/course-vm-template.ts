@@ -1,6 +1,11 @@
+import {
+  MANAGED_COMPUTE_PROVIDER_IDS,
+  type ManagedComputeProviderId,
+} from "@cocalc/util/compute-vm-providers";
+
 // Recommendations are presentation metadata, never spending authorization.
 export interface CourseVmTemplateConfig {
-  provider: "gcp" | "nebius";
+  provider: ManagedComputeProviderId;
   operating_system: "linux" | "windows";
   architecture: "x86_64" | "arm64";
   region: string;
@@ -83,7 +88,7 @@ export function normalizeCourseVmTemplates(value: unknown): CourseVmTemplate[] {
     ids.add(id);
     const raw = object(row.config, CONFIG_KEYS);
     const config: CourseVmTemplateConfig = {
-      provider: choice(raw.provider, ["gcp", "nebius"], "provider"),
+      provider: choice(raw.provider, MANAGED_COMPUTE_PROVIDER_IDS, "provider"),
       operating_system: choice(
         raw.operating_system,
         ["linux", "windows"],

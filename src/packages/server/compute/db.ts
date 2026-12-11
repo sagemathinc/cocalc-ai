@@ -5,6 +5,7 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
+import { managedComputeProviderIdsWhere } from "@cocalc/util/compute-vm-providers";
 import { COMPUTE_VM_V2_SQL } from "./contract";
 import { computeVmDnsLabelPrefix } from "./resource-names";
 import type {
@@ -960,11 +961,17 @@ export async function enqueueComputeReconciliation(limit = 100) {
     `SELECT id FROM compute_vms
      WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())
        AND ${COMPUTE_VM_V2_SQL}
-       -- An intentional Nebius stop deletes the instance while retaining its
-       -- disks. Provider inventory still detects an unexpected live instance.
-       AND NOT (provider='nebius' AND desired_state='stopped' AND state='stopped')
+       -- An intentional stop on a provider whose stop does not keep the
+       -- instance (e.g. Nebius) deletes it while retaining its disks.
+       -- Provider inventory still detects an unexpected live instance.
+       AND NOT (provider = ANY($2::text[]) AND desired_state='stopped' AND state='stopped')
      ORDER BY updated_at ASC LIMIT $1`,
-    [limit],
+    [
+      limit,
+      managedComputeProviderIdsWhere(
+        ({ stopKeepsInstance }) => !stopKeepsInstance,
+      ),
+    ],
   );
   for (const { id } of rows) {
     await enqueueComputeWork({

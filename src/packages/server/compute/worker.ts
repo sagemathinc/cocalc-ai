@@ -3,7 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { NEBIUS_SPOT_OFFERED } from "@cocalc/util/consts/nebius-spot";
+import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import { nebiusSpotPriceStopMessage } from "@cocalc/util/nebius-spot-pricing";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -98,6 +98,7 @@ import {
   stopOrphanProviderComputeInstance,
 } from "./provider";
 import { isComputeVmV2, isComputeVolumeV2 } from "./contract";
+import { getComputeProviderAdapter } from "./providers";
 import {
   hasCourseVolumeFunding,
   reserveCourseVolume,
@@ -915,8 +916,10 @@ async function meterComputeVmPublicEgress() {
         end > start
           ? await getProviderComputePublicEgressBytes({ vm, start, end })
           : 0;
-      const unitCostUsd =
-        vm.provider === "nebius" ? 0 : COMPUTE_PUBLIC_EGRESS_USD_PER_GB;
+      const unitCostUsd = getManagedComputeProviderCapabilities(vm.provider)
+        .egressBilled
+        ? COMPUTE_PUBLIC_EGRESS_USD_PER_GB
+        : 0;
       const costUsd = (bytes / 1_000_000_000) * unitCostUsd;
       if (hasCourseVmFunding(vm)) {
         await meterCourseVmEgress(vm, { bytes, start, end, finalize });
@@ -997,7 +1000,7 @@ async function meterComputeVmPublicEgress() {
 async function enforceCourseVmLiveEgress() {
   const candidates = (await listComputeVmsForEgressMetering()).filter(
     (vm) =>
-      vm.provider === "gcp" &&
+      getManagedComputeProviderCapabilities(vm.provider).egressBilled &&
       vm.desired_state === "running" &&
       !vm.deleted_at &&
       hasCourseVmFunding(vm) &&
@@ -1388,7 +1391,7 @@ export async function reconcileComputeProviderInventory() {
 
 export function providerComputeInstanceIsExpected(
   instance: {
-    provider: "gcp" | "nebius";
+    provider: ComputeVmRow["provider"];
     instance_id: string;
     name?: string;
   },
@@ -1451,9 +1454,10 @@ export function shouldReplaceNebiusSpotInterruption(
     | "spot_recovery_state"
   >,
 ): boolean {
+  const capabilities = getManagedComputeProviderCapabilities(vm.provider);
   return (
-    NEBIUS_SPOT_OFFERED &&
-    vm.provider === "nebius" &&
+    capabilities.supportsSpot &&
+    !capabilities.stopKeepsInstance &&
     vm.desired_pricing_model === "spot" &&
     vm.effective_pricing_model === "spot" &&
     vm.state === "recovering" &&
@@ -1467,8 +1471,11 @@ export function providerRuntimePublicAddressStatus(opts: {
   expected: string | null | undefined;
   observed: string | undefined;
 }): "ready" | "pending" | "mismatch" {
-  if (opts.provider === "nebius" && !opts.observed) return "pending";
-  if (opts.provider === "nebius" && !opts.expected && opts.observed) {
+  const addressInSpec =
+    getManagedComputeProviderCapabilities(opts.provider).publicAddressModel ===
+    "instance-spec";
+  if (addressInSpec && !opts.observed) return "pending";
+  if (addressInSpec && !opts.expected && opts.observed) {
     return "ready";
   }
   if (opts.observed === opts.expected) return "ready";
@@ -1509,7 +1516,7 @@ export function shouldRepairNebiusSshAfterRestart(
   err: unknown,
 ): boolean {
   return (
-    vm.provider === "nebius" &&
+    getManagedComputeProviderCapabilities(vm.provider).sshKeySync === "ssh" &&
     vm.desired_state === "running" &&
     !!vm.ready_at &&
     vm.metadata?.provider_generation_provisioning !== true &&
@@ -1640,7 +1647,7 @@ export function computeVmNeedsProviderObservation(
   // Nebius implements an intentional stop by deleting the instance while
   // retaining its disks. Provider inventory independently detects cloud drift.
   return !(
-    vm.provider === "nebius" &&
+    !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance &&
     vm.desired_state === "stopped" &&
     vm.state === "stopped"
   );
@@ -1709,9 +1716,7 @@ async function waitForSsh(
     throw new Error("managed VM home volume row is missing");
   }
   const expectedHomeDevice = homeVolume
-    ? vm.provider === "gcp"
-      ? `/dev/disk/by-id/google-${homeVolume.provider_disk_id}`
-      : "/dev/disk/by-id/virtio-home"
+    ? getComputeProviderAdapter(vm.provider).homeVolumeDevicePath(homeVolume)
     : undefined;
   const command = managedVmReadinessCommand(vm, expectedHomeDevice);
   while (Date.now() < deadline) {
@@ -1835,7 +1840,12 @@ async function ensureVmPublicAddress(vm: ComputeVmRow): Promise<ComputeVmRow> {
   // Nebius-managed VMs use provider-assigned dynamic addresses. The instance
   // controller records the observed address and updates DNS after creation.
   // Existing leases with a reserved address keep using it until it is released.
-  if (vm.provider === "nebius" && !vm.public_address_id) return vm;
+  if (
+    getManagedComputeProviderCapabilities(vm.provider).publicAddressModel ===
+      "instance-spec" &&
+    !vm.public_address_id
+  )
+    return vm;
   const observed = await observeVmPhase(vm, "ensure_public_address", async () =>
     ensureProviderComputePublicAddress(vm),
   );
@@ -2117,7 +2127,7 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
         old_state: current.state,
         new_state: "recovering",
         status: "started",
-        details: { provider: "nebius" },
+        details: { provider: repairing.provider },
       });
       await observeVmPhase(repairing, "provider_replace_lost_ssh", async () =>
         replaceProviderComputeInstance(repairing),
@@ -2335,7 +2345,7 @@ async function start(vm: ComputeVmRow) {
   if (disposition === "wait") return;
   if (
     observed.status === "error" &&
-    vm.provider === "nebius" &&
+    !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance &&
     vm.effective_pricing_model === "spot"
   ) {
     // A terminal Nebius instance cannot be started reliably. Replace only the
@@ -2481,7 +2491,10 @@ async function switchToOnDemand(vm: ComputeVmRow) {
     },
     error: null,
   }))!;
-  if (fallback.provider === "nebius") {
+  if (
+    !getManagedComputeProviderCapabilities(fallback.provider)
+      .pricingModelChangeInPlace
+  ) {
     await provision(fallback);
   } else {
     await start(fallback);
@@ -2528,7 +2541,10 @@ async function probeAndReturnToSpot(vm: ComputeVmRow) {
     state: "starting",
     effective_pricing_model: "spot",
   }))!;
-  if (spot.provider === "nebius") {
+  if (
+    !getManagedComputeProviderCapabilities(spot.provider)
+      .pricingModelChangeInPlace
+  ) {
     await provision(spot);
   } else {
     await start(spot);
@@ -3049,7 +3065,8 @@ async function reconcile(vm: ComputeVmRow) {
   // automatic restart (a restart would be refused until the price falls).
   if (
     vm.state === "ready" &&
-    vm.provider === "nebius" &&
+    getManagedComputeProviderCapabilities(vm.provider).spotPricing ===
+      "max-price" &&
     vm.desired_pricing_model === "spot" &&
     vm.effective_pricing_model === "spot"
   ) {
@@ -3082,10 +3099,10 @@ async function reconcile(vm: ComputeVmRow) {
     const interrupted = (await updateComputeVm(vm.id, {
       state: "recovering",
       public_ip: null,
-      error:
-        vm.provider === "nebius"
-          ? "Provider stopped this Spot VM; recreating the instance on a fresh placement while preserving its disks and address. This is usually a Spot preemption, not a capacity error."
-          : "Provider stopped this Spot VM; restarting automatically. This is usually a Spot preemption, not a capacity error.",
+      error: !getManagedComputeProviderCapabilities(vm.provider)
+        .stopKeepsInstance
+        ? "Provider stopped this Spot VM; recreating the instance on a fresh placement while preserving its disks and address. This is usually a Spot preemption, not a capacity error."
+        : "Provider stopped this Spot VM; restarting automatically. This is usually a Spot preemption, not a capacity error.",
       spot_recovery_state: {
         ...recorded.state,
         phase: "retrying_spot",

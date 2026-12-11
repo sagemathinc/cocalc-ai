@@ -5,6 +5,7 @@
 
 import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
+import { MANAGED_COMPUTE_PROVIDER_IDS } from "@cocalc/util/compute-vm-providers";
 import centralLog from "@cocalc/database/postgres/central-log";
 import { COMPUTE_AGENT_GRANTS_PROJECT_DETAIL_FIELD } from "@cocalc/conat/hub/api/compute";
 import { publishProjectDetailInvalidationBestEffort } from "@cocalc/server/account/project-detail-feed";
@@ -201,7 +202,7 @@ export async function requireAgentComputeGrant(
          created_at, metadata
        ) VALUES (
          $1,$2,$3,$4,$5,$5,$3,$6,'{}'::uuid[],false,
-         ARRAY['gcp','nebius']::text[],ARRAY[]::text[],NULL,0,0,0,0,$7,NOW(),$8
+         $9::text[],ARRAY[]::text[],NULL,0,0,0,0,$7,NOW(),$8
        ) ON CONFLICT (secret_hash) DO NOTHING`,
       [
         grantId,
@@ -218,6 +219,7 @@ export async function requireAgentComputeGrant(
           issued_at_s: opts.auth.issued_at_s,
           token_expires_at_s: opts.auth.expires_at_s,
         },
+        [...MANAGED_COMPUTE_PROVIDER_IDS],
       ],
     );
     ({ rows } = await pool.query(

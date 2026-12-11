@@ -3,6 +3,7 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
+import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import { createHash, randomUUID } from "node:crypto";
 import createPurchase from "@cocalc/server/purchases/create-purchase";
 import type { PoolClient } from "@cocalc/database/pool";
@@ -159,7 +160,8 @@ export async function settleComputeVmFundingLocal(
   return withFundingAccountTransaction(opts.account_id, async (client) => {
     if (opts.release_undispatched) {
       // Course-only: a replaced restart authorization never ran.
-      if (opts.binding.source.kind !== "course") fundingConflict(RELEASE_REFUSED);
+      if (opts.binding.source.kind !== "course")
+        fundingConflict(RELEASE_REFUSED);
       const course = await lockVmFundingReservation(client, opts);
       const {
         rows: [{ now }],
@@ -333,10 +335,10 @@ export async function settleComputeVmFundingLocal(
       storageMs,
       binding.protected_usd,
     );
-    const egressExact =
-      request.provider === "gcp"
-        ? toDecimal(egressBytes).div(1_000_000_000).mul("0.1")
-        : toDecimal(0);
+    const egressExact = getManagedComputeProviderCapabilities(request.provider)
+      .egressBilled
+      ? toDecimal(egressBytes).div(1_000_000_000).mul("0.1")
+      : toDecimal(0);
     const allocatedEgress = egressExact.gt(binding.egress_usd)
       ? toDecimal(binding.egress_usd)
       : egressExact;
@@ -458,7 +460,7 @@ export async function settleComputeVmFundingLocal(
     // that later storage-only interval. Deletion still requires its own watermark.
     const finalized =
       (opts.deleted === true || !!transferredAt) &&
-      (request.provider === "nebius" ||
+      (!getManagedComputeProviderCapabilities(request.provider).egressBilled ||
         binding.resource_kind === "compute-volume" ||
         (opts.egress_finalized === true &&
           completeThrough != null &&

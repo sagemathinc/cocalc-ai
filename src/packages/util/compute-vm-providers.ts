@@ -1,0 +1,151 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// The managed "Virtual Machines" providers and what each one supports. This
+// is the single list of provider ids: validators, SQL arrays and UI choices
+// derive from it. Code that needs a provider property reads a capability here
+// instead of comparing provider ids; provider-specific server operations go
+// through the adapter registry in @cocalc/server/compute/providers.
+
+import { NEBIUS_SPOT_OFFERED } from "@cocalc/util/consts/nebius-spot";
+
+export const MANAGED_COMPUTE_PROVIDER_IDS = ["gcp", "nebius"] as const;
+
+export type ManagedComputeProviderId =
+  (typeof MANAGED_COMPUTE_PROVIDER_IDS)[number];
+
+export interface ManagedComputeProviderCapabilities {
+  /** Short name used in messages, e.g. "zone is required for GCP managed compute". */
+  label: string;
+  /** Instances and volumes are zonal: requests name a zone, and the region is
+   * derived from it. */
+  supportsZones: boolean;
+  /** Spot pricing is offered at all. */
+  supportsSpot: boolean;
+  /** Spot is limited to GPU machines that the catalog marks preemptible. */
+  spotRequiresPreemptibleGpuMachine: boolean;
+  /** "catalog": Spot rates come from the daily price catalog.
+   * "max-price": a Spot rate comes from a live quote and the VM's cap, and the
+   * provider stops the VM when the price rises above the cap (#684). */
+  spotPricing: "catalog" | "max-price";
+  /** Persistent home volumes can be created and attached. */
+  supportsPersistentVolumes: boolean;
+  /** Volume sizes must be a multiple of this; undefined means any integer. */
+  volumeSizeIncrementGb?: number;
+  /** Disk type of new home volumes and boot-disk rate estimates. */
+  defaultVolumeDiskType: "balanced" | "ssd";
+  /** Machine type used to price a standalone volume, if the rate estimator
+   * needs one. */
+  volumePricingMachineType?: string;
+  /** Default boot disk size offered by the catalog. */
+  defaultBootDiskGb: number;
+  /** Public egress is metered and billed to the VM's payer. */
+  egressBilled: boolean;
+  /** Windows VMs are supported. */
+  windowsSupported: boolean;
+  /** "reserved-attach": a reserved static address is attached to the running
+   * instance. "instance-spec": a preallocated address is bound in the
+   * immutable instance spec; without one the provider assigns an address that
+   * is observed after creation. */
+  publicAddressModel: "reserved-attach" | "instance-spec";
+  /** An intentional stop keeps the instance. When false, the instance is
+   * deleted while its disks and address are kept, and the next start
+   * provisions a new instance. */
+  stopKeepsInstance: boolean;
+  /** The pricing model can be changed on the stopped instance. When false,
+   * the instance is replaced (disks and address are kept). */
+  pricingModelChangeInPlace: boolean;
+  /** A stopped instance's machine type can be changed in place. */
+  machineTypeChangeInPlace: boolean;
+  /** "metadata": managed SSH keys are kept in instance metadata and the
+   * startup script. "ssh": the controller pushes keys over SSH; a VM that
+   * lost them is repaired by replacing its instance. */
+  sshKeySync: "metadata" | "ssh";
+  /** Until the provider assigns an instance id, the instance name is stored
+   * as a provisional id. */
+  provisionalInstanceIds: boolean;
+}
+
+export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
+  Record<ManagedComputeProviderId, Readonly<ManagedComputeProviderCapabilities>>
+> = {
+  gcp: {
+    label: "GCP",
+    supportsZones: true,
+    supportsSpot: true,
+    spotRequiresPreemptibleGpuMachine: false,
+    spotPricing: "catalog",
+    supportsPersistentVolumes: true,
+    volumeSizeIncrementGb: undefined,
+    defaultVolumeDiskType: "balanced",
+    volumePricingMachineType: "e2-standard-2",
+    defaultBootDiskGb: 20,
+    egressBilled: true,
+    windowsSupported: true,
+    publicAddressModel: "reserved-attach",
+    stopKeepsInstance: true,
+    pricingModelChangeInPlace: true,
+    machineTypeChangeInPlace: true,
+    sshKeySync: "metadata",
+    provisionalInstanceIds: false,
+  },
+  nebius: {
+    label: "Nebius",
+    supportsZones: false,
+    // on-demand only until Nebius spot pricing is supported (#684)
+    supportsSpot: NEBIUS_SPOT_OFFERED,
+    spotRequiresPreemptibleGpuMachine: true,
+    spotPricing: "max-price",
+    supportsPersistentVolumes: true,
+    volumeSizeIncrementGb: 93,
+    defaultVolumeDiskType: "ssd",
+    volumePricingMachineType: undefined,
+    defaultBootDiskGb: 40,
+    egressBilled: false,
+    windowsSupported: false,
+    publicAddressModel: "instance-spec",
+    stopKeepsInstance: false,
+    pricingModelChangeInPlace: false,
+    machineTypeChangeInPlace: false,
+    sshKeySync: "ssh",
+    provisionalInstanceIds: true,
+  },
+};
+
+export function isManagedComputeProviderId(
+  value: unknown,
+): value is ManagedComputeProviderId {
+  return (MANAGED_COMPUTE_PROVIDER_IDS as readonly unknown[]).includes(value);
+}
+
+/** Capabilities of a known provider; throws for an unknown id so that a new
+ * provider can never silently inherit another provider's behaviour. */
+export function getManagedComputeProviderCapabilities(
+  id: ManagedComputeProviderId,
+): Readonly<ManagedComputeProviderCapabilities> {
+  if (!isManagedComputeProviderId(id)) {
+    throw new Error(`unknown managed compute provider '${id}'`);
+  }
+  return MANAGED_COMPUTE_PROVIDER_CAPABILITIES[id];
+}
+
+/** Capabilities for an untrusted value, or undefined if it is not a managed
+ * compute provider id. */
+export function findManagedComputeProviderCapabilities(
+  value: unknown,
+): Readonly<ManagedComputeProviderCapabilities> | undefined {
+  return isManagedComputeProviderId(value)
+    ? MANAGED_COMPUTE_PROVIDER_CAPABILITIES[value]
+    : undefined;
+}
+
+/** Provider ids that have a capability, e.g. for SQL filters. */
+export function managedComputeProviderIdsWhere(
+  predicate: (capabilities: ManagedComputeProviderCapabilities) => boolean,
+): ManagedComputeProviderId[] {
+  return MANAGED_COMPUTE_PROVIDER_IDS.filter((id) =>
+    predicate(MANAGED_COMPUTE_PROVIDER_CAPABILITIES[id]),
+  );
+}

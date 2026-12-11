@@ -3,6 +3,7 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
+import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import getPool from "@cocalc/database/pool";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
@@ -499,7 +500,7 @@ async function meterLockedVm(
       public_egress_bytes: Number(prior.egress.total_bytes ?? 0),
       egress_complete_through: prior.egress.metered_through_at,
       egress_finalized:
-        vm.provider === "nebius" ||
+        !getManagedComputeProviderCapabilities(vm.provider).egressBilled ||
         new Date(prior.egress.metered_through_at) >=
           new Date(prior.running_until),
     });
@@ -573,7 +574,11 @@ export async function meterCourseVmEgress(
   if (!result) return;
   const measuredCost = toDecimal(bytes)
     .div(1_000_000_000)
-    .mul(current.provider === "gcp" ? "0.1" : "0");
+    .mul(
+      getManagedComputeProviderCapabilities(current.provider).egressBilled
+        ? "0.1"
+        : "0",
+    );
   const metadata = {
     ...previous,
     error: null,
@@ -581,7 +586,11 @@ export async function meterCourseVmEgress(
     metered_through_at: opts.end.toISOString(),
     finalized: opts.finalize,
     total_cost_usd: moneyToDbString(measuredCost),
-    unit_cost_usd_per_gb: current.provider === "gcp" ? "0.1" : "0",
+    unit_cost_usd_per_gb: getManagedComputeProviderCapabilities(
+      current.provider,
+    ).egressBilled
+      ? "0.1"
+      : "0",
   };
   // pg timestamps may include microseconds, but the interval returned to the
   // worker is a JavaScript Date. Compare the initial watermark at that precision.
@@ -611,7 +620,7 @@ export async function observeCourseVmLiveEgress(
   const current = await getComputeVmById(vm.id);
   if (
     !current ||
-    current.provider !== "gcp" ||
+    !getManagedComputeProviderCapabilities(current.provider).egressBilled ||
     current.instance_generation !== vm.instance_generation ||
     current.metadata?.billing?.course_funding?.funding_epoch !==
       vm.metadata?.billing?.course_funding?.funding_epoch

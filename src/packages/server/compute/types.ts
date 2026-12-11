@@ -17,7 +17,8 @@ export type ComputeVmState =
 
 export type ComputeVmDesiredState = "running" | "stopped" | "deleted";
 export type ComputeVmPricingModel = "spot" | "on_demand";
-export type ManagedComputeProviderId = "gcp" | "nebius";
+export type { ManagedComputeProviderId } from "@cocalc/util/compute-vm-providers";
+import type { ManagedComputeProviderId } from "@cocalc/util/compute-vm-providers";
 export type ManagedComputeOperatingSystem = "linux" | "windows";
 export type ManagedComputeVolumeDiskType =
   | "balanced"

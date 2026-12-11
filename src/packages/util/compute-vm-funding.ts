@@ -3,6 +3,8 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
+import type { ManagedComputeProviderId } from "@cocalc/util/compute-vm-providers";
+
 export interface CourseVmFundingSource {
   kind: "course";
   pool_id: string;
@@ -123,7 +125,7 @@ export interface ReserveComputeVmFundingRequest {
   owner_account_id: string;
   owning_bay_id: string;
   funding_epoch: string;
-  provider: "gcp" | "nebius";
+  provider: ManagedComputeProviderId;
   hourly_cost_usd: string;
   storage_hourly_cost_usd: string;
   pricing_snapshot: Record<string, unknown>;

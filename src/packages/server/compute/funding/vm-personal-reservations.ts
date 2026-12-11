@@ -2,6 +2,7 @@
  * This file is part of CoCalc: Copyright (c) 2026 Sagemath, Inc.
  * License: MS-RSL - see LICENSE.md for details
  */
+import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "@cocalc/database/pool";
 import type {
@@ -209,7 +210,7 @@ async function reservePersonalResourceInTransaction(
     now,
   );
   const egress =
-    !home && vm!.provider === "gcp"
+    !home && getManagedComputeProviderCapabilities(vm!.provider).egressBilled
       ? fundingAmount(process.env.COCALC_COURSE_VM_EGRESS_RESERVE_USD ?? "1", {
           positive: true,
         })
@@ -402,7 +403,9 @@ export async function checkPersonalVmFunding(
     const meter = reservation.pricing_snapshot.meter;
     if (
       binding.resource_kind !== "compute-volume" &&
-      reservation.pricing_snapshot.request.provider === "gcp"
+      getManagedComputeProviderCapabilities(
+        reservation.pricing_snapshot.request.provider,
+      ).egressBilled
     ) {
       if (
         toDecimal(meter?.public_egress_bytes ?? 0)

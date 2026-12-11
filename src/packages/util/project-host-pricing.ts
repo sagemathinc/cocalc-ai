@@ -195,17 +195,20 @@ function normalizeSurchargeFraction(value: unknown): number {
   return numeric / 100;
 }
 
+const DEDICATED_HOST_SURCHARGE_SETTING: Record<
+  DedicatedHostPricedProvider,
+  keyof DedicatedHostSurchargeSettings
+> = {
+  gcp: "project_hosts_gcp_surcharge_percent",
+  nebius: "project_hosts_nebius_surcharge_percent",
+};
+
 export function getDedicatedHostSurchargeFraction(
   provider: DedicatedHostPricedProvider,
   settings?: DedicatedHostSurchargeSettings | null,
 ): number {
-  if (provider === "gcp") {
-    return normalizeSurchargeFraction(
-      settings?.project_hosts_gcp_surcharge_percent,
-    );
-  }
   return normalizeSurchargeFraction(
-    settings?.project_hosts_nebius_surcharge_percent,
+    settings?.[DEDICATED_HOST_SURCHARGE_SETTING[provider]],
   );
 }
 
