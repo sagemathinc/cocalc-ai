@@ -358,8 +358,7 @@ async function startHttpListener(
   tls: TlsConfig,
 ) {
   let httpServer:
-    | ReturnType<typeof createHttpServer>
-    | ReturnType<typeof createHttpsServer>;
+    ReturnType<typeof createHttpServer> | ReturnType<typeof createHttpsServer>;
   if (tls.enabled) {
     const { key, cert, keyPath, certPath } = getOrCreateSelfSigned(
       tls.hostname,
@@ -1840,10 +1839,7 @@ export async function main(
 }
 
 // Allow running directly via `node dist/main.js`.
-if (
-  require.main === module &&
-  process.argv[2] === PERSIST_RECORDS_RECOVER_COMMAND
-) {
+if (require.main === module && process.argv[2] === PERSIST_RECORDS_RECOVER_COMMAND) {
   // an operator command (028 ALT-D2): nothing else starts; the process ends
   // once its report is written
   mainPersistRecordsRecover(process.argv.slice(3));
