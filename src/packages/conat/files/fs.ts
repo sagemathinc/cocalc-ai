@@ -1309,6 +1309,64 @@ function isDuplicateWatchServerError(
   );
 }
 
+export const FS_ADMISSION_RETRIES = 3;
+const FS_ADMISSION_RETRY_MAX_DELAY_MS = 5_000;
+
+// Whether an error is a refusal that asks to be retried later: code 429 with
+// retry_after_ms, which the fs service's per-project admission (C2) sends
+// before running the method.  Other 429s (no retry_after_ms) are not retried.
+export function isRetryLaterRefusal(err: any): boolean {
+  return (
+    `${err?.code}` === "429" &&
+    Number.isSafeInteger(err?.retry_after_ms) &&
+    err.retry_after_ms >= 0
+  );
+}
+
+export async function retryAdmissionRefusal<T>(
+  operation: () => Promise<T>,
+  {
+    retries = FS_ADMISSION_RETRIES,
+    sleep = (ms: number) =>
+      new Promise<void>((resolve) => setTimeout(resolve, ms)),
+  }: { retries?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation();
+    } catch (err) {
+      if (attempt >= retries || !isRetryLaterRefusal(err)) throw err;
+      const base = Math.min(
+        FS_ADMISSION_RETRY_MAX_DELAY_MS,
+        (err as any).retry_after_ms * (attempt + 1),
+      );
+      await sleep(base + Math.floor(Math.random() * 250));
+    }
+  }
+}
+
+// The fs call proxy, with every remote method retried on an admission refusal
+// (safe for any method: a refused call never ran).  Methods fsClient assigns
+// itself are kept as they are: they reach the remote through the retrying ones.
+function retryingAdmissionRefusals<T extends object>(call: T): T {
+  const own = new Map<PropertyKey, unknown>();
+  return new Proxy(call, {
+    get(target, name, receiver) {
+      if (own.has(name)) return own.get(name);
+      const value = Reflect.get(target, name, receiver);
+      if (typeof value !== "function" || typeof name === "symbol") {
+        return value;
+      }
+      return (...args: unknown[]) =>
+        retryAdmissionRefusal(() => value.apply(target, args));
+    },
+    set(_target, name, value) {
+      own.set(name, value);
+      return true;
+    },
+  });
+}
+
 export function fsClient({
   client,
   subject,
@@ -1321,16 +1379,20 @@ export function fsClient({
   waitForInterest?: boolean;
 }): FilesystemClient {
   const resolvedClient = requireClient(client, "fsClient");
-  let call = resolvedClient.call<FilesystemClient>(subject, {
-    timeout,
-    waitForInterest,
-  });
+  let call = retryingAdmissionRefusals(
+    resolvedClient.call<FilesystemClient>(subject, {
+      timeout,
+      waitForInterest,
+    }),
+  );
   // Reconcile a lost reply before receipt retention expires. A slow write can
   // remain in flight across attempts; the server still executes it only once.
-  const receiptCall = resolvedClient.call<FileWriteReceipts>(subject, {
-    timeout: Math.min(timeout, 10_000),
-    waitForInterest,
-  });
+  const receiptCall = retryingAdmissionRefusals(
+    resolvedClient.call<FileWriteReceipts>(subject, {
+      timeout: Math.min(timeout, 10_000),
+      waitForInterest,
+    }),
+  );
   call.reserveWrite = receiptCall.reserveWrite.bind(receiptCall);
   call.writeReceiptStatus = receiptCall.writeReceiptStatus.bind(receiptCall);
   call.writeFileWithReceipt =

@@ -12,6 +12,12 @@ project on the host, so one buggy client hammering one project could take all
 of it. This adds an in-flight cap per subject (one subject per project): when a
 project already has that many fs calls running, the next one is refused with
 code 429 and retry_after_ms, the fields conat service errors already carry.
+The refusal comes before the method runs, so fsClient retries it (a bounded
+number of times) whatever the method.
+
+Long-running methods (FS_LONG_RUNNING_METHODS: searches, disk usage, backups,
+tree copies, notebook import) count against a separate, smaller budget per
+project, so a big search never holds the slots that stat, read and write need.
 
 It also counts compare-and-swap refusals (ETAG_MISMATCH), so a client stuck in a
 conflict loop shows up.
@@ -28,6 +34,26 @@ import { getLogger } from "@cocalc/conat/logger";
 const logger = getLogger("conat:files:fs-admission");
 
 export const FS_ADMISSION_RETRY_AFTER_MS = 1_000;
+
+export const FS_LONG_RUNNING_METHODS: ReadonlySet<string> = new Set([
+  "cp",
+  "du",
+  "dust",
+  "fd",
+  "find",
+  "jupyterImportIpynb",
+  "ouch",
+  "ripgrep",
+  "rustic",
+]);
+
+type Budget = "fs_project_max_active" | "fs_project_max_active_long";
+
+function budgetOf(method: string): Budget {
+  return FS_LONG_RUNNING_METHODS.has(method)
+    ? "fs_project_max_active_long"
+    : "fs_project_max_active";
+}
 
 const stats = { denied: 0, etagMismatch: 0 };
 
@@ -47,16 +73,19 @@ export class FsAdmission {
   constructor(
     private readonly options: {
       maxPerSubject?: () => number;
+      maxLongPerSubject?: () => number;
       projectIdOf?: (subject: string) => string | undefined;
     } = {},
   ) {}
 
-  private maxPerSubject = (): number =>
-    this.options.maxPerSubject?.() ??
-    getServiceAdmissionLimit("fs_project_max_active");
+  private maximum = (budget: Budget): number =>
+    (budget === "fs_project_max_active"
+      ? this.options.maxPerSubject?.()
+      : this.options.maxLongPerSubject?.()) ?? getServiceAdmissionLimit(budget);
 
-  activeFor(subject: string): number {
-    return this.active.get(subject) ?? 0;
+  // in-flight calls of a subject in one budget (ordinary by default)
+  activeFor(subject: string, budget: Budget = "fs_project_max_active"): number {
+    return this.active.get(`${budget}\0${subject}`) ?? 0;
   }
 
   run = async <T>(
@@ -64,11 +93,13 @@ export class FsAdmission {
     method: string,
     fn: () => Promise<T>,
   ): Promise<T> => {
-    const key = subject ?? "";
-    const current = this.activeFor(key);
-    const maximum = this.maxPerSubject();
+    const subjectKey = subject ?? "";
+    const budget = budgetOf(method);
+    const key = `${budget}\0${subjectKey}`;
+    const current = this.active.get(key) ?? 0;
+    const maximum = this.maximum(budget);
     if (current >= maximum) {
-      this.deny({ key, method, current, maximum });
+      this.deny({ subject: subjectKey, budget, method, current, maximum });
     }
     this.active.set(key, current + 1);
     try {
@@ -79,7 +110,7 @@ export class FsAdmission {
       }
       throw err;
     } finally {
-      const next = this.activeFor(key) - 1;
+      const next = (this.active.get(key) ?? 0) - 1;
       if (next <= 0) {
         this.active.delete(key);
       } else {
@@ -89,12 +120,14 @@ export class FsAdmission {
   };
 
   private deny({
-    key,
+    subject: key,
+    budget,
     method,
     current,
     maximum,
   }: {
-    key: string;
+    subject: string;
+    budget: Budget;
     method: string;
     current: number;
     maximum: number;
@@ -104,7 +137,7 @@ export class FsAdmission {
     recordServiceAdmissionDenial({
       surface: "fs-service",
       source: "per-project",
-      limit: serviceAdmissionLimitEnvName("fs_project_max_active"),
+      limit: serviceAdmissionLimitEnvName(budget),
       current,
       maximum,
       reason: "too many concurrent file operations for this project",
