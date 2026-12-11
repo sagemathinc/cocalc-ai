@@ -42,12 +42,10 @@ function sameOrUnder(host: string, domain: string): boolean {
 // Why a parent domain can't hold per-project origins on this site, or
 // undefined if it can.  Project content there must never receive the site's
 // cookies: so not the site's host, not a parent or a child of it, and not
-// under the domain the site sets its cookies on.  This does not compute
-// registrable domains (no public suffix list): a parent that only shares the
-// site's registrable domain (uc.example.org for app.example.org) passes, but
-// is same-site, so SameSite=Lax cookies of that registrable domain would
-// reach it.  Use a domain of its own, as PROD and DEV do
-// (sagebrushusercontent.com / .dev).
+// under the domain the site sets its cookies on.  The server passes that
+// cookie domain from deriveBrowserCookieDomain, which is the site's
+// registrable domain (app.example.org -> example.org), so a sibling such as
+// uc.example.org is refused too.
 export function sagebrushOriginsSiteConflict({
   parent,
   site_host,

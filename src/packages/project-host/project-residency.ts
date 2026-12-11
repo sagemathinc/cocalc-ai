@@ -18,6 +18,7 @@ is resident, with nothing to restore.
 import { ConatError } from "@cocalc/conat/util";
 import { getProject } from "./sqlite/projects";
 import { getProjectProvisioning } from "./sqlite/provisioning";
+import { getProjectVolume } from "./sqlite/project-volumes";
 import { withProjectVolumeLifecycleLock } from "./project-volume-lifecycle";
 
 export const PROJECT_NOT_RESIDENT = "PROJECT_NOT_RESIDENT";
@@ -48,6 +49,12 @@ export async function whileProjectStorageDeleting<T>(
 export function isProjectResident(project_id: string): boolean {
   if (deleting.has(project_id)) return false;
   if (getProject(project_id) == null) return false;
+  // The home was removed here (a deletion, even one whose later cleanup or
+  // reporting failed, or one that leaves the ledger to its caller; a restore
+  // swapping it; the inventory audit finding it gone): not resident until a
+  // start or restore records it present again.  (A project never started has
+  // no row at all: resident, nothing to restore.)
+  if (getProjectVolume(project_id, "home")?.present === false) return false;
   return getProjectProvisioning(project_id)?.provisioned !== false;
 }
 

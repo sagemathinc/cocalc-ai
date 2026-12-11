@@ -1384,13 +1384,23 @@ export class SandboxedFilesystem {
         if (err?.code === "ENOENT") {
           const next = dirname(ancestor);
           if (next === ancestor) {
-            return;
+            break;
           }
           ancestor = next;
           continue;
         }
         throw err;
       }
+    }
+    // No folder on the path exists: then the sandbox's own base must, or a
+    // recursive create would make it (and the folders above it).  A sandbox
+    // whose home was deleted (a project archived or moved) fails closed.
+    const { sandboxBasePath } = await this.resolvePathInSandbox(path);
+    if (!(await exists(sandboxBasePath))) {
+      throw new SandboxError(
+        `ENOENT: the sandbox root no longer exists, '${path}'`,
+        { errno: -2, code: "ENOENT", syscall: "mkdir", path },
+      );
     }
   };
 

@@ -9,6 +9,11 @@ jest.mock("./sqlite/projects", () => ({ getProject: () => localRow }));
 jest.mock("./sqlite/provisioning", () => ({
   getProjectProvisioning: () => ledger,
 }));
+let homeVolume: any;
+jest.mock("./sqlite/project-volumes", () => ({
+  getProjectVolume: (_id: string, kind: string) =>
+    kind === "home" ? homeVolume : undefined,
+}));
 
 import {
   assertProjectResident,
@@ -20,6 +25,20 @@ import {
 import { withProjectVolumeLifecycleLock } from "./project-volume-lifecycle";
 
 describe("whether this host holds a project's files", () => {
+  beforeEach(() => {
+    homeVolume = undefined;
+  });
+
+  it("doesn't once its home was recorded removed, whatever the ledger says", () => {
+    localRow = { project_id: "p" };
+    ledger = { provisioned: true };
+    homeVolume = { present: false };
+    expect(isProjectResident("p")).toBe(false);
+    // a start or restore records it present again
+    homeVolume = { present: true };
+    expect(isProjectResident("p")).toBe(true);
+  });
+
   it("does for a provisioned project, and for a new one never started", () => {
     localRow = { project_id: "p" };
     ledger = { provisioned: true };
@@ -79,6 +98,7 @@ describe("G1 against a deletion racing client file access", () => {
   beforeEach(() => {
     localRow = { project_id: "p" };
     ledger = { provisioned: true };
+    homeVolume = undefined;
     home = "home";
     created = 0;
   });
@@ -138,5 +158,57 @@ describe("G1 against a deletion racing client file access", () => {
       ),
     ).rejects.toThrow("btrfs said no");
     await expect(access()).resolves.toBe("home");
+  });
+
+  it("refuses access queued behind a deletion whose cleanup failed after the home was gone", async () => {
+    // A call passes the residency check before the deletion starts; by the
+    // time it looks, the home is gone, so it queues for the lifecycle lock.
+    // The deletion removes the home (recorded absent), then a later cleanup
+    // step throws before the ledger update, and the mark drops.
+    let homeGone!: () => void;
+    const gone = new Promise<void>((resolve) => (homeGone = resolve));
+    let created2 = 0;
+    const queued = getResidentHomeOrCreate({
+      project_id: "p",
+      existing: async () => {
+        await gone;
+        return home;
+      },
+      create: async () => {
+        created2 += 1;
+        return "new empty home";
+      },
+    });
+    const outcome = queued.then(
+      () => "created",
+      (err) => err?.code,
+    );
+    const deletion = withProjectVolumeLifecycleLock("p", () =>
+      whileProjectStorageDeleting("p", async () => {
+        home = undefined;
+        homeVolume = { present: false };
+        homeGone();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        throw new Error("persist volume cleanup failed");
+      }),
+    );
+    await expect(deletion).rejects.toThrow("cleanup failed");
+    expect(await outcome).toBe(PROJECT_NOT_RESIDENT);
+    expect(ledger).toEqual({ provisioned: true });
+    expect(created2).toBe(0);
+  });
+
+  it("refuses access after a deletion that leaves the ledger to its caller", async () => {
+    // e.g. reportProvisioned:false: the ledger still says provisioned
+    await withProjectVolumeLifecycleLock("p", () =>
+      whileProjectStorageDeleting("p", async () => {
+        home = undefined;
+        homeVolume = { present: false };
+      }),
+    );
+    await expect(access()).rejects.toMatchObject({
+      code: PROJECT_NOT_RESIDENT,
+    });
+    expect(created).toBe(0);
   });
 });

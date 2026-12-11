@@ -1,13 +1,16 @@
 /*
 Process-local async locks keyed by absolute host path.
 
-Every mutation of a path through the sandbox's single-path API holds the lock
-for each path it touches, so a compare-and-swap write's check-then-write can't
-be interleaved with another write to the same file and lose it.  Locked:
+Every mutation of a path's content or name through the sandbox's single-path
+API holds the lock for each path it touches, so a compare-and-swap write's
+check-then-write can't be interleaved with another write to the same file and
+lose it.  Locked:
 writeFile (plain and patch), appendFile, truncate, copyFile (its destination),
 rename and move (both paths), unlink, rm and rmdir (the paths given), link and
 symlink.  The map is module level, not per SandboxedFilesystem, because several
 sandbox instances can serve the same project in one process.
+
+Not locked, since they change no file's content: mkdir, chmod and utimes.
 
 Not covered (they still write outside these locks):
 - processes inside a running project (a terminal, a kernel);
