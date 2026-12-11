@@ -15,7 +15,7 @@ import getLogger from "@cocalc/backend/logger";
 import LRU from "lru-cache";
 import { moneyToDbString, toDecimal } from "@cocalc/util/money";
 import { registerBillingAuthorityAccount } from "@cocalc/server/purchases/billing-authority/context";
-import { billingAccountsTable } from "@cocalc/server/purchases/billing-account";
+import { billingAccountRefusedSql } from "@cocalc/server/purchases/billing-authority/refused-accounts";
 
 const logger = getLogger("purchases:create-statements");
 
@@ -325,15 +325,8 @@ async function createNextStatement({
              WHERE statements.account_id=purchases.account_id
                AND statements.interval=$2 AND statements.time=$1)
           AND account_id <> ALL($3::UUID[])
-          -- the billing authority refuses these accounts (as in
-          -- assertBillingAccountsAllowed); their statements wait until then
-          AND NOT EXISTS (
-            SELECT 1 FROM billing_authority_account_fences fence
-             WHERE fence.account_id=purchases.account_id AND fence.frozen)
-          AND NOT EXISTS (
-            SELECT 1 FROM ${billingAccountsTable()} billing
-             WHERE billing.account_id=purchases.account_id
-               AND (billing.banned IS TRUE OR billing.deleted IS TRUE))
+          -- accounts the billing authority refuses wait until it allows them
+          AND NOT ${billingAccountRefusedSql("purchases.account_id")}
         GROUP BY account_id
         ORDER BY MIN(time), account_id
         LIMIT 1`,

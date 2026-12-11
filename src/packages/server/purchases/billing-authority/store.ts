@@ -24,6 +24,7 @@ import type {
   BillingAuthoritySubmitRequest,
 } from "./protocol";
 import { billingAccountsTable } from "@cocalc/server/purchases/billing-account";
+import { billingAccountRefusedSql } from "./refused-accounts";
 import { normalizeBillingAuthorityError } from "./error-normalization";
 import {
   billingAuthorityAccountIds,
@@ -451,19 +452,10 @@ async function assertBillingAccountsAllowed(
   accountIds: string[],
 ): Promise<void> {
   if (accountIds.length === 0) return;
-  const accountTable = billingAccountsTable();
   const { rows } = await db.query<{ account_id: string }>(
-    `SELECT account_id
-       FROM (
-         SELECT account_id
-           FROM billing_authority_account_fences
-          WHERE account_id=ANY($1::UUID[]) AND frozen
-         UNION ALL
-         SELECT account_id
-           FROM ${accountTable}
-          WHERE account_id=ANY($1::UUID[])
-            AND (banned IS TRUE OR deleted IS TRUE)
-       ) AS blocked
+    `SELECT checked.account_id
+       FROM unnest($1::UUID[]) AS checked(account_id)
+      WHERE ${billingAccountRefusedSql("checked.account_id")}
       LIMIT 1`,
     [accountIds],
   );

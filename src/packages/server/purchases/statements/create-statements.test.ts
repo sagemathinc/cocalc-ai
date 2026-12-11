@@ -467,4 +467,65 @@ describe("an account that can't get its statement doesn't block the others", () 
     );
     expect(rows[0].n).toBe(1);
   }, 30000);
+  it("an account frozen over two month cutoffs gets one statement, at the latest cutoff, covering both months", async () => {
+    // months of their own, before every other test's purchases
+    const [frozen] = await queue(["2023-05-10T00:00:00Z"]);
+    await createPurchase({
+      account_id: frozen,
+      service: "student-pay",
+      description: {},
+      client: null,
+      cost: 2,
+    });
+    await getPool().query(
+      "UPDATE purchases SET time='2023-06-10T00:00:00Z' WHERE account_id=$1 AND cost=2",
+      [frozen],
+    );
+    await getPool().query(
+      "INSERT INTO billing_authority_account_fences (account_id, frozen) VALUES ($1, TRUE)",
+      [frozen],
+    );
+    // the June 1 and July 1 rounds pass while it is frozen
+    await createMonthStatements({
+      now: new Date("2023-06-20T08:00:00Z"),
+      max_statements: 2,
+    });
+    await createMonthStatements({
+      now: new Date("2023-07-20T08:00:00Z"),
+      max_statements: 2,
+    });
+    expect(await monthStatements([frozen])).toHaveLength(0);
+
+    await getPool().query(
+      "UPDATE billing_authority_account_fences SET frozen=FALSE WHERE account_id=$1",
+      [frozen],
+    );
+    await createMonthStatements({
+      now: new Date("2023-07-20T08:00:00Z"),
+      max_statements: 2,
+    });
+    await createMonthStatements({
+      now: new Date("2023-07-20T08:00:00Z"),
+      max_statements: 2,
+    });
+    // no statement for June 1: one, dated July 1, with both months' purchases
+    const { rows: statements } = await getPool().query(
+      "SELECT id, time, total_charges, num_charges, balance FROM statements WHERE interval='month' AND account_id=$1",
+      [frozen],
+    );
+    expect(statements).toHaveLength(1);
+    expect(statements[0].time.toISOString()).toBe("2023-07-01T00:00:00.000Z");
+    expect(toDecimal(statements[0].total_charges).toNumber()).toBe(3);
+    expect(statements[0].num_charges).toBe(2);
+    expect(toDecimal(statements[0].balance).toNumber()).toBe(-3);
+    // each purchase on it exactly once
+    const { rows: links } = await getPool().query(
+      "SELECT month_statement_id FROM purchases WHERE account_id=$1",
+      [frozen],
+    );
+    expect(links.map((r) => r.month_statement_id)).toEqual([
+      statements[0].id,
+      statements[0].id,
+    ]);
+  }, 30000);
 });
