@@ -183,6 +183,27 @@ describe("facade read path over a real sandbox", () => {
     ]);
   });
 
+  it("refuses a path through a symlinked folder, so dot data stays out of reach", async () => {
+    await mkdir(join(home, ".ssh"));
+    await writeFile(join(home, ".ssh", "id_rsa"), "secret");
+    await symlink(".ssh", join(home, "notes"));
+    await symlink("hw", join(home, "work"));
+    await expect(call("list", "notes")).rejects.toMatchObject({
+      code: "SYMLINK",
+    });
+    await expect(call("read", "notes/id_rsa")).rejects.toMatchObject({
+      code: "SYMLINK",
+    });
+    // also to a plain folder: every path names where it really is
+    await expect(call("read", "work/b.py")).rejects.toMatchObject({
+      code: "SYMLINK",
+    });
+    expect(await call("versions", ["notes/id_rsa", "work/b.py"])).toEqual([
+      { path: "notes/id_rsa", missing: true },
+      { path: "work/b.py", missing: true },
+    ]);
+  });
+
   const itOnLinux = process.platform === "linux" ? it : it.skip;
   itOnLinux("refuses a FIFO without blocking", async () => {
     execFileSync("mkfifo", [join(home, "pipe")]);
@@ -238,6 +259,18 @@ describe("facade read path over a real sandbox", () => {
     await expect(call("chmod", "a.ipynb")).rejects.toMatchObject({
       code: "EACCES",
     });
+    // nothing inherited from Object.prototype is a method
+    for (const m of [
+      "constructor",
+      "__proto__",
+      "toString",
+      "hasOwnProperty",
+      "valueOf",
+    ]) {
+      await expect(call(m, "a.ipynb")).rejects.toMatchObject({
+        code: "EACCES",
+      });
+    }
     refuseProject = true;
     await expect(call("list", "")).rejects.toMatchObject({
       code: "PROJECT_NOT_RESIDENT",
