@@ -10,7 +10,10 @@ export const PROJECT_SECRETS_SSH_PRIVATE_KEY_PATH = ".ssh/id_ed25519";
 export const PROJECT_SECRETS_SSH_PUBLIC_KEY_PATH = ".ssh/id_ed25519.pub";
 export const PROJECT_SECRETS_PURPOSE = "project-secrets:v1";
 export const PROJECT_SECRETS_KEY_ID = "site-master-key-v1";
-export const PROJECT_SECRETS_MAX_COUNT = 20;
+// A project's secrets are delivered to its host in one message, so count
+// times value size must stay well under conat's MAX_PAYLOAD (8 MiB): 50 x 64
+// KiB is 3.125 MiB of values (project-secrets-limits.test.ts checks this).
+export const PROJECT_SECRETS_MAX_COUNT = 50;
 export const PROJECT_SECRET_NAME_MAX_LENGTH = 128;
 export const PROJECT_SECRET_VALUE_MAX_BYTES = 64 * 1024;
 
