@@ -35,6 +35,34 @@ export function sagebrushOriginsParent(
   return value;
 }
 
+function sameOrUnder(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+// Why a parent domain can't hold per-project origins on this site, or
+// undefined if it can.  Project content there must never receive the site's
+// cookies or be same-site with it: so not the site's host, not a parent or a
+// child of it, and not under the domain the site sets its cookies on.
+export function sagebrushOriginsSiteConflict({
+  parent,
+  site_host,
+  cookie_domain,
+}: {
+  parent: string;
+  site_host?: string;
+  cookie_domain?: string;
+}): string | undefined {
+  const site = `${site_host ?? ""}`.trim().toLowerCase();
+  const cookies = `${cookie_domain ?? ""}`.trim().toLowerCase();
+  if (site && (sameOrUnder(parent, site) || sameOrUnder(site, parent))) {
+    return `${parent} is the site's host or a parent or child of it (${site})`;
+  }
+  if (cookies && sameOrUnder(parent, cookies)) {
+    return `${parent} is under the site's cookie domain (${cookies})`;
+  }
+  return undefined;
+}
+
 export function isValidSagebrushOriginsSetting(value: string): boolean {
   const trimmed = `${value ?? ""}`.trim();
   return !trimmed || sagebrushOriginsParent(trimmed) != null;
@@ -68,9 +96,11 @@ function hexToBytes(hex: string): Uint8Array {
 }
 
 // The DNS label for a project: "p-" plus 26 base32 characters (130 bits).
+// The project id is lowercased first, so every caller (hub, frontend) derives
+// the same origin whatever the case of the id it holds.
 export function sagebrushProjectLabel(project_id: string): string {
   // No maxBytes, so this is always defined.
-  const { sha256 } = sha256Utf8(project_id)!;
+  const { sha256 } = sha256Utf8(`${project_id}`.trim().toLowerCase())!;
   return `p-${base32(hexToBytes(sha256)).slice(0, LABEL_LENGTH)}`;
 }
 

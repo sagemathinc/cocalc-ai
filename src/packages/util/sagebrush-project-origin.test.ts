@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   isValidSagebrushOriginsSetting,
   sagebrushOriginsParent,
+  sagebrushOriginsSiteConflict,
   sagebrushProjectLabel,
   sagebrushProjectOrigin,
 } from "./sagebrush-project-origin";
@@ -65,5 +66,38 @@ describe("sagebrush project origin", () => {
       isValidSagebrushOriginsSetting("https://sagebrushusercontent.com"),
     ).toBe(false);
     expect(isValidSagebrushOriginsSetting("localhost")).toBe(false);
+  });
+
+  it("derives the same label whatever the case of the project id", () => {
+    expect(sagebrushProjectLabel(PROJECT.toUpperCase())).toBe(
+      sagebrushProjectLabel(PROJECT),
+    );
+    expect(sagebrushProjectLabel(` ${PROJECT} `)).toBe(
+      sagebrushProjectLabel(PROJECT),
+    );
+  });
+
+  it("finds a parent that would share the site's cookies", () => {
+    const site = { site_host: "cocalc.ai", cookie_domain: "cocalc.ai" };
+    for (const parent of ["cocalc.ai", "u.cocalc.ai", "a.b.cocalc.ai"]) {
+      expect(sagebrushOriginsSiteConflict({ parent, ...site })).toBeDefined();
+    }
+    const sub = {
+      site_host: "staging.example.co.uk",
+      cookie_domain: "example.co.uk",
+    };
+    for (const parent of ["example.co.uk", "u.example.co.uk"]) {
+      expect(sagebrushOriginsSiteConflict({ parent, ...sub })).toBeDefined();
+    }
+    for (const parent of [
+      "sagebrushusercontent.com",
+      "notcocalc.ai", // a suffix match only at a label boundary
+    ]) {
+      expect(sagebrushOriginsSiteConflict({ parent, ...site })).toBeUndefined();
+    }
+    // no site host configured: nothing to compare with
+    expect(
+      sagebrushOriginsSiteConflict({ parent: "cocalc.ai" }),
+    ).toBeUndefined();
   });
 });

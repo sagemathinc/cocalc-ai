@@ -1084,7 +1084,7 @@ export const EXTRAS: SettingsExtras = {
     password: true,
   }),
   sagebrush_origins: sagebrushSetting("Sagebrush in Projects: Parent Domain", {
-    desc: 'Parent domain of the per-project Sagebrush origins (each project opens at https://p-<k>.<this domain>), `sagebrushusercontent.com` on PROD, `sagebrushusercontent.dev` on DEV and staging. It turns on "Open in Sagebrush" for projects with the pilot flag. Blank is the kill switch: minting, exchanging and renewing Sagebrush page tokens are refused, and open Sagebrush tabs stop syncing within 15 minutes.',
+    desc: 'Parent domain of the per-project Sagebrush origins (each project opens at https://p-<k>.<this domain>), `sagebrushusercontent.com` on PROD, `sagebrushusercontent.dev` on DEV and staging. It turns on "Open in Sagebrush" for projects with the pilot flag. Blank is the kill switch: minting, exchanging and renewing Sagebrush page tokens are refused, and open Sagebrush tabs stop syncing within 15 minutes. It must be a domain of its own: not the domain of this site or a parent or child of it, and not under the domain this site sets its cookies on (such a value is refused and counts as blank).',
     valid: isValidSagebrushOriginsSetting,
   }),
   sagebrush_purge_obligation: sagebrushSetting("Sagebrush Purge Obligation", {

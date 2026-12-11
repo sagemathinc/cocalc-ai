@@ -1,7 +1,8 @@
 let setting: string | undefined;
+let dns: string | undefined = "cocalc.ai";
 
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({ sagebrush_origins: setting }),
+  getServerSettings: async () => ({ sagebrush_origins: setting, dns }),
 }));
 
 import {
@@ -41,5 +42,25 @@ describe("Sagebrush in projects: allowlist and kill switch", () => {
     await expect(expectedSagebrushOrigin(PROJECT)).resolves.toBe(
       `https://${sagebrushProjectLabel(PROJECT)}.sagebrushusercontent.com`,
     );
+  });
+
+  it("counts a parent inside the site's cookie scope as off", async () => {
+    dns = "lite1b.cocalc.ai";
+    for (const value of [
+      "lite1b.cocalc.ai", // the site's host
+      "x.lite1b.cocalc.ai", // under it
+      "cocalc.ai", // above it, and its cookie domain
+      "usercontent.cocalc.ai", // under the cookie domain
+    ]) {
+      setting = value;
+      await expect(assertSagebrushInProjectsEnabled()).rejects.toMatchObject({
+        code: SAGEBRUSH_OFF,
+      });
+    }
+    setting = "sagebrushusercontent.dev";
+    await expect(assertSagebrushInProjectsEnabled()).resolves.toBe(
+      "sagebrushusercontent.dev",
+    );
+    dns = "cocalc.ai";
   });
 });
