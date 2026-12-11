@@ -15,6 +15,7 @@ import getLogger from "@cocalc/backend/logger";
 import LRU from "lru-cache";
 import { moneyToDbString, toDecimal } from "@cocalc/util/money";
 import { registerBillingAuthorityAccount } from "@cocalc/server/purchases/billing-authority/context";
+import { billingAccountsTable } from "@cocalc/server/purchases/billing-account";
 
 const logger = getLogger("purchases:create-statements");
 
@@ -77,7 +78,30 @@ const lastCalled = new LRU<string, true>({
   max: 1000,
 });
 
-export const _TEST_ = { lastCalled };
+// Accounts whose statement for a given cutoff failed (for example because
+// the billing authority refuses the account while its billing is frozen).
+// They are left out of the bounded queue for a while, so they can't block the
+// accounts after them, and are tried again later.
+const SKIP_ACCOUNT_MS = 1000 * 3600;
+const MAX_FAILED_ACCOUNTS_PER_ROUND = 25;
+const skipped = new LRU<string, true>({ ttl: SKIP_ACCOUNT_MS, max: 10000 });
+
+function skipKey(time: Date, interval: Interval, account_id: string): string {
+  return `${interval}|${time.toISOString()}|${account_id}`;
+}
+
+function skippedAccounts(time: Date, interval: Interval): string[] {
+  const prefix = skipKey(time, interval, "");
+  const accounts: string[] = [];
+  for (const key of skipped.keys()) {
+    if (key.startsWith(prefix)) accounts.push(key.slice(prefix.length));
+  }
+  return accounts;
+}
+
+type StatementAccountError = Error & { statement_account_id?: string };
+
+export const _TEST_ = { lastCalled, skipped };
 
 export async function createStatements({
   time, // must be in the past
@@ -95,8 +119,35 @@ export async function createStatements({
   }
   if (Number.isFinite(max_statements)) {
     const limit = Math.max(0, Math.floor(max_statements));
-    for (let i = 0; i < limit; i += 1) {
-      if (!(await createNextStatement({ time, interval }))) break;
+    let created = 0;
+    let failed = 0;
+    while (created < limit && failed < MAX_FAILED_ACCOUNTS_PER_ROUND) {
+      try {
+        if (
+          !(await createNextStatement({
+            time,
+            interval,
+            skip: skippedAccounts(time, interval),
+          }))
+        ) {
+          break;
+        }
+        created += 1;
+      } catch (err) {
+        const account_id = (err as StatementAccountError)?.statement_account_id;
+        if (!account_id) throw err;
+        // One account that can't get its statement (e.g. its billing is
+        // frozen) must not hold up every account after it in the queue:
+        // set it aside for a while and go on with the next one.
+        failed += 1;
+        skipped.set(skipKey(time, interval, account_id), true);
+        logger.warn("createStatements: skipping an account for now", {
+          time,
+          interval,
+          account: account_id.slice(0, 8),
+          err: `${err}`,
+        });
+      }
     }
     return;
   }
@@ -249,12 +300,15 @@ export async function createStatements({
 async function createNextStatement({
   time,
   interval,
+  skip,
 }: {
   time: Date;
   interval: Interval;
+  skip: string[];
 }): Promise<boolean> {
   const statementColumn = `${interval}_statement_id`;
   const client = await getTransactionClient();
+  let account_id: string | undefined;
   try {
     // The authority has one executor, but this lock also makes manual calls
     // safe and keeps selection plus statement assignment indivisible.
@@ -270,12 +324,22 @@ async function createNextStatement({
             SELECT 1 FROM statements
              WHERE statements.account_id=purchases.account_id
                AND statements.interval=$2 AND statements.time=$1)
+          AND account_id <> ALL($3::UUID[])
+          -- the billing authority refuses these accounts (as in
+          -- assertBillingAccountsAllowed); their statements wait until then
+          AND NOT EXISTS (
+            SELECT 1 FROM billing_authority_account_fences fence
+             WHERE fence.account_id=purchases.account_id AND fence.frozen)
+          AND NOT EXISTS (
+            SELECT 1 FROM ${billingAccountsTable()} billing
+             WHERE billing.account_id=purchases.account_id
+               AND (billing.banned IS TRUE OR billing.deleted IS TRUE))
         GROUP BY account_id
         ORDER BY MIN(time), account_id
         LIMIT 1`,
-      [time, interval],
+      [time, interval, skip],
     );
-    const account_id = accounts[0]?.account_id;
+    account_id = accounts[0]?.account_id;
     if (!account_id) {
       await client.query("COMMIT");
       return false;
@@ -334,6 +398,10 @@ async function createNextStatement({
     return true;
   } catch (err) {
     await client.query("ROLLBACK").catch(() => undefined);
+    if (account_id && err != null && typeof err === "object") {
+      // the failure is this account's: the caller can go on without it
+      (err as StatementAccountError).statement_account_id = account_id;
+    }
     throw err;
   } finally {
     client.release();
