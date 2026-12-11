@@ -18,12 +18,12 @@ export default async function statementMaintenance({
   try {
     await createDayStatements({ max_statements });
   } catch (err) {
-    logger.debug(`WARNING: Nonfatal error creating day statements -- ${err}`);
+    logger.warn(`Nonfatal error creating day statements -- ${err}`);
   }
   try {
     await createMonthStatements({ max_statements });
   } catch (err) {
-    logger.debug(`WARNING: Nonfatal error creating month statements -- ${err}`);
+    logger.warn(`Nonfatal error creating month statements -- ${err}`);
   }
 
   try {

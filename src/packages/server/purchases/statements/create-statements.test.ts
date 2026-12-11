@@ -17,6 +17,7 @@ import getStatements from "./get-statements";
 import { _TEST_ as EMAIL_TEST } from "./email-new-statements";
 import getPurchases from "../get-purchases";
 import { before, after, getPool } from "@cocalc/server/test";
+import * as authorityContext from "@cocalc/server/purchases/billing-authority/context";
 
 beforeAll(async () => {
   await before({ noConat: true });
@@ -334,5 +335,197 @@ describe("emailing statements created after their cutoff", () => {
       [late],
     );
     expect(await selected()).toEqual([]);
+  }, 30000);
+});
+
+describe("an account that can't get its statement doesn't block the others", () => {
+  // purchases in a month of their own, so only these accounts are queued
+  const now = new Date("2024-04-20T08:00:00Z");
+  const monthStatements = async (accounts: string[]) =>
+    (
+      await getPool().query(
+        "SELECT account_id, total_charges FROM statements WHERE interval='month' AND account_id=ANY($1)",
+        [accounts],
+      )
+    ).rows;
+  async function queue(times: string[]) {
+    const accounts = times.map(() => uuid());
+    for (const [i, account_id] of accounts.entries()) {
+      await createTestAccount(account_id);
+      await createPurchase({
+        account_id,
+        service: "student-pay",
+        description: {},
+        client: null,
+        cost: 1,
+      });
+      await getPool().query(
+        "UPDATE purchases SET time=$1 WHERE account_id=$2",
+        [times[i], account_id],
+      );
+    }
+    return accounts;
+  }
+
+  it("leaves out an account whose billing the authority refuses, then makes its statement once it is allowed again", async () => {
+    // the refused account has the oldest purchase: it would be first in line
+    const [refused, a, b] = await queue([
+      "2024-03-01T00:00:00Z",
+      "2024-03-02T00:00:00Z",
+      "2024-03-03T00:00:00Z",
+    ]);
+    await getPool().query(
+      "UPDATE accounts SET deleted=TRUE WHERE account_id=$1",
+      [refused],
+    );
+    await createMonthStatements({ now, max_statements: 2 });
+    expect(
+      (await monthStatements([refused, a, b])).map((s) => s.account_id).sort(),
+    ).toEqual([a, b].sort());
+
+    await getPool().query(
+      "UPDATE accounts SET deleted=FALSE WHERE account_id=$1",
+      [refused],
+    );
+    await createMonthStatements({ now, max_statements: 2 });
+    await createMonthStatements({ now, max_statements: 2 });
+    // exactly one statement, with its purchase counted once
+    const statements = await monthStatements([refused]);
+    expect(statements).toHaveLength(1);
+    expect(toDecimal(statements[0].total_charges).toNumber()).toBe(1);
+  }, 30000);
+
+  it("keeps a frozen account's purchases off statements until its billing is unfrozen", async () => {
+    const [frozen, a] = await queue([
+      "2024-03-07T00:00:00Z",
+      "2024-03-08T00:00:00Z",
+    ]);
+    await getPool().query(
+      "INSERT INTO billing_authority_account_fences (account_id, frozen) VALUES ($1, TRUE)",
+      [frozen],
+    );
+    const linked = async () =>
+      (
+        await getPool().query(
+          "SELECT count(*)::INT AS n FROM purchases WHERE account_id=$1 AND month_statement_id IS NOT NULL",
+          [frozen],
+        )
+      ).rows[0].n;
+    await createMonthStatements({ now, max_statements: 2 });
+    await createMonthStatements({ now, max_statements: 2 });
+    expect(
+      (await monthStatements([frozen, a])).map((s) => s.account_id),
+    ).toEqual([a]);
+    expect(await linked()).toBe(0);
+
+    await getPool().query(
+      "UPDATE billing_authority_account_fences SET frozen=FALSE WHERE account_id=$1",
+      [frozen],
+    );
+    await createMonthStatements({ now, max_statements: 2 });
+    expect(await monthStatements([frozen])).toHaveLength(1);
+    expect(await linked()).toBe(1);
+  }, 30000);
+
+  it("skips an account whose statement fails, goes on with the next, and retries it later without counting anything twice", async () => {
+    const [failing, a, b] = await queue([
+      "2024-03-04T00:00:00Z",
+      "2024-03-05T00:00:00Z",
+      "2024-03-06T00:00:00Z",
+    ]);
+    const spy = jest
+      .spyOn(authorityContext, "registerBillingAuthorityAccount")
+      .mockImplementation(async (account_id: string) => {
+        if (account_id === failing) throw Error("unexpected failure");
+      });
+    try {
+      // the failure doesn't use up the round's statements
+      await createMonthStatements({ now, max_statements: 2 });
+      expect(
+        (await monthStatements([failing, a, b]))
+          .map((s) => s.account_id)
+          .sort(),
+      ).toEqual([a, b].sort());
+      // set aside: a later round doesn't try it again right away
+      spy.mockClear();
+      await createMonthStatements({ now, max_statements: 2 });
+      expect(spy).not.toHaveBeenCalledWith(failing);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // later (the skip has expired), it succeeds: one statement, counted once
+    _TEST_.skipped.clear();
+    await createMonthStatements({ now, max_statements: 2 });
+    await createMonthStatements({ now, max_statements: 2 });
+    const statements = await monthStatements([failing]);
+    expect(statements).toHaveLength(1);
+    expect(toDecimal(statements[0].total_charges).toNumber()).toBe(1);
+    const { rows } = await getPool().query(
+      "SELECT count(*)::INT AS n FROM purchases WHERE account_id=$1 AND month_statement_id IS NOT NULL",
+      [failing],
+    );
+    expect(rows[0].n).toBe(1);
+  }, 30000);
+  it("an account frozen over two month cutoffs gets one statement, at the latest cutoff, covering both months", async () => {
+    // months of their own, before every other test's purchases
+    const [frozen] = await queue(["2023-05-10T00:00:00Z"]);
+    await createPurchase({
+      account_id: frozen,
+      service: "student-pay",
+      description: {},
+      client: null,
+      cost: 2,
+    });
+    await getPool().query(
+      "UPDATE purchases SET time='2023-06-10T00:00:00Z' WHERE account_id=$1 AND cost=2",
+      [frozen],
+    );
+    await getPool().query(
+      "INSERT INTO billing_authority_account_fences (account_id, frozen) VALUES ($1, TRUE)",
+      [frozen],
+    );
+    // the June 1 and July 1 rounds pass while it is frozen
+    await createMonthStatements({
+      now: new Date("2023-06-20T08:00:00Z"),
+      max_statements: 2,
+    });
+    await createMonthStatements({
+      now: new Date("2023-07-20T08:00:00Z"),
+      max_statements: 2,
+    });
+    expect(await monthStatements([frozen])).toHaveLength(0);
+
+    await getPool().query(
+      "UPDATE billing_authority_account_fences SET frozen=FALSE WHERE account_id=$1",
+      [frozen],
+    );
+    await createMonthStatements({
+      now: new Date("2023-07-20T08:00:00Z"),
+      max_statements: 2,
+    });
+    await createMonthStatements({
+      now: new Date("2023-07-20T08:00:00Z"),
+      max_statements: 2,
+    });
+    // no statement for June 1: one, dated July 1, with both months' purchases
+    const { rows: statements } = await getPool().query(
+      "SELECT id, time, total_charges, num_charges, balance FROM statements WHERE interval='month' AND account_id=$1",
+      [frozen],
+    );
+    expect(statements).toHaveLength(1);
+    expect(statements[0].time.toISOString()).toBe("2023-07-01T00:00:00.000Z");
+    expect(toDecimal(statements[0].total_charges).toNumber()).toBe(3);
+    expect(statements[0].num_charges).toBe(2);
+    expect(toDecimal(statements[0].balance).toNumber()).toBe(-3);
+    // each purchase on it exactly once
+    const { rows: links } = await getPool().query(
+      "SELECT month_statement_id FROM purchases WHERE account_id=$1",
+      [frozen],
+    );
+    expect(links.map((r) => r.month_statement_id)).toEqual([
+      statements[0].id,
+      statements[0].id,
+    ]);
   }, 30000);
 });
