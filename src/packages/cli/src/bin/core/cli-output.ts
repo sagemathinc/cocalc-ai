@@ -18,6 +18,18 @@ type OutputGlobals = {
   account_id?: string;
 };
 
+/** Machine-readable details a command attached to its error (a plain
+ * object under `cli_details`), passed through as `error.details`. */
+function cliDetails(error: unknown): Record<string, unknown> | undefined {
+  const details =
+    error && typeof error === "object"
+      ? (error as { cli_details?: unknown }).cli_details
+      : undefined;
+  return details && typeof details === "object" && !Array.isArray(details)
+    ? (details as Record<string, unknown>)
+    : undefined;
+}
+
 function errorCode(error: unknown, message: string): string {
   const direct =
     error && typeof error === "object" ? `${(error as any).code ?? ""}` : "";
@@ -305,7 +317,10 @@ export function emitError(
       : undefined;
   const { retry_after_ms } = serviceErrorAttributes(error);
   const approval = agentGrantApprovalDetails(error);
-  const details = approval ?? parseHardDeleteRateLimitDetails(code, message);
+  const details =
+    approval ??
+    parseHardDeleteRateLimitDetails(code, message) ??
+    cliDetails(error);
   let api = ctx.apiBaseUrl;
   if (!api && ctx.globals?.api) {
     try {

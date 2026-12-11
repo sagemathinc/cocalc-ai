@@ -1300,3 +1300,76 @@ test("memory prune sends its selectors and dry run; stats is namespaces", async 
     { action: "memory", op: "namespaces" },
   ]);
 });
+
+test("rpc inspect --to NAME inspects the exact attempt without the ids", async () => {
+  const { network, directory } = peers();
+  const reviewer = directory.peers[0].member.endpoint;
+  const requests: any[] = [];
+  const transport = mock.method(
+    require("../../core/agent-message"),
+    "sendIdentityMessage",
+    async (request: any) => {
+      requests.push(request);
+      if (request.action === "destinations") return directory;
+      return {
+        version: 3,
+        attempt_id: request.attempt_id,
+        agent_network_id: request.agent_network_id,
+        target: request.target,
+        outcome: "rejected",
+        reason: "no such attempt",
+        observed_at: Date.now(),
+      };
+    },
+  );
+  const attempt_id = randomUUID();
+  try {
+    const output: any[] = [];
+    await topLevel(output).parseAsync(
+      ["agent", "rpc", "inspect", attempt_id, "--to", "reviewer"],
+      { from: "user" },
+    );
+    const inspect = requests.find(({ action }) => action === "inspect");
+    assert.deepEqual(inspect, {
+      version: 3,
+      action: "inspect",
+      attempt_id,
+      agent_network_id: network,
+      target: reviewer,
+    });
+    assert.match(output[0].summary, /^Not delivered: no such attempt\./);
+    // never a send
+    assert.equal(
+      requests.some(({ action }) => action === "send"),
+      false,
+    );
+    // --to with explicit ids is refused before asking anything
+    requests.length = 0;
+    await assert.rejects(
+      topLevel([]).parseAsync(
+        [
+          "agent",
+          "rpc",
+          "inspect",
+          attempt_id,
+          "--to",
+          "reviewer",
+          "--to-agent",
+          reviewer.agent_id,
+        ],
+        { from: "user" },
+      ),
+      /either --to NAME or --to-agent/,
+    );
+    // and without --to, the ids are still required
+    await assert.rejects(
+      topLevel([]).parseAsync(["agent", "rpc", "inspect", attempt_id], {
+        from: "user",
+      }),
+      /give --to NAME, or --agent-network and --to-agent/,
+    );
+    assert.equal(requests.length, 0);
+  } finally {
+    transport.mock.restore();
+  }
+});

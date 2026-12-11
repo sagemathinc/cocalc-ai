@@ -8,7 +8,10 @@ import type { ProjectCommandDeps } from "../project";
 import { constants } from "node:fs";
 import { open, writeFile } from "node:fs/promises";
 import { sendIdentityMessage } from "../../core/agent-message";
-import { sendExternalAgentMessage } from "../../core/external-agent-message";
+import {
+  resolveExternalAgentName,
+  sendExternalAgentMessage,
+} from "../../core/external-agent-message";
 import {
   INBOX_WAIT_DEFAULT_POLL_SECONDS,
   inboxWakeSummary,
@@ -18,6 +21,7 @@ import {
 import {
   resolveAgentName,
   resolveBroadcastTargets,
+  resolveRuntimeAgentName,
 } from "../../core/agent-destination";
 import { saveInboxAttachments } from "../../core/agent-inbox-attachments";
 import type { ExternalAgentInboxAttachment } from "@cocalc/conat/agents/external";
@@ -82,9 +86,17 @@ total, copied into the recipient's project. "accepted" means the recipient's
 turn was admitted (started or queued), not finished. A reply arrives as a new
 message in your thread. The network is chosen automatically when a peer is in
 one network (live delivery is preferred); otherwise pass --network TITLE.
-Exit status of send and broadcast: 0 all accepted, 2 rejected, 3 unknown
-(inspect; never resend automatically), 1 error (it may come after submission:
-inspect, or repeat the same --broadcast-id, before sending again).
+Exit status of send (its JSON has outcome, reason, code and chat_effect):
+  0 accepted: admitted (delivered).
+  2 rejected: not delivered; chat_effect says whether it was saved anyway.
+  3 unknown: no authoritative answer; the reason says why. It may still
+    run: never resend automatically; settle it without resending with
+    cocalc agent rpc inspect ATTEMPT_ID --to NAME (or the exact command
+    in its summary).
+  1 error before submission: nothing was sent (code agent_send_not_submitted,
+    details.submitted false); fix the cause and send again.
+Broadcast exits the same way, except that 1 may come after submission:
+inspect, or repeat the same --broadcast-id, before sending again.
 "retryable": true means busy with nothing saved: send again after a few
 seconds. There are no group names such as "all": list the peers with
 broadcast --to a,b.
@@ -490,8 +502,15 @@ export function registerAgentCommands(
   rpc
     .command("inspect <attempt-id>")
     .option("--external-agent <profile>", "use an enrolled external agent")
-    .requiredOption("--agent-network <uuid>", "exact Agent Network")
-    .requiredOption("--to-agent <uuid>", "target from the original outcome")
+    .option(
+      "--to <name>",
+      "the peer's name, as given to send (instead of --to-agent and its target)",
+    )
+    .option(
+      "--agent-network <uuid-or-title>",
+      "exact Agent Network (with --to: only if the peer is in several; the one the send used)",
+    )
+    .option("--to-agent <uuid>", "target from the original outcome")
     .option("--target-project <uuid>", "target project (a project agent)")
     .option(
       "--target-account <uuid>",
@@ -506,6 +525,49 @@ export function registerAgentCommands(
     )
     .action(async (attempt_id, opts, cmd) => {
       const globals = globalsFrom(cmd);
+      if (opts.to !== undefined) {
+        if (
+          opts.toAgent !== undefined ||
+          opts.targetProject !== undefined ||
+          opts.targetAccount !== undefined ||
+          opts.targetInstallation !== undefined
+        )
+          throw new Error(
+            "give either --to NAME or --to-agent with its target, not both",
+          );
+        const resolved = opts.externalAgent
+          ? await resolveExternalAgentName(
+              opts.externalAgent,
+              opts.to,
+              opts.agentNetwork,
+            )
+          : await resolveRuntimeAgentName(
+              opts.to,
+              globals.api,
+              opts.agentNetwork,
+            );
+        const request = {
+          version: 3 as const,
+          action: "inspect" as const,
+          attempt_id,
+          agent_network_id: resolved.agent_network_id,
+          target: resolved.target,
+        };
+        const outcome = (
+          opts.externalAgent
+            ? await sendExternalAgentMessage(opts.externalAgent, request)
+            : await sendIdentityMessage(request, globals.api)
+        ) as AgentRpcOutcome;
+        emitSuccess({ globals }, `${prefix} rpc inspect`, {
+          ...outcome,
+          summary: agentRpcInspectSummary(outcome),
+        });
+        return;
+      }
+      if (!opts.agentNetwork || !opts.toAgent)
+        throw new Error(
+          "give --to NAME, or --agent-network and --to-agent with --target-project (or --target-account and --target-installation)",
+        );
       const external =
         opts.targetAccount !== undefined ||
         opts.targetInstallation !== undefined;

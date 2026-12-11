@@ -259,7 +259,10 @@ test("network send uses one scoped request and reports a lost result as unknown"
     );
     assert.equal((await sendIdentityMessage(request)).outcome, "accepted");
     lost = true;
-    assert.equal((await sendIdentityMessage(request)).outcome, "unknown");
+    const unknown = (await sendIdentityMessage(request)) as AgentRpcOutcome;
+    assert.equal(unknown.outcome, "unknown");
+    // The reason names the cause, not only "no response".
+    assert.match(unknown.reason ?? "", /\(acknowledgment lost\)/);
     assert.equal(calls, 2);
   } finally {
     stub.mock.restore();

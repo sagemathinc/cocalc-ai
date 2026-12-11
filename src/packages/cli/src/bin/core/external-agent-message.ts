@@ -1,4 +1,5 @@
 import { connect } from "@cocalc/conat/core/client";
+import { agentRpcErrorCause } from "./agent-rpc-cause";
 import { selectProjectApiRelayTransport } from "../../core/api-relay";
 import {
   externalAgentInbox,
@@ -198,7 +199,7 @@ export async function sendExternalAgentMessage(
     if (!submissionStarted && request.action === "send")
       return rpcOutcome(request, "rejected", {
         chat_effect: "none",
-        reason: "External agent sign-in unavailable; no submission attempted.",
+        reason: `External agent sign-in unavailable (${agentRpcErrorCause(error)}); no submission attempted.`,
       });
     if (request.action === "prepare-attachments")
       return rpcOutcome(request, "rejected", {
@@ -209,13 +210,11 @@ export async function sendExternalAgentMessage(
       });
     if (request.action === "withdraw")
       return rpcOutcome(request, "unknown", {
-        reason:
-          "No authoritative response; inspect to see whether it was withdrawn.",
+        reason: `No authoritative response (${agentRpcErrorCause(error)}); inspect to see whether it was withdrawn.`,
       });
     if (request.action === "send" || request.action === "inspect")
       return rpcOutcome(request, "unknown", {
-        reason:
-          "No authoritative response; inspect before explicitly retrying. Work may have been accepted.",
+        reason: `No authoritative response (${agentRpcErrorCause(error)}); inspect before explicitly retrying. Work may have been accepted.`,
       });
     throw error;
   } finally {

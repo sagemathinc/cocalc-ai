@@ -62,13 +62,59 @@ export interface AgentSendResult {
   delivery_mode?: string;
 }
 
+/** The error code of a send that failed before the message was submitted:
+ * nothing was sent, so it is safe to fix the cause and send again. */
+export const AGENT_SEND_NOT_SUBMITTED = "agent_send_not_submitted";
+
+/**
+ * Sends one message. Each outcome it returns is final for this attempt
+ * (accepted, rejected or unknown). It throws only before the message is
+ * submitted, with code AGENT_SEND_NOT_SUBMITTED and the outcome in
+ * `cli_details`: nothing was sent.
+ */
 export async function sendAgentMessage(
   opts: AgentSendOptions,
+): Promise<AgentSendResult> {
+  const attemptId = opts.attemptId || randomUUID();
+  const stage = { submitting: false };
+  try {
+    return await sendAgentMessageAttempt({ ...opts, attemptId }, stage);
+  } catch (err) {
+    // Not expected once submitting (the transports turn every failure of
+    // the send itself into an outcome), but if it happens it may have been
+    // sent: pass it on as an ordinary error, never as "not submitted".
+    if (stage.submitting) throw err;
+    throw agentSendNotSubmitted(err, attemptId);
+  }
+}
+
+export function agentSendNotSubmitted(err: unknown, attempt_id: string) {
+  const message = err instanceof Error ? err.message : `${err}`;
+  const cause =
+    err && typeof err === "object" && (err as any).code != null
+      ? `${(err as any).code}`
+      : undefined;
+  return Object.assign(new Error(message), {
+    code: AGENT_SEND_NOT_SUBMITTED,
+    cli_details: {
+      outcome: "rejected" as const,
+      chat_effect: "none" as const,
+      submitted: false,
+      attempt_id,
+      ...(cause ? { cause_code: cause } : {}),
+      hint: "Nothing was sent: fix the cause and send again.",
+    },
+  });
+}
+
+async function sendAgentMessageAttempt(
+  opts: AgentSendOptions & { attemptId: string },
+  stage: { submitting: boolean },
 ): Promise<AgentSendResult> {
   if ((!opts.toAgent && !opts.to) || (opts.toAgent && opts.to))
     throw new Error("Name exactly one recipient: a peer name or --to-agent ID");
   if (opts.toAgent) requireUuid(opts.toAgent, "to-agent");
-  const attempt_id = opts.attemptId || randomUUID();
+  const attempt_id = opts.attemptId;
   requireUuid(attempt_id, "attempt-id");
   const send = (request: AgentRpcRequest) =>
     opts.externalAgent
@@ -145,9 +191,7 @@ export async function sendAgentMessage(
   // Before waiting: a shell or tool that times out still has what it needs
   // to learn what happened, without sending again.
   process.stderr.write(
-    isExternalAgentSource(target)
-      ? `Sending (attempt ${attempt_id}). If this is cut off, check without resending: cocalc agent rpc inspect ${attempt_id} --agent-network ${agent_network_id} --to-agent ${target.agent_id} --target-account ${target.account_id} --target-installation ${target.installation_id}${opts.externalAgent ? ` --external-agent ${JSON.stringify(opts.externalAgent)}` : ""}\n`
-      : `Sending (attempt ${attempt_id}). If this is cut off, check without resending: cocalc agent rpc inspect ${attempt_id} --agent-network ${agent_network_id} --to-agent ${target.agent_id} --target-project ${target.project_id}${opts.externalAgent ? ` --external-agent ${JSON.stringify(opts.externalAgent)}` : ""}\n`,
+    `Sending (attempt ${attempt_id}). If this is cut off, check without resending: ${agentRpcInspectCommand(attempt_id, agent_network_id, target, opts.externalAgent)}\n`,
   );
   const result = (outcome: AgentRpcOutcome): AgentSendResult => ({
     outcome,
@@ -207,6 +251,7 @@ export async function sendAgentMessage(
         "Attachment preparation expired before transfer; no message was sent",
       );
   }
+  stage.submitting = true;
   const outcome = (await send({
     ...request,
     ...(opts.reportNoReply ? { report_no_reply: true as const } : {}),
@@ -239,7 +284,25 @@ export async function sendAgentMessage(
   return result(outcome);
 }
 
-/** Exit status for a send outcome: 0 accepted, 2 rejected, 3 unknown. */
+/** The exact `agent rpc inspect` command for one attempt (project agent or
+ * external member), to learn its outcome without sending again. */
+export function agentRpcInspectCommand(
+  attempt_id: string,
+  agent_network_id: string,
+  target: AgentRpcTarget,
+  externalAgent?: string,
+): string {
+  const where = isExternalAgentSource(target)
+    ? `--target-account ${target.account_id} --target-installation ${target.installation_id}`
+    : `--target-project ${target.project_id}`;
+  const profile = externalAgent
+    ? ` --external-agent ${JSON.stringify(externalAgent)}`
+    : "";
+  return `cocalc agent rpc inspect ${attempt_id} --agent-network ${agent_network_id} --to-agent ${target.agent_id} ${where}${profile}`;
+}
+
+/** Exit status for a send outcome: 0 accepted, 2 rejected, 3 unknown.
+ * (1 is an error thrown before submission: nothing was sent.) */
 export function agentSendExitCode(outcome: AgentRpcOutcome["outcome"]) {
   return outcome === "accepted" ? 0 : outcome === "rejected" ? 2 : 3;
 }
@@ -276,12 +339,12 @@ export function agentSendSummary(result: AgentSendResult): string {
         : ""
     }`;
   const target = outcome.target;
-  const profile = result.external_agent
-    ? ` --external-agent ${JSON.stringify(result.external_agent)}`
-    : "";
-  const inspect = isExternalAgentSource(target)
-    ? ""
-    : ` Check without resending: agent rpc inspect ${outcome.attempt_id} --agent-network ${outcome.agent_network_id} --to-agent ${target.agent_id} --target-project ${target.project_id}${profile}.`;
+  const inspect = ` Check without resending: ${agentRpcInspectCommand(
+    outcome.attempt_id,
+    outcome.agent_network_id,
+    target,
+    result.external_agent,
+  )}.`;
   return `UNCONFIRMED: delivery to ${who} via ${network} is not known (${why}). It may still run, so do not resend automatically.${inspect} A deliberate retry needs a new --attempt-id.`;
 }
 
