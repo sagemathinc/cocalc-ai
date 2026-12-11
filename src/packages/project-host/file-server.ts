@@ -146,7 +146,6 @@ import {
   type OversizedFilesReport,
 } from "@cocalc/util/consts/backups";
 import { getProject } from "./sqlite/projects";
-import { assertProjectResident } from "./project-residency";
 import {
   acceptProjectVolumeQuotaDesired,
   bootstrapProjectVolumeQuotaLedger,
