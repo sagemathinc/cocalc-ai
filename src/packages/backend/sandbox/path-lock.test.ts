@@ -1,10 +1,22 @@
 import { SandboxedFilesystem } from "@cocalc/backend/sandbox";
 import { make_patch } from "@cocalc/util/dmp";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathLockCount, withPathLocks } from "./path-lock";
+import { basename, dirname, join } from "node:path";
+import {
+  PathLockTimeoutError,
+  pathLockCount,
+  withPathLocks,
+} from "./path-lock";
 
 const sha256 = (text: string) =>
   createHash("sha256").update(text, "utf8").digest("hex");
@@ -71,6 +83,30 @@ describe("withPathLocks", () => {
     expect(pathLockCount()).toBe(0);
   });
 });
+
+describe("bounded lock wait", () => {
+  it("gives up with EBUSY behind a stuck holder, without blocking later waiters", async () => {
+    let unstick!: () => void;
+    const stuck = withPathLocks(
+      ["/s"],
+      () => new Promise<void>((resolve) => (unstick = resolve)),
+    );
+    await expect(
+      withPathLocks(["/s"], async () => "never", { wait_ms: 20 }),
+    ).rejects.toBeInstanceOf(PathLockTimeoutError);
+    await expect(
+      withPathLocks(["/s"], async () => "x", { wait_ms: 20 }),
+    ).rejects.toMatchObject({ code: "EBUSY" });
+    // the waiters that gave up don't hold up the next one
+    const next = withPathLocks(["/s"], async () => "next");
+    unstick();
+    await stuck;
+    await expect(next).resolves.toBe("next");
+    expect(pathLockCount()).toBe(0);
+  });
+});
+
+const tick = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("sandbox mutations hold the path lock (G6)", () => {
   let home: string;
@@ -144,5 +180,113 @@ describe("sandbox mutations hold the path lock (G6)", () => {
       }
     }
     expect(pathLockCount()).toBe(0);
+  });
+
+  // Hostile: hold a path's lock from outside (as a patch write between its
+  // check and its write does), start a mutation, and prove it doesn't touch
+  // the file until the lock is released.
+  async function provesSerialized(
+    lockPath: string,
+    op: () => Promise<unknown>,
+    unchanged: () => Promise<void>,
+  ) {
+    let release!: () => void;
+    let held!: () => void;
+    const isHeld = new Promise<void>((resolve) => (held = resolve));
+    const key = join(await realpath(dirname(lockPath)), basename(lockPath));
+    const holder = withPathLocks([key], async () => {
+      held();
+      await new Promise<void>((resolve) => (release = resolve));
+    });
+    await isHeld;
+    let done = false;
+    const running = op().finally(() => (done = true));
+    await tick();
+    expect(done).toBe(false);
+    await unchanged();
+    release();
+    await holder;
+    await running;
+  }
+
+  it("serializes appendFile, truncate, copyFile, move, rm, rmdir and symlink with a write", async () => {
+    const fs = new SandboxedFilesystem(home);
+    const b = join(home, "b.txt");
+    const same = async () => expect(await readFile(b, "utf8")).toBe("base\n");
+    const cases: [string, () => Promise<unknown>][] = [
+      ["appendFile", () => fs.appendFile("b.txt", "appended\n")],
+      ["truncate", () => fs.truncate("b.txt", 0)],
+      [
+        "copyFile",
+        async () => {
+          await writeFile(join(home, "src.txt"), "copied\n");
+          return await fs.copyFile("src.txt", "b.txt");
+        },
+      ],
+      ["move", () => fs.move("b.txt", "moved.txt", { overwrite: true })],
+      ["rm", () => fs.rm("b.txt")],
+    ];
+    for (const [name, op] of cases) {
+      await writeFile(b, "base\n");
+      await provesSerialized(b, op, same).catch((err) => {
+        throw new Error(`${name}: ${err}`);
+      });
+    }
+    // rmdir and symlink on paths of their own
+    await mkdir(join(home, "d"));
+    await provesSerialized(
+      join(home, "d"),
+      () => fs.rmdir("d"),
+      async () => expect((await fs.stat("d")).isDirectory()).toBe(true),
+    );
+    await writeFile(b, "base\n");
+    await provesSerialized(
+      join(home, "l"),
+      () =>
+        new SandboxedFilesystem(home, { unsafeMode: true }).symlink(
+          "b.txt",
+          "l",
+        ),
+      async () =>
+        expect(fs.lstat("l")).rejects.toMatchObject({ code: "ENOENT" }),
+    );
+    expect(pathLockCount()).toBe(0);
+  });
+
+  it("doesn't let an append made during a patch write's check be lost", async () => {
+    const base = "base\n";
+    await writeFile(join(home, "e.txt"), base);
+    const fs = new SandboxedFilesystem(home);
+    const [patch, append] = await Promise.allSettled([
+      fs.writeFile("e.txt", {
+        patch: make_patch(base, `${base}patched\n`),
+        sha256: sha256(base),
+      }),
+      fs.appendFile("e.txt", "appended\n"),
+    ]);
+    expect(append.status).toBe("fulfilled");
+    const onDisk = await readFile(join(home, "e.txt"), "utf8");
+    // either order is fine; dropping the append is not
+    expect(onDisk).toContain("appended\n");
+    if (patch.status === "fulfilled") {
+      expect(onDisk).toBe(`${base}patched\nappended\n`);
+    } else {
+      expect(patch.reason.code).toBe("ETAG_MISMATCH");
+    }
+  });
+
+  it("takes the same lock through a symlinked folder", async () => {
+    await mkdir(join(home, "real"));
+    await writeFile(join(home, "real", "f.txt"), "base\n");
+    await symlink("real", join(home, "alias"));
+    const fs = new SandboxedFilesystem(home);
+    await provesSerialized(
+      join(home, "real", "f.txt"),
+      () => fs.writeFile("alias/f.txt", "via alias\n").catch(() => {}),
+      async () =>
+        expect(await readFile(join(home, "real", "f.txt"), "utf8")).toBe(
+          "base\n",
+        ),
+    );
   });
 });
