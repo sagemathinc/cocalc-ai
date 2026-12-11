@@ -524,10 +524,14 @@ export const JupyterEditor: React.FC<Props> = React.memo((props: Props) => {
             keyboard_shortcuts={keyboard_shortcuts}
           />
         )}
-        {actions != null && ipynb_save_conflict != null && (
+        {actions != null && (
           <IpynbSaveConflict
             actions={actions}
-            conflict={{ dismissed: !!ipynb_save_conflict.get?.("dismissed") }}
+            conflict={
+              ipynb_save_conflict == null
+                ? undefined
+                : { dismissed: !!ipynb_save_conflict.get?.("dismissed") }
+            }
           />
         )}
         {actions != null && confirm_dialog != null && (

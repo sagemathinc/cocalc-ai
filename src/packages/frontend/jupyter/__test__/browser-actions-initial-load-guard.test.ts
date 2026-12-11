@@ -62,6 +62,8 @@ describe("Jupyter browser actions before the initial load settles", () => {
       newestVersion: () => "v1",
     };
     actions.toIpynb = jest.fn(async () => ({ cells: [] }));
+    // what the initial source found on disk (see the conditional save)
+    actions.ipynbDiskState = { sha256: "a".repeat(64) };
     // A metadata patch (e.g. a presence heartbeat) marked the notebook dirty.
     actions.hasUnsavedChanges = true;
 

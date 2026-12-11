@@ -294,19 +294,24 @@ export async function saveJupyterIpynb({
         "E2BIG",
       );
     }
+    if (condition?.createOnly && condition.ifDiskSha256 != null) {
+      throw Object.assign(new Error("invalid notebook save condition"), {
+        code: "EINVAL",
+      });
+    }
     if (condition?.createOnly) {
       await createExclusively(fs, path, serialized);
     } else if (condition?.ifDiskSha256 != null) {
       const current = await readCurrentText(fs, path);
-      if (
-        current == null ||
-        !condition.ifDiskSha256.includes(sha256Hex(current))
-      ) {
+      if (current == null) {
+        throw diskChanged(path, current);
+      } else if (condition.ifDiskSha256.includes(sha256Hex(current))) {
+        // the bytes just read are the base: if the file changes again before
+        // the write lands, the sandbox refuses it (under its per-path lock)
+        await writeIfUnchanged(fs, path, serialized, current);
+      } else {
         throw diskChanged(path, current);
       }
-      // the bytes just read are the base: if the file changes again before
-      // the write lands, the sandbox refuses it (under its per-path lock)
-      await writeIfUnchanged(fs, path, serialized, current);
     } else if (baseContents == null) {
       await fs.writeFile(path, serialized, true);
     } else {
@@ -378,12 +383,14 @@ function diskChanged(path: string, current?: string): Error {
       code: "ETAG_MISMATCH",
       // what is on disk now, for "Overwrite" (undefined: the file is gone)
       diskSha256: current == null ? undefined : sha256Hex(current),
+      exists: current != null,
     },
   );
 }
 
-// Create path with this content, refusing (ETAG_MISMATCH) if it exists: an
-// exclusive create, so a file that appears meanwhile is never replaced.
+// Create path with this content, refusing (ETAG_MISMATCH) if anything has
+// that name: the sandbox's exclusive create (beneath its root, never by
+// path).  A filesystem without one refuses createOnly.
 async function createExclusively(
   fs: Filesystem,
   path: string,
@@ -391,16 +398,17 @@ async function createExclusively(
 ): Promise<void> {
   const createFileExclusive = (fs as any).createFileExclusive;
   if (typeof createFileExclusive != "function") {
-    throw new Error("this filesystem can't create a file exclusively");
+    throw Object.assign(
+      new Error("this filesystem can't create a file exclusively"),
+      { code: "ENOTSUP" },
+    );
   }
   try {
     await createFileExclusive(path, serialized);
   } catch (err: any) {
     if (err?.code == "EEXIST") {
-      throw Object.assign(new Error(`${path} already exists`), {
-        code: "ETAG_MISMATCH",
-        exists: true,
-      });
+      // what is there, so the caller can tell whose file it is
+      throw diskChanged(path, await readCurrentText(fs, path).catch(() => ""));
     }
     throw err;
   }

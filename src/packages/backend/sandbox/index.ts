@@ -3439,23 +3439,57 @@ export class SandboxedFilesystem {
   };
 
   // Create path with data, refusing (EEXIST) if anything already has that
-  // name: an exclusive create (O_EXCL), which no check-then-write (or
-  // rename, which replaces) gives.  For "save as a copy" without ever
-  // replacing a file.
+  // name, for "save as a copy" without ever replacing a file.  Only through
+  // openat2, beneath the sandbox root: the data goes to a fresh hidden file,
+  // then is renamed into place without replacing.  Without openat2 it is
+  // refused (ENOTSUP), never done by path.
   createFileExclusive = async (path: string, data: string | Buffer) =>
     await this.withMutationLocks([path], async () => {
       this.assertWritable(path);
-      await this.safeAbsPath(path);
-      const { handle } = await this.openVerifiedHandle({
-        path,
-        flags: constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
-        mode: 0o666,
-        verify: false,
-      });
+      const target = await this.getOpenAt2PathTarget(path);
+      if (
+        target == null ||
+        typeof target.root.openWrite !== "function" ||
+        typeof target.root.renameNoReplace !== "function"
+      ) {
+        throw new SandboxError(
+          `ENOTSUP: creating a file exclusively needs openat2, '${path}'`,
+          { errno: -95, code: "ENOTSUP", syscall: "open", path },
+        );
+      }
+      const dir = posix.dirname(target.rel);
+      const temp = posix.join(
+        dir,
+        `.${posix.basename(target.rel)}.${randomUUID()}.partial`,
+      );
+      let fd: number;
       try {
-        await handle.writeFile(data);
+        fd = target.root.openWrite(temp, true, true, false, 0o666);
+      } catch (err) {
+        this.throwIfOpenAt2Unavailable(
+          target.sandboxBasePath,
+          "openWrite",
+          err,
+        );
+        this.throwOpenAt2PathError(path, err);
+      }
+      let created = false;
+      try {
+        try {
+          await writeFileByFd(fd!, data);
+        } finally {
+          await closeFd(fd!);
+        }
+        target.root.renameNoReplace(temp, target.rel);
+        created = true;
+      } catch (err) {
+        this.throwOpenAt2PathError(path, err);
       } finally {
-        await handle.close();
+        if (!created) {
+          try {
+            target.root.unlink(temp);
+          } catch {}
+        }
       }
     });
 

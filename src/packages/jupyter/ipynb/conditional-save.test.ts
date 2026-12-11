@@ -12,7 +12,15 @@ makes the check and the write one step under its per-path lock.
 */
 
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SandboxedFilesystem } from "@cocalc/backend/sandbox";
@@ -51,7 +59,7 @@ let dir: string;
 let fs: SandboxedFilesystem;
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "cocalc-conditional-save-"));
-  fs = new SandboxedFilesystem(dir, { disableOpenAt2: true });
+  fs = new SandboxedFilesystem(dir);
 });
 afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
@@ -130,5 +138,60 @@ describe("conditional notebook save", () => {
       save("another copy", { createOnly: true }, "a (copy).ipynb"),
     ).rejects.toMatchObject({ code: "ETAG_MISMATCH", exists: true });
     expect(await onDisk("a (copy).ipynb")).toContain("a copy");
+  });
+
+  it("refuses createOnly together with bases (exactly one condition)", async () => {
+    await expect(
+      save("x", { createOnly: true, ifDiskSha256: ["0".repeat(64)] }),
+    ).rejects.toMatchObject({ code: "EINVAL" });
+  });
+
+  it("a createOnly refusal says what is there", async () => {
+    const theirs = JSON.stringify(notebook("created by another tab"));
+    await writeFile(join(dir, "a.ipynb"), theirs);
+    await expect(save("mine", { createOnly: true })).rejects.toMatchObject({
+      code: "ETAG_MISMATCH",
+      exists: true,
+      diskSha256: sha256(theirs),
+    });
+    expect(await onDisk()).toBe(theirs);
+  });
+
+  it("an exclusive create leaves no temporary file behind, on success or refusal", async () => {
+    await save("a copy", { createOnly: true }, "b.ipynb");
+    await writeFile(join(dir, "c.ipynb"), "taken");
+    await expect(
+      save("another", { createOnly: true }, "c.ipynb"),
+    ).rejects.toMatchObject({ code: "ETAG_MISMATCH" });
+    expect((await readdir(dir)).sort()).toEqual(["b.ipynb", "c.ipynb"]);
+  });
+
+  it("never creates a file outside the sandbox through a symlinked directory", async () => {
+    const outside = await mkdtemp(join(tmpdir(), "cocalc-outside-"));
+    try {
+      await symlink(outside, join(dir, "linked"));
+      await expect(
+        save("copy", { createOnly: true }, "linked/a (copy).ipynb"),
+      ).rejects.toBeTruthy();
+      expect(await readdir(outside)).toEqual([]);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an exclusive create without openat2 (never by path)", async () => {
+    const plain = new SandboxedFilesystem(dir, { disableOpenAt2: true });
+    await mkdir(join(dir, "sub"));
+    await expect(
+      saveJupyterIpynb({
+        project_id,
+        path: "sub/new.ipynb",
+        ipynb: notebook("x"),
+        fs: plain as any,
+        blobStore,
+        condition: { createOnly: true },
+      }),
+    ).rejects.toMatchObject({ code: "ENOTSUP" });
+    expect(await readdir(join(dir, "sub"))).toEqual([]);
   });
 });

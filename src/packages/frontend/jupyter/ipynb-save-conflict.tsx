@@ -12,7 +12,8 @@ cancel (nothing is saved until the conflict is resolved).
 */
 
 import { Alert, Button, Modal, Space } from "antd";
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { KeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
 import type {
   IpynbSaveConflictChoice,
   JupyterActions,
@@ -20,14 +21,19 @@ import type {
 
 interface Props {
   actions: JupyterActions;
-  conflict: { dismissed?: boolean };
+  // undefined: no conflict (the dialog is closed, and focus goes back)
+  conflict?: { dismissed?: boolean };
 }
 
 export function IpynbSaveConflict({ actions, conflict }: Props) {
   const [pending, setPending] = useState<IpynbSaveConflictChoice | null>(null);
   const [error, setError] = useState<string>("");
+  // one choice at a time: Escape or a second click while one runs does nothing
+  const busy = useRef(false);
 
   const choose = async (choice: IpynbSaveConflictChoice) => {
+    if (busy.current) return;
+    busy.current = true;
     setPending(choice);
     setError("");
     try {
@@ -35,11 +41,12 @@ export function IpynbSaveConflict({ actions, conflict }: Props) {
     } catch (err) {
       setError(`${err}`);
     } finally {
+      busy.current = false;
       setPending(null);
     }
   };
 
-  if (conflict.dismissed) {
+  if (conflict?.dismissed) {
     return (
       <Alert
         type="warning"
@@ -60,10 +67,13 @@ export function IpynbSaveConflict({ actions, conflict }: Props) {
 
   return (
     <Modal
-      open
+      open={conflict != null}
       title="This notebook changed on disk"
       onCancel={() => choose("cancel")}
       maskClosable={false}
+      closable={pending == null}
+      keyboard={pending == null}
+      modalRender={(node) => <KeyboardBoundary>{node}</KeyboardBoundary>}
       footer={
         <Space wrap>
           <Button disabled={pending != null} onClick={() => choose("cancel")}>

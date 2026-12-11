@@ -175,10 +175,10 @@ export interface JupyterSaveIpynbResult extends JupyterImportIpynbResult {
 }
 
 // A conditional notebook save (see saveJupyterIpynb in
-// jupyter/ipynb/filesystem.ts).  Refused with code ETAG_MISMATCH (writing
-// nothing) unless the file on disk still is one of these:
-// - ifDiskSha256: the sha256 of the bytes on disk must be one of these;
-// - createOnly: the file must not exist (it is created, never replaced).
+// jupyter/ipynb/filesystem.ts): exactly one of these.  Refused with code
+// ETAG_MISMATCH (writing nothing) unless:
+// - ifDiskSha256: the file exists and the sha256 of its bytes is one of these;
+// - createOnly: the file doesn't exist (it is created, never replaced).
 export interface JupyterSaveIpynbCondition {
   ifDiskSha256?: string[];
   createOnly?: boolean;
@@ -1189,23 +1189,28 @@ function bufferToHex(bytes: Uint8Array): string {
     .join("");
 }
 
-// Only the documented condition fields, of the documented types: anything
-// else is refused rather than silently ignored (an ignored condition would
-// be an unconditional write).
+// Only an absent condition (undefined or null) means an unconditional save.
+// Anything else must be exactly { createOnly: true } or { ifDiskSha256:
+// [1..4 sha256 hex digests] }; everything else is refused, never ignored (an
+// ignored condition would be an unconditional write).
 export function validSaveCondition(
   condition: unknown,
 ): JupyterSaveIpynbCondition | undefined {
   if (condition == null) return;
-  const fail = () => {
+  const fail = (): never => {
     throw Object.assign(new Error("invalid notebook save condition"), {
       code: "EINVAL",
     });
   };
   if (typeof condition != "object" || Array.isArray(condition)) fail();
-  const { ifDiskSha256, createOnly, ...rest } = condition as any;
-  if (Object.keys(rest).length > 0) fail();
-  if (createOnly != null && typeof createOnly != "boolean") fail();
-  if (ifDiskSha256 != null) {
+  const keys = Object.keys(condition as object);
+  if (keys.length != 1) fail();
+  const { createOnly, ifDiskSha256 } = condition as any;
+  if (keys[0] == "createOnly") {
+    if (createOnly !== true) fail();
+    return { createOnly: true };
+  }
+  if (keys[0] == "ifDiskSha256") {
     if (
       !Array.isArray(ifDiskSha256) ||
       ifDiskSha256.length == 0 ||
@@ -1216,10 +1221,9 @@ export function validSaveCondition(
     ) {
       fail();
     }
+    return { ifDiskSha256: [...ifDiskSha256] };
   }
-  if (createOnly && ifDiskSha256 != null) fail();
-  if (!createOnly && ifDiskSha256 == null) return;
-  return createOnly ? { createOnly: true } : { ifDiskSha256 };
+  return fail();
 }
 
 export function getService({

@@ -33,22 +33,31 @@ const serialize = (ipynb: object) => JSON.stringify(ipynb, undefined, 2);
 
 // A directory of files with the project host's conditional notebook save.
 function filesystem(files: { [path: string]: string }) {
+  const unconditional: string[] = [];
   const jupyterSaveIpynb = jest.fn(
     async (path: string, ipynb: object, condition?: any) => {
       const current = files[path];
-      if (condition?.createOnly && current != null) {
+      if (condition == null) {
+        unconditional.push(path);
+      } else if (condition.createOnly && condition.ifDiskSha256 != null) {
+        throw Object.assign(new Error("invalid"), { code: "EINVAL" });
+      } else if (condition.createOnly && current != null) {
         throw Object.assign(new Error("exists"), {
           code: "ETAG_MISMATCH",
           exists: true,
+          diskSha256: sha256(current),
         });
-      }
-      if (
-        condition?.ifDiskSha256 != null &&
-        (current == null || !condition.ifDiskSha256.includes(sha256(current)))
-      ) {
+      } else if (current == null) {
+        if (!condition.createOnly) {
+          throw Object.assign(new Error("changed on disk"), {
+            code: "ETAG_MISMATCH",
+          });
+        }
+      } else if (!condition.ifDiskSha256?.includes(sha256(current))) {
         throw Object.assign(new Error("changed on disk"), {
           code: "ETAG_MISMATCH",
-          diskSha256: current == null ? undefined : sha256(current),
+          exists: true,
+          diskSha256: sha256(current),
         });
       }
       const text = serialize(ipynb);
@@ -64,8 +73,10 @@ function filesystem(files: { [path: string]: string }) {
   );
   return {
     files,
+    // paths written without any condition: C3 never does that
+    unconditional,
     jupyterSaveIpynb,
-    readFile: jest.fn(async (path: string) => {
+    readFile: jest.fn(async (path: string): Promise<Buffer> => {
       if (files[path] == null) {
         throw Object.assign(new Error("no such file"), { code: "ENOENT" });
       }
@@ -247,5 +258,200 @@ describe("conditional notebook save (C3)", () => {
     actions.editLive("and more");
     await actions.saveIpynb();
     expect(fs.files["hw/a.ipynb"]).toContain("and more");
+  });
+
+  describe("review follow-ups", () => {
+    // A notebook opened from its live history (newer than the file), which
+    // therefore isn't loaded from the file: watchIpynb's no-load branch.
+    async function openedFromLiveHistory(files: { [path: string]: string }) {
+      const fs: any = filesystem(files);
+      let closed = false;
+      fs.watch = jest.fn(async () => {
+        closed = true;
+        throw new Error("not watching in this test");
+      });
+      const actions = createActions(fs);
+      actions.isClosed = jest.fn(() => closed);
+      actions.getDiskMtimeMs = jest.fn(async () => 1000);
+      actions.getRtcLastChangedMs = jest.fn(() => 2000);
+      actions.syncdb.get_one = jest.fn(() => ({ type: "cell" }));
+      actions.initKernel = jest.fn();
+      actions.signalIfFileDeleted = jest.fn(async () => {});
+      actions.settleInitialSource = jest.fn();
+      await actions.watchIpynb(2000);
+      closed = false;
+      return { fs, actions };
+    }
+
+    it("a notebook opened from its live history saves only over the file as it was then", async () => {
+      // no recorded save has a sha256 (e.g. recorded before this existed)
+      const { fs, actions } = await openedFromLiveHistory({
+        "hw/a.ipynb": serialize(notebook("on disk at open")),
+      });
+      expect(fs.jupyterImportIpynb).not.toHaveBeenCalled();
+      fs.files["hw/a.ipynb"] = external;
+      actions.editLive("edited in CoCalc");
+      await actions.saveIpynb();
+      expect(fs.files["hw/a.ipynb"]).toBe(external);
+      expect(conflictShown(actions)).toBe(true);
+      expect(fs.unconditional).toEqual([]);
+    });
+
+    it("...and saves normally when the file didn't change", async () => {
+      const { fs, actions } = await openedFromLiveHistory({
+        "hw/a.ipynb": serialize(notebook("on disk at open")),
+      });
+      actions.editLive("edited in CoCalc");
+      await actions.saveIpynb();
+      expect(fs.files["hw/a.ipynb"]).toContain("edited in CoCalc");
+    });
+
+    it("a file absent at open is created, never replacing one that appeared meanwhile", async () => {
+      const { fs, actions } = await openedFromLiveHistory({});
+      fs.files["hw/a.ipynb"] = external;
+      actions.editLive("edited in CoCalc");
+      await actions.saveIpynb();
+      expect(fs.files["hw/a.ipynb"]).toBe(external);
+      expect(conflictShown(actions)).toBe(true);
+
+      const fresh = await openedFromLiveHistory({});
+      fresh.actions.editLive("first save");
+      await fresh.actions.saveIpynb();
+      expect(fresh.fs.files["hw/a.ipynb"]).toContain("first save");
+      expect(fresh.fs.unconditional).toEqual([]);
+    }, 20000);
+
+    it("a disk state that couldn't be read means the first save asks, writing nothing", async () => {
+      const fs: any = filesystem({ "hw/a.ipynb": serialize(notebook("x")) });
+      let closed = false;
+      fs.watch = jest.fn(async () => {
+        closed = true;
+        throw new Error("not watching");
+      });
+      fs.readFile.mockRejectedValueOnce(
+        Object.assign(new Error("I/O error"), { code: "EIO" }),
+      );
+      const actions = createActions(fs);
+      actions.isClosed = jest.fn(() => closed);
+      actions.getDiskMtimeMs = jest.fn(async () => 1000);
+      actions.getRtcLastChangedMs = jest.fn(() => 2000);
+      actions.syncdb.get_one = jest.fn(() => ({ type: "cell" }));
+      actions.initKernel = jest.fn();
+      actions.signalIfFileDeleted = jest.fn(async () => {});
+      actions.settleInitialSource = jest.fn();
+      await actions.watchIpynb(2000);
+      closed = false;
+      actions.editLive("edited");
+      await actions.saveIpynb();
+      expect(fs.files["hw/a.ipynb"]).toContain('"x"');
+      expect(conflictShown(actions)).toBe(true);
+      expect(fs.unconditional).toEqual([]);
+    });
+
+    async function inConflict(files?: { [path: string]: string }) {
+      const opened0 = await opened();
+      opened0.actions.editLive("edited in CoCalc");
+      opened0.fs.files["hw/a.ipynb"] = external;
+      await opened0.actions.saveIpynb();
+      Object.assign(opened0.fs.files, files ?? {});
+      opened0.actions.setState.mockClear();
+      return opened0;
+    }
+
+    it("Overwrite of a malformed file is still conditional on its bytes", async () => {
+      const { fs, actions } = await inConflict({ "hw/a.ipynb": "{ not json" });
+      await actions.resolveIpynbSaveConflict("overwrite");
+      expect(fs.files["hw/a.ipynb"]).toContain("edited in CoCalc");
+      expect(fs.unconditional).toEqual([]);
+    });
+
+    it("Overwrite with an unreadable file leaves the conflict and writes nothing", async () => {
+      const { fs, actions } = await inConflict();
+      fs.readFile.mockRejectedValueOnce(
+        Object.assign(new Error("I/O error"), { code: "EIO" }),
+      );
+      await expect(
+        actions.resolveIpynbSaveConflict("overwrite"),
+      ).rejects.toThrow("I/O error");
+      expect(fs.files["hw/a.ipynb"]).toBe(external);
+      expect(actions.setState).not.toHaveBeenCalledWith({
+        ipynb_save_conflict: undefined,
+      });
+      actions.editLive("later");
+      await actions.saveIpynb();
+      expect(fs.files["hw/a.ipynb"]).toBe(external);
+    });
+
+    it("Overwrite of a deleted file creates it again (exclusively)", async () => {
+      const { fs, actions } = await inConflict();
+      delete fs.files["hw/a.ipynb"];
+      await actions.resolveIpynbSaveConflict("overwrite");
+      expect(fs.files["hw/a.ipynb"]).toContain("edited in CoCalc");
+      expect(fs.unconditional).toEqual([]);
+    });
+
+    it("Reload of an empty file gives an empty notebook, and drops the edits", async () => {
+      const { fs, actions } = await inConflict({ "hw/a.ipynb": "" });
+      await actions.resolveIpynbSaveConflict("reload");
+      expect((await actions.toIpynb()).cells).toEqual([]);
+      expect(actions.hasUnsavedChanges).toBe(false);
+      expect(fs.files["hw/a.ipynb"]).toBe("");
+    });
+
+    it("Save as copy, then reload of an empty file, keeps only the copy of the edits", async () => {
+      const { fs, actions } = await inConflict({ "hw/a.ipynb": "" });
+      const path = await actions.resolveIpynbSaveConflict("copy");
+      expect(fs.files[path]).toContain("edited in CoCalc");
+      expect((await actions.toIpynb()).cells).toEqual([]);
+      expect(fs.files["hw/a.ipynb"]).toBe("");
+    });
+
+    it("Reload of a deleted file leaves the conflict, with a reason", async () => {
+      const { fs, actions } = await inConflict();
+      delete fs.files["hw/a.ipynb"];
+      await expect(actions.resolveIpynbSaveConflict("reload")).rejects.toThrow(
+        /deleted/,
+      );
+      expect(actions.setState).not.toHaveBeenCalledWith({
+        ipynb_save_conflict: undefined,
+      });
+    });
+
+    it("Overwrite of a file deleted at the click and recreated before the write keeps the new file, and asks again", async () => {
+      const { fs, actions } = await inConflict();
+      const recreated = serialize(notebook("recreated meanwhile"));
+      // gone when Overwrite reads the disk...
+      fs.readFile.mockImplementationOnce(async () => {
+        throw Object.assign(new Error("no such file"), { code: "ENOENT" });
+      });
+      // ...and written again before the save lands
+      const save = fs.jupyterSaveIpynb.getMockImplementation()!;
+      fs.jupyterSaveIpynb.mockImplementationOnce(async (...args) => {
+        fs.files["hw/a.ipynb"] = recreated;
+        return await save(...args);
+      });
+      await actions.resolveIpynbSaveConflict("overwrite");
+      expect(fs.jupyterSaveIpynb).toHaveBeenLastCalledWith(
+        "hw/a.ipynb",
+        expect.anything(),
+        { createOnly: true },
+      );
+      expect(fs.files["hw/a.ipynb"]).toBe(recreated);
+      expect(conflictShown(actions)).toBe(true);
+      expect(fs.unconditional).toEqual([]);
+    });
+
+    it("a file absent at open that another CoCalc tab created is saved over without asking", async () => {
+      const { fs, actions } = await openedFromLiveHistory({});
+      const theirs = serialize(notebook("another tab's first save"));
+      fs.files["hw/a.ipynb"] = theirs;
+      actions.getIpynbSaves.mockReturnValue([
+        { sha1: sha1(theirs), sha256: sha256(theirs), savedAt: Date.now() },
+      ]);
+      actions.editLive("mine");
+      await actions.saveIpynb();
+      expect(fs.files["hw/a.ipynb"]).toContain("mine");
+      expect(conflictShown(actions)).toBe(false);
+    }, 20000);
   });
 });
