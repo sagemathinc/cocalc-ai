@@ -126,6 +126,18 @@ describe("project-host Conat auth: Sagebrush page tokens", () => {
     expect((user as any).account_id).toBeUndefined();
   });
 
+  it("refuses a page whose account's egress is blocked", async () => {
+    getProjectHostManagedEgressBlockedMessageMock.mockImplementation(
+      (id: string) => (id === account_id ? "over the limit" : undefined),
+    );
+    await expect(connect()).rejects.toThrow();
+    getProjectHostManagedEgressBlockedMessageMock.mockReturnValue(undefined);
+    getProjectHostManagedEgressBlockedMessageMock.mockImplementation(
+      () => undefined,
+    );
+    await expect(connect()).resolves.toBeDefined();
+  });
+
   it("refuses at sign-in with the contract codes", async () => {
     placement = 8;
     await expect(connect()).rejects.toMatchObject({ code: "PLACEMENT_STALE" });

@@ -568,7 +568,14 @@ export function createProjectHostConatAuth({ host_id }: { host_id: string }): {
     const token = readBearerToken(socket);
     if (token) {
       const user = userFromBearerToken({ token, host_id });
-      if (isComputerPrincipal(user) || isPagePrincipal(user)) return user;
+      if (isComputerPrincipal(user)) return user;
+      if (isPagePrincipal(user)) {
+        // its account's egress block applies to its page too
+        if (getProjectHostManagedEgressBlockedMessage(user.page_account_id)) {
+          throwManagedEgressBlocked(user.page_account_id);
+        }
+        return user;
+      }
       if (user.account_id) {
         if (getProjectHostManagedEgressBlockedMessage(user.account_id)) {
           throwManagedEgressBlocked(user.account_id);

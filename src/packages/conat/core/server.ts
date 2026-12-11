@@ -992,6 +992,16 @@ export class ConatServer extends EventEmitter {
       if (typeof computer_id === "string" && computer_id.length > 0) {
         return `computer:${computer_id}`;
       }
+      // a Sagebrush page shares its account's inbound budget (accounting
+      // only: a page has no account authority)
+      const page = user as { auth_actor?: unknown; page_account_id?: unknown };
+      if (
+        page.auth_actor === "page" &&
+        typeof page.page_account_id === "string" &&
+        page.page_account_id.length > 0
+      ) {
+        return `account:${page.page_account_id}`;
+      }
     }
     return "anonymous";
   };

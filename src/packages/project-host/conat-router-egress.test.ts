@@ -134,4 +134,41 @@ describe("project-host conat router managed egress", () => {
       }),
     ).toContain("Limit triggered by the 7-day network usage window.");
   });
+
+  it("meters, limits and disconnects a Sagebrush page's socket with its account", () => {
+    const page = (account: string) => ({
+      auth_actor: "page",
+      page_account_id: account,
+      page_project_id: "project-1",
+    });
+    const stats = (user: object, bytes: number) => ({
+      user,
+      send: { messages: 1, bytes: 1 },
+      recv: { messages: 1, bytes: 1 },
+      egress: { messages: 1, bytes },
+      subs: 0,
+    });
+    const current = {
+      pageA: stats(page("account-1"), 400),
+      tabA: stats({ account_id: "account-1" }, 100),
+      pageB: stats(page("account-2"), 50),
+    } as any;
+    expect(
+      __test__.summarizeManagedConatEgressDeltas({ previous: {}, current }),
+    ).toEqual([
+      expect.objectContaining({
+        account_id: "account-1",
+        bytes: 500,
+        socket_ids: ["pageA", "tabA"],
+      }),
+      expect.objectContaining({
+        account_id: "account-2",
+        bytes: 50,
+        socket_ids: ["pageB"],
+      }),
+    ]);
+    const byAccount = __test__.summarizeActiveSocketsByAccount(current);
+    expect(byAccount.get("account-1")).toEqual(["pageA", "tabA"]);
+    expect(byAccount.get("account-2")).toEqual(["pageB"]);
+  });
 });

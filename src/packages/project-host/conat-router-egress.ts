@@ -100,7 +100,13 @@ function diffCounter(
 }
 
 function normalizeAccountId(stats: ConnectionStats): string | undefined {
-  const account_id = `${stats.user?.account_id ?? ""}`.trim();
+  // A Sagebrush page (auth_actor "page") has no account_id authority, but its
+  // traffic is its account's: metered, limited and disconnected with it.
+  const user = stats.user as any;
+  const account_id = `${
+    (user?.auth_actor === "page" ? user?.page_account_id : user?.account_id) ??
+    ""
+  }`.trim();
   if (!account_id) return;
   if (`${stats.user?.hub_id ?? ""}`.trim()) return;
   if (`${stats.user?.project_id ?? ""}`.trim()) return;
@@ -131,7 +137,10 @@ function summarizeRawSendDeltaSockets({
     out.push({
       socket_id,
       bytes,
-      account_id: `${stats.user?.account_id ?? ""}`.trim() || undefined,
+      account_id:
+        `${stats.user?.account_id ?? ""}`.trim() ||
+        normalizeAccountId(stats) ||
+        undefined,
       project_id: `${stats.user?.project_id ?? ""}`.trim() || undefined,
       hub_id: `${stats.user?.hub_id ?? ""}`.trim() || undefined,
       browser_id: `${stats.browser_id ?? ""}`.trim() || undefined,
