@@ -55,10 +55,12 @@ import {
   bootstrapProvisionedProjectInventory,
   initFileServer,
   initFsServer,
+  getSagebrushFacadeFilesystem,
   artifactCatalogFilesystem,
   verifyProvisionedProjectInventoryBatch,
   PROJECT_HOST_FILE_UPLOAD_WRITE_SERVICE,
 } from "./file-server";
+import { initSagebrushFilesService } from "./sagebrush-files";
 import { handleProjectHostUpload } from "./upload";
 import { startArtifactCatalog } from "./artifact-catalog";
 import { initHttp, addCatchAll } from "./web";
@@ -356,7 +358,8 @@ async function startHttpListener(
   tls: TlsConfig,
 ) {
   let httpServer:
-    ReturnType<typeof createHttpServer> | ReturnType<typeof createHttpsServer>;
+    | ReturnType<typeof createHttpServer>
+    | ReturnType<typeof createHttpsServer>;
   if (tls.enabled) {
     const { key, cert, keyPath, certPath } = getOrCreateSelfSigned(
       tls.hostname,
@@ -1561,6 +1564,12 @@ export async function main(
   );
   const artifactCatalog = startArtifactCatalog(artifactCatalogFilesystem);
   const fsServer = await initFsServer({ client: conatClient });
+  // Sagebrush tabs reach a project's files only through this facade
+  // (files.project-<id>), with a page token for that one subject.
+  await initSagebrushFilesService({
+    client: conatClient,
+    deps: { filesystemOf: getSagebrushFacadeFilesystem },
+  });
   const editJournalService = await initProjectEditJournalService(conatClient);
 
   logger.info("HTTP static + customize + API wiring");
@@ -1831,7 +1840,10 @@ export async function main(
 }
 
 // Allow running directly via `node dist/main.js`.
-if (require.main === module && process.argv[2] === PERSIST_RECORDS_RECOVER_COMMAND) {
+if (
+  require.main === module &&
+  process.argv[2] === PERSIST_RECORDS_RECOVER_COMMAND
+) {
   // an operator command (028 ALT-D2): nothing else starts; the process ends
   // once its report is written
   mainPersistRecordsRecover(process.argv.slice(3));

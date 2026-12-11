@@ -2,7 +2,10 @@
 // This allows users to browse and generally use the filesystem of any project,
 // without having to run that project.
 
-import { assertProjectResident } from "./project-residency";
+import {
+  assertProjectResident,
+  PROJECT_NOT_RESIDENT,
+} from "./project-residency";
 import { createContentPathChecker } from "./content-origin";
 import { createHash, randomUUID } from "node:crypto";
 import { withArtifactCatalog } from "./artifact-catalog";
@@ -1776,6 +1779,40 @@ export function getSharedScratchMountpoint(): string | undefined {
   const mount =
     `${process.env.COCALC_SHARED_SCRATCH_HOST_MOUNT ?? "/mnt/cocalc-scratch"}`.trim();
   return mount.startsWith("/") ? mount : undefined;
+}
+
+// The Sagebrush file facade's view of a project (sagebrush-files.ts): only a
+// resident project whose home exists, and never creating one.  A project with
+// no home yet (placed, never started) is refused the same way: there are no
+// files to show until it starts in CoCalc.
+const SAGEBRUSH_FACADE_CACHE_MAX = 2000;
+const sagebrushFacadeFilesystems = new Map<string, SandboxedFilesystem>();
+
+export async function getSagebrushFacadeFilesystem(
+  project_id: string,
+): Promise<SandboxedFilesystem> {
+  assertProjectResident(project_id);
+  try {
+    await getVolume(project_id);
+  } catch (err) {
+    throw new ConatError(
+      `project ${project_id} has no files on this host yet: start it in CoCalc first`,
+      { code: PROJECT_NOT_RESIDENT },
+    );
+  }
+  let sandbox = sagebrushFacadeFilesystems.get(project_id);
+  if (sandbox == null) {
+    sandbox = getProjectSandboxFilesystem(project_id);
+    if (sagebrushFacadeFilesystems.size >= SAGEBRUSH_FACADE_CACHE_MAX) {
+      const oldest = sagebrushFacadeFilesystems.keys().next().value;
+      if (oldest != null) {
+        sagebrushFacadeFilesystems.get(oldest)?.close();
+        sagebrushFacadeFilesystems.delete(oldest);
+      }
+    }
+    sagebrushFacadeFilesystems.set(project_id, sandbox);
+  }
+  return sandbox;
 }
 
 export function getProjectSandboxFilesystem(
@@ -6025,6 +6062,8 @@ export async function initShareFsServer({
 }
 
 function invalidateProjectFsServer(project_id: string): void {
+  sagebrushFacadeFilesystems.get(project_id)?.close();
+  sagebrushFacadeFilesystems.delete(project_id);
   servers?.file?.invalidateSubject?.(fsSubject({ project_id }));
   servers?.viewerFile?.invalidateAll?.();
   servers?.apiKeyViewerFile?.invalidateAll?.();

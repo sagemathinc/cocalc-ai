@@ -64,6 +64,7 @@ import {
   type WriteStream,
   writeFile as writeFileFdCallback,
 } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { move } from "fs-extra";
 import { exists } from "@cocalc/backend/misc/async-utils-node";
@@ -115,6 +116,25 @@ import { SyncFsService } from "./sync-fs-service";
 import { runNativeFsTask } from "./native-fs-limit";
 
 const logger = getLogger("sandbox:fs");
+
+export interface PathIdentity {
+  isFile: boolean;
+  isDirectory: boolean;
+  size: number;
+  // decimal strings: both can exceed 2^53
+  mtime_ns: string;
+  ino: string;
+}
+
+function pathIdentity(st: BigIntStats): PathIdentity {
+  return {
+    isFile: st.isFile(),
+    isDirectory: st.isDirectory(),
+    size: Number(st.size),
+    mtime_ns: st.mtimeNs.toString(),
+    ino: st.ino.toString(),
+  };
+}
 const OPENAT2_SETTING = (process.env.COCALC_SANDBOX_OPENAT2 ?? "")
   .trim()
   .toLowerCase();
@@ -328,6 +348,9 @@ export function relativePathWithin(
 // be sure to exclude them here!
 const INTERNAL_METHODS = new Set([
   "safeAbsPath",
+  // host-side only (the Sagebrush file facade), not part of the fs service
+  "statNoFollow",
+  "readFileNoFollow",
   "safeAbsPaths",
   "constructor",
   "path",
@@ -2119,7 +2142,10 @@ export class SandboxedFilesystem {
   };
 
   // compression
-  ouch = async (args: string[], _options?: OuchOptions): Promise<ExecOutput> => {
+  ouch = async (
+    args: string[],
+    _options?: OuchOptions,
+  ): Promise<ExecOutput> => {
     // ouch runs as this (host) process's uid, and it creates its outputs
     // itself: archive entry names and symlinks, and, with the -y we pass,
     // through a dangling symlink at the output path. None of that is
@@ -2206,6 +2232,83 @@ export class SandboxedFilesystem {
 
   lstat = async (path: string) => {
     return await lstat(await this.resolveSandboxPath(path));
+  };
+
+  // Exact identity of one path (nanosecond mtime, full inode number) from a
+  // handle opened beneath the sandbox without following a final symlink: a
+  // symlink is refused with ELOOP, a FIFO or device with EACCES.  For callers
+  // that compare versions (the Sagebrush file facade).
+  statNoFollow = async (path: string): Promise<PathIdentity> => {
+    const { handle } = await this.openVerifiedHandle({
+      path,
+      flags: constants.O_RDONLY | constants.O_NOFOLLOW,
+      specialFileCode: "EACCES",
+    });
+    try {
+      return pathIdentity(await handle.stat({ bigint: true }));
+    } finally {
+      await handle.close();
+    }
+  };
+
+  // A regular file's bytes with the identity of exactly those bytes: both
+  // come from one handle (opened as in statNoFollow), and a read that raced a
+  // writer (the identity changed while reading) is retried.  EISDIR for a
+  // folder, EFBIG over maxBytes.
+  readFileNoFollow = async (
+    path: string,
+    { maxBytes }: { maxBytes: number },
+  ): Promise<{ bytes: Buffer; identity: PathIdentity }> => {
+    const { handle } = await this.openVerifiedHandle({
+      path,
+      flags: constants.O_RDONLY | constants.O_NOFOLLOW,
+      specialFileCode: "EACCES",
+    });
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const before = pathIdentity(await handle.stat({ bigint: true }));
+        if (!before.isFile) {
+          throw Object.assign(new Error(`EISDIR: not a file, read '${path}'`), {
+            code: "EISDIR",
+            path,
+          });
+        }
+        if (before.size > maxBytes) {
+          throw Object.assign(
+            new Error(`EFBIG: file is larger than ${maxBytes} bytes '${path}'`),
+            { code: "EFBIG", path },
+          );
+        }
+        const bytes = Buffer.alloc(before.size);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await handle.read(
+            bytes,
+            offset,
+            bytes.length - offset,
+            offset,
+          );
+          if (bytesRead === 0) break;
+          offset += bytesRead;
+        }
+        const after = pathIdentity(await handle.stat({ bigint: true }));
+        if (
+          offset === bytes.length &&
+          after.size === before.size &&
+          after.mtime_ns === before.mtime_ns
+        ) {
+          return { bytes, identity: after };
+        }
+        if (attempt >= 2) {
+          throw Object.assign(
+            new Error(`EAGAIN: file kept changing while read '${path}'`),
+            { code: "EAGAIN", path },
+          );
+        }
+      }
+    } finally {
+      await handle.close();
+    }
   };
 
   mkdir = async (path: string, options?) => {
