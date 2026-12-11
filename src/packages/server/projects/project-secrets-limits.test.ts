@@ -20,8 +20,11 @@ import {
 //   base64 ciphertext, about 4/3 of each value;
 // - the inter-bay copy export (exportProjectSecretsForCopy): plaintext;
 // - getProjectSecretsForRuntime: plaintext name -> value map.
-// The limit is chosen so the worst case (every secret at maximum name and
-// value length) stays on the 4 MiB typed-service fast-RPC path.
+// The limit is chosen so the secrets alone, at their worst case (every secret
+// at maximum name and value length), never push a message off the 4 MiB
+// typed-service fast-RPC path. This does not bound a whole project-start
+// request, which also carries env, users and authorized keys; a large one
+// takes conat's request-transport fallback (conat/service/typed.test.ts).
 const msgpackBytes = (mesg: unknown) =>
   encode({ encoding: DataEncoding.MsgPack, mesg }).length;
 
@@ -34,8 +37,8 @@ const namesFor = (count: number) =>
     `S${i}`.padEnd(PROJECT_SECRET_NAME_MAX_LENGTH, "_"),
   );
 
-function runtimeCacheBytes(count: number): number {
-  return msgpackBytes({
+function runtimeCache(count: number) {
+  return {
     key_base64: key.toString("base64"),
     generation: Number.MAX_SAFE_INTEGER,
     entries: namesFor(count).map((name) => ({
@@ -49,20 +52,30 @@ function runtimeCacheBytes(count: number): number {
       value_bytes: PROJECT_SECRET_VALUE_MAX_BYTES,
       updated_at: new Date(),
     })),
-  });
+  };
 }
+
+const runtimeCacheBytes = (count: number) => msgpackBytes(runtimeCache(count));
 
 describe("project secret limits", () => {
   it("allows 45 secrets per project", () => {
     expect(PROJECT_SECRETS_MAX_COUNT).toBe(45);
   });
 
-  it("keeps the worst-case host runtime cache on the fast-RPC path", () => {
-    const bytes = runtimeCacheBytes(PROJECT_SECRETS_MAX_COUNT);
+  it("keeps the worst-case runtime cache, and its sync request, on the fast-RPC path", () => {
+    const cache = runtimeCache(PROJECT_SECRETS_MAX_COUNT);
+    const bytes = msgpackBytes(cache);
     // base64 floor: the measurement can't be of raw values
     expect(bytes).toBeGreaterThan(PROJECT_SECRETS_MAX_COUNT * 87_384);
-    // at least 200 KB left for the rest of the start message
-    expect(bytes).toBeLessThan(MAX_FAST_RPC_TYPED_SERVICE_BYTES - 200_000);
+    expect(bytes).toBeLessThan(MAX_FAST_RPC_TYPED_SERVICE_BYTES);
+    // the typed request syncProjectSecretsRuntimeOnAssignedHost sends
+    const syncRequest = {
+      name: "syncProjectSecretsCache",
+      args: [{ project_id, cache }],
+    };
+    expect(msgpackBytes(syncRequest)).toBeLessThan(
+      MAX_FAST_RPC_TYPED_SERVICE_BYTES,
+    );
   });
 
   it("would not fit at 48 (negative control for the bound)", () => {
@@ -71,15 +84,15 @@ describe("project secret limits", () => {
     );
   });
 
-  it("keeps the worst-case plaintext copy and runtime maps on the fast path", () => {
+  it("keeps the worst-case plaintext copy and runtime maps under the same budget", () => {
     const secrets = Object.fromEntries(
       namesFor(PROJECT_SECRETS_MAX_COUNT).map((name) => [name, value]),
     );
     expect(msgpackBytes({ missing: [], secrets })).toBeLessThan(
-      MAX_FAST_RPC_TYPED_SERVICE_BYTES - 200_000,
+      MAX_FAST_RPC_TYPED_SERVICE_BYTES,
     );
     expect(msgpackBytes(secrets)).toBeLessThan(
-      MAX_FAST_RPC_TYPED_SERVICE_BYTES - 200_000,
+      MAX_FAST_RPC_TYPED_SERVICE_BYTES,
     );
   });
 });
