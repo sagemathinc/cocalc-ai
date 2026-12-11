@@ -43,6 +43,9 @@ const logger = getLogger("project-host:sagebrush-files");
 
 export const SAGEBRUSH_FILES_SUBJECT_PATTERN = "files.*";
 export const VERSIONS_MAX_PATHS = 64;
+// a listing must fit in one conat message (8 MB): a folder with more entries
+// is refused with TOO_LARGE rather than sent in part
+export const LIST_MAX_ENTRIES = 10_000;
 // one fast-rpc message carries at most conat's MAX_PAYLOAD (8 MB)
 export const FACADE_MAX_FILE_BYTES = MAX_FILE_BYTES;
 
@@ -76,6 +79,8 @@ export interface SagebrushFilesDeps {
   // the project's files, or a PROJECT_NOT_RESIDENT refusal; never creates a
   // home
   filesystemOf(project_id: string): Promise<FacadeFilesystem>;
+  // for tests (default LIST_MAX_ENTRIES)
+  maxListEntries?: number;
 }
 
 function refuse(code: string, message: string): never {
@@ -208,6 +213,13 @@ export function createSagebrushFilesHandler(deps: SagebrushFilesDeps) {
           await assertNoSymlinkedFolders(fs, path, { includeSelf: true });
           return await fs.readdir(path || ".", { withFileTypes: true });
         });
+        const maxEntries = deps.maxListEntries ?? LIST_MAX_ENTRIES;
+        if (dirents.length > maxEntries) {
+          refuse(
+            "TOO_LARGE",
+            `this folder has more than ${maxEntries} entries; open a subfolder`,
+          );
+        }
         const entries: unknown[] = [];
         for (const dirent of dirents) {
           if (!showDot && dirent.name.startsWith(".")) continue;
