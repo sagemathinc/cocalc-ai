@@ -225,6 +225,16 @@ function userFromBearerToken({
   } satisfies CoCalcUser;
 }
 
+// Whether a subject or subscription pattern is, or could match, the file
+// facade's subjects (files.project-<id>, two tokens), including wildcard
+// patterns such as "*.project-<id>" or ">".
+export function isFilesFacadeSubject(subject: string): boolean {
+  const tokens = `${subject}`.split(".");
+  if (tokens[0] === "files" || tokens[0] === ">") return true;
+  // "*.x" matches two-token subjects; "*.>" matches any of two or more
+  return tokens[0] === "*" && (tokens.length === 2 || tokens[1] === ">");
+}
+
 function isProjectCollaboratorLocal({
   account_id,
   project_id,
@@ -604,6 +614,12 @@ export function createProjectHostConatAuth({ host_id }: { host_id: string }): {
     if (userType === "hub") {
       // Local internal services authenticate using the system account.
       return true;
+    }
+    // The Sagebrush file facade (files.*) is served by this host only: no
+    // other principal may subscribe to it or register a service on it (both
+    // are "sub"), so a page's calls can only reach the host's own facade.
+    if (type === "sub" && isFilesFacadeSubject(subject)) {
+      return false;
     }
     if (isPersistControlSubject(subject)) {
       return false;

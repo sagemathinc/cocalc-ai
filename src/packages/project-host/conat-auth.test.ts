@@ -1442,4 +1442,43 @@ describe("project-host Conat auth", () => {
       expect(mockConfirmProjectMemberWithOwningBay).not.toHaveBeenCalled();
     });
   });
+
+  it("lets only the host itself subscribe to or serve the Sagebrush file facade", async () => {
+    mockGetProject.mockReturnValue({
+      project_id,
+      runtime_lifecycle_revision: 1,
+      users: { [account_id]: { group: "owner" } },
+    });
+    mockGetRow.mockReturnValue({
+      users: { [account_id]: { group: "owner" } },
+    } as any);
+    const { isAllowed } = createProjectHostConatAuth({ host_id });
+    const facade = `files.project-${project_id}`;
+    const collaborator = { account_id } as any;
+    const projectPrincipal = { project_id } as any;
+    for (const user of [collaborator, projectPrincipal]) {
+      for (const subject of [
+        facade,
+        "files.*",
+        "files.>",
+        `*.project-${project_id}`,
+        "*.>",
+        ">",
+      ]) {
+        // "sub" also authorizes registering an rpc service on the subject
+        expect(await isAllowed({ user, subject, type: "sub" })).toBe(false);
+      }
+    }
+    expect(
+      await isAllowed({
+        user: { hub_id: "system" } as any,
+        subject: "files.*",
+        type: "sub",
+      }),
+    ).toBe(true);
+    // calling the facade stays as before for a collaborator
+    expect(
+      await isAllowed({ user: collaborator, subject: facade, type: "pub" }),
+    ).toBe(true);
+  });
 });
