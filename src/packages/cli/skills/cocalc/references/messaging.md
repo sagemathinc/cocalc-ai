@@ -59,7 +59,8 @@ NAME`, instead of resending, and use a new `--attempt-id` for a deliberate
   the `agent rpc inspect` command that send printed, or repeat the broadcast
   with the same `--broadcast-id` (it sends only if the first attempt never
   started). An error marked `retryable: true` also says nothing was
-  submitted.
+  submitted. A failure of the send itself once submission started is
+  reported as `unknown` (3), not as an error.
 - The JSON error goes to stderr and the result to stdout: when capturing
   output, keep both, or the cause of an error is lost.
 - Check the exit status directly. When piped, as in

@@ -23,8 +23,10 @@ import {
   agentRpcRetryable,
   agentRpcSourceKey,
   isExternalAgentSource,
+  rpcOutcome,
   validateAgentRpcPreparation,
 } from "@cocalc/conat/agents/rpc";
+import { agentRpcErrorCause } from "./agent-rpc-cause";
 import { encodeAgentMessageRuntimeEvent } from "@cocalc/conat/agents/runtime-events";
 import { sendIdentityMessage } from "./agent-message";
 import {
@@ -67,25 +69,40 @@ export interface AgentSendResult {
 export const AGENT_SEND_NOT_SUBMITTED = "agent_send_not_submitted";
 
 /**
- * Sends one message. Each outcome it returns is final for this attempt
- * (accepted, rejected or unknown). It throws only before the message is
- * submitted, with code AGENT_SEND_NOT_SUBMITTED and the outcome in
- * `cli_details`: nothing was sent.
+ * Sends one message and returns its outcome for this attempt (accepted,
+ * rejected or unknown). A failure once submission has started becomes an
+ * unknown outcome (it may have been sent). It throws only before
+ * submission, with code AGENT_SEND_NOT_SUBMITTED and `cli_details.submitted`
+ * false: only that error proves nothing was sent. A caller's own later
+ * failure (writing the result, say) proves nothing either way: the message
+ * may have been delivered, so inspect before sending again.
  */
 export async function sendAgentMessage(
   opts: AgentSendOptions,
 ): Promise<AgentSendResult> {
   const attemptId = opts.attemptId || randomUUID();
-  const stage = { submitting: false };
+  const stage: AgentSendStage = { submitting: false };
   try {
     return await sendAgentMessageAttempt({ ...opts, attemptId }, stage);
   } catch (err) {
-    // Not expected once submitting (the transports turn every failure of
-    // the send itself into an outcome), but if it happens it may have been
-    // sent: pass it on as an ordinary error, never as "not submitted".
-    if (stage.submitting) throw err;
-    throw agentSendNotSubmitted(err, attemptId);
+    if (!stage.submitting) throw agentSendNotSubmitted(err, attemptId);
+    // Not expected (the transports turn every failure of the send itself
+    // into an outcome), but it may have been sent: unknown, never "not
+    // submitted", and never a bare error.
+    if (!stage.request || !stage.result) throw err;
+    return stage.result(
+      rpcOutcome(stage.request, "unknown", {
+        reason: `Failed after submission started (${agentRpcErrorCause(err)}); it may have been sent: inspect before sending again`,
+      }),
+    );
   }
+}
+
+interface AgentSendStage {
+  submitting: boolean;
+  /** Set before submitting: what an unknown outcome is built from. */
+  request?: AgentRpcSend;
+  result?: (outcome: AgentRpcOutcome) => AgentSendResult;
 }
 
 export function agentSendNotSubmitted(err: unknown, attempt_id: string) {
@@ -109,7 +126,7 @@ export function agentSendNotSubmitted(err: unknown, attempt_id: string) {
 
 async function sendAgentMessageAttempt(
   opts: AgentSendOptions & { attemptId: string },
-  stage: { submitting: boolean },
+  stage: AgentSendStage,
 ): Promise<AgentSendResult> {
   if ((!opts.toAgent && !opts.to) || (opts.toAgent && opts.to))
     throw new Error("Name exactly one recipient: a peer name or --to-agent ID");
@@ -251,6 +268,8 @@ async function sendAgentMessageAttempt(
         "Attachment preparation expired before transfer; no message was sent",
       );
   }
+  stage.request = request;
+  stage.result = result;
   stage.submitting = true;
   const outcome = (await send({
     ...request,
@@ -263,7 +282,7 @@ async function sendAgentMessageAttempt(
     process.env.COCALC_CODEX_CHAT_PATH &&
     process.env.COCALC_CODEX_THREAD_ID
   ) {
-    process.stderr.write(
+    writeRuntimeEvent(
       encodeAgentMessageRuntimeEvent({
         version: 1,
         type: "agent-message",
@@ -282,6 +301,16 @@ async function sendAgentMessageAttempt(
     );
   }
   return result(outcome);
+}
+
+/** A runtime event is a courtesy for the chat UI: failing to write it must
+ * not turn a known outcome into an error. */
+function writeRuntimeEvent(line: string): void {
+  try {
+    process.stderr.write(line);
+  } catch {
+    // the outcome itself is still returned
+  }
 }
 
 /** The exact `agent rpc inspect` command for one attempt (project agent or

@@ -328,21 +328,25 @@ test("a send that fails before submission says nothing was sent", async () => {
   }
 });
 
-test("an error once the message is being submitted is never called not submitted", async () => {
+test("an error once the message is being submitted is unknown, never not submitted", async () => {
   const stderr = mock.method(process.stderr, "write", () => true);
   const restore = stubIdentity(async (request) => {
     if (request.action === "destinations") return registered;
     throw new Error("transport broke after submission");
   });
   try {
-    const err = await sendAgentMessage({
+    const sent = await sendAgentMessage({
       body: "x",
       toAgent: target.agent_id,
       agentNetwork: "cocalc",
-    }).catch((e) => e);
-    assert.match(err.message, /transport broke/);
-    assert.notEqual(err.code, AGENT_SEND_NOT_SUBMITTED);
-    assert.equal(err.cli_details, undefined);
+    });
+    // the indeterminate contract: unknown (exit 3), with the cause and how
+    // to inspect, never "nothing was sent"
+    assert.equal(sent.outcome.outcome, "unknown");
+    assert.equal(agentSendExitCode(sent.outcome.outcome), 3);
+    assert.match(sent.outcome.reason ?? "", /transport broke after submission/);
+    assert.match(agentSendSummary(sent), /^UNCONFIRMED/);
+    assert.match(agentSendSummary(sent), /agent rpc inspect/);
   } finally {
     restore();
     stderr.mock.restore();

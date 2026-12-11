@@ -1373,3 +1373,45 @@ test("rpc inspect --to NAME inspects the exact attempt without the ids", async (
     transport.mock.restore();
   }
 });
+
+test("a send whose result can't be written exits 1 without claiming nothing was sent", async () => {
+  // e.g. stdout closed after the message was accepted: the error proves
+  // nothing either way, so it must not look like agent_send_not_submitted.
+  const { directory } = peers();
+  const requests: any[] = [];
+  const hub = fakeHub(directory, requests);
+  const stderr = mock.method(process.stderr, "write", () => true);
+  const command = new Command();
+  command.exitOverride();
+  registerAgentCommands(
+    command.command("agent"),
+    {
+      globalsFrom: () => ({}),
+      emitSuccess: () => {
+        throw Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+      },
+      withContext: () => {
+        throw new Error("human credential fallback is forbidden");
+      },
+    } as any,
+    "agent",
+  );
+  try {
+    const err = await command
+      .parseAsync(["agent", "send", "reviewer", "hello"], { from: "user" })
+      .then(
+        () => undefined,
+        (e) => e,
+      );
+    assert.ok(err, "the command fails");
+    assert.equal(err.code, "EPIPE");
+    assert.notEqual(err.code, "agent_send_not_submitted");
+    assert.equal(err.cli_details, undefined);
+    // and the message was in fact submitted
+    assert.equal(requests.filter(({ action }) => action === "send").length, 1);
+  } finally {
+    hub.mock.restore();
+    stderr.mock.restore();
+    process.exitCode = 0;
+  }
+});

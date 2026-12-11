@@ -95,8 +95,9 @@ Exit status of send (its JSON has outcome, reason, code and chat_effect):
     in its summary).
   1 error. Nothing was sent ONLY if the JSON error (on stderr) has code
     agent_send_not_submitted (details.submitted false): fix the cause and
-    send again. Any other error may come after submission: run the printed
-    agent rpc inspect command before sending again.
+    send again. Any other error (such as failing to write the result) may
+    come after submission: run the printed agent rpc inspect command before
+    sending again. (A failure of the send itself once submitted is 3.)
 Broadcast exits the same way; after an error, inspect, or repeat the same
 --broadcast-id, before sending again.
 "retryable": true means busy with nothing saved: send again after a few
