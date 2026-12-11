@@ -259,6 +259,14 @@ test("the cause of a missing answer is one short line, with its code", () => {
   );
   assert.equal(agentRpcErrorCause(new Error("a\n  b")), "a b");
   assert.equal(agentRpcErrorCause(new Error("")), "no error message");
+  // a URL keeps only its origin and path, never its query or userinfo
+  const withUrl = agentRpcErrorCause(
+    new Error(
+      "xhr poll error at wss://u:pw@hub.example/conat/?token=SECRET&x=1 (closed)",
+    ),
+  );
+  assert.equal(withUrl, "xhr poll error at wss://hub.example/conat/ (closed)");
+  assert.doesNotMatch(withUrl, /SECRET|pw@/);
   const long = agentRpcErrorCause(new Error("x".repeat(500)));
   assert.equal(long.length, 160);
 });

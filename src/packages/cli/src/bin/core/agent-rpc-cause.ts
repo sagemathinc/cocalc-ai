@@ -20,7 +20,20 @@ export function agentRpcErrorCause(error: unknown): string {
     error && typeof error === "object" && (error as any).code != null
       ? `${(error as any).code}`
       : "";
-  const text = raw.replace(/\s+/g, " ").trim() || "no error message";
+  // A transport error may quote a URL; its query string or credentials
+  // could hold a token, so a URL is kept only up to its path.
+  const text =
+    raw
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s'"<>]+/gi, (url) => {
+        try {
+          const u = new URL(url);
+          return `${u.protocol}//${u.host}${u.pathname}`;
+        } catch {
+          return "[url]";
+        }
+      })
+      .replace(/\s+/g, " ")
+      .trim() || "no error message";
   const line = code && !text.includes(code) ? `${text} [${code}]` : text;
   return line.length > MAX_CAUSE ? `${line.slice(0, MAX_CAUSE - 1)}…` : line;
 }

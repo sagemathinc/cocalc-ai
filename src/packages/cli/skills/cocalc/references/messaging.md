@@ -46,18 +46,20 @@ cocalc agent status [reviewer]                 # what peers are doing, how their
   not delivered (`chat_effect` says whether it was saved anyway). `unknown`
   means it may still run; its `reason` says why there was no answer (a
   deadline, a refusal, a broken connection). Check with the `agent rpc
-  inspect` command in the summary, or `agent rpc inspect ATTEMPT_ID --to
-  NAME`, instead of resending, and use a new `--attempt-id` for a deliberate
+inspect` command in the summary, or `agent rpc inspect ATTEMPT_ID --to
+NAME`, instead of resending, and use a new `--attempt-id` for a deliberate
   retry.
 - Exit status, for `agent send` and `agent broadcast`: 0 when every recipient
   accepted, 2 when one was rejected, 3 when one is unknown, 1 for an error.
-  For `agent send`, an error (1) always comes before submission: nothing was
-  sent, its JSON error has code `agent_send_not_submitted` and `details`
-  (`submitted: false`, the `attempt_id`), so fix the cause and send again.
-  For a broadcast, an error can come after submission (for example a
-  timeout), so before sending again repeat the broadcast with the same
-  `--broadcast-id` (it sends only if the first attempt never started). Only
-  an error marked `retryable: true` says nothing was submitted.
+  An error (1) says nothing was sent ONLY when its JSON error has code
+  `agent_send_not_submitted` (with `details.submitted: false` and the
+  `attempt_id`): then fix the cause and send again. Any other error, from
+  send or broadcast, can come after the message was submitted (for example
+  a timeout, or a failure to write the result), so before sending again run
+  the `agent rpc inspect` command that send printed, or repeat the broadcast
+  with the same `--broadcast-id` (it sends only if the first attempt never
+  started). An error marked `retryable: true` also says nothing was
+  submitted.
 - The JSON error goes to stderr and the result to stdout: when capturing
   output, keep both, or the cause of an error is lost.
 - Check the exit status directly. When piped, as in

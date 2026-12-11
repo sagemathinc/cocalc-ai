@@ -93,10 +93,12 @@ Exit status of send (its JSON has outcome, reason, code and chat_effect):
     run: never resend automatically; settle it without resending with
     cocalc agent rpc inspect ATTEMPT_ID --to NAME (or the exact command
     in its summary).
-  1 error before submission: nothing was sent (code agent_send_not_submitted,
-    details.submitted false); fix the cause and send again.
-Broadcast exits the same way, except that 1 may come after submission:
-inspect, or repeat the same --broadcast-id, before sending again.
+  1 error. Nothing was sent ONLY if the JSON error (on stderr) has code
+    agent_send_not_submitted (details.submitted false): fix the cause and
+    send again. Any other error may come after submission: run the printed
+    agent rpc inspect command before sending again.
+Broadcast exits the same way; after an error, inspect, or repeat the same
+--broadcast-id, before sending again.
 "retryable": true means busy with nothing saved: send again after a few
 seconds. There are no group names such as "all": list the peers with
 broadcast --to a,b.
