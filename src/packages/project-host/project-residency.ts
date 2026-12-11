@@ -18,7 +18,10 @@ is resident, with nothing to restore.
 import { ConatError } from "@cocalc/conat/util";
 import { getProject } from "./sqlite/projects";
 import { getProjectProvisioning } from "./sqlite/provisioning";
-import { getProjectVolume } from "./sqlite/project-volumes";
+import {
+  getProjectVolume,
+  markProjectVolumeAbsent,
+} from "./sqlite/project-volumes";
 import { withProjectVolumeLifecycleLock } from "./project-volume-lifecycle";
 
 export const PROJECT_NOT_RESIDENT = "PROJECT_NOT_RESIDENT";
@@ -44,6 +47,19 @@ export async function whileProjectStorageDeleting<T>(
     if (n <= 0) deleting.delete(project_id);
     else deleting.set(project_id, n);
   }
+}
+
+// Removes a project's home here: it is recorded absent FIRST, then removed
+// (and its staged archive snapshots cleaned up).  So if the removal or a later
+// step fails, or the host crashes in between, the project is already not
+// resident here (fail closed) until a start or restore records the home again;
+// a client call can never recreate an empty home in its place.
+export async function removingHome(
+  project_id: string,
+  remove: () => Promise<void>,
+): Promise<void> {
+  markProjectVolumeAbsent(project_id, "home");
+  await remove();
 }
 
 export function isProjectResident(project_id: string): boolean {
@@ -85,7 +101,7 @@ export async function getResidentHomeOrCreate<V>({
 export function assertProjectResident(project_id: string): void {
   if (!isProjectResident(project_id)) {
     throw new ConatError(
-      `project ${project_id} is not on this host (archived or moved): restore it first`,
+      `project ${project_id} has no files on this host right now (archived, moved, or its storage changed): start or restore it in CoCalc to bring its files back`,
       { code: PROJECT_NOT_RESIDENT },
     );
   }

@@ -13,12 +13,19 @@ let homeVolume: any;
 jest.mock("./sqlite/project-volumes", () => ({
   getProjectVolume: (_id: string, kind: string) =>
     kind === "home" ? homeVolume : undefined,
+  markProjectVolumeAbsent: (_id: string, kind: string) => {
+    if (kind === "home" && homeVolume?.present !== false) {
+      homeVolume = { present: false };
+    }
+    return true;
+  },
 }));
 
 import {
   assertProjectResident,
   getResidentHomeOrCreate,
   isProjectResident,
+  removingHome,
   PROJECT_NOT_RESIDENT,
   whileProjectStorageDeleting,
 } from "./project-residency";
@@ -210,5 +217,43 @@ describe("G1 against a deletion racing client file access", () => {
       code: PROJECT_NOT_RESIDENT,
     });
     expect(created).toBe(0);
+  });
+
+  it("marks the home absent before removing it, so a cleanup that throws after the delete leaves the project not resident", async () => {
+    homeVolume = { present: true };
+    let created3 = 0;
+    // a waiter that passed the check before the deletion, then finds no home
+    let homeGone!: () => void;
+    const gone = new Promise<void>((resolve) => (homeGone = resolve));
+    const outcome = getResidentHomeOrCreate({
+      project_id: "p",
+      existing: async () => {
+        await gone;
+        return home;
+      },
+      create: async () => {
+        created3 += 1;
+        return "new empty home";
+      },
+    }).then(
+      () => "created",
+      (err) => err?.code,
+    );
+    const deletion = withProjectVolumeLifecycleLock("p", () =>
+      whileProjectStorageDeleting("p", () =>
+        removingHome("p", async () => {
+          home = undefined; // the subvolume is deleted...
+          homeGone();
+          // ...then staged archive cleanup throws
+          throw new Error("deleteStagedArchiveSnapshots failed");
+        }),
+      ),
+    );
+    await expect(deletion).rejects.toThrow("deleteStagedArchiveSnapshots");
+    expect(await outcome).toBe(PROJECT_NOT_RESIDENT);
+    expect(created3).toBe(0);
+    expect(isProjectResident("p")).toBe(false);
+    // the refusal says what to do
+    expect(() => assertProjectResident("p")).toThrow(/start or restore it/);
   });
 });

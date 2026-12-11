@@ -5,6 +5,7 @@
 import {
   assertProjectResident,
   getResidentHomeOrCreate,
+  removingHome,
   whileProjectStorageDeleting,
 } from "./project-residency";
 import { createContentPathChecker } from "./content-origin";
@@ -1449,9 +1450,13 @@ export async function deleteVolume(
         const vol = await fs!.subvolumes.get(name);
         if (!(await exists(vol.path))) {
           if (volume_kind === "home") {
-            await deleteStagedArchiveSnapshots(vol);
+            // marked absent before any cleanup that could fail (G1)
+            await removingHome(project_id, async () => {
+              await deleteStagedArchiveSnapshots(vol);
+            });
+          } else {
+            markProjectVolumeAbsent(project_id, volume_kind);
           }
-          markProjectVolumeAbsent(project_id, volume_kind);
           return;
         }
         if (clearSnapshots) {
@@ -1472,13 +1477,20 @@ export async function deleteVolume(
             });
           }
         }
-        await fs!.subvolumes.delete(name);
         if (volume_kind === "home") {
-          // Automatic archive staging lives outside the project subvolume. This
-          // also covers deferred inventory cleanup after an unavailable host
-          // returns, including the idempotent parent-already-absent case above.
-          await deleteStagedArchiveSnapshots(vol);
+          // G1: recorded absent before the subvolume goes, so a failure in the
+          // delete or in the cleanup after it never leaves a home-less project
+          // counted as resident.
+          await removingHome(project_id, async () => {
+            await fs!.subvolumes.delete(name);
+            // Automatic archive staging lives outside the project subvolume.
+            // This also covers deferred inventory cleanup after an unavailable
+            // host returns, including the parent-already-absent case above.
+            await deleteStagedArchiveSnapshots(vol);
+          });
+          return;
         }
+        await fs!.subvolumes.delete(name);
         markProjectVolumeAbsent(project_id, volume_kind);
       };
 
@@ -1523,11 +1535,13 @@ export async function deleteVolume(
             name: scratchVolName(project_id),
             volume_kind: "scratch",
           });
-          if (status === "present") {
-            await fs!.subvolumes.delete(volName(project_id));
-          }
-          await deleteStagedArchiveSnapshots(volume);
-          markProjectVolumeAbsent(project_id, "home");
+          // G1: recorded absent before the home goes (see removingHome)
+          await removingHome(project_id, async () => {
+            if (status === "present") {
+              await fs!.subvolumes.delete(volName(project_id));
+            }
+            await deleteStagedArchiveSnapshots(volume);
+          });
         } catch (err) {
           // If cleanup did not complete, return the retained volume to a writable
           // state before a retry. A missing volume is the idempotent-success case
