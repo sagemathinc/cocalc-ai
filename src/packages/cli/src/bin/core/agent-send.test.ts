@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { mock } from "node:test";
 import {
+  AGENT_SEND_NOT_SUBMITTED,
   agentRpcInspectSummary,
   agentRpcWithdrawSummary,
   agentSendExitCode,
   agentSendSummary,
+  sendAgentMessage,
 } from "./agent-send";
+import { agentRpcErrorCause } from "./agent-rpc-cause";
+import { emitError } from "./cli-output";
 import {
   agentRecipientSetupError,
   parseAgentRecipientSetup,
@@ -226,4 +230,152 @@ test("agent rpc inspect says whether an external member has read it", () => {
     }),
     /^Read: .* at 2026-10-23T11:00:00.000Z/,
   );
+});
+
+test("an unknown outcome to an external member also says how to inspect it", () => {
+  const external = {
+    kind: "external" as const,
+    account_id: randomUUID(),
+    agent_id: randomUUID(),
+    installation_id: randomUUID(),
+  };
+  const summary = agentSendSummary({
+    ...sent({ outcome: "unknown", reason: "deadline" }),
+    outcome: { ...base, target: external, outcome: "unknown", reason: "x" },
+    external_agent: "ops",
+  } as any);
+  assert.ok(summary.includes(`cocalc agent rpc inspect ${base.attempt_id}`));
+  assert.ok(summary.includes(`--target-account ${external.account_id}`));
+  assert.ok(
+    summary.includes(`--target-installation ${external.installation_id}`),
+  );
+  assert.ok(summary.includes(`--external-agent "ops"`));
+});
+
+test("the cause of a missing answer is one short line, with its code", () => {
+  assert.equal(
+    agentRpcErrorCause(Object.assign(new Error("timeout"), { code: 408 })),
+    "timeout [408]",
+  );
+  assert.equal(agentRpcErrorCause(new Error("a\n  b")), "a b");
+  assert.equal(agentRpcErrorCause(new Error("")), "no error message");
+  // a URL keeps only its origin and path, never its query or userinfo
+  const withUrl = agentRpcErrorCause(
+    new Error(
+      "xhr poll error at wss://u:pw@hub.example/conat/?token=SECRET&x=1 (closed)",
+    ),
+  );
+  assert.equal(withUrl, "xhr poll error at wss://hub.example/conat/ (closed)");
+  assert.doesNotMatch(withUrl, /SECRET|pw@/);
+  const long = agentRpcErrorCause(new Error("x".repeat(500)));
+  assert.equal(long.length, 160);
+});
+
+function stubIdentity(handler: (request: any) => Promise<unknown>): () => void {
+  const stub = mock.method(
+    require("./agent-message"),
+    "sendIdentityMessage",
+    handler,
+  );
+  return () => stub.mock.restore();
+}
+
+const registered = {
+  peers: [
+    {
+      member: {
+        kind: "registered",
+        name: "reviewer",
+        endpoint: target,
+        project_title: "Support",
+      },
+      networks: [
+        {
+          agent_network_id: base.agent_network_id,
+          title: "cocalc",
+          delivery_mode: "live",
+        },
+      ],
+    },
+  ],
+};
+
+test("a send that fails before submission says nothing was sent", async () => {
+  // no recipient at all
+  const missing = await sendAgentMessage({ body: "x" }).catch((e) => e);
+  assert.equal(missing.code, AGENT_SEND_NOT_SUBMITTED);
+  assert.equal(missing.cli_details.submitted, false);
+  assert.equal(missing.cli_details.outcome, "rejected");
+  assert.equal(missing.cli_details.chat_effect, "none");
+  assert.match(missing.message, /exactly one recipient/);
+  // the destinations lookup fails: still before submission, its code kept
+  const restore = stubIdentity(async () => {
+    throw Object.assign(new Error("hub unreachable"), { code: "ECONNREFUSED" });
+  });
+  try {
+    const attempt_id = randomUUID();
+    const err = await sendAgentMessage({
+      body: "x",
+      toAgent: target.agent_id,
+      agentNetwork: "cocalc",
+      attemptId: attempt_id,
+    }).catch((e) => e);
+    assert.equal(err.code, AGENT_SEND_NOT_SUBMITTED);
+    assert.equal(err.cli_details.attempt_id, attempt_id);
+    assert.equal(err.cli_details.cause_code, "ECONNREFUSED");
+  } finally {
+    restore();
+  }
+});
+
+test("an error once the message is being submitted is unknown, never not submitted", async () => {
+  const stderr = mock.method(process.stderr, "write", () => true);
+  const restore = stubIdentity(async (request) => {
+    if (request.action === "destinations") return registered;
+    throw new Error("transport broke after submission");
+  });
+  try {
+    const sent = await sendAgentMessage({
+      body: "x",
+      toAgent: target.agent_id,
+      agentNetwork: "cocalc",
+    });
+    // the indeterminate contract: unknown (exit 3), with the cause and how
+    // to inspect, never "nothing was sent"
+    assert.equal(sent.outcome.outcome, "unknown");
+    assert.equal(agentSendExitCode(sent.outcome.outcome), 3);
+    assert.match(sent.outcome.reason ?? "", /transport broke after submission/);
+    assert.match(agentSendSummary(sent), /^UNCONFIRMED/);
+    assert.match(agentSendSummary(sent), /agent rpc inspect/);
+  } finally {
+    restore();
+    stderr.mock.restore();
+  }
+});
+
+test("a send error in JSON output carries the outcome and that nothing was sent", () => {
+  const lines: string[] = [];
+  const stub = mock.method(console, "error", (line: string) => {
+    lines.push(line);
+  });
+  try {
+    emitError(
+      { globals: { output: "json" } },
+      "agent send",
+      Object.assign(new Error("no such peer"), {
+        code: AGENT_SEND_NOT_SUBMITTED,
+        cli_details: { outcome: "rejected", submitted: false },
+      }),
+      (url) => url,
+    );
+  } finally {
+    stub.mock.restore();
+  }
+  const payload = JSON.parse(lines.join("\n"));
+  assert.equal(payload.ok, false);
+  assert.equal(payload.error.code, AGENT_SEND_NOT_SUBMITTED);
+  assert.deepEqual(payload.error.details, {
+    outcome: "rejected",
+    submitted: false,
+  });
 });
