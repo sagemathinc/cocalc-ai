@@ -66,6 +66,10 @@ describe("sagebrush-client", () => {
     expect(
       replyError({ error: "no services matching", code: 503 }),
     ).toMatchObject({ code: "OFFLINE", sent: false });
+    expect(replyError({ error: "exam", code: "EXAM_MODE" })).toMatchObject({
+      code: "EXAM_MODE",
+      sent: true,
+    });
     for (const code of ["CONNECTION_LOST", 403]) {
       expect(replyError({ error: "denied", code })).toMatchObject({
         code: "TOKEN_EXPIRED",

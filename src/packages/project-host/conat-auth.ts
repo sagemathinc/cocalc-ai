@@ -272,14 +272,20 @@ function assertPageStillValid(page: PagePrincipal): void {
       account_id: page.page_account_id,
       issued_at_s: page.auth_iat_s,
       auth_actor: "account",
-    }) ||
-    // an account in exam mode, or an exam's own project: no Sagebrush (renew
-    // reports EXAM_MODE)
-    getLocalExamAccountProjectId(page.page_account_id) != null ||
-    isLocalExamProject(page.page_project_id)
+    })
   ) {
     throw new ConatError("this page token is no longer valid: renew it", {
       code: "TOKEN_EXPIRED",
+    });
+  }
+  // An account in exam mode, or an exam's own project: no Sagebrush.  A code
+  // of its own, on which the page stops (renewing would not help).
+  if (
+    getLocalExamAccountProjectId(page.page_account_id) != null ||
+    isLocalExamProject(page.page_project_id)
+  ) {
+    throw new ConatError("Sagebrush is not available during an exam", {
+      code: "EXAM_MODE",
     });
   }
 }

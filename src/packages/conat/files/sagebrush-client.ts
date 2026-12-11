@@ -40,7 +40,8 @@ export type FilesErrorCode =
   | "PROTOCOL_MISMATCH"
   | "OFFLINE"
   | "UNKNOWN_OUTCOME"
-  | "TOO_LARGE";
+  | "TOO_LARGE"
+  | "EXAM_MODE";
 
 export class FilesError extends Error {
   code: FilesErrorCode;
@@ -158,6 +159,7 @@ const KNOWN_CODES = new Set<string>([
   "READ_ONLY",
   "PROTOCOL_MISMATCH",
   "TOO_LARGE",
+  "EXAM_MODE",
 ]);
 
 // The largest file read or written in one call (one conat message carries at
@@ -254,7 +256,7 @@ function connectionRefusal(user: {
   }
   return new FilesError(
     message,
-    code === "PLACEMENT_STALE" ? "PLACEMENT_STALE" : "TOKEN_EXPIRED",
+    code === "PLACEMENT_STALE" || code === "EXAM_MODE" ? code : "TOKEN_EXPIRED",
     { sent: false },
   );
 }

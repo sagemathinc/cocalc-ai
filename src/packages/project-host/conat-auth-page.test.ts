@@ -153,7 +153,7 @@ describe("project-host Conat auth: Sagebrush page tokens", () => {
         ? { exam_mode: true, exam_project_id: other_project }
         : { users: {} },
     );
-    await expect(connect()).rejects.toMatchObject({ code: "TOKEN_EXPIRED" });
+    await expect(connect()).rejects.toMatchObject({ code: "EXAM_MODE" });
     mockGetRow.mockImplementation((table: string) =>
       table === "projects"
         ? {
@@ -162,7 +162,7 @@ describe("project-host Conat auth: Sagebrush page tokens", () => {
           }
         : { users: {} },
     );
-    await expect(connect()).rejects.toMatchObject({ code: "TOKEN_EXPIRED" });
+    await expect(connect()).rejects.toMatchObject({ code: "EXAM_MODE" });
     mockGetRow.mockReturnValue({ users: {} });
     mockGetRow.mockImplementation(() => ({ users: {} }));
     // signed out everywhere after the token was issued

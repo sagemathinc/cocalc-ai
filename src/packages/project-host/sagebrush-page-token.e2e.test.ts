@@ -39,8 +39,12 @@ const mockProject = (id: string) =>
 jest.mock("./auth-public-key", () => ({
   getProjectHostAuthPublicKey: () => mockPublicKey,
 }));
+let mockExam = false;
 jest.mock("@cocalc/lite/hub/sqlite/database", () => ({
-  getRow: () => ({ users: {} }),
+  getRow: (table: string) =>
+    table === "accounts" && mockExam
+      ? { exam_mode: true, exam_project_id: OTHER_PROJECT }
+      : { users: {} },
 }));
 jest.mock("@cocalc/conat/hub/call-hub", () => ({
   __esModule: true,
@@ -84,6 +88,7 @@ describe("a Sagebrush page on a project host, end to end", () => {
   beforeEach(async () => {
     mockPlacement = 5;
     mockGroup = "collaborator";
+    mockExam = false;
     home = await mkdtemp(join(tmpdir(), "cocalc-sb-page-"));
     await writeFile(join(home, "a.ipynb"), "{}");
     const hostAuth = createProjectHostConatAuth({ host_id: HOST_ID });
@@ -194,6 +199,20 @@ describe("a Sagebrush page on a project host, end to end", () => {
     await expect(f.list("")).rejects.toMatchObject({
       code: "TOKEN_EXPIRED",
       sent: true,
+    });
+  });
+
+  it("stops a page with EXAM_MODE, at sign-in and mid-session", async () => {
+    const f = files(pageToken());
+    await f.list("");
+    mockExam = true;
+    await expect(f.list("")).rejects.toMatchObject({
+      code: "EXAM_MODE",
+      sent: true,
+    });
+    await expect(files(pageToken()).list("")).rejects.toMatchObject({
+      code: "EXAM_MODE",
+      sent: false,
     });
   });
 });
