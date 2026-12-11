@@ -69,7 +69,10 @@ import {
   restrictedBrowserSessionTtlSeconds,
 } from "./browser-session";
 import { getProjectHostManagedEgressBlockedMessage } from "./managed-egress-runtime";
-import { getLocalExamAccountProjectId } from "./exam/identity";
+import {
+  getLocalExamAccountProjectId,
+  isLocalExamProject,
+} from "./exam/identity";
 import {
   BROWSER_RUNTIME_PRESENCE_AUTH_SCOPE,
   isBrowserRuntimePresenceSubject,
@@ -247,7 +250,8 @@ function userFromBearerToken({
 
 // A Sagebrush page token is good only while the project is still placed here
 // as it was when the token was issued, the account is still a collaborator,
-// and the account hasn't signed out everywhere since.  Refusals carry the
+// it hasn't signed out everywhere since, and neither the account nor the
+// project is in an exam.  Refusals carry the
 // contract codes, so the page renews (and finds the new host) or stops.
 function assertPageStillValid(page: PagePrincipal): void {
   const project = getProject(page.page_project_id);
@@ -268,7 +272,11 @@ function assertPageStillValid(page: PagePrincipal): void {
       account_id: page.page_account_id,
       issued_at_s: page.auth_iat_s,
       auth_actor: "account",
-    })
+    }) ||
+    // an account in exam mode, or an exam's own project: no Sagebrush (renew
+    // reports EXAM_MODE)
+    getLocalExamAccountProjectId(page.page_account_id) != null ||
+    isLocalExamProject(page.page_project_id)
   ) {
     throw new ConatError("this page token is no longer valid: renew it", {
       code: "TOKEN_EXPIRED",

@@ -98,6 +98,8 @@ describe("project-host Conat auth: Sagebrush page tokens", () => {
     );
     mockGetAccountRevokedBeforeMs.mockReset();
     mockGetAccountRevokedBeforeMs.mockReturnValue(undefined);
+    mockGetRow.mockReset();
+    mockGetRow.mockImplementation(() => ({ users: {} }));
     getProjectHostManagedEgressBlockedMessageMock.mockReturnValue(undefined);
   });
 
@@ -133,6 +135,24 @@ describe("project-host Conat auth: Sagebrush page tokens", () => {
     group = "viewer";
     await expect(connect()).rejects.toMatchObject({ code: "TOKEN_EXPIRED" });
     group = "collaborator";
+    // the account is in exam mode, or the project is an exam's own
+    mockGetRow.mockImplementation((table: string) =>
+      table === "accounts"
+        ? { exam_mode: true, exam_project_id: other_project }
+        : { users: {} },
+    );
+    await expect(connect()).rejects.toMatchObject({ code: "TOKEN_EXPIRED" });
+    mockGetRow.mockImplementation((table: string) =>
+      table === "projects"
+        ? {
+            local_only: true,
+            exam_run_id: "00000000-1000-4000-8000-0000000000ee",
+          }
+        : { users: {} },
+    );
+    await expect(connect()).rejects.toMatchObject({ code: "TOKEN_EXPIRED" });
+    mockGetRow.mockReturnValue({ users: {} });
+    mockGetRow.mockImplementation(() => ({ users: {} }));
     // signed out everywhere after the token was issued
     mockGetAccountRevokedBeforeMs.mockReturnValue((nowS + 1) * 1000);
     await expect(connect()).rejects.toMatchObject({ code: "TOKEN_EXPIRED" });
