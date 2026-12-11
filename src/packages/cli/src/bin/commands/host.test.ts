@@ -4,10 +4,18 @@ import { Command } from "commander";
 
 import { HOST_RUNTIME_LOG_SOURCES } from "@cocalc/conat/project-host/api";
 import {
+  acpWorkerVersionsFromDeployStatus,
   hostDisplayStatus,
   registerHostCommand,
   type HostCommandDeps,
 } from "./host";
+import {
+  HostAdminViewRequiredError,
+  HostNotFoundError,
+  NOT_VISIBLE_HOST_LABEL,
+  resolveHost as resolveHostCore,
+  resolveHostTarget as resolveHostTargetCore,
+} from "../core/project-resolve";
 
 type Capture = {
   data?: any;
@@ -794,6 +802,14 @@ function makeDeps(
       name: `host-${host}`,
       status: "running",
       last_seen: new Date().toISOString(),
+    }),
+    resolveHostTarget: async (_ctx, host) => ({
+      kind: "host-target",
+      id: host,
+      name: `host-${host}`,
+      bay_id: null,
+      visible: true,
+      visibility: "admin",
     }),
     normalizeHostProviderValue: (value) => value,
     summarizeHostCatalogEntries: (value) => value,
@@ -3187,6 +3203,10 @@ test("host rollout queues managed component rollout and waits for completion", a
   assert.equal(capture.data.op_id, "rollout-host-1");
   assert.equal(capture.data.status, "succeeded");
   assert.deepEqual(capture.data.components, ["acp-worker", "project-host"]);
+  // a successful --wait touching acp-worker reports the worker state
+  assert.deepEqual(capture.runtimeDeploymentStatusRequests, ["host-1"]);
+  assert.equal(capture.data.acp_worker.done, true);
+  assert.equal(capture.data.acp_worker_rollout, "done: bundle-v1 is running");
 });
 
 test("host deploy restart reuses managed component rollout without changing desired state", async () => {
@@ -3273,6 +3293,46 @@ test("host deploy status shows configured and effective desired state", async ()
   assert.equal(capture.data.observed_targets[0].current_version, "bundle-v1");
   assert.equal(capture.data.rollback_targets[0].target, "project-host");
   assert.equal(capture.data.rollback_targets[0].previous_version, "bundle-v0");
+  assert.equal(capture.data.acp_worker.done, true);
+  assert.equal(capture.data.acp_worker.state, "ok");
+});
+
+test("acpWorkerVersionsFromDeployStatus treats draining workers as done", () => {
+  const status = (running_versions: string[]) => ({
+    observed_targets: [
+      {
+        target_type: "component",
+        target: "acp-worker",
+        desired_version: "bundle-v2",
+        observed_version_state: running_versions.length > 1 ? "mixed" : "",
+        running_versions,
+      },
+    ],
+  });
+  const draining = acpWorkerVersionsFromDeployStatus(
+    status(["bundle-v2", "bundle-v1", "bundle-v0"]),
+  );
+  assert.equal(draining?.done, true);
+  assert.equal(draining?.state, "draining");
+  assert.deepEqual(draining?.other_versions, ["bundle-v1", "bundle-v0"]);
+  assert.match(
+    draining?.summary ?? "",
+    /^done: bundle-v2 is running; draining or other: bundle-v1, bundle-v0 \(by design/,
+  );
+  const restartNow = acpWorkerVersionsFromDeployStatus({
+    observed_targets: [
+      {
+        ...status(["bundle-v2", "bundle-v1"]).observed_targets[0],
+        rollout_policy: "restart_now",
+      },
+    ],
+  });
+  assert.equal(restartNow?.done, false);
+  assert.equal(restartNow?.state, "mixed");
+  const missing = acpWorkerVersionsFromDeployStatus(status(["bundle-v1"]));
+  assert.equal(missing?.done, false);
+  assert.equal(missing?.state, "missing");
+  assert.equal(acpWorkerVersionsFromDeployStatus({}), undefined);
 });
 
 test("host deploy status renders flattened human-readable sections", async () => {
@@ -3315,6 +3375,7 @@ test("host deploy status renders flattened human-readable sections", async () =>
   assert.match(output, /host_agent_last_known_good_version/);
   assert.match(output, /host_agent_last_automatic_rollback_reason/);
   assert.match(output, /artifact_current_version/);
+  assert.match(output, /acp_worker_rollout/);
   assert.match(output, /acp-worker/);
   assert.doesNotMatch(output, /"scope_type":"host"/);
 });
@@ -4134,4 +4195,279 @@ test("a host with no provider instance shows as deprovisioned", () => {
   );
   assert.equal(hostDisplayStatus({ status: "deprovisioned" }), "deprovisioned");
   assert.equal(hostDisplayStatus({}), "");
+});
+
+// --- real host resolution against a recording hub ------------------------
+
+const UNLISTED_UUID = "77777777-7777-4777-8777-777777777777";
+const ADMIN_LISTED_UUID = "99999999-9999-4999-8999-999999999999";
+const READ_ONLY_CALLS = new Set(["hosts.listHosts", "system.getHostBay"]);
+
+function newCapture(): Capture {
+  return {
+    upgrades: [],
+    reconciles: [],
+    rollouts: [],
+    runtimeDeploymentReconciles: [],
+    runtimeDeploymentStatusRequests: [],
+    runtimeDeploymentSetRequests: [],
+  };
+}
+
+// The command's own hub, with listHosts/getHostBay from the fixture and every
+// call recorded, and the real core resolvers in place of the stubs.
+function withRealHostResolution(
+  deps: HostCommandDeps,
+  fixture: {
+    admin?: boolean;
+    adminError?: Error;
+    rows?: readonly any[];
+    getHostBay?: (opts: { host_id: string }) => Promise<any>;
+  },
+) {
+  const calls: string[] = [];
+  const listHosts = async (opts: any) => {
+    if (opts?.admin_view) {
+      if (fixture.adminError) throw fixture.adminError;
+      if (fixture.admin === false) throw new Error("not authorized");
+    }
+    return [...(fixture.rows ?? [])];
+  };
+  const getHostBay = async (opts: { host_id: string }) => {
+    if (!fixture.getHostBay) throw new Error("host not found");
+    return await fixture.getHostBay(opts);
+  };
+  const inner = deps.withContext;
+  return {
+    calls,
+    deps: {
+      ...deps,
+      resolveHost: (ctx: any, id: string, opts?: any) =>
+        resolveHostCore(ctx, id, opts),
+      resolveHostTarget: (ctx: any, id: string) =>
+        resolveHostTargetCore(ctx, id),
+      withContext: (command: any, label: string, fn: any) =>
+        inner(command, label, (ctx: any) => {
+          const base = {
+            ...ctx.hub,
+            hosts: { ...ctx.hub.hosts, listHosts },
+            system: { ...(ctx.hub.system ?? {}), getHostBay },
+          };
+          const hub = new Proxy(base, {
+            get(target: any, group) {
+              const api = target[group];
+              if (typeof group !== "string" || api == null) return api;
+              return new Proxy(api, {
+                get(groupTarget: any, name) {
+                  const value = groupTarget[name];
+                  if (typeof value !== "function") return value;
+                  return (...args: any[]) => {
+                    calls.push(`${group}.${String(name)}`);
+                    return value(...args);
+                  };
+                },
+              });
+            },
+          });
+          return fn({ ...ctx, hub });
+        }),
+    } as HostCommandDeps,
+  };
+}
+
+function assertNoWrites(calls: string[]) {
+  assert.deepEqual(
+    calls.filter((name) => !READ_ONLY_CALLS.has(name)),
+    [],
+  );
+}
+
+async function runHost(deps: HostCommandDeps, args: string[]) {
+  const program = new Command();
+  program.exitOverride();
+  registerHostCommand(program, deps);
+  await program.parseAsync(["node", "test", "host", ...args]);
+}
+
+test("host scratch set refuses an unlisted host and a non-admin with zero writes", async () => {
+  for (const [fixture, expected] of [
+    [{ rows: [] }, HostNotFoundError],
+    [{ admin: false, rows: [] }, HostAdminViewRequiredError],
+  ] as const) {
+    const capture = newCapture();
+    const { deps, calls } = withRealHostResolution(makeDeps(capture), fixture);
+    await assert.rejects(
+      () =>
+        runHost(deps, [
+          "scratch",
+          "set",
+          UNLISTED_UUID,
+          "--size-gb",
+          "200",
+          "--type",
+          "ssd",
+        ]),
+      expected,
+    );
+    assertNoWrites(calls);
+    assert.equal(capture.data, undefined);
+  }
+});
+
+test("host machine-type refuses a non-admin before any write", async () => {
+  const capture = newCapture();
+  const { deps, calls } = withRealHostResolution(makeDeps(capture), {
+    admin: false,
+    rows: [{ id: ADMIN_LISTED_UUID, name: "own-host", status: "off" }],
+  });
+  await assert.rejects(
+    () => runHost(deps, ["machine-type", ADMIN_LISTED_UUID, "n2-standard-4"]),
+    HostAdminViewRequiredError,
+  );
+  assert.deepEqual(calls, ["hosts.listHosts"]);
+  assert.deepEqual(capture.hostMachineUpdates, []);
+});
+
+test("host deploy set refuses an unconfirmed host and a failing list with zero writes", async () => {
+  const deployArgs = (host: string) => [
+    "deploy",
+    "set",
+    "--host",
+    host,
+    "--component",
+    "acp-worker",
+    "--desired-version",
+    "bundle-v2",
+  ];
+  const unconfirmed = withRealHostResolution(makeDeps(newCapture()), {
+    rows: [],
+  });
+  await assert.rejects(
+    () => runHost(unconfirmed.deps, deployArgs(UNLISTED_UUID)),
+    HostNotFoundError,
+  );
+  assertNoWrites(unconfirmed.calls);
+
+  const listError = new Error("timeout waiting for hub response");
+  const failing = withRealHostResolution(makeDeps(newCapture()), {
+    adminError: listError,
+  });
+  await assert.rejects(
+    () => runHost(failing.deps, deployArgs(UNLISTED_UUID)),
+    listError,
+  );
+  assert.deepEqual(failing.calls, ["hosts.listHosts"]);
+});
+
+test("an admin deploys to and reads a host it neither owns nor was granted", async () => {
+  const row = {
+    id: ADMIN_LISTED_UUID,
+    name: "someone-elses-host",
+    status: "running",
+  };
+  const capture = newCapture();
+  const set = withRealHostResolution(makeDeps(capture), { rows: [row] });
+  await runHost(set.deps, [
+    "deploy",
+    "set",
+    "--host",
+    ADMIN_LISTED_UUID,
+    "--component",
+    "acp-worker",
+    "--desired-version",
+    "bundle-v2",
+  ]);
+  assert.equal(set.calls.includes("system.getHostBay"), false);
+  assert.equal(capture.runtimeDeploymentSetRequests.length, 1);
+
+  const status = withRealHostResolution(makeDeps(newCapture()), {
+    rows: [row],
+  });
+  await runHost(status.deps, ["deploy", "status", ADMIN_LISTED_UUID]);
+  assert.equal(status.calls.includes("system.getHostBay"), false);
+});
+
+test("host start refuses an unlisted, unconfirmed host with zero writes", async () => {
+  const { deps, calls } = withRealHostResolution(makeDeps(newCapture()), {
+    admin: false,
+    rows: [],
+  });
+  await assert.rejects(
+    () => runHost(deps, ["start", UNLISTED_UUID]),
+    (err: any) =>
+      err instanceof HostNotFoundError &&
+      err.message ===
+        `host ${UNLISTED_UUID} not found (or not visible to this account)`,
+  );
+  assertNoWrites(calls);
+});
+
+test("a name-only command shows a directory-confirmed host as not visible", async () => {
+  const capture = newCapture();
+  const { deps } = withRealHostResolution(makeDeps(capture), {
+    rows: [],
+    getHostBay: async ({ host_id }) => ({ host_id, bay_id: "bay-2" }),
+  });
+  await runHost(deps, [
+    "deploy",
+    "set",
+    "--host",
+    UNLISTED_UUID,
+    "--component",
+    "acp-worker",
+    "--desired-version",
+    "bundle-v2",
+  ]);
+  assert.equal(capture.runtimeDeploymentSetRequests.length, 1);
+  assert.equal(
+    capture.data.host_name,
+    `${UNLISTED_UUID} ${NOT_VISIBLE_HOST_LABEL}`,
+  );
+  assert.equal(NOT_VISIBLE_HOST_LABEL, "(not visible to you)");
+});
+
+test("host bootstrap-status errors for an unknown host or a non-admin and prints nothing", async () => {
+  for (const [fixture, expected] of [
+    [{ rows: [] }, HostNotFoundError],
+    [{ admin: false, rows: [] }, HostAdminViewRequiredError],
+  ] as const) {
+    const capture = newCapture();
+    const { deps } = withRealHostResolution(makeDeps(capture), fixture);
+    await assert.rejects(
+      () => runHost(deps, ["bootstrap-status", UNLISTED_UUID]),
+      expected,
+    );
+    assert.equal(capture.data, undefined);
+  }
+});
+
+test("host bootstrap-status marks a real row without a lifecycle as absent", async () => {
+  const row = { id: ADMIN_LISTED_UUID, name: "h", status: "running" };
+  const json = newCapture();
+  await runHost(withRealHostResolution(makeDeps(json), { rows: [row] }).deps, [
+    "bootstrap-status",
+    ADMIN_LISTED_UUID,
+  ]);
+  assert.equal(json.data.bootstrap_lifecycle, null);
+  assert.equal(json.data.lifecycle_observed, false);
+  assert.equal(json.data.status, "running");
+  assert.equal(json.data.status_observed, true);
+  assert.equal(
+    json.data.absent_reason,
+    "the host row has no bootstrap lifecycle",
+  );
+
+  const human = newCapture();
+  await runHost(
+    withRealHostResolution(
+      makeDeps(human, {}, { json: false, output: "table" }),
+      { rows: [{ id: ADMIN_LISTED_UUID, name: "h" }] },
+    ).deps,
+    ["bootstrap-status", ADMIN_LISTED_UUID],
+  );
+  assert.equal(
+    human.data.bootstrap_lifecycle,
+    "absent (the host row has no bootstrap lifecycle)",
+  );
+  assert.equal(human.data.status_observed, false);
 });

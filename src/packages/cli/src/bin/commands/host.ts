@@ -5,6 +5,12 @@ import type {
   HostRuntimeDeploymentStatus,
 } from "@cocalc/conat/hub/api/hosts";
 import {
+  classifyAcpWorkerVersions,
+  describeAcpWorkerVersions,
+  acpWorkerDrainingNote,
+  type AcpWorkerVersionClassification,
+} from "@cocalc/conat/project-host/acp-worker-versions";
+import {
   HOST_RUNTIME_LOG_SOURCES,
   type HostRuntimeLogSource,
 } from "@cocalc/conat/project-host/api";
@@ -13,7 +19,38 @@ import { humanSize } from "@cocalc/util/misc";
 import { isValidUUID } from "@cocalc/util/misc";
 
 import { printArrayTable } from "../core/cli-output";
+import {
+  isAdminViewNotAuthorizedError,
+  type ResolvedHostTarget,
+} from "../core/project-resolve";
+import { registerHostBootstrapUpdateCommand } from "./host-bootstrap-update";
 import { registerHostExamCommands } from "./host-exam";
+
+// Shared help text: what --wait means for acp-worker (drain_then_replace).
+const ACP_WORKER_WAIT_HELP = `acp-worker uses drain_then_replace. A rollout asks the active worker to
+drain and starts a replacement from the current project-host bundle; the
+old worker keeps running, with no time limit, until it has no active work
+left. Seeing the new acp-worker version plus one or more older ones
+afterwards is the normal state, not a failure.
+
+A successful \`--wait\` means the desired acp-worker version is running;
+older workers may still be draining, and \`--wait\` never waits for them.
+If the active worker cannot be drained yet (an acp-worker from an older
+build can refuse while it owns an active turn or background command), the
+rollout is deferred: no replacement starts, the old worker stays active, and
+\`--wait\` can finish unsuccessfully because acp-worker did not converge.
+The worker supervisor does not retry a deferred rollout on its own; run the
+rollout again, or \`cocalc host deploy reconcile\`, once that work is done.
+
+Check \`acp_worker.done\` from \`cocalc host deploy status\`: \`done\` means the
+desired version is running (state \`ok\`, or \`draining\` while older workers
+finish); state \`missing\` means the old worker is still the active one. A
+successful \`--wait\` that touched acp-worker normally also prints
+\`acp_worker\` / \`acp_worker_rollout\`, read from a follow-up status request;
+if that read fails they are omitted and the command still succeeds.`;
+
+const HOST_BOOTSTRAP_LIFECYCLE_ABSENT_REASON =
+  "the host row has no bootstrap lifecycle";
 
 type HostRuntimeLogRow = {
   host_id: string;
@@ -162,6 +199,7 @@ export type HostCommandDeps = {
   withContext: any;
   listHosts: any;
   resolveHost: any;
+  resolveHostTarget: any;
   normalizeHostProviderValue: any;
   summarizeHostCatalogEntries: any;
   emitProjectFileCatHumanContent: any;
@@ -1053,7 +1091,42 @@ type HostDeployStatusData = {
   observed_targets?: Array<Record<string, unknown>>;
   rollback_targets?: Array<Record<string, unknown>>;
   observation_error?: unknown;
+  // Present when acp-worker data is available. `done` is true once the
+  // desired worker is running; older draining workers do not affect it.
+  acp_worker?: AcpWorkerVersionClassification & { summary: string };
 };
+
+// Classify the acp-worker versions in a deploy status. Older workers that are
+// still draining after an upgrade are the normal state (drain_then_replace)
+// and never make the rollout count as unfinished.
+export function acpWorkerVersionsFromDeployStatus(
+  data: Pick<HostDeployStatusData, "observed_components" | "observed_targets">,
+): (AcpWorkerVersionClassification & { summary: string }) | undefined {
+  const target = (data.observed_targets ?? []).find(
+    (row) =>
+      `${row.target_type ?? ""}`.trim() === "component" &&
+      `${row.target ?? ""}`.trim() === "acp-worker",
+  );
+  const component = (data.observed_components ?? []).find(
+    (row) => `${row.component ?? ""}`.trim() === "acp-worker",
+  );
+  const source = target ?? component;
+  if (!source) return undefined;
+  const classification = classifyAcpWorkerVersions({
+    desired_version: source.desired_version as string | undefined,
+    running_versions: Array.isArray(source.running_versions)
+      ? (source.running_versions as string[])
+      : [],
+    // Host-reported policy first, as the server checks do.
+    rollout_policy: (component?.upgrade_policy ?? target?.rollout_policy) as
+      | string
+      | undefined,
+  });
+  return {
+    ...classification,
+    summary: describeAcpWorkerVersions(classification),
+  };
+}
 
 type HostGetRuntimeSummary = {
   targets: Array<{
@@ -1068,6 +1141,7 @@ type HostGetRuntimeSummary = {
     executor: string;
     repair_path: string;
     rollback_hint?: string;
+    note?: string;
   }>;
   repair_state: {
     bootstrap_summary_status?: string;
@@ -1220,6 +1294,18 @@ function buildHostGetRuntimeSummary({
         previous_version: rollbackTarget?.previous_version,
         last_known_good_version: rollbackTarget?.last_known_good_version,
       }),
+      note:
+        key === "component:acp-worker"
+          ? acpWorkerDrainingNote(
+              classifyAcpWorkerVersions({
+                desired_version:
+                  observedTarget?.desired_version ?? deployment.desired_version,
+                running_versions: observedTarget?.running_versions,
+                rollout_policy:
+                  deployment.rollout_policy ?? observedTarget?.rollout_policy,
+              }),
+            )
+          : undefined,
     };
   });
   const projectHostAgent = status.observed_host_agent?.project_host;
@@ -1271,6 +1357,7 @@ function formatHostGetRuntimeTargetRows(
     executor: target.executor,
     repair: target.repair_path,
     rollback: target.rollback_hint ?? "",
+    note: target.note ?? "",
   }));
 }
 
@@ -1546,6 +1633,9 @@ function emitHostDeployStatusHuman(
           observedTarget?.running_versions ?? observed?.running_versions ?? [],
         running_pids:
           observedTarget?.running_pids ?? observed?.running_pids ?? [],
+        ...(component === "acp-worker" && data.acp_worker
+          ? { acp_worker_rollout: data.acp_worker.summary }
+          : {}),
         host_agent_last_known_good_version:
           hostAgentProjectHost?.last_known_good_version ?? "",
         host_agent_pending_target_version:
@@ -1621,6 +1711,7 @@ export function registerHostCommand(
     withContext,
     listHosts,
     resolveHost,
+    resolveHostTarget,
     normalizeHostProviderValue,
     summarizeHostCatalogEntries,
     emitProjectFileCatHumanContent,
@@ -1656,17 +1747,19 @@ export function registerHostCommand(
         return match;
       }
     } catch (err) {
-      if (!/not authorized/i.test(`${err}`)) {
+      // Only the hub's exact admin_view refusal falls back to the account's
+      // own and granted hosts; every other error propagates.
+      if (!isAdminViewNotAuthorizedError(err)) {
         throw err;
       }
     }
     return await resolveHost(ctx, hostIdentifier, {
       include_deleted: true,
-      admin_view: true,
     });
   }
   const host = program.command("host").description("host operations");
   registerHostExamCommands({ hostCommand: host, deps });
+  registerHostBootstrapUpdateCommand({ hostCommand: host, deps });
 
   host
     .command("list")
@@ -1908,7 +2001,7 @@ export function registerHostCommand(
       async (hostIdentifier: string, machineType: string, command: Command) => {
         await withContext(command, "host machine-type", async (ctx) => {
           const h = await resolveHost(ctx, hostIdentifier, {
-            admin_view: true,
+            lookup: "admin-required",
           });
           const requestedMachineType = `${machineType}`.trim();
           if (!requestedMachineType) {
@@ -1936,7 +2029,7 @@ export function registerHostCommand(
       async (hostIdentifier: string, diskGb: string, command: Command) => {
         await withContext(command, "host disk-size", async (ctx) => {
           const h = await resolveHost(ctx, hostIdentifier, {
-            admin_view: true,
+            lookup: "admin-required",
           });
           const requestedDiskGb = parseOptionalPositiveInteger(
             diskGb,
@@ -1968,7 +2061,7 @@ export function registerHostCommand(
       async (hostIdentifier: string, fundingMode: string, command: Command) => {
         await withContext(command, "host funding-mode", async (ctx) => {
           const h = await resolveHost(ctx, hostIdentifier, {
-            admin_view: true,
+            lookup: "admin-required",
           });
           const requestedFundingMode = `${fundingMode}`.trim().toLowerCase();
           if (!HOST_CREATE_FUNDING_MODES.has(requestedFundingMode)) {
@@ -2118,14 +2211,32 @@ export function registerHostCommand(
     .description("show desired vs installed bootstrap/tool lifecycle state")
     .action(async (hostIdentifier: string, command: Command) => {
       await withContext(command, "host bootstrap-status", async (ctx) => {
-        const h = await resolveHost(ctx, hostIdentifier);
-        return {
+        // A real host row from the admin list, or an error: there is never
+        // output for a host that was not read.
+        const h = await resolveHost(ctx, hostIdentifier, {
+          lookup: "admin-required",
+        });
+        const lifecycle = h.bootstrap_lifecycle ?? null;
+        const result = {
           host_id: h.id,
           name: h.name,
           status: h.status ?? "",
+          status_observed: `${h.status ?? ""}` !== "",
           bootstrap: h.bootstrap ?? null,
-          bootstrap_lifecycle: h.bootstrap_lifecycle ?? null,
+          bootstrap_lifecycle: lifecycle,
+          lifecycle_observed: lifecycle != null,
+          ...(lifecycle == null
+            ? { absent_reason: HOST_BOOTSTRAP_LIFECYCLE_ABSENT_REASON }
+            : {}),
         };
+        if (!ctx.globals.json && ctx.globals.output !== "json") {
+          return {
+            ...result,
+            bootstrap_lifecycle:
+              lifecycle ?? `absent (${HOST_BOOTSTRAP_LIFECYCLE_ABSENT_REASON})`,
+          };
+        }
+        return result;
       });
     });
 
@@ -2216,7 +2327,7 @@ export function registerHostCommand(
         await withContext(command, "host scratch set", async (ctx) => {
           const h = await resolveHost(ctx, hostIdentifier, {
             include_deleted: true,
-            admin_view: true,
+            lookup: "admin-required",
           });
           const sizeGb = parseOptionalPositiveInteger(opts.sizeGb, "--size-gb");
           if (sizeGb == null) {
@@ -2272,7 +2383,7 @@ export function registerHostCommand(
         await withContext(command, "host scratch delete", async (ctx) => {
           const h = await resolveHost(ctx, hostIdentifier, {
             include_deleted: true,
-            admin_view: true,
+            lookup: "admin-required",
           });
           if (!opts.yes) {
             throw new Error(
@@ -2566,7 +2677,7 @@ export function registerHostCommand(
     command: Command,
   ) {
     await withContext(command, `host projects-${action}`, async (ctx) => {
-      const h = await resolveHost(ctx, hostIdentifier);
+      const h = await resolveHostTarget(ctx, hostIdentifier);
       const { state_filter, project_state } = parseHostProjectsActionFilter(
         opts,
         action,
@@ -2635,7 +2746,7 @@ export function registerHostCommand(
     command: Command,
   ) {
     await withContext(command, "host projects-backup", async (ctx) => {
-      const h = await resolveHost(ctx, hostIdentifier);
+      const h = await resolveHostTarget(ctx, hostIdentifier);
       const parallel =
         parseOptionalPositiveInteger(opts.parallel, "--parallel") ?? undefined;
       const op = await ctx.hub.hosts.backupHostProjects({
@@ -2681,6 +2792,26 @@ export function registerHostCommand(
     });
   }
 
+  // After a successful --wait that touched acp-worker, report whether the
+  // desired worker is running. Best effort: a failed status read only omits
+  // the report, it never fails the command.
+  async function acpWorkerReportAfterWait(
+    ctx: any,
+    host_id: string,
+  ): Promise<Record<string, unknown>> {
+    try {
+      const status = await ctx.hub.hosts.getHostRuntimeDeploymentStatus({
+        id: host_id,
+      });
+      const acpWorker = acpWorkerVersionsFromDeployStatus(status ?? {});
+      return acpWorker
+        ? { acp_worker: acpWorker, acp_worker_rollout: acpWorker.summary }
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
   async function runManagedComponentRolloutCommand(
     contextLabel: string,
     hostIdentifier: string,
@@ -2693,7 +2824,7 @@ export function registerHostCommand(
     command: Command,
   ) {
     await withContext(command, contextLabel, async (ctx) => {
-      const host = await resolveHost(ctx, hostIdentifier);
+      const host = await resolveHostTarget(ctx, hostIdentifier);
       const components = parseManagedComponentKindsOption(opts.component);
       const desiredVersion = opts.preserveDesiredState
         ? desiredManagedComponentRestartVersion({
@@ -2743,6 +2874,9 @@ export function registerHostCommand(
         op_id: op.op_id,
         status: summary.status,
         components,
+        ...(components.includes("acp-worker")
+          ? await acpWorkerReportAfterWait(ctx, host.id)
+          : {}),
       };
     });
   }
@@ -2885,7 +3019,7 @@ export function registerHostCommand(
         command: Command,
       ) => {
         await withContext(command, "host logs", async (ctx) => {
-          const h = await resolveHost(ctx, hostIdentifier);
+          const h = await resolveHostTarget(ctx, hostIdentifier);
           const lines = Number(opts.tail ?? "200");
           const sourceRaw = `${opts.source ?? ""}`.trim();
           const fetchAll = opts.all || sourceRaw === "all";
@@ -3066,6 +3200,11 @@ to make the host fully match a selected project-host build. That also records
 the matching desired versions for \`project-host\`, \`conat-router\`,
 \`conat-persist\`, and \`acp-worker\`.
 
+A host running a newer project-host with older project/tools bundles is
+also a supported state.
+
+${ACP_WORKER_WAIT_HELP}
+
 Use \`--preserve-desired-state\` for a fleet operation that has already set
 the global desired version. The artifacts are installed without creating
 temporary host overrides. With \`--all-online\`, hosts that already override a
@@ -3232,20 +3371,35 @@ Examples:
             );
           }
 
-          if (waited.length === 1) {
+          // --align-runtime-stack also rolls acp-worker.
+          const reported = opts.alignRuntimeStack
+            ? await Promise.all(
+                waited.map(async (entry) => ({
+                  ...entry,
+                  ...(await acpWorkerReportAfterWait(ctx, entry.host_id)),
+                })),
+              )
+            : waited;
+          if (reported.length === 1) {
+            const { host_id, op_id, status, acp_worker, acp_worker_rollout } =
+              reported[0] as (typeof reported)[number] & {
+                acp_worker?: unknown;
+                acp_worker_rollout?: unknown;
+              };
             return {
-              host_id: waited[0].host_id,
-              op_id: waited[0].op_id,
-              status: waited[0].status,
+              host_id,
+              op_id,
+              status,
               targets,
+              ...(acp_worker ? { acp_worker, acp_worker_rollout } : {}),
               ...excludedOverrideResult,
             };
           }
           return {
             status: "succeeded",
-            count: waited.length,
+            count: reported.length,
             targets,
-            hosts: waited,
+            hosts: reported,
             ...excludedOverrideResult,
           };
         });
@@ -3289,7 +3443,9 @@ Examples:
           if (bootstrapScope && !opts.forceBootstrap) {
             throw new Error("--bootstrap-scope requires --force-bootstrap");
           }
-          const hosts = opts.allOnline
+          // A row from the admin list, or one resolved target; the loop
+          // below reads only id and name.
+          const hosts: Array<HostRow | ResolvedHostTarget> = opts.allOnline
             ? (
                 (await listHosts(ctx, {
                   include_deleted: false,
@@ -3297,7 +3453,7 @@ Examples:
                   admin_view: true,
                 })) as HostRow[]
               ).filter(isHostOnlineForUpgrade)
-            : [await resolveHost(ctx, hostIdentifier)];
+            : [await resolveHostTarget(ctx, hostIdentifier)];
 
           if (hosts.length === 0) {
             return {
@@ -3440,7 +3596,7 @@ Examples:
           ) {
             throw new Error("--expected-minutes must be a positive number");
           }
-          const hostRow = await resolveHost(ctx, hostIdentifier);
+          const hostRow = await resolveHostTarget(ctx, hostIdentifier);
           const browserId =
             `${opts.browserId ?? process.env.COCALC_BROWSER_ID ?? ""}`.trim();
           const op = await ctx.hub.hosts.relocateHost({
@@ -3523,7 +3679,7 @@ Examples:
           if (!opts.clear && (!opts.at || !opts.minutes)) {
             throw new Error("give --at and --minutes, or --clear");
           }
-          const hostRow = await resolveHost(ctx, hostIdentifier);
+          const hostRow = await resolveHostTarget(ctx, hostIdentifier);
           const browserId =
             `${opts.browserId ?? process.env.COCALC_BROWSER_ID ?? ""}`.trim();
           const notice = await ctx.hub.hosts.setHostMaintenanceNotice({
@@ -3566,7 +3722,7 @@ Examples:
               "mode must be cloudflare-tunnel or cloudflare-proxy",
             );
           }
-          const hostRow = await resolveHost(ctx, hostIdentifier);
+          const hostRow = await resolveHostTarget(ctx, hostIdentifier);
           const op = await ctx.hub.hosts.setHostPublicRouteMode({
             id: hostRow.id,
             mode,
@@ -3638,6 +3794,8 @@ Component behavior:
 - \`conat-router\`: restart the managed local router from the current project-host bundle.
 - \`conat-persist\`: restart the managed local persist daemon from the current project-host bundle.
 - \`acp-worker\`: request drain of the active ACP worker and ensure a replacement is running from the current project-host bundle. If no worker is running, spawn one. If the worker is not rolling-capable, terminate it and replace it.
+
+${ACP_WORKER_WAIT_HELP}
 
 Example:
   cocalc host upgrade my-project-host --artifact project-host --hub-source --wait
@@ -3722,7 +3880,7 @@ Examples:
               "specify at most one of --to/--to-version or --last-known-good",
             );
           }
-          const host = await resolveHost(ctx, hostIdentifier);
+          const host = await resolveHostTarget(ctx, hostIdentifier);
           const parsedTarget = parseRuntimeDeploymentTarget({
             artifact:
               `${opts.artifact ?? "project-host"}`.trim() || "project-host",
@@ -3828,6 +3986,9 @@ Use \`cocalc host deploy set\` or \`cocalc host deploy rollback\` when you want
 to change desired versions. Use \`cocalc host deploy reconcile\` when desired
 versions have already changed and you want the backend to apply any required
 runtime actions.
+
+For acp-worker, the drain and \`--wait\` behavior is the same as for
+\`cocalc host rollout --component acp-worker\`; see \`cocalc host rollout --help\`.
 `,
     )
     .action(
@@ -3871,6 +4032,15 @@ Status shows two views:
 - \`observed_components\`: live component status reported by the host when it is online
 - \`observed_host_agent\`: local rollback / last-known-good state reported by host-agent
 - \`observed_targets\`: desired-vs-observed comparison for each effective runtime target
+- \`acp_worker\`: acp-worker rollout state, present when the status includes acp-worker data; \`done\` is true once the desired version is running
+
+acp-worker uses drain_then_replace, so right after an upgrade it normally
+reports more than one running version (version_state \`mixed\`): the new
+active worker plus older workers that exit once they have no active work. That is
+the intended state. Treat \`acp_worker.done\` (desired version running) as
+success; \`acp_worker.other_versions\` lists the older workers ("draining or
+other", since the host does not report per-worker state). Do not wait for
+acp-worker to report a single version.
 
 Artifact sizes are omitted by default. Pass --sizes (admins only) to measure them.
 Measuring walks every installed version on the host. On a host with a long version
@@ -3893,7 +4063,7 @@ keeps running on the host even after this command stops waiting (30 s).
             id: host.id,
             ...(opts.sizes === true ? { include_sizes: true } : {}),
           });
-          const data = filterHostDeployStatusData(
+          const filtered = filterHostDeployStatusData(
             {
               host_id: host.id,
               name: host.name ?? undefined,
@@ -3908,6 +4078,10 @@ keeps running on the host even after this command stops waiting (30 s).
             },
             selectedComponents,
           );
+          const acpWorker = acpWorkerVersionsFromDeployStatus(filtered);
+          const data: HostDeployStatusData = acpWorker
+            ? { ...filtered, acp_worker: acpWorker }
+            : filtered;
           if (!ctx.globals.json && ctx.globals.output !== "json") {
             emitHostDeployStatusHuman(data, selectedComponents);
             return null;
@@ -4005,7 +4179,9 @@ does not yet have the required runtime artifact version installed.
           const components = opts.component?.length
             ? parseManagedComponentKindsOption(opts.component)
             : undefined;
-          const hosts = opts.allOnline
+          // A row from the admin list, or one resolved target; the loop
+          // below reads only id and name.
+          const hosts: Array<HostRow | ResolvedHostTarget> = opts.allOnline
             ? (
                 (await listHosts(ctx, {
                   include_deleted: false,
@@ -4013,7 +4189,7 @@ does not yet have the required runtime artifact version installed.
                   admin_view: true,
                 })) as HostRow[]
               ).filter(isHostOnlineForUpgrade)
-            : [await resolveHost(ctx, hostIdentifier)];
+            : [await resolveHostTarget(ctx, hostIdentifier)];
           if (hosts.length === 0) {
             return {
               status: "skipped",
@@ -4162,7 +4338,7 @@ version when available, or \`--to-version\` to force a specific published versio
               "specify at most one of --to-version or --last-known-good",
             );
           }
-          const host = await resolveHost(ctx, hostIdentifier);
+          const host = await resolveHostTarget(ctx, hostIdentifier);
           const parsedTarget = parseRuntimeDeploymentTarget(opts);
           if (opts.dryRun) {
             return await dryRunHostRuntimeDeploymentRollback({
@@ -4394,6 +4570,10 @@ Browser latency counts only for metrics with at least 50 samples in the last
 hour. With --latency-gate advisory a latency regression is recorded but does
 not stop the campaign (for low-traffic windows); recovery, backup, telemetry
 and failed-host gates always stop it.
+
+A host counts as converged for acp-worker once the desired worker version is
+running. Older acp-workers that are still draining their active work do not
+hold a wave back and do not fail the campaign.
 
 The initial implementation is deliberately bay-local. A mixed-bay cohort is
 rejected instead of routing a fleet mutation through a non-authoritative bay.
@@ -4639,6 +4819,12 @@ host service. Use \`--align-runtime-stack\` only when project-host,
 conat-router, conat-persist, and acp-worker should all move to the same
 project-host artifact version.
 
+acp-worker follows drain_then_replace: once the new acp-worker version is
+running, older workers keep running until they have no active work left.
+The host then reports more than one acp-worker version; that is expected and
+does not mean the desired state was not applied. Check \`acp_worker.done\`
+from \`cocalc host deploy status\` to see whether the new version is running.
+
 Use \`--desired-version\`, not \`--version\`. The CLI reserves \`--version\`
 globally for printing the CLI version.
 
@@ -4687,7 +4873,7 @@ Examples:
                   "--drain-deadline-seconds",
                 );
           const resolvedHost = opts.host
-            ? await resolveHost(ctx, opts.host)
+            ? await resolveHostTarget(ctx, opts.host)
             : undefined;
           const deployments = await ctx.hub.hosts.setHostRuntimeDeployments({
             scope_type,
@@ -5142,7 +5328,7 @@ Examples:
         command: Command,
       ) => {
         await withContext(command, "host start", async (ctx) => {
-          const h = await resolveHost(ctx, hostIdentifier);
+          const h = await resolveHostTarget(ctx, hostIdentifier);
           const op = await ctx.hub.hosts.startHost({ id: h.id });
           if (!opts.wait) {
             return {
@@ -5208,7 +5394,7 @@ Examples:
         command: Command,
       ) => {
         await withContext(command, "host stop", async (ctx) => {
-          const h = await resolveHost(ctx, hostIdentifier);
+          const h = await resolveHostTarget(ctx, hostIdentifier);
           const op = await ctx.hub.hosts.stopHost({
             id: h.id,
             skip_backups: !!opts.skipBackups,
@@ -5257,7 +5443,7 @@ Examples:
         command: Command,
       ) => {
         await withContext(command, "host restart", async (ctx) => {
-          const h = await resolveHost(ctx, hostIdentifier);
+          const h = await resolveHostTarget(ctx, hostIdentifier);
           const modeRaw = `${opts.mode ?? "reboot"}`.trim().toLowerCase();
           const mode = opts.hard ? "hard" : modeRaw;
           if (mode !== "reboot" && mode !== "hard") {
@@ -5351,9 +5537,9 @@ Examples:
         command: Command,
       ) => {
         await withContext(command, "host drain", async (ctx) => {
-          const source = await resolveHost(ctx, hostIdentifier);
+          const source = await resolveHostTarget(ctx, hostIdentifier);
           const dest = opts.destHost
-            ? await resolveHost(ctx, opts.destHost)
+            ? await resolveHostTarget(ctx, opts.destHost)
             : null;
           let requestedParallel: number | undefined;
           if (opts.parallel != null) {
@@ -5429,7 +5615,7 @@ Examples:
         command: Command,
       ) => {
         await withContext(command, "host delete", async (ctx) => {
-          const h = await resolveHost(ctx, hostIdentifier);
+          const h = await resolveHostTarget(ctx, hostIdentifier);
           const op = await ctx.hub.hosts.deleteHost({
             id: h.id,
             skip_backups: !!opts.skipBackups,
@@ -5480,7 +5666,7 @@ Examples:
         command: Command,
       ) => {
         await withContext(command, "host deletion-protection", async (ctx) => {
-          const h = await resolveHost(ctx, hostIdentifier);
+          const h = await resolveHostTarget(ctx, hostIdentifier);
           const normalized = state.trim().toLowerCase();
           const enabled =
             normalized === "on" ||

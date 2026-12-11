@@ -118,7 +118,12 @@ import {
   queryProjects as queryProjectsCore,
   resolveAccountByIdentifier as resolveAccountByIdentifierCore,
   resolveHost as resolveHostCore,
+  resolveHostForDisplay as resolveHostForDisplayCore,
+  resolveHostTarget as resolveHostTargetCore,
   resolveProject as resolveProjectCore,
+  resolveProjectHostProxyBase,
+  type ResolveHostOptions,
+  type ResolvedHostTarget,
   resolveProjectFromArgOrContext as resolveProjectFromArgOrContextCore,
   projectState as projectStateCore,
 } from "./core/project-resolve";
@@ -2820,8 +2825,23 @@ async function projectHostHubCallAccount<T>(
 async function resolveHost(
   ctx: CommandContext,
   identifier: string,
+  opts: ResolveHostOptions = {},
 ): Promise<HostRow> {
-  return await resolveHostCore<HostRow>(ctx, identifier);
+  return await resolveHostCore<HostRow>(ctx, identifier, opts);
+}
+
+async function resolveHostTarget(
+  ctx: CommandContext,
+  identifier: string,
+): Promise<ResolvedHostTarget> {
+  return await resolveHostTargetCore(ctx, identifier);
+}
+
+async function resolveHostForDisplay(
+  ctx: CommandContext,
+  host_id: string,
+): Promise<HostRow | null> {
+  return await resolveHostForDisplayCore<HostRow>(ctx, host_id);
 }
 
 async function listHosts(
@@ -3010,41 +3030,22 @@ async function resolveProxyUrl({
       hostIdentifier,
     });
   }
-  const host = hostIdentifier
-    ? await resolveHost(ctx, hostIdentifier)
-    : project.host_id
-      ? await resolveHost(ctx, project.host_id)
-      : null;
-  if (!host) {
-    throw new Error(
-      "project has no assigned host; specify --host or start/move the project first",
-    );
-  }
-
-  const connection = await ctx.hub.hosts.resolveHostConnection({
-    host_id: host.id,
-    project_id: project.project_id,
-  });
-
-  let base = connection.connect_url ? normalizeUrl(connection.connect_url) : "";
-  if (!base && connection.local_proxy) {
-    base = ctx.apiBaseUrl;
-  }
-  if (!base) {
-    const machine = host.machine as Record<string, any> | undefined;
-    const publicIp = host.public_ip ?? machine?.metadata?.public_ip;
-    if (publicIp) {
-      base = normalizeUrl(String(publicIp));
-    }
-  }
-  if (!base) {
-    throw new Error("unable to determine host base url");
-  }
+  // The hub authorizes the project's host through the project, so
+  // collaborators on another owner's host get a connection too.
+  const { host_id, local_proxy, base } = await resolveProjectHostProxyBase(
+    ctx,
+    {
+      project_id: project.project_id,
+      host_id: project.host_id,
+      explicitHost: hostIdentifier,
+      apiBaseUrl: ctx.apiBaseUrl,
+    },
+  );
 
   return {
     project_id: project.project_id,
-    host_id: host.id,
-    local_proxy: !!connection.local_proxy,
+    host_id,
+    local_proxy,
     url: `${base}/${project.project_id}/proxy/${port}/`,
   };
 }
@@ -3229,6 +3230,7 @@ registerAuthCommand(program, authCommandDeps);
 const projectCommandDeps = {
   withContext,
   resolveHost,
+  resolveHostTarget,
   queryProjects,
   projectState: projectState,
   toIso,
@@ -3455,6 +3457,8 @@ const devCommandDeps = {
   runLocalCommand,
   withContext,
   resolveHost,
+  resolveHostTarget,
+  resolveHostForDisplay,
   resolveProjectFromArgOrContext,
   resolveProjectProjectApi,
   waitForLro,
@@ -3610,6 +3614,7 @@ const hostCommandDeps = {
   withContext,
   listHosts,
   resolveHost,
+  resolveHostTarget,
   normalizeHostProviderValue,
   summarizeHostCatalogEntries,
   emitProjectFileCatHumanContent,

@@ -40,6 +40,23 @@ describe("podmanLimits memory pressure controls", () => {
     ]);
   });
 
+  it("reserves memory for paying projects only, so free ones are reclaimed first", async () => {
+    const { podmanLimits, projectCgroupLimitsFromPodmanArgs } =
+      await import("./run/limits");
+    for (const io_class of ["member", "premium"] as const) {
+      const args = await podmanLimits({ memory: 1000, io_class });
+      expect(args).toContain("--memory-reservation=800");
+      expect(projectCgroupLimitsFromPodmanArgs(args, io_class).memory_low).toBe(
+        "800",
+      );
+    }
+    const free = await podmanLimits({ memory: 1000, io_class: "standard" });
+    expect(free).toEqual(["--cpu-shares=1024", "--memory=1000"]);
+    expect(projectCgroupLimitsFromPodmanArgs(free, "standard").memory_low).toBe(
+      "0",
+    );
+  });
+
   it("uses custom memory pressure ratios when configured", async () => {
     process.env.COCALC_PROJECT_MEMORY_RESERVATION_RATIO = "0.5";
     process.env.COCALC_PROJECT_MEMORY_HIGH_RATIO = "0.75";
@@ -162,7 +179,11 @@ describe("podmanLimits memory pressure controls", () => {
   // every reconcile (run/podman.ts reconcileProjectCgroup), so this mapping is
   // what a project gets.
   it.each([
-    ["a memory limit with swap enabled but no host swap", { memory: 1000, swap: true }, 0],
+    [
+      "a memory limit with swap enabled but no host swap",
+      { memory: 1000, swap: true },
+      0,
+    ],
     ["a memory limit with swap disabled", { memory: 1000, swap: false }, 200],
     ["no memory limit at all", { pids: 4096 }, 200],
   ])(

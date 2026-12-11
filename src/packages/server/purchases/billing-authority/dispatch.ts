@@ -64,6 +64,10 @@ import type {
   BillingAuthorityHubApiCall,
 } from "./protocol";
 
+// Statements created, and statement emails sent, per maintenance round (every
+// 5 minutes), well within a command's TTL: 25 per round is up to 7200 a day.
+const STATEMENTS_PER_ROUND = 25;
+
 type HubApiExecutor = (call: BillingAuthorityHubApiCall) => Promise<unknown>;
 let hubApiExecutor: HubApiExecutor | undefined;
 
@@ -249,7 +253,13 @@ async function dispatchMaintenance(
     case "payment-intents":
       return await maintainPaymentIntents({ max_payment_intents: 1 });
     case "statements":
-      return await maintainStatements({ max_emails: 1, max_statements: 1 });
+      // Each statement is its own short transaction.  One per 5-minute round
+      // capped month statements at 288 on the 1st, so the accounts past that
+      // got no statement (and no monthly collection) that month.
+      return await maintainStatements({
+        max_emails: STATEMENTS_PER_ROUND,
+        max_statements: STATEMENTS_PER_ROUND,
+      });
     case "subscriptions":
       return await maintainSubscriptions({
         max_notifications: 1,

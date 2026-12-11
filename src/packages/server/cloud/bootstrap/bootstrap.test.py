@@ -1904,7 +1904,11 @@ class RuntimeStoragePathHelperTest(unittest.TestCase):
         self.assertEqual(parse(json.dumps({**ok, "argv": ["/usr/local/libexec/cocalc-rustic", "restore"]}))[0][0],
                          "/usr/local/libexec/cocalc-rustic")
         self.assertEqual(parse(json.dumps({**ok, "argv": ["/usr/bin/cp", "-a"]}))[0][0], "/usr/bin/cp")
+        rustic_cache = {**ok, "argv": ["/usr/local/libexec/cocalc-rustic", "restore"], "binds": [[5, "/cache", True]]}
+        self.assertEqual(parse(json.dumps(rustic_cache))[1], [(5, "/cache", True)])
         for bad in (
+            {**ok, "binds": [[5, "/cache", True]]},
+            {**ok, "argv": ["/usr/bin/cp", "-a"], "binds": [[5, "/cache", True]]},
             {**ok, "argv": ["/bin/sh", "-c", "id"]},
             {**ok, "argv": ["/bin/cp", "-a"]},
             {**ok, "argv": []},
@@ -2024,8 +2028,209 @@ class RuntimeStoragePathHelperTest(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in (root / "images").iterdir()), ["rootfs"])
             self.assertEqual(sorted(p.name for p in (root / "images" / "rootfs").iterdir()), ["restored"])
             [(_argv, binds, kwargs)] = calls
-            self.assertEqual(binds, [("/staging", True), ("/profile.toml", False)])
+            self.assertEqual(binds, [("/staging", True), ("/profile.toml", False), ("/cache", True)])
             self.assertTrue(kwargs["setfcap"])
+
+    def cache_writing_confined(self, status, seen):
+        """A Rustic step that fills its bound cache (as a real restore does),
+        records the cache directory and returns status."""
+
+        def confined(argv, binds, **kwargs):
+            paths = {target: os.readlink(f"/proc/self/fd/{fd}") for fd, target, _w in binds}
+            if "/cache" in paths:
+                self.assertIn(("/cache", True), [(target, w) for _fd, target, w in binds])
+                self.assertEqual(os.listdir(paths["/cache"]), [], "the cache starts empty")
+                Path(paths["/cache"], "trees").mkdir()
+                Path(paths["/cache"], "trees", "pack").write_bytes(b"tree pack")
+                seen.append(paths["/cache"])
+                Path(paths["/staging"], "restored").write_text("restored\n", encoding="utf-8")
+            return status
+
+        return confined
+
+    def test_confined_restores_get_a_fresh_cache_that_is_always_removed(self) -> None:
+        """Rustic without a cache fetches every tree blob as a separate serial
+        request (a RootFS restore then outlived its caller's timeout), so each
+        confined restore gets its own empty cache, removed with its staging
+        directory whether the restore succeeds or fails."""
+        namespace = self.helper_namespace()
+        tree = namespace["restore_tree_confined"]
+        project = namespace["restore_project_confined"]
+        for status in (0, 1):
+            with self.subTest(kind="tree", status=status), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                (root / "images" / "rootfs").mkdir(parents=True)
+                rootfd = os.open(root, os.O_PATH | os.O_DIRECTORY)
+                seen = []
+                try:
+                    run = lambda: tree(rootfd, "images/rootfs", 3, ["rustic"], os.getuid(), os.getgid(),
+                                       time.monotonic() + 60, confined=self.cache_writing_confined(status, seen))
+                    if status:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            run()
+                    else:
+                        run()
+                finally:
+                    os.close(rootfd)
+                [cache] = seen
+                self.assertEqual(Path(cache).parent, root / "images")
+                self.assertFalse(Path(cache).exists())
+                self.assertEqual(sorted(p.name for p in (root / "images").iterdir()), ["rootfs"])
+            with self.subTest(kind="project", status=status), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                (root / "home").mkdir()
+                rootfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                destfd = os.open(root / "home", os.O_PATH | os.O_DIRECTORY)
+                seen = []
+                try:
+                    run = lambda: project(rootfd, destfd, destfd, ["/usr/local/libexec/cocalc-rustic", "restore"],
+                                          False, os.getuid(), os.getgid(), time.monotonic() + 60,
+                                          confined=self.cache_writing_confined(status, seen))
+                    if status:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            run()
+                    else:
+                        run()
+                finally:
+                    os.close(rootfd)
+                    os.close(destfd)
+                [cache] = seen
+                self.assertEqual(Path(cache).parent, root / ".cocalc-confined-restore")
+                self.assertEqual(list((root / ".cocalc-confined-restore").iterdir()), [])
+
+    def run_tree_restore(self, namespace, root, confined):
+        rootfd = os.open(root, os.O_PATH | os.O_DIRECTORY)
+        try:
+            return namespace["restore_tree_confined"](
+                rootfd, "images/rootfs", 3, ["rustic"], os.getuid(), os.getgid(),
+                time.monotonic() + 60, confined=confined)
+        finally:
+            os.close(rootfd)
+
+    def run_project_restore(self, namespace, root, confined):
+        rootfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        destfd = os.open(root / "home", os.O_PATH | os.O_DIRECTORY)
+        try:
+            return namespace["restore_project_confined"](
+                rootfd, destfd, destfd, ["/usr/local/libexec/cocalc-rustic", "restore"], False,
+                os.getuid(), os.getgid(), time.monotonic() + 60, confined=confined)
+        finally:
+            os.close(rootfd)
+            os.close(destfd)
+
+    def restore_roots(self, tmpdir):
+        root = Path(tmpdir)
+        (root / "images" / "rootfs").mkdir(parents=True)
+        (root / "home").mkdir()
+        return root
+
+    def assert_no_restore_leftovers(self, root):
+        self.assertEqual(sorted(p.name for p in (root / "images").iterdir()), ["rootfs"])
+        staging = root / ".cocalc-confined-restore"
+        self.assertEqual(list(staging.iterdir()) if staging.exists() else [], [])
+
+    def test_confined_restore_cleans_up_when_the_run_raises(self) -> None:
+        """A deadline, a signal or a setup error in the confined run raises
+        instead of returning a status: the original exception propagates and
+        staging and cache are still removed."""
+        namespace = self.helper_namespace()
+        for kind in ("tree", "project"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmpdir:
+                root = self.restore_roots(tmpdir)
+                seen = []
+
+                def confined(argv, binds, **kwargs):
+                    self.cache_writing_confined(0, seen)(argv, binds, **kwargs)
+                    raise TimeoutError("deadline exceeded")
+
+                run = self.run_tree_restore if kind == "tree" else self.run_project_restore
+                with self.assertRaisesRegex(TimeoutError, "deadline exceeded"):
+                    run(namespace, root, confined)
+                self.assertEqual(len(seen), 1)
+                self.assert_no_restore_leftovers(root)
+
+    def test_confined_restore_removes_staging_when_the_cache_cannot_be_made(self) -> None:
+        namespace = self.helper_namespace()
+        real_make = namespace["make_staging_directory"]
+
+        def make_staging_directory(parentfd, prefix, uid, gid):
+            if "cache-" in prefix:
+                raise OSError("no space for the cache")
+            return real_make(parentfd, prefix, uid, gid)
+
+        namespace["make_staging_directory"] = make_staging_directory
+        for kind in ("tree", "project"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmpdir:
+                root = self.restore_roots(tmpdir)
+                run = self.run_tree_restore if kind == "tree" else self.run_project_restore
+                with self.assertRaisesRegex(OSError, "no space for the cache"):
+                    run(namespace, root, lambda *_a, **_k: self.fail("ran without a cache"))
+                self.assert_no_restore_leftovers(root)
+
+    def test_confined_restore_cache_is_private_and_only_bound_for_rustic(self) -> None:
+        namespace = self.helper_namespace()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = self.restore_roots(tmpdir)
+            calls = []
+
+            def confined(argv, binds, **kwargs):
+                paths = {target: os.readlink(f"/proc/self/fd/{fd}") for fd, target, _w in binds}
+                if "/cache" in paths:
+                    info = os.stat(paths["/cache"])
+                    calls.append((argv[0], stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid))
+                else:
+                    calls.append((argv[0], sorted(paths), None, None))
+                return 0
+
+            self.run_project_restore(namespace, root, confined)
+            (rustic, mode, uid, gid), (merge, merge_targets, _u, _g) = calls
+            self.assertEqual((mode, uid, gid), (0o700, os.getuid(), os.getgid()))
+            self.assertEqual(merge, "/usr/bin/rsync")
+            self.assertEqual(merge_targets, ["/home", "/staging"])
+
+    def test_confined_restore_cache_is_removed_even_if_staging_removal_fails(self) -> None:
+        namespace = self.helper_namespace()
+        real_remove = namespace["remove_entry"]
+
+        def remove_entry(parentfd, name, *args):
+            # Only the staging directory itself (remove_entry also recurses
+            # through this name for the entries inside a directory).
+            if ".confined-" in name or name.startswith("restore-"):
+                raise OSError("staging removal failed")
+            return real_remove(parentfd, name, *args)
+
+        namespace["remove_entry"] = remove_entry
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "images" / "rootfs").mkdir(parents=True)
+            rootfd = os.open(root, os.O_PATH | os.O_DIRECTORY)
+            seen = []
+            try:
+                with self.assertRaisesRegex(OSError, "staging removal failed"):
+                    namespace["restore_tree_confined"](
+                        rootfd, "images/rootfs", 3, ["rustic"], os.getuid(), os.getgid(),
+                        time.monotonic() + 60, confined=self.cache_writing_confined(1, seen))
+            finally:
+                os.close(rootfd)
+            [cache] = seen
+            self.assertFalse(Path(cache).exists())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "home").mkdir()
+            rootfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            destfd = os.open(root / "home", os.O_PATH | os.O_DIRECTORY)
+            seen = []
+            try:
+                with self.assertRaisesRegex(OSError, "staging removal failed"):
+                    namespace["restore_project_confined"](
+                        rootfd, destfd, destfd, ["/usr/local/libexec/cocalc-rustic", "restore"], False,
+                        os.getuid(), os.getgid(), time.monotonic() + 60,
+                        confined=self.cache_writing_confined(1, seen))
+            finally:
+                os.close(rootfd)
+                os.close(destfd)
+            [cache] = seen
+            self.assertFalse(Path(cache).exists())
 
     def test_generic_verbs_never_reach_restore_staging(self) -> None:
         namespace = self.helper_namespace()
@@ -2920,10 +3125,10 @@ secret_access_key = "secret"
             (restore, restore_binds, restore_kwargs), (merge, merge_binds, merge_kwargs) = calls
             self.assertEqual(
                 restore,
-                [str(fake_rustic), "-P", "/profile", "restore", "--no-cache", "--numeric-id",
+                [str(fake_rustic), "-P", "/profile", "--cache-dir", "/cache", "restore", "--numeric-id",
                  "backup-id:data", "/staging"],
             )
-            self.assertEqual(restore_binds, [("/staging", True), ("/profile.toml", False)])
+            self.assertEqual(restore_binds, [("/staging", True), ("/profile.toml", False), ("/cache", True)])
             self.assertFalse(restore_kwargs.get("setfcap", False))
             self.assertEqual(
                 merge,
@@ -9333,6 +9538,356 @@ normalize_project_io_class_state
         self.assertTrue(rules[0].endswith('comment "cocalc-project-network-metadata-ipv4"'))
         self.assertTrue(rules[1].endswith('comment "cocalc-project-network-metadata-ipv6"'))
 
+    def test_project_oom_scores_put_free_projects_first(self) -> None:
+        """The kernel kills the process with the highest OOM score. Every
+        project launcher gets its tier's adjustment (free well above paying,
+        both above host services), taken from the class passed in or, for an
+        exec into a running project, the class last recorded for it."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = replace(
+                make_cfg(tmpdir),
+                container_runtime_bundle=bootstrap.BundleSpec("", None, "", "", "", ""),
+            )
+            captured: dict[str, str] = {}
+
+            def capture_write(path, data, **_kwargs):
+                captured[str(path)] = data
+                return len(data)
+
+            with mock.patch.object(bootstrap, "text_write_atomic", capture_write), \
+                    mock.patch.object(bootstrap.os, "chmod", lambda *_a, **_k: None), \
+                    mock.patch.object(bootstrap.os, "chown", lambda *_a, **_k: None):
+                bootstrap.install_privileged_wrappers(cfg)
+            script = captured["/usr/local/sbin/cocalc-runtime-storage"]
+
+            # Every write of a project process's score goes through the tier.
+            writes = [line for line in script.splitlines() if "/oom_score_adj" in line]
+            self.assertEqual(
+                [line.strip() for line in writes],
+                ['project_oom_score_adj "$2" > "/proc/$1/oom_score_adj"'],
+            )
+            self.assertEqual(script.count("set_project_oom_score_adj "), 4)
+
+            def function(name):
+                return f"{name}() {{" + script.split(f"\n{name}() {{", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+
+            state = Path(tmpdir) / "classes"
+            state.mkdir()
+            (state / "paid-project").write_text("premium\n")
+            (state / "free-project").write_text("standard\n")
+            (state / "odd-project").write_text("root\n")
+            harness = (
+                'PROJECT_FREE_PROCESS_OOM_SCORE_ADJ="800"\n'
+                'PROJECT_PAID_PROCESS_OOM_SCORE_ADJ="300"\n'
+                f"PROJECT_IO_CLASS_STATE_DIR={json.dumps(str(state))}\n"
+                + function("project_oom_score_adj")
+                + function("recorded_project_io_class")
+                + 'for c in standard member premium "" bogus; do printf "%s=%s\\n" "$c" "$(project_oom_score_adj "$c")"; done\n'
+                + 'for p in paid-project free-project odd-project missing-project; do printf "%s=%s\\n" "$p" "$(project_oom_score_adj "$(recorded_project_io_class "$p")")"; done\n'
+            )
+            out = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(
+                out.split(),
+                [
+                    "standard=800", "member=300", "premium=300", "=800", "bogus=800",
+                    "paid-project=300", "free-project=800", "odd-project=800", "missing-project=800",
+                ],
+            )
+
+    def rendered_storage_wrapper(self, tmpdir) -> str:
+        cfg = replace(
+            make_cfg(tmpdir),
+            container_runtime_bundle=bootstrap.BundleSpec("", None, "", "", "", ""),
+        )
+        captured: dict[str, str] = {}
+
+        def capture_write(path, data, **_kwargs):
+            captured[str(path)] = data
+            return len(data)
+
+        with mock.patch.object(bootstrap, "text_write_atomic", capture_write), \
+                mock.patch.object(bootstrap.os, "chmod", lambda *_a, **_k: None), \
+                mock.patch.object(bootstrap.os, "chown", lambda *_a, **_k: None):
+            bootstrap.install_privileged_wrappers(cfg)
+        return captured["/usr/local/sbin/cocalc-runtime-storage"]
+
+    def test_project_execs_share_the_cgroup_lock(self) -> None:
+        """Every podman exec into a project enters its cgroup first. Execs only
+        move a launcher into an existing leaf, so they share the host's cgroup
+        lock: a burst of execs (many agents in one project) must not queue
+        behind each other and time out. A real repair still takes the lock
+        exclusively, once, and an exclusive holder is waited for."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = self.rendered_storage_wrapper(tmpdir)
+            self.assertIn('PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS="3"', script)
+            verb = script.split("  enter-project-cgroup)", 1)[1].split("\n    ;;", 1)[0]
+            self.assertIn('enter_project_launcher "$1" "$2"', verb)
+            self.assertNotIn("configure_project_pool_hierarchy", verb)
+
+            def function(name):
+                return f"{name}() {{" + script.split(f"\n{name}() {{", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+
+            lock_path = Path(tmpdir) / "project-cgroups.lock"
+            locks = "".join(
+                function(name).replace("/run/lock/cocalc-project-cgroups.lock", str(lock_path))
+                for name in ("acquire_project_exec_cgroup_shared_lock", "acquire_project_exec_cgroup_lock")
+            )
+            marker_dir = Path(tmpdir) / "markers"
+            marker_dir.mkdir()
+            log = Path(tmpdir) / "log"
+            pool = Path(tmpdir) / "pool"
+            pool.mkdir()
+            (pool / "memory.max").write_text("8589934592\n")
+            state = Path(tmpdir) / "state"
+            state.mkdir()
+            # The real code that sets the pool's memory limit, with the
+            # rendered constants, so the exec path under test is not stubbed.
+            constants = "".join(
+                line + "\n"
+                for line in script.splitlines()
+                if line.startswith(("PROJECT_POOL_MEMORY_RESERVE_DYNAMIC_", "MIN_PROJECT_POOL_MEMORY_MB="))
+            )
+            pool_limit = constants + "".join(
+                function(name)
+                for name in ("configure_default_project_pool_memory_limit", "require_finite_project_pool_memory_max")
+            )
+            self.assertNotIn("__", constants)
+
+            def harness(ready, wait="3", rendezvous=False):
+                return f"""
+set -euo pipefail
+PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS={wait}
+MARKER_DIR={json.dumps(str(marker_dir))}
+LOG={json.dumps(str(log))}
+STATE_DIR={json.dumps(str(state))}
+LOCK_PATH={json.dumps(str(lock_path))}
+PROJECT_POOL_CGROUP_DEFAULT={json.dumps(str(pool))}
+deny() {{ printf 'SECURITY_DENY code=%s detail=%s\\n' "$1" "$2" >&2; exit 2; }}
+release_project_lock() {{ flock -u 9; exec 9>&-; }}
+project_pool_hierarchy_ready() {{ [ "{ready}" = yes ] || [ -e "$STATE_DIR/repaired" ]; }}
+configure_project_pool_hierarchy() {{ echo configure >> "$LOG"; : > "$STATE_DIR/repaired"; }}
+# A pass-through probe, not a stub: the real pool memory limit code reads
+# MemTotal with awk just before it writes the limit. Record whether the
+# exclusive lock is held at that point (another shared holder could get in
+# otherwise), then run the real awk.
+awk() {{
+  if flock -n -s "$LOCK_PATH" true; then echo "pool-limit-write-NOT-EXCLUSIVE" >> "$LOG";
+  else echo "pool-limit-write-exclusive" >> "$LOG"; fi
+  command awk "$@"
+}}
+attach_project_launcher() {{
+  echo "attach $1 $2" >> "$LOG"
+  if [ "{"yes" if rendezvous else "no"}" = yes ]; then
+    : > "$MARKER_DIR/$$"
+    for _ in $(seq 1 100); do
+      [ "$(find "$MARKER_DIR" -type f | wc -l)" -ge 2 ] && return 0
+      sleep 0.02
+    done
+    return 1
+  fi
+}}
+{locks}{pool_limit}{function("project_pool_memory_max_finite")}{function("enter_project_launcher")}
+enter_project_launcher 11111111-1111-4111-8111-111111111111 $$
+"""
+
+            def run_all(scripts, timeout=10):
+                procs = [subprocess.Popen(["bash", "-c", text], stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, text=True) for text in scripts]
+                return [(proc, *proc.communicate(timeout=timeout)) for proc in procs]
+
+            # Two execs at once both hold the lock: each waits inside the lock
+            # for the other to arrive. With an exclusive lock this times out.
+            for proc, _out, err in run_all([harness("yes", rendezvous=True)] * 2):
+                self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(log.read_text().count("attach "), 2)
+            self.assertNotIn("configure", log.read_text())
+            # With a finite limit, the exec path sets nothing.
+            self.assertNotIn("pool-limit-write", log.read_text())
+
+            # An exclusive holder (a start, a cleanup, an I/O reconcile) is
+            # waited for, within the exec wait.
+            log.write_text("")
+            holder = subprocess.Popen(["flock", "-x", str(lock_path), "sleep", "1"])
+            time.sleep(0.2)
+            [(proc, _out, err)] = run_all([harness("yes")])
+            holder.wait(timeout=5)
+            self.assertEqual(proc.returncode, 0, err)
+            # ... and refused with the documented code past it.
+            holder = subprocess.Popen(["flock", "-x", str(lock_path), "sleep", "3"])
+            time.sleep(0.2)
+            [(proc, _out, err)] = run_all([harness("yes", wait="1")])
+            holder.wait(timeout=10)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("SECURITY_DENY code=project-cgroup-lock-timeout detail=1", err)
+
+            # A hierarchy that needs repair is repaired once, under the
+            # exclusive lock, even when two execs find it at the same time.
+            log.write_text("")
+            for proc, _out, err in run_all([harness("no")] * 2):
+                self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(log.read_text().count("configure"), 1)
+            self.assertEqual(log.read_text().count("attach "), 2)
+
+            # Hostile: the hierarchy is ready but the pool's memory limit is
+            # unbounded. The real code sets it, which writes global cgroup
+            # state: once, under the exclusive lock, never while the exec
+            # path holds the lock shared; both execs then attach.
+            log.write_text("")
+            (pool / "memory.max").write_text("max\n")
+            (pool / "memory.high").write_text("max\n")
+            for proc, _out, err in run_all([harness("yes")] * 2):
+                self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(log.read_text().count("pool-limit-write-exclusive"), 1, log.read_text())
+            self.assertNotIn("pool-limit-write-NOT-EXCLUSIVE", log.read_text())
+            self.assertNotIn("configure", log.read_text())
+            self.assertEqual(log.read_text().count("attach "), 2)
+            pool_max = (pool / "memory.max").read_text().strip()
+            self.assertRegex(pool_max, r"^[1-9][0-9]*$")
+            self.assertRegex((pool / "memory.high").read_text().strip(), r"^[1-9][0-9]*$")
+
+    def test_shared_cgroup_lock_holders_set_the_pool_memory_limit_exclusively(self) -> None:
+        """Storage-worker attach and the project start verbs share the host's
+        cgroup lock (attach-prepared-project-runtime takes none). Setting the
+        pool's memory limit writes global cgroup state, so each of them must
+        do it only under the exclusive lock, once, even when two find it unset
+        at the same time. Runs the real pool memory limit code."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = self.rendered_storage_wrapper(tmpdir)
+
+            def function(name):
+                return f"{name}() {{" + script.split(f"\n{name}() {{", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+
+            def verb(name):
+                body = script.split(f"\n  {name})\n", 1)[1].split("\n    ;;", 1)[0]
+                return f"run_verb() {{\n{body}\n}}\n"
+
+            lock_path = Path(tmpdir) / "project-cgroups.lock"
+            locks = "".join(
+                function(name).replace("/run/lock/cocalc-project-cgroups.lock", str(lock_path))
+                for name in (
+                    "acquire_project_cgroup_shared_lock",
+                    "acquire_project_cgroup_lock",
+                    "acquire_project_storage_cgroup_shared_lock",
+                    "acquire_project_storage_cgroup_lock",
+                    "release_project_lock",
+                )
+            )
+            constants = "".join(
+                line + "\n"
+                for line in script.splitlines()
+                if line.startswith(("PROJECT_POOL_MEMORY_RESERVE_DYNAMIC_", "MIN_PROJECT_POOL_MEMORY_MB="))
+            )
+            self.assertNotIn("__", constants)
+            pool_limit = constants + "".join(
+                function(name)
+                for name in (
+                    "configure_default_project_pool_memory_limit",
+                    "require_finite_project_pool_memory_max",
+                    "project_pool_memory_max_finite",
+                    "valid_positive_cgroup_limit",
+                )
+            )
+            log = Path(tmpdir) / "log"
+            pool = Path(tmpdir) / "pool"
+            pool.mkdir()
+            leaf = Path(tmpdir) / "leaf"
+            leaf.mkdir()
+            project = "11111111-1111-4111-8111-111111111111"
+            args = " ".join(["1"] * 9)
+            targets = {
+                "storage-worker attach": (
+                    function("attach_storage_worker_to_project"),
+                    "attach_storage_worker_to_project /mnt/cocalc/project-x",
+                ),
+                "prepare-project-cgroup": (
+                    verb("prepare-project-cgroup"),
+                    f"run_verb {project} $$ {args} standard",
+                ),
+                "prepare-project-startup-runtime-cgroup": (
+                    verb("prepare-project-startup-runtime-cgroup"),
+                    f"run_verb {project} $$ {args} standard 100",
+                ),
+                "attach-prepared-project-runtime": (
+                    verb("attach-prepared-project-runtime"),
+                    f"run_verb {project} -",
+                ),
+            }
+
+            def harness(code, call):
+                return f"""
+set -euo pipefail
+PROJECT_CGROUP_LOCK_WAIT_SECONDS=5
+PROJECT_STORAGE_CGROUP_LOCK_WAIT_SECONDS=5
+PROJECT_STARTUP_CGROUP_CPU_WEIGHT=100
+LOG={json.dumps(str(log))}
+LOCK_PATH={json.dumps(str(lock_path))}
+LEAF={json.dumps(str(leaf))}
+PROJECT_POOL_CGROUP_DEFAULT={json.dumps(str(pool))}
+PROJECT_IO_CLASS_STATE_DIR={json.dumps(str(Path(tmpdir) / "io-class"))}
+deny() {{ printf 'SECURITY_DENY code=%s detail=%s\\n' "$1" "$2" >&2; exit 2; }}
+# A pass-through probe, not a stub: the real pool memory limit code reads
+# MemTotal with awk just before it writes the limit. Record whether the
+# exclusive lock is held at that point, then run the real awk.
+awk() {{
+  if flock -n -s "$LOCK_PATH" true; then echo "pool-limit-write-NOT-EXCLUSIVE" >> "$LOG";
+  else echo "pool-limit-write-exclusive" >> "$LOG"; fi
+  command awk "$@"
+}}
+# Per-project leaf work and process checks are not under test here.
+is_project_uuid() {{ return 0; }}
+require_runtime_owned_pid() {{ :; }}
+require_live_pid() {{ :; }}
+project_id_from_delete_root() {{ printf '%s\\n' {project}; }}
+project_cgroup() {{ printf '%s\\n' "$LEAF"; }}
+project_startup_runtime_cgroup() {{ printf '%s\\n' "$LEAF/startup"; }}
+project_cgroup_has_processes() {{ return 1; }}
+project_pool_hierarchy_ready() {{ return 0; }}
+project_startup_cgroup_ready() {{ return 0; }}
+configure_project_pool_hierarchy() {{ echo configure >> "$LOG"; }}
+configure_project_cgroup() {{ mkdir -p "$1"; }}
+configure_project_startup_runtime_leaf() {{ mkdir -p "$1"; }}
+set_project_oom_score_adj() {{ :; }}
+verify_project_pid_in_pool() {{ return 0; }}
+verify_project_pid_in_startup_runtime() {{ :; }}
+reserve_project_startup_io_capacity() {{ :; }}
+ensure_project_network_rule() {{ :; }}
+find_project_conmon_pids() {{ :; }}
+{locks}{pool_limit}{code}
+{call}
+echo "done" >> "$LOG"
+"""
+
+            for name, (code, call) in targets.items():
+                with self.subTest(name):
+                    # Unset limit, two at once: set once, exclusively.
+                    log.write_text("")
+                    (pool / "memory.max").write_text("max\n")
+                    (pool / "memory.high").write_text("max\n")
+                    procs = [
+                        subprocess.Popen(["bash", "-c", harness(code, call)], stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True)
+                        for _ in range(2)
+                    ]
+                    for proc in procs:
+                        _out, err = proc.communicate(timeout=20)
+                        self.assertEqual(proc.returncode, 0, err)
+                    text = log.read_text()
+                    self.assertEqual(text.count("done"), 2, text)
+                    self.assertEqual(text.count("pool-limit-write-exclusive"), 1, text)
+                    self.assertNotIn("pool-limit-write-NOT-EXCLUSIVE", text)
+                    # The hierarchy is ready: only the limit is set, no repair.
+                    self.assertNotIn("configure", text)
+                    self.assertRegex((pool / "memory.max").read_text().strip(), r"^[1-9][0-9]*$")
+                    self.assertRegex((pool / "memory.high").read_text().strip(), r"^[1-9][0-9]*$")
+
+                    # Finite limit: nothing is written and no repair happens.
+                    log.write_text("")
+                    [proc] = [subprocess.Popen(["bash", "-c", harness(code, call)], stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, text=True)]
+                    _out, err = proc.communicate(timeout=20)
+                    self.assertEqual(proc.returncode, 0, err)
+                    self.assertEqual(log.read_text(), "done\n")
+
     def test_storage_wrapper_uses_xattr_overlay_mounts_and_project_rustic_commands(
         self,
     ) -> None:
@@ -10056,7 +10611,7 @@ reserve_project_startup_io_capacity
                 storage_attach_body,
             )
             self.assertIn(
-                'if project_pool_hierarchy_ready && [ -d "$target" ]; then',
+                'if project_pool_hierarchy_ready && project_pool_memory_max_finite && [ -d "$target" ]; then',
                 storage_attach_body,
             )
             self.assertLess(
@@ -10092,7 +10647,8 @@ PROJECT_IO_CLASS_STATE_DIR={json.dumps(str(Path(tmpdir) / "io-class"))}
 project_id_from_delete_root() {{ printf '%s\n' test-project; }}
 project_cgroup() {{ printf '%s\n' "$CGROUP_DIR"; }}
 project_pool_hierarchy_ready() {{ return 0; }}
-require_finite_project_pool_memory_max() {{ :; }}
+project_pool_memory_max_finite() {{ return 0; }}
+require_finite_project_pool_memory_max() {{ return 99; }}
 configure_project_pool_hierarchy() {{ return 99; }}
 configure_project_cgroup() {{ return 99; }}
 acquire_project_cgroup_lock() {{
@@ -10266,7 +10822,8 @@ attach_storage_worker_to_project /mnt/cocalc/project-test
             self.assertIn('(parent / "cgroup.kill").write_text', bootstrap.MANAGED_PROJECT_JOB_HELPER)
             self.assertIn('raise RuntimeError("project job cleanup not confirmed")', bootstrap.MANAGED_PROJECT_JOB_HELPER)
             self.assertIn("cocalc-project-cgroups.lock", script)
-            self.assertIn('PROJECT_PROCESS_OOM_SCORE_ADJ="500"', script)
+            self.assertIn('PROJECT_FREE_PROCESS_OOM_SCORE_ADJ="800"', script)
+            self.assertIn('PROJECT_PAID_PROCESS_OOM_SCORE_ADJ="300"', script)
             self.assertIn("/usr/bin/ionice -c3 /usr/bin/nice -n 19", script)
             self.assertIn("find_bees_pid()", script)
             self.assertIn("apply_bees_runtime_policy()", script)

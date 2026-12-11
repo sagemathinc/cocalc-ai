@@ -977,8 +977,17 @@ CONFINED_SYSTEM_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/l
 CONFINED_ETC_FILES = ("passwd", "group", "nsswitch.conf", "hosts", "host.conf", "gai.conf", "resolv.conf", "ld.so.cache")
 CONFINED_ETC_DIRS = ("ssl",)
 CONFINED_DEVICES = ("null", "zero", "urandom")
-CONFINED_WORK_TARGETS = {"/staging", "/home", "/src", "/dest"}
+CONFINED_WORK_TARGETS = {"/staging", "/home", "/src", "/dest", "/cache"}
 CONFINED_PROFILE_TARGET = "/profile.toml"
+# A confined restore's Rustic cache: a fresh, empty directory per run,
+# removed with its staging directory, so nothing in it outlives the run or is
+# shared.  That keeps what --no-cache gives, so a restore's --no-cache only
+# drops root's persistent cache (run_rustic) and the confined step still uses
+# this one.  Without a cache Rustic fetches every tree blob as its own serial
+# range request: a RootFS image with ~14000 directories took ~20 minutes just
+# to walk its trees (3 seconds with a cache), and larger images never
+# finished within the caller's timeout.
+CONFINED_CACHE_TARGET = "/cache"
 # --sparse: holes stay holes, rather than becoming zeros that count against
 # the destination's quota (restore merges and copy-tree-preserve).
 CONFINED_RSYNC = ["/usr/bin/rsync", "-aAX", "--sparse", "--super", "--numeric-ids"]
@@ -1277,6 +1286,8 @@ def parse_confined_spec(text, rustic_candidates=None):
             fail("invalid confined bind")
         targets.add(target)
         parsed.append((fd, target, writable))
+    if CONFINED_CACHE_TARGET in targets and argv[0] not in (rustic_candidates or RUSTIC_CANDIDATES):
+        fail("only Rustic gets a confined cache")
     if not isinstance(spec["setfcap"], bool) or not isinstance(spec["tolerate_skips"], bool):
         fail("invalid confined spec")
     return argv, parsed, spec["setfcap"], spec["tolerate_skips"]
@@ -1921,10 +1932,16 @@ def restore_project_confined(rootfd, destfd, profile_fd, program, delete, uid, g
     confined = confined or run_confined
     parentfd = open_restore_staging_parent(rootfd)
     name, stagefd = make_staging_directory(parentfd, "restore-", uid, gid)
+    cache_name = cachefd = None
     try:
+        cache_name, cachefd = make_staging_directory(parentfd, "cache-", uid, gid)
         status = confined(
             program,
-            [(stagefd, "/staging", True), (profile_fd, CONFINED_PROFILE_TARGET, False)],
+            [
+                (stagefd, "/staging", True),
+                (profile_fd, CONFINED_PROFILE_TARGET, False),
+                (cachefd, CONFINED_CACHE_TARGET, True),
+            ],
             deadline=deadline,
         )
         if status != 0:
@@ -1946,8 +1963,14 @@ def restore_project_confined(rootfd, destfd, profile_fd, program, delete, uid, g
             raise subprocess.CalledProcessError(status, merge[:1])
     finally:
         os.close(stagefd)
+        if cachefd is not None:
+            os.close(cachefd)
         try:
-            remove_entry(parentfd, name, True, True)
+            try:
+                remove_entry(parentfd, name, True, True)
+            finally:
+                if cache_name is not None:
+                    remove_entry(parentfd, cache_name, True, True)
         finally:
             os.close(parentfd)
 
@@ -1960,10 +1983,16 @@ def restore_tree_confined(rootfd, path, profile_fd, program, uid, gid, deadline,
     confined = confined or run_confined
     parentfd, name = open_parent(rootfd, path)
     stage_name, stagefd = make_staging_directory(parentfd, f".{name}.confined-", uid, gid)
+    cache_name = cachefd = None
     try:
+        cache_name, cachefd = make_staging_directory(parentfd, f".{name}.rustic-cache-", uid, gid)
         status = confined(
             program,
-            [(stagefd, "/staging", True), (profile_fd, CONFINED_PROFILE_TARGET, False)],
+            [
+                (stagefd, "/staging", True),
+                (profile_fd, CONFINED_PROFILE_TARGET, False),
+                (cachefd, CONFINED_CACHE_TARGET, True),
+            ],
             deadline=deadline,
             setfcap=True,
         )
@@ -1980,9 +2009,15 @@ def restore_tree_confined(rootfd, path, profile_fd, program, uid, gid, deadline,
             remove_entry(parentfd, old, True, True)
     finally:
         os.close(stagefd)
+        if cachefd is not None:
+            os.close(cachefd)
         try:
-            if stage_name is not None:
-                remove_entry(parentfd, stage_name, True, True)
+            try:
+                if stage_name is not None:
+                    remove_entry(parentfd, stage_name, True, True)
+            finally:
+                if cache_name is not None:
+                    remove_entry(parentfd, cache_name, True, True)
         finally:
             os.close(parentfd)
 
@@ -2125,9 +2160,10 @@ def run_rustic(
                 rustic,
                 "-P",
                 CONFINED_PROFILE_TARGET[: -len(".toml")],
+                "--cache-dir",
+                CONFINED_CACHE_TARGET,
                 "restore",
                 *sparse_restore_args(capabilities),
-                "--no-cache",
                 "--numeric-id",
                 values["snapshot"],
                 "/staging",

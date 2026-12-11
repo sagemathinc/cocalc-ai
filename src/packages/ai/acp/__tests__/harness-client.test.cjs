@@ -3809,6 +3809,18 @@ test("startup has a timeout, not an unlimited wait", async (t) => {
   await assert.rejects(start(t, ["--hang"]), (e) => e.code === "unavailable");
 });
 
+test("a launch refused for a busy host says so, not that setup timed out", async (t) => {
+  await assert.rejects(start(t, ["--busy-launch"]), (error) => {
+    assert.equal(error.code, "unavailable");
+    assert.match(
+      error.message,
+      /^The project's host was too busy to start the agent; try again in a moment\. \[Diagnostic ID: [0-9a-f-]{36}\]$/,
+    );
+    assert.doesNotMatch(error.message, /SECURITY_DENY|setup timed out/);
+    return true;
+  });
+});
+
 test(
   "quiet prompts and idle sessions outlast the setup timeout",
   { timeout: 15000 },

@@ -1017,6 +1017,214 @@ describe("startProjectOnHost placement", () => {
     expect(getProjectStatusMock).not.toHaveBeenCalled();
   });
 
+  // A start that restores a project's backup records it provisioned itself:
+  // the host's own report can arrive while the project is still archived,
+  // and is then ignored (host-status.ts).
+  async function startWithStorage(
+    storage: {
+      backup_repo_id: string | null;
+      provisioned: boolean | null;
+    },
+    {
+      state = "running",
+      retry = false,
+      live,
+    }: {
+      // what the host answers: a state name or a {state, time}
+      state?: any;
+      // the start is retried after growing the host's disk
+      retry?: boolean;
+      // a host without idempotent start, whose live status is this
+      live?: string;
+    } = {},
+  ): Promise<string[]> {
+    const provisionedUpdates: string[] = [];
+    const createProjectMock = jest.fn(async () => ({
+      project_id: "proj-1",
+      state: "opened",
+    }));
+    const startProjectMock = jest.fn(async () => {
+      if (live != null) {
+        throw new Error("startProjectIdempotent: unknown method");
+      }
+      if (retry) throw new Error("not enough disk space reserved");
+      return { project_id: "proj-1", state };
+    });
+    const retryStartMock = jest.fn(async () => ({
+      project_id: "proj-1",
+      state,
+    }));
+    if (retry) {
+      maybeAutoGrowHostDiskForReservationFailureMock = jest.fn(async () => ({
+        grown: true,
+        next_disk_gb: 200,
+      }));
+    }
+    const getProjectStatusMock = jest.fn(async () => ({ state: live }));
+    createHostControlClientMock = jest.fn(() => ({
+      createProject: createProjectMock,
+      startProject: retryStartMock,
+      startProjectIdempotent: startProjectMock,
+      getProjectStatus: getProjectStatusMock,
+    }));
+
+    let loadProjectCalls = 0;
+    queryMock = jest.fn(async (sql: string, params: any[]) => {
+      if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") {
+        return { rows: [], rowCount: null };
+      }
+      if (sql === "SELECT state FROM projects WHERE project_id=$1") {
+        return {
+          rows: [{ state: { state: "opened", time: "2026-03-29T00:00:00Z" } }],
+        };
+      }
+      if (sql.includes("FROM long_running_operations")) {
+        return { rows: [{ exists: false }] };
+      }
+      if (
+        sql.includes(
+          "COALESCE(runtime_lifecycle_revision, 0)::bigint AS runtime_lifecycle_revision",
+        )
+      ) {
+        loadProjectCalls += 1;
+        return {
+          rows: [
+            {
+              title: "OCI test",
+              users: { owner: { group: "owner" } },
+              users_revision: 7,
+              image: "sagemathinc/sagemath-x86_64:10.7",
+              host_id: loadProjectCalls === 1 ? null : "host-1",
+              region: "wnam",
+              owning_bay_id: "bay-0",
+              run_quota: null,
+            },
+          ],
+        };
+      }
+      if (
+        sql.includes("FROM project_hosts") &&
+        sql.includes("WHERE status='running'")
+      ) {
+        expect(params).toEqual(["bay-0"]);
+        return {
+          rows: [
+            {
+              id: "host-1",
+              bay_id: "bay-0",
+              name: "Host 1",
+              region: "us-west1",
+              public_url: null,
+              internal_url: null,
+              ssh_server: null,
+              tier: 0,
+              metadata: { machine: {} },
+            },
+          ],
+        };
+      }
+      if (
+        sql ===
+        "SELECT metadata FROM project_hosts WHERE id=$1 AND deleted IS NULL"
+      ) {
+        return {
+          rows: [{ metadata: { machine: {} } }],
+        };
+      }
+      if (sql.includes("SET state=$2::jsonb")) {
+        return { rowCount: 1, rows: [] };
+      }
+      if (sql.includes("UPDATE projects AS projects")) {
+        expect(params).toEqual(["host-1", "proj-1", "bay-0"]);
+        return {
+          rows: [{ owning_bay_id: "bay-0" }],
+        };
+      }
+      if (
+        sql ===
+        "SELECT backup_repo_id, provisioned FROM projects WHERE project_id=$1"
+      ) {
+        return { rows: [storage] };
+      }
+      if (sql.includes("SET provisioned=TRUE")) {
+        provisionedUpdates.push(params[0]);
+        return { rowCount: 1, rows: [] };
+      }
+      if (sql.includes("maintenance->>'state'")) {
+        return { rows: [{ state: null }] };
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    });
+    poolConnectMock = jest.fn(async () => ({
+      query: queryMock,
+      release: releaseMock,
+    }));
+
+    const { startProjectOnHost } = await import("./control");
+    await startProjectOnHost("proj-1");
+    expect(startProjectMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        restore:
+          storage.backup_repo_id && storage.provisioned !== true
+            ? "recover"
+            : "none",
+      }),
+    );
+    return provisionedUpdates;
+  }
+
+  it("records a project provisioned when its start restored its backup", async () => {
+    // e.g., an archived project, restored by its start
+    expect(
+      await startWithStorage({ backup_repo_id: "repo-1", provisioned: false }),
+    ).toEqual(["proj-1"]);
+  });
+
+  it("records it whether the host answers a state name or a {state, time}, on a retry too", async () => {
+    const restoring = { backup_repo_id: "repo-1", provisioned: false };
+    const running = { state: "running", time: "2026-12-07T00:00:00Z" };
+    expect(await startWithStorage(restoring, { state: running })).toEqual([
+      "proj-1",
+    ]);
+    expect(
+      await startWithStorage(restoring, { state: running, retry: true }),
+    ).toEqual(["proj-1"]);
+    expect(await startWithStorage(restoring, { retry: true })).toEqual([
+      "proj-1",
+    ]);
+  });
+
+  it("records it when a host without idempotent start already runs the project", async () => {
+    const restoring = { backup_repo_id: "repo-1", provisioned: false };
+    expect(await startWithStorage(restoring, { live: "running" })).toEqual([
+      "proj-1",
+    ]);
+    // still starting: not recorded yet
+    expect(await startWithStorage(restoring, { live: "starting" })).toEqual([]);
+  });
+
+  it("doesn't record it for a start that isn't running", async () => {
+    const restoring = { backup_repo_id: "repo-1", provisioned: false };
+    expect(await startWithStorage(restoring, { state: "starting" })).toEqual(
+      [],
+    );
+    expect(
+      await startWithStorage(restoring, {
+        state: { state: "opened", time: "2026-12-07T00:00:00Z" },
+        retry: true,
+      }),
+    ).toEqual([]);
+  });
+
+  it("leaves provisioned to the host when its start restored nothing", async () => {
+    expect(
+      await startWithStorage({ backup_repo_id: "repo-1", provisioned: true }),
+    ).toEqual([]);
+    expect(
+      await startWithStorage({ backup_repo_id: null, provisioned: null }),
+    ).toEqual([]);
+  });
+
   it("refuses to start a project while its host is in a maintenance window", async () => {
     const createProjectMock = jest.fn(async () => ({
       project_id: "proj-1",
@@ -1724,6 +1932,10 @@ describe("startProjectOnHost placement", () => {
       if (sql.includes("maintenance->>'state'")) {
         return { rows: [{ state: null }] };
       }
+      if (sql.includes("SET provisioned=TRUE")) {
+        // a start that restored records it provisioned itself
+        return { rowCount: 1, rows: [] };
+      }
       throw new Error(`unexpected query: ${sql}`);
     });
     poolConnectMock = jest.fn(async () => ({
@@ -1826,6 +2038,10 @@ describe("startProjectOnHost placement", () => {
       }
       if (sql.includes("maintenance->>'state'")) {
         return { rows: [{ state: null }] };
+      }
+      if (sql.includes("SET provisioned=TRUE")) {
+        // a start that restored records it provisioned itself
+        return { rowCount: 1, rows: [] };
       }
       throw new Error(`unexpected query: ${sql}`);
     });
@@ -1943,6 +2159,10 @@ describe("startProjectOnHost placement", () => {
       }
       if (sql.includes("maintenance->>'state'")) {
         return { rows: [{ state: null }] };
+      }
+      if (sql.includes("SET provisioned=TRUE")) {
+        // a start that restored records it provisioned itself
+        return { rowCount: 1, rows: [] };
       }
       throw new Error(`unexpected query: ${sql}`);
     });

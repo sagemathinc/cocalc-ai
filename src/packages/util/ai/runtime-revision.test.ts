@@ -127,9 +127,9 @@ test("the conversion leaves custom profiles alone", () => {
 test("the qualified Claude check does not depend on the revision", () => {
   for (const revision of ["0.93.0", CLAUDE_CODE_QUALIFICATION.package.version])
     expect(isQualifiedClaudeCodeProfile({ ...profile, revision })).toBe(true);
-  expect(isQualifiedClaudeCodeProfile({ ...profile, revision: "" })).toBe(
-    false,
-  );
+  // The trust check agrees with the parser on what a revision is.
+  for (const revision of ["", "latest", "1.2", "0.93.0\n"])
+    expect(isQualifiedClaudeCodeProfile({ ...profile, revision })).toBe(false);
   expect(
     isQualifiedClaudeCodeProfile({ ...profile, id: "other", revision: "1" }),
   ).toBe(false);

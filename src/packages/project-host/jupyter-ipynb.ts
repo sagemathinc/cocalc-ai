@@ -58,11 +58,14 @@ export async function saveJupyterIpynb({
   path,
   ipynb,
   fs,
+  baseContents,
 }: {
   project_id: string;
   path: string;
   ipynb: object;
   fs: Filesystem;
+  // write only if the file is still exactly this (see saveJupyterIpynb)
+  baseContents?: string;
 }): Promise<JupyterSaveIpynbResult> {
   return await saveFilesystemJupyterIpynb({
     project_id,
@@ -70,5 +73,6 @@ export async function saveJupyterIpynb({
     ipynb,
     fs,
     blobStore,
+    baseContents,
   });
 }

@@ -45,6 +45,8 @@ const SIGNALS = {
   agent_process_died:
     /Claude Agent process died|terminated by signal|process exited unexpectedly/i,
   internal_error: /internal error|internal_error/i,
+  // The project pool launcher could not enter the project's cgroup in time.
+  host_busy: /\bcode=project-cgroup-lock-timeout\b/,
   type_error: /\bTypeError\b/,
   range_error: /\bRangeError\b/,
   syntax_error: /\bSyntaxError\b/,

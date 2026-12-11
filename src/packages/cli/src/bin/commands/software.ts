@@ -209,6 +209,9 @@ const HOST_RUNTIME_STACK_COMPONENTS: HostManagedSoftwareComponent[] = [
   "acp-worker",
 ];
 
+const ACP_WORKER_DRAIN_NOTE =
+  "acp-worker uses drain_then_replace: a host is done once the desired acp-worker version is running. Older workers keep running until they have no active work left, so seeing several acp-worker versions (version_state mixed) is normal and must not fail, block, or be waited on. If the active worker cannot be drained yet, the rollout is deferred and the host does not converge; check acp_worker.done from cocalc host deploy status.";
+
 type SoftwareComponentInfo = {
   component: SoftwareInfoComponent;
   title: string;
@@ -683,15 +686,21 @@ function rawSoftwareComponentInfo(
           ? "This is intentionally broad and should be used only when all host-managed services must move together."
           : "This rolls only the selected managed component after safely staging the shared project-host artifact.",
         "Offline hosts converge when the host deployment machinery sees them later.",
+        ...(managedComponents?.includes("acp-worker")
+          ? [ACP_WORKER_DRAIN_NOTE]
+          : []),
       ],
       agent_notes: [
         "Resolve artifacts using artifact_component=project-host.",
         `Managed component target(s): ${managedComponents?.join(", ") ?? "none"}.`,
         "Expect one host deploy rollout-fleet subprocess during deploy.",
+        ...(managedComponents?.includes("acp-worker")
+          ? [ACP_WORKER_DRAIN_NOTE]
+          : []),
       ],
       common_failure_modes: [
         "No online representative host is available for smoke verification.",
-        "Host deploy status reports version_state other than aligned.",
+        "Host deploy status reports version_state other than aligned for project-host, conat-router, or conat-persist.",
       ],
     };
   }
@@ -966,7 +975,7 @@ function softwareComponentDescription(
     case "host-conat-persist":
       return "This component targets the project-host-local Conat persist managed component, not the bay persist service. It uses a project-host artifact and reconciles only that managed component across online hosts.";
     case "host-acp-worker":
-      return "This component targets the project-host ACP worker managed component. It uses a project-host artifact and applies the worker drain/replacement policy without intentionally restarting project-host, conat-router, or conat-persist.";
+      return "This component targets the project-host ACP worker managed component. It uses a project-host artifact and applies the worker drain/replacement policy without intentionally restarting project-host, conat-router, or conat-persist. A host has converged once the new worker is running; older workers drain in the background and exit once they have no active work left, and that never blocks or fails the rollout.";
     case "host-runtime-stack":
       return "This explicit broad target rolls the full project-host managed runtime stack: project-host, host-local conat-router, host-local conat-persist, and acp-worker. Use it only when all host-managed services must move together.";
     case "project-host":

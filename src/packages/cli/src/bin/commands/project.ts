@@ -29,6 +29,7 @@ import { registerProjectCourseCommands } from "./project/course";
 export type ProjectCommandDeps = {
   withContext: any;
   resolveHost: any;
+  resolveHostTarget: any;
   queryProjects: any;
   projectState: any;
   toIso: any;

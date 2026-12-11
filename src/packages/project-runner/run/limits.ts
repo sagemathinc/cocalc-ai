@@ -121,7 +121,15 @@ export async function podmanLimits(config?: Configuration): Promise<string[]> {
   if (config.memory != null) {
     args.push(`--memory=${config.memory}`);
     const { reservationRatio, highRatio } = getMemoryPressureRatios();
-    const memoryReservation = limitFromRatio(config.memory, reservationRatio);
+    // memory.low protects a project's memory from reclaim when the host runs
+    // short. Free (standard) projects get none, so on an overcommitted host
+    // the kernel reclaims from them before paying ones. Every project
+    // protected equally would protect nobody: the sum exceeds the host and
+    // the kernel scales them all down. Without tiers (no io_class), all keep it.
+    const memoryReservation =
+      config.io_class === "standard"
+        ? undefined
+        : limitFromRatio(config.memory, reservationRatio);
     const memoryHigh = limitFromRatio(config.memory, highRatio);
     if (memoryReservation != null) {
       args.push(`--memory-reservation=${memoryReservation}`);

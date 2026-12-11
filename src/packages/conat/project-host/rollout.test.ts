@@ -304,6 +304,58 @@ describe("project-host-rollout", () => {
     });
   });
 
+  test("treats older acp-workers that are still draining as done", () => {
+    const status = (acpRunning: string[]) => ({
+      op: {
+        op_id: "op-1",
+        kind: "host-upgrade-software",
+        summary: { status: "running" } as any,
+      },
+      observation: { last_known_good_version: "ph-v2" },
+      deploymentStatus: {
+        host_id: "h",
+        configured: [],
+        effective: [],
+        observed_targets: [
+          {
+            target_type: "artifact" as const,
+            target: "project-host" as const,
+            desired_version: "ph-v2",
+            observed_version_state: "aligned" as const,
+            current_version: "ph-v2",
+            installed_versions: ["ph-v2", "ph-v1"],
+          },
+          {
+            target_type: "component" as const,
+            target: "project-host" as const,
+            desired_version: "ph-v2",
+            observed_version_state: "aligned" as const,
+            observed_runtime_state: "running" as const,
+            running_versions: ["ph-v2"],
+          },
+          {
+            target_type: "component" as const,
+            target: "acp-worker" as const,
+            desired_version: "ph-v2",
+            observed_version_state:
+              acpRunning.length > 1 ? ("mixed" as const) : ("drifted" as const),
+            observed_runtime_state: "running" as const,
+            running_versions: acpRunning,
+          },
+        ],
+      },
+    });
+    // new worker running, two old ones draining: no rollout phase remains
+    expect(
+      currentProjectHostRolloutPhase(status(["ph-v2", "ph-v1", "ph-v0"])),
+    ).toBeUndefined();
+    // the replacement has not started yet: still replacing
+    expect(currentProjectHostRolloutPhase(status(["ph-v1"]))).toEqual({
+      label: "Draining/replacing ACP worker",
+      owner: "managed component alignment",
+    });
+  });
+
   test("shows artifact installation before project-host activation starts", () => {
     expect(
       currentProjectHostRolloutPhase({

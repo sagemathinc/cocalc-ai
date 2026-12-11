@@ -8597,8 +8597,17 @@ CONFINED_SYSTEM_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/l
 CONFINED_ETC_FILES = ("passwd", "group", "nsswitch.conf", "hosts", "host.conf", "gai.conf", "resolv.conf", "ld.so.cache")
 CONFINED_ETC_DIRS = ("ssl",)
 CONFINED_DEVICES = ("null", "zero", "urandom")
-CONFINED_WORK_TARGETS = {"/staging", "/home", "/src", "/dest"}
+CONFINED_WORK_TARGETS = {"/staging", "/home", "/src", "/dest", "/cache"}
 CONFINED_PROFILE_TARGET = "/profile.toml"
+# A confined restore's Rustic cache: a fresh, empty directory per run,
+# removed with its staging directory, so nothing in it outlives the run or is
+# shared.  That keeps what --no-cache gives, so a restore's --no-cache only
+# drops root's persistent cache (run_rustic) and the confined step still uses
+# this one.  Without a cache Rustic fetches every tree blob as its own serial
+# range request: a RootFS image with ~14000 directories took ~20 minutes just
+# to walk its trees (3 seconds with a cache), and larger images never
+# finished within the caller's timeout.
+CONFINED_CACHE_TARGET = "/cache"
 # --sparse: holes stay holes, rather than becoming zeros that count against
 # the destination's quota (restore merges and copy-tree-preserve).
 CONFINED_RSYNC = ["/usr/bin/rsync", "-aAX", "--sparse", "--super", "--numeric-ids"]
@@ -8897,6 +8906,8 @@ def parse_confined_spec(text, rustic_candidates=None):
             fail("invalid confined bind")
         targets.add(target)
         parsed.append((fd, target, writable))
+    if CONFINED_CACHE_TARGET in targets and argv[0] not in (rustic_candidates or RUSTIC_CANDIDATES):
+        fail("only Rustic gets a confined cache")
     if not isinstance(spec["setfcap"], bool) or not isinstance(spec["tolerate_skips"], bool):
         fail("invalid confined spec")
     return argv, parsed, spec["setfcap"], spec["tolerate_skips"]
@@ -9541,10 +9552,16 @@ def restore_project_confined(rootfd, destfd, profile_fd, program, delete, uid, g
     confined = confined or run_confined
     parentfd = open_restore_staging_parent(rootfd)
     name, stagefd = make_staging_directory(parentfd, "restore-", uid, gid)
+    cache_name = cachefd = None
     try:
+        cache_name, cachefd = make_staging_directory(parentfd, "cache-", uid, gid)
         status = confined(
             program,
-            [(stagefd, "/staging", True), (profile_fd, CONFINED_PROFILE_TARGET, False)],
+            [
+                (stagefd, "/staging", True),
+                (profile_fd, CONFINED_PROFILE_TARGET, False),
+                (cachefd, CONFINED_CACHE_TARGET, True),
+            ],
             deadline=deadline,
         )
         if status != 0:
@@ -9566,8 +9583,14 @@ def restore_project_confined(rootfd, destfd, profile_fd, program, delete, uid, g
             raise subprocess.CalledProcessError(status, merge[:1])
     finally:
         os.close(stagefd)
+        if cachefd is not None:
+            os.close(cachefd)
         try:
-            remove_entry(parentfd, name, True, True)
+            try:
+                remove_entry(parentfd, name, True, True)
+            finally:
+                if cache_name is not None:
+                    remove_entry(parentfd, cache_name, True, True)
         finally:
             os.close(parentfd)
 
@@ -9580,10 +9603,16 @@ def restore_tree_confined(rootfd, path, profile_fd, program, uid, gid, deadline,
     confined = confined or run_confined
     parentfd, name = open_parent(rootfd, path)
     stage_name, stagefd = make_staging_directory(parentfd, f".{name}.confined-", uid, gid)
+    cache_name = cachefd = None
     try:
+        cache_name, cachefd = make_staging_directory(parentfd, f".{name}.rustic-cache-", uid, gid)
         status = confined(
             program,
-            [(stagefd, "/staging", True), (profile_fd, CONFINED_PROFILE_TARGET, False)],
+            [
+                (stagefd, "/staging", True),
+                (profile_fd, CONFINED_PROFILE_TARGET, False),
+                (cachefd, CONFINED_CACHE_TARGET, True),
+            ],
             deadline=deadline,
             setfcap=True,
         )
@@ -9600,9 +9629,15 @@ def restore_tree_confined(rootfd, path, profile_fd, program, uid, gid, deadline,
             remove_entry(parentfd, old, True, True)
     finally:
         os.close(stagefd)
+        if cachefd is not None:
+            os.close(cachefd)
         try:
-            if stage_name is not None:
-                remove_entry(parentfd, stage_name, True, True)
+            try:
+                if stage_name is not None:
+                    remove_entry(parentfd, stage_name, True, True)
+            finally:
+                if cache_name is not None:
+                    remove_entry(parentfd, cache_name, True, True)
         finally:
             os.close(parentfd)
 
@@ -9745,9 +9780,10 @@ def run_rustic(
                 rustic,
                 "-P",
                 CONFINED_PROFILE_TARGET[: -len(".toml")],
+                "--cache-dir",
+                CONFINED_CACHE_TARGET,
                 "restore",
                 *sparse_restore_args(capabilities),
-                "--no-cache",
                 "--numeric-id",
                 values["snapshot"],
                 "/staging",
@@ -11823,7 +11859,13 @@ PROJECT_IO_CLASS_STATE_DIR="/var/lib/cocalc/project-io-classes"
 PROJECT_IO_CLASS_STATE_RETENTION_DAYS="90"
 PROJECT_STORAGE_WORKER_MEMORY_MAX="$((2 * 1024 * 1024 * 1024))"
 PROJECT_STORAGE_WORKER_MEMORY_HIGH="$((1 * 1024 * 1024 * 1024))"
-PROJECT_PROCESS_OOM_SCORE_ADJ="500"
+# The kernel's OOM killer kills the process with the highest score: its share
+# of memory plus this adjustment (of 1000). Project processes always go before
+# host services; free (standard) projects well before paying ones, so a paying
+# process has to use far more memory than a free one to be chosen first. It is
+# inherited by everything a launcher starts, and a project cannot lower it.
+PROJECT_FREE_PROCESS_OOM_SCORE_ADJ="800"
+PROJECT_PAID_PROCESS_OOM_SCORE_ADJ="300"
 RUNTIME_USER="__RUNTIME_USER__"
 CONTAINER_RUNTIME_CURRENT="/opt/cocalc/container-runtime/current"
 CONTAINER_RUNTIME_REQUIRED="__CONTAINER_RUNTIME_REQUIRED__"
@@ -11877,6 +11919,14 @@ PROJECT_STARTUP_CGROUP_LOCK_WAIT_SECONDS="120"
 # recovered host is reconciling its cgroup hierarchy. Existing project cgroups
 # only need a shared lock, but repair must tolerate that bounded maintenance.
 PROJECT_STORAGE_CGROUP_LOCK_WAIT_SECONDS="120"
+# Every podman exec into a project (agent harnesses, their pre-turn checks,
+# Codex, the shared browser) enters the project's cgroup first. Many can run at
+# once on a busy host, so they share the lock. The project pool launcher tries
+# up to three times (project-runner PROJECT_POOL_LAUNCHER_*, which must equal
+# this wait), so a bounded exclusive holder (a start, a cleanup, one project's
+# I/O reconcile) is covered while a busy host is still reported before the
+# callers' own exec timeouts.
+PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS="3"
 PROJECT_IO_RESERVATION_LOCK="/run/lock/cocalc-project-io-reservation.lock"
 PROJECT_IO_NORMAL_LIMITS_SNAPSHOT="/run/cocalc-project-pool-normal-io.max"
 PROJECT_IO_PRESSURE_MODE_STATE="/run/cocalc-project-pool-pressure-mode"
@@ -12091,6 +12141,20 @@ acquire_project_startup_cgroup_shared_lock() {
   exec 9>/run/lock/cocalc-project-cgroups.lock
   if ! flock -s -w "$PROJECT_STARTUP_CGROUP_LOCK_WAIT_SECONDS" 9; then
     deny "project-cgroup-lock-timeout" "$PROJECT_STARTUP_CGROUP_LOCK_WAIT_SECONDS"
+  fi
+}
+
+acquire_project_exec_cgroup_shared_lock() {
+  exec 9>/run/lock/cocalc-project-cgroups.lock
+  if ! flock -s -w "$PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS" 9; then
+    deny "project-cgroup-lock-timeout" "$PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS"
+  fi
+}
+
+acquire_project_exec_cgroup_lock() {
+  exec 9>/run/lock/cocalc-project-cgroups.lock
+  if ! flock -x -w "$PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS" 9; then
+    deny "project-cgroup-lock-timeout" "$PROJECT_EXEC_CGROUP_LOCK_WAIT_SECONDS"
   fi
 }
 
@@ -13063,6 +13127,27 @@ verify_project_pid_in_pool() {
   return 1
 }
 
+project_oom_score_adj() {
+  case "$1" in
+    member|premium) printf '%s\n' "$PROJECT_PAID_PROCESS_OOM_SCORE_ADJ" ;;
+    *) printf '%s\n' "$PROJECT_FREE_PROCESS_OOM_SCORE_ADJ" ;;
+  esac
+}
+
+# The class configure_project_cgroup last recorded for the project (root's
+# state file), or standard.
+recorded_project_io_class() {
+  local io_class="standard"
+  if [ -r "${PROJECT_IO_CLASS_STATE_DIR}/$1" ]; then
+    io_class="$(cat "${PROJECT_IO_CLASS_STATE_DIR}/$1")"
+  fi
+  printf '%s\n' "$io_class"
+}
+
+set_project_oom_score_adj() {
+  project_oom_score_adj "$2" > "/proc/$1/oom_score_adj"
+}
+
 attach_project_launcher() {
   local project_id="$1" pid="$2" target
   require_runtime_owned_pid "$pid"
@@ -13071,7 +13156,44 @@ attach_project_launcher() {
   [ -d "$target" ] || target="$(project_legacy_cgroup)"
   [ -d "$target" ] || target="$PROJECT_POOL_CGROUP_DEFAULT"
   printf '%s\n' "$pid" > "${target}/cgroup.procs"
-  printf '%s\n' "$PROJECT_PROCESS_OOM_SCORE_ADJ" > "/proc/${pid}/oom_score_adj"
+  set_project_oom_score_adj "$pid" "$(recorded_project_io_class "$project_id")"
+}
+
+# Read-only: whether the project pool already has a finite memory.max (what
+# require_finite_project_pool_memory_max ensures, writing it when it is not).
+project_pool_memory_max_finite() {
+  local memory_max
+  memory_max="$(cat "${PROJECT_POOL_CGROUP_DEFAULT}/memory.max" 2>/dev/null || true)"
+  echo "$memory_max" | grep -Eq '^[0-9]+$' && [ "$memory_max" -gt 0 ]
+}
+
+enter_project_launcher() {
+  local project_id="$1" pid="$2"
+  # Moving a launcher into its project's cgroup does not change the
+  # hierarchy, so concurrent execs share the global cgroup lock (exclusive
+  # holders, which do change it, still wait for them and vice versa). Under
+  # the shared lock this function only reads global cgroup state: a hierarchy
+  # repair or setting the pool's memory limit happens below, under the
+  # exclusive lock. (This covers the exec path only, not every shared holder.)
+  acquire_project_exec_cgroup_shared_lock
+  if project_pool_hierarchy_ready && project_pool_memory_max_finite; then
+    attach_project_launcher "$project_id" "$pid"
+    release_project_lock
+    return 0
+  fi
+  release_project_lock
+
+  # Repair changes shared hierarchy state. Recheck after obtaining the
+  # exclusive lock because another helper may have repaired it.
+  acquire_project_exec_cgroup_lock
+  if ! project_pool_hierarchy_ready; then
+    configure_project_pool_hierarchy
+  fi
+  if ! project_pool_memory_max_finite; then
+    require_finite_project_pool_memory_max
+  fi
+  attach_project_launcher "$project_id" "$pid"
+  release_project_lock
 }
 
 bees_cgroup() {
@@ -14285,10 +14407,11 @@ attach_storage_worker_to_project() {
   target="$(project_cgroup "$project_id")"
 
   # Moving a process into an existing leaf does not mutate the hierarchy, so
-  # concurrent storage helpers can safely share the global cgroup lock.
+  # concurrent storage helpers can safely share the global cgroup lock. Under
+  # the shared lock this only reads global cgroup state; setting the pool's
+  # memory limit happens below, under the exclusive lock.
   acquire_project_storage_cgroup_shared_lock
-  if project_pool_hierarchy_ready && [ -d "$target" ]; then
-    require_finite_project_pool_memory_max
+  if project_pool_hierarchy_ready && project_pool_memory_max_finite && [ -d "$target" ]; then
     printf '%s\n' "$$" > "$target/cgroup.procs"
     verify_project_pid_in_pool "$project_id" "$$" || deny "storage-worker-cgroup-mismatch" "$project_id"
     release_project_lock
@@ -14474,7 +14597,7 @@ case "$cmd" in
       configure_project_startup_cgroup
     fi
     printf '%s\n' "$launcher_pid" > "${PROJECT_STARTUP_CREATE_CGROUP_DEFAULT}/cgroup.procs"
-    printf '%s\n' "$PROJECT_PROCESS_OOM_SCORE_ADJ" > "/proc/${launcher_pid}/oom_score_adj"
+    set_project_oom_score_adj "$launcher_pid" "$(recorded_project_io_class "$project_id")"
     actual_startup_cgroup="$(awk -F: '$1 == "0" {print $3}' "/proc/${launcher_pid}/cgroup" 2>/dev/null || true)"
     [ "$actual_startup_cgroup" = "${PROJECT_STARTUP_CREATE_CGROUP_DEFAULT#/sys/fs/cgroup}" ] ||
       deny "project-startup-cgroup-verification-failed" "pid=${launcher_pid},actual=${actual_startup_cgroup:-missing}"
@@ -14506,14 +14629,18 @@ case "$cmd" in
     require_runtime_owned_pid "$launcher_pid"
     # Starts operate on distinct project leaves, so they can safely share the
     # hierarchy lock. Take the exclusive repair path only when the parent
-    # hierarchy has drifted or has not yet been initialized.
+    # hierarchy has drifted or has not yet been initialized, or the pool's
+    # memory limit is not yet set: both write global cgroup state.
     acquire_project_cgroup_shared_lock
-    if ! project_pool_hierarchy_ready; then
+    if ! project_pool_hierarchy_ready || ! project_pool_memory_max_finite; then
       release_project_lock
       acquire_project_cgroup_lock
-      configure_project_pool_hierarchy
+      # Recheck: another helper may have repaired it while we waited.
+      if ! project_pool_hierarchy_ready; then
+        configure_project_pool_hierarchy
+      fi
+      require_finite_project_pool_memory_max
     fi
-    require_finite_project_pool_memory_max
     pool="$(project_cgroup "$project_id")"
     configure_project_cgroup \
       "$pool" "$memory_max" "$memory_high" "$memory_low" \
@@ -14526,7 +14653,7 @@ case "$cmd" in
       printf 'default %s\n' "$startup_io_weight" > "$pool/io.weight"
     fi
     printf '%s\n' "$launcher_pid" > "$pool/cgroup.procs"
-    printf '%s\n' "$PROJECT_PROCESS_OOM_SCORE_ADJ" > "/proc/${launcher_pid}/oom_score_adj"
+    set_project_oom_score_adj "$launcher_pid" "$io_class"
     verify_project_pid_in_pool "$project_id" "$launcher_pid"
     release_project_lock
     ensure_project_network_rule "$project_id"
@@ -14556,13 +14683,21 @@ case "$cmd" in
     if ! valid_positive_cgroup_limit "$startup_io_weight" || [ "$startup_io_weight" -gt 10000 ]; then
       deny "project-cgroup-io-weight-invalid" "$startup_io_weight"
     fi
+    # As in prepare-project-cgroup: pool hierarchy and memory-limit state is
+    # written only on the exclusive path. (The pool's io.max is changed by the
+    # startup I/O reservation below, under its own exclusive I/O reservation
+    # lock.)
     acquire_project_cgroup_shared_lock
-    if ! project_pool_hierarchy_ready || ! project_startup_cgroup_ready; then
+    if ! project_pool_hierarchy_ready || ! project_startup_cgroup_ready ||
+       ! project_pool_memory_max_finite; then
       release_project_lock
       acquire_project_cgroup_lock
-      configure_project_pool_hierarchy
+      # Recheck: another helper may have repaired it while we waited.
+      if ! project_pool_hierarchy_ready || ! project_startup_cgroup_ready; then
+        configure_project_pool_hierarchy
+      fi
+      require_finite_project_pool_memory_max
     fi
-    require_finite_project_pool_memory_max
     pool="$(project_cgroup "$project_id")"
     startup_pool="$(project_startup_runtime_cgroup "$project_id")"
     if [ -d "$startup_pool" ] && project_cgroup_has_processes "$startup_pool"; then
@@ -14577,7 +14712,7 @@ case "$cmd" in
       "$memory_swap_max" "$pids_max" "$cpu_quota" "$cpu_period" \
       "$PROJECT_STARTUP_CGROUP_CPU_WEIGHT" "$startup_io_weight" "$io_class"
     printf '%s\n' "$launcher_pid" > "$startup_pool/cgroup.procs"
-    printf '%s\n' "$PROJECT_PROCESS_OOM_SCORE_ADJ" > "/proc/${launcher_pid}/oom_score_adj"
+    set_project_oom_score_adj "$launcher_pid" "$io_class"
     verify_project_pid_in_startup_runtime "$project_id" "$launcher_pid"
     # The launcher cannot exec Podman until this helper returns. Mark it as
     # active first so concurrent finalization cannot release the reservation
@@ -14592,11 +14727,7 @@ case "$cmd" in
       echo "usage: cocalc-runtime-storage enter-project-cgroup <project-id> <launcher-pid>" >&2
       exit 2
     fi
-    acquire_project_cgroup_lock
-    configure_project_pool_hierarchy
-    require_finite_project_pool_memory_max
-    attach_project_launcher "$1" "$2"
-    release_project_lock
+    enter_project_launcher "$1" "$2"
     ;;
   supervise-project-job)
     if [ "$#" -ne 4 ] || ! is_project_uuid "$1" || ! is_project_uuid "$2"; then
@@ -14704,8 +14835,13 @@ case "$cmd" in
     fi
     # The pre-exec launcher creates this leaf and applies its final policy
     # before Podman starts. Do not repeat global hierarchy convergence here:
-    # concurrent starts otherwise serialize on the global cgroup lock.
-    require_finite_project_pool_memory_max
+    # concurrent starts otherwise serialize on the global cgroup lock. Only
+    # an unset pool memory limit (which writes global state) takes the lock.
+    if ! project_pool_memory_max_finite; then
+      acquire_project_cgroup_lock
+      require_finite_project_pool_memory_max
+      release_project_lock
+    fi
     pool="$(project_cgroup "$project_id")"
     [ -d "$pool" ] || deny "project-cgroup-missing" "$pool"
     if [ -n "$init_pid" ]; then

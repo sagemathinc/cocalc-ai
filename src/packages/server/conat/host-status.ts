@@ -716,10 +716,24 @@ export async function initHostStatusService() {
           return provisioned ? { action: "delete" as const } : undefined;
         }
         const checkedAt = checked_at ? new Date(checked_at) : new Date();
-        await pool.query(
-          "UPDATE projects SET provisioned=$2, provisioned_checked_at=$3 WHERE project_id=$1",
+        // An archived project's files are only in its backup: a host that
+        // says it has them holds a volume made without them (e.g., by a copy
+        // into it), and recording that would make its next start skip the
+        // restore.  (A start that restores it records it provisioned itself:
+        // startProjectOnHost.)
+        const { rowCount } = await pool.query(
+          `UPDATE projects SET provisioned=$2, provisioned_checked_at=$3
+            WHERE project_id=$1
+              AND NOT ($2 AND COALESCE(state->>'state', '') = 'archived')`,
           [project_id, provisioned, checkedAt],
         );
+        if (provisioned && rowCount === 0) {
+          logger.info("ignoring provisioned for an archived project", {
+            project_id,
+            host_id,
+          });
+          return;
+        }
         // the record of who reported it (068): the owning host
         logger.info("project provisioned reported", {
           project_id,
@@ -753,7 +767,9 @@ export async function initHostStatusService() {
         await pool.query(
           `
             UPDATE projects
-            SET provisioned = (projects.project_id::text = ANY($2::text[])),
+            -- (never for an archived project: see reportProjectProvisioned)
+            SET provisioned = (projects.project_id::text = ANY($2::text[]))
+                  AND COALESCE(projects.state->>'state', '') <> 'archived',
                 provisioned_checked_at = $3
             FROM project_hosts
             WHERE projects.host_id = $1
