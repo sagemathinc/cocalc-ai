@@ -49,6 +49,7 @@ jest.mock("./db", () => ({
     return vmRow;
   },
   updateComputeVmProviderObservation: async () => vmRow,
+  setComputeVmProvisionFailures: async () => vmRow,
   insertComputeInstance: async () => undefined,
   updateComputeInstance: async (_vm: any, patch: any) => {
     instanceUpdates.push(patch);
@@ -56,9 +57,19 @@ jest.mock("./db", () => ({
   appendComputeEvent: async () => undefined,
   enqueueComputeWork: async () => undefined,
 }));
+let volumeLookups = 0;
+let stopOnSecondVolumeLookup = false;
 jest.mock("./volume-db", () => ({
   ...jest.requireActual("./volume-db"),
-  getComputeVolumeById: async () => volumeRow,
+  getComputeVolumeById: async () => {
+    volumeLookups += 1;
+    // the readiness wait looks the volume up, then gives up at once when
+    // the VM is no longer wanted running: no real SSH in this test
+    if (stopOnSecondVolumeLookup && volumeLookups >= 2) {
+      vmRow = { ...vmRow, desired_state: "stopped" };
+    }
+    return volumeRow;
+  },
   updateComputeVolume: async (_id: string, patch: any) => {
     volumeUpdates.push(patch);
     return { ...volumeRow, ...patch };
@@ -147,6 +158,8 @@ const startWork = () =>
   } as any);
 
 beforeEach(() => {
+  volumeLookups = 0;
+  stopOnSecondVolumeLookup = false;
   mockCapabilities = {};
   calls.length = 0;
   volumeUpdates.length = 0;
@@ -179,7 +192,9 @@ describe("an after-create /home volume", () => {
 
   it("(control) an in-spec volume is not attached or mounted over SSH", async () => {
     vmRow = vm();
+    stopOnSecondVolumeLookup = true;
     await startWork().catch(() => undefined);
+    expect(volumeLookups).toBeGreaterThanOrEqual(2);
     expect(calls).not.toContain("attach");
     expect(calls.some((c) => c.startsWith("mount"))).toBe(false);
   });
