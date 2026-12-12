@@ -83,6 +83,26 @@ export interface ManagedComputeProviderCapabilities {
   /** Until the provider assigns an instance id, the instance name is stored
    * as a provisional id. */
   provisionalInstanceIds: boolean;
+  /** "required": every VM has a /home volume (its stop deletes the instance
+   * and the boot disk, so nothing else persists). "optional": a VM may run
+   * without one. */
+  homeVolume: "optional" | "required";
+  /** How the /home volume reaches a new instance. "in-spec": it is part of
+   * the instance spec and the bootstrap mounts it at a fixed device path.
+   * "after-create": it is attached once the instance runs; the attach
+   * reports its device path, and the worker mounts /home over SSH. */
+  homeVolumeAttach: "in-spec" | "after-create";
+  /** Whether volumes can be enlarged: "online" (attached or not),
+   * "offline" (only while detached or the VM is stopped), "unsupported". */
+  volumeResize: "online" | "offline" | "unsupported";
+  /** Machine changes on a stopped VM: "same-gpu" keeps the GPU type and
+   * count; "any-machine-in-region" allows any machine in the VM's region (a
+   * stopped VM has no instance, and its /home volume is regional). */
+  stoppedMachineChange: "same-gpu" | "any-machine-in-region";
+  /** A stopped VM still has (and bills) its boot disk. False when a stop
+   * deletes the boot disk with the instance: a stopped VM then costs only
+   * its /home volume, billed as a volume. */
+  stoppedVmKeepsBootDisk: boolean;
   /** The SSH identity the worker uses to reach the VM. "bay": the bay's
    * host-owner key. "per-vm": a key pair per VM, stored encrypted in the
    * owning bay's database (server/compute/vm-ssh-identity.ts). */
@@ -113,6 +133,11 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     stopBeforeDelete: true,
     sshKeySync: "metadata",
     provisionalInstanceIds: false,
+    homeVolume: "optional",
+    homeVolumeAttach: "in-spec",
+    volumeResize: "online",
+    stoppedMachineChange: "same-gpu",
+    stoppedVmKeepsBootDisk: true,
     controllerSshIdentity: "bay",
   },
   nebius: {
@@ -138,6 +163,11 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     stopBeforeDelete: true,
     sshKeySync: "ssh",
     provisionalInstanceIds: true,
+    homeVolume: "optional",
+    homeVolumeAttach: "in-spec",
+    volumeResize: "online",
+    stoppedMachineChange: "same-gpu",
+    stoppedVmKeepsBootDisk: true,
     controllerSshIdentity: "bay",
   },
 };

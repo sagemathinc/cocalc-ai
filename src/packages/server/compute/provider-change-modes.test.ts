@@ -58,6 +58,20 @@ describe("provider change modes", () => {
   });
 });
 
+describe("home volume capabilities", () => {
+  it("(control) GCP and Nebius keep today's behaviour", () => {
+    for (const provider of ["gcp", "nebius"] as const) {
+      expect(MANAGED_COMPUTE_PROVIDER_CAPABILITIES[provider]).toMatchObject({
+        homeVolume: "optional",
+        homeVolumeAttach: "in-spec",
+        volumeResize: "online",
+        stoppedMachineChange: "same-gpu",
+        stoppedVmKeepsBootDisk: true,
+      });
+    }
+  });
+});
+
 describe("resolveNewVmBootDiskGb", () => {
   const base = {
     requested: undefined as unknown,

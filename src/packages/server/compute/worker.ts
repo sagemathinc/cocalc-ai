@@ -74,7 +74,10 @@ import {
   deleteOrphanProviderComputeAddress,
   deleteOrphanProviderComputeBootDisk,
   deleteOrphanProviderComputeInstance,
+  attachProviderComputeHomeVolume,
   deleteProviderComputeVolume,
+  mountProviderComputeHomeVolume,
+  providerComputeSshHost,
   deleteProviderComputeVm,
   detachNebiusComputeVmForIntentionalStop,
   ensureProviderComputeVolume,
@@ -99,6 +102,7 @@ import {
 } from "./provider";
 import { isComputeVmV2, isComputeVolumeV2 } from "./contract";
 import { getComputeProviderAdapter } from "./providers";
+import { isComputeCapacityError } from "./providers/types";
 import {
   assertStoppedVmChangeSupported,
   INCOMPLETE_STOP_ERROR,
@@ -1803,6 +1807,35 @@ export function volumeAttachedToVm(users: string[], vm: ComputeVmRow) {
   );
 }
 
+// "after-create" providers: the volume is attached once the instance runs,
+// the provider reports its exact device path (recorded on the volume, and
+// stable across attaches), and /home is mounted over SSH with that path.
+async function attachAndMountHomeVolume(
+  vm: ComputeVmRow,
+  volume: ComputeVolumeRow,
+  runtime: { public_ip?: string },
+) {
+  const device = await observeVmPhase(vm, "provider_attach_home", async () =>
+    attachProviderComputeHomeVolume(vm, volume),
+  );
+  await updateComputeVolume(volume.id, {
+    attachment_state: "attached",
+    error: null,
+    metadata: { ...(volume.metadata ?? {}), attached_device: device },
+  });
+  const host = runtime.public_ip ?? providerComputeSshHost(vm);
+  if (!host) {
+    throw new RetryableComputeWorkError(
+      "waiting for the VM's public address to mount /home",
+      new Date(Date.now() + 5_000),
+      "provisioning",
+    );
+  }
+  await observeVmPhase(vm, "mount_home", async () =>
+    mountProviderComputeHomeVolume(vm, host, device),
+  );
+}
+
 async function waitForVolumeAttachment(
   volume: ComputeVolumeRow,
   vm: ComputeVmRow,
@@ -2120,6 +2153,17 @@ async function reconcileVmSshAccess(vm: ComputeVmRow): Promise<void> {
 async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   const publicIp = runtime.public_ip;
   if (!publicIp) throw new Error("provider VM has no public IPv4 address");
+  if (
+    vm.home_volume_id &&
+    getManagedComputeProviderCapabilities(vm.provider).homeVolumeAttach ===
+      "after-create"
+  ) {
+    // idempotent: an attached volume reports its device again, and the
+    // mount script leaves a correctly mounted /home alone
+    const volume = await getComputeVolumeById(vm.home_volume_id);
+    if (!volume) throw new Error("managed VM home volume row is missing");
+    await attachAndMountHomeVolume(vm, volume, { public_ip: publicIp });
+  }
   try {
     await observeVmPhase(vm, "verify_bootstrap", async () =>
       waitForSsh(vm, publicIp),
@@ -2271,6 +2315,9 @@ async function provision(
     if (shouldRecoverSpotCapacityFailure(provisioning, err)) {
       return await recoverFromSpotCapacityFailure(provisioning, err);
     }
+    if (isComputeCapacityError(err)) {
+      return await stopForNoCapacity(provisioning, err);
+    }
     throw err;
   }
   const latest = await getComputeVmById(provisioning.id);
@@ -2332,7 +2379,12 @@ async function provision(
   }))!;
   await insertComputeInstance(starting);
   await reconcileVmBilling(starting, "running");
-  if (volume) {
+  // ("after-create" providers attach and mount /home in markReady)
+  if (
+    volume &&
+    getManagedComputeProviderCapabilities(starting.provider)
+      .homeVolumeAttach === "in-spec"
+  ) {
     const observedVolume = await waitForVolumeAttachment(volume, starting);
     await updateComputeVolume(volume.id, {
       attachment_state: "attached",
@@ -2464,6 +2516,34 @@ async function start(vm: ComputeVmRow) {
     }
     throw err;
   }
+}
+
+/** The user-facing reason a VM could not start for lack of capacity. */
+export function noCapacityMessage(
+  vm: Pick<ComputeVmRow, "provider" | "region">,
+  err: Error,
+): string {
+  const anyMachine =
+    getManagedComputeProviderCapabilities(vm.provider).stoppedMachineChange ===
+    "any-machine-in-region";
+  return `${err.message}. Start it again later${
+    anyMachine ? `, or choose another machine type in ${vm.region}` : ""
+  }.`;
+}
+
+// No capacity: leave the VM stopped with a clear error, not a retry loop.
+async function stopForNoCapacity(vm: ComputeVmRow, err: Error) {
+  const next = (await updateComputeVm(vm.id, {
+    state: "stopped",
+    desired_state: "stopped",
+    stopped_at: vm.stopped_at ?? new Date(),
+    error: noCapacityMessage(vm, err),
+  }))!;
+  await updateComputeInstance(next, {
+    deleted: true,
+    terminal_reason: "no_capacity",
+  });
+  if (!hasCourseVmFunding(next)) await reconcileVmBilling(next, "stopped");
 }
 
 async function recoverFromSpotCapacityFailure(vm: ComputeVmRow, err: unknown) {

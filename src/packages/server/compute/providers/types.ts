@@ -101,6 +101,14 @@ export interface ProviderComputeVolumeOps {
     creds: any,
   ): Promise<void>;
   delete(volume: ComputeVolumeRow, creds: any): Promise<void>;
+  /** capabilities.homeVolumeAttach "after-create": attach the VM's home
+   * volume to its running instance and return the /dev/disk/by-id path the
+   * provider reports for it. */
+  attachToRunningVm?(
+    vm: ComputeVmRow,
+    volume: ComputeVolumeRow,
+    creds: any,
+  ): Promise<{ device?: string }>;
   /** Detach a home volume from its stopped VM, keeping the boot disk. The
    * caller has already proven ownership of both resources. */
   detachFromStoppedVm(
@@ -238,4 +246,24 @@ export interface ManagedComputeProviderAdapter {
     config: ComputeVmConfig,
     name: string,
   ): Promise<void>;
+}
+
+/** The provider has no capacity for this machine in this region right now.
+ * Adapters throw it from create; the worker leaves the VM stopped with a
+ * clear error instead of retrying in a loop. */
+export class ComputeCapacityError extends Error {
+  readonly code = "compute_capacity";
+  constructor(
+    readonly machine_type: string,
+    readonly region: string,
+  ) {
+    super(`no capacity for ${machine_type} in ${region} right now`);
+    this.name = "ComputeCapacityError";
+  }
+}
+
+export function isComputeCapacityError(
+  err: unknown,
+): err is ComputeCapacityError {
+  return (err as any)?.code === "compute_capacity";
 }

@@ -26,6 +26,8 @@ const quote = jest.fn(async () => ({
 // which therefore check today's Nebius behaviour.
 let capabilityOverrides: Record<string, unknown> = {};
 let maxBootDiskGb = 1000;
+let mockMachineGpus = 1;
+let mockOwnedVolume: any;
 jest.mock("@cocalc/util/compute-vm-providers", () => {
   const actual = jest.requireActual("@cocalc/util/compute-vm-providers");
   return {
@@ -50,7 +52,7 @@ jest.mock("@cocalc/server/compute/placement", () => ({
     platform_label: "H100",
     vcpus: 16,
     memory_gib: 200,
-    gpus: 1,
+    gpus: mockMachineGpus,
     gpu_label: "h100",
     allowed_for_preemptibles: true,
   }),
@@ -157,7 +159,17 @@ jest.mock("@cocalc/server/compute/db", () => ({
   enqueueComputeWork: async () => undefined,
 }));
 
-import { createVm, setVmMachineType, setVmPricingModel } from "./compute";
+jest.mock("@cocalc/server/compute/volume-db", () => ({
+  ...jest.requireActual("@cocalc/server/compute/volume-db"),
+  resolveOwnedComputeVolume: async () => mockOwnedVolume,
+}));
+
+import {
+  createVm,
+  resizeVolume,
+  setVmMachineType,
+  setVmPricingModel,
+} from "./compute";
 
 const ACCOUNT = "22222222-2222-4222-8222-222222222222";
 
@@ -374,6 +386,7 @@ describe("compute API provider change modes", () => {
   afterEach(() => {
     capabilityOverrides = {};
     maxBootDiskGb = 1000;
+    mockMachineGpus = 1;
   });
 
   it("setVmMachineType rejects an unsupported machine-type change", async () => {
@@ -460,5 +473,109 @@ describe("compute API provider change modes", () => {
       createVm(createRequest({ pricing_model: "on_demand", boot_disk_gb: 50 })),
     ).rejects.toThrow("is fixed at 20 GB");
     expect(insertComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("createVm requires a /home volume where the provider needs one", async () => {
+    capabilityOverrides = { homeVolume: "required" };
+    await expect(
+      createVm(createRequest({ pricing_model: "on_demand" })),
+    ).rejects.toThrow("VMs need a /home volume");
+    expect(insertComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("a stopped VM without a boot disk costs nothing as a VM", async () => {
+    capabilityOverrides = { stoppedVmKeepsBootDisk: false };
+    await expect(
+      createVm(createRequest({ pricing_model: "on_demand" })),
+    ).rejects.toThrow(STOP);
+    const billing = (insertComputeVm.mock.calls[0] as any)[0].metadata.billing;
+    expect(Number(billing.stopped_rate.hourly_cost_usd)).toBe(0);
+    expect(billing.stopped_rate.pricing_snapshot.components).toEqual([]);
+    // the running rate is unchanged: the instance, not the volume
+    expect(Number(billing.running_rates.on_demand.hourly_cost_usd)).toBeCloseTo(
+      4.5 * 1.1,
+      6,
+    );
+  });
+
+  it("(control) a stopped VM keeping its boot disk bills it", async () => {
+    await expect(
+      createVm(createRequest({ pricing_model: "on_demand" })),
+    ).rejects.toThrow(STOP);
+    const billing = (insertComputeVm.mock.calls[0] as any)[0].metadata.billing;
+    expect(Number(billing.stopped_rate.hourly_cost_usd)).toBeCloseTo(
+      0.01 * 1.1,
+      6,
+    );
+  });
+
+  it("a stopped VM may change to a different GPU configuration where allowed", async () => {
+    capabilityOverrides = { stoppedMachineChange: "any-machine-in-region" };
+    mockMachineGpus = 2;
+    ownedVm = stoppedVm({ machine_type: "1gpu-32vcpu-400gb" });
+    await expect(
+      setVmMachineType({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        machine_type: "1gpu-16vcpu-200gb",
+        idempotency_key: "machine-gpu",
+      } as any),
+    ).rejects.toThrow(STOP);
+    expect((updateComputeVm.mock.calls[0] as any)[1]).toMatchObject({
+      gpu_count: 2,
+    });
+  });
+
+  it("(control) elsewhere the GPU configuration must stay the same", async () => {
+    mockMachineGpus = 2;
+    ownedVm = stoppedVm({ machine_type: "1gpu-32vcpu-400gb" });
+    await expect(
+      setVmMachineType({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        machine_type: "1gpu-16vcpu-200gb",
+        idempotency_key: "machine-gpu-2",
+      } as any),
+    ).rejects.toThrow("changing GPU type or count is not supported");
+  });
+
+  it("a machine-fixed boot disk follows the new machine", async () => {
+    capabilityOverrides = { bootDiskFixedByMachine: true };
+    ownedVm = stoppedVm({
+      machine_type: "1gpu-32vcpu-400gb",
+      boot_disk_gb: 100,
+    });
+    await expect(
+      setVmMachineType({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        machine_type: "1gpu-16vcpu-200gb",
+        idempotency_key: "machine-disk",
+      } as any),
+    ).rejects.toThrow(STOP);
+    expect((updateComputeVm.mock.calls[0] as any)[1]).toMatchObject({
+      boot_disk_gb: 20,
+    });
+  });
+
+  it("refuses to enlarge a volume where the provider can't", async () => {
+    capabilityOverrides = { volumeResize: "unsupported" };
+    mockOwnedVolume = {
+      id: "44444444-4444-4444-8444-444444444444",
+      name: "home",
+      provider: "nebius",
+      region: "eu-north1",
+      size_gb: 93,
+      metadata: {},
+    };
+    await expect(
+      resizeVolume({
+        account_id: ACCOUNT,
+        id_or_name: "home",
+        size_gb: 186,
+        idempotency_key: "resize-1",
+      } as any),
+    ).rejects.toThrow("volumes can't be enlarged");
+    expect(updateComputeVm).not.toHaveBeenCalled();
   });
 });

@@ -478,6 +478,7 @@ export async function updateComputeVm(
     "effective_pricing_model",
     "funding_mode",
     "machine_type",
+    "boot_disk_gb",
     "cpu",
     "ram_gb",
     "gpu_type",

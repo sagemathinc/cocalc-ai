@@ -45,6 +45,9 @@ describe("managed compute provider registry", () => {
       if (capabilities.supportsPersistentVolumes) {
         expect(adapter.volumes).toBeDefined();
       }
+      if (capabilities.homeVolumeAttach === "after-create") {
+        expect(adapter.volumes?.attachToRunningVm).toBeDefined();
+      }
       if (capabilities.spotPricing === "max-price") {
         expect(adapter.spotPriceStopCap).toBeDefined();
       }
