@@ -26,6 +26,8 @@ import {
   displayJson,
   from_json,
   is_email_enabled,
+  onlyFloats,
+  onlyNonnegFloat,
   onlyPosFloat,
   only_booleans,
   only_cocalc_com,
@@ -36,6 +38,10 @@ import {
   to_int,
   to_trimmed_str,
 } from "./site-defaults";
+
+// A spend limit is a non-negative amount; empty (or 0) disables it.
+const hyperstackSpendLimitValid = (value): boolean =>
+  !`${value ?? ""}`.trim() || onlyNonnegFloat(value);
 
 export const pii_retention_parse = (retention: string): number | false => {
   if (retention == "never" || retention == null) return false;
@@ -394,6 +400,9 @@ export type SiteSettingsExtrasKeys =
   | "compute_vm_max_volume_gb"
   | "compute_vm_unfunded_volume_delete_days"
   | "compute_vm_unfunded_volume_max_exposure_usd"
+  | "hyperstack_spend_alert_hourly_usd"
+  | "hyperstack_spend_alert_daily_usd"
+  | "hyperstack_spend_alert_balance_usd"
   | "lambda_cloud_api_key"
   | "project_hosts_lambda_prefix"
   | "nebius_region_config_json"
@@ -2184,6 +2193,36 @@ export const EXTRAS: SettingsExtras = {
     desc: "Your [Hyperstack API Key](https://console.hyperstack.cloud/api-keys), used for Hyperstack managed compute VMs (in development).",
     default: "",
     password: true,
+    tags: ["Cloud", "Hyperstack"],
+    group: "Compute / Managed VMs",
+    subgroup: "Hyperstack",
+  },
+  hyperstack_spend_alert_hourly_usd: {
+    name: "Managed Compute VMs: Hyperstack - Alert Above Spend Rate (USD/hour)",
+    desc: "Alert admins when the Hyperstack account's current spend rate (all running VMs and volumes) exceeds this. This is the early warning: Hyperstack's daily cost lags. Empty or 0 disables it.",
+    default: "5",
+    to_val: toFloat,
+    valid: hyperstackSpendLimitValid,
+    tags: ["Cloud", "Hyperstack"],
+    group: "Compute / Managed VMs",
+    subgroup: "Hyperstack",
+  },
+  hyperstack_spend_alert_daily_usd: {
+    name: "Managed Compute VMs: Hyperstack - Alert Above Daily Cost (USD)",
+    desc: "Alert admins when Hyperstack's reported cost for the last day exceeds this. Hyperstack updates this with a delay, so it backs up the spend-rate alert. Empty or 0 disables it.",
+    default: "50",
+    to_val: toFloat,
+    valid: hyperstackSpendLimitValid,
+    tags: ["Cloud", "Hyperstack"],
+    group: "Compute / Managed VMs",
+    subgroup: "Hyperstack",
+  },
+  hyperstack_spend_alert_balance_usd: {
+    name: "Managed Compute VMs: Hyperstack - Alert Below Balance (USD)",
+    desc: "Alert admins when the Hyperstack account balance falls below this. With invoiced billing the balance goes negative as usage accrues, so this is usually negative. Empty disables it. Admins are always alerted when Hyperstack stops allowing new VMs, or the balance comes within 10% of Hyperstack's own limit.",
+    default: "-500",
+    to_val: toFloat,
+    valid: (value) => !`${value ?? ""}`.trim() || onlyFloats(value),
     tags: ["Cloud", "Hyperstack"],
     group: "Compute / Managed VMs",
     subgroup: "Hyperstack",
