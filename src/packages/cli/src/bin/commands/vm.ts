@@ -685,7 +685,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     )
     .option("--provider <provider>", "gcp, nebius or hyperstack", "gcp")
     .option("--os <operating_system>", "linux or windows", "linux")
-    .option("--region <region>", "provider region", "us-central1")
+    .option(
+      "--region <region>",
+      "provider region (default us-central1 for GCP; required otherwise)",
+    )
     .option("--zone <zone>", "provider zone")
     .option("--architecture <arch>", "x86_64 or arm64", "x86_64")
     .option(
@@ -758,6 +761,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       const idempotencyKey = randomUUID();
       await withContext(command, "vm create", async (ctx) => {
         requireAccountAuth(ctx, "vm create");
+        opts.region = await resolveCliRegion(ctx, opts.provider, opts.region);
         const fundingSource = courseFundingSource(opts);
         if (opts.homeVolumeFundingVersion && !opts.homeVolume)
           throw Error("--home-volume-funding-version requires --home-volume");
@@ -817,46 +821,70 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         progress(
           `[vm create] Submitting '${name}' (${opts.provider}, ${opts.os}, ${opts.machine}, ${opts.zone ?? opts.region})...`,
         );
-        const created = await ctx.hub.compute.createVm({
-          project_id: opts.project,
-          name,
-          provider: opts.provider,
-          operating_system: opts.os,
-          funding_mode: opts.fundingMode,
-          ...(fundingSource ? { funding_source: fundingSource } : {}),
-          architecture: opts.architecture,
-          region: opts.region,
-          zone: opts.zone,
-          machine_type: opts.machine,
-          provider_spec: opts.providerPlatform
-            ? { platform: opts.providerPlatform }
-            : undefined,
-          gpu_type:
-            opts.gpuType && opts.gpuType !== "none" ? opts.gpuType : undefined,
-          gpu_count: opts.gpuCount == null ? undefined : Number(opts.gpuCount),
-          pricing_model: opts.spot ? "spot" : "on_demand",
-          allow_on_demand_fallback: opts.allowStandardFallback === true,
-          ttl_minutes: opts.ttl ? parseTtlMinutes(opts.ttl) : null,
-          ...scheduledStopOptions(opts),
-          // a machine-fixed boot disk is the machine's (the server sets it)
-          boot_disk_gb:
-            opts.bootDiskGb != null
-              ? Number(opts.bootDiskGb)
-              : findManagedComputeProviderCapabilities(opts.provider)
-                    ?.bootDiskFixedByMachine
-                ? undefined
-                : opts.os === "windows"
-                  ? 80
-                  : 20,
-          home_volume: homeVolume,
-          expected_home_volume_funding_version: opts.homeVolumeFundingVersion,
-          ssh_public_key: key.key,
-          configure_project_ssh:
-            !!opts.project &&
-            opts.sshKey !== false &&
-            opts.configureProjectSsh !== false,
-          idempotency_key: idempotencyKey,
-        });
+        const createVm = () =>
+          ctx.hub.compute.createVm({
+            project_id: opts.project,
+            name,
+            provider: opts.provider,
+            operating_system: opts.os,
+            funding_mode: opts.fundingMode,
+            ...(fundingSource ? { funding_source: fundingSource } : {}),
+            architecture: opts.architecture,
+            region: opts.region,
+            zone: opts.zone,
+            machine_type: opts.machine,
+            provider_spec: opts.providerPlatform
+              ? { platform: opts.providerPlatform }
+              : undefined,
+            gpu_type:
+              opts.gpuType && opts.gpuType !== "none"
+                ? opts.gpuType
+                : undefined,
+            gpu_count:
+              opts.gpuCount == null ? undefined : Number(opts.gpuCount),
+            pricing_model: opts.spot ? "spot" : "on_demand",
+            allow_on_demand_fallback: opts.allowStandardFallback === true,
+            ttl_minutes: opts.ttl ? parseTtlMinutes(opts.ttl) : null,
+            ...scheduledStopOptions(opts),
+            // a machine-fixed boot disk is the machine's (the server sets it)
+            boot_disk_gb:
+              opts.bootDiskGb != null
+                ? Number(opts.bootDiskGb)
+                : findManagedComputeProviderCapabilities(opts.provider)
+                      ?.bootDiskFixedByMachine
+                  ? undefined
+                  : opts.os === "windows"
+                    ? 80
+                    : 20,
+            home_volume: homeVolume,
+            expected_home_volume_funding_version: opts.homeVolumeFundingVersion,
+            ssh_public_key: key.key,
+            configure_project_ssh:
+              !!opts.project &&
+              opts.sshKey !== false &&
+              opts.configureProjectSsh !== false,
+            idempotency_key: idempotencyKey,
+          });
+        let created;
+        try {
+          created = await createVm();
+        } catch (err) {
+          // a /home volume made for this VM must not be left behind
+          if (opts.homeSizeGb != null && homeVolume) {
+            try {
+              await ctx.hub.compute.deleteVolume({
+                id_or_name: homeVolume,
+                confirm_name: homeVolume,
+                idempotency_key: `${idempotencyKey}:home-cleanup`,
+              });
+            } catch (cleanupErr) {
+              throw Error(
+                `${err}; the new /home volume '${homeVolume}' was not deleted (${cleanupErr}): delete it with cocalc vm volume delete ${homeVolume} --confirm ${homeVolume}`,
+              );
+            }
+          }
+          throw err;
+        }
         progress(
           `[vm create] Provider provisioning queued for '${name}' (id ${created.id}).`,
         );
@@ -1253,7 +1281,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     .description("create a persistent /home/user volume")
     .option("--project <project_id>", "legacy project association")
     .option("--provider <provider>", "gcp, nebius or hyperstack", "gcp")
-    .option("--region <region>", "provider region", "us-central1")
+    .option(
+      "--region <region>",
+      "provider region (default us-central1 for GCP; required otherwise)",
+    )
     .option("--zone <zone>", "provider zone")
     .option("--size-gb <gb>", "volume size", "50")
     .option(
@@ -1282,6 +1313,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       const idempotencyKey = randomUUID();
       await withContext(command, "vm volume create", async (ctx) => {
         requireAccountAuth(ctx, "vm volume create");
+        opts.region = await resolveCliRegion(ctx, opts.provider, opts.region);
         const fundingSource = courseFundingSource(opts);
         if (fundingSource) {
           if (!opts.acceptCourseRetention)
@@ -1524,6 +1556,32 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
 
 /** A volume name (lowercase letters, digits, hyphens; at most 32) for the
  * /home of a VM named vmName. */
+/** The region to use: --region, else GCP's long-standing default for a
+ * zoned provider; any other provider must be told, so the CLI never quietly
+ * targets a region the provider doesn't have. */
+export async function resolveCliRegion(
+  ctx: { hub: { compute: { getCatalog: (opts: any) => Promise<any> } } },
+  provider: string,
+  region: string | undefined,
+): Promise<string> {
+  if (region) return region;
+  const capabilities = findManagedComputeProviderCapabilities(provider);
+  if (!capabilities || capabilities.supportsZones) return "us-central1";
+  const catalog = await ctx.hub.compute.getCatalog({});
+  const regions: string[] = (
+    catalog?.provider_catalogs?.[provider]?.entries?.find(
+      (entry: any) => entry?.kind === "regions",
+    )?.payload ?? []
+  )
+    .map((entry: any) => `${entry?.name ?? ""}`)
+    .filter(Boolean);
+  throw Error(
+    `--region is required for ${capabilities.label}${
+      regions.length ? `; available: ${regions.join(", ")}` : ""
+    }`,
+  );
+}
+
 export function homeVolumeNameFor(vmName: string): string {
   const base = `${vmName}`
     .toLowerCase()
