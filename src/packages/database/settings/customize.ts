@@ -87,8 +87,6 @@ export default async function getCustomize(
       "project_hosts_google-cloud_enabled": (settings as any)[
         "project_hosts_google-cloud_enabled"
       ],
-      project_hosts_hyperstack_enabled:
-        settings.project_hosts_hyperstack_enabled,
       project_hosts_lambda_enabled: settings.project_hosts_lambda_enabled,
       project_hosts_local_enabled: settings.project_hosts_local_enabled,
       project_hosts_self_host_alpha_enabled:

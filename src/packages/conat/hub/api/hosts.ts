@@ -427,7 +427,7 @@ export interface ProjectBackupIndexRecord {
 }
 
 export interface HostMachine {
-  cloud?: string; // e.g., gcp, hyperstack, lambda, nebius, self-host, local
+  cloud?: string; // e.g., gcp, lambda, nebius, self-host, local
   machine_type?: string; // e.g., n2-standard-4, custom specs
   gpu_type?: string;
   gpu_count?: number;
