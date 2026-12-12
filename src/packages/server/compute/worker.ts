@@ -100,6 +100,14 @@ import {
 import { isComputeVmV2, isComputeVolumeV2 } from "./contract";
 import { getComputeProviderAdapter } from "./providers";
 import {
+  assertStoppedVmChangeSupported,
+  INCOMPLETE_STOP_ERROR,
+  INCOMPLETE_STOP_RETRY_LIMIT,
+  incompleteStopAttempts,
+  incompleteStopDecision,
+  providerStopIncomplete,
+} from "./provider-change-modes";
+import {
   hasCourseVolumeFunding,
   reserveCourseVolume,
   refreshCourseVolumeForProvider,
@@ -2337,6 +2345,12 @@ async function start(vm: ComputeVmRow) {
     return await remove(vm);
   }
   if (vm.desired_state === "stopped") return await reconcile(vm);
+  if (incompleteStopAttempts(vm)) {
+    // a new run; its next stop gets the full number of retries
+    await updateComputeVmProviderObservation(vm.id, {
+      incomplete_stop_attempts: 0,
+    });
+  }
   await refreshCourseVmForProvider(vm);
   if (runningVmWorkAlreadySatisfied(vm)) return;
   let observed = await inspectAndRecordProviderComputeVm(vm);
@@ -2469,6 +2483,7 @@ async function switchToOnDemand(vm: ComputeVmRow) {
   if (!vm.allow_on_demand_fallback) {
     throw new Error("Standard fallback is not authorized");
   }
+  assertStoppedVmChangeSupported(vm.provider, "pricing model");
   const policy =
     normalizeSpotRecoveryPolicy(vm.spot_recovery_policy) ??
     DEFAULT_SPOT_RECOVERY_POLICY;
@@ -2491,19 +2506,26 @@ async function switchToOnDemand(vm: ComputeVmRow) {
     },
     error: null,
   }))!;
+  await startAfterPricingChange(fallback);
+}
+
+// After a pricing change, an instance changed in place is started; otherwise
+// the instance was deleted and is provisioned again.
+async function startAfterPricingChange(vm: ComputeVmRow) {
   if (
-    !getManagedComputeProviderCapabilities(fallback.provider)
-      .pricingModelChangeInPlace
+    getManagedComputeProviderCapabilities(vm.provider).pricingModelChange ===
+    "in-place"
   ) {
-    await provision(fallback);
+    await start(vm);
   } else {
-    await start(fallback);
+    await provision(vm);
   }
 }
 
 async function probeAndReturnToSpot(vm: ComputeVmRow) {
   denyCourseVmMutation(vm, "Spot pricing switch");
   if (spotStandardHoldIsActive(spotState(vm))) return;
+  assertStoppedVmChangeSupported(vm.provider, "pricing model");
   const available = await probeProviderComputeSpot(vm);
   await renewCurrentComputeWorkLease();
   if (!available) {
@@ -2541,14 +2563,7 @@ async function probeAndReturnToSpot(vm: ComputeVmRow) {
     state: "starting",
     effective_pricing_model: "spot",
   }))!;
-  if (
-    !getManagedComputeProviderCapabilities(spot.provider)
-      .pricingModelChangeInPlace
-  ) {
-    await provision(spot);
-  } else {
-    await start(spot);
-  }
+  await startAfterPricingChange(spot);
 }
 
 export function computePostStopTransition(
@@ -2641,8 +2656,10 @@ async function remove(vm: ComputeVmRow) {
     state: "deleting",
     desired_state: "deleted",
   });
-  await stopProviderComputeVm(vm);
-  await renewCurrentComputeWorkLease();
+  if (getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete) {
+    await stopProviderComputeVm(vm);
+    await renewCurrentComputeWorkLease();
+  }
   vm = await syncVmProjectAccess((await getComputeVmById(vm.id)) ?? vm, false);
   await observeVmPhase(vm, "provider_delete", async () =>
     deleteProviderComputeVm(vm),
@@ -2967,6 +2984,27 @@ async function reconcileRetainedVolume(volume: ComputeVolumeRow) {
   );
 }
 
+// The provider reports the instance stopped but not fully released (and so
+// still billed); stop it again, a bounded number of times.
+async function retryIncompleteStop(vm: ComputeVmRow) {
+  const decision = incompleteStopDecision(incompleteStopAttempts(vm));
+  if (decision.action === "give-up") {
+    if (vm.error !== decision.error) {
+      logger.warn("managed compute provider stop did not complete", {
+        vm: vm.id.slice(0, 8),
+        provider: vm.provider,
+        attempts: INCOMPLETE_STOP_RETRY_LIMIT,
+      });
+      await updateComputeVm(vm.id, { error: decision.error });
+    }
+    return;
+  }
+  await updateComputeVmProviderObservation(vm.id, {
+    incomplete_stop_attempts: decision.attempt,
+  });
+  await stop(vm);
+}
+
 async function reconcile(vm: ComputeVmRow) {
   if (
     (vm.expires_at && vm.expires_at.valueOf() <= Date.now()) ||
@@ -2979,6 +3017,18 @@ async function reconcile(vm: ComputeVmRow) {
     if (observed.status === "stopping") return;
     if (observed.status === "running" || observed.status === "starting") {
       return await stop(vm);
+    }
+    if (providerStopIncomplete(observed.instance)) {
+      return await retryIncompleteStop(vm);
+    }
+    if (incompleteStopAttempts(vm)) {
+      await updateComputeVmProviderObservation(vm.id, {
+        incomplete_stop_attempts: 0,
+      });
+    }
+    if (vm.error === INCOMPLETE_STOP_ERROR) {
+      // the provider finished the stop after all
+      vm = (await updateComputeVm(vm.id, { error: null })) ?? vm;
     }
     if (vm.public_address_id || vm.dns_record_id || vm.public_ip) {
       vm = await releaseVmNetwork(vm);

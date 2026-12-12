@@ -173,7 +173,7 @@ export interface ManagedComputeProviderAdapter {
   /** Delete the instance and its boot disk, keeping any home volume. */
   deleteVm(runtime: HostRuntime, creds: any): Promise<void>;
   /** Change the machine type of a stopped instance in place. Only called
-   * when capabilities.machineTypeChangeInPlace. */
+   * when capabilities.machineTypeChange is "in-place". */
   setMachineType?(
     runtime: HostRuntime,
     machineType: string,

@@ -16,6 +16,17 @@ export const MANAGED_COMPUTE_PROVIDER_IDS = ["gcp", "nebius"] as const;
 export type ManagedComputeProviderId =
   (typeof MANAGED_COMPUTE_PROVIDER_IDS)[number];
 
+/** "in-place": the provider changes the stopped instance.
+ * "replace-instance": the next start provisions a new instance; disks and
+ *   address are kept. Requires stopKeepsInstance false: nothing deletes a
+ *   kept instance when the change is made, so a start would boot the old
+ *   machine or pricing while billing the new one.
+ * "unsupported": the API rejects the change. */
+export type ComputeProviderChangeMode =
+  | "in-place"
+  | "replace-instance"
+  | "unsupported";
+
 export interface ManagedComputeProviderCapabilities {
   /** Short name used in messages, e.g. "zone is required for GCP managed compute". */
   label: string;
@@ -54,11 +65,17 @@ export interface ManagedComputeProviderCapabilities {
    * deleted while its disks and address are kept, and the next start
    * provisions a new instance. */
   stopKeepsInstance: boolean;
-  /** The pricing model can be changed on the stopped instance. When false,
-   * the instance is replaced (disks and address are kept). */
-  pricingModelChangeInPlace: boolean;
-  /** A stopped instance's machine type can be changed in place. */
-  machineTypeChangeInPlace: boolean;
+  /** How a stopped VM's pricing model is changed; see ComputeProviderChangeMode. */
+  pricingModelChange: ComputeProviderChangeMode;
+  /** How a stopped VM's machine type is changed; see ComputeProviderChangeMode. */
+  machineTypeChange: ComputeProviderChangeMode;
+  /** The boot disk is part of the machine type (e.g. a flavor's root disk):
+   * its size comes from the machine, not from the request, so the site's
+   * max_boot_disk_gb limit does not apply to it. */
+  bootDiskFixedByMachine: boolean;
+  /** Deleting a VM first stops its instance. False when a stop is slow or
+   * changes billing in a way a delete does not need (e.g. a hibernate). */
+  stopBeforeDelete: boolean;
   /** "metadata": managed SSH keys are kept in instance metadata and the
    * startup script. "ssh": the controller pushes keys over SSH; a VM that
    * lost them is repaired by replacing its instance. */
@@ -86,8 +103,10 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     windowsSupported: true,
     publicAddressModel: "reserved-attach",
     stopKeepsInstance: true,
-    pricingModelChangeInPlace: true,
-    machineTypeChangeInPlace: true,
+    pricingModelChange: "in-place",
+    machineTypeChange: "in-place",
+    bootDiskFixedByMachine: false,
+    stopBeforeDelete: true,
     sshKeySync: "metadata",
     provisionalInstanceIds: false,
   },
@@ -107,8 +126,11 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     windowsSupported: false,
     publicAddressModel: "instance-spec",
     stopKeepsInstance: false,
-    pricingModelChangeInPlace: false,
-    machineTypeChangeInPlace: false,
+    pricingModelChange: "replace-instance",
+    // a stale preset is detected at start and the instance replaced
+    machineTypeChange: "replace-instance",
+    bootDiskFixedByMachine: false,
+    stopBeforeDelete: true,
     sshKeySync: "ssh",
     provisionalInstanceIds: true,
   },
