@@ -3,7 +3,10 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
+import {
+  findManagedComputeProviderCapabilities,
+  getManagedComputeProviderCapabilities,
+} from "@cocalc/util/compute-vm-providers";
 import { nebiusSpotPriceStopMessage } from "@cocalc/util/nebius-spot-pricing";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -997,14 +1000,22 @@ async function meterComputeVmPublicEgress() {
  * delayed billing watermark and never advances it: late Monitoring samples
  * are therefore picked up by a later live pass and by finalized billing.
  */
+export function courseVmNeedsLiveEgressCheck(vm: ComputeVmRow): boolean {
+  return (
+    // an unknown provider (an old or foreign row) is skipped, never allowed
+    // to stop the pass for every other VM
+    findManagedComputeProviderCapabilities(vm.provider)?.egressBilled ===
+      true &&
+    vm.desired_state === "running" &&
+    !vm.deleted_at &&
+    hasCourseVmFunding(vm) &&
+    !!vm.metadata?.billing?.course_funding?.binding
+  );
+}
+
 async function enforceCourseVmLiveEgress() {
   const candidates = (await listComputeVmsForEgressMetering()).filter(
-    (vm) =>
-      getManagedComputeProviderCapabilities(vm.provider).egressBilled &&
-      vm.desired_state === "running" &&
-      !vm.deleted_at &&
-      hasCourseVmFunding(vm) &&
-      !!vm.metadata?.billing?.course_funding?.binding,
+    courseVmNeedsLiveEgressCheck,
   );
   let cursor = 0;
   const observeNext = async () => {
@@ -1644,10 +1655,15 @@ export function computeVmProviderObservationAge(
 export function computeVmNeedsProviderObservation(
   vm: Pick<ComputeVmRow, "provider" | "desired_state" | "state">,
 ): boolean {
-  // Nebius implements an intentional stop by deleting the instance while
-  // retaining its disks. Provider inventory independently detects cloud drift.
+  // A provider that deletes the instance on an intentional stop (keeping its
+  // disks) has nothing to observe while stopped; provider inventory detects
+  // cloud drift independently. An unknown provider (an old or foreign row)
+  // is not observed either: its observation would throw and stop the pass
+  // for every other VM.
+  const capabilities = findManagedComputeProviderCapabilities(vm.provider);
+  if (capabilities == null) return false;
   return !(
-    !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance &&
+    !capabilities.stopKeepsInstance &&
     vm.desired_state === "stopped" &&
     vm.state === "stopped"
   );
