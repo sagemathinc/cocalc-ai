@@ -367,6 +367,57 @@ describe("an account that can't get its statement doesn't block the others", () 
     return accounts;
   }
 
+  // Accounts these tests refuse (frozen fence or deleted).  Each refusal is
+  // undone in a finally (unfrozen or undeleted), and afterAll removes every
+  // trace, fence rows included, so nothing reaches later tests even if a test
+  // failed.
+  const refusedAccounts = new Set<string>();
+  async function whileRefused(
+    account_id: string,
+    how: "frozen" | "deleted",
+    f: () => Promise<void>,
+  ) {
+    refusedAccounts.add(account_id);
+    if (how === "frozen") {
+      await getPool().query(
+        "INSERT INTO billing_authority_account_fences (account_id, frozen) VALUES ($1, TRUE)",
+        [account_id],
+      );
+    } else {
+      await getPool().query(
+        "UPDATE accounts SET deleted=TRUE WHERE account_id=$1",
+        [account_id],
+      );
+    }
+    try {
+      await f();
+    } finally {
+      // undo it the way production does: an unfrozen fence row stays, and
+      // must not be refused
+      await getPool().query(
+        how === "frozen"
+          ? "UPDATE billing_authority_account_fences SET frozen=FALSE WHERE account_id=$1"
+          : "UPDATE accounts SET deleted=FALSE WHERE account_id=$1",
+        [account_id],
+      );
+    }
+  }
+  async function allow(account_id: string) {
+    await getPool().query(
+      "DELETE FROM billing_authority_account_fences WHERE account_id=$1",
+      [account_id],
+    );
+    await getPool().query(
+      "UPDATE accounts SET deleted=FALSE WHERE account_id=$1",
+      [account_id],
+    );
+  }
+  afterAll(async () => {
+    for (const account_id of refusedAccounts) {
+      await allow(account_id);
+    }
+  });
+
   it("leaves out an account whose billing the authority refuses, then makes its statement once it is allowed again", async () => {
     // the refused account has the oldest purchase: it would be first in line
     const [refused, a, b] = await queue([
@@ -374,19 +425,14 @@ describe("an account that can't get its statement doesn't block the others", () 
       "2024-03-02T00:00:00Z",
       "2024-03-03T00:00:00Z",
     ]);
-    await getPool().query(
-      "UPDATE accounts SET deleted=TRUE WHERE account_id=$1",
-      [refused],
-    );
-    await createMonthStatements({ now, max_statements: 2 });
-    expect(
-      (await monthStatements([refused, a, b])).map((s) => s.account_id).sort(),
-    ).toEqual([a, b].sort());
-
-    await getPool().query(
-      "UPDATE accounts SET deleted=FALSE WHERE account_id=$1",
-      [refused],
-    );
+    await whileRefused(refused, "deleted", async () => {
+      await createMonthStatements({ now, max_statements: 2 });
+      expect(
+        (await monthStatements([refused, a, b]))
+          .map((s) => s.account_id)
+          .sort(),
+      ).toEqual([a, b].sort());
+    });
     await createMonthStatements({ now, max_statements: 2 });
     await createMonthStatements({ now, max_statements: 2 });
     // exactly one statement, with its purchase counted once
@@ -400,10 +446,6 @@ describe("an account that can't get its statement doesn't block the others", () 
       "2024-03-07T00:00:00Z",
       "2024-03-08T00:00:00Z",
     ]);
-    await getPool().query(
-      "INSERT INTO billing_authority_account_fences (account_id, frozen) VALUES ($1, TRUE)",
-      [frozen],
-    );
     const linked = async () =>
       (
         await getPool().query(
@@ -411,17 +453,14 @@ describe("an account that can't get its statement doesn't block the others", () 
           [frozen],
         )
       ).rows[0].n;
-    await createMonthStatements({ now, max_statements: 2 });
-    await createMonthStatements({ now, max_statements: 2 });
-    expect(
-      (await monthStatements([frozen, a])).map((s) => s.account_id),
-    ).toEqual([a]);
-    expect(await linked()).toBe(0);
-
-    await getPool().query(
-      "UPDATE billing_authority_account_fences SET frozen=FALSE WHERE account_id=$1",
-      [frozen],
-    );
+    await whileRefused(frozen, "frozen", async () => {
+      await createMonthStatements({ now, max_statements: 2 });
+      await createMonthStatements({ now, max_statements: 2 });
+      expect(
+        (await monthStatements([frozen, a])).map((s) => s.account_id),
+      ).toEqual([a]);
+      expect(await linked()).toBe(0);
+    });
     await createMonthStatements({ now, max_statements: 2 });
     expect(await monthStatements([frozen])).toHaveLength(1);
     expect(await linked()).toBe(1);
@@ -467,6 +506,7 @@ describe("an account that can't get its statement doesn't block the others", () 
     );
     expect(rows[0].n).toBe(1);
   }, 30000);
+
   it("an account frozen over two month cutoffs gets one statement, at the latest cutoff, covering both months", async () => {
     // months of their own, before every other test's purchases
     const [frozen] = await queue(["2023-05-10T00:00:00Z"]);
@@ -481,25 +521,18 @@ describe("an account that can't get its statement doesn't block the others", () 
       "UPDATE purchases SET time='2023-06-10T00:00:00Z' WHERE account_id=$1 AND cost=2",
       [frozen],
     );
-    await getPool().query(
-      "INSERT INTO billing_authority_account_fences (account_id, frozen) VALUES ($1, TRUE)",
-      [frozen],
-    );
     // the June 1 and July 1 rounds pass while it is frozen
-    await createMonthStatements({
-      now: new Date("2023-06-20T08:00:00Z"),
-      max_statements: 2,
+    await whileRefused(frozen, "frozen", async () => {
+      await createMonthStatements({
+        now: new Date("2023-06-20T08:00:00Z"),
+        max_statements: 2,
+      });
+      await createMonthStatements({
+        now: new Date("2023-07-20T08:00:00Z"),
+        max_statements: 2,
+      });
+      expect(await monthStatements([frozen])).toHaveLength(0);
     });
-    await createMonthStatements({
-      now: new Date("2023-07-20T08:00:00Z"),
-      max_statements: 2,
-    });
-    expect(await monthStatements([frozen])).toHaveLength(0);
-
-    await getPool().query(
-      "UPDATE billing_authority_account_fences SET frozen=FALSE WHERE account_id=$1",
-      [frozen],
-    );
     await createMonthStatements({
       now: new Date("2023-07-20T08:00:00Z"),
       max_statements: 2,
