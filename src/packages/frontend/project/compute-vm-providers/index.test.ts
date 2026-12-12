@@ -18,16 +18,8 @@ import { egressRateLabel, providerEgressIsFree } from "../compute-vms-egress";
 import { vmStartupExpectation } from "../compute-vms-startup";
 
 describe("compute VM provider adapters", () => {
-  // Hyperstack's dialog comes in its own PR; until then its VMs show as an
-  // unknown provider. Remove it from here when its adapter lands.
-  const WITHOUT_UI_YET = new Set<string>(["hyperstack"]);
-
   it("has an adapter for every managed compute provider, with its capabilities", () => {
     for (const id of MANAGED_COMPUTE_PROVIDER_IDS) {
-      if (WITHOUT_UI_YET.has(id)) {
-        expect(findComputeVmProviderUi(id)).toBeUndefined();
-        continue;
-      }
       const ui = getComputeVmProviderUi(id);
       expect(ui.id).toBe(id);
       expect(ui.architectures.length).toBeGreaterThan(0);

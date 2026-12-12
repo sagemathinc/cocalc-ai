@@ -215,6 +215,8 @@ export async function loadHyperstackPriceIndex(): Promise<
 export function hyperstackHostCatalog(
   machines: HyperstackMachine[],
   surchargeFraction: number,
+  /** list price of a network (Cloud-SSD) volume per GB-hour, if known */
+  volumeUsdPerGbHour?: number,
 ): {
   provider: string;
   entries: { kind: string; scope: string; payload: any }[];
@@ -238,6 +240,19 @@ export function hyperstackHostCatalog(
           customer_usd_per_hour: m.usd_per_hour * factor,
         })),
       },
+      // the /home volume price, so dialogs can quote it (a stopped VM costs
+      // only its volume)
+      ...(volumeUsdPerGbHour != null && Number.isFinite(volumeUsdPerGbHour)
+        ? [
+            {
+              kind: "volume_price",
+              scope: "global",
+              payload: {
+                customer_usd_per_gb_hour: volumeUsdPerGbHour * factor,
+              },
+            },
+          ]
+        : []),
     ],
   };
 }

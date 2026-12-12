@@ -15,6 +15,7 @@ import {
 import { isKnownProvider } from "@cocalc/frontend/hosts/providers/registry";
 import type { HostProvider } from "@cocalc/frontend/hosts/types";
 import { gcpComputeVmUi } from "./gcp";
+import { hyperstackComputeVmUi } from "./hyperstack";
 import { nebiusComputeVmUi } from "./nebius";
 import type { ComputeVmProviderUi } from "./types";
 
@@ -25,12 +26,13 @@ export {
   selectablePlacementOptions,
 } from "./options";
 
-// Partial: a provider the server offers before this page has its dialog
-// (e.g. Hyperstack until its UI lands) is shown as an unknown provider.
+// Partial: a provider the server offers before this page has its dialog is
+// shown as an unknown provider.
 const ADAPTERS: Readonly<
   Partial<Record<ManagedComputeProviderId, ComputeVmProviderUi>>
 > = {
   gcp: gcpComputeVmUi,
+  hyperstack: hyperstackComputeVmUi,
   nebius: nebiusComputeVmUi,
 };
 
@@ -229,4 +231,33 @@ export function computeVmProviderLabel(id: unknown): string {
  * reuse, or undefined for a provider without them. */
 export function hostProviderForVm(id: unknown): HostProvider | undefined {
   return typeof id === "string" && isKnownProvider(id) ? id : undefined;
+}
+
+/** Shown next to a volume size, and on the disabled Enlarge action, for a
+ * provider whose volumes can't be enlarged; undefined otherwise. */
+export function volumeResizeNote(provider: unknown): string | undefined {
+  const capabilities = findManagedComputeProviderCapabilities(provider);
+  return capabilities?.volumeResize === "unsupported"
+    ? `Volumes from ${capabilities.label} can't be enlarged later; choose the size you need.`
+    : undefined;
+}
+
+/** What a stop keeps, for providers whose stop deletes the server (and
+ * whose /home is a required volume); undefined otherwise. */
+export function stopKeepsHomeOnlyNote(
+  provider: unknown,
+  homeGb?: number,
+): string | undefined {
+  const capabilities = findManagedComputeProviderCapabilities(provider);
+  if (
+    !capabilities ||
+    capabilities.stopKeepsInstance ||
+    capabilities.homeVolume !== "required"
+  ) {
+    return undefined;
+  }
+  const size = Number(homeGb);
+  return `Stopping deletes the server; only /home${
+    Number.isFinite(size) && size > 0 ? ` (${size} GB)` : ""
+  } is kept, and the system disk is fresh on each start.`;
 }

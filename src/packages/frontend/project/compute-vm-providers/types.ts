@@ -139,6 +139,13 @@ export interface ComputeVmProviderUi {
     machineType: string | undefined,
     current: { bootDiskGb?: number },
   ): ComputeVmPlacementPatch;
+  /** The running price of the machine in this selection, for providers
+   * whose catalog prices machines itself (no project-host price helper). */
+  machinePriceEstimate?(
+    hostCatalog: HostCatalog | undefined,
+    selection: ProviderSelection,
+    pricingSettings: ProviderSelection["pricing_settings"],
+  ): ProviderPriceEstimate | undefined;
   persistentDiskPriceEstimate(
     hostCatalog: HostCatalog | undefined,
     selection: ProviderSelection,

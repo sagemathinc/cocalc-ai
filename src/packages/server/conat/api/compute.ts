@@ -163,7 +163,9 @@ import {
   hyperstackCatalogMachines,
   hyperstackHostCatalog,
   loadHyperstackMachines,
+  loadHyperstackPriceIndex,
 } from "@cocalc/server/compute/providers/hyperstack-catalog";
+import { hyperstackVolumeUsdPerHour } from "@cocalc/server/compute/providers/hyperstack-pricing";
 
 import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
@@ -790,7 +792,12 @@ const COMPUTE_MACHINE_CATALOGS: Record<
         "hyperstack",
         await getServerSettings(),
       );
-      return hyperstackHostCatalog(machines, surcharge);
+      const prices = await loadHyperstackPriceIndex();
+      return hyperstackHostCatalog(
+        machines,
+        surcharge,
+        prices ? hyperstackVolumeUsdPerHour(1, prices) : undefined,
+      );
     },
     defaults: (catalog) => {
       const machines = hyperstackCatalogMachines(catalog);

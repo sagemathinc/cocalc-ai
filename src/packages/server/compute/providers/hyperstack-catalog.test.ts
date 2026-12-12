@@ -157,4 +157,16 @@ describe("loadHyperstackMachines", () => {
     await expect(loadHyperstackMachines()).resolves.toEqual([]);
     expect(mockGetFlavors).toHaveBeenCalled();
   });
+
+  it("carries the /home volume price, surcharged, when known", () => {
+      const machines: any[] = [];
+    const catalog = hyperstackHostCatalog(machines, 0.25, 0.0001);
+    const volume = catalog.entries.find((e) => e.kind === "volume_price");
+    expect(volume?.payload.customer_usd_per_gb_hour).toBeCloseTo(0.000125, 10);
+    expect(
+      hyperstackHostCatalog(machines, 0.25).entries.some(
+        (e) => e.kind === "volume_price",
+      ),
+    ).toBe(false);
+  });
 });
