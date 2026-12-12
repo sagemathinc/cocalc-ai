@@ -1587,10 +1587,7 @@ async function handleProvision(row: any) {
     const observedAtDone = new Date();
     nextMetadata = setRuntimeObservedAt(nextMetadata, observedAtDone);
     nextStatus = waitedStatus ?? "starting";
-  } else if (
-    (providerId === "nebius" || providerId === "hyperstack") &&
-    runtime?.instance_id
-  ) {
+  } else if (providerId === "nebius" && runtime?.instance_id) {
     await updateHostRow(row.id, {
       status: "starting",
       last_seen: null,
@@ -1762,16 +1759,6 @@ async function handleStart(row: any) {
             | undefined;
           if (runtimeMeta?.diskIds?.data) {
             nextMachineMeta.data_disk_id = runtimeMeta.diskIds.data;
-          }
-        } else if (providerId === "hyperstack") {
-          const runtimeMeta = runtime.metadata as
-            | { data_volume_id?: number; data_volume_name?: string }
-            | undefined;
-          if (runtimeMeta?.data_volume_id) {
-            nextMachineMeta.data_volume_id = runtimeMeta.data_volume_id;
-          }
-          if (runtimeMeta?.data_volume_name) {
-            nextMachineMeta.data_volume_name = runtimeMeta.data_volume_name;
           }
         }
         nextMachine.metadata = nextMachineMeta;
@@ -2520,7 +2507,7 @@ async function handleStart(row: any) {
         // Stopping can release the address: content origins go first.
         await releaseHostContentDns(row);
         await entry.provider.stopHost(runtimeForStart, creds);
-        if (providerId === "gcp" || providerId === "hyperstack") {
+        if (providerId === "gcp") {
           await waitForProviderStatus({
             entry,
             creds,
@@ -2762,11 +2749,7 @@ async function handleStart(row: any) {
       | "stopped"
       | "error"
       | undefined;
-    if (
-      providerId === "gcp" ||
-      providerId === "nebius" ||
-      providerId === "hyperstack"
-    ) {
+    if (providerId === "gcp" || providerId === "nebius") {
       statusAfterStart = await waitForProviderStatus({
         entry,
         creds,
@@ -2992,7 +2975,7 @@ async function handleStop(row: any) {
     }
     supportsStop = entry.capabilities.supportsStop;
     await entry.provider.stopHost(runtime, creds);
-    if (providerId === "nebius" || providerId === "hyperstack") {
+    if (providerId === "nebius") {
       const waitedStatus = await waitForProviderStatus({
         entry,
         creds,
@@ -3012,31 +2995,7 @@ async function handleStop(row: any) {
       stopConfirmed = waitedStatus === "off" || waitedStatus === "stopped";
     }
   }
-  if (providerId === "hyperstack") {
-    if (!stopConfirmed) {
-      await bumpReconcile(providerId, DEFAULT_INTERVALS.running_ms);
-      return;
-    }
-    if (!(await hasCloudflareTunnel()) && (await hasDns())) {
-      await deleteHostDns({
-        record_id: row.metadata?.dns?.record_id,
-        name: row.metadata?.dns?.name,
-      });
-    }
-    const nextMetadata = {
-      ...(row.metadata ?? {}),
-    };
-    delete nextMetadata.runtime;
-    delete nextMetadata.dns;
-    delete nextMetadata.cloudflare_tunnel;
-    await updateHostRow(row.id, {
-      metadata: nextMetadata,
-      status: "off",
-      public_url: null,
-      internal_url: null,
-      last_seen: null,
-    });
-  } else if (providerId === "lambda") {
+  if (providerId === "lambda") {
     const { entry, creds } = await getProviderContext(providerId, {
       region: row.region,
     });

@@ -1,6 +1,5 @@
 export type HostProvider =
   | "gcp"
-  | "hyperstack"
   | "lambda"
   | "nebius"
   | "self-host"
