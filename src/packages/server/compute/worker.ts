@@ -101,6 +101,7 @@ import { isComputeVmV2, isComputeVolumeV2 } from "./contract";
 import { getComputeProviderAdapter } from "./providers";
 import {
   assertStoppedVmChangeSupported,
+  INCOMPLETE_STOP_ERROR,
   INCOMPLETE_STOP_RETRY_LIMIT,
   incompleteStopAttempts,
   incompleteStopDecision,
@@ -3024,6 +3025,10 @@ async function reconcile(vm: ComputeVmRow) {
       await updateComputeVmProviderObservation(vm.id, {
         incomplete_stop_attempts: 0,
       });
+    }
+    if (vm.error === INCOMPLETE_STOP_ERROR) {
+      // the provider finished the stop after all
+      vm = (await updateComputeVm(vm.id, { error: null })) ?? vm;
     }
     if (vm.public_address_id || vm.dns_record_id || vm.public_ip) {
       vm = await releaseVmNetwork(vm);

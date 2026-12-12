@@ -101,6 +101,10 @@ export function providerStopIncomplete(
 
 export const INCOMPLETE_STOP_RETRY_LIMIT = 3;
 
+/** Set on a VM whose stop is still incomplete after the retries; cleared
+ * once the provider reports the stop completed. */
+export const INCOMPLETE_STOP_ERROR = `the provider left this VM's instance running resources after stopping it, and ${INCOMPLETE_STOP_RETRY_LIMIT} further stops did not finish; it may still be billed in full`;
+
 export function incompleteStopAttempts(vm: {
   metadata?: { provider_observation?: { incomplete_stop_attempts?: unknown } };
 }): number {
@@ -119,6 +123,6 @@ export function incompleteStopDecision(
   }
   return {
     action: "give-up",
-    error: `the provider left this VM's instance running resources after stopping it, and ${INCOMPLETE_STOP_RETRY_LIMIT} further stops did not finish; it may still be billed in full`,
+    error: INCOMPLETE_STOP_ERROR,
   };
 }

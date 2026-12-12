@@ -17,8 +17,10 @@ export type ManagedComputeProviderId =
   (typeof MANAGED_COMPUTE_PROVIDER_IDS)[number];
 
 /** "in-place": the provider changes the stopped instance.
- * "replace-instance": the stopped instance is deleted and the next start
- * provisions a new one; disks and address are kept.
+ * "replace-instance": the next start provisions a new instance; disks and
+ *   address are kept. Requires stopKeepsInstance false: nothing deletes a
+ *   kept instance when the change is made, so a start would boot the old
+ *   machine or pricing while billing the new one.
  * "unsupported": the API rejects the change. */
 export type ComputeProviderChangeMode =
   | "in-place"

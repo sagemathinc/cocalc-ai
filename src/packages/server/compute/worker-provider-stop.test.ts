@@ -76,7 +76,10 @@ jest.mock("./provider", () => ({
 }));
 
 import { handleComputeWork } from "./worker";
-import { INCOMPLETE_STOP_RETRY_LIMIT } from "./provider-change-modes";
+import {
+  INCOMPLETE_STOP_ERROR,
+  INCOMPLETE_STOP_RETRY_LIMIT,
+} from "./provider-change-modes";
 
 function gcpVm(overrides: any = {}) {
   return {
@@ -211,5 +214,27 @@ describe("an incomplete provider stop", () => {
     await expect(work("reconcile")).rejects.toThrow(ACCESS_SYNC_REACHED);
     expect(stopProviderComputeVm).not.toHaveBeenCalled();
     expect(observations).toContainEqual({ incomplete_stop_attempts: 0 });
+  });
+
+  it("clears the give-up error once the provider finishes the stop", async () => {
+    vmRow = gcpVm({
+      error: INCOMPLETE_STOP_ERROR,
+      metadata: {
+        provider_observation: {
+          incomplete_stop_attempts: INCOMPLETE_STOP_RETRY_LIMIT,
+        },
+      },
+    });
+    inspectProviderComputeVm.mockResolvedValue(observedStopped());
+    await expect(work("reconcile")).rejects.toThrow(ACCESS_SYNC_REACHED);
+    expect(vmRow.error).toBeNull();
+    expect(observations).toContainEqual({ incomplete_stop_attempts: 0 });
+  });
+
+  it("(control) leaves any other error on a stopped VM", async () => {
+    vmRow = gcpVm({ error: "something else went wrong" });
+    inspectProviderComputeVm.mockResolvedValue(observedStopped());
+    await expect(work("reconcile")).rejects.toThrow(ACCESS_SYNC_REACHED);
+    expect(vmRow.error).toBe("something else went wrong");
   });
 });
