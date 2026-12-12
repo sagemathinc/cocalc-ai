@@ -66,6 +66,10 @@ export interface ManagedComputeProviderCapabilities {
   /** Until the provider assigns an instance id, the instance name is stored
    * as a provisional id. */
   provisionalInstanceIds: boolean;
+  /** The SSH identity the worker uses to reach the VM. "bay": the bay's
+   * host-owner key. "per-vm": a key pair per VM, stored encrypted in the
+   * owning bay's database (server/compute/vm-ssh-identity.ts). */
+  controllerSshIdentity: "bay" | "per-vm";
 }
 
 export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
@@ -90,6 +94,7 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     machineTypeChangeInPlace: true,
     sshKeySync: "metadata",
     provisionalInstanceIds: false,
+    controllerSshIdentity: "bay",
   },
   nebius: {
     label: "Nebius",
@@ -111,6 +116,7 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     machineTypeChangeInPlace: false,
     sshKeySync: "ssh",
     provisionalInstanceIds: true,
+    controllerSshIdentity: "bay",
   },
 };
 
