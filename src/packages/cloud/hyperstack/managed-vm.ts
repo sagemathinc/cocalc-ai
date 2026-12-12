@@ -18,9 +18,14 @@
 //
 // The API client is configured once per process with the site's Hyperstack
 // API key; names come from creds.prefix, never from the client's global
-// prefix. Live checks (Dec 12 2026) behind this: an attach returns the
-// volume's /dev/disk/by-id path; a volume is "reserved" for about a minute
-// after a detach or VM delete; volumes can't be resized.
+// prefix. Live checks (Dec 12 2026) behind this:
+// - an attach returns the volume's /dev/disk/by-id path, and the same path
+//   on every later attach (to any VM); the volume API never exposes it;
+// - deleting a VM with a volume still attached does NOT delete the volume:
+//   it went in-use -> reserved (about 3 minutes) -> available, and its data
+//   read back intact on a new VM. Detaching first is still the rule here;
+// - a volume is "reserved" for about a minute after a detach;
+// - volumes can't be resized (no resize/extend endpoint).
 
 import { generateKeyPairSync } from "node:crypto";
 import getLogger from "@cocalc/backend/logger";
