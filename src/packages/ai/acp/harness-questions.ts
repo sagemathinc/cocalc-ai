@@ -20,12 +20,23 @@ function keys(value: Record<string, unknown>, allowed: string[]) {
 
 const SECRET_WARNING = "Do not enter passwords, tokens or other secrets.";
 
+/**
+ * What an agent's question tool returns at once. Questions never block a
+ * turn: CoCalc shows the question to the person, and their answer arrives
+ * later as a new message in the conversation (or as guidance, if the asking
+ * turn is still running). The agent must neither wait nor assume an answer.
+ */
+export const QUESTION_POSTED_NOTICE =
+  "Not answered yet. CoCalc has shown your question to the person, and you will not get the answer here: it arrives later as a new message in this conversation (or as guidance, if this turn is still running). Do not wait for it and do not assume an answer. Continue with work that does not depend on it, or end your turn if nothing else can be done; the answer will start a new turn.";
+
 type HarnessQuestionForm = {
   sessionId: string;
   questions: AcpAttentionQuestion[];
   response: (
     answers: Record<string, { answers: string[] }>,
   ) => CreateElicitationResponse;
+  /** The immediate reply once the question is posted (see QUESTION_POSTED_NOTICE). */
+  posted: () => CreateElicitationResponse;
 };
 
 // Claude Code's AskUserQuestion, as its ACP adapter asks it: per question a
@@ -178,6 +189,19 @@ function askUserQuestionForm(
       if (!Object.keys(content).length) return { action: "decline" };
       return { action: "accept", content };
     },
+    posted() {
+      // The adapter hands each question's Other text to the model as its
+      // answer, so the notice is what the agent reads. Without Other fields
+      // (not how Claude Code asks), the agent is told it was skipped.
+      const content = Object.fromEntries(
+        fields.flatMap(({ customId }) =>
+          customId ? [[customId, QUESTION_POSTED_NOTICE]] : [],
+        ),
+      );
+      return Object.keys(content).length
+        ? { action: "accept", content }
+        : { action: "decline" };
+    },
   };
 }
 
@@ -308,5 +332,8 @@ export function harnessQuestionForm(input: unknown): HarnessQuestionForm {
         content: Object.fromEntries(ids.map((id, i) => [id, values[i]!])),
       };
     },
+    // A generic form's fields are a tool's input, not free text: decline it
+    // now; the person's answer still arrives as a new message.
+    posted: () => ({ action: "decline" }),
   };
 }

@@ -168,11 +168,10 @@ export type HarnessLauncher = (
   binding: HarnessBinding,
   sessionId?: string,
 ) => Promise<HarnessProcess>;
+/** Posts the agent's questions to the person; it never waits for answers. */
 export type HarnessQuestionHandler = (
   questions: AcpAttentionQuestion[],
-  signal: AbortSignal,
-  validate: (answers: Record<string, { answers: string[] }>) => void,
-) => Promise<Record<string, { answers: string[] }>>;
+) => Promise<void>;
 export type HarnessEvent =
   | { type: "message" | "thinking"; text: string; messageId?: string }
   | { type: "update"; update: SessionNotification["update"] }
@@ -379,7 +378,6 @@ export class AcpHarnessClient {
   private info!: InitializeResponse;
   private shutdown?: Promise<void>;
   private cancelTimer?: ReturnType<typeof setTimeout>;
-  private questionAbort?: AbortController;
   private readonly binding: HarnessBinding;
   private readonly timeoutMs: number;
   /**
@@ -1123,7 +1121,6 @@ export class AcpHarnessClient {
       if (this.cancelTimer) clearTimeout(this.cancelTimer);
       this.cancelTimer = undefined;
       this.active = false;
-      this.questionAbort?.abort();
       this.listener = undefined;
     }
   }
@@ -1375,16 +1372,13 @@ export class AcpHarnessClient {
     return { outcome: { outcome: "selected", optionId: option.optionId } };
   }
 
+  // Questions never block the turn: the handler posts them to the person
+  // and the agent gets QUESTION_POSTED_NOTICE at once. The person's answer
+  // arrives later as a new message (or as guidance to a running turn).
   private async question(
     request: CreateElicitationRequest,
   ): Promise<CreateElicitationResponse> {
-    if (
-      !this.questionHandler ||
-      !this.active ||
-      this.canceled ||
-      this.disposed ||
-      this.questionAbort
-    )
+    if (!this.questionHandler || !this.active || this.canceled || this.disposed)
       throw new HarnessError(
         "unsupported",
         "ACP task questions are unavailable",
@@ -1392,44 +1386,21 @@ export class AcpHarnessClient {
     const form = harnessQuestionForm(request);
     if (form.sessionId !== this.session?.sessionId)
       throw new HarnessError("rejected", "ACP question has wrong session");
-    const controller = new AbortController();
-    this.questionAbort = controller;
-    let onAbort: () => void = () => {};
     try {
-      const cancelled = new Promise<undefined>((resolve) => {
-        onAbort = () => resolve(undefined);
-        controller.signal.addEventListener("abort", onAbort, { once: true });
-      });
-      const answers = await Promise.race([
-        this.questionHandler(form.questions, controller.signal, form.response),
-        cancelled,
-      ]);
-      if (
-        !answers ||
-        controller.signal.aborted ||
-        !this.active ||
-        this.canceled ||
-        this.disposed
-      )
-        return { action: "cancel" };
-      return form.response(answers);
+      await this.questionHandler(form.questions);
     } catch {
-      if (controller.signal.aborted) return { action: "cancel" };
       throw new HarnessError(
         "rejected",
-        "ACP task question could not be completed",
+        "ACP task question could not be posted",
       );
-    } finally {
-      controller.signal.removeEventListener("abort", onAbort);
-      if (this.questionAbort === controller) this.questionAbort = undefined;
     }
+    return form.posted();
   }
 
   async cancel(): Promise<void> {
     if (!this.active || !this.session) return;
     this.canceled = true;
     this.finishAuthWait?.();
-    this.questionAbort?.abort();
     this.cancelTimer ??= setTimeout(
       () => this.fail(Error("ACP cancellation was not confirmed")),
       this.timeoutMs,
@@ -1451,7 +1422,6 @@ export class AcpHarnessClient {
     this.stderrDiagnostics.seal();
     this.disposed = true;
     this.finishAuthWait?.();
-    this.questionAbort?.abort();
     if (this.cancelTimer) clearTimeout(this.cancelTimer);
     this.process.stdin.destroy();
     this.process.stdout.destroy();
