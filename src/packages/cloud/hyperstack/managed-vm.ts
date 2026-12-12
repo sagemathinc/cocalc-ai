@@ -5,17 +5,22 @@
 
 // Hyperstack as a managed compute VM provider ("Virtual Machines"). A
 // managed VM is a stock Ubuntu (+CUDA) instance with only tcp 22 and 443
-// open, and a stop hibernates it: HIBERNATED bills only the root disk, while
-// SHUTOFF is billed in full and so is reported as an incomplete stop.
+// open. Stopping a VM deletes its instance: the boot disk goes with it, and
+// /home lives on a network volume that is attached to the next instance
+// (design v3; William, Dec 11 2026). So any instance that still exists while
+// the VM should be stopped (SHUTOFF, or HIBERNATED from the console) is an
+// incomplete stop, which the worker completes by stopping (deleting) it.
 //
-// create and stop return as soon as Hyperstack accepted the request, and the
-// compute worker's observation pass sees the VM reach ACTIVE with an
-// address, or HIBERNATED. start waits (bounded) for ACTIVE to attach an
-// address, and delete waits (bounded) until the VM is gone.
+// A VM is never deleted with a volume attached: every volume is detached,
+// and confirmed free, before the instance is deleted, so a /home volume can't
+// be lost with its VM. Every wait is bounded; on timeout a call throws and
+// the worker retries it.
 //
 // The API client is configured once per process with the site's Hyperstack
 // API key; names come from creds.prefix, never from the client's global
-// prefix.
+// prefix. Live checks (Dec 12 2026) behind this: an attach returns the
+// volume's /dev/disk/by-id path; a volume is "reserved" for about a minute
+// after a detach or VM delete; volumes can't be resized.
 
 import { generateKeyPairSync } from "node:crypto";
 import getLogger from "@cocalc/backend/logger";
@@ -26,6 +31,7 @@ import type {
   Region,
   SecurityRule,
   VirtualMachine,
+  VolumeDetails,
 } from "@cocalc/util/compute/cloud/hyperstack/api-types";
 import type {
   CloudProvider,
@@ -36,12 +42,16 @@ import type {
 import {
   attachPublicIP,
   createVirtualMachines,
+  attachVolume,
+  createVolume,
   deleteVirtualMachine,
+  deleteVolume,
+  detachVolume,
   getImages,
   getKeyPairs,
   getVirtualMachine,
   getVirtualMachines,
-  hibernateVirtualMachine,
+  getVolumes,
   importKeyPair,
   restoreHibernatedVirtualMachine,
   startVirtualMachine,
@@ -74,6 +84,9 @@ export const HYPERSTACK_MANAGED_VM_INGRESS: readonly SecurityRule[] = [
 ];
 
 export const HYPERSTACK_MANAGED_VM_DELETE_WAIT_MS = 3 * 60 * 1000;
+// A volume is "reserved" for about a minute after a detach or a VM delete.
+export const HYPERSTACK_MANAGED_VOLUME_WAIT_MS = 5 * 60 * 1000;
+const VOLUME_POLL_MS = 5000;
 // Restores took 1.7 minutes in one region and over 20 in another (live,
 // Dec 2026); a start that takes longer fails and is retried.
 export const HYPERSTACK_MANAGED_VM_START_WAIT_MS = 15 * 60 * 1000;
@@ -134,9 +147,9 @@ export function hyperstackManagedStatus(
         ? result("running")
         : result("starting");
     case "HIBERNATED":
-      return result("stopped");
     case "SHUTOFF":
-      // shut off but not hibernated: still billed in full
+      // A stop deletes the instance; one that still exists is still billed
+      // (in full when SHUTOFF, for its disk when HIBERNATED).
       return result("stopped", raw, true);
     case "HIBERNATING":
       return result("stopped", "STOPPING");
@@ -248,6 +261,89 @@ async function waitForActive(id: number): Promise<VirtualMachine | undefined> {
   }
 }
 
+async function getVolumeOrUndefined(
+  id: number,
+): Promise<VolumeDetails | undefined> {
+  return (await getVolumes(false)).find((v) => v.id === id);
+}
+
+async function findVolumeByName(
+  name: string,
+): Promise<VolumeDetails | undefined> {
+  return (await getVolumes(false)).find((v) => v.name === name);
+}
+
+function isFree(volume: VolumeDetails | undefined): boolean {
+  return `${volume?.status ?? ""}`.toLowerCase() === "available";
+}
+
+async function waitForVolume(
+  id: number,
+  done: (volume: VolumeDetails | undefined) => boolean,
+  what: string,
+): Promise<VolumeDetails | undefined> {
+  const deadline = Date.now() + HYPERSTACK_MANAGED_VOLUME_WAIT_MS;
+  for (;;) {
+    const volume = await getVolumeOrUndefined(id);
+    if (done(volume)) return volume;
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Hyperstack volume ${id} is not ${what} (status ${volume?.status ?? "missing"})`,
+      );
+    }
+    await delay(VOLUME_POLL_MS);
+  }
+}
+
+/** Detach the volumes and confirm each is free; throws (without deleting
+ * anything) if a volume stays attached. */
+async function detachAndConfirm(
+  instanceId: number,
+  volumeIds: number[],
+): Promise<void> {
+  for (const volumeId of volumeIds) {
+    const volume = await getVolumeOrUndefined(volumeId);
+    if (!volume || isFree(volume)) continue;
+    if (volume.status === "in-use") {
+      try {
+        await detachVolume({
+          virtual_machine_id: instanceId,
+          volume_ids: [volumeId],
+        });
+      } catch (err) {
+        if (!isHyperstackNotFound(err)) throw err;
+      }
+    }
+    await waitForVolume(volumeId, (v) => !v || isFree(v), "detached");
+  }
+}
+
+/** Delete an instance, never with a volume attached. */
+async function removeInstance(id: number): Promise<void> {
+  const vm = await getVmOrUndefined(id);
+  if (!vm) return;
+  if (`${vm.status ?? ""}`.toUpperCase() !== "DELETING") {
+    const volumeIds = (vm.volume_attachments ?? [])
+      .map((a: any) => Number(a?.volume?.id))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    // throws, leaving the instance, if a volume can't be confirmed detached
+    await detachAndConfirm(id, volumeIds);
+    try {
+      await deleteVirtualMachine(id);
+    } catch (err) {
+      if (isHyperstackNotFound(err)) return;
+      throw err;
+    }
+  }
+  const deadline = Date.now() + HYPERSTACK_MANAGED_VM_DELETE_WAIT_MS;
+  while (Date.now() < deadline) {
+    if (!(await getVmOrUndefined(id))) return;
+    await delay(DELETE_POLL_MS);
+  }
+  // the work is retried; a later pass sees the VM gone
+  throw new Error(`Hyperstack VM ${id} is still being deleted`);
+}
+
 export class HyperstackManagedVmCloud implements CloudProvider {
   async createHost(
     spec: HostSpec,
@@ -350,17 +446,13 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     }
   }
 
+  /** Stop = delete the instance, after detaching its volumes. */
   async stopHost(
     runtime: HostRuntime,
     creds: HyperstackManagedVmCreds,
   ): Promise<void> {
     useApiKey(creds);
-    const id = parseInstanceId(runtime.instance_id);
-    const vm = await getVmOrUndefined(id);
-    if (!vm) return;
-    const status = `${vm.status ?? ""}`.toUpperCase();
-    if (["HIBERNATED", "HIBERNATING", "DELETING"].includes(status)) return;
-    await hibernateVirtualMachine(id);
+    await removeInstance(parseInstanceId(runtime.instance_id));
   }
 
   async deleteHost(
@@ -368,24 +460,103 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     creds: HyperstackManagedVmCreds,
   ): Promise<void> {
     useApiKey(creds);
-    const id = parseInstanceId(runtime.instance_id);
-    const vm = await getVmOrUndefined(id);
-    if (!vm) return;
-    if (`${vm.status ?? ""}`.toUpperCase() !== "DELETING") {
-      try {
-        await deleteVirtualMachine(id);
-      } catch (err) {
-        if (isHyperstackNotFound(err)) return;
-        throw err;
-      }
+    await removeInstance(parseInstanceId(runtime.instance_id));
+  }
+
+  /** A volume in this deployment's environment for the region. */
+  async createVolume(
+    opts: { name: string; size_gb: number; region: string },
+    creds: HyperstackManagedVmCreds,
+  ): Promise<VolumeDetails> {
+    useApiKey(creds);
+    const existing = await findVolumeByName(opts.name);
+    if (existing) return existing;
+    const environment_name = hyperstackManagedEnvironmentName(
+      creds.prefix,
+      opts.region,
+    );
+    await ensureEnvironmentNamed(environment_name, opts.region);
+    try {
+      return await createVolume({
+        name: opts.name,
+        size: opts.size_gb,
+        environment_name,
+      });
+    } catch (err) {
+      if (!isAlreadyExists(err)) throw err;
+      const created = await findVolumeByName(opts.name);
+      if (!created) throw err;
+      return created;
     }
-    const deadline = Date.now() + HYPERSTACK_MANAGED_VM_DELETE_WAIT_MS;
-    while (Date.now() < deadline) {
-      if (!(await getVmOrUndefined(id))) return;
-      await delay(DELETE_POLL_MS);
+  }
+
+  async getVolume(
+    volumeId: number,
+    creds: HyperstackManagedVmCreds,
+  ): Promise<VolumeDetails | undefined> {
+    useApiKey(creds);
+    return await getVolumeOrUndefined(volumeId);
+  }
+
+  /** Attach a volume; returns the /dev/disk/by-id path Hyperstack reports,
+   * the only place that path is exposed (it stays the same for later
+   * attaches of the volume). */
+  async attachVolume(
+    opts: { instance_id: string; volume_id: number },
+    creds: HyperstackManagedVmCreds,
+  ): Promise<{ device?: string }> {
+    useApiKey(creds);
+    const instanceId = parseInstanceId(opts.instance_id);
+    const attached = (
+      await getVmOrUndefined(instanceId)
+    )?.volume_attachments?.find(
+      (a: any) => Number(a?.volume?.id) === opts.volume_id,
+    ) as any;
+    if (attached?.device) return { device: attached.device };
+    await waitForVolume(opts.volume_id, (v) => isFree(v), "free to attach");
+    const result: any[] = await attachVolume({
+      virtual_machine_id: instanceId,
+      volume_ids: [opts.volume_id],
+    });
+    await waitForVolume(
+      opts.volume_id,
+      (v) => v?.status === "in-use",
+      "attached",
+    );
+    const device = result?.find(
+      (a) => Number(a?.volume_id) === opts.volume_id,
+    )?.device;
+    return {
+      device: typeof device === "string" && device ? device : undefined,
+    };
+  }
+
+  async detachVolume(
+    opts: { instance_id: string; volume_id: number },
+    creds: HyperstackManagedVmCreds,
+  ): Promise<void> {
+    useApiKey(creds);
+    await detachAndConfirm(parseInstanceId(opts.instance_id), [opts.volume_id]);
+  }
+
+  /** Delete a volume (it must be detached); "reserved" is waited out, at
+   * most HYPERSTACK_MANAGED_VOLUME_WAIT_MS. */
+  async deleteVolume(
+    volumeId: number,
+    creds: HyperstackManagedVmCreds,
+  ): Promise<void> {
+    useApiKey(creds);
+    const volume = await getVolumeOrUndefined(volumeId);
+    if (!volume) return;
+    if (volume.status === "in-use") {
+      throw new Error(`Hyperstack volume ${volumeId} is still attached`);
     }
-    // the work is retried; a later pass sees the VM gone
-    throw new Error(`Hyperstack VM ${id} is still being deleted`);
+    await waitForVolume(volumeId, (v) => !v || isFree(v), "free to delete");
+    try {
+      await deleteVolume(volumeId);
+    } catch (err) {
+      if (!isHyperstackNotFound(err)) throw err;
+    }
   }
 
   async resizeDisk(): Promise<void> {
