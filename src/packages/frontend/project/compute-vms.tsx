@@ -46,7 +46,12 @@ import {
   FreshAuthModal,
   useFreshAuthAction,
 } from "@cocalc/frontend/auth/fresh-auth";
-import { CopyToClipBoard, Icon, TimeAgo } from "@cocalc/frontend/components";
+import {
+  CopyToClipBoard,
+  Icon,
+  TimeAgo,
+  Tooltip,
+} from "@cocalc/frontend/components";
 import { openAppDocs, openProjectDocs } from "@cocalc/frontend/docs/navigation";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { mapCountryRegionToR2Region } from "@cocalc/util/consts";
@@ -2328,7 +2333,7 @@ export function VolumeEnlargeButton({
   const unknown = findComputeVmProviderUi(volume.provider) == null;
   const noResize = volumeResizeNote(volume.provider);
   const reason = unknown ? UNKNOWN_PROVIDER_ACTION_REASON : noResize;
-  return (
+  const button = (
     <Button
       size="small"
       disabled={
@@ -2337,12 +2342,18 @@ export function VolumeEnlargeButton({
         unknown ||
         noResize != null
       }
-      title={reason}
       aria-label={reason ? `Enlarge ${volume.name}: ${reason}` : undefined}
       onClick={onClick}
     >
       Enlarge
     </Button>
+  );
+  if (!reason) return button;
+  // a disabled button gets no pointer events: the wrapper shows the reason
+  return (
+    <Tooltip title={reason}>
+      <span style={{ display: "inline-block" }}>{button}</span>
+    </Tooltip>
   );
 }
 

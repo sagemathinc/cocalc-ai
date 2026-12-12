@@ -8,7 +8,7 @@
 // stop that keeps only /home (so the stopped price is the volume's).
 
 import "@testing-library/jest-dom";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
 import { catalog as baseCatalog } from "@cocalc/frontend/course/test/course-vm-template-fixture";
 import { VmCreateModal, VolumeEnlargeButton } from "../compute-vms";
@@ -297,6 +297,19 @@ describe("the Enlarge action", () => {
       name: "Enlarge home: Volumes from Hyperstack can't be enlarged later; choose the size you need.",
     });
     expect(button).toBeDisabled();
+  });
+
+  it("shows its reason on hover, although it is disabled", async () => {
+    render(
+      <VolumeEnlargeButton volume={volume("hyperstack")} onClick={jest.fn()} />,
+    );
+    const button = screen.getByRole("button", { name: /^Enlarge home:/ });
+    fireEvent.mouseEnter(button.parentElement!);
+    expect(
+      await screen.findByText(
+        "Volumes from Hyperstack can't be enlarged later; choose the size you need.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("(control) is enabled for GCP volumes", () => {
