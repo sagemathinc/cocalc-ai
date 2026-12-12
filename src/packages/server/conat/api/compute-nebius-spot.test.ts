@@ -22,6 +22,20 @@ const quote = jest.fn(async () => ({
   quoted_at: "2026-11-06T00:00:00.000Z",
 }));
 
+// Capability overrides for the change-mode tests below; empty for the rest,
+// which therefore check today's Nebius behaviour.
+let capabilityOverrides: Record<string, unknown> = {};
+let maxBootDiskGb = 1000;
+jest.mock("@cocalc/util/compute-vm-providers", () => {
+  const actual = jest.requireActual("@cocalc/util/compute-vm-providers");
+  return {
+    ...actual,
+    getManagedComputeProviderCapabilities: (id: any) => ({
+      ...actual.getManagedComputeProviderCapabilities(id),
+      ...capabilityOverrides,
+    }),
+  };
+});
 jest.mock("@cocalc/util/consts/nebius-spot", () => ({
   ...jest.requireActual("@cocalc/util/consts/nebius-spot"),
   NEBIUS_SPOT_OFFERED: true,
@@ -62,7 +76,7 @@ jest.mock("@cocalc/server/compute/config", () => ({
   ...jest.requireActual("@cocalc/server/compute/config"),
   getComputeVmConfig: async () => ({
     max_ttl_minutes: 1440,
-    max_boot_disk_gb: 1000,
+    max_boot_disk_gb: maxBootDiskGb,
     max_active_per_account: 10,
     max_active_total: 100,
     environment: "test",
@@ -348,5 +362,103 @@ describe("compute API Nebius Spot entry points (#684)", () => {
     expect(quote).not.toHaveBeenCalled();
     const patch = (updateComputeVm.mock.calls[0] as any)[1];
     expect(patch.metadata.billing.nebius_spot).toBeUndefined();
+  });
+});
+
+describe("compute API provider change modes", () => {
+  beforeEach(() => {
+    insertComputeVm.mockClear();
+    updateComputeVm.mockClear();
+    quote.mockClear();
+  });
+  afterEach(() => {
+    capabilityOverrides = {};
+    maxBootDiskGb = 1000;
+  });
+
+  it("setVmMachineType rejects an unsupported machine-type change", async () => {
+    capabilityOverrides = { machineTypeChange: "unsupported" };
+    ownedVm = stoppedVm({ machine_type: "1gpu-32vcpu-400gb" });
+    await expect(
+      setVmMachineType({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        machine_type: "1gpu-16vcpu-200gb",
+        idempotency_key: "machine-unsupported",
+      } as any),
+    ).rejects.toThrow("Nebius VMs cannot change their machine type");
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("(control) an unchanged machine type is not a change", async () => {
+    capabilityOverrides = { machineTypeChange: "unsupported" };
+    ownedVm = stoppedVm();
+    await expect(
+      setVmMachineType({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        machine_type: ownedVm.machine_type,
+        idempotency_key: "machine-same",
+      } as any),
+    ).resolves.toBeDefined();
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("setVmPricingModel rejects an unsupported pricing change", async () => {
+    capabilityOverrides = { pricingModelChange: "unsupported" };
+    ownedVm = stoppedVm();
+    await expect(
+      setVmPricingModel({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        pricing_model: "spot",
+        idempotency_key: "pricing-unsupported",
+      } as any),
+    ).rejects.toThrow("Nebius VMs cannot change their pricing model");
+    expect(updateComputeVm).not.toHaveBeenCalled();
+    expect(quote).not.toHaveBeenCalled();
+  });
+
+  it("createVm never allows Standard fallback without pricing changes", async () => {
+    capabilityOverrides = { pricingModelChange: "unsupported" };
+    await expect(
+      createVm(createRequest({ allow_on_demand_fallback: true })),
+    ).rejects.toThrow(STOP);
+    const row = (insertComputeVm.mock.calls[0] as any)[0];
+    expect(row.allow_on_demand_fallback).toBe(false);
+  });
+
+  it("(control) createVm keeps a requested Standard fallback", async () => {
+    await expect(
+      createVm(createRequest({ allow_on_demand_fallback: true })),
+    ).rejects.toThrow(STOP);
+    const row = (insertComputeVm.mock.calls[0] as any)[0];
+    expect(row.allow_on_demand_fallback).toBe(true);
+  });
+
+  it("a machine-fixed boot disk is exempt from max_boot_disk_gb", async () => {
+    capabilityOverrides = { bootDiskFixedByMachine: true };
+    maxBootDiskGb = 10; // below the machine's 20 GB disk
+    await expect(
+      createVm(createRequest({ pricing_model: "on_demand" })),
+    ).rejects.toThrow(STOP);
+    const row = (insertComputeVm.mock.calls[0] as any)[0];
+    expect(row.boot_disk_gb).toBe(20);
+  });
+
+  it("(control) a chosen boot disk is limited by max_boot_disk_gb", async () => {
+    maxBootDiskGb = 10;
+    await expect(
+      createVm(createRequest({ pricing_model: "on_demand" })),
+    ).rejects.toThrow("boot_disk_gb must be an integer from 20 to 10");
+    expect(insertComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("a machine-fixed boot disk cannot be resized at creation", async () => {
+    capabilityOverrides = { bootDiskFixedByMachine: true };
+    await expect(
+      createVm(createRequest({ pricing_model: "on_demand", boot_disk_gb: 50 })),
+    ).rejects.toThrow("is fixed at 20 GB");
+    expect(insertComputeVm).not.toHaveBeenCalled();
   });
 });
