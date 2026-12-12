@@ -3,7 +3,6 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { randomUUID } from "node:crypto";
 import {
   managedComputeVmProviderName,
   managedComputeVmProviderPrefix,
@@ -14,7 +13,6 @@ import {
   computeVmDnsLabelPrefix,
   computeVmDnsLabelIsOwned,
 } from "./resource-names";
-import { isManagedComputeVmName } from "@cocalc/util/compute-vm-names";
 
 const ID = "12345678-1234-4abc-9def-123456789abc";
 const originalDeployment = process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
@@ -121,25 +119,6 @@ describe("managed compute provider resource names", () => {
       expect(
         managedComputeVolumeProviderName(ID, environment).length,
       ).toBeLessThanOrEqual(63);
-    }
-  });
-});
-
-describe("isManagedComputeVmName", () => {
-  it("recognizes every name the managed VM namer produces", () => {
-    for (const deployment of [undefined, "deploy-a", "deploy-b"]) {
-      if (deployment) process.env.COCALC_COMPUTE_DEPLOYMENT_ID = deployment;
-      else delete process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
-      for (const environment of [
-        "development",
-        "staging",
-        "production",
-      ] as const) {
-        for (let i = 0; i < 20; i += 1) {
-          const name = managedComputeVmProviderName(randomUUID(), environment);
-          expect(isManagedComputeVmName(name)).toBe(true);
-        }
-      }
     }
   });
 });

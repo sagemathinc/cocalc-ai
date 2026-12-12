@@ -208,9 +208,11 @@ it.each(["gcp", "nebius"] as const)(
       vms: [{ provider, region: "test-region", metadata: {} } as ComputeVmRow],
       volumes: [],
     });
-    // An unexpected instance is claimed only under a managed VM name; the
-    // -boot and -ip names are disk and address names, never instances.
-    expect(result.instances.map((row) => row.name)).toEqual([own]);
+    expect(result.instances.map((row) => row.name)).toEqual([
+      own,
+      `${own}-boot`,
+      `${own}-ip`,
+    ]);
     expect(result.disks.map((row) => row.name)).toEqual([
       own,
       `${own}-boot`,

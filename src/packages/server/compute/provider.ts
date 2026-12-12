@@ -7,7 +7,6 @@
 // delegated to the adapter from ./providers (see ./providers/types.ts); this
 // file must not branch on provider ids.
 
-import { isManagedComputeVmName } from "@cocalc/util/compute-vm-names";
 import type { HostRuntime, HostSpec, RemoteInstance } from "@cocalc/cloud";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -486,12 +485,9 @@ export async function listProviderComputeInventory(opts: {
       .map(({ public_address_id }) => public_address_id)
       .filter((id): id is string => !!id),
   );
-  // An unexpected instance is this deployment's only if it is named like a
-  // managed VM: a project host sharing the account never is.
   const includeVmName = (name?: string) =>
     expectedInstanceNames.has(`${name ?? ""}`) ||
-    (isManagedComputeVmName(name) &&
-      computeResourceIsOwned(name, config.environment));
+    computeResourceIsOwned(name, config.environment);
   const includeDiskName = (name?: string) =>
     expectedDiskNames.has(`${name ?? ""}`) ||
     computeResourceIsOwned(name, config.environment) ||
