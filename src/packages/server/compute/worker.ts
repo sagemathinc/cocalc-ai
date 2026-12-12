@@ -1831,9 +1831,12 @@ async function attachAndMountHomeVolume(
       "provisioning",
     );
   }
+  // the worker's heartbeat keeps the lease during the (bounded) mount wait;
+  // renewing here fails fast if it was lost meanwhile
   await observeVmPhase(vm, "mount_home", async () =>
     mountProviderComputeHomeVolume(vm, host, device),
   );
+  await renewCurrentComputeWorkLease();
 }
 
 async function waitForVolumeAttachment(
@@ -2532,6 +2535,8 @@ export function noCapacityMessage(
 }
 
 // No capacity: leave the VM stopped with a clear error, not a retry loop.
+// This deliberately overrides the user's desired "running": they decide
+// when to try again, or which other machine to choose.
 async function stopForNoCapacity(vm: ComputeVmRow, err: Error) {
   const next = (await updateComputeVm(vm.id, {
     state: "stopped",

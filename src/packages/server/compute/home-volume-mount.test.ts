@@ -25,7 +25,18 @@ import {
   attachProviderComputeHomeVolume,
   managedVmHomeMountScript,
   managedVmHomeMountSshArgs,
+  managedVmHomeSshKeysRestore,
 } from "./provider";
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const DEVICE = "/dev/disk/by-id/virtio-809f4224-1ec3-458c-9";
 const vm = { id: "v", provider: "gcp", region: "r" } as any;
@@ -73,9 +84,12 @@ describe("managedVmHomeMountScript", () => {
     expect(script).toContain("/home/user is already mounted from");
   });
 
-  it("keeps the SSH keys from the root disk", () => {
-    expect(script).toContain('cat /home/user/.ssh/authorized_keys >"$keys"');
-    expect(script).toContain('cat /home/user/.ssh/authorized_keys "$keys"');
+  it("replaces, never merges, the SSH keys in the mounted home", () => {
+    expect(script).toContain(managedVmHomeSshKeysRestore());
+    expect(script).not.toContain("!seen");
+    expect(script).not.toMatch(
+      /cat \/home\/user\/\.ssh\/authorized_keys "\$keys"/,
+    );
   });
 
   it("runs only as base64 through sudo bash", () => {
@@ -119,5 +133,63 @@ describe("attachProviderComputeHomeVolume", () => {
     await expect(attachProviderComputeHomeVolume(vm, volume)).rejects.toThrow(
       "invalid managed VM volume device path",
     );
+  });
+});
+
+describe("managedVmHomeSshKeysRestore (run in a sandbox)", () => {
+  // the snippet, pointed at a temporary directory and without chown
+  function run(dir: string, opts: { restoreScript?: boolean }) {
+    const restore = join(dir, "restore-keys");
+    if (opts.restoreScript) {
+      writeFileSync(
+        restore,
+        `#!/bin/bash\ncp ${dir}/authoritative ${dir}/home/.ssh/authorized_keys\n`,
+        { mode: 0o755 },
+      );
+    }
+    const snippet = managedVmHomeSshKeysRestore()
+      .replaceAll("/usr/local/sbin/cocalc-restore-managed-ssh-keys", restore)
+      .replaceAll("/home/user", `${dir}/home`)
+      .replaceAll(' -o "$user_uid" -g "$user_gid"', "");
+    return execFileSync("bash", ["-c", `set -euo pipefail\n${snippet}`], {
+      env: { ...process.env, keys: join(dir, "rootdisk-keys") },
+      stdio: "pipe",
+    });
+  }
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "home-keys-"));
+    mkdirSync(join(dir, "home", ".ssh"), { recursive: true });
+    // the persistent volume still holds a key revoked since the last start
+    writeFileSync(
+      join(dir, "home", ".ssh", "authorized_keys"),
+      "ssh-ed25519 AAAAstale revoked\nssh-ed25519 AAAAcurrent user\n",
+    );
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  const homeKeys = () =>
+    readFileSync(join(dir, "home", ".ssh", "authorized_keys"), "utf8");
+
+  it("installs the root disk's list, dropping a stale key", () => {
+    writeFileSync(
+      join(dir, "rootdisk-keys"),
+      "ssh-ed25519 AAAAcurrent user\nssh-ed25519 AAAAworker controller\n",
+    );
+    run(dir, {});
+    expect(homeKeys()).toBe(
+      "ssh-ed25519 AAAAcurrent user\nssh-ed25519 AAAAworker controller\n",
+    );
+  });
+
+  it("prefers the managed key restore when installed", () => {
+    writeFileSync(join(dir, "authoritative"), "ssh-ed25519 AAAAsynced\n");
+    writeFileSync(join(dir, "rootdisk-keys"), "ssh-ed25519 AAAAboot\n");
+    run(dir, { restoreScript: true });
+    expect(homeKeys()).toBe("ssh-ed25519 AAAAsynced\n");
+  });
+
+  it("fails rather than leave no keys", () => {
+    expect(() => run(dir, {})).toThrow();
+    expect(homeKeys()).toContain("AAAAstale");
   });
 });

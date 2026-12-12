@@ -260,8 +260,8 @@ export function assertManagedVmDevicePath(device: unknown): string {
 
 /** The /home mount as a standalone root script, for providers that attach
  * the volume after the instance runs ("after-create"): the bootstrap could
- * not know the device. The SSH keys installed on the root disk are kept by
- * merging them into the mounted home, so the controller and the user can
+ * not know the device. The mounted home then gets the authoritative SSH
+ * keys (managedVmHomeSshKeysRestore), so the controller and the user can
  * still log in. */
 export function managedVmHomeMountScript(device: string): string {
   return `#!/bin/bash
@@ -277,14 +277,29 @@ fi
 keys=$(mktemp)
 cat /home/user/.ssh/authorized_keys >"$keys" 2>/dev/null || true
 ${managedVmHomeVolumeSetup(device)}
-install -d -m 0700 -o "$user_uid" -g "$user_gid" /home/user/.ssh
-touch /home/user/.ssh/authorized_keys
-cat /home/user/.ssh/authorized_keys "$keys" | awk 'NF && !seen[$0]++' >/home/user/.ssh/authorized_keys.new
-mv /home/user/.ssh/authorized_keys.new /home/user/.ssh/authorized_keys
-chown "$user_uid:$user_gid" /home/user/.ssh/authorized_keys
-chmod 0600 /home/user/.ssh/authorized_keys
+${managedVmHomeSshKeysRestore()}
 rm -f "$keys"
 `;
+}
+
+/** After /home is mounted, its authorized_keys is REPLACED by the
+ * authoritative list, never merged: /home survives every stop, so a merge
+ * would keep a revoked key forever. The authoritative list is what the
+ * managed key sync maintains (cocalc-restore-managed-ssh-keys installs
+ * /var/lib/cocalc-managed-vm/authorized_keys), else the root disk's file the
+ * bootstrap wrote ($keys, copied before the mount). It includes the
+ * worker's own key, so the controller keeps access. Needs $keys, $user_uid
+ * and $user_gid. */
+export function managedVmHomeSshKeysRestore(): string {
+  return `if test -x /usr/local/sbin/cocalc-restore-managed-ssh-keys; then
+  /usr/local/sbin/cocalc-restore-managed-ssh-keys
+elif test -s "$keys"; then
+  install -d -m 0700 -o "$user_uid" -g "$user_gid" /home/user/.ssh
+  install -m 0600 -o "$user_uid" -g "$user_gid" "$keys" /home/user/.ssh/authorized_keys
+else
+  echo "no authoritative SSH keys to install in /home/user" >&2
+  exit 1
+fi`;
 }
 
 export function managedVmBootstrapScript(
