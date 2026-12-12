@@ -148,6 +148,7 @@ export function hyperstackSpendErrorText(err: unknown): string {
 export async function readHyperstackSpend(
   apiKey: string,
 ): Promise<HyperstackSpendSnapshot> {
+  // merges into the client's config (only the key; nothing else is reset)
   setHyperstackConfig({ apiKey });
   const [credit, lastDay, usage] = await Promise.all([
     getCredit(),
@@ -166,6 +167,11 @@ export async function readHyperstackSpend(
   };
 }
 
+// When reads started failing, in this process's memory. This assumes one
+// hub process runs the monitor (the seed bay's primary worker). With several
+// hub replicas taking the advisory lock in turn, each keeps its own clock:
+// the error alert can come late, or (if another replica's success went
+// unseen) early. A shared first-failure time would fix that if needed.
 let readFailingSince: number | undefined;
 
 /** One check: alert while a limit is crossed, clear the alert once none is,
