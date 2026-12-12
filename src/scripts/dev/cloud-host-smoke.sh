@@ -162,16 +162,16 @@ if [ -z "$providers_trimmed" ]; then
   exit 1
 fi
 if [ "$providers_trimmed" = "all" ]; then
-  providers_trimmed="gcp nebius hyperstack lambda"
+  providers_trimmed="gcp nebius lambda"
 fi
 
 mkdir -p "$SMOKE_CLOUD_RESULT_DIR"
 
 validate_provider() {
   case "$1" in
-    gcp|nebius|hyperstack|lambda) ;;
+    gcp|nebius|lambda) ;;
     *)
-      echo "cloud smoke: unsupported provider '$1' (expected gcp, nebius, hyperstack, lambda)" >&2
+      echo "cloud smoke: unsupported provider '$1' (expected gcp, nebius, lambda)" >&2
       exit 1
       ;;
   esac

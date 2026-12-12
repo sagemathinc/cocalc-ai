@@ -136,14 +136,6 @@ type LambdaInstance = {
   gpus?: number | null;
   regions?: string[];
 };
-type HyperstackFlavor = {
-  name: string;
-  region_name: string;
-  cpu: number;
-  ram: number;
-  gpu: string;
-  gpu_count: number;
-};
 export type NebiusInstance = {
   name: string;
   platform?: string | null;
@@ -244,10 +236,6 @@ export type LambdaInstanceOption = HostFieldOption<LambdaInstance> & {
   entry: LambdaInstance;
   hasRegions: boolean;
   disabled: boolean;
-};
-
-export type HyperstackFlavorOption = HostFieldOption<HyperstackFlavor> & {
-  flavor: HyperstackFlavor;
 };
 
 export type NebiusInstanceOption = HostFieldOption<NebiusInstance> & {
@@ -1896,80 +1884,6 @@ const summarizeGcpCatalog = (catalog: HostCatalog) => {
   };
 };
 
-export const getHyperstackRegionOptions = (
-  catalog?: HostCatalog,
-): HostFieldOption[] => {
-  const regions = getCatalogEntryPayload<
-    { name: string; description?: string | null }[]
-  >(catalog, "regions", "global");
-  if (!regions?.length) return [];
-  return regions.map((r) => ({
-    value: r.name,
-    label: r.name,
-  }));
-};
-
-export const getHyperstackFlavorOptions = (
-  catalog: HostCatalog | undefined,
-  selectedRegion?: string,
-): HyperstackFlavorOption[] => {
-  if (!selectedRegion) return [];
-  const flavorsPayload = getCatalogEntryPayload<any[]>(
-    catalog,
-    "flavors",
-    "global",
-  );
-  if (!flavorsPayload?.length) return [];
-  const flat: HyperstackFlavor[] = [];
-  for (const entry of flavorsPayload) {
-    const region = entry?.region_name;
-    const flavors = entry?.flavors ?? [];
-    for (const flavor of flavors) {
-      if (!flavor?.name) continue;
-      flat.push({
-        name: flavor.name,
-        region_name: region ?? flavor.region_name,
-        cpu: flavor.cpu,
-        ram: flavor.ram,
-        gpu: flavor.gpu,
-        gpu_count: flavor.gpu_count,
-      });
-    }
-  }
-  return flat
-    .filter((flavor) => flavor.region_name === selectedRegion)
-    .filter((flavor) => Number(flavor.ram ?? 0) >= MIN_USABLE_RAM_GIB)
-    .map((flavor) => {
-      const cpuRamLabel = formatCpuRamLabel(flavor.cpu, flavor.ram);
-      const gpuLabel = formatGpuLabel(
-        flavor.gpu_count,
-        flavor.gpu && flavor.gpu !== "none" ? flavor.gpu : undefined,
-      );
-      const label = `${flavor.name} (${cpuRamLabel}${gpuLabel})`;
-      return { value: flavor.name, label, flavor };
-    });
-};
-
-const summarizeHyperstackCatalog = (catalog: HostCatalog) => ({
-  regions:
-    getCatalogEntryPayload<{ name: string; description?: string | null }[]>(
-      catalog,
-      "regions",
-      "global",
-    ) ?? [],
-  flavors: limit(
-    getHyperstackFlavorOptions(catalog, undefined).map((opt) => opt.flavor),
-    10,
-  ).map((f) => ({
-    name: f.name,
-    region: f.region_name,
-    cpu: f.cpu,
-    ram: f.ram,
-    gpu: f.gpu,
-    gpu_count: f.gpu_count,
-  })),
-});
-
 export const getLambdaInstanceTypeOptions = (
   catalog: HostCatalog | undefined,
   _selectedRegion?: string,
@@ -2591,70 +2505,6 @@ export const getNebiusImageOptions = (
   }));
 };
 
-const getHyperstackStocks = (
-  catalog: HostCatalog | undefined,
-): { region: string; model: string; available: string }[] => {
-  const payload = getCatalogEntryPayload<any[]>(catalog, "stocks", "global");
-  if (!payload?.length) return [];
-  const flat: { region: string; model: string; available: string }[] = [];
-  for (const stock of payload) {
-    const region = stock?.region;
-    const models = stock?.models ?? [];
-    for (const model of models) {
-      flat.push({
-        region,
-        model: model?.model,
-        available: model?.available,
-      });
-    }
-  }
-  return flat;
-};
-
-const getHyperstackImages = (
-  catalog: HostCatalog | undefined,
-): {
-  name: string;
-  region_name: string;
-  typ: string;
-  version: string;
-  size: number;
-}[] => {
-  const payload = getCatalogEntryPayload<any[]>(catalog, "images", "global");
-  if (!payload?.length) return [];
-  const flat: {
-    name: string;
-    region_name: string;
-    typ: string;
-    version: string;
-    size: number;
-  }[] = [];
-  for (const entry of payload) {
-    const region = entry?.region_name;
-    const images = entry?.images ?? [];
-    for (const img of images) {
-      if (!img?.name) continue;
-      flat.push({
-        name: img.name,
-        region_name: region ?? img.region_name,
-        typ: img.typ,
-        version: img.version,
-        size: img.size,
-      });
-    }
-  }
-  return flat;
-};
-
-const getHyperstackRegions = (
-  catalog: HostCatalog | undefined,
-): { name: string; description?: string | null }[] =>
-  getCatalogEntryPayload<{ name: string; description?: string | null }[]>(
-    catalog,
-    "regions",
-    "global",
-  ) ?? [];
-
 const getGcpZones = (catalog?: HostCatalog) =>
   getCatalogEntryPayload<HostCatalogZone[]>(catalog, "zones", "global") ?? [];
 
@@ -2689,20 +2539,6 @@ const getLambdaImages = (catalog?: HostCatalog) =>
     }[]
   >(catalog, "images", "global") ?? [];
 
-export const getHyperstackImagesForRegion = (
-  catalog: HostCatalog | undefined,
-  region?: string,
-): HostFieldOption[] => {
-  if (!region) return [];
-  const images = getHyperstackImages(catalog).filter(
-    (img) => img.region_name === region,
-  );
-  return images.map((img) => ({
-    value: img.name,
-    label: `${img.name} (${img.typ} ${img.version ?? ""})`.trim(),
-  }));
-};
-
 export const getLambdaImageOptions = (
   catalog: HostCatalog | undefined,
 ): HostFieldOption[] => {
@@ -2713,27 +2549,6 @@ export const getLambdaImageOptions = (
     label: img.family ?? img.name ?? img.id,
   }));
 };
-
-export const getHyperstackStocksByRegion = (
-  catalog: HostCatalog | undefined,
-): Record<string, { model: string; available: string }[]> => {
-  const stocks = getHyperstackStocks(catalog);
-  const byRegion: Record<string, { model: string; available: string }[]> = {};
-  for (const stock of stocks) {
-    if (!stock.region) continue;
-    byRegion[stock.region] ??= [];
-    byRegion[stock.region].push({
-      model: stock.model,
-      available: stock.available,
-    });
-  }
-  return byRegion;
-};
-
-export const getHyperstackRegionsForSummary = (
-  catalog: HostCatalog | undefined,
-): { name: string; description?: string | null }[] =>
-  getHyperstackRegions(catalog);
 
 export const getNebiusImageSummary = (catalog: HostCatalog) =>
   getCatalogEntryPayload<
@@ -2824,20 +2639,6 @@ export const summarizeCatalogEntries = (catalog: HostCatalog) => {
         selfLink: img.selfLink ?? undefined,
         architecture: img.architecture ?? undefined,
         gpuReady: img.gpuReady ?? undefined,
-      })),
-    },
-    hyperstack: {
-      regions: getHyperstackRegionsForSummary(catalog),
-      flavors: limit(
-        getHyperstackFlavorOptions(catalog, undefined).map((opt) => opt.flavor),
-        10,
-      ).map((f) => ({
-        name: f.name,
-        region: f.region_name,
-        cpu: f.cpu,
-        ram: f.ram,
-        gpu: f.gpu,
-        gpu_count: f.gpu_count,
       })),
     },
     lambda: {
@@ -2935,70 +2736,6 @@ export const PROVIDER_REGISTRY: Record<HostProvider, HostProviderDescriptor> = {
       if (rec.zone) next.zone = rec.zone;
       if (rec.machine_type) next.machine_type = rec.machine_type;
       if (rec.gpu_type) next.gpu_type = rec.gpu_type;
-      applyDiskUpdate(next, rec.disk_gb);
-      return next;
-    },
-  },
-  hyperstack: {
-    id: "hyperstack",
-    label: "Hyperstack Cloud",
-    featureFlagKey: "project_hosts_hyperstack_enabled",
-    summarizeCatalog: summarizeHyperstackCatalog,
-    supports: {
-      region: true,
-      zone: false,
-      machineType: false,
-      flavor: true,
-      instanceType: false,
-      gpuType: false,
-      size: false,
-      genericGpu: false,
-    },
-    fields: {
-      primary: ["region", "size"],
-      advanced: [],
-      labels: {
-        size: "Size",
-      },
-    },
-    storage: { supported: true, growable: true },
-    getOptions: (catalog, selection) => ({
-      ...emptyOptions(),
-      region: getHyperstackRegionOptions(catalog),
-      size: getHyperstackFlavorOptions(catalog, selection.region).map(
-        (opt) => ({
-          value: opt.value,
-          label: opt.label,
-          meta: opt.flavor,
-        }),
-      ),
-    }),
-    buildCreatePayload: (vals, ctx) => {
-      const flavor = findOption<HyperstackFlavor>(
-        "size",
-        vals.size,
-        ctx.fieldOptions,
-      );
-      const hyperGpuType =
-        flavor && flavor.gpu !== "none" ? flavor.gpu : undefined;
-      const hyperGpuCount = flavor?.gpu_count || 0;
-      const wantsGpu = hyperGpuCount > 0;
-      return buildBasePayload(
-        vals,
-        ctx.fieldOptions,
-        {
-          machine_type: flavor?.name,
-          gpu_type: hyperGpuType,
-          gpu_count: hyperGpuCount || undefined,
-          metadata: machineResourceMetadata(flavor ?? {}),
-        },
-        wantsGpu,
-      );
-    },
-    applyRecommendation: (rec) => {
-      const next: Record<string, any> = { provider: "hyperstack" };
-      if (rec.region) next.region = rec.region;
-      if (rec.flavor) next.size = rec.flavor;
       applyDiskUpdate(next, rec.disk_gb);
       return next;
     },

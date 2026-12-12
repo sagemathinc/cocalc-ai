@@ -1392,6 +1392,24 @@ export async function estimateDedicatedHostRate(
   };
 }
 
+/** A rate of zero for the given configuration, e.g. a stopped VM whose
+ * stop deleted its boot disk (its /home volume is billed as a volume). */
+export function zeroDedicatedHostRate(
+  input: DedicatedHostRateEstimateInput,
+): DedicatedHostRateEstimate {
+  const hourly_cost_usd = moneyToDbString(0);
+  return {
+    hourly_cost_usd,
+    pricing_snapshot: {
+      version: 1,
+      billing_state: input.billing_state ?? "running",
+      hourly_cost_usd,
+      components: [],
+      configuration: pricingConfiguration(input),
+    },
+  };
+}
+
 export async function estimateDedicatedHostRateUsdPerHour(
   input: DedicatedHostRateEstimateInput,
 ): Promise<MoneyValue | undefined> {

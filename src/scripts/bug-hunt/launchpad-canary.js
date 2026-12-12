@@ -23,7 +23,7 @@ const DEFAULT_LOCAL_POSTGRES_ENV = path.join(
   "postgres",
   "local-postgres.env",
 );
-const SUPPORTED_PROVIDERS = new Set(["gcp", "lambda", "nebius", "hyperstack"]);
+const SUPPORTED_PROVIDERS = new Set(["gcp", "lambda", "nebius"]);
 const SUPPORTED_SCENARIOS = new Set([
   "persistence",
   "drain",
@@ -41,7 +41,6 @@ const DEFAULT_PROVIDER_BUDGETS = {
   gcp: { host_ready_seconds: 180 },
   lambda: { host_ready_seconds: 420 },
   nebius: { host_ready_seconds: 300 },
-  hyperstack: { host_ready_seconds: 900 },
 };
 const DEFAULT_PROJECT_READY_SECONDS = 300;
 const DEFAULT_HOST_STOPPED_SECONDS = 180;

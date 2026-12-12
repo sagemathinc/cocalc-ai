@@ -73,6 +73,7 @@ import { assertComputeProjectAssignedToHost } from "@cocalc/server/compute/host-
 import { requireDangerousSessionAuth } from "./dangerous-session-auth";
 import { resolveProjectReferenceAllowRemote } from "@cocalc/server/conat/project-remote-access";
 import {
+  setComputeVmProvisionFailures,
   addComputeVmSshPublicKey,
   allocateComputeVmPublicHostname,
   appendComputeEvent,
@@ -136,7 +137,15 @@ import {
 } from "@cocalc/server/compute/volume-size";
 import { assertDedicatedHostAdmissionForAccount } from "@cocalc/server/project-host/admission";
 import type { DedicatedHostFundingMode } from "@cocalc/server/project-host/admission";
-import { estimateDedicatedHostRate } from "@cocalc/server/project-host/spend";
+import {
+  estimateDedicatedHostRate,
+  zeroDedicatedHostRate,
+} from "@cocalc/server/project-host/spend";
+import {
+  assertStoppedVmChangeSupported,
+  pricingModelChangeSupported,
+  resolveNewVmBootDiskGb,
+} from "@cocalc/server/compute/provider-change-modes";
 import {
   assertNebiusSpotFundingAllowed,
   nebiusSpotRunningRate,
@@ -959,6 +968,22 @@ export async function getCatalog(opts: {
   };
 }
 
+// A stopped VM's own rate: its boot disk, or nothing when the provider's
+// stop deletes the boot disk with the instance. A /home volume is billed
+// separately, as a volume, so it is never counted here.
+async function estimateStoppedVmRate(
+  input: Parameters<typeof estimateDedicatedHostRate>[0],
+) {
+  if (
+    !getManagedComputeProviderCapabilities(
+      input.provider as ManagedComputeProviderId,
+    ).stoppedVmKeepsBootDisk
+  ) {
+    return zeroDedicatedHostRate(input);
+  }
+  return await estimateDedicatedHostRate(input);
+}
+
 export async function createVm(
   opts: CreateComputeVmRequest & { agent_auth?: ComputeAgentAuth },
 ) {
@@ -1048,6 +1073,11 @@ export async function createVm(
     throw new Error(
       "Home volume funding version changed; review its independent storage policy",
     );
+  if (!homeVolume && capabilities.homeVolume === "required") {
+    throw new Error(
+      `${capabilities.label} VMs need a /home volume: stopping deletes the instance and its boot disk, so /home is what persists`,
+    );
+  }
   if (homeVolume && homeVolume.provider !== provider) {
     throw new Error("home volume and VM must use the same provider");
   }
@@ -1147,20 +1177,14 @@ export async function createVm(
       `ttl_minutes must be an integer from 5 to ${config.max_ttl_minutes}`,
     );
   }
-  const bootDiskGb = Number(
-    opts.boot_disk_gb ?? (operatingSystem === "windows" ? 80 : 20),
-  );
-  const minimumBootDiskGb =
-    operatingSystem === "windows" ? 50 : machine.minimum_boot_disk_gb;
-  if (
-    !Number.isInteger(bootDiskGb) ||
-    bootDiskGb < minimumBootDiskGb ||
-    bootDiskGb > config.max_boot_disk_gb
-  ) {
-    throw new Error(
-      `boot_disk_gb must be an integer from ${minimumBootDiskGb} to ${config.max_boot_disk_gb} for ${machine.machine_type}`,
-    );
-  }
+  const bootDiskGb = resolveNewVmBootDiskGb({
+    requested: opts.boot_disk_gb,
+    operating_system: operatingSystem,
+    machine_type: machine.machine_type,
+    minimum_boot_disk_gb: machine.minimum_boot_disk_gb,
+    max_boot_disk_gb: config.max_boot_disk_gb,
+    boot_disk_fixed_by_machine: capabilities.bootDiskFixedByMachine,
+  });
   const rateInput = {
     provider,
     region,
@@ -1185,7 +1209,7 @@ export async function createVm(
         pricing_model: "on_demand",
         billing_state: "running",
       }),
-      estimateDedicatedHostRate({
+      estimateStoppedVmRate({
         ...rateInput,
         pricing_model: pricingModel,
         billing_state: "stopped",
@@ -1200,8 +1224,11 @@ export async function createVm(
       `pricing is unavailable for ${machine.machine_type} in ${region}`,
     );
   }
+  // The fallback changes the pricing model of a running VM's instance.
   const allowOnDemandFallback =
-    pricingModel === "spot" && opts.allow_on_demand_fallback === true;
+    pricingModel === "spot" &&
+    opts.allow_on_demand_fallback === true &&
+    pricingModelChangeSupported(provider, capabilities);
   const authorizedFallbackHours = allowOnDemandFallback ? 24 : 0;
   const id = randomUUID();
   const settings = await getServerSettings();
@@ -1703,6 +1730,14 @@ async function resizeVolumeLocal(opts: {
   const config = await getComputeVmConfig();
   requireComputeVmCreateAllowed(config, accountId);
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
+  if (
+    getManagedComputeProviderCapabilities(volume.provider).volumeResize ===
+    "unsupported"
+  ) {
+    throw new Error(
+      `${getManagedComputeProviderCapabilities(volume.provider).label} volumes can't be enlarged; create a new volume and copy your data`,
+    );
+  }
   const { actorKind } = resolveComputeActor(opts, volume.project_id ?? "");
   if (
     hasCourseVolumeFunding(volume) &&
@@ -2788,7 +2823,10 @@ async function startVmLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
-  return await requestState({ ...opts, desired_state: "running" });
+  const result = await requestState({ ...opts, desired_state: "running" });
+  // an explicit start gets a fresh set of provisioning attempts
+  if (result?.id) await setComputeVmProvisionFailures(result.id, null);
+  return result;
 }
 
 async function stopVmLocal(opts: {
@@ -3045,6 +3083,7 @@ async function setVmMachineTypeLocal(opts: {
     throw new Error("stop the VM before changing its machine type");
   }
   if (vm.machine_type === opts.machine_type) return await publicVm(vm);
+  assertStoppedVmChangeSupported(vm.provider, "machine type");
   const machine = await getComputeMachine({
     account_id: accountId,
     provider: vm.provider,
@@ -3061,9 +3100,13 @@ async function setVmMachineTypeLocal(opts: {
       `machine '${machine.machine_type}' has architecture ${machine.architecture}, not ${vm.architecture}`,
     );
   }
+  const capabilities = getManagedComputeProviderCapabilities(vm.provider);
+  // A provider whose stopped VMs have no instance can take any machine in
+  // the VM's region; others keep the GPU configuration.
   if (
-    (machine.gpu_type ?? null) !== (vm.gpu_type ?? null) ||
-    Number(machine.gpu_count) !== Number(vm.gpu_count)
+    capabilities.stoppedMachineChange === "same-gpu" &&
+    ((machine.gpu_type ?? null) !== (vm.gpu_type ?? null) ||
+      Number(machine.gpu_count) !== Number(vm.gpu_count))
   ) {
     throw new Error(
       "changing GPU type or count is not supported; select a machine with the same GPU configuration",
@@ -3085,7 +3128,14 @@ async function setVmMachineTypeLocal(opts: {
       : COMPUTE_MACHINE_CATALOGS[vm.provider].minimumBootDiskGbForMachineChange(
           machine,
         );
-  if (vm.boot_disk_gb < minimumBootDiskGb) {
+  // a machine-fixed boot disk follows the machine
+  const bootDiskGb = capabilities.bootDiskFixedByMachine
+    ? machine.minimum_boot_disk_gb
+    : vm.boot_disk_gb;
+  if (
+    !capabilities.bootDiskFixedByMachine &&
+    vm.boot_disk_gb < minimumBootDiskGb
+  ) {
     throw new Error(
       `the existing ${vm.boot_disk_gb} GB boot disk is too small for ${machine.machine_type}; ${minimumBootDiskGb} GB is required`,
     );
@@ -3106,7 +3156,7 @@ async function setVmMachineTypeLocal(opts: {
     provider_platform: machine.provider_spec?.platform,
     gpu_type: machine.gpu_type ?? undefined,
     gpu_count: machine.gpu_count,
-    disk_gb: vm.boot_disk_gb,
+    disk_gb: bootDiskGb,
     disk_type: defaultComputeVolumeDiskType(vm.provider),
     operating_system: vm.operating_system,
   } as const;
@@ -3122,7 +3172,7 @@ async function setVmMachineTypeLocal(opts: {
         pricing_model: "on_demand",
         billing_state: "running",
       }),
-      estimateDedicatedHostRate({
+      estimateStoppedVmRate({
         ...rateInput,
         pricing_model: vm.desired_pricing_model,
         billing_state: "stopped",
@@ -3199,6 +3249,7 @@ async function setVmMachineTypeLocal(opts: {
   });
   const next = (await updateComputeVm(vm.id, {
     machine_type: machine.machine_type,
+    boot_disk_gb: bootDiskGb,
     cpu: machine.cpu,
     ram_gb: machine.ram_gb,
     gpu_type: machine.gpu_type,
@@ -3267,6 +3318,7 @@ async function setVmPricingModelLocal(opts: {
   if (vm.desired_pricing_model === opts.pricing_model) {
     return await publicVm(vm);
   }
+  assertStoppedVmChangeSupported(vm.provider, "pricing model");
   if (
     opts.pricing_model === "spot" &&
     !getManagedComputeProviderCapabilities(vm.provider).supportsSpot

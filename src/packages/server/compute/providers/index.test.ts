@@ -39,17 +39,29 @@ describe("managed compute provider registry", () => {
   it("gates optional operations by capability", () => {
     for (const adapter of listComputeProviderAdapters()) {
       const { capabilities } = adapter;
-      if (capabilities.machineTypeChangeInPlace) {
+      if (capabilities.machineTypeChange === "in-place") {
         expect(adapter.setMachineType).toBeDefined();
       }
       if (capabilities.supportsPersistentVolumes) {
         expect(adapter.volumes).toBeDefined();
+      }
+      if (capabilities.homeVolumeAttach === "after-create") {
+        expect(adapter.volumes?.attachToRunningVm).toBeDefined();
       }
       if (capabilities.spotPricing === "max-price") {
         expect(adapter.spotPriceStopCap).toBeDefined();
       }
       if (!capabilities.stopKeepsInstance) {
         expect(adapter.deleteInstanceOnly).toBeDefined();
+      }
+      // "replace-instance" relies on a stopped VM having no instance: nothing
+      // deletes a kept instance when the change is made, so a start would
+      // boot the old machine type or pricing while billing the new one.
+      if (
+        capabilities.machineTypeChange === "replace-instance" ||
+        capabilities.pricingModelChange === "replace-instance"
+      ) {
+        expect(capabilities.stopKeepsInstance).toBe(false);
       }
     }
   });
