@@ -8,9 +8,10 @@
 // open, and a stop hibernates it: HIBERNATED bills only the root disk, while
 // SHUTOFF is billed in full and so is reported as an incomplete stop.
 //
-// Every call returns as soon as Hyperstack accepted the request (deleteHost
-// waits a bounded time); the compute worker's observation pass sees the VM
-// reach ACTIVE with an address, or HIBERNATED.
+// create and stop return as soon as Hyperstack accepted the request, and the
+// compute worker's observation pass sees the VM reach ACTIVE with an
+// address, or HIBERNATED. start waits (bounded) for ACTIVE to attach an
+// address, and delete waits (bounded) until the VM is gone.
 //
 // The API client is configured once per process with the site's Hyperstack
 // API key; names come from creds.prefix, never from the client's global
@@ -73,6 +74,10 @@ export const HYPERSTACK_MANAGED_VM_INGRESS: readonly SecurityRule[] = [
 ];
 
 export const HYPERSTACK_MANAGED_VM_DELETE_WAIT_MS = 3 * 60 * 1000;
+// Restores took 1.7 minutes in one region and over 20 in another (live,
+// Dec 2026); a start that takes longer fails and is retried.
+export const HYPERSTACK_MANAGED_VM_START_WAIT_MS = 15 * 60 * 1000;
+const START_POLL_MS = 10000;
 const DELETE_POLL_MS = 5000;
 
 export function hyperstackManagedEnvironmentName(
@@ -230,6 +235,19 @@ async function ensureInertKeyPair(
   return name;
 }
 
+async function waitForActive(id: number): Promise<VirtualMachine | undefined> {
+  const deadline = Date.now() + HYPERSTACK_MANAGED_VM_START_WAIT_MS;
+  for (;;) {
+    const vm = await getVmOrUndefined(id);
+    if (!vm) throw new Error(`Hyperstack VM ${id} is missing`);
+    const status = `${vm.status ?? ""}`.toUpperCase();
+    if (status === "ACTIVE") return vm;
+    if (status === "ERROR") throw new Error(`Hyperstack VM ${id} is in ERROR`);
+    if (Date.now() >= deadline) return undefined;
+    await delay(START_POLL_MS);
+  }
+}
+
 export class HyperstackManagedVmCloud implements CloudProvider {
   async createHost(
     spec: HostSpec,
@@ -310,8 +328,17 @@ export class HyperstackManagedVmCloud implements CloudProvider {
       await restoreHibernatedVirtualMachine(id);
     } else if (status === "SHUTOFF") {
       await startVirtualMachine(id);
-    } else if (status === "ACTIVE" && !`${vm.floating_ip ?? ""}`.trim()) {
-      // a hibernate releases the public address
+    }
+    // A hibernate releases the public address and a restore does not bring
+    // it back, and the worker waits for a VM without one as "starting"
+    // without calling startHost again: wait (bounded; the worker keeps its
+    // lease alive) for the VM to be active, then attach an address.
+    const active = await waitForActive(id);
+    if (!active) {
+      // retried by the worker; a later call finds it active
+      throw new Error(`Hyperstack VM ${id} is not active yet`);
+    }
+    if (!`${active.floating_ip ?? ""}`.trim()) {
       try {
         await attachPublicIP(id);
       } catch (err) {
@@ -321,7 +348,6 @@ export class HyperstackManagedVmCloud implements CloudProvider {
         }
       }
     }
-    // otherwise running or in transition: the observation pass follows it
   }
 
   async stopHost(

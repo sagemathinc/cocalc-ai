@@ -77,9 +77,16 @@ jest.mock("../hyperstack/client", () => ({
   },
   startVirtualMachine: async (id: number) => {
     mockState.calls.push(`start ${id}`);
+    // a shut-off VM keeps its address
+    mockState.vms.get(id)!.status = "ACTIVE";
   },
   restoreHibernatedVirtualMachine: async (id: number) => {
     mockState.calls.push(`restore ${id}`);
+    // as observed live: a restored VM comes back without its address
+    Object.assign(mockState.vms.get(id)!, {
+      status: "ACTIVE",
+      floating_ip: "",
+    });
   },
   hibernateVirtualMachine: async (id: number) => {
     mockState.calls.push(`hibernate ${id}`);
@@ -97,6 +104,7 @@ jest.mock("../hyperstack/client", () => ({
 import { getHyperstackConfig, setHyperstackConfig } from "../hyperstack/config";
 import {
   HYPERSTACK_MANAGED_VM_DELETE_WAIT_MS,
+  HYPERSTACK_MANAGED_VM_START_WAIT_MS,
   HyperstackManagedVmCloud,
   hyperstackManagedRemoteInstance,
   hyperstackManagedStatus,
@@ -296,25 +304,49 @@ describe("createHost", () => {
 });
 
 describe("start and stop", () => {
+  afterEach(() => jest.useRealTimers());
+
   it.each([
-    ["HIBERNATED", "", "restore"],
-    ["SHUTOFF", "", "start"],
-    ["ACTIVE", "", "attachPublicIP"],
-  ])("startHost on %s (ip %p) calls %s", async (status, ip, call) => {
+    ["HIBERNATED", "", ["restore", "attachPublicIP"]],
+    ["SHUTOFF", "1.2.3.4", ["start"]],
+    ["ACTIVE", "", ["attachPublicIP"]],
+    ["ACTIVE", "1.2.3.4", []],
+  ])("startHost on %s (ip %p) calls %p", async (status, ip, calls) => {
     const id = addVm(status, { floating_ip: ip });
     await cloud.startHost(runtime(id), creds);
-    expect(mockState.calls).toEqual([`${call} ${id}`]);
+    expect(mockState.calls).toEqual(calls.map((call) => `${call} ${id}`));
   });
 
-  it.each(["ACTIVE:1.2.3.4", "RESTORING:", "CREATING:"])(
-    "startHost on %s does nothing",
-    async (state) => {
-      const [status, ip] = state.split(":");
-      const id = addVm(status, { floating_ip: ip });
-      await cloud.startHost(runtime(id), creds);
-      expect(mockState.calls).toEqual([]);
-    },
-  );
+  it("waits for a VM in transition, then attaches its address", async () => {
+    const id = addVm("RESTORING");
+    jest.useFakeTimers();
+    const done = cloud.startHost(runtime(id), creds);
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(mockState.calls).toEqual([]);
+    mockState.vms.get(id)!.status = "ACTIVE";
+    await jest.advanceTimersByTimeAsync(10_000);
+    await done;
+    expect(mockState.calls).toEqual([`attachPublicIP ${id}`]);
+  });
+
+  it("fails (to be retried) when the VM is not active in time", async () => {
+    const id = addVm("RESTORING");
+    jest.useFakeTimers();
+    const done = cloud.startHost(runtime(id), creds);
+    const outcome = expect(done).rejects.toThrow("is not active yet");
+    await jest.advanceTimersByTimeAsync(
+      HYPERSTACK_MANAGED_VM_START_WAIT_MS + 20_000,
+    );
+    await outcome;
+    expect(mockState.calls).toEqual([]);
+  });
+
+  it("fails at once for a VM in ERROR", async () => {
+    const id = addVm("ERROR");
+    await expect(cloud.startHost(runtime(id), creds)).rejects.toThrow(
+      "is in ERROR",
+    );
+  });
 
   it("startHost on a missing VM fails", async () => {
     await expect(cloud.startHost(runtime(999), creds)).rejects.toThrow(
