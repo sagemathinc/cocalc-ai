@@ -21,7 +21,7 @@ const DEFAULT_QUEUE_ROOT = path.join(
   "bug-hunt",
   "launchpad-queues",
 );
-const SUPPORTED_PROVIDERS = new Set(["gcp", "lambda", "nebius", "hyperstack"]);
+const SUPPORTED_PROVIDERS = new Set(["gcp", "lambda", "nebius"]);
 const SUPPORTED_SCENARIOS = new Set([
   "persistence",
   "drain",

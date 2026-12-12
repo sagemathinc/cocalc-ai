@@ -205,52 +205,6 @@ const lambdaCatalog = () =>
     },
   ]);
 
-const hyperstackCatalog = () =>
-  catalog("hyperstack", [
-    {
-      kind: "regions",
-      scope: "global",
-      payload: [{ name: "canada-1" }, { name: "us-1" }],
-    },
-    {
-      kind: "flavors",
-      scope: "global",
-      payload: [
-        {
-          region_name: "canada-1",
-          flavors: [
-            {
-              name: "cpu-small",
-              cpu: 4,
-              ram: 16,
-              gpu: "none",
-              gpu_count: 0,
-            },
-            {
-              name: "gpu-a100",
-              cpu: 16,
-              ram: 128,
-              gpu: "A100",
-              gpu_count: 1,
-            },
-          ],
-        },
-        {
-          region_name: "us-1",
-          flavors: [
-            {
-              name: "cpu-medium",
-              cpu: 8,
-              ram: 32,
-              gpu: "none",
-              gpu_count: 0,
-            },
-          ],
-        },
-      ],
-    },
-  ]);
-
 const providerContext = (
   provider: HostCreateDraftContext["enabledProviders"][number],
 ): HostCreateDraftContext => ({
@@ -260,18 +214,16 @@ const providerContext = (
     gcp: gcpCatalog(),
     nebius: nebiusCatalog(),
     lambda: lambdaCatalog(),
-    hyperstack: hyperstackCatalog(),
   },
 });
 
 const allProvidersContext = (): HostCreateDraftContext => ({
-  enabledProviders: ["gcp", "nebius", "lambda", "hyperstack", "self-host"],
+  enabledProviders: ["gcp", "nebius", "lambda", "self-host"],
   billing,
   catalogByProvider: {
     gcp: gcpCatalog(),
     nebius: nebiusCatalog(),
     lambda: lambdaCatalog(),
-    hyperstack: hyperstackCatalog(),
   },
 });
 
@@ -735,7 +687,6 @@ describe("host-create-draft", () => {
       },
     ],
     ["lambda", { provider: "lambda", machine_type: "missing" }],
-    ["hyperstack", { provider: "hyperstack", region: "canada-1" }],
     [
       "self-host",
       {
@@ -752,12 +703,6 @@ describe("host-create-draft", () => {
     ["GCP to Nebius", "gcp", "nebius", ["region", "machine_type"]],
     ["Nebius to GCP", "nebius", "gcp", ["region", "zone", "machine_type"]],
     ["Lambda to GCP", "lambda", "gcp", ["region", "zone", "machine_type"]],
-    [
-      "Hyperstack to Nebius",
-      "hyperstack",
-      "nebius",
-      ["region", "machine_type"],
-    ],
   ] as const)(
     "normalizes provider switch %s without blank active fields",
     (_label, fromProvider, toProvider, activeFields) => {
@@ -804,91 +749,6 @@ describe("host-create-draft", () => {
       storage_mode: "ephemeral",
     });
     expectIdempotent(draft, context);
-  });
-
-  it("builds similar Hyperstack drafts from concrete host settings", () => {
-    const context = providerContext("hyperstack");
-    const draft = buildSimilarDraft(
-      {
-        id: "hyperstack-host",
-        name: "Hyperstack GPU",
-        region: "canada-1",
-        pricing_model: "on_demand",
-        size: "gpu-a100",
-        machine: {
-          cloud: "hyperstack",
-          machine_type: "gpu-a100",
-          disk_gb: 200,
-          storage_mode: "persistent",
-        },
-      } as unknown as Host,
-      context,
-    );
-
-    expect(draft).toMatchObject({
-      name: "",
-      provider: "hyperstack",
-      region: "canada-1",
-      size: "gpu-a100",
-      storage_mode: "persistent",
-      disk_gb: 200,
-    });
-    expectIdempotent(draft, context);
-  });
-
-  it("offers simple presets and applies the GPU preset when available", () => {
-    const context: HostCreateDraftContext = {
-      enabledProviders: ["hyperstack"],
-      billing,
-      catalogByProvider: {
-        hyperstack: catalog("hyperstack", [
-          {
-            kind: "regions",
-            scope: "global",
-            payload: [{ name: "canada-1" }],
-          },
-          {
-            kind: "flavors",
-            scope: "global",
-            payload: [
-              {
-                region_name: "canada-1",
-                flavors: [
-                  {
-                    name: "cpu-small",
-                    cpu: 4,
-                    ram: 16,
-                    gpu: "none",
-                    gpu_count: 0,
-                  },
-                  {
-                    name: "gpu-a100",
-                    cpu: 16,
-                    ram: 128,
-                    gpu: "A100",
-                    gpu_count: 1,
-                  },
-                ],
-              },
-            ],
-          },
-        ]),
-      },
-    };
-    const base = buildDefaultDraft(context);
-
-    expect(getAvailablePresets(base, context)).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ id: "balanced-cpu" }),
-        expect.objectContaining({ id: "gpu-workstation", disabled: false }),
-      ]),
-    );
-
-    expect(applyPreset("gpu-workstation", base, context)).toMatchObject({
-      provider: "hyperstack",
-      region: "canada-1",
-      size: "gpu-a100",
-    });
   });
 
   it("uses explicit Nebius presets in product order", () => {
@@ -1051,7 +911,7 @@ describe("host-create-draft", () => {
     });
   });
 
-  it.each(["gcp", "nebius", "lambda", "hyperstack"] as const)(
+  it.each(["gcp", "nebius", "lambda"] as const)(
     "visible %s presets normalize to valid idempotent drafts",
     (provider) => {
       const context = providerContext(provider);

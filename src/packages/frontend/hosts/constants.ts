@@ -133,7 +133,6 @@ const DEFAULT_DISK_TYPES = ["ssd"];
 
 const PROVIDER_DISK_TYPES: Partial<Record<HostProvider, string[]>> = {
   gcp: ["balanced", "ssd"],
-  hyperstack: ["ssd"],
   nebius: ["ssd_io_m3", "ssd"],
 };
 
