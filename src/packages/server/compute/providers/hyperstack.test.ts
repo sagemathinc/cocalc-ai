@@ -1,0 +1,266 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+let mockCreateError: Error | undefined;
+const mockAttach = jest.fn();
+const mockCreate = jest.fn();
+let mockVolumes: any[] = [];
+let mockMachines: any[] | undefined;
+
+jest.mock("@cocalc/cloud", () => {
+  const actual = jest.requireActual("@cocalc/cloud");
+  class HyperstackManagedVmCloud {
+    async createHost(spec: any) {
+      mockCreate(spec);
+      if (mockCreateError) throw mockCreateError;
+      return { provider: "hyperstack", instance_id: "1", ssh_user: "ubuntu" };
+    }
+    async attachVolume(opts: any) {
+      return mockAttach(opts);
+    }
+  }
+  return { ...actual, HyperstackManagedVmCloud };
+});
+jest.mock("@cocalc/cloud/hyperstack/client", () => ({
+  getVolumes: async () => mockVolumes,
+  getVirtualMachines: async () => [],
+}));
+jest.mock("./hyperstack-catalog", () => ({
+  ...jest.requireActual("./hyperstack-catalog"),
+  loadHyperstackMachines: async () => mockMachines,
+  getHyperstackComputeSettings: async () => ({ apiKey: "k", enabled: true }),
+}));
+
+import {
+  hyperstackComputeProviderAdapter as adapter,
+  hyperstackIngressProblem,
+  hyperstackInstanceReplacementReason,
+  hyperstackVolumeObservation,
+  isHyperstackNoCapacityError,
+} from "./hyperstack";
+import { isComputeCapacityError } from "./types";
+
+const creds = { apiKey: "k", prefix: "cocalc-vm" };
+const rule = (port: number, extra: any = {}) => ({
+  direction: "ingress",
+  protocol: "tcp",
+  port_range_min: port,
+  port_range_max: port,
+  ...extra,
+});
+const spec = {
+  name: "cocalc-vm-x",
+  region: "CANADA-1",
+  metadata: { machine_type: "n3-A100x1" },
+} as any;
+
+beforeEach(() => {
+  mockCreateError = undefined;
+  mockCreate.mockReset();
+  mockAttach.mockReset();
+  mockVolumes = [];
+  mockMachines = undefined;
+});
+
+describe("ingress", () => {
+  it("accepts exactly tcp 22 and 443 (egress is free)", () => {
+    expect(
+      hyperstackIngressProblem([
+        rule(22),
+        rule(443),
+        {
+          direction: "egress",
+          protocol: "any",
+          port_range_min: 1,
+          port_range_max: 65535,
+        },
+      ]),
+    ).toBeUndefined();
+  });
+
+  it.each([
+    [[rule(22), rule(443), rule(2222)], "unexpected ingress tcp 2222-2222"],
+    [
+      [rule(22), rule(443, { port_range_max: 450 })],
+      "unexpected ingress tcp 443-450",
+    ],
+    [
+      [rule(22), rule(443, { protocol: "udp" })],
+      "unexpected ingress udp 443-443",
+    ],
+    [[rule(22)], "missing ingress tcp:443"],
+    [undefined, "missing ingress tcp:22"],
+  ])("rejects %j", (rules, problem) => {
+    expect(hyperstackIngressProblem(rules)).toBe(problem);
+  });
+
+  it("assertInstanceSecurity enforces it", async () => {
+    await expect(
+      adapter.assertInstanceSecurity(
+        { id: "v" } as any,
+        { instance_id: "1", metadata: { security_rules: [rule(22)] } },
+        {} as any,
+        undefined,
+      ),
+    ).rejects.toThrow("missing ingress tcp:443");
+  });
+});
+
+describe("instanceReplacementReason", () => {
+  const vm = { machine_type: "n3-A100x1" };
+  it.each([
+    [
+      { machine_type: "n3-RTX-A6000x1", hyperstack_status: "ACTIVE" },
+      "machine_type",
+    ],
+    [
+      { machine_type: "n3-A100x1", hyperstack_status: "SHUTOFF" },
+      "stopped_instance",
+    ],
+    [
+      { machine_type: "n3-A100x1", hyperstack_status: "HIBERNATED" },
+      "stopped_instance",
+    ],
+    [{ machine_type: "n3-A100x1", hyperstack_status: "ACTIVE" }, undefined],
+  ])("%j -> %p", (metadata, reason) => {
+    expect(hyperstackInstanceReplacementReason(vm, { metadata })).toBe(reason);
+  });
+});
+
+describe("capacity", () => {
+  it.each([
+    "Insufficient stock for flavor n3-A100x1",
+    "There is not enough resources available in this region",
+    "Flavor is currently not available",
+    "out of stock",
+  ])("classifies %p", (message) => {
+    expect(isHyperstackNoCapacityError(new Error(message))).toBe(true);
+  });
+
+  it("(control) other errors are not capacity", () => {
+    expect(isHyperstackNoCapacityError(new Error("Invalid API key"))).toBe(
+      false,
+    );
+  });
+
+  it("a no-stock create error becomes a ComputeCapacityError", async () => {
+    mockCreateError = new Error("Insufficient stock for flavor");
+    const err = await adapter.cloud.createHost(spec, creds).catch((e) => e);
+    expect(isComputeCapacityError(err)).toBe(true);
+    expect(err.message).toBe("no capacity for n3-A100x1 in CANADA-1 right now");
+  });
+
+  it("a flavor the catalog shows out of stock fails before creating", async () => {
+    mockMachines = [{ name: "n3-A100x1", region: "CANADA-1", in_stock: false }];
+    const err = await adapter.cloud.createHost(spec, creds).catch((e) => e);
+    expect(isComputeCapacityError(err)).toBe(true);
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+
+  it("(control) other create errors pass through", async () => {
+    mockCreateError = new Error("Invalid API key");
+    await expect(adapter.cloud.createHost(spec, creds)).rejects.toThrow(
+      "Invalid API key",
+    );
+  });
+});
+
+describe("volumes and the home device", () => {
+  const volume: any = {
+    provider_disk_id: "cocalc-vol-abc",
+    region: "CANADA-1",
+    metadata: {},
+  };
+
+  it("attaches by the volume's id and returns the reported device", async () => {
+    mockVolumes = [
+      { id: 57, name: "cocalc-vol-abc", size: 50, attachments: [] },
+    ];
+    mockAttach.mockResolvedValue({ device: "/dev/disk/by-id/virtio-abc" });
+    await expect(
+      adapter.volumes!.attachToRunningVm!(
+        { provider_instance_id: "1211" } as any,
+        volume,
+        creds,
+      ),
+    ).resolves.toEqual({ device: "/dev/disk/by-id/virtio-abc" });
+    expect(mockAttach).toHaveBeenCalledWith({
+      instance_id: "1211",
+      volume_id: 57,
+    });
+  });
+
+  it("maps a volume to size and attached instances", () => {
+    expect(
+      hyperstackVolumeObservation({
+        id: 57,
+        name: "v",
+        size: 50,
+        status: "in-use",
+        attachments: [{ instance_id: 1211 }],
+      } as any),
+    ).toEqual({
+      id: "57",
+      name: "v",
+      size_gb: 50,
+      status: "in-use",
+      users: ["1211"],
+    });
+  });
+
+  it("inspect is undefined for a missing volume", async () => {
+    await expect(
+      adapter.volumes!.inspect(volume, creds),
+    ).resolves.toBeUndefined();
+  });
+
+  it("the home device is the recorded one, never a guess", () => {
+    expect(
+      adapter.homeVolumeDevicePath({
+        ...volume,
+        metadata: { attached_device: "/dev/disk/by-id/virtio-abc" },
+      }),
+    ).toBe("/dev/disk/by-id/virtio-abc");
+    expect(() => adapter.homeVolumeDevicePath(volume)).toThrow(
+      "has no recorded device path",
+    );
+    expect(() =>
+      adapter.homeVolumeDevicePath({
+        ...volume,
+        metadata: { attached_device: "/dev/vdb; reboot" },
+      }),
+    ).toThrow("invalid managed VM volume device path");
+  });
+
+  it("refuses resize and pricing changes", async () => {
+    await expect(
+      adapter.volumes!.resize(volume, {} as any, creds),
+    ).rejects.toThrow("can't be enlarged");
+    await expect(
+      adapter.setPricingModel({} as any, "spot", creds),
+    ).rejects.toThrow("cannot change their pricing model");
+  });
+});
+
+describe("capabilities", () => {
+  it("are the design v3 values", () => {
+    expect(adapter.capabilities).toMatchObject({
+      supportsSpot: false,
+      stopKeepsInstance: false,
+      machineTypeChange: "replace-instance",
+      pricingModelChange: "unsupported",
+      bootDiskFixedByMachine: true,
+      stopBeforeDelete: false,
+      homeVolume: "required",
+      homeVolumeAttach: "after-create",
+      volumeResize: "unsupported",
+      stoppedMachineChange: "any-machine-in-region",
+      stoppedVmKeepsBootDisk: false,
+      controllerSshIdentity: "per-vm",
+      egressBilled: false,
+      windowsSupported: false,
+    });
+  });
+});

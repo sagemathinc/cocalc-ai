@@ -2,6 +2,7 @@
  * This file is part of CoCalc: Copyright (c) 2026 Sagemath, Inc.
  * License: MS-RSL - see LICENSE.md for details
  */
+import type { ManagedComputeProviderId } from "./compute-vm-providers";
 import type { VmPersonalFundingTerms } from "./compute-vm-funding";
 import type { VolumePersonalFundingTerms } from "./compute-volume-personal-funding";
 import type { ComputeVmFundingBinding } from "./compute-vm-funding";
@@ -19,7 +20,7 @@ export interface PersonalVmApprovalReview {
   protected_storage_usd: string;
   egress_cap_usd: string;
   storage_delete_at: string;
-  provider?: "gcp" | "nebius";
+  provider?: ManagedComputeProviderId;
   stopped_hourly_usd?: string;
   stop_generation?: number;
   stop_at?: string;
@@ -50,7 +51,7 @@ export interface PersonalVolumeApprovalReview {
   hourly_usd: string;
   protected_storage_usd: string;
   storage_delete_at: string;
-  provider?: "gcp" | "nebius";
+  provider?: ManagedComputeProviderId;
 }
 
 export interface ApplyPersonalVolumeHandoffRequest {

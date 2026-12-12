@@ -1,6 +1,7 @@
 import { Button, Popconfirm } from "antd";
 import { CaretRightOutlined, PauseOutlined } from "@ant-design/icons";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
+import { stopKeepsHomeOnlyNote } from "./compute-vm-providers";
 
 export default function VmPowerControls({
   vm,
@@ -8,12 +9,18 @@ export default function VmPowerControls({
   accountMode,
   onStart,
   onStop,
+  disabledReason,
+  homeGb,
 }: {
   vm: ComputeVm;
   accountId?: string;
   accountMode: boolean;
   onStart: () => void;
   onStop: () => void;
+  /** When set, start and stop are disabled with this explanation. */
+  disabledReason?: string;
+  /** Size of the VM's /home volume, for the stop confirmation. */
+  homeGb?: number;
 }) {
   if (!accountMode && (!accountId || vm.owner_account_id !== accountId))
     return null;
@@ -21,7 +28,10 @@ export default function VmPowerControls({
   return running ? (
     <Popconfirm
       title={`Stop ${vm.name}?`}
-      description="Compute and Windows license charges stop, but persistent disk charges continue."
+      description={
+        stopKeepsHomeOnlyNote(vm.provider, homeGb) ??
+        "Compute and Windows license charges stop, but persistent disk charges continue."
+      }
       okText="Stop VM"
       cancelText="Keep running"
       onConfirm={onStop}
@@ -29,7 +39,10 @@ export default function VmPowerControls({
       <Button
         size="small"
         icon={<PauseOutlined aria-hidden />}
-        disabled={["stopping", "deleting"].includes(vm.state)}
+        disabled={
+          !!disabledReason || ["stopping", "deleting"].includes(vm.state)
+        }
+        title={disabledReason}
       >
         Stop
       </Button>
@@ -38,7 +51,11 @@ export default function VmPowerControls({
     <Button
       size="small"
       icon={<CaretRightOutlined aria-hidden />}
-      disabled={["starting", "stopping", "deleting"].includes(vm.state)}
+      disabled={
+        !!disabledReason ||
+        ["starting", "stopping", "deleting"].includes(vm.state)
+      }
+      title={disabledReason}
       onClick={onStart}
     >
       Start

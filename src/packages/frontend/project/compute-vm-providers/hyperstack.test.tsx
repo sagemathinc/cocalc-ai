@@ -1,0 +1,319 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// Hyperstack in the VM dialogs: its catalog machines, a required /home
+// volume that can't be enlarged, a boot disk fixed by the machine, and a
+// stop that keeps only /home (so the stopped price is the volume's).
+
+import "@testing-library/jest-dom";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
+import { catalog as baseCatalog } from "@cocalc/frontend/course/test/course-vm-template-fixture";
+import { VmCreateModal, VolumeEnlargeButton } from "../compute-vms";
+import {
+  getComputeVmProviderUi,
+  stopKeepsHomeOnlyNote,
+  volumeResizeNote,
+} from ".";
+import {
+  hyperstackCatalogMachines,
+  hyperstackComputeVmUi as ui,
+  hyperstackStockLabel,
+  hyperstackVolumeUsdPerGbHour,
+} from "./hyperstack";
+
+jest.mock("@cocalc/frontend/webapp-client", () => ({
+  webapp_client: {
+    conat_client: {
+      hub: {
+        compute: { getCatalog: async () => ({}) },
+        computeFunding: {
+          listSources: async () => ({ as_of: "", sources: [] }),
+        },
+      },
+    },
+  },
+}));
+jest.mock("../../hosts/hooks/use-host-pricing-settings", () => ({
+  useHostPricingSettings: () => ({}),
+}));
+
+const machine = (overrides: any) => ({
+  cpu: 8,
+  ram_gb: 32,
+  disk_gb: 100,
+  ephemeral_gb: 0,
+  gpu_type: null,
+  gpu_count: 0,
+  stock: "available",
+  in_stock: true,
+  customer_usd_per_hour: 0.5,
+  ...overrides,
+});
+
+const hostCatalog: any = {
+  provider: "hyperstack",
+  entries: [
+    {
+      kind: "regions",
+      scope: "global",
+      payload: [{ name: "CANADA-1" }, { name: "NORWAY-1" }],
+    },
+    {
+      kind: "machines",
+      scope: "global",
+      payload: [
+        machine({ name: "n1-cpu-medium", region: "CANADA-1" }),
+        machine({
+          name: "n3-A100x1",
+          region: "CANADA-1",
+          cpu: 28,
+          ram_gb: 120,
+          gpu_type: "A100-80G-PCIe",
+          gpu_count: 1,
+          stock: "25+",
+          customer_usd_per_hour: 1.76,
+        }),
+        machine({
+          name: "n3-A100x2",
+          region: "CANADA-1",
+          cpu: 56,
+          ram_gb: 240,
+          disk_gb: 200,
+          gpu_type: "A100-80G-PCIe",
+          gpu_count: 2,
+          stock: "0",
+          in_stock: false,
+          customer_usd_per_hour: 3.5,
+        }),
+        machine({ name: "n1-cpu-large", region: "NORWAY-1", cpu: 16 }),
+      ],
+    },
+    {
+      kind: "volume_price",
+      scope: "global",
+      payload: { customer_usd_per_gb_hour: 0.0001 },
+    },
+  ],
+};
+
+const selection = (overrides: any = {}) => ({
+  region: "CANADA-1",
+  machine_type: "n1-cpu-medium",
+  ...overrides,
+});
+
+describe("hyperstack adapter", () => {
+  it("is registered", () => {
+    expect(getComputeVmProviderUi("hyperstack")).toBe(ui);
+  });
+
+  it("reads machines, stock and the volume price from the catalog", () => {
+    expect(hyperstackCatalogMachines(hostCatalog)).toHaveLength(4);
+    expect(hyperstackVolumeUsdPerGbHour(hostCatalog)).toBe(0.0001);
+    const [cpu, a100, a100x2] = hyperstackCatalogMachines(hostCatalog);
+    expect(hyperstackStockLabel(cpu)).toBe("in stock");
+    expect(hyperstackStockLabel(a100)).toBe("25+ in stock");
+    expect(hyperstackStockLabel(a100x2)).toBe("none in stock");
+  });
+
+  it("offers the region's machines in stock, with GPUs, disk, stock and price", () => {
+    const options = ui.machineOptions(hostCatalog, selection());
+    expect(options.map((o) => o.value)).toEqual(["n1-cpu-medium", "n3-A100x1"]);
+    expect(options[1].label).toBe(
+      "n3-A100x1 · 1× A100-80G-PCIe · 28 vCPU · 120 GB RAM · 100 GB boot disk · 25+ in stock · $1.76/hour",
+    );
+    expect(
+      ui.regionOptions(hostCatalog, selection()).map((o) => o.value),
+    ).toEqual(["CANADA-1", "NORWAY-1"]);
+  });
+
+  it("lets a stopped VM change to any machine in its region, other GPUs too", () => {
+    const options = ui.machineChangeOptions(hostCatalog, selection(), {
+      architecture: "x86_64",
+      gpu_type: null,
+      gpu_count: 0,
+    });
+    expect(options.map((o) => o.value)).toEqual(["n1-cpu-medium", "n3-A100x1"]);
+  });
+
+  it("fixes the boot disk to the machine's", () => {
+    expect(
+      ui.minimumBootDiskGb(
+        hostCatalog,
+        selection({ machine_type: "n3-A100x2" }),
+      ),
+    ).toBe(200);
+    expect(
+      ui.machinePatch(hostCatalog, selection(), "n3-A100x1", {
+        bootDiskGb: 20,
+      }),
+    ).toMatchObject({
+      machine_type: "n3-A100x1",
+      boot_disk_gb: 100,
+      gpu_type: "A100-80G-PCIe",
+      gpu_count: 1,
+    });
+  });
+
+  it("prices the machine and the /home volume", () => {
+    expect(
+      ui.machinePriceEstimate?.(hostCatalog, selection(), {} as any)
+        ?.usd_per_hour,
+    ).toBe(0.5);
+    expect(
+      ui.persistentDiskPriceEstimate(
+        hostCatalog,
+        { region: "CANADA-1", disk_gb: 50 },
+        {} as any,
+      )?.usd_per_hour,
+    ).toBeCloseTo(0.005, 10);
+  });
+
+  it("states that volumes can't be enlarged and what a stop keeps", () => {
+    expect(volumeResizeNote("hyperstack")).toBe(
+      "Volumes from Hyperstack can't be enlarged later; choose the size you need.",
+    );
+    expect(stopKeepsHomeOnlyNote("hyperstack", 50)).toBe(
+      "Stopping deletes the server; only /home (50 GB) is kept, and the system disk is fresh on each start.",
+    );
+    // (control) GCP and Nebius
+    for (const provider of ["gcp", "nebius"]) {
+      expect(volumeResizeNote(provider)).toBeUndefined();
+      expect(stopKeepsHomeOnlyNote(provider, 50)).toBeUndefined();
+    }
+  });
+});
+
+const catalog: ComputeCatalog = {
+  ...baseCatalog,
+  providers: ["hyperstack" as any, ...baseCatalog.providers],
+  operating_systems: baseCatalog.operating_systems.map((os) => ({
+    ...os,
+    providers:
+      os.id === "linux" ? ["hyperstack" as any, ...os.providers] : os.providers,
+  })),
+  provider_catalogs: {
+    ...(baseCatalog.provider_catalogs ?? {}),
+    hyperstack: hostCatalog,
+  } as any,
+  defaults: {
+    ...baseCatalog.defaults,
+    provider: "hyperstack" as any,
+    region: "CANADA-1",
+    zone: "",
+    machine_type: "n1-cpu-medium",
+  },
+};
+
+function renderCreate() {
+  return render(
+    <VmCreateModal
+      open
+      catalog={catalog}
+      volumes={[]}
+      initial={
+        {
+          ...catalog.defaults,
+          provider: "hyperstack" as any,
+          name: "Test VM",
+          funding_mode: "account-prepaid",
+          pricing_model: "on_demand",
+          allow_on_demand_fallback: false,
+          boot_disk_gb: 100,
+          new_home_volume_size_gb: 50,
+        } as any
+      }
+      projectSshPublicKey={null}
+      sshKeys={[]}
+      saving={false}
+      preferredR2Region={undefined}
+      onCancel={jest.fn()}
+      onCreate={jest.fn()}
+    />,
+  );
+}
+
+describe("the create dialog for Hyperstack", () => {
+  it("requires /home, says it can't be enlarged, and what a stop keeps", async () => {
+    renderCreate();
+    const home = screen.getByRole("checkbox", {
+      name: /Persistent home volume mounted at/,
+    });
+    await waitFor(() => expect(home).toBeChecked());
+    expect(home).toBeDisabled();
+    expect(screen.getByText(/required for Hyperstack/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Volumes from Hyperstack can't be enlarged later; choose the size you need.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /Stopping deletes the server; only \/home \(50 GB\) is kept/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("shows the machine's boot disk read-only", async () => {
+    renderCreate();
+    expect(
+      await screen.findByText("Boot disk: 100 GB (fixed by the machine type)"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("spinbutton", { name: "Boot disk (GB)" }),
+    ).toBeNull();
+  });
+
+  it("quotes the server plus /home, and /home alone while stopped", async () => {
+    renderCreate();
+    // running: $0.50 + 50 GB x $0.0001 = $0.505/hour; stopped: $0.005/hour
+    const button = await screen.findByRole("button", {
+      name: /Estimated price: \$0\.51\/hr.* · stopped: \$3\.65\/mo/,
+    });
+    expect(button).toBeInTheDocument();
+    expect(button).not.toHaveTextContent("stopped: $0.00");
+  });
+});
+
+describe("the Enlarge action", () => {
+  const volume = (provider: string) =>
+    ({
+      id: "v",
+      name: "home",
+      provider,
+      state: "ready",
+      attachment_state: "detached",
+      metadata: {},
+    }) as any;
+
+  it("is disabled with its reason where volumes can't be enlarged", () => {
+    render(
+      <VolumeEnlargeButton volume={volume("hyperstack")} onClick={jest.fn()} />,
+    );
+    const button = screen.getByRole("button", {
+      name: "Enlarge home: Volumes from Hyperstack can't be enlarged later; choose the size you need.",
+    });
+    expect(button).toBeDisabled();
+  });
+
+  it("shows its reason on hover, although it is disabled", async () => {
+    render(
+      <VolumeEnlargeButton volume={volume("hyperstack")} onClick={jest.fn()} />,
+    );
+    const button = screen.getByRole("button", { name: /^Enlarge home:/ });
+    fireEvent.mouseEnter(button.parentElement!);
+    expect(
+      await screen.findByText(
+        "Volumes from Hyperstack can't be enlarged later; choose the size you need.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("(control) is enabled for GCP volumes", () => {
+    render(<VolumeEnlargeButton volume={volume("gcp")} onClick={jest.fn()} />);
+    expect(screen.getByRole("button", { name: "Enlarge" })).toBeEnabled();
+  });
+});

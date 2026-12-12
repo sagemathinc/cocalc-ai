@@ -103,12 +103,7 @@ const MIN_DISK_GB = MIN_PROJECT_HOST_DISK_GB;
 const NEBIUS_DISK_INCREMENT_GB = 93;
 const GCP_SHARED_SCRATCH_MIN_GB = 10;
 
-const MANAGED_PROVIDERS = new Set<HostProvider>([
-  "gcp",
-  "hyperstack",
-  "lambda",
-  "nebius",
-]);
+const MANAGED_PROVIDERS = new Set<HostProvider>(["gcp", "lambda", "nebius"]);
 
 const isManagedProvider = (provider: HostProvider) =>
   MANAGED_PROVIDERS.has(provider);
@@ -761,7 +756,7 @@ const setPrimaryComputeOption = (
     }
     return;
   }
-  const field = draft.provider === "hyperstack" ? "size" : "machine_type";
+  const field = "machine_type";
   if (draft.provider === "nebius") {
     const nebiusOptions =
       getFieldOptions("nebius", draft, context).machine_type ?? options[field];
@@ -836,12 +831,7 @@ export function getAvailablePresets(
         )
       : draft.provider === "nebius"
         ? !!selectNebiusGpuMachineType(fieldOptions.machine_type)
-        : !!selectFirstByPredicate(
-            fieldOptions[
-              draft.provider === "hyperstack" ? "size" : "machine_type"
-            ],
-            optionLooksGpu,
-          );
+        : !!selectFirstByPredicate(fieldOptions.machine_type, optionLooksGpu);
   const nebiusSpotOption = selectNebiusGpuMachineType(
     fieldOptions.machine_type,
     { requireSpot: true },

@@ -125,7 +125,7 @@ export type HostPriceBreakdown = {
   total_usd_per_hour: number;
 };
 
-export type DedicatedHostPricedProvider = "gcp" | "nebius";
+export type DedicatedHostPricedProvider = "gcp" | "nebius" | "hyperstack";
 
 export function hostPriceBreakdownForBillingState(
   breakdown: HostPriceBreakdown | undefined,
@@ -144,6 +144,7 @@ export function hostPriceBreakdownForBillingState(
 export type DedicatedHostSurchargeSettings = {
   project_hosts_gcp_surcharge_percent?: number | null;
   project_hosts_nebius_surcharge_percent?: number | null;
+  project_hosts_hyperstack_surcharge_percent?: number | null;
 };
 
 export type GcpCatalogRateEstimateInput = {
@@ -201,6 +202,7 @@ const DEDICATED_HOST_SURCHARGE_SETTING: Record<
 > = {
   gcp: "project_hosts_gcp_surcharge_percent",
   nebius: "project_hosts_nebius_surcharge_percent",
+  hyperstack: "project_hosts_hyperstack_surcharge_percent",
 };
 
 export function getDedicatedHostSurchargeFraction(
