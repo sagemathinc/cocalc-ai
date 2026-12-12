@@ -6,6 +6,7 @@
 import {
   computeWorkFailureState,
   computeVmNeedsProviderObservation,
+  courseVmNeedsLiveEgressCheck,
   computeVmProviderObservationAge,
   computeRuntimeMetadata,
   computePostStopTransition,
@@ -150,6 +151,19 @@ describe("managed VM provider observations", () => {
         state: "stopped",
       }),
     ).toBe(true);
+  });
+
+  it("skips a VM with an unknown provider instead of failing the pass", () => {
+    const vm = {
+      provider: "retired-cloud",
+      desired_state: "running",
+      state: "running",
+      metadata: {},
+    } as any;
+    expect(() => computeVmNeedsProviderObservation(vm)).not.toThrow();
+    expect(computeVmNeedsProviderObservation(vm)).toBe(false);
+    expect(() => courseVmNeedsLiveEgressCheck(vm)).not.toThrow();
+    expect(courseVmNeedsLiveEgressCheck(vm)).toBe(false);
   });
 
   it("reconciles unexpected active instances for stopped VMs", () => {
