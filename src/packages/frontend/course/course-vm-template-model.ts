@@ -5,6 +5,7 @@ import {
   getProviderPriceEstimate,
 } from "@cocalc/frontend/hosts/providers/registry";
 import { findComputeVmProviderUi } from "@cocalc/frontend/project/compute-vm-providers";
+import { MANAGED_COMPUTE_PROVIDER_IDS } from "@cocalc/util/compute-vm-providers";
 import type {
   HostFieldOption,
   ProviderSelection,
@@ -39,7 +40,7 @@ export function templateMachineChoices(
   catalog: ComputeCatalog,
   config: Partial<CourseVmTemplateConfig>,
 ): Array<{ value: string; label: string; config: CourseVmTemplateConfig }> {
-  const provider = config.provider ?? "gcp";
+  const provider = config.provider ?? MANAGED_COMPUTE_PROVIDER_IDS[0];
   const ui = findComputeVmProviderUi(provider);
   if (ui == null || !catalog.providers.includes(provider)) return [];
   const host = catalog.provider_catalogs[provider];
@@ -108,7 +109,16 @@ export function quoteCourseVmTemplate(
   config: CourseVmTemplateConfig,
   fundingMode?: string,
   pricingSettings?: ProviderSelection["pricing_settings"],
-) {
+): {
+  available: boolean;
+  price: ReturnType<typeof getProviderPriceEstimate>;
+  alternatives: ReturnType<typeof templateMachineChoices>;
+} {
+  // A template for a provider this page doesn't know (a newer server) is
+  // unavailable here, with no alternatives.
+  if (findComputeVmProviderUi(config.provider) == null) {
+    return { available: false, price: undefined, alternatives: [] };
+  }
   const selection = templateSelection(config, fundingMode, pricingSettings);
   const host = catalog.provider_catalogs[config.provider];
   const choices = templateMachineChoices(catalog, config);

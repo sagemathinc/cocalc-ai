@@ -71,6 +71,8 @@ import {
 import {
   compatibleOptions,
   effectiveVolumeSizeGb,
+  defaultComputeVmLocation,
+  defaultComputeVmProvider,
   egressPriceLabel,
   findComputeVmProviderUi,
   getComputeVmProviderUi,
@@ -79,6 +81,7 @@ import {
   volumeIncrementNote,
   volumeSizeInput,
   volumeSizeProblem,
+  UNKNOWN_PROVIDER_ACTION_REASON,
 } from "./compute-vm-providers";
 import {
   markRecommendedRegionOption,
@@ -476,9 +479,19 @@ export function VmCreateModal({
   const api = globalThis.location?.origin ?? "https://cocalc.ai";
   const operatingSystem =
     draft.operating_system ?? initial.operating_system ?? "linux";
-  const provider = draft.provider ?? initial.provider;
+  const requestedProvider = draft.provider ?? initial.provider;
+  // A provider this page has no adapter for (offered by a newer server, or
+  // "Create similar" of such a VM) can't be configured here: the dialog
+  // falls back to a known provider and blocks creating until one is chosen.
+  const unknownProvider = findComputeVmProviderUi(requestedProvider) == null;
+  const provider = unknownProvider
+    ? defaultComputeVmProvider(catalog)
+    : requestedProvider;
   const providerUi = getComputeVmProviderUi(provider);
   const hostCatalog = providerCatalog(catalog, provider);
+  const knownProviders = catalog.providers.filter(
+    (value) => findComputeVmProviderUi(value) != null,
+  );
   const availableVolumes = volumes.filter(
     (volume) =>
       operatingSystem === "linux" &&
@@ -497,6 +510,7 @@ export function VmCreateModal({
   const creationBlocked =
     catalogLoading ||
     !!creationUnavailable ||
+    unknownProvider ||
     fundingUnavailable ||
     recommendationPending ||
     volumeUnsupported;
@@ -826,6 +840,14 @@ export function VmCreateModal({
           description="Fetching machine choices, funding options, and prices."
           style={{ marginBottom: 16 }}
         />
+      ) : unknownProvider ? (
+        <Alert
+          showIcon
+          type="warning"
+          title={`This page can't configure ${requestedProvider} VMs`}
+          description={`${UNKNOWN_PROVIDER_ACTION_REASON} Or choose another cloud provider below.`}
+          style={{ marginBottom: 16 }}
+        />
       ) : creationUnavailable ? (
         <Alert
           showIcon
@@ -989,18 +1011,27 @@ export function VmCreateModal({
                 if (nextOs === "windows") {
                   // Windows runs only where a provider supports it.
                   const windowsProvider =
-                    catalog.providers.find(
+                    knownProviders.find(
                       (value) =>
                         getComputeVmProviderUi(value).capabilities
                           .windowsSupported,
                     ) ?? provider;
+                  const windowsPlacement = getComputeVmProviderUi(
+                    windowsProvider,
+                  ).defaultPlacement({
+                    catalog,
+                    hostCatalog: providerCatalog(catalog, windowsProvider),
+                    selection: { ...selection, operating_system: "windows" },
+                    bootDiskGb: draft.boot_disk_gb,
+                  });
                   patchDraft({
                     operating_system: "windows",
                     provider: windowsProvider,
                     architecture: "x86_64",
-                    region: catalog.defaults.region,
-                    zone: catalog.defaults.zone,
-                    machine_type: catalog.defaults.machine_type,
+                    region: windowsPlacement.region,
+                    zone: windowsPlacement.zone,
+                    machine_type: windowsPlacement.machine_type,
+                    provider_platform: undefined,
                     gpu_type: undefined,
                     gpu_count: 0,
                     home_volume: undefined,
@@ -1025,7 +1056,7 @@ export function VmCreateModal({
           >
             <Select
               disabled={operatingSystem === "windows"}
-              options={catalog.providers
+              options={knownProviders
                 .filter(
                   (value) =>
                     operatingSystem !== "windows" ||
@@ -1862,15 +1893,18 @@ export function VolumeCreateModal({
   onCreate: (values: VolumeDraft) => Promise<void>;
 }) {
   const [form] = Form.useForm<VolumeDraft>();
-  const initialProvider = catalog.defaults.provider;
+  // a provider with persistent volumes, known to this page
+  const initialProvider = defaultComputeVmProvider(
+    catalog,
+    (ui) => ui.capabilities.supportsPersistentVolumes,
+  );
   const initial = {
     name: "home-data",
     funding_source: undefined,
     accept_course_retention: false,
     provider: initialProvider,
     funding_mode: catalog.default_funding_mode,
-    region: catalog.defaults.region,
-    zone: catalog.defaults.zone,
+    ...defaultComputeVmLocation(catalog, initialProvider),
     size_gb: normalizedVolumeSizeGb(initialProvider, 50),
   };
   const [draft, setDraft] = useState<Partial<VolumeDraft>>(initial);
@@ -2009,30 +2043,17 @@ export function VolumeCreateModal({
               options={catalog.providers
                 .filter(
                   (value) =>
-                    getComputeVmProviderUi(value).capabilities
-                      .supportsPersistentVolumes,
+                    findComputeVmProviderUi(value)?.capabilities
+                      .supportsPersistentVolumes === true,
                 )
                 .map((value) => ({
                   value,
                   label: getProviderDescriptor(value).label,
                 }))}
               onChange={(nextProvider: ManagedComputeProviderId) => {
-                const nextUi = getComputeVmProviderUi(nextProvider);
-                const nextCatalog = providerCatalog(catalog, nextProvider);
-                // the provider's default location: the catalog default where
-                // it has zones, else its first region
-                const defaultLocation = nextUi.capabilities.supportsZones
-                  ? {
-                      region: catalog.defaults.region,
-                      zone: catalog.defaults.zone,
-                    }
-                  : {
-                      region: nextUi.regionOptions(nextCatalog, {})[0]?.value,
-                      zone: nextUi.zoneOptions(nextCatalog, {})[0]?.value,
-                    };
                 patchDraft({
                   provider: nextProvider,
-                  ...defaultLocation,
+                  ...defaultComputeVmLocation(catalog, nextProvider),
                   size_gb: normalizedVolumeSizeGb(nextProvider, draft.size_gb),
                 });
               }}
@@ -2378,7 +2399,19 @@ function VmMachineTypeModal({
   }, [vm]);
 
   if (!vm) return null;
-  const providerUi = getComputeVmProviderUi(vm.provider);
+  const providerUi = findComputeVmProviderUi(vm.provider);
+  if (providerUi == null) {
+    return (
+      <Modal
+        open
+        title={`Change machine type for ${vm.name}`}
+        footer={null}
+        onCancel={onCancel}
+      >
+        <Alert showIcon type="warning" title={UNKNOWN_PROVIDER_ACTION_REASON} />
+      </Modal>
+    );
+  }
   const hostCatalog = providerCatalog(catalog, vm.provider);
   const selection: ProviderSelection = {
     operating_system: vm.operating_system,
@@ -2499,7 +2532,7 @@ function VmStartModal({
   useEffect(() => setStopAfterMinutes(vm?.stop_after_minutes ?? null), [vm]);
 
   if (!vm) return null;
-  const { CapacityNotice } = getComputeVmProviderUi(vm.provider);
+  const CapacityNotice = findComputeVmProviderUi(vm.provider)?.CapacityNotice;
   const hostCatalog = providerCatalog(catalog, vm.provider);
   const selection: ProviderSelection = {
     region: vm.region,
@@ -3171,9 +3204,10 @@ export function ProjectComputeVms({
   }, [accessVm?.id, accountMode]);
 
   const defaultVm = (): VmDraft => {
-    const defaultProvider = catalog?.defaults.provider ?? "gcp";
+    const defaultProvider = defaultComputeVmProvider(catalog);
     const defaultUi = getComputeVmProviderUi(defaultProvider);
-    // Without a catalog, a placeholder the form can show until it loads.
+    // Without a catalog, an empty placement until it loads (creating is
+    // blocked meanwhile).
     const placement = catalog
       ? defaultUi.defaultPlacement({
           catalog,
@@ -3191,9 +3225,9 @@ export function ProjectComputeVms({
             }),
         })
       : {
-          region: "us-central1",
-          zone: "us-central1-a",
-          machine_type: "e2-standard-2",
+          region: "",
+          zone: undefined,
+          machine_type: "",
           pricing_model: "on_demand" as const,
           gpu_count: 0,
           boot_disk_gb: 20,
@@ -4377,6 +4411,11 @@ export function ProjectComputeVms({
               vm={vm}
               accountMode={accountMode}
               accountId={accountId}
+              disabledReason={
+                findComputeVmProviderUi(vm.provider) == null
+                  ? UNKNOWN_PROVIDER_ACTION_REASON
+                  : undefined
+              }
               onStop={() => void setVmRunning(vm, false)}
               onStart={() => {
                 // a start that provisions a new instance first shows whether
@@ -4403,11 +4442,15 @@ export function ProjectComputeVms({
                   items: [
                     {
                       key: "machine-type",
-                      disabled: vm.state !== "stopped",
+                      disabled:
+                        vm.state !== "stopped" ||
+                        findComputeVmProviderUi(vm.provider) == null,
                       label:
-                        vm.state === "stopped"
-                          ? "Change machine type"
-                          : "Change machine type (stop first)",
+                        findComputeVmProviderUi(vm.provider) == null
+                          ? "Change machine type (reload this page first)"
+                          : vm.state === "stopped"
+                            ? "Change machine type"
+                            : "Change machine type (stop first)",
                     },
                     {
                       key: "pricing-model",
@@ -4562,7 +4605,14 @@ export function ProjectComputeVms({
             <Button
               size="small"
               disabled={
-                volume.state !== "ready" || volumeFundingUnavailable(volume)
+                volume.state !== "ready" ||
+                volumeFundingUnavailable(volume) ||
+                findComputeVmProviderUi(volume.provider) == null
+              }
+              title={
+                findComputeVmProviderUi(volume.provider) == null
+                  ? UNKNOWN_PROVIDER_ACTION_REASON
+                  : undefined
               }
               onClick={() => setResizeVolumeTarget(volume)}
             >

@@ -23,15 +23,19 @@ const SCANNED_FILES = [
     .map((name) => `project/${name}`),
 ];
 
+// Any quoted provider id is a provider-specific branch in disguise (a
+// comparison, an includes() list, an object key, an argument, a template
+// literal), as are GCP- and Nebius-specific helpers.
 const PATTERNS: RegExp[] = [
-  /[!=]==\s*["'](gcp|nebius)["']/,
-  /["'](gcp|nebius)["']\s*[!=]==/,
-  /\bcase\s+["'](gcp|nebius)["']\s*:/,
-  /:\s*["']gcp["']\s*\|\s*["']nebius["']/,
+  /["'`](gcp|nebius|hyperstack|runpod)["'`]/,
+  /\b(gcp|nebius|hyperstack|runpod)\s*:/i,
   /\b(getGcp|getNebius)\w*\(/,
   /\bNEBIUS_/,
   /\bgcpMachine\w*\(/,
 ];
+
+// Lines that may match, as "path:trimmed line", each with its reason.
+const ALLOWLIST = new Set<string>([]);
 
 describe("managed compute provider branching in the VM dialogs", () => {
   it("scans the VM dialog files", () => {
@@ -45,7 +49,10 @@ describe("managed compute provider branching in the VM dialogs", () => {
       readFileSync(join(FRONTEND, file), "utf8")
         .split("\n")
         .forEach((line, index) => {
-          if (PATTERNS.some((pattern) => pattern.test(line))) {
+          if (
+            PATTERNS.some((pattern) => pattern.test(line)) &&
+            !ALLOWLIST.has(`${file}:${line.trim()}`)
+          ) {
             violations.push(
               `${relative(FRONTEND, join(FRONTEND, file))}:${index + 1}: ${line.trim()}`,
             );

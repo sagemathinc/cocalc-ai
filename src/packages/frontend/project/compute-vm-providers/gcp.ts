@@ -34,6 +34,7 @@ export const gcpComputeVmUi: ComputeVmProviderUi = {
   label: capabilities.label,
   placementPicker: "fields",
   architectures: ["x86_64", "arm64"],
+  // keep in sync with COMPUTE_PUBLIC_EGRESS_USD_PER_GB in server/compute/worker.ts
   egressUsdPerGb: 0.1,
   persistentVolumeLabel: "Balanced persistent SSD",
 
@@ -111,24 +112,42 @@ export const gcpComputeVmUi: ComputeVmProviderUi = {
     rankRegions,
   }) => {
     const defaults = catalog.defaults;
-    let zone = defaults.zone;
-    let region = defaults.region;
-    if (rankRegions) {
-      // the nearest compatible region and its first zone
-      const placement = { ...selection, region: undefined, zone: undefined };
-      const nearestRegion = rankRegions(
-        gcpComputeVmUi.regionOptions(hostCatalog, placement),
-      )[0]?.value;
-      const nearestZone = nearestRegion
+    // The catalog defaults describe the default provider's placement; they
+    // are this provider's only when it is that provider.
+    const own = defaults.provider === gcpComputeVmUi.id && !!defaults.zone;
+    let zone = own ? defaults.zone : undefined;
+    let region = own ? defaults.region : undefined;
+    if (rankRegions || !own) {
+      // the nearest (or first) compatible region and its first zone
+      const placement = {
+        ...selection,
+        architecture: "x86_64" as const,
+        region: undefined,
+        zone: undefined,
+      };
+      const regions = gcpComputeVmUi.regionOptions(hostCatalog, placement);
+      const firstRegion = (rankRegions ? rankRegions(regions) : regions)[0]
+        ?.value;
+      const firstZone = firstRegion
         ? gcpComputeVmUi.zoneOptions(hostCatalog, {
             ...placement,
-            region: nearestRegion,
+            region: firstRegion,
           })[0]?.value
         : undefined;
-      zone = nearestZone ?? defaults.zone;
-      region = regionFromZone(zone);
+      zone = firstZone ?? zone;
+      region = zone ? regionFromZone(zone) : region;
     }
-    const machine_type = defaults.machine_type;
+    const machineSelection = {
+      ...selection,
+      architecture: "x86_64" as const,
+      region,
+      zone,
+    };
+    const machine_type =
+      own && defaults.machine_type
+        ? defaults.machine_type
+        : gcpComputeVmUi.machineOptions(hostCatalog, machineSelection)[0]
+            ?.value;
     return {
       architecture: "x86_64",
       region,

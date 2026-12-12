@@ -6,7 +6,11 @@
 // Registry of the frontend halves of the managed compute providers (see
 // ./types.ts). Adding a provider: an adapter file and one line here.
 
-import type { ManagedComputeProviderId } from "@cocalc/util/compute-vm-providers";
+import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
+import {
+  MANAGED_COMPUTE_PROVIDER_IDS,
+  type ManagedComputeProviderId,
+} from "@cocalc/util/compute-vm-providers";
 import { gcpComputeVmUi } from "./gcp";
 import { nebiusComputeVmUi } from "./nebius";
 import type { ComputeVmProviderUi } from "./types";
@@ -51,6 +55,87 @@ export function findComputeVmProviderUi(
     : undefined;
 }
 
+/** Shown on actions for a VM or volume whose provider this page doesn't
+ * know (a newer server than this page). */
+export const UNKNOWN_PROVIDER_ACTION_REASON =
+  "Reload this page to manage this provider's VMs and volumes.";
+
+/** The catalog with only the providers this page knows. During a rollout
+ * the server may offer a provider before every browser has its adapter:
+ * that provider is left out here rather than breaking the dialogs, and a
+ * default provider it doesn't know is replaced by the first one it does
+ * (with that provider's location and machine left to its adapter). */
+export function withKnownComputeVmProviders(
+  catalog: ComputeCatalog,
+): ComputeCatalog {
+  const known = (id: unknown) => findComputeVmProviderUi(id) != null;
+  const providers = catalog.providers.filter(known);
+  const defaults =
+    known(catalog.defaults.provider) || providers.length === 0
+      ? catalog.defaults
+      : {
+          ...catalog.defaults,
+          provider: providers[0],
+          region: "",
+          zone: "",
+          machine_type: "",
+        };
+  return {
+    ...catalog,
+    providers,
+    operating_systems: catalog.operating_systems.map((os) => ({
+      ...os,
+      providers: os.providers.filter(known),
+    })),
+    defaults,
+  };
+}
+
+/** The provider to preselect: the catalog default if it qualifies, else the
+ * first offered provider that qualifies, else the first provider id (a
+ * placeholder while nothing is offered, e.g. before the catalog loads). */
+export function defaultComputeVmProvider(
+  catalog: ComputeCatalog | undefined,
+  qualifies: (ui: ComputeVmProviderUi) => boolean = () => true,
+): ManagedComputeProviderId {
+  const ok = (id: unknown) => {
+    const ui = findComputeVmProviderUi(id);
+    return ui != null && qualifies(ui);
+  };
+  if (catalog && ok(catalog.defaults.provider)) {
+    return catalog.defaults.provider;
+  }
+  return catalog?.providers.find(ok) ?? MANAGED_COMPUTE_PROVIDER_IDS[0];
+}
+
+/** A provider's default location: the catalog defaults when they are its
+ * own (they describe the catalog's default provider), else its first region
+ * and that region's first zone. */
+export function defaultComputeVmLocation(
+  catalog: ComputeCatalog,
+  id: ManagedComputeProviderId,
+): { region?: string; zone?: string } {
+  if (id === catalog.defaults.provider && catalog.defaults.region) {
+    return {
+      region: catalog.defaults.region,
+      zone: catalog.defaults.zone || undefined,
+    };
+  }
+  const ui = getComputeVmProviderUi(id);
+  const hostCatalog = catalog.provider_catalogs[id];
+  const region = ui.regionOptions(hostCatalog, {})[0]?.value;
+  const zone = region
+    ? ui.zoneOptions(hostCatalog, { region })[0]?.value
+    : undefined;
+  return { region, zone };
+}
+
+// Volume helpers accept any provider value: they also run for existing
+// volumes, whose provider this page may not know (then: no increment).
+function volumeIncrementGb(id: ManagedComputeProviderId): number | undefined {
+  return findComputeVmProviderUi(id)?.capabilities.volumeSizeIncrementGb;
+}
+
 /** Volume size accepted by a provider: a positive whole number of GB, in its
  * increment if it has one; undefined if invalid. */
 export function effectiveVolumeSizeGb(
@@ -59,8 +144,7 @@ export function effectiveVolumeSizeGb(
 ): number | undefined {
   const sizeGb = Number(requestedSizeGb);
   if (!Number.isFinite(sizeGb) || sizeGb <= 0) return undefined;
-  const increment =
-    getComputeVmProviderUi(id).capabilities.volumeSizeIncrementGb;
+  const increment = volumeIncrementGb(id);
   if (increment && sizeGb % increment !== 0) return undefined;
   return sizeGb;
 }
@@ -72,8 +156,7 @@ export function normalizedVolumeSizeGb(
   requestedSizeGb?: number,
 ): number {
   const sizeGb = Number(requestedSizeGb);
-  const increment =
-    getComputeVmProviderUi(id).capabilities.volumeSizeIncrementGb;
+  const increment = volumeIncrementGb(id);
   if (!increment) {
     return Number.isFinite(sizeGb) && sizeGb > 0 ? sizeGb : 50;
   }
@@ -86,8 +169,7 @@ export function volumeSizeInput(id: ManagedComputeProviderId): {
   min: number;
   step: number;
 } {
-  const increment =
-    getComputeVmProviderUi(id).capabilities.volumeSizeIncrementGb;
+  const increment = volumeIncrementGb(id);
   return increment ? { min: increment, step: increment } : { min: 10, step: 1 };
 }
 
@@ -95,10 +177,10 @@ export function volumeSizeInput(id: ManagedComputeProviderId): {
 export function volumeIncrementNote(
   id: ManagedComputeProviderId,
 ): string | undefined {
-  const { label, volumeSizeIncrementGb } =
-    getComputeVmProviderUi(id).capabilities;
-  return volumeSizeIncrementGb
-    ? `${label} persistent volumes are available in ${volumeSizeIncrementGb} GB increments.`
+  const capabilities = findComputeVmProviderUi(id)?.capabilities;
+  const increment = capabilities?.volumeSizeIncrementGb;
+  return capabilities && increment
+    ? `${capabilities.label} persistent volumes are available in ${increment} GB increments.`
     : undefined;
 }
 
@@ -108,10 +190,10 @@ export function volumeSizeProblem(
   sizeGb: number,
 ): string | undefined {
   if (!Number.isInteger(sizeGb)) return "Size must be a whole number of GB.";
-  const { label, volumeSizeIncrementGb } =
-    getComputeVmProviderUi(id).capabilities;
-  if (volumeSizeIncrementGb && sizeGb % volumeSizeIncrementGb !== 0) {
-    return `${label} volumes must be a multiple of ${volumeSizeIncrementGb} GB.`;
+  const capabilities = findComputeVmProviderUi(id)?.capabilities;
+  const increment = capabilities?.volumeSizeIncrementGb;
+  if (capabilities && increment && sizeGb % increment !== 0) {
+    return `${capabilities.label} volumes must be a multiple of ${increment} GB.`;
   }
 }
 

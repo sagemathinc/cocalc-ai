@@ -4,7 +4,10 @@
  */
 
 import type { CourseVmFundingSource } from "@cocalc/util/compute-vm-funding";
-import type { ManagedComputeProviderId } from "@cocalc/util/compute-vm-providers";
+import {
+  MANAGED_COMPUTE_PROVIDER_IDS,
+  type ManagedComputeProviderId,
+} from "@cocalc/util/compute-vm-providers";
 
 export interface VmCreateCliValues {
   name: string;
@@ -72,7 +75,7 @@ export function vmCreateCli(opts: {
     "vm",
     "create",
     "--provider",
-    values.provider ?? "gcp",
+    values.provider ?? MANAGED_COMPUTE_PROVIDER_IDS[0],
     "--os",
     values.operating_system ?? "linux",
     "--funding-mode",
@@ -192,7 +195,7 @@ export function volumeCreateCli(opts: {
     "volume",
     "create",
     "--provider",
-    opts.values.provider ?? "gcp",
+    opts.values.provider ?? MANAGED_COMPUTE_PROVIDER_IDS[0],
     "--funding-mode",
     opts.values.funding_mode ?? "account-prepaid",
     "--region",
