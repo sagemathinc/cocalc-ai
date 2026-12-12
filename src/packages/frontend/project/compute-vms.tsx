@@ -2241,9 +2241,8 @@ export function VolumeResizeModal({
         type="info"
         title={
           monthlyPrice == null
-            ? volume
-              ? getComputeVmProviderUi(volume.provider).persistentVolumeLabel
-              : "Persistent SSD"
+            ? (findComputeVmProviderUi(volume?.provider)
+                ?.persistentVolumeLabel ?? "Persistent volume")
             : "Estimated storage: $" + monthlyPrice.toFixed(2) + "/month"
         }
         description={
