@@ -10,8 +10,8 @@ export { SelfHostProvider } from "./self-host/provider";
 export * as Hyperstack from "./hyperstack";
 export {
   setHyperstackConfig,
-  HyperstackProvider,
-  type HyperstackCreds,
+  HyperstackManagedVmCloud,
+  type HyperstackManagedVmCreds,
 } from "./hyperstack";
 export * as Lambda from "./lambda";
 export { LambdaProvider, type LambdaCreds } from "./lambda";

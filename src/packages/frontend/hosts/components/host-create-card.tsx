@@ -71,7 +71,6 @@ const formatCpuRamDiskSummary = ({
 const providerShortName = (value: string, label: string) => {
   if (value === "gcp") return "Google";
   if (value === "nebius") return "Nebius";
-  if (value === "hyperstack") return "Hyperstack";
   if (value === "lambda") return "Lambda";
   if (value === "self-host") return "Self-hosted";
   return label;
@@ -80,7 +79,6 @@ const providerShortName = (value: string, label: string) => {
 const providerDescription = (value: string) => {
   if (value === "gcp") return "Broad regions, steady CPU and GPU capacity.";
   if (value === "nebius") return "High-end GPU and HPC hosts.";
-  if (value === "hyperstack") return "Large CPU/RAM and GPU catalog.";
   if (value === "lambda") return "Compact GPU cloud catalog.";
   if (value === "self-host") return "Admin-only user-managed host.";
   return "Configure this provider.";
