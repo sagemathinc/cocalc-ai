@@ -1,4 +1,5 @@
 import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
+import { MANAGED_COMPUTE_PROVIDER_IDS } from "@cocalc/util/compute-vm-providers";
 
 // Form scaffolding only: never use this to authorize creation or quote prices.
 // Empty inventories prevent presenting example machines as available capacity.
@@ -9,7 +10,7 @@ export const VM_PREVIEW_CATALOG: ComputeCatalog = {
   default_funding_mode: "account-prepaid",
   operating_systems: [],
   defaults: {
-    provider: "gcp",
+    provider: MANAGED_COMPUTE_PROVIDER_IDS[0],
     operating_system: "linux",
     architecture: "x86_64",
     region: "",

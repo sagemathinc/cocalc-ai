@@ -8,12 +8,15 @@ export default function VmPowerControls({
   accountMode,
   onStart,
   onStop,
+  disabledReason,
 }: {
   vm: ComputeVm;
   accountId?: string;
   accountMode: boolean;
   onStart: () => void;
   onStop: () => void;
+  /** When set, start and stop are disabled with this explanation. */
+  disabledReason?: string;
 }) {
   if (!accountMode && (!accountId || vm.owner_account_id !== accountId))
     return null;
@@ -29,7 +32,10 @@ export default function VmPowerControls({
       <Button
         size="small"
         icon={<PauseOutlined aria-hidden />}
-        disabled={["stopping", "deleting"].includes(vm.state)}
+        disabled={
+          !!disabledReason || ["stopping", "deleting"].includes(vm.state)
+        }
+        title={disabledReason}
       >
         Stop
       </Button>
@@ -38,7 +44,11 @@ export default function VmPowerControls({
     <Button
       size="small"
       icon={<CaretRightOutlined aria-hidden />}
-      disabled={["starting", "stopping", "deleting"].includes(vm.state)}
+      disabled={
+        !!disabledReason ||
+        ["starting", "stopping", "deleting"].includes(vm.state)
+      }
+      title={disabledReason}
       onClick={onStart}
     >
       Start
