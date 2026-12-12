@@ -69,6 +69,15 @@ export function withKnownComputeVmProviders(
   catalog: ComputeCatalog,
 ): ComputeCatalog {
   const known = (id: unknown) => findComputeVmProviderUi(id) != null;
+  // Unchanged when every provider is known, so the catalog keeps its identity
+  // (callers memoize on it).
+  if (
+    catalog.providers.every(known) &&
+    catalog.operating_systems.every((os) => os.providers.every(known)) &&
+    (known(catalog.defaults.provider) || catalog.providers.length === 0)
+  ) {
+    return catalog;
+  }
   const providers = catalog.providers.filter(known);
   const defaults =
     known(catalog.defaults.provider) || providers.length === 0

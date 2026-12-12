@@ -84,6 +84,10 @@ describe("a provider this page doesn't know", () => {
     expect(defaultComputeVmProvider(serverCatalog)).toBe(knownProvider);
   });
 
+  it("(control) a catalog of known providers passes through unchanged", () => {
+    expect(withKnownComputeVmProviders(knownCatalog)).toBe(knownCatalog);
+  });
+
   it("does not break the create dialog, and blocks creating that provider", () => {
     render(<VmCreateModal {...createProps(serverCatalog, FAKE)} />);
     expect(
