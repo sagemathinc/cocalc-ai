@@ -1137,6 +1137,10 @@ export function ChatRoomThreadPanel({
       {
         threadId: selectedRunningSessionIdForInterrupt,
         senderId: field<string>(selectedRunningCodexMessage, "sender_id"),
+        // Only the turn the person saw: a delayed or replayed request (say, a
+        // phone tab restored later) must not stop a newer turn instead.
+        expectedMessageId:
+          field<string>(selectedRunningCodexMessage, "message_id") || undefined,
       },
     );
     if (!ok) {
