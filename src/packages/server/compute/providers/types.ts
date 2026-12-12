@@ -163,7 +163,7 @@ export interface ManagedComputeProviderAdapter {
   bootstrapSshHostIdentityScript(): string;
   /** Block device of an attached home volume inside the VM. */
   homeVolumeDevicePath(
-    volume: Pick<ComputeVolumeRow, "provider_disk_id">,
+    volume: Pick<ComputeVolumeRow, "provider_disk_id" | "metadata">,
   ): string;
 
   // ---- instance lifecycle ----

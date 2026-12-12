@@ -29,6 +29,14 @@ import {
   toDecimal,
   type MoneyValue,
 } from "@cocalc/util/money";
+import {
+  findHyperstackFlavor,
+  loadHyperstackPriceIndex,
+} from "@cocalc/server/compute/providers/hyperstack-catalog";
+import {
+  hyperstackFlavorPrice,
+  hyperstackVolumeUsdPerHour,
+} from "@cocalc/server/compute/providers/hyperstack-pricing";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import {
   ensureAccountUsageWindowsForEvent,
@@ -1336,6 +1344,59 @@ async function estimateNebiusRateBreakdown(
   );
 }
 
+/** Hyperstack (list price plus the site surcharge): a VM is its flavor and
+ * public IP while running (its stop deletes the instance and boot disk); a
+ * disk-only estimate is a network volume, billed running or stopped. */
+async function estimateHyperstackRateBreakdown(
+  input: DedicatedHostRateEstimateInput,
+): Promise<HostPriceBreakdown | undefined> {
+  const prices = await loadHyperstackPriceIndex();
+  if (!prices) return undefined;
+  const machineType = `${input.machine_type ?? ""}`.trim();
+  const region = `${input.region ?? ""}`.trim();
+  const items: HostPriceBreakdown["items"] = [];
+  if (machineType) {
+    const flavor = await findHyperstackFlavor(machineType, region);
+    if (!flavor) return undefined;
+    const price = hyperstackFlavorPrice(flavor, prices);
+    if (!price) return undefined;
+    items.push(
+      {
+        key: Number(flavor.gpu_count ?? 0) > 0 ? "gpu" : "vm",
+        label: `Hyperstack ${machineType}`,
+        usd_per_hour: price.instance_usd_per_hour,
+        billing_states: ["running"],
+      },
+      {
+        key: "public_ipv4",
+        label: "Public IPv4 address",
+        usd_per_hour: price.public_ip_usd_per_hour,
+        billing_states: ["running"],
+      },
+    );
+  } else {
+    const volume = hyperstackVolumeUsdPerHour(Number(input.disk_gb), prices);
+    if (volume == null) return undefined;
+    items.push({
+      key: "disk",
+      label: "Network volume",
+      usd_per_hour: volume,
+      billing_states: ["running", "stopped"],
+    });
+  }
+  const settings = await getServerSettings();
+  return hostPriceBreakdownForBillingState(
+    applyDedicatedHostSurchargeToBreakdown(
+      {
+        items,
+        total_usd_per_hour: items.reduce((t, i) => t + i.usd_per_hour, 0),
+      },
+      getDedicatedHostSurchargeFraction("hyperstack", settings),
+    ),
+    input.billing_state ?? "running",
+  );
+}
+
 function pricingConfiguration(
   input: DedicatedHostRateEstimateInput,
 ): DedicatedHostPricingSnapshot["configuration"] {
@@ -1367,6 +1428,8 @@ export async function estimateDedicatedHostRate(
         return await estimateGcpRateBreakdown(input);
       case "nebius":
         return await estimateNebiusRateBreakdown(input);
+      case "hyperstack":
+        return await estimateHyperstackRateBreakdown(input);
       default:
         return undefined;
     }

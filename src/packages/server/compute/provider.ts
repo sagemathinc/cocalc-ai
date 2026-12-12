@@ -324,9 +324,11 @@ export function managedVmBootstrapScript(
   const encodedKeys = Buffer.from(`${keys}\n`, "utf8").toString("base64");
   const adapter = getComputeProviderAdapter(vm.provider);
   const sshKeyInstall = adapter.bootstrapSshKeysScript(encodedKeys);
-  const volumeDevice = volume
-    ? adapter.homeVolumeDevicePath(volume)
-    : undefined;
+  // "after-create" providers learn the device only when they attach it
+  const volumeDevice =
+    volume && adapter.capabilities.homeVolumeAttach === "in-spec"
+      ? adapter.homeVolumeDevicePath(volume)
+      : undefined;
   const preserveSshHostIdentity = adapter.bootstrapSshHostIdentityScript();
   const volumeSetup =
     volume && adapter.capabilities.homeVolumeAttach === "in-spec"

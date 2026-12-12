@@ -159,6 +159,12 @@ import {
   isSupportedCatalogGcpMachineType,
 } from "@cocalc/util/project-host-pricing";
 import { getCatalog as getHostCatalog } from "./hosts";
+import {
+  hyperstackCatalogMachines,
+  hyperstackHostCatalog,
+  loadHyperstackMachines,
+} from "@cocalc/server/compute/providers/hyperstack-catalog";
+
 import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
 import { getManagedVmProjectSshPublicKey } from "@cocalc/server/projects/managed-vm-ssh-config";
@@ -773,6 +779,55 @@ const COMPUTE_MACHINE_CATALOGS: Record<
     },
     supportsMachineType: () => true,
     minimumBootDiskGbForMachineChange: () => 10,
+  },
+  hyperstack: {
+    // Empty (undefined) unless the API key is set and Hyperstack VMs are
+    // enabled: that gates new VMs, while existing ones stay manageable.
+    loadCatalog: async () => {
+      const machines = await loadHyperstackMachines();
+      if (!machines?.length) return undefined;
+      const surcharge = getDedicatedHostSurchargeFraction(
+        "hyperstack",
+        await getServerSettings(),
+      );
+      return hyperstackHostCatalog(machines, surcharge);
+    },
+    defaults: (catalog) => {
+      const machines = hyperstackCatalogMachines(catalog);
+      const choice =
+        machines.find((m) => m.in_stock && m.gpu_count === 0) ??
+        machines.find((m) => m.in_stock) ??
+        machines[0];
+      return {
+        region: choice?.region ?? "",
+        zone: "",
+        machine_type: choice?.name ?? "",
+      };
+    },
+    resolveMachine: async (opts) => {
+      const machine = (await loadHyperstackMachines())?.find(
+        (m) => m.name === opts.machine_type && m.region === opts.region,
+      );
+      if (!machine) {
+        throw new Error(
+          `machine '${opts.machine_type}' is not available in ${opts.region}`,
+        );
+      }
+      return {
+        machine_type: machine.name,
+        architecture: "x86_64" as const,
+        cpu: machine.cpu,
+        ram_gb: machine.ram_gb,
+        gpu_type: machine.gpu_type,
+        gpu_count: machine.gpu_count,
+        // the flavor's root disk (bootDiskFixedByMachine)
+        minimum_boot_disk_gb: machine.disk_gb,
+        provider_spec: { ephemeral_gb: machine.ephemeral_gb },
+      };
+    },
+    supportsMachineType: () => true,
+    minimumBootDiskGbForMachineChange: (machine) =>
+      machine.minimum_boot_disk_gb,
   },
 };
 

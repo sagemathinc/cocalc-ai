@@ -183,6 +183,7 @@ export type SiteSettingsKeys =
   | "project_hosts_funding_mode"
   | "project_hosts_gcp_surcharge_percent"
   | "project_hosts_nebius_surcharge_percent"
+  | "project_hosts_hyperstack_surcharge_percent"
   | "nebius_spot_headroom_percent"
   | "cloudflare_mode"
   | "automatic_project_archiving_enabled"
@@ -1888,6 +1889,16 @@ export const site_settings_conf: SiteSettings = {
     tags: ["Project Hosts", "Cloud", "Nebius", "Commercialization"],
     group: "Compute / Project Hosts",
     subgroup: "Billing",
+  },
+  project_hosts_hyperstack_surcharge_percent: {
+    name: "Managed Compute VMs: Hyperstack - Site Surcharge (%)",
+    desc: "Percentage markup applied to Hyperstack VM and volume prices shown in the UI and used for billing. Prices start from Hyperstack's list price (the pricebook's original value), not any discount on this account.",
+    default: "0",
+    valid: onlyNonnegFloat,
+    to_val: toFloat,
+    tags: ["Cloud", "Hyperstack", "Commercialization"],
+    group: "Compute / Managed VMs",
+    subgroup: "Hyperstack",
   },
   nebius_spot_headroom_percent: {
     name: "Dedicated VMs: Nebius Spot - Cap Headroom (%)",

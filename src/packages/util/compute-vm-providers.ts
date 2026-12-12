@@ -11,7 +11,11 @@
 
 import { NEBIUS_SPOT_OFFERED } from "@cocalc/util/consts/nebius-spot";
 
-export const MANAGED_COMPUTE_PROVIDER_IDS = ["gcp", "nebius"] as const;
+export const MANAGED_COMPUTE_PROVIDER_IDS = [
+  "gcp",
+  "nebius",
+  "hyperstack",
+] as const;
 
 export type ManagedComputeProviderId =
   (typeof MANAGED_COMPUTE_PROVIDER_IDS)[number];
@@ -169,6 +173,37 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     stoppedMachineChange: "same-gpu",
     stoppedVmKeepsBootDisk: true,
     controllerSshIdentity: "bay",
+  },
+  // Stop deletes the instance and its boot disk; /home lives on a network
+  // volume attached after the instance runs (design v3, William Dec 11 2026).
+  hyperstack: {
+    label: "Hyperstack",
+    supportsZones: false,
+    // on-demand only in the first version
+    supportsSpot: false,
+    spotRequiresPreemptibleGpuMachine: false,
+    spotPricing: "catalog",
+    supportsPersistentVolumes: true,
+    volumeSizeIncrementGb: undefined,
+    defaultVolumeDiskType: "ssd",
+    volumePricingMachineType: undefined,
+    defaultBootDiskGb: 100,
+    egressBilled: false,
+    windowsSupported: false,
+    publicAddressModel: "instance-spec",
+    stopKeepsInstance: false,
+    pricingModelChange: "unsupported",
+    machineTypeChange: "replace-instance",
+    bootDiskFixedByMachine: true,
+    stopBeforeDelete: false,
+    sshKeySync: "ssh",
+    provisionalInstanceIds: false,
+    homeVolume: "required",
+    homeVolumeAttach: "after-create",
+    volumeResize: "unsupported",
+    stoppedMachineChange: "any-machine-in-region",
+    stoppedVmKeepsBootDisk: false,
+    controllerSshIdentity: "per-vm",
   },
 };
 

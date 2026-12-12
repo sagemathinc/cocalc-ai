@@ -82,7 +82,10 @@ import {
   volumeSizeInput,
   volumeSizeProblem,
   UNKNOWN_PROVIDER_ACTION_REASON,
+  computeVmProviderLabel,
+  hostProviderForVm,
 } from "./compute-vm-providers";
+import { findManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import {
   markRecommendedRegionOption,
   sortRegionOptionsByPreference,
@@ -536,7 +539,7 @@ export function VmCreateModal({
     price_display: "hourly",
     pricing_settings: pricingSettings,
   };
-  const descriptor = getProviderDescriptor(provider);
+  const hostProvider = hostProviderForVm(provider);
   const rankRegions = (options: HostFieldOption[]) =>
     sortRegionOptionsByPreference({
       options,
@@ -553,18 +556,24 @@ export function VmCreateModal({
       sortMachinesByPrice ? "price" : "type",
     ) ?? [];
   const gpuOptions = compatibleOptions(
-    descriptor.getOptions(hostCatalog, selection).gpu_type ?? [],
+    (hostProvider
+      ? getProviderDescriptor(hostProvider).getOptions(hostCatalog, selection)
+          .gpu_type
+      : undefined) ?? [],
   );
-  const price = getProviderPriceEstimate(
-    provider,
-    hostCatalog,
-    selection,
-    pricingSettings,
-  );
+  const price =
+    hostProvider &&
+    getProviderPriceEstimate(
+      hostProvider,
+      hostCatalog,
+      selection,
+      pricingSettings,
+    );
   const standardFallbackPrice =
     draft.pricing_model === "spot" && draft.allow_on_demand_fallback
-      ? getProviderPriceEstimate(
-          provider,
+      ? hostProvider &&
+        getProviderPriceEstimate(
+          hostProvider,
           hostCatalog,
           { ...selection, pricing_model: "on_demand" },
           pricingSettings,
@@ -1064,7 +1073,7 @@ export function VmCreateModal({
                 )
                 .map((value) => ({
                   value,
-                  label: getProviderDescriptor(value).label,
+                  label: computeVmProviderLabel(value),
                 }))}
               onChange={(nextProvider: ManagedComputeProviderId) => {
                 const placement = getComputeVmProviderUi(
@@ -1263,7 +1272,7 @@ export function VmCreateModal({
               rules={[{ required: providerUi.capabilities.supportsZones }]}
               style={{ flex: "1 1 280px" }}
             >
-              {!descriptor.supports.zone ? (
+              {!providerUi.capabilities.supportsZones ? (
                 <Input disabled placeholder="Provider-managed location" />
               ) : zoneOptions.length ? (
                 <HostOptionsSelect
@@ -1286,7 +1295,8 @@ export function VmCreateModal({
             </Form.Item>
           </Flex>
         )}
-        {descriptor.supports.gpuType &&
+        {!!hostProvider &&
+          getProviderDescriptor(hostProvider).supports.gpuType &&
           operatingSystem === "linux" &&
           draft.architecture !== "arm64" &&
           gpuOptions.length > 0 && (
@@ -2048,7 +2058,7 @@ export function VolumeCreateModal({
                 )
                 .map((value) => ({
                   value,
-                  label: getProviderDescriptor(value).label,
+                  label: computeVmProviderLabel(value),
                 }))}
               onChange={(nextProvider: ManagedComputeProviderId) => {
                 patchDraft({
@@ -2096,7 +2106,8 @@ export function VolumeCreateModal({
             rules={[{ required: providerUi.capabilities.supportsZones }]}
             style={{ flex: "1 1 220px" }}
           >
-            {!getProviderDescriptor(provider).supports.zone ? (
+            {!findManagedComputeProviderCapabilities(provider)
+              ?.supportsZones ? (
               <Input disabled placeholder="Provider-managed location" />
             ) : zoneOptions.length ? (
               <HostOptionsSelect options={zoneOptions} />
@@ -2431,14 +2442,16 @@ function VmMachineTypeModal({
     providerUi.machineChangeOptions(hostCatalog, selection, vm),
     sortByPrice ? "price" : "type",
   );
-  const estimate = machineType
-    ? getProviderPriceEstimate(
-        vm.provider,
-        hostCatalog,
-        selection,
-        pricingSettings,
-      )
-    : undefined;
+  const vmHostProvider = hostProviderForVm(vm.provider);
+  const estimate =
+    machineType && vmHostProvider
+      ? getProviderPriceEstimate(
+          vmHostProvider,
+          hostCatalog,
+          selection,
+          pricingSettings,
+        )
+      : undefined;
 
   return (
     <Modal
@@ -2656,8 +2669,7 @@ export function VmDetailsModal({
           </Text>
           <div>
             <Text type="secondary">
-              {getProviderDescriptor(vm.provider).label} ·{" "}
-              {vm.zone ?? vm.region}
+              {computeVmProviderLabel(vm.provider)} · {vm.zone ?? vm.region}
             </Text>
           </div>
           <div style={{ marginTop: 8 }}>
@@ -3265,7 +3277,7 @@ export function ProjectComputeVms({
   const openSimilar = (vm: ComputeVm) => {
     if (!catalog?.providers.includes(vm.provider)) {
       setError(
-        `${getProviderDescriptor(vm.provider).label} is not configured for new managed compute VMs.`,
+        `${computeVmProviderLabel(vm.provider)} is not configured for new managed compute VMs.`,
       );
       return;
     }
@@ -4102,7 +4114,7 @@ export function ProjectComputeVms({
             <HostConfigChip
               icon={<EnvironmentOutlined />}
               label={vm.zone ?? vm.region}
-              detail={getProviderDescriptor(vm.provider).label}
+              detail={computeVmProviderLabel(vm.provider)}
               tone="blue"
               ariaLabel={`View location for ${vm.name}`}
               onClick={() => setDetailsVm(vm)}
