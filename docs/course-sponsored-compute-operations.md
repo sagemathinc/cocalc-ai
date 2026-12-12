@@ -5,7 +5,8 @@ reconciled named pilot are release gates, not implied by this document.
 
 ## Attesting The Deployment
 
-Production admission fails closed without a signed operator manifest. The
+Production admission fails closed without a signed operator manifest, except in
+the one-bay `co-resident-advisory` mode described below, which alerts instead. The
 manifest is an attestation of a completed deployment, not a deployment command.
 It does not revoke cloud credentials or upgrade workers. Before signing, inventory
 all bays, database writers, worker builds, provider credentials, and retired
