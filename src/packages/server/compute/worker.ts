@@ -128,7 +128,12 @@ import {
   ensureUnproxiedAddressDns,
   listManagedVmDnsRecords,
 } from "@cocalc/server/cloud/dns";
-import { getHostOwnerBaySshIdentity } from "@cocalc/server/cloud/ssh-key";
+import {
+  deleteComputeVmSshIdentity,
+  deleteSshIdentitiesOfDeletedComputeVms,
+  sweepComputeVmSshIdentityTempDirs,
+  withComputeVmControllerIdentity,
+} from "./vm-ssh-identity";
 import { syncManagedVmProjectSshConfig } from "@cocalc/server/projects/managed-vm-ssh-config";
 import type { ComputeVmRow, ComputeVolumeRow, ComputeWorkRow } from "./types";
 import type { ComputeVmProjectAccessRow } from "./types";
@@ -1716,7 +1721,6 @@ async function waitForSsh(
 ) {
   const deadline = Date.now() + timeoutMs;
   let lastError = "SSH is not ready";
-  const identity = await getHostOwnerBaySshIdentity();
   const homeVolume = vm.home_volume_id
     ? await getComputeVolumeById(vm.home_volume_id)
     : undefined;
@@ -1727,41 +1731,43 @@ async function waitForSsh(
     ? getComputeProviderAdapter(vm.provider).homeVolumeDevicePath(homeVolume)
     : undefined;
   const command = managedVmReadinessCommand(vm, expectedHomeDevice);
-  while (Date.now() < deadline) {
-    if (!vmReadinessIntentIsRunning(await getComputeVmById(vm.id))) return;
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const socket = net.createConnection({ host, port: 22 });
-        const timer = setTimeout(() => {
-          socket.destroy();
-          reject(new Error("TCP 22 timeout"));
-        }, 3000);
-        socket.once("connect", () => {
-          clearTimeout(timer);
-          socket.destroy();
-          resolve();
+  await withComputeVmControllerIdentity(vm, async (identity) => {
+    while (Date.now() < deadline) {
+      if (!vmReadinessIntentIsRunning(await getComputeVmById(vm.id))) return;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const socket = net.createConnection({ host, port: 22 });
+          const timer = setTimeout(() => {
+            socket.destroy();
+            reject(new Error("TCP 22 timeout"));
+          }, 3000);
+          socket.once("connect", () => {
+            clearTimeout(timer);
+            socket.destroy();
+            resolve();
+          });
+          socket.once("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
         });
-        socket.once("error", (err) => {
-          clearTimeout(timer);
-          reject(err);
-        });
-      });
-      await execFileAsync(
-        "ssh",
-        managedVmReadinessSshArgs({
-          privateKeyPath: identity.privateKeyPath,
-          destination: `${vm.ssh_user || "user"}@${host}`,
-          command,
-        }),
-        { timeout: 15_000 },
-      );
-      return;
-    } catch (err) {
-      lastError = `${err}`;
-      await new Promise((resolve) => setTimeout(resolve, 2000));
+        await execFileAsync(
+          "ssh",
+          managedVmReadinessSshArgs({
+            privateKeyPath: identity.privateKeyPath,
+            destination: `${vm.ssh_user || "user"}@${host}`,
+            command,
+          }),
+          { timeout: 15_000 },
+        );
+        return;
+      } catch (err) {
+        lastError = `${err}`;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
     }
-  }
-  throw new Error(`SSH readiness timed out: ${lastError}`);
+    throw new Error(`SSH readiness timed out: ${lastError}`);
+  });
 }
 
 export function managedVmReadinessSshArgs(opts: {
@@ -2704,6 +2710,16 @@ async function remove(vm: ComputeVmRow) {
   // Sponsored settlement is durable maintenance: payer outages must not turn
   // a confirmed provider deletion into failed resource work.
   if (!hasCourseVmFunding(next)) await closeVmBilling(next);
+  // The provider confirmed the deletion, so the VM's own key reaches
+  // nothing. A failure here is retried by the worker's startup sweep.
+  try {
+    await deleteComputeVmSshIdentity(vm.id);
+  } catch (err) {
+    logger.warn("could not delete a deleted VM's SSH identity", {
+      vm: vm.id.slice(0, 8),
+      err,
+    });
+  }
 }
 
 async function provisionVolume(volume: ComputeVolumeRow) {
@@ -3367,6 +3383,23 @@ export async function handleComputeWork(row: ComputeWorkRow) {
 
 export const SPONSORED_RESOURCE_WRITER_PROTOCOL_VERSION = 1;
 
+// Key directories left by an exited process, and identities whose VM's
+// deletion was confirmed but whose row a failed delete left behind.
+async function sweepStaleComputeVmSshIdentities(): Promise<void> {
+  try {
+    const swept = await sweepComputeVmSshIdentityTempDirs();
+    const forgotten = await deleteSshIdentitiesOfDeletedComputeVms();
+    if (swept || forgotten) {
+      logger.info("removed stale managed VM SSH identities", {
+        temp_dirs: swept,
+        deleted_vm_identities: forgotten,
+      });
+    }
+  } catch (err) {
+    logger.warn("managed VM SSH identity sweep failed", { err });
+  }
+}
+
 export function startComputeVmWorker(
   opts: { interval_ms?: number; concurrency?: number } = {},
 ) {
@@ -3668,6 +3701,8 @@ export function startComputeVmWorker(
       running = false;
     }
   };
+  // Independent of the work loop: cleanup must never delay claiming work.
+  void sweepStaleComputeVmSshIdentities();
   void tick();
   const timer = setInterval(() => void tick(), intervalMs);
   // Keep each maintenance pass single-flight without consuming work slots or

@@ -10,7 +10,10 @@
 import type { HostRuntime, HostSpec, RemoteInstance } from "@cocalc/cloud";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { getHostOwnerBaySshIdentity } from "@cocalc/server/cloud/ssh-key";
+import {
+  ensureComputeVmControllerPublicKey,
+  withComputeVmControllerIdentity,
+} from "./vm-ssh-identity";
 import { getComputeVmConfig, type ComputeVmConfig } from "./config";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
@@ -630,16 +633,13 @@ export async function createProviderComputeVm(
 ) {
   const { config, creds } = await context(vm.provider, vm.region);
   const adapter = getComputeProviderAdapter(vm.provider);
-  const controller = await getHostOwnerBaySshIdentity();
+  const controllerPublicKey = await ensureComputeVmControllerPublicKey(vm);
   const providerVm: ComputeVmRow = {
     ...vm,
     metadata: {
       ...vm.metadata,
       ssh_public_keys: Array.from(
-        new Set([
-          ...(vm.metadata?.ssh_public_keys ?? []),
-          controller.publicKey,
-        ]),
+        new Set([...(vm.metadata?.ssh_public_keys ?? []), controllerPublicKey]),
       ),
     },
   };
@@ -672,7 +672,6 @@ export async function setProviderComputeMachineType(vm: ComputeVmRow) {
 
 export async function ensureProviderComputeSshAccess(vm: ComputeVmRow) {
   const { creds } = await context(vm.provider, vm.region);
-  const controller = await getHostOwnerBaySshIdentity();
   const adapter = getComputeProviderAdapter(vm.provider);
   if (
     (vm.operating_system ?? "linux") === "windows" &&
@@ -680,7 +679,9 @@ export async function ensureProviderComputeSshAccess(vm: ComputeVmRow) {
   ) {
     throw new Error("managed Windows compute currently requires GCP");
   }
-  await adapter.ensureSshAccess(vm, creds, controller);
+  await withComputeVmControllerIdentity(vm, (controller) =>
+    adapter.ensureSshAccess(vm, creds, controller),
+  );
 }
 
 export async function runProviderComputeWindowsPowerShell(
@@ -690,17 +691,20 @@ export async function runProviderComputeWindowsPowerShell(
 ): Promise<void> {
   const host = providerComputeSshHost(vm);
   if (!host) throw new Error("managed compute VM has no SSH address");
-  const selectedIdentity = identity ?? (await getHostOwnerBaySshIdentity());
   const encoded = Buffer.from(script, "utf16le").toString("base64");
-  await execFileAsync(
-    "ssh",
-    windowsPowerShellSshArgs({
-      privateKeyPath: selectedIdentity.privateKeyPath,
-      destination: `${vm.ssh_user || "user"}@${host}`,
-      encoded,
-    }),
-    { timeout: 60_000, maxBuffer: 1024 * 1024 },
-  );
+  const run = async (selectedIdentity: { privateKeyPath: string }) => {
+    await execFileAsync(
+      "ssh",
+      windowsPowerShellSshArgs({
+        privateKeyPath: selectedIdentity.privateKeyPath,
+        destination: `${vm.ssh_user || "user"}@${host}`,
+        encoded,
+      }),
+      { timeout: 60_000, maxBuffer: 1024 * 1024 },
+    );
+  };
+  if (identity) await run(identity);
+  else await withComputeVmControllerIdentity(vm, run);
 }
 
 export function windowsPowerShellSshArgs(opts: {

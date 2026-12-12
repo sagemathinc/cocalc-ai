@@ -561,6 +561,24 @@ function scanConnectorTurns(db: Queryable, keys: KeyMaterial) {
   });
 }
 
+function scanComputeVmSshIdentities(db: Queryable, keys: KeyMaterial) {
+  return scanSecretSettingsColumn({
+    db,
+    keys,
+    table: "compute_vm_ssh_identities",
+    column: "private_key_encrypted",
+    select: `SELECT vm_id AS id, private_key_encrypted AS value
+               FROM compute_vm_ssh_identities`,
+    // Must match computeVmSshIdentityAad in server/compute/vm-ssh-identity.ts.
+    aad: (row) => `compute-vm-ssh-identity:${row.id}`,
+    update: (row, encrypted, old) => ({
+      sql: `UPDATE compute_vm_ssh_identities SET private_key_encrypted=$2
+             WHERE vm_id=$1::UUID AND private_key_encrypted=$3`,
+      params: [row.id, encrypted, old],
+    }),
+  });
+}
+
 function scanExamTokens(db: Queryable, keys: KeyMaterial) {
   return scanSecretSettingsColumn({
     db,
@@ -880,6 +898,7 @@ export async function runMasterKeyMigration({
       scanRegistrationTokens,
       scanConnectorTurns,
       scanExamTokens,
+      scanComputeVmSshIdentities,
       scanInviteEmails,
       scanInviteTokens,
       scanProjectSecrets,
