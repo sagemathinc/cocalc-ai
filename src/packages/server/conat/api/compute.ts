@@ -73,6 +73,7 @@ import { assertComputeProjectAssignedToHost } from "@cocalc/server/compute/host-
 import { requireDangerousSessionAuth } from "./dangerous-session-auth";
 import { resolveProjectReferenceAllowRemote } from "@cocalc/server/conat/project-remote-access";
 import {
+  setComputeVmProvisionFailures,
   addComputeVmSshPublicKey,
   allocateComputeVmPublicHostname,
   appendComputeEvent,
@@ -2877,7 +2878,10 @@ async function startVmLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
-  return await requestState({ ...opts, desired_state: "running" });
+  const result = await requestState({ ...opts, desired_state: "running" });
+  // an explicit start gets a fresh set of provisioning attempts
+  if (result?.id) await setComputeVmProvisionFailures(result.id, null);
+  return result;
 }
 
 async function stopVmLocal(opts: {

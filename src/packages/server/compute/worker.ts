@@ -40,10 +40,12 @@ import {
   listComputeVmsForInventory,
   updateComputeInstance,
   updateComputeVmProviderObservation,
+  setComputeVmProvisionFailures,
   updateComputeVmEgressMetadata,
   updateComputeVm,
 } from "./db";
 import {
+  ComputeWorkLeaseLostError,
   markCurrentComputeWorkLeaseCompleted,
   markCurrentComputeWorkLeaseLost,
   runWithComputeWorkLease,
@@ -2153,6 +2155,20 @@ async function reconcileVmSshAccess(vm: ComputeVmRow): Promise<void> {
   );
 }
 
+/** A ready VM's metadata: the observed runtime, no generation in progress,
+ * and no provision failures (its next failures count from zero). */
+export function readyVmMetadata(
+  metadata: ComputeVmRow["metadata"] | undefined,
+  runtime: ObservedRuntime,
+) {
+  const { provision_failures: _cleared, ...rest } = metadata ?? {};
+  return {
+    ...rest,
+    runtime: computeRuntimeMetadata(metadata?.runtime, runtime),
+    provider_generation_provisioning: false,
+  };
+}
+
 async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   const publicIp = runtime.public_ip;
   if (!publicIp) throw new Error("provider VM has no public IPv4 address");
@@ -2210,11 +2226,7 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   let next = await updateComputeVm(vm.id, {
     state: "ready",
     public_ip: publicIp,
-    metadata: {
-      ...(current.metadata ?? {}),
-      runtime: computeRuntimeMetadata(current.metadata?.runtime, runtime),
-      provider_generation_provisioning: false,
-    },
+    metadata: readyVmMetadata(current.metadata, runtime),
     ready_at: new Date(),
     stopped_at: null,
     error: null,
@@ -2248,7 +2260,96 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   await reconcileVmBilling(next!, "running");
 }
 
+export const PROVISION_FAILURE_LIMIT = 3;
+// Failures closer together than one reconcile pass count once, so a
+// provider blip of a few seconds cannot use up every attempt.
+export const PROVISION_FAILURE_SPACING_MS = 15_000;
+
+export function provisionFailureDecision(
+  previous: { count?: unknown; last_at?: unknown } | undefined,
+  now: number,
+): { count: number; counted: boolean; giveUp: boolean } {
+  const before = Number(previous?.count);
+  const count = Number.isInteger(before) && before > 0 ? before : 0;
+  const lastAt = Date.parse(`${previous?.last_at ?? ""}`);
+  if (
+    count > 0 &&
+    Number.isFinite(lastAt) &&
+    now - lastAt < PROVISION_FAILURE_SPACING_MS
+  ) {
+    return { count, counted: false, giveUp: false };
+  }
+  return {
+    count: count + 1,
+    counted: true,
+    giveUp: count + 1 >= PROVISION_FAILURE_LIMIT,
+  };
+}
+
+// A VM that cannot be provisioned is not retried forever at reconcile pace:
+// after PROVISION_FAILURE_LIMIT spaced, non-retryable failures it is stopped
+// with the error shown. The count resets when the VM becomes ready and when
+// the user starts it again. Retryable work, spot-capacity recovery and
+// ComputeCapacityError keep their own handling.
 async function provision(
+  vm: ComputeVmRow,
+  opts?: { providerConfirmedMissing?: boolean },
+) {
+  try {
+    return await provisionOnce(vm, opts);
+  } catch (err) {
+    // (a ComputeCapacityError never gets here: provisionOnce stops the VM)
+    if (
+      err instanceof RetryableComputeWorkError ||
+      err instanceof ComputeWorkLeaseLostError
+    ) {
+      throw err;
+    }
+    const current = (await getComputeVmById(vm.id)) ?? vm;
+    if (current.desired_state !== "running") throw err;
+    const decision = provisionFailureDecision(
+      current.metadata?.provision_failures,
+      Date.now(),
+    );
+    if (decision.counted) {
+      await setComputeVmProvisionFailures(vm.id, {
+        count: decision.count,
+        last_at: new Date().toISOString(),
+        last_error: `${err}`.slice(0, 500),
+      });
+    }
+    if (!decision.giveUp) throw err;
+    return await stopAfterProvisionFailures(current, err, decision.count);
+  }
+}
+
+async function stopAfterProvisionFailures(
+  vm: ComputeVmRow,
+  err: unknown,
+  attempts: number,
+) {
+  const error = `could not start after ${attempts} attempts: ${`${err}`.slice(0, 1000)}`;
+  logger.warn("managed compute VM could not be provisioned; stopping it", {
+    vm: vm.id.slice(0, 8),
+    provider: vm.provider,
+    attempts,
+    err: `${err}`.slice(0, 300),
+  });
+  await stopWithError(vm, error, "provision_failed");
+  await setComputeVmProvisionFailures(vm.id, null);
+  await appendComputeEvent({
+    vm,
+    actor_kind: "worker",
+    action: "provision_failed",
+    idempotency_key: `provision-failed:${vm.id}:${vm.instance_generation}:${Date.now()}`,
+    old_state: vm.state,
+    new_state: "stopped",
+    status: "failure",
+    details: { attempts, error },
+  });
+}
+
+async function provisionOnce(
   vm: ComputeVmRow,
   opts?: { providerConfirmedMissing?: boolean },
 ) {
@@ -2538,15 +2639,26 @@ export function noCapacityMessage(
 // This deliberately overrides the user's desired "running": they decide
 // when to try again, or which other machine to choose.
 async function stopForNoCapacity(vm: ComputeVmRow, err: Error) {
+  await stopWithError(vm, noCapacityMessage(vm, err), "no_capacity");
+}
+
+// Leave a VM that could not start stopped, with the reason shown. This
+// deliberately overrides the desired "running": the user decides when to
+// try again.
+async function stopWithError(
+  vm: ComputeVmRow,
+  error: string,
+  terminalReason: string,
+) {
   const next = (await updateComputeVm(vm.id, {
     state: "stopped",
     desired_state: "stopped",
     stopped_at: vm.stopped_at ?? new Date(),
-    error: noCapacityMessage(vm, err),
+    error,
   }))!;
   await updateComputeInstance(next, {
     deleted: true,
-    terminal_reason: "no_capacity",
+    terminal_reason: terminalReason,
   });
   if (!hasCourseVmFunding(next)) await reconcileVmBilling(next, "stopped");
 }
