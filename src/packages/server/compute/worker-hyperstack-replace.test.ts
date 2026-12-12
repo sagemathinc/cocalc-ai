@@ -31,6 +31,7 @@ jest.mock("./db", () => ({
   updateComputeInstance: (...a: any[]) => (updateComputeInstance as any)(...a),
   appendComputeEvent: async () => undefined,
   enqueueComputeWork: async () => undefined,
+  setComputeVmProvisionFailures: async () => undefined,
 }));
 jest.mock("./contract", () => ({
   ...jest.requireActual("./contract"),
