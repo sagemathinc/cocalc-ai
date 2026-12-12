@@ -73,7 +73,9 @@ async function tempRoot(): Promise<string> {
 
 // Each directory is named for the process that created it, so a sweep never
 // removes a directory another live process (e.g. a second hub on this
-// machine) is using.
+// machine) is using. This assumes every process using one secrets directory
+// shares a PID namespace: hubs in separate containers sharing it would see
+// each other's live pids as dead.
 async function makeTempDir(): Promise<string> {
   return await mkdtemp(join(await tempRoot(), `${process.pid}-`));
 }
@@ -108,6 +110,8 @@ export async function sweepComputeVmSshIdentityTempDirs(): Promise<number> {
   return removed;
 }
 
+// ssh-keygen writes the pair to disk; it does so only inside a private
+// temporary directory under the 0700 root, removed at once.
 async function generateKeypair(
   vmId: string,
 ): Promise<{ private_key: string; public_key: string }> {
@@ -176,7 +180,8 @@ export async function ensureComputeVmControllerPublicKey(
 }
 
 /** Run fn with the worker's SSH identity for this VM. A per-VM private key
- * exists on disk only inside fn, in a private directory removed afterwards. */
+ * exists on disk only for the duration of fn (which may be minutes, e.g.
+ * the readiness wait), in a private directory removed afterwards. */
 export async function withComputeVmControllerIdentity<T>(
   vm: Vm,
   fn: (identity: ComputeVmControllerIdentity) => Promise<T>,
