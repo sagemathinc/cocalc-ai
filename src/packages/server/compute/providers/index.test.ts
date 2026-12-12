@@ -39,7 +39,7 @@ describe("managed compute provider registry", () => {
   it("gates optional operations by capability", () => {
     for (const adapter of listComputeProviderAdapters()) {
       const { capabilities } = adapter;
-      if (capabilities.machineTypeChangeInPlace) {
+      if (capabilities.machineTypeChange === "in-place") {
         expect(adapter.setMachineType).toBeDefined();
       }
       if (capabilities.supportsPersistentVolumes) {
