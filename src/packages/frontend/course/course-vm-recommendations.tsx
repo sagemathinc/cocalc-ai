@@ -29,13 +29,18 @@ import {
   VmCreateModal,
   type VmDraft,
 } from "@cocalc/frontend/project/compute-vms";
+import { withKnownComputeVmProviders } from "@cocalc/frontend/project/compute-vm-providers";
 
 type Course = CourseFundingCourseRequest;
 export type CourseVmRecommendationsApi = Pick<
   ComputeFundingApi,
   "getCourseVmRecommendations" | "setCourseVmRecommendations"
 >;
-const loadCatalog = () => webapp_client.conat_client.hub.compute.getCatalog({});
+// providers this page has no adapter for are left out (see there)
+const loadCatalog = async () =>
+  withKnownComputeVmProviders(
+    await webapp_client.conat_client.hub.compute.getCatalog({}),
+  );
 
 function recommendationConfig(values: VmDraft): CourseVmTemplateConfig {
   return {

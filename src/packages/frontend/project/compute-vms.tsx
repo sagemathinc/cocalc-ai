@@ -39,6 +39,7 @@ import type {
   ComputeVm,
   ComputeVmProjectAccess,
   ComputeVmSshKey,
+  ManagedComputeProviderId,
 } from "@cocalc/conat/hub/api/compute";
 import { useRedux, useTypedRedux } from "@cocalc/frontend/app-framework";
 import {
@@ -53,40 +54,43 @@ import { COCALC_CLI_DOWNLOAD_URL } from "@cocalc/util/consts/ui";
 import { siteCliInstallCommand } from "@cocalc/frontend/components/install-cocalc-cli";
 import { uuid } from "@cocalc/util/misc";
 import {
-  gcpMachineArchitecture,
-  gcpMachineGpu,
-  gcpMinimumBootDiskGb,
-} from "@cocalc/util/project-host-pricing";
-import {
   HostOptionsSelect,
   sortMachineTypeOptions,
 } from "../hosts/components/host-options-select";
-import { NebiusCapacityNotice } from "../hosts/components/nebius-capacity-notice";
 import { HostPriceBreakdown } from "../hosts/components/host-price-breakdown";
 import { HostConfigChip } from "../hosts/components/host-configuration-cell";
 import { PriceSummaryRow } from "../hosts/components/host-pricing-summary";
 import { useHostPricingSettings } from "../hosts/hooks/use-host-pricing-settings";
 import {
-  getGcpMachineTypeOptions,
-  getGcpPersistentDiskPriceEstimate,
-  getGcpRegionOptions,
-  getGcpZoneOptions,
-  getNebiusPlacementOptions,
-  getNebiusMinimumBootDiskGb,
   getProviderDescriptor,
-  getProviderOptions,
   getProviderPriceEstimate,
-  getNebiusPersistentDiskPriceEstimate,
   type HostFieldOption,
   type ProviderPriceEstimate,
   type ProviderSelection,
 } from "../hosts/providers/registry";
 import {
+  compatibleOptions,
+  effectiveVolumeSizeGb,
+  defaultComputeVmLocation,
+  defaultComputeVmProvider,
+  egressPriceLabel,
+  findComputeVmProviderUi,
+  getComputeVmProviderUi,
+  normalizedVolumeSizeGb,
+  regionFromZone,
+  volumeIncrementNote,
+  volumeSizeInput,
+  volumeSizeProblem,
+  UNKNOWN_PROVIDER_ACTION_REASON,
+  computeVmProviderLabel,
+  hostProviderForVm,
+} from "./compute-vm-providers";
+import { findManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
+import {
   markRecommendedRegionOption,
   sortRegionOptionsByPreference,
 } from "../hosts/utils/region-ranking";
 import { normalizeSpotRecoveryPolicy } from "../hosts/utils/spot-recovery-policy";
-import { NEBIUS_SPOT_OFFERED } from "@cocalc/util/consts/nebius-spot";
 import {
   vmCreateCli,
   vmCreateCliProblem,
@@ -131,7 +135,6 @@ import {
   readProjectDeployPublicKey,
 } from "./settings/project-to-project-ssh-service";
 import { ensureProjectCourseInfo } from "./use-project-course";
-import { NebiusCapacityPicker } from "../hosts/components/nebius-capacity-picker";
 import { getHostsPageHref, openHostsPage } from "../hosts/navigation";
 import { SelectProject } from "@cocalc/frontend/projects/select-project";
 import { ProjectTitle } from "@cocalc/frontend/projects/project-title";
@@ -146,7 +149,6 @@ const COPYABLE_PROPS = {
   outerStyle: { width: "100%" },
   style: { marginTop: 6, width: "100%" },
 } as const;
-const NEBIUS_VOLUME_INCREMENT_GB = 93;
 const VM_REFRESH_BASE_MS = 12_000;
 const VM_REFRESH_JITTER_MS = 6_000;
 const VM_CATALOG_REFRESH_MS = 60_000;
@@ -164,56 +166,17 @@ function documentIsVisible(): boolean {
   );
 }
 
-function normalizedVolumeSizeGb(
-  provider: "gcp" | "nebius",
-  requestedSizeGb?: number,
-): number {
-  const sizeGb = Number(requestedSizeGb);
-  if (provider !== "nebius") {
-    return Number.isFinite(sizeGb) && sizeGb > 0 ? sizeGb : 50;
-  }
-  if (!Number.isFinite(sizeGb) || sizeGb <= 0) {
-    return NEBIUS_VOLUME_INCREMENT_GB;
-  }
-  return (
-    Math.max(1, Math.ceil(sizeGb / NEBIUS_VOLUME_INCREMENT_GB)) *
-    NEBIUS_VOLUME_INCREMENT_GB
-  );
-}
-
-function volumeSizeRules(provider: "gcp" | "nebius") {
+function volumeSizeRules(provider: ManagedComputeProviderId) {
   return [
     { required: true },
     {
       validator: async (_: unknown, value: unknown) => {
         if (value == null || value === "") return;
-        const sizeGb = Number(value);
-        if (!Number.isInteger(sizeGb)) {
-          throw new Error("Size must be a whole number of GB.");
-        }
-        if (
-          provider === "nebius" &&
-          sizeGb % NEBIUS_VOLUME_INCREMENT_GB !== 0
-        ) {
-          throw new Error(
-            `Nebius volumes must be a multiple of ${NEBIUS_VOLUME_INCREMENT_GB} GB.`,
-          );
-        }
+        const problem = volumeSizeProblem(provider, Number(value));
+        if (problem) throw new Error(problem);
       },
     },
   ];
-}
-
-function effectiveVolumeSizeGb(
-  provider: "gcp" | "nebius",
-  requestedSizeGb?: number,
-): number | undefined {
-  const sizeGb = Number(requestedSizeGb);
-  if (!Number.isFinite(sizeGb) || sizeGb <= 0) return undefined;
-  if (provider === "nebius" && sizeGb % NEBIUS_VOLUME_INCREMENT_GB !== 0) {
-    return undefined;
-  }
-  return sizeGb;
 }
 
 import VmStopAfter from "./compute-vm-stop-after";
@@ -377,32 +340,11 @@ export function vmSpotRecoverySummary(vm: ComputeVm): string | undefined {
   }
 }
 
-function regionFromZone(zone?: string): string {
-  return `${zone ?? ""}`.replace(/-[a-z]$/, "");
-}
-
-function providerCatalog(catalog: ComputeCatalog, provider: "gcp" | "nebius") {
+function providerCatalog(
+  catalog: ComputeCatalog,
+  provider: ManagedComputeProviderId,
+) {
   return catalog.provider_catalogs[provider];
-}
-
-function compatibleOptions(options: HostFieldOption[]): HostFieldOption[] {
-  return options.filter((option) => {
-    const meta = (option.meta ?? {}) as { compatible?: boolean };
-    return (
-      !option.disabled &&
-      option.stateLabel !== "price unavailable" &&
-      meta.compatible !== false
-    );
-  });
-}
-
-function selectablePlacementOptions(
-  options: HostFieldOption[],
-): HostFieldOption[] {
-  return options.filter((option) => {
-    const meta = (option.meta ?? {}) as { compatible?: boolean };
-    return !option.disabled && meta.compatible !== false;
-  });
 }
 
 function formatMaximumSpend(usd: number): string {
@@ -540,8 +482,19 @@ export function VmCreateModal({
   const api = globalThis.location?.origin ?? "https://cocalc.ai";
   const operatingSystem =
     draft.operating_system ?? initial.operating_system ?? "linux";
-  const provider = draft.provider ?? initial.provider;
+  const requestedProvider = draft.provider ?? initial.provider;
+  // A provider this page has no adapter for (offered by a newer server, or
+  // "Create similar" of such a VM) can't be configured here: the dialog
+  // falls back to a known provider and blocks creating until one is chosen.
+  const unknownProvider = findComputeVmProviderUi(requestedProvider) == null;
+  const provider = unknownProvider
+    ? defaultComputeVmProvider(catalog)
+    : requestedProvider;
+  const providerUi = getComputeVmProviderUi(provider);
   const hostCatalog = providerCatalog(catalog, provider);
+  const knownProviders = catalog.providers.filter(
+    (value) => findComputeVmProviderUi(value) != null,
+  );
   const availableVolumes = volumes.filter(
     (volume) =>
       operatingSystem === "linux" &&
@@ -560,6 +513,7 @@ export function VmCreateModal({
   const creationBlocked =
     catalogLoading ||
     !!creationUnavailable ||
+    unknownProvider ||
     fundingUnavailable ||
     recommendationPending ||
     volumeUnsupported;
@@ -579,55 +533,47 @@ export function VmCreateModal({
     gpu_type: draft.gpu_type,
     pricing_model: draft.pricing_model,
     storage_mode: "persistent",
-    disk_type: provider === "nebius" ? "ssd" : "balanced",
+    disk_type: providerUi.capabilities.defaultVolumeDiskType,
     disk_gb: draft.boot_disk_gb,
     funding_mode: draft.funding_mode,
     price_display: "hourly",
     pricing_settings: pricingSettings,
   };
-  const providerOptions = getProviderOptions(provider, hostCatalog, selection);
-  const descriptor = getProviderDescriptor(provider);
-  const regionOptions = markRecommendedRegionOption(
+  const hostProvider = hostProviderForVm(provider);
+  const rankRegions = (options: HostFieldOption[]) =>
     sortRegionOptionsByPreference({
-      options:
-        provider === "gcp"
-          ? compatibleOptions(getGcpRegionOptions(hostCatalog, selection))
-          : selectablePlacementOptions(providerOptions.region ?? []),
+      options,
       preference: sortRegionsByPrice ? "cheapest" : "closest",
       preferredRegion: preferredR2Region,
-    }),
+    });
+  const regionOptions = markRecommendedRegionOption(
+    rankRegions(providerUi.regionOptions(hostCatalog, selection)),
   );
-  const zoneOptions = compatibleOptions(
-    provider === "gcp"
-      ? getGcpZoneOptions(hostCatalog, selection)
-      : (providerOptions.zone ?? []),
-  );
+  const zoneOptions = providerUi.zoneOptions(hostCatalog, selection);
   const machineOptions =
     sortMachineTypeOptions(
-      compatibleOptions(
-        (provider === "gcp"
-          ? getGcpMachineTypeOptions(hostCatalog, selection)
-          : (providerOptions.machine_type ?? [])
-        ).filter(
-          ({ value }) =>
-            provider !== "gcp" ||
-            (gcpMachineArchitecture(value) === draft.architecture &&
-              (operatingSystem !== "windows" || !gcpMachineGpu(value))),
-        ),
-      ),
+      providerUi.machineOptions(hostCatalog, selection),
       sortMachinesByPrice ? "price" : "type",
     ) ?? [];
-  const gpuOptions = compatibleOptions(providerOptions.gpu_type ?? []);
-  const price = getProviderPriceEstimate(
-    provider,
-    hostCatalog,
-    selection,
-    pricingSettings,
+  const gpuOptions = compatibleOptions(
+    (hostProvider
+      ? getProviderDescriptor(hostProvider).getOptions(hostCatalog, selection)
+          .gpu_type
+      : undefined) ?? [],
   );
+  const price =
+    hostProvider &&
+    getProviderPriceEstimate(
+      hostProvider,
+      hostCatalog,
+      selection,
+      pricingSettings,
+    );
   const standardFallbackPrice =
     draft.pricing_model === "spot" && draft.allow_on_demand_fallback
-      ? getProviderPriceEstimate(
-          provider,
+      ? hostProvider &&
+        getProviderPriceEstimate(
+          hostProvider,
           hostCatalog,
           { ...selection, pricing_model: "on_demand" },
           pricingSettings,
@@ -639,30 +585,15 @@ export function VmCreateModal({
   );
   const newVolumeEstimate =
     draft.create_home_volume && newVolumeEffectiveSizeGb
-      ? provider === "gcp"
-        ? getGcpPersistentDiskPriceEstimate(
-            hostCatalog,
-            {
-              region: draft.region || regionFromZone(draft.zone),
-              zone: draft.zone,
-              storage_mode: "persistent",
-              disk_type: "balanced",
-              disk_gb: newVolumeEffectiveSizeGb,
-              pricing_settings: pricingSettings,
-            },
-            pricingSettings,
-          )
-        : getNebiusPersistentDiskPriceEstimate(
-            hostCatalog,
-            {
-              region: draft.region,
-              storage_mode: "persistent",
-              disk_type: "ssd",
-              disk_gb: newVolumeEffectiveSizeGb,
-              pricing_settings: pricingSettings,
-            },
-            pricingSettings,
-          )
+      ? providerUi.persistentDiskPriceEstimate(
+          hostCatalog,
+          {
+            region: draft.region || regionFromZone(draft.zone),
+            zone: draft.zone,
+            disk_gb: newVolumeEffectiveSizeGb,
+          },
+          pricingSettings,
+        )
       : undefined;
   const newVolumePrice = newVolumeEstimate?.line_items.find(
     (item) => item.key === "disk",
@@ -675,9 +606,7 @@ export function VmCreateModal({
   const minimumBootDiskGb =
     operatingSystem === "windows"
       ? 50
-      : provider === "gcp" && draft.machine_type
-        ? gcpMinimumBootDiskGb(draft.machine_type)
-        : getNebiusMinimumBootDiskGb(hostCatalog, selection);
+      : providerUi.minimumBootDiskGb(hostCatalog, selection);
 
   useEffect(() => {
     if (!open) return;
@@ -713,37 +642,24 @@ export function VmCreateModal({
     }));
   }, [courseProjectIds, draft.funding_source, form, open]);
 
-  const chooseGcpMachine = (
+  // The preferred machine if this selection offers it, else the first one.
+  const chooseMachine = (
     nextSelection: ProviderSelection,
     preferredMachine = draft.machine_type,
   ) => {
-    const options = compatibleOptions(
-      getGcpMachineTypeOptions(hostCatalog, nextSelection),
-    ).filter(
-      ({ value }) =>
-        gcpMachineArchitecture(value) === nextSelection.architecture &&
-        (operatingSystem !== "windows" || !gcpMachineGpu(value)),
-    );
+    const options = providerUi.machineOptions(hostCatalog, nextSelection);
     return options.some(({ value }) => value === preferredMachine)
       ? preferredMachine
       : options[0]?.value;
   };
 
-  const gcpMachinePatch = (machine_type?: string): Partial<VmDraft> => {
-    const gpu = machine_type ? gcpMachineGpu(machine_type) : undefined;
-    return {
-      machine_type,
-      gpu_count: gpu?.count ?? 0,
-      boot_disk_gb: Math.max(
-        Number(draft.boot_disk_gb ?? (operatingSystem === "windows" ? 80 : 20)),
-        operatingSystem === "windows"
-          ? 50
-          : machine_type
-            ? gcpMinimumBootDiskGb(machine_type)
-            : 10,
-      ),
-    };
-  };
+  const machinePatch = (
+    machine_type?: string,
+    nextSelection: ProviderSelection = selection,
+  ): Partial<VmDraft> =>
+    providerUi.machinePatch(hostCatalog, nextSelection, machine_type, {
+      bootDiskGb: draft.boot_disk_gb,
+    });
 
   const withResolvedSshKey = (values: VmDraft): VmDraft => ({
     ...values,
@@ -933,6 +849,14 @@ export function VmCreateModal({
           description="Fetching machine choices, funding options, and prices."
           style={{ marginBottom: 16 }}
         />
+      ) : unknownProvider ? (
+        <Alert
+          showIcon
+          type="warning"
+          title={`This page can't configure ${requestedProvider} VMs`}
+          description={`${UNKNOWN_PROVIDER_ACTION_REASON} Or choose another cloud provider below.`}
+          style={{ marginBottom: 16 }}
+        />
       ) : creationUnavailable ? (
         <Alert
           showIcon
@@ -1094,13 +1018,29 @@ export function VmCreateModal({
               }))}
               onChange={(nextOs: "linux" | "windows") => {
                 if (nextOs === "windows") {
+                  // Windows runs only where a provider supports it.
+                  const windowsProvider =
+                    knownProviders.find(
+                      (value) =>
+                        getComputeVmProviderUi(value).capabilities
+                          .windowsSupported,
+                    ) ?? provider;
+                  const windowsPlacement = getComputeVmProviderUi(
+                    windowsProvider,
+                  ).defaultPlacement({
+                    catalog,
+                    hostCatalog: providerCatalog(catalog, windowsProvider),
+                    selection: { ...selection, operating_system: "windows" },
+                    bootDiskGb: draft.boot_disk_gb,
+                  });
                   patchDraft({
                     operating_system: "windows",
-                    provider: "gcp",
+                    provider: windowsProvider,
                     architecture: "x86_64",
-                    region: catalog.defaults.region,
-                    zone: catalog.defaults.zone,
-                    machine_type: catalog.defaults.machine_type,
+                    region: windowsPlacement.region,
+                    zone: windowsPlacement.zone,
+                    machine_type: windowsPlacement.machine_type,
+                    provider_platform: undefined,
                     gpu_type: undefined,
                     gpu_count: 0,
                     home_volume: undefined,
@@ -1125,79 +1065,31 @@ export function VmCreateModal({
           >
             <Select
               disabled={operatingSystem === "windows"}
-              options={catalog.providers
+              options={knownProviders
                 .filter(
-                  (value) => operatingSystem !== "windows" || value === "gcp",
+                  (value) =>
+                    operatingSystem !== "windows" ||
+                    getComputeVmProviderUi(value).capabilities.windowsSupported,
                 )
                 .map((value) => ({
                   value,
-                  label: getProviderDescriptor(value).label,
+                  label: computeVmProviderLabel(value),
                 }))}
-              onChange={(nextProvider: "gcp" | "nebius") => {
-                const nextCatalog = providerCatalog(catalog, nextProvider);
-                const pricing_model =
-                  nextProvider === "nebius" && NEBIUS_SPOT_OFFERED
-                    ? "spot"
-                    : "on_demand";
-                const nextSelection: ProviderSelection = {
-                  ...selection,
-                  architecture: "x86_64",
-                  region: undefined,
-                  zone: undefined,
-                  machine_type: undefined,
-                  provider_platform: undefined,
-                  gpu_type: undefined,
-                  pricing_model,
-                };
-                const nebiusDefault =
-                  nextProvider === "nebius"
-                    ? getNebiusPlacementOptions(
-                        nextCatalog,
-                        {
-                          ...nextSelection,
-                          disk_gb: Math.max(
-                            Number(draft.boot_disk_gb ?? 20),
-                            40,
-                          ),
-                        },
-                        "gpu",
-                      )[0]
-                    : undefined;
-                const region =
-                  nextProvider === "gcp"
-                    ? catalog.defaults.region
-                    : nebiusDefault?.region;
-                const zone =
-                  nextProvider === "gcp" ? catalog.defaults.zone : undefined;
-                const machine_type =
-                  nextProvider === "gcp"
-                    ? catalog.defaults.machine_type
-                    : nebiusDefault?.machineType;
+              onChange={(nextProvider: ManagedComputeProviderId) => {
+                const placement = getComputeVmProviderUi(
+                  nextProvider,
+                ).defaultPlacement({
+                  catalog,
+                  hostCatalog: providerCatalog(catalog, nextProvider),
+                  selection,
+                  bootDiskGb: draft.boot_disk_gb,
+                });
                 patchDraft({
                   provider: nextProvider,
-                  architecture: "x86_64",
-                  region,
-                  zone,
-                  machine_type,
-                  provider_platform: nebiusDefault?.platform,
-                  pricing_model,
-                  allow_on_demand_fallback:
-                    nextProvider === "nebius" && pricing_model === "spot",
-                  gpu_type: nebiusDefault?.gpuLabel,
-                  gpu_count: nebiusDefault?.gpuCount ?? 0,
+                  ...placement,
+                  allow_on_demand_fallback: placement.pricing_model === "spot",
                   home_volume: undefined,
                   create_home_volume: false,
-                  boot_disk_gb: Math.max(
-                    Number(draft.boot_disk_gb ?? 20),
-                    nextProvider === "nebius"
-                      ? getNebiusMinimumBootDiskGb(nextCatalog, {
-                          region,
-                          machine_type,
-                        })
-                      : machine_type
-                        ? gcpMinimumBootDiskGb(machine_type)
-                        : 10,
-                  ),
                   new_home_volume_size_gb: normalizedVolumeSizeGb(
                     nextProvider,
                     draft.new_home_volume_size_gb,
@@ -1217,7 +1109,10 @@ export function VmCreateModal({
             <Radio.Group
               optionType="button"
               buttonStyle="solid"
-              disabled={provider !== "gcp" || operatingSystem === "windows"}
+              disabled={
+                providerUi.architectures.length < 2 ||
+                operatingSystem === "windows"
+              }
               onChange={(event) => {
                 const architecture = event.target.value as "x86_64" | "arm64";
                 const architectureSelection: ProviderSelection = {
@@ -1228,13 +1123,9 @@ export function VmCreateModal({
                   region: undefined,
                   zone: undefined,
                 };
-                const compatibleRegions = sortRegionOptionsByPreference({
-                  options: compatibleOptions(
-                    getGcpRegionOptions(hostCatalog, architectureSelection),
-                  ),
-                  preference: sortRegionsByPrice ? "cheapest" : "closest",
-                  preferredRegion: preferredR2Region,
-                });
+                const compatibleRegions = rankRegions(
+                  providerUi.regionOptions(hostCatalog, architectureSelection),
+                );
                 const region = compatibleRegions.some(
                   (option) => option.value === draft.region,
                 )
@@ -1244,29 +1135,26 @@ export function VmCreateModal({
                   ...architectureSelection,
                   region,
                 };
-                const compatibleZones = compatibleOptions(
-                  getGcpZoneOptions(hostCatalog, zoneSelection),
+                const compatibleZones = providerUi.zoneOptions(
+                  hostCatalog,
+                  zoneSelection,
                 );
                 const zone = compatibleZones.some(
                   (option) => option.value === draft.zone,
                 )
                   ? draft.zone
                   : compatibleZones[0]?.value;
-                const machine_type = compatibleOptions(
-                  getGcpMachineTypeOptions(hostCatalog, {
-                    ...zoneSelection,
-                    zone,
-                  }),
-                ).find(
-                  ({ value }) => gcpMachineArchitecture(value) === architecture,
-                )?.value;
-                const nextMachinePatch = gcpMachinePatch(machine_type);
+                const machineSelection = { ...zoneSelection, zone };
+                const machine_type = providerUi.machineOptions(
+                  hostCatalog,
+                  machineSelection,
+                )[0]?.value;
                 patchDraft({
                   architecture,
                   region,
                   zone,
                   gpu_type: undefined,
-                  ...nextMachinePatch,
+                  ...machinePatch(machine_type, machineSelection),
                 });
               }}
             >
@@ -1275,53 +1163,56 @@ export function VmCreateModal({
             </Radio.Group>
           </Form.Item>
         </Flex>
-        {provider === "nebius" && (
-          <>
-            <Form.Item name="region" hidden rules={[{ required: true }]}>
-              <Input />
-            </Form.Item>
-            <Form.Item name="machine_type" hidden rules={[{ required: true }]}>
-              <Input />
-            </Form.Item>
-            <Form.Item name="provider_platform" hidden>
-              <Input />
-            </Form.Item>
-            <Form.Item name="pricing_model" hidden>
-              <Input />
-            </Form.Item>
-            <Form.Item label="Available Nebius machines">
-              <NebiusCapacityPicker
-                catalog={hostCatalog}
-                selection={selection}
-                disabled={selectedVolume != null}
-                onPricingModelChange={(pricing_model) => {
-                  patchDraft({
-                    pricing_model,
-                    allow_on_demand_fallback: pricing_model === "spot",
-                  });
-                }}
-                onSelect={(option) => {
-                  patchDraft({
-                    region: option.region,
-                    zone: undefined,
-                    machine_type: option.machineType,
-                    provider_platform: option.platform,
-                    gpu_type: option.gpuLabel,
-                    gpu_count: option.gpuCount,
-                    boot_disk_gb: Math.max(
-                      Number(draft.boot_disk_gb ?? 20),
-                      getNebiusMinimumBootDiskGb(hostCatalog, {
-                        region: option.region,
-                        machine_type: option.machineType,
-                      }),
-                    ),
-                  });
-                }}
-              />
-            </Form.Item>
-          </>
-        )}
-        {provider === "gcp" && (
+        {providerUi.placementPicker === "capacity-picker" &&
+          providerUi.CapacityPicker && (
+            <>
+              <Form.Item name="region" hidden rules={[{ required: true }]}>
+                <Input />
+              </Form.Item>
+              <Form.Item
+                name="machine_type"
+                hidden
+                rules={[{ required: true }]}
+              >
+                <Input />
+              </Form.Item>
+              <Form.Item name="provider_platform" hidden>
+                <Input />
+              </Form.Item>
+              <Form.Item name="pricing_model" hidden>
+                <Input />
+              </Form.Item>
+              <Form.Item label={`Available ${providerUi.label} machines`}>
+                <providerUi.CapacityPicker
+                  catalog={hostCatalog}
+                  selection={selection}
+                  disabled={selectedVolume != null}
+                  onPricingModelChange={(pricing_model) => {
+                    patchDraft({
+                      pricing_model,
+                      allow_on_demand_fallback: pricing_model === "spot",
+                    });
+                  }}
+                  onSelect={(choice) => {
+                    const choiceSelection = {
+                      ...selection,
+                      region: choice.region,
+                      zone: undefined,
+                    };
+                    patchDraft({
+                      region: choice.region,
+                      zone: undefined,
+                      provider_platform: choice.platform,
+                      gpu_type: choice.gpuLabel,
+                      gpu_count: choice.gpuCount,
+                      ...machinePatch(choice.machineType, choiceSelection),
+                    });
+                  }}
+                />
+              </Form.Item>
+            </>
+          )}
+        {providerUi.placementPicker === "fields" && (
           <Flex gap={12} wrap>
             <Form.Item
               name="region"
@@ -1358,33 +1249,19 @@ export function VmCreateModal({
                     region,
                     zone: undefined,
                   };
-                  const nextZone = compatibleOptions(
-                    provider === "gcp"
-                      ? getGcpZoneOptions(hostCatalog, nextSelection)
-                      : (getProviderOptions(
-                          provider,
-                          hostCatalog,
-                          nextSelection,
-                        ).zone ?? []),
+                  const nextZone = providerUi.zoneOptions(
+                    hostCatalog,
+                    nextSelection,
                   )[0]?.value;
-                  const machinePatch =
-                    provider === "gcp"
-                      ? gcpMachinePatch(
-                          chooseGcpMachine({
-                            ...nextSelection,
-                            zone: nextZone,
-                          }),
-                        )
-                      : {
-                          boot_disk_gb: Math.max(
-                            Number(draft.boot_disk_gb ?? 20),
-                            getNebiusMinimumBootDiskGb(hostCatalog, {
-                              region,
-                              machine_type: draft.machine_type,
-                            }),
-                          ),
-                        };
-                  patchDraft({ region, zone: nextZone, ...machinePatch });
+                  const zoneSelection = { ...nextSelection, zone: nextZone };
+                  patchDraft({
+                    region,
+                    zone: nextZone,
+                    ...machinePatch(
+                      chooseMachine(zoneSelection),
+                      zoneSelection,
+                    ),
+                  });
                 }}
               />
             </Form.Item>
@@ -1392,23 +1269,24 @@ export function VmCreateModal({
               name="zone"
               label="Zone"
               required={false}
-              rules={[{ required: provider === "gcp" }]}
+              rules={[{ required: providerUi.capabilities.supportsZones }]}
               style={{ flex: "1 1 280px" }}
             >
-              {!descriptor.supports.zone ? (
+              {!providerUi.capabilities.supportsZones ? (
                 <Input disabled placeholder="Provider-managed location" />
               ) : zoneOptions.length ? (
                 <HostOptionsSelect
                   options={zoneOptions}
                   disabled={selectedVolume != null}
                   onChange={(zone) => {
-                    const machinePatch =
-                      provider === "gcp"
-                        ? gcpMachinePatch(
-                            chooseGcpMachine({ ...selection, zone }),
-                          )
-                        : {};
-                    patchDraft({ zone, ...machinePatch });
+                    const zoneSelection = { ...selection, zone };
+                    patchDraft({
+                      zone,
+                      ...machinePatch(
+                        chooseMachine(zoneSelection),
+                        zoneSelection,
+                      ),
+                    });
                   }}
                 />
               ) : (
@@ -1417,9 +1295,10 @@ export function VmCreateModal({
             </Form.Item>
           </Flex>
         )}
-        {descriptor.supports.gpuType &&
+        {!!hostProvider &&
+          getProviderDescriptor(hostProvider).supports.gpuType &&
           operatingSystem === "linux" &&
-          !(provider === "gcp" && draft.architecture === "arm64") &&
+          draft.architecture !== "arm64" &&
           gpuOptions.length > 0 && (
             <Flex gap={12} wrap>
               <Form.Item
@@ -1432,10 +1311,12 @@ export function VmCreateModal({
                   placeholder="No GPU"
                   onChange={(value) => {
                     const gpu_type = value === "none" ? undefined : value;
-                    if (provider !== "gcp") {
+                    if (providerUi.placementPicker !== "fields") {
                       patchDraft({ gpu_type });
                       return;
                     }
+                    // A GPU limits the regions, zones and machines: keep the
+                    // current ones where they still fit.
                     const baseSelection: ProviderSelection = {
                       ...selection,
                       architecture: "x86_64",
@@ -1444,27 +1325,25 @@ export function VmCreateModal({
                       region: undefined,
                       zone: undefined,
                     };
-                    const regions = sortRegionOptionsByPreference({
-                      options: compatibleOptions(
-                        getGcpRegionOptions(hostCatalog, baseSelection),
-                      ),
-                      preference: sortRegionsByPrice ? "cheapest" : "closest",
-                      preferredRegion: preferredR2Region,
-                    });
+                    const regions = rankRegions(
+                      providerUi.regionOptions(hostCatalog, baseSelection),
+                    );
                     const region = regions.some(
                       ({ value }) => value === draft.region,
                     )
                       ? draft.region
                       : regions[0]?.value;
                     const regionSelection = { ...baseSelection, region };
-                    const zones = compatibleOptions(
-                      getGcpZoneOptions(hostCatalog, regionSelection),
+                    const zones = providerUi.zoneOptions(
+                      hostCatalog,
+                      regionSelection,
                     );
                     const zone = zones.some(({ value }) => value === draft.zone)
                       ? draft.zone
                       : zones[0]?.value;
-                    const machine_type = chooseGcpMachine(
-                      { ...regionSelection, zone },
+                    const machineSelection = { ...regionSelection, zone };
+                    const machine_type = chooseMachine(
+                      machineSelection,
                       undefined,
                     );
                     patchDraft({
@@ -1472,7 +1351,7 @@ export function VmCreateModal({
                       gpu_type,
                       region,
                       zone,
-                      ...gcpMachinePatch(machine_type),
+                      ...machinePatch(machine_type, machineSelection),
                     });
                   }}
                 />
@@ -1487,7 +1366,7 @@ export function VmCreateModal({
             </Flex>
           )}
         <Flex gap={12} wrap>
-          {provider === "gcp" && (
+          {providerUi.placementPicker === "fields" && (
             <Form.Item
               name="machine_type"
               required={false}
@@ -1514,20 +1393,7 @@ export function VmCreateModal({
                 disabled={machineOptions.length === 0}
                 placeholder="Select a machine available in this zone"
                 onChange={(machine_type) => {
-                  patchDraft(
-                    provider === "gcp"
-                      ? gcpMachinePatch(machine_type)
-                      : {
-                          machine_type,
-                          boot_disk_gb: Math.max(
-                            Number(draft.boot_disk_gb ?? 20),
-                            getNebiusMinimumBootDiskGb(hostCatalog, {
-                              region: draft.region,
-                              machine_type,
-                            }),
-                          ),
-                        },
-                  );
+                  patchDraft(machinePatch(machine_type));
                 }}
               />
             </Form.Item>
@@ -1713,13 +1579,8 @@ export function VmCreateModal({
                     style={{ flex: "1 1 160px" }}
                   >
                     <InputNumber
-                      min={
-                        provider === "nebius" ? NEBIUS_VOLUME_INCREMENT_GB : 10
-                      }
+                      {...volumeSizeInput(provider)}
                       max={catalog.limits.max_volume_gb}
-                      step={
-                        provider === "nebius" ? NEBIUS_VOLUME_INCREMENT_GB : 1
-                      }
                       precision={0}
                       style={{ width: "100%" }}
                     />
@@ -1740,11 +1601,8 @@ export function VmCreateModal({
                         {draft.zone ?? draft.region}, attached to this VM, and
                         retained if the VM is deleted.
                       </span>
-                      {provider === "nebius" && (
-                        <Text strong>
-                          Nebius persistent volumes are available in 93 GB
-                          increments.
-                        </Text>
+                      {volumeIncrementNote(provider) && (
+                        <Text strong>{volumeIncrementNote(provider)}</Text>
                       )}
                     </Space>
                   }
@@ -1785,20 +1643,22 @@ export function VmCreateModal({
               )}
               <Text type="secondary">
                 The persistent boot disk continues to cost money while the VM is
-                stopped. Public Internet egress{" "}
-                {provider === "nebius"
-                  ? "costs $0/GB on Nebius."
+                stopped. Public Internet egress costs{" "}
+                {egressPriceLabel(provider)}
+                {!providerUi.capabilities.egressBilled
+                  ? "."
                   : draft.funding_mode === "site-funded"
-                    ? "costs $0.10/GB on GCP and is paid by the site."
-                    : "costs $0.10/GB on GCP and is billed separately."}
+                    ? " and is paid by the site."
+                    : " and is billed separately."}
               </Text>
               {maximumSpend != null && (
                 <Text strong>
                   Maximum compute and storage spend through the deletion
                   deadline: {formatMaximumSpend(maximumSpend)}
-                  {provider === "nebius" || draft.funding_mode === "site-funded"
+                  {!providerUi.capabilities.egressBilled ||
+                  draft.funding_mode === "site-funded"
                     ? "."
-                    : " + $0.10/GB public egress."}
+                    : ` + $${providerUi.egressUsdPerGb.toFixed(2)}/GB public egress.`}
                 </Text>
               )}
             </Space>
@@ -1828,33 +1688,35 @@ export function VmCreateModal({
                     {recommendationMode ? "Pricing" : "Pricing and lifetime"}
                   </Title>
                   <Flex gap={12} wrap>
-                    {provider !== "nebius" && (
-                      <Form.Item
-                        name="pricing_model"
-                        label="Pricing model"
-                        style={{ flex: "1 1 320px" }}
-                      >
-                        <Radio.Group
-                          optionType="button"
-                          buttonStyle="solid"
-                          onChange={(event) => {
-                            const pricing_model = event.target.value;
-                            patchDraft({
-                              pricing_model,
-                              allow_on_demand_fallback:
-                                pricing_model === "spot",
-                            });
-                          }}
+                    {/* a capacity picker chooses the pricing model itself */}
+                    {providerUi.placementPicker === "fields" &&
+                      providerUi.capabilities.supportsSpot && (
+                        <Form.Item
+                          name="pricing_model"
+                          label="Pricing model"
+                          style={{ flex: "1 1 320px" }}
                         >
-                          <Radio.Button value="spot">
-                            Spot · lower cost
-                          </Radio.Button>
-                          <Radio.Button value="on_demand">
-                            Standard
-                          </Radio.Button>
-                        </Radio.Group>
-                      </Form.Item>
-                    )}
+                          <Radio.Group
+                            optionType="button"
+                            buttonStyle="solid"
+                            onChange={(event) => {
+                              const pricing_model = event.target.value;
+                              patchDraft({
+                                pricing_model,
+                                allow_on_demand_fallback:
+                                  pricing_model === "spot",
+                              });
+                            }}
+                          >
+                            <Radio.Button value="spot">
+                              Spot · lower cost
+                            </Radio.Button>
+                            <Radio.Button value="on_demand">
+                              Standard
+                            </Radio.Button>
+                          </Radio.Group>
+                        </Form.Item>
+                      )}
                     {!recommendationMode && (
                       <Form.Item
                         name="ttl_minutes"
@@ -2041,15 +1903,18 @@ export function VolumeCreateModal({
   onCreate: (values: VolumeDraft) => Promise<void>;
 }) {
   const [form] = Form.useForm<VolumeDraft>();
-  const initialProvider = catalog.defaults.provider;
+  // a provider with persistent volumes, known to this page
+  const initialProvider = defaultComputeVmProvider(
+    catalog,
+    (ui) => ui.capabilities.supportsPersistentVolumes,
+  );
   const initial = {
     name: "home-data",
     funding_source: undefined,
     accept_course_retention: false,
     provider: initialProvider,
     funding_mode: catalog.default_funding_mode,
-    region: catalog.defaults.region,
-    zone: catalog.defaults.zone,
+    ...defaultComputeVmLocation(catalog, initialProvider),
     size_gb: normalizedVolumeSizeGb(initialProvider, 50),
   };
   const [draft, setDraft] = useState<Partial<VolumeDraft>>(initial);
@@ -2061,45 +1926,26 @@ export function VolumeCreateModal({
   const pricingSettings = useHostPricingSettings();
   const api = globalThis.location?.origin ?? "https://cocalc.ai";
   const provider = draft.provider ?? initial.provider;
+  const providerUi = getComputeVmProviderUi(provider);
   const hostCatalog = providerCatalog(catalog, provider);
   const region = draft.region ?? regionFromZone(draft.zone ?? initial.zone);
   const placementSelection: ProviderSelection = {
     region,
     zone: draft.zone,
   };
-  const pricingSelection = {
-    ...placementSelection,
-    storage_mode: "persistent",
-    disk_type: provider === "nebius" ? "ssd" : "balanced",
-    disk_gb: effectiveVolumeSizeGb(provider, draft.size_gb),
-    pricing_settings: pricingSettings,
-  } as const;
-  const providerOptions = getProviderOptions(
-    provider,
+  const regionOptions = providerUi.regionOptions(
     hostCatalog,
     placementSelection,
   );
-  const regionOptions =
-    provider === "gcp"
-      ? compatibleOptions(getGcpRegionOptions(hostCatalog, placementSelection))
-      : selectablePlacementOptions(providerOptions.region ?? []);
-  const zoneOptions = compatibleOptions(
-    provider === "gcp"
-      ? getGcpZoneOptions(hostCatalog, placementSelection)
-      : (providerOptions.zone ?? []),
+  const zoneOptions = providerUi.zoneOptions(hostCatalog, placementSelection);
+  const volumeEstimate = providerUi.persistentDiskPriceEstimate(
+    hostCatalog,
+    {
+      ...placementSelection,
+      disk_gb: effectiveVolumeSizeGb(provider, draft.size_gb),
+    },
+    pricingSettings,
   );
-  const volumeEstimate =
-    provider === "gcp"
-      ? getGcpPersistentDiskPriceEstimate(
-          hostCatalog,
-          pricingSelection,
-          pricingSettings,
-        )
-      : getNebiusPersistentDiskPriceEstimate(
-          hostCatalog,
-          pricingSelection,
-          pricingSettings,
-        );
   const diskEstimate = volumeEstimate?.line_items.find(
     (item) => item.key === "disk",
   );
@@ -2204,27 +2050,20 @@ export function VolumeCreateModal({
             style={{ flex: "1 1 220px" }}
           >
             <Select
-              options={catalog.providers.map((value) => ({
-                value,
-                label: getProviderDescriptor(value).label,
-              }))}
-              onChange={(nextProvider: "gcp" | "nebius") => {
-                const nextCatalog = providerCatalog(catalog, nextProvider);
-                const options = getProviderOptions(
-                  nextProvider,
-                  nextCatalog,
-                  {},
-                );
+              options={catalog.providers
+                .filter(
+                  (value) =>
+                    findComputeVmProviderUi(value)?.capabilities
+                      .supportsPersistentVolumes === true,
+                )
+                .map((value) => ({
+                  value,
+                  label: computeVmProviderLabel(value),
+                }))}
+              onChange={(nextProvider: ManagedComputeProviderId) => {
                 patchDraft({
                   provider: nextProvider,
-                  region:
-                    nextProvider === "gcp"
-                      ? catalog.defaults.region
-                      : options.region?.[0]?.value,
-                  zone:
-                    nextProvider === "gcp"
-                      ? catalog.defaults.zone
-                      : options.zone?.[0]?.value,
+                  ...defaultComputeVmLocation(catalog, nextProvider),
                   size_gb: normalizedVolumeSizeGb(nextProvider, draft.size_gb),
                 });
               }}
@@ -2253,11 +2092,9 @@ export function VolumeCreateModal({
                   region: nextRegion,
                   zone: undefined,
                 };
-                const zone = compatibleOptions(
-                  provider === "gcp"
-                    ? getGcpZoneOptions(hostCatalog, nextSelection)
-                    : (getProviderOptions(provider, hostCatalog, nextSelection)
-                        .zone ?? []),
+                const zone = providerUi.zoneOptions(
+                  hostCatalog,
+                  nextSelection,
                 )[0]?.value;
                 patchDraft({ region: nextRegion, zone });
               }}
@@ -2266,10 +2103,11 @@ export function VolumeCreateModal({
           <Form.Item
             name="zone"
             label="Zone"
-            rules={[{ required: provider === "gcp" }]}
+            rules={[{ required: providerUi.capabilities.supportsZones }]}
             style={{ flex: "1 1 220px" }}
           >
-            {!getProviderDescriptor(provider).supports.zone ? (
+            {!findManagedComputeProviderCapabilities(provider)
+              ?.supportsZones ? (
               <Input disabled placeholder="Provider-managed location" />
             ) : zoneOptions.length ? (
               <HostOptionsSelect options={zoneOptions} />
@@ -2284,9 +2122,8 @@ export function VolumeCreateModal({
             style={{ flex: "1 1 120px" }}
           >
             <InputNumber
-              min={provider === "nebius" ? NEBIUS_VOLUME_INCREMENT_GB : 10}
+              {...volumeSizeInput(provider)}
               max={catalog.limits.max_volume_gb}
-              step={provider === "nebius" ? NEBIUS_VOLUME_INCREMENT_GB : 1}
               precision={0}
             />
           </Form.Item>
@@ -2297,7 +2134,7 @@ export function VolumeCreateModal({
         type="info"
         title={
           diskEstimate
-            ? `${provider === "nebius" ? "Persistent SSD" : "Balanced persistent SSD"}: ${diskEstimate.monthly_label} (${(diskEstimate.usd_per_month / Number(effectiveVolumeSizeGb(provider, draft.size_gb) ?? 1)).toLocaleString(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 3, maximumFractionDigits: 3 })}/GB/month)`
+            ? `${providerUi.persistentVolumeLabel}: ${diskEstimate.monthly_label} (${(diskEstimate.usd_per_month / Number(effectiveVolumeSizeGb(provider, draft.size_gb) ?? 1)).toLocaleString(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 3, maximumFractionDigits: 3 })}/GB/month)`
             : "Persistent SSD pricing is unavailable for this region"
         }
         description={
@@ -2307,10 +2144,8 @@ export function VolumeCreateModal({
               are retained when VMs are deleted. They can grow online but cannot
               shrink. The estimate includes the site surcharge.
             </span>
-            {provider === "nebius" && (
-              <Text strong>
-                Nebius persistent volumes are available in 93 GB increments.
-              </Text>
+            {volumeIncrementNote(provider) && (
+              <Text strong>{volumeIncrementNote(provider)}</Text>
             )}
           </Space>
         }
@@ -2406,9 +2241,7 @@ export function VolumeResizeModal({
           <InputNumber
             min={currentSizeGb}
             max={maxSizeGb}
-            step={
-              volume?.provider === "nebius" ? NEBIUS_VOLUME_INCREMENT_GB : 1
-            }
+            step={volume ? volumeSizeInput(volume.provider).step : 1}
             precision={0}
             style={{ width: "100%" }}
           />
@@ -2419,7 +2252,8 @@ export function VolumeResizeModal({
         type="info"
         title={
           monthlyPrice == null
-            ? "Balanced persistent SSD"
+            ? (findComputeVmProviderUi(volume?.provider)
+                ?.persistentVolumeLabel ?? "Persistent volume")
             : "Estimated storage: $" + monthlyPrice.toFixed(2) + "/month"
         }
         description={
@@ -2429,10 +2263,8 @@ export function VolumeResizeModal({
                 ? "The block device grows online. The VM checks every 30 seconds and automatically grows the ext4 /home/user filesystem without a reboot."
                 : "The enlarged capacity is available the next time this volume is attached."}
             </span>
-            {volume?.provider === "nebius" && (
-              <Text strong>
-                Nebius persistent volumes are available in 93 GB increments.
-              </Text>
+            {volume && volumeIncrementNote(volume.provider) && (
+              <Text strong>{volumeIncrementNote(volume.provider)}</Text>
             )}
           </Space>
         }
@@ -2577,6 +2409,19 @@ function VmMachineTypeModal({
   }, [vm]);
 
   if (!vm) return null;
+  const providerUi = findComputeVmProviderUi(vm.provider);
+  if (providerUi == null) {
+    return (
+      <Modal
+        open
+        title={`Change machine type for ${vm.name}`}
+        footer={null}
+        onCancel={onCancel}
+      >
+        <Alert showIcon type="warning" title={UNKNOWN_PROVIDER_ACTION_REASON} />
+      </Modal>
+    );
+  }
   const hostCatalog = providerCatalog(catalog, vm.provider);
   const selection: ProviderSelection = {
     operating_system: vm.operating_system,
@@ -2587,41 +2432,26 @@ function VmMachineTypeModal({
     gpu_type: vm.gpu_type ?? undefined,
     pricing_model: vm.desired_pricing_model,
     storage_mode: "persistent",
-    disk_type: vm.provider === "nebius" ? "ssd" : "balanced",
+    disk_type: providerUi.capabilities.defaultVolumeDiskType,
     disk_gb: vm.boot_disk_gb,
     funding_mode: vm.funding_mode,
     price_display: "hourly",
     pricing_settings: pricingSettings,
   };
-  const rawOptions =
-    vm.provider === "gcp"
-      ? getGcpMachineTypeOptions(hostCatalog, selection)
-      : (getProviderOptions(vm.provider, hostCatalog, selection).machine_type ??
-        []);
   const machineOptions = sortMachineTypeOptions(
-    compatibleOptions(rawOptions).filter(({ value }) => {
-      if (
-        vm.provider === "gcp" &&
-        gcpMachineArchitecture(value) !== vm.architecture
-      ) {
-        return false;
-      }
-      const gpu = vm.provider === "gcp" ? gcpMachineGpu(value) : undefined;
-      return vm.provider !== "gcp"
-        ? true
-        : (gpu?.type ?? null) === (vm.gpu_type ?? null) &&
-            Number(gpu?.count ?? 0) === Number(vm.gpu_count);
-    }),
+    providerUi.machineChangeOptions(hostCatalog, selection, vm),
     sortByPrice ? "price" : "type",
   );
-  const estimate = machineType
-    ? getProviderPriceEstimate(
-        vm.provider,
-        hostCatalog,
-        selection,
-        pricingSettings,
-      )
-    : undefined;
+  const vmHostProvider = hostProviderForVm(vm.provider);
+  const estimate =
+    machineType && vmHostProvider
+      ? getProviderPriceEstimate(
+          vmHostProvider,
+          hostCatalog,
+          selection,
+          pricingSettings,
+        )
+      : undefined;
 
   return (
     <Modal
@@ -2662,8 +2492,8 @@ function VmMachineTypeModal({
           style={{ width: "100%" }}
         />
       </div>
-      {vm.provider === "nebius" && machineType && (
-        <NebiusCapacityNotice
+      {providerUi.CapacityNotice && machineType && (
+        <providerUi.CapacityNotice
           catalog={hostCatalog}
           selection={selection}
           style={{ marginBottom: 16 }}
@@ -2714,6 +2544,7 @@ function VmStartModal({
   useEffect(() => setStopAfterMinutes(vm?.stop_after_minutes ?? null), [vm]);
 
   if (!vm) return null;
+  const CapacityNotice = findComputeVmProviderUi(vm.provider)?.CapacityNotice;
   const hostCatalog = providerCatalog(catalog, vm.provider);
   const selection: ProviderSelection = {
     region: vm.region,
@@ -2743,7 +2574,9 @@ function VmStartModal({
           {vm.machine_type} · {vm.region} ·{" "}
           {pricingLabel(vm.desired_pricing_model)}
         </Text>
-        <NebiusCapacityNotice catalog={hostCatalog} selection={selection} />
+        {CapacityNotice && (
+          <CapacityNotice catalog={hostCatalog} selection={selection} />
+        )}
         <VmStopAfter value={stopAfterMinutes} onChange={setStopAfterMinutes} />
         <Text type="secondary">
           To choose a different machine or pricing model, cancel and use the
@@ -2836,8 +2669,7 @@ export function VmDetailsModal({
           </Text>
           <div>
             <Text type="secondary">
-              {getProviderDescriptor(vm.provider).label} ·{" "}
-              {vm.zone ?? vm.region}
+              {computeVmProviderLabel(vm.provider)} · {vm.zone ?? vm.region}
             </Text>
           </div>
           <div style={{ marginTop: 8 }}>
@@ -3383,102 +3215,52 @@ export function ProjectComputeVms({
   }, [accessVm?.id, accountMode]);
 
   const defaultVm = (): VmDraft => {
-    const catalogDefaultZone = catalog?.defaults.zone ?? "us-central1-a";
-    const defaultProvider = catalog?.defaults.provider ?? "gcp";
-    const defaultCatalog = catalog
-      ? providerCatalog(catalog, defaultProvider)
-      : undefined;
-    const defaultSelection: ProviderSelection = {
-      operating_system: "linux",
-      region: regionFromZone(catalogDefaultZone),
-      zone: catalogDefaultZone,
-      machine_type: catalog?.defaults.machine_type ?? "e2-standard-2",
-      pricing_model: "on_demand",
-      storage_mode: "persistent",
-      disk_type: defaultProvider === "nebius" ? "ssd" : "balanced",
-      disk_gb: catalog?.defaults.boot_disk_gb ?? 20,
-    };
-    const nearestRegion =
-      catalog && defaultProvider === "gcp"
-        ? sortRegionOptionsByPreference({
-            options: compatibleOptions(
-              getGcpRegionOptions(defaultCatalog, {
-                ...defaultSelection,
-                region: undefined,
-                zone: undefined,
-              }),
-            ),
-            preference: "closest",
-            preferredRegion: preferredR2Region,
-          })[0]?.value
-        : undefined;
-    const nearestZone =
-      catalog && defaultProvider === "gcp" && nearestRegion
-        ? compatibleOptions(
-            getGcpZoneOptions(defaultCatalog, {
-              ...defaultSelection,
-              region: nearestRegion,
-              zone: undefined,
+    const defaultProvider = defaultComputeVmProvider(catalog);
+    const defaultUi = getComputeVmProviderUi(defaultProvider);
+    // Without a catalog, an empty placement until it loads (creating is
+    // blocked meanwhile).
+    const placement = catalog
+      ? defaultUi.defaultPlacement({
+          catalog,
+          hostCatalog: providerCatalog(catalog, defaultProvider),
+          selection: {
+            operating_system: "linux",
+            storage_mode: "persistent",
+            disk_type: defaultUi.capabilities.defaultVolumeDiskType,
+          },
+          rankRegions: (options) =>
+            sortRegionOptionsByPreference({
+              options,
+              preference: "closest",
+              preferredRegion: preferredR2Region,
             }),
-          )[0]?.value
-        : undefined;
-    const zone =
-      defaultProvider === "gcp"
-        ? (nearestZone ?? catalogDefaultZone)
-        : undefined;
-    const nebiusDefault =
-      catalog && defaultProvider === "nebius"
-        ? (getNebiusPlacementOptions(
-            defaultCatalog,
-            {
-              ...defaultSelection,
-              pricing_model: NEBIUS_SPOT_OFFERED ? "spot" : "on_demand",
-              disk_gb: Math.max(Number(defaultSelection.disk_gb ?? 0), 40),
-            },
-            "gpu",
-          )[0] ??
-          getNebiusPlacementOptions(
-            defaultCatalog,
-            { ...defaultSelection, pricing_model: "on_demand" },
-            "cpu",
-          )[0])
-        : undefined;
-    const pricingModel =
-      nebiusDefault?.gpuCount && NEBIUS_SPOT_OFFERED ? "spot" : "on_demand";
-    const region =
-      defaultProvider === "gcp"
-        ? regionFromZone(zone)
-        : (nebiusDefault?.region ?? catalog?.defaults.region ?? "");
-    const machineType =
-      nebiusDefault?.machineType ??
-      catalog?.defaults.machine_type ??
-      "e2-standard-2";
+        })
+      : {
+          region: "",
+          zone: undefined,
+          machine_type: "",
+          pricing_model: "on_demand" as const,
+          gpu_count: 0,
+          boot_disk_gb: 20,
+        };
+    const pricingModel = placement.pricing_model ?? "on_demand";
     return {
       name: "",
       provider: defaultProvider,
       operating_system: catalog?.defaults.operating_system ?? "linux",
       funding_mode: catalog?.default_funding_mode ?? "account-prepaid",
       architecture: catalog?.defaults.architecture ?? "x86_64",
-      region,
-      zone,
-      machine_type: machineType,
-      provider_platform: nebiusDefault?.platform,
+      region: placement.region ?? "",
+      zone: placement.zone,
+      machine_type: placement.machine_type ?? "",
+      provider_platform: placement.provider_platform,
       pricing_model: pricingModel,
       allow_on_demand_fallback: pricingModel === "spot",
-      gpu_type: nebiusDefault?.gpuLabel,
-      gpu_count: nebiusDefault?.gpuCount ?? 0,
+      gpu_type: placement.gpu_type,
+      gpu_count: placement.gpu_count ?? 0,
       ttl_minutes: catalog?.defaults.ttl_minutes ?? null,
       stop_after_minutes: 360,
-      boot_disk_gb:
-        defaultProvider === "nebius"
-          ? Math.max(
-              catalog?.defaults.boot_disk_gb ?? 40,
-              getNebiusMinimumBootDiskGb(defaultCatalog, {
-                region,
-                machine_type: machineType,
-              }),
-            )
-          : (catalog?.defaults.boot_disk_gb ?? 20),
+      boot_disk_gb: placement.boot_disk_gb ?? 20,
       create_home_volume: false,
       new_home_volume_name: availableName(
         "vm-home",
@@ -3495,7 +3277,7 @@ export function ProjectComputeVms({
   const openSimilar = (vm: ComputeVm) => {
     if (!catalog?.providers.includes(vm.provider)) {
       setError(
-        `${getProviderDescriptor(vm.provider).label} is not configured for new managed compute VMs.`,
+        `${computeVmProviderLabel(vm.provider)} is not configured for new managed compute VMs.`,
       );
       return;
     }
@@ -4332,7 +4114,7 @@ export function ProjectComputeVms({
             <HostConfigChip
               icon={<EnvironmentOutlined />}
               label={vm.zone ?? vm.region}
-              detail={getProviderDescriptor(vm.provider).label}
+              detail={computeVmProviderLabel(vm.provider)}
               tone="blue"
               ariaLabel={`View location for ${vm.name}`}
               onClick={() => setDetailsVm(vm)}
@@ -4640,9 +4422,19 @@ export function ProjectComputeVms({
               vm={vm}
               accountMode={accountMode}
               accountId={accountId}
+              disabledReason={
+                findComputeVmProviderUi(vm.provider) == null
+                  ? UNKNOWN_PROVIDER_ACTION_REASON
+                  : undefined
+              }
               onStop={() => void setVmRunning(vm, false)}
               onStart={() => {
-                if (vm.provider === "nebius") {
+                // a start that provisions a new instance first shows whether
+                // capacity is available
+                if (
+                  findComputeVmProviderUi(vm.provider)?.capabilities
+                    .stopKeepsInstance === false
+                ) {
                   setStartVm(vm);
                 } else {
                   void setVmRunning(vm, true);
@@ -4661,11 +4453,15 @@ export function ProjectComputeVms({
                   items: [
                     {
                       key: "machine-type",
-                      disabled: vm.state !== "stopped",
+                      disabled:
+                        vm.state !== "stopped" ||
+                        findComputeVmProviderUi(vm.provider) == null,
                       label:
-                        vm.state === "stopped"
-                          ? "Change machine type"
-                          : "Change machine type (stop first)",
+                        findComputeVmProviderUi(vm.provider) == null
+                          ? "Change machine type (reload this page first)"
+                          : vm.state === "stopped"
+                            ? "Change machine type"
+                            : "Change machine type (stop first)",
                     },
                     {
                       key: "pricing-model",
@@ -4712,8 +4508,9 @@ export function ProjectComputeVms({
                         content:
                           vm.desired_pricing_model === "spot"
                             ? "The next start uses more reliable Standard capacity at the displayed Standard rate."
-                            : vm.provider === "nebius"
-                              ? "The next start uses interruptible Spot capacity, which may be unavailable or stop at any time. Its price is capped at Nebius's live spot price plus some headroom and billed at the cap; Nebius stops it if its price rises above the cap."
+                            : findComputeVmProviderUi(vm.provider)?.capabilities
+                                  .spotPricing === "max-price"
+                              ? `The next start uses interruptible Spot capacity, which may be unavailable or stop at any time. Its price is capped at ${findComputeVmProviderUi(vm.provider)?.label}'s live spot price plus some headroom and billed at the cap; ${findComputeVmProviderUi(vm.provider)?.label} stops it if its price rises above the cap.`
                               : "The next start uses interruptible Spot capacity, which may be unavailable or stop at any time.",
                         okText: "Change pricing",
                         onOk: () => changeVmPricing(vm),
@@ -4819,7 +4616,14 @@ export function ProjectComputeVms({
             <Button
               size="small"
               disabled={
-                volume.state !== "ready" || volumeFundingUnavailable(volume)
+                volume.state !== "ready" ||
+                volumeFundingUnavailable(volume) ||
+                findComputeVmProviderUi(volume.provider) == null
+              }
+              title={
+                findComputeVmProviderUi(volume.provider) == null
+                  ? UNKNOWN_PROVIDER_ACTION_REASON
+                  : undefined
               }
               onClick={() => setResizeVolumeTarget(volume)}
             >

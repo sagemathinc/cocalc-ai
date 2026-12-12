@@ -111,7 +111,6 @@ import { materializeProjectHost } from "@cocalc/server/conat/route-project";
 import { savePlacement } from "@cocalc/server/project-host/control";
 import { hardDeleteProject } from "@cocalc/server/projects/hard-delete";
 import { normalizeProviderId, type ProviderId } from "@cocalc/cloud";
-import { MIN_PROJECT_HOST_DISK_GB } from "@cocalc/util/project-host-limits";
 import { estimateGcpCatalogRateUsdPerHour } from "@cocalc/util/project-host-pricing";
 import { getProviderContext } from "@cocalc/server/cloud/provider-context";
 import admins from "@cocalc/server/accounts/admins";
@@ -5188,46 +5187,6 @@ async function buildPresetForNebius(): Promise<SmokePreset | undefined> {
   };
 }
 
-async function buildPresetForHyperstack(): Promise<SmokePreset | undefined> {
-  const entries = await loadCatalogEntries("hyperstack");
-  const flavors =
-    getCatalogPayload<Array<{ region_name: string; flavors: Array<any> }>>(
-      entries,
-      "flavors",
-      "global",
-    ) ?? [];
-  const region = "CANADA-1";
-  const flavorList =
-    flavors.find((entry) => entry.region_name === region)?.flavors ?? [];
-  if (!flavorList.length) return undefined;
-  const primary =
-    flavorList.find((entry) => (entry.gpu_count ?? 0) === 0) ?? flavorList[0];
-  const updateFlavor = pickDifferent(flavorList, primary)?.name ?? undefined;
-
-  return {
-    id: "hyperstack-cpu",
-    label: `Hyperstack CPU (${region})`,
-    provider: "hyperstack",
-    create: {
-      name: `smoke-hyperstack-${Date.now()}`,
-      region,
-      size: primary.name,
-      gpu: (primary.gpu_count ?? 0) > 0,
-      machine: {
-        cloud: "hyperstack",
-        machine_type: primary.name,
-        disk_gb: Math.max(primary.disk ?? 0, MIN_PROJECT_HOST_DISK_GB),
-        storage_mode: "persistent",
-      },
-    },
-    update: updateFlavor ? { machine_type: updateFlavor } : undefined,
-    wait: {
-      host_running: { intervalMs: 10000, attempts: 180 },
-      project_ready: { intervalMs: 5000, attempts: 120 },
-    },
-  };
-}
-
 async function buildPresetForLambda(): Promise<SmokePreset | undefined> {
   const entries = await loadCatalogEntries("lambda");
   const instanceTypes =
@@ -5292,10 +5251,6 @@ export async function listProjectHostSmokePresets({
     }
     case "nebius": {
       const preset = await buildPresetForNebius();
-      return preset ? [preset] : [];
-    }
-    case "hyperstack": {
-      const preset = await buildPresetForHyperstack();
       return preset ? [preset] : [];
     }
     case "lambda": {

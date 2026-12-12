@@ -464,7 +464,8 @@ export const TABLE_OWNERSHIP = {
     authority: "account_id",
     portability: "unsupported",
     secondary_reference_fields: {
-      project_id: "Agent locator for usage telemetry, not project placement authority.",
+      project_id:
+        "Agent locator for usage telemetry, not project placement authority.",
       host_id: "Reporting host, informational.",
     },
     notes:
@@ -1032,6 +1033,7 @@ export const TABLE_OWNERSHIP = {
       "compute_vms",
       "compute_vm_project_access",
       "compute_vm_instances",
+      "compute_vm_ssh_identities",
       "compute_volumes",
     ],
     {
@@ -1045,7 +1047,7 @@ export const TABLE_OWNERSHIP = {
           "Revocable project access controls discovery and SSH data-plane access, but not authority.",
       },
       notes:
-        "Managed resources remain at their owning bay across account rehome. Instance records inherit authority from their VM. Owner API calls route to this bay; funding is checked separately at the payer home. Revocable project access confers neither lifecycle nor billing authority.",
+        "Managed resources remain at their owning bay across account rehome. Instance records and per-VM SSH identities inherit authority from their VM. Owner API calls route to this bay; funding is checked separately at the payer home. Revocable project access confers neither lifecycle nor billing authority.",
     },
   ),
 

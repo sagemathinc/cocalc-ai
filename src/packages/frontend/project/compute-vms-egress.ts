@@ -7,11 +7,13 @@ import type {
   ManagedComputeFundingMode,
   ManagedComputeProviderId,
 } from "@cocalc/conat/hub/api/compute";
+import { findComputeVmProviderUi } from "./compute-vm-providers";
 
 export function providerEgressIsFree(
   provider: ManagedComputeProviderId,
 ): boolean {
-  return provider === "nebius";
+  const ui = findComputeVmProviderUi(provider);
+  return ui != null && !ui.capabilities.egressBilled;
 }
 
 export function egressRateLabel({
@@ -22,5 +24,8 @@ export function egressRateLabel({
   funding_mode: ManagedComputeFundingMode;
 }): string {
   if (providerEgressIsFree(provider)) return "Egress is free";
-  return `Egress $0.10/GB${funding_mode === "site-funded" ? " · paid by site" : ""}`;
+  const ui = findComputeVmProviderUi(provider);
+  if (ui == null) return "Egress rate unavailable";
+  const { egressUsdPerGb } = ui;
+  return `Egress $${egressUsdPerGb.toFixed(2)}/GB${funding_mode === "site-funded" ? " · paid by site" : ""}`;
 }

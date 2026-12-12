@@ -58,7 +58,7 @@ export interface ComputeEgressSummary {
 
 export interface ComputeOrphan {
   id: string;
-  provider: "gcp" | "nebius" | "cloudflare";
+  provider: ManagedComputeProviderId | "cloudflare";
   resource_type: "instance" | "boot_disk" | "address" | "dns_record";
   resource_id: string;
   resource_name?: string | null;
