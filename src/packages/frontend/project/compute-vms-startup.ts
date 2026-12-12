@@ -4,9 +4,8 @@
  */
 
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
+import { findComputeVmProviderUi } from "./compute-vm-providers";
 
-const NEBIUS_EXPECTED_START_MS = 2 * 60_000;
-const NEBIUS_LONG_START_MS = 2 * NEBIUS_EXPECTED_START_MS;
 const STARTING_STATES = new Set(["requested", "provisioning", "starting"]);
 
 function elapsedLabel(elapsedMs: number): string {
@@ -29,31 +28,33 @@ export function vmStartupExpectation(
   >,
   now = Date.now(),
 ): VmStartupExpectation | undefined {
+  const expectedStartMs = findComputeVmProviderUi(vm.provider)?.expectedStartMs;
   if (
-    vm.provider !== "nebius" ||
+    expectedStartMs == null ||
     vm.desired_state !== "running" ||
     !STARTING_STATES.has(vm.state)
   ) {
     return;
   }
+  const expected = `Usually SSH-ready in about ${Math.round(expectedStartMs / 60_000)} min`;
   const createdAt = vm.current_instance_timing?.created_at;
   const createdAtMs = createdAt == null ? NaN : new Date(createdAt).valueOf();
   if (!Number.isFinite(createdAtMs)) {
     return {
-      text: "Usually SSH-ready in about 2 min",
+      text: expected,
       takingLongerThanUsual: false,
     };
   }
   const elapsedMs = Math.max(0, now - createdAtMs);
   const elapsed = `${elapsedLabel(elapsedMs)} elapsed`;
-  if (elapsedMs >= NEBIUS_LONG_START_MS) {
+  if (elapsedMs >= 2 * expectedStartMs) {
     return {
       text: `Taking longer than usual · ${elapsed}`,
       takingLongerThanUsual: true,
     };
   }
   return {
-    text: `Usually SSH-ready in about 2 min · ${elapsed}`,
+    text: `${expected} · ${elapsed}`,
     takingLongerThanUsual: false,
   };
 }
