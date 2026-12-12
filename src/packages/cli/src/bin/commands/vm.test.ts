@@ -12,6 +12,7 @@ import {
   parseTtlMinutes,
   scheduledStopOptions,
   courseFundingSource,
+  homeVolumeNameFor,
   registerVmCommand,
   removeVmSshConfigBlock,
   resolveVmRsyncEndpoint,
@@ -133,6 +134,7 @@ function harness(
   const callbackResults: unknown[] = [];
   const ttlCalls: any[] = [];
   const createCalls: any[] = [];
+  const createVolumeCalls: any[] = [];
   const machineCalls: any[] = [];
   const progressMessages: string[] = [];
   const sshAuthorizationCalls: any[] = [];
@@ -226,6 +228,10 @@ function harness(
                 createCalls.push(opts);
                 return { id: "vm-id", name: opts.name, state: "requested" };
               },
+              createVolume: async (opts: any) => {
+                createVolumeCalls.push(opts);
+                return { id: "vol-id", name: opts.name, state: "requested" };
+              },
               startVm: async (opts: any) => {
                 stateCalls.push({ action: "start", opts });
                 return {
@@ -289,6 +295,7 @@ function harness(
   });
   return {
     program,
+    createVolumeCalls,
     sshCalls,
     rsyncCalls,
     callbackResults,
@@ -541,6 +548,83 @@ describe("vm availability", () => {
     assert.deepEqual((full.callbackResults[0] as any).metadata, {
       provider_internal: true,
     });
+  });
+});
+
+describe("vm create with a new /home volume", () => {
+  it("creates the volume, then the VM with it, and leaves a fixed boot disk to the server", async () => {
+    const { program, createCalls, createVolumeCalls } = harness();
+    await program.parseAsync([
+      "node",
+      "cocalc",
+      "vm",
+      "create",
+      "GPU Box",
+      "--provider",
+      "hyperstack",
+      "--region",
+      "CANADA-1",
+      "--machine",
+      "n3-A100x1",
+      "--home-size-gb",
+      "100",
+      "--no-ssh-key",
+    ]);
+    assert.equal(createVolumeCalls.length, 1);
+    assert.deepEqual(
+      {
+        name: createVolumeCalls[0].name,
+        provider: createVolumeCalls[0].provider,
+        region: createVolumeCalls[0].region,
+        size_gb: createVolumeCalls[0].size_gb,
+      },
+      {
+        name: "gpu-box-home",
+        provider: "hyperstack",
+        region: "CANADA-1",
+        size_gb: 100,
+      },
+    );
+    assert.equal(createCalls[0].home_volume, "gpu-box-home");
+    assert.equal(createCalls[0].boot_disk_gb, undefined);
+  });
+
+  it("(control) a GCP VM still gets the default boot disk", async () => {
+    const { program, createCalls, createVolumeCalls } = harness();
+    await program.parseAsync([
+      "node",
+      "cocalc",
+      "vm",
+      "create",
+      "plain",
+      "--no-ssh-key",
+    ]);
+    assert.equal(createVolumeCalls.length, 0);
+    assert.equal(createCalls[0].boot_disk_gb, 20);
+  });
+
+  it("refuses both an existing and a new /home volume", async () => {
+    const { program } = harness();
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "create",
+        "both",
+        "--home-volume",
+        "old",
+        "--home-size-gb",
+        "50",
+      ]),
+      /only one of --home-volume and --home-size-gb/,
+    );
+  });
+
+  it("names the volume after the VM, within the volume name rules", () => {
+    assert.equal(homeVolumeNameFor("My GPU Box!"), "my-gpu-box-home");
+    assert.equal(homeVolumeNameFor("123"), "vm-home");
+    assert.match(homeVolumeNameFor("a".repeat(60)), /^[a-z][a-z0-9-]{0,31}$/);
   });
 });
 
