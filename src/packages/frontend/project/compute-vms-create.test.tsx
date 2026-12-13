@@ -77,7 +77,7 @@ it("distinguishes loading, unknown failure, and a ready catalog", async () => {
     .getByRole("dialog", { name: "Create Test VM" })
     .querySelectorAll("label.ant-form-item-required");
   expect(Array.from(requiredLabels, (label) => label.textContent)).toEqual([
-    "VM title",
+    "Name",
   ]);
   expect(screen.getByRole("checkbox", { name: "Stop after" })).toBeChecked();
   expect(
@@ -117,7 +117,7 @@ it("opens the real VM form without a catalog but blocks creation", () => {
   expect(create).toBeDisabled();
   fireEvent.click(create);
   expect(onCreate).not.toHaveBeenCalled();
-  const title = screen.getByRole("textbox", { name: "VM title" });
+  const title = screen.getByRole("textbox", { name: "Name" });
   fireEvent.change(title, { target: { value: "Preview" } });
   expect(title).toHaveValue("Preview");
   fireEvent.click(screen.getByRole("button", { name: "Cancel", exact: true }));

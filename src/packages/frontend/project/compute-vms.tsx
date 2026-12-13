@@ -1177,12 +1177,12 @@ export function VmCreateModal({
           <Flex gap={12} wrap>
             <Form.Item
               name="name"
-              label="VM title"
+              label="Name"
               rules={[
                 {
                   required: true,
                   whitespace: true,
-                  message: "Enter a descriptive title for this VM.",
+                  message: "Enter a name for this server.",
                 },
                 {
                   pattern: /^[a-z][a-z0-9-]{0,31}$/,
