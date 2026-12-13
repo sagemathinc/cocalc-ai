@@ -34,6 +34,7 @@ import {
   heartbeatComputeWork,
   renewCurrentComputeWorkLease,
   getComputeVmById,
+  computeInstanceGenerationEnded,
   insertComputeInstance,
   listComputeVmsForBillingEnforcement,
   listComputeVmsForEgressMetering,
@@ -2405,10 +2406,16 @@ async function provisionOnce(
   }
   if (runningVmWorkAlreadySatisfied(vm, opts)) return;
   await refreshCourseVmForProvider(vm);
-  const beginningNewGeneration =
+  const replacingReadyGeneration =
     !!vm.ready_at && vm.metadata?.provider_generation_provisioning !== true;
-  if (beginningNewGeneration)
+  if (replacingReadyGeneration)
     denyCourseVmMutation(vm, "Provider generation replacement");
+  // A generation that never became ready but whose instance is gone (a failed
+  // start, or a stop that deleted it) is not continued: its instance row
+  // would carry the old instance's creation time (seen on lite2b as "Taking
+  // longer than usual · 782m elapsed").
+  const beginningNewGeneration =
+    replacingReadyGeneration || (await computeInstanceGenerationEnded(vm));
   let provisioning = (await updateComputeVm(vm.id, {
     state: "provisioning",
     instance_generation:
