@@ -107,12 +107,17 @@ export class HyperstackComputeCloud extends HyperstackManagedVmCloud {
 
 const hyperstackCloud = new HyperstackComputeCloud();
 
-/** Ingress must be exactly tcp 22 and tcp 443 (egress is unrestricted). */
+/** Ingress may only be tcp 22 and tcp 443 (egress is unrestricted).
+ *
+ * A missing rule is not a problem: it only closes a port. Hyperstack applies
+ * the rules requested at creation a few seconds after the VM is already
+ * ACTIVE with an empty rule list (seen live, Dec 2026), so requiring them
+ * here failed every first start; a VM whose port 22 never opens fails its
+ * SSH readiness wait instead. */
 export function hyperstackIngressProblem(rules: unknown): string | undefined {
   const ingress = (Array.isArray(rules) ? rules : []).filter(
     (rule: any) => `${rule?.direction ?? "ingress"}` === "ingress",
   );
-  const seen = new Set<string>();
   for (const rule of ingress as any[]) {
     const min = Number(rule.port_range_min);
     const max = Number(rule.port_range_max);
@@ -120,10 +125,6 @@ export function hyperstackIngressProblem(rules: unknown): string | undefined {
     if (min !== max || !ALLOWED_INGRESS.has(key)) {
       return `unexpected ingress ${rule.protocol} ${min}-${max}`;
     }
-    seen.add(key);
-  }
-  for (const required of ALLOWED_INGRESS) {
-    if (!seen.has(required)) return `missing ingress ${required}`;
   }
   return undefined;
 }
