@@ -63,8 +63,6 @@ import {
   sortMachineTypeOptions,
 } from "../hosts/components/host-options-select";
 import { HostPriceBreakdown } from "../hosts/components/host-price-breakdown";
-import { HostConfigChip } from "../hosts/components/host-configuration-cell";
-import { PriceSummaryRow } from "../hosts/components/host-pricing-summary";
 import { useHostPricingSettings } from "../hosts/hooks/use-host-pricing-settings";
 import {
   getProviderDescriptor,
@@ -145,7 +143,8 @@ import { ensureProjectCourseInfo } from "./use-project-course";
 import { getHostsPageHref, openHostsPage } from "../hosts/navigation";
 import { SelectProject } from "@cocalc/frontend/projects/select-project";
 import { ProjectTitle } from "@cocalc/frontend/projects/project-title";
-import { CloudServerOutlined, EnvironmentOutlined } from "@ant-design/icons";
+import { ExclamationCircleOutlined, MoreOutlined } from "@ant-design/icons";
+import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import { VM_PREVIEW_CATALOG } from "./compute-vms-preview";
 import { ignoreValidationErrors } from "@cocalc/frontend/misc/ignore-validation-errors";
 
@@ -225,12 +224,51 @@ function hourlyPrice(vm: ComputeVm): string {
   return `$${Number(price).toFixed(3)}/h`;
 }
 
+function projectAccessLabel(count: number): string {
+  return count === 0
+    ? "No project SSH access"
+    : `SSH from ${count} project${count === 1 ? "" : "s"}`;
+}
+
+/** A heading that groups the create dialog's fields. */
+function VmFormSection({ title, first }: { title: string; first?: boolean }) {
+  return (
+    <Title
+      level={5}
+      style={{
+        marginTop: first ? 0 : 8,
+        marginBottom: 12,
+        paddingTop: first ? 0 : 12,
+        borderTop: first ? undefined : `1px solid ${UI_COLORS.border}`,
+      }}
+    >
+      {title}
+    </Title>
+  );
+}
+
+/** "1× RTX-A6000 · 8 vCPU · 8 GB RAM" */
+function vmHardwareSummary(
+  vm: Pick<ComputeVm, "gpu_type" | "gpu_count" | "cpu" | "ram_gb">,
+): string {
+  const gpu =
+    vm.gpu_type && Number(vm.gpu_count) > 0
+      ? `${vm.gpu_count}× ${vm.gpu_type} · `
+      : "";
+  return `${gpu}${vm.cpu} vCPU · ${vm.ram_gb} GB RAM`;
+}
+
 function pricingLabel(value: string): string {
   return value === "spot" ? "Spot" : "Standard";
 }
 
 function vmDisplayState(vm: ComputeVm): string {
   const providerState = vm.provider_state;
+  if (vm.state === "failed") return "failed";
+  // a stopped VM whose stop deletes the server has nothing left to observe
+  if (vm.state === "stopped" && vm.desired_state === "stopped") {
+    return "stopped";
+  }
   if (
     providerState === "missing" &&
     ["requested", "provisioning", "starting", "recovering"].includes(vm.state)
@@ -355,8 +393,20 @@ function providerErrorSummary(error: string): string {
   if (/ZONE_RESOURCE_POOL_EXHAUSTED|not enough resources/i.test(error)) {
     return "Capacity unavailable in this zone";
   }
+  if (/no capacity|out of stock|not in stock|none in stock/i.test(error)) {
+    return "No capacity for this machine";
+  }
   if (/QUOTA/i.test(error)) return "Provider quota exhausted";
+  if (/SSH readiness timed out/i.test(error)) return "Did not finish starting";
   return "Provider operation failed";
+}
+
+/** The provider deletes the server on stop, keeping only /home. */
+function stopDeletesServer(vm: Pick<ComputeVm, "provider">): boolean {
+  return (
+    findManagedComputeProviderCapabilities(vm.provider)
+      ?.stoppedVmKeepsBootDisk === false
+  );
 }
 
 export function vmSpotRecoverySummary(vm: ComputeVm): string | undefined {
@@ -796,6 +846,77 @@ export function VmCreateModal({
         : values.ssh_public_key,
   });
 
+  const priceSummary = (
+    <Popover
+      trigger="click"
+      placement="topLeft"
+      title="Estimated price"
+      content={
+        <Space
+          direction="vertical"
+          size={10}
+          style={{ width: 480, maxWidth: "80vw" }}
+        >
+          {price && (
+            <HostPriceBreakdown
+              estimate={price}
+              title="Itemized running cost"
+              compact
+            />
+          )}
+          {operatingSystem === "windows" && (
+            <Text strong>
+              The Windows Server license is charged only while this VM is
+              running. It does not accrue while the VM is stopped.
+            </Text>
+          )}
+          {standardFallbackPrice && (
+            <Text>
+              Standard fallback: {standardFallbackPrice.hourly_label} (
+              {standardFallbackPrice.monthly_label}).
+            </Text>
+          )}
+          {stoppedPrice && (
+            <HostPriceBreakdown
+              estimate={stoppedPrice}
+              title="Stopped cost (/home volume only)"
+              compact
+            />
+          )}
+          <Text type="secondary">
+            {providerUi.capabilities.stoppedVmKeepsBootDisk
+              ? "The persistent boot disk continues to cost money while the VM is stopped. "
+              : "While stopped, only the /home volume is charged. "}
+            Public Internet egress costs {egressPriceLabel(provider)}
+            {!providerUi.capabilities.egressBilled
+              ? "."
+              : draft.funding_mode === "site-funded"
+                ? " and is paid by the site."
+                : " and is billed separately."}
+          </Text>
+          {maximumSpend != null && (
+            <Text strong>
+              Maximum compute and storage spend through the deletion deadline:{" "}
+              {formatMaximumSpend(maximumSpend)}
+              {!providerUi.capabilities.egressBilled ||
+              draft.funding_mode === "site-funded"
+                ? "."
+                : ` + $${providerUi.egressUsdPerGb.toFixed(2)}/GB public egress.`}
+            </Text>
+          )}
+        </Space>
+      }
+    >
+      <Button type="text" style={{ paddingInline: 4, fontWeight: 600 }}>
+        {price
+          ? `Estimated price: ${price.hourly_label} (${price.monthly_label})${
+              stoppedPrice ? ` · stopped: ${stoppedPrice.monthly_label}` : ""
+            }`
+          : "Price estimate unavailable for this selection"}
+      </Button>
+    </Popover>
+  );
+
   const reviewCreate = () => {
     if (
       creationBlocked ||
@@ -851,108 +972,114 @@ export function VmCreateModal({
                 style={{ textAlign: "left" }}
               />
             )}
-            <Flex justify="flex-end" gap={8}>
-              <Button disabled={saving} onClick={onCancel}>
-                Cancel
-              </Button>
-              <Popconfirm
-                open={!creationBlocked && confirmedDraft != null}
-                title={`Create ${confirmedDraft?.name ?? "this VM"}?`}
-                description={
-                  confirmedDraft && (
-                    <Space direction="vertical" size={2}>
-                      <Text>
-                        {confirmedDraft.operating_system === "windows"
-                          ? "Windows Server 2022"
-                          : "Ubuntu 24.04"}{" "}
-                        · {confirmedDraft.machine_type} ·{" "}
-                        {confirmedDraft.zone ?? confirmedDraft.region}
-                      </Text>
-                      <Text strong>
-                        Boot disk: {confirmedDraft.boot_disk_gb} GB
-                      </Text>
-                      {confirmedDraft.funding_source && (
-                        <>
-                          <Text strong>
-                            VM compute paid from your selected course allowance.
-                            No automatic charge to your personal account.
-                          </Text>
-                          <Text>
-                            Course funding reserves up to 72 hours of stopped
-                            boot storage. An earlier deletion deadline still
-                            applies. Deletion permanently removes software and
-                            data on this VM, not notebooks saved in your CoCalc
-                            project. VM files are not backed up automatically.
-                          </Text>
-                        </>
-                      )}
-                      <Text>
-                        Pricing: {pricingLabel(confirmedDraft.pricing_model)}
-                        {price
-                          ? ` · ${price.hourly_label} (${price.monthly_label})`
-                          : " · price unavailable"}
-                      </Text>
-                      <Text>
-                        Home:{" "}
-                        {confirmedDraft.create_home_volume
-                          ? `new ${confirmedDraft.new_home_volume_size_gb} GB persistent volume`
-                          : confirmedDraft.home_volume
-                            ? `persistent volume ${confirmedDraft.home_volume}`
-                            : "boot disk"}
-                      </Text>
-                      <Text type="secondary">
-                        The boot disk size cannot currently be changed after
-                        creation.
-                      </Text>
-                      {selectedVolume && (
-                        <VolumeFundingStatus volume={selectedVolume} />
-                      )}
-                      {confirmedDraft.create_home_volume &&
-                        confirmedDraft.funding_source && (
-                          <VolumeRetentionNotice />
-                        )}
-                      <Text>
-                        Connected projects:{" "}
-                        {confirmedDraft.connected_project_ids?.length ?? 0}
-                      </Text>
-                    </Space>
-                  )
-                }
-                okText="Create VM"
-                cancelText="Review"
-                okButtonProps={{ loading: saving }}
-                styles={{ root: { maxWidth: 480 } }}
-                onConfirm={() => {
-                  if (
-                    creationBlocked ||
-                    !confirmedDraft ||
-                    (selectedVolume && volumeFundingUnavailable(selectedVolume))
-                  )
-                    return;
-                  const values = confirmedDraft;
-                  setConfirmedDraft(undefined);
-                  void onCreate(values);
-                }}
-                onCancel={() => setConfirmedDraft(undefined)}
-              >
-                <Button
-                  type="primary"
-                  loading={saving}
-                  disabled={
-                    creationBlocked ||
-                    saving ||
-                    (selectedVolume != null &&
-                      volumeFundingUnavailable(selectedVolume)) ||
-                    (!!draft.funding_source &&
-                      !!draft.create_home_volume &&
-                      !draft.accept_course_retention) ||
-                    (draft.create_home_volume && !newVolumePrice)
-                  }
-                  onClick={reviewCreate}
-                >
-                  Create VM
+            <Flex justify="space-between" align="center" gap={8} wrap>
+              {priceSummary}
+              <Flex gap={8}>
+                <Button disabled={saving} onClick={onCancel}>
+                  Cancel
                 </Button>
-              </Popconfirm>
+                <Popconfirm
+                  open={!creationBlocked && confirmedDraft != null}
+                  title={`Create ${confirmedDraft?.name ?? "this VM"}?`}
+                  description={
+                    confirmedDraft && (
+                      <Space direction="vertical" size={2}>
+                        <Text>
+                          {confirmedDraft.operating_system === "windows"
+                            ? "Windows Server 2022"
+                            : "Ubuntu 24.04"}{" "}
+                          · {confirmedDraft.machine_type} ·{" "}
+                          {confirmedDraft.zone ?? confirmedDraft.region}
+                        </Text>
+                        <Text strong>
+                          Boot disk: {confirmedDraft.boot_disk_gb} GB
+                        </Text>
+                        {confirmedDraft.funding_source && (
+                          <>
+                            <Text strong>
+                              VM compute paid from your selected course
+                              allowance. No automatic charge to your personal
+                              account.
+                            </Text>
+                            <Text>
+                              Course funding reserves up to 72 hours of stopped
+                              boot storage. An earlier deletion deadline still
+                              applies. Deletion permanently removes software and
+                              data on this VM, not notebooks saved in your
+                              CoCalc project. VM files are not backed up
+                              automatically.
+                            </Text>
+                          </>
+                        )}
+                        <Text>
+                          Pricing: {pricingLabel(confirmedDraft.pricing_model)}
+                          {price
+                            ? ` · ${price.hourly_label} (${price.monthly_label})`
+                            : " · price unavailable"}
+                        </Text>
+                        <Text>
+                          Home:{" "}
+                          {confirmedDraft.create_home_volume
+                            ? `new ${confirmedDraft.new_home_volume_size_gb} GB persistent volume`
+                            : confirmedDraft.home_volume
+                              ? `persistent volume ${confirmedDraft.home_volume}`
+                              : "boot disk"}
+                        </Text>
+                        <Text type="secondary">
+                          The boot disk size cannot currently be changed after
+                          creation.
+                        </Text>
+                        {selectedVolume && (
+                          <VolumeFundingStatus volume={selectedVolume} />
+                        )}
+                        {confirmedDraft.create_home_volume &&
+                          confirmedDraft.funding_source && (
+                            <VolumeRetentionNotice />
+                          )}
+                        <Text>
+                          Connected projects:{" "}
+                          {confirmedDraft.connected_project_ids?.length ?? 0}
+                        </Text>
+                      </Space>
+                    )
+                  }
+                  okText="Create VM"
+                  cancelText="Review"
+                  okButtonProps={{ loading: saving }}
+                  styles={{ root: { maxWidth: 480 } }}
+                  onConfirm={() => {
+                    if (
+                      creationBlocked ||
+                      !confirmedDraft ||
+                      (selectedVolume &&
+                        volumeFundingUnavailable(selectedVolume))
+                    )
+                      return;
+                    const values = confirmedDraft;
+                    setConfirmedDraft(undefined);
+                    void onCreate(values);
+                  }}
+                  onCancel={() => setConfirmedDraft(undefined)}
+                >
+                  <Button
+                    type="primary"
+                    loading={saving}
+                    disabled={
+                      creationBlocked ||
+                      saving ||
+                      (selectedVolume != null &&
+                        volumeFundingUnavailable(selectedVolume)) ||
+                      (!!draft.funding_source &&
+                        !!draft.create_home_volume &&
+                        !draft.accept_course_retention) ||
+                      (draft.create_home_volume && !newVolumePrice)
+                    }
+                    onClick={reviewCreate}
+                  >
+                    Create VM
+                  </Button>
+                </Popconfirm>
+              </Flex>
             </Flex>
           </Flex>
         )
@@ -1024,61 +1151,8 @@ export function VmCreateModal({
       >
         {intro}
         {!recommendationMode && (
-          <Form.Item name="funding_source" label="Course funding">
-            <ComputeFundingSelect
-              disabled={saving}
-              defaultToCourseFunding={open}
-              onChange={(funding_source) => {
-                connectedProjectsSelectionHandled.current = funding_source
-                  ? courseProjectIds.length > 0
-                  : false;
-                patchDraft({
-                  funding_source,
-                  ...(funding_source
-                    ? { connected_project_ids: courseProjectIds }
-                    : undefined),
-                });
-              }}
-              onLaneChange={(funding_mode) =>
-                patchDraft({
-                  funding_mode,
-                  allow_on_demand_fallback: false,
-                })
-              }
-              onUnavailable={setFundingUnavailable}
-              onSourceLoaded={setRecommendedSource}
-            />
-          </Form.Item>
+          <VmFormSection title="Name and funding" first />
         )}
-        {!recommendationMode && (
-          <Form.Item name="connected_project_ids" label="Project SSH access">
-            <ConnectedProjectsSelect
-              projects={connectedProjects}
-              disabled={saving}
-              onUserChange={() => {
-                connectedProjectsSelectionHandled.current = true;
-              }}
-            />
-          </Form.Item>
-        )}
-        {!recommendationMode &&
-          recommendedSource?.grant_id === draft.funding_source?.grant_id &&
-          !!recommendedSource?.recommended_vm_templates?.length && (
-            <CourseVmTemplateSelect
-              templates={recommendedSource.recommended_vm_templates}
-              sourceKey={`${recommendedSource.payer_account_id}:${recommendedSource.pool_id}:${recommendedSource.grant_id}`}
-              fundingMode={draft.funding_mode}
-              disabled={saving}
-              defaultToFirst
-              onPendingChange={setRecommendationPending}
-              resetKey={recommendationEditVersion}
-              onApply={(config, freshCatalog) => {
-                setRecommendationCatalog(freshCatalog);
-                setConfirmedDraft(undefined);
-                patchDraft(config);
-              }}
-            />
-          )}
         {!recommendationMode ? (
           <Flex gap={12} wrap>
             <Form.Item
@@ -1128,6 +1202,52 @@ export function VmCreateModal({
             </Form.Item>
           </>
         )}
+        {!recommendationMode && (
+          <Form.Item name="funding_source" label="Course funding">
+            <ComputeFundingSelect
+              disabled={saving}
+              defaultToCourseFunding={open}
+              onChange={(funding_source) => {
+                connectedProjectsSelectionHandled.current = funding_source
+                  ? courseProjectIds.length > 0
+                  : false;
+                patchDraft({
+                  funding_source,
+                  ...(funding_source
+                    ? { connected_project_ids: courseProjectIds }
+                    : undefined),
+                });
+              }}
+              onLaneChange={(funding_mode) =>
+                patchDraft({
+                  funding_mode,
+                  allow_on_demand_fallback: false,
+                })
+              }
+              onUnavailable={setFundingUnavailable}
+              onSourceLoaded={setRecommendedSource}
+            />
+          </Form.Item>
+        )}
+        {!recommendationMode &&
+          recommendedSource?.grant_id === draft.funding_source?.grant_id &&
+          !!recommendedSource?.recommended_vm_templates?.length && (
+            <CourseVmTemplateSelect
+              templates={recommendedSource.recommended_vm_templates}
+              sourceKey={`${recommendedSource.payer_account_id}:${recommendedSource.pool_id}:${recommendedSource.grant_id}`}
+              fundingMode={draft.funding_mode}
+              disabled={saving}
+              defaultToFirst
+              onPendingChange={setRecommendationPending}
+              resetKey={recommendationEditVersion}
+              onApply={(config, freshCatalog) => {
+                setRecommendationCatalog(freshCatalog);
+                setConfirmedDraft(undefined);
+                patchDraft(config);
+              }}
+            />
+          )}
+        <VmFormSection title="Machine" />
         <Flex gap={12} wrap>
           <Form.Item
             name="operating_system"
@@ -1229,6 +1349,8 @@ export function VmCreateModal({
             label="Architecture"
             required={false}
             rules={[{ required: true }]}
+            // only a choice where the provider offers more than one
+            hidden={providerUi.architectures.length < 2}
             style={{ flex: "1 1 180px", order: -1 }}
           >
             <Radio.Group
@@ -1524,7 +1646,14 @@ export function VmCreateModal({
             </Form.Item>
           )}
           {bootDiskFixed && (
-            <Text style={{ flex: "0 1 220px", marginTop: 31 }}>
+            <Text
+              type="secondary"
+              style={{
+                flex: "1 1 260px",
+                marginTop: providerUi.placementPicker === "fields" ? 34 : -12,
+                marginBottom: 16,
+              }}
+            >
               Boot disk: {minimumBootDiskGb} GB (fixed by the machine type)
             </Text>
           )}
@@ -1564,10 +1693,18 @@ export function VmCreateModal({
               placeholder={`${minimumBootDiskGb}-${catalog.limits.max_boot_disk_gb}`}
             />
           </Form.Item>
-          <Text strong style={{ flex: "1 1 300px", marginTop: 31 }}>
-            Boot disks cannot currently be enlarged after VM creation.
-          </Text>
+          {providerUi.capabilities.stoppedVmKeepsBootDisk && (
+            <Text
+              type="secondary"
+              style={{ flex: "1 1 260px", marginTop: 34, fontSize: 12 }}
+            >
+              Boot disks cannot currently be enlarged after VM creation.
+            </Text>
+          )}
         </Flex>
+        {!recommendationMode && operatingSystem === "linux" && (
+          <VmFormSection title="Storage" />
+        )}
         {!recommendationMode && operatingSystem === "linux" && (
           <>
             <Form.Item name="create_home_volume" hidden valuePropName="checked">
@@ -1735,110 +1872,53 @@ export function VmCreateModal({
                     />
                   </Form.Item>
                 </Flex>
-                <Alert
-                  showIcon
-                  type="info"
-                  title={
-                    newVolumePrice
-                      ? `New home volume: ${newVolumePrice.monthly_label}`
-                      : "New home volume pricing is unavailable"
-                  }
-                  description={
-                    <Space direction="vertical" size={2}>
-                      <span>
-                        The volume will be created in{" "}
-                        {draft.zone ?? draft.region}, attached to this VM, and
-                        retained if the VM is deleted.
-                      </span>
-                      {volumeIncrementNote(provider) && (
-                        <Text strong>{volumeIncrementNote(provider)}</Text>
-                      )}
-                      {volumeResizeNote(provider) && (
-                        <Text strong>{volumeResizeNote(provider)}</Text>
-                      )}
-                    </Space>
-                  }
-                  style={{ marginBottom: 16 }}
-                />
+                <Space
+                  direction="vertical"
+                  size={2}
+                  style={{ marginBottom: 16, marginTop: -8 }}
+                >
+                  <Text>
+                    {newVolumePrice
+                      ? `New home volume: ${newVolumePrice.monthly_label}, billed while running and while stopped.`
+                      : "New home volume pricing is unavailable"}
+                  </Text>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    Created in {draft.zone ?? draft.region}, attached to this
+                    VM, and kept if the VM is deleted.
+                  </Text>
+                  {volumeIncrementNote(provider) && (
+                    <Text strong style={{ fontSize: 12 }}>
+                      {volumeIncrementNote(provider)}
+                    </Text>
+                  )}
+                  {volumeResizeNote(provider) && (
+                    <Text strong style={{ fontSize: 12 }}>
+                      {volumeResizeNote(provider)}
+                    </Text>
+                  )}
+                </Space>
               </>
             )}
           </>
         )}
-        <Popover
-          trigger="click"
-          placement="topLeft"
-          title="Estimated price"
-          content={
-            <Space
-              direction="vertical"
-              size={10}
-              style={{ width: 480, maxWidth: "80vw" }}
-            >
-              {price && (
-                <HostPriceBreakdown
-                  estimate={price}
-                  title="Itemized running cost"
-                  compact
-                />
-              )}
-              {operatingSystem === "windows" && (
-                <Text strong>
-                  The Windows Server license is charged only while this VM is
-                  running. It does not accrue while the VM is stopped.
-                </Text>
-              )}
-              {standardFallbackPrice && (
-                <Text>
-                  Standard fallback: {standardFallbackPrice.hourly_label} (
-                  {standardFallbackPrice.monthly_label}).
-                </Text>
-              )}
-              {stoppedPrice && (
-                <HostPriceBreakdown
-                  estimate={stoppedPrice}
-                  title="Stopped cost (/home volume only)"
-                  compact
-                />
-              )}
-              <Text type="secondary">
-                {providerUi.capabilities.stoppedVmKeepsBootDisk
-                  ? "The persistent boot disk continues to cost money while the VM is stopped. "
-                  : "While stopped, only the /home volume is charged. "}
-                Public Internet egress costs {egressPriceLabel(provider)}
-                {!providerUi.capabilities.egressBilled
-                  ? "."
-                  : draft.funding_mode === "site-funded"
-                    ? " and is paid by the site."
-                    : " and is billed separately."}
-              </Text>
-              {maximumSpend != null && (
-                <Text strong>
-                  Maximum compute and storage spend through the deletion
-                  deadline: {formatMaximumSpend(maximumSpend)}
-                  {!providerUi.capabilities.egressBilled ||
-                  draft.funding_mode === "site-funded"
-                    ? "."
-                    : ` + $${providerUi.egressUsdPerGb.toFixed(2)}/GB public egress.`}
-                </Text>
-              )}
-            </Space>
-          }
-        >
-          <Button style={{ marginBottom: 8 }}>
-            {price
-              ? `Estimated price: ${price.hourly_label} (${price.monthly_label})${
-                  stoppedPrice
-                    ? ` · stopped: ${stoppedPrice.monthly_label}`
-                    : ""
-                }`
-              : "Price estimate unavailable for this selection"}
-          </Button>
-        </Popover>
+        {!recommendationMode && <VmFormSection title="Access and auto-stop" />}
+        {!recommendationMode && (
+          <Form.Item name="connected_project_ids" label="Project SSH access">
+            <ConnectedProjectsSelect
+              projects={connectedProjects}
+              disabled={saving}
+              onUserChange={() => {
+                connectedProjectsSelectionHandled.current = true;
+              }}
+            />
+          </Form.Item>
+        )}
         {!recommendationMode && (
           <Form.Item name="stop_after_minutes" style={{ marginBottom: 8 }}>
             <VmStopAfter />
           </Form.Item>
         )}
+        {recommendationMode && priceSummary}
         <Collapse
           ghost
           items={[
@@ -4107,35 +4187,60 @@ export function ProjectComputeVms({
 
   const vmColumns: ColumnsType<ComputeVm> = [
     {
-      title: "VM",
+      title: "Server",
       dataIndex: "name",
       fixed: "left",
-      width: 160,
-      render: (name: string, vm) => (
-        <Space direction="vertical" size={0}>
-          <Button
-            type="link"
-            aria-label={`View details for ${name}`}
-            onClick={() => setDetailsVm(vm)}
-            style={{ height: "auto", padding: 0, textAlign: "left" }}
-          >
-            <Text strong style={{ color: "inherit" }}>
-              {name}
+      width: 250,
+      render: (name: string, vm) => {
+        const home = vm.home_volume_id
+          ? volumesById.get(vm.home_volume_id)
+          : undefined;
+        return (
+          <Space direction="vertical" size={1} style={{ minWidth: 0 }}>
+            <Button
+              type="link"
+              aria-label={`View details for ${name}`}
+              onClick={() => setDetailsVm(vm)}
+              style={{ height: "auto", padding: 0, textAlign: "left" }}
+            >
+              <Text strong style={{ color: "inherit", fontSize: 15 }}>
+                {name}
+              </Text>
+            </Button>
+            <Text>{vmHardwareSummary(vm)}</Text>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {vm.machine_type} · {computeVmProviderLabel(vm.provider)}{" "}
+              {vm.zone ?? vm.region}
+              {home ? ` · /home ${home.effective_size_gb} GB` : ""}
             </Text>
-          </Button>
-          <Text type="secondary">ID {vm.id.slice(0, 8)}</Text>
-        </Space>
-      ),
+            {accountMode && (
+              <Button
+                type="link"
+                size="small"
+                onClick={() => setAccessVm(vm)}
+                style={{ height: "auto", padding: 0, fontSize: 12 }}
+              >
+                {projectAccessLabel(
+                  projectAccess.filter(
+                    ({ vm_id, revoked_at }) => vm_id === vm.id && !revoked_at,
+                  ).length,
+                )}
+              </Button>
+            )}
+          </Space>
+        );
+      },
     },
     {
       title: "Status",
       dataIndex: "state",
-      width: 135,
+      width: 190,
       render: (state: string, vm) => {
         const providerState = vm.provider_state;
         const displayState = vmDisplayState(vm);
         const providerObservationStale =
           vm.provider_observed_at != null &&
+          !(vm.state === "stopped" && vm.desired_state === "stopped") &&
           Date.now() - new Date(vm.provider_observed_at).valueOf() > 2 * 60_000;
         const recoverySummary =
           state === "recovering" || vm.effective_pricing_model === "on_demand"
@@ -4200,41 +4305,47 @@ export function ProjectComputeVms({
               </Button>
             </Popover>
             {providerObservationStale && vm.provider_observed_at && (
-              <Text type={providerObservationStale ? "danger" : "secondary"}>
-                Cloud status stale:{" "}
+              <Text type="warning" style={{ fontSize: 12 }}>
+                Last checked{" "}
                 <TimeAgo date={new Date(vm.provider_observed_at)} />
               </Text>
             )}
-            {vm.provider_observation_error && (
-              <Popover
-                trigger="click"
-                title="Cloud status check failed"
-                content={
-                  <Text
-                    type="secondary"
-                    copyable={{ text: vm.provider_observation_error }}
-                  >
-                    {vm.provider_observation_error}
-                  </Text>
-                }
-              >
-                <Button
-                  danger
-                  size="small"
-                  type="link"
-                  style={{
-                    padding: 0,
-                    height: "auto",
-                    maxWidth: "100%",
-                    whiteSpace: "normal",
-                    overflowWrap: "anywhere",
-                    textAlign: "left",
-                  }}
-                >
-                  Cloud check issue
-                </Button>
-              </Popover>
+            {stopDeletesServer(vm) && state === "stopped" && (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                Server deleted; /home kept
+              </Text>
             )}
+            {vm.provider_observation_error &&
+              !((state === "failed" || state === "stopped") && vm.error) && (
+                <Popover
+                  trigger="click"
+                  title="Cloud status check failed"
+                  content={
+                    <Text
+                      type="secondary"
+                      copyable={{ text: vm.provider_observation_error }}
+                    >
+                      {vm.provider_observation_error}
+                    </Text>
+                  }
+                >
+                  <Button
+                    danger
+                    size="small"
+                    type="link"
+                    style={{
+                      padding: 0,
+                      height: "auto",
+                      maxWidth: "100%",
+                      whiteSpace: "normal",
+                      overflowWrap: "anywhere",
+                      textAlign: "left",
+                    }}
+                  >
+                    <ExclamationCircleOutlined aria-hidden /> Cloud check issue
+                  </Button>
+                </Popover>
+              )}
             {vm.stop_at && vm.desired_state === "running" && (
               <VmShutdownButton
                 name={vm.name}
@@ -4260,7 +4371,7 @@ export function ProjectComputeVms({
                 {startupExpectation.text}
               </Text>
             )}
-            {state === "failed" && vm.error && (
+            {(state === "failed" || state === "stopped") && vm.error && (
               <Popover
                 trigger="click"
                 title={providerErrorSummary(vm.error)}
@@ -4298,6 +4409,7 @@ export function ProjectComputeVms({
                     textAlign: "left",
                   }}
                 >
+                  <ExclamationCircleOutlined aria-hidden />{" "}
                   {providerErrorSummary(vm.error)}
                 </Button>
               </Popover>
@@ -4307,42 +4419,8 @@ export function ProjectComputeVms({
       },
     },
     {
-      title: "Configuration",
-      width: 175,
-      render: (_, vm) => {
-        const machineLabel = vm.gpu_type
-          ? `${vm.gpu_count}x ${vm.gpu_type}`
-          : vm.machine_type;
-        return (
-          <Space direction="vertical" size={6} style={{ minWidth: 0 }}>
-            <HostConfigChip
-              icon={<CloudServerOutlined />}
-              label={machineLabel}
-              detail={
-                vm.gpu_type
-                  ? `${vm.machine_type} · ${vm.cpu} vCPU · ${vm.ram_gb} GB`
-                  : `${vm.cpu} vCPU · ${vm.ram_gb} GB RAM`
-              }
-              ariaLabel={`View configuration for ${vm.name}`}
-              onClick={() => setDetailsVm(vm)}
-              style={{ width: "100%" }}
-            />
-            <HostConfigChip
-              icon={<EnvironmentOutlined />}
-              label={vm.zone ?? vm.region}
-              detail={computeVmProviderLabel(vm.provider)}
-              tone="blue"
-              ariaLabel={`View location for ${vm.name}`}
-              onClick={() => setDetailsVm(vm)}
-              style={{ width: "100%" }}
-            />
-          </Space>
-        );
-      },
-    },
-    {
-      title: "Cost & usage",
-      width: 220,
+      title: "Cost",
+      width: 190,
       render: (_, vm) => {
         const egress = vm.egress_summary;
         const gb = Number(egress.current_month_bytes ?? 0) / 1_000_000_000;
@@ -4356,6 +4434,7 @@ export function ProjectComputeVms({
         );
         const egressLabel = egressRateLabel(vm);
         const freeEgress = providerEgressIsFree(vm.provider);
+        const showingStopped = vm.state === "stopped";
         return (
           <Space direction="vertical" size={8} style={{ width: "100%" }}>
             <Popover
@@ -4375,6 +4454,20 @@ export function ProjectComputeVms({
                   ) : (
                     <Text>Running cost: {hourlyPrice(vm)}</Text>
                   )}
+                  {vmOffersSpot(vm) &&
+                    vm.effective_pricing_model !== "spot" &&
+                    spotEstimate && (
+                      <Text>
+                        Spot running cost: {spotEstimate.hourly_label}
+                      </Text>
+                    )}
+                  {vmOffersSpot(vm) &&
+                    vm.effective_pricing_model === "spot" &&
+                    standardEstimate && (
+                      <Text>
+                        Standard running cost: {standardEstimate.hourly_label}
+                      </Text>
+                    )}
                   {stoppedEstimate && (
                     <HostPriceBreakdown
                       compact
@@ -4383,7 +4476,8 @@ export function ProjectComputeVms({
                     />
                   )}
                   <Text>
-                    Current-month egress: {gb.toFixed(gb >= 10 ? 1 : 3)} GB ·{" "}
+                    Outgoing traffic (egress) this month:{" "}
+                    {gb.toFixed(gb >= 10 ? 1 : 3)} GB ·{" "}
                     {freeEgress
                       ? "free"
                       : vm.funding_mode === "site-funded"
@@ -4399,8 +4493,29 @@ export function ProjectComputeVms({
                       : ""}
                   </Text>
                   <Text type="secondary">
-                    The boot disk remains billable while stopped and cannot
-                    currently be enlarged after creation.
+                    {stopDeletesServer(vm)
+                      ? "Stopping deletes the server; only the /home volume is billed while stopped."
+                      : "The boot disk remains billable while stopped and cannot currently be enlarged after creation."}
+                  </Text>
+                  <Text type="secondary">
+                    About egress
+                    <FundingHelp title="Egress">
+                      Egress means all outgoing network traffic from this VM,
+                      including downloads from it, SSH responses, and notebook
+                      results sent back to your project. Usage is metered
+                      continuously and charged as reports are processed, with a
+                      five-minute finalization delay plus provider/reporting
+                      latency. Totals normally update within minutes, not once
+                      per day; delayed reports can take longer. GCP samples this
+                      metric every 60 seconds, a sample can take up to another
+                      150 seconds to appear, and course-funded VMs are checked
+                      about every 60 seconds. CoCalc requests a stop after the
+                      network spending threshold is observed. Because
+                      measurement happens after traffic is sent, the course
+                      payer remains responsible for finalized usage reported
+                      after that threshold. Incoming traffic is not egress. The
+                      provider's rate shown here applies.
+                    </FundingHelp>
                   </Text>
                 </Space>
               }
@@ -4419,49 +4534,36 @@ export function ProjectComputeVms({
               >
                 <span
                   style={{
-                    alignItems: "stretch",
                     display: "flex",
                     flexDirection: "column",
-                    gap: 3,
+                    gap: 1,
                     width: "100%",
+                    whiteSpace: "normal",
                   }}
                 >
-                  <PriceSummaryRow
-                    label="Standard"
-                    current={
-                      vm.state !== "stopped" &&
-                      vm.effective_pricing_model === "on_demand"
-                    }
-                    estimate={standardEstimate}
-                  />
-                  {(vmOffersSpot(vm) ||
-                    vm.effective_pricing_model === "spot") && (
-                    <PriceSummaryRow
-                      label="Spot"
-                      current={
-                        vm.state !== "stopped" &&
-                        vm.effective_pricing_model === "spot"
-                      }
-                      estimate={spotEstimate}
-                    />
-                  )}
-                  <PriceSummaryRow
-                    label="Stopped"
-                    note={
-                      findManagedComputeProviderCapabilities(vm.provider)
-                        ?.stoppedVmKeepsBootDisk === false
-                        ? "/home only"
-                        : "disk only"
-                    }
-                    current={vm.state === "stopped"}
-                    estimate={stoppedEstimate}
-                  />
-                  {freeEgress ? (
-                    <Text type="secondary" style={{ paddingInline: 4 }}>
-                      Egress is free
-                    </Text>
-                  ) : (
-                    <Text type="secondary" style={{ paddingInline: 4 }}>
+                  <Text strong style={{ fontSize: 15 }}>
+                    {showingStopped
+                      ? (stoppedEstimate?.monthly_label ?? "—")
+                      : (estimate?.hourly_label ?? hourlyPrice(vm))}
+                  </Text>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    {showingStopped
+                      ? `while stopped${
+                          estimate ? ` · running ${estimate.hourly_label}` : ""
+                        }`
+                      : `${
+                          vmOffersSpot(vm) &&
+                          vm.effective_pricing_model === "spot"
+                            ? "Spot · "
+                            : ""
+                        }while running${
+                          stoppedEstimate
+                            ? ` · stopped ${stoppedEstimate.monthly_label}`
+                            : ""
+                        }`}
+                  </Text>
+                  {!freeEgress && (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
                       {egressLabel} · {gb.toFixed(gb >= 10 ? 1 : 3)} GB
                       {egress.stale ? " · usage reporting delayed" : ""}
                     </Text>
@@ -4469,42 +4571,27 @@ export function ProjectComputeVms({
                 </span>
               </Button>
             </Popover>
-            <Text type="secondary">
-              Outgoing traffic
-              <FundingHelp title="Egress">
-                Egress means all outgoing network traffic from this VM,
-                including downloads from it, SSH responses, and notebook results
-                sent back to your project. Usage is metered continuously and
-                charged as reports are processed, with a five-minute
-                finalization delay plus provider/reporting latency. Totals
-                normally update within minutes, not once per day; delayed
-                reports can take longer. GCP samples this metric every 60
-                seconds, a sample can take up to another 150 seconds to appear,
-                and course-funded VMs are checked about every 60 seconds. CoCalc
-                requests a stop after the network spending threshold is
-                observed. Because measurement happens after traffic is sent, the
-                course payer remains responsible for finalized usage reported
-                after that threshold. Incoming traffic is not egress. The
-                provider's rate shown here applies.
-              </FundingHelp>
-            </Text>
           </Space>
         );
       },
     },
-    {
-      title: "Course funding",
-      width: 230,
-      render: (_, vm) =>
-        vm.funding_status ? (
-          <VmFundingStatus funding={vm.funding_status} compact />
-        ) : (
-          <Text type="secondary">No course funding</Text>
-        ),
-    },
+    ...(rows.some((vm) => vm.funding_status)
+      ? [
+          {
+            title: "Course funding",
+            width: 230,
+            render: (_, vm: ComputeVm) =>
+              vm.funding_status ? (
+                <VmFundingStatus funding={vm.funding_status} compact />
+              ) : (
+                <Text type="secondary">No course funding</Text>
+              ),
+          } as ColumnsType<ComputeVm>[number],
+        ]
+      : []),
     {
       title: "Actions",
-      width: 185,
+      width: 220,
       render: (_, vm) => {
         const cliCommand = `cocalc vm ssh ${vm.name}`;
         const directCommand = vm.public_hostname
@@ -4522,7 +4609,35 @@ export function ProjectComputeVms({
           ({ vm_id, revoked_at }) => vm_id === vm.id && !revoked_at,
         ).length;
         return (
-          <Flex gap={4} wrap style={{ maxWidth: 180 }}>
+          <Flex gap={6} wrap align="center">
+            <VmPowerControls
+              vm={vm}
+              accountMode={accountMode}
+              accountId={accountId}
+              homeGb={
+                vm.home_volume_id
+                  ? volumesById.get(vm.home_volume_id)?.effective_size_gb
+                  : undefined
+              }
+              disabledReason={
+                findComputeVmProviderUi(vm.provider) == null
+                  ? UNKNOWN_PROVIDER_ACTION_REASON
+                  : undefined
+              }
+              onStop={() => void setVmRunning(vm, false)}
+              onStart={() => {
+                // a start that provisions a new instance first shows whether
+                // capacity is available
+                if (
+                  findComputeVmProviderUi(vm.provider)?.capabilities
+                    .stopKeepsInstance === false
+                ) {
+                  setStartVm(vm);
+                } else {
+                  void setVmRunning(vm, true);
+                }
+              }}
+            />
             <Popover
               trigger="click"
               placement="bottomRight"
@@ -4641,48 +4756,27 @@ export function ProjectComputeVms({
                 </Space>
               }
             >
-              <Button size="small" type="primary">
+              <Button
+                size="small"
+                type={vm.state === "ready" ? "primary" : "default"}
+              >
                 Connect
               </Button>
             </Popover>
-            <VmPowerControls
-              vm={vm}
-              accountMode={accountMode}
-              accountId={accountId}
-              homeGb={
-                vm.home_volume_id
-                  ? volumesById.get(vm.home_volume_id)?.effective_size_gb
-                  : undefined
-              }
-              disabledReason={
-                findComputeVmProviderUi(vm.provider) == null
-                  ? UNKNOWN_PROVIDER_ACTION_REASON
-                  : undefined
-              }
-              onStop={() => void setVmRunning(vm, false)}
-              onStart={() => {
-                // a start that provisions a new instance first shows whether
-                // capacity is available
-                if (
-                  findComputeVmProviderUi(vm.provider)?.capabilities
-                    .stopKeepsInstance === false
-                ) {
-                  setStartVm(vm);
-                } else {
-                  void setVmRunning(vm, true);
-                }
-              }}
-            />
-            {accountMode && (
-              <Button size="small" onClick={() => setAccessVm(vm)}>
-                Projects ({linkedProjectCount})
-              </Button>
-            )}
             {accountMode && (
               <Dropdown
                 trigger={["click"]}
                 menu={{
                   items: [
+                    {
+                      key: "projects",
+                      label: `Project access (${linkedProjectCount})…`,
+                    },
+                    {
+                      key: "details",
+                      label: "Details…",
+                    },
+                    { type: "divider" },
                     {
                       key: "machine-type",
                       disabled:
@@ -4732,7 +4826,11 @@ export function ProjectComputeVms({
                     },
                   ],
                   onClick: ({ key }) => {
-                    if (key === "machine-type") {
+                    if (key === "projects") {
+                      setAccessVm(vm);
+                    } else if (key === "details") {
+                      setDetailsVm(vm);
+                    } else if (key === "machine-type") {
                       setMachineTypeError(undefined);
                       setMachineTypeVm(vm);
                     } else if (key === "pricing-model") {
@@ -4770,7 +4868,11 @@ export function ProjectComputeVms({
                   },
                 }}
               >
-                <Button size="small">Manage</Button>
+                <Button
+                  size="small"
+                  aria-label={`More actions for ${vm.name}`}
+                  icon={<MoreOutlined aria-hidden />}
+                />
               </Dropdown>
             )}
             {!accountMode && (
@@ -5101,7 +5203,7 @@ export function ProjectComputeVms({
         }}
         pagination={false}
         rowKey="id"
-        scroll={{ x: 950 }}
+        scroll={{ x: 820 }}
         size="small"
       />
 

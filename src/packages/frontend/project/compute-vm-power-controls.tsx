@@ -50,6 +50,7 @@ export default function VmPowerControls({
   ) : (
     <Button
       size="small"
+      type="primary"
       icon={<CaretRightOutlined aria-hidden />}
       disabled={
         !!disabledReason ||
