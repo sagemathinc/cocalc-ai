@@ -89,23 +89,41 @@ function imageUbuntuVersion(img: HyperstackImageEntry): number {
   return parseUbuntuVersion(img.version) ?? 0;
 }
 
+/** An image some flavors are hard-restricted to (e.g. one that runs only on
+ * B300 machines) is usable only with one of those flavors. */
+export function imageAllowsFlavor(
+  img: HyperstackImageEntry,
+  flavorName?: string,
+): boolean {
+  const restrictions = (img as any).flavor_restrictions;
+  if (!restrictions?.has_flavor_restrictions) return true;
+  const allowed: { flavor_name?: string }[] =
+    restrictions.compatible_flavors ?? [];
+  return (
+    flavorName != null && allowed.some((f) => f.flavor_name === flavorName)
+  );
+}
+
 function isCudaImage(img: HyperstackImageEntry): boolean {
   return /cuda/i.test(img.version ?? "");
 }
 
-/** The newest Ubuntu image of at least MIN_UBUNTU_VERSION in the region,
- * preferring a CUDA image when the machine has GPUs and a plain one when it
- * does not. */
+/** The newest Ubuntu image of at least MIN_UBUNTU_VERSION in the region
+ * that the flavor may use, preferring a CUDA image when the machine has GPUs
+ * and a plain one when it does not. */
 export function selectUbuntuImage(
   images: Image[],
   region: string,
   wantsGpu: boolean,
+  flavorName?: string,
 ): string {
   const ubuntu = images.find(
     (i) => i.type === "Ubuntu" && i.region_name === region,
   );
   const versioned = (ubuntu?.images ?? []).filter(
-    (img) => imageUbuntuVersion(img) >= MIN_UBUNTU_VERSION,
+    (img) =>
+      imageUbuntuVersion(img) >= MIN_UBUNTU_VERSION &&
+      imageAllowsFlavor(img, flavorName),
   );
   if (!versioned.length) {
     throw new Error(

@@ -388,6 +388,7 @@ export class HyperstackManagedVmCloud implements CloudProvider {
               (await getImages(true, { region: region as Region })),
             region,
             !!spec.gpu,
+            flavor_name,
           );
     const user_data =
       typeof spec.metadata?.startup_script === "string"
