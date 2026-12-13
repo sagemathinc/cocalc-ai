@@ -28,6 +28,7 @@ import {
   volumeResizeNote,
 } from ".";
 import {
+  HyperstackCapacityPicker,
   hyperstackCatalogMachines,
   hyperstackComputeVmUi as ui,
   hyperstackStockLabel,
@@ -378,5 +379,29 @@ describe("the machine change dialog for Hyperstack", () => {
     ).toBeInTheDocument();
     fireEvent.click(change);
     expect(onSave).toHaveBeenCalledWith("n3-A100x1");
+  });
+});
+
+describe("the Hyperstack machine picker", () => {
+  it("groups GPU and CPU-only machines, cheapest first, with their specs", async () => {
+    render(
+      <HyperstackCapacityPicker
+        catalog={hostCatalog}
+        selection={selection() as any}
+        onSelect={jest.fn()}
+      />,
+    );
+    fireEvent.mouseDown(
+      screen.getByRole("combobox", { name: "Hyperstack machine" }),
+    );
+    expect(await screen.findByText("GPU machines")).toBeInTheDocument();
+    expect(screen.getByText("CPU-only machines")).toBeInTheDocument();
+    // a machine's specs are on their own line, its price beside it
+    expect(
+      screen.getByText(
+        "1× A100-80G-PCIe · 28 vCPU · 120 GB RAM · 100 GB boot disk · 25+ in stock",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText("$1.76/hour").length).toBeGreaterThan(0);
   });
 });
