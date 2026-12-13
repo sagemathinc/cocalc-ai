@@ -651,4 +651,31 @@ describe("selectUbuntuImage", () => {
       "no Hyperstack Ubuntu 24.04+ images for OTHER",
     );
   });
+  // seen live: the newest CUDA image in CANADA-1 runs only on B300 machines
+  it("skips an image restricted to other flavors", () => {
+    const restricted = [
+      {
+        type: "Ubuntu",
+        region_name: "R",
+        images: [
+          { name: "u2404-cuda-12", version: "24.04 R570 CUDA 12.8" },
+          {
+            name: "u2404-cuda-13",
+            version: "24.04 R595 CUDA 13.2",
+            flavor_restrictions: {
+              has_flavor_restrictions: true,
+              restriction_type: "hard",
+              compatible_flavors: [{ flavor_name: "n3-B300-SXM6x8" }],
+            },
+          },
+        ],
+      },
+    ] as any;
+    expect(selectUbuntuImage(restricted, "R", true, "n3-RTX-A6000x1")).toBe(
+      "u2404-cuda-12",
+    );
+    expect(selectUbuntuImage(restricted, "R", true, "n3-B300-SXM6x8")).toBe(
+      "u2404-cuda-13",
+    );
+  });
 });
