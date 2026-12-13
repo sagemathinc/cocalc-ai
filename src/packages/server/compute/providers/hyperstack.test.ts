@@ -90,21 +90,34 @@ describe("ingress", () => {
       [rule(22), rule(443, { protocol: "udp" })],
       "unexpected ingress udp 443-443",
     ],
-    [[rule(22)], "missing ingress tcp:443"],
-    [undefined, "missing ingress tcp:22"],
+    [
+      [rule(22, { direction: undefined }), rule(80)],
+      "unexpected ingress tcp 80-80",
+    ],
   ])("rejects %j", (rules, problem) => {
     expect(hyperstackIngressProblem(rules)).toBe(problem);
   });
 
+  it.each([[[]], [undefined], [[rule(22)]]])(
+    "accepts missing rules %j (Hyperstack applies them after the VM is ACTIVE)",
+    (rules) => {
+      expect(hyperstackIngressProblem(rules)).toBeUndefined();
+    },
+  );
+
   it("assertInstanceSecurity enforces it", async () => {
-    await expect(
+    const check = (security_rules) =>
       adapter.assertInstanceSecurity(
         { id: "v" } as any,
-        { instance_id: "1", metadata: { security_rules: [rule(22)] } },
+        { instance_id: "1", metadata: { security_rules } },
         {} as any,
         undefined,
-      ),
-    ).rejects.toThrow("missing ingress tcp:443");
+      );
+    await expect(check([rule(22), rule(3389)])).rejects.toThrow(
+      "unexpected ingress tcp 3389-3389",
+    );
+    // the state of a freshly created VM, before its rules are applied
+    await expect(check([])).resolves.toBeUndefined();
   });
 });
 
