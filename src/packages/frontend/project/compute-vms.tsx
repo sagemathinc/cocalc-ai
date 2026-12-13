@@ -959,7 +959,7 @@ export function VmCreateModal({
           ? "Configure recommended virtual machine"
           : initial.name
             ? `Create ${initial.name}`
-            : "Create virtual machine"
+            : "Create server"
       }
       onCancel={onCancel}
       footer={
@@ -1063,7 +1063,7 @@ export function VmCreateModal({
                       </Space>
                     )
                   }
-                  okText="Create VM"
+                  okText="Create server"
                   cancelText="Review"
                   okButtonProps={{ loading: saving }}
                   styles={{ root: { maxWidth: 480 } }}
@@ -1096,7 +1096,7 @@ export function VmCreateModal({
                     }
                     onClick={reviewCreate}
                   >
-                    Create VM
+                    Create server
                   </Button>
                 </Popconfirm>
               </Flex>
@@ -1194,22 +1194,14 @@ export function VmCreateModal({
             >
               <Input autoFocus placeholder="e.g. llama-benchmark" />
             </Form.Item>
+            {/* chosen in the one Funding picker below */}
             <Form.Item
               name="funding_mode"
-              label="Funding"
-              hidden={!!draft.funding_source}
+              hidden
               required={false}
               rules={[{ required: true }]}
-              style={{ flex: "1 1 320px" }}
             >
-              <Select
-                options={catalog.funding_modes.map((mode) => ({
-                  value: mode.value,
-                  label: mode.label,
-                  disabled: !mode.allowed,
-                  title: mode.reason,
-                }))}
-              />
+              <Input />
             </Form.Item>
           </Flex>
         ) : (
@@ -1223,10 +1215,22 @@ export function VmCreateModal({
           </>
         )}
         {!recommendationMode && (
-          <Form.Item name="funding_source" label="Course funding">
+          <Form.Item
+            name="funding_source"
+            label="Funding"
+            style={{ flex: "1 1 320px" }}
+          >
             <ComputeFundingSelect
               disabled={saving}
               defaultToCourseFunding={open}
+              modes={catalog.funding_modes}
+              mode={draft.funding_mode}
+              onModeChange={(funding_mode) =>
+                patchDraft({
+                  funding_mode: funding_mode as VmDraft["funding_mode"],
+                  allow_on_demand_fallback: false,
+                })
+              }
               onChange={(funding_source) => {
                 connectedProjectsSelectionHandled.current = funding_source
                   ? courseProjectIds.length > 0
@@ -5087,7 +5091,7 @@ export function ProjectComputeVms({
                 setVmModalOpen(true);
               }}
             >
-              Create VM
+              Create server
             </Button>
           )}
           <Button

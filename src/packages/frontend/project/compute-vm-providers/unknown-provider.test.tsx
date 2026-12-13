@@ -94,7 +94,7 @@ describe("a provider this page doesn't know", () => {
       screen.getByText("This page can't configure newcloud VMs"),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "Create VM", exact: true }),
+      screen.getByRole("button", { name: "Create server", exact: true }),
     ).toBeDisabled();
   });
 

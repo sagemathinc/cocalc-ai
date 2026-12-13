@@ -400,7 +400,7 @@ it("the actual VM form blocks unsupported combined course creation before either
     ).toBe(true),
   );
   expect(
-    screen.getByRole("button", { name: "Create VM", exact: true }),
+    screen.getByRole("button", { name: "Create server", exact: true }),
   ).toBeDisabled();
   expect(onCreate).not.toHaveBeenCalled();
 });
@@ -441,14 +441,14 @@ it.each(["new", "existing"])(
       />,
     );
     const submit = screen.getByRole("button", {
-      name: "Create VM",
+      name: "Create server",
       exact: true,
     });
     await waitFor(() => expect(submit).toBeEnabled());
     await user.click(submit);
     await waitFor(() =>
       expect(
-        screen.getAllByRole("button", { name: "Create VM", exact: true }),
+        screen.getAllByRole("button", { name: "Create server", exact: true }),
       ).toHaveLength(2),
     );
     if (kind === "new") {
@@ -464,7 +464,7 @@ it.each(["new", "existing"])(
       ).toBeVisible();
     }
     await user.click(
-      screen.getAllByRole("button", { name: "Create VM", exact: true })[1],
+      screen.getAllByRole("button", { name: "Create server", exact: true })[1],
     );
     await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
     expect(onCreate.mock.calls[0][0]).toMatchObject({

@@ -274,7 +274,7 @@ private cluster networking or a cluster scheduler.
 ## Create a VM
 
 Use **Open project VMs** on this page to select a project and open its VM page,
-then choose **Create VM**. The form filters the live cloud catalog so that the
+then choose **Create server**. The form filters the live cloud catalog so that the
 selected operating system, architecture, GPU, region, and machine type are
 compatible. You can sort available regions and machines by price.
 
@@ -289,7 +289,7 @@ The currently supported combinations are:
 Configure the name, funding source, cloud, region, machine, and boot disk in the
 main form. Expand **Advanced options** for Spot/Standard capacity, automatic
 fallback, a deletion deadline, and SSH settings. Before anything is purchased,
-**Create VM** shows a confirmation with the exact operating system, machine,
+**Create server** shows a confirmation with the exact operating system, machine,
 location, capacity, boot-disk size, home storage, and estimated price.
 
 The persistent boot disk holds the operating system and any data not placed on
