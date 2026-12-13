@@ -187,3 +187,18 @@ it("names a volume's attachment in words", () => {
   expect(volumeAttachmentLabel("detached")).toBe("Not attached");
   expect(volumeAttachmentLabel("attaching", "hs2")).toBe("attaching · hs2");
 });
+
+it("shows a VM being started as Starting, without a stale-status warning", async () => {
+  mockVms[0] = {
+    ...mockVms[0],
+    state: "starting",
+    desired_state: "running",
+    provider_state: "stopped",
+    provider_observed_at: new Date(Date.now() - 13 * 3600_000).toISOString(),
+  };
+  render(<ProjectComputeVms />);
+  const starting = await row("hs-vm");
+  expect(within(starting).getByText("Starting")).toBeInTheDocument();
+  expect(within(starting).queryByText("Stopped")).toBeNull();
+  expect(within(starting).queryByText(/Last checked/)).toBeNull();
+});

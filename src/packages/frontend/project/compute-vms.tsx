@@ -277,6 +277,13 @@ function pricingLabel(value: string): string {
 function vmDisplayState(vm: ComputeVm): string {
   const providerState = vm.provider_state;
   if (vm.state === "failed") return "failed";
+  // a start in progress: the provider may still report the old instance
+  if (
+    vm.desired_state === "running" &&
+    ["requested", "provisioning", "starting"].includes(vm.state)
+  ) {
+    return vm.state === "requested" ? "starting" : vm.state;
+  }
   // a stopped VM whose stop deletes the server has nothing left to observe
   if (vm.state === "stopped" && vm.desired_state === "stopped") {
     return "stopped";
@@ -409,6 +416,9 @@ function providerErrorSummary(error: string): string {
     return "No capacity for this machine";
   }
   if (/QUOTA/i.test(error)) return "Provider quota exhausted";
+  if (/compatibility_blocked|compatible flavor/i.test(error)) {
+    return "System image not available for this machine";
+  }
   if (/SSH readiness timed out/i.test(error)) return "Did not finish starting";
   return "Provider operation failed";
 }
@@ -561,7 +571,6 @@ export function VmCreateModal({
   const [fundingUnavailable, setFundingUnavailable] = useState(false);
   const [draft, setDraft] = useState<Partial<VmDraft>>(initial);
   const [sortRegionsByPrice, setSortRegionsByPrice] = useState(false);
-  const [sortMachinesByPrice, setSortMachinesByPrice] = useState(false);
   const [usePersistentHomeVolume, setUsePersistentHomeVolume] = useState(false);
   const [confirmedDraft, setConfirmedDraft] = useState<VmDraft>();
   const [sshKeyError, setSshKeyError] = useState<string>();
@@ -578,7 +587,6 @@ export function VmCreateModal({
     });
     setDraft(initial);
     setSortRegionsByPrice(false);
-    setSortMachinesByPrice(false);
     setUsePersistentHomeVolume(
       initial.create_home_volume === true || !!initial.home_volume,
     );
@@ -665,7 +673,7 @@ export function VmCreateModal({
   const machineOptions =
     sortMachineTypeOptions(
       providerUi.machineOptions(hostCatalog, selection),
-      sortMachinesByPrice ? "price" : "type",
+      "price",
     ) ?? [];
   const gpuOptions = compatibleOptions(
     (hostProvider
@@ -1629,21 +1637,7 @@ export function VmCreateModal({
             <Form.Item
               name="machine_type"
               required={false}
-              label={
-                <Flex align="center" justify="space-between" gap={12}>
-                  <span>Machine</span>
-                  <Space size={6}>
-                    <Text type="secondary" style={{ fontWeight: 400 }}>
-                      Sort by price
-                    </Text>
-                    <Switch
-                      size="small"
-                      checked={sortMachinesByPrice}
-                      onChange={setSortMachinesByPrice}
-                    />
-                  </Space>
-                </Flex>
-              }
+              label="Machine"
               rules={[{ required: true }]}
               style={{ flex: "1 1 260px" }}
             >
@@ -2695,12 +2689,10 @@ export function VmMachineTypeModal({
   onSave: (machineType: string) => Promise<void>;
 }) {
   const [machineType, setMachineType] = useState<string>();
-  const [sortByPrice, setSortByPrice] = useState(false);
   const pricingSettings = useHostPricingSettings();
 
   useEffect(() => {
     setMachineType(vm?.machine_type);
-    setSortByPrice(false);
   }, [vm]);
 
   if (!vm) return null;
@@ -2735,7 +2727,7 @@ export function VmMachineTypeModal({
   };
   const machineOptions = sortMachineTypeOptions(
     providerUi.machineChangeOptions(hostCatalog, selection, vm),
-    sortByPrice ? "price" : "type",
+    "price",
   );
   const vmHostProvider = hostProviderForVm(vm.provider);
   // the provider's own estimate first (Hyperstack has no host provider), as
@@ -2781,17 +2773,7 @@ export function VmMachineTypeModal({
         }
         style={{ marginBottom: 16 }}
       />
-      <Flex align="center" justify="space-between" gap={12}>
-        <Text strong>Machine</Text>
-        <Space size={6}>
-          <Text type="secondary">Sort by price</Text>
-          <Switch
-            size="small"
-            checked={sortByPrice}
-            onChange={setSortByPrice}
-          />
-        </Space>
-      </Flex>
+      <Text strong>Machine</Text>
       <div style={{ marginBottom: 16, marginTop: 6 }}>
         <HostOptionsSelect
           options={machineOptions}
@@ -4252,7 +4234,8 @@ export function ProjectComputeVms({
         const displayState = vmDisplayState(vm);
         const providerObservationStale =
           vm.provider_observed_at != null &&
-          !(vm.state === "stopped" && vm.desired_state === "stopped") &&
+          // only a running VM is observed continuously
+          vm.state === "ready" &&
           Date.now() - new Date(vm.provider_observed_at).valueOf() > 2 * 60_000;
         const recoverySummary =
           state === "recovering" || vm.effective_pricing_model === "on_demand"

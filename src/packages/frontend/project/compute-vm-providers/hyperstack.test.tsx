@@ -330,6 +330,30 @@ describe("the Enlarge action", () => {
 });
 
 describe("the machine change dialog for Hyperstack", () => {
+  // a machine whose name sorts first but whose price is highest
+  const pricierCatalog: any = {
+    ...catalog,
+    provider_catalogs: {
+      hyperstack: {
+        ...hostCatalog,
+        entries: hostCatalog.entries.map((e: any) =>
+          e.kind === "machines"
+            ? {
+                ...e,
+                payload: [
+                  ...e.payload,
+                  machine({
+                    name: "a1-pricey",
+                    region: "CANADA-1",
+                    customer_usd_per_hour: 9,
+                  }),
+                ],
+              }
+            : e,
+        ),
+      },
+    },
+  };
   const vm = {
     id: "vm-id",
     name: "hs",
@@ -352,7 +376,7 @@ describe("the machine change dialog for Hyperstack", () => {
     render(
       <VmMachineTypeModal
         vm={vm}
-        catalog={catalog}
+        catalog={pricierCatalog}
         saving={false}
         onCancel={jest.fn()}
         onSave={onSave}
@@ -369,6 +393,14 @@ describe("the machine change dialog for Hyperstack", () => {
       await screen.findByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/),
     ).toBeInTheDocument();
     expect(screen.queryByTitle(/^n1-cpu-large/)).toBeNull();
+    // always cheapest first; there is no other ordering to choose
+    expect(within(dialog).queryByText("Sort by price")).toBeNull();
+    const order = Array.from(
+      document.querySelectorAll(".ant-select-item-option"),
+    ).map((el) => el.getAttribute("title") ?? el.textContent);
+    const at = (re: RegExp) => order.findIndex((t) => re.test(t ?? ""));
+    expect(at(/^n1-cpu-medium/)).toBeLessThan(at(/^n3-A100x1/));
+    expect(at(/^n3-A100x1/)).toBeLessThan(at(/^a1-pricey/));
     fireEvent.click(screen.getByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/));
     await waitFor(() => expect(change).toBeEnabled());
     expect(

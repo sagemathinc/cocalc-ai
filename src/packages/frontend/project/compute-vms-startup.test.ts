@@ -66,4 +66,36 @@ describe("vmStartupExpectation", () => {
       vmStartupExpectation(vm({ desired_state: "stopped" }), NOW),
     ).toBeUndefined();
   });
+
+  // seen on lite2b: a restart showed "Taking longer than usual · 782m" from
+  // the previous day's instance until the new one was created
+  it("ignores the previous instance's timing while a start creates a new one", () => {
+    const previous = {
+      generation: 1,
+      created_at: new Date(NOW - 13 * 3600_000),
+      ready_at: new Date(NOW - 13 * 3600_000 + 120_000),
+    };
+    expect(
+      vmStartupExpectation(vm({ current_instance_timing: previous }), NOW),
+    ).toEqual({
+      text: "Usually SSH-ready in about 2 min",
+      takingLongerThanUsual: false,
+    });
+    // an instance that never became ready, from before the last stop
+    expect(
+      vmStartupExpectation(
+        vm({
+          current_instance_timing: {
+            generation: 2,
+            created_at: new Date(NOW - 3600_000),
+          },
+          stopped_at: new Date(NOW - 1800_000),
+        }),
+        NOW,
+      ),
+    ).toEqual({
+      text: "Usually SSH-ready in about 2 min",
+      takingLongerThanUsual: false,
+    });
+  });
 });
