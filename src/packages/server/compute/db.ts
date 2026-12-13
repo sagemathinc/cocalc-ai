@@ -702,6 +702,21 @@ export async function insertComputeInstance(
   );
 }
 
+/** The VM's current instance generation already ended (its instance was
+ * stopped or deleted): a new start must begin a new generation rather than
+ * reuse that row (its times would be the old instance's). */
+export async function computeInstanceGenerationEnded(
+  vm: Pick<ComputeVmRow, "id" | "instance_generation">,
+): Promise<boolean> {
+  const { rows } = await pool().query(
+    `SELECT 1 FROM compute_vm_instances
+      WHERE vm_id=$1 AND generation=$2
+        AND (stopped_at IS NOT NULL OR deleted_at IS NOT NULL)`,
+    [vm.id, vm.instance_generation],
+  );
+  return rows.length > 0;
+}
+
 export async function listCurrentComputeInstanceTimings(vmIds: string[]) {
   if (!vmIds.length) return [];
   const { rows } = await pool().query<ComputeVmInstanceTimingRow>(
