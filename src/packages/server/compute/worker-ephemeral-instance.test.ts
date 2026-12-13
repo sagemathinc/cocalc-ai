@@ -41,8 +41,10 @@ jest.mock("@cocalc/util/compute-vm-providers", () => {
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({}),
 }));
+let mockGenerationEnded = false;
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
+  computeInstanceGenerationEnded: async () => mockGenerationEnded,
   getComputeVmById: async () => vmRow,
   updateComputeVm: async (_id: string, patch: any) => {
     vmRow = { ...vmRow, ...patch };
@@ -181,6 +183,7 @@ const startWork = () =>
   } as any);
 
 beforeEach(() => {
+  mockGenerationEnded = false;
   mountFails = true;
   mockGrants = [];
   sshConfigSyncs.length = 0;
@@ -195,6 +198,25 @@ beforeEach(() => {
     status: "running",
     instance: { instance_id: "i-1", public_ip: "1.2.3.4", metadata: {} },
   };
+});
+
+describe("instance generations", () => {
+  // seen on lite2b: a start after a failed one reused the failed instance's
+  // row, so the UI counted "782m elapsed" from the old creation time
+  it("begin anew after a generation whose instance ended", async () => {
+    mockGenerationEnded = true;
+    vmRow = vm({ instance_generation: 3, ready_at: null });
+    observed = { status: "missing" };
+    await startWork().catch(() => undefined);
+    expect(vmRow.instance_generation).toBe(4);
+  });
+
+  it("(control) continue a generation still being provisioned", async () => {
+    vmRow = vm({ instance_generation: 3, ready_at: null });
+    observed = { status: "missing" };
+    await startWork().catch(() => undefined);
+    expect(vmRow.instance_generation).toBe(3);
+  });
 });
 
 describe("an after-create /home volume", () => {

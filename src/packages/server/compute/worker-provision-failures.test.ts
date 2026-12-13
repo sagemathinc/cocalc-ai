@@ -43,8 +43,10 @@ jest.mock("@cocalc/util/compute-vm-providers", () => {
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({}),
 }));
+let mockGenerationEnded = false;
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
+  computeInstanceGenerationEnded: async () => mockGenerationEnded,
   getComputeVmById: async () => vmRow,
   updateComputeVm: async (_id: string, patch: any) => {
     vmRow = { ...vmRow, ...patch };
