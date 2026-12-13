@@ -294,8 +294,18 @@ function vmStoredRunningPriceEstimate(
             "The Windows Server license is charged only while this VM is running. It does not accrue while the VM is stopped.",
           ]
         : []),
-      "The persistent boot disk continues to cost money while the VM is stopped.",
+      findManagedComputeProviderCapabilities(vm.provider)
+        ?.stoppedVmKeepsBootDisk === false
+        ? "Stopping deletes the server and its boot disk; only the /home volume costs money while the VM is stopped."
+        : "The persistent boot disk continues to cost money while the VM is stopped.",
     ],
+  );
+}
+
+/** The VM's provider offers Spot pricing at all (Hyperstack does not). */
+function vmOffersSpot(vm: Pick<ComputeVm, "provider">): boolean {
+  return (
+    findManagedComputeProviderCapabilities(vm.provider)?.supportsSpot !== false
   );
 }
 
@@ -4411,14 +4421,17 @@ export function ProjectComputeVms({
                     }
                     estimate={standardEstimate}
                   />
-                  <PriceSummaryRow
-                    label="Spot"
-                    current={
-                      vm.state !== "stopped" &&
-                      vm.effective_pricing_model === "spot"
-                    }
-                    estimate={spotEstimate}
-                  />
+                  {(vmOffersSpot(vm) ||
+                    vm.effective_pricing_model === "spot") && (
+                    <PriceSummaryRow
+                      label="Spot"
+                      current={
+                        vm.state !== "stopped" &&
+                        vm.effective_pricing_model === "spot"
+                      }
+                      estimate={spotEstimate}
+                    />
+                  )}
                   <PriceSummaryRow
                     label="Stopped"
                     note={
@@ -4669,16 +4682,20 @@ export function ProjectComputeVms({
                             ? "Change machine type"
                             : "Change machine type (stop first)",
                     },
-                    {
-                      key: "pricing-model",
-                      disabled: vm.state !== "stopped",
-                      label:
-                        vm.state === "stopped"
-                          ? vm.desired_pricing_model === "spot"
-                            ? "Use Standard pricing"
-                            : "Use Spot pricing"
-                          : "Change pricing (stop first)",
-                    },
+                    ...(vmOffersSpot(vm) || vm.desired_pricing_model === "spot"
+                      ? [
+                          {
+                            key: "pricing-model",
+                            disabled: vm.state !== "stopped",
+                            label:
+                              vm.state === "stopped"
+                                ? vm.desired_pricing_model === "spot"
+                                  ? "Use Standard pricing"
+                                  : "Use Spot pricing"
+                                : "Change pricing (stop first)",
+                          },
+                        ]
+                      : []),
                     {
                       key: "deadline",
                       label: vm.expires_at
