@@ -18,6 +18,7 @@ import {
 import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
 import { catalog as baseCatalog } from "@cocalc/frontend/course/test/course-vm-template-fixture";
 import {
+  capacityAlternatives,
   VmCreateModal,
   VmMachineTypeModal,
   VolumeEnlargeButton,
@@ -435,5 +436,53 @@ describe("the Hyperstack machine picker", () => {
       ),
     ).toBeInTheDocument();
     expect(screen.getAllByText("$1.76/hour").length).toBeGreaterThan(0);
+  });
+});
+
+describe("ways out of no capacity", () => {
+  const stopped = (machine_type: string, gpu_type: string | null) =>
+    ({
+      provider: "hyperstack",
+      region: "CANADA-1",
+      machine_type,
+      gpu_type,
+      operating_system: "linux",
+      architecture: "x86_64",
+      desired_pricing_model: "on_demand",
+    }) as any;
+
+  it("offers the region's other machines in stock, the same GPU first", () => {
+    const pricier: any = {
+      ...catalog,
+      provider_catalogs: {
+        hyperstack: {
+          ...hostCatalog,
+          entries: hostCatalog.entries.map((e: any) =>
+            e.kind === "machines"
+              ? {
+                  ...e,
+                  payload: [
+                    ...e.payload,
+                    machine({
+                      name: "n3-A100x1-bigroot",
+                      region: "CANADA-1",
+                      gpu_type: "A100-80G-PCIe",
+                      gpu_count: 1,
+                      customer_usd_per_hour: 1.8,
+                    }),
+                  ],
+                }
+              : e,
+          ),
+        },
+      },
+    };
+    // never the VM's own machine, nor one out of stock (n3-A100x2), nor
+    // another region's (n1-cpu-large); the same GPU before a cheaper CPU one
+    expect(
+      capacityAlternatives(stopped("n3-A100x1", "A100-80G-PCIe"), pricier).map(
+        (o) => o.value,
+      ),
+    ).toEqual(["n3-A100x1-bigroot", "n1-cpu-medium"]);
   });
 });

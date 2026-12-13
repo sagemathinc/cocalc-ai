@@ -23,6 +23,10 @@ export function runningVmSummary(
   let unknown = vms === undefined;
   for (const vm of vms ?? []) {
     if (vm.deleted_at) continue;
+    // A VM that is stopped and meant to stay stopped is not running, however
+    // old its last cloud observation (one whose stop deletes the server has
+    // nothing left to observe).
+    if (vm.state === "stopped" && vm.desired_state === "stopped") continue;
     const observed = vm.provider_observed_at
       ? new Date(vm.provider_observed_at).valueOf()
       : NaN;
@@ -133,7 +137,13 @@ export function RunningGpuIndicator({ narrow = false }: { narrow?: boolean }) {
             background: summary.running > 0 ? UI_COLORS.warningBg : undefined,
           }}
         >
-          {expanded ? label : `VM ${unknown ? "?" : summary.running}`}
+          {expanded
+            ? label
+            : unknown
+              ? "VM ?"
+              : summary.running > 0
+                ? `VM ${summary.running}`
+                : "VM"}
         </Button>
         {expanded && (
           <Button

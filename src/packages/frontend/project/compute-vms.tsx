@@ -242,6 +242,79 @@ export function volumeAttachmentLabel(
   return `${state} · ${vmName}`;
 }
 
+/** Machines in the VM's region that are in stock now, other than its own:
+ * the same GPU first, then the cheapest. */
+export function capacityAlternatives(
+  vm: ComputeVm,
+  catalog: ComputeCatalog | undefined,
+  limit = 3,
+): HostFieldOption[] {
+  const providerUi = findComputeVmProviderUi(vm.provider);
+  if (!providerUi || !catalog) return [];
+  const selection: ProviderSelection = {
+    operating_system: vm.operating_system,
+    architecture: vm.architecture,
+    region: vm.region,
+    zone: vm.zone ?? undefined,
+    machine_type: vm.machine_type,
+    gpu_type: vm.gpu_type ?? undefined,
+    pricing_model: vm.desired_pricing_model,
+  };
+  const sameGpu = (option: HostFieldOption) =>
+    (option.meta as any)?.machine?.gpu_type === (vm.gpu_type ?? null);
+  return providerUi
+    .machineChangeOptions(providerCatalog(catalog, vm.provider), selection, vm)
+    .filter(
+      (option) =>
+        option.value !== vm.machine_type &&
+        !option.disabled &&
+        (option.meta as any)?.compatible !== false,
+    )
+    .sort(
+      (a, b) =>
+        Number(sameGpu(b)) - Number(sameGpu(a)) ||
+        (a.hourlyRate ?? Infinity) - (b.hourlyRate ?? Infinity),
+    )
+    .slice(0, limit);
+}
+
+/** One-click ways out of "no capacity": switch to a machine in stock and
+ * start it. */
+function CapacityAlternatives({
+  vm,
+  catalog,
+  onSwitch,
+}: {
+  vm: ComputeVm;
+  catalog?: ComputeCatalog;
+  onSwitch: (vm: ComputeVm, machineType: string) => void;
+}) {
+  const alternatives = capacityAlternatives(vm, catalog);
+  if (!alternatives.length) {
+    return (
+      <Text>
+        No other machine in {vm.region} is in stock right now. Try again later.
+      </Text>
+    );
+  }
+  return (
+    <Space direction="vertical" size={4}>
+      <Text strong>In stock now in {vm.region}:</Text>
+      {alternatives.map((option) => (
+        <Button
+          key={option.value}
+          size="small"
+          onClick={() => onSwitch(vm, option.value)}
+          style={{ height: "auto", textAlign: "left", whiteSpace: "normal" }}
+        >
+          Switch to {option.mainLabel ?? option.value}
+          {option.priceLabel ? ` (${option.priceLabel})` : ""} and start
+        </Button>
+      ))}
+    </Space>
+  );
+}
+
 /** A heading that groups the create dialog's fields. */
 function VmFormSection({ title, first }: { title: string; first?: boolean }) {
   return (
@@ -3954,6 +4027,30 @@ export function ProjectComputeVms({
     }
   };
 
+  // "No capacity": change a stopped VM to a machine in stock, then offer
+  // the usual start confirmation.
+  const switchMachineAndStart = async (vm: ComputeVm, machineType: string) => {
+    setError(undefined);
+    try {
+      let updated: ComputeVm | undefined;
+      const completed = await runFreshAuthAction(async () => {
+        updated = await webapp_client.conat_client.hub.compute.setVmMachineType(
+          {
+            id_or_name: vm.id,
+            machine_type: machineType,
+            idempotency_key: uuid(),
+            browser_id: webapp_client.browser_id,
+          },
+        );
+      });
+      if (!completed) return;
+      await load();
+      setStartVm(updated ?? { ...vm, machine_type: machineType });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const saveVmMachineType = async (machineType: string) => {
     if (!machineTypeVm) return;
     setSaving(true);
@@ -4389,6 +4486,17 @@ export function ProjectComputeVms({
                         in another zone.
                       </Text>
                     )}
+                    {accountMode &&
+                      state === "stopped" &&
+                      /no capacity/i.test(vm.error) && (
+                        <CapacityAlternatives
+                          vm={vm}
+                          catalog={catalog}
+                          onSwitch={(target, machineType) =>
+                            void switchMachineAndStart(target, machineType)
+                          }
+                        />
+                      )}
                     <Text type="secondary" copyable={{ text: vm.error }}>
                       {vm.error}
                     </Text>

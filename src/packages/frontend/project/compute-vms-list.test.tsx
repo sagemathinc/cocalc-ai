@@ -202,3 +202,23 @@ it("shows a VM being started as Starting, without a stale-status warning", async
   expect(within(starting).queryByText("Stopped")).toBeNull();
   expect(within(starting).queryByText(/Last checked/)).toBeNull();
 });
+
+it("offers a way out when a start found no capacity", async () => {
+  mockVms[0] = {
+    ...mockVms[0],
+    state: "stopped",
+    desired_state: "stopped",
+    error:
+      "no capacity for n3-RTX-A6000x1 in CANADA-1 right now. Start it again later, or choose another machine type in CANADA-1.",
+  };
+  render(<ProjectComputeVms />);
+  fireEvent.click(
+    within(await row("hs-vm")).getByText("No capacity for this machine"),
+  );
+  // this test's catalog has no machines, so nothing else is in stock
+  expect(
+    await screen.findByText(
+      "No other machine in CANADA-1 is in stock right now. Try again later.",
+    ),
+  ).toBeInTheDocument();
+});

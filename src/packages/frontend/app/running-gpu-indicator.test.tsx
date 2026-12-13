@@ -87,6 +87,18 @@ it("distinguishes unknown observations from confirmed zero and counts observed r
     runningVmSummary([vm({ provider_observed_at: new Date(0).toISOString() })])
       .unknown,
   ).toBe(true);
+  // seen on lite2b: a stopped Hyperstack VM is no longer observed, and
+  // its old observation made the indicator say "VM ?"
+  expect(
+    runningVmSummary([
+      vm({
+        state: "stopped",
+        desired_state: "stopped",
+        provider_state: "stopped",
+        provider_observed_at: new Date(0).toISOString(),
+      }),
+    ]),
+  ).toEqual({ running: 0, unknown: false });
   expect(runningVmSummary([vm({ gpu_count: 0 })])).toEqual({
     running: 1,
     unknown: false,
@@ -173,4 +185,18 @@ it("keeps the compact VM entry and expands again when another VM starts", async 
   expect(
     screen.getByRole("button", { name: "Collapse VM status" }),
   ).toBeVisible();
+});
+
+it("says just VM when none is running", async () => {
+  mockListVms.mockResolvedValue([
+    vm({
+      state: "stopped",
+      desired_state: "stopped",
+      provider_state: "stopped",
+      provider_observed_at: new Date(0).toISOString(),
+    }),
+  ]);
+  render(<RunningGpuIndicator narrow />);
+  const trigger = await screen.findByRole("button", { name: "0 VMs running" });
+  expect(trigger).toHaveTextContent(/^VM$/);
 });
