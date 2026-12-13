@@ -143,7 +143,7 @@ import { ensureProjectCourseInfo } from "./use-project-course";
 import { getHostsPageHref, openHostsPage } from "../hosts/navigation";
 import { SelectProject } from "@cocalc/frontend/projects/select-project";
 import { ProjectTitle } from "@cocalc/frontend/projects/project-title";
-import { ExclamationCircleOutlined, MoreOutlined } from "@ant-design/icons";
+import { DownOutlined, ExclamationCircleOutlined } from "@ant-design/icons";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import { VM_PREVIEW_CATALOG } from "./compute-vms-preview";
 import { ignoreValidationErrors } from "@cocalc/frontend/misc/ignore-validation-errors";
@@ -4880,11 +4880,9 @@ export function ProjectComputeVms({
                   },
                 }}
               >
-                <Button
-                  size="small"
-                  aria-label={`More actions for ${vm.name}`}
-                  icon={<MoreOutlined aria-hidden />}
-                />
+                <Button size="small" aria-label={`Manage ${vm.name}`}>
+                  Manage <DownOutlined aria-hidden />
+                </Button>
               </Dropdown>
             )}
             {!accountMode && (

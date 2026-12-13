@@ -161,7 +161,7 @@ it("opens a VM's actions from the keyboard", async () => {
   const user = userEvent.setup();
   render(<ProjectComputeVms />);
   const more = within(await row("hs-vm")).getByRole("button", {
-    name: "More actions for hs-vm",
+    name: "Manage hs-vm",
   });
   more.focus();
   await user.keyboard("{Enter}");
