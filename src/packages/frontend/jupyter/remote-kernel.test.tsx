@@ -296,6 +296,32 @@ describe("remote kernel setup", () => {
     );
   });
 
+  it("says what a GPU setup is doing while it runs", async () => {
+    (probeRemoteKernel as jest.Mock).mockResolvedValue({
+      ...cpuProbe,
+      gpu: { status: "available", description: "L40S" },
+    });
+    let finish!: (value: string) => void;
+    (setupRemoteKernel as jest.Mock).mockImplementation(
+      () => new Promise((resolve) => (finish = resolve)),
+    );
+    const user = userEvent.setup();
+    render(<RemoteKernel project_id="p" onRegistered={jest.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Remote kernel" }));
+    await user.click(
+      screen.getByRole("combobox", { name: "SSH destination or alias" }),
+    );
+    await user.click(await screen.findByRole("option", { name: "jupyter" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Set up kernel" }),
+    );
+    const status = await screen.findByText(
+      /On jupyter: installing Python with PyTorch for CUDA 12\.8/,
+    );
+    expect(status.closest('[role="status"]')).toHaveTextContent(/s elapsed/);
+    finish("reflect-jupyter");
+  });
+
   it("registers discovered non-Python kernels without an installation recipe", async () => {
     (probeRemoteKernel as jest.Mock).mockResolvedValue({
       ...cpuProbe,
