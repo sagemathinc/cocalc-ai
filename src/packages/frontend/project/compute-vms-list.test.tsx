@@ -6,7 +6,7 @@
 import "@testing-library/jest-dom";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { ProjectComputeVms } from "./compute-vms";
+import { ProjectComputeVms, volumeAttachmentLabel } from "./compute-vms";
 import { VM_PREVIEW_CATALOG } from "./compute-vms-preview";
 
 const rate = (usd: string) => ({
@@ -177,4 +177,13 @@ it("opens a VM's actions from the keyboard", async () => {
       name: "No project SSH access",
     }),
   ).toBeInTheDocument();
+});
+
+it("names a volume's attachment in words", () => {
+  expect(volumeAttachmentLabel("attached", "hs2")).toBe("Attached to hs2");
+  expect(volumeAttachmentLabel("reserved", "hs2")).toBe(
+    "Kept for hs2 (stopped)",
+  );
+  expect(volumeAttachmentLabel("detached")).toBe("Not attached");
+  expect(volumeAttachmentLabel("attaching", "hs2")).toBe("attaching · hs2");
 });

@@ -230,6 +230,18 @@ function projectAccessLabel(count: number): string {
     : `SSH from ${count} project${count === 1 ? "" : "s"}`;
 }
 
+/** "Attached to hs2", or for a VM whose stop deleted its server, "Kept for
+ * hs2 (stopped)". */
+export function volumeAttachmentLabel(
+  state: string | null | undefined,
+  vmName?: string,
+): string {
+  if (!vmName) return state === "detached" || !state ? "Not attached" : state;
+  if (state === "attached") return `Attached to ${vmName}`;
+  if (state === "reserved") return `Kept for ${vmName} (stopped)`;
+  return `${state} · ${vmName}`;
+}
+
 /** A heading that groups the create dialog's fields. */
 function VmFormSection({ title, first }: { title: string; first?: boolean }) {
   return (
@@ -4211,7 +4223,7 @@ export function ProjectComputeVms({
             <Text type="secondary" style={{ fontSize: 12 }}>
               {vm.machine_type} · {computeVmProviderLabel(vm.provider)}{" "}
               {vm.zone ?? vm.region}
-              {home ? ` · /home ${home.effective_size_gb} GB` : ""}
+              {home ? ` · /home\u00a0${home.effective_size_gb}\u00a0GB` : ""}
             </Text>
             {accountMode && (
               <Button
@@ -4915,14 +4927,15 @@ export function ProjectComputeVms({
     },
     {
       title: "Attachment",
-      render: (_, volume) => (
-        <span>
-          {volume.attachment_state}
-          {volume.attached_vm_id
-            ? ` · ${rows.find((vm) => vm.id === volume.attached_vm_id)?.name ?? volume.attached_vm_id.slice(0, 8)}`
-            : ""}
-        </span>
-      ),
+      render: (_, volume) => {
+        const vmName = volume.attached_vm_id
+          ? (rows.find((vm) => vm.id === volume.attached_vm_id)?.name ??
+            volume.attached_vm_id.slice(0, 8))
+          : undefined;
+        return (
+          <span>{volumeAttachmentLabel(volume.attachment_state, vmName)}</span>
+        );
+      },
     },
     {
       title: "Storage",
