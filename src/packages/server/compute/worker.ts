@@ -1721,16 +1721,18 @@ async function refreshComputeProviderObservations() {
 async function waitForSsh(
   vm: ComputeVmRow,
   host: string,
-  timeoutMs = (vm.operating_system ?? "linux") === "windows"
-    ? 12 * 60_000
-    : 180_000,
+  opts: { timeoutMs?: number; checkHome?: boolean } = {},
 ) {
+  const timeoutMs =
+    opts.timeoutMs ??
+    ((vm.operating_system ?? "linux") === "windows" ? 12 * 60_000 : 180_000);
   const deadline = Date.now() + timeoutMs;
   let lastError = "SSH is not ready";
-  const homeVolume = vm.home_volume_id
-    ? await getComputeVolumeById(vm.home_volume_id)
-    : undefined;
-  if (vm.home_volume_id && !homeVolume) {
+  const homeVolume =
+    vm.home_volume_id && opts.checkHome !== false
+      ? await getComputeVolumeById(vm.home_volume_id)
+      : undefined;
+  if (vm.home_volume_id && opts.checkHome !== false && !homeVolume) {
     throw new Error("managed VM home volume row is missing");
   }
   const expectedHomeDevice = homeVolume
@@ -1772,9 +1774,43 @@ async function waitForSsh(
         await new Promise((resolve) => setTimeout(resolve, 2000));
       }
     }
-    throw new Error(`SSH readiness timed out: ${lastError}`);
+    const diagnostics = await bootDiagnostics(vm, host, identity);
+    throw new Error(
+      `SSH readiness timed out: ${lastError}${
+        diagnostics ? `\nBoot diagnostics:\n${diagnostics}` : ""
+      }`,
+    );
   });
 }
+
+/** What a Linux VM's boot reports, for a readiness failure's error: the
+ * cloud-init status and the end of its output (the bootstrap's own output
+ * is there). Best effort and bounded. */
+async function bootDiagnostics(
+  vm: ComputeVmRow,
+  host: string,
+  identity: { privateKeyPath: string },
+): Promise<string | undefined> {
+  if ((vm.operating_system ?? "linux") === "windows") return undefined;
+  try {
+    const { stdout } = await execFileAsync(
+      "ssh",
+      managedVmReadinessSshArgs({
+        privateKeyPath: identity.privateKeyPath,
+        destination: `${vm.ssh_user || "user"}@${host}`,
+        command: MANAGED_VM_BOOT_DIAGNOSTICS_COMMAND,
+      }),
+      { timeout: 15_000 },
+    );
+    return `${stdout}`.trim().slice(-3000) || undefined;
+  } catch (err) {
+    return `(unavailable: ${`${err}`.slice(0, 300)})`;
+  }
+}
+
+export const MANAGED_VM_BOOT_DIAGNOSTICS_COMMAND = `bash -lc ${shellQuote(
+  "sudo -n cloud-init status --long 2>&1 | head -n 15; echo '--- cloud-init output'; sudo -n tail -n 25 /var/log/cloud-init-output.log 2>&1",
+)}`;
 
 export function managedVmReadinessSshArgs(opts: {
   privateKeyPath: string;
@@ -2114,7 +2150,10 @@ async function syncVmProjectAccess(
           project_id: grant.project_id,
           vm_id: vm.id,
           vm_name: vm.name,
-          hostname: vm.public_hostname,
+          // the address itself: it changes on every start where a stop
+          // deletes the server, and a DNS name would lag or be cached
+          // missing (the name is published only once the VM is ready)
+          hostname: vm.public_ip ?? vm.public_hostname,
           enabled: shouldEnableConfig,
         }),
       );
@@ -2177,6 +2216,12 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
     getManagedComputeProviderCapabilities(vm.provider).homeVolumeAttach ===
       "after-create"
   ) {
+    // The bootstrap finishes first: mounting /home over SSH while it still
+    // runs would race it (it creates the user, installs the keys the mount
+    // script restores, and only then records that it is done).
+    await observeVmPhase(vm, "wait_bootstrap", async () =>
+      waitForSsh(vm, publicIp, { checkHome: false }),
+    );
     // idempotent: an attached volume reports its device again, and the
     // mount script leaves a correctly mounted /home alone
     const volume = await getComputeVolumeById(vm.home_volume_id);
@@ -2464,7 +2509,7 @@ async function provisionOnce(
     }))!;
     await insertComputeInstance(waiting);
     throw new RetryableComputeWorkError(
-      "Nebius accepted the VM and is still assigning its public IP",
+      `${getManagedComputeProviderCapabilities(vm.provider).label} accepted the VM and is still assigning its public IP`,
       new Date(Date.now() + 5_000),
       "provisioning",
     );

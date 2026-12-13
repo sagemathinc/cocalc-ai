@@ -25,6 +25,7 @@ import {
   attachProviderComputeHomeVolume,
   managedVmHomeMountScript,
   managedVmHomeMountSshArgs,
+  managedVmHomeSshHostKeysPersist,
   managedVmHomeSshKeysRestore,
 } from "./provider";
 import { execFileSync } from "node:child_process";
@@ -89,6 +90,14 @@ describe("managedVmHomeMountScript", () => {
     expect(script).not.toContain("!seen");
     expect(script).not.toMatch(
       /cat \/home\/user\/\.ssh\/authorized_keys "\$keys"/,
+    );
+  });
+
+  it("keeps the server's SSH host identity on /home", () => {
+    expect(script).toContain(managedVmHomeSshHostKeysPersist());
+    // after the mount, which it needs
+    expect(script.indexOf(managedVmHomeSshHostKeysPersist())).toBeGreaterThan(
+      script.indexOf("mount /home/user"),
     );
   });
 
@@ -191,5 +200,69 @@ describe("managedVmHomeSshKeysRestore (run in a sandbox)", () => {
   it("fails rather than leave no keys", () => {
     expect(() => run(dir, {})).toThrow();
     expect(homeKeys()).toContain("AAAAstale");
+  });
+});
+
+describe("managedVmHomeSshHostKeysPersist (run in a sandbox)", () => {
+  // the snippet, pointed at a temporary directory, never reloading sshd
+  function run(dir: string) {
+    const snippet = managedVmHomeSshHostKeysPersist()
+      .replaceAll("/home/user", `${dir}/home`)
+      .replaceAll("/var/lib/cocalc-managed-vm", `${dir}/var`)
+      .replaceAll("/usr/sbin/sshd -t", "false");
+    execFileSync("bash", ["-c", `set -euo pipefail\n${snippet}`], {
+      stdio: "pipe",
+    });
+  }
+  function newKey(path: string) {
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", path]);
+  }
+  const live = (dir: string) =>
+    readFileSync(join(dir, "var", "ssh-host-keys", "ssh_host_ed25519_key"));
+  const saved = (dir: string) =>
+    join(
+      dir,
+      "home",
+      ".cocalc-managed-vm",
+      "ssh-host-keys",
+      "ssh_host_ed25519_key",
+    );
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "host-keys-"));
+    mkdirSync(join(dir, "home"), { recursive: true });
+    mkdirSync(join(dir, "var", "ssh-host-keys"), { recursive: true });
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("saves the first server's keys, and gives them to the next server", () => {
+    newKey(join(dir, "var", "ssh-host-keys", "ssh_host_ed25519_key"));
+    const first = live(dir);
+    run(dir);
+    expect(readFileSync(saved(dir))).toEqual(first);
+    // the next start: a new server with new keys, the same /home
+    rmSync(join(dir, "var", "ssh-host-keys"), { recursive: true });
+    mkdirSync(join(dir, "var", "ssh-host-keys"));
+    newKey(join(dir, "var", "ssh-host-keys", "ssh_host_ed25519_key"));
+    expect(live(dir)).not.toEqual(first);
+    run(dir);
+    expect(live(dir)).toEqual(first);
+  });
+
+  it("succeeds when the server has no key of some type", () => {
+    // no live keys at all: nothing to save, and no failure
+    expect(() => run(dir)).not.toThrow();
+  });
+
+  it("skips a damaged saved key and saves the server's own instead", () => {
+    newKey(join(dir, "var", "ssh-host-keys", "ssh_host_ed25519_key"));
+    const own = live(dir);
+    mkdirSync(join(dir, "home", ".cocalc-managed-vm", "ssh-host-keys"), {
+      recursive: true,
+    });
+    writeFileSync(saved(dir), "not a key\n");
+    run(dir);
+    expect(live(dir)).toEqual(own);
+    expect(readFileSync(saved(dir))).toEqual(own);
   });
 });
