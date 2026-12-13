@@ -25,6 +25,22 @@ import {
   type RemoteKernelSetup,
 } from "./remote-kernel-service";
 
+/** What setting up a remote kernel does, for the progress line. */
+export function remoteKernelSetupDescription(
+  host: string,
+  mode: string,
+  choice: string,
+  recipe?: string,
+): string {
+  if (mode === "existing" || choice.startsWith("/")) {
+    return `Registering the existing kernel on ${host}…`;
+  }
+  if (recipe === "pytorch-cu128") {
+    return `On ${host}: installing Python with PyTorch for CUDA 12.8 (a few GB; the first time takes about a minute), then registering the kernel…`;
+  }
+  return `On ${host}: installing a Python environment with Jupyter (the first time takes up to a minute), then registering the kernel…`;
+}
+
 export default function RemoteKernel({
   project_id,
   onRegistered,
@@ -36,6 +52,17 @@ export default function RemoteKernel({
 }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  // what the running setup is doing, shown while it runs
+  const [setupTask, setSetupTask] = useState<{
+    started: number;
+    what: string;
+  }>();
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!setupTask) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [setupTask]);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string>();
   const [aliases, setAliases] = useState<string[]>([]);
@@ -153,6 +180,15 @@ export default function RemoteKernel({
           "GPU availability must be confirmed before preparing PyTorch.",
         );
       }
+      const recipe =
+        mode === "existing" || choice.startsWith("/")
+          ? undefined
+          : values.recipe;
+      setNow(Date.now());
+      setSetupTask({
+        started: Date.now(),
+        what: remoteKernelSetupDescription(host, mode, choice, recipe),
+      });
       const name = await setupRemoteKernel(project_id, {
         ...values,
         host,
@@ -172,7 +208,10 @@ export default function RemoteKernel({
       if (current === generation.current)
         setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (current === generation.current) setBusy(false);
+      if (current === generation.current) {
+        setBusy(false);
+        setSetupTask(undefined);
+      }
     }
   }
   return (
@@ -474,7 +513,20 @@ export default function RemoteKernel({
                     </Button>
                   </div>
                   <div role="status" aria-live="polite">
-                    {busy ? "Preparing and registering remote kernel..." : null}
+                    {busy && setupTask ? (
+                      <div style={{ marginBottom: 12 }}>
+                        <div>{setupTask.what}</div>
+                        <div style={{ opacity: 0.75 }}>
+                          {Math.max(
+                            0,
+                            Math.round((now - setupTask.started) / 1000),
+                          )}{" "}
+                          s elapsed
+                        </div>
+                      </div>
+                    ) : busy ? (
+                      "Preparing and registering remote kernel..."
+                    ) : null}
                   </div>
                   <Button
                     type="primary"
