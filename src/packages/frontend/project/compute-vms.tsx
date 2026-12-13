@@ -2587,7 +2587,7 @@ function VmTtlModal({
   );
 }
 
-function VmMachineTypeModal({
+export function VmMachineTypeModal({
   vm,
   catalog,
   saving,
@@ -2646,15 +2646,24 @@ function VmMachineTypeModal({
     sortByPrice ? "price" : "type",
   );
   const vmHostProvider = hostProviderForVm(vm.provider);
-  const estimate =
-    machineType && vmHostProvider
-      ? getProviderPriceEstimate(
-          vmHostProvider,
-          hostCatalog,
-          selection,
-          pricingSettings,
-        )
-      : undefined;
+  // the provider's own estimate first (Hyperstack has no host provider), as
+  // in the create dialog
+  const estimate = !machineType
+    ? undefined
+    : (providerUi.machinePriceEstimate?.(
+        hostCatalog,
+        selection,
+        pricingSettings,
+      ) ??
+      (vmHostProvider
+        ? getProviderPriceEstimate(
+            vmHostProvider,
+            hostCatalog,
+            selection,
+            pricingSettings,
+          )
+        : undefined));
+  const keepsBootDisk = providerUi.capabilities.stoppedVmKeepsBootDisk;
 
   return (
     <Modal
@@ -2673,7 +2682,11 @@ function VmMachineTypeModal({
         showIcon
         type="info"
         title={`This VM remains in ${vm.zone ?? vm.region}`}
-        description="The persistent boot disk contains the VM's data and is tied to this location. Changing location requires a separate disk-migration workflow."
+        description={
+          keepsBootDisk
+            ? "The persistent boot disk contains the VM's data and is tied to this location. Changing location requires a separate disk-migration workflow."
+            : "Its /home volume is tied to this location. The next start creates a new server of the chosen type with a fresh system disk and attaches /home."
+        }
         style={{ marginBottom: 16 }}
       />
       <Flex align="center" justify="space-between" gap={12}>

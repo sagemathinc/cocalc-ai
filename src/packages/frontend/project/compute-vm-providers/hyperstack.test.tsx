@@ -8,10 +8,20 @@
 // stop that keeps only /home (so the stopped price is the volume's).
 
 import "@testing-library/jest-dom";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
 import { catalog as baseCatalog } from "@cocalc/frontend/course/test/course-vm-template-fixture";
-import { VmCreateModal, VolumeEnlargeButton } from "../compute-vms";
+import {
+  VmCreateModal,
+  VmMachineTypeModal,
+  VolumeEnlargeButton,
+} from "../compute-vms";
 import {
   getComputeVmProviderUi,
   stopKeepsHomeOnlyNote,
@@ -315,5 +325,58 @@ describe("the Enlarge action", () => {
   it("(control) is enabled for GCP volumes", () => {
     render(<VolumeEnlargeButton volume={volume("gcp")} onClick={jest.fn()} />);
     expect(screen.getByRole("button", { name: "Enlarge" })).toBeEnabled();
+  });
+});
+
+describe("the machine change dialog for Hyperstack", () => {
+  const vm = {
+    id: "vm-id",
+    name: "hs",
+    provider: "hyperstack",
+    region: "CANADA-1",
+    zone: null,
+    machine_type: "n1-cpu-medium",
+    operating_system: "linux",
+    architecture: "x86_64",
+    gpu_type: null,
+    gpu_count: 0,
+    desired_pricing_model: "on_demand",
+    funding_mode: "account-prepaid",
+    boot_disk_gb: 100,
+    state: "stopped",
+  } as any;
+
+  it("quotes another machine in the region and allows the change", async () => {
+    const onSave = jest.fn(async () => {});
+    render(
+      <VmMachineTypeModal
+        vm={vm}
+        catalog={catalog}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={onSave}
+      />,
+    );
+    const dialog = screen.getByRole("dialog");
+    const change = within(dialog).getByRole("button", {
+      name: "Change machine type",
+    });
+    expect(change).toBeDisabled(); // nothing changed yet
+    // only CANADA-1 machines in stock are offered
+    fireEvent.mouseDown(within(dialog).getByRole("combobox"));
+    expect(
+      await screen.findByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/),
+    ).toBeInTheDocument();
+    expect(screen.queryByTitle(/^n1-cpu-large/)).toBeNull();
+    fireEvent.click(screen.getByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/));
+    await waitFor(() => expect(change).toBeEnabled());
+    expect(
+      within(dialog).getByText(/running cost after change/),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/next start creates a new server/),
+    ).toBeInTheDocument();
+    fireEvent.click(change);
+    expect(onSave).toHaveBeenCalledWith("n3-A100x1");
   });
 });
