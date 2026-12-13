@@ -287,7 +287,9 @@ ${managedVmHomeSshHostKeysPersist()}
  * disk included, so its SSH host keys would change each time and clients
  * that trusted it once would refuse it. The first start saves its keys on
  * /home (root-only); later starts put them back. Invalid saved keys are
- * skipped, so a damaged copy costs only the identity, never SSH access. */
+ * skipped, so a damaged copy costs only the identity, never SSH access.
+ * The identity belongs to the volume: a /home later attached to another VM
+ * brings it along (harmless; the VM's user has root on it anyway). */
 export function managedVmHomeSshHostKeysPersist(): string {
   return `saved=/home/user/.cocalc-managed-vm/ssh-host-keys
 live=/var/lib/cocalc-managed-vm/ssh-host-keys
