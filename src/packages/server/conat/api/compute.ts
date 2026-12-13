@@ -1375,6 +1375,7 @@ export async function createVm(
   const providerInstanceId = managedComputeVmProviderName(
     id,
     config.environment,
+    capabilities.maxResourceNameLength,
   );
   let vm = await insertComputeVm(
     {
@@ -1662,6 +1663,7 @@ export async function createVolume(
       provider_disk_id: managedComputeVolumeProviderName(
         id,
         config.environment,
+        getManagedComputeProviderCapabilities(provider).maxResourceNameLength,
       ),
       state: "requested",
       desired_state: "ready",

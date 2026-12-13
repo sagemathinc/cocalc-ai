@@ -107,6 +107,9 @@ export interface ManagedComputeProviderCapabilities {
    * deletes the boot disk with the instance: a stopped VM then costs only
    * its /home volume, billed as a volume. */
   stoppedVmKeepsBootDisk: boolean;
+  /** Longest provider resource name (VMs, volumes, ...) the provider
+   * accepts; undefined when names of any length the namer makes fit. */
+  maxResourceNameLength?: number;
   /** The SSH identity the worker uses to reach the VM. "bay": the bay's
    * host-owner key. "per-vm": a key pair per VM, stored encrypted in the
    * owning bay's database (server/compute/vm-ssh-identity.ts). */
@@ -178,6 +181,8 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
   // volume attached after the instance runs (design v3, William Dec 11 2026).
   hyperstack: {
     label: "Hyperstack",
+    // checked live: VM, volume, environment and keypair names <= 50
+    maxResourceNameLength: 50,
     supportsZones: false,
     // on-demand only in the first version
     supportsSpot: false,
