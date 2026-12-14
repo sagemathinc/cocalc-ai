@@ -248,6 +248,62 @@ test("run events: only the consumer, only after consume, in order", async () => 
   ).rejects.toThrow("completed");
 });
 
+test("review verdicts: any admin, any status, never change the status", async () => {
+  const { number } = await createReleaseLocal(input());
+  for (const [account_id, verdict] of [
+    [admin, "HOLD"],
+    [other, "CLEAR"],
+  ] as const) {
+    const event = await appendReleaseEventLocal({
+      account_id,
+      number,
+      kind: "review_verdict",
+      detail: {
+        verdict,
+        reviewer: " synthetic-reviewer ",
+        ref: "plan",
+        note: "read the plan",
+      },
+    });
+    expect(event).toMatchObject({
+      kind: "review_verdict",
+      actor_account_id: account_id,
+      detail: {
+        verdict,
+        reviewer: "synthetic-reviewer",
+        ref: "plan",
+        note: "read the plan",
+      },
+    });
+  }
+  expect((await getReleaseLocal({ number })).release.status).toBe("draft");
+  await approve(number);
+  await appendReleaseEventLocal({
+    account_id: other,
+    number,
+    kind: "review_verdict",
+    detail: { verdict: "MUST" },
+  });
+  expect((await getReleaseLocal({ number })).release.status).toBe("approved");
+  for (const detail of [
+    undefined,
+    {},
+    { verdict: "OK" },
+    { verdict: "CLEAR", extra: 1 },
+    { verdict: "CLEAR", note: 5 },
+    { verdict: "CLEAR", reviewer: "x".repeat(101) },
+  ]) {
+    await expect(
+      appendReleaseEventLocal({
+        account_id: other,
+        number,
+        kind: "review_verdict",
+        detail,
+      }),
+    ).rejects.toThrow();
+  }
+});
+
 test("hub-only and malformed events are refused", async () => {
   const { number } = await createReleaseLocal(input());
   for (const kind of ["created", "approved", "bogus", undefined]) {

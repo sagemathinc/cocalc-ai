@@ -167,3 +167,36 @@ test("invalid input never reaches the hub", async () => {
   }
   assert.deepEqual(h.calls, []);
 });
+
+test("verdict records a review_verdict event and validates the verdict", async () => {
+  const h = harness();
+  await h.run([
+    "verdict",
+    "3",
+    "--verdict",
+    "clear",
+    "--reviewer",
+    "synthetic-reviewer",
+    "--ref",
+    "plan",
+    "--note",
+    "read it",
+  ]);
+  assert.deepEqual(h.calls, [
+    {
+      method: "appendEvent",
+      opts: {
+        number: 3,
+        kind: "review_verdict",
+        detail: {
+          verdict: "CLEAR",
+          reviewer: "synthetic-reviewer",
+          ref: "plan",
+          note: "read it",
+        },
+      },
+    },
+  ]);
+  await assert.rejects(h.run(["verdict", "3", "--verdict", "OK"]));
+  assert.equal(h.calls.length, 1);
+});

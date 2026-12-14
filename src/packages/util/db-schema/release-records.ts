@@ -67,7 +67,7 @@ Table({
       type: "string",
       not_null: true,
       pg_check:
-        "CHECK (kind IN ('created','approved','run_started','step_started','step_finished','run_completed','run_stopped','verified','note'))",
+        "CHECK (kind IN ('created','approved','run_started','step_started','step_finished','run_completed','run_stopped','verified','review_verdict','note'))",
     },
     actor_account_id: { type: "uuid", not_null: true },
     detail: { type: "map" },

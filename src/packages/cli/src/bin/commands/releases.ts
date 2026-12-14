@@ -7,7 +7,9 @@ import { readFile } from "node:fs/promises";
 import type { HubApi } from "@cocalc/conat/hub/api";
 import {
   APPENDABLE_RELEASE_EVENT_KINDS,
+  RELEASE_REVIEW_VERDICTS,
   type ReleaseEventKind,
+  type ReleaseReviewVerdict,
 } from "@cocalc/conat/hub/api/releases";
 import { isValidUUID } from "@cocalc/util/misc";
 import { releasePlanSha256 } from "@cocalc/util/release-plan";
@@ -245,6 +247,42 @@ export function registerAdminReleaseCommand(
             number: releaseNumber(number),
             kind: opts.kind as ReleaseEventKind,
             ...(detail ? { detail } : {}),
+          });
+        });
+      },
+    );
+
+  cmd
+    .command("verdict <number>")
+    .description(
+      "record a reviewer's verdict on a release's timeline (admin; never changes its status)",
+    )
+    .requiredOption("--verdict <verdict>", RELEASE_REVIEW_VERDICTS.join(" | "))
+    .option("--reviewer <name>", "who reviewed, e.g. an agent name")
+    .option("--ref <text>", "what was reviewed, e.g. plan, approval or record")
+    .option("--note <text>", "the verdict's summary")
+    .action(
+      async (
+        number: string,
+        opts: { verdict: string; reviewer?: string; ref?: string; note?: string },
+        command: Command,
+      ) => {
+        await withContext(command, "admin release verdict", async ({ hub }) => {
+          const verdict = `${opts.verdict ?? ""}`.trim().toUpperCase();
+          if (!RELEASE_REVIEW_VERDICTS.includes(verdict as ReleaseReviewVerdict)) {
+            throw new Error(
+              `--verdict must be one of ${RELEASE_REVIEW_VERDICTS.join(", ")}`,
+            );
+          }
+          return await hub.releases.appendEvent({
+            number: releaseNumber(number),
+            kind: "review_verdict",
+            detail: {
+              verdict,
+              ...(opts.reviewer ? { reviewer: opts.reviewer } : {}),
+              ...(opts.ref ? { ref: opts.ref } : {}),
+              ...(opts.note ? { note: opts.note } : {}),
+            },
           });
         });
       },
