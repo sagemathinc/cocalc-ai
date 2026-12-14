@@ -15,7 +15,15 @@ import {
 import RemoteKernelTargets from "./remote-kernel-targets";
 import { Icon } from "@cocalc/frontend/components";
 import { KeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
+import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
 import {
+  FreshAuthModal,
+  useFreshAuthAction,
+} from "@cocalc/frontend/auth/fresh-auth";
+import {
+  kernelVmAlias,
+  listKernelVms,
+  startKernelVm,
   setupRemoteKernel,
   remoteSshTargets,
   probeRemoteKernel,
@@ -64,6 +72,18 @@ export default function RemoteKernel({
     return () => clearInterval(timer);
   }, [setupTask]);
   const [checking, setChecking] = useState(false);
+  const [vms, setVms] = useState<ComputeVm[]>([]);
+  // a VM this dialog is starting so it can be used
+  const [startingVm, setStartingVm] = useState<{
+    name: string;
+    started: number;
+  }>();
+  const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
+  useEffect(() => {
+    if (!startingVm) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [startingVm]);
   const [error, setError] = useState<string>();
   const [aliases, setAliases] = useState<string[]>([]);
   const [aliasWarning, setAliasWarning] = useState<string>();
@@ -88,6 +108,69 @@ export default function RemoteKernel({
       generation.current++;
     };
   }, [project_id]);
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    void listKernelVms(project_id)
+      .then((rows) => {
+        if (active) setVms(rows);
+      })
+      .catch(() => {
+        // the SSH field still works without the VM list
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, project_id]);
+  // Use a managed VM: start it first if needed, then connect to its alias.
+  // Its host key is trusted on first use, as the project's managed SSH config
+  // (StrictHostKeyChecking accept-new) already does for this alias.
+  async function connectVm(vm: ComputeVm) {
+    const current = ++generation.current;
+    const alias = kernelVmAlias(vm);
+    setError(undefined);
+    setHost(alias);
+    setProbe(undefined);
+    if (vm.state !== "ready") {
+      try {
+        const completed = await runFreshAuthAction(() => startKernelVm(vm));
+        if (!completed || current !== generation.current) return;
+        setNow(Date.now());
+        setStartingVm({ name: vm.name, started: Date.now() });
+        const deadline = Date.now() + 20 * 60_000;
+        for (;;) {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+          if (current !== generation.current) return;
+          const rows = await listKernelVms(project_id);
+          setVms(rows);
+          const latest = rows.find((row) => row.id === vm.id);
+          if (latest?.state === "ready") break;
+          if (
+            latest == null ||
+            latest.state === "failed" ||
+            (latest.state === "stopped" && latest.desired_state === "stopped")
+          ) {
+            throw Error(
+              latest?.error
+                ? `${vm.name} did not start: ${latest.error}`
+                : `${vm.name} did not start.`,
+            );
+          }
+          if (Date.now() > deadline) {
+            throw Error(`${vm.name} is taking unusually long to start.`);
+          }
+        }
+      } catch (err) {
+        if (current === generation.current)
+          setError(err instanceof Error ? err.message : String(err));
+        return;
+      } finally {
+        if (current === generation.current) setStartingVm(undefined);
+      }
+    }
+    if (current !== generation.current) return;
+    await connect(alias, true);
+  }
   useEffect(() => {
     if (!open) return;
     let active = true;
@@ -266,7 +349,62 @@ export default function RemoteKernel({
                 showIcon
               />
             )}
-            <label htmlFor={`${formId}-host`}>SSH destination or alias</label>
+            {vms.length > 0 && (
+              <section aria-label="Your VMs" style={{ marginBottom: 16 }}>
+                <div style={{ marginBottom: 8 }}>Run the kernel on your VM</div>
+                {vms.map((vm) => {
+                  const ready = vm.state === "ready";
+                  const gpu =
+                    vm.gpu_count > 0 && vm.gpu_type
+                      ? `${vm.gpu_count}× ${vm.gpu_type}`
+                      : "CPU only";
+                  return (
+                    <div
+                      key={vm.id}
+                      style={{
+                        alignItems: "center",
+                        display: "flex",
+                        gap: 8,
+                        justifyContent: "space-between",
+                        marginBottom: 6,
+                      }}
+                    >
+                      <span>
+                        <strong>{vm.name}</strong> · {gpu} ·{" "}
+                        {ready ? "running" : vm.state}
+                      </span>
+                      <Button
+                        size="small"
+                        type={
+                          host === kernelVmAlias(vm) ? "primary" : "default"
+                        }
+                        disabled={busy || checking || !!startingVm}
+                        loading={startingVm?.name === vm.name}
+                        onClick={() => void connectVm(vm)}
+                        aria-label={
+                          ready ? `Use ${vm.name}` : `Start and use ${vm.name}`
+                        }
+                      >
+                        {ready ? "Use" : "Start and use"}
+                      </Button>
+                    </div>
+                  );
+                })}
+                {startingVm && (
+                  <div role="status" aria-live="polite">
+                    Starting {startingVm.name} (usually about 2 minutes; stopped
+                    GPU VMs get a new server each start) ·{" "}
+                    {Math.max(0, Math.round((now - startingVm.started) / 1000))}{" "}
+                    s elapsed
+                  </div>
+                )}
+              </section>
+            )}
+            <label htmlFor={`${formId}-host`}>
+              {vms.length > 0
+                ? "Or an SSH destination or alias"
+                : "SSH destination or alias"}
+            </label>
             <div
               style={{
                 display: "flex",
@@ -542,6 +680,7 @@ export default function RemoteKernel({
           </div>
         </KeyboardBoundary>
       </Modal>
+      <FreshAuthModal {...freshAuthModalProps} />
     </>
   );
 }

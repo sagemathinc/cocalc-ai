@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import RemoteKernel from "./remote-kernel";
 import {
@@ -7,6 +7,8 @@ import {
   removeRemoteKernelTarget,
   remoteSshTargets,
   probeRemoteKernel,
+  listKernelVms,
+  startKernelVm,
 } from "./remote-kernel-service";
 
 jest.mock("./remote-kernel-service", () => ({
@@ -16,6 +18,18 @@ jest.mock("./remote-kernel-service", () => ({
   removeRemoteKernelTarget: jest.fn(),
   remoteSshTargets: jest.fn(),
   probeRemoteKernel: jest.fn(),
+  listKernelVms: jest.fn(),
+  startKernelVm: jest.fn(),
+}));
+jest.mock("@cocalc/frontend/auth/fresh-auth", () => ({
+  useFreshAuthAction: () => ({
+    runFreshAuthAction: async (fn) => {
+      await fn();
+      return true;
+    },
+    freshAuthModalProps: {},
+  }),
+  FreshAuthModal: () => null,
 }));
 jest.mock("@cocalc/frontend/components", () => ({ Icon: () => null }));
 jest.mock("@cocalc/frontend/app-framework", () => ({
@@ -47,6 +61,7 @@ describe("remote kernel setup", () => {
       warnings: [],
     });
     (probeRemoteKernel as jest.Mock).mockResolvedValue(cpuProbe);
+    (listKernelVms as jest.Mock).mockResolvedValue([]);
   });
 
   async function connect(user) {
@@ -377,5 +392,75 @@ describe("remote kernel setup", () => {
         screen.queryByRole("button", { name: "Set up kernel" }),
       ).toBeNull(),
     );
+  });
+
+  describe("the project's VMs", () => {
+    const gpuVm = (state: string) => ({
+      id: "vm-1",
+      name: "hs2",
+      ssh_alias: "hs2",
+      state,
+      desired_state: state === "ready" ? "running" : "stopped",
+      gpu_count: 2,
+      gpu_type: "RTX-A6000",
+    });
+
+    it("connects to a running VM by its alias, trusting it like the project config does", async () => {
+      (listKernelVms as jest.Mock).mockResolvedValue([gpuVm("ready")]);
+      const user = userEvent.setup();
+      render(<RemoteKernel project_id="p" onRegistered={jest.fn()} />);
+      await user.click(screen.getByRole("button", { name: "Remote kernel" }));
+      expect(
+        await screen.findByText(/2× RTX-A6000 · running/),
+      ).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Use hs2" }));
+      await waitFor(() =>
+        expect(probeRemoteKernel).toHaveBeenCalledWith(
+          "p",
+          "hs2",
+          undefined,
+          true,
+        ),
+      );
+      expect(startKernelVm).not.toHaveBeenCalled();
+    });
+
+    it("starts a stopped VM, says so, and connects once it is ready", async () => {
+      jest.useFakeTimers();
+      try {
+        (listKernelVms as jest.Mock)
+          .mockResolvedValueOnce([gpuVm("stopped")])
+          .mockResolvedValueOnce([gpuVm("starting")])
+          .mockResolvedValue([gpuVm("ready")]);
+        (startKernelVm as jest.Mock).mockResolvedValue(undefined);
+        const user = userEvent.setup({
+          advanceTimers: jest.advanceTimersByTime,
+        });
+        render(<RemoteKernel project_id="p" onRegistered={jest.fn()} />);
+        await user.click(screen.getByRole("button", { name: "Remote kernel" }));
+        await user.click(
+          await screen.findByRole("button", { name: "Start and use hs2" }),
+        );
+        expect(startKernelVm).toHaveBeenCalled();
+        expect(await screen.findByText(/Starting hs2/)).toBeInTheDocument();
+        expect(probeRemoteKernel).not.toHaveBeenCalled();
+        await act(async () => {
+          jest.advanceTimersByTime(5000);
+        });
+        await act(async () => {
+          jest.advanceTimersByTime(5000);
+        });
+        await waitFor(() =>
+          expect(probeRemoteKernel).toHaveBeenCalledWith(
+            "p",
+            "hs2",
+            undefined,
+            true,
+          ),
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
   });
 });
