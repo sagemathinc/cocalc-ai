@@ -40,10 +40,12 @@ import {
   listComputeVmsForInventory,
   updateComputeInstance,
   updateComputeVmProviderObservation,
+  setComputeVmProvisionFailures,
   updateComputeVmEgressMetadata,
   updateComputeVm,
 } from "./db";
 import {
+  ComputeWorkLeaseLostError,
   markCurrentComputeWorkLeaseCompleted,
   markCurrentComputeWorkLeaseLost,
   runWithComputeWorkLease,
@@ -74,7 +76,10 @@ import {
   deleteOrphanProviderComputeAddress,
   deleteOrphanProviderComputeBootDisk,
   deleteOrphanProviderComputeInstance,
+  attachProviderComputeHomeVolume,
   deleteProviderComputeVolume,
+  mountProviderComputeHomeVolume,
+  providerComputeSshHost,
   deleteProviderComputeVm,
   detachNebiusComputeVmForIntentionalStop,
   ensureProviderComputeVolume,
@@ -99,6 +104,15 @@ import {
 } from "./provider";
 import { isComputeVmV2, isComputeVolumeV2 } from "./contract";
 import { getComputeProviderAdapter } from "./providers";
+import { isComputeCapacityError } from "./providers/types";
+import {
+  assertStoppedVmChangeSupported,
+  INCOMPLETE_STOP_ERROR,
+  INCOMPLETE_STOP_RETRY_LIMIT,
+  incompleteStopAttempts,
+  incompleteStopDecision,
+  providerStopIncomplete,
+} from "./provider-change-modes";
 import {
   hasCourseVolumeFunding,
   reserveCourseVolume,
@@ -120,7 +134,12 @@ import {
   ensureUnproxiedAddressDns,
   listManagedVmDnsRecords,
 } from "@cocalc/server/cloud/dns";
-import { getHostOwnerBaySshIdentity } from "@cocalc/server/cloud/ssh-key";
+import {
+  deleteComputeVmSshIdentity,
+  deleteSshIdentitiesOfDeletedComputeVms,
+  sweepComputeVmSshIdentityTempDirs,
+  withComputeVmControllerIdentity,
+} from "./vm-ssh-identity";
 import { syncManagedVmProjectSshConfig } from "@cocalc/server/projects/managed-vm-ssh-config";
 import type { ComputeVmRow, ComputeVolumeRow, ComputeWorkRow } from "./types";
 import type { ComputeVmProjectAccessRow } from "./types";
@@ -1708,7 +1727,6 @@ async function waitForSsh(
 ) {
   const deadline = Date.now() + timeoutMs;
   let lastError = "SSH is not ready";
-  const identity = await getHostOwnerBaySshIdentity();
   const homeVolume = vm.home_volume_id
     ? await getComputeVolumeById(vm.home_volume_id)
     : undefined;
@@ -1719,41 +1737,43 @@ async function waitForSsh(
     ? getComputeProviderAdapter(vm.provider).homeVolumeDevicePath(homeVolume)
     : undefined;
   const command = managedVmReadinessCommand(vm, expectedHomeDevice);
-  while (Date.now() < deadline) {
-    if (!vmReadinessIntentIsRunning(await getComputeVmById(vm.id))) return;
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const socket = net.createConnection({ host, port: 22 });
-        const timer = setTimeout(() => {
-          socket.destroy();
-          reject(new Error("TCP 22 timeout"));
-        }, 3000);
-        socket.once("connect", () => {
-          clearTimeout(timer);
-          socket.destroy();
-          resolve();
+  await withComputeVmControllerIdentity(vm, async (identity) => {
+    while (Date.now() < deadline) {
+      if (!vmReadinessIntentIsRunning(await getComputeVmById(vm.id))) return;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const socket = net.createConnection({ host, port: 22 });
+          const timer = setTimeout(() => {
+            socket.destroy();
+            reject(new Error("TCP 22 timeout"));
+          }, 3000);
+          socket.once("connect", () => {
+            clearTimeout(timer);
+            socket.destroy();
+            resolve();
+          });
+          socket.once("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
         });
-        socket.once("error", (err) => {
-          clearTimeout(timer);
-          reject(err);
-        });
-      });
-      await execFileAsync(
-        "ssh",
-        managedVmReadinessSshArgs({
-          privateKeyPath: identity.privateKeyPath,
-          destination: `${vm.ssh_user || "user"}@${host}`,
-          command,
-        }),
-        { timeout: 15_000 },
-      );
-      return;
-    } catch (err) {
-      lastError = `${err}`;
-      await new Promise((resolve) => setTimeout(resolve, 2000));
+        await execFileAsync(
+          "ssh",
+          managedVmReadinessSshArgs({
+            privateKeyPath: identity.privateKeyPath,
+            destination: `${vm.ssh_user || "user"}@${host}`,
+            command,
+          }),
+          { timeout: 15_000 },
+        );
+        return;
+      } catch (err) {
+        lastError = `${err}`;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
     }
-  }
-  throw new Error(`SSH readiness timed out: ${lastError}`);
+    throw new Error(`SSH readiness timed out: ${lastError}`);
+  });
 }
 
 export function managedVmReadinessSshArgs(opts: {
@@ -1787,6 +1807,38 @@ export function volumeAttachedToVm(users: string[], vm: ComputeVmRow) {
   return users.some(
     (user) => user === providerInstanceId || user.endsWith(expectedPath),
   );
+}
+
+// "after-create" providers: the volume is attached once the instance runs,
+// the provider reports its exact device path (recorded on the volume, and
+// stable across attaches), and /home is mounted over SSH with that path.
+async function attachAndMountHomeVolume(
+  vm: ComputeVmRow,
+  volume: ComputeVolumeRow,
+  runtime: { public_ip?: string },
+) {
+  const device = await observeVmPhase(vm, "provider_attach_home", async () =>
+    attachProviderComputeHomeVolume(vm, volume),
+  );
+  await updateComputeVolume(volume.id, {
+    attachment_state: "attached",
+    error: null,
+    metadata: { ...(volume.metadata ?? {}), attached_device: device },
+  });
+  const host = runtime.public_ip ?? providerComputeSshHost(vm);
+  if (!host) {
+    throw new RetryableComputeWorkError(
+      "waiting for the VM's public address to mount /home",
+      new Date(Date.now() + 5_000),
+      "provisioning",
+    );
+  }
+  // the worker's heartbeat keeps the lease during the (bounded) mount wait;
+  // renewing here fails fast if it was lost meanwhile
+  await observeVmPhase(vm, "mount_home", async () =>
+    mountProviderComputeHomeVolume(vm, host, device),
+  );
+  await renewCurrentComputeWorkLease();
 }
 
 async function waitForVolumeAttachment(
@@ -2103,9 +2155,34 @@ async function reconcileVmSshAccess(vm: ComputeVmRow): Promise<void> {
   );
 }
 
+/** A ready VM's metadata: the observed runtime, no generation in progress,
+ * and no provision failures (its next failures count from zero). */
+export function readyVmMetadata(
+  metadata: ComputeVmRow["metadata"] | undefined,
+  runtime: ObservedRuntime,
+) {
+  const { provision_failures: _cleared, ...rest } = metadata ?? {};
+  return {
+    ...rest,
+    runtime: computeRuntimeMetadata(metadata?.runtime, runtime),
+    provider_generation_provisioning: false,
+  };
+}
+
 async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   const publicIp = runtime.public_ip;
   if (!publicIp) throw new Error("provider VM has no public IPv4 address");
+  if (
+    vm.home_volume_id &&
+    getManagedComputeProviderCapabilities(vm.provider).homeVolumeAttach ===
+      "after-create"
+  ) {
+    // idempotent: an attached volume reports its device again, and the
+    // mount script leaves a correctly mounted /home alone
+    const volume = await getComputeVolumeById(vm.home_volume_id);
+    if (!volume) throw new Error("managed VM home volume row is missing");
+    await attachAndMountHomeVolume(vm, volume, { public_ip: publicIp });
+  }
   try {
     await observeVmPhase(vm, "verify_bootstrap", async () =>
       waitForSsh(vm, publicIp),
@@ -2149,11 +2226,7 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   let next = await updateComputeVm(vm.id, {
     state: "ready",
     public_ip: publicIp,
-    metadata: {
-      ...(current.metadata ?? {}),
-      runtime: computeRuntimeMetadata(current.metadata?.runtime, runtime),
-      provider_generation_provisioning: false,
-    },
+    metadata: readyVmMetadata(current.metadata, runtime),
     ready_at: new Date(),
     stopped_at: null,
     error: null,
@@ -2187,7 +2260,96 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   await reconcileVmBilling(next!, "running");
 }
 
+export const PROVISION_FAILURE_LIMIT = 3;
+// Failures closer together than one reconcile pass count once, so a
+// provider blip of a few seconds cannot use up every attempt.
+export const PROVISION_FAILURE_SPACING_MS = 15_000;
+
+export function provisionFailureDecision(
+  previous: { count?: unknown; last_at?: unknown } | undefined,
+  now: number,
+): { count: number; counted: boolean; giveUp: boolean } {
+  const before = Number(previous?.count);
+  const count = Number.isInteger(before) && before > 0 ? before : 0;
+  const lastAt = Date.parse(`${previous?.last_at ?? ""}`);
+  if (
+    count > 0 &&
+    Number.isFinite(lastAt) &&
+    now - lastAt < PROVISION_FAILURE_SPACING_MS
+  ) {
+    return { count, counted: false, giveUp: false };
+  }
+  return {
+    count: count + 1,
+    counted: true,
+    giveUp: count + 1 >= PROVISION_FAILURE_LIMIT,
+  };
+}
+
+// A VM that cannot be provisioned is not retried forever at reconcile pace:
+// after PROVISION_FAILURE_LIMIT spaced, non-retryable failures it is stopped
+// with the error shown. The count resets when the VM becomes ready and when
+// the user starts it again. Retryable work, spot-capacity recovery and
+// ComputeCapacityError keep their own handling.
 async function provision(
+  vm: ComputeVmRow,
+  opts?: { providerConfirmedMissing?: boolean },
+) {
+  try {
+    return await provisionOnce(vm, opts);
+  } catch (err) {
+    // (a ComputeCapacityError never gets here: provisionOnce stops the VM)
+    if (
+      err instanceof RetryableComputeWorkError ||
+      err instanceof ComputeWorkLeaseLostError
+    ) {
+      throw err;
+    }
+    const current = (await getComputeVmById(vm.id)) ?? vm;
+    if (current.desired_state !== "running") throw err;
+    const decision = provisionFailureDecision(
+      current.metadata?.provision_failures,
+      Date.now(),
+    );
+    if (decision.counted) {
+      await setComputeVmProvisionFailures(vm.id, {
+        count: decision.count,
+        last_at: new Date().toISOString(),
+        last_error: `${err}`.slice(0, 500),
+      });
+    }
+    if (!decision.giveUp) throw err;
+    return await stopAfterProvisionFailures(current, err, decision.count);
+  }
+}
+
+async function stopAfterProvisionFailures(
+  vm: ComputeVmRow,
+  err: unknown,
+  attempts: number,
+) {
+  const error = `could not start after ${attempts} attempts: ${`${err}`.slice(0, 1000)}`;
+  logger.warn("managed compute VM could not be provisioned; stopping it", {
+    vm: vm.id.slice(0, 8),
+    provider: vm.provider,
+    attempts,
+    err: `${err}`.slice(0, 300),
+  });
+  await stopWithError(vm, error, "provision_failed");
+  await setComputeVmProvisionFailures(vm.id, null);
+  await appendComputeEvent({
+    vm,
+    actor_kind: "worker",
+    action: "provision_failed",
+    idempotency_key: `provision-failed:${vm.id}:${vm.instance_generation}:${Date.now()}`,
+    old_state: vm.state,
+    new_state: "stopped",
+    status: "failure",
+    details: { attempts, error },
+  });
+}
+
+async function provisionOnce(
   vm: ComputeVmRow,
   opts?: { providerConfirmedMissing?: boolean },
 ) {
@@ -2257,6 +2419,9 @@ async function provision(
     if (shouldRecoverSpotCapacityFailure(provisioning, err)) {
       return await recoverFromSpotCapacityFailure(provisioning, err);
     }
+    if (isComputeCapacityError(err)) {
+      return await stopForNoCapacity(provisioning, err);
+    }
     throw err;
   }
   const latest = await getComputeVmById(provisioning.id);
@@ -2318,7 +2483,12 @@ async function provision(
   }))!;
   await insertComputeInstance(starting);
   await reconcileVmBilling(starting, "running");
-  if (volume) {
+  // ("after-create" providers attach and mount /home in markReady)
+  if (
+    volume &&
+    getManagedComputeProviderCapabilities(starting.provider)
+      .homeVolumeAttach === "in-spec"
+  ) {
     const observedVolume = await waitForVolumeAttachment(volume, starting);
     await updateComputeVolume(volume.id, {
       attachment_state: "attached",
@@ -2337,6 +2507,12 @@ async function start(vm: ComputeVmRow) {
     return await remove(vm);
   }
   if (vm.desired_state === "stopped") return await reconcile(vm);
+  if (incompleteStopAttempts(vm)) {
+    // a new run; its next stop gets the full number of retries
+    await updateComputeVmProviderObservation(vm.id, {
+      incomplete_stop_attempts: 0,
+    });
+  }
   await refreshCourseVmForProvider(vm);
   if (runningVmWorkAlreadySatisfied(vm)) return;
   let observed = await inspectAndRecordProviderComputeVm(vm);
@@ -2446,6 +2622,47 @@ async function start(vm: ComputeVmRow) {
   }
 }
 
+/** The user-facing reason a VM could not start for lack of capacity. */
+export function noCapacityMessage(
+  vm: Pick<ComputeVmRow, "provider" | "region">,
+  err: Error,
+): string {
+  const anyMachine =
+    getManagedComputeProviderCapabilities(vm.provider).stoppedMachineChange ===
+    "any-machine-in-region";
+  return `${err.message}. Start it again later${
+    anyMachine ? `, or choose another machine type in ${vm.region}` : ""
+  }.`;
+}
+
+// No capacity: leave the VM stopped with a clear error, not a retry loop.
+// This deliberately overrides the user's desired "running": they decide
+// when to try again, or which other machine to choose.
+async function stopForNoCapacity(vm: ComputeVmRow, err: Error) {
+  await stopWithError(vm, noCapacityMessage(vm, err), "no_capacity");
+}
+
+// Leave a VM that could not start stopped, with the reason shown. This
+// deliberately overrides the desired "running": the user decides when to
+// try again.
+async function stopWithError(
+  vm: ComputeVmRow,
+  error: string,
+  terminalReason: string,
+) {
+  const next = (await updateComputeVm(vm.id, {
+    state: "stopped",
+    desired_state: "stopped",
+    stopped_at: vm.stopped_at ?? new Date(),
+    error,
+  }))!;
+  await updateComputeInstance(next, {
+    deleted: true,
+    terminal_reason: terminalReason,
+  });
+  if (!hasCourseVmFunding(next)) await reconcileVmBilling(next, "stopped");
+}
+
 async function recoverFromSpotCapacityFailure(vm: ComputeVmRow, err: unknown) {
   const decision = spotCapacityRecoveryDecision(vm);
   const next = (await updateComputeVm(vm.id, {
@@ -2469,6 +2686,7 @@ async function switchToOnDemand(vm: ComputeVmRow) {
   if (!vm.allow_on_demand_fallback) {
     throw new Error("Standard fallback is not authorized");
   }
+  assertStoppedVmChangeSupported(vm.provider, "pricing model");
   const policy =
     normalizeSpotRecoveryPolicy(vm.spot_recovery_policy) ??
     DEFAULT_SPOT_RECOVERY_POLICY;
@@ -2491,19 +2709,26 @@ async function switchToOnDemand(vm: ComputeVmRow) {
     },
     error: null,
   }))!;
+  await startAfterPricingChange(fallback);
+}
+
+// After a pricing change, an instance changed in place is started; otherwise
+// the instance was deleted and is provisioned again.
+async function startAfterPricingChange(vm: ComputeVmRow) {
   if (
-    !getManagedComputeProviderCapabilities(fallback.provider)
-      .pricingModelChangeInPlace
+    getManagedComputeProviderCapabilities(vm.provider).pricingModelChange ===
+    "in-place"
   ) {
-    await provision(fallback);
+    await start(vm);
   } else {
-    await start(fallback);
+    await provision(vm);
   }
 }
 
 async function probeAndReturnToSpot(vm: ComputeVmRow) {
   denyCourseVmMutation(vm, "Spot pricing switch");
   if (spotStandardHoldIsActive(spotState(vm))) return;
+  assertStoppedVmChangeSupported(vm.provider, "pricing model");
   const available = await probeProviderComputeSpot(vm);
   await renewCurrentComputeWorkLease();
   if (!available) {
@@ -2541,14 +2766,7 @@ async function probeAndReturnToSpot(vm: ComputeVmRow) {
     state: "starting",
     effective_pricing_model: "spot",
   }))!;
-  if (
-    !getManagedComputeProviderCapabilities(spot.provider)
-      .pricingModelChangeInPlace
-  ) {
-    await provision(spot);
-  } else {
-    await start(spot);
-  }
+  await startAfterPricingChange(spot);
 }
 
 export function computePostStopTransition(
@@ -2641,8 +2859,10 @@ async function remove(vm: ComputeVmRow) {
     state: "deleting",
     desired_state: "deleted",
   });
-  await stopProviderComputeVm(vm);
-  await renewCurrentComputeWorkLease();
+  if (getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete) {
+    await stopProviderComputeVm(vm);
+    await renewCurrentComputeWorkLease();
+  }
   vm = await syncVmProjectAccess((await getComputeVmById(vm.id)) ?? vm, false);
   await observeVmPhase(vm, "provider_delete", async () =>
     deleteProviderComputeVm(vm),
@@ -2687,6 +2907,16 @@ async function remove(vm: ComputeVmRow) {
   // Sponsored settlement is durable maintenance: payer outages must not turn
   // a confirmed provider deletion into failed resource work.
   if (!hasCourseVmFunding(next)) await closeVmBilling(next);
+  // The provider confirmed the deletion, so the VM's own key reaches
+  // nothing. A failure here is retried by the worker's startup sweep.
+  try {
+    await deleteComputeVmSshIdentity(vm.id);
+  } catch (err) {
+    logger.warn("could not delete a deleted VM's SSH identity", {
+      vm: vm.id.slice(0, 8),
+      err,
+    });
+  }
 }
 
 async function provisionVolume(volume: ComputeVolumeRow) {
@@ -2967,6 +3197,27 @@ async function reconcileRetainedVolume(volume: ComputeVolumeRow) {
   );
 }
 
+// The provider reports the instance stopped but not fully released (and so
+// still billed); stop it again, a bounded number of times.
+async function retryIncompleteStop(vm: ComputeVmRow) {
+  const decision = incompleteStopDecision(incompleteStopAttempts(vm));
+  if (decision.action === "give-up") {
+    if (vm.error !== decision.error) {
+      logger.warn("managed compute provider stop did not complete", {
+        vm: vm.id.slice(0, 8),
+        provider: vm.provider,
+        attempts: INCOMPLETE_STOP_RETRY_LIMIT,
+      });
+      await updateComputeVm(vm.id, { error: decision.error });
+    }
+    return;
+  }
+  await updateComputeVmProviderObservation(vm.id, {
+    incomplete_stop_attempts: decision.attempt,
+  });
+  await stop(vm);
+}
+
 async function reconcile(vm: ComputeVmRow) {
   if (
     (vm.expires_at && vm.expires_at.valueOf() <= Date.now()) ||
@@ -2979,6 +3230,18 @@ async function reconcile(vm: ComputeVmRow) {
     if (observed.status === "stopping") return;
     if (observed.status === "running" || observed.status === "starting") {
       return await stop(vm);
+    }
+    if (providerStopIncomplete(observed.instance)) {
+      return await retryIncompleteStop(vm);
+    }
+    if (incompleteStopAttempts(vm)) {
+      await updateComputeVmProviderObservation(vm.id, {
+        incomplete_stop_attempts: 0,
+      });
+    }
+    if (vm.error === INCOMPLETE_STOP_ERROR) {
+      // the provider finished the stop after all
+      vm = (await updateComputeVm(vm.id, { error: null })) ?? vm;
     }
     if (vm.public_address_id || vm.dns_record_id || vm.public_ip) {
       vm = await releaseVmNetwork(vm);
@@ -3317,6 +3580,23 @@ export async function handleComputeWork(row: ComputeWorkRow) {
 
 export const SPONSORED_RESOURCE_WRITER_PROTOCOL_VERSION = 1;
 
+// Key directories left by an exited process, and identities whose VM's
+// deletion was confirmed but whose row a failed delete left behind.
+async function sweepStaleComputeVmSshIdentities(): Promise<void> {
+  try {
+    const swept = await sweepComputeVmSshIdentityTempDirs();
+    const forgotten = await deleteSshIdentitiesOfDeletedComputeVms();
+    if (swept || forgotten) {
+      logger.info("removed stale managed VM SSH identities", {
+        temp_dirs: swept,
+        deleted_vm_identities: forgotten,
+      });
+    }
+  } catch (err) {
+    logger.warn("managed VM SSH identity sweep failed", { err });
+  }
+}
+
 export function startComputeVmWorker(
   opts: { interval_ms?: number; concurrency?: number } = {},
 ) {
@@ -3618,6 +3898,8 @@ export function startComputeVmWorker(
       running = false;
     }
   };
+  // Independent of the work loop: cleanup must never delay claiming work.
+  void sweepStaleComputeVmSshIdentities();
   void tick();
   const timer = setInterval(() => void tick(), intervalMs);
   // Keep each maintenance pass single-flight without consuming work slots or

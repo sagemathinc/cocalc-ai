@@ -49,6 +49,7 @@ import "./compute-usage-daily";
 import "./compute-vm-funding";
 import "./compute-vm-instances";
 import "./compute-vm-orphans";
+import "./compute-vm-ssh-identities";
 import "./compute-vm-project-access";
 import "./compute-vm-turn-grants";
 import "./compute-vms";

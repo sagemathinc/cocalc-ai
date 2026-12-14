@@ -31,6 +31,7 @@ jest.mock("./db", () => ({
   getComputeVmById: async () => vmRow,
   updateComputeVm: (...a: any[]) => (updateComputeVm as any)(...a),
   updateComputeVmProviderObservation: async () => undefined,
+  setComputeVmProvisionFailures: async () => undefined,
   insertComputeInstance: (...a: any[]) => (insertComputeInstance as any)(...a),
   updateComputeInstance: (...a: any[]) => (updateComputeInstance as any)(...a),
   appendComputeEvent: (...a: any[]) => (appendComputeEvent as any)(...a),
