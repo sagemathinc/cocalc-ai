@@ -445,9 +445,9 @@ monthly figure is an estimate based on continuous use, not a commitment or a
 fixed invoice. The Windows Server license is charged **only while the VM is
 running**; Spot discounts compute but not that license.
 
-The **Cost & usage** row shows the running rate, funding lane, explicit egress
-rate, and measured usage. Open it for the complete running and stopped price
-breakdowns. GCP public Internet egress costs **$0.10/GB**; the site pays it for
+The **Cost** column shows the current rate (per hour while running, per month
+while stopped) with the other rate beside it, plus egress where it is billed.
+Open it for the complete running and stopped price breakdowns. GCP public Internet egress costs **$0.10/GB**; the site pays it for
 site-funded VMs. Nebius currently costs **$0/GB**. Metering normally lags by
 about five minutes and the UI marks delayed data rather than treating it as
 current.
@@ -471,15 +471,16 @@ detached volume is permanent and destroys all data on it.
 
 ## Operate an existing VM
 
-The VM table shows operating system, provider, architecture, machine type, GPU,
-location, boot-disk size, capacity type, price, funding, egress, expiration, and
-current lifecycle state. In a project's VM page, each VM has **Connect** and
+The VM table shows each VM's hardware (GPUs, vCPUs, memory), machine type,
+provider, location, home volume, which projects can SSH to it, its lifecycle
+state with any auto-shutdown or error, and its current price. In a project's VM page, each VM has **Connect** and
 **Manage account VMs**. The second opens the account-wide **Virtual Machines**
 tab, which adds the other controls below. Use:
 
 - **Connect** for project SSH, CLI SSH, DNS, direct SSH, and Windows RDP;
 - **Stop** or **Start**, whichever the VM's state shows, to control compute
   without deleting the persistent disk;
+- **Manage > Project access** to choose which projects can SSH to the VM;
 - **Manage > Change machine type** after stopping a VM;
 - **Manage > Set deletion deadline**, shown as **Change deletion deadline**
   once a deadline is set, to add, change, or clear automatic deletion;

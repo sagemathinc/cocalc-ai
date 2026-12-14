@@ -15,15 +15,49 @@ import {
 import RemoteKernelTargets from "./remote-kernel-targets";
 import { Icon } from "@cocalc/frontend/components";
 import { KeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
+import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
 import {
+  FreshAuthModal,
+  useFreshAuthAction,
+} from "@cocalc/frontend/auth/fresh-auth";
+import {
+  kernelVmAlias,
+  listKernelVms,
+  startKernelVm,
   setupRemoteKernel,
   remoteSshTargets,
   probeRemoteKernel,
   suggestedEnvironment,
   isUnknownRemoteSshHost,
   type RemoteKernelProbe,
+  type RemoteKernelProgressEvent,
   type RemoteKernelSetup,
 } from "./remote-kernel-service";
+
+/** What setting up a remote kernel does, for the progress line. */
+export function remoteKernelSetupDescription(
+  host: string,
+  mode: string,
+  choice: string,
+  recipe?: string,
+): string {
+  if (mode === "existing" || choice.startsWith("/")) {
+    return `Registering the existing kernel on ${host}…`;
+  }
+  if (recipe === "pytorch-cu128") {
+    return `On ${host}: installing Python with PyTorch for CUDA 12.8 (a few GB; the first time takes about a minute), then registering the kernel…`;
+  }
+  return `On ${host}: installing a Python environment with Jupyter (the first time takes up to a minute), then registering the kernel…`;
+}
+
+const SSH_WAIT_MS = 4 * 60_000;
+
+/** SSH failures that a VM still coming up produces (worth waiting out). */
+export function isTransientSshError(error: string): boolean {
+  return /timed out|connection refused|no route to host|could not resolve hostname|connection closed|connection reset|network is unreachable|kex_exchange_identification|banner exchange/i.test(
+    error,
+  );
+}
 
 export default function RemoteKernel({
   project_id,
@@ -36,7 +70,32 @@ export default function RemoteKernel({
 }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  // what the running setup is doing, shown while it runs
+  const [setupTask, setSetupTask] = useState<{
+    started: number;
+    what: string;
+    steps?: RemoteKernelProgressEvent[];
+  }>();
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!setupTask) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [setupTask]);
   const [checking, setChecking] = useState(false);
+  const [vms, setVms] = useState<ComputeVm[]>([]);
+  // a VM this dialog is starting so it can be used
+  const [startingVm, setStartingVm] = useState<{
+    name: string;
+    started: number;
+    waitingForSsh?: boolean;
+  }>();
+  const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
+  useEffect(() => {
+    if (!startingVm) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [startingVm]);
   const [error, setError] = useState<string>();
   const [aliases, setAliases] = useState<string[]>([]);
   const [aliasWarning, setAliasWarning] = useState<string>();
@@ -61,6 +120,93 @@ export default function RemoteKernel({
       generation.current++;
     };
   }, [project_id]);
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    void listKernelVms(project_id)
+      .then((rows) => {
+        if (active) setVms(rows);
+      })
+      .catch(() => {
+        // the SSH field still works without the VM list
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, project_id]);
+  // Use a managed VM: start it first if needed, then connect to its alias.
+  // Its host key is trusted on first use, as the project's managed SSH config
+  // (StrictHostKeyChecking accept-new) already does for this alias.
+  async function connectVm(vm: ComputeVm) {
+    const current = ++generation.current;
+    const alias = kernelVmAlias(vm);
+    setError(undefined);
+    setHost(alias);
+    setProbe(undefined);
+    if (vm.state !== "ready") {
+      try {
+        const completed = await runFreshAuthAction(() => startKernelVm(vm));
+        if (!completed || current !== generation.current) return;
+        setNow(Date.now());
+        setStartingVm({ name: vm.name, started: Date.now() });
+        const deadline = Date.now() + 20 * 60_000;
+        for (;;) {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+          if (current !== generation.current) return;
+          const rows = await listKernelVms(project_id);
+          setVms(rows);
+          const latest = rows.find((row) => row.id === vm.id);
+          if (latest?.state === "ready") break;
+          if (
+            latest == null ||
+            latest.state === "failed" ||
+            (latest.state === "stopped" && latest.desired_state === "stopped")
+          ) {
+            throw Error(
+              latest?.error
+                ? `${vm.name} did not start: ${latest.error}`
+                : `${vm.name} did not start.`,
+            );
+          }
+          if (Date.now() > deadline) {
+            throw Error(`${vm.name} is taking unusually long to start.`);
+          }
+        }
+      } catch (err) {
+        if (current === generation.current)
+          setError(err instanceof Error ? err.message : String(err));
+        return;
+      } finally {
+        if (current === generation.current) setStartingVm(undefined);
+      }
+    }
+    if (current !== generation.current) return;
+    // A VM that just became ready may not answer SSH from the project yet
+    // (its address and the project's SSH config are being updated): wait for
+    // it rather than failing after the first timeout.
+    const deadline = Date.now() + SSH_WAIT_MS;
+    setStartingVm({ name: vm.name, started: Date.now(), waitingForSsh: true });
+    try {
+      for (;;) {
+        try {
+          await probeRemoteKernel(project_id, alias, undefined, true);
+          break;
+        } catch (err) {
+          if (
+            current !== generation.current ||
+            Date.now() > deadline ||
+            !isTransientSshError(`${err}`)
+          )
+            break; // connect() below reports it
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+        }
+      }
+    } finally {
+      if (current === generation.current) setStartingVm(undefined);
+    }
+    if (current !== generation.current) return;
+    await connect(alias, true);
+  }
   useEffect(() => {
     if (!open) return;
     let active = true;
@@ -153,17 +299,33 @@ export default function RemoteKernel({
           "GPU availability must be confirmed before preparing PyTorch.",
         );
       }
-      const name = await setupRemoteKernel(project_id, {
-        ...values,
-        host,
-        kernel:
-          mode !== "existing" && choice.startsWith("/") ? choice : undefined,
-        python: mode === "existing" ? values.python : undefined,
-        recipe:
-          mode === "existing" || choice.startsWith("/")
-            ? undefined
-            : values.recipe,
+      const recipe =
+        mode === "existing" || choice.startsWith("/")
+          ? undefined
+          : values.recipe;
+      setNow(Date.now());
+      setSetupTask({
+        started: Date.now(),
+        what: remoteKernelSetupDescription(host, mode, choice, recipe),
       });
+      const name = await setupRemoteKernel(
+        project_id,
+        {
+          ...values,
+          host,
+          kernel:
+            mode !== "existing" && choice.startsWith("/") ? choice : undefined,
+          python: mode === "existing" ? values.python : undefined,
+          recipe:
+            mode === "existing" || choice.startsWith("/")
+              ? undefined
+              : values.recipe,
+        },
+        (steps) => {
+          if (current === generation.current)
+            setSetupTask((task) => (task ? { ...task, steps } : task));
+        },
+      );
       if (current !== generation.current) return;
       await onRegistered(name);
       if (current !== generation.current) return;
@@ -172,7 +334,10 @@ export default function RemoteKernel({
       if (current === generation.current)
         setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (current === generation.current) setBusy(false);
+      if (current === generation.current) {
+        setBusy(false);
+        setSetupTask(undefined);
+      }
     }
   }
   return (
@@ -227,7 +392,63 @@ export default function RemoteKernel({
                 showIcon
               />
             )}
-            <label htmlFor={`${formId}-host`}>SSH destination or alias</label>
+            {vms.length > 0 && (
+              <section aria-label="Your VMs" style={{ marginBottom: 16 }}>
+                <div style={{ marginBottom: 8 }}>Run the kernel on your VM</div>
+                {vms.map((vm) => {
+                  const ready = vm.state === "ready";
+                  const gpu =
+                    vm.gpu_count > 0 && vm.gpu_type
+                      ? `${vm.gpu_count}× ${vm.gpu_type}`
+                      : "CPU only";
+                  return (
+                    <div
+                      key={vm.id}
+                      style={{
+                        alignItems: "center",
+                        display: "flex",
+                        gap: 8,
+                        justifyContent: "space-between",
+                        marginBottom: 6,
+                      }}
+                    >
+                      <span>
+                        <strong>{vm.name}</strong> · {gpu} ·{" "}
+                        {ready ? "running" : vm.state}
+                      </span>
+                      <Button
+                        size="small"
+                        type={
+                          host === kernelVmAlias(vm) ? "primary" : "default"
+                        }
+                        disabled={busy || checking || !!startingVm}
+                        loading={startingVm?.name === vm.name}
+                        onClick={() => void connectVm(vm)}
+                        aria-label={
+                          ready ? `Use ${vm.name}` : `Start and use ${vm.name}`
+                        }
+                      >
+                        {ready ? "Use" : "Start and use"}
+                      </Button>
+                    </div>
+                  );
+                })}
+                {startingVm && (
+                  <div role="status" aria-live="polite">
+                    {startingVm.waitingForSsh
+                      ? `Waiting for SSH on ${startingVm.name} (a VM that just started can take a minute or two) · `
+                      : `Starting ${startingVm.name} (usually about 2 minutes) · `}
+                    {Math.max(0, Math.round((now - startingVm.started) / 1000))}{" "}
+                    s elapsed
+                  </div>
+                )}
+              </section>
+            )}
+            <label htmlFor={`${formId}-host`}>
+              {vms.length > 0
+                ? "Or an SSH destination or alias"
+                : "SSH destination or alias"}
+            </label>
             <div
               style={{
                 display: "flex",
@@ -474,7 +695,48 @@ export default function RemoteKernel({
                     </Button>
                   </div>
                   <div role="status" aria-live="polite">
-                    {busy ? "Preparing and registering remote kernel..." : null}
+                    {busy && setupTask ? (
+                      <div style={{ marginBottom: 12 }}>
+                        {setupTask.steps?.length ? (
+                          <ol
+                            aria-label="Setup steps"
+                            style={{
+                              margin: "0 0 4px",
+                              paddingInlineStart: 20,
+                            }}
+                          >
+                            {setupTask.steps.map((step, index) => {
+                              const last =
+                                index === setupTask.steps!.length - 1;
+                              return (
+                                <li
+                                  key={`${step.step}-${index}`}
+                                  aria-current={last ? "step" : undefined}
+                                  style={{
+                                    fontWeight: last ? 600 : undefined,
+                                    opacity: last ? 1 : 0.7,
+                                  }}
+                                >
+                                  {step.message}
+                                  {last ? "…" : " ✓"}
+                                </li>
+                              );
+                            })}
+                          </ol>
+                        ) : (
+                          <div>{setupTask.what}</div>
+                        )}
+                        <div style={{ opacity: 0.75 }}>
+                          {Math.max(
+                            0,
+                            Math.round((now - setupTask.started) / 1000),
+                          )}{" "}
+                          s elapsed
+                        </div>
+                      </div>
+                    ) : busy ? (
+                      "Preparing and registering remote kernel..."
+                    ) : null}
                   </div>
                   <Button
                     type="primary"
@@ -490,6 +752,7 @@ export default function RemoteKernel({
           </div>
         </KeyboardBoundary>
       </Modal>
+      <FreshAuthModal {...freshAuthModalProps} />
     </>
   );
 }

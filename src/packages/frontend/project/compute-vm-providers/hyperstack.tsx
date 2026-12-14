@@ -74,11 +74,18 @@ export function hyperstackMachineLabel(m: HyperstackCatalogMachine): string {
   return `${m.name} · ${gpu}${m.cpu} vCPU · ${m.ram_gb} GB RAM · ${m.disk_gb} GB boot disk · ${hyperstackStockLabel(m)} · ${money(m.customer_usd_per_hour)}/hour`;
 }
 
+/** "1× RTX-A6000 · 8 vCPU · 8 GB RAM · 100 GB boot disk · in stock" */
+export function hyperstackMachineSpecs(m: HyperstackCatalogMachine): string {
+  const gpu = m.gpu_count > 0 ? `${m.gpu_count}× ${m.gpu_type} · ` : "";
+  return `${gpu}${m.cpu} vCPU · ${m.ram_gb} GB RAM · ${m.disk_gb} GB boot disk · ${hyperstackStockLabel(m)}`;
+}
+
 function machineOption(m: HyperstackCatalogMachine): HostFieldOption {
   return {
     value: m.name,
     label: hyperstackMachineLabel(m),
     mainLabel: m.name,
+    subLabel: hyperstackMachineSpecs(m),
     priceLabel: `${money(m.customer_usd_per_hour)}/hour`,
     hourlyRate: m.customer_usd_per_hour,
     stateLabel: m.in_stock ? undefined : "none in stock",
@@ -144,6 +151,27 @@ export function HyperstackCapacityPicker({
     selection.region && selection.machine_type
       ? `${selection.region}/${selection.machine_type}`
       : undefined;
+  const option = (m: HyperstackCatalogMachine) => ({
+    value: `${m.region}/${m.name}`,
+    label: `${m.region}: ${hyperstackMachineLabel(m)}`,
+    disabled: !m.in_stock,
+    machine: m,
+  });
+  const byPrice = [...machines].sort(
+    (a, b) =>
+      Number(!a.in_stock) - Number(!b.in_stock) ||
+      a.customer_usd_per_hour - b.customer_usd_per_hour,
+  );
+  const groups = [
+    {
+      label: "GPU machines",
+      options: byPrice.filter((m) => m.gpu_count > 0).map(option),
+    },
+    {
+      label: "CPU-only machines",
+      options: byPrice.filter((m) => m.gpu_count === 0).map(option),
+    },
+  ].filter((group) => group.options.length > 0);
   return (
     <Select
       aria-label="Hyperstack machine"
@@ -152,11 +180,35 @@ export function HyperstackCapacityPicker({
       value={value}
       placeholder="Choose a machine"
       optionFilterProp="label"
-      options={machines.map((m) => ({
-        value: `${m.region}/${m.name}`,
-        label: `${m.region}: ${hyperstackMachineLabel(m)}`,
-        disabled: !m.in_stock,
-      }))}
+      options={groups}
+      optionRender={(entry: any) => {
+        const m = entry.data?.machine as HyperstackCatalogMachine | undefined;
+        if (!m) return entry.label;
+        return (
+          <div
+            style={{
+              alignItems: "center",
+              display: "flex",
+              gap: 16,
+              justifyContent: "space-between",
+            }}
+          >
+            <div
+              style={{ display: "flex", flexDirection: "column", minWidth: 0 }}
+            >
+              <span>
+                {m.name} <Text type="secondary">· {m.region}</Text>
+              </span>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {hyperstackMachineSpecs(m)}
+              </Text>
+            </div>
+            <span style={{ whiteSpace: "nowrap" }}>
+              {money(m.customer_usd_per_hour)}/hour
+            </span>
+          </div>
+        );
+      }}
       onChange={(key: string) => {
         const m = machines.find((x) => `${x.region}/${x.name}` === key);
         if (!m) return;
