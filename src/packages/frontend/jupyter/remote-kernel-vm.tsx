@@ -310,8 +310,21 @@ export default function RemoteKernelVm({
       : state === "starting" || state === "stopping"
         ? "not ready"
         : undefined;
+  // Only a run that starts while this is shown counts: a kernel state saved
+  // as "busy" (e.g. a cell that the VM's stop cut off) is not a new run, and
+  // opening the notebook must not pop up a dialog.
+  const newRunRequested = useRef(false);
+  const previousRunRequested = useRef(runRequested);
+  useEffect(() => {
+    if (runRequested && !previousRunRequested.current) {
+      newRunRequested.current = true;
+    }
+    if (!runRequested) newRunRequested.current = false;
+    previousRunRequested.current = runRequested;
+  }, [runRequested]);
   useEffect(() => {
     if (!vm || !runRequested || !dialogKind) return;
+    if (!newRunRequested.current) return;
     if (waiting.current.length > 0) return; // the gate's dialog covers it
     if (dismissed.current.has(dialogKind)) return;
     setAskToStart(true);

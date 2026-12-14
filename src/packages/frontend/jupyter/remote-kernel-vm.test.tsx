@@ -120,6 +120,18 @@ it("offers Stop for a running VM and nothing for a local kernel", async () => {
   expect(listKernelVms).toHaveBeenCalledTimes(calls);
 });
 
+/** render, then request a run (as when a cell is run in the notebook) */
+async function renderThenRun(props: {
+  project_id: string;
+  kernel: string;
+  actions?: any;
+}) {
+  const view = render(<RemoteKernelVm {...props} />);
+  await screen.findByText(/^VM (stopped|running|starting|stopping)/);
+  view.rerender(<RemoteKernelVm {...props} runRequested />);
+  return view;
+}
+
 function kernelActions(order: string[] = []) {
   return {
     halt: jest.fn(async () => {
@@ -186,14 +198,7 @@ it("starts the VM from that dialog", async () => {
   const user = userEvent.setup();
   (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
   const actions = kernelActions();
-  render(
-    <RemoteKernelVm
-      project_id="p"
-      kernel="reflect-hs2"
-      actions={actions}
-      runRequested
-    />,
-  );
+  await renderThenRun({ project_id: "p", kernel: "reflect-hs2", actions });
   await user.click(await screen.findByRole("button", { name: "Start hs2" }));
   await waitFor(() => expect(startKernelVm).toHaveBeenCalled());
 });
@@ -235,7 +240,7 @@ it("resets the kernel when the VM comes up and offers the dialog again after the
     (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
     const actions = kernelActions();
     const props = { project_id: "p", kernel: "reflect-hs2", actions };
-    const { rerender } = render(<RemoteKernelVm {...props} runRequested />);
+    const { rerender } = await renderThenRun(props);
     await user.click(await screen.findByRole("button", { name: "Start hs2" }));
     await waitFor(() => expect(startKernelVm).toHaveBeenCalled());
     // the read right after the start can still say "stopped"
@@ -282,7 +287,7 @@ it("does not ask to start a VM the user just stopped from here, even if a cell w
   (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
   const actions = kernelActions();
   const props = { project_id: "p", kernel: "reflect-hs2", actions };
-  const { rerender } = render(<RemoteKernelVm {...props} runRequested />);
+  const { rerender } = await renderThenRun(props);
   await user.click(await screen.findByRole("button", { name: "Stop VM" }));
   const confirm = await screen.findAllByRole("button", { name: "Stop VM" });
   (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
@@ -300,14 +305,7 @@ it("says to run the cell again once a starting VM is running", async () => {
     { ...vm("starting"), desired_state: "running" },
   ]);
   const actions = kernelActions();
-  render(
-    <RemoteKernelVm
-      project_id="p"
-      kernel="reflect-hs2"
-      actions={actions}
-      runRequested
-    />,
-  );
+  await renderThenRun({ project_id: "p", kernel: "reflect-hs2", actions });
   const dialog = await screen.findByRole("dialog", {
     name: "hs2 is starting",
   });
@@ -350,14 +348,7 @@ it("a start from the stopped dialog does not then ask about the same run while s
   const user = userEvent.setup();
   (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
   const actions = kernelActions();
-  render(
-    <RemoteKernelVm
-      project_id="p"
-      kernel="reflect-hs2"
-      actions={actions}
-      runRequested
-    />,
-  );
+  await renderThenRun({ project_id: "p", kernel: "reflect-hs2", actions });
   const startButton = await screen.findByRole("button", { name: "Start hs2" });
   (listKernelVms as jest.Mock).mockResolvedValue([
     { ...vm("starting"), desired_state: "running" },
@@ -611,4 +602,21 @@ it("(control) shows no auto-stop for a stopped VM", async () => {
   await screen.findByText("VM stopped");
   expect(screen.queryByText(/stops in/)).toBeNull();
   expect(screen.queryByRole("button", { name: /1 hour longer/ })).toBeNull();
+});
+
+it("does not pop up the stopped-VM dialog for a run state saved before the notebook opened", async () => {
+  (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
+  const actions = kernelActions();
+  // e.g. the kernel still marked busy by a cell the VM's stop cut off
+  render(
+    <RemoteKernelVm
+      project_id="p"
+      kernel="reflect-hs2"
+      actions={actions}
+      runRequested
+    />,
+  );
+  await screen.findByText("VM stopped");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(screen.queryByRole("dialog", { name: "hs2 is stopped" })).toBeNull();
 });
