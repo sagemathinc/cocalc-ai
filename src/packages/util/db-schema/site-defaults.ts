@@ -175,7 +175,6 @@ export type SiteSettingsKeys =
   | "crm_outreach_read_receipts_ticket_field_ids"
   | "crm_outreach_read_receipts_integration_id"
   | "project_hosts_google-cloud_enabled"
-  | "project_hosts_hyperstack_enabled"
   | "project_hosts_lambda_enabled"
   | "project_hosts_local_enabled"
   | "project_hosts_self_host_alpha_enabled"
@@ -1821,17 +1820,6 @@ export const site_settings_conf: SiteSettings = {
     tags: ["Project Hosts", "Cloud"],
     group: "Compute / Project Hosts",
     subgroup: "Enable Providers",
-  },
-  project_hosts_hyperstack_enabled: {
-    name: "Enable Project Hosts - Hyperstack (Experimental)",
-    desc: "Whether or not to include Hyperstack cloud project hosts. Experimental: this provider has not been actively tested recently and may be broken. You must also configure credentials below.",
-    default: "no",
-    valid: only_booleans,
-    to_val: to_bool,
-    tags: ["Project Hosts", "Cloud", "Hyperstack"],
-    group: "Compute / Project Hosts",
-    subgroup: "Enable Providers",
-    hidden: true,
   },
   project_hosts_lambda_enabled: {
     name: "Enable Project Hosts - Lambda Cloud (Experimental)",
