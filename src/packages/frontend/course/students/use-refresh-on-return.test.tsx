@@ -3,6 +3,8 @@
 import { act, render } from "@testing-library/react";
 import { useRefreshOnReturn } from "./use-refresh-on-return";
 
+let noteRefreshed: () => void = () => {};
+
 function Harness({
   enabled,
   refresh,
@@ -10,7 +12,7 @@ function Harness({
   enabled: boolean;
   refresh: () => void;
 }) {
-  useRefreshOnReturn({ enabled, refresh, minMs: 60_000 });
+  ({ noteRefreshed } = useRefreshOnReturn({ enabled, refresh, minMs: 60_000 }));
   return null;
 }
 
@@ -54,4 +56,14 @@ describe("useRefreshOnReturn", () => {
     expect(refresh).not.toHaveBeenCalled();
     visibility.mockRestore();
   });
+});
+
+it("a fetch that just ran (e.g. on mount) suppresses the next return refetch", () => {
+  const refresh = jest.fn();
+  render(<Harness enabled refresh={refresh} />);
+  noteRefreshed();
+  act(() => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(refresh).not.toHaveBeenCalled();
 });

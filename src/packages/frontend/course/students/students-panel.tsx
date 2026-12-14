@@ -31,6 +31,8 @@ import {
 } from "../membership-packages";
 import { getCoursePaymentOverview } from "../payment-api";
 import { useRefreshOnReturn } from "./use-refresh-on-return";
+import { useLatestRequest } from "./use-latest-request";
+import { PaymentRefreshButton } from "./payment-refresh-button";
 import {
   AssignmentsMap,
   IsGradingMap,
@@ -148,15 +150,28 @@ export function StudentsPanel({
   const studentProjectIdsKey = studentProjectIds.join(",");
   const runQuotaVersion = useProjectRunQuotaPrefetch(studentProjectIds);
 
-  const [refreshingPayment, setRefreshingPayment] = useState(false);
+  // Payment status also changes outside this course file: a student buys a
+  // membership, or gets a seat from a team package or a site license.  Check
+  // again when the instructor comes back to this tab.
+  const { noteRefreshed } = useRefreshOnReturn({
+    enabled: paymentEnabled,
+    refresh: () => refreshCoursePaymentOverview(),
+    minMs: PAYMENT_REFRESH_MIN_MS,
+    deps: [project_id, studentProjectIdsKey],
+  });
+  // fetches can overlap (mount, student changes, focus, the button)
+  const paymentRequests = useLatestRequest();
+
   async function refreshCoursePaymentOverview() {
     noteRefreshed();
+    const request = paymentRequests.begin();
     try {
-      setCoursePaymentError("");
       const overview = await getCoursePaymentOverview({
         course_project_id: project_id,
         student_project_ids: studentProjectIds,
       });
+      if (!paymentRequests.isLatest(request)) return;
+      setCoursePaymentError("");
       setCoursePaymentOverview(overview);
       if (overview.package_errors.length > 0) {
         setCoursePaymentError(
@@ -164,6 +179,7 @@ export function StudentsPanel({
         );
       }
     } catch (err) {
+      if (!paymentRequests.isLatest(request)) return;
       setCoursePaymentError(`${err}`);
     }
   }
@@ -183,25 +199,6 @@ export function StudentsPanel({
     }
     refreshCoursePaymentOverview();
   }, [paymentEnabled, project_id, studentProjectIdsKey]);
-
-  // Payment status also changes outside this course file: a student buys a
-  // membership, or gets a seat from a team package or a site license.  Check
-  // again when the instructor comes back to this tab.
-  const { noteRefreshed } = useRefreshOnReturn({
-    enabled: paymentEnabled,
-    refresh: refreshCoursePaymentOverview,
-    minMs: PAYMENT_REFRESH_MIN_MS,
-    deps: [project_id, studentProjectIdsKey],
-  });
-
-  async function refreshPaymentNow() {
-    setRefreshingPayment(true);
-    try {
-      await refreshCoursePaymentOverview();
-    } finally {
-      setRefreshingPayment(false);
-    }
-  }
 
   const coursePackages = useMemo(
     () => coursePaymentOverview?.packages ?? [],
@@ -407,15 +404,7 @@ export function StudentsPanel({
           {paymentEnabled && (
             <Col md={4}>
               Paid seat{" "}
-              <Button
-                size="small"
-                type="text"
-                aria-label="Refresh payment status"
-                title="Refresh payment status"
-                loading={refreshingPayment}
-                icon={<Icon name="refresh" />}
-                onClick={() => void refreshPaymentNow()}
-              />
+              <PaymentRefreshButton refresh={refreshCoursePaymentOverview} />
             </Col>
           )}
           <Col md={3}>{render_sort_link("hosting", projectStatus)}</Col>
