@@ -122,10 +122,7 @@ export async function sendUpcomingRenewalNotifications({
   limit = Number.POSITIVE_INFINITY,
 }: { limit?: number } = {}) {
   logger.debug("sendUpcomingRenewalNotifications");
-  const { support_account_id: from_id, site_name } = await getServerSettings();
-  if (from_id == null) {
-    throw Error("configure the support account_id in admin settings.");
-  }
+  const { site_name } = await getServerSettings();
 
   // Find each subscription that has status not 'canceled' and current_period_end
   // is within the next 7 days.
@@ -202,7 +199,11 @@ You can also cancel or change your subscription:
 
     logger.debug("sendUpcomingRenewalNotifications to ", name);
     //console.log(subject, "\n", body);
-    await send({ to_ids: [account_id], from_id, subject, body });
+    // No from_id: that makes it a system notice (sent as the support
+    // account), which is also delivered as a notification and emailed.  A
+    // message with an explicit from_id is a plain inbox message only, so
+    // renewal reminders never reached anyone's email.
+    await send({ to_ids: [account_id], subject, body });
     await pool.query(
       "UPDATE subscriptions SET renewal_email=NOW() WHERE id=$1",
       [id],
