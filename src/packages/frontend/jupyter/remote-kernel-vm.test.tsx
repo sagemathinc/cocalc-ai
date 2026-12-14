@@ -372,10 +372,12 @@ describe("the run gate", () => {
   function gated(initial: any) {
     (listKernelVms as jest.Mock).mockResolvedValue([initial]);
     let gate: ((kernel: string) => Promise<boolean>) | undefined;
+    let explained: ((kernel: string) => Promise<boolean>) | undefined;
     const actions = {
       ...kernelActions(),
-      setRunGate: jest.fn((g) => {
+      setRunGate: jest.fn((g, e) => {
         gate = g;
+        explained = e;
         return () => {
           if (gate === g) gate = undefined;
         };
@@ -384,7 +386,12 @@ describe("the run gate", () => {
     const view = render(
       <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />,
     );
-    return { actions, view, run: (kernel = "reflect-hs2") => gate!(kernel) };
+    return {
+      actions,
+      view,
+      run: (kernel = "reflect-hs2") => gate!(kernel),
+      explains: (kernel = "reflect-hs2") => explained!(kernel),
+    };
   }
 
   it("lets runs through at once while the VM runs, and for other kernels", async () => {
@@ -552,6 +559,19 @@ describe("the run gate", () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it("explains a failed run when the VM turns out to have stopped", async () => {
+    const { explains } = gated(vm("ready"));
+    await screen.findByText(/VM running/);
+    // (control) still running: a real error, shown as usual
+    await expect(explains()).resolves.toBe(false);
+    await expect(explains("python3")).resolves.toBe(false);
+    // stopped meanwhile, before the regular refresh noticed
+    (listKernelVms as jest.Mock).mockResolvedValue([
+      { ...vm("stopping"), desired_state: "stopped" },
+    ]);
+    await expect(explains()).resolves.toBe(true);
   });
 });
 

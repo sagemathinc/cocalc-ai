@@ -67,8 +67,12 @@ export interface RemoteKernelVmActions {
   show_select_kernel: (reason: "bad kernel" | "user request") => Promise<void>;
   /** "" clears the notebook's kernel error banner */
   set_kernel_error?: (error: string) => void;
-  /** hold cell runs until the gate resolves (true: run, false: drop) */
-  setRunGate?: (gate: (kernel: string) => Promise<boolean>) => () => void;
+  /** hold cell runs until the gate resolves (true: run, false: drop);
+   * errorExplained: a failed run needs no generic error message */
+  setRunGate?: (
+    gate: (kernel: string) => Promise<boolean>,
+    errorExplained?: (kernel: string) => Promise<boolean>,
+  ) => () => void;
 }
 
 /** The VM a reflect kernel runs on, if its host is a managed VM's alias. */
@@ -182,21 +186,43 @@ export default function RemoteKernelVm({
   // The gate: a run on this kernel while its VM is not running waits for it.
   useEffect(() => {
     if (!remote || !actions?.setRunGate) return;
-    const removeGate = actions.setRunGate(async (runKernel) => {
-      if (runKernel !== kernel) return true;
-      const deadline = Date.now() + FIRST_LOAD_WAIT_MS;
-      while (!latest.current.loaded && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 200));
-      }
-      const { vm, state, connecting } = latest.current;
-      if (!vm || (state === "running" && !connecting)) return true;
-      return await new Promise<boolean>((resolve) => {
-        waiting.current.push(resolve);
-        setWaitingRuns(waiting.current.length);
-        // a VM that is already starting needs nothing from the user
-        if (state !== "starting" && state !== "running") setAskToStart(true);
-      });
-    });
+    const removeGate = actions.setRunGate(
+      async (runKernel) => {
+        if (runKernel !== kernel) return true;
+        const deadline = Date.now() + FIRST_LOAD_WAIT_MS;
+        while (!latest.current.loaded && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+        const { vm, state, connecting } = latest.current;
+        if (!vm || (state === "running" && !connecting)) return true;
+        return await new Promise<boolean>((resolve) => {
+          waiting.current.push(resolve);
+          setWaitingRuns(waiting.current.length);
+          // a VM that is already starting needs nothing from the user
+          if (state !== "starting" && state !== "running") setAskToStart(true);
+        });
+      },
+      async (runKernel) => {
+        // A run that failed because the VM stopped (or is not reachable yet)
+        // is explained here (the chip and its dialog), not by the raw SSH
+        // errors. Look now: the regular refresh may not have seen it yet.
+        if (runKernel !== kernel) return false;
+        if (latest.current.state !== "running" || latest.current.connecting)
+          return true;
+        try {
+          const [found, vms] = await Promise.all([
+            listRemoteKernelTargets(project_id!),
+            listKernelVms(project_id!),
+          ]);
+          const current = vmForRemoteKernel(kernel, found, vms);
+          if (!current) return false;
+          setRefresh((n) => n + 1);
+          return remoteKernelVmState(current) !== "running";
+        } catch {
+          return false;
+        }
+      },
+    );
     return () => {
       removeGate();
       releaseRuns(false);

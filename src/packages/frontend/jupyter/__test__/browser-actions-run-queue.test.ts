@@ -160,4 +160,24 @@ describe("JupyterActions run queue cleanup", () => {
     await actions.runCells(["a"]);
     expect(actions.getJupyterClient).toHaveBeenCalled();
   });
+
+  it("leaves a failed run's error to the gate's owner when it explains it", async () => {
+    for (const explained of [true, false]) {
+      const { actions } = gateActions();
+      actions.markKernelBusyForLocalRun = jest.fn();
+      actions.getJupyterClient = jest.fn(async () => ({
+        socket: { state: "ready" },
+        run: async () => {
+          throw Error("Kernel last terminated by signal SIGKILL");
+        },
+      }));
+      actions.set_error = jest.fn();
+      const errorExplained = jest.fn(async () => explained);
+      actions.setRunGate(async () => true, errorExplained);
+      await actions.runCells(["a"]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(errorExplained).toHaveBeenCalled();
+      expect(actions.set_error).toHaveBeenCalledTimes(explained ? 0 : 1);
+    }
+  });
 });
