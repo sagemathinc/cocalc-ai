@@ -306,3 +306,20 @@ it("(control) does not reset the kernel of a VM that was already running", async
   expect(actions.halt).not.toHaveBeenCalled();
   expect(actions.set_kernel_error).not.toHaveBeenCalled();
 });
+
+it("does not ask to start a VM the user just stopped from here, even if a cell was running", async () => {
+  const user = userEvent.setup();
+  (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+  const actions = kernelActions();
+  const props = { project_id: "p", kernel: "reflect-hs2", actions };
+  const { rerender } = render(<RemoteKernelVm {...props} runRequested />);
+  await user.click(await screen.findByRole("button", { name: "Stop VM" }));
+  const confirm = await screen.findAllByRole("button", { name: "Stop VM" });
+  (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
+  await user.click(confirm[confirm.length - 1]);
+  await screen.findByText("VM stopped");
+  expect(actions.set_kernel_error).toHaveBeenCalledWith("");
+  rerender(<RemoteKernelVm {...props} runRequested />);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(screen.queryByRole("dialog", { name: "hs2 is stopped" })).toBeNull();
+});
