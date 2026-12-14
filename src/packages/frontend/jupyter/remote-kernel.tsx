@@ -437,7 +437,7 @@ export default function RemoteKernel({
                   <div role="status" aria-live="polite">
                     {startingVm.waitingForSsh
                       ? `Waiting for SSH on ${startingVm.name} (a VM that just started can take a minute or two) · `
-                      : `Starting ${startingVm.name} (usually about 2 minutes; stopped GPU VMs get a new server each start) · `}
+                      : `Starting ${startingVm.name} (usually about 2 minutes) · `}
                     {Math.max(0, Math.round((now - startingVm.started) / 1000))}{" "}
                     s elapsed
                   </div>
