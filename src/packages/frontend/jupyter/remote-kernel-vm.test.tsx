@@ -604,7 +604,9 @@ it("shows when a running VM stops by itself and keeps it running an hour longer"
     },
   ]);
   render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
-  expect(await screen.findByText("auto-stop in 8 min")).toBeInTheDocument();
+  expect(
+    await screen.findByText("VM running · stops in 8 min"),
+  ).toBeInTheDocument();
   await user.click(
     screen.getByRole("button", { name: "Keep hs2 running 1 hour longer" }),
   );
@@ -624,6 +626,6 @@ it("(control) shows no auto-stop for a stopped VM", async () => {
   ]);
   render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
   await screen.findByText("VM stopped");
-  expect(screen.queryByText(/auto-stop/)).toBeNull();
+  expect(screen.queryByText(/stops in/)).toBeNull();
   expect(screen.queryByRole("button", { name: /1 hour longer/ })).toBeNull();
 });
