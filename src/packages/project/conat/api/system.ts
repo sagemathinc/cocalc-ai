@@ -227,7 +227,7 @@ async function syncManagedVmSshConfigImpl(opts: {
   stopped?: boolean;
   /** SSH port at hostname, if not 22 (e.g. a RunPod pod's mapped port) */
   port?: number;
-}): Promise<{ alias: string; changed: boolean }> {
+}): Promise<{ alias: string; changed: boolean; port?: number }> {
   const sshDir = processPath(".ssh");
   const configPath = processPath(".ssh/config");
   await mkdir(sshDir, { recursive: true, mode: 0o700 });
@@ -237,12 +237,22 @@ async function syncManagedVmSshConfigImpl(opts: {
     throw err;
   });
   const next = updateManagedVmSshConfig({ ...opts, content: current });
-  if (next.content === current) return { alias: next.alias, changed: false };
+  // the port written (a project before port support returns none, and the
+  // server tells the user to restart it)
+  const port = sshConfigPort(opts.port);
+  if (next.content === current) {
+    return { alias: next.alias, changed: false, port };
+  }
   const tempPath = `${configPath}.cocalc-vm-${process.pid}-${Date.now()}`;
   await writeFile(tempPath, next.content, { mode: 0o600 });
   await rename(tempPath, configPath);
   await chmod(configPath, 0o600);
-  return { alias: next.alias, changed: true };
+  return { alias: next.alias, changed: true, port };
+}
+
+function sshConfigPort(port: unknown): number | undefined {
+  const p = Number(port);
+  return Number.isInteger(p) && p > 0 && p < 65536 && p !== 22 ? p : undefined;
 }
 
 export async function syncManagedVmSshConfig(opts: {
@@ -253,7 +263,7 @@ export async function syncManagedVmSshConfig(opts: {
   stopped?: boolean;
   /** SSH port at hostname, if not 22 (e.g. a RunPod pod's mapped port) */
   port?: number;
-}): Promise<{ alias: string; changed: boolean }> {
+}): Promise<{ alias: string; changed: boolean; port?: number }> {
   const mutation = managedVmSshConfigMutation
     .catch(() => undefined)
     .then(() => syncManagedVmSshConfigImpl(opts));

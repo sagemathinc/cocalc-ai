@@ -2246,7 +2246,16 @@ export function readyVmMetadata(
 
 async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   const publicIp = runtime.public_ip;
-  if (!publicIp) throw new Error("provider VM has no public IPv4 address");
+  if (!publicIp) {
+    // The provider reported the VM running before its address (or, on
+    // RunPod, the pod's SSH endpoint) was published, or a separate read saw
+    // it first: not a failure, just not ready yet.
+    throw new RetryableComputeWorkError(
+      "the VM is running, but its public address is not published yet",
+      new Date(Date.now() + 5_000),
+      "provisioning",
+    );
+  }
   const sshPort = runtime.public_ssh_port ?? undefined;
   if (
     vm.home_volume_id &&

@@ -117,5 +117,6 @@ export interface System {
     stopped?: boolean;
     /** SSH port at hostname, if not 22 */
     port?: number;
-  }) => Promise<{ alias: string; changed: boolean }>;
+    /** port: the one written (absent from projects before port support) */
+  }) => Promise<{ alias: string; changed: boolean; port?: number }>;
 }

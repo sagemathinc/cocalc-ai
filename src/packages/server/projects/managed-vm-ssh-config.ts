@@ -101,6 +101,21 @@ export async function getManagedVmProjectSshPublicKey(opts: {
   }
 }
 
+/** A project started before SSH entries had ports ignores the port, and
+ * its entry would point at port 22, where nothing answers: say so. */
+export function assertManagedVmSshPortWritten(
+  opts: { enabled: boolean; stopped?: boolean; port?: number },
+  result: { port?: number },
+): void {
+  if (!opts.enabled || opts.stopped) return;
+  if (opts.port == null || opts.port === 22) return;
+  if (result.port !== opts.port) {
+    throw new Error(
+      "this project runs an older version that can't connect to this VM: restart the project, then try again",
+    );
+  }
+}
+
 export async function syncManagedVmProjectSshConfig(opts: {
   account_id: string;
   project_id: string;
@@ -114,7 +129,7 @@ export async function syncManagedVmProjectSshConfig(opts: {
 }): Promise<{ alias: string; changed: boolean }> {
   const { client, api } = await managedVmProjectClient(opts);
   try {
-    return await api.system.syncManagedVmSshConfig({
+    const result = await api.system.syncManagedVmSshConfig({
       vm_id: opts.vm_id,
       vm_name: opts.vm_name,
       hostname: opts.hostname,
@@ -123,6 +138,8 @@ export async function syncManagedVmProjectSshConfig(opts: {
       // (sent only when needed: a project that predates it ignores it)
       ...(opts.port != null && opts.port !== 22 ? { port: opts.port } : {}),
     });
+    assertManagedVmSshPortWritten(opts, result);
+    return result;
   } finally {
     client.close();
   }
