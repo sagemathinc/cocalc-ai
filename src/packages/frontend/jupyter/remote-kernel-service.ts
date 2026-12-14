@@ -53,18 +53,111 @@ export function remoteKernelSetupArgs(config: RemoteKernelSetup): string[] {
   return args;
 }
 
+export interface RemoteKernelProgressEvent {
+  step: string;
+  message: string;
+  at: number;
+}
+
+/** The progress lines reflect appended so far (malformed lines skipped). */
+export function parseRemoteKernelProgress(
+  text: string,
+): RemoteKernelProgressEvent[] {
+  const events: RemoteKernelProgressEvent[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const event = JSON.parse(line);
+      if (typeof event?.step === "string" && typeof event?.message === "string")
+        events.push(event);
+    } catch {
+      // a line still being written
+    }
+  }
+  return events;
+}
+
+const progressSupport = new Map<string, Promise<boolean>>();
+
+/** Whether this project's reflect can report setup steps. */
+function reflectReportsProgress(project_id: string): Promise<boolean> {
+  let known = progressSupport.get(project_id);
+  if (!known) {
+    known = webapp_client.project_client
+      .exec({
+        project_id,
+        command: "reflect",
+        args: ["jupyter", "target", "add", "--help"],
+        bash: false,
+        timeout: 15,
+        err_on_exit: false,
+      })
+      .then((result) => `${result.stdout}`.includes("--progress-file"))
+      .catch(() => false);
+    progressSupport.set(project_id, known);
+  }
+  return known;
+}
+
 export async function setupRemoteKernel(
   project_id: string,
   config: RemoteKernelSetup,
+  onProgress?: (events: RemoteKernelProgressEvent[]) => void,
 ): Promise<string> {
-  const result = await webapp_client.project_client.exec({
-    project_id,
-    command: "reflect",
-    args: remoteKernelSetupArgs(config),
-    bash: false,
-    timeout: 600,
-    err_on_exit: false,
-  });
+  const args = remoteKernelSetupArgs(config);
+  // Step-by-step progress where reflect can report it: it appends one JSON
+  // line per step to a file, read here while the setup runs.
+  const progressFile =
+    onProgress && (await reflectReportsProgress(project_id))
+      ? `/tmp/cocalc-remote-kernel-${uuid()}.jsonl`
+      : undefined;
+  if (progressFile) args.push("--progress-file", progressFile);
+  let done = false;
+  const poll = async () => {
+    while (!done && progressFile) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (done) break;
+      try {
+        const read = await webapp_client.project_client.exec({
+          project_id,
+          command: "cat",
+          args: [progressFile],
+          bash: false,
+          timeout: 10,
+          err_on_exit: false,
+        });
+        if (!done) onProgress?.(parseRemoteKernelProgress(`${read.stdout}`));
+      } catch {
+        // progress is best effort
+      }
+    }
+  };
+  void poll();
+  let result;
+  try {
+    result = await webapp_client.project_client.exec({
+      project_id,
+      command: "reflect",
+      args,
+      bash: false,
+      timeout: 600,
+      err_on_exit: false,
+    });
+  } finally {
+    done = true;
+    if (progressFile) {
+      void webapp_client.project_client
+        .exec({
+          project_id,
+          command: "rm",
+          args: ["-f", progressFile],
+          bash: false,
+          timeout: 10,
+          err_on_exit: false,
+        })
+        .catch(() => undefined);
+    }
+  }
   checkRemoteKernelResult(result, config.host);
   const data = JSON.parse(result.stdout);
   if (data.kernel !== `reflect-${config.name}`)
