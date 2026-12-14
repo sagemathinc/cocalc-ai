@@ -3,7 +3,8 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { useEffect, useRef } from "react";
+import { type RefObject, useCallback, useEffect, useRef } from "react";
+import { useFrameContext } from "@cocalc/frontend/frame-editors/frame-tree/frame-context";
 
 // Calls refresh when the user comes back to this browser tab or window (it
 // regains focus or becomes visible), at most once every minMs.  For data that
@@ -55,8 +56,28 @@ export function useRefreshOnReturn({
   };
 }
 
-// For isActive: whether an element is in the document and displayed (a
-// display:none ancestor, as on inactive editor tabs, gives no offsetParent).
+// For isActive: whether an element is in the document and displayed.  A
+// display:none ancestor (inactive tabs inside an editor) gives no
+// offsetParent; visibility:hidden (inactive editor tabs of a project) is
+// checked separately, since it keeps the offsetParent.
 export function isShownElement(element: HTMLElement | null): boolean {
-  return element != null && element.isConnected && element.offsetParent != null;
+  if (element == null || !element.isConnected || element.offsetParent == null) {
+    return false;
+  }
+  return getComputedStyle(element).visibility !== "hidden";
+}
+
+// Whether the editor this component is in is the one the user sees: its
+// frame tab is visible (FrameContext.isVisible, false for an inactive or
+// backgrounded file tab) and the element itself is shown.
+export function useIsActiveInFrame(
+  element: RefObject<HTMLElement | null>,
+): () => boolean {
+  const { isVisible } = useFrameContext();
+  const visibleRef = useRef(isVisible);
+  visibleRef.current = isVisible;
+  return useCallback(
+    () => visibleRef.current && isShownElement(element.current),
+    [element],
+  );
 }

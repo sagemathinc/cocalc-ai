@@ -1,7 +1,16 @@
 /** @jest-environment jsdom */
 
 import { act, render } from "@testing-library/react";
-import { isShownElement, useRefreshOnReturn } from "./use-refresh-on-return";
+import { useRef } from "react";
+import {
+  defaultFrameContext,
+  FrameContext,
+} from "@cocalc/frontend/frame-editors/frame-tree/frame-context";
+import {
+  isShownElement,
+  useIsActiveInFrame,
+  useRefreshOnReturn,
+} from "./use-refresh-on-return";
 
 let noteRefreshed: () => void = () => {};
 
@@ -112,7 +121,78 @@ it("after unmount or disable, focus and visibility events refresh nothing", () =
   expect(refresh).not.toHaveBeenCalled();
 });
 
-it("isShownElement: false for a detached element or one under display:none", () => {
+it("isShownElement: false for a missing or detached element (jsdom has no layout)", () => {
   expect(isShownElement(null)).toBe(false);
   expect(isShownElement(document.createElement("div"))).toBe(false);
+});
+
+describe("useIsActiveInFrame: only the editor the user sees refetches", () => {
+  // jsdom has no layout: treat an attached element as laid out
+  let restore: () => void;
+  beforeEach(() => {
+    const original = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "offsetParent",
+    );
+    Object.defineProperty(HTMLElement.prototype, "offsetParent", {
+      configurable: true,
+      get() {
+        return this.isConnected ? this.parentNode : null;
+      },
+    });
+    restore = () => {
+      if (original) {
+        Object.defineProperty(HTMLElement.prototype, "offsetParent", original);
+      }
+    };
+  });
+  afterEach(() => restore());
+
+  function Panel({
+    refresh,
+    hidden,
+  }: {
+    refresh: () => void;
+    hidden?: boolean;
+  }) {
+    const ref = useRef<HTMLDivElement>(null);
+    const isActive = useIsActiveInFrame(ref);
+    useRefreshOnReturn({ enabled: true, refresh, minMs: 60_000, isActive });
+    return (
+      <div ref={ref} style={hidden ? { visibility: "hidden" } : undefined} />
+    );
+  }
+
+  function inFrame(isVisible: boolean, children) {
+    return (
+      <FrameContext.Provider value={{ ...defaultFrameContext, isVisible }}>
+        {children}
+      </FrameContext.Provider>
+    );
+  }
+
+  it("a course file in an inactive or background tab (FrameContext isVisible false) doesn't refetch", () => {
+    const background = jest.fn();
+    const visible = jest.fn();
+    render(
+      <>
+        {inFrame(false, <Panel refresh={background} />)}
+        {inFrame(true, <Panel refresh={visible} />)}
+      </>,
+    );
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(background).not.toHaveBeenCalled();
+    expect(visible).toHaveBeenCalledTimes(1);
+  });
+
+  it("an element under visibility:hidden doesn't refetch", () => {
+    const refresh = jest.fn();
+    render(inFrame(true, <Panel refresh={refresh} hidden />));
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(refresh).not.toHaveBeenCalled();
+  });
 });

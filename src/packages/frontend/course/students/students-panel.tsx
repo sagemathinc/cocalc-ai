@@ -30,7 +30,10 @@ import {
   isMembershipPackageCurrentlyActive,
 } from "../membership-packages";
 import { getCoursePaymentOverview } from "../payment-api";
-import { isShownElement, useRefreshOnReturn } from "./use-refresh-on-return";
+import {
+  useIsActiveInFrame,
+  useRefreshOnReturn,
+} from "./use-refresh-on-return";
 import { useLatestRequest } from "./use-latest-request";
 import { PaymentRefreshButton } from "./payment-refresh-button";
 import {
@@ -154,11 +157,12 @@ export function StudentsPanel({
   // membership, or gets a seat from a team package or a site license.  Check
   // again when the instructor comes back to this tab.
   const panelRef = useRef<HTMLDivElement>(null);
+  const panelIsActive = useIsActiveInFrame(panelRef);
   const { noteRefreshed } = useRefreshOnReturn({
     enabled: paymentEnabled,
     refresh: () => refreshCoursePaymentOverview(),
     minMs: PAYMENT_REFRESH_MIN_MS,
-    isActive: () => isShownElement(panelRef.current),
+    isActive: panelIsActive,
     deps: [project_id, studentProjectIdsKey],
   });
   // fetches can overlap (mount, student changes, focus, the button)
