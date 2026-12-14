@@ -49,6 +49,7 @@ import * as personalLibrary from "./personal-library";
 import * as people from "./people";
 import * as personalUrls from "./personal-urls";
 import * as releaseApprovals from "./release-approvals";
+import * as releases from "./releases";
 import * as computers from "./computers";
 import * as notifications from "./notifications";
 import * as adminData from "./admin-data-explorer";
@@ -124,6 +125,7 @@ export const hubApi: HubApi = {
   people,
   personalUrls,
   releaseApprovals,
+  releases,
   computers,
   notifications,
   adminData,

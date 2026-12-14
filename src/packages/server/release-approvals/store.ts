@@ -22,6 +22,7 @@ import type {
   ReleaseApprovalEvent,
   ReleaseApprovalRejection,
   ReleaseApprovalState,
+  ReleaseFreshAuthEvidence,
 } from "@cocalc/conat/hub/api/release-approvals";
 import {
   normalizeReleaseApprovalBinding,
@@ -177,19 +178,36 @@ async function transaction<T>(fn: (db: PoolClient) => Promise<T>): Promise<T> {
   }
 }
 
-export async function createReleaseApprovalLocal({
-  account_id,
-  binding: input,
-  reason,
-  expires_in_seconds,
-  consumer_account_id,
-}: {
+type CreateApprovalOpts = {
   account_id: string;
   binding: unknown;
   reason: unknown;
   expires_in_seconds?: unknown;
   consumer_account_id: unknown;
-}): Promise<ReleaseApproval> {
+  // Fresh-auth evidence of the creating admin, for the audit event.
+  fresh_auth?: ReleaseFreshAuthEvidence;
+};
+
+export async function createReleaseApprovalLocal(
+  opts: CreateApprovalOpts,
+): Promise<ReleaseApproval> {
+  return await transaction((db) => createReleaseApprovalWithDb(db, opts));
+}
+
+// Create an approval inside the caller's transaction (a release record and
+// its approval commit together). The caller must be on the seed.
+export async function createReleaseApprovalWithDb(
+  db: Query,
+  {
+    account_id,
+    binding: input,
+    reason,
+    expires_in_seconds,
+    consumer_account_id,
+    fresh_auth,
+  }: CreateApprovalOpts,
+): Promise<ReleaseApproval> {
+  assertReleaseApprovalAuthority();
   const actor = uuid(account_id, "account_id");
   const binding = normalizeReleaseApprovalBinding(input);
   const binding_sha256 = releaseApprovalBindingSha256(binding);
@@ -199,7 +217,7 @@ export async function createReleaseApprovalLocal({
   // someone other than the intended runner before it runs.
   const consumer = uuid(consumer_account_id, "consumer_account_id");
   const approval_id = randomUUID();
-  return await transaction(async (db) => {
+  {
     const { rows } = await db.query<Row>(
       `INSERT INTO release_approvals(approval_id,binding,binding_sha256,reason,created_by,consumer_account_id,expires)
        VALUES($1,$2,$3,$4,$5,$6,NOW() + make_interval(secs => $7))
@@ -214,10 +232,11 @@ export async function createReleaseApprovalLocal({
         binding_sha256,
         expires_in_seconds: seconds,
         consumer_account_id: consumer,
+        fresh_auth: fresh_auth ?? null,
       },
     });
     return toApproval(rows[0]);
-  });
+  }
 }
 
 export async function consumeReleaseApprovalLocal({
@@ -296,10 +315,12 @@ export async function revokeReleaseApprovalLocal({
   account_id,
   approval_id,
   reason,
+  fresh_auth,
 }: {
   account_id: string;
   approval_id: unknown;
   reason: unknown;
+  fresh_auth?: ReleaseFreshAuthEvidence;
 }): Promise<ReleaseApproval> {
   const actor = uuid(account_id, "account_id");
   const id = uuid(approval_id, "approval_id");
@@ -325,7 +346,7 @@ export async function revokeReleaseApprovalLocal({
       approval_id: id,
       event: "revoked",
       actor_account_id: actor,
-      detail: { reason: why },
+      detail: { reason: why, fresh_auth: fresh_auth ?? null },
     });
     return toApproval(rows[0]);
   });
