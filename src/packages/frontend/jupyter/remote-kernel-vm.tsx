@@ -199,12 +199,15 @@ export default function RemoteKernelVm({
       : undefined;
 
   if (!vm || !state) return null;
-  const start = async () => {
+  /** fromDialog: the stopped-VM dialog already said to run the cell again
+   * once the VM is running, so a run meanwhile is not asked about again */
+  const start = async ({ fromDialog }: { fromDialog?: boolean } = {}) => {
     setBusy(true);
     setStartError(undefined);
-    // a run while this start is under way gets the "is starting" dialog,
-    // even right after the user's own stop
-    dismissed.current.delete("not ready");
+    // otherwise a run while this start is under way gets the "is starting"
+    // dialog, even right after the user's own stop
+    if (fromDialog) dismissed.current.add("stopped").add("not ready");
+    else dismissed.current.delete("not ready");
     try {
       const completed = await runFreshAuthAction(() => startKernelVm(vm));
       if (completed) {
@@ -248,8 +251,8 @@ export default function RemoteKernelVm({
   ) : null;
   const elapsed =
     startedAt != null
-      ? ` · ${Math.max(0, Math.round((now - startedAt) / 1000))} s`
-      : "";
+      ? Math.max(0, Math.round((now - startedAt) / 1000))
+      : undefined;
   return (
     // clicks here (and in the popups, which bubble through React portals)
     // must not also open the kernel drawer this sits in
@@ -264,7 +267,7 @@ export default function RemoteKernelVm({
           title={`VM ${vm.name}`}
         >
           VM {state}
-          {state === "starting" ? elapsed : ""}
+          {state === "starting" && elapsed != null ? ` · ${elapsed} s` : ""}
         </Tag>
         {(state === "stopped" || state === "failed") && (
           <Button
@@ -344,9 +347,9 @@ export default function RemoteKernelVm({
               type="primary"
               loading={busy}
               onClick={() => {
-                dismiss();
+                setAskToStart(false);
                 void actions?.halt().catch(() => undefined);
-                void start();
+                void start({ fromDialog: true });
               }}
             >
               Start {vm.name}
@@ -368,7 +371,7 @@ export default function RemoteKernelVm({
         <Typography.Paragraph>
           This notebook&apos;s kernel runs on the VM <b>{vm.name}</b>, which is{" "}
           {state === "starting"
-            ? `still starting${elapsed}`
+            ? `still starting${elapsed != null ? ` (${elapsed} s so far)` : ""}`
             : state === "stopping"
               ? "stopping"
               : state === "failed"
