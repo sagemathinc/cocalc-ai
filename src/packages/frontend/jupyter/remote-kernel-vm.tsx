@@ -53,6 +53,8 @@ const STARTING_REFRESH_MS = 5_000;
 export interface RemoteKernelVmActions {
   halt: () => Promise<void>;
   show_select_kernel: (reason: "bad kernel" | "user request") => Promise<void>;
+  /** "" clears the notebook's kernel error banner */
+  set_kernel_error?: (error: string) => void;
 }
 
 /** The VM a reflect kernel runs on, if its host is a managed VM's alias. */
@@ -144,18 +146,27 @@ export default function RemoteKernelVm({
     };
   }, [remote, project_id, kernel, refresh, state]);
 
-  // A start from here: once the VM is up, the kernel (which lost its SSH
-  // connection when the VM stopped) starts fresh on the next run.
+  // Whenever the VM comes up (started here or anywhere else), the kernel,
+  // which lost its SSH connection when the VM stopped, is reset so the next
+  // run starts it fresh, and a stopped VM may be offered again later.
+  const previousState = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (startedAt == null) return;
-    if (state === "running") {
-      setStartedAt(undefined);
-      dismissedFor.current = undefined;
+    const previous = previousState.current;
+    previousState.current = state;
+    if (state !== "running") return;
+    dismissedFor.current = undefined;
+    setStartedAt(undefined);
+    if (previous != null && previous !== "running") {
+      // the banner's "VM is stopped" / SSH failure is over
+      actions?.set_kernel_error?.("");
       void actions?.halt().catch(() => undefined);
-      return;
     }
-    if (state === "failed" || state === "stopped") {
-      // the start did not happen (vm.error says why, shown next to the tag)
+  }, [state]);
+
+  // the elapsed time of a start from here
+  useEffect(() => {
+    if (startedAt == null || state === "running") return;
+    if (state === "failed") {
       setStartedAt(undefined);
       return;
     }

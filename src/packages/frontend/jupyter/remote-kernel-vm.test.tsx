@@ -4,7 +4,7 @@
  */
 
 import "@testing-library/jest-dom";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import RemoteKernelVm, { vmForRemoteKernel } from "./remote-kernel-vm";
 import {
@@ -136,6 +136,7 @@ function kernelActions(order: string[] = []) {
     show_select_kernel: jest.fn(async () => {
       order.push("select");
     }),
+    set_kernel_error: jest.fn(),
   };
 }
 
@@ -255,4 +256,53 @@ it("(control) shows no failure for a VM that was simply stopped", async () => {
   await screen.findByText("VM stopped");
   expect(screen.queryByRole("button", { name: /No capacity/ })).toBeNull();
   expect(mockGetCatalog).not.toHaveBeenCalled();
+});
+
+it("resets the kernel when the VM comes up and offers the dialog again after the next stop", async () => {
+  jest.useFakeTimers();
+  try {
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
+    const actions = kernelActions();
+    const props = { project_id: "p", kernel: "reflect-hs2", actions };
+    const { rerender } = render(<RemoteKernelVm {...props} runRequested />);
+    await user.click(await screen.findByRole("button", { name: "Start hs2" }));
+    await waitFor(() => expect(startKernelVm).toHaveBeenCalled());
+    // the read right after the start can still say "stopped"
+    await act(async () => {
+      jest.advanceTimersByTime(1000);
+    });
+    rerender(<RemoteKernelVm {...props} />);
+    expect(actions.halt).toHaveBeenCalledTimes(1); // only the dialog's halt
+    (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+    await act(async () => {
+      jest.advanceTimersByTime(16_000);
+    });
+    expect(await screen.findByText("VM running")).toBeInTheDocument();
+    await waitFor(() => expect(actions.halt).toHaveBeenCalledTimes(2));
+    expect(actions.set_kernel_error).toHaveBeenCalledWith("");
+    // stopped again (elsewhere); a run asks again
+    (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
+    await act(async () => {
+      jest.advanceTimersByTime(16_000);
+    });
+    await screen.findByText("VM stopped");
+    rerender(<RemoteKernelVm {...props} runRequested />);
+    expect(
+      await screen.findByRole("dialog", { name: "hs2 is stopped" }),
+    ).toBeInTheDocument();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+it("(control) does not reset the kernel of a VM that was already running", async () => {
+  (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+  const actions = kernelActions();
+  render(
+    <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />,
+  );
+  await screen.findByText("VM running");
+  expect(actions.halt).not.toHaveBeenCalled();
+  expect(actions.set_kernel_error).not.toHaveBeenCalled();
 });
