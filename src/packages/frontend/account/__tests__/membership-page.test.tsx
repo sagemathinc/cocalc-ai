@@ -282,7 +282,9 @@ describe("MembershipPage", () => {
     const dispatchEvent = jest.spyOn(window, "dispatchEvent");
 
     render(<MembershipPage />);
-    fireEvent.click(await screen.findByText("Manage site license membership"));
+    fireEvent.click(
+      await screen.findByText("Manage site license and reserved seats"),
+    );
     await screen.findByText("site license panel");
     const props = mockMembershipPurchaseModal.mock.calls[0][0] as {
       onClose: () => void;
@@ -400,7 +402,7 @@ describe("MembershipPage", () => {
     );
 
     const { container } = render(<MembershipPage />);
-    await screen.findByText("Manage site license membership");
+    await screen.findByText("Manage site license and reserved seats");
     const text = container.textContent ?? "";
 
     expect(screen.getByText("Effective: Personal - Free")).toBeTruthy();
@@ -492,7 +494,7 @@ describe("MembershipPage", () => {
     );
 
     const { container } = render(<MembershipPage />);
-    await screen.findByText("Manage site license membership");
+    await screen.findByText("Manage site license and reserved seats");
     const text = container.textContent ?? "";
 
     expect(screen.getByText("Effective: Personal - Standard")).toBeTruthy();
@@ -771,7 +773,9 @@ describe("MembershipPage", () => {
     );
 
     render(<MembershipPage />);
-    fireEvent.click(await screen.findByText("Manage site license membership"));
+    fireEvent.click(
+      await screen.findByText("Manage site license and reserved seats"),
+    );
 
     expect(screen.getByText("site license panel")).toBeTruthy();
     expect(mockClaimableMembershipPackagesPanel.mock.calls.at(-1)?.[0]).toEqual(
@@ -840,7 +844,9 @@ describe("MembershipPage", () => {
     expect(
       screen.getByText("Effective: CoCalc Trial - Researcher"),
     ).toBeTruthy();
-    expect(screen.queryByText("Manage site license membership")).toBeNull();
+    expect(
+      screen.queryByText("Manage site license and reserved seats"),
+    ).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Manage" }));
 
     expect(screen.getByText("Manage CoCalc Trial membership")).toBeTruthy();
@@ -1013,7 +1019,9 @@ describe("MembershipPage", () => {
     render(<MembershipPage />);
     await screen.findByText(/Reverify by/);
 
-    expect(screen.queryByText("Manage site license membership")).toBeNull();
+    expect(
+      screen.queryByText("Manage site license and reserved seats"),
+    ).toBeNull();
     const pendingRow = screen.getByText("Instructor").closest("tr")!;
     expect(
       within(pendingRow).getByText("Awaiting manager approval"),
