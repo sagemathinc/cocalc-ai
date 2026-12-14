@@ -592,6 +592,51 @@ describe("the run gate", () => {
     }
   });
 
+  it("reopens the dialog when the start fails before it was ever seen starting", async () => {
+    const user = userEvent.setup();
+    const { run } = gated({ ...vm("stopped"), stop_generation: 4 });
+    await screen.findByText("VM stopped");
+    let result: boolean | undefined;
+    void run().then((r) => (result = r));
+    const start = await screen.findByRole("button", {
+      name: "Start hs2 and run",
+    });
+    // (the read right after the click may still be the old record)
+    (listKernelVms as jest.Mock).mockResolvedValue([
+      {
+        ...vm("stopped"),
+        stop_generation: 5,
+        error: "no capacity for n3-L40x1 in CANADA-1 right now.",
+      },
+    ]);
+    await user.click(start);
+    await waitFor(() => expect(startKernelVm).toHaveBeenCalled());
+    const dialog = await screen.findByRole("dialog", {
+      name: "hs2 is stopped",
+    });
+    expect(dialog).toHaveTextContent("Its last start failed");
+    expect(result).toBeUndefined(); // still held, the user decides
+  });
+
+  it("(control) does not reopen it for the old error before the start is processed", async () => {
+    const user = userEvent.setup();
+    const old = {
+      ...vm("stopped"),
+      stop_generation: 4,
+      error: "no capacity for n3-L40x1 in CANADA-1 right now.",
+    };
+    const { run } = gated(old);
+    await screen.findByText("VM stopped");
+    void run();
+    const start = await screen.findByRole("button", {
+      name: "Start hs2 and run",
+    });
+    await user.click(start); // the refresh still returns generation 4
+    await waitFor(() => expect(startKernelVm).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByRole("dialog", { name: "hs2 is stopped" })).toBeNull();
+  });
+
   it("explains a failed run when the VM turns out to have stopped", async () => {
     const { explains } = gated(vm("ready"));
     await screen.findByText(/VM running/);

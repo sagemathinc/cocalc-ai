@@ -294,6 +294,28 @@ export default function RemoteKernelVm({
     };
   }, [state]);
 
+  // A start from here that failed (e.g. no capacity) may never be seen as
+  // "starting": every start bumps the VM's stop_generation, so a stopped VM
+  // with an error and a newer generation is that start failing.
+  const startGeneration = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    const since = startGeneration.current;
+    if (since == null || !vm) return;
+    if (state === "running") {
+      startGeneration.current = undefined;
+      return;
+    }
+    if (
+      (vm.stop_generation ?? 0) > since &&
+      (state === "stopped" || state === "failed") &&
+      vm.error
+    ) {
+      startGeneration.current = undefined;
+      setStartedAt(undefined);
+      if (waiting.current.length > 0) setAskToStart(true);
+    }
+  }, [vm, state]);
+
   // minutes until the auto-stop, kept current
   const stopAt =
     state === "running" && vm?.stop_at ? new Date(vm.stop_at).valueOf() : NaN;
@@ -368,6 +390,7 @@ export default function RemoteKernelVm({
     setStartError(undefined);
     if (fromDialog) dismissed.current.add("stopped").add("not ready");
     else dismissed.current.delete("not ready");
+    startGeneration.current = vm.stop_generation ?? 0;
     try {
       const completed = await runFreshAuthAction(async () => {
         if (machineType && machineType !== vm.machine_type) {
