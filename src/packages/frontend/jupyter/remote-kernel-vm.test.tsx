@@ -375,3 +375,25 @@ it("after the user's own stop and a start, a run while starting gets the startin
     await screen.findByRole("dialog", { name: "hs2 is starting" }),
   ).toBeInTheDocument();
 });
+
+it("a start from the stopped dialog does not then ask about the same run while starting", async () => {
+  const user = userEvent.setup();
+  (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
+  const actions = kernelActions();
+  render(
+    <RemoteKernelVm
+      project_id="p"
+      kernel="reflect-hs2"
+      actions={actions}
+      runRequested
+    />,
+  );
+  const startButton = await screen.findByRole("button", { name: "Start hs2" });
+  (listKernelVms as jest.Mock).mockResolvedValue([
+    { ...vm("starting"), desired_state: "running" },
+  ]);
+  await user.click(startButton);
+  await screen.findByText(/VM starting/);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(screen.queryByRole("dialog", { name: "hs2 is starting" })).toBeNull();
+});
