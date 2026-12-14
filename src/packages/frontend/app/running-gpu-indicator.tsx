@@ -12,6 +12,13 @@ import {
 import { KeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import VmFundingStatus from "@cocalc/frontend/project/compute-vm-funding-status";
+import VmPowerControls from "@cocalc/frontend/project/compute-vm-power-controls";
+import {
+  FreshAuthModal,
+  useFreshAuthAction,
+} from "@cocalc/frontend/auth/fresh-auth";
+import { RelativeTimeText } from "@cocalc/frontend/components/time-ago";
+import { uuid } from "@cocalc/util/misc";
 
 const STALE_MS = 120000;
 
@@ -65,6 +72,48 @@ export function RunningGpuIndicator({ narrow = false }: { narrow?: boolean }) {
   const [loading, setLoading] = useState(false);
   const [now, setNow] = useState(Date.now);
   const trigger = useRef<ComponentRef<typeof Button>>(null);
+  const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
+  const [actionError, setActionError] = useState<string>();
+  const [busyVm, setBusyVm] = useState<string>();
+  // Quick controls: start, stop, or keep a VM running an hour longer, without
+  // opening the VMs page.
+  const control = async (
+    vm: ComputeVm,
+    action: "start" | "stop" | "extend",
+  ) => {
+    setActionError(undefined);
+    setBusyVm(vm.id);
+    try {
+      const api = webapp_client.conat_client.hub.compute;
+      if (action === "stop") {
+        await api.stopVm({ id_or_name: vm.id, idempotency_key: uuid() });
+      } else {
+        const stop_after_minutes =
+          action === "extend" && vm.stop_at
+            ? Math.max(
+                0,
+                Math.ceil(
+                  (new Date(vm.stop_at).valueOf() - Date.now()) / 60_000,
+                ),
+              ) + 60
+            : undefined;
+        const completed = await runFreshAuthAction(async () => {
+          await api.startVm({
+            id_or_name: vm.id,
+            idempotency_key: uuid(),
+            browser_id: webapp_client.browser_id,
+            ...(stop_after_minutes != null ? { stop_after_minutes } : {}),
+          });
+        });
+        if (!completed) return;
+      }
+      setRefresh((value) => value + 1);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyVm(undefined);
+    }
+  };
   useEffect(() => {
     setDismissedSnapshot(undefined);
     setOpen(false);
@@ -116,6 +165,14 @@ export function RunningGpuIndicator({ narrow = false }: { narrow?: boolean }) {
       !vm.deleted_at &&
       (vm.provider_state === "running" || vm.provider_state === "starting"),
   );
+  // every VM of the account, running ones first
+  const accountVms = [
+    ...runningVms,
+    ...(current?.rows ?? []).filter(
+      (vm) =>
+        !vm.deleted_at && vm.state !== "deleted" && !runningVms.includes(vm),
+    ),
+  ];
   const reminderKey = JSON.stringify(runningVms.map((vm) => vm.id).sort());
   const expanded =
     !narrow &&
@@ -206,27 +263,91 @@ export function RunningGpuIndicator({ narrow = false }: { narrow?: boolean }) {
             Running VMs continue to use their selected funding. Scheduled stops
             do not delete retained disks.
           </Typography.Paragraph>
-          {runningVms.map((vm) => (
-            <section
-              key={vm.id}
-              aria-label={`${vm.name} funding`}
-              style={{
-                borderTop: `1px solid ${UI_COLORS.border}`,
-                paddingBlock: 12,
-              }}
-            >
-              <Typography.Text strong>{vm.name}</Typography.Text>
-              {vm.funding_status ? (
-                <VmFundingStatus funding={vm.funding_status} compact />
-              ) : (
-                <Typography.Paragraph type="secondary">
-                  Paid using {vm.funding_mode.replaceAll("-", " ")} funding.
-                </Typography.Paragraph>
-              )}
-            </section>
-          ))}
+          {actionError && (
+            <Typography.Paragraph type="danger" role="alert">
+              {actionError}
+            </Typography.Paragraph>
+          )}
+          {accountVms.map((vm) => {
+            const running = runningVms.includes(vm);
+            return (
+              <section
+                key={vm.id}
+                aria-label={`${vm.name} quick controls`}
+                style={{
+                  borderTop: `1px solid ${UI_COLORS.border}`,
+                  paddingBlock: 12,
+                }}
+              >
+                <div
+                  style={{
+                    alignItems: "center",
+                    display: "flex",
+                    gap: 8,
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div>
+                    <Typography.Text strong>{vm.name}</Typography.Text>{" "}
+                    <Typography.Text type="secondary">
+                      {vm.gpu_count > 0 && vm.gpu_type
+                        ? `${vm.gpu_count}× ${vm.gpu_type} · `
+                        : ""}
+                      {running ? "running" : vm.state}
+                    </Typography.Text>
+                    {running &&
+                      vm.stop_at &&
+                      vm.desired_state === "running" && (
+                        <div>
+                          <Typography.Text type="secondary">
+                            Auto Shutdown{" "}
+                            <RelativeTimeText
+                              date={new Date(vm.stop_at)}
+                              live
+                            />
+                          </Typography.Text>
+                        </div>
+                      )}
+                  </div>
+                  <Space size={6}>
+                    {running && vm.stop_at && (
+                      <Button
+                        size="small"
+                        disabled={busyVm === vm.id}
+                        onClick={() => void control(vm, "extend")}
+                        aria-label={`Keep ${vm.name} running 1 hour longer`}
+                      >
+                        +1 hour
+                      </Button>
+                    )}
+                    <VmPowerControls
+                      vm={vm}
+                      accountMode
+                      accountId={accountId}
+                      disabledReason={busyVm === vm.id ? "Working…" : undefined}
+                      onStart={() => void control(vm, "start")}
+                      onStop={() => void control(vm, "stop")}
+                    />
+                  </Space>
+                </div>
+                {running &&
+                  (vm.funding_status ? (
+                    <VmFundingStatus funding={vm.funding_status} compact />
+                  ) : (
+                    <Typography.Paragraph
+                      type="secondary"
+                      style={{ margin: 0 }}
+                    >
+                      Paid using {vm.funding_mode.replaceAll("-", " ")} funding.
+                    </Typography.Paragraph>
+                  ))}
+              </section>
+            );
+          })}
         </div>
       </Modal>
+      <FreshAuthModal {...freshAuthModalProps} />
     </>
   );
 }

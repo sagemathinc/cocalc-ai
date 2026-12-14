@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
 import { RunningGpuIndicator, runningVmSummary } from "./running-gpu-indicator";
@@ -7,6 +7,18 @@ import { RunningGpuIndicator, runningVmSummary } from "./running-gpu-indicator";
 let mockAccountId = "account-one";
 const mockListVms = jest.fn();
 const mockOpenHostsPage = jest.fn();
+const mockStopVm = jest.fn(async () => undefined);
+const mockStartVm = jest.fn(async () => undefined);
+jest.mock("@cocalc/frontend/auth/fresh-auth", () => ({
+  useFreshAuthAction: () => ({
+    runFreshAuthAction: async (fn) => {
+      await fn();
+      return true;
+    },
+    freshAuthModalProps: {},
+  }),
+  FreshAuthModal: () => null,
+}));
 jest.mock("@cocalc/frontend/app-framework", () => ({
   useTypedRedux: () => mockAccountId,
   redux: { getActions: () => ({ erase_active_key_handler: jest.fn() }) },
@@ -14,7 +26,13 @@ jest.mock("@cocalc/frontend/app-framework", () => ({
 jest.mock("@cocalc/frontend/webapp-client", () => ({
   webapp_client: {
     conat_client: {
-      hub: { compute: { listVms: (...args) => mockListVms(...args) } },
+      hub: {
+        compute: {
+          listVms: (...args) => mockListVms(...args),
+          stopVm: (...args) => mockStopVm(...args),
+          startVm: (...args) => mockStartVm(...args),
+        },
+      },
     },
   },
 }));
@@ -199,4 +217,61 @@ it("says just VM when none is running", async () => {
   render(<RunningGpuIndicator narrow />);
   const trigger = await screen.findByRole("button", { name: "0 VMs running" });
   expect(trigger).toHaveTextContent(/^VM$/);
+});
+
+it("stops, starts and extends VMs from the account VM dialog", async () => {
+  const user = userEvent.setup();
+  mockStopVm.mockClear();
+  mockStartVm.mockClear();
+  mockListVms.mockResolvedValue([
+    vm({
+      id: "running",
+      name: "hs2",
+      state: "ready",
+      desired_state: "running",
+      stop_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+    }),
+    vm({
+      id: "stopped",
+      name: "cpu-box",
+      state: "stopped",
+      desired_state: "stopped",
+      provider_state: "stopped",
+      gpu_count: 0,
+    }),
+  ]);
+  render(<RunningGpuIndicator narrow />);
+  await user.click(await screen.findByRole("button", { name: "1 VM running" }));
+  const running = await screen.findByRole("region", {
+    name: "hs2 quick controls",
+  });
+  await user.click(within(running).getByRole("button", { name: /Stop/ }));
+  await user.click(await screen.findByRole("button", { name: "Stop VM" }));
+  await waitFor(() =>
+    expect(mockStopVm).toHaveBeenCalledWith(
+      expect.objectContaining({ id_or_name: "running" }),
+    ),
+  );
+  await user.click(
+    within(running).getByRole("button", {
+      name: "Keep hs2 running 1 hour longer",
+    }),
+  );
+  await waitFor(() =>
+    expect(mockStartVm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id_or_name: "running",
+        stop_after_minutes: 90,
+      }),
+    ),
+  );
+  const stopped = screen.getByRole("region", {
+    name: "cpu-box quick controls",
+  });
+  await user.click(within(stopped).getByRole("button", { name: /Start/ }));
+  await waitFor(() =>
+    expect(mockStartVm).toHaveBeenCalledWith(
+      expect.not.objectContaining({ stop_after_minutes: expect.anything() }),
+    ),
+  );
 });
