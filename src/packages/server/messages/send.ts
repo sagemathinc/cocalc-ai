@@ -34,7 +34,6 @@ export default async function send({
   dedupBySubject,
   requireAccountNoticeDelivery,
   operationalIncident,
-  noticeType,
 }: {
   // account_id's of user (or users) to send the message to.
   to_ids: string[];
@@ -61,16 +60,9 @@ export default async function send({
   // Classify a named operator's incident for immediate critical-lane email.
   // Only internal system messages may set this flag.
   operationalIncident?: boolean;
-  // Notification category of the mirrored notice, e.g. "billing_..." for a
-  // billing notice (see notification-delivery-policy).  Only internal system
-  // messages may set it.
-  noticeType?: string;
 }) {
   logger.debug("send a message");
   const isInternalSystemMessage = !from_id;
-  if (noticeType && !isInternalSystemMessage) {
-    throw Error("only internal system messages may set a notice type");
-  }
   if (operationalIncident && !isInternalSystemMessage) {
     throw Error("operational incidents must be internal system messages");
   }
@@ -138,7 +130,6 @@ export default async function send({
           body,
           message_id: id,
           operationalIncident,
-          noticeType,
         });
       }
       return id;
@@ -167,7 +158,6 @@ export default async function send({
       body,
       message_id: id,
       operationalIncident,
-      noticeType,
     };
     if (requireAccountNoticeDelivery) {
       await mirrorSystemMessageToAccountNotice(mirror);

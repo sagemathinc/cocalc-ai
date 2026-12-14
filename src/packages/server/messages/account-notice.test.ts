@@ -104,21 +104,4 @@ describe("server messages account notice bridge", () => {
       origin_label: "Operations",
     });
   });
-
-  it("carries a notice type, which decides the notice's email category", async () => {
-    await mirrorSystemMessageToAccountNotice({
-      from_id: SUPPORT_ACCOUNT_ID,
-      to_ids: [TARGET_ACCOUNT_ID],
-      subject: "Upcoming CoCalc Subscription Renewal - Id 7",
-      body: "Renews soon.",
-      message_id: 18,
-      noticeType: "billing_subscription_renewal",
-    });
-    const { rows } = await getPool().query(
-      `SELECT payload_json FROM notification_events WHERE payload_json->>'message_id' = '18'`,
-    );
-    expect(rows[0].payload_json.notice_type).toBe(
-      "billing_subscription_renewal",
-    );
-  });
 });
