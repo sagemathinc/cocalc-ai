@@ -1,4 +1,6 @@
 import { webapp_client } from "@cocalc/frontend/webapp-client";
+import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
+import { uuid } from "@cocalc/util/misc";
 
 export interface RemoteKernelSetup {
   name: string;
@@ -249,4 +251,28 @@ export async function removeRemoteKernelTarget(
 ): Promise<void> {
   if (!/^[a-zA-Z0-9_-]{1,100}$/.test(name)) throw Error("Invalid target name");
   await manage(project_id, ["target", "remove", name, "--stop"]);
+}
+
+/** Managed VMs this project can SSH to (its own and shared ones). */
+export async function listKernelVms(project_id: string): Promise<ComputeVm[]> {
+  const rows = await webapp_client.conat_client.hub.compute.listProjectVms({
+    project_id,
+  });
+  return (rows ?? []).filter(
+    (vm) => !vm.deleted_at && vm.state !== "deleted" && vm.state !== "deleting",
+  );
+}
+
+/** Start a managed VM, keeping its saved auto-stop. */
+export async function startKernelVm(vm: ComputeVm): Promise<void> {
+  await webapp_client.conat_client.hub.compute.startVm({
+    id_or_name: vm.id,
+    idempotency_key: uuid(),
+    browser_id: webapp_client.browser_id,
+  });
+}
+
+/** The SSH alias the project's managed config gives a VM. */
+export function kernelVmAlias(vm: Pick<ComputeVm, "ssh_alias" | "name">) {
+  return vm.ssh_alias || vm.name;
 }
