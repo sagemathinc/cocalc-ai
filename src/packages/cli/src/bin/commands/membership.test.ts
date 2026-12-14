@@ -1859,3 +1859,99 @@ test("membership site-license list searches pool-specific domains", async () => 
     "cccccccc-cccc-cccc-cccc-cccccccccccc",
   );
 });
+
+test("membership site-license assign-seat assigns a pool seat to a resolved account", async () => {
+  let capturedArgs: any;
+  let resolvedAccount: string | undefined;
+  const program = new Command();
+  registerMembershipCommand(program, {
+    withContext: async (_command, _label, fn) =>
+      await fn({
+        accountId: "admin-1",
+        hub: {
+          purchases: {
+            assignSiteLicensePoolSeat: async (opts) => {
+              capturedArgs = opts;
+              return {
+                id: "assignment-1",
+                package_id: opts.package_id,
+                account_id: opts.target_account_id,
+              };
+            },
+          },
+        },
+      }),
+    toIso: (value) => value,
+    resolveAccountByIdentifier: async (_ctx, identifier) => {
+      resolvedAccount = identifier;
+      return { account_id: "22222222-2222-2222-2222-222222222222" };
+    },
+    resolveProject: async () => {
+      throw new Error("should not resolve a project");
+    },
+  } as any);
+
+  await program.parseAsync([
+    "node",
+    "test",
+    "membership",
+    "site-license",
+    "assign-seat",
+    "--package",
+    "pool-1",
+    "--target-account",
+    "lecturer@example.edu",
+    "--expires-at",
+    "2027-03-31T00:00:00Z",
+  ]);
+
+  assert.equal(resolvedAccount, "lecturer@example.edu");
+  assert.deepEqual(capturedArgs, {
+    account_id: "admin-1",
+    package_id: "pool-1",
+    target_account_id: "22222222-2222-2222-2222-222222222222",
+    grant_expires_at: "2027-03-31T00:00:00Z",
+  });
+});
+
+test("membership site-license assign-seat rejects a malformed expiry", async () => {
+  const program = new Command();
+  program.exitOverride();
+  registerMembershipCommand(program, {
+    withContext: async (_command, _label, fn) =>
+      await fn({
+        accountId: "admin-1",
+        hub: {
+          purchases: {
+            assignSiteLicensePoolSeat: async () => {
+              throw new Error("should not be called");
+            },
+          },
+        },
+      }),
+    toIso: (value) => value,
+    resolveAccountByIdentifier: async () => ({
+      account_id: "22222222-2222-2222-2222-222222222222",
+    }),
+    resolveProject: async () => {
+      throw new Error("should not resolve a project");
+    },
+  } as any);
+
+  await assert.rejects(
+    program.parseAsync([
+      "node",
+      "test",
+      "membership",
+      "site-license",
+      "assign-seat",
+      "--package",
+      "pool-1",
+      "--target-account",
+      "x",
+      "--expires-at",
+      "not-a-date",
+    ]),
+    /--expires-at must be an ISO date/,
+  );
+});

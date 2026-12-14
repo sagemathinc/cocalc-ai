@@ -1644,6 +1644,60 @@ export function registerMembershipCommand(
       },
     );
 
+  siteLicense
+    .command("assign-seat")
+    .description(
+      "manager/admin: assign a site-license pool seat directly to an account (no request needed)",
+    )
+    .requiredOption("--package <packageId>", "site-license pool package id")
+    .requiredOption("--target-account <account>", "account to give the seat")
+    .option(
+      "--expires-at <iso>",
+      "when this seat's membership ends (default: the pool's own end)",
+    )
+    .action(
+      async (
+        opts: {
+          package: string;
+          targetAccount: string;
+          expiresAt?: string;
+        },
+        command: Command,
+      ) => {
+        await withContext(
+          command,
+          "membership site-license assign-seat",
+          async (ctx) => {
+            const package_id = `${opts.package ?? ""}`.trim();
+            if (!package_id) {
+              throw new Error("--package is required");
+            }
+            const target_account_id = await resolveTargetAccountIdentifier(
+              ctx,
+              resolveAccountByIdentifier,
+              opts.targetAccount,
+            );
+            if (!target_account_id) {
+              throw new Error("unable to resolve --target-account");
+            }
+            const expiresAt = `${opts.expiresAt ?? ""}`.trim();
+            if (expiresAt && !Number.isFinite(Date.parse(expiresAt))) {
+              throw new Error("--expires-at must be an ISO date/time");
+            }
+            return serializeAssignment(
+              await ctx.hub.purchases.assignSiteLicensePoolSeat({
+                account_id: ctx.accountId,
+                package_id,
+                target_account_id,
+                ...(expiresAt ? { grant_expires_at: expiresAt } : {}),
+              }),
+              toIso,
+            );
+          },
+        );
+      },
+    );
+
   const externalPool = siteLicense
     .command("external-pool")
     .description("admin operations for external site-license claim pools");
