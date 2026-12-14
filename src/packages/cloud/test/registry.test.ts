@@ -1,8 +1,8 @@
 import { PROVIDERS } from "../registry";
 
 describe("cloud registry", () => {
-  it("advertises Hyperstack stop support", () => {
-    expect(PROVIDERS.hyperstack?.capabilities.supportsStop).toBe(true);
+  it("has no Hyperstack project-host provider (managed compute VMs only)", () => {
+    expect(PROVIDERS.hyperstack).toBeUndefined();
   });
 
   it("advertises shared scratch disk support only for implemented providers", () => {

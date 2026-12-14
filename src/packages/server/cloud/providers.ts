@@ -15,10 +15,6 @@ import {
   getNebiusRegionConfigFromSettings,
 } from "./nebius-credentials";
 import { getData as getGcpPricingData } from "@cocalc/gcloud-pricing-calculator";
-import type {
-  FlavorRegionData,
-  Image as HyperstackImage,
-} from "@cocalc/util/compute/cloud/hyperstack/api-types";
 import { sendSelfHostCommand } from "@cocalc/server/self-host/commands";
 
 export type ProviderCredsContext = {
@@ -46,28 +42,6 @@ export type ServerProviderEntry = {
 };
 
 const pool = () => getPool();
-
-export async function loadHyperstackCatalog(): Promise<{
-  flavors: FlavorRegionData[];
-  images: HyperstackImage[];
-}> {
-  const { rows } = await pool().query(
-    `SELECT kind, payload
-       FROM cloud_catalog_cache
-      WHERE provider=$1 AND kind IN ('flavors', 'images')`,
-    ["hyperstack"],
-  );
-  let flavors: FlavorRegionData[] = [];
-  let images: HyperstackImage[] = [];
-  for (const row of rows) {
-    if (row.kind === "flavors") {
-      flavors = Array.isArray(row.payload) ? row.payload : [];
-    } else if (row.kind === "images") {
-      images = Array.isArray(row.payload) ? row.payload : [];
-    }
-  }
-  return { flavors, images };
-}
 
 export async function loadNebiusInstanceTypes(): Promise<NebiusInstanceType[]> {
   const { rows } = await pool().query(
@@ -147,7 +121,7 @@ const PROVIDER_PREFIX_SETTING: Record<
   keyof ProviderCredsContext["settings"] | undefined
 > = {
   gcp: "project_hosts_google_prefix",
-  hyperstack: "project_hosts_hyperstack_prefix",
+  hyperstack: undefined,
   lambda: "project_hosts_lambda_prefix",
   nebius: "project_hosts_nebius_prefix",
   local: undefined,
@@ -172,17 +146,6 @@ function getGcpCatalogFetchOptions(settings: ProviderCredsContext["settings"]) {
     throw new Error("GCP service account json missing project_id");
   }
   return { projectId: parsed.project_id, credentials: parsed };
-}
-
-function getHyperstackCatalogFetchOptions(
-  settings: ProviderCredsContext["settings"],
-) {
-  const { hyperstack_api_key } = settings;
-  if (!hyperstack_api_key) {
-    return undefined;
-  }
-  const prefix = getProviderPrefix("hyperstack", settings);
-  return { apiKey: hyperstack_api_key, prefix };
 }
 
 function getLambdaCatalogFetchOptions(
@@ -236,7 +199,10 @@ type ServerProviderOverrides = Omit<
   getPrefix?: ServerProviderEntry["getPrefix"];
 };
 
-const SERVER_PROVIDER_OVERRIDES: Record<ProviderId, ServerProviderOverrides> = {
+// Hyperstack is only a managed compute VM provider, never a project host.
+const SERVER_PROVIDER_OVERRIDES: Partial<
+  Record<ProviderId, ServerProviderOverrides>
+> = {
   gcp: {
     getCreds: ({ settings, sshPublicKeys, prefix }) => ({
       service_account_json: settings.google_cloud_service_account_json,
@@ -251,25 +217,6 @@ const SERVER_PROVIDER_OVERRIDES: Record<ProviderId, ServerProviderOverrides> = {
         : `/dev/disk/by-id/google-${spec.name}-data`,
     getBootstrapSharedScratchDiskDevices: (spec) =>
       `/dev/disk/by-id/google-${spec.name}-scratch`,
-  },
-  hyperstack: {
-    getCreds: async ({ settings, sshPublicKeys, prefix }) => {
-      const { hyperstack_api_key } = settings;
-      if (!hyperstack_api_key) {
-        throw new Error("hyperstack_api_key is not configured");
-      }
-      const sshPublicKey = requireSshPublicKey(sshPublicKeys, "Hyperstack");
-      const catalog = await loadHyperstackCatalog();
-      return {
-        apiKey: hyperstack_api_key,
-        sshPublicKey,
-        prefix,
-        catalog,
-      };
-    },
-    getCatalogFetchOptions: getHyperstackCatalogFetchOptions,
-    getBootstrapDataDiskDevices: () =>
-      "/dev/vdb /dev/vdc /dev/xvdb /dev/xvdc /dev/sdb /dev/sdc /dev/nvme1n1 /dev/nvme2n1",
   },
   lambda: {
     getCreds: ({ settings, sshPublicKeys, prefix }) => {
@@ -343,6 +290,9 @@ const SERVER_PROVIDER_OVERRIDES: Record<ProviderId, ServerProviderOverrides> = {
 
 function buildServerProvider(entry: ProviderEntry): ServerProviderEntry {
   const overrides = SERVER_PROVIDER_OVERRIDES[entry.id];
+  if (!overrides) {
+    throw new Error(`no server support for project-host provider ${entry.id}`);
+  }
   return {
     id: entry.id,
     entry,

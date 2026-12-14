@@ -14,20 +14,22 @@ import {
   type HostSpec,
   type NebiusCapacityAdvice,
 } from "@cocalc/cloud";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { getProviderContext } from "@cocalc/server/cloud/provider-context";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import { getNebiusRegionKeys } from "@cocalc/server/cloud/nebius-credentials";
 import { buildHostSpec } from "@cocalc/server/cloud/host-util";
 import { MANAGED_COMPUTE_PROVIDER_CAPABILITIES } from "@cocalc/util/compute-vm-providers";
-import { managedVmSshHostIdentityScript } from "../ssh-host-identity";
+import {
+  managedVmSshHostIdentityBootstrapScript,
+  managedVmSshKeySyncArgs,
+  managedVmSshKeysBootstrapScript,
+  syncManagedVmSshKeys,
+} from "./shared-ssh";
 import { getComputeVmConfig } from "../config";
 import type { ComputeVmRow } from "../types";
 import {
   detachNebiusComputeVmForIntentionalStop,
   inspectProviderComputeVm,
-  providerComputeSshHost,
   runtimeFor,
 } from "../provider";
 import type {
@@ -37,7 +39,6 @@ import type {
 } from "./types";
 
 const nebiusProvider = new NebiusProvider();
-const execFileAsync = promisify(execFile);
 let nebiusSecurityGroupCheck:
   | { key: string; checked_at: number; security_group_id: string }
   | undefined;
@@ -177,38 +178,8 @@ async function ensureNebiusManagedComputeSecurityGroup(region: string) {
   return nebiusSecurityGroupCheck.security_group_id;
 }
 
-export function nebiusManagedSshKeySyncArgs(opts: {
-  privateKeyPath: string;
-  host: string;
-  encoded: string;
-}): string[] {
-  // OpenSSH concatenates every argument after the host into one remote shell
-  // command. Keep the script in exactly one argument so substitutions and
-  // redirects happen in that shell instead of being split around `bash -lc`.
-  const command =
-    `tmp=$(mktemp) && printf %s ${opts.encoded} | base64 -d > "$tmp"` +
-    ` && sudo install -d -m 0755 /var/lib/cocalc-managed-vm` +
-    ` && sudo install -m 0600 "$tmp" /var/lib/cocalc-managed-vm/authorized_keys` +
-    ` && install -d -m 0700 ~/.ssh` +
-    ` && install -m 0600 "$tmp" ~/.ssh/authorized_keys` +
-    ` && rm -f "$tmp"`;
-  return [
-    "-i",
-    opts.privateKeyPath,
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "IdentitiesOnly=yes",
-    "-o",
-    "StrictHostKeyChecking=accept-new",
-    "-o",
-    "UserKnownHostsFile=/dev/null",
-    // "--" ends the options: the destination can never be read as one.
-    "--",
-    `user@${opts.host}`,
-    command,
-  ];
-}
+/** The key sync's ssh arguments (shared with other "ssh" providers). */
+export const nebiusManagedSshKeySyncArgs = managedVmSshKeySyncArgs;
 
 async function listNebiusInventory(
   opts: ProviderInventoryRequest,
@@ -323,44 +294,8 @@ export const nebiusComputeProviderAdapter: ManagedComputeProviderAdapter = {
             vm.metadata?.billing?.nebius_spot?.max_price_per_gpu_hour,
         }
       : {},
-  bootstrapSshKeysScript: (
-    encodedKeys,
-  ) => `install -d -m 0755 /var/lib/cocalc-managed-vm
-printf '%s' '${encodedKeys}' | base64 -d >/var/lib/cocalc-managed-vm/authorized_keys
-chmod 0600 /var/lib/cocalc-managed-vm/authorized_keys
-cat >/usr/local/sbin/cocalc-restore-managed-ssh-keys <<'EOF'
-#!/bin/bash
-set -euo pipefail
-test -f /var/lib/cocalc-managed-vm/authorized_keys || exit 0
-install -d -m 0700 -o user -g user /home/user/.ssh
-install -m 0600 -o user -g user /var/lib/cocalc-managed-vm/authorized_keys /home/user/.ssh/authorized_keys
-EOF
-chmod 0755 /usr/local/sbin/cocalc-restore-managed-ssh-keys
-cat >/etc/systemd/system/cocalc-restore-managed-ssh-keys.service <<'EOF'
-[Unit]
-Description=Restore CoCalc managed SSH keys
-After=local-fs.target
-Before=ssh.service sshd.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/cocalc-restore-managed-ssh-keys
-
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl daemon-reload
-systemctl enable cocalc-restore-managed-ssh-keys.service
-/usr/local/sbin/cocalc-restore-managed-ssh-keys
-`,
-  bootstrapSshHostIdentityScript: () => `${managedVmSshHostIdentityScript()}
-/usr/sbin/sshd -t
-if systemctl is-active --quiet ssh.service; then
-  systemctl reload ssh.service
-elif systemctl is-active --quiet sshd.service; then
-  systemctl reload sshd.service
-fi
-`,
+  bootstrapSshKeysScript: managedVmSshKeysBootstrapScript,
+  bootstrapSshHostIdentityScript: managedVmSshHostIdentityBootstrapScript,
   homeVolumeDevicePath: () => "/dev/disk/by-id/virtio-home",
 
   resolveSubnetwork: async () => undefined,
@@ -400,31 +335,8 @@ fi
   deleteInstanceOnly: async (runtime, creds) => {
     await nebiusProvider.deleteInstanceOnly(runtime, creds);
   },
-  ensureSshAccess: async (vm, _creds, controller) => {
-    const host = providerComputeSshHost(vm);
-    if (!host) throw new Error("managed compute VM has no SSH address");
-    const keys = Array.from(
-      new Set([
-        vm.ssh_public_key,
-        ...(vm.metadata?.ssh_public_keys ?? []),
-        ...(vm.metadata?.project_ssh_public_keys ?? []),
-        controller.publicKey,
-      ]),
-    )
-      .map((key) => `${key ?? ""}`.trim())
-      .filter(Boolean)
-      .join("\n");
-    const encoded = Buffer.from(`${keys}\n`).toString("base64");
-    await execFileAsync(
-      "ssh",
-      nebiusManagedSshKeySyncArgs({
-        privateKeyPath: controller.privateKeyPath,
-        host,
-        encoded,
-      }),
-      { timeout: 30_000 },
-    );
-  },
+  ensureSshAccess: async (vm, _creds, controller) =>
+    await syncManagedVmSshKeys(vm, controller),
 
   ensurePublicAddress: async (vm) => {
     const { creds } = await context(vm.region);

@@ -1,0 +1,161 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+import {
+  hyperstackFlavorPrice,
+  hyperstackPriceIndex,
+  hyperstackVolumeUsdPerHour,
+} from "./hyperstack-pricing";
+
+// Pricebook entries as read live on Dec 12 2026 (subset).
+const PRICEBOOK = [
+  { name: "vCPU", value: "0E-9", original_value: "0E-9" },
+  { name: "RAM", value: "0E-9", original_value: "0E-9" },
+  { name: "RTX-A6000", value: "0.500000000", original_value: "0.500000000" },
+  {
+    name: "A100-80G-PCIe",
+    value: "1.400000000",
+    original_value: "1.400000000",
+  },
+  { name: "L40", value: "0.930000007", original_value: "1.000000000" },
+  { name: "Cloud-SSD", value: "0.000047945", original_value: "0.000096774" },
+  { name: "PublicIP", value: "0.003561640", original_value: "0.006720430" },
+  {
+    name: "vCPU (cpu-only-flavors)",
+    value: "0.021500001",
+    original_value: "0.050000000",
+  },
+  {
+    name: "RAM (cpu-only-flavors)",
+    value: "0.025000000",
+    original_value: "0.025000000",
+  },
+  {
+    name: "hypervisor-local-storage (cpu-only-flavors)",
+    value: "0.000483871",
+    original_value: "0.000483871",
+  },
+].map((entry) => ({
+  ...entry,
+  start_time: "2024-07-08T11:09:00",
+  end_time: "2028-07-08T23:59:59",
+}));
+const NOW = Date.parse("2026-12-12T00:00:00Z");
+const n1CpuSmall = { name: "n1-cpu-small", cpu: 4, ram: 4, disk: 100 };
+
+describe("hyperstackFlavorPrice", () => {
+  it("matches the bill for a CPU flavor (discounted value)", () => {
+    // Hyperstack billed n1-cpu-small at 0.2344/h (IP billed separately)
+    const price = hyperstackFlavorPrice(
+      n1CpuSmall,
+      hyperstackPriceIndex(PRICEBOOK, "value", NOW),
+    )!;
+    expect(price.instance_usd_per_hour).toBeCloseTo(0.2344, 4);
+    expect(price.public_ip_usd_per_hour).toBeCloseTo(0.00356164, 8);
+  });
+
+  it("quotes the list price (original_value) by default", () => {
+    const price = hyperstackFlavorPrice(
+      n1CpuSmall,
+      hyperstackPriceIndex(PRICEBOOK, undefined, NOW),
+    )!;
+    expect(price.instance_usd_per_hour).toBeCloseTo(0.2 + 0.1 + 0.0483871, 7);
+    expect(price.total_usd_per_hour).toBeCloseTo(
+      0.2 + 0.1 + 0.0483871 + 0.00672043,
+      7,
+    );
+  });
+
+  it("prices a GPU flavor by its GPU model and count", () => {
+    const prices = hyperstackPriceIndex(PRICEBOOK, undefined, NOW);
+    const a100x2 = {
+      name: "n3-A100x2",
+      cpu: 60,
+      ram: 240,
+      disk: 100,
+      gpu: "A100-80G-PCIe",
+      gpu_count: 2,
+    };
+    expect(hyperstackFlavorPrice(a100x2, prices)?.instance_usd_per_hour).toBe(
+      2.8,
+    );
+    // list price, not the discounted 0.93
+    expect(
+      hyperstackFlavorPrice({ ...a100x2, gpu: "L40", gpu_count: 1 }, prices)
+        ?.instance_usd_per_hour,
+    ).toBe(1);
+  });
+
+  it("leaves a flavor unpriced when its GPU or the IP has no price", () => {
+    const prices = hyperstackPriceIndex(PRICEBOOK, undefined, NOW);
+    expect(
+      hyperstackFlavorPrice(
+        {
+          name: "n3-H100x1",
+          cpu: 28,
+          ram: 180,
+          disk: 100,
+          gpu: "H100-80G-PCIe",
+          gpu_count: 1,
+        },
+        prices,
+      ),
+    ).toBeUndefined();
+    const noIp = hyperstackPriceIndex(
+      PRICEBOOK.filter((p) => p.name !== "PublicIP"),
+      undefined,
+      NOW,
+    );
+    expect(hyperstackFlavorPrice(n1CpuSmall, noIp)).toBeUndefined();
+  });
+});
+
+describe("hyperstackPriceIndex", () => {
+  it("uses only entries active now", () => {
+    const prices = hyperstackPriceIndex(
+      [
+        {
+          name: "X",
+          original_value: "1",
+          start_time: "2030-01-01T00:00:00",
+          end_time: null,
+        },
+        {
+          name: "Y",
+          original_value: "2",
+          start_time: "2020-01-01T00:00:00",
+          end_time: "2021-01-01T00:00:00",
+        },
+        {
+          name: "Z",
+          original_value: "3",
+          start_time: "2020-01-01T00:00:00",
+          end_time: null,
+        },
+      ],
+      undefined,
+      NOW,
+    );
+    expect([...prices.keys()]).toEqual(["Z"]);
+  });
+});
+
+describe("hyperstackVolumeUsdPerHour", () => {
+  it("is Cloud-SSD per GB", () => {
+    const prices = hyperstackPriceIndex(PRICEBOOK, undefined, NOW);
+    expect(hyperstackVolumeUsdPerHour(50, prices)).toBeCloseTo(
+      50 * 0.000096774,
+      9,
+    );
+    // live: a 10 GB volume billed 0.000479/h at the discounted value
+    expect(
+      hyperstackVolumeUsdPerHour(
+        10,
+        hyperstackPriceIndex(PRICEBOOK, "value", NOW),
+      ),
+    ).toBeCloseTo(0.00047945, 8);
+    expect(hyperstackVolumeUsdPerHour(0, prices)).toBeUndefined();
+  });
+});

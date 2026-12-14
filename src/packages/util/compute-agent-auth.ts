@@ -2,6 +2,8 @@
  * This file is part of CoCalc: Copyright (c) 2026 Sagemath, Inc.
  * License: MS-RSL - see LICENSE.md for details
  */
+
+import type { ManagedComputeProviderId } from "./compute-vm-providers";
 /** Verified managed-compute capability claims, injected by the hub auth layer. */
 export interface ComputeAgentAuth {
   account_id: string;
@@ -22,7 +24,7 @@ export interface ComputeAgentGrantRequest {
   operation_id?: string;
   vm_id?: string;
   allow_create?: boolean;
-  provider?: "gcp" | "nebius";
+  provider?: ManagedComputeProviderId;
   machine_class?: string;
   funding_mode?: string;
   active_vms?: number;
