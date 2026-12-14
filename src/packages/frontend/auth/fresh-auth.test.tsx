@@ -766,4 +766,96 @@ describe("useFreshAuthAction", () => {
     });
     expect(screen.queryByText("Verify with Google")).toBeNull();
   });
+  describe("an action that needs a second factor", () => {
+    function setup() {
+      jest.mocked(postAuthApi).mockImplementation(async ({ endpoint }: any) => {
+        if (endpoint === "auth/fresh-auth-status") {
+          return {
+            mode: "account",
+            enabled: true,
+            methods: ["totp"],
+            has_password: true,
+            sso_methods: [{ provider: "google", display: "Google" }],
+            email_address: "user@example.com",
+          };
+        }
+        if (endpoint === "auth/fresh-auth") {
+          return {};
+        }
+        throw new Error(`unexpected endpoint ${endpoint}`);
+      });
+      jest.mocked(startGoogleFreshAuth).mockResolvedValue({
+        url: "https://accounts.google.com/o/oauth2/v2/auth?state=state",
+      });
+      const freshAuthError = Object.assign(
+        new Error("fresh auth is required"),
+        {
+          code: "fresh_auth_required",
+        },
+      );
+      // what the server says after a fresh but non-second-factor verification
+      const secondFactorError = Object.assign(
+        new Error("recent two-factor verification is required"),
+        { code: "fresh_auth_required" },
+      );
+      const action = jest.fn(async () => {
+        const call = action.mock.calls.length;
+        if (call === 1) throw freshAuthError;
+        if (call === 2) throw secondFactorError;
+      });
+      return { action };
+    }
+
+    async function verifyWithGoogleThenGetSecondFactorDialog(action) {
+      const open = jest.spyOn(window, "open").mockReturnValue({} as any);
+      render(<FreshAuthActionHarness action={action} />);
+      fireEvent.click(screen.getByText("Run protected action"));
+      // the first dialog is the normal one, which offers Google
+      await waitFor(() => {
+        expect(screen.getByText("Verify with Google")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByText("Verify with Google"));
+      await waitFor(() => expect(startGoogleFreshAuth).toHaveBeenCalled());
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: window.location.origin,
+          data: { type: "cocalc:google-fresh-auth", ok: true },
+        }),
+      );
+      // the retry needs a second factor: the dialog reopens without Google,
+      // and the caller is still waiting
+      await waitFor(() => expect(action).toHaveBeenCalledTimes(2));
+      await waitFor(() => {
+        expect(screen.getByPlaceholderText("123456")).toBeTruthy();
+      });
+      expect(screen.queryByText("Verify with Google")).toBeNull();
+      expect(screen.getByText("Protected action running")).toBeTruthy();
+      expect(screen.queryByText("Protected action completed")).toBeNull();
+      open.mockRestore();
+    }
+
+    it("reopens for a second factor after Google, and completes once verified", async () => {
+      const { action } = setup();
+      await verifyWithGoogleThenGetSecondFactorDialog(action);
+      fireEvent.change(screen.getByPlaceholderText("123456"), {
+        target: { value: "123456" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Verify" }));
+      await waitFor(() => {
+        expect(screen.getByText("Protected action completed")).toBeTruthy();
+      });
+      expect(action).toHaveBeenCalledTimes(3);
+    });
+
+    it("resolves as canceled when the second-factor dialog is canceled", async () => {
+      const { action } = setup();
+      await verifyWithGoogleThenGetSecondFactorDialog(action);
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() => {
+        expect(screen.queryByText("Protected action running")).toBeNull();
+      });
+      expect(screen.queryByText("Protected action completed")).toBeNull();
+      expect(action).toHaveBeenCalledTimes(2);
+    });
+  });
 });

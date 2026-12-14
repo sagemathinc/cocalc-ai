@@ -82,14 +82,12 @@ function getFreshAuthEmail(status: FreshAuthStatus | null): string {
   return `${status?.email_address ?? ""}`.trim();
 }
 
+const TWO_FACTOR_SETUP_ALERT_ID = "fresh-auth-two-factor-setup";
+
 export function isFreshAuthRequiredError(err: unknown): boolean {
   const code = `${(err as any)?.code ?? ""}`.trim().toLowerCase();
   const message = `${(err as any)?.message ?? err ?? ""}`.toLowerCase();
-  return (
-    code === "fresh_auth_required" ||
-    code === "two_factor_required" ||
-    message.includes("fresh auth")
-  );
+  return code === "fresh_auth_required" || message.includes("fresh auth");
 }
 
 // The action needs a second factor (an authenticator code, a recovery code or
@@ -461,6 +459,9 @@ export function FreshAuthModal({
       }
       zIndex={FRESH_AUTH_MODAL_Z_INDEX}
       okButtonProps={{
+        "aria-describedby": needsTwoFactorSetup
+          ? TWO_FACTOR_SETUP_ALERT_ID
+          : undefined,
         disabled:
           saving ||
           factorEnabled == null ||
@@ -491,6 +492,7 @@ export function FreshAuthModal({
         ) : undefined}
         {needsTwoFactorSetup ? (
           <Alert
+            id={TWO_FACTOR_SETUP_ALERT_ID}
             type="warning"
             showIcon
             title="This action needs two-factor authentication"
@@ -500,7 +502,11 @@ export function FreshAuthModal({
           <Alert
             type="info"
             showIcon
-            title="Confirm with your authenticator app, a passkey, or a recovery code. Google or an email code can't confirm this action."
+            title={
+              emailAuthPending
+                ? "First approve by email, then confirm with your authenticator app, a passkey, or a recovery code. Google can't confirm this action."
+                : "Confirm with your authenticator app, a passkey, or a recovery code. Google or an email code alone can't confirm this action."
+            }
           />
         ) : undefined}
         {factorEnabled === false && !needsTwoFactorSetup ? (
