@@ -183,7 +183,7 @@ export function updateManagedVmSshConfig(opts: {
   // address, which may already belong to someone else: ssh reports the stop
   // instead of connecting anywhere.
   const stoppedLine = opts.stopped
-    ? `  ProxyCommand sh -c 'echo "cocalc: this VM is stopped; start it in CoCalc, then try again." >&2; exit 255'\n`
+    ? `  ProxyCommand sh -c 'echo "cocalc: this VM is not running (stopped, or still starting); start it in CoCalc and wait until it is running, then try again." >&2; exit 255'\n`
     : "";
   const block = `${markers.start}
 Host ${alias}

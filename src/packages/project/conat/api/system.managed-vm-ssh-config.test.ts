@@ -40,7 +40,7 @@ describe("managed VM SSH config", () => {
       stopped: true,
     });
     expect(stopped.content).toContain(
-      "  ProxyCommand sh -c 'echo \"cocalc: this VM is stopped; start it in CoCalc, then try again.\" >&2; exit 255'",
+      "  ProxyCommand sh -c 'echo \"cocalc: this VM is not running (stopped, or still starting); start it in CoCalc and wait until it is running, then try again.\" >&2; exit 255'",
     );
     // started again: no ProxyCommand
     const started = updateManagedVmSshConfig({
