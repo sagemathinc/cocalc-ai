@@ -15,7 +15,7 @@ export const termsPolicy: PublicPolicy = {
   navLabel: "Terms",
   slug: "terms",
   title: "Terms of Service",
-  updated: "October 19, 2026",
+  updated: "December 13, 2026",
   content: (
     <>
       <p>
@@ -35,6 +35,15 @@ export const termsPolicy: PublicPolicy = {
           have the authority to bind that company or other legal entity to these
           Terms. In that case, "you" and "your" will refer to that company or
           other legal entity.{" "}
+        </p>
+        <p>
+          SMI may use third-party cloud providers. Before access, you or your
+          organization must accept and comply with any additional terms SMI
+          presents for that service. Those terms form part of these Terms and
+          take precedence for that service in the event of a conflict. Subject
+          to applicable law and those additional terms, SMI’s warranty
+          disclaimers, damages exclusions and liability limits cover provider
+          failures and may also be enforced by the affected provider.
         </p>
       </PolicySection>
       <PolicySection title="Changes to Terms or Services">
