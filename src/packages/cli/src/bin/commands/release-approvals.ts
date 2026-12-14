@@ -122,9 +122,9 @@ export function registerAdminReleaseApprovalCommand(
       "time to expiry, e.g. 3600, 90m or 4h",
       "4h",
     )
-    .option(
+    .requiredOption(
       "--consumer-account-id <uuid>",
-      "only this account may consume the approval",
+      "the only account that may consume the approval (the runner's account)",
     )
     .option("--yes", "confirm creating this approval")
     .action(
@@ -133,7 +133,7 @@ export function registerAdminReleaseApprovalCommand(
           bindingFile: string;
           reason: string;
           expires: string;
-          consumerAccountId?: string;
+          consumerAccountId: string;
           yes?: boolean;
         },
         command: Command,
@@ -151,15 +151,12 @@ export function registerAdminReleaseApprovalCommand(
                 `pass --yes to approve binding ${binding_sha256} (check it with binding-sha256 first)`,
               );
             }
-            const consumer =
-              opts.consumerAccountId == null
-                ? undefined
-                : approvalId(opts.consumerAccountId);
+            const consumer = approvalId(opts.consumerAccountId);
             const approval = await hub.releaseApprovals.create({
               binding,
               reason: requiredText(opts.reason, "--reason"),
               expires_in_seconds: parseExpires(opts.expires),
-              ...(consumer ? { consumer_account_id: consumer } : {}),
+              consumer_account_id: consumer,
             });
             requireSameBinding(binding_sha256, approval?.binding_sha256);
             return approval;

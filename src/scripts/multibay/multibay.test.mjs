@@ -3296,8 +3296,9 @@ describe("admin entitlement overrides across bays", () => {
 
 describe("release approvals on the seed authority", () => {
   // One site-wide authority (the seed) holds release approvals. An admin homed
-  // on the attached bay creates one; it lands only on the seed, and of
-  // concurrent consumes by admins on both bays exactly one succeeds.
+  // on the attached bay creates one naming the runner account (homed on the
+  // seed); it lands only on the seed, another admin cannot consume it, and of
+  // concurrent consumes by the runner exactly one succeeds.
   const binding = {
     site: "multibay",
     action: "release.run",
@@ -3342,6 +3343,7 @@ describe("release approvals on the seed authority", () => {
       binding,
       reason: "multibay test",
       expires_in_seconds: 600,
+      consumer_account_id: seedAdmin.account_id,
     });
     assert.equal(created.state, "active");
     assert.equal(created.created_by, attachedAdmin.account_id);
@@ -3350,7 +3352,7 @@ describe("release approvals on the seed authority", () => {
     assert.equal(await countRows(ATTACHED, approval_id), 0);
   });
 
-  it("refuses a non-admin and a different binding", async () => {
+  it("refuses a non-admin, another admin and a different binding", async () => {
     await assert.rejects(
       bob.client.call("releaseApprovals.consume", { approval_id, binding }),
       /must be an admin/i,
@@ -3362,15 +3364,22 @@ describe("release approvals on the seed authority", () => {
       }),
       /binding_mismatch/,
     );
+    await assert.rejects(
+      attachedAdmin.client.call("releaseApprovals.consume", {
+        approval_id,
+        binding,
+      }),
+      /consumer_mismatch/,
+    );
   });
 
-  it("lets exactly one admin consume it, from either bay", async () => {
+  it("lets the runner consume it exactly once", async () => {
     const results = await Promise.allSettled([
       seedAdmin.client.call("releaseApprovals.consume", {
         approval_id,
         binding,
       }),
-      attachedAdmin.client.call("releaseApprovals.consume", {
+      seedAdmin.client.call("releaseApprovals.consume", {
         approval_id,
         binding,
       }),
@@ -3391,6 +3400,7 @@ describe("release approvals on the seed authority", () => {
       [
         ["created", null],
         ["consume_rejected", "binding_mismatch"],
+        ["consume_rejected", "consumer_mismatch"],
         ["consumed", null],
         ["consume_rejected", "consumed"],
       ],

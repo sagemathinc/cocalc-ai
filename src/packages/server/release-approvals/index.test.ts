@@ -54,6 +54,7 @@ test("create and revoke require admin fresh auth from the bound session", async 
     session_hash: "bound",
     binding: {} as any,
     reason: "r",
+    consumer_account_id: ACTOR,
   });
   expect(authorizeAdmin).toHaveBeenLastCalledWith(ACTOR, "bound", true);
   await releaseApprovalSeedControl.revoke({
@@ -117,6 +118,7 @@ test("other bays forward to the seed with the actor and bound session", async ()
     session_hash: "bound",
     binding: {} as any,
     reason: "r",
+    consumer_account_id: ACTOR,
   };
   expect(await releaseApprovalApi.create(opts)).toBe("remote-create");
   expect(createClient).toHaveBeenCalledWith("fabric", "seed");

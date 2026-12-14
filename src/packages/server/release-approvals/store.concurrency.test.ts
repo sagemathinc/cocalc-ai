@@ -60,12 +60,15 @@ describeRealPostgres("release approval consume concurrency", () => {
   };
 
   it("exactly one of many concurrent consumes succeeds", async () => {
+    // e.g. two copies of the same runner started at once
+    const runner = randomUUID();
     const { approval_id } = await store.createReleaseApprovalLocal({
       account_id: randomUUID(),
       binding,
       reason: "synthetic concurrency check",
+      consumer_account_id: runner,
     });
-    const runners = Array.from({ length: 12 }, () => randomUUID());
+    const runners = Array.from({ length: 12 }, () => runner);
     const results = await Promise.allSettled(
       runners.map((account_id) =>
         store.consumeReleaseApprovalLocal({ account_id, approval_id, binding }),

@@ -24,7 +24,7 @@ Table({
     binding: { type: "map", not_null: true },
     reason: { type: "string", not_null: true },
     created_by: { type: "uuid", not_null: true },
-    consumer_account_id: { type: "uuid" },
+    consumer_account_id: { type: "uuid", not_null: true },
     created: { type: "timestamp", not_null: true, pg_default: "now()" },
     expires: { type: "timestamp", not_null: true },
     consumed_at: { type: "timestamp" },

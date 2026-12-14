@@ -40,6 +40,7 @@ async function create(over: Record<string, unknown> = {}) {
     account_id: admin,
     binding: binding(),
     reason: "approve the synthetic plan",
+    consumer_account_id: runner,
     ...over,
   });
 }
@@ -70,7 +71,7 @@ test("create binds the canonical binding and audits the creation", async () => {
     binding_sha256: releaseApprovalBindingSha256(binding()),
     state: "active",
     created_by: admin,
-    consumer_account_id: null,
+    consumer_account_id: runner,
     consumed_at: null,
     revoked_at: null,
   });
@@ -149,8 +150,8 @@ test.each([
   },
 );
 
-test("an approval that names a consumer refuses every other account", async () => {
-  const { approval_id } = await create({ consumer_account_id: runner });
+test("only the named consumer may consume", async () => {
+  const { approval_id } = await create();
   await expect(
     consumeReleaseApprovalLocal({
       account_id: other,
@@ -245,6 +246,8 @@ test("invalid input is rejected before anything is written", async () => {
     { expires_in_seconds: 24 * 3600 + 1 },
     { expires_in_seconds: 1.5 },
     { consumer_account_id: "not-a-uuid" },
+    { consumer_account_id: undefined },
+    { consumer_account_id: null },
     { binding: binding({ plan_sha256: "abc" }) },
     { binding: binding({ token: "x" }) },
   ]) {

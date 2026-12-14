@@ -26,8 +26,8 @@ export interface ReleaseApproval {
   created_by: string;
   created: string;
   expires: string;
-  // If set, only this account may consume the approval.
-  consumer_account_id: string | null;
+  // The only account that may consume the approval (the runner's account).
+  consumer_account_id: string;
   consumed_at: string | null;
   consumed_by: string | null;
   revoked_at: string | null;
@@ -59,7 +59,7 @@ export interface CreateReleaseApprovalRequest {
   reason: string;
   // Seconds until the approval expires (default 4 hours, at most 24 hours).
   expires_in_seconds?: number;
-  consumer_account_id?: string;
+  consumer_account_id: string;
 }
 
 export interface ReleaseApprovalsApi {

@@ -93,7 +93,7 @@ type Row = {
   binding_sha256: string;
   reason: string;
   created_by: string;
-  consumer_account_id: string | null;
+  consumer_account_id: string;
   created: Date;
   expires: Date;
   consumed_at: Date | null;
@@ -188,17 +188,16 @@ export async function createReleaseApprovalLocal({
   binding: unknown;
   reason: unknown;
   expires_in_seconds?: unknown;
-  consumer_account_id?: unknown;
+  consumer_account_id: unknown;
 }): Promise<ReleaseApproval> {
   const actor = uuid(account_id, "account_id");
   const binding = normalizeReleaseApprovalBinding(input);
   const binding_sha256 = releaseApprovalBindingSha256(binding);
   const why = reasonText(reason);
   const seconds = expiresIn(expires_in_seconds);
-  const consumer =
-    consumer_account_id == null
-      ? null
-      : uuid(consumer_account_id, "consumer_account_id");
+  // Required: an approval that any admin could consume could be used up by
+  // someone other than the intended runner before it runs.
+  const consumer = uuid(consumer_account_id, "consumer_account_id");
   const approval_id = randomUUID();
   return await transaction(async (db) => {
     const { rows } = await db.query<Row>(
@@ -241,7 +240,7 @@ export async function consumeReleaseApprovalLocal({
       `UPDATE release_approvals SET consumed_at=NOW(), consumed_by=$2
         WHERE approval_id=$1 AND binding_sha256=$3
           AND consumed_at IS NULL AND revoked_at IS NULL AND expires > NOW()
-          AND (consumer_account_id IS NULL OR consumer_account_id=$2)
+          AND consumer_account_id=$2
         RETURNING ${COLUMNS}`,
       [id, actor, binding_sha256],
     );
@@ -275,8 +274,7 @@ export async function consumeReleaseApprovalLocal({
               ? "expired"
               : row.binding_sha256 !== binding_sha256
                 ? "binding_mismatch"
-                : row.consumer_account_id != null &&
-                    row.consumer_account_id !== actor
+                : row.consumer_account_id !== actor
                   ? "consumer_mismatch"
                   : // the approval became usable again: impossible, since
                     // nothing clears consumed/revoked; refuse anyway

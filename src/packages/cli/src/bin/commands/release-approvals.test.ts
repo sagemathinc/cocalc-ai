@@ -75,8 +75,27 @@ test("create requires --yes and sends the normalized binding", async () => {
     reply: () => ({ approval_id: APPROVAL, binding_sha256: SHA }),
   });
   await assert.rejects(
-    h.run(["create", "--binding-file", "binding.json", "--reason", "go"]),
+    h.run([
+      "create",
+      "--binding-file",
+      "binding.json",
+      "--reason",
+      "go",
+      "--consumer-account-id",
+      CONSUMER,
+    ]),
     /pass --yes to approve binding [0-9a-f]{64}/,
+  );
+  // the consumer is required: an unnamed one could be used up by anyone
+  await assert.rejects(
+    h.run([
+      "create",
+      "--binding-file",
+      "binding.json",
+      "--reason",
+      "go",
+      "--yes",
+    ]),
   );
   assert.deepEqual(h.calls, []);
   await h.run([
@@ -115,6 +134,8 @@ test("create and consume refuse a hub reply bound to another binding", async () 
       "binding.json",
       "--reason",
       "go",
+      "--consumer-account-id",
+      CONSUMER,
       "--yes",
     ]),
     /bound a different binding/,
