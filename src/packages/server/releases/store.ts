@@ -186,9 +186,21 @@ async function appendEventWithDb(
   return { ...e, created: new Date(e.created).toISOString() };
 }
 
+// The stored plan document must hash to the stored plan_sha256: what the
+// page shows and the runner runs is the stored document, so the hash is
+// checked against it, not only against what a caller once sent.
+function assertStoredPlan(row: Row): void {
+  if (row.plan == null || releasePlanSha256(row.plan) !== row.plan_sha256) {
+    throw Object.assign(
+      Error(`release ${row.number}'s stored plan does not match its hash`),
+      { code: "release_plan_integrity" },
+    );
+  }
+}
+
 async function lockRelease(db: Query, number: number): Promise<Row> {
   const { rows } = await db.query<Row>(
-    `SELECT ${COLUMNS} FROM release_records WHERE number=$1 FOR UPDATE`,
+    `SELECT ${COLUMNS},plan FROM release_records WHERE number=$1 FOR UPDATE`,
     [number],
   );
   if (rows.length === 0) throw Error(`release ${number} not found`);
@@ -241,7 +253,7 @@ export async function createReleaseLocal({
     const { rows } = await db.query<Row>(
       `INSERT INTO release_records(number,title,site,action,plan,plan_sha256,commits,digests,binding_sha256,status,supersedes,created_by)
        SELECT COALESCE(MAX(number),0)+1,$1,$2,$3,$4,$5,$6,$7,$8,'draft',$9,$10 FROM release_records
-       RETURNING ${COLUMNS}`,
+       RETURNING ${COLUMNS},plan`,
       [
         name,
         binding.site,
@@ -255,6 +267,9 @@ export async function createReleaseLocal({
         actor,
       ],
     );
+    // The plan is shown and run from what was stored: refuse a plan whose
+    // stored form does not hash to the same value (rolls back the insert).
+    assertStoredPlan(rows[0]);
     const record = toRecord(rows[0]);
     await appendEventWithDb(db, {
       number: record.number,
@@ -332,6 +347,7 @@ export async function approveReleaseLocal({
         `release ${n} is ${row.status}; only a draft can be approved`,
       );
     }
+    assertStoredPlan(row);
     if (shown !== row.plan_sha256) {
       throw Object.assign(
         Error(

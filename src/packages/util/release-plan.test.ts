@@ -56,6 +56,9 @@ test.each([
   ["  Staging.Cocalc.Example ", "staging.cocalc.example"],
   ["https://cocalc.example/base", "cocalc.example"],
   ["http://localhost:7001", "localhost"],
+  ["[::1]:8443", "::1"],
+  ["https://[2001:db8::1]/base", "2001:db8::1"],
+  ["bad host name", undefined],
   ["", undefined],
   [undefined, undefined],
 ])("site from dns %p", (dns, site) => {

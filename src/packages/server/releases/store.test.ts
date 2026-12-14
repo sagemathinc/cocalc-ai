@@ -160,12 +160,32 @@ test("approve refuses a plan hash other than the stored one, writing nothing", a
   expect((await getReleaseLocal({ number })).release.status).toBe("draft");
 });
 
+test("approve refuses a stored plan that no longer matches its hash", async () => {
+  const { number } = await createReleaseLocal(input());
+  // e.g. an out-of-band database write
+  await getPool().query("UPDATE release_records SET plan=$2 WHERE number=$1", [
+    number,
+    { ...PLAN, steps: ["upgrade", "verify", "extra"] },
+  ]);
+  await expect(approve(number)).rejects.toMatchObject({
+    code: "release_plan_integrity",
+  });
+  const { rows } = await getPool().query(
+    "SELECT count(*)::int AS n FROM release_approvals",
+  );
+  expect(rows[0].n).toBe(0);
+});
+
 test("run events: only the consumer, only after consume, in order", async () => {
   const { number } = await createReleaseLocal(input());
   const { approval } = await approve(number);
   // not before the approval is consumed
   await expect(
-    appendReleaseEventLocal({ account_id: runner, number, kind: "run_started" }),
+    appendReleaseEventLocal({
+      account_id: runner,
+      number,
+      kind: "run_started",
+    }),
   ).rejects.toThrow("must be consumed");
   const got = await getReleaseLocal({ number });
   await consumeReleaseApprovalLocal({
@@ -191,7 +211,11 @@ test("run events: only the consumer, only after consume, in order", async () => 
   });
   // steps need a running release
   await expect(
-    appendReleaseEventLocal({ account_id: runner, number, kind: "step_started" }),
+    appendReleaseEventLocal({
+      account_id: runner,
+      number,
+      kind: "step_started",
+    }),
   ).rejects.toThrow("approved");
   for (const [kind, detail] of [
     ["run_started", null],
@@ -216,7 +240,11 @@ test("run events: only the consumer, only after consume, in order", async () => 
   ]);
   // nothing runs again after completion
   await expect(
-    appendReleaseEventLocal({ account_id: runner, number, kind: "run_started" }),
+    appendReleaseEventLocal({
+      account_id: runner,
+      number,
+      kind: "run_started",
+    }),
   ).rejects.toThrow("completed");
 });
 
@@ -229,7 +257,12 @@ test("hub-only and malformed events are refused", async () => {
   }
   for (const detail of [[1], "x", { big: "x".repeat(17 * 1024) }]) {
     await expect(
-      appendReleaseEventLocal({ account_id: admin, number, kind: "note", detail }),
+      appendReleaseEventLocal({
+        account_id: admin,
+        number,
+        kind: "note",
+        detail,
+      }),
     ).rejects.toThrow();
   }
   await expect(

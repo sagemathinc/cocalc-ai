@@ -82,7 +82,14 @@ export function releasePlanSha256(plan: unknown): string {
 export function releaseSiteFromDns(dns: unknown): string | undefined {
   let s = `${dns ?? ""}`.trim().toLowerCase();
   if (!s) return undefined;
-  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//, "");
-  s = s.split("/")[0].split(":")[0];
-  return s || undefined;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//.test(s)) s = `https://${s}`;
+  let host: string;
+  try {
+    host = new URL(s).hostname;
+  } catch {
+    return undefined;
+  }
+  // IPv6 literals keep their brackets in URL.hostname; drop them.
+  host = host.replace(/^\[(.*)\]$/, "$1");
+  return host || undefined;
 }
