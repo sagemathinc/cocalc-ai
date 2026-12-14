@@ -3310,6 +3310,8 @@ describe("release approvals on the seed authority", () => {
   let seedAdmin;
   let approval_id;
 
+  // An admin with an active second factor: create and revoke need fresh auth
+  // with a recent second factor (the harness session has one).
   async function makeAdmin(home_bay_id, name) {
     const account = await createAccount(cluster, { home_bay_id, name });
     await runInBay(
@@ -3318,6 +3320,9 @@ describe("release approvals on the seed authority", () => {
       `const getPool = require("@cocalc/database/pool").default;
        await getPool().query(
          "UPDATE accounts SET groups=ARRAY['admin'] WHERE account_id=$1",
+         [${JSON.stringify(account.account_id)}]);
+       await getPool().query(
+         "INSERT INTO account_second_factors(id,account_id,type,label,status,created,activated_at) VALUES(gen_random_uuid(),$1,'totp','test','active',NOW(),NOW())",
          [${JSON.stringify(account.account_id)}]);`,
     );
     account.client = await client(account);
