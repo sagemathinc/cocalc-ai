@@ -202,8 +202,16 @@ You can also cancel or change your subscription:
     // No from_id: that makes it a system notice (sent as the support
     // account), which is also delivered as a notification and emailed.  A
     // message with an explicit from_id is a plain inbox message only, so
-    // renewal reminders never reached anyone's email.
-    await send({ to_ids: [account_id], subject, body });
+    // renewal reminders never reached anyone's email.  It is a billing
+    // notice, and its delivery is required: if the notice can't be created,
+    // renewal_email isn't stamped, so the next run tries again.
+    await send({
+      to_ids: [account_id],
+      subject,
+      body,
+      noticeType: "billing_subscription_renewal",
+      requireAccountNoticeDelivery: true,
+    });
     await pool.query(
       "UPDATE subscriptions SET renewal_email=NOW() WHERE id=$1",
       [id],

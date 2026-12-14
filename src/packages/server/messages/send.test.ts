@@ -162,4 +162,39 @@ describe("system message delivery", () => {
       }),
     ).rejects.toThrow("must be internal system messages");
   });
+
+  it("passes a notice type to the durable account notice, only for system messages", async () => {
+    queryMock = jest.fn(async (sql: string) => {
+      if (sql.includes("SELECT id FROM messages")) {
+        return { rows: [] };
+      }
+      if (sql.includes("INSERT INTO messages")) {
+        return { rows: [{ id: 51 }] };
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    });
+    const { default: send } = await import("./send");
+    await send({
+      to_ids: ["11111111-1111-4111-8111-111111111111"],
+      subject: "Upcoming CoCalc Subscription Renewal - Id 7",
+      body: "Renews soon.",
+      noticeType: "billing_subscription_renewal",
+      requireAccountNoticeDelivery: true,
+    });
+    expect(mirrorSystemMessageToAccountNoticeMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message_id: 51,
+        noticeType: "billing_subscription_renewal",
+      }),
+    );
+    await expect(
+      send({
+        from_id: "22222222-2222-4222-8222-222222222222",
+        to_ids: ["11111111-1111-4111-8111-111111111111"],
+        subject: "Not billing",
+        body: "",
+        noticeType: "billing_subscription_renewal",
+      }),
+    ).rejects.toThrow("only internal system messages may set a notice type");
+  });
 });

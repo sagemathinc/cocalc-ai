@@ -21,6 +21,7 @@ export async function mirrorSystemMessageToAccountNotice(opts: {
   body: string;
   message_id: number;
   operationalIncident?: boolean;
+  noticeType?: string;
 }) {
   const target_account_ids = Array.from(
     new Set(
@@ -47,7 +48,9 @@ export async function mirrorSystemMessageToAccountNotice(opts: {
       title: opts.subject,
       body_markdown: opts.body,
       severity: opts.operationalIncident ? "error" : "info",
-      notice_type: opts.operationalIncident ? "operator_incident" : undefined,
+      notice_type: opts.operationalIncident
+        ? "operator_incident"
+        : opts.noticeType || undefined,
       origin_label: opts.operationalIncident
         ? "Operations"
         : DEFAULT_ORIGIN_LABEL,
@@ -61,7 +64,9 @@ export async function mirrorSystemMessageToAccountNotice(opts: {
         title: opts.subject,
         body_markdown: opts.body,
         severity: opts.operationalIncident ? "error" : "info",
-        notice_type: opts.operationalIncident ? "operator_incident" : undefined,
+        notice_type: opts.operationalIncident
+          ? "operator_incident"
+          : opts.noticeType || undefined,
         origin_label: opts.operationalIncident
           ? "Operations"
           : DEFAULT_ORIGIN_LABEL,
@@ -78,6 +83,7 @@ export async function mirrorSystemMessageToAccountNoticeBestEffort(opts: {
   body: string;
   message_id: number;
   operationalIncident?: boolean;
+  noticeType?: string;
 }) {
   try {
     await mirrorSystemMessageToAccountNotice(opts);

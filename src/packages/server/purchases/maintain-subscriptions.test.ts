@@ -237,6 +237,10 @@ describe("test maintainSubscriptions", () => {
     expect(mockSend).toHaveBeenCalledTimes(1);
     // a system notice (no explicit sender), so it is also emailed
     expect(mockSend.mock.calls[0][0].from_id).toBeUndefined();
+    expect(mockSend.mock.calls[0][0].noticeType).toBe(
+      "billing_subscription_renewal",
+    );
+    expect(mockSend.mock.calls[0][0].requireAccountNoticeDelivery).toBe(true);
     expect(mockSend.mock.calls[0][0].to_ids).toEqual([account_id]);
     const body = mockSend.mock.calls[0][0].body;
     expect(body).toContain(formatRenewalDate(current_period_end));
