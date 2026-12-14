@@ -243,7 +243,7 @@ export function volumeAttachmentLabel(
 }
 
 /** Machines in the VM's region that are in stock now, other than its own:
- * the same GPU first, then the cheapest. */
+ * the same GPU first, then (for a GPU VM) other GPUs, then the cheapest. */
 export function capacityAlternatives(
   vm: ComputeVm,
   catalog: ComputeCatalog | undefined,
@@ -262,6 +262,8 @@ export function capacityAlternatives(
   };
   const sameGpu = (option: HostFieldOption) =>
     (option.meta as any)?.machine?.gpu_type === (vm.gpu_type ?? null);
+  const hasGpu = (option: HostFieldOption) =>
+    !!(option.meta as any)?.machine?.gpu_type;
   return providerUi
     .machineChangeOptions(providerCatalog(catalog, vm.provider), selection, vm)
     .filter(
@@ -273,6 +275,7 @@ export function capacityAlternatives(
     .sort(
       (a, b) =>
         Number(sameGpu(b)) - Number(sameGpu(a)) ||
+        (vm.gpu_type ? Number(hasGpu(b)) - Number(hasGpu(a)) : 0) ||
         (a.hourlyRate ?? Infinity) - (b.hourlyRate ?? Infinity),
     )
     .slice(0, limit);
@@ -300,17 +303,24 @@ export function CapacityAlternatives({
   return (
     <Space direction="vertical" size={4}>
       <Text strong>In stock now in {vm.region}:</Text>
-      {alternatives.map((option) => (
-        <Button
-          key={option.value}
-          size="small"
-          onClick={() => onSwitch(vm, option.value)}
-          style={{ height: "auto", textAlign: "left", whiteSpace: "normal" }}
-        >
-          Switch to {option.mainLabel ?? option.value}
-          {option.priceLabel ? ` (${option.priceLabel})` : ""} and start
-        </Button>
-      ))}
+      {alternatives.map((option) => {
+        // a GPU VM's user should not switch to a CPU machine unawares
+        const noGpu = !!vm.gpu_type && !(option.meta as any)?.machine?.gpu_type;
+        const details = [noGpu ? "no GPU" : undefined, option.priceLabel]
+          .filter(Boolean)
+          .join(", ");
+        return (
+          <Button
+            key={option.value}
+            size="small"
+            onClick={() => onSwitch(vm, option.value)}
+            style={{ height: "auto", textAlign: "left", whiteSpace: "normal" }}
+          >
+            Switch to {option.mainLabel ?? option.value}
+            {details ? ` (${details})` : ""} and start
+          </Button>
+        );
+      })}
     </Space>
   );
 }

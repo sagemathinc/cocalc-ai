@@ -18,6 +18,7 @@ import {
 import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
 import { catalog as baseCatalog } from "@cocalc/frontend/course/test/course-vm-template-fixture";
 import {
+  CapacityAlternatives,
   capacityAlternatives,
   VmCreateModal,
   VmMachineTypeModal,
@@ -549,5 +550,37 @@ describe("ways out of no capacity", () => {
         (o) => o.value,
       ),
     ).toEqual(["n3-A100x1-bigroot", "n1-cpu-medium"]);
+  });
+
+  it("for a GPU VM, offers other GPUs before cheaper CPU machines, and says which have no GPU", () => {
+    const l40 = { ...stopped("n3-L40x1", "L40"), name: "hs2" };
+    // no L40 in stock: the A100 first although the CPU machine is cheaper
+    expect(capacityAlternatives(l40, catalog).map((o) => o.value)).toEqual([
+      "n3-A100x1",
+      "n1-cpu-medium",
+    ]);
+    const onSwitch = jest.fn();
+    render(
+      <CapacityAlternatives vm={l40} catalog={catalog} onSwitch={onSwitch} />,
+    );
+    const buttons = screen.getAllByRole("button");
+    expect(buttons[0]).not.toHaveTextContent("no GPU");
+    expect(buttons[1]).toHaveTextContent(
+      /n1-cpu-medium \(no GPU, .*\) and start/,
+    );
+    fireEvent.click(buttons[1]);
+    expect(onSwitch).toHaveBeenCalledWith(l40, "n1-cpu-medium");
+  });
+
+  it("(control) a CPU VM's alternatives are just the cheapest, unlabeled", () => {
+    const cpu = stopped("n1-cpu-large", null);
+    expect(capacityAlternatives(cpu, catalog).map((o) => o.value)).toEqual([
+      "n1-cpu-medium",
+      "n3-A100x1",
+    ]);
+    render(
+      <CapacityAlternatives vm={cpu} catalog={catalog} onSwitch={jest.fn()} />,
+    );
+    expect(screen.queryByText(/no GPU/)).toBeNull();
   });
 });
