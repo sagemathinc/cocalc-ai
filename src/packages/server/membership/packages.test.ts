@@ -13,6 +13,10 @@ let projectControlSetUsageAccountMock: jest.Mock;
 let projectDetailsGetMock: jest.Mock;
 let getVerifiedEmailAddressesMock: jest.Mock;
 
+jest.mock("./reserved-seat-notice", () => ({
+  notifyReservedSeatBestEffort: jest.fn(async () => true),
+}));
+
 jest.mock("@cocalc/conat/inter-bay/api", () => {
   const actual = jest.requireActual("@cocalc/conat/inter-bay/api");
   return {
@@ -53,6 +57,7 @@ import purchaseMembershipPackage, {
   purchaseMembershipPackages,
 } from "@cocalc/server/purchases/membership-package";
 import { uuid } from "@cocalc/util/misc";
+import { notifyReservedSeatBestEffort } from "./reserved-seat-notice";
 import { resolveMembershipForAccount } from "./resolve";
 import * as membershipGrants from "./grants";
 import {
@@ -660,6 +665,45 @@ describe("membership packages", () => {
       });
     },
   );
+
+  it("tells the holder of a team seat reserved by email, and only then", async () => {
+    const owner_account_id = uuid();
+    const member_account_id = uuid();
+    await createTestAccount(owner_account_id);
+    await createTestAccount(member_account_id);
+    const package_id = await createTestMembershipPackage({
+      owner_account_id,
+      kind: "team",
+      membership_class: teamTier,
+      seat_count: 3,
+    });
+    jest.mocked(notifyReservedSeatBestEffort).mockClear();
+    const reserved = await assignMembershipPackageSeat({
+      package_id,
+      email_address: "Reserved-TA@Example.com",
+      assigned_by_account_id: owner_account_id,
+    });
+    expect(notifyReservedSeatBestEffort).toHaveBeenCalledTimes(1);
+    expect(notifyReservedSeatBestEffort).toHaveBeenCalledWith({
+      package_id,
+      assignment_id: reserved.id,
+      email_address: "reserved-ta@example.com",
+      membership_class: teamTier,
+      assigned_by_account_id: owner_account_id,
+    });
+    // the same address again, or an assignment by account: no notice
+    await assignMembershipPackageSeat({
+      package_id,
+      email_address: "reserved-ta@example.com",
+      assigned_by_account_id: owner_account_id,
+    });
+    await assignMembershipPackageSeat({
+      package_id,
+      account_id: member_account_id,
+      assigned_by_account_id: owner_account_id,
+    });
+    expect(notifyReservedSeatBestEffort).toHaveBeenCalledTimes(1);
+  });
 
   it("assigns seats, resolves grant-backed membership, and revokes assignments", async () => {
     const owner_account_id = uuid();
