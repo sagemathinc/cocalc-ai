@@ -255,6 +255,17 @@ describe("the container bootstrap (a pod's entrypoint)", () => {
     expect(script).toContain("/usr/sbin/sshd -t");
   });
 
+  it("keeps package caches off the network volume and lets Jupyter write there", () => {
+    // live on RunPod: uv's cache filled a 10 GB /home, and Jupyter refused
+    // to start a kernel because the volume can't make files 0600
+    expect(script).toContain(
+      "SetEnv UV_CACHE_DIR=/var/cache/cocalc-user/uv PIP_CACHE_DIR=/var/cache/cocalc-user/pip JUPYTER_ALLOW_INSECURE_WRITES=1",
+    );
+    expect(script).toContain(
+      "install -d -m 0755 -o user -g user /var/cache/cocalc-user",
+    );
+  });
+
   it("creates /home/user as the user (root may not chown on the volume) and keeps the host keys there", () => {
     expect(script).toContain("runuser -u user -- mkdir /home/user");
     expect(script).toContain("mountpoint -q /home");

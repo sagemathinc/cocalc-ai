@@ -112,14 +112,21 @@ if test "$restored" = no; then
   done
 fi
 
-# sshd: keys only, no root, only the user
+# sshd: keys only, no root, only the user. /home is a network filesystem:
+# package caches go to the container's local disk (fast, and they need no
+# persistence; uv's cache alone filled a 10 GB /home during a PyTorch
+# install), and Jupyter is told that files there can't be made private
+# (it refuses to start a kernel otherwise; the volume ignores modes, and
+# the container has no other users).
 install -d -m 0755 /etc/ssh/sshd_config.d /run/sshd
+install -d -m 0755 -o user -g user /var/cache/cocalc-user
 cat >/etc/ssh/sshd_config.d/00-cocalc-managed-vm.conf <<'EOF'
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin no
 AllowUsers user
 StrictModes no
+SetEnv UV_CACHE_DIR=/var/cache/cocalc-user/uv PIP_CACHE_DIR=/var/cache/cocalc-user/pip JUPYTER_ALLOW_INSECURE_WRITES=1
 EOF
 /usr/sbin/sshd -t
 
