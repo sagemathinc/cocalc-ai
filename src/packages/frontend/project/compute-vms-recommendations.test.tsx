@@ -105,20 +105,20 @@ it("carries a selected recommendation through the real create form without chang
   await waitFor(() => expect(mockGetCatalog).toHaveBeenCalledTimes(1));
   expect(select.closest(".ant-select")).toHaveTextContent("Notebook CPU");
   expect(
-    screen.getByRole("button", { name: "Create server", exact: true }),
+    screen.getByRole("button", { name: "Create VM", exact: true }),
   ).toBeDisabled();
   await act(async () => finish(catalog));
   await screen.findByText(/Current estimate:/);
   await user.click(
-    screen.getByRole("button", { name: "Create server", exact: true }),
+    screen.getByRole("button", { name: "Create VM", exact: true }),
   );
   await waitFor(() =>
     expect(
-      screen.getAllByRole("button", { name: "Create server", exact: true }),
+      screen.getAllByRole("button", { name: "Create VM", exact: true }),
     ).toHaveLength(2),
   );
   await user.click(
-    screen.getAllByRole("button", { name: "Create server", exact: true })[1],
+    screen.getAllByRole("button", { name: "Create VM", exact: true })[1],
   );
   await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
   expect(onCreate.mock.calls[0][0]).toMatchObject({

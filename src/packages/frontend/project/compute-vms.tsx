@@ -1032,7 +1032,7 @@ export function VmCreateModal({
           ? "Configure recommended virtual machine"
           : initial.name
             ? `Create ${initial.name}`
-            : "Create server"
+            : "Create virtual machine"
       }
       onCancel={onCancel}
       footer={
@@ -1136,7 +1136,7 @@ export function VmCreateModal({
                       </Space>
                     )
                   }
-                  okText="Create server"
+                  okText="Create VM"
                   cancelText="Review"
                   okButtonProps={{ loading: saving }}
                   styles={{ root: { maxWidth: 480 } }}
@@ -1169,7 +1169,7 @@ export function VmCreateModal({
                     }
                     onClick={reviewCreate}
                   >
-                    Create server
+                    Create VM
                   </Button>
                 </Popconfirm>
               </Flex>
@@ -1255,7 +1255,7 @@ export function VmCreateModal({
                 {
                   required: true,
                   whitespace: true,
-                  message: "Enter a name for this server.",
+                  message: "Enter a name for this VM.",
                 },
                 {
                   pattern: /^[a-z][a-z0-9-]{0,31}$/,
@@ -5199,7 +5199,7 @@ export function ProjectComputeVms({
                 setVmModalOpen(true);
               }}
             >
-              Create server
+              Create VM
             </Button>
           )}
           <Button

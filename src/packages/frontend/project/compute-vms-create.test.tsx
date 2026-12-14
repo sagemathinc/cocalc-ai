@@ -49,7 +49,7 @@ it("distinguishes loading, unknown failure, and a ready catalog", async () => {
   expect(screen.queryByText("VM creation unavailable")).toBeNull();
   expect(screen.queryByText("Catalog could not be loaded.")).toBeNull();
   expect(
-    screen.getByRole("button", { name: "Create server", exact: true }),
+    screen.getByRole("button", { name: "Create VM", exact: true }),
   ).toBeDisabled();
 
   rerender(
@@ -64,14 +64,14 @@ it("distinguishes loading, unknown failure, and a ready catalog", async () => {
   await user.keyboard("{Enter}");
   expect(onRetryCatalog).toHaveBeenCalledTimes(1);
   expect(
-    screen.getByRole("button", { name: "Create server", exact: true }),
+    screen.getByRole("button", { name: "Create VM", exact: true }),
   ).toBeDisabled();
 
   rerender(<VmCreateModal {...props} />);
   expect(screen.queryByText("Unable to load VM catalog")).toBeNull();
   expect(screen.queryByText("Loading VM catalog")).toBeNull();
   expect(
-    screen.getByRole("button", { name: "Create server", exact: true }),
+    screen.getByRole("button", { name: "Create VM", exact: true }),
   ).toBeEnabled();
   const requiredLabels = screen
     .getByRole("dialog", { name: "Create Test VM" })
@@ -110,10 +110,10 @@ it("opens the real VM form without a catalog but blocks creation", () => {
     />,
   );
   expect(
-    screen.getByRole("dialog", { name: "Create server" }),
+    screen.getByRole("dialog", { name: "Create virtual machine" }),
   ).toBeInTheDocument();
   expect(screen.getByText(/administrator must configure/i)).toBeInTheDocument();
-  const create = screen.getByRole("button", { name: "Create server", exact: true });
+  const create = screen.getByRole("button", { name: "Create VM", exact: true });
   expect(create).toBeDisabled();
   fireEvent.click(create);
   expect(onCreate).not.toHaveBeenCalled();
