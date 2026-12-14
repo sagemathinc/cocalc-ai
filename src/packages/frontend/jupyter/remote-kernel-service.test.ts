@@ -220,3 +220,72 @@ it("avoids unknown and incompatible environment names and reuses matching recipe
     ]),
   ).toBe("student-gpu-gpu-3");
 });
+
+describe("parseRemoteKernelProgress", () => {
+  it("reads the steps written so far, skipping a partial last line", () => {
+    const { parseRemoteKernelProgress } = jest.requireActual(
+      "./remote-kernel-service",
+    );
+    expect(
+      parseRemoteKernelProgress(
+        '{"step":"uv","message":"Installing uv","at":1}\n' +
+          '{"step":"torch","message":"Installing PyTorch","at":2}\n' +
+          '{"step":"gpu-te',
+      ).map((event) => event.step),
+    ).toEqual(["uv", "torch"]);
+    expect(parseRemoteKernelProgress("")).toEqual([]);
+  });
+});
+
+describe("setup progress", () => {
+  afterEach(() => jest.useRealTimers());
+
+  function execWith(helpText: string, progressText: string) {
+    let setupArgs: string[] = [];
+    let finishSetup!: () => void;
+    (webapp_client.project_client.exec as jest.Mock).mockImplementation(
+      async ({ command, args }) => {
+        if (command === "reflect" && args.includes("--help")) {
+          return { stdout: helpText, exit_code: 0 };
+        }
+        if (command === "cat") return { stdout: progressText, exit_code: 0 };
+        if (command === "rm") return { stdout: "", exit_code: 0 };
+        setupArgs = args;
+        await new Promise<void>((resolve) => (finishSetup = resolve));
+        return { stdout: '{"kernel":"reflect-gpu"}', exit_code: 0 };
+      },
+    );
+    return { args: () => setupArgs, finish: () => finishSetup() };
+  }
+
+  it("reads the steps from reflect's progress file while the setup runs", async () => {
+    jest.useFakeTimers();
+    const exec = execWith(
+      "  --progress-file <path>  append one JSON line per setup step",
+      '{"step":"torch","message":"Installing PyTorch","at":1}\n',
+    );
+    const seen: string[][] = [];
+    const done = setupRemoteKernel("project-progress", config, (events) =>
+      seen.push(events.map((e) => e.step)),
+    );
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(exec.args()).toContain("--progress-file");
+    expect(seen.at(-1)).toEqual(["torch"]);
+    exec.finish();
+    await expect(done).resolves.toBe("reflect-gpu");
+    // the progress file is removed afterwards
+    expect(webapp_client.project_client.exec).toHaveBeenCalledWith(
+      expect.objectContaining({ command: "rm" }),
+    );
+  });
+
+  it("(control) an older reflect gets no progress option", async () => {
+    const exec = execWith("  --recipe <recipe>  python or pytorch-cu128", "");
+    const done = setupRemoteKernel("project-old", config, () => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    exec.finish();
+    await expect(done).resolves.toBe("reflect-gpu");
+    expect(exec.args()).not.toContain("--progress-file");
+  });
+});

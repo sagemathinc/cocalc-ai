@@ -30,6 +30,7 @@ import {
   suggestedEnvironment,
   isUnknownRemoteSshHost,
   type RemoteKernelProbe,
+  type RemoteKernelProgressEvent,
   type RemoteKernelSetup,
 } from "./remote-kernel-service";
 
@@ -64,6 +65,7 @@ export default function RemoteKernel({
   const [setupTask, setSetupTask] = useState<{
     started: number;
     what: string;
+    steps?: RemoteKernelProgressEvent[];
   }>();
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
@@ -272,17 +274,24 @@ export default function RemoteKernel({
         started: Date.now(),
         what: remoteKernelSetupDescription(host, mode, choice, recipe),
       });
-      const name = await setupRemoteKernel(project_id, {
-        ...values,
-        host,
-        kernel:
-          mode !== "existing" && choice.startsWith("/") ? choice : undefined,
-        python: mode === "existing" ? values.python : undefined,
-        recipe:
-          mode === "existing" || choice.startsWith("/")
-            ? undefined
-            : values.recipe,
-      });
+      const name = await setupRemoteKernel(
+        project_id,
+        {
+          ...values,
+          host,
+          kernel:
+            mode !== "existing" && choice.startsWith("/") ? choice : undefined,
+          python: mode === "existing" ? values.python : undefined,
+          recipe:
+            mode === "existing" || choice.startsWith("/")
+              ? undefined
+              : values.recipe,
+        },
+        (steps) => {
+          if (current === generation.current)
+            setSetupTask((task) => (task ? { ...task, steps } : task));
+        },
+      );
       if (current !== generation.current) return;
       await onRegistered(name);
       if (current !== generation.current) return;
@@ -653,7 +662,35 @@ export default function RemoteKernel({
                   <div role="status" aria-live="polite">
                     {busy && setupTask ? (
                       <div style={{ marginBottom: 12 }}>
-                        <div>{setupTask.what}</div>
+                        {setupTask.steps?.length ? (
+                          <ol
+                            aria-label="Setup steps"
+                            style={{
+                              margin: "0 0 4px",
+                              paddingInlineStart: 20,
+                            }}
+                          >
+                            {setupTask.steps.map((step, index) => {
+                              const last =
+                                index === setupTask.steps!.length - 1;
+                              return (
+                                <li
+                                  key={`${step.step}-${index}`}
+                                  aria-current={last ? "step" : undefined}
+                                  style={{
+                                    fontWeight: last ? 600 : undefined,
+                                    opacity: last ? 1 : 0.7,
+                                  }}
+                                >
+                                  {step.message}
+                                  {last ? "…" : " ✓"}
+                                </li>
+                              );
+                            })}
+                          </ol>
+                        ) : (
+                          <div>{setupTask.what}</div>
+                        )}
                         <div style={{ opacity: 0.75 }}>
                           {Math.max(
                             0,
