@@ -458,6 +458,71 @@ describe("FreshAuthModal", () => {
     );
     open.mockRestore();
   });
+
+  it("for a second-factor action without 2FA, says to enable 2FA and offers nothing that can't confirm it", async () => {
+    jest.mocked(postAuthApi).mockImplementation(async ({ endpoint }: any) => {
+      if (endpoint === "auth/fresh-auth-status") {
+        return {
+          mode: "account",
+          enabled: false,
+          has_password: false,
+          sso_methods: [{ provider: "google", display: "Google" }],
+          email_address: "user@example.com",
+        };
+      }
+      throw new Error(`unexpected endpoint ${endpoint}`);
+    });
+    render(
+      <FreshAuthModal
+        open
+        secondFactorOnly
+        onCancel={jest.fn()}
+        onSuccess={jest.fn(async () => undefined)}
+      />,
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Enable an authenticator app or a passkey/),
+      ).toBeTruthy();
+    });
+    expect(screen.queryByText("Verify with Google")).toBeNull();
+    expect(screen.queryByPlaceholderText("Signed-in account email")).toBeNull();
+    expect(
+      (
+        screen.getByRole("button", {
+          name: /Verify|Email me a code/,
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+  });
+
+  it("for a second-factor action with 2FA, doesn't offer Google", async () => {
+    jest.mocked(postAuthApi).mockImplementation(async ({ endpoint }: any) => {
+      if (endpoint === "auth/fresh-auth-status") {
+        return {
+          mode: "account",
+          enabled: true,
+          methods: ["totp"],
+          has_password: true,
+          sso_methods: [{ provider: "google", display: "Google" }],
+          email_address: "user@example.com",
+        };
+      }
+      throw new Error(`unexpected endpoint ${endpoint}`);
+    });
+    render(
+      <FreshAuthModal
+        open
+        secondFactorOnly
+        onCancel={jest.fn()}
+        onSuccess={jest.fn(async () => undefined)}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Second factor")).toBeTruthy();
+    });
+    expect(screen.queryByText("Verify with Google")).toBeNull();
+  });
 });
 
 function FreshAuthActionHarness({ action }: { action: () => Promise<void> }) {
@@ -672,5 +737,125 @@ describe("useFreshAuthAction", () => {
     });
     expect(screen.queryByText("Protected action completed")).toBeNull();
     expect(action).toHaveBeenCalledTimes(1);
+  });
+  it("asks for a second factor when the action needs one, even after another verification", async () => {
+    jest.mocked(postAuthApi).mockImplementation(async ({ endpoint }: any) => {
+      if (endpoint === "auth/fresh-auth-status") {
+        return {
+          mode: "account",
+          enabled: false,
+          has_password: false,
+          sso_methods: [{ provider: "google", display: "Google" }],
+          email_address: "user@example.com",
+        };
+      }
+      throw new Error(`unexpected endpoint ${endpoint}`);
+    });
+    const action = jest.fn(async () => {
+      throw Object.assign(
+        new Error("two-factor authentication is required for this operation"),
+        { code: "two_factor_required" },
+      );
+    });
+    render(<FreshAuthActionHarness action={action} />);
+    fireEvent.click(screen.getByText("Run protected action"));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Enable an authenticator app or a passkey/),
+      ).toBeTruthy();
+    });
+    expect(screen.queryByText("Verify with Google")).toBeNull();
+  });
+  describe("an action that needs a second factor", () => {
+    function setup() {
+      jest.mocked(postAuthApi).mockImplementation(async ({ endpoint }: any) => {
+        if (endpoint === "auth/fresh-auth-status") {
+          return {
+            mode: "account",
+            enabled: true,
+            methods: ["totp"],
+            has_password: true,
+            sso_methods: [{ provider: "google", display: "Google" }],
+            email_address: "user@example.com",
+          };
+        }
+        if (endpoint === "auth/fresh-auth") {
+          return {};
+        }
+        throw new Error(`unexpected endpoint ${endpoint}`);
+      });
+      jest.mocked(startGoogleFreshAuth).mockResolvedValue({
+        url: "https://accounts.google.com/o/oauth2/v2/auth?state=state",
+      });
+      const freshAuthError = Object.assign(
+        new Error("fresh auth is required"),
+        {
+          code: "fresh_auth_required",
+        },
+      );
+      // what the server says after a fresh but non-second-factor verification
+      const secondFactorError = Object.assign(
+        new Error("recent two-factor verification is required"),
+        { code: "fresh_auth_required" },
+      );
+      const action = jest.fn(async () => {
+        const call = action.mock.calls.length;
+        if (call === 1) throw freshAuthError;
+        if (call === 2) throw secondFactorError;
+      });
+      return { action };
+    }
+
+    async function verifyWithGoogleThenGetSecondFactorDialog(action) {
+      const open = jest.spyOn(window, "open").mockReturnValue({} as any);
+      render(<FreshAuthActionHarness action={action} />);
+      fireEvent.click(screen.getByText("Run protected action"));
+      // the first dialog is the normal one, which offers Google
+      await waitFor(() => {
+        expect(screen.getByText("Verify with Google")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByText("Verify with Google"));
+      await waitFor(() => expect(startGoogleFreshAuth).toHaveBeenCalled());
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: window.location.origin,
+          data: { type: "cocalc:google-fresh-auth", ok: true },
+        }),
+      );
+      // the retry needs a second factor: the dialog reopens without Google,
+      // and the caller is still waiting
+      await waitFor(() => expect(action).toHaveBeenCalledTimes(2));
+      await waitFor(() => {
+        expect(screen.getByPlaceholderText("123456")).toBeTruthy();
+      });
+      expect(screen.queryByText("Verify with Google")).toBeNull();
+      expect(screen.getByText("Protected action running")).toBeTruthy();
+      expect(screen.queryByText("Protected action completed")).toBeNull();
+      open.mockRestore();
+    }
+
+    it("reopens for a second factor after Google, and completes once verified", async () => {
+      const { action } = setup();
+      await verifyWithGoogleThenGetSecondFactorDialog(action);
+      fireEvent.change(screen.getByPlaceholderText("123456"), {
+        target: { value: "123456" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Verify" }));
+      await waitFor(() => {
+        expect(screen.getByText("Protected action completed")).toBeTruthy();
+      });
+      expect(action).toHaveBeenCalledTimes(3);
+    });
+
+    it("resolves as canceled when the second-factor dialog is canceled", async () => {
+      const { action } = setup();
+      await verifyWithGoogleThenGetSecondFactorDialog(action);
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() => {
+        expect(screen.queryByText("Protected action running")).toBeNull();
+      });
+      expect(screen.queryByText("Protected action completed")).toBeNull();
+      expect(action).toHaveBeenCalledTimes(2);
+    });
   });
 });
