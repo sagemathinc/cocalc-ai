@@ -271,12 +271,19 @@ export function registerAdminReleaseCommand(
     .action(
       async (
         number: string,
-        opts: { verdict: string; reviewer?: string; ref?: string; note?: string },
+        opts: {
+          verdict: string;
+          reviewer?: string;
+          ref?: string;
+          note?: string;
+        },
         command: Command,
       ) => {
         await withContext(command, "admin release verdict", async ({ hub }) => {
           const verdict = `${opts.verdict ?? ""}`.trim().toUpperCase();
-          if (!RELEASE_REVIEW_VERDICTS.includes(verdict as ReleaseReviewVerdict)) {
+          if (
+            !RELEASE_REVIEW_VERDICTS.includes(verdict as ReleaseReviewVerdict)
+          ) {
             throw new Error(
               `--verdict must be one of ${RELEASE_REVIEW_VERDICTS.join(", ")}`,
             );

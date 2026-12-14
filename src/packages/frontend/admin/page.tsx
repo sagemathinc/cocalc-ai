@@ -191,12 +191,12 @@ export function AdminPage({
         ? "site-licenses"
         : route.kind === "release-detail"
           ? "releases"
-        : route.kind === "receivables-detail" ||
-            route.kind === "receivables-create"
-          ? "receivables"
-          : route.kind === "index"
-            ? route.section
-            : undefined;
+          : route.kind === "receivables-detail" ||
+              route.kind === "receivables-create"
+            ? "receivables"
+            : route.kind === "index"
+              ? route.section
+              : undefined;
   const activeSection = activeSectionKey
     ? sectionByKey.get(activeSectionKey)
     : undefined;

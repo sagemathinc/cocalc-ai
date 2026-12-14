@@ -29,7 +29,7 @@ import {
   Timeline,
   Typography,
 } from "antd";
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type {
   ReleaseEvent,
   ReleaseEventKind,
@@ -37,6 +37,7 @@ import type {
   ReleaseReviewVerdict,
   ReleaseStatus,
 } from "@cocalc/conat/hub/api/releases";
+import { useTypedRedux } from "@cocalc/frontend/app-framework";
 import { TimeAgo } from "@cocalc/frontend/components";
 import {
   FreshAuthModal,
@@ -45,6 +46,7 @@ import {
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import { isValidUUID } from "@cocalc/util/misc";
+import { releasePlanSha256 } from "@cocalc/util/release-plan";
 
 const { Paragraph, Text, Title } = Typography;
 
@@ -106,11 +108,25 @@ export function ReleasesAdmin({
   onOpenRelease: (number: number) => void;
   onCloseRelease?: () => void;
 }) {
+  // The hub authorizes every call; this only avoids calls that would fail.
+  const isAdmin = !!useTypedRedux("account", "is_admin");
+  if (!isAdmin) {
+    return (
+      <Alert
+        type="info"
+        showIcon
+        title="Releases are only available to site administrators."
+      />
+    );
+  }
   if (releaseNumber == null) {
     return <ReleaseList onOpenRelease={onOpenRelease} />;
   }
+  // A new component per release: no state, form input or pending request
+  // carries over from the release shown before.
   return (
     <ReleaseDetail
+      key={releaseNumber}
       number={releaseNumber}
       onOpenRelease={onOpenRelease}
       onClose={onCloseRelease}
@@ -125,6 +141,12 @@ function ReleaseList({
 }) {
   const [releases, setReleases] = useState<ReleaseRecord[] | null>(null);
   const [error, setError] = useState("");
+  const heading = useRef<HTMLHeadingElement>(null);
+  const loadedOnce = releases != null;
+  useEffect(() => {
+    // after navigating here (e.g. back from a release), focus the list
+    if (loadedOnce) heading.current?.focus();
+  }, [loadedOnce]);
 
   useEffect(() => {
     let active = true;
@@ -156,7 +178,15 @@ function ReleaseList({
     return <Empty description="No releases yet" />;
   }
   return (
-    <section aria-label="Releases">
+    <section aria-labelledby="admin-releases-list-title">
+      <Title
+        level={3}
+        id="admin-releases-list-title"
+        tabIndex={-1}
+        ref={heading}
+      >
+        All releases
+      </Title>
       <Timeline
         items={releases.map((release) => ({
           key: release.number,
@@ -200,13 +230,27 @@ function ReleaseDetail({
   const [error, setError] = useState("");
   // Outlives the forms, which disappear when the status changes.
   const [notice, setNotice] = useState("");
+  // After an approve or a verdict, actions stay hidden until a reload has
+  // succeeded, so a done action never looks repeatable on stale data.
+  const [actionsHidden, setActionsHidden] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
 
+  // Only the newest request may update the page, and only with the release
+  // it asked for; a late response is ignored.
+  const generation = useRef(0);
   const load = useCallback(async () => {
+    const mine = ++generation.current;
     try {
-      setLoaded(await hub().get({ number }));
+      const result = await hub().get({ number });
+      if (mine !== generation.current) return;
+      if (result?.release?.number !== number) {
+        throw Error(`the hub returned a different release than ${number}`);
+      }
+      setLoaded(result);
       setError("");
+      setActionsHidden(false);
     } catch (err) {
-      setError(errorText(err));
+      if (mine === generation.current) setError(errorText(err));
     }
   }, [number]);
 
@@ -214,11 +258,19 @@ function ReleaseDetail({
     setLoaded(null);
     setNotice("");
     load();
+    return () => {
+      // unmounted or switched release: drop any response still in flight
+      generation.current += 1;
+    };
   }, [load]);
 
-  const back = onClose ? (
-    <Button onClick={onClose}>All releases</Button>
-  ) : null;
+  // Focus the release's heading once it is shown (navigation moved here).
+  const ready = loaded != null && loaded.release.number === number;
+  useEffect(() => {
+    if (ready) heading.current?.focus();
+  }, [ready]);
+
+  const back = onClose ? <Button onClick={onClose}>All releases</Button> : null;
 
   if (error && loaded == null) {
     return (
@@ -233,20 +285,40 @@ function ReleaseDetail({
       </Space>
     );
   }
-  if (loaded == null) return <Spin aria-label={`Loading release ${number}`} />;
+  // Never show or act on a release other than the one this page is for.
+  if (loaded == null || loaded.release.number !== number) {
+    return <Spin aria-label={`Loading release ${number}`} />;
+  }
   const { release, plan, events } = loaded;
+  // Every id, label and action below uses the loaded record's number.
+  const shown = release.number;
+  const actionsAvailable = !actionsHidden;
 
   return (
     <Space orientation="vertical" size="large" style={{ width: "100%" }}>
       {back}
       <div>
-        <Title level={3} style={{ marginBottom: 4 }}>
+        <Title
+          level={3}
+          style={{ marginBottom: 4 }}
+          tabIndex={-1}
+          ref={heading}
+        >
           Release {release.number}: {release.title}
         </Title>
         <ReleaseStatusTag status={release.status} />
       </div>
       <div aria-live="polite">
         {notice ? <Alert type="success" showIcon title={notice} /> : null}
+        {error ? (
+          <Alert
+            type="error"
+            showIcon
+            title={`Failed to reload release ${shown}`}
+            description={error}
+            action={<Button onClick={() => load()}>Reload</Button>}
+          />
+        ) : null}
       </div>
       <Descriptions
         bordered
@@ -316,8 +388,8 @@ function ReleaseDetail({
           },
         ]}
       />
-      <section aria-labelledby={`release-${number}-plan`}>
-        <Title level={4} id={`release-${number}-plan`}>
+      <section aria-labelledby={`release-${shown}-plan`}>
+        <Title level={4} id={`release-${shown}-plan`}>
           Plan
         </Title>
         <Paragraph type="secondary">
@@ -326,7 +398,7 @@ function ReleaseDetail({
         </Paragraph>
         <pre
           tabIndex={0}
-          aria-label={`Plan of release ${number}`}
+          aria-label={`Plan of release ${shown}`}
           style={{
             background: UI_COLORS.codeBg,
             color: UI_COLORS.codeText,
@@ -342,18 +414,29 @@ function ReleaseDetail({
           {JSON.stringify(plan, null, 2)}
         </pre>
       </section>
-      {release.status === "draft" ? (
+      {actionsAvailable && release.status === "draft" ? (
         <ApproveRelease
           release={release}
+          plan={plan}
           onApproved={async () => {
-            setNotice(`Release ${number} approved`);
+            setNotice(`Release ${shown} approved`);
+            setActionsHidden(true);
             await load();
           }}
         />
       ) : null}
-      <ReviewVerdictForm number={number} onRecorded={load} />
-      <section aria-labelledby={`release-${number}-timeline`}>
-        <Title level={4} id={`release-${number}-timeline`}>
+      {actionsAvailable ? (
+        <ReviewVerdictForm
+          number={shown}
+          onRecorded={async () => {
+            setNotice("Verdict recorded");
+            setActionsHidden(true);
+            await load();
+          }}
+        />
+      ) : null}
+      <section aria-labelledby={`release-${shown}-timeline`}>
+        <Title level={4} id={`release-${shown}-timeline`}>
           Timeline
         </Title>
         <Timeline
@@ -424,9 +507,11 @@ function EventEntry({ event }: { event: ReleaseEvent }) {
 
 function ApproveRelease({
   release,
+  plan,
   onApproved,
 }: {
   release: ReleaseRecord;
+  plan: Record<string, unknown>;
   onApproved: () => Promise<void>;
 }) {
   const ids = useId();
@@ -444,6 +529,13 @@ function ApproveRelease({
     setBusy(true);
     setError("");
     try {
+      // The plan shown on this page must hash to the hash being signed (the
+      // hub checks the same against its stored plan).
+      if (releasePlanSha256(plan) !== release.plan_sha256) {
+        throw Error(
+          "The plan shown here does not match its hash. Reload the page and review it again.",
+        );
+      }
       const completed = await runFreshAuthAction(async () => {
         await hub().approve({
           number: release.number,
@@ -512,12 +604,22 @@ function ApproveRelease({
           options={EXPIRY_OPTIONS}
           style={{ maxWidth: 200 }}
         />
-        <Button type="primary" disabled={!ready} loading={busy} onClick={approve}>
+        <Button
+          type="primary"
+          disabled={!ready}
+          loading={busy}
+          onClick={approve}
+        >
           Approve release {release.number}
         </Button>
         <div aria-live="polite">
           {error ? (
-            <Alert type="error" showIcon title="Approval failed" description={error} />
+            <Alert
+              type="error"
+              showIcon
+              title="Approval failed"
+              description={error}
+            />
           ) : null}
         </div>
       </Space>
@@ -539,13 +641,11 @@ function ReviewVerdictForm({
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [recorded, setRecorded] = useState(false);
 
   async function record() {
     if (verdict == null) return;
     setBusy(true);
     setError("");
-    setRecorded(false);
     try {
       await hub().appendEvent({
         number,
@@ -556,7 +656,6 @@ function ReviewVerdictForm({
           ...(note.trim() ? { note: note.trim() } : {}),
         },
       });
-      setRecorded(true);
       setNote("");
       await onRecorded();
     } catch (err) {
@@ -601,13 +700,14 @@ function ReviewVerdictForm({
           autoSize={{ minRows: 2, maxRows: 8 }}
           maxLength={4000}
         />
-        <Button disabled={verdict == null || busy} loading={busy} onClick={record}>
+        <Button
+          disabled={verdict == null || busy}
+          loading={busy}
+          onClick={record}
+        >
           Record verdict
         </Button>
         <div aria-live="polite">
-          {recorded ? (
-            <Alert type="success" showIcon title="Verdict recorded" />
-          ) : null}
           {error ? (
             <Alert
               type="error"
