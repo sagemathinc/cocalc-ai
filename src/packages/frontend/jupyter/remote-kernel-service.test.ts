@@ -5,6 +5,7 @@ import {
   probeRemoteKernel,
   supportsRemoteKernels,
   isUnknownRemoteSshHost,
+  vmAnswersSsh,
 } from "./remote-kernel-service";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 
@@ -287,5 +288,37 @@ describe("setup progress", () => {
     exec.finish();
     await expect(done).resolves.toBe("reflect-gpu");
     expect(exec.args()).not.toContain("--progress-file");
+  });
+});
+
+describe("vmAnswersSsh", () => {
+  it("runs a non-interactive ssh to the alias in the project", async () => {
+    const exec = webapp_client.project_client.exec as jest.Mock;
+    exec.mockReset();
+    exec.mockResolvedValueOnce({ exit_code: 0, stdout: "", stderr: "" });
+    await expect(vmAnswersSsh("p", "norway-a4000")).resolves.toBe(true);
+    expect(exec).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        project_id: "p",
+        command: "ssh",
+        args: [
+          "-o",
+          "BatchMode=yes",
+          "-o",
+          "ConnectTimeout=10",
+          "norway-a4000",
+          "true",
+        ],
+        bash: false,
+      }),
+    );
+    // not reachable yet (e.g. the "VM is not running" entry), or exec failed
+    exec.mockResolvedValueOnce({ exit_code: 255, stdout: "", stderr: "x" });
+    await expect(vmAnswersSsh("p", "norway-a4000")).resolves.toBe(false);
+    exec.mockRejectedValueOnce(new Error("timeout"));
+    await expect(vmAnswersSsh("p", "norway-a4000")).resolves.toBe(false);
+    // never an ssh option
+    await expect(vmAnswersSsh("p", "-oProxyCommand=x")).resolves.toBe(false);
+    expect(exec).toHaveBeenCalledTimes(3);
   });
 });
