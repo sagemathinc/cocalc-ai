@@ -9,9 +9,12 @@
 //
 // A kernel "reflect-<target>" runs on the target's SSH host; when that host is
 // the managed SSH alias of one of the project's VMs, that VM is shown.
+//
+// Running a cell while the VM is stopped would wait forever on SSH, so a
+// dialog offers to start the VM or to choose another kernel instead.
 
-import { Button, Popconfirm, Space, Tag } from "antd";
-import { useEffect, useState } from "react";
+import { Button, Modal, Popconfirm, Space, Tag, Typography } from "antd";
+import { useEffect, useRef, useState } from "react";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
 import {
   FreshAuthModal,
@@ -28,6 +31,13 @@ import {
 } from "./remote-kernel-service";
 
 const REFRESH_MS = 15_000;
+const STARTING_REFRESH_MS = 5_000;
+
+/** The kernel actions this needs (the notebook's actions). */
+export interface RemoteKernelVmActions {
+  halt: () => Promise<void>;
+  show_select_kernel: (reason: "bad kernel" | "user request") => Promise<void>;
+}
 
 /** The VM a reflect kernel runs on, if its host is a managed VM's alias. */
 export function vmForRemoteKernel(
@@ -41,26 +51,46 @@ export function vmForRemoteKernel(
   return vms.find((vm) => kernelVmAlias(vm) === target.host);
 }
 
-function stateLabel(vm: ComputeVm): { text: string; color?: string } {
-  if (vm.state === "ready") return { text: "running", color: "green" };
-  if (vm.desired_state === "running")
-    return { text: "starting", color: "blue" };
-  if (vm.state === "failed") return { text: "failed", color: "red" };
-  return { text: vm.state };
+/** "running", "starting", "stopping", "stopped", "failed" */
+export function remoteKernelVmState(
+  vm: Pick<ComputeVm, "state" | "desired_state">,
+): string {
+  if (vm.state === "ready" && vm.desired_state === "running") return "running";
+  if (vm.desired_state === "running") return "starting";
+  if (vm.state === "failed") return "failed";
+  if (vm.state !== "stopped") return "stopping";
+  return "stopped";
 }
+
+const STATE_COLOR: Record<string, string | undefined> = {
+  running: "green",
+  starting: "blue",
+  stopping: "orange",
+  failed: "red",
+};
 
 export default function RemoteKernelVm({
   project_id,
   kernel,
+  actions,
+  runRequested,
 }: {
   project_id?: string;
   kernel?: string | null;
+  actions?: RemoteKernelVmActions;
+  /** a cell is waiting for this kernel (to start it or to run code) */
+  runRequested?: boolean;
 }) {
   const [vm, setVm] = useState<ComputeVm>();
   const [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  const [askToStart, setAskToStart] = useState(false);
+  const [startedAt, setStartedAt] = useState<number>();
+  const [now, setNow] = useState(Date.now());
+  const dismissedFor = useRef<string | undefined>(undefined);
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
   const remote = !!project_id && !!kernel?.startsWith("reflect-");
+  const state = vm ? remoteKernelVmState(vm) : undefined;
 
   useEffect(() => {
     if (!remote) {
@@ -84,73 +114,169 @@ export default function RemoteKernelVm({
       }
     };
     void load();
-    const timer = setInterval(() => void load(), REFRESH_MS);
+    const timer = setInterval(
+      () => void load(),
+      state === "starting" || state === "stopping"
+        ? STARTING_REFRESH_MS
+        : REFRESH_MS,
+    );
     return () => {
       active = false;
       clearInterval(timer);
     };
-  }, [remote, project_id, kernel, refresh]);
+  }, [remote, project_id, kernel, refresh, state]);
 
-  if (!vm) return null;
-  const { text, color } = stateLabel(vm);
-  const running = vm.state === "ready" || vm.desired_state === "running";
-  const act = async (start: boolean) => {
+  // A start from here: once the VM is up, the kernel (which lost its SSH
+  // connection when the VM stopped) starts fresh on the next run.
+  useEffect(() => {
+    if (startedAt == null) return;
+    if (state === "running") {
+      setStartedAt(undefined);
+      dismissedFor.current = undefined;
+      void actions?.halt().catch(() => undefined);
+      return;
+    }
+    if (state === "failed" || state === "stopped") return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [startedAt, state]);
+
+  // a run while the VM is stopped: offer to start it instead of hanging
+  useEffect(() => {
+    if (!vm || !runRequested) return;
+    if (state !== "stopped" && state !== "failed") return;
+    if (dismissedFor.current === vm.id) return;
+    setAskToStart(true);
+  }, [vm, runRequested, state]);
+
+  if (!vm || !state) return null;
+  const start = async () => {
     setBusy(true);
     try {
-      if (start) {
-        await runFreshAuthAction(() => startKernelVm(vm));
-      } else {
-        await webapp_client.conat_client.hub.compute.stopVm({
-          id_or_name: vm.id,
-          idempotency_key: uuid(),
-        });
+      const completed = await runFreshAuthAction(() => startKernelVm(vm));
+      if (completed) {
+        setStartedAt(Date.now());
+        setNow(Date.now());
       }
     } finally {
       setBusy(false);
       setRefresh((n) => n + 1);
     }
   };
+  const stop = async () => {
+    setBusy(true);
+    try {
+      // the kernel cannot outlive its VM: stop it first, cleanly
+      await actions?.halt().catch(() => undefined);
+      await webapp_client.conat_client.hub.compute.stopVm({
+        id_or_name: vm.id,
+        idempotency_key: uuid(),
+      });
+    } finally {
+      setBusy(false);
+      setRefresh((n) => n + 1);
+    }
+  };
+  const elapsed =
+    startedAt != null
+      ? ` · ${Math.max(0, Math.round((now - startedAt) / 1000))} s`
+      : "";
   return (
-    <Space
-      size={4}
-      role="group"
-      aria-label={`VM ${vm.name}: ${text}`}
+    // clicks here (and in the popups, which bubble through React portals)
+    // must not also open the kernel drawer this sits in
+    <span
+      onClick={(event) => event.stopPropagation()}
       style={{ marginInlineStart: 8, whiteSpace: "nowrap" }}
     >
-      <Tag color={color} style={{ marginInlineEnd: 0 }}>
-        VM {vm.name}: {text}
-      </Tag>
-      {!running && (
+      <Space size={4} role="group" aria-label={`VM ${vm.name}: ${state}`}>
+        <Tag
+          color={STATE_COLOR[state]}
+          style={{ marginInlineEnd: 0 }}
+          title={`VM ${vm.name}`}
+        >
+          VM {state}
+          {state === "starting" ? elapsed : ""}
+        </Tag>
+        {(state === "stopped" || state === "failed") && (
+          <Button
+            size="small"
+            type="primary"
+            loading={busy}
+            onClick={() => void start()}
+          >
+            Start VM
+          </Button>
+        )}
+        {state === "running" && (
+          <Popconfirm
+            title={`Stop ${vm.name}?`}
+            description="The kernel stops with it."
+            okText="Stop VM"
+            onConfirm={() => void stop()}
+          >
+            <Button size="small" loading={busy}>
+              Stop VM
+            </Button>
+          </Popconfirm>
+        )}
         <Button
           size="small"
-          type="primary"
-          loading={busy}
-          onClick={() => void act(true)}
+          type="link"
+          style={{ paddingInline: 4 }}
+          onClick={() => openHostsPage("vms")}
         >
-          Start VM
+          VM details
         </Button>
-      )}
-      {vm.state === "ready" && (
-        <Popconfirm
-          title={`Stop ${vm.name}?`}
-          description="The kernel stops with it."
-          okText="Stop VM"
-          onConfirm={() => void act(false)}
-        >
-          <Button size="small" loading={busy}>
-            Stop VM
-          </Button>
-        </Popconfirm>
-      )}
-      <Button
-        size="small"
-        type="link"
-        style={{ paddingInline: 4 }}
-        onClick={() => openHostsPage("vms")}
+      </Space>
+      <Modal
+        open={askToStart}
+        title={`${vm.name} is stopped`}
+        onCancel={() => {
+          dismissedFor.current = vm.id;
+          setAskToStart(false);
+          void actions?.halt().catch(() => undefined);
+        }}
+        footer={[
+          <Button
+            key="kernel"
+            onClick={() => {
+              dismissedFor.current = vm.id;
+              setAskToStart(false);
+              void actions
+                ?.halt()
+                .catch(() => undefined)
+                .finally(
+                  () => void actions?.show_select_kernel("user request"),
+                );
+            }}
+          >
+            Choose another kernel
+          </Button>,
+          <Button
+            key="start"
+            type="primary"
+            loading={busy}
+            onClick={() => {
+              dismissedFor.current = vm.id;
+              setAskToStart(false);
+              void actions?.halt().catch(() => undefined);
+              void start();
+            }}
+          >
+            Start {vm.name}
+          </Button>,
+        ]}
       >
-        VM details
-      </Button>
+        <Typography.Paragraph>
+          This notebook&apos;s kernel runs on the VM <b>{vm.name}</b>, which is
+          stopped, so the code can&apos;t run yet.
+        </Typography.Paragraph>
+        <Typography.Paragraph type="secondary">
+          Starting it usually takes about 2 minutes; run the cell again once it
+          is running. Or choose another kernel, such as one in this project.
+        </Typography.Paragraph>
+      </Modal>
       <FreshAuthModal {...freshAuthModalProps} />
-    </Space>
+    </span>
   );
 }

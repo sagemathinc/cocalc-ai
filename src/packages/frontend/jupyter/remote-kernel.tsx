@@ -50,6 +50,15 @@ export function remoteKernelSetupDescription(
   return `On ${host}: installing a Python environment with Jupyter (the first time takes up to a minute), then registering the kernel…`;
 }
 
+const SSH_WAIT_MS = 4 * 60_000;
+
+/** SSH failures that a VM still coming up produces (worth waiting out). */
+export function isTransientSshError(error: string): boolean {
+  return /timed out|connection refused|no route to host|could not resolve hostname|connection closed|connection reset|network is unreachable|kex_exchange_identification|banner exchange/i.test(
+    error,
+  );
+}
+
 export default function RemoteKernel({
   project_id,
   onRegistered,
@@ -79,6 +88,7 @@ export default function RemoteKernel({
   const [startingVm, setStartingVm] = useState<{
     name: string;
     started: number;
+    waitingForSsh?: boolean;
   }>();
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
   useEffect(() => {
@@ -169,6 +179,30 @@ export default function RemoteKernel({
       } finally {
         if (current === generation.current) setStartingVm(undefined);
       }
+    }
+    if (current !== generation.current) return;
+    // A VM that just became ready may not answer SSH from the project yet
+    // (its address and the project's SSH config are being updated): wait for
+    // it rather than failing after the first timeout.
+    const deadline = Date.now() + SSH_WAIT_MS;
+    setStartingVm({ name: vm.name, started: Date.now(), waitingForSsh: true });
+    try {
+      for (;;) {
+        try {
+          await probeRemoteKernel(project_id, alias, undefined, true);
+          break;
+        } catch (err) {
+          if (
+            current !== generation.current ||
+            Date.now() > deadline ||
+            !isTransientSshError(`${err}`)
+          )
+            break; // connect() below reports it
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+        }
+      }
+    } finally {
+      if (current === generation.current) setStartingVm(undefined);
     }
     if (current !== generation.current) return;
     await connect(alias, true);
@@ -401,8 +435,9 @@ export default function RemoteKernel({
                 })}
                 {startingVm && (
                   <div role="status" aria-live="polite">
-                    Starting {startingVm.name} (usually about 2 minutes; stopped
-                    GPU VMs get a new server each start) ·{" "}
+                    {startingVm.waitingForSsh
+                      ? `Waiting for SSH on ${startingVm.name} (a VM that just started can take a minute or two) · `
+                      : `Starting ${startingVm.name} (usually about 2 minutes; stopped GPU VMs get a new server each start) · `}
                     {Math.max(0, Math.round((now - startingVm.started) / 1000))}{" "}
                     s elapsed
                   </div>

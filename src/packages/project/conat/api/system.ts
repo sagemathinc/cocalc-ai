@@ -157,6 +157,7 @@ export function updateManagedVmSshConfig(opts: {
   vm_name: string;
   hostname: string;
   enabled: boolean;
+  stopped?: boolean;
 }): { content: string; alias: string } {
   const alias = managedVmAlias(opts.vm_name, opts.vm_id);
   const hostname = opts.hostname.trim().toLowerCase();
@@ -182,9 +183,14 @@ export function updateManagedVmSshConfig(opts: {
       `SSH config already defines Host '${alias}'; rename that entry or choose another VM name`,
     );
   }
+  // A stopped VM has no server: its last address may already belong to
+  // someone else, so ssh reports the stop instead of connecting anywhere.
+  const stoppedLine = opts.stopped
+    ? `  ProxyCommand sh -c 'echo "cocalc: this VM is stopped; start it in CoCalc, then try again." >&2; exit 255'\n`
+    : "";
   const block = `${markers.start}
 Host ${alias}
-  HostName ${hostname}
+${stoppedLine}  HostName ${hostname}
   HostKeyAlias cocalc-managed-vm-${shortManagedVmId(opts.vm_id)}
   User user
   IdentityFile ~/.ssh/id_ed25519
@@ -211,6 +217,7 @@ async function syncManagedVmSshConfigImpl(opts: {
   vm_name: string;
   hostname: string;
   enabled: boolean;
+  stopped?: boolean;
 }): Promise<{ alias: string; changed: boolean }> {
   const sshDir = processPath(".ssh");
   const configPath = processPath(".ssh/config");
@@ -234,6 +241,7 @@ export async function syncManagedVmSshConfig(opts: {
   vm_name: string;
   hostname: string;
   enabled: boolean;
+  stopped?: boolean;
 }): Promise<{ alias: string; changed: boolean }> {
   const mutation = managedVmSshConfigMutation
     .catch(() => undefined)

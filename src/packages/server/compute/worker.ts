@@ -2156,6 +2156,7 @@ async function syncVmProjectAccess(
           // missing (the name is published only once the VM is ready)
           hostname: vm.public_ip ?? vm.public_hostname,
           enabled: shouldEnableConfig,
+          stopped: !vm.public_ip,
         }),
       );
       await updateComputeVmProjectAccessState({
@@ -2879,7 +2880,11 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
   const networkState =
     current.desired_state === "running"
       ? current
-      : await releaseVmNetwork(await syncVmProjectAccess(current, false));
+      : // projects' SSH config stops pointing at the address being released
+        // (it may soon be someone else's machine): written as stopped
+        await releaseVmNetwork(
+          await syncVmProjectAccess({ ...current, public_ip: null }, false),
+        );
   const providerStoppedAt = new Date().toISOString();
   await updateComputeVmProviderObservation(vm.id, {
     state: "stopped",
@@ -3295,6 +3300,9 @@ async function reconcile(vm: ComputeVmRow) {
       // the provider finished the stop after all
       vm = (await updateComputeVm(vm.id, { error: null })) ?? vm;
     }
+    // the address goes away with the server: projects' SSH config must stop
+    // pointing at it (it may be reused by someone else's machine)
+    const releasedAddress = !!vm.public_ip;
     if (vm.public_address_id || vm.dns_record_id || vm.public_ip) {
       vm = await releaseVmNetwork(vm);
     }
@@ -3303,6 +3311,7 @@ async function reconcile(vm: ComputeVmRow) {
       include_revoked: true,
     });
     if (
+      releasedAddress ||
       managedVmProjectAccessNeedsSync(vm, projectAccess, {
         require_provider_persistence: false,
       })
