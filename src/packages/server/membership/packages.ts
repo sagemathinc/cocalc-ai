@@ -2966,6 +2966,7 @@ export async function assignMembershipPackageSeat(
   if (reservedTeamSeat && result.email_address && client == null) {
     void notifyReservedSeatBestEffort({
       package_id,
+      assignment_id: result.id,
       email_address: result.email_address,
       membership_class: reservedTeamSeat.membership_class,
       assigned_by_account_id,

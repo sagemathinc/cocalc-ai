@@ -24,15 +24,18 @@ export const RESERVED_SEAT_NOTICE_WINDOW_DAYS = 7;
 
 export async function notifyReservedSeatBestEffort({
   package_id,
+  assignment_id,
   email_address,
   membership_class,
   assigned_by_account_id,
 }: {
   package_id: string;
+  assignment_id: string;
   email_address: string;
   membership_class?: string | null;
   assigned_by_account_id?: string | null;
 }): Promise<boolean> {
+  await acquireSlot();
   try {
     const email = `${email_address ?? ""}`.trim().toLowerCase();
     const account = await getClusterAccountByEmail(email);
@@ -51,6 +54,7 @@ export async function notifyReservedSeatBestEffort({
     if (verified !== email) return false;
     return await createNoticeOnce({
       package_id,
+      assignment_id,
       email,
       account_id: account.account_id,
       home_bay_id: homeBayId,
@@ -64,11 +68,37 @@ export async function notifyReservedSeatBestEffort({
       error: (err as any)?.code ?? (err as Error)?.name ?? "error",
     });
     return false;
+  } finally {
+    releaseSlot();
+  }
+}
+
+// A pasted list of addresses starts one notice per address: run at most a
+// few at a time, so a long list doesn't take many database connections.
+const MAX_CONCURRENT_NOTICES = 4;
+let activeNotices = 0;
+const waitingNotices: Array<() => void> = [];
+
+async function acquireSlot(): Promise<void> {
+  if (activeNotices < MAX_CONCURRENT_NOTICES) {
+    activeNotices += 1;
+    return;
+  }
+  await new Promise<void>((resolve) => waitingNotices.push(resolve));
+}
+
+function releaseSlot(): void {
+  const next = waitingNotices.shift();
+  if (next) {
+    next();
+  } else {
+    activeNotices -= 1;
   }
 }
 
 async function createNoticeOnce({
   package_id,
+  assignment_id,
   email,
   account_id,
   home_bay_id,
@@ -76,6 +106,7 @@ async function createNoticeOnce({
   assigned_by_account_id,
 }: {
   package_id: string;
+  assignment_id: string;
   email: string;
   account_id: string;
   home_bay_id: string;
@@ -88,16 +119,18 @@ async function createNoticeOnce({
   try {
     await db.query("BEGIN");
     // Concurrent notices for the same package and address wait here, so the
-    // check below and the insert are atomic.
-    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
-      target_dedupe_key,
-    ]);
+    // check below and the marker update are atomic.
+    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [dedupe_key]);
+    // The "notified" marker lives on the package's assignments for this
+    // address (indexed by package_id and email_address), so revoking and
+    // reassigning finds it.
     const { rows } = await db.query(
-      `SELECT 1 FROM notification_targets
-        WHERE target_account_id=$1 AND dedupe_key=$2
-          AND created_at > NOW() - make_interval(days => $3)
+      `SELECT 1 FROM membership_package_assignments
+        WHERE package_id=$1 AND email_address=$2
+          AND (metadata->>'reserved_seat_notified_at')::timestamptz
+              > NOW() - make_interval(days => $3)
         LIMIT 1`,
-      [account_id, target_dedupe_key, RESERVED_SEAT_NOTICE_WINDOW_DAYS],
+      [package_id, email, RESERVED_SEAT_NOTICE_WINDOW_DAYS],
     );
     if (rows.length > 0) {
       await db.query("COMMIT");
@@ -144,6 +177,13 @@ async function createNoticeOnce({
         ],
       },
     });
+    await db.query(
+      `UPDATE membership_package_assignments
+          SET metadata = COALESCE(metadata, '{}'::jsonb)
+                || jsonb_build_object('reserved_seat_notified_at', NOW())
+        WHERE id=$1`,
+      [assignment_id],
+    );
     await db.query("COMMIT");
     return true;
   } catch (err) {

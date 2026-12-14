@@ -687,6 +687,7 @@ describe("membership packages", () => {
     expect(reserved.email_address).toBe("reserved-ta@example.com");
     expect(notifyReservedSeatBestEffort).toHaveBeenCalledWith({
       package_id,
+      assignment_id: reserved.id,
       email_address: "reserved-ta@example.com",
       membership_class: teamTier,
       assigned_by_account_id: owner_account_id,
