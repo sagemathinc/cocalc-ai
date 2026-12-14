@@ -7,7 +7,7 @@ import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import { Alert, Button, Col, Input, Row } from "antd";
 import { Set } from "immutable";
 import { isEqual } from "lodash";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { FormattedMessage, useIntl } from "react-intl";
 import {
   AppRedux,
@@ -30,7 +30,7 @@ import {
   isMembershipPackageCurrentlyActive,
 } from "../membership-packages";
 import { getCoursePaymentOverview } from "../payment-api";
-import { useRefreshOnReturn } from "./use-refresh-on-return";
+import { isShownElement, useRefreshOnReturn } from "./use-refresh-on-return";
 import { useLatestRequest } from "./use-latest-request";
 import { PaymentRefreshButton } from "./payment-refresh-button";
 import {
@@ -153,10 +153,12 @@ export function StudentsPanel({
   // Payment status also changes outside this course file: a student buys a
   // membership, or gets a seat from a team package or a site license.  Check
   // again when the instructor comes back to this tab.
+  const panelRef = useRef<HTMLDivElement>(null);
   const { noteRefreshed } = useRefreshOnReturn({
     enabled: paymentEnabled,
     refresh: () => refreshCoursePaymentOverview(),
     minMs: PAYMENT_REFRESH_MIN_MS,
+    isActive: () => isShownElement(panelRef.current),
     deps: [project_id, studentProjectIdsKey],
   });
   // fetches can overlap (mount, student changes, focus, the button)
@@ -619,7 +621,7 @@ export function StudentsPanel({
   {
     const { students, num_omitted, num_deleted } = student_list;
     return (
-      <div className="smc-vfill" style={{ margin: "0" }}>
+      <div ref={panelRef} className="smc-vfill" style={{ margin: "0" }}>
         {render_header(num_omitted)}
         {render_student_info(students, num_deleted)}
         <ManageSeats

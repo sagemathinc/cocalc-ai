@@ -1,18 +1,25 @@
 /** @jest-environment jsdom */
 
 import { act, render } from "@testing-library/react";
-import { useRefreshOnReturn } from "./use-refresh-on-return";
+import { isShownElement, useRefreshOnReturn } from "./use-refresh-on-return";
 
 let noteRefreshed: () => void = () => {};
 
 function Harness({
   enabled,
   refresh,
+  isActive,
 }: {
   enabled: boolean;
   refresh: () => void;
+  isActive?: () => boolean;
 }) {
-  ({ noteRefreshed } = useRefreshOnReturn({ enabled, refresh, minMs: 60_000 }));
+  ({ noteRefreshed } = useRefreshOnReturn({
+    enabled,
+    refresh,
+    minMs: 60_000,
+    isActive,
+  }));
   return null;
 }
 
@@ -66,4 +73,46 @@ it("a fetch that just ran (e.g. on mount) suppresses the next return refetch", (
     window.dispatchEvent(new Event("focus"));
   });
   expect(refresh).not.toHaveBeenCalled();
+});
+
+it("of several mounted panels (inactive tabs stay mounted), only the active one refreshes", () => {
+  const active = jest.fn();
+  const hiddenA = jest.fn();
+  const hiddenB = jest.fn();
+  render(
+    <>
+      <Harness enabled refresh={hiddenA} isActive={() => false} />
+      <Harness enabled refresh={active} isActive={() => true} />
+      <Harness enabled refresh={hiddenB} isActive={() => false} />
+    </>,
+  );
+  act(() => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(active).toHaveBeenCalledTimes(1);
+  expect(hiddenA).not.toHaveBeenCalled();
+  expect(hiddenB).not.toHaveBeenCalled();
+});
+
+it("after unmount or disable, focus and visibility events refresh nothing", () => {
+  const refresh = jest.fn();
+  const { rerender, unmount } = render(<Harness enabled refresh={refresh} />);
+  rerender(<Harness enabled={false} refresh={refresh} />);
+  act(() => {
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(refresh).not.toHaveBeenCalled();
+  rerender(<Harness enabled refresh={refresh} />);
+  unmount();
+  act(() => {
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(refresh).not.toHaveBeenCalled();
+});
+
+it("isShownElement: false for a detached element or one under display:none", () => {
+  expect(isShownElement(null)).toBe(false);
+  expect(isShownElement(document.createElement("div"))).toBe(false);
 });
