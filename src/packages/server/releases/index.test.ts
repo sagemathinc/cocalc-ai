@@ -143,8 +143,8 @@ test("other bays forward to the seed; the seed control refuses elsewhere", async
   expect(await releaseApi.create(opts)).toBe("remote-create");
   expect(createClient).toHaveBeenCalledWith("fabric", "seed");
   expect(remote.create).toHaveBeenCalledWith(opts);
-  await expect(
-    releaseSeedControl.list({ account_id: ACTOR }),
-  ).rejects.toThrow("not the seed");
+  await expect(releaseSeedControl.list({ account_id: ACTOR })).rejects.toThrow(
+    "not the seed",
+  );
   expect(authorizeAdmin).not.toHaveBeenCalled();
 });

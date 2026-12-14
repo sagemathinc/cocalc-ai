@@ -16,10 +16,7 @@ test.each(["create", "get", "list", "approve", "appendEvent"] as const)(
     const fastRpcRequest = jest.fn(async () => ({
       raw: encode({ encoding: DataEncoding.MsgPack, mesg: {} }),
     }));
-    const api = createInterBayReleasesClient(
-      { fastRpcRequest } as any,
-      "seed",
-    );
+    const api = createInterBayReleasesClient({ fastRpcRequest } as any, "seed");
     const opts = {
       account_id: "actor",
       session_hash: "bound",

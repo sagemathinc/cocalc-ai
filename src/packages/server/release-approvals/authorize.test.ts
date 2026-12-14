@@ -10,7 +10,8 @@ jest.mock("@cocalc/server/inter-bay/accounts", () => ({
   getClusterAccountById: (...args) => lookup(...args),
 }));
 jest.mock("@cocalc/server/conat/api/dangerous-session-auth", () => ({
-  requireDangerousSessionAuth: (...args) => requireDangerousSessionAuth(...args),
+  requireDangerousSessionAuth: (...args) =>
+    requireDangerousSessionAuth(...args),
 }));
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({ dns }),
@@ -61,7 +62,11 @@ test("fresh admin: checks admin, then fresh auth with a second factor on the bou
   });
   // the evidence never carries the session itself or client details
   const text = JSON.stringify(evidence);
-  for (const secret of ["secret-session-hash", "203.0.113.9", "synthetic-agent"]) {
+  for (const secret of [
+    "secret-session-hash",
+    "203.0.113.9",
+    "synthetic-agent",
+  ]) {
     expect(text).not.toContain(secret);
   }
 });

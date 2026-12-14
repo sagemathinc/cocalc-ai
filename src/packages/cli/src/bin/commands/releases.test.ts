@@ -26,12 +26,10 @@ function harness({
   const api = new Proxy(
     {},
     {
-      get:
-        (_t, method: string) =>
-        async (opts: any) => {
-          calls.push({ method, opts });
-          return reply(method, opts);
-        },
+      get: (_t, method: string) => async (opts: any) => {
+        calls.push({ method, opts });
+        return reply(method, opts);
+      },
     },
   );
   const program = new Command()
@@ -123,12 +121,21 @@ test("show omits the plan unless asked; list and event call the hub", async () =
   const h = harness({
     files: { "d.json": JSON.stringify({ step: "host-1" }) },
     reply: (method) =>
-      method === "get" ? { release: { number: 2 }, plan: PLAN, events: [] } : {},
+      method === "get"
+        ? { release: { number: 2 }, plan: PLAN, events: [] }
+        : {},
   });
   await h.run(["show", "2"]);
   await h.run(["show", "2", "--plan"]);
   await h.run(["list", "--limit", "5"]);
-  await h.run(["event", "2", "--kind", "step_started", "--detail-file", "d.json"]);
+  await h.run([
+    "event",
+    "2",
+    "--kind",
+    "step_started",
+    "--detail-file",
+    "d.json",
+  ]);
   assert.deepEqual(h.outputs.slice(0, 2), [
     { release: { number: 2 }, events: [] },
     { release: { number: 2 }, plan: PLAN, events: [] },
@@ -152,13 +159,57 @@ test("invalid input never reaches the hub", async () => {
     },
   });
   for (const args of [
-    ["create", "--title", "t", "--plan-file", "array.json", "--binding-file", "plan.json"],
-    ["create", "--title", "t", "--plan-file", "bad.json", "--binding-file", "plan.json"],
-    ["create", "--title", "t", "--plan-file", "plan.json", "--binding-file", "extra.json"],
+    [
+      "create",
+      "--title",
+      "t",
+      "--plan-file",
+      "array.json",
+      "--binding-file",
+      "plan.json",
+    ],
+    [
+      "create",
+      "--title",
+      "t",
+      "--plan-file",
+      "bad.json",
+      "--binding-file",
+      "plan.json",
+    ],
+    [
+      "create",
+      "--title",
+      "t",
+      "--plan-file",
+      "plan.json",
+      "--binding-file",
+      "extra.json",
+    ],
     ["show", "0"],
     ["show", "x"],
-    ["approve", "1", "--plan-sha256", "abc", "--consumer-account-id", RUNNER, "--reason", "r", "--yes"],
-    ["approve", "1", "--plan-sha256", PLAN_SHA, "--consumer-account-id", "nope", "--reason", "r", "--yes"],
+    [
+      "approve",
+      "1",
+      "--plan-sha256",
+      "abc",
+      "--consumer-account-id",
+      RUNNER,
+      "--reason",
+      "r",
+      "--yes",
+    ],
+    [
+      "approve",
+      "1",
+      "--plan-sha256",
+      PLAN_SHA,
+      "--consumer-account-id",
+      "nope",
+      "--reason",
+      "r",
+      "--yes",
+    ],
     ["approve", "1", "--plan-sha256", PLAN_SHA, "--reason", "r", "--yes"],
     ["event", "1", "--kind", "approved"],
     ["event", "1", "--kind", "note", "--detail-file", "array.json"],
