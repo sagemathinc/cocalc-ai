@@ -370,7 +370,31 @@ describe("the machine change dialog for Hyperstack", () => {
     funding_mode: "account-prepaid",
     boot_disk_gb: 100,
     state: "stopped",
+    desired_state: "stopped",
   } as any;
+
+  it("lists machines cheapest first", async () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm}
+        catalog={pricierCatalog}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    fireEvent.mouseDown(
+      within(screen.getByRole("dialog")).getByRole("combobox"),
+    );
+    await screen.findAllByTitle(/^n1-cpu-medium/);
+    const order = Array.from(
+      document.querySelectorAll(".ant-select-item-option"),
+    ).map((el) => el.getAttribute("title") ?? el.textContent ?? "");
+    const at = (re: RegExp) => order.findIndex((t) => re.test(t));
+    // a1-pricey sorts first by name but costs the most
+    expect(at(/^n1-cpu-medium/)).toBeGreaterThan(-1);
+    expect(at(/^n1-cpu-medium/)).toBeLessThan(at(/^a1-pricey/));
+  });
 
   it("quotes another machine in the region and allows the change", async () => {
     const onSave = jest.fn(async () => {});
@@ -388,6 +412,10 @@ describe("the machine change dialog for Hyperstack", () => {
       name: "Change machine type",
     });
     expect(change).toBeDisabled(); // nothing changed yet
+    // a CPU VM lists CPU machines first; GPU machines are one click away
+    fireEvent.mouseDown(within(dialog).getByRole("combobox"));
+    expect(screen.queryByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/)).toBeNull();
+    fireEvent.click(within(dialog).getByRole("radio", { name: "GPU" }));
     // only CANADA-1 machines in stock are offered
     fireEvent.mouseDown(within(dialog).getByRole("combobox"));
     expect(
@@ -400,8 +428,9 @@ describe("the machine change dialog for Hyperstack", () => {
       document.querySelectorAll(".ant-select-item-option"),
     ).map((el) => el.getAttribute("title") ?? el.textContent);
     const at = (re: RegExp) => order.findIndex((t) => re.test(t ?? ""));
-    expect(at(/^n1-cpu-medium/)).toBeLessThan(at(/^n3-A100x1/));
-    expect(at(/^n3-A100x1/)).toBeLessThan(at(/^a1-pricey/));
+    expect(at(/^n3-A100x1/)).toBeGreaterThan(-1);
+    expect(at(/^a1-pricey/)).toBe(-1); // a CPU machine
+
     fireEvent.click(screen.getByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/));
     await waitFor(() => expect(change).toBeEnabled());
     expect(
@@ -436,6 +465,42 @@ describe("the Hyperstack machine picker", () => {
       ),
     ).toBeInTheDocument();
     expect(screen.getAllByText("$1.76/hour").length).toBeGreaterThan(0);
+  });
+});
+
+describe("the machine change dialog while running", () => {
+  it("says to stop the VM first and allows no change", () => {
+    render(
+      <VmMachineTypeModal
+        vm={
+          {
+            id: "vm-id",
+            name: "hs",
+            provider: "hyperstack",
+            region: "CANADA-1",
+            machine_type: "n1-cpu-medium",
+            operating_system: "linux",
+            architecture: "x86_64",
+            gpu_count: 0,
+            desired_pricing_model: "on_demand",
+            boot_disk_gb: 100,
+            state: "ready",
+            desired_state: "running",
+          } as any
+        }
+        catalog={catalog}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    const dialog = screen.getByRole("dialog");
+    expect(
+      within(dialog).getByText("Stop hs first to change its machine type."),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Change machine type" }),
+    ).toBeDisabled();
   });
 });
 

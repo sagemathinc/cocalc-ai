@@ -2766,10 +2766,13 @@ export function VmMachineTypeModal({
   onSave: (machineType: string) => Promise<void>;
 }) {
   const [machineType, setMachineType] = useState<string>();
+  // list GPU or CPU-only machines, starting with the VM's own kind
+  const [kind, setKind] = useState<"gpu" | "cpu">("gpu");
   const pricingSettings = useHostPricingSettings();
 
   useEffect(() => {
     setMachineType(vm?.machine_type);
+    setKind(Number(vm?.gpu_count) > 0 ? "gpu" : "cpu");
   }, [vm]);
 
   if (!vm) return null;
@@ -2802,10 +2805,27 @@ export function VmMachineTypeModal({
     price_display: "hourly",
     pricing_settings: pricingSettings,
   };
-  const machineOptions = sortMachineTypeOptions(
-    providerUi.machineChangeOptions(hostCatalog, selection, vm),
-    "price",
-  );
+  const allMachineOptions =
+    sortMachineTypeOptions(
+      providerUi.machineChangeOptions(hostCatalog, selection, vm),
+      "price",
+    ) ?? [];
+  const optionGpuCount = (option: HostFieldOption): number | undefined => {
+    const count = (option.meta as any)?.machine?.gpu_count;
+    return count == null ? undefined : Number(count);
+  };
+  // offer the GPU/CPU choice only where both kinds are offered
+  const showKind =
+    allMachineOptions.some((o) => (optionGpuCount(o) ?? 0) > 0) &&
+    allMachineOptions.some((o) => optionGpuCount(o) === 0);
+  const machineOptions = showKind
+    ? allMachineOptions.filter(
+        (o) =>
+          o.value === machineType ||
+          (optionGpuCount(o) ?? 0) > 0 === (kind === "gpu"),
+      )
+    : allMachineOptions;
+  const stopFirst = vm.state !== "stopped" || vm.desired_state !== "stopped";
   const vmHostProvider = hostProviderForVm(vm.provider);
   // the provider's own estimate first (Hyperstack has no host provider), as
   // in the create dialog
@@ -2834,7 +2854,11 @@ export function VmMachineTypeModal({
       okText="Change machine type"
       confirmLoading={saving}
       okButtonProps={{
-        disabled: !machineType || machineType === vm.machine_type || !estimate,
+        disabled:
+          stopFirst ||
+          !machineType ||
+          machineType === vm.machine_type ||
+          !estimate,
       }}
       onCancel={onCancel}
       onOk={() => machineType && void onSave(machineType)}
@@ -2850,12 +2874,38 @@ export function VmMachineTypeModal({
         }
         style={{ marginBottom: 16 }}
       />
-      <Text strong>Machine</Text>
+      {stopFirst && (
+        <Alert
+          showIcon
+          type="warning"
+          title={`Stop ${vm.name} first to change its machine type.`}
+          style={{ marginBottom: 16 }}
+        />
+      )}
+      <Flex align="center" justify="space-between" gap={12}>
+        <Text strong>Machine</Text>
+        {showKind && (
+          <Radio.Group
+            size="small"
+            optionType="button"
+            buttonStyle="solid"
+            aria-label="Machine kind"
+            value={kind}
+            onChange={(event) => setKind(event.target.value)}
+            options={[
+              { value: "gpu", label: "GPU" },
+              { value: "cpu", label: "CPU" },
+            ]}
+          />
+        )}
+      </Flex>
       <div style={{ marginBottom: 16, marginTop: 6 }}>
         <HostOptionsSelect
+          aria-label="Machine"
           options={machineOptions}
           value={machineType}
           onChange={setMachineType}
+          disabled={stopFirst}
           style={{ width: "100%" }}
         />
       </div>
@@ -4302,12 +4352,35 @@ export function ProjectComputeVms({
                 {name}
               </Text>
             </Button>
-            <Text>{vmHardwareSummary(vm)}</Text>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              {vm.machine_type} · {computeVmProviderLabel(vm.provider)}{" "}
-              {vm.zone ?? vm.region}
-              {home ? ` · /home\u00a0${home.effective_size_gb}\u00a0GB` : ""}
-            </Text>
+            {accountMode && findComputeVmProviderUi(vm.provider) != null ? (
+              <Button
+                type="link"
+                aria-label={`Change machine type of ${name}: ${vmHardwareSummary(vm)}`}
+                title={`${vm.machine_type} · ${computeVmProviderLabel(vm.provider)} ${vm.zone ?? vm.region}`}
+                onClick={() => {
+                  setMachineTypeError(undefined);
+                  setMachineTypeVm(vm);
+                }}
+                style={{
+                  color: "inherit",
+                  height: "auto",
+                  padding: 0,
+                  textAlign: "left",
+                  whiteSpace: "normal",
+                }}
+              >
+                {vmHardwareSummary(vm)}
+              </Button>
+            ) : (
+              <Text>{vmHardwareSummary(vm)}</Text>
+            )}
+            {home && (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                /home{"\u00a0"}
+                {home.effective_size_gb}
+                {"\u00a0"}GB
+              </Text>
+            )}
             {accountMode && (
               <Button
                 type="link"
@@ -4886,15 +4959,11 @@ export function ProjectComputeVms({
                     { type: "divider" },
                     {
                       key: "machine-type",
-                      disabled:
-                        vm.state !== "stopped" ||
-                        findComputeVmProviderUi(vm.provider) == null,
+                      disabled: findComputeVmProviderUi(vm.provider) == null,
                       label:
                         findComputeVmProviderUi(vm.provider) == null
                           ? "Change machine type (reload this page first)"
-                          : vm.state === "stopped"
-                            ? "Change machine type"
-                            : "Change machine type (stop first)",
+                          : "Change machine type",
                     },
                     ...(vmOffersSpot(vm) || vm.desired_pricing_model === "spot"
                       ? [
