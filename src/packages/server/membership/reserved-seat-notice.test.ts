@@ -3,16 +3,18 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-jest.mock("@cocalc/backend/logger", () => ({
-  __esModule: true,
-  default: () => ({ debug: jest.fn(), warn: jest.fn() }),
-}));
-jest.mock("@cocalc/database/postgres/notifications-core", () => ({
-  createNotificationEventGraph: jest.fn(),
-}));
-jest.mock("@cocalc/server/bay-config", () => ({
-  getConfiguredBayId: () => "bay-0",
-}));
+const mockWarn = jest.fn();
+jest.mock("@cocalc/backend/logger", () => {
+  const actual = jest.requireActual("@cocalc/backend/logger");
+  return {
+    ...actual,
+    __esModule: true,
+    default: (name: string) =>
+      name === "server:membership:reserved-seat-notice"
+        ? { debug: jest.fn(), warn: mockWarn, info: jest.fn() }
+        : actual.default(name),
+  };
+});
 jest.mock("@cocalc/server/inter-bay/accounts", () => ({
   getClusterAccountByEmail: jest.fn(),
 }));
@@ -20,69 +22,96 @@ jest.mock("@cocalc/server/accounts/verified-email-address", () => ({
   getVerifiedEmailAddressForAccount: jest.fn(),
 }));
 
-import { createNotificationEventGraph } from "@cocalc/database/postgres/notifications-core";
 import { getVerifiedEmailAddressForAccount } from "@cocalc/server/accounts/verified-email-address";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { getClusterAccountByEmail } from "@cocalc/server/inter-bay/accounts";
+import { after, before, getPool } from "@cocalc/server/test";
+import { uuid } from "@cocalc/util/misc";
 import { notifyReservedSeatBestEffort } from "./reserved-seat-notice";
 
-const seat = {
-  package_id: "pkg",
-  assignment_id: "asg",
-  email_address: "TA@Example.edu",
-  membership_class: "instructor",
-  assigned_by_account_id: "owner",
-};
+beforeAll(async () => {
+  await before({ noConat: true });
+}, 15000);
+afterAll(after);
+
+async function noticesFor(account_id: string): Promise<number> {
+  const { rows } = await getPool().query(
+    "SELECT count(*)::INT AS n FROM notification_targets WHERE target_account_id=$1 AND dedupe_key LIKE 'reserved-seat:%'",
+    [account_id],
+  );
+  return rows[0].n;
+}
 
 describe("notifyReservedSeatBestEffort", () => {
+  const seat = (package_id: string) => ({
+    package_id,
+    email_address: "TA@Example.edu",
+    membership_class: "instructor",
+    assigned_by_account_id: null,
+  });
+
+  function localAccount(account_id: string, verified?: string) {
+    jest.mocked(getClusterAccountByEmail).mockResolvedValue({
+      account_id,
+      home_bay_id: getConfiguredBayId(),
+    } as any);
+    jest.mocked(getVerifiedEmailAddressForAccount).mockResolvedValue(verified);
+  }
+
   beforeEach(() => {
-    jest.mocked(createNotificationEventGraph).mockReset();
     jest.mocked(getClusterAccountByEmail).mockReset();
     jest.mocked(getVerifiedEmailAddressForAccount).mockReset();
+    mockWarn.mockReset();
   });
 
-  it("notifies the local account whose verified email is the address", async () => {
-    jest
-      .mocked(getClusterAccountByEmail)
-      .mockResolvedValue({ account_id: "ta", home_bay_id: "bay-0" } as any);
-    jest
-      .mocked(getVerifiedEmailAddressForAccount)
-      .mockResolvedValue("ta@example.edu");
-    expect(await notifyReservedSeatBestEffort(seat)).toBe(true);
-    const graph = jest.mocked(createNotificationEventGraph).mock.calls[0][0];
-    expect(graph.kind).toBe("account_notice");
-    expect(graph.targets).toEqual([
-      expect.objectContaining({
-        target_account_id: "ta",
-        target_home_bay_id: "bay-0",
-        dedupe_key: "reserved-seat:asg:ta",
-      }),
+  it("tells the local account whose verified email is exactly the address, once per package and address", async () => {
+    const account_id = uuid();
+    const package_id = uuid();
+    localAccount(account_id, "ta@example.edu");
+    expect(await notifyReservedSeatBestEffort(seat(package_id))).toBe(true);
+    // revoke and reassign, or repeated and concurrent calls: still one notice
+    const again = await Promise.all([
+      notifyReservedSeatBestEffort(seat(package_id)),
+      notifyReservedSeatBestEffort(seat(package_id)),
+      notifyReservedSeatBestEffort(seat(package_id)),
     ]);
-    expect(graph.payload_json.title).toContain("instructor");
+    expect(again).toEqual([false, false, false]);
+    expect(await noticesFor(account_id)).toBe(1);
+    // another package for the same address is its own notice
+    expect(await notifyReservedSeatBestEffort(seat(uuid()))).toBe(true);
+    expect(await noticesFor(account_id)).toBe(2);
   });
 
-  it("tells nobody when the address isn't the account's verified email", async () => {
-    jest
-      .mocked(getClusterAccountByEmail)
-      .mockResolvedValue({ account_id: "ta", home_bay_id: "bay-0" } as any);
-    jest.mocked(getVerifiedEmailAddressForAccount).mockResolvedValue(undefined);
-    expect(await notifyReservedSeatBestEffort(seat)).toBe(false);
-    expect(createNotificationEventGraph).not.toHaveBeenCalled();
+  it("tells nobody when the account's verified email is a different address", async () => {
+    const account_id = uuid();
+    localAccount(account_id, "someone-else@example.edu");
+    expect(await notifyReservedSeatBestEffort(seat(uuid()))).toBe(false);
+    localAccount(account_id, undefined);
+    expect(await notifyReservedSeatBestEffort(seat(uuid()))).toBe(false);
+    expect(await noticesFor(account_id)).toBe(0);
   });
 
   it("tells nobody without an account, or for an account on another bay", async () => {
     jest.mocked(getClusterAccountByEmail).mockResolvedValue(null);
-    expect(await notifyReservedSeatBestEffort(seat)).toBe(false);
-    jest
-      .mocked(getClusterAccountByEmail)
-      .mockResolvedValue({ account_id: "ta", home_bay_id: "bay-1" } as any);
-    expect(await notifyReservedSeatBestEffort(seat)).toBe(false);
-    expect(createNotificationEventGraph).not.toHaveBeenCalled();
+    expect(await notifyReservedSeatBestEffort(seat(uuid()))).toBe(false);
+    const account_id = uuid();
+    jest.mocked(getClusterAccountByEmail).mockResolvedValue({
+      account_id,
+      home_bay_id: "some-other-bay",
+    } as any);
+    expect(await notifyReservedSeatBestEffort(seat(uuid()))).toBe(false);
+    expect(getVerifiedEmailAddressForAccount).not.toHaveBeenCalled();
+    expect(await noticesFor(account_id)).toBe(0);
   });
 
-  it("never throws: the seat is reserved either way", async () => {
-    jest
-      .mocked(getClusterAccountByEmail)
-      .mockRejectedValue(new Error("directory down"));
-    expect(await notifyReservedSeatBestEffort(seat)).toBe(false);
+  it("never throws, and logs no upstream error text", async () => {
+    jest.mocked(getClusterAccountByEmail).mockRejectedValue(
+      Object.assign(new Error("lookup of ta@example.edu failed"), {
+        code: "ECONNRESET",
+      }),
+    );
+    expect(await notifyReservedSeatBestEffort(seat(uuid()))).toBe(false);
+    expect(JSON.stringify(mockWarn.mock.calls)).not.toContain("ta@example.edu");
+    expect(mockWarn.mock.calls[0][1]).toMatchObject({ error: "ECONNRESET" });
   });
 });

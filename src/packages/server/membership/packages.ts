@@ -2959,11 +2959,13 @@ export async function assignMembershipPackageSeat(
       return assignment;
     },
   });
-  // After the write fence, best effort: the seat is reserved either way.
-  if (reservedTeamSeat && result.email_address) {
-    await notifyReservedSeatBestEffort({
+  // After the write fence, and never awaited: the seat is reserved either
+  // way, and the assignment's response must not depend on (or reveal) whether
+  // the address belongs to an account.  Skipped inside a caller's own
+  // transaction, which might still roll back.
+  if (reservedTeamSeat && result.email_address && client == null) {
+    void notifyReservedSeatBestEffort({
       package_id,
-      assignment_id: result.id,
       email_address: result.email_address,
       membership_class: reservedTeamSeat.membership_class,
       assigned_by_account_id,
