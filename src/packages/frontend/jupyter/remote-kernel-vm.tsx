@@ -11,7 +11,9 @@
 // the managed SSH alias of one of the project's VMs, that VM is shown.
 //
 // Running a cell while the VM is stopped would wait forever on SSH, so a
-// dialog offers to start the VM or to choose another kernel instead.
+// dialog offers to start the VM or to choose another kernel instead; while it
+// is still starting (or stopping), a dialog says to run the cell again once it
+// is running.
 //
 // A start that fails (e.g. the provider has no capacity for the machine) says
 // why, with one-click switches to machines in stock in the VM's region.
@@ -107,7 +109,9 @@ export default function RemoteKernelVm({
   const [now, setNow] = useState(Date.now());
   const [catalog, setCatalog] = useState<ComputeCatalog>();
   const [startError, setStartError] = useState<string>();
-  const dismissedFor = useRef<string | undefined>(undefined);
+  // the dialogs ("stopped", "not ready") the user has answered since the VM
+  // last ran
+  const dismissed = useRef(new Set<string>());
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
   const remote = !!project_id && !!kernel?.startsWith("reflect-");
   const state = vm ? remoteKernelVmState(vm) : undefined;
@@ -154,7 +158,7 @@ export default function RemoteKernelVm({
     const previous = previousState.current;
     previousState.current = state;
     if (state !== "running") return;
-    dismissedFor.current = undefined;
+    dismissed.current.clear();
     setStartedAt(undefined);
     if (previous != null && previous !== "running") {
       // the banner's "VM is stopped" / SSH failure is over
@@ -174,13 +178,23 @@ export default function RemoteKernelVm({
     return () => clearInterval(timer);
   }, [startedAt, state]);
 
-  // a run while the VM is stopped: offer to start it instead of hanging
+  // a run while the VM is not running: offer to start it, or say to wait,
+  // instead of a bare SSH failure
+  const dialogKind =
+    state === "stopped" || state === "failed"
+      ? "stopped"
+      : state === "starting" || state === "stopping"
+        ? "not ready"
+        : undefined;
   useEffect(() => {
-    if (!vm || !runRequested) return;
-    if (state !== "stopped" && state !== "failed") return;
-    if (dismissedFor.current === vm.id) return;
+    if (!vm || !runRequested || !dialogKind) return;
+    if (dismissed.current.has(dialogKind)) return;
     setAskToStart(true);
-  }, [vm, runRequested, state]);
+  }, [vm, runRequested, dialogKind]);
+  const dismiss = () => {
+    if (dialogKind) dismissed.current.add(dialogKind);
+    setAskToStart(false);
+  };
 
   // why the VM could not start; the machines in stock, for "no capacity"
   const failure =
@@ -229,7 +243,7 @@ export default function RemoteKernelVm({
       // the kernel cannot outlive its VM: stop it first, cleanly; this
       // stop is the user's own, so neither its "killed" banner nor the
       // stopped-VM dialog (for a cell that was running) is news
-      dismissedFor.current = vm.id;
+      dismissed.current.add("stopped").add("not ready");
       await actions?.halt().catch(() => undefined);
       actions?.set_kernel_error?.("");
       await webapp_client.conat_client.hub.compute.stopVm({
@@ -249,8 +263,7 @@ export default function RemoteKernelVm({
           vm={vm}
           catalog={catalog}
           onSwitch={(_, machineType) => {
-            dismissedFor.current = vm.id;
-            setAskToStart(false);
+            dismiss();
             void actions?.halt().catch(() => undefined);
             void start(machineType);
           }}
@@ -332,19 +345,17 @@ export default function RemoteKernelVm({
         </Button>
       </Space>
       <Modal
-        open={askToStart}
-        title={`${vm.name} is stopped`}
+        open={askToStart && dialogKind != null}
+        title={`${vm.name} is ${state === "failed" ? "not running" : state}`}
         onCancel={() => {
-          dismissedFor.current = vm.id;
-          setAskToStart(false);
+          dismiss();
           void actions?.halt().catch(() => undefined);
         }}
         footer={[
           <Button
             key="kernel"
             onClick={() => {
-              dismissedFor.current = vm.id;
-              setAskToStart(false);
+              dismiss();
               void actions
                 ?.halt()
                 .catch(() => undefined)
@@ -355,34 +366,57 @@ export default function RemoteKernelVm({
           >
             Choose another kernel
           </Button>,
-          <Button
-            key="start"
-            type="primary"
-            loading={busy}
-            onClick={() => {
-              dismissedFor.current = vm.id;
-              setAskToStart(false);
-              void actions?.halt().catch(() => undefined);
-              void start();
-            }}
-          >
-            Start {vm.name}
-          </Button>,
+          dialogKind === "stopped" ? (
+            <Button
+              key="start"
+              type="primary"
+              loading={busy}
+              onClick={() => {
+                dismiss();
+                void actions?.halt().catch(() => undefined);
+                void start();
+              }}
+            >
+              Start {vm.name}
+            </Button>
+          ) : (
+            <Button
+              key="ok"
+              type="primary"
+              onClick={() => {
+                dismiss();
+                void actions?.halt().catch(() => undefined);
+              }}
+            >
+              OK
+            </Button>
+          ),
         ]}
       >
         <Typography.Paragraph>
-          This notebook&apos;s kernel runs on the VM <b>{vm.name}</b>, which is
-          stopped, so the code can&apos;t run yet.
+          This notebook&apos;s kernel runs on the VM <b>{vm.name}</b>, which is{" "}
+          {state === "starting"
+            ? `still starting${elapsed}`
+            : state === "stopping"
+              ? "stopping"
+              : state === "failed"
+                ? "not running"
+                : "stopped"}
+          , so the code can&apos;t run yet.
         </Typography.Paragraph>
-        {problem && (
+        {dialogKind === "stopped" && problem && (
           <Typography.Paragraph type="danger">
             Its last start failed: {providerErrorSummary(problem)}.
           </Typography.Paragraph>
         )}
-        {problemDetails}
+        {dialogKind === "stopped" && problemDetails}
         <Typography.Paragraph type="secondary">
-          Starting it usually takes about 2 minutes; run the cell again once it
-          is running. Or choose another kernel, such as one in this project.
+          {state === "starting"
+            ? "Starting usually takes about 2 minutes; run the cell again once the VM is running."
+            : state === "stopping"
+              ? "Once it has stopped, you can start it again here."
+              : "Starting it usually takes about 2 minutes; run the cell again once it is running."}{" "}
+          Or choose another kernel, such as one in this project.
         </Typography.Paragraph>
       </Modal>
       <FreshAuthModal {...freshAuthModalProps} />

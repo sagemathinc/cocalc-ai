@@ -323,3 +323,32 @@ it("does not ask to start a VM the user just stopped from here, even if a cell w
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(screen.queryByRole("dialog", { name: "hs2 is stopped" })).toBeNull();
 });
+
+it("says to run the cell again once a starting VM is running", async () => {
+  const user = userEvent.setup();
+  (listKernelVms as jest.Mock).mockResolvedValue([
+    { ...vm("starting"), desired_state: "running" },
+  ]);
+  const actions = kernelActions();
+  render(
+    <RemoteKernelVm
+      project_id="p"
+      kernel="reflect-hs2"
+      actions={actions}
+      runRequested
+    />,
+  );
+  const dialog = await screen.findByRole("dialog", {
+    name: "hs2 is starting",
+  });
+  expect(dialog).toHaveTextContent("run the cell again once the VM is running");
+  expect(screen.queryByRole("button", { name: "Start hs2" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "OK" }));
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("dialog", { name: "hs2 is starting" }),
+    ).toBeNull(),
+  );
+  expect(actions.halt).toHaveBeenCalled();
+  expect(startKernelVm).not.toHaveBeenCalled();
+});
