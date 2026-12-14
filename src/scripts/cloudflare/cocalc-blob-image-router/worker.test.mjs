@@ -122,3 +122,12 @@ test("every response lets cross-origin-isolated pages load it", async () => {
     );
   }
 });
+
+test("a malformed escape in the path is the normal 404", async () => {
+  const response = await handleRequest(
+    new Request("https://blobs.example.com/%E0%A4%A"),
+    envForObject(imageObject()),
+  );
+  assert.equal(response.status, 404);
+  assert.equal(response.headers.get("access-control-allow-origin"), "*");
+});

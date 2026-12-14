@@ -12,7 +12,13 @@ function blobKey(uuid) {
 
 function uuidFromRequest(url) {
   const path = url.pathname.replace(/^\/+|\/+$/g, "");
-  const canonical = decodeURIComponent(path);
+  let canonical;
+  try {
+    canonical = decodeURIComponent(path);
+  } catch {
+    // a malformed escape: not a blob id, so the normal 404
+    canonical = "";
+  }
   if (UUID_RE.test(canonical)) {
     return canonical.toLowerCase();
   }
