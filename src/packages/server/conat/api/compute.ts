@@ -8,6 +8,7 @@ import {
   NEBIUS_SPOT_UNAVAILABLE_MESSAGE,
 } from "@cocalc/util/consts/nebius-spot";
 import {
+  findManagedComputeProviderCapabilities,
   getManagedComputeProviderCapabilities,
   isManagedComputeProviderId,
   MANAGED_COMPUTE_PROVIDER_IDS,
@@ -362,14 +363,23 @@ function normalizeIdempotencyKey(value: string) {
   return key;
 }
 
+/** Egress is free for this VM: its provider doesn't bill egress, or the
+ * site pays. An unknown provider (an old or foreign row) is shown as
+ * billed, so one such row never fails a whole VM list. */
+function egressIsFree(vm: ComputeVmRow): boolean {
+  const capabilities = findManagedComputeProviderCapabilities(vm.provider);
+  return (
+    (capabilities != null && !capabilities.egressBilled) ||
+    vm.funding_mode === "site-funded"
+  );
+}
+
 function cachedEgressSummary(vm: ComputeVmRow) {
   const egress = vm.metadata?.billing?.egress ?? {};
   const updatedAt = egress.metered_through_at ?? null;
   const stale =
     !updatedAt || Date.now() - new Date(updatedAt).valueOf() > 20 * 60_000;
-  const free =
-    !getManagedComputeProviderCapabilities(vm.provider).egressBilled ||
-    vm.funding_mode === "site-funded";
+  const free = egressIsFree(vm);
   return {
     current_month_bytes: Number(
       egress.current_month_bytes ?? egress.total_bytes ?? 0,
@@ -411,9 +421,7 @@ async function egressSummary(vm: ComputeVmRow) {
     );
     const row = rows[0] ?? {};
     const completeThrough = row.complete_through ?? null;
-    const free =
-      !getManagedComputeProviderCapabilities(vm.provider).egressBilled ||
-      vm.funding_mode === "site-funded";
+    const free = egressIsFree(vm);
     return {
       current_month_bytes: Number(row.month_bytes ?? 0),
       current_month_cost_usd: free ? "0" : `${row.month_cost ?? "0"}`,
