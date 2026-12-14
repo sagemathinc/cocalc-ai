@@ -401,18 +401,35 @@ export default function RemoteKernelVm({
     // must not also open the kernel drawer this sits in
     <span
       onClick={(event) => event.stopPropagation()}
-      style={{ marginInlineStart: 8, whiteSpace: "nowrap" }}
+      style={{ marginInlineStart: 8 }}
     >
-      <Space size={4} role="group" aria-label={`VM ${vm.name}: ${state}`}>
+      <Space size={4} wrap role="group" aria-label={`VM ${vm.name}: ${state}`}>
         <Tag
-          color={STATE_COLOR[state]}
+          color={
+            minutesToStop != null &&
+            minutesToStop <= AUTO_STOP_WARNING_MINUTES &&
+            !connecting
+              ? "orange"
+              : STATE_COLOR[state]
+          }
           style={{ marginInlineEnd: 0 }}
-          title={`VM ${vm.name}`}
+          title={
+            minutesToStop != null
+              ? `VM ${vm.name} stops by itself at ${new Date(stopAt).toLocaleTimeString()}`
+              : `VM ${vm.name}`
+          }
         >
           VM {state}
           {state === "starting" && elapsed != null ? ` · ${elapsed} s` : ""}
           {state === "running" && connecting ? " · connecting" : ""}
           {state !== "running" || connecting ? cellsWaiting : ""}
+          {minutesToStop != null && !connecting
+            ? ` · stops in ${
+                minutesToStop >= 60
+                  ? `${Math.floor(minutesToStop / 60)} h ${minutesToStop % 60} min`
+                  : `${minutesToStop} min`
+              }`
+            : ""}
         </Tag>
         {(state === "stopped" || state === "failed") && (
           <Button
@@ -442,21 +459,6 @@ export default function RemoteKernelVm({
               {startError ? "Could not start" : providerErrorSummary(problem)}
             </Button>
           </Popover>
-        )}
-        {minutesToStop != null && (
-          <Typography.Text
-            type={
-              minutesToStop <= AUTO_STOP_WARNING_MINUTES
-                ? "warning"
-                : "secondary"
-            }
-            title={`${vm.name} stops by itself at ${new Date(stopAt).toLocaleTimeString()}`}
-          >
-            auto-stop in{" "}
-            {minutesToStop >= 60
-              ? `${Math.floor(minutesToStop / 60)} h ${minutesToStop % 60} min`
-              : `${minutesToStop} min`}
-          </Typography.Text>
         )}
         {minutesToStop != null && (
           <Button
