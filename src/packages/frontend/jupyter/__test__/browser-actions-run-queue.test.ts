@@ -180,4 +180,17 @@ describe("JupyterActions run queue cleanup", () => {
       expect(actions.set_error).toHaveBeenCalledTimes(explained ? 0 : 1);
     }
   });
+
+  it("keeps the queued runs across a kernel reset before held runs go ahead", async () => {
+    const { actions, state } = gateActions();
+    actions.halt = jest.fn(async () => actions.clearRunQueue());
+    actions.runQueue.push([["a"], {}], [["b"], {}]);
+    await actions.resetKernelKeepingRuns();
+    expect(actions.halt).toHaveBeenCalled();
+    expect(actions.runQueue.map(([ids]) => ids)).toEqual([["a"], ["b"]]);
+    expect(state().get("pendingCells").toArray().sort()).toEqual(["a", "b"]);
+    // (control) a plain halt drops them
+    await actions.halt();
+    expect(actions.runQueue).toHaveLength(0);
+  });
 });

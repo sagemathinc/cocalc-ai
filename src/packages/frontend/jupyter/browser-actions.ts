@@ -3644,6 +3644,22 @@ export class JupyterActions extends JupyterActions0 {
    * failed run is already explained to the user (e.g. "the VM stopped"), so
    * no generic error is shown for it. Returns a function that removes them.
    */
+  /**
+   * Halt the kernel but keep the runs queued behind a run gate (halt drops
+   * queued runs): for a kernel whose connection is known to be dead, e.g.
+   * its remote VM was restarted, before the held runs go ahead on a fresh
+   * kernel.
+   */
+  resetKernelKeepingRuns = async (): Promise<void> => {
+    const queued = this.getMutableRunQueue().slice();
+    await this.halt();
+    if (this.isClosed() || queued.length === 0) return;
+    // runs queued meanwhile go after the ones that were waiting
+    this.getMutableRunQueue().unshift(...queued);
+    this.addPendingCells(queued.flatMap(([ids]) => ids));
+    this.runDebug("runQueue.kept_across_reset", { queuedRuns: queued.length });
+  };
+
   setRunGate = (
     gate: (kernel: string) => Promise<boolean>,
     errorExplained?: (kernel: string) => Promise<boolean>,
