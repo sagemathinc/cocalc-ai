@@ -50,6 +50,9 @@ export function remoteKernelSetupDescription(
   return `On ${host}: installing a Python environment with Jupyter (the first time takes up to a minute), then registering the kernel…`;
 }
 
+// a setup that failed on a dropped SSH connection is retried this often
+const SETUP_SSH_RETRIES = 2;
+const SETUP_RETRY_MS = 10_000;
 const SSH_WAIT_MS = 4 * 60_000;
 
 /** SSH failures that a VM still coming up produces (worth waiting out). */
@@ -308,24 +311,48 @@ export default function RemoteKernel({
         started: Date.now(),
         what: remoteKernelSetupDescription(host, mode, choice, recipe),
       });
-      const name = await setupRemoteKernel(
-        project_id,
-        {
-          ...values,
-          host,
-          kernel:
-            mode !== "existing" && choice.startsWith("/") ? choice : undefined,
-          python: mode === "existing" ? values.python : undefined,
-          recipe:
-            mode === "existing" || choice.startsWith("/")
-              ? undefined
-              : values.recipe,
-        },
-        (steps) => {
-          if (current === generation.current)
-            setSetupTask((task) => (task ? { ...task, steps } : task));
-        },
-      );
+      const config = {
+        ...values,
+        host,
+        kernel:
+          mode !== "existing" && choice.startsWith("/") ? choice : undefined,
+        python: mode === "existing" ? values.python : undefined,
+        recipe:
+          mode === "existing" || choice.startsWith("/")
+            ? undefined
+            : values.recipe,
+      };
+      // A VM that just came up can drop an SSH connection or two (e.g. its
+      // firewall rules are applied a little after it runs): a setup that
+      // failed that way is retried. reflect registers the target only at the
+      // end and reuses an environment it completed, so a retry is safe.
+      let name: string | undefined;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          name = await setupRemoteKernel(project_id, config, (steps) => {
+            if (current === generation.current)
+              setSetupTask((task) => (task ? { ...task, steps } : task));
+          });
+          break;
+        } catch (err) {
+          if (
+            current !== generation.current ||
+            attempt > SETUP_SSH_RETRIES ||
+            !isTransientSshError(`${err}`)
+          ) {
+            throw err;
+          }
+          setSetupTask((task) =>
+            task
+              ? {
+                  ...task,
+                  what: `${remoteKernelSetupDescription(host, mode, choice, recipe)} (the SSH connection dropped; retrying, attempt ${attempt + 1})`,
+                }
+              : task,
+          );
+          await new Promise((resolve) => setTimeout(resolve, SETUP_RETRY_MS));
+        }
+      }
       if (current !== generation.current) return;
       await onRegistered(name);
       if (current !== generation.current) return;
