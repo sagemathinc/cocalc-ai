@@ -204,8 +204,12 @@ export default function RemoteKernelVm({
   const stop = async () => {
     setBusy(true);
     try {
-      // the kernel cannot outlive its VM: stop it first, cleanly
+      // the kernel cannot outlive its VM: stop it first, cleanly; this
+      // stop is the user's own, so neither its "killed" banner nor the
+      // stopped-VM dialog (for a cell that was running) is news
+      dismissedFor.current = vm.id;
       await actions?.halt().catch(() => undefined);
+      actions?.set_kernel_error?.("");
       await webapp_client.conat_client.hub.compute.stopVm({
         id_or_name: vm.id,
         idempotency_key: uuid(),
