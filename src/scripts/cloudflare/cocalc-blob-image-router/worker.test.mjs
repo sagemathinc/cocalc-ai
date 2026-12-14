@@ -97,3 +97,28 @@ test("rejects unsupported methods", async () => {
   );
   assert.equal(response.status, 405);
 });
+
+test("every response lets cross-origin-isolated pages load it", async () => {
+  const env = envForObject(imageObject());
+  const responses = [
+    await handleRequest(new Request(`https://blobs.example.com/${UUID}`), env),
+    await handleRequest(
+      new Request(`https://blobs.example.com/${UUID}`, {
+        headers: { "if-none-match": `"${UUID}"` },
+      }),
+      env,
+    ),
+    await handleRequest(new Request("https://blobs.example.com/nope"), env),
+  ];
+  assert.deepEqual(
+    responses.map((r) => r.status),
+    [200, 304, 404],
+  );
+  for (const response of responses) {
+    assert.equal(response.headers.get("access-control-allow-origin"), "*");
+    assert.equal(
+      response.headers.get("cross-origin-resource-policy"),
+      "cross-origin",
+    );
+  }
+});

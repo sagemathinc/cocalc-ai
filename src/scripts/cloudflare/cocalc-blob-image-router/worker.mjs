@@ -22,10 +22,19 @@ function uuidFromRequest(url) {
   }
 }
 
+// Blobs are public by their uuid and sent without credentials, so any page may
+// load them, including a cross-origin-isolated one (COEP require-corp), which
+// needs both of these headers on every response it receives.
+const CROSS_ORIGIN_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Cross-Origin-Resource-Policy": "cross-origin",
+};
+
 function textResponse(body, status, cacheControl = "no-store") {
   return new Response(body, {
     status,
     headers: {
+      ...CROSS_ORIGIN_HEADERS,
       "Cache-Control": cacheControl,
       "Content-Type": "text/plain; charset=utf-8",
       "X-Content-Type-Options": "nosniff",
@@ -63,6 +72,7 @@ export async function handleRequest(request, env) {
     return new Response(null, {
       status: 304,
       headers: {
+        ...CROSS_ORIGIN_HEADERS,
         "Cache-Control": "public, max-age=31536000, immutable",
         ETag: `"${uuid}"`,
       },
@@ -87,6 +97,9 @@ export async function handleRequest(request, env) {
   headers.set("ETag", `"${uuid}"`);
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("X-CoCalc-Blob-Storage", "r2");
+  for (const [name, value] of Object.entries(CROSS_ORIGIN_HEADERS)) {
+    headers.set(name, value);
+  }
   return new Response(request.method === "HEAD" ? null : object.body, {
     status: 200,
     headers,

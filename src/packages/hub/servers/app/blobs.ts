@@ -49,9 +49,22 @@ function canRedirectToPublicBlobUrl({
   return !ext || shouldInlineByFilename(filename);
 }
 
+// Blobs are public by their uuid and sent without credentials, so any page may
+// load them, including a cross-origin-isolated one (COEP require-corp, e.g. a
+// notebook page with an in-browser kernel).  Such a page needs both headers on
+// every response it receives: the 302s to the seed bay or to the public R2
+// Worker (which sets them too), and the blob itself.
+export function setBlobCrossOriginHeaders(res: {
+  set: (name: string, value: string) => unknown;
+}) {
+  res.set("Access-Control-Allow-Origin", "*");
+  res.set("Cross-Origin-Resource-Policy", "cross-origin");
+}
+
 export default function init(router: Router) {
   // return uuid-indexed blobs (mainly used for graphics)
   router.get("/blobs/*path", async (req, res) => {
+    setBlobCrossOriginHeaders(res);
     const seedBayId = getConfiguredClusterSeedBayId();
     if (getConfiguredBayId() !== seedBayId) {
       const seedOrigin = await getBayPublicOriginForRequest(req, seedBayId);
