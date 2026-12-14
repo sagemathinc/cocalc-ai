@@ -494,7 +494,7 @@ export function FreshAuthModal({
             type="warning"
             showIcon
             title="This action needs two-factor authentication"
-            description="Enable an authenticator app or a passkey in Account Settings, Security, then try again. A password, Google or an email code can't confirm it."
+            description="Enable an authenticator app or a passkey in Account Settings, Profile, Security, then try again. A password, Google or an email code can't confirm it."
           />
         ) : secondFactorOnly && factorEnabled === true ? (
           <Alert
