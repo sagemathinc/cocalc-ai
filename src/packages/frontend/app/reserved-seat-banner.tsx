@@ -110,28 +110,79 @@ export function ReservedSeatBanner() {
     };
   }, [active, accountId]);
 
-  if (!active || data?.accountId !== accountId) return null;
+  // Where focus goes after Claim seat or Later removes the focused button:
+  // the next reserved seat's Claim button, or else a status line that stays.
+  const claimRef = useRef<HTMLButtonElement>(null);
+  const statusRef = useRef<HTMLDivElement>(null);
+  const [afterAction, setAfterAction] = useState<{
+    accountId: string;
+    message: string;
+  }>();
+
+  const loaded = active && data?.accountId === accountId;
   const mine =
     local?.accountId === accountId
       ? local
-      : { accountId, hidden: [], claiming: "", error: "" };
-  const seat = data.rows.find((row) => !mine.hidden.includes(row.package_id));
-  if (seat == null) return null;
-  const tier = `${seat.membership_class ?? ""}`.trim();
-  const update = (change: Partial<typeof mine>) =>
-    setLocal((current) => ({
-      ...(current?.accountId === accountId ? current : mine),
-      ...change,
+      : { accountId: accountId ?? "", hidden: [], claiming: "", error: "" };
+  const seat = loaded
+    ? data!.rows.find((row) => !mine.hidden.includes(row.package_id))
+    : undefined;
+
+  useEffect(() => {
+    if (afterAction?.accountId !== accountId) return;
+    if (seat != null) {
+      claimRef.current?.focus();
+    } else {
+      statusRef.current?.focus();
+    }
+  }, [afterAction, seat?.package_id, accountId]);
+
+  if (!loaded) return null;
+  // Every change starts from the CURRENT state of this account, so an action
+  // finishing later (a claim) never drops another one (a Later).
+  const update = (change: (current: typeof mine) => Partial<typeof mine>) =>
+    setLocal((current) => {
+      const base = current?.accountId === accountId ? current : mine;
+      return { ...base, ...change(base) };
+    });
+  const hide = (package_id: string, message: string) => {
+    update((current) => ({
+      hidden: current.hidden.includes(package_id)
+        ? current.hidden
+        : [...current.hidden, package_id],
     }));
+    setAfterAction({ accountId: accountId!, message });
+  };
+
+  if (seat == null) {
+    return afterAction?.accountId === accountId ? (
+      <div
+        ref={statusRef}
+        role="status"
+        tabIndex={-1}
+        style={{
+          position: "absolute",
+          width: 1,
+          height: 1,
+          overflow: "hidden",
+          clip: "rect(0 0 0 0)",
+        }}
+      >
+        {afterAction.message}
+      </div>
+    ) : null;
+  }
+  const tier = `${seat.membership_class ?? ""}`.trim();
 
   async function claim(seat: ClaimableMembershipPackage) {
-    update({ claiming: seat.package_id, error: "" });
+    update(() => ({ claiming: seat.package_id, error: "" }));
     try {
       await claimMembershipPackageSeat({ package_id: seat.package_id });
-      update({ hidden: [...mine.hidden, seat.package_id], claiming: "" });
+      update(() => ({ claiming: "" }));
+      hide(seat.package_id, "Membership seat claimed.");
       window.dispatchEvent(new Event("cocalc:membership-changed"));
     } catch (err) {
-      update({ claiming: "", error: errorText(err) });
+      update(() => ({ claiming: "", error: errorText(err) }));
     }
   }
 
@@ -146,6 +197,7 @@ export function ReservedSeatBanner() {
       action={
         <Space>
           <Button
+            ref={claimRef}
             size="small"
             type="primary"
             loading={mine.claiming === seat.package_id}
@@ -156,7 +208,7 @@ export function ReservedSeatBanner() {
           <Button
             size="small"
             onClick={() =>
-              update({ hidden: [...mine.hidden, seat.package_id] })
+              hide(seat.package_id, "Reserved seat hidden until later.")
             }
           >
             Later

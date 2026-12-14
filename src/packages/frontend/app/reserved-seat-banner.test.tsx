@@ -173,4 +173,62 @@ describe("ReservedSeatBanner", () => {
       expect(screen.queryByRole("button", { name: "Later" })).toBeNull(),
     );
   });
+
+  it("after Claim, focus moves to the next seat's Claim button, then to a status line", async () => {
+    const second = { ...teamSeat, package_id: "p-team-2" };
+    jest
+      .mocked(getClaimableMembershipPackages)
+      .mockResolvedValue([teamSeat, second]);
+    jest.mocked(claimMembershipPackageSeat).mockResolvedValue({} as any);
+    const user = userEvent.setup();
+    render(<ReservedSeatBanner />);
+    const first = await screen.findByRole("button", { name: "Claim seat" });
+    first.focus();
+    expect(document.activeElement).toBe(first);
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(claimMembershipPackageSeat).toHaveBeenCalledWith({
+        package_id: "p-team",
+      }),
+    );
+    // the next seat's Claim button has focus
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: "Claim seat" }),
+      ),
+    );
+    await user.keyboard("{Enter}");
+    // no seat left: focus is on the status line, which says what happened
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("status")),
+    );
+    expect(screen.getByRole("status").textContent).toContain("claimed");
+  });
+
+  it("a Later pressed while a claim is in flight is kept", async () => {
+    const seats = ["a", "b", "c"].map((x) => ({
+      ...teamSeat,
+      package_id: `p-${x}`,
+      matched_email_address: `${x}@example.edu`,
+    }));
+    jest.mocked(getClaimableMembershipPackages).mockResolvedValue(seats);
+    let finish!: () => void;
+    jest
+      .mocked(claimMembershipPackageSeat)
+      .mockReturnValue(
+        new Promise((resolve) => (finish = () => resolve({} as any))),
+      );
+    render(<ReservedSeatBanner />);
+    await screen.findByText(/a@example\.edu/);
+    fireEvent.click(screen.getByRole("button", { name: "Claim seat" }));
+    // while seat a's claim runs: Later on a, then Later on b
+    fireEvent.click(screen.getByRole("button", { name: "Later" }));
+    await screen.findByText(/b@example\.edu/);
+    fireEvent.click(screen.getByRole("button", { name: "Later" }));
+    await screen.findByText(/c@example\.edu/);
+    await act(async () => finish());
+    // the claim's completion didn't bring b back
+    expect(screen.getByText(/c@example\.edu/)).toBeTruthy();
+    expect(screen.queryByText(/b@example\.edu/)).toBeNull();
+  });
 });
