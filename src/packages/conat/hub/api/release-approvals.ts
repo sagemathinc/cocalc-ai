@@ -35,6 +35,16 @@ export interface ReleaseApproval {
   revoke_reason: string | null;
 }
 
+// Evidence of the fresh-auth check, recorded in the audit (never the session
+// hash, IP address or user agent).
+export interface ReleaseFreshAuthEvidence {
+  authenticated_at: string | null;
+  factor_verified_at: string | null;
+  fresh_auth_until: string | null;
+  factor_level: string | null;
+  primary_auth_method: string | null;
+}
+
 export interface ReleaseApprovalEvent {
   id: string;
   approval_id: string;

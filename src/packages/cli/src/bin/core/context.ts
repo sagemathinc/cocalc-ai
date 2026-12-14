@@ -157,6 +157,7 @@ const HUB_API_GROUPS: HubGroupName[] = [
   "adminCrm",
   "personalUrls",
   "releaseApprovals",
+  "releases",
 ];
 
 export function createHubApiForContext(

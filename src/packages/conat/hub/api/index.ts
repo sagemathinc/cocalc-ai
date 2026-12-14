@@ -22,6 +22,7 @@ import {
   type ReleaseApprovalsApi,
   releaseApprovals,
 } from "./release-approvals";
+import { type ReleasesApi, releases } from "./releases";
 import { type ComputersApi, computers } from "./computers";
 import { type Notifications, notifications } from "./notifications";
 import { type AdminData, adminData } from "./admin-data-explorer";
@@ -65,6 +66,7 @@ export interface HubApi {
   people: PeopleApi;
   personalUrls: PersonalUrlsApi;
   releaseApprovals: ReleaseApprovalsApi;
+  releases: ReleasesApi;
   computers: ComputersApi;
   notifications: Notifications;
   adminData: AdminData;
@@ -108,6 +110,7 @@ const HubApiStructure = {
   people,
   personalUrls,
   releaseApprovals,
+  releases,
   computers,
   notifications,
   adminData,

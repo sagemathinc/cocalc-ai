@@ -125,6 +125,13 @@ export const TABLE_OWNERSHIP = {
     notes:
       "Site-wide release approvals and their transactional audit. Created under admin fresh auth and consumed at most once, all on the seed, so no bay can use an approval separately; account rehome must not move this state.",
   }),
+  ...entries(["release_records", "release_events"], {
+    ownership: "seed-global",
+    authority: "seed",
+    portability: "stable",
+    notes:
+      "Site-wide release records (each release's immutable resolved plan) and their append-only event timeline, all on the seed with the release approvals they reference; account rehome must not move this state.",
+  }),
   ...entries(["compute_funding_exposure_policy"], {
     ownership: "stable-bay",
     authority: "bay_id",

@@ -1,4 +1,7 @@
 const authorizeAdmin = jest.fn();
+const EVIDENCE = { factor_level: "totp" };
+const authorizeFreshAdmin = jest.fn(async () => EVIDENCE);
+const assertReleaseSite = jest.fn(async () => undefined);
 const local = {
   createReleaseApprovalLocal: jest.fn(async () => "created"),
   consumeReleaseApprovalLocal: jest.fn(async () => "consumed"),
@@ -18,6 +21,10 @@ let bay = "seed";
 
 jest.mock("@cocalc/server/accounts/usernames", () => ({
   authorizeAdmin: (...args) => authorizeAdmin(...args),
+}));
+jest.mock("./authorize", () => ({
+  authorizeFreshAdmin: (...args) => authorizeFreshAdmin(...args),
+  assertReleaseSite: (...args) => assertReleaseSite(...args),
 }));
 jest.mock("./store", () => ({
   ...local,
@@ -46,25 +53,56 @@ beforeEach(() => {
   bay = "seed";
   jest.clearAllMocks();
   authorizeAdmin.mockResolvedValue(undefined);
+  authorizeFreshAdmin.mockResolvedValue(EVIDENCE);
+  assertReleaseSite.mockResolvedValue(undefined);
 });
 
-test("create and revoke require admin fresh auth from the bound session", async () => {
+test("create and revoke require admin fresh auth from the bound session and audit its evidence", async () => {
   await releaseApprovalSeedControl.create({
     account_id: ACTOR,
     session_hash: "bound",
-    binding: {} as any,
+    binding: { site: "here.example" } as any,
     reason: "r",
     consumer_account_id: ACTOR,
   });
-  expect(authorizeAdmin).toHaveBeenLastCalledWith(ACTOR, "bound", true);
+  expect(authorizeFreshAdmin).toHaveBeenLastCalledWith(ACTOR, "bound");
+  expect(assertReleaseSite).toHaveBeenLastCalledWith("here.example");
+  expect(local.createReleaseApprovalLocal).toHaveBeenLastCalledWith(
+    expect.objectContaining({ account_id: ACTOR, fresh_auth: EVIDENCE }),
+  );
   await releaseApprovalSeedControl.revoke({
     account_id: ACTOR,
     session_hash: null,
     approval_id: "a",
     reason: "r",
   });
-  // no session (an API key): passed as missing, which fresh auth refuses
-  expect(authorizeAdmin).toHaveBeenLastCalledWith(ACTOR, undefined, true);
+  // no session (an API key) is passed on, and fresh auth refuses it
+  expect(authorizeFreshAdmin).toHaveBeenLastCalledWith(ACTOR, null);
+  expect(local.revokeReleaseApprovalLocal).toHaveBeenLastCalledWith(
+    expect.objectContaining({ fresh_auth: EVIDENCE }),
+  );
+});
+
+test("create and consume refuse another site before writing", async () => {
+  assertReleaseSite.mockRejectedValue(Error("site mismatch"));
+  await expect(
+    releaseApprovalSeedControl.create({
+      account_id: ACTOR,
+      session_hash: "bound",
+      binding: { site: "elsewhere.example" } as any,
+      reason: "r",
+      consumer_account_id: ACTOR,
+    }),
+  ).rejects.toThrow("site mismatch");
+  await expect(
+    releaseApprovalSeedControl.consume({
+      account_id: ACTOR,
+      approval_id: "a",
+      binding: { site: "elsewhere.example" } as any,
+    }),
+  ).rejects.toThrow("site mismatch");
+  expect(local.createReleaseApprovalLocal).not.toHaveBeenCalled();
+  expect(local.consumeReleaseApprovalLocal).not.toHaveBeenCalled();
 });
 
 test("consume, get and list require admin", async () => {
@@ -80,6 +118,7 @@ test("consume, get and list require admin", async () => {
 
 test("nothing is written when authorization fails", async () => {
   authorizeAdmin.mockRejectedValue(Error("Must be an admin"));
+  authorizeFreshAdmin.mockRejectedValue(Error("Must be an admin"));
   for (const method of [
     "create",
     "consume",

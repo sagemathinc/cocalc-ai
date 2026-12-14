@@ -3298,9 +3298,12 @@ describe("release approvals on the seed authority", () => {
   // One site-wide authority (the seed) holds release approvals. An admin homed
   // on the attached bay creates one naming the runner account (homed on the
   // seed); it lands only on the seed, another admin cannot consume it, and of
-  // concurrent consumes by the runner exactly one succeeds.
+  // concurrent consumes by the runner exactly one succeeds. A release record
+  // created on one bay is approved from the other and run by the runner.
+  // Bindings name this site: the hostname of the seed's configured DNS name.
+  const SITE = "multibay.example";
   const binding = {
-    site: "multibay",
+    site: SITE,
     action: "release.run",
     plan_sha256: "a".repeat(64),
     commits: { tooling: "1".repeat(40) },
@@ -3344,12 +3347,34 @@ describe("release approvals on the seed authority", () => {
   it("creates an approval from the attached bay on the seed only", async () => {
     attachedAdmin = await makeAdmin(ATTACHED, "una");
     seedAdmin = await makeAdmin(SEED, "vic");
-    const created = await attachedAdmin.client.call("releaseApprovals.create", {
+    await runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         "INSERT INTO server_settings (name, value) VALUES ('dns', $1) ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value",
+         [${JSON.stringify(SITE)}]);`,
+    );
+    const request = {
       binding,
       reason: "multibay test",
       expires_in_seconds: 600,
       consumer_account_id: seedAdmin.account_id,
-    });
+    };
+    // A binding for another site is refused (and nothing is created).
+    await assert.rejects(
+      attachedAdmin.client.call("releaseApprovals.create", {
+        ...request,
+        binding: { ...binding, site: "elsewhere.example" },
+      }),
+      /site/,
+    );
+    // The seed caches its settings for a few seconds.
+    const created = await eventually(
+      async () =>
+        await attachedAdmin.client.call("releaseApprovals.create", request),
+      { timeoutMs: 30_000, what: "the seed to see its DNS name" },
+    );
     assert.equal(created.state, "active");
     assert.equal(created.created_by, attachedAdmin.account_id);
     approval_id = created.approval_id;
@@ -3366,7 +3391,7 @@ describe("release approvals on the seed authority", () => {
     await assert.rejects(
       seedAdmin.client.call("releaseApprovals.consume", {
         approval_id,
-        binding: { ...binding, site: "other" },
+        binding: { ...binding, plan_sha256: "c".repeat(64) },
       }),
       /binding_mismatch/,
     );
@@ -3401,6 +3426,11 @@ describe("release approvals on the seed authority", () => {
       { approval_id },
     );
     assert.equal(approval.state, "consumed");
+    // The creation audit records fresh-auth evidence, never the session.
+    const evidence = events[0].detail?.fresh_auth;
+    assert.equal(evidence?.factor_level, "totp");
+    assert.ok(evidence?.fresh_auth_until);
+    assert.ok(!JSON.stringify(events).includes("session_hash"));
     // The loser's refusal is classified after the winner commits.
     assert.deepEqual(
       events.map((e) => [e.event, e.detail?.rejection ?? null]),
@@ -3430,6 +3460,99 @@ describe("release approvals on the seed authority", () => {
        } catch (err) { return err.message; }`,
     );
     assert.match(result, /authoritative on the seed/);
+  });
+
+  it("runs a release record: create, approve from the other bay, consume, run events", async () => {
+    assert.ok(approval_id, "no approval: the create step above failed");
+    const plan = { hosts: ["synthetic-1", "synthetic-2"], steps: ["upgrade"] };
+    const release = await seedAdmin.client.call("releases.create", {
+      title: "multibay release",
+      site: SITE,
+      action: "release.run",
+      plan,
+      commits: binding.commits,
+      digests: binding.digests,
+    });
+    assert.equal(release.status, "draft");
+    const number = release.number;
+    // The approver must have seen the stored plan.
+    await assert.rejects(
+      attachedAdmin.client.call("releases.approve", {
+        number,
+        plan_sha256: "c".repeat(64),
+        consumer_account_id: seedAdmin.account_id,
+        reason: "multibay test",
+      }),
+      /release_plan_mismatch|not the/,
+    );
+    const approved = await attachedAdmin.client.call("releases.approve", {
+      number,
+      plan_sha256: release.plan_sha256,
+      consumer_account_id: seedAdmin.account_id,
+      reason: "multibay test",
+      expires_in_seconds: 600,
+    });
+    assert.equal(approved.release.status, "approved");
+    assert.equal(approved.approval.binding_sha256, release.binding_sha256);
+    assert.equal(approved.fresh_auth.factor_level, "totp");
+    // Only the runner may start the run, and only after consuming.
+    await assert.rejects(
+      attachedAdmin.client.call("releases.appendEvent", {
+        number,
+        kind: "run_started",
+      }),
+      /consumer account/,
+    );
+    await seedAdmin.client.call("releaseApprovals.consume", {
+      approval_id: approved.approval.approval_id,
+      binding: {
+        site: release.site,
+        action: release.action,
+        plan_sha256: release.plan_sha256,
+        commits: release.commits,
+        digests: release.digests,
+      },
+    });
+    for (const [kind, detail] of [
+      ["run_started", null],
+      ["step_started", { step: "synthetic-1" }],
+      ["step_finished", { step: "synthetic-1", outcome: "ok" }],
+      ["run_completed", null],
+    ]) {
+      await seedAdmin.client.call("releases.appendEvent", {
+        number,
+        kind,
+        ...(detail ? { detail } : {}),
+      });
+    }
+    await attachedAdmin.client.call("releases.appendEvent", {
+      number,
+      kind: "note",
+      detail: { text: "watched from the attached bay" },
+    });
+    const got = await attachedAdmin.client.call("releases.get", { number });
+    assert.equal(got.release.status, "completed");
+    assert.deepEqual(got.plan, plan);
+    assert.deepEqual(
+      got.events.map((e) => e.kind),
+      [
+        "created",
+        "approved",
+        "run_started",
+        "step_started",
+        "step_finished",
+        "run_completed",
+        "note",
+      ],
+    );
+    const rows = await runInBay(
+      cluster,
+      ATTACHED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query("SELECT count(*)::int AS n FROM release_records");
+       return rows[0].n;`,
+    );
+    assert.equal(rows, 0);
   });
 });
 
