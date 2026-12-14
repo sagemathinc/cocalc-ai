@@ -1860,98 +1860,120 @@ test("membership site-license list searches pool-specific domains", async () => 
   );
 });
 
-test("membership site-license assign-seat assigns a pool seat to a resolved account", async () => {
-  let capturedArgs: any;
-  let resolvedAccount: string | undefined;
-  const program = new Command();
-  registerMembershipCommand(program, {
-    withContext: async (_command, _label, fn) =>
-      await fn({
-        accountId: "admin-1",
-        hub: {
-          purchases: {
-            assignSiteLicensePoolSeat: async (opts) => {
-              capturedArgs = opts;
-              return {
-                id: "assignment-1",
-                package_id: opts.package_id,
-                account_id: opts.target_account_id,
-              };
-            },
-          },
-        },
-      }),
-    toIso: (value) => value,
-    resolveAccountByIdentifier: async (_ctx, identifier) => {
-      resolvedAccount = identifier;
-      return { account_id: "22222222-2222-2222-2222-222222222222" };
-    },
-    resolveProject: async () => {
-      throw new Error("should not resolve a project");
-    },
-  } as any);
+const POOL = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const TARGET = "22222222-2222-4222-8222-222222222222";
 
-  await program.parseAsync([
-    "node",
-    "test",
-    "membership",
-    "site-license",
-    "assign-seat",
-    "--package",
-    "pool-1",
-    "--target-account",
-    "lecturer@example.edu",
-    "--expires-at",
-    "2027-03-31T00:00:00Z",
-  ]);
-
-  assert.equal(resolvedAccount, "lecturer@example.edu");
-  assert.deepEqual(capturedArgs, {
-    account_id: "admin-1",
-    package_id: "pool-1",
-    target_account_id: "22222222-2222-2222-2222-222222222222",
-    grant_expires_at: "2027-03-31T00:00:00Z",
-  });
-});
-
-test("membership site-license assign-seat rejects a malformed expiry", async () => {
+function assignSeatProgram({
+  resolved,
+  onAssign,
+}: {
+  resolved?: any;
+  onAssign: (opts: any) => any;
+}) {
   const program = new Command();
   program.exitOverride();
   registerMembershipCommand(program, {
     withContext: async (_command, _label, fn) =>
       await fn({
         accountId: "admin-1",
-        hub: {
-          purchases: {
-            assignSiteLicensePoolSeat: async () => {
-              throw new Error("should not be called");
-            },
-          },
-        },
+        hub: { purchases: { assignSiteLicensePoolSeat: onAssign } },
       }),
     toIso: (value) => value,
-    resolveAccountByIdentifier: async () => ({
-      account_id: "22222222-2222-2222-2222-222222222222",
-    }),
+    resolveAccountByIdentifier: async () => resolved,
     resolveProject: async () => {
       throw new Error("should not resolve a project");
     },
   } as any);
+  return program;
+}
 
-  await assert.rejects(
-    program.parseAsync([
-      "node",
-      "test",
-      "membership",
-      "site-license",
-      "assign-seat",
+const assignSeat = (args: string[]) => [
+  "node",
+  "test",
+  "membership",
+  "site-license",
+  "assign-seat",
+  ...args,
+];
+
+test("membership site-license assign-seat assigns a pool seat to an exactly matched account", async () => {
+  let capturedArgs: any;
+  const program = assignSeatProgram({
+    resolved: { account_id: TARGET, email_address: "Lecturer@Example.edu" },
+    onAssign: async (opts) => {
+      capturedArgs = opts;
+      return { id: "assignment-1", package_id: opts.package_id };
+    },
+  });
+  await program.parseAsync(
+    assignSeat([
       "--package",
-      "pool-1",
+      POOL,
       "--target-account",
-      "x",
+      "lecturer@example.edu",
       "--expires-at",
-      "not-a-date",
+      "2027-03-31T00:00:00+01:00",
     ]),
-    /--expires-at must be an ISO date/,
   );
+  assert.deepEqual(capturedArgs, {
+    account_id: "admin-1",
+    package_id: POOL,
+    target_account_id: TARGET,
+    grant_expires_at: "2027-03-30T23:00:00.000Z",
+  });
+});
+
+test("membership site-license assign-seat refuses a lone fuzzy match before any call", async () => {
+  let called = false;
+  const program = assignSeatProgram({
+    resolved: {
+      account_id: TARGET,
+      email_address: "jsmith@example.edu",
+      first_name: "Jane",
+      last_name: "Smith",
+    },
+    onAssign: async () => {
+      called = true;
+    },
+  });
+  await assert.rejects(
+    program.parseAsync(
+      assignSeat(["--package", POOL, "--target-account", "smith"]),
+    ),
+    /not an exact match -- did you mean .*22222222-2222-4222-8222-222222222222/,
+  );
+  assert.equal(called, false);
+});
+
+test("membership site-license assign-seat refuses a zone-less or non-ISO expiry and a non-UUID package", async () => {
+  let called = false;
+  const program = () =>
+    assignSeatProgram({
+      resolved: { account_id: TARGET, email_address: "x@example.edu" },
+      onAssign: async () => {
+        called = true;
+      },
+    });
+  for (const expiry of ["2027-03-31T00:00:00", "March 31 2027", "2027-03-31"]) {
+    await assert.rejects(
+      program().parseAsync(
+        assignSeat([
+          "--package",
+          POOL,
+          "--target-account",
+          TARGET,
+          "--expires-at",
+          expiry,
+        ]),
+      ),
+      /--expires-at must be an ISO timestamp with a timezone/,
+    );
+  }
+  await assert.rejects(
+    program().parseAsync(
+      assignSeat(["--package", "pool-1", "--target-account", TARGET]),
+    ),
+    /--package must be a pool package id/,
+  );
+  assert.equal(called, false);
 });
