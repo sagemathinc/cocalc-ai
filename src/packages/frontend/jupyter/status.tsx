@@ -43,6 +43,7 @@ import ProgressEstimate from "../components/progress-estimate";
 import { labels } from "../i18n";
 import { JupyterActions } from "./browser-actions";
 import Logo from "./logo";
+import RemoteKernelVm from "./remote-kernel-vm";
 import { StudioControls } from "./studio/studio-controls";
 import type { StudioLayout } from "./studio/types";
 import { KernelSelector } from "./select-kernel";
@@ -742,7 +743,8 @@ export function Kernel({
     const language = capitalize(kernel_info?.get("language", "Unknown"));
     const langTxt = `${language}${description ? ` (${description})` : ""}`;
     const langURL = kernel_info?.getIn(["metadata", "cocalc", "url"]) as
-      string | undefined;
+      | string
+      | undefined;
     const lang = (
       <>
         Language: {langURL != null ? <A href={langURL}>{langTxt}</A> : langTxt}
@@ -1054,6 +1056,7 @@ export function Kernel({
     >
       {render_name()}
       {render_backend_state_icon()}
+      {!compact && <RemoteKernelVm project_id={project_id} kernel={kernel} />}
     </div>
   );
 
