@@ -661,7 +661,10 @@ export async function startProviderComputeVm(vm: ComputeVmRow) {
 
 export async function setProviderComputeMachineType(vm: ComputeVmRow) {
   const adapter = getComputeProviderAdapter(vm.provider);
-  if (!adapter.capabilities.machineTypeChangeInPlace || !adapter.setMachineType)
+  if (
+    adapter.capabilities.machineTypeChange !== "in-place" ||
+    !adapter.setMachineType
+  )
     return;
   const { creds } = await context(vm.provider, vm.region);
   await adapter.setMachineType(runtimeFor(vm), vm.machine_type, creds);

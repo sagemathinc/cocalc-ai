@@ -138,6 +138,11 @@ import { assertDedicatedHostAdmissionForAccount } from "@cocalc/server/project-h
 import type { DedicatedHostFundingMode } from "@cocalc/server/project-host/admission";
 import { estimateDedicatedHostRate } from "@cocalc/server/project-host/spend";
 import {
+  assertStoppedVmChangeSupported,
+  pricingModelChangeSupported,
+  resolveNewVmBootDiskGb,
+} from "@cocalc/server/compute/provider-change-modes";
+import {
   assertNebiusSpotFundingAllowed,
   nebiusSpotRunningRate,
   type NebiusSpotBilling,
@@ -1147,20 +1152,14 @@ export async function createVm(
       `ttl_minutes must be an integer from 5 to ${config.max_ttl_minutes}`,
     );
   }
-  const bootDiskGb = Number(
-    opts.boot_disk_gb ?? (operatingSystem === "windows" ? 80 : 20),
-  );
-  const minimumBootDiskGb =
-    operatingSystem === "windows" ? 50 : machine.minimum_boot_disk_gb;
-  if (
-    !Number.isInteger(bootDiskGb) ||
-    bootDiskGb < minimumBootDiskGb ||
-    bootDiskGb > config.max_boot_disk_gb
-  ) {
-    throw new Error(
-      `boot_disk_gb must be an integer from ${minimumBootDiskGb} to ${config.max_boot_disk_gb} for ${machine.machine_type}`,
-    );
-  }
+  const bootDiskGb = resolveNewVmBootDiskGb({
+    requested: opts.boot_disk_gb,
+    operating_system: operatingSystem,
+    machine_type: machine.machine_type,
+    minimum_boot_disk_gb: machine.minimum_boot_disk_gb,
+    max_boot_disk_gb: config.max_boot_disk_gb,
+    boot_disk_fixed_by_machine: capabilities.bootDiskFixedByMachine,
+  });
   const rateInput = {
     provider,
     region,
@@ -1200,8 +1199,11 @@ export async function createVm(
       `pricing is unavailable for ${machine.machine_type} in ${region}`,
     );
   }
+  // The fallback changes the pricing model of a running VM's instance.
   const allowOnDemandFallback =
-    pricingModel === "spot" && opts.allow_on_demand_fallback === true;
+    pricingModel === "spot" &&
+    opts.allow_on_demand_fallback === true &&
+    pricingModelChangeSupported(provider, capabilities);
   const authorizedFallbackHours = allowOnDemandFallback ? 24 : 0;
   const id = randomUUID();
   const settings = await getServerSettings();
@@ -3045,6 +3047,7 @@ async function setVmMachineTypeLocal(opts: {
     throw new Error("stop the VM before changing its machine type");
   }
   if (vm.machine_type === opts.machine_type) return await publicVm(vm);
+  assertStoppedVmChangeSupported(vm.provider, "machine type");
   const machine = await getComputeMachine({
     account_id: accountId,
     provider: vm.provider,
@@ -3267,6 +3270,7 @@ async function setVmPricingModelLocal(opts: {
   if (vm.desired_pricing_model === opts.pricing_model) {
     return await publicVm(vm);
   }
+  assertStoppedVmChangeSupported(vm.provider, "pricing model");
   if (
     opts.pricing_model === "spot" &&
     !getManagedComputeProviderCapabilities(vm.provider).supportsSpot
