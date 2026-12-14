@@ -121,6 +121,50 @@ describe("remote kernel setup", () => {
     expect(onRegistered).toHaveBeenCalledWith("reflect-my-vm");
   });
 
+  it("retries a setup whose SSH connection dropped, and registers the kernel", async () => {
+    const user = userEvent.setup();
+    const onRegistered = jest.fn().mockResolvedValue(undefined);
+    (setupRemoteKernel as jest.Mock)
+      .mockRejectedValueOnce(
+        Error("~$ ssh jupyter\nConnection to 62.169.158.128 port 22 timed out"),
+      )
+      .mockResolvedValueOnce("reflect-my-vm");
+    render(<RemoteKernel project_id="p" onRegistered={onRegistered} />);
+    await user.click(screen.getByRole("button", { name: "Remote kernel" }));
+    await connect(user);
+    await user.click(screen.getByRole("button", { name: "Set up kernel" }));
+    expect(
+      await screen.findByText(/SSH connection dropped; retrying, attempt 2/),
+    ).toBeInTheDocument();
+    await waitFor(
+      () => expect(onRegistered).toHaveBeenCalledWith("reflect-my-vm"),
+      {
+        timeout: 15_000,
+      },
+    );
+    expect(setupRemoteKernel).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+  }, 30_000);
+
+  it("(control) does not retry a setup that failed for another reason", async () => {
+    const user = userEvent.setup();
+    const onRegistered = jest.fn();
+    (setupRemoteKernel as jest.Mock).mockRejectedValueOnce(
+      Error(
+        "Environment already exists with another recipe; choose a new environment name",
+      ),
+    );
+    render(<RemoteKernel project_id="p" onRegistered={onRegistered} />);
+    await user.click(screen.getByRole("button", { name: "Remote kernel" }));
+    await connect(user);
+    await user.click(screen.getByRole("button", { name: "Set up kernel" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Environment already exists",
+    );
+    expect(setupRemoteKernel).toHaveBeenCalledTimes(1);
+    expect(onRegistered).not.toHaveBeenCalled();
+  });
+
   it("keeps failures visible without selecting a kernel", async () => {
     const user = userEvent.setup();
     const onRegistered = jest.fn();
