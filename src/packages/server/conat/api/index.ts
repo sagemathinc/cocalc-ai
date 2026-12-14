@@ -48,6 +48,7 @@ import * as artifactCatalog from "./artifact-catalog";
 import * as personalLibrary from "./personal-library";
 import * as people from "./people";
 import * as personalUrls from "./personal-urls";
+import * as releaseApprovals from "./release-approvals";
 import * as computers from "./computers";
 import * as notifications from "./notifications";
 import * as adminData from "./admin-data-explorer";
@@ -122,6 +123,7 @@ export const hubApi: HubApi = {
   personalLibrary,
   people,
   personalUrls,
+  releaseApprovals,
   computers,
   notifications,
   adminData,

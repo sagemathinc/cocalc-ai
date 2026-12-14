@@ -18,6 +18,10 @@ import { type ArtifactCatalogApi, artifactCatalog } from "./artifact-catalog";
 import { type PersonalLibraryApi, personalLibrary } from "./personal-library";
 import { type PeopleApi, people } from "./people";
 import { type PersonalUrlsApi, personalUrls } from "./personal-urls";
+import {
+  type ReleaseApprovalsApi,
+  releaseApprovals,
+} from "./release-approvals";
 import { type ComputersApi, computers } from "./computers";
 import { type Notifications, notifications } from "./notifications";
 import { type AdminData, adminData } from "./admin-data-explorer";
@@ -60,6 +64,7 @@ export interface HubApi {
   personalLibrary: PersonalLibraryApi;
   people: PeopleApi;
   personalUrls: PersonalUrlsApi;
+  releaseApprovals: ReleaseApprovalsApi;
   computers: ComputersApi;
   notifications: Notifications;
   adminData: AdminData;
@@ -102,6 +107,7 @@ const HubApiStructure = {
   personalLibrary,
   people,
   personalUrls,
+  releaseApprovals,
   computers,
   notifications,
   adminData,

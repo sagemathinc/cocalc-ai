@@ -3294,6 +3294,127 @@ describe("admin entitlement overrides across bays", () => {
   });
 });
 
+describe("release approvals on the seed authority", () => {
+  // One site-wide authority (the seed) holds release approvals. An admin homed
+  // on the attached bay creates one; it lands only on the seed, and of
+  // concurrent consumes by admins on both bays exactly one succeeds.
+  const binding = {
+    site: "multibay",
+    action: "release.run",
+    plan_sha256: "a".repeat(64),
+    commits: { tooling: "1".repeat(40) },
+    digests: { runner: "b".repeat(64) },
+  };
+  let attachedAdmin;
+  let seedAdmin;
+  let approval_id;
+
+  async function makeAdmin(home_bay_id, name) {
+    const account = await createAccount(cluster, { home_bay_id, name });
+    await runInBay(
+      cluster,
+      home_bay_id,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         "UPDATE accounts SET groups=ARRAY['admin'] WHERE account_id=$1",
+         [${JSON.stringify(account.account_id)}]);`,
+    );
+    account.client = await client(account);
+    return account;
+  }
+
+  async function countRows(bayId, id) {
+    return await runInBay(
+      cluster,
+      bayId,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(
+         "SELECT count(*)::int AS n FROM release_approvals WHERE approval_id=$1",
+         [${JSON.stringify(id)}]);
+       return rows[0].n;`,
+    );
+  }
+
+  it("creates an approval from the attached bay on the seed only", async () => {
+    attachedAdmin = await makeAdmin(ATTACHED, "una");
+    seedAdmin = await makeAdmin(SEED, "vic");
+    const created = await attachedAdmin.client.call("releaseApprovals.create", {
+      binding,
+      reason: "multibay test",
+      expires_in_seconds: 600,
+    });
+    assert.equal(created.state, "active");
+    assert.equal(created.created_by, attachedAdmin.account_id);
+    approval_id = created.approval_id;
+    assert.equal(await countRows(SEED, approval_id), 1);
+    assert.equal(await countRows(ATTACHED, approval_id), 0);
+  });
+
+  it("refuses a non-admin and a different binding", async () => {
+    await assert.rejects(
+      bob.client.call("releaseApprovals.consume", { approval_id, binding }),
+      /must be an admin/i,
+    );
+    await assert.rejects(
+      seedAdmin.client.call("releaseApprovals.consume", {
+        approval_id,
+        binding: { ...binding, site: "other" },
+      }),
+      /binding_mismatch/,
+    );
+  });
+
+  it("lets exactly one admin consume it, from either bay", async () => {
+    const results = await Promise.allSettled([
+      seedAdmin.client.call("releaseApprovals.consume", {
+        approval_id,
+        binding,
+      }),
+      attachedAdmin.client.call("releaseApprovals.consume", {
+        approval_id,
+        binding,
+      }),
+    ]);
+    const ok = results.filter((r) => r.status === "fulfilled");
+    assert.equal(ok.length, 1);
+    assert.equal(ok[0].value.state, "consumed");
+    const failed = results.find((r) => r.status === "rejected");
+    assert.match(String(failed.reason?.message ?? failed.reason), /consumed/);
+    const { approval, events } = await attachedAdmin.client.call(
+      "releaseApprovals.get",
+      { approval_id },
+    );
+    assert.equal(approval.state, "consumed");
+    // The loser's refusal is classified after the winner commits.
+    assert.deepEqual(
+      events.map((e) => [e.event, e.detail?.rejection ?? null]),
+      [
+        ["created", null],
+        ["consume_rejected", "binding_mismatch"],
+        ["consumed", null],
+        ["consume_rejected", "consumed"],
+      ],
+    );
+  });
+
+  it("refuses the seed handler on the attached bay", async () => {
+    const result = await runInBay(
+      cluster,
+      ATTACHED,
+      `const { releaseApprovalSeedControl } = server("release-approvals/index.js");
+       try {
+         await releaseApprovalSeedControl.consume({
+           account_id: ${JSON.stringify(attachedAdmin.account_id)},
+           approval_id: ${JSON.stringify(approval_id)},
+           binding: ${JSON.stringify(binding)},
+         });
+         return "allowed";
+       } catch (err) { return err.message; }`,
+    );
+    assert.match(result, /authoritative on the seed/);
+  });
+});
+
 describe("stuck archive reopen across bays", () => {
   // bob's project lives on the attached bay and is stuck in state archiving
   // under an automatic job stopped by files over the backup limit. An admin
