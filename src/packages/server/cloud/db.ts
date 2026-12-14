@@ -648,4 +648,4 @@ export async function deferCloudVmWork(opts: {
 }
 
 // No legacy metadata normalization: new installs should only use canonical
-// provider ids (e.g., "gcp", "hyperstack", "lambda").
+// provider ids (e.g., "gcp", "nebius", "lambda").
