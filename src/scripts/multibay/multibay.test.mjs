@@ -3358,6 +3358,7 @@ describe("release approvals on the seed authority", () => {
   });
 
   it("refuses a non-admin, another admin and a different binding", async () => {
+    assert.ok(approval_id, "no approval: the create step above failed");
     await assert.rejects(
       bob.client.call("releaseApprovals.consume", { approval_id, binding }),
       /must be an admin/i,
@@ -3379,6 +3380,7 @@ describe("release approvals on the seed authority", () => {
   });
 
   it("lets the runner consume it exactly once", async () => {
+    assert.ok(approval_id, "no approval: the create step above failed");
     const results = await Promise.allSettled([
       seedAdmin.client.call("releaseApprovals.consume", {
         approval_id,
@@ -3413,6 +3415,7 @@ describe("release approvals on the seed authority", () => {
   });
 
   it("refuses the seed handler on the attached bay", async () => {
+    assert.ok(approval_id, "no approval: the create step above failed");
     const result = await runInBay(
       cluster,
       ATTACHED,
