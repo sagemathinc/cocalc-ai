@@ -30,6 +30,7 @@ import {
   isMembershipPackageCurrentlyActive,
 } from "../membership-packages";
 import { getCoursePaymentOverview } from "../payment-api";
+import { useRefreshOnReturn } from "./use-refresh-on-return";
 import {
   AssignmentsMap,
   IsGradingMap,
@@ -42,6 +43,7 @@ import * as util from "../util";
 import { ManageSeats } from "./manage-seats";
 import { Student, StudentNameDescription } from "./students-panel-student";
 
+const PAYMENT_REFRESH_MIN_MS = 60 * 1000;
 interface StudentsPanelReactProps {
   frame_id?: string; // used for state caching
   actions: CourseActions;
@@ -146,7 +148,9 @@ export function StudentsPanel({
   const studentProjectIdsKey = studentProjectIds.join(",");
   const runQuotaVersion = useProjectRunQuotaPrefetch(studentProjectIds);
 
+  const [refreshingPayment, setRefreshingPayment] = useState(false);
   async function refreshCoursePaymentOverview() {
+    noteRefreshed();
     try {
       setCoursePaymentError("");
       const overview = await getCoursePaymentOverview({
@@ -179,6 +183,25 @@ export function StudentsPanel({
     }
     refreshCoursePaymentOverview();
   }, [paymentEnabled, project_id, studentProjectIdsKey]);
+
+  // Payment status also changes outside this course file: a student buys a
+  // membership, or gets a seat from a team package or a site license.  Check
+  // again when the instructor comes back to this tab.
+  const { noteRefreshed } = useRefreshOnReturn({
+    enabled: paymentEnabled,
+    refresh: refreshCoursePaymentOverview,
+    minMs: PAYMENT_REFRESH_MIN_MS,
+    deps: [project_id, studentProjectIdsKey],
+  });
+
+  async function refreshPaymentNow() {
+    setRefreshingPayment(true);
+    try {
+      await refreshCoursePaymentOverview();
+    } finally {
+      setRefreshingPayment(false);
+    }
+  }
 
   const coursePackages = useMemo(
     () => coursePaymentOverview?.packages ?? [],
@@ -381,7 +404,20 @@ export function StudentsPanel({
           <Col md={paymentEnabled ? 6 : 8}>
             {render_sort_link("last_active", lastActive)}
           </Col>
-          {paymentEnabled && <Col md={4}>Paid seat</Col>}
+          {paymentEnabled && (
+            <Col md={4}>
+              Paid seat{" "}
+              <Button
+                size="small"
+                type="text"
+                aria-label="Refresh payment status"
+                title="Refresh payment status"
+                loading={refreshingPayment}
+                icon={<Icon name="refresh" />}
+                onClick={() => void refreshPaymentNow()}
+              />
+            </Col>
+          )}
           <Col md={3}>{render_sort_link("hosting", projectStatus)}</Col>
           <Col md={paymentEnabled ? 2 : 3}>
             {num_deleted ? render_show_deleted(num_deleted) : undefined}
