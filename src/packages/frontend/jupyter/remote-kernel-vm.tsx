@@ -12,8 +12,20 @@
 //
 // Running a cell while the VM is stopped would wait forever on SSH, so a
 // dialog offers to start the VM or to choose another kernel instead.
+//
+// A start that fails (e.g. the provider has no capacity for the machine) says
+// why.
 
-import { Button, Modal, Popconfirm, Space, Tag, Typography } from "antd";
+import { ExclamationCircleOutlined } from "@ant-design/icons";
+import {
+  Button,
+  Modal,
+  Popconfirm,
+  Popover,
+  Space,
+  Tag,
+  Typography,
+} from "antd";
 import { useEffect, useRef, useState } from "react";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
 import {
@@ -21,6 +33,7 @@ import {
   useFreshAuthAction,
 } from "@cocalc/frontend/auth/fresh-auth";
 import { openHostsPage } from "@cocalc/frontend/hosts/navigation";
+import { providerErrorSummary } from "@cocalc/frontend/project/compute-vms";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { uuid } from "@cocalc/util/misc";
 import {
@@ -87,6 +100,7 @@ export default function RemoteKernelVm({
   const [askToStart, setAskToStart] = useState(false);
   const [startedAt, setStartedAt] = useState<number>();
   const [now, setNow] = useState(Date.now());
+  const [startError, setStartError] = useState<string>();
   const dismissedFor = useRef<string | undefined>(undefined);
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
   const remote = !!project_id && !!kernel?.startsWith("reflect-");
@@ -136,7 +150,11 @@ export default function RemoteKernelVm({
       void actions?.halt().catch(() => undefined);
       return;
     }
-    if (state === "failed" || state === "stopped") return;
+    if (state === "failed" || state === "stopped") {
+      // the start did not happen (vm.error says why, shown next to the tag)
+      setStartedAt(undefined);
+      return;
+    }
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [startedAt, state]);
@@ -149,15 +167,24 @@ export default function RemoteKernelVm({
     setAskToStart(true);
   }, [vm, runRequested, state]);
 
+  // why the VM could not start
+  const failure =
+    (state === "stopped" || state === "failed") && vm?.error
+      ? vm.error
+      : undefined;
+
   if (!vm || !state) return null;
   const start = async () => {
     setBusy(true);
+    setStartError(undefined);
     try {
       const completed = await runFreshAuthAction(() => startKernelVm(vm));
       if (completed) {
         setStartedAt(Date.now());
         setNow(Date.now());
       }
+    } catch (err) {
+      setStartError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
       setRefresh((n) => n + 1);
@@ -177,6 +204,16 @@ export default function RemoteKernelVm({
       setRefresh((n) => n + 1);
     }
   };
+  const problem = startError ?? failure;
+  const problemDetails = problem ? (
+    <Typography.Paragraph
+      type="secondary"
+      copyable={{ text: problem }}
+      style={{ maxWidth: 430 }}
+    >
+      {problem}
+    </Typography.Paragraph>
+  ) : null;
   const elapsed =
     startedAt != null
       ? ` · ${Math.max(0, Math.round((now - startedAt) / 1000))} s`
@@ -206,6 +243,25 @@ export default function RemoteKernelVm({
           >
             Start VM
           </Button>
+        )}
+        {problem && (
+          <Popover
+            trigger="click"
+            title={
+              startError ? "Could not start" : providerErrorSummary(problem)
+            }
+            content={problemDetails}
+          >
+            <Button
+              danger
+              size="small"
+              type="link"
+              style={{ paddingInline: 4 }}
+              icon={<ExclamationCircleOutlined aria-hidden />}
+            >
+              {startError ? "Could not start" : providerErrorSummary(problem)}
+            </Button>
+          </Popover>
         )}
         {state === "running" && (
           <Popconfirm
@@ -271,6 +327,12 @@ export default function RemoteKernelVm({
           This notebook&apos;s kernel runs on the VM <b>{vm.name}</b>, which is
           stopped, so the code can&apos;t run yet.
         </Typography.Paragraph>
+        {problem && (
+          <Typography.Paragraph type="danger">
+            Its last start failed: {providerErrorSummary(problem)}.
+          </Typography.Paragraph>
+        )}
+        {problemDetails}
         <Typography.Paragraph type="secondary">
           Starting it usually takes about 2 minutes; run the cell again once it
           is running. Or choose another kernel, such as one in this project.

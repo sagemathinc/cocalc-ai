@@ -26,8 +26,19 @@ jest.mock("@cocalc/frontend/hosts/navigation", () => ({
 }));
 jest.mock("@cocalc/frontend/webapp-client", () => ({
   webapp_client: {
-    conat_client: { hub: { compute: { stopVm: (...a) => mockStopVm(...a) } } },
+    browser_id: "b",
+    conat_client: {
+      hub: {
+        compute: {
+          stopVm: (...a) => mockStopVm(...a),
+        },
+      },
+    },
   },
+}));
+jest.mock("@cocalc/frontend/project/compute-vms", () => ({
+  providerErrorSummary: (error: string) =>
+    /no capacity/i.test(error) ? "No capacity for this machine" : "failed",
 }));
 jest.mock("@cocalc/frontend/auth/fresh-auth", () => ({
   useFreshAuthAction: () => ({
@@ -181,4 +192,34 @@ it("starts the VM from that dialog", async () => {
   );
   await user.click(await screen.findByRole("button", { name: "Start hs2" }));
   await waitFor(() => expect(startKernelVm).toHaveBeenCalled());
+});
+
+it("says why a start failed", async () => {
+  const user = userEvent.setup();
+  (listKernelVms as jest.Mock).mockResolvedValue([
+    {
+      ...vm("stopped"),
+      machine_type: "gpu-1x",
+      error: "no capacity for gpu-1x in region-1 right now.",
+    },
+  ]);
+  const actions = kernelActions();
+  const openDrawer = jest.fn();
+  render(
+    <div onClick={openDrawer}>
+      <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />
+    </div>,
+  );
+  await user.click(
+    await screen.findByRole("button", { name: /No capacity for this machine/ }),
+  );
+  expect(await screen.findByText(/no capacity for gpu-1x/)).toBeInTheDocument();
+  expect(openDrawer).not.toHaveBeenCalled();
+});
+
+it("(control) shows no failure for a VM that was simply stopped", async () => {
+  (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
+  render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
+  await screen.findByText("VM stopped");
+  expect(screen.queryByRole("button", { name: /No capacity/ })).toBeNull();
 });
