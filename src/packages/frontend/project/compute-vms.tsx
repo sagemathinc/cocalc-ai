@@ -280,7 +280,7 @@ export function capacityAlternatives(
 
 /** One-click ways out of "no capacity": switch to a machine in stock and
  * start it. */
-function CapacityAlternatives({
+export function CapacityAlternatives({
   vm,
   catalog,
   onSwitch,
@@ -481,7 +481,7 @@ function combinedPriceEstimate(
   };
 }
 
-function providerErrorSummary(error: string): string {
+export function providerErrorSummary(error: string): string {
   if (/ZONE_RESOURCE_POOL_EXHAUSTED|not enough resources/i.test(error)) {
     return "Capacity unavailable in this zone";
   }

@@ -21,13 +21,35 @@ jest.mock("./remote-kernel-service", () => ({
 }));
 const mockOpenHostsPage = jest.fn();
 const mockStopVm = jest.fn(async () => undefined);
+const mockSetVmMachineType = jest.fn(async () => undefined);
+const mockGetCatalog = jest.fn(async () => ({ providers: [] }));
 jest.mock("@cocalc/frontend/hosts/navigation", () => ({
   openHostsPage: (...args) => mockOpenHostsPage(...args),
 }));
 jest.mock("@cocalc/frontend/webapp-client", () => ({
   webapp_client: {
-    conat_client: { hub: { compute: { stopVm: (...a) => mockStopVm(...a) } } },
+    browser_id: "b",
+    conat_client: {
+      hub: {
+        compute: {
+          stopVm: (...a) => mockStopVm(...a),
+          setVmMachineType: (...a) => mockSetVmMachineType(...a),
+          getCatalog: (...a) => mockGetCatalog(...a),
+        },
+      },
+    },
   },
+}));
+// the VMs page's in-stock machine list (tested with that page)
+jest.mock("@cocalc/frontend/project/compute-vms", () => ({
+  providerErrorSummary: (error: string) =>
+    /no capacity/i.test(error) ? "No capacity for this machine" : "failed",
+  CapacityAlternatives: ({ vm, catalog, onSwitch }) =>
+    catalog ? (
+      <button onClick={() => onSwitch(vm, "n1-cpu-small")}>
+        Switch to n1-cpu-small and start
+      </button>
+    ) : null,
 }));
 jest.mock("@cocalc/frontend/auth/fresh-auth", () => ({
   useFreshAuthAction: () => ({
@@ -181,4 +203,56 @@ it("starts the VM from that dialog", async () => {
   );
   await user.click(await screen.findByRole("button", { name: "Start hs2" }));
   await waitFor(() => expect(startKernelVm).toHaveBeenCalled());
+});
+
+it("says why a start failed and switches to a machine in stock", async () => {
+  const user = userEvent.setup();
+  const order: string[] = [];
+  mockSetVmMachineType.mockImplementation(async () => {
+    order.push("machine");
+  });
+  (startKernelVm as jest.Mock).mockImplementation(async () => {
+    order.push("start");
+  });
+  (listKernelVms as jest.Mock).mockResolvedValue([
+    {
+      ...vm("stopped"),
+      machine_type: "n3-RTX-A4000x1",
+      error: "no capacity for n3-RTX-A4000x1 in NORWAY-1 right now.",
+    },
+  ]);
+  const actions = kernelActions();
+  const openDrawer = jest.fn();
+  render(
+    <div onClick={openDrawer}>
+      <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />
+    </div>,
+  );
+  await user.click(
+    await screen.findByRole("button", { name: /No capacity for this machine/ }),
+  );
+  expect(
+    await screen.findByText(/no capacity for n3-RTX-A4000x1/),
+  ).toBeInTheDocument();
+  await user.click(
+    await screen.findByRole("button", {
+      name: "Switch to n1-cpu-small and start",
+    }),
+  );
+  await waitFor(() => expect(order).toEqual(["machine", "start"]));
+  expect(mockSetVmMachineType).toHaveBeenCalledWith(
+    expect.objectContaining({
+      id_or_name: "vm-1",
+      machine_type: "n1-cpu-small",
+    }),
+  );
+  expect(openDrawer).not.toHaveBeenCalled();
+});
+
+it("(control) shows no failure for a VM that was simply stopped", async () => {
+  (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
+  render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
+  await screen.findByText("VM stopped");
+  expect(screen.queryByRole("button", { name: /No capacity/ })).toBeNull();
+  expect(mockGetCatalog).not.toHaveBeenCalled();
 });

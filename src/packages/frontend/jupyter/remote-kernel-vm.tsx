@@ -12,15 +12,31 @@
 //
 // Running a cell while the VM is stopped would wait forever on SSH, so a
 // dialog offers to start the VM or to choose another kernel instead.
+//
+// A start that fails (e.g. the provider has no capacity for the machine) says
+// why, with one-click switches to machines in stock in the VM's region.
 
-import { Button, Modal, Popconfirm, Space, Tag, Typography } from "antd";
+import { ExclamationCircleOutlined } from "@ant-design/icons";
+import {
+  Button,
+  Modal,
+  Popconfirm,
+  Popover,
+  Space,
+  Tag,
+  Typography,
+} from "antd";
 import { useEffect, useRef, useState } from "react";
-import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
+import type { ComputeCatalog, ComputeVm } from "@cocalc/conat/hub/api/compute";
 import {
   FreshAuthModal,
   useFreshAuthAction,
 } from "@cocalc/frontend/auth/fresh-auth";
 import { openHostsPage } from "@cocalc/frontend/hosts/navigation";
+import {
+  CapacityAlternatives,
+  providerErrorSummary,
+} from "@cocalc/frontend/project/compute-vms";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { uuid } from "@cocalc/util/misc";
 import {
@@ -87,6 +103,8 @@ export default function RemoteKernelVm({
   const [askToStart, setAskToStart] = useState(false);
   const [startedAt, setStartedAt] = useState<number>();
   const [now, setNow] = useState(Date.now());
+  const [catalog, setCatalog] = useState<ComputeCatalog>();
+  const [startError, setStartError] = useState<string>();
   const dismissedFor = useRef<string | undefined>(undefined);
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
   const remote = !!project_id && !!kernel?.startsWith("reflect-");
@@ -136,7 +154,11 @@ export default function RemoteKernelVm({
       void actions?.halt().catch(() => undefined);
       return;
     }
-    if (state === "failed" || state === "stopped") return;
+    if (state === "failed" || state === "stopped") {
+      // the start did not happen (vm.error says why, shown next to the tag)
+      setStartedAt(undefined);
+      return;
+    }
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [startedAt, state]);
@@ -149,15 +171,42 @@ export default function RemoteKernelVm({
     setAskToStart(true);
   }, [vm, runRequested, state]);
 
+  // why the VM could not start; the machines in stock, for "no capacity"
+  const failure =
+    (state === "stopped" || state === "failed") && vm?.error
+      ? vm.error
+      : undefined;
+  const noCapacity = !!failure && /no capacity/i.test(failure);
+  useEffect(() => {
+    if (!noCapacity || catalog) return;
+    void webapp_client.conat_client.hub.compute
+      .getCatalog({})
+      .then(setCatalog)
+      .catch(() => undefined);
+  }, [noCapacity, catalog]);
+
   if (!vm || !state) return null;
-  const start = async () => {
+  const start = async (machineType?: string) => {
     setBusy(true);
+    setStartError(undefined);
     try {
-      const completed = await runFreshAuthAction(() => startKernelVm(vm));
+      const completed = await runFreshAuthAction(async () => {
+        if (machineType && machineType !== vm.machine_type) {
+          await webapp_client.conat_client.hub.compute.setVmMachineType({
+            id_or_name: vm.id,
+            machine_type: machineType,
+            idempotency_key: uuid(),
+            browser_id: webapp_client.browser_id,
+          });
+        }
+        await startKernelVm(vm);
+      });
       if (completed) {
         setStartedAt(Date.now());
         setNow(Date.now());
       }
+    } catch (err) {
+      setStartError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
       setRefresh((n) => n + 1);
@@ -177,6 +226,26 @@ export default function RemoteKernelVm({
       setRefresh((n) => n + 1);
     }
   };
+  const problem = startError ?? failure;
+  const problemDetails = problem ? (
+    <Space orientation="vertical" size={8} style={{ maxWidth: 430 }}>
+      {noCapacity && !startError && (
+        <CapacityAlternatives
+          vm={vm}
+          catalog={catalog}
+          onSwitch={(_, machineType) => {
+            dismissedFor.current = vm.id;
+            setAskToStart(false);
+            void actions?.halt().catch(() => undefined);
+            void start(machineType);
+          }}
+        />
+      )}
+      <Typography.Text type="secondary" copyable={{ text: problem }}>
+        {problem}
+      </Typography.Text>
+    </Space>
+  ) : null;
   const elapsed =
     startedAt != null
       ? ` · ${Math.max(0, Math.round((now - startedAt) / 1000))} s`
@@ -206,6 +275,25 @@ export default function RemoteKernelVm({
           >
             Start VM
           </Button>
+        )}
+        {problem && (
+          <Popover
+            trigger="click"
+            title={
+              startError ? "Could not start" : providerErrorSummary(problem)
+            }
+            content={problemDetails}
+          >
+            <Button
+              danger
+              size="small"
+              type="link"
+              style={{ paddingInline: 4 }}
+              icon={<ExclamationCircleOutlined aria-hidden />}
+            >
+              {startError ? "Could not start" : providerErrorSummary(problem)}
+            </Button>
+          </Popover>
         )}
         {state === "running" && (
           <Popconfirm
@@ -271,6 +359,12 @@ export default function RemoteKernelVm({
           This notebook&apos;s kernel runs on the VM <b>{vm.name}</b>, which is
           stopped, so the code can&apos;t run yet.
         </Typography.Paragraph>
+        {problem && (
+          <Typography.Paragraph type="danger">
+            Its last start failed: {providerErrorSummary(problem)}.
+          </Typography.Paragraph>
+        )}
+        {problemDetails}
         <Typography.Paragraph type="secondary">
           Starting it usually takes about 2 minutes; run the cell again once it
           is running. Or choose another kernel, such as one in this project.
