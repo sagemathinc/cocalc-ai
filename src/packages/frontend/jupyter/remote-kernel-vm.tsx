@@ -65,6 +65,8 @@ const AUTO_STOP_WARNING_MINUTES = 10;
 export interface RemoteKernelVmActions {
   halt: () => Promise<void>;
   show_select_kernel: (reason: "bad kernel" | "user request") => Promise<void>;
+  /** halt, keeping the runs queued behind the run gate */
+  resetKernelKeepingRuns?: () => Promise<void>;
   /** "" clears the notebook's kernel error banner */
   set_kernel_error?: (error: string) => void;
   /** hold cell runs until the gate resolves (true: run, false: drop);
@@ -268,7 +270,10 @@ export default function RemoteKernelVm({
     setConnecting(true);
     let active = true;
     void (async () => {
-      await actions?.halt().catch(() => undefined);
+      // (a plain halt would drop the runs queued behind the held one)
+      await (actions?.resetKernelKeepingRuns ?? actions?.halt)?.().catch(
+        () => undefined,
+      );
       const alias = latest.current.vm ? kernelVmAlias(latest.current.vm) : "";
       const deadline = Date.now() + SSH_WAIT_MS;
       while (active && Date.now() < deadline) {

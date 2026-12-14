@@ -366,6 +366,7 @@ describe("the run gate", () => {
     let explained: ((kernel: string) => Promise<boolean>) | undefined;
     const actions = {
       ...kernelActions(),
+      resetKernelKeepingRuns: jest.fn(async () => undefined),
       setRunGate: jest.fn((g, e) => {
         gate = g;
         explained = e;
@@ -417,8 +418,10 @@ describe("the run gate", () => {
         jest.advanceTimersByTime(6_000);
       });
       await waitFor(() => expect(result).toBe(true));
-      // the dead kernel was reset before the run went ahead
-      expect(actions.halt).toHaveBeenCalledTimes(1);
+      // the dead kernel was reset before the run went ahead, keeping the
+      // runs queued behind it
+      expect(actions.resetKernelKeepingRuns).toHaveBeenCalledTimes(1);
+      expect(actions.halt).not.toHaveBeenCalled();
       expect(actions.set_kernel_error).toHaveBeenCalledWith("");
     } finally {
       jest.useRealTimers();
@@ -524,7 +527,7 @@ describe("the run gate", () => {
       });
       await waitFor(() => expect(first).toBe(true));
       expect(second).toBe(true);
-      expect(actions.halt).toHaveBeenCalledTimes(1);
+      expect(actions.resetKernelKeepingRuns).toHaveBeenCalledTimes(1);
       expect(screen.queryByText(/connecting/)).toBeNull();
     } finally {
       jest.useRealTimers();
