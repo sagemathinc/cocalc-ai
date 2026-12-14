@@ -118,6 +118,13 @@ export const TABLE_OWNERSHIP = {
     notes:
       "Global username reservations, current names, redirects, and transactional release audits. All operations route to the seed; account rehome must not move or delete this state.",
   }),
+  ...entries(["release_approvals", "release_approval_events"], {
+    ownership: "seed-global",
+    authority: "seed",
+    portability: "stable",
+    notes:
+      "Site-wide release approvals and their transactional audit. Created under admin fresh auth and consumed at most once, all on the seed, so no bay can use an approval separately; account rehome must not move this state.",
+  }),
   ...entries(["compute_funding_exposure_policy"], {
     ownership: "stable-bay",
     authority: "bay_id",

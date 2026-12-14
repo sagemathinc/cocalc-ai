@@ -27,6 +27,8 @@ import { createInterBayPersonalLibraryHandler } from "@cocalc/conat/inter-bay/pe
 import { personalLibraryHomeControl } from "@cocalc/server/artifacts/personal-library-api";
 import { createInterBayUsernamesHandler } from "@cocalc/conat/inter-bay/usernames";
 import { usernameSeedControl } from "@cocalc/server/accounts/usernames";
+import { createInterBayReleaseApprovalsHandler } from "@cocalc/conat/inter-bay/release-approvals";
+import { releaseApprovalSeedControl } from "@cocalc/server/release-approvals/index";
 import { createInterBayPersonalUrlAliasesHandler } from "@cocalc/conat/inter-bay/personal-url-aliases";
 import { personalUrlAliasHomeControl } from "@cocalc/server/personal-url-aliases";
 import { createAgentRpcControlHandler } from "@cocalc/conat/inter-bay/agent-rpc";
@@ -734,6 +736,12 @@ export async function initInterBayServices(): Promise<void> {
         bayId: getConfiguredBayId(),
         parallel: true,
         impl: usernameSeedControl,
+      }),
+      createInterBayReleaseApprovalsHandler({
+        client: getInterBayFabricServiceClient(),
+        bayId: getConfiguredBayId(),
+        parallel: true,
+        impl: releaseApprovalSeedControl,
       }),
       createInterBayPersonalUrlAliasesHandler({
         client: getInterBayFabricServiceClient(),

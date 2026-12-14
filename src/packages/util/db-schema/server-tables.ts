@@ -98,6 +98,7 @@ import "./project-rootfs-builds";
 import "./project-rootfs-states";
 import "./project-runtime-slots";
 import "./provider-refund-attempts";
+import "./release-approvals";
 import "./rootfs-image-events";
 import "./rootfs-images";
 import "./rootfs-release-artifacts";
