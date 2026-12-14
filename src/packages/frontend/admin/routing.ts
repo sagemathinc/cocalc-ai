@@ -18,6 +18,7 @@ export type AdminSection =
   | "receivables"
   | "retention"
   | "registration-tokens"
+  | "releases"
   | "rootfs"
   | "site-setup"
   | "site-license-claims"
@@ -43,6 +44,7 @@ const ADMIN_SECTIONS = new Set<AdminSection>([
   "receivables",
   "retention",
   "registration-tokens",
+  "releases",
   "rootfs",
   "site-setup",
   "site-license-claims",
@@ -60,8 +62,17 @@ export type AdminRoute =
   | { kind: "receivables-create" }
   | { kind: "receivables-detail"; id: string }
   | { kind: "site-license-detail"; id: string }
+  | { kind: "release-detail"; number: number }
   | { kind: "news-list" }
   | { kind: "news-editor"; id: string };
+
+// A release number: a positive integer, written without signs or leading zeros.
+function releaseNumber(value: unknown): number | undefined {
+  const text = `${value ?? ""}`;
+  if (!/^[1-9][0-9]{0,9}$/.test(text)) return undefined;
+  const n = Number(text);
+  return n <= 2 ** 31 - 1 ? n : undefined;
+}
 
 type AdminRouteLike =
   | AdminRoute
@@ -110,6 +121,13 @@ export function parseAdminRoute(
         return { kind: "index", section: "site-licenses" };
       }
       return { kind: "site-license-detail", id };
+    case "releases": {
+      if (!id) {
+        return { kind: "index", section: "releases" };
+      }
+      const number = releaseNumber(id);
+      return number == null ? undefined : { kind: "release-detail", number };
+    }
     default:
       if (ADMIN_SECTIONS.has(section as AdminSection) && id == null) {
         return { kind: "index", section: section as AdminSection };
@@ -133,6 +151,7 @@ export function normalizeAdminRoute(route: AdminRouteLike): AdminRoute {
     normalized = {
       kind: routeObject.get("kind"),
       id: routeObject.get("id"),
+      number: routeObject.get("number"),
     };
   }
 
@@ -166,6 +185,13 @@ export function normalizeAdminRoute(route: AdminRouteLike): AdminRoute {
         return { kind: "site-license-detail", id };
       }
       return { kind: "index", section: "site-licenses" };
+    }
+    case "release-detail": {
+      const number = releaseNumber(normalized?.["number"]);
+      if (number != null) {
+        return { kind: "release-detail", number };
+      }
+      return { kind: "index", section: "releases" };
     }
     case "receivables-create":
       return { kind: "receivables-create" };
@@ -205,6 +231,8 @@ export function getAdminTargetPath(route: AdminRouteLike): string {
       return `admin/customers/${encodeURIComponent(normalized.id)}`;
     case "site-license-detail":
       return `admin/site-licenses/${encodeURIComponent(normalized.id)}`;
+    case "release-detail":
+      return `admin/releases/${normalized.number}`;
   }
 }
 

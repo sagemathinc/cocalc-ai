@@ -26,6 +26,7 @@ import type {
 } from "@cocalc/conat/hub/api/release-approvals";
 import {
   APPENDABLE_RELEASE_EVENT_KINDS,
+  RELEASE_REVIEW_VERDICTS,
   type ReleaseEvent,
   type ReleaseEventKind,
   type ReleaseRecord,
@@ -403,8 +404,44 @@ const ALLOWED_IN: Record<string, ReleaseStatus[]> = {
   run_completed: ["running"],
   run_stopped: ["running", "approved"],
   verified: ["running", "completed", "stopped"],
+  review_verdict: ["draft", "approved", "running", "completed", "stopped"],
   note: ["draft", "approved", "running", "completed", "stopped"],
 };
+
+// Kinds any admin may append; they are timeline entries only.
+const OPEN_KINDS = new Set<ReleaseEventKind>(["note", "review_verdict"]);
+
+function optionalText(value: unknown, label: string, max: number) {
+  if (value == null) return undefined;
+  if (typeof value !== "string" || value.trim().length > max) {
+    throw Error(`${label} must be a string of at most ${max} characters`);
+  }
+  return value.trim() || undefined;
+}
+
+// A review verdict's detail has a fixed shape, so the timeline can be read
+// as an audit trail.
+function reviewVerdictDetail(
+  detail: Record<string, unknown> | null,
+): Record<string, unknown> {
+  if (detail == null) throw Error("a review verdict needs a detail object");
+  for (const key of Object.keys(detail)) {
+    if (!["verdict", "reviewer", "ref", "note"].includes(key)) {
+      throw Error(`unknown review verdict field: ${key}`);
+    }
+  }
+  if (!RELEASE_REVIEW_VERDICTS.includes(detail.verdict as any)) {
+    throw Error(`verdict must be one of ${RELEASE_REVIEW_VERDICTS.join(", ")}`);
+  }
+  const out: Record<string, unknown> = { verdict: detail.verdict };
+  const reviewer = optionalText(detail.reviewer, "reviewer", 100);
+  const ref = optionalText(detail.ref, "ref", 200);
+  const note = optionalText(detail.note, "note", 4000);
+  if (reviewer) out.reviewer = reviewer;
+  if (ref) out.ref = ref;
+  if (note) out.note = note;
+  return out;
+}
 
 export async function appendReleaseEventLocal({
   account_id,
@@ -425,7 +462,8 @@ export async function appendReleaseEventLocal({
     );
   }
   const k = kind as ReleaseEventKind;
-  const body = detailObject(detail);
+  let body = detailObject(detail);
+  if (k === "review_verdict") body = reviewVerdictDetail(body);
   return await transaction(async (db) => {
     const row = await lockRelease(db, n);
     if (!ALLOWED_IN[k].includes(row.status)) {
@@ -433,7 +471,7 @@ export async function appendReleaseEventLocal({
         `cannot record ${k} on release ${n}, which is ${row.status}`,
       );
     }
-    if (k !== "note") {
+    if (!OPEN_KINDS.has(k)) {
       // Run events come only from the runner: the approval's consumer, after
       // it consumed the approval.
       const { rows } = await db.query(

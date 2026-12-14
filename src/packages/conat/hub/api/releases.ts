@@ -28,6 +28,7 @@ export type ReleaseEventKind =
   | "run_completed"
   | "run_stopped"
   | "verified"
+  | "review_verdict"
   | "note";
 
 // Events a caller may append. "created" and "approved" are written only by
@@ -39,8 +40,21 @@ export const APPENDABLE_RELEASE_EVENT_KINDS: ReleaseEventKind[] = [
   "run_completed",
   "run_stopped",
   "verified",
+  "review_verdict",
   "note",
 ];
+
+export const RELEASE_REVIEW_VERDICTS = ["CLEAR", "HOLD", "MUST"] as const;
+export type ReleaseReviewVerdict = (typeof RELEASE_REVIEW_VERDICTS)[number];
+
+// Detail of a review_verdict event: a reviewer's verdict on a release (or on
+// its approval or record), recorded on the timeline. It never changes status.
+export interface ReleaseReviewVerdictDetail {
+  verdict: ReleaseReviewVerdict;
+  reviewer?: string;
+  ref?: string;
+  note?: string;
+}
 
 export interface ReleaseRecord {
   number: number;
@@ -106,7 +120,8 @@ export interface ReleasesApi {
     approval: ReleaseApproval;
     fresh_auth: ReleaseFreshAuthEvidence;
   }>;
-  // Admin. Run events only by the approval's consumer account (the runner).
+  // Admin. Run events only by the approval's consumer account (the runner);
+  // note and review_verdict by any admin, never changing the status.
   appendEvent(opts: {
     number: number;
     kind: ReleaseEventKind;

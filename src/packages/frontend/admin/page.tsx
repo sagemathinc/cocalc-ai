@@ -45,6 +45,7 @@ import { RetentionAdminOverview } from "./retention-overview";
 import { ActiveUsersMapAdmin } from "./active-users-map";
 import { ReceivablesAdmin } from "./receivables";
 import { CustomersAdmin } from "./customers";
+import { ReleasesAdmin } from "./releases";
 import {
   getAdminUrlPath,
   normalizeAdminRoute,
@@ -150,6 +151,10 @@ export function AdminPage({
     navigate({ kind: "site-license-detail", id });
   }
 
+  function navigateToRelease(number: number) {
+    navigate({ kind: "release-detail", number });
+  }
+
   function navigateToNewReceivable() {
     navigate({ kind: "receivables-create" });
   }
@@ -164,6 +169,7 @@ export function AdminPage({
     navigateToReceivable,
     navigateToCustomer,
     navigateToSiteLicense,
+    navigateToRelease,
     navigateToSection,
   }).filter(
     (section) =>
@@ -183,12 +189,14 @@ export function AdminPage({
       ? "customers"
       : route.kind === "site-license-detail"
         ? "site-licenses"
-        : route.kind === "receivables-detail" ||
-            route.kind === "receivables-create"
-          ? "receivables"
-          : route.kind === "index"
-            ? route.section
-            : undefined;
+        : route.kind === "release-detail"
+          ? "releases"
+          : route.kind === "receivables-detail" ||
+              route.kind === "receivables-create"
+            ? "receivables"
+            : route.kind === "index"
+              ? route.section
+              : undefined;
   const activeSection = activeSectionKey
     ? sectionByKey.get(activeSectionKey)
     : undefined;
@@ -360,6 +368,15 @@ export function AdminPage({
         />
       );
     }
+    if (route.kind === "release-detail") {
+      return (
+        <ReleasesAdmin
+          releaseNumber={route.number}
+          onOpenRelease={navigateToRelease}
+          onCloseRelease={() => navigateToSection("releases")}
+        />
+      );
+    }
     if (route.kind !== "index") {
       return <NewsAdminPage route={route} />;
     }
@@ -489,6 +506,7 @@ function getAdminSections({
   navigateToReceivable,
   navigateToCustomer,
   navigateToSiteLicense,
+  navigateToRelease,
   navigateToSection,
 }: {
   closeSiteSettings: () => void;
@@ -496,6 +514,7 @@ function getAdminSections({
   navigateToReceivable: (id: string) => void;
   navigateToCustomer: (id: string) => void;
   navigateToSiteLicense: (id: string) => void;
+  navigateToRelease: (number: number) => void;
   navigateToSection: (section: AdminSection) => void;
 }): AdminSectionDefinition[] {
   return [
@@ -591,6 +610,15 @@ function getAdminSections({
       icon: "database",
       group: "operations",
       component: () => <AdminDataExplorer />,
+    },
+    {
+      key: "releases",
+      title: "Releases",
+      description:
+        "Review release plans, approve them, and follow each release's event timeline.",
+      icon: "history",
+      group: "operations",
+      component: () => <ReleasesAdmin onOpenRelease={navigateToRelease} />,
     },
     {
       key: "project-backup-shards",
@@ -798,6 +826,7 @@ function getOrderedNavigationItems(
 function getActiveMenuKey(route: AdminRoute): AdminMenuKey {
   if (route.kind === "customer-detail") return "customers";
   if (route.kind === "site-license-detail") return "site-licenses";
+  if (route.kind === "release-detail") return "releases";
   if (
     route.kind === "receivables-detail" ||
     route.kind === "receivables-create"
