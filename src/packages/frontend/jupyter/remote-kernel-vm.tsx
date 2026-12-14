@@ -10,10 +10,12 @@
 // A kernel "reflect-<target>" runs on the target's SSH host; when that host is
 // the managed SSH alias of one of the project's VMs, that VM is shown.
 //
-// Running a cell while the VM is stopped would wait forever on SSH, so a
-// dialog offers to start the VM or to choose another kernel instead; while it
-// is still starting (or stopping), a dialog says to run the cell again once it
-// is running.
+// A cell run while the VM is not running waits for it instead of failing on
+// SSH (a "run gate" on the notebook's runs): for a stopped VM a dialog offers
+// to start it, and the cell runs by itself once the VM is up (the kernel is
+// reset first, as its old SSH connection is gone), or to choose another
+// kernel. Runs that did not go through the gate (e.g. a kernel restart) get
+// the same dialog, saying to run the cell again once the VM is up.
 //
 // A start that fails (e.g. the provider has no capacity for the machine) says
 // why, with one-click switches to machines in stock in the VM's region.
@@ -50,6 +52,8 @@ import {
 
 const REFRESH_MS = 15_000;
 const STARTING_REFRESH_MS = 5_000;
+// how long a run waits for the first look at the kernel's VM
+const FIRST_LOAD_WAIT_MS = 10_000;
 
 /** The kernel actions this needs (the notebook's actions). */
 export interface RemoteKernelVmActions {
@@ -57,6 +61,8 @@ export interface RemoteKernelVmActions {
   show_select_kernel: (reason: "bad kernel" | "user request") => Promise<void>;
   /** "" clears the notebook's kernel error banner */
   set_kernel_error?: (error: string) => void;
+  /** hold cell runs until the gate resolves (true: run, false: drop) */
+  setRunGate?: (gate: (kernel: string) => Promise<boolean>) => () => void;
 }
 
 /** The VM a reflect kernel runs on, if its host is a managed VM's alias. */
@@ -98,10 +104,11 @@ export default function RemoteKernelVm({
   project_id?: string;
   kernel?: string | null;
   actions?: RemoteKernelVmActions;
-  /** a cell is waiting for this kernel (to start it or to run code) */
+  /** the kernel is starting or busy (to catch runs that bypass the gate) */
   runRequested?: boolean;
 }) {
   const [vm, setVm] = useState<ComputeVm>();
+  const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [askToStart, setAskToStart] = useState(false);
@@ -109,14 +116,27 @@ export default function RemoteKernelVm({
   const [now, setNow] = useState(Date.now());
   const [catalog, setCatalog] = useState<ComputeCatalog>();
   const [startError, setStartError] = useState<string>();
+  // runs held by the gate until the VM is up
+  const waiting = useRef<((run: boolean) => void)[]>([]);
+  const [waitingRuns, setWaitingRuns] = useState(0);
   // the dialogs ("stopped", "not ready") the user has answered since the VM
-  // last ran
+  // last ran, for runs that bypass the gate
   const dismissed = useRef(new Set<string>());
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
   const remote = !!project_id && !!kernel?.startsWith("reflect-");
   const state = vm ? remoteKernelVmState(vm) : undefined;
+  const latest = useRef({ vm, state, loaded });
+  latest.current = { vm, state, loaded };
+
+  const releaseRuns = (run: boolean) => {
+    const held = waiting.current;
+    waiting.current = [];
+    setWaitingRuns(0);
+    for (const resolve of held) resolve(run);
+  };
 
   useEffect(() => {
+    setLoaded(false);
     if (!remote) {
       setVm(undefined);
       return;
@@ -132,7 +152,9 @@ export default function RemoteKernelVm({
           targets,
           listKernelVms(project_id!),
         ]);
-        if (active) setVm(vmForRemoteKernel(kernel, found, vms));
+        if (!active) return;
+        setVm(vmForRemoteKernel(kernel, found, vms));
+        setLoaded(true);
       } catch {
         targets = undefined; // try again on the next refresh
       }
@@ -140,7 +162,7 @@ export default function RemoteKernelVm({
     void load();
     const timer = setInterval(
       () => void load(),
-      state === "starting" || state === "stopping"
+      state === "starting" || state === "stopping" || waitingRuns > 0
         ? STARTING_REFRESH_MS
         : REFRESH_MS,
     );
@@ -148,38 +170,72 @@ export default function RemoteKernelVm({
       active = false;
       clearInterval(timer);
     };
-  }, [remote, project_id, kernel, refresh, state]);
+  }, [remote, project_id, kernel, refresh, state, waitingRuns > 0]);
+
+  // The gate: a run on this kernel while its VM is not running waits for it.
+  useEffect(() => {
+    if (!remote || !actions?.setRunGate) return;
+    const removeGate = actions.setRunGate(async (runKernel) => {
+      if (runKernel !== kernel) return true;
+      const deadline = Date.now() + FIRST_LOAD_WAIT_MS;
+      while (!latest.current.loaded && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      const { vm, state } = latest.current;
+      if (!vm || state === "running") return true;
+      return await new Promise<boolean>((resolve) => {
+        waiting.current.push(resolve);
+        setWaitingRuns(waiting.current.length);
+        // a VM that is already starting needs nothing from the user
+        if (state !== "starting") setAskToStart(true);
+      });
+    });
+    return () => {
+      removeGate();
+      releaseRuns(false);
+    };
+  }, [remote, kernel, actions]);
 
   // Whenever the VM comes up (started here or anywhere else), the kernel,
-  // which lost its SSH connection when the VM stopped, is reset so the next
-  // run starts it fresh, and a stopped VM may be offered again later.
+  // which lost its SSH connection when the VM stopped, is reset, then the
+  // held runs go ahead and start it fresh.
   const previousState = useRef<string | undefined>(undefined);
   useEffect(() => {
     const previous = previousState.current;
     previousState.current = state;
+    if (
+      previous === "starting" &&
+      (state === "stopped" || state === "failed")
+    ) {
+      // the start failed: the dialog (for held runs) says why
+      setStartedAt(undefined);
+      if (waiting.current.length > 0) setAskToStart(true);
+    }
     if (state !== "running") return;
     dismissed.current.clear();
     setStartedAt(undefined);
+    setAskToStart(false);
     if (previous != null && previous !== "running") {
       // the banner's "VM is stopped" / SSH failure is over
       actions?.set_kernel_error?.("");
-      void actions?.halt().catch(() => undefined);
+      void (async () => {
+        await actions?.halt().catch(() => undefined);
+        releaseRuns(true);
+      })();
+    } else {
+      releaseRuns(true);
     }
   }, [state]);
 
   // the elapsed time of a start from here
   useEffect(() => {
     if (startedAt == null || state === "running") return;
-    if (state === "failed") {
-      setStartedAt(undefined);
-      return;
-    }
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [startedAt, state]);
 
-  // a run while the VM is not running: offer to start it, or say to wait,
-  // instead of a bare SSH failure
+  // a run that bypassed the gate while the VM is not running: the same
+  // dialog, instead of a bare SSH failure
   const dialogKind =
     state === "stopped" || state === "failed"
       ? "stopped"
@@ -188,6 +244,7 @@ export default function RemoteKernelVm({
         : undefined;
   useEffect(() => {
     if (!vm || !runRequested || !dialogKind) return;
+    if (waiting.current.length > 0) return; // the gate's dialog covers it
     if (dismissed.current.has(dialogKind)) return;
     setAskToStart(true);
   }, [vm, runRequested, dialogKind]);
@@ -211,16 +268,14 @@ export default function RemoteKernelVm({
   }, [noCapacity, catalog]);
 
   if (!vm || !state) return null;
-  /** fromDialog: the stopped-VM dialog already said to run the cell again
-   * once the VM is running, so a run meanwhile is not asked about again */
+  /** fromDialog: the dialog already said what happens to the cell, so a run
+   * meanwhile is not asked about again */
   const start = async ({
     machineType,
     fromDialog,
   }: { machineType?: string; fromDialog?: boolean } = {}) => {
     setBusy(true);
     setStartError(undefined);
-    // otherwise a run while this start is under way gets the "is starting"
-    // dialog, even right after the user's own stop
     if (fromDialog) dismissed.current.add("stopped").add("not ready");
     else dismissed.current.delete("not ready");
     try {
@@ -238,9 +293,12 @@ export default function RemoteKernelVm({
       if (completed) {
         setStartedAt(Date.now());
         setNow(Date.now());
+      } else if (waiting.current.length > 0) {
+        setAskToStart(true); // the security check was cancelled
       }
     } catch (err) {
       setStartError(err instanceof Error ? err.message : String(err));
+      if (waiting.current.length > 0) setAskToStart(true);
     } finally {
       setBusy(false);
       setRefresh((n) => n + 1);
@@ -248,6 +306,7 @@ export default function RemoteKernelVm({
   };
   const stop = async () => {
     setBusy(true);
+    releaseRuns(false);
     try {
       // the kernel cannot outlive its VM: stop it first, cleanly; this
       // stop is the user's own, so neither its "killed" banner nor the
@@ -264,6 +323,15 @@ export default function RemoteKernelVm({
       setRefresh((n) => n + 1);
     }
   };
+  /** close the dialog; held runs are dropped unless keepRuns */
+  const closeDialog = (keepRuns = false) => {
+    dismiss();
+    if (!keepRuns) {
+      releaseRuns(false);
+      void actions?.halt().catch(() => undefined);
+    }
+  };
+  const held = waitingRuns > 0;
   const problem = startError ?? failure;
   const problemDetails = (fromDialog: boolean) =>
     problem ? (
@@ -275,7 +343,7 @@ export default function RemoteKernelVm({
             onSwitch={(_, machineType) => {
               if (fromDialog) {
                 setAskToStart(false);
-                void actions?.halt().catch(() => undefined);
+                if (!held) void actions?.halt().catch(() => undefined);
               }
               void start({ machineType, fromDialog });
             }}
@@ -290,6 +358,9 @@ export default function RemoteKernelVm({
     startedAt != null
       ? Math.max(0, Math.round((now - startedAt) / 1000))
       : undefined;
+  const cellsWaiting = held
+    ? ` · ${waitingRuns === 1 ? "a run is" : `${waitingRuns} runs are`} waiting`
+    : "";
   return (
     // clicks here (and in the popups, which bubble through React portals)
     // must not also open the kernel drawer this sits in
@@ -305,6 +376,7 @@ export default function RemoteKernelVm({
         >
           VM {state}
           {state === "starting" && elapsed != null ? ` · ${elapsed} s` : ""}
+          {state !== "running" ? cellsWaiting : ""}
         </Tag>
         {(state === "stopped" || state === "failed") && (
           <Button
@@ -347,6 +419,19 @@ export default function RemoteKernelVm({
             </Button>
           </Popconfirm>
         )}
+        {held && state !== "running" && (
+          <Button
+            size="small"
+            type="link"
+            style={{ paddingInline: 4 }}
+            onClick={() => {
+              releaseRuns(false);
+              void actions?.halt().catch(() => undefined);
+            }}
+          >
+            Cancel run
+          </Button>
+        )}
         <Button
           size="small"
           type="link"
@@ -359,21 +444,13 @@ export default function RemoteKernelVm({
       <Modal
         open={askToStart && dialogKind != null}
         title={`${vm.name} is ${state === "failed" ? "not running" : state}`}
-        onCancel={() => {
-          dismiss();
-          void actions?.halt().catch(() => undefined);
-        }}
+        onCancel={() => closeDialog(held && dialogKind === "not ready")}
         footer={[
           <Button
             key="kernel"
             onClick={() => {
-              dismiss();
-              void actions
-                ?.halt()
-                .catch(() => undefined)
-                .finally(
-                  () => void actions?.show_select_kernel("user request"),
-                );
+              closeDialog();
+              void actions?.show_select_kernel("user request");
             }}
           >
             Choose another kernel
@@ -385,21 +462,14 @@ export default function RemoteKernelVm({
               loading={busy}
               onClick={() => {
                 setAskToStart(false);
-                void actions?.halt().catch(() => undefined);
+                if (!held) void actions?.halt().catch(() => undefined);
                 void start({ fromDialog: true });
               }}
             >
-              Start {vm.name}
+              {held ? `Start ${vm.name} and run` : `Start ${vm.name}`}
             </Button>
           ) : (
-            <Button
-              key="ok"
-              type="primary"
-              onClick={() => {
-                dismiss();
-                void actions?.halt().catch(() => undefined);
-              }}
-            >
+            <Button key="ok" type="primary" onClick={() => closeDialog(held)}>
               OK
             </Button>
           ),
@@ -423,11 +493,17 @@ export default function RemoteKernelVm({
         )}
         {dialogKind === "stopped" && problemDetails(true)}
         <Typography.Paragraph type="secondary">
-          {state === "starting"
-            ? "Starting usually takes about 2 minutes; run the cell again once the VM is running."
-            : state === "stopping"
-              ? "Once it has stopped, you can start it again here."
-              : "Starting it usually takes about 2 minutes; run the cell again once it is running."}{" "}
+          {held
+            ? state === "stopping"
+              ? "Once it has stopped, you can start it again here; your code runs once it is up."
+              : state === "starting"
+                ? "Your code runs as soon as it is up (starting usually takes about 2 minutes)."
+                : "Start it and your code runs as soon as it is up (usually about 2 minutes)."
+            : state === "starting"
+              ? "Starting usually takes about 2 minutes; run the cell again once the VM is running."
+              : state === "stopping"
+                ? "Once it has stopped, you can start it again here."
+                : "Starting it usually takes about 2 minutes; run the cell again once it is running."}{" "}
           Or choose another kernel, such as one in this project.
         </Typography.Paragraph>
       </Modal>

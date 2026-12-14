@@ -3633,6 +3633,20 @@ export class JupyterActions extends JupyterActions0 {
 
   private runQueue: any[] = [];
   private runningNow = false;
+  private runGate?: (kernel: string) => Promise<boolean>;
+
+  /**
+   * Something that must be ready before cells run on a kernel, e.g. the VM
+   * of a remote kernel, which may have to be started first: runs wait for
+   * the gate, which resolves true to run them or false to drop them (and
+   * the runs queued behind them). Returns a function that removes the gate.
+   */
+  setRunGate = (gate: (kernel: string) => Promise<boolean>): (() => void) => {
+    this.runGate = gate;
+    return () => {
+      if (this.runGate === gate) this.runGate = undefined;
+    };
+  };
 
   private outputMessageCount = (output: any): number => {
     if (output == null) {
@@ -3829,6 +3843,27 @@ export class JupyterActions extends JupyterActions0 {
 
       // ensures cells run in order:
       cells.sort(field_cmp("pos"));
+
+      if (this.runGate != null) {
+        const gate = this.runGate;
+        this.runDebug("runCells.gate.wait", { runId, kernel });
+        let proceed = false;
+        try {
+          proceed = await gate(kernel);
+        } catch (err) {
+          console.warn("jupyter run gate", err);
+          proceed = true;
+        }
+        this.runDebug("runCells.gate.done", { runId, proceed });
+        if (this.isClosed()) return;
+        if (!proceed) {
+          runAbortReason = "run_gate_declined";
+          this.clearRunQueue();
+          return;
+        }
+        // the wait may have reset the cells' run state (e.g. a kernel halt)
+        this.addPendingCells(cells.map(({ id }) => id));
+      }
 
       const limit = opts.limit ?? this.getMessageLimit();
       client = await this.getJupyterClient();
