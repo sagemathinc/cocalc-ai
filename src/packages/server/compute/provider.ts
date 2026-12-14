@@ -72,6 +72,23 @@ export function providerComputeSshHost(
   return vm.public_ip || vm.public_hostname || undefined;
 }
 
+/** The VM's SSH port at its public address: 22 unless the provider mapped
+ * it elsewhere (e.g. a RunPod pod's random public port). */
+export function providerComputeSshPort(vm: {
+  public_ssh_port?: number | null;
+}): number {
+  const port = Number(vm.public_ssh_port);
+  return Number.isInteger(port) && port > 0 && port < 65536 ? port : 22;
+}
+
+/** ssh options for a port: none for 22. */
+export function sshPortArgs(port: number | undefined | null): string[] {
+  const p = Number(port);
+  return Number.isInteger(p) && p > 0 && p < 65536 && p !== 22
+    ? ["-p", `${p}`]
+    : [];
+}
+
 export function specFor(
   vm: ComputeVmRow,
   config: ComputeVmConfig,
@@ -336,10 +353,9 @@ else
 fi`;
 }
 
-export function managedVmBootstrapScript(
-  vm: ComputeVmRow,
-  volume?: ComputeVolumeRow,
-) {
+/** The VM's authorized SSH keys (the controller's own key, the owner's,
+ * and the projects' with access), base64 encoded, one per line. */
+export function managedVmAuthorizedKeysBase64(vm: ComputeVmRow): string {
   const keys = Array.from(
     new Set(
       [
@@ -355,7 +371,14 @@ export function managedVmBootstrapScript(
         .filter(Boolean),
     ),
   ).join("\n");
-  const encodedKeys = Buffer.from(`${keys}\n`, "utf8").toString("base64");
+  return Buffer.from(`${keys}\n`, "utf8").toString("base64");
+}
+
+export function managedVmBootstrapScript(
+  vm: ComputeVmRow,
+  volume?: ComputeVolumeRow,
+) {
+  const encodedKeys = managedVmAuthorizedKeysBase64(vm);
   const adapter = getComputeProviderAdapter(vm.provider);
   const sshKeyInstall = adapter.bootstrapSshKeysScript(encodedKeys);
   // "after-create" providers learn the device only when they attach it

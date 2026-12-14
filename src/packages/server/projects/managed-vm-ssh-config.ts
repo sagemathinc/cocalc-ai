@@ -109,6 +109,8 @@ export async function syncManagedVmProjectSshConfig(opts: {
   hostname: string;
   enabled: boolean;
   stopped?: boolean;
+  /** SSH port at hostname, if not 22 */
+  port?: number;
 }): Promise<{ alias: string; changed: boolean }> {
   const { client, api } = await managedVmProjectClient(opts);
   try {
@@ -118,6 +120,8 @@ export async function syncManagedVmProjectSshConfig(opts: {
       hostname: opts.hostname,
       enabled: opts.enabled,
       ...(opts.stopped ? { stopped: true } : {}),
+      // (sent only when needed: a project that predates it ignores it)
+      ...(opts.port != null && opts.port !== 22 ? { port: opts.port } : {}),
     });
   } finally {
     client.close();

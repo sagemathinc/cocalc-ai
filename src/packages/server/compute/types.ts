@@ -63,6 +63,9 @@ export interface ComputeVmRow {
   public_address_state: string;
   public_address_updated_at?: Date | null;
   public_ip?: string | null;
+  /** TCP port of the VM's sshd at public_ip; null means 22 (RunPod maps a
+   * pod's port 22 to a random public port). */
+  public_ssh_port?: number | null;
   public_hostname: string;
   dns_record_id?: string | null;
   dns_state: string;

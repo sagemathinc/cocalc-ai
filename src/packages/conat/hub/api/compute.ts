@@ -137,6 +137,8 @@ export interface ComputeVm {
   public_address_id?: string | null;
   public_address_state: string;
   public_ip?: string | null;
+  /** SSH port at public_ip; null means 22 */
+  public_ssh_port?: number | null;
   public_hostname: string;
   dns_state: string;
   dns_error?: string | null;

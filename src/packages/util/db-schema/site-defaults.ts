@@ -43,6 +43,7 @@ export const TAGS = [
   "GPU",
   "Hyperstack",
   "Nebius",
+  "RunPod",
   "Cloudflare",
   "Backups",
   "AI",
@@ -184,6 +185,7 @@ export type SiteSettingsKeys =
   | "project_hosts_gcp_surcharge_percent"
   | "project_hosts_nebius_surcharge_percent"
   | "project_hosts_hyperstack_surcharge_percent"
+  | "compute_vm_runpod_surcharge_percent"
   | "nebius_spot_headroom_percent"
   | "cloudflare_mode"
   | "automatic_project_archiving_enabled"
@@ -1899,6 +1901,16 @@ export const site_settings_conf: SiteSettings = {
     tags: ["Cloud", "Hyperstack", "Commercialization"],
     group: "Compute / Managed VMs",
     subgroup: "Hyperstack",
+  },
+  compute_vm_runpod_surcharge_percent: {
+    name: "Managed Compute VMs: RunPod - Site Surcharge (%)",
+    desc: "Percentage markup applied to RunPod VM and volume prices shown in the UI and used for billing. Prices start from RunPod's Secure Cloud list price.",
+    default: "0",
+    valid: onlyNonnegFloat,
+    to_val: toFloat,
+    tags: ["Cloud", "RunPod", "Commercialization"],
+    group: "Compute / Managed VMs",
+    subgroup: "RunPod",
   },
   nebius_spot_headroom_percent: {
     name: "Dedicated VMs: Nebius Spot - Cap Headroom (%)",

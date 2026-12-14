@@ -12,7 +12,11 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { managedVmSshHostIdentityScript } from "../ssh-host-identity";
-import { providerComputeSshHost } from "../provider";
+import {
+  providerComputeSshHost,
+  providerComputeSshPort,
+  sshPortArgs,
+} from "../provider";
 import type { ComputeVmRow } from "../types";
 
 const execFileAsync = promisify(execFile);
@@ -21,6 +25,8 @@ export function managedVmSshKeySyncArgs(opts: {
   privateKeyPath: string;
   host: string;
   encoded: string;
+  /** the VM's SSH port, if not 22 */
+  port?: number;
 }): string[] {
   // OpenSSH concatenates every argument after the host into one remote shell
   // command. Keep the script in exactly one argument so substitutions and
@@ -43,6 +49,7 @@ export function managedVmSshKeySyncArgs(opts: {
     "StrictHostKeyChecking=accept-new",
     "-o",
     "UserKnownHostsFile=/dev/null",
+    ...sshPortArgs(opts.port),
     // "--" ends the options: the destination can never be read as one.
     "--",
     `user@${opts.host}`,
@@ -121,6 +128,7 @@ export async function syncManagedVmSshKeys(
       privateKeyPath: controller.privateKeyPath,
       host,
       encoded,
+      port: providerComputeSshPort(vm),
     }),
     { timeout: 30_000 },
   );

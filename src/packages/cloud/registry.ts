@@ -148,6 +148,8 @@ export const PROVIDERS: Record<ProviderId, ProviderEntry | undefined> = {
   // Hyperstack is only a managed compute VM provider
   // (server/compute/providers), not a project-host provider.
   hyperstack: undefined,
+  // RunPod is only a managed compute ("Virtual Machines") provider
+  runpod: undefined,
   lambda: {
     id: "lambda",
     provider: lambdaProvider,

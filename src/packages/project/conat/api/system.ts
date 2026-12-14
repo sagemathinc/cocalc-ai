@@ -158,6 +158,8 @@ export function updateManagedVmSshConfig(opts: {
   hostname: string;
   enabled: boolean;
   stopped?: boolean;
+  /** SSH port at hostname, if not 22 (e.g. a RunPod pod's mapped port) */
+  port?: number;
 }): { content: string; alias: string } {
   const alias = managedVmAlias(opts.vm_name, opts.vm_id);
   const hostname = opts.hostname.trim().toLowerCase();
@@ -188,10 +190,15 @@ export function updateManagedVmSshConfig(opts: {
   const stoppedLine = opts.stopped
     ? `  ProxyCommand sh -c 'echo "cocalc: this VM is not running (stopped, or still starting); start it in CoCalc and wait until it is running, then try again." >&2; exit 255'\n`
     : "";
+  const port = Number(opts.port);
+  const portLine =
+    Number.isInteger(port) && port > 0 && port < 65536 && port !== 22
+      ? `  Port ${port}\n`
+      : "";
   const block = `${markers.start}
 Host ${alias}
 ${stoppedLine}  HostName ${hostname}
-  HostKeyAlias cocalc-managed-vm-${shortManagedVmId(opts.vm_id)}
+${portLine}  HostKeyAlias cocalc-managed-vm-${shortManagedVmId(opts.vm_id)}
   User user
   IdentityFile ~/.ssh/id_ed25519
   IdentitiesOnly yes
@@ -218,6 +225,8 @@ async function syncManagedVmSshConfigImpl(opts: {
   hostname: string;
   enabled: boolean;
   stopped?: boolean;
+  /** SSH port at hostname, if not 22 (e.g. a RunPod pod's mapped port) */
+  port?: number;
 }): Promise<{ alias: string; changed: boolean }> {
   const sshDir = processPath(".ssh");
   const configPath = processPath(".ssh/config");
@@ -242,6 +251,8 @@ export async function syncManagedVmSshConfig(opts: {
   hostname: string;
   enabled: boolean;
   stopped?: boolean;
+  /** SSH port at hostname, if not 22 (e.g. a RunPod pod's mapped port) */
+  port?: number;
 }): Promise<{ alias: string; changed: boolean }> {
   const mutation = managedVmSshConfigMutation
     .catch(() => undefined)

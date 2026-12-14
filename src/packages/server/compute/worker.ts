@@ -81,6 +81,8 @@ import {
   deleteProviderComputeVolume,
   mountProviderComputeHomeVolume,
   providerComputeSshHost,
+  providerComputeSshPort,
+  sshPortArgs,
   deleteProviderComputeVm,
   detachNebiusComputeVmForIntentionalStop,
   ensureProviderComputeVolume,
@@ -1583,6 +1585,8 @@ function shellQuote(value: string): string {
 export function managedVmReadinessCommand(
   vm: ComputeVmRow,
   expectedHomeDevice?: string,
+  /** /home is a provider-mounted filesystem ("provider-mount") */
+  homeProviderMounted = false,
 ): string {
   if ((vm.operating_system ?? "linux") === "windows") {
     const script = [
@@ -1613,6 +1617,7 @@ export function managedVmReadinessCommand(
           `test "$(readlink -f "$(findmnt -n -o SOURCE /home/user)")" = "$(readlink -f ${expectedHomeDevice})"`,
         ]
       : []),
+    ...(homeProviderMounted ? ["mountpoint -q /home"] : []),
   ].join(" && ");
   return `bash -lc ${shellQuote(checks)}`;
 }
@@ -1722,8 +1727,9 @@ async function refreshComputeProviderObservations() {
 async function waitForSsh(
   vm: ComputeVmRow,
   host: string,
-  opts: { timeoutMs?: number; checkHome?: boolean } = {},
+  opts: { timeoutMs?: number; checkHome?: boolean; port?: number } = {},
 ) {
+  const port = opts.port ?? providerComputeSshPort(vm);
   const timeoutMs =
     opts.timeoutMs ??
     ((vm.operating_system ?? "linux") === "windows" ? 12 * 60_000 : 180_000);
@@ -1736,19 +1742,28 @@ async function waitForSsh(
   if (vm.home_volume_id && opts.checkHome !== false && !homeVolume) {
     throw new Error("managed VM home volume row is missing");
   }
-  const expectedHomeDevice = homeVolume
-    ? getComputeProviderAdapter(vm.provider).homeVolumeDevicePath(homeVolume)
-    : undefined;
-  const command = managedVmReadinessCommand(vm, expectedHomeDevice);
+  const homeProviderMounted =
+    !!homeVolume &&
+    getManagedComputeProviderCapabilities(vm.provider).homeVolumeAttach ===
+      "provider-mount";
+  const expectedHomeDevice =
+    homeVolume && !homeProviderMounted
+      ? getComputeProviderAdapter(vm.provider).homeVolumeDevicePath(homeVolume)
+      : undefined;
+  const command = managedVmReadinessCommand(
+    vm,
+    expectedHomeDevice,
+    homeProviderMounted,
+  );
   await withComputeVmControllerIdentity(vm, async (identity) => {
     while (Date.now() < deadline) {
       if (!vmReadinessIntentIsRunning(await getComputeVmById(vm.id))) return;
       try {
         await new Promise<void>((resolve, reject) => {
-          const socket = net.createConnection({ host, port: 22 });
+          const socket = net.createConnection({ host, port });
           const timer = setTimeout(() => {
             socket.destroy();
-            reject(new Error("TCP 22 timeout"));
+            reject(new Error(`TCP ${port} timeout`));
           }, 3000);
           socket.once("connect", () => {
             clearTimeout(timer);
@@ -1766,6 +1781,7 @@ async function waitForSsh(
             privateKeyPath: identity.privateKeyPath,
             destination: `${vm.ssh_user || "user"}@${host}`,
             command,
+            port,
           }),
           { timeout: 15_000 },
         );
@@ -1775,7 +1791,7 @@ async function waitForSsh(
         await new Promise((resolve) => setTimeout(resolve, 2000));
       }
     }
-    const diagnostics = await bootDiagnostics(vm, host, identity);
+    const diagnostics = await bootDiagnostics(vm, host, identity, port);
     throw new Error(
       `SSH readiness timed out: ${lastError}${
         diagnostics ? `\nBoot diagnostics:\n${diagnostics}` : ""
@@ -1791,6 +1807,7 @@ async function bootDiagnostics(
   vm: ComputeVmRow,
   host: string,
   identity: { privateKeyPath: string },
+  port?: number,
 ): Promise<string | undefined> {
   if ((vm.operating_system ?? "linux") === "windows") return undefined;
   try {
@@ -1799,7 +1816,11 @@ async function bootDiagnostics(
       managedVmReadinessSshArgs({
         privateKeyPath: identity.privateKeyPath,
         destination: `${vm.ssh_user || "user"}@${host}`,
-        command: MANAGED_VM_BOOT_DIAGNOSTICS_COMMAND,
+        command: getManagedComputeProviderCapabilities(vm.provider)
+          .containerInstance
+          ? MANAGED_CONTAINER_BOOT_DIAGNOSTICS_COMMAND
+          : MANAGED_VM_BOOT_DIAGNOSTICS_COMMAND,
+        port,
       }),
       { timeout: 15_000 },
     );
@@ -1813,10 +1834,17 @@ export const MANAGED_VM_BOOT_DIAGNOSTICS_COMMAND = `bash -lc ${shellQuote(
   "sudo -n cloud-init status --long 2>&1 | head -n 15; echo '--- cloud-init output'; sudo -n tail -n 25 /var/log/cloud-init-output.log 2>&1",
 )}`;
 
+/** A container VM has no cloud-init: its bootstrap logs to a file. */
+export const MANAGED_CONTAINER_BOOT_DIAGNOSTICS_COMMAND = `bash -lc ${shellQuote(
+  "sudo -n tail -n 30 /var/log/cocalc-managed-vm/bootstrap.log 2>&1",
+)}`;
+
 export function managedVmReadinessSshArgs(opts: {
   privateKeyPath: string;
   destination: string;
   command: string;
+  /** the VM's SSH port, if not 22 */
+  port?: number;
 }): string[] {
   return [
     "-i",
@@ -1831,6 +1859,7 @@ export function managedVmReadinessSshArgs(opts: {
     "UserKnownHostsFile=/dev/null",
     "-o",
     "ConnectTimeout=5",
+    ...sshPortArgs(opts.port),
     // "--" ends the options: the destination can never be read as one.
     "--",
     opts.destination,
@@ -1896,7 +1925,11 @@ async function waitForVolumeAttachment(
 
 type ObservedRuntime = Pick<
   HostRuntime | RemoteInstance,
-  "public_ip" | "private_ip" | "internal_hostname" | "metadata"
+  | "public_ip"
+  | "public_ssh_port"
+  | "private_ip"
+  | "internal_hostname"
+  | "metadata"
 > & { instance_id?: string };
 
 export function computeRuntimeMetadata(
@@ -2157,6 +2190,7 @@ async function syncVmProjectAccess(
           hostname: vm.public_ip ?? vm.public_hostname,
           enabled: shouldEnableConfig,
           stopped: !vm.public_ip,
+          port: vm.public_ip ? providerComputeSshPort(vm) : undefined,
         }),
       );
       await updateComputeVmProjectAccessState({
@@ -2213,6 +2247,7 @@ export function readyVmMetadata(
 async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   const publicIp = runtime.public_ip;
   if (!publicIp) throw new Error("provider VM has no public IPv4 address");
+  const sshPort = runtime.public_ssh_port ?? undefined;
   if (
     vm.home_volume_id &&
     getManagedComputeProviderCapabilities(vm.provider).homeVolumeAttach ===
@@ -2222,7 +2257,7 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
     // runs would race it (it creates the user, installs the keys the mount
     // script restores, and only then records that it is done).
     await observeVmPhase(vm, "wait_bootstrap", async () =>
-      waitForSsh(vm, publicIp, { checkHome: false }),
+      waitForSsh(vm, publicIp, { checkHome: false, port: sshPort }),
     );
     // idempotent: an attached volume reports its device again, and the
     // mount script leaves a correctly mounted /home alone
@@ -2232,7 +2267,7 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   }
   try {
     await observeVmPhase(vm, "verify_bootstrap", async () =>
-      waitForSsh(vm, publicIp),
+      waitForSsh(vm, publicIp, { port: sshPort }),
     );
   } catch (err) {
     const current = await getComputeVmById(vm.id);
@@ -2273,6 +2308,7 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   let next = await updateComputeVm(vm.id, {
     state: "ready",
     public_ip: publicIp,
+    public_ssh_port: sshPort ?? null,
     metadata: readyVmMetadata(current.metadata, runtime),
     ready_at: new Date(),
     stopped_at: null,
@@ -2495,6 +2531,9 @@ async function provisionOnce(
       provider_instance_id:
         runtime.instance_id ?? provisioning.provider_instance_id,
       public_ip: runtime.public_ip ?? provisioning.public_ip,
+      public_ssh_port: runtime.public_ip
+        ? (runtime.public_ssh_port ?? null)
+        : (provisioning.public_ssh_port ?? null),
       metadata: runtimeMetadata,
     }))!;
     await insertComputeInstance(interrupted);
@@ -2532,15 +2571,19 @@ async function provisionOnce(
     provider_instance_id:
       runtime.instance_id ?? provisioning.provider_instance_id,
     public_ip: runtime.public_ip ?? provisioning.public_ip,
+    public_ssh_port: runtime.public_ip
+      ? (runtime.public_ssh_port ?? null)
+      : (provisioning.public_ssh_port ?? null),
     metadata: runtimeMetadata,
   }))!;
   await insertComputeInstance(starting);
   await reconcileVmBilling(starting, "running");
-  // ("after-create" providers attach and mount /home in markReady)
+  // ("after-create" providers attach and mount /home in markReady; for
+  // "in-spec" and "provider-mount" it is part of the instance: confirm it)
   if (
     volume &&
     getManagedComputeProviderCapabilities(starting.provider)
-      .homeVolumeAttach === "in-spec"
+      .homeVolumeAttach !== "after-create"
   ) {
     const observedVolume = await waitForVolumeAttachment(volume, starting);
     await updateComputeVolume(volume.id, {

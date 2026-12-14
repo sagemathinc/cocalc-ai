@@ -46,6 +46,43 @@ describe("managed VM SSH config", () => {
     expect(result.content).toContain("  HostName 62.169.158.57");
   });
 
+  it("adds the VM's SSH port when its provider maps port 22 elsewhere", () => {
+    const vm_id = "0123456789abcdef0123456789abcdef";
+    const withPort = updateManagedVmSshConfig({
+      content: "",
+      vm_id,
+      vm_name: "gpu-pod",
+      hostname: "203.0.113.7",
+      enabled: true,
+      port: 31022,
+    }).content;
+    expect(withPort).toContain("  HostName 203.0.113.7\n  Port 31022\n");
+    // (controls) port 22 or none: no Port line, as before
+    for (const port of [22, undefined]) {
+      expect(
+        updateManagedVmSshConfig({
+          content: "",
+          vm_id,
+          vm_name: "gpu-pod",
+          hostname: "203.0.113.7",
+          enabled: true,
+          port,
+        }).content,
+      ).not.toContain("Port ");
+    }
+    // a new start (new port) replaces the block, never adds a second one
+    const next = updateManagedVmSshConfig({
+      content: withPort,
+      vm_id,
+      vm_name: "gpu-pod",
+      hostname: "198.51.100.4",
+      enabled: true,
+      port: 40500,
+    }).content;
+    expect(next.match(/Port /g)).toHaveLength(1);
+    expect(next).toContain("  Port 40500\n");
+  });
+
   it("makes ssh to a stopped VM report the stop, not use its old address", () => {
     const stopped = updateManagedVmSshConfig({
       content: "",

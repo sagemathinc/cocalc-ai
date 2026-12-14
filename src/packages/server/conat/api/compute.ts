@@ -167,6 +167,12 @@ import {
   loadHyperstackPriceIndex,
 } from "@cocalc/server/compute/providers/hyperstack-catalog";
 import { hyperstackVolumeUsdPerHour } from "@cocalc/server/compute/providers/hyperstack-pricing";
+import {
+  loadRunpodMachines,
+  loadRunpodVolumeUsdPerGbHour,
+  runpodCatalogMachines,
+  runpodHostCatalog,
+} from "@cocalc/server/compute/providers/runpod-catalog";
 
 import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
@@ -831,6 +837,62 @@ const COMPUTE_MACHINE_CATALOGS: Record<
         // the flavor's root disk (bootDiskFixedByMachine)
         minimum_boot_disk_gb: machine.disk_gb,
         provider_spec: { ephemeral_gb: machine.ephemeral_gb },
+      };
+    },
+    supportsMachineType: () => true,
+    minimumBootDiskGbForMachineChange: (machine) =>
+      machine.minimum_boot_disk_gb,
+  },
+  runpod: {
+    // Empty (undefined) unless the API key is set and RunPod VMs are
+    // enabled: that gates new VMs, while existing ones stay manageable.
+    loadCatalog: async () => {
+      const machines = await loadRunpodMachines();
+      if (!machines?.length) return undefined;
+      const surcharge = getDedicatedHostSurchargeFraction(
+        "runpod",
+        await getServerSettings(),
+      );
+      return runpodHostCatalog(
+        machines,
+        surcharge,
+        await loadRunpodVolumeUsdPerGbHour().catch(() => undefined),
+      );
+    },
+    defaults: (catalog) => {
+      const machines = runpodCatalogMachines(catalog);
+      // the cheapest GPU in stock: RunPod is mostly for GPUs
+      const choice =
+        machines
+          .filter((m) => m.in_stock && m.gpu_count === 1)
+          .sort((a, b) => a.usd_per_hour - b.usd_per_hour)[0] ??
+        machines.find((m) => m.in_stock) ??
+        machines[0];
+      return {
+        region: choice?.region ?? "",
+        zone: "",
+        machine_type: choice?.name ?? "",
+      };
+    },
+    resolveMachine: async (opts) => {
+      const machine = (await loadRunpodMachines())?.find(
+        (m) => m.name === opts.machine_type && m.region === opts.region,
+      );
+      if (!machine) {
+        throw new Error(
+          `machine '${opts.machine_type}' is not available in ${opts.region}`,
+        );
+      }
+      return {
+        machine_type: machine.name,
+        architecture: "x86_64" as const,
+        cpu: machine.cpu,
+        ram_gb: machine.ram_gb,
+        gpu_type: machine.gpu_type,
+        gpu_count: machine.gpu_count,
+        // the container disk; the generic minimum applies
+        minimum_boot_disk_gb: machine.disk_gb,
+        provider_spec: { runpod: machine.runpod },
       };
     },
     supportsMachineType: () => true,

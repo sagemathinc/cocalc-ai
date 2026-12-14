@@ -115,5 +115,7 @@ export interface System {
     enabled: boolean;
     /** the VM is stopped: ssh says so instead of using a stale address */
     stopped?: boolean;
+    /** SSH port at hostname, if not 22 */
+    port?: number;
   }) => Promise<{ alias: string; changed: boolean }>;
 }

@@ -395,11 +395,13 @@ export type SiteSettingsExtrasKeys =
   | "compute_vm_unfunded_volume_delete_days"
   | "compute_vm_unfunded_volume_max_exposure_usd"
   | "compute_vm_hyperstack_enabled"
+  | "compute_vm_runpod_enabled"
   | "lambda_cloud_api_key"
   | "project_hosts_lambda_prefix"
   | "nebius_region_config_json"
   | "project_hosts_nebius_prefix"
   | "hyperstack_api_key"
+  | "runpod_api_key"
   | "project_hosts_ssh_public_keys"
   | "google_cloud_service_account_json"
   | "project_hosts_google_prefix"
@@ -2198,6 +2200,25 @@ export const EXTRAS: SettingsExtras = {
     tags: ["Cloud", "Hyperstack"],
     group: "Compute / Managed VMs",
     subgroup: "Hyperstack",
+  },
+  compute_vm_runpod_enabled: {
+    name: "Managed Compute VMs: RunPod - Enabled",
+    desc: "Offer RunPod VMs (Secure Cloud pods with GPUs or CPUs; stopping deletes the pod, and /home lives on a RunPod network volume in the pod's data center). Needs the RunPod API key.",
+    default: "no",
+    valid: only_booleans,
+    to_val: to_bool,
+    tags: ["Cloud", "RunPod"],
+    group: "Compute / Managed VMs",
+    subgroup: "RunPod",
+  },
+  runpod_api_key: {
+    name: "Managed Compute VMs: RunPod API Key",
+    desc: "Your [RunPod API key](https://console.runpod.io/user/settings), used for RunPod managed compute VMs (in development). It needs REST access to pods and network volumes (read and write) and catalog read; GraphQL access is not needed.",
+    default: "",
+    password: true,
+    tags: ["Cloud", "RunPod"],
+    group: "Compute / Managed VMs",
+    subgroup: "RunPod",
   },
   project_hosts_ssh_public_keys: {
     name: "Project Hosts: SSH Public Keys",

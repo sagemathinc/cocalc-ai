@@ -124,6 +124,8 @@ const PROVIDER_PREFIX_SETTING: Record<
   hyperstack: undefined,
   lambda: "project_hosts_lambda_prefix",
   nebius: "project_hosts_nebius_prefix",
+  // (only a managed compute VM provider)
+  runpod: undefined,
   local: undefined,
   "self-host": undefined,
 };

@@ -8,6 +8,7 @@ import { describe, it } from "node:test";
 import { Command } from "commander";
 import {
   buildVmSshConfigBlock,
+  vmSshPort,
   resolveCliRegion,
   isTransientVmPollError,
   parseTtlMinutes,
@@ -1200,5 +1201,19 @@ describe("vm ssh-config", () => {
     assert.match(block, /ForwardAgent no/);
     assert.match(block, /IdentitiesOnly yes/);
     assert.match(block, /StrictHostKeyChecking accept-new/);
+    // no Port line for 22
+    assert.doesNotMatch(block, /Port /);
+  });
+
+  it("adds the VM's SSH port when its provider maps port 22 elsewhere", () => {
+    const block = buildVmSshConfigBlock({
+      alias: "gpu-pod",
+      hostname: "203.0.113.7",
+      username: "user",
+      port: vmSshPort({ public_ssh_port: 31022 }),
+    });
+    assert.match(block, /HostName 203\.0\.113\.7\n {2}Port 31022\n/);
+    assert.equal(vmSshPort({ public_ssh_port: null }), 22);
+    assert.equal(vmSshPort({}), 22);
   });
 });

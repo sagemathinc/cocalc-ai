@@ -17,6 +17,7 @@ import type { HostProvider } from "@cocalc/frontend/hosts/types";
 import { gcpComputeVmUi } from "./gcp";
 import { hyperstackComputeVmUi } from "./hyperstack";
 import { nebiusComputeVmUi } from "./nebius";
+import { runpodComputeVmUi } from "./runpod";
 import type { ComputeVmProviderUi } from "./types";
 
 export type * from "./types";
@@ -34,6 +35,7 @@ const ADAPTERS: Readonly<
   gcp: gcpComputeVmUi,
   hyperstack: hyperstackComputeVmUi,
   nebius: nebiusComputeVmUi,
+  runpod: runpodComputeVmUi,
 };
 
 /** The adapter of a provider; throws for an unknown id, so that a new

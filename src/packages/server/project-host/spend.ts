@@ -37,6 +37,10 @@ import {
   hyperstackFlavorPrice,
   hyperstackVolumeUsdPerHour,
 } from "@cocalc/server/compute/providers/hyperstack-pricing";
+import {
+  findRunpodMachine,
+  loadRunpodVolumeUsdPerGbHour,
+} from "@cocalc/server/compute/providers/runpod-catalog";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import {
   ensureAccountUsageWindowsForEvent,
@@ -1418,6 +1422,59 @@ function pricingConfiguration(
   };
 }
 
+/** RunPod (Secure Cloud list price plus the site surcharge): a VM is its
+ * GPUs (or vCPUs) and container disk while running (its stop deletes the
+ * pod); a disk-only estimate is a network volume, billed running or
+ * stopped. */
+async function estimateRunpodRateBreakdown(
+  input: DedicatedHostRateEstimateInput,
+): Promise<HostPriceBreakdown | undefined> {
+  const machineType = `${input.machine_type ?? ""}`.trim();
+  const region = `${input.region ?? ""}`.trim();
+  const items: HostPriceBreakdown["items"] = [];
+  if (machineType) {
+    const machine = await findRunpodMachine(machineType, region);
+    if (!machine) return undefined;
+    items.push({
+      key: machine.gpu_count > 0 ? "gpu" : "vm",
+      label: `RunPod ${machineType}`,
+      usd_per_hour: machine.instance_usd_per_hour,
+      billing_states: ["running"],
+    });
+    if (machine.disk_usd_per_hour > 0) {
+      items.push({
+        key: "shared_scratch_disk",
+        label: "Container disk (scratch, deleted on stop)",
+        usd_per_hour: machine.disk_usd_per_hour,
+        billing_states: ["running"],
+      });
+    }
+  } else {
+    const perGbHour = await loadRunpodVolumeUsdPerGbHour(region || undefined);
+    const sizeGb = Number(input.disk_gb);
+    if (perGbHour == null || !Number.isFinite(sizeGb) || sizeGb <= 0) {
+      return undefined;
+    }
+    items.push({
+      key: "disk",
+      label: "Network volume",
+      usd_per_hour: perGbHour * sizeGb,
+      billing_states: ["running", "stopped"],
+    });
+  }
+  const settings = await getServerSettings();
+  return hostPriceBreakdownForBillingState(
+    applyDedicatedHostSurchargeToBreakdown(
+      {
+        items,
+        total_usd_per_hour: items.reduce((t, i) => t + i.usd_per_hour, 0),
+      },
+      getDedicatedHostSurchargeFraction("runpod", settings),
+    ),
+    input.billing_state ?? "running",
+  );
+}
+
 export async function estimateDedicatedHostRate(
   input: DedicatedHostRateEstimateInput,
 ): Promise<DedicatedHostRateEstimate | undefined> {
@@ -1430,6 +1487,8 @@ export async function estimateDedicatedHostRate(
         return await estimateNebiusRateBreakdown(input);
       case "hyperstack":
         return await estimateHyperstackRateBreakdown(input);
+      case "runpod":
+        return await estimateRunpodRateBreakdown(input);
       default:
         return undefined;
     }

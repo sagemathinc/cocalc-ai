@@ -25,15 +25,15 @@ describe("managed compute provider registry", () => {
   });
 
   it("refuses an unknown provider instead of picking another one", () => {
-    expect(() => getComputeProviderAdapter("runpod" as any)).toThrow(
-      "unknown managed compute provider 'runpod'",
+    expect(() => getComputeProviderAdapter("lambda" as any)).toThrow(
+      "unknown managed compute provider 'lambda'",
     );
     expect(() => getComputeProviderAdapter("constructor" as any)).toThrow(
       "unknown managed compute provider",
     );
     expect(() =>
-      getManagedComputeProviderCapabilities("runpod" as any),
-    ).toThrow("unknown managed compute provider 'runpod'");
+      getManagedComputeProviderCapabilities("lambda" as any),
+    ).toThrow("unknown managed compute provider 'lambda'");
   });
 
   it("gates optional operations by capability", () => {
