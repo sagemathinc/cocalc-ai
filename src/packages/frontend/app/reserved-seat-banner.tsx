@@ -128,8 +128,15 @@ export function ReservedSeatBanner() {
     ? data!.rows.find((row) => !mine.hidden.includes(row.package_id))
     : undefined;
 
+  // A one-shot focus request, made by Claim or Later and consumed by the next
+  // render: a later reload or an account switch never moves focus.
+  const pendingFocusRef = useRef<string | null>(null);
   useEffect(() => {
-    if (afterAction?.accountId !== accountId) return;
+    if (pendingFocusRef.current !== accountId) {
+      pendingFocusRef.current = null;
+      return;
+    }
+    pendingFocusRef.current = null;
     if (seat != null) {
       claimRef.current?.focus();
     } else {
@@ -151,6 +158,7 @@ export function ReservedSeatBanner() {
         ? current.hidden
         : [...current.hidden, package_id],
     }));
+    pendingFocusRef.current = accountId!;
     setAfterAction({ accountId: accountId!, message });
   };
 

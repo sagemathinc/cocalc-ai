@@ -231,4 +231,54 @@ describe("ReservedSeatBanner", () => {
     expect(screen.getByText(/c@example\.edu/)).toBeTruthy();
     expect(screen.queryByText(/b@example\.edu/)).toBeNull();
   });
+
+  it("after Claim/Later, later reloads or an account switch never steal focus", async () => {
+    const second = {
+      ...teamSeat,
+      package_id: "p-later",
+      matched_email_address: "later@example.edu",
+    };
+    jest.mocked(getClaimableMembershipPackages).mockResolvedValue([teamSeat]);
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <>
+        <input aria-label="elsewhere" />
+        <ReservedSeatBanner />
+      </>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Later" }));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("status")),
+    );
+    // the user moves on and types elsewhere
+    const elsewhere = screen.getByLabelText("elsewhere");
+    await user.click(elsewhere);
+    expect(document.activeElement).toBe(elsewhere);
+    // a membership change reloads with a new reserved seat
+    jest
+      .mocked(getClaimableMembershipPackages)
+      .mockResolvedValue([teamSeat, second]);
+    await act(async () => {
+      window.dispatchEvent(new Event("cocalc:membership-changed"));
+    });
+    await screen.findByText(/later@example\.edu/);
+    expect(document.activeElement).toBe(elsewhere);
+    // switching to another account and back doesn't either
+    Object.assign(mockAccount, { account_id: "b2" });
+    rerender(
+      <>
+        <input aria-label="elsewhere" />
+        <ReservedSeatBanner />
+      </>,
+    );
+    Object.assign(mockAccount, { account_id: "a1" });
+    rerender(
+      <>
+        <input aria-label="elsewhere" />
+        <ReservedSeatBanner />
+      </>,
+    );
+    await act(async () => {});
+    expect(document.activeElement).toBe(elsewhere);
+  });
 });
