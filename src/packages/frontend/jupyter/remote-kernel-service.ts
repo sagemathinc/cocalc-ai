@@ -365,6 +365,30 @@ export async function startKernelVm(vm: ComputeVm): Promise<void> {
   });
 }
 
+/** Whether the project reaches a managed VM over SSH right now (a VM that
+ * just came up may not answer yet, and the project's SSH entry for it is
+ * updated shortly after it is up). */
+export async function vmAnswersSsh(
+  project_id: string,
+  alias: string,
+): Promise<boolean> {
+  if (!alias || alias.startsWith("-") || /[\s\x00-\x1f]/.test(alias))
+    return false;
+  try {
+    const result = await webapp_client.project_client.exec({
+      project_id,
+      command: "ssh",
+      args: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias, "true"],
+      bash: false,
+      timeout: 30,
+      err_on_exit: false,
+    });
+    return result.exit_code === 0;
+  } catch {
+    return false;
+  }
+}
+
 /** The SSH alias the project's managed config gives a VM. */
 export function kernelVmAlias(vm: Pick<ComputeVm, "ssh_alias" | "name">) {
   return vm.ssh_alias || vm.name;

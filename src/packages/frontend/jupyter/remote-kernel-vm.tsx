@@ -45,12 +45,16 @@ import {
   listKernelVms,
   listRemoteKernelTargets,
   startKernelVm,
+  vmAnswersSsh,
 } from "./remote-kernel-service";
 
 const REFRESH_MS = 15_000;
 const STARTING_REFRESH_MS = 5_000;
 // how long a run waits for the first look at the kernel's VM
 const FIRST_LOAD_WAIT_MS = 10_000;
+// how long a VM that came up gets to answer SSH before held runs try anyway
+const SSH_WAIT_MS = 4 * 60_000;
+const SSH_RETRY_MS = 5_000;
 
 /** The kernel actions this needs (the notebook's actions). */
 export interface RemoteKernelVmActions {
@@ -112,6 +116,8 @@ export default function RemoteKernelVm({
   const [startedAt, setStartedAt] = useState<number>();
   const [now, setNow] = useState(Date.now());
   const [startError, setStartError] = useState<string>();
+  // the VM came up and is not answering SSH from the project yet
+  const [connecting, setConnecting] = useState(false);
   // runs held by the gate until the VM is up
   const waiting = useRef<((run: boolean) => void)[]>([]);
   const [waitingRuns, setWaitingRuns] = useState(0);
@@ -121,8 +127,8 @@ export default function RemoteKernelVm({
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
   const remote = !!project_id && !!kernel?.startsWith("reflect-");
   const state = vm ? remoteKernelVmState(vm) : undefined;
-  const latest = useRef({ vm, state, loaded });
-  latest.current = { vm, state, loaded };
+  const latest = useRef({ vm, state, loaded, connecting });
+  latest.current = { vm, state, loaded, connecting };
 
   const releaseRuns = (run: boolean) => {
     const held = waiting.current;
@@ -177,13 +183,13 @@ export default function RemoteKernelVm({
       while (!latest.current.loaded && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
-      const { vm, state } = latest.current;
-      if (!vm || state === "running") return true;
+      const { vm, state, connecting } = latest.current;
+      if (!vm || (state === "running" && !connecting)) return true;
       return await new Promise<boolean>((resolve) => {
         waiting.current.push(resolve);
         setWaitingRuns(waiting.current.length);
         // a VM that is already starting needs nothing from the user
-        if (state !== "starting") setAskToStart(true);
+        if (state !== "starting" && state !== "running") setAskToStart(true);
       });
     });
     return () => {
@@ -193,8 +199,8 @@ export default function RemoteKernelVm({
   }, [remote, kernel, actions]);
 
   // Whenever the VM comes up (started here or anywhere else), the kernel,
-  // which lost its SSH connection when the VM stopped, is reset, then the
-  // held runs go ahead and start it fresh.
+  // which lost its SSH connection when the VM stopped, is reset; once the VM
+  // answers SSH from the project, the held runs go ahead and start it fresh.
   const previousState = useRef<string | undefined>(undefined);
   useEffect(() => {
     const previous = previousState.current;
@@ -211,16 +217,30 @@ export default function RemoteKernelVm({
     dismissed.current.clear();
     setStartedAt(undefined);
     setAskToStart(false);
-    if (previous != null && previous !== "running") {
-      // the banner's "VM is stopped" / SSH failure is over
-      actions?.set_kernel_error?.("");
-      void (async () => {
-        await actions?.halt().catch(() => undefined);
-        releaseRuns(true);
-      })();
-    } else {
+    if (previous == null || previous === "running") {
       releaseRuns(true);
+      return;
     }
+    // the banner's "VM is stopped" / SSH failure is over
+    actions?.set_kernel_error?.("");
+    setConnecting(true);
+    let active = true;
+    void (async () => {
+      await actions?.halt().catch(() => undefined);
+      const alias = latest.current.vm ? kernelVmAlias(latest.current.vm) : "";
+      const deadline = Date.now() + SSH_WAIT_MS;
+      while (active && Date.now() < deadline) {
+        if (await vmAnswersSsh(project_id!, alias)) break;
+        await new Promise((resolve) => setTimeout(resolve, SSH_RETRY_MS));
+      }
+      if (!active) return;
+      setConnecting(false);
+      releaseRuns(true);
+    })();
+    return () => {
+      active = false;
+      setConnecting(false);
+    };
   }, [state]);
 
   // the elapsed time of a start from here
@@ -339,7 +359,8 @@ export default function RemoteKernelVm({
         >
           VM {state}
           {state === "starting" && elapsed != null ? ` · ${elapsed} s` : ""}
-          {state !== "running" ? cellsWaiting : ""}
+          {state === "running" && connecting ? " · connecting" : ""}
+          {state !== "running" || connecting ? cellsWaiting : ""}
         </Tag>
         {(state === "stopped" || state === "failed") && (
           <Button
@@ -382,7 +403,7 @@ export default function RemoteKernelVm({
             </Button>
           </Popconfirm>
         )}
-        {held && state !== "running" && (
+        {held && (state !== "running" || connecting) && (
           <Button
             size="small"
             type="link"

@@ -11,6 +11,7 @@ import {
   listKernelVms,
   listRemoteKernelTargets,
   startKernelVm,
+  vmAnswersSsh,
 } from "./remote-kernel-service";
 
 jest.mock("./remote-kernel-service", () => ({
@@ -18,6 +19,7 @@ jest.mock("./remote-kernel-service", () => ({
   listKernelVms: jest.fn(),
   listRemoteKernelTargets: jest.fn(),
   startKernelVm: jest.fn(),
+  vmAnswersSsh: jest.fn(),
 }));
 const mockOpenHostsPage = jest.fn();
 const mockStopVm = jest.fn(async () => undefined);
@@ -68,6 +70,7 @@ beforeAll(() => {
 beforeEach(() => {
   jest.clearAllMocks();
   (listRemoteKernelTargets as jest.Mock).mockResolvedValue(targets);
+  (vmAnswersSsh as jest.Mock).mockResolvedValue(true);
 });
 
 it("finds the VM behind a remote kernel by its managed SSH alias", () => {
@@ -487,5 +490,46 @@ describe("the run gate", () => {
     const result = run();
     view.rerender(<RemoteKernelVm project_id="p" kernel="python3" />);
     await expect(result).resolves.toBe(false);
+  });
+
+  it("holds runs after the VM comes up until it answers SSH from the project", async () => {
+    jest.useFakeTimers();
+    try {
+      const { actions, run } = gated({
+        ...vm("starting"),
+        desired_state: "running",
+      });
+      await screen.findByText(/VM starting/);
+      let first: boolean | undefined;
+      void run().then((r) => (first = r));
+      // the project's SSH entry still points nowhere for a while
+      (vmAnswersSsh as jest.Mock).mockResolvedValue(false);
+      (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+      await act(async () => {
+        jest.advanceTimersByTime(6_000);
+      });
+      expect(
+        await screen.findByText(/VM running · connecting/),
+      ).toBeInTheDocument();
+      // a run made now waits too
+      let second: boolean | undefined;
+      void run().then((r) => (second = r));
+      await act(async () => {
+        jest.advanceTimersByTime(11_000);
+      });
+      expect(first).toBeUndefined();
+      expect(second).toBeUndefined();
+      expect(vmAnswersSsh).toHaveBeenCalledWith("p", "hs2");
+      (vmAnswersSsh as jest.Mock).mockResolvedValue(true);
+      await act(async () => {
+        jest.advanceTimersByTime(6_000);
+      });
+      await waitFor(() => expect(first).toBe(true));
+      expect(second).toBe(true);
+      expect(actions.halt).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(/connecting/)).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
