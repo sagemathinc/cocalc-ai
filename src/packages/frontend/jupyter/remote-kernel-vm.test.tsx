@@ -569,4 +569,61 @@ describe("the run gate", () => {
       jest.useRealTimers();
     }
   });
+
+  it("ends the kernel cleanly when the VM stops by itself", async () => {
+    jest.useFakeTimers();
+    try {
+      const { actions } = gated(vm("ready"));
+      await screen.findByText("VM running");
+      (listKernelVms as jest.Mock).mockResolvedValue([
+        { ...vm("stopping"), desired_state: "stopped" },
+      ]);
+      await act(async () => {
+        jest.advanceTimersByTime(16_000);
+      });
+      await screen.findByText(/VM stopping/);
+      await waitFor(() => expect(actions.halt).toHaveBeenCalledTimes(1));
+      await waitFor(() =>
+        expect(actions.set_kernel_error).toHaveBeenCalledWith(""),
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+it("shows when a running VM stops by itself and keeps it running an hour longer", async () => {
+  const user = userEvent.setup();
+  const mockStartVm = jest.fn(async () => undefined);
+  const { webapp_client } = jest.requireMock("@cocalc/frontend/webapp-client");
+  webapp_client.conat_client.hub.compute.startVm = mockStartVm;
+  (listKernelVms as jest.Mock).mockResolvedValue([
+    {
+      ...vm("ready"),
+      stop_at: new Date(Date.now() + 8 * 60_000).toISOString(),
+    },
+  ]);
+  render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
+  expect(await screen.findByText("auto-stop in 8 min")).toBeInTheDocument();
+  await user.click(
+    screen.getByRole("button", { name: "Keep hs2 running 1 hour longer" }),
+  );
+  await waitFor(() =>
+    expect(mockStartVm).toHaveBeenCalledWith(
+      expect.objectContaining({ id_or_name: "vm-1", stop_after_minutes: 68 }),
+    ),
+  );
+});
+
+it("(control) shows no auto-stop for a stopped VM", async () => {
+  (listKernelVms as jest.Mock).mockResolvedValue([
+    {
+      ...vm("stopped"),
+      stop_at: new Date(Date.now() + 8 * 60_000).toISOString(),
+    },
+  ]);
+  render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
+  await screen.findByText("VM stopped");
+  expect(screen.queryByText(/auto-stop/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /1 hour longer/ })).toBeNull();
 });

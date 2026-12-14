@@ -19,6 +19,9 @@
 //
 // A start that fails (e.g. the provider has no capacity for the machine) says
 // why, with one-click switches to machines in stock in the VM's region.
+//
+// A running VM stops by itself at its auto-stop time: the chip says when, and
+// "+1 h" keeps it running longer.
 
 import { ExclamationCircleOutlined } from "@ant-design/icons";
 import {
@@ -58,6 +61,8 @@ const FIRST_LOAD_WAIT_MS = 10_000;
 // how long a VM that came up gets to answer SSH before held runs try anyway
 const SSH_WAIT_MS = 4 * 60_000;
 const SSH_RETRY_MS = 5_000;
+// the auto-stop is shown as a warning this close to it
+const AUTO_STOP_WARNING_MINUTES = 10;
 
 /** The kernel actions this needs (the notebook's actions). */
 export interface RemoteKernelVmActions {
@@ -217,6 +222,17 @@ export default function RemoteKernelVm({
       setStartedAt(undefined);
       if (waiting.current.length > 0) setAskToStart(true);
     }
+    if (
+      previous === "running" &&
+      (state === "stopping" || state === "stopped" || state === "failed")
+    ) {
+      // stopped by its auto-stop or elsewhere: end the kernel cleanly rather
+      // than leave it retrying SSH to a server that is going away
+      void actions
+        ?.halt()
+        .catch(() => undefined)
+        .then(() => actions?.set_kernel_error?.(""));
+    }
     if (state !== "running") return;
     dismissed.current.clear();
     setStartedAt(undefined);
@@ -246,6 +262,16 @@ export default function RemoteKernelVm({
       setConnecting(false);
     };
   }, [state]);
+
+  // minutes until the auto-stop, kept current
+  const stopAt =
+    state === "running" && vm?.stop_at ? new Date(vm.stop_at).valueOf() : NaN;
+  useEffect(() => {
+    if (!Number.isFinite(stopAt)) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, [stopAt]);
 
   // the elapsed time of a start from here
   useEffect(() => {
@@ -343,6 +369,32 @@ export default function RemoteKernelVm({
       setRefresh((n) => n + 1);
     }
   };
+  // keep the VM running an hour longer than its auto-stop time
+  const extend = async () => {
+    setBusy(true);
+    try {
+      const minutesLeft = Math.max(
+        0,
+        Math.ceil((stopAt - Date.now()) / 60_000),
+      );
+      await runFreshAuthAction(async () => {
+        await webapp_client.conat_client.hub.compute.startVm({
+          id_or_name: vm.id,
+          idempotency_key: uuid(),
+          browser_id: webapp_client.browser_id,
+          stop_after_minutes: minutesLeft + 60,
+        });
+      });
+    } catch (err) {
+      setStartError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+      setRefresh((n) => n + 1);
+    }
+  };
+  const minutesToStop = Number.isFinite(stopAt)
+    ? Math.max(0, Math.round((stopAt - now) / 60_000))
+    : undefined;
   /** close the dialog; held runs are dropped unless keepRuns */
   const closeDialog = (keepRuns = false) => {
     dismiss();
@@ -427,6 +479,31 @@ export default function RemoteKernelVm({
               {startError ? "Could not start" : providerErrorSummary(problem)}
             </Button>
           </Popover>
+        )}
+        {minutesToStop != null && (
+          <Typography.Text
+            type={
+              minutesToStop <= AUTO_STOP_WARNING_MINUTES
+                ? "warning"
+                : "secondary"
+            }
+            title={`${vm.name} stops by itself at ${new Date(stopAt).toLocaleTimeString()}`}
+          >
+            auto-stop in{" "}
+            {minutesToStop >= 60
+              ? `${Math.floor(minutesToStop / 60)} h ${minutesToStop % 60} min`
+              : `${minutesToStop} min`}
+          </Typography.Text>
+        )}
+        {minutesToStop != null && (
+          <Button
+            size="small"
+            loading={busy}
+            onClick={() => void extend()}
+            aria-label={`Keep ${vm.name} running 1 hour longer`}
+          >
+            +1 h
+          </Button>
         )}
         {state === "running" && (
           <Popconfirm
