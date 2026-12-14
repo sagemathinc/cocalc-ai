@@ -1056,7 +1056,18 @@ export function Kernel({
     >
       {render_name()}
       {render_backend_state_icon()}
-      {!compact && <RemoteKernelVm project_id={project_id} kernel={kernel} />}
+      {!compact && (
+        <RemoteKernelVm
+          project_id={project_id}
+          kernel={kernel}
+          actions={actions}
+          runRequested={
+            backend_state === "spawning" ||
+            backend_state === "starting" ||
+            kernel_state === "busy"
+          }
+        />
+      )}
     </div>
   );
 

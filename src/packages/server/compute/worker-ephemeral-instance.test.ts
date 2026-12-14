@@ -110,6 +110,9 @@ jest.mock("./provider", () => ({
     return { instance_id: "i-1", public_ip: "1.2.3.4" };
   },
   inspectProviderComputeVolume: async () => ({ users: [], size_gb: 50 }),
+  ensureProviderComputeSshAccess: async () => undefined,
+  stopProviderComputeVm: async () => undefined,
+  releaseProviderComputePublicAddress: async () => undefined,
   attachProviderComputeHomeVolume: async () => {
     calls.push("attach");
     return "/dev/disk/by-id/virtio-abc";
@@ -121,6 +124,19 @@ jest.mock("./provider", () => ({
   ) => {
     calls.push(`mount ${host} ${device}`);
     throw new Error(MOUNT_REACHED);
+  },
+}));
+let mockGrants: any[] = [];
+const sshConfigSyncs: any[] = [];
+jest.mock("./project-access", () => ({
+  ...jest.requireActual("./project-access"),
+  listComputeVmProjectAccess: async () => mockGrants,
+  updateComputeVmProjectAccessState: async () => undefined,
+}));
+jest.mock("@cocalc/server/projects/managed-vm-ssh-config", () => ({
+  syncManagedVmProjectSshConfig: async (opts: any) => {
+    sshConfigSyncs.push(opts);
+    return { alias: opts.vm_name, changed: true };
   },
 }));
 // billing is covered elsewhere
@@ -177,11 +193,49 @@ beforeEach(() => {
   calls.length = 0;
   volumeUpdates.length = 0;
   instanceUpdates.length = 0;
+  sshConfigSyncs.length = 0;
+  mockGrants = [];
   createError = undefined;
   observed = {
     status: "running",
     instance: { instance_id: "i-1", public_ip: "1.2.3.4", metadata: {} },
   };
+});
+
+describe("stopping a VM", () => {
+  it("points the projects' SSH config away from the released address", async () => {
+    mockGrants = [
+      {
+        vm_id: "11111111-1111-4111-8111-111111111111",
+        project_id: "44444444-4444-4444-8444-444444444444",
+        ssh_public_key: "ssh-ed25519 AAAAproject",
+        state: "ready",
+        revoked_at: null,
+        metadata: {},
+      },
+    ];
+    vmRow = vm({
+      state: "stopping",
+      desired_state: "stopped",
+      public_ip: "1.2.3.4",
+      public_hostname: "vmd-x.example.test",
+    });
+    observed = { status: "missing" };
+    await handleComputeWork({
+      id: "w",
+      resource_kind: "vm",
+      resource_id: vmRow.id,
+      action: "stop",
+      idempotency_key: "stop-1",
+    } as any).catch(() => undefined); // billing is not set up here
+    expect(sshConfigSyncs).toContainEqual(
+      expect.objectContaining({
+        hostname: "vmd-x.example.test",
+        stopped: true,
+        enabled: true,
+      }),
+    );
+  });
 });
 
 describe("an after-create /home volume", () => {

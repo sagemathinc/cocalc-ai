@@ -20,11 +20,14 @@ jest.mock("./remote-kernel-service", () => ({
   startKernelVm: jest.fn(),
 }));
 const mockOpenHostsPage = jest.fn();
+const mockStopVm = jest.fn(async () => undefined);
 jest.mock("@cocalc/frontend/hosts/navigation", () => ({
   openHostsPage: (...args) => mockOpenHostsPage(...args),
 }));
 jest.mock("@cocalc/frontend/webapp-client", () => ({
-  webapp_client: { conat_client: { hub: { compute: { stopVm: jest.fn() } } } },
+  webapp_client: {
+    conat_client: { hub: { compute: { stopVm: (...a) => mockStopVm(...a) } } },
+  },
 }));
 jest.mock("@cocalc/frontend/auth/fresh-auth", () => ({
   useFreshAuthAction: () => ({
@@ -78,7 +81,7 @@ it("shows a stopped VM and starts it from the notebook", async () => {
   const user = userEvent.setup();
   (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
   render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
-  expect(await screen.findByText("VM hs2: stopped")).toBeInTheDocument();
+  expect(await screen.findByText("VM stopped")).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Start VM" }));
   await waitFor(() => expect(startKernelVm).toHaveBeenCalled());
   await user.click(screen.getByRole("button", { name: "VM details" }));
@@ -90,13 +93,92 @@ it("offers Stop for a running VM and nothing for a local kernel", async () => {
   const { unmount } = render(
     <RemoteKernelVm project_id="p" kernel="reflect-hs2" />,
   );
-  expect(await screen.findByText("VM hs2: running")).toBeInTheDocument();
+  expect(await screen.findByText("VM running")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Stop VM" })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Start VM" })).toBeNull();
   unmount();
+  const calls = (listKernelVms as jest.Mock).mock.calls.length;
   const { container } = render(
     <RemoteKernelVm project_id="p" kernel="python3" />,
   );
   expect(container).toBeEmptyDOMElement();
-  expect(listKernelVms).toHaveBeenCalledTimes(1);
+  // a local kernel looks nothing up
+  expect(listKernelVms).toHaveBeenCalledTimes(calls);
+});
+
+function kernelActions(order: string[] = []) {
+  return {
+    halt: jest.fn(async () => {
+      order.push("halt");
+    }),
+    show_select_kernel: jest.fn(async () => {
+      order.push("select");
+    }),
+  };
+}
+
+it("halts the kernel before stopping its VM, without opening the kernel drawer", async () => {
+  const user = userEvent.setup();
+  (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+  const order: string[] = [];
+  mockStopVm.mockImplementation(async () => {
+    order.push("stop");
+  });
+  const actions = kernelActions(order);
+  const openDrawer = jest.fn();
+  render(
+    <div onClick={openDrawer}>
+      <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />
+    </div>,
+  );
+  await user.click(await screen.findByRole("button", { name: "Stop VM" }));
+  const confirm = await screen.findAllByRole("button", { name: "Stop VM" });
+  await user.click(confirm[confirm.length - 1]);
+  await waitFor(() => expect(order).toEqual(["halt", "stop"]));
+  expect(openDrawer).not.toHaveBeenCalled();
+});
+
+it("offers to start the VM or choose another kernel when a cell runs while it is stopped", async () => {
+  const user = userEvent.setup();
+  (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
+  const actions = kernelActions();
+  const { rerender } = render(
+    <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />,
+  );
+  await screen.findByText("VM stopped");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  rerender(
+    <RemoteKernelVm
+      project_id="p"
+      kernel="reflect-hs2"
+      actions={actions}
+      runRequested
+    />,
+  );
+  const dialog = await screen.findByRole("dialog", { name: "hs2 is stopped" });
+  expect(dialog).toBeInTheDocument();
+  await user.click(
+    screen.getByRole("button", { name: "Choose another kernel" }),
+  );
+  await waitFor(() =>
+    expect(actions.show_select_kernel).toHaveBeenCalledWith("user request"),
+  );
+  expect(actions.halt).toHaveBeenCalled();
+  expect(startKernelVm).not.toHaveBeenCalled();
+});
+
+it("starts the VM from that dialog", async () => {
+  const user = userEvent.setup();
+  (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
+  const actions = kernelActions();
+  render(
+    <RemoteKernelVm
+      project_id="p"
+      kernel="reflect-hs2"
+      actions={actions}
+      runRequested
+    />,
+  );
+  await user.click(await screen.findByRole("button", { name: "Start hs2" }));
+  await waitFor(() => expect(startKernelVm).toHaveBeenCalled());
 });
