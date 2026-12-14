@@ -176,7 +176,11 @@ export function registerAdminReleaseCommand(
       "the only account that may consume the approval (the runner's account)",
     )
     .requiredOption("--reason <text>", "audit reason")
-    .option("--expires <duration>", "time to expiry, e.g. 3600, 90m or 4h", "4h")
+    .option(
+      "--expires <duration>",
+      "time to expiry, e.g. 3600, 90m or 4h",
+      "4h",
+    )
     .option("--yes", "confirm approving this release")
     .action(
       async (
@@ -193,7 +197,9 @@ export function registerAdminReleaseCommand(
         await withContext(command, "admin release approve", async ({ hub }) => {
           const n = releaseNumber(number);
           const plan_sha256 = sha256(opts.planSha256, "--plan-sha256");
-          const consumer = `${opts.consumerAccountId ?? ""}`.trim().toLowerCase();
+          const consumer = `${opts.consumerAccountId ?? ""}`
+            .trim()
+            .toLowerCase();
           if (!isValidUUID(consumer)) {
             throw new Error("--consumer-account-id must be a UUID");
           }
@@ -218,10 +224,7 @@ export function registerAdminReleaseCommand(
     .description(
       "append an event to a release's timeline (admin; run events only by the approval's consumer)",
     )
-    .requiredOption(
-      "--kind <kind>",
-      APPENDABLE_RELEASE_EVENT_KINDS.join(" | "),
-    )
+    .requiredOption("--kind <kind>", APPENDABLE_RELEASE_EVENT_KINDS.join(" | "))
     .option("--detail-file <path>", "event detail (JSON object)")
     .action(
       async (
@@ -242,7 +245,11 @@ export function registerAdminReleaseCommand(
           const detail =
             opts.detailFile == null
               ? undefined
-              : await readJsonObject(opts.detailFile, "--detail-file", readText);
+              : await readJsonObject(
+                  opts.detailFile,
+                  "--detail-file",
+                  readText,
+                );
           return await hub.releases.appendEvent({
             number: releaseNumber(number),
             kind: opts.kind as ReleaseEventKind,

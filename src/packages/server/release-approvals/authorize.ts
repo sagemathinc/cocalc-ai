@@ -54,11 +54,7 @@ export async function authorizeFreshAdmin(
   });
   // As authorizeAdmin: refuse if the account was rehomed during the check.
   const after = await getClusterAccountById(account_id.toLowerCase());
-  if (
-    !after ||
-    after.banned ||
-    after.home_bay_id !== before?.home_bay_id
-  ) {
+  if (!after || after.banned || after.home_bay_id !== before?.home_bay_id) {
     throw Error("Admin authority changed; retry the operation");
   }
   return {
