@@ -319,3 +319,26 @@ it("says to run the cell again once a starting VM is running", async () => {
   expect(actions.halt).toHaveBeenCalled();
   expect(startKernelVm).not.toHaveBeenCalled();
 });
+
+it("after the user's own stop and a start, a run while starting gets the starting dialog", async () => {
+  const user = userEvent.setup();
+  (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+  const actions = kernelActions();
+  const props = { project_id: "p", kernel: "reflect-hs2", actions };
+  const { rerender } = render(<RemoteKernelVm {...props} />);
+  await user.click(await screen.findByRole("button", { name: "Stop VM" }));
+  const confirm = await screen.findAllByRole("button", { name: "Stop VM" });
+  (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
+  await user.click(confirm[confirm.length - 1]);
+  const startButton = await screen.findByRole("button", { name: "Start VM" });
+  // the start's refresh reads "starting"
+  (listKernelVms as jest.Mock).mockResolvedValue([
+    { ...vm("starting"), desired_state: "running" },
+  ]);
+  await user.click(startButton);
+  await screen.findByText(/VM starting/);
+  rerender(<RemoteKernelVm {...props} runRequested />);
+  expect(
+    await screen.findByRole("dialog", { name: "hs2 is starting" }),
+  ).toBeInTheDocument();
+});

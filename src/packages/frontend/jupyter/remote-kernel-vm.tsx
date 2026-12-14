@@ -202,6 +202,9 @@ export default function RemoteKernelVm({
   const start = async () => {
     setBusy(true);
     setStartError(undefined);
+    // a run while this start is under way gets the "is starting" dialog,
+    // even right after the user's own stop
+    dismissed.current.delete("not ready");
     try {
       const completed = await runFreshAuthAction(() => startKernelVm(vm));
       if (completed) {
