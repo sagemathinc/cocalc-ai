@@ -33,9 +33,18 @@ jest.mock("../logo", () => () => <div />);
 jest.mock("../studio/studio-controls", () => ({
   StudioControls: () => <div />,
 }));
-jest.mock("../select-kernel", () => ({
-  KernelSelector: () => <div />,
-}));
+let selectorMounts = 0;
+jest.mock("../select-kernel", () => {
+  const { useEffect } = require("react");
+  return {
+    KernelSelector: () => {
+      useEffect(() => {
+        selectorMounts++;
+      }, []);
+      return <div>kernel chooser</div>;
+    },
+  };
+});
 
 describe("Kernel", () => {
   beforeEach(() => {
@@ -490,5 +499,54 @@ describe("Kernel", () => {
       expect(container.querySelectorAll('[aria-label="CPU"]').length).toBe(1);
       expect(container.querySelectorAll('[aria-label="RAM"]').length).toBe(1);
     });
+  });
+
+  it("keeps the open kernel chooser (and e.g. a remote kernel setup in it) when the kernel gets set", async () => {
+    const state: Record<string, any> = {
+      trust: true,
+      read_only: false,
+      kernel: undefined,
+      kernels: immutable.List(),
+      runProgress: 0,
+      show_kernel_selector: true,
+      backend_state: "off",
+      kernel_state: "idle",
+    };
+    useRedux.mockImplementation(([name, key]) =>
+      name === "jupyter-test" ? state[key] : undefined,
+    );
+    getProjectActions.mockReturnValue({ project_id: "project-1" });
+    const actions = {
+      name: "jupyter-test",
+      project_id: "project-1",
+      show_select_kernel: jest.fn(),
+      hide_select_kernel: jest.fn(),
+      kernel_dont_ask_again: jest.fn(),
+      set_kernel: jest.fn(),
+    } as any;
+    const ui = () => (
+      <IntlProvider locale="en" messages={{}}>
+        <Kernel actions={actions} />
+      </IntlProvider>
+    );
+    selectorMounts = 0;
+    const { rerender } = render(ui());
+    expect(await screen.findByText("Select a kernel")).toBeTruthy();
+    expect(selectorMounts).toBe(1);
+    // the notebook's kernel is set while the chooser is open
+    state.kernel = "reflect-norway";
+    state.kernel_info = immutable.fromJS({ display_name: "Python - norway" });
+    rerender(ui());
+    await act(async () => {});
+    expect(screen.getByText("Select a kernel")).toBeTruthy();
+    expect(selectorMounts).toBe(1);
+    // closed and opened again: now the drawer
+    state.show_kernel_selector = false;
+    rerender(ui());
+    await act(async () => {});
+    state.show_kernel_selector = true;
+    rerender(ui());
+    await act(async () => {});
+    expect(screen.queryByText("Select a kernel")).toBeNull();
   });
 });

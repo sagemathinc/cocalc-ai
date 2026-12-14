@@ -307,6 +307,15 @@ export function Kernel({
       setDefaultKernelOnSelect(false);
     }
   }, [kernelDrawerOpen]);
+  // The chooser is a "Select a kernel" dialog while the notebook has no
+  // kernel, else a drawer. Keep whichever is open until it closes: switching
+  // would remount the chooser and lose what is going on in it (e.g. a remote
+  // kernel being set up) when the kernel gets set meanwhile.
+  const [chooserIsDialog, setChooserIsDialog] =
+    React.useState<boolean>(kernel_undecided);
+  useEffect(() => {
+    if (!kernelDrawerOpen) setChooserIsDialog(kernel_undecided);
+  }, [kernel_undecided, kernelDrawerOpen]);
 
   // render functions start there
 
@@ -1241,7 +1250,7 @@ export function Kernel({
           )}
         </div>
       )}
-      {kernel_undecided ? (
+      {chooserIsDialog ? (
         <Modal
           open={kernelDrawerOpen}
           onCancel={closeKernelDrawer}
