@@ -80,6 +80,32 @@ function clearCache(key) {
   globalCache.delete(key);
 }
 
+/** An error Hyperstack's API returned, as a plain sentence. Hyperstack's own
+ * message stays in it (callers classify "not found", "already exists" and
+ * no-capacity by it), with its HTTP status and error_reason alongside. The
+ * request's parameters are never included: they can hold a VM's bootstrap
+ * data, and the message reaches logs and users. */
+export class HyperstackApiError extends Error {
+  readonly status?: number;
+  readonly error_reason?: string;
+  constructor(
+    body: { message?: unknown; error_reason?: unknown },
+    status?: number,
+  ) {
+    const message = `${body?.message ?? "unknown error"}`.trim();
+    const reason =
+      typeof body?.error_reason === "string" ? body.error_reason : undefined;
+    super(
+      reason === "unauthorized" || status === 401
+        ? `the API key was rejected (${message}): it may have been revoked or mistyped, so an admin needs to enter a valid Hyperstack API key in the site settings`
+        : message,
+    );
+    this.name = "HyperstackApiError";
+    this.status = status;
+    this.error_reason = reason;
+  }
+}
+
 async function call({
   method,
   url,
@@ -125,12 +151,8 @@ async function call({
     // console.log(resp);
     const { data } = resp;
     if (data?.status === false) {
-      throw Error(
-        `error calling Hyperstack api ${url} -- ${JSON.stringify({
-          params,
-          data,
-        })}`,
-      );
+      log.debug("Hyperstack api error", { method, url, data });
+      throw new HyperstackApiError(data, resp.status);
     }
     if (cache && globalCache != null) {
       await globalCache.set(key, data);
@@ -142,15 +164,11 @@ async function call({
     // if a VM exists, and logging them with ERROR is improperly
     // alarming when looking at log.
     // log.debug("ERROR - ", err);
+    if (err instanceof HyperstackApiError) throw err;
     if (err?.response?.data?.message) {
-      if (Object.keys(err.response.data).length == 1) {
-        throw Error(err.response.data.message);
-      } else {
-        throw Error(JSON.stringify(err.response.data));
-      }
-    } else {
-      throw err;
+      throw new HyperstackApiError(err.response.data, err.response.status);
     }
+    throw err;
   } finally {
     log.debug(`call TOOK ${(Date.now() - t) / 1000} seconds`, {
       method,

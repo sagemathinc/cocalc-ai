@@ -5336,7 +5336,7 @@ export function ProjectComputeVms({
                       {findManagedComputeProviderCapabilities(provider)
                         ?.label ?? provider}
                       : {message}. Its machines can&apos;t be chosen until this
-                      is fixed (an admin may need to update its API key).
+                      is fixed.
                     </li>
                   ),
                 )}

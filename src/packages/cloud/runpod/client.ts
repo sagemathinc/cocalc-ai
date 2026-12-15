@@ -118,7 +118,11 @@ export class RunpodApiError extends Error {
     readonly method: string,
     readonly path: string,
   ) {
-    super(`RunPod API ${method} ${path} failed (${status}): ${detail}`);
+    super(
+      status === 401 || status === 403
+        ? `the API key was rejected (${status}: ${detail}): it may have been revoked or lack a permission CoCalc needs, so an admin needs to enter a valid RunPod API key in the site settings`
+        : `RunPod API ${method} ${path} failed (${status}): ${detail}`,
+    );
     this.name = "RunpodApiError";
   }
 }

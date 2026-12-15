@@ -176,6 +176,21 @@ describe("the RunPod REST client", () => {
     expect(calls[0].url).not.toContain(KEY);
   });
 
+  it("says plainly that a rejected API key needs replacing", async () => {
+    fakeFetch(() => ({ status: 401, body: { detail: "invalid api key" } }));
+    const err = await getPod(KEY, "pod1").catch((e) => e);
+    expect(err).toBeInstanceOf(RunpodApiError);
+    expect(err.message).toMatch(
+      /^the API key was rejected \(401: .*invalid api key.*\): it may have been revoked or lack a permission CoCalc needs, so an admin needs to enter a valid RunPod API key in the site settings$/,
+    );
+    expect(err.message).not.toContain(KEY);
+    // (control) other failures keep the request in the message
+    fakeFetch(() => ({ status: 400, body: { detail: "bad disk size" } }));
+    expect((await getPod(KEY, "pod1").catch((e) => e)).message).toMatch(
+      /^RunPod API GET \/pods\/pod1 failed \(400\)/,
+    );
+  });
+
   it("treats 404 as gone", async () => {
     fakeFetch(() => ({ status: 404, body: { detail: "not found" } }));
     await expect(getPod(KEY, "gone")).resolves.toBeUndefined();
