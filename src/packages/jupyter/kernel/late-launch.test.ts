@@ -123,3 +123,70 @@ it("cleans up a late launch exactly once before admitting its replacement", asyn
     jest.restoreAllMocks();
   }
 });
+
+it("closes a remote kernel at once on a kill, stops it gracefully, and holds the next start until it has stopped", async () => {
+  const running = launchedKernel();
+  (running.spawn as any).pid = 4242;
+  const replacement = launchedKernel();
+  jest
+    .spyOn(kernelData, "get_kernel_data_by_name")
+    .mockResolvedValue({ argv: ["reflect"] } as any);
+  const launch = jest
+    .spyOn(launcher, "default")
+    .mockResolvedValueOnce(running)
+    .mockResolvedValueOnce(replacement);
+  const pendingStop = deferred<void>();
+  const stop = jest
+    .spyOn(remoteLauncher, "stopReflectLauncher")
+    .mockReturnValueOnce(pendingStop.promise);
+  const groupKill = jest.spyOn(process, "kill").mockImplementation(() => true);
+  const first = new JupyterKernel(
+    "reflect-test",
+    "restart.ipynb",
+    undefined,
+    undefined,
+  );
+  jest.spyOn(first as any, "finishSpawningKernel").mockResolvedValue(undefined);
+  let second: JupyterKernel | undefined;
+  let secondSpawn: Promise<void> | undefined;
+  try {
+    await first.spawn();
+    expect(first.get_spawned_kernel()).toBe(running);
+    // a halt or restart
+    first.signal("SIGKILL");
+    // closed at once (a run during the restart goes to a new kernel), but
+    // its process group is not killed: the launcher stops its remote kernel
+    expect(first.isClosed()).toBe(true);
+    expect(groupKill).not.toHaveBeenCalled();
+    expect(stop).toHaveBeenCalledWith(running.spawn);
+    expect(running.spawn.kill).not.toHaveBeenCalled();
+
+    second = new JupyterKernel(
+      "reflect-test",
+      "restart.ipynb",
+      undefined,
+      undefined,
+    );
+    const finishSecond = jest
+      .spyOn(second as any, "finishSpawningKernel")
+      .mockResolvedValue(undefined);
+    secondSpawn = second.spawn();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(launch).toHaveBeenCalledTimes(1);
+
+    pendingStop.resolve();
+    await secondSpawn;
+    expect(running.spawn.kill).toHaveBeenCalledTimes(1);
+    expect(launch).toHaveBeenCalledTimes(2);
+    expect(finishSecond).toHaveBeenCalledTimes(1);
+    expect(stop).toHaveBeenCalledTimes(1);
+  } finally {
+    pendingStop.resolve();
+    first.close();
+    await first.waitUntilClosed();
+    await secondSpawn;
+    second?.close();
+    await second?.waitUntilClosed();
+    jest.restoreAllMocks();
+  }
+});
