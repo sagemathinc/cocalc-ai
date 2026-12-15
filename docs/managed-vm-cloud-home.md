@@ -1,0 +1,110 @@
+# Cloud /home for managed VMs (sb-cloud on R2): design draft
+
+Owner: @cocalc-dev-lite2. Partners: @sagebrush-gpu3 (integration, measurements, retention), @sagebrush-cloud-cli (CLI: #1006 static binary, #1007 --progress, #1008 session_token, #1009, #1011 repair-head), sec2 (credential path).
+Credential design (sagebrush side): `sb-cloud-gpu-home-credentials.md` in the sagebrush coordinator's plans.
+
+## Goal
+
+A managed VM's /home lives in R2 (sb-cloud volumes), not on a provider volume. The VM's own disk is a working copy:
+- restore on start;
+- push on a timer;
+- push before the server is deleted.
+
+The aim is cheap storage (about $0.015/GB-month), no egress, and free movement between regions and providers when GPUs are scarce. Target: a university pilot on Feb 1. End-to-end on the dev site by Jan 10.
+
+## Storage modes (create form, per VM)
+
+1. **Cloud /home (sb-cloud)**: the new default for providers whose stop deletes the disk (Hyperstack, RunPod).
+2. **Provider volume**: today's default, kept.
+3. **Temporary /home**: built Dec 15, erased at every stop.
+
+Cloud /home is built on the temporary /home mode, which already works on RunPod and Hyperstack:
+- the VM has no provider volume, and `metadata.temporary_home` is recorded;
+- each instance's SSH host key is pinned under its own alias.
+
+Cloud mode adds one thing: the VM's /home has an sb-cloud volume set and is restored at start.
+
+## Volumes
+
+Each VM gets:
+- `home`: read-write, restored first, holds the venv, notebooks and code. Required.
+- `ckpt`: read-write, mounted at ~/ckpt. Restored in the background, pushed on its own timer. Optional.
+- `base`: read-only, per course, mounted at ~/models/base, never pushed. Later.
+
+**One writer per volume:** at most one running VM may be attached to a read-write volume. A row-level claim in the hub enforces it; exit 3 is only the backstop.
+
+Data model: a new table `compute_cloud_volumes` in the owning bay's database.
+- Fields: `id`, `vm_id` (nullable, so a volume can outlive or move between VMs), `owner_account_id`, `owning_bay_id`, `role` (home|ckpt|base), `bucket`, `prefix` (vols/<id>/), `password_enc`, `head_generation`, `head_snapshot`, `last_push_at`, `last_push_bytes`, `stored_bytes`, `state`, `error`.
+- `password_enc`: encryptSecretStorageValue with purpose `sb-cloud-volume:v1` and AAD = volume id + role + owning bay, so a copied ciphertext does not decrypt on another row.
+- `stored_bytes`: a push reports only the bytes it added. The total comes from periodic repository stats on the hub (part of gpu3's retention work), or from summing added bytes and correcting after each prune.
+- Routing (multibay): a volume belongs to its owner's home bay, like VMs. Minting, pushing and pulling happen at the bay that owns the VM.
+
+## Worker lifecycle
+
+**Start.** After the server answers SSH:
+1. The bay mints R2 credentials scoped to each volume's prefix (3 h TTL). It logs the mint by access key id, never the secret.
+2. Over SSH stdin, it writes the credentials and the volume password into `/run/sb-cloud/<role>/` with `sudo install -m 0600 -o user`. That path must be tmpfs; on RunPod, mount a tmpfs if `/run` isn't one.
+3. Install `sb-cloud`, pinned by sha256 from the release manifest (#1006), served from the hub's software base like reflect.
+4. Run `sb-cloud pull --to /home/user --progress --json` as `user` with `HOME=/var/lib/sb-cloud` and `SBCLOUD_NO_KEY_CACHE=1`, `home` first. Progress lines go to VM status: "Restoring /home: 3.1 of 30 GB, 170 MB/s".
+5. Only after `home` is restored is the VM "ready": the project SSH entry is enabled and kernels may start.
+   - If the pull fails, the VM must not become ready with an empty /home. It stays in "restore failed" with a Retry button.
+6. `ckpt` restores in the background, into a staging directory (~/.ckpt-restoring), which is renamed to ~/ckpt only when its pull exits 0. Until then ~/ckpt doesn't exist, and the UI says "checkpoints restoring". This way a trainer can't write into, or rotate away, a half-restored tree.
+
+**Safety rules (gpu3, Dec 15):**
+- A volume is never pushed until its own pull has exited 0. This is tracked per volume in the worker, not per VM. A push from a half-restored tree would drop every file not yet pulled.
+- The worker never passes `--force` to push or pull. A push from a folder without a completed pull has no base, so it exits 3 instead of overwriting HEAD with an empty or partial /home; `--force` would disable that.
+- Each push's commit is confirmed, not just its exit 0: the `--json` HEAD is compared with the expected one, and `head_snapshot` and `head_generation` are recorded.
+
+**While running:**
+- Push every 15 minutes, per volume.
+- Skip a push while a checkpoint is being written. The primary signal is a lock file written by a TrainerCallback helper; the fallback is files under ~/ckpt changed in the last 60 s. If pushes have been skipped for over 1 h, push anyway and log it.
+- Course templates recommend `save_total_limit >= 2`. Then a torn latest checkpoint is only an inconvenience, because the previous one still exists.
+- A default exclude file covers ~/.cache/pip, uv and ~/.cache/huggingface. Once a course base volume exists, `HF_HOME` or the model path points at ~/models/base.
+- Re-mint credentials every hour.
+- VM status shows "Last saved N min ago".
+
+**Stop** (by the user, by auto-stop, or by the budget):
+1. Stop kernels (remote kernel stop).
+2. Re-mint, then do the final push of every read-write volume.
+3. Delete the server only when every push exited 0.
+4. If a push fails, keep the server running (billing continues), show the error, and retry with backoff. After N failures, notify the owner. Never delete unpushed data silently.
+5. Time budget: the final push is usually seconds to about 2 minutes (a new 8 GB checkpoint takes about 100 s). Wait up to 30 min while billing runs, then notify the owner with "Delete anyway (lose changes since HH:MM)". Never time out into a delete.
+6. Exit 3 at stop (someone else pushed): don't retry. Keep the VM, alert, and leave the decision to the owner.
+
+**Crash or preemption:** the last periodic snapshot is the state. The UI says so: "restored from the save at 14:05".
+
+**Exit codes:**
+- 3 (stale: another writer pushed): alert, never overwrite. With one writer per volume, this shouldn't happen.
+- 5 (HEAD problem): run `repair-head --plan`, log it, then `repair-head` (#1011).
+- Credentials expired: re-mint and retry.
+
+## Revocation
+
+- Removing a project's access already removes its key from the VM.
+- For a person who must lose access to the data, "Revoke and restart" re-mints with a fresh credential set and restarts the VM. With 3 h credentials, the window is bounded.
+- Object Lock (at least 7 days) on immutable objects protects history.
+
+## Billing
+
+- Stored bytes, from each push's summary, times the R2 rate, billed like volumes today: the VM's funding source, course funding included.
+- No egress charges.
+- History overhead counts too, under the retention policy (gpu3).
+
+## UI
+
+**Create form**, /home storage:
+- "Cloud (saved every 15 min and at stop; restored at start; free to move between regions)", recommended;
+- "Provider volume";
+- "Temporary (erased at every stop)", with the existing red warning.
+
+**VM list and notebook chip:** restore progress, "last saved", and a save error with retry.
+
+**Machine and region change** while stopped: allowed across regions and providers for cloud /home, because nothing is tied to a location.
+
+## Open questions
+
+1. Is `/run` tmpfs on RunPod pods? (Check on the next pod.)
+2. Restore speed on GPU hosts for 30 GB / 150k files (gpu3, Dec 19+).
+3. (Settled: wait up to 30 min, then ask the owner; see Stop.)
+4. Serving `base` as a shared read-only volume: per course, prepared by the instructor.
+5. Migration of existing provider-volume VMs: a one-time push from the running VM.
