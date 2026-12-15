@@ -9,7 +9,8 @@ export const ACTION_BUTTONS_DIR = [
   "duplicate",
   "move",
   "copy",
-  ...(lite ? [] : (["publish"] as const)),
+  // managed VMs exist only with a hub (not in Lite)
+  ...(lite ? [] : (["copy_vm", "publish"] as const)),
 ] as const;
 
 export const ACTION_BUTTONS_FILE = [
@@ -20,7 +21,8 @@ export const ACTION_BUTTONS_FILE = [
   "duplicate",
   "move",
   "copy",
-  ...(lite ? [] : (["publish"] as const)),
+  // managed VMs exist only with a hub (not in Lite)
+  ...(lite ? [] : (["copy_vm", "publish"] as const)),
 ] as const;
 
 export const ACTION_BUTTONS_MULTI = [
@@ -29,6 +31,7 @@ export const ACTION_BUTTONS_MULTI = [
   "delete",
   "move",
   "copy",
+  ...(lite ? [] : (["copy_vm"] as const)),
 ] as const;
 
 const DISABLED_SNAPSHOT_ACTIONS = new Set(["move", "compress"]);

@@ -520,6 +520,7 @@ function ActionBarEnabled({
       | "duplicate"
       | "move"
       | "copy"
+      | "copy_vm"
       | "publish"
     )[];
     if (checked_files.size === 0) {

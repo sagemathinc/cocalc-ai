@@ -59,6 +59,7 @@ import {
   SNAPSHOTS,
 } from "@cocalc/util/consts/snapshots";
 import { BACKUPS } from "@cocalc/util/consts/backups";
+import VmCopy from "./vm-copy";
 import {
   MAX_PUBLIC_DIRECTORY_SHARE_DESCRIPTION_LENGTH,
   MAX_PUBLIC_DIRECTORY_SHARE_LICENSE_LENGTH,
@@ -1529,6 +1530,8 @@ export function ActionBox({
         );
       case "copy":
         return render_copy();
+      case "copy_vm":
+        return <VmCopy clear={clear} />;
       case "delete":
         return render_delete();
       case "download":

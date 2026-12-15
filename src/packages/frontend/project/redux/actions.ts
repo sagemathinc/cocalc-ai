@@ -342,6 +342,17 @@ export const FILE_ACTIONS = {
     allows_multiple_files: true,
     hideFlyout: false,
   },
+  copy_vm: {
+    name: defineMessage({
+      id: "file_actions.copy_vm.name",
+      defaultMessage: "Copy to/from VM",
+      description:
+        "Copy files between this project and one of its virtual machines",
+    }),
+    icon: "server" as IconName,
+    allows_multiple_files: true,
+    hideFlyout: false,
+  },
   publish: {
     name: defineMessage({
       id: "file_actions.publish.name",
@@ -567,7 +578,8 @@ export class ProjectActions extends Actions<ProjectStoreState> {
     return canUseCollaboratorProjectRealtime({
       account_id: webapp_client.account_id,
       is_admin: redux.getStore("account")?.get("is_admin") as
-        boolean | undefined,
+        | boolean
+        | undefined,
       project_id: this.project_id,
       projectsStore: redux.getStore("projects") as
         | {
@@ -1954,8 +1966,8 @@ export class ProjectActions extends Actions<ProjectStoreState> {
     // the optional call -- but the *name* is now checked against the real
     // method, so a rename or typo fails to compile instead of doing nothing.
     const actions:
-      { programmatically_goto_line?: ProgrammaticallyGotoLine } | undefined =
-      redux.getEditorActions(this.project_id, sync_path);
+      | { programmatically_goto_line?: ProgrammaticallyGotoLine }
+      | undefined = redux.getEditorActions(this.project_id, sync_path);
     actions?.programmatically_goto_line?.(line, cursor, focus);
   }
 
