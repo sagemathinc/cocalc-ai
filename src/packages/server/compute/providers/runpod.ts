@@ -50,9 +50,13 @@ import {
 } from "./types";
 
 /** The image of every managed pod: Ubuntu 24.04 with CUDA 12.8, PyTorch,
- * sshd, sudo, git and uv (checked live, Dec 2026). */
+ * sshd, sudo, git and uv (checked live, Dec 2026). Pinned by digest, so it
+ * never changes under us: its Python has exactly the packages Reflect's
+ * kernel environments pin (runpod-image.json), which makes a kernel setup
+ * take seconds rather than minutes. Change it only together with
+ * runpod-image.json (src/scripts/compute/runpod-image-record.py). */
 export const RUNPOD_MANAGED_VM_IMAGE =
-  "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404";
+  "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404@sha256:0a360022e8de4375af99430f84e8b38951acc397252163a37ceac7204d01be35";
 
 async function context(_region?: string) {
   const config = await getComputeVmConfig();

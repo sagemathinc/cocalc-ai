@@ -1,0 +1,16 @@
+{
+  "_comment": "What RUNPOD_MANAGED_VM_IMAGE contains, measured on a pod by src/scripts/compute/runpod-image-record.py; rerun it whenever the image changes. packages/project/sea/check-reflect-pins.cjs checks these against Reflect's environment pins when Reflect is built, so a mismatch (every new kernel setup would take minutes instead of seconds) fails the build.",
+  "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404@sha256:0a360022e8de4375af99430f84e8b38951acc397252163a37ceac7204d01be35",
+  "python": {
+    "path": "/usr/bin/python3",
+    "version": "3.12.3"
+  },
+  "packages": {
+    "ipykernel": "6.30.1",
+    "ipywidgets": "8.1.7",
+    "numpy": "2.1.2",
+    "torch": "2.8.0+cu128",
+    "cuda": "12.8"
+  },
+  "checked": "2026-12-15"
+}

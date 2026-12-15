@@ -378,3 +378,15 @@ describe("SSH to a VM whose provider maps port 22 elsewhere", () => {
     expect(managedVmReadinessCommand(vm)).not.toContain("mountpoint");
   });
 });
+
+describe("the RunPod image", () => {
+  it("is pinned by digest, and is the image runpod-image.json records", () => {
+    // a tag can be re-pushed with other packages; a digest can't
+    expect(RUNPOD_MANAGED_VM_IMAGE).toMatch(/@sha256:[0-9a-f]{64}$/);
+    const record = JSON.parse(
+      readFileSync(join(__dirname, "runpod-image.json"), "utf8"),
+    );
+    expect(record.image).toBe(RUNPOD_MANAGED_VM_IMAGE);
+    expect(record.python.path).toBe("/usr/bin/python3");
+  });
+});
