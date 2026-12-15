@@ -47,20 +47,7 @@ function reflectPins(reflect) {
 
 function main([reflect, imageFile]) {
   const image = JSON.parse(readFileSync(imageFile, "utf8"));
-  let pins;
-  try {
-    pins = reflectPins(reflect);
-  } catch (err) {
-    if (/unknown command/i.test(`${err.stderr ?? err}`)) {
-      // TODO(reflect pin bump): Reflect before sagemathinc/reflect-sync#24
-      // doesn't report its pins; make this an error once the pin includes it
-      console.warn(
-        "check-reflect-pins: this Reflect doesn't report its environment pins; not checked",
-      );
-      return;
-    }
-    throw err;
-  }
+  const pins = reflectPins(reflect);
   const problems = imageMismatches(pins, image);
   if (problems.length) {
     console.error(
