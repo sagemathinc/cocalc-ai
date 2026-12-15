@@ -8,6 +8,8 @@ import {
   remoteSshTargets,
   probeRemoteKernel,
   listKernelVms,
+  listOtherKernelVms,
+  connectKernelVmToProject,
   startKernelVm,
 } from "./remote-kernel-service";
 
@@ -19,6 +21,8 @@ jest.mock("./remote-kernel-service", () => ({
   remoteSshTargets: jest.fn(),
   probeRemoteKernel: jest.fn(),
   listKernelVms: jest.fn(),
+  listOtherKernelVms: jest.fn(),
+  connectKernelVmToProject: jest.fn(),
   startKernelVm: jest.fn(),
 }));
 jest.mock("@cocalc/frontend/auth/fresh-auth", () => ({
@@ -62,6 +66,7 @@ describe("remote kernel setup", () => {
     });
     (probeRemoteKernel as jest.Mock).mockResolvedValue(cpuProbe);
     (listKernelVms as jest.Mock).mockResolvedValue([]);
+    (listOtherKernelVms as jest.Mock).mockResolvedValue([]);
   });
 
   async function connect(user) {
@@ -551,6 +556,78 @@ describe("remote kernel setup", () => {
       } finally {
         jest.useRealTimers();
       }
+    });
+
+    it("offers the user's other VMs, collapsed, and connects one to the project before using it", async () => {
+      const other = { ...gpuVm("ready"), id: "vm-2", name: "lab", ssh_alias: "lab" };
+      (listOtherKernelVms as jest.Mock).mockResolvedValue([other]);
+      (connectKernelVmToProject as jest.Mock).mockImplementation(async () => {
+        (listKernelVms as jest.Mock).mockResolvedValue([other]);
+        return other;
+      });
+      const user = userEvent.setup();
+      render(<RemoteKernel project_id="p" onRegistered={jest.fn()} />);
+      await user.click(screen.getByRole("button", { name: "Remote kernel" }));
+      const summary = await screen.findByRole("button", {
+        name: /Your other VMs \(1\), not connected to this project/,
+      });
+      expect(summary).toHaveAttribute("aria-expanded", "false");
+      const name = "Connect lab to this project and use it";
+      // collapsed until opened
+      expect(screen.queryByRole("button", { name })).toBeNull();
+      await user.click(summary);
+      expect(summary).toHaveAttribute("aria-expanded", "true");
+      const button = screen.getByRole("button", { name });
+      expect(button).toBeVisible();
+      expect(
+        screen.getByText(/gives this project SSH access/),
+      ).toBeInTheDocument();
+      await user.click(button);
+      expect(connectKernelVmToProject).toHaveBeenCalledWith("p", other);
+      await waitFor(() =>
+        expect(probeRemoteKernel).toHaveBeenCalledWith(
+          "p",
+          "lab",
+          undefined,
+          true,
+        ),
+      );
+      // now one of the project's VMs, no longer an "other" one
+      expect(
+        await screen.findByRole("button", { name: "Use lab" }),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/Your other VMs/)).toBeNull();
+    });
+
+    it("(control) shows no other-VMs section when there are none, and reports a failed connect", async () => {
+      const user = userEvent.setup();
+      const { unmount } = render(
+        <RemoteKernel project_id="p" onRegistered={jest.fn()} />,
+      );
+      await user.click(screen.getByRole("button", { name: "Remote kernel" }));
+      await waitFor(() => expect(listOtherKernelVms).toHaveBeenCalled());
+      expect(screen.queryByText(/Your other VMs/)).toBeNull();
+      unmount();
+
+      const other = { ...gpuVm("ready"), id: "vm-2", name: "lab", ssh_alias: "lab" };
+      (listOtherKernelVms as jest.Mock).mockResolvedValue([other]);
+      (connectKernelVmToProject as jest.Mock).mockRejectedValue(
+        new Error("access denied"),
+      );
+      render(<RemoteKernel project_id="p" onRegistered={jest.fn()} />);
+      await user.click(screen.getByRole("button", { name: "Remote kernel" }));
+      await user.click(
+        await screen.findByRole("button", { name: /Your other VMs/ }),
+      );
+      await user.click(
+        screen.getByRole("button", {
+          name: "Connect lab to this project and use it",
+        }),
+      );
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "access denied",
+      );
+      expect(probeRemoteKernel).not.toHaveBeenCalled();
     });
   });
 });
