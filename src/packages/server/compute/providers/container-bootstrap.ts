@@ -94,13 +94,19 @@ saved=/home/user/.cocalc-managed-vm/ssh-host-keys
 rm -f /etc/ssh/ssh_host_*
 restored=no
 if compgen -G "$saved/ssh_host_*_key" >/dev/null; then
+  # each key is checked from a 0600 copy on the local disk: ssh-keygen
+  # refuses a key file others can read, and the volume reports
+  # every file as 0666 (seen live: the identity was lost on every start)
+  tmpkey=$(mktemp)
   for key in "$saved"/ssh_host_*_key; do
-    if ssh-keygen -y -f "$key" >/dev/null 2>&1; then
-      install -m 0600 "$key" "/etc/ssh/$(basename "$key")"
-      ssh-keygen -y -f "$key" >"/etc/ssh/$(basename "$key").pub"
+    install -m 0600 "$key" "$tmpkey"
+    if ssh-keygen -y -f "$tmpkey" >/dev/null 2>&1; then
+      install -m 0600 "$tmpkey" "/etc/ssh/$(basename "$key")"
+      ssh-keygen -y -f "$tmpkey" >"/etc/ssh/$(basename "$key").pub"
       restored=yes
     fi
   done
+  rm -f "$tmpkey"
 fi
 if test "$restored" = no; then
   rm -f /etc/ssh/ssh_host_*

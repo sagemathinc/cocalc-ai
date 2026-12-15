@@ -4,7 +4,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { writeFileSync, mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { managedContainerVmBootstrapScript } from "./container-bootstrap";
@@ -253,6 +253,68 @@ describe("the container bootstrap (a pod's entrypoint)", () => {
       expect(script).toContain(line);
     }
     expect(script).toContain("/usr/sbin/sshd -t");
+  });
+
+  it("restores the saved SSH host key even though the volume reports it as world-readable", () => {
+    // the host-key block of the script, run against temporary directories
+    const start = script.indexOf(
+      "saved=/home/user/.cocalc-managed-vm/ssh-host-keys",
+    );
+    const end = script.indexOf("# sshd:");
+    expect(start).toBeGreaterThan(0);
+    const dir = mkdtempSync(join(tmpdir(), "cocalc-host-keys-"));
+    const saved = join(dir, "saved");
+    const etc = join(dir, "etc-ssh");
+    execFileSync("mkdir", ["-p", saved, etc]);
+    execFileSync("ssh-keygen", [
+      "-q",
+      "-t",
+      "ed25519",
+      "-N",
+      "",
+      "-f",
+      join(saved, "ssh_host_ed25519_key"),
+    ]);
+    // as on RunPod's volume
+    execFileSync("chmod", ["0666", join(saved, "ssh_host_ed25519_key")]);
+    const block = script
+      .slice(start, end)
+      .replace(
+        "saved=/home/user/.cocalc-managed-vm/ssh-host-keys",
+        `saved=${saved}`,
+      )
+      .replaceAll("/etc/ssh/", `${etc}/`)
+      .replace("ssh-keygen -A", "false")
+      .replaceAll("runuser -u user -- ", "");
+    const out = execFileSync("bash", [
+      "-c",
+      `set -euo pipefail\n${block}\necho restored=$restored`,
+    ]).toString();
+    expect(out).toContain("restored=yes");
+    // the very same key, not a new one
+    execFileSync("chmod", ["0600", join(saved, "ssh_host_ed25519_key")]);
+    const savedPub = execFileSync("ssh-keygen", [
+      "-y",
+      "-f",
+      join(saved, "ssh_host_ed25519_key"),
+    ])
+      .toString()
+      .trim();
+    const installedPub = readFileSync(
+      join(etc, "ssh_host_ed25519_key.pub"),
+      "utf8",
+    ).trim();
+    expect(installedPub).toBe(savedPub);
+  });
+
+  it("(control) ssh-keygen does refuse a world-readable private key", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cocalc-host-keys-"));
+    const key = join(dir, "k");
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key]);
+    execFileSync("chmod", ["0666", key]);
+    expect(() =>
+      execFileSync("ssh-keygen", ["-y", "-f", key], { stdio: "ignore" }),
+    ).toThrow();
   });
 
   it("keeps package caches off the network volume and lets Jupyter write there", () => {
