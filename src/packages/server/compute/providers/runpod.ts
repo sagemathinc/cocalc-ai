@@ -104,7 +104,8 @@ export function runpodPortsProblem(ports: unknown): string | undefined {
 /** The pod request for a machine (pure). */
 export function runpodPodRequestFor(opts: {
   machine: Pick<RunpodMachine, "runpod">;
-  homeVolumeId: string;
+  /** undefined: a temporary /home (no volume) */
+  homeVolumeId?: string;
   startupScript: string;
 }): RunpodPodRequest {
   const { runpod } = opts.machine;
@@ -114,7 +115,9 @@ export function runpodPodRequestFor(opts: {
       : { cpu: { id: `${runpod.cpu_id}`, vcpuCount: Number(runpod.vcpu) } }),
     image: RUNPOD_MANAGED_VM_IMAGE,
     container_disk_gb: RUNPOD_CONTAINER_DISK_GB,
-    home_volume_id: opts.homeVolumeId,
+    ...(opts.homeVolumeId
+      ? { home_volume_id: opts.homeVolumeId }
+      : { temporary_home: true as const }),
     startup_script: opts.startupScript,
   };
 }
@@ -238,23 +241,32 @@ export const runpodComputeProviderAdapter: ManagedComputeProviderAdapter = {
   // the container bootstrap as its entrypoint (instead of the VM bootstrap
   // in the generic spec, which needs systemd).
   resolveSpec: async (vm, managed, _pricingModel, volume) => {
-    if (!volume) {
+    // without a volume only if created with a temporary /home (also
+    // checked by assertManagedVmHomeKnown before every start)
+    if (!volume && vm.metadata?.temporary_home !== true) {
       throw new Error("a RunPod managed VM needs its /home volume");
     }
     const { creds } = await context(vm.region);
     const machine = await requireMachine(vm);
-    const found = await findVolume(volume, creds);
-    if (!found) {
-      throw new Error(`RunPod volume '${volume.provider_disk_id}' is missing`);
-    }
-    if (found.dataCenter !== vm.region) {
-      throw new Error(
-        `RunPod volume '${found.name}' is in ${found.dataCenter}, not ${vm.region}`,
-      );
+    let homeVolumeId: string | undefined;
+    if (volume) {
+      const found = await findVolume(volume, creds);
+      if (!found) {
+        throw new Error(
+          `RunPod volume '${volume.provider_disk_id}' is missing`,
+        );
+      }
+      if (found.dataCenter !== vm.region) {
+        throw new Error(
+          `RunPod volume '${found.name}' is in ${found.dataCenter}, not ${vm.region}`,
+        );
+      }
+      homeVolumeId = found.id;
     }
     const startupScript = managedContainerVmBootstrapScript({
       encodedKeys: managedVmAuthorizedKeysBase64(vm),
       bootstrapRevision: vm.bootstrap_revision,
+      homeVolume: homeVolumeId != null,
     });
     return {
       ...managed,
@@ -263,7 +275,7 @@ export const runpodComputeProviderAdapter: ManagedComputeProviderAdapter = {
         startup_script: undefined,
         runpod: runpodPodRequestFor({
           machine,
-          homeVolumeId: found.id,
+          homeVolumeId,
           startupScript,
         }),
       },

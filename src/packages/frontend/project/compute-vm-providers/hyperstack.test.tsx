@@ -1,3 +1,4 @@
+import userEvent from "@testing-library/user-event";
 /*
  *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
  *  License: MS-RSL – see LICENSE.md for details
@@ -221,7 +222,7 @@ const catalog: ComputeCatalog = {
   },
 };
 
-function renderCreate() {
+function renderCreate(onCreate = jest.fn()) {
   return render(
     <VmCreateModal
       open
@@ -231,7 +232,7 @@ function renderCreate() {
         {
           ...catalog.defaults,
           provider: "hyperstack" as any,
-          name: "Test VM",
+          name: "test-vm",
           funding_mode: "account-prepaid",
           pricing_model: "on_demand",
           allow_on_demand_fallback: false,
@@ -244,20 +245,25 @@ function renderCreate() {
       saving={false}
       preferredR2Region={undefined}
       onCancel={jest.fn()}
-      onCreate={jest.fn()}
+      onCreate={onCreate}
     />,
   );
 }
 
 describe("the create dialog for Hyperstack", () => {
-  it("requires /home, says it can't be enlarged, and what a stop keeps", async () => {
+  it("has /home on by default, says it can't be enlarged, and what a stop keeps", async () => {
     renderCreate();
     const home = screen.getByRole("checkbox", {
       name: /Persistent home volume mounted at/,
     });
     await waitFor(() => expect(home).toBeChecked());
-    expect(home).toBeDisabled();
-    expect(screen.getByText(/required for Hyperstack/)).toBeInTheDocument();
+    expect(home).toBeEnabled();
+    expect(
+      screen.getByText(/recommended: without it, \/home is erased every time/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Temporary /home: erased every time this VM stops"),
+    ).not.toBeInTheDocument();
     expect(
       screen.getByText(
         "Volumes from Hyperstack can't be enlarged later; choose the size you need.",
@@ -268,6 +274,69 @@ describe("the create dialog for Hyperstack", () => {
         /Stopping deletes the server; only \/home \(50 GB\) is kept/,
       ),
     ).toBeInTheDocument();
+  });
+
+  it("allows a temporary /home only after an explicit confirmation, and says so before creating", async () => {
+    const user = userEvent.setup();
+    const onCreate = jest.fn();
+    renderCreate(onCreate);
+    const home = screen.getByRole("checkbox", {
+      name: /Persistent home volume mounted at/,
+    });
+    await waitFor(() => expect(home).toBeChecked());
+    await user.click(home);
+    // stays off (the default does not switch it back on)
+    await waitFor(() => expect(home).not.toBeChecked());
+    expect(
+      screen.getByText("Temporary /home: erased every time this VM stops"),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/only \/home \(50 GB\) is kept/),
+    ).not.toBeInTheDocument();
+    // not without the confirmation
+    await user.click(screen.getByRole("button", { name: "Create VM" }));
+    expect(
+      await screen.findByText(
+        "Confirm that /home is erased every time this VM stops, or keep a home volume.",
+      ),
+    ).toBeInTheDocument();
+    expect(onCreate).not.toHaveBeenCalled();
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "I understand that everything in /home is erased every time this VM stops.",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Create VM" }));
+    expect(
+      await screen.findByText(
+        "/home is temporary: everything in it is erased every time this VM stops.",
+      ),
+    ).toBeInTheDocument();
+    const confirm = screen
+      .getAllByRole("button", { name: "Create VM" })
+      .find((button) => button.closest(".ant-popconfirm, .ant-popover"));
+    await user.click(confirm!);
+    await waitFor(() => expect(onCreate).toHaveBeenCalled());
+    expect(onCreate.mock.calls[0][0]).toMatchObject({
+      temporary_home: true,
+      create_home_volume: false,
+    });
+    expect(onCreate.mock.calls[0][0].home_volume).toBeFalsy();
+  });
+
+  it("(control) turning /home back on removes the warning", async () => {
+    const user = userEvent.setup();
+    renderCreate();
+    const home = screen.getByRole("checkbox", {
+      name: /Persistent home volume mounted at/,
+    });
+    await waitFor(() => expect(home).toBeChecked());
+    await user.click(home);
+    await user.click(home);
+    expect(home).toBeChecked();
+    expect(
+      screen.queryByText("Temporary /home: erased every time this VM stops"),
+    ).not.toBeInTheDocument();
   });
 
   it("shows the machine's boot disk read-only", async () => {

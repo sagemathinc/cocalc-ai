@@ -1226,10 +1226,21 @@ export async function createVm(
     throw new Error(
       "Home volume funding version changed; review its independent storage policy",
     );
-  if (!homeVolume && capabilities.homeVolume === "required") {
+  if (
+    !homeVolume &&
+    operatingSystem !== "windows" &&
+    (capabilities.homeVolume === "required" ||
+      (capabilities.homeVolume === "recommended" &&
+        opts.temporary_home !== true))
+  ) {
     throw new Error(
-      `${capabilities.label} VMs need a /home volume: stopping deletes the instance and its boot disk, so /home is what persists`,
+      capabilities.homeVolume === "required"
+        ? `${capabilities.label} VMs need a /home volume: stopping deletes the instance and its boot disk, so /home is what persists`
+        : `${capabilities.label} VMs need a /home volume, unless created with a temporary /home: stopping deletes the instance and its boot disk, so without a volume /home is erased at every stop`,
     );
+  }
+  if (homeVolume && opts.temporary_home) {
+    throw new Error("a VM's /home is either a volume or temporary, not both");
   }
   if (homeVolume && homeVolume.provider !== provider) {
     throw new Error("home volume and VM must use the same provider");
@@ -1553,6 +1564,11 @@ export async function createVm(
         provider_instance_name: providerInstanceId,
         expected_home_volume_funding_version:
           opts.expected_home_volume_funding_version,
+        // the explicit choice of a /home erased at every stop (checked at
+        // every start, so a lost volume never silently becomes one)
+        ...(!homeVolume && opts.temporary_home === true
+          ? { temporary_home: true }
+          : {}),
         ssh_public_keys:
           !configureProjectSsh && sshPublicKey ? [sshPublicKey] : [],
         project_ssh_public_keys:

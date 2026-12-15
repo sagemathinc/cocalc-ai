@@ -84,6 +84,7 @@ import {
   volumeIncrementNote,
   volumeResizeNote,
   stopKeepsHomeOnlyNote,
+  vmHasTemporaryHome,
   volumeSizeInput,
   volumeSizeProblem,
   UNKNOWN_PROVIDER_ACTION_REASON,
@@ -655,6 +656,9 @@ export function VmCreateModal({
   const [draft, setDraft] = useState<Partial<VmDraft>>(initial);
   const [sortRegionsByPrice, setSortRegionsByPrice] = useState(false);
   const [usePersistentHomeVolume, setUsePersistentHomeVolume] = useState(false);
+  // the user turned off the /home volume a provider recommends (a temporary
+  // /home): the default must not switch it back on
+  const [temporaryHomeChosen, setTemporaryHomeChosen] = useState(false);
   const [confirmedDraft, setConfirmedDraft] = useState<VmDraft>();
   const [sshKeyError, setSshKeyError] = useState<string>();
   const connectedProjectsSelectionHandled = useRef(false);
@@ -673,6 +677,7 @@ export function VmCreateModal({
     setUsePersistentHomeVolume(
       initial.create_home_volume === true || !!initial.home_volume,
     );
+    setTemporaryHomeChosen(initial.temporary_home === true);
     setConfirmedDraft(undefined);
     setSshKeyError(undefined);
   }, [form, initial, open]);
@@ -715,11 +720,13 @@ export function VmCreateModal({
     fundingUnavailable ||
     recommendationPending ||
     volumeUnsupported ||
-    (providerUi.capabilities.homeVolume === "required" &&
+    (providerUi.capabilities.homeVolume !== "optional" &&
       operatingSystem === "linux" &&
       !recommendationMode &&
       !draft.create_home_volume &&
-      !draft.home_volume);
+      !draft.home_volume &&
+      (providerUi.capabilities.homeVolume === "required" ||
+        !draft.temporary_home));
   const courseProjectIds = useMemo(
     () => defaultCourseConnectedProjectIds(connectedProjects),
     [connectedProjects],
@@ -812,6 +819,16 @@ export function VmCreateModal({
   const homeVolumeRequired =
     providerUi.capabilities.homeVolume === "required" &&
     operatingSystem === "linux";
+  // a provider whose stop deletes the disk: /home is a volume, unless the
+  // user explicitly chose a temporary /home (erased at every stop)
+  const homeVolumeExpected =
+    providerUi.capabilities.homeVolume !== "optional" &&
+    operatingSystem === "linux";
+  const temporaryHome =
+    homeVolumeExpected &&
+    !homeVolumeRequired &&
+    !recommendationMode &&
+    !usePersistentHomeVolume;
   const homeVolumeEstimate = draft.create_home_volume
     ? newVolumeEstimate
     : selectedVolume
@@ -826,7 +843,7 @@ export function VmCreateModal({
         )
       : undefined;
   const price =
-    machinePrice && homeVolumeRequired
+    machinePrice && homeVolumeExpected && usePersistentHomeVolume
       ? combinedPriceEstimate(machinePrice, homeVolumeEstimate)
       : machinePrice;
   const stoppedPrice = !providerUi.capabilities.stoppedVmKeepsBootDisk
@@ -868,10 +885,11 @@ export function VmCreateModal({
     if (
       !open ||
       recommendationMode ||
-      providerUi.capabilities.homeVolume !== "required" ||
+      providerUi.capabilities.homeVolume === "optional" ||
       operatingSystem !== "linux" ||
       draft.create_home_volume ||
-      draft.home_volume
+      draft.home_volume ||
+      temporaryHomeChosen
     ) {
       return;
     }
@@ -895,6 +913,7 @@ export function VmCreateModal({
     provider,
     providerUi.capabilities.homeVolume,
     recommendationMode,
+    temporaryHomeChosen,
   ]);
 
   const patchDraft = (patch: Partial<VmDraft>) => {
@@ -1134,6 +1153,12 @@ export function VmCreateModal({
                         </Text>
                         {selectedVolume && (
                           <VolumeFundingStatus volume={selectedVolume} />
+                        )}
+                        {confirmedDraft.temporary_home && (
+                          <Text type="danger" strong>
+                            /home is temporary: everything in it is erased every
+                            time this VM stops.
+                          </Text>
                         )}
                         {confirmedDraft.create_home_volume &&
                           confirmedDraft.funding_source && (
@@ -1446,8 +1471,11 @@ export function VmCreateModal({
                     nextProvider,
                     draft.new_home_volume_size_gb,
                   ),
+                  temporary_home: false,
                 });
                 setUsePersistentHomeVolume(false);
+                // the new provider's default applies again
+                setTemporaryHomeChosen(false);
               }}
             />
           </Form.Item>
@@ -1806,6 +1834,9 @@ export function VmCreateModal({
             <Form.Item name="home_volume" hidden>
               <Input />
             </Form.Item>
+            <Form.Item name="temporary_home" hidden valuePropName="checked">
+              <Checkbox />
+            </Form.Item>
             <Form.Item
               style={{ marginBottom: usePersistentHomeVolume ? 8 : 16 }}
             >
@@ -1815,9 +1846,11 @@ export function VmCreateModal({
                 onChange={(event) => {
                   if (event.target.checked) {
                     setUsePersistentHomeVolume(true);
+                    setTemporaryHomeChosen(false);
                     patchDraft({
                       home_volume: undefined,
                       create_home_volume: true,
+                      temporary_home: false,
                       new_home_volume_size_gb: normalizedVolumeSizeGb(
                         provider,
                         draft.new_home_volume_size_gb,
@@ -1825,18 +1858,68 @@ export function VmCreateModal({
                     });
                   } else {
                     setUsePersistentHomeVolume(false);
+                    setTemporaryHomeChosen(homeVolumeExpected);
                     patchDraft({
                       home_volume: undefined,
                       create_home_volume: false,
+                      temporary_home: homeVolumeExpected,
+                      accept_temporary_home: false,
                     });
                   }
                 }}
               >
                 Persistent home volume mounted at <Text code>/home/user</Text>
                 {homeVolumeRequired && ` (required for ${providerUi.label})`}
+                {homeVolumeExpected &&
+                  !homeVolumeRequired &&
+                  " (recommended: without it, /home is erased every time the VM stops)"}
               </Checkbox>
             </Form.Item>
-            {stopKeepsHomeOnlyNote(provider, homeSizeGb) && (
+            {temporaryHome && (
+              <Alert
+                showIcon
+                type="error"
+                title="Temporary /home: erased every time this VM stops"
+                description={
+                  <>
+                    <div style={{ marginBottom: 8 }}>
+                      Without a home volume, <Text code>/home/user</Text> is on
+                      this VM&apos;s own disk, and {providerUi.label} deletes
+                      that disk whenever the VM stops, including at its
+                      automatic stop time. Notebooks, installed packages,
+                      downloaded models and results in <Text code>/home</Text>{" "}
+                      are lost at every stop. Keep a home volume for anything
+                      you want to keep, or copy it elsewhere before the VM
+                      stops.
+                    </div>
+                    <Form.Item
+                      name="accept_temporary_home"
+                      valuePropName="checked"
+                      style={{ marginBottom: 0 }}
+                      rules={[
+                        {
+                          validator: (_, value) =>
+                            value
+                              ? Promise.resolve()
+                              : Promise.reject(
+                                  Error(
+                                    "Confirm that /home is erased every time this VM stops, or keep a home volume.",
+                                  ),
+                                ),
+                        },
+                      ]}
+                    >
+                      <Checkbox>
+                        I understand that everything in /home is erased every
+                        time this VM stops.
+                      </Checkbox>
+                    </Form.Item>
+                  </>
+                }
+                style={{ marginBottom: 12 }}
+              />
+            )}
+            {!temporaryHome && stopKeepsHomeOnlyNote(provider, homeSizeGb) && (
               <Alert
                 showIcon
                 type="info"
@@ -4390,6 +4473,15 @@ export function ProjectComputeVms({
                 {home.effective_size_gb}
                 {"\u00a0"}GB
               </Text>
+            )}
+            {vmHasTemporaryHome(vm) && (
+              <Tag
+                color="red"
+                title="No /home volume: everything in /home is erased every time this VM stops."
+                style={{ width: "fit-content" }}
+              >
+                Temporary /home
+              </Tag>
             )}
             {accountMode && (
               <Button

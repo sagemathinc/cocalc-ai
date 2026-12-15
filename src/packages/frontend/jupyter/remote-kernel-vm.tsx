@@ -25,6 +25,10 @@
 
 import { ExclamationCircleOutlined } from "@ant-design/icons";
 import {
+  TEMPORARY_HOME_STOP_WARNING,
+  vmHasTemporaryHome,
+} from "@cocalc/frontend/project/compute-vm-providers";
+import {
   Button,
   Modal,
   Popconfirm,
@@ -590,7 +594,11 @@ export default function RemoteKernelVm({
         {state === "running" && (
           <Popconfirm
             title={`Stop ${vm.name}?`}
-            description="The kernel stops with it."
+            description={
+              vmHasTemporaryHome(vm)
+                ? `The kernel stops with it. ${TEMPORARY_HOME_STOP_WARNING}`
+                : "The kernel stops with it."
+            }
             okText="Stop VM"
             onConfirm={() => void stop()}
           >

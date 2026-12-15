@@ -35,6 +35,28 @@ describe("managed VM SSH config", () => {
     expect(result.content).toContain("# <<< cocalc managed vm 12345678 <<<");
   });
 
+  it("pins each instance's host key separately for a VM whose identity is lost at every stop", () => {
+    const config = (host_key_generation?: number) =>
+      updateManagedVmSshConfig({
+        content: "",
+        vm_id: vmId,
+        vm_name: "scratch",
+        hostname: "62.169.158.57",
+        enabled: true,
+        host_key_generation,
+      }).content;
+    // a temporary /home: every start is a new host key, trusted on first
+    // use under its own alias instead of refused as a changed key
+    expect(config(7)).toContain("  HostKeyAlias cocalc-managed-vm-12345678-g7");
+    expect(config(8)).toContain("  HostKeyAlias cocalc-managed-vm-12345678-g8");
+    // (control) a VM with a persistent identity keeps one alias
+    expect(config()).toContain("  HostKeyAlias cocalc-managed-vm-12345678\n");
+    // (control) a malformed generation is ignored, not written
+    expect(config(-1 as any)).toContain(
+      "  HostKeyAlias cocalc-managed-vm-12345678\n",
+    );
+  });
+
   it("accepts the VM's IP address as its host name", () => {
     const result = updateManagedVmSshConfig({
       content: "",

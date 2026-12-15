@@ -88,10 +88,12 @@ export interface ManagedComputeProviderCapabilities {
   /** Until the provider assigns an instance id, the instance name is stored
    * as a provisional id. */
   provisionalInstanceIds: boolean;
-  /** "required": every VM has a /home volume (its stop deletes the instance
-   * and the boot disk, so nothing else persists). "optional": a VM may run
-   * without one. */
-  homeVolume: "optional" | "required";
+  /** "optional": a VM may run without a /home volume (/home is then on its
+   * boot disk, which a stop keeps). "recommended": a stop deletes the
+   * instance and its boot disk, so a VM has a /home volume unless it was
+   * explicitly created with a temporary /home, erased at every stop.
+   * "required": every VM has one. */
+  homeVolume: "optional" | "recommended" | "required";
   /** How the /home volume reaches a new instance. "in-spec": it is part of
    * the instance spec and the bootstrap mounts it at a fixed device path.
    * "after-create": it is attached once the instance runs; the attach
@@ -210,7 +212,7 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     stopBeforeDelete: false,
     sshKeySync: "ssh",
     provisionalInstanceIds: false,
-    homeVolume: "required",
+    homeVolume: "recommended",
     homeVolumeAttach: "after-create",
     volumeResize: "unsupported",
     stoppedMachineChange: "any-machine-in-region",
@@ -244,7 +246,7 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     stopBeforeDelete: false,
     sshKeySync: "ssh",
     provisionalInstanceIds: false,
-    homeVolume: "required",
+    homeVolume: "recommended",
     homeVolumeAttach: "provider-mount",
     // RunPod can grow a network volume, but not shrink it
     volumeResize: "offline",

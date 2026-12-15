@@ -31,6 +31,9 @@ function assertBase64(value: string): string {
 export function managedContainerVmBootstrapScript(opts: {
   encodedKeys: string;
   bootstrapRevision: number | string;
+  /** false: no /home volume; /home is the container's own disk, erased at
+   * every stop (a temporary /home, chosen when the VM was created) */
+  homeVolume?: boolean;
 }): string {
   const encodedKeys = assertBase64(opts.encodedKeys);
   const revision = `${opts.bootstrapRevision}`;
@@ -62,13 +65,19 @@ usermod -aG sudo user
 printf 'user ALL=(ALL) NOPASSWD:ALL\\n' >/etc/sudoers.d/cocalc-user
 chmod 0440 /etc/sudoers.d/cocalc-user
 
-# /home: the provider's network volume, mounted before the container starts
+${
+  opts.homeVolume === false
+    ? `# /home: temporary (no volume), the container's own disk
+install -d -m 0755 /home
+`
+    : `# /home: the provider's network volume, mounted before the container starts
 for _ in $(seq 1 60); do
   mountpoint -q /home && break
   sleep 1
 done
 mountpoint -q /home
-if ! test -d /home/user; then
+`
+}if ! test -d /home/user; then
   runuser -u user -- mkdir /home/user 2>/dev/null || {
     mkdir /home/user
     chown user:user /home/user || true

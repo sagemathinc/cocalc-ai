@@ -68,7 +68,11 @@ export interface RunpodPodRequest {
   /** container disk in GB (scratch; deleted with the pod) */
   container_disk_gb: number;
   /** RunPod id of the /home network volume */
-  home_volume_id: string;
+  home_volume_id?: string;
+  /** explicitly no volume: /home is on the container disk and is erased at
+   * every stop (a missing home_volume_id alone is an error, so a bug can't
+   * silently make a VM lose its files) */
+  temporary_home?: true;
   /** the bootstrap script, run as the container's entrypoint */
   startup_script: string;
 }
@@ -79,8 +83,13 @@ export function runpodPodRequest(spec: HostSpec): RunpodPodRequest {
     throw new Error("a RunPod managed VM needs a GPU or CPU machine");
   }
   if (!request.image) throw new Error("a RunPod managed VM needs an image");
-  if (!request.home_volume_id) {
+  if (!request.home_volume_id && request.temporary_home !== true) {
     throw new Error("a RunPod managed VM needs its /home network volume");
+  }
+  if (request.home_volume_id && request.temporary_home) {
+    throw new Error(
+      "a RunPod managed VM's /home is either a volume or temporary, not both",
+    );
   }
   if (!request.startup_script) {
     throw new Error("a RunPod managed VM needs its bootstrap script");
@@ -109,11 +118,18 @@ export function runpodCreatePodBody(
     startJupyter: false,
     entrypoint: ["bash", "-c", request.startup_script],
     cmd: [],
-    mounts: {
-      network: [
-        { volumeId: request.home_volume_id, path: RUNPOD_HOME_MOUNT_PATH },
-      ],
-    },
+    ...(request.home_volume_id
+      ? {
+          mounts: {
+            network: [
+              {
+                volumeId: request.home_volume_id,
+                path: RUNPOD_HOME_MOUNT_PATH,
+              },
+            ],
+          },
+        }
+      : {}),
   };
 }
 

@@ -495,6 +495,34 @@ describe("compute API provider change modes", () => {
     expect(insertComputeVm).not.toHaveBeenCalled();
   });
 
+  it("createVm makes a VM without a /home volume, where it is recommended, only with an explicit temporary /home", async () => {
+    capabilityOverrides = { homeVolume: "recommended" };
+    await expect(
+      createVm(createRequest({ pricing_model: "on_demand" })),
+    ).rejects.toThrow("unless created with a temporary /home");
+    expect(insertComputeVm).not.toHaveBeenCalled();
+    // (the harness stops right after the row is written)
+    await expect(
+      createVm(
+        createRequest({ pricing_model: "on_demand", temporary_home: true }),
+      ),
+    ).rejects.toThrow(STOP);
+    const row = (insertComputeVm.mock.calls[0] as any)[0];
+    expect(row.home_volume_id ?? null).toBeNull();
+    // recorded, so every start can tell it from a VM whose volume was lost
+    expect(row.metadata.temporary_home).toBe(true);
+  });
+
+  it("(control) a required /home volume can't be replaced by a temporary one", async () => {
+    capabilityOverrides = { homeVolume: "required" };
+    await expect(
+      createVm(
+        createRequest({ pricing_model: "on_demand", temporary_home: true }),
+      ),
+    ).rejects.toThrow("VMs need a /home volume");
+    expect(insertComputeVm).not.toHaveBeenCalled();
+  });
+
   it("a stopped VM without a boot disk costs nothing as a VM", async () => {
     capabilityOverrides = { stoppedVmKeepsBootDisk: false };
     await expect(

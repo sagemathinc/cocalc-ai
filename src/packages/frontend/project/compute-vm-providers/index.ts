@@ -246,6 +246,18 @@ export function volumeResizeNote(provider: unknown): string | undefined {
 
 /** What a stop keeps, for providers whose stop deletes the server (and
  * whose /home is a required volume); undefined otherwise. */
+/** A VM created with a temporary /home: no /home volume where a stop deletes
+ * the disk, so everything in /home is erased at every stop. */
+export function vmHasTemporaryHome(vm: {
+  home_volume_id?: string | null;
+  metadata?: Record<string, any> | null;
+}): boolean {
+  return !vm.home_volume_id && vm.metadata?.temporary_home === true;
+}
+
+export const TEMPORARY_HOME_STOP_WARNING =
+  "This VM has a temporary /home: stopping it erases everything in /home.";
+
 export function stopKeepsHomeOnlyNote(
   provider: unknown,
   homeGb?: number,
@@ -254,7 +266,7 @@ export function stopKeepsHomeOnlyNote(
   if (
     !capabilities ||
     capabilities.stopKeepsInstance ||
-    capabilities.homeVolume !== "required"
+    capabilities.homeVolume === "optional"
   ) {
     return undefined;
   }

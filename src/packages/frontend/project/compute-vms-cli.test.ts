@@ -16,6 +16,18 @@ describe("managed compute CLI equivalents", () => {
     pool_id: "10000000-0000-4000-8000-000000000002",
     grant_id: "10000000-0000-4000-8000-000000000003",
   };
+  it("includes an explicit temporary /home, and never alongside a volume", () => {
+    expect(
+      vmCreateCli({ api: "", values: { temporary_home: true } }),
+    ).toContain("--temporary-home");
+    // (control) a home volume wins: no --temporary-home with it
+    const withVolume = vmCreateCli({
+      api: "",
+      values: { temporary_home: true, home_volume: "home1" },
+    });
+    expect(withVolume).toContain("--home-volume home1");
+    expect(withVolume).not.toContain("--temporary-home");
+  });
   it("preserves an explicit course source in the CLI equivalent", () => {
     const command = vmCreateCli({ api: "", values: { funding_source } });
     expect(command).toContain(

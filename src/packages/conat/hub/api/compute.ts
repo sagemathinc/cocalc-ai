@@ -200,6 +200,9 @@ export interface CreateComputeVmRequest {
   stop_after_minutes?: number | null;
   boot_disk_gb?: number;
   home_volume?: string;
+  /** no /home volume on a provider whose stop deletes the boot disk: /home
+   * is erased at every stop. Must be explicit (homeVolume "recommended"). */
+  temporary_home?: boolean;
   expected_home_volume_funding_version?: string;
   funding_mode?: ManagedComputeFundingMode;
   ssh_public_key?: string;

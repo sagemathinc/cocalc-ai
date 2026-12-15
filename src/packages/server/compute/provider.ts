@@ -17,6 +17,7 @@ import {
 import { getComputeVmConfig, type ComputeVmConfig } from "./config";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { findManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import {
   managedComputeVmResourceBelongsToEnvironment,
   computeResourceIsOwned,
@@ -79,6 +80,42 @@ export function providerComputeSshPort(vm: {
 }): number {
   const port = Number(vm.public_ssh_port);
   return Number.isInteger(port) && port > 0 && port < 65536 ? port : 22;
+}
+
+/** A VM on a provider whose stop deletes the boot disk starts with its
+ * /home volume, or with a temporary /home only if it was created that way:
+ * a volume that went missing (detached, deleted) must never turn into a
+ * /home that is silently erased at every stop. */
+export function assertManagedVmHomeKnown(
+  vm: Pick<
+    ComputeVmRow,
+    "provider" | "home_volume_id" | "metadata" | "operating_system"
+  >,
+  volume?: Pick<ComputeVolumeRow, "id">,
+): void {
+  if (vm.operating_system === "windows") return;
+  const capabilities = findManagedComputeProviderCapabilities(vm.provider);
+  if (!capabilities || capabilities.homeVolume === "optional") return;
+  if (vm.home_volume_id && !volume) {
+    throw new Error(`this VM's /home volume is missing`);
+  }
+  if (!vm.home_volume_id && vm.metadata?.temporary_home !== true) {
+    throw new Error(
+      "this VM has no /home volume and was not created with a temporary /home: attach a /home volume before starting it",
+    );
+  }
+}
+
+/** Whether the VM's SSH host identity is lost at every stop: it lives on
+ * /home where a stop deletes the instance and its boot disk (Hyperstack,
+ * RunPod), so a VM there without a persistent /home volume gets a new host
+ * key at every start. */
+export function managedVmHostIdentityIsEphemeral(
+  vm: Pick<ComputeVmRow, "provider" | "home_volume_id">,
+): boolean {
+  if (vm.home_volume_id) return false;
+  const capabilities = findManagedComputeProviderCapabilities(vm.provider);
+  return capabilities != null && !capabilities.stoppedVmKeepsBootDisk;
 }
 
 /** ssh options for a port: none for 22. */
@@ -174,6 +211,7 @@ async function resolvedSpecFor(
   pricingModel = vm.effective_pricing_model,
   volume?: ComputeVolumeRow,
 ): Promise<HostSpec> {
+  assertManagedVmHomeKnown(vm, volume);
   const managed = specFor(vm, config, subnetwork, pricingModel, volume);
   return await getComputeProviderAdapter(vm.provider).resolveSpec(
     vm,

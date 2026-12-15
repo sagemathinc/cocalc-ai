@@ -143,6 +143,24 @@ function shortManagedVmId(vmId: string): string {
   return vmId.replaceAll("-", "").slice(0, 8).toLowerCase();
 }
 
+function hostKeyGeneration(value: unknown): number | undefined {
+  const n = Number(value);
+  return value != null && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
+/** The name the VM's host key is pinned under in known_hosts. A VM whose
+ * identity is lost at every stop (no persistent /home) gets one per
+ * instance: its new key is trusted on first use, as a new VM's is, instead
+ * of being refused as a changed key. */
+export function managedVmHostKeyAlias(
+  vmId: string,
+  generation?: number,
+): string {
+  const base = `cocalc-managed-vm-${shortManagedVmId(vmId)}`;
+  const g = hostKeyGeneration(generation);
+  return g == null ? base : `${base}-g${g}`;
+}
+
 function managedVmMarkers(vmId: string) {
   const shortId = shortManagedVmId(vmId);
   return {
@@ -160,6 +178,9 @@ export function updateManagedVmSshConfig(opts: {
   stopped?: boolean;
   /** SSH port at hostname, if not 22 (e.g. a RunPod pod's mapped port) */
   port?: number;
+  /** set for a VM whose SSH host identity does not survive a stop (no
+   * persistent /home): each instance's key is pinned under its own alias */
+  host_key_generation?: number;
 }): { content: string; alias: string } {
   const alias = managedVmAlias(opts.vm_name, opts.vm_id);
   const hostname = opts.hostname.trim().toLowerCase();
@@ -198,7 +219,7 @@ export function updateManagedVmSshConfig(opts: {
   const block = `${markers.start}
 Host ${alias}
 ${stoppedLine}  HostName ${hostname}
-${portLine}  HostKeyAlias cocalc-managed-vm-${shortManagedVmId(opts.vm_id)}
+${portLine}  HostKeyAlias ${managedVmHostKeyAlias(opts.vm_id, opts.host_key_generation)}
   User user
   IdentityFile ~/.ssh/id_ed25519
   IdentitiesOnly yes
@@ -227,7 +248,15 @@ async function syncManagedVmSshConfigImpl(opts: {
   stopped?: boolean;
   /** SSH port at hostname, if not 22 (e.g. a RunPod pod's mapped port) */
   port?: number;
-}): Promise<{ alias: string; changed: boolean; port?: number }> {
+  /** set for a VM whose SSH host identity does not survive a stop (no
+   * persistent /home): each instance's key is pinned under its own alias */
+  host_key_generation?: number;
+}): Promise<{
+  alias: string;
+  changed: boolean;
+  port?: number;
+  host_key_generation?: number;
+}> {
   const sshDir = processPath(".ssh");
   const configPath = processPath(".ssh/config");
   await mkdir(sshDir, { recursive: true, mode: 0o700 });
@@ -240,14 +269,15 @@ async function syncManagedVmSshConfigImpl(opts: {
   // the port written (a project before port support returns none, and the
   // server tells the user to restart it)
   const port = sshConfigPort(opts.port);
+  const host_key_generation = hostKeyGeneration(opts.host_key_generation);
   if (next.content === current) {
-    return { alias: next.alias, changed: false, port };
+    return { alias: next.alias, changed: false, port, host_key_generation };
   }
   const tempPath = `${configPath}.cocalc-vm-${process.pid}-${Date.now()}`;
   await writeFile(tempPath, next.content, { mode: 0o600 });
   await rename(tempPath, configPath);
   await chmod(configPath, 0o600);
-  return { alias: next.alias, changed: true, port };
+  return { alias: next.alias, changed: true, port, host_key_generation };
 }
 
 function sshConfigPort(port: unknown): number | undefined {
@@ -263,7 +293,15 @@ export async function syncManagedVmSshConfig(opts: {
   stopped?: boolean;
   /** SSH port at hostname, if not 22 (e.g. a RunPod pod's mapped port) */
   port?: number;
-}): Promise<{ alias: string; changed: boolean; port?: number }> {
+  /** set for a VM whose SSH host identity does not survive a stop (no
+   * persistent /home): each instance's key is pinned under its own alias */
+  host_key_generation?: number;
+}): Promise<{
+  alias: string;
+  changed: boolean;
+  port?: number;
+  host_key_generation?: number;
+}> {
   const mutation = managedVmSshConfigMutation
     .catch(() => undefined)
     .then(() => syncManagedVmSshConfigImpl(opts));

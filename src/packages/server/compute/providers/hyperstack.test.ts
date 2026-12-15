@@ -266,7 +266,7 @@ describe("capabilities", () => {
       pricingModelChange: "unsupported",
       bootDiskFixedByMachine: true,
       stopBeforeDelete: false,
-      homeVolume: "required",
+      homeVolume: "recommended",
       homeVolumeAttach: "after-create",
       volumeResize: "unsupported",
       stoppedMachineChange: "any-machine-in-region",

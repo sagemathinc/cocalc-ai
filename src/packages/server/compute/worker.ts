@@ -82,6 +82,7 @@ import {
   mountProviderComputeHomeVolume,
   providerComputeSshHost,
   providerComputeSshPort,
+  managedVmHostIdentityIsEphemeral,
   sshPortArgs,
   deleteProviderComputeVm,
   detachNebiusComputeVmForIntentionalStop,
@@ -2191,6 +2192,9 @@ async function syncVmProjectAccess(
           enabled: shouldEnableConfig,
           stopped: !vm.public_ip,
           port: vm.public_ip ? providerComputeSshPort(vm) : undefined,
+          host_key_generation: managedVmHostIdentityIsEphemeral(vm)
+            ? Number(vm.instance_generation ?? 0)
+            : undefined,
         }),
       );
       await updateComputeVmProjectAccessState({

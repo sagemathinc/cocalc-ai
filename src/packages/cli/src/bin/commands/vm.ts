@@ -752,6 +752,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       "--home-volume-funding-version <version>",
       "reviewed independent home-volume funding version",
     )
+    .option(
+      "--temporary-home",
+      "no /home volume where a stop deletes the VM's disk (Hyperstack, RunPod): /home is ERASED every time the VM stops",
+    )
     .option("--gpu-type <type>", "provider GPU type")
     .option("--gpu-count <count>", "number of GPUs")
     .option(
@@ -779,6 +783,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
           throw Error("--home-volume-funding-version requires --home-volume");
         if (opts.homeVolume && opts.homeSizeGb != null)
           throw Error("use only one of --home-volume and --home-size-gb");
+        if (opts.temporaryHome && (opts.homeVolume || opts.homeSizeGb != null))
+          throw Error(
+            "--temporary-home means no /home volume: drop --home-volume/--home-size-gb",
+          );
         if (opts.homeSizeGb != null && fundingSource)
           throw Error(
             "--home-size-gb is for personally funded VMs; create course storage with vm volume create",
@@ -869,6 +877,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
                     ? 80
                     : 20,
             home_volume: homeVolume,
+            ...(opts.temporaryHome ? { temporary_home: true } : {}),
             expected_home_volume_funding_version: opts.homeVolumeFundingVersion,
             ssh_public_key: key.key,
             configure_project_ssh:

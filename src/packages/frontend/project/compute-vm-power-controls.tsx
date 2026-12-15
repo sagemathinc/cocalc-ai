@@ -1,7 +1,11 @@
 import { Button, Popconfirm } from "antd";
 import { CaretRightOutlined, PauseOutlined } from "@ant-design/icons";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
-import { stopKeepsHomeOnlyNote } from "./compute-vm-providers";
+import {
+  stopKeepsHomeOnlyNote,
+  TEMPORARY_HOME_STOP_WARNING,
+  vmHasTemporaryHome,
+} from "./compute-vm-providers";
 
 export default function VmPowerControls({
   vm,
@@ -29,8 +33,10 @@ export default function VmPowerControls({
     <Popconfirm
       title={`Stop ${vm.name}?`}
       description={
-        stopKeepsHomeOnlyNote(vm.provider, homeGb) ??
-        "Compute and Windows license charges stop, but persistent disk charges continue."
+        vmHasTemporaryHome(vm)
+          ? TEMPORARY_HOME_STOP_WARNING
+          : (stopKeepsHomeOnlyNote(vm.provider, homeGb) ??
+            "Compute and Windows license charges stop, but persistent disk charges continue.")
       }
       okText="Stop VM"
       cancelText="Keep running"
