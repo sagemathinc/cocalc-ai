@@ -440,7 +440,7 @@ function MembershipSettingsContent() {
           {!hasSiteLicenseRow ? (
             <Space wrap>
               <Button onClick={() => openSiteLicenseManage()}>
-                Manage site license membership
+                Manage site license and reserved seats
               </Button>
             </Space>
           ) : null}
