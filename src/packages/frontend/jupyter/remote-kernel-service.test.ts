@@ -6,6 +6,8 @@ import {
   supportsRemoteKernels,
   isUnknownRemoteSshHost,
   vmAnswersSsh,
+  vmHostKeyChangedMessage,
+  checkVmSsh,
 } from "./remote-kernel-service";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 
@@ -320,5 +322,30 @@ describe("vmAnswersSsh", () => {
     // never an ssh option
     await expect(vmAnswersSsh("p", "-oProxyCommand=x")).resolves.toBe(false);
     expect(exec).toHaveBeenCalledTimes(3);
+    // a changed host key is told apart from "not reachable yet"
+    exec.mockResolvedValueOnce({
+      exit_code: 255,
+      stdout: "",
+      stderr:
+        "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.",
+    });
+    await expect(checkVmSsh("p", "gpu-test")).resolves.toBe(
+      "host-key-changed",
+    );
+    exec.mockResolvedValueOnce({
+      exit_code: 255,
+      stdout: "",
+      stderr: "Connection timed out",
+    });
+    await expect(checkVmSsh("p", "gpu-test")).resolves.toBe("unreachable");
+  });
+
+  it("names the old host key as known_hosts does: by the VM's host name", () => {
+    expect(
+      vmHostKeyChangedMessage({
+        name: "gpu",
+        public_hostname: "VM-0123.example.com",
+      }),
+    ).toMatch(/ssh-keygen -R vm-0123\.example\.com$/);
   });
 });
