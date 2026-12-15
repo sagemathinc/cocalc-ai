@@ -37,6 +37,20 @@ describe("sb-cloud commands on a VM", () => {
     }
   });
 
+  it("records the VM's id as the writer, never the provider hostname", () => {
+    const id = "227ea2aa-d229-41cb-8830-8f4f35379c5a";
+    expect(
+      sbCloudCommand({ op: "push", role: "home", vmId: id, ...vol }),
+    ).toContain(`SBCLOUD_HOST=vm-${id}`);
+    // (control) without a VM id, sb-cloud keeps its default
+    expect(sbCloudCommand({ op: "push", role: "home", ...vol })).not.toContain(
+      "SBCLOUD_HOST",
+    );
+    expect(() =>
+      sbCloudCommand({ op: "push", role: "home", vmId: "a/b", ...vol }),
+    ).toThrow("invalid VM id");
+  });
+
   it("restores home in place, and checkpoints into a staging directory renamed when complete", () => {
     expect(sbCloudCommand({ op: "pull", role: "home", ...vol })).toMatch(
       /pull --json --progress --to '\/home\/user'$/,

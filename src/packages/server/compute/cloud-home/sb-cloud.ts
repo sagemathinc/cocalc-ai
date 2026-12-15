@@ -71,13 +71,26 @@ function roleDir(role: CloudVolumeRole): string {
 /** The environment of every sb-cloud run for a volume: credentials and the
  * password only as files (never argv or env values), no cached master key
  * on disk, state outside /home. */
+/** sb-cloud records this instead of the machine's hostname (HEAD's host,
+ * bases, snapshots, conflict names; sagebrush-agent #1041): the VM's id,
+ * stable across instances and providers, and nothing identifying a user. */
+export function sbCloudHostId(vmId: string): string {
+  const id = `vm-${vmId}`;
+  if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/.test(id)) {
+    throw new Error("invalid VM id for sb-cloud");
+  }
+  return id;
+}
+
 function envFor(opts: {
   role: CloudVolumeRole;
   bucket: string;
   name: string;
+  vmId?: string;
 }): string {
   const dir = roleDir(opts.role);
   return [
+    ...(opts.vmId ? [`SBCLOUD_HOST=${sbCloudHostId(opts.vmId)}`] : []),
     `HOME=${SB_CLOUD_STATE_HOME}/${opts.role}`,
     `SBCLOUD_CREDS=${dir}/creds`,
     `SBCLOUD_PASSWORD_FILE=${dir}/password`,
@@ -100,6 +113,8 @@ export function sbCloudCommand(opts: {
   role: CloudVolumeRole;
   bucket: string;
   name: string;
+  /** recorded as the writer instead of the hostname */
+  vmId?: string;
 }): string {
   if (opts.role === "base" && opts.op === "push") {
     throw new Error("a course base volume is read-only: never pushed");
