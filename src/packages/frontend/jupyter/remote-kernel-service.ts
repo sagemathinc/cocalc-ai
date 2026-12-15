@@ -1,6 +1,7 @@
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
 import { uuid } from "@cocalc/util/misc";
+import { readProjectDeployPublicKey } from "@cocalc/frontend/project/settings/project-to-project-ssh-service";
 
 export interface RemoteKernelSetup {
   name: string;
@@ -351,9 +352,67 @@ export async function listKernelVms(project_id: string): Promise<ComputeVm[]> {
   const rows = await webapp_client.conat_client.hub.compute.listProjectVms({
     project_id,
   });
+  return (rows ?? []).filter(liveVm);
+}
+
+function liveVm(vm: ComputeVm): boolean {
+  return !vm.deleted_at && vm.state !== "deleted" && vm.state !== "deleting";
+}
+
+/** The signed-in user's VMs that this project can't use yet: connecting one
+ * gives the project SSH access to it. */
+export async function listOtherKernelVms(
+  project_id: string,
+  connected: ComputeVm[],
+): Promise<ComputeVm[]> {
+  const rows = await webapp_client.conat_client.hub.compute.listVms({});
+  const account_id = webapp_client.account_id;
+  const ids = new Set(connected.map((vm) => vm.id));
   return (rows ?? []).filter(
-    (vm) => !vm.deleted_at && vm.state !== "deleted" && vm.state !== "deleting",
+    (vm) =>
+      liveVm(vm) &&
+      !ids.has(vm.id) &&
+      vm.project_id !== project_id &&
+      (!account_id || vm.owner_account_id === account_id),
   );
+}
+
+/** Give this project SSH access to one of the user's VMs (the project's
+ * deploy key is authorized on the VM, and its SSH config gets an entry),
+ * and wait until the project lists it. */
+export async function connectKernelVmToProject(
+  project_id: string,
+  vm: ComputeVm,
+  timeoutMs = 2 * 60_000,
+): Promise<ComputeVm> {
+  let publicKey = await readProjectDeployPublicKey(project_id);
+  if (!publicKey?.trim()) {
+    publicKey = (
+      await webapp_client.conat_client.hub.projects.generateProjectSshKeySecret(
+        { browser_id: webapp_client.browser_id, project_id },
+      )
+    ).public_key;
+  }
+  await webapp_client.conat_client.hub.compute.grantVmProjectAccess({
+    browser_id: webapp_client.browser_id,
+    id_or_name: vm.id,
+    project_id,
+    ssh_public_key: publicKey,
+    idempotency_key: uuid(),
+  });
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const latest = (await listKernelVms(project_id)).find(
+      (row) => row.id === vm.id,
+    );
+    if (latest) return latest;
+    if (Date.now() > deadline) {
+      throw Error(
+        `${vm.name} was connected to this project, but the project doesn't list it yet. Try again in a minute.`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
 }
 
 /** Start a managed VM, keeping its saved auto-stop. */
