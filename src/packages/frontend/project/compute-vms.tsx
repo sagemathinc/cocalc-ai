@@ -189,6 +189,7 @@ function volumeSizeRules(provider: ManagedComputeProviderId) {
 import VmStopAfter from "./compute-vm-stop-after";
 import ComputeFundingSelect from "./compute-funding-select";
 import VmFundingStatus from "./compute-vm-funding-status";
+import VolumeDeleteConfirm from "./compute-volume-delete-confirm";
 import VmPowerControls from "./compute-vm-power-controls";
 import VmShutdownButton from "./compute-vm-shutdown-button";
 import FundingHelp from "./compute-funding-help";
@@ -5245,26 +5246,12 @@ export function ProjectComputeVms({
             <Button size="small" onClick={() => changeVolumeFunding(volume)}>
               Funding
             </Button>
-            <Popconfirm
-              title={`Permanently delete ${volume.name}?`}
-              description={
-                <div style={{ maxWidth: "min(380px, calc(100vw - 48px))" }}>
-                  <Text strong>
-                    All data on this home volume will be permanently lost. No
-                    automatic backup is available.
-                  </Text>
-                  <VolumeFundingStatus volume={volume} />
-                </div>
-              }
-              okText="Delete volume"
-              okButtonProps={{ danger: true }}
+            <VolumeDeleteConfirm
+              name={volume.name}
               disabled={attached}
-              onConfirm={() => deleteVolume(volume)}
-            >
-              <Button danger size="small" disabled={attached}>
-                Delete
-              </Button>
-            </Popconfirm>
+              details={<VolumeFundingStatus volume={volume} />}
+              onDelete={() => void deleteVolume(volume)}
+            />
           </Flex>
         );
       },
