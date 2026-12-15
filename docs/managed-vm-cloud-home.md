@@ -75,7 +75,12 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 
 **Exit codes:**
 - 3 (stale: another writer pushed): alert, never overwrite. With one writer per volume, this shouldn't happen.
-- 5 (HEAD problem): run `repair-head --plan`, log it, then `repair-head` (#1011).
+- 5 (HEAD problem: HEAD missing while snapshots exist, unparseable, or naming an absent snapshot; sagebrush-agent #1027):
+  1. Run `repair-head` (a dry run: exit 0 with `head_found`, `verify`, `rejected[]`, `chosen`, `would_set`) and log its JSON.
+  2. Then run `repair-head --apply`. Exit 3 there means HEAD moved meanwhile: repeat from the dry run.
+  3. "Ambiguous" (exit 1, listing two verified candidates of the same depth): never auto-pick. Ask ops or the owner, then run `repair-head --apply --snapshot ID`.
+  4. The verify step takes about 3–5 min per 20–40 GB (phase "verify" in `--progress`). `--verify=index` is the fast triage.
+  5. A generation going backwards isn't detected yet (#1028).
 - Credentials expired: re-mint and retry.
 
 ## Revocation
