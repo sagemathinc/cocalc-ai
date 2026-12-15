@@ -3,7 +3,10 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { EventEmitter } from "events";
+import { webapp_client } from "@cocalc/frontend/webapp-client";
 import {
+  startVmCopy,
   parseDuBytes,
   parseRsyncProgress,
   remoteDirectory,
@@ -11,7 +14,9 @@ import {
   vmCopyRsyncArgs,
 } from "./vm-copy-service";
 
-jest.mock("@cocalc/frontend/webapp-client", () => ({ webapp_client: {} }));
+jest.mock("@cocalc/frontend/webapp-client", () => ({
+  webapp_client: { project_client: {} },
+}));
 
 describe("copying files between a project and a VM", () => {
   it("copies project files into a folder on the VM with rsync over the VM's alias", () => {
@@ -115,4 +120,24 @@ describe("copying files between a project and a VM", () => {
     expect(remoteDirectory("~/")).toBe("");
     expect(remoteDirectory(" out ")).toBe("out/");
   });
+});
+
+it("ignores progress that arrives after the copy finished", () => {
+  const stream = new EventEmitter();
+  (webapp_client.project_client as any).execStream = () => stream;
+  const progress: number[] = [];
+  const done = jest.fn();
+  startVmCopy({
+    project_id: "p",
+    args: ["-a"],
+    onProgress: (p) => progress.push(p.percent),
+    onDone: done,
+  });
+  stream.emit("stdout", "  1,000  40%   1.00MB/s    0:00:01");
+  stream.emit("done", { exit_code: 0 });
+  // seen live: a late chunk moved the bar back from 100% to 79%
+  stream.emit("stdout", "  2,000  79%   1.00MB/s    0:00:01");
+  expect(progress).toEqual([40]);
+  expect(done).toHaveBeenCalledTimes(1);
+  expect(done).toHaveBeenCalledWith({ ok: true });
 });

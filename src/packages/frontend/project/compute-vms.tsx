@@ -435,10 +435,12 @@ function vmStoredRunningPriceEstimate(
             "The Windows Server license is charged only while this VM is running. It does not accrue while the VM is stopped.",
           ]
         : []),
-      findManagedComputeProviderCapabilities(vm.provider)
-        ?.stoppedVmKeepsBootDisk === false
-        ? "Stopping deletes the server and its boot disk; only the /home volume costs money while the VM is stopped."
-        : "The persistent boot disk continues to cost money while the VM is stopped.",
+      vmHasTemporaryHome(vm)
+        ? "Stopping deletes the server and its temporary /home; a stopped VM costs nothing."
+        : findManagedComputeProviderCapabilities(vm.provider)
+              ?.stoppedVmKeepsBootDisk === false
+          ? "Stopping deletes the server and its boot disk; only the /home volume costs money while the VM is stopped."
+          : "The persistent boot disk continues to cost money while the VM is stopped.",
     ],
   );
 }
@@ -467,7 +469,9 @@ function vmStoredStoppedPriceEstimate(
       ?.stoppedVmKeepsBootDisk === false
   ) {
     return storedPriceEstimate(homeVolume?.metadata?.billing?.rate, [
-      "A stopped VM keeps only its /home volume; the server and its boot disk are deleted.",
+      vmHasTemporaryHome(vm)
+        ? "A stopped VM keeps nothing: the server and its temporary /home are deleted."
+        : "A stopped VM keeps only its /home volume; the server and its boot disk are deleted.",
     ]);
   }
   return storedPriceEstimate(vm.metadata?.billing?.stopped_rate, [
@@ -1145,7 +1149,9 @@ export function VmCreateModal({
                             ? `new ${confirmedDraft.new_home_volume_size_gb} GB persistent volume`
                             : confirmedDraft.home_volume
                               ? `persistent volume ${confirmedDraft.home_volume}`
-                              : "boot disk"}
+                              : confirmedDraft.temporary_home
+                                ? "temporary (erased at every stop)"
+                                : "boot disk"}
                         </Text>
                         <Text type="secondary">
                           The boot disk size cannot currently be changed after
@@ -2963,7 +2969,9 @@ export function VmMachineTypeModal({
         description={
           keepsBootDisk
             ? "The persistent boot disk contains the VM's data and is tied to this location. Changing location requires a separate disk-migration workflow."
-            : "Its /home volume is tied to this location. The next start creates a new server of the chosen type with a fresh system disk and attaches /home."
+            : vmHasTemporaryHome(vm)
+              ? "It has a temporary /home: the next start creates a new server of the chosen type with a fresh system disk and an empty /home."
+              : "Its /home volume is tied to this location. The next start creates a new server of the chosen type with a fresh system disk and attaches /home."
         }
         style={{ marginBottom: 16 }}
       />
@@ -4583,7 +4591,9 @@ export function ProjectComputeVms({
             )}
             {stopDeletesServer(vm) && state === "stopped" && (
               <Text type="secondary" style={{ fontSize: 12 }}>
-                Server deleted; /home kept
+                {vmHasTemporaryHome(vm)
+                  ? "Server and its temporary /home deleted"
+                  : "Server deleted; /home kept"}
               </Text>
             )}
             {vm.provider_observation_error &&

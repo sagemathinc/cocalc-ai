@@ -202,7 +202,10 @@ export function startVmCopy(opts: {
   onProgress: (progress: RsyncProgress) => void;
   onDone: (result: { ok: boolean; error?: string }) => void;
 }): () => void {
+  // stopped: the caller stopped listening; finished: the copy ended (a
+  // late progress chunk must not move the bar back from 100%)
   let stopped = false;
+  let finished = false;
   let output = "";
   let stderr = "";
   const stream = webapp_client.project_client.execStream({
@@ -214,7 +217,7 @@ export function startVmCopy(opts: {
     err_on_exit: false,
   } as any);
   stream.on("stdout", (data: string) => {
-    if (stopped) return;
+    if (stopped || finished) return;
     // progress2 rewrites one line with carriage returns: keep the tail
     output = (output + data).slice(-4000);
     const progress = parseRsyncProgress(output);
@@ -224,7 +227,8 @@ export function startVmCopy(opts: {
     stderr = (stderr + data).slice(-4000);
   });
   stream.on("done", (result: any) => {
-    if (stopped) return;
+    if (stopped || finished) return;
+    finished = true;
     const code = Number(result?.exit_code ?? 0);
     opts.onDone(
       code === 0
@@ -238,7 +242,8 @@ export function startVmCopy(opts: {
     );
   });
   stream.on("error", (err: any) => {
-    if (stopped) return;
+    if (stopped || finished) return;
+    finished = true;
     opts.onDone({ ok: false, error: `${err?.message ?? err}` });
   });
   return () => {
