@@ -238,3 +238,31 @@ describe("cloud /home rules", () => {
     ).toEqual({ push: false, reason: "stale" });
   });
 });
+
+describe("sb-cloud progress (sagebrush-agent #1012)", () => {
+  it("keeps the latest progress line, skips other output, and carries a partial line over", () => {
+    const { parseSbCloudProgress, describeSbCloudProgress } =
+      jest.requireActual("./sb-cloud");
+    const chunk =
+      '{"phase":"plan"}\nwarning: something\n{"phase":"restore","files_done":10,"bytes_done":3100000000,"bytes_total":30000000000,"bytes_per_second":170000000}\n{"phase":"rest';
+    const { latest, rest } = parseSbCloudProgress(chunk);
+    expect(latest).toMatchObject({
+      phase: "restore",
+      bytes_done: 3100000000,
+      done: false,
+    });
+    expect(rest).toBe('{"phase":"rest');
+    expect(describeSbCloudProgress("Restoring /home", latest)).toBe(
+      "Restoring /home: 3.1 GB of 30.0 GB, 170 MB/s",
+    );
+    const final = parseSbCloudProgress(
+      rest +
+        'ore","end":true}\n{"phase":"done","exit_code":0,"head":{"generation":9,"snapshot":"ab"}}\n',
+    ).latest;
+    expect(final).toMatchObject({
+      done: true,
+      exit_code: 0,
+      head: { generation: 9 },
+    });
+  });
+});

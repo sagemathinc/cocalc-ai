@@ -194,3 +194,64 @@ export function pushConfirmed(
     previousGeneration == null || outcome.head.generation > previousGeneration
   );
 }
+
+export type SbCloudProgress = {
+  phase: string;
+  files_done?: number;
+  files_total?: number;
+  bytes_done?: number;
+  bytes_total?: number;
+  bytes_per_second?: number;
+  /** this phase ended */
+  end?: boolean;
+  /** the final line */
+  done?: boolean;
+  exit_code?: number;
+  head?: { generation?: number; snapshot?: string };
+};
+
+/** The latest progress from `--progress` JSON lines on stderr
+ * (sagebrush-agent #1012). Non-JSON lines (warnings) are ignored; a
+ * partial last line is left for the next chunk. Returns the rest to keep. */
+export function parseSbCloudProgress(buffer: string): {
+  latest?: SbCloudProgress;
+  rest: string;
+} {
+  const lines = buffer.split("\n");
+  const rest = lines.pop() ?? "";
+  let latest: SbCloudProgress | undefined;
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t.startsWith("{")) continue;
+    try {
+      const j = JSON.parse(t);
+      if (typeof j?.phase !== "string") continue;
+      latest = {
+        ...j,
+        done: j.phase === "done",
+      };
+    } catch {
+      // not a progress line
+    }
+  }
+  return { latest, rest };
+}
+
+/** "Restoring /home: 3.1 of 30 GB, 170 MB/s" style text for the VM status. */
+export function describeSbCloudProgress(
+  what: string,
+  p: SbCloudProgress,
+): string {
+  const gb = (n: number) =>
+    n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.round(n / 1e6)} MB`;
+  const parts = [what];
+  if (p.bytes_done != null) {
+    parts.push(
+      p.bytes_total != null
+        ? `${gb(p.bytes_done)} of ${gb(p.bytes_total)}`
+        : gb(p.bytes_done),
+    );
+  }
+  if (p.bytes_per_second) parts.push(`${gb(p.bytes_per_second)}/s`);
+  return parts.length > 1 ? `${parts[0]}: ${parts.slice(1).join(", ")}` : what;
+}
