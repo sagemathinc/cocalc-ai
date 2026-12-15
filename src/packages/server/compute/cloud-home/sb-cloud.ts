@@ -1,0 +1,196 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// sb-cloud on a managed VM: the commands the worker runs over SSH, and how
+// their results are read. A VM with a cloud /home keeps it in R2 (one
+// sb-cloud volume per role) and its own disk is a working copy: restored at
+// start, pushed on a timer and before the server is deleted.
+//
+// Contract: sagemathinc/sagebrush-agent cloud/README.md (@sagebrush-cloud-cli).
+// Safety rules (agreed with @sagebrush-gpu3, Dec 15 2026):
+// - the worker never passes --force (a push from a folder without a
+//   completed pull has no base and exits 3 instead of overwriting HEAD);
+// - a volume is never pushed before its own pull exited 0;
+// - a commit is confirmed by its HEAD, not only by exit 0.
+
+export type CloudVolumeRole = "home" | "ckpt" | "base";
+
+/** Where each role lives on the VM, relative to the user's home. */
+export const CLOUD_VOLUME_MOUNT: Record<CloudVolumeRole, string> = {
+  home: "",
+  ckpt: "ckpt",
+  base: "models/base",
+};
+
+/** Secrets and state on the VM: tmpfs (never the synced /home), state in
+ * a directory of its own (HOME for sb-cloud). */
+export const SB_CLOUD_RUN_DIR = "/run/sb-cloud";
+export const SB_CLOUD_STATE_HOME = "/var/lib/sb-cloud";
+export const SB_CLOUD_BIN = "/usr/local/bin/sb-cloud";
+
+/** Never pushed: caches that are large and rebuilt on demand. */
+export const SB_CLOUD_DEFAULT_EXCLUDES = [
+  ".cache/pip",
+  ".cache/uv",
+  ".cache/huggingface",
+  ".local/share/uv",
+];
+
+export const SB_CLOUD_EXIT = {
+  ok: 0,
+  error: 1,
+  usage: 2,
+  /** someone else pushed: never overwrite, alert */
+  stale: 3,
+  /** both changed (sync only) */
+  bothChanged: 4,
+  /** HEAD problem: repair-head --plan, then repair-head (#1011) */
+  headProblem: 5,
+} as const;
+
+function safeName(name: string): string {
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) {
+    throw new Error("invalid sb-cloud volume name");
+  }
+  return name;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function roleDir(role: CloudVolumeRole): string {
+  return `${SB_CLOUD_RUN_DIR}/${role}`;
+}
+
+/** The environment of every sb-cloud run for a volume: credentials and the
+ * password only as files (never argv or env values), no cached master key
+ * on disk, state outside /home. */
+function envFor(opts: {
+  role: CloudVolumeRole;
+  bucket: string;
+  name: string;
+}): string {
+  const dir = roleDir(opts.role);
+  return [
+    `HOME=${SB_CLOUD_STATE_HOME}/${opts.role}`,
+    `SBCLOUD_CREDS=${dir}/creds`,
+    `SBCLOUD_PASSWORD_FILE=${dir}/password`,
+    `SBCLOUD_BUCKET=${shellQuote(opts.bucket)}`,
+    `SBCLOUD_NAME=${shellQuote(safeName(opts.name))}`,
+    "SBCLOUD_NO_KEY_CACHE=1",
+  ].join(" ");
+}
+
+/** The VM-side directory a role restores into or pushes from. */
+export function cloudVolumePath(role: CloudVolumeRole, staging = false) {
+  const rel = CLOUD_VOLUME_MOUNT[role];
+  if (role === "ckpt" && staging) return "/home/user/.ckpt-restoring";
+  return rel ? `/home/user/${rel}` : "/home/user";
+}
+
+/** The shell command (run as the VM user) for one sb-cloud operation. */
+export function sbCloudCommand(opts: {
+  op: "init" | "pull" | "push" | "status";
+  role: CloudVolumeRole;
+  bucket: string;
+  name: string;
+}): string {
+  if (opts.role === "base" && opts.op === "push") {
+    throw new Error("a course base volume is read-only: never pushed");
+  }
+  const env = envFor(opts);
+  const flags = ["--json", "--progress"];
+  let args: string[];
+  switch (opts.op) {
+    case "init":
+      args = ["init", "--json"];
+      break;
+    case "pull":
+      // ckpt restores into a staging directory, renamed when complete, so
+      // a trainer never writes into (or rotates away) a half-restored tree
+      args = [
+        "pull",
+        ...flags,
+        "--to",
+        shellQuote(cloudVolumePath(opts.role, opts.role === "ckpt")),
+      ];
+      break;
+    case "push":
+      args = [
+        "push",
+        ...flags,
+        "--exclude-file",
+        `${SB_CLOUD_STATE_HOME}/excludes`,
+        shellQuote(cloudVolumePath(opts.role)),
+      ];
+      break;
+    case "status":
+      args = ["status", "--json", shellQuote(cloudVolumePath(opts.role))];
+      break;
+  }
+  return `env ${env} ${SB_CLOUD_BIN} ${args.join(" ")}`;
+}
+
+/** After a successful ckpt pull: the staging directory becomes ~/ckpt. */
+export function finishCkptRestoreCommand(): string {
+  const staging = cloudVolumePath("ckpt", true);
+  const live = cloudVolumePath("ckpt");
+  return `test ! -e ${live} && mv ${staging} ${live}`;
+}
+
+export type SbCloudOutcome =
+  | { kind: "ok"; head?: { generation?: number; snapshot?: string } }
+  | { kind: "stale"; found?: { generation?: number; snapshot?: string } }
+  | { kind: "head-problem" }
+  | { kind: "credentials-expired" }
+  | { kind: "error"; message: string };
+
+/** What an sb-cloud run's exit code and --json stdout mean for the worker. */
+export function classifySbCloudResult(result: {
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+}): SbCloudOutcome {
+  let json: any;
+  try {
+    json = JSON.parse(result.stdout.trim().split("\n").pop() || "{}");
+  } catch {
+    json = {};
+  }
+  const head = json?.head
+    ? {
+        generation: json.head.generation,
+        snapshot: json.head.snapshot,
+      }
+    : undefined;
+  switch (result.exit_code) {
+    case SB_CLOUD_EXIT.ok:
+      return { kind: "ok", head };
+    case SB_CLOUD_EXIT.stale:
+      return { kind: "stale", found: head };
+    case SB_CLOUD_EXIT.headProblem:
+      return { kind: "head-problem" };
+  }
+  const message = (result.stderr || result.stdout || "sb-cloud failed")
+    .trim()
+    .slice(-2000);
+  if (/expired/i.test(message) && /credential|token/i.test(message)) {
+    return { kind: "credentials-expired" };
+  }
+  return { kind: "error", message };
+}
+
+/** A push is confirmed only if it reports a HEAD newer than the one the
+ * VM restored from (or pushed last). */
+export function pushConfirmed(
+  outcome: SbCloudOutcome,
+  previousGeneration: number | undefined,
+): boolean {
+  if (outcome.kind !== "ok" || outcome.head?.generation == null) return false;
+  return (
+    previousGeneration == null || outcome.head.generation > previousGeneration
+  );
+}

@@ -1,0 +1,240 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+import {
+  classifySbCloudResult,
+  finishCkptRestoreCommand,
+  pushConfirmed,
+  sbCloudCommand,
+} from "./sb-cloud";
+import {
+  cloudHomeBlocker,
+  cloudHomeReady,
+  MAX_PUSH_SKIP_MS,
+  nextRestore,
+  PUSH_INTERVAL_MS,
+  STOP_PUSH_BUDGET_MS,
+  stopDecision,
+  timerPushDecision,
+  type CloudVolumeState,
+} from "./policy";
+
+const vol = { bucket: "cocalc-home", name: "vol-1" };
+
+describe("sb-cloud commands on a VM", () => {
+  it("pass secrets only as files, keep state off /home, and never use --force", () => {
+    for (const op of ["init", "pull", "push", "status"] as const) {
+      const cmd = sbCloudCommand({ op, role: "home", ...vol });
+      expect(cmd).toContain("SBCLOUD_CREDS=/run/sb-cloud/home/creds");
+      expect(cmd).toContain(
+        "SBCLOUD_PASSWORD_FILE=/run/sb-cloud/home/password",
+      );
+      expect(cmd).toContain("SBCLOUD_NO_KEY_CACHE=1");
+      expect(cmd).toContain("HOME=/var/lib/sb-cloud/home");
+      expect(cmd).not.toContain("--force");
+    }
+  });
+
+  it("restores home in place, and checkpoints into a staging directory renamed when complete", () => {
+    expect(sbCloudCommand({ op: "pull", role: "home", ...vol })).toMatch(
+      /pull --json --progress --to '\/home\/user'$/,
+    );
+    expect(sbCloudCommand({ op: "pull", role: "ckpt", ...vol })).toMatch(
+      /--to '\/home\/user\/.ckpt-restoring'$/,
+    );
+    expect(finishCkptRestoreCommand()).toBe(
+      "test ! -e /home/user/ckpt && mv /home/user/.ckpt-restoring /home/user/ckpt",
+    );
+    // pushes exclude caches and push the live directory
+    expect(sbCloudCommand({ op: "push", role: "ckpt", ...vol })).toMatch(
+      /push --json --progress --exclude-file \/var\/lib\/sb-cloud\/excludes '\/home\/user\/ckpt'$/,
+    );
+  });
+
+  it("never pushes a course's read-only base volume, and rejects odd names", () => {
+    expect(() => sbCloudCommand({ op: "push", role: "base", ...vol })).toThrow(
+      "read-only",
+    );
+    expect(() =>
+      sbCloudCommand({
+        op: "pull",
+        role: "home",
+        bucket: "b",
+        name: "x; rm -rf /",
+      }),
+    ).toThrow("invalid sb-cloud volume name");
+  });
+
+  it("reads results by exit code and confirms a commit by its HEAD", () => {
+    const ok = classifySbCloudResult({
+      exit_code: 0,
+      stdout: '{"head":{"generation":8,"snapshot":"ab12"}}',
+      stderr: "",
+    });
+    expect(ok).toEqual({
+      kind: "ok",
+      head: { generation: 8, snapshot: "ab12" },
+    });
+    expect(pushConfirmed(ok, 7)).toBe(true);
+    // exit 0 without a newer HEAD is not a confirmed commit
+    expect(pushConfirmed(ok, 8)).toBe(false);
+    expect(
+      pushConfirmed(
+        classifySbCloudResult({ exit_code: 0, stdout: "{}", stderr: "" }),
+        7,
+      ),
+    ).toBe(false);
+    expect(
+      classifySbCloudResult({
+        exit_code: 3,
+        stdout: '{"head":{"generation":9,"snapshot":"cd34"}}',
+        stderr: "stale",
+      }),
+    ).toEqual({ kind: "stale", found: { generation: 9, snapshot: "cd34" } });
+    expect(
+      classifySbCloudResult({ exit_code: 5, stdout: "", stderr: "" }).kind,
+    ).toBe("head-problem");
+    expect(
+      classifySbCloudResult({
+        exit_code: 1,
+        stdout: "",
+        stderr: "error: the R2 credentials expired",
+      }).kind,
+    ).toBe("credentials-expired");
+  });
+});
+
+describe("cloud /home rules", () => {
+  const now = 10 * 60 * 60_000;
+  const home = (extra: Partial<CloudVolumeState> = {}): CloudVolumeState => ({
+    role: "home",
+    restored: true,
+    generation: 3,
+    lastPushAt: now - PUSH_INTERVAL_MS,
+    ...extra,
+  });
+
+  it("restores home first, then checkpoints, and is ready only once home is restored", () => {
+    const vols: CloudVolumeState[] = [
+      { role: "ckpt", restored: false },
+      { role: "home", restored: false },
+    ];
+    expect(nextRestore(vols)).toBe("home");
+    expect(cloudHomeReady(vols)).toBe(false);
+    vols[1].restored = true;
+    expect(nextRestore(vols)).toBe("ckpt");
+    // ready while checkpoints still restore
+    expect(cloudHomeReady(vols)).toBe(true);
+  });
+
+  it("never becomes ready with an empty /home after a failed restore", () => {
+    const vols: CloudVolumeState[] = [
+      { role: "home", restored: false, restoreFailed: "network unreachable" },
+    ];
+    expect(cloudHomeReady(vols)).toBe(false);
+    expect(cloudHomeBlocker(vols)).toBe(
+      "restoring /home failed: network unreachable",
+    );
+    expect(nextRestore(vols)).toBeUndefined();
+  });
+
+  it("never pushes a volume before its own restore completed", () => {
+    expect(
+      timerPushDecision(
+        { role: "ckpt", restored: false },
+        { now, checkpointBeingWritten: false },
+      ),
+    ).toEqual({ push: false, reason: "not-restored" });
+    expect(
+      timerPushDecision(home(), { now, checkpointBeingWritten: false }),
+    ).toEqual({
+      push: true,
+    });
+    expect(
+      timerPushDecision(
+        { role: "base", restored: true },
+        { now, checkpointBeingWritten: false },
+      ),
+    ).toEqual({ push: false, reason: "read-only" });
+  });
+
+  it("skips timer pushes while a checkpoint is written, but at most an hour", () => {
+    expect(
+      timerPushDecision(home({ skippingSince: now - 10 * 60_000 }), {
+        now,
+        checkpointBeingWritten: true,
+      }),
+    ).toEqual({ push: false, reason: "checkpoint" });
+    expect(
+      timerPushDecision(home({ skippingSince: now - MAX_PUSH_SKIP_MS }), {
+        now,
+        checkpointBeingWritten: true,
+      }),
+    ).toEqual({ push: true, forced: true });
+    expect(
+      timerPushDecision(home({ lastPushAt: now - 60_000 }), {
+        now,
+        checkpointBeingWritten: false,
+      }),
+    ).toEqual({ push: false, reason: "not-due" });
+  });
+
+  it("deletes the server at stop only after every read-write volume is saved", () => {
+    const vols = [
+      home(),
+      { role: "ckpt" as const, restored: true },
+      { role: "base" as const, restored: true },
+    ];
+    const at = { now, stopRequestedAt: now };
+    expect(stopDecision(vols, { ...at, pushedForStop: new Set() })).toEqual({
+      action: "push",
+      roles: ["home", "ckpt"],
+    });
+    expect(
+      stopDecision(vols, { ...at, pushedForStop: new Set(["home"]) }),
+    ).toEqual({ action: "push", roles: ["ckpt"] });
+    expect(
+      stopDecision(vols, { ...at, pushedForStop: new Set(["home", "ckpt"]) }),
+    ).toEqual({ action: "delete" });
+  });
+
+  it("never times out into a delete: after 30 minutes it asks the owner", () => {
+    const vols = [home()];
+    const decision = stopDecision(vols, {
+      now,
+      stopRequestedAt: now - STOP_PUSH_BUDGET_MS,
+      pushedForStop: new Set(),
+    });
+    expect(decision.action).toBe("wait-owner");
+    // only the owner's explicit choice deletes unsaved changes
+    expect(
+      stopDecision(vols, {
+        now,
+        stopRequestedAt: now - STOP_PUSH_BUDGET_MS,
+        pushedForStop: new Set(),
+        ownerAcceptedLoss: true,
+      }),
+    ).toEqual({ action: "delete" });
+  });
+
+  it("stops and asks the owner when someone else saved the volume meanwhile", () => {
+    expect(
+      stopDecision([home({ stale: true })], {
+        now,
+        stopRequestedAt: now,
+        pushedForStop: new Set(),
+      }),
+    ).toMatchObject({
+      action: "wait-owner",
+      reason: expect.stringContaining("home"),
+    });
+    expect(
+      timerPushDecision(home({ stale: true }), {
+        now,
+        checkpointBeingWritten: false,
+      }),
+    ).toEqual({ push: false, reason: "stale" });
+  });
+});
