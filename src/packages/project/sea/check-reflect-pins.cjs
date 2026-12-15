@@ -22,8 +22,8 @@ function imageMismatches(pins, image) {
   const problems = [];
   const wanted = { ...pins.jupyter, ...pins["pytorch-cu128"] };
   for (const [name, version] of Object.entries(wanted)) {
-    // NumPy comes with the image's PyTorch; Reflect pins it only for a
-    // fresh PyTorch install, and doesn't reuse or check it
+    // NumPy needn't match: when it differs (RunPod's image has 2.1.2),
+    // Reflect installs just its pinned NumPy into the environment (seconds)
     if (name === "numpy") continue;
     const actual =
       name === "torch" ? `${have.torch ?? ""}`.split("+")[0] : have[name];
