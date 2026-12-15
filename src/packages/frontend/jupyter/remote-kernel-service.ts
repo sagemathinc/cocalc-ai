@@ -372,8 +372,18 @@ export async function vmAnswersSsh(
   project_id: string,
   alias: string,
 ): Promise<boolean> {
+  return (await checkVmSsh(project_id, alias)) === "ok";
+}
+
+/** Like vmAnswersSsh, but tells a VM that isn't reachable yet (worth
+ * waiting for) from one whose SSH host key changed (waiting won't help:
+ * the project refuses it, as it should, until the old key is removed). */
+export async function checkVmSsh(
+  project_id: string,
+  alias: string,
+): Promise<"ok" | "unreachable" | "host-key-changed"> {
   if (!alias || alias.startsWith("-") || /[\s\x00-\x1f]/.test(alias))
-    return false;
+    return "unreachable";
   try {
     const result = await webapp_client.project_client.exec({
       project_id,
@@ -383,10 +393,21 @@ export async function vmAnswersSsh(
       timeout: 30,
       err_on_exit: false,
     });
-    return result.exit_code === 0;
+    if (result.exit_code === 0) return "ok";
+    return /REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed/.test(
+      `${result.stderr ?? ""}`,
+    )
+      ? "host-key-changed"
+      : "unreachable";
   } catch {
-    return false;
+    return "unreachable";
   }
+}
+
+/** The text for a VM whose SSH host key changed. */
+export function vmHostKeyChangedMessage(vm: Pick<ComputeVm, "id" | "name">) {
+  const alias = `cocalc-managed-vm-${vm.id.replace(/-/g, "").slice(0, 8)}`;
+  return `The SSH host key of ${vm.name} changed, so this project refuses to connect to it (this protects you from connecting to the wrong server). If you know why it changed, remove the old key in a terminal with: ssh-keygen -R ${alias}`;
 }
 
 /** The SSH alias the project's managed config gives a VM. */

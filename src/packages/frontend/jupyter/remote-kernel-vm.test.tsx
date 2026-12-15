@@ -11,7 +11,7 @@ import {
   listKernelVms,
   listRemoteKernelTargets,
   startKernelVm,
-  vmAnswersSsh,
+  checkVmSsh,
 } from "./remote-kernel-service";
 
 jest.mock("./remote-kernel-service", () => ({
@@ -19,7 +19,7 @@ jest.mock("./remote-kernel-service", () => ({
   listKernelVms: jest.fn(),
   listRemoteKernelTargets: jest.fn(),
   startKernelVm: jest.fn(),
-  vmAnswersSsh: jest.fn(),
+  checkVmSsh: jest.fn(),
 }));
 const mockOpenHostsPage = jest.fn();
 const mockStopVm = jest.fn(async () => undefined);
@@ -81,7 +81,7 @@ beforeAll(() => {
 beforeEach(() => {
   jest.clearAllMocks();
   (listRemoteKernelTargets as jest.Mock).mockResolvedValue(targets);
-  (vmAnswersSsh as jest.Mock).mockResolvedValue(true);
+  (checkVmSsh as jest.Mock).mockResolvedValue("ok");
 });
 
 it("finds the VM behind a remote kernel by its managed SSH alias", () => {
@@ -541,7 +541,7 @@ describe("the run gate", () => {
       let first: boolean | undefined;
       void run().then((r) => (first = r));
       // the project's SSH entry still points nowhere for a while
-      (vmAnswersSsh as jest.Mock).mockResolvedValue(false);
+      (checkVmSsh as jest.Mock).mockResolvedValue("unreachable");
       (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
       await act(async () => {
         jest.advanceTimersByTime(6_000);
@@ -557,8 +557,8 @@ describe("the run gate", () => {
       });
       expect(first).toBeUndefined();
       expect(second).toBeUndefined();
-      expect(vmAnswersSsh).toHaveBeenCalledWith("p", "hs2");
-      (vmAnswersSsh as jest.Mock).mockResolvedValue(true);
+      expect(checkVmSsh).toHaveBeenCalledWith("p", "hs2");
+      (checkVmSsh as jest.Mock).mockResolvedValue("ok");
       await act(async () => {
         jest.advanceTimersByTime(6_000);
       });
@@ -635,6 +635,32 @@ describe("the run gate", () => {
     await waitFor(() => expect(startKernelVm).toHaveBeenCalled());
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(screen.queryByRole("dialog", { name: "hs2 is stopped" })).toBeNull();
+  });
+
+  it("does not wait out a changed SSH host key: it says so and drops the run", async () => {
+    jest.useFakeTimers();
+    try {
+      const { actions, run } = gated({
+        ...vm("starting"),
+        desired_state: "running",
+      });
+      await screen.findByText(/VM starting/);
+      let result: boolean | undefined;
+      void run().then((r) => (result = r));
+      (checkVmSsh as jest.Mock).mockResolvedValue("host-key-changed");
+      (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+      await act(async () => {
+        jest.advanceTimersByTime(6_000);
+      });
+      await waitFor(() => expect(result).toBe(false));
+      expect(actions.set_kernel_error).toHaveBeenCalledWith(
+        expect.stringContaining("SSH host key of hs2 changed"),
+      );
+      // one check, not four minutes of them
+      expect(checkVmSsh).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("explains a failed run when the VM turns out to have stopped", async () => {

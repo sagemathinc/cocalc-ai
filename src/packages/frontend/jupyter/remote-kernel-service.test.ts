@@ -6,6 +6,7 @@ import {
   supportsRemoteKernels,
   isUnknownRemoteSshHost,
   vmAnswersSsh,
+  checkVmSsh,
 } from "./remote-kernel-service";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 
@@ -320,5 +321,21 @@ describe("vmAnswersSsh", () => {
     // never an ssh option
     await expect(vmAnswersSsh("p", "-oProxyCommand=x")).resolves.toBe(false);
     expect(exec).toHaveBeenCalledTimes(3);
+    // a changed host key is told apart from "not reachable yet"
+    exec.mockResolvedValueOnce({
+      exit_code: 255,
+      stdout: "",
+      stderr:
+        "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.",
+    });
+    await expect(checkVmSsh("p", "runpod-test")).resolves.toBe(
+      "host-key-changed",
+    );
+    exec.mockResolvedValueOnce({
+      exit_code: 255,
+      stdout: "",
+      stderr: "Connection timed out",
+    });
+    await expect(checkVmSsh("p", "runpod-test")).resolves.toBe("unreachable");
   });
 });
