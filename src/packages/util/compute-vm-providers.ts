@@ -239,7 +239,8 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     stopKeepsInstance: false,
     pricingModelChange: "unsupported",
     machineTypeChange: "replace-instance",
-    bootDiskFixedByMachine: false,
+    // every pod gets its machine's container disk (scratch, gone on stop)
+    bootDiskFixedByMachine: true,
     stopBeforeDelete: false,
     sshKeySync: "ssh",
     provisionalInstanceIds: false,

@@ -890,7 +890,7 @@ const COMPUTE_MACHINE_CATALOGS: Record<
         ram_gb: machine.ram_gb,
         gpu_type: machine.gpu_type,
         gpu_count: machine.gpu_count,
-        // the container disk; the generic minimum applies
+        // the container disk (bootDiskFixedByMachine)
         minimum_boot_disk_gb: machine.disk_gb,
         provider_spec: { runpod: machine.runpod },
       };
