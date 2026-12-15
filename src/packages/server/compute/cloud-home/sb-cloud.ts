@@ -30,7 +30,10 @@ export const SB_CLOUD_RUN_DIR = "/run/sb-cloud";
 export const SB_CLOUD_STATE_HOME = "/var/lib/sb-cloud";
 export const SB_CLOUD_BIN = "/usr/local/bin/sb-cloud";
 
-/** Never pushed: caches that are large and rebuilt on demand. */
+/** Never to be pushed: caches that are large and rebuilt on demand. sb-cloud
+ * (main 8d41f089) has no exclude option yet, so the VM keeps them off /home:
+ * the bootstrap points UV_CACHE_DIR, PIP_CACHE_DIR (and HF_HOME) at local
+ * disk. Kept here for when sb-cloud gains excludes. */
 export const SB_CLOUD_DEFAULT_EXCLUDES = [
   ".cache/pip",
   ".cache/uv",
@@ -119,13 +122,9 @@ export function sbCloudCommand(opts: {
       ];
       break;
     case "push":
-      args = [
-        "push",
-        ...flags,
-        "--exclude-file",
-        `${SB_CLOUD_STATE_HOME}/excludes`,
-        shellQuote(cloudVolumePath(opts.role)),
-      ];
+      // (sb-cloud has no excludes yet: caches are kept off /home instead,
+      // see SB_CLOUD_DEFAULT_EXCLUDES)
+      args = ["push", ...flags, shellQuote(cloudVolumePath(opts.role))];
       break;
     case "status":
       args = ["status", "--json", shellQuote(cloudVolumePath(opts.role))];

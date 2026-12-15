@@ -47,9 +47,9 @@ describe("sb-cloud commands on a VM", () => {
     expect(finishCkptRestoreCommand()).toBe(
       "test ! -e /home/user/ckpt && mv /home/user/.ckpt-restoring /home/user/ckpt",
     );
-    // pushes exclude caches and push the live directory
+    // pushes push the live directory
     expect(sbCloudCommand({ op: "push", role: "ckpt", ...vol })).toMatch(
-      /push --json --progress --exclude-file \/var\/lib\/sb-cloud\/excludes '\/home\/user\/ckpt'$/,
+      /push --json --progress '\/home\/user\/ckpt'$/,
     );
   });
 
