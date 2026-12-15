@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { notifyReservedSeatBestEffort } from "./reserved-seat-notice";
 import dayjs from "dayjs";
 import { assertProjectCollaboratorAccessAllowRemote } from "@cocalc/server/conat/project-remote-access";
 
@@ -2740,7 +2741,9 @@ export async function assignMembershipPackageSeat(
   },
   client?: PoolClient,
 ): Promise<MembershipPackageAssignment> {
-  return await withPackageOwnerWriteFence({
+  // set when this call reserves a new team seat by email (no account)
+  let reservedTeamSeat: { membership_class?: string | null } | undefined;
+  const result = await withPackageOwnerWriteFence({
     package_id,
     action: "assign membership package seat",
     recipient_account_id: account_id?.trim() || undefined,
@@ -2950,10 +2953,26 @@ export async function assignMembershipPackageSeat(
           assignment,
           client: dbClient,
         });
+      } else if (pkg.kind === "team" && normalizedEmailAddress) {
+        reservedTeamSeat = { membership_class: pkg.membership_class };
       }
       return assignment;
     },
   });
+  // After the write fence, and never awaited: the seat is reserved either
+  // way, and the assignment's response must not depend on (or reveal) whether
+  // the address belongs to an account.  Skipped inside a caller's own
+  // transaction, which might still roll back.
+  if (reservedTeamSeat && result.email_address && client == null) {
+    void notifyReservedSeatBestEffort({
+      package_id,
+      assignment_id: result.id,
+      email_address: result.email_address,
+      membership_class: reservedTeamSeat.membership_class,
+      assigned_by_account_id,
+    });
+  }
+  return result;
 }
 
 export async function revokeMembershipPackageSeat(
