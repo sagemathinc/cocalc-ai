@@ -33,6 +33,7 @@ import { jupyterSockets, type JupyterSockets } from "../zmq";
 import {
   isReflectLauncher,
   stopReflectLauncher,
+  stopReflectLauncherInBackground,
   trackKernelShutdown,
   waitForKernelShutdown,
 } from "./remote-launcher";
@@ -692,6 +693,17 @@ export class JupyterKernel
     const pid = this.pid();
     dbg(`pid=${pid}, signal=${signal}`);
     if (!pid) {
+      return;
+    }
+    if (
+      (signal === "SIGKILL" || signal === "SIGTERM") &&
+      this._kernel != null &&
+      isReflectLauncher(this._kernel)
+    ) {
+      // a halt or restart of a remote kernel: stop it, don't kill it (see
+      // stopReflectLauncherInBackground)
+      stopReflectLauncherInBackground(this._path, this._kernel, killKernel);
+      this.clear_execute_code_queue();
       return;
     }
     try {
