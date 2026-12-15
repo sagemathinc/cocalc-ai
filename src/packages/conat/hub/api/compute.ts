@@ -289,6 +289,9 @@ export interface ComputeCatalog {
   sponsored_home_volumes?: boolean;
   providers: ManagedComputeProviderId[];
   provider_catalogs: Partial<Record<ManagedComputeProviderId, HostCatalog>>;
+  /** Providers whose catalog failed to load (e.g. a rejected API key): they
+   * are left out of providers, and the others still work. */
+  provider_errors?: Partial<Record<ManagedComputeProviderId, string>>;
   funding_modes: Array<{
     value: ManagedComputeFundingMode;
     label: string;

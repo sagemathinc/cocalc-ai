@@ -5322,6 +5322,32 @@ export function ProjectComputeVms({
           style={{ marginBottom: 12 }}
         />
       )}
+      {catalog?.provider_errors &&
+        Object.keys(catalog.provider_errors).length > 0 && (
+          <Alert
+            showIcon
+            type="warning"
+            title="Some VM providers are unavailable"
+            description={
+              <ul style={{ margin: 0, paddingInlineStart: 20 }}>
+                {Object.entries(catalog.provider_errors).map(
+                  ([provider, message]) => (
+                    <li key={provider}>
+                      {findManagedComputeProviderCapabilities(provider)
+                        ?.label ?? provider}
+                      : {message}. Its machines can&apos;t be chosen until this
+                      is fixed (an admin may need to update its API key).
+                    </li>
+                  ),
+                )}
+              </ul>
+            }
+            action={
+              <Button onClick={() => void loadCatalog()}>Retry catalog</Button>
+            }
+            style={{ marginBottom: 12 }}
+          />
+        )}
       {notice && (
         <Alert
           closable

@@ -15,6 +15,7 @@ import {
 } from "@cocalc/util/compute-vm-providers";
 import { computeCallerAccountId } from "@cocalc/util/compute-agent-auth";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import getLogger from "@cocalc/backend/logger";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import type { ComputeProjectSshRequest } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
@@ -958,23 +959,48 @@ function defaultNebiusCatalogSelection(catalog: HostCatalog): {
   };
 }
 
+const catalogLogger = getLogger("server:conat:api:compute:catalog");
+
 export async function getCatalog(opts: {
   account_id?: string;
 }): Promise<ComputeCatalog> {
   const accountId = requireAccount(opts.account_id);
   const config = await getComputeVmConfig();
   const providerCatalogs: ComputeCatalog["provider_catalogs"] = {};
-  for (const provider of MANAGED_COMPUTE_PROVIDER_IDS) {
-    const catalog = await COMPUTE_MACHINE_CATALOGS[provider].loadCatalog(
-      accountId,
-      config,
-    );
-    if (catalog != null) providerCatalogs[provider] = catalog;
-  }
+  const providerErrors: NonNullable<ComputeCatalog["provider_errors"]> = {};
+  // One provider failing (a rejected API key, an outage) must not take the
+  // others down with it: its machines are left out and the error reported.
+  const loaded = await Promise.allSettled(
+    MANAGED_COMPUTE_PROVIDER_IDS.map((provider) =>
+      COMPUTE_MACHINE_CATALOGS[provider].loadCatalog(accountId, config),
+    ),
+  );
+  MANAGED_COMPUTE_PROVIDER_IDS.forEach((provider, i) => {
+    const result = loaded[i];
+    if (result.status === "fulfilled") {
+      if (result.value != null) providerCatalogs[provider] = result.value;
+    } else {
+      const message = `${result.reason?.message ?? result.reason}`;
+      providerErrors[provider] = message;
+      catalogLogger.warn("a managed compute provider's catalog failed", {
+        provider,
+        error: message,
+      });
+    }
+  });
   const providers = MANAGED_COMPUTE_PROVIDER_IDS.filter(
     (provider) => providerCatalogs[provider] != null,
   );
   if (!providers.length) {
+    const failed = Object.entries(providerErrors);
+    if (failed.length) {
+      throw Object.assign(
+        new Error(
+          `no managed compute provider is available: ${failed.map(([provider, error]) => `${provider}: ${error}`).join("; ")}`,
+        ),
+        { code: 503 },
+      );
+    }
     throw Object.assign(
       new Error("managed compute providers are not configured"),
       { code: 503 },
@@ -1044,6 +1070,9 @@ export async function getCatalog(opts: {
     sponsored_home_volumes: sponsoredHomeVolumes,
     providers,
     provider_catalogs: providerCatalogs,
+    ...(Object.keys(providerErrors).length
+      ? { provider_errors: providerErrors }
+      : {}),
     funding_modes: fundingModes,
     default_funding_mode: allowedFunding?.value ?? "account-prepaid",
     operating_systems: [
