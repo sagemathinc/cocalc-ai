@@ -33,7 +33,6 @@ import { jupyterSockets, type JupyterSockets } from "../zmq";
 import {
   isReflectLauncher,
   stopReflectLauncher,
-  stopReflectLauncherInBackground,
   trackKernelShutdown,
   waitForKernelShutdown,
 } from "./remote-launcher";
@@ -700,10 +699,13 @@ export class JupyterKernel
       this._kernel != null &&
       isReflectLauncher(this._kernel)
     ) {
-      // a halt or restart of a remote kernel: stop it, don't kill it (see
-      // stopReflectLauncherInBackground)
-      stopReflectLauncherInBackground(this._path, this._kernel, killKernel);
-      this.clear_execute_code_queue();
+      // A halt or restart of a remote kernel: close at once, which stops the
+      // launcher gracefully in the background, so it can stop its remote
+      // kernel (killing its process group left that kernel running until its
+      // lease expired, and the next start waited for it). The next start
+      // waits for the stop. Until now, this kernel stayed "running" while it
+      // stopped, and a cell run during a restart queued on it and was lost.
+      this.close();
       return;
     }
     try {

@@ -24,25 +24,6 @@ export function isReflectLauncher(kernel: SpawnedKernel | undefined): boolean {
   return kernel?.kernel_spec?.metadata?.reflect?.remote === true;
 }
 
-const stopping = new WeakSet<object>();
-
-/** Stop a remote (Reflect) kernel the way a kernel kill means it: its
- * launcher gets SIGTERM and time to stop the remote kernel, and only then
- * is killed. Killed outright, the remote kernel lives on until its lease
- * ends (about a minute), and the next start of the notebook's kernel waits
- * for that (seen on every restart). Idempotent per launcher; the next start
- * waits for this shutdown. */
-export function stopReflectLauncherInBackground<
-  T extends { spawn: ChildProcess },
->(path: string, launched: T, kill: (launched: T) => void): void {
-  if (stopping.has(launched.spawn)) return;
-  stopping.add(launched.spawn);
-  const pending = stopReflectLauncher(launched.spawn).finally(() =>
-    kill(launched),
-  );
-  trackKernelShutdown(path, pending);
-}
-
 // A proxy launcher needs time to stop its remote kernel. Keep its pipes open
 // until exit; destroying stderr early can abort cleanup with an EPIPE error.
 export async function stopReflectLauncher(
