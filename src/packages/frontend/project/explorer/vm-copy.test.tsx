@@ -150,3 +150,21 @@ it("(control) says so when the project has no VMs", async () => {
     await screen.findByText("This project has no VMs"),
   ).toBeInTheDocument();
 });
+
+it("works from the keyboard: check sizes, then copy", async () => {
+  const user = userEvent.setup();
+  (startVmCopy as jest.Mock).mockReturnValue(() => undefined);
+  render(<VmCopy clear={jest.fn()} />);
+  const check = await screen.findByRole("button", { name: "Check sizes" });
+  check.focus();
+  await user.keyboard("{Enter}");
+  await screen.findByText(/2 GB to copy/);
+  const copy = screen.getByRole("button", { name: "Copy" });
+  await waitFor(() => expect(copy).toBeEnabled());
+  // Tab moves from Check sizes to Copy
+  check.focus();
+  await user.tab();
+  expect(copy).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(startVmCopy).toHaveBeenCalledTimes(1);
+});
