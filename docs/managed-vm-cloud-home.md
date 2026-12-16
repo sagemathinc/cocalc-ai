@@ -94,11 +94,10 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 
 - 3 (stale: another writer pushed): alert, never overwrite. With one writer per volume, this shouldn't happen.
 - 5 (HEAD problem: HEAD missing while snapshots exist, unparseable, or naming an absent snapshot; sagebrush-agent #1027):
-  1. Run `repair-head` (a dry run: exit 0 with `head_found`, `verify`, `rejected[]`, `chosen`, `would_set`) and log its JSON.
-  2. Then run `repair-head --apply`. Exit 3 there means HEAD moved meanwhile: repeat from the dry run.
-  3. "Ambiguous" (exit 1, listing two verified candidates of the same depth): never auto-pick. Ask ops or the owner, then run `repair-head --apply --snapshot ID`.
-  4. The verify step takes about 3–5 min per 20–40 GB (phase "verify" in `--progress`). `--verify=index` is the fast triage.
-  5. A generation going backwards isn't detected yet (#1028).
+  - The worker stops and alerts: a start fails (the VM never runs with that /home) and a stop keeps the server. It **never** runs `repair-head --apply` itself (sagebrush-agent #1027, merged Dec 16, 2026).
+  - An operator then runs `sb-cloud repair-head` (a dry run: exit 0 with `head_found`, `verify`, `rejected[]`, `chosen`, `would_set`) and only after reviewing it `repair-head --apply` (a conditional PUT; exit 3 there means HEAD moved meanwhile: repeat from the dry run). "Ambiguous" (exit 1, two verified candidates of the same depth) is never auto-picked: `--apply --snapshot ID` after asking the owner. Soon `--apply` requires the full verify unless `--snapshot` is given (#1029/#1030).
+  - Until sb-cloud's output redaction lands (#1056), repair-head output, like all sb-cloud output, is not kept in shared or retained logs.
+  - The verify step takes about 3–5 min per 20–40 GB; `--verify=index` is the fast triage. The hub also refuses a restored HEAD older than the last confirmed save.
 - Credentials expired: re-mint and retry.
 
 ## R2 layout and lock (decided Dec 16, 2026 with sec2 and sb-cloud; verified on R2)
