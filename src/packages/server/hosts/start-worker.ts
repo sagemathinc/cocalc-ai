@@ -2325,7 +2325,21 @@ async function handleOp(op: LroSummary): Promise<void> {
     progress?: number,
   ) => {
     if (!TERMINAL_PROGRESS_STEPS.has(step)) {
-      lastActiveProgress = { step, message, detail, started_at: Date.now() };
+      // A phase that reports repeatedly while it polls keeps its start time,
+      // so step_elapsed_ms is the time in the phase, not since the last write.
+      const samePhase =
+        lastActiveProgress != null &&
+        lastActiveProgress.step === step &&
+        (lastActiveProgress.detail?.rollout_phase ?? null) ===
+          (detail?.rollout_phase ?? null) &&
+        (detail?.rollout_phase != null ||
+          lastActiveProgress.message === message);
+      lastActiveProgress = {
+        step,
+        message,
+        detail,
+        started_at: samePhase ? lastActiveProgress!.started_at : Date.now(),
+      };
     }
     let detailKey = "";
     if (detail !== undefined) {

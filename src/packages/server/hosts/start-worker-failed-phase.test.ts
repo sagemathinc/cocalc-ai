@@ -118,7 +118,15 @@ describe("a failed host upgrade op", () => {
           rollout_phase_label: "Host downloading and installing artifacts",
           rollout_phase_owner: "artifact installation",
         });
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        // a repeated report of the same phase keeps the phase's start time
+        await opts.onProgress?.({
+          rollout_phase: "artifact.host_upgrade_call",
+          rollout_phase_label: "Host downloading and installing artifacts",
+          rollout_phase_owner: "artifact installation",
+          rollout_elapsed_ms: 30,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 30));
         throw new Error("timeout - upgradeSoftware did not return");
       });
     const query = jest.fn(async (sql: string) => {
@@ -151,7 +159,7 @@ describe("a failed host upgrade op", () => {
       expect(failedSnapshots[0].progress_summary).toMatchObject(expected);
       expect(
         failedSnapshots[0].progress_summary.failed_during.step_elapsed_ms,
-      ).toBeGreaterThanOrEqual(40);
+      ).toBeGreaterThanOrEqual(55);
     } finally {
       stop();
     }
