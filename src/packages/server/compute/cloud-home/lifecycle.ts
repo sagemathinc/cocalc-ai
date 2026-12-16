@@ -22,6 +22,8 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { data } from "@cocalc/backend/data";
 import getLogger from "@cocalc/backend/logger";
+import getPool from "@cocalc/database/pool";
+import { PUSH_INTERVAL_MS } from "./policy";
 import { getCloudHomeConfig } from "./config";
 import {
   pushCloudVolume,
@@ -225,4 +227,53 @@ export async function saveCloudHomeBeforeStop(
  * the next one restores. */
 export async function cloudHomeInstanceGone(vm_id: string): Promise<void> {
   await clearCloudVolumeInstances(vm_id);
+}
+
+/** The periodic save (every PUSH_INTERVAL_MS) of every volume this running
+ * instance restored. A failed save is recorded on the volume (and shown);
+ * it never stops or fails the VM. Returns per-role outcomes. */
+export async function saveCloudHomeNow(
+  vm: CloudHomeVm,
+  target: ShellTarget,
+  shell: VmShell = makeVmShell({
+    ...target,
+    vm_id: vm.id,
+    generation: vm.instance_generation,
+  }),
+): Promise<Record<string, string>> {
+  const ctx = await contextFor(vm, shell);
+  const outcomes: Record<string, string> = {};
+  for (const volume of await getVmCloudVolumes(vm.id)) {
+    if (!cloudVolumePushAllowed(volume, ctx.vm.instance)) continue;
+    const result = await pushCloudVolume(ctx, volume.role, "refresh");
+    outcomes[volume.role] = result.ok
+      ? result.unchanged
+        ? "unchanged"
+        : "saved"
+      : result.reason;
+  }
+  logger.info("cloud /home periodic save", { vm_id: vm.id, outcomes });
+  return outcomes;
+}
+
+/** Running cloud /home VMs whose home volume was last saved (or restored)
+ * at least PUSH_INTERVAL_MS ago (after a failed save, retried at most
+ * every 5 minutes). */
+export async function cloudHomeVmsDueForSave(limit = 50): Promise<string[]> {
+  const { rows } = await getPool().query(
+    `SELECT vm.id
+       FROM compute_vms vm
+       JOIN compute_cloud_volumes v ON v.vm_id = vm.id AND v.role = 'home'
+      WHERE vm.state = 'ready' AND vm.desired_state = 'running'
+        AND vm.metadata->>'cloud_home' = 'true'
+        AND v.state = 'ready' AND v.restored_instance IS NOT NULL
+        -- after a failed save, retry at most every 5 minutes
+        AND (v.error IS NULL OR v.updated_at < NOW() - interval '5 minutes')
+        AND COALESCE(v.last_push_at, v.last_restore_at, 'epoch')
+            < NOW() - ($1::int * interval '1 millisecond')
+      ORDER BY COALESCE(v.last_push_at, v.last_restore_at, 'epoch')
+      LIMIT $2`,
+    [PUSH_INTERVAL_MS, limit],
+  );
+  return rows.map((row) => row.id);
 }

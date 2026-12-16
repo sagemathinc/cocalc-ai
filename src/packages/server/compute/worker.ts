@@ -147,7 +147,9 @@ import {
 import {
   cloudHomeEnabled,
   cloudHomeInstanceGone,
+  cloudHomeVmsDueForSave,
   saveCloudHomeBeforeStop,
+  saveCloudHomeNow,
   startCloudHome,
 } from "./cloud-home/lifecycle";
 import { syncManagedVmProjectSshConfig } from "@cocalc/server/projects/managed-vm-ssh-config";
@@ -2236,6 +2238,30 @@ async function syncVmProjectAccess(
   return next;
 }
 
+/** The periodic cloud /home save of a running VM (queued by the sweep in
+ * the worker loop). Never changes the VM's state: a failed save is
+ * recorded on the volume. */
+async function periodicCloudHomeSave(vm: ComputeVmRow): Promise<void> {
+  if (
+    !cloudHomeEnabled(vm) ||
+    vm.state !== "ready" ||
+    vm.desired_state !== "running" ||
+    !vm.public_ip
+  ) {
+    return;
+  }
+  await observeVmPhase(vm, "cloud_home_periodic_save", async () =>
+    withComputeVmControllerIdentity(vm, async (identity) =>
+      saveCloudHomeNow(vm, {
+        host: vm.public_ip!,
+        port: vm.public_ssh_port ?? undefined,
+        user: vm.ssh_user || "user",
+        privateKeyPath: identity.privateKeyPath,
+      }),
+    ),
+  );
+}
+
 async function reconcileVmSshAccess(vm: ComputeVmRow): Promise<void> {
   if (vm.state !== "ready" || !vm.public_ip) return;
   await observeVmPhase(vm, "sync_ssh_authorized_keys", async () =>
@@ -3747,6 +3773,8 @@ export async function handleComputeWork(row: ComputeWorkRow) {
       return await transitionVmFunding(vm, row.payload?.funding_mode);
     case "probe_spot":
       return await probeAndReturnToSpot(vm);
+    case "cloud_home_save":
+      return await periodicCloudHomeSave(vm);
     default:
       throw new Error(`unsupported compute work action '${row.action}'`);
   }
@@ -4172,6 +4200,26 @@ export function startComputeVmWorker(
         closureSweepRunning = false;
       });
   }, intervalMs);
+  let cloudHomeSweepRunning = false;
+  const cloudHomeTimer = setInterval(() => {
+    if (stopped || !queueSchemaReady || cloudHomeSweepRunning) return;
+    cloudHomeSweepRunning = true;
+    void (async () => {
+      const bucket = Math.floor(Date.now() / 60_000);
+      for (const id of await cloudHomeVmsDueForSave()) {
+        // at most one queued save per VM (enqueue skips a duplicate)
+        await enqueueComputeWork({
+          resource_id: id,
+          action: "cloud_home_save",
+          idempotency_key: `cloud-home-save:${id}:${bucket}`,
+        });
+      }
+    })()
+      .catch((err) => logger.warn("cloud /home save sweep failed", { err }))
+      .finally(() => {
+        cloudHomeSweepRunning = false;
+      });
+  }, intervalMs);
   const stopTimer = setInterval(() => {
     if (stopped || !queueSchemaReady || stopSweepRunning) return;
     stopSweepRunning = true;
@@ -4196,5 +4244,6 @@ export function startComputeVmWorker(
     clearInterval(fundingTimer);
     clearInterval(closureTimer);
     clearInterval(stopTimer);
+    clearInterval(cloudHomeTimer);
   };
 }

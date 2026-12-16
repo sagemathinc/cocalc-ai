@@ -24,6 +24,12 @@ jest.mock("@cocalc/database/settings/secret-settings", () =>
   ),
 );
 
+jest.mock("@cocalc/backend/logger", () => ({
+  __esModule: true,
+  default: () => ({ info: () => {}, warn: () => {}, debug: () => {} }),
+}));
+
+import { cloudHomeVmsDueForSave } from "./lifecycle";
 import {
   clearCloudVolumeInstances,
   cloudVolumePushAllowed,
@@ -60,6 +66,8 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         last_push_bytes bigint, error text, created_at timestamp,
         updated_at timestamp);
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
+      CREATE TABLE compute_vms(id uuid PRIMARY KEY, state text,
+        desired_state text, metadata jsonb);
     `);
   });
 
@@ -284,5 +292,74 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         bytes_added: 1,
       }),
     ).toBe("read-only");
+  });
+
+  test("the periodic save sweep picks only running, restored, due VMs", async () => {
+    const vm = async (
+      opts: {
+        state?: string;
+        desired?: string;
+        cloud?: boolean;
+        restored?: boolean;
+        lastPushMinAgo?: number | null;
+        error?: string | null;
+        errorMinAgo?: number;
+      } = {},
+    ) => {
+      const id = randomUUID();
+      await pool.query(
+        "INSERT INTO compute_vms(id, state, desired_state, metadata) VALUES ($1,$2,$3,$4)",
+        [
+          id,
+          opts.state ?? "ready",
+          opts.desired ?? "running",
+          { cloud_home: opts.cloud ?? true },
+        ],
+      );
+      const v = await make(id);
+      await recordCloudVolumeInitialized(v.id);
+      if (opts.restored ?? true) {
+        await recordCloudVolumeRestore({
+          id: v.id,
+          instance: "i1",
+          head_snapshot: null,
+          head_generation: null,
+        });
+      }
+      const ago = opts.lastPushMinAgo === undefined ? 20 : opts.lastPushMinAgo;
+      await pool.query(
+        `UPDATE compute_cloud_volumes
+            SET last_restore_at = NOW() - interval '60 minutes',
+                last_push_at = CASE WHEN $2::int IS NULL THEN NULL ELSE NOW() - ($2::int * interval '1 minute') END,
+                error = $3,
+                updated_at = NOW() - ($4::int * interval '1 minute')
+          WHERE id = $1`,
+        [v.id, ago, opts.error ?? null, opts.errorMinAgo ?? 30],
+      );
+      return id;
+    };
+    const due = await vm();
+    const neverPushed = await vm({ lastPushMinAgo: null });
+    const recent = await vm({ lastPushMinAgo: 5 });
+    const stopped = await vm({ state: "stopped", desired: "stopped" });
+    const stopping = await vm({ desired: "stopped" });
+    const notCloud = await vm({ cloud: false });
+    const notRestored = await vm({ restored: false });
+    const failedLongAgo = await vm({ error: "x", errorMinAgo: 10 });
+    const failedJustNow = await vm({ error: "x", errorMinAgo: 1 });
+    const picked = new Set(await cloudHomeVmsDueForSave(1000));
+    expect(picked.has(due)).toBe(true);
+    expect(picked.has(neverPushed)).toBe(true);
+    expect(picked.has(failedLongAgo)).toBe(true);
+    for (const id of [
+      recent,
+      stopped,
+      stopping,
+      notCloud,
+      notRestored,
+      failedJustNow,
+    ]) {
+      expect(picked.has(id)).toBe(false);
+    }
   });
 });
