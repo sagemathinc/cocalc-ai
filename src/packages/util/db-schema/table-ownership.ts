@@ -1035,6 +1035,7 @@ export const TABLE_OWNERSHIP = {
       "compute_vm_instances",
       "compute_vm_ssh_identities",
       "compute_volumes",
+      "compute_cloud_volumes",
     ],
     {
       ownership: "stable-bay",
@@ -1047,7 +1048,7 @@ export const TABLE_OWNERSHIP = {
           "Revocable project access controls discovery and SSH data-plane access, but not authority.",
       },
       notes:
-        "Managed resources remain at their owning bay across account rehome. Instance records and per-VM SSH identities inherit authority from their VM. Owner API calls route to this bay; funding is checked separately at the payer home. Revocable project access confers neither lifecycle nor billing authority.",
+        "Managed resources remain at their owning bay across account rehome. Instance records, per-VM SSH identities and cloud /home volumes inherit authority from their VM. Owner API calls route to this bay; funding is checked separately at the payer home. Revocable project access confers neither lifecycle nor billing authority.",
     },
   ),
 
