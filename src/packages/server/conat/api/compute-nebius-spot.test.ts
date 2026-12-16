@@ -513,6 +513,23 @@ describe("compute API provider change modes", () => {
     expect(row.metadata.temporary_home).toBe(true);
   });
 
+  it("cloud /home is refused where the provider doesn't support it, or combined with a temporary /home", async () => {
+    capabilityOverrides = { homeVolume: "recommended" };
+    await expect(
+      createVm(createRequest({ pricing_model: "on_demand", cloud_home: true })),
+    ).rejects.toThrow("cloud /home isn't available");
+    await expect(
+      createVm(
+        createRequest({
+          pricing_model: "on_demand",
+          cloud_home: true,
+          temporary_home: true,
+        }),
+      ),
+    ).rejects.toThrow("either a volume, temporary or in the cloud");
+    expect(insertComputeVm).not.toHaveBeenCalled();
+  });
+
   it("(control) a required /home volume can't be replaced by a temporary one", async () => {
     capabilityOverrides = { homeVolume: "required" };
     await expect(

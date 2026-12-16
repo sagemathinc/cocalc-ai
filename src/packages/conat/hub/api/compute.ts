@@ -203,6 +203,10 @@ export interface CreateComputeVmRequest {
   /** no /home volume on a provider whose stop deletes the boot disk: /home
    * is erased at every stop. Must be explicit (homeVolume "recommended"). */
   temporary_home?: boolean;
+  /** no /home volume: /home is saved to the site's cloud storage every 15
+   * minutes and before every stop, and restored at every start. Only for
+   * providers in the catalog's cloud_home_providers. */
+  cloud_home?: boolean;
   expected_home_volume_funding_version?: string;
   funding_mode?: ManagedComputeFundingMode;
   ssh_public_key?: string;
@@ -295,6 +299,9 @@ export interface ComputeCatalog {
   /** Providers whose catalog failed to load (e.g. a rejected API key): they
    * are left out of providers, and the others still work. */
   provider_errors?: Partial<Record<ManagedComputeProviderId, string>>;
+  /** Providers on which a VM may keep /home in the site's cloud storage
+   * (empty unless the site has cloud /home set up). */
+  cloud_home_providers?: ManagedComputeProviderId[];
   funding_modes: Array<{
     value: ManagedComputeFundingMode;
     label: string;

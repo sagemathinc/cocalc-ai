@@ -3,6 +3,9 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { access } from "node:fs/promises";
+import { getCloudHomeConfig } from "@cocalc/server/compute/cloud-home/config";
+import { sbCloudBinaryPath } from "@cocalc/server/compute/cloud-home/lifecycle";
 import {
   assertNebiusSpotOffered,
   NEBIUS_SPOT_UNAVAILABLE_MESSAGE,
@@ -961,6 +964,22 @@ function defaultNebiusCatalogSelection(catalog: HostCatalog): {
 
 const catalogLogger = getLogger("server:conat:api:compute:catalog");
 
+/** Providers whose VMs can keep /home in cloud storage: the VM's image must
+ * run the hub's sb-cloud binary (RunPod's Ubuntu 24.04 image does; others
+ * follow with a static build). */
+const CLOUD_HOME_PROVIDERS: ManagedComputeProviderId[] = ["runpod"];
+
+/** Cloud /home is set up on this site: R2 settings and the sb-cloud binary. */
+async function cloudHomeAvailable(): Promise<boolean> {
+  try {
+    if (!(await getCloudHomeConfig())) return false;
+    await access(sbCloudBinaryPath());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function getCatalog(opts: {
   account_id?: string;
 }): Promise<ComputeCatalog> {
@@ -1066,9 +1085,15 @@ export async function getCatalog(opts: {
   } catch {
     /* Existing personal compute remains available during funding rollout. */
   }
+  const cloudHomeProviders = (await cloudHomeAvailable())
+    ? CLOUD_HOME_PROVIDERS.filter((p) => providers.includes(p))
+    : [];
   return {
     sponsored_home_volumes: sponsoredHomeVolumes,
     providers,
+    ...(cloudHomeProviders.length
+      ? { cloud_home_providers: cloudHomeProviders }
+      : {}),
     provider_catalogs: providerCatalogs,
     ...(Object.keys(providerErrors).length
       ? { provider_errors: providerErrors }
@@ -1226,12 +1251,31 @@ export async function createVm(
     throw new Error(
       "Home volume funding version changed; review its independent storage policy",
     );
+  if (opts.cloud_home === true) {
+    if (homeVolume || opts.temporary_home) {
+      throw new Error(
+        "a VM's /home is either a volume, temporary or in the cloud, not several",
+      );
+    }
+    if (operatingSystem === "windows") {
+      throw new Error("cloud /home is for Linux VMs");
+    }
+    if (
+      !CLOUD_HOME_PROVIDERS.includes(provider) ||
+      !(await cloudHomeAvailable())
+    ) {
+      throw new Error(
+        `cloud /home isn't available for ${capabilities.label} VMs on this site`,
+      );
+    }
+  }
   if (
     !homeVolume &&
     operatingSystem !== "windows" &&
     (capabilities.homeVolume === "required" ||
       (capabilities.homeVolume === "recommended" &&
-        opts.temporary_home !== true))
+        opts.temporary_home !== true &&
+        opts.cloud_home !== true))
   ) {
     throw new Error(
       capabilities.homeVolume === "required"
@@ -1568,6 +1612,11 @@ export async function createVm(
         // every start, so a lost volume never silently becomes one)
         ...(!homeVolume && opts.temporary_home === true
           ? { temporary_home: true }
+          : {}),
+        // cloud /home: no volume (the VM's own disk is a working copy),
+        // restored at start, saved every 15 min and before every stop
+        ...(!homeVolume && opts.cloud_home === true
+          ? { temporary_home: true, cloud_home: true }
           : {}),
         ssh_public_keys:
           !configureProjectSsh && sshPublicKey ? [sshPublicKey] : [],
