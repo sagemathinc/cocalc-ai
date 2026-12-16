@@ -135,6 +135,8 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 5. Rolling doesn't affect project backups, which use their own key.
 6. If the hub's R2 admin API token itself may have leaked, rolling this key isn't enough: that token can mint from any parent key. Roll the admin token, update the `r2_api_token` site setting, and then roll this key too.
 
+**Root of trust: the hub's R2 admin API token** (site setting `r2_api_token`, encrypted with the site keyring; owner: William). It can mint from any parent key, including the project-backup key, whatever the hub's code refuses. It also creates the per-region backup buckets, so it can't be limited to buckets. Target scope: only "Workers R2 Storage: Edit", for this account only, with nothing for Workers, DNS or zones, and an expiry that is rotated. Its own permission list can only be read in the Cloudflare dashboard.
+
 **Before the pilot:** create the same kind of dedicated parent key (Object Read & Write, limited to the production VM /home bucket or buckets, used for nothing else) on the production site.
 
 ## Billing
