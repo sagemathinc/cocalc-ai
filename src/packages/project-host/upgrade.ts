@@ -344,17 +344,56 @@ function isCommandNotFound(err: unknown): boolean {
 // take many minutes (a 393MB tools archive did not finish hashing in 17
 // minutes on a loaded host, while curl fetched it in seconds). The in-process
 // code is only a fallback for a host without these commands.
+// curl arguments for artifact downloads: -q (first) ignores any ~/.curlrc;
+// the first URL may be https, http or file (staging deploys use file://
+// base URLs), but a redirect may only go to https or http.
+function curlDownloadArgs(timeoutMs: number, dest: string, url: string) {
+  return [
+    "-q",
+    "-fsSL",
+    "--proto",
+    "=https,http,file",
+    "--proto-redir",
+    "=https,http",
+    ...curlTimeoutArgs(timeoutMs),
+    "-o",
+    dest,
+    url,
+  ];
+}
+
+// Downloads go to a unique temporary name in the same directory and are
+// renamed to dest only when complete, so a killed download never leaves a
+// partial archive at dest, and two installers of the same version do not
+// write the same file. The name still ends in the archive's name, so
+// removeStaleDownloads sweeps one a crash left behind.
 async function downloadToFile(url: string, dest: string) {
   const timeoutMs = downloadTimeoutMs();
   await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+  const tmp = path.join(
+    path.dirname(dest),
+    `.part-${process.pid}-${crypto.randomUUID()}-${path.basename(dest)}`,
+  );
   try {
-    await runCommandCapture(
-      "curl",
-      ["-fsSL", ...curlTimeoutArgs(timeoutMs), "-o", dest, url],
-      { timeoutMs: timeoutMs + 5_000 },
-    );
+    await downloadToTemporaryFile(url, tmp, timeoutMs);
+    await fs.promises.rename(tmp, dest);
+  } finally {
+    await fs.promises.rm(tmp, { force: true }).catch(() => {});
+  }
+}
+
+async function downloadToTemporaryFile(
+  url: string,
+  tmp: string,
+  timeoutMs: number,
+) {
+  try {
+    await runCommandCapture("curl", curlDownloadArgs(timeoutMs, tmp, url), {
+      timeoutMs: timeoutMs + 5_000,
+    });
     return;
   } catch (err) {
+    // Any other curl failure is final: it does not fall back to fetch.
     if (!isCommandNotFound(err)) throw err;
     logger.warn("upgrade: curl not found; downloading in-process", { url });
   }
@@ -365,7 +404,7 @@ async function downloadToFile(url: string, dest: string) {
       throw new Error(`download failed (${res.status})`);
     }
     const body = Readable.fromWeb(res.body as any);
-    await pipeline(body, fs.createWriteStream(dest));
+    await pipeline(body, fs.createWriteStream(tmp));
   } finally {
     cleanup();
   }
@@ -411,7 +450,9 @@ async function removeStaleDownloads(
 
 async function sha256File(filePath: string): Promise<string> {
   try {
-    const { stdout } = await runCommandCapture("sha256sum", ["--", filePath]);
+    const { stdout } = await runCommandCapture("sha256sum", ["--", filePath], {
+      timeoutMs: downloadTimeoutMs(),
+    });
     const digest = stdout.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
     if (!/^[0-9a-f]{64}$/.test(digest)) {
       throw new Error(`unexpected sha256sum output for ${filePath}`);
@@ -1937,6 +1978,7 @@ export async function upgradeSoftware(
 }
 
 export const __test__ = {
+  curlDownloadArgs,
   curlTimeoutArgs,
   downloadAndInstall,
   downloadToFile,

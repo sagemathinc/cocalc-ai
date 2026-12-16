@@ -1232,6 +1232,77 @@ describe("artifact download and checksum run outside the project-host process", 
     }
   });
 
+  function fakeCommand(binDir: string, name: string, script: string): void {
+    const file = path.join(binDir, name);
+    fs.writeFileSync(file, `#!/bin/sh\n${script}\n`);
+    fs.chmodSync(file, 0o755);
+  }
+
+  it("does not fall back to fetch when curl fails for another reason", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "cocalc-upgrade-io-"));
+    const archivePath = createArchive(base);
+    const served = await serveFile(archivePath);
+    try {
+      const binDir = path.join(base, "bin");
+      fs.mkdirSync(binDir);
+      // writes a partial file to the -o path, then fails like a timeout
+      fakeCommand(
+        binDir,
+        "curl",
+        'while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then echo partial > "$2"; fi; shift; done; exit 28',
+      );
+      process.env.PATH = `${binDir}:${originalPath}`;
+      const downloads = path.join(base, "downloads");
+      const dest = path.join(downloads, "artifact.tar.xz");
+      await expect(__test__.downloadToFile(served.url, dest)).rejects.toThrow();
+      // no partial archive at dest, and the temporary file is removed
+      expect(fs.existsSync(dest)).toBe(false);
+      expect(fs.readdirSync(downloads)).toEqual([]);
+    } finally {
+      await served.close();
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores ~/.curlrc and downloads file:// URLs", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "cocalc-upgrade-io-"));
+    const archivePath = createArchive(base);
+    const originalHome = process.env.HOME;
+    try {
+      const home = path.join(base, "home");
+      fs.mkdirSync(home);
+      // read without -q, this makes every download fail
+      fs.writeFileSync(path.join(home, ".curlrc"), "max-filesize = 1\n");
+      process.env.HOME = home;
+      const dest = path.join(base, "downloads", "artifact.tar.xz");
+      await __test__.downloadToFile(`file://${archivePath}`, dest);
+      expect(fs.readFileSync(dest)).toEqual(fs.readFileSync(archivePath));
+      expect(__test__.curlDownloadArgs(1000, "/d", "u")[0]).toBe("-q");
+    } finally {
+      process.env.HOME = originalHome;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on a sha256sum error or unexpected output", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "cocalc-upgrade-io-"));
+    try {
+      const file = path.join(base, "artifact.tar.xz");
+      fs.writeFileSync(file, "data");
+      const binDir = path.join(base, "bin");
+      fs.mkdirSync(binDir);
+      process.env.PATH = `${binDir}:${originalPath}`;
+      fakeCommand(binDir, "sha256sum", "echo broken >&2; exit 1");
+      await expect(__test__.sha256File(file)).rejects.toThrow("broken");
+      fakeCommand(binDir, "sha256sum", 'echo "not-a-digest  $2"');
+      await expect(__test__.sha256File(file)).rejects.toThrow(
+        "unexpected sha256sum output",
+      );
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it("fails a download that the server rejects", async () => {
     const server = http.createServer((_, res) => {
       res.statusCode = 404;
