@@ -12,16 +12,33 @@ process.env.DEBUG_HIDE_DATE = "yes"; // since we supply it ourselves
 // otherwise, maybe stuff like this works: (debug as any).inspectOpts["hideDate"] = true;
 
 import debug, { Debugger } from "debug";
-import { mkdirSync, createWriteStream, statSync, ftruncate } from "fs";
+import {
+  mkdirSync,
+  createWriteStream,
+  openSync,
+  renameSync,
+  statSync,
+  type WriteStream,
+} from "fs";
 import { format, inspect } from "util";
 import { dirname, join } from "path";
 import { logs } from "./data";
 
-const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024; // 20MB
+// The debug log file is rotated when it grows past this size: the current
+// file is renamed to "<file>.1" (replacing an older one) and a new file is
+// started, so a long-running process keeps at most about twice this on disk.
+// Override with COCALC_DEBUG_FILE_MAX_BYTES (0 disables rotation).
+const DEFAULT_MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100MB
+
+function maxFileSizeBytes(): number {
+  const raw = `${process.env.COCALC_DEBUG_FILE_MAX_BYTES ?? ""}`.trim();
+  if (!raw) return DEFAULT_MAX_FILE_SIZE_BYTES;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_MAX_FILE_SIZE_BYTES;
+}
 
 const COCALC = debug("cocalc");
 
-let _trimLogFileSizePath = "";
 function isTestRuntime(): boolean {
   const globals = globalThis as Record<string, unknown>;
   return (
@@ -35,30 +52,85 @@ function isTestRuntime(): boolean {
   );
 }
 
-export function trimLogFileSize() {
-  // THIS JUST DOESN'T REALLY WORK!
-  return;
+// An append-mode log file that rotates itself by size. Rotation is a rename,
+// so lines still buffered in the old stream land in "<file>.1" in order.
+// Another process appending to the same path keeps writing to the renamed
+// file until it rotates or restarts; that only affects dev setups where
+// several processes share one log file.
+export class RotatingLogFile {
+  private stream?: WriteStream;
+  private bytes = 0;
 
-  if (!_trimLogFileSizePath) return;
-  let stats;
-  try {
-    stats = statSync(_trimLogFileSizePath);
-  } catch (_) {
-    // this happens if the file doesn't exist, which is fine since "trimming" it would be a no-op
-    return;
+  constructor(
+    public readonly file: string,
+    private readonly maxBytes: number,
+    private readonly onError: (err: Error) => void = () => {},
+  ) {
+    this.open();
   }
-  if (stats.size > MAX_FILE_SIZE_BYTES) {
-    const fileStream = createWriteStream(_trimLogFileSizePath, { flags: "r+" });
-    fileStream.on("open", (fd) => {
-      ftruncate(fd, MAX_FILE_SIZE_BYTES, (truncateErr) => {
-        if (truncateErr) {
-          console.error(truncateErr);
-          return;
-        }
-        fileStream.close();
-      });
+
+  private open(): void {
+    try {
+      this.bytes = statSync(this.file).size;
+    } catch (_) {
+      this.bytes = 0;
+    }
+    // Open synchronously, so a rename always moves the file this stream
+    // writes to (createWriteStream alone opens the path later).
+    let fd: number;
+    try {
+      fd = openSync(this.file, "a");
+    } catch (err) {
+      this.stream = undefined;
+      this.onError(err as Error);
+      return;
+    }
+    const stream = createWriteStream(this.file, { fd });
+    stream.on("error", (err) => {
+      if (this.stream === stream) this.stream = undefined;
+      this.onError(err);
     });
+    this.stream = stream;
   }
+
+  get closed(): boolean {
+    return this.stream == null;
+  }
+
+  write(line: string): void {
+    if (this.stream == null) return;
+    this.stream.write(line);
+    this.bytes += Buffer.byteLength(line);
+    this.rotateIfTooLarge();
+  }
+
+  rotateIfTooLarge(): void {
+    if (this.stream == null || this.maxBytes <= 0) return;
+    if (this.bytes <= this.maxBytes) return;
+    const old = this.stream;
+    try {
+      renameSync(this.file, `${this.file}.1`);
+    } catch (err) {
+      // Keep logging to the current file; try again after another maxBytes.
+      this.bytes = 0;
+      this.onError(err as Error);
+      return;
+    }
+    old.end();
+    this.open();
+  }
+
+  end(): void {
+    this.stream?.end();
+    this.stream = undefined;
+  }
+}
+
+let logFile: RotatingLogFile | undefined;
+
+// Kept for callers that check the log size on a timer (the hub).
+export function trimLogFileSize() {
+  logFile?.rotateIfTooLarge();
 }
 
 // Errors are logged through a strict allowlist. Library errors can carry
@@ -171,28 +243,23 @@ function initTransports() {
       transports.file = process.env.DEBUG_FILE;
     }
   }
-  let fileStream;
   if (transports.file) {
     const { file } = transports;
     // ensure directory exists
     mkdirSync(dirname(file), { recursive: true });
-    // create the file stream; using a stream ensures
-    // that everything is written in the right order with
-    // no corruption/collision between different logging.
-    // We use append mode because we mainly watch the file log
-    // when doing dev, and nextjs constantly restarts the process.
-    fileStream = createWriteStream(file, {
-      flags: "a",
-    });
-    fileStream.on("error", (err) => {
+    // Using a stream ensures that everything is written in the right order
+    // with no corruption/collision between different logging. We use append
+    // mode because we mainly watch the file log when doing dev, and nextjs
+    // constantly restarts the process.
+    logFile = new RotatingLogFile(file, maxFileSizeBytes(), (err) => {
       if (transports.console && !isTestRuntime()) {
-        console.warn(`CoCalc debug file logging disabled for "${file}":`, err);
+        console.warn(`CoCalc debug file logging error for "${file}":`, err);
       }
-      transports.file = undefined;
-      fileStream = undefined;
+      if (logFile?.closed) {
+        transports.file = undefined;
+        logFile = undefined;
+      }
     });
-    _trimLogFileSizePath = file;
-    trimLogFileSize();
   }
   let firstLog: boolean = true;
   COCALC.log = (...args) => {
@@ -207,7 +274,7 @@ function initTransports() {
       console.log(announce);
       if (transports.file) {
         // the file transport
-        fileStream.write(announce);
+        logFile?.write(announce);
       }
       firstLog = false;
     }
@@ -222,7 +289,7 @@ function initTransports() {
     }
     if (transports.file) {
       // the file transport
-      fileStream.write(line);
+      logFile?.write(line);
     }
   };
 }
