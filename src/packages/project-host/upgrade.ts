@@ -364,8 +364,7 @@ function curlDownloadArgs(timeoutMs: number, dest: string, url: string) {
 
 // Downloads go to a unique temporary name in the same directory and are
 // renamed to dest only when complete, so a killed download never leaves a
-// partial archive at dest, and two installers of the same version do not
-// write the same file. The name still ends in the archive's name, so
+// partial archive at dest. The name still ends in the archive's name, so
 // removeStaleDownloads sweeps one a crash left behind.
 async function downloadToFile(url: string, dest: string) {
   const timeoutMs = downloadTimeoutMs();
@@ -1520,9 +1519,13 @@ async function downloadAndInstallUnlocked(
   } else {
     const downloadsRoot = resolveDownloadsRoot();
     await removeStaleDownloads(downloadsRoot);
+    // Unique per install: a second install of the same version (for example
+    // a retry after the hub timed out while the first was still running)
+    // must not replace or remove the archive the first one is checking and
+    // extracting. The name still ends in .tar.xz for removeStaleDownloads.
     const archivePath = path.join(
       downloadsRoot,
-      `${resolved.canonicalArtifact}-${resolved.version}.tar.xz`,
+      `${resolved.canonicalArtifact}-${resolved.version}-${process.pid}-${crypto.randomUUID()}.tar.xz`,
     );
     try {
       logger.info("upgrade: downloading artifact", {
