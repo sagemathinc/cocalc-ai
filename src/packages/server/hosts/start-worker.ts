@@ -216,6 +216,44 @@ function progressEvent({
   );
 }
 
+const TERMINAL_PROGRESS_STEPS = new Set([
+  "done",
+  "canceled",
+  "readiness-unverified",
+]);
+
+// Progress detail fields kept on a failed op. The final "done" step replaces
+// progress_summary, so without these a timeout no longer says which rollout
+// phase it was in or how long each phase took.
+const FAILED_DURING_DETAIL_FIELDS = [
+  "rollout_phase",
+  "rollout_phase_label",
+  "rollout_phase_owner",
+  "rollout_target_version",
+  "rollout_observed_version",
+  "rollout_previous_version",
+  "rollout_deadline_at",
+  "rollout_elapsed_ms",
+  "phase_timings_ms",
+] as const;
+
+export function failedDuringProgress(
+  last: { step: string; message: string; detail?: any } | undefined,
+): Record<string, unknown> | undefined {
+  if (last == null) return undefined;
+  const out: Record<string, unknown> = {
+    phase: last.step,
+    message: last.message,
+  };
+  const detail = last.detail;
+  if (detail != null && typeof detail === "object") {
+    for (const field of FAILED_DURING_DETAIL_FIELDS) {
+      if (detail[field] != null) out[field] = detail[field];
+    }
+  }
+  return out;
+}
+
 async function updateProgressSummary(
   op: LroSummary,
   update: {
@@ -2269,12 +2307,19 @@ async function handleOp(op: LroSummary): Promise<void> {
   heartbeat.unref?.();
 
   let lastProgressKey: string | null = null;
+  // The last non-terminal step, so a failure can still say where the op was.
+  let lastActiveProgress:
+    | { step: string; message: string; detail?: any }
+    | undefined;
   const progressStep = async (
     step: string,
     message: string,
     detail?: any,
     progress?: number,
   ) => {
+    if (!TERMINAL_PROGRESS_STEPS.has(step)) {
+      lastActiveProgress = { step, message, detail };
+    }
     let detailKey = "";
     if (detail !== undefined) {
       try {
@@ -3361,12 +3406,14 @@ async function handleOp(op: LroSummary): Promise<void> {
       if (updated) {
         await publishSummary(updated);
       }
+      const failedDuring = failedDuringProgress(lastActiveProgress);
       await progressStep(
         unverified ? "readiness-unverified" : "done",
         unverified ? err.message : "operation failed",
         {
           host_id,
           error: `${err}`,
+          ...(failedDuring ? { failed_during: failedDuring } : {}),
           ...(unverified ? err.result : {}),
         },
         100,
