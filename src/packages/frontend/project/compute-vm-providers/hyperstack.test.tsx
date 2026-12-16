@@ -222,11 +222,11 @@ const catalog: ComputeCatalog = {
   },
 };
 
-function renderCreate(onCreate = jest.fn()) {
+function renderCreate(onCreate = jest.fn(), useCatalog = catalog) {
   return render(
     <VmCreateModal
       open
-      catalog={catalog}
+      catalog={useCatalog}
       volumes={[]}
       initial={
         {
@@ -337,6 +337,82 @@ describe("the create dialog for Hyperstack", () => {
     expect(
       screen.queryByText("Temporary /home: erased every time this VM stops"),
     ).not.toBeInTheDocument();
+  });
+
+  it("offers cloud /home (selected) where the site has it, with no erase warning", async () => {
+    const user = userEvent.setup();
+    const onCreate = jest.fn();
+    renderCreate(onCreate, {
+      ...catalog,
+      cloud_home_providers: ["hyperstack" as any],
+    });
+    const home = screen.getByRole("checkbox", {
+      name: /Persistent home volume mounted at/,
+    });
+    await waitFor(() => expect(home).toBeChecked());
+    // no choice while the volume is on
+    expect(
+      screen.queryByRole("radio", { name: /Saved in cloud storage/ }),
+    ).not.toBeInTheDocument();
+    await user.click(home);
+    const cloud = screen.getByRole("radio", { name: /Saved in cloud storage/ });
+    expect(cloud).toBeChecked();
+    expect(
+      screen.getByRole("radio", { name: /Temporary: erased every time/ }),
+    ).not.toBeChecked();
+    expect(screen.getByText("/home in cloud storage")).toBeVisible();
+    expect(
+      screen.queryByText("Temporary /home: erased every time this VM stops"),
+    ).not.toBeInTheDocument();
+    // no erase confirmation needed
+    await user.click(screen.getByRole("button", { name: "Create VM" }));
+    expect(
+      await screen.findByText(
+        /cloud storage \(restored at start, saved every 15 minutes and at stop\)/,
+      ),
+    ).toBeInTheDocument();
+    const confirm = screen
+      .getAllByRole("button", { name: "Create VM" })
+      .find((button) => button.closest(".ant-popconfirm, .ant-popover"));
+    await user.click(confirm!);
+    await waitFor(() => expect(onCreate).toHaveBeenCalled());
+    expect(onCreate.mock.calls[0][0]).toMatchObject({
+      cloud_home: true,
+      temporary_home: false,
+      create_home_volume: false,
+    });
+  });
+
+  it("choosing Temporary instead of cloud /home brings back the warning and its confirmation", async () => {
+    const user = userEvent.setup();
+    renderCreate(jest.fn(), {
+      ...catalog,
+      cloud_home_providers: ["hyperstack" as any],
+    });
+    const home = screen.getByRole("checkbox", {
+      name: /Persistent home volume mounted at/,
+    });
+    await waitFor(() => expect(home).toBeChecked());
+    await user.click(home);
+    const temporary = screen.getByRole("radio", {
+      name: /Temporary: erased every time/,
+    });
+    // keyboard: arrows move within the radio group
+    screen.getByRole("radio", { name: /Saved in cloud storage/ }).focus();
+    await user.keyboard("{ArrowDown}");
+    expect(temporary).toBeChecked();
+    expect(
+      screen.getByText("Temporary /home: erased every time this VM stops"),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("/home in cloud storage"),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Create VM" }));
+    expect(
+      await screen.findByText(
+        "Confirm that /home is erased every time this VM stops, or keep a home volume.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("shows the machine's boot disk read-only", async () => {

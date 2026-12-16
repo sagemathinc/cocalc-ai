@@ -3,7 +3,9 @@ import { CaretRightOutlined, PauseOutlined } from "@ant-design/icons";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
 import {
   stopKeepsHomeOnlyNote,
+  CLOUD_HOME_STOP_NOTE,
   TEMPORARY_HOME_STOP_WARNING,
+  vmHasCloudHome,
   vmHasTemporaryHome,
 } from "./compute-vm-providers";
 
@@ -35,8 +37,10 @@ export default function VmPowerControls({
       description={
         vmHasTemporaryHome(vm)
           ? TEMPORARY_HOME_STOP_WARNING
-          : (stopKeepsHomeOnlyNote(vm.provider, homeGb) ??
-            "Compute and Windows license charges stop, but persistent disk charges continue.")
+          : vmHasCloudHome(vm)
+            ? CLOUD_HOME_STOP_NOTE
+            : (stopKeepsHomeOnlyNote(vm.provider, homeGb) ??
+              "Compute and Windows license charges stop, but persistent disk charges continue.")
       }
       okText="Stop VM"
       cancelText="Keep running"

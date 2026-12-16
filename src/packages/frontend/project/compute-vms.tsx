@@ -84,6 +84,7 @@ import {
   volumeIncrementNote,
   volumeResizeNote,
   stopKeepsHomeOnlyNote,
+  vmHasCloudHome,
   vmHasTemporaryHome,
   volumeSizeInput,
   volumeSizeProblem,
@@ -438,10 +439,12 @@ function vmStoredRunningPriceEstimate(
         : []),
       vmHasTemporaryHome(vm)
         ? "Stopping deletes the server and its temporary /home; a stopped VM costs nothing."
-        : findManagedComputeProviderCapabilities(vm.provider)
-              ?.stoppedVmKeepsBootDisk === false
-          ? "Stopping deletes the server and its boot disk; only the /home volume costs money while the VM is stopped."
-          : "The persistent boot disk continues to cost money while the VM is stopped.",
+        : vmHasCloudHome(vm)
+          ? "Stopping saves /home to cloud storage, then deletes the server; a stopped VM costs nothing as a VM."
+          : findManagedComputeProviderCapabilities(vm.provider)
+                ?.stoppedVmKeepsBootDisk === false
+            ? "Stopping deletes the server and its boot disk; only the /home volume costs money while the VM is stopped."
+            : "The persistent boot disk continues to cost money while the VM is stopped.",
     ],
   );
 }
@@ -472,7 +475,9 @@ function vmStoredStoppedPriceEstimate(
     return storedPriceEstimate(homeVolume?.metadata?.billing?.rate, [
       vmHasTemporaryHome(vm)
         ? "A stopped VM keeps nothing: the server and its temporary /home are deleted."
-        : "A stopped VM keeps only its /home volume; the server and its boot disk are deleted.",
+        : vmHasCloudHome(vm)
+          ? "A stopped VM keeps only its /home, saved in cloud storage; the server is deleted."
+          : "A stopped VM keeps only its /home volume; the server and its boot disk are deleted.",
     ]);
   }
   return storedPriceEstimate(vm.metadata?.billing?.stopped_rate, [
@@ -731,7 +736,7 @@ export function VmCreateModal({
       !draft.create_home_volume &&
       !draft.home_volume &&
       (providerUi.capabilities.homeVolume === "required" ||
-        !draft.temporary_home));
+        (!draft.temporary_home && !draft.cloud_home)));
   const courseProjectIds = useMemo(
     () => defaultCourseConnectedProjectIds(connectedProjects),
     [connectedProjects],
@@ -829,11 +834,30 @@ export function VmCreateModal({
   const homeVolumeExpected =
     providerUi.capabilities.homeVolume !== "optional" &&
     operatingSystem === "linux";
-  const temporaryHome =
+  // the site keeps /home in cloud storage for this provider's VMs
+  const cloudHomeAvailable =
+    homeVolumeExpected &&
+    !recommendationMode &&
+    !!catalog?.cloud_home_providers?.includes(provider);
+  const noVolume =
     homeVolumeExpected &&
     !homeVolumeRequired &&
     !recommendationMode &&
     !usePersistentHomeVolume;
+  const cloudHome = noVolume && cloudHomeAvailable && !!draft.cloud_home;
+  const temporaryHome = noVolume && !cloudHome;
+  // cloud /home chosen, then a provider (or site) without it: fall back to
+  // a temporary /home, which must be confirmed like any other
+  useEffect(() => {
+    if (!open || !draft.cloud_home || cloudHomeAvailable) return;
+    const patch = {
+      cloud_home: false,
+      temporary_home: noVolume,
+      accept_temporary_home: false,
+    };
+    form.setFieldsValue(patch);
+    setDraft((current) => ({ ...current, ...patch }));
+  }, [open, draft.cloud_home, cloudHomeAvailable, noVolume, form]);
   const homeVolumeEstimate = draft.create_home_volume
     ? newVolumeEstimate
     : selectedVolume
@@ -1150,9 +1174,11 @@ export function VmCreateModal({
                             ? `new ${confirmedDraft.new_home_volume_size_gb} GB persistent volume`
                             : confirmedDraft.home_volume
                               ? `persistent volume ${confirmedDraft.home_volume}`
-                              : confirmedDraft.temporary_home
-                                ? "temporary (erased at every stop)"
-                                : "boot disk"}
+                              : confirmedDraft.cloud_home
+                                ? "cloud storage (restored at start, saved every 15 minutes and at stop)"
+                                : confirmedDraft.temporary_home
+                                  ? "temporary (erased at every stop)"
+                                  : "boot disk"}
                         </Text>
                         <Text type="secondary">
                           The boot disk size cannot currently be changed after
@@ -1161,12 +1187,13 @@ export function VmCreateModal({
                         {selectedVolume && (
                           <VolumeFundingStatus volume={selectedVolume} />
                         )}
-                        {confirmedDraft.temporary_home && (
-                          <Text type="danger" strong>
-                            /home is temporary: everything in it is erased every
-                            time this VM stops.
-                          </Text>
-                        )}
+                        {confirmedDraft.temporary_home &&
+                          !confirmedDraft.cloud_home && (
+                            <Text type="danger" strong>
+                              /home is temporary: everything in it is erased
+                              every time this VM stops.
+                            </Text>
+                          )}
                         {confirmedDraft.create_home_volume &&
                           confirmedDraft.funding_source && (
                             <VolumeRetentionNotice />
@@ -1844,6 +1871,9 @@ export function VmCreateModal({
             <Form.Item name="temporary_home" hidden valuePropName="checked">
               <Checkbox />
             </Form.Item>
+            <Form.Item name="cloud_home" hidden valuePropName="checked">
+              <Checkbox />
+            </Form.Item>
             <Form.Item
               style={{ marginBottom: usePersistentHomeVolume ? 8 : 16 }}
             >
@@ -1858,6 +1888,7 @@ export function VmCreateModal({
                       home_volume: undefined,
                       create_home_volume: true,
                       temporary_home: false,
+                      cloud_home: false,
                       new_home_volume_size_gb: normalizedVolumeSizeGb(
                         provider,
                         draft.new_home_volume_size_gb,
@@ -1866,10 +1897,13 @@ export function VmCreateModal({
                   } else {
                     setUsePersistentHomeVolume(false);
                     setTemporaryHomeChosen(homeVolumeExpected);
+                    // without a volume: cloud /home where the site offers
+                    // it (nothing is lost at a stop), else temporary
                     patchDraft({
                       home_volume: undefined,
                       create_home_volume: false,
-                      temporary_home: homeVolumeExpected,
+                      temporary_home: homeVolumeExpected && !cloudHomeAvailable,
+                      cloud_home: cloudHomeAvailable,
                       accept_temporary_home: false,
                     });
                   }
@@ -1882,6 +1916,51 @@ export function VmCreateModal({
                   " (recommended: without it, /home is erased every time the VM stops)"}
               </Checkbox>
             </Form.Item>
+            {noVolume && cloudHomeAvailable && (
+              <Form.Item
+                label="Without a volume, /home is"
+                style={{ marginBottom: 8 }}
+              >
+                <Radio.Group
+                  value={cloudHome ? "cloud" : "temporary"}
+                  onChange={(event) => {
+                    const cloud = event.target.value === "cloud";
+                    patchDraft({
+                      cloud_home: cloud,
+                      temporary_home: !cloud,
+                      accept_temporary_home: false,
+                    });
+                  }}
+                >
+                  <Space direction="vertical">
+                    <Radio value="cloud">
+                      Saved in cloud storage (recommended): restored when the VM
+                      starts, saved every 15 minutes and when it stops
+                    </Radio>
+                    <Radio value="temporary">
+                      Temporary: erased every time the VM stops
+                    </Radio>
+                  </Space>
+                </Radio.Group>
+              </Form.Item>
+            )}
+            {cloudHome && (
+              <Alert
+                showIcon
+                type="info"
+                title="/home in cloud storage"
+                description={
+                  <>
+                    <Text code>/home/user</Text> is restored onto the VM when it
+                    starts and saved every 15 minutes and before it stops, so a
+                    stop keeps your notebooks, packages and results. If the VM
+                    crashes, you get the last save. The VM is ready only after
+                    /home is restored.
+                  </>
+                }
+                style={{ marginBottom: 12 }}
+              />
+            )}
             {temporaryHome && (
               <Alert
                 showIcon
@@ -2972,7 +3051,9 @@ export function VmMachineTypeModal({
             ? "The persistent boot disk contains the VM's data and is tied to this location. Changing location requires a separate disk-migration workflow."
             : vmHasTemporaryHome(vm)
               ? "It has a temporary /home: the next start creates a new server of the chosen type with a fresh system disk and an empty /home."
-              : "Its /home volume is tied to this location. The next start creates a new server of the chosen type with a fresh system disk and attaches /home."
+              : vmHasCloudHome(vm)
+                ? "Its /home is in cloud storage: the next start creates a new server of the chosen type and restores /home onto it."
+                : "Its /home volume is tied to this location. The next start creates a new server of the chosen type with a fresh system disk and attaches /home."
         }
         style={{ marginBottom: 16 }}
       />
@@ -4492,6 +4573,14 @@ export function ProjectComputeVms({
                 Temporary /home
               </Tag>
             )}
+            {vmHasCloudHome(vm) && (
+              <Tag
+                title="/home is in cloud storage: restored at every start, saved every 15 minutes and before every stop."
+                style={{ width: "fit-content" }}
+              >
+                Cloud /home
+              </Tag>
+            )}
             {accountMode && (
               <Button
                 type="link"
@@ -4594,7 +4683,9 @@ export function ProjectComputeVms({
               <Text type="secondary" style={{ fontSize: 12 }}>
                 {vmHasTemporaryHome(vm)
                   ? "Server and its temporary /home deleted"
-                  : "Server deleted; /home kept"}
+                  : vmHasCloudHome(vm)
+                    ? "Server deleted; /home saved in cloud storage"
+                    : "Server deleted; /home kept"}
               </Text>
             )}
             {vm.provider_observation_error &&

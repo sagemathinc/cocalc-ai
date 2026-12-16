@@ -252,8 +252,24 @@ export function vmHasTemporaryHome(vm: {
   home_volume_id?: string | null;
   metadata?: Record<string, any> | null;
 }): boolean {
-  return !vm.home_volume_id && vm.metadata?.temporary_home === true;
+  return (
+    !vm.home_volume_id &&
+    vm.metadata?.temporary_home === true &&
+    vm.metadata?.cloud_home !== true
+  );
 }
+
+/** A VM whose /home lives in the site's cloud storage: restored at every
+ * start, saved every 15 minutes and before every stop. */
+export function vmHasCloudHome(vm: {
+  home_volume_id?: string | null;
+  metadata?: Record<string, any> | null;
+}): boolean {
+  return !vm.home_volume_id && vm.metadata?.cloud_home === true;
+}
+
+export const CLOUD_HOME_STOP_NOTE =
+  "Stopping saves /home to cloud storage first, then deletes the server. The next start restores /home.";
 
 export const TEMPORARY_HOME_STOP_WARNING =
   "This VM has a temporary /home: stopping it erases everything in /home.";

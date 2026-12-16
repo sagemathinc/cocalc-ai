@@ -756,6 +756,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       "--temporary-home",
       "no /home volume where a stop deletes the VM's disk (Hyperstack, RunPod): /home is ERASED every time the VM stops",
     )
+    .option(
+      "--cloud-home",
+      "no /home volume: /home is kept in the site's cloud storage, restored at start and saved every 15 minutes and before every stop (where the site offers it)",
+    )
     .option("--gpu-type <type>", "provider GPU type")
     .option("--gpu-count <count>", "number of GPUs")
     .option(
@@ -786,6 +790,13 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         if (opts.temporaryHome && (opts.homeVolume || opts.homeSizeGb != null))
           throw Error(
             "--temporary-home means no /home volume: drop --home-volume/--home-size-gb",
+          );
+        if (
+          opts.cloudHome &&
+          (opts.temporaryHome || opts.homeVolume || opts.homeSizeGb != null)
+        )
+          throw Error(
+            "--cloud-home means /home in cloud storage: drop --temporary-home/--home-volume/--home-size-gb",
           );
         if (opts.homeSizeGb != null && fundingSource)
           throw Error(
@@ -878,6 +889,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
                     : 20,
             home_volume: homeVolume,
             ...(opts.temporaryHome ? { temporary_home: true } : {}),
+            ...(opts.cloudHome ? { cloud_home: true } : {}),
             expected_home_volume_funding_version: opts.homeVolumeFundingVersion,
             ssh_public_key: key.key,
             configure_project_ssh:
