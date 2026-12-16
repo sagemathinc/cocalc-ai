@@ -190,16 +190,16 @@ export function classifySbCloudResult(result: {
     case SB_CLOUD_EXIT.headProblem:
       return { kind: "head-problem" };
   }
-  // only the last few non-JSON lines, sanitized: this text is stored and
-  // shown (never sb-cloud's raw output)
+  // Only stderr, sanitized as a whole BEFORE anything else looks at it;
+  // then only its last few non-JSON lines are kept. stdout (--json) and the
+  // --progress JSON lines are never kept. This text is stored and shown.
   const message =
-    sanitizeSbCloudText(
-      (result.stderr || result.stdout || "")
-        .split("\n")
-        .filter((line) => line.trim() && !line.trim().startsWith("{"))
-        .slice(-5)
-        .join("\n"),
-    ) || "sb-cloud failed";
+    sanitizeSbCloudText(boundedTail(result.stderr ?? "", 20_000))
+      .split("\n")
+      .filter((line) => line.trim() && !line.trim().startsWith("{"))
+      .slice(-5)
+      .join("\n")
+      .slice(-1000) || `sb-cloud failed (exit ${result.exit_code})`;
   if (/expired/i.test(message) && /credential|token/i.test(message)) {
     return { kind: "credentials-expired" };
   }
@@ -288,17 +288,44 @@ export function describeSbCloudProgress(
  * a VM without a home volume keeps its host keys in /etc/ssh. */
 export const HOME_SCRUB_COMMAND = `rm -rf -- "$HOME/.cocalc-managed-vm/ssh-host-keys" && { test ! -d "$HOME/.ssh" || find "$HOME/.ssh" -maxdepth 1 -type f -name '*_host_*' -delete; }`;
 
+/** The end of a long text, starting at a line boundary (so no line is
+ * cut mid-token). */
+function boundedTail(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const tail = text.slice(-max);
+  const nl = tail.indexOf("\n");
+  return nl >= 0 ? tail.slice(nl + 1) : "";
+}
+
+const SECRET_KEY_NAMES =
+  /\b([A-Za-z0-9_.-]*(?:token|secret|signature|credential|password|passwd|auth|key)[A-Za-z0-9_.-]*)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s&,;]+)/gi;
+
 /** Text from sb-cloud that the hub keeps (errors stored on the volume and
- * shown on the VM): URLs lose any userinfo and query string, long
- * credential-like runs are masked, and the length is capped. */
+ * shown on the VM). Applied to the whole message before it is split,
+ * stored or logged:
+ * - any whitespace-delimited token holding a percent-encoded URL, '@', '?'
+ *   or '&' is masked whole (an encoded copy of a URL or its query);
+ * - a URL keeps its scheme, host and path: its entire userinfo and its
+ *   entire query and fragment are masked;
+ * - userinfo without a scheme (user:secret@host) is masked;
+ * - values of secret-looking keys (token=, secret:, X-Amz-Signature=, ...)
+ *   are masked;
+ * - long credential-like runs (24+ base64/hex characters) are masked;
+ * - the result is capped at 2000 characters. */
 export function sanitizeSbCloudText(text: string): string {
   return text
+    .replace(/\S*%(?:3A%2F%2F|40|3F|26)\S*/gi, "[redacted]")
     .replace(
       /([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi,
       (_m, scheme) => `${scheme}[redacted]@`,
     )
-    .replace(/(https?:\/\/[^\s?#]*)[?#][^\s]*/gi, "$1?[redacted]")
-    .replace(/[A-Za-z0-9+/=_-]{40,}/g, "[redacted]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^\s?#]*)[?#]\S*/gi, "$1?[redacted]")
+    .replace(
+      /(^|[\s"'(<=])[^\s"'(<=@/:]+:[^\s@/]+@(?=[^\s@]+)/g,
+      "$1[redacted]@",
+    )
+    .replace(SECRET_KEY_NAMES, "$1$2[redacted]")
+    .replace(/[A-Za-z0-9+/_-]{24,}={0,2}/g, "[redacted]")
     .trim()
-    .slice(-1000);
+    .slice(-2000);
 }

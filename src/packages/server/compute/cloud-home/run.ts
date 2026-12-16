@@ -88,7 +88,9 @@ export interface CloudHomeContext {
   r2: CloudHomeR2Parent;
   bucket: string;
   shell: VmShell;
-  /** progress lines from sb-cloud --progress (stderr) */
+  /** sb-cloud's raw stderr as it arrives, for parseSbCloudProgress only:
+   * it may contain secrets, so a consumer must never store or log it (keep
+   * only parsed numbers, or sanitizeSbCloudText output) */
   onStderr?: (chunk: string) => void;
 }
 

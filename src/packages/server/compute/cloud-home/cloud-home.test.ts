@@ -282,30 +282,85 @@ describe("sb-cloud progress (sagebrush-agent #1012)", () => {
 });
 
 describe("sanitizeSbCloudText", () => {
-  const { sanitizeSbCloudText } = require("./sb-cloud");
-  test("drops URL userinfo, query strings and long tokens", () => {
+  const { sanitizeSbCloudText, classifySbCloudResult } = require("./sb-cloud");
+  const CANARY = "CANARYc4n4ry";
+
+  test("a canary in URL userinfo is masked, scheme and host kept", () => {
     const out = sanitizeSbCloudText(
-      "error: GET https://AKID:SECRETVALUE@acct.r2.cloudflarestorage.com/b/k?X-Amz-Security-Token=abc&X-Amz-Signature=def failed\n" +
-        "token FwoGZXIvYXdzEJr//////////wEaDOxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345 rejected",
+      `GET https://AKID:${CANARY}@acct.r2.cloudflarestorage.com/b/k failed`,
     );
-    expect(out).not.toMatch(/SECRETVALUE|X-Amz|abc&|FwoGZXIv/);
+    expect(out).not.toContain(CANARY);
+    expect(out).not.toContain("AKID");
     expect(out).toContain(
-      "https://[redacted]@acct.r2.cloudflarestorage.com/b/k?[redacted]",
+      "https://[redacted]@acct.r2.cloudflarestorage.com/b/k",
     );
-    expect(out).toContain("[redacted] rejected");
   });
-  test("an sb-cloud failure keeps only the last plain lines, sanitized", () => {
-    const { classifySbCloudResult } = require("./sb-cloud");
+
+  test("the entire query is masked, whatever its keys", () => {
+    const out = sanitizeSbCloudText(
+      `PUT https://acct.r2.cloudflarestorage.com/b/k?x-id=PutObject&X-Amz-Security-Token=${CANARY}&foo=${CANARY}#frag${CANARY}`,
+    );
+    expect(out).not.toContain(CANARY);
+    expect(out).not.toContain("x-id");
+    expect(out).toBe(
+      "PUT https://acct.r2.cloudflarestorage.com/b/k?[redacted]",
+    );
+  });
+
+  test("percent-encoded copies are masked", () => {
+    for (const encoded of [
+      `https%3A%2F%2FAKID%3A${CANARY}%40acct.example%2Fb`,
+      `next=%2Fb%3Fsig%3D${CANARY}`,
+      `user%40${CANARY}`,
+    ]) {
+      const out = sanitizeSbCloudText(`redirect to ${encoded} refused`);
+      expect(out).not.toContain(CANARY);
+      expect(out).toBe("redirect to [redacted] refused");
+    }
+  });
+
+  test("a non-URL endpoint with userinfo, and key=value secrets, are masked", () => {
+    const out = sanitizeSbCloudText(
+      `endpoint AKID:${CANARY}@acct.r2.cloudflarestorage.com:443 refused; session_token=${CANARY} secret: "${CANARY}" X-Amz-Signature=${CANARY}`,
+    );
+    expect(out).not.toContain(CANARY);
+    expect(out).toContain("[redacted]@acct.r2.cloudflarestorage.com:443");
+  });
+
+  test("long credential-like runs are masked", () => {
+    const out = sanitizeSbCloudText(
+      "token FwoGZXIvYXdzEJr//////////wEaDOxyzABCDEFGHIJ rejected",
+    );
+    expect(out).toBe("token [redacted] rejected");
+  });
+
+  test("a failure keeps only stderr's last plain lines; never stdout or progress JSON", () => {
     const r = classifySbCloudResult({
       exit_code: 1,
-      stdout: "",
+      stdout: `{"error":"x","endpoint":"https://AKID:${CANARY}@h/"}`,
       stderr:
-        '{"phase":"upload","bytes_done":1}\n' +
-        "a\nb\nc\nd\ne\nconnect https://x.example/p?sig=SECRET failed\n",
+        `{"phase":"upload","url":"https://h/?t=${CANARY}"}\n` +
+        `a\nb\nc\nd\ne\nconnect https://x.example/p?sig=${CANARY} failed\n`,
     });
     expect(r.kind).toBe("error");
     expect(r.message).toBe(
       "b\nc\nd\ne\nconnect https://x.example/p?[redacted] failed",
     );
+    const onlyStdout = classifySbCloudResult({
+      exit_code: 1,
+      stdout: `oops https://AKID:${CANARY}@h/`,
+      stderr: "",
+    });
+    expect(onlyStdout.message).toBe("sb-cloud failed (exit 1)");
+  });
+
+  test("a huge stderr is cut at a line boundary before sanitizing", () => {
+    const r = classifySbCloudResult({
+      exit_code: 1,
+      stdout: "",
+      stderr: `x https://h/?t=${CANARY}`.repeat(3000) + "\nlast line\n",
+    });
+    expect(r.message).not.toContain(CANARY);
+    expect(r.message.length).toBeLessThanOrEqual(1000);
   });
 });
