@@ -25,7 +25,7 @@ import {
 import { isEncryptedSecretSettingValue } from "@cocalc/util/secret-settings-crypto";
 import type { CloudVolumeRole } from "./sb-cloud";
 
-export type CloudVolumeState = "new" | "ready" | "error";
+export type CloudVolumeRowState = "new" | "ready" | "error";
 
 export interface CloudVolume {
   id: string;
@@ -34,7 +34,7 @@ export interface CloudVolume {
   owning_bay_id: string;
   role: CloudVolumeRole;
   bucket: string;
-  state: CloudVolumeState;
+  state: CloudVolumeRowState;
   head_snapshot: string | null;
   head_generation: number | null;
   restored_instance: string | null;

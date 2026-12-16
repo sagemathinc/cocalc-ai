@@ -223,6 +223,8 @@ export type SbCloudProgress = {
   /** the final line */
   done?: boolean;
   exit_code?: number;
+  /** on the final line: bytes the command transferred */
+  bytes?: number;
   head?: { generation?: number; snapshot?: string };
 };
 
