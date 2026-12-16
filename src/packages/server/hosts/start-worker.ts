@@ -238,13 +238,20 @@ const FAILED_DURING_DETAIL_FIELDS = [
 ] as const;
 
 export function failedDuringProgress(
-  last: { step: string; message: string; detail?: any } | undefined,
+  last:
+    | { step: string; message: string; detail?: any; started_at?: number }
+    | undefined,
+  now = Date.now(),
 ): Record<string, unknown> | undefined {
   if (last == null) return undefined;
   const out: Record<string, unknown> = {
     phase: last.step,
     message: last.message,
   };
+  if (last.started_at != null) {
+    // how long the op had been in this step when it failed
+    out.step_elapsed_ms = Math.max(0, now - last.started_at);
+  }
   const detail = last.detail;
   if (detail != null && typeof detail === "object") {
     for (const field of FAILED_DURING_DETAIL_FIELDS) {
@@ -2309,7 +2316,7 @@ async function handleOp(op: LroSummary): Promise<void> {
   let lastProgressKey: string | null = null;
   // The last non-terminal step, so a failure can still say where the op was.
   let lastActiveProgress:
-    | { step: string; message: string; detail?: any }
+    | { step: string; message: string; detail?: any; started_at: number }
     | undefined;
   const progressStep = async (
     step: string,
@@ -2318,7 +2325,7 @@ async function handleOp(op: LroSummary): Promise<void> {
     progress?: number,
   ) => {
     if (!TERMINAL_PROGRESS_STEPS.has(step)) {
-      lastActiveProgress = { step, message, detail };
+      lastActiveProgress = { step, message, detail, started_at: Date.now() };
     }
     let detailKey = "";
     if (detail !== undefined) {
@@ -3316,6 +3323,9 @@ async function handleOp(op: LroSummary): Promise<void> {
       ...(kind === "host-drain" ? { drain: actionResult } : {}),
     });
   } catch (err) {
+    // Taken before any cleanup below reports its own progress (for example
+    // stopping a host after a failed billing drain).
+    const failedDuring = failedDuringProgress(lastActiveProgress);
     const canceled =
       err instanceof HostOpCanceledError ||
       (typeof err === "object" &&
@@ -3392,21 +3402,31 @@ async function handleOp(op: LroSummary): Promise<void> {
       // Acknowledged recovery is not a verified reboot. Preserve that distinction
       // in the durable result without changing the host's actual status.
       const unverified = err instanceof HostReadinessUnverifiedError;
+      // The failed status and the final summary (with where it failed) go
+      // in one write, so no published failed snapshot lacks failed_during.
       const updated = await updateLro({
         op_id,
         status: "failed",
         error: `${err}`,
-        ...(unverified
+        ...(unverified ? { result: { host_id, ...err.result } } : {}),
+        progress_summary: unverified
           ? {
-              result: { host_id, ...err.result },
-              progress_summary: { phase: "readiness-unverified", host_id },
+              phase: "readiness-unverified",
+              host_id,
+              ...(failedDuring ? { failed_during: failedDuring } : {}),
             }
-          : {}),
+          : {
+              phase: "done",
+              message: "operation failed",
+              progress: 100,
+              host_id,
+              error: `${err}`,
+              ...(failedDuring ? { failed_during: failedDuring } : {}),
+            },
       });
       if (updated) {
         await publishSummary(updated);
       }
-      const failedDuring = failedDuringProgress(lastActiveProgress);
       await progressStep(
         unverified ? "readiness-unverified" : "done",
         unverified ? err.message : "operation failed",

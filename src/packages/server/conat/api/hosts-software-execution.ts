@@ -1035,6 +1035,19 @@ export async function upgradeHostSoftwareInternalHelper({
         rollout_elapsed_ms: Date.now() - preflightStarted,
       });
     }
+    if (directTargets.length > 0) {
+      // The host now downloads, checks and installs every direct target in
+      // one call. Report it as its own step, so a timeout here is not
+      // attributed to the preflight that just passed.
+      await onProgress?.({
+        rollout_phase: "artifact.host_upgrade_call",
+        rollout_phase_label: "Host downloading and installing artifacts",
+        rollout_phase_owner: "artifact installation",
+        rollout_deadline_at: new Date(
+          Date.now() + HOST_UPGRADE_RPC_TIMEOUT_MS,
+        ).toISOString(),
+      });
+    }
     response =
       directTargets.length > 0
         ? await client.upgradeSoftware({
