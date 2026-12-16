@@ -3,12 +3,10 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { useEffect, useState } from "react";
-
 import type { ClaimableMembershipPackage } from "@cocalc/conat/hub/api/purchases";
-import { getClaimableMembershipPackages } from "@cocalc/frontend/purchases/api";
 
 export const SITE_LICENSE_OFFERS_ID = "membership-site-license-offers";
+export const MEMBERSHIPS_CARD_ID = "membership-memberships";
 
 export interface ClaimableOfferSummary {
   // memberships the account can claim or request right now
@@ -48,37 +46,4 @@ export function summarizeClaimableOffers(
     institution:
       institutions.size === 1 && !unnamed ? [...institutions][0] : undefined,
   };
-}
-
-// Loads the memberships this account can claim or request, so the Membership
-// page can show them inline instead of behind a button. Keeps the previous
-// summary while a refresh is in flight, so the card doesn't flicker.
-export function useClaimableOfferSummary(
-  accountId: string | undefined,
-  refreshToken: number,
-): ClaimableOfferSummary {
-  const [summary, setSummary] = useState<ClaimableOfferSummary>({ count: 0 });
-  useEffect(() => {
-    if (!accountId) {
-      setSummary({ count: 0 });
-      return;
-    }
-    let canceled = false;
-    void (async () => {
-      try {
-        const rows = await getClaimableMembershipPackages({
-          include_claimed_site_license_pools: true,
-        });
-        if (!canceled) setSummary(summarizeClaimableOffers(rows ?? []));
-      } catch {
-        // The fallback button still opens the full claim dialog, which
-        // reports the error.
-        if (!canceled) setSummary({ count: 0 });
-      }
-    })();
-    return () => {
-      canceled = true;
-    };
-  }, [accountId, refreshToken]);
-  return summary;
 }

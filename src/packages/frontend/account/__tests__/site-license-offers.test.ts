@@ -5,10 +5,6 @@
 
 import { summarizeClaimableOffers } from "../site-license-offers";
 
-jest.mock("@cocalc/frontend/purchases/api", () => ({
-  getClaimableMembershipPackages: jest.fn(),
-}));
-
 describe("summarizeClaimableOffers", () => {
   const row = (overrides: Record<string, unknown>) =>
     ({ kind: "site", package_id: "p", ...overrides }) as any;

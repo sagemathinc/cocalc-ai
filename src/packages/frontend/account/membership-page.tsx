@@ -4,7 +4,7 @@
  */
 
 import { Alert, Button, Modal, Space, Tag, Table, Typography } from "antd";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { defineMessage } from "react-intl";
 
 import { useActions, useTypedRedux } from "@cocalc/frontend/app-framework";
@@ -40,8 +40,9 @@ import {
   SITE_LICENSE_REMINDER_DISMISSALS,
 } from "./site-license-reminder-preferences";
 import {
+  MEMBERSHIPS_CARD_ID,
   SITE_LICENSE_OFFERS_ID,
-  useClaimableOfferSummary,
+  summarizeClaimableOffers,
 } from "./site-license-offers";
 import { UseBalance } from "./balance-toward-subs";
 
@@ -95,6 +96,8 @@ function MembershipSettingsContent() {
   const {
     account_id,
     candidateRows,
+    claimablePackages,
+    dataVersion,
     details,
     error,
     loading,
@@ -128,7 +131,18 @@ function MembershipSettingsContent() {
     useState<string>("site-license");
   const [siteLicenseRefreshToken, setSiteLicenseRefreshToken] =
     useState<number>(0);
-  const offers = useClaimableOfferSummary(account_id, siteLicenseRefreshToken);
+  const impersonation = useTypedRedux("account", "impersonation");
+  const offers = useMemo(
+    () => summarizeClaimableOffers(claimablePackages),
+    [claimablePackages],
+  );
+  // Unsolicited offers stay hidden while an admin impersonates, like the app
+  // banners; the manual button below still opens the full dialog.
+  const hasOffers = impersonation == null && offers.count > 0;
+  // The inline panel reloads whenever the page data does, including after a
+  // claim or request made from an app banner (cocalc:membership-changed).
+  const siteLicensePanelRefreshToken = siteLicenseRefreshToken + dataVersion;
+  const hadOffersRef = useRef(hasOffers);
   const [reverificationStatus, setReverificationStatus] =
     useState<SiteLicenseAffiliationReverificationUserStatus | null>(null);
   const [reverificationError, setReverificationError] = useState<string>("");
@@ -198,6 +212,18 @@ function MembershipSettingsContent() {
     };
   }, [account_id, siteLicenseReverificationKey, siteLicenseRefreshToken]);
 
+  useEffect(() => {
+    const hadOffers = hadOffersRef.current;
+    hadOffersRef.current = hasOffers;
+    if (!hadOffers || hasOffers) return;
+    // The offers card just went away (the last offer was claimed or
+    // requested). Don't leave keyboard focus on the removed card.
+    const active = document.activeElement;
+    if (active == null || active === document.body || !active.isConnected) {
+      document.getElementById(MEMBERSHIPS_CARD_ID)?.focus();
+    }
+  }, [hasOffers]);
+
   if (!account_id) return null;
   if (loading && !membership) return <Loading />;
   if (error) return <Alert type="error" title={error} />;
@@ -213,7 +239,6 @@ function MembershipSettingsContent() {
   const hasSiteLicenseRow = candidateRows.some(
     (row) => row.action === "site-license",
   );
-  const hasOffers = offers.count > 0;
   const offersTitle = offers.institution
     ? `Available through ${offers.institution}`
     : "Memberships available to you";
@@ -365,7 +390,7 @@ function MembershipSettingsContent() {
               <Suspense fallback={<Loading />}>
                 <ClaimableMembershipPackagesPanel
                   onChanged={refreshMembership}
-                  refreshToken={siteLicenseRefreshToken}
+                  refreshToken={siteLicensePanelRefreshToken}
                 />
               </Suspense>
             </Space>
@@ -388,133 +413,140 @@ function MembershipSettingsContent() {
         </SettingsCard>
       ) : null}
 
-      <SettingsCard title="Memberships">
-        <Space vertical style={{ width: "100%" }}>
-          {candidateRows.length === 0 ? (
-            <Text type="secondary">No active memberships.</Text>
-          ) : (
-            <Table
-              size="small"
-              pagination={false}
-              dataSource={candidateRows}
-              columns={[
-                {
-                  title: "Source",
-                  dataIndex: "source",
-                },
-                {
-                  title: "Membership",
-                  dataIndex: "membership",
-                },
-                {
-                  title: "State",
-                  dataIndex: "state",
-                  render: (value) => (
-                    <Tag color={membershipStateColor(value)}>{value}</Tag>
-                  ),
-                },
-                {
-                  title: "Note",
-                  dataIndex: "note",
-                  render: (value, row) =>
-                    siteLicenseReverificationNote(
-                      reverificationSeatForRow(reverificationStatus, row),
-                    ) ?? value,
-                },
-                {
-                  title: "Action",
-                  key: "action",
-                  render: (_, row) => {
-                    if (row.action === "personal") {
-                      if (row.subscriptionRenewalState) {
+      <div
+        id={MEMBERSHIPS_CARD_ID}
+        tabIndex={-1}
+        role="region"
+        aria-label="Memberships"
+      >
+        <SettingsCard title="Memberships">
+          <Space vertical style={{ width: "100%" }}>
+            {candidateRows.length === 0 ? (
+              <Text type="secondary">No active memberships.</Text>
+            ) : (
+              <Table
+                size="small"
+                pagination={false}
+                dataSource={candidateRows}
+                columns={[
+                  {
+                    title: "Source",
+                    dataIndex: "source",
+                  },
+                  {
+                    title: "Membership",
+                    dataIndex: "membership",
+                  },
+                  {
+                    title: "State",
+                    dataIndex: "state",
+                    render: (value) => (
+                      <Tag color={membershipStateColor(value)}>{value}</Tag>
+                    ),
+                  },
+                  {
+                    title: "Note",
+                    dataIndex: "note",
+                    render: (value, row) =>
+                      siteLicenseReverificationNote(
+                        reverificationSeatForRow(reverificationStatus, row),
+                      ) ?? value,
+                  },
+                  {
+                    title: "Action",
+                    key: "action",
+                    render: (_, row) => {
+                      if (row.action === "personal") {
+                        if (row.subscriptionRenewalState) {
+                          return (
+                            <Tooltip title="Your membership renewal is being processed. Membership changes will be available when it finishes.">
+                              <span>
+                                <Button disabled>Manage</Button>
+                              </span>
+                            </Tooltip>
+                          );
+                        }
                         return (
-                          <Tooltip title="Your membership renewal is being processed. Membership changes will be available when it finishes.">
-                            <span>
-                              <Button disabled>Manage</Button>
-                            </span>
-                          </Tooltip>
-                        );
-                      }
-                      return (
-                        <Button onClick={openPersonalMembershipManage}>
-                          Manage
-                        </Button>
-                      );
-                    }
-                    if (row.action === "site-license") {
-                      const seat = reverificationSeatForRow(
-                        reverificationStatus,
-                        row,
-                      );
-                      return (
-                        <Space wrap size="small">
-                          <Button
-                            onClick={() => openSiteLicenseManage(row.source)}
-                          >
+                          <Button onClick={openPersonalMembershipManage}>
                             Manage
                           </Button>
-                          {seat != null ? (
+                        );
+                      }
+                      if (row.action === "site-license") {
+                        const seat = reverificationSeatForRow(
+                          reverificationStatus,
+                          row,
+                        );
+                        return (
+                          <Space wrap size="small">
                             <Button
-                              disabled={!seat.can_refresh_with_verified_email}
-                              loading={
-                                reverifyingSiteLicenseId ===
-                                seat.site_license_id
-                              }
-                              onClick={() =>
-                                void reverifySiteLicense(seat.site_license_id)
-                              }
+                              onClick={() => openSiteLicenseManage(row.source)}
                             >
-                              Reverify
+                              Manage
                             </Button>
-                          ) : null}
-                        </Space>
-                      );
-                    }
-                    return <Text type="secondary">-</Text>;
+                            {seat != null ? (
+                              <Button
+                                disabled={!seat.can_refresh_with_verified_email}
+                                loading={
+                                  reverifyingSiteLicenseId ===
+                                  seat.site_license_id
+                                }
+                                onClick={() =>
+                                  void reverifySiteLicense(seat.site_license_id)
+                                }
+                              >
+                                Reverify
+                              </Button>
+                            ) : null}
+                          </Space>
+                        );
+                      }
+                      return <Text type="secondary">-</Text>;
+                    },
                   },
-                },
-              ]}
-            />
-          )}
-          {!hasSiteLicenseRow && !hasOffers ? (
-            <div>
-              <Button
-                type="link"
-                size="small"
-                style={{ paddingInline: 0 }}
-                onClick={() => openSiteLicenseManage()}
-              >
-                Manage site license and reserved seats
-              </Button>
-            </div>
-          ) : null}
-          {hiddenSiteLicenseReminderCount > 0 ? (
-            <Alert
-              showIcon
-              type="info"
-              title={`Site-license reminders are hidden for ${hiddenSiteLicenseReminderCount} ${
-                hiddenSiteLicenseReminderCount === 1 ? "license" : "licenses"
-              }`}
-              description="You previously chose not to show claim reminders for these licenses."
-              action={
+                ]}
+              />
+            )}
+            {!hasSiteLicenseRow && !hasOffers ? (
+              <div>
                 <Button
-                  onClick={() =>
-                    accountActions.set_other_settings(
-                      SITE_LICENSE_REMINDER_DISMISSALS,
-                      {},
-                    )
-                  }
+                  type="link"
+                  size="small"
+                  style={{ paddingInline: 0 }}
+                  onClick={() => openSiteLicenseManage()}
                 >
-                  Show reminders again
+                  Manage site license and reserved seats
                 </Button>
-              }
-            />
-          ) : null}
-          {reverificationError ? (
-            <Alert type="error" title={reverificationError} />
-          ) : null}
-        </Space>
-      </SettingsCard>
+              </div>
+            ) : null}
+            {hiddenSiteLicenseReminderCount > 0 ? (
+              <Alert
+                showIcon
+                type="info"
+                title={`Site-license reminders are hidden for ${hiddenSiteLicenseReminderCount} ${
+                  hiddenSiteLicenseReminderCount === 1 ? "license" : "licenses"
+                }`}
+                description="You previously chose not to show claim reminders for these licenses."
+                action={
+                  <Button
+                    onClick={() =>
+                      accountActions.set_other_settings(
+                        SITE_LICENSE_REMINDER_DISMISSALS,
+                        {},
+                      )
+                    }
+                  >
+                    Show reminders again
+                  </Button>
+                }
+              />
+            ) : null}
+            {reverificationError ? (
+              <Alert type="error" title={reverificationError} />
+            ) : null}
+          </Space>
+        </SettingsCard>
+      </div>
 
       <Modal
         open={siteLicenseManageOpen}
@@ -531,7 +563,7 @@ function MembershipSettingsContent() {
                 setSiteLicenseManageSource(source);
               }
             }}
-            refreshToken={siteLicenseRefreshToken}
+            refreshToken={siteLicensePanelRefreshToken}
           />
         </Suspense>
       </Modal>
