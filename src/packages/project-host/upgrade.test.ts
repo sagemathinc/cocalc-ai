@@ -1341,10 +1341,17 @@ describe("artifact download and checksum run outside the project-host process", 
           currentLink: path.join(root, "current"),
         } as any;
       };
-      const first = __test__.downloadAndInstall(resolvedFor("root-a"));
-      while (!fs.existsSync(holding)) {
+      let firstSettled = false;
+      const first = __test__
+        .downloadAndInstall(resolvedFor("root-a"))
+        .finally(() => {
+          firstSettled = true;
+        });
+      // fail fast if the first install ends before reaching its checksum
+      while (!fs.existsSync(holding) && !firstSettled) {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
+      expect(fs.existsSync(holding)).toBe(true);
       const second = await __test__.downloadAndInstall(resolvedFor("root-b"));
       fs.writeFileSync(release, "");
       const firstResult = await first;
