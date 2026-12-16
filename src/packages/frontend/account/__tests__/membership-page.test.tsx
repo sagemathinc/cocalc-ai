@@ -19,6 +19,8 @@ const mockClaimableMembershipPackagesPanel = jest.fn();
 const mockMembershipPurchaseModal = jest.fn();
 const getSiteLicenseAffiliationReverificationStatus = jest.fn();
 const refreshSiteLicenseAffiliationVerification = jest.fn();
+const getClaimableMembershipPackages = jest.fn();
+const mockEducatorOffersCard = jest.fn();
 const refresh = jest.fn();
 const setAccountState = jest.fn();
 const setOtherSettings = jest.fn();
@@ -26,7 +28,10 @@ let planChooserRequested = false;
 let siteLicenseReminderDismissals: Record<string, number> = {};
 
 jest.mock("../educator-offers", () => ({
-  EducatorOffersCard: () => null,
+  EducatorOffersCard: (props: unknown) => {
+    mockEducatorOffersCard(props);
+    return null;
+  },
 }));
 
 jest.mock("../membership-settings-data", () => ({
@@ -101,6 +106,8 @@ jest.mock("../balance-toward-subs", () => ({
 }));
 
 jest.mock("@cocalc/frontend/purchases/api", () => ({
+  getClaimableMembershipPackages: (...args: any[]) =>
+    getClaimableMembershipPackages(...args),
   getSiteLicenseAffiliationReverificationStatus: (...args: any[]) =>
     getSiteLicenseAffiliationReverificationStatus(...args),
   refreshSiteLicenseAffiliationVerification: (...args: any[]) =>
@@ -207,6 +214,7 @@ describe("MembershipPage", () => {
       seats: [],
     });
     refreshSiteLicenseAffiliationVerification.mockResolvedValue([]);
+    getClaimableMembershipPackages.mockResolvedValue([]);
   });
 
   it("offers the navigation visibility setting", () => {
@@ -1081,5 +1089,111 @@ describe("MembershipPage", () => {
     render(<MembershipPage />);
 
     expect(await screen.findByText("Reverify now")).toBeTruthy();
+  });
+
+  it("shows claimable site-license memberships inline instead of behind a button", async () => {
+    getClaimableMembershipPackages.mockResolvedValue([
+      {
+        kind: "site",
+        package_id: "pool-student",
+        seat_status: "claimable",
+        site_license_name: "Example University",
+      },
+      {
+        kind: "site",
+        package_id: "pool-instructor",
+        pending_request_id: null,
+        requires_approval: true,
+        site_license_name: "Example University",
+      },
+    ]);
+    useMembershipSettingsData.mockReturnValue(
+      baseData({ membership: { class: "free", source: "free" } }),
+    );
+
+    render(<MembershipPage />);
+
+    const region = await screen.findByRole("region", {
+      name: "Available through Example University",
+    });
+    expect(within(region).getByText("site license panel")).toBeTruthy();
+    expect(getClaimableMembershipPackages).toHaveBeenCalledWith({
+      include_claimed_site_license_pools: true,
+    });
+    expect(
+      screen.queryByRole("button", {
+        name: "Manage site license and reserved seats",
+      }),
+    ).toBeNull();
+
+    // the educational card points at the inline options and moves focus there
+    const educatorProps = mockEducatorOffersCard.mock.calls.at(-1)?.[0] as {
+      siteLicenseOffers?: { institution?: string; onShow: () => void };
+    };
+    expect(educatorProps.siteLicenseOffers?.institution).toBe(
+      "Example University",
+    );
+    act(() => educatorProps.siteLicenseOffers?.onShow());
+    expect(document.activeElement).toBe(region);
+  });
+
+  it("refreshes the inline memberships after a claim", async () => {
+    getClaimableMembershipPackages.mockResolvedValueOnce([
+      { kind: "site", package_id: "pool-student", seat_status: "claimable" },
+    ]);
+    useMembershipSettingsData.mockReturnValue(
+      baseData({ membership: { class: "free", source: "free" } }),
+    );
+
+    render(<MembershipPage />);
+    await screen.findByRole("region", {
+      name: "Memberships available to you",
+    });
+
+    getClaimableMembershipPackages.mockResolvedValue([
+      { kind: "site", package_id: "pool-student", seat_status: "claimed" },
+    ]);
+    const panelProps = mockClaimableMembershipPackagesPanel.mock.calls.at(
+      -1,
+    )?.[0] as { onChanged: () => void };
+    await act(async () => {
+      panelProps.onChanged();
+    });
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Memberships available to you" }),
+      ).toBeNull(),
+    );
+    expect(refresh).toHaveBeenCalled();
+  });
+
+  it("keeps only the small manage button when nothing is claimable", async () => {
+    getClaimableMembershipPackages.mockResolvedValue([
+      {
+        kind: "site",
+        package_id: "pool-instructor",
+        pending_request_id: "request-1",
+        site_license_name: "Example University",
+      },
+    ]);
+    useMembershipSettingsData.mockReturnValue(
+      baseData({ membership: { class: "free", source: "free" } }),
+    );
+
+    render(<MembershipPage />);
+    await waitFor(() =>
+      expect(getClaimableMembershipPackages).toHaveBeenCalled(),
+    );
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Manage site license and reserved seats",
+      }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("region")).toBeNull();
+    expect(
+      mockEducatorOffersCard.mock.calls.at(-1)?.[0]?.siteLicenseOffers,
+    ).toBeUndefined();
   });
 });

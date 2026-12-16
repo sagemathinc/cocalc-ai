@@ -44,7 +44,15 @@ import { SettingsCard } from "./settings-card";
 
 const { Paragraph, Text } = Typography;
 
-export function EducatorOffersCard({ onChanged }: { onChanged?: () => void }) {
+export function EducatorOffersCard({
+  onChanged,
+  siteLicenseOffers,
+}: {
+  onChanged?: () => void;
+  // set when the account can claim or request memberships from a site
+  // license or reserved seat, which usually beats buying one here
+  siteLicenseOffers?: { institution?: string; onShow: () => void };
+}) {
   const { offers, error } = useEducatorOffers();
   const [subscribeTier, setSubscribeTier] = useState<string | null>(null);
   const [termTier, setTermTier] = useState<EducatorOfferTier | null>(null);
@@ -55,6 +63,21 @@ export function EducatorOffersCard({ onChanged }: { onChanged?: () => void }) {
   return (
     <SettingsCard title="Educational memberships">
       <Space orientation="vertical" size="middle" style={{ width: "100%" }}>
+        {siteLicenseOffers ? (
+          <Alert
+            type="info"
+            showIcon
+            title={
+              siteLicenseOffers.institution
+                ? `Your institution, ${siteLicenseOffers.institution}, provides CoCalc memberships.`
+                : "Memberships are available to your account through a site license or reserved seat."
+            }
+            description="Check those options before buying an educational membership."
+            action={
+              <Button onClick={siteLicenseOffers.onShow}>See options</Button>
+            }
+          />
+        ) : null}
         {eligibility.eligible ? (
           <Paragraph type="secondary" style={{ marginBottom: 0 }}>
             Your verified email address {eligibility.email_address} qualifies

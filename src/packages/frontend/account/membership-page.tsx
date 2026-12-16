@@ -39,6 +39,10 @@ import {
   normalizeSiteLicenseReminderDismissals,
   SITE_LICENSE_REMINDER_DISMISSALS,
 } from "./site-license-reminder-preferences";
+import {
+  SITE_LICENSE_OFFERS_ID,
+  useClaimableOfferSummary,
+} from "./site-license-offers";
 import { UseBalance } from "./balance-toward-subs";
 
 const { Paragraph, Text } = Typography;
@@ -124,6 +128,7 @@ function MembershipSettingsContent() {
     useState<string>("site-license");
   const [siteLicenseRefreshToken, setSiteLicenseRefreshToken] =
     useState<number>(0);
+  const offers = useClaimableOfferSummary(account_id, siteLicenseRefreshToken);
   const [reverificationStatus, setReverificationStatus] =
     useState<SiteLicenseAffiliationReverificationUserStatus | null>(null);
   const [reverificationError, setReverificationError] = useState<string>("");
@@ -208,6 +213,15 @@ function MembershipSettingsContent() {
   const hasSiteLicenseRow = candidateRows.some(
     (row) => row.action === "site-license",
   );
+  const hasOffers = offers.count > 0;
+  const offersTitle = offers.institution
+    ? `Available through ${offers.institution}`
+    : "Memberships available to you";
+  const showOffers = () => {
+    const element = document.getElementById(SITE_LICENSE_OFFERS_ID);
+    element?.scrollIntoView?.({ block: "start" });
+    element?.focus?.({ preventScroll: true });
+  };
   const refreshMembership = () => {
     window.dispatchEvent(new Event("cocalc:membership-changed"));
     refresh();
@@ -334,6 +348,31 @@ function MembershipSettingsContent() {
         </Space>
       </SettingsCard>
 
+      {hasOffers ? (
+        <div
+          id={SITE_LICENSE_OFFERS_ID}
+          tabIndex={-1}
+          role="region"
+          aria-label={offersTitle}
+        >
+          <SettingsCard title={offersTitle}>
+            <Space vertical size="small" style={{ width: "100%" }}>
+              <Text type="secondary">
+                {offers.institution
+                  ? `${offers.institution} provides these memberships to accounts with your verified email address.`
+                  : "These memberships are available to your account."}
+              </Text>
+              <Suspense fallback={<Loading />}>
+                <ClaimableMembershipPackagesPanel
+                  onChanged={refreshMembership}
+                  refreshToken={siteLicenseRefreshToken}
+                />
+              </Suspense>
+            </Space>
+          </SettingsCard>
+        </div>
+      ) : null}
+
       {isPaidPersonalMembership(personalMembership) ? (
         <SettingsCard title="Personal membership billing">
           <PersonalMembershipDetails
@@ -437,12 +476,17 @@ function MembershipSettingsContent() {
               ]}
             />
           )}
-          {!hasSiteLicenseRow ? (
-            <Space wrap>
-              <Button onClick={() => openSiteLicenseManage()}>
+          {!hasSiteLicenseRow && !hasOffers ? (
+            <div>
+              <Button
+                type="link"
+                size="small"
+                style={{ paddingInline: 0 }}
+                onClick={() => openSiteLicenseManage()}
+              >
                 Manage site license and reserved seats
               </Button>
-            </Space>
+            </div>
           ) : null}
           {hiddenSiteLicenseReminderCount > 0 ? (
             <Alert
@@ -493,7 +537,14 @@ function MembershipSettingsContent() {
       </Modal>
 
       <Suspense fallback={null}>
-        <EducatorOffersCard onChanged={refreshMembership} />
+        <EducatorOffersCard
+          onChanged={refreshMembership}
+          siteLicenseOffers={
+            hasOffers
+              ? { institution: offers.institution, onShow: showOffers }
+              : undefined
+          }
+        />
       </Suspense>
 
       <MembershipPurchaseModal
