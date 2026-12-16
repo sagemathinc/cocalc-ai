@@ -1311,12 +1311,13 @@ describe("artifact download and checksum run outside the project-host process", 
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "cocalc-upgrade-io-"));
     const archivePath = createArchive(base);
     const served = await serveFile(archivePath);
+    const release = path.join(base, "release");
+    let first: Promise<any> | undefined;
     try {
       process.env.COCALC_DATA = path.join(base, "data");
       const binDir = path.join(base, "bin");
       fs.mkdirSync(binDir);
       const holding = path.join(base, "first-holding");
-      const release = path.join(base, "release");
       const real = execFileSync("sh", ["-c", "command -v sha256sum"])
         .toString()
         .trim();
@@ -1342,13 +1343,16 @@ describe("artifact download and checksum run outside the project-host process", 
         } as any;
       };
       let firstSettled = false;
-      const first = __test__
-        .downloadAndInstall(resolvedFor("root-a"))
-        .finally(() => {
-          firstSettled = true;
-        });
+      first = __test__.downloadAndInstall(resolvedFor("root-a")).finally(() => {
+        firstSettled = true;
+      });
       // fail fast if the first install ends before reaching its checksum
-      while (!fs.existsSync(holding) && !firstSettled) {
+      const waitUntil = Date.now() + 30_000;
+      while (
+        !fs.existsSync(holding) &&
+        !firstSettled &&
+        Date.now() < waitUntil
+      ) {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
       expect(fs.existsSync(holding)).toBe(true);
@@ -1362,6 +1366,9 @@ describe("artifact download and checksum run outside the project-host process", 
       const downloads = path.join(base, "data", "cache", "software-downloads");
       expect(fs.readdirSync(downloads)).toEqual([]);
     } finally {
+      // never leave the first install waiting on the wrapper
+      fs.writeFileSync(release, "");
+      await first?.catch(() => {});
       await served.close();
       fs.rmSync(base, { recursive: true, force: true });
     }
