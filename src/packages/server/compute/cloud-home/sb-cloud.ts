@@ -273,3 +273,10 @@ export function describeSbCloudProgress(
   if (p.bytes_per_second) parts.push(`${gb(p.bytes_per_second)}/s`);
   return parts.length > 1 ? `${parts[0]}: ${parts.slice(1).join(", ")}` : what;
 }
+
+/** Never part of a saved /home: SSH host private keys (an older bootstrap
+ * kept a VM's identity in ~/.cocalc-managed-vm/ssh-host-keys, and anyone
+ * with the volume could then impersonate the VM). Run after every restore
+ * and before every push of the home volume, as a backstop: the bootstrap of
+ * a VM without a home volume keeps its host keys in /etc/ssh. */
+export const HOME_SCRUB_COMMAND = `rm -rf -- "$HOME/.cocalc-managed-vm/ssh-host-keys" && { test ! -d "$HOME/.ssh" || find "$HOME/.ssh" -maxdepth 1 -type f -name '*_host_*' -delete; }`;

@@ -24,6 +24,7 @@ import {
 import {
   classifySbCloudResult,
   finishCkptRestoreCommand,
+  HOME_SCRUB_COMMAND,
   parseSbCloudProgress,
   pushConfirmed,
   sbCloudCommand,
@@ -63,6 +64,17 @@ export interface VmShell {
       onStderr?: (chunk: string) => void;
     },
   ): Promise<VmShellResult>;
+}
+
+async function scrubHome(ctx: CloudHomeContext): Promise<void> {
+  const r = await ctx.shell.run(HOME_SCRUB_COMMAND, {
+    timeoutMs: SECRETS_TIMEOUT_MS,
+  });
+  if (r.exit_code !== 0) {
+    throw new Error(
+      `could not remove SSH host keys from /home: ${r.stderr.trim().slice(-300)}`,
+    );
+  }
 }
 
 export interface CloudHomeContext {
@@ -248,6 +260,7 @@ export async function restoreCloudVolume(
         }
       }
     }
+    if (role === "home") await scrubHome(ctx);
     const recorded = await recordCloudVolumeRestore({
       id: volume.id,
       instance: ctx.vm.instance,
@@ -320,6 +333,7 @@ export async function pushCloudVolume(
   }
   try {
     await installCredentials(ctx, volume, reason);
+    if (role === "home") await scrubHome(ctx);
     const push = await sbCloud(ctx, volume, "push", PUSH_TIMEOUT_MS);
     if (push.kind !== "ok") return await recordFailure(volume, push);
     const base = volume.head_generation;

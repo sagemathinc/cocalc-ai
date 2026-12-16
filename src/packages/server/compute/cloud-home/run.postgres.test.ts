@@ -60,6 +60,7 @@ class FakeVm implements VmShell {
   remote: Map<string, { generation: number; snapshot: string }>;
   pushResult: "ok" | "stale" | "error" = "ok";
   secretsRefused = false;
+  scrubs = 0;
   secrets = new Map<string, any>();
   constructor(
     remote = new Map<string, { generation: number; snapshot: string }>(),
@@ -91,6 +92,10 @@ class FakeVm implements VmShell {
     }
     if (command.includes("mv "))
       return { exit_code: 0, stdout: "", stderr: "" };
+    if (command.includes("ssh-host-keys")) {
+      this.scrubs++;
+      return { exit_code: 0, stdout: "", stderr: "" };
+    }
     const name = /SBCLOUD_NAME='([^']+)'/.exec(command)![1];
     const op = / \/usr\/local\/bin\/sb-cloud (\w+)/.exec(command)![1];
     expect(command).not.toContain("--force");
@@ -185,6 +190,8 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       ok: true,
     });
     expect(await pushCloudVolume(ctx1, "home", "stop")).toEqual({ ok: true });
+    // host keys are scrubbed after the restore and before each push
+    expect(vm1.scrubs).toBe(3);
     let row = (await getVmCloudVolume(vm_id, "home"))!;
     expect(row).toMatchObject({
       head_generation: 2,

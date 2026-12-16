@@ -2339,6 +2339,11 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
         }),
       ),
     );
+    // the keys sshd accepts come from the hub's records on every start,
+    // never from what the restored /home holds
+    await observeVmPhase(current, "cloud_home_ssh_keys", async () =>
+      ensureProviderComputeSshAccess(current),
+    );
   }
   let next = await updateComputeVm(vm.id, {
     state: "ready",

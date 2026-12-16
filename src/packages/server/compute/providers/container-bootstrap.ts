@@ -96,8 +96,28 @@ runuser -u user -- mkdir -p /home/user/.ssh
 runuser -u user -- tee /home/user/.ssh/authorized_keys </var/lib/cocalc-managed-vm/authorized_keys >/dev/null
 runuser -u user -- chmod 0700 /home/user/.ssh 2>/dev/null || true
 runuser -u user -- chmod 0600 /home/user/.ssh/authorized_keys 2>/dev/null || true
-
-# the SSH host identity lives on /home, so it survives every stop (a new
+${
+  opts.homeVolume === false
+    ? `# sshd reads the keys ONLY from here (AuthorizedKeysFile below): root-owned,
+# outside /home, so a ~/.ssh/authorized_keys restored with a cloud /home is
+# never consulted (it could hold a key revoked since). The worker rewrites
+# this file from the hub's records on every start.
+install -d -m 0755 -o root -g root /etc/ssh/authorized_keys.d
+install -m 0644 -o root -g root /var/lib/cocalc-managed-vm/authorized_keys /etc/ssh/authorized_keys.d/user
+`
+    : ""
+}
+${
+  opts.homeVolume === false
+    ? `# the SSH host identity: new for every container. /home starts empty
+# (temporary) or is restored from the cloud (cloud /home), so keeping the
+# private keys there would erase them (temporary) or copy them into the
+# saved /home and onto the next instance (cloud /home). Each instance's
+# key is pinned under its own alias instead.
+rm -f /etc/ssh/ssh_host_*
+ssh-keygen -A
+`
+    : `# the SSH host identity lives on /home, so it survives every stop (a new
 # container each time) and a project's pinned host key stays valid
 saved=/home/user/.cocalc-managed-vm/ssh-host-keys
 rm -f /etc/ssh/ssh_host_*
@@ -127,6 +147,8 @@ if test "$restored" = no; then
   done
 fi
 
+`
+}
 # sshd: keys only, no root, only the user. /home is a network filesystem:
 # package caches go to the container's local disk (fast, and they need no
 # persistence; uv's cache alone filled a 10 GB /home during a PyTorch
@@ -141,7 +163,7 @@ KbdInteractiveAuthentication no
 PermitRootLogin no
 AllowUsers user
 StrictModes no
-SetEnv UV_CACHE_DIR=/var/cache/cocalc-user/uv PIP_CACHE_DIR=/var/cache/cocalc-user/pip JUPYTER_ALLOW_INSECURE_WRITES=1
+${opts.homeVolume === false ? "AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u\n" : ""}SetEnv UV_CACHE_DIR=/var/cache/cocalc-user/uv PIP_CACHE_DIR=/var/cache/cocalc-user/pip JUPYTER_ALLOW_INSECURE_WRITES=1
 EOF
 /usr/sbin/sshd -t
 
