@@ -154,4 +154,27 @@ describe("changing the machine of a stopped cloud /home RunPod VM", () => {
     );
     expect(screen.getByText("This VM remains in EU-RO-1")).toBeInTheDocument();
   });
+
+  it("labels a current machine that is no longer offered, instead of a raw value", async () => {
+    render(
+      <VmMachineTypeModal
+        vm={{
+          ...vm({ temporary_home: true, cloud_home: true }),
+          machine_type: "rtx-2000-ada-generation-x1",
+        }}
+        catalog={catalog(true)}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    expect(
+      screen.getAllByText(/EU-RO-1: rtx-2000-ada-generation-x1/).length,
+    ).toBeGreaterThan(0);
+    expect(screen.queryByText(/\t/)).toBeNull();
+    // and it can't be "changed" to itself
+    expect(
+      screen.getByRole("button", { name: "Change machine type" }),
+    ).toBeDisabled();
+  });
 });

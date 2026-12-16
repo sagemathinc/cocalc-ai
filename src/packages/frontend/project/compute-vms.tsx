@@ -3076,6 +3076,23 @@ export function VmMachineTypeModal({
   const selectedValue = anyRegion
     ? machineType && regionMachineValue(chosenRegion, machineType)
     : machineType;
+  // the VM's current machine may no longer be offered: show it as such,
+  // not as a raw value
+  if (
+    anyRegion &&
+    selectedValue &&
+    machineType === vm.machine_type &&
+    chosenRegion === vm.region &&
+    !allMachineOptions.some((o) => o.value === selectedValue)
+  ) {
+    allMachineOptions.unshift({
+      value: selectedValue,
+      label: `${vm.region}: ${vm.machine_type} (current; not offered now)`,
+      mainLabel: `${vm.region}: ${vm.machine_type}`,
+      subLabel: "current machine; not offered now",
+      meta: { compatible: false },
+    } as HostFieldOption);
+  }
   const optionGpuCount = (option: HostFieldOption): number | undefined => {
     const count = (option.meta as any)?.machine?.gpu_count;
     return count == null ? undefined : Number(count);
@@ -3127,13 +3144,13 @@ export function VmMachineTypeModal({
           !estimate,
       }}
       onCancel={onCancel}
-      onOk={() =>
-        machineType &&
-        void onSave(
-          machineType,
-          chosenRegion !== vm.region ? chosenRegion : undefined,
-        )
-      }
+      onOk={() => {
+        if (!machineType) return;
+        // the region only when it changes
+        void (chosenRegion !== vm.region
+          ? onSave(machineType, chosenRegion)
+          : onSave(machineType));
+      }}
     >
       <Alert
         showIcon
