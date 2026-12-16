@@ -166,7 +166,7 @@ describe("upgradeHostSoftwareInternalHelper", () => {
       ],
     });
 
-    expect(waitFor).toHaveBeenCalledWith({ maxWait: 8000 });
+    expect(waitFor).toHaveBeenCalledWith({ maxWait: 90_000 });
     expect(upgradeSoftware).toHaveBeenCalled();
     expect(onProgress).toHaveBeenCalledWith(
       expect.objectContaining({
