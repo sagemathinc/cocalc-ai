@@ -301,8 +301,9 @@ function boundedTail(text: string, max: number): string {
   return nl >= 0 ? tail.slice(nl + 1) : "";
 }
 
+// name parts capped at 64 characters: linear on any input
 const SECRET_KEY_NAMES =
-  /\b([A-Za-z0-9_.-]*(?:token|secret|signature|credential|password|passwd|auth|key)[A-Za-z0-9_.-]*)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s&,;]+)/gi;
+  /\b([A-Za-z0-9_.-]{0,64}(?:token|secret|signature|credential|password|passwd|auth|key)[A-Za-z0-9_.-]{0,64})(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s&,;]+)/gi;
 
 /** Text from sb-cloud that the hub keeps (errors stored on the volume and
  * shown on the VM). Applied to the whole message before it is split,

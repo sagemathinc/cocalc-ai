@@ -396,6 +396,8 @@ describe("sanitizer backlog (sec2)", () => {
       "a:".repeat(10_000) + "x",
       "%".repeat(20_000),
       "https://" + "a@".repeat(10_000),
+      "a.".repeat(10_000),
+      "a.".repeat(5_000) + "token=" + "a.".repeat(5_000),
     ]) {
       const t0 = Date.now();
       sanitizeSbCloudText(token);
