@@ -84,6 +84,7 @@ import {
   volumeIncrementNote,
   volumeResizeNote,
   stopKeepsHomeOnlyNote,
+  vmHasTemporaryHome,
   volumeSizeInput,
   volumeSizeProblem,
   UNKNOWN_PROVIDER_ACTION_REASON,
@@ -188,6 +189,7 @@ function volumeSizeRules(provider: ManagedComputeProviderId) {
 import VmStopAfter from "./compute-vm-stop-after";
 import ComputeFundingSelect from "./compute-funding-select";
 import VmFundingStatus from "./compute-vm-funding-status";
+import VolumeDeleteConfirm from "./compute-volume-delete-confirm";
 import VmPowerControls from "./compute-vm-power-controls";
 import VmShutdownButton from "./compute-vm-shutdown-button";
 import FundingHelp from "./compute-funding-help";
@@ -434,10 +436,12 @@ function vmStoredRunningPriceEstimate(
             "The Windows Server license is charged only while this VM is running. It does not accrue while the VM is stopped.",
           ]
         : []),
-      findManagedComputeProviderCapabilities(vm.provider)
-        ?.stoppedVmKeepsBootDisk === false
-        ? "Stopping deletes the server and its boot disk; only the /home volume costs money while the VM is stopped."
-        : "The persistent boot disk continues to cost money while the VM is stopped.",
+      vmHasTemporaryHome(vm)
+        ? "Stopping deletes the server and its temporary /home; a stopped VM costs nothing."
+        : findManagedComputeProviderCapabilities(vm.provider)
+              ?.stoppedVmKeepsBootDisk === false
+          ? "Stopping deletes the server and its boot disk; only the /home volume costs money while the VM is stopped."
+          : "The persistent boot disk continues to cost money while the VM is stopped.",
     ],
   );
 }
@@ -466,7 +470,9 @@ function vmStoredStoppedPriceEstimate(
       ?.stoppedVmKeepsBootDisk === false
   ) {
     return storedPriceEstimate(homeVolume?.metadata?.billing?.rate, [
-      "A stopped VM keeps only its /home volume; the server and its boot disk are deleted.",
+      vmHasTemporaryHome(vm)
+        ? "A stopped VM keeps nothing: the server and its temporary /home are deleted."
+        : "A stopped VM keeps only its /home volume; the server and its boot disk are deleted.",
     ]);
   }
   return storedPriceEstimate(vm.metadata?.billing?.stopped_rate, [
@@ -655,6 +661,9 @@ export function VmCreateModal({
   const [draft, setDraft] = useState<Partial<VmDraft>>(initial);
   const [sortRegionsByPrice, setSortRegionsByPrice] = useState(false);
   const [usePersistentHomeVolume, setUsePersistentHomeVolume] = useState(false);
+  // the user turned off the /home volume a provider recommends (a temporary
+  // /home): the default must not switch it back on
+  const [temporaryHomeChosen, setTemporaryHomeChosen] = useState(false);
   const [confirmedDraft, setConfirmedDraft] = useState<VmDraft>();
   const [sshKeyError, setSshKeyError] = useState<string>();
   const connectedProjectsSelectionHandled = useRef(false);
@@ -673,6 +682,7 @@ export function VmCreateModal({
     setUsePersistentHomeVolume(
       initial.create_home_volume === true || !!initial.home_volume,
     );
+    setTemporaryHomeChosen(initial.temporary_home === true);
     setConfirmedDraft(undefined);
     setSshKeyError(undefined);
   }, [form, initial, open]);
@@ -715,11 +725,13 @@ export function VmCreateModal({
     fundingUnavailable ||
     recommendationPending ||
     volumeUnsupported ||
-    (providerUi.capabilities.homeVolume === "required" &&
+    (providerUi.capabilities.homeVolume !== "optional" &&
       operatingSystem === "linux" &&
       !recommendationMode &&
       !draft.create_home_volume &&
-      !draft.home_volume);
+      !draft.home_volume &&
+      (providerUi.capabilities.homeVolume === "required" ||
+        !draft.temporary_home));
   const courseProjectIds = useMemo(
     () => defaultCourseConnectedProjectIds(connectedProjects),
     [connectedProjects],
@@ -812,6 +824,16 @@ export function VmCreateModal({
   const homeVolumeRequired =
     providerUi.capabilities.homeVolume === "required" &&
     operatingSystem === "linux";
+  // a provider whose stop deletes the disk: /home is a volume, unless the
+  // user explicitly chose a temporary /home (erased at every stop)
+  const homeVolumeExpected =
+    providerUi.capabilities.homeVolume !== "optional" &&
+    operatingSystem === "linux";
+  const temporaryHome =
+    homeVolumeExpected &&
+    !homeVolumeRequired &&
+    !recommendationMode &&
+    !usePersistentHomeVolume;
   const homeVolumeEstimate = draft.create_home_volume
     ? newVolumeEstimate
     : selectedVolume
@@ -826,7 +848,7 @@ export function VmCreateModal({
         )
       : undefined;
   const price =
-    machinePrice && homeVolumeRequired
+    machinePrice && homeVolumeExpected && usePersistentHomeVolume
       ? combinedPriceEstimate(machinePrice, homeVolumeEstimate)
       : machinePrice;
   const stoppedPrice = !providerUi.capabilities.stoppedVmKeepsBootDisk
@@ -868,10 +890,11 @@ export function VmCreateModal({
     if (
       !open ||
       recommendationMode ||
-      providerUi.capabilities.homeVolume !== "required" ||
+      providerUi.capabilities.homeVolume === "optional" ||
       operatingSystem !== "linux" ||
       draft.create_home_volume ||
-      draft.home_volume
+      draft.home_volume ||
+      temporaryHomeChosen
     ) {
       return;
     }
@@ -895,6 +918,7 @@ export function VmCreateModal({
     provider,
     providerUi.capabilities.homeVolume,
     recommendationMode,
+    temporaryHomeChosen,
   ]);
 
   const patchDraft = (patch: Partial<VmDraft>) => {
@@ -1126,7 +1150,9 @@ export function VmCreateModal({
                             ? `new ${confirmedDraft.new_home_volume_size_gb} GB persistent volume`
                             : confirmedDraft.home_volume
                               ? `persistent volume ${confirmedDraft.home_volume}`
-                              : "boot disk"}
+                              : confirmedDraft.temporary_home
+                                ? "temporary (erased at every stop)"
+                                : "boot disk"}
                         </Text>
                         <Text type="secondary">
                           The boot disk size cannot currently be changed after
@@ -1134,6 +1160,12 @@ export function VmCreateModal({
                         </Text>
                         {selectedVolume && (
                           <VolumeFundingStatus volume={selectedVolume} />
+                        )}
+                        {confirmedDraft.temporary_home && (
+                          <Text type="danger" strong>
+                            /home is temporary: everything in it is erased every
+                            time this VM stops.
+                          </Text>
                         )}
                         {confirmedDraft.create_home_volume &&
                           confirmedDraft.funding_source && (
@@ -1446,8 +1478,11 @@ export function VmCreateModal({
                     nextProvider,
                     draft.new_home_volume_size_gb,
                   ),
+                  temporary_home: false,
                 });
                 setUsePersistentHomeVolume(false);
+                // the new provider's default applies again
+                setTemporaryHomeChosen(false);
               }}
             />
           </Form.Item>
@@ -1806,6 +1841,9 @@ export function VmCreateModal({
             <Form.Item name="home_volume" hidden>
               <Input />
             </Form.Item>
+            <Form.Item name="temporary_home" hidden valuePropName="checked">
+              <Checkbox />
+            </Form.Item>
             <Form.Item
               style={{ marginBottom: usePersistentHomeVolume ? 8 : 16 }}
             >
@@ -1815,9 +1853,11 @@ export function VmCreateModal({
                 onChange={(event) => {
                   if (event.target.checked) {
                     setUsePersistentHomeVolume(true);
+                    setTemporaryHomeChosen(false);
                     patchDraft({
                       home_volume: undefined,
                       create_home_volume: true,
+                      temporary_home: false,
                       new_home_volume_size_gb: normalizedVolumeSizeGb(
                         provider,
                         draft.new_home_volume_size_gb,
@@ -1825,18 +1865,68 @@ export function VmCreateModal({
                     });
                   } else {
                     setUsePersistentHomeVolume(false);
+                    setTemporaryHomeChosen(homeVolumeExpected);
                     patchDraft({
                       home_volume: undefined,
                       create_home_volume: false,
+                      temporary_home: homeVolumeExpected,
+                      accept_temporary_home: false,
                     });
                   }
                 }}
               >
                 Persistent home volume mounted at <Text code>/home/user</Text>
                 {homeVolumeRequired && ` (required for ${providerUi.label})`}
+                {homeVolumeExpected &&
+                  !homeVolumeRequired &&
+                  " (recommended: without it, /home is erased every time the VM stops)"}
               </Checkbox>
             </Form.Item>
-            {stopKeepsHomeOnlyNote(provider, homeSizeGb) && (
+            {temporaryHome && (
+              <Alert
+                showIcon
+                type="error"
+                title="Temporary /home: erased every time this VM stops"
+                description={
+                  <>
+                    <div style={{ marginBottom: 8 }}>
+                      Without a home volume, <Text code>/home/user</Text> is on
+                      this VM&apos;s own disk, and {providerUi.label} deletes
+                      that disk whenever the VM stops, including at its
+                      automatic stop time. Notebooks, installed packages,
+                      downloaded models and results in <Text code>/home</Text>{" "}
+                      are lost at every stop. Keep a home volume for anything
+                      you want to keep, or copy it elsewhere before the VM
+                      stops.
+                    </div>
+                    <Form.Item
+                      name="accept_temporary_home"
+                      valuePropName="checked"
+                      style={{ marginBottom: 0 }}
+                      rules={[
+                        {
+                          validator: (_, value) =>
+                            value
+                              ? Promise.resolve()
+                              : Promise.reject(
+                                  Error(
+                                    "Confirm that /home is erased every time this VM stops, or keep a home volume.",
+                                  ),
+                                ),
+                        },
+                      ]}
+                    >
+                      <Checkbox>
+                        I understand that everything in /home is erased every
+                        time this VM stops.
+                      </Checkbox>
+                    </Form.Item>
+                  </>
+                }
+                style={{ marginBottom: 12 }}
+              />
+            )}
+            {!temporaryHome && stopKeepsHomeOnlyNote(provider, homeSizeGb) && (
               <Alert
                 showIcon
                 type="info"
@@ -2880,7 +2970,9 @@ export function VmMachineTypeModal({
         description={
           keepsBootDisk
             ? "The persistent boot disk contains the VM's data and is tied to this location. Changing location requires a separate disk-migration workflow."
-            : "Its /home volume is tied to this location. The next start creates a new server of the chosen type with a fresh system disk and attaches /home."
+            : vmHasTemporaryHome(vm)
+              ? "It has a temporary /home: the next start creates a new server of the chosen type with a fresh system disk and an empty /home."
+              : "Its /home volume is tied to this location. The next start creates a new server of the chosen type with a fresh system disk and attaches /home."
         }
         style={{ marginBottom: 16 }}
       />
@@ -4391,6 +4483,15 @@ export function ProjectComputeVms({
                 {"\u00a0"}GB
               </Text>
             )}
+            {vmHasTemporaryHome(vm) && (
+              <Tag
+                color="red"
+                title="No /home volume: everything in /home is erased every time this VM stops."
+                style={{ width: "fit-content" }}
+              >
+                Temporary /home
+              </Tag>
+            )}
             {accountMode && (
               <Button
                 type="link"
@@ -4491,7 +4592,9 @@ export function ProjectComputeVms({
             )}
             {stopDeletesServer(vm) && state === "stopped" && (
               <Text type="secondary" style={{ fontSize: 12 }}>
-                Server deleted; /home kept
+                {vmHasTemporaryHome(vm)
+                  ? "Server and its temporary /home deleted"
+                  : "Server deleted; /home kept"}
               </Text>
             )}
             {vm.provider_observation_error &&
@@ -5143,26 +5246,12 @@ export function ProjectComputeVms({
             <Button size="small" onClick={() => changeVolumeFunding(volume)}>
               Funding
             </Button>
-            <Popconfirm
-              title={`Permanently delete ${volume.name}?`}
-              description={
-                <div style={{ maxWidth: "min(380px, calc(100vw - 48px))" }}>
-                  <Text strong>
-                    All data on this home volume will be permanently lost. No
-                    automatic backup is available.
-                  </Text>
-                  <VolumeFundingStatus volume={volume} />
-                </div>
-              }
-              okText="Delete volume"
-              okButtonProps={{ danger: true }}
+            <VolumeDeleteConfirm
+              name={volume.name}
               disabled={attached}
-              onConfirm={() => deleteVolume(volume)}
-            >
-              <Button danger size="small" disabled={attached}>
-                Delete
-              </Button>
-            </Popconfirm>
+              details={<VolumeFundingStatus volume={volume} />}
+              onDelete={() => void deleteVolume(volume)}
+            />
           </Flex>
         );
       },
@@ -5322,6 +5411,32 @@ export function ProjectComputeVms({
           style={{ marginBottom: 12 }}
         />
       )}
+      {catalog?.provider_errors &&
+        Object.keys(catalog.provider_errors).length > 0 && (
+          <Alert
+            showIcon
+            type="warning"
+            title="Some VM providers are unavailable"
+            description={
+              <ul style={{ margin: 0, paddingInlineStart: 20 }}>
+                {Object.entries(catalog.provider_errors).map(
+                  ([provider, message]) => (
+                    <li key={provider}>
+                      {findManagedComputeProviderCapabilities(provider)
+                        ?.label ?? provider}
+                      : {message}. Its machines can&apos;t be chosen until this
+                      is fixed.
+                    </li>
+                  ),
+                )}
+              </ul>
+            }
+            action={
+              <Button onClick={() => void loadCatalog()}>Retry catalog</Button>
+            }
+            style={{ marginBottom: 12 }}
+          />
+        )}
       {notice && (
         <Alert
           closable

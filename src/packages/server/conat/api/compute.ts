@@ -15,6 +15,7 @@ import {
 } from "@cocalc/util/compute-vm-providers";
 import { computeCallerAccountId } from "@cocalc/util/compute-agent-auth";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import getLogger from "@cocalc/backend/logger";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import type { ComputeProjectSshRequest } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
@@ -167,6 +168,12 @@ import {
   loadHyperstackPriceIndex,
 } from "@cocalc/server/compute/providers/hyperstack-catalog";
 import { hyperstackVolumeUsdPerHour } from "@cocalc/server/compute/providers/hyperstack-pricing";
+import {
+  loadRunpodMachines,
+  loadRunpodVolumeUsdPerGbHour,
+  runpodCatalogMachines,
+  runpodHostCatalog,
+} from "@cocalc/server/compute/providers/runpod-catalog";
 
 import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
@@ -837,6 +844,62 @@ const COMPUTE_MACHINE_CATALOGS: Record<
     minimumBootDiskGbForMachineChange: (machine) =>
       machine.minimum_boot_disk_gb,
   },
+  runpod: {
+    // Empty (undefined) unless the API key is set and RunPod VMs are
+    // enabled: that gates new VMs, while existing ones stay manageable.
+    loadCatalog: async () => {
+      const machines = await loadRunpodMachines();
+      if (!machines?.length) return undefined;
+      const surcharge = getDedicatedHostSurchargeFraction(
+        "runpod",
+        await getServerSettings(),
+      );
+      return runpodHostCatalog(
+        machines,
+        surcharge,
+        await loadRunpodVolumeUsdPerGbHour().catch(() => undefined),
+      );
+    },
+    defaults: (catalog) => {
+      const machines = runpodCatalogMachines(catalog);
+      // the cheapest GPU in stock: RunPod is mostly for GPUs
+      const choice =
+        machines
+          .filter((m) => m.in_stock && m.gpu_count === 1)
+          .sort((a, b) => a.usd_per_hour - b.usd_per_hour)[0] ??
+        machines.find((m) => m.in_stock) ??
+        machines[0];
+      return {
+        region: choice?.region ?? "",
+        zone: "",
+        machine_type: choice?.name ?? "",
+      };
+    },
+    resolveMachine: async (opts) => {
+      const machine = (await loadRunpodMachines())?.find(
+        (m) => m.name === opts.machine_type && m.region === opts.region,
+      );
+      if (!machine) {
+        throw new Error(
+          `machine '${opts.machine_type}' is not available in ${opts.region}`,
+        );
+      }
+      return {
+        machine_type: machine.name,
+        architecture: "x86_64" as const,
+        cpu: machine.cpu,
+        ram_gb: machine.ram_gb,
+        gpu_type: machine.gpu_type,
+        gpu_count: machine.gpu_count,
+        // the container disk (bootDiskFixedByMachine)
+        minimum_boot_disk_gb: machine.disk_gb,
+        provider_spec: { runpod: machine.runpod },
+      };
+    },
+    supportsMachineType: () => true,
+    minimumBootDiskGbForMachineChange: (machine) =>
+      machine.minimum_boot_disk_gb,
+  },
 };
 
 async function getComputeMachine(
@@ -896,23 +959,48 @@ function defaultNebiusCatalogSelection(catalog: HostCatalog): {
   };
 }
 
+const catalogLogger = getLogger("server:conat:api:compute:catalog");
+
 export async function getCatalog(opts: {
   account_id?: string;
 }): Promise<ComputeCatalog> {
   const accountId = requireAccount(opts.account_id);
   const config = await getComputeVmConfig();
   const providerCatalogs: ComputeCatalog["provider_catalogs"] = {};
-  for (const provider of MANAGED_COMPUTE_PROVIDER_IDS) {
-    const catalog = await COMPUTE_MACHINE_CATALOGS[provider].loadCatalog(
-      accountId,
-      config,
-    );
-    if (catalog != null) providerCatalogs[provider] = catalog;
-  }
+  const providerErrors: NonNullable<ComputeCatalog["provider_errors"]> = {};
+  // One provider failing (a rejected API key, an outage) must not take the
+  // others down with it: its machines are left out and the error reported.
+  const loaded = await Promise.allSettled(
+    MANAGED_COMPUTE_PROVIDER_IDS.map((provider) =>
+      COMPUTE_MACHINE_CATALOGS[provider].loadCatalog(accountId, config),
+    ),
+  );
+  MANAGED_COMPUTE_PROVIDER_IDS.forEach((provider, i) => {
+    const result = loaded[i];
+    if (result.status === "fulfilled") {
+      if (result.value != null) providerCatalogs[provider] = result.value;
+    } else {
+      const message = `${result.reason?.message ?? result.reason}`;
+      providerErrors[provider] = message;
+      catalogLogger.warn("a managed compute provider's catalog failed", {
+        provider,
+        error: message,
+      });
+    }
+  });
   const providers = MANAGED_COMPUTE_PROVIDER_IDS.filter(
     (provider) => providerCatalogs[provider] != null,
   );
   if (!providers.length) {
+    const failed = Object.entries(providerErrors);
+    if (failed.length) {
+      throw Object.assign(
+        new Error(
+          `no managed compute provider is available: ${failed.map(([provider, error]) => `${provider}: ${error}`).join("; ")}`,
+        ),
+        { code: 503 },
+      );
+    }
     throw Object.assign(
       new Error("managed compute providers are not configured"),
       { code: 503 },
@@ -982,6 +1070,9 @@ export async function getCatalog(opts: {
     sponsored_home_volumes: sponsoredHomeVolumes,
     providers,
     provider_catalogs: providerCatalogs,
+    ...(Object.keys(providerErrors).length
+      ? { provider_errors: providerErrors }
+      : {}),
     funding_modes: fundingModes,
     default_funding_mode: allowedFunding?.value ?? "account-prepaid",
     operating_systems: [
@@ -1135,10 +1226,21 @@ export async function createVm(
     throw new Error(
       "Home volume funding version changed; review its independent storage policy",
     );
-  if (!homeVolume && capabilities.homeVolume === "required") {
+  if (
+    !homeVolume &&
+    operatingSystem !== "windows" &&
+    (capabilities.homeVolume === "required" ||
+      (capabilities.homeVolume === "recommended" &&
+        opts.temporary_home !== true))
+  ) {
     throw new Error(
-      `${capabilities.label} VMs need a /home volume: stopping deletes the instance and its boot disk, so /home is what persists`,
+      capabilities.homeVolume === "required"
+        ? `${capabilities.label} VMs need a /home volume: stopping deletes the instance and its boot disk, so /home is what persists`
+        : `${capabilities.label} VMs need a /home volume, unless created with a temporary /home: stopping deletes the instance and its boot disk, so without a volume /home is erased at every stop`,
     );
+  }
+  if (homeVolume && opts.temporary_home) {
+    throw new Error("a VM's /home is either a volume or temporary, not both");
   }
   if (homeVolume && homeVolume.provider !== provider) {
     throw new Error("home volume and VM must use the same provider");
@@ -1462,6 +1564,11 @@ export async function createVm(
         provider_instance_name: providerInstanceId,
         expected_home_volume_funding_version:
           opts.expected_home_volume_funding_version,
+        // the explicit choice of a /home erased at every stop (checked at
+        // every start, so a lost volume never silently becomes one)
+        ...(!homeVolume && opts.temporary_home === true
+          ? { temporary_home: true }
+          : {}),
         ssh_public_keys:
           !configureProjectSsh && sshPublicKey ? [sshPublicKey] : [],
         project_ssh_public_keys:

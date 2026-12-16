@@ -64,3 +64,46 @@ test("project SSH access alone does not show owner controls", () => {
   );
   expect(screen.queryByRole("button")).toBeNull();
 });
+
+test("the stop confirmation of a VM with a temporary /home says that /home is erased", async () => {
+  const user = userEvent.setup();
+  const running = { ...vm, state: "ready", desired_state: "running" } as any;
+  const { unmount } = render(
+    <VmPowerControls
+      vm={{
+        ...running,
+        provider: "runpod",
+        metadata: { temporary_home: true },
+      }}
+      accountId="student"
+      accountMode
+      onStart={jest.fn()}
+      onStop={jest.fn()}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Stop" }));
+  expect(
+    await screen.findByText(
+      "This VM has a temporary /home: stopping it erases everything in /home.",
+    ),
+  ).toBeInTheDocument();
+  unmount();
+  // (control) a VM with a /home volume
+  render(
+    <VmPowerControls
+      vm={{
+        ...running,
+        provider: "runpod",
+        home_volume_id: "v1",
+        metadata: {},
+      }}
+      accountId="student"
+      accountMode
+      onStart={jest.fn()}
+      onStop={jest.fn()}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Stop" }));
+  await screen.findByRole("button", { name: "Stop VM" });
+  expect(screen.queryByText(/temporary \/home/)).not.toBeInTheDocument();
+});

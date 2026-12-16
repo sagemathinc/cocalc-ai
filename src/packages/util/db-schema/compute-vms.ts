@@ -114,6 +114,10 @@ Table({
       desc: "Most recent public-address reconciliation.",
     },
     public_ip: { type: "string", desc: "Current assigned public IPv4." },
+    public_ssh_port: {
+      type: "integer",
+      desc: "TCP port of the VM's sshd at public_ip; null means 22 (e.g. RunPod maps a pod's port 22 to a random public port).",
+    },
     public_hostname: {
       type: "string",
       unique: true,

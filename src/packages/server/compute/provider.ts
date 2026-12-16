@@ -17,6 +17,7 @@ import {
 import { getComputeVmConfig, type ComputeVmConfig } from "./config";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { findManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import {
   managedComputeVmResourceBelongsToEnvironment,
   computeResourceIsOwned,
@@ -70,6 +71,59 @@ export function providerComputeSshHost(
   vm: Pick<ComputeVmRow, "public_ip" | "public_hostname">,
 ): string | undefined {
   return vm.public_ip || vm.public_hostname || undefined;
+}
+
+/** The VM's SSH port at its public address: 22 unless the provider mapped
+ * it elsewhere (e.g. a RunPod pod's random public port). */
+export function providerComputeSshPort(vm: {
+  public_ssh_port?: number | null;
+}): number {
+  const port = Number(vm.public_ssh_port);
+  return Number.isInteger(port) && port > 0 && port < 65536 ? port : 22;
+}
+
+/** A VM on a provider whose stop deletes the boot disk starts with its
+ * /home volume, or with a temporary /home only if it was created that way:
+ * a volume that went missing (detached, deleted) must never turn into a
+ * /home that is silently erased at every stop. */
+export function assertManagedVmHomeKnown(
+  vm: Pick<
+    ComputeVmRow,
+    "provider" | "home_volume_id" | "metadata" | "operating_system"
+  >,
+  volume?: Pick<ComputeVolumeRow, "id">,
+): void {
+  if (vm.operating_system === "windows") return;
+  const capabilities = findManagedComputeProviderCapabilities(vm.provider);
+  if (!capabilities || capabilities.homeVolume === "optional") return;
+  if (vm.home_volume_id && !volume) {
+    throw new Error(`this VM's /home volume is missing`);
+  }
+  if (!vm.home_volume_id && vm.metadata?.temporary_home !== true) {
+    throw new Error(
+      "this VM has no /home volume and was not created with a temporary /home: attach a /home volume before starting it",
+    );
+  }
+}
+
+/** Whether the VM's SSH host identity is lost at every stop: it lives on
+ * /home where a stop deletes the instance and its boot disk (Hyperstack,
+ * RunPod), so a VM there without a persistent /home volume gets a new host
+ * key at every start. */
+export function managedVmHostIdentityIsEphemeral(
+  vm: Pick<ComputeVmRow, "provider" | "home_volume_id">,
+): boolean {
+  if (vm.home_volume_id) return false;
+  const capabilities = findManagedComputeProviderCapabilities(vm.provider);
+  return capabilities != null && !capabilities.stoppedVmKeepsBootDisk;
+}
+
+/** ssh options for a port: none for 22. */
+export function sshPortArgs(port: number | undefined | null): string[] {
+  const p = Number(port);
+  return Number.isInteger(p) && p > 0 && p < 65536 && p !== 22
+    ? ["-p", `${p}`]
+    : [];
 }
 
 export function specFor(
@@ -157,6 +211,7 @@ async function resolvedSpecFor(
   pricingModel = vm.effective_pricing_model,
   volume?: ComputeVolumeRow,
 ): Promise<HostSpec> {
+  assertManagedVmHomeKnown(vm, volume);
   const managed = specFor(vm, config, subnetwork, pricingModel, volume);
   return await getComputeProviderAdapter(vm.provider).resolveSpec(
     vm,
@@ -336,10 +391,9 @@ else
 fi`;
 }
 
-export function managedVmBootstrapScript(
-  vm: ComputeVmRow,
-  volume?: ComputeVolumeRow,
-) {
+/** The VM's authorized SSH keys (the controller's own key, the owner's,
+ * and the projects' with access), base64 encoded, one per line. */
+export function managedVmAuthorizedKeysBase64(vm: ComputeVmRow): string {
   const keys = Array.from(
     new Set(
       [
@@ -355,7 +409,14 @@ export function managedVmBootstrapScript(
         .filter(Boolean),
     ),
   ).join("\n");
-  const encodedKeys = Buffer.from(`${keys}\n`, "utf8").toString("base64");
+  return Buffer.from(`${keys}\n`, "utf8").toString("base64");
+}
+
+export function managedVmBootstrapScript(
+  vm: ComputeVmRow,
+  volume?: ComputeVolumeRow,
+) {
+  const encodedKeys = managedVmAuthorizedKeysBase64(vm);
   const adapter = getComputeProviderAdapter(vm.provider);
   const sshKeyInstall = adapter.bootstrapSshKeysScript(encodedKeys);
   // "after-create" providers learn the device only when they attach it

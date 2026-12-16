@@ -114,6 +114,10 @@ jest.mock("./create-archive", () => ({
   default: () => <div>Create archive</div>,
 }));
 
+jest.mock("./vm-copy", () => ({
+  __esModule: true,
+  default: () => null,
+}));
 jest.mock("./download", () => ({
   __esModule: true,
   default: () => <div>Download</div>,

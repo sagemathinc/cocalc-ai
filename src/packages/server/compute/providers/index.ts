@@ -18,6 +18,7 @@ import {
 import { gcpComputeProviderAdapter } from "./gcp";
 import { hyperstackComputeProviderAdapter } from "./hyperstack";
 import { nebiusComputeProviderAdapter } from "./nebius";
+import { runpodComputeProviderAdapter } from "./runpod";
 import type { ManagedComputeProviderAdapter } from "./types";
 
 export type {
@@ -46,6 +47,7 @@ function getRegistry() {
     gcp: gcpComputeProviderAdapter,
     nebius: nebiusComputeProviderAdapter,
     hyperstack: hyperstackComputeProviderAdapter,
+    runpod: runpodComputeProviderAdapter,
   };
   return registry;
 }

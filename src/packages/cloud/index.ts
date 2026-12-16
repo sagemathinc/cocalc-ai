@@ -13,6 +13,8 @@ export {
   HyperstackManagedVmCloud,
   type HyperstackManagedVmCreds,
 } from "./hyperstack";
+export * as Runpod from "./runpod";
+export { RunpodManagedVmCloud, type RunpodManagedVmCreds } from "./runpod";
 export * as Lambda from "./lambda";
 export { LambdaProvider, type LambdaCreds } from "./lambda";
 export * as Nebius from "./nebius";

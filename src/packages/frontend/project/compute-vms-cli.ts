@@ -31,6 +31,11 @@ export interface VmCreateCliValues {
   expected_home_volume_funding_version?: string;
   accept_course_retention?: boolean;
   create_home_volume?: boolean;
+  /** no /home volume where a stop deletes the disk: /home is erased at
+   * every stop (an explicit choice) */
+  temporary_home?: boolean;
+  /** the create form's confirmation that a temporary /home is erased */
+  accept_temporary_home?: boolean;
   new_home_volume_name?: string;
   new_home_volume_size_gb?: number;
   ssh_public_key?: string;
@@ -120,6 +125,7 @@ export function vmCreateCli(opts: {
     args.push("--allow-standard-fallback");
   }
   if (volumeName) args.push("--home-volume", shellQuote(volumeName));
+  else if (values.temporary_home) args.push("--temporary-home");
   if (values.expected_home_volume_funding_version && !values.create_home_volume)
     args.push(
       "--home-volume-funding-version",

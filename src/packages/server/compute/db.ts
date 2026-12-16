@@ -514,6 +514,7 @@ export async function updateComputeVm(
     "public_address_state",
     "public_address_updated_at",
     "public_ip",
+    "public_ssh_port",
     "dns_record_id",
     "dns_state",
     "dns_updated_at",
@@ -529,6 +530,14 @@ export async function updateComputeVm(
     "billing_state",
     "billing_updated_at",
   ]);
+  // the SSH port belongs to the address: clearing the address clears it
+  if (
+    Object.prototype.hasOwnProperty.call(updates, "public_ip") &&
+    updates.public_ip == null &&
+    !Object.prototype.hasOwnProperty.call(updates, "public_ssh_port")
+  ) {
+    updates = { ...updates, public_ssh_port: null };
+  }
   const entries = Object.entries(updates).filter(([key]) => allowed.has(key));
   if (!entries.length) return await getComputeVmById(id);
   const values = entries.map(([, value]) => value);

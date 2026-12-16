@@ -115,5 +115,17 @@ export interface System {
     enabled: boolean;
     /** the VM is stopped: ssh says so instead of using a stale address */
     stopped?: boolean;
-  }) => Promise<{ alias: string; changed: boolean }>;
+    /** SSH port at hostname, if not 22 */
+    port?: number;
+    /** a VM whose host identity is lost at every stop: pin each instance's
+     * key under its own alias */
+    host_key_generation?: number;
+    /** port and host_key_generation: those written (absent from projects
+     * before they were supported) */
+  }) => Promise<{
+    alias: string;
+    changed: boolean;
+    port?: number;
+    host_key_generation?: number;
+  }>;
 }

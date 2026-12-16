@@ -70,3 +70,32 @@ it("explains catalog failures and recovers dependent controls outside the create
     screen.queryByText("Managed compute action failed"),
   ).not.toBeInTheDocument();
 });
+
+it("names a provider whose catalog failed, while the others stay usable", async () => {
+  mockGetCatalog.mockResolvedValueOnce({
+    ...VM_PREVIEW_CATALOG,
+    provider_errors: { hyperstack: "Invalid API Key" },
+  });
+  render(<ProjectComputeVms />);
+  expect(
+    await screen.findByText("Some VM providers are unavailable"),
+  ).toBeVisible();
+  expect(screen.getByText(/Hyperstack: Invalid API Key/)).toBeVisible();
+  expect(
+    screen.queryByText("Unable to load VM catalog"),
+  ).not.toBeInTheDocument();
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Create volume" })).toBeEnabled(),
+  );
+});
+
+it("(control) shows no provider warning when every provider loaded", async () => {
+  mockGetCatalog.mockResolvedValueOnce(VM_PREVIEW_CATALOG);
+  render(<ProjectComputeVms />);
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Create volume" })).toBeEnabled(),
+  );
+  expect(
+    screen.queryByText("Some VM providers are unavailable"),
+  ).not.toBeInTheDocument();
+});

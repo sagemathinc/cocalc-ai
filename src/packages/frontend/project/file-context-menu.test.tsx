@@ -27,6 +27,7 @@ jest.mock("@cocalc/frontend/project_actions", () => {
       duplicate: action("Duplicate"),
       move: action("Move"),
       copy: action("Copy"),
+      copy_vm: action("Copy to/from VM"),
       publish: action("Publish"),
       download: action("Download"),
     },
@@ -56,5 +57,10 @@ describe("buildFileActionItems", () => {
 
   it("includes publish for file context menus", () => {
     expect(menuKeys(false)).toContain("publish");
+  });
+
+  it("offers copying to and from a VM (not in Lite, which has no VMs)", () => {
+    expect(menuKeys(false)).toContain("copy_vm");
+    expect(menuKeys(true)).toContain("copy_vm");
   });
 });

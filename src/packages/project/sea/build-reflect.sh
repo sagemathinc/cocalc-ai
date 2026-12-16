@@ -33,3 +33,5 @@ install -m 0644 "$SOURCE/dist/bundle.mjs" "$OUT/reflect.mjs"
 install -m 0644 "$SOURCE/LICENSE.txt" "$OUT/LICENSE.txt"
 install -m 0755 "$HERE/reflect" "$OUT/reflect"
 node "$OUT/reflect.mjs" jupyter --help >/dev/null
+# the RunPod image must have exactly the packages this Reflect pins
+node "$HERE/check-reflect-pins.cjs" "$OUT/reflect.mjs" "$HERE/../../server/compute/providers/runpod-image.json"

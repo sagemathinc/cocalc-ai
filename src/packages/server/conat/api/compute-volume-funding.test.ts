@@ -16,6 +16,7 @@ import { requireDangerousSessionAuth } from "./dangerous-session-auth";
 import { getComputeVmConfig } from "@cocalc/server/compute/config";
 import { getCatalog as getHostCatalog } from "./hosts";
 import { estimateDedicatedHostRate } from "@cocalc/server/project-host/spend";
+import { loadHyperstackMachines } from "@cocalc/server/compute/providers/hyperstack-catalog";
 
 jest.mock("@cocalc/server/compute/config");
 jest.mock("@cocalc/server/compute/provider");
@@ -25,6 +26,10 @@ jest.mock("@cocalc/server/project-host/admission");
 jest.mock("@cocalc/server/project-host/spend");
 jest.mock("./dangerous-session-auth");
 jest.mock("./hosts");
+jest.mock("@cocalc/server/compute/providers/hyperstack-catalog", () => ({
+  ...jest.requireActual("@cocalc/server/compute/providers/hyperstack-catalog"),
+  loadHyperstackMachines: jest.fn(async () => undefined),
+}));
 jest.mock("@cocalc/server/accounts/is-admin", () => ({
   __esModule: true,
   default: async () => false,
@@ -246,6 +251,60 @@ it("omits GCP and defaults to Nebius when managed GCP is not configured", async 
     expect.objectContaining({ machine_cloud: "nebius" }),
   );
 });
+it("keeps the other providers when one provider's catalog fails, and says which and why", async () => {
+  jest.mocked(getComputeVmConfig).mockResolvedValue({
+    environment: "development",
+  } as any);
+  jest.mocked(getHostCatalog).mockImplementation(async ({ provider }) => {
+    if (provider !== "nebius") throw Error(`unexpected provider ${provider}`);
+    return {
+      provider: "nebius",
+      entries: [
+        { kind: "regions", scope: "global", payload: [{ name: "eu-north1" }] },
+        {
+          kind: "instance_types",
+          scope: "global",
+          payload: [
+            {
+              name: "4vcpu-16gb",
+              regions: ["eu-north1"],
+              vcpus: 4,
+              memory_gib: 16,
+            },
+          ],
+        },
+      ],
+    } as any;
+  });
+  // e.g. Hyperstack rejecting a revoked API key
+  jest
+    .mocked(loadHyperstackMachines)
+    .mockRejectedValueOnce(new Error("Invalid API Key"));
+  const catalog = await getCatalog({ account_id: student });
+  expect(catalog.providers).toEqual(["nebius"]);
+  expect(catalog.provider_errors).toEqual({ hyperstack: "Invalid API Key" });
+  // (control) with every provider working, no errors are reported
+  const ok = await getCatalog({ account_id: student });
+  expect(ok.provider_errors).toBeUndefined();
+});
+
+it("says why when every configured provider's catalog fails", async () => {
+  jest.mocked(getComputeVmConfig).mockResolvedValue({
+    environment: "development",
+  } as any);
+  jest
+    .mocked(getHostCatalog)
+    .mockRejectedValue(new Error("provider not configured"));
+  jest
+    .mocked(loadHyperstackMachines)
+    .mockRejectedValueOnce(new Error("Invalid API Key"));
+  await expect(getCatalog({ account_id: student })).rejects.toMatchObject({
+    message:
+      "no managed compute provider is available: hyperstack: Invalid API Key",
+    code: 503,
+  });
+});
+
 it("fails catalog loading when no managed compute provider is configured", async () => {
   jest.mocked(getComputeVmConfig).mockResolvedValue({
     environment: "development",

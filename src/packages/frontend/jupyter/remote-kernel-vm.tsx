@@ -25,6 +25,10 @@
 
 import { ExclamationCircleOutlined } from "@ant-design/icons";
 import {
+  TEMPORARY_HOME_STOP_WARNING,
+  vmHasTemporaryHome,
+} from "@cocalc/frontend/project/compute-vm-providers";
+import {
   Button,
   Modal,
   Popconfirm,
@@ -51,7 +55,8 @@ import {
   listKernelVms,
   listRemoteKernelTargets,
   startKernelVm,
-  vmAnswersSsh,
+  checkVmSsh,
+  vmHostKeyChangedMessage,
 } from "./remote-kernel-service";
 
 const REFRESH_MS = 15_000;
@@ -280,12 +285,24 @@ export default function RemoteKernelVm({
       );
       const alias = latest.current.vm ? kernelVmAlias(latest.current.vm) : "";
       const deadline = Date.now() + SSH_WAIT_MS;
+      let hostKeyChanged = false;
       while (active && Date.now() < deadline) {
-        if (await vmAnswersSsh(project_id!, alias)) break;
+        const ssh = await checkVmSsh(project_id!, alias);
+        if (ssh === "ok") break;
+        if (ssh === "host-key-changed") {
+          hostKeyChanged = true;
+          break;
+        }
         await new Promise((resolve) => setTimeout(resolve, SSH_RETRY_MS));
       }
       if (!active) return;
       setConnecting(false);
+      if (hostKeyChanged && latest.current.vm) {
+        // waiting can't fix this: say why instead of a bare kernel failure
+        actions?.set_kernel_error?.(vmHostKeyChangedMessage(latest.current.vm));
+        releaseRuns(false);
+        return;
+      }
       releaseRuns(true);
     })();
     return () => {
@@ -577,7 +594,11 @@ export default function RemoteKernelVm({
         {state === "running" && (
           <Popconfirm
             title={`Stop ${vm.name}?`}
-            description="The kernel stops with it."
+            description={
+              vmHasTemporaryHome(vm)
+                ? `The kernel stops with it. ${TEMPORARY_HOME_STOP_WARNING}`
+                : "The kernel stops with it."
+            }
             okText="Stop VM"
             onConfirm={() => void stop()}
           >

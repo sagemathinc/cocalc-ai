@@ -15,6 +15,7 @@ export const MANAGED_COMPUTE_PROVIDER_IDS = [
   "gcp",
   "nebius",
   "hyperstack",
+  "runpod",
 ] as const;
 
 export type ManagedComputeProviderId =
@@ -87,15 +88,20 @@ export interface ManagedComputeProviderCapabilities {
   /** Until the provider assigns an instance id, the instance name is stored
    * as a provisional id. */
   provisionalInstanceIds: boolean;
-  /** "required": every VM has a /home volume (its stop deletes the instance
-   * and the boot disk, so nothing else persists). "optional": a VM may run
-   * without one. */
-  homeVolume: "optional" | "required";
+  /** "optional": a VM may run without a /home volume (/home is then on its
+   * boot disk, which a stop keeps). "recommended": a stop deletes the
+   * instance and its boot disk, so a VM has a /home volume unless it was
+   * explicitly created with a temporary /home, erased at every stop.
+   * "required": every VM has one. */
+  homeVolume: "optional" | "recommended" | "required";
   /** How the /home volume reaches a new instance. "in-spec": it is part of
    * the instance spec and the bootstrap mounts it at a fixed device path.
    * "after-create": it is attached once the instance runs; the attach
-   * reports its device path, and the worker mounts /home over SSH. */
-  homeVolumeAttach: "in-spec" | "after-create";
+   * reports its device path, and the worker mounts /home over SSH.
+   * "provider-mount": it is part of the instance spec and the provider
+   * itself mounts it (a network filesystem) at /home; there is no block
+   * device, and ownership and modes on it may not be enforced. */
+  homeVolumeAttach: "in-spec" | "after-create" | "provider-mount";
   /** Whether volumes can be enlarged: "online" (attached or not),
    * "offline" (only while detached or the VM is stopped), "unsupported". */
   volumeResize: "online" | "offline" | "unsupported";
@@ -114,6 +120,9 @@ export interface ManagedComputeProviderCapabilities {
    * host-owner key. "per-vm": a key pair per VM, stored encrypted in the
    * owning bay's database (server/compute/vm-ssh-identity.ts). */
   controllerSshIdentity: "bay" | "per-vm";
+  /** The instance is a container (no systemd, no cloud-init): its bootstrap
+   * is the container's entrypoint, which ends by running sshd. */
+  containerInstance?: boolean;
 }
 
 export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
@@ -203,12 +212,48 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     stopBeforeDelete: false,
     sshKeySync: "ssh",
     provisionalInstanceIds: false,
-    homeVolume: "required",
+    homeVolume: "recommended",
     homeVolumeAttach: "after-create",
     volumeResize: "unsupported",
     stoppedMachineChange: "any-machine-in-region",
     stoppedVmKeepsBootDisk: false,
     controllerSshIdentity: "per-vm",
+  },
+  // A RunPod "VM" is a Secure Cloud pod (a container). Stop deletes the pod;
+  // /home is a RunPod network volume in the pod's data center, which RunPod
+  // mounts itself. SSH is the pod's public TCP mapping of port 22 (a random
+  // port), never RunPod's SSH proxy (William, Dec 14 2026).
+  runpod: {
+    label: "RunPod",
+    supportsZones: false,
+    supportsSpot: false,
+    spotRequiresPreemptibleGpuMachine: false,
+    spotPricing: "catalog",
+    supportsPersistentVolumes: true,
+    volumeSizeIncrementGb: undefined,
+    defaultVolumeDiskType: "ssd",
+    volumePricingMachineType: undefined,
+    // the container disk (scratch, deleted with the pod)
+    defaultBootDiskGb: 40,
+    egressBilled: false,
+    windowsSupported: false,
+    publicAddressModel: "instance-spec",
+    stopKeepsInstance: false,
+    pricingModelChange: "unsupported",
+    machineTypeChange: "replace-instance",
+    // every pod gets its machine's container disk (scratch, gone on stop)
+    bootDiskFixedByMachine: true,
+    stopBeforeDelete: false,
+    sshKeySync: "ssh",
+    provisionalInstanceIds: false,
+    homeVolume: "recommended",
+    homeVolumeAttach: "provider-mount",
+    // RunPod can grow a network volume, but not shrink it
+    volumeResize: "offline",
+    stoppedMachineChange: "any-machine-in-region",
+    stoppedVmKeepsBootDisk: false,
+    controllerSshIdentity: "per-vm",
+    containerInstance: true,
   },
 };
 

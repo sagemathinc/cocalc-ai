@@ -17,6 +17,7 @@ import type { HostProvider } from "@cocalc/frontend/hosts/types";
 import { gcpComputeVmUi } from "./gcp";
 import { hyperstackComputeVmUi } from "./hyperstack";
 import { nebiusComputeVmUi } from "./nebius";
+import { runpodComputeVmUi } from "./runpod";
 import type { ComputeVmProviderUi } from "./types";
 
 export type * from "./types";
@@ -34,6 +35,7 @@ const ADAPTERS: Readonly<
   gcp: gcpComputeVmUi,
   hyperstack: hyperstackComputeVmUi,
   nebius: nebiusComputeVmUi,
+  runpod: runpodComputeVmUi,
 };
 
 /** The adapter of a provider; throws for an unknown id, so that a new
@@ -244,6 +246,18 @@ export function volumeResizeNote(provider: unknown): string | undefined {
 
 /** What a stop keeps, for providers whose stop deletes the server (and
  * whose /home is a required volume); undefined otherwise. */
+/** A VM created with a temporary /home: no /home volume where a stop deletes
+ * the disk, so everything in /home is erased at every stop. */
+export function vmHasTemporaryHome(vm: {
+  home_volume_id?: string | null;
+  metadata?: Record<string, any> | null;
+}): boolean {
+  return !vm.home_volume_id && vm.metadata?.temporary_home === true;
+}
+
+export const TEMPORARY_HOME_STOP_WARNING =
+  "This VM has a temporary /home: stopping it erases everything in /home.";
+
 export function stopKeepsHomeOnlyNote(
   provider: unknown,
   homeGb?: number,
@@ -252,7 +266,7 @@ export function stopKeepsHomeOnlyNote(
   if (
     !capabilities ||
     capabilities.stopKeepsInstance ||
-    capabilities.homeVolume !== "required"
+    capabilities.homeVolume === "optional"
   ) {
     return undefined;
   }

@@ -6,12 +6,34 @@ import {
   supportsRemoteKernels,
   isUnknownRemoteSshHost,
   vmAnswersSsh,
+  checkVmSsh,
+  listOtherKernelVms,
+  connectKernelVmToProject,
 } from "./remote-kernel-service";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 
 jest.mock("@cocalc/frontend/webapp-client", () => ({
-  webapp_client: { project_client: { exec: jest.fn() } },
+  webapp_client: {
+    account_id: "me",
+    browser_id: "browser",
+    project_client: { exec: jest.fn() },
+    conat_client: {
+      hub: {
+        compute: {
+          listVms: jest.fn(),
+          listProjectVms: jest.fn(),
+          grantVmProjectAccess: jest.fn(),
+        },
+        projects: { generateProjectSshKeySecret: jest.fn() },
+      },
+    },
+  },
 }));
+jest.mock(
+  "@cocalc/frontend/project/settings/project-to-project-ssh-service",
+  () => ({ readProjectDeployPublicKey: jest.fn() }),
+);
+import { readProjectDeployPublicKey } from "@cocalc/frontend/project/settings/project-to-project-ssh-service";
 const config = { name: "gpu", host: "jupyter", environment: "teaching" };
 
 function mockExec(result) {
@@ -320,5 +342,77 @@ describe("vmAnswersSsh", () => {
     // never an ssh option
     await expect(vmAnswersSsh("p", "-oProxyCommand=x")).resolves.toBe(false);
     expect(exec).toHaveBeenCalledTimes(3);
+    // a changed host key is told apart from "not reachable yet"
+    exec.mockResolvedValueOnce({
+      exit_code: 255,
+      stdout: "",
+      stderr:
+        "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.",
+    });
+    await expect(checkVmSsh("p", "runpod-test")).resolves.toBe(
+      "host-key-changed",
+    );
+    exec.mockResolvedValueOnce({
+      exit_code: 255,
+      stdout: "",
+      stderr: "Connection timed out",
+    });
+    await expect(checkVmSsh("p", "runpod-test")).resolves.toBe("unreachable");
+  });
+});
+
+describe("the user's other VMs", () => {
+  const compute = webapp_client.conat_client.hub.compute as any;
+  const vm = (id: string, extra = {}) => ({
+    id,
+    name: id,
+    owner_account_id: "me",
+    state: "stopped",
+    ...extra,
+  });
+
+  it("are the user's own live VMs this project isn't connected to", async () => {
+    compute.listVms.mockResolvedValue([
+      vm("connected"),
+      vm("other"),
+      vm("theirs", { owner_account_id: "someone-else" }),
+      vm("gone", { deleted_at: "2026-12-01" }),
+      vm("deleting", { state: "deleting" }),
+      vm("project-vm", { project_id: "p" }),
+    ]);
+    const others = await listOtherKernelVms("p", [vm("connected")] as any);
+    expect(others.map((x) => x.id)).toEqual(["other"]);
+  });
+
+  it("connecting one authorizes the project's deploy key on it and waits until the project lists it", async () => {
+    (readProjectDeployPublicKey as jest.Mock).mockResolvedValue(
+      "ssh-ed25519 AAAA project",
+    );
+    compute.grantVmProjectAccess.mockResolvedValue({ state: "pending" });
+    compute.listProjectVms
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([vm("other", { state: "ready" })]);
+    jest.useFakeTimers();
+    try {
+      const pending = connectKernelVmToProject("p", vm("other") as any);
+      await jest.advanceTimersByTimeAsync(2000);
+      await expect(pending).resolves.toMatchObject({
+        id: "other",
+        state: "ready",
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(compute.grantVmProjectAccess).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id_or_name: "other",
+        project_id: "p",
+        ssh_public_key: "ssh-ed25519 AAAA project",
+      }),
+    );
+    // (control) the project already had a deploy key: none was generated
+    expect(
+      webapp_client.conat_client.hub.projects.generateProjectSshKeySecret,
+    ).not.toHaveBeenCalled();
   });
 });

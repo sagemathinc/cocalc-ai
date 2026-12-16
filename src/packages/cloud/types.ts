@@ -4,6 +4,7 @@ export const PROVIDER_IDS = [
   "lambda",
   "local",
   "nebius",
+  "runpod",
   "self-host",
 ] as const;
 
@@ -41,6 +42,8 @@ export type HostRuntime = {
   provider: ProviderId;
   instance_id: string;
   public_ip?: string;
+  /** SSH port at public_ip when it is not 22 */
+  public_ssh_port?: number;
   private_ip?: string;
   internal_hostname?: string;
   ssh_user: string;
@@ -55,6 +58,8 @@ export type RemoteInstance = {
   status?: string;
   zone?: string;
   public_ip?: string;
+  /** SSH port at public_ip when it is not 22 */
+  public_ssh_port?: number;
   private_ip?: string;
   internal_hostname?: string;
   metadata?: Record<string, any>;

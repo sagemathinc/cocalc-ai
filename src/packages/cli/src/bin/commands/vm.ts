@@ -109,12 +109,15 @@ export function buildVmSshConfigBlock(opts: {
   hostname: string;
   username: string;
   identity?: string;
+  /** if not 22 */
+  port?: number;
 }) {
   const markers = sshConfigMarkers(opts.alias);
   const lines = [
     markers.start,
     `Host ${opts.alias}`,
     `  HostName ${opts.hostname}`,
+    ...(opts.port != null && opts.port !== 22 ? [`  Port ${opts.port}`] : []),
     `  User ${opts.username}`,
     "  ForwardAgent no",
     "  StrictHostKeyChecking accept-new",
@@ -328,6 +331,13 @@ async function waitForVolumeState(
   );
 }
 
+/** The VM's SSH port: 22 unless the provider mapped it elsewhere (e.g. a
+ * RunPod pod's random public port). */
+export function vmSshPort(vm: { public_ssh_port?: number | null }): number {
+  const port = Number(vm.public_ssh_port);
+  return Number.isInteger(port) && port > 0 && port < 65536 ? port : 22;
+}
+
 function sshArgs(vm: any, opts: { identity?: string }, command?: string[]) {
   if (!vm.public_ip || vm.state !== "ready") {
     throw new Error(
@@ -341,6 +351,7 @@ function sshArgs(vm: any, opts: { identity?: string }, command?: string[]) {
     "StrictHostKeyChecking=accept-new",
   ];
   if (opts.identity) args.push("-i", expandHome(opts.identity));
+  if (vmSshPort(vm) !== 22) args.push("-p", `${vmSshPort(vm)}`);
   args.push(`${vm.ssh_user || "user"}@${vm.public_hostname || vm.public_ip}`);
   if (command?.length) args.push(...command);
   return args;
@@ -407,6 +418,7 @@ export function vmRsyncArgs(
     "StrictHostKeyChecking=accept-new",
   ];
   if (opts.identity) ssh.push("-i", expandHome(opts.identity));
+  if (vmSshPort(vm) !== 22) ssh.push("-p", `${vmSshPort(vm)}`);
   const next = [...args];
   next[endpoint.index] =
     `${vm.ssh_user || "user"}@${vm.public_hostname || vm.public_ip}:${endpoint.path}`;
@@ -683,7 +695,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       "--project <project_id>",
       "grant the project SSH access after creation",
     )
-    .option("--provider <provider>", "gcp, nebius or hyperstack", "gcp")
+    .option("--provider <provider>", "gcp, nebius, hyperstack or runpod", "gcp")
     .option("--os <operating_system>", "linux or windows", "linux")
     .option(
       "--region <region>",
@@ -740,6 +752,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       "--home-volume-funding-version <version>",
       "reviewed independent home-volume funding version",
     )
+    .option(
+      "--temporary-home",
+      "no /home volume where a stop deletes the VM's disk (Hyperstack, RunPod): /home is ERASED every time the VM stops",
+    )
     .option("--gpu-type <type>", "provider GPU type")
     .option("--gpu-count <count>", "number of GPUs")
     .option(
@@ -767,6 +783,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
           throw Error("--home-volume-funding-version requires --home-volume");
         if (opts.homeVolume && opts.homeSizeGb != null)
           throw Error("use only one of --home-volume and --home-size-gb");
+        if (opts.temporaryHome && (opts.homeVolume || opts.homeSizeGb != null))
+          throw Error(
+            "--temporary-home means no /home volume: drop --home-volume/--home-size-gb",
+          );
         if (opts.homeSizeGb != null && fundingSource)
           throw Error(
             "--home-size-gb is for personally funded VMs; create course storage with vm volume create",
@@ -857,6 +877,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
                     ? 80
                     : 20,
             home_volume: homeVolume,
+            ...(opts.temporaryHome ? { temporary_home: true } : {}),
             expected_home_volume_funding_version: opts.homeVolumeFundingVersion,
             ssh_public_key: key.key,
             configure_project_ssh:
@@ -1280,7 +1301,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     .command("create <name>")
     .description("create a persistent /home/user volume")
     .option("--project <project_id>", "legacy project association")
-    .option("--provider <provider>", "gcp, nebius or hyperstack", "gcp")
+    .option("--provider <provider>", "gcp, nebius, hyperstack or runpod", "gcp")
     .option(
       "--region <region>",
       "provider region (default us-central1 for GCP; required otherwise)",
@@ -1505,6 +1526,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
           hostname: row.public_hostname || row.public_ip,
           username: row.ssh_user || "user",
           identity,
+          port: vmSshPort(row),
         });
         mkdirSync(dirname(configPath), { recursive: true, mode: 0o700 });
         writeFileSync(

@@ -101,6 +101,32 @@ export async function getManagedVmProjectSshPublicKey(opts: {
   }
 }
 
+/** A project started before SSH entries had ports ignores the port, and
+ * its entry would point at port 22, where nothing answers: say so. */
+export function assertManagedVmSshPortWritten(
+  opts: {
+    enabled: boolean;
+    stopped?: boolean;
+    port?: number;
+    host_key_generation?: number;
+  },
+  result: { port?: number; host_key_generation?: number },
+): void {
+  if (!opts.enabled || opts.stopped) return;
+  const portMissing =
+    opts.port != null && opts.port !== 22 && result.port !== opts.port;
+  // (an older project would pin the first instance's key, then refuse the
+  // VM as a changed host at its next start)
+  const generationMissing =
+    opts.host_key_generation != null &&
+    result.host_key_generation !== opts.host_key_generation;
+  if (portMissing || generationMissing) {
+    throw new Error(
+      "this project runs an older version that can't connect to this VM: restart the project, then try again",
+    );
+  }
+}
+
 export async function syncManagedVmProjectSshConfig(opts: {
   account_id: string;
   project_id: string;
@@ -109,16 +135,28 @@ export async function syncManagedVmProjectSshConfig(opts: {
   hostname: string;
   enabled: boolean;
   stopped?: boolean;
+  /** SSH port at hostname, if not 22 */
+  port?: number;
+  /** a VM whose host identity is lost at every stop (no persistent /home):
+   * its instance generation, so each instance's key is pinned separately */
+  host_key_generation?: number;
 }): Promise<{ alias: string; changed: boolean }> {
   const { client, api } = await managedVmProjectClient(opts);
   try {
-    return await api.system.syncManagedVmSshConfig({
+    const result = await api.system.syncManagedVmSshConfig({
       vm_id: opts.vm_id,
       vm_name: opts.vm_name,
       hostname: opts.hostname,
       enabled: opts.enabled,
       ...(opts.stopped ? { stopped: true } : {}),
+      // (sent only when needed: a project that predates it ignores it)
+      ...(opts.port != null && opts.port !== 22 ? { port: opts.port } : {}),
+      ...(opts.host_key_generation != null
+        ? { host_key_generation: opts.host_key_generation }
+        : {}),
     });
+    assertManagedVmSshPortWritten(opts, result);
+    return result;
   } finally {
     client.close();
   }
