@@ -144,6 +144,12 @@ import {
   sweepComputeVmSshIdentityTempDirs,
   withComputeVmControllerIdentity,
 } from "./vm-ssh-identity";
+import {
+  cloudHomeEnabled,
+  cloudHomeInstanceGone,
+  saveCloudHomeBeforeStop,
+  startCloudHome,
+} from "./cloud-home/lifecycle";
 import { syncManagedVmProjectSshConfig } from "@cocalc/server/projects/managed-vm-ssh-config";
 import type { ComputeVmRow, ComputeVolumeRow, ComputeWorkRow } from "./types";
 import type { ComputeVmProjectAccessRow } from "./types";
@@ -1434,7 +1440,10 @@ export class RetryableComputeWorkError extends Error {
   constructor(
     message: string,
     readonly retryAt: Date,
-    readonly failureState: "provisioning" | "recovering" = "recovering",
+    readonly failureState:
+      | "provisioning"
+      | "recovering"
+      | "ready" = "recovering",
   ) {
     super(message);
     this.name = "RetryableComputeWorkError";
@@ -2318,6 +2327,19 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
     if (current?.desired_state === "deleted") return await remove(current);
     return;
   }
+  if (cloudHomeEnabled(current)) {
+    // /home is restored before the VM is running: never an empty /home
+    await observeVmPhase(current, "cloud_home_restore", async () =>
+      withComputeVmControllerIdentity(current, async (identity) =>
+        startCloudHome(current, {
+          host: publicIp,
+          port: sshPort,
+          user: current.ssh_user || "user",
+          privateKeyPath: identity.privateKeyPath,
+        }),
+      ),
+    );
+  }
   let next = await updateComputeVm(vm.id, {
     state: "ready",
     public_ip: publicIp,
@@ -2922,9 +2944,33 @@ async function stop(vm: ComputeVmRow, keepError = false) {
 
 async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
   await updateComputeVm(vm.id, { state: "stopping", error });
+  if (cloudHomeEnabled(vm) && vm.public_ip) {
+    // Save /home before the server is deleted. If the save fails, the
+    // server is kept (and billed), the error shown, and the stop retried:
+    // never delete unsaved work.
+    try {
+      await observeVmPhase(vm, "cloud_home_save", async () =>
+        withComputeVmControllerIdentity(vm, async (identity) =>
+          saveCloudHomeBeforeStop(vm, {
+            host: vm.public_ip!,
+            port: vm.public_ssh_port ?? undefined,
+            user: vm.ssh_user || "user",
+            privateKeyPath: identity.privateKeyPath,
+          }),
+        ),
+      );
+    } catch (err) {
+      throw new RetryableComputeWorkError(
+        `${(err as Error)?.message ?? err}`,
+        new Date(Date.now() + 2 * 60_000),
+        "ready",
+      );
+    }
+  }
   await observeVmPhase(vm, "provider_stop", async () =>
     stopProviderComputeVm(vm),
   );
+  if (cloudHomeEnabled(vm)) await cloudHomeInstanceGone(vm.id);
   const current = await getComputeVmById(vm.id);
   if (!current) return;
   const transition = computePostStopTransition(current.desired_state);

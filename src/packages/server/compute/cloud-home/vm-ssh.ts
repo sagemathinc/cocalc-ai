@@ -124,7 +124,7 @@ function runSsh(
   sshBin: string,
   args: string[],
   opts: {
-    stdin?: string;
+    stdin?: string | Buffer;
     timeoutMs?: number;
     onStderr?: (chunk: string) => void;
   },

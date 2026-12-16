@@ -58,7 +58,7 @@ export interface VmShell {
   run(
     command: string,
     opts?: {
-      stdin?: string;
+      stdin?: string | Buffer;
       timeoutMs?: number;
       onStderr?: (chunk: string) => void;
     },
