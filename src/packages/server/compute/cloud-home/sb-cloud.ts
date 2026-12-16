@@ -176,12 +176,16 @@ export function classifySbCloudResult(result: {
   } catch {
     json = {};
   }
-  const head = json?.head
-    ? {
-        generation: json.head.generation,
-        snapshot: json.head.snapshot,
-      }
-    : undefined;
+  // only a well-formed HEAD is believed: a 64-hex snapshot id and a
+  // non-negative integer generation (anything else is treated as none)
+  const head =
+    json?.head &&
+    typeof json.head.snapshot === "string" &&
+    /^[0-9a-f]{64}$/.test(json.head.snapshot) &&
+    Number.isSafeInteger(json.head.generation) &&
+    json.head.generation >= 0
+      ? { generation: json.head.generation, snapshot: json.head.snapshot }
+      : undefined;
   switch (result.exit_code) {
     case SB_CLOUD_EXIT.ok:
       return { kind: "ok", head };
@@ -313,19 +317,42 @@ const SECRET_KEY_NAMES =
  * - long credential-like runs (24+ base64/hex characters) are masked;
  * - the result is capped at 2000 characters. */
 export function sanitizeSbCloudText(text: string): string {
-  return text
-    .replace(/\S*%(?:3A%2F%2F|40|3F|26)\S*/gi, "[redacted]")
-    .replace(
-      /([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi,
-      (_m, scheme) => `${scheme}[redacted]@`,
-    )
-    .replace(/([a-z][a-z0-9+.-]*:\/\/[^\s?#]*)[?#]\S*/gi, "$1?[redacted]")
-    .replace(
-      /(^|[\s"'(<=])[^\s"'(<=@/:]+:[^\s@/]+@(?=[^\s@]+)/g,
-      "$1[redacted]@",
-    )
+  // The URL and userinfo rules run on one whitespace-delimited token at a
+  // time, anchored, so a huge token can't make them backtrack.
+  const tokens = text
+    .split(/(\s+)/)
+    .map((token) => (/^\s*$/.test(token) ? token : sanitizeToken(token)))
+    .join("");
+  return tokens
     .replace(SECRET_KEY_NAMES, "$1$2[redacted]")
     .replace(/[A-Za-z0-9+/_-]{24,}={0,2}/g, "[redacted]")
     .trim()
     .slice(-2000);
+}
+
+function sanitizeToken(token: string): string {
+  // a percent-encoded URL, '@', '?' or '&' anywhere: the whole token
+  if (/%(?:3A%2F%2F|40|3F|26)/i.test(token)) return "[redacted]";
+  // keep leading punctuation such as quotes, brackets or "key="
+  const lead = /^[^A-Za-z0-9]*(?:[A-Za-z0-9_.-]+=)?/.exec(token)![0];
+  let rest = token.slice(lead.length);
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(rest);
+  if (scheme) {
+    let body = rest.slice(scheme[0].length);
+    // userinfo: everything up to the LAST '@' (a password may hold '/' or
+    // '@'), when there is one before any query
+    const at = body.split(/[?#]/)[0].lastIndexOf("@");
+    if (at >= 0) body = `[redacted]@${body.slice(at + 1)}`;
+    // the whole query and fragment
+    const q = body.search(/[?#]/);
+    if (q >= 0) body = `${body.slice(0, q)}?[redacted]`;
+    rest = `${scheme[0]}${body}`;
+  } else {
+    // userinfo without a scheme: user:secret@host
+    const at = rest.lastIndexOf("@");
+    if (at > 0 && rest.slice(0, at).includes(":")) {
+      rest = `[redacted]@${rest.slice(at + 1)}`;
+    }
+  }
+  return `${lead}${rest}`;
 }

@@ -84,12 +84,17 @@ describe("sb-cloud commands on a VM", () => {
   it("reads results by exit code and confirms a commit by its HEAD", () => {
     const ok = classifySbCloudResult({
       exit_code: 0,
-      stdout: '{"head":{"generation":8,"snapshot":"ab12"}}',
+      stdout:
+        '{"head":{"generation":8,"snapshot":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}',
       stderr: "",
     });
     expect(ok).toEqual({
       kind: "ok",
-      head: { generation: 8, snapshot: "ab12" },
+      head: {
+        generation: 8,
+        snapshot:
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      },
     });
     expect(pushConfirmed(ok, 7)).toBe(true);
     // exit 0 without a newer HEAD is not a confirmed commit
@@ -103,10 +108,18 @@ describe("sb-cloud commands on a VM", () => {
     expect(
       classifySbCloudResult({
         exit_code: 3,
-        stdout: '{"head":{"generation":9,"snapshot":"cd34"}}',
+        stdout:
+          '{"head":{"generation":9,"snapshot":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}',
         stderr: "stale",
       }),
-    ).toEqual({ kind: "stale", found: { generation: 9, snapshot: "cd34" } });
+    ).toEqual({
+      kind: "stale",
+      found: {
+        generation: 9,
+        snapshot:
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      },
+    });
     expect(
       classifySbCloudResult({ exit_code: 5, stdout: "", stderr: "" }).kind,
     ).toBe("head-problem");
@@ -362,5 +375,50 @@ describe("sanitizeSbCloudText", () => {
     });
     expect(r.message).not.toContain(CANARY);
     expect(r.message.length).toBeLessThanOrEqual(1000);
+  });
+});
+
+describe("sanitizer backlog (sec2)", () => {
+  const { sanitizeSbCloudText, classifySbCloudResult } = require("./sb-cloud");
+  const CANARY = "CANARYc4n4ry";
+
+  test("a password with '/' or '@' is masked up to the last '@'", () => {
+    const out = sanitizeSbCloudText(
+      `GET https://AKID:p/w@{CANARY}@acct.example.com/b?x=1 and "s3://u:a@b/{CANARY}@host/k"`,
+    );
+    expect(out).not.toContain(CANARY);
+    expect(out).toContain("https://[redacted]@acct.example.com/b?[redacted]");
+    expect(out).toContain('"s3://[redacted]@host/k"');
+  });
+
+  test("a 20 kB token without whitespace is fast", () => {
+    for (const token of [
+      "a:".repeat(10_000) + "x",
+      "%".repeat(20_000),
+      "https://" + "a@".repeat(10_000),
+    ]) {
+      const t0 = Date.now();
+      sanitizeSbCloudText(token);
+      expect(Date.now() - t0).toBeLessThan(200);
+    }
+  });
+
+  test("only a well-formed HEAD is kept", () => {
+    const ok =
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for (const head of [
+      { generation: 3, snapshot: "abc" },
+      { generation: -1, snapshot: ok },
+      { generation: 1.5, snapshot: ok },
+      { generation: "3", snapshot: ok },
+      { generation: 3, snapshot: ok.toUpperCase() },
+    ]) {
+      const r = classifySbCloudResult({
+        exit_code: 0,
+        stdout: JSON.stringify({ head }),
+        stderr: "",
+      });
+      expect(r).toEqual({ kind: "ok", head: undefined });
+    }
   });
 });

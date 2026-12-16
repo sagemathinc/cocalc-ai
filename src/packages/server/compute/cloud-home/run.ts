@@ -26,6 +26,7 @@ import {
   finishCkptRestoreCommand,
   HOME_SCRUB_COMMAND,
   parseSbCloudProgress,
+  type SbCloudProgress,
   pushConfirmed,
   sbCloudCommand,
   type CloudVolumeRole,
@@ -88,10 +89,10 @@ export interface CloudHomeContext {
   r2: CloudHomeR2Parent;
   bucket: string;
   shell: VmShell;
-  /** sb-cloud's raw stderr as it arrives, for parseSbCloudProgress only:
-   * it may contain secrets, so a consumer must never store or log it (keep
-   * only parsed numbers, or sanitizeSbCloudText output) */
-  onStderr?: (chunk: string) => void;
+  /** progress of the running sb-cloud command, parsed (numbers and phase
+   * names only): sb-cloud's raw output is never handed out, since it may
+   * contain secrets */
+  onProgress?: (progress: SbCloudProgress) => void;
 }
 
 export type CloudHomeOutcome =
@@ -186,6 +187,34 @@ function failure(
   return { ok: false, reason, message };
 }
 
+/** Turns sb-cloud's stderr chunks into parsed progress for the caller,
+ * keeping only a bounded partial line. */
+function progressListener(
+  ctx: CloudHomeContext,
+): ((chunk: string) => void) | undefined {
+  const onProgress = ctx.onProgress;
+  if (!onProgress) return undefined;
+  let buffer = "";
+  return (chunk) => {
+    const { latest, rest } = parseSbCloudProgress(buffer + chunk);
+    buffer = rest.slice(-64_000);
+    if (latest) {
+      onProgress({
+        phase: latest.phase,
+        files_done: latest.files_done,
+        files_total: latest.files_total,
+        bytes_done: latest.bytes_done,
+        bytes_total: latest.bytes_total,
+        bytes_per_second: latest.bytes_per_second,
+        end: latest.end,
+        done: latest.done,
+        exit_code: latest.exit_code,
+        bytes: latest.bytes,
+      });
+    }
+  };
+}
+
 async function sbCloud(
   ctx: CloudHomeContext,
   volume: CloudVolume,
@@ -200,7 +229,7 @@ async function sbCloud(
       name: volume.id,
       vmId: ctx.vm.id,
     }),
-    { timeoutMs, onStderr: ctx.onStderr },
+    { timeoutMs, onStderr: progressListener(ctx) },
   );
   const { latest } = parseSbCloudProgress(`${result.stderr}\n`);
   return {

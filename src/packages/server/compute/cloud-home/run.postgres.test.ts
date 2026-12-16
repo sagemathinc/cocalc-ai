@@ -54,6 +54,9 @@ import {
 } from "./run";
 import { clearCloudVolumeInstances, getVmCloudVolume } from "./volumes";
 
+/** a well-formed (64 hex) snapshot id for generation n */
+const snap = (n: number) => n.toString(16).padStart(64, "0");
+
 /** A VM with sb-cloud, talking to a fake R2: HEAD per volume name. */
 class FakeVm implements VmShell {
   commands: string[] = [];
@@ -112,7 +115,7 @@ class FakeVm implements VmShell {
         }
         const next = {
           generation: (head?.generation ?? 0) + 1,
-          snapshot: `snap${(head?.generation ?? 0) + 1}`,
+          snapshot: snap((head?.generation ?? 0) + 1),
         };
         this.remote.set(name, next);
         return done(0, next, 12345);
@@ -195,7 +198,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     let row = (await getVmCloudVolume(vm_id, "home"))!;
     expect(row).toMatchObject({
       head_generation: 2,
-      head_snapshot: "snap2",
+      head_snapshot: snap(2),
       last_push_bytes: 12345,
       error: null,
     });
@@ -237,7 +240,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     await pushCloudVolume(ctx1, "home", "refresh");
     await clearCloudVolumeInstances(vm_id);
     const row = (await getVmCloudVolume(vm_id, "home"))!;
-    remote.set(row.id, { generation: 1, snapshot: "snap1" });
+    remote.set(row.id, { generation: 1, snapshot: snap(1) });
 
     const vm2 = new FakeVm(remote);
     const ctx2 = context(vm2, "i2", vm_id);
