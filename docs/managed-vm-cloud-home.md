@@ -6,6 +6,7 @@ Credential design (sagebrush side): `sb-cloud-gpu-home-credentials.md` in the sa
 ## Goal
 
 A managed VM's /home lives in R2 (sb-cloud volumes), not on a provider volume. The VM's own disk is a working copy:
+
 - restore on start;
 - push on a timer;
 - push before the server is deleted.
@@ -19,6 +20,7 @@ The aim is cheap storage (about $0.015/GB-month), no egress, and free movement b
 3. **Temporary /home**: built Dec 15, erased at every stop.
 
 Cloud /home is built on the temporary /home mode, which already works on RunPod and Hyperstack:
+
 - the VM has no provider volume, and `metadata.temporary_home` is recorded;
 - each instance's SSH host key is pinned under its own alias.
 
@@ -27,6 +29,7 @@ Cloud mode adds one thing: the VM's /home has an sb-cloud volume set and is rest
 ## Volumes
 
 Each VM gets:
+
 - `home`: read-write, restored first, holds the venv, notebooks and code. Required.
 - `ckpt`: read-write, mounted at ~/ckpt. Restored in the background, pushed on its own timer. Optional.
 - `base`: read-only, per course, mounted at ~/models/base, never pushed. Later.
@@ -34,6 +37,7 @@ Each VM gets:
 **One writer per volume:** at most one running VM may be attached to a read-write volume. A row-level claim in the hub enforces it; exit 3 is only the backstop.
 
 Data model: a new table `compute_cloud_volumes` in the owning bay's database.
+
 - Fields: `id`, `vm_id` (nullable, so a volume can outlive or move between VMs), `owner_account_id`, `owning_bay_id`, `role` (home|ckpt|base), `bucket`, `prefix` (vols/<id>/), `password_enc`, `head_generation`, `head_snapshot`, `last_push_at`, `last_push_bytes`, `stored_bytes`, `state`, `error`.
 - `password_enc`: encryptSecretStorageValue with purpose `sb-cloud-volume:v1` and AAD = volume id + role + owning bay, so a copied ciphertext does not decrypt on another row.
 - `stored_bytes`: a push reports only the bytes it added. The total comes from periodic repository stats on the hub (part of gpu3's retention work), or from summing added bytes and correcting after each prune.
@@ -42,8 +46,12 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 ## Worker lifecycle
 
 **Start.** After the server answers SSH:
+
 1. The bay mints R2 credentials scoped to each volume's prefix (3 h TTL). It logs the mint by access key id, never the secret.
-2. Over SSH stdin, it writes the credentials and the volume password into `/run/sb-cloud/<role>/` with `sudo install -m 0600 -o user`. That path must be tmpfs; on RunPod, mount a tmpfs if `/run` isn't one.
+2. Over SSH stdin, it writes the credentials and the volume password into `/dev/shm/sb-cloud/<role>/` (directory 0700, files 0600, owned by the VM user). They're passed to `sb-cloud` by path, so `noexec` on `/dev/shm` doesn't matter.
+   - Secrets must never touch a disk. Before writing, the worker checks that `findmnt -no FSTYPE -T <dir>` is `tmpfs`, and refuses otherwise.
+   - Why not `/run`: on RunPod pods `/run` is part of the container's overlayfs root disk, and the unprivileged container can't mount a tmpfs. `/dev/shm` is tmpfs there (checked Dec 16, 2026 on the pinned PyTorch image). The same path and check are used on Hyperstack.
+   - Stop removes the directory before the server is deleted.
 3. Install `sb-cloud`, pinned by sha256 from the release manifest (#1006), served from the hub's software base like reflect.
 4. Run `sb-cloud pull --to /home/user --progress --json` as `user` with `HOME=/var/lib/sb-cloud` and `SBCLOUD_NO_KEY_CACHE=1`, `home` first. Progress lines go to VM status: "Restoring /home: 3.1 of 30 GB, 170 MB/s".
 5. Only after `home` is restored is the VM "ready": the project SSH entry is enabled and kernels may start.
@@ -51,11 +59,13 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 6. `ckpt` restores in the background, into a staging directory (~/.ckpt-restoring), which is renamed to ~/ckpt only when its pull exits 0. Until then ~/ckpt doesn't exist, and the UI says "checkpoints restoring". This way a trainer can't write into, or rotate away, a half-restored tree.
 
 **Safety rules (gpu3, Dec 15):**
+
 - A volume is never pushed until its own pull has exited 0. This is tracked per volume in the worker, not per VM. A push from a half-restored tree would drop every file not yet pulled.
 - The worker never passes `--force` to push or pull. A push from a folder without a completed pull has no base, so it exits 3 instead of overwriting HEAD with an empty or partial /home; `--force` would disable that.
 - Each push's commit is confirmed, not just its exit 0: the `--json` HEAD is compared with the expected one, and `head_snapshot` and `head_generation` are recorded.
 
 **While running:**
+
 - Push every 15 minutes, per volume.
 - Skip a push while a checkpoint is being written. The primary signal is a lock file written by a TrainerCallback helper; the fallback is files under ~/ckpt changed in the last 60 s. If pushes have been skipped for over 1 h, push anyway and log it.
 - Course templates recommend `save_total_limit >= 2`. Then a torn latest checkpoint is only an inconvenience, because the previous one still exists.
@@ -64,6 +74,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 - VM status shows "Last saved N min ago".
 
 **Stop** (by the user, by auto-stop, or by the budget):
+
 1. Stop kernels (remote kernel stop).
 2. Re-mint, then do the final push of every read-write volume.
 3. Delete the server only when every push exited 0.
@@ -74,6 +85,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 **Crash or preemption:** the last periodic snapshot is the state. The UI says so: "restored from the save at 14:05".
 
 **Exit codes:**
+
 - 3 (stale: another writer pushed): alert, never overwrite. With one writer per volume, this shouldn't happen.
 - 5 (HEAD problem: HEAD missing while snapshots exist, unparseable, or naming an absent snapshot; sagebrush-agent #1027):
   1. Run `repair-head` (a dry run: exit 0 with `head_found`, `verify`, `rejected[]`, `chosen`, `would_set`) and log its JSON.
@@ -87,7 +99,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 
 - **Layout:** sb-cloud's `SBCLOUD_LAYOUT=locked` (target Dec 22) puts the repository at `lock/vols/<vol>/repo/` and the create-only `sbx/` objects at `lock/vols/<vol>/sbx/`. HEAD, TRASH, `bases/` and the search manifest stay at `vols/<vol>/`. Nothing that is ever deleted or rewritten lives under `lock/`.
 - **Credentials:** the hub mints ONE temporary credential per volume with both prefixes, `vols/<vol>/` and `lock/vols/<vol>/`.
-- **Lock rule:** each bucket carries ONE lock rule, on `lock/`, with a single lock age of at least 7 days (sec2's minimum).
+- **Lock rule:** each bucket carries ONE lock rule, on `lock/`, with a lock age of 7 days (sec2's minimum; that's what the hub sets).
 - **Retention:** the hub's retention may delete an object only after that age, and its grace rule must match it.
 - **Password changes** write a new `keys/` object; the old one can be removed only after its lock age.
 - **Verified on R2** (Dec 16, prefix-scoped temporary credentials):
@@ -112,6 +124,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 ## UI
 
 **Create form**, /home storage:
+
 - "Cloud (saved every 15 min and at stop; restored at start; free to move between regions)", recommended;
 - "Provider volume";
 - "Temporary (erased at every stop)", with the existing red warning.
@@ -122,7 +135,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 
 ## Open questions
 
-1. Is `/run` tmpfs on RunPod pods? (Check on the next pod.)
+1. (Settled: `/run` isn't tmpfs on RunPod, so secrets go to `/dev/shm`; see Start.)
 2. Restore speed on GPU hosts for 30 GB / 150k files (gpu3, Dec 19+).
 3. (Settled: wait up to 30 min, then ask the owner; see Stop.)
 4. Serving `base` as a shared read-only volume: per course, prepared by the instructor.
