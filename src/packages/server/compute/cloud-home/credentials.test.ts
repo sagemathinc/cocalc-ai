@@ -225,3 +225,47 @@ describe("retrying a just-minted credential", () => {
     ).toBeUndefined();
   });
 });
+
+describe("cloud /home configuration", () => {
+  const { cloudHomeConfigFromSettings } = require("./config");
+  const settings = {
+    r2_account_id: "acct",
+    r2_api_token: "admin-token",
+    r2_access_key_id: "backup-key",
+    managed_vm_home_r2_access_key_id: "vm-home-key",
+    managed_vm_home_r2_bucket: "vm-home",
+  };
+
+  test("uses the dedicated key id and bucket", () => {
+    expect(cloudHomeConfigFromSettings(settings)).toEqual({
+      r2: {
+        account_id: "acct",
+        api_token: "admin-token",
+        parent_access_key_id: "vm-home-key",
+      },
+      bucket: "vm-home",
+    });
+  });
+
+  test("is off until everything is set", () => {
+    for (const name of [
+      "r2_account_id",
+      "r2_api_token",
+      "managed_vm_home_r2_access_key_id",
+      "managed_vm_home_r2_bucket",
+    ]) {
+      expect(
+        cloudHomeConfigFromSettings({ ...settings, [name]: " " }),
+      ).toBeUndefined();
+    }
+  });
+
+  test("refuses the project-backup key as the parent", () => {
+    expect(() =>
+      cloudHomeConfigFromSettings({
+        ...settings,
+        managed_vm_home_r2_access_key_id: "backup-key",
+      }),
+    ).toThrow("its own R2 access key");
+  });
+});

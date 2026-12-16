@@ -288,6 +288,8 @@ export type SiteSettingsExtrasKeys =
   | "r2_access_key_id"
   | "r2_secret_access_key"
   | "r2_bucket_prefix"
+  | "managed_vm_home_r2_access_key_id"
+  | "managed_vm_home_r2_bucket"
   | "blob_storage_heading"
   | "blob_storage_backend"
   | "blob_r2_bucket"
@@ -1643,6 +1645,28 @@ export const EXTRAS: SettingsExtras = {
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",
     order: 60,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_r2_access_key_id: {
+    name: "Managed VM /home: R2 Access Key ID",
+    desc: "Access key ID of an R2 API token used only for managed VM cloud /home: Object Read & Write, limited to the VM /home bucket. The hub mints short-lived credentials limited to one volume from it with the R2 API token above; it never needs this token's secret. Rolling the token in Cloudflare revokes every credential minted from it within seconds.",
+    default: "",
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 62,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_r2_bucket: {
+    name: "Managed VM /home: R2 Bucket",
+    desc: "R2 bucket for managed VM cloud /home volumes. It must have one Object Lock rule on the prefix lock/ with a 7-day age.",
+    default: "",
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 64,
     show: cloudflare_self_mode,
     hidden: true,
   },

@@ -126,12 +126,14 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 - For a person who must lose access to the data, "Revoke and restart" re-mints with a fresh credential set and restarts the VM. With 3 h credentials, the window is bounded.
 - Object Lock (at least 7 days) on immutable objects protects history.
 
-**Ops runbook: emergency revoke of all VM /home credentials** (for a leaked credential, a compromised VM image, or a suspected hub leak):
+**Ops runbook: emergency revoke of all VM /home credentials** (for a leaked VM credential or a compromised VM image):
 
 1. In Cloudflare, go to R2, then Manage API tokens, open the VM /home parent token, and click **Roll**. Every temporary credential minted from it stops working within seconds (measured: about 5 s).
-2. Put the new secret into the hub's VM /home key file (same format). New mints then work again.
-3. Running VMs fail their next push, and the worker re-mints from the new secret on its retry. Check that "Last saved" advances on the VM list.
-4. Rolling doesn't affect project backups, which use their own key.
+2. Nothing changes on the hub. It mints with the R2 admin API token and only the key's id, which a roll keeps, never the key's secret (verified Dec 16, 2026: minting from the rolled key worked at once). New mints work right away.
+3. The worker mints new credentials for every restore and save, so running VMs keep saving: only an operation in progress at the roll fails, and its retry gets new credentials. Check that "Last saved" advances on the VM list.
+4. A roll kills every credential already handed out (for example ones that leaked), but the hub keeps minting for running VMs. If a VM itself is compromised, also stop it, or remove the affected access, so it gets no new credentials. To shut off all VM /home access, delete the token instead.
+5. Rolling doesn't affect project backups, which use their own key.
+6. If the hub's R2 admin API token itself may have leaked, rolling this key isn't enough: that token can mint from any parent key. Roll the admin token, update the `r2_api_token` site setting, and then roll this key too.
 
 **Before the pilot:** create the same kind of dedicated parent key (Object Read & Write, limited to the production VM /home bucket or buckets, used for nothing else) on the production site.
 
