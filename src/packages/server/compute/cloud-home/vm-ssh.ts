@@ -1,0 +1,231 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// The worker's shell on a managed VM for cloud /home, whose connections
+// carry R2 credentials and volume passwords. The VM's SSH host key is
+// pinned per instance:
+// - the first time, a connection that runs only `true` accepts the key the
+//   instance presents (under a per-instance HostKeyAlias) and records it on
+//   the instance row (the first record wins);
+// - every connection that runs a real command, the first included, requires
+//   exactly the recorded key (StrictHostKeyChecking=yes), so a secret is
+//   never sent over a connection whose key was just trusted.
+// A new instance (generation) gets a new alias and its own key.
+
+import { spawn } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import getPool from "@cocalc/database/pool";
+import type { VmShell, VmShellResult } from "./run";
+
+export function vmHostKeyAlias(vm_id: string, generation: number): string {
+  if (!/^[0-9a-f-]{36}$/.test(vm_id) || !Number.isInteger(generation)) {
+    throw new Error("invalid VM instance");
+  }
+  return `cocalc-managed-vm-${vm_id}-g${generation}`;
+}
+
+const KEY_LINE =
+  /^(\S+) (ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa) ([A-Za-z0-9+/=]+)$/;
+
+/** The known_hosts lines for exactly this alias (ssh may write hashed or
+ * other entries; only plain lines for the alias are kept). */
+export function knownHostsLinesFor(text: string, alias: string): string[] {
+  const lines: string[] = [];
+  for (const raw of text.split("\n")) {
+    const m = KEY_LINE.exec(raw.trim());
+    if (m && m[1] === alias) lines.push(`${alias} ${m[2]} ${m[3]}`);
+  }
+  return [...new Set(lines)].sort();
+}
+
+export interface HostKeyStore {
+  get(vm_id: string, generation: number): Promise<string | null>;
+  /** Record the key unless one is already recorded; returns the recorded
+   * key (which may be another worker's, if it won). */
+  pin(vm_id: string, generation: number, key: string): Promise<string>;
+}
+
+export const dbHostKeyStore: HostKeyStore = {
+  async get(vm_id, generation) {
+    const { rows } = await getPool().query(
+      `SELECT ssh_host_key FROM compute_vm_instances
+        WHERE vm_id=$1 AND generation=$2`,
+      [vm_id, generation],
+    );
+    return rows[0]?.ssh_host_key || null;
+  },
+  async pin(vm_id, generation, key) {
+    await getPool().query(
+      `UPDATE compute_vm_instances SET ssh_host_key=$3
+        WHERE vm_id=$1 AND generation=$2 AND ssh_host_key IS NULL`,
+      [vm_id, generation, key],
+    );
+    const stored = await this.get(vm_id, generation);
+    if (!stored) throw new Error("the VM instance row is missing");
+    return stored;
+  },
+};
+
+export interface VmShellTarget {
+  vm_id: string;
+  generation: number;
+  host: string;
+  port?: number;
+  user: string;
+  privateKeyPath: string;
+}
+
+const MAX_STDOUT = 1_000_000;
+const MAX_STDERR = 64_000;
+
+export function vmShellSshArgs(opts: {
+  target: VmShellTarget;
+  knownHostsFile: string;
+  strict: boolean;
+  command: string;
+}): string[] {
+  const { target } = opts;
+  if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(target.user)) {
+    throw new Error("invalid VM user");
+  }
+  return [
+    "-i",
+    target.privateKeyPath,
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "IdentitiesOnly=yes",
+    "-o",
+    `HostKeyAlias=${vmHostKeyAlias(target.vm_id, target.generation)}`,
+    "-o",
+    `UserKnownHostsFile=${opts.knownHostsFile}`,
+    "-o",
+    "GlobalKnownHostsFile=/dev/null",
+    "-o",
+    "HashKnownHosts=no",
+    "-o",
+    `StrictHostKeyChecking=${opts.strict ? "yes" : "accept-new"}`,
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=30",
+    ...(target.port && target.port !== 22 ? ["-p", `${target.port}`] : []),
+    "--",
+    `${target.user}@${target.host}`,
+    opts.command,
+  ];
+}
+
+function runSsh(
+  sshBin: string,
+  args: string[],
+  opts: {
+    stdin?: string;
+    timeoutMs?: number;
+    onStderr?: (chunk: string) => void;
+  },
+): Promise<VmShellResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(sshBin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = opts.timeoutMs
+      ? setTimeout(() => child.kill("SIGKILL"), opts.timeoutMs)
+      : undefined;
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (stdout.length < MAX_STDOUT) stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-MAX_STDERR);
+      opts.onStderr?.(chunk);
+    });
+    child.on("error", (err) => {
+      if (timer) clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code, signal) => {
+      if (timer) clearTimeout(timer);
+      resolve({
+        exit_code: code ?? (signal ? 128 : 1),
+        stdout: stdout.slice(0, MAX_STDOUT),
+        stderr,
+      });
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(opts.stdin ?? "");
+  });
+}
+
+/** A shell on the VM instance whose every command runs over a connection
+ * that verifies the instance's pinned host key. */
+export function makeVmShell(
+  target: VmShellTarget,
+  { store = dbHostKeyStore, sshBin = "ssh" } = {},
+): VmShell {
+  const alias = vmHostKeyAlias(target.vm_id, target.generation);
+  async function pinnedKey(dir: string): Promise<string> {
+    const known = await store.get(target.vm_id, target.generation);
+    if (known) return known;
+    // trust on first use, on a connection that carries nothing
+    const file = join(dir, "first");
+    await writeFile(file, "", { mode: 0o600 });
+    const first = await runSsh(
+      sshBin,
+      vmShellSshArgs({
+        target,
+        knownHostsFile: file,
+        strict: false,
+        command: "true",
+      }),
+      { timeoutMs: 30_000 },
+    );
+    if (first.exit_code !== 0) {
+      throw new Error(
+        `could not reach the VM over SSH: ${first.stderr.trim().slice(-300)}`,
+      );
+    }
+    const lines = knownHostsLinesFor(await readFile(file, "utf8"), alias);
+    if (!lines.length)
+      throw new Error("the VM presented no usable SSH host key");
+    return await store.pin(target.vm_id, target.generation, lines.join("\n"));
+  }
+  return {
+    async run(command, opts = {}) {
+      const dir = await mkdtemp(join(tmpdir(), "cocalc-vm-ssh-"));
+      try {
+        const key = await pinnedKey(dir);
+        const file = join(dir, "known_hosts");
+        await writeFile(file, `${key}\n`, { mode: 0o600 });
+        const result = await runSsh(
+          sshBin,
+          vmShellSshArgs({
+            target,
+            knownHostsFile: file,
+            strict: true,
+            command,
+          }),
+          opts,
+        );
+        if (
+          result.exit_code === 255 &&
+          /host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(
+            result.stderr,
+          )
+        ) {
+          throw new Error(
+            "the VM's SSH host key doesn't match the one recorded for this instance; not sending anything to it",
+          );
+        }
+        return result;
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  };
+}
