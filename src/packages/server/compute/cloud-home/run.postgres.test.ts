@@ -38,6 +38,7 @@ jest.mock("./credentials", () => {
         expires_in_seconds: 10800,
         prefixes: actual.cloudVolumePrefixes(opts.volume_id),
         expires_at: new Date(Date.now() + 10800_000),
+        credential_id: `cred-${mockMints.length}`,
       };
     },
     retireCloudVolumeCredentials: () => undefined,

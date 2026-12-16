@@ -104,7 +104,10 @@ const SECRETS_TIMEOUT_MS = 30_000;
 // is replaced or removed (best effort: in-memory, per worker process).
 const lastCredential = new Map<
   string,
-  Pick<MintedCloudHomeCredentials, "access_key_id" | "expires_at">
+  Pick<
+    MintedCloudHomeCredentials,
+    "access_key_id" | "expires_at" | "credential_id"
+  >
 >();
 
 async function installCredentials(

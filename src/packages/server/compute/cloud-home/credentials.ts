@@ -16,6 +16,7 @@
 //   VM; the log says until when it stays valid.
 // - Logs carry the access key id, never the secret or the session token.
 
+import { createHash } from "node:crypto";
 import getLogger from "@cocalc/backend/logger";
 import {
   createTemporaryR2Credentials,
@@ -45,7 +46,12 @@ export interface CloudHomeR2Parent {
 
 export interface CloudHomeCredentialAudit {
   event: "mint" | "mint-failed" | "retire";
+  /** R2 reuses the parent's access key id for temporary credentials, so
+   * this alone doesn't identify one: see credential_id */
   access_key_id?: string;
+  /** sha256(session token), first 16 hex: identifies one credential
+   * without revealing it */
+  credential_id?: string;
   parent_access_key_id: string;
   bucket: string;
   volume_id: string;
@@ -81,6 +87,11 @@ export function cloudVolumePrefixes(volume_id: string): string[] {
 
 export interface MintedCloudHomeCredentials extends TemporaryR2Credentials {
   expires_at: Date;
+  credential_id: string;
+}
+
+export function cloudCredentialId(session_token: string): string {
+  return createHash("sha256").update(session_token).digest("hex").slice(0, 16);
 }
 
 export async function mintCloudVolumeCredentials({
@@ -143,13 +154,15 @@ export async function mintCloudVolumeCredentials({
     throw err;
   }
   const expires_at = new Date(issued.getTime() + ttl_seconds * 1000);
+  const credential_id = cloudCredentialId(creds.session_token);
   log("cloud-home: R2 credential minted", {
     event: "mint",
     access_key_id: creds.access_key_id,
+    credential_id,
     ...audit,
     expires_at: expires_at.toISOString(),
   });
-  return { ...creds, expires_at };
+  return { ...creds, expires_at, credential_id };
 }
 
 /** Record that the hub stopped using a credential (replaced, VM stopped,
@@ -166,7 +179,10 @@ export function retireCloudVolumeCredentials({
   permission = role === "base" ? "object-read-only" : "object-read-write",
   log = defaultLog,
 }: {
-  credentials: Pick<MintedCloudHomeCredentials, "access_key_id" | "expires_at">;
+  credentials: Pick<
+    MintedCloudHomeCredentials,
+    "access_key_id" | "expires_at" | "credential_id"
+  >;
   parent_access_key_id: string;
   bucket: string;
   volume_id: string;
@@ -179,6 +195,7 @@ export function retireCloudVolumeCredentials({
   log("cloud-home: R2 credential retired (valid until expiry)", {
     event: "retire",
     access_key_id: credentials.access_key_id,
+    credential_id: credentials.credential_id,
     parent_access_key_id,
     bucket,
     volume_id,

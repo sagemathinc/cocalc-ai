@@ -4,6 +4,7 @@
  */
 
 import {
+  cloudCredentialId,
   cloudVolumePrefixes,
   freshCredentialRetryDelay,
   mintCloudVolumeCredentials,
@@ -76,6 +77,7 @@ test("mint asks for read-write on both prefixes and logs without secrets", async
   expect(record).toEqual({
     event: "mint",
     access_key_id: "tmp-access-id",
+    credential_id: cloudCredentialId("tmp-session-SECRET"),
     parent_access_key_id: "parent-vm-home",
     bucket: "lite-vm-home",
     volume_id: "v1a2b3",
@@ -148,6 +150,7 @@ test("retire logs the key id and until when it stays valid", () => {
   retireCloudVolumeCredentials({
     credentials: {
       access_key_id: "tmp-access-id",
+      credential_id: "c0ffee0123456789",
       expires_at: new Date("2026-12-16T15:00:00Z"),
     },
     parent_access_key_id: "parent-vm-home",
@@ -161,6 +164,7 @@ test("retire logs the key id and until when it stays valid", () => {
   expect(log.mock.calls[0][1]).toMatchObject({
     event: "retire",
     access_key_id: "tmp-access-id",
+    credential_id: "c0ffee0123456789",
     role: "ckpt",
     reason: "stop",
     expires_at: "2026-12-16T15:00:00.000Z",
