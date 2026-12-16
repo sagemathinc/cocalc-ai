@@ -83,6 +83,20 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
   5. A generation going backwards isn't detected yet (#1028).
 - Credentials expired: re-mint and retry.
 
+## R2 layout and lock (decided Dec 16, 2026 with sec2 and sb-cloud; verified on R2)
+
+- **Layout:** sb-cloud's `SBCLOUD_LAYOUT=locked` (target Dec 22) puts the repository at `lock/vols/<vol>/repo/` and the create-only `sbx/` objects at `lock/vols/<vol>/sbx/`. HEAD, TRASH, `bases/` and the search manifest stay at `vols/<vol>/`. Nothing that is ever deleted or rewritten lives under `lock/`.
+- **Credentials:** the hub mints ONE temporary credential per volume with both prefixes, `vols/<vol>/` and `lock/vols/<vol>/`.
+- **Lock rule:** each bucket carries ONE lock rule, on `lock/`, with a single lock age of at least 7 days (sec2's minimum).
+- **Retention:** the hub's retention may delete an object only after that age, and its grace rule must match it.
+- **Password changes** write a new `keys/` object; the old one can be removed only after its lock age.
+- **Verified on R2** (Dec 16, prefix-scoped temporary credentials):
+  - create under `lock/` works; delete and overwrite are refused (409 ObjectLockedByBucketPolicy);
+  - after the lock age, delete works (the age counts from each object's creation);
+  - HEAD takes conditional PUTs, and a stale one is refused (412);
+  - another volume is refused under both roots (403).
+- **Open before dev:** VM credentials must come from a dedicated parent key used for nothing else (sec2), and a rotation check must show that rotating it revokes the minted credentials.
+
 ## Revocation
 
 - Removing a project's access already removes its key from the VM.
