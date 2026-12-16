@@ -3286,12 +3286,28 @@ async function setVmFundingModeLocal(opts: {
   return publicVm(next);
 }
 
+/** A stopped VM may move to another region of its provider only when
+ * nothing of it is tied to a location: /home in cloud storage (no volume,
+ * no boot disk kept) on a provider whose public address comes with each
+ * new instance. */
+export function stoppedVmMayMoveRegion(
+  vm: Pick<ComputeVmRow, "provider" | "home_volume_id" | "metadata">,
+): boolean {
+  return (
+    !vm.home_volume_id &&
+    vm.metadata?.cloud_home === true &&
+    CLOUD_HOME_PROVIDERS.includes(vm.provider) &&
+    !getManagedComputeProviderCapabilities(vm.provider).stoppedVmKeepsBootDisk
+  );
+}
+
 async function setVmMachineTypeLocal(opts: {
   account_id?: string;
   browser_id?: string;
   session_hash?: string;
   id_or_name: string;
   machine_type: string;
+  region?: string;
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
@@ -3302,13 +3318,22 @@ async function setVmMachineTypeLocal(opts: {
   if (vm.state !== "stopped" || vm.desired_state !== "stopped") {
     throw new Error("stop the VM before changing its machine type");
   }
-  if (vm.machine_type === opts.machine_type) return await publicVm(vm);
+  const region = `${opts.region ?? ""}`.trim() || vm.region;
+  const moving = region !== vm.region;
+  if (moving && !stoppedVmMayMoveRegion(vm)) {
+    throw new Error(
+      "only a VM whose /home is in cloud storage can move to another region",
+    );
+  }
+  if (vm.machine_type === opts.machine_type && !moving) {
+    return await publicVm(vm);
+  }
   assertStoppedVmChangeSupported(vm.provider, "machine type");
   const machine = await getComputeMachine({
     account_id: accountId,
     provider: vm.provider,
-    region: vm.region,
-    zone: vm.zone ?? undefined,
+    region,
+    zone: moving ? undefined : (vm.zone ?? undefined),
     machine_type: opts.machine_type,
     // Nebius reuses preset names across GPU platforms. Machine edits must stay
     // on the VM's existing GPU platform, which is already enforced below.
@@ -3370,8 +3395,8 @@ async function setVmMachineTypeLocal(opts: {
   }
   const rateInput = {
     provider: vm.provider,
-    region: vm.region,
-    zone: vm.zone,
+    region,
+    zone: moving ? null : vm.zone,
     machine_type: machine.machine_type,
     provider_platform: machine.provider_spec?.platform,
     gpu_type: machine.gpu_type ?? undefined,
@@ -3404,7 +3429,7 @@ async function setVmMachineTypeLocal(opts: {
     !customerStoppedRate
   ) {
     throw new Error(
-      `pricing is unavailable for ${machine.machine_type} in ${vm.region}`,
+      `pricing is unavailable for ${machine.machine_type} in ${region}`,
     );
   }
   const settings = await getServerSettings();
@@ -3468,6 +3493,7 @@ async function setVmMachineTypeLocal(opts: {
     require_fresh_auth: true,
   });
   const next = (await updateComputeVm(vm.id, {
+    ...(moving ? { region, zone: null } : {}),
     machine_type: machine.machine_type,
     boot_disk_gb: bootDiskGb,
     cpu: machine.cpu,
@@ -3510,6 +3536,7 @@ async function setVmMachineTypeLocal(opts: {
     details: {
       from: vm.machine_type,
       to: machine.machine_type,
+      ...(moving ? { from_region: vm.region, to_region: region } : {}),
       hourly_cost_usd: selectedRate.hourly_cost_usd,
     },
   });

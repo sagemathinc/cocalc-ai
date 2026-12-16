@@ -181,6 +181,7 @@ import {
   startVm,
   setVmMachineType,
   setVmPricingModel,
+  stoppedVmMayMoveRegion,
 } from "./compute";
 
 const ACCOUNT = "22222222-2222-4222-8222-222222222222";
@@ -650,5 +651,42 @@ describe("compute API provider change modes", () => {
       idempotency_key: "start-fresh",
     } as any);
     expect(mockSetProvisionFailures).toHaveBeenCalledWith(ownedVm.id, null);
+  });
+});
+
+describe("a stopped VM moving to another region", () => {
+  it("is allowed only for cloud /home on a provider whose stop keeps nothing", () => {
+    const cloud = { cloud_home: true, temporary_home: true };
+    expect(
+      stoppedVmMayMoveRegion({
+        provider: "runpod",
+        home_volume_id: null,
+        metadata: cloud,
+      } as any),
+    ).toBe(true);
+    // a home volume is tied to its region
+    expect(
+      stoppedVmMayMoveRegion({
+        provider: "runpod",
+        home_volume_id: "v1",
+        metadata: cloud,
+      } as any),
+    ).toBe(false);
+    // a temporary /home: the move is pointless but the rule is cloud only
+    expect(
+      stoppedVmMayMoveRegion({
+        provider: "runpod",
+        home_volume_id: null,
+        metadata: { temporary_home: true },
+      } as any),
+    ).toBe(false);
+    // not a cloud /home provider (and its stopped VMs keep a boot disk)
+    expect(
+      stoppedVmMayMoveRegion({
+        provider: "nebius",
+        home_volume_id: null,
+        metadata: cloud,
+      } as any),
+    ).toBe(false);
   });
 });

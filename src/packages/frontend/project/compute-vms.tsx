@@ -2970,6 +2970,20 @@ function VmTtlModal({
   );
 }
 
+// a region and a machine in one option value (machine names repeat across
+// regions); a tab never appears in either
+function regionMachineValue(region: string, machine: string): string {
+  return `${region}\t${machine}`;
+}
+
+function parseRegionMachineValue(value: string): {
+  region: string;
+  machine: string;
+} {
+  const i = value.indexOf("\t");
+  return { region: value.slice(0, i), machine: value.slice(i + 1) };
+}
+
 export function VmMachineTypeModal({
   vm,
   catalog,
@@ -2983,15 +2997,18 @@ export function VmMachineTypeModal({
   saving: boolean;
   error?: string;
   onCancel: () => void;
-  onSave: (machineType: string) => Promise<void>;
+  onSave: (machineType: string, region?: string) => Promise<void>;
 }) {
   const [machineType, setMachineType] = useState<string>();
+  // a cloud /home VM may also move to another region
+  const [region, setRegion] = useState<string>();
   // list GPU or CPU-only machines, starting with the VM's own kind
   const [kind, setKind] = useState<"gpu" | "cpu">("gpu");
   const pricingSettings = useHostPricingSettings();
 
   useEffect(() => {
     setMachineType(vm?.machine_type);
+    setRegion(vm?.region);
     setKind(Number(vm?.gpu_count) > 0 ? "gpu" : "cpu");
   }, [vm]);
 
@@ -3010,11 +3027,17 @@ export function VmMachineTypeModal({
     );
   }
   const hostCatalog = providerCatalog(catalog, vm.provider);
+  // nothing of a cloud /home VM is tied to a location: any region
+  const anyRegion =
+    vmHasCloudHome(vm) &&
+    !providerUi.capabilities.stoppedVmKeepsBootDisk &&
+    !!catalog.cloud_home_providers?.includes(vm.provider);
+  const chosenRegion = anyRegion ? (region ?? vm.region) : vm.region;
   const selection: ProviderSelection = {
     operating_system: vm.operating_system,
     architecture: vm.architecture,
-    region: vm.region,
-    zone: vm.zone ?? undefined,
+    region: chosenRegion,
+    zone: chosenRegion === vm.region ? (vm.zone ?? undefined) : undefined,
     machine_type: machineType,
     gpu_type: vm.gpu_type ?? undefined,
     pricing_model: vm.desired_pricing_model,
@@ -3025,11 +3048,34 @@ export function VmMachineTypeModal({
     price_display: "hourly",
     pricing_settings: pricingSettings,
   };
+  // in any region: each option is a region and a machine (names repeat
+  // across regions)
   const allMachineOptions =
     sortMachineTypeOptions(
-      providerUi.machineChangeOptions(hostCatalog, selection, vm),
+      anyRegion
+        ? providerUi.regionOptions(hostCatalog, {}).flatMap(({ value: r }) =>
+            providerUi
+              .machineChangeOptions(
+                hostCatalog,
+                { ...selection, region: r, zone: undefined },
+                vm,
+              )
+              .map((option) => ({
+                ...option,
+                value: regionMachineValue(r, option.value),
+                label: `${r}: ${option.label}`,
+                mainLabel:
+                  option.mainLabel == null
+                    ? undefined
+                    : `${r}: ${option.mainLabel}`,
+              })),
+          )
+        : providerUi.machineChangeOptions(hostCatalog, selection, vm),
       "price",
     ) ?? [];
+  const selectedValue = anyRegion
+    ? machineType && regionMachineValue(chosenRegion, machineType)
+    : machineType;
   const optionGpuCount = (option: HostFieldOption): number | undefined => {
     const count = (option.meta as any)?.machine?.gpu_count;
     return count == null ? undefined : Number(count);
@@ -3041,7 +3087,7 @@ export function VmMachineTypeModal({
   const machineOptions = showKind
     ? allMachineOptions.filter(
         (o) =>
-          o.value === machineType ||
+          o.value === selectedValue ||
           (optionGpuCount(o) ?? 0) > 0 === (kind === "gpu"),
       )
     : allMachineOptions;
@@ -3077,23 +3123,33 @@ export function VmMachineTypeModal({
         disabled:
           stopFirst ||
           !machineType ||
-          machineType === vm.machine_type ||
+          (machineType === vm.machine_type && chosenRegion === vm.region) ||
           !estimate,
       }}
       onCancel={onCancel}
-      onOk={() => machineType && void onSave(machineType)}
+      onOk={() =>
+        machineType &&
+        void onSave(
+          machineType,
+          chosenRegion !== vm.region ? chosenRegion : undefined,
+        )
+      }
     >
       <Alert
         showIcon
         type="info"
-        title={`This VM remains in ${vm.zone ?? vm.region}`}
+        title={
+          anyRegion
+            ? `Any ${providerUi.label} machine, in any region`
+            : `This VM remains in ${vm.zone ?? vm.region}`
+        }
         description={
           keepsBootDisk
             ? "The persistent boot disk contains the VM's data and is tied to this location. Changing location requires a separate disk-migration workflow."
             : vmHasTemporaryHome(vm)
               ? "It has a temporary /home: the next start creates a new server of the chosen type with a fresh system disk and an empty /home."
               : vmHasCloudHome(vm)
-                ? "Its /home is in cloud storage: the next start creates a new server of the chosen type and restores /home onto it."
+                ? "Its /home is in cloud storage, so nothing ties it to a location: the next start creates a new server of the chosen type, in its region, and restores /home onto it."
                 : "Its /home volume is tied to this location. The next start creates a new server of the chosen type with a fresh system disk and attaches /home."
         }
         style={{ marginBottom: 16 }}
@@ -3127,8 +3183,13 @@ export function VmMachineTypeModal({
         <HostOptionsSelect
           aria-label="Machine"
           options={machineOptions}
-          value={machineType}
-          onChange={setMachineType}
+          value={selectedValue}
+          onChange={(value: string) => {
+            if (!anyRegion) return setMachineType(value);
+            const { region: r, machine } = parseRegionMachineValue(value);
+            setRegion(r);
+            setMachineType(machine);
+          }}
           disabled={stopFirst}
           style={{ width: "100%" }}
         />
@@ -4325,22 +4386,26 @@ export function ProjectComputeVms({
     }
   };
 
-  const saveVmMachineType = async (machineType: string) => {
+  const saveVmMachineType = async (machineType: string, region?: string) => {
     if (!machineTypeVm) return;
     setSaving(true);
     setMachineTypeError(undefined);
+    const moving = !!region && region !== machineTypeVm.region;
     try {
       const completed = await runFreshAuthAction(async () => {
         await webapp_client.conat_client.hub.compute.setVmMachineType({
           id_or_name: machineTypeVm.id,
           machine_type: machineType,
+          ...(moving ? { region } : {}),
           idempotency_key: uuid(),
           browser_id: webapp_client.browser_id,
         });
       });
       if (!completed) return;
       setNotice(
-        `Machine type for '${machineTypeVm.name}' changed to ${machineType}.`,
+        moving
+          ? `'${machineTypeVm.name}' will start as ${machineType} in ${region}.`
+          : `Machine type for '${machineTypeVm.name}' changed to ${machineType}.`,
       );
       setMachineTypeVm(undefined);
       await load();

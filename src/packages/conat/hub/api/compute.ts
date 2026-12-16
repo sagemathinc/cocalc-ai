@@ -520,6 +520,9 @@ export interface ComputeApi
     session_hash?: string;
     id_or_name: string;
     machine_type: string;
+    /** another region: only for a stopped VM whose /home is in cloud
+     * storage (nothing of it is tied to a location) */
+    region?: string;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
   setVmPricingModel: (opts: {

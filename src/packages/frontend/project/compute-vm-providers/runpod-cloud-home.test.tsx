@@ -1,0 +1,157 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// A stopped RunPod VM whose /home is in cloud storage can change to any
+// machine in any region: nothing of it is tied to a location.
+
+import "@testing-library/jest-dom";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
+import { catalog as baseCatalog } from "@cocalc/frontend/course/test/course-vm-template-fixture";
+import { VmMachineTypeModal } from "../compute-vms";
+
+const machine = (over: Record<string, unknown>) => ({
+  name: "rtx-a4000-x1",
+  region: "EU-RO-1",
+  cpu: 8,
+  ram_gb: 31,
+  disk_gb: 40,
+  gpu_type: "RTX A4000",
+  gpu_count: 1,
+  gpu_memory_gb: 16,
+  stock: "LOW",
+  in_stock: true,
+  customer_usd_per_hour: 0.26,
+  ...over,
+});
+
+const hostCatalog: any = {
+  provider: "runpod",
+  entries: [
+    {
+      kind: "regions",
+      scope: "global",
+      payload: [{ name: "EU-RO-1" }, { name: "US-TX-3" }],
+    },
+    {
+      kind: "machines",
+      scope: "global",
+      payload: [
+        machine({}),
+        machine({ name: "l4-x1", gpu_type: "L4", customer_usd_per_hour: 0.4 }),
+        machine({
+          name: "l4-x1",
+          gpu_type: "L4",
+          region: "US-TX-3",
+          customer_usd_per_hour: 0.39,
+        }),
+      ],
+    },
+    {
+      kind: "volume_price",
+      scope: "global",
+      payload: { customer_usd_per_gb_hour: 0.0001 },
+    },
+  ],
+};
+
+const catalog = (cloud: boolean): ComputeCatalog => ({
+  ...baseCatalog,
+  providers: ["runpod" as any, ...baseCatalog.providers],
+  provider_catalogs: {
+    ...(baseCatalog.provider_catalogs ?? {}),
+    runpod: hostCatalog,
+  } as any,
+  ...(cloud ? { cloud_home_providers: ["runpod" as any] } : {}),
+});
+
+const vm = (metadata: Record<string, unknown>) =>
+  ({
+    id: "vm-id",
+    name: "rp",
+    provider: "runpod",
+    region: "EU-RO-1",
+    zone: null,
+    machine_type: "rtx-a4000-x1",
+    operating_system: "linux",
+    architecture: "x86_64",
+    gpu_type: "RTX A4000",
+    gpu_count: 1,
+    desired_pricing_model: "on_demand",
+    funding_mode: "account-prepaid",
+    boot_disk_gb: 40,
+    state: "stopped",
+    desired_state: "stopped",
+    home_volume_id: null,
+    metadata,
+  }) as any;
+
+function openMachines() {
+  fireEvent.mouseDown(within(screen.getByRole("dialog")).getByRole("combobox"));
+}
+
+describe("changing the machine of a stopped cloud /home RunPod VM", () => {
+  it("offers machines in every region, and saves the region with the machine", async () => {
+    const onSave = jest.fn(async () => {});
+    render(
+      <VmMachineTypeModal
+        vm={vm({ temporary_home: true, cloud_home: true })}
+        catalog={catalog(true)}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={onSave}
+      />,
+    );
+    expect(
+      screen.getByText("Any RunPod machine, in any region"),
+    ).toBeInTheDocument();
+    openMachines();
+    const options = await screen.findAllByRole("option");
+    const titles = options.map((o) => o.getAttribute("title") ?? o.textContent);
+    expect(titles.some((t) => /^US-TX-3: /.test(t ?? ""))).toBe(true);
+    expect(titles.some((t) => /^EU-RO-1: /.test(t ?? ""))).toBe(true);
+    // the same machine name in another region is a different choice
+    const other = document.querySelector(
+      '.ant-select-item-option[title^="US-TX-3: "]',
+    ) as HTMLElement;
+    fireEvent.click(other);
+    await userEvent.click(
+      screen.getByRole("button", { name: "Change machine type" }),
+    );
+    expect(onSave).toHaveBeenCalledWith("l4-x1", "US-TX-3");
+  });
+
+  it("(control) a VM with temporary /home stays in its region", async () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm({ temporary_home: true })}
+        catalog={catalog(true)}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    expect(screen.getByText("This VM remains in EU-RO-1")).toBeInTheDocument();
+    openMachines();
+    const options = await screen.findAllByRole("option");
+    expect(
+      options.some((o) => /US-TX-3/.test(o.getAttribute("title") ?? "")),
+    ).toBe(false);
+  });
+
+  it("(control) without cloud /home on the site, a cloud /home VM stays too", () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm({ temporary_home: true, cloud_home: true })}
+        catalog={catalog(false)}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    expect(screen.getByText("This VM remains in EU-RO-1")).toBeInTheDocument();
+  });
+});
