@@ -190,9 +190,16 @@ export function classifySbCloudResult(result: {
     case SB_CLOUD_EXIT.headProblem:
       return { kind: "head-problem" };
   }
-  const message = (result.stderr || result.stdout || "sb-cloud failed")
-    .trim()
-    .slice(-2000);
+  // only the last few non-JSON lines, sanitized: this text is stored and
+  // shown (never sb-cloud's raw output)
+  const message =
+    sanitizeSbCloudText(
+      (result.stderr || result.stdout || "")
+        .split("\n")
+        .filter((line) => line.trim() && !line.trim().startsWith("{"))
+        .slice(-5)
+        .join("\n"),
+    ) || "sb-cloud failed";
   if (/expired/i.test(message) && /credential|token/i.test(message)) {
     return { kind: "credentials-expired" };
   }
@@ -280,3 +287,18 @@ export function describeSbCloudProgress(
  * and before every push of the home volume, as a backstop: the bootstrap of
  * a VM without a home volume keeps its host keys in /etc/ssh. */
 export const HOME_SCRUB_COMMAND = `rm -rf -- "$HOME/.cocalc-managed-vm/ssh-host-keys" && { test ! -d "$HOME/.ssh" || find "$HOME/.ssh" -maxdepth 1 -type f -name '*_host_*' -delete; }`;
+
+/** Text from sb-cloud that the hub keeps (errors stored on the volume and
+ * shown on the VM): URLs lose any userinfo and query string, long
+ * credential-like runs are masked, and the length is capped. */
+export function sanitizeSbCloudText(text: string): string {
+  return text
+    .replace(
+      /([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi,
+      (_m, scheme) => `${scheme}[redacted]@`,
+    )
+    .replace(/(https?:\/\/[^\s?#]*)[?#][^\s]*/gi, "$1?[redacted]")
+    .replace(/[A-Za-z0-9+/=_-]{40,}/g, "[redacted]")
+    .trim()
+    .slice(-1000);
+}

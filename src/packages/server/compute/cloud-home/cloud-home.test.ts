@@ -280,3 +280,32 @@ describe("sb-cloud progress (sagebrush-agent #1012)", () => {
     });
   });
 });
+
+describe("sanitizeSbCloudText", () => {
+  const { sanitizeSbCloudText } = require("./sb-cloud");
+  test("drops URL userinfo, query strings and long tokens", () => {
+    const out = sanitizeSbCloudText(
+      "error: GET https://AKID:SECRETVALUE@acct.r2.cloudflarestorage.com/b/k?X-Amz-Security-Token=abc&X-Amz-Signature=def failed\n" +
+        "token FwoGZXIvYXdzEJr//////////wEaDOxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345 rejected",
+    );
+    expect(out).not.toMatch(/SECRETVALUE|X-Amz|abc&|FwoGZXIv/);
+    expect(out).toContain(
+      "https://[redacted]@acct.r2.cloudflarestorage.com/b/k?[redacted]",
+    );
+    expect(out).toContain("[redacted] rejected");
+  });
+  test("an sb-cloud failure keeps only the last plain lines, sanitized", () => {
+    const { classifySbCloudResult } = require("./sb-cloud");
+    const r = classifySbCloudResult({
+      exit_code: 1,
+      stdout: "",
+      stderr:
+        '{"phase":"upload","bytes_done":1}\n' +
+        "a\nb\nc\nd\ne\nconnect https://x.example/p?sig=SECRET failed\n",
+    });
+    expect(r.kind).toBe("error");
+    expect(r.message).toBe(
+      "b\nc\nd\ne\nconnect https://x.example/p?[redacted] failed",
+    );
+  });
+});
