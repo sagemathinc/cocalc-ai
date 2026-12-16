@@ -1163,3 +1163,95 @@ describe("project host upgrade installer", () => {
     }
   });
 });
+
+describe("artifact download and checksum run outside the project-host process", () => {
+  const originalPath = process.env.PATH;
+  afterEach(() => {
+    process.env.PATH = originalPath;
+  });
+
+  function wrapCommand(binDir: string, name: string, marker: string): void {
+    const real = execFileSync("sh", ["-c", `command -v ${name}`])
+      .toString()
+      .trim();
+    const wrapper = path.join(binDir, name);
+    fs.writeFileSync(
+      wrapper,
+      `#!/bin/sh\necho called >> ${JSON.stringify(marker)}\nexec ${JSON.stringify(real)} "$@"\n`,
+    );
+    fs.chmodSync(wrapper, 0o755);
+  }
+
+  function inProcessSha256(file: string): string {
+    return require("node:crypto")
+      .createHash("sha256")
+      .update(fs.readFileSync(file))
+      .digest("hex");
+  }
+
+  it("downloads with curl and hashes with sha256sum", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "cocalc-upgrade-io-"));
+    const archivePath = createArchive(base);
+    const served = await serveFile(archivePath);
+    try {
+      const binDir = path.join(base, "bin");
+      fs.mkdirSync(binDir);
+      const curlMarker = path.join(base, "curl-called");
+      const shaMarker = path.join(base, "sha256sum-called");
+      wrapCommand(binDir, "curl", curlMarker);
+      wrapCommand(binDir, "sha256sum", shaMarker);
+      process.env.PATH = `${binDir}:${originalPath}`;
+      const dest = path.join(base, "downloads", "artifact.tar.xz");
+      await __test__.downloadToFile(served.url, dest);
+      expect(fs.readFileSync(dest)).toEqual(fs.readFileSync(archivePath));
+      expect(fs.existsSync(curlMarker)).toBe(true);
+      expect(await __test__.sha256File(dest)).toBe(inProcessSha256(dest));
+      expect(fs.existsSync(shaMarker)).toBe(true);
+    } finally {
+      await served.close();
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to in-process download and hash without curl or sha256sum", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "cocalc-upgrade-io-"));
+    const archivePath = createArchive(base);
+    const served = await serveFile(archivePath);
+    try {
+      const emptyBin = path.join(base, "empty-bin");
+      fs.mkdirSync(emptyBin);
+      process.env.PATH = emptyBin;
+      const dest = path.join(base, "downloads", "artifact.tar.xz");
+      await __test__.downloadToFile(served.url, dest);
+      expect(fs.readFileSync(dest)).toEqual(fs.readFileSync(archivePath));
+      expect(await __test__.sha256File(dest)).toBe(inProcessSha256(dest));
+    } finally {
+      process.env.PATH = originalPath;
+      await served.close();
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("fails a download that the server rejects", async () => {
+    const server = http.createServer((_, res) => {
+      res.statusCode = 404;
+      res.end("not found");
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "cocalc-upgrade-io-"));
+    try {
+      const address = server.address() as { port: number };
+      await expect(
+        __test__.downloadToFile(
+          `http://127.0.0.1:${address.port}/missing.tar.xz`,
+          path.join(base, "artifact.tar.xz"),
+        ),
+      ).rejects.toThrow();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+});

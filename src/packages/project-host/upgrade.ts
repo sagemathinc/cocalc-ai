@@ -198,7 +198,12 @@ async function runCommandCapture(
 ): Promise<{ stdout: string; stderr: string }> {
   return await new Promise<{ stdout: string; stderr: string }>(
     (resolve, reject) => {
-      const proc = spawn(cmd, args, { stdio: "pipe", env: opts?.env });
+      // process.env is the default anyway; naming it lets a caller (or a
+      // test sandbox with its own process.env) control PATH lookup.
+      const proc = spawn(cmd, args, {
+        stdio: "pipe",
+        env: opts?.env ?? process.env,
+      });
       let stdout = "";
       let stderr = "";
       const timeoutMs = opts?.timeoutMs;
@@ -329,29 +334,38 @@ function resolveProjectHostPaths() {
   };
 }
 
+function isCommandNotFound(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+}
+
+// Artifact downloads and checksums run in subprocesses (curl, sha256sum), not
+// in this process. The project-host master also serves every project on the
+// host; when its event loop is busy, streaming hundreds of MB through it can
+// take many minutes (a 393MB tools archive did not finish hashing in 17
+// minutes on a loaded host, while curl fetched it in seconds). The in-process
+// code is only a fallback for a host without these commands.
 async function downloadToFile(url: string, dest: string) {
   const timeoutMs = downloadTimeoutMs();
+  await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+  try {
+    await runCommandCapture(
+      "curl",
+      ["-fsSL", ...curlTimeoutArgs(timeoutMs), "-o", dest, url],
+      { timeoutMs: timeoutMs + 5_000 },
+    );
+    return;
+  } catch (err) {
+    if (!isCommandNotFound(err)) throw err;
+    logger.warn("upgrade: curl not found; downloading in-process", { url });
+  }
   const { signal, cleanup } = createTimeoutSignal(timeoutMs);
   try {
     const res = await fetch(url, { signal });
     if (!res.ok || !res.body) {
       throw new Error(`download failed (${res.status})`);
     }
-    await fs.promises.mkdir(path.dirname(dest), { recursive: true });
     const body = Readable.fromWeb(res.body as any);
     await pipeline(body, fs.createWriteStream(dest));
-  } catch (err) {
-    logger.warn("upgrade: stream download failed, trying curl fallback", {
-      url,
-      dest,
-      err: describeError(err),
-    });
-    await fs.promises.mkdir(path.dirname(dest), { recursive: true });
-    await runCommandCapture(
-      "curl",
-      ["-fsSL", ...curlTimeoutArgs(timeoutMs), "-o", dest, url],
-      { timeoutMs: timeoutMs + 5_000 },
-    );
   } finally {
     cleanup();
   }
@@ -396,6 +410,23 @@ async function removeStaleDownloads(
 }
 
 async function sha256File(filePath: string): Promise<string> {
+  try {
+    const { stdout } = await runCommandCapture("sha256sum", ["--", filePath]);
+    const digest = stdout.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+    if (!/^[0-9a-f]{64}$/.test(digest)) {
+      throw new Error(`unexpected sha256sum output for ${filePath}`);
+    }
+    return digest;
+  } catch (err) {
+    if (!isCommandNotFound(err)) throw err;
+    logger.warn("upgrade: sha256sum not found; hashing in-process", {
+      file: filePath,
+    });
+  }
+  return await sha256FileInProcess(filePath);
+}
+
+async function sha256FileInProcess(filePath: string): Promise<string> {
   return await new Promise((resolve, reject) => {
     const hash = crypto.createHash("sha256");
     const stream = fs.createReadStream(filePath);
@@ -1908,6 +1939,9 @@ export async function upgradeSoftware(
 export const __test__ = {
   curlTimeoutArgs,
   downloadAndInstall,
+  downloadToFile,
+  sha256File,
+  sha256FileInProcess,
   extractMountedArtifactVersionsFromMountinfo,
   listInstalledArtifactVersions,
   listLiveMountedArtifactVersions,
