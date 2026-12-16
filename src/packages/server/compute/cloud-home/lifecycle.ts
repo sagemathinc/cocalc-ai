@@ -18,7 +18,7 @@
 // the pinned SSH connection: no download from the VM, no release coupling.
 
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { data } from "@cocalc/backend/data";
 import getLogger from "@cocalc/backend/logger";
@@ -69,19 +69,23 @@ export function sbCloudBinaryPath(): string {
   );
 }
 
-let binaryCache: { path: string; bytes: Buffer; sha256: string } | undefined;
+// keyed by path, size and mtime: a binary replaced on disk is picked up
+// without restarting the hub
+let binaryCache: { key: string; bytes: Buffer; sha256: string } | undefined;
 
 async function sbCloudBinary() {
   const path = sbCloudBinaryPath();
-  if (binaryCache?.path === path) return binaryCache;
-  let bytes: Buffer;
+  let info: { size: number; mtimeMs: number };
   try {
-    bytes = await readFile(path);
+    info = await stat(path);
   } catch {
     throw new Error(`the sb-cloud binary is missing on the hub (${path})`);
   }
+  const key = `${path}:${info.size}:${info.mtimeMs}`;
+  if (binaryCache?.key === key) return binaryCache;
+  const bytes = await readFile(path);
   const sha256 = createHash("sha256").update(bytes).digest("hex");
-  binaryCache = { path, bytes, sha256 };
+  binaryCache = { key, bytes, sha256 };
   return binaryCache;
 }
 
