@@ -27,9 +27,9 @@ describe("sb-cloud commands on a VM", () => {
   it("pass secrets only as files, keep state off /home, and never use --force", () => {
     for (const op of ["init", "pull", "push", "status"] as const) {
       const cmd = sbCloudCommand({ op, role: "home", ...vol });
-      expect(cmd).toContain("SBCLOUD_CREDS=/run/sb-cloud/home/creds");
+      expect(cmd).toContain("SBCLOUD_CREDS=/dev/shm/sb-cloud/home/creds");
       expect(cmd).toContain(
-        "SBCLOUD_PASSWORD_FILE=/run/sb-cloud/home/password",
+        "SBCLOUD_PASSWORD_FILE=/dev/shm/sb-cloud/home/password",
       );
       expect(cmd).toContain("SBCLOUD_NO_KEY_CACHE=1");
       expect(cmd).toContain("HOME=/var/lib/sb-cloud/home");

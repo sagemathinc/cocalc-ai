@@ -47,9 +47,15 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 
 **Start.** After the server answers SSH:
 
-1. The bay mints R2 credentials scoped to each volume's prefix (3 h TTL). It logs the mint by access key id, never the secret.
-2. Over SSH stdin, it writes the credentials and the volume password into `/dev/shm/sb-cloud/<role>/` (directory 0700, files 0600, owned by the VM user). They're passed to `sb-cloud` by path, so `noexec` on `/dev/shm` doesn't matter.
-   - Secrets must never touch a disk. Before writing, the worker checks that `findmnt -no FSTYPE -T <dir>` is `tmpfs`, and refuses otherwise.
+1. The bay mints R2 credentials scoped to each volume's prefixes (3 h TTL), from the parent key dedicated to VM /home. Every mint, failed mint and retirement is logged (`server/compute/cloud-home/credentials.ts`) with the access key id, parent key id, bucket, volume, role, VM, prefixes, permission, reason and expiry; never the secret or session token. A temporary credential can't be revoked alone: "retired" means the hub stopped using it and removed it from the VM, and it stays valid until its expiry unless the parent key is rotated.
+2. Over SSH stdin, it writes the credentials and the volume password into `/dev/shm/sb-cloud/<role>/` (directories 0700, files 0600, owned by the account that runs `sb-cloud`). They're passed to `sb-cloud` by path, so `noexec` on `/dev/shm` doesn't matter.
+   - Secrets must never touch a disk: the writer refuses unless the parent is `tmpfs`.
+   - `/dev/shm` is world-writable, so anything on the VM could pre-create the directory or plant a symlink. The writer (`server/compute/cloud-home/vm-secrets.ts`, a small python3 program; `install` and shell redirection follow symlinks) therefore:
+     - creates each level with a plain `mkdir` (never `-p`);
+     - opens it with `O_DIRECTORY|O_NOFOLLOW` and requires, on the open descriptor, a directory owned by that account with mode exactly 0700. All later steps go through these descriptors, so nothing can be swapped in between the check and the write;
+     - writes each file with `O_CREAT|O_EXCL|O_NOFOLLOW` at 0600 under a temp name in the verified directory, then renames it into place;
+     - refuses and reports on any failed check, never trying another path.
+   - Tests run the real program against `/dev/shm`: a pre-created directory owned by another user, a symlinked top or role directory, a wrong mode, and a non-tmpfs parent are all refused.
    - Why not `/run`: on RunPod pods `/run` is part of the container's overlayfs root disk, and the unprivileged container can't mount a tmpfs. `/dev/shm` is tmpfs there (checked Dec 16, 2026 on the pinned PyTorch image). The same path and check are used on Hyperstack.
    - Stop removes the directory before the server is deleted.
 3. Install `sb-cloud`, pinned by sha256 from the release manifest (#1006), served from the hub's software base like reflect.

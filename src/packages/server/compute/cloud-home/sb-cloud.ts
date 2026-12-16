@@ -24,9 +24,11 @@ export const CLOUD_VOLUME_MOUNT: Record<CloudVolumeRole, string> = {
   base: "models/base",
 };
 
-/** Secrets and state on the VM: tmpfs (never the synced /home), state in
- * a directory of its own (HOME for sb-cloud). */
-export const SB_CLOUD_RUN_DIR = "/run/sb-cloud";
+/** Secrets on the VM live on tmpfs, never on a disk or in the synced /home.
+ * /dev/shm, not /run: on RunPod pods /run is on the container's overlayfs
+ * root and an unprivileged pod can't mount a tmpfs (checked Dec 16, 2026).
+ * State has a directory of its own (HOME for sb-cloud). */
+export const SB_CLOUD_RUN_DIR = "/dev/shm/sb-cloud";
 export const SB_CLOUD_STATE_HOME = "/var/lib/sb-cloud";
 export const SB_CLOUD_BIN = "/usr/local/bin/sb-cloud";
 
