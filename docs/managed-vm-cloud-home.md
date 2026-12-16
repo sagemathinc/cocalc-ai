@@ -122,6 +122,11 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 
 ## Revocation
 
+- **SSH access never comes from a saved /home** (required by sec2; verified on a real RunPod VM on Dec 16, 2026). On a VM without a home volume:
+  - sshd reads keys only from `/etc/ssh/authorized_keys.d/%u` (root-owned, 0644), which the worker rewrites from the hub's records on every start. A key planted in a restored `~/.ssh/authorized_keys` was refused; the same key in the root-owned file logged in.
+  - Host keys are generated per container in `/etc/ssh` and never written to /home. After every restore and before every save, host-key files are removed from /home as a backstop; a saved snapshot contained none even with fake host keys planted.
+- **Known limit:** revoking a group member shuts them out of the VM and of R2, but doesn't undo what they left in /home (dotfiles, shell startup files, venv hooks), which later run as the remaining members. That's the same as any shared home directory. Mitigation: the snapshot history lets the group roll back, and the group is told about the revocation.
+
 - Removing a project's access already removes its key from the VM.
 - For a person who must lose access to the data, "Revoke and restart" re-mints with a fresh credential set and restarts the VM. With 3 h credentials, the window is bounded.
 - Object Lock (at least 7 days) on immutable objects protects history.
