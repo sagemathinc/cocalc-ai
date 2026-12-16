@@ -27,7 +27,7 @@ import {
   Typography,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { KeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
 import { useComputeVmCatalog } from "./use-compute-vm-catalog";
@@ -502,6 +502,40 @@ function combinedPriceEstimate(
   };
 }
 
+/** "Use the CLI": a small button that reveals how to install the CoCalc
+ * CLI (an always-open alert looked like an error). */
+export function CliInstallHint() {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  return (
+    <div style={{ marginTop: 16 }}>
+      <Button
+        type="link"
+        size="small"
+        icon={<Icon name="terminal" />}
+        aria-expanded={open}
+        aria-controls={id}
+        onClick={() => setOpen((value) => !value)}
+        style={{ paddingLeft: 0 }}
+      >
+        Use the CLI
+      </Button>
+      {open && (
+        <div id={id} style={{ marginTop: 4 }}>
+          <Text type="secondary">
+            <a href={COCALC_CLI_DOWNLOAD_URL}>Install the CoCalc CLI</a> to
+            manage VMs from a terminal:
+          </Text>
+          <CopyToClipBoard
+            value={siteCliInstallCommand()}
+            {...COPYABLE_PROPS}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function providerErrorSummary(error: string): string {
   if (/ZONE_RESOURCE_POOL_EXHAUSTED|not enough resources/i.test(error)) {
     return "Capacity unavailable in this zone";
@@ -514,6 +548,9 @@ export function providerErrorSummary(error: string): string {
     return "System image not available for this machine";
   }
   if (/SSH readiness timed out/i.test(error)) return "Did not finish starting";
+  if (/is not offered in|not available in (this|the) region/i.test(error)) {
+    return "This machine isn't offered in this region now";
+  }
   return "Provider operation failed";
 }
 
@@ -1044,6 +1081,8 @@ export function VmCreateModal({
               : draft.funding_mode === "site-funded"
                 ? " and is paid by the site."
                 : " and is billed separately."}
+            {providerUi.capabilities.egressBilled &&
+              " It appears as one purchase per VM per calendar month, about five minutes behind. TCP ports 22 and 443 are public; you manage any HTTPS server and its certificate."}
           </Text>
           {maximumSpend != null && (
             <Text strong>
@@ -4559,6 +4598,9 @@ export function ProjectComputeVms({
             ) : (
               <Text>{vmHardwareSummary(vm)}</Text>
             )}
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {computeVmProviderLabel(vm.provider)} · {vm.zone ?? vm.region}
+            </Text>
             {home && (
               <Text type="secondary" style={{ fontSize: 12 }}>
                 /home{"\u00a0"}
@@ -5369,28 +5411,25 @@ export function ProjectComputeVms({
             </Title>
             <Popover
               trigger="click"
-              title="VMs use your membership's dedicated-host spending limits"
+              title="About virtual machines"
               content={
                 <Space direction="vertical" size={10} style={{ maxWidth: 430 }}>
                   <Paragraph style={{ marginBottom: 0 }}>
-                    VMs run either minimal Ubuntu 24.04 LTS or Windows Server
-                    2022; CoCalc and other special software are not installed.
-                    Compute, boot disks, and retained home volumes appear in
-                    Purchases. The login is <Text code>user</Text>.
+                    VMs run a minimal Ubuntu 24.04 LTS (Windows Server 2022 is
+                    available on Google Cloud); CoCalc and other special
+                    software are not installed. The login is{" "}
+                    <Text code>user</Text>.
                   </Paragraph>
                   <Paragraph style={{ marginBottom: 0 }}>
-                    Billable GCP public Internet egress costs $0.10/GB and
-                    appears as one accumulating purchase per VM per calendar
-                    month. For site-funded VMs, the site pays that GCP egress
-                    cost. Nebius egress costs $0/GB. Usage can take about five
-                    minutes to appear.
+                    Compute, disks and home volumes are charged to the VM&apos;s
+                    funding source and appear in Purchases; they count toward
+                    your membership&apos;s spending limits. Running VMs stop
+                    when funding is unavailable.
                   </Paragraph>
                   <Paragraph style={{ marginBottom: 0 }}>
-                    Running VMs stop when funding is unavailable. After
-                    authorizing an SSH key, connect with the CoCalc CLI or
-                    directly as <Text code>user</Text> at the stable hostname.
-                    TCP ports 22 and 443 are public; you manage any HTTPS server
-                    and certificate yourself.
+                    Connect from a project with the VM&apos;s SSH access, or
+                    with the CoCalc CLI. Each provider&apos;s prices, network
+                    charges and limits are shown when you create a VM.
                   </Paragraph>
                 </Space>
               }
@@ -5661,23 +5700,7 @@ export function ProjectComputeVms({
         </>
       )}
 
-      <Alert
-        showIcon
-        type="info"
-        title={
-          <span>
-            Prefer a terminal?{" "}
-            <a href={COCALC_CLI_DOWNLOAD_URL}>Install the CoCalc CLI</a>.
-          </span>
-        }
-        description={
-          <CopyToClipBoard
-            value={siteCliInstallCommand()}
-            {...COPYABLE_PROPS}
-          />
-        }
-        style={{ marginTop: 20 }}
-      />
+      <CliInstallHint />
 
       {accountMode && vmInitial && (
         <VmCreateModal
