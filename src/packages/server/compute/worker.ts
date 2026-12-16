@@ -2341,8 +2341,14 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
     );
     // the keys sshd accepts come from the hub's records on every start,
     // never from what the restored /home holds
+    // (at this instance's address and port: the row isn't updated with
+    // them until the VM is marked ready, below)
     await observeVmPhase(current, "cloud_home_ssh_keys", async () =>
-      ensureProviderComputeSshAccess(current),
+      ensureProviderComputeSshAccess({
+        ...current,
+        public_ip: publicIp,
+        public_ssh_port: sshPort ?? null,
+      }),
     );
   }
   let next = await updateComputeVm(vm.id, {
