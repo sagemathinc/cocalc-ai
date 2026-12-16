@@ -126,6 +126,15 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 - For a person who must lose access to the data, "Revoke and restart" re-mints with a fresh credential set and restarts the VM. With 3 h credentials, the window is bounded.
 - Object Lock (at least 7 days) on immutable objects protects history.
 
+**Ops runbook: emergency revoke of all VM /home credentials** (for a leaked credential, a compromised VM image, or a suspected hub leak):
+
+1. In Cloudflare, go to R2, then Manage API tokens, open the VM /home parent token, and click **Roll**. Every temporary credential minted from it stops working within seconds (measured: about 5 s).
+2. Put the new secret into the hub's VM /home key file (same format). New mints then work again.
+3. Running VMs fail their next push, and the worker re-mints from the new secret on its retry. Check that "Last saved" advances on the VM list.
+4. Rolling doesn't affect project backups, which use their own key.
+
+**Before the pilot:** create the same kind of dedicated parent key (Object Read & Write, limited to the production VM /home bucket or buckets, used for nothing else) on the production site.
+
 ## Billing
 
 - Stored bytes, from each push's summary, times the R2 rate, billed like volumes today: the VM's funding source, course funding included.
