@@ -190,3 +190,37 @@ export function retireCloudVolumeCredentials({
     expires_at: credentials.expires_at.toISOString(),
   });
 }
+
+/** R2 sometimes refuses a just-minted credential for a few seconds (seen
+ * once: 403 AccessDenied, then fine 6 s later). A retry must never hide a
+ * revocation (sec2, Dec 16 2026), so it is bounded:
+ * - only a credential minted within the last 30 s;
+ * - at most 4 attempts in all (about 10 s with the returned delays);
+ * - never for SignatureDoesNotMatch or InvalidAccessKeyId: those mean the
+ *   parent key was rotated or the credential revoked;
+ * - every other refusal is final at once. */
+export const FRESH_CREDENTIAL_WINDOW_MS = 30_000;
+export const FRESH_CREDENTIAL_MAX_ATTEMPTS = 4;
+const FRESH_CREDENTIAL_DELAYS_MS = [2_000, 3_000, 5_000];
+
+export function freshCredentialRetryDelay({
+  minted_at,
+  now,
+  attempt,
+  status,
+  error_code,
+}: {
+  minted_at: Date;
+  now: Date;
+  /** attempts made so far, the failed one included (1 = first try) */
+  attempt: number;
+  status?: number;
+  /** the S3 error code, e.g. AccessDenied */
+  error_code?: string;
+}): number | undefined {
+  if (status !== 403 || error_code !== "AccessDenied") return undefined;
+  const age = now.getTime() - minted_at.getTime();
+  if (age < 0 || age > FRESH_CREDENTIAL_WINDOW_MS) return undefined;
+  if (attempt >= FRESH_CREDENTIAL_MAX_ATTEMPTS) return undefined;
+  return FRESH_CREDENTIAL_DELAYS_MS[attempt - 1];
+}

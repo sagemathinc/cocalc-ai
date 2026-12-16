@@ -113,7 +113,12 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
   - after the lock age, delete works (the age counts from each object's creation);
   - HEAD takes conditional PUTs, and a stale one is refused (412);
   - another volume is refused under both roots (403).
-- **Open before dev:** VM credentials must come from a dedicated parent key used for nothing else (sec2), and a rotation check must show that rotating it revokes the minted credentials.
+- **Dedicated parent key** (verified Dec 16, 2026): VM credentials are minted, with the hub's R2 admin token, from a parent key used for nothing else: an R2 token with Object Read & Write on the one bucket.
+  - The parent caps what can be minted: a read-only parent refuses read-write mints.
+  - The key's own API token can't mint at all.
+  - **Rotating it is the emergency revoke.** Rolling the key cut off every live temporary credential within about 5 s (403 SignatureDoesNotMatch), long before the 3 h TTL.
+- **Retrying a fresh credential:** R2 once refused a just-minted credential for a few seconds. The worker retries only `403 AccessDenied`, only for a credential minted in the last 30 s, and at most 4 attempts over about 10 s. It never retries `SignatureDoesNotMatch` or `InvalidAccessKeyId` (rotated or revoked), so a retry can't mask a revocation (`freshCredentialRetryDelay`).
+- **Open before dev:** sb-cloud #1044 (locked layout create-only fixes) and its real-R2 409 check on merged main.
 
 ## Revocation
 

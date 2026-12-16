@@ -5,6 +5,7 @@
 
 import {
   cloudVolumePrefixes,
+  freshCredentialRetryDelay,
   mintCloudVolumeCredentials,
   retireCloudVolumeCredentials,
 } from "./credentials";
@@ -163,5 +164,64 @@ test("retire logs the key id and until when it stays valid", () => {
     role: "ckpt",
     reason: "stop",
     expires_at: "2026-12-16T15:00:00.000Z",
+  });
+});
+
+describe("retrying a just-minted credential", () => {
+  const minted_at = new Date("2026-12-16T12:00:00Z");
+  const at = (ms: number) => new Date(minted_at.getTime() + ms);
+
+  test("AccessDenied right after minting is retried a bounded number of times", () => {
+    const delays: number[] = [];
+    let elapsed = 1000;
+    for (let attempt = 1; ; attempt++) {
+      const d = freshCredentialRetryDelay({
+        minted_at,
+        now: at(elapsed),
+        attempt,
+        status: 403,
+        error_code: "AccessDenied",
+      });
+      if (d == null) break;
+      delays.push(d);
+      elapsed += d;
+    }
+    expect(delays).toEqual([2000, 3000, 5000]);
+    expect(delays.reduce((a, b) => a + b, 0)).toBe(10_000);
+  });
+
+  test("never retried once the credential is older than 30 s", () => {
+    expect(
+      freshCredentialRetryDelay({
+        minted_at,
+        now: at(31_000),
+        attempt: 1,
+        status: 403,
+        error_code: "AccessDenied",
+      }),
+    ).toBeUndefined();
+  });
+
+  test("rotation and revocation errors are final at once", () => {
+    for (const error_code of ["SignatureDoesNotMatch", "InvalidAccessKeyId"]) {
+      expect(
+        freshCredentialRetryDelay({
+          minted_at,
+          now: at(1000),
+          attempt: 1,
+          status: 403,
+          error_code,
+        }),
+      ).toBeUndefined();
+    }
+    expect(
+      freshCredentialRetryDelay({
+        minted_at,
+        now: at(1000),
+        attempt: 1,
+        status: 500,
+        error_code: "InternalError",
+      }),
+    ).toBeUndefined();
   });
 });
