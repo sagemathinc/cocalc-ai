@@ -136,9 +136,13 @@ it("closes a remote kernel at once on a kill, stops it gracefully, and holds the
     .mockResolvedValueOnce(running)
     .mockResolvedValueOnce(replacement);
   const pendingStop = deferred<void>();
+  // the first stop is held; any later one (closing the replacement at the
+  // end) resolves at once: the real one would arm a 45 s kill timer on this
+  // fake child that outlives the test
   const stop = jest
     .spyOn(remoteLauncher, "stopReflectLauncher")
-    .mockReturnValueOnce(pendingStop.promise);
+    .mockReturnValueOnce(pendingStop.promise)
+    .mockResolvedValue(undefined);
   const groupKill = jest.spyOn(process, "kill").mockImplementation(() => true);
   const first = new JupyterKernel(
     "reflect-test",
