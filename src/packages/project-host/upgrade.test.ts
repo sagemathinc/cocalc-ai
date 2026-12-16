@@ -1303,6 +1303,63 @@ describe("artifact download and checksum run outside the project-host process", 
     }
   });
 
+  it("keeps two installs of the same version with a shared download cache apart", async () => {
+    // Two install roots (different current links, so no shared lock) share
+    // the download cache. The first install is held at its checksum until
+    // the second has finished and cleaned up; with one shared archive path
+    // the second's cleanup removed the first's archive.
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "cocalc-upgrade-io-"));
+    const archivePath = createArchive(base);
+    const served = await serveFile(archivePath);
+    try {
+      process.env.COCALC_DATA = path.join(base, "data");
+      const binDir = path.join(base, "bin");
+      fs.mkdirSync(binDir);
+      const holding = path.join(base, "first-holding");
+      const release = path.join(base, "release");
+      const real = execFileSync("sh", ["-c", "command -v sha256sum"])
+        .toString()
+        .trim();
+      fakeCommand(
+        binDir,
+        "sha256sum",
+        `if mkdir ${JSON.stringify(holding)} 2>/dev/null; then while [ ! -e ${JSON.stringify(release)} ]; do sleep 0.05; done; fi\nexec ${JSON.stringify(real)} "$@"`,
+      );
+      process.env.PATH = `${binDir}:${originalPath}`;
+      const sha256 = inProcessSha256(archivePath);
+      const resolvedFor = (name: string) => {
+        const root = path.join(base, name);
+        return {
+          artifact: "project-host",
+          canonicalArtifact: "project-host",
+          version: "v1",
+          url: served.url,
+          sha256,
+          stripComponents: 1,
+          root,
+          versionDir: path.join(root, "v1"),
+          currentLink: path.join(root, "current"),
+        } as any;
+      };
+      const first = __test__.downloadAndInstall(resolvedFor("root-a"));
+      while (!fs.existsSync(holding)) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const second = await __test__.downloadAndInstall(resolvedFor("root-b"));
+      fs.writeFileSync(release, "");
+      const firstResult = await first;
+      expect([firstResult.status, second.status]).toEqual([
+        "updated",
+        "updated",
+      ]);
+      const downloads = path.join(base, "data", "cache", "software-downloads");
+      expect(fs.readdirSync(downloads)).toEqual([]);
+    } finally {
+      await served.close();
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it("fails a download that the server rejects", async () => {
     const server = http.createServer((_, res) => {
       res.statusCode = 404;
