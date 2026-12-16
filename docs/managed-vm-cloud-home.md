@@ -137,7 +137,11 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 
 **Root of trust: the hub's R2 admin API token** (site setting `r2_api_token`, encrypted with the site keyring; owner: William). It can mint from any parent key, including the project-backup key, whatever the hub's code refuses. It also creates the per-region backup buckets, so it can't be limited to buckets. Target scope: only "Workers R2 Storage: Edit", for this account only, with nothing for Workers, DNS or zones, and an expiry that is rotated. Its own permission list can only be read in the Cloudflare dashboard.
 
-**Before the pilot:** create the same kind of dedicated parent key (Object Read & Write, limited to the production VM /home bucket or buckets, used for nothing else) on the production site.
+**Before production (owner: William):**
+
+- Create a dedicated VM /home parent key for the production bucket or buckets: Object Read & Write, limited to them, used for nothing else. Set only its key id and the bucket in the site settings; the hub never needs its secret.
+- Delete any stored copy of a VM /home key's secret (on lite2b: `/run/secrets/cocalc/r2-vm-home`).
+- In the Cloudflare dashboard, confirm and narrow the R2 admin API token (`r2_api_token`) to "Workers R2 Storage: Edit" for this account only. Remove any Workers permission. Give it an expiry (e.g. 90 days) and rotate it before then: create the new token, update `r2_api_token`, then delete the old one.
 
 ## Billing
 
