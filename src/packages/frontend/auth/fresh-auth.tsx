@@ -82,6 +82,11 @@ function getFreshAuthEmail(status: FreshAuthStatus | null): string {
   return `${status?.email_address ?? ""}`.trim();
 }
 
+/** Digits only, at most 6: an authenticator code still being typed. */
+export function partialAuthenticatorCode(code: string): boolean {
+  return /^\d{1,6}$/.test(`${code ?? ""}`.replace(/\s+/g, ""));
+}
+
 export function isFreshAuthRequiredError(err: unknown): boolean {
   const code = `${(err as any)?.code ?? ""}`.trim().toLowerCase();
   const message = `${(err as any)?.message ?? err ?? ""}`.toLowerCase();
@@ -137,7 +142,13 @@ export function FreshAuthModal({
     expectedEmailAddress.length > 0;
   const emailAuthPending = emailAuthAvailable && !emailProofComplete;
   const canUseSecondFactor =
-    factorEnabled === true && (usePasskey || inferredMethod === "totp");
+    factorEnabled === true &&
+    (usePasskey ||
+      inferredMethod === "totp" ||
+      // a 6-digit code being typed: while it is partial (e.g. "472") it is
+      // not a recovery code yet, so the longer choices must not switch off
+      // (and reset to 15 minutes) under the user's fingers
+      partialAuthenticatorCode(code));
   const canUseExtended = canUseGoogleFreshAuth || canUseSecondFactor;
   const emailMismatch =
     expectedEmailAddress.length > 0 &&
