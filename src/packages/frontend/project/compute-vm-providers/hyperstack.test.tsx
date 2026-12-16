@@ -350,6 +350,13 @@ describe("the create dialog for Hyperstack", () => {
       name: /Persistent home volume mounted at/,
     });
     await waitFor(() => expect(home).toBeChecked());
+    // the volume's label doesn't claim /home would be erased without it
+    expect(
+      screen.queryByText(/recommended: without it, \/home is erased/),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/or, without a volume, keep \/home in cloud storage/),
+    ).toBeInTheDocument();
     // no choice while the volume is on
     expect(
       screen.queryByRole("radio", { name: /Saved in cloud storage/ }),

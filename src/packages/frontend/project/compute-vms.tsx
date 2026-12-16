@@ -1913,7 +1913,9 @@ export function VmCreateModal({
                 {homeVolumeRequired && ` (required for ${providerUi.label})`}
                 {homeVolumeExpected &&
                   !homeVolumeRequired &&
-                  " (recommended: without it, /home is erased every time the VM stops)"}
+                  (cloudHomeAvailable
+                    ? " (or, without a volume, keep /home in cloud storage)"
+                    : " (recommended: without it, /home is erased every time the VM stops)")}
               </Checkbox>
             </Form.Item>
             {noVolume && cloudHomeAvailable && (
