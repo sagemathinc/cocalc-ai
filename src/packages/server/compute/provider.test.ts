@@ -36,6 +36,37 @@ describe("managedVmBootstrapScript", () => {
     return Buffer.from(encoded!, "base64").toString("utf8");
   }
 
+  it("makes a cloud /home VM's sshd read keys only from a root-owned file outside /home", () => {
+    const cloud = {
+      ...vm,
+      provider: "hyperstack",
+      home_volume_id: null,
+      metadata: { ...vm.metadata, temporary_home: true, cloud_home: true },
+    } as ComputeVmRow;
+    const script = managedVmBootstrapScript(cloud);
+    expect(script).toContain(
+      "AuthorizedKeysFile /etc/ssh/authorized_keys.d/%%u",
+    );
+    expect(script).toContain(
+      "install -m 0644 -o root -g root /etc/ssh/authorized_keys.d/user.new /etc/ssh/authorized_keys.d/user",
+    );
+    // the same authoritative list as ~/.ssh gets, from the hub's records
+    const lists = [
+      ...script.matchAll(/printf '%s' '([^']+)' \| base64 -d/g),
+    ].map((m) => m[1]);
+    expect(new Set(lists).size).toBe(1);
+    // (control) a VM with a /home volume keeps sshd's default key file
+    expect(
+      managedVmBootstrapScript({
+        ...vm,
+        provider: "hyperstack",
+        home_volume_id: "v1",
+        metadata: { ...vm.metadata, cloud_home: true },
+      } as ComputeVmRow),
+    ).not.toContain("AuthorizedKeysFile");
+    expect(managedVmBootstrapScript(vm)).not.toContain("AuthorizedKeysFile");
+  });
+
   it("creates only the v2 user and readiness contract without a volume", () => {
     const script = managedVmBootstrapScript(vm);
 

@@ -412,6 +412,26 @@ export function managedVmAuthorizedKeysBase64(vm: ComputeVmRow): string {
   return Buffer.from(`${keys}\n`, "utf8").toString("base64");
 }
 
+/** A VM whose /home is restored from cloud storage: sshd reads keys ONLY
+ * from a root-owned file outside /home, written here from the hub's list
+ * at every boot (each start is a new server) and by the worker's key sync,
+ * so a restored ~/.ssh/authorized_keys (which could hold a key revoked
+ * since) is never consulted. Its host keys already live outside /home. */
+export function managedVmCloudHomeSshKeysScript(encodedKeys: string): string {
+  if (!/^[A-Za-z0-9+/=]*$/.test(encodedKeys)) {
+    throw new Error("the managed SSH key list must be base64");
+  }
+  return `install -d -m 0755 -o root -g root /etc/ssh/authorized_keys.d
+printf '%s' '${encodedKeys}' | base64 -d >/etc/ssh/authorized_keys.d/user.new
+install -m 0644 -o root -g root /etc/ssh/authorized_keys.d/user.new /etc/ssh/authorized_keys.d/user
+rm -f /etc/ssh/authorized_keys.d/user.new
+install -d -m 0755 /etc/ssh/sshd_config.d
+printf 'AuthorizedKeysFile /etc/ssh/authorized_keys.d/%%u\\n' >/etc/ssh/sshd_config.d/01-cocalc-authorized-keys.conf
+/usr/sbin/sshd -t
+systemctl reload ssh.service 2>/dev/null || systemctl reload sshd.service 2>/dev/null || true
+`;
+}
+
 export function managedVmBootstrapScript(
   vm: ComputeVmRow,
   volume?: ComputeVolumeRow,
@@ -457,6 +477,7 @@ ${volumeSetup}
 install -d -m 0700 -o user -g user /home/user/.ssh
 ${sshKeyInstall}
 ${preserveSshHostIdentity}
+${!volume && !vm.home_volume_id && vm.metadata?.cloud_home === true ? managedVmCloudHomeSshKeysScript(encodedKeys) : ""}
 install -d -m 0755 /var/lib/cocalc-managed-vm /run/cocalc-managed-vm
 printf '%s\n' '${vm.bootstrap_revision}' >/var/lib/cocalc-managed-vm/bootstrap-ready
 cp /var/lib/cocalc-managed-vm/bootstrap-ready /run/cocalc-managed-vm/bootstrap-ready

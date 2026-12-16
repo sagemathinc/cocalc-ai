@@ -964,10 +964,15 @@ function defaultNebiusCatalogSelection(catalog: HostCatalog): {
 
 const catalogLogger = getLogger("server:conat:api:compute:catalog");
 
-/** Providers whose VMs can keep /home in cloud storage: the VM's image must
- * run the hub's sb-cloud binary (RunPod's Ubuntu 24.04 image does; others
- * follow with a static build). */
-const CLOUD_HOME_PROVIDERS: ManagedComputeProviderId[] = ["runpod"];
+/** Providers whose VMs can keep /home in cloud storage: their stop keeps
+ * nothing (a new server and address each start), the hub's static
+ * sb-cloud binary runs on their image, and their bootstrap makes sshd read
+ * keys only from outside /home. GCP (whose stopped VMs keep their disk, and
+ * whose egress is expensive) is not one yet. */
+const CLOUD_HOME_PROVIDERS: ManagedComputeProviderId[] = [
+  "runpod",
+  "hyperstack",
+];
 
 /** Cloud /home is set up on this site: R2 settings and the sb-cloud binary. */
 async function cloudHomeAvailable(): Promise<boolean> {
