@@ -3241,20 +3241,22 @@ export function VmMachineTypeModal({
         platform,
       )
     : machineType;
-  // the VM's current machine may no longer be offered: show it as such,
-  // not as a raw value
+  // the VM's current machine may no longer be offered (e.g. a provider
+  // quota has no room for it now): show it as such, not as a raw value, nor
+  // hidden
   if (
-    anyRegion &&
     selectedValue &&
     machineType === vm.machine_type &&
     sameLocation &&
     !allMachineOptions.some((o) => o.value === selectedValue)
   ) {
-    const location = locationLabel(vm.provider, vm.region);
+    const name = anyRegion
+      ? `${locationLabel(vm.provider, vm.region)}: ${vm.machine_type}`
+      : vm.machine_type;
     allMachineOptions.unshift({
       value: selectedValue,
-      label: `${location}: ${vm.machine_type} (current; not offered now)`,
-      mainLabel: `${location}: ${vm.machine_type}`,
+      label: `${name} (current; not offered now)`,
+      mainLabel: name,
       subLabel: "current machine; not offered now",
       meta: { compatible: false },
     } as HostFieldOption);

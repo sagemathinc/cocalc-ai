@@ -326,6 +326,55 @@ describe("changing the machine of a stopped Nebius VM", () => {
   });
 });
 
+describe("a VM whose current machine is no longer offered", () => {
+  // e.g. the server left it out of the catalog: a Nebius quota has no room
+  const optionTexts = () =>
+    Array.from(document.querySelectorAll(".ant-select-item-option")).map(
+      (o) => o.textContent ?? "",
+    );
+
+  it("a cloud /home VM still lists it, marked as not offered now", async () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm(CLOUD, { machine_type: "old-preset" })}
+        catalog={catalog(true)}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    openMachines();
+    await screen.findAllByRole("option");
+    expect(optionTexts()).toContainEqual(
+      expect.stringMatching(/old-preset.*not offered now/),
+    );
+    // keeping it is no change
+    expect(
+      screen.getByRole("button", { name: "Change machine type" }),
+    ).toBeDisabled();
+  });
+
+  it("so does a VM that stays in its region, instead of a raw value", async () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm({}, { machine_type: "old-preset" })}
+        catalog={catalog(true)}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    openMachines();
+    await screen.findAllByRole("option");
+    expect(optionTexts()).toContainEqual(
+      expect.stringMatching(/^old-preset.*not offered now/),
+    );
+    expect(optionTexts()).toContainEqual(
+      expect.stringMatching(/cpu-standard-v3/),
+    );
+  });
+});
+
 describe("starting a stopped cloud /home Nebius VM", () => {
   it("chooses the boot disk size, and starts with it only when changed", async () => {
     const user = userEvent.setup();
