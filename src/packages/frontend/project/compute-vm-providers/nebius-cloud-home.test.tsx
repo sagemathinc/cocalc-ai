@@ -214,6 +214,45 @@ describe("the create dialog for Nebius", () => {
     ).toBeInTheDocument();
   });
 
+  it("the confirmation says each start creates a new boot disk, of a size chosen then", async () => {
+    const user = userEvent.setup();
+    renderCreate(catalog(true));
+    const cloud = await screen.findByRole("radio", {
+      name: /Saved in cloud storage/,
+    });
+    await waitFor(() => expect(cloud).toBeChecked());
+    await user.click(screen.getByRole("button", { name: "Create VM" }));
+    expect(
+      await screen.findByText(
+        "Each start creates a new boot disk; you can change its size when starting.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/boot disk size cannot currently be changed/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("(control) with /home on the kept boot disk, its size can't change", async () => {
+    const user = userEvent.setup();
+    renderCreate(catalog(true));
+    const cloud = await screen.findByRole("radio", {
+      name: /Saved in cloud storage/,
+    });
+    await waitFor(() => expect(cloud).toBeChecked());
+    const bootDisk = screen.getByRole("radio", { name: /On the boot disk/ });
+    await user.click(bootDisk);
+    await waitFor(() => expect(bootDisk).toBeChecked());
+    await user.click(screen.getByRole("button", { name: "Create VM" }));
+    expect(
+      await screen.findByText(
+        "The boot disk size cannot currently be changed after creation.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Each start creates a new boot disk/),
+    ).not.toBeInTheDocument();
+  });
+
   it("(control) without cloud /home on the site, as before: no choice", async () => {
     renderCreate(catalog(false));
     await screen.findByRole("checkbox", { name: /Persistent home volume/ });
@@ -333,5 +372,92 @@ describe("starting a stopped cloud /home Nebius VM", () => {
     expect(
       screen.queryByRole("spinbutton", { name: "Boot disk (GB)" }),
     ).toBeNull();
+  });
+});
+
+// the live test found no Nebius GPU machine under "GPU" in the machine
+// dialog: Nebius options did not say how many GPUs they have
+const gpuCatalog = (): ComputeCatalog => {
+  const base: any = catalog(true);
+  const [regions, types, prices] = nebiusCatalog.entries;
+  return {
+    ...base,
+    provider_catalogs: {
+      ...base.provider_catalogs,
+      nebius: {
+        ...nebiusCatalog,
+        entries: [
+          regions,
+          {
+            ...types,
+            payload: [
+              ...types.payload,
+              {
+                name: "1gpu-8vcpu-32gb",
+                platform: "gpu-l40s-a",
+                platform_label: "L40S PCIe",
+                vcpus: 8,
+                memory_gib: 32,
+                gpus: 1,
+                gpu_label: "L40S",
+                regions: ["eu-north1"],
+              },
+            ],
+          },
+          {
+            ...prices,
+            payload: [
+              ...prices.payload,
+              ...["CPU", "RAM", "GPU"].map((part) => ({
+                product: `NVIDIA® L40S PCIe with Intel Ice Lake. ${part}`,
+                region: "eu-north1",
+                price_usd: part === "GPU" ? "1.2" : "0.01",
+                unit:
+                  part === "GPU"
+                    ? "GPU hour"
+                    : part === "RAM"
+                      ? "GiB hour"
+                      : "vCPU hour",
+              })),
+            ],
+          },
+        ],
+      },
+    },
+  };
+};
+
+describe("the machine dialog's GPU and CPU lists, for Nebius", () => {
+  const optionTexts = () =>
+    Array.from(document.querySelectorAll(".ant-select-item-option")).map(
+      (o) => o.textContent ?? "",
+    );
+
+  it("lists Nebius GPU machines under GPU, and CPU machines under CPU", async () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm(CLOUD)}
+        catalog={gpuCatalog()}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    const kind = screen.getByRole("radiogroup", { name: "Machine kind" });
+    // a CPU VM starts with CPU machines
+    expect(within(kind).getByRole("radio", { name: "CPU" })).toBeChecked();
+    openMachines();
+    await screen.findAllByRole("option");
+    expect(optionTexts().some((t) => /L40S/.test(t))).toBe(false);
+    expect(optionTexts().some((t) => /cpu-standard-v3/.test(t))).toBe(true);
+
+    fireEvent.click(within(kind).getByRole("radio", { name: "GPU" }));
+    openMachines();
+    await waitFor(() =>
+      expect(optionTexts().some((t) => /^eu-north1: .*L40S/.test(t))).toBe(
+        true,
+      ),
+    );
+    // (the VM's current CPU machine stays listed: it is the selection)
   });
 });

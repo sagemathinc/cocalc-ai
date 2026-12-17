@@ -1279,8 +1279,16 @@ export function VmCreateModal({
                                   : "boot disk"}
                         </Text>
                         <Text type="secondary">
-                          The boot disk size cannot currently be changed after
-                          creation.
+                          {/* a VM whose stop keeps no boot disk gets a new
+                              one, of a size chosen at the start, unless the
+                              machine fixes it */}
+                          {!bootDiskFixed &&
+                          !(
+                            providerUi.capabilities.stoppedVmKeepsBootDisk &&
+                            !confirmedDraft.cloud_home
+                          )
+                            ? "Each start creates a new boot disk; you can change its size when starting."
+                            : "The boot disk size cannot currently be changed after creation."}
                         </Text>
                         {selectedVolume && (
                           <VolumeFundingStatus volume={selectedVolume} />
