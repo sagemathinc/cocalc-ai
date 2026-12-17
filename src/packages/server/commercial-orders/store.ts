@@ -99,6 +99,7 @@ import {
 } from "./state";
 import { recordCommercialOperator } from "./observability";
 import { renderCommercialQuotePdf } from "./quote-document";
+import { supplierUkVatNumber } from "./supplier-tax";
 
 type Queryable = PoolClient | ReturnType<typeof getPool>;
 
@@ -1746,11 +1747,13 @@ export async function issueCommercialQuote(
     const sequence = Number(rows[0]?.count ?? 0) + 1;
     const quoteNumber = `Q-${before.order_number.replace(/^AR-/i, "")}-${`${sequence}`.padStart(2, "0")}`;
     const issuedAt = new Date().toISOString();
+    const supplierUkVat = await supplierUkVatNumber(preview.currency);
     const document = await renderCommercialQuotePdf({
       quote_number: quoteNumber,
       issued_at: issuedAt,
       valid_until: validUntil,
       preview,
+      supplier_uk_vat_number: supplierUkVat,
     });
     if (!document.length || document.length > 2_097_152) {
       throw Error("generated quote document exceeds the 2 MiB storage limit");
@@ -1774,6 +1777,8 @@ export async function issueCommercialQuote(
       po_number: preview.po_number ?? null,
       customer_reference: preview.customer_reference ?? null,
       quote_memo: preview.quote_memo ?? null,
+      // what the document shows (GBP only)
+      ...(supplierUkVat ? { supplier_uk_vat_number: supplierUkVat } : {}),
     };
     const idempotencyKey = commercialIdempotencyKey(
       "quote-document",

@@ -504,3 +504,30 @@ export interface CommercialLegacyInvoiceScan {
     site_match: "current" | "other" | "unknown";
   }>;
 }
+
+// The seller's UK VAT registration number is shown on GBP quotes and invoices
+// (site setting commercial_receivables_uk_vat_number). It is informational,
+// not part of an order's approved terms.
+export const SUPPLIER_UK_VAT_FIELD_NAME = "UK VAT reg. no.";
+
+// HMRC formats: GB + 9 digits (standard), GB + 12 digits (branch traders),
+// GBGD/GBHA + 3 digits (government departments/health authorities). Single
+// spaces may separate the groups, e.g. "GB 123 4567 89". Printable ASCII only,
+// so the quote PDF's standard fonts can always render it.
+const UK_VAT_NUMBER =
+  /^GB ?(?:\d{3} ?\d{4} ?\d{2}(?: ?\d{3})?|(?:GD|HA) ?\d{3})$/;
+
+/** An empty value (the number is not shown) or a well-formed UK VAT number. */
+export function isValidUkVatNumberSetting(value: unknown): boolean {
+  const trimmed = `${value ?? ""}`.trim();
+  return !trimmed || UK_VAT_NUMBER.test(trimmed);
+}
+
+export function supplierUkVatNumberFor(
+  currency: string | null | undefined,
+  ukVatNumber: string | null | undefined,
+): string | undefined {
+  const value = `${ukVatNumber ?? ""}`.trim();
+  if (!value) return undefined;
+  return `${currency ?? ""}`.trim().toLowerCase() === "gbp" ? value : undefined;
+}
