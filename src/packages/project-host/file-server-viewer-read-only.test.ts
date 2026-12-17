@@ -455,32 +455,32 @@ describe("viewer ranged reads", () => {
     });
   });
 
-  it("caps the total file size for read-only grants, on every chunk", async () => {
-    expect(VIEWER_READ_MAX_FILE_BYTES).toBe(20 * 1024 * 1024);
+  it("read-only grants can read files of any size in bounded chunks", async () => {
+    expect(VIEWER_READ_MAX_FILE_BYTES).toBeUndefined();
     await withRoot(async (root) => {
       const viewerFs = createViewerReadOnlyFilesystem({
         fs: new SandboxedFilesystem(root),
         readPolicy: DEFAULT_PROJECT_VIEWER_FULL_READ_POLICY,
       });
-      await writeFile(join(root, "at-limit"), "");
-      await truncate(join(root, "at-limit"), VIEWER_READ_MAX_FILE_BYTES);
-      const last = await viewerFs.readFileRange!("at-limit", {
-        offset: VIEWER_READ_MAX_FILE_BYTES - 10,
-        length: 100,
-      });
-      expect(last).toMatchObject({
-        size: VIEWER_READ_MAX_FILE_BYTES,
-        eof: true,
-      });
-      expect(last.data).toHaveLength(10);
-
-      await writeFile(join(root, "too-big"), "");
-      await truncate(join(root, "too-big"), VIEWER_READ_MAX_FILE_BYTES + 1);
-      for (const offset of [0, 8 * 1024 * 1024, VIEWER_READ_MAX_FILE_BYTES]) {
-        await expect(
-          viewerFs.readFileRange!("too-big", { offset, length: 1024 }),
-        ).rejects.toMatchObject({ code: "EFBIG" });
+      // larger than the whole-file viewer read limit (sparse, so cheap)
+      const size = 3 * VIEWER_READ_MAX_BYTES + 5;
+      await writeFile(join(root, "big"), "");
+      await truncate(join(root, "big"), size);
+      for (const offset of [0, VIEWER_READ_MAX_BYTES, size - 10]) {
+        const chunk = await viewerFs.readFileRange!("big", {
+          offset,
+          length: 100,
+        });
+        expect(chunk.size).toBe(size);
+        expect(chunk.data).toHaveLength(Math.min(100, size - offset));
       }
+      // each chunk is still bounded
+      await expect(
+        viewerFs.readFileRange!("big", {
+          offset: 0,
+          length: FILE_CHUNK_MAX_BYTES + 1,
+        }),
+      ).rejects.toMatchObject({ code: "EINVAL" });
     });
   });
 
@@ -531,7 +531,7 @@ describe("viewer ranged reads", () => {
     ).rejects.toMatchObject({ code: "EACCES" });
     expect(calls).toHaveLength(2);
     for (const opts of calls) {
-      expect(opts.maxFileBytes).toBe(VIEWER_READ_MAX_FILE_BYTES);
+      expect(opts.maxFileBytes).toBeUndefined();
     }
   });
 });
