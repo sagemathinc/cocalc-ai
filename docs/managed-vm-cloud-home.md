@@ -41,7 +41,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 - Fields: `id`, `vm_id` (nullable, so a volume can outlive or move between VMs), `owner_account_id`, `owning_bay_id`, `role` (home|ckpt|base), `bucket`, `prefix` (vols/<id>/), `password_enc`, `head_generation`, `head_snapshot`, `last_push_at`, `last_push_bytes`, `stored_bytes`, `state`, `error`.
 - `password_enc`: encryptSecretStorageValue with purpose `sb-cloud-volume:v1` and AAD = volume id + role + owning bay, so a copied ciphertext does not decrypt on another row.
 - `stored_bytes`: a push reports only the bytes it added. The total comes from periodic repository stats on the hub (part of gpu3's retention work), or from summing added bytes and correcting after each prune.
-- Routing (multibay): a volume belongs to its owner's home bay, like VMs. Minting, pushing and pulling happen at the bay that owns the VM.
+- Routing (multibay): `owning_bay_id` is the owning bay of the volume's VM (not the account's home bay), and the password's AAD binds that value. Minting, pushing and pulling happen at the bay that owns the VM.
 
 ## Worker lifecycle
 
@@ -61,7 +61,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 3. Install `sb-cloud`, pinned by sha256 from the release manifest (#1006), served from the hub's software base like reflect.
 4. Run `sb-cloud pull --to /home/user --progress --json` as `user` with `HOME=/var/lib/sb-cloud` and `SBCLOUD_NO_KEY_CACHE=1`, `home` first. Progress lines go to VM status: "Restoring /home: 3.1 of 30 GB, 170 MB/s".
 5. Only after `home` is restored is the VM "ready": the project SSH entry is enabled and kernels may start.
-   - If the pull fails, the VM must not become ready with an empty /home. It stays in "restore failed" with a Retry button.
+   - If the pull fails, the VM must not become ready with an empty /home. It stays in "restore failed" with a Retry button. **NOT BUILT:** today a failed restore leaves the VM failed (never ready), but there is no persisted "restore failed" state or Retry button yet, and a reconcile may retry the restore; review open item.
 6. `ckpt` restores in the background, into a staging directory (~/.ckpt-restoring), which is renamed to ~/ckpt only when its pull exits 0. Until then ~/ckpt doesn't exist, and the UI says "checkpoints restoring". This way a trainer can't write into, or rotate away, a half-restored tree.
 
 **Safety rules (gpu3, Dec 15):**
@@ -82,12 +82,12 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 
 **Stop** (by the user, by auto-stop, or by the budget):
 
-1. Stop kernels (remote kernel stop).
+1. Stop kernels (remote kernel stop). **NOT BUILT:** the final save doesn't yet stop kernels, user processes or user SSH first, so a writer can still change files after they were scanned.
 2. Re-mint, then do the final push of every read-write volume.
 3. Delete the server only when every push exited 0.
-4. If a push fails, keep the server running (billing continues), show the error, and retry with backoff. After N failures, notify the owner. Never delete unpushed data silently.
-5. Time budget: the final push is usually seconds to about 2 minutes (a new 8 GB checkpoint takes about 100 s). Wait up to 30 min while billing runs, then notify the owner with "Delete anyway (lose changes since HH:MM)". Never time out into a delete.
-6. Exit 3 at stop (someone else pushed): don't retry. Keep the VM, alert, and leave the decision to the owner.
+4. If a push fails, keep the server running (billing continues), show the error, and retry with backoff. After N failures, notify the owner. Never delete unpushed data silently. **Built:** keep the server and retry. **NOT BUILT (being wired):** the backoff limit and notifying the owner; today a failed final save is retried every 2 minutes without a limit. The decisions are in `server/compute/cloud-home/policy.ts` (`stopDecision`), which is being wired into the worker.
+5. Time budget: the final push is usually seconds to about 2 minutes (a new 8 GB checkpoint takes about 100 s). Wait up to 30 min while billing runs, then notify the owner with "Delete anyway (lose changes since HH:MM)". Never time out into a delete. **NOT BUILT (being wired):** the 30 min budget (`STOP_PUSH_BUDGET_MS`), the owner notification and the "Delete anyway" action (planned behind fresh auth, with an audit record of the owner's choice). Until then the VM never times out into a delete, and keeps retrying.
+6. Exit 3 at stop (someone else pushed): don't retry. Keep the VM, alert, and leave the decision to the owner. **NOT BUILT (being wired):** today exit 3 at stop is retried like any other failure.
 
 **Crash or preemption:** the last periodic snapshot is the state. The UI says so: "restored from the save at 14:05".
 
@@ -125,10 +125,11 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 - **SSH access never comes from a saved /home** (required by sec2; verified on a real RunPod VM on Dec 16, 2026). On a VM without a home volume:
   - sshd reads keys only from `/etc/ssh/authorized_keys.d/%u` (root-owned, 0644), which the worker rewrites from the hub's records on every start. A key planted in a restored `~/.ssh/authorized_keys` was refused; the same key in the root-owned file logged in.
   - Host keys are generated per container in `/etc/ssh` and never written to /home. After every restore and before every save, host-key files are removed from /home as a backstop; a saved snapshot contained none even with fake host keys planted.
-- **Known limit:** revoking a group member shuts them out of the VM and of R2, but doesn't undo what they left in /home (dotfiles, shell startup files, venv hooks), which later run as the remaining members. That's the same as any shared home directory. Mitigation: the snapshot history lets the group roll back, and the group is told about the revocation.
+- **Known limit: revocation does not cut off a member who left a hook in /home.** `sb-cloud` runs as the VM user (who has passwordless sudo), and the R2 credentials and the volume password are written to files that user owns. A removed group member who left a hook in /home (a dotfile, a shell startup file, a venv or other hook that runs later) therefore gets fresh R2 credentials and the volume password on every later start, as the remaining members' code runs it. This lasts until the volume password (the repository key) is rotated. Revoking a member shuts them out of the VM's SSH and of the hub, but not out of what their hook can send out of a later run. The snapshot history lets the group roll back /home, and the group is told about the revocation.
 
 - Removing a project's access already removes its key from the VM.
-- For a person who must lose access to the data, "Revoke and restart" re-mints with a fresh credential set and restarts the VM. With 3 h credentials, the window is bounded.
+- **"Revoke and restart": NOT BUILT.** It exists only as a credential reason type (`credentials.ts`); nothing offers or runs it. Planned mitigation: on revocation, rotate the volume password, i.e. a new repository key, so that the password and any credentials a left-behind hook captured stop opening the volume; then restart the VM with fresh credentials. Until that ships, the only cut-off for a revoked member's hook is the emergency revoke below (which affects every VM) or deleting the volume.
+- The volume password is never rotated today, for any reason.
 - Object Lock (at least 7 days) on immutable objects protects history.
 
 **Ops runbook: emergency revoke of all VM /home credentials** (for a leaked VM credential or a compromised VM image):
@@ -147,6 +148,44 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 - Create a dedicated VM /home parent key for the production bucket or buckets: Object Read & Write, limited to them, used for nothing else. Set only its key id and the bucket in the site settings; the hub never needs its secret.
 - Delete any stored copy of a VM /home key's secret (on lite2b: `/run/secrets/cocalc/r2-vm-home`).
 - In the Cloudflare dashboard, confirm and narrow the R2 admin API token (`r2_api_token`) to "Workers R2 Storage: Edit" for this account only. Remove any Workers permission. Give it an expiry (e.g. 90 days) and rotate it before then: create the new token, update `r2_api_token`, then delete the old one.
+
+## Retention policy
+
+Defaults per volume role (gpu3's policy; hourly, daily and weekly buckets are in UTC; "last N" counts the newest saves of any age):
+
+| Role   | Kept snapshots                                                                                   |
+| ------ | ------------------------------------------------------------------------------------------------ |
+| `home` | the last 8 saves, plus 1 per hour for 24 hours, 1 per day for 7 days, and 1 per week for 4 weeks |
+| `ckpt` | the last 3 saves, plus 1 per day for 2 days                                                      |
+| `base` | the last 3 saves, plus every snapshot named under `bases/`                                       |
+
+A snapshot outside these is forgotten; data that no kept snapshot references is then pruned.
+
+- **Deleted files, and data written by a member who was later revoked,** persist only while a kept snapshot references them: for `home`, at most about 4 weeks (the weekly snapshots), plus the 7-day Object Lock on everything under `lock/`, plus a 48 h grace before prune deletes an unreferenced object. That is at most about 4 weeks + 7 days + 48 h after the file was deleted, or the member revoked.
+- **"Delete all but the current snapshot"** (a user action) makes it immediate: every older snapshot is forgotten and pruned at once, with the 7-day lock lifted for that volume under fresh 2FA (owner decision, Dec 17, 2026).
+- **Implementation status:** `sb-cloud forget`/`prune` is in progress (sagebrush-agent#1082). The hub's scheduled retention run is **NOT BUILT** yet: until it ships, every 15-minute snapshot is kept indefinitely. Required before the Feb 1 pilot.
+
+## Deletion
+
+- **Order:** crypto-shred first. In the same transaction that records the decision to delete a volume, the hub sets `password_encrypted` to NULL; the volume is unreadable from then on. Then it deletes the R2 prefixes `vols/<id>/` and `lock/vols/<id>/`.
+- **The 7-day lock:** objects under `lock/` can't be deleted until 7 days after each was created (the bucket's Object Lock rule), so some ciphertext stays in R2 for up to 7 days after a deletion. Crypto-shredding covers that gap: without the password nothing that remains can be decrypted. The hub deletes those objects once they are past the lock age.
+- **Status: NOT BUILT.** Today deleting a cloud /home VM keeps its volume row (password included) and its R2 data, and account deletion and project removal don't touch `compute_cloud_volumes` (review open item, required before production).
+
+## Audit
+
+**Logged today** (the hub's application log, through `getLogger`; never a secret, password or session token):
+
+- every credential mint, failed mint and retirement (`server/compute/cloud-home/credentials.ts`), with its `credential_id`, the access key id, parent key id, bucket, volume, role, VM, prefixes, permission, reason and expiry;
+- the outcome of every restore, save before stop and periodic save, per VM and volume (`server/compute/cloud-home/lifecycle.ts`), and failures of the save sweep.
+
+**NOT BUILT (open item):** a durable, append-only audit store for these events, with a stated retention of at least 1 year (or a documented log pipeline that provides the same). Until then the application log is the only record, kept only as long as the host's logs are.
+
+## Data location
+
+- **While a VM runs,** its /home is in plaintext on the disk of the VM's provider (RunPod, Hyperstack or Nebius), in the VM's region, like any provider disk.
+- **At rest,** /home is in Cloudflare R2, encrypted by `sb-cloud` with the volume's password (which the hub keeps encrypted with the site keyring). The bucket's location and jurisdiction are recorded with the site's R2 settings (compliance record, open).
+- **Moves across providers and regions** (allowed for a stopped cloud /home VM) copy /home to the new provider: the next start restores it onto a server of the chosen provider, in the chosen region.
+- **Measured throughput** (Dec 17, 2026, 23–32 GB of /home between RunPod US-KS-2 or EU-RO-1 and the test bucket): save about 160–270 MB/s, restore about 200–300 MB/s.
 
 ## Billing
 

@@ -30,7 +30,7 @@ Table({
     owning_bay_id: {
       type: "string",
       pg_type: "VARCHAR(64)",
-      desc: "Account-home bay authoritative for this volume (it mints credentials).",
+      desc: "The owning bay of the volume's VM (not the account's home bay), authoritative for this volume: it mints credentials, and the password's AAD binds this value.",
     },
     role: {
       type: "string",
