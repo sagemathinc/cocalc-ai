@@ -3412,8 +3412,10 @@ async function confirmServerDeletedForStop(vm: ComputeVmRow) {
     return;
   }
   const label = getManagedComputeProviderCapabilities(vm.provider).label;
-  // best effort: a listing that fails doesn't hold the stop (the inventory
-  // pass reports a server left behind; see lingeringProviderInstance)
+  // (a lookup that fails is not "gone": the VM stays stopping, with its
+  //  server's ids kept, and the stop is retried; only a successful empty
+  //  answer completes it. Marking it stopped on an unknown answer would tell
+  //  the owner the server is gone while it may still run and be billed)
   const list = async () => {
     try {
       return await observeVmPhase(vm, "provider_confirm_server_deleted", () =>
@@ -3426,7 +3428,11 @@ async function confirmServerDeletedForStop(vm: ComputeVmRow) {
         provider: vm.provider,
         err: `${err}`.slice(0, 300),
       });
-      return [];
+      throw new RetryableComputeWorkError(
+        `Cleaning up: ${label} couldn't be asked whether the server is gone; it will be asked again: ${`${(err as Error)?.message ?? err}`.slice(0, 300)}`,
+        new Date(Date.now() + SERVER_CLEANUP_RETRY_MS),
+        "stopping",
+      );
     }
   };
   let left = await list();

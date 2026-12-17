@@ -443,6 +443,45 @@ describePostgres(
       }
     });
 
+    test("a row here saying deleted but naming another home bay is never taken on its own word: the home bay decides", async () => {
+      mockMulti = true;
+      // (synthetic conflicting rows: this bay says deleted, bay-1 is home)
+      const live = await account({ deleted: true, home: "bay-1" });
+      const unavailable = await account({ deleted: true, home: "bay-1" });
+      const confirmed = await account({ deleted: true, home: "bay-1" });
+      const [vLive, vUnavailable, vConfirmed] = await Promise.all(
+        [live, unavailable, confirmed].map((a) => volume(a, null)),
+      );
+      const asked: string[] = [];
+      const deps: DeletedAccountSweepDeps = {
+        directoryHome: async () => "bay-1",
+        bays: async () => ["bay-0", "bay-1"],
+        askBay: async (bay, id) => {
+          asked.push(
+            `${bay}:${id === live ? "live" : id === unavailable ? "unavailable" : "confirmed"}`,
+          );
+          if (id === unavailable) throw new Error("bay-1 unreachable");
+          return { deleted: id === confirmed, home_bay_id: "bay-1" };
+        },
+      };
+      expect(await sweepDeletedAccountCompute(deps)).toEqual([confirmed]);
+      expect(asked.sort()).toEqual([
+        "bay-1:confirmed",
+        "bay-1:live",
+        "bay-1:unavailable",
+      ]);
+      expect((await volumeRow(vLive)).password_encrypted).toBe("enc");
+      expect((await volumeRow(vUnavailable)).password_encrypted).toBe("enc");
+      expect((await volumeRow(vConfirmed)).password_encrypted).toBeNull();
+      // (single bay: this bay's row is the only one, and is believed)
+      mockMulti = false;
+      resetDeletedAccountSweepForTests();
+      expect(await sweepDeletedAccountCompute(deps)).toEqual(
+        expect.arrayContaining([live, unavailable]),
+      );
+      expect((await volumeRow(vLive)).password_encrypted).toBeNull();
+    });
+
     test("every owner homed elsewhere is reached in turn, cycle after cycle (no starved tail)", async () => {
       mockMulti = true;
       const owners: string[] = [];

@@ -176,6 +176,11 @@ describePostgres(
       mockErrors.length = 0;
       mockSettings.managed_vm_home_retention_enabled = true;
       resetRetentionSupportCache();
+      // (the fake sb-cloud runs unsandboxed, as in development)
+      process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED = "1";
+    });
+    afterEach(() => {
+      delete process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED;
     });
 
     afterEach(async () => {

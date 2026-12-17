@@ -221,22 +221,29 @@ const OWNERS_SQL = `(SELECT owner_account_id FROM compute_cloud_volumes
                 AND ${COMPUTE_VM_V2_SQL})`;
 
 /** Owners of a live VM or a not yet deleted volume on this bay whose
- * accounts row here says deleted. */
+ * accounts row here says deleted, and for whom this bay is authoritative:
+ * in a multibay cluster, only rows whose home is this bay (or names none).
+ * A row here naming another bay as home is never taken on its own word,
+ * deleted or not: it goes through the remote check (remoteOwnersAfter),
+ * which asks that account's home bay, since the shred can't be undone. */
 async function locallyDeletedOwners(): Promise<string[]> {
   const { rows } = await getPool().query<{ account_id: string }>(
     `SELECT o.owner_account_id AS account_id
        FROM ${OWNERS_SQL} o
        JOIN accounts a ON a.account_id=o.owner_account_id
       WHERE a.deleted IS TRUE
+        AND ($2::boolean IS NOT TRUE
+             OR COALESCE(NULLIF(BTRIM(a.home_bay_id), ''), $1) = $1)
       ORDER BY 1 LIMIT 1000`,
-    [getConfiguredBayId()],
+    [getConfiguredBayId(), isMultiBayCluster()],
   );
   return rows.map((r) => r.account_id);
 }
 
 /** (multibay) The next page of owners homed elsewhere or without a row
  * here, in account id order after `after`, with the home bay the row
- * names. */
+ * names. A row here that says deleted is included too: its home bay
+ * decides. */
 async function remoteOwnersAfter(
   after: string,
   limit: number,
@@ -253,8 +260,7 @@ async function remoteOwnersAfter(
             NULLIF(BTRIM(a.home_bay_id), '') AS home_bay_id
        FROM ${OWNERS_SQL} o
        LEFT JOIN accounts a ON a.account_id=o.owner_account_id
-      WHERE a.deleted IS NOT TRUE
-        AND (a.account_id IS NULL
+      WHERE (a.account_id IS NULL
              OR COALESCE(NULLIF(BTRIM(a.home_bay_id), ''), $1) <> $1)
         AND o.owner_account_id::text COLLATE "C" > $2
       ORDER BY o.owner_account_id::text COLLATE "C"

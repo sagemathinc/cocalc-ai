@@ -74,6 +74,8 @@ jest.mock("./contract", () => ({
 }));
 jest.mock("./provider", () => ({
   ...jest.requireActual("./provider"),
+  // (the provider has no server of the VM left: the stop completes)
+  providerComputeInstancesLeft: async () => [],
   stopProviderComputeVm: async () => {
     calls.push("provider stop");
   },

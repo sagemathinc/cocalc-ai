@@ -11,7 +11,7 @@
 
 let vmRow: any;
 const providerCalls: string[] = [];
-let leftQueue: any[][] = [];
+let leftQueue: (any[] | Error)[] = [];
 let mockCapabilities: Record<string, unknown> = {};
 
 jest.mock("@cocalc/util/compute-vm-providers", () => {
@@ -72,7 +72,9 @@ jest.mock("./provider", () => ({
   },
   providerComputeInstancesLeft: async () => {
     providerCalls.push("list");
-    return leftQueue.shift() ?? [];
+    const next = leftQueue.shift();
+    if (next instanceof Error) throw next;
+    return next ?? [];
   },
   deleteProviderComputeInstanceLeft: async (_vm: any, instance: any) => {
     providerCalls.push(`delete left ${instance.instance_id}`);
@@ -182,6 +184,43 @@ describe("a stop of a VM whose stops delete the server", () => {
     // one being deleted is not deleted again
     expect(providerCalls).not.toContain("delete left computeinstance-1");
   });
+
+  it.each([
+    [
+      "Hyperstack: the first listing fails",
+      "hyperstack",
+      "1217933",
+      [new Error("Hyperstack API: 503 Service Unavailable")],
+      /^Cleaning up: Hyperstack couldn't be asked whether the server is gone; it will be asked again: Hyperstack API: 503/,
+    ],
+    [
+      "Nebius: still DELETING, then the second listing fails",
+      "nebius",
+      "computeinstance-1",
+      [
+        [{ instance_id: "computeinstance-1", status: "DELETING" }],
+        new Error("Nebius: deadline exceeded"),
+      ],
+      /^Cleaning up: Nebius couldn't be asked whether the server is gone; it will be asked again: Nebius: deadline exceeded/,
+    ],
+  ])(
+    "stays stopping when the provider can't be asked (%s); only a later empty answer completes the stop",
+    async (_what, provider, instance_id, first, message) => {
+      vmRow = vm(provider, { provider_instance_id: instance_id });
+      leftQueue = [...first];
+      const err = await stopWork().catch((e) => e);
+      expect(err).toBeInstanceOf(RetryableComputeWorkError);
+      expect(err.failureState).toBe("stopping");
+      expect(err.message).toMatch(message);
+      // never marked stopped, and the server's id is kept for the retry
+      expect(vmRow.state).not.toBe("stopped");
+      expect(vmRow.provider_instance_id).toBe(instance_id);
+      // the retry: the provider answers, nothing left
+      leftQueue = [[]];
+      await stopWork();
+      expect(vmRow.state).toBe("stopped");
+    },
+  );
 
   it("(control) a provider whose stops keep the server is not checked", async () => {
     vmRow = vm("gcp", { zone: "us-west1-a", region: "us-west1" });
