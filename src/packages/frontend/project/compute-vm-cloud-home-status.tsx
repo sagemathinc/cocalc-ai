@@ -8,7 +8,7 @@
 // /home before stop…" while it stops, and a warning when the last save
 // failed or a running VM's save is overdue.
 
-import { Button, Modal, Typography } from "antd";
+import { Alert, Button, Modal, Typography } from "antd";
 import { useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
@@ -19,9 +19,10 @@ import { vmHasCloudHome } from "./compute-vm-providers";
 
 const { Text } = Typography;
 
-/** A running VM saves every 15 minutes: twice that without a save is a
- * problem worth showing. */
-export const CLOUD_HOME_SAVE_OVERDUE_MS = 30 * 60_000;
+/** A running VM saves every 15 minutes (the hub's PUSH_INTERVAL_MS). */
+export const CLOUD_HOME_SAVE_INTERVAL_MS = 15 * 60_000;
+/** Twice the interval without a save is a problem worth showing. */
+export const CLOUD_HOME_SAVE_OVERDUE_MS = 2 * CLOUD_HOME_SAVE_INTERVAL_MS;
 
 type CloudHomeVm = Pick<
   ComputeVm,
@@ -83,6 +84,55 @@ export function saveDetails(
   return parts.length ? ` (${parts.join(", ")})` : "";
 }
 
+type CloudHomeStatus = NonNullable<ComputeVm["cloud_home_status"]>;
+
+export type SaveRequestOutcome =
+  | "queued"
+  | "saving"
+  | "saved"
+  | "unchanged"
+  | "failed";
+
+/** Where the "Save /home now" request with sequence number `seq` stands:
+ * done once save_done_seq reaches it (save_done_ok says how it went; a
+ * save that added nothing is "unchanged"); otherwise saving or queued. */
+export function saveRequestOutcome(
+  status: CloudHomeStatus | null | undefined,
+  seq: number | null | undefined,
+): SaveRequestOutcome | undefined {
+  if (!status || seq == null || !(seq > 0)) return;
+  if ((status.save_done_seq ?? 0) >= seq) {
+    if (status.save_done_ok === false) return "failed";
+    if (status.save_done_ok !== true) return;
+    return status.last_save_bytes === 0 ? "unchanged" : "saved";
+  }
+  return status.saving ? "saving" : "queued";
+}
+
+/** The row's text for a "Save /home now" request. */
+export function saveRequestText(
+  outcome: SaveRequestOutcome,
+  status: CloudHomeStatus,
+): string {
+  switch (outcome) {
+    case "queued":
+      return "Save /home now: requested, waiting to start…";
+    case "saving":
+      return "Save /home now: saving…";
+    case "saved":
+      return `Save /home now: saved${saveDetails(status)}`;
+    case "unchanged":
+      return "Save /home now: done, nothing changed since the last save";
+    case "failed":
+      return status.error
+        ? `Save /home now failed: ${status.error}`
+        : "Save /home now failed";
+  }
+}
+
+/** The warning while the hub reports a running VM's saves as overdue. */
+export const SAVE_OVERDUE_TEXT = `/home hasn't been saved for over ${Math.round((2 * CLOUD_HOME_SAVE_INTERVAL_MS) / 60_000)} minutes. Work since the last save could be lost if the server fails. Try "Save /home now".`;
+
 function toDate(value: string | Date | null | undefined): Date | undefined {
   if (value == null) return;
   const date = new Date(value);
@@ -142,6 +192,7 @@ export function discardConfirmText(
  * row is shown: never the relative times, which change every minute. */
 function useSaveAnnouncement(
   status: NonNullable<ComputeVm["cloud_home_status"]> | null | undefined,
+  requestOutcome?: SaveRequestOutcome,
 ): string {
   const lastSaveAt = status?.last_save_at
     ? `${new Date(status.last_save_at).valueOf()}`
@@ -149,12 +200,32 @@ function useSaveAnnouncement(
   const error = status?.error ?? null;
   const waiting = status?.stop_waiting_for_owner ?? null;
   const restoreFailed = !!status?.restore_failed;
-  const previous = useRef({ lastSaveAt, error, waiting, restoreFailed });
+  const previous = useRef({
+    lastSaveAt,
+    error,
+    waiting,
+    restoreFailed,
+    requestOutcome,
+  });
   const [announcement, setAnnouncement] = useState("");
   useEffect(() => {
     const before = previous.current;
-    previous.current = { lastSaveAt, error, waiting, restoreFailed };
-    if (restoreFailed && !before.restoreFailed) {
+    previous.current = {
+      lastSaveAt,
+      error,
+      waiting,
+      restoreFailed,
+      requestOutcome,
+    };
+    const requestDone =
+      requestOutcome != null &&
+      requestOutcome !== before.requestOutcome &&
+      (requestOutcome === "saved" ||
+        requestOutcome === "unchanged" ||
+        requestOutcome === "failed");
+    if (requestDone && status) {
+      setAnnouncement(saveRequestText(requestOutcome, status));
+    } else if (restoreFailed && !before.restoreFailed) {
       setAnnouncement(restoreFailedText(status?.restore_failures));
     } else if (waiting && waiting !== before.waiting) {
       setAnnouncement(stopWaitingText(waiting) ?? "");
@@ -163,7 +234,7 @@ function useSaveAnnouncement(
     } else if (lastSaveAt && lastSaveAt !== before.lastSaveAt) {
       setAnnouncement("/home saved to cloud storage");
     }
-  }, [lastSaveAt, error, waiting, restoreFailed]);
+  }, [lastSaveAt, error, waiting, restoreFailed, requestOutcome]);
   return announcement;
 }
 
@@ -171,15 +242,20 @@ export default function CloudHomeSaveStatus({
   vm,
   now = Date.now(),
   onDiscardUnsaved,
+  saveRequestSeq,
 }: {
   vm: CloudHomeVm;
   now?: number;
+  /** the sequence number of this browser's latest "Save /home now"
+   * request (saveCloudHome's cloud_home_save_seq): its outcome is shown */
+  saveRequestSeq?: number;
   /** "Stop and discard unsaved changes" (the owner's choice while a stop
    * waits for them); not offered without it */
   onDiscardUnsaved?: () => void | Promise<void>;
 }) {
   const status = vm.cloud_home_status;
-  const announcement = useSaveAnnouncement(status);
+  const requestOutcome = saveRequestOutcome(status, saveRequestSeq);
+  const announcement = useSaveAnnouncement(status, requestOutcome);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [discarding, setDiscarding] = useState(false);
   if (!status || !vmHasCloudHome(vm)) return null;
@@ -189,13 +265,29 @@ export default function CloudHomeSaveStatus({
   const lastRestore = toDate(status.last_restore_at);
   // a running VM has /home as of its restore until its first save
   const savedThrough = lastSave ?? (running ? lastRestore : undefined);
+  // the hub's report (running, no successful save for two intervals) or
+  // the row's own reading of the times
+  const hubOverdue = running && !!status.save_overdue;
   const overdue =
-    running &&
-    !status.saving &&
-    savedThrough != null &&
-    now - savedThrough.valueOf() > CLOUD_HOME_SAVE_OVERDUE_MS;
+    hubOverdue ||
+    (running &&
+      !status.saving &&
+      savedThrough != null &&
+      now - savedThrough.valueOf() > CLOUD_HOME_SAVE_OVERDUE_MS);
   const waitingText = stopWaitingText(status.stop_waiting_for_owner);
   const lines: ReactElement[] = [];
+  if (hubOverdue) {
+    // (antd's Alert is role="alert": announced when it appears)
+    lines.push(
+      <Alert
+        key="overdue"
+        type="warning"
+        showIcon
+        style={{ ...lineStyle, padding: "2px 8px", marginBottom: 2 }}
+        message={SAVE_OVERDUE_TEXT}
+      />,
+    );
+  }
   if (status.restore_failed) {
     lines.push(
       <Text key="restore-failed" style={warningStyle}>
@@ -254,13 +346,31 @@ export default function CloudHomeSaveStatus({
       </Tooltip>,
     );
   }
+  if (requestOutcome && running && !stopping) {
+    lines.push(
+      <Text
+        key="request"
+        type={requestOutcome === "failed" ? undefined : "secondary"}
+        style={requestOutcome === "failed" ? warningStyle : lineStyle}
+      >
+        {requestOutcome === "failed" && status.error
+          ? "Save /home now failed (the error is above)"
+          : saveRequestText(requestOutcome, status)}
+      </Text>,
+    );
+  }
   if (stopping && !waitingText) {
     lines.push(
       <Text key="saving" type="secondary" style={lineStyle}>
         Saving /home before stop…
       </Text>,
     );
-  } else if (running && status.saving) {
+  } else if (
+    running &&
+    status.saving &&
+    requestOutcome !== "saving" &&
+    requestOutcome !== "queued"
+  ) {
     lines.push(
       <Text key="saving" type="secondary" style={lineStyle}>
         Saving /home…

@@ -141,7 +141,11 @@ import {
   SPONSORED_VOLUME_UNSUPPORTED,
 } from "@cocalc/util/compute-volume-funding";
 import { egressRateLabel, providerEgressIsFree } from "./compute-vms-egress";
-import { vmStartupExpectation } from "./compute-vms-startup";
+import {
+  noteVmStartRequested,
+  vmStartRequestedAt,
+  vmStartupExpectation,
+} from "./compute-vms-startup";
 import {
   ensureProjectDeployPublicKey,
   readProjectDeployPublicKey,
@@ -4066,6 +4070,11 @@ export function ProjectComputeVms({
   // VMs whose "Save /home now" request is in flight
   const [savingCloudHome, setSavingCloudHome] = useState<string[]>([]);
   const savingCloudHomeIds = useRef(new Set<string>());
+  // each VM's latest "Save /home now" request from this browser (its
+  // sequence number), whose outcome the row shows
+  const [cloudHomeSaveSeqs, setCloudHomeSaveSeqs] = useState<
+    Record<string, number>
+  >({});
   const [vmModalOpen, setVmModalOpen] = useState(false);
   const [courseConnectedProjectIds, setCourseConnectedProjectIds] = useState<
     Set<string>
@@ -4669,6 +4678,7 @@ export function ProjectComputeVms({
       if (running) {
         const completed = await runFreshAuthAction(execute);
         if (!completed) return false;
+        noteVmStartRequested(vm.id);
       } else {
         await execute();
       }
@@ -4688,10 +4698,16 @@ export function ProjectComputeVms({
     setSavingCloudHome((ids) => [...ids, vm.id]);
     setError(undefined);
     try {
-      await webapp_client.conat_client.hub.compute.saveCloudHome({
-        id_or_name: vm.id,
-        idempotency_key: uuid(),
-      });
+      const result = await webapp_client.conat_client.hub.compute.saveCloudHome(
+        {
+          id_or_name: vm.id,
+          idempotency_key: uuid(),
+        },
+      );
+      const seq = result?.cloud_home_save_seq;
+      if (seq != null && seq > 0) {
+        setCloudHomeSaveSeqs((seqs) => ({ ...seqs, [vm.id]: seq }));
+      }
       setNotice(`Saving /home of '${vm.name}' to cloud storage.`);
       await load();
     } catch (err) {
@@ -5156,7 +5172,11 @@ export function ProjectComputeVms({
           state === "recovering" || vm.effective_pricing_model === "on_demand"
             ? vmSpotRecoverySummary(vm)
             : undefined;
-        const startupExpectation = vmStartupExpectation(vm);
+        const startupExpectation = vmStartupExpectation(
+          vm,
+          Date.now(),
+          vmStartRequestedAt(vm.id),
+        );
         return (
           <Space
             direction="vertical"
@@ -5232,6 +5252,7 @@ export function ProjectComputeVms({
             {vmHasCloudHome(vm) && (
               <CloudHomeSaveStatus
                 vm={vm}
+                saveRequestSeq={cloudHomeSaveSeqs[vm.id]}
                 onDiscardUnsaved={
                   accountMode ? () => stopVmDiscardUnsaved(vm) : undefined
                 }

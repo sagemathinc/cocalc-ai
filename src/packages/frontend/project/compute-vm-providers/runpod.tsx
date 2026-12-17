@@ -248,8 +248,9 @@ export const runpodComputeVmUi: ComputeVmProviderUi = {
   CapacityPicker: RunpodCapacityPicker,
   architectures: ["x86_64"],
   egressUsdPerGb: 0,
-  // a pod runs within seconds of its create (live, Dec 2026)
-  expectedStartMs: 60_000,
+  // a pod runs within seconds of its create, but SSH-ready (with sb-cloud
+  // installed and /home restored) took 2-3 min on a pilot (Dec 2026)
+  expectedStartMs: 3 * 60_000,
   persistentVolumeLabel: "/home volume",
 
   regionOptions: (hostCatalog) =>

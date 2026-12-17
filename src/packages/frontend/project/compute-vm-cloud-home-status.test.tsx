@@ -9,6 +9,8 @@ import userEvent from "@testing-library/user-event";
 import CloudHomeSaveStatus, {
   canSaveCloudHomeNow,
   formatSaveDuration,
+  SAVE_OVERDUE_TEXT,
+  saveRequestOutcome,
   STOP_WAITING_TEXT,
 } from "./compute-vm-cloud-home-status";
 
@@ -383,5 +385,114 @@ describe("the cloud /home save line", () => {
     expect(formatSaveDuration(14_200)).toBe("14 s");
     expect(formatSaveDuration(125_000)).toBe("2 min 5 s");
     expect(formatSaveDuration(3_900_000)).toBe("1 h 5 min");
+  });
+
+  it("Save /home now: the outcome of this browser's request", () => {
+    const pending = { save_request_seq: 3, save_done_seq: 2 };
+    const { rerender } = render(
+      <CloudHomeSaveStatus vm={vm({}, pending)} now={NOW} saveRequestSeq={3} />,
+    );
+    const live = screen.getByRole("status");
+    expect(line()).toHaveTextContent("Save /home now: requested, waiting");
+    rerender(
+      <CloudHomeSaveStatus
+        vm={vm({}, { ...pending, saving: true })}
+        now={NOW}
+        saveRequestSeq={3}
+      />,
+    );
+    expect(line()).toHaveTextContent("Save /home now: saving…");
+    // (the generic "Saving /home…" line isn't repeated)
+    expect(line()).not.toHaveTextContent(/^Saving \/home…|Saving \/home…$/);
+    rerender(
+      <CloudHomeSaveStatus
+        vm={vm(
+          {},
+          {
+            save_request_seq: 3,
+            save_done_seq: 3,
+            save_done_ok: true,
+            last_save_bytes: 0,
+          },
+        )}
+        now={NOW}
+        saveRequestSeq={3}
+      />,
+    );
+    expect(line()).toHaveTextContent(
+      "Save /home now: done, nothing changed since the last save",
+    );
+    expect(live).toHaveTextContent("nothing changed since the last save");
+    rerender(
+      <CloudHomeSaveStatus
+        vm={vm(
+          {},
+          {
+            save_request_seq: 4,
+            save_done_seq: 4,
+            save_done_ok: false,
+            error: "sb-cloud: can't read the credential file",
+          },
+        )}
+        now={NOW}
+        saveRequestSeq={4}
+      />,
+    );
+    expect(line()).toHaveTextContent(
+      "Save /home now failed (the error is above)",
+    );
+    expect(within(line()).getByText(/^Save \/home now failed/)).toHaveStyle({
+      color: "var(--cocalc-ui-warning)",
+    });
+    expect(live).toHaveTextContent(
+      "Save /home now failed: sb-cloud: can't read the credential file",
+    );
+  });
+
+  it("classifies a save request", () => {
+    const status = vm().cloud_home_status;
+    expect(saveRequestOutcome(status, undefined)).toBeUndefined();
+    expect(
+      saveRequestOutcome(
+        { ...status, save_done_seq: 5, save_done_ok: true },
+        5,
+      ),
+    ).toBe("saved");
+    // a later save covering the request counts
+    expect(
+      saveRequestOutcome(
+        { ...status, save_done_seq: 7, save_done_ok: true },
+        5,
+      ),
+    ).toBe("saved");
+    expect(
+      saveRequestOutcome({ ...status, save_done_seq: 4, saving: true }, 5),
+    ).toBe("saving");
+  });
+
+  it("the hub reports saves overdue: a loud warning, even while saving", () => {
+    render(
+      <CloudHomeSaveStatus
+        vm={vm({}, { save_overdue: true, saving: true })}
+        now={NOW}
+      />,
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(SAVE_OVERDUE_TEXT);
+    expect(SAVE_OVERDUE_TEXT).toMatch(/over 30 minutes/);
+    expect(line()).toHaveTextContent(/\(overdue\)/);
+  });
+
+  it("(control) no overdue warning for a stopped VM", () => {
+    render(
+      <CloudHomeSaveStatus
+        vm={vm(
+          { state: "stopped", desired_state: "stopped" },
+          { save_overdue: true },
+        )}
+        now={NOW}
+      />,
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

@@ -40,7 +40,8 @@ export const nebiusComputeVmUi: ComputeVmProviderUi = {
   CapacityNotice: NebiusCapacityNotice,
   architectures: ["x86_64"],
   egressUsdPerGb: 0,
-  expectedStartMs: 2 * 60_000,
+  // a stock-Ubuntu VM like Hyperstack's: 3-5 min to SSH-ready
+  expectedStartMs: 5 * 60_000,
   persistentVolumeLabel: "Persistent SSD",
 
   regionOptions: (hostCatalog, selection) =>
