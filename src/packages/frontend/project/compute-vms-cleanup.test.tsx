@@ -34,9 +34,35 @@ describe("provider error summaries", () => {
         "could not start after 3 attempts: Error: RunPod machine 'rtx-2000-ada-generation-x1' is not offered in EU-RO-1",
       ),
     ).toBe("This machine isn't offered in this region now");
-    // (control) unknown errors keep the generic summary
-    expect(providerErrorSummary("something else")).toBe(
-      "Provider operation failed",
+    // (control) only an empty error keeps the generic summary
+    expect(providerErrorSummary("")).toBe("Provider operation failed");
+  });
+
+  it("say where there is no capacity, for which machine", () => {
+    expect(
+      providerErrorSummary(
+        "no capacity in Hyperstack NORWAY-1 for n3-RTX-A4000x1 right now (the new server went into ERROR). Start it again later. In stock now: Hyperstack CANADA-1 n3-L40x1 (1× L40, 48 GB).",
+      ),
+    ).toBe("No capacity in Hyperstack NORWAY-1 for n3-RTX-A4000x1");
+    // older errors, without the provider
+    expect(
+      providerErrorSummary("no capacity in CANADA-1 for n3-A100x1 right now."),
+    ).toBe("No capacity in CANADA-1 for n3-A100x1");
+  });
+
+  it("show any other reason itself, not 'Provider operation failed'", () => {
+    expect(
+      providerErrorSummary(
+        "could not start after 3 attempts: Error: Nebius operation computeoperation-e00 failed: INTERNAL",
+      ),
+    ).toBe(
+      "Could not start: Nebius operation computeoperation-e00 failed: INTERNAL",
     );
+    expect(providerErrorSummary("Error: Hyperstack VM 7 is in ERROR")).toBe(
+      "Hyperstack VM 7 is in ERROR",
+    );
+    const long = providerErrorSummary(`Error: ${"word ".repeat(60)}`);
+    expect(long.length).toBeLessThanOrEqual(111);
+    expect(long.endsWith("…")).toBe(true);
   });
 });
