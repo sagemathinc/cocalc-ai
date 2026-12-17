@@ -8,6 +8,8 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import ComputeVmDeleteDialog, {
   CLOUD_HOME_DELETE_TEXT,
+  CLOUD_HOME_KEEP_RUNNING_TEXT,
+  HOME_VOLUME_RETAINED_TEXT,
 } from "./compute-vm-delete-dialog";
 
 function vm(overrides: any = {}) {
@@ -48,8 +50,30 @@ describe("deleting a VM", () => {
     expect(
       screen.getByText(CLOUD_HOME_DELETE_TEXT, { exact: false }),
     ).toBeInTheDocument();
+    // the destructive choice is the default, but not called "recommended"
+    const dialog = screen.getByRole("dialog", { name: "Delete gpu-box?" });
+    expect(dialog).not.toHaveTextContent(/recommended/i);
+    expect(dialog).not.toHaveTextContent(/unreadable/i);
+    // no provider home volume to retain: no claim that one is
+    expect(dialog).not.toHaveTextContent(HOME_VOLUME_RETAINED_TEXT);
+    expect(dialog).not.toHaveTextContent(CLOUD_HOME_KEEP_RUNNING_TEXT);
     await user.click(screen.getByRole("button", { name: "Delete VM" }));
     await waitFor(() => expect(onDelete).toHaveBeenCalledWith("delete"));
+  });
+
+  it("a VM with a provider home volume says the volume is retained", async () => {
+    render(
+      <ComputeVmDeleteDialog
+        vm={vm({ home_volume_id: "vol-1", metadata: {} })}
+        onCancel={() => {}}
+        onDelete={jest.fn()}
+      />,
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete gpu-box?",
+    });
+    expect(dialog).toHaveTextContent(HOME_VOLUME_RETAINED_TEXT);
+    expect(dialog).not.toHaveTextContent(CLOUD_HOME_DELETE_TEXT);
   });
 
   it("keeping /home is chosen from the keyboard", async () => {
@@ -68,10 +92,11 @@ describe("deleting a VM", () => {
     const keep = screen.getByRole("radio", { name: /Keep \/home/ });
     expect(keep).toBeChecked();
     expect(keep).toHaveFocus();
-    // a running VM: what isn't saved yet isn't kept
+    // a running VM: /home is saved first, then the server is deleted
     expect(
-      screen.getByText(/changes since its last save are not kept/),
-    ).toBeInTheDocument();
+      screen.getByRole("dialog", { name: "Delete gpu-box?" }),
+    ).toHaveTextContent(CLOUD_HOME_KEEP_RUNNING_TEXT);
+    expect(screen.queryByText(/stop it/i)).toBeNull();
     await user.click(screen.getByRole("button", { name: "Delete VM" }));
     await waitFor(() => expect(onDelete).toHaveBeenCalledWith("keep"));
   });

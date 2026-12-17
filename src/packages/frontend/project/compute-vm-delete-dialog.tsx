@@ -4,9 +4,11 @@
  */
 
 // The confirmation for deleting a managed VM. A VM whose /home is in cloud
-// storage also asks what happens to it: deleted with the VM (the default;
-// unreadable at once, stored bytes removed within 7 days), or kept, as of
-// its last save, under "Kept /home data".
+// storage also asks what happens to it, and always says (the server requires
+// the owner's explicit choice): deleted with the VM (the default selection;
+// its key is deleted at once, the stored bytes within 7 days), or kept under
+// "Kept /home data" (a running VM's /home is saved first; if that save fails
+// the deletion is refused).
 
 import { Modal, Radio, Space, Typography } from "antd";
 import { useEffect, useId, useState } from "react";
@@ -18,13 +20,20 @@ const { Paragraph, Text } = Typography;
 export type CloudHomeOnDelete = "delete" | "keep";
 
 export const VM_DELETE_TEXT =
-  "Your notebooks and saved outputs in your CoCalc project remain. This deletes the VM and its boot disk, including installed software and data not copied elsewhere. VM files are not automatically backed up. An attached home volume is retained and billed independently.";
+  "Your notebooks and saved outputs in your CoCalc project remain. This deletes the VM and its boot disk, including installed software and data not copied elsewhere. VM files are not automatically backed up.";
+
+/** Only for a VM with a provider home volume (not cloud /home). */
+export const HOME_VOLUME_RETAINED_TEXT =
+  "Its attached home volume is retained and billed independently.";
 
 export const CLOUD_HOME_DELETE_TEXT =
-  "Deleting this VM also deletes its /home in cloud storage. It becomes unreadable immediately; the stored bytes are removed within 7 days (storage lock).";
+  "Deleting this VM also deletes its /home in cloud storage: its key is deleted now, and the stored data within 7 days (storage lock). It can't be recovered.";
 
 export const CLOUD_HOME_KEEP_TEXT =
-  "Keep /home in cloud storage, as of its last save, under Kept /home data. You can delete it there later; until then it is stored.";
+  "Keep /home in cloud storage under Kept /home data. You can delete it there later; until then it is stored.";
+
+export const CLOUD_HOME_KEEP_RUNNING_TEXT =
+  "The VM is running: /home is saved first, then the server is deleted. If that save fails, nothing is deleted.";
 
 export default function ComputeVmDeleteDialog({
   vm,
@@ -68,7 +77,10 @@ export default function ComputeVmDeleteDialog({
       }}
       destroyOnHidden
     >
-      <Paragraph>{VM_DELETE_TEXT}</Paragraph>
+      <Paragraph>
+        {VM_DELETE_TEXT}
+        {vm?.home_volume_id ? ` ${HOME_VOLUME_RETAINED_TEXT}` : ""}
+      </Paragraph>
       {cloudHome && (
         <>
           <Paragraph strong id={labelId} style={{ marginBottom: 8 }}>
@@ -81,14 +93,11 @@ export default function ComputeVmDeleteDialog({
           >
             <Space orientation="vertical">
               <Radio value="delete">
-                <Text strong>Delete /home</Text> (recommended).{" "}
-                {CLOUD_HOME_DELETE_TEXT}
+                <Text strong>Delete /home</Text>. {CLOUD_HOME_DELETE_TEXT}
               </Radio>
               <Radio value="keep">
                 <Text strong>Keep /home</Text>. {CLOUD_HOME_KEEP_TEXT}
-                {running
-                  ? " The VM is running: changes since its last save are not kept."
-                  : ""}
+                {running ? ` ${CLOUD_HOME_KEEP_RUNNING_TEXT}` : ""}
               </Radio>
             </Space>
           </Radio.Group>

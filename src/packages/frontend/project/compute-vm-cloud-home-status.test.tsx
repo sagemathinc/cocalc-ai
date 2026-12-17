@@ -268,7 +268,7 @@ describe("the cloud /home save line", () => {
       name: "Stop and discard unsaved changes?",
     });
     expect(dialog).toHaveTextContent(
-      `Changes to /home since ${new Date(saved).toLocaleString()} will be lost. This can't be undone.`,
+      `Changes to /home since ${new Date(saved).toLocaleString()} will be lost, including those of everyone else using this VM (other project or group members with access). This can't be undone.`,
     );
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(onDiscard).not.toHaveBeenCalled();

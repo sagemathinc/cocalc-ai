@@ -129,12 +129,13 @@ export function restoreFailedText(failures: number | null | undefined) {
   return `Restoring /home failed${failures ? ` (${failures}×)` : ""}, so the VM was stopped. Start it to retry.`;
 }
 
-/** The confirmation of "Stop and discard unsaved changes". */
+/** The confirmation of "Stop and discard unsaved changes". /home is shared
+ * by everyone using the VM, so their unsaved changes go too. */
 export function discardConfirmText(
   lastSaveAt: string | Date | null | undefined,
 ): string {
   const at = toDate(lastSaveAt);
-  return `Changes to /home since ${at ? at.toLocaleString() : "the last save"} will be lost. This can't be undone.`;
+  return `Changes to /home since ${at ? at.toLocaleString() : "the last save"} will be lost, including those of everyone else using this VM (other project or group members with access). This can't be undone.`;
 }
 
 /** What to announce, politely, when a save finishes or fails while the

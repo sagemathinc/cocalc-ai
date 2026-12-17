@@ -183,4 +183,29 @@ describe("ComputeVmAgentGrantBanner", () => {
     );
     unmount();
   });
+
+  it("an agent's VM deletion request says what happens to the VM's cloud /home", async () => {
+    listAgentGrants.mockResolvedValue([
+      {
+        grant_id: "grant-2",
+        metadata: {
+          pending_request: {
+            action: "destructive",
+            operation: "delete-vm",
+            operation_id: "c".repeat(64),
+            request_revision: "rev-c",
+            vm_id: "12345678-abcd",
+            cloud_home: "delete",
+          },
+        },
+      },
+    ]);
+    const { unmount } = render(
+      <ComputeVmAgentGrantBanner projectId="project-1" />,
+    );
+    expect(
+      await screen.findByText(/also deletes its \/home in cloud storage/),
+    ).not.toBeNull();
+    unmount();
+  });
 });

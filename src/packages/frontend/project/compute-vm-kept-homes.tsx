@@ -4,11 +4,11 @@
  */
 
 // "Kept /home data": the account's cloud /home volumes whose VM was deleted
-// with "Keep /home", and ones being deleted (unreadable already; their
-// stored bytes are removed within 7 days). A kept one expires (180 days
+// with "Keep /home", and ones being deleted (their key is deleted already;
+// their stored bytes are removed within 7 days). A kept one expires (180 days
 // after the owner chose Keep, 30 after a VM the system deleted) unless it
 // is renewed. Deleting or renewing one needs fresh authentication; deleting
-// asks for confirmation.
+// asks for confirmation (a hook-based modal, so it follows the app's theme).
 
 import { Alert, Button, Modal, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
@@ -20,7 +20,7 @@ import { UI_COLORS } from "@cocalc/util/appearance-palette";
 const { Paragraph, Text, Title } = Typography;
 
 export const KEPT_HOME_DELETE_TEXT =
-  "It becomes unreadable immediately; the stored bytes are removed within 7 days (storage lock). This can't be undone.";
+  "Its key is deleted now, and the stored data within 7 days (storage lock). It can't be recovered.";
 
 export interface KeptCloudHomesApi {
   listCloudVolumes: (opts: {}) => Promise<ComputeCloudVolume[]>;
@@ -71,6 +71,8 @@ export default function KeptCloudHomes({
   const [notice, setNotice] = useState<string>();
   const [deleting, setDeleting] = useState<string>();
   const [renewing, setRenewing] = useState<string>();
+  // not the static Modal.confirm, which ignores ConfigProvider (dark mode)
+  const [modal, modalContextHolder] = Modal.useModal();
 
   const load = useCallback(async () => {
     try {
@@ -101,7 +103,9 @@ export default function KeptCloudHomes({
       });
       if (!completed) return;
       if (next) setVolumes(next);
-      setNotice(`${volumeLabel(v)} is deleted: it is unreadable now.`);
+      setNotice(
+        `${volumeLabel(v)} is deleted: its key now, its stored data within 7 days.`,
+      );
     } catch (err) {
       setError(`${err}`);
     } finally {
@@ -139,7 +143,7 @@ export default function KeptCloudHomes({
   };
 
   const confirmDelete = (v: ComputeCloudVolume) =>
-    Modal.confirm({
+    modal.confirm({
       title: `Delete the kept ${volumeLabel(v)}?`,
       content: KEPT_HOME_DELETE_TEXT,
       okText: "Delete /home data",
@@ -147,7 +151,8 @@ export default function KeptCloudHomes({
       onOk: () => remove(v),
     });
 
-  if (!volumes.length && !error) return null;
+  // the context holder stays while a confirmation may still be closing
+  if (!volumes.length && !error) return <>{modalContextHolder}</>;
 
   const columns: ColumnsType<ComputeCloudVolume> = [
     {
@@ -184,7 +189,7 @@ export default function KeptCloudHomes({
       render: (_, v) =>
         v.state === "deleting" ? (
           <Text style={{ color: UI_COLORS.secondary }}>
-            Deleted: unreadable; stored bytes removed within 7 days
+            Deleted: key removed; stored data removed within 7 days
             {v.cleanup_waiting ? " (waiting for the storage lock)" : ""}
           </Text>
         ) : (
@@ -224,6 +229,7 @@ export default function KeptCloudHomes({
 
   return (
     <section aria-labelledby="kept-cloud-home-title" style={{ marginTop: 28 }}>
+      {modalContextHolder}
       <Title level={4} id="kept-cloud-home-title" style={{ marginBottom: 4 }}>
         Kept /home data
       </Title>

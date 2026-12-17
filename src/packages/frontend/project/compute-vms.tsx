@@ -4599,6 +4599,13 @@ export function ProjectComputeVms({
   const deleteVm = async (vm: ComputeVm, cloudHome?: CloudHomeOnDelete) => {
     setError(undefined);
     setDeleteVmTarget(undefined);
+    // the owner must say what happens to a cloud /home: never left implicit
+    if (vmHasCloudHome(vm) && !cloudHome) {
+      setError(
+        `Choose whether to delete or keep the /home of '${vm.name}' before deleting it.`,
+      );
+      return;
+    }
     try {
       const idempotency_key = uuid();
       const completed = await runFreshAuthAction(async () => {
@@ -4614,7 +4621,7 @@ export function ProjectComputeVms({
         cloudHome === "keep"
           ? `VM '${vm.name}' is being deleted; its /home is kept under Kept /home data.`
           : cloudHome === "delete"
-            ? `VM '${vm.name}' is being deleted, with its /home (unreadable now).`
+            ? `VM '${vm.name}' is being deleted, with its /home.`
             : `VM '${vm.name}' is being deleted.`,
       );
       setKeptHomesRefresh((n) => n + 1);
@@ -5095,14 +5102,24 @@ export function ProjectComputeVms({
               </Tag>
             )}
             {vmHasCloudHome(vm) && (
-              <Tooltip title={CLOUD_HOME_TAG_TIP}>
-                <Tag
-                  tabIndex={0}
-                  aria-label={`Cloud /home: ${CLOUD_HOME_TAG_TIP}`}
-                  style={{ width: "fit-content" }}
-                >
-                  Cloud /home
-                </Tag>
+              // The Tooltip sets (and clears) aria-describedby on its direct
+              // child, so the description is on the Tag inside it: a
+              // focusable note (focus shows the tooltip) described by the
+              // same text, hidden, for screen readers.
+              <Tooltip title={CLOUD_HOME_TAG_TIP} trigger={["hover", "focus"]}>
+                <span style={{ width: "fit-content" }}>
+                  <Tag
+                    tabIndex={0}
+                    role="note"
+                    aria-label="Cloud /home"
+                    aria-describedby={`cloud-home-tip-${vm.id}`}
+                  >
+                    Cloud /home
+                  </Tag>
+                  <span id={`cloud-home-tip-${vm.id}`} hidden>
+                    {CLOUD_HOME_TAG_TIP}
+                  </span>
+                </span>
               </Tooltip>
             )}
             {accountMode && (

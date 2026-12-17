@@ -323,14 +323,30 @@ describe("Save /home now", () => {
     mockVms[0] = cloudHome();
     render(<ProjectComputeVms />);
     const user = userEvent.setup();
-    const tag = within(await row("hs-vm")).getByText("Cloud /home");
+    const tip =
+      "/home is in cloud storage: restored at every start, saved every 15 minutes and before every stop.";
+    const tag = within(await row("hs-vm")).getByRole("note", {
+      name: "Cloud /home",
+    });
+    expect(tag).toHaveTextContent("Cloud /home");
     expect(tag).not.toHaveAttribute("title");
-    expect(tag).toHaveAccessibleName(
-      /^Cloud \/home: \/home is in cloud storage/,
-    );
+    expect(tag).toHaveAccessibleDescription(tip);
     await user.hover(tag);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(tip);
+    // the tooltip's own aria-describedby doesn't replace the tag's
+    expect(tag).toHaveAccessibleDescription(tip);
+  });
+
+  it("the Cloud /home tag's tooltip opens from the keyboard", async () => {
+    mockVms[0] = cloudHome();
+    render(<ProjectComputeVms />);
+    const tag = within(await row("hs-vm")).getByRole("note", {
+      name: "Cloud /home",
+    });
+    tag.focus();
+    expect(tag).toHaveFocus();
     expect(await screen.findByRole("tooltip")).toHaveTextContent(
-      "/home is in cloud storage: restored at every start, saved every 15 minutes and before every stop.",
+      /^\/home is in cloud storage/,
     );
   });
 
@@ -374,7 +390,7 @@ describe("Save /home now", () => {
       name: "Stop and discard unsaved changes?",
     });
     expect(confirm).toHaveTextContent(
-      /Changes to \/home since .+ will be lost\. This can't be undone\./,
+      /Changes to \/home since .+ will be lost, including those of everyone else using this VM \(other project or group members with access\)\. This can't be undone\./,
     );
     expect(mockStopVmDiscardUnsaved).not.toHaveBeenCalled();
     await user.click(
@@ -450,6 +466,28 @@ describe("Save /home now", () => {
       await screen.findByText(
         "VM 'hs-vm' is being deleted; its /home is kept under Kept /home data.",
       ),
+    ).toBeInTheDocument();
+  });
+
+  it("deleting a cloud /home VM with the default sends cloud_home: delete explicitly", async () => {
+    mockVms[0] = cloudHome({ state: "stopped", desired_state: "stopped" });
+    render(<ProjectComputeVms />);
+    const user = await openManage("hs-vm");
+    await user.click(screen.getByRole("menuitem", { name: /Delete VM/ }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete hs-vm?",
+    });
+    expect(dialog).not.toHaveTextContent(/recommended/i);
+    await user.click(within(dialog).getByRole("button", { name: "Delete VM" }));
+    expect(mockDeleteVm).toHaveBeenCalledTimes(1);
+    expect(mockDeleteVm.mock.calls[0][0]).toEqual({
+      id_or_name: "hs-vm-id",
+      idempotency_key: expect.any(String),
+      browser_id: "browser-1",
+      cloud_home: "delete",
+    });
+    expect(
+      await screen.findByText("VM 'hs-vm' is being deleted, with its /home."),
     ).toBeInTheDocument();
   });
 });

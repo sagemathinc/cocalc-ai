@@ -6,6 +6,8 @@
 import "@testing-library/jest-dom";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { ConfigProvider } from "antd";
+import type { ReactElement } from "react";
 import KeptCloudHomes, {
   KEPT_HOME_DELETE_TEXT,
   keptHomeExpiryDate,
@@ -29,7 +31,10 @@ const kept = {
 } as const;
 const RENEWED = new Date(Date.now() + 180 * 24 * 3600_000).toISOString();
 
-function setup(list: any[] = [kept]) {
+function setup(
+  list: any[] = [kept],
+  wrap: (ui: ReactElement) => ReactElement = (ui) => ui,
+) {
   const api = {
     listCloudVolumes: jest.fn(async () => list),
     deleteCloudVolume: jest.fn(async ({ id }: any) =>
@@ -46,12 +51,14 @@ function setup(list: any[] = [kept]) {
     return true;
   });
   render(
-    <KeptCloudHomes
-      api={api as any}
-      browserId="browser-1"
-      runFreshAuthAction={runFreshAuthAction}
-      newIdempotencyKey={() => "key-1"}
-    />,
+    wrap(
+      <KeptCloudHomes
+        api={api as any}
+        browserId="browser-1"
+        runFreshAuthAction={runFreshAuthAction}
+        newIdempotencyKey={() => "key-1"}
+      />,
+    ),
   );
   return { api, runFreshAuthAction };
 }
@@ -95,7 +102,7 @@ describe("Kept /home data", () => {
     expect(runFreshAuthAction).toHaveBeenCalled();
     expect(
       await within(section).findByText(
-        /Deleted: unreadable; stored bytes removed within 7 days/,
+        /Deleted: key removed; stored data removed within 7 days/,
       ),
     ).toBeInTheDocument();
     expect(
@@ -117,6 +124,45 @@ describe("Kept /home data", () => {
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(api.deleteCloudVolume).not.toHaveBeenCalled();
+  });
+
+  it("Escape closes the confirmation without deleting", async () => {
+    const user = userEvent.setup();
+    const { api } = setup();
+    const section = await screen.findByRole("region", {
+      name: "Kept /home data",
+    });
+    await user.click(
+      within(section).getByRole("button", {
+        name: "Delete the kept /home of gpu-box",
+      }),
+    );
+    await screen.findByRole("dialog");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(api.deleteCloudVolume).not.toHaveBeenCalled();
+  });
+
+  it("the confirmation follows the app's theme (ConfigProvider)", async () => {
+    // the static Modal.confirm ignores ConfigProvider, so dark mode would
+    // not apply to it; the hook-based one is rendered inside the provider
+    const user = userEvent.setup();
+    setup([kept], (ui) => (
+      <ConfigProvider prefixCls="themed">{ui}</ConfigProvider>
+    ));
+    const section = await screen.findByRole("region", {
+      name: "Kept /home data",
+    });
+    await user.click(
+      within(section).getByRole("button", {
+        name: "Delete the kept /home of gpu-box",
+      }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.closest(".themed-modal-confirm")).not.toBeNull();
+    expect(
+      within(dialog).getByRole("button", { name: "Delete /home data" }),
+    ).toBeInTheDocument();
   });
 
   it("shows when a kept /home is deleted, and renews it with fresh auth", async () => {
