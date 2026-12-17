@@ -9,7 +9,13 @@
 // environment, and only a well-formed answer believed.
 
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { readCloudVolumeHeadOnHub, type HubHeadDeps } from "./hub-head";
+import {
+  readCloudVolumeHeadOnHub,
+  resetHubHeadCredentialCache,
+  type HubHeadDeps,
+} from "./hub-head";
+
+beforeEach(() => resetHubHeadCredentialCache());
 
 jest.mock("@cocalc/backend/logger", () => {
   const logger = () => ({ info() {}, warn() {}, debug() {}, error() {} });
@@ -36,6 +42,7 @@ function deps(
     binary: async () => ({ path: "/opt/sb-cloud" }),
     mint: (async (opts: any) => {
       seen.mint = opts;
+      seen.mints = (seen.mints ?? 0) + 1;
       return {
         access_key_id: "AK",
         secret_access_key: "SECRET-KEY",
@@ -103,9 +110,32 @@ describe("readCloudVolumeHeadOnHub", () => {
     expect(seen.creds).toContain("secret_access_key=SECRET-KEY");
     expect(seen.password).toBe("volume-password");
     expect(seen.mode).toBe(0o600);
-    // removed afterwards, and the credential retired
+    // removed afterwards; the credential is kept for the next read
     expect(existsSync(seen.env.SBCLOUD_CREDS)).toBe(false);
+    expect(seen.retired).toBeUndefined();
+    // (a private directory on tmpfs where there is one)
+    if (existsSync("/dev/shm")) {
+      expect(seen.env.SBCLOUD_CREDS).not.toMatch(/^\/tmp\//);
+    }
+  });
+
+  it("reuses the verify credential while it has time left; a failed run retires it", async () => {
+    const seen: any = {};
+    const ok = deps({ exit_code: 0, stdout: '{"head": null}' }, seen);
+    for (let i = 0; i < 3; i++) {
+      expect(await readCloudVolumeHeadOnHub(volume, "vm-1", ok)).toEqual({
+        kind: "none",
+      });
+    }
+    expect(seen.mints).toBe(1);
+    expect(seen.retired).toBeUndefined();
+    const failing = deps({ exit_code: 1, stdout: "" }, seen);
+    expect(await readCloudVolumeHeadOnHub(volume, "vm-1", failing)).toEqual({
+      kind: "unknown",
+    });
     expect(seen.retired).toMatchObject({ reason: "verify" });
+    await readCloudVolumeHeadOnHub(volume, "vm-1", ok);
+    expect(seen.mints).toBe(2);
   });
 
   it("an explicit 'no HEAD' is none; anything else is unknown, never none", async () => {

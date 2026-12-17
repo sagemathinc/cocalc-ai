@@ -1,0 +1,105 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// The hub's cloud /home readiness: sb-cloud runs on the hub, retention is
+// on (else new cloud /home VMs are refused unless overridden), secrets on
+// tmpfs.
+
+import {
+  assertNewCloudHomeVmAllowed,
+  cloudHomeHealth,
+  RETENTION_GATE_MESSAGE,
+  type CloudHomeHealthDeps,
+} from "./health";
+
+jest.mock("@cocalc/backend/logger", () => {
+  const logger = () => ({ info() {}, warn() {}, debug() {}, error() {} });
+  return { __esModule: true, default: logger, getLogger: logger };
+});
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: async () => ({}),
+}));
+
+function deps(
+  opts: {
+    settings?: Record<string, unknown>;
+    configured?: boolean;
+    runs?: boolean;
+    pinned?: boolean;
+    supports?: boolean;
+    tmpfs?: boolean;
+  } = {},
+): Partial<CloudHomeHealthDeps> {
+  return {
+    settings: async () => ({
+      managed_vm_home_retention_enabled: true,
+      ...opts.settings,
+    }),
+    configured: async () => opts.configured ?? true,
+    binaryPath: async () => "/data/sb-cloud/sb-cloud",
+    check: async () =>
+      opts.runs === false
+        ? { ok: false, error: "`sb-cloud --version` failed on the hub" }
+        : { ok: true, version: "sb-cloud 0.4.2" },
+    binary: async () => {
+      if (opts.pinned === false) throw new Error("not the pinned one");
+      return { path: "/data/sb-cloud/sb-cloud", sha256: "a".repeat(64) };
+    },
+    supportsRetention: async () => opts.supports ?? true,
+    secretsOnTmpfs: async () => opts.tmpfs ?? true,
+  };
+}
+
+test("ready: healthy, new VMs allowed", async () => {
+  const h = await cloudHomeHealth(deps());
+  expect(h).toMatchObject({ level: "healthy", newVmsAllowed: true });
+  expect(h.details).toContain("Hub sb-cloud: sb-cloud 0.4.2");
+  await expect(assertNewCloudHomeVmAllowed(deps())).resolves.toBeUndefined();
+});
+
+test("not configured: nothing to report", async () => {
+  expect(await cloudHomeHealth(deps({ configured: false }))).toMatchObject({
+    level: "healthy",
+    configured: false,
+    newVmsAllowed: true,
+  });
+});
+
+test("sb-cloud that doesn't run on the hub is critical", async () => {
+  const h = await cloudHomeHealth(deps({ runs: false }));
+  expect(h.level).toBe("critical");
+  expect(h.details.join("\n")).toMatch(/--version` failed on the hub/);
+  // (and retention can't be confirmed either)
+  expect(h.newVmsAllowed).toBe(false);
+});
+
+test("retention off, or a binary without forget: warned, new VMs refused unless overridden", async () => {
+  for (const d of [
+    deps({ settings: { managed_vm_home_retention_enabled: false } }),
+    deps({ supports: false }),
+  ]) {
+    const h = await cloudHomeHealth(d);
+    expect(h).toMatchObject({ level: "warning", newVmsAllowed: false });
+    expect(h.refusal).toBe(RETENTION_GATE_MESSAGE);
+    await expect(assertNewCloudHomeVmAllowed(d)).rejects.toThrow(
+      /allow without retention/,
+    );
+  }
+  const overridden = deps({
+    settings: {
+      managed_vm_home_retention_enabled: false,
+      managed_vm_home_allow_without_retention: "yes",
+    },
+  });
+  const h = await cloudHomeHealth(overridden);
+  expect(h).toMatchObject({ level: "warning", newVmsAllowed: true });
+  expect(h.details.join("\n")).toMatch(/allowed anyway/);
+});
+
+test("secrets on disk are a warning", async () => {
+  const h = await cloudHomeHealth(deps({ tmpfs: false }));
+  expect(h.level).toBe("warning");
+  expect(h.details.join("\n")).toMatch(/no private tmpfs/i);
+});

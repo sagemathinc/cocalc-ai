@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -56,6 +57,8 @@ jest.mock("./config", () => ({
 
 import {
   resetRetentionSupportCache,
+  RETENTION_SUPPORT_RECHECK_MS,
+  sbCloudSupportsRetention,
   runCloudVolumeRetention,
   type RetentionDeps,
 } from "./retention";
@@ -353,11 +356,70 @@ describePostgres(
       expect(await runCloudVolumeRetention(deps())).toEqual({
         skipped: "unsupported",
       });
-      // checked once per binary
+      // checked once per binary, for a while
       expect(readFileSync(join(dir, "help.log"), "utf8")).toBe("help\n");
       expect(existsSync(join(dir, "run.log"))).toBe(false);
       expect(mints).toEqual([]);
       expect((await row(v.id)).retention_next_at).toBeNull();
+      // a "no" isn't cached forever (it may have been a failure to run it)
+      const binary = { path: join(dir, "sb-cloud"), sha256: dir };
+      unlinkSync(join(dir, "unsupported"));
+      expect(await sbCloudSupportsRetention(binary)).toBe(false);
+      expect(
+        await sbCloudSupportsRetention(
+          binary,
+          undefined,
+          Date.now() + RETENTION_SUPPORT_RECHECK_MS + 1,
+        ),
+      ).toBe(true);
+      expect(readFileSync(join(dir, "help.log"), "utf8")).toBe("help\nhelp\n");
+      // and a "yes" is kept
+      expect(await sbCloudSupportsRetention(binary)).toBe(true);
+      expect(readFileSync(join(dir, "help.log"), "utf8")).toBe("help\nhelp\n");
+    });
+
+    test("each volume is claimed just before its own run; a shred meanwhile stops it", async () => {
+      const a = await readyVolume();
+      const b = await readyVolume();
+      const claimedAt: Record<string, string | null> = {};
+      const result = await runCloudVolumeRetention({
+        ...deps(),
+        runner: async (opts) => {
+          // when a runs, b is not claimed yet (and vice versa)
+          for (const v of [a, b]) {
+            claimedAt[`${opts.env.SBCLOUD_NAME}:${v.id}`] = (
+              await row(v.id)
+            ).retention_next_at;
+          }
+          return { exit_code: 0, stdout: '{"repository_bytes": 1}' };
+        },
+      });
+      expect((result as any).outcomes).toHaveLength(2);
+      const first = (result as any).outcomes[0].id;
+      const second = first === a.id ? b.id : a.id;
+      expect(claimedAt[`${first}:${second}`]).toBeNull();
+      // a volume shredded after its claim, before its run: nothing runs
+      const c = await readyVolume();
+      let ran = 0;
+      const shredOnMint = {
+        ...deps(),
+        mint: (async (opts: any) => {
+          await pool.query(
+            "UPDATE compute_cloud_volumes SET state='deleting', password_encrypted=NULL WHERE id=$1",
+            [c.id],
+          );
+          return await (deps().mint as any)(opts);
+        }) as any,
+        runner: async () => {
+          ran += 1;
+          return { exit_code: 0, stdout: "{}" };
+        },
+      };
+      expect(await runCloudVolumeRetention(shredOnMint)).toEqual({
+        outcomes: [],
+      });
+      expect(ran).toBe(0);
+      expect((await row(c.id)).retention_error).toBeNull();
     });
 
     test("exit 3 (HEAD moved) and lease-held are retried within the hour", async () => {

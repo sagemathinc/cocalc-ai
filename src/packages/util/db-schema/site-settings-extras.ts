@@ -293,6 +293,7 @@ export type SiteSettingsExtrasKeys =
   | "managed_vm_home_sb_cloud_sha256"
   | "managed_vm_home_retention_enabled"
   | "managed_vm_home_max_volume_gb"
+  | "managed_vm_home_allow_without_retention"
   | "blob_storage_heading"
   | "blob_storage_backend"
   | "blob_r2_bucket"
@@ -1709,6 +1710,19 @@ export const EXTRAS: SettingsExtras = {
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",
     order: 67,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_allow_without_retention: {
+    name: "Managed VM /home: allow without retention",
+    desc: "Allow new cloud /home VMs while scheduled retention is off or the pinned sb-cloud has no forget/prune. Without retention every saved version of /home is kept forever, including deleted files. For pilots and testing only; leave off for real users.",
+    default: "no",
+    valid: only_booleans,
+    to_val: to_bool,
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 68,
     show: cloudflare_self_mode,
     hidden: true,
   },

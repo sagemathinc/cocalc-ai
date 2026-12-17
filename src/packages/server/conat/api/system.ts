@@ -1,3 +1,4 @@
+import { cloudHomeHealth } from "@cocalc/server/compute/cloud-home/health";
 import { liveVoice as liveVoiceLocal } from "@cocalc/server/ai/live-voice";
 import { isFederatedProtectedSetting } from "@cocalc/util/ai/federated-connectors";
 import { createInterBayFederatedGateClient } from "@cocalc/conat/inter-bay/federated-gate";
@@ -2333,6 +2334,8 @@ export async function getLaunchHealth({
   const checkedAt = new Date().toISOString();
   const currentBay = getSingleBayInfo();
   const seedBayId = getConfiguredClusterSeedBayId();
+  // (never throws)
+  const cloudHomePromise = cloudHomeHealth();
   const [
     dbResult,
     settingsResult,
@@ -2575,6 +2578,7 @@ export async function getLaunchHealth({
     ),
   );
 
+  const cloudHome = await cloudHomePromise;
   const checks: LaunchHealthCheck[] = [
     launchHealthCheck({
       id: "postgres",
@@ -2723,6 +2727,17 @@ export async function getLaunchHealth({
                 : "",
             ],
     }),
+    ...(cloudHome.configured
+      ? [
+          launchHealthCheck({
+            id: "managed-vm-cloud-home",
+            label: "Managed VM cloud /home",
+            level: cloudHome.level,
+            summary: cloudHome.summary,
+            details: cloudHome.details,
+          }),
+        ]
+      : []),
     launchHealthCheck({
       id: "billing-exposure",
       label: "Billing exposure",

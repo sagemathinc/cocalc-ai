@@ -185,6 +185,7 @@ import {
 import { maintainKeptCloudVolumes } from "./cloud-home/expiry";
 import { sweepDeletedAccountCompute } from "./cloud-home/account-sweep";
 import { runCloudVolumeRetention } from "./cloud-home/retention";
+import { cloudHomeHubStartup } from "./cloud-home/health";
 import {
   STOP_PUSH_RETRY_MS,
   STOP_PUSH_SLOW_RETRY_MS,
@@ -4376,6 +4377,13 @@ export async function handleComputeWork(row: ComputeWorkRow) {
       return await stop(
         vm,
         stopWorkKeepsError(row.idempotency_key),
+        // Stop work queued without generations in its payload (by an older
+        // hub, or a path that doesn't record them) is taken as meant for
+        // the VM as read now: its current stop schedule and server. It is
+        // still refused if the VM is no longer meant to be stopped, and a
+        // start that bumps stop_generation after this read makes the
+        // locked re-check (stopIntentHolds) refuse it; only a stop queued
+        // before a restart that already finished can't be told apart.
         stopWorkGenerationsFromPayload(row.payload) ?? stopWorkGenerations(vm),
       );
     case "delete":
@@ -4628,6 +4636,8 @@ export function startComputeVmWorker(
         await ensureComputeScheduledStopSchema();
         queueSchemaReady = true;
         logger.info("managed compute work queue schema is ready");
+        // once: stale hub sb-cloud run dirs; can this hub run sb-cloud?
+        void cloudHomeHubStartup();
       }
       await enqueueExpiredComputeVms();
       await enqueueScheduledComputeStops();

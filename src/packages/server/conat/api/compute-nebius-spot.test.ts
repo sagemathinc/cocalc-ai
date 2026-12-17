@@ -202,6 +202,13 @@ jest.mock("@cocalc/server/compute/scheduled-stop", () => ({
     await (updateComputeVm as any)(vm.id, updates),
 }));
 let cloudHomeConfigured = false;
+// retention ready (or an admin's override): new cloud /home VMs allowed
+let newCloudHomeRefusal: string | undefined;
+jest.mock("@cocalc/server/compute/cloud-home/health", () => ({
+  assertNewCloudHomeVmAllowed: async () => {
+    if (newCloudHomeRefusal) throw new Error(newCloudHomeRefusal);
+  },
+}));
 jest.mock("@cocalc/server/compute/cloud-home/config", () => ({
   ...jest.requireActual("@cocalc/server/compute/cloud-home/config"),
   getCloudHomeConfig: async () =>
@@ -869,6 +876,15 @@ describe("a cloud /home VM on Nebius", () => {
   });
   afterEach(() => {
     cloudHomeConfigured = false;
+    newCloudHomeRefusal = undefined;
+  });
+
+  it("is refused, with the site's reason, while retention isn't ready", async () => {
+    newCloudHomeRefusal = "New cloud /home VMs are disabled on this site";
+    await expect(
+      createVm(createRequest({ pricing_model: "on_demand", cloud_home: true })),
+    ).rejects.toThrow("New cloud /home VMs are disabled on this site");
+    expect(insertComputeVm).not.toHaveBeenCalled();
   });
 
   it("is created with a generous boot disk, and costs nothing when stopped", async () => {

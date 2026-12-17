@@ -1,0 +1,196 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// sb-cloud on the hub: secrets on a private tmpfs directory, stale run
+// directories swept, resource limits and the optional sandbox prefix.
+
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  checkHubSbCloud,
+  HUB_SB_CLOUD_LIMITS,
+  hubSbCloudArgv,
+  hubSecretsLocation,
+  makeHubRunDir,
+  resetHubSecretsLocationForTests,
+  sbCloudSandboxPrefix,
+  spawnHubSbCloud,
+  sweepStaleHubRunDirs,
+} from "./hub-run";
+
+jest.mock("@cocalc/backend/logger", () => {
+  const logger = () => ({ info() {}, warn() {}, debug() {}, error() {} });
+  return { __esModule: true, default: logger, getLogger: logger };
+});
+
+jest.setTimeout(30_000);
+
+let dir: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "hub-run-test-"));
+  resetHubSecretsLocationForTests();
+  delete process.env.COCALC_SB_CLOUD_SANDBOX;
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+  delete process.env.COCALC_SB_CLOUD_SANDBOX;
+});
+
+test("run directories are private, on tmpfs where there is one", async () => {
+  const loc = await hubSecretsLocation();
+  const run = await makeHubRunDir("head");
+  try {
+    expect(run.startsWith(loc.dir)).toBe(true);
+    expect(run).toContain(`cocalc-sb-cloud-head-${process.pid}-`);
+    expect(lstatSync(run).mode & 0o777).toBe(0o700);
+    if (existsSync("/dev/shm")) expect(loc.tmpfs).toBe(true);
+  } finally {
+    rmSync(run, { recursive: true, force: true });
+  }
+});
+
+test("stale run directories of a gone hub are swept; live ones and others kept", async () => {
+  // a pid that is not running (pid_max is far below this)
+  const gone = join(dir, "cocalc-sb-cloud-retention-999999999-abcdef");
+  const live = join(dir, `cocalc-sb-cloud-head-${process.pid}-abcdef`);
+  const legacyOld = join(dir, "cocalc-sb-cloud-head-Xy12Zq");
+  const legacyNew = join(dir, "cocalc-sb-cloud-retention-Ab34Cd");
+  const other = join(dir, "something-else");
+  for (const d of [gone, live, legacyOld, legacyNew, other]) {
+    mkdirSync(d, { mode: 0o700 });
+    writeFileSync(join(d, "creds"), "secret");
+  }
+  const now = Date.now();
+  // the legacy one counts as old by the clock passed in
+  const removed = await sweepStaleHubRunDirs([dir], now);
+  expect(removed).toBe(1);
+  expect(existsSync(gone)).toBe(false);
+  expect(existsSync(live)).toBe(true);
+  expect(existsSync(legacyNew)).toBe(true);
+  expect(existsSync(other)).toBe(true);
+  expect(await sweepStaleHubRunDirs([dir], now + 4 * 60 * 60_000)).toBe(2);
+  expect(existsSync(legacyOld)).toBe(false);
+  expect(existsSync(legacyNew)).toBe(false);
+  expect(existsSync(live)).toBe(true);
+});
+
+test("the argv: die with the hub, limits, then the sandbox, then the binary", () => {
+  expect(
+    hubSbCloudArgv("/opt/sb-cloud", ["status", "--json"], {
+      setpriv: "/usr/bin/setpriv",
+      prlimit: "/usr/bin/prlimit",
+      sandbox: ["bwrap", "--die-with-parent"],
+    }),
+  ).toEqual([
+    "/usr/bin/setpriv",
+    "--pdeathsig",
+    "KILL",
+    "--",
+    "/usr/bin/prlimit",
+    `--cpu=${HUB_SB_CLOUD_LIMITS.cpuSeconds}`,
+    `--as=${HUB_SB_CLOUD_LIMITS.addressSpaceBytes}`,
+    `--fsize=${HUB_SB_CLOUD_LIMITS.fileSizeBytes}`,
+    "--core=0",
+    "--",
+    "bwrap",
+    "--die-with-parent",
+    "/opt/sb-cloud",
+    "status",
+    "--json",
+  ]);
+  // without prlimit: the shell's ulimit
+  const sh = hubSbCloudArgv("/opt/sb-cloud", ["x"]);
+  expect(sh.slice(0, 2)).toEqual(["/bin/sh", "-c"]);
+  expect(sh[2]).toContain(`ulimit -t ${HUB_SB_CLOUD_LIMITS.cpuSeconds}`);
+  expect(sh.slice(3)).toEqual(["/opt/sb-cloud", "x"]);
+});
+
+test("the sandbox prefix is a JSON array of strings or nothing", () => {
+  expect(sbCloudSandboxPrefix("")).toEqual([]);
+  expect(sbCloudSandboxPrefix(undefined)).toEqual([]);
+  expect(sbCloudSandboxPrefix('["/usr/local/bin/sb-sandbox"]')).toEqual([
+    "/usr/local/bin/sb-sandbox",
+  ]);
+  for (const bad of ["bwrap --x", "[]", "[1]", '{"a":1}', '[""]']) {
+    expect(() => sbCloudSandboxPrefix(bad)).toThrow(/COCALC_SB_CLOUD_SANDBOX/);
+  }
+});
+
+test("a run gets the limits and exactly its environment", async () => {
+  const r = await spawnHubSbCloud({
+    binary: "/bin/sh",
+    args: ["-c", 'ulimit -t; ulimit -c; printf "%s\\n" "$X"'],
+    env: { PATH: "/usr/bin:/bin", X: "only-this" },
+    timeoutMs: 10_000,
+  });
+  expect(r.exit_code).toBe(0);
+  expect(r.stdout.trim().split("\n")).toEqual([
+    `${HUB_SB_CLOUD_LIMITS.cpuSeconds}`,
+    "0",
+    "only-this",
+  ]);
+});
+
+test("a run that times out is killed", async () => {
+  const started = Date.now();
+  const r = await spawnHubSbCloud({
+    binary: "/bin/sleep",
+    args: ["30"],
+    env: { PATH: "/usr/bin:/bin" },
+    timeoutMs: 300,
+  });
+  expect(r.exit_code).toBe(-1);
+  expect(Date.now() - started).toBeLessThan(10_000);
+});
+
+test("the operator's sandbox prefix wraps the binary", async () => {
+  const wrapper = join(dir, "sandbox");
+  writeFileSync(wrapper, '#!/bin/sh\necho SANDBOXED\nexec "$@"\n');
+  chmodSync(wrapper, 0o755);
+  process.env.COCALC_SB_CLOUD_SANDBOX = JSON.stringify([wrapper]);
+  const r = await spawnHubSbCloud({
+    binary: "/bin/echo",
+    args: ["ran"],
+    env: { PATH: "/usr/bin:/bin" },
+    timeoutMs: 10_000,
+  });
+  expect(r.stdout.trim().split("\n")).toEqual(["SANDBOXED", "ran"]);
+});
+
+test("the hub's own check runs sb-cloud --version, with a clear error", async () => {
+  const bin = join(dir, "sb-cloud");
+  writeFileSync(bin, '#!/bin/sh\necho "sb-cloud 0.4.2"\n');
+  chmodSync(bin, 0o755);
+  expect(await checkHubSbCloud(bin)).toEqual({
+    ok: true,
+    version: "sb-cloud 0.4.2",
+  });
+  expect(await checkHubSbCloud(join(dir, "missing"))).toMatchObject({
+    ok: false,
+    error: expect.stringMatching(/missing on the hub/),
+  });
+  // e.g. a binary for another architecture: it can't be executed
+  const foreign = join(dir, "foreign");
+  writeFileSync(foreign, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]));
+  chmodSync(foreign, 0o755);
+  expect(await checkHubSbCloud(foreign)).toMatchObject({
+    ok: false,
+    error: expect.stringMatching(/architecture/),
+  });
+  process.env.COCALC_SB_CLOUD_SANDBOX = "not json";
+  expect(await checkHubSbCloud(bin)).toMatchObject({
+    ok: false,
+    error: expect.stringMatching(/COCALC_SB_CLOUD_SANDBOX/),
+  });
+});

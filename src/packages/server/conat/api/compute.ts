@@ -10,6 +10,7 @@ import {
   cloudHomeInstance,
   sbCloudBinaryPath,
 } from "@cocalc/server/compute/cloud-home/lifecycle";
+import { assertNewCloudHomeVmAllowed } from "@cocalc/server/compute/cloud-home/health";
 import { cloudHomeStatuses } from "@cocalc/server/compute/cloud-home/status";
 import {
   CLOUD_HOME_PROVIDERS,
@@ -1455,7 +1456,10 @@ export async function createVm(
       throw new Error(
         `cloud /home isn't available for ${capabilities.label} VMs on this site`,
       );
-    } // Account deletion shreds an account's volumes on its home bay only (no
+    }
+    // retention ready (or an admin's override): see cloud-home/health.ts
+    await assertNewCloudHomeVmAllowed();
+    // Account deletion shreds an account's volumes on its home bay only (no
     // inter-bay fan-out yet), so cloud /home volumes are created only there.
     if ((await getAccountHomeBayId(accountId)) !== getConfiguredBayId()) {
       throw new Error(

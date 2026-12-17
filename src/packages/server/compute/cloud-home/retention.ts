@@ -14,9 +14,13 @@
 // exactly the volume's two prefixes, the volume's password, and the bay's
 // retention key (SBCLOUD_HUB_KEY_FILE, which signs the run's tombstones).
 //
-// - Secrets only in files of a private temporary directory (0700, files
-//   0600), removed after the run; never in argv. The process gets only the
-//   environment it needs, nothing of the hub's.
+// - Secrets only in files of a private directory on tmpfs (0700, files
+//   0600; hub-run.ts), removed after the run; never in argv. The process
+//   gets only the environment it needs, nothing of the hub's, runs with
+//   resource limits (and the operator's sandbox, if set), and dies with
+//   the hub.
+// - The volume is checked before each phase (mint, run): a volume shredded
+//   or being deleted meanwhile is not touched again.
 // - sb-cloud's output is never stored or logged: only fixed fields of its
 //   --json summary are read (repository_bytes, and an error class from the
 //   fixed list).
@@ -29,9 +33,7 @@
 //   default), and skipped, with a logged notice, while the pinned binary
 //   has no `forget` (sagebrush-agent #1131).
 
-import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
@@ -46,6 +48,7 @@ import {
   type MintedCloudHomeCredentials,
 } from "./credentials";
 import { ensureCloudHomeKey } from "./hub-keys";
+import { makeHubRunDir, spawnHubSbCloud } from "./hub-run";
 import { pinnedSbCloudBinary, sbCloudBinaryPath } from "./lifecycle";
 import { sanitizeSbCloudText, type CloudVolumeRole } from "./sb-cloud";
 import { sbCloudCredsFile } from "./vm-secrets";
@@ -61,7 +64,8 @@ export const RETENTION_RETRY_MS = 60 * 60_000;
 export const RETENTION_ERROR_RETRY_MS = 6 * 60 * 60_000;
 /** one run's time limit (a prune of a large volume lists and deletes a lot) */
 export const RETENTION_TIMEOUT_MS = 2 * 60 * 60_000;
-/** a claimed run that never finished (a crashed hub) is retried after this */
+/** a claimed run that never finished (a crashed hub) is retried after this
+ * (each volume is claimed just before its own run) */
 const RETENTION_CLAIM_MS = RETENTION_TIMEOUT_MS + 30 * 60_000;
 /** stdout beyond this is not read (the plan lists every snapshot) */
 const MAX_STDOUT_BYTES = 16 * 1024 * 1024;
@@ -201,65 +205,34 @@ export type RetentionRunner = (opts: {
   timeoutMs: number;
 }) => Promise<RetentionProcessResult>;
 
-/** Spawn sb-cloud with exactly `env`. stderr (human text, which may name
- * paths) is read and dropped; stdout is kept up to a bound, for the caller
- * to read fixed fields from, never to store. */
-export const spawnRetentionRunner: RetentionRunner = ({
-  binary,
-  args,
-  env,
-  timeoutMs,
-}) =>
-  new Promise((resolve) => {
-    let stdout = "";
-    let bytes = 0;
-    let overflow = false;
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(binary, args, {
-        env,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch {
-      resolve({ exit_code: -1, stdout: "" });
-      return;
-    }
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
-    child.stdout!.setEncoding("utf8");
-    child.stdout!.on("data", (chunk: string) => {
-      bytes += chunk.length;
-      if (bytes > MAX_STDOUT_BYTES) {
-        overflow = true;
-        return;
-      }
-      stdout += chunk;
-    });
-    child.stderr!.on("data", () => {});
-    child.on("error", () => {
-      clearTimeout(timer);
-      resolve({ exit_code: -1, stdout: "" });
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({
-        exit_code: code ?? -1,
-        stdout: overflow ? "" : stdout,
-      });
-    });
-  });
+/** Spawn sb-cloud on the hub with exactly `env` (hub-run.ts: wrapped with
+ * limits and the optional sandbox, killed with the hub). stderr (human
+ * text, which may name paths) is read and dropped; stdout is kept up to a
+ * bound, for the caller to read fixed fields from, never to store. */
+export const spawnRetentionRunner: RetentionRunner = (opts) =>
+  spawnHubSbCloud({ ...opts, maxStdoutBytes: MAX_STDOUT_BYTES });
 
-const supportCache = new Map<string, boolean>();
+// binary (path and sha256) -> supported, or when "unsupported" was seen
+const supportCache = new Map<string, true | number>();
 const unsupportedNoticeLogged = new Set<string>();
+/** an "unsupported" answer (which may be a transient failure to run the
+ * binary) is asked again after this */
+export const RETENTION_SUPPORT_RECHECK_MS = 10 * 60_000;
 
 /** Whether this binary has `forget` (sagebrush-agent #1131): `sb-cloud
- * forget --help` exits 0. Cached per binary (path and sha256). */
+ * forget --help` exits 0. A yes is cached per binary (path and sha256); a
+ * no only for RETENTION_SUPPORT_RECHECK_MS. */
 export async function sbCloudSupportsRetention(
   binary: { path: string; sha256: string },
   runner: RetentionRunner = spawnRetentionRunner,
+  now = Date.now(),
 ): Promise<boolean> {
   const key = `${binary.path}:${binary.sha256}`;
   const cached = supportCache.get(key);
-  if (cached != null) return cached;
+  if (cached === true) return true;
+  if (cached != null && now - cached < RETENTION_SUPPORT_RECHECK_MS) {
+    return false;
+  }
   const result = await runner({
     binary: binary.path,
     args: ["forget", "--help"],
@@ -267,7 +240,7 @@ export async function sbCloudSupportsRetention(
     timeoutMs: 30_000,
   });
   const supported = result.exit_code === 0;
-  supportCache.set(key, supported);
+  supportCache.set(key, supported ? true : now);
   return supported;
 }
 
@@ -328,8 +301,9 @@ export type RetentionSweepResult =
     }
   | { outcomes: Array<{ id: string } & RetentionOutcome> };
 
-/** Claim the volumes due for retention (ready, with a confirmed save, not
- * blocked) and run it on each, one at a time. */
+/** Run retention on the volumes due for it (ready, with a confirmed save,
+ * not blocked), one at a time, each claimed just before its own run (so a
+ * claim never waits behind other runs), at most `limit` per sweep. */
 export async function runCloudVolumeRetention(
   overrides: Partial<RetentionDeps> = {},
 ): Promise<RetentionSweepResult> {
@@ -358,27 +332,44 @@ export async function runCloudVolumeRetention(
     return { skipped: "unsupported" };
   }
   const hubKey = await deps.hubKey();
+  const outcomes: Array<{ id: string } & RetentionOutcome> = [];
+  for (let i = 0; i < deps.limit; i++) {
+    const volume = await claimNextRetention();
+    if (!volume) break;
+    const outcome = await retainOne(volume, { deps, config, binary, hubKey });
+    if (outcome == null) continue; // shredded or being deleted meanwhile
+    await recordRetentionOutcome(volume, outcome);
+    outcomes.push({ id: volume.id, ...outcome });
+  }
+  return { outcomes };
+}
+
+async function claimNextRetention(): Promise<RetentionVolume | undefined> {
   const { rows } = await getPool().query<RetentionVolume>(
     `UPDATE compute_cloud_volumes
-        SET retention_next_at=NOW() + ($2::int * interval '1 millisecond')
+        SET retention_next_at=NOW() + ($1::int * interval '1 millisecond')
       WHERE id IN (
         SELECT id FROM compute_cloud_volumes
          WHERE state='ready' AND password_encrypted IS NOT NULL
            AND head_generation IS NOT NULL AND retention_blocked IS NULL
            AND COALESCE(retention_next_at, 'epoch') <= NOW()
          ORDER BY retention_next_at NULLS FIRST
-         LIMIT $1 FOR UPDATE SKIP LOCKED)
+         LIMIT 1 FOR UPDATE SKIP LOCKED)
       RETURNING id, role, bucket, owning_bay_id,
                 COALESCE(vm_id, detached_from_vm_id) AS vm_id`,
-    [deps.limit, RETENTION_CLAIM_MS],
+    [RETENTION_CLAIM_MS],
   );
-  const outcomes: Array<{ id: string } & RetentionOutcome> = [];
-  for (const volume of rows) {
-    const outcome = await retainOne(volume, { deps, config, binary, hubKey });
-    await recordRetentionOutcome(volume, outcome);
-    outcomes.push({ id: volume.id, ...outcome });
-  }
-  return { outcomes };
+  return rows[0];
+}
+
+/** The volume may still be touched: not shredded, not being deleted. */
+async function volumeStillLive(id: string): Promise<boolean> {
+  const { rows } = await getPool().query(
+    `SELECT 1 FROM compute_cloud_volumes
+      WHERE id=$1 AND state='ready' AND password_encrypted IS NOT NULL`,
+    [id],
+  );
+  return rows.length > 0;
 }
 
 async function writeSecret(path: string, content: string): Promise<void> {
@@ -398,13 +389,15 @@ async function retainOne(
     binary: { path: string; sha256: string };
     hubKey: string;
   },
-): Promise<RetentionOutcome> {
+): Promise<RetentionOutcome | null> {
   let dir: string | undefined;
   let creds: MintedCloudHomeCredentials | undefined;
   const vm_id = volume.vm_id ?? "";
   try {
-    // mkdtemp: a new directory, mode 0700, owned by the hub's user
-    dir = await mkdtemp(join(tmpdir(), "cocalc-sb-cloud-retention-"));
+    // a shred (or deletion) since the claim: no credential is minted
+    if (!(await volumeStillLive(volume.id))) return null;
+    // a new directory, mode 0700, owned by the hub's user, on tmpfs
+    dir = await makeHubRunDir("retention");
     const env = sbCloudRetentionEnv({
       dir,
       bucket: volume.bucket,
@@ -433,6 +426,8 @@ async function retainOne(
       await getCloudVolumePassword(volume),
     );
     await writeSecret(env.SBCLOUD_HUB_KEY_FILE, hubKey);
+    // and again right before the run
+    if (!(await volumeStillLive(volume.id))) return null;
     const result = await deps.runner({
       binary: binary.path,
       args: sbCloudForgetArgs(volume),
@@ -441,6 +436,8 @@ async function retainOne(
     });
     return classifyRetentionResult(result);
   } catch (err) {
+    // e.g. the password is gone: shredded meanwhile, not a failure
+    if (!(await volumeStillLive(volume.id).catch(() => true))) return null;
     // the hub's own failure (mint, password, files): our text, sanitized
     logger.warn("cloud /home retention run could not start", {
       volume_id: volume.id,
