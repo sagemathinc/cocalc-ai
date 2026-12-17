@@ -32,7 +32,11 @@ export interface InterBayAccountFactsApi {
    * home bay that row names (null: no row here). Answered by any bay, not
    * only the home bay: after a deletion the directory entry is gone, so a
    * bay holding compute resources of an account homed elsewhere asks the
-   * bay it last knew as home and follows home_bay_id after a rehome. */
+   * bay it last knew as home and follows home_bay_id after a rehome.
+   * Inter-bay fabric only (bay.<id>.rpc.account-facts.v1, reachable only by
+   * bays): never exposed to browsers, projects or the hub API, since it
+   * answers about any account id. A caller believes deleted=true only from
+   * the bay whose row names itself as the home (cloud-home/account-sweep). */
   accountDeletionState(opts: {
     account_id: string;
   }): Promise<{ deleted: boolean; home_bay_id: string | null }>;

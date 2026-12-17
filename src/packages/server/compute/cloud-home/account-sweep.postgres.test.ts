@@ -394,6 +394,52 @@ describePostgres(
       expect((await volumeRow(vb)).password_encrypted).toBe("enc");
     });
 
+    test("only the authoritative home bay's deleted=true counts; ambiguity shreds nothing", async () => {
+      mockMulti = true;
+      // a bay whose row says deleted but names another home, which is live
+      const staleDeleted = await account({ home: "bay-1" });
+      // the chain ends at a bay without a row
+      const deadEnd = await account({ home: "bay-1" });
+      // no directory entry, no usable local chain: two bays claim the home
+      const twoHomes = randomUUID();
+      // the directory's home names another bay, which says deleted: that
+      // bay is not the home its own row names, so not believed
+      const directoryStale = await account({ home: "bay-1" });
+      const volumes = await Promise.all(
+        [staleDeleted, deadEnd, twoHomes, directoryStale].map((a) =>
+          volume(a, null),
+        ),
+      );
+      const deps: DeletedAccountSweepDeps = {
+        directoryHome: async (id) =>
+          id === staleDeleted || id === directoryStale ? "bay-1" : null,
+        bays: async () => ["bay-0", "bay-1", "bay-2"],
+        askBay: async (bay, id) => {
+          if (id === staleDeleted) {
+            return bay === "bay-1"
+              ? { deleted: true, home_bay_id: "bay-2" }
+              : { deleted: false, home_bay_id: "bay-2" };
+          }
+          if (id === deadEnd) {
+            return bay === "bay-1"
+              ? { deleted: true, home_bay_id: "bay-2" }
+              : { deleted: false, home_bay_id: null };
+          }
+          if (id === twoHomes) {
+            return { deleted: bay === "bay-2", home_bay_id: bay };
+          }
+          // directoryStale
+          return bay === "bay-1"
+            ? { deleted: true, home_bay_id: "bay-2" }
+            : { deleted: true, home_bay_id: "bay-1" };
+        },
+      };
+      expect(await sweepDeletedAccountCompute(deps)).toEqual([]);
+      for (const v of volumes) {
+        expect((await volumeRow(v)).password_encrypted).toBe("enc");
+      }
+    });
+
     test("remote checks per sweep are bounded, and single-bay sites ask nobody", async () => {
       const askBay = jest.fn(async () => ({
         deleted: false,

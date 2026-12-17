@@ -19,7 +19,9 @@
 //   bays what their accounts row says (account facts:
 //   accountDeletionState): the directory's home bay, following home_bay_id
 //   across rehomes; once the deletion removed the directory entry, the bay
-//   this bay's row names, then every bay. An account homed elsewhere is
+//   this bay's row names, then every bay. Only the authoritative home bay's
+//   deleted=true counts (remoteAccountDeleted); anything ambiguous is
+//   retried, never shredded. An account homed elsewhere is
 //   asked about at most hourly, so this can take up to an hour (plus the
 //   sweep's bounded batch) after the deletion.
 
@@ -239,11 +241,22 @@ async function sweepCandidates(): Promise<{
   };
 }
 
-/** Whether an account homed elsewhere is deleted. Only a bay's own
- * deleted=true counts (it is set only by the deletion, on the home bay, and
- * never cleared). Asks the directory's home bay, following home_bay_id
- * across rehomes; for an account the directory doesn't know (a deletion
- * removes its entry), the bay this bay's row names, then every bay. */
+/** Whether an account homed elsewhere is deleted. Only the account's
+ * authoritative home bay can say so: a bay whose own row names itself as
+ * the home (an answer's home_bay_id is the bay's own row, or the bay itself
+ * when the row names none) and says deleted=true (set only by the deletion,
+ * on the home bay, and never cleared). A deleted=true from a bay whose row
+ * names another home is not believed; that home is asked instead.
+ * - The directory knows the account: its home bay is asked, following
+ *   home_bay_id across rehomes.
+ * - It doesn't (a deletion removes the entry; there is no tombstone): the
+ *   chain from the home this bay's row names, then, if that ends nowhere,
+ *   every bay: deleted only if exactly one bay claims to be the home and
+ *   says deleted.
+ * Returns false when the home says the account is live, or no bay claims
+ * it; throws (retried after REMOTE_ACCOUNT_RETRY_MS, nothing shredded) on
+ * any failure, malformed answer, a chain that ends without a home, or
+ * contradictory claims. */
 async function remoteAccountDeleted(
   account_id: string,
   localHome: string | null,
@@ -251,29 +264,54 @@ async function remoteAccountDeleted(
 ): Promise<boolean> {
   const here = getConfiguredBayId();
   const asked = new Set<string>([here]);
+  const answers = new Map<string, AccountDeletionState>();
   const ask = async (bay: string): Promise<AccountDeletionState> => {
     asked.add(bay);
     const state = await deps.askBay(bay, account_id);
-    if (state?.deleted !== true && state?.deleted !== false)
+    if (
+      (state?.deleted !== true && state?.deleted !== false) ||
+      (state.home_bay_id != null && typeof state.home_bay_id !== "string")
+    ) {
       throw Error("invalid account state answer");
+    }
+    answers.set(bay, state);
     return state;
   };
-  const follow = async (start: string | null): Promise<boolean> => {
+  /** the home's answer at the end of the rehome chain from `start`:
+   * "none" if the chain ends at a bay without a row, or loops */
+  const follow = async (
+    start: string | null,
+  ): Promise<"deleted" | "live" | "none"> => {
     let bay = start;
     for (let hop = 0; hop < MAX_HOPS && bay && !asked.has(bay); hop++) {
       const state = await ask(bay);
-      if (state.deleted) return true;
-      bay = typeof state.home_bay_id === "string" ? state.home_bay_id : null;
+      const home = `${state.home_bay_id ?? ""}`.trim() || null;
+      if (home == null) return "none";
+      if (home === bay) return state.deleted ? "deleted" : "live";
+      bay = home;
     }
-    return false;
+    return "none";
   };
   const directory = await deps.directoryHome(account_id);
-  if (directory) return await follow(directory);
-  if (await follow(localHome)) return true;
-  for (const bay of (await deps.bays()).slice(0, MAX_BAYS)) {
-    if (!asked.has(bay) && (await ask(bay)).deleted) return true;
+  if (directory) {
+    const answer = await follow(directory);
+    if (answer === "none") {
+      throw Error("the directory's home bay chain ended without a home");
+    }
+    return answer === "deleted";
   }
-  return false;
+  const fromLocal = await follow(localHome);
+  if (fromLocal !== "none") return fromLocal === "deleted";
+  for (const bay of (await deps.bays()).slice(0, MAX_BAYS)) {
+    if (!asked.has(bay)) await ask(bay);
+  }
+  const claims = [...answers].filter(
+    ([bay, state]) => `${state.home_bay_id ?? ""}`.trim() === bay,
+  );
+  if (claims.length > 1) {
+    throw Error("more than one bay claims to be the account's home");
+  }
+  return claims.length === 1 && claims[0][1].deleted === true;
 }
 
 /** The worker's periodic sweep (see the top of this file). Returns the
