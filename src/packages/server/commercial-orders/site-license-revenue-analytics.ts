@@ -263,6 +263,9 @@ export async function getSiteLicenseRevenueAnalytics({
       payment.source_id,
     );
   }
+  // Legacy-compatible default: older dashboards sum every row as USD, so
+  // only USD rows are returned unless the caller explicitly asks for all.
+  const includeAllCurrencies = request.include_all_currencies === true;
   const rows: SiteLicenseRevenueAnalyticsRow[] = [...aggregates.entries()]
     .map(([key, value]) => {
       const [day, measure, currency] = key.split("\0") as [
@@ -278,6 +281,7 @@ export async function getSiteLicenseRevenueAnalytics({
         source_count: value.source_ids.size,
       };
     })
+    .filter(({ currency }) => includeAllCurrencies || currency === "usd")
     .sort((a, b) =>
       `${a.day}\0${a.measure}\0${a.currency}`.localeCompare(
         `${b.day}\0${b.measure}\0${b.currency}`,

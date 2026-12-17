@@ -15,6 +15,7 @@ import {
   revenueBreakdownOptions,
   siteLicenseAnalyticsTableRowExplanation,
   siteLicenseNonUsdSummary,
+  siteLicenseRevenueAnalyticsRequest,
 } from "./revenue-analytics-dashboard";
 
 describe("membership analytics breakdown choices", () => {
@@ -140,5 +141,17 @@ describe("membership analytics breakdown choices", () => {
     ).toBeInTheDocument();
     expect(screen.queryByTitle("Average running")).not.toBeInTheDocument();
     expect(screen.queryByTitle("Distinct used")).not.toBeInTheDocument();
+  });
+});
+
+describe("site-license revenue analytics request", () => {
+  it("opts in to rows in every currency (the server defaults to USD only)", () => {
+    expect(
+      siteLicenseRevenueAnalyticsRequest("2026-01-01", "2026-02-01"),
+    ).toMatchObject({
+      start: "2026-01-01",
+      end: "2026-02-01",
+      include_all_currencies: true,
+    });
   });
 });

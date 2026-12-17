@@ -53,6 +53,7 @@ import type {
 } from "@cocalc/conat/hub/api/commercial-orders";
 import type {
   CommercialCollectionState,
+  CommercialCurrency,
   CommercialEventSource,
   CommercialFulfillmentState,
   CommercialInvoice,
@@ -68,6 +69,7 @@ import type {
   CommercialWorkflowState,
 } from "@cocalc/util/commercial-orders";
 import { getDiagnosticAmounts } from "./diagnostic-amounts";
+import { assertCommercialCurrencyEnabled } from "./feature-flags";
 import { COMMERCIAL_ORDER_DOCUMENT_MAX_BYTES } from "@cocalc/util/commercial-orders";
 import { registerCommercialOrderBillingAccount } from "./billing-authority";
 import {
@@ -806,6 +808,9 @@ export async function createCommercialOrder(
       return await loadOrder(client, replay);
     }
     if (!opts.account_id) throw Error("account_id is required");
+    await assertCommercialCurrencyEnabled(
+      normalized.currency as CommercialCurrency,
+    );
     const id = randomUUID();
     const orderNumber = `AR-${new Date().getUTCFullYear()}-${id.slice(0, 8).toUpperCase()}`;
     await client.query(
@@ -1369,7 +1374,17 @@ async function applyCommercialOrderUpdate(
         );
       }
       if (changes.currency != null && changes.currency !== before.currency) {
+        // Older clients resend every field with a hardcoded "usd", so a
+        // currency change is only applied when the caller confirms it.
+        if (opts.currency_change_confirmed !== true) {
+          throw Error(
+            `this request would change the order currency from ${before.currency.toUpperCase()} to ${`${changes.currency}`.toUpperCase()}; reload the order and confirm the currency change (an outdated client may be resending a stale currency)`,
+          );
+        }
         assertCurrencyChangeAllowed(before);
+        await assertCommercialCurrencyEnabled(
+          changes.currency as CommercialCurrency,
+        );
       }
       if (approvedTermsChange && before.approved_at && !revision) {
         throw Error(

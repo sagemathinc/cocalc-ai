@@ -1029,6 +1029,55 @@ test("receivables revise previews approved-term reset and commits explicitly", a
   assert.equal(captured.source, "cli");
 });
 
+test("receivables update requires --change-currency to change the order currency", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "cocalc-ar-currency-"));
+  const toUsd = join(directory, "to-usd.json");
+  await writeFile(toUsd, JSON.stringify({ currency: "USD", po_number: "1" }));
+  const same = join(directory, "same.json");
+  await writeFile(same, JSON.stringify({ currency: "gbp", po_number: "2" }));
+  const calls: any[] = [];
+  const api = {
+    get: async () => order({ currency: "gbp", workflow_state: "draft" }),
+    update: async (opts: any) => {
+      calls.push(opts);
+      return order({ currency: opts.changes.currency, version: 8 });
+    },
+  };
+  const args = (file: string, ...extra: string[]) => [
+    "node",
+    "test",
+    "admin",
+    "receivables",
+    "update",
+    "AR-2026-000123",
+    "--file",
+    file,
+    "--reason",
+    "correct the currency",
+    "--expected-version",
+    "7",
+    "--commit",
+    ...extra,
+  ];
+
+  await assert.rejects(
+    setup(api).program.parseAsync(args(toUsd)),
+    /from GBP to USD requires --change-currency/,
+  );
+  assert.equal(calls.length, 0);
+
+  await setup(api).program.parseAsync(args(toUsd, "--change-currency"));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].changes.currency, "usd");
+  assert.equal(calls[0].currency_change_confirmed, true);
+
+  // Same currency: no flag needed and no confirmation is sent.
+  await setup(api).program.parseAsync(args(same));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].changes.currency, "gbp");
+  assert.equal(calls[1].currency_change_confirmed, undefined);
+});
+
 test("invoice reconcile uses server preview and never mutates by default", async () => {
   let reconcileCalls = 0;
   let previewArgs: any;

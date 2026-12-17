@@ -13,6 +13,13 @@ jest.mock("@cocalc/server/conat/api/purchases", () => ({
   getMembershipPackages: (...args: any[]) => mockGetMembershipPackages(...args),
 }));
 
+// The GBP rollout fence reads this site setting (see feature-flags.ts).
+const mockSettings = { commercial_receivables_gbp_enabled: true };
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  ...jest.requireActual("@cocalc/database/settings/server-settings"),
+  getServerSettings: async () => ({ ...mockSettings }),
+}));
+
 const describePglite =
   process.env.COCALC_TEST_USE_PGLITE === "1" ? describe : describe.skip;
 
@@ -703,6 +710,7 @@ describePglite("commercial order store", () => {
       expected_version: created.version,
       reason: "customer asked for USD",
       changes: { currency: "usd" },
+      currency_change_confirmed: true,
     });
     expect(usd.currency).toBe("usd");
     const gbp = await store.updateCommercialOrder({
@@ -711,6 +719,7 @@ describePglite("commercial order store", () => {
       expected_version: usd.version,
       reason: "customer confirmed GBP budget",
       changes: { currency: "gbp" },
+      currency_change_confirmed: true,
     });
     await expect(
       store.updateCommercialOrder({
@@ -719,6 +728,7 @@ describePglite("commercial order store", () => {
         expected_version: gbp.version,
         reason: "unsupported currency",
         changes: { currency: "eur" },
+        currency_change_confirmed: true,
       }),
     ).rejects.toThrow("support only these currencies: USD, GBP");
 
@@ -776,8 +786,127 @@ describePglite("commercial order store", () => {
         expected_version: partial.version,
         reason: "attempt to switch currency after payment",
         changes: { currency: "usd" },
+        currency_change_confirmed: true,
       }),
     ).rejects.toThrow("currency cannot change after a payment");
+  });
+
+  it("rejects an unconfirmed currency change, as sent by a stale client", async () => {
+    const draft = await store.createCommercialOrder(
+      request({ currency: "gbp", organization_name: "Stale Client College" }),
+    );
+    // An older order form resends every field with a hardcoded "usd".
+    await expect(
+      store.updateCommercialOrder({
+        account_id: actor,
+        id: draft.id,
+        expected_version: draft.version,
+        reason: "stale form edits the PO number",
+        changes: { currency: "usd", po_number: "PO-1" },
+      }),
+    ).rejects.toThrow(
+      "would change the order currency from GBP to USD; reload the order",
+    );
+    await expect(
+      store.reviseCommercialOrder({
+        account_id: actor,
+        id: draft.id,
+        expected_version: draft.version,
+        reason: "stale form revises the terms",
+        changes: { currency: "usd" },
+      }),
+    ).rejects.toThrow("would change the order currency from GBP to USD");
+    const unchanged = await store.getCommercialOrder(draft.id);
+    expect(unchanged.currency).toBe("gbp");
+    expect(unchanged.version).toBe(draft.version);
+
+    // Same currency needs no confirmation (GBP->GBP and USD->USD).
+    const sameGbp = await store.updateCommercialOrder({
+      account_id: actor,
+      id: draft.id,
+      expected_version: draft.version,
+      reason: "edit the PO number",
+      changes: { currency: "gbp", po_number: "PO-2" },
+    });
+    expect(sameGbp).toMatchObject({ currency: "gbp", po_number: "PO-2" });
+
+    // The explicit confirmation is still subject to the change guard.
+    const toUsd = await store.updateCommercialOrder({
+      account_id: actor,
+      id: draft.id,
+      expected_version: sameGbp.version,
+      reason: "customer asked for USD",
+      changes: { currency: "usd" },
+      currency_change_confirmed: true,
+    });
+    expect(toUsd.currency).toBe("usd");
+
+    const usdDraft = await store.createCommercialOrder(
+      request({ organization_name: "USD Stale Client College" }),
+    );
+    const usdUpdated = await store.updateCommercialOrder({
+      account_id: actor,
+      id: usdDraft.id,
+      expected_version: usdDraft.version,
+      reason: "old client edits a USD draft",
+      changes: { currency: "usd", po_number: "PO-USD" },
+    });
+    expect(usdUpdated).toMatchObject({ currency: "usd", po_number: "PO-USD" });
+  });
+
+  it("fences new GBP orders behind commercial_receivables_gbp_enabled", async () => {
+    const existing = await store.createCommercialOrder(
+      request({ currency: "gbp", organization_name: "Fenced GBP College" }),
+    );
+    const usdDraft = await store.createCommercialOrder(
+      request({ organization_name: "Fenced USD College" }),
+    );
+    mockSettings.commercial_receivables_gbp_enabled = false;
+    try {
+      await expect(
+        store.createCommercialOrder(
+          request({ currency: "gbp", organization_name: "Fenced GBP 2" }),
+        ),
+      ).rejects.toThrow(
+        "new GBP commercial orders are disabled: enable the site setting 'commercial_receivables_gbp_enabled'",
+      );
+      await expect(
+        store.updateCommercialOrder({
+          account_id: actor,
+          id: usdDraft.id,
+          expected_version: usdDraft.version,
+          reason: "switch to GBP while fenced",
+          changes: { currency: "gbp" },
+          currency_change_confirmed: true,
+        }),
+      ).rejects.toThrow("new GBP commercial orders are disabled");
+      // USD orders and existing GBP orders keep working while fenced.
+      await store.createCommercialOrder(
+        request({ organization_name: "Fenced USD College 2" }),
+      );
+      const read = await store.getCommercialOrder(existing.id);
+      expect(read.currency).toBe("gbp");
+      const edited = await store.updateCommercialOrder({
+        account_id: actor,
+        id: existing.id,
+        expected_version: existing.version,
+        reason: "edit an existing GBP draft while fenced",
+        changes: { po_number: "PO-GBP" },
+      });
+      expect(edited).toMatchObject({ currency: "gbp", po_number: "PO-GBP" });
+      // Moving an existing GBP order to USD is not fenced.
+      const toUsd = await store.updateCommercialOrder({
+        account_id: actor,
+        id: existing.id,
+        expected_version: edited.version,
+        reason: "customer switched to USD",
+        changes: { currency: "usd" },
+        currency_change_confirmed: true,
+      });
+      expect(toUsd.currency).toBe("usd");
+    } finally {
+      mockSettings.commercial_receivables_gbp_enabled = true;
+    }
   });
 
   it("supports bounded queue filtering", async () => {

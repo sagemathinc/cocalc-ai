@@ -1172,17 +1172,41 @@ describePglite("integrated CRM store", () => {
       `INSERT INTO commercial_invoices
          (id,commercial_order_id,amount_due,amount_paid,currency,status)
        VALUES($1,$2,1000,300,'gbp','open'),
-             ($3,$4,0,0,'usd','open')`,
+             ($3,$4,3900,1200,'usd','open')`,
       [randomUUID(), gbpOrderId, randomUUID(), orderId],
     );
     const metrics = await store.getCustomerMetrics({
       organization: organization.id,
       reason: "verify canonical payment metrics",
     });
-    expect(metrics.commercial_spend_by_year).toEqual({
+    expect(metrics.commercial_spend_by_year_by_currency).toEqual({
       "2026": { gbp: "300", usd: "1200" },
     });
-    expect(metrics.outstanding_receivables).toEqual({ gbp: "700" });
+    expect(metrics.outstanding_receivables_by_currency).toEqual({
+      gbp: "700",
+      usd: "2700",
+    });
+    // Legacy fields keep their pre-GBP shape, restricted to USD, so an older
+    // client still running during a rolling upgrade reads correct numbers.
+    expect(metrics.commercial_spend_by_year).toEqual({ "2026": "1200" });
+    expect(metrics.outstanding_receivables).toBe("2700");
+    expect(
+      Object.values(metrics.commercial_spend_by_year).reduce(
+        (sum, value) => sum + Number(value),
+        0,
+      ),
+    ).toBe(1200);
+    const summary = (
+      await store.listOrganizations({
+        account_id: actor,
+        reason: "verify per-currency receivables in the customer queue",
+      })
+    ).organizations.find(({ id }) => id === organization.id);
+    expect(summary).toMatchObject({
+      outstanding_receivables: "2700",
+      outstanding_receivables_by_currency: { gbp: "700", usd: "2700" },
+    });
+    expect(Number(summary?.outstanding_receivables)).toBe(2700);
     const customer = await store.getOrganization({
       organization: organization.customer_number,
       reason: "review customer 360 fixture",

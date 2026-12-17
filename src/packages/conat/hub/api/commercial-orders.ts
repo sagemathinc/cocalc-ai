@@ -184,6 +184,12 @@ export interface CommercialOrderUpdateRequest extends CommercialMutationRequest 
   >;
   items?: CommercialOrderItemInput[];
   contacts?: CommercialOrderContactInput[];
+  /**
+   * Must be true when changes.currency differs from the order's stored
+   * currency. Older clients resend the whole order with a hardcoded "usd", so
+   * an unconfirmed currency change is rejected instead of silently applied.
+   */
+  currency_change_confirmed?: boolean;
 }
 
 export type CommercialOrderRevisionRequest = CommercialOrderUpdateRequest;
@@ -594,6 +600,12 @@ export type SiteLicenseRevenueMeasure = "contracted" | "invoiced" | "collected";
 export interface SiteLicenseRevenueAnalyticsRequest extends CommercialReadRequest {
   start?: Date | string;
   end?: Date | string;
+  /**
+   * Without this flag only USD rows are returned, so older dashboards (which
+   * sum every row as USD) stay correct during a rolling upgrade. Clients that
+   * keep currencies apart set it to receive rows in every currency.
+   */
+  include_all_currencies?: boolean;
 }
 
 export interface SiteLicenseRevenueAnalyticsRow {

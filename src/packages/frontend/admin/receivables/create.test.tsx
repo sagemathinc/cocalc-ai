@@ -10,6 +10,7 @@ import { ReceivableOrderCreate } from "./create";
 import {
   commercialOrderInitialValues,
   prepareCommercialOrder,
+  prepareCommercialRevision,
 } from "./order-form";
 
 const createOrder = jest.fn();
@@ -140,6 +141,30 @@ describe("commercial order creation", () => {
         ]),
       }),
     );
+  });
+
+  it("confirms a currency change in a revision only when the currency changed", () => {
+    const values = commercialOrderInitialValues();
+    Object.assign(values, {
+      organization_name: "Example University",
+      agreed_subtotal: "3900.00",
+      agreed_total: "3900.00",
+      next_action: "Send invoice",
+      reason: "Correct the order",
+      currency: "gbp",
+    });
+    values.items[0].unit_amount = "3900.00";
+    values.items[0].subtotal = "3900.00";
+    values.contacts[0].name_snapshot = "Billing Contact";
+    values.contacts[0].email_snapshot = "billing@example.edu";
+
+    const unchanged = prepareCommercialRevision(values, { currency: "gbp" });
+    expect(unchanged.changes.currency).toBe("gbp");
+    expect(unchanged.currency_change_confirmed).toBeUndefined();
+
+    const changed = prepareCommercialRevision(values, { currency: "usd" });
+    expect(changed.changes.currency).toBe("gbp");
+    expect(changed.currency_change_confirmed).toBe(true);
   });
 
   it("previews and fresh-authenticates an explicit order submission", async () => {
