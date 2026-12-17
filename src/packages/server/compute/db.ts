@@ -499,9 +499,11 @@ export async function updateComputeVm(
     "effective_pricing_model",
     "funding_mode",
     "machine_type",
-    // only for a stopped cloud /home VM moving to another region
+    // only for a stopped cloud /home VM moving to another region or provider
+    "provider",
     "region",
     "zone",
+    "boot_disk_id",
     "boot_disk_gb",
     "cpu",
     "ram_gb",

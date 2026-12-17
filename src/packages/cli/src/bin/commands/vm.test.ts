@@ -943,6 +943,28 @@ describe("vm machine", () => {
     assert.equal(machineCalls[0]?.id_or_name, "build-vm");
     assert.equal(machineCalls[0]?.machine_type, "n2d-standard-8");
     assert.equal(typeof machineCalls[0]?.idempotency_key, "string");
+    // nothing else unless asked
+    assert.equal("region" in machineCalls[0], false);
+    assert.equal("provider" in machineCalls[0], false);
+  });
+
+  it("passes another provider and region through", async () => {
+    const { program, machineCalls } = harness();
+    await program.parseAsync([
+      "node",
+      "cocalc",
+      "vm",
+      "machine",
+      "build-vm",
+      "n3-A100x1",
+      "--provider",
+      "hyperstack",
+      "--region",
+      "CANADA-1",
+    ]);
+    assert.equal(machineCalls[0]?.machine_type, "n3-A100x1");
+    assert.equal(machineCalls[0]?.provider, "hyperstack");
+    assert.equal(machineCalls[0]?.region, "CANADA-1");
   });
 });
 

@@ -16,6 +16,7 @@ import {
 } from "@cocalc/util/compute-volume-funding";
 import { isValidUUID } from "@cocalc/util/misc";
 import { findManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
+import type { ManagedComputeProviderId } from "@cocalc/util/compute-vm-providers";
 import { registerVmPersonalFundingCommand } from "./vm-personal-funding";
 
 export type VmCommandDeps = {
@@ -1033,16 +1034,29 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
 
   vm.command("machine <vm> [machine_type]")
     .description("show or change the machine type of a stopped VM")
+    .option(
+      "--region <region>",
+      "move to this region (only a VM whose /home is in cloud storage)",
+    )
+    .option(
+      "--provider <provider>",
+      "move to this provider, e.g. runpod or hyperstack (only a VM whose /home is in cloud storage; give the new provider's machine type and region)",
+    )
     .action(
       async (
         idOrName: string,
         machineType: string | undefined,
-        _opts: unknown,
+        opts: { region?: string; provider?: string },
         command: Command,
       ) => {
         await withContext(command, "vm machine", async (ctx) => {
           const current = await getVmForContext(ctx, idOrName);
           if (!machineType) {
+            if (opts.region || opts.provider) {
+              throw new Error(
+                "give the machine type to change to with --region or --provider",
+              );
+            }
             return {
               id: current.id,
               name: current.name,
@@ -1054,6 +1068,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
           return await ctx.hub.compute.setVmMachineType({
             id_or_name: idOrName,
             machine_type: machineType,
+            ...(opts.region ? { region: opts.region } : {}),
+            ...(opts.provider
+              ? { provider: opts.provider as ManagedComputeProviderId }
+              : {}),
             idempotency_key: randomUUID(),
           });
         });

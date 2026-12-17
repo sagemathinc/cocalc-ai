@@ -15,7 +15,11 @@ import {
   providerComputeStatusWithPresence,
   providerComputeSshHost,
   providerInstanceIdIsProvisional,
+  providerInstanceNeverCreated,
   probeProviderComputeSpot,
+  inspectProviderComputeVm,
+  stopProviderComputeVm,
+  deleteProviderComputeVm,
 } from "./provider";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
 
@@ -312,6 +316,50 @@ describe("providerInstanceIdIsProvisional", () => {
         metadata: {},
       }),
     ).toBe(false);
+  });
+});
+
+describe("providerInstanceNeverCreated", () => {
+  const named = (provider: string, id: string) =>
+    ({
+      provider,
+      provider_instance_id: id,
+      metadata: { provider_instance_name: "cocalc-test-vm-abc" },
+    }) as any;
+
+  it("is the name still standing in for a provider-assigned id", () => {
+    expect(
+      providerInstanceNeverCreated(named("hyperstack", "cocalc-test-vm-abc")),
+    ).toBe(true);
+    expect(
+      providerInstanceNeverCreated(named("runpod", "cocalc-test-vm-abc")),
+    ).toBe(true);
+  });
+
+  it("(control) not for real ids, GCP names, or Nebius (provisional ids)", () => {
+    expect(providerInstanceNeverCreated(named("hyperstack", "424242"))).toBe(
+      false,
+    );
+    expect(providerInstanceNeverCreated(named("runpod", "podabc123"))).toBe(
+      false,
+    );
+    expect(
+      providerInstanceNeverCreated(named("gcp", "cocalc-test-vm-abc")),
+    ).toBe(false);
+    expect(
+      providerInstanceNeverCreated(named("nebius", "cocalc-test-vm-abc")),
+    ).toBe(false);
+  });
+
+  it("such a VM is missing, and has nothing to stop or delete, without asking the provider", async () => {
+    // (no Hyperstack API key is configured here: any provider call throws)
+    const vm = named("hyperstack", "cocalc-test-vm-abc");
+    await expect(inspectProviderComputeVm(vm)).resolves.toEqual({
+      status: "missing",
+      instance: undefined,
+    });
+    await expect(stopProviderComputeVm(vm)).resolves.toBeUndefined();
+    await expect(deleteProviderComputeVm(vm)).resolves.toBeUndefined();
   });
 });
 

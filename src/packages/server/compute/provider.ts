@@ -581,6 +581,28 @@ export function providerInstanceIdIsProvisional(
   );
 }
 
+/** No instance was ever created under the VM's current id: on a provider
+ * whose stop deletes the instance and whose instance ids are assigned by
+ * the provider (never the name CoCalc gives it), the id is still that name.
+ * This is a new VM, or a stopped cloud /home VM that moved to this
+ * provider. There is then nothing to inspect, stop or delete by id (a
+ * Hyperstack id must be a number); a create adopts an instance it made but
+ * did not record, by name. */
+export function providerInstanceNeverCreated(
+  vm: Pick<ComputeVmRow, "provider" | "provider_instance_id" | "metadata">,
+): boolean {
+  const { stopKeepsInstance, provisionalInstanceIds } =
+    getComputeProviderAdapter(vm.provider).capabilities;
+  const providerInstanceName = vm.metadata?.provider_instance_name;
+  return (
+    !stopKeepsInstance &&
+    !provisionalInstanceIds &&
+    typeof providerInstanceName === "string" &&
+    providerInstanceName.length > 0 &&
+    vm.provider_instance_id === providerInstanceName
+  );
+}
+
 export function runtimeFor(vm: ComputeVmRow): HostRuntime {
   return {
     provider: vm.provider,
@@ -945,6 +967,7 @@ Write-Output "rdp-ready"`;
 }
 
 export async function stopProviderComputeVm(vm: ComputeVmRow) {
+  if (providerInstanceNeverCreated(vm)) return;
   const { creds } = await context(vm.provider, vm.region);
   try {
     await getComputeProviderAdapter(vm.provider).cloud.stopHost(
@@ -1059,13 +1082,14 @@ export function managedVmHomeMountSshArgs(opts: {
 }
 
 export async function deleteProviderComputeVm(vm: ComputeVmRow) {
+  if (providerInstanceNeverCreated(vm)) return;
   const { creds } = await context(vm.provider, vm.region);
   const runtime = runtimeFor(vm);
   await getComputeProviderAdapter(vm.provider).deleteVm(runtime, creds);
 }
 
 export async function inspectProviderComputeVm(vm: ComputeVmRow) {
-  if (providerInstanceIdIsProvisional(vm)) {
+  if (providerInstanceIdIsProvisional(vm) || providerInstanceNeverCreated(vm)) {
     return { status: "missing" as const, instance: undefined };
   }
   const { config, creds } = await context(vm.provider, vm.region);

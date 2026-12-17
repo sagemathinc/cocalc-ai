@@ -523,6 +523,10 @@ export interface ComputeApi
     /** another region: only for a stopped VM whose /home is in cloud
      * storage (nothing of it is tied to a location) */
     region?: string;
+    /** another provider: only for such a VM, and only among the providers
+     * that offer cloud /home on this site; machine_type and region are then
+     * the new provider's */
+    provider?: ManagedComputeProviderId;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
   setVmPricingModel: (opts: {

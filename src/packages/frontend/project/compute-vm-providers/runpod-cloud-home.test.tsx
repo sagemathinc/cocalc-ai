@@ -178,3 +178,124 @@ describe("changing the machine of a stopped cloud /home RunPod VM", () => {
     ).toBeDisabled();
   });
 });
+
+// With cloud /home on more than one provider, such a VM can also move to
+// another provider (owner decision, Dec 16 2026).
+const hyperstackCatalog: any = {
+  provider: "hyperstack",
+  entries: [
+    { kind: "regions", scope: "global", payload: [{ name: "CANADA-1" }] },
+    {
+      kind: "machines",
+      scope: "global",
+      payload: [
+        {
+          name: "n3-A100x1",
+          region: "CANADA-1",
+          cpu: 28,
+          ram_gb: 120,
+          disk_gb: 100,
+          ephemeral_gb: 0,
+          gpu_type: "A100-80G-PCIe",
+          gpu_count: 1,
+          stock: "25+",
+          in_stock: true,
+          customer_usd_per_hour: 1.76,
+        },
+      ],
+    },
+    {
+      kind: "volume_price",
+      scope: "global",
+      payload: { customer_usd_per_gb_hour: 0.0001 },
+    },
+  ],
+};
+
+const twoProviderCatalog = (): ComputeCatalog => ({
+  ...baseCatalog,
+  providers: ["runpod" as any, "hyperstack" as any, ...baseCatalog.providers],
+  provider_catalogs: {
+    ...(baseCatalog.provider_catalogs ?? {}),
+    runpod: hostCatalog,
+    hyperstack: hyperstackCatalog,
+  } as any,
+  cloud_home_providers: ["runpod" as any, "hyperstack" as any],
+});
+
+describe("changing the provider of a stopped cloud /home VM", () => {
+  it("lists every cloud /home provider's machines, each with its provider, and saves provider and region", async () => {
+    const onSave = jest.fn(async () => {});
+    render(
+      <VmMachineTypeModal
+        vm={vm({ temporary_home: true, cloud_home: true })}
+        catalog={twoProviderCatalog()}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={onSave}
+      />,
+    );
+    expect(
+      screen.getByText("Any RunPod or Hyperstack machine, in any region"),
+    ).toBeInTheDocument();
+    openMachines();
+    const options = await screen.findAllByRole("option");
+    const titles = options.map((o) => o.getAttribute("title") ?? "");
+    expect(titles.some((t) => /^RunPod EU-RO-1: /.test(t))).toBe(true);
+    expect(titles.some((t) => /^RunPod US-TX-3: /.test(t))).toBe(true);
+    expect(titles.some((t) => /^Hyperstack CANADA-1: n3-A100x1/.test(t))).toBe(
+      true,
+    );
+    fireEvent.click(
+      document.querySelector(
+        '.ant-select-item-option[title^="Hyperstack CANADA-1: n3-A100x1"]',
+      ) as HTMLElement,
+    );
+    const change = screen.getByRole("button", { name: "Change machine type" });
+    expect(change).toBeEnabled();
+    await userEvent.click(change);
+    expect(onSave).toHaveBeenCalledWith("n3-A100x1", "CANADA-1", "hyperstack");
+  });
+
+  it("another machine of the same provider is saved without a provider", async () => {
+    const onSave = jest.fn(async () => {});
+    render(
+      <VmMachineTypeModal
+        vm={vm({ temporary_home: true, cloud_home: true })}
+        catalog={twoProviderCatalog()}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={onSave}
+      />,
+    );
+    openMachines();
+    await screen.findAllByRole("option");
+    fireEvent.click(
+      document.querySelector(
+        '.ant-select-item-option[title^="RunPod US-TX-3: "]',
+      ) as HTMLElement,
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "Change machine type" }),
+    );
+    expect(onSave).toHaveBeenCalledWith("l4-x1", "US-TX-3");
+    expect((onSave.mock.calls[0] as any[]).length).toBe(2);
+  });
+
+  it("(control) a VM without cloud /home stays with its provider and region", async () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm({ temporary_home: true })}
+        catalog={twoProviderCatalog()}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    expect(screen.getByText("This VM remains in EU-RO-1")).toBeInTheDocument();
+    openMachines();
+    const options = await screen.findAllByRole("option");
+    const titles = options.map((o) => o.getAttribute("title") ?? "");
+    expect(titles.some((t) => /Hyperstack|A100|US-TX-3/.test(t))).toBe(false);
+  });
+});

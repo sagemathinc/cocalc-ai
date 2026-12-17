@@ -1,0 +1,407 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// A stopped VM whose /home is in cloud storage can move to another provider
+// that offers cloud /home on the site (RunPod <-> Hyperstack), through the
+// real setVmMachineType entry point. Everything of the old provider is
+// dropped from the row; everything provider-neutral is kept.
+
+const STOP = "stop after the write";
+const updateComputeVm = jest.fn(async (..._a: any[]) => {
+  throw new Error(STOP);
+});
+const appendComputeEvent = jest.fn(async (..._a: any[]) => undefined);
+const admission = jest.fn(async (..._a: any[]) => undefined);
+let ownedVm: any;
+let cloudHomeConfigured = true;
+
+jest.mock("@cocalc/server/compute/providers/hyperstack-catalog", () => ({
+  ...jest.requireActual("@cocalc/server/compute/providers/hyperstack-catalog"),
+  loadHyperstackMachines: async () => [
+    {
+      name: "n3-RTX-A6000x1",
+      region: "CANADA-1",
+      cpu: 28,
+      ram_gb: 58,
+      gpu_type: "RTX-A6000",
+      gpu_count: 1,
+      disk_gb: 100,
+      ephemeral_gb: 750,
+      in_stock: true,
+    },
+  ],
+}));
+jest.mock("@cocalc/server/compute/providers/runpod-catalog", () => ({
+  ...jest.requireActual("@cocalc/server/compute/providers/runpod-catalog"),
+  loadRunpodMachines: async () => [
+    {
+      name: "l4-x1",
+      region: "US-TX-3",
+      cpu: 12,
+      ram_gb: 50,
+      gpu_type: "L4",
+      gpu_count: 1,
+      disk_gb: 40,
+      in_stock: true,
+      runpod: { gpu_id: "NVIDIA L4", gpu_count: 1 },
+    },
+  ],
+}));
+jest.mock("@cocalc/server/compute/cloud-home/config", () => ({
+  ...jest.requireActual("@cocalc/server/compute/cloud-home/config"),
+  getCloudHomeConfig: async () =>
+    cloudHomeConfigured ? { bucket: "test" } : undefined,
+}));
+jest.mock("node:fs/promises", () => ({
+  ...jest.requireActual("node:fs/promises"),
+  access: async () => undefined,
+}));
+jest.mock("@cocalc/server/compute/config", () => ({
+  ...jest.requireActual("@cocalc/server/compute/config"),
+  getComputeVmConfig: async () => ({
+    max_ttl_minutes: 1440,
+    max_boot_disk_gb: 1000,
+    max_active_per_account: 10,
+    max_active_total: 100,
+    environment: "test",
+    staging_legacy_provider: false,
+  }),
+}));
+jest.mock("@cocalc/server/project-host/admission", () => ({
+  ...jest.requireActual("@cocalc/server/project-host/admission"),
+  assertDedicatedHostAdmissionForAccount: (...a: any[]) => admission(...a),
+}));
+jest.mock("@cocalc/server/accounts/is-admin", () => ({
+  __esModule: true,
+  default: async () => false,
+}));
+jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
+  ...jest.requireActual("@cocalc/server/compute/owner-resource-mutation"),
+  routeComputeOwnerMutation: async () => undefined,
+  requireComputeOwnerFreshAuth: async () => undefined,
+}));
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: async () => ({}),
+}));
+jest.mock("@cocalc/database/pool", () => ({
+  __esModule: true,
+  default: () => ({ query: async () => ({ rows: [{ count: "0" }] }) }),
+}));
+jest.mock("@cocalc/server/project-host/spend", () => ({
+  ...jest.requireActual("@cocalc/server/project-host/spend"),
+  estimateDedicatedHostRate: async (input: any) => {
+    const usd = input.provider === "hyperstack" ? "1.100000" : "0.440000";
+    return {
+      hourly_cost_usd: usd,
+      pricing_snapshot: {
+        version: 1,
+        billing_state: input.billing_state,
+        hourly_cost_usd: usd,
+        components: [
+          {
+            key: "gpu",
+            label: input.provider,
+            hourly_cost_usd: usd,
+            billing_states: ["running"],
+          },
+        ],
+        configuration: {},
+      },
+    };
+  },
+}));
+jest.mock("@cocalc/server/compute/db", () => ({
+  ...jest.requireActual("@cocalc/server/compute/db"),
+  updateComputeVm: (...a: any[]) => updateComputeVm(...a),
+  resolveOwnedComputeVm: async () => ownedVm,
+  appendComputeEvent: (...a: any[]) => appendComputeEvent(...a),
+}));
+
+import { setVmMachineType } from "./compute";
+
+const ACCOUNT = "22222222-2222-4222-8222-222222222222";
+const VM_ID = "11111111-1111-4111-8111-111111111111";
+
+const CLOUD_HOME = { temporary_home: true, cloud_home: true };
+
+function stoppedVm(overrides: any = {}) {
+  return {
+    id: VM_ID,
+    name: "gpu-box",
+    owner_account_id: ACCOUNT,
+    project_id: null,
+    provider: "runpod",
+    region: "EU-RO-1",
+    zone: null,
+    machine_type: "rtx-a4000-x1",
+    architecture: "x86_64",
+    provider_spec: { runpod: { gpu_id: "NVIDIA RTX A4000", gpu_count: 1 } },
+    cpu: 8,
+    ram_gb: 31,
+    gpu_type: "RTX A4000",
+    gpu_count: 1,
+    boot_disk_gb: 40,
+    boot_disk_id: "cocalc-test-vm-111111111111411181111111-boot",
+    home_volume_id: null,
+    provider_instance_id: "podabc123",
+    public_ip: null,
+    public_ssh_port: null,
+    public_hostname: "vm-1.example",
+    operating_system: "linux",
+    operating_system_version: "ubuntu-24.04",
+    funding_mode: "account-prepaid",
+    state: "stopped",
+    desired_state: "stopped",
+    desired_pricing_model: "on_demand",
+    effective_pricing_model: "on_demand",
+    expires_at: null,
+    error: "No capacity for rtx-a4000-x1 in EU-RO-1",
+    metadata: {
+      ...CLOUD_HOME,
+      provider_instance_name: "cocalc-test-vm-111111111111411181111111",
+      ssh_public_keys: ["ssh-ed25519 AAAA owner"],
+      project_ssh_public_keys: [],
+      configure_project_ssh: false,
+      runtime: { private_ip: "10.0.0.2", diskIds: { boot: "old" } },
+      provider_observation: {
+        state: "stopped",
+        incomplete_stop_attempts: 0,
+      },
+      provision_failures: { count: 2 },
+      billing: {
+        funding_mode: "account-prepaid",
+        enforcement: { state: "ok" },
+      },
+    },
+    ...overrides,
+  };
+}
+
+const request = (overrides: any = {}) =>
+  ({
+    account_id: ACCOUNT,
+    id_or_name: VM_ID,
+    machine_type: "n3-RTX-A6000x1",
+    region: "CANADA-1",
+    provider: "hyperstack",
+    idempotency_key: "move-1",
+    ...overrides,
+  }) as any;
+
+describe("a stopped cloud /home VM moving to another provider", () => {
+  beforeEach(() => {
+    updateComputeVm.mockClear();
+    appendComputeEvent.mockClear();
+    admission.mockClear();
+    cloudHomeConfigured = true;
+  });
+
+  it("RunPod -> Hyperstack: the new provider's machine, and nothing of RunPod", async () => {
+    ownedVm = stoppedVm();
+    await expect(setVmMachineType(request())).rejects.toThrow(STOP);
+    expect(updateComputeVm).toHaveBeenCalledTimes(1);
+    const [id, patch] = updateComputeVm.mock.calls[0] as any;
+    expect(id).toBe(VM_ID);
+    expect(patch).toMatchObject({
+      provider: "hyperstack",
+      region: "CANADA-1",
+      zone: null,
+      machine_type: "n3-RTX-A6000x1",
+      cpu: 28,
+      ram_gb: 58,
+      gpu_type: "RTX-A6000",
+      gpu_count: 1,
+      // Hyperstack's boot disk is the flavor's
+      boot_disk_gb: 100,
+      provider_spec: {
+        ephemeral_gb: 750,
+        operating_system: "linux",
+        operating_system_version: "ubuntu-24.04",
+      },
+      public_ip: null,
+      public_ssh_port: null,
+      public_address_id: null,
+      observed_bootstrap_revision: null,
+      error: null,
+      on_demand_hourly_price: "1.100000",
+    });
+    expect(patch.provider_spec.runpod).toBeUndefined();
+    // named again within Hyperstack's name limit; the id is the name until
+    // Hyperstack creates the first instance
+    expect(patch.provider_instance_id).toBe(
+      patch.metadata.provider_instance_name,
+    );
+    expect(patch.provider_instance_id.length).toBeLessThanOrEqual(50);
+    expect(patch.provider_instance_id).not.toBe("podabc123");
+    expect(patch.boot_disk_id).toBe(`${patch.provider_instance_id}-boot`);
+    // the old provider's instance state is gone
+    expect(patch.metadata.runtime).toBeUndefined();
+    expect(patch.metadata.provider_observation).toBeUndefined();
+    expect(patch.metadata.provision_failures).toBeUndefined();
+    // provider-neutral state is kept
+    expect(patch.metadata).toMatchObject({
+      ...CLOUD_HOME,
+      ssh_public_keys: ["ssh-ed25519 AAAA owner"],
+      configure_project_ssh: false,
+      machine: { cpu: 28, ram_gb: 58 },
+    });
+    expect(patch.metadata.billing).toMatchObject({
+      funding_mode: "account-prepaid",
+      enforcement: { state: "ok" },
+      spot_supported: false,
+    });
+    expect(
+      patch.metadata.billing.running_rates.on_demand.pricing_snapshot
+        .components[0].label,
+    ).toBe("hyperstack");
+    // admission is checked for the new provider
+    expect(admission).toHaveBeenCalledWith(
+      expect.objectContaining({ machine_cloud: "hyperstack" }),
+    );
+  });
+
+  it("Hyperstack -> RunPod", async () => {
+    ownedVm = stoppedVm({
+      provider: "hyperstack",
+      region: "CANADA-1",
+      machine_type: "n3-RTX-A6000x1",
+      provider_spec: { ephemeral_gb: 750 },
+      provider_instance_id: "424242",
+      boot_disk_gb: 100,
+    });
+    await expect(
+      setVmMachineType(
+        request({
+          provider: "runpod",
+          region: "US-TX-3",
+          machine_type: "l4-x1",
+        }),
+      ),
+    ).rejects.toThrow(STOP);
+    const patch = (updateComputeVm.mock.calls[0] as any)[1];
+    expect(patch).toMatchObject({
+      provider: "runpod",
+      region: "US-TX-3",
+      zone: null,
+      machine_type: "l4-x1",
+      boot_disk_gb: 40,
+      provider_spec: { runpod: { gpu_id: "NVIDIA L4", gpu_count: 1 } },
+      on_demand_hourly_price: "0.440000",
+    });
+    expect(patch.provider_spec.ephemeral_gb).toBeUndefined();
+    expect(patch.provider_instance_id).not.toBe("424242");
+    expect(patch.provider_instance_id).toBe(
+      patch.metadata.provider_instance_name,
+    );
+    expect(patch.metadata.runtime).toBeUndefined();
+  });
+
+  it("records the move in the VM's event log", async () => {
+    ownedVm = stoppedVm();
+    updateComputeVm.mockImplementationOnce(async (_id: string, patch: any) => ({
+      ...ownedVm,
+      ...patch,
+    }));
+    await setVmMachineType(request()).catch(() => undefined);
+    expect(appendComputeEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "machine-type-change",
+        details: expect.objectContaining({
+          from: "rtx-a4000-x1",
+          to: "n3-RTX-A6000x1",
+          from_region: "EU-RO-1",
+          to_region: "CANADA-1",
+          from_provider: "runpod",
+          to_provider: "hyperstack",
+        }),
+      }),
+    );
+  });
+
+  it("is refused for a running VM", async () => {
+    ownedVm = stoppedVm({ state: "running", desired_state: "running" });
+    await expect(setVmMachineType(request())).rejects.toThrow(
+      "stop the VM before changing its machine type",
+    );
+    ownedVm = stoppedVm({ desired_state: "running" });
+    await expect(setVmMachineType(request())).rejects.toThrow(
+      "stop the VM before changing its machine type",
+    );
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("is refused for a VM with a /home volume", async () => {
+    ownedVm = stoppedVm({ home_volume_id: "vol-1" });
+    await expect(setVmMachineType(request())).rejects.toThrow(
+      "only a VM whose /home is in cloud storage can move to another provider",
+    );
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("is refused for a VM without cloud /home", async () => {
+    ownedVm = stoppedVm({ metadata: { temporary_home: true } });
+    await expect(setVmMachineType(request())).rejects.toThrow(
+      "only a VM whose /home is in cloud storage can move to another provider",
+    );
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("is refused to or from a provider without cloud /home", async () => {
+    ownedVm = stoppedVm();
+    for (const provider of ["gcp", "nebius"]) {
+      await expect(
+        setVmMachineType(request({ provider, region: "us-east1" })),
+      ).rejects.toThrow(/cloud \/home isn't available for (GCP|Nebius) VMs/);
+    }
+    ownedVm = stoppedVm({ provider: "nebius", region: "eu-north1" });
+    await expect(setVmMachineType(request())).rejects.toThrow(
+      "only a VM whose /home is in cloud storage can move to another provider",
+    );
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("is refused when the site has no cloud /home", async () => {
+    cloudHomeConfigured = false;
+    ownedVm = stoppedVm();
+    await expect(setVmMachineType(request())).rejects.toThrow(
+      "cloud /home isn't available on this site",
+    );
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("is refused for an unknown provider", async () => {
+    ownedVm = stoppedVm();
+    await expect(
+      setVmMachineType(request({ provider: "aws" })),
+    ).rejects.toThrow("unknown managed compute provider 'aws'");
+  });
+
+  it("needs the machine in the new provider's region", async () => {
+    ownedVm = stoppedVm();
+    await expect(
+      setVmMachineType(request({ machine_type: "l4-x1" })),
+    ).rejects.toThrow("machine 'l4-x1' is not available in CANADA-1");
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("(control) a machine change on the same provider keeps the instance name", async () => {
+    ownedVm = stoppedVm();
+    await expect(
+      setVmMachineType(
+        request({
+          provider: "runpod",
+          region: "US-TX-3",
+          machine_type: "l4-x1",
+        }),
+      ),
+    ).rejects.toThrow(STOP);
+    const patch = (updateComputeVm.mock.calls[0] as any)[1];
+    expect(patch.provider).toBeUndefined();
+    expect(patch.provider_instance_id).toBeUndefined();
+    expect(patch.boot_disk_id).toBeUndefined();
+    expect(patch.metadata.runtime).toEqual(ownedVm.metadata.runtime);
+    expect(admission).not.toHaveBeenCalled();
+  });
+});

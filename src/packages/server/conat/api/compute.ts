@@ -3306,6 +3306,73 @@ export function stoppedVmMayMoveRegion(
   );
 }
 
+/** Such a VM may also move to another provider that offers cloud /home on
+ * this site (owner decision, Dec 16 2026: any machine on any provider). */
+async function assertStoppedVmMayMoveProvider(
+  vm: Pick<ComputeVmRow, "provider" | "home_volume_id" | "metadata">,
+  provider: ManagedComputeProviderId,
+): Promise<void> {
+  if (!stoppedVmMayMoveRegion(vm)) {
+    throw new Error(
+      "only a VM whose /home is in cloud storage can move to another provider",
+    );
+  }
+  const capabilities = getManagedComputeProviderCapabilities(provider);
+  if (
+    !CLOUD_HOME_PROVIDERS.includes(provider) ||
+    capabilities.stoppedVmKeepsBootDisk
+  ) {
+    throw new Error(
+      `cloud /home isn't available for ${capabilities.label} VMs, so this VM can't move there`,
+    );
+  }
+  if (!(await cloudHomeAvailable())) {
+    throw new Error("cloud /home isn't available on this site");
+  }
+}
+
+/** The row changes (besides machine, location and rates) when a stopped
+ * cloud /home VM moves to another provider. Everything that belongs to the
+ * old provider goes: the instance's id and name (named again within the new
+ * provider's name length; the id is the name until the new provider's first
+ * instance gets its own id, see providerInstanceNeverCreated), the boot disk
+ * name, any address left over, the last instance's runtime and the
+ * provider's observations of it, and the count of failed starts there. The
+ * error of the last start (e.g. no capacity there) no longer applies.
+ * Everything else is provider-neutral and kept: cloud /home and its volumes,
+ * SSH keys and project access, the hostname, billing and funding, the
+ * schedule. The next start begins a new instance generation, so it gets a
+ * new SSH host key pin; the per-VM SSH identity is the VM's, not the
+ * provider's. */
+export function stoppedVmProviderChangeUpdates(
+  vm: Pick<ComputeVmRow, "id" | "metadata">,
+  provider: ManagedComputeProviderId,
+  environment: Awaited<ReturnType<typeof getComputeVmConfig>>["environment"],
+): Partial<ComputeVmRow> & { metadata: Record<string, any> } {
+  const name = managedComputeVmProviderName(
+    vm.id,
+    environment,
+    getManagedComputeProviderCapabilities(provider).maxResourceNameLength,
+  );
+  const {
+    runtime: _runtime,
+    provider_observation: _observation,
+    provision_failures: _failures,
+    ...metadata
+  } = vm.metadata ?? {};
+  return {
+    provider,
+    provider_instance_id: name,
+    boot_disk_id: `${name}-boot`,
+    public_ip: null,
+    public_ssh_port: null,
+    public_address_id: null,
+    observed_bootstrap_revision: null,
+    error: null,
+    metadata: { ...metadata, provider_instance_name: name },
+  };
+}
+
 async function setVmMachineTypeLocal(opts: {
   account_id?: string;
   browser_id?: string;
@@ -3313,6 +3380,7 @@ async function setVmMachineTypeLocal(opts: {
   id_or_name: string;
   machine_type: string;
   region?: string;
+  provider?: ManagedComputeProviderId;
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
@@ -3323,8 +3391,18 @@ async function setVmMachineTypeLocal(opts: {
   if (vm.state !== "stopped" || vm.desired_state !== "stopped") {
     throw new Error("stop the VM before changing its machine type");
   }
+  const requestedProvider = `${opts.provider ?? ""}`.trim();
+  if (requestedProvider && !isManagedComputeProviderId(requestedProvider)) {
+    throw new Error(`unknown managed compute provider '${requestedProvider}'`);
+  }
+  const provider: ManagedComputeProviderId =
+    (requestedProvider as ManagedComputeProviderId) || vm.provider;
+  const switching = provider !== vm.provider;
+  if (switching) {
+    await assertStoppedVmMayMoveProvider(vm, provider);
+  }
   const region = `${opts.region ?? ""}`.trim() || vm.region;
-  const moving = region !== vm.region;
+  const moving = switching || region !== vm.region;
   if (moving && !stoppedVmMayMoveRegion(vm)) {
     throw new Error(
       "only a VM whose /home is in cloud storage can move to another region",
@@ -3334,23 +3412,25 @@ async function setVmMachineTypeLocal(opts: {
     return await publicVm(vm);
   }
   assertStoppedVmChangeSupported(vm.provider, "machine type");
+  if (switching) assertStoppedVmChangeSupported(provider, "machine type");
   const machine = await getComputeMachine({
     account_id: accountId,
-    provider: vm.provider,
+    provider,
     region,
     zone: moving ? undefined : (vm.zone ?? undefined),
     machine_type: opts.machine_type,
     // Nebius reuses preset names across GPU platforms. Machine edits must stay
     // on the VM's existing GPU platform, which is already enforced below.
-    provider_platform:
-      `${vm.provider_spec?.platform ?? ""}`.trim() || undefined,
+    provider_platform: switching
+      ? undefined
+      : `${vm.provider_spec?.platform ?? ""}`.trim() || undefined,
   });
   if (machine.architecture !== vm.architecture) {
     throw new Error(
       `machine '${machine.machine_type}' has architecture ${machine.architecture}, not ${vm.architecture}`,
     );
   }
-  const capabilities = getManagedComputeProviderCapabilities(vm.provider);
+  const capabilities = getManagedComputeProviderCapabilities(provider);
   // A provider whose stopped VMs have no instance can take any machine in
   // the VM's region; others keep the GPU configuration.
   if (
@@ -3363,7 +3443,7 @@ async function setVmMachineTypeLocal(opts: {
     );
   }
   if (
-    !COMPUTE_MACHINE_CATALOGS[vm.provider].supportsMachineType(
+    !COMPUTE_MACHINE_CATALOGS[provider].supportsMachineType(
       machine.machine_type,
     ) ||
     (machine.ram_gb < 8 && machine.machine_type !== "t2a-standard-1")
@@ -3375,7 +3455,7 @@ async function setVmMachineTypeLocal(opts: {
   const minimumBootDiskGb =
     vm.operating_system === "windows"
       ? 50
-      : COMPUTE_MACHINE_CATALOGS[vm.provider].minimumBootDiskGbForMachineChange(
+      : COMPUTE_MACHINE_CATALOGS[provider].minimumBootDiskGbForMachineChange(
           machine,
         );
   // a machine-fixed boot disk follows the machine
@@ -3390,16 +3470,16 @@ async function setVmMachineTypeLocal(opts: {
       `the existing ${vm.boot_disk_gb} GB boot disk is too small for ${machine.machine_type}; ${minimumBootDiskGb} GB is required`,
     );
   }
-  const spotSupported = computeMachineSupportsSpot(vm.provider, machine);
+  const spotSupported = computeMachineSupportsSpot(provider, machine);
   if (vm.desired_pricing_model === "spot" && !spotSupported) {
     throw new Error(
-      !getManagedComputeProviderCapabilities(vm.provider).supportsSpot
+      !getManagedComputeProviderCapabilities(provider).supportsSpot
         ? NEBIUS_SPOT_UNAVAILABLE_MESSAGE
-        : `${getManagedComputeProviderCapabilities(vm.provider).label} machine '${machine.machine_type}' does not support Spot capacity`,
+        : `${getManagedComputeProviderCapabilities(provider).label} machine '${machine.machine_type}' does not support Spot capacity`,
     );
   }
   const rateInput = {
-    provider: vm.provider,
+    provider,
     region,
     zone: moving ? null : vm.zone,
     machine_type: machine.machine_type,
@@ -3407,7 +3487,7 @@ async function setVmMachineTypeLocal(opts: {
     gpu_type: machine.gpu_type ?? undefined,
     gpu_count: machine.gpu_count,
     disk_gb: bootDiskGb,
-    disk_type: defaultComputeVolumeDiskType(vm.provider),
+    disk_type: defaultComputeVolumeDiskType(provider),
     operating_system: vm.operating_system,
   } as const;
   const [customerSpotRate, customerOnDemandRate, customerStoppedRate] =
@@ -3442,7 +3522,7 @@ async function setVmMachineTypeLocal(opts: {
   let nebiusSpot: NebiusSpotBilling | undefined;
   let customerSpot = customerSpotRate;
   if (
-    getManagedComputeProviderCapabilities(vm.provider).spotPricing ===
+    getManagedComputeProviderCapabilities(provider).spotPricing ===
       "max-price" &&
     vm.desired_pricing_model === "spot"
   ) {
@@ -3455,17 +3535,17 @@ async function setVmMachineTypeLocal(opts: {
     nebiusSpot = priced.spot;
   }
   const spotRate = rateWithProviderCost(
-    vm.provider,
+    provider,
     customerSpot ?? customerOnDemandRate,
     settings,
   );
   const onDemandRate = rateWithProviderCost(
-    vm.provider,
+    provider,
     customerOnDemandRate,
     settings,
   );
   const stoppedRate = rateWithProviderCost(
-    vm.provider,
+    provider,
     customerStoppedRate,
     settings,
   );
@@ -3478,6 +3558,16 @@ async function setVmMachineTypeLocal(opts: {
   const remainingTtlMinutes = vm.expires_at
     ? Math.max(0, Math.ceil((vm.expires_at.valueOf() - Date.now()) / 60_000))
     : 0;
+  if (switching) {
+    // admission is per provider: the account must be allowed to run VMs
+    // on the new one (a start checks this again)
+    await requireComputeFunding({
+      account_id: accountId,
+      action: "start",
+      funding_mode: vm.funding_mode,
+      provider,
+    });
+  }
   await authorizeComputeMutation({
     actor: opts,
     action: "billable",
@@ -3487,7 +3577,7 @@ async function setVmMachineTypeLocal(opts: {
       operation: "set-vm-machine-type",
       operation_id: opts.idempotency_key,
       vm_id: vm.id,
-      provider: vm.provider,
+      provider,
       machine_class: machine.machine_type,
       funding_mode: vm.funding_mode,
       hourly_usd: Number(selectedRate.hourly_cost_usd),
@@ -3497,7 +3587,15 @@ async function setVmMachineTypeLocal(opts: {
     },
     require_fresh_auth: true,
   });
+  const providerReset = switching
+    ? stoppedVmProviderChangeUpdates(
+        vm,
+        provider,
+        (await getComputeVmConfig()).environment,
+      )
+    : undefined;
   const next = (await updateComputeVm(vm.id, {
+    ...providerReset,
     ...(moving ? { region, zone: null } : {}),
     machine_type: machine.machine_type,
     boot_disk_gb: bootDiskGb,
@@ -3514,7 +3612,7 @@ async function setVmMachineTypeLocal(opts: {
     spot_hourly_price: `${spotRate.hourly_cost_usd}`,
     on_demand_hourly_price: `${onDemandRate.hourly_cost_usd}`,
     metadata: {
-      ...vm.metadata,
+      ...(providerReset?.metadata ?? vm.metadata),
       machine: { cpu: machine.cpu, ram_gb: machine.ram_gb },
       billing: {
         ...vm.metadata?.billing,
@@ -3542,6 +3640,9 @@ async function setVmMachineTypeLocal(opts: {
       from: vm.machine_type,
       to: machine.machine_type,
       ...(moving ? { from_region: vm.region, to_region: region } : {}),
+      ...(switching
+        ? { from_provider: vm.provider, to_provider: provider }
+        : {}),
       hourly_cost_usd: selectedRate.hourly_cost_usd,
     },
   });
