@@ -1084,6 +1084,20 @@ export async function createStripeCommercialInvoiceDraft(
     order: orderBefore,
     providerCustomerId: replayInvoice?.provider_customer_id,
   });
+  const site = await currentStripeSite();
+  const operationKeyFor = (invoiceId: string) =>
+    `cocalc:${site}:commercial-invoice:${invoiceId}:v1:operation:create`;
+  // Captured once, before the invoice intent is written, so an invalid
+  // setting writes nothing and a replay sends Stripe the same create
+  // parameters.
+  const supplier = await supplierUkVatForOperation(
+    orderBefore.currency,
+    replayInvoice
+      ? await getCommercialProviderOperationByIdempotencyKey(
+          operationKeyFor(replayInvoice.id),
+        )
+      : undefined,
+  );
   const { order, invoice } = replayInvoice
     ? { order: orderBefore, invoice: replayInvoice }
     : await createCommercialInvoiceIntent({
@@ -1095,13 +1109,8 @@ export async function createStripeCommercialInvoiceDraft(
         due_at: preview.due_at,
       });
   if (invoice.status !== "creating") return order;
-  const keyPrefix = `cocalc:${await currentStripeSite()}:commercial-invoice:${invoice.id}:v1`;
-  const operationKey = `${keyPrefix}:operation:create`;
-  // Captured once: a replay must send the same create parameters to Stripe.
-  const supplier = await supplierUkVatForOperation(
-    order.currency,
-    await getCommercialProviderOperationByIdempotencyKey(operationKey),
-  );
+  const keyPrefix = `cocalc:${site}:commercial-invoice:${invoice.id}:v1`;
+  const operationKey = operationKeyFor(invoice.id);
   const reservation = await reserveCommercialProviderOperation({
     order_id: order.id,
     invoice_id: invoice.id,

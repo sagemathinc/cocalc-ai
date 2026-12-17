@@ -170,10 +170,10 @@ function quoteTextBlockers(text: ReturnType<typeof quoteText>): string[] {
 
 type ReviewedQuoteText = ReturnType<typeof quoteText>;
 
-function reviewedQuoteText(
+async function reviewedQuoteText(
   order: CommercialOrder,
   quote: CommercialQuote,
-): ReviewedQuoteText {
+): Promise<ReviewedQuoteText> {
   const value = quote.provider_snapshot.reviewed_text;
   if (value && typeof value === "object" && !Array.isArray(value)) {
     const text = value as Record<string, unknown>;
@@ -189,7 +189,18 @@ function reviewedQuoteText(
       };
     }
   }
-  return quoteText(order);
+  // The create reply was lost before the text was saved: rebuild it with the
+  // value the create operation captured (including explicit absence), never
+  // the current setting.
+  const prior = await getCommercialProviderOperationByIdempotencyKey(
+    createOperationKey(await currentStripeSite(), quote.id),
+  );
+  return quoteText(
+    order,
+    prior
+      ? (await supplierUkVatForOperation(order.currency, prior)).value
+      : undefined,
+  );
 }
 
 function explicitProductId(item: CommercialOrderItem): string | undefined {
@@ -221,14 +232,18 @@ async function quotePreviewForOrder(
   order: CommercialOrder,
   validUntil?: string,
   ignoreActiveQuoteId?: string,
+  // the value captured for a create operation; otherwise the current setting
+  supplier?: OperationSupplierUkVat,
 ): Promise<CommercialStripeQuotePreview> {
   const base = buildCommercialQuotePreview(order);
   const blockers = [...base.blockers];
-  let supplierUkVat: string | undefined;
-  try {
-    supplierUkVat = await supplierUkVatNumber(order.currency);
-  } catch (err) {
-    blockers.push(`${err}`.replace(/^Error:\s*/, ""));
+  let supplierUkVat = supplier?.value;
+  if (!supplier) {
+    try {
+      supplierUkVat = await supplierUkVatNumber(order.currency);
+    } catch (err) {
+      blockers.push(`${err}`.replace(/^Error:\s*/, ""));
+    }
   }
   const text = quoteText(order, supplierUkVat);
   blockers.push(...quoteTextBlockers(text));
@@ -543,7 +558,7 @@ async function assertQuoteMatchesOrder(opts: {
     );
   }
   const expectedText =
-    opts.reviewedText ?? reviewedQuoteText(opts.order, opts.localQuote);
+    opts.reviewedText ?? (await reviewedQuoteText(opts.order, opts.localQuote));
   if (
     `${opts.quote?.description ?? ""}` !== expectedText.description ||
     `${opts.quote?.header ?? ""}` !== expectedText.header ||
@@ -642,6 +657,10 @@ function operationPrefix(site: string, quoteId: string): string {
   return `cocalc:${site}:commercial-quote:${quoteId}:v1`;
 }
 
+function createOperationKey(site: string, quoteId: string): string {
+  return `${operationPrefix(site, quoteId)}:operation:create`;
+}
+
 export async function createStripeCommercialQuote(
   opts: CommercialStripeQuoteCreateRequest,
 ): Promise<CommercialOrder> {
@@ -656,10 +675,30 @@ export async function createStripeCommercialQuote(
       commercialIdempotencyKey("stripe-quote-create", opts as any),
   );
   if (replay?.provider_quote_id) return before;
+  const site = await currentStripeSite();
+  // Captured once, before anything is checked or written, so a replay checks
+  // and sends Stripe the same reviewed footer; a fresh attempt reads the
+  // setting once.
+  let supplier: OperationSupplierUkVat;
+  try {
+    supplier = await supplierUkVatForOperation(
+      before.currency,
+      replay
+        ? await getCommercialProviderOperationByIdempotencyKey(
+            createOperationKey(site, replay.id),
+          )
+        : undefined,
+    );
+  } catch (err) {
+    throw Error(
+      `Stripe quote is not ready: ${`${err}`.replace(/^Error:\s*/, "")}`,
+    );
+  }
   const preview = await quotePreviewForOrder(
     before,
     opts.valid_until,
     replay?.id,
+    supplier,
   );
   if (!preview.ready) {
     throw Error(`Stripe quote is not ready: ${preview.blockers.join("; ")}`);
@@ -668,19 +707,9 @@ export async function createStripeCommercialQuote(
     ? { order: before, quote: replay }
     : await createCommercialStripeQuoteIntent(opts);
   const stripe = await getConn();
-  const site = await currentStripeSite();
   const keyPrefix = operationPrefix(site, quote.id);
-  const operationKey = `${keyPrefix}:operation:create`;
-  // Captured once, so a replay sends Stripe the same reviewed footer.
-  const supplier = await supplierUkVatForOperation(
-    order.currency,
-    await getCommercialProviderOperationByIdempotencyKey(operationKey),
-  );
+  const operationKey = createOperationKey(site, quote.id);
   const text = quoteText(order, supplier.value);
-  const textBlockers = quoteTextBlockers(text);
-  if (textBlockers.length) {
-    throw Error(`Stripe quote is not ready: ${textBlockers.join("; ")}`);
-  }
   const reservation = await reserveCommercialProviderOperation({
     order_id: order.id,
     quote_id: quote.id,
@@ -955,7 +984,7 @@ export async function finalizeStripeCommercialQuote(
         stripeQuote,
         lines,
         products,
-        reviewedQuoteText(order, quote),
+        await reviewedQuoteText(order, quote),
       ),
       issued_at:
         timestamp(stripeQuote.status_transitions?.finalized_at) ??
@@ -1072,7 +1101,7 @@ export async function cancelStripeCommercialQuote(
         stripeQuote,
         lines,
         products,
-        reviewedQuoteText(order, quote),
+        await reviewedQuoteText(order, quote),
       ),
       actor_account_id: opts.account_id,
       event_type: "stripe-quote-canceled",
@@ -1289,6 +1318,15 @@ async function acceptOrAdoptStripeQuote(opts: {
   ) {
     return opts.order;
   }
+  const site = await currentStripeSite();
+  const keyPrefix = operationPrefix(site, opts.quote.id);
+  const operationKey = `${keyPrefix}:operation:accept`;
+  // Captured once, before the invoice intent is written, so an invalid
+  // setting writes nothing and a replay sends Stripe the same invoice update.
+  const supplier = await supplierUkVatForOperation(
+    opts.order.currency,
+    await getCommercialProviderOperationByIdempotencyKey(operationKey),
+  );
   const expectedDueAt = existingInvoice?.due_at ?? dueAt(opts.order);
   const intent = existingInvoice
     ? { order: opts.order, invoice: existingInvoice }
@@ -1302,14 +1340,6 @@ async function acceptOrAdoptStripeQuote(opts: {
         due_at: expectedDueAt,
       });
   const stripe = await getConn();
-  const site = await currentStripeSite();
-  const keyPrefix = operationPrefix(site, opts.quote.id);
-  const operationKey = `${keyPrefix}:operation:accept`;
-  // Captured once: a replay must send the same invoice update to Stripe.
-  const supplier = await supplierUkVatForOperation(
-    opts.order.currency,
-    await getCommercialProviderOperationByIdempotencyKey(operationKey),
-  );
   const reservation = await reserveCommercialProviderOperation({
     order_id: opts.order.id,
     quote_id: opts.quote.id,
@@ -1397,7 +1427,7 @@ async function acceptOrAdoptStripeQuote(opts: {
         stripeQuote,
         lines,
         products,
-        reviewedQuoteText(opts.order, opts.quote),
+        await reviewedQuoteText(opts.order, opts.quote),
       ),
       acceptance_source: opts.allowRemoteAccept
         ? "operator_confirmed"
@@ -1508,7 +1538,7 @@ async function applyReconciledStripeQuote(opts: {
           opts.stripeQuote,
           lines,
           products,
-          reviewedQuoteText(opts.order, opts.quote),
+          await reviewedQuoteText(opts.order, opts.quote),
         ),
         actor_account_id: opts.actorAccountId,
         event_type: "stripe-quote-reconciled",
@@ -1532,7 +1562,7 @@ async function applyReconciledStripeQuote(opts: {
           opts.stripeQuote,
           lines,
           products,
-          reviewedQuoteText(opts.order, opts.quote),
+          await reviewedQuoteText(opts.order, opts.quote),
         ),
         issued_at:
           opts.quote.issued_at ??
@@ -1571,7 +1601,7 @@ async function applyReconciledStripeQuote(opts: {
           opts.stripeQuote,
           lines,
           products,
-          reviewedQuoteText(opts.order, opts.quote),
+          await reviewedQuoteText(opts.order, opts.quote),
         ),
         actor_account_id: opts.actorAccountId,
         event_type: "stripe-quote-reconciled",
