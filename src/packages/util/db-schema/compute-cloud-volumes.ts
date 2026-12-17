@@ -13,7 +13,12 @@ Table({
   name: "compute_cloud_volumes",
   rules: {
     primary_key: "id",
-    pg_indexes: ["owner_account_id", "owning_bay_id", "state"],
+    pg_indexes: [
+      "owner_account_id",
+      "owning_bay_id",
+      "state",
+      "detached_from_vm_id",
+    ],
     // one volume per role per VM (NULL vm_id rows are detached volumes)
     pg_unique_indexes: ["vm_id, role"],
   },
@@ -24,8 +29,13 @@ Table({
     },
     vm_id: {
       type: "uuid",
-      desc: "The managed VM (compute_vms.id) the volume belongs to; null once detached.",
+      desc: "The managed VM (compute_vms.id) the volume belongs to; null once detached (its VM was deleted and the owner kept the volume, or it is being deleted).",
     },
+    detached_from_vm_id: {
+      type: "uuid",
+      desc: "The VM the volume belonged to before it was detached.",
+    },
+    detached_at: { type: "timestamp" },
     owner_account_id: { type: "uuid", desc: "Account that owns the volume." },
     owning_bay_id: {
       type: "string",
@@ -40,12 +50,37 @@ Table({
     bucket: { type: "string", desc: "R2 bucket holding the volume." },
     password_encrypted: {
       type: "string",
-      desc: "The sb-cloud repository password, encrypted with the site keyring.",
+      desc: "The sb-cloud repository password, encrypted with the site keyring. NULL once the volume is being deleted (crypto-shredded: the repository can't be read any more).",
     },
     state: {
       type: "string",
       pg_type: "VARCHAR(16)",
-      desc: "new (no repository yet), ready, or error.",
+      desc: "new (no repository yet), ready, error, or deleting (crypto-shredded; its R2 objects are being removed, then the row is).",
+    },
+    delete_requested_at: {
+      type: "timestamp",
+      desc: "When the volume's deletion was decided (and its password removed).",
+    },
+    delete_requested_by: {
+      type: "uuid",
+      desc: "The account that decided it (the owner, or an admin deleting the account).",
+    },
+    delete_reason: {
+      type: "string",
+      pg_type: "VARCHAR(32)",
+      desc: "vm-delete, volume-delete or account-delete.",
+    },
+    cleanup_attempts: {
+      type: "integer",
+      desc: "Passes that tried to remove the volume's R2 objects.",
+    },
+    cleanup_next_at: {
+      type: "timestamp",
+      desc: "When the next pass may run (refused deletes under Object Lock are retried daily).",
+    },
+    cleanup_error: {
+      type: "string",
+      desc: "Why the last pass didn't finish (sanitized).",
     },
     head_snapshot: {
       type: "string",

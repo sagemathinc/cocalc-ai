@@ -35,7 +35,9 @@ import {
 } from "../work-lease";
 import { sanitizeSbCloudText, type CloudVolumeRole } from "./sb-cloud";
 
-export type CloudVolumeRowState = "new" | "ready" | "error";
+/** deleting: crypto-shredded (no password), its R2 objects being removed
+ * (deletion.ts) */
+export type CloudVolumeRowState = "new" | "ready" | "error" | "deleting";
 
 export interface CloudVolume {
   id: string;

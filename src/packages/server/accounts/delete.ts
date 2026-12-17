@@ -23,6 +23,7 @@ import {
 } from "./admin-audit";
 import { deleteClusterAccountDirectoryEntry } from "./cluster-directory";
 import { CLEAR_DELETED_ACCOUNT_FIELDS_SQL } from "./deleted-account-retention";
+import { shredAccountCloudVolumes } from "@cocalc/server/compute/cloud-home/deletion";
 import {
   dropOnHosts,
   revokeComputersForAccount,
@@ -119,6 +120,13 @@ export async function markAccountDeleted(
       // Before deleted=true, in the same transaction: every computer of the
       // account is revoked (its host drops it; its connector stops).
       revoked = await revokeComputersForAccount(db, account_id);
+      // Its managed VMs' cloud /home volumes on this bay are crypto-shredded
+      // (unreadable from this commit on) and queued for removal from R2.
+      // They are account-owned: removing a project doesn't touch them.
+      await shredAccountCloudVolumes(db, {
+        account_id,
+        actor_account_id: context.actor_account_id ?? null,
+      });
       // A retry after a partly failed deletion must keep the former email and
       // the original deletion time; the email is already cleared by then.
       await db.query(

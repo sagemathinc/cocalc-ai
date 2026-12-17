@@ -311,6 +311,13 @@ describe("what the final save before stop must do", () => {
     expect(plan(held)).toEqual({ action: "save" });
   });
 
+  it("has nothing to save into a volume the owner deleted", () => {
+    expect(plan({ ...held, state: "deleting" })).toEqual({
+      action: "nothing",
+      reason: "deleted",
+    });
+  });
+
   it("refuses (no delete) when a ready server's record or address is missing", () => {
     // the marker cleared before the stop
     expect(

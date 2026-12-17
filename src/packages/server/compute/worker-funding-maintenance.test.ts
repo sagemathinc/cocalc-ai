@@ -51,6 +51,12 @@ jest.mock("./funding/pool-lifecycle-worker", () => ({
 jest.mock("./funding/resource-notices", () => ({
   deliverComputeResourceNotices: jest.fn(async () => {}),
 }));
+// a deleted VM's cloud /home volumes are detached, and deleted ones cleaned
+// up (cloud-home/deletion.postgres.test.ts)
+jest.mock("./cloud-home/deletion", () => ({
+  detachCloudVolumesOfDeletedVm: async () => 0,
+  cleanupDeletedCloudVolumes: async () => [],
+}));
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
   default: jest.fn(),

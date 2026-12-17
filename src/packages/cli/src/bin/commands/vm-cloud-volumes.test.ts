@@ -1,0 +1,132 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import { Command } from "commander";
+import { registerVmCommand } from "./vm";
+
+const ID = "44444444-4444-4444-8444-444444444444";
+const kept = {
+  id: ID,
+  role: "home",
+  state: "kept",
+  owning_bay_id: "bay-0",
+  vm_id: "11111111-1111-4111-8111-111111111111",
+  vm_name: "gpu-box",
+  detached_at: "2026-12-17T10:00:00Z",
+  last_save_at: "2026-12-17T09:45:00Z",
+  created_at: "2026-12-01T00:00:00Z",
+  delete_requested_at: null,
+  cleanup_waiting: false,
+};
+
+function harness({ attempts = 1, auth = {} } = {}) {
+  const calls: Array<{ method: string; args: any }> = [];
+  const results: any[] = [];
+  let volumes: any[] = [kept];
+  const api: any = {
+    listCloudVolumes: async (args: any) => {
+      calls.push({ method: "listCloudVolumes", args });
+      return volumes;
+    },
+    deleteCloudVolume: async (args: any) => {
+      calls.push({ method: "deleteCloudVolume", args });
+      volumes = volumes.map((v) =>
+        v.id === args.id
+          ? { ...v, state: "deleting", cleanup_waiting: true }
+          : v,
+      );
+      return volumes;
+    },
+    deleteVm: async (args: any) => {
+      calls.push({ method: "deleteVm", args });
+      return { id: "vm", state: "deleting" };
+    },
+  };
+  const program = new Command().exitOverride();
+  program.configureOutput({ writeOut: () => {}, writeErr: () => {} });
+  registerVmCommand(program, {
+    progress: () => {},
+    withContext: async (_command, _name, fn) => {
+      for (let i = 0; i < attempts; i++)
+        results.push(
+          await fn({
+            globals: {},
+            remote: { user: auth },
+            hub: { compute: api },
+          } as any),
+        );
+    },
+  });
+  return {
+    calls,
+    results,
+    run: (...args: string[]) =>
+      program.parseAsync(["node", "cocalc", "vm", ...args]),
+  };
+}
+
+it("vm delete deletes a cloud /home by default, and keeps it with --keep-home", async () => {
+  const h = harness();
+  await h.run("delete", "gpu-box");
+  assert.equal(h.calls[0].method, "deleteVm");
+  assert.equal(h.calls[0].args.cloud_home, undefined);
+  await h.run("delete", "gpu-box", "--keep-home");
+  assert.equal(h.calls[1].args.cloud_home, "keep");
+});
+
+it("vm volume cloud list shows kept volumes without storage details", async () => {
+  const h = harness();
+  await h.run("volume", "cloud", "list");
+  assert.deepEqual(h.results[0], [
+    {
+      id: ID,
+      role: "home",
+      state: "kept",
+      vm: "gpu-box",
+      last_saved: kept.last_save_at,
+      detached: kept.detached_at,
+      bay: "bay-0",
+    },
+  ]);
+});
+
+it("vm volume cloud delete needs the id repeated, resolves a prefix, and keeps its retry key", async () => {
+  const wrong = harness();
+  await assert.rejects(
+    wrong.run("volume", "cloud", "delete", ID, "--confirm", "nope"),
+    /repeat the volume id/,
+  );
+  assert.equal(wrong.calls.length, 0);
+
+  const h = harness({ attempts: 2 });
+  const prefix = ID.slice(0, 8);
+  await h.run("volume", "cloud", "delete", prefix, "--confirm", prefix);
+  const deletes = h.calls.filter((c) => c.method === "deleteCloudVolume");
+  assert.equal(deletes.length, 2);
+  assert.equal(deletes[0].args.id, ID);
+  assert.equal(
+    deletes[0].args.idempotency_key,
+    deletes[1].args.idempotency_key,
+  );
+  assert.match(h.results[0][0].state, /deleting.*7-day storage lock/);
+
+  const short = harness();
+  await assert.rejects(
+    short.run("volume", "cloud", "delete", "4444", "--confirm", "4444"),
+    /not found/,
+  );
+});
+
+it("project credentials can't list or delete account volumes", async () => {
+  const h = harness({ auth: { project_id: "project" } });
+  await assert.rejects(h.run("volume", "cloud", "list"), /account/i);
+  await assert.rejects(
+    h.run("volume", "cloud", "delete", ID, "--confirm", ID),
+    /account/i,
+  );
+  assert.equal(h.calls.length, 0);
+});

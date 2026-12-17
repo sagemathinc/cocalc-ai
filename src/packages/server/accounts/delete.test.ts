@@ -230,6 +230,27 @@ describe("delete account", () => {
     expect(JSON.parse(audit[1][5])).toEqual({ initiator: "admin" });
   });
 
+  it("crypto-shreds the account's cloud /home volumes in the same transaction", async () => {
+    const db = { query: jest.fn(async () => ({ rows: [], rowCount: 1 })) };
+    withAccountRehomeWriteFenceMock.mockImplementation(async ({ fn }) => {
+      await fn(db);
+    });
+    const { default: deleteAccount } = await import("./delete");
+    await deleteAccount(ACCOUNT_ID);
+    const calls = db.query.mock.calls as any[];
+    const shred = calls.findIndex(([sql]) =>
+      `${sql}`.includes("UPDATE compute_cloud_volumes"),
+    );
+    const mark = calls.findIndex(([sql]) =>
+      `${sql}`.startsWith("UPDATE accounts"),
+    );
+    expect(shred).toBeGreaterThanOrEqual(0);
+    expect(shred).toBeLessThan(mark);
+    expect(calls[shred][0]).toContain("password_encrypted=NULL");
+    expect(calls[shred][1]).toContain(ACCOUNT_ID);
+    expect(calls[shred][1]).toContain("account-delete");
+  });
+
   it("records a system deletion when no initiator is given", async () => {
     const db = { query: jest.fn(async () => ({ rows: [], rowCount: 1 })) };
     withAccountRehomeWriteFenceMock.mockImplementation(async ({ fn }) => {

@@ -198,6 +198,10 @@ import VmFundingStatus from "./compute-vm-funding-status";
 import VolumeDeleteConfirm from "./compute-volume-delete-confirm";
 import VmPowerControls from "./compute-vm-power-controls";
 import VmShutdownButton from "./compute-vm-shutdown-button";
+import ComputeVmDeleteDialog, {
+  type CloudHomeOnDelete,
+} from "./compute-vm-delete-dialog";
+import KeptCloudHomes from "./compute-vm-kept-homes";
 import CloudHomeSaveStatus, {
   canSaveCloudHomeNow,
 } from "./compute-vm-cloud-home-status";
@@ -4102,6 +4106,8 @@ export function ProjectComputeVms({
     null,
   );
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
+  const [deleteVmTarget, setDeleteVmTarget] = useState<ComputeVm>();
+  const [keptHomesRefresh, setKeptHomesRefresh] = useState(0);
 
   const load = async ({
     refreshCatalogAndGrants = true,
@@ -4590,18 +4596,28 @@ export function ProjectComputeVms({
     }
   };
 
-  const deleteVm = async (vm: ComputeVm) => {
+  const deleteVm = async (vm: ComputeVm, cloudHome?: CloudHomeOnDelete) => {
     setError(undefined);
+    setDeleteVmTarget(undefined);
     try {
+      const idempotency_key = uuid();
       const completed = await runFreshAuthAction(async () => {
         await webapp_client.conat_client.hub.compute.deleteVm({
           id_or_name: vm.id,
-          idempotency_key: uuid(),
+          idempotency_key,
           browser_id: webapp_client.browser_id,
+          ...(cloudHome ? { cloud_home: cloudHome } : {}),
         });
       });
       if (!completed) return;
-      setNotice(`VM '${vm.name}' is being deleted.`);
+      setNotice(
+        cloudHome === "keep"
+          ? `VM '${vm.name}' is being deleted; its /home is kept under Kept /home data.`
+          : cloudHome === "delete"
+            ? `VM '${vm.name}' is being deleted, with its /home (unreadable now).`
+            : `VM '${vm.name}' is being deleted.`,
+      );
+      setKeptHomesRefresh((n) => n + 1);
       await load();
     } catch (err) {
       setError(`${err}`);
@@ -5769,14 +5785,7 @@ export function ProjectComputeVms({
                     } else if (key === "funding") {
                       changeVmFunding(vm);
                     } else if (key === "delete") {
-                      Modal.confirm({
-                        title: `Delete ${vm.name}?`,
-                        content:
-                          "Your notebooks and saved outputs in your CoCalc project remain. This deletes the VM and its boot disk, including installed software and data not copied elsewhere. VM files are not automatically backed up. An attached home volume is retained and billed independently.",
-                        okText: "Delete VM",
-                        okButtonProps: { danger: true },
-                        onOk: () => deleteVm(vm),
-                      });
+                      setDeleteVmTarget(vm);
                     }
                   },
                 }}
@@ -6186,8 +6195,23 @@ export function ProjectComputeVms({
             size="small"
             style={{ marginTop: 12 }}
           />
+          <KeptCloudHomes
+            api={webapp_client.conat_client.hub.compute}
+            browserId={webapp_client.browser_id}
+            refreshKey={keptHomesRefresh}
+            runFreshAuthAction={runFreshAuthAction}
+            newIdempotencyKey={uuid}
+          />
         </>
       )}
+
+      <ComputeVmDeleteDialog
+        vm={deleteVmTarget}
+        onCancel={() => setDeleteVmTarget(undefined)}
+        onDelete={(cloudHome) =>
+          deleteVmTarget ? deleteVm(deleteVmTarget, cloudHome) : undefined
+        }
+      />
 
       <CliInstallHint />
 

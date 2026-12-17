@@ -1,0 +1,244 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// Deleting a cloud /home VM (its /home deleted by default, or kept), and the
+// owner's kept volumes (compute.listCloudVolumes, compute.deleteCloudVolume)
+// through the real entry points. The SQL of the shred itself is covered by
+// cloud-home/deletion.postgres.test.ts.
+
+let ownedVm: any;
+const events: any[][] = [];
+const work: any[][] = [];
+const vmUpdates: any[][] = [];
+const mockRoute = jest.fn(async (..._a: any[]) => undefined);
+const mockFreshAuth = jest.fn(async (..._a: any[]) => undefined);
+const mockRecordVmDeletion = jest.fn(async (opts: any) => ({
+  vm: { ...ownedVm, desired_state: "deleted", state: "deleting" },
+  shredded: opts.cloud_home === "delete" ? [{ id: "v", role: "home" }] : [],
+}));
+const mockDeleteKept = jest.fn(async (..._a: any[]) => ({
+  found: true,
+  shredded: true,
+}));
+const mockListOwner = jest.fn(async (..._a: any[]): Promise<any[]> => []);
+
+function query(sql: string, params: any[] = []) {
+  if (/INSERT INTO compute_resource_events/.test(sql)) {
+    events.push(params);
+    return { rows: [], rowCount: 1 };
+  }
+  if (/INSERT INTO compute_resource_work/.test(sql)) {
+    work.push(params);
+    return { rows: [], rowCount: 1 };
+  }
+  if (/UPDATE compute_vms SET/.test(sql)) {
+    vmUpdates.push(params);
+    return {
+      rows: [{ ...ownedVm, desired_state: "deleted", state: "deleting" }],
+    };
+  }
+  return { rows: [] };
+}
+
+jest.mock("@cocalc/database/pool", () => ({
+  __esModule: true,
+  default: () => ({ query: async (sql: string, p?: any[]) => query(sql, p) }),
+}));
+jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
+  ...jest.requireActual("@cocalc/server/compute/owner-resource-mutation"),
+  routeComputeOwnerMutation: (...a: any[]) => mockRoute(...a),
+  requireComputeOwnerFreshAuth: (...a: any[]) => mockFreshAuth(...a),
+}));
+jest.mock("@cocalc/server/compute/db", () => ({
+  ...jest.requireActual("@cocalc/server/compute/db"),
+  resolveOwnedComputeVm: async ({ owner_account_id }: any) =>
+    ownedVm && ownedVm.owner_account_id === owner_account_id
+      ? ownedVm
+      : undefined,
+}));
+jest.mock("@cocalc/server/compute/cloud-home/deletion", () => ({
+  recordVmDeletion: (opts: any) => mockRecordVmDeletion(opts),
+  deleteKeptCloudVolume: (...a: any[]) => mockDeleteKept(...a),
+  listOwnerCloudVolumes: (...a: any[]) => mockListOwner(...a),
+}));
+
+import { deleteCloudVolume, deleteVm, listCloudVolumes } from "./compute";
+
+const ACCOUNT = "22222222-2222-4222-8222-222222222222";
+const VM_ID = "11111111-1111-4111-8111-111111111111";
+const VOLUME = "44444444-4444-4444-8444-444444444444";
+
+function vm(overrides: any = {}) {
+  return {
+    id: VM_ID,
+    name: "gpu-box",
+    owner_account_id: ACCOUNT,
+    project_id: null,
+    provider: "hyperstack",
+    region: "CANADA-1",
+    machine_type: "n3-RTX-A6000x1",
+    operating_system: "linux",
+    funding_mode: "account-prepaid",
+    state: "stopped",
+    desired_state: "stopped",
+    instance_generation: 3,
+    metadata: { temporary_home: true, cloud_home: true },
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  ownedVm = vm();
+  events.length = 0;
+  work.length = 0;
+  vmUpdates.length = 0;
+  mockFreshAuth.mockReset();
+  mockRecordVmDeletion.mockClear();
+  mockDeleteKept.mockClear();
+  mockListOwner.mockClear();
+});
+
+const del = (overrides: any = {}) => ({
+  account_id: ACCOUNT,
+  id_or_name: VM_ID,
+  idempotency_key: "del-1",
+  ...overrides,
+});
+
+describe("compute.deleteVm of a cloud /home VM", () => {
+  it("deletes /home by default: the decision and the shred are one call (one transaction)", async () => {
+    const result = await deleteVm(del());
+    expect(mockFreshAuth).toHaveBeenCalled();
+    expect(mockRecordVmDeletion).toHaveBeenCalledWith({
+      vm_id: VM_ID,
+      cloud_home: "delete",
+      actor_account_id: ACCOUNT,
+      actor_kind: "human",
+      idempotency_key: "del-1",
+    });
+    // never a separate, non-transactional VM update
+    expect(vmUpdates).toEqual([]);
+    expect(result.desired_state).toBe("deleted");
+    expect(work[0]).toEqual(expect.arrayContaining([VM_ID, "delete"]));
+    const event = events.find((e) => e.includes("delete"));
+    expect(event?.[11]).toEqual({ cloud_home: "delete" });
+  });
+
+  it("keeps /home when asked", async () => {
+    await deleteVm(del({ cloud_home: "keep" }));
+    expect(mockRecordVmDeletion.mock.calls[0][0].cloud_home).toBe("keep");
+    const event = events.find((e) => e.includes("delete"));
+    expect(event?.[11]).toEqual({ cloud_home: "keep" });
+  });
+
+  it("refuses an unknown choice before anything happens", async () => {
+    await expect(deleteVm(del({ cloud_home: "maybe" }))).rejects.toThrow(
+      /'delete' or 'keep'/,
+    );
+    expect(mockRecordVmDeletion).not.toHaveBeenCalled();
+    expect(work).toEqual([]);
+  });
+
+  it("without fresh auth nothing is shredded", async () => {
+    mockFreshAuth.mockRejectedValueOnce(new Error("fresh auth required"));
+    await expect(deleteVm(del())).rejects.toThrow(/fresh auth/);
+    expect(mockRecordVmDeletion).not.toHaveBeenCalled();
+  });
+
+  it("a VM without cloud /home is deleted as before", async () => {
+    ownedVm = vm({ metadata: {} });
+    await deleteVm(del());
+    expect(mockRecordVmDeletion).not.toHaveBeenCalled();
+    expect(vmUpdates).toHaveLength(1);
+  });
+
+  it("passes the choice on to the VM's owning bay", async () => {
+    mockRoute.mockClear();
+    await deleteVm(del({ cloud_home: "keep" }));
+    expect(mockRoute).toHaveBeenCalledWith(
+      "deleteVm",
+      del({ cloud_home: "keep" }),
+    );
+  });
+});
+
+describe("the owner's kept cloud /home volumes", () => {
+  const kept = {
+    id: VOLUME,
+    role: "home",
+    state: "kept",
+    owning_bay_id: "bay-0",
+    vm_id: VM_ID,
+    vm_name: "gpu-box",
+    detached_at: new Date("2026-12-17T10:00:00Z"),
+    last_save_at: new Date("2026-12-17T09:45:00Z"),
+    created_at: new Date("2026-12-01T00:00:00Z"),
+    delete_requested_at: null,
+    cleanup_error: "1 object(s) still in storage",
+  };
+
+  it("lists only safe fields", async () => {
+    mockListOwner.mockResolvedValueOnce([kept]);
+    const [listed] = await listCloudVolumes({ account_id: ACCOUNT });
+    expect(mockListOwner).toHaveBeenCalledWith(ACCOUNT);
+    expect(listed).toEqual({
+      id: VOLUME,
+      role: "home",
+      state: "kept",
+      owning_bay_id: "bay-0",
+      vm_id: VM_ID,
+      vm_name: "gpu-box",
+      detached_at: kept.detached_at,
+      last_save_at: kept.last_save_at,
+      created_at: kept.created_at,
+      delete_requested_at: null,
+      cleanup_waiting: false,
+    });
+  });
+
+  it("deleting one needs fresh auth, is the owner's only, and returns the new list", async () => {
+    mockFreshAuth.mockRejectedValueOnce(new Error("fresh auth required"));
+    await expect(
+      deleteCloudVolume({
+        account_id: ACCOUNT,
+        id: VOLUME,
+        idempotency_key: "d",
+      }),
+    ).rejects.toThrow(/fresh auth/);
+    expect(mockDeleteKept).not.toHaveBeenCalled();
+
+    mockListOwner.mockResolvedValueOnce([
+      { ...kept, state: "deleting", delete_requested_at: new Date() },
+    ]);
+    const list = await deleteCloudVolume({
+      account_id: ACCOUNT,
+      id: VOLUME,
+      idempotency_key: "d",
+    });
+    expect(mockDeleteKept).toHaveBeenCalledWith({
+      id: VOLUME,
+      owner_account_id: ACCOUNT,
+      idempotency_key: "d",
+    });
+    expect(list[0].state).toBe("deleting");
+    expect(list[0].cleanup_waiting).toBe(true);
+
+    mockDeleteKept.mockResolvedValueOnce({ found: false, shredded: false });
+    await expect(
+      deleteCloudVolume({
+        account_id: ACCOUNT,
+        id: VOLUME,
+        idempotency_key: "d",
+      }),
+    ).rejects.toThrow(/not found/);
+    await expect(
+      deleteCloudVolume({
+        account_id: ACCOUNT,
+        id: "not-a-uuid",
+        idempotency_key: "d",
+      }),
+    ).rejects.toThrow(/invalid/);
+  });
+});

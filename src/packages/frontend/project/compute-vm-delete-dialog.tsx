@@ -1,0 +1,99 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// The confirmation for deleting a managed VM. A VM whose /home is in cloud
+// storage also asks what happens to it: deleted with the VM (the default;
+// unreadable at once, stored bytes removed within 7 days), or kept, as of
+// its last save, under "Kept /home data".
+
+import { Modal, Radio, Space, Typography } from "antd";
+import { useEffect, useId, useState } from "react";
+import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
+import { vmHasCloudHome } from "./compute-vm-providers";
+
+const { Paragraph, Text } = Typography;
+
+export type CloudHomeOnDelete = "delete" | "keep";
+
+export const VM_DELETE_TEXT =
+  "Your notebooks and saved outputs in your CoCalc project remain. This deletes the VM and its boot disk, including installed software and data not copied elsewhere. VM files are not automatically backed up. An attached home volume is retained and billed independently.";
+
+export const CLOUD_HOME_DELETE_TEXT =
+  "Deleting this VM also deletes its /home in cloud storage. It becomes unreadable immediately; the stored bytes are removed within 7 days (storage lock).";
+
+export const CLOUD_HOME_KEEP_TEXT =
+  "Keep /home in cloud storage, as of its last save, under Kept /home data. You can delete it there later; until then it is stored.";
+
+export default function ComputeVmDeleteDialog({
+  vm,
+  onCancel,
+  onDelete,
+}: {
+  /** the VM to delete; no dialog when undefined */
+  vm?: Pick<
+    ComputeVm,
+    "name" | "state" | "desired_state" | "home_volume_id" | "metadata"
+  >;
+  onCancel: () => void;
+  onDelete: (cloudHome?: CloudHomeOnDelete) => void | Promise<void>;
+}) {
+  const [choice, setChoice] = useState<CloudHomeOnDelete>("delete");
+  const [busy, setBusy] = useState(false);
+  const labelId = useId();
+  const cloudHome = !!vm && vmHasCloudHome(vm);
+  const running = vm?.state === "ready" || vm?.state === "starting";
+
+  // every dialog starts with the default: delete
+  useEffect(() => {
+    setChoice("delete");
+  }, [vm?.name]);
+
+  return (
+    <Modal
+      open={!!vm}
+      title={vm ? `Delete ${vm.name}?` : undefined}
+      okText="Delete VM"
+      okButtonProps={{ danger: true }}
+      confirmLoading={busy}
+      onCancel={onCancel}
+      onOk={async () => {
+        setBusy(true);
+        try {
+          await onDelete(cloudHome ? choice : undefined);
+        } finally {
+          setBusy(false);
+        }
+      }}
+      destroyOnHidden
+    >
+      <Paragraph>{VM_DELETE_TEXT}</Paragraph>
+      {cloudHome && (
+        <>
+          <Paragraph strong id={labelId} style={{ marginBottom: 8 }}>
+            The VM's /home in cloud storage
+          </Paragraph>
+          <Radio.Group
+            aria-labelledby={labelId}
+            value={choice}
+            onChange={(e) => setChoice(e.target.value)}
+          >
+            <Space orientation="vertical">
+              <Radio value="delete">
+                <Text strong>Delete /home</Text> (recommended).{" "}
+                {CLOUD_HOME_DELETE_TEXT}
+              </Radio>
+              <Radio value="keep">
+                <Text strong>Keep /home</Text>. {CLOUD_HOME_KEEP_TEXT}
+                {running
+                  ? " The VM is running: changes since its last save are not kept."
+                  : ""}
+              </Radio>
+            </Space>
+          </Radio.Group>
+        </>
+      )}
+    </Modal>
+  );
+}

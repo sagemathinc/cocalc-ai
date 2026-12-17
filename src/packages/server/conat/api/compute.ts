@@ -20,6 +20,12 @@ import {
   stoppedVmProviderChangeUpdates,
 } from "@cocalc/server/compute/cloud-home/vm-move";
 import {
+  deleteKeptCloudVolume,
+  listOwnerCloudVolumes,
+  recordVmDeletion,
+  type CloudHomeOnVmDelete,
+} from "@cocalc/server/compute/cloud-home/deletion";
+import {
   clearCloudVolumeRestoreFailure,
   cloudVolumePushAllowed,
   getVmCloudVolume,
@@ -81,8 +87,10 @@ import {
   requireCourseVolumeService,
 } from "@cocalc/server/compute/funding/volume-funding";
 import { reserveCourseVolumeGrowth } from "@cocalc/server/compute/funding/volume-growth";
+import { isValidUUID } from "@cocalc/util/misc";
 import type {
   ComputeCatalog,
+  ComputeCloudVolume,
   ComputeProviderQuota,
   ComputeVolume,
   ComputeVm,
@@ -3435,6 +3443,58 @@ async function stopVmDiscardUnsavedLocal(opts: {
   return publicVm(next);
 }
 
+/** The owner's cloud /home volumes without a live VM: kept when their VM
+ * was deleted, or being deleted (until their stored bytes are removed).
+ * Volumes live on the bay that owned their VM: this lists this bay's. */
+export async function listCloudVolumes(opts: {
+  account_id?: string;
+}): Promise<ComputeCloudVolume[]> {
+  const accountId = requireAccount(opts.account_id);
+  return (await listOwnerCloudVolumes(accountId)).map((v) => ({
+    id: v.id,
+    role: v.role,
+    state: v.state,
+    owning_bay_id: v.owning_bay_id,
+    vm_id: v.vm_id,
+    vm_name: v.vm_name,
+    detached_at: v.detached_at,
+    last_save_at: v.last_save_at,
+    created_at: v.created_at,
+    delete_requested_at: v.delete_requested_at,
+    cleanup_waiting: v.state === "deleting" && !!v.cleanup_error,
+  }));
+}
+
+/** Delete a kept cloud /home volume: owner only, fresh auth. It is
+ * crypto-shredded at once (unreadable from then on); its stored bytes are
+ * removed within 7 days (the storage lock). */
+export async function deleteCloudVolume(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  id: string;
+  idempotency_key: string;
+}): Promise<ComputeCloudVolume[]> {
+  const accountId = requireAccount(opts.account_id);
+  if (!isValidUUID(opts.id)) throw new Error("invalid cloud volume id");
+  await requireComputeOwnerFreshAuth({
+    account_id: accountId,
+    browser_id: opts.browser_id,
+    session_hash: opts.session_hash,
+  });
+  const result = await deleteKeptCloudVolume({
+    id: opts.id,
+    owner_account_id: accountId,
+    idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
+  });
+  if (!result.found) {
+    throw Object.assign(new Error("cloud volume not found or access denied"), {
+      code: 404,
+    });
+  }
+  return await listCloudVolumes({ account_id: accountId });
+}
+
 async function setVmTtlLocal(opts: {
   account_id?: string;
   browser_id?: string;
@@ -4232,8 +4292,14 @@ async function deleteVmLocal(opts: {
   session_hash?: string;
   id_or_name: string;
   idempotency_key: string;
+  /** a cloud /home VM's /home: deleted (the default) or kept */
+  cloud_home?: CloudHomeOnVmDelete;
   agent_auth?: ComputeAgentAuth;
 }) {
+  const cloudHome = opts.cloud_home ?? "delete";
+  if (cloudHome !== "delete" && cloudHome !== "keep") {
+    throw new Error("cloud_home must be 'delete' or 'keep'");
+  }
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
@@ -4249,10 +4315,22 @@ async function deleteVmLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = (await updateComputeVm(vm.id, {
-    desired_state: "deleted",
-    state: "deleting",
-  }))!;
+  // A cloud /home VM: the decision and the crypto-shred of its /home (or
+  // the record that the owner keeps it) commit together.
+  const next = cloudHomeEnabled(vm)
+    ? (
+        await recordVmDeletion({
+          vm_id: vm.id,
+          cloud_home: cloudHome,
+          actor_account_id: accountId,
+          actor_kind: actorKind,
+          idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
+        })
+      ).vm
+    : (await updateComputeVm(vm.id, {
+        desired_state: "deleted",
+        state: "deleting",
+      }))!;
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
@@ -4262,6 +4340,7 @@ async function deleteVmLocal(opts: {
     old_state: vm.state,
     new_state: "deleting",
     status: "requested",
+    ...(cloudHomeEnabled(vm) ? { details: { cloud_home: cloudHome } } : {}),
   });
   await enqueueComputeWork({
     resource_id: vm.id,

@@ -1,0 +1,111 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+import "@testing-library/jest-dom";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import ComputeVmDeleteDialog, {
+  CLOUD_HOME_DELETE_TEXT,
+} from "./compute-vm-delete-dialog";
+
+function vm(overrides: any = {}) {
+  return {
+    name: "gpu-box",
+    state: "stopped",
+    desired_state: "stopped",
+    home_volume_id: null,
+    metadata: { temporary_home: true, cloud_home: true },
+    ...overrides,
+  } as any;
+}
+
+const choices = () =>
+  screen.getByRole("radiogroup", {
+    name: "The VM's /home in cloud storage",
+  });
+
+describe("deleting a VM", () => {
+  it("a cloud /home VM: deleting /home is the default, and says what it means", async () => {
+    const user = userEvent.setup();
+    const onDelete = jest.fn();
+    render(
+      <ComputeVmDeleteDialog
+        vm={vm()}
+        onCancel={() => {}}
+        onDelete={onDelete}
+      />,
+    );
+    expect(
+      await screen.findByRole("dialog", { name: "Delete gpu-box?" }),
+    ).toBeInTheDocument();
+    expect(choices()).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: /Delete \/home/ })).toBeChecked();
+    expect(
+      screen.getByRole("radio", { name: /Keep \/home/ }),
+    ).not.toBeChecked();
+    expect(
+      screen.getByText(CLOUD_HOME_DELETE_TEXT, { exact: false }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Delete VM" }));
+    await waitFor(() => expect(onDelete).toHaveBeenCalledWith("delete"));
+  });
+
+  it("keeping /home is chosen from the keyboard", async () => {
+    const user = userEvent.setup();
+    const onDelete = jest.fn();
+    render(
+      <ComputeVmDeleteDialog
+        vm={vm({ state: "ready", desired_state: "running" })}
+        onCancel={() => {}}
+        onDelete={onDelete}
+      />,
+    );
+    const del = await screen.findByRole("radio", { name: /Delete \/home/ });
+    del.focus();
+    await user.keyboard("{ArrowDown}");
+    const keep = screen.getByRole("radio", { name: /Keep \/home/ });
+    expect(keep).toBeChecked();
+    expect(keep).toHaveFocus();
+    // a running VM: what isn't saved yet isn't kept
+    expect(
+      screen.getByText(/changes since its last save are not kept/),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Delete VM" }));
+    await waitFor(() => expect(onDelete).toHaveBeenCalledWith("keep"));
+  });
+
+  it("a VM without cloud /home has no choice to make", async () => {
+    const onDelete = jest.fn();
+    const user = userEvent.setup();
+    render(
+      <ComputeVmDeleteDialog
+        vm={vm({ metadata: {} })}
+        onCancel={() => {}}
+        onDelete={onDelete}
+      />,
+    );
+    await screen.findByRole("dialog", { name: "Delete gpu-box?" });
+    expect(screen.queryByRole("radiogroup")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Delete VM" }));
+    await waitFor(() => expect(onDelete).toHaveBeenCalledWith(undefined));
+  });
+
+  it("Escape cancels without deleting", async () => {
+    const user = userEvent.setup();
+    const onDelete = jest.fn();
+    const onCancel = jest.fn();
+    render(
+      <ComputeVmDeleteDialog
+        vm={vm()}
+        onCancel={onCancel}
+        onDelete={onDelete}
+      />,
+    );
+    await screen.findByRole("dialog", { name: "Delete gpu-box?" });
+    await user.keyboard("{Escape}");
+    expect(onCancel).toHaveBeenCalled();
+    expect(onDelete).not.toHaveBeenCalled();
+  });
+});

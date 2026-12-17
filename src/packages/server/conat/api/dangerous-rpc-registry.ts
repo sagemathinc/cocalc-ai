@@ -366,7 +366,13 @@ export const DANGEROUS_RPC_DECISIONS: Record<string, DangerousRpcDecision> = {
   },
   "compute.deleteVm": {
     decision: "fresh-auth-required",
-    reason: "deletes a managed compute VM and its persistent root disk",
+    reason:
+      "deletes a managed compute VM and its persistent root disk, and by default its cloud /home (crypto-shredded at once)",
+  },
+  "compute.deleteCloudVolume": {
+    decision: "fresh-auth-required",
+    reason:
+      "irreversibly deletes a kept cloud /home volume: crypto-shredded at once, stored bytes removed",
   },
   "compute.grantVmProjectAccess": {
     decision: "fresh-auth-required",

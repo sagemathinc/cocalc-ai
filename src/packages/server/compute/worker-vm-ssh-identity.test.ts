@@ -62,6 +62,14 @@ jest.mock("./vm-ssh-identity", () => ({
   deleteComputeVmSshIdentity: (...a: any[]) =>
     (deleteComputeVmSshIdentity as any)(...a),
 }));
+// a deleted VM's cloud /home volumes are detached (deletion.postgres.test.ts)
+jest.mock("./cloud-home/deletion", () => ({
+  ...jest.requireActual("./cloud-home/deletion"),
+  detachCloudVolumesOfDeletedVm: async () => {
+    order.push("cloud volumes detached");
+    return 0;
+  },
+}));
 // billing closure is covered elsewhere; record where it happens
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),

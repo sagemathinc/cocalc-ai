@@ -348,7 +348,7 @@ export type CloudHomeFinalSaveResult =
   /** nothing of the user's is on this server */
   | {
       outcome: "nothing";
-      reason: "never-ready" | "released" | "no-volume";
+      reason: "never-ready" | "released" | "no-volume" | "deleted";
     }
   /** the owner chose to discard what wasn't saved */
   | {
@@ -363,14 +363,17 @@ export type FinalSavePlan =
   | { action: "save" }
   | { action: "discard" }
   | { action: "lost" }
-  | { action: "nothing"; reason: "never-ready" | "released" | "no-volume" }
+  | {
+      action: "nothing";
+      reason: "never-ready" | "released" | "no-volume" | "deleted";
+    }
   | { action: "error"; message: string };
 
 /** What the final save before stop must do (pure). A ready instance's home
  * volume is mandatory: a missing record that it restored /home, or a
  * missing address, is an error (the server is kept), never a silent skip.
- * Only a server that never became ready, or whose copy was already saved
- * (released), has nothing to save. */
+ * Only a server that never became ready, whose copy was already saved
+ * (released), or whose volume the owner deleted, has nothing to save. */
 export function finalSavePlan(opts: {
   home?: Pick<
     CloudVolume,
@@ -379,6 +382,7 @@ export function finalSavePlan(opts: {
     | "released_instance"
     | "stop_instance"
     | "discard_requested_at"
+    | "state"
   >;
   instance: string;
   /** this instance became ready (or that can't be ruled out) */
@@ -397,6 +401,10 @@ export function finalSavePlan(opts: {
         }
       : { action: "nothing", reason: "no-volume" };
   }
+  // the owner deleted the volume (crypto-shredded): nothing can be saved
+  // into it any more, and nothing is wanted
+  if (home.state === "deleting")
+    return { action: "nothing", reason: "deleted" };
   const held = home.restored_instance === instance;
   if (
     (held || home.last_restored_instance === instance) &&

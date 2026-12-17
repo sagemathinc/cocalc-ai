@@ -35,7 +35,9 @@ export type CloudHomeCredentialReason =
   | "refresh"
   | "stop"
   | "retry"
-  | "revoke-and-restart";
+  | "revoke-and-restart"
+  /** the hub removes a deleted volume's objects */
+  | "delete";
 
 export interface CloudHomeR2Parent {
   account_id: string;

@@ -1,0 +1,559 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// Deleting a cloud /home volume (docs/managed-vm-cloud-home.md, "Deletion"):
+//
+// 1. Crypto-shred, in the same transaction that records the decision (the
+//    VM's deletion, the volume's, or the account's): password_encrypted is
+//    set to NULL, so the repository can't be opened from then on (the
+//    password decrypts the repository key; the VM's copy, in tmpfs, goes
+//    with its server). The row becomes state 'deleting', with an audit
+//    event (cloud_home_volume_deleted, ids only).
+// 2. Durable cleanup (the row is the queue): once no server can write to
+//    the volume any more (detached, its VM deleted or stopped), the hub
+//    removes the R2 prefixes vols/<id>/ and lock/vols/<id>/ with a
+//    credential it mints for just those prefixes from the hub's R2 admin
+//    token. Objects under lock/ can't be deleted until 7 days after each
+//    was created (Object Lock): refused deletes are retried daily until
+//    none is left; then the row is deleted.
+//
+// Kept volumes: when a VM is deleted and the owner keeps its /home, the
+// volume is detached (vm_id NULL, detached_from_vm_id set) when the
+// provider confirmed the server's deletion, and listed for the owner, who
+// can delete it later the same way.
+
+import getLogger from "@cocalc/backend/logger";
+import {
+  deleteR2Object,
+  listR2ObjectKeys,
+  type R2ObjectStoreAuth,
+} from "@cocalc/backend/r2";
+import getPool, { type PoolClient } from "@cocalc/database/pool";
+import type { ComputeVmRow } from "../types";
+import { getCloudHomeConfig } from "./config";
+import {
+  cloudVolumePrefixes,
+  mintCloudVolumeCredentials,
+  retireCloudVolumeCredentials,
+} from "./credentials";
+import { sanitizeSbCloudText, type CloudVolumeRole } from "./sb-cloud";
+
+const logger = getLogger("server:compute:cloud-home:deletion");
+
+export type CloudVolumeDeleteReason =
+  | "vm-delete"
+  | "volume-delete"
+  | "account-delete";
+
+type Queryable = Pick<PoolClient, "query">;
+
+/** Which volumes a deletion covers. */
+export type CloudVolumeSelector =
+  /** every volume of the VM, attached or already detached from it */
+  | { vm_id: string }
+  /** one volume of this owner */
+  | { id: string; owner_account_id: string }
+  /** every volume of the account */
+  | { owner_account_id: string };
+
+function selectorSql(
+  selector: CloudVolumeSelector,
+  first: number,
+): { clause: string; values: unknown[] } {
+  if ("vm_id" in selector) {
+    return {
+      clause: `(vm_id=$${first}::uuid OR detached_from_vm_id=$${first}::uuid)`,
+      values: [selector.vm_id],
+    };
+  }
+  if ("id" in selector) {
+    return {
+      clause: `id=$${first}::uuid AND owner_account_id=$${first + 1}::uuid`,
+      values: [selector.id, selector.owner_account_id],
+    };
+  }
+  return {
+    clause: `owner_account_id=$${first}::uuid`,
+    values: [selector.owner_account_id],
+  };
+}
+
+export interface ShreddedCloudVolume {
+  id: string;
+  role: CloudVolumeRole;
+  vm_id: string | null;
+}
+
+/** Crypto-shred the selected volumes and record why, with one audit event
+ * each (ids only), all in one statement on `db`: pass the client of the
+ * transaction that records the decision, so the decision and the shred
+ * commit together. Volumes already being deleted are left as they are.
+ * Returns the volumes shredded now. */
+export async function shredCloudVolumes(
+  db: Queryable,
+  opts: {
+    selector: CloudVolumeSelector;
+    reason: CloudVolumeDeleteReason;
+    actor_account_id: string | null;
+    actor_kind: string;
+    idempotency_key: string;
+  },
+): Promise<ShreddedCloudVolume[]> {
+  const sel = selectorSql(opts.selector, 5);
+  const { rows } = await db.query(
+    `WITH shredded AS (
+       UPDATE compute_cloud_volumes
+          SET password_encrypted=NULL, state='deleting',
+              delete_requested_at=NOW(), delete_requested_by=$1,
+              delete_reason=$2, cleanup_attempts=0, cleanup_next_at=NOW(),
+              cleanup_error=NULL, restored_instance=NULL, updated_at=NOW()
+        WHERE state <> 'deleting' AND ${sel.clause}
+        RETURNING id, role, vm_id, detached_from_vm_id, owner_account_id),
+     events AS (
+       INSERT INTO compute_resource_events (
+         id, resource_kind, resource_id, owner_account_id, project_id,
+         actor_account_id, actor_kind, action, idempotency_key, old_state,
+         new_state, status, details, created_at)
+       SELECT gen_random_uuid(), 'cloud_volume', s.id, s.owner_account_id,
+              NULL, $1, $3, 'cloud_home_volume_deleted', $4, NULL,
+              'deleting', 'success',
+              jsonb_build_object(
+                'vm_id', COALESCE(s.vm_id, s.detached_from_vm_id),
+                'role', s.role, 'reason', $2::text),
+              NOW()
+         FROM shredded s
+       RETURNING 1)
+     -- (a data-modifying CTE runs whether or not it is referenced)
+     SELECT id, role, COALESCE(vm_id, detached_from_vm_id) AS vm_id
+       FROM shredded`,
+    [
+      opts.actor_account_id,
+      opts.reason,
+      opts.actor_kind,
+      opts.idempotency_key,
+      ...sel.values,
+    ],
+  );
+  return rows.map(({ id, role, vm_id }) => ({ id, role, vm_id }));
+}
+
+/** Run fn in a transaction on its own client. */
+async function inTransaction<T>(
+  fn: (db: PoolClient) => Promise<T>,
+): Promise<T> {
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** What happens to a deleted VM's cloud /home. */
+export type CloudHomeOnVmDelete = "delete" | "keep";
+
+/** The owner (or an agent) deletes a VM: in ONE transaction, the VM is
+ * marked for deletion and, unless its /home is kept, its volumes are
+ * crypto-shredded; a kept /home gets an audit event too. Returns the VM
+ * row and the shredded volumes. */
+export async function recordVmDeletion(opts: {
+  vm_id: string;
+  cloud_home: CloudHomeOnVmDelete;
+  actor_account_id: string;
+  actor_kind: string;
+  idempotency_key: string;
+}): Promise<{ vm: ComputeVmRow; shredded: ShreddedCloudVolume[] }> {
+  return await inTransaction(async (db) => {
+    const { rows } = await db.query<ComputeVmRow>(
+      `UPDATE compute_vms SET desired_state='deleted', state='deleting',
+              updated_at=NOW()
+        WHERE id=$1 AND deleted_at IS NULL RETURNING *`,
+      [opts.vm_id],
+    );
+    if (!rows[0]) throw new Error("compute VM not found");
+    if (opts.cloud_home === "keep") {
+      await db.query(
+        `INSERT INTO compute_resource_events (
+           id, resource_kind, resource_id, owner_account_id, project_id,
+           actor_account_id, actor_kind, action, idempotency_key, old_state,
+           new_state, status, details, created_at)
+         SELECT gen_random_uuid(), 'cloud_volume', v.id, v.owner_account_id,
+                NULL, $2, $3, 'cloud_home_volume_kept', $4, v.state, v.state,
+                'success',
+                jsonb_build_object('vm_id', v.vm_id, 'role', v.role), NOW()
+           FROM compute_cloud_volumes v
+          WHERE v.vm_id=$1::uuid AND v.state <> 'deleting'`,
+        [
+          opts.vm_id,
+          opts.actor_account_id,
+          opts.actor_kind,
+          opts.idempotency_key,
+        ],
+      );
+      return { vm: rows[0], shredded: [] };
+    }
+    const shredded = await shredCloudVolumes(db, {
+      selector: { vm_id: opts.vm_id },
+      reason: "vm-delete",
+      actor_account_id: opts.actor_account_id,
+      actor_kind: opts.actor_kind,
+      idempotency_key: opts.idempotency_key,
+    });
+    return { vm: rows[0], shredded };
+  });
+}
+
+/** The owner deletes one kept volume (or, again, one being deleted: a
+ * no-op). Returns false if the owner has no such volume. Only a detached
+ * volume, or one whose VM is being deleted, can be deleted this way. */
+export async function deleteKeptCloudVolume(opts: {
+  id: string;
+  owner_account_id: string;
+  idempotency_key: string;
+}): Promise<{ found: boolean; shredded: boolean }> {
+  return await inTransaction(async (db) => {
+    const { rows } = await db.query(
+      `SELECT v.state, v.vm_id,
+              (v.vm_id IS NULL OR vm.desired_state='deleted'
+               OR vm.deleted_at IS NOT NULL) AS kept
+         FROM compute_cloud_volumes v
+         LEFT JOIN compute_vms vm ON vm.id = v.vm_id
+        WHERE v.id=$1 AND v.owner_account_id=$2
+        FOR UPDATE OF v`,
+      [opts.id, opts.owner_account_id],
+    );
+    if (!rows[0]) return { found: false, shredded: false };
+    if (rows[0].state === "deleting") return { found: true, shredded: false };
+    if (!rows[0].kept) {
+      throw new Error(
+        "this /home belongs to a VM that isn't deleted: delete the VM instead",
+      );
+    }
+    const shredded = await shredCloudVolumes(db, {
+      selector: { id: opts.id, owner_account_id: opts.owner_account_id },
+      reason: "volume-delete",
+      actor_account_id: opts.owner_account_id,
+      actor_kind: "human",
+      idempotency_key: opts.idempotency_key,
+    });
+    return { found: true, shredded: shredded.length > 0 };
+  });
+}
+
+/** Account deletion: every cloud /home volume the account owns on this bay
+ * is crypto-shredded (on `db`, the deletion's transaction) and queued for
+ * cleanup. */
+export async function shredAccountCloudVolumes(
+  db: Queryable,
+  opts: { account_id: string; actor_account_id: string | null },
+): Promise<ShreddedCloudVolume[]> {
+  return await shredCloudVolumes(db, {
+    selector: { owner_account_id: opts.account_id },
+    reason: "account-delete",
+    actor_account_id: opts.actor_account_id,
+    actor_kind: opts.actor_account_id ? "human" : "system",
+    idempotency_key: `account-delete:${opts.account_id}`,
+  });
+}
+
+/** The provider confirmed the VM's server is deleted: its volumes are
+ * detached (a kept one stays for the owner; one being deleted may now be
+ * cleaned up, since no server can write to it any more). */
+export async function detachCloudVolumesOfDeletedVm(
+  vm_id: string,
+): Promise<number> {
+  const { rowCount } = await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET vm_id=NULL, detached_from_vm_id=$1, detached_at=NOW(),
+            released_instance=COALESCE(restored_instance, released_instance),
+            restored_instance=NULL, stop_instance=NULL,
+            stop_requested_at=NULL, stop_attempt_at=NULL, stop_blocked=NULL,
+            discard_requested_at=NULL, discard_requested_by=NULL,
+            updated_at=NOW()
+      WHERE vm_id=$1`,
+    [vm_id],
+  );
+  return rowCount ?? 0;
+}
+
+/** A kept or deleting volume, as listed for its owner. */
+export interface OwnerCloudVolume {
+  id: string;
+  role: CloudVolumeRole;
+  state: "kept" | "deleting";
+  owning_bay_id: string;
+  /** the VM it belonged to, and its name */
+  vm_id: string | null;
+  vm_name: string | null;
+  detached_at: Date | null;
+  last_save_at: Date | null;
+  created_at: Date | null;
+  delete_requested_at: Date | null;
+  /** a deleting volume's cleanup is waiting (e.g. the 7-day lock) */
+  cleanup_error: string | null;
+}
+
+/** The owner's volumes without a live VM: kept ones, and ones being
+ * deleted (until their R2 objects are gone). */
+export async function listOwnerCloudVolumes(
+  owner_account_id: string,
+): Promise<OwnerCloudVolume[]> {
+  const { rows } = await getPool().query(
+    `SELECT v.id, v.role, v.state, v.owning_bay_id,
+            COALESCE(v.vm_id, v.detached_from_vm_id) AS vm_id,
+            vm.name AS vm_name, v.detached_at, v.last_push_at, v.created_at,
+            v.delete_requested_at, v.cleanup_error
+       FROM compute_cloud_volumes v
+       LEFT JOIN compute_vms vm
+         ON vm.id = COALESCE(v.vm_id, v.detached_from_vm_id)
+      WHERE v.owner_account_id=$1
+        AND (v.vm_id IS NULL OR v.state='deleting'
+             OR vm.desired_state='deleted' OR vm.deleted_at IS NOT NULL)
+      ORDER BY COALESCE(v.detached_at, v.delete_requested_at, v.created_at)
+               DESC NULLS LAST, v.id
+      LIMIT 500`,
+    [owner_account_id],
+  );
+  return rows.map((row) => ({
+    id: row.id,
+    role: row.role,
+    state: row.state === "deleting" ? "deleting" : "kept",
+    owning_bay_id: row.owning_bay_id,
+    vm_id: row.vm_id ?? null,
+    vm_name: row.vm_name ?? null,
+    detached_at: row.detached_at ?? null,
+    last_save_at: row.last_push_at ?? null,
+    created_at: row.created_at ?? null,
+    delete_requested_at: row.delete_requested_at ?? null,
+    cleanup_error: row.cleanup_error ?? null,
+  }));
+}
+
+// ---------- cleanup: remove the R2 objects, then the row ----------
+
+/** A pass that couldn't finish because objects are still locked is retried
+ * after a day; one that failed otherwise after an hour. */
+export const CLOUD_VOLUME_LOCKED_RETRY_MS = 24 * 60 * 60_000;
+export const CLOUD_VOLUME_ERROR_RETRY_MS = 60 * 60_000;
+/** a claimed pass that didn't finish (a crashed hub) is retried after this */
+const CLAIM_MS = 30 * 60_000;
+
+/** The R2 side of a cleanup, replaceable in tests. */
+export interface CloudVolumeObjectStore {
+  /** keys under the prefix */
+  list(prefix: string): Promise<string[]>;
+  /** delete one object (a missing one is fine) */
+  remove(key: string): Promise<void>;
+  /** done with this volume */
+  close(): void;
+}
+
+export type CloudVolumeObjectStoreFactory = (volume: {
+  id: string;
+  bucket: string;
+  role: CloudVolumeRole;
+  vm_id: string | null;
+}) => Promise<CloudVolumeObjectStore>;
+
+/** The real store: a credential minted for exactly the volume's two
+ * prefixes, from the VM /home parent key with the hub's R2 admin token. */
+export const r2CloudVolumeObjectStore: CloudVolumeObjectStoreFactory = async (
+  volume,
+) => {
+  const config = await getCloudHomeConfig();
+  if (!config) {
+    throw new Error("cloud /home isn't configured on this site (R2 settings)");
+  }
+  const vm_id = volume.vm_id ?? "";
+  const creds = await mintCloudVolumeCredentials({
+    r2: config.r2,
+    bucket: volume.bucket,
+    volume_id: volume.id,
+    role: volume.role,
+    vm_id,
+    reason: "delete",
+    permission: "object-read-write",
+    ttl_seconds: 60 * 60,
+  });
+  const auth: R2ObjectStoreAuth = {
+    endpoint: `https://${config.r2.account_id}.r2.cloudflarestorage.com`,
+    accessKey: creds.access_key_id,
+    secretKey: creds.secret_access_key,
+    sessionToken: creds.session_token,
+    bucket: volume.bucket,
+    region: "auto",
+  };
+  return {
+    list: (prefix) => listR2ObjectKeys({ auth, prefix }),
+    remove: (key) => deleteR2Object({ auth, key, acceptMissing: true }),
+    close: () =>
+      retireCloudVolumeCredentials({
+        credentials: creds,
+        parent_access_key_id: config.r2.parent_access_key_id,
+        bucket: volume.bucket,
+        volume_id: volume.id,
+        role: volume.role,
+        vm_id,
+        reason: "delete",
+        permission: "object-read-write",
+      }),
+  };
+};
+
+/** R2 refuses to delete an object under Object Lock (409
+ * ObjectLockedByBucketPolicy; 403 is treated the same): retried later. */
+function refusedDelete(err: unknown): boolean {
+  const status = (err as { statusCode?: number })?.statusCode;
+  return status === 403 || status === 409;
+}
+
+export type CloudVolumeCleanupOutcome =
+  | { id: string; outcome: "purged"; deleted: number }
+  | { id: string; outcome: "locked"; deleted: number; locked: number }
+  | { id: string; outcome: "error"; deleted: number; error: string };
+
+/** Claim the volumes due for cleanup (crypto-shredded, and no server can
+ * write to them any more) and remove their R2 objects. A volume whose
+ * prefixes are empty afterwards is deleted; otherwise it is retried later.
+ * Returns what happened to each. */
+export async function cleanupDeletedCloudVolumes({
+  limit = 10,
+  store = r2CloudVolumeObjectStore,
+}: {
+  limit?: number;
+  store?: CloudVolumeObjectStoreFactory;
+} = {}): Promise<CloudVolumeCleanupOutcome[]> {
+  const { rows } = await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET cleanup_next_at=NOW() + ($2::int * interval '1 millisecond'),
+            cleanup_attempts=COALESCE(cleanup_attempts, 0) + 1,
+            updated_at=NOW()
+      WHERE id IN (
+        SELECT v.id FROM compute_cloud_volumes v
+         WHERE v.state='deleting' AND v.password_encrypted IS NULL
+           AND COALESCE(v.cleanup_next_at, 'epoch') <= NOW()
+           -- no server can write to it: detached, its VM deleted, or
+           -- stopped (a stopped cloud /home VM has no server)
+           AND (v.vm_id IS NULL OR EXISTS (
+                 SELECT 1 FROM compute_vms vm
+                  WHERE vm.id=v.vm_id
+                    AND (vm.deleted_at IS NOT NULL
+                         OR (vm.state='stopped'
+                             AND vm.desired_state IN ('stopped', 'deleted')))))
+         ORDER BY v.cleanup_next_at NULLS FIRST
+         LIMIT $1 FOR UPDATE SKIP LOCKED)
+      RETURNING id, bucket, role, COALESCE(vm_id, detached_from_vm_id) AS vm_id`,
+    [limit, CLAIM_MS],
+  );
+  const outcomes: CloudVolumeCleanupOutcome[] = [];
+  for (const volume of rows) {
+    outcomes.push(await cleanupOne(volume, store));
+  }
+  return outcomes;
+}
+
+async function cleanupOne(
+  volume: {
+    id: string;
+    bucket: string;
+    role: CloudVolumeRole;
+    vm_id: string | null;
+  },
+  factory: CloudVolumeObjectStoreFactory,
+): Promise<CloudVolumeCleanupOutcome> {
+  let deleted = 0;
+  let locked = 0;
+  let store: CloudVolumeObjectStore | undefined;
+  try {
+    store = await factory(volume);
+    // vols/ first: HEAD goes first, so nothing looks like a live volume
+    for (const prefix of cloudVolumePrefixes(volume.id)) {
+      for (const key of await store.list(prefix)) {
+        if (!key.startsWith(prefix)) continue; // never outside the volume
+        try {
+          await store.remove(key);
+          deleted += 1;
+        } catch (err) {
+          if (!refusedDelete(err)) throw err;
+          locked += 1;
+        }
+      }
+    }
+    let left = 0;
+    for (const prefix of cloudVolumePrefixes(volume.id)) {
+      left += (await store.list(prefix)).length;
+    }
+    if (left === 0) {
+      await getPool().query(
+        `WITH gone AS (
+           DELETE FROM compute_cloud_volumes
+            WHERE id=$1 AND state='deleting' AND password_encrypted IS NULL
+            RETURNING id, owner_account_id, role)
+         INSERT INTO compute_resource_events (
+           id, resource_kind, resource_id, owner_account_id, project_id,
+           actor_account_id, actor_kind, action, idempotency_key, old_state,
+           new_state, status, details, created_at)
+         SELECT gen_random_uuid(), 'cloud_volume', g.id, g.owner_account_id,
+                NULL, NULL, 'worker', 'cloud_home_volume_purged',
+                'cloud-home-purged:' || g.id::text, 'deleting', 'deleted',
+                'success',
+                jsonb_build_object('vm_id', $2::text, 'role', g.role,
+                                   'objects_deleted', $3::int),
+                NOW()
+           FROM gone g`,
+        [volume.id, volume.vm_id, deleted],
+      );
+      logger.info("cloud /home volume purged", {
+        volume_id: volume.id,
+        deleted,
+      });
+      return { id: volume.id, outcome: "purged", deleted };
+    }
+    const message = `${left} object(s) still in storage${locked ? ` (${locked} locked: Object Lock keeps each for 7 days after it was written)` : ""}; retried daily`;
+    await scheduleCleanup(volume.id, CLOUD_VOLUME_LOCKED_RETRY_MS, message);
+    logger.info("cloud /home volume cleanup waits for the storage lock", {
+      volume_id: volume.id,
+      deleted,
+      locked,
+      left,
+    });
+    return { id: volume.id, outcome: "locked", deleted, locked: left };
+  } catch (err) {
+    const error =
+      sanitizeSbCloudText(`${(err as Error)?.message ?? err}`).slice(0, 500) ||
+      "cleanup failed";
+    await scheduleCleanup(volume.id, CLOUD_VOLUME_ERROR_RETRY_MS, error).catch(
+      () => {},
+    );
+    logger.warn("cloud /home volume cleanup failed", {
+      volume_id: volume.id,
+      deleted,
+      error,
+    });
+    return { id: volume.id, outcome: "error", deleted, error };
+  } finally {
+    store?.close();
+  }
+}
+
+async function scheduleCleanup(
+  id: string,
+  delayMs: number,
+  error: string,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET cleanup_next_at=NOW() + ($2::int * interval '1 millisecond'),
+            cleanup_error=$3, updated_at=NOW()
+      WHERE id=$1 AND state='deleting'`,
+    [id, delayMs, error],
+  );
+}

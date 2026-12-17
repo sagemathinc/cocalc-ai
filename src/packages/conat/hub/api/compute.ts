@@ -216,6 +216,28 @@ export interface ComputeVmCloudHomeStatus {
   restore_failures?: number;
 }
 
+/** A cloud /home volume without a live VM, as listed for its owner: kept
+ * when its VM was deleted, or being deleted. Never credentials, bucket or
+ * repository details. */
+export interface ComputeCloudVolume {
+  id: string;
+  role: "home" | "ckpt" | "base";
+  /** kept: detached and readable, billed as storage; deleting:
+   * crypto-shredded (unreadable), its stored bytes removed within 7 days */
+  state: "kept" | "deleting";
+  owning_bay_id: string;
+  /** the VM it belonged to */
+  vm_id: string | null;
+  vm_name: string | null;
+  detached_at: string | Date | null;
+  /** its last save */
+  last_save_at: string | Date | null;
+  created_at: string | Date | null;
+  delete_requested_at: string | Date | null;
+  /** deleting, but some stored bytes are still locked (retried daily) */
+  cleanup_waiting: boolean;
+}
+
 export interface ComputeVmInstanceTiming {
   generation: number;
   created_at: string | Date;
@@ -425,6 +447,8 @@ export const compute = {
   saveCloudHome: authFirstRequireAccount,
   stopVmDiscardUnsaved: authFirstRequireAccount,
   deleteVm: authFirstRequireAccountOrComputeAgent,
+  listCloudVolumes: authFirstRequireAccount,
+  deleteCloudVolume: authFirstRequireAccount,
   setVmTtl: authFirstRequireAccountOrComputeAgent,
   setVmFundingMode: authFirstRequireAccountOrComputeAgent,
   setVmMachineType: authFirstRequireAccountOrComputeAgent,
@@ -564,13 +588,33 @@ export interface ComputeApi
     id_or_name: string;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
+  /** Delete a VM. For a cloud /home VM, `cloud_home` says what happens to
+   * its /home in cloud storage: "delete" (the default) makes it unreadable
+   * at once (crypto-shredded in the same transaction as the deletion) and
+   * removes the stored bytes within 7 days (the storage lock); "keep"
+   * detaches it and lists it in listCloudVolumes, as of its last save. */
   deleteVm: (opts: {
     account_id?: string;
     browser_id?: string;
     session_hash?: string;
     id_or_name: string;
     idempotency_key: string;
+    cloud_home?: "delete" | "keep";
   }) => Promise<ComputeVm>;
+  /** The caller's cloud /home volumes without a live VM (kept, or being
+   * deleted), on the bay that answers. */
+  listCloudVolumes: (opts: {
+    account_id?: string;
+  }) => Promise<ComputeCloudVolume[]>;
+  /** Delete a kept cloud /home volume (owner only, fresh auth): unreadable
+   * at once, stored bytes removed within 7 days. Returns the new list. */
+  deleteCloudVolume: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    id: string;
+    idempotency_key: string;
+  }) => Promise<ComputeCloudVolume[]>;
   setVmTtl: (opts: {
     account_id?: string;
     browser_id?: string;

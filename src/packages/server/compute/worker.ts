@@ -176,6 +176,10 @@ import {
   type CloudHomeFinalSaveResult,
 } from "./cloud-home/lifecycle";
 import {
+  cleanupDeletedCloudVolumes,
+  detachCloudVolumesOfDeletedVm,
+} from "./cloud-home/deletion";
+import {
   STOP_PUSH_RETRY_MS,
   STOP_PUSH_SLOW_RETRY_MS,
   stopDecision,
@@ -3582,6 +3586,10 @@ async function remove(vm: ComputeVmRow) {
   }
   await renewCurrentComputeWorkLease();
   await detachComputeVolumeFromVm(vm.id);
+  // The server is gone, so nothing writes to its cloud /home any more: a
+  // kept volume is detached for its owner, and one being deleted (crypto-
+  // shredded when the deletion was decided) may now have its objects removed.
+  await detachCloudVolumesOfDeletedVm(vm.id);
   const next = (await updateComputeVm(vm.id, {
     state: "deleted",
     desired_state: "deleted",
@@ -4754,6 +4762,28 @@ export function startComputeVmWorker(
         cloudHomeSweepRunning = false;
       });
   }, intervalMs);
+  // Deleted cloud /home volumes: remove their stored objects (the rows are
+  // the durable queue; locked objects are retried daily), then the rows.
+  let cloudVolumeCleanupRunning = false;
+  let lastCloudVolumeCleanup = 0;
+  const cloudVolumeCleanupTimer = setInterval(() => {
+    if (
+      stopped ||
+      !queueSchemaReady ||
+      cloudVolumeCleanupRunning ||
+      Date.now() - lastCloudVolumeCleanup < 60_000
+    )
+      return;
+    lastCloudVolumeCleanup = Date.now();
+    cloudVolumeCleanupRunning = true;
+    void cleanupDeletedCloudVolumes()
+      .catch((err) =>
+        logger.warn("cloud /home volume cleanup sweep failed", { err }),
+      )
+      .finally(() => {
+        cloudVolumeCleanupRunning = false;
+      });
+  }, intervalMs);
   const stopTimer = setInterval(() => {
     if (stopped || !queueSchemaReady || stopSweepRunning) return;
     stopSweepRunning = true;
@@ -4779,5 +4809,6 @@ export function startComputeVmWorker(
     clearInterval(closureTimer);
     clearInterval(stopTimer);
     clearInterval(cloudHomeTimer);
+    clearInterval(cloudVolumeCleanupTimer);
   };
 }

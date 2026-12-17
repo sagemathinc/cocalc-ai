@@ -38,6 +38,7 @@ function vm(provider: string, name: string) {
 let mockVms: any[] = [];
 const mockSaveCloudHome = jest.fn(async (..._a: any[]) => mockVms[0]);
 const mockStopVmDiscardUnsaved = jest.fn(async (..._a: any[]) => mockVms[0]);
+const mockDeleteVm = jest.fn(async (..._a: any[]) => mockVms[0]);
 // fresh auth: the action runs (as after a fresh sign-in)
 const mockRunFreshAuthAction = jest.fn(async (action: () => Promise<void>) => {
   await action();
@@ -46,6 +47,7 @@ const mockRunFreshAuthAction = jest.fn(async (action: () => Promise<void>) => {
 beforeEach(() => {
   mockSaveCloudHome.mockClear();
   mockStopVmDiscardUnsaved.mockClear();
+  mockDeleteVm.mockClear();
   mockRunFreshAuthAction.mockClear();
   mockVms = [vm("hyperstack", "hs-vm"), vm("gcp", "gcp-vm")];
 });
@@ -62,6 +64,8 @@ jest.mock("@cocalc/frontend/webapp-client", () => ({
           listVmProjectAccess: async () => [],
           saveCloudHome: (...a: any[]) => mockSaveCloudHome(...a),
           stopVmDiscardUnsaved: (...a: any[]) => mockStopVmDiscardUnsaved(...a),
+          deleteVm: (...a: any[]) => mockDeleteVm(...a),
+          listCloudVolumes: async () => [],
         },
       },
     },
@@ -418,5 +422,34 @@ describe("Save /home now", () => {
     render(<ProjectComputeVms />);
     await openManage("gcp-vm");
     expect(screen.queryByRole("menuitem", { name: /Save \/home/ })).toBeNull();
+  });
+
+  it("deleting a cloud /home VM asks about /home; keeping it is sent", async () => {
+    mockVms[0] = cloudHome({ state: "stopped", desired_state: "stopped" });
+    render(<ProjectComputeVms />);
+    const user = await openManage("hs-vm");
+    await user.click(screen.getByRole("menuitem", { name: /Delete VM/ }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete hs-vm?",
+    });
+    expect(
+      within(dialog).getByRole("radio", { name: /Delete \/home/ }),
+    ).toBeChecked();
+    await user.click(
+      within(dialog).getByRole("radio", { name: /Keep \/home/ }),
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Delete VM" }));
+    expect(mockDeleteVm).toHaveBeenCalledTimes(1);
+    expect(mockDeleteVm.mock.calls[0][0]).toEqual({
+      id_or_name: "hs-vm-id",
+      idempotency_key: expect.any(String),
+      browser_id: "browser-1",
+      cloud_home: "keep",
+    });
+    expect(
+      await screen.findByText(
+        "VM 'hs-vm' is being deleted; its /home is kept under Kept /home data.",
+      ),
+    ).toBeInTheDocument();
   });
 });

@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { Command } from "commander";
+import type { ComputeCloudVolume } from "@cocalc/conat/hub/api/compute";
 import type { CourseVmFundingSource } from "@cocalc/util/compute-vm-funding";
 import {
   requireSponsoredHomeVolumes,
@@ -601,6 +602,42 @@ export function vmLifecycleSummary(row: any) {
     stop_after_minutes: row.stop_after_minutes ?? null,
     ...(row.error ? { error: row.error } : {}),
   };
+}
+
+/** A kept cloud /home volume by id, or by an unambiguous id prefix of at
+ * least 8 characters. */
+export function resolveCloudVolume(
+  rows: ComputeCloudVolume[],
+  id: string,
+): ComputeCloudVolume {
+  const wanted = `${id ?? ""}`.trim().toLowerCase();
+  const exact = rows.find((v) => v.id === wanted);
+  if (exact) return exact;
+  const matches =
+    wanted.length >= 8 ? rows.filter((v) => v.id.startsWith(wanted)) : [];
+  if (matches.length === 1) return matches[0];
+  throw Error(
+    matches.length > 1
+      ? `cloud volume id '${id}' is ambiguous`
+      : `cloud volume '${id}' not found (see vm volume cloud list)`,
+  );
+}
+
+export function cloudVolumeListSummary(rows: ComputeCloudVolume[]) {
+  return rows.map((v) => ({
+    id: v.id,
+    role: v.role,
+    state:
+      v.state === "deleting"
+        ? v.cleanup_waiting
+          ? "deleting (unreadable; stored bytes removed after the 7-day storage lock)"
+          : "deleting (unreadable)"
+        : "kept",
+    vm: v.vm_name ?? v.vm_id ?? null,
+    last_saved: v.last_save_at ?? null,
+    detached: v.detached_at ?? null,
+    bay: v.owning_bay_id,
+  }));
 }
 
 export function volumeListSummary(rows: any[]) {
@@ -1392,15 +1429,27 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     );
 
   vm.command("delete <vm>")
-    .description("delete a VM lease and its persistent root disk")
+    .description(
+      "delete a VM lease and its persistent root disk. A cloud /home is deleted too: unreadable at once, its stored bytes removed within 7 days (storage lock); --keep-home keeps it (as of its last save), see vm volume cloud list",
+    )
     .option("--wait", "wait for provider deletion", false)
+    .option(
+      "--keep-home",
+      "keep the VM's cloud /home (as of its last save) instead of deleting it",
+      false,
+    )
     .action(
-      async (idOrName: string, opts: { wait?: boolean }, command: Command) => {
+      async (
+        idOrName: string,
+        opts: { wait?: boolean; keepHome?: boolean },
+        command: Command,
+      ) => {
         await withContext(command, "vm delete", async (ctx) => {
           requireAccountAuth(ctx, "vm delete");
           const result = await ctx.hub.compute.deleteVm({
             id_or_name: idOrName,
             idempotency_key: randomUUID(),
+            ...(opts.keepHome ? { cloud_home: "keep" as const } : {}),
           });
           if (!opts.wait) return result;
           return await waitForState(
@@ -1741,6 +1790,52 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         });
       },
     );
+
+  const cloudVolume = volume
+    .command("cloud")
+    .description(
+      "cloud /home volumes kept from deleted VMs (and ones being deleted)",
+    );
+
+  cloudVolume
+    .command("list")
+    .description(
+      "list your cloud /home volumes without a live VM: kept, or being deleted",
+    )
+    .action(async (_opts: unknown, command: Command) => {
+      await withContext(command, "vm volume cloud list", async (ctx) => {
+        requireAccountAuth(ctx, "vm volume cloud list");
+        return cloudVolumeListSummary(
+          await ctx.hub.compute.listCloudVolumes({}),
+        );
+      });
+    });
+
+  cloudVolume
+    .command("delete <id>")
+    .description(
+      "delete a kept cloud /home volume: unreadable at once, its stored bytes removed within 7 days (storage lock)",
+    )
+    .requiredOption("--confirm <id>", "repeat the volume id")
+    .action(async (id: string, opts: { confirm: string }, command: Command) => {
+      const idempotencyKey = randomUUID();
+      await withContext(command, "vm volume cloud delete", async (ctx) => {
+        requireAccountAuth(ctx, "vm volume cloud delete");
+        if (`${opts.confirm ?? ""}`.trim() !== `${id}`.trim()) {
+          throw Error("--confirm must repeat the volume id exactly");
+        }
+        const volume = resolveCloudVolume(
+          await ctx.hub.compute.listCloudVolumes({}),
+          id,
+        );
+        return cloudVolumeListSummary(
+          await ctx.hub.compute.deleteCloudVolume({
+            id: volume.id,
+            idempotency_key: idempotencyKey,
+          }),
+        );
+      });
+    });
 
   volume
     .command("delete <volume>")
