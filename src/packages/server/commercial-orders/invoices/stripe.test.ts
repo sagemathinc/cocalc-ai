@@ -399,6 +399,48 @@ describe("commercial Stripe invoices", () => {
     );
   });
 
+  it("creates a GBP Stripe draft with card and UK bank transfer only", async () => {
+    const gbSettings = {
+      payment_method_types: ["card", "customer_balance"],
+      payment_method_options: {
+        customer_balance: {
+          funding_type: "bank_transfer",
+          bank_transfer: { type: "gb_bank_transfer" },
+        },
+      },
+    };
+    const invoice = invoiceFixture({ currency: "gbp" });
+    const order = orderFixture({ currency: "gbp" });
+    const stripeInvoice = stripeInvoiceFixture({
+      currency: "gbp",
+      payment_settings: gbSettings,
+    });
+    mockGetCommercialOrder.mockResolvedValue(order);
+    mockCreateCommercialInvoiceIntent.mockResolvedValue({ order, invoice });
+    stripe.invoices.create.mockResolvedValue(stripeInvoice);
+    stripe.invoices.retrieve.mockResolvedValue(stripeInvoice);
+    stripe.invoices.listLineItems.mockResolvedValueOnce({ data: [] });
+
+    await createStripeCommercialInvoiceDraft({
+      id: "co_1",
+      account_id: "admin-1",
+      expected_version: 4,
+      reason: "UK customer accepted the GBP quote",
+    });
+
+    expect(stripe.invoices.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        currency: "gbp",
+        payment_settings: gbSettings,
+      }),
+      expect.anything(),
+    );
+    expect(stripe.invoiceItems.create).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: 390000, currency: "gbp" }),
+      expect.anything(),
+    );
+  });
+
   it("uses the approved invoice memo as the Stripe draft description", async () => {
     const memo = "University PO 5874860; campus adoption pilot.";
     const order = orderFixture({

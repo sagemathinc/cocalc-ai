@@ -260,6 +260,7 @@ Receivable**:
 | \`commercial_receivables_manual_settlement_enabled\` | Recording externally verified checks, wires, or other manual settlements. |
 | \`commercial_receivables_reconciliation_enabled\` | Manual reconciliation, durable webhook processing, and scheduled reconciliation. |
 | \`commercial_receivables_fulfillment_enabled\` | Site-license linking, provisioning, and ending fulfillment. |
+| \`commercial_receivables_gbp_enabled\` | Creating orders in GBP or changing an order to GBP. Existing GBP orders stay readable and workable while it is off. See Currencies. |
 
 All controls default off. Normal rollout enables visibility first, then order
 mutations, Stripe quote creation in test mode, quote finalization, quote
@@ -614,12 +615,64 @@ operations therefore reserve durable idempotency keys before remote calls.
 There may be only one active creating, draft, or open invoice per order.
 Corrections after finalization use void and reissue rather than editing history.
 
+## Currencies
+
+An order is denominated in exactly one currency, currently \`usd\` (the
+default) or \`gbp\`. Its quotes, invoices, and payments use the same currency.
+CoCalc never converts between currencies and never adds amounts in different
+currencies together: diagnostics, metrics, CRM customer totals, and revenue
+analytics report each currency separately, and the revenue dashboard merges
+only USD site-license amounts into its USD charts. \`admin receivables list
+--currency gbp\` restricts the queue to one currency; \`--min-amount\` and
+\`--max-amount\` compare in each order's own currency.
+
+The currency can change only while the order has no live quote, invoice, or
+recorded payment, and only when the change is explicit: the admin form
+confirms it when you pick a different currency, and the CLI \`update\` and
+\`revise\` commands require \`--change-currency\`. An update that would change
+the currency without that confirmation (for example from an outdated browser
+tab that still sends \`usd\`) is rejected. Stripe invoices offer card and bank transfer in both
+currencies: USD adds ACH debit and a US virtual bank account (which also takes
+SWIFT wires), and GBP adds a UK virtual bank account (sort code and account
+number). Bacs Direct Debit is not offered.
+
+Membership-seat orders are fulfilled with packages created by
+\`cocalc admin purchase membership-package\`. For a non-USD order, always use
+\`--source free\`: the commercial order, in its own currency, is the only
+revenue record for that sale. Do not pass a converted USD \`--price\` (it would
+record an unreconcilable second revenue figure), and never pass the GBP amount
+as \`--price\`.
+
+### Enabling GBP (deploy and recovery)
+
+GBP is fenced by \`commercial_receivables_gbp_enabled\` (default off). While
+it is off, creating a GBP order or changing an order to GBP is rejected with
+an explanatory error; reading and working existing GBP orders is unaffected.
+Commercial orders live on the seed bay, so the setting is read there.
+
+Enable it only after both of these are true:
+
+1. The seed bay's schema sync has run on the new version (it replaces the
+   legacy USD-only currency checks with the USD/GBP allowlist).
+2. Every hub and every admin frontend runs the GBP-capable version. Reload
+   open admin tabs. During the rolling upgrade the CRM keeps its older
+   USD-only fields and site-license revenue analytics returns only USD rows to
+   older clients, so mixed versions report correct USD figures.
+
+Once a GBP order exists the release is forward-only: older code would
+misreport GBP amounts as USD or refuse those rows. If something goes wrong,
+turn the setting off (no new GBP orders) and fix forward with a new release;
+do not roll hubs or the schema back to a USD-only version while GBP rows
+exist.
+
 ## Manual payments
 
 Use manual settlement only after verifying an external payment independently.
 Record the exact amount, currency, received date, method, and a non-secret
 reference such as a check number or bank confirmation identifier. The command
 requires fresh auth, the current version, an audit reason, and \`--commit\`.
+\`payment record --currency\` defaults to the order's currency, and a payment
+in any other currency is rejected.
 
 Manual settlement records a commercial payment. It does not add spendable
 credit to a CoCalc account.
@@ -657,8 +710,10 @@ or calculate a cross-currency total.
 local records, which can lag Stripe until webhook processing or reconciliation.
 Closing or cancelling an order does not remove an open invoice balance. The
 older \`amounts.open_amount\`, \`amounts.overdue_amount\`, and
-\`amounts.fulfilled_unpaid_amount\` fields now report USD-only invoice balances;
-use \`amounts_by_currency\` for integrations that need other currencies.
+\`amounts.fulfilled_unpaid_amount\` fields are deprecated: they report USD
+invoice balances only and silently omit GBP (or any other currency). The admin
+UI, the \`commercial_receivables_queue_amount\` metric (one series per
+\`currency\` label), and integrations must use \`amounts_by_currency\`.
 
 ### Choose the scope of invoice discovery
 

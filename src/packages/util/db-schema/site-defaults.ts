@@ -138,6 +138,7 @@ export type SiteSettingsKeys =
   | "commercial_receivables_manual_settlement_enabled"
   | "commercial_receivables_reconciliation_enabled"
   | "commercial_receivables_fulfillment_enabled"
+  | "commercial_receivables_gbp_enabled"
   | "crm_visible"
   | "crm_mutations_enabled"
   | "crm_pipeline_mutations_enabled"
@@ -1598,6 +1599,16 @@ export const site_settings_conf: SiteSettings = {
     valid: only_booleans,
     to_val: to_bool,
     tags: ["Commercialization", "Licensing"],
+    group: "Billing & Commerce",
+    subgroup: "Accounts Receivable",
+  },
+  commercial_receivables_gbp_enabled: {
+    name: "Enable GBP commercial orders",
+    desc: "Allow creating commercial orders in GBP and changing an order's currency to GBP. Existing GBP orders remain readable and workable while this is off. Enable only after the seed bay's schema sync has run and every hub and admin frontend runs a GBP-capable version; once GBP orders exist the release is forward-only.",
+    default: "no",
+    valid: only_booleans,
+    to_val: to_bool,
+    tags: ["Commercialization"],
     group: "Billing & Commerce",
     subgroup: "Accounts Receivable",
   },
