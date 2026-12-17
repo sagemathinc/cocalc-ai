@@ -42,10 +42,9 @@ function deps(
     binaryPath: async () => "/data/sb-cloud/sb-cloud",
     check: async () =>
       opts.runs === false
-        ? { ok: false, error: "`sb-cloud --version` failed on the hub" }
+        ? { ok: false, error: "`sb-cloud --help` failed on the hub" }
         : {
             ok: true,
-            version: "sb-cloud 0.4.2",
             sandbox: opts.unsandboxed
               ? { mode: "unsandboxed-allowed" as const }
               : {
@@ -65,7 +64,7 @@ function deps(
 test("ready: healthy, new VMs allowed", async () => {
   const h = await cloudHomeHealth(deps());
   expect(h).toMatchObject({ level: "healthy", newVmsAllowed: true });
-  expect(h.details).toContain("Hub sb-cloud: sb-cloud 0.4.2");
+  expect(h.details).toContain("Hub sb-cloud: pinned build aaaaaaaaaaaa");
   await expect(assertNewCloudHomeVmAllowed(deps())).resolves.toBeUndefined();
 });
 
@@ -80,7 +79,7 @@ test("not configured: nothing to report", async () => {
 test("sb-cloud that doesn't run on the hub is critical", async () => {
   const h = await cloudHomeHealth(deps({ runs: false }));
   expect(h.level).toBe("critical");
-  expect(h.details.join("\n")).toMatch(/--version` failed on the hub/);
+  expect(h.details.join("\n")).toMatch(/--help` failed on the hub/);
   // (and retention can't be confirmed either)
   expect(h.newVmsAllowed).toBe(false);
 });

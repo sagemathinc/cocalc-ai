@@ -388,7 +388,8 @@ export function spawnHubSbCloud({
 
 export interface HubSbCloudCheck {
   ok: boolean;
-  /** the first line of `sb-cloud --version` */
+  /** (unused: sb-cloud has no version flag; the health check names the
+   *  pinned build by its sha256) */
   version?: string;
   error?: string;
   /** how it runs: in the operator's sandbox (its command), or unsandboxed
@@ -396,7 +397,8 @@ export interface HubSbCloudCheck {
   sandbox?: { mode: HubSbCloudSandbox["mode"]; command?: string };
 }
 
-/** Whether the hub can run its sb-cloud at all: `sb-cloud --version`,
+/** Whether the hub can run its sb-cloud at all: `sb-cloud --help` (sb-cloud
+ * has no version flag: `--version` is a usage error, exit 2),
  * wrapped like every run. Every save and restore needs it (the hub reads
  * R2's HEAD itself), so the binary must be built for the hub's
  * architecture, not only the VMs'. */
@@ -423,7 +425,7 @@ export async function checkHubSbCloud(
   };
   const r = await spawnHubSbCloud({
     binary,
-    args: ["--version"],
+    args: ["--help"],
     env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
     timeoutMs: 20_000,
     maxStdoutBytes: 4096,
@@ -431,10 +433,9 @@ export async function checkHubSbCloud(
   if (r.exit_code !== 0) {
     return {
       ok: false,
-      error: `\`sb-cloud --version\` failed on the hub (exit ${r.exit_code}): is the binary built for this hub's architecture (${process.arch}) and executable${sandbox.prefix.length ? ", and does the sandbox (COCALC_SB_CLOUD_SANDBOX) work" : ""}? Every cloud /home save and restore needs it.`,
+      error: `\`sb-cloud --help\` failed on the hub (exit ${r.exit_code}): is the binary built for this hub's architecture (${process.arch}) and executable${sandbox.prefix.length ? ", and does the sandbox (COCALC_SB_CLOUD_SANDBOX) work" : ""}? Every cloud /home save and restore needs it.`,
       sandbox: how,
     };
   }
-  const version = r.stdout.trim().split("\n")[0]?.slice(0, 120) || undefined;
-  return { ok: true, version, sandbox: how };
+  return { ok: true, sandbox: how };
 }

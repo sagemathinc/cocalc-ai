@@ -5,7 +5,7 @@
 
 // Is this hub ready for cloud /home (docs/managed-vm-cloud-home.md,
 // "Before real users")?
-// - the hub can run its pinned sb-cloud (`sb-cloud --version`): every save
+// - the hub can run its pinned sb-cloud (`sb-cloud --help`): every save
 //   and restore needs it, since the hub reads R2's HEAD itself;
 // - scheduled retention is on and the pinned binary has forget/prune;
 //   otherwise every snapshot is kept forever, including deleted files'
@@ -124,6 +124,11 @@ export async function cloudHomeHealth(
     let binary: { path: string; sha256: string } | undefined;
     try {
       binary = await deps.binary();
+      if (check.ok) {
+        details.push(
+          `Hub sb-cloud: pinned build ${binary.sha256.slice(0, 12)}`,
+        );
+      }
     } catch (err) {
       level = "critical";
       details.push(`${(err as Error)?.message ?? err}`);

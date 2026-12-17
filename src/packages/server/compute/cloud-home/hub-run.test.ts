@@ -172,13 +172,16 @@ test("the operator's sandbox prefix wraps the binary", async () => {
   expect(r.stdout.trim().split("\n")).toEqual(["SANDBOXED", "ran"]);
 });
 
-test("the hub's own check runs sb-cloud --version, with a clear error", async () => {
+test("the hub's own check runs sb-cloud --help (it has no version flag), with a clear error", async () => {
   const bin = join(dir, "sb-cloud");
-  writeFileSync(bin, '#!/bin/sh\necho "sb-cloud 0.4.2"\n');
+  // (like the real sb-cloud: --help works, --version is a usage error, exit 2)
+  writeFileSync(
+    bin,
+    '#!/bin/sh\ncase "$1" in --help) echo "sb cloud (step 1)"; exit 0;; *) echo "error: unexpected argument" >&2; exit 2;; esac\n',
+  );
   chmodSync(bin, 0o755);
   expect(await checkHubSbCloud(bin)).toEqual({
     ok: true,
-    version: "sb-cloud 0.4.2",
     sandbox: { mode: "unsandboxed-allowed", command: undefined },
   });
   expect(await checkHubSbCloud(join(dir, "missing"))).toMatchObject({
@@ -223,7 +226,7 @@ test("without a sandbox the hub runs sb-cloud only under the development overrid
   delete process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED;
   const bin = join(dir, "sb-cloud");
   const marker = join(dir, "ran");
-  writeFileSync(bin, `#!/bin/sh\ntouch ${marker}\necho "sb-cloud 0.4.2"\n`);
+  writeFileSync(bin, `#!/bin/sh\ntouch ${marker}\necho "sb cloud (step 1)"\n`);
   chmodSync(bin, 0o755);
   expect(await checkHubSbCloud(bin)).toMatchObject({
     ok: false,
@@ -231,7 +234,7 @@ test("without a sandbox the hub runs sb-cloud only under the development overrid
   });
   const r = await spawnHubSbCloud({
     binary: bin,
-    args: ["--version"],
+    args: ["--help"],
     env: {},
     timeoutMs: 5_000,
   });
@@ -244,7 +247,6 @@ test("without a sandbox the hub runs sb-cloud only under the development overrid
   process.env.COCALC_SB_CLOUD_SANDBOX = JSON.stringify([wrapper]);
   expect(await checkHubSbCloud(bin)).toEqual({
     ok: true,
-    version: "sb-cloud 0.4.2",
     sandbox: { mode: "sandboxed", command: wrapper },
   });
 });
