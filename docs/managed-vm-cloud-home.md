@@ -245,11 +245,26 @@ Built in `server/compute/cloud-home/deletion.ts`.
 - Objects R2 refuses to delete (409 ObjectLockedByBucketPolicy, or 403) are retried daily (`cleanup_next_at`, `cleanup_attempts`, `cleanup_error`) until none are left. Any other failure, such as a failed mint, is retried after an hour.
 - **The 7-day lock:** objects under `lock/` can't be deleted until 7 days after each was created (the bucket's Object Lock rule), so some ciphertext stays in R2 for up to 7 days after a deletion, plus up to one day for the daily retry. Crypto-shredding covers that gap: without the password, nothing that remains can be decrypted.
 
-**Account deletion** (`server/accounts/delete.ts`): in the transaction that marks the account deleted, every `compute_cloud_volumes` row with that `owner_account_id` is crypto-shredded and queued for cleanup, with `delete_reason='account-delete'`. This covers volumes attached to a VM, kept and stopped alike. A volume still attached to a running VM is cleaned up once that VM is stopped or deleted.
+**Account deletion** (`server/accounts/delete.ts`, on the account's home bay), in the transaction that marks the account deleted:
+
+- Every live managed VM of the account on this bay (`owning_bay_id` = this bay, not deleted) is marked for deletion: `desired_state='deleted'`, `state='deleting'`, a `delete` event (reason `account-delete`, actor the deleting admin or system) and `delete` work queued. A cloud /home VM gets `cloud_home_on_delete='delete'`, overriding an earlier "keep". The worker then deletes the server (and with it the volume password in its tmpfs), and its volumes are detached and cleaned up. This includes course-funded VMs, as an owner's own `deleteVm` does; their settlement follows the deletion as usual. The VMs are marked first, so their rows are locked before the shred.
+- Every `compute_cloud_volumes` row with that `owner_account_id` is crypto-shredded and queued for cleanup, with `delete_reason='account-delete'`: attached, kept and stopped alike.
+
+**Deleted-account sweep** (`server/compute/cloud-home/account-sweep.ts`, every bay's worker, with the cleanup sweep every minute): any live VM on this bay, or volume not yet deleting, whose owner is deleted gets the same treatment (actor `system`). How a bay learns of the deletion:
+
+- Its own `accounts` row says `deleted=true` (only the deletion sets it; nothing clears it). That is the home bay, as a backstop to the transaction.
+- An account homed elsewhere, or without a row here: the bay asks other bays what their `accounts` row says (account facts, `accountDeletionState`): the directory's home bay, following `home_bay_id` across rehomes; once the deletion has removed the directory entry, the bay its own row names (a rehome's source keeps a row naming the new home), then every bay in the registry. Only a bay's own `deleted=true` counts; a failed or malformed answer deletes nothing and is retried after 15 minutes.
+- Each such account is asked about at most hourly (at most 50 per sweep). So on a bay other than the home bay, a deleted account's VMs keep running, and its volumes stay readable, for **up to about an hour** after the deletion. Not covered: a bay that can't reach the others (retried), and an account no bay has a row for.
 
 **Project removal** doesn't touch cloud /home volumes. They are owned by the account (the VM's owner), not by a project: a project only gets access to a VM.
 
-**Multibay:** volumes live on the bay that owned their VM. Account deletion, `listCloudVolumes` and `deleteCloudVolume` act on the bay that runs them, the account's home bay. To keep that true, a cloud /home VM can only be created on the account's home bay (`createVm` refuses otherwise). A volume left on another bay after an account rehome is NOT covered yet: the inter-bay fan-out must ship before any rehome or multi-bay production use of cloud /home (sec2 NOTE-6, vanta).
+**Multibay:** volumes live on the bay that owned their VM (`owning_bay_id`), which after a rehome is not the account's home bay. A cloud /home VM can only be created on the account's home bay (`createVm` refuses otherwise).
+
+- `listCloudVolumes`: aggregated from every bay (`server/compute/owner-resource-routing.ts`, inter-bay `computeOwnerResources` with kind `cloud_volume`); each bay reports only the volumes it owns, and a response with another owner, another bay or a duplicate fails the whole list (as for VMs and volumes). An unreachable bay fails the list rather than hiding its volumes.
+- `deleteCloudVolume` and `renewCloudVolume`: the account's home bay finds the volume's owning bay in that list and forwards the call there (inter-bay `computeOwnerMutate`; the owning bay checks the row's `owner_account_id` and `owning_bay_id`). Fresh auth is checked at the account's home bay, from the forwarded session, as for other owner commands. Agents are refused, and never forwarded.
+- Account deletion: the home bay in its transaction, every other bay by the sweep (see Account deletion).
+- Single-bay sites: unchanged (no routing; the sweep reads only the local `accounts` row).
+- Covered by the two-bay suite (`src/scripts/multibay/multibay.test.mjs`, "cloud /home volumes on a bay other than the owner's home").
 
 ## Audit
 

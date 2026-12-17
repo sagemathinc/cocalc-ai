@@ -28,6 +28,14 @@ export interface InterBayAccountFactsApi {
     account_id: string;
     grant: string | null;
   }): Promise<any>;
+  /** Whether this bay's accounts row says the account is deleted, and the
+   * home bay that row names (null: no row here). Answered by any bay, not
+   * only the home bay: after a deletion the directory entry is gone, so a
+   * bay holding compute resources of an account homed elsewhere asks the
+   * bay it last knew as home and follows home_bay_id after a rehome. */
+  accountDeletionState(opts: {
+    account_id: string;
+  }): Promise<{ deleted: boolean; home_bay_id: string | null }>;
 }
 
 const SERVICE = "inter-bay-account-facts";

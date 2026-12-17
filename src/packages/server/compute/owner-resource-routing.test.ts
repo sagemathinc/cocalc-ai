@@ -5,6 +5,7 @@
 import { randomUUID } from "node:crypto";
 import {
   computeOwnerResourcesOnBay,
+  listComputeOwnerCloudVolumes,
   listComputeOwnerResources,
   listComputeProjectResources,
   routeComputeOwnerRead,
@@ -38,6 +39,7 @@ jest.mock("@cocalc/server/conat/api/compute", () => ({
   listVolumes: (r) => mockLocal(r),
   listProjectVms: (r) => mockLocal(r),
   listProjectVolumes: (r) => mockLocal(r),
+  listCloudVolumes: (r) => mockLocal(r),
 }));
 
 const owner = randomUUID();
@@ -168,4 +170,64 @@ it("supports non-unique display names only when the caller selects an ID", () =>
   expect(() => selectOwnedComputeResource([a, b], "absent")).toThrow(
     /not found/,
   );
+});
+
+describe("cloud /home volumes", () => {
+  const cloudVolume = (bay: string, detached_at: string) => ({
+    id: randomUUID(),
+    role: "home",
+    state: "kept",
+    owning_bay_id: bay,
+    vm_id: randomUUID(),
+    vm_name: "vm",
+    detached_at,
+    last_save_at: null,
+    created_at: null,
+    delete_requested_at: null,
+    cleanup_waiting: false,
+  });
+
+  it("lists each bay's own volumes, newest first, with the owner checked", async () => {
+    const local = cloudVolume("home", "2026-12-01T00:00:00Z");
+    const remote = cloudVolume("resource", "2026-12-10T00:00:00Z");
+    // this bay's list may hold a stale copy of another bay's row
+    mockLocal.mockResolvedValue([local, cloudVolume("resource", "2026-12-11")]);
+    mockRemote.mockResolvedValue({
+      kind: "cloud_volume",
+      resources: [{ ...remote, owner_account_id: owner }],
+    });
+    const listed = await listComputeOwnerCloudVolumes(owner);
+    expect(listed.map((v) => v.id)).toEqual([remote.id, local.id]);
+    expect(mockRemote).toHaveBeenCalledWith({
+      account_id: owner,
+      kind: "cloud_volume",
+    });
+    expect(mockLocal).toHaveBeenCalledWith({ account_id: owner });
+  });
+
+  it.each(["owner", "bay", "duplicate", "kind"])(
+    "rejects a contradictory %s response",
+    async (field) => {
+      const v = {
+        ...cloudVolume("resource", "2026-12-10"),
+        owner_account_id: owner,
+      };
+      if (field === "owner") v.owner_account_id = randomUUID();
+      if (field === "bay") v.owning_bay_id = "home";
+      mockRemote.mockResolvedValue({
+        kind: field === "kind" ? "volume" : "cloud_volume",
+        resources: field === "duplicate" ? [v, v] : [v],
+      });
+      await expect(listComputeOwnerCloudVolumes(owner)).rejects.toThrow(
+        /response|ownership/,
+      );
+    },
+  );
+
+  it("does not turn an unavailable bay into an empty list", async () => {
+    mockRemote.mockRejectedValue(Error("bay unavailable"));
+    await expect(listComputeOwnerCloudVolumes(owner)).rejects.toThrow(
+      "bay unavailable",
+    );
+  });
 });

@@ -1,0 +1,331 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// A deleted account's managed VMs and cloud /home volumes on this bay
+// (docs/managed-vm-cloud-home.md, "Deletion" and "Multibay"):
+//
+// - On the account's home bay, account deletion does both in the
+//   transaction that marks the account deleted (accounts/delete.ts): the
+//   volumes are crypto-shredded (deletion.ts) and the VMs marked for
+//   deletion, with delete work queued (requestAccountVmDeletion).
+// - Every bay's worker also runs sweepDeletedAccountCompute: a live VM or a
+//   volume on this bay whose owner is deleted gets the same treatment. That
+//   covers resources on a bay other than the account's home bay (e.g. after
+//   a rehome, or a VM placed on another bay). The bay learns of the
+//   deletion from its own accounts row (deleted=true is set only by the
+//   deletion itself), or, for an account homed elsewhere, by asking other
+//   bays what their accounts row says (account facts:
+//   accountDeletionState): the directory's home bay, following home_bay_id
+//   across rehomes; once the deletion removed the directory entry, the bay
+//   this bay's row names, then every bay. An account homed elsewhere is
+//   asked about at most hourly, so this can take up to an hour (plus the
+//   sweep's bounded batch) after the deletion.
+
+import getLogger from "@cocalc/backend/logger";
+import getPool, { type PoolClient } from "@cocalc/database/pool";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { isMultiBayCluster } from "@cocalc/server/cluster-config";
+import { COMPUTE_VM_V2_SQL } from "../contract";
+import { shredCloudVolumes } from "./deletion";
+
+const logger = getLogger("server:compute:cloud-home:account-sweep");
+
+type Queryable = Pick<PoolClient, "query">;
+
+/** Account deletion: every live managed VM of the account on this bay is
+ * marked for deletion (desired_state 'deleted', state 'deleting'), with a
+ * 'delete' event and 'delete' work queued, all on `db` (pass the client of
+ * the deletion's transaction). A cloud /home VM's /home is deleted
+ * (cloud_home_on_delete 'delete'), overriding an earlier choice: the
+ * account's volumes are all shredded anyway. Returns the VMs marked now. */
+export async function requestAccountVmDeletion(
+  db: Queryable,
+  opts: { account_id: string; actor_account_id: string | null },
+): Promise<string[]> {
+  const bay = getConfiguredBayId();
+  await db.query(
+    `UPDATE compute_vms
+        SET metadata=jsonb_set(metadata, '{cloud_home_on_delete}',
+                               '"delete"'::jsonb),
+            updated_at=NOW()
+      WHERE owner_account_id=$1 AND owning_bay_id=$2 AND deleted_at IS NULL
+        AND metadata->>'cloud_home'='true'
+        AND metadata->>'cloud_home_on_delete' IS DISTINCT FROM 'delete'`,
+    [opts.account_id, bay],
+  );
+  const { rows } = await db.query<{ id: string }>(
+    `WITH target AS (
+       SELECT id, state FROM compute_vms
+        WHERE owner_account_id=$1 AND owning_bay_id=$2 AND deleted_at IS NULL
+          AND desired_state <> 'deleted' AND ${COMPUTE_VM_V2_SQL}
+        FOR UPDATE),
+     marked AS (
+       UPDATE compute_vms vm
+          SET desired_state='deleted', state='deleting', updated_at=NOW()
+         FROM target t
+        WHERE vm.id=t.id
+        RETURNING vm.id, vm.owner_account_id, vm.project_id,
+                  t.state AS old_state,
+                  (vm.metadata->>'cloud_home' = 'true') AS cloud_home),
+     events AS (
+       INSERT INTO compute_resource_events (
+         id, resource_kind, resource_id, owner_account_id, project_id,
+         actor_account_id, actor_kind, action, idempotency_key, old_state,
+         new_state, status, details, created_at)
+       SELECT gen_random_uuid(), 'vm', m.id, m.owner_account_id, m.project_id,
+              $3, $4, 'delete', $5, m.old_state, 'deleting', 'requested',
+              CASE WHEN m.cloud_home
+                   THEN jsonb_build_object('reason', 'account-delete',
+                                           'cloud_home', 'delete')
+                   ELSE jsonb_build_object('reason', 'account-delete') END,
+              NOW()
+         FROM marked m
+       RETURNING 1),
+     work AS (
+       INSERT INTO compute_resource_work (
+         id, resource_kind, resource_id, action, idempotency_key, payload,
+         state, attempt, created_at, updated_at)
+       SELECT gen_random_uuid(), 'vm', m.id, 'delete', $5, '{}'::jsonb,
+              'queued', 0, NOW(), NOW()
+         FROM marked m
+        WHERE NOT EXISTS (
+          SELECT 1 FROM compute_resource_work w
+           WHERE w.resource_id=m.id AND w.action='delete'
+             AND w.state IN ('queued', 'in_progress'))
+       RETURNING 1)
+     -- (a data-modifying CTE runs whether or not it is referenced)
+     SELECT id FROM marked`,
+    [
+      opts.account_id,
+      bay,
+      opts.actor_account_id,
+      opts.actor_account_id ? "human" : "system",
+      `account-delete:${opts.account_id}`,
+    ],
+  );
+  return rows.map(({ id }) => id);
+}
+
+/** In one transaction: mark the account's live VMs on this bay for
+ * deletion and shred its volumes (actor: system). */
+async function deleteComputeOfDeletedAccount(
+  account_id: string,
+): Promise<{ volumes: number; vms: number }> {
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    // VMs first (row locks), then the shred: as in accounts/delete.ts
+    const vms = await requestAccountVmDeletion(client, {
+      account_id,
+      actor_account_id: null,
+    });
+    const shredded = await shredCloudVolumes(client, {
+      selector: { owner_account_id: account_id },
+      reason: "account-delete",
+      actor_account_id: null,
+      actor_kind: "system",
+      idempotency_key: `account-delete:${account_id}`,
+    });
+    await client.query("COMMIT");
+    return { volumes: shredded.length, vms: vms.length };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** One bay's answer about an account (account facts). */
+export type AccountDeletionState = {
+  deleted: boolean;
+  home_bay_id: string | null;
+};
+
+export interface DeletedAccountSweepDeps {
+  /** ask `bay_id` what its accounts row says */
+  askBay: (bay_id: string, account_id: string) => Promise<AccountDeletionState>;
+  /** the cluster directory's home bay for the account (null: unknown, e.g.
+   * deleted: a deletion removes the entry) */
+  directoryHome: (account_id: string) => Promise<string | null>;
+  /** every bay of the cluster */
+  bays: () => Promise<string[]>;
+}
+
+const defaultDeps: DeletedAccountSweepDeps = {
+  askBay: async (bay_id, account_id) => {
+    const { createInterBayAccountFactsClient } =
+      await import("@cocalc/conat/inter-bay/account-facts");
+    const { getInterBayFabricClient } =
+      await import("@cocalc/server/inter-bay/fabric");
+    return await createInterBayAccountFactsClient({
+      client: getInterBayFabricClient(),
+      bay_id,
+    }).accountDeletionState({ account_id });
+  },
+  directoryHome: async (account_id) => {
+    const { getClusterAccountById } =
+      await import("@cocalc/server/inter-bay/accounts");
+    const entry = await getClusterAccountById(account_id);
+    return entry?.account_id
+      ? `${entry.home_bay_id ?? ""}`.trim() || null
+      : null;
+  },
+  bays: async () => {
+    const { listClusterBayRegistry } =
+      await import("@cocalc/server/bay-registry");
+    return (await listClusterBayRegistry()).map((b) => b.bay_id);
+  },
+};
+
+/** an account homed elsewhere is asked about at most this often */
+export const REMOTE_ACCOUNT_RECHECK_MS = 60 * 60_000;
+/** after a failed check */
+export const REMOTE_ACCOUNT_RETRY_MS = 15 * 60_000;
+/** remote checks per sweep (the sweep runs every minute) */
+export const REMOTE_ACCOUNT_CHECKS_PER_SWEEP = 50;
+/** how many rehomes a check follows */
+const MAX_HOPS = 4;
+/** at most this many bays are asked about an account the directory lacks */
+const MAX_BAYS = 32;
+/** account_id -> when it may be asked about again */
+const nextRemoteCheck = new Map<string, number>();
+
+export function resetDeletedAccountSweepForTests(): void {
+  nextRemoteCheck.clear();
+}
+
+/** Owners of a live VM or a not yet deleted volume on this bay: the ones
+ * this bay's accounts row says are deleted, and (multibay) the ones homed
+ * elsewhere or without a row here, with the home bay the row names. */
+async function sweepCandidates(): Promise<{
+  deleted: string[];
+  remote: { account_id: string; home_bay_id: string | null }[];
+}> {
+  const bay = getConfiguredBayId();
+  const { rows } = await getPool().query<{
+    account_id: string;
+    deleted: boolean | null;
+    has_row: boolean;
+    home_bay_id: string | null;
+  }>(
+    `SELECT o.owner_account_id AS account_id, a.deleted,
+            (a.account_id IS NOT NULL) AS has_row,
+            NULLIF(BTRIM(a.home_bay_id), '') AS home_bay_id
+       FROM (SELECT owner_account_id FROM compute_cloud_volumes
+              WHERE state <> 'deleting' AND owner_account_id IS NOT NULL
+             UNION
+             SELECT owner_account_id FROM compute_vms
+              WHERE owning_bay_id=$1 AND deleted_at IS NULL
+                AND desired_state <> 'deleted' AND owner_account_id IS NOT NULL
+                AND ${COMPUTE_VM_V2_SQL}) o
+       LEFT JOIN accounts a ON a.account_id=o.owner_account_id
+      WHERE a.deleted IS TRUE
+         OR ($2::boolean AND (a.account_id IS NULL
+             OR COALESCE(NULLIF(BTRIM(a.home_bay_id), ''), $1) <> $1))
+      LIMIT 5000`,
+    [bay, isMultiBayCluster()],
+  );
+  return {
+    deleted: rows.filter((r) => r.deleted === true).map((r) => r.account_id),
+    remote: rows
+      .filter((r) => r.deleted !== true)
+      .map((r) => ({
+        account_id: r.account_id,
+        home_bay_id: r.has_row ? r.home_bay_id : null,
+      })),
+  };
+}
+
+/** Whether an account homed elsewhere is deleted. Only a bay's own
+ * deleted=true counts (it is set only by the deletion, on the home bay, and
+ * never cleared). Asks the directory's home bay, following home_bay_id
+ * across rehomes; for an account the directory doesn't know (a deletion
+ * removes its entry), the bay this bay's row names, then every bay. */
+async function remoteAccountDeleted(
+  account_id: string,
+  localHome: string | null,
+  deps: DeletedAccountSweepDeps,
+): Promise<boolean> {
+  const here = getConfiguredBayId();
+  const asked = new Set<string>([here]);
+  const ask = async (bay: string): Promise<AccountDeletionState> => {
+    asked.add(bay);
+    const state = await deps.askBay(bay, account_id);
+    if (state?.deleted !== true && state?.deleted !== false)
+      throw Error("invalid account state answer");
+    return state;
+  };
+  const follow = async (start: string | null): Promise<boolean> => {
+    let bay = start;
+    for (let hop = 0; hop < MAX_HOPS && bay && !asked.has(bay); hop++) {
+      const state = await ask(bay);
+      if (state.deleted) return true;
+      bay = typeof state.home_bay_id === "string" ? state.home_bay_id : null;
+    }
+    return false;
+  };
+  const directory = await deps.directoryHome(account_id);
+  if (directory) return await follow(directory);
+  if (await follow(localHome)) return true;
+  for (const bay of (await deps.bays()).slice(0, MAX_BAYS)) {
+    if (!asked.has(bay) && (await ask(bay)).deleted) return true;
+  }
+  return false;
+}
+
+/** The worker's periodic sweep (see the top of this file). Returns the
+ * accounts whose resources it deleted. */
+export async function sweepDeletedAccountCompute(
+  deps: DeletedAccountSweepDeps = defaultDeps,
+): Promise<string[]> {
+  const { deleted, remote } = await sweepCandidates();
+  const now = Date.now();
+  // forget accounts that no longer have anything here
+  const current = new Set(remote.map((r) => r.account_id));
+  for (const account_id of nextRemoteCheck.keys()) {
+    if (!current.has(account_id)) nextRemoteCheck.delete(account_id);
+  }
+  let checks = 0;
+  for (const { account_id, home_bay_id } of remote) {
+    if (checks >= REMOTE_ACCOUNT_CHECKS_PER_SWEEP) break;
+    if ((nextRemoteCheck.get(account_id) ?? 0) > now) continue;
+    checks += 1;
+    try {
+      if (await remoteAccountDeleted(account_id, home_bay_id, deps)) {
+        deleted.push(account_id);
+        nextRemoteCheck.delete(account_id);
+      } else {
+        nextRemoteCheck.set(account_id, now + REMOTE_ACCOUNT_RECHECK_MS);
+      }
+    } catch (err) {
+      nextRemoteCheck.set(account_id, now + REMOTE_ACCOUNT_RETRY_MS);
+      logger.warn("could not check whether an account is deleted", {
+        account_id,
+        err: `${(err as Error)?.message ?? err}`,
+      });
+    }
+  }
+  const done: string[] = [];
+  for (const account_id of deleted) {
+    try {
+      const { volumes, vms } = await deleteComputeOfDeletedAccount(account_id);
+      if (volumes || vms) {
+        logger.info("deleted account's compute resources on this bay deleted", {
+          account_id,
+          volumes,
+          vms,
+        });
+        done.push(account_id);
+      }
+    } catch (err) {
+      logger.warn("could not delete a deleted account's compute resources", {
+        account_id,
+        err: `${(err as Error)?.message ?? err}`,
+      });
+    }
+  }
+  return done;
+}

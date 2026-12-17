@@ -6,6 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import type { ComputeVolume, ComputeVm } from "@cocalc/conat/hub/api/compute";
 import type {
+  ComputeOwnerCloudVolume,
   ComputeOwnerResourcesRequest,
   ComputeOwnerResourcesResult,
   ComputeProjectResourcesRequest,
@@ -35,9 +36,25 @@ export async function computeOwnerResourcesOnBay(
 ): Promise<ComputeOwnerResourcesResult> {
   fundingId(request.account_id, "Account");
   if (request.project_id) fundingId(request.project_id, "Project");
-  if (request.kind !== "vm" && request.kind !== "volume")
+  if (
+    request.kind !== "vm" &&
+    request.kind !== "volume" &&
+    request.kind !== "cloud_volume"
+  )
     throw Error("Unknown compute resource kind.");
   const bay = getConfiguredBayId();
+  if (request.kind === "cloud_volume") {
+    const account_id = request.account_id;
+    return localRead.run(true, async () => {
+      const api = await import("@cocalc/server/conat/api/compute");
+      return {
+        kind: "cloud_volume",
+        resources: (await api.listCloudVolumes({ account_id }))
+          .filter((v) => v.owning_bay_id === bay)
+          .map((v) => ({ ...v, owner_account_id: account_id })),
+      };
+    });
+  }
   const opts = {
     account_id: request.account_id,
     project_id: request.project_id,
@@ -116,9 +133,9 @@ export async function listComputeProjectResources(
   return collectComputeResources(request);
 }
 
-async function collectComputeResources(
-  request: ComputeOwnerResourcesRequest | ComputeProjectResourcesRequest,
-): Promise<(ComputeVm | ComputeVolume)[]> {
+/** Every bay that may own compute resources: this one, the configured
+ * catalog and the authoritative registry (bounded). */
+async function computeResourceBays(): Promise<string[]> {
   const local = getConfiguredBayId();
   const registered = isMultiBayCluster() ? await listClusterBayRegistry() : [];
   if (isMultiBayCluster() && !registered.some((b) => b.bay_id === local))
@@ -132,6 +149,70 @@ async function collectComputeResources(
   ];
   if (bays.length > 32)
     throw Error("Compute resource discovery exceeds the bounded bay limit.");
+  return bays;
+}
+
+/** The owner's cloud /home volumes without a live VM, from every bay: each
+ * bay reports only the volumes it owns, and is the authority for them. */
+export async function listComputeOwnerCloudVolumes(
+  account_id: string,
+): Promise<ComputeOwnerCloudVolume[]> {
+  fundingId(account_id, "Account");
+  const local = getConfiguredBayId();
+  const request = { account_id, kind: "cloud_volume" as const };
+  const seen = new Set<string>();
+  const responses = await mapParallelLimit(
+    await computeResourceBays(),
+    async (bay) => {
+      const response =
+        bay === local
+          ? await computeOwnerResourcesOnBay(request)
+          : await createInterBayAccountLocalClient({
+              client: getInterBayFabricClient(),
+              dest_bay: bay,
+              timeout: 5_000,
+            }).computeOwnerResources(request);
+      if (
+        response.kind !== "cloud_volume" ||
+        !Array.isArray(response.resources) ||
+        response.resources.length > 2000
+      )
+        throw Error(
+          "Invalid or oversized compute resource response; refresh and retry.",
+        );
+      for (const volume of response.resources) {
+        fundingId(volume.id, "Resource");
+        if (
+          volume.owner_account_id !== account_id ||
+          volume.owning_bay_id !== bay ||
+          seen.has(volume.id)
+        )
+          throw Error(
+            "Conflicting compute resource ownership; refresh and retry.",
+          );
+        seen.add(volume.id);
+      }
+      return response.resources;
+    },
+    4,
+  );
+  // newest first, as one bay lists them
+  const time = (v: ComputeOwnerCloudVolume) => {
+    const t = v.detached_at ?? v.delete_requested_at ?? v.created_at;
+    return t ? new Date(t).valueOf() || 0 : 0;
+  };
+  return responses
+    .flat()
+    .sort((a, b) => time(b) - time(a) || a.id.localeCompare(b.id));
+}
+
+async function collectComputeResources(
+  request: ComputeOwnerResourcesRequest | ComputeProjectResourcesRequest,
+): Promise<(ComputeVm | ComputeVolume)[]> {
+  if (request.kind === "cloud_volume")
+    throw Error("Unknown compute resource kind.");
+  const local = getConfiguredBayId();
+  const bays = await computeResourceBays();
   const seen = new Set<string>();
   const responses = await mapParallelLimit(
     bays,
@@ -152,6 +233,7 @@ async function collectComputeResources(
                 : api.computeProjectResources(request);
             })();
       if (
+        response.kind === "cloud_volume" ||
         response.kind !== request.kind ||
         !Array.isArray(response.resources) ||
         response.resources.length > 2000

@@ -182,6 +182,7 @@ import {
   detachCloudVolumesOfDeletedVm,
 } from "./cloud-home/deletion";
 import { maintainKeptCloudVolumes } from "./cloud-home/expiry";
+import { sweepDeletedAccountCompute } from "./cloud-home/account-sweep";
 import { runCloudVolumeRetention } from "./cloud-home/retention";
 import {
   STOP_PUSH_RETRY_MS,
@@ -4862,6 +4863,11 @@ export function startComputeVmWorker(
     void maintainKeptCloudVolumes()
       .catch((err) =>
         logger.warn("kept cloud /home volume expiry sweep failed", { err }),
+      )
+      // a deleted account's VMs and volumes on this bay are deleted
+      .then(() => sweepDeletedAccountCompute())
+      .catch((err) =>
+        logger.warn("deleted-account compute sweep failed", { err }),
       )
       .then(() => cleanupDeletedCloudVolumes())
       .catch((err) =>

@@ -24,6 +24,7 @@ import {
 import { deleteClusterAccountDirectoryEntry } from "./cluster-directory";
 import { CLEAR_DELETED_ACCOUNT_FIELDS_SQL } from "./deleted-account-retention";
 import { shredAccountCloudVolumes } from "@cocalc/server/compute/cloud-home/deletion";
+import { requestAccountVmDeletion } from "@cocalc/server/compute/cloud-home/account-sweep";
 import {
   dropOnHosts,
   revokeComputersForAccount,
@@ -120,6 +121,17 @@ export async function markAccountDeleted(
       // Before deleted=true, in the same transaction: every computer of the
       // account is revoked (its host drops it; its connector stops).
       revoked = await revokeComputersForAccount(db, account_id);
+      // Its live managed VMs on this bay are marked for deletion, with
+      // delete work queued: their servers (and the volume passwords in
+      // their tmpfs) go, and their shredded volumes become cleanable.
+      // First, so the VM rows are locked before the shred: a concurrent
+      // first volume of a VM either commits before and is shredded below,
+      // or sees its VM being deleted. Resources on other bays: the per-bay
+      // sweep (compute/cloud-home/account-sweep.ts).
+      await requestAccountVmDeletion(db, {
+        account_id,
+        actor_account_id: context.actor_account_id ?? null,
+      });
       // Its managed VMs' cloud /home volumes on this bay are crypto-shredded
       // (unreadable from this commit on) and queued for removal from R2.
       // They are account-owned: removing a project doesn't touch them.

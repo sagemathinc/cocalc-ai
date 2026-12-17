@@ -6166,3 +6166,203 @@ describe("automatic snapshot and backup schedules across bays", () => {
     assert.equal((await scheduleRows())[SEED].snapshots.disabled, true);
   });
 });
+
+describe("cloud /home volumes on a bay other than the owner's home", () => {
+  // A volume lives on the bay that owned its VM, which after a rehome (or
+  // for a VM placed on another bay) is not the account's home bay. Rows are
+  // put in place directly: no provider or R2 is involved.
+  async function keptVolume(bay, owner_account_id) {
+    const id = randomUUID();
+    await runInBay(
+      cluster,
+      bay,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         \`INSERT INTO compute_cloud_volumes (id, vm_id, owner_account_id,
+            owning_bay_id, role, bucket, password_encrypted, state,
+            detached_from_vm_id, detached_at, expires_at, kept_by,
+            created_at, updated_at)
+          VALUES ($1, NULL, $2, $3, 'home', 'vm-home', 'test-ciphertext',
+            'ready', $4, NOW(), NOW() + interval '20 days', 'owner',
+            NOW(), NOW())\`,
+         [${JSON.stringify(id)}, ${JSON.stringify(owner_account_id)},
+          ${JSON.stringify(bay)}, ${JSON.stringify(randomUUID())}]);`,
+    );
+    return id;
+  }
+
+  async function stoppedCloudHomeVm(bay, owner_account_id) {
+    const id = randomUUID();
+    await runInBay(
+      cluster,
+      bay,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         \`INSERT INTO compute_vms (id, name, owner_account_id, owning_bay_id,
+            provider, state, desired_state, metadata, public_hostname,
+            bootstrap_revision, funding_mode, created_at, updated_at)
+          VALUES ($1, $2, $3, $4, 'nebius', 'stopped', 'stopped',
+            '{"cloud_home": true}', $5, 1, 'account-prepaid',
+            NOW(), NOW())\`,
+         [${JSON.stringify(id)}, ${JSON.stringify(`vm-${id.slice(0, 8)}`)},
+          ${JSON.stringify(owner_account_id)}, ${JSON.stringify(bay)},
+          ${JSON.stringify(`vm-${id.slice(0, 8)}.multibay.test`)}]);`,
+    );
+    return id;
+  }
+
+  async function volumeRow(bay, id) {
+    return await runInBay(
+      cluster,
+      bay,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(
+         \`SELECT state, delete_reason, expires_at,
+                 password_encrypted IS NULL AS shredded
+            FROM compute_cloud_volumes WHERE id=$1\`,
+         [${JSON.stringify(id)}]);
+       return rows[0] ?? null;`,
+    );
+  }
+
+  async function vmRow(bay, id) {
+    return await runInBay(
+      cluster,
+      bay,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(
+         \`SELECT desired_state, metadata->>'cloud_home_on_delete' AS on_delete,
+                 (SELECT COUNT(*)::int FROM compute_resource_work w
+                   WHERE w.resource_id=vm.id AND w.action='delete') AS delete_work
+            FROM compute_vms vm WHERE id=$1\`,
+         [${JSON.stringify(id)}]);
+       return rows[0] ?? null;`,
+    );
+  }
+
+  /** the attached bay's sweep, in a process of its own (no throttle state) */
+  async function sweepAttached() {
+    return await runInBay(
+      cluster,
+      ATTACHED,
+      `const { sweepDeletedAccountCompute } =
+         server("compute/cloud-home/account-sweep.js");
+       return await sweepDeletedAccountCompute();`,
+      { fresh: true, timeoutMs: 120_000 },
+    );
+  }
+
+  let carol; // homed on the seed, with a kept volume on each bay
+  let onSeed;
+  let onAttached;
+  before(async () => {
+    carol = await createAccount(cluster, { home_bay_id: SEED, name: "carol" });
+    carol.client = await client(carol);
+    onSeed = await keptVolume(SEED, carol.account_id);
+    onAttached = await keptVolume(ATTACHED, carol.account_id);
+  });
+
+  it("lists the owner's kept volumes from both bays, each with its owning bay", async () => {
+    const listed = await carol.client.call("compute.listCloudVolumes", {});
+    const byId = Object.fromEntries(listed.map((v) => [v.id, v]));
+    assert.equal(byId[onSeed]?.owning_bay_id, SEED);
+    assert.equal(byId[onAttached]?.owning_bay_id, ATTACHED);
+    assert.equal(byId[onAttached].state, "kept");
+    assert.equal(byId[onAttached].owner_account_id, undefined);
+  });
+
+  it("renews and deletes a volume at its owning bay", async () => {
+    const before = new Date((await volumeRow(ATTACHED, onAttached)).expires_at);
+    const renewed = await carol.client.call("compute.renewCloudVolume", {
+      id: onAttached,
+      idempotency_key: randomUUID(),
+    });
+    assert.ok(renewed.some((v) => v.id === onSeed));
+    const after = new Date((await volumeRow(ATTACHED, onAttached)).expires_at);
+    // kept by the owner: 180 days from the renewal
+    assert.ok(after.valueOf() - before.valueOf() > 150 * 24 * 3600_000);
+
+    const listed = await carol.client.call("compute.deleteCloudVolume", {
+      id: onAttached,
+      idempotency_key: randomUUID(),
+    });
+    assert.equal(listed.find((v) => v.id === onAttached)?.state, "deleting");
+    const row = await volumeRow(ATTACHED, onAttached);
+    assert.equal(row.shredded, true);
+    assert.equal(row.delete_reason, "volume-delete");
+    // the seed's volume is untouched
+    assert.equal((await volumeRow(SEED, onSeed)).shredded, false);
+  });
+
+  it("refuses an unknown volume", async () => {
+    await assert.rejects(
+      carol.client.call("compute.deleteCloudVolume", {
+        id: randomUUID(),
+        idempotency_key: randomUUID(),
+      }),
+      /not found/,
+    );
+  });
+
+  it("deleting an account deletes its VMs and volumes on both bays", async () => {
+    const dave = await createAccount(cluster, {
+      home_bay_id: SEED,
+      name: "dave",
+    });
+    const homeVm = await stoppedCloudHomeVm(SEED, dave.account_id);
+    const homeVolume = await keptVolume(SEED, dave.account_id);
+    const remoteVm = await stoppedCloudHomeVm(ATTACHED, dave.account_id);
+    const remoteVolume = await keptVolume(ATTACHED, dave.account_id);
+    const carolsVolume = await keptVolume(ATTACHED, carol.account_id);
+
+    // while dave exists, the attached bay's sweep leaves his resources alone
+    await sweepAttached();
+    assert.equal((await volumeRow(ATTACHED, remoteVolume)).shredded, false);
+    assert.equal((await vmRow(ATTACHED, remoteVm)).desired_state, "stopped");
+
+    await runInBay(
+      cluster,
+      SEED,
+      // the account deletion's transaction, and the directory entry's
+      // removal (the steps before it need billing, which isn't set up here)
+      `const { markAccountDeleted } = server("accounts/delete.js");
+       const { deleteClusterAccountDirectoryEntry } =
+         server("accounts/cluster-directory.js");
+       const account_id = ${JSON.stringify(dave.account_id)};
+       await markAccountDeleted(account_id, { initiator: "system" });
+       await deleteClusterAccountDirectoryEntry(account_id);`,
+      { timeoutMs: 120_000 },
+    );
+
+    // on the home bay, in the deletion's own transaction
+    assert.equal((await volumeRow(SEED, homeVolume)).shredded, true);
+    assert.equal(
+      (await volumeRow(SEED, homeVolume)).delete_reason,
+      "account-delete",
+    );
+    const home = await vmRow(SEED, homeVm);
+    assert.equal(home.desired_state, "deleted");
+    assert.equal(home.on_delete, "delete");
+    assert.ok(home.delete_work >= 1);
+
+    // on the other bay, by its sweep (it asks the other bays: the
+    // directory entry is gone)
+    await eventually(
+      async () => {
+        await sweepAttached();
+        return (await volumeRow(ATTACHED, remoteVolume)).shredded;
+      },
+      { timeoutMs: 120_000, intervalMs: 2_000, what: "the remote shred" },
+    );
+    assert.equal(
+      (await volumeRow(ATTACHED, remoteVolume)).delete_reason,
+      "account-delete",
+    );
+    const remote = await vmRow(ATTACHED, remoteVm);
+    assert.equal(remote.desired_state, "deleted");
+    assert.equal(remote.on_delete, "delete");
+    assert.ok(remote.delete_work >= 1);
+    // another account's volume on that bay is untouched
+    assert.equal((await volumeRow(ATTACHED, carolsVolume)).shredded, false);
+  });
+});

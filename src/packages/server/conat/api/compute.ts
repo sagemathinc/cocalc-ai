@@ -53,11 +53,13 @@ import type { ComputeProjectSshRequest } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
 import { routeVmToHomeVolume } from "@cocalc/server/compute/volume-placement";
 import {
+  routeCloudVolumeMutation,
   routeComputeOwnerMutation,
   requireComputeOwnerFreshAuth,
 } from "@cocalc/server/compute/owner-resource-mutation";
 import {
   routeComputeOwnerRead,
+  listComputeOwnerCloudVolumes,
   listComputeOwnerResources,
   listComputeProjectResources,
   selectOwnedComputeResource,
@@ -3511,8 +3513,9 @@ export async function listCloudVolumes(opts: {
 }
 
 /** Delete a kept cloud /home volume: owner only, fresh auth. It is
- * crypto-shredded at once (unreadable from then on); its stored bytes are
- * removed within 7 days (the storage lock). */
+ * crypto-shredded at once (the hub's copy of its key deleted); its stored bytes are
+ * removed within 7 days (the storage lock). Runs at the volume's owning
+ * bay. */
 export async function deleteCloudVolume(opts: {
   account_id?: string;
   browser_id?: string;
@@ -3522,6 +3525,14 @@ export async function deleteCloudVolume(opts: {
 }): Promise<ComputeCloudVolume[]> {
   const accountId = requireAccount(opts.account_id);
   if (!isValidUUID(opts.id)) throw new Error("invalid cloud volume id");
+  if (
+    await routeCloudVolumeMutation("deleteCloudVolume", {
+      ...opts,
+      account_id: accountId,
+    })
+  ) {
+    return await listCloudVolumes({ account_id: accountId });
+  }
   await requireComputeOwnerFreshAuth({
     account_id: accountId,
     browser_id: opts.browser_id,
@@ -3542,7 +3553,8 @@ export async function deleteCloudVolume(opts: {
 
 /** Renew a kept cloud /home volume: owner only, fresh auth. Its expiry
  * moves to the full period from now (180 days if the owner chose Keep, 30
- * if the system deleted the VM), never earlier. Audited. */
+ * if the system deleted the VM), never earlier. Audited. Runs at the
+ * volume's owning bay. */
 export async function renewCloudVolume(opts: {
   account_id?: string;
   browser_id?: string;
@@ -3552,6 +3564,14 @@ export async function renewCloudVolume(opts: {
 }): Promise<ComputeCloudVolume[]> {
   const accountId = requireAccount(opts.account_id);
   if (!isValidUUID(opts.id)) throw new Error("invalid cloud volume id");
+  if (
+    await routeCloudVolumeMutation("renewCloudVolume", {
+      ...opts,
+      account_id: accountId,
+    })
+  ) {
+    return await listCloudVolumes({ account_id: accountId });
+  }
   await requireComputeOwnerFreshAuth({
     account_id: accountId,
     browser_id: opts.browser_id,

@@ -251,6 +251,44 @@ describe("delete account", () => {
     expect(calls[shred][1]).toContain("account-delete");
   });
 
+  it("marks the account's managed VMs on this bay for deletion in the same transaction", async () => {
+    const ADMIN_ID = "22222222-2222-4222-8222-222222222222";
+    const db = { query: jest.fn(async () => ({ rows: [], rowCount: 1 })) };
+    withAccountRehomeWriteFenceMock.mockImplementation(async ({ fn }) => {
+      await fn(db);
+    });
+    const { default: deleteAccount } = await import("./delete");
+    await deleteAccount(ACCOUNT_ID, {
+      initiator: "admin",
+      actor_account_id: ADMIN_ID,
+    });
+    const calls = db.query.mock.calls as any[];
+    const homes = calls.findIndex(([sql]) =>
+      `${sql}`.includes("cloud_home_on_delete"),
+    );
+    const vms = calls.findIndex(([sql]) =>
+      `${sql}`.includes("INSERT INTO compute_resource_work"),
+    );
+    const mark = calls.findIndex(([sql]) =>
+      `${sql}`.startsWith("UPDATE accounts"),
+    );
+    const shred = calls.findIndex(([sql]) =>
+      `${sql}`.includes("UPDATE compute_cloud_volumes"),
+    );
+    expect(homes).toBeGreaterThanOrEqual(0);
+    expect(vms).toBeGreaterThan(homes);
+    // the VM rows are locked before the volumes are shredded
+    expect(vms).toBeLessThan(shred);
+    expect(shred).toBeLessThan(mark);
+    expect(calls[vms][0]).toContain("desired_state='deleted'");
+    expect(calls[vms][1][0]).toBe(ACCOUNT_ID);
+    expect(calls[vms][1].slice(2)).toEqual([
+      ADMIN_ID,
+      "human",
+      `account-delete:${ACCOUNT_ID}`,
+    ]);
+  });
+
   it("records a system deletion when no initiator is given", async () => {
     const db = { query: jest.fn(async () => ({ rows: [], rowCount: 1 })) };
     withAccountRehomeWriteFenceMock.mockImplementation(async ({ fn }) => {
