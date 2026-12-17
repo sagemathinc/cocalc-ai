@@ -14,6 +14,8 @@ const instanceUpdates: any[] = [];
 let createError: Error | undefined;
 const warnings: any[] = [];
 const providerCalls: string[] = [];
+let inspectStatus = "missing";
+let startError: Error | undefined;
 
 jest.mock("@cocalc/backend/logger", () => {
   const actual = jest.requireActual("@cocalc/backend/logger");
@@ -82,9 +84,18 @@ jest.mock("../cloud/dns", () => ({
 jest.mock("./provider", () => ({
   ...jest.requireActual("./provider"),
   inspectProviderComputeVm: async () => ({
-    status: "missing",
-    instance: undefined,
+    status: inspectStatus,
+    instance:
+      inspectStatus === "missing"
+        ? undefined
+        : { instance_id: "i-1", metadata: {} },
   }),
+  startProviderComputeVm: async () => {
+    providerCalls.push("start");
+    if (startError) throw startError;
+  },
+  setProviderComputeMachineType: async () => undefined,
+  ensureProviderComputePublicAddressAttached: async () => undefined,
   ensureProviderComputePublicAddress: async () => ({
     id: "addr-1",
     address: "1.2.3.4",
@@ -181,6 +192,8 @@ beforeEach(() => {
   warnings.length = 0;
   providerCalls.length = 0;
   createError = new Error("provider exploded");
+  inspectStatus = "missing";
+  startError = undefined;
 });
 afterEach(() => jest.useRealTimers());
 
@@ -260,8 +273,58 @@ describe("what does not count", () => {
     vmRow = vm("gcp");
     createError = new ComputeCapacityError("m", "R");
     await startWork(spaced(0));
-    expect(vmRow.error).toMatch(/^no capacity for m in R/);
+    expect(vmRow.error).toMatch(/^no capacity in R for m right now/);
     expect(vmRow.metadata.provision_failures).toBeUndefined();
+  });
+});
+
+describe("a start of an existing server that keeps failing", () => {
+  it(`stops after ${PROVISION_FAILURE_LIMIT} spaced failures, not at reconcile pace forever`, async () => {
+    vmRow = vm("hyperstack");
+    inspectStatus = "error";
+    startError = new Error("provider refused to start it");
+    for (let i = 0; i < PROVISION_FAILURE_LIMIT - 1; i += 1) {
+      await expect(startWork(spaced(i))).rejects.toThrow("refused");
+      expect(vmRow.desired_state).toBe("running");
+      expect(vmRow.metadata.provision_failures.count).toBe(i + 1);
+    }
+    inspectStatus = "missing";
+    await startWork(spaced(PROVISION_FAILURE_LIMIT - 1));
+    expect(vmRow).toMatchObject({
+      desired_state: "stopped",
+      error: expect.stringMatching(
+        new RegExp(
+          `^could not start after ${PROVISION_FAILURE_LIMIT} attempts`,
+        ),
+      ),
+    });
+  });
+
+  it("a server in ERROR is no capacity: stopped at once, the reason said for the VM as recorded", async () => {
+    vmRow = {
+      ...vm("hyperstack"),
+      region: "NORWAY-1",
+      machine_type: "n3-RTX-A4000x1",
+    };
+    inspectStatus = "error";
+    startError = new ComputeCapacityError(
+      "",
+      "",
+      undefined,
+      "hyperstack",
+      "the new server went into ERROR",
+    );
+    await startWork(spaced(0));
+    expect(vmRow.desired_state).toBe("stopped");
+    expect(vmRow.error).toMatch(
+      /^no capacity in Hyperstack NORWAY-1 for n3-RTX-A4000x1 right now \(the new server went into ERROR\)\. Start it again later/,
+    );
+    expect(vmRow.metadata.provision_failures).toBeUndefined();
+    expect(instanceUpdates).toContainEqual(
+      expect.objectContaining({ terminal_reason: "no_capacity" }),
+    );
+    // the failed server is deleted the way the VM's stops delete it
+    expect(providerCalls).toContain("stop");
   });
 });
 

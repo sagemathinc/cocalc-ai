@@ -34,6 +34,7 @@ import { managedContainerVmBootstrapScript } from "./container-bootstrap";
 import {
   findRunpodMachine,
   getRunpodComputeSettings,
+  loadRunpodMachines,
   RUNPOD_CONTAINER_DISK_GB,
   type RunpodMachine,
 } from "./runpod-catalog";
@@ -375,6 +376,19 @@ export const runpodComputeProviderAdapter: ManagedComputeProviderAdapter = {
     // A stopped RunPod VM has no pod to detach from.
     detachFromStoppedVm: async () => {},
   },
+
+  listStockMachines: async () =>
+    (await loadRunpodMachines())?.map((m) => ({
+      provider: "runpod" as const,
+      region: m.region,
+      machine_type: m.name,
+      cpu: m.cpu,
+      ram_gb: m.ram_gb,
+      gpu_type: m.gpu_type,
+      gpu_count: m.gpu_count,
+      gpu_memory_gb: m.gpu_memory_gb,
+      in_stock: m.in_stock,
+    })),
 
   listInventory: listRunpodInventory,
   // Addresses come with pods; volumes are deleted through `volumes`.

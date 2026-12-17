@@ -349,7 +349,7 @@ describe("no capacity at start", () => {
       state: "stopped",
       desired_state: "stopped",
       error:
-        "no capacity for n3-A100x1 in CANADA-1 right now. Start it again later, or choose another machine type in us-west1.",
+        "no capacity in CANADA-1 for n3-A100x1 right now. Start it again later, or choose another machine type in us-west1.",
     });
     expect(instanceUpdates).toContainEqual(
       expect.objectContaining({
@@ -371,6 +371,6 @@ describe("no capacity at start", () => {
     const err = new ComputeCapacityError("m", "R");
     expect(
       noCapacityMessage({ provider: "gcp", region: "R" } as any, err),
-    ).toBe("no capacity for m in R right now. Start it again later.");
+    ).toBe("no capacity in R for m right now. Start it again later.");
   });
 });

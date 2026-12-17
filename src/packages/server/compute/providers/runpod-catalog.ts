@@ -237,9 +237,15 @@ let cache:
 export async function loadRunpodCatalogData(
   apiKey: string,
   now = Date.now(),
+  opts: { fresh?: boolean } = {},
 ): Promise<RunpodCatalogData> {
   const key = createHash("sha256").update(apiKey).digest("hex");
-  if (cache && cache.key === key && now - cache.at < RUNPOD_CATALOG_CACHE_MS) {
+  if (
+    !opts.fresh &&
+    cache &&
+    cache.key === key &&
+    now - cache.at < RUNPOD_CATALOG_CACHE_MS
+  ) {
     return await cache.data;
   }
   const data = (async () => {
@@ -288,12 +294,13 @@ export async function loadRunpodMachines(): Promise<
 export async function findRunpodMachine(
   name: string,
   region: string,
+  opts: { fresh?: boolean } = {},
 ): Promise<RunpodMachine | undefined> {
   const { apiKey } = await getRunpodComputeSettings();
   if (!apiKey) return undefined;
-  return runpodMachines(await loadRunpodCatalogData(apiKey)).find(
-    (m) => m.name === name && m.region === region,
-  );
+  return runpodMachines(
+    await loadRunpodCatalogData(apiKey, Date.now(), opts),
+  ).find((m) => m.name === name && m.region === region);
 }
 
 /** A network volume's list price per GB-hour (in a data center, if given). */

@@ -9,9 +9,10 @@ import type {
   HostSpec,
   RemoteInstance,
 } from "@cocalc/cloud";
-import type {
-  ManagedComputeProviderCapabilities,
-  ManagedComputeProviderId,
+import {
+  MANAGED_COMPUTE_PROVIDER_CAPABILITIES,
+  type ManagedComputeProviderCapabilities,
+  type ManagedComputeProviderId,
 } from "@cocalc/util/compute-vm-providers";
 import type { ComputeVmConfig } from "../config";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
@@ -83,6 +84,20 @@ export interface OrphanProviderResource {
   resource_name?: string;
   region?: string;
   zone?: string;
+}
+
+/** A machine a provider offers, and whether it is in stock now. */
+export interface ProviderStockMachine {
+  provider: ManagedComputeProviderId;
+  region: string;
+  machine_type: string;
+  cpu: number;
+  ram_gb: number;
+  gpu_type: string | null;
+  gpu_count: number;
+  /** VRAM per GPU, if the provider reports it */
+  gpu_memory_gb?: number;
+  in_stock: boolean;
 }
 
 export interface ProviderVolumeSpec {
@@ -247,6 +262,12 @@ export interface ManagedComputeProviderAdapter {
   // ---- volumes (capabilities.supportsPersistentVolumes) ----
   readonly volumes?: ProviderComputeVolumeOps;
 
+  // ---- capacity ----
+  /** The machines offered now, each with whether it is in stock (from the
+   * catalog, cached briefly), to suggest alternatives to a machine with no
+   * capacity. Undefined if the provider is off or reports no stock. */
+  listStockMachines?(): Promise<ProviderStockMachine[] | undefined>;
+
   // ---- inventory and orphans ----
   /** This deployment's provider resources; undefined if this provider is
    * not configured or not in use. */
@@ -263,17 +284,38 @@ export interface ManagedComputeProviderAdapter {
   ): Promise<void>;
 }
 
+/** "no capacity in Hyperstack NORWAY-1 for n3-RTX-A4000x1 right now" */
+export function noCapacityText(opts: {
+  provider?: ManagedComputeProviderId;
+  region: string;
+  machine_type: string;
+}): string {
+  const label = opts.provider
+    ? (MANAGED_COMPUTE_PROVIDER_CAPABILITIES[opts.provider]?.label ??
+      opts.provider)
+    : undefined;
+  return `no capacity in ${label ? `${label} ` : ""}${opts.region} for ${opts.machine_type} right now`;
+}
+
 /** The provider has no capacity for this machine in this region right now.
- * Adapters throw it from create; the worker leaves the VM stopped with a
- * clear error instead of retrying in a loop. */
+ * Adapters throw it from create or start; the worker leaves the VM stopped
+ * with this plain reason (plus what is in stock instead) rather than
+ * retrying in a loop. `detail` is what the provider said, if anything. */
 export class ComputeCapacityError extends Error {
   readonly code = "compute_capacity";
   constructor(
     readonly machine_type: string,
     readonly region: string,
     message?: string,
+    readonly provider?: ManagedComputeProviderId,
+    readonly detail?: string,
   ) {
-    super(message ?? `no capacity for ${machine_type} in ${region} right now`);
+    super(
+      message ??
+        `${noCapacityText({ provider, region, machine_type })}${
+          detail ? ` (${detail})` : ""
+        }`,
+    );
     this.name = "ComputeCapacityError";
   }
 }

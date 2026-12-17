@@ -174,6 +174,27 @@ describe("stopBeforeDelete", () => {
   });
 });
 
+describe("a stopped VM whose server failed (e.g. Hyperstack ERROR)", () => {
+  const failed = {
+    status: "error",
+    instance: { instance_id: "1217933", status: "ERROR", metadata: {} },
+  };
+
+  it("is deleted by a stop when the VM's stops delete the server", async () => {
+    vmRow = gcpVm({ provider: "hyperstack", zone: null });
+    inspectProviderComputeVm.mockResolvedValue(failed);
+    await expect(work("reconcile")).rejects.toThrow(STOP_REACHED);
+    expect(stopProviderComputeVm).toHaveBeenCalledTimes(1);
+  });
+
+  it("(control) is left to the provider whose stops keep the server", async () => {
+    vmRow = gcpVm();
+    inspectProviderComputeVm.mockResolvedValue(failed);
+    await expect(work("reconcile")).rejects.toThrow(ACCESS_SYNC_REACHED);
+    expect(stopProviderComputeVm).not.toHaveBeenCalled();
+  });
+});
+
 describe("an incomplete provider stop", () => {
   it("is stopped again and the attempt counted", async () => {
     vmRow = gcpVm();

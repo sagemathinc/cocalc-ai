@@ -125,7 +125,13 @@ import {
   type OldLocationCleanup,
 } from "./cloud-home/vm-move";
 import { getComputeProviderAdapter } from "./providers";
-import { isComputeCapacityError, isComputeQuotaError } from "./providers/types";
+import {
+  isComputeCapacityError,
+  isComputeQuotaError,
+  noCapacityText,
+  type ComputeCapacityError,
+} from "./providers/types";
+import { capacitySuggestionFor } from "./capacity";
 import {
   assertStoppedVmChangeSupported,
   INCOMPLETE_STOP_ERROR,
@@ -2547,28 +2553,37 @@ async function provision(
     return await provisionOnce(vm, opts);
   } catch (err) {
     // (a ComputeCapacityError never gets here: provisionOnce stops the VM)
-    if (
-      err instanceof RetryableComputeWorkError ||
-      err instanceof ComputeWorkLeaseLostError
-    ) {
-      throw err;
-    }
-    const current = (await getComputeVmById(vm.id)) ?? vm;
-    if (current.desired_state !== "running") throw err;
-    const decision = provisionFailureDecision(
-      current.metadata?.provision_failures,
-      Date.now(),
-    );
-    if (decision.counted) {
-      await setComputeVmProvisionFailures(vm.id, {
-        count: decision.count,
-        last_at: new Date().toISOString(),
-        last_error: `${err}`.slice(0, 500),
-      });
-    }
-    if (!decision.giveUp) throw err;
-    return await stopAfterProvisionFailures(current, err, decision.count);
+    return await countStartFailure(vm, err);
   }
+}
+
+/** A failed provision or provider start: counted (spaced), and after
+ * PROVISION_FAILURE_LIMIT the VM is stopped with the error shown; until
+ * then the error is rethrown (and the work retried). A start of an existing
+ * instance counts too: e.g. one the provider keeps failing to start must
+ * not be retried at reconcile pace forever. */
+async function countStartFailure(vm: ComputeVmRow, err: unknown) {
+  if (
+    err instanceof RetryableComputeWorkError ||
+    err instanceof ComputeWorkLeaseLostError
+  ) {
+    throw err;
+  }
+  const current = (await getComputeVmById(vm.id)) ?? vm;
+  if (current.desired_state !== "running") throw err;
+  const decision = provisionFailureDecision(
+    current.metadata?.provision_failures,
+    Date.now(),
+  );
+  if (decision.counted) {
+    await setComputeVmProvisionFailures(vm.id, {
+      count: decision.count,
+      last_at: new Date().toISOString(),
+      last_error: `${err}`.slice(0, 500),
+    });
+  }
+  if (!decision.giveUp) throw err;
+  return await stopAfterProvisionFailures(current, err, decision.count);
 }
 
 async function stopAfterProvisionFailures(
@@ -2879,34 +2894,69 @@ async function start(vm: ComputeVmRow) {
     if (shouldRecoverSpotCapacityFailure(vm, err)) {
       return await recoverFromSpotCapacityFailure(vm, err);
     }
-    // e.g. a Nebius quota with no room: stopped with the reason, not retried
+    // e.g. a Nebius quota with no room, or a Hyperstack server in ERROR:
+    // stopped with the reason, not retried
     if (isComputeCapacityError(err)) {
       return await stopForNoCapacity(current ?? vm, err);
     }
-    throw err;
+    return await countStartFailure(current ?? vm, err);
   }
 }
 
 /** The user-facing reason a VM could not start for lack of capacity. */
 export function noCapacityMessage(
   vm: Pick<ComputeVmRow, "provider" | "region"> &
-    Partial<Pick<ComputeVmRow, "home_volume_id" | "metadata">>,
+    Partial<Pick<ComputeVmRow, "home_volume_id" | "metadata" | "machine_type">>,
   err: Error,
+  suggestion = "",
 ): string {
-  if (isComputeQuotaError(err)) return `${err.message}.`;
+  if (isComputeQuotaError(err)) {
+    return [`${err.message}.`, suggestion].filter(Boolean).join(" ");
+  }
+  // a typed error from an adapter says it for the VM as recorded (a start
+  // of an existing server may not know its region or machine)
+  const capacity = err as ComputeCapacityError;
+  const reason =
+    isComputeCapacityError(err) && capacity.provider && vm.machine_type
+      ? `${noCapacityText({
+          provider: vm.provider,
+          region: vm.region,
+          machine_type: vm.machine_type,
+        })}${capacity.detail ? ` (${capacity.detail})` : ""}`
+      : err.message;
   const anyMachine =
     effectiveVmCapabilities(vm).stoppedMachineChange ===
     "any-machine-in-region";
-  return `${err.message}. Start it again later${
-    anyMachine ? `, or choose another machine type in ${vm.region}` : ""
-  }.`;
+  return [
+    `${reason}. Start it again later${
+      anyMachine ? `, or choose another machine type in ${vm.region}` : ""
+    }.`,
+    suggestion,
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 // No capacity: leave the VM stopped with a clear error, not a retry loop.
 // This deliberately overrides the user's desired "running": they decide
-// when to try again, or which other machine to choose.
+// when to try again, or which other machine to choose (the error names
+// machines in stock now that would do).
 async function stopForNoCapacity(vm: ComputeVmRow, err: Error) {
-  await stopWithError(vm, noCapacityMessage(vm, err), "no_capacity");
+  const suggestion = await capacitySuggestionFor(vm, {
+    anywhere: cloudHomeEnabled(vm),
+  });
+  logger.info("managed compute VM has no capacity; stopping it", {
+    vm: vm.id.slice(0, 8),
+    provider: vm.provider,
+    region: vm.region,
+    machine_type: vm.machine_type,
+    err: `${err.message}`.slice(0, 300),
+  });
+  await stopWithError(
+    vm,
+    noCapacityMessage(vm, err, suggestion).slice(0, 4000),
+    "no_capacity",
+  );
 }
 
 /** Restoring /home failed: the VM never becomes ready with an empty /home,
@@ -3995,6 +4045,14 @@ async function reconcile(vm: ComputeVmRow) {
   if (vm.desired_state === "stopped") {
     if (observed.status === "stopping") return;
     if (observed.status === "running" || observed.status === "starting") {
+      return await stop(vm);
+    }
+    // a failed server (e.g. Hyperstack ERROR) of a VM whose stop deletes the
+    // server is still there, and may be billed: the stop deletes it
+    if (
+      observed.status === "error" &&
+      !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance
+    ) {
       return await stop(vm);
     }
     if (providerStopIncomplete(observed.instance)) {
