@@ -179,6 +179,7 @@ import {
   cleanupDeletedCloudVolumes,
   detachCloudVolumesOfDeletedVm,
 } from "./cloud-home/deletion";
+import { runCloudVolumeRetention } from "./cloud-home/retention";
 import {
   STOP_PUSH_RETRY_MS,
   STOP_PUSH_SLOW_RETRY_MS,
@@ -4784,6 +4785,28 @@ export function startComputeVmWorker(
         cloudVolumeCleanupRunning = false;
       });
   }, intervalMs);
+  // The hub's daily retention of cloud /home volumes (sb-cloud forget
+  // --prune, run on the hub), behind managed_vm_home_retention_enabled.
+  let cloudVolumeRetentionRunning = false;
+  let lastCloudVolumeRetention = 0;
+  const cloudVolumeRetentionTimer = setInterval(() => {
+    if (
+      stopped ||
+      !queueSchemaReady ||
+      cloudVolumeRetentionRunning ||
+      Date.now() - lastCloudVolumeRetention < 10 * 60_000
+    )
+      return;
+    lastCloudVolumeRetention = Date.now();
+    cloudVolumeRetentionRunning = true;
+    void runCloudVolumeRetention()
+      .catch((err) =>
+        logger.warn("cloud /home retention sweep failed", { err }),
+      )
+      .finally(() => {
+        cloudVolumeRetentionRunning = false;
+      });
+  }, intervalMs);
   const stopTimer = setInterval(() => {
     if (stopped || !queueSchemaReady || stopSweepRunning) return;
     stopSweepRunning = true;
@@ -4810,5 +4833,6 @@ export function startComputeVmWorker(
     clearInterval(stopTimer);
     clearInterval(cloudHomeTimer);
     clearInterval(cloudVolumeCleanupTimer);
+    clearInterval(cloudVolumeRetentionTimer);
   };
 }

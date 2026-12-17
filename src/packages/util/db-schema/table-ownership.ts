@@ -1052,6 +1052,14 @@ export const TABLE_OWNERSHIP = {
     },
   ),
 
+  ...entries(["compute_cloud_home_keys"], {
+    ownership: "stable-bay",
+    authority: "local",
+    portability: "stable",
+    notes:
+      "The bay's own cloud /home keys (e.g. the key its retention runs sign sb-cloud tombstones with), generated once and never given to a VM. Losing one only makes earlier tombstones count as unsigned (they then wait the VM-driven age before dropping anything).",
+  }),
+
   ...entries(["compute_egress_meter_intervals"], {
     ownership: "account-home",
     authority: "owner_account_id",

@@ -291,6 +291,7 @@ export type SiteSettingsExtrasKeys =
   | "managed_vm_home_r2_access_key_id"
   | "managed_vm_home_r2_bucket"
   | "managed_vm_home_sb_cloud_sha256"
+  | "managed_vm_home_retention_enabled"
   | "blob_storage_heading"
   | "blob_storage_backend"
   | "blob_r2_bucket"
@@ -1681,6 +1682,19 @@ export const EXTRAS: SettingsExtras = {
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",
     order: 65,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_retention_enabled: {
+    name: "Managed VM /home: scheduled retention",
+    desc: "Run the hub's daily retention (sb-cloud forget --prune) on every cloud /home volume, by its role's policy. Leave off until the pinned sb-cloud binary supports forget and prune (sagebrush-agent #1131); the hub also skips the run, with a logged notice, while the binary doesn't.",
+    default: "no",
+    valid: only_booleans,
+    to_val: to_bool,
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 66,
     show: cloudflare_self_mode,
     hidden: true,
   },

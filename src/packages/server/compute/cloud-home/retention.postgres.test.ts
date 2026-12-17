@@ -1,0 +1,435 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+import { randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Pool } from "pg";
+
+// Opt-in real PostgreSQL test (COCALC_TEST_MANAGED_POSTGRES_DB): the hub's
+// scheduled retention run, with a fake sb-cloud (a shell script that
+// records what it was given and answers as told) spawned for real.
+const database = process.env.COCALC_TEST_MANAGED_POSTGRES_DB;
+const describePostgres = database ? describe : describe.skip;
+const schema = `cloud_ret_test_${randomUUID().replaceAll("-", "")}`;
+let pool: Pool;
+const mockSettings: Record<string, unknown> = {};
+const mockErrors: string[] = [];
+
+jest.mock("@cocalc/database/pool", () => ({
+  __esModule: true,
+  default: () => pool,
+}));
+jest.mock("@cocalc/database/settings/secret-settings", () =>
+  require("@cocalc/database/settings/secret-settings-test-mock").secretSettingsMock(
+    Buffer.alloc(32, 9),
+  ),
+);
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: async () => mockSettings,
+}));
+jest.mock("@cocalc/backend/logger", () => ({
+  __esModule: true,
+  default: () => ({
+    info: () => {},
+    warn: () => {},
+    debug: () => {},
+    error: (message: string) => mockErrors.push(message),
+  }),
+}));
+jest.mock("./config", () => ({
+  getCloudHomeConfig: async () => ({
+    r2: { account_id: "acct", api_token: "t", parent_access_key_id: "p" },
+    bucket: "vm-home",
+  }),
+}));
+
+import {
+  resetRetentionSupportCache,
+  runCloudVolumeRetention,
+  type RetentionDeps,
+} from "./retention";
+import { ensureCloudVolume, getCloudVolumePassword } from "./volumes";
+
+const FAKE_SB_CLOUD = `#!/bin/sh
+d=$(dirname "$0")
+if [ "$1" = forget ] && [ "$2" = --help ]; then
+  echo help >> "$d/help.log"
+  test -e "$d/unsupported" && exit 2
+  exit 0
+fi
+{
+  echo "ARGS $*"
+  env | sort | sed 's/^/ENV /'
+  echo "CREDS_MODE $(stat -c %a "$SBCLOUD_CREDS")"
+  echo "DIR_MODE $(stat -c %a "$(dirname "$SBCLOUD_CREDS")")"
+  echo "CREDS $(tr '\\n' ' ' < "$SBCLOUD_CREDS")"
+  echo "PASSWORD $(cat "$SBCLOUD_PASSWORD_FILE")"
+  echo "HUBKEY $(cat "$SBCLOUD_HUB_KEY_FILE")"
+} > "$d/run.log"
+echo "sb-cloud: a message with a path vols/x and token=SECRET-ON-STDERR" >&2
+case "$(cat "$d/mode")" in
+  ok) printf '{"applied": true, "plan": [], "repository_bytes": 123456789}\\n'; exit 0 ;;
+  stale) printf '{"error": "stale"}\\n'; exit 3 ;;
+  lease) printf '{"error": "lease-held"}\\n'; exit 1 ;;
+  orphaned) printf '{"error": "history-orphaned"}\\n'; exit 1 ;;
+  raw) printf '{"error": "s3 said: token=SECRET-IN-ERROR"}\\n'; exit 1 ;;
+esac
+exit 1
+`;
+
+describePostgres(
+  "cloud /home retention runs (real PostgreSQL, fake sb-cloud)",
+  () => {
+    let dir: string;
+    let mints: any[];
+    const deps = (): Partial<RetentionDeps> => ({
+      binary: async () => ({ path: join(dir, "sb-cloud"), sha256: dir }),
+      mint: (async (opts: any) => {
+        mints.push(opts);
+        return {
+          access_key_id: "AKID-FAKE",
+          secret_access_key: "R2-SECRET-VALUE",
+          session_token: "R2-SESSION-TOKEN",
+          expires_in_seconds: 10800,
+          prefixes: [],
+          expires_at: new Date(Date.now() + 10800_000),
+          credential_id: `cred-${mints.length}`,
+        };
+      }) as any,
+    });
+    const mode = (m: string) => writeFileSync(join(dir, "mode"), m);
+    const runLog = () => readFileSync(join(dir, "run.log"), "utf8");
+
+    beforeAll(async () => {
+      const admin = new Pool({ database });
+      try {
+        await admin.query(`CREATE SCHEMA ${schema}`);
+      } finally {
+        await admin.end();
+      }
+      pool = new Pool({
+        database,
+        max: 4,
+        options: `-c search_path=${schema} -c statement_timeout=15000`,
+      });
+      // as created from util/db-schema (the columns these queries use)
+      await pool.query(`
+      CREATE TABLE compute_cloud_volumes(
+        id uuid PRIMARY KEY, vm_id uuid, owner_account_id uuid,
+        owning_bay_id varchar(64), role varchar(16), bucket text,
+        password_encrypted text, state varchar(16), head_snapshot text,
+        head_generation bigint, restored_instance text,
+        last_restore_at timestamp, last_push_at timestamp,
+        last_push_bytes bigint, last_push_ms bigint,
+        last_push_error_at timestamp, error text, created_at timestamp,
+        updated_at timestamp, last_restored_instance text,
+        released_instance text, restore_failed_instance text,
+        restore_failed_at timestamp, restore_failures integer,
+        stop_instance text, stop_requested_at timestamp,
+        stop_attempt_at timestamp, stop_blocked varchar(16),
+        discard_requested_at timestamp, discard_requested_by uuid,
+        push_skipped_since timestamp, detached_from_vm_id uuid,
+        detached_at timestamp, stored_bytes bigint,
+        stored_bytes_at timestamp, retention_next_at timestamp,
+        retention_last_at timestamp, retention_error text,
+        retention_blocked varchar(32));
+      CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
+      CREATE TABLE compute_resource_events(id uuid PRIMARY KEY,
+        resource_kind text, resource_id uuid, owner_account_id uuid,
+        project_id uuid, actor_account_id uuid, actor_kind text,
+        action text, idempotency_key text, old_state text, new_state text,
+        status text, details jsonb, created_at timestamp);
+      CREATE TABLE compute_cloud_home_keys(name varchar(64) PRIMARY KEY,
+        key_encrypted text, created_at timestamp);
+    `);
+    });
+
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), "fake-sb-cloud-"));
+      writeFileSync(join(dir, "sb-cloud"), FAKE_SB_CLOUD);
+      chmodSync(join(dir, "sb-cloud"), 0o755);
+      mode("ok");
+      mints = [];
+      mockErrors.length = 0;
+      mockSettings.managed_vm_home_retention_enabled = true;
+      resetRetentionSupportCache();
+    });
+
+    afterEach(async () => {
+      rmSync(dir, { recursive: true, force: true });
+      await pool.query("DELETE FROM compute_cloud_volumes");
+    });
+
+    afterAll(async () => {
+      await pool?.query(`DROP SCHEMA ${schema} CASCADE`);
+      await pool?.end();
+    });
+
+    async function readyVolume(role: "home" | "ckpt" = "home") {
+      const v = await ensureCloudVolume({
+        vm_id: randomUUID(),
+        owner_account_id: randomUUID(),
+        owning_bay_id: "bay-0",
+        role,
+        bucket: "vm-home",
+      });
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET state='ready', head_generation=3 WHERE id=$1",
+        [v.id],
+      );
+      return v;
+    }
+    const row = async (id: string) =>
+      (
+        await pool.query("SELECT * FROM compute_cloud_volumes WHERE id=$1", [
+          id,
+        ])
+      ).rows[0];
+    const events = async (id: string) =>
+      (
+        await pool.query(
+          `SELECT action, status, details FROM compute_resource_events
+          WHERE resource_id=$1 ORDER BY created_at, action`,
+          [id],
+        )
+      ).rows;
+
+    test("a run: argv, environment and secret files, then stored_bytes", async () => {
+      const v = await readyVolume("ckpt");
+      const result = await runCloudVolumeRetention(deps());
+      expect(result).toEqual({
+        outcomes: [{ id: v.id, kind: "ok", repository_bytes: 123456789 }],
+      });
+      const log = runLog();
+      // the command line: no secret on it
+      expect(log).toContain(
+        `ARGS forget ${v.id} --policy ckpt --prune --apply --json`,
+      );
+      const args = log.split("\n").find((l) => l.startsWith("ARGS"))!;
+      const password = await getCloudVolumePassword(v);
+      const hubKey = /HUBKEY (\S+)/.exec(log)![1];
+      for (const secret of [
+        "R2-SECRET-VALUE",
+        "R2-SESSION-TOKEN",
+        password,
+        hubKey,
+      ]) {
+        expect(args).not.toContain(secret);
+        // nor in the environment: only paths
+        for (const line of log
+          .split("\n")
+          .filter((l) => l.startsWith("ENV "))) {
+          expect(line).not.toContain(secret);
+        }
+      }
+      // exactly the environment it was given: nothing of the hub's own
+      const envNames = log
+        .split("\n")
+        .filter((l) => l.startsWith("ENV "))
+        .map((l) => l.slice(4).split("=")[0])
+        .filter((n) => n !== "PWD" && n !== "SHLVL" && n !== "_");
+      expect(envNames.sort()).toEqual(
+        [
+          "HOME",
+          "PATH",
+          "SBCLOUD_BUCKET",
+          "SBCLOUD_CREDS",
+          "SBCLOUD_HOST",
+          "SBCLOUD_HUB_KEY_FILE",
+          "SBCLOUD_NAME",
+          "SBCLOUD_NO_KEY_CACHE",
+          "SBCLOUD_PASSWORD_FILE",
+        ].sort(),
+      );
+      expect(log).toContain(`ENV SBCLOUD_NAME=${v.id}`);
+      expect(log).toContain("ENV SBCLOUD_BUCKET=vm-home");
+      // the secrets, in private files
+      expect(log).toContain("CREDS_MODE 600");
+      expect(log).toContain("DIR_MODE 700");
+      expect(log).toContain("secret_access_key=R2-SECRET-VALUE");
+      expect(log).toContain("session_token=R2-SESSION-TOKEN");
+      expect(log).toContain(
+        "s3_endpoint=https://acct.r2.cloudflarestorage.com",
+      );
+      expect(log).toContain(`PASSWORD ${password}`);
+      // the hub key: generated once, 32 random bytes, stored encrypted
+      expect(hubKey).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      const stored = (
+        await pool.query("SELECT key_encrypted FROM compute_cloud_home_keys")
+      ).rows;
+      expect(stored).toHaveLength(1);
+      expect(stored[0].key_encrypted).not.toContain(hubKey);
+      // ... and removed after the run
+      const credsPath = /ENV SBCLOUD_CREDS=(\S+)/.exec(log)![1];
+      expect(existsSync(credsPath)).toBe(false);
+      // a hub-side mint for exactly this volume
+      expect(mints).toEqual([
+        expect.objectContaining({
+          volume_id: v.id,
+          role: "ckpt",
+          reason: "retention",
+          permission: "object-read-write",
+        }),
+      ]);
+      const r = await row(v.id);
+      expect(Number(r.stored_bytes)).toBe(123456789);
+      expect(r.stored_bytes_at).toBeInstanceOf(Date);
+      expect(r.retention_last_at).toBeInstanceOf(Date);
+      expect(r.retention_error).toBeNull();
+      // next run: a day later, so nothing is due now
+      expect(r.retention_next_at.valueOf() - Date.now()).toBeGreaterThan(
+        23 * 3600_000,
+      );
+      expect(await runCloudVolumeRetention(deps())).toEqual({ outcomes: [] });
+      const ev = await events(v.id);
+      expect(ev.map((e) => e.action)).toEqual(
+        expect.arrayContaining([
+          "cloud_home_retention_run",
+          "cloud_home_credential_retired",
+        ]),
+      );
+      expect(
+        ev.find((e) => e.action === "cloud_home_retention_run").details,
+      ).toMatchObject({
+        role: "ckpt",
+        repository_bytes: 123456789,
+      });
+      // sb-cloud's output is never stored
+      const everything = JSON.stringify([r, ev]);
+      expect(everything).not.toContain("SECRET-ON-STDERR");
+      expect(everything).not.toContain("vols/x");
+      // the hub key is reused by the next run
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET retention_next_at=NULL WHERE id=$1",
+        [v.id],
+      );
+      await runCloudVolumeRetention(deps());
+      expect(/HUBKEY (\S+)/.exec(runLog())![1]).toBe(hubKey);
+    });
+
+    test("off unless the site setting is on", async () => {
+      const v = await readyVolume();
+      mockSettings.managed_vm_home_retention_enabled = false;
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        skipped: "disabled",
+      });
+      expect(existsSync(join(dir, "help.log"))).toBe(false);
+      expect(mints).toEqual([]);
+      expect((await row(v.id)).retention_next_at).toBeNull();
+    });
+
+    test("skipped while the binary has no forget (#1131 not in it)", async () => {
+      const v = await readyVolume();
+      writeFileSync(join(dir, "unsupported"), "");
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        skipped: "unsupported",
+      });
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        skipped: "unsupported",
+      });
+      // checked once per binary
+      expect(readFileSync(join(dir, "help.log"), "utf8")).toBe("help\n");
+      expect(existsSync(join(dir, "run.log"))).toBe(false);
+      expect(mints).toEqual([]);
+      expect((await row(v.id)).retention_next_at).toBeNull();
+    });
+
+    test("exit 3 (HEAD moved) and lease-held are retried within the hour", async () => {
+      for (const m of ["stale", "lease"]) {
+        const v = await readyVolume();
+        mode(m);
+        const result = await runCloudVolumeRetention(deps());
+        expect(result).toEqual({
+          outcomes: [
+            {
+              id: v.id,
+              kind: "retry",
+              reason: m === "stale" ? "head-moved" : "lease-held",
+            },
+          ],
+        });
+        const r = await row(v.id);
+        const wait = r.retention_next_at.valueOf() - Date.now();
+        expect(wait).toBeGreaterThan(50 * 60_000);
+        expect(wait).toBeLessThanOrEqual(60 * 60_000 + 5_000);
+        expect(r.retention_blocked).toBeNull();
+        expect(r.stored_bytes).toBeNull();
+        expect(r.retention_error).toMatch(/retried within the hour/);
+        await pool.query("DELETE FROM compute_cloud_volumes");
+      }
+    });
+
+    test("history-orphaned stops retrying the volume and alerts", async () => {
+      const v = await readyVolume();
+      mode("orphaned");
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        outcomes: [{ id: v.id, kind: "orphaned" }],
+      });
+      const r = await row(v.id);
+      expect(r.retention_blocked).toBe("history-orphaned");
+      expect(r.retention_error).toMatch(/history-orphaned/);
+      expect(r.retention_next_at).toBeNull();
+      expect(mockErrors.some((m) => /history-orphaned/.test(m))).toBe(true);
+      // never --allow-orphaned-history
+      expect(runLog()).not.toContain("allow-orphaned");
+      // not retried, even when due
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET retention_next_at=NULL WHERE id=$1",
+        [v.id],
+      );
+      mode("ok");
+      expect(await runCloudVolumeRetention(deps())).toEqual({ outcomes: [] });
+      const ev = await events(v.id);
+      expect(
+        ev.find((e) => e.action === "cloud_home_retention_failed"),
+      ).toMatchObject({
+        status: "failure",
+        details: { reason: "history-orphaned", blocked: true },
+      });
+    });
+
+    test("any other failure keeps only a fixed class, retried later", async () => {
+      const v = await readyVolume();
+      mode("raw");
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        outcomes: [
+          { id: v.id, kind: "error", error_class: "failed", exit_code: 1 },
+        ],
+      });
+      const r = await row(v.id);
+      expect(r.retention_error).toBe("sb-cloud forget failed (exit 1, failed)");
+      expect(r.retention_next_at.valueOf() - Date.now()).toBeGreaterThan(
+        5 * 3600_000,
+      );
+      expect(JSON.stringify([r, await events(v.id)])).not.toContain("SECRET");
+    });
+
+    test("only ready volumes with a confirmed save, never shredded ones", async () => {
+      const fresh = await ensureCloudVolume({
+        vm_id: randomUUID(),
+        owner_account_id: randomUUID(),
+        owning_bay_id: "bay-0",
+        role: "home",
+        bucket: "vm-home",
+      });
+      const shredded = await readyVolume();
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET state='deleting', password_encrypted=NULL WHERE id=$1",
+        [shredded.id],
+      );
+      expect(await runCloudVolumeRetention(deps())).toEqual({ outcomes: [] });
+      expect((await row(fresh.id)).retention_next_at).toBeNull();
+    });
+  },
+);

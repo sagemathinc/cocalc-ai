@@ -162,6 +162,27 @@ function vmSecretsCommand(
 }
 
 /** The stdin for writeVmSecretsCommand. */
+/** The content of sb-cloud's SBCLOUD_CREDS file (key=value lines). */
+export function sbCloudCredsFile({
+  account_id,
+  credentials,
+}: {
+  account_id: string;
+  credentials: {
+    access_key_id: string;
+    secret_access_key: string;
+    session_token: string;
+  };
+}): string {
+  return [
+    `access_key_id=${credentials.access_key_id}`,
+    `secret_access_key=${credentials.secret_access_key}`,
+    `session_token=${credentials.session_token}`,
+    `s3_endpoint=https://${account_id}.r2.cloudflarestorage.com`,
+    "",
+  ].join("\n");
+}
+
 export function vmSecretsInput({
   account_id,
   credentials,
@@ -175,13 +196,7 @@ export function vmSecretsInput({
   };
   password?: string;
 }): string {
-  const creds = [
-    `access_key_id=${credentials.access_key_id}`,
-    `secret_access_key=${credentials.secret_access_key}`,
-    `session_token=${credentials.session_token}`,
-    `s3_endpoint=https://${account_id}.r2.cloudflarestorage.com`,
-    "",
-  ].join("\n");
+  const creds = sbCloudCredsFile({ account_id, credentials });
   return JSON.stringify(password == null ? { creds } : { creds, password });
 }
 

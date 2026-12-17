@@ -135,6 +135,11 @@ describe("site master key rotation re-encryption", () => {
       ],
     );
     await pool.query(
+      `INSERT INTO compute_cloud_home_keys(name, key_encrypted)
+       VALUES ('retention', $1)`,
+      [enc("compute-cloud-home-key:retention", "hub-retention-key")],
+    );
+    await pool.query(
       `INSERT INTO project_collab_invites(invite_id, project_id, email_ciphertext, email_hash, token_ciphertext)
        VALUES ($1, $2, $3, $4, $5)`,
       [
@@ -173,7 +178,7 @@ describe("site master key rotation re-encryption", () => {
     const report = await runMasterKeyMigration();
     expect(report.totals.errors).toBe(0);
     expect(report.totals.to_migrate).toBe(0);
-    expect(report.totals.current).toBe(13);
+    expect(report.totals.current).toBe(14);
   });
 
   it("moves every store from a retired key to the new active key", async () => {
@@ -190,8 +195,8 @@ describe("site master key rotation re-encryption", () => {
     ]);
     expect(dry.totals).toMatchObject({
       errors: 0,
-      rotated: 13,
-      to_migrate: 13,
+      rotated: 14,
+      to_migrate: 14,
     });
     for (const table of dry.tables.filter((t) => t.total > 0)) {
       expect(table.by_key).toEqual({
@@ -200,13 +205,13 @@ describe("site master key rotation re-encryption", () => {
     }
 
     const executed = await runMasterKeyMigration({ execute: true });
-    expect(executed.totals.migrated).toBe(13);
+    expect(executed.totals.migrated).toBe(14);
     const after = await runMasterKeyMigration();
     expect(after.totals).toMatchObject({
       rotated: 0,
       to_migrate: 0,
       errors: 0,
-      current: 13,
+      current: 14,
     });
 
     // Everything now decrypts with K2 alone.
@@ -254,6 +259,14 @@ describe("site master key rotation re-encryption", () => {
         settings2,
       ),
     ).toBe("volume-password");
+    expect(
+      decryptSecretSettingValue(
+        "compute-cloud-home-key:retention",
+        (await one("SELECT key_encrypted FROM compute_cloud_home_keys"))
+          .key_encrypted,
+        settings2,
+      ),
+    ).toBe("hub-retention-key");
     const invite = await one(
       "SELECT email_ciphertext, email_hash, token_ciphertext FROM project_collab_invites",
     );

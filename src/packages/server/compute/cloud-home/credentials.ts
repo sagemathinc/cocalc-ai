@@ -41,7 +41,9 @@ export type CloudHomeCredentialReason =
   | "retry"
   | "revoke-and-restart"
   /** the hub removes a deleted volume's objects */
-  | "delete";
+  | "delete"
+  /** the hub's scheduled retention run (sb-cloud forget --prune) */
+  | "retention";
 
 export interface CloudHomeR2Parent {
   account_id: string;

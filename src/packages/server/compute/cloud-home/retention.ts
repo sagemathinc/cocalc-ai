@@ -1,0 +1,568 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// The hub's scheduled retention of cloud /home volumes
+// (docs/managed-vm-cloud-home.md, "Retention policy"): at most once a day per
+// ready volume, the hub runs
+//
+//   sb-cloud forget <volume-id> --policy <role> --prune --apply --json
+//
+// ON THE HUB (never on a VM: forget and prune delete, and need the hub's
+// key), with the hub's own pinned sb-cloud binary, a credential it mints for
+// exactly the volume's two prefixes, the volume's password, and the bay's
+// retention key (SBCLOUD_HUB_KEY_FILE, which signs the run's tombstones).
+//
+// - Secrets only in files of a private temporary directory (0700, files
+//   0600), removed after the run; never in argv. The process gets only the
+//   environment it needs, nothing of the hub's.
+// - sb-cloud's output is never stored or logged: only fixed fields of its
+//   --json summary are read (repository_bytes, and an error class from the
+//   fixed list).
+// - Exit 3 (HEAD moved while it ran) and lease-held / lease-lost (another
+//   run holds the volume's prune lease) are retried within the hour.
+//   history-orphaned (HEAD no longer reaches most of the history) stops
+//   retention for that volume until an operator clears retention_blocked;
+//   --allow-orphaned-history is never passed.
+// - Behind the site setting managed_vm_home_retention_enabled (off by
+//   default), and skipped, with a logged notice, while the pinned binary
+//   has no `forget` (sagebrush-agent #1131).
+
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import getLogger from "@cocalc/backend/logger";
+import getPool from "@cocalc/database/pool";
+import { getServerSettings } from "@cocalc/database/settings/server-settings";
+import { recordCloudVolumeEventBestEffort } from "./audit";
+import { getCloudHomeConfig, type CloudHomeConfig } from "./config";
+import {
+  assertCloudVolumeId,
+  CLOUD_HOME_CREDENTIAL_TTL_SECONDS,
+  mintCloudVolumeCredentials,
+  retireCloudVolumeCredentials,
+  type MintedCloudHomeCredentials,
+} from "./credentials";
+import { ensureCloudHomeKey } from "./hub-keys";
+import { pinnedSbCloudBinary, sbCloudBinaryPath } from "./lifecycle";
+import { sanitizeSbCloudText, type CloudVolumeRole } from "./sb-cloud";
+import { sbCloudCredsFile } from "./vm-secrets";
+import { getCloudVolumePassword } from "./volumes";
+
+const logger = getLogger("server:compute:cloud-home:retention");
+
+/** a successful run: the next one a day later */
+export const RETENTION_INTERVAL_MS = 24 * 60 * 60_000;
+/** HEAD moved, or another run holds the lease: soon */
+export const RETENTION_RETRY_MS = 60 * 60_000;
+/** any other failure */
+export const RETENTION_ERROR_RETRY_MS = 6 * 60 * 60_000;
+/** one run's time limit (a prune of a large volume lists and deletes a lot) */
+export const RETENTION_TIMEOUT_MS = 2 * 60 * 60_000;
+/** a claimed run that never finished (a crashed hub) is retried after this */
+const RETENTION_CLAIM_MS = RETENTION_TIMEOUT_MS + 30 * 60_000;
+/** stdout beyond this is not read (the plan lists every snapshot) */
+const MAX_STDOUT_BYTES = 16 * 1024 * 1024;
+
+/** The error classes sb-cloud's forget/prune --json may report (README,
+ * "Retention"); anything else is "failed", never shown as text. */
+export const RETENTION_ERROR_CLASSES = [
+  "history-orphaned",
+  "lease-held",
+  "lease-lost",
+  "forgotten-list",
+  "server-clock",
+  "stale",
+  "nothing-pushed",
+  "prune-failed",
+  "delete-failed",
+  "usage",
+  "head",
+  "failed",
+] as const;
+export type RetentionErrorClass = (typeof RETENTION_ERROR_CLASSES)[number];
+
+function volumeName(id: string): string {
+  return assertCloudVolumeId(id);
+}
+
+/** argv of a retention run: no secret is ever on it. */
+export function sbCloudForgetArgs(volume: {
+  id: string;
+  role: CloudVolumeRole;
+}): string[] {
+  if (!["home", "ckpt", "base"].includes(volume.role)) {
+    throw new Error("invalid cloud volume role");
+  }
+  return [
+    "forget",
+    volumeName(volume.id),
+    "--policy",
+    volume.role,
+    "--prune",
+    "--apply",
+    "--json",
+  ];
+}
+
+/** The whole environment of a retention run (nothing of the hub's own):
+ * secrets only as paths to files in `dir`. */
+export function sbCloudRetentionEnv(opts: {
+  dir: string;
+  bucket: string;
+  volume_id: string;
+}): Record<string, string> {
+  return {
+    PATH: "/usr/local/bin:/usr/bin:/bin",
+    HOME: join(opts.dir, "home"),
+    SBCLOUD_CREDS: join(opts.dir, "creds"),
+    SBCLOUD_PASSWORD_FILE: join(opts.dir, "password"),
+    SBCLOUD_HUB_KEY_FILE: join(opts.dir, "hub-key"),
+    SBCLOUD_BUCKET: opts.bucket,
+    SBCLOUD_NAME: volumeName(opts.volume_id),
+    SBCLOUD_NO_KEY_CACHE: "1",
+    SBCLOUD_HOST: "cocalc-hub",
+  };
+}
+
+export type RetentionOutcome =
+  | { kind: "ok"; repository_bytes?: number }
+  /** retried within the hour */
+  | { kind: "retry"; reason: "head-moved" | "lease-held" | "lease-lost" }
+  /** stop retrying this volume; an operator looks at it */
+  | { kind: "orphaned" }
+  | { kind: "error"; error_class: RetentionErrorClass; exit_code: number };
+
+function parseSummary(stdout: string): any {
+  const text = `${stdout ?? ""}`.trim();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    try {
+      return JSON.parse(text.split("\n").pop() || "{}");
+    } catch {
+      return {};
+    }
+  }
+}
+
+/** What a retention run's exit code and --json summary mean. Only
+ * repository_bytes (a non-negative integer) and an error class from the
+ * fixed list are read. */
+export function classifyRetentionResult(result: {
+  exit_code: number;
+  stdout: string;
+}): RetentionOutcome {
+  const json = parseSummary(result.stdout);
+  const error: RetentionErrorClass | undefined =
+    typeof json?.error === "string" &&
+    (RETENTION_ERROR_CLASSES as readonly string[]).includes(json.error)
+      ? json.error
+      : undefined;
+  const bytes = json?.repository_bytes;
+  if (result.exit_code === 0) {
+    return Number.isSafeInteger(bytes) && bytes >= 0
+      ? { kind: "ok", repository_bytes: bytes }
+      : { kind: "ok" };
+  }
+  if (error === "history-orphaned") return { kind: "orphaned" };
+  if (result.exit_code === 3) return { kind: "retry", reason: "head-moved" };
+  if (result.exit_code === 1 && error === "lease-held") {
+    return { kind: "retry", reason: "lease-held" };
+  }
+  if (result.exit_code === 1 && error === "lease-lost") {
+    return { kind: "retry", reason: "lease-lost" };
+  }
+  if (result.exit_code === 5) {
+    return { kind: "error", error_class: "head", exit_code: 5 };
+  }
+  return {
+    kind: "error",
+    error_class: error ?? "failed",
+    exit_code: result.exit_code,
+  };
+}
+
+// ---------- running sb-cloud on the hub ----------
+
+export interface RetentionProcessResult {
+  /** -1: killed (timeout) or couldn't start */
+  exit_code: number;
+  stdout: string;
+}
+
+export type RetentionRunner = (opts: {
+  binary: string;
+  args: string[];
+  env: Record<string, string>;
+  timeoutMs: number;
+}) => Promise<RetentionProcessResult>;
+
+/** Spawn sb-cloud with exactly `env`. stderr (human text, which may name
+ * paths) is read and dropped; stdout is kept up to a bound, for the caller
+ * to read fixed fields from, never to store. */
+export const spawnRetentionRunner: RetentionRunner = ({
+  binary,
+  args,
+  env,
+  timeoutMs,
+}) =>
+  new Promise((resolve) => {
+    let stdout = "";
+    let bytes = 0;
+    let overflow = false;
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(binary, args, {
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch {
+      resolve({ exit_code: -1, stdout: "" });
+      return;
+    }
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    child.stdout!.setEncoding("utf8");
+    child.stdout!.on("data", (chunk: string) => {
+      bytes += chunk.length;
+      if (bytes > MAX_STDOUT_BYTES) {
+        overflow = true;
+        return;
+      }
+      stdout += chunk;
+    });
+    child.stderr!.on("data", () => {});
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve({ exit_code: -1, stdout: "" });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({
+        exit_code: code ?? -1,
+        stdout: overflow ? "" : stdout,
+      });
+    });
+  });
+
+const supportCache = new Map<string, boolean>();
+const unsupportedNoticeLogged = new Set<string>();
+
+/** Whether this binary has `forget` (sagebrush-agent #1131): `sb-cloud
+ * forget --help` exits 0. Cached per binary (path and sha256). */
+export async function sbCloudSupportsRetention(
+  binary: { path: string; sha256: string },
+  runner: RetentionRunner = spawnRetentionRunner,
+): Promise<boolean> {
+  const key = `${binary.path}:${binary.sha256}`;
+  const cached = supportCache.get(key);
+  if (cached != null) return cached;
+  const result = await runner({
+    binary: binary.path,
+    args: ["forget", "--help"],
+    env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
+    timeoutMs: 30_000,
+  });
+  const supported = result.exit_code === 0;
+  supportCache.set(key, supported);
+  return supported;
+}
+
+/** Tests only. */
+export function resetRetentionSupportCache(): void {
+  supportCache.clear();
+  unsupportedNoticeLogged.clear();
+}
+
+// ---------- the sweep ----------
+
+interface RetentionVolume {
+  id: string;
+  role: CloudVolumeRole;
+  bucket: string;
+  owning_bay_id: string;
+  vm_id: string | null;
+}
+
+export interface RetentionDeps {
+  /** the site setting managed_vm_home_retention_enabled */
+  enabled: () => Promise<boolean>;
+  config: () => Promise<CloudHomeConfig | undefined>;
+  /** the hub's sb-cloud, only if it is the pinned one */
+  binary: () => Promise<{ path: string; sha256: string }>;
+  runner: RetentionRunner;
+  mint: typeof mintCloudVolumeCredentials;
+  hubKey: () => Promise<string>;
+  limit: number;
+}
+
+async function retentionEnabled(): Promise<boolean> {
+  const settings = (await getServerSettings()) as Record<string, unknown>;
+  const value = settings.managed_vm_home_retention_enabled;
+  return value === true || value === "yes" || value === "true";
+}
+
+const defaultDeps: RetentionDeps = {
+  enabled: retentionEnabled,
+  config: getCloudHomeConfig,
+  binary: async () => {
+    const { sha256 } = await pinnedSbCloudBinary();
+    return { path: sbCloudBinaryPath(), sha256 };
+  },
+  runner: spawnRetentionRunner,
+  mint: mintCloudVolumeCredentials,
+  hubKey: () => ensureCloudHomeKey("retention"),
+  limit: 5,
+};
+
+export type RetentionSweepResult =
+  | {
+      skipped:
+        | "disabled"
+        | "not-configured"
+        | "binary-not-pinned"
+        | "unsupported";
+    }
+  | { outcomes: Array<{ id: string } & RetentionOutcome> };
+
+/** Claim the volumes due for retention (ready, with a confirmed save, not
+ * blocked) and run it on each, one at a time. */
+export async function runCloudVolumeRetention(
+  overrides: Partial<RetentionDeps> = {},
+): Promise<RetentionSweepResult> {
+  const deps = { ...defaultDeps, ...overrides };
+  if (!(await deps.enabled())) return { skipped: "disabled" };
+  const config = await deps.config();
+  if (!config) return { skipped: "not-configured" };
+  let binary: { path: string; sha256: string };
+  try {
+    binary = await deps.binary();
+  } catch (err) {
+    logger.warn("cloud /home retention skipped: sb-cloud is not pinned", {
+      err: `${(err as Error)?.message ?? err}`.slice(0, 500),
+    });
+    return { skipped: "binary-not-pinned" };
+  }
+  if (!(await sbCloudSupportsRetention(binary, deps.runner))) {
+    const key = `${binary.path}:${binary.sha256}`;
+    if (!unsupportedNoticeLogged.has(key)) {
+      unsupportedNoticeLogged.add(key);
+      logger.warn(
+        "cloud /home retention skipped: the pinned sb-cloud has no `forget` yet (sagebrush-agent #1131); every snapshot is kept",
+        { path: binary.path, sha256: binary.sha256 },
+      );
+    }
+    return { skipped: "unsupported" };
+  }
+  const hubKey = await deps.hubKey();
+  const { rows } = await getPool().query<RetentionVolume>(
+    `UPDATE compute_cloud_volumes
+        SET retention_next_at=NOW() + ($2::int * interval '1 millisecond')
+      WHERE id IN (
+        SELECT id FROM compute_cloud_volumes
+         WHERE state='ready' AND password_encrypted IS NOT NULL
+           AND head_generation IS NOT NULL AND retention_blocked IS NULL
+           AND COALESCE(retention_next_at, 'epoch') <= NOW()
+         ORDER BY retention_next_at NULLS FIRST
+         LIMIT $1 FOR UPDATE SKIP LOCKED)
+      RETURNING id, role, bucket, owning_bay_id,
+                COALESCE(vm_id, detached_from_vm_id) AS vm_id`,
+    [deps.limit, RETENTION_CLAIM_MS],
+  );
+  const outcomes: Array<{ id: string } & RetentionOutcome> = [];
+  for (const volume of rows) {
+    const outcome = await retainOne(volume, { deps, config, binary, hubKey });
+    await recordRetentionOutcome(volume, outcome);
+    outcomes.push({ id: volume.id, ...outcome });
+  }
+  return { outcomes };
+}
+
+async function writeSecret(path: string, content: string): Promise<void> {
+  await writeFile(path, content, { mode: 0o600, flag: "wx" });
+}
+
+async function retainOne(
+  volume: RetentionVolume,
+  {
+    deps,
+    config,
+    binary,
+    hubKey,
+  }: {
+    deps: RetentionDeps;
+    config: CloudHomeConfig;
+    binary: { path: string; sha256: string };
+    hubKey: string;
+  },
+): Promise<RetentionOutcome> {
+  let dir: string | undefined;
+  let creds: MintedCloudHomeCredentials | undefined;
+  const vm_id = volume.vm_id ?? "";
+  try {
+    // mkdtemp: a new directory, mode 0700, owned by the hub's user
+    dir = await mkdtemp(join(tmpdir(), "cocalc-sb-cloud-retention-"));
+    const env = sbCloudRetentionEnv({
+      dir,
+      bucket: volume.bucket,
+      volume_id: volume.id,
+    });
+    await mkdir(env.HOME, { mode: 0o700 });
+    creds = await deps.mint({
+      r2: config.r2,
+      bucket: volume.bucket,
+      volume_id: volume.id,
+      role: volume.role,
+      vm_id,
+      reason: "retention",
+      permission: "object-read-write",
+      ttl_seconds: CLOUD_HOME_CREDENTIAL_TTL_SECONDS,
+    });
+    await writeSecret(
+      env.SBCLOUD_CREDS,
+      sbCloudCredsFile({
+        account_id: config.r2.account_id,
+        credentials: creds,
+      }),
+    );
+    await writeSecret(
+      env.SBCLOUD_PASSWORD_FILE,
+      await getCloudVolumePassword(volume),
+    );
+    await writeSecret(env.SBCLOUD_HUB_KEY_FILE, hubKey);
+    const result = await deps.runner({
+      binary: binary.path,
+      args: sbCloudForgetArgs(volume),
+      env,
+      timeoutMs: RETENTION_TIMEOUT_MS,
+    });
+    return classifyRetentionResult(result);
+  } catch (err) {
+    // the hub's own failure (mint, password, files): our text, sanitized
+    logger.warn("cloud /home retention run could not start", {
+      volume_id: volume.id,
+      err: sanitizeSbCloudText(`${(err as Error)?.message ?? err}`).slice(
+        0,
+        300,
+      ),
+    });
+    return { kind: "error", error_class: "failed", exit_code: -1 };
+  } finally {
+    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
+    if (creds) {
+      await retireCloudVolumeCredentials({
+        credentials: creds,
+        parent_access_key_id: config.r2.parent_access_key_id,
+        bucket: volume.bucket,
+        volume_id: volume.id,
+        role: volume.role,
+        vm_id,
+        reason: "retention",
+        permission: "object-read-write",
+      });
+    }
+  }
+}
+
+function retentionErrorText(outcome: RetentionOutcome): string | null {
+  switch (outcome.kind) {
+    case "ok":
+      return null;
+    case "retry":
+      return outcome.reason === "head-moved"
+        ? "the volume was saved while retention ran (exit 3); retried within the hour"
+        : "another retention run holds the volume's lease; retried within the hour";
+    case "orphaned":
+      return "history-orphaned: HEAD no longer reaches most of the volume's history; retention stopped until an operator checks the volume";
+    case "error":
+      return `sb-cloud forget failed (exit ${outcome.exit_code}, ${outcome.error_class})`;
+  }
+}
+
+async function recordRetentionOutcome(
+  volume: RetentionVolume,
+  outcome: RetentionOutcome,
+): Promise<void> {
+  const error = retentionErrorText(outcome);
+  switch (outcome.kind) {
+    case "ok":
+      await getPool().query(
+        `UPDATE compute_cloud_volumes
+            SET retention_last_at=NOW(), retention_error=NULL,
+                retention_next_at=NOW() + ($2::int * interval '1 millisecond'),
+                stored_bytes=COALESCE($3::bigint, stored_bytes),
+                stored_bytes_at=CASE WHEN $3::bigint IS NULL
+                                     THEN stored_bytes_at ELSE NOW() END
+          WHERE id=$1`,
+        [volume.id, RETENTION_INTERVAL_MS, outcome.repository_bytes ?? null],
+      );
+      logger.info("cloud /home retention run done", {
+        volume_id: volume.id,
+        role: volume.role,
+        repository_bytes: outcome.repository_bytes,
+      });
+      break;
+    case "orphaned":
+      await getPool().query(
+        `UPDATE compute_cloud_volumes
+            SET retention_blocked='history-orphaned', retention_error=$2,
+                retention_next_at=NULL
+          WHERE id=$1`,
+        [volume.id, error],
+      );
+      logger.error(
+        "cloud /home retention STOPPED for a volume: history-orphaned (an operator must check it; never run with --allow-orphaned-history automatically)",
+        { volume_id: volume.id, role: volume.role, vm_id: volume.vm_id },
+      );
+      break;
+    default:
+      await getPool().query(
+        `UPDATE compute_cloud_volumes
+            SET retention_error=$2,
+                retention_next_at=NOW() + ($3::int * interval '1 millisecond')
+          WHERE id=$1`,
+        [
+          volume.id,
+          error,
+          outcome.kind === "retry"
+            ? RETENTION_RETRY_MS
+            : RETENTION_ERROR_RETRY_MS,
+        ],
+      );
+      logger.warn("cloud /home retention run failed", {
+        volume_id: volume.id,
+        role: volume.role,
+        ...(outcome.kind === "retry"
+          ? { reason: outcome.reason }
+          : { error_class: outcome.error_class, exit_code: outcome.exit_code }),
+      });
+  }
+  await recordCloudVolumeEventBestEffort({
+    volume_id: volume.id,
+    action:
+      outcome.kind === "ok"
+        ? "cloud_home_retention_run"
+        : "cloud_home_retention_failed",
+    status: outcome.kind === "ok" ? "success" : "failure",
+    actor_kind: "system",
+    // retries come at most hourly: sampled like periodic saves
+    sampled: outcome.kind === "retry",
+    details: {
+      vm_id: volume.vm_id,
+      role: volume.role,
+      ...(outcome.kind === "ok"
+        ? { repository_bytes: outcome.repository_bytes ?? null }
+        : outcome.kind === "retry"
+          ? { reason: outcome.reason }
+          : outcome.kind === "orphaned"
+            ? { reason: "history-orphaned", blocked: true }
+            : {
+                reason: outcome.error_class,
+                exit_code: outcome.exit_code,
+              }),
+    },
+  });
+}

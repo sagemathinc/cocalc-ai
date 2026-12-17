@@ -18,6 +18,7 @@ Table({
       "owning_bay_id",
       "state",
       "detached_from_vm_id",
+      "retention_next_at",
     ],
     // one volume per role per VM (NULL vm_id rows are detached volumes)
     pg_unique_indexes: ["vm_id, role"],
@@ -155,6 +156,32 @@ Table({
       desc: "When a push last failed (error holds its sanitized message until a later push or restore succeeds).",
     },
     error: { type: "string", desc: "Last error, for the owner and ops." },
+    stored_bytes: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "The repository's size in R2 (sb-cloud's repository_bytes after the hub's last retention run): for the storage display and billing.",
+    },
+    stored_bytes_at: {
+      type: "timestamp",
+      desc: "When stored_bytes was measured.",
+    },
+    retention_next_at: {
+      type: "timestamp",
+      desc: "When the hub's next retention run (sb-cloud forget --prune) of this volume may start (daily after a success; sooner after a retriable failure).",
+    },
+    retention_last_at: {
+      type: "timestamp",
+      desc: "When the last retention run succeeded.",
+    },
+    retention_error: {
+      type: "string",
+      desc: "Why the last retention run failed (a fixed class, never sb-cloud's text).",
+    },
+    retention_blocked: {
+      type: "string",
+      pg_type: "VARCHAR(32)",
+      desc: "Retention stopped for this volume until an operator clears it: history-orphaned (HEAD no longer reaches most of the history; never overridden automatically).",
+    },
     created_at: { type: "timestamp" },
     updated_at: { type: "timestamp" },
   },
