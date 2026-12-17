@@ -28,6 +28,8 @@ export const COMMERCIAL_ACTION_CAPABILITIES = {
   listAssignees: "visible",
   get: "visible",
   events: "visible",
+  // Read-only report; attached bays forward it to the seed like any other read.
+  siteLicenseRevenueAnalytics: "visible",
   stripeQuotePreview: "visible",
   quotePreview: "visible",
   quoteDocument: "visible",
