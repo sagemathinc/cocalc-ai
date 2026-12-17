@@ -741,6 +741,8 @@ const COMPUTE_MACHINE_CATALOGS: Record<
       machine: Pick<ComputeMachine, "cpu" | "ram_gb" | "gpu_count"> & {
         provider_spec?: Record<string, any> | null;
       };
+      /** the size of the boot disk this start creates, if it creates one */
+      new_boot_disk_gb?: number;
       exclude_vm_id?: string;
     }): Promise<string | undefined>;
   }
@@ -869,7 +871,12 @@ const COMPUTE_MACHINE_CATALOGS: Record<
         unit: allowance.unit,
         description: allowance.description,
       })),
-    quotaRefusal: async ({ region, machine, exclude_vm_id }) =>
+    quotaRefusal: async ({
+      region,
+      machine,
+      new_boot_disk_gb,
+      exclude_vm_id,
+    }) =>
       await nebiusQuotaRefusal({
         region,
         machine: {
@@ -877,6 +884,7 @@ const COMPUTE_MACHINE_CATALOGS: Record<
           vcpus: machine.cpu,
           memory_gib: machine.ram_gb,
           gpus: machine.gpu_count,
+          boot_disk_gb: new_boot_disk_gb,
         },
         exclude_vm_id,
       }),
@@ -1007,11 +1015,13 @@ async function assertComputeMachineQuota(opts: {
   machine: Pick<ComputeMachine, "cpu" | "ram_gb" | "gpu_count"> & {
     provider_spec?: Record<string, any> | null;
   };
+  new_boot_disk_gb?: number;
   exclude_vm_id?: string;
 }): Promise<void> {
   const refusal = await COMPUTE_MACHINE_CATALOGS[opts.provider].quotaRefusal?.({
     region: opts.region,
     machine: opts.machine,
+    new_boot_disk_gb: opts.new_boot_disk_gb,
     exclude_vm_id: opts.exclude_vm_id,
   });
   if (refusal) throw Object.assign(new Error(refusal), { code: 409 });
@@ -1464,8 +1474,6 @@ export async function createVm(
         : `${capabilities.label} machine '${machine.machine_type}' does not support Spot capacity`,
     );
   }
-  // a new VM starts at once
-  await assertComputeMachineQuota({ provider, region, machine });
   const ttlMinutes =
     opts.ttl_minutes == null ? undefined : Number(opts.ttl_minutes);
   if (actorKind === "agent" && ttlMinutes == null) {
@@ -1506,6 +1514,13 @@ export async function createVm(
     minimum_boot_disk_gb: machine.minimum_boot_disk_gb,
     max_boot_disk_gb: config.max_boot_disk_gb,
     boot_disk_fixed_by_machine: capabilities.bootDiskFixedByMachine,
+  });
+  // a new VM starts at once, with a new boot disk
+  await assertComputeMachineQuota({
+    provider,
+    region,
+    machine,
+    new_boot_disk_gb: bootDiskGb,
   });
   const rateInput = {
     provider,
@@ -3075,6 +3090,10 @@ async function requestState(opts: {
         provider: vm.provider,
         region: vm.region,
         machine: vm,
+        // a VM whose stop keeps no boot disk gets a new one at each start
+        ...(effectiveVmCapabilities(vm).stoppedVmKeepsBootDisk
+          ? {}
+          : { new_boot_disk_gb: vm.boot_disk_gb }),
         exclude_vm_id: vm.id,
       });
     }
@@ -3705,6 +3724,10 @@ async function setVmMachineTypeLocal(opts: {
       provider,
       region,
       machine,
+      // its next start creates a boot disk unless the VM keeps its own
+      ...(effectiveVmCapabilities({ ...vm, provider }).stoppedVmKeepsBootDisk
+        ? {}
+        : { new_boot_disk_gb: bootDiskGb }),
       exclude_vm_id: vm.id,
     });
   }

@@ -713,6 +713,8 @@ describe("a Nebius quota with no room", () => {
           vcpus: 16,
           memory_gib: 200,
           gpus: 1,
+          // a new VM's boot disk
+          boot_disk_gb: 20,
         },
         exclude_vm_id: undefined,
       },
@@ -735,6 +737,26 @@ describe("a Nebius quota with no room", () => {
     });
     // nothing was asked of the worker
     expect(mockSetProvisionFailures).not.toHaveBeenCalled();
+    // its kept boot disk is no new disk
+    expect(mockQuotaRefusalCalls[0].machine.boot_disk_gb).toBeUndefined();
+  });
+
+  it("a cloud /home VM's start needs its new boot disk too", async () => {
+    ownedVm = stoppedVm({
+      metadata: {
+        ...stoppedVm().metadata,
+        cloud_home: true,
+        temporary_home: true,
+      },
+    });
+    await expect(
+      startVm({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        idempotency_key: "start-quota-cloud",
+      } as any),
+    ).rejects.toThrow(REFUSAL);
+    expect(mockQuotaRefusalCalls[0].machine.boot_disk_gb).toBe(100);
   });
 
   it("(control) a VM already asked to run is not checked again", async () => {

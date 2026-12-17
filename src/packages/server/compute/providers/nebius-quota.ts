@@ -18,15 +18,25 @@ import type { HostCatalog } from "@cocalc/conat/hub/api/hosts";
 import type { NebiusQuotaAllowance } from "@cocalc/cloud";
 
 export const NEBIUS_NON_GPU_VCPU_QUOTA = "compute.instance.non-gpu.vcpu";
+// not reported for our tenant today; checked if Nebius ever reports it
 export const NEBIUS_NON_GPU_MEMORY_QUOTA = "compute.instance.non-gpu.memory";
 export const NEBIUS_GPU_QUOTA_PREFIX = "compute.instance.gpu.";
+/** Instances per region: every Nebius VM is one instance while it runs (a
+ * stopped Nebius VM keeps no instance). */
+export const NEBIUS_INSTANCE_COUNT_QUOTA = "compute.instance.count";
+export const NEBIUS_DISK_COUNT_QUOTA = "compute.disk.count";
+/** In bytes. */
+export const NEBIUS_NETWORK_SSD_SIZE_QUOTA = "compute.disk.size.network-ssd";
 
-/** The hardware of a Nebius preset, as the catalog or a VM records it. */
+/** The hardware of a Nebius preset, as the catalog or a VM records it.
+ * boot_disk_gb is set when the start creates its (network SSD) boot disk:
+ * a new VM, or one whose stop keeps no boot disk. */
 export interface NebiusQuotaMachine {
   platform?: string | null;
   vcpus?: number | null;
   memory_gib?: number | null;
   gpus?: number | null;
+  boot_disk_gb?: number | null;
 }
 
 /** How much of one quota a machine takes. */
@@ -61,40 +71,49 @@ export function nebiusGpuQuotaModel(
   return match?.[1]?.toLowerCase();
 }
 
-/** The quotas a Nebius preset takes: a GPU machine its GPUs of their model,
- * a CPU-only machine its vCPUs and memory. */
+/** The quotas a Nebius preset takes: one instance; a GPU machine its GPUs
+ * of their model, a CPU-only machine its vCPUs (and memory); and a new boot
+ * disk, when there is one, one disk and its size of network SSD. */
 export function nebiusQuotaNeeds(
   machine: NebiusQuotaMachine,
 ): NebiusQuotaNeed[] {
+  const needs: NebiusQuotaNeed[] = [
+    { quota: NEBIUS_INSTANCE_COUNT_QUOTA, amount: 1, unit: "count" },
+  ];
   const gpus = Number(machine.gpus ?? 0);
   if (gpus > 0) {
     const model = nebiusGpuQuotaModel(machine.platform);
-    return model
-      ? [
-          {
-            quota: `${NEBIUS_GPU_QUOTA_PREFIX}${model}`,
-            amount: gpus,
-            unit: "count",
-          },
-        ]
-      : [];
+    if (model) {
+      needs.push({
+        quota: `${NEBIUS_GPU_QUOTA_PREFIX}${model}`,
+        amount: gpus,
+        unit: "count",
+      });
+    }
+  } else {
+    const vcpus = Number(machine.vcpus ?? 0);
+    if (vcpus > 0) {
+      needs.push({
+        quota: NEBIUS_NON_GPU_VCPU_QUOTA,
+        amount: vcpus,
+        unit: "count",
+      });
+    }
+    const memory = Number(machine.memory_gib ?? 0);
+    if (memory > 0) {
+      needs.push({
+        quota: NEBIUS_NON_GPU_MEMORY_QUOTA,
+        amount: memory,
+        unit: "gib",
+      });
+    }
   }
-  const needs: NebiusQuotaNeed[] = [];
-  const vcpus = Number(machine.vcpus ?? 0);
-  if (vcpus > 0) {
-    needs.push({
-      quota: NEBIUS_NON_GPU_VCPU_QUOTA,
-      amount: vcpus,
-      unit: "count",
-    });
-  }
-  const memory = Number(machine.memory_gib ?? 0);
-  if (memory > 0) {
-    needs.push({
-      quota: NEBIUS_NON_GPU_MEMORY_QUOTA,
-      amount: memory,
-      unit: "gib",
-    });
+  const bootDiskGb = Number(machine.boot_disk_gb ?? 0);
+  if (bootDiskGb > 0) {
+    needs.push(
+      { quota: NEBIUS_DISK_COUNT_QUOTA, amount: 1, unit: "count" },
+      { quota: NEBIUS_NETWORK_SSD_SIZE_QUOTA, amount: bootDiskGb, unit: "gib" },
+    );
   }
   return needs;
 }
@@ -110,7 +129,10 @@ function inNeedUnit(
 ): number | undefined {
   if (need.unit === "count") return value;
   const unit = allowance.unit.trim().toLowerCase();
-  if (unit === "byte" || unit === "bytes" || unit === "b") return value / GIB;
+  // Nebius reports sizes in bytes, also when it leaves the unit out
+  if (unit === "" || unit === "byte" || unit === "bytes" || unit === "b") {
+    return value / GIB;
+  }
   if (["gib", "gibibyte", "gibibytes", "gb", "gigabyte"].includes(unit)) {
     return value;
   }

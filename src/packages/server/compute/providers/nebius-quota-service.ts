@@ -16,6 +16,10 @@ import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import { getNebiusRegionKeys } from "@cocalc/server/cloud/nebius-credentials";
 import { getProviderContext } from "@cocalc/server/cloud/provider-context";
 import {
+  effectiveVmCapabilities,
+  type ManagedComputeProviderId,
+} from "@cocalc/util/compute-vm-providers";
+import {
   applyNebiusQuotasToCatalog,
   nebiusPendingQuotaUse,
   nebiusQuotaMarks,
@@ -139,7 +143,8 @@ export async function nebiusPendingQuotaMachines(
   excludeVmId?: string,
 ): Promise<NebiusQuotaMachine[]> {
   const { rows } = await getPool().query(
-    `SELECT cpu, ram_gb, gpu_count, provider_spec
+    `SELECT state, cpu, ram_gb, gpu_count, provider_spec,
+            boot_disk_gb, home_volume_id, metadata
        FROM compute_vms
       WHERE provider='nebius'
         AND region=$1
@@ -154,7 +159,25 @@ export async function nebiusPendingQuotaMachines(
     vcpus: Number(row.cpu ?? 0),
     memory_gib: Number(row.ram_gb ?? 0),
     gpus: Number(row.gpu_count ?? 0),
+    // a new boot disk: a new VM, or one whose stop keeps none
+    ...(nebiusStartCreatesBootDisk({ ...row, provider: "nebius" })
+      ? { boot_disk_gb: Number(row.boot_disk_gb ?? 0) }
+      : {}),
   }));
+}
+
+/** Whether a start of this VM creates its boot disk: a new VM (never
+ * created), or one whose stop keeps no boot disk (a cloud /home VM). */
+export function nebiusStartCreatesBootDisk(vm: {
+  provider: ManagedComputeProviderId;
+  state?: string | null;
+  home_volume_id?: string | null;
+  metadata?: Record<string, any> | null;
+}): boolean {
+  return (
+    vm.state === "requested" ||
+    !effectiveVmCapabilities(vm).stoppedVmKeepsBootDisk
+  );
 }
 
 /** Why Nebius can't run this machine in this region now (a quota with no

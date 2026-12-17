@@ -146,6 +146,42 @@ describe("the refusal of a machine", () => {
     ).toBe(REFUSAL);
   });
 
+  it("counts a pending VM's new boot disk only when its start creates one", async () => {
+    const GiB = 2 ** 30;
+    mockList.mockResolvedValue([
+      quota("compute.disk.count", 32, 31),
+      {
+        ...quota("compute.disk.size.network-ssd", 1000 * GiB, 0),
+        unit: "byte",
+      },
+    ]);
+    const pendingRow = (metadata: any, state = "stopped") => ({
+      state,
+      cpu: 16,
+      ram_gb: 200,
+      gpu_count: 1,
+      provider_spec: { platform: "gpu-h100-sxm" },
+      boot_disk_gb: 100,
+      home_volume_id: null,
+      metadata,
+    });
+    const refusal = () =>
+      nebiusQuotaRefusal({
+        region: "eu-north1",
+        machine: { ...H100, boot_disk_gb: 100 },
+      });
+    // a VM whose stop keeps its boot disk creates none: room for this one
+    mockQuery.mockResolvedValue({ rows: [pendingRow({})] });
+    expect(await refusal()).toBeUndefined();
+    // a cloud /home VM creates one, and so does a new VM: no room
+    mockQuery.mockResolvedValue({
+      rows: [pendingRow({ cloud_home: true, temporary_home: true })],
+    });
+    expect(await refusal()).toBe(REFUSAL);
+    mockQuery.mockResolvedValue({ rows: [pendingRow({}, "requested")] });
+    expect(await refusal()).toBe(REFUSAL);
+  });
+
   it("fails open when the pending VMs can't be counted", async () => {
     mockList.mockResolvedValue([quota("compute.instance.gpu.h100", 4, 3)]);
     mockQuery.mockRejectedValue(new Error("db down"));

@@ -57,8 +57,9 @@ const H100 = {
 const H100x8 = { ...H100, name: "8gpu-128vcpu-1600gb", vcpus: 128, gpus: 8 };
 
 describe("what a Nebius preset takes of the quotas", () => {
-  it("a CPU-only preset: its vCPUs and memory (non-GPU)", () => {
+  it("a CPU-only preset: an instance, its vCPUs and memory (non-GPU)", () => {
     expect(nebiusQuotaNeeds(CPU)).toEqual([
+      { quota: "compute.instance.count", amount: 1, unit: "count" },
       { quota: "compute.instance.non-gpu.vcpu", amount: 4, unit: "count" },
       { quota: "compute.instance.non-gpu.memory", amount: 16, unit: "gib" },
     ]);
@@ -66,7 +67,17 @@ describe("what a Nebius preset takes of the quotas", () => {
 
   it("a GPU preset: its GPUs of the platform's model, not its vCPUs", () => {
     expect(nebiusQuotaNeeds(H100x8)).toEqual([
+      { quota: "compute.instance.count", amount: 1, unit: "count" },
       { quota: "compute.instance.gpu.h100", amount: 8, unit: "count" },
+    ]);
+  });
+
+  it("a new boot disk: one disk and its size of network SSD", () => {
+    expect(nebiusQuotaNeeds({ ...H100, boot_disk_gb: 100 })).toEqual([
+      { quota: "compute.instance.count", amount: 1, unit: "count" },
+      { quota: "compute.instance.gpu.h100", amount: 1, unit: "count" },
+      { quota: "compute.disk.count", amount: 1, unit: "count" },
+      { quota: "compute.disk.size.network-ssd", amount: 100, unit: "gib" },
     ]);
   });
 
@@ -77,8 +88,10 @@ describe("what a Nebius preset takes of the quotas", () => {
     expect(nebiusGpuQuotaModel("gpu-l40s-a")).toBe("l40s");
     expect(nebiusGpuQuotaModel("gpu-rtx6000")).toBe("rtx6000");
     expect(nebiusGpuQuotaModel("cpu-d3")).toBeUndefined();
-    // a GPU preset on an unrecognized platform takes nothing known
-    expect(nebiusQuotaNeeds({ ...H100, platform: "weird" })).toEqual([]);
+    // a GPU preset on an unrecognized platform takes only its instance
+    expect(nebiusQuotaNeeds({ ...H100, platform: "weird" })).toEqual([
+      { quota: "compute.instance.count", amount: 1, unit: "count" },
+    ]);
   });
 });
 
@@ -108,6 +121,66 @@ describe("a quota with no room for a preset", () => {
     const room = [allowance("compute.instance.gpu.h100", "eu-north1", 4, 3)];
     expect(nebiusQuotaShortfall(room, "eu-north1", H100)).toBeUndefined();
     expect(nebiusQuotaShortfall(room, "eu-north1", H100x8)?.needed).toBe(8);
+  });
+
+  it("the instances per region: every preset needs one", () => {
+    // 12 instances, 12 in use: no CPU or GPU preset fits, though their own
+    // quotas have room
+    const quotas = [
+      allowance("compute.instance.count", "eu-north1", 12, 12),
+      allowance("compute.instance.non-gpu.vcpu", "eu-north1", 64),
+      allowance("compute.instance.gpu.h100", "eu-north1", 32),
+    ];
+    for (const machine of [CPU, H100]) {
+      expect(nebiusQuotaShortfall(quotas, "eu-north1", machine)).toMatchObject({
+        quota: "compute.instance.count",
+        needed: 1,
+        available: 0,
+      });
+    }
+    // 11 in use, and another VM being created: still full
+    const room = [allowance("compute.instance.count", "eu-north1", 12, 11)];
+    expect(nebiusQuotaShortfall(room, "eu-north1", CPU)).toBeUndefined();
+    expect(
+      nebiusQuotaShortfall(
+        room,
+        "eu-north1",
+        CPU,
+        nebiusPendingQuotaUse([H100]),
+      ),
+    ).toMatchObject({ quota: "compute.instance.count", pending: 1 });
+  });
+
+  it("a new boot disk needs a disk and its size of network SSD (in bytes)", () => {
+    const GiB = 2 ** 30;
+    const quotas = (disks: number, ssdUsedGiB: number) => [
+      allowance("compute.disk.count", "eu-north1", 32, disks),
+      allowance(
+        "compute.disk.size.network-ssd",
+        "eu-north1",
+        1000 * GiB,
+        ssdUsedGiB * GiB,
+        { unit: "byte" },
+      ),
+    ];
+    const machine = { ...CPU, boot_disk_gb: 100 };
+    expect(
+      nebiusQuotaShortfall(quotas(31, 900), "eu-north1", machine),
+    ).toBeUndefined();
+    expect(
+      nebiusQuotaShortfall(quotas(32, 0), "eu-north1", machine),
+    ).toMatchObject({ quota: "compute.disk.count" });
+    expect(
+      nebiusQuotaShortfall(quotas(0, 901), "eu-north1", machine),
+    ).toMatchObject({
+      quota: "compute.disk.size.network-ssd",
+      needed: 100,
+      available: 99,
+    });
+    // a start that keeps its boot disk needs neither
+    expect(
+      nebiusQuotaShortfall(quotas(32, 1000), "eu-north1", CPU),
+    ).toBeUndefined();
   });
 
   it("other VMs being created count against the room left", () => {
