@@ -306,9 +306,59 @@ export async function waitForCloudHomeSave(
   );
 }
 
-/** `vm save --wait`: the VM's last save is read BEFORE the save is
- * requested, so a save that finishes before the request returns still
- * counts as this save (not as the baseline, and then a false failure). */
+/** Whether the save request `seq` is done on `row`: undefined while not,
+ * else the row (a save covering it succeeded) or an error (it failed). */
+function cloudHomeSaveSeqOutcome(row: any, seq: number): any | Error {
+  const status = row?.cloud_home_status;
+  const done = status?.save_done_seq;
+  if (typeof done !== "number" || done < seq) return undefined;
+  if (status.save_done_ok === true) return row;
+  return new Error(
+    status.error
+      ? `saving /home failed: ${status.error}`
+      : "saving /home failed: the save failed",
+  );
+}
+
+/** Poll until a finished save covers the save request `seq`
+ * (cloud_home_status.save_done_seq >= seq), then succeed or fail as that
+ * save did. A timer save that was already running when the request was made
+ * doesn't cover it, so it doesn't end the wait. */
+export async function waitForCloudHomeSaveSeq(
+  getVm: (idOrName: string) => Promise<any>,
+  idOrName: string,
+  seq: number,
+  timeoutMs: number,
+  pollMs = 5000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, pollMs));
+    let row: any;
+    try {
+      row = await getVm(idOrName);
+    } catch (err) {
+      if (!isTransientVmPollError(err)) throw err;
+      continue;
+    }
+    if (row?.cloud_home_status == null) {
+      throw new Error(`'${idOrName}' no longer reports a cloud /home status`);
+    }
+    const outcome = cloudHomeSaveSeqOutcome(row, seq);
+    if (outcome instanceof Error) throw outcome;
+    if (outcome !== undefined) return outcome;
+  }
+  throw new Error(
+    `timed out after ${Math.round(timeoutMs / 60_000)} min waiting for /home of '${idOrName}' to be saved; it may still be saving`,
+  );
+}
+
+/** `vm save --wait`: waits for the save request's own sequence number
+ * (saveCloudHome's cloud_home_save_seq). Against a hub that doesn't return
+ * one, falls back to waiting for a new last save: the VM's last save is read
+ * BEFORE the save is requested, so a save that finishes before the request
+ * returns still counts as this save (not as the baseline, and then a false
+ * failure). */
 export async function saveCloudHomeAndWait({
   getVm,
   save,
@@ -328,6 +378,19 @@ export async function saveCloudHomeAndWait({
   const baseline = saveTime(before);
   const result = await save();
   onSaving?.(result?.name ?? before?.name ?? idOrName);
+  const seq = result?.cloud_home_save_seq;
+  if (typeof seq === "number") {
+    const outcome = cloudHomeSaveSeqOutcome(result, seq);
+    if (outcome instanceof Error) throw outcome;
+    if (outcome !== undefined) return outcome;
+    return await waitForCloudHomeSaveSeq(
+      getVm,
+      result?.id ?? before?.id ?? idOrName,
+      seq,
+      timeoutMs,
+      pollMs,
+    );
+  }
   return await waitForCloudHomeSave(
     getVm,
     result?.id ?? before?.id ?? idOrName,
@@ -335,6 +398,40 @@ export async function saveCloudHomeAndWait({
     timeoutMs,
     pollMs,
   );
+}
+
+/** `vm delete`'s cloud /home decision: for a cloud /home VM exactly one of
+ * --delete-home (with --confirm repeating its name or id) or --keep-home;
+ * for any other VM neither (there is no cloud /home to decide about). */
+export function vmDeleteCloudHomeChoice(
+  vm: any,
+  opts: { deleteHome?: boolean; keepHome?: boolean; confirm?: string },
+): "delete" | "keep" | undefined {
+  const label = vm?.name || vm?.id;
+  if (vm?.metadata?.cloud_home !== true) {
+    if (opts.deleteHome || opts.keepHome) {
+      throw new Error(
+        `'${label}' has no cloud /home; omit --delete-home and --keep-home`,
+      );
+    }
+    return undefined;
+  }
+  if (!!opts.deleteHome === !!opts.keepHome) {
+    throw new Error(
+      `'${label}' has a cloud /home: give exactly one of --delete-home (with --confirm <name|id>) to delete it, or --keep-home to keep it`,
+    );
+  }
+  if (opts.keepHome) return "keep";
+  const confirm = `${opts.confirm ?? ""}`.trim();
+  const names = [vm?.name, vm?.id]
+    .filter((x) => x != null && `${x}`.trim() !== "")
+    .map((x) => `${x}`.trim());
+  if (!confirm || !names.includes(confirm)) {
+    throw new Error(
+      "--delete-home needs --confirm repeating the VM's name or id exactly",
+    );
+  }
+  return "delete";
 }
 
 /** A `--boot-disk-gb` value: a positive whole number of GB, or an error
@@ -630,8 +727,8 @@ export function cloudVolumeListSummary(rows: ComputeCloudVolume[]) {
     state:
       v.state === "deleting"
         ? v.cleanup_waiting
-          ? "deleting (unreadable; stored bytes removed after the 7-day storage lock)"
-          : "deleting (unreadable)"
+          ? "deleting (key deleted; stored bytes removed after the 7-day storage lock)"
+          : "deleting (key deleted)"
         : "kept",
     vm: v.vm_name ?? v.vm_id ?? null,
     last_saved: v.last_save_at ?? null,
@@ -1387,9 +1484,9 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
 
   vm.command("save <vm>")
     .description(
-      "save a running cloud /home VM's /home to cloud storage now (it is also saved every 15 minutes and before every stop)",
+      "save a running cloud /home VM's /home to cloud storage now (it is also saved every 15 minutes and before every stop); refused within 60 s of the last save attempt",
     )
-    .option("--wait", "wait until the save is recorded", false)
+    .option("--wait", "wait until a save covering this request finishes", false)
     .option("--timeout <minutes>", "how long --wait waits", "60")
     .action(
       async (
@@ -1433,26 +1530,45 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
 
   vm.command("delete <vm>")
     .description(
-      "delete a VM lease and its persistent root disk. A cloud /home is deleted too: unreadable at once, its stored bytes removed within 7 days (storage lock); --keep-home keeps it (as of its last save), see vm volume cloud list",
+      "delete a VM lease and its persistent root disk. A cloud /home VM needs --delete-home --confirm <name|id> or --keep-home",
     )
     .option("--wait", "wait for provider deletion", false)
     .option(
-      "--keep-home",
-      "keep the VM's cloud /home (as of its last save) instead of deleting it",
+      "--delete-home",
+      "delete the VM's cloud /home: its key is deleted now, its stored bytes within 7 days (storage lock); needs --confirm",
       false,
+    )
+    .option(
+      "--keep-home",
+      "keep the VM's cloud /home (a running VM's /home is saved first); see vm volume cloud list",
+      false,
+    )
+    .option(
+      "--confirm <name|id>",
+      "with --delete-home: repeat the VM's name or id",
     )
     .action(
       async (
         idOrName: string,
-        opts: { wait?: boolean; keepHome?: boolean },
+        opts: {
+          wait?: boolean;
+          deleteHome?: boolean;
+          keepHome?: boolean;
+          confirm?: string;
+        },
         command: Command,
       ) => {
+        const idempotencyKey = randomUUID();
         await withContext(command, "vm delete", async (ctx) => {
           requireAccountAuth(ctx, "vm delete");
+          const cloudHome = vmDeleteCloudHomeChoice(
+            await getVmForContext(ctx, idOrName),
+            opts,
+          );
           const result = await ctx.hub.compute.deleteVm({
             id_or_name: idOrName,
-            idempotency_key: randomUUID(),
-            ...(opts.keepHome ? { cloud_home: "keep" as const } : {}),
+            idempotency_key: idempotencyKey,
+            ...(cloudHome ? { cloud_home: cloudHome } : {}),
           });
           if (!opts.wait) return result;
           return await waitForState(
@@ -1844,7 +1960,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
   cloudVolume
     .command("delete <id>")
     .description(
-      "delete a kept cloud /home volume: unreadable at once, its stored bytes removed within 7 days (storage lock)",
+      "delete a kept cloud /home volume: its key is deleted now, its stored bytes within 7 days (storage lock)",
     )
     .requiredOption("--confirm <id>", "repeat the volume id")
     .action(async (id: string, opts: { confirm: string }, command: Command) => {

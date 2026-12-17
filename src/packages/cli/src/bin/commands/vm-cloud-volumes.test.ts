@@ -25,11 +25,22 @@ const kept = {
   renew_days: 180,
 };
 
-function harness({ attempts = 1, auth = {} } = {}) {
+const VM_ID = "11111111-1111-4111-8111-111111111111";
+
+function harness({ attempts = 1, auth = {}, cloudHome = true } = {}) {
   const calls: Array<{ method: string; args: any }> = [];
   const results: any[] = [];
   let volumes: any[] = [kept];
   const api: any = {
+    getVm: async (args: any) => {
+      calls.push({ method: "getVm", args });
+      return {
+        id: VM_ID,
+        name: "gpu-box",
+        state: "running",
+        metadata: cloudHome ? { cloud_home: true } : {},
+      };
+    },
     listCloudVolumes: async (args: any) => {
       calls.push({ method: "listCloudVolumes", args });
       return volumes;
@@ -78,13 +89,64 @@ function harness({ attempts = 1, auth = {} } = {}) {
   };
 }
 
-it("vm delete deletes a cloud /home by default, and keeps it with --keep-home", async () => {
-  const h = harness();
-  await h.run("delete", "gpu-box");
-  assert.equal(h.calls[0].method, "deleteVm");
-  assert.equal(h.calls[0].args.cloud_home, undefined);
+function deletes(h: ReturnType<typeof harness>) {
+  return h.calls.filter((c) => c.method === "deleteVm");
+}
+
+it("vm delete of a cloud /home VM needs exactly one of --delete-home or --keep-home", async () => {
+  for (const flags of [[], ["--delete-home", "--keep-home"]]) {
+    const h = harness();
+    await assert.rejects(
+      h.run("delete", "gpu-box", ...flags, "--confirm", "gpu-box"),
+      /--delete-home.*--keep-home/,
+    );
+    assert.equal(deletes(h).length, 0);
+  }
+});
+
+it("vm delete --delete-home needs --confirm repeating the VM's name or id", async () => {
+  for (const confirm of [[], ["--confirm", "nope"], ["--confirm", ""]]) {
+    const h = harness();
+    await assert.rejects(
+      h.run("delete", "gpu-box", "--delete-home", ...confirm),
+      /--confirm/,
+    );
+    assert.equal(deletes(h).length, 0);
+  }
+  for (const confirm of ["gpu-box", VM_ID]) {
+    const h = harness();
+    await h.run("delete", "gpu-box", "--delete-home", "--confirm", confirm);
+    assert.equal(deletes(h).length, 1);
+    assert.equal(deletes(h)[0].args.cloud_home, "delete");
+    assert.equal(deletes(h)[0].args.id_or_name, "gpu-box");
+  }
+});
+
+it("vm delete --keep-home passes keep, and a retry keeps its key", async () => {
+  const h = harness({ attempts: 2 });
   await h.run("delete", "gpu-box", "--keep-home");
-  assert.equal(h.calls[1].args.cloud_home, "keep");
+  assert.equal(deletes(h).length, 2);
+  assert.equal(deletes(h)[0].args.cloud_home, "keep");
+  assert.equal(
+    deletes(h)[0].args.idempotency_key,
+    deletes(h)[1].args.idempotency_key,
+  );
+});
+
+it("vm delete of a VM without cloud /home refuses the home flags", async () => {
+  const h = harness({ cloudHome: false });
+  await assert.rejects(
+    h.run("delete", "gpu-box", "--keep-home"),
+    /no cloud \/home/,
+  );
+  await assert.rejects(
+    h.run("delete", "gpu-box", "--delete-home", "--confirm", "gpu-box"),
+    /no cloud \/home/,
+  );
+  assert.equal(deletes(h).length, 0);
+  await h.run("delete", "gpu-box");
+  assert.equal(deletes(h).length, 1);
+  assert.equal("cloud_home" in deletes(h)[0].args, false);
 });
 
 it("vm volume cloud list shows kept volumes without storage details", async () => {

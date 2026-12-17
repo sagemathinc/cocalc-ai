@@ -26,6 +26,7 @@ import {
   waitForCloudHomeSave,
   parseBootDiskGb,
   saveCloudHomeAndWait,
+  waitForCloudHomeSaveSeq,
   cloudHomeSaveError,
 } from "./vm";
 
@@ -563,6 +564,104 @@ describe("vm save --wait's baseline", () => {
         pollMs: 0,
       }),
       /saving \/home failed: exit 3/,
+    );
+  });
+});
+
+describe("vm save --wait's request sequence number", () => {
+  const before = "2026-12-17T10:00:00.000Z";
+  const after = "2026-12-17T10:01:00.000Z";
+  const status = (extra: any) => ({
+    id: "vm-id",
+    name: "build-vm",
+    cloud_home_status: { last_save_at: before, saving: true, ...extra },
+  });
+
+  it("waits for save_done_seq to reach the request, even if last_save_at changes first", async () => {
+    const rows = [
+      // a timer save that was already running finishes: new last_save_at,
+      // but it doesn't cover request 7
+      status({ last_save_at: after, save_done_seq: 6, save_done_ok: true }),
+      status({ last_save_at: after, saving: false, save_done_seq: 6 }),
+      status({
+        last_save_at: "2026-12-17T10:02:00.000Z",
+        saving: false,
+        save_done_seq: 7,
+        save_done_ok: true,
+      }),
+    ];
+    const polled: string[] = [];
+    const final = await saveCloudHomeAndWait({
+      getVm: async (id) => {
+        polled.push(id);
+        return polled.length === 1
+          ? status({ save_done_seq: 6 })
+          : rows.shift();
+      },
+      save: async () => ({
+        ...status({ save_request_seq: 7, save_done_seq: 6 }),
+        cloud_home_save_seq: 7,
+      }),
+      idOrName: "build-vm",
+      timeoutMs: 60_000,
+      pollMs: 0,
+    });
+    assert.equal(final.cloud_home_status.save_done_seq, 7);
+    assert.deepEqual(polled, ["build-vm", "vm-id", "vm-id", "vm-id"]);
+    assert.equal(rows.length, 0);
+  });
+
+  it("a later save covering the request counts", async () => {
+    const final = await waitForCloudHomeSaveSeq(
+      async () => status({ save_done_seq: 9, save_done_ok: true }),
+      "vm-id",
+      7,
+      60_000,
+      0,
+    );
+    assert.equal(final.cloud_home_status.save_done_seq, 9);
+  });
+
+  it("fails when the save covering the request failed", async () => {
+    await assert.rejects(
+      waitForCloudHomeSaveSeq(
+        async () =>
+          status({
+            saving: false,
+            save_done_seq: 7,
+            save_done_ok: false,
+            error: "exit 3",
+          }),
+        "vm-id",
+        7,
+        60_000,
+        0,
+      ),
+      /saving \/home failed: exit 3/,
+    );
+    await assert.rejects(
+      waitForCloudHomeSaveSeq(
+        async () =>
+          status({ saving: false, save_done_seq: 7, save_done_ok: false }),
+        "vm-id",
+        7,
+        60_000,
+        0,
+      ),
+      /the save failed/,
+    );
+  });
+
+  it("times out while the request isn't covered", async () => {
+    await assert.rejects(
+      waitForCloudHomeSaveSeq(
+        async () => status({ save_done_seq: 6, save_done_ok: true }),
+        "vm-id",
+        7,
+        20,
+        5,
+      ),
+      /timed out/,
     );
   });
 });
