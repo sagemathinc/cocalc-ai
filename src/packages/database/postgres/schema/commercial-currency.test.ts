@@ -146,6 +146,222 @@ describe("commercial currency guard", () => {
     await pool.query("DELETE FROM commercial_payments WHERE id=$1", [gbp]);
   });
 
+  describe("identifies checks by definition", () => {
+    type Table = (typeof COMMERCIAL_CURRENCY_TABLES)[number];
+    type DatabaseClient = Parameters<typeof ensureCommercialCurrencySchema>[0];
+
+    // Each table gets exactly the legacy guard (under its reserved name) and
+    // no allowlist check; extra checks from earlier tests are removed.
+    async function resetToLegacy(): Promise<void> {
+      const pool = getPool();
+      for (const table of COMMERCIAL_CURRENCY_TABLES) {
+        for (const name of [
+          commercialCurrencyConstraintName(table),
+          legacyCommercialCurrencyConstraintName(table),
+          `${table}_usd_cap`,
+          `${table}_renamed_usd_only`,
+        ]) {
+          await pool.query(
+            `ALTER TABLE ${table} DROP CONSTRAINT IF EXISTS ${name}`,
+          );
+        }
+        await pool.query(
+          `ALTER TABLE ${table}
+             ADD CONSTRAINT ${legacyCommercialCurrencyConstraintName(table)}
+             CHECK (currency = 'usd')`,
+        );
+      }
+    }
+
+    // all checks per table as "<name> <definition>"
+    async function checks(): Promise<Record<string, string[]>> {
+      const result: Record<string, string[]> = {};
+      for (const table of COMMERCIAL_CURRENCY_TABLES) {
+        const { rows } = await getPool().query(
+          `SELECT conname::text || ' ' || pg_get_constraintdef(oid) AS c
+             FROM pg_constraint
+            WHERE conrelid=to_regclass($1) AND contype='c'
+            ORDER BY conname`,
+          [table],
+        );
+        result[table] = rows.map(({ c }) => c);
+      }
+      return result;
+    }
+
+    function names(defs: string[]): string[] {
+      return defs.map((c) => c.split(" ")[0]);
+    }
+
+    async function withClient<T>(
+      f: (client: DatabaseClient) => Promise<T>,
+    ): Promise<T> {
+      const client = await getPool().connect();
+      try {
+        return await f(client);
+      } finally {
+        client.release();
+      }
+    }
+
+    afterAll(async () => {
+      // leave the normal migrated state for the tests below
+      await resetToLegacy();
+      await withClient(ensureCommercialCurrencySchema);
+    });
+
+    it("matches PostgreSQL's rendering of the legacy varchar guard", async () => {
+      await resetToLegacy();
+      const { rows } = await getPool().query(
+        `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
+          WHERE conrelid='commercial_payments'::regclass AND conname=$1`,
+        [legacyCommercialCurrencyConstraintName("commercial_payments")],
+      );
+      expect(rows[0].def).toBe("CHECK (((currency)::text = 'usd'::text))");
+    });
+
+    it("preserves unrelated checks that mention currency and usd", async () => {
+      await resetToLegacy();
+      const pool = getPool();
+      for (const table of COMMERCIAL_CURRENCY_TABLES) {
+        await pool.query(
+          `ALTER TABLE ${table} ADD CONSTRAINT ${table}_usd_cap
+             CHECK (currency <> 'usd' OR ${
+               table === "commercial_payments"
+                 ? "amount <= 1000"
+                 : "length(currency) = 3"
+             })`,
+        );
+      }
+      await withClient(async (client) => {
+        expect(await commercialCurrencySchemaNeedsSync(client)).toBe(true);
+        await ensureCommercialCurrencySchema(client);
+        expect(await commercialCurrencySchemaNeedsSync(client)).toBe(false);
+      });
+      const migrated = await checks();
+      for (const table of COMMERCIAL_CURRENCY_TABLES) {
+        expect(names(migrated[table])).toContain(`${table}_usd_cap`);
+        expect(names(migrated[table])).toContain(
+          commercialCurrencyConstraintName(table),
+        );
+        expect(names(migrated[table])).not.toContain(
+          legacyCommercialCurrencyConstraintName(table),
+        );
+      }
+
+      // The reviewer's case: the cap is added to an already migrated table.
+      await pool.query(
+        "ALTER TABLE commercial_payments DROP CONSTRAINT commercial_payments_usd_cap",
+      );
+      await pool.query(
+        `ALTER TABLE commercial_payments ADD CONSTRAINT commercial_payments_usd_cap
+           CHECK (currency <> 'usd' OR amount <= 1000)`,
+      );
+      await withClient(async (client) => {
+        expect(await commercialCurrencySchemaNeedsSync(client)).toBe(false);
+        await ensureCommercialCurrencySchema(client);
+        expect(await commercialCurrencySchemaNeedsSync(client)).toBe(false);
+      });
+      expect(await checks()).toEqual(migrated);
+    });
+
+    it("removes an exact legacy check under any name", async () => {
+      await resetToLegacy();
+      const pool = getPool();
+      for (const table of COMMERCIAL_CURRENCY_TABLES) {
+        await pool.query(
+          `ALTER TABLE ${table}
+             RENAME CONSTRAINT ${legacyCommercialCurrencyConstraintName(table)}
+             TO ${table}_renamed_usd_only`,
+        );
+      }
+      await withClient(async (client) => {
+        expect(await commercialCurrencySchemaNeedsSync(client)).toBe(true);
+        await ensureCommercialCurrencySchema(client);
+        expect(await commercialCurrencySchemaNeedsSync(client)).toBe(false);
+      });
+      const after = await checks();
+      for (const table of COMMERCIAL_CURRENCY_TABLES) {
+        expect(names(after[table])).not.toContain(`${table}_renamed_usd_only`);
+        expect(names(after[table])).toContain(
+          commercialCurrencyConstraintName(table),
+        );
+      }
+    });
+
+    // All four tables start with the legacy guard; one table additionally
+    // gets an unexpected definition under a reserved name.
+    async function expectRefused(
+      table: Table,
+      name: string,
+      expression: string,
+    ): Promise<void> {
+      await resetToLegacy();
+      const pool = getPool();
+      await pool.query(
+        `ALTER TABLE ${table} DROP CONSTRAINT IF EXISTS ${name}`,
+      );
+      await pool.query(
+        `ALTER TABLE ${table} ADD CONSTRAINT ${name} CHECK (${expression})`,
+      );
+      const before = await checks();
+      await withClient(async (client) => {
+        expect(await commercialCurrencySchemaNeedsSync(client)).toBe(true);
+        await expect(ensureCommercialCurrencySchema(client)).rejects.toThrow(
+          new RegExp(`refusing.*${table}\\.${name} has unexpected definition`),
+        );
+        // still reported as needing sync, not silently considered done
+        expect(await commercialCurrencySchemaNeedsSync(client)).toBe(true);
+      });
+      // nothing changed on any table, including the ones processed before
+      // the offending one
+      expect(await checks()).toEqual(before);
+    }
+
+    it("refuses a wrong definition under the reserved allowlist name on the last table", async () => {
+      await expectRefused(
+        "commercial_payments",
+        commercialCurrencyConstraintName("commercial_payments"),
+        "currency <> ''",
+      );
+      // the legacy guard is still in force
+      await expect(insertPayment("eur")).rejects.toThrow();
+      await expect(insertPayment("gbp")).rejects.toThrow();
+    });
+
+    it("refuses a wrong definition under the reserved allowlist name on the first table", async () => {
+      await expectRefused(
+        "commercial_orders",
+        commercialCurrencyConstraintName("commercial_orders"),
+        "currency IN ('usd','gbp','eur')",
+      );
+    });
+
+    it("refuses a wrong definition under the reserved legacy name", async () => {
+      await expectRefused(
+        "commercial_payments",
+        legacyCommercialCurrencyConstraintName("commercial_payments"),
+        "currency <> 'usd' OR amount <= 1000",
+      );
+    });
+
+    it("refuses through the real syncSchema without changing any table", async () => {
+      await resetToLegacy();
+      await getPool().query(
+        `ALTER TABLE commercial_payments
+           ADD CONSTRAINT ${commercialCurrencyConstraintName("commercial_payments")}
+           CHECK (currency <> '')`,
+      );
+      const before = await checks();
+      const schema: DBSchema = Object.fromEntries(
+        COMMERCIAL_CURRENCY_TABLES.map((table) => [table, SCHEMA[table]]),
+      );
+      expect(await schemaNeedsSync(schema)).toBe(true);
+      await expect(syncSchema(schema)).rejects.toThrow(/refusing/);
+      expect(await checks()).toEqual(before);
+    });
+  });
+
   describe("through the real syncSchema", () => {
     // Only the four receivables tables: the full schema is not needed to
     // exercise the ordering of the currency step vs. generic constraints.
