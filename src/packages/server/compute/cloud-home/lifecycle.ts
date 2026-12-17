@@ -206,6 +206,7 @@ export async function saveCloudHomeBeforeStop(
       vm_id: vm.id,
       role: volume.role,
       unchanged: !!result.unchanged,
+      ms: result.ms,
     });
   }
   if (failures.length) {

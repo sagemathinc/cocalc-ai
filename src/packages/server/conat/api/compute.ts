@@ -5,7 +5,16 @@
 
 import { access } from "node:fs/promises";
 import { getCloudHomeConfig } from "@cocalc/server/compute/cloud-home/config";
-import { sbCloudBinaryPath } from "@cocalc/server/compute/cloud-home/lifecycle";
+import {
+  cloudHomeEnabled,
+  cloudHomeInstance,
+  sbCloudBinaryPath,
+} from "@cocalc/server/compute/cloud-home/lifecycle";
+import { cloudHomeStatuses } from "@cocalc/server/compute/cloud-home/status";
+import {
+  cloudVolumePushAllowed,
+  getVmCloudVolume,
+} from "@cocalc/server/compute/cloud-home/volumes";
 import {
   assertNebiusSpotOffered,
   NEBIUS_SPOT_UNAVAILABLE_MESSAGE,
@@ -61,6 +70,7 @@ import type {
   ComputeCatalog,
   ComputeVolume,
   ComputeVm,
+  ComputeVmCloudHomeStatus,
   ComputeVmSshKey,
   CreateComputeVolumeRequest,
   CreateComputeVmRequest,
@@ -476,6 +486,7 @@ function publicVmProjectAccess(access: ComputeVmProjectAccessRow) {
 async function publicVmWithTiming(
   vm: ComputeVmRow,
   currentInstanceTiming?: ComputeVmInstanceTimingRow,
+  cloudHomeStatus?: ComputeVmCloudHomeStatus,
 ): Promise<ComputeVm> {
   const {
     ssh_public_key: _sshPublicKey,
@@ -519,18 +530,39 @@ async function publicVmWithTiming(
         }
       : null,
     metadata: publicMetadata,
+    ...(cloudHomeStatus ? { cloud_home_status: cloudHomeStatus } : {}),
   };
 }
 
+const computeLogger = getLogger("server:conat:api:compute");
+
+/** Cloud /home summaries of the cloud /home VMs among these; a VM listing
+ * never fails because of them. */
+async function cloudHomeStatusesOf(
+  vms: ComputeVmRow[],
+): Promise<Map<string, ComputeVmCloudHomeStatus>> {
+  const ids = vms.filter((vm) => cloudHomeEnabled(vm)).map(({ id }) => id);
+  if (!ids.length) return new Map();
+  try {
+    return await cloudHomeStatuses(ids);
+  } catch (err) {
+    computeLogger.warn("cloud /home status unavailable", { err: `${err}` });
+    return new Map();
+  }
+}
+
 async function publicVms(vms: ComputeVmRow[]): Promise<ComputeVm[]> {
-  const timings = await listCurrentComputeInstanceTimings(
-    vms.map(({ id }) => id),
-  );
+  const [timings, cloudHome] = await Promise.all([
+    listCurrentComputeInstanceTimings(vms.map(({ id }) => id)),
+    cloudHomeStatusesOf(vms),
+  ]);
   const timingsByVmId = new Map(
     timings.map((timing) => [timing.vm_id, timing]),
   );
   return await Promise.all(
-    vms.map((vm) => publicVmWithTiming(vm, timingsByVmId.get(vm.id))),
+    vms.map((vm) =>
+      publicVmWithTiming(vm, timingsByVmId.get(vm.id), cloudHome.get(vm.id)),
+    ),
   );
 }
 
@@ -3063,6 +3095,44 @@ async function stopVmLocal(opts: {
   return await requestState({ ...opts, desired_state: "stopped" });
 }
 
+/** Save a running cloud /home VM's /home now: queues the periodic save's
+ * work item, unless one is already queued or running. Only for a VM whose
+ * current instance completed its restore of /home (else it must not save). */
+async function saveCloudHomeLocal(opts: {
+  account_id?: string;
+  id_or_name: string;
+  idempotency_key: string;
+  agent_auth?: ComputeAgentAuth;
+}) {
+  const accountId = requireAccount(computeCallerAccountId(opts));
+  const vm = await resolveOwned(accountId, opts.id_or_name);
+  await resolveVmMutationActor(opts, vm);
+  const idempotencyKey = normalizeIdempotencyKey(opts.idempotency_key);
+  if (!cloudHomeEnabled(vm)) {
+    throw new Error(
+      `compute VM '${vm.name}' does not keep /home in cloud storage`,
+    );
+  }
+  if (vm.state !== "ready" || vm.desired_state !== "running") {
+    throw new Error(
+      `compute VM '${vm.name}' is not running; /home can be saved only while it runs (a stop saves it)`,
+    );
+  }
+  const home = await getVmCloudVolume(vm.id, "home");
+  if (!home || !cloudVolumePushAllowed(home, cloudHomeInstance(vm))) {
+    throw new Error(
+      `/home of compute VM '${vm.name}' hasn't been restored on its current server yet, so it can't be saved`,
+    );
+  }
+  // a save already queued or running is not repeated (enqueue skips it)
+  await enqueueComputeWork({
+    resource_id: vm.id,
+    action: "cloud_home_save",
+    idempotency_key: `cloud-home-save-now:${vm.id}:${idempotencyKey}`,
+  });
+  return publicVm(vm);
+}
+
 async function setVmTtlLocal(opts: {
   account_id?: string;
   browser_id?: string;
@@ -3829,6 +3899,14 @@ export async function startVm(opts: Parameters<typeof startVmLocal>[0]) {
 }
 export async function stopVm(opts: Parameters<typeof stopVmLocal>[0]) {
   return (await routeComputeOwnerMutation("stopVm", opts)) ?? stopVmLocal(opts);
+}
+export async function saveCloudHome(
+  opts: Parameters<typeof saveCloudHomeLocal>[0],
+) {
+  return (
+    (await routeComputeOwnerMutation("saveCloudHome", opts)) ??
+    saveCloudHomeLocal(opts)
+  );
 }
 export async function deleteVm(opts: Parameters<typeof deleteVmLocal>[0]) {
   return (

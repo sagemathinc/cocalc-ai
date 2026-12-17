@@ -44,7 +44,9 @@ import {
   getVmCloudVolume,
   recordCloudVolumeInitialized,
   recordCloudVolumePush,
+  recordCloudVolumePushFailure,
   recordCloudVolumeRestore,
+  recordCloudVolumeUnchangedPush,
   setCloudVolumeError,
   type CloudVolume,
 } from "./volumes";
@@ -96,7 +98,12 @@ export interface CloudHomeContext {
 }
 
 export type CloudHomeOutcome =
-  | { ok: true; unchanged?: boolean }
+  | {
+      ok: true;
+      unchanged?: boolean;
+      /** a push: how long it took (recorded on the volume) */
+      ms?: number;
+    }
   | {
       ok: false;
       reason:
@@ -317,6 +324,7 @@ export async function restoreCloudVolume(
 async function recordFailure(
   volume: CloudVolume,
   outcome: ReturnType<typeof classifySbCloudResult>,
+  record: (id: string, message: string) => Promise<void> = setCloudVolumeError,
 ): Promise<CloudHomeOutcome> {
   let result: CloudHomeOutcome;
   switch (outcome.kind) {
@@ -341,7 +349,7 @@ async function recordFailure(
     default:
       result = failure("error", "unexpected sb-cloud result");
   }
-  if (!result.ok) await setCloudVolumeError(volume.id, result.message);
+  if (!result.ok) await record(volume.id, result.message);
   return result;
 }
 
@@ -362,20 +370,35 @@ export async function pushCloudVolume(
       "this VM instance hasn't restored the volume, so it must not save it",
     );
   }
+  // the whole save as the user waits for it: credentials, scrub and push
+  const started = Date.now();
   try {
     await installCredentials(ctx, volume, reason);
     if (role === "home") await scrubHome(ctx);
     const push = await sbCloud(ctx, volume, "push", PUSH_TIMEOUT_MS);
-    if (push.kind !== "ok") return await recordFailure(volume, push);
+    if (push.kind !== "ok") {
+      return await recordFailure(volume, push, recordCloudVolumePushFailure);
+    }
     const base = volume.head_generation;
+    const ms = Date.now() - started;
     if (!pushConfirmed(push, base ?? undefined)) {
       if (push.head?.generation != null && push.head.generation === base) {
-        return { ok: true, unchanged: true };
+        await recordCloudVolumeUnchangedPush({
+          id: volume.id,
+          instance: ctx.vm.instance,
+          base_generation: base,
+          duration_ms: ms,
+        });
+        return { ok: true, unchanged: true, ms };
       }
-      return await recordFailure(volume, {
-        kind: "error",
-        message: "sb-cloud push exited 0 without a newer HEAD",
-      });
+      return await recordFailure(
+        volume,
+        {
+          kind: "error",
+          message: "sb-cloud push exited 0 without a newer HEAD",
+        },
+        recordCloudVolumePushFailure,
+      );
     }
     const recorded = await recordCloudVolumePush({
       id: volume.id,
@@ -384,10 +407,11 @@ export async function pushCloudVolume(
       head_snapshot: push.head!.snapshot!,
       head_generation: push.head!.generation!,
       bytes_added: push.bytes ?? 0,
+      duration_ms: ms,
     });
     switch (recorded) {
       case "recorded":
-        return { ok: true };
+        return { ok: true, ms };
       case "read-only":
         return failure("read-only", "base volumes are read-only");
       case "not-restored":
@@ -398,13 +422,13 @@ export async function pushCloudVolume(
       case "head-moved": {
         const message =
           "the hub recorded a different save meanwhile; check the volume before saving again";
-        await setCloudVolumeError(volume.id, message);
+        await recordCloudVolumePushFailure(volume.id, message);
         return failure("stale", message);
       }
     }
   } catch (err) {
     const message = `${(err as Error)?.message ?? err}`;
-    await setCloudVolumeError(volume.id, message);
+    await recordCloudVolumePushFailure(volume.id, message);
     return failure("error", message);
   }
 }

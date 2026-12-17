@@ -67,6 +67,15 @@ Table({
       pg_type: "BIGINT",
       desc: "Bytes the last push added.",
     },
+    last_push_ms: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "How long the last successful push took, in milliseconds.",
+    },
+    last_push_error_at: {
+      type: "timestamp",
+      desc: "When a push last failed (error holds its sanitized message until a later push or restore succeeds).",
+    },
     error: { type: "string", desc: "Last error, for the owner and ops." },
     created_at: { type: "timestamp" },
     updated_at: { type: "timestamp" },

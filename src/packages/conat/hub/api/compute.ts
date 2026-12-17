@@ -168,6 +168,25 @@ export interface ComputeVm {
   spot_recovery_state: Record<string, any>;
   error?: string | null;
   metadata: Record<string, any>;
+  /** Only for a VM whose /home is in cloud storage (metadata.cloud_home). */
+  cloud_home_status?: ComputeVmCloudHomeStatus | null;
+}
+
+/** A safe summary of a cloud /home VM's home volume: times, sizes and a
+ * short sanitized error; never credentials, bucket or repository details. */
+export interface ComputeVmCloudHomeStatus {
+  /** the last successful save (a save that found nothing new counts) */
+  last_save_at: string | Date | null;
+  /** how long it took */
+  last_save_ms: number | null;
+  /** bytes it added */
+  last_save_bytes: number | null;
+  last_restore_at: string | Date | null;
+  /** a save work item is queued or running */
+  saving: boolean;
+  /** the last save or restore failed with this (sanitized, short) message;
+   * cleared by the next success */
+  error: string | null;
 }
 
 export interface ComputeVmInstanceTiming {
@@ -374,6 +393,7 @@ export const compute = {
   authorizeProjectSshKeyFromHost: authFirstRequireHost,
   startVm: authFirstRequireAccountOrComputeAgent,
   stopVm: authFirstRequireAccountOrComputeAgent,
+  saveCloudHome: authFirstRequireAccount,
   deleteVm: authFirstRequireAccountOrComputeAgent,
   setVmTtl: authFirstRequireAccountOrComputeAgent,
   setVmFundingMode: authFirstRequireAccountOrComputeAgent,
@@ -486,6 +506,13 @@ export interface ComputeApi
     idempotency_key: string;
   }) => Promise<ComputeVm>;
   stopVm: (opts: {
+    account_id?: string;
+    id_or_name: string;
+    idempotency_key: string;
+  }) => Promise<ComputeVm>;
+  /** Save a running cloud /home VM's /home now (queues the same save as the
+   * periodic one; a save already queued or running is not repeated). */
+  saveCloudHome: (opts: {
     account_id?: string;
     id_or_name: string;
     idempotency_key: string;

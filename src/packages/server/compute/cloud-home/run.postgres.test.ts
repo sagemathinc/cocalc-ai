@@ -61,7 +61,7 @@ const snap = (n: number) => n.toString(16).padStart(64, "0");
 class FakeVm implements VmShell {
   commands: string[] = [];
   remote: Map<string, { generation: number; snapshot: string }>;
-  pushResult: "ok" | "stale" | "error" = "ok";
+  pushResult: "ok" | "stale" | "error" | "unchanged" = "ok";
   secretsRefused = false;
   scrubs = 0;
   secrets = new Map<string, any>();
@@ -110,6 +110,7 @@ class FakeVm implements VmShell {
         return head ? done(0, head) : done(5);
       case "push": {
         if (this.pushResult === "stale") return done(3, head);
+        if (this.pushResult === "unchanged") return done(0, head);
         if (this.pushResult === "error") {
           return { exit_code: 1, stdout: "{}", stderr: "network unreachable" };
         }
@@ -145,7 +146,8 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         password_encrypted text, state varchar(16), head_snapshot text,
         head_generation bigint, restored_instance text,
         last_restore_at timestamp, last_push_at timestamp,
-        last_push_bytes bigint, error text, created_at timestamp,
+        last_push_bytes bigint, last_push_ms bigint,
+        last_push_error_at timestamp, error text, created_at timestamp,
         updated_at timestamp);
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
     `);
@@ -189,10 +191,12 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     expect(secrets.creds).toContain("secret_access_key=SECRET");
     expect(secrets.password).toMatch(/^[A-Za-z0-9_-]{43}$/);
 
-    expect(await pushCloudVolume(ctx1, "home", "refresh")).toEqual({
+    expect(await pushCloudVolume(ctx1, "home", "refresh")).toMatchObject({
       ok: true,
     });
-    expect(await pushCloudVolume(ctx1, "home", "stop")).toEqual({ ok: true });
+    expect(await pushCloudVolume(ctx1, "home", "stop")).toMatchObject({
+      ok: true,
+    });
     // host keys are scrubbed after the restore and before each push
     expect(vm1.scrubs).toBe(3);
     let row = (await getVmCloudVolume(vm_id, "home"))!;
@@ -200,8 +204,12 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       head_generation: 2,
       head_snapshot: snap(2),
       last_push_bytes: 12345,
+      last_push_error_at: null,
       error: null,
     });
+    // how long the save took is recorded with it
+    expect(row.last_push_ms).toEqual(expect.any(Number));
+    expect(row.last_push_ms).toBeGreaterThanOrEqual(0);
     expect(await removeCloudVolumeSecrets(ctx1, row)).toBe(true);
     expect(vm1.secrets.has("home")).toBe(false);
 
@@ -218,7 +226,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     expect(vm2.commands).toEqual([]);
     expect(await restoreCloudVolume(ctx2, "home")).toEqual({ ok: true });
     expect(sbOps(vm2)).toEqual(["pull"]);
-    expect(await pushCloudVolume(ctx2, "home", "refresh")).toEqual({
+    expect(await pushCloudVolume(ctx2, "home", "refresh")).toMatchObject({
       ok: true,
     });
     row = (await getVmCloudVolume(vm_id, "home"))!;
@@ -272,12 +280,30 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     const row = (await getVmCloudVolume(vm_id, "home"))!;
     expect(row.head_generation).toBe(1);
     expect(row.error).toMatch(/someone else saved/);
+    // a failed save is timed, and the last successful one is kept
+    expect(row.last_push_error_at).toBeInstanceOf(Date);
+    expect(row.last_push_at).toBeInstanceOf(Date);
     vm.pushResult = "error";
     expect(await pushCloudVolume(ctx, "home", "stop")).toMatchObject({
       ok: false,
       reason: "error",
       message: "network unreachable",
     });
+    // a save with nothing new is a successful save that added nothing
+    vm.pushResult = "unchanged";
+    expect(await pushCloudVolume(ctx, "home", "refresh")).toMatchObject({
+      ok: true,
+      unchanged: true,
+    });
+    const after = (await getVmCloudVolume(vm_id, "home"))!;
+    expect(after).toMatchObject({
+      head_generation: 1,
+      last_push_bytes: 0,
+      error: null,
+    });
+    expect(after.last_push_at!.valueOf()).toBeGreaterThanOrEqual(
+      row.last_push_at!.valueOf(),
+    );
   });
 
   test("if the VM refuses the secrets directory, sb-cloud never runs", async () => {

@@ -23,6 +23,7 @@ import {
   vmRsyncArgs,
   vmWaitProgress,
   volumeListSummary,
+  waitForCloudHomeSave,
 } from "./vm";
 
 describe("scheduled stop options", () => {
@@ -151,6 +152,7 @@ function harness(
   const accessRevokeCalls: any[] = [];
   const rdpCalls: any[] = [];
   const stateCalls: Array<{ action: "start" | "stop"; opts: any }> = [];
+  const saveCalls: any[] = [];
   const program = new Command();
   program.exitOverride();
   program.configureOutput({ writeOut: () => {}, writeErr: () => {} });
@@ -262,6 +264,23 @@ function harness(
                   metadata: { provider_internal: true },
                 };
               },
+              saveCloudHome: async (opts: any) => {
+                saveCalls.push(opts);
+                return {
+                  id: "vm-id",
+                  name: "build-vm",
+                  state: "ready",
+                  cloud_home_status: {
+                    last_save_at: "2026-12-17T10:00:00.000Z",
+                    last_save_ms: 14000,
+                    last_save_bytes: 120,
+                    last_restore_at: null,
+                    saving: true,
+                    error: null,
+                  },
+                  metadata: { provider_internal: true },
+                };
+              },
               stopVm: async (opts: any) => {
                 stateCalls.push({ action: "stop", opts });
                 return {
@@ -334,8 +353,110 @@ function harness(
     accessRevokeCalls,
     rdpCalls,
     stateCalls,
+    saveCalls,
   };
 }
+
+describe("vm save", () => {
+  it("passes the VM and a fresh idempotency key through", async () => {
+    const { program, saveCalls, callbackResults } = harness();
+    await program.parseAsync(["node", "cocalc", "vm", "save", "build-vm"]);
+    await program.parseAsync(["node", "cocalc", "vm", "save", "build-vm"]);
+    assert.equal(saveCalls.length, 2);
+    assert.equal(saveCalls[0].id_or_name, "build-vm");
+    assert.match(saveCalls[0].idempotency_key, /^[0-9a-f-]{36}$/);
+    assert.notEqual(saveCalls[0].idempotency_key, saveCalls[1].idempotency_key);
+    assert.deepEqual(Object.keys(saveCalls[0]).sort(), [
+      "id_or_name",
+      "idempotency_key",
+    ]);
+    assert.deepEqual(callbackResults[0], {
+      id: "vm-id",
+      name: "build-vm",
+      saving: true,
+      last_save_at: "2026-12-17T10:00:00.000Z",
+      last_save_ms: 14000,
+      last_save_bytes: 120,
+    });
+  });
+
+  it("rejects a bad --timeout before saving", async () => {
+    const { program, saveCalls } = harness();
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "save",
+        "build-vm",
+        "--wait",
+        "--timeout",
+        "soon",
+      ]),
+      /--timeout/,
+    );
+    assert.equal(saveCalls.length, 0);
+  });
+
+  it("--wait polls until the last save changes", async () => {
+    const before = "2026-12-17T10:00:00.000Z";
+    const rows = [
+      { cloud_home_status: { last_save_at: before, saving: true } },
+      { cloud_home_status: { last_save_at: before, saving: true } },
+      {
+        name: "build-vm",
+        cloud_home_status: {
+          last_save_at: "2026-12-17T10:20:00.000Z",
+          saving: false,
+        },
+      },
+    ];
+    const polled: string[] = [];
+    const final = await waitForCloudHomeSave(
+      async (id) => {
+        polled.push(id);
+        return rows.shift();
+      },
+      "vm-id",
+      before,
+      60_000,
+      0,
+    );
+    assert.equal(final.name, "build-vm");
+    assert.deepEqual(polled, ["vm-id", "vm-id", "vm-id"]);
+  });
+
+  it("--wait fails with the save's error, or at the timeout", async () => {
+    await assert.rejects(
+      waitForCloudHomeSave(
+        async () => ({
+          cloud_home_status: {
+            last_save_at: null,
+            saving: false,
+            error: "R2 credentials expired",
+          },
+        }),
+        "vm-id",
+        null,
+        60_000,
+        0,
+      ),
+      /saving \/home failed: R2 credentials expired/,
+    );
+    await assert.rejects(
+      waitForCloudHomeSave(
+        async () => ({
+          cloud_home_status: { last_save_at: null, saving: true },
+        }),
+        "vm-id",
+        null,
+        20,
+        5,
+      ),
+      /timed out/,
+    );
+  });
+});
 
 describe("vm project access", () => {
   it("lists access grants for one account-owned VM", async () => {

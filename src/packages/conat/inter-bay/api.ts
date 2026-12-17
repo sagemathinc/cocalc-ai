@@ -3910,6 +3910,7 @@ export interface ComputeCreateVmWithVolumeRequest {
 export type ComputeOwnerMutationMethod =
   | "startVm"
   | "stopVm"
+  | "saveCloudHome"
   | "deleteVm"
   | "setVmTtl"
   | "setVmFundingMode"

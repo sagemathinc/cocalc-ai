@@ -249,6 +249,62 @@ export function isTransientVmPollError(err: unknown) {
   );
 }
 
+/** The cloud /home part of a VM, for `vm save`. */
+export function cloudHomeSaveSummary(row: any) {
+  const status = row?.cloud_home_status ?? {};
+  return {
+    id: row?.id,
+    name: row?.name,
+    saving: !!status.saving,
+    last_save_at: status.last_save_at ?? null,
+    last_save_ms: status.last_save_ms ?? null,
+    last_save_bytes: status.last_save_bytes ?? null,
+    ...(status.error ? { error: status.error } : {}),
+  };
+}
+
+function saveTime(row: any): string | null {
+  const at = row?.cloud_home_status?.last_save_at;
+  if (at == null) return null;
+  const date = new Date(at);
+  return Number.isNaN(date.valueOf()) ? null : date.toISOString();
+}
+
+/** Poll until the VM's last cloud /home save is newer than `before`. Fails
+ * as soon as the save is over without one (it failed), or at the timeout. */
+export async function waitForCloudHomeSave(
+  getVm: (idOrName: string) => Promise<any>,
+  idOrName: string,
+  before: string | null,
+  timeoutMs: number,
+  pollMs = 5000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, pollMs));
+    let row: any;
+    try {
+      row = await getVm(idOrName);
+    } catch (err) {
+      if (!isTransientVmPollError(err)) throw err;
+      continue;
+    }
+    const at = saveTime(row);
+    if (at != null && at !== before) return row;
+    const status = row?.cloud_home_status;
+    if (!status || !status.saving) {
+      throw new Error(
+        status?.error
+          ? `saving /home failed: ${status.error}`
+          : "the save ended without recording a new save of /home",
+      );
+    }
+  }
+  throw new Error(
+    `timed out after ${Math.round(timeoutMs / 60_000)} min waiting for /home of '${idOrName}' to be saved; it may still be saving`,
+  );
+}
+
 function projectScopedAuthId(ctx: any): string | undefined {
   const projectId = `${
     ctx?.remote?.user?.project_id ?? ctx?.remote?.user?.auth_project_id ?? ""
@@ -1146,6 +1202,44 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         },
       );
   }
+
+  vm.command("save <vm>")
+    .description(
+      "save a running cloud /home VM's /home to cloud storage now (it is also saved every 15 minutes and before every stop)",
+    )
+    .option("--wait", "wait until the save is recorded", false)
+    .option("--timeout <minutes>", "how long --wait waits", "60")
+    .action(
+      async (
+        idOrName: string,
+        opts: { wait?: boolean; timeout?: string },
+        command: Command,
+      ) => {
+        const idempotencyKey = randomUUID();
+        await withContext(command, "vm save", async (ctx) => {
+          const timeoutMinutes = Number(opts.timeout ?? "60");
+          if (!Number.isFinite(timeoutMinutes) || timeoutMinutes <= 0) {
+            throw new Error("--timeout must be a positive number of minutes");
+          }
+          requireAccountAuth(ctx, "vm save");
+          const result = await ctx.hub.compute.saveCloudHome({
+            id_or_name: idOrName,
+            idempotency_key: idempotencyKey,
+          });
+          if (!opts.wait) return cloudHomeSaveSummary(result);
+          progress(
+            `[vm save] Saving /home of '${result.name ?? idOrName}'; waiting for the save to be recorded...`,
+          );
+          const final = await waitForCloudHomeSave(
+            (vm) => getVmForContext(ctx, vm),
+            result.id ?? idOrName,
+            saveTime(result),
+            timeoutMinutes * 60_000,
+          );
+          return cloudHomeSaveSummary(final);
+        });
+      },
+    );
 
   vm.command("delete <vm>")
     .description("delete a VM lease and its persistent root disk")

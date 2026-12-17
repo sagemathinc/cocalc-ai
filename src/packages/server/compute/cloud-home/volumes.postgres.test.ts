@@ -39,7 +39,9 @@ import {
   getVmCloudVolumes,
   recordCloudVolumeInitialized,
   recordCloudVolumePush,
+  recordCloudVolumePushFailure,
   recordCloudVolumeRestore,
+  recordCloudVolumeUnchangedPush,
 } from "./volumes";
 
 describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
@@ -63,7 +65,8 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         password_encrypted text, state varchar(16), head_snapshot text,
         head_generation bigint, restored_instance text,
         last_restore_at timestamp, last_push_at timestamp,
-        last_push_bytes bigint, error text, created_at timestamp,
+        last_push_bytes bigint, last_push_ms bigint,
+        last_push_error_at timestamp, error text, created_at timestamp,
         updated_at timestamp);
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
       CREATE TABLE compute_vms(id uuid PRIMARY KEY, state text,
@@ -144,6 +147,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         head_snapshot: "s1",
         head_generation: 1,
         bytes_added: 10,
+        duration_ms: 1000,
       }),
     ).toBe("not-restored");
     // an empty repository restored on i1
@@ -166,6 +170,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         head_snapshot: "s1",
         head_generation: 1,
         bytes_added: 10,
+        duration_ms: 1000,
       }),
     ).toBe("recorded");
     // another instance can't record a push
@@ -177,6 +182,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         head_snapshot: "s2",
         head_generation: 2,
         bytes_added: 1,
+        duration_ms: 1000,
       }),
     ).toBe("not-restored");
     // after the VM stops, not even i1
@@ -191,6 +197,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         head_snapshot: "s2",
         head_generation: 2,
         bytes_added: 1,
+        duration_ms: 1000,
       }),
     ).toBe("not-restored");
     expect(row).toMatchObject({
@@ -217,6 +224,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         head_snapshot: `s${gen}`,
         head_generation: gen,
         bytes_added: 1,
+        duration_ms: 1000,
       });
     expect(await push(null, 1)).toBe("recorded");
     expect(await push(1, 2)).toBe("recorded");
@@ -242,6 +250,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       head_snapshot: "s5",
       head_generation: 5,
       bytes_added: 1,
+      duration_ms: 1000,
     });
     await clearCloudVolumeInstances(v.vm_id!);
     for (const [snapshot, gen] of [
@@ -271,6 +280,78 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     ).toBe("recorded");
   });
 
+  test("a push records its duration; a failed one its time and a sanitized error", async () => {
+    const v = await make();
+    await recordCloudVolumeInitialized(v.id);
+    await recordCloudVolumeRestore({
+      id: v.id,
+      instance: "i1",
+      head_snapshot: null,
+      head_generation: null,
+    });
+    await recordCloudVolumePush({
+      id: v.id,
+      instance: "i1",
+      base_generation: null,
+      head_snapshot: "s1",
+      head_generation: 1,
+      bytes_added: 120_000_000,
+      duration_ms: 14_321.6,
+    });
+    let row = (await getVmCloudVolume(v.vm_id!, "home"))!;
+    expect(row).toMatchObject({
+      last_push_bytes: 120_000_000,
+      last_push_ms: 14_322,
+      last_push_error_at: null,
+      error: null,
+    });
+    const savedAt = row.last_push_at!;
+    await recordCloudVolumePushFailure(
+      v.id,
+      "push to https://user:hunter2@r2.example/vols?X-Amz-Signature=abc failed",
+    );
+    row = (await getVmCloudVolume(v.vm_id!, "home"))!;
+    expect(row.last_push_error_at).toBeInstanceOf(Date);
+    expect(row.error).toMatch(/failed/);
+    expect(row.error).not.toMatch(/hunter2|X-Amz-Signature=abc/);
+    // the last successful save is kept
+    expect(row.last_push_at).toEqual(savedAt);
+    expect(row.last_push_ms).toBe(14_322);
+    // nothing new to save: a successful save that added nothing
+    expect(
+      await recordCloudVolumeUnchangedPush({
+        id: v.id,
+        instance: "i1",
+        base_generation: 1,
+        duration_ms: 800,
+      }),
+    ).toBe(true);
+    row = (await getVmCloudVolume(v.vm_id!, "home"))!;
+    expect(row).toMatchObject({
+      head_generation: 1,
+      last_push_bytes: 0,
+      last_push_ms: 800,
+      error: null,
+    });
+    // ... but only from the restoring instance, on the confirmed HEAD
+    expect(
+      await recordCloudVolumeUnchangedPush({
+        id: v.id,
+        instance: "i2",
+        base_generation: 1,
+        duration_ms: 1,
+      }),
+    ).toBe(false);
+    expect(
+      await recordCloudVolumeUnchangedPush({
+        id: v.id,
+        instance: "i1",
+        base_generation: 0,
+        duration_ms: 1,
+      }),
+    ).toBe(false);
+  });
+
   test("base volumes are never pushed", async () => {
     const v = await make(randomUUID(), "base");
     await recordCloudVolumeInitialized(v.id);
@@ -290,6 +371,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         head_snapshot: "b2",
         head_generation: 2,
         bytes_added: 1,
+        duration_ms: 1000,
       }),
     ).toBe("read-only");
   });

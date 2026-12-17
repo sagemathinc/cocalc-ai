@@ -428,6 +428,11 @@ export const DANGEROUS_RPC_DECISIONS: Record<string, DangerousRpcDecision> = {
     decision: "fresh-auth-not-required",
     reason: "stops an owned managed compute VM",
   },
+  "compute.saveCloudHome": {
+    decision: "fresh-auth-not-required",
+    reason:
+      "queues the periodic save of an owned running VM's cloud /home sooner; it only adds a newer snapshot",
+  },
   "adminDb.diagnostic": {
     decision: "fresh-auth-not-required",
     reason:

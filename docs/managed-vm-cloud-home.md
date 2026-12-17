@@ -77,7 +77,8 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 - Course templates recommend `save_total_limit >= 2`. Then a torn latest checkpoint is only an inconvenience, because the previous one still exists.
 - A default exclude file covers ~/.cache/pip, uv and ~/.cache/huggingface. Once a course base volume exists, `HF_HOME` or the model path points at ~/models/base.
 - Re-mint credentials every hour.
-- VM status shows "Last saved N min ago".
+- VM status shows "Saved N min ago (14 s, 120 MB new)" from the home volume's `last_push_at`, `last_push_ms` and `last_push_bytes` (the public VM object's `cloud_home_status`, which never carries the bucket, password or snapshot). It warns if the last save failed (`error`, `last_push_error_at`) or a running VM's last save is over 30 minutes old. A push that finds nothing new counts as a save that added 0 bytes.
+- "Save /home now" (`compute.saveCloudHome`, `cocalc vm save <vm> [--wait]`) queues the same `cloud_home_save` work item as the 15-minute sweep, at most one queued or running per VM. Only for a running VM whose current server completed its restore of /home.
 
 **Stop** (by the user, by auto-stop, or by the budget):
 

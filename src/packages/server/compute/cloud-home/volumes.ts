@@ -23,7 +23,7 @@ import {
   encryptSecretStorageValue,
 } from "@cocalc/database/settings/secret-settings";
 import { isEncryptedSecretSettingValue } from "@cocalc/util/secret-settings-crypto";
-import type { CloudVolumeRole } from "./sb-cloud";
+import { sanitizeSbCloudText, type CloudVolumeRole } from "./sb-cloud";
 
 export type CloudVolumeRowState = "new" | "ready" | "error";
 
@@ -41,12 +41,15 @@ export interface CloudVolume {
   last_restore_at: Date | null;
   last_push_at: Date | null;
   last_push_bytes: number | null;
+  /** how long the last successful push took */
+  last_push_ms: number | null;
+  last_push_error_at: Date | null;
   error: string | null;
 }
 
 const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket, state,
   head_snapshot, head_generation, restored_instance, last_restore_at,
-  last_push_at, last_push_bytes, error`;
+  last_push_at, last_push_bytes, last_push_ms, last_push_error_at, error`;
 
 const ROLES: CloudVolumeRole[] = ["home", "ckpt", "base"];
 
@@ -67,6 +70,7 @@ function fromRow(row: any): CloudVolume {
       row.head_generation == null ? null : Number(row.head_generation),
     last_push_bytes:
       row.last_push_bytes == null ? null : Number(row.last_push_bytes),
+    last_push_ms: row.last_push_ms == null ? null : Number(row.last_push_ms),
   };
 }
 
@@ -233,6 +237,7 @@ export async function recordCloudVolumePush({
   head_snapshot,
   head_generation,
   bytes_added,
+  duration_ms,
 }: {
   id: string;
   instance: string;
@@ -241,11 +246,13 @@ export async function recordCloudVolumePush({
   head_snapshot: string;
   head_generation: number;
   bytes_added: number;
+  /** how long the push took */
+  duration_ms: number;
 }): Promise<RecordPushResult> {
   const { rowCount } = await getPool().query(
     `UPDATE compute_cloud_volumes
         SET head_snapshot=$4, head_generation=$5, last_push_at=NOW(),
-            last_push_bytes=$6, error=NULL, updated_at=NOW()
+            last_push_bytes=$6, last_push_ms=$7, error=NULL, updated_at=NOW()
       WHERE id=$1 AND role <> 'base' AND state='ready'
         AND restored_instance=$2
         AND head_generation IS NOT DISTINCT FROM $3::bigint
@@ -257,6 +264,7 @@ export async function recordCloudVolumePush({
       head_snapshot,
       head_generation,
       bytes_added,
+      durationMs(duration_ms),
     ],
   );
   if (rowCount) return "recorded";
@@ -270,6 +278,51 @@ export async function recordCloudVolumePush({
     return "not-restored";
   }
   return "head-moved";
+}
+
+function durationMs(ms: number): number {
+  return Number.isFinite(ms) && ms > 0 ? Math.round(ms) : 0;
+}
+
+/** A push from this instance found nothing new to save (sb-cloud kept the
+ * confirmed HEAD): /home is saved as of now, so the save is recorded as a
+ * successful one that added nothing. Only on top of the confirmed HEAD and
+ * from the instance that restored the volume, like a real push. */
+export async function recordCloudVolumeUnchangedPush({
+  id,
+  instance,
+  base_generation,
+  duration_ms,
+}: {
+  id: string;
+  instance: string;
+  base_generation: number | null;
+  duration_ms: number;
+}): Promise<boolean> {
+  const { rowCount } = await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET last_push_at=NOW(), last_push_bytes=0, last_push_ms=$4,
+            error=NULL, updated_at=NOW()
+      WHERE id=$1 AND role <> 'base' AND state='ready'
+        AND restored_instance=$2
+        AND head_generation IS NOT DISTINCT FROM $3::bigint`,
+    [id, instance, base_generation, durationMs(duration_ms)],
+  );
+  return !!rowCount;
+}
+
+/** A push failed: its message (sanitized again here: it is shown to the
+ * owner) and when. */
+export async function recordCloudVolumePushFailure(
+  id: string,
+  error: string,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET error=$2, last_push_error_at=NOW(), updated_at=NOW()
+      WHERE id=$1`,
+    [id, sanitizeSbCloudText(error).slice(0, 2000) || "save failed"],
+  );
 }
 
 /** The VM's instance is gone (stopped or deleted): no instance may push
