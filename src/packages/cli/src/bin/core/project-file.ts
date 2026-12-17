@@ -13,27 +13,6 @@ export function isProjectRootPath(path: string): boolean {
   return p === "" || p === "." || p === "/root" || p === "~";
 }
 
-// A project path relative to the home directory ("." is home), or absolute
-// when it is outside home, so two spellings of one path compare equal.
-function homeRelativePath(path: string): string {
-  let p = posix.normalize(`${path ?? ""}`.trim() || ".");
-  if (p === "~" || p === "/root") return ".";
-  if (p.startsWith("~/")) p = p.slice(2);
-  else if (p.startsWith("/root/")) p = p.slice("/root/".length);
-  p = posix.normalize(p || ".");
-  return p.length > 1 ? p.replace(/\/+$/, "") : p;
-}
-
-/** Whether copying src to dest within one project would write into the
- * tree being copied (dest is src or inside it). */
-export function copyPathOverlaps(src: string, dest: string): boolean {
-  const s = homeRelativePath(src);
-  const d = homeRelativePath(dest);
-  if (s === "/" || d === s) return true;
-  if (s === ".") return !d.startsWith("/");
-  return d.startsWith(`${s}/`);
-}
-
 export type ProjectFileCheckResult = {
   step: string;
   status: "ok" | "fail" | "skip";
@@ -369,12 +348,13 @@ export function createProjectFileOps<Ctx>(deps: ProjectFileOpsDeps<Ctx>) {
       destRoot && srcPath !== "." && srcPath !== "/"
         ? posix.basename(srcPath)
         : posix.normalize(dest.trim() || ".");
-    if (
-      source.project.project_id === target.project.project_id &&
-      copyPathOverlaps(srcPath, destPath)
-    ) {
+    if (source.project.project_id === target.project.project_id) {
+      // A path seen through the host's aliases (home, ~, /home/user, ..,
+      // symlinks) can't be reliably compared here, and a copy into its own
+      // source would overwrite files before reading them. In-project copies
+      // are left to `project exec -- cp`.
       throw new Error(
-        `cannot copy '${src}' into itself ('${destPath}' is inside the source)`,
+        "scoped copy-path copies between two different projects; to copy within one project use `cocalc project exec -- cp -a <src> <dest>`",
       );
     }
     let files = 0;

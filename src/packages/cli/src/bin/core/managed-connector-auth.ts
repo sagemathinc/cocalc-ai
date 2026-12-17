@@ -89,14 +89,12 @@ export function usesScopedCredential(ctx: {
   if (ctx.managedConnector || ctx.remote?.user?.auth_actor === "agent") {
     return true;
   }
+  // as hub calls do (core/context.ts), a project-scoped remote acts as the
+  // project even if it also names an account
+  if (`${ctx.remote?.user?.project_id ?? ""}`.trim()) return true;
   if (isValidUUID(`${ctx.remote?.user?.account_id ?? ""}`)) return false;
   const accountId = `${ctx.accountId ?? ""}`;
-  const projectScoped = isValidUUID(`${ctx.remote?.user?.project_id ?? ""}`);
-  return (
-    projectScoped ||
-    !isValidUUID(accountId) ||
-    accountId === FALLBACK_ACCOUNT_UUID
-  );
+  return !isValidUUID(accountId) || accountId === FALLBACK_ACCOUNT_UUID;
 }
 
 export function apiKeyForProject(

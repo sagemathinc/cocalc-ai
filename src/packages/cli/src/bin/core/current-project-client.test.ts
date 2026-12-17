@@ -133,6 +133,17 @@ test("a hub-password session acting for an account keeps the hub copy", () => {
   );
 });
 
+test("a remote with both an account and a project acts as the project", () => {
+  // as hub calls pick the project first (core/context.ts)
+  assert.equal(
+    usesScopedCredential({
+      accountId: OTHER,
+      remote: { user: { account_id: OTHER, project_id: OWN } },
+    }),
+    true,
+  );
+});
+
 test("managed connector keys, agent tokens and project-scoped keys are scoped", () => {
   assert.equal(
     usesScopedCredential({

@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { copyPathOverlaps, createProjectFileOps } from "./project-file";
+import { createProjectFileOps } from "./project-file";
 
 // A scoped credential's view of several projects: the resolver returns each
 // project's filesystem as its own credential sees it (read-only grants get a
@@ -256,18 +256,21 @@ test("copy-path to the project root keeps the source's name, as the hub copy doe
   }
 });
 
-test("copy-path refuses to copy a tree into itself within one project", async () => {
-  const { ops, writes, mkdirs } = createScopedProjects();
+test("copy-path refuses any copy within one project, before any mutation", async () => {
+  const { ops, projects, writes, mkdirs } = createScopedProjects();
+  // pre-existing nested data that an overlapping copy would overwrite
+  projects.full.fs.files["src/z/a.txt"] = "Z";
+  const before = { ...projects.full.fs.files };
   for (const [src, dest] of [
-    ["src", "."],
-    ["src", "/root"],
-    ["src", "src/sub/copy"],
+    ["src", "src/z"],
+    ["src", "/home/user/src/z"],
+    ["src", "../src/z"],
+    ["src", "~/src/z"],
+    ["src", "/root/src/z"],
     ["src", "src"],
-    ["src/", "./src/x"],
-    ["src", "~/src/x"],
-    ["src", "/root/src/x"],
+    ["src", "."],
     [".", "backup"],
-    ["~", "backup"],
+    ["src/sub", "elsewhere"],
   ]) {
     await assert.rejects(
       ops.projectCopyPathData({
@@ -277,26 +280,17 @@ test("copy-path refuses to copy a tree into itself within one project", async ()
         destProject: "full",
         dest,
       }),
-      /into itself/,
+      /two different projects.*project exec/,
       `${src} -> ${dest}`,
     );
   }
-  // refused before any mutation
   assert.deepEqual(writes, []);
   assert.deepEqual(mkdirs, []);
+  assert.deepEqual(projects.full.fs.files, before);
 });
 
-test("copy-path within one project to a sibling or another project is allowed", async () => {
+test("copy-path to the same path in another project is allowed", async () => {
   const { ops, projects } = createScopedProjects();
-  await ops.projectCopyPathData({
-    ctx: {},
-    srcProject: "full",
-    src: "src/sub",
-    destProject: "full",
-    dest: "src/sub2",
-  });
-  assert.equal(projects.full.fs.files["src/sub2/b.txt"], "bb");
-  // the same path in another project is not an overlap
   await ops.projectCopyPathData({
     ctx: {},
     srcProject: "full",
@@ -305,33 +299,30 @@ test("copy-path within one project to a sibling or another project is allowed", 
     dest: "src/inner",
   });
   assert.equal(projects.own.fs.files["src/inner/a.txt"], "a");
-  assert.equal(copyPathOverlaps("src", "src2"), false);
-  assert.equal(copyPathOverlaps("a/b", "a"), false);
-  assert.equal(copyPathOverlaps("/tmp/x", "x"), false);
-  assert.equal(copyPathOverlaps("/", "/tmp/y"), true);
+  assert.equal(projects.own.fs.files["src/inner/sub/b.txt"], "bb");
 });
 
 test("a directory copy lists the source before writing, so it is bounded", async () => {
-  // a destination that aliases the source: writes appear under the source
+  // a destination whose writes also show up inside the source tree
   const { ops, projects } = createScopedProjects();
-  const fs = projects.full.fs;
-  const alias = (path: string) => path.replace(/^alias(\/|$)/, "src/alias$1");
-  const origWrite = fs.writeFile;
-  const origMkdir = fs.mkdir;
-  fs.writeFile = async (path: string, data: Buffer) => {
+  const source = projects.full.fs;
+  const target = projects.own.fs;
+  const origWrite = target.writeFile;
+  const origMkdir = target.mkdir;
+  target.writeFile = async (path: string, data: Buffer) => {
     await origWrite(path, data);
-    await origWrite(alias(path), data);
+    await source.writeFile(`src/${path}`, data);
   };
-  fs.mkdir = async (path: string) => {
+  target.mkdir = async (path: string) => {
     await origMkdir(path);
-    await origMkdir(alias(path));
+    await source.mkdir(`src/${path}`);
   };
   const result = await ops.projectCopyPathData({
     ctx: {},
     srcProject: "full",
     src: "src",
-    destProject: "full",
-    dest: "alias",
+    destProject: "own",
+    dest: "copy",
   });
   assert.equal(result.files, 2);
 });

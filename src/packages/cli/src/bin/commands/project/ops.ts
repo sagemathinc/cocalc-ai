@@ -980,7 +980,7 @@ export function registerProjectOpsCommands(
     .description("copy a path between projects")
     .addHelpText(
       "after",
-      "\nA copy to a project on another host is made from a backup taken when the copy\nstarts, a point-in-time snapshot. It cannot include files larger than the\nsource project's disk quota, so it is refused while any are selected unless\n--allow-oversized-skip is given.\n\nWith an API key or agent credential, files are copied directly between the\nprojects (read access on the source, write access on the destination), the\ncommand returns when the copy is done, and symbolic links are skipped.",
+      "\nA copy to a project on another host is made from a backup taken when the copy\nstarts, a point-in-time snapshot. It cannot include files larger than the\nsource project's disk quota, so it is refused while any are selected unless\n--allow-oversized-skip is given.\n\nWith an agent credential, a managed connector key or a project-scoped API key,\nfiles are copied directly between two different projects (read access on the\nsource, write access on the destination), the command returns when the copy is\ndone, and symbolic links are skipped; to copy within one project, use\n`cocalc project exec -- cp`. Account sessions and account API keys use the\nhub copy described above.",
     )
     .requiredOption("--src-project <project>", "source project")
     .requiredOption("--src <path>", "source path")
