@@ -348,8 +348,12 @@ export function createProjectFileOps<Ctx>(deps: ProjectFileOpsDeps<Ctx>) {
       destRoot && srcPath !== "." && srcPath !== "/"
         ? posix.basename(srcPath)
         : posix.normalize(dest.trim() || ".");
-    if (source.project.project_id === target.project.project_id) {
-      // A path seen through the host's aliases (home, ~, /home/user, ..,
+    if (
+      `${source.project.project_id}`.toLowerCase() ===
+      `${target.project.project_id}`.toLowerCase()
+    ) {
+      // (Ids compare case-insensitively: an id typed in upper case may come
+      // back as typed.) A path seen through the host's aliases (home, ~, /home/user, ..,
       // symlinks) can't be reliably compared here, and a copy into its own
       // source would overwrite files before reading them. In-project copies
       // are left to `project exec -- cp`.

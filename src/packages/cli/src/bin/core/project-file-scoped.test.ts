@@ -326,3 +326,28 @@ test("a directory copy lists the source before writing, so it is bounded", async
   });
   assert.equal(result.files, 2);
 });
+
+test("the same project under two spellings of its id is refused", async () => {
+  const { ops, projects, writes, mkdirs } = createScopedProjects();
+  const id = "0f3c1a2b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+  const all = projects as Record<string, (typeof projects)["full"]>;
+  all[id] = projects.full;
+  all[id.toUpperCase()] = projects.full;
+  for (const [srcProject, destProject] of [
+    [id, id.toUpperCase()],
+    [id.toUpperCase(), id],
+  ]) {
+    await assert.rejects(
+      ops.projectCopyPathData({
+        ctx: {},
+        srcProject,
+        src: "src",
+        destProject,
+        dest: "copy",
+      }),
+      /two different projects/,
+    );
+  }
+  assert.deepEqual(writes, []);
+  assert.deepEqual(mkdirs, []);
+});
