@@ -136,8 +136,38 @@ export async function applyNebiusQuotas(
   return applyNebiusQuotasToCatalog(catalog, await loadNebiusQuotaAllowances());
 }
 
+/** The states of a VM asked to run whose instance may not be in the quota
+ * usage yet: not created, being created, or being started or recreated
+ * (a start of a stopped VM commits "starting"; a Spot or failed-start
+ * recovery "recovering"; a restart asked for during a stop "stopping").
+ * A "ready" VM's instance is in the usage; a "failed" one is left out (its
+ * instance is usually there, and counting it twice would hold a slot for a
+ * VM nobody is starting). Counting a VM whose instance is already in the
+ * usage refuses too early, never too late. */
+export const NEBIUS_PENDING_QUOTA_STATES = [
+  "requested",
+  "provisioning",
+  "starting",
+  "recovering",
+  "stopping",
+  "stopped",
+] as const;
+
+/** The lock that serializes Nebius quota admissions in a region: a start
+ * or create holds it from its quota check to its commit
+ * (scheduled-stop.ts ComputeQuotaAdmission). */
+export function nebiusQuotaLockKey(region: string): string {
+  return `compute-nebius-quota:${region}`;
+}
+
 /** Other Nebius VMs in the region asked to run whose instance may not be
- * in the quota usage yet (not created, or being created). */
+ * in the quota usage yet (NEBIUS_PENDING_QUOTA_STATES).
+ *
+ * Best effort: only this bay's VMs are counted (compute_vms is per bay),
+ * while the tenant's quota is shared by every bay using the same Nebius
+ * project. Starts on two bays can still both take the last slot; Nebius
+ * then refuses one of them, and that start is stopped with the quota
+ * message (and the quota remembered, nebiusQuotaMarks). */
 export async function nebiusPendingQuotaMachines(
   region: string,
   excludeVmId?: string,
@@ -150,9 +180,9 @@ export async function nebiusPendingQuotaMachines(
         AND region=$1
         AND deleted_at IS NULL
         AND desired_state='running'
-        AND state IN ('requested','provisioning','stopped')
+        AND state = ANY($3::text[])
         AND ($2::uuid IS NULL OR id <> $2::uuid)`,
-    [region, excludeVmId ?? null],
+    [region, excludeVmId ?? null, [...NEBIUS_PENDING_QUOTA_STATES]],
   );
   return rows.map((row) => ({
     platform: row.provider_spec?.platform,

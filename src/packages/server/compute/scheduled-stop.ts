@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { COMPUTE_VM_V2_SQL } from "./contract";
+import { stopCleanupPending } from "./db";
 import type { ComputeVmRow } from "./types";
 import { applyPreparedCourseRestart } from "./funding/vm-restart";
 import type { PreparedCourseRestart } from "./funding/vm-restart";
@@ -87,6 +88,144 @@ export function startStopSchedule(
   };
 }
 
+/** What a start's quota, funding and rate checks, and a machine change or
+ * move, were decided on: the VM's machine, location and rates. */
+export function computeVmMachineRevision(vm: ComputeVmRow): string {
+  return JSON.stringify([
+    vm.provider,
+    vm.region,
+    vm.zone ?? null,
+    vm.machine_type,
+    vm.cpu ?? null,
+    vm.ram_gb ?? null,
+    vm.gpu_type ?? null,
+    vm.gpu_count ?? null,
+    vm.boot_disk_gb ?? null,
+    vm.provider_spec?.platform ?? null,
+    vm.desired_pricing_model ?? null,
+    vm.funding_mode ?? null,
+    `${vm.spot_hourly_price ?? ""}`,
+    `${vm.on_demand_hourly_price ?? ""}`,
+    `${vm.os_license_hourly_price ?? ""}`,
+  ]);
+}
+
+/** computeVmMachineRevision, and what a stopped VM's change is applied
+ * over: its state and schedule, its instance and the cleanups pending. */
+export function stoppedVmChangeRevision(vm: ComputeVmRow): string {
+  return JSON.stringify([
+    computeVmMachineRevision(vm),
+    vm.state,
+    vm.desired_state,
+    vm.stop_generation ?? 0,
+    vm.deleted_at ? new Date(vm.deleted_at).toISOString() : null,
+    vm.instance_generation ?? null,
+    vm.provider_instance_id ?? null,
+    vm.boot_disk_id ?? null,
+    vm.metadata?.runtime?.diskIds?.boot ?? null,
+    vm.metadata?.old_location_cleanup ?? null,
+    vm.metadata?.stop_cleanup_pending ?? null,
+  ]);
+}
+
+export const STOPPED_VM_CHANGED_MESSAGE =
+  "the VM changed while the change was being prepared; try again";
+
+/** Why a VM can't move or change machine yet: its last stop deleted the
+ * server but not yet its boot disk (retried by the worker). */
+export function stopCleanupPendingError(
+  vm: Pick<ComputeVmRow, "metadata">,
+): string | undefined {
+  const pending = stopCleanupPending(vm);
+  return pending
+    ? `this VM's last stop is still deleting its boot disk in ${pending.region}; try again in a few minutes`
+    : undefined;
+}
+
+/** Commit a stopped VM's machine change or move (with its cleanup work, in
+ * the same transaction), serialized with starts (requestScheduledVmState)
+ * by the same lock: only if the VM is still stopped, meant to stay
+ * stopped, and unchanged since `vm` was read and the change decided on.
+ * Otherwise nothing is written and it throws: a start that committed
+ * meanwhile keeps the VM where it is, never moved under a starting
+ * server. */
+export async function commitStoppedVmChange(opts: {
+  vm: ComputeVmRow;
+  updates: Partial<ComputeVmRow>;
+  work?: { action: string; idempotency_key: string };
+}): Promise<ComputeVmRow> {
+  const entries = Object.entries(opts.updates).filter(
+    ([, value]) => value !== undefined,
+  );
+  for (const [key] of entries) {
+    if (!/^[a-z_]+$/.test(key)) throw new Error(`invalid VM column '${key}'`);
+  }
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+      scheduledStopLockKey(opts.vm.id),
+    ]);
+    const { rows } = await client.query<ComputeVmRow>(
+      "SELECT * FROM compute_vms WHERE id=$1 AND owning_bay_id=$2 FOR UPDATE",
+      [opts.vm.id, getConfiguredBayId()],
+    );
+    const current = rows[0];
+    if (!current || current.deleted_at || current.desired_state === "deleted")
+      throw new Error("compute VM is deleted or belongs to another bay");
+    const cleanup = stopCleanupPendingError(current);
+    if (cleanup) throw new Error(cleanup);
+    if (stoppedVmChangeRevision(current) !== stoppedVmChangeRevision(opts.vm)) {
+      throw Object.assign(new Error(STOPPED_VM_CHANGED_MESSAGE), {
+        code: 409,
+      });
+    }
+    const updated = await client.query<ComputeVmRow>(
+      `UPDATE compute_vms SET ${entries
+        .map(([key], i) => `${key}=$${i + 2}`)
+        .join(", ")}, updated_at=NOW()
+        WHERE id=$1 AND state='stopped' AND desired_state='stopped'
+          AND deleted_at IS NULL
+        RETURNING *`,
+      [opts.vm.id, ...entries.map(([, value]) => value)],
+    );
+    if (!updated.rows[0]) {
+      throw Object.assign(new Error(STOPPED_VM_CHANGED_MESSAGE), {
+        code: 409,
+      });
+    }
+    if (opts.work) {
+      await client.query(
+        `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,created_at,updated_at)
+         SELECT $1,'vm',$2,$3,$4,'{}','queued',0,NOW(),NOW()
+         WHERE NOT EXISTS (
+           SELECT 1 FROM compute_resource_work
+           WHERE resource_id=$2 AND action=$3 AND state='queued'
+         )`,
+        [randomUUID(), opts.vm.id, opts.work.action, opts.work.idempotency_key],
+      );
+    }
+    await client.query("COMMIT");
+    return updated.rows[0];
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** Serializes the admission of new provider instances in one quota pool
+ * (e.g. a Nebius region): a start (requestScheduledVmState) and a create
+ * take it around their check and commit, so two can't both take the last
+ * slot. */
+export interface ComputeQuotaAdmission {
+  lock_key: string;
+  /** throws if the VM, as locked, can't be admitted; sees every admission
+   * committed before it */
+  check: (vm: ComputeVmRow) => Promise<void>;
+}
+
 /** Called only after account-home routing, ownership, funding and actor checks. */
 export async function requestScheduledVmState(opts: {
   vm: ComputeVmRow;
@@ -95,6 +234,8 @@ export async function requestScheduledVmState(opts: {
   actor_kind: string;
   idempotency_key: string;
   prepared_funding?: PreparedCourseRestart;
+  /** for a start of a stopped VM */
+  quota_admission?: ComputeQuotaAdmission;
 }): Promise<ComputeVmRow> {
   const client = await getPool().connect();
   try {
@@ -124,6 +265,30 @@ export async function requestScheduledVmState(opts: {
       vm.desired_state !== opts.vm.desired_state
     ) {
       throw new Error("VM state or stop schedule changed; retry the request");
+    }
+    // nor a start against a machine, location or rate changed (a move)
+    // since its quota, funding and rate were checked
+    if (
+      opts.desired_state === "running" &&
+      computeVmMachineRevision(vm) !== computeVmMachineRevision(opts.vm)
+    ) {
+      throw Object.assign(
+        new Error(
+          "the VM's machine or location changed while the start was being prepared; try again",
+        ),
+        { code: 409 },
+      );
+    }
+    if (
+      opts.desired_state === "running" &&
+      vm.desired_state !== "running" &&
+      opts.quota_admission
+    ) {
+      // (after the VM's own locks; a create takes only this one)
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        opts.quota_admission.lock_key,
+      ]);
+      await opts.quota_admission.check(vm);
     }
     const schedule =
       opts.desired_state === "running"

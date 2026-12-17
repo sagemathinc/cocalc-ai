@@ -422,7 +422,8 @@ export const DANGEROUS_RPC_DECISIONS: Record<string, DangerousRpcDecision> = {
   },
   "compute.startVm": {
     decision: "fresh-auth-not-required",
-    reason: "starts an owned VM inside its existing TTL and cost envelope",
+    reason:
+      "starts an owned VM inside its existing TTL; the handler requires the owner's fresh auth (or an agent grant) for every start, and a boot_disk_gb different from the VM's is first applied as a machine change (setVmMachineType: the disk is resized and the running rate repriced, also behind fresh auth), so the start commits only at the rate it checked",
   },
   "compute.stopVm": {
     decision: "fresh-auth-not-required",

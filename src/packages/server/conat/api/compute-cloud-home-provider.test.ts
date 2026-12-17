@@ -166,6 +166,17 @@ jest.mock("@cocalc/server/compute/db", () => ({
   enqueueComputeWork: (...a: any[]) => enqueueComputeWork(...a),
 }));
 
+// the transactional commit (compute/vm-move-start.concurrency.test.ts) as
+// the plain write and enqueue it makes
+jest.mock("@cocalc/server/compute/scheduled-stop", () => ({
+  ...jest.requireActual("@cocalc/server/compute/scheduled-stop"),
+  commitStoppedVmChange: async ({ vm, updates, work }: any) => {
+    const next = await updateComputeVm(vm.id, updates);
+    if (work) await enqueueComputeWork({ resource_id: vm.id, ...work });
+    return next;
+  },
+}));
+
 import { setVmMachineType } from "./compute";
 
 const ACCOUNT = "22222222-2222-4222-8222-222222222222";

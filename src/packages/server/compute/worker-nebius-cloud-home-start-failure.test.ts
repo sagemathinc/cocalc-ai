@@ -36,10 +36,19 @@ jest.mock("./db", () => ({
     vmRow = { ...vmRow, metadata };
     return vmRow;
   },
+  markComputeVmStopCleanupPending: async (_id: string, pending: any) => {
+    vmRow = {
+      ...vmRow,
+      public_ip: null,
+      metadata: { ...vmRow.metadata, stop_cleanup_pending: pending },
+    };
+    return vmRow;
+  },
   clearComputeVmBootDiskId: async () => {
     calls.push("boot disk id cleared");
     const { diskIds: _d, ...runtime } = vmRow.metadata.runtime ?? {};
-    vmRow = { ...vmRow, metadata: { ...vmRow.metadata, runtime } };
+    const { stop_cleanup_pending: _p, ...metadata } = vmRow.metadata;
+    vmRow = { ...vmRow, metadata: { ...metadata, runtime } };
     return vmRow;
   },
   clearComputeVmOldLocationCleanup: async (_id: string, cleanup: any) => {

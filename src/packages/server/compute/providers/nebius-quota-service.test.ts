@@ -125,7 +125,20 @@ describe("the refusal of a machine", () => {
         exclude_vm_id: "vm-1",
       }),
     ).toBeUndefined();
-    expect(mockQuery.mock.calls[0][1]).toEqual(["eu-north1", "vm-1"]);
+    expect(mockQuery.mock.calls[0][1]).toEqual([
+      "eu-north1",
+      "vm-1",
+      // a restart commits "starting" (scheduled-stop.ts), a recovery
+      // "recovering": both may not have their instance yet
+      [
+        "requested",
+        "provisioning",
+        "starting",
+        "recovering",
+        "stopping",
+        "stopped",
+      ],
+    ]);
     // another H100 VM is being created: no room for this one
     mockQuery.mockResolvedValue({
       rows: [

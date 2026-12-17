@@ -12,6 +12,7 @@
 let vmRow: any;
 const calls: string[] = [];
 let bootDiskDeleteError: Error | undefined;
+let observedStatuses: string[] = [];
 
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({}),
@@ -26,10 +27,21 @@ jest.mock("./db", () => ({
     vmRow = { ...vmRow, ...patch };
     return vmRow;
   },
+  markComputeVmStopCleanupPending: async (_id: string, pending: any) => {
+    calls.push("address cleared");
+    calls.push("cleanup pending");
+    vmRow = {
+      ...vmRow,
+      public_ip: null,
+      metadata: { ...vmRow.metadata, stop_cleanup_pending: pending },
+    };
+    return vmRow;
+  },
   clearComputeVmBootDiskId: async () => {
     calls.push("boot disk id cleared");
     const { diskIds: _d, ...runtime } = vmRow.metadata.runtime ?? {};
-    vmRow = { ...vmRow, metadata: { ...vmRow.metadata, runtime } };
+    const { stop_cleanup_pending: _p, ...metadata } = vmRow.metadata;
+    vmRow = { ...vmRow, metadata: { ...metadata, runtime } };
     return vmRow;
   },
   updateComputeVmProviderObservation: async () => vmRow,
@@ -54,6 +66,13 @@ jest.mock("./provider", () => ({
     if (bootDiskDeleteError) throw bootDiskDeleteError;
   },
   releaseProviderComputePublicAddress: async () => undefined,
+  inspectProviderComputeVm: async () => {
+    const status = observedStatuses.shift() ?? "missing";
+    calls.push(`observed ${status}`);
+    return status === "running"
+      ? { status, instance: { public_ip: "1.2.3.4" } }
+      : { status };
+  },
 }));
 jest.mock("./cloud-home/lifecycle", () => ({
   ...jest.requireActual("./cloud-home/lifecycle"),
@@ -140,7 +159,17 @@ const stopWork = () =>
 beforeEach(() => {
   calls.length = 0;
   bootDiskDeleteError = undefined;
+  observedStatuses = [];
 });
+
+const reconcileWork = () =>
+  handleComputeWork({
+    id: "w",
+    resource_kind: "vm",
+    resource_id: vmRow.id,
+    action: "reconcile",
+    idempotency_key: "scheduled-stop:1",
+  } as any);
 
 describe("stopping a cloud /home VM on Nebius", () => {
   it("saves /home, then deletes the instance and its boot disk, and forgets the disk", async () => {
@@ -210,6 +239,85 @@ describe("stopping a cloud /home VM on Nebius", () => {
     expect(calls).toContain("save /home");
     expect(calls).toContain("provider stop");
     expect(calls).not.toContain("delete boot disk");
+  });
+});
+
+describe("a stop whose boot disk delete failed (the scheduled stop's reconcile path)", () => {
+  it("retries the disk delete, and forgets the disk, before the VM is stopped", async () => {
+    vmRow = nebiusVm();
+    observedStatuses = ["running", "missing"];
+    bootDiskDeleteError = new Error("disk is busy");
+    await expect(reconcileWork()).rejects.toBeInstanceOf(
+      RetryableComputeWorkError,
+    );
+    expect(calls.filter((c) => c === "delete boot disk")).toHaveLength(1);
+    expect(vmRow.state).toBe("stopping");
+    // durable: recorded on the VM, which keeps its disk id
+    expect(vmRow.metadata.stop_cleanup_pending).toMatchObject({
+      provider: "nebius",
+      region: "eu-north1",
+      boot_disk_name: "cocalc-test-vm-1-boot",
+      boot_disk_provider_id: "computedisk-e00boot",
+    });
+    expect(vmRow.metadata.runtime.diskIds.boot).toBe("computedisk-e00boot");
+
+    // the retry (a reconcile again, e.g. after a worker restart): the
+    // provider no longer has the server
+    bootDiskDeleteError = undefined;
+    await reconcileWork().catch(() => undefined); // billing is not set up here
+    expect(calls.filter((c) => c === "delete boot disk")).toHaveLength(2);
+    const secondDelete = calls.lastIndexOf("delete boot disk");
+    const cleared = calls.indexOf("boot disk id cleared");
+    expect(secondDelete).toBeLessThan(cleared);
+    expect(cleared).toBeLessThan(calls.indexOf("state stopped"));
+    expect(vmRow.metadata.runtime.diskIds).toBeUndefined();
+    expect(vmRow.metadata.stop_cleanup_pending).toBeUndefined();
+    expect(vmRow.state).toBe("stopped");
+  });
+
+  it("keeps the VM stopping while the disk delete keeps failing", async () => {
+    vmRow = nebiusVm();
+    observedStatuses = ["running", "missing", "missing"];
+    bootDiskDeleteError = new Error("disk is busy");
+    await expect(reconcileWork()).rejects.toThrow(/boot disk/);
+    await expect(reconcileWork()).rejects.toThrow(/boot disk/);
+    expect(calls).not.toContain("state stopped");
+    expect(vmRow.state).toBe("stopping");
+    expect(vmRow.metadata.stop_cleanup_pending).toBeDefined();
+  });
+
+  it("a start finishes the cleanup before anything is created", async () => {
+    vmRow = nebiusVm();
+    observedStatuses = ["running"];
+    bootDiskDeleteError = new Error("disk is busy");
+    await expect(reconcileWork()).rejects.toThrow(/boot disk/);
+    calls.length = 0;
+    vmRow = { ...vmRow, desired_state: "running", state: "starting" };
+    await expect(
+      handleComputeWork({
+        id: "w",
+        resource_kind: "vm",
+        resource_id: vmRow.id,
+        action: "start",
+        idempotency_key: "start-1",
+      } as any),
+    ).rejects.toThrow(/boot disk/);
+    // nothing else was tried: not even a look at the provider
+    expect(calls).toEqual(["delete boot disk"]);
+    expect(vmRow.metadata.stop_cleanup_pending).toBeDefined();
+  });
+
+  it("a reconcile of a server gone with its disk still recorded stops it fully", async () => {
+    // (a crash after the server's deletion, before the pending cleanup was
+    // recorded)
+    vmRow = nebiusVm({ state: "stopping", public_ip: null });
+    observedStatuses = ["missing"];
+    await reconcileWork().catch(() => undefined);
+    expect(calls).toContain("delete boot disk");
+    expect(calls.indexOf("boot disk id cleared")).toBeLessThan(
+      calls.indexOf("state stopped"),
+    );
+    expect(vmRow.state).toBe("stopped");
   });
 });
 

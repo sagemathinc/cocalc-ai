@@ -74,6 +74,12 @@ export async function insertComputeVm(
     max_active_per_account: number;
     max_active_total: number;
   },
+  /** serialized with the starts in the same quota pool (scheduled-stop.ts
+   * ComputeQuotaAdmission) */
+  quotaAdmission?: {
+    lock_key: string;
+    check: () => Promise<void>;
+  },
 ): Promise<ComputeVmRow> {
   const client = await pool().connect();
   try {
@@ -128,6 +134,14 @@ export async function insertComputeVm(
     );
     if (collision.rowCount) {
       throw new Error(`compute VM name '${row.name}' is already in use`);
+    }
+    if (quotaAdmission) {
+      // last, after this transaction's row locks: a start holds its VM's
+      // row lock while it waits for this one
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        quotaAdmission.lock_key,
+      ]);
+      await quotaAdmission.check();
     }
     const { rows } = await client.query<ComputeVmRow>(
       `INSERT INTO compute_vms (
@@ -468,15 +482,57 @@ export async function updateComputeVmProviderObservation(
   return requireFencedResourceUpdate(rows[0]);
 }
 
+/** The stop of a VM whose stop deletes its boot disk deleted the
+ * instance, but not yet the disk (metadata.stop_cleanup_pending): recorded
+ * with the server's address cleared, in one statement, so a retry never
+ * saves from a dead host and nothing marks the VM stopped, moves or starts
+ * it until the disk is gone (clearComputeVmBootDiskId). */
+export async function markComputeVmStopCleanupPending(
+  id: string,
+  pending: ComputeVmStopCleanupPending,
+): Promise<ComputeVmRow | undefined> {
+  const lease = computeWorkLeaseSql(3);
+  const { rows } = await pool().query<ComputeVmRow>(
+    `${lease.cte} UPDATE compute_vms
+        SET metadata=jsonb_set(COALESCE(metadata, '{}'::jsonb),
+                               '{stop_cleanup_pending}', $2::jsonb, true),
+            public_ip=NULL, public_ssh_port=NULL,
+            updated_at=NOW()
+      WHERE id=$1${lease.clause}
+      RETURNING *`,
+    [id, pending, ...lease.values],
+  );
+  return requireFencedResourceUpdate(rows[0]);
+}
+
+/** What a stop still has to delete (markComputeVmStopCleanupPending). */
+export interface ComputeVmStopCleanupPending {
+  provider: string;
+  region: string;
+  boot_disk_name: string | null;
+  boot_disk_provider_id: string | null;
+  instance_generation: number | null;
+  since: string;
+}
+
+/** The cleanup a stop left (markComputeVmStopCleanupPending), or undefined. */
+export function stopCleanupPending(
+  vm: Pick<ComputeVmRow, "metadata">,
+): ComputeVmStopCleanupPending | undefined {
+  return vm.metadata?.stop_cleanup_pending ?? undefined;
+}
+
 /** Forget the VM's recorded boot disk id (its stop deleted the disk), so
- * the next start creates a new disk instead of attaching a missing one. */
+ * the next start creates a new disk instead of attaching a missing one;
+ * the stop's pending cleanup is done with it. */
 export async function clearComputeVmBootDiskId(
   id: string,
 ): Promise<ComputeVmRow | undefined> {
   const lease = computeWorkLeaseSql(2);
   const { rows } = await pool().query<ComputeVmRow>(
     `${lease.cte} UPDATE compute_vms
-        SET metadata=COALESCE(metadata, '{}'::jsonb) #- '{runtime,diskIds,boot}',
+        SET metadata=(COALESCE(metadata, '{}'::jsonb) #- '{runtime,diskIds,boot}')
+                       - 'stop_cleanup_pending',
             updated_at=NOW()
       WHERE id=$1${lease.clause}
       RETURNING *`,

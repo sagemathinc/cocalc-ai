@@ -190,6 +190,10 @@ jest.mock("@cocalc/server/compute/scheduled-stop", () => ({
     ...ownedVm,
     desired_state: "running",
   }),
+  // the transactional commit (compute/vm-move-start.concurrency.test.ts) as
+  // the plain write it makes
+  commitStoppedVmChange: async ({ vm, updates }: any) =>
+    await (updateComputeVm as any)(vm.id, updates),
 }));
 let cloudHomeConfigured = false;
 jest.mock("@cocalc/server/compute/cloud-home/config", () => ({

@@ -66,9 +66,12 @@ import {
   publicVmFundingStatus,
 } from "@cocalc/server/compute/funding/vm-funding";
 import {
+  commitStoppedVmChange,
   createStopSchedule,
   requestScheduledVmState,
   startStopSchedule,
+  stopCleanupPendingError,
+  type ComputeQuotaAdmission,
 } from "@cocalc/server/compute/scheduled-stop";
 import { prepareCourseVmRestart } from "@cocalc/server/compute/funding/vm-restart";
 import {
@@ -205,6 +208,7 @@ import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import {
   applyNebiusQuotas,
   getNebiusQuotaAllowances,
+  nebiusQuotaLockKey,
   nebiusQuotaRefusal,
 } from "@cocalc/server/compute/providers/nebius-quota-service";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
@@ -747,6 +751,10 @@ const COMPUTE_MACHINE_CATALOGS: Record<
       new_boot_disk_gb?: number;
       exclude_vm_id?: string;
     }): Promise<string | undefined>;
+    /** The lock serializing admissions to quotaRefusal's quota pool in a
+     * region, held from the check to the commit of a start or create, so
+     * two can't both take its last slot. */
+    quotaLockKey?(region: string): string;
   }
 > = {
   gcp: {
@@ -873,6 +881,7 @@ const COMPUTE_MACHINE_CATALOGS: Record<
         unit: allowance.unit,
         description: allowance.description,
       })),
+    quotaLockKey: nebiusQuotaLockKey,
     quotaRefusal: async ({
       region,
       machine,
@@ -1027,6 +1036,46 @@ async function assertComputeMachineQuota(opts: {
     exclude_vm_id: opts.exclude_vm_id,
   });
   if (refusal) throw Object.assign(new Error(refusal), { code: 409 });
+}
+
+/** The quota check again, at the commit of a create, serialized with the
+ * starts and other creates in the same quota pool. */
+function createQuotaAdmission(
+  opts: Parameters<typeof assertComputeMachineQuota>[0],
+): { lock_key: string; check: () => Promise<void> } | undefined {
+  const lockKey = COMPUTE_MACHINE_CATALOGS[opts.provider].quotaLockKey?.(
+    opts.region,
+  );
+  if (!lockKey) return undefined;
+  return {
+    lock_key: lockKey,
+    check: async () => await assertComputeMachineQuota(opts),
+  };
+}
+
+/** The quota check again, at the commit of a start, serialized with the
+ * other starts and creates in the same quota pool (undefined: the provider
+ * has no such pool). */
+function startQuotaAdmission(
+  vm: Pick<ComputeVmRow, "provider" | "region">,
+): ComputeQuotaAdmission | undefined {
+  const lockKey = COMPUTE_MACHINE_CATALOGS[vm.provider].quotaLockKey?.(
+    vm.region,
+  );
+  if (!lockKey) return undefined;
+  return {
+    lock_key: lockKey,
+    check: async (locked) =>
+      await assertComputeMachineQuota({
+        provider: locked.provider,
+        region: locked.region,
+        machine: locked,
+        ...(effectiveVmCapabilities(locked).stoppedVmKeepsBootDisk
+          ? {}
+          : { new_boot_disk_gb: locked.boot_disk_gb }),
+        exclude_vm_id: locked.id,
+      }),
+  };
 }
 
 function volumeAuthorization(opts: {
@@ -1790,6 +1839,12 @@ export async function createVm(
       max_active_per_account: config.max_active_per_account,
       max_active_total: config.max_active_total,
     },
+    createQuotaAdmission({
+      provider,
+      region,
+      machine,
+      new_boot_disk_gb: bootDiskGb,
+    }),
   );
   if (fundingSource || hasCourseVmFunding(vm)) {
     const existingSource = vm.metadata?.billing?.course_funding?.source;
@@ -3183,6 +3238,10 @@ async function requestState(opts: {
     actor_kind: actorKind,
     idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
     prepared_funding: preparedFunding,
+    // checked again at the commit, against the committed machine, and
+    // serialized with the region's other starts
+    quota_admission:
+      opts.desired_state === "running" ? startQuotaAdmission(vm) : undefined,
   });
   return publicVm(next);
 }
@@ -3647,6 +3706,8 @@ async function setVmMachineTypeLocal(opts: {
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   denyCourseVmMutation(vm, "Machine or pricing change");
+  const stopCleanup = stopCleanupPendingError(vm);
+  if (stopCleanup) throw new Error(stopCleanup);
   if (vm.state !== "stopped" || vm.desired_state !== "stopped") {
     throw new Error("stop the VM before changing its machine type");
   }
@@ -3966,39 +4027,50 @@ async function setVmMachineTypeLocal(opts: {
         old_location_cleanup: oldLocationCleanup,
       }
     : baseMetadata;
-  const next = (await updateComputeVm(vm.id, {
-    ...providerReset,
-    ...(moving ? { region, zone: null } : {}),
-    machine_type: machine.machine_type,
-    boot_disk_gb: bootDiskGb,
-    cpu: machine.cpu,
-    ram_gb: machine.ram_gb,
-    gpu_type: machine.gpu_type,
-    gpu_count: machine.gpu_count,
-    provider_spec: {
-      ...machine.provider_spec,
-      operating_system: vm.operating_system,
-      operating_system_version: vm.operating_system_version,
-    },
-    os_license_hourly_price: `${osLicenseHourlyPrice}`,
-    spot_hourly_price: `${spotRate.hourly_cost_usd}`,
-    on_demand_hourly_price: `${onDemandRate.hourly_cost_usd}`,
-    metadata: {
-      ...movedMetadata,
-      machine: { cpu: machine.cpu, ram_gb: machine.ram_gb },
-      billing: {
-        ...vm.metadata?.billing,
-        spot_supported: spotSupported,
-        running_rates: {
-          spot: spotRate,
-          on_demand: onDemandRate,
+  // committed only if no start (or other change) committed since `vm` was
+  // read, with the work deleting what is left where it was
+  const next = await commitStoppedVmChange({
+    vm,
+    work: oldLocationCleanup
+      ? {
+          action: OLD_LOCATION_CLEANUP_ACTION,
+          idempotency_key: `cleanup-old-location:${vm.id}:${normalizeIdempotencyKey(opts.idempotency_key)}`,
+        }
+      : undefined,
+    updates: {
+      ...providerReset,
+      ...(moving ? { region, zone: null } : {}),
+      machine_type: machine.machine_type,
+      boot_disk_gb: bootDiskGb,
+      cpu: machine.cpu,
+      ram_gb: machine.ram_gb,
+      gpu_type: machine.gpu_type,
+      gpu_count: machine.gpu_count,
+      provider_spec: {
+        ...machine.provider_spec,
+        operating_system: vm.operating_system,
+        operating_system_version: vm.operating_system_version,
+      },
+      os_license_hourly_price: `${osLicenseHourlyPrice}`,
+      spot_hourly_price: `${spotRate.hourly_cost_usd}`,
+      on_demand_hourly_price: `${onDemandRate.hourly_cost_usd}`,
+      metadata: {
+        ...movedMetadata,
+        machine: { cpu: machine.cpu, ram_gb: machine.ram_gb },
+        billing: {
+          ...vm.metadata?.billing,
+          spot_supported: spotSupported,
+          running_rates: {
+            spot: spotRate,
+            on_demand: onDemandRate,
+          },
+          stopped_rate: stoppedRate,
+          // a cap from the previous machine no longer matches the Spot rate
+          nebius_spot: nebiusSpot,
         },
-        stopped_rate: stoppedRate,
-        // a cap from the previous machine no longer matches the Spot rate
-        nebius_spot: nebiusSpot,
       },
     },
-  }))!;
+  });
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
@@ -4018,13 +4090,6 @@ async function setVmMachineTypeLocal(opts: {
       hourly_cost_usd: selectedRate.hourly_cost_usd,
     },
   });
-  if (oldLocationCleanup) {
-    await enqueueComputeWork({
-      resource_id: vm.id,
-      action: OLD_LOCATION_CLEANUP_ACTION,
-      idempotency_key: `cleanup-old-location:${vm.id}:${normalizeIdempotencyKey(opts.idempotency_key)}`,
-    });
-  }
   return await publicVm(next);
 }
 

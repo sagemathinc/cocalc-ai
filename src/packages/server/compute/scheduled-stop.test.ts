@@ -120,8 +120,8 @@ describe("durable scheduled stops", () => {
     deadline: Date | null = new Date(Date.now() - 60000),
   ) {
     const { rows } = await getPool().query<ComputeVmRow>(
-      `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,funding_mode,state,desired_state,stop_at,stop_after_minutes,stop_generation,boot_disk_id)
-       VALUES ($1::uuid,$2,$3,'timer-test',$1::uuid::text || '.example',2,'account-prepaid','ready','running',$4,360,1,'retained-disk') RETURNING *`,
+      `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,funding_mode,state,desired_state,stop_at,stop_after_minutes,stop_generation,boot_disk_id,provider,region)
+       VALUES ($1::uuid,$2,$3,'timer-test',$1::uuid::text || '.example',2,'account-prepaid','ready','running',$4,360,1,'retained-disk','gcp','us-central1') RETURNING *`,
       [randomUUID(), randomUUID(), bay, deadline],
     );
     return rows[0];

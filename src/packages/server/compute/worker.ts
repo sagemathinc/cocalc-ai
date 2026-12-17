@@ -47,6 +47,9 @@ import {
   setComputeVmProvisionFailures,
   clearComputeVmBootDiskId,
   clearComputeVmOldLocationCleanup,
+  markComputeVmStopCleanupPending,
+  stopCleanupPending,
+  type ComputeVmStopCleanupPending,
   updateComputeVmEgressMetadata,
   updateComputeVm,
 } from "./db";
@@ -1489,6 +1492,7 @@ export class RetryableComputeWorkError extends Error {
       | "provisioning"
       | "recovering"
       | "ready"
+      | "stopping"
       | null = "recovering",
   ) {
     super(message);
@@ -3401,36 +3405,77 @@ async function cloudHomeStopNotDone(
  * the instance is gone its address is cleared, so a retry does not try to
  * save /home from a server that no longer exists. */
 async function deleteInstanceAndBootDiskForStop(vm: ComputeVmRow) {
-  const retry = (err: unknown, what: string) =>
-    new RetryableComputeWorkError(
-      `${what}: ${(err as Error)?.message ?? err}`,
-      new Date(Date.now() + 2 * 60_000),
-    );
   try {
     await observeVmPhase(vm, "provider_delete_instance_for_stop", async () =>
       detachNebiusComputeVmForIntentionalStop(vm),
     );
   } catch (err) {
-    throw retry(err, "Deleting the server failed; the stop will be retried");
+    throw new RetryableComputeWorkError(
+      `Deleting the server failed; the stop will be retried: ${(err as Error)?.message ?? err}`,
+      new Date(Date.now() + 2 * 60_000),
+    );
   }
   // the server is gone: recorded first (in the instance row, so a crash
   // before the address is cleared doesn't make a retry try to save /home
   // from a dead host: the plan then sees a known-gone server), then the
-  // address and the instance's hold on its volumes
+  // address with the disk still to delete (durable: every later stop,
+  // reconcile, start or move finishes or waits for it), and the instance's
+  // hold on its volumes
   await updateComputeInstance(vm, { stopped: true });
-  if (vm.public_ip) await updateComputeVm(vm.id, { public_ip: null });
+  const pending: ComputeVmStopCleanupPending = {
+    provider: vm.provider,
+    region: vm.region,
+    boot_disk_name: vm.boot_disk_id ?? null,
+    boot_disk_provider_id: vm.metadata?.runtime?.diskIds?.boot
+      ? `${vm.metadata.runtime.diskIds.boot}`
+      : null,
+    instance_generation: vm.instance_generation ?? null,
+    since: new Date().toISOString(),
+  };
+  vm = (await markComputeVmStopCleanupPending(vm.id, pending)) ?? vm;
   if (cloudHomeEnabled(vm)) await cloudHomeInstanceGone(vm);
+  await finishStopCleanup(vm);
+}
+
+/** Delete the boot disk a stop left (its instance is already deleted), then
+ * forget it and the pending cleanup together. A failure leaves both, and the
+ * VM "stopping" (never stopped), retried. The disk is deleted where it was
+ * (a VM can't move while this is pending). */
+async function finishStopCleanup(vm: ComputeVmRow): Promise<ComputeVmRow> {
+  const pending = stopCleanupPending(vm);
+  const target: ComputeVmRow = pending
+    ? {
+        ...vm,
+        provider: pending.provider as ComputeVmRow["provider"],
+        region: pending.region,
+        boot_disk_id: pending.boot_disk_name ?? vm.boot_disk_id,
+        metadata: {
+          ...(vm.metadata ?? {}),
+          runtime: {
+            ...(vm.metadata?.runtime ?? {}),
+            diskIds: {
+              ...(vm.metadata?.runtime?.diskIds ?? {}),
+              ...(pending.boot_disk_provider_id
+                ? { boot: pending.boot_disk_provider_id }
+                : {}),
+            },
+          },
+        },
+      }
+    : vm;
   try {
-    await observeVmPhase(vm, "provider_delete_boot_disk_for_stop", async () =>
-      deleteProviderComputeBootDisk(vm),
+    await observeVmPhase(target, "provider_delete_boot_disk_for_stop", () =>
+      deleteProviderComputeBootDisk(target),
     );
   } catch (err) {
-    throw retry(
-      err,
-      "Deleting the server's boot disk failed; the stop will be retried",
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
+    throw new RetryableComputeWorkError(
+      `Deleting the server's boot disk failed; the stop will be retried: ${(err as Error)?.message ?? err}`,
+      new Date(Date.now() + 2 * 60_000),
+      "stopping",
     );
   }
-  await clearComputeVmBootDiskId(vm.id);
+  return (await clearComputeVmBootDiskId(vm.id)) ?? vm;
 }
 
 /** The VM as it was where it moved from, for deleting what is left there
@@ -3875,6 +3920,16 @@ async function reconcile(vm: ComputeVmRow) {
     if (providerStopIncomplete(observed.instance)) {
       return await retryIncompleteStop(vm);
     }
+    if (
+      observed.status === "missing" &&
+      stopDeletesKeptBootDisk(vm) &&
+      vm.state !== "stopped" &&
+      (stopCleanupPending(vm) || vm.metadata?.runtime?.diskIds?.boot)
+    ) {
+      // the server is gone, but a disk its stop (or a start given up on)
+      // must delete may be left: only a finished stop marks it stopped
+      return await stop(vm);
+    }
     if (incompleteStopAttempts(vm)) {
       await updateComputeVmProviderObservation(vm.id, {
         incomplete_stop_attempts: 0,
@@ -4123,6 +4178,16 @@ export async function stopForNebiusSpotPrice(
   });
 }
 
+/** Work that finishes a stop's pending cleanup first (stopCleanupPending). */
+const STOP_CLEANUP_FIRST = new Set([
+  "provision",
+  "start",
+  "stop",
+  "reconcile",
+  "delete",
+  "probe_spot",
+]);
+
 export async function handleComputeWork(row: ComputeWorkRow) {
   if (row.resource_kind === "volume") {
     let volume = await getComputeVolumeById(row.resource_id);
@@ -4174,8 +4239,15 @@ export async function handleComputeWork(row: ComputeWorkRow) {
         );
     }
   }
-  const vm = await getComputeVmById(row.resource_id);
+  let vm = await getComputeVmById(row.resource_id);
   if (!isComputeVmV2(vm)) return;
+  if (stopCleanupPending(vm) && STOP_CLEANUP_FIRST.has(row.action)) {
+    // a stop deleted the server but not its boot disk: that disk is deleted
+    // before anything else happens to the VM (a start would create one of
+    // the same name; a stop or reconcile would mark it stopped with a
+    // billed disk left)
+    vm = await finishStopCleanup(vm);
+  }
   if (
     row.payload?.funding_epoch &&
     row.payload.funding_epoch !==
