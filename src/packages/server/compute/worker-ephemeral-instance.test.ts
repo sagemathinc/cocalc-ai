@@ -36,6 +36,14 @@ jest.mock("@cocalc/util/compute-vm-providers", () => {
       ...actual.getManagedComputeProviderCapabilities(id),
       ...mockCapabilities,
     }),
+    effectiveVmCapabilities: (vm: any) =>
+      actual.applyVmCapabilityOverrides(
+        {
+          ...actual.getManagedComputeProviderCapabilities(vm.provider),
+          ...mockCapabilities,
+        },
+        vm,
+      ),
   };
 });
 jest.mock("@cocalc/database/settings/server-settings", () => ({

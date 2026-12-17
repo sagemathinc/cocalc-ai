@@ -3,7 +3,10 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
+import {
+  effectiveVmCapabilities,
+  getManagedComputeProviderCapabilities,
+} from "@cocalc/util/compute-vm-providers";
 import { nebiusSpotPriceStopMessage } from "@cocalc/util/nebius-spot-pricing";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -42,6 +45,7 @@ import {
   updateComputeInstance,
   updateComputeVmProviderObservation,
   setComputeVmProvisionFailures,
+  clearComputeVmBootDiskId,
   updateComputeVmEgressMetadata,
   updateComputeVm,
 } from "./db";
@@ -84,6 +88,7 @@ import {
   providerComputeSshPort,
   managedVmHostIdentityIsEphemeral,
   sshPortArgs,
+  deleteProviderComputeBootDisk,
   deleteProviderComputeVm,
   detachNebiusComputeVmForIntentionalStop,
   ensureProviderComputeVolume,
@@ -103,6 +108,7 @@ import {
   setProviderComputeMachineType,
   setProviderComputePricing,
   startProviderComputeVm,
+  stopDeletesKeptBootDisk,
   stopProviderComputeVm,
   stopOrphanProviderComputeInstance,
 } from "./provider";
@@ -1118,9 +1124,11 @@ export async function reconcileComputeProviderInventory() {
     ),
   );
   const expectedDisks = new Set([
-    ...vms.map(({ provider, boot_disk_id }) =>
-      providerKey(provider, boot_disk_id),
-    ),
+    // a stopped VM whose stop deletes the boot disk its provider would keep
+    // (a cloud /home VM on Nebius) has none: one there is a leak
+    ...vms
+      .filter((vm) => !stoppedVmHasNoBootDisk(vm))
+      .map(({ provider, boot_disk_id }) => providerKey(provider, boot_disk_id)),
     ...volumes.map(({ provider, provider_disk_id }) =>
       providerKey(provider, provider_disk_id),
     ),
@@ -1435,6 +1443,21 @@ export function providerComputeInstanceIsExpected(
         (!!instance.name &&
           `${vm.metadata?.provider_instance_name ?? vm.provider_instance_id}` ===
             instance.name)),
+  );
+}
+
+/** A VM that is stopped (and meant to be) whose stop deleted the boot disk
+ * its provider's stops keep (stopDeletesKeptBootDisk). */
+export function stoppedVmHasNoBootDisk(
+  vm: Pick<
+    ComputeVmRow,
+    "provider" | "home_volume_id" | "metadata" | "state" | "desired_state"
+  >,
+): boolean {
+  return (
+    vm.state === "stopped" &&
+    vm.desired_state === "stopped" &&
+    stopDeletesKeptBootDisk(vm)
   );
 }
 
@@ -2792,11 +2815,12 @@ async function start(vm: ComputeVmRow) {
 
 /** The user-facing reason a VM could not start for lack of capacity. */
 export function noCapacityMessage(
-  vm: Pick<ComputeVmRow, "provider" | "region">,
+  vm: Pick<ComputeVmRow, "provider" | "region"> &
+    Partial<Pick<ComputeVmRow, "home_volume_id" | "metadata">>,
   err: Error,
 ): string {
   const anyMachine =
-    getManagedComputeProviderCapabilities(vm.provider).stoppedMachineChange ===
+    effectiveVmCapabilities(vm).stoppedMachineChange ===
     "any-machine-in-region";
   return `${err.message}. Start it again later${
     anyMachine ? `, or choose another machine type in ${vm.region}` : ""
@@ -3004,14 +3028,19 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
       );
     }
   }
-  await observeVmPhase(vm, "provider_stop", async () =>
-    stopProviderComputeVm(vm),
-  );
-  if (cloudHomeEnabled(vm)) await cloudHomeInstanceGone(vm.id);
+  const deletesBootDisk = stopDeletesKeptBootDisk(vm);
+  if (deletesBootDisk) {
+    await deleteInstanceAndBootDiskForStop(vm);
+  } else {
+    await observeVmPhase(vm, "provider_stop", async () =>
+      stopProviderComputeVm(vm),
+    );
+    if (cloudHomeEnabled(vm)) await cloudHomeInstanceGone(vm.id);
+  }
   const current = await getComputeVmById(vm.id);
   if (!current) return;
   const transition = computePostStopTransition(current.desired_state);
-  if (current.desired_state !== "running") {
+  if (current.desired_state !== "running" && !deletesBootDisk) {
     await observeVmPhase(current, "provider_detach_for_stop", async () =>
       detachNebiusComputeVmForIntentionalStop(current),
     );
@@ -3048,6 +3077,43 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
       idempotency_key: `resume-after-stop:${vm.id}:${current.updated_at.toISOString()}`,
     });
   }
+}
+
+/** The stop of a VM whose provider keeps stopped VMs' boot disks, but
+ * which must keep nothing (a cloud /home VM on Nebius; /home is already
+ * saved): delete the instance (no graceful stop first: nothing on it is
+ * kept), then its boot disk, then forget the disk's id so the next start
+ * creates a new one. Whatever fails leaves the stop pending and retried,
+ * never a VM marked stopped with a disk left: the next start would not
+ * reuse it, but it would be billed, and nothing else would delete it. Once
+ * the instance is gone its address is cleared, so a retry does not try to
+ * save /home from a server that no longer exists. */
+async function deleteInstanceAndBootDiskForStop(vm: ComputeVmRow) {
+  const retry = (err: unknown, what: string) =>
+    new RetryableComputeWorkError(
+      `${what}: ${(err as Error)?.message ?? err}`,
+      new Date(Date.now() + 2 * 60_000),
+    );
+  try {
+    await observeVmPhase(vm, "provider_delete_instance_for_stop", async () =>
+      detachNebiusComputeVmForIntentionalStop(vm),
+    );
+  } catch (err) {
+    throw retry(err, "Deleting the server failed; the stop will be retried");
+  }
+  if (cloudHomeEnabled(vm)) await cloudHomeInstanceGone(vm.id);
+  if (vm.public_ip) await updateComputeVm(vm.id, { public_ip: null });
+  try {
+    await observeVmPhase(vm, "provider_delete_boot_disk_for_stop", async () =>
+      deleteProviderComputeBootDisk(vm),
+    );
+  } catch (err) {
+    throw retry(
+      err,
+      "Deleting the server's boot disk failed; the stop will be retried",
+    );
+  }
+  await clearComputeVmBootDiskId(vm.id);
 }
 
 async function remove(vm: ComputeVmRow) {

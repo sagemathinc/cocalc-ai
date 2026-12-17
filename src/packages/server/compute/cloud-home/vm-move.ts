@@ -11,18 +11,21 @@ import type { getComputeVmConfig } from "@cocalc/server/compute/config";
 import { managedComputeVmProviderName } from "@cocalc/server/compute/resource-names";
 import type { ComputeVmRow } from "@cocalc/server/compute/types";
 import {
+  effectiveVmCapabilities,
   getManagedComputeProviderCapabilities,
   type ManagedComputeProviderId,
 } from "@cocalc/util/compute-vm-providers";
 
-/** Providers whose VMs can keep /home in cloud storage: their stop keeps
- * nothing (a new server and address each start), the hub's static
- * sb-cloud binary runs on their image, and their bootstrap makes sshd read
- * keys only from outside /home. GCP (whose stopped VMs keep their disk, and
- * whose egress is expensive) is not one yet. */
+/** Providers whose VMs can keep /home in cloud storage: a cloud /home
+ * VM's stop keeps nothing there (a new server, boot disk and address each
+ * start; on Nebius the stop deletes the boot disk its other VMs keep), the
+ * hub's static sb-cloud binary runs on their image, and their bootstrap
+ * makes sshd read keys only from outside /home. GCP (whose egress is
+ * expensive) is not one yet. */
 export const CLOUD_HOME_PROVIDERS: ManagedComputeProviderId[] = [
   "runpod",
   "hyperstack",
+  "nebius",
 ];
 
 /** A stopped VM may move to another region of its provider only when
@@ -36,7 +39,7 @@ export function stoppedVmMayMoveRegion(
     !vm.home_volume_id &&
     vm.metadata?.cloud_home === true &&
     CLOUD_HOME_PROVIDERS.includes(vm.provider) &&
-    !getManagedComputeProviderCapabilities(vm.provider).stoppedVmKeepsBootDisk
+    !effectiveVmCapabilities(vm).stoppedVmKeepsBootDisk
   );
 }
 

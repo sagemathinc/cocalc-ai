@@ -37,6 +37,14 @@ jest.mock("@cocalc/util/compute-vm-providers", () => {
       ...actual.getManagedComputeProviderCapabilities(id),
       ...capabilityOverrides,
     }),
+    effectiveVmCapabilities: (vm: any) =>
+      actual.applyVmCapabilityOverrides(
+        {
+          ...actual.getManagedComputeProviderCapabilities(vm.provider),
+          ...capabilityOverrides,
+        },
+        vm,
+      ),
   };
 });
 jest.mock("@cocalc/util/consts/nebius-spot", () => ({
@@ -169,6 +177,16 @@ jest.mock("@cocalc/server/compute/scheduled-stop", () => ({
     ...ownedVm,
     desired_state: "running",
   }),
+}));
+let cloudHomeConfigured = false;
+jest.mock("@cocalc/server/compute/cloud-home/config", () => ({
+  ...jest.requireActual("@cocalc/server/compute/cloud-home/config"),
+  getCloudHomeConfig: async () =>
+    cloudHomeConfigured ? { bucket: "test" } : undefined,
+}));
+jest.mock("node:fs/promises", () => ({
+  ...jest.requireActual("node:fs/promises"),
+  access: async () => undefined,
 }));
 jest.mock("@cocalc/server/compute/volume-db", () => ({
   ...jest.requireActual("@cocalc/server/compute/volume-db"),
@@ -655,7 +673,7 @@ describe("compute API provider change modes", () => {
 });
 
 describe("a stopped VM moving to another region", () => {
-  it("is allowed only for cloud /home on a provider whose stop keeps nothing", () => {
+  it("is allowed only for cloud /home on a cloud /home provider", () => {
     const cloud = { cloud_home: true, temporary_home: true };
     expect(
       stoppedVmMayMoveRegion({
@@ -680,13 +698,114 @@ describe("a stopped VM moving to another region", () => {
         metadata: { temporary_home: true },
       } as any),
     ).toBe(false);
-    // not a cloud /home provider (and its stopped VMs keep a boot disk)
+    // Nebius keeps other stopped VMs' boot disks, but not a cloud /home
+    // VM's: it moves like the others
     expect(
       stoppedVmMayMoveRegion({
         provider: "nebius",
         home_volume_id: null,
         metadata: cloud,
       } as any),
+    ).toBe(true);
+    // ...unlike a Nebius VM whose /home is on its kept boot disk
+    expect(
+      stoppedVmMayMoveRegion({
+        provider: "nebius",
+        home_volume_id: null,
+        metadata: {},
+      } as any),
     ).toBe(false);
+    // not a cloud /home provider
+    expect(
+      stoppedVmMayMoveRegion({
+        provider: "gcp",
+        home_volume_id: null,
+        metadata: cloud,
+      } as any),
+    ).toBe(false);
+  });
+});
+
+describe("a cloud /home VM on Nebius", () => {
+  beforeEach(() => {
+    insertComputeVm.mockClear();
+    updateComputeVm.mockClear();
+    cloudHomeConfigured = true;
+  });
+  afterEach(() => {
+    cloudHomeConfigured = false;
+  });
+
+  it("is created with a generous boot disk, and costs nothing when stopped", async () => {
+    await expect(
+      createVm(createRequest({ pricing_model: "on_demand", cloud_home: true })),
+    ).rejects.toThrow(STOP);
+    const row = (insertComputeVm.mock.calls[0] as any)[0];
+    expect(row.boot_disk_gb).toBe(100);
+    expect(row.metadata).toMatchObject({ cloud_home: true });
+    expect(Number(row.metadata.billing.stopped_rate.hourly_cost_usd)).toBe(0);
+  });
+
+  it("keeps an explicit boot disk size", async () => {
+    await expect(
+      createVm(
+        createRequest({
+          pricing_model: "on_demand",
+          cloud_home: true,
+          boot_disk_gb: 60,
+        }),
+      ),
+    ).rejects.toThrow(STOP);
+    expect((insertComputeVm.mock.calls[0] as any)[0].boot_disk_gb).toBe(60);
+  });
+
+  it("(control) a Nebius VM with /home on its boot disk bills it when stopped", async () => {
+    await expect(
+      createVm(createRequest({ pricing_model: "on_demand", boot_disk_gb: 60 })),
+    ).rejects.toThrow(STOP);
+    const row = (insertComputeVm.mock.calls[0] as any)[0];
+    expect(row.metadata.cloud_home).toBeUndefined();
+    expect(
+      Number(row.metadata.billing.stopped_rate.hourly_cost_usd),
+    ).toBeCloseTo(0.011, 6);
+  });
+
+  it("a start may choose the boot disk size (repriced first)", async () => {
+    ownedVm = stoppedVm({
+      metadata: {
+        ...stoppedVm().metadata,
+        cloud_home: true,
+        temporary_home: true,
+      },
+    });
+    await expect(
+      startVm({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        boot_disk_gb: 300,
+        idempotency_key: "start-disk",
+      } as any),
+    ).rejects.toThrow(STOP);
+    const patch = (updateComputeVm.mock.calls[0] as any)[1];
+    expect(patch.boot_disk_gb).toBe(300);
+    expect(Number(patch.metadata.billing.stopped_rate.hourly_cost_usd)).toBe(0);
+  });
+
+  it("(control) a start without a size, or with the same size, changes nothing", async () => {
+    ownedVm = stoppedVm({
+      metadata: { ...stoppedVm().metadata, cloud_home: true },
+    });
+    await startVm({
+      account_id: ACCOUNT,
+      id_or_name: ownedVm.id,
+      boot_disk_gb: 100,
+      idempotency_key: "start-same",
+    } as any);
+    await startVm({
+      account_id: ACCOUNT,
+      id_or_name: ownedVm.id,
+      idempotency_key: "start-plain",
+    } as any);
+    expect(updateComputeVm).not.toHaveBeenCalled();
   });
 });

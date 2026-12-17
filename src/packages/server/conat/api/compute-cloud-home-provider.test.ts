@@ -49,6 +49,45 @@ jest.mock("@cocalc/server/compute/providers/runpod-catalog", () => ({
     },
   ],
 }));
+const nebiusMachines = [
+  {
+    name: "1gpu-16vcpu-200gb",
+    platform: "gpu-h100-sxm",
+    platform_label: "H100",
+    regions: ["eu-north1"],
+    vcpus: 16,
+    memory_gib: 200,
+    gpus: 1,
+    gpu_label: "H100",
+  },
+  {
+    name: "1gpu-16vcpu-200gb",
+    platform: "gpu-h200-sxm",
+    platform_label: "H200",
+    regions: ["eu-north1"],
+    vcpus: 16,
+    memory_gib: 200,
+    gpus: 1,
+    gpu_label: "H200",
+  },
+  {
+    name: "8vcpu-32gb",
+    platform: "cpu-d3",
+    platform_label: "CPU",
+    regions: ["eu-north1"],
+    vcpus: 8,
+    memory_gib: 32,
+    gpus: 0,
+  },
+];
+jest.mock("@cocalc/server/cloud/providers", () => ({
+  ...jest.requireActual("@cocalc/server/cloud/providers"),
+  loadNebiusInstanceTypes: async () => nebiusMachines,
+}));
+jest.mock("@cocalc/server/cloud/host-util", () => ({
+  ...jest.requireActual("@cocalc/server/cloud/host-util"),
+  getNebiusMinimumBootDiskGb: async () => 40,
+}));
 jest.mock("@cocalc/server/compute/cloud-home/config", () => ({
   ...jest.requireActual("@cocalc/server/compute/cloud-home/config"),
   getCloudHomeConfig: async () =>
@@ -92,7 +131,13 @@ jest.mock("@cocalc/database/pool", () => ({
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
   estimateDedicatedHostRate: async (input: any) => {
-    const usd = input.provider === "hyperstack" ? "1.100000" : "0.440000";
+    // the boot disk is priced too: a larger one costs more while running
+    const usd =
+      input.provider === "nebius"
+        ? (2 + Number(input.disk_gb ?? 0) / 1000).toFixed(6)
+        : input.provider === "hyperstack"
+          ? "1.100000"
+          : "0.440000";
     return {
       hourly_cost_usd: usd,
       pricing_snapshot: {
@@ -350,12 +395,15 @@ describe("a stopped cloud /home VM moving to another provider", () => {
 
   it("is refused to or from a provider without cloud /home", async () => {
     ownedVm = stoppedVm();
-    for (const provider of ["gcp", "nebius"]) {
-      await expect(
-        setVmMachineType(request({ provider, region: "us-east1" })),
-      ).rejects.toThrow(/cloud \/home isn't available for (GCP|Nebius) VMs/);
-    }
-    ownedVm = stoppedVm({ provider: "nebius", region: "eu-north1" });
+    await expect(
+      setVmMachineType(request({ provider: "gcp", region: "us-east1" })),
+    ).rejects.toThrow(/cloud \/home isn't available for GCP VMs/);
+    // a Nebius VM whose /home is on its kept boot disk
+    ownedVm = stoppedVm({
+      provider: "nebius",
+      region: "eu-north1",
+      metadata: { provider_instance_name: "cocalc-test-vm-1" },
+    });
     await expect(setVmMachineType(request())).rejects.toThrow(
       "only a VM whose /home is in cloud storage can move to another provider",
     );
@@ -403,5 +451,202 @@ describe("a stopped cloud /home VM moving to another provider", () => {
     expect(patch.boot_disk_id).toBeUndefined();
     expect(patch.metadata.runtime).toEqual(ownedVm.metadata.runtime);
     expect(admission).not.toHaveBeenCalled();
+  });
+});
+
+describe("a stopped cloud /home VM moving into and out of Nebius", () => {
+  beforeEach(() => {
+    updateComputeVm.mockClear();
+    appendComputeEvent.mockClear();
+    cloudHomeConfigured = true;
+  });
+
+  const nebiusVm = (overrides: any = {}) =>
+    stoppedVm({
+      provider: "nebius",
+      region: "eu-north1",
+      machine_type: "1gpu-16vcpu-200gb",
+      provider_spec: {
+        platform: "gpu-h100-sxm",
+        platform_label: "H100",
+        allowed_for_preemptibles: true,
+      },
+      gpu_type: "H100",
+      boot_disk_gb: 100,
+      provider_instance_id: "computeinstance-e00abc",
+      metadata: {
+        ...stoppedVm().metadata,
+        runtime: {
+          diskIds: { boot: "computedisk-e00old" },
+          spot_pricing_policy_id: "policy-1",
+        },
+        billing: {
+          funding_mode: "account-prepaid",
+          enforcement: { state: "ok" },
+          nebius_spot: { max_price_per_gpu_hour: "2.000000" },
+        },
+      },
+      ...overrides,
+    });
+
+  it("RunPod -> Nebius: a provisional instance id, the chosen platform, a generous boot disk", async () => {
+    ownedVm = stoppedVm();
+    await expect(
+      setVmMachineType(
+        request({
+          provider: "nebius",
+          region: "eu-north1",
+          machine_type: "1gpu-16vcpu-200gb",
+          provider_platform: "gpu-h200-sxm",
+        }),
+      ),
+    ).rejects.toThrow(STOP);
+    const patch = (updateComputeVm.mock.calls[0] as any)[1];
+    expect(patch).toMatchObject({
+      provider: "nebius",
+      region: "eu-north1",
+      machine_type: "1gpu-16vcpu-200gb",
+      gpu_count: 1,
+      // RunPod's container disk was the machine's: Nebius gets the default
+      boot_disk_gb: 100,
+      provider_spec: { platform: "gpu-h200-sxm" },
+      public_address_id: null,
+    });
+    expect(patch.provider_spec.runpod).toBeUndefined();
+    // provisional until Nebius assigns an id (providerInstanceIdIsProvisional)
+    expect(patch.provider_instance_id).toBe(
+      patch.metadata.provider_instance_name,
+    );
+    expect(patch.metadata.runtime).toBeUndefined();
+    // the stopped VM keeps no boot disk: it costs nothing as a VM
+    expect(Number(patch.metadata.billing.stopped_rate.hourly_cost_usd)).toBe(0);
+  });
+
+  it("an ambiguous Nebius preset needs its platform", async () => {
+    ownedVm = stoppedVm();
+    await expect(
+      setVmMachineType(
+        request({
+          provider: "nebius",
+          region: "eu-north1",
+          machine_type: "1gpu-16vcpu-200gb",
+        }),
+      ),
+    ).rejects.toThrow("specify its provider platform");
+  });
+
+  it("Nebius -> Hyperstack: nothing of Nebius is kept", async () => {
+    ownedVm = nebiusVm();
+    await expect(setVmMachineType(request())).rejects.toThrow(STOP);
+    const patch = (updateComputeVm.mock.calls[0] as any)[1];
+    expect(patch).toMatchObject({
+      provider: "hyperstack",
+      region: "CANADA-1",
+      boot_disk_gb: 100,
+    });
+    expect(patch.provider_spec.platform).toBeUndefined();
+    expect(patch.provider_spec.platform_label).toBeUndefined();
+    expect(patch.provider_instance_id).not.toBe("computeinstance-e00abc");
+    // the boot disk id and Spot policy were in the runtime
+    expect(patch.metadata.runtime).toBeUndefined();
+    expect(patch.metadata.billing.nebius_spot).toBeUndefined();
+  });
+
+  it("within Nebius: any GPU configuration, platform and size", async () => {
+    ownedVm = nebiusVm();
+    await expect(
+      setVmMachineType(
+        request({
+          provider: undefined,
+          region: undefined,
+          machine_type: "8vcpu-32gb",
+          boot_disk_gb: 250,
+        }),
+      ),
+    ).rejects.toThrow(STOP);
+    const patch = (updateComputeVm.mock.calls[0] as any)[1];
+    expect(patch).toMatchObject({
+      machine_type: "8vcpu-32gb",
+      gpu_count: 0,
+      boot_disk_gb: 250,
+      provider_spec: { platform: "cpu-d3" },
+    });
+    // the running rate includes the larger disk
+    expect(
+      Number(patch.metadata.billing.running_rates.on_demand.hourly_cost_usd),
+    ).toBeCloseTo(2.25, 6);
+    expect(Number(patch.metadata.billing.stopped_rate.hourly_cost_usd)).toBe(0);
+  });
+
+  it("only the same machine with another boot disk size is a change", async () => {
+    ownedVm = nebiusVm();
+    await expect(
+      setVmMachineType(
+        request({
+          provider: undefined,
+          region: undefined,
+          machine_type: "1gpu-16vcpu-200gb",
+          boot_disk_gb: 60,
+        }),
+      ),
+    ).rejects.toThrow(STOP);
+    expect((updateComputeVm.mock.calls[0] as any)[1]).toMatchObject({
+      boot_disk_gb: 60,
+      provider_spec: { platform: "gpu-h100-sxm" },
+    });
+  });
+
+  it("validates the boot disk size", async () => {
+    ownedVm = nebiusVm();
+    for (const boot_disk_gb of [10, 5000, 40.5]) {
+      await expect(
+        setVmMachineType(
+          request({
+            provider: undefined,
+            region: undefined,
+            machine_type: "1gpu-16vcpu-200gb",
+            boot_disk_gb,
+          }),
+        ),
+      ).rejects.toThrow("boot_disk_gb must be an integer from 40 to 1000");
+    }
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("(control) a Nebius VM with /home on its kept boot disk: same GPU, no size change", async () => {
+    ownedVm = nebiusVm({
+      metadata: { ...nebiusVm().metadata, cloud_home: undefined },
+    });
+    await expect(
+      setVmMachineType(
+        request({
+          provider: undefined,
+          region: undefined,
+          machine_type: "8vcpu-32gb",
+        }),
+      ),
+      // it stays on its platform, as before
+    ).rejects.toThrow("machine '8vcpu-32gb' is not available in eu-north1");
+    await expect(
+      setVmMachineType(
+        request({
+          provider: undefined,
+          region: undefined,
+          machine_type: "1gpu-16vcpu-200gb",
+          boot_disk_gb: 200,
+        }),
+      ),
+    ).rejects.toThrow("boot disk size can't be changed");
+    await expect(
+      setVmMachineType(
+        request({
+          provider: undefined,
+          region: undefined,
+          machine_type: "1gpu-16vcpu-200gb",
+          provider_platform: "gpu-h200-sxm",
+        }),
+      ),
+    ).rejects.toThrow("can choose its provider platform");
+    expect(updateComputeVm).not.toHaveBeenCalled();
   });
 });

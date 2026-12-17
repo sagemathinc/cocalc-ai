@@ -478,6 +478,105 @@ describe("NebiusProvider", () => {
     });
   });
 
+  describe("a fresh boot disk (a cloud /home VM)", () => {
+    const creds = {
+      parentId: "project-1",
+      serviceAccountId: "svc-1",
+      publicKeyId: "pub-1",
+      privateKeyPem: "key",
+      sshPublicKey: "ssh-ed25519 AAAA",
+      subnetId: "subnet-1",
+    };
+    const freshSpec = (fresh = true) =>
+      buildSpec({
+        metadata: {
+          machine_type: "spot-enabled-machine",
+          platform: "spot-platform",
+          source_image: "image-1",
+          storage_mode: "boot-only",
+          boot_disk_name: "vm-1-boot",
+          ...(fresh ? { fresh_boot_disk: true } : {}),
+        },
+      });
+    const leftover = (attachedTo = "") => {
+      disksListMock.mockResolvedValue({
+        items: [{ metadata: { id: "left-disk", name: "vm-1-boot" } }],
+        nextPageToken: "",
+      });
+      disksGetMock.mockResolvedValue({
+        metadata: { id: "left-disk", name: "vm-1-boot" },
+        status: { readWriteAttachment: attachedTo },
+      });
+    };
+
+    it("deletes a leftover disk of its name, then creates a new one", async () => {
+      leftover();
+      const runtime = await new NebiusProvider().createHost(freshSpec(), creds);
+      expect(disksDeleteMock).toHaveBeenCalledTimes(1);
+      expect(disksDeleteMock.mock.calls[0][0].id).toBe("left-disk");
+      expect(disksCreateMock).toHaveBeenCalledTimes(1);
+      expect(disksDeleteMock.mock.invocationCallOrder[0]).toBeLessThan(
+        disksCreateMock.mock.invocationCallOrder[0],
+      );
+      expect((runtime.metadata as any).diskIds.boot).toBe("boot-disk");
+    });
+
+    it("refuses a leftover disk attached to an instance, touching nothing", async () => {
+      leftover("other-instance");
+      await expect(
+        new NebiusProvider().createHost(freshSpec(), creds),
+      ).rejects.toThrow("attached to instance 'other-instance'");
+      expect(disksDeleteMock).not.toHaveBeenCalled();
+      expect(disksCreateMock).not.toHaveBeenCalled();
+      expect(instancesCreateMock).not.toHaveBeenCalled();
+    });
+
+    it("never reuses a disk that appears under its name meanwhile", async () => {
+      disksCreateMock
+        .mockReset()
+        .mockRejectedValue(new Error("ALREADY_EXISTS: disk vm-1-boot"));
+      await expect(
+        new NebiusProvider().createHost(freshSpec(), creds),
+      ).rejects.toThrow("ALREADY_EXISTS");
+      expect(instancesCreateMock).not.toHaveBeenCalled();
+    });
+
+    it("(control) other VMs reuse their disk by name, as before", async () => {
+      leftover();
+      disksCreateMock
+        .mockReset()
+        .mockRejectedValue(new Error("ALREADY_EXISTS: disk vm-1-boot"));
+      const runtime = await new NebiusProvider().createHost(
+        freshSpec(false),
+        creds,
+      );
+      expect(disksDeleteMock).not.toHaveBeenCalled();
+      expect((runtime.metadata as any).diskIds.boot).toBe("left-disk");
+    });
+  });
+
+  it("deletes a disk by id, and a missing one is deleted", async () => {
+    disksGetMock.mockResolvedValue({ metadata: { id: "d-1" }, status: {} });
+    await new NebiusProvider().deleteDiskById("d-1", {
+      parentId: "project-1",
+      serviceAccountId: "svc-1",
+      publicKeyId: "pub-1",
+      privateKeyPem: "key",
+      sshPublicKey: "unused",
+    });
+    expect(disksDeleteMock.mock.calls[0][0].id).toBe("d-1");
+    disksDeleteMock.mockClear();
+    disksGetMock.mockRejectedValue(new Error("NOT_FOUND"));
+    await new NebiusProvider().deleteDiskById("d-2", {
+      parentId: "project-1",
+      serviceAccountId: "svc-1",
+      publicKeyId: "pub-1",
+      privateKeyPem: "key",
+      sshPublicKey: "unused",
+    });
+    expect(disksDeleteMock).not.toHaveBeenCalled();
+  });
+
   it("adopts a matching instance from the paginated parent listing", async () => {
     instancesListMock
       .mockResolvedValueOnce({ items: [], nextPageToken: "next" })

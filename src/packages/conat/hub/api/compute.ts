@@ -223,8 +223,10 @@ export interface CreateComputeVmRequest {
    * is erased at every stop. Must be explicit (homeVolume "recommended"). */
   temporary_home?: boolean;
   /** no /home volume: /home is saved to the site's cloud storage every 15
-   * minutes and before every stop, and restored at every start. Only for
-   * providers in the catalog's cloud_home_providers. */
+   * minutes and before every stop, and restored at every start. Its stop
+   * deletes the server and its boot disk on every provider (on Nebius too,
+   * whose other VMs keep the boot disk). Only for providers in the
+   * catalog's cloud_home_providers. */
   cloud_home?: boolean;
   expected_home_volume_funding_version?: string;
   funding_mode?: ManagedComputeFundingMode;
@@ -503,6 +505,10 @@ export interface ComputeApi
     id_or_name: string;
     // Omitted: reuse the saved choice; explicit values also update it.
     stop_after_minutes?: number | null;
+    /** the boot disk size for this start: only for a stopped VM that gets a
+     * new boot disk at every start, of a size it chooses (a cloud /home VM
+     * on Nebius); it is kept for later starts and repriced */
+    boot_disk_gb?: number;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
   stopVm: (opts: {
@@ -554,6 +560,13 @@ export interface ComputeApi
      * that offer cloud /home on this site; machine_type and region are then
      * the new provider's */
     provider?: ManagedComputeProviderId;
+    /** the boot disk size: only for a VM that gets a new boot disk at
+     * every start, of a size it chooses (a cloud /home VM on Nebius) */
+    boot_disk_gb?: number;
+    /** the machine type's provider platform (a Nebius preset name can be
+     * offered on several): only for such a VM; otherwise a VM keeps its
+     * platform */
+    provider_platform?: string;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
   setVmPricingModel: (opts: {

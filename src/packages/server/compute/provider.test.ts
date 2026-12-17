@@ -20,6 +20,8 @@ import {
   inspectProviderComputeVm,
   stopProviderComputeVm,
   deleteProviderComputeVm,
+  specFor,
+  stopDeletesKeptBootDisk,
 } from "./provider";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
 
@@ -417,5 +419,78 @@ describe("nebiusSpotSpecMetadata (#684)", () => {
     expect(nebiusSpotSpecMetadata(vm, "on_demand")).toEqual({});
     // no cap: nothing, so the provider refuses a price-taker instance
     expect(nebiusSpotSpecMetadata({ metadata: {} } as any, "spot")).toEqual({});
+  });
+});
+
+describe("a cloud /home VM on Nebius", () => {
+  const nebiusVm = (metadata: Record<string, any>, extra: any = {}) =>
+    ({
+      id: "11111111-1111-4111-8111-111111111111",
+      name: "box",
+      owner_account_id: "22222222-2222-4222-8222-222222222222",
+      provider: "nebius",
+      region: "eu-north1",
+      machine_type: "1gpu-16vcpu-200gb",
+      provider_instance_id: "computeinstance-e00abc",
+      boot_disk_id: "cocalc-test-vm-1-boot",
+      boot_disk_gb: 100,
+      cpu: 16,
+      ram_gb: 200,
+      gpu_type: "H100",
+      gpu_count: 1,
+      home_volume_id: null,
+      ssh_user: "user",
+      ssh_public_key: "ssh-ed25519 AAAAOWNER owner",
+      bootstrap_revision: 2,
+      operating_system: "linux",
+      effective_pricing_model: "on_demand",
+      provider_spec: { platform: "gpu-h100-sxm" },
+      metadata,
+      ...extra,
+    }) as ComputeVmRow;
+  const cloud = { cloud_home: true, temporary_home: true };
+
+  it("deletes the boot disk its provider's other stops keep", () => {
+    expect(stopDeletesKeptBootDisk(nebiusVm(cloud))).toBe(true);
+    expect(stopDeletesKeptBootDisk(nebiusVm({}))).toBe(false);
+    expect(
+      stopDeletesKeptBootDisk(nebiusVm(cloud, { home_volume_id: "v1" })),
+    ).toBe(false);
+    // Hyperstack's stop deletes the disk itself
+    expect(
+      stopDeletesKeptBootDisk(nebiusVm(cloud, { provider: "hyperstack" })),
+    ).toBe(false);
+  });
+
+  it("starts on a fresh boot disk, never one reused by name", () => {
+    const spec = specFor(nebiusVm(cloud), {} as any, undefined);
+    expect(spec.metadata?.fresh_boot_disk).toBe(true);
+    expect(spec.metadata?.boot_disk_provider_id).toBeUndefined();
+    expect(spec.metadata?.boot_disk_gb).toBe(100);
+    // a disk recorded while it runs (an instance replaced in flight) is the
+    // one to keep using, by id
+    const running = specFor(
+      nebiusVm({ ...cloud, runtime: { diskIds: { boot: "computedisk-1" } } }),
+      {} as any,
+      undefined,
+    );
+    expect(running.metadata?.fresh_boot_disk).toBeUndefined();
+    expect(running.metadata?.boot_disk_provider_id).toBe("computedisk-1");
+    // (control) other Nebius VMs reuse their kept disk as before
+    expect(
+      specFor(nebiusVm({}), {} as any, undefined).metadata?.fresh_boot_disk,
+    ).toBeUndefined();
+  });
+
+  it("pins group user to gid 1001 before /home is restored, only for cloud /home", () => {
+    const script = managedVmBootstrapScript(nebiusVm(cloud));
+    expect(script).toContain("groupmod --gid 1001 user");
+    expect(script).toContain(
+      "AuthorizedKeysFile /etc/ssh/authorized_keys.d/%%u",
+    );
+    expect(script.indexOf("groupmod --gid 1001 user")).toBeLessThan(
+      script.indexOf("user_gid=$(id -g user)"),
+    );
+    expect(managedVmBootstrapScript(nebiusVm({}))).not.toContain("groupmod");
   });
 });

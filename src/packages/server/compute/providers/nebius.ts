@@ -335,6 +335,22 @@ export const nebiusComputeProviderAdapter: ManagedComputeProviderAdapter = {
   deleteInstanceOnly: async (runtime, creds) => {
     await nebiusProvider.deleteInstanceOnly(runtime, creds);
   },
+  // A cloud /home VM's stop (stopDeletesKeptBootDisk): by the recorded id,
+  // then by name (a disk whose id was never recorded, e.g. from a start that
+  // failed after creating it), then make sure none is left.
+  deleteBootDisk: async (vm, creds) => {
+    const id = vm.metadata?.runtime?.diskIds?.boot;
+    if (id) await nebiusProvider.deleteDiskById(`${id}`, creds);
+    await nebiusProvider.deletePersistentDisk({ name: vm.boot_disk_id }, creds);
+    if (
+      await nebiusProvider.inspectPersistentDisk(
+        { name: vm.boot_disk_id },
+        creds,
+      )
+    ) {
+      throw new Error(`Nebius boot disk '${vm.boot_disk_id}' still exists`);
+    }
+  },
   ensureSshAccess: async (vm, _creds, controller) =>
     await syncManagedVmSshKeys(vm, controller),
 

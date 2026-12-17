@@ -25,6 +25,8 @@ import {
   NEBIUS_SPOT_UNAVAILABLE_MESSAGE,
 } from "@cocalc/util/consts/nebius-spot";
 import {
+  CLOUD_HOME_DEFAULT_BOOT_DISK_GB,
+  effectiveVmCapabilities,
   getManagedComputeProviderCapabilities,
   isManagedComputeProviderId,
   MANAGED_COMPUTE_PROVIDER_IDS,
@@ -1178,19 +1180,15 @@ export async function getCatalog(opts: {
   };
 }
 
-// A stopped VM's own rate: its boot disk, or nothing when the provider's
-// stop deletes the boot disk with the instance. A /home volume is billed
+// A stopped VM's own rate: its boot disk, or nothing when its stop deletes
+// the boot disk with the instance (its provider's stops do, or it is a
+// cloud /home VM; see effectiveVmCapabilities). A /home volume is billed
 // separately, as a volume, so it is never counted here.
 async function estimateStoppedVmRate(
   input: Parameters<typeof estimateDedicatedHostRate>[0],
+  keepsBootDisk: boolean,
 ) {
-  if (
-    !getManagedComputeProviderCapabilities(
-      input.provider as ManagedComputeProviderId,
-    ).stoppedVmKeepsBootDisk
-  ) {
-    return zeroDedicatedHostRate(input);
-  }
+  if (!keepsBootDisk) return zeroDedicatedHostRate(input);
   return await estimateDedicatedHostRate(input);
 }
 
@@ -1417,8 +1415,23 @@ export async function createVm(
       `ttl_minutes must be an integer from 5 to ${config.max_ttl_minutes}`,
     );
   }
+  // a cloud /home VM's boot disk holds /home and is billed only while it
+  // runs: generous by default where its size is a choice
+  const cloudHomeBootDiskDefault =
+    opts.cloud_home === true &&
+    !homeVolume &&
+    !capabilities.bootDiskFixedByMachine &&
+    operatingSystem !== "windows"
+      ? Math.min(
+          Math.max(
+            CLOUD_HOME_DEFAULT_BOOT_DISK_GB,
+            machine.minimum_boot_disk_gb,
+          ),
+          config.max_boot_disk_gb,
+        )
+      : undefined;
   const bootDiskGb = resolveNewVmBootDiskGb({
-    requested: opts.boot_disk_gb,
+    requested: opts.boot_disk_gb ?? cloudHomeBootDiskDefault,
     operating_system: operatingSystem,
     machine_type: machine.machine_type,
     minimum_boot_disk_gb: machine.minimum_boot_disk_gb,
@@ -1449,11 +1462,18 @@ export async function createVm(
         pricing_model: "on_demand",
         billing_state: "running",
       }),
-      estimateStoppedVmRate({
-        ...rateInput,
-        pricing_model: pricingModel,
-        billing_state: "stopped",
-      }),
+      estimateStoppedVmRate(
+        {
+          ...rateInput,
+          pricing_model: pricingModel,
+          billing_state: "stopped",
+        },
+        effectiveVmCapabilities({
+          provider,
+          home_volume_id: homeVolume?.id ?? null,
+          metadata: { cloud_home: opts.cloud_home === true },
+        }).stoppedVmKeepsBootDisk,
+      ),
     ]);
   if (
     (spotSupported && !customerSpotRate) ||
@@ -3072,10 +3092,35 @@ async function startVmLocal(opts: {
   session_hash?: string;
   id_or_name: string;
   stop_after_minutes?: number | null;
+  boot_disk_gb?: number;
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
-  const result = await requestState({ ...opts, desired_state: "running" });
+  if (opts.boot_disk_gb != null) {
+    // A VM that gets a new boot disk at every start (a cloud /home VM on
+    // Nebius) may choose its size at each start: changed (and repriced, as
+    // its running rate includes the disk) by the machine change, on the
+    // same machine, while the VM is still stopped.
+    const accountId = requireAccount(computeCallerAccountId(opts));
+    const vm = await resolveOwned(accountId, opts.id_or_name);
+    if (Number(opts.boot_disk_gb) !== vm.boot_disk_gb) {
+      await setVmMachineTypeLocal({
+        account_id: opts.account_id,
+        browser_id: opts.browser_id,
+        session_hash: opts.session_hash,
+        agent_auth: opts.agent_auth,
+        id_or_name: vm.id,
+        machine_type: vm.machine_type,
+        boot_disk_gb: opts.boot_disk_gb,
+        idempotency_key: `${normalizeIdempotencyKey(opts.idempotency_key)}:boot-disk`,
+      });
+    }
+  }
+  const { boot_disk_gb: _bootDiskGb, ...stateOpts } = opts;
+  const result = await requestState({
+    ...stateOpts,
+    desired_state: "running",
+  });
   // an explicit start gets a fresh set of provisioning attempts
   if (result?.id) await setComputeVmProvisionFailures(result.id, null);
   return result;
@@ -3368,9 +3413,10 @@ async function assertStoppedVmMayMoveProvider(
     );
   }
   const capabilities = getManagedComputeProviderCapabilities(provider);
+  // there, too, the VM's stop keeps nothing (effectiveVmCapabilities)
   if (
     !CLOUD_HOME_PROVIDERS.includes(provider) ||
-    capabilities.stoppedVmKeepsBootDisk
+    effectiveVmCapabilities({ ...vm, provider }).stoppedVmKeepsBootDisk
   ) {
     throw new Error(
       `cloud /home isn't available for ${capabilities.label} VMs, so this VM can't move there`,
@@ -3389,6 +3435,8 @@ async function setVmMachineTypeLocal(opts: {
   machine_type: string;
   region?: string;
   provider?: ManagedComputeProviderId;
+  provider_platform?: string;
+  boot_disk_gb?: number;
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
@@ -3416,33 +3464,64 @@ async function setVmMachineTypeLocal(opts: {
       "only a VM whose /home is in cloud storage can move to another region",
     );
   }
-  if (vm.machine_type === opts.machine_type && !moving) {
+  // the VM's own platform, where its provider has them (Nebius)
+  const vmPlatform = `${vm.provider_spec?.platform ?? ""}`.trim();
+  const requestedPlatformIn = `${opts.provider_platform ?? ""}`.trim();
+  const bootDiskRequested = opts.boot_disk_gb != null;
+  if (
+    vm.machine_type === opts.machine_type &&
+    !moving &&
+    (!requestedPlatformIn || requestedPlatformIn === vmPlatform) &&
+    (!bootDiskRequested || Number(opts.boot_disk_gb) === vm.boot_disk_gb)
+  ) {
     return await publicVm(vm);
   }
   assertStoppedVmChangeSupported(vm.provider, "machine type");
   if (switching) assertStoppedVmChangeSupported(provider, "machine type");
-  const machine = await getComputeMachine({
+  // what holds for this VM on the chosen provider (a cloud /home VM keeps
+  // nothing when stopped, so it may take any machine there)
+  const vmCapabilities = effectiveVmCapabilities({ ...vm, provider });
+  const anyMachine = vmCapabilities.stoppedMachineChange !== "same-gpu";
+  const requestedPlatform = requestedPlatformIn;
+  if (requestedPlatform && !anyMachine) {
+    throw new Error(
+      "only a VM that may take any machine can choose its provider platform",
+    );
+  }
+  const machineRequest = {
     account_id: accountId,
     provider,
     region,
     zone: moving ? undefined : (vm.zone ?? undefined),
     machine_type: opts.machine_type,
-    // Nebius reuses preset names across GPU platforms. Machine edits must stay
-    // on the VM's existing GPU platform, which is already enforced below.
-    provider_platform: switching
-      ? undefined
-      : `${vm.provider_spec?.platform ?? ""}`.trim() || undefined,
-  });
+  };
+  // Nebius reuses preset names across GPU platforms. A VM that keeps its
+  // GPU configuration stays on its existing platform (enforced below). One
+  // that may take any machine names the platform it chose; without one, it
+  // stays on its platform if the machine is offered there, else the machine
+  // must be unambiguous.
+  const pinnedPlatform =
+    requestedPlatform || (switching ? undefined : vmPlatform || undefined);
+  let machine: ComputeMachine;
+  try {
+    machine = await getComputeMachine({
+      ...machineRequest,
+      provider_platform: pinnedPlatform,
+    });
+  } catch (err) {
+    if (!anyMachine || requestedPlatform || !pinnedPlatform) throw err;
+    machine = await getComputeMachine(machineRequest);
+  }
   if (machine.architecture !== vm.architecture) {
     throw new Error(
       `machine '${machine.machine_type}' has architecture ${machine.architecture}, not ${vm.architecture}`,
     );
   }
   const capabilities = getManagedComputeProviderCapabilities(provider);
-  // A provider whose stopped VMs have no instance can take any machine in
-  // the VM's region; others keep the GPU configuration.
+  // A VM that has nothing of its instance when stopped can take any machine
+  // in the VM's region; others keep the GPU configuration.
   if (
-    capabilities.stoppedMachineChange === "same-gpu" &&
+    !anyMachine &&
     ((machine.gpu_type ?? null) !== (vm.gpu_type ?? null) ||
       Number(machine.gpu_count) !== Number(vm.gpu_count))
   ) {
@@ -3460,20 +3539,57 @@ async function setVmMachineTypeLocal(opts: {
       `machine_type '${machine.machine_type}' is not supported for managed compute VMs`,
     );
   }
+  // A machine-fixed boot disk follows the machine. A VM whose stop keeps
+  // no boot disk gets a new one at every start, so its size is a choice
+  // (also at each start) and at least what a new disk needs; one too small
+  // for the new machine simply grows, and one coming from a provider whose
+  // machine fixed it gets the cloud /home default. A kept disk can't change.
+  const freshBootDisk =
+    !capabilities.bootDiskFixedByMachine &&
+    !vmCapabilities.stoppedVmKeepsBootDisk;
   const minimumBootDiskGb =
     vm.operating_system === "windows"
       ? 50
-      : COMPUTE_MACHINE_CATALOGS[provider].minimumBootDiskGbForMachineChange(
-          machine,
+      : Math.max(
+          COMPUTE_MACHINE_CATALOGS[provider].minimumBootDiskGbForMachineChange(
+            machine,
+          ),
+          freshBootDisk ? machine.minimum_boot_disk_gb : 0,
         );
-  // a machine-fixed boot disk follows the machine
+  if (bootDiskRequested && !freshBootDisk) {
+    throw new Error(
+      "this VM's boot disk size can't be changed: only a VM that gets a new boot disk at every start, of a size it chooses, can",
+    );
+  }
+  const config = await getComputeVmConfig();
   const bootDiskGb = capabilities.bootDiskFixedByMachine
     ? machine.minimum_boot_disk_gb
-    : vm.boot_disk_gb;
+    : !freshBootDisk
+      ? vm.boot_disk_gb
+      : bootDiskRequested
+        ? Number(opts.boot_disk_gb)
+        : Math.max(
+            switching &&
+              getManagedComputeProviderCapabilities(vm.provider)
+                .bootDiskFixedByMachine
+              ? Math.min(
+                  CLOUD_HOME_DEFAULT_BOOT_DISK_GB,
+                  config.max_boot_disk_gb,
+                )
+              : vm.boot_disk_gb,
+            minimumBootDiskGb,
+          );
   if (
-    !capabilities.bootDiskFixedByMachine &&
-    vm.boot_disk_gb < minimumBootDiskGb
+    bootDiskRequested &&
+    (!Number.isInteger(bootDiskGb) ||
+      bootDiskGb < minimumBootDiskGb ||
+      bootDiskGb > config.max_boot_disk_gb)
   ) {
+    throw new Error(
+      `boot_disk_gb must be an integer from ${minimumBootDiskGb} to ${config.max_boot_disk_gb} for ${machine.machine_type}`,
+    );
+  }
+  if (!capabilities.bootDiskFixedByMachine && bootDiskGb < minimumBootDiskGb) {
     throw new Error(
       `the existing ${vm.boot_disk_gb} GB boot disk is too small for ${machine.machine_type}; ${minimumBootDiskGb} GB is required`,
     );
@@ -3510,11 +3626,14 @@ async function setVmMachineTypeLocal(opts: {
         pricing_model: "on_demand",
         billing_state: "running",
       }),
-      estimateStoppedVmRate({
-        ...rateInput,
-        pricing_model: vm.desired_pricing_model,
-        billing_state: "stopped",
-      }),
+      estimateStoppedVmRate(
+        {
+          ...rateInput,
+          pricing_model: vm.desired_pricing_model,
+          billing_state: "stopped",
+        },
+        effectiveVmCapabilities({ ...vm, provider }).stoppedVmKeepsBootDisk,
+      ),
     ]);
   if (
     (spotSupported && !customerSpotRate) ||
@@ -3596,11 +3715,7 @@ async function setVmMachineTypeLocal(opts: {
     require_fresh_auth: true,
   });
   const providerReset = switching
-    ? stoppedVmProviderChangeUpdates(
-        vm,
-        provider,
-        (await getComputeVmConfig()).environment,
-      )
+    ? stoppedVmProviderChangeUpdates(vm, provider, config.environment)
     : undefined;
   const next = (await updateComputeVm(vm.id, {
     ...providerReset,

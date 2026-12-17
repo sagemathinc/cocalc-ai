@@ -468,6 +468,23 @@ export async function updateComputeVmProviderObservation(
   return requireFencedResourceUpdate(rows[0]);
 }
 
+/** Forget the VM's recorded boot disk id (its stop deleted the disk), so
+ * the next start creates a new disk instead of attaching a missing one. */
+export async function clearComputeVmBootDiskId(
+  id: string,
+): Promise<ComputeVmRow | undefined> {
+  const lease = computeWorkLeaseSql(2);
+  const { rows } = await pool().query<ComputeVmRow>(
+    `${lease.cte} UPDATE compute_vms
+        SET metadata=COALESCE(metadata, '{}'::jsonb) #- '{runtime,diskIds,boot}',
+            updated_at=NOW()
+      WHERE id=$1${lease.clause}
+      RETURNING *`,
+    [id, ...lease.values],
+  );
+  return requireFencedResourceUpdate(rows[0]);
+}
+
 /** Record (or with null, clear) a VM's consecutive provision failures. */
 export async function setComputeVmProvisionFailures(
   id: string,

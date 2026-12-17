@@ -17,7 +17,11 @@ import {
 import { getComputeVmConfig, type ComputeVmConfig } from "./config";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { findManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
+import {
+  findEffectiveVmCapabilities,
+  findManagedComputeProviderCapabilities,
+  getManagedComputeProviderCapabilities,
+} from "@cocalc/util/compute-vm-providers";
 import {
   managedComputeVmResourceBelongsToEnvironment,
   computeResourceIsOwned,
@@ -108,14 +112,28 @@ export function assertManagedVmHomeKnown(
 
 /** Whether the VM's SSH host identity is lost at every stop: it lives on
  * /home where a stop deletes the instance and its boot disk (Hyperstack,
- * RunPod), so a VM there without a persistent /home volume gets a new host
- * key at every start. */
+ * RunPod, and any cloud /home VM, Nebius included), so a VM there without
+ * a persistent /home volume gets a new host key at every start. */
 export function managedVmHostIdentityIsEphemeral(
-  vm: Pick<ComputeVmRow, "provider" | "home_volume_id">,
+  vm: Pick<ComputeVmRow, "provider" | "home_volume_id"> &
+    Partial<Pick<ComputeVmRow, "metadata">>,
 ): boolean {
   if (vm.home_volume_id) return false;
-  const capabilities = findManagedComputeProviderCapabilities(vm.provider);
+  const capabilities = findEffectiveVmCapabilities(vm);
   return capabilities != null && !capabilities.stoppedVmKeepsBootDisk;
+}
+
+/** The VM's stop must delete the boot disk its provider's stops keep: a
+ * cloud /home VM on a provider whose other stopped VMs keep their boot disk
+ * (Nebius). Its stop deletes the instance and that disk, and its next start
+ * creates a fresh disk. */
+export function stopDeletesKeptBootDisk(
+  vm: Pick<ComputeVmRow, "provider" | "home_volume_id" | "metadata">,
+): boolean {
+  return (
+    getManagedComputeProviderCapabilities(vm.provider).stoppedVmKeepsBootDisk &&
+    !findEffectiveVmCapabilities(vm)?.stoppedVmKeepsBootDisk
+  );
 }
 
 /** ssh options for a port: none for 22. */
@@ -170,6 +188,11 @@ export function specFor(
       boot_disk_name: vm.boot_disk_id,
       boot_disk_provider_id: vm.metadata?.runtime?.diskIds?.boot,
       persistent_boot_disk: true,
+      // no disk is recorded, and none may be reused by name: one left
+      // over (a failed start, a leak) holds no /home of this VM
+      ...(stopDeletesKeptBootDisk(vm) && !vm.metadata?.runtime?.diskIds?.boot
+        ? { fresh_boot_disk: true }
+        : {}),
       ...adapter.specMetadata(vm, pricingModel),
       ssh_user: vm.ssh_user,
       ssh_public_key: vm.ssh_public_key,
@@ -432,10 +455,27 @@ systemctl reload ssh.service 2>/dev/null || systemctl reload sshd.service 2>/dev
 `;
 }
 
+/** A cloud /home VM's group `user` is gid 1001 wherever it can be, as on
+ * the container providers, so a /home saved on another provider keeps its
+ * group when restored. The user may already exist with another gid (on
+ * Nebius cloud-init creates it before this bootstrap runs): it is changed
+ * only while /home is still the fresh disk's (the restore comes later), and
+ * only if gid 1001 is free; otherwise the gid stays as it is. Needs to run
+ * before $user_gid is read. */
+export function managedVmCloudHomeUserGroupScript(): string {
+  return `old_gid=$(getent group user | cut -d: -f3)
+if test "$old_gid" != 1001 && ! getent group 1001 >/dev/null; then
+  groupmod --gid 1001 user
+  find /home/user -xdev -gid "$old_gid" -exec chgrp -h 1001 {} +
+fi`;
+}
+
 export function managedVmBootstrapScript(
   vm: ComputeVmRow,
   volume?: ComputeVolumeRow,
 ) {
+  const cloudHome =
+    !volume && !vm.home_volume_id && vm.metadata?.cloud_home === true;
   const encodedKeys = managedVmAuthorizedKeysBase64(vm);
   const adapter = getComputeProviderAdapter(vm.provider);
   const sshKeyInstall = adapter.bootstrapSshKeysScript(encodedKeys);
@@ -463,6 +503,7 @@ test "$(id -u user)" = 1001
 test "$(id -gn user)" = user
 test "$(getent passwd user | cut -d: -f6)" = /home/user
 test "$(getent passwd user | cut -d: -f7)" = /bin/bash
+${cloudHome ? managedVmCloudHomeUserGroupScript() : ""}
 user_uid=$(id -u user)
 user_gid=$(id -g user)
 usermod -aG sudo user
@@ -479,7 +520,7 @@ ${volumeSetup}
 install -d -m 0700 -o user -g user /home/user/.ssh
 ${sshKeyInstall}
 ${preserveSshHostIdentity}
-${!volume && !vm.home_volume_id && vm.metadata?.cloud_home === true ? managedVmCloudHomeSshKeysScript(encodedKeys) : ""}
+${cloudHome ? managedVmCloudHomeSshKeysScript(encodedKeys) : ""}
 install -d -m 0755 /var/lib/cocalc-managed-vm /run/cocalc-managed-vm
 printf '%s\n' '${vm.bootstrap_revision}' >/var/lib/cocalc-managed-vm/bootstrap-ready
 cp /var/lib/cocalc-managed-vm/bootstrap-ready /run/cocalc-managed-vm/bootstrap-ready
@@ -984,6 +1025,20 @@ export async function stopProviderComputeVm(vm: ComputeVmRow) {
       throw err;
     }
   }
+}
+
+/** Delete the boot disk of a VM whose stop must not keep it
+ * (stopDeletesKeptBootDisk), after its instance is deleted: by its recorded
+ * id and by its name. Throws unless the disk is gone. */
+export async function deleteProviderComputeBootDisk(vm: ComputeVmRow) {
+  const adapter = getComputeProviderAdapter(vm.provider);
+  if (!adapter.deleteBootDisk) {
+    throw new Error(
+      `${adapter.capabilities.label} can't delete a stopped VM's boot disk`,
+    );
+  }
+  const { creds } = await context(vm.provider, vm.region);
+  await adapter.deleteBootDisk(vm, creds);
 }
 
 /** Providers whose intentional stop does not keep the instance delete it

@@ -1096,21 +1096,25 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     )
     .option(
       "--provider <provider>",
-      "move to this provider, e.g. runpod or hyperstack (only a VM whose /home is in cloud storage; give the new provider's machine type and region)",
+      "move to this provider, e.g. runpod, hyperstack or nebius (only a VM whose /home is in cloud storage; give the new provider's machine type and region)",
+    )
+    .option(
+      "--platform <platform>",
+      "the provider platform of the machine type, for a Nebius preset offered on several (only a VM whose /home is in cloud storage)",
     )
     .action(
       async (
         idOrName: string,
         machineType: string | undefined,
-        opts: { region?: string; provider?: string },
+        opts: { region?: string; provider?: string; platform?: string },
         command: Command,
       ) => {
         await withContext(command, "vm machine", async (ctx) => {
           const current = await getVmForContext(ctx, idOrName);
           if (!machineType) {
-            if (opts.region || opts.provider) {
+            if (opts.region || opts.provider || opts.platform) {
               throw new Error(
-                "give the machine type to change to with --region or --provider",
+                "give the machine type to change to with --region, --provider or --platform",
               );
             }
             return {
@@ -1128,6 +1132,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
             ...(opts.provider
               ? { provider: opts.provider as ManagedComputeProviderId }
               : {}),
+            ...(opts.platform ? { provider_platform: opts.platform } : {}),
             idempotency_key: randomUUID(),
           });
         });
@@ -1151,6 +1156,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         "--no-scheduled-stop",
         "start without a scheduled stop (owner approval required)",
       )
+      .option(
+        "--boot-disk-gb <gb>",
+        "start with a boot disk of this size (only a cloud /home VM that gets a new boot disk at every start, e.g. on Nebius)",
+      )
       .action(
         async (
           idOrName: string,
@@ -1159,6 +1168,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
             long?: boolean;
             stopAfter?: string;
             scheduledStop?: boolean;
+            bootDiskGb?: string;
           },
           command: Command,
         ) => {
@@ -1173,6 +1183,9 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
                 "scheduled stop options apply only to vm create or vm start",
               );
             }
+            if (action === "stop" && opts.bootDiskGb !== undefined) {
+              throw new Error("--boot-disk-gb applies only to vm start");
+            }
             requireAccountAuth(ctx, `vm ${action}`);
             if (!requestAnnounced) {
               progress(
@@ -1184,6 +1197,9 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
               id_or_name: idOrName,
               idempotency_key: idempotencyKey,
               ...(action === "start" ? scheduledStopOptions(opts) : {}),
+              ...(action === "start" && opts.bootDiskGb !== undefined
+                ? { boot_disk_gb: Number(opts.bootDiskGb) }
+                : {}),
             });
             if (!opts.wait) {
               return opts.long ? result : vmLifecycleSummary(result);
