@@ -6468,58 +6468,72 @@ describe("commercial receivables reads from the attached bay", () => {
     }
     admin.client = await client(admin);
 
-    // Fixture on the seed: one customer with an approved, invoiced site-license
-    // order in each of USD and GBP.
-    organization_id = await eventually(
+    // Wait (read-only) until the seed's worker sees the GBP setting, which it
+    // caches briefly. The fixture writes below then run exactly once, outside
+    // any retry loop, so a retry can never add a second organization or
+    // double-count the period.
+    await eventually(
       async () =>
         await runInBay(
           cluster,
           SEED,
-          `const { randomUUID } = require("node:crypto");
-           const crm = server("crm/store.js");
-           const orders = server("commercial-orders/store.js");
-           const actor = ${JSON.stringify(alice.account_id)};
-           const reason = "multibay commercial currency fixture";
-           const display_name = "Multibay GBP University " + randomUUID();
-           const org = { account_id: actor, display_name,
-             organization_type: "university", lifecycle_stage: "pilot", reason };
-           const preview = await crm.createOrganization(org);
-           const created = await crm.createOrganization({ ...org, commit: true,
-             expected_version: 0, idempotency_key: preview.idempotency_key });
-           const crm_organization_id = created.result.id;
-           // GBP first: if the seed still has the fence cached as off, this
-           // attempt fails before writing any order, so a retry adds nothing.
-           for (const [currency, amount] of [["gbp", "500"], ["usd", "1000"]]) {
-             const order = await orders.createCommercialOrder({
-               account_id: actor, reason, source: "cli",
-               idempotency_key: "multibay-" + currency + "-" + randomUUID(),
-               organization_name: display_name, crm_organization_id,
-               collection_mode: "manual_invoice", currency,
-               agreed_subtotal: amount, agreed_total: amount,
-               next_action: "Approve agreement",
-               items: [{ description: "Site license", quantity: "1",
-                 unit_amount: amount, subtotal: amount,
-                 product_kind: "site_license",
-                 service_start: "${START}T00:00:00Z",
-                 service_end: "${END}T00:00:00Z" }],
-               contacts: [{ role: "billing", name_snapshot: "Accounts Payable",
-                 email_snapshot: "ap@example.edu" }],
-             });
-             const approved = await orders.approveCommercialOrder({
-               account_id: actor, id: order.id,
-               expected_version: order.version, reason });
-             await orders.issueManualCommercialInvoice({
-               account_id: actor, id: approved.id,
-               expected_version: approved.version, reason,
-               idempotency_key: "multibay-invoice-" + randomUUID(),
-               invoice_reference: "MB-" + currency,
-               issued_at: "${START}T00:00:00Z",
-               due_at: "${END}T00:00:00Z",
-               evidence_reference: "multibay-ledger-" + currency });
-           }
-           return crm_organization_id;`,
+          `const { assertCommercialCurrencyEnabled } =
+             server("commercial-orders/feature-flags.js");
+           await assertCommercialCurrencyEnabled("gbp");
+           return true;`,
         ),
       { timeoutMs: 30_000, what: "the seed to see the GBP setting" },
+    );
+
+    // Fixture on the seed: one customer with an approved, invoiced site-license
+    // order in each of USD and GBP. All idempotency keys derive from one id
+    // fixed for this test run.
+    const fixture = randomUUID();
+    organization_id = await runInBay(
+      cluster,
+      SEED,
+      `const crm = server("crm/store.js");
+       const orders = server("commercial-orders/store.js");
+       const fixture = ${JSON.stringify(fixture)};
+       const actor = ${JSON.stringify(alice.account_id)};
+       const reason = "multibay commercial currency fixture";
+       const display_name = "Multibay GBP University " + fixture;
+       const org = { account_id: actor, display_name,
+         organization_type: "university", lifecycle_stage: "pilot", reason };
+       const preview = await crm.createOrganization(org);
+       const created = await crm.createOrganization({ ...org, commit: true,
+         expected_version: 0, idempotency_key: preview.idempotency_key });
+       const crm_organization_id = created.result.id;
+       for (const [currency, amount] of [["gbp", "500"], ["usd", "1000"]]) {
+         const order = await orders.createCommercialOrder({
+           account_id: actor, reason, source: "cli",
+           idempotency_key: "multibay-order-" + currency + "-" + fixture,
+           organization_name: display_name, crm_organization_id,
+           collection_mode: "manual_invoice", currency,
+           agreed_subtotal: amount, agreed_total: amount,
+           next_action: "Approve agreement",
+           next_action_due_at: "${START}T00:00:00Z",
+           items: [{ description: "Site license", quantity: "1",
+             unit_amount: amount, subtotal: amount,
+             product_kind: "site_license",
+             service_start: "${START}T00:00:00Z",
+             service_end: "${END}T00:00:00Z" }],
+           contacts: [{ role: "billing", name_snapshot: "Accounts Payable",
+             email_snapshot: "ap@example.edu" }],
+         });
+         const approved = await orders.approveCommercialOrder({
+           account_id: actor, id: order.id,
+           expected_version: order.version, reason });
+         await orders.issueManualCommercialInvoice({
+           account_id: actor, id: approved.id,
+           expected_version: approved.version, reason,
+           idempotency_key: "multibay-invoice-" + currency + "-" + fixture,
+           invoice_reference: "MB-" + currency + "-" + fixture.slice(0, 8),
+           issued_at: "${START}T00:00:00Z",
+           due_at: "${END}T00:00:00Z",
+           evidence_reference: "multibay-ledger-" + currency + "-" + fixture });
+       }
+       return crm_organization_id;`,
     );
 
     // CRM queue read, from the attached bay (the seed caches settings briefly).
