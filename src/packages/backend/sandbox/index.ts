@@ -58,12 +58,15 @@ import {
 import {
   close as closeFdCallback,
   createWriteStream as createNodeWriteStream,
+  fstat as fstatCallback,
   type ReadStream,
   readFile as readFileFdCallback,
   statSync,
+  write as writeFdCallback,
   type WriteStream,
   writeFile as writeFileFdCallback,
 } from "node:fs";
+import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import { move } from "fs-extra";
 import { exists } from "@cocalc/backend/misc/async-utils-node";
@@ -88,6 +91,15 @@ import {
 } from "@cocalc/conat/files/fs";
 export { type CopyOptions };
 import { ConatError } from "@cocalc/conat/core/client";
+import {
+  validateFileChunkWrite,
+  validateFileRange,
+  type FileChunkWriteOptions,
+  type FileChunkWriteResult,
+  type FileHashResult,
+  type FileRangeOptions,
+  type FileRangeResult,
+} from "@cocalc/conat/files/chunked-transfer";
 import getListing, { type Files } from "./get-listing";
 import LRU from "lru-cache";
 import TTL from "@isaacs/ttlcache";
@@ -234,6 +246,59 @@ const writeFileByFd = (
     }
     (writeFileFdCallback as any)(fd, data as any, options as any, cb);
   });
+
+const fstatFd = promisify(fstatCallback);
+const writeFd = (
+  fd: number,
+  buffer: Buffer,
+  offset: number,
+  length: number,
+  position: number,
+): Promise<number> =>
+  new Promise((resolve, reject) => {
+    writeFdCallback(fd, buffer, offset, length, position, (err, written) => {
+      if (err != null) {
+        reject(err);
+        return;
+      }
+      resolve(written);
+    });
+  });
+
+// Write all of data at position through fd (write may be partial).
+async function writeAllAt(
+  write: (
+    buffer: Buffer,
+    offset: number,
+    length: number,
+    position: number,
+  ) => Promise<number>,
+  data: Buffer,
+  position: number,
+): Promise<void> {
+  let written = 0;
+  while (written < data.length) {
+    const n = await write(
+      data,
+      written,
+      data.length - written,
+      position + written,
+    );
+    if (n <= 0) {
+      throw new Error("EIO: short write");
+    }
+    written += n;
+  }
+}
+
+function regularFileRequired(path: string): NodeJS.ErrnoException {
+  const err: NodeJS.ErrnoException = new Error(
+    `EACCES: regular file required, open '${path}'`,
+  );
+  err.code = "EACCES";
+  err.path = path;
+  return err;
+}
 
 const DEFAULT_FILE_DESCRIPTION_TEXT_BYTES = 2000;
 const DEFAULT_FILE_DESCRIPTION_HEX_BYTES = 512;
@@ -2378,6 +2443,192 @@ export class SandboxedFilesystem {
       return encoding ? content.toString(encoding as BufferEncoding) : content;
     } finally {
       await opened.handle.close();
+    }
+  };
+
+  // One bounded range of a regular file, read through a verified descriptor.
+  // authorizeCanonicalIdentity (if given) checks the opened file's canonical
+  // identity before any byte is read; maxFileBytes (if given) refuses (EFBIG)
+  // files whose total size exceeds it.  Reads past the end return short or
+  // empty data, never other bytes.
+  readFileRangeAuthorized = async ({
+    path,
+    offset,
+    length,
+    authorizeCanonicalIdentity,
+    maxFileBytes,
+  }: FileRangeOptions & {
+    path: string;
+    authorizeCanonicalIdentity?: (identity: string) => void;
+    maxFileBytes?: number;
+  }): Promise<FileRangeResult> => {
+    const range = validateFileRange({ offset, length });
+    if (
+      maxFileBytes != null &&
+      (!Number.isSafeInteger(maxFileBytes) || maxFileBytes < 0)
+    ) {
+      throw new Error("invalid file size limit");
+    }
+    const opened = await this.openVerifiedHandle({
+      path,
+      flags: constants.O_RDONLY | constants.O_NONBLOCK,
+      specialFileCode: "EACCES",
+    });
+    try {
+      if (authorizeCanonicalIdentity != null) {
+        authorizeCanonicalIdentity(
+          await this.canonicalIdentityForOpenedHandle(opened),
+        );
+      }
+      const info = await opened.handle.stat();
+      if (!info.isFile()) {
+        throw regularFileRequired(path);
+      }
+      if (maxFileBytes != null && info.size > maxFileBytes) {
+        const err: NodeJS.ErrnoException = new Error(
+          `EFBIG: file exceeds read limit, open '${path}'`,
+        );
+        err.code = "EFBIG";
+        throw err;
+      }
+      if (this.readFileLock.has(opened.pathInSandbox)) {
+        throw new ConatError(`path is locked - ${opened.pathInSandbox}`, {
+          code: "LOCK",
+        });
+      }
+      const want = Math.max(
+        0,
+        Math.min(range.length, info.size - range.offset),
+      );
+      const buffer = Buffer.alloc(want);
+      let got = 0;
+      while (got < want) {
+        const { bytesRead } = await opened.handle.read(
+          buffer,
+          got,
+          want - got,
+          range.offset + got,
+        );
+        if (bytesRead === 0) break;
+        got += bytesRead;
+      }
+      return {
+        data: buffer.subarray(0, got),
+        size: info.size,
+        eof: range.offset + got >= info.size,
+      };
+    } finally {
+      await opened.handle.close();
+    }
+  };
+
+  readFileRange = async (
+    path: string,
+    options: FileRangeOptions,
+  ): Promise<FileRangeResult> =>
+    await this.readFileRangeAuthorized({ ...validateFileRange(options), path });
+
+  // sha256 and size of a whole regular file, read through a verified
+  // descriptor in bounded pieces.
+  sha256File = async (path: string): Promise<FileHashResult> => {
+    const opened = await this.openVerifiedHandle({
+      path,
+      flags: constants.O_RDONLY | constants.O_NONBLOCK,
+      specialFileCode: "EACCES",
+    });
+    try {
+      if (!(await opened.handle.stat()).isFile()) {
+        throw regularFileRequired(path);
+      }
+      const hash = createHash("sha256");
+      const buffer = Buffer.alloc(1024 * 1024);
+      let size = 0;
+      while (true) {
+        const { bytesRead } = await opened.handle.read(
+          buffer,
+          0,
+          buffer.length,
+          size,
+        );
+        if (bytesRead === 0) break;
+        hash.update(buffer.subarray(0, bytesRead));
+        size += bytesRead;
+      }
+      return { sha256: hash.digest("hex"), size };
+    } finally {
+      await opened.handle.close();
+    }
+  };
+
+  // Write one bounded chunk at offset.  The file is created only for a chunk
+  // at offset 0 and is never truncated; a chunk may not start beyond the
+  // current end (no holes), so rewriting a chunk (a retry) is harmless.
+  writeFileChunk = async (
+    path: string,
+    options: FileChunkWriteOptions,
+  ): Promise<FileChunkWriteResult> =>
+    await this.withMutationLocks([path], () =>
+      this.writeFileChunkUnlocked(path, options),
+    );
+
+  private writeFileChunkUnlocked = async (
+    path: string,
+    options: FileChunkWriteOptions,
+  ): Promise<FileChunkWriteResult> => {
+    this.assertWritable(path);
+    const { offset, data } = validateFileChunkWrite(options);
+    const create = offset === 0;
+    const beyondEnd = (size: number): NodeJS.ErrnoException => {
+      const err: NodeJS.ErrnoException = new Error(
+        `EINVAL: chunk offset ${offset} is beyond the end (${size}) of '${path}'`,
+      );
+      err.code = "EINVAL";
+      err.path = path;
+      return err;
+    };
+    const fd = await this.openAt2WriteWithRetry({
+      path,
+      create,
+      truncate: false,
+      append: false,
+      mode: 0o666,
+    });
+    if (fd != null) {
+      try {
+        const info = await fstatFd(fd);
+        if (!info.isFile()) throw regularFileRequired(path);
+        if (offset > info.size) throw beyondEnd(info.size);
+        await writeAllAt(
+          (buffer, off, len, pos) => writeFd(fd, buffer, off, len, pos),
+          data,
+          offset,
+        );
+        return { size: (await fstatFd(fd)).size };
+      } finally {
+        try {
+          await closeFd(fd);
+        } catch {}
+      }
+    }
+    const { handle } = await this.openVerifiedHandle({
+      path,
+      flags: constants.O_WRONLY | (create ? constants.O_CREAT : 0),
+      mode: 0o666,
+      specialFileCode: "EACCES",
+    });
+    try {
+      const info = await handle.stat();
+      if (!info.isFile()) throw regularFileRequired(path);
+      if (offset > info.size) throw beyondEnd(info.size);
+      await writeAllAt(
+        async (buffer, off, len, pos) =>
+          (await handle.write(buffer, off, len, pos)).bytesWritten,
+        data,
+        offset,
+      );
+      return { size: (await handle.stat()).size };
+    } finally {
+      await handle.close();
     }
   };
 

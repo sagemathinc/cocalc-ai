@@ -7,6 +7,12 @@
  */
 import { dirname, posix } from "node:path";
 
+import {
+  createFileTransfer,
+  type FileTransferOptions,
+  type TransferFilesystem,
+} from "./project-file-transfer";
+
 /** The project root as a copy destination: "", ".", "/", "/root" or "~". */
 export function isProjectRootPath(path: string): boolean {
   const p = `${path ?? ""}`.trim().replace(/\/+$/, "");
@@ -75,7 +81,7 @@ type ProjectIdentity = {
   title: string;
 };
 
-type ProjectFilesystem = {
+type ProjectFilesystem = Omit<TransferFilesystem, "rm"> & {
   getListing: (path: string) => Promise<any>;
   readFile: (path: string, encoding?: string) => Promise<any>;
   writeFile?: (path: string, data: Buffer) => Promise<void>;
@@ -122,6 +128,8 @@ export type ProjectFileOpsDeps<Ctx> = {
     stderr: string,
   ) => number;
   normalizeBoolean: (value: unknown) => boolean;
+  // chunked put/get tuning (tests use small chunks)
+  transfer?: FileTransferOptions;
 };
 
 function normalizeProjectPathPrefix(value: string | undefined): string {
@@ -194,6 +202,38 @@ export function createProjectFileOps<Ctx>(deps: ProjectFileOpsDeps<Ctx>) {
     normalizeProcessExitCode,
     normalizeBoolean,
   } = deps;
+  const { putFile, getFile } = createFileTransfer<Ctx>({
+    resolveProjectFilesystem,
+    options: deps.transfer,
+  });
+
+  // `project file put`: stream a local file to the project in bounded
+  // chunks, verified by size and sha256 before it replaces dest.
+  async function projectFilePutFileData(opts: {
+    ctx: Ctx;
+    projectIdentifier?: string;
+    src: string;
+    dest: string;
+    parents: boolean;
+    cwd?: string;
+    signal?: AbortSignal;
+  }): Promise<Record<string, unknown>> {
+    return await putFile(opts);
+  }
+
+  // `project file get`: stream a project file to a local path in bounded
+  // ranged reads (read-only grants included, within their limits).
+  async function projectFileGetFileData(opts: {
+    ctx: Ctx;
+    projectIdentifier?: string;
+    src: string;
+    dest: string;
+    parents: boolean;
+    cwd?: string;
+    signal?: AbortSignal;
+  }): Promise<Record<string, unknown>> {
+    return await getFile(opts);
+  }
 
   async function projectFileListData({
     ctx,
@@ -983,6 +1023,8 @@ export function createProjectFileOps<Ctx>(deps: ProjectFileOpsDeps<Ctx>) {
     projectFileCatData,
     projectFilePutData,
     projectFileGetData,
+    projectFilePutFileData,
+    projectFileGetFileData,
     projectCopyPathData,
     projectFileRmData,
     projectFileMkdirData,
