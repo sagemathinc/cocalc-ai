@@ -23,7 +23,9 @@ import { join } from "node:path";
 import {
   parseVmSecretsResult,
   removeVmSecretsCommand,
+  VM_SECRETS_FAILED_EXIT,
   vmSecretsInput,
+  withVmSecretsCommand,
   writeVmSecretsCommand,
 } from "./vm-secrets";
 
@@ -204,3 +206,28 @@ test("commands quote the program and take secrets only on stdin", () => {
   expect(cmd.endsWith(" write '/dev/shm/sb-cloud' ckpt")).toBe(true);
   expect(() => writeVmSecretsCommand("x" as any)).toThrow("invalid role");
 });
+
+maybe(
+  "withVmSecretsCommand rewrites secrets that vanished (logind RemoveIPC) before the command runs",
+  () => {
+    // what sb-cloud would read, run in the same shell right after the writer
+    const reader = `cat ${top}/home/password; printf '|'; grep -c secret_access_key=SECRET-1 ${top}/home/creds`;
+    let r = run(withVmSecretsCommand("home", reader, top), input);
+    expect(r.status).toBe(0);
+    expect(r.stdout.trim().split("\n").pop()).toBe("PW-1|1");
+    // the files disappear between two runs, as logind's RemoveIPC deletes a
+    // user's /dev/shm files once their last session closed
+    rmSync(top, { recursive: true, force: true });
+    r = run(withVmSecretsCommand("home", reader, top), input);
+    expect(r.status).toBe(0);
+    expect(r.stdout.trim().split("\n").pop()).toBe("PW-1|1");
+    // a writer that refuses: the command never runs
+    rmSync(top, { recursive: true, force: true });
+    mkdirSync(top);
+    chmodSync(top, 0o755);
+    r = run(withVmSecretsCommand("home", "echo RAN", top), input);
+    expect(r.status).toBe(VM_SECRETS_FAILED_EXIT);
+    expect(r.stdout).not.toContain("RAN");
+    expect(parseVmSecretsResult(r.stdout).error).toMatch(/mode 755/);
+  },
+);

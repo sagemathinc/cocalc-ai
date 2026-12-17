@@ -168,6 +168,7 @@ import {
   cloudHomeStopCancelled,
   cloudHomeStopWaitsForOwner,
   cloudHomeVmsDueForSave,
+  flagOverdueCloudHomeSaves,
   CloudHomeRestoreError,
   CloudHomeStopError,
   recordCloudHomeSaveError,
@@ -4837,6 +4838,8 @@ export function startComputeVmWorker(
           payload: { trigger: "timer" },
         });
       }
+      // running VMs whose saves keep failing (or never run): say so loudly
+      await flagOverdueCloudHomeSaves();
     })()
       .catch((err) => logger.warn("cloud /home save sweep failed", { err }))
       .finally(() => {

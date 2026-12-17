@@ -26,6 +26,7 @@ export type CloudVolumeAuditAction =
   | "cloud_home_restore_failed"
   | "cloud_home_saved"
   | "cloud_home_save_failed"
+  | "cloud_home_save_overdue"
   | "cloud_home_retention_run"
   | "cloud_home_retention_failed"
   | "cloud_home_volume_renewed"

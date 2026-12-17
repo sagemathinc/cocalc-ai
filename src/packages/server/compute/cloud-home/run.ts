@@ -8,7 +8,8 @@
 // steps are tested without a VM. Each operation:
 // 1. mints a fresh prefix-scoped credential (logged, never the secret);
 // 2. writes it and the volume password to the VM's tmpfs with the checked
-//    writer (stdin only);
+//    writer (stdin only), in the same shell as every sb-cloud run (see
+//    withVmSecretsCommand: logind may delete them between sessions);
 // 3. runs sb-cloud as the VM user, never with --force;
 // 4. records the result in compute_cloud_volumes, whose SQL refuses a push
 //    from an instance that didn't complete its own restore, or one not on
@@ -38,8 +39,9 @@ import type { HubHead } from "./hub-head";
 import {
   parseVmSecretsResult,
   removeVmSecretsCommand,
+  VM_SECRETS_FAILED_EXIT,
   vmSecretsInput,
-  writeVmSecretsCommand,
+  withVmSecretsCommand,
 } from "./vm-secrets";
 import {
   cloudVolumePushAllowed,
@@ -131,18 +133,24 @@ const RESTORE_TIMEOUT_MS = 2 * 60 * 60_000;
 const PUSH_TIMEOUT_MS = 60 * 60_000;
 const SECRETS_TIMEOUT_MS = 30_000;
 
-// The last credential put on each VM volume, to log its retirement when it
-// is replaced or removed, and to reuse it for periodic saves (best effort:
-// in-memory, per worker process).
+// The last credential minted for each VM volume, to log its retirement
+// when it is replaced or removed, and to reuse it for periodic saves (best
+// effort: in-memory, per worker process). The secret parts are kept too:
+// they are written to the VM again before every sb-cloud run, since the
+// VM's copy may be gone (see withVmSecretsCommand).
 const lastCredential = new Map<
   string,
   Pick<
     MintedCloudHomeCredentials,
-    "access_key_id" | "expires_at" | "credential_id"
+    | "access_key_id"
+    | "secret_access_key"
+    | "session_token"
+    | "expires_at"
+    | "credential_id"
   > & { instance: string }
 >();
 
-/** A periodic save reuses the credential already on the VM's tmpfs while it
+/** A periodic save reuses the last credential minted for the VM while it
  * has at least this long left (minted with a 3 h TTL): a burst of saves
  * doesn't mint a credential each with the site's R2 admin token. A start
  * and the final save before stop always mint a fresh one. */
@@ -203,47 +211,55 @@ async function hubHeadMismatch(
   return undefined;
 }
 
-/** Returns whether a credential already on the VM was reused. */
-async function installCredentials(
+/** The secrets for the volume's next sb-cloud runs on the VM (the stdin of
+ * withVmSecretsCommand): a credential minted now, or the last one reused
+ * (a periodic save only). Nothing is written to the VM here: every sb-cloud
+ * run writes them first, in its own shell. */
+async function prepareCredentials(
   ctx: CloudHomeContext,
   volume: CloudVolume,
   reason: CloudHomeCredentialReason,
-): Promise<boolean> {
-  if (reusableCredential(ctx, volume, reason)) return true;
-  const minted = await mintCloudVolumeCredentials({
-    r2: ctx.r2,
-    bucket: volume.bucket,
-    volume_id: volume.id,
-    role: volume.role,
-    vm_id: ctx.vm.id,
-    reason,
-    ...(reason === "refresh"
-      ? { ttl_seconds: CLOUD_HOME_REFRESH_CREDENTIAL_TTL_SECONDS }
-      : {}),
-  });
-  const password = await getCloudVolumePassword(volume);
-  const result = await ctx.shell.run(writeVmSecretsCommand(volume.role), {
-    stdin: vmSecretsInput({
-      account_id: ctx.r2.account_id,
-      credentials: minted,
-      password,
-    }),
-    timeoutMs: SECRETS_TIMEOUT_MS,
-  });
-  const parsed = parseVmSecretsResult(result.stdout);
-  if (result.exit_code !== 0 || !parsed.ok) {
-    throw new Error(
-      `could not put the volume's credentials on the VM: ${parsed.error ?? `exit ${result.exit_code}`}`,
-    );
+): Promise<{ reused: boolean; secrets: VolumeSecrets }> {
+  const reused = reusableCredential(ctx, volume, reason);
+  if (!reused) {
+    const minted = await mintCloudVolumeCredentials({
+      r2: ctx.r2,
+      bucket: volume.bucket,
+      volume_id: volume.id,
+      role: volume.role,
+      vm_id: ctx.vm.id,
+      reason,
+      ...(reason === "refresh"
+        ? { ttl_seconds: CLOUD_HOME_REFRESH_CREDENTIAL_TTL_SECONDS }
+        : {}),
+    });
+    await retirePrevious(ctx, volume, reason);
+    lastCredential.set(key(ctx, volume.role), {
+      access_key_id: minted.access_key_id,
+      secret_access_key: minted.secret_access_key,
+      session_token: minted.session_token,
+      expires_at: minted.expires_at,
+      credential_id: minted.credential_id,
+      instance: ctx.vm.instance,
+    });
   }
-  await retirePrevious(ctx, volume, reason);
-  lastCredential.set(key(ctx, volume.role), {
-    access_key_id: minted.access_key_id,
-    expires_at: minted.expires_at,
-    credential_id: minted.credential_id,
-    instance: ctx.vm.instance,
-  });
-  return false;
+  const credential = lastCredential.get(key(ctx, volume.role))!;
+  const password = await getCloudVolumePassword(volume);
+  return {
+    reused,
+    secrets: {
+      stdin: vmSecretsInput({
+        account_id: ctx.r2.account_id,
+        credentials: credential,
+        password,
+      }),
+    },
+  };
+}
+
+/** The stdin that (re)writes a volume's secrets on the VM. Never logged. */
+interface VolumeSecrets {
+  stdin: string;
 }
 
 function key(ctx: CloudHomeContext, role: CloudVolumeRole): string {
@@ -304,31 +320,45 @@ function progressListener(
   };
 }
 
-function runSbCloud(
+/** One sb-cloud run on the VM, its secrets written (and verified) first
+ * in the same shell. Throws if they couldn't be written. */
+async function runSbCloud(
   ctx: CloudHomeContext,
   volume: CloudVolume,
+  secrets: VolumeSecrets,
   op: "init" | "pull" | "push" | "head",
   timeoutMs: number,
-) {
-  return ctx.shell.run(
-    sbCloudCommand({
-      op,
-      role: volume.role,
-      bucket: volume.bucket,
-      name: volume.id,
-      vmId: ctx.vm.id,
-    }),
-    { timeoutMs, onStderr: progressListener(ctx) },
+): Promise<VmShellResult> {
+  const result = await ctx.shell.run(
+    withVmSecretsCommand(
+      volume.role,
+      sbCloudCommand({
+        op,
+        role: volume.role,
+        bucket: volume.bucket,
+        name: volume.id,
+        vmId: ctx.vm.id,
+      }),
+    ),
+    { stdin: secrets.stdin, timeoutMs, onStderr: progressListener(ctx) },
   );
+  if (result.exit_code === VM_SECRETS_FAILED_EXIT) {
+    const parsed = parseVmSecretsResult(result.stdout);
+    throw new Error(
+      `could not put the volume's credentials on the VM: ${parsed.error ?? `exit ${result.exit_code}`}`,
+    );
+  }
+  return result;
 }
 
 async function sbCloud(
   ctx: CloudHomeContext,
   volume: CloudVolume,
+  secrets: VolumeSecrets,
   op: "init" | "pull" | "push",
   timeoutMs: number,
 ) {
-  const result = await runSbCloud(ctx, volume, op, timeoutMs);
+  const result = await runSbCloud(ctx, volume, secrets, op, timeoutMs);
   const { latest } = parseSbCloudProgress(`${result.stderr}\n`);
   return {
     ...classifySbCloudResult(result),
@@ -412,10 +442,10 @@ async function restoreCloudVolumeOnce(
   });
   let initializedNow = false;
   try {
-    await installCredentials(ctx, volume, "start");
+    const { secrets } = await prepareCredentials(ctx, volume, "start");
     if (volume.state === "new") {
       initializedNow = true;
-      const init = await sbCloud(ctx, volume, "init", PUSH_TIMEOUT_MS);
+      const init = await sbCloud(ctx, volume, secrets, "init", PUSH_TIMEOUT_MS);
       if (init.kind !== "ok") {
         return await recordFailure(volume, init);
       }
@@ -456,6 +486,7 @@ async function restoreCloudVolumeOnce(
       const status = await runSbCloud(
         ctx,
         volume,
+        secrets,
         "head",
         SECRETS_TIMEOUT_MS * 4,
       );
@@ -476,7 +507,13 @@ async function restoreCloudVolumeOnce(
     if (pull) {
       // (a retry on the same disk after an interrupted pull pulls again:
       // the instance may push only after a pull exited 0)
-      const pulled = await sbCloud(ctx, volume, "pull", RESTORE_TIMEOUT_MS);
+      const pulled = await sbCloud(
+        ctx,
+        volume,
+        secrets,
+        "pull",
+        RESTORE_TIMEOUT_MS,
+      );
       if (pulled.kind !== "ok") return await recordFailure(volume, pulled);
       if (pulled.head?.generation == null || !pulled.head.snapshot) {
         return await recordFailure(volume, {
@@ -603,12 +640,19 @@ async function pushCloudVolumeOnce(
   const started = Date.now();
   let reused = false;
   try {
-    reused = await installCredentials(ctx, volume, reason);
+    const prepared = await prepareCredentials(ctx, volume, reason);
+    reused = prepared.reused;
     if (role === "home") await scrubHome(ctx);
-    const push = await sbCloud(ctx, volume, "push", PUSH_TIMEOUT_MS);
+    const push = await sbCloud(
+      ctx,
+      volume,
+      prepared.secrets,
+      "push",
+      PUSH_TIMEOUT_MS,
+    );
     if (push.kind !== "ok") {
-      // a reused credential that may be what failed (e.g. the VM's tmpfs
-      // was cleared, or it expired): the next save mints a new one
+      // a reused credential that may be what failed (e.g. it expired or was
+      // refused): the next save mints a new one
       if (reused && credentialMayHaveFailed(push)) forgetCredential(ctx, role);
       return await recordFailure(volume, push, recordCloudVolumePushFailure);
     }

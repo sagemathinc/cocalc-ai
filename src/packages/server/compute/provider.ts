@@ -481,6 +481,22 @@ if test "$old_gid" != 1001 && ! getent group 1001 >/dev/null; then
 fi`;
 }
 
+/** On a systemd VM, logind's RemoveIPC=yes (the default) deletes the
+ * user's files in /dev/shm a few seconds after their last session ends,
+ * including sb-cloud's credentials and password (SB_CLOUD_RUN_DIR). The
+ * worker writes them in the same shell as every sb-cloud run, so this is a
+ * second line: lingering keeps the user from being "logged out" (no IPC
+ * cleanup, effective at once), and RemoveIPC=no applies whenever logind
+ * restarts. logind itself is not restarted here. Nothing on a VM without
+ * logind (container providers). */
+export function managedVmCloudHomeKeepIpcScript(): string {
+  return `if command -v loginctl >/dev/null 2>&1 && test -d /run/systemd/system; then
+  install -d -m 0755 /etc/systemd/logind.conf.d
+  printf '[Login]\\nRemoveIPC=no\\n' >/etc/systemd/logind.conf.d/50-cocalc-keep-ipc.conf
+  loginctl enable-linger user || echo "bootstrap: could not enable linger for user" >&2
+fi`;
+}
+
 /** Bootstrap lines that install this instance's hub-generated SSH host key
  * (vm-host-key.ts) as its ed25519 host key, root only (0600) in /etc/ssh,
  * never under /home. The copy kept for the host identity script below is
@@ -566,6 +582,7 @@ install -d -m 0700 -o user -g user /home/user/.ssh
 ${sshKeyInstall}
 ${instanceHostKey}${preserveSshHostIdentity}
 ${cloudHome ? managedVmCloudHomeSshKeysScript(encodedKeys) : ""}
+${cloudHome ? managedVmCloudHomeKeepIpcScript() : ""}
 install -d -m 0755 /var/lib/cocalc-managed-vm /run/cocalc-managed-vm
 printf '%s\n' '${vm.bootstrap_revision}' >/var/lib/cocalc-managed-vm/bootstrap-ready
 cp /var/lib/cocalc-managed-vm/bootstrap-ready /run/cocalc-managed-vm/bootstrap-ready

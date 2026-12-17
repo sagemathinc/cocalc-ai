@@ -33,10 +33,14 @@ import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import {
+  MAX_PUSH_SKIP_MS,
   PUSH_INTERVAL_MS,
+  SAVE_OVERDUE_MS,
+  saveOverdueSql,
   STOP_PUSH_SLOW_RETRY_MS,
   timerPushDecision,
 } from "./policy";
+import { recordCloudVolumeEvent } from "./audit";
 import { getCloudHomeConfig } from "./config";
 import {
   pushCloudVolume,
@@ -884,4 +888,70 @@ export async function cloudHomeVmsDueForSave(limit = 50): Promise<string[]> {
     [PUSH_INTERVAL_MS, limit],
   );
   return rows.map((row) => row.id);
+}
+
+/** The message put on a home volume whose saves are overdue (when it has
+ * no error of its own already). */
+export const SAVE_OVERDUE_MESSAGE = `/home has not been saved successfully for over ${Math.round(SAVE_OVERDUE_MS / 60_000)} minutes; changes since the last save would be lost if this server failed`;
+
+/** Running VMs whose /home hasn't been saved successfully for more than two
+ * periodic intervals (policy.ts, saveOverdueSql): loudly, since work is at
+ * risk: logged at error level, a durable audit event (at most one per
+ * volume every 15 minutes), and the volume's error (shown to the owner)
+ * unless a failed save already put its own there. The owner's status also
+ * says save_overdue (status.ts). Returns the VM ids flagged. */
+let lastOverdueCheck = 0;
+export async function flagOverdueCloudHomeSaves({
+  limit = 100,
+  minIntervalMs = 60_000,
+}: { limit?: number; minIntervalMs?: number } = {}): Promise<string[]> {
+  // (called from the worker's 2 s sweep)
+  if (Date.now() - lastOverdueCheck < minIntervalMs) return [];
+  lastOverdueCheck = Date.now();
+  const { rows } = await getPool().query(
+    `SELECT vm.id AS vm_id, v.id AS volume_id, v.error IS NULL AS no_error,
+            vm.id || ':g' || vm.instance_generation AS instance,
+            EXTRACT(EPOCH FROM NOW() - COALESCE(GREATEST(v.last_push_at, v.last_restore_at), NOW()))::int AS since_s
+       FROM compute_vms vm
+       JOIN compute_cloud_volumes v ON v.vm_id = vm.id AND v.role = 'home'
+      WHERE vm.metadata->>'cloud_home' = 'true'
+        AND ${saveOverdueSql("$1", "$2")}
+      LIMIT $3`,
+    [SAVE_OVERDUE_MS, MAX_PUSH_SKIP_MS, limit],
+  );
+  for (const row of rows) {
+    if (row.no_error) {
+      await getPool().query(
+        `UPDATE compute_cloud_volumes SET error=$2
+          WHERE id=$1 AND error IS NULL`,
+        [row.volume_id, SAVE_OVERDUE_MESSAGE],
+      );
+    }
+    let recorded = true;
+    try {
+      recorded = await recordCloudVolumeEvent({
+        volume_id: row.volume_id,
+        action: "cloud_home_save_overdue",
+        status: "failure",
+        actor_kind: "worker",
+        sampled: true,
+        details: {
+          vm_id: row.vm_id,
+          instance: row.instance,
+          seconds_since_last_save: row.since_s,
+        },
+      });
+    } catch {
+      // logged below instead
+    }
+    // as often as the audit event (every 15 minutes while it lasts)
+    if (recorded) {
+      logger.error("cloud /home: no successful save for too long", {
+        vm_id: row.vm_id,
+        volume_id: row.volume_id,
+        seconds_since_last_save: row.since_s,
+      });
+    }
+  }
+  return rows.map((row) => `${row.vm_id}`);
 }

@@ -106,6 +106,22 @@ if action == "write":
         except BaseException:
             os.unlink(tmp, dir_fd=rfd)
             raise
+    # verify what sb-cloud will read: each file is there, a plain file of
+    # this account, 0600, with exactly what was written
+    for key in ALLOWED:
+        if key not in data:
+            continue
+        try:
+            fd = os.open(key, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=rfd)
+        except OSError as e:
+            done(False, error="%s: missing after writing (%s)" % (key, e.strerror))
+        st = os.fstat(fd)
+        expected = len(str(data[key]).encode())
+        os.close(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != uid
+                or stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1
+                or st.st_size != expected):
+            done(False, error="%s: not as written" % key)
     done(True, files=sorted(k for k in ALLOWED if k in data))
 elif action == "remove":
     tfd = level(pfd, name, False)
@@ -133,6 +149,27 @@ export function writeVmSecretsCommand(
   top = SB_CLOUD_RUN_DIR,
 ): string {
   return vmSecretsCommand("write", role, top);
+}
+
+/** The exit code of a command from withVmSecretsCommand when the secrets
+ * couldn't be written (sb-cloud itself exits 0-5). */
+export const VM_SECRETS_FAILED_EXIT = 97;
+
+/** The secrets are (re)written, verified, then `command` runs, in ONE
+ * shell on the VM (stdin: vmSecretsInput, consumed by the writer). On a
+ * systemd VM, logind (RemoveIPC=yes, the default) deletes the user's files
+ * in /dev/shm a few seconds after the user's last session ends, and every
+ * worker command is a session of its own: secrets written by an earlier
+ * command may be gone by the time sb-cloud runs. Written in the same
+ * session as sb-cloud, they are there while it runs. If writing fails,
+ * the command exits VM_SECRETS_FAILED_EXIT with the writer's JSON line as
+ * its stdout, and `command` does not run. */
+export function withVmSecretsCommand(
+  role: CloudVolumeRole,
+  command: string,
+  top = SB_CLOUD_RUN_DIR,
+): string {
+  return `${writeVmSecretsCommand(role, top)} || exit ${VM_SECRETS_FAILED_EXIT}; ${command}`;
 }
 
 /** The command that removes a role's secrets (at stop, before the server

@@ -493,4 +493,12 @@ describe("a cloud /home VM on Nebius", () => {
     );
     expect(managedVmBootstrapScript(nebiusVm({}))).not.toContain("groupmod");
   });
+
+  it("keeps the user's /dev/shm files (sb-cloud's secrets) on a systemd VM, only for cloud /home", () => {
+    const script = managedVmBootstrapScript(nebiusVm(cloud));
+    expect(script).toContain("loginctl enable-linger user");
+    expect(script).toContain("RemoveIPC=no");
+    expect(script).toContain("test -d /run/systemd/system");
+    expect(managedVmBootstrapScript(nebiusVm({}))).not.toContain("RemoveIPC");
+  });
 });

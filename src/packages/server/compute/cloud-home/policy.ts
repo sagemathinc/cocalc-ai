@@ -39,6 +39,23 @@ export type CloudVolumeState = {
 
 export const PUSH_INTERVAL_MS = 15 * 60_000;
 export const MAX_PUSH_SKIP_MS = 60 * 60_000;
+/** A running VM whose /home hasn't been saved successfully for this long
+ * (two periodic intervals) is flagged: shown to the owner, recorded on the
+ * volume and logged at error level. A save deferred for a checkpoint being
+ * written is not overdue until MAX_PUSH_SKIP_MS. */
+export const SAVE_OVERDUE_MS = 2 * PUSH_INTERVAL_MS;
+
+/** SQL: the home volume `v` of the VM `vm` is overdue for a save ($n:
+ * SAVE_OVERDUE_MS, $m: MAX_PUSH_SKIP_MS, as int milliseconds). */
+export function saveOverdueSql(overdueParam: string, maxSkipParam: string) {
+  return `(vm.state = 'ready' AND vm.desired_state = 'running'
+    AND v.state = 'ready'
+    AND v.restored_instance = vm.id || ':g' || vm.instance_generation
+    AND COALESCE(GREATEST(v.last_push_at, v.last_restore_at), 'epoch')
+        < NOW() - (${overdueParam}::int * interval '1 millisecond')
+    AND (v.push_skipped_since IS NULL
+         OR v.push_skipped_since < NOW() - (${maxSkipParam}::int * interval '1 millisecond')))`;
+}
 export const STOP_PUSH_BUDGET_MS = 30 * 60_000;
 /** Within the budget, a failed final save is retried this soon. */
 export const STOP_PUSH_RETRY_MS = 2 * 60_000;

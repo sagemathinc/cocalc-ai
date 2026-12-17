@@ -11,6 +11,7 @@
 
 import getPool from "@cocalc/database/pool";
 import type { ComputeVmCloudHomeStatus } from "@cocalc/conat/hub/api/compute";
+import { MAX_PUSH_SKIP_MS, SAVE_OVERDUE_MS, saveOverdueSql } from "./policy";
 import { sanitizeSbCloudText } from "./sb-cloud";
 
 const ERROR_MAX_CHARS = 300;
@@ -29,6 +30,8 @@ export interface CloudHomeStatusRow {
   save_request_seq?: number | string | null;
   save_done_seq?: number | string | null;
   save_done_ok?: boolean | null;
+  /** see saveOverdueSql */
+  save_overdue?: boolean | null;
 }
 
 const STOP_BLOCKS = ["stale", "repair", "unsaved", "budget"] as const;
@@ -68,6 +71,7 @@ export function publicCloudHomeStatus(
     save_request_seq: count(home?.save_request_seq) ?? 0,
     save_done_seq: count(home?.save_done_seq) ?? 0,
     save_done_ok: home?.save_done_ok ?? null,
+    save_overdue: !!home?.save_overdue,
   };
 }
 
@@ -96,11 +100,12 @@ export async function cloudHomeStatuses(
               CASE WHEN v.stop_instance = vm.id || ':g' || vm.instance_generation
                    THEN v.stop_blocked END AS stop_blocked,
               v.restore_failed_instance = vm.id || ':g' || vm.instance_generation
-                AS restore_failed
+                AS restore_failed,
+              ${saveOverdueSql("$2", "$3")} AS save_overdue
          FROM compute_cloud_volumes v
          JOIN compute_vms vm ON vm.id = v.vm_id
         WHERE v.vm_id = ANY($1::uuid[]) AND v.role = 'home'`,
-      [vm_ids],
+      [vm_ids, SAVE_OVERDUE_MS, MAX_PUSH_SKIP_MS],
     ),
     cloudHomeSavesActive(vm_ids),
   ]);

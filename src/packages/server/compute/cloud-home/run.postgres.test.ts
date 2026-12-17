@@ -102,6 +102,8 @@ const snap = (n: number) => n.toString(16).padStart(64, "0");
 /** A VM with sb-cloud, talking to a fake R2: HEAD per volume name. */
 class FakeVm implements VmShell {
   commands: string[] = [];
+  /** the sb-cloud operations that ran */
+  ops: string[] = [];
   remote: Map<string, { generation: number; snapshot: string }>;
   pushResult:
     | "ok"
@@ -122,6 +124,9 @@ class FakeVm implements VmShell {
   quiescedAt?: number;
   scrubs = 0;
   secrets = new Map<string, any>();
+  /** a systemd VM whose logind (RemoveIPC=yes) deletes the user's /dev/shm
+   * files after each SSH session (every command is one) */
+  removeIpcAfterSession = false;
   constructor(
     remote = new Map<string, { generation: number; snapshot: string }>(),
   ) {
@@ -130,6 +135,22 @@ class FakeVm implements VmShell {
   }
   async run(command: string, opts: { stdin?: string } = {}) {
     this.commands.push(command);
+    try {
+      return await this.session(command, opts);
+    } finally {
+      if (this.removeIpcAfterSession) this.secrets.clear();
+    }
+  }
+
+  private async session(command: string, opts: { stdin?: string } = {}) {
+    // the secrets writer, then (in the same shell) the command it guards
+    const guarded = / \|\| exit 97; (.*)$/s.exec(command);
+    if (guarded && command.startsWith("python3 -I -c")) {
+      const writer = command.slice(0, guarded.index);
+      const written = await this.session(writer, opts);
+      if (written.exit_code !== 0) return { ...written, exit_code: 97 };
+      return await this.session(guarded[1], {});
+    }
     // as sb-cloud: the --json object on stdout (a push's new data in
     // summary.data_added), progress lines on stderr (the final one carries
     // the bytes transferred, which is not what the push added)
@@ -182,6 +203,17 @@ class FakeVm implements VmShell {
     const name = /SBCLOUD_NAME='([^']+)'/.exec(command)![1];
     const op = / \/usr\/local\/bin\/sb-cloud (\w+)/.exec(command)![1];
     expect(command).not.toContain("--force");
+    const role = /SBCLOUD_CREDS=\/dev\/shm\/sb-cloud\/(\w+)\/creds/.exec(
+      command,
+    )![1];
+    this.ops.push(op);
+    if (!this.secrets.get(role)?.creds || !this.secrets.get(role)?.password) {
+      return {
+        exit_code: 1,
+        stdout: "",
+        stderr: `sb-cloud: can't read the credential file /dev/shm/sb-cloud/${role}/creds: No such file or directory (os error 2)`,
+      };
+    }
     const head = this.remote.get(name);
     switch (op) {
       case "init":
@@ -315,10 +347,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     return ctx;
   }
 
-  const sbOps = (vm: FakeVm) =>
-    vm.commands
-      .map((c) => / \/usr\/local\/bin\/sb-cloud (\w+)/.exec(c)?.[1])
-      .filter(Boolean);
+  const sbOps = (vm: FakeVm) => vm.ops;
 
   test("first start, saves, restart on a new instance, saves again", async () => {
     const vm_id = randomUUID();
@@ -379,6 +408,37 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       ok: false,
       reason: "not-restored",
     });
+  });
+
+  test("secrets deleted between sessions (logind RemoveIPC) don't break periodic saves", async () => {
+    const vm_id = randomUUID();
+    const vm = new FakeVm();
+    vm.removeIpcAfterSession = true;
+    const ctx = context(vm, await instance(vm_id, 1), vm_id);
+    expect(await restoreCloudVolume(ctx, "home")).toEqual({ ok: true });
+    // the restore's session ended: /dev/shm is empty again
+    expect(vm.secrets.size).toBe(0);
+    const volume = (await getVmCloudVolume(vm_id, "home"))!;
+    const mintsBefore = mockMints.filter((m) => m.volume_id === volume.id);
+    // periodic saves (reusing the credential) and a save at stop all work:
+    // every sb-cloud run writes the secrets first, in its own session
+    for (let i = 0; i < 3; i++) {
+      expect(await pushCloudVolume(ctx, "home", "refresh")).toMatchObject({
+        ok: true,
+      });
+      expect(vm.secrets.size).toBe(0);
+    }
+    expect(mockMints.filter((m) => m.volume_id === volume.id).length).toBe(
+      mintsBefore.length,
+    );
+    expect(await pushCloudVolume(ctx, "home", "stop")).toMatchObject({
+      ok: true,
+    });
+    expect((await getVmCloudVolume(vm_id, "home"))!.head_generation).toBe(4);
+    // every sb-cloud command is guarded by the writer
+    for (const c of vm.commands.filter((c) => c.includes("bin/sb-cloud"))) {
+      expect(c.startsWith("python3 -I -c")).toBe(true);
+    }
   });
 
   test("restore and save outcomes are durable audit rows (ids only; periodic saves sampled)", async () => {
@@ -731,6 +791,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     test("a confirmed save: users quiesced first, then pushed, then released", async () => {
       const { vm, shell } = await restoredVm();
       shell.commands = [];
+      shell.ops = [];
       const result = await saveCloudHomeBeforeStop(vm, target, {
         controllerPublicKey: KEY,
         shell,
@@ -759,6 +820,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         [vm.id],
       );
       shell.commands = [];
+      shell.ops = [];
       const err = await stopError(
         saveCloudHomeBeforeStop(vm, target, {
           controllerPublicKey: KEY,
@@ -854,6 +916,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         expect(err.waiting).toBe(false);
         await blockCloudHomeFinalSave(vm.id, `${vm.id}:g1`, kind, err.message);
         shell.commands = [];
+        shell.ops = [];
         const again = await stopError(
           saveCloudHomeBeforeStop(vm, target, {
             controllerPublicKey: KEY,
@@ -918,6 +981,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       });
       // a reconcile pass calls it again: refused without touching the VM
       shell2.commands = [];
+      shell2.ops = [];
       const again = await startCloudHome(vm2, target, shell2).catch((e) => e);
       expect(again).toBeInstanceOf(CloudHomeRestoreError);
       expect(again.failures).toBe(1);
@@ -943,6 +1007,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       );
       shell.checkpointWriting = true;
       shell.commands = [];
+      shell.ops = [];
       expect(
         await saveCloudHomeNow(vm, target, shell, { trigger: "timer" }),
       ).toEqual({ home: "skipped: checkpoint" });
@@ -1065,6 +1130,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         [vm.id],
       );
       shell.commands = [];
+      shell.ops = [];
       expect(
         await saveCloudHomeNow(vm, target, shell, { trigger: "user" }),
       ).toEqual({ home: "over-cap" });

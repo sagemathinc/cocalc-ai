@@ -36,6 +36,7 @@ describe("the public cloud /home summary", () => {
       save_request_seq: 0,
       save_done_seq: 0,
       save_done_ok: null,
+      save_overdue: false,
     });
   });
 
@@ -53,6 +54,7 @@ describe("the public cloud /home summary", () => {
       save_request_seq: 0,
       save_done_seq: 0,
       save_done_ok: null,
+      save_overdue: false,
     });
   });
 

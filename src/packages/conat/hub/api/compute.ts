@@ -226,6 +226,10 @@ export interface ComputeVmCloudHomeStatus {
   save_done_seq?: number;
   /** whether the save that covered save_done_seq succeeded (null: none yet) */
   save_done_ok?: boolean | null;
+  /** the VM is running and /home hasn't been saved successfully for more
+   * than two periodic save intervals (since the later of the last save and
+   * the last restore): work since then is at risk if the server is lost */
+  save_overdue?: boolean;
 }
 
 /** A cloud /home volume without a live VM, as listed for its owner: kept

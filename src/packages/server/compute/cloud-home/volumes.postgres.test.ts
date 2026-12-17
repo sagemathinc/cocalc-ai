@@ -26,10 +26,20 @@ jest.mock("@cocalc/database/settings/secret-settings", () =>
 
 jest.mock("@cocalc/backend/logger", () => ({
   __esModule: true,
-  default: () => ({ info: () => {}, warn: () => {}, debug: () => {} }),
+  default: () => ({
+    info: () => {},
+    warn: () => {},
+    debug: () => {},
+    error: () => {},
+  }),
 }));
 
-import { cloudHomeVmsDueForSave } from "./lifecycle";
+import {
+  cloudHomeVmsDueForSave,
+  flagOverdueCloudHomeSaves,
+  SAVE_OVERDUE_MESSAGE,
+} from "./lifecycle";
+import { cloudHomeStatuses } from "./status";
 import { runWithComputeWorkLease } from "../work-lease";
 import {
   beginCloudHomeFinalSave,
@@ -89,7 +99,12 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       CREATE TABLE accounts(account_id uuid PRIMARY KEY, deleted boolean);
       CREATE TABLE compute_resource_work(id uuid PRIMARY KEY, state text,
         locked_by text, locked_at timestamp, attempt integer,
-        updated_at timestamp);
+        updated_at timestamp, resource_id uuid, action text);
+      CREATE TABLE compute_resource_events(id uuid PRIMARY KEY,
+        resource_kind text, resource_id uuid, owner_account_id uuid,
+        project_id uuid, actor_account_id uuid, actor_kind text,
+        action text, idempotency_key text, old_state text, new_state text,
+        status text, details jsonb, created_at timestamp);
     `);
   });
 
@@ -424,6 +439,103 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         duration_ms: 1000,
       }),
     ).toBe("read-only");
+  });
+
+  test("a running VM not saved for over two periodic intervals is flagged loudly", async () => {
+    const vm = async (opts: {
+      lastPushMinAgo: number | null;
+      restoreMinAgo?: number;
+      state?: string;
+      error?: string;
+      skippingMinAgo?: number;
+    }) => {
+      const id = randomUUID();
+      await pool.query(
+        "INSERT INTO compute_vms(id, state, desired_state, metadata) VALUES ($1,$2,'running',$3)",
+        [id, opts.state ?? "ready", { cloud_home: true }],
+      );
+      const v = await make(id);
+      await recordCloudVolumeInitialized(v.id);
+      await recordCloudVolumeRestore({
+        id: v.id,
+        instance: i1(v),
+        head_snapshot: null,
+        head_generation: null,
+      });
+      await pool.query(
+        `UPDATE compute_cloud_volumes
+            SET last_restore_at = NOW() - ($2::int * interval '1 minute'),
+                last_push_at = CASE WHEN $3::int IS NULL THEN NULL ELSE NOW() - ($3::int * interval '1 minute') END,
+                error = $4,
+                push_skipped_since = CASE WHEN $5::int IS NULL THEN NULL ELSE NOW() - ($5::int * interval '1 minute') END
+          WHERE id = $1`,
+        [
+          v.id,
+          opts.restoreMinAgo ?? 120,
+          opts.lastPushMinAgo,
+          opts.error ?? null,
+          opts.skippingMinAgo ?? null,
+        ],
+      );
+      return { id, volume_id: v.id };
+    };
+    // the pilot's case: restored long ago, every save since failed silently
+    const neverSaved = await vm({ lastPushMinAgo: null });
+    const failing = await vm({ lastPushMinAgo: 45, error: "sb-cloud: x" });
+    const recent = await vm({ lastPushMinAgo: 20 });
+    // restored 10 minutes ago: not overdue, though never saved
+    const justRestored = await vm({ lastPushMinAgo: null, restoreMinAgo: 10 });
+    const stopped = await vm({ lastPushMinAgo: null, state: "stopped" });
+    // deferred for a checkpoint for 20 minutes (allowed up to an hour)
+    const checkpoint = await vm({ lastPushMinAgo: 40, skippingMinAgo: 20 });
+    const flagged = new Set(
+      await flagOverdueCloudHomeSaves({ limit: 1000, minIntervalMs: 0 }),
+    );
+    expect(flagged.has(neverSaved.id)).toBe(true);
+    expect(flagged.has(failing.id)).toBe(true);
+    for (const x of [recent, justRestored, stopped, checkpoint]) {
+      expect(flagged.has(x.id)).toBe(false);
+    }
+    // the owner sees it: the error (a failing save's own error is kept) and
+    // the status flag
+    const errorOf = async (id: string) =>
+      (
+        await pool.query(
+          "SELECT error FROM compute_cloud_volumes WHERE id=$1",
+          [id],
+        )
+      ).rows[0].error;
+    expect(await errorOf(neverSaved.volume_id)).toBe(SAVE_OVERDUE_MESSAGE);
+    expect(await errorOf(failing.volume_id)).toBe("sb-cloud: x");
+    expect(await errorOf(recent.volume_id)).toBeNull();
+    const statuses = await cloudHomeStatuses([neverSaved.id, recent.id]);
+    expect(statuses.get(neverSaved.id)).toMatchObject({
+      save_overdue: true,
+      error: SAVE_OVERDUE_MESSAGE,
+    });
+    expect(statuses.get(recent.id)?.save_overdue).toBe(false);
+    // a durable audit event, sampled: a second check doesn't repeat it
+    await flagOverdueCloudHomeSaves({ limit: 1000, minIntervalMs: 0 });
+    const { rows } = await pool.query(
+      "SELECT count(*)::int AS n FROM compute_resource_events WHERE resource_id=$1 AND action='cloud_home_save_overdue'",
+      [neverSaved.volume_id],
+    );
+    expect(rows[0].n).toBe(1);
+    // a successful save clears it
+    await recordCloudVolumePush({
+      id: neverSaved.volume_id,
+      instance: `${neverSaved.id}:g1`,
+      base_generation: null,
+      head_snapshot: "s1",
+      head_generation: 1,
+      bytes_added: 1,
+      duration_ms: 1,
+    });
+    expect(await errorOf(neverSaved.volume_id)).toBeNull();
+    expect(
+      (await cloudHomeStatuses([neverSaved.id])).get(neverSaved.id)
+        ?.save_overdue,
+    ).toBe(false);
   });
 
   test("the periodic save sweep picks only running, restored, due VMs", async () => {
