@@ -20,8 +20,10 @@ import {
   stoppedVmProviderChangeUpdates,
 } from "@cocalc/server/compute/cloud-home/vm-move";
 import {
+  clearCloudVolumeRestoreFailure,
   cloudVolumePushAllowed,
   getVmCloudVolume,
+  requestCloudHomeDiscard,
 } from "@cocalc/server/compute/cloud-home/volumes";
 import {
   assertNebiusSpotOffered,
@@ -3220,8 +3222,12 @@ async function startVmLocal(opts: {
     ...stateOpts,
     desired_state: "running",
   });
-  // an explicit start gets a fresh set of provisioning attempts
-  if (result?.id) await setComputeVmProvisionFailures(result.id, null);
+  // an explicit start gets a fresh set of provisioning attempts, and
+  // retries a restore of /home that failed (the VM was stopped for it)
+  if (result?.id) {
+    await setComputeVmProvisionFailures(result.id, null);
+    await clearCloudVolumeRestoreFailure(result.id);
+  }
   return result;
 }
 
@@ -3234,9 +3240,18 @@ async function stopVmLocal(opts: {
   return await requestState({ ...opts, desired_state: "stopped" });
 }
 
-/** Save a running cloud /home VM's /home now: queues the periodic save's
- * work item, unless one is already queued or running. Only for a VM whose
- * current instance completed its restore of /home (else it must not save). */
+/** "Save /home now" is refused this soon after the last successful save:
+ * each save mints an R2 credential with the site's token (a periodic save
+ * reuses one; see run.ts) and scans /home. */
+export const CLOUD_HOME_SAVE_COOLDOWN_MS = 60_000;
+
+/** Save a running cloud /home VM's /home now: queues a save work item
+ * (never deferred for a checkpoint being written). A save already QUEUED is
+ * not repeated; one requested while a save runs is queued and runs after
+ * it (the running one may have read /home before the request). Refused
+ * within CLOUD_HOME_SAVE_COOLDOWN_MS of the last successful save. Only for
+ * a VM whose current instance completed its restore of /home (else it must
+ * not save). */
 async function saveCloudHomeLocal(opts: {
   account_id?: string;
   id_or_name: string;
@@ -3263,13 +3278,102 @@ async function saveCloudHomeLocal(opts: {
       `/home of compute VM '${vm.name}' hasn't been restored on its current server yet, so it can't be saved`,
     );
   }
-  // a save already queued or running is not repeated (enqueue skips it)
+  if (
+    home.last_push_at &&
+    Date.now() - home.last_push_at.valueOf() < CLOUD_HOME_SAVE_COOLDOWN_MS
+  ) {
+    const seconds = Math.ceil(
+      (CLOUD_HOME_SAVE_COOLDOWN_MS -
+        (Date.now() - home.last_push_at.valueOf())) /
+        1000,
+    );
+    throw new Error(
+      `/home of compute VM '${vm.name}' was saved less than a minute ago; try again in ${seconds} s`,
+    );
+  }
+  // only a QUEUED save is not repeated (enqueue skips it)
   await enqueueComputeWork({
     resource_id: vm.id,
     action: "cloud_home_save",
     idempotency_key: `cloud-home-save-now:${vm.id}:${idempotencyKey}`,
+    payload: { trigger: "user" },
+    dedupe: "queued",
   });
   return publicVm(vm);
+}
+
+/** "Stop and discard unsaved changes": the owner's explicit choice for a
+ * cloud /home VM whose stop waits for them (its final save failed for 30
+ * minutes, found someone else's save, or needs an operator). The server is
+ * deleted without saving: changes to /home since the last save are lost.
+ * Owner only (never an agent), behind fresh auth, recorded as an audit
+ * event; refused unless the stop is waiting for the owner. */
+async function stopVmDiscardUnsavedLocal(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  id_or_name: string;
+  idempotency_key: string;
+  agent_auth?: ComputeAgentAuth;
+}) {
+  if (opts.agent_auth) {
+    throw Object.assign(
+      new Error("only the VM's owner can discard unsaved /home changes"),
+      { code: 403 },
+    );
+  }
+  const accountId = requireAccount(computeCallerAccountId(opts));
+  const vm = await resolveOwned(accountId, opts.id_or_name);
+  const idempotencyKey = normalizeIdempotencyKey(opts.idempotency_key);
+  if (!cloudHomeEnabled(vm)) {
+    throw new Error(
+      `compute VM '${vm.name}' does not keep /home in cloud storage`,
+    );
+  }
+  await requireComputeOwnerFreshAuth({
+    account_id: accountId,
+    browser_id: opts.browser_id,
+    session_hash: opts.session_hash,
+  });
+  const recorded = await requestCloudHomeDiscard({
+    vm_id: vm.id,
+    instance: cloudHomeInstance(vm),
+    account_id: accountId,
+  });
+  if (!recorded) {
+    throw new Error(
+      `compute VM '${vm.name}' has no stop waiting for a decision about unsaved /home changes`,
+    );
+  }
+  const next =
+    vm.desired_state === "stopped"
+      ? vm
+      : await requestScheduledVmState({
+          vm,
+          desired_state: "stopped",
+          actor_kind: "account",
+          idempotency_key: idempotencyKey,
+        });
+  await appendComputeEvent({
+    vm,
+    actor_account_id: accountId,
+    actor_kind: "account",
+    action: "cloud_home_discard_requested",
+    idempotency_key: idempotencyKey,
+    old_state: vm.state,
+    new_state: vm.state,
+    status: "requested",
+    details: {
+      instance_generation: vm.instance_generation,
+      error: `${vm.error ?? ""}`.slice(0, 1000),
+    },
+  });
+  await enqueueComputeWork({
+    resource_id: vm.id,
+    action: "stop",
+    idempotency_key: `cloud-home-discard:${vm.id}:${idempotencyKey}`,
+  });
+  return publicVm(next);
 }
 
 async function setVmTtlLocal(opts: {
@@ -4116,6 +4220,14 @@ export async function saveCloudHome(
   return (
     (await routeComputeOwnerMutation("saveCloudHome", opts)) ??
     saveCloudHomeLocal(opts)
+  );
+}
+export async function stopVmDiscardUnsaved(
+  opts: Parameters<typeof stopVmDiscardUnsavedLocal>[0],
+) {
+  return (
+    (await routeComputeOwnerMutation("stopVmDiscardUnsaved", opts)) ??
+    stopVmDiscardUnsavedLocal(opts)
   );
 }
 export async function deleteVm(opts: Parameters<typeof deleteVmLocal>[0]) {

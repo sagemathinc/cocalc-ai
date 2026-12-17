@@ -30,6 +30,9 @@ describe("the public cloud /home summary", () => {
       last_restore_at: "2026-12-17T10:00:00Z",
       saving: false,
       error: null,
+      stop_waiting_for_owner: null,
+      restore_failed: false,
+      restore_failures: 0,
     });
   });
 
@@ -41,7 +44,36 @@ describe("the public cloud /home summary", () => {
       last_restore_at: null,
       saving: true,
       error: null,
+      stop_waiting_for_owner: null,
+      restore_failed: false,
+      restore_failures: 0,
     });
+  });
+
+  it("says when a stop waits for the owner, or a restore failed", () => {
+    expect(
+      publicCloudHomeStatus(
+        {
+          last_push_at: null,
+          last_push_ms: null,
+          last_push_bytes: null,
+          last_restore_at: null,
+          error: "x",
+          stop_blocked: "budget",
+          restore_failed: true,
+          restore_failures: "2",
+        },
+        false,
+      ),
+    ).toMatchObject({
+      stop_waiting_for_owner: "budget",
+      restore_failed: true,
+      restore_failures: 2,
+    });
+    expect(
+      publicCloudHomeStatus({ stop_blocked: "nonsense" } as any, false)
+        .stop_waiting_for_owner,
+    ).toBeNull();
   });
 
   it("sanitizes and shortens the error", () => {

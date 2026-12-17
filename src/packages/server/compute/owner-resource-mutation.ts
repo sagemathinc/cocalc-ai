@@ -34,6 +34,7 @@ const kinds = {
   startVm: "vm",
   stopVm: "vm",
   saveCloudHome: "vm",
+  stopVmDiscardUnsaved: "vm",
   deleteVm: "vm",
   setVmTtl: "vm",
   setVmFundingMode: "vm",
@@ -141,6 +142,8 @@ export async function computeOwnerMutationOnBay(
         return api.stopVm(request.opts);
       case "saveCloudHome":
         return api.saveCloudHome(request.opts);
+      case "stopVmDiscardUnsaved":
+        return api.stopVmDiscardUnsaved(request.opts);
       case "deleteVm":
         return api.deleteVm(request.opts);
       case "setVmTtl":

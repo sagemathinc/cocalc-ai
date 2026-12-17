@@ -868,8 +868,14 @@ export async function enqueueComputeWork(opts: {
   idempotency_key: string;
   payload?: Record<string, any>;
   not_before?: Date;
+  /** "queued": skip only if the same action is already queued, so work
+   * requested while one runs runs after it (e.g. "Save /home now" during a
+   * periodic save that read /home before the request) */
+  dedupe?: "queued" | "active";
 }) {
   const id = randomUUID();
+  const states =
+    opts.dedupe === "queued" ? ["queued"] : ["queued", "in_progress"];
   const { rowCount } = await pool().query(
     `INSERT INTO compute_resource_work (
        id, resource_kind, resource_id, action, idempotency_key, payload,
@@ -878,7 +884,7 @@ export async function enqueueComputeWork(opts: {
      SELECT $1,$7,$2,$3,$4,$5,'queued',0,$6,NOW(),NOW()
      WHERE NOT EXISTS (
        SELECT 1 FROM compute_resource_work
-       WHERE resource_id=$2 AND action=$3 AND state IN ('queued','in_progress')
+       WHERE resource_id=$2 AND action=$3 AND state = ANY($8::text[])
      )`,
     [
       id,
@@ -888,6 +894,7 @@ export async function enqueueComputeWork(opts: {
       opts.payload ?? {},
       opts.not_before ?? null,
       opts.resource_kind ?? "vm",
+      states,
     ],
   );
   return rowCount ? id : undefined;

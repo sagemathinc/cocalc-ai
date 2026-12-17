@@ -3911,6 +3911,7 @@ export type ComputeOwnerMutationMethod =
   | "startVm"
   | "stopVm"
   | "saveCloudHome"
+  | "stopVmDiscardUnsaved"
   | "deleteVm"
   | "setVmTtl"
   | "setVmFundingMode"

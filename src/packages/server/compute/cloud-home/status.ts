@@ -21,7 +21,14 @@ export interface CloudHomeStatusRow {
   last_push_bytes: number | string | null;
   last_restore_at: Date | string | null;
   error: string | null;
+  /** stop_blocked, only for the VM's current instance */
+  stop_blocked?: string | null;
+  /** restore_failed_instance is the VM's current instance */
+  restore_failed?: boolean | null;
+  restore_failures?: number | string | null;
 }
+
+const STOP_BLOCKS = ["stale", "repair", "unsaved", "budget"] as const;
 
 function count(value: number | string | null | undefined): number | null {
   if (value == null) return null;
@@ -51,6 +58,10 @@ export function publicCloudHomeStatus(
     last_restore_at: home?.last_restore_at ?? null,
     saving,
     error: publicCloudHomeError(home?.error),
+    stop_waiting_for_owner:
+      STOP_BLOCKS.find((b) => b === home?.stop_blocked) ?? null,
+    restore_failed: !!home?.restore_failed,
+    restore_failures: count(home?.restore_failures) ?? 0,
   };
 }
 
@@ -73,10 +84,15 @@ export async function cloudHomeStatuses(
   if (!vm_ids.length) return result;
   const [{ rows }, saving] = await Promise.all([
     getPool().query(
-      `SELECT vm_id, last_push_at, last_push_ms, last_push_bytes,
-              last_restore_at, error
-         FROM compute_cloud_volumes
-        WHERE vm_id = ANY($1::uuid[]) AND role = 'home'`,
+      `SELECT v.vm_id, v.last_push_at, v.last_push_ms, v.last_push_bytes,
+              v.last_restore_at, v.error, v.restore_failures,
+              CASE WHEN v.stop_instance = vm.id || ':g' || vm.instance_generation
+                   THEN v.stop_blocked END AS stop_blocked,
+              v.restore_failed_instance = vm.id || ':g' || vm.instance_generation
+                AS restore_failed
+         FROM compute_cloud_volumes v
+         JOIN compute_vms vm ON vm.id = v.vm_id
+        WHERE v.vm_id = ANY($1::uuid[]) AND v.role = 'home'`,
       [vm_ids],
     ),
     cloudHomeSavesActive(vm_ids),

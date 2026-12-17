@@ -203,6 +203,17 @@ export interface ComputeVmCloudHomeStatus {
   /** the last save or restore failed with this (sanitized, short) message;
    * cleared by the next success */
   error: string | null;
+  /** a stop of the current server waits for the owner, because its final
+   * save of /home: kept failing for 30 minutes ("budget", still retried),
+   * found someone else's save ("stale"), needs an operator ("repair"), or
+   * can't be done safely ("unsaved"). The VM keeps running and billed; the
+   * owner may choose compute.stopVmDiscardUnsaved. */
+  stop_waiting_for_owner?: "stale" | "repair" | "unsaved" | "budget" | null;
+  /** restoring /home failed on the current server: the VM was stopped,
+   * and starting it again retries */
+  restore_failed?: boolean;
+  /** failed restores since the last successful one */
+  restore_failures?: number;
 }
 
 export interface ComputeVmInstanceTiming {
@@ -412,6 +423,7 @@ export const compute = {
   startVm: authFirstRequireAccountOrComputeAgent,
   stopVm: authFirstRequireAccountOrComputeAgent,
   saveCloudHome: authFirstRequireAccount,
+  stopVmDiscardUnsaved: authFirstRequireAccount,
   deleteVm: authFirstRequireAccountOrComputeAgent,
   setVmTtl: authFirstRequireAccountOrComputeAgent,
   setVmFundingMode: authFirstRequireAccountOrComputeAgent,
@@ -537,6 +549,18 @@ export interface ComputeApi
    * periodic one; a save already queued or running is not repeated). */
   saveCloudHome: (opts: {
     account_id?: string;
+    id_or_name: string;
+    idempotency_key: string;
+  }) => Promise<ComputeVm>;
+  /** "Stop and discard unsaved changes": for a cloud /home VM whose stop
+   * waits for the owner (its final save of /home failed for 30 minutes,
+   * found someone else's save, or needs an operator), delete its server
+   * without saving. Changes to /home since the last save are lost. Owner
+   * only, fresh auth required, recorded as an audit event. */
+  stopVmDiscardUnsaved: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
     id_or_name: string;
     idempotency_key: string;
   }) => Promise<ComputeVm>;

@@ -3,7 +3,8 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// "Save /home now" (compute.saveCloudHome) through the real entry point, and
+// "Save /home now" (compute.saveCloudHome) and "Stop and discard unsaved
+// changes" (compute.stopVmDiscardUnsaved) through the real entry points, and
 // the cloud /home summary every public VM object carries. The database is a
 // small fake that answers the queries these paths make.
 
@@ -12,19 +13,23 @@ let homeRow: any;
 // compute_resource_work rows: the enqueue's NOT EXISTS rule is played here
 let work: { resource_id: string; action: string; state: string }[] = [];
 const inserts: any[][] = [];
+const events: any[][] = [];
+const discards: any[][] = [];
 const mockRoute = jest.fn(async (..._a: any[]) => undefined);
+const mockFreshAuth = jest.fn(async (..._a: any[]) => undefined);
 
 function query(sql: string, params: any[] = []) {
   if (/INSERT INTO compute_resource_work/.test(sql)) {
     inserts.push(params);
     expect(sql).toMatch(/NOT EXISTS/);
     const [, resource_id, action] = params;
+    const dedupeStates: string[] = params[7];
     if (
       work.some(
         (w) =>
           w.resource_id === resource_id &&
           w.action === action &&
-          (w.state === "queued" || w.state === "in_progress"),
+          dedupeStates.includes(w.state),
       )
     ) {
       return { rows: [], rowCount: 0 };
@@ -45,6 +50,15 @@ function query(sql: string, params: any[] = []) {
         .map(({ resource_id }) => ({ resource_id })),
     };
   }
+  if (/INSERT INTO compute_resource_events/.test(sql)) {
+    events.push(params);
+    return { rows: [], rowCount: 1 };
+  }
+  if (/UPDATE compute_cloud_volumes\s+SET discard_requested_at/.test(sql)) {
+    discards.push(params);
+    const ok = !!homeRow?.stop_blocked && homeRow.stop_instance === params[1];
+    return { rows: [], rowCount: ok ? 1 : 0 };
+  }
   if (/FROM compute_cloud_volumes/.test(sql)) {
     // the whole row, secrets included: only the summary's fields may leave
     return { rows: homeRow ? [homeRow] : [] };
@@ -59,6 +73,7 @@ jest.mock("@cocalc/database/pool", () => ({
 jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
   ...jest.requireActual("@cocalc/server/compute/owner-resource-mutation"),
   routeComputeOwnerMutation: (...a: any[]) => mockRoute(...a),
+  requireComputeOwnerFreshAuth: (...a: any[]) => mockFreshAuth(...a),
 }));
 jest.mock("@cocalc/server/compute/db", () => ({
   ...jest.requireActual("@cocalc/server/compute/db"),
@@ -68,7 +83,7 @@ jest.mock("@cocalc/server/compute/db", () => ({
       : undefined,
 }));
 
-import { saveCloudHome } from "./compute";
+import { saveCloudHome, stopVmDiscardUnsaved } from "./compute";
 
 const ACCOUNT = "22222222-2222-4222-8222-222222222222";
 const OTHER = "33333333-3333-4333-8333-333333333333";
@@ -110,7 +125,7 @@ function home(overrides: any = {}) {
     head_generation: 7,
     restored_instance: `${VM_ID}:g3`,
     last_restore_at: new Date("2026-12-17T10:00:00Z"),
-    last_push_at: new Date("2026-12-17T10:15:00Z"),
+    last_push_at: new Date("2026-12-16T10:15:00Z"),
     last_push_bytes: "120000000",
     last_push_ms: "14000",
     last_push_error_at: null,
@@ -131,6 +146,9 @@ beforeEach(() => {
   homeRow = home();
   work = [];
   inserts.length = 0;
+  events.length = 0;
+  discards.length = 0;
+  mockFreshAuth.mockReset();
 });
 
 describe("compute.saveCloudHome", () => {
@@ -148,14 +166,28 @@ describe("compute.saveCloudHome", () => {
     const second = await saveCloudHome(request({ idempotency_key: "save-2" }));
     expect(work).toHaveLength(1);
     expect(second.cloud_home_status?.saving).toBe(true);
-    // ... nor while it runs
+    // a save asked for while one runs is queued to run after it (the
+    // running one may have read /home before the request) ...
     work[0].state = "in_progress";
     await saveCloudHome(request({ idempotency_key: "save-3" }));
-    expect(work).toHaveLength(1);
-    // once done, a new save may be queued
-    work[0].state = "done";
+    expect(work).toHaveLength(2);
+    expect(work[1].state).toBe("queued");
+    // ... once
     await saveCloudHome(request({ idempotency_key: "save-4" }));
     expect(work).toHaveLength(2);
+    // the owner's save is never deferred for a checkpoint
+    expect(inserts[0][4]).toEqual({ trigger: "user" });
+  });
+
+  it("is refused within a minute of the last successful save", async () => {
+    homeRow = home({ last_push_at: new Date(Date.now() - 20_000) });
+    await expect(saveCloudHome(request())).rejects.toThrow(
+      /saved less than a minute ago; try again in \d+ s/,
+    );
+    expect(inserts).toHaveLength(0);
+    homeRow = home({ last_push_at: new Date(Date.now() - 61_000) });
+    await saveCloudHome(request());
+    expect(inserts).toHaveLength(1);
   });
 
   it("is routed to the VM's owning bay like stop and start", async () => {
@@ -168,12 +200,15 @@ describe("compute.saveCloudHome", () => {
     homeRow = home({ error: null });
     const vm = await saveCloudHome(request());
     expect(vm.cloud_home_status).toEqual({
-      last_save_at: new Date("2026-12-17T10:15:00Z"),
+      last_save_at: new Date("2026-12-16T10:15:00Z"),
       last_save_ms: 14000,
       last_save_bytes: 120000000,
       last_restore_at: new Date("2026-12-17T10:00:00Z"),
       saving: true,
       error: null,
+      stop_waiting_for_owner: null,
+      restore_failed: false,
+      restore_failures: 0,
     });
     const text = JSON.stringify(vm);
     for (const secret of [
@@ -234,5 +269,66 @@ describe("compute.saveCloudHome", () => {
     await expect(
       saveCloudHome(request({ idempotency_key: "" })),
     ).rejects.toThrow(/idempotency_key/);
+  });
+});
+
+describe("compute.stopVmDiscardUnsaved", () => {
+  const waiting = () =>
+    home({ stop_blocked: "budget", stop_instance: `${VM_ID}:g3` });
+
+  it("records the owner's choice, audits it and queues the stop", async () => {
+    ownedVm = runningVm({ desired_state: "stopped", error: "saving failed" });
+    homeRow = waiting();
+    await stopVmDiscardUnsaved(request({ idempotency_key: "discard-1" }));
+    expect(mockFreshAuth).toHaveBeenCalledWith(
+      expect.objectContaining({ account_id: ACCOUNT }),
+    );
+    expect(discards).toEqual([[VM_ID, `${VM_ID}:g3`, ACCOUNT]]);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toEqual(
+      expect.arrayContaining([ACCOUNT, "cloud_home_discard_requested"]),
+    );
+    expect(work).toEqual([
+      { resource_id: VM_ID, action: "stop", state: "queued" },
+    ]);
+  });
+
+  it("is routed to the VM's owning bay", async () => {
+    mockRoute.mockClear();
+    ownedVm = runningVm({ desired_state: "stopped" });
+    homeRow = waiting();
+    await stopVmDiscardUnsaved(request());
+    expect(mockRoute).toHaveBeenCalledWith("stopVmDiscardUnsaved", request());
+  });
+
+  it("is refused without fresh auth, for agents, and with no stop waiting", async () => {
+    ownedVm = runningVm({ desired_state: "stopped" });
+    homeRow = waiting();
+    mockFreshAuth.mockRejectedValueOnce(new Error("fresh auth required"));
+    await expect(stopVmDiscardUnsaved(request())).rejects.toThrow(
+      /fresh auth required/,
+    );
+    await expect(
+      stopVmDiscardUnsaved(request({ agent_auth: { token_fingerprint: "x" } })),
+    ).rejects.toThrow(/only the VM's owner/);
+    // the save succeeded meanwhile (or another server runs now)
+    homeRow = home();
+    await expect(stopVmDiscardUnsaved(request())).rejects.toThrow(
+      /no stop waiting/,
+    );
+    homeRow = home({ stop_blocked: "stale", stop_instance: `${VM_ID}:g2` });
+    await expect(stopVmDiscardUnsaved(request())).rejects.toThrow(
+      /no stop waiting/,
+    );
+    expect(events).toHaveLength(0);
+    expect(work).toHaveLength(0);
+  });
+
+  it("refuses someone else's VM", async () => {
+    homeRow = waiting();
+    await expect(
+      stopVmDiscardUnsaved(request({ account_id: OTHER })),
+    ).rejects.toThrow(/not found/);
+    expect(discards).toHaveLength(0);
   });
 });
