@@ -242,8 +242,14 @@ test("receivables list maps combined states and assignee filters", async () => {
     "2026-09-01T00:00:00.000Z",
     "--limit",
     "25",
+    "--currency",
+    "GBP",
+    "--min-amount",
+    "1000",
   ]);
 
+  assert.equal(captured.currency, "gbp");
+  assert.equal(captured.min_amount, "1000");
   assert.deepEqual(captured.workflow_states, ["ready_to_invoice"]);
   assert.deepEqual(captured.collection_states, ["overdue"]);
   assert.deepEqual(captured.fulfillment_states, ["not_provisioned"]);
@@ -1270,6 +1276,43 @@ test("manual payment requires commit and forwards exact decimal values", async (
   ]);
   assert.equal(calls, 1);
   assert.equal(captured.expected_version, 7);
+  assert.equal(captured.currency, "usd");
+});
+
+test("manual payment currency defaults to the order's currency", async () => {
+  let captured: any;
+  const api = {
+    get: async () => order({ currency: "gbp" }),
+    recordManualPayment: async (opts: any) => {
+      captured = opts;
+      return order({ currency: "gbp", collection_state: "paid", version: 8 });
+    },
+  };
+  const args = [
+    "node",
+    "test",
+    "admin",
+    "receivables",
+    "payment",
+    "record",
+    "AR-2026-000123",
+    "--amount",
+    "3900.00",
+    "--method",
+    "bank-transfer",
+    "--reference",
+    "BANK-2026-08-22",
+    "--expected-version",
+    "7",
+    "--reason",
+    "bank transfer confirmed",
+    "--commit",
+  ];
+  await setup(api).program.parseAsync(args);
+  assert.equal(captured.currency, "gbp");
+
+  await setup(api).program.parseAsync([...args, "--currency", "USD"]);
+  // An explicit currency is forwarded as given; the server rejects a mismatch.
   assert.equal(captured.currency, "usd");
 });
 

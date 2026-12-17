@@ -34,6 +34,7 @@ import type {
 import {
   COMMERCIAL_COLLECTION_STATES,
   COMMERCIAL_ORDER_DOCUMENT_MAX_BYTES,
+  COMMERCIAL_CURRENCIES,
   COMMERCIAL_FULFILLMENT_STATES,
   COMMERCIAL_NEXT_ACTIONS,
   COMMERCIAL_PAYMENT_METHODS,
@@ -221,8 +222,8 @@ function requirePositiveMoney(value: string | undefined, name: string): string {
   return amount;
 }
 
-function parseCurrency(value: string | undefined): string {
-  const currency = `${value ?? "usd"}`.trim().toLowerCase();
+function parseCurrency(value: string): string {
+  const currency = `${value}`.trim().toLowerCase();
   if (!/^[a-z]{3}$/.test(currency)) {
     throw new Error("--currency must be a three-letter ISO currency code");
   }
@@ -541,8 +542,18 @@ function registerReadCommands(
       "--next-action-due-before <iso>",
       "orders whose explicit next action is due before this time",
     )
-    .option("--min-amount <amount>", "minimum agreed total")
-    .option("--max-amount <amount>", "maximum agreed total")
+    .option(
+      "--currency <code>",
+      `only orders in this currency (${COMMERCIAL_CURRENCIES.join(", ")})`,
+    )
+    .option(
+      "--min-amount <amount>",
+      "minimum agreed total, in each order's own currency (no conversion; combine with --currency)",
+    )
+    .option(
+      "--max-amount <amount>",
+      "maximum agreed total, in each order's own currency (no conversion; combine with --currency)",
+    )
     .option("--search <text>", "free-text order search")
     .option("--cursor <cursor>", "pagination cursor")
     .option("--limit <n>", "maximum rows (1-500)", "100")
@@ -592,6 +603,9 @@ function registerReadCommands(
             opts.nextActionDueBefore,
             "--next-action-due-before",
           ),
+          ...(opts.currency != null
+            ? { currency: parseCurrency(opts.currency) }
+            : {}),
           min_amount: parseMoney(opts.minAmount, "--min-amount"),
           max_amount: parseMoney(opts.maxAmount, "--max-amount"),
           search: `${opts.search ?? ""}`.trim() || undefined,
@@ -1822,7 +1836,10 @@ function registerPaymentCommands(
         `payment method: ${COMMERCIAL_PAYMENT_METHODS.join(", ")}`,
       )
       .requiredOption("--reference <text>", "non-sensitive evidence reference")
-      .option("--currency <code>", "three-letter currency code", "usd")
+      .option(
+        "--currency <code>",
+        "three-letter currency code; defaults to the order's currency and must match it",
+      )
       .option("--received-at <iso>", "payment receipt time")
       .option("--invoice-id <uuid>", "specific internal commercial invoice id"),
     "record the manual payment",
@@ -1842,7 +1859,7 @@ function registerPaymentCommands(
               ? { commercial_invoice_id: `${opts.invoiceId}`.trim() }
               : {}),
             amount: requirePositiveMoney(opts.amount, "--amount"),
-            currency: parseCurrency(opts.currency),
+            currency: parseCurrency(opts.currency ?? order.currency),
             method: parsePaymentMethod(opts.method),
             evidence_reference: `${opts.reference ?? ""}`.trim(),
             ...(opts.receivedAt

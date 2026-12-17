@@ -29,6 +29,10 @@ import {
   ensureCommercialQuoteLifecycleSchema,
 } from "./commercial-quote-lifecycle";
 import {
+  commercialCurrencySchemaNeedsSync,
+  ensureCommercialCurrencySchema,
+} from "./commercial-currency";
+import {
   ensureSiteLicenseSchemaData,
   siteLicenseSchemaDataNeedsSync,
 } from "./site-licenses";
@@ -537,6 +541,14 @@ export async function syncSchema(
       await ensureCommercialQuoteLifecycleSchema(db);
     }
     if (
+      dbSchema.commercial_orders != null &&
+      dbSchema.commercial_quotes != null &&
+      dbSchema.commercial_invoices != null &&
+      dbSchema.commercial_payments != null
+    ) {
+      await ensureCommercialCurrencySchema(db);
+    }
+    if (
       dbSchema.site_licenses != null &&
       dbSchema.site_license_managers != null &&
       dbSchema.site_license_domain_locks != null &&
@@ -707,6 +719,16 @@ export async function schemaNeedsSync(
       (await commercialQuoteLifecycleSchemaNeedsSync(db))
     ) {
       dbg("detected stale commercial quote lifecycle guard");
+      return true;
+    }
+    if (
+      dbSchema.commercial_orders != null &&
+      dbSchema.commercial_quotes != null &&
+      dbSchema.commercial_invoices != null &&
+      dbSchema.commercial_payments != null &&
+      (await commercialCurrencySchemaNeedsSync(db))
+    ) {
+      dbg("detected legacy USD-only commercial currency guard");
       return true;
     }
     if (

@@ -63,6 +63,7 @@ import type {
 } from "@cocalc/conat/hub/api/crm";
 import type {
   CrmActivity,
+  CrmAmountsByCurrency,
   CrmBackfillCandidate,
   CrmCustomer360,
   CrmCustomerMetrics,
@@ -982,10 +983,13 @@ async function summaryForOrganization(
         "SELECT occurred_at FROM crm_activities WHERE organization_id=$1 ORDER BY occurred_at DESC,id DESC LIMIT 1",
         [organization.id],
       ),
-      db.query<{ amount: string }>(
-        `SELECT COALESCE(sum(GREATEST(i.amount_due-i.amount_paid,0)),0)::text AS amount
+      db.query<{ currency: string; amount: string }>(
+        `SELECT i.currency,sum(GREATEST(i.amount_due-i.amount_paid,0))::text AS amount
          FROM commercial_invoices i JOIN commercial_orders o ON o.id=i.commercial_order_id
-        WHERE o.crm_organization_id=$1 AND i.status IN ('open','creating','draft')`,
+        WHERE o.crm_organization_id=$1 AND i.status IN ('open','creating','draft')
+        GROUP BY i.currency
+        HAVING sum(GREATEST(i.amount_due-i.amount_paid,0)) > 0
+        ORDER BY i.currency`,
         [organization.id],
       ),
     ]);
@@ -997,7 +1001,7 @@ async function summaryForOrganization(
     open_opportunity_kinds: opportunityCount.rows[0]?.kinds ?? [],
     next_task: nextTask.rows[0] ? taskRow(nextTask.rows[0]) : null,
     latest_activity_at: iso(latest.rows[0]?.occurred_at),
-    outstanding_receivables: `${outstanding.rows[0]?.amount ?? "0"}`,
+    outstanding_receivables: amountsByCurrency(outstanding.rows),
   };
 }
 
@@ -1656,6 +1660,24 @@ export async function listExternalReferences(
   };
 }
 
+// Commercial amounts are reported per currency and never summed across
+// currencies (there is no conversion).
+function amountsByCurrency(
+  rows: Array<{ currency: string; amount: string }>,
+): CrmAmountsByCurrency {
+  return Object.fromEntries(rows.map((x) => [x.currency, x.amount]));
+}
+
+function spendByYear(
+  rows: Array<{ year: string; currency: string; amount: string }>,
+): Record<string, CrmAmountsByCurrency> {
+  const result: Record<string, CrmAmountsByCurrency> = {};
+  for (const { year, currency, amount } of rows) {
+    (result[year] ??= {})[currency] = amount;
+  }
+  return result;
+}
+
 export async function getCustomerMetrics(
   opts: CrmMetricsRequest,
 ): Promise<CrmCustomerMetrics> {
@@ -1673,18 +1695,21 @@ export async function getCustomerMetrics(
     accounts,
     latestZendesk,
   ] = await Promise.all([
-    getPool().query<{ year: string; amount: string }>(
-      `SELECT EXTRACT(YEAR FROM p.received_at)::integer::text AS year,COALESCE(sum(p.amount),0)::text AS amount
+    getPool().query<{ year: string; currency: string; amount: string }>(
+      `SELECT EXTRACT(YEAR FROM p.received_at)::integer::text AS year,p.currency,sum(p.amount)::text AS amount
          FROM commercial_payments p JOIN commercial_orders o ON o.id=p.commercial_order_id
         WHERE o.crm_organization_id=$1
           AND p.status IN ('succeeded','partially_refunded')
-        GROUP BY 1 ORDER BY 1`,
+        GROUP BY 1,2 ORDER BY 1,2`,
       [organizationId],
     ),
-    getPool().query<{ amount: string }>(
-      `SELECT COALESCE(sum(GREATEST(i.amount_due-i.amount_paid,0)),0)::text AS amount
+    getPool().query<{ currency: string; amount: string }>(
+      `SELECT i.currency,sum(GREATEST(i.amount_due-i.amount_paid,0))::text AS amount
          FROM commercial_invoices i JOIN commercial_orders o ON o.id=i.commercial_order_id
-        WHERE o.crm_organization_id=$1 AND i.status IN ('draft','creating','open')`,
+        WHERE o.crm_organization_id=$1 AND i.status IN ('draft','creating','open')
+        GROUP BY i.currency
+        HAVING sum(GREATEST(i.amount_due-i.amount_paid,0)) > 0
+        ORDER BY i.currency`,
       [organizationId],
     ),
     getPool().query<{ count: string }>(
@@ -1723,10 +1748,8 @@ export async function getCustomerMetrics(
     organization_id: organizationId,
     generated_at: generatedAt,
     scope: "reviewed CRM links on the seed control plane",
-    commercial_spend_by_year: Object.fromEntries(
-      payments.rows.map((x) => [x.year, x.amount]),
-    ),
-    outstanding_receivables: `${outstanding.rows[0]?.amount ?? "0"}`,
+    commercial_spend_by_year: spendByYear(payments.rows),
+    outstanding_receivables: amountsByCurrency(outstanding.rows),
     commercial_order_count: Number(orders.rows[0]?.count ?? 0),
     active_site_license_count: Number(licenses.rows[0]?.active ?? 0),
     historical_site_license_count: Number(licenses.rows[0]?.historical ?? 0),

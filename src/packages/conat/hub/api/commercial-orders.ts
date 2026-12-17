@@ -52,6 +52,9 @@ export interface CommercialOrderListRequest extends CommercialReadRequest {
   needs_action?: boolean;
   stale_before?: string;
   next_action_due_before?: string;
+  /** Only orders denominated in this currency (lowercase ISO code). */
+  currency?: string;
+  /** Compared with agreed_total in each order's own currency; no conversion. */
   min_amount?: string;
   max_amount?: string;
   search?: string;
@@ -426,7 +429,8 @@ export interface CommercialManualPaymentRequest extends CommercialMutationReques
   id: string;
   commercial_invoice_id?: string;
   amount: string;
-  currency: string;
+  /** Defaults to the order's currency; an explicit value must match it. */
+  currency?: string;
   received_at?: string;
   method: CommercialPaymentMethod;
   evidence_reference: string;
@@ -595,6 +599,12 @@ export interface SiteLicenseRevenueAnalyticsRequest extends CommercialReadReques
 export interface SiteLicenseRevenueAnalyticsRow {
   day: string;
   measure: SiteLicenseRevenueMeasure;
+  /**
+   * Lowercase ISO currency of amount_cents (minor units). Rows are never
+   * summed across currencies; only "usd" rows may be combined with USD
+   * revenue such as compute purchases.
+   */
+  currency: string;
   amount_cents: number;
   source_count: number;
 }

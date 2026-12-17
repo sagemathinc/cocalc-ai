@@ -482,6 +482,16 @@ function invoicePaymentKind(payment: any): "stripe" | "off-stripe" {
   );
 }
 
+// Payments on a Stripe invoice are in the invoice's currency. Never assume a
+// default: a payment recorded in the wrong currency would corrupt balances.
+function stripeInvoiceCurrency(invoice: any): string {
+  const currency = `${invoice?.currency ?? ""}`.trim().toLowerCase();
+  if (!currency) {
+    throw Error(`Stripe invoice ${invoice?.id} has no currency`);
+  }
+  return currency;
+}
+
 function offStripePayments(invoice: any) {
   return (invoice?.payments?.data ?? [])
     .filter(
@@ -492,7 +502,7 @@ function offStripePayments(invoice: any) {
     .map((payment) => ({
       id: payment.id,
       amount: fromStripeAmount(payment.amount_paid ?? payment.amount_requested),
-      currency: `${invoice.currency ?? "usd"}`.toLowerCase(),
+      currency: stripeInvoiceCurrency(invoice),
     }));
 }
 
@@ -512,7 +522,7 @@ function normalizedPayments(invoice: any) {
         amount: fromStripeAmount(
           payment.amount_paid ?? payment.amount_requested,
         ),
-        currency: `${invoice.currency ?? "usd"}`.toLowerCase(),
+        currency: stripeInvoiceCurrency(invoice),
         status: "succeeded",
         received_at:
           timestamp(payment.status_transitions?.paid_at) ??
@@ -884,7 +894,7 @@ function assertInvoiceDeliveryConfiguration(
     );
   }
   assertCommercialAutomaticTax(stripeInvoice, order);
-  if (!hasApprovedPaymentSettings(stripeInvoice)) {
+  if (!hasApprovedPaymentSettings(stripeInvoice, order.currency)) {
     throw Error(
       "Stripe invoice payment settings do not match the approved order",
     );
@@ -1115,7 +1125,9 @@ export async function createStripeCommercialInvoiceDraft(
             automatic_tax: {
               enabled: commercialTaxPolicy(order.terms_snapshot).enabled,
             },
-            payment_settings: commercialInvoicePaymentSettings(),
+            payment_settings: commercialInvoicePaymentSettings(
+              preview.currency,
+            ),
           },
           { idempotencyKey: `${keyPrefix}:invoice` },
         );
@@ -1257,7 +1269,7 @@ export async function linkExistingStripeCommercialInvoice(
           ...metadata,
           // A linked invoice with the current settings must keep them; one
           // with card + ACH only stays legacy.
-          ...(hasCurrentPaymentSettings(stripeInvoice)
+          ...(hasCurrentPaymentSettings(stripeInvoice, order.currency)
             ? commercialInvoicePaymentMetadata()
             : {}),
           flow: FLOW,
@@ -1690,7 +1702,11 @@ export async function recordStripeAwareCommercialManualPayment(
   }
   let order = await getCommercialOrder(opts.id);
   const amount = normalizePositiveMoney(opts.amount, "payment amount");
-  const currency = normalizeCurrency(opts.currency);
+  // An omitted currency means the order's currency (see
+  // recordManualCommercialPayment); an explicit one must match it.
+  const currency = `${opts.currency ?? ""}`.trim()
+    ? normalizeCurrency(opts.currency)
+    : order.currency;
   const key = commercialIdempotencyKey(
     "manual-settlement-provider",
     opts as any,
@@ -1720,7 +1736,9 @@ export async function recordStripeAwareCommercialManualPayment(
     return await recordManualCommercialPayment(opts);
   }
   if (currency !== order.currency) {
-    throw Error("payment currency does not match the order");
+    throw Error(
+      `payment currency ${currency.toUpperCase()} does not match the order currency ${order.currency.toUpperCase()}`,
+    );
   }
   const paid = order.payments
     .filter(({ status }) => status === "succeeded")
@@ -1748,7 +1766,7 @@ export async function recordStripeAwareCommercialManualPayment(
     request: {
       provider_invoice_id: invoice.provider_invoice_id,
       amount: opts.amount,
-      currency: opts.currency,
+      currency,
       method: opts.method,
     },
   });

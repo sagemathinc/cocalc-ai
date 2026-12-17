@@ -614,12 +614,37 @@ operations therefore reserve durable idempotency keys before remote calls.
 There may be only one active creating, draft, or open invoice per order.
 Corrections after finalization use void and reissue rather than editing history.
 
+## Currencies
+
+An order is denominated in exactly one currency, currently \`usd\` (the
+default) or \`gbp\`. Its quotes, invoices, and payments use the same currency.
+CoCalc never converts between currencies and never adds amounts in different
+currencies together: diagnostics, metrics, CRM customer totals, and revenue
+analytics report each currency separately, and the revenue dashboard merges
+only USD site-license amounts into its USD charts. \`admin receivables list
+--currency gbp\` restricts the queue to one currency; \`--min-amount\` and
+\`--max-amount\` compare in each order's own currency.
+
+The currency can change only while the order has no live quote, invoice, or
+recorded payment. Stripe invoices offer card and bank transfer in both
+currencies: USD adds ACH debit and a US virtual bank account (which also takes
+SWIFT wires), and GBP adds a UK virtual bank account (sort code and account
+number). Bacs Direct Debit is not offered.
+
+Membership-seat orders are fulfilled with packages created by
+\`cocalc admin purchase membership-package --price <usd>\`, which records a
+USD purchase. For a non-USD order, pass the USD equivalent of the agreed amount
+as \`--price\`, or use \`--source free\` and treat the commercial order (not the
+purchase) as the revenue record. Never pass the GBP amount as \`--price\`.
+
 ## Manual payments
 
 Use manual settlement only after verifying an external payment independently.
 Record the exact amount, currency, received date, method, and a non-secret
 reference such as a check number or bank confirmation identifier. The command
 requires fresh auth, the current version, an audit reason, and \`--commit\`.
+\`payment record --currency\` defaults to the order's currency, and a payment
+in any other currency is rejected.
 
 Manual settlement records a commercial payment. It does not add spendable
 credit to a CoCalc account.
@@ -657,8 +682,10 @@ or calculate a cross-currency total.
 local records, which can lag Stripe until webhook processing or reconciliation.
 Closing or cancelling an order does not remove an open invoice balance. The
 older \`amounts.open_amount\`, \`amounts.overdue_amount\`, and
-\`amounts.fulfilled_unpaid_amount\` fields now report USD-only invoice balances;
-use \`amounts_by_currency\` for integrations that need other currencies.
+\`amounts.fulfilled_unpaid_amount\` fields are deprecated: they report USD
+invoice balances only and silently omit GBP (or any other currency). The admin
+UI, the \`commercial_receivables_queue_amount\` metric (one series per
+\`currency\` label), and integrations must use \`amounts_by_currency\`.
 
 ### Choose the scope of invoice discovery
 

@@ -70,8 +70,10 @@ import {
 } from "../receivables/account-names";
 import { SiteLicenseSelector } from "../receivables/site-license-reference";
 import {
+  addAmountsByCurrency,
   crmMutationContext,
   filterCrmActivities,
+  moneyByCurrency,
   safeExternalHttpUrl,
   withActivityOccurredAt,
 } from "./helpers";
@@ -245,7 +247,7 @@ function CustomerCard({
             </Flex>
           </Descriptions.Item>
           <Descriptions.Item label="Receivables">
-            {money(customer.outstanding_receivables)} outstanding
+            {moneyByCurrency(customer.outstanding_receivables)} outstanding
           </Descriptions.Item>
           <Descriptions.Item label="Next action">
             {customer.next_task ? (
@@ -1244,8 +1246,8 @@ function CustomerQueue({
       (x) => x.next_task && new Date(x.next_task.due_at) < new Date(),
     ).length,
     outstanding: customers.reduce(
-      (sum, x) => sum + Number(x.outstanding_receivables),
-      0,
+      (sum, x) => addAmountsByCurrency(sum, x.outstanding_receivables),
+      {} as Record<string, number>,
     ),
   };
 
@@ -1287,7 +1289,7 @@ function CustomerQueue({
           ["Visible customers", totals.visible, "users"],
           ["Open opportunities", totals.pipeline, "line-chart"],
           ["Overdue follow-up", totals.overdue, "clock"],
-          ["Outstanding", money(totals.outstanding), "shopping-cart"],
+          ["Outstanding", moneyByCurrency(totals.outstanding), "shopping-cart"],
         ].map(([label, value, icon]) => (
           <Card className="crm-metric-card" key={`${label}`} size="small">
             <Flex align="center" gap={10}>
@@ -1627,10 +1629,10 @@ function CustomerDetail({
         <Card className="crm-metric-card">
           <Statistic
             title="Historical spend"
-            value={money(
+            value={moneyByCurrency(
               Object.values(customer.metrics.commercial_spend_by_year).reduce(
-                (sum, value) => sum + Number(value),
-                0,
+                (sum, byCurrency) => addAmountsByCurrency(sum, byCurrency),
+                {} as Record<string, number>,
               ),
             )}
           />
@@ -1638,7 +1640,7 @@ function CustomerDetail({
         <Card className="crm-metric-card">
           <Statistic
             title="Outstanding receivables"
-            value={money(customer.metrics.outstanding_receivables)}
+            value={moneyByCurrency(customer.metrics.outstanding_receivables)}
           />
         </Card>
         <Card className="crm-metric-card">

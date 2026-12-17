@@ -60,7 +60,9 @@ import {
   buildSiteLicenseAccountingView,
   SITE_LICENSE_REVENUE_MEASURES,
   siteLicenseAccountingTotals,
+  siteLicenseNonUsdTotals,
 } from "./site-license-revenue-analytics-view";
+import type { SiteLicenseNonUsdTotal } from "./site-license-revenue-analytics-view";
 
 const { Text, Title } = Typography;
 const DAYS_IN_YEAR_COMPARISON = 364;
@@ -219,6 +221,32 @@ function formatMoneyCents(cents: number): string {
     maximumFractionDigits: 0,
     minimumFractionDigits: 0,
   }).format(cents / 100);
+}
+
+/**
+ * One line per non-USD currency, e.g.
+ * "GBP: Contracted £1,000.00 · Cash collected (gross) £500.00".
+ * These amounts are excluded from every USD chart and total.
+ */
+export function siteLicenseNonUsdSummary(
+  totals: SiteLicenseNonUsdTotal[],
+): string[] {
+  const byCurrency = new Map<string, string[]>();
+  for (const { currency, measure, amount_cents } of totals) {
+    const label =
+      SITE_LICENSE_REVENUE_MEASURES.find((item) => item.measure === measure)
+        ?.label ?? measure;
+    const amount = new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: currency.toUpperCase(),
+    }).format(amount_cents / 100);
+    const parts = byCurrency.get(currency) ?? [];
+    parts.push(`${label} ${amount}`);
+    byCurrency.set(currency, parts);
+  }
+  return [...byCurrency.entries()].map(
+    ([currency, parts]) => `${currency.toUpperCase()}: ${parts.join(" · ")}`,
+  );
 }
 
 export function formatRevenueAnalyticsTableMoney(cents: number): string {
@@ -723,6 +751,15 @@ export function RevenueAnalyticsDashboard({
         end,
       })
     : undefined;
+  const siteNonUsdSummary = siteAccountingView
+    ? siteLicenseNonUsdSummary(
+        siteLicenseNonUsdTotals({
+          rows: selectedSiteLicenseRevenue,
+          start,
+          end,
+        }),
+      )
+    : [];
   const visuals = view
     ? buildMembershipAnalyticsSeriesVisuals({
         series: view.series,
@@ -1020,7 +1057,7 @@ export function RevenueAnalyticsDashboard({
                 ),
               },
               {
-                title: "Selected period",
+                title: "Selected period (USD)",
                 dataIndex: "measure",
                 align: "right",
                 render: (measure) =>
@@ -1028,6 +1065,24 @@ export function RevenueAnalyticsDashboard({
               },
             ]}
           />
+          {siteNonUsdSummary.length ? (
+            <Alert
+              type="info"
+              showIcon
+              title="Non-USD site licenses are not included in any USD figure on this page"
+              description={
+                <Space vertical size={0}>
+                  <Text>
+                    Amounts are never converted between currencies. Totals in
+                    other currencies for the selected period:
+                  </Text>
+                  {siteNonUsdSummary.map((line) => (
+                    <Text key={line}>{line}</Text>
+                  ))}
+                </Space>
+              }
+            />
+          ) : null}
         </Space>
       ) : null}
     </Space>

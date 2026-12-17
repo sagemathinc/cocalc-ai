@@ -1122,7 +1122,7 @@ async function normalizeAcceptedInvoice(opts: {
       automatic_tax: {
         enabled: commercialTaxPolicy(opts.order.terms_snapshot).enabled,
       },
-      payment_settings: commercialInvoicePaymentSettings(),
+      payment_settings: commercialInvoicePaymentSettings(opts.order.currency),
       metadata: {
         ...(invoice.metadata ?? {}),
         flow: "commercial_order",

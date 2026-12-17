@@ -36,6 +36,7 @@ describe("site license revenue analytics", () => {
     workflowState = "ready_to_invoice",
     startsAt = "2026-07-01T00:00:00Z",
     endsAt = "2026-07-03T00:00:00Z",
+    currency = "usd",
   }: {
     subtotal: string;
     siteSubtotal?: string;
@@ -43,6 +44,7 @@ describe("site license revenue analytics", () => {
     workflowState?: string;
     startsAt?: string;
     endsAt?: string;
+    currency?: string;
   }): Promise<string> {
     const id = uuid();
     await client.query(
@@ -53,7 +55,7 @@ describe("site license revenue analytics", () => {
          next_action_due_at,approved_at,approved_by_account_id,
          cancelled_at,created_by_account_id)
        VALUES ($1,$2,'Example University',$3,$4,'not_invoiced',
-               'not_provisioned','usd',$5,$5,$6,$7,$8,$9,$10,$11,$12,$11)`,
+               'not_provisioned',$13,$5,$5,$6,$7,$8,$9,$10,$11,$12,$11)`,
       [
         id,
         `AR-${id.slice(0, 8)}`,
@@ -67,6 +69,7 @@ describe("site license revenue analytics", () => {
         "2026-06-20T00:00:00Z",
         actor,
         workflowState === "cancelled" ? "2026-06-25T00:00:00Z" : null,
+        currency,
       ],
     );
     await client.query(
@@ -128,36 +131,42 @@ describe("site license revenue analytics", () => {
       {
         day: "2026-07-01",
         measure: "contracted",
+        currency: "usd",
         amount_cents: 51,
         source_count: 1,
       },
       {
         day: "2026-07-02",
         measure: "contracted",
+        currency: "usd",
         amount_cents: 50,
         source_count: 1,
       },
       {
         day: "2026-07-04",
         measure: "invoiced",
+        currency: "usd",
         amount_cents: 15_000,
         source_count: 1,
       },
       {
         day: "2026-07-05",
         measure: "collected",
+        currency: "usd",
         amount_cents: 16_500,
         source_count: 1,
       },
       {
         day: "2026-08-01",
         measure: "contracted",
+        currency: "usd",
         amount_cents: 7_500,
         source_count: 1,
       },
       {
         day: "2026-08-02",
         measure: "contracted",
+        currency: "usd",
         amount_cents: 7_500,
         source_count: 1,
       },
@@ -217,5 +226,60 @@ describe("site license revenue analytics", () => {
     expect(result.rows.some(({ measure }) => measure !== "contracted")).toBe(
       false,
     );
+  });
+
+  it("keeps each currency in its own rows and never sums across currencies", async () => {
+    const usdOrder = await insertOrder({
+      subtotal: "10.00",
+      startsAt: "2026-10-01T00:00:00Z",
+      endsAt: "2026-10-02T00:00:00Z",
+    });
+    const gbpOrder = await insertOrder({
+      subtotal: "20.00",
+      startsAt: "2026-10-01T00:00:00Z",
+      endsAt: "2026-10-02T00:00:00Z",
+      currency: "gbp",
+    });
+    await client.query(
+      `INSERT INTO commercial_payments
+        (id,commercial_order_id,provider,amount,currency,status,received_at,
+         method,recorded_by_account_id,evidence_reference,idempotency_key)
+       VALUES ($1,$2,'manual','20.00','gbp','succeeded',
+               '2026-10-01T12:00:00Z','wire',$3,'bank statement',$4)`,
+      [uuid(), gbpOrder, actor, `payment:${gbpOrder}`],
+    );
+
+    const result = await getSiteLicenseRevenueAnalytics({
+      request: {
+        reason: "test currency separation",
+        start: "2026-10-01",
+        end: "2026-10-02",
+      },
+      client,
+    });
+    expect(result.rows).toEqual([
+      {
+        day: "2026-10-01",
+        measure: "collected",
+        currency: "gbp",
+        amount_cents: 2_000,
+        source_count: 1,
+      },
+      {
+        day: "2026-10-01",
+        measure: "contracted",
+        currency: "gbp",
+        amount_cents: 2_000,
+        source_count: 1,
+      },
+      {
+        day: "2026-10-01",
+        measure: "contracted",
+        currency: "usd",
+        amount_cents: 1_000,
+        source_count: 1,
+      },
+    ]);
+    expect(usdOrder).toBeTruthy();
   });
 });

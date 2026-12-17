@@ -5,7 +5,9 @@
 
 import type { CrmActivity } from "@cocalc/util/crm";
 import {
+  addAmountsByCurrency,
   crmMutationContext,
+  moneyByCurrency,
   filterCrmActivities,
   safeExternalHttpUrl,
   withActivityOccurredAt,
@@ -92,4 +94,17 @@ test("customer website links only allow HTTP and HTTPS URLs", () => {
     safeExternalHttpUrl("https://user:secret@example.com"),
   ).toBeUndefined();
   expect(safeExternalHttpUrl("not a URL")).toBeUndefined();
+});
+
+test("commercial amounts stay per currency and are never summed across currencies", () => {
+  const total = addAmountsByCurrency(
+    addAmountsByCurrency({}, { usd: "1200", gbp: "300" }),
+    { gbp: "200.50" },
+  );
+  expect(total).toEqual({ usd: 1200, gbp: 500.5 });
+  const formatted = moneyByCurrency(total);
+  expect(formatted).toContain("£500.50");
+  expect(formatted).toContain("$1,200.00");
+  expect(formatted).not.toContain("1,700");
+  expect(moneyByCurrency({})).toBe(moneyByCurrency({ usd: "0" }));
 });

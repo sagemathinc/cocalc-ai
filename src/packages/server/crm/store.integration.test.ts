@@ -89,6 +89,7 @@ describePglite("integrated CRM store", () => {
       id UUID PRIMARY KEY,
       commercial_order_id UUID,
       amount NUMERIC,
+      currency TEXT NOT NULL DEFAULT 'usd',
       status TEXT,
       received_at TIMESTAMPTZ
     )`);
@@ -97,6 +98,7 @@ describePglite("integrated CRM store", () => {
       commercial_order_id UUID,
       amount_due NUMERIC,
       amount_paid NUMERIC,
+      currency TEXT NOT NULL DEFAULT 'usd',
       status TEXT
     )`);
     await pool.query(`CREATE TABLE site_licenses (
@@ -1152,11 +1154,35 @@ describePglite("integrated CRM store", () => {
              ($3,$2,500,'failed','2026-08-24T13:00:00Z')`,
       [randomUUID(), orderId, randomUUID()],
     );
+    // A second order in GBP: amounts stay per currency and are never summed.
+    const gbpOrderId = randomUUID();
+    await pool.query(
+      `INSERT INTO commercial_orders
+         (id,order_number,organization_name,workflow_state,collection_state,fulfillment_state,currency,agreed_total,crm_organization_id)
+       VALUES($1,'AR-2026-TESTGBP','Customer 360 University','awaiting_payment','open','not_provisioned','gbp',1000,$2)`,
+      [gbpOrderId, organization.id],
+    );
+    await pool.query(
+      `INSERT INTO commercial_payments
+         (id,commercial_order_id,amount,currency,status,received_at)
+       VALUES($1,$2,300,'gbp','succeeded','2026-09-01T12:00:00Z')`,
+      [randomUUID(), gbpOrderId],
+    );
+    await pool.query(
+      `INSERT INTO commercial_invoices
+         (id,commercial_order_id,amount_due,amount_paid,currency,status)
+       VALUES($1,$2,1000,300,'gbp','open'),
+             ($3,$4,0,0,'usd','open')`,
+      [randomUUID(), gbpOrderId, randomUUID(), orderId],
+    );
     const metrics = await store.getCustomerMetrics({
       organization: organization.id,
       reason: "verify canonical payment metrics",
     });
-    expect(metrics.commercial_spend_by_year).toEqual({ "2026": "1200" });
+    expect(metrics.commercial_spend_by_year).toEqual({
+      "2026": { gbp: "300", usd: "1200" },
+    });
+    expect(metrics.outstanding_receivables).toEqual({ gbp: "700" });
     const customer = await store.getOrganization({
       organization: organization.customer_number,
       reason: "review customer 360 fixture",

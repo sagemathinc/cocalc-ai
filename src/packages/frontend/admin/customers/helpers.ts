@@ -82,3 +82,38 @@ export function safeExternalHttpUrl(
     return;
   }
 }
+
+function formatMoney(value: string | number, currency: string): string {
+  return new Intl.NumberFormat(undefined, {
+    style: "currency",
+    currency: currency.toUpperCase(),
+    maximumFractionDigits: 2,
+  }).format(Number(value));
+}
+
+/** Add per-currency amounts into a running per-currency total. */
+export function addAmountsByCurrency(
+  total: Record<string, number>,
+  amounts: Record<string, string | number> | undefined,
+): Record<string, number> {
+  for (const [currency, amount] of Object.entries(amounts ?? {})) {
+    total[currency] = (total[currency] ?? 0) + Number(amount);
+  }
+  return total;
+}
+
+/**
+ * Format amounts keyed by currency side by side, e.g. "$1,200.00 + £300.00".
+ * Amounts in different currencies are never converted or summed.
+ */
+export function moneyByCurrency(
+  amounts: Record<string, string | number> | undefined,
+): string {
+  const entries = Object.entries(amounts ?? {})
+    .filter(([, amount]) => Number(amount) !== 0)
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (entries.length === 0) return formatMoney(0, "usd");
+  return entries
+    .map(([currency, amount]) => formatMoney(amount, currency))
+    .join(" + ");
+}

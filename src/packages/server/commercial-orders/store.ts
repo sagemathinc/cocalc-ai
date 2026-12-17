@@ -962,6 +962,9 @@ export async function listCommercialOrders(
     add("o.updated_at < ?::timestamptz", opts.stale_before);
   if (opts.next_action_due_before)
     add("o.next_action_due_at < ?::timestamptz", opts.next_action_due_before);
+  if (`${opts.currency ?? ""}`.trim())
+    add("o.currency=?", normalizeCurrency(opts.currency));
+  // Amounts compare within each order's own currency; there is no conversion.
   if (opts.min_amount)
     add(
       "o.agreed_total >= ?::numeric",
@@ -1235,6 +1238,32 @@ function assertNoActiveStripeQuote(
   }
 }
 
+// Quotes, invoices and payments carry their own currency and are never
+// converted, so an order's currency may only change while no live quote,
+// invoice or payment exists in the old one.
+function assertCurrencyChangeAllowed(order: CommercialOrder): void {
+  const quote = order.quotes.find(({ status }) => status !== "void");
+  const invoice = order.invoices.find(
+    ({ status }) => !["void", "failed"].includes(status),
+  );
+  const payment = order.payments.find(
+    ({ status }) => !["failed", "canceled"].includes(status),
+  );
+  if (quote) {
+    throw Error(
+      `currency cannot change while quote ${quote.quote_number} is ${quote.status}; void it first`,
+    );
+  }
+  if (invoice) {
+    throw Error(
+      "currency cannot change while the order has a non-void invoice; void it first",
+    );
+  }
+  if (payment) {
+    throw Error("currency cannot change after a payment has been recorded");
+  }
+}
+
 async function assertNoUnresolvedProviderOperations(
   client: Queryable,
   orderId: string,
@@ -1338,6 +1367,9 @@ async function applyCommercialOrderUpdate(
         throw Error(
           "financial terms are locked after an invoice is created; void it before revising the order",
         );
+      }
+      if (changes.currency != null && changes.currency !== before.currency) {
+        assertCurrencyChangeAllowed(before);
       }
       if (approvedTermsChange && before.approved_at && !revision) {
         throw Error(
@@ -2649,7 +2681,11 @@ export async function recordManualCommercialPayment(
 ): Promise<CommercialOrder> {
   assertProviderMutationEnums({ source: opts.source, method: opts.method });
   const amount = normalizePositiveMoney(opts.amount, "payment amount");
-  const currency = normalizeCurrency(opts.currency);
+  // An omitted currency means "the order's currency"; an explicit one must
+  // match it. Payments are never converted between currencies.
+  const requestedCurrency = `${opts.currency ?? ""}`.trim()
+    ? normalizeCurrency(opts.currency)
+    : undefined;
   const reference = `${opts.evidence_reference ?? ""}`.trim();
   if (!reference) throw Error("a non-sensitive evidence reference is required");
   return await mutateOrder(
@@ -2663,8 +2699,11 @@ export async function recordManualCommercialPayment(
       if (before.collection_mode === "complimentary") {
         throw Error("a complimentary order cannot accept payment");
       }
+      const currency = requestedCurrency ?? before.currency;
       if (currency !== before.currency)
-        throw Error("payment currency does not match the order");
+        throw Error(
+          `payment currency ${currency.toUpperCase()} does not match the order currency ${before.currency.toUpperCase()}`,
+        );
       const alreadyPaid = before.payments
         .filter(({ status }) => status === "succeeded")
         .reduce(
@@ -4370,7 +4409,7 @@ export async function backfillCommercialOrders(
           "record_payment",
         ),
         amount: payment.amount,
-        currency: entry.candidate.currency ?? "usd",
+        currency: entry.candidate.currency,
         received_at: payment.received_at,
         method: payment.method,
         evidence_reference: payment.evidence_reference,

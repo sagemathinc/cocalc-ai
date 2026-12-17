@@ -389,12 +389,20 @@ export interface CrmActivity {
   created_at: string;
 }
 
+/**
+ * Decimal amounts keyed by lowercase ISO currency code (e.g. { usd: "1200" }).
+ * Amounts in different currencies are never converted or summed; a currency
+ * with no amount is omitted, so an empty object means zero.
+ */
+export type CrmAmountsByCurrency = Record<string, string>;
+
 export interface CrmCustomerMetrics {
   organization_id: string;
   generated_at: string;
   scope: string;
-  commercial_spend_by_year: Record<string, string>;
-  outstanding_receivables: string;
+  /** Calendar year -> currency -> collected amount. */
+  commercial_spend_by_year: Record<string, CrmAmountsByCurrency>;
+  outstanding_receivables: CrmAmountsByCurrency;
   commercial_order_count: number;
   active_site_license_count: number;
   historical_site_license_count: number;
@@ -412,7 +420,7 @@ export interface CrmOrganizationSummary extends CrmOrganization {
   open_opportunity_kinds: CrmOpportunityKind[];
   next_task?: CrmTask | null;
   latest_activity_at?: string | null;
-  outstanding_receivables: string;
+  outstanding_receivables: CrmAmountsByCurrency;
 }
 
 export interface CrmSupportCustomerEvidence {
