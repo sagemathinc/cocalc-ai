@@ -6,13 +6,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createProjectFileOps } from "./project-file";
+import { copyPathOverlaps, createProjectFileOps } from "./project-file";
 
 // A scoped credential's view of several projects: the resolver returns each
 // project's filesystem as its own credential sees it (read-only grants get a
 // viewer filesystem), and fails for projects the grant does not cover.
 function createScopedProjects() {
   const writes: string[] = [];
+  const mkdirs: string[] = [];
   const memoryFs = (project: string, files: Record<string, string>) => {
     const dirs = new Set<string>(["."]);
     for (const path of Object.keys(files)) {
@@ -43,6 +44,7 @@ function createScopedProjects() {
         files[path] = data.toString();
       },
       mkdir: async (path: string) => {
+        mkdirs.push(`${project}:${path}`);
         dirs.add(path);
       },
     };
@@ -75,7 +77,7 @@ function createScopedProjects() {
     normalizeProcessExitCode: (raw) => Number(raw) || 0,
     normalizeBoolean: (value) => value === true,
   });
-  return { ops, projects, writes };
+  return { ops, projects, writes, mkdirs };
 }
 
 test("scoped credentials put and get in their own and full-runtime projects", async () => {
@@ -121,7 +123,7 @@ test("a read-only grant allows get but not put", async () => {
 });
 
 test("an ungranted project is refused for get, put and copy", async () => {
-  const { ops, writes } = createScopedProjects();
+  const { ops, writes, mkdirs } = createScopedProjects();
   await assert.rejects(
     ops.projectFileGetData({ ctx: {}, projectIdentifier: "other", src: "a" }),
     /not granted/,
@@ -157,6 +159,7 @@ test("an ungranted project is refused for get, put and copy", async () => {
     /not granted/,
   );
   assert.deepEqual(writes, []);
+  assert.deepEqual(mkdirs, []);
 });
 
 test("copy-path copies files and trees between own and full-runtime projects", async () => {
@@ -209,7 +212,7 @@ test("copy-path reads from a read-only grant but never writes into one", async (
 });
 
 test("copy-path reports a missing source without writing", async () => {
-  const { ops, writes } = createScopedProjects();
+  const { ops, writes, mkdirs } = createScopedProjects();
   await assert.rejects(
     ops.projectCopyPathData({
       ctx: {},
@@ -221,6 +224,7 @@ test("copy-path reports a missing source without writing", async () => {
     /not found/,
   );
   assert.deepEqual(writes, []);
+  assert.deepEqual(mkdirs, []);
 });
 
 test("copy-path to the project root keeps the source's name, as the hub copy does", async () => {
@@ -250,4 +254,84 @@ test("copy-path to the project root keeps the source's name, as the hub copy doe
     );
     assert.equal(projects.own.fs.files["a.txt"], undefined, `dest '${dest}'`);
   }
+});
+
+test("copy-path refuses to copy a tree into itself within one project", async () => {
+  const { ops, writes, mkdirs } = createScopedProjects();
+  for (const [src, dest] of [
+    ["src", "."],
+    ["src", "/root"],
+    ["src", "src/sub/copy"],
+    ["src", "src"],
+    ["src/", "./src/x"],
+    ["src", "~/src/x"],
+    ["src", "/root/src/x"],
+    [".", "backup"],
+    ["~", "backup"],
+  ]) {
+    await assert.rejects(
+      ops.projectCopyPathData({
+        ctx: {},
+        srcProject: "full",
+        src,
+        destProject: "full",
+        dest,
+      }),
+      /into itself/,
+      `${src} -> ${dest}`,
+    );
+  }
+  // refused before any mutation
+  assert.deepEqual(writes, []);
+  assert.deepEqual(mkdirs, []);
+});
+
+test("copy-path within one project to a sibling or another project is allowed", async () => {
+  const { ops, projects } = createScopedProjects();
+  await ops.projectCopyPathData({
+    ctx: {},
+    srcProject: "full",
+    src: "src/sub",
+    destProject: "full",
+    dest: "src/sub2",
+  });
+  assert.equal(projects.full.fs.files["src/sub2/b.txt"], "bb");
+  // the same path in another project is not an overlap
+  await ops.projectCopyPathData({
+    ctx: {},
+    srcProject: "full",
+    src: "src",
+    destProject: "own",
+    dest: "src/inner",
+  });
+  assert.equal(projects.own.fs.files["src/inner/a.txt"], "a");
+  assert.equal(copyPathOverlaps("src", "src2"), false);
+  assert.equal(copyPathOverlaps("a/b", "a"), false);
+  assert.equal(copyPathOverlaps("/tmp/x", "x"), false);
+  assert.equal(copyPathOverlaps("/", "/tmp/y"), true);
+});
+
+test("a directory copy lists the source before writing, so it is bounded", async () => {
+  // a destination that aliases the source: writes appear under the source
+  const { ops, projects } = createScopedProjects();
+  const fs = projects.full.fs;
+  const alias = (path: string) => path.replace(/^alias(\/|$)/, "src/alias$1");
+  const origWrite = fs.writeFile;
+  const origMkdir = fs.mkdir;
+  fs.writeFile = async (path: string, data: Buffer) => {
+    await origWrite(path, data);
+    await origWrite(alias(path), data);
+  };
+  fs.mkdir = async (path: string) => {
+    await origMkdir(path);
+    await origMkdir(alias(path));
+  };
+  const result = await ops.projectCopyPathData({
+    ctx: {},
+    srcProject: "full",
+    src: "src",
+    destProject: "full",
+    dest: "alias",
+  });
+  assert.equal(result.files, 2);
 });

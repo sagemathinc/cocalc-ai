@@ -87,22 +87,35 @@ test("an ordinary account session is unaffected", async () => {
   assert.equal(await resolve(OWN), undefined);
   assert.deepEqual(opened, []);
   assert.equal(
-    usesScopedCredential({ remote: { user: { auth_actor: "account" } } }),
+    usesScopedCredential({
+      remote: { user: { account_id: OTHER, auth_actor: "account" } },
+    }),
     false,
   );
-  assert.equal(usesScopedCredential({ remote: { user: {} } }), false);
+  // an account-level API key connects as the account: it keeps the hub copy
+  assert.equal(
+    usesScopedCredential({ remote: { user: { account_id: OTHER } } }),
+    false,
+  );
 });
 
-test("API keys, managed connector keys and agent tokens are scoped", () => {
-  assert.equal(usesScopedCredential({ apiKey: "k" }), true);
+test("managed connector keys, agent tokens and project-scoped keys are scoped", () => {
   assert.equal(
     usesScopedCredential({
       managedConnector: { keyFile: "/k", sourceProjectId: OWN },
+      remote: { user: { account_id: OTHER } },
     }),
     true,
   );
   assert.equal(
-    usesScopedCredential({ remote: { user: { auth_actor: "agent" } } }),
+    usesScopedCredential({
+      remote: { user: { account_id: OTHER, auth_actor: "agent" } },
+    }),
     true,
   );
+  assert.equal(
+    usesScopedCredential({ remote: { user: { project_id: OWN } } }),
+    true,
+  );
+  assert.equal(usesScopedCredential({ remote: { user: {} } }), true);
 });

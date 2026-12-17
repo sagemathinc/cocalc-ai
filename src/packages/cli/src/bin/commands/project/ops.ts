@@ -1005,9 +1005,11 @@ export function registerProjectOpsCommands(
       ) => {
         await withContext(command, "project copy-path", async (ctx) => {
           if (usesScopedCredential(ctx)) {
-            // API keys and agent credentials cannot start the hub's
-            // account-level copy; copy through each project's own scoped
-            // connection instead, as `project exec` and file get/put do.
+            // Agent tokens, managed connector keys and project-scoped keys
+            // cannot start the hub's account-level copy; copy through each
+            // project's own scoped connection instead, as `project exec` and
+            // file get/put do. Account sessions and account API keys keep
+            // the hub copy.
             if (opts.allowOversizedSkip) {
               throw new Error(
                 "--allow-oversized-skip applies only to account copies; scoped credentials copy files directly",

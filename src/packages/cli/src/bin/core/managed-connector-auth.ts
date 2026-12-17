@@ -69,17 +69,25 @@ export function defaultApiKey({
   );
 }
 
-// API keys, managed connector keys and agent tokens are scoped to specific
-// projects and capabilities; account-level hub RPCs are not available to them.
+// Whether the connection is not an account principal, so account-level hub
+// RPCs (such as the hub's copy between projects) are refused for it: managed
+// connector keys, agent tokens, and project-scoped keys or sessions (no
+// account id). Account sessions and account-level API keys are account
+// principals.
 export function usesScopedCredential(ctx: {
-  apiKey?: string;
   managedConnector?: ManagedConnectorCredential;
-  remote?: { user?: { auth_actor?: string } | null } | null;
+  remote?: {
+    user?: {
+      account_id?: string | null;
+      project_id?: string | null;
+      auth_actor?: string;
+    } | null;
+  } | null;
 }): boolean {
   return (
-    !!ctx.apiKey ||
     !!ctx.managedConnector ||
-    ctx.remote?.user?.auth_actor === "agent"
+    ctx.remote?.user?.auth_actor === "agent" ||
+    !isValidUUID(`${ctx.remote?.user?.account_id ?? ""}`)
   );
 }
 

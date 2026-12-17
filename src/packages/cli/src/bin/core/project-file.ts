@@ -13,6 +13,27 @@ export function isProjectRootPath(path: string): boolean {
   return p === "" || p === "." || p === "/root" || p === "~";
 }
 
+// A project path relative to the home directory ("." is home), or absolute
+// when it is outside home, so two spellings of one path compare equal.
+function homeRelativePath(path: string): string {
+  let p = posix.normalize(`${path ?? ""}`.trim() || ".");
+  if (p === "~" || p === "/root") return ".";
+  if (p.startsWith("~/")) p = p.slice(2);
+  else if (p.startsWith("/root/")) p = p.slice("/root/".length);
+  p = posix.normalize(p || ".");
+  return p.length > 1 ? p.replace(/\/+$/, "") : p;
+}
+
+/** Whether copying src to dest within one project would write into the
+ * tree being copied (dest is src or inside it). */
+export function copyPathOverlaps(src: string, dest: string): boolean {
+  const s = homeRelativePath(src);
+  const d = homeRelativePath(dest);
+  if (s === "/" || d === s) return true;
+  if (s === ".") return !d.startsWith("/");
+  return d.startsWith(`${s}/`);
+}
+
 export type ProjectFileCheckResult = {
   step: string;
   status: "ok" | "fail" | "skip";
@@ -348,6 +369,14 @@ export function createProjectFileOps<Ctx>(deps: ProjectFileOpsDeps<Ctx>) {
       destRoot && srcPath !== "." && srcPath !== "/"
         ? posix.basename(srcPath)
         : posix.normalize(dest.trim() || ".");
+    if (
+      source.project.project_id === target.project.project_id &&
+      copyPathOverlaps(srcPath, destPath)
+    ) {
+      throw new Error(
+        `cannot copy '${src}' into itself ('${destPath}' is inside the source)`,
+      );
+    }
     let files = 0;
     let bytes = 0;
     const skipped: string[] = [];
@@ -360,8 +389,14 @@ export function createProjectFileOps<Ctx>(deps: ProjectFileOpsDeps<Ctx>) {
       bytes += buffer.length;
     };
 
-    const copyDirectory = async (from: string, to: string) => {
-      await mkdir(to, { recursive: true });
+    // The whole source tree is listed before anything is written, so the copy
+    // is bounded by the source as it was, even if the destination aliases it.
+    const listTree = async (
+      from: string,
+      to: string,
+      out: { dir: boolean; from: string; to: string }[],
+    ) => {
+      out.push({ dir: true, from, to });
       const listing = await source.fs.getListing(from);
       const entries = listing?.files ?? {};
       for (const name of Object.keys(entries).sort()) {
@@ -371,9 +406,20 @@ export function createProjectFileOps<Ctx>(deps: ProjectFileOpsDeps<Ctx>) {
         if (info.isSymLink) {
           skipped.push(child);
         } else if (info.isDir) {
-          await copyDirectory(child, posix.join(to, name));
+          await listTree(child, posix.join(to, name), out);
         } else {
-          await copyFile(child, posix.join(to, name));
+          out.push({ dir: false, from: child, to: posix.join(to, name) });
+        }
+      }
+      return out;
+    };
+
+    const copyDirectory = async (from: string, to: string) => {
+      for (const entry of await listTree(from, to, [])) {
+        if (entry.dir) {
+          await mkdir(entry.to, { recursive: true });
+        } else {
+          await copyFile(entry.from, entry.to);
         }
       }
     };
