@@ -92,7 +92,7 @@ import {
   hubCallByName as hubCallByNameCore,
   withTimeout,
 } from "./core/context";
-import { isProjectScopedRemoteForProject } from "./core/remote-scope";
+import { resolveCurrentProjectConatClient as resolveCurrentProjectConatClientCore } from "./core/current-project-client";
 import {
   callHubWithApiKey,
   getProjectHostAccessWithApiKey,
@@ -2425,16 +2425,18 @@ async function resolveProjectFilesystem(
   projectIdentifier?: string,
   cwd = process.cwd(),
 ): Promise<{ project: ProjectRow; fs: FilesystemClient; readOnly?: boolean }> {
-  if (
-    ctx.currentProjectClient &&
-    (!projectIdentifier || projectIdentifier === ctx.currentProjectId)
-  ) {
-    const project_id = ctx.currentProjectId!;
+  // The credential's own project: the same connection `project exec` uses,
+  // with no account-level routing lookup.
+  const current = await resolveCurrentProjectConatClient(
+    ctx,
+    projectIdentifier,
+  );
+  if (current) {
     return {
-      project: { project_id, title: project_id, host_id: null },
+      project: current.project,
       fs: fsClient({
-        client: ctx.currentProjectClient,
-        subject: fsSubject({ project_id }),
+        client: current.client,
+        subject: fsSubject({ project_id: current.project.project_id }),
         timeout: ctx.timeoutMs,
       }),
     };
@@ -2546,61 +2548,29 @@ async function resolveProjectProjectApi(
   return { project, api };
 }
 
+async function resolveCurrentProjectConatClient(
+  ctx: CommandContext,
+  projectIdentifier?: string,
+): Promise<{ project: ProjectRow; client: ConatClient } | undefined> {
+  return await resolveCurrentProjectConatClientCore<ConatClient>({
+    ctx,
+    projectIdentifier,
+    agentMode: isCliAgentModeEnabled(),
+    openCurrentProjectConnection,
+    maxTransportTimeoutMs: MAX_TRANSPORT_TIMEOUT_MS,
+  });
+}
+
 async function resolveProjectConatClient(
   ctx: CommandContext,
   projectIdentifier?: string,
   cwd = process.cwd(),
 ): Promise<{ project: ProjectRow; client: ConatClient }> {
-  const explicitIdentifier = `${projectIdentifier ?? ""}`.trim();
-  const envProjectId = `${process.env.COCALC_PROJECT_ID ?? ""}`.trim();
-  if (
-    ctx.currentProjectId &&
-    (!explicitIdentifier || explicitIdentifier === ctx.currentProjectId)
-  ) {
-    return {
-      project: {
-        project_id: ctx.currentProjectId,
-        title: ctx.currentProjectId,
-        host_id: null,
-      },
-      client: ctx.currentProjectClient!,
-    };
-  }
-  if (
-    isCliAgentModeEnabled() &&
-    !ctx.apiKey &&
-    !ctx.globals.disableEnvAuthDefaults &&
-    isValidUUID(envProjectId) &&
-    (!explicitIdentifier || explicitIdentifier === envProjectId)
-  ) {
-    const current = await openCurrentProjectConnection({
-      apiBaseUrl: ctx.apiBaseUrl,
-      projectId: envProjectId,
-      timeoutMs: Math.min(ctx.timeoutMs, MAX_TRANSPORT_TIMEOUT_MS),
-    });
-    return {
-      project: {
-        project_id: current.project.project_id,
-        title: current.project.title,
-        host_id: current.project.host_id,
-      },
-      client: current.client,
-    };
-  }
-  if (
-    isValidUUID(envProjectId) &&
-    (!explicitIdentifier || explicitIdentifier === envProjectId) &&
-    isProjectScopedRemoteForProject(ctx.remote, envProjectId)
-  ) {
-    return {
-      project: {
-        project_id: envProjectId,
-        title: envProjectId,
-        host_id: null,
-      },
-      client: ctx.remote.client,
-    };
-  }
+  const current = await resolveCurrentProjectConatClient(
+    ctx,
+    projectIdentifier,
+  );
+  if (current) return current;
   const project = await resolveProjectFromArgOrContext(
     ctx,
     projectIdentifier,
@@ -2620,6 +2590,7 @@ const {
   projectFileCatData,
   projectFilePutData,
   projectFileGetData,
+  projectCopyPathData,
   projectFileRmData,
   projectFileMkdirData,
   projectFileRgData,
@@ -3325,6 +3296,7 @@ const projectCommandDeps = {
   mkdirLocal,
   writeFileLocal,
   projectFileGetData,
+  projectCopyPathData,
   projectFileRmData,
   projectFileMkdirData,
   projectFileRgData,

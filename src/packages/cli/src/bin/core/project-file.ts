@@ -5,7 +5,13 @@
  * the end-to-end project file health checks used by both direct CLI commands
  * and daemon-backed file command handlers.
  */
-import { dirname } from "node:path";
+import { dirname, posix } from "node:path";
+
+/** The project root as a copy destination: "", ".", "/", "/root" or "~". */
+export function isProjectRootPath(path: string): boolean {
+  const p = `${path ?? ""}`.trim().replace(/\/+$/, "");
+  return p === "" || p === "." || p === "/root" || p === "~";
+}
 
 export type ProjectFileCheckResult = {
   step: string;
@@ -306,6 +312,129 @@ export function createProjectFileOps<Ctx>(deps: ProjectFileOpsDeps<Ctx>) {
       bytes: buffer.length,
       content_base64: buffer.toString("base64"),
       status: "downloaded",
+    };
+  }
+
+  // Copy a file or directory tree between projects through each project's own
+  // filesystem connection, so every side is authorized by the project host for
+  // the credential in use: reads by the source grant (read-only grants keep
+  // their directory limits), writes only with write access to the destination.
+  // Used when the credential cannot start the hub's account-level copy.
+  async function projectCopyPathData({
+    ctx,
+    srcProject,
+    src,
+    destProject,
+    dest,
+    cwd,
+  }: {
+    ctx: Ctx;
+    srcProject: string;
+    src: string;
+    destProject: string;
+    dest: string;
+    cwd?: string;
+  }): Promise<Record<string, unknown>> {
+    const source = await resolveProjectFilesystem(ctx, srcProject, cwd);
+    const target = await resolveProjectFilesystem(ctx, destProject, cwd);
+    assertWritableProjectFilesystem(target.readOnly);
+    const writeFile = requireProjectFilesystemMethod(target.fs, "writeFile");
+    const mkdir = requireProjectFilesystemMethod(target.fs, "mkdir");
+    const srcPath = posix.normalize(src.trim() || ".");
+    // as the hub's copy: --dest is the exact target, except the project root,
+    // which receives the source under its own name
+    const destRoot = isProjectRootPath(dest);
+    const destPath =
+      destRoot && srcPath !== "." && srcPath !== "/"
+        ? posix.basename(srcPath)
+        : posix.normalize(dest.trim() || ".");
+    if (
+      `${source.project.project_id}`.toLowerCase() ===
+      `${target.project.project_id}`.toLowerCase()
+    ) {
+      // (Ids compare case-insensitively: an id typed in upper case may come
+      // back as typed.) A path seen through the host's aliases (home, ~, /home/user, ..,
+      // symlinks) can't be reliably compared here, and a copy into its own
+      // source would overwrite files before reading them. In-project copies
+      // are left to `project exec -- cp`.
+      throw new Error(
+        "scoped copy-path copies between two different projects; to copy within one project use `cocalc project exec -- cp -a <src> <dest>`",
+      );
+    }
+    let files = 0;
+    let bytes = 0;
+    const skipped: string[] = [];
+
+    const copyFile = async (from: string, to: string) => {
+      const data = await source.fs.readFile(from);
+      const buffer = Buffer.isBuffer(data) ? data : Buffer.from(String(data));
+      await writeFile(to, buffer);
+      files += 1;
+      bytes += buffer.length;
+    };
+
+    // The whole source tree is listed before anything is written, so the copy
+    // is bounded by the source as it was, even if the destination aliases it.
+    const listTree = async (
+      from: string,
+      to: string,
+      out: { dir: boolean; from: string; to: string }[],
+    ) => {
+      out.push({ dir: true, from, to });
+      const listing = await source.fs.getListing(from);
+      const entries = listing?.files ?? {};
+      for (const name of Object.keys(entries).sort()) {
+        if (name === "." || name === "..") continue;
+        const info: any = entries[name] ?? {};
+        const child = posix.join(from, name);
+        if (info.isSymLink) {
+          skipped.push(child);
+        } else if (info.isDir) {
+          await listTree(child, posix.join(to, name), out);
+        } else {
+          out.push({ dir: false, from: child, to: posix.join(to, name) });
+        }
+      }
+      return out;
+    };
+
+    const copyDirectory = async (from: string, to: string) => {
+      for (const entry of await listTree(from, to, [])) {
+        if (entry.dir) {
+          await mkdir(entry.to, { recursive: true });
+        } else {
+          await copyFile(entry.from, entry.to);
+        }
+      }
+    };
+
+    let isDir = srcPath === "." || srcPath === "/";
+    if (!isDir) {
+      const parent = await source.fs.getListing(posix.dirname(srcPath));
+      const info: any = parent?.files?.[posix.basename(srcPath)];
+      if (info == null) {
+        throw new Error(`source path '${src}' not found`);
+      }
+      if (info.isSymLink) {
+        throw new Error(`source path '${src}' is a symbolic link`);
+      }
+      isDir = !!info.isDir;
+    }
+    if (isDir) {
+      await copyDirectory(srcPath, destPath);
+    } else {
+      await mkdir(posix.dirname(destPath), { recursive: true });
+      await copyFile(srcPath, destPath);
+    }
+    return {
+      src_project_id: source.project.project_id,
+      src_path: src,
+      dest_project_id: target.project.project_id,
+      dest_path: dest,
+      files,
+      bytes,
+      ...(skipped.length ? { skipped_symlinks: skipped } : {}),
+      status: "succeeded",
     };
   }
 
@@ -854,6 +983,7 @@ export function createProjectFileOps<Ctx>(deps: ProjectFileOpsDeps<Ctx>) {
     projectFileCatData,
     projectFilePutData,
     projectFileGetData,
+    projectCopyPathData,
     projectFileRmData,
     projectFileMkdirData,
     projectFileRgData,
