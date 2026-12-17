@@ -6,7 +6,10 @@
 import "@testing-library/jest-dom";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import KeptCloudHomes, { KEPT_HOME_DELETE_TEXT } from "./compute-vm-kept-homes";
+import KeptCloudHomes, {
+  KEPT_HOME_DELETE_TEXT,
+  keptHomeExpiryDate,
+} from "./compute-vm-kept-homes";
 
 const ID = "44444444-4444-4444-8444-444444444444";
 const kept = {
@@ -21,7 +24,10 @@ const kept = {
   created_at: new Date().toISOString(),
   delete_requested_at: null,
   cleanup_waiting: false,
+  expires_at: new Date(Date.now() + 100 * 24 * 3600_000).toISOString(),
+  renew_days: 180,
 } as const;
+const RENEWED = new Date(Date.now() + 180 * 24 * 3600_000).toISOString();
 
 function setup(list: any[] = [kept]) {
   const api = {
@@ -30,6 +36,9 @@ function setup(list: any[] = [kept]) {
       list.map((v) =>
         v.id === id ? { ...v, state: "deleting", cleanup_waiting: true } : v,
       ),
+    ),
+    renewCloudVolume: jest.fn(async ({ id }: any) =>
+      list.map((v) => (v.id === id ? { ...v, expires_at: RENEWED } : v)),
     ),
   };
   const runFreshAuthAction = jest.fn(async (action: () => Promise<void>) => {
@@ -108,5 +117,61 @@ describe("Kept /home data", () => {
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(api.deleteCloudVolume).not.toHaveBeenCalled();
+  });
+
+  it("shows when a kept /home is deleted, and renews it with fresh auth", async () => {
+    const user = userEvent.setup();
+    const { api, runFreshAuthAction } = setup();
+    const section = await screen.findByRole("region", {
+      name: "Kept /home data",
+    });
+    expect(
+      within(section).getByText(keptHomeExpiryDate(kept.expires_at)),
+    ).toBeInTheDocument();
+    const button = within(section).getByRole("button", {
+      name: "Renew the kept /home of gpu-box for 180 days",
+    });
+    // keyboard operable
+    button.focus();
+    expect(button).toHaveFocus();
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(api.renewCloudVolume).toHaveBeenCalledWith({
+        id: ID,
+        idempotency_key: "key-1",
+        browser_id: "browser-1",
+      }),
+    );
+    expect(runFreshAuthAction).toHaveBeenCalled();
+    expect(
+      await within(section).findByText(
+        `/home of gpu-box is kept until ${keptHomeExpiryDate(RENEWED)}.`,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(section).getByText(keptHomeExpiryDate(RENEWED)),
+    ).toBeInTheDocument();
+    expect(api.deleteCloudVolume).not.toHaveBeenCalled();
+  });
+
+  it("warns when a kept /home is deleted within a week", async () => {
+    const soon = new Date(Date.now() + 2 * 24 * 3600_000).toISOString();
+    setup([{ ...kept, expires_at: soon }]);
+    const section = await screen.findByRole("region", {
+      name: "Kept /home data",
+    });
+    expect(
+      within(section).getByText(
+        `${keptHomeExpiryDate(soon)} (soon: renew to keep it)`,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("a volume being deleted has no expiry and no renew", async () => {
+    setup([{ ...kept, state: "deleting", expires_at: null, renew_days: null }]);
+    const section = await screen.findByRole("region", {
+      name: "Kept /home data",
+    });
+    expect(within(section).queryByRole("button", { name: /Renew/ })).toBeNull();
   });
 });

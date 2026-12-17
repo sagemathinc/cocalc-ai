@@ -236,6 +236,12 @@ export interface ComputeCloudVolume {
   delete_requested_at: string | Date | null;
   /** deleting, but some stored bytes are still locked (retried daily) */
   cleanup_waiting: boolean;
+  /** a kept volume is deleted after this unless renewed (null while
+   * deleting, or before a system-deleted VM's volume is detached) */
+  expires_at?: string | Date | null;
+  /** how many days a renewal keeps it from then: 180 if the owner chose
+   * Keep, 30 if the system deleted the VM */
+  renew_days?: number | null;
 }
 
 export interface ComputeVmInstanceTiming {
@@ -449,6 +455,7 @@ export const compute = {
   deleteVm: authFirstRequireAccountOrComputeAgent,
   listCloudVolumes: authFirstRequireAccount,
   deleteCloudVolume: authFirstRequireAccount,
+  renewCloudVolume: authFirstRequireAccount,
   setVmTtl: authFirstRequireAccountOrComputeAgent,
   setVmFundingMode: authFirstRequireAccountOrComputeAgent,
   setVmMachineType: authFirstRequireAccountOrComputeAgent,
@@ -609,6 +616,16 @@ export interface ComputeApi
   /** Delete a kept cloud /home volume (owner only, fresh auth): unreadable
    * at once, stored bytes removed within 7 days. Returns the new list. */
   deleteCloudVolume: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    id: string;
+    idempotency_key: string;
+  }) => Promise<ComputeCloudVolume[]>;
+  /** Renew a kept cloud /home volume (owner only, fresh auth): it then
+   * expires renew_days from now (never earlier than before). Returns the
+   * new list. */
+  renewCloudVolume: (opts: {
     account_id?: string;
     browser_id?: string;
     session_hash?: string;

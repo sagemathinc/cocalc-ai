@@ -19,6 +19,7 @@ Table({
       "state",
       "detached_from_vm_id",
       "retention_next_at",
+      "expires_at",
     ],
     // one volume per role per VM (NULL vm_id rows are detached volumes)
     pg_unique_indexes: ["vm_id, role"],
@@ -37,6 +38,19 @@ Table({
       desc: "The VM the volume belonged to before it was detached.",
     },
     detached_at: { type: "timestamp" },
+    expires_at: {
+      type: "timestamp",
+      desc: "A kept volume (its VM deleted) is deleted after this (delete_reason expired): 180 days after the owner chose Keep, 30 days after a VM deleted by the system. The owner can renew it.",
+    },
+    kept_by: {
+      type: "string",
+      pg_type: "VARCHAR(16)",
+      desc: "Why the volume is kept: owner (the owner chose Keep when deleting the VM) or system (the system deleted the VM: expired lease, billing). Sets the renewal period.",
+    },
+    expiry_notified_days: {
+      type: "integer",
+      desc: "The last expiry notice sent for the current expires_at: 7 or 1 (days before). Cleared on renewal.",
+    },
     owner_account_id: { type: "uuid", desc: "Account that owns the volume." },
     owning_bay_id: {
       type: "string",
@@ -69,7 +83,7 @@ Table({
     delete_reason: {
       type: "string",
       pg_type: "VARCHAR(32)",
-      desc: "vm-delete, volume-delete or account-delete.",
+      desc: "vm-delete, volume-delete, account-delete or expired (a kept volume past expires_at).",
     },
     cleanup_attempts: {
       type: "integer",

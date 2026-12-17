@@ -26,7 +26,20 @@ jest.mock("@cocalc/database/settings/secret-settings", () =>
 );
 jest.mock("@cocalc/backend/logger", () => ({
   __esModule: true,
-  default: () => ({ info: () => {}, warn: () => {}, debug: () => {} }),
+  default: () => ({
+    info: () => {},
+    warn: () => {},
+    debug: () => {},
+    error: () => {},
+  }),
+}));
+jest.mock("@cocalc/server/bay-config", () => ({
+  getConfiguredBayId: () => "bay-0",
+}));
+jest.mock("../funding/resource-notices", () => ({
+  sendComputeResourceNotice: async () => {
+    throw new Error("pass notify in tests");
+  },
 }));
 
 import {
@@ -39,6 +52,8 @@ import {
   shredCloudVolumes,
   type CloudVolumeObjectStoreFactory,
 } from "./deletion";
+import { CLOUD_VOLUME_KEEP_DAYS, renewKeptCloudVolume } from "./deletion";
+import { maintainKeptCloudVolumes } from "./expiry";
 import { ensureCloudVolume, getCloudVolumePassword } from "./volumes";
 
 /** An in-memory bucket. Keys in `locked` refuse deletion (409), as R2's
@@ -119,7 +134,8 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
         detached_at timestamp, delete_requested_at timestamp,
         delete_requested_by uuid, delete_reason varchar(32),
         cleanup_attempts integer, cleanup_next_at timestamp,
-        cleanup_error text);
+        cleanup_error text, expires_at timestamp, kept_by varchar(16),
+        expiry_notified_days integer);
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
       CREATE TABLE compute_vms(id uuid PRIMARY KEY, name text, state text,
         desired_state text, metadata jsonb,
@@ -514,5 +530,220 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
         .sort(),
     ).toEqual(running.volumes.map((v) => v.id).sort());
     expect(bucket.objects.size).toBe(0);
+  });
+
+  describe("kept volumes expire", () => {
+    const DAY = 24 * 3600_000;
+    const daysFromNow = (d: Date) => (new Date(d).valueOf() - Date.now()) / DAY;
+    /** move a volume's expiry to `days` from now (time passing) */
+    const expireIn = (id: string, days: number) =>
+      pool.query(
+        `UPDATE compute_cloud_volumes
+            SET expires_at=NOW() + ($2::float * interval '1 day') WHERE id=$1`,
+        [id, days],
+      );
+    const notices: any[] = [];
+    const notify = async (n: any) => {
+      notices.push(n);
+    };
+    beforeEach(() => {
+      notices.length = 0;
+    });
+
+    test("180 days when the owner keeps it, 30 after a system deletion", async () => {
+      const owner = randomUUID();
+      const mine = await vmWithVolumes(owner);
+      // a live VM's volume never expires
+      await maintainKeptCloudVolumes({ notify });
+      expect((await row(mine.volumes[0].id)).expires_at).toBeNull();
+      await recordVmDeletion({
+        vm_id: mine.vm_id,
+        cloud_home: "keep",
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: "keep",
+      });
+      let r = await row(mine.volumes[0].id);
+      expect(r.kept_by).toBe("owner");
+      expect(daysFromNow(r.expires_at)).toBeCloseTo(180, 1);
+      expect((await events(mine.volumes[0].id))[0].details).toMatchObject({
+        kept_by: "owner",
+      });
+      await vmDeleted(mine.vm_id);
+      // detaching keeps the owner's expiry
+      r = await row(mine.volumes[0].id);
+      expect(daysFromNow(r.expires_at)).toBeCloseTo(180, 1);
+
+      // the system deleted this VM (lease, billing): nobody chose Keep
+      const system = await vmWithVolumes(owner);
+      await pool.query(
+        "UPDATE compute_vms SET desired_state='deleted' WHERE id=$1",
+        [system.vm_id],
+      );
+      await vmDeleted(system.vm_id);
+      r = await row(system.volumes[0].id);
+      expect(r.kept_by).toBe("system");
+      expect(daysFromNow(r.expires_at)).toBeCloseTo(30, 1);
+      const listed = await listOwnerCloudVolumes(owner);
+      expect(listed.map((v) => [v.id, v.renew_days]).sort()).toEqual(
+        [
+          [mine.volumes[0].id, CLOUD_VOLUME_KEEP_DAYS.owner],
+          [system.volumes[0].id, CLOUD_VOLUME_KEEP_DAYS.system],
+        ].sort(),
+      );
+      expect(listed.every((v) => v.expires_at instanceof Date)).toBe(true);
+    });
+
+    test("the owner is told 7 days and 1 day before, once each; renew resets it", async () => {
+      const owner = randomUUID();
+      const { vm_id, volumes } = await vmWithVolumes(owner);
+      const [home] = volumes;
+      await recordVmDeletion({
+        vm_id,
+        cloud_home: "keep",
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: "keep",
+      });
+      await vmDeleted(vm_id);
+      await maintainKeptCloudVolumes({ notify });
+      expect(notices).toEqual([]);
+
+      await expireIn(home.id, 6.5);
+      await maintainKeptCloudVolumes({ notify });
+      await maintainKeptCloudVolumes({ notify });
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toMatchObject({
+        account_id: owner,
+        resource_id: home.id,
+        resource_kind: "cloud_volume",
+        resource_name: `vm-${vm_id.slice(0, 4)}`,
+        action: "delete",
+        phase: "requested",
+        reason: "cloud_home_volume_expiring",
+        renew_days: 180,
+      });
+      expect((await row(home.id)).expiry_notified_days).toBe(7);
+
+      await expireIn(home.id, 0.5);
+      await maintainKeptCloudVolumes({ notify });
+      await maintainKeptCloudVolumes({ notify });
+      expect(notices).toHaveLength(2);
+      expect(notices[1].id).not.toBe(notices[0].id);
+      expect((await row(home.id)).expiry_notified_days).toBe(1);
+
+      // a failed delivery is retried (not marked sent)
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET expiry_notified_days=7 WHERE id=$1",
+        [home.id],
+      );
+      await maintainKeptCloudVolumes({
+        notify: async () => {
+          throw new Error("account bay unreachable");
+        },
+      });
+      expect((await row(home.id)).expiry_notified_days).toBe(7);
+
+      // renewing: the full period from now, and the notices start over
+      expect(
+        await renewKeptCloudVolume({
+          id: home.id,
+          owner_account_id: randomUUID(),
+          idempotency_key: "not-mine",
+        }),
+      ).toEqual({ found: false });
+      const renewed = await renewKeptCloudVolume({
+        id: home.id,
+        owner_account_id: owner,
+        idempotency_key: "renew",
+      });
+      expect(renewed.found).toBe(true);
+      expect(daysFromNow(renewed.expires_at!)).toBeCloseTo(180, 1);
+      const r = await row(home.id);
+      expect(r.expiry_notified_days).toBeNull();
+      expect(r.state).not.toBe("deleting");
+      const renewEvent = (await events(home.id)).find(
+        (e) => e.action === "cloud_home_volume_renewed",
+      );
+      expect(renewEvent).toMatchObject({
+        actor_kind: "human",
+        details: { kept_by: "owner", days: 180 },
+      });
+      expect(
+        (await events(home.id)).filter(
+          (e) => e.action === "cloud_home_volume_expiry_notified",
+        ),
+      ).toHaveLength(2);
+      // a renewal never shortens it
+      await expireIn(home.id, 400);
+      const again = await renewKeptCloudVolume({
+        id: home.id,
+        owner_account_id: owner,
+        idempotency_key: "renew-2",
+      });
+      expect(daysFromNow(again.expires_at!)).toBeCloseTo(400, 1);
+    });
+
+    test("at expiry: crypto-shredded with reason expired, then cleaned up", async () => {
+      const owner = randomUUID();
+      const { vm_id, volumes } = await vmWithVolumes(owner);
+      const [home] = volumes;
+      await pool.query(
+        "UPDATE compute_vms SET desired_state='deleted' WHERE id=$1",
+        [vm_id],
+      );
+      await vmDeleted(vm_id);
+      const fresh = await vmWithVolumes(owner);
+      await expireIn(home.id, -0.01);
+      // a volume of a live VM, even with a (bogus) past expiry, stays
+      await expireIn(fresh.volumes[0].id, -1);
+      const { expired } = await maintainKeptCloudVolumes({ notify });
+      expect(expired.map((v) => v.id)).toEqual([home.id]);
+      expect(notices).toEqual([]);
+      const r = await row(home.id);
+      expect(r.state).toBe("deleting");
+      expect(r.password_encrypted).toBeNull();
+      expect(r.delete_reason).toBe("expired");
+      expect(r.delete_requested_by).toBeNull();
+      expect(await events(home.id)).toContainEqual({
+        action: "cloud_home_volume_deleted",
+        actor_kind: "system",
+        details: { vm_id, role: "home", reason: "expired" },
+      });
+      expect(await getCloudVolumePassword(fresh.volumes[0])).toBeTruthy();
+      // a deleted volume can't be renewed, and lists without an expiry
+      await expect(
+        renewKeptCloudVolume({
+          id: home.id,
+          owner_account_id: owner,
+          idempotency_key: "late",
+        }),
+      ).rejects.toThrow(/already deleted/);
+      const [listed] = (await listOwnerCloudVolumes(owner)).filter(
+        (v) => v.id === home.id,
+      );
+      expect(listed).toMatchObject({ state: "deleting", expires_at: null });
+      // the existing cleanup removes it
+      const bucket = new FakeBucket();
+      bucket.add(home.id, false);
+      const outcomes = await cleanupDeletedCloudVolumes({
+        store: bucket.factory,
+      });
+      expect(outcomes).toEqual([
+        { id: home.id, outcome: "purged", deleted: 3 },
+      ]);
+    });
+
+    test("a renewal of a live VM's volume is refused", async () => {
+      const owner = randomUUID();
+      const { volumes } = await vmWithVolumes(owner);
+      await expect(
+        renewKeptCloudVolume({
+          id: volumes[0].id,
+          owner_account_id: owner,
+          idempotency_key: "live",
+        }),
+      ).rejects.toThrow(/doesn't expire/);
+    });
   });
 });

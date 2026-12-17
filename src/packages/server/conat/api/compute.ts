@@ -21,6 +21,7 @@ import {
 } from "@cocalc/server/compute/cloud-home/vm-move";
 import {
   deleteKeptCloudVolume,
+  renewKeptCloudVolume,
   listOwnerCloudVolumes,
   recordVmDeletion,
   type CloudHomeOnVmDelete,
@@ -3469,6 +3470,8 @@ export async function listCloudVolumes(opts: {
     created_at: v.created_at,
     delete_requested_at: v.delete_requested_at,
     cleanup_waiting: v.state === "deleting" && !!v.cleanup_error,
+    expires_at: v.expires_at,
+    renew_days: v.renew_days,
   }));
 }
 
@@ -3490,6 +3493,36 @@ export async function deleteCloudVolume(opts: {
     session_hash: opts.session_hash,
   });
   const result = await deleteKeptCloudVolume({
+    id: opts.id,
+    owner_account_id: accountId,
+    idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
+  });
+  if (!result.found) {
+    throw Object.assign(new Error("cloud volume not found or access denied"), {
+      code: 404,
+    });
+  }
+  return await listCloudVolumes({ account_id: accountId });
+}
+
+/** Renew a kept cloud /home volume: owner only, fresh auth. Its expiry
+ * moves to the full period from now (180 days if the owner chose Keep, 30
+ * if the system deleted the VM), never earlier. Audited. */
+export async function renewCloudVolume(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  id: string;
+  idempotency_key: string;
+}): Promise<ComputeCloudVolume[]> {
+  const accountId = requireAccount(opts.account_id);
+  if (!isValidUUID(opts.id)) throw new Error("invalid cloud volume id");
+  await requireComputeOwnerFreshAuth({
+    account_id: accountId,
+    browser_id: opts.browser_id,
+    session_hash: opts.session_hash,
+  });
+  const result = await renewKeptCloudVolume({
     id: opts.id,
     owner_account_id: accountId,
     idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),

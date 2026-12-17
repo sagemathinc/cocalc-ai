@@ -179,6 +179,7 @@ import {
   cleanupDeletedCloudVolumes,
   detachCloudVolumesOfDeletedVm,
 } from "./cloud-home/deletion";
+import { maintainKeptCloudVolumes } from "./cloud-home/expiry";
 import { runCloudVolumeRetention } from "./cloud-home/retention";
 import {
   STOP_PUSH_RETRY_MS,
@@ -4764,7 +4765,8 @@ export function startComputeVmWorker(
       });
   }, intervalMs);
   // Deleted cloud /home volumes: remove their stored objects (the rows are
-  // the durable queue; locked objects are retried daily), then the rows.
+  // the durable queue; locked objects are retried daily), then the rows;
+  // and expired kept volumes are deleted.
   let cloudVolumeCleanupRunning = false;
   let lastCloudVolumeCleanup = 0;
   const cloudVolumeCleanupTimer = setInterval(() => {
@@ -4777,7 +4779,13 @@ export function startComputeVmWorker(
       return;
     lastCloudVolumeCleanup = Date.now();
     cloudVolumeCleanupRunning = true;
-    void cleanupDeletedCloudVolumes()
+    // kept volumes past their expiry are deleted first (then cleaned up
+    // like any deleted volume), and owners of soon-expiring ones told
+    void maintainKeptCloudVolumes()
+      .catch((err) =>
+        logger.warn("kept cloud /home volume expiry sweep failed", { err }),
+      )
+      .then(() => cleanupDeletedCloudVolumes())
       .catch((err) =>
         logger.warn("cloud /home volume cleanup sweep failed", { err }),
       )

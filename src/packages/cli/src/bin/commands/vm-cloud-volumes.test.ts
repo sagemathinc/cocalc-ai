@@ -21,6 +21,8 @@ const kept = {
   created_at: "2026-12-01T00:00:00Z",
   delete_requested_at: null,
   cleanup_waiting: false,
+  expires_at: "2027-06-15T10:00:00.000Z",
+  renew_days: 180,
 };
 
 function harness({ attempts = 1, auth = {} } = {}) {
@@ -38,6 +40,13 @@ function harness({ attempts = 1, auth = {} } = {}) {
         v.id === args.id
           ? { ...v, state: "deleting", cleanup_waiting: true }
           : v,
+      );
+      return volumes;
+    },
+    renewCloudVolume: async (args: any) => {
+      calls.push({ method: "renewCloudVolume", args });
+      volumes = volumes.map((v) =>
+        v.id === args.id ? { ...v, expires_at: "2027-07-01T00:00:00.000Z" } : v,
       );
       return volumes;
     },
@@ -89,9 +98,32 @@ it("vm volume cloud list shows kept volumes without storage details", async () =
       vm: "gpu-box",
       last_saved: kept.last_save_at,
       detached: kept.detached_at,
+      expires: kept.expires_at,
+      renew_days: 180,
       bay: "bay-0",
     },
   ]);
+});
+
+it("vm volume cloud renew resolves a prefix, keeps its retry key, and shows the new expiry", async () => {
+  const h = harness({ attempts: 2 });
+  await h.run("volume", "cloud", "renew", ID.slice(0, 8));
+  const renews = h.calls.filter((c) => c.method === "renewCloudVolume");
+  assert.equal(renews.length, 2);
+  assert.equal(renews[0].args.id, ID);
+  assert.equal(renews[0].args.idempotency_key, renews[1].args.idempotency_key);
+  assert.equal(h.results[0].length, 1);
+  assert.equal(h.results[0][0].expires, "2027-07-01T00:00:00.000Z");
+});
+
+it("vm volume cloud renew refuses a volume being deleted", async () => {
+  const h = harness();
+  await h.run("volume", "cloud", "delete", ID, "--confirm", ID);
+  await assert.rejects(h.run("volume", "cloud", "renew", ID), /being deleted/);
+  assert.equal(
+    h.calls.filter((c) => c.method === "renewCloudVolume").length,
+    0,
+  );
 });
 
 it("vm volume cloud delete needs the id repeated, resolves a prefix, and keeps its retry key", async () => {
@@ -128,5 +160,6 @@ it("project credentials can't list or delete account volumes", async () => {
     h.run("volume", "cloud", "delete", ID, "--confirm", ID),
     /account/i,
   );
+  await assert.rejects(h.run("volume", "cloud", "renew", ID), /account/i);
   assert.equal(h.calls.length, 0);
 });

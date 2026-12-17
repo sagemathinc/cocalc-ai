@@ -636,6 +636,9 @@ export function cloudVolumeListSummary(rows: ComputeCloudVolume[]) {
     vm: v.vm_name ?? v.vm_id ?? null,
     last_saved: v.last_save_at ?? null,
     detached: v.detached_at ?? null,
+    // a kept volume is deleted after this unless renewed
+    expires: v.state === "deleting" ? null : (v.expires_at ?? null),
+    renew_days: v.state === "deleting" ? null : (v.renew_days ?? null),
     bay: v.owning_bay_id,
   }));
 }
@@ -1808,6 +1811,33 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         return cloudVolumeListSummary(
           await ctx.hub.compute.listCloudVolumes({}),
         );
+      });
+    });
+
+  cloudVolume
+    .command("renew <id>")
+    .description(
+      "renew a kept cloud /home volume: it is then kept for its full period from now (180 days if you chose to keep it, 30 if the VM was deleted by the system)",
+    )
+    .action(async (id: string, _opts: unknown, command: Command) => {
+      const idempotencyKey = randomUUID();
+      await withContext(command, "vm volume cloud renew", async (ctx) => {
+        requireAccountAuth(ctx, "vm volume cloud renew");
+        const volume = resolveCloudVolume(
+          await ctx.hub.compute.listCloudVolumes({}),
+          id,
+        );
+        if (volume.state !== "kept") {
+          throw Error(
+            "this cloud volume is being deleted: it can't be renewed",
+          );
+        }
+        return cloudVolumeListSummary(
+          await ctx.hub.compute.renewCloudVolume({
+            id: volume.id,
+            idempotency_key: idempotencyKey,
+          }),
+        ).filter((v) => v.id === volume.id);
       });
     });
 

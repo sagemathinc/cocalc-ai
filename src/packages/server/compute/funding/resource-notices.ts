@@ -115,7 +115,7 @@ export async function deliverComputeResourceNotices(): Promise<void> {
   }
 }
 
-async function sendComputeResourceNotice(
+export async function sendComputeResourceNotice(
   notice: ComputeResourceNotice,
 ): Promise<void> {
   const { home_bay_id: home } = await resolveAccountHomeBay({

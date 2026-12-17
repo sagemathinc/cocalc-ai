@@ -23,6 +23,12 @@ const mockDeleteKept = jest.fn(async (..._a: any[]) => ({
   shredded: true,
 }));
 const mockListOwner = jest.fn(async (..._a: any[]): Promise<any[]> => []);
+const mockRenewKept = jest.fn(
+  async (..._a: any[]): Promise<any> => ({
+    found: true,
+    expires_at: new Date("2027-06-15T00:00:00Z"),
+  }),
+);
 
 function query(sql: string, params: any[] = []) {
   if (/INSERT INTO compute_resource_events/.test(sql)) {
@@ -62,9 +68,15 @@ jest.mock("@cocalc/server/compute/cloud-home/deletion", () => ({
   recordVmDeletion: (opts: any) => mockRecordVmDeletion(opts),
   deleteKeptCloudVolume: (...a: any[]) => mockDeleteKept(...a),
   listOwnerCloudVolumes: (...a: any[]) => mockListOwner(...a),
+  renewKeptCloudVolume: (...a: any[]) => mockRenewKept(...a),
 }));
 
-import { deleteCloudVolume, deleteVm, listCloudVolumes } from "./compute";
+import {
+  deleteCloudVolume,
+  deleteVm,
+  listCloudVolumes,
+  renewCloudVolume,
+} from "./compute";
 
 const ACCOUNT = "22222222-2222-4222-8222-222222222222";
 const VM_ID = "11111111-1111-4111-8111-111111111111";
@@ -98,6 +110,7 @@ beforeEach(() => {
   mockRecordVmDeletion.mockClear();
   mockDeleteKept.mockClear();
   mockListOwner.mockClear();
+  mockRenewKept.mockClear();
 });
 
 const del = (overrides: any = {}) => ({
@@ -177,6 +190,8 @@ describe("the owner's kept cloud /home volumes", () => {
     created_at: new Date("2026-12-01T00:00:00Z"),
     delete_requested_at: null,
     cleanup_error: "1 object(s) still in storage",
+    expires_at: new Date("2027-06-15T00:00:00Z"),
+    renew_days: 180,
   };
 
   it("lists only safe fields", async () => {
@@ -195,7 +210,50 @@ describe("the owner's kept cloud /home volumes", () => {
       created_at: kept.created_at,
       delete_requested_at: null,
       cleanup_waiting: false,
+      expires_at: kept.expires_at,
+      renew_days: 180,
     });
+  });
+
+  it("renewing one needs fresh auth, is the owner's only, and returns the new list", async () => {
+    mockFreshAuth.mockRejectedValueOnce(new Error("fresh auth required"));
+    await expect(
+      renewCloudVolume({
+        account_id: ACCOUNT,
+        id: VOLUME,
+        idempotency_key: "r",
+      }),
+    ).rejects.toThrow(/fresh auth/);
+    expect(mockRenewKept).not.toHaveBeenCalled();
+
+    mockListOwner.mockResolvedValueOnce([kept]);
+    const list = await renewCloudVolume({
+      account_id: ACCOUNT,
+      id: VOLUME,
+      idempotency_key: "r",
+    });
+    expect(mockRenewKept).toHaveBeenCalledWith({
+      id: VOLUME,
+      owner_account_id: ACCOUNT,
+      idempotency_key: "r",
+    });
+    expect(list[0].expires_at).toEqual(kept.expires_at);
+
+    mockRenewKept.mockResolvedValueOnce({ found: false });
+    await expect(
+      renewCloudVolume({
+        account_id: ACCOUNT,
+        id: VOLUME,
+        idempotency_key: "r",
+      }),
+    ).rejects.toThrow(/not found/);
+    await expect(
+      renewCloudVolume({
+        account_id: ACCOUNT,
+        id: "not-a-uuid",
+        idempotency_key: "r",
+      }),
+    ).rejects.toThrow(/invalid/);
   });
 
   it("deleting one needs fresh auth, is the owner's only, and returns the new list", async () => {

@@ -22,7 +22,11 @@
 // Kept volumes: when a VM is deleted and the owner keeps its /home, the
 // volume is detached (vm_id NULL, detached_from_vm_id set) when the
 // provider confirmed the server's deletion, and listed for the owner, who
-// can delete it later the same way.
+// can delete it later the same way. A kept volume expires (expires_at): 180
+// days after the owner chose Keep, 30 days after a VM the system deleted
+// (expired lease, billing). The owner is told 7 days and 1 day before
+// (expiry.ts) and can renew it; at expiry it is deleted like above, with
+// delete_reason 'expired'.
 
 import getLogger from "@cocalc/backend/logger";
 import {
@@ -38,6 +42,7 @@ import {
   mintCloudVolumeCredentials,
   retireCloudVolumeCredentials,
 } from "./credentials";
+import { recordCloudVolumeEvent } from "./audit";
 import { sanitizeSbCloudText, type CloudVolumeRole } from "./sb-cloud";
 
 const logger = getLogger("server:compute:cloud-home:deletion");
@@ -45,7 +50,23 @@ const logger = getLogger("server:compute:cloud-home:deletion");
 export type CloudVolumeDeleteReason =
   | "vm-delete"
   | "volume-delete"
-  | "account-delete";
+  | "account-delete"
+  /** a kept volume past its expires_at */
+  | "expired";
+
+/** How long a kept volume stays, and how far a renewal pushes its expiry:
+ * by who kept it. */
+export const CLOUD_VOLUME_KEEP_DAYS = { owner: 180, system: 30 } as const;
+export type CloudVolumeKeptBy = keyof typeof CLOUD_VOLUME_KEEP_DAYS;
+
+/** SQL: a kept volume (`volume` names the row): detached, or its VM is
+ * being (or was) deleted */
+function keptSql(volume: string): string {
+  return `(${volume}.vm_id IS NULL OR EXISTS (
+    SELECT 1 FROM compute_vms vm
+     WHERE vm.id=${volume}.vm_id
+       AND (vm.desired_state='deleted' OR vm.deleted_at IS NOT NULL)))`;
+}
 
 type Queryable = Pick<PoolClient, "query">;
 
@@ -56,7 +77,9 @@ export type CloudVolumeSelector =
   /** one volume of this owner */
   | { id: string; owner_account_id: string }
   /** every volume of the account */
-  | { owner_account_id: string };
+  | { owner_account_id: string }
+  /** every kept volume past its expires_at */
+  | { expired: true };
 
 function selectorSql(
   selector: CloudVolumeSelector,
@@ -66,6 +89,12 @@ function selectorSql(
     return {
       clause: `(vm_id=$${first}::uuid OR detached_from_vm_id=$${first}::uuid)`,
       values: [selector.vm_id],
+    };
+  }
+  if ("expired" in selector) {
+    return {
+      clause: `expires_at <= NOW() AND ${keptSql("compute_cloud_volumes")}`,
+      values: [],
     };
   }
   if ("id" in selector) {
@@ -180,22 +209,32 @@ export async function recordVmDeletion(opts: {
     );
     if (!rows[0]) throw new Error("compute VM not found");
     if (opts.cloud_home === "keep") {
+      // kept by the owner: expires after CLOUD_VOLUME_KEEP_DAYS.owner
       await db.query(
-        `INSERT INTO compute_resource_events (
+        `WITH kept AS (
+           UPDATE compute_cloud_volumes
+              SET kept_by='owner', expiry_notified_days=NULL,
+                  expires_at=NOW() + ($5::int * interval '1 day'),
+                  updated_at=NOW()
+            WHERE vm_id=$1::uuid AND state <> 'deleting'
+            RETURNING id, owner_account_id, vm_id, role, state, expires_at)
+         INSERT INTO compute_resource_events (
            id, resource_kind, resource_id, owner_account_id, project_id,
            actor_account_id, actor_kind, action, idempotency_key, old_state,
            new_state, status, details, created_at)
-         SELECT gen_random_uuid(), 'cloud_volume', v.id, v.owner_account_id,
-                NULL, $2, $3, 'cloud_home_volume_kept', $4, v.state, v.state,
+         SELECT gen_random_uuid(), 'cloud_volume', k.id, k.owner_account_id,
+                NULL, $2, $3, 'cloud_home_volume_kept', $4, k.state, k.state,
                 'success',
-                jsonb_build_object('vm_id', v.vm_id, 'role', v.role), NOW()
-           FROM compute_cloud_volumes v
-          WHERE v.vm_id=$1::uuid AND v.state <> 'deleting'`,
+                jsonb_build_object('vm_id', k.vm_id, 'role', k.role,
+                                   'kept_by', 'owner',
+                                   'expires_at', k.expires_at), NOW()
+           FROM kept k`,
         [
           opts.vm_id,
           opts.actor_account_id,
           opts.actor_kind,
           opts.idempotency_key,
+          CLOUD_VOLUME_KEEP_DAYS.owner,
         ],
       );
       return { vm: rows[0], shredded: [] };
@@ -266,22 +305,115 @@ export async function shredAccountCloudVolumes(
 
 /** The provider confirmed the VM's server is deleted: its volumes are
  * detached (a kept one stays for the owner; one being deleted may now be
- * cleaned up, since no server can write to it any more). */
+ * cleaned up, since no server can write to it any more). A kept volume
+ * without an expiry yet (the system deleted the VM: nobody chose Keep)
+ * expires after CLOUD_VOLUME_KEEP_DAYS.system. */
 export async function detachCloudVolumesOfDeletedVm(
   vm_id: string,
 ): Promise<number> {
   const { rowCount } = await getPool().query(
     `UPDATE compute_cloud_volumes
         SET vm_id=NULL, detached_from_vm_id=$1, detached_at=NOW(),
+            kept_by=CASE WHEN state='deleting' THEN kept_by
+                         ELSE COALESCE(kept_by, 'system') END,
+            expires_at=CASE WHEN state='deleting' THEN expires_at
+                            ELSE COALESCE(expires_at,
+                                          NOW() + ($2::int * interval '1 day'))
+                       END,
             released_instance=COALESCE(restored_instance, released_instance),
             restored_instance=NULL, stop_instance=NULL,
             stop_requested_at=NULL, stop_attempt_at=NULL, stop_blocked=NULL,
             discard_requested_at=NULL, discard_requested_by=NULL,
             updated_at=NOW()
       WHERE vm_id=$1`,
-    [vm_id],
+    [vm_id, CLOUD_VOLUME_KEEP_DAYS.system],
   );
   return rowCount ?? 0;
+}
+
+/** The owner renews a kept volume: its expiry moves to the full period
+ * from now (180 days if they chose Keep, 30 if the system deleted the VM),
+ * never earlier than it was. Returns the new expiry, or found: false if the
+ * owner has no such kept volume. */
+export async function renewKeptCloudVolume(opts: {
+  id: string;
+  owner_account_id: string;
+  idempotency_key: string;
+}): Promise<{ found: boolean; expires_at?: Date }> {
+  return await inTransaction(async (db) => {
+    const { rows } = await db.query(
+      `SELECT v.state, v.expires_at, v.kept_by, ${keptSql("v")} AS kept
+         FROM compute_cloud_volumes v
+        WHERE v.id=$1 AND v.owner_account_id=$2
+        FOR UPDATE OF v`,
+      [opts.id, opts.owner_account_id],
+    );
+    const row = rows[0];
+    if (!row) return { found: false };
+    if (row.state === "deleting") {
+      throw new Error("this /home is already deleted");
+    }
+    if (!row.kept) {
+      throw new Error(
+        "this /home belongs to a VM that isn't deleted: it doesn't expire",
+      );
+    }
+    const kept_by: CloudVolumeKeptBy =
+      row.kept_by === "owner" ? "owner" : "system";
+    const { rows: updated } = await db.query(
+      `UPDATE compute_cloud_volumes
+          SET expires_at=GREATEST(COALESCE(expires_at, NOW()),
+                                  NOW() + ($2::int * interval '1 day')),
+              kept_by=$3, expiry_notified_days=NULL, updated_at=NOW()
+        WHERE id=$1 RETURNING expires_at`,
+      [opts.id, CLOUD_VOLUME_KEEP_DAYS[kept_by], kept_by],
+    );
+    const expires_at: Date = updated[0].expires_at;
+    await recordCloudVolumeEvent(
+      {
+        volume_id: opts.id,
+        action: "cloud_home_volume_renewed",
+        status: "success",
+        actor_kind: "human",
+        actor_account_id: opts.owner_account_id,
+        idempotency_key: opts.idempotency_key,
+        old_state: row.state,
+        new_state: row.state,
+        details: {
+          kept_by,
+          days: CLOUD_VOLUME_KEEP_DAYS[kept_by],
+          previous_expires_at: row.expires_at
+            ? new Date(row.expires_at).toISOString()
+            : null,
+          expires_at: new Date(expires_at).toISOString(),
+        },
+      },
+      db,
+    );
+    return { found: true, expires_at };
+  });
+}
+
+/** Kept volumes past their expiry are deleted (crypto-shredded, then
+ * cleaned up like any deleted volume), with delete_reason 'expired' and
+ * the usual cloud_home_volume_deleted audit event. A renewal committed
+ * first wins (the shred re-checks expires_at on the locked row). */
+export async function expireKeptCloudVolumes(): Promise<ShreddedCloudVolume[]> {
+  const shredded = await shredCloudVolumes(getPool(), {
+    selector: { expired: true },
+    reason: "expired",
+    actor_account_id: null,
+    actor_kind: "system",
+    idempotency_key: "cloud-home-expired",
+  });
+  for (const v of shredded) {
+    logger.info("kept cloud /home volume expired: deleted", {
+      volume_id: v.id,
+      vm_id: v.vm_id,
+      role: v.role,
+    });
+  }
+  return shredded;
 }
 
 /** A kept or deleting volume, as listed for its owner. */
@@ -299,6 +431,10 @@ export interface OwnerCloudVolume {
   delete_requested_at: Date | null;
   /** a deleting volume's cleanup is waiting (e.g. the 7-day lock) */
   cleanup_error: string | null;
+  /** a kept volume is deleted after this (null: not set yet, or deleting) */
+  expires_at: Date | null;
+  /** how many days a renewal gives */
+  renew_days: number | null;
 }
 
 /** The owner's volumes without a live VM: kept ones, and ones being
@@ -310,7 +446,7 @@ export async function listOwnerCloudVolumes(
     `SELECT v.id, v.role, v.state, v.owning_bay_id,
             COALESCE(v.vm_id, v.detached_from_vm_id) AS vm_id,
             vm.name AS vm_name, v.detached_at, v.last_push_at, v.created_at,
-            v.delete_requested_at, v.cleanup_error
+            v.delete_requested_at, v.cleanup_error, v.expires_at, v.kept_by
        FROM compute_cloud_volumes v
        LEFT JOIN compute_vms vm
          ON vm.id = COALESCE(v.vm_id, v.detached_from_vm_id)
@@ -334,6 +470,11 @@ export async function listOwnerCloudVolumes(
     created_at: row.created_at ?? null,
     delete_requested_at: row.delete_requested_at ?? null,
     cleanup_error: row.cleanup_error ?? null,
+    expires_at: row.state === "deleting" ? null : (row.expires_at ?? null),
+    renew_days:
+      row.state === "deleting"
+        ? null
+        : CLOUD_VOLUME_KEEP_DAYS[row.kept_by === "owner" ? "owner" : "system"],
   }));
 }
 

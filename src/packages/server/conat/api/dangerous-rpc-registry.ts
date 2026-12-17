@@ -374,6 +374,11 @@ export const DANGEROUS_RPC_DECISIONS: Record<string, DangerousRpcDecision> = {
     reason:
       "irreversibly deletes a kept cloud /home volume: crypto-shredded at once, stored bytes removed",
   },
+  "compute.renewCloudVolume": {
+    decision: "fresh-auth-required",
+    reason:
+      "extends how long a kept cloud /home volume (billed storage) is retained before it is deleted",
+  },
   "compute.grantVmProjectAccess": {
     decision: "fresh-auth-required",
     reason: "authorizes a project SSH identity on an account-owned VM",

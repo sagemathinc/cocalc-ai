@@ -5,10 +5,12 @@
 
 // "Kept /home data": the account's cloud /home volumes whose VM was deleted
 // with "Keep /home", and ones being deleted (unreadable already; their
-// stored bytes are removed within 7 days). Deleting one asks for
-// confirmation and fresh authentication.
+// stored bytes are removed within 7 days). A kept one expires (180 days
+// after the owner chose Keep, 30 after a VM the system deleted) unless it
+// is renewed. Deleting or renewing one needs fresh authentication; deleting
+// asks for confirmation.
 
-import { Alert, Button, Modal, Table, Tag, Typography } from "antd";
+import { Alert, Button, Modal, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useCallback, useEffect, useState } from "react";
 import type { ComputeCloudVolume } from "@cocalc/conat/hub/api/compute";
@@ -27,7 +29,23 @@ export interface KeptCloudHomesApi {
     idempotency_key: string;
     browser_id?: string;
   }) => Promise<ComputeCloudVolume[]>;
+  renewCloudVolume: (opts: {
+    id: string;
+    idempotency_key: string;
+    browser_id?: string;
+  }) => Promise<ComputeCloudVolume[]>;
 }
+
+/** The expiry date, as the owner reads it (their locale, date only). */
+export function keptHomeExpiryDate(value: string | Date): string {
+  return new Date(value).toLocaleDateString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
+}
+
+const SOON_MS = 7 * 24 * 3600_000;
 
 function volumeLabel(v: ComputeCloudVolume): string {
   const what = v.role === "home" ? "/home" : `~/${v.role}`;
@@ -52,6 +70,7 @@ export default function KeptCloudHomes({
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [deleting, setDeleting] = useState<string>();
+  const [renewing, setRenewing] = useState<string>();
 
   const load = useCallback(async () => {
     try {
@@ -90,6 +109,35 @@ export default function KeptCloudHomes({
     }
   };
 
+  const renew = async (v: ComputeCloudVolume) => {
+    setError(undefined);
+    setNotice(undefined);
+    setRenewing(v.id);
+    try {
+      const idempotency_key = newIdempotencyKey();
+      let next: ComputeCloudVolume[] | undefined;
+      const completed = await runFreshAuthAction(async () => {
+        next = await api.renewCloudVolume({
+          id: v.id,
+          idempotency_key,
+          browser_id: browserId,
+        });
+      });
+      if (!completed) return;
+      if (next) setVolumes(next);
+      const renewed = next?.find((x) => x.id === v.id);
+      setNotice(
+        renewed?.expires_at
+          ? `${volumeLabel(v)} is kept until ${keptHomeExpiryDate(renewed.expires_at)}.`
+          : `${volumeLabel(v)} is renewed.`,
+      );
+    } catch (err) {
+      setError(`${err}`);
+    } finally {
+      setRenewing(undefined);
+    }
+  };
+
   const confirmDelete = (v: ComputeCloudVolume) =>
     Modal.confirm({
       title: `Delete the kept ${volumeLabel(v)}?`,
@@ -114,6 +162,23 @@ export default function KeptCloudHomes({
         v.last_save_at ? <TimeAgo date={v.last_save_at} /> : "never",
     },
     {
+      title: "Deleted on",
+      key: "expires",
+      render: (_, v) => {
+        if (v.state !== "kept" || !v.expires_at) return null;
+        const soon = new Date(v.expires_at).valueOf() - Date.now() < SOON_MS;
+        return (
+          <Text
+            type={soon ? "danger" : undefined}
+            style={soon ? undefined : { color: UI_COLORS.secondary }}
+          >
+            {keptHomeExpiryDate(v.expires_at)}
+            {soon ? " (soon: renew to keep it)" : ""}
+          </Text>
+        );
+      },
+    },
+    {
       title: "Status",
       key: "status",
       render: (_, v) =>
@@ -131,15 +196,28 @@ export default function KeptCloudHomes({
       key: "actions",
       render: (_, v) =>
         v.state === "kept" ? (
-          <Button
-            danger
-            size="small"
-            loading={deleting === v.id}
-            onClick={() => confirmDelete(v)}
-            aria-label={`Delete the kept ${volumeLabel(v)}`}
-          >
-            Delete
-          </Button>
+          <Space size="small" wrap>
+            {v.expires_at ? (
+              <Button
+                size="small"
+                loading={renewing === v.id}
+                disabled={deleting === v.id}
+                onClick={() => void renew(v)}
+                aria-label={`Renew the kept ${volumeLabel(v)}${v.renew_days ? ` for ${v.renew_days} days` : ""}`}
+              >
+                Renew
+              </Button>
+            ) : null}
+            <Button
+              danger
+              size="small"
+              loading={deleting === v.id}
+              onClick={() => confirmDelete(v)}
+              aria-label={`Delete the kept ${volumeLabel(v)}`}
+            >
+              Delete
+            </Button>
+          </Space>
         ) : null,
     },
   ];
@@ -150,7 +228,10 @@ export default function KeptCloudHomes({
         Kept /home data
       </Title>
       <Paragraph style={{ color: UI_COLORS.secondary }}>
-        /home of deleted VMs that you chose to keep in cloud storage.
+        /home of deleted VMs, kept in cloud storage: for 180 days if you chose
+        to keep it, or 30 days if CoCalc deleted the VM (an expired lease or
+        billing). You are notified 7 days and 1 day before; renew to keep it
+        longer.
       </Paragraph>
       {error && <Alert type="error" showIcon message={error} role="alert" />}
       {notice && (

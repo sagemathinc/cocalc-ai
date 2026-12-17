@@ -15,8 +15,9 @@ export async function receiveComputeResourceNotice(
 ): Promise<void> {
   for (const id of [notice.id, notice.account_id, notice.resource_id])
     fundingId(id, "Notice identity");
+  const expiring = notice.reason === "cloud_home_volume_expiring";
   if (
-    !["vm", "volume"].includes(notice.resource_kind) ||
+    !["vm", "volume", "cloud_volume"].includes(notice.resource_kind) ||
     !["stop", "delete"].includes(notice.action) ||
     !["requested", "completed"].includes(notice.phase) ||
     typeof notice.resource_name !== "string" ||
@@ -24,9 +25,20 @@ export async function receiveComputeResourceNotice(
     !Number.isFinite(Date.parse(notice.observed_at)) ||
     (notice.resource_kind === "volume" && notice.action === "stop") ||
     (notice.reason != null &&
-      (!COMPUTE_RESOURCE_NOTICE_REASONS.includes(notice.reason) ||
-        notice.resource_kind !== "vm" ||
-        notice.action !== "stop"))
+      !COMPUTE_RESOURCE_NOTICE_REASONS.includes(notice.reason)) ||
+    // a kept cloud /home volume's expiry: only that, fully described
+    (notice.resource_kind === "cloud_volume") !== expiring ||
+    (expiring &&
+      (notice.action !== "delete" ||
+        notice.phase !== "requested" ||
+        typeof notice.expires_at !== "string" ||
+        !Number.isFinite(Date.parse(notice.expires_at)) ||
+        !Number.isSafeInteger(notice.renew_days) ||
+        notice.renew_days! < 1 ||
+        notice.renew_days! > 366)) ||
+    (notice.reason != null &&
+      !expiring &&
+      (notice.resource_kind !== "vm" || notice.action !== "stop"))
   )
     throw Error("Invalid resource notice");
   await withAccountRehomeWriteFence({
@@ -67,19 +79,23 @@ export async function receiveComputeResourceNotice(
           : notice.resource_kind === "vm"
             ? "The VM's boot disk, installed software, and data on that disk are removed on deletion. A separate home volume has its own retention and funding policy."
             : "Data on this home volume is removed on deletion. There is no automatic VM or volume backup.";
+      const expiry = expiring ? keptHomeExpiryText(notice) : undefined;
       const summary = {
         notice_type: "billing_compute_resource_lifecycle",
-        title:
-          notice.reason === "cloud_home_restore_failed"
+        title: expiry
+          ? expiry.title
+          : notice.reason === "cloud_home_restore_failed"
             ? `VM stopped, restoring /home failed: ${notice.resource_name}`
             : cloudHome
               ? `VM still running, /home not saved: ${notice.resource_name}`
               : `${kind} ${action}: ${notice.resource_name}`,
         severity: "warning",
         origin_label: "Compute billing",
-        body_markdown: cloudHome
-          ? `${detail} Checked ${new Date(notice.observed_at).toISOString()}.`
-          : `${kind} ${action}. ${detail} Jupyter notebooks saved in your CoCalc project are not deleted. Checked ${new Date(notice.observed_at).toISOString()}.`,
+        body_markdown: expiry
+          ? expiry.body
+          : cloudHome
+            ? `${detail} Checked ${new Date(notice.observed_at).toISOString()}.`
+            : `${kind} ${action}. ${detail} Jupyter notebooks saved in your CoCalc project are not deleted. Checked ${new Date(notice.observed_at).toISOString()}.`,
         action_label: "View compute",
         action_link: "/hosts?tab=vms",
         resource_id: notice.resource_id,
@@ -107,6 +123,25 @@ export async function receiveComputeResourceNotice(
       });
     },
   });
+}
+
+/** The notice for a kept cloud /home volume that expires soon. */
+function keptHomeExpiryText(notice: ComputeResourceNotice): {
+  title: string;
+  body: string;
+} {
+  const expires = new Date(notice.expires_at!);
+  const days = Math.max(
+    1,
+    Math.ceil(
+      (expires.valueOf() - Date.parse(notice.observed_at)) / (24 * 3600_000),
+    ),
+  );
+  const when = expires.toISOString().slice(0, 10);
+  return {
+    title: `Kept /home data is deleted in ${days} day${days === 1 ? "" : "s"}: ${notice.resource_name}`,
+    body: `The /home kept from the deleted VM ${notice.resource_name} expires on ${when} (UTC). Then it is deleted: unreadable at once, its stored bytes removed within 7 days. To keep it, renew it under "Kept /home data" on the VMs page (or run \`cocalc vm volume cloud renew ${notice.resource_id}\`): that keeps it ${notice.renew_days} more days from the renewal. Checked ${new Date(notice.observed_at).toISOString()}.`,
+  };
 }
 
 /** The notice text for a cloud /home VM whose stop or start needs the

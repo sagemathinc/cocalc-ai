@@ -15,7 +15,9 @@ export interface ComputeResourceNotice {
   id: string;
   account_id: string;
   resource_id: string;
-  resource_kind: "vm" | "volume";
+  /** cloud_volume: a kept cloud /home volume (only with action delete,
+   * phase requested and reason cloud_home_volume_expiring) */
+  resource_kind: "vm" | "volume" | "cloud_volume";
   resource_name: string;
   action: "stop" | "delete";
   phase: "requested" | "completed";
@@ -23,6 +25,10 @@ export interface ComputeResourceNotice {
   /** Why CoCalc stopped it, when not the user or a schedule; or why a
    * requested stop can't finish (a cloud /home VM whose final save fails). */
   reason?: ComputeResourceNoticeReason;
+  /** cloud_home_volume_expiring: when the kept volume is deleted, and how
+   * many days a renewal gives */
+  expires_at?: string;
+  renew_days?: number;
 }
 
 export const COMPUTE_RESOURCE_NOTICE_REASONS = [
@@ -36,6 +42,8 @@ export const COMPUTE_RESOURCE_NOTICE_REASONS = [
   "cloud_home_save_blocked",
   /** restoring /home failed: the VM was stopped */
   "cloud_home_restore_failed",
+  /** a kept cloud /home volume is deleted soon unless renewed */
+  "cloud_home_volume_expiring",
 ] as const;
 
 export type ComputeResourceNoticeReason =
