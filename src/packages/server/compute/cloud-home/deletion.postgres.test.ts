@@ -653,6 +653,72 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
     expect(await listOwnerCloudVolumes(owner)).toEqual([]);
   });
 
+  test("an empty volume's row stays until its last credential expired, then storage is checked again", async () => {
+    const owner = randomUUID();
+    const bucket = new FakeBucket();
+    const { vm_id, volumes } = await vmWithVolumes(owner);
+    const [home] = volumes;
+    bucket.add(home.id, false);
+    const minted = (reason: string, expires_at: Date) =>
+      pool.query(
+        `INSERT INTO compute_resource_events (id, resource_kind, resource_id,
+           owner_account_id, actor_kind, action, idempotency_key, status,
+           details, created_at)
+         VALUES ($1, 'cloud_volume', $2, $3, 'system',
+                 'cloud_home_credential_minted', $5, 'success', $4, NOW())`,
+        [
+          randomUUID(),
+          home.id,
+          owner,
+          { vm_id, role: "home", reason, expires_at: expires_at.toISOString() },
+          `mint:${randomUUID()}`,
+        ],
+      );
+    // the hub's HEAD check minted a credential just before the shred; the
+    // cleanup's own credential doesn't count
+    await minted("verify", new Date(Date.now() + 10 * 60_000));
+    await minted("delete", new Date(Date.now() + 60 * 60_000));
+    await recordVmDeletion({
+      vm_id,
+      cloud_home: "delete",
+      actor_account_id: owner,
+      actor_kind: "account",
+      idempotency_key: "del",
+    });
+    await vmDeleted(vm_id);
+    const [first] = await cleanupDeletedCloudVolumes({ store: bucket.factory });
+    expect(first).toMatchObject({
+      id: home.id,
+      outcome: "waiting",
+      deleted: 3,
+    });
+    expect(await row(home.id)).toMatchObject({ state: "deleting" });
+    const { rows } = await pool.query(
+      `SELECT cleanup_next_at - NOW() BETWEEN interval '11 minutes'
+              AND interval '13 minutes' AS soon FROM compute_cloud_volumes
+        WHERE id=$1`,
+      [home.id],
+    );
+    expect(rows[0].soon).toBe(true);
+    // the raced run wrote an object meanwhile; then its credential expired
+    bucket.objects.add(`vols/${home.id}/snapshots/late`);
+    await pool.query(
+      `UPDATE compute_resource_events
+          SET details = jsonb_set(details, '{expires_at}', to_jsonb((NOW() - interval '1 minute')::text))
+        WHERE resource_id=$1 AND details->>'reason'='verify'`,
+      [home.id],
+    );
+    await pool.query(
+      "UPDATE compute_cloud_volumes SET cleanup_next_at=NOW() - interval '1 second' WHERE id=$1",
+      [home.id],
+    );
+    expect(await cleanupDeletedCloudVolumes({ store: bucket.factory })).toEqual(
+      [{ id: home.id, outcome: "purged", deleted: 1 }],
+    );
+    expect(await row(home.id)).toBeUndefined();
+    expect([...bucket.objects]).toEqual([]);
+  });
+
   test("a failed cleanup pass (e.g. no credential) is retried after an hour", async () => {
     const owner = randomUUID();
     const bucket = new FakeBucket();

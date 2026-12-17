@@ -622,6 +622,25 @@ export const r2CloudVolumeObjectStore: CloudVolumeObjectStoreFactory = async (
   };
 };
 
+/** The latest expiry of a credential minted for the volume that is still
+ * valid (other than the cleanup's own, reason "delete"), or undefined. */
+async function unexpiredCredentialUntil(
+  volume_id: string,
+): Promise<Date | undefined> {
+  const { rows } = await getPool().query(
+    `SELECT MAX((details->>'expires_at')::timestamptz) AS until
+       FROM compute_resource_events
+      WHERE resource_id=$1 AND action='cloud_home_credential_minted'
+        AND details->>'reason' IS DISTINCT FROM 'delete'
+        AND (details->>'expires_at')::timestamptz > NOW()`,
+    [volume_id],
+  );
+  return rows[0]?.until ? new Date(rows[0].until) : undefined;
+}
+
+/** after the last credential's expiry, before the final pass */
+const CREDENTIAL_EXPIRY_MARGIN_MS = 2 * 60_000;
+
 /** R2 refuses to delete an object under Object Lock (409
  * ObjectLockedByBucketPolicy; 403 is treated the same): retried later. */
 function refusedDelete(err: unknown): boolean {
@@ -631,6 +650,10 @@ function refusedDelete(err: unknown): boolean {
 
 export type CloudVolumeCleanupOutcome =
   | { id: string; outcome: "purged"; deleted: number }
+  /** empty now, but a credential minted for it (a VM's, or the hub's own
+   * HEAD check or retention run) is still valid and could write again:
+   * listed and deleted again after it expired, then the row goes */
+  | { id: string; outcome: "waiting"; deleted: number; until: Date }
   | { id: string; outcome: "locked"; deleted: number; locked: number }
   | { id: string; outcome: "error"; deleted: number; error: string };
 
@@ -704,6 +727,29 @@ async function cleanupOne(
     let left = 0;
     for (const prefix of cloudVolumePrefixes(volume.id)) {
       left += (await store.list(prefix)).length;
+    }
+    // a holder of a still-valid credential could write new objects (e.g. a
+    // HEAD check or retention run that raced the shred): the row stays
+    // until it expired, then this lists and deletes again
+    const until =
+      left === 0 ? await unexpiredCredentialUntil(volume.id) : undefined;
+    if (until) {
+      const delay =
+        Math.max(0, until.valueOf() - Date.now()) + CREDENTIAL_EXPIRY_MARGIN_MS;
+      await scheduleCleanup(
+        volume.id,
+        delay,
+        "storage is empty; a final check runs after the volume's last credential expired",
+      );
+      logger.info(
+        "cloud /home volume cleanup waits for credentials to expire",
+        {
+          volume_id: volume.id,
+          deleted,
+          until,
+        },
+      );
+      return { id: volume.id, outcome: "waiting", deleted, until };
     }
     if (left === 0) {
       await getPool().query(
