@@ -16,6 +16,7 @@ import type {
 } from "@cocalc/conat/hub/api/projects";
 import type { LroStatus } from "../../core/lro";
 import type { ProjectCommandDeps } from "../project";
+import { usesScopedCredential } from "../../core/managed-connector-auth";
 import {
   buildManagedProjectSshConfigLines,
   cloudflaredProxyCommand,
@@ -248,6 +249,7 @@ export function registerProjectOpsCommands(
     resolveProjectConatClient,
     printArrayTable,
     parsePositiveInteger,
+    projectCopyPathData,
   } = deps;
 
   project
@@ -978,7 +980,7 @@ export function registerProjectOpsCommands(
     .description("copy a path between projects")
     .addHelpText(
       "after",
-      "\nA copy to a project on another host is made from a backup taken when the copy\nstarts, a point-in-time snapshot. It cannot include files larger than the\nsource project's disk quota, so it is refused while any are selected unless\n--allow-oversized-skip is given.",
+      "\nA copy to a project on another host is made from a backup taken when the copy\nstarts, a point-in-time snapshot. It cannot include files larger than the\nsource project's disk quota, so it is refused while any are selected unless\n--allow-oversized-skip is given.\n\nWith an API key or agent credential, files are copied directly between the\nprojects (read access on the source, write access on the destination), the\ncommand returns when the copy is done, and symbolic links are skipped.",
     )
     .requiredOption("--src-project <project>", "source project")
     .requiredOption("--src <path>", "source path")
@@ -1002,6 +1004,23 @@ export function registerProjectOpsCommands(
         command: Command,
       ) => {
         await withContext(command, "project copy-path", async (ctx) => {
+          if (usesScopedCredential(ctx)) {
+            // API keys and agent credentials cannot start the hub's
+            // account-level copy; copy through each project's own scoped
+            // connection instead, as `project exec` and file get/put do.
+            if (opts.allowOversizedSkip) {
+              throw new Error(
+                "--allow-oversized-skip applies only to account copies; scoped credentials copy files directly",
+              );
+            }
+            return await projectCopyPathData({
+              ctx,
+              srcProject: opts.srcProject,
+              src: opts.src,
+              destProject: opts.destProject,
+              dest: opts.dest,
+            });
+          }
           const srcWs = await resolveProject(ctx, opts.srcProject);
           const destWs = await resolveProject(ctx, opts.destProject);
           const op = await ctx.hub.projects.copyPathBetweenProjects({

@@ -5,7 +5,7 @@
  * the end-to-end project file health checks used by both direct CLI commands
  * and daemon-backed file command handlers.
  */
-import { dirname } from "node:path";
+import { dirname, posix } from "node:path";
 
 export type ProjectFileCheckResult = {
   step: string;
@@ -306,6 +306,93 @@ export function createProjectFileOps<Ctx>(deps: ProjectFileOpsDeps<Ctx>) {
       bytes: buffer.length,
       content_base64: buffer.toString("base64"),
       status: "downloaded",
+    };
+  }
+
+  // Copy a file or directory tree between projects through each project's own
+  // filesystem connection, so every side is authorized by the project host for
+  // the credential in use: reads by the source grant (read-only grants keep
+  // their directory limits), writes only with write access to the destination.
+  // Used when the credential cannot start the hub's account-level copy.
+  async function projectCopyPathData({
+    ctx,
+    srcProject,
+    src,
+    destProject,
+    dest,
+    cwd,
+  }: {
+    ctx: Ctx;
+    srcProject: string;
+    src: string;
+    destProject: string;
+    dest: string;
+    cwd?: string;
+  }): Promise<Record<string, unknown>> {
+    const source = await resolveProjectFilesystem(ctx, srcProject, cwd);
+    const target = await resolveProjectFilesystem(ctx, destProject, cwd);
+    assertWritableProjectFilesystem(target.readOnly);
+    const writeFile = requireProjectFilesystemMethod(target.fs, "writeFile");
+    const mkdir = requireProjectFilesystemMethod(target.fs, "mkdir");
+    const srcPath = posix.normalize(src.trim() || ".");
+    const destPath = posix.normalize(dest.trim() || ".");
+    let files = 0;
+    let bytes = 0;
+    const skipped: string[] = [];
+
+    const copyFile = async (from: string, to: string) => {
+      const data = await source.fs.readFile(from);
+      const buffer = Buffer.isBuffer(data) ? data : Buffer.from(String(data));
+      await writeFile(to, buffer);
+      files += 1;
+      bytes += buffer.length;
+    };
+
+    const copyDirectory = async (from: string, to: string) => {
+      await mkdir(to, { recursive: true });
+      const listing = await source.fs.getListing(from);
+      const entries = listing?.files ?? {};
+      for (const name of Object.keys(entries).sort()) {
+        if (name === "." || name === "..") continue;
+        const info: any = entries[name] ?? {};
+        const child = posix.join(from, name);
+        if (info.isSymLink) {
+          skipped.push(child);
+        } else if (info.isDir) {
+          await copyDirectory(child, posix.join(to, name));
+        } else {
+          await copyFile(child, posix.join(to, name));
+        }
+      }
+    };
+
+    let isDir = srcPath === "." || srcPath === "/";
+    if (!isDir) {
+      const parent = await source.fs.getListing(posix.dirname(srcPath));
+      const info: any = parent?.files?.[posix.basename(srcPath)];
+      if (info == null) {
+        throw new Error(`source path '${src}' not found`);
+      }
+      if (info.isSymLink) {
+        throw new Error(`source path '${src}' is a symbolic link`);
+      }
+      isDir = !!info.isDir;
+    }
+    if (isDir) {
+      await copyDirectory(srcPath, destPath);
+    } else {
+      await mkdir(posix.dirname(destPath), { recursive: true });
+      await copyFile(srcPath, destPath);
+    }
+    return {
+      src_project_id: source.project.project_id,
+      src_path: src,
+      dest_project_id: target.project.project_id,
+      dest_path: dest,
+      files,
+      bytes,
+      ...(skipped.length ? { skipped_symlinks: skipped } : {}),
+      status: "succeeded",
     };
   }
 
@@ -854,6 +941,7 @@ export function createProjectFileOps<Ctx>(deps: ProjectFileOpsDeps<Ctx>) {
     projectFileCatData,
     projectFilePutData,
     projectFileGetData,
+    projectCopyPathData,
     projectFileRmData,
     projectFileMkdirData,
     projectFileRgData,

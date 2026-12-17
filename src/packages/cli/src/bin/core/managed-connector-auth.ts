@@ -69,6 +69,20 @@ export function defaultApiKey({
   );
 }
 
+// API keys, managed connector keys and agent tokens are scoped to specific
+// projects and capabilities; account-level hub RPCs are not available to them.
+export function usesScopedCredential(ctx: {
+  apiKey?: string;
+  managedConnector?: ManagedConnectorCredential;
+  remote?: { user?: { auth_actor?: string } | null } | null;
+}): boolean {
+  return (
+    !!ctx.apiKey ||
+    !!ctx.managedConnector ||
+    ctx.remote?.user?.auth_actor === "agent"
+  );
+}
+
 export function apiKeyForProject(
   ctx: {
     apiKey?: string;

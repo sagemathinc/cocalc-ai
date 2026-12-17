@@ -107,6 +107,7 @@ export type ProjectCommandDeps = {
   mkdirLocal: any;
   writeFileLocal: any;
   projectFileGetData: any;
+  projectCopyPathData: any;
   projectFileRmData: any;
   projectFileMkdirData: any;
   projectFileRgData: any;
