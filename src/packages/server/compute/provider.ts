@@ -452,7 +452,9 @@ export function managedVmBootstrapScript(
   return `#!/bin/bash
 set -euo pipefail
 if ! getent group user >/dev/null; then
-  groupadd user
+  # the same gid as the container providers, so a /home restored from cloud
+  # storage keeps its group on any provider
+  groupadd --gid 1001 user 2>/dev/null || groupadd user
 fi
 if ! id user >/dev/null 2>&1; then
   useradd --uid 1001 --gid user --create-home --shell /bin/bash user
