@@ -85,7 +85,33 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 - **Secrets on tmpfs:** each run's files go to a private directory (0700, named with the hub's pid) under `$XDG_RUNTIME_DIR` if that is the hub user's private tmpfs, else `/dev/shm/cocalc-sb-cloud-<uid>` (created 0700 and checked: a plain directory owned by the hub's user). Only if neither exists do they go to the temporary directory on disk, logged at error level and shown as a warning by the health check. Directories left by a hub that is gone are removed at the worker's start.
 - **Dies with the hub:** `setpriv --pdeathsig KILL` (util-linux) when available, and every live child is killed when the hub process exits; it stays in the hub's process group.
 - **Resource limits, always:** `prlimit` with 4 h of CPU, 16 GB of address space, 2 GB per file and no core dumps (else the shell's `ulimit` for CPU, address space and cores).
-- **Sandbox (optional, operator-set):** `COCALC_SB_CLOUD_SANDBOX`, a JSON array of argv put before the binary, e.g. `["bwrap", "--die-with-parent", "--unshare-all", "--share-net", "--ro-bind", "/", "/", "--bind", "/dev/shm", "/dev/shm", "--dev", "/dev", "--proc", "/proc"]` or a wrapper script that switches to a dedicated user. An environment variable, not a site setting: it is a command line the hub runs. Unprivileged user namespaces must be allowed for bwrap (on Ubuntu 24.04 `kernel.apparmor_restrict_unprivileged_userns=1` blocks them unless an AppArmor profile allows bwrap); `systemd-run` needs `--pipe --wait` and its own `-p` limits, since the limits above then apply to `systemd-run`, not to the unit. Check it with the health check (`sb-cloud --version` runs through it).
+- **Sandbox (required; operator-set):** `COCALC_SB_CLOUD_SANDBOX`, a JSON array of argv put before the binary. An environment variable, not a site setting: it is a command line the hub runs. Without it the hub refuses to run sb-cloud at all: every hub-side run fails, the launch health check is critical and new cloud /home VMs are refused. For development only, `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1` runs it without one, shown by the health check as a warning ("WITHOUT a sandbox ... not for real users"); the health check otherwise names the sandbox command in use.
+  - **What the sandbox must hide.** A read-only bind of `/` is not enough: it stops tampering, not theft. A compromised sb-cloud could still read everything the hub's user can (the hub's config and environment files, the site master key, other runs' and other bays' secrets) and send it out over the network it needs for R2. Give it only what a run needs: the binary and the TLS/DNS files read-only, the run's own private directory read-write, a fresh `/proc`, a minimal `/dev`, an empty `/tmp`; no home directory, no `/` bind; a different uid. Each run's directory is the parent of the `HOME` the hub sets for it (`HOME=<run dir>/home`; the `--version` check sets no `HOME` and needs no directory).
+  - **Example** (bwrap; save as `/usr/local/bin/sb-cloud-sandbox`, mode 0755, and set `COCALC_SB_CLOUD_SANDBOX='["/usr/local/bin/sb-cloud-sandbox"]'`):
+
+    ```sh
+    #!/bin/sh
+    # $1 is the sb-cloud binary, the rest its arguments
+    set -e
+    bin="$1"; shift
+    run=/nonexistent
+    # this run's private directory (the --version check sets no HOME)
+    [ -n "$HOME" ] && run="$(dirname "$HOME")"
+    # (the run's bind comes after --dev: a later mount of /dev would hide /dev/shm/...)
+    exec bwrap --die-with-parent --new-session --unshare-all --share-net \
+      --unshare-user --uid 65534 --gid 65534 \
+      --ro-bind "$bin" "$bin" \
+      --ro-bind /etc/ssl/certs /etc/ssl/certs \
+      --ro-bind /etc/resolv.conf /etc/resolv.conf \
+      --ro-bind /etc/hosts /etc/hosts \
+      --proc /proc --dev /dev --tmpfs /tmp \
+      --bind-try "$run" "$run" --chdir / \
+      -- "$bin" "$@"
+    ```
+
+    The run's files belong to the hub's user, which the user namespace maps to the uid inside, so the run can read them; nothing else of the host's filesystem is visible. For a stricter setup, run it as a dedicated host user (a wrapper using `sudo -u` or `setpriv`, with the run directory made readable to it) and limit that user's network to the R2 endpoint with an egress firewall rule (`iptables -m owner --uid-owner`); bwrap alone can't limit the network.
+
+  - **Check it** before real users, as the hub's user: put a canary in the hub's config directory (`echo canary > <hub config dir>/sandbox-canary`) and run a static shell through the wrapper in place of sb-cloud: `HOME=/dev/shm/sandbox-check/home /usr/local/bin/sb-cloud-sandbox /bin/busybox sh -c 'cat <hub config dir>/sandbox-canary; ls /'` (Ubuntu's `busybox-static` provides a static `/bin/busybox`; create `/dev/shm/sandbox-check` 0700 first). The `cat` must fail and `ls /` must show only the binds above. Then remove the canary and the directory. Unprivileged user namespaces must be allowed for bwrap (on Ubuntu 24.04 `kernel.apparmor_restrict_unprivileged_userns=1` blocks them unless an AppArmor profile allows bwrap); `systemd-run` needs `--pipe --wait` and its own `-p` limits, since the limits above then apply to `systemd-run`, not to the unit. The health check runs `sb-cloud --version` through the sandbox.
 
 **Safety rules (gpu3, Dec 15):**
 
@@ -203,7 +229,7 @@ Each of these is a gate; the launch health check "Managed VM cloud /home" (Admin
 - [ ] **Scheduled retention is on** (`managed_vm_home_retention_enabled`), and `managed_vm_home_allow_without_retention` is off. Without retention every saved version of /home, including deleted files, is kept forever.
 - [ ] **One full retention run recorded** on a real volume: a `cloud_home_retention_run` audit event, `stored_bytes` set, no `retention_error`.
 - [ ] **The bucket has no object versioning and no replication** (Cloudflare dashboard): either would keep copies of deleted and pruned objects outside the hub's control, so neither the cleanup nor retention would remove them.
-- [ ] **Hub-side sb-cloud is sandboxed** (`COCALC_SB_CLOUD_SANDBOX`, e.g. bwrap; see "sb-cloud on the hub"): it parses repository data that VMs write. Resource limits and tmpfs secrets apply without it; the sandbox is the remaining gate.
+- [ ] **Hub-side sb-cloud is sandboxed** (`COCALC_SB_CLOUD_SANDBOX`; see "sb-cloud on the hub"): it parses repository data that VMs write. Enforced: without it (or the development override) the hub runs no sb-cloud and refuses new cloud /home VMs. Before real users: `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED` is unset, the health check names the sandbox, and the canary check above passes (the sandboxed process can't read the hub's config directory).
 - [ ] **Saves while running work on every provider used** (a periodic save succeeds within 15 minutes of a start on RunPod, Hyperstack and Nebius; no `save_overdue`).
 - [ ] The "Before production" items above (dedicated parent key, narrowed admin token).
 
@@ -248,7 +274,7 @@ Built in `server/compute/cloud-home/deletion.ts`.
   - In the same transaction that marks the VM for deletion, every volume of the VM is crypto-shredded: `password_encrypted` is set to NULL, the row becomes `state='deleting'` (with `delete_requested_at`, `delete_requested_by` and `delete_reason`), and an audit event `cloud_home_volume_deleted` is written (volume id, VM id, role and reason only).
   - From that commit on, the live system can't open the repository: the volume password decrypts the repository key, and the hub's copy is gone. The only other copy, in the running server's tmpfs, goes with the server.
   - **Credentials already minted** for the volume can't be revoked one by one (R2): the shred records each one not yet expired as retired (`cloud_home_credential_retired`, reason `shred`), and the server holding it is deleted, but until its expiry (at most 3 h; 1 h for a periodic save's) it would still let its holder read or write the volume's objects. Writing new objects there gains nothing: the cleanup keeps the volume's row until the latest such credential has expired, then lists and deletes the volume's objects once more before the row goes (outcome `waiting`). Reading them needs the password. Rotating the parent key cuts them off at once (see the runbook).
-  - **Database backups:** The shred holds for the live database. The bay's PITR and base backups keep the old `password_encrypted` for their retention window, and with the site master key it still decrypts. So the repository stays openable from a backup until BOTH the R2 cleanup has finished (up to 7 days plus a day for the retry) AND every database backup taken before the shred has expired. State the bay's backup retention here when the pilot's bay is set up (open item).
+  - **Database backups:** The shred holds for the live database. The bay's PITR and base backups keep the old `password_encrypted` for their retention window, and with the site master key it still decrypts. But a backup holds only the encrypted password; the data is only in R2. So the repository stays openable from a backup until the R2 cleanup has finished (up to 7 days plus a day for the retry), given no versioning or replication on the bucket (see the pilot checklist). After that a restored password opens nothing.
   - A stop that is still waiting to save treats a deleting volume as having nothing to save.
 - **Keep /home**: the volume stays readable and is recorded with an audit event (`cloud_home_volume_kept`). When the provider has confirmed the server's deletion, the worker detaches it (`vm_id` NULL, `detached_from_vm_id` and `detached_at` set).
   - A running VM's /home is saved first, exactly like a stop's final save (quiesce, push, release); only then is the server deleted. If that save can't be done, the server is kept (and billed) and the owner told, as for a stop; their "Stop and discard unsaved changes" lets the deletion go on.

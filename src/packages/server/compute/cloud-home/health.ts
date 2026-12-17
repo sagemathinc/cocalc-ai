@@ -11,6 +11,10 @@
 //   otherwise every snapshot is kept forever, including deleted files'
 //   data, so new cloud /home VMs are refused unless an admin overrides it
 //   (managed_vm_home_allow_without_retention);
+// - the hub runs sb-cloud inside the operator's sandbox
+//   (COCALC_SB_CLOUD_SANDBOX), or under the explicit development override
+//   (COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1, shown as a warning); otherwise it
+//   can't run it at all, and new cloud /home VMs are refused;
 // - the hub's secrets for its own runs are on tmpfs.
 // Shown to admins as a launch health check, logged at the worker's start.
 
@@ -107,6 +111,16 @@ export async function cloudHomeHealth(
     } else if (check.version) {
       details.push(`Hub sb-cloud: ${check.version}`);
     }
+    if (check.ok && check.sandbox?.mode === "sandboxed") {
+      details.push(
+        `Hub sb-cloud sandbox (COCALC_SB_CLOUD_SANDBOX): ${check.sandbox.command ?? "set"}`,
+      );
+    } else if (check.ok && check.sandbox?.mode === "unsandboxed-allowed") {
+      if (level === "healthy") level = "warning";
+      details.push(
+        "Hub sb-cloud runs WITHOUT a sandbox (COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1): for development only, not for real users.",
+      );
+    }
     let binary: { path: string; sha256: string } | undefined;
     try {
       binary = await deps.binary();
@@ -154,8 +168,15 @@ export async function cloudHomeHealth(
       summary,
       details,
       configured: true,
-      newVmsAllowed: retentionReady || override,
-      refusal: retentionReady || override ? undefined : RETENTION_GATE_MESSAGE,
+      // (the hub must be able to run its sb-cloud, sandboxed or under the
+      //  development override, for a new cloud /home VM: every save and
+      //  restore needs it)
+      newVmsAllowed: check.ok && (retentionReady || override),
+      refusal: !check.ok
+        ? `New cloud /home VMs are disabled on this site: ${check.error ?? "the hub can't run its sb-cloud"}`
+        : retentionReady || override
+          ? undefined
+          : RETENTION_GATE_MESSAGE,
     };
   } catch (err) {
     return {

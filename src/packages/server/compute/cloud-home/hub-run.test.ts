@@ -21,6 +21,7 @@ import {
   checkHubSbCloud,
   HUB_SB_CLOUD_LIMITS,
   hubSbCloudArgv,
+  hubSbCloudSandbox,
   hubSecretsLocation,
   makeHubRunDir,
   resetHubSecretsLocationForTests,
@@ -41,10 +42,13 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "hub-run-test-"));
   resetHubSecretsLocationForTests();
   delete process.env.COCALC_SB_CLOUD_SANDBOX;
+  // (these tests run sb-cloud stand-ins unsandboxed, as development does)
+  process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED = "1";
 });
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
   delete process.env.COCALC_SB_CLOUD_SANDBOX;
+  delete process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED;
 });
 
 test("run directories are private, on tmpfs where there is one", async () => {
@@ -175,6 +179,7 @@ test("the hub's own check runs sb-cloud --version, with a clear error", async ()
   expect(await checkHubSbCloud(bin)).toEqual({
     ok: true,
     version: "sb-cloud 0.4.2",
+    sandbox: { mode: "unsandboxed-allowed", command: undefined },
   });
   expect(await checkHubSbCloud(join(dir, "missing"))).toMatchObject({
     ok: false,
@@ -192,5 +197,54 @@ test("the hub's own check runs sb-cloud --version, with a clear error", async ()
   expect(await checkHubSbCloud(bin)).toMatchObject({
     ok: false,
     error: expect.stringMatching(/COCALC_SB_CLOUD_SANDBOX/),
+  });
+});
+
+test("without a sandbox the hub runs sb-cloud only under the development override", async () => {
+  expect(
+    hubSbCloudSandbox({
+      COCALC_SB_CLOUD_SANDBOX: '["/usr/local/bin/sb-sandbox"]',
+    }),
+  ).toEqual({
+    prefix: ["/usr/local/bin/sb-sandbox"],
+    mode: "sandboxed",
+  });
+  expect(hubSbCloudSandbox({ COCALC_SB_CLOUD_ALLOW_UNSANDBOXED: "1" })).toEqual(
+    { prefix: [], mode: "unsandboxed-allowed" },
+  );
+  for (const env of [
+    {},
+    { COCALC_SB_CLOUD_ALLOW_UNSANDBOXED: "yes" },
+    { COCALC_SB_CLOUD_ALLOW_UNSANDBOXED: "0" },
+  ]) {
+    expect(() => hubSbCloudSandbox(env)).toThrow(/only inside a sandbox/);
+  }
+  // (neither the readiness check nor a run goes ahead)
+  delete process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED;
+  const bin = join(dir, "sb-cloud");
+  const marker = join(dir, "ran");
+  writeFileSync(bin, `#!/bin/sh\ntouch ${marker}\necho "sb-cloud 0.4.2"\n`);
+  chmodSync(bin, 0o755);
+  expect(await checkHubSbCloud(bin)).toMatchObject({
+    ok: false,
+    error: expect.stringMatching(/COCALC_SB_CLOUD_SANDBOX/),
+  });
+  const r = await spawnHubSbCloud({
+    binary: bin,
+    args: ["--version"],
+    env: {},
+    timeoutMs: 5_000,
+  });
+  expect(r.exit_code).not.toBe(0);
+  expect(existsSync(marker)).toBe(false);
+  // (with a sandbox, the check says which)
+  const wrapper = join(dir, "sandbox");
+  writeFileSync(wrapper, '#!/bin/sh\nexec "$@"\n');
+  chmodSync(wrapper, 0o755);
+  process.env.COCALC_SB_CLOUD_SANDBOX = JSON.stringify([wrapper]);
+  expect(await checkHubSbCloud(bin)).toEqual({
+    ok: true,
+    version: "sb-cloud 0.4.2",
+    sandbox: { mode: "sandboxed", command: wrapper },
   });
 });

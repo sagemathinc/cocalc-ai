@@ -209,6 +209,32 @@ export function sbCloudSandboxPrefix(
   return parsed as string[];
 }
 
+export const ALLOW_UNSANDBOXED_ENV = "COCALC_SB_CLOUD_ALLOW_UNSANDBOXED";
+
+export const UNSANDBOXED_REFUSAL =
+  "The hub runs sb-cloud only inside a sandbox, because sb-cloud parses data a VM can write: set COCALC_SB_CLOUD_SANDBOX (docs/managed-vm-cloud-home.md, “Hub-side sb-cloud”). For development only, COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1 runs it without one.";
+
+export interface HubSbCloudSandbox {
+  /** argv put before sb-cloud ([] when unsandboxed) */
+  prefix: string[];
+  mode: "sandboxed" | "unsandboxed-allowed";
+}
+
+/** How the hub runs sb-cloud: inside the operator's sandbox, or, only with
+ * the explicit development override, without one. Throws
+ * (UNSANDBOXED_REFUSAL) otherwise, so neither a run nor the readiness check
+ * goes ahead unsandboxed by default. */
+export function hubSbCloudSandbox(
+  env: NodeJS.ProcessEnv = process.env,
+): HubSbCloudSandbox {
+  const prefix = sbCloudSandboxPrefix(env.COCALC_SB_CLOUD_SANDBOX);
+  if (prefix.length) return { prefix, mode: "sandboxed" };
+  if (`${env[ALLOW_UNSANDBOXED_ENV] ?? ""}`.trim() === "1") {
+    return { prefix, mode: "unsandboxed-allowed" };
+  }
+  throw new Error(UNSANDBOXED_REFUSAL);
+}
+
 let tools: { setpriv?: string; prlimit?: string } | undefined;
 
 function wrapperTools() {
@@ -320,7 +346,7 @@ export function spawnHubSbCloud({
     try {
       const t = wrapperTools();
       const [file, ...argv] = hubSbCloudArgv(binary, args, {
-        sandbox: sbCloudSandboxPrefix(),
+        sandbox: hubSbCloudSandbox().prefix,
         setpriv: t.setpriv,
         prlimit: t.prlimit,
       });
@@ -365,6 +391,9 @@ export interface HubSbCloudCheck {
   /** the first line of `sb-cloud --version` */
   version?: string;
   error?: string;
+  /** how it runs: in the operator's sandbox (its command), or unsandboxed
+   * under the development override */
+  sandbox?: { mode: HubSbCloudSandbox["mode"]; command?: string };
 }
 
 /** Whether the hub can run its sb-cloud at all: `sb-cloud --version`,
@@ -382,13 +411,16 @@ export async function checkHubSbCloud(
       error: `the sb-cloud binary is missing on the hub (${binary})`,
     };
   }
-  let sandboxError: string | undefined;
+  let sandbox: HubSbCloudSandbox;
   try {
-    sbCloudSandboxPrefix();
+    sandbox = hubSbCloudSandbox();
   } catch (err) {
-    sandboxError = `${(err as Error).message}`;
+    return { ok: false, error: `${(err as Error).message}` };
   }
-  if (sandboxError) return { ok: false, error: sandboxError };
+  const how: HubSbCloudCheck["sandbox"] = {
+    mode: sandbox.mode,
+    command: sandbox.prefix[0],
+  };
   const r = await spawnHubSbCloud({
     binary,
     args: ["--version"],
@@ -399,9 +431,10 @@ export async function checkHubSbCloud(
   if (r.exit_code !== 0) {
     return {
       ok: false,
-      error: `\`sb-cloud --version\` failed on the hub (exit ${r.exit_code}): is the binary built for this hub's architecture (${process.arch}) and executable${sbCloudSandboxPrefix().length ? ", and does the sandbox (COCALC_SB_CLOUD_SANDBOX) work" : ""}? Every cloud /home save and restore needs it.`,
+      error: `\`sb-cloud --version\` failed on the hub (exit ${r.exit_code}): is the binary built for this hub's architecture (${process.arch}) and executable${sandbox.prefix.length ? ", and does the sandbox (COCALC_SB_CLOUD_SANDBOX) work" : ""}? Every cloud /home save and restore needs it.`,
+      sandbox: how,
     };
   }
   const version = r.stdout.trim().split("\n")[0]?.slice(0, 120) || undefined;
-  return { ok: true, version };
+  return { ok: true, version, sandbox: how };
 }

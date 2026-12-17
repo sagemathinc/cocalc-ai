@@ -30,6 +30,7 @@ function deps(
     pinned?: boolean;
     supports?: boolean;
     tmpfs?: boolean;
+    unsandboxed?: boolean;
   } = {},
 ): Partial<CloudHomeHealthDeps> {
   return {
@@ -42,7 +43,16 @@ function deps(
     check: async () =>
       opts.runs === false
         ? { ok: false, error: "`sb-cloud --version` failed on the hub" }
-        : { ok: true, version: "sb-cloud 0.4.2" },
+        : {
+            ok: true,
+            version: "sb-cloud 0.4.2",
+            sandbox: opts.unsandboxed
+              ? { mode: "unsandboxed-allowed" as const }
+              : {
+                  mode: "sandboxed" as const,
+                  command: "/usr/local/bin/sb-sandbox",
+                },
+          },
     binary: async () => {
       if (opts.pinned === false) throw new Error("not the pinned one");
       return { path: "/data/sb-cloud/sb-cloud", sha256: "a".repeat(64) };
@@ -102,4 +112,35 @@ test("secrets on disk are a warning", async () => {
   const h = await cloudHomeHealth(deps({ tmpfs: false }));
   expect(h.level).toBe("warning");
   expect(h.details.join("\n")).toMatch(/no private tmpfs/i);
+});
+
+test("the hub's sandbox is named; running without one is a development-only warning", async () => {
+  const h = await cloudHomeHealth(deps());
+  expect(h.details).toContain(
+    "Hub sb-cloud sandbox (COCALC_SB_CLOUD_SANDBOX): /usr/local/bin/sb-sandbox",
+  );
+  const u = await cloudHomeHealth(deps({ unsandboxed: true }));
+  expect(u.level).toBe("warning");
+  expect(u.details.join("\n")).toMatch(
+    /WITHOUT a sandbox \(COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1\)/,
+  );
+  expect(u.newVmsAllowed).toBe(true);
+});
+
+test("a hub that can't run its sb-cloud (no sandbox, no override) refuses new cloud /home VMs, even with the retention override", async () => {
+  const d = {
+    ...deps({ settings: { managed_vm_home_allow_without_retention: true } }),
+    check: async () => ({
+      ok: false,
+      error:
+        "The hub runs sb-cloud only inside a sandbox: set COCALC_SB_CLOUD_SANDBOX",
+    }),
+  };
+  const h = await cloudHomeHealth(d);
+  expect(h.level).toBe("critical");
+  expect(h.newVmsAllowed).toBe(false);
+  expect(h.refusal).toMatch(/only inside a sandbox/);
+  await expect(assertNewCloudHomeVmAllowed(d)).rejects.toThrow(
+    /only inside a sandbox/,
+  );
 });
