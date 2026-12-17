@@ -12,6 +12,7 @@ import {
   ResourceAdviceStatus_Availability_AvailabilityLevel,
   ResourceAdviceStatus_Availability_DataState,
 } from "@nebius/js-sdk/api/nebius/capacity/v1/index";
+import { Long } from "@nebius/js-sdk/runtime/protos/index";
 
 const disksCreateMock = jest.fn();
 const disksListMock = jest.fn();
@@ -30,6 +31,7 @@ const allocationsGetByNameMock = jest.fn();
 const allocationsDeleteMock = jest.fn();
 const projectsGetMock = jest.fn();
 const resourceAdviceListMock = jest.fn();
+const quotaAllowancesListMock = jest.fn();
 const clientDisposeMock = jest.fn();
 const instancesStartMock = jest.fn();
 const pricingPoliciesGetMock = jest.fn();
@@ -82,6 +84,7 @@ jest.mock("../nebius/client", () => {
     };
     readonly projects = { get: projectsGetMock };
     readonly resourceAdvice = { list: resourceAdviceListMock };
+    readonly quotaAllowances = { list: quotaAllowancesListMock };
     readonly pricingPolicies = {
       get: pricingPoliciesGetMock,
       getByName: pricingPoliciesGetByNameMock,
@@ -749,6 +752,81 @@ describe("NebiusProvider", () => {
     ]);
     expect(resourceAdviceListMock).toHaveBeenCalledTimes(2);
     expect(resourceAdviceListMock.mock.calls[0][0].parentId).toBe("tenant-1");
+  });
+
+  it("lists the tenant's quota allowances in every region", async () => {
+    projectsGetMock.mockResolvedValue({
+      metadata: { id: "project-1", parentId: "tenant-1" },
+    });
+    quotaAllowancesListMock
+      .mockReset()
+      .mockResolvedValueOnce({
+        items: [
+          {
+            metadata: { name: "compute.instance.non-gpu.vcpu" },
+            spec: { region: "eu-north1", limit: Long.fromNumber(0) },
+            status: {
+              state: { name: "STATE_ACTIVE" },
+              usage: Long.fromNumber(0),
+              usageState: { name: "USAGE_STATE_NOT_USED" },
+              unit: "",
+              service: "compute",
+              description: "Total vCPUs of VMs without GPUs",
+            },
+          },
+          // no name: skipped
+          { metadata: {}, spec: { region: "eu-north1" } },
+        ],
+        nextPageToken: "next",
+      })
+      .mockResolvedValueOnce({
+        items: [
+          {
+            metadata: { name: "compute.instance.gpu.h100" },
+            spec: { region: "us-central1" },
+            status: {
+              state: { name: "STATE_ACTIVE" },
+              usage: Long.fromNumber(3),
+            },
+          },
+        ],
+        nextPageToken: "",
+      });
+    const allowances = await new NebiusProvider().listQuotaAllowances({
+      parentId: "project-1",
+      serviceAccountId: "svc-1",
+      publicKeyId: "pub-1",
+      privateKeyPem: "key",
+      sshPublicKey: "ssh-ed25519 AAAA",
+      subnetId: "subnet-1",
+    });
+    expect(allowances).toEqual([
+      {
+        name: "compute.instance.non-gpu.vcpu",
+        region: "eu-north1",
+        limit: 0,
+        usage: 0,
+        state: "active",
+        usage_state: "not_used",
+        unit: "",
+        service: "compute",
+        description: "Total vCPUs of VMs without GPUs",
+      },
+      {
+        name: "compute.instance.gpu.h100",
+        region: "us-central1",
+        limit: undefined,
+        usage: 3,
+        state: "active",
+        usage_state: "unspecified",
+        unit: "",
+        service: "",
+        description: "",
+      },
+    ]);
+    expect(quotaAllowancesListMock).toHaveBeenCalledTimes(2);
+    expect(quotaAllowancesListMock.mock.calls[0][0].parentId).toBe("tenant-1");
+    expect(quotaAllowancesListMock.mock.calls[1][0].pageToken).toBe("next");
   });
 
   it("rejects repeated Capacity Advisor page tokens", async () => {

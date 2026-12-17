@@ -83,9 +83,14 @@ import {
   type ResourceAdviceStatus_Availability,
 } from "@nebius/js-sdk/api/nebius/capacity/v1/index";
 import { GetProjectRequest } from "@nebius/js-sdk/api/nebius/iam/v2/index";
+import {
+  ListQuotaAllowancesRequest,
+  type QuotaAllowance,
+} from "@nebius/js-sdk/api/nebius/quotas/v1/index";
 import type {
   NebiusCapacityAdvice,
   NebiusCapacityAvailability,
+  NebiusQuotaAllowance,
 } from "../catalog/types";
 
 const logger = getLogger("cloud:nebius:provider");
@@ -257,6 +262,56 @@ function normalizeCapacityAvailability(
     data_state: normalizeDataState(value.dataState),
     effective_at: value.effectiveAt?.toISOString(),
   };
+}
+
+// "STATE_ACTIVE" -> "active", "USAGE_STATE_NOT_USED" -> "not_used"
+function enumName(value: unknown, prefix: string): string {
+  const name = `${(value as any)?.name ?? value ?? ""}`;
+  return (name.startsWith(prefix) ? name.slice(prefix.length) : name)
+    .toLowerCase()
+    .trim();
+}
+
+function optionalNumber(value: unknown): number | undefined {
+  if (value == null) return undefined;
+  const n = Number(`${value}`);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+export function normalizeNebiusQuotaAllowance(
+  item: QuotaAllowance,
+): NebiusQuotaAllowance | undefined {
+  const name = `${item.metadata?.name ?? ""}`.trim();
+  const region = `${item.spec?.region ?? ""}`.trim();
+  if (!name) return undefined;
+  return {
+    name,
+    region,
+    limit: optionalNumber(item.spec?.limit),
+    usage: optionalNumber(item.status?.usage) ?? 0,
+    state: enumName(item.status?.state, "STATE_") || "unspecified",
+    usage_state:
+      enumName(item.status?.usageState, "USAGE_STATE_") || "unspecified",
+    unit: `${item.status?.unit ?? ""}`,
+    service: `${item.status?.service ?? ""}`,
+    description: `${item.status?.description ?? ""}`,
+  };
+}
+
+/** The tenant of the credentials' project: capacity advice and quotas are
+ * the tenant's. */
+async function nebiusTenantId(
+  client: NebiusClient,
+  creds: NebiusProviderCreds,
+): Promise<string> {
+  const project = await client.projects.get(
+    GetProjectRequest.create({ id: creds.parentId }),
+  );
+  const tenantId = `${project.metadata?.parentId ?? ""}`.trim();
+  if (!tenantId) {
+    throw new Error(`Nebius project '${creds.parentId}' has no tenant parent`);
+  }
+  return tenantId;
 }
 
 const DISK_DELETE_MAX_ATTEMPTS = 12;
@@ -1671,15 +1726,7 @@ export class NebiusProvider implements CloudProvider {
     creds: NebiusProviderCreds,
   ): Promise<NebiusCapacityAdvice[]> {
     await using client = new NebiusClient(creds);
-    const project = await client.projects.get(
-      GetProjectRequest.create({ id: creds.parentId }),
-    );
-    const tenantId = `${project.metadata?.parentId ?? ""}`.trim();
-    if (!tenantId) {
-      throw new Error(
-        `Nebius project '${creds.parentId}' has no tenant parent`,
-      );
-    }
+    const tenantId = await nebiusTenantId(client, creds);
     const advice: NebiusCapacityAdvice[] = [];
     let pageToken = "";
     const seenPageTokens = new Set<string>();
@@ -1718,6 +1765,41 @@ export class NebiusProvider implements CloudProvider {
       }
     } while (pageToken);
     return advice;
+  }
+
+  /** The tenant's quota allowances in every region (Nebius quotas are the
+   * tenant's, e.g. compute.instance.non-gpu.vcpu per region), with their
+   * current usage. */
+  async listQuotaAllowances(
+    creds: NebiusProviderCreds,
+  ): Promise<NebiusQuotaAllowance[]> {
+    await using client = new NebiusClient(creds);
+    const tenantId = await nebiusTenantId(client, creds);
+    const allowances: NebiusQuotaAllowance[] = [];
+    let pageToken = "";
+    const seenPageTokens = new Set<string>();
+    do {
+      if (seenPageTokens.has(pageToken)) {
+        throw new Error("Nebius quota allowances repeated a page token");
+      }
+      seenPageTokens.add(pageToken);
+      const response = await client.quotaAllowances.list(
+        ListQuotaAllowancesRequest.create({
+          parentId: tenantId,
+          pageSize: Long.fromNumber(1000),
+          pageToken,
+        }),
+      );
+      for (const item of response.items ?? []) {
+        const allowance = normalizeNebiusQuotaAllowance(item);
+        if (allowance) allowances.push(allowance);
+      }
+      pageToken = response.nextPageToken ?? "";
+      if (allowances.length > 20_000) {
+        throw new Error("Nebius returned too many quota allowances");
+      }
+    } while (pageToken);
+    return allowances;
   }
 
   async startRefusal(

@@ -99,6 +99,25 @@ export type NebiusCapacityAvailability = {
   effective_at?: string;
 };
 
+/** One Nebius quota allowance of the tenant in one region, e.g.
+ * compute.instance.non-gpu.vcpu in eu-north1: limit 0, usage 0. */
+export type NebiusQuotaAllowance = {
+  /** e.g. "compute.instance.non-gpu.vcpu" or "compute.instance.gpu.h100" */
+  name: string;
+  region: string;
+  /** undefined when Nebius reports no limit */
+  limit?: number;
+  usage: number;
+  /** "active", "provisioning", "frozen", "deleted" or "unspecified" */
+  state: string;
+  /** e.g. "used", "not_used", "unknown" */
+  usage_state: string;
+  /** e.g. "byte"; empty for counts */
+  unit: string;
+  service: string;
+  description: string;
+};
+
 export type NebiusCapacityAdvice = {
   region: string;
   fabric: string;
