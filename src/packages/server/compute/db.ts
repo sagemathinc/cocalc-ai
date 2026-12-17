@@ -8,6 +8,7 @@ import getPool from "@cocalc/database/pool";
 import { managedComputeProviderIdsWhere } from "@cocalc/util/compute-vm-providers";
 import { COMPUTE_VM_V2_SQL } from "./contract";
 import { computeVmDnsLabelPrefix } from "./resource-names";
+import { scheduledStopLockKey } from "./vm-lock";
 import type {
   ComputeVmInstanceTimingRow,
   ComputeVmRow,
@@ -583,10 +584,19 @@ export async function setComputeVmProvisionFailures(
   return requireFencedResourceUpdate(rows[0]);
 }
 
-export async function updateComputeVm(
+/** The /home disposition of a VM being deleted (cloud-home/deletion.ts):
+ * decided once, under the VM's lock; never dropped by a write of the whole
+ * metadata from a copy read earlier. */
+const DISPOSITION_KEY = "cloud_home_on_delete";
+
+/** The UPDATE for updateComputeVm (lease fenced), or undefined if nothing
+ * is to be written. A metadata write keeps the row's /home disposition, and
+ * desired_state 'deleted' is never changed (both may have been set by the
+ * owner while the worker held an older copy of the row). */
+function computeVmUpdateQuery(
   id: string,
   updates: Partial<ComputeVmRow>,
-) {
+): { sql: string; values: unknown[] } | undefined {
   const allowed = new Set([
     "state",
     "desired_state",
@@ -638,16 +648,80 @@ export async function updateComputeVm(
     updates = { ...updates, public_ssh_port: null };
   }
   const entries = Object.entries(updates).filter(([key]) => allowed.has(key));
-  if (!entries.length) return await getComputeVmById(id);
+  if (!entries.length) return undefined;
   const values = entries.map(([, value]) => value);
-  const assignments = entries.map(([key], index) => `${key}=$${index + 2}`);
+  const assignments = entries.map(([key], index) => {
+    const p = `$${index + 2}`;
+    if (key === "metadata") {
+      return `metadata=CASE WHEN compute_vms.metadata ? '${DISPOSITION_KEY}'
+        THEN COALESCE(${p}::jsonb, '{}'::jsonb) || jsonb_build_object('${DISPOSITION_KEY}', compute_vms.metadata->'${DISPOSITION_KEY}')
+        ELSE ${p}::jsonb END`;
+    }
+    if (key === "desired_state") {
+      return `desired_state=CASE WHEN compute_vms.desired_state='deleted'
+        THEN compute_vms.desired_state ELSE ${p} END`;
+    }
+    return `${key}=${p}`;
+  });
   const lease = computeWorkLeaseSql(values.length + 2);
-  const { rows } = await pool().query<ComputeVmRow>(
-    `${lease.cte} UPDATE compute_vms SET ${assignments.join(", ")}, updated_at=NOW()
+  return {
+    sql: `${lease.cte} UPDATE compute_vms SET ${assignments.join(", ")}, updated_at=NOW()
      WHERE id=$1${lease.clause} RETURNING *`,
-    [id, ...values, ...lease.values],
-  );
+    values: [id, ...values, ...lease.values],
+  };
+}
+
+export async function updateComputeVm(
+  id: string,
+  updates: Partial<ComputeVmRow>,
+) {
+  const query = computeVmUpdateQuery(id, updates);
+  if (!query) return await getComputeVmById(id);
+  const { rows } = await pool().query<ComputeVmRow>(query.sql, query.values);
   return requireFencedResourceUpdate(rows[0]);
+}
+
+/** updateComputeVm, but only if `holds` is true of the VM as it is now,
+ * read under the lock that starts, stops and deletions take (the
+ * scheduled-stop advisory lock and the row lock), held through the write:
+ * nothing can change the VM's intent between the check and the write.
+ * Returns the updated row, or `skipped` with the row as it was. */
+export async function updateComputeVmIf(
+  id: string,
+  updates: Partial<ComputeVmRow>,
+  holds: (current: ComputeVmRow) => boolean,
+): Promise<
+  { vm: ComputeVmRow; skipped?: false } | { vm?: ComputeVmRow; skipped: true }
+> {
+  const client = await pool().connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+      scheduledStopLockKey(id),
+    ]);
+    const { rows } = await client.query<ComputeVmRow>(
+      "SELECT * FROM compute_vms WHERE id=$1 FOR UPDATE",
+      [id],
+    );
+    const current = rows[0];
+    if (!current || current.deleted_at || !holds(current)) {
+      await client.query("COMMIT");
+      return { vm: current, skipped: true };
+    }
+    const query = computeVmUpdateQuery(id, updates);
+    let vm: ComputeVmRow | undefined = current;
+    if (query) {
+      const updated = await client.query<ComputeVmRow>(query.sql, query.values);
+      vm = requireFencedResourceUpdate(updated.rows[0]);
+    }
+    await client.query("COMMIT");
+    return { vm: vm! };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export async function addComputeVmSshPublicKey({

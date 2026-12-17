@@ -813,6 +813,37 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       });
     });
 
+    test("a start that commits after the early check but before the quiesce cancels the stop: nothing done to the server", async () => {
+      const { vm, shell } = await restoredVm();
+      shell.commands = [];
+      shell.ops = [];
+      let wanted = true;
+      const order: string[] = [];
+      const result = await saveCloudHomeBeforeStop(vm, target, {
+        controllerPublicKey: KEY,
+        shell,
+        stillWanted: async () => {
+          order.push(`stillWanted ${wanted}`);
+          return wanted;
+        },
+        // the start commits while the save is prepared; the handoff
+        // re-checks under the lock and finds it
+        onSaving: async () => {
+          wanted = false;
+          order.push("handoff");
+          return wanted;
+        },
+      });
+      expect(result).toEqual({ outcome: "cancelled" });
+      expect(order).toEqual(["stillWanted true", "handoff"]);
+      expect(shell.quiescedAt).toBeUndefined();
+      expect(sbOps(shell)).toEqual([]);
+      // the server still holds /home: it may save it later
+      expect((await getVmCloudVolume(vm.id, "home"))!.restored_instance).toBe(
+        `${vm.id}:g1`,
+      );
+    });
+
     test("the restore marker cleared before stop: the stop fails, nothing is deleted", async () => {
       const { vm, shell } = await restoredVm();
       await pool.query(

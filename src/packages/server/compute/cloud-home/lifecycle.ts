@@ -529,8 +529,13 @@ export async function saveCloudHomeBeforeStop(
     controllerPublicKey?: string;
     /** the provider confirmed the server is gone */
     serverGone?: boolean;
-    /** called once a save is really attempted */
-    onSaving?: () => Promise<void>;
+    /** called once a save is really attempted, right before the user is
+     * quiesced: the caller re-checks the stop's intent and records the
+     * stopping transition atomically, under the lock a start takes. False:
+     * a start (or another change) came first, and nothing is done to the
+     * server ("cancelled"). After it returns true, a start no longer
+     * cancels this stop (it becomes a restart after it). */
+    onSaving?: () => Promise<boolean | void>;
     /** whether the stop still holds (re-checked under the lock a start
      * takes) right before anything is done to the server: quiescing its
      * user, saving, or deleting it unsaved */
@@ -632,10 +637,12 @@ export async function saveCloudHomeBeforeStop(
   let ctx: CloudHomeContext | undefined;
   // the owner's "Save /home now" requests made before it: covered by it
   const requests = await cloudHomeSaveRequests(vm.id);
-  await opts.onSaving?.();
   try {
     await recordCloudHomeFinalSaveAttempt(vm.id, instance);
     ctx = await contextFor(vm, shell);
+    // the handoff: from here on the stop goes through (checked and
+    // recorded atomically, after every preparation above)
+    if ((await opts.onSaving?.()) === false) return { outcome: "cancelled" };
     // nothing of the user's may write after the scan
     if (opts.controllerPublicKey) {
       const quiesced = await shell.run(

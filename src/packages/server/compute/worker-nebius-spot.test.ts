@@ -13,6 +13,14 @@ const enqueueComputeWork = jest.fn(async () => undefined);
 
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
+  // (updateComputeVmIf: the check and the write, against this mock)
+  updateComputeVmIf: async (id: string, patch: any, holds: any) => {
+    const m = jest.requireMock("./db") as any;
+    const current = await m.getComputeVmById(id);
+    return current && holds(current)
+      ? { vm: await m.updateComputeVm(id, patch) }
+      : { vm: current, skipped: true };
+  },
   updateComputeVm: (...args: any[]) => (updateComputeVm as any)(...args),
   updateComputeInstance: (...args: any[]) =>
     (updateComputeInstance as any)(...args),

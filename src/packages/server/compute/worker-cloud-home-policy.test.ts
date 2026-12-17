@@ -62,6 +62,14 @@ jest.mock("@cocalc/database/settings/server-settings", () => ({
 }));
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
+  // (updateComputeVmIf: the check and the write, against this mock)
+  updateComputeVmIf: async (id: string, patch: any, holds: any) => {
+    const m = jest.requireMock("./db") as any;
+    const current = await m.getComputeVmById(id);
+    return current && holds(current)
+      ? { vm: await m.updateComputeVm(id, patch) }
+      : { vm: current, skipped: true };
+  },
   getComputeVmById: async () => vmRow,
   updateComputeVm: async (_id: string, patch: any) => {
     vmUpdates.push(patch);
@@ -410,6 +418,44 @@ describe("a stop that no longer holds does nothing", () => {
     expect(mockSave).toHaveBeenCalledTimes(1);
     expect(calls).not.toContain("provider stop");
     expect(calls).not.toContain("state stopping");
+  });
+
+  it("a start that commits after the early check, while the save is prepared, cancels the stop before the quiesce", async () => {
+    vmRow = hyperstackVm({ stop_generation: 4 });
+    mockSave.mockImplementation(async (_vm: any, _target: any, opts: any) => {
+      // as saveCloudHomeBeforeStop: the early check, then preparations,
+      // then the locked handoff right before the user is quiesced
+      if (!(await opts.stillWanted())) return { outcome: "cancelled" };
+      vmRow = { ...vmRow, desired_state: "running", stop_generation: 5 };
+      if ((await opts.onSaving()) === false) return { outcome: "cancelled" };
+      calls.push("quiesce");
+      return { outcome: "saved", roles: ["home"] };
+    });
+    await work("stop", { stop_generation: 4, instance_generation: 3 });
+    expect(mockSave).toHaveBeenCalledTimes(1);
+    expect(calls).not.toContain("quiesce");
+    expect(calls).not.toContain("state stopping");
+    expect(calls).not.toContain("provider stop");
+    expect(vmRow).toMatchObject({ desired_state: "running" });
+  });
+
+  it("past the handoff the stop goes through (recorded as stopping first)", async () => {
+    vmRow = hyperstackVm({ stop_generation: 4 });
+    mockSave.mockImplementation(async (_vm: any, _target: any, opts: any) => {
+      if (!(await opts.stillWanted())) return { outcome: "cancelled" };
+      if ((await opts.onSaving()) === false) return { outcome: "cancelled" };
+      calls.push("quiesce");
+      return { outcome: "saved", roles: ["home"] };
+    });
+    // (billing isn't set up here)
+    await work("stop", { stop_generation: 4, instance_generation: 3 }).catch(
+      () => undefined,
+    );
+    expect(calls.indexOf("state stopping")).toBeGreaterThanOrEqual(0);
+    expect(calls.indexOf("state stopping")).toBeLessThan(
+      calls.indexOf("quiesce"),
+    );
+    expect(calls).toContain("provider stop");
   });
 
   it("the stop of a start given up on, superseded by a new start, does nothing", async () => {

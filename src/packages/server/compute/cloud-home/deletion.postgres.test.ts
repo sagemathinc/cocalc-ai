@@ -55,6 +55,7 @@ import {
 import { CLOUD_VOLUME_KEEP_DAYS, renewKeptCloudVolume } from "./deletion";
 import { maintainKeptCloudVolumes } from "./expiry";
 import { ensureCloudVolume, getCloudVolumePassword } from "./volumes";
+import { updateComputeVm, updateComputeVmIf } from "../db";
 
 /** An in-memory bucket. Keys in `locked` refuse deletion (409), as R2's
  * Object Lock does for 7 days after each object was written. */
@@ -142,7 +143,8 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
       CREATE TABLE compute_vms(id uuid PRIMARY KEY, name text, state text,
         desired_state text, metadata jsonb,
         instance_generation bigint DEFAULT 1, deleted_at timestamp,
-        updated_at timestamp, owner_account_id uuid);
+        updated_at timestamp, owner_account_id uuid, error text,
+        ready_at timestamp, stopped_at timestamp);
       CREATE TABLE accounts(account_id uuid PRIMARY KEY, deleted boolean);
       CREATE TABLE compute_resource_events(id uuid PRIMARY KEY,
         resource_kind text, resource_id uuid, owner_account_id uuid,
@@ -290,6 +292,74 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
         idempotency_key: "missing",
       }),
     ).rejects.toThrow(/not found/);
+  });
+
+  test("the owner's keep, decided while a start restores, survives the worker's writes from its older copy", async () => {
+    const owner = randomUUID();
+    const { vm_id, volumes } = await vmWithVolumes(owner, {
+      state: "starting",
+    });
+    const [home] = volumes;
+    // the worker read the VM before restoring /home
+    const copy = (
+      await pool.query("SELECT * FROM compute_vms WHERE id=$1", [vm_id])
+    ).rows[0];
+    // meanwhile the owner deletes the VM, keeping its /home
+    await recordVmDeletion({
+      vm_id,
+      cloud_home: "keep",
+      actor_account_id: owner,
+      actor_kind: "account",
+      idempotency_key: "keep",
+    });
+    // the start's ready transition is fenced: not applied
+    const marked = await updateComputeVmIf(
+      vm_id,
+      {
+        state: "ready",
+        metadata: { ...copy.metadata, runtime: { instance: "x" } },
+      },
+      (latest) => latest.desired_state === "running",
+    );
+    expect(marked).toMatchObject({ skipped: true });
+    expect(marked.vm?.state).toBe("deleting");
+    // and any write of the older copy's metadata (e.g. a failed start
+    // stopping the VM) keeps the decision and the deletion
+    await updateComputeVm(vm_id, {
+      metadata: { ...copy.metadata, runtime: { instance: "x" } },
+      desired_state: "stopped",
+      state: "stopped",
+      error: "start failed",
+    });
+    const vm = (
+      await pool.query("SELECT * FROM compute_vms WHERE id=$1", [vm_id])
+    ).rows[0];
+    expect(vm.metadata).toMatchObject({
+      cloud_home: true,
+      cloud_home_on_delete: "keep",
+      runtime: { instance: "x" },
+    });
+    expect(vm.desired_state).toBe("deleted");
+    // so a conflicting delete is still refused, and the kept copy stays
+    await expect(
+      recordVmDeletion({
+        vm_id,
+        cloud_home: "delete",
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: "delete",
+      }),
+    ).rejects.toThrow(/already being deleted with its \/home kept/);
+    expect((await row(home.id)).password_encrypted).not.toBeNull();
+    // (a VM still meant to run is marked ready as before)
+    const other = await vmWithVolumes(owner, { state: "starting" });
+    expect(
+      await updateComputeVmIf(
+        other.vm_id,
+        { state: "ready" },
+        (latest) => latest.desired_state === "running",
+      ),
+    ).toMatchObject({ vm: { state: "ready" } });
   });
 
   test("a VM's /home disposition is decided once: the same request is a no-op, a different one is refused", async () => {
