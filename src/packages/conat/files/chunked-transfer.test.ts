@@ -394,14 +394,49 @@ describe("service classes and timeouts", () => {
     rw.close();
   });
 
-  it("a hung operation times out and frees its slots", async () => {
+  it("a hung operation times out but keeps its slots until it settles", async () => {
+    const limiter = new FileChunkLimiter({ maxPerProject: 2, maxPerCaller: 2 });
+    const hung: Array<() => void> = [];
+    const hang = () =>
+      new Promise<string>((resolve) => hung.push(() => resolve("late")));
+    // (a) the callers get a timely, retryable ETIMEDOUT
+    for (let i = 0; i < 2; i++) {
+      await expect(
+        limiter.run({ subject: SUBJECT, timeoutMs: 10 }, hang),
+      ).rejects.toMatchObject({ code: "ETIMEDOUT" });
+    }
+    // (b) while the operations are still pending, further calls past the cap
+    // are refused with EBUSY and never start
+    let started = 0;
+    for (let i = 0; i < 3; i++) {
+      await expect(
+        limiter.run({ subject: SUBJECT, timeoutMs: 10 }, async () => {
+          started += 1;
+          return "ok";
+        }),
+      ).rejects.toMatchObject({ code: FILE_CHUNK_BUSY_CODE });
+    }
+    expect(started).toBe(0);
+    // (c) once the hung operations settle, their slots are free again
+    for (const settle of hung) settle();
+    await new Promise((r) => setTimeout(r, 0));
+    await expect(
+      limiter.run({ subject: SUBJECT }, async () => "ok"),
+    ).resolves.toBe("ok");
+  });
+
+  it("a failed operation frees its slots", async () => {
     const limiter = new FileChunkLimiter({ maxPerProject: 1, maxPerCaller: 1 });
     await expect(
-      limiter.run(
-        { subject: SUBJECT, timeoutMs: 20 },
-        () => new Promise<never>(() => {}),
-      ),
-    ).rejects.toMatchObject({ code: "ETIMEDOUT" });
+      limiter.run({ subject: SUBJECT }, async () => {
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    await expect(
+      limiter.run({ subject: SUBJECT }, () => {
+        throw new Error("sync boom");
+      }),
+    ).rejects.toThrow("sync boom");
     await expect(
       limiter.run({ subject: SUBJECT }, async () => "ok"),
     ).resolves.toBe("ok");

@@ -172,9 +172,9 @@ function projectOfSubject(subject: string): string {
 
 // Fail-fast concurrency limit for chunk operations: a counter per project and
 // service class, and per caller, no queue.  An operation that outlives its
-// timeout fails and frees its slots (the underlying fs call is not cancelled:
-// a write still in progress holds the path's mutation lock, so a retry of
-// the same chunk waits for it).
+// timeout fails the call with a retryable ETIMEDOUT, but keeps its slots until
+// the underlying fs call actually settles (it is not cancelled), so a hung
+// disk shows up as EBUSY rather than as more and more in-flight work.
 export class FileChunkLimiter {
   private readonly active = new Map<string, number>();
   private readonly maxPerProject: number;
@@ -237,24 +237,10 @@ export class FileChunkLimiter {
     for (const key of keys) {
       this.active.set(key, this.activeFor(key) + 1);
     }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          const err = new Error(
-            "ETIMEDOUT: file chunk operation timed out",
-          ) as Error & { code?: string };
-          err.code = "ETIMEDOUT";
-          reject(err);
-        }, timeoutMs);
-        (timer as any)?.unref?.();
-      });
-      const op = fn();
-      // a late failure of a timed-out operation is not unhandled
-      op.catch(() => {});
-      return await Promise.race([op, timeout]);
-    } finally {
-      if (timer != null) clearTimeout(timer);
+    // The slots are freed only when the operation itself settles, never when
+    // the caller's timeout fires: the cap counts real in-flight work, so a
+    // hung disk surfaces as EBUSY past the cap instead of unbounded growth.
+    const release = () => {
       for (const key of keys) {
         const next = this.activeFor(key) - 1;
         if (next <= 0) {
@@ -263,6 +249,31 @@ export class FileChunkLimiter {
           this.active.set(key, next);
         }
       }
+    };
+    let op: Promise<T>;
+    try {
+      op = fn();
+    } catch (err) {
+      release();
+      throw err;
+    }
+    // a late failure of a timed-out operation is not unhandled
+    op.then(release, release);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error(
+          "ETIMEDOUT: file chunk operation timed out",
+        ) as Error & { code?: string };
+        err.code = "ETIMEDOUT";
+        reject(err);
+      }, timeoutMs);
+      (timer as any)?.unref?.();
+    });
+    try {
+      return await Promise.race([op, timeout]);
+    } finally {
+      if (timer != null) clearTimeout(timer);
     }
   };
 }
