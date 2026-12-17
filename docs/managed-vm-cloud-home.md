@@ -61,7 +61,8 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 3. Install `sb-cloud`, pinned by sha256 from the release manifest (#1006), served from the hub's software base like reflect.
 4. Run `sb-cloud pull --to /home/user --progress --json` as `user` with `HOME=/var/lib/sb-cloud` and `SBCLOUD_NO_KEY_CACHE=1`, `home` first. Progress lines go to VM status: "Restoring /home: 3.1 of 30 GB, 170 MB/s".
 5. Only after `home` is restored is the VM "ready": the project SSH entry is enabled and kernels may start.
-   - If the pull fails, the VM must not become ready with an empty /home. It stays in "restore failed" with a Retry button. **NOT BUILT:** today a failed restore leaves the VM failed (never ready), but there is no persisted "restore failed" state or Retry button yet, and a reconcile may retry the restore; review open item.
+   - If the pull fails, the VM must not become ready with an empty /home. The failed restore is recorded and counted on the home volume and is not retried on the same server; the VM is stopped (its server is deleted, so it isn't billed) with the reason, and the owner is notified. The VM list says "Restoring /home failed (N×), so the VM was stopped. Start it to retry."; a start clears the failure and retries the restore.
+   - **No HEAD generation on the hub:** a volume that was initialized before but has no `head_generation` (e.g. a first push committed in R2 whose record was lost) asks R2 for its HEAD (`sb-cloud status --json`) instead of starting empty. A HEAD is pulled; an explicit "no HEAD" starts empty; anything else fails the restore.
 6. `ckpt` restores in the background, into a staging directory (~/.ckpt-restoring), which is renamed to ~/ckpt only when its pull exits 0. Until then ~/ckpt doesn't exist, and the UI says "checkpoints restoring". This way a trainer can't write into, or rotate away, a half-restored tree.
 
 **Safety rules (gpu3, Dec 15):**
@@ -73,21 +74,21 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 **While running:**
 
 - Push every 15 minutes, per volume.
-- Skip a push while a checkpoint is being written. The primary signal is a lock file written by a TrainerCallback helper; the fallback is files under ~/ckpt changed in the last 60 s. If pushes have been skipped for over 1 h, push anyway and log it.
+- Defer a timer save while a checkpoint is being written: the lock file `~/.cocalc-checkpoint-writing` (written by a TrainerCallback helper) exists, or files under ~/ckpt changed in the last 60 s. A save is deferred for at most 1 h; then it runs anyway (`timerPushDecision`). The owner's "Save /home now" is never deferred.
 - Course templates recommend `save_total_limit >= 2`. Then a torn latest checkpoint is only an inconvenience, because the previous one still exists.
 - A default exclude file covers ~/.cache/pip, uv and ~/.cache/huggingface. Once a course base volume exists, `HF_HOME` or the model path points at ~/models/base.
-- Re-mint credentials every hour.
+- Credentials: a periodic save reuses the R2 credential already on the VM while it has 30+ minutes left, and mints a new one otherwise. A start and a final save always mint.
+- A periodic save's failure (including config, identity and shell setup) is recorded on the home volume, never as the VM's state.
 - VM status shows "Saved N min ago (14 s, 120 MB new)" from the home volume's `last_push_at`, `last_push_ms` and `last_push_bytes` (the public VM object's `cloud_home_status`, which never carries the bucket, password or snapshot). It warns if the last save failed (`error`, `last_push_error_at`) or a running VM's last save is over 30 minutes old. A push that finds nothing new counts as a save that added 0 bytes.
-- "Save /home now" (`compute.saveCloudHome`, `cocalc vm save <vm> [--wait]`) queues the same `cloud_home_save` work item as the 15-minute sweep, at most one queued or running per VM. Only for a running VM whose current server completed its restore of /home.
+- "Save /home now" (`compute.saveCloudHome`, `cocalc vm save <vm> [--wait]`) queues the same `cloud_home_save` work item as the 15-minute sweep. It dedupes only against a queued save, so a request made while a save runs runs after it. It is refused within 60 s of the last successful save ("saved less than a minute ago; try again in N s"). Only for a running VM whose current server completed its restore of /home.
 
 **Stop** (by the user, by auto-stop, or by the budget):
 
-1. Stop kernels (remote kernel stop). **NOT BUILT:** the final save doesn't yet stop kernels, user processes or user SSH first, so a writer can still change files after they were scanned.
-2. Re-mint, then do the final push of every read-write volume.
-3. Delete the server only when every push exited 0.
-4. If a push fails, keep the server running (billing continues), show the error, and retry with backoff. After N failures, notify the owner. Never delete unpushed data silently. **Built:** keep the server and retry. **NOT BUILT (being wired):** the backoff limit and notifying the owner; today a failed final save is retried every 2 minutes without a limit. The decisions are in `server/compute/cloud-home/policy.ts` (`stopDecision`), which is being wired into the worker.
-5. Time budget: the final push is usually seconds to about 2 minutes (a new 8 GB checkpoint takes about 100 s). Wait up to 30 min while billing runs, then notify the owner with "Delete anyway (lose changes since HH:MM)". Never time out into a delete. **NOT BUILT (being wired):** the 30 min budget (`STOP_PUSH_BUDGET_MS`), the owner notification and the "Delete anyway" action (planned behind fresh auth, with an audit record of the owner's choice). Until then the VM never times out into a delete, and keeps retrying.
-6. Exit 3 at stop (someone else pushed): don't retry. Keep the VM, alert, and leave the decision to the owner. **NOT BUILT (being wired):** today exit 3 at stop is retried like any other failure.
+1. **Quiesce.** The user's SSH keys in `/etc/ssh/authorized_keys.d/user` are replaced by the hub's controller key only, and every process of the user outside the hub's SSH session is stopped (TERM, then KILL after 10 s), so nothing writes after the final scan. Processes the user started as root (with sudo) are not covered. A start requested while the stop waits restores the keys.
+2. **Re-mint, push, release, delete.** Mint fresh credentials, do the final push of every read-write volume, release this server's hold on the volume, and only then delete the server. A ready server is deleted only after a confirmed final save of its home volume by this server, the owner's explicit discard (below), or when the server is known to be gone already (recorded as "unsaved changes lost").
+3. **Transient failures:** keep the server running (billing continues), show the error, and retry every 2 minutes within a 30-minute budget (`STOP_PUSH_BUDGET_MS`, from the first attempt, persisted as `stop_requested_at`). After the budget, notify the owner once and keep retrying every 10 minutes. Never time out into a delete. The final push is usually seconds to about 2 minutes (a new 8 GB checkpoint takes about 100 s).
+4. **Not retried blindly:** stale (exit 3, someone else saved /home meanwhile), repair (exit 5, HEAD needs an operator) and unsaved (this server's /home can't be saved safely, e.g. its restore record is lost). The VM keeps running and billed with the reason as its error, and the owner is notified once (`policy.ts` `stopDecision`, wired into the worker).
+5. **The owner's choice: "Stop and discard unsaved changes"** (`compute.stopVmDiscardUnsaved`, `cocalc vm stop <vm> --discard-unsaved`). Offered only while a stop waits for the owner (the four cases above; `cloud_home_status.stop_waiting_for_owner` is budget, stale, repair or unsaved). Owner only (agents refused), behind fresh auth, after a confirmation that changes to /home since the last save will be lost. The server is then deleted without saving. Audit events: `cloud_home_discard_requested` (the owner's request), `cloud_home_unsaved_discarded` (the server deleted on that request) and `cloud_home_unsaved_lost` (a server already gone before its changes were saved).
 
 **Crash or preemption:** the last periodic snapshot is the state. The UI says so: "restored from the save at 14:05".
 
@@ -176,7 +177,8 @@ A snapshot outside these is forgotten; data that no kept snapshot references is 
 **Logged today** (the hub's application log, through `getLogger`; never a secret, password or session token):
 
 - every credential mint, failed mint and retirement (`server/compute/cloud-home/credentials.ts`), with its `credential_id`, the access key id, parent key id, bucket, volume, role, VM, prefixes, permission, reason and expiry;
-- the outcome of every restore, save before stop and periodic save, per VM and volume (`server/compute/cloud-home/lifecycle.ts`), and failures of the save sweep.
+- the outcome of every restore, save before stop and periodic save, per VM and volume (`server/compute/cloud-home/lifecycle.ts`), and failures of the save sweep;
+- in the VM's compute event log: `cloud_home_discard_requested`, `cloud_home_unsaved_discarded` and `cloud_home_unsaved_lost` (see Stop).
 
 **NOT BUILT (open item):** a durable, append-only audit store for these events, with a stated retention of at least 1 year (or a documented log pipeline that provides the same). Until then the application log is the only record, kept only as long as the host's logs are.
 
