@@ -5,12 +5,14 @@
 
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
+import { managedPostgresTestDatabase } from "../../test/real-postgres";
 
 // Opt-in real PostgreSQL test (COCALC_TEST_MANAGED_POSTGRES_DB): a deleted
 // account's managed VMs on this bay are marked for deletion with delete work
 // queued, and its cloud /home volumes are crypto-shredded, both in the
 // account deletion's transaction and by the per-bay sweep.
-const database = process.env.COCALC_TEST_MANAGED_POSTGRES_DB;
+// (CI: a throwaway server where the image has PostgreSQL)
+const database = managedPostgresTestDatabase("cloud_home_account_sweep_test");
 const describePostgres = database ? describe : describe.skip;
 const schema = `cloud_acct_test_${randomUUID().replaceAll("-", "")}`;
 let pool: Pool;

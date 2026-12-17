@@ -9,8 +9,10 @@
 
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
+import { managedPostgresTestDatabase } from "../../test/real-postgres";
 
-const database = process.env.COCALC_TEST_MANAGED_POSTGRES_DB;
+// (CI: a throwaway server where the image has PostgreSQL)
+const database = managedPostgresTestDatabase("cloud_home_run_test");
 const describePostgres = database ? describe : describe.skip;
 const schema = `cloud_run_test_${randomUUID().replaceAll("-", "")}`;
 let pool: Pool;

@@ -16,11 +16,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Pool } from "pg";
+import { managedPostgresTestDatabase } from "../../test/real-postgres";
 
 // Opt-in real PostgreSQL test (COCALC_TEST_MANAGED_POSTGRES_DB): the hub's
 // scheduled retention run, with a fake sb-cloud (a shell script that
 // records what it was given and answers as told) spawned for real.
-const database = process.env.COCALC_TEST_MANAGED_POSTGRES_DB;
+// (CI: a throwaway server where the image has PostgreSQL)
+const database = managedPostgresTestDatabase("cloud_home_retention_test");
 const describePostgres = database ? describe : describe.skip;
 const schema = `cloud_ret_test_${randomUUID().replaceAll("-", "")}`;
 let pool: Pool;

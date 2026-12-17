@@ -5,11 +5,13 @@
 
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
+import { managedPostgresTestDatabase } from "../../test/real-postgres";
 
 // Opt-in real PostgreSQL test: the push/restore rules are enforced in SQL,
 // so they are checked against a real database. The site keyring is a test
 // double with real encryption.
-const database = process.env.COCALC_TEST_MANAGED_POSTGRES_DB;
+// (CI: a throwaway server where the image has PostgreSQL)
+const database = managedPostgresTestDatabase("cloud_home_volumes_test");
 const describePostgres = database ? describe : describe.skip;
 const schema = `cloud_vol_test_${randomUUID().replaceAll("-", "")}`;
 let pool: Pool;

@@ -5,12 +5,14 @@
 
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
+import { managedPostgresTestDatabase } from "../../test/real-postgres";
 
 // Opt-in real PostgreSQL test (COCALC_TEST_MANAGED_POSTGRES_DB): deleting a
 // cloud /home volume crypto-shreds it in the decision's own transaction,
 // and the durable cleanup removes its R2 objects (a fake store here),
 // retrying refused (locked) deletes until none is left.
-const database = process.env.COCALC_TEST_MANAGED_POSTGRES_DB;
+// (CI: a throwaway server where the image has PostgreSQL)
+const database = managedPostgresTestDatabase("cloud_home_deletion_test");
 const describePostgres = database ? describe : describe.skip;
 const schema = `cloud_del_test_${randomUUID().replaceAll("-", "")}`;
 let pool: Pool;
