@@ -14,6 +14,7 @@ import {
   SIGNUP_EMAIL_DOMAIN_POLICY_MODES,
 } from "../accounts/signup-email-domain-policy";
 import { EMAIL_AUTHENTICATION_MODES } from "../auth/email-auth";
+import { isValidUkVatNumberSetting } from "../commercial-orders";
 export const ALWAYS_ALLOWED_TIMETRAVEL = 10;
 
 export type ConfigValid = Readonly<string[]> | ((val: string) => boolean);
@@ -1615,9 +1616,10 @@ export const site_settings_conf: SiteSettings = {
   },
   commercial_receivables_uk_vat_number: {
     name: "UK VAT registration number",
-    desc: 'The seller\'s UK VAT registration number, e.g. `GB 123 4567 89`. When set, GBP commercial quotes and invoices show it as "UK VAT reg. no.". Leave empty to omit it.',
+    desc: 'The seller\'s UK VAT registration number, e.g. `GB 123 4567 89`. When set, GBP commercial quotes and invoices show it as "UK VAT reg. no.". Leave empty to omit it. Allowed formats: `GB` followed by 9 or 12 digits, or `GBGD`/`GBHA` followed by 3 digits, optionally with single spaces between the digit groups.',
     default: "",
     to_val: to_trimmed_str,
+    valid: isValidUkVatNumberSetting,
     tags: ["Commercialization", "Stripe"],
     group: "Billing & Commerce",
     subgroup: "Accounts Receivable",

@@ -43,6 +43,7 @@ import {
   createCommercialInvoiceIntent,
   getCommercialInvoice,
   getCommercialOrder,
+  getCommercialProviderOperationByIdempotencyKey,
   normalizeInvoiceRow,
   recordManualCommercialPayment,
   reserveCommercialProviderOperation,
@@ -72,9 +73,11 @@ import {
   PAYMENT_SETTINGS_VERSION,
 } from "../payment-settings";
 import {
+  expectedSupplierTaxCustomFields,
+  hasSupplierTaxMetadata,
   supplierTaxCustomFields,
-  supplierUkVatNumber,
-  withoutSupplierTaxFields,
+  supplierTaxMetadata,
+  supplierUkVatForOperation,
 } from "../supplier-tax";
 
 const logger = getLogger("server:commercial-orders:stripe");
@@ -885,15 +888,17 @@ function assertInvoiceDeliveryConfiguration(
     throw Error("Stripe invoice due terms do not match the approved order");
   }
   if (
+    JSON.stringify(sortedCustomFields(stripeInvoice.custom_fields)) !==
     JSON.stringify(
-      sortedCustomFields(
-        withoutSupplierTaxFields(
-          Array.isArray(stripeInvoice.custom_fields)
-            ? stripeInvoice.custom_fields
-            : [],
+      sortedCustomFields([
+        ...customFields(order),
+        // GBP: the seller's VAT number recorded when the invoice was written
+        ...expectedSupplierTaxCustomFields(
+          order.currency,
+          stripeInvoice.metadata,
         ),
-      ),
-    ) !== JSON.stringify(sortedCustomFields(customFields(order)))
+      ]),
+    )
   ) {
     throw Error("Stripe invoice custom fields do not match the approved order");
   }
@@ -1091,13 +1096,23 @@ export async function createStripeCommercialInvoiceDraft(
       });
   if (invoice.status !== "creating") return order;
   const keyPrefix = `cocalc:${await currentStripeSite()}:commercial-invoice:${invoice.id}:v1`;
+  const operationKey = `${keyPrefix}:operation:create`;
+  // Captured once: a replay must send the same create parameters to Stripe.
+  const supplier = await supplierUkVatForOperation(
+    order.currency,
+    await getCommercialProviderOperationByIdempotencyKey(operationKey),
+  );
   const reservation = await reserveCommercialProviderOperation({
     order_id: order.id,
     invoice_id: invoice.id,
     operation: "create-invoice",
     expected_version: order.version,
-    idempotency_key: `${keyPrefix}:operation:create`,
-    request: { order_version: order.version, invoice_id: invoice.id },
+    idempotency_key: operationKey,
+    request: {
+      order_version: order.version,
+      invoice_id: invoice.id,
+      ...supplier.request,
+    },
   });
   if (reservation.operation.status === "succeeded") {
     return await getCommercialOrder(order.id);
@@ -1116,9 +1131,6 @@ export async function createStripeCommercialInvoiceDraft(
         invoice,
         keyPrefix,
       });
-      const supplierFields = supplierTaxCustomFields(
-        await supplierUkVatNumber(preview.currency),
-      );
       try {
         stripeInvoice = await stripe.invoices.create(
           {
@@ -1130,11 +1142,15 @@ export async function createStripeCommercialInvoiceDraft(
             // the invoice, including for due-on-receipt (zero-day) invoices.
             days_until_due: preview.payment_terms_days,
             currency: preview.currency,
-            custom_fields: [...customFields(order), ...supplierFields],
+            custom_fields: [
+              ...customFields(order),
+              ...supplierTaxCustomFields(supplier.value),
+            ],
             description: invoiceDescription(order),
             metadata: {
               ...preview.metadata,
               ...commercialInvoicePaymentMetadata(),
+              ...supplierTaxMetadata(supplier),
               commercial_invoice_id: invoice.id,
             },
             automatic_tax: {
@@ -1437,13 +1453,22 @@ export async function sendStripeCommercialInvoice(
     opts.commercial_invoice_id,
   );
   const key = commercialIdempotencyKey("invoice-send", opts as any);
+  // GBP: the seller's VAT number a draft must carry when it is sent, captured
+  // once so a replay updates the draft with identical parameters.
+  const supplier = await supplierUkVatForOperation(
+    order.currency,
+    await getCommercialProviderOperationByIdempotencyKey(key),
+  );
   const reservation = await reserveCommercialProviderOperation({
     order_id: order.id,
     invoice_id: invoice.id,
     operation: "send-invoice",
     expected_version: opts.expected_version,
     idempotency_key: key,
-    request: { provider_invoice_id: invoice.provider_invoice_id },
+    request: {
+      provider_invoice_id: invoice.provider_invoice_id,
+      ...supplier.request,
+    },
   });
   if (reservation.operation.status === "succeeded")
     return await getCommercialOrder(order.id);
@@ -1465,6 +1490,33 @@ export async function sendStripeCommercialInvoice(
     status: "remote_started",
   });
   try {
+    if (
+      latest.status === "draft" &&
+      supplier.recorded &&
+      !hasSupplierTaxMetadata(latest.metadata, supplier)
+    ) {
+      // A draft written while the setting differed (e.g. was empty) gets the
+      // current number before it is issued. Finalized invoices are never
+      // rewritten; they keep the number recorded when they were written.
+      latest = await stripe.invoices.update(
+        latest.id,
+        {
+          custom_fields: [
+            ...customFields(order),
+            ...supplierTaxCustomFields(supplier.value),
+          ],
+          metadata: supplierTaxMetadata(supplier),
+          expand: ["payments.data.payment.payment_intent"],
+        } as any,
+        { idempotencyKey: `${key}:supplier-tax` },
+      );
+      await assertInvoiceDeliveryMatchesOrder({
+        stripe,
+        stripeInvoice: latest,
+        internalInvoice: invoice,
+        order,
+      });
+    }
     if (latest.status === "draft") {
       latest = await stripe.invoices.finalizeInvoice(
         latest.id,

@@ -637,11 +637,20 @@ SWIFT wires), and GBP adds a UK virtual bank account (sort code and account
 number). Bacs Direct Debit is not offered.
 
 When the site setting **UK VAT registration number**
-(\`commercial_receivables_uk_vat_number\`) is set, GBP quote PDFs print it in
-the header and GBP Stripe invoices carry it as the custom field "UK VAT reg.
-no.". It is informational: changing the setting does not flag existing invoices
-as drifted. A customer's own VAT ID and any reverse-charge wording still go in
-the order's invoice memo, with automatic tax left off.
+(\`commercial_receivables_uk_vat_number\`) is set, GBP documents show it as
+"UK VAT reg. no.": in the header of local quote PDFs, at the end of the
+reviewed footer of Stripe quotes, and as a custom field on Stripe invoices.
+USD documents never show it. The setting accepts \`GB\` followed by 9 or 12
+digits, or \`GBGD\`/\`GBHA\` followed by 3 digits, with optional single
+spaces between digit groups; GBP documents are refused while it holds anything
+else. Each document keeps the number it was written with (a GBP invoice
+records it in its Stripe metadata \`commercial_supplier_uk_vat\`), so changing
+the setting does not flag issued quotes or invoices as drifted, and a retried
+operation reuses the number it first captured. A GBP draft invoice written
+with a different number, or none, is updated to the current number when it is
+sent; finalized invoices are never rewritten. A customer's own VAT ID and any
+reverse-charge wording still go in the order's invoice memo, with automatic
+tax left off.
 
 Membership-seat orders are fulfilled with packages created by
 \`cocalc admin purchase membership-package\`. For a non-USD order, always use

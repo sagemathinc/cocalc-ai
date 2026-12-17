@@ -27,6 +27,7 @@ import {
   moneyToDbString,
   stripeToMoney,
 } from "@cocalc/util/money";
+import { SUPPLIER_UK_VAT_FIELD_NAME } from "@cocalc/util/commercial-orders";
 import { decimalToStripe } from "@cocalc/util/stripe/calc";
 import {
   approvedInvoiceTerms,
@@ -40,7 +41,13 @@ import {
   commercialInvoicePaymentSettings,
   PAYMENT_SETTINGS_VERSION,
 } from "../payment-settings";
-import { supplierTaxCustomFields, supplierUkVatNumber } from "../supplier-tax";
+import {
+  type OperationSupplierUkVat,
+  supplierTaxCustomFields,
+  supplierTaxMetadata,
+  supplierUkVatForOperation,
+  supplierUkVatNumber,
+} from "../supplier-tax";
 import {
   buildCommercialQuotePreview,
   commercialIdempotencyKey,
@@ -48,6 +55,7 @@ import {
   createCommercialInvoiceIntent,
   createCommercialStripeQuoteIntent,
   getCommercialOrder,
+  getCommercialProviderOperationByIdempotencyKey,
   getCommercialQuote,
   reserveCommercialProviderOperation,
   setCommercialProviderOperationStatus,
@@ -113,7 +121,11 @@ function timestamp(value: unknown): string | null {
     : null;
 }
 
-function quoteText(order: CommercialOrder): {
+function quoteText(
+  order: CommercialOrder,
+  // GBP: the seller's UK VAT number, appended to the reviewed footer
+  supplierUkVat?: string,
+): {
   description: string;
   header: string;
   footer: string;
@@ -131,8 +143,29 @@ function quoteText(order: CommercialOrder): {
       approvedInvoiceTerms(order).memo ||
       `${order.organization_name}: ${order.order_number}`,
     header: text("header") || "CoCalc Commercial Quote",
-    footer: text("footer"),
+    footer: [
+      text("footer"),
+      supplierUkVat ? `${SUPPLIER_UK_VAT_FIELD_NAME} ${supplierUkVat}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
   };
+}
+
+function quoteTextBlockers(text: ReturnType<typeof quoteText>): string[] {
+  const blockers: string[] = [];
+  if (text.description.length > 500) {
+    blockers.push(
+      "the Stripe quote description must be at most 500 characters",
+    );
+  }
+  if (text.header.length > 50) {
+    blockers.push("the Stripe quote header must be at most 50 characters");
+  }
+  if (text.footer.length > 500) {
+    blockers.push("the Stripe quote footer must be at most 500 characters");
+  }
+  return blockers;
 }
 
 type ReviewedQuoteText = ReturnType<typeof quoteText>;
@@ -191,18 +224,14 @@ async function quotePreviewForOrder(
 ): Promise<CommercialStripeQuotePreview> {
   const base = buildCommercialQuotePreview(order);
   const blockers = [...base.blockers];
-  const text = quoteText(order);
-  if (text.description.length > 500) {
-    blockers.push(
-      "the Stripe quote description must be at most 500 characters",
-    );
+  let supplierUkVat: string | undefined;
+  try {
+    supplierUkVat = await supplierUkVatNumber(order.currency);
+  } catch (err) {
+    blockers.push(`${err}`.replace(/^Error:\s*/, ""));
   }
-  if (text.header.length > 50) {
-    blockers.push("the Stripe quote header must be at most 50 characters");
-  }
-  if (text.footer.length > 500) {
-    blockers.push("the Stripe quote footer must be at most 500 characters");
-  }
+  const text = quoteText(order, supplierUkVat);
+  blockers.push(...quoteTextBlockers(text));
   if (
     !commercialTaxPolicy(order.terms_snapshot).enabled &&
     moneyCompare(order.agreed_subtotal, order.agreed_total) !== 0
@@ -466,6 +495,8 @@ async function assertQuoteMatchesOrder(opts: {
   order: CommercialOrder;
   customerId: string;
   products: ReviewedQuoteProduct[];
+  // the text being written; otherwise the text persisted with the quote
+  reviewedText?: ReviewedQuoteText;
 }): Promise<any[]> {
   assertStripeMode(opts.stripe, opts.quote);
   const site = await currentStripeSite();
@@ -511,7 +542,8 @@ async function assertQuoteMatchesOrder(opts: {
       "Stripe quote payment-term settings do not match reviewed terms",
     );
   }
-  const expectedText = reviewedQuoteText(opts.order, opts.localQuote);
+  const expectedText =
+    opts.reviewedText ?? reviewedQuoteText(opts.order, opts.localQuote);
   if (
     `${opts.quote?.description ?? ""}` !== expectedText.description ||
     `${opts.quote?.header ?? ""}` !== expectedText.header ||
@@ -638,13 +670,24 @@ export async function createStripeCommercialQuote(
   const stripe = await getConn();
   const site = await currentStripeSite();
   const keyPrefix = operationPrefix(site, quote.id);
+  const operationKey = `${keyPrefix}:operation:create`;
+  // Captured once, so a replay sends Stripe the same reviewed footer.
+  const supplier = await supplierUkVatForOperation(
+    order.currency,
+    await getCommercialProviderOperationByIdempotencyKey(operationKey),
+  );
+  const text = quoteText(order, supplier.value);
+  const textBlockers = quoteTextBlockers(text);
+  if (textBlockers.length) {
+    throw Error(`Stripe quote is not ready: ${textBlockers.join("; ")}`);
+  }
   const reservation = await reserveCommercialProviderOperation({
     order_id: order.id,
     quote_id: quote.id,
     operation: "quote_create",
     expected_version: order.version,
-    idempotency_key: `${keyPrefix}:operation:create`,
-    request: { commercial_quote_id: quote.id },
+    idempotency_key: operationKey,
+    request: { commercial_quote_id: quote.id, ...supplier.request },
   });
   if (reservation.operation.status === "succeeded") {
     return await getCommercialOrder(order.id);
@@ -694,10 +737,10 @@ export async function createStripeCommercialQuote(
           automatic_tax: {
             enabled: commercialTaxPolicy(order.terms_snapshot).enabled,
           },
-          description: preview.description,
-          header: preview.header,
+          description: text.description,
+          header: text.header,
           // An explicit empty footer suppresses account-level Stripe defaults.
-          footer: preview.footer,
+          footer: text.footer,
           metadata: {
             ...preview.metadata,
             commercial_quote_id: quote.id,
@@ -714,6 +757,7 @@ export async function createStripeCommercialQuote(
       order,
       customerId,
       products,
+      reviewedText: text,
     });
     if (stripeQuote.status !== "draft") {
       throw Error(`new Stripe quote is unexpectedly ${stripeQuote.status}`);
@@ -723,11 +767,12 @@ export async function createStripeCommercialQuote(
       status: "draft",
       provider_quote_id: stripeQuote.id,
       provider_status: "draft",
-      provider_snapshot: quoteProviderSnapshot(stripeQuote, lines, products, {
-        description: preview.description,
-        header: preview.header,
-        footer: preview.footer,
-      }),
+      provider_snapshot: quoteProviderSnapshot(
+        stripeQuote,
+        lines,
+        products,
+        text,
+      ),
       actor_account_id: opts.account_id,
       event_type: "stripe-quote-draft-created",
       event_source: opts.source ?? "cli",
@@ -1099,6 +1144,7 @@ async function normalizeAcceptedInvoice(opts: {
   }>;
   keyPrefix: string;
   expectedDueAt: string;
+  supplier: OperationSupplierUkVat;
 }): Promise<any> {
   let invoice = await opts.stripe.invoices.retrieve(opts.providerInvoiceId);
   assertStripeMode(opts.stripe, invoice);
@@ -1118,9 +1164,7 @@ async function normalizeAcceptedInvoice(opts: {
       due_date: Math.floor(new Date(opts.expectedDueAt).getTime() / 1000),
       custom_fields: [
         ...customFields(opts.order),
-        ...supplierTaxCustomFields(
-          await supplierUkVatNumber(opts.order.currency),
-        ),
+        ...supplierTaxCustomFields(opts.supplier.value),
       ],
       description:
         approvedInvoiceTerms(opts.order).memo ??
@@ -1138,6 +1182,7 @@ async function normalizeAcceptedInvoice(opts: {
         ...commercialInvoicePaymentMetadata(),
         order_number: opts.order.order_number,
         cocalc_site: await currentStripeSite(),
+        ...supplierTaxMetadata(opts.supplier),
       },
     } as any,
     // Versioned: the payload changed with the payment settings, and Stripe
@@ -1259,16 +1304,23 @@ async function acceptOrAdoptStripeQuote(opts: {
   const stripe = await getConn();
   const site = await currentStripeSite();
   const keyPrefix = operationPrefix(site, opts.quote.id);
+  const operationKey = `${keyPrefix}:operation:accept`;
+  // Captured once: a replay must send the same invoice update to Stripe.
+  const supplier = await supplierUkVatForOperation(
+    opts.order.currency,
+    await getCommercialProviderOperationByIdempotencyKey(operationKey),
+  );
   const reservation = await reserveCommercialProviderOperation({
     order_id: opts.order.id,
     quote_id: opts.quote.id,
     invoice_id: intent.invoice.id,
     operation: "quote_accept",
     expected_version: intent.order.version,
-    idempotency_key: `${keyPrefix}:operation:accept`,
+    idempotency_key: operationKey,
     request: {
       provider_quote_id: opts.quote.provider_quote_id,
       commercial_invoice_id: intent.invoice.id,
+      ...supplier.request,
     },
   });
   if (reservation.operation.status === "succeeded") {
@@ -1332,6 +1384,7 @@ async function acceptOrAdoptStripeQuote(opts: {
       products,
       keyPrefix,
       expectedDueAt,
+      supplier,
     });
     return await completeCommercialQuoteAcceptance({
       operation_id: reservation.operation.id,

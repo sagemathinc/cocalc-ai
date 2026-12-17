@@ -24,6 +24,7 @@ const mockSetCommercialProviderOperationStatus = jest.fn();
 const mockUpdateCommercialQuoteProvider = jest.fn();
 const mockQuoteValidUntil = jest.fn();
 const mockRecordCommercialProviderFailure = jest.fn();
+const mockGetCommercialProviderOperationByIdempotencyKey = jest.fn();
 
 jest.mock("@cocalc/server/stripe/connection", () => ({
   __esModule: true,
@@ -43,10 +44,9 @@ jest.mock("../invoices/stripe", () => ({
     mockResolveCommercialStripeCustomer(...args),
 }));
 
-let mockSupplierUkVatNumber: string | undefined;
-jest.mock("../supplier-tax", () => ({
-  ...jest.requireActual("../supplier-tax"),
-  supplierUkVatNumber: async () => mockSupplierUkVatNumber,
+const mockGetServerSettings = jest.fn();
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: (...args: any[]) => mockGetServerSettings(...args),
 }));
 
 jest.mock("../observability", () => ({
@@ -65,6 +65,8 @@ jest.mock("../store", () => ({
   createCommercialStripeQuoteIntent: (...args: any[]) =>
     mockCreateCommercialStripeQuoteIntent(...args),
   getCommercialOrder: (...args: any[]) => mockGetCommercialOrder(...args),
+  getCommercialProviderOperationByIdempotencyKey: (...args: any[]) =>
+    mockGetCommercialProviderOperationByIdempotencyKey(...args),
   getCommercialQuote: (...args: any[]) => mockGetCommercialQuote(...args),
   quoteValidUntil: (...args: any[]) => mockQuoteValidUntil(...args),
   reserveCommercialProviderOperation: (...args: any[]) =>
@@ -341,8 +343,11 @@ describe("commercial Stripe quotes", () => {
   };
 
   beforeEach(() => {
-    mockSupplierUkVatNumber = undefined;
     jest.resetAllMocks();
+    mockGetServerSettings.mockResolvedValue({});
+    mockGetCommercialProviderOperationByIdempotencyKey.mockResolvedValue(
+      undefined,
+    );
     const order = orderFixture();
     const quote = quoteFixture();
     const intentOrder = orderFixture({ version: 5, quotes: [quote] });
@@ -1028,8 +1033,10 @@ describe("commercial Stripe quotes", () => {
 
   it("accepts into exactly one draft invoice without finalizing or sending it", async () => {
     jest.useFakeTimers().setSystemTime(new Date("2026-08-26T00:00:00.000Z"));
-    // the seller's UK VAT number (GBP documents) is added to the invoice
-    mockSupplierUkVatNumber = "GB 123 4567 89";
+    // a USD invoice never carries the seller's UK VAT number
+    mockGetServerSettings.mockResolvedValue({
+      commercial_receivables_uk_vat_number: "GB 123 4567 89",
+    });
     const quote = quoteFixture({
       status: "issued",
       provider_quote_id: "qt_1",
@@ -1083,7 +1090,7 @@ describe("commercial Stripe quotes", () => {
         collection_method: "send_invoice",
         due_date: DUE_DATE,
         automatic_tax: { enabled: false },
-        custom_fields: [{ name: "UK VAT reg. no.", value: "GB 123 4567 89" }],
+        custom_fields: [],
         metadata: expect.objectContaining({
           flow: "commercial_order",
           commercial_order_id: "co_1",
@@ -1110,6 +1117,336 @@ describe("commercial Stripe quotes", () => {
     );
     expect(stripe.invoices.finalizeInvoice).not.toHaveBeenCalled();
     expect(stripe.invoices.sendInvoice).not.toHaveBeenCalled();
+    expect(stripe.invoices.update.mock.calls[0][1].metadata).not.toHaveProperty(
+      "commercial_supplier_uk_vat",
+    );
+    expect(
+      mockReserveCommercialProviderOperation.mock.calls[0][0].request,
+    ).toEqual({ provider_quote_id: "qt_1", commercial_invoice_id: "ci_1" });
+    expect(mockGetServerSettings).not.toHaveBeenCalled();
+  });
+
+  describe("seller UK VAT number on GBP Stripe quotes", () => {
+    const VAT = "GB 123 4567 89";
+    const OTHER_VAT = "GB 987 6543 21";
+    const VAT_LINE = `UK VAT reg. no. ${VAT}`;
+
+    function setVat(value: string) {
+      mockGetServerSettings.mockResolvedValue({
+        commercial_receivables_uk_vat_number: value,
+      });
+    }
+
+    function setupGbp(quoteChanges: Partial<CommercialQuote> = {}) {
+      const quote = quoteFixture({ currency: "gbp", ...quoteChanges });
+      const order = orderFixture({ currency: "gbp" });
+      mockGetCommercialOrder.mockResolvedValue(order);
+      mockGetCommercialQuote.mockResolvedValue(quote);
+      mockBuildCommercialQuotePreview.mockReturnValue({
+        ...mockBuildCommercialQuotePreview(),
+        currency: "gbp",
+      });
+      mockCreateCommercialStripeQuoteIntent.mockResolvedValue({
+        order: orderFixture({ currency: "gbp", version: 5, quotes: [quote] }),
+        quote,
+      });
+      return { order, quote };
+    }
+
+    const create = () =>
+      createStripeCommercialQuote({
+        id: "co_1",
+        account_id: "admin-1",
+        expected_version: 4,
+        valid_until: VALID_UNTIL,
+        reason: "Create reviewed GBP Stripe quote",
+      });
+
+    it("shows the number in the reviewed footer and creates the quote with it", async () => {
+      setVat(VAT);
+      setupGbp();
+      stripe.quotes.create.mockResolvedValue(
+        stripeQuoteFixture({ currency: "gbp", footer: VAT_LINE }),
+      );
+
+      const preview = await commercialStripeQuotePreview({
+        id: "co_1",
+        reason: "Review GBP Stripe quote",
+      });
+      expect(preview.footer).toBe(VAT_LINE);
+
+      await create();
+
+      expect(mockReserveCommercialProviderOperation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          operation: "quote_create",
+          request: { commercial_quote_id: "cq_1", supplier_uk_vat_number: VAT },
+        }),
+      );
+      expect(stripe.quotes.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          header: "CoCalc Commercial Quote",
+          footer: VAT_LINE,
+          line_items: [
+            expect.objectContaining({
+              price_data: expect.objectContaining({ currency: "gbp" }),
+            }),
+          ],
+        }),
+        {
+          idempotencyKey:
+            "cocalc:test.cocalc.ai:commercial-quote:cq_1:v1:quote",
+        },
+      );
+      expect(mockUpdateCommercialQuoteProvider).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider_snapshot: expect.objectContaining({
+            reviewed_text: expect.objectContaining({ footer: VAT_LINE }),
+          }),
+        }),
+      );
+    });
+
+    it("appends the number to a reviewed footer", async () => {
+      setVat(VAT);
+      const { order, quote } = setupGbp();
+      const withFooter = {
+        ...order,
+        terms_snapshot: { quote: { footer: "Thank you." } },
+      };
+      mockGetCommercialOrder.mockResolvedValue(withFooter);
+      mockCreateCommercialStripeQuoteIntent.mockResolvedValue({
+        order: { ...withFooter, version: 5, quotes: [quote] },
+        quote,
+      });
+      stripe.quotes.create.mockResolvedValue(
+        stripeQuoteFixture({
+          currency: "gbp",
+          footer: `Thank you.\n${VAT_LINE}`,
+        }),
+      );
+
+      await create();
+
+      expect(stripe.quotes.create.mock.calls[0][0].footer).toBe(
+        `Thank you.\n${VAT_LINE}`,
+      );
+    });
+
+    it("rejects a Stripe quote that dropped the number from the footer", async () => {
+      setVat(VAT);
+      setupGbp();
+      stripe.quotes.create.mockResolvedValue(
+        stripeQuoteFixture({ currency: "gbp", footer: "" }),
+      );
+
+      await expect(create()).rejects.toThrow(
+        "Stripe quote text does not match reviewed terms",
+      );
+      expect(mockUpdateCommercialQuoteProvider).not.toHaveBeenCalled();
+    });
+
+    it("replays a lost create with the captured number after a setting change", async () => {
+      setVat(OTHER_VAT);
+      setupGbp();
+      mockGetCommercialProviderOperationByIdempotencyKey.mockResolvedValue({
+        status: "indeterminate",
+        request: { commercial_quote_id: "cq_1", supplier_uk_vat_number: VAT },
+      });
+      stripe.quotes.create.mockResolvedValue(
+        stripeQuoteFixture({ currency: "gbp", footer: VAT_LINE }),
+      );
+
+      await create();
+
+      expect(
+        mockGetCommercialProviderOperationByIdempotencyKey,
+      ).toHaveBeenCalledWith(
+        "cocalc:test.cocalc.ai:commercial-quote:cq_1:v1:operation:create",
+      );
+      expect(
+        mockReserveCommercialProviderOperation.mock.calls[0][0].request,
+      ).toEqual({ commercial_quote_id: "cq_1", supplier_uk_vat_number: VAT });
+      expect(stripe.quotes.create.mock.calls[0][0].footer).toBe(VAT_LINE);
+    });
+
+    it("never adds the number to a USD quote", async () => {
+      setVat(VAT);
+      await create();
+
+      expect(
+        mockReserveCommercialProviderOperation.mock.calls[0][0].request,
+      ).toEqual({ commercial_quote_id: "cq_1" });
+      expect(stripe.quotes.create.mock.calls[0][0].footer).toBe("");
+      expect(mockGetServerSettings).not.toHaveBeenCalled();
+    });
+
+    it("finalizes against the persisted reviewed footer, not the current setting", async () => {
+      setVat(OTHER_VAT);
+      setupGbp({
+        provider_quote_id: "qt_1",
+        provider_status: "draft",
+        provider_snapshot: {
+          customer: "cus_1",
+          reviewed_text: {
+            description: "Example University: AR-2026-000001",
+            header: "CoCalc Commercial Quote",
+            footer: VAT_LINE,
+          },
+        },
+      });
+      stripe.quotes.retrieve.mockResolvedValue(
+        stripeQuoteFixture({ currency: "gbp", footer: VAT_LINE }),
+      );
+      stripe.quotes.finalizeQuote.mockResolvedValue(
+        stripeQuoteFixture({
+          currency: "gbp",
+          footer: VAT_LINE,
+          status: "open",
+          number: "QT-0001",
+        }),
+      );
+
+      await finalizeStripeCommercialQuote({
+        id: "co_1",
+        commercial_quote_id: "cq_1",
+        account_id: "admin-1",
+        expected_version: 4,
+        reason: "Finalize reviewed GBP Stripe quote",
+      });
+
+      expect(stripe.quotes.finalizeQuote).toHaveBeenCalled();
+      expect(mockUpdateCommercialQuoteProvider).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: "issued",
+          provider_snapshot: expect.objectContaining({
+            footer: VAT_LINE,
+            reviewed_text: expect.objectContaining({ footer: VAT_LINE }),
+          }),
+        }),
+      );
+    });
+
+    it("does not finalize a GBP quote whose footer lost the number", async () => {
+      setupGbp({
+        provider_quote_id: "qt_1",
+        provider_status: "draft",
+        provider_snapshot: {
+          customer: "cus_1",
+          reviewed_text: {
+            description: "Example University: AR-2026-000001",
+            header: "CoCalc Commercial Quote",
+            footer: VAT_LINE,
+          },
+        },
+      });
+      stripe.quotes.retrieve.mockResolvedValue(
+        stripeQuoteFixture({ currency: "gbp", footer: "" }),
+      );
+
+      await expect(
+        finalizeStripeCommercialQuote({
+          id: "co_1",
+          commercial_quote_id: "cq_1",
+          account_id: "admin-1",
+          expected_version: 4,
+          reason: "Finalize reviewed GBP Stripe quote",
+        }),
+      ).rejects.toThrow("Stripe quote text does not match reviewed terms");
+      expect(stripe.quotes.finalizeQuote).not.toHaveBeenCalled();
+    });
+
+    function setupGbpAccept() {
+      const { order, quote } = setupGbp({
+        status: "issued",
+        provider_quote_id: "qt_1",
+        provider_status: "open",
+        document_sha256: "a".repeat(64),
+      });
+      const invoice = invoiceFixture({ currency: "gbp" });
+      mockCreateCommercialInvoiceIntent.mockResolvedValue({
+        order: { ...order, version: 5, invoices: [invoice] },
+        invoice,
+      });
+      stripe.quotes.retrieve.mockResolvedValue(
+        stripeQuoteFixture({ currency: "gbp", status: "open" }),
+      );
+      stripe.quotes.accept.mockResolvedValue(
+        stripeQuoteFixture({
+          currency: "gbp",
+          status: "accepted",
+          invoice: "in_1",
+        }),
+      );
+      stripe.invoices.retrieve.mockResolvedValue(
+        stripeInvoiceFixture({ currency: "gbp" }),
+      );
+      return { order, quote };
+    }
+
+    const accept = () =>
+      acceptStripeCommercialQuote({
+        id: "co_1",
+        commercial_quote_id: "cq_1",
+        account_id: "admin-1",
+        expected_version: 4,
+        customer_acceptance_confirmed: true,
+        reason: "Customer accepted the reviewed GBP quote",
+      });
+
+    it("adds and records the number on the accepted GBP invoice, identically on replay", async () => {
+      jest.useFakeTimers().setSystemTime(new Date("2026-08-26T00:00:00.000Z"));
+      setVat(VAT);
+      setupGbpAccept();
+
+      await accept();
+
+      const firstRequest =
+        mockReserveCommercialProviderOperation.mock.calls[0][0].request;
+      expect(firstRequest).toEqual({
+        provider_quote_id: "qt_1",
+        commercial_invoice_id: "ci_1",
+        supplier_uk_vat_number: VAT,
+      });
+      const firstUpdate = stripe.invoices.update.mock.calls[0];
+      expect(firstUpdate[1]).toMatchObject({
+        custom_fields: [{ name: "UK VAT reg. no.", value: VAT }],
+        metadata: { commercial_supplier_uk_vat: VAT },
+      });
+
+      // The update reply is lost, the setting changes, and recovery runs.
+      jest.clearAllMocks();
+      setVat(OTHER_VAT);
+      mockGetCommercialProviderOperationByIdempotencyKey.mockResolvedValue({
+        status: "indeterminate",
+        request: firstRequest,
+      });
+
+      await accept();
+
+      expect(
+        mockGetCommercialProviderOperationByIdempotencyKey,
+      ).toHaveBeenCalledWith(
+        "cocalc:test.cocalc.ai:commercial-quote:cq_1:v1:operation:accept",
+      );
+      expect(mockGetServerSettings).not.toHaveBeenCalled();
+      expect(
+        mockReserveCommercialProviderOperation.mock.calls[0][0].request,
+      ).toEqual(firstRequest);
+      expect(stripe.invoices.update.mock.calls[0]).toEqual(firstUpdate);
+    });
+
+    it("records explicit absence on an accepted GBP invoice when unset", async () => {
+      jest.useFakeTimers().setSystemTime(new Date("2026-08-26T00:00:00.000Z"));
+      setupGbpAccept();
+
+      await accept();
+
+      expect(stripe.invoices.update.mock.calls[0][1]).toMatchObject({
+        custom_fields: [],
+        metadata: { commercial_supplier_uk_vat: "none" },
+      });
+    });
   });
 
   it("cancels a draft using a stable key and records a void quote", async () => {
