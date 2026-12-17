@@ -193,6 +193,9 @@ import VmFundingStatus from "./compute-vm-funding-status";
 import VolumeDeleteConfirm from "./compute-volume-delete-confirm";
 import VmPowerControls from "./compute-vm-power-controls";
 import VmShutdownButton from "./compute-vm-shutdown-button";
+import CloudHomeSaveStatus, {
+  canSaveCloudHomeNow,
+} from "./compute-vm-cloud-home-status";
 import FundingHelp from "./compute-funding-help";
 import VmPersonalFunding from "./compute-vm-personal-funding";
 import CourseCreditSummary from "./course-credit-summary";
@@ -4399,6 +4402,20 @@ export function ProjectComputeVms({
     }
   };
 
+  const saveCloudHomeNow = async (vm: ComputeVm) => {
+    setError(undefined);
+    try {
+      await webapp_client.conat_client.hub.compute.saveCloudHome({
+        id_or_name: vm.id,
+        idempotency_key: uuid(),
+      });
+      setNotice(`Saving /home of '${vm.name}' to cloud storage.`);
+      await load();
+    } catch (err) {
+      setError(`${err}`);
+    }
+  };
+
   const saveVmStopSchedule = async (
     vm: ComputeVm,
     stopAfterMinutes: number | null,
@@ -4889,6 +4906,7 @@ export function ProjectComputeVms({
                     : "Server deleted; /home kept"}
               </Text>
             )}
+            {vmHasCloudHome(vm) && <CloudHomeSaveStatus vm={vm} />}
             {vm.provider_observation_error &&
               !((state === "failed" || state === "stopped") && vm.error) && (
                 <Popover
@@ -5361,6 +5379,17 @@ export function ProjectComputeVms({
                       key: "details",
                       label: "Details…",
                     },
+                    ...(canSaveCloudHomeNow(vm)
+                      ? [
+                          {
+                            key: "save-home",
+                            disabled: !!vm.cloud_home_status?.saving,
+                            label: vm.cloud_home_status?.saving
+                              ? "Saving /home…"
+                              : "Save /home now",
+                          },
+                        ]
+                      : []),
                     { type: "divider" },
                     {
                       key: "machine-type",
@@ -5411,6 +5440,8 @@ export function ProjectComputeVms({
                       setAccessVm(vm);
                     } else if (key === "details") {
                       setDetailsVm(vm);
+                    } else if (key === "save-home") {
+                      void saveCloudHomeNow(vm);
                     } else if (key === "machine-type") {
                       setMachineTypeError(undefined);
                       setMachineTypeVm(vm);

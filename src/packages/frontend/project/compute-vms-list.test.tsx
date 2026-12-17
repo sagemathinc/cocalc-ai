@@ -36,7 +36,9 @@ function vm(provider: string, name: string) {
   };
 }
 let mockVms: any[] = [];
+const mockSaveCloudHome = jest.fn(async (..._a: any[]) => mockVms[0]);
 beforeEach(() => {
+  mockSaveCloudHome.mockClear();
   mockVms = [vm("hyperstack", "hs-vm"), vm("gcp", "gcp-vm")];
 });
 jest.mock("@cocalc/frontend/webapp-client", () => ({
@@ -49,6 +51,7 @@ jest.mock("@cocalc/frontend/webapp-client", () => ({
           listProjectVms: async () => mockVms,
           listVolumes: async () => [],
           listVmProjectAccess: async () => [],
+          saveCloudHome: (...a: any[]) => mockSaveCloudHome(...a),
         },
       },
     },
@@ -221,4 +224,88 @@ it("offers a way out when a start found no capacity", async () => {
       "No other machine in CANADA-1 is in stock right now. Try again later.",
     ),
   ).toBeInTheDocument();
+});
+
+describe("Save /home now", () => {
+  const cloudHome = (overrides: any = {}) => ({
+    ...mockVms[0],
+    state: "ready",
+    desired_state: "running",
+    metadata: {
+      ...mockVms[0].metadata,
+      temporary_home: true,
+      cloud_home: true,
+    },
+    cloud_home_status: {
+      last_save_at: new Date(Date.now() - 6 * 60_000).toISOString(),
+      last_save_ms: 14_000,
+      last_save_bytes: 120_000_000,
+      last_restore_at: new Date(Date.now() - 3600_000).toISOString(),
+      saving: false,
+      error: null,
+    },
+    ...overrides,
+  });
+  const openManage = async (name: string) => {
+    const user = userEvent.setup();
+    const manage = within(await row(name)).getByRole("button", {
+      name: `Manage ${name}`,
+    });
+    manage.focus();
+    await user.keyboard("{Enter}");
+    await screen.findByRole("menuitem", { name: /Delete VM/ });
+    return user;
+  };
+
+  it("is in a running cloud /home VM's menu, and saves it", async () => {
+    mockVms[0] = cloudHome();
+    render(<ProjectComputeVms />);
+    expect(
+      within(await row("hs-vm")).getByRole("status", {
+        name: "Cloud /home save status",
+      }),
+    ).toHaveTextContent(/Saved .+ ago \(14 s, 120 MB new\)/);
+    const user = await openManage("hs-vm");
+    await user.click(screen.getByRole("menuitem", { name: "Save /home now" }));
+    expect(mockSaveCloudHome).toHaveBeenCalledTimes(1);
+    expect(mockSaveCloudHome.mock.calls[0][0]).toEqual({
+      id_or_name: "hs-vm-id",
+      idempotency_key: expect.any(String),
+    });
+    expect(
+      await screen.findByText("Saving /home of 'hs-vm' to cloud storage."),
+    ).toBeInTheDocument();
+  });
+
+  it("says Saving while a save is in progress", async () => {
+    mockVms[0] = cloudHome({
+      cloud_home_status: { ...cloudHome().cloud_home_status, saving: true },
+    });
+    render(<ProjectComputeVms />);
+    expect(
+      within(await row("hs-vm")).getByText("Saving /home…"),
+    ).toBeInTheDocument();
+    await openManage("hs-vm");
+    const item = screen.getByRole("menuitem", { name: "Saving /home…" });
+    expect(item).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("is not offered for a stopped cloud /home VM", async () => {
+    mockVms[0] = cloudHome({ state: "stopped", desired_state: "stopped" });
+    render(<ProjectComputeVms />);
+    expect(
+      within(await row("hs-vm")).getByRole("status", {
+        name: "Cloud /home save status",
+      }),
+    ).toHaveTextContent(/^\/home saved .+ ago$/);
+    await openManage("hs-vm");
+    expect(screen.queryByRole("menuitem", { name: /Save \/home/ })).toBeNull();
+  });
+
+  it("(control) is not offered for a running VM without cloud /home", async () => {
+    mockVms[1] = { ...mockVms[1], state: "ready" };
+    render(<ProjectComputeVms />);
+    await openManage("gcp-vm");
+    expect(screen.queryByRole("menuitem", { name: /Save \/home/ })).toBeNull();
+  });
 });
