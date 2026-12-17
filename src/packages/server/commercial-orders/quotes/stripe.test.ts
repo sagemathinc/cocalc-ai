@@ -43,6 +43,12 @@ jest.mock("../invoices/stripe", () => ({
     mockResolveCommercialStripeCustomer(...args),
 }));
 
+let mockSupplierUkVatNumber: string | undefined;
+jest.mock("../supplier-tax", () => ({
+  ...jest.requireActual("../supplier-tax"),
+  supplierUkVatNumber: async () => mockSupplierUkVatNumber,
+}));
+
 jest.mock("../observability", () => ({
   recordCommercialProviderFailure: (...args: any[]) =>
     mockRecordCommercialProviderFailure(...args),
@@ -335,6 +341,7 @@ describe("commercial Stripe quotes", () => {
   };
 
   beforeEach(() => {
+    mockSupplierUkVatNumber = undefined;
     jest.resetAllMocks();
     const order = orderFixture();
     const quote = quoteFixture();
@@ -1021,6 +1028,8 @@ describe("commercial Stripe quotes", () => {
 
   it("accepts into exactly one draft invoice without finalizing or sending it", async () => {
     jest.useFakeTimers().setSystemTime(new Date("2026-08-26T00:00:00.000Z"));
+    // the seller's UK VAT number (GBP documents) is added to the invoice
+    mockSupplierUkVatNumber = "GB 123 4567 89";
     const quote = quoteFixture({
       status: "issued",
       provider_quote_id: "qt_1",
@@ -1074,6 +1083,7 @@ describe("commercial Stripe quotes", () => {
         collection_method: "send_invoice",
         due_date: DUE_DATE,
         automatic_tax: { enabled: false },
+        custom_fields: [{ name: "UK VAT reg. no.", value: "GB 123 4567 89" }],
         metadata: expect.objectContaining({
           flow: "commercial_order",
           commercial_order_id: "co_1",

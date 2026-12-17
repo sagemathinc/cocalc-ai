@@ -631,6 +631,13 @@ currencies: USD adds ACH debit and a US virtual bank account (which also takes
 SWIFT wires), and GBP adds a UK virtual bank account (sort code and account
 number). Bacs Direct Debit is not offered.
 
+When the site setting **UK VAT registration number**
+(\`commercial_receivables_uk_vat_number\`) is set, GBP quote PDFs print it in
+the header and GBP Stripe invoices carry it as the custom field "UK VAT reg.
+no.". It is informational: changing the setting does not flag existing invoices
+as drifted. A customer's own VAT ID and any reverse-charge wording still go in
+the order's invoice memo, with automatic tax left off.
+
 Membership-seat orders are fulfilled with packages created by
 \`cocalc admin purchase membership-package --price <usd>\`, which records a
 USD purchase. For a non-USD order, pass the USD equivalent of the agreed amount

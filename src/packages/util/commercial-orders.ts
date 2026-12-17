@@ -504,3 +504,17 @@ export interface CommercialLegacyInvoiceScan {
     site_match: "current" | "other" | "unknown";
   }>;
 }
+
+// The seller's UK VAT registration number is shown on GBP quotes and invoices
+// (site setting commercial_receivables_uk_vat_number). It is informational,
+// not part of an order's approved terms.
+export const SUPPLIER_UK_VAT_FIELD_NAME = "UK VAT reg. no.";
+
+export function supplierUkVatNumberFor(
+  currency: string | null | undefined,
+  ukVatNumber: string | null | undefined,
+): string | undefined {
+  const value = `${ukVatNumber ?? ""}`.trim();
+  if (!value) return undefined;
+  return `${currency ?? ""}`.trim().toLowerCase() === "gbp" ? value : undefined;
+}

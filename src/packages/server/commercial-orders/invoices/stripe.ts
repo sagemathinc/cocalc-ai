@@ -71,6 +71,11 @@ import {
   isStripeIdempotencyError,
   PAYMENT_SETTINGS_VERSION,
 } from "../payment-settings";
+import {
+  supplierTaxCustomFields,
+  supplierUkVatNumber,
+  withoutSupplierTaxFields,
+} from "../supplier-tax";
 
 const logger = getLogger("server:commercial-orders:stripe");
 const FLOW = "commercial_order";
@@ -880,8 +885,15 @@ function assertInvoiceDeliveryConfiguration(
     throw Error("Stripe invoice due terms do not match the approved order");
   }
   if (
-    JSON.stringify(sortedCustomFields(stripeInvoice.custom_fields)) !==
-    JSON.stringify(sortedCustomFields(customFields(order)))
+    JSON.stringify(
+      sortedCustomFields(
+        withoutSupplierTaxFields(
+          Array.isArray(stripeInvoice.custom_fields)
+            ? stripeInvoice.custom_fields
+            : [],
+        ),
+      ),
+    ) !== JSON.stringify(sortedCustomFields(customFields(order)))
   ) {
     throw Error("Stripe invoice custom fields do not match the approved order");
   }
@@ -1104,6 +1116,9 @@ export async function createStripeCommercialInvoiceDraft(
         invoice,
         keyPrefix,
       });
+      const supplierFields = supplierTaxCustomFields(
+        await supplierUkVatNumber(preview.currency),
+      );
       try {
         stripeInvoice = await stripe.invoices.create(
           {
@@ -1115,7 +1130,7 @@ export async function createStripeCommercialInvoiceDraft(
             // the invoice, including for due-on-receipt (zero-day) invoices.
             days_until_due: preview.payment_terms_days,
             currency: preview.currency,
-            custom_fields: customFields(order),
+            custom_fields: [...customFields(order), ...supplierFields],
             description: invoiceDescription(order),
             metadata: {
               ...preview.metadata,

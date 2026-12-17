@@ -138,6 +138,7 @@ export type SiteSettingsKeys =
   | "commercial_receivables_manual_settlement_enabled"
   | "commercial_receivables_reconciliation_enabled"
   | "commercial_receivables_fulfillment_enabled"
+  | "commercial_receivables_uk_vat_number"
   | "crm_visible"
   | "crm_mutations_enabled"
   | "crm_pipeline_mutations_enabled"
@@ -1598,6 +1599,15 @@ export const site_settings_conf: SiteSettings = {
     valid: only_booleans,
     to_val: to_bool,
     tags: ["Commercialization", "Licensing"],
+    group: "Billing & Commerce",
+    subgroup: "Accounts Receivable",
+  },
+  commercial_receivables_uk_vat_number: {
+    name: "UK VAT registration number",
+    desc: 'The seller\'s UK VAT registration number, e.g. `GB 123 4567 89`. When set, GBP commercial quotes and invoices show it as "UK VAT reg. no.". Leave empty to omit it.',
+    default: "",
+    to_val: to_trimmed_str,
+    tags: ["Commercialization", "Stripe"],
     group: "Billing & Commerce",
     subgroup: "Accounts Receivable",
   },

@@ -97,6 +97,7 @@ import {
 } from "./state";
 import { recordCommercialOperator } from "./observability";
 import { renderCommercialQuotePdf } from "./quote-document";
+import { supplierUkVatNumber } from "./supplier-tax";
 
 type Queryable = PoolClient | ReturnType<typeof getPool>;
 
@@ -1736,6 +1737,7 @@ export async function issueCommercialQuote(
       issued_at: issuedAt,
       valid_until: validUntil,
       preview,
+      supplier_uk_vat_number: await supplierUkVatNumber(preview.currency),
     });
     if (!document.length || document.length > 2_097_152) {
       throw Error("generated quote document exceeds the 2 MiB storage limit");

@@ -40,6 +40,7 @@ import {
   commercialInvoicePaymentSettings,
   PAYMENT_SETTINGS_VERSION,
 } from "../payment-settings";
+import { supplierTaxCustomFields, supplierUkVatNumber } from "../supplier-tax";
 import {
   buildCommercialQuotePreview,
   commercialIdempotencyKey,
@@ -1115,7 +1116,12 @@ async function normalizeAcceptedInvoice(opts: {
       auto_advance: false,
       collection_method: "send_invoice",
       due_date: Math.floor(new Date(opts.expectedDueAt).getTime() / 1000),
-      custom_fields: customFields(opts.order),
+      custom_fields: [
+        ...customFields(opts.order),
+        ...supplierTaxCustomFields(
+          await supplierUkVatNumber(opts.order.currency),
+        ),
+      ],
       description:
         approvedInvoiceTerms(opts.order).memo ??
         `${opts.order.organization_name}: ${opts.order.order_number}`,
