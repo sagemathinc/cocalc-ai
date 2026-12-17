@@ -36,6 +36,7 @@ import sha256js from "sha256";
 import { delay } from "awaiting";
 import { FsAdmission, withFsAdmission } from "./fs-admission";
 import {
+  FILE_HASH_TIMEOUT_MS,
   FileChunkLimiter,
   sharedFileChunkLimiter,
   validateFileChunkWrite,
@@ -703,8 +704,10 @@ export async function fsReadOnlyServer({
     },
     async readFileRange(path: string, options: FileRangeOptions) {
       const range = validateFileRange(options);
-      return await chunkLimiter.run({ subject: this.subject }, async () =>
-        readFileRangeVia(await fs(this.subject), path, range),
+      // read-only services share their own, smaller per-project budget
+      return await chunkLimiter.run(
+        { subject: this.subject, serviceClass: "read-only" },
+        async () => readFileRangeVia(await fs(this.subject), path, range),
       );
     },
     async readdir(path: string, options?) {
@@ -929,6 +932,7 @@ export async function fsServer({
             {
               subject: this.subject,
               caller: this.caller?.file_mutation_authority,
+              timeoutMs: FILE_HASH_TIMEOUT_MS,
             },
             async () => {
               const filesystem = await fs(this.subject);

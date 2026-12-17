@@ -20,7 +20,9 @@ Bounds are enforced by the server, never only by the client:
 - a write may not start beyond the file's current size (no sparse holes);
 - each process allows only a few chunk operations at once per project and per
   caller; over that, a call fails fast with a retryable EBUSY error (no
-  queueing), so a client cannot pile up buffered chunks on the host.
+  queueing), so a client cannot pile up buffered chunks on the host;
+- a chunk operation that does not settle in time fails (ETIMEDOUT) and frees
+  its slots, so a hung disk cannot hold the limit forever.
 */
 
 import { ConatError } from "@cocalc/conat/util";
@@ -35,8 +37,29 @@ export const FILE_CHUNK_MAX_BYTES = 16 * MiB;
 
 // Concurrent chunk operations (ranged reads, chunk writes, whole-file hashes)
 // one host process runs at once for one project, and for one caller.
+//
+// Each service class has its own per-project budget: the writable service
+// (the project's own users and full-access keys) has FILE_CHUNK_MAX_CONCURRENT
+// _PER_PROJECT, and all read-only services together (viewer, API-key viewer,
+// share) have FILE_CHUNK_MAX_CONCURRENT_PER_PROJECT_READ_ONLY.  So read-only
+// callers can never take the writable service's slots: viewers looping ranged
+// reads cannot make the owner's put or get fail as busy.
 export const FILE_CHUNK_MAX_CONCURRENT_PER_PROJECT = 4;
+export const FILE_CHUNK_MAX_CONCURRENT_PER_PROJECT_READ_ONLY = 2;
+// The per-caller budget is keyed on the fs subject plus, when the server
+// stamps one, the API key's file mutation authority.  The fs services get no
+// other authenticated principal, so on the writable subject fs.project-<id>
+// all account and agent sessions share one caller budget; the viewer and
+// API-key viewer subjects name their account or key, so there it is per
+// account or key.
 export const FILE_CHUNK_MAX_CONCURRENT_PER_CALLER = 2;
+
+// Longest a chunk operation may hold its slots: ranged reads and chunk
+// writes, and whole-file hashes (which read the whole file).
+export const FILE_CHUNK_OP_TIMEOUT_MS = 60_000;
+export const FILE_HASH_TIMEOUT_MS = 30 * 60_000;
+
+export type FileChunkServiceClass = "writable" | "read-only";
 
 // Code of the fail-fast refusal over those limits; clients back off and retry.
 export const FILE_CHUNK_BUSY_CODE = "EBUSY";
@@ -148,17 +171,27 @@ function projectOfSubject(subject: string): string {
 }
 
 // Fail-fast concurrency limit for chunk operations: a counter per project and
-// per caller, no queue.
+// service class, and per caller, no queue.  An operation that outlives its
+// timeout fails and frees its slots (the underlying fs call is not cancelled:
+// a write still in progress holds the path's mutation lock, so a retry of
+// the same chunk waits for it).
 export class FileChunkLimiter {
   private readonly active = new Map<string, number>();
   private readonly maxPerProject: number;
+  private readonly maxPerProjectReadOnly: number;
   private readonly maxPerCaller: number;
 
   constructor({
     maxPerProject = FILE_CHUNK_MAX_CONCURRENT_PER_PROJECT,
+    maxPerProjectReadOnly = FILE_CHUNK_MAX_CONCURRENT_PER_PROJECT_READ_ONLY,
     maxPerCaller = FILE_CHUNK_MAX_CONCURRENT_PER_CALLER,
-  }: { maxPerProject?: number; maxPerCaller?: number } = {}) {
+  }: {
+    maxPerProject?: number;
+    maxPerProjectReadOnly?: number;
+    maxPerCaller?: number;
+  } = {}) {
     this.maxPerProject = maxPerProject;
+    this.maxPerProjectReadOnly = maxPerProjectReadOnly;
     this.maxPerCaller = maxPerCaller;
   }
 
@@ -167,17 +200,32 @@ export class FileChunkLimiter {
   }
 
   // subject: the fs subject the call came in on (it names the project, and for
-  // per-key services the key); caller: an authenticated caller identity when
-  // the server has one (e.g. an API key's mutation authority).
+  // per-account/per-key services the account or key); caller: the API key's
+  // mutation authority when the server stamped one; serviceClass: which
+  // per-project budget the call counts against.
   run = async <T>(
-    { subject, caller }: { subject?: string; caller?: string },
+    {
+      subject,
+      caller,
+      serviceClass = "writable",
+      timeoutMs = FILE_CHUNK_OP_TIMEOUT_MS,
+    }: {
+      subject?: string;
+      caller?: string;
+      serviceClass?: FileChunkServiceClass;
+      timeoutMs?: number;
+    },
     fn: () => Promise<T>,
   ): Promise<T> => {
     const s = subject ?? "";
-    const projectKey = `project\0${projectOfSubject(s)}`;
+    const projectKey = `project\0${serviceClass}\0${projectOfSubject(s)}`;
     const callerKey = `caller\0${s}\0${caller ?? ""}`;
+    const maxPerProject =
+      serviceClass === "read-only"
+        ? this.maxPerProjectReadOnly
+        : this.maxPerProject;
     if (
-      this.activeFor(projectKey) >= this.maxPerProject ||
+      this.activeFor(projectKey) >= maxPerProject ||
       this.activeFor(callerKey) >= this.maxPerCaller
     ) {
       throw new ConatError(
@@ -189,9 +237,24 @@ export class FileChunkLimiter {
     for (const key of keys) {
       this.active.set(key, this.activeFor(key) + 1);
     }
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await fn();
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(
+            "ETIMEDOUT: file chunk operation timed out",
+          ) as Error & { code?: string };
+          err.code = "ETIMEDOUT";
+          reject(err);
+        }, timeoutMs);
+        (timer as any)?.unref?.();
+      });
+      const op = fn();
+      // a late failure of a timed-out operation is not unhandled
+      op.catch(() => {});
+      return await Promise.race([op, timeout]);
     } finally {
+      if (timer != null) clearTimeout(timer);
       for (const key of keys) {
         const next = this.activeFor(key) - 1;
         if (next <= 0) {

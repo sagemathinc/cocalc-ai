@@ -120,7 +120,7 @@ describe("chunk concurrency limit", () => {
     await expect(
       limiter.run({ subject: SUBJECT, caller: "k2" }, async () => "ok"),
     ).resolves.toBe("ok");
-    expect(limiter.activeFor(`project\0${PROJECT}`)).toBe(0);
+    expect(limiter.activeFor(`project\0writable\0${PROJECT}`)).toBe(0);
   });
 
   it("limits one caller below the project limit", async () => {
@@ -315,5 +315,95 @@ describe("fs services: chunk methods", () => {
       code: "ENOSYS",
     });
     server.close();
+  });
+});
+
+describe("service classes and timeouts", () => {
+  it("read-only callers at their cap never make writable chunk ops busy", async () => {
+    const limiter = new FileChunkLimiter();
+    const { fsServer, fsReadOnlyServer } = await import("./fs");
+    const gates: ReturnType<typeof deferred>[] = [];
+    const hang = async () => {
+      const gate = deferred();
+      gates.push(gate);
+      await gate.promise;
+      return { data: Buffer.from("x"), size: 1, eof: true };
+    };
+    let viewer: any;
+    let writable: any;
+    const client = (set: (svc: any) => void) =>
+      ({
+        service: jest.fn(async (_subject, svc) => {
+          set(svc);
+          return { close: jest.fn() };
+        }),
+      }) as any;
+    const ro = await fsReadOnlyServer({
+      service: "fs-viewer-test",
+      client: client((svc) => (viewer = svc)),
+      fs: async () => ({ readFileRange: hang }) as any,
+      chunkLimiter: limiter,
+    });
+    const rw = await fsServer({
+      service: "fs-test",
+      client: client((svc) => (writable = svc)),
+      fs: async () =>
+        ({
+          watch: jest.fn(),
+          readFileRange: async () => ({
+            data: Buffer.from("y"),
+            size: 1,
+            eof: true,
+          }),
+          writeFileChunk: async () => ({ size: 1 }),
+        }) as any,
+      jupyter: testJupyter,
+      chunkLimiter: limiter,
+    });
+    // two viewer accounts, each looping ranged reads
+    const running = [1, 2].map((n) =>
+      viewer.readFileRange.call(
+        { subject: `fs-viewer-test.project-${PROJECT}.account-${n}` },
+        "a",
+        { offset: 0, length: 1 },
+      ),
+    );
+    while (gates.length < 2) await new Promise((r) => setImmediate(r));
+    // the read-only budget is full
+    await expect(
+      viewer.readFileRange.call(
+        { subject: `fs-viewer-test.project-${PROJECT}.account-3` },
+        "a",
+        { offset: 0, length: 1 },
+      ),
+    ).rejects.toMatchObject({ code: FILE_CHUNK_BUSY_CODE });
+    // the owner's chunk operations still run
+    const ctx = { subject: SUBJECT };
+    await expect(
+      writable.writeFileChunk.call(ctx, "b", {
+        offset: 0,
+        data: Buffer.from("x"),
+      }),
+    ).resolves.toEqual({ size: 1 });
+    await expect(
+      writable.readFileRange.call(ctx, "b", { offset: 0, length: 1 }),
+    ).resolves.toMatchObject({ size: 1 });
+    for (const gate of gates) gate.resolve();
+    await Promise.all(running);
+    ro.close();
+    rw.close();
+  });
+
+  it("a hung operation times out and frees its slots", async () => {
+    const limiter = new FileChunkLimiter({ maxPerProject: 1, maxPerCaller: 1 });
+    await expect(
+      limiter.run(
+        { subject: SUBJECT, timeoutMs: 20 },
+        () => new Promise<never>(() => {}),
+      ),
+    ).rejects.toMatchObject({ code: "ETIMEDOUT" });
+    await expect(
+      limiter.run({ subject: SUBJECT }, async () => "ok"),
+    ).resolves.toBe("ok");
   });
 });

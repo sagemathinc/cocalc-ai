@@ -10,13 +10,21 @@
  * credential already reaches), streamed from/to local disk, so neither side
  * ever holds a whole file:
  *
- * - put: write the chunks, strictly one after another, to
- *   `<dest>.partial-<random>`, have the server hash the result, compare size
- *   and sha256 with what was sent, and only then rename it onto dest.  On any
- *   failure (or abort) the partial file is removed (best effort).
- * - get: ranged reads (at most a few in flight), written to a local partial
- *   file that is renamed onto the destination once the size received matches
- *   the size the server reported throughout.
+ * - put: read the source to its real end (its size is taken when it is
+ *   opened), write the chunks, strictly one after another, to
+ *   `<dest>.partial-<random>`, have the server hash the result, and only if
+ *   the bytes sent equal the source's size and the server's size and sha256
+ *   match what was sent, rename it onto dest.  On any failure (or abort) the
+ *   partial file is removed, best effort: after a revocation or a lost
+ *   connection a `<dest>.partial-*` file can be left behind.
+ * - get: ranged reads (at most a few in flight), written in full to a local
+ *   partial file, renamed onto the destination only when every chunk
+ *   reported the same total size, the local file has exactly that size, and,
+ *   where the source is writable (its service can hash), the server's sha256
+ *   of the source equals the sha256 of what was received.  Read-only sources
+ *   have no hash: a same-size change during the download is not detected.
+ * - Hosts without chunk support get the previous single-call transfer, which
+ *   holds the whole file in memory.
  *
  * Every chunk is its own RPC on a freshly resolved filesystem, so a reconnect
  * (e.g. a renewed short-lived host token) between chunks is harmless, and a
@@ -26,7 +34,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
+import { mkdir, open, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join, posix } from "node:path";
 
 import {
@@ -39,6 +47,24 @@ import {
 export const FILE_TRANSFER_MAX_IN_FLIGHT = 4;
 
 type RangeResult = { data: Uint8Array; size: number; eof: boolean };
+
+// The local file operations a transfer uses (tests inject short I/O).
+export type LocalFileHandle = {
+  read: (
+    buffer: Buffer,
+    offset: number,
+    length: number,
+    position: number,
+  ) => Promise<{ bytesRead: number }>;
+  write: (
+    buffer: Buffer,
+    offset: number,
+    length: number,
+    position: number,
+  ) => Promise<{ bytesWritten: number }>;
+  stat: () => Promise<{ size: number; isFile: () => boolean }>;
+  close: () => Promise<void>;
+};
 
 export type TransferFilesystem = {
   readFile: (path: string, encoding?: string) => Promise<any>;
@@ -82,7 +108,50 @@ export type FileTransferOptions = {
   transientRetries?: number;
   retryBaseDelayMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  // open a local file (default: node:fs/promises open)
+  openLocal?: (path: string, flags: string) => Promise<LocalFileHandle>;
 };
+
+// Write all of buffer at position, however short each write is.
+async function writeAllLocal(
+  handle: LocalFileHandle,
+  buffer: Buffer,
+  position: number,
+): Promise<void> {
+  let written = 0;
+  while (written < buffer.length) {
+    const { bytesWritten } = await handle.write(
+      buffer,
+      written,
+      buffer.length - written,
+      position + written,
+    );
+    if (!(bytesWritten > 0)) {
+      throw new Error("local write made no progress");
+    }
+    written += bytesWritten;
+  }
+}
+
+// Fill buffer from position, stopping early only at the real end of the file.
+async function readFullLocal(
+  handle: LocalFileHandle,
+  buffer: Buffer,
+  position: number,
+): Promise<number> {
+  let got = 0;
+  while (got < buffer.length) {
+    const { bytesRead } = await handle.read(
+      buffer,
+      got,
+      buffer.length - got,
+      position + got,
+    );
+    if (bytesRead === 0) break;
+    got += bytesRead;
+  }
+  return got;
+}
 
 function chunkSizeOf(options: FileTransferOptions): number {
   const n = options.chunkBytes ?? FILE_CHUNK_DEFAULT_BYTES;
@@ -152,6 +221,10 @@ export function createFileTransfer<Ctx>({
   const busyRetries = options.busyRetries ?? 5;
   const transientRetries = options.transientRetries ?? 3;
   const baseDelayMs = options.retryBaseDelayMs ?? 250;
+  const openLocal =
+    options.openLocal ??
+    ((path: string, flags: string) =>
+      open(path, flags) as Promise<LocalFileHandle>);
 
   // The project, resolved once and then pinned by id, so every later chunk
   // goes to the same project with the access it started with.
@@ -240,7 +313,7 @@ export function createFileTransfer<Ctx>({
         // best effort: the credential may be gone
       }
     };
-    return { project, call, removePartial };
+    return { project, call, removePartial, readOnly: !!first.readOnly };
   }
 
   async function putFile({
@@ -267,21 +340,35 @@ export function createFileTransfer<Ctx>({
       cwd,
       write: true,
     });
-    const info = await stat(src);
-    if (!info.isFile()) {
-      throw new Error(`'${src}' is not a regular file`);
-    }
-    if (parents) {
-      await call(async (fs) => {
-        if (typeof fs.mkdir !== "function") {
-          throw new Error("project filesystem does not support mkdir");
-        }
-        await fs.mkdir(posix.dirname(dest), { recursive: true });
-      }, signal);
+    const local = await openLocal(src, "r");
+    let localClosed = false;
+    const closeLocal = async () => {
+      if (!localClosed) {
+        localClosed = true;
+        await local.close().catch(() => {});
+      }
+    };
+    let sourceSize: number;
+    try {
+      const info = await local.stat();
+      if (!info.isFile()) {
+        throw new Error(`'${src}' is not a regular file`);
+      }
+      sourceSize = info.size;
+      if (parents) {
+        await call(async (fs) => {
+          if (typeof fs.mkdir !== "function") {
+            throw new Error("project filesystem does not support mkdir");
+          }
+          await fs.mkdir(posix.dirname(dest), { recursive: true });
+        }, signal);
+      }
+    } catch (err) {
+      await closeLocal();
+      throw err;
     }
     const partial = `${dest}.partial-${randomSuffix()}`;
     const hash = createHash("sha256");
-    const local = await open(src, "r");
     let bytes = 0;
     let chunks = 0;
     let renamed = false;
@@ -289,7 +376,8 @@ export function createFileTransfer<Ctx>({
       for (;;) {
         if (signal?.aborted) throw abortedError();
         const data = Buffer.alloc(chunkBytes);
-        const { bytesRead } = await local.read(data, 0, chunkBytes, bytes);
+        // a short read is not the end: only a read of 0 bytes is
+        const bytesRead = await readFullLocal(local, data, bytes);
         if (bytesRead === 0 && chunks > 0) break;
         const chunk = data.subarray(0, bytesRead);
         const offset = bytes;
@@ -303,6 +391,7 @@ export function createFileTransfer<Ctx>({
         } catch (err) {
           if (chunks === 0 && isNotDefined(err, "writeFileChunk")) {
             // a project host without chunked transfer: one whole-file write
+            await closeLocal();
             return await legacyPut({ call, project, src, dest, signal });
           }
           throw err;
@@ -311,6 +400,11 @@ export function createFileTransfer<Ctx>({
         bytes += bytesRead;
         chunks += 1;
         if (bytesRead < chunkBytes) break;
+      }
+      if (bytes !== sourceSize) {
+        throw new Error(
+          `'${src}' changed during the upload: read ${bytes} of its ${sourceSize} bytes`,
+        );
       }
       const sha256 = hash.digest("hex");
       const remote = await call(async (fs) => {
@@ -324,6 +418,7 @@ export function createFileTransfer<Ctx>({
           `upload verification failed for '${dest}': sent ${bytes} bytes (sha256 ${sha256}), the project has ${remote?.size} bytes (sha256 ${remote?.sha256})`,
         );
       }
+      // the last moment a cancellation can still keep dest unchanged
       if (signal?.aborted) throw abortedError();
       await call(async (fs) => {
         if (typeof fs.rename !== "function") {
@@ -347,7 +442,7 @@ export function createFileTransfer<Ctx>({
       }
       throw err;
     } finally {
-      await local.close().catch(() => {});
+      await closeLocal();
     }
   }
 
@@ -367,13 +462,21 @@ export function createFileTransfer<Ctx>({
     dest: string;
     signal?: AbortSignal;
   }): Promise<Record<string, unknown>> {
-    const local = await open(src, "r");
+    const local = await openLocal(src, "r");
     let data: Buffer;
     try {
-      data = await local.readFile();
+      const size = (await local.stat()).size;
+      data = Buffer.alloc(size);
+      const got = await readFullLocal(local, data, 0);
+      // nothing beyond the size it had when opened
+      const extra = await readFullLocal(local, Buffer.alloc(1), size);
+      if (got !== size || extra !== 0) {
+        throw new Error(`'${src}' changed during the upload`);
+      }
     } finally {
       await local.close().catch(() => {});
     }
+    if (signal?.aborted) throw abortedError();
     await call(async (fs) => {
       if (typeof fs.writeFile !== "function") {
         throw new Error("project filesystem does not support writeFile");
@@ -410,7 +513,7 @@ export function createFileTransfer<Ctx>({
   }): Promise<Record<string, unknown>> {
     const chunkBytes = chunkSizeOf(options);
     const maxInFlight = inFlightOf(options);
-    const { project, call } = await openSession({
+    const { project, call, readOnly } = await openSession({
       ctx,
       projectIdentifier,
       cwd,
@@ -423,7 +526,7 @@ export function createFileTransfer<Ctx>({
       dirname(dest),
       `${basename(dest)}.partial-${randomSuffix()}`,
     );
-    const local = await open(partial, "wx");
+    const local = await openLocal(partial, "wx");
     const hash = createHash("sha256");
     let localClosed = false;
     let bytes = 0;
@@ -461,7 +564,7 @@ export function createFileTransfer<Ctx>({
           result.data.length,
         );
         hash.update(data);
-        await local.write(data, 0, data.length, offset);
+        await writeAllLocal(local, data, offset);
         bytes += data.length;
         chunks += 1;
       };
@@ -476,7 +579,7 @@ export function createFileTransfer<Ctx>({
           const buffer = Buffer.isBuffer(data)
             ? data
             : Buffer.from(String(data));
-          await local.write(buffer, 0, buffer.length, 0);
+          await writeAllLocal(local, buffer, 0);
           hash.update(buffer);
           bytes = buffer.length;
           chunks = 1;
@@ -511,15 +614,43 @@ export function createFileTransfer<Ctx>({
           `download of '${src}' is incomplete: received ${bytes} of ${size} bytes`,
         );
       }
+      const localSize = (await local.stat()).size;
+      if (localSize !== size) {
+        throw new Error(
+          `download of '${src}' is incomplete: the local file has ${localSize} of ${size} bytes`,
+        );
+      }
+      const sha256 = hash.digest("hex");
+      if (!readOnly) {
+        // a writable source can be hashed: a same-size change during the
+        // download would otherwise give a torn file
+        let remote: { sha256: string; size: number } | undefined;
+        try {
+          remote = await call(async (fs) => {
+            if (typeof fs.sha256File !== "function") return undefined;
+            return await fs.sha256File(src);
+          }, signal);
+        } catch (err) {
+          if (!isNotDefined(err, "sha256File")) throw err;
+        }
+        if (
+          remote != null &&
+          (remote.size !== size || remote.sha256 !== sha256)
+        ) {
+          throw new Error(`'${src}' changed during the download`);
+        }
+      }
       await local.close();
       localClosed = true;
+      // the last moment a cancellation can still keep dest unchanged
+      if (signal?.aborted) throw abortedError();
       await rename(partial, dest);
       return {
         project_id: project.project_id,
         src,
         dest,
         bytes,
-        sha256: hash.digest("hex"),
+        sha256,
         chunks,
         status: "downloaded",
       };

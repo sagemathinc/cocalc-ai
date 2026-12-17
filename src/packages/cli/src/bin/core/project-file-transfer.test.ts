@@ -11,7 +11,12 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { createProjectFileOps } from "./project-file";
-import { FILE_TRANSFER_MAX_IN_FLIGHT } from "./project-file-transfer";
+import {
+  FILE_TRANSFER_MAX_IN_FLIGHT,
+  type FileTransferOptions,
+  type LocalFileHandle,
+} from "./project-file-transfer";
+import { open } from "node:fs/promises";
 
 const CHUNK = 4;
 
@@ -124,6 +129,7 @@ function fakeProject({ readOnly = false }: { readOnly?: boolean } = {}) {
 
 function createOps({
   maxInFlight,
+  openLocal,
   projects = { own: fakeProject() } as Record<
     string,
     ReturnType<typeof fakeProject>
@@ -131,6 +137,7 @@ function createOps({
 }: {
   maxInFlight?: number;
   projects?: Record<string, ReturnType<typeof fakeProject>>;
+  openLocal?: FileTransferOptions["openLocal"];
 } = {}) {
   const resolver = { calls: 0, failFrom: Infinity, error: "revoked" };
   const ops = createProjectFileOps<object>({
@@ -161,6 +168,7 @@ function createOps({
       maxInFlight,
       retryBaseDelayMs: 1,
       sleep: async () => {},
+      openLocal,
     },
   });
   return { ops, projects, resolver };
@@ -578,5 +586,264 @@ test("a project host without chunk support falls back to one whole-file call", a
     });
     assert.equal(got.sha256, sha256(content));
     assert.deepEqual(await readFile(join(dir, "back")), content);
+  });
+});
+
+// Local file handles with injected short or failing I/O.
+function shortIo({
+  maxRead = Infinity,
+  maxWrite = Infinity,
+  readLimit,
+  write,
+}: {
+  maxRead?: number;
+  maxWrite?: number;
+  // the source "ends" after this many bytes, whatever its size
+  readLimit?: number;
+  // replaces each write: returns the bytes it reports written
+  write?: (
+    real: LocalFileHandle,
+    buffer: Buffer,
+    offset: number,
+    length: number,
+    position: number,
+  ) => Promise<number>;
+} = {}): NonNullable<FileTransferOptions["openLocal"]> {
+  return async (path, flags) => {
+    const real = (await open(path, flags)) as unknown as LocalFileHandle;
+    return {
+      read: async (buffer, offset, length, position) => {
+        let n = Math.min(length, maxRead);
+        if (readLimit != null)
+          n = Math.max(0, Math.min(n, readLimit - position));
+        return await real.read(buffer, offset, n, position);
+      },
+      write: async (buffer, offset, length, position) => {
+        if (write) {
+          return {
+            bytesWritten: await write(real, buffer, offset, length, position),
+          };
+        }
+        return await real.write(
+          buffer,
+          offset,
+          Math.min(length, maxWrite),
+          position,
+        );
+      },
+      stat: () => real.stat(),
+      close: () => real.close(),
+    };
+  };
+}
+
+test("get writes every byte despite short local writes, on the chunked and the legacy path", async () => {
+  await withLocalDir(async (dir) => {
+    const content = randomBytes(8);
+    for (const legacy of [false, true]) {
+      const { ops, projects } = createOps({
+        openLocal: shortIo({ maxWrite: 2 }),
+      });
+      projects.own.files.set("src", content);
+      if (legacy) {
+        projects.own.fs.readFileRange = () => {
+          throw new Error("readFileRange not defined");
+        };
+      }
+      const out = join(dir, `out-${legacy}`);
+      const got = await ops.projectFileGetFileData({
+        ctx: {},
+        src: "src",
+        dest: out,
+        parents: false,
+      });
+      assert.equal(got.bytes, 8);
+      assert.equal(got.sha256, sha256(content));
+      assert.deepEqual(await readFile(out), content, `legacy=${legacy}`);
+    }
+  });
+});
+
+test("get refuses a local write without progress and a local file of the wrong size, keeping dest", async () => {
+  await withLocalDir(async (dir) => {
+    const content = randomBytes(8);
+    const dest = join(dir, "dest");
+    for (const [label, write] of [
+      ["no progress", async () => 0],
+      [
+        // writes 2 bytes but claims the whole buffer (a hole or a short file)
+        "lying writer",
+        async (
+          real: LocalFileHandle,
+          buffer: Buffer,
+          offset: number,
+          length: number,
+          position: number,
+        ) => {
+          await real.write(buffer, offset, Math.min(length, 2), position);
+          return length;
+        },
+      ],
+    ] as const) {
+      for (const legacy of [false, true]) {
+        await writeFile(dest, "old");
+        const { ops, projects } = createOps({
+          openLocal: shortIo({ write: write as any }),
+        });
+        projects.own.files.set("src", content);
+        if (legacy) {
+          projects.own.fs.readFileRange = () => {
+            throw new Error("readFileRange not defined");
+          };
+        }
+        await assert.rejects(
+          ops.projectFileGetFileData({
+            ctx: {},
+            src: "src",
+            dest,
+            parents: false,
+          }),
+          /no progress|incomplete/,
+          `${label} legacy=${legacy}`,
+        );
+        assert.equal(await readFile(dest, "utf8"), "old");
+        assert.deepEqual(await readdir(dir), ["dest"]);
+      }
+    }
+  });
+});
+
+test("put reads to the real end despite short local reads", async () => {
+  await withLocalDir(async (dir) => {
+    const content = randomBytes(8);
+    await writeFile(join(dir, "src"), content);
+    const { ops, projects } = createOps({ openLocal: shortIo({ maxRead: 2 }) });
+    const put = await ops.projectFilePutFileData({
+      ctx: {},
+      src: join(dir, "src"),
+      dest: "dest",
+      parents: false,
+    });
+    assert.equal(put.bytes, 8);
+    assert.equal(put.sha256, sha256(content));
+    assert.deepEqual(projects.own.files.get("dest"), content);
+  });
+});
+
+test("put refuses a source that ends early, leaving an existing dest untouched", async () => {
+  await withLocalDir(async (dir) => {
+    await writeFile(join(dir, "src"), randomBytes(8));
+    for (const legacy of [false, true]) {
+      const { ops, projects } = createOps({
+        openLocal: shortIo({ readLimit: 2 }),
+      });
+      const own = projects.own;
+      own.files.set("dest", Buffer.from("old"));
+      if (legacy) {
+        own.fs.writeFileChunk = () => {
+          throw new Error("writeFileChunk not defined");
+        };
+      }
+      await assert.rejects(
+        ops.projectFilePutFileData({
+          ctx: {},
+          src: join(dir, "src"),
+          dest: "dest",
+          parents: false,
+        }),
+        /changed during the upload/,
+      );
+      assert.deepEqual(own.files.get("dest"), Buffer.from("old"));
+      assert.deepEqual(partials(own.files), []);
+      assert.ok(!own.calls.some((c) => c.startsWith("rename:")));
+      assert.ok(!own.calls.some((c) => c.startsWith("writeFile:")));
+    }
+  });
+});
+
+test("a cancellation during the last step never replaces dest", async () => {
+  await withLocalDir(async (dir) => {
+    // get: abort while the last ranged read is in flight
+    {
+      const { ops, projects } = createOps();
+      const own = projects.own;
+      own.files.set("src", randomBytes(CHUNK * 2));
+      const controller = new AbortController();
+      own.hooks.beforeReadRange = (n) => {
+        if (n === 1) controller.abort();
+      };
+      const dest = join(dir, "dest");
+      await writeFile(dest, "old");
+      await assert.rejects(
+        ops.projectFileGetFileData({
+          ctx: {},
+          src: "src",
+          dest,
+          parents: false,
+          signal: controller.signal,
+        }),
+        /aborted/,
+      );
+      assert.equal(await readFile(dest, "utf8"), "old");
+      assert.deepEqual(await readdir(dir), ["dest"]);
+    }
+    // put: abort while the server hashes the partial file
+    {
+      await writeFile(join(dir, "src"), randomBytes(CHUNK * 2));
+      const { ops, projects } = createOps();
+      const own = projects.own;
+      own.files.set("dest", Buffer.from("old"));
+      const controller = new AbortController();
+      own.hooks.sha256 = () => {
+        controller.abort();
+        return undefined;
+      };
+      await assert.rejects(
+        ops.projectFilePutFileData({
+          ctx: {},
+          src: join(dir, "src"),
+          dest: "dest",
+          parents: false,
+          signal: controller.signal,
+        }),
+        /aborted/,
+      );
+      assert.deepEqual(own.files.get("dest"), Buffer.from("old"));
+      assert.deepEqual(partials(own.files), []);
+      assert.ok(!own.calls.some((c) => c.startsWith("rename:")));
+    }
+  });
+});
+
+test("get detects a same-size change of a writable source by sha256; read-only sources are not hashed", async () => {
+  await withLocalDir(async (dir) => {
+    const { ops, projects } = createOps();
+    const own = projects.own;
+    own.files.set("src", randomBytes(CHUNK * 3));
+    own.hooks.beforeReadRange = (n) => {
+      if (n === 1) own.files.set("src", randomBytes(CHUNK * 3));
+    };
+    await assert.rejects(
+      ops.projectFileGetFileData({
+        ctx: {},
+        src: "src",
+        dest: join(dir, "torn"),
+        parents: false,
+      }),
+      /changed during the download/,
+    );
+    assert.deepEqual(await readdir(dir), []);
+
+    const viewer = fakeProject({ readOnly: true });
+    viewer.files.set("r", randomBytes(CHUNK * 2));
+    const { ops: viewerOps } = createOps({ projects: { viewer } });
+    await viewerOps.projectFileGetFileData({
+      ctx: {},
+      projectIdentifier: "viewer",
+      src: "r",
+      dest: join(dir, "r"),
+      parents: false,
+    });
+    assert.ok(!viewer.calls.some((c) => c.startsWith("sha256File:")));
   });
 });
