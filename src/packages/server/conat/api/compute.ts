@@ -104,6 +104,7 @@ import type {
   HostCatalogMachineType,
 } from "@cocalc/conat/hub/api/hosts";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { getAccountHomeBayId } from "@cocalc/server/inter-bay/accounts";
 import isAdmin from "@cocalc/server/accounts/is-admin";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import getPool from "@cocalc/database/pool";
@@ -1432,6 +1433,12 @@ export async function createVm(
     ) {
       throw new Error(
         `cloud /home isn't available for ${capabilities.label} VMs on this site`,
+      );
+    } // Account deletion shreds an account's volumes on its home bay only (no
+    // inter-bay fan-out yet), so cloud /home volumes are created only there.
+    if ((await getAccountHomeBayId(accountId)) !== getConfiguredBayId()) {
+      throw new Error(
+        "cloud /home VMs can only be created on your account's home bay for now",
       );
     }
   }

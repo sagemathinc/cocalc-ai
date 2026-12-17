@@ -29,6 +29,12 @@ let maxBootDiskGb = 1000;
 let mockMachineGpus = 1;
 let mockOwnedVolume: any;
 const mockSetProvisionFailures = jest.fn(async (..._a: any[]) => undefined);
+const mockAccountHomeBay = { value: undefined as string | undefined };
+jest.mock("@cocalc/server/inter-bay/accounts", () => ({
+  getAccountHomeBayId: async () =>
+    mockAccountHomeBay.value ??
+    jest.requireActual("@cocalc/server/bay-config").getConfiguredBayId(),
+}));
 jest.mock("@cocalc/util/compute-vm-providers", () => {
   const actual = jest.requireActual("@cocalc/util/compute-vm-providers");
   return {
@@ -873,6 +879,20 @@ describe("a cloud /home VM on Nebius", () => {
     expect(row.boot_disk_gb).toBe(100);
     expect(row.metadata).toMatchObject({ cloud_home: true });
     expect(Number(row.metadata.billing.stopped_rate.hourly_cost_usd)).toBe(0);
+  });
+
+  it("is refused off the account's home bay (no inter-bay shred yet)", async () => {
+    mockAccountHomeBay.value = "some-other-bay";
+    try {
+      await expect(
+        createVm(
+          createRequest({ pricing_model: "on_demand", cloud_home: true }),
+        ),
+      ).rejects.toThrow(/home bay/);
+      expect(insertComputeVm).not.toHaveBeenCalled();
+    } finally {
+      mockAccountHomeBay.value = undefined;
+    }
   });
 
   it("keeps an explicit boot disk size", async () => {

@@ -188,7 +188,7 @@ Defaults per volume role (gpu3's policy; hourly, daily and weekly buckets are in
 A snapshot outside these is forgotten; data that no kept snapshot references is then pruned.
 
 - **Deleted files, and data written by a member who was later revoked,** persist only while a kept snapshot references them: for `home`, at most about 4 weeks (the weekly snapshots), plus the 7-day Object Lock on everything under `lock/`, plus a 48 h grace before prune deletes an unreferenced object. That is at most about 4 weeks + 7 days + 48 h after the file was deleted, or the member revoked.
-- **"Delete all but the current snapshot"** (a user action) makes it immediate: every older snapshot is forgotten and pruned at once, with the 7-day lock lifted for that volume under fresh 2FA (owner decision, Dec 17, 2026).
+- **"Delete all but the current snapshot"** (a user action; owner decision Dec 17, 2026) is to make it immediate: every older snapshot is forgotten and pruned at once, with the 7-day lock lifted for that volume under fresh 2FA. **NOT BUILT:** it needs `sb-cloud squash` (sagebrush-agent#1131, in review) and the CoCalc lock service (per-volume lock rules lifted and re-added by the hub, under sec2's conditions 1-8 on sagebrush-agent#1082), neither of which is wired into CoCalc yet.
 - **Implementation status:** `sb-cloud forget`/`prune` is in progress (sagebrush-agent#1082). The hub's scheduled retention run is **NOT BUILT** yet: until it ships, every 15-minute snapshot is kept indefinitely. Required before the Feb 1 pilot.
 
 ## Deletion
@@ -200,6 +200,7 @@ Built in `server/compute/cloud-home/deletion.ts`.
 - **Delete /home** (the default; the dialog says: "Deleting this VM also deletes its /home in cloud storage. It becomes unreadable immediately; the stored bytes are removed within 7 days (storage lock).").
   - In the same transaction that marks the VM for deletion, every volume of the VM is crypto-shredded: `password_encrypted` is set to NULL, the row becomes `state='deleting'` (with `delete_requested_at`, `delete_requested_by` and `delete_reason`), and an audit event `cloud_home_volume_deleted` is written (volume id, VM id, role and reason only).
   - From that commit on, nothing can open the repository: the volume password decrypts the repository key, and the hub's copy is gone. The only other copy, in the running server's tmpfs, goes with the server.
+  - **Database backups:** "unreadable" holds for the live database. The bay's PITR and base backups keep the old `password_encrypted` for their retention window, and with the site master key it still decrypts. So the repository stays openable from a backup until BOTH the R2 cleanup has finished (up to 7 days plus a day for the retry) AND every database backup taken before the shred has expired. State the bay's backup retention here when the pilot's bay is set up (open item).
   - A stop that is still waiting to save treats a deleting volume as having nothing to save.
 - **Keep /home**: the volume stays readable and is recorded with an audit event (`cloud_home_volume_kept`). When the provider has confirmed the server's deletion, the worker detaches it (`vm_id` NULL, `detached_from_vm_id` and `detached_at` set).
   - It is kept as of its last save. Deleting a running VM doesn't save first, so to keep its latest changes, stop it before deleting it. The dialog says so for a running VM.
@@ -220,7 +221,7 @@ Built in `server/compute/cloud-home/deletion.ts`.
 
 **Project removal** doesn't touch cloud /home volumes. They are owned by the account (the VM's owner), not by a project: a project only gets access to a VM.
 
-**Multibay:** volumes live on the bay that owned their VM. Account deletion, `listCloudVolumes` and `deleteCloudVolume` act on the bay that runs them, the account's home bay, where VMs are created. A volume on another bay (a VM created before an account rehome) is NOT covered yet: that needs an inter-bay fan-out.
+**Multibay:** volumes live on the bay that owned their VM. Account deletion, `listCloudVolumes` and `deleteCloudVolume` act on the bay that runs them, the account's home bay. To keep that true, a cloud /home VM can only be created on the account's home bay (`createVm` refuses otherwise). A volume left on another bay after an account rehome is NOT covered yet: the inter-bay fan-out must ship before any rehome or multi-bay production use of cloud /home (sec2 NOTE-6, vanta).
 
 ## Audit
 
