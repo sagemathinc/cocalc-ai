@@ -485,6 +485,27 @@ export async function clearComputeVmBootDiskId(
   return requireFencedResourceUpdate(rows[0]);
 }
 
+/** Forget the VM's pending cleanup of the location it moved from
+ * (metadata.old_location_cleanup), if it is still this one. */
+export async function clearComputeVmOldLocationCleanup(
+  id: string,
+  cleanup: Record<string, unknown>,
+): Promise<ComputeVmRow | undefined> {
+  const lease = computeWorkLeaseSql(3);
+  const { rows } = await pool().query<ComputeVmRow>(
+    `${lease.cte} UPDATE compute_vms
+        SET metadata=CASE WHEN metadata->'old_location_cleanup' = $2::jsonb
+                THEN metadata - 'old_location_cleanup'
+                ELSE metadata
+              END,
+            updated_at=NOW()
+      WHERE id=$1${lease.clause}
+      RETURNING *`,
+    [id, cleanup, ...lease.values],
+  );
+  return requireFencedResourceUpdate(rows[0]);
+}
+
 /** Record (or with null, clear) a VM's consecutive provision failures. */
 export async function setComputeVmProvisionFailures(
   id: string,

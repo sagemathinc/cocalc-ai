@@ -46,6 +46,7 @@ import {
   updateComputeVmProviderObservation,
   setComputeVmProvisionFailures,
   clearComputeVmBootDiskId,
+  clearComputeVmOldLocationCleanup,
   updateComputeVmEgressMetadata,
   updateComputeVm,
 } from "./db";
@@ -113,6 +114,10 @@ import {
   stopOrphanProviderComputeInstance,
 } from "./provider";
 import { isComputeVmV2, isComputeVolumeV2 } from "./contract";
+import {
+  OLD_LOCATION_CLEANUP_ACTION,
+  type OldLocationCleanup,
+} from "./cloud-home/vm-move";
 import { getComputeProviderAdapter } from "./providers";
 import { isComputeCapacityError } from "./providers/types";
 import {
@@ -1465,10 +1470,12 @@ export class RetryableComputeWorkError extends Error {
   constructor(
     message: string,
     readonly retryAt: Date,
+    /** null: the VM's state and error are left as they are */
     readonly failureState:
       | "provisioning"
       | "recovering"
-      | "ready" = "recovering",
+      | "ready"
+      | null = "recovering",
   ) {
     super(message);
     this.name = "RetryableComputeWorkError";
@@ -2513,7 +2520,7 @@ async function stopAfterProvisionFailures(
     attempts,
     err: `${err}`.slice(0, 300),
   });
-  await stopWithError(vm, error, "provision_failed");
+  const newState = await stopWithError(vm, error, "provision_failed");
   await setComputeVmProvisionFailures(vm.id, null);
   await appendComputeEvent({
     vm,
@@ -2521,7 +2528,7 @@ async function stopAfterProvisionFailures(
     action: "provision_failed",
     idempotency_key: `provision-failed:${vm.id}:${vm.instance_generation}:${Date.now()}`,
     old_state: vm.state,
-    new_state: "stopped",
+    new_state: newState,
     status: "failure",
     details: { attempts, error },
   });
@@ -2836,12 +2843,16 @@ async function stopForNoCapacity(vm: ComputeVmRow, err: Error) {
 
 // Leave a VM that could not start stopped, with the reason shown. This
 // deliberately overrides the desired "running": the user decides when to
-// try again.
+// try again. Returns the VM's state afterwards: "stopping" while a VM whose
+// stop keeps nothing still has provider resources to delete.
 async function stopWithError(
   vm: ComputeVmRow,
   error: string,
   terminalReason: string,
-) {
+): Promise<"stopped" | "stopping"> {
+  if (stopDeletesKeptBootDisk(vm)) {
+    return await stopKeepingNothingWithError(vm, error, terminalReason);
+  }
   const next = (await updateComputeVm(vm.id, {
     state: "stopped",
     desired_state: "stopped",
@@ -2853,6 +2864,61 @@ async function stopWithError(
     terminal_reason: terminalReason,
   });
   if (!hasCourseVmFunding(next)) await reconcileVmBilling(next, "stopped");
+  return "stopped";
+}
+
+/** The idempotency key prefix of the stop that finishes a start given up
+ * on (stopKeepingNothingWithError); like a Spot price stop, it keeps the
+ * VM's error. */
+export const GAVE_UP_START_STOP_PREFIX = "gave-up-start-stop:";
+
+/** A start given up on, of a VM whose stop keeps nothing (a cloud /home VM
+ * on Nebius): the start may have left a boot disk (Nebius creates it before
+ * the instance) or an instance. The VM is stopped the way its stops are,
+ * deleting both by recorded id and by name, before it is marked stopped. If
+ * that fails, the VM stays "stopping" and "stop" work retries it, never a
+ * VM marked stopped with a disk left (billed, and nothing else deletes it).
+ * Its address is cleared first: /home of a server that never became ready
+ * is not saved. */
+async function stopKeepingNothingWithError(
+  vm: ComputeVmRow,
+  error: string,
+  terminalReason: string,
+): Promise<"stopped" | "stopping"> {
+  const next = (await updateComputeVm(vm.id, {
+    state: "stopping",
+    desired_state: "stopped",
+    public_ip: null,
+    error,
+  }))!;
+  await updateComputeInstance(next, {
+    deleted: true,
+    terminal_reason: terminalReason,
+  });
+  try {
+    await stopCurrentVm(next, error);
+    return "stopped";
+  } catch (err) {
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
+    // the disk is gone and the VM stopped: what failed came after (e.g.
+    // billing), as for any other stop
+    if ((await getComputeVmById(vm.id))?.state === "stopped") throw err;
+    const retryAt =
+      err instanceof RetryableComputeWorkError
+        ? err.retryAt
+        : new Date(Date.now() + 2 * 60_000);
+    logger.warn(
+      "managed compute VM start was given up, but deleting what it left failed; the stop will be retried",
+      { vm: vm.id.slice(0, 8), provider: vm.provider, err: `${err}` },
+    );
+    await enqueueComputeWork({
+      resource_id: vm.id,
+      action: "stop",
+      idempotency_key: `${GAVE_UP_START_STOP_PREFIX}${vm.id}:${vm.instance_generation}:${retryAt.toISOString()}`,
+      not_before: retryAt,
+    });
+    return "stopping";
+  }
 }
 
 async function recoverFromSpotCapacityFailure(vm: ComputeVmRow, err: unknown) {
@@ -2973,11 +3039,16 @@ export function computePostStopTransition(
   return { state: "stopped" as const, action: undefined };
 }
 
-// A stop for a Nebius Spot price stop keeps the VM's explanation (#684).
+// A stop for a Nebius Spot price stop keeps the VM's explanation (#684), as
+// does the stop that finishes a start given up on.
 export function stopWorkKeepsError(
   idempotencyKey: string | undefined,
 ): boolean {
-  return `${idempotencyKey ?? ""}`.startsWith("spot-price-stop:");
+  const key = `${idempotencyKey ?? ""}`;
+  return (
+    key.startsWith("spot-price-stop:") ||
+    key.startsWith(GAVE_UP_START_STOP_PREFIX)
+  );
 }
 
 async function stop(vm: ComputeVmRow, keepError = false) {
@@ -3114,6 +3185,68 @@ async function deleteInstanceAndBootDiskForStop(vm: ComputeVmRow) {
     );
   }
   await clearComputeVmBootDiskId(vm.id);
+}
+
+/** The VM as it was where it moved from, for deleting what is left there
+ * (with that location's credentials). */
+export function oldLocationVm(
+  vm: ComputeVmRow,
+  cleanup: OldLocationCleanup,
+): ComputeVmRow {
+  const { runtime: _runtime, ...metadata } = vm.metadata ?? {};
+  return {
+    ...vm,
+    provider: cleanup.provider,
+    region: cleanup.region,
+    zone: null,
+    provider_instance_id: cleanup.instance_id,
+    boot_disk_id: cleanup.boot_disk_name,
+    public_ip: null,
+    metadata: {
+      ...metadata,
+      provider_instance_name: cleanup.instance_name,
+      ...(cleanup.boot_disk_provider_id
+        ? { runtime: { diskIds: { boot: cleanup.boot_disk_provider_id } } }
+        : {}),
+    },
+  };
+}
+
+/** Delete what a moved VM may have left where it was: any instance and
+ * boot disk of its name there (by recorded id and by name), and make sure
+ * no disk is left. A failure is retried later, leaving the VM as it is
+ * (it may be running elsewhere by then); until it succeeds the VM can't
+ * move again. Back where it was, its own stops and starts own that name:
+ * nothing is deleted. */
+async function cleanupOldLocation(vm: ComputeVmRow) {
+  const cleanup = vm.metadata?.old_location_cleanup as
+    | OldLocationCleanup
+    | undefined;
+  if (!cleanup) return;
+  if (cleanup.provider !== vm.provider || cleanup.region !== vm.region) {
+    const old = oldLocationVm(vm, cleanup);
+    try {
+      await observeVmPhase(old, "provider_delete_old_location_instance", () =>
+        detachNebiusComputeVmForIntentionalStop(old),
+      );
+      await observeVmPhase(old, "provider_delete_old_location_boot_disk", () =>
+        deleteProviderComputeBootDisk(old),
+      );
+    } catch (err) {
+      if (err instanceof ComputeWorkLeaseLostError) throw err;
+      throw new RetryableComputeWorkError(
+        `Deleting what this VM left in ${cleanup.provider} ${cleanup.region} failed; it will be retried: ${(err as Error)?.message ?? err}`,
+        new Date(Date.now() + 10 * 60_000),
+        null,
+      );
+    }
+    logger.info("deleted what a moved managed compute VM left behind", {
+      vm: vm.id.slice(0, 8),
+      provider: cleanup.provider,
+      region: cleanup.region,
+    });
+  }
+  await clearComputeVmOldLocationCleanup(vm.id, cleanup as any);
 }
 
 async function remove(vm: ComputeVmRow) {
@@ -3841,6 +3974,8 @@ export async function handleComputeWork(row: ComputeWorkRow) {
       return await probeAndReturnToSpot(vm);
     case "cloud_home_save":
       return await periodicCloudHomeSave(vm);
+    case OLD_LOCATION_CLEANUP_ACTION:
+      return await cleanupOldLocation(vm);
     default:
       throw new Error(`unsupported compute work action '${row.action}'`);
   }
@@ -3953,17 +4088,20 @@ export function startComputeVmWorker(
             ? await getComputeVmById(row.resource_id)
             : undefined;
         if (vm) {
-          await updateComputeVm(vm.id, {
-            state: err.failureState,
-            error: err.failureState === "provisioning" ? null : error,
-          });
+          // (work that is not the VM's own lifecycle leaves its row alone)
+          if (err.failureState != null) {
+            await updateComputeVm(vm.id, {
+              state: err.failureState,
+              error: err.failureState === "provisioning" ? null : error,
+            });
+          }
           await appendComputeEvent({
             vm,
             actor_kind: "worker",
             action: row.action,
             idempotency_key: row.idempotency_key,
             old_state: vm.state,
-            new_state: err.failureState,
+            new_state: err.failureState ?? vm.state,
             status: "retrying",
             details: {
               error,

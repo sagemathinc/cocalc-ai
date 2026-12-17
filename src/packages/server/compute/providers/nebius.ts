@@ -337,8 +337,29 @@ export const nebiusComputeProviderAdapter: ManagedComputeProviderAdapter = {
   },
   // A cloud /home VM's stop (stopDeletesKeptBootDisk): by the recorded id,
   // then by name (a disk whose id was never recorded, e.g. from a start that
-  // failed after creating it), then make sure none is left.
+  // failed after creating it), then make sure none is left. An instance
+  // left with the VM's name (a start that gave up before its id was
+  // recorded) would hold the disk: it is deleted first.
   deleteBootDisk: async (vm, creds) => {
+    const instanceName = `${
+      vm.metadata?.provider_instance_name ?? vm.provider_instance_id ?? ""
+    }`;
+    if (instanceName) {
+      const instances = await nebiusProvider.listInstances(creds, {
+        namePrefix: instanceName,
+      });
+      for (const instance of instances) {
+        if (instance.name !== instanceName) continue;
+        await nebiusProvider.deleteInstanceOnly(
+          {
+            ...runtimeFor(vm),
+            instance_id: instance.instance_id,
+            metadata: {},
+          },
+          creds,
+        );
+      }
+    }
     const id = vm.metadata?.runtime?.diskIds?.boot;
     if (id) await nebiusProvider.deleteDiskById(`${id}`, creds);
     await nebiusProvider.deletePersistentDisk({ name: vm.boot_disk_id }, creds);

@@ -13,6 +13,9 @@ import {
 import { cloudHomeStatuses } from "@cocalc/server/compute/cloud-home/status";
 import {
   CLOUD_HOME_PROVIDERS,
+  OLD_LOCATION_CLEANUP_ACTION,
+  oldLocationCleanupForMove,
+  pendingOldLocationCleanupError,
   stoppedVmMayMoveRegion,
   stoppedVmProviderChangeUpdates,
 } from "@cocalc/server/compute/cloud-home/vm-move";
@@ -3464,6 +3467,18 @@ async function setVmMachineTypeLocal(opts: {
       "only a VM whose /home is in cloud storage can move to another region",
     );
   }
+  const pendingCleanup = moving
+    ? pendingOldLocationCleanupError(vm)
+    : undefined;
+  if (pendingCleanup) {
+    // (queued again in case its work was lost; a queued one is kept)
+    await enqueueComputeWork({
+      resource_id: vm.id,
+      action: OLD_LOCATION_CLEANUP_ACTION,
+      idempotency_key: `cleanup-old-location:${vm.id}:${Date.now()}`,
+    });
+    throw new Error(pendingCleanup);
+  }
   // the VM's own platform, where its provider has them (Nebius)
   const vmPlatform = `${vm.provider_spec?.platform ?? ""}`.trim();
   const requestedPlatformIn = `${opts.provider_platform ?? ""}`.trim();
@@ -3717,6 +3732,22 @@ async function setVmMachineTypeLocal(opts: {
   const providerReset = switching
     ? stoppedVmProviderChangeUpdates(vm, provider, config.environment)
     : undefined;
+  // anything of the VM left where it was is deleted by work the move does
+  // not wait for; the boot disk id recorded there means nothing elsewhere
+  const oldLocationCleanup = oldLocationCleanupForMove(vm, {
+    provider,
+    region,
+  });
+  const baseMetadata = providerReset?.metadata ?? vm.metadata;
+  const movedMetadata = oldLocationCleanup
+    ? {
+        ...baseMetadata,
+        ...(baseMetadata?.runtime
+          ? { runtime: withoutBootDiskId(baseMetadata.runtime) }
+          : {}),
+        old_location_cleanup: oldLocationCleanup,
+      }
+    : baseMetadata;
   const next = (await updateComputeVm(vm.id, {
     ...providerReset,
     ...(moving ? { region, zone: null } : {}),
@@ -3735,7 +3766,7 @@ async function setVmMachineTypeLocal(opts: {
     spot_hourly_price: `${spotRate.hourly_cost_usd}`,
     on_demand_hourly_price: `${onDemandRate.hourly_cost_usd}`,
     metadata: {
-      ...(providerReset?.metadata ?? vm.metadata),
+      ...movedMetadata,
       machine: { cpu: machine.cpu, ram_gb: machine.ram_gb },
       billing: {
         ...vm.metadata?.billing,
@@ -3769,7 +3800,19 @@ async function setVmMachineTypeLocal(opts: {
       hourly_cost_usd: selectedRate.hourly_cost_usd,
     },
   });
+  if (oldLocationCleanup) {
+    await enqueueComputeWork({
+      resource_id: vm.id,
+      action: OLD_LOCATION_CLEANUP_ACTION,
+      idempotency_key: `cleanup-old-location:${vm.id}:${normalizeIdempotencyKey(opts.idempotency_key)}`,
+    });
+  }
   return await publicVm(next);
+}
+
+function withoutBootDiskId(runtime: Record<string, any>): Record<string, any> {
+  const { boot: _boot, ...diskIds } = runtime.diskIds ?? {};
+  return { ...runtime, diskIds };
 }
 
 async function setVmPricingModelLocal(opts: {

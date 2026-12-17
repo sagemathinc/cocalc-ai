@@ -13,6 +13,7 @@ const updateComputeVm = jest.fn(async (..._a: any[]) => {
   throw new Error(STOP);
 });
 const appendComputeEvent = jest.fn(async (..._a: any[]) => undefined);
+const enqueueComputeWork = jest.fn(async (..._a: any[]) => "work-1");
 const admission = jest.fn(async (..._a: any[]) => undefined);
 let ownedVm: any;
 let cloudHomeConfigured = true;
@@ -74,7 +75,7 @@ const nebiusMachines = [
     name: "8vcpu-32gb",
     platform: "cpu-d3",
     platform_label: "CPU",
-    regions: ["eu-north1"],
+    regions: ["eu-north1", "us-central1"],
     vcpus: 8,
     memory_gib: 32,
     gpus: 0,
@@ -162,6 +163,7 @@ jest.mock("@cocalc/server/compute/db", () => ({
   updateComputeVm: (...a: any[]) => updateComputeVm(...a),
   resolveOwnedComputeVm: async () => ownedVm,
   appendComputeEvent: (...a: any[]) => appendComputeEvent(...a),
+  enqueueComputeWork: (...a: any[]) => enqueueComputeWork(...a),
 }));
 
 import { setVmMachineType } from "./compute";
@@ -648,5 +650,125 @@ describe("a stopped cloud /home VM moving into and out of Nebius", () => {
       ),
     ).rejects.toThrow("can choose its provider platform");
     expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+});
+
+// A stopped cloud /home VM on Nebius has no boot disk, but as a defense a
+// move away from a Nebius region deletes anything of the VM's name left
+// there, by durable work the move does not wait for.
+describe("what a cloud /home VM leaves where it was", () => {
+  const writeRow = () =>
+    updateComputeVm.mockImplementationOnce(async (_id: string, patch: any) => ({
+      ...ownedVm,
+      ...patch,
+    }));
+  const nebius = (overrides: any = {}) =>
+    stoppedVm({
+      provider: "nebius",
+      region: "eu-north1",
+      machine_type: "8vcpu-32gb",
+      provider_spec: { platform: "cpu-d3", platform_label: "CPU" },
+      gpu_type: null,
+      gpu_count: 0,
+      cpu: 8,
+      ram_gb: 32,
+      boot_disk_gb: 100,
+      boot_disk_id: "cocalc-test-vm-1-boot",
+      provider_instance_id: "computeinstance-e00abc",
+      metadata: {
+        ...CLOUD_HOME,
+        provider_instance_name: "cocalc-test-vm-1",
+        runtime: { diskIds: { boot: "computedisk-e00leak" } },
+      },
+      ...overrides,
+    });
+
+  beforeEach(() => {
+    updateComputeVm.mockClear();
+    enqueueComputeWork.mockClear();
+    cloudHomeConfigured = true;
+  });
+
+  it("a Nebius region move records the old region's cleanup and enqueues it", async () => {
+    ownedVm = nebius();
+    writeRow();
+    await setVmMachineType(
+      request({
+        provider: undefined,
+        region: "us-central1",
+        machine_type: "8vcpu-32gb",
+      }),
+    ).catch(() => undefined);
+    const patch = (updateComputeVm.mock.calls[0] as any)[1];
+    expect(patch.region).toBe("us-central1");
+    expect(patch.metadata.old_location_cleanup).toEqual({
+      provider: "nebius",
+      region: "eu-north1",
+      instance_id: "computeinstance-e00abc",
+      instance_name: "cocalc-test-vm-1",
+      boot_disk_name: "cocalc-test-vm-1-boot",
+      boot_disk_provider_id: "computedisk-e00leak",
+    });
+    // the old region's disk id means nothing in the new region
+    expect(patch.metadata.runtime.diskIds.boot).toBeUndefined();
+    expect(enqueueComputeWork).toHaveBeenCalledWith(
+      expect.objectContaining({
+        resource_id: VM_ID,
+        action: "cleanup_old_location",
+      }),
+    );
+  });
+
+  it("Nebius -> Hyperstack does too", async () => {
+    ownedVm = nebius();
+    writeRow();
+    await setVmMachineType(request()).catch(() => undefined);
+    const patch = (updateComputeVm.mock.calls[0] as any)[1];
+    expect(patch.provider).toBe("hyperstack");
+    expect(patch.metadata.old_location_cleanup).toMatchObject({
+      provider: "nebius",
+      region: "eu-north1",
+      boot_disk_name: "cocalc-test-vm-1-boot",
+    });
+    expect(enqueueComputeWork).toHaveBeenCalledTimes(1);
+  });
+
+  it("another move waits until that cleanup is done", async () => {
+    ownedVm = nebius({
+      metadata: {
+        ...nebius().metadata,
+        old_location_cleanup: { provider: "nebius", region: "us-central1" },
+      },
+    });
+    await expect(setVmMachineType(request())).rejects.toThrow(
+      "previous location (nebius us-central1) is still being cleaned up",
+    );
+    expect(updateComputeVm).not.toHaveBeenCalled();
+    // its work is queued again, in case it was lost
+    expect(enqueueComputeWork).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "cleanup_old_location" }),
+    );
+    enqueueComputeWork.mockClear();
+    // a machine change in place is not a move
+    writeRow();
+    await setVmMachineType(
+      request({
+        provider: undefined,
+        region: undefined,
+        machine_type: "1gpu-16vcpu-200gb",
+        provider_platform: "gpu-h100-sxm",
+      }),
+    ).catch(() => undefined);
+    expect(updateComputeVm).toHaveBeenCalledTimes(1);
+    expect(enqueueComputeWork).not.toHaveBeenCalled();
+  });
+
+  it("(control) RunPod and Hyperstack keep nothing anywhere: no cleanup", async () => {
+    ownedVm = stoppedVm();
+    writeRow();
+    await setVmMachineType(request()).catch(() => undefined);
+    const patch = (updateComputeVm.mock.calls[0] as any)[1];
+    expect(patch.metadata.old_location_cleanup).toBeUndefined();
+    expect(enqueueComputeWork).not.toHaveBeenCalled();
   });
 });

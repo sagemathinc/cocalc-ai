@@ -197,7 +197,8 @@ export interface ManagedComputeProviderAdapter {
   /** Delete only the instance, keeping its disks and address. Providers
    * without this cannot replace an instance. */
   deleteInstanceOnly?(runtime: HostRuntime, creds: any): Promise<void>;
-  /** Delete a stopped VM's boot disk, whose instance is already deleted,
+  /** Delete a stopped VM's boot disk, whose instance is already deleted
+   * by id (any instance still left with the VM's name is deleted first),
    * by its recorded id and by its name; throws unless no disk of that name
    * is left. Only for providers whose stops keep the boot disk
    * (stoppedVmKeepsBootDisk), for the VMs whose stop must not keep it (a
