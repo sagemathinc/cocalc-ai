@@ -305,6 +305,51 @@ export async function waitForCloudHomeSave(
   );
 }
 
+/** `vm save --wait`: the VM's last save is read BEFORE the save is
+ * requested, so a save that finishes before the request returns still
+ * counts as this save (not as the baseline, and then a false failure). */
+export async function saveCloudHomeAndWait({
+  getVm,
+  save,
+  idOrName,
+  timeoutMs,
+  pollMs = 5000,
+  onSaving,
+}: {
+  getVm: (idOrName: string) => Promise<any>;
+  save: () => Promise<any>;
+  idOrName: string;
+  timeoutMs: number;
+  pollMs?: number;
+  onSaving?: (name: string) => void;
+}) {
+  const before = await getVm(idOrName);
+  const baseline = saveTime(before);
+  const result = await save();
+  onSaving?.(result?.name ?? before?.name ?? idOrName);
+  return await waitForCloudHomeSave(
+    getVm,
+    result?.id ?? before?.id ?? idOrName,
+    baseline,
+    timeoutMs,
+    pollMs,
+  );
+}
+
+/** A `--boot-disk-gb` value: a positive whole number of GB, or an error
+ * (not silently ignored). */
+export function parseBootDiskGb(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const text = `${value}`.trim();
+  const gb = Number(text);
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(gb) || gb <= 0) {
+    throw new Error(
+      `--boot-disk-gb must be a positive whole number of GB, not '${value}'`,
+    );
+  }
+  return gb;
+}
+
 function projectScopedAuthId(ctx: any): string | undefined {
   const projectId = `${
     ctx?.remote?.user?.project_id ?? ctx?.remote?.user?.auth_project_id ?? ""
@@ -869,6 +914,8 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         requireAccountAuth(ctx, "vm create");
         opts.region = await resolveCliRegion(ctx, opts.provider, opts.region);
         const fundingSource = courseFundingSource(opts);
+        // before anything is created (a /home volume, below)
+        const bootDiskGb = parseBootDiskGb(opts.bootDiskGb);
         if (opts.homeVolumeFundingVersion && !opts.homeVolume)
           throw Error("--home-volume-funding-version requires --home-volume");
         if (opts.homeVolume && opts.homeSizeGb != null)
@@ -965,8 +1012,8 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
             ...scheduledStopOptions(opts),
             // a machine-fixed boot disk is the machine's (the server sets it)
             boot_disk_gb:
-              opts.bootDiskGb != null
-                ? Number(opts.bootDiskGb)
+              bootDiskGb != null
+                ? bootDiskGb
                 : findManagedComputeProviderCapabilities(opts.provider)
                       ?.bootDiskFixedByMachine
                   ? undefined
@@ -1215,6 +1262,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
             if (action === "stop" && opts.bootDiskGb !== undefined) {
               throw new Error("--boot-disk-gb applies only to vm start");
             }
+            const bootDiskGb = parseBootDiskGb(opts.bootDiskGb);
             requireAccountAuth(ctx, `vm ${action}`);
             if (!requestAnnounced) {
               progress(
@@ -1226,8 +1274,8 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
               id_or_name: idOrName,
               idempotency_key: idempotencyKey,
               ...(action === "start" ? scheduledStopOptions(opts) : {}),
-              ...(action === "start" && opts.bootDiskGb !== undefined
-                ? { boot_disk_gb: Number(opts.bootDiskGb) }
+              ...(action === "start" && bootDiskGb !== undefined
+                ? { boot_disk_gb: bootDiskGb }
                 : {}),
             });
             if (!opts.wait) {
@@ -1267,20 +1315,22 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
             throw new Error("--timeout must be a positive number of minutes");
           }
           requireAccountAuth(ctx, "vm save");
-          const result = await ctx.hub.compute.saveCloudHome({
-            id_or_name: idOrName,
-            idempotency_key: idempotencyKey,
+          const save = () =>
+            ctx.hub.compute.saveCloudHome({
+              id_or_name: idOrName,
+              idempotency_key: idempotencyKey,
+            });
+          if (!opts.wait) return cloudHomeSaveSummary(await save());
+          const final = await saveCloudHomeAndWait({
+            getVm: (vm) => getVmForContext(ctx, vm),
+            save,
+            idOrName,
+            timeoutMs: timeoutMinutes * 60_000,
+            onSaving: (name) =>
+              progress(
+                `[vm save] Saving /home of '${name}'; waiting for the save to be recorded...`,
+              ),
           });
-          if (!opts.wait) return cloudHomeSaveSummary(result);
-          progress(
-            `[vm save] Saving /home of '${result.name ?? idOrName}'; waiting for the save to be recorded...`,
-          );
-          const final = await waitForCloudHomeSave(
-            (vm) => getVmForContext(ctx, vm),
-            result.id ?? idOrName,
-            saveTime(result),
-            timeoutMinutes * 60_000,
-          );
           return cloudHomeSaveSummary(final);
         });
       },

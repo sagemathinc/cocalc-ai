@@ -24,6 +24,8 @@ import {
   vmWaitProgress,
   volumeListSummary,
   waitForCloudHomeSave,
+  parseBootDiskGb,
+  saveCloudHomeAndWait,
 } from "./vm";
 
 describe("scheduled stop options", () => {
@@ -488,6 +490,130 @@ describe("vm save", () => {
       ),
       /timed out/,
     );
+  });
+});
+
+describe("vm save --wait's baseline", () => {
+  const before = "2026-12-17T10:00:00.000Z";
+  const after = "2026-12-17T10:01:00.000Z";
+
+  it("is read before the save: a save done before the request returns counts", async () => {
+    // the save finishes before saveCloudHome returns: the row it returns
+    // already has the new save, and is idle
+    let saved = false;
+    const calls: string[] = [];
+    const row = () => ({
+      id: "vm-id",
+      name: "build-vm",
+      cloud_home_status: {
+        last_save_at: saved ? after : before,
+        saving: false,
+      },
+    });
+    const final = await saveCloudHomeAndWait({
+      getVm: async (id) => {
+        calls.push(`get ${id}`);
+        return row();
+      },
+      save: async () => {
+        calls.push("save");
+        saved = true;
+        return row();
+      },
+      idOrName: "build-vm",
+      timeoutMs: 60_000,
+      pollMs: 0,
+    });
+    assert.equal(final.cloud_home_status.last_save_at, after);
+    // the baseline read comes first, then the save, then polls by id
+    assert.deepEqual(calls, ["get build-vm", "save", "get vm-id"]);
+  });
+
+  it("(control) a save that ends with no new save still fails", async () => {
+    await assert.rejects(
+      saveCloudHomeAndWait({
+        getVm: async () => ({
+          id: "vm-id",
+          cloud_home_status: {
+            last_save_at: before,
+            saving: false,
+            error: "exit 3",
+          },
+        }),
+        save: async () => ({ id: "vm-id" }),
+        idOrName: "build-vm",
+        timeoutMs: 60_000,
+        pollMs: 0,
+      }),
+      /saving \/home failed: exit 3/,
+    );
+  });
+});
+
+describe("--boot-disk-gb", () => {
+  it("is a positive whole number of GB", () => {
+    assert.equal(parseBootDiskGb(undefined), undefined);
+    assert.equal(parseBootDiskGb("250"), 250);
+    assert.equal(parseBootDiskGb(" 40 "), 40);
+    for (const bad of ["abc", "", "0", "-5", "12.5", "1e3", "0x10", "40GB"]) {
+      assert.throws(
+        () => parseBootDiskGb(bad),
+        /--boot-disk-gb must be a positive whole number of GB/,
+        bad,
+      );
+    }
+  });
+
+  it("vm start refuses a bad size before any request", async () => {
+    const { program, stateCalls } = harness();
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "start",
+        "build-vm",
+        "--boot-disk-gb",
+        "abc",
+      ]),
+      /--boot-disk-gb must be a positive whole number of GB, not 'abc'/,
+    );
+    assert.equal(stateCalls.length, 0);
+  });
+
+  it("vm start passes a good size", async () => {
+    const { program, stateCalls } = harness();
+    await program.parseAsync([
+      "node",
+      "cocalc",
+      "vm",
+      "start",
+      "build-vm",
+      "--boot-disk-gb",
+      "250",
+    ]);
+    assert.equal(stateCalls[0].opts.boot_disk_gb, 250);
+  });
+
+  it("vm create refuses a bad size before creating anything", async () => {
+    const { program, createCalls, createVolumeCalls } = harness();
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "create",
+        "plain",
+        "--no-ssh-key",
+        "--home-size-gb",
+        "50",
+        "--boot-disk-gb",
+        "0",
+      ]),
+      /--boot-disk-gb must be a positive whole number of GB/,
+    );
+    assert.equal(createVolumeCalls.length, 0);
+    assert.equal(createCalls.length, 0);
   });
 });
 
