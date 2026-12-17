@@ -448,29 +448,37 @@ describe("commercial currency guard", () => {
     // table's lock cannot be acquired, nothing is changed on any table and
     // syncSchema fails (the hub start retries). In particular the generic
     // pass must not have already added allowlist checks to the other tables.
-    it("rolls back all four tables on lock_timeout, then a retry succeeds", async () => {
-      await installLegacyGuards();
-      const holder = await getPool().connect();
-      try {
-        await holder.query("BEGIN");
-        // ACCESS SHARE only conflicts with the ACCESS EXCLUSIVE lock that
-        // ALTER TABLE ... ADD CONSTRAINT needs.
-        await holder.query(
-          "LOCK TABLE commercial_payments IN ACCESS SHARE MODE",
-        );
-        await expect(syncSchema(schema)).rejects.toThrow(/lock timeout/i);
-        expectOnly(
-          await currencyChecks(),
-          legacyCommercialCurrencyConstraintName,
-        );
-      } finally {
-        await holder.query("ROLLBACK");
-        holder.release();
-      }
+    // Needs a second real session holding a table lock; PGlite (the default
+    // `pnpm test` backend in CI) is a single embedded session, so the lock
+    // never times out there. Run with test:psql against real PostgreSQL.
+    const realPostgresIt = process.env.COCALC_TEST_USE_PGLITE ? it.skip : it;
+    realPostgresIt(
+      "rolls back all four tables on lock_timeout, then a retry succeeds",
+      async () => {
+        await installLegacyGuards();
+        const holder = await getPool().connect();
+        try {
+          await holder.query("BEGIN");
+          // ACCESS SHARE only conflicts with the ACCESS EXCLUSIVE lock that
+          // ALTER TABLE ... ADD CONSTRAINT needs.
+          await holder.query(
+            "LOCK TABLE commercial_payments IN ACCESS SHARE MODE",
+          );
+          await expect(syncSchema(schema)).rejects.toThrow(/lock timeout/i);
+          expectOnly(
+            await currencyChecks(),
+            legacyCommercialCurrencyConstraintName,
+          );
+        } finally {
+          await holder.query("ROLLBACK");
+          holder.release();
+        }
 
-      await syncSchema(schema);
-      expectOnly(await currencyChecks(), commercialCurrencyConstraintName);
-      expect(await schemaNeedsSync(schema)).toBe(false);
-    }, 30_000);
+        await syncSchema(schema);
+        expectOnly(await currencyChecks(), commercialCurrencyConstraintName);
+        expect(await schemaNeedsSync(schema)).toBe(false);
+      },
+      30_000,
+    );
   });
 });

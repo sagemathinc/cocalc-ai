@@ -6540,7 +6540,7 @@ describe("commercial receivables reads from the attached bay", () => {
     const summary = await eventually(
       async () => {
         const { organizations } = await admin.client.call(
-          "crm.listOrganizations",
+          "adminCrm.listOrganizations",
           { reason: "multibay per-currency receivables", limit: 200 },
         );
         const row = organizations.find(({ id }) => id === organization_id);
