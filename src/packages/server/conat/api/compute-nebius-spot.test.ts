@@ -171,6 +171,19 @@ jest.mock("@cocalc/server/compute/db", () => ({
   enqueueComputeWork: async () => undefined,
 }));
 
+// a Nebius quota of ours: undefined leaves room, a string refuses
+let mockQuotaRefusal: string | undefined;
+const mockQuotaRefusalCalls: any[] = [];
+jest.mock("@cocalc/server/compute/providers/nebius-quota-service", () => ({
+  applyNebiusQuotas: async (catalog: any) => catalog,
+  getNebiusQuotaAllowances: async () => [],
+  invalidateNebiusQuotaCache: () => undefined,
+  nebiusQuotaRefusal: async (opts: any) => {
+    mockQuotaRefusalCalls.push(opts);
+    return mockQuotaRefusal;
+  },
+}));
+
 jest.mock("@cocalc/server/compute/scheduled-stop", () => ({
   ...jest.requireActual("@cocalc/server/compute/scheduled-stop"),
   requestScheduledVmState: async () => ({
@@ -669,6 +682,96 @@ describe("compute API provider change modes", () => {
       idempotency_key: "start-fresh",
     } as any);
     expect(mockSetProvisionFailures).toHaveBeenCalledWith(ownedVm.id, null);
+  });
+});
+
+describe("a Nebius quota with no room", () => {
+  const REFUSAL =
+    "Nebius has no capacity left for this machine type in eu-north1 for CoCalc right now (quota reached); choose another machine or region";
+  beforeEach(() => {
+    insertComputeVm.mockClear();
+    updateComputeVm.mockClear();
+    mockSetProvisionFailures.mockClear();
+    mockQuotaRefusalCalls.length = 0;
+    mockQuotaRefusal = REFUSAL;
+  });
+  afterEach(() => {
+    mockQuotaRefusal = undefined;
+    capabilityOverrides = {};
+  });
+
+  it("refuses a create with a plain-language error", async () => {
+    await expect(
+      createVm(createRequest({ pricing_model: "on_demand" })),
+    ).rejects.toThrow(REFUSAL);
+    expect(insertComputeVm).not.toHaveBeenCalled();
+    expect(mockQuotaRefusalCalls).toEqual([
+      {
+        region: "eu-north1",
+        machine: {
+          platform: "gpu-h100-sxm",
+          vcpus: 16,
+          memory_gib: 200,
+          gpus: 1,
+        },
+        exclude_vm_id: undefined,
+      },
+    ]);
+  });
+
+  it("refuses a start up front, not counting the VM itself as pending", async () => {
+    ownedVm = stoppedVm();
+    await expect(
+      startVm({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        idempotency_key: "start-quota",
+      } as any),
+    ).rejects.toThrow(REFUSAL);
+    expect(mockQuotaRefusalCalls[0]).toMatchObject({
+      region: "eu-north1",
+      machine: { platform: "gpu-h100-sxm", gpus: 1 },
+      exclude_vm_id: ownedVm.id,
+    });
+    // nothing was asked of the worker
+    expect(mockSetProvisionFailures).not.toHaveBeenCalled();
+  });
+
+  it("(control) a VM already asked to run is not checked again", async () => {
+    ownedVm = stoppedVm({ state: "starting", desired_state: "running" });
+    await startVm({
+      account_id: ACCOUNT,
+      id_or_name: ownedVm.id,
+      idempotency_key: "start-again",
+    } as any);
+    expect(mockQuotaRefusalCalls).toEqual([]);
+  });
+
+  it("(control) a start with room goes ahead", async () => {
+    mockQuotaRefusal = undefined;
+    ownedVm = stoppedVm();
+    await startVm({
+      account_id: ACCOUNT,
+      id_or_name: ownedVm.id,
+      idempotency_key: "start-room",
+    } as any);
+    expect(mockQuotaRefusalCalls).toHaveLength(1);
+    expect(mockSetProvisionFailures).toHaveBeenCalledWith(ownedVm.id, null);
+  });
+
+  it("refuses a change to another machine", async () => {
+    capabilityOverrides = { stoppedMachineChange: "any-machine-in-region" };
+    ownedVm = stoppedVm({ machine_type: "1gpu-32vcpu-400gb" });
+    await expect(
+      setVmMachineType({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        machine_type: "1gpu-16vcpu-200gb",
+        idempotency_key: "machine-quota",
+      } as any),
+    ).rejects.toThrow(REFUSAL);
+    expect(updateComputeVm).not.toHaveBeenCalled();
+    expect(mockQuotaRefusalCalls[0].exclude_vm_id).toBe(ownedVm.id);
   });
 });
 

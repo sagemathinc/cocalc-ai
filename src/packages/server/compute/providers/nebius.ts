@@ -32,13 +32,67 @@ import {
   inspectProviderComputeVm,
   runtimeFor,
 } from "../provider";
-import type {
-  ManagedComputeProviderAdapter,
-  ProviderInventory,
-  ProviderInventoryRequest,
+import {
+  ComputeQuotaError,
+  type ManagedComputeProviderAdapter,
+  type ProviderInventory,
+  type ProviderInventoryRequest,
 } from "./types";
+import {
+  markNebiusQuotaExhausted,
+  nebiusQuotaExceededName,
+  nebiusQuotaRefusalMessage,
+} from "./nebius-quota";
+import { invalidateNebiusQuotaCache } from "./nebius-quota-service";
 
-const nebiusProvider = new NebiusProvider();
+/** Nebius, with a start that fails on a quota of ours (RESOURCE_EXHAUSTED,
+ * e.g. compute.instance.non-gpu.vcpu) classified as no capacity, so the
+ * worker leaves the VM stopped with a clear reason instead of retrying. The
+ * quota is remembered (for when quotas can't be read) and the cached quotas
+ * are read again. */
+export class NebiusComputeCloud extends NebiusProvider {
+  async createHost(...args: Parameters<NebiusProvider["createHost"]>) {
+    try {
+      return await super.createHost(...args);
+    } catch (err) {
+      throw nebiusQuotaError(err, {
+        region: args[0].region,
+        machine_type: `${args[0].metadata?.machine_type ?? ""}`,
+      });
+    }
+  }
+
+  async startHost(...args: Parameters<NebiusProvider["startHost"]>) {
+    try {
+      return await super.startHost(...args);
+    } catch (err) {
+      throw nebiusQuotaError(err, {
+        // a Nebius runtime's zone is its region (runtimeFor)
+        region: `${args[0].zone ?? ""}`.trim(),
+        machine_type: `${args[0].metadata?.machine_type ?? ""}`,
+      });
+    }
+  }
+}
+
+/** A Nebius quota error as a ComputeQuotaError; any other error as is. */
+export function nebiusQuotaError(
+  err: unknown,
+  where: { region: string; machine_type: string },
+): unknown {
+  const quota = nebiusQuotaExceededName(err);
+  if (!quota) return err;
+  if (where.region) markNebiusQuotaExhausted(where.region, quota);
+  invalidateNebiusQuotaCache();
+  return new ComputeQuotaError(
+    where.machine_type,
+    where.region,
+    quota,
+    nebiusQuotaRefusalMessage(where.region || "this region"),
+  );
+}
+
+const nebiusProvider = new NebiusComputeCloud();
 let nebiusSecurityGroupCheck:
   | { key: string; checked_at: number; security_group_id: string }
   | undefined;

@@ -78,6 +78,7 @@ import {
 import { reserveCourseVolumeGrowth } from "@cocalc/server/compute/funding/volume-growth";
 import type {
   ComputeCatalog,
+  ComputeProviderQuota,
   ComputeVolume,
   ComputeVm,
   ComputeVmCloudHomeStatus,
@@ -199,6 +200,11 @@ import {
 } from "@cocalc/server/compute/providers/runpod-catalog";
 
 import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
+import {
+  applyNebiusQuotas,
+  getNebiusQuotaAllowances,
+  nebiusQuotaRefusal,
+} from "@cocalc/server/compute/providers/nebius-quota-service";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
 import { getManagedVmProjectSshPublicKey } from "@cocalc/server/projects/managed-vm-ssh-config";
 import { publicComputeVmMetadata } from "@cocalc/server/compute/public";
@@ -725,6 +731,18 @@ const COMPUTE_MACHINE_CATALOGS: Record<
     supportsMachineType(machineType: string): boolean;
     /** Smallest existing boot disk a machine change may keep. */
     minimumBootDiskGbForMachineChange(machine: ComputeMachine): number;
+    /** The provider's quota allowances of this site, read now (admins). */
+    listQuotas?(): Promise<ComputeProviderQuota[]>;
+    /** Why the provider can't run this machine in this region now (e.g. a
+     * Nebius quota of ours with no room), checked before a create, start or
+     * machine change; undefined when it can, or isn't known. */
+    quotaRefusal?(opts: {
+      region: string;
+      machine: Pick<ComputeMachine, "cpu" | "ram_gb" | "gpu_count"> & {
+        provider_spec?: Record<string, any> | null;
+      };
+      exclude_vm_id?: string;
+    }): Promise<string | undefined>;
   }
 > = {
   gcp: {
@@ -783,8 +801,9 @@ const COMPUTE_MACHINE_CATALOGS: Record<
   },
   nebius: {
     loadCatalog: async (accountId) => {
+      let catalog: HostCatalog;
       try {
-        return await getHostCatalog({
+        catalog = await getHostCatalog({
           account_id: accountId,
           provider: "nebius",
         });
@@ -792,6 +811,8 @@ const COMPUTE_MACHINE_CATALOGS: Record<
         // Nebius is omitted until its provider credentials/catalog are configured.
         return undefined;
       }
+      // machines a quota of ours leaves no room for are not offered
+      return await applyNebiusQuotas(catalog);
     },
     defaults: (catalog) => ({
       ...defaultNebiusCatalogSelection(catalog),
@@ -834,6 +855,31 @@ const COMPUTE_MACHINE_CATALOGS: Record<
     },
     supportsMachineType: () => true,
     minimumBootDiskGbForMachineChange: () => 10,
+    listQuotas: async () =>
+      (await getNebiusQuotaAllowances({ fresh: true })).map((allowance) => ({
+        provider: "nebius" as const,
+        region: allowance.region,
+        name: allowance.name,
+        limit: allowance.limit,
+        usage: allowance.usage,
+        ...(allowance.limit == null
+          ? {}
+          : { available: Math.max(0, allowance.limit - allowance.usage) }),
+        state: allowance.state,
+        unit: allowance.unit,
+        description: allowance.description,
+      })),
+    quotaRefusal: async ({ region, machine, exclude_vm_id }) =>
+      await nebiusQuotaRefusal({
+        region,
+        machine: {
+          platform: machine.provider_spec?.platform,
+          vcpus: machine.cpu,
+          memory_gib: machine.ram_gb,
+          gpus: machine.gpu_count,
+        },
+        exclude_vm_id,
+      }),
   },
   hyperstack: {
     // Empty (undefined) unless the API key is set and Hyperstack VMs are
@@ -951,6 +997,24 @@ async function getComputeMachine(
   opts: ComputeMachineRequest & { provider: ManagedComputeProviderId },
 ): Promise<ComputeMachine> {
   return await COMPUTE_MACHINE_CATALOGS[opts.provider].resolveMachine(opts);
+}
+
+/** Refuses a machine the provider can't run in this region now (a quota of
+ * ours with no room), before anything is created or started. */
+async function assertComputeMachineQuota(opts: {
+  provider: ManagedComputeProviderId;
+  region: string;
+  machine: Pick<ComputeMachine, "cpu" | "ram_gb" | "gpu_count"> & {
+    provider_spec?: Record<string, any> | null;
+  };
+  exclude_vm_id?: string;
+}): Promise<void> {
+  const refusal = await COMPUTE_MACHINE_CATALOGS[opts.provider].quotaRefusal?.({
+    region: opts.region,
+    machine: opts.machine,
+    exclude_vm_id: opts.exclude_vm_id,
+  });
+  if (refusal) throw Object.assign(new Error(refusal), { code: 409 });
 }
 
 function volumeAuthorization(opts: {
@@ -1400,6 +1464,8 @@ export async function createVm(
         : `${capabilities.label} machine '${machine.machine_type}' does not support Spot capacity`,
     );
   }
+  // a new VM starts at once
+  await assertComputeMachineQuota({ provider, region, machine });
   const ttlMinutes =
     opts.ttl_minutes == null ? undefined : Number(opts.ttl_minutes);
   if (actorKind === "agent" && ttlMinutes == null) {
@@ -3001,6 +3067,17 @@ async function requestState(opts: {
   if (opts.desired_state === "running") {
     // a VM created earlier may still be Nebius Spot
     assertNebiusSpotOffered(vm.provider, vm.desired_pricing_model);
+    // a start of a machine the provider can't run now (a quota of ours with
+    // no room, counting other VMs being started) is refused up front, not
+    // tried and failed; a VM already asked to run is left as is
+    if (vm.desired_state !== "running") {
+      await assertComputeMachineQuota({
+        provider: vm.provider,
+        region: vm.region,
+        machine: vm,
+        exclude_vm_id: vm.id,
+      });
+    }
     if (hasCourseVmFunding(vm)) {
       if (!vm.stopped_at) await requireCourseVmService(vm);
     } else
@@ -3617,6 +3694,20 @@ async function setVmMachineTypeLocal(opts: {
         : `${getManagedComputeProviderCapabilities(provider).label} machine '${machine.machine_type}' does not support Spot capacity`,
     );
   }
+  // a change to a machine the provider can't run now is refused (keeping
+  // the machine, e.g. only resizing the boot disk, is checked at its start)
+  if (
+    moving ||
+    machine.machine_type !== vm.machine_type ||
+    `${machine.provider_spec?.platform ?? ""}` !== vmPlatform
+  ) {
+    await assertComputeMachineQuota({
+      provider,
+      region,
+      machine,
+      exclude_vm_id: vm.id,
+    });
+  }
   const rateInput = {
     provider,
     region,
@@ -4072,6 +4163,23 @@ export async function listOrphans(opts: {
   return await listComputeOrphans({
     include_resolved: opts.include_resolved === true,
   });
+}
+
+export async function listProviderQuotas(opts: {
+  account_id?: string;
+  provider: ManagedComputeProviderId;
+}): Promise<ComputeProviderQuota[]> {
+  const accountId = requireAccount(opts.account_id);
+  if (!(await isAdmin(accountId))) throw new Error("not authorized");
+  const list = MANAGED_COMPUTE_PROVIDER_IDS.includes(opts.provider)
+    ? COMPUTE_MACHINE_CATALOGS[opts.provider].listQuotas
+    : undefined;
+  if (!list) {
+    throw new Error(`quotas can't be listed for provider '${opts.provider}'`);
+  }
+  return (await list()).sort(
+    (a, b) => a.region.localeCompare(b.region) || a.name.localeCompare(b.name),
+  );
 }
 
 export async function listAgentGrants(opts: {

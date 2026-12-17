@@ -14,6 +14,7 @@ let vmRow: any;
 const calls: string[] = [];
 const enqueued: any[] = [];
 let bootDiskDeleteError: Error | undefined;
+let createError: Error | undefined;
 let deletedAt: any[] = [];
 
 jest.mock("@cocalc/database/settings/server-settings", () => ({
@@ -74,7 +75,7 @@ jest.mock("./provider", () => ({
   }),
   createProviderComputeVm: async () => {
     calls.push("create");
-    throw new Error("RESOURCE_EXHAUSTED: quota");
+    throw createError ?? new Error("RESOURCE_EXHAUSTED: quota");
   },
   stopProviderComputeVm: async () => {
     calls.push("provider stop");
@@ -129,6 +130,7 @@ import {
   RetryableComputeWorkError,
   stopWorkKeepsError,
 } from "./worker";
+import { nebiusQuotaError } from "./providers/nebius";
 
 const VM_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -196,8 +198,41 @@ beforeEach(() => {
   enqueued.length = 0;
   deletedAt = [];
   bootDiskDeleteError = undefined;
+  createError = undefined;
 });
 afterEach(() => jest.useRealTimers());
+
+describe("a Nebius start that fails on a quota of ours", () => {
+  it("is stopped at once with the plain-language reason, not tried 3 times", async () => {
+    vmRow = nebiusVm();
+    createError = nebiusQuotaError(
+      new Error(
+        "RESOURCE_EXHAUSTED: Quota limit exceeded: quota compute.instance.non-gpu.vcpu in eu-north1: 2 of 0",
+      ),
+      { region: "eu-north1", machine_type: "8vcpu-32gb" },
+    ) as Error;
+    jest.setSystemTime(T0);
+    await work("start", "start-0").catch(() => undefined);
+    expect(calls.filter((c) => c === "create")).toHaveLength(1);
+    expect(vmRow).toMatchObject({
+      state: "stopped",
+      desired_state: "stopped",
+      error:
+        "Nebius has no capacity left for this machine type in eu-north1 for CoCalc right now (quota reached); choose another machine or region.",
+    });
+    // whatever the start left is deleted, as for any start given up on
+    expect(calls.indexOf("state stopped")).toBeGreaterThan(
+      calls.indexOf("delete boot disk"),
+    );
+  });
+
+  it("(control) another error is not classified", () => {
+    const err = new Error("RESOURCE_EXHAUSTED: too many requests");
+    expect(
+      nebiusQuotaError(err, { region: "eu-north1", machine_type: "x" }),
+    ).toBe(err);
+  });
+});
 
 describe("a cloud /home VM on Nebius whose start is given up on", () => {
   it("deletes any instance and the boot disk before it is marked stopped", async () => {

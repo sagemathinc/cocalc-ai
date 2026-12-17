@@ -131,8 +131,10 @@ function harness(
     agentAuth?: boolean;
     callbackAttempts?: number;
     createVmError?: Error;
+    quotaError?: Error;
   } = {},
 ) {
+  const quotaCalls: any[] = [];
   const deleteVolumeCalls: any[] = [];
   const sshCalls: string[][] = [];
   const rsyncCalls: string[][] = [];
@@ -190,6 +192,36 @@ function harness(
                   limits: { max_active_per_account: 3 },
                   funding_modes: [],
                 };
+              },
+              listProviderQuotas: async (callOpts: any) => {
+                quotaCalls.push(callOpts);
+                if (opts.quotaError) throw opts.quotaError;
+                return [
+                  {
+                    provider: "nebius",
+                    region: "eu-north1",
+                    name: "compute.instance.gpu.h100",
+                    limit: 8,
+                    usage: 8,
+                    available: 0,
+                  },
+                  {
+                    provider: "nebius",
+                    region: "eu-north1",
+                    name: "compute.instance.non-gpu.vcpu",
+                    limit: 0,
+                    usage: 0,
+                    available: 0,
+                  },
+                  {
+                    provider: "nebius",
+                    region: "us-central1",
+                    name: "compute.instance.non-gpu.vcpu",
+                    limit: 0,
+                    usage: 0,
+                    available: 0,
+                  },
+                ];
               },
               listVms: async (callOpts: any) => {
                 listCalls.push(callOpts);
@@ -334,6 +366,7 @@ function harness(
   });
   return {
     program,
+    quotaCalls,
     createVolumeCalls,
     deleteVolumeCalls,
     sshCalls,
@@ -536,6 +569,69 @@ describe("vm catalog", () => {
       limits: { max_active_per_account: 3 },
       funding_modes: [],
     });
+  });
+});
+
+describe("vm quotas", () => {
+  it("lists the Nebius quotas, filtered by region and name", async () => {
+    const { program, quotaCalls, callbackResults } = harness();
+    await program.parseAsync([
+      "node",
+      "cocalc",
+      "vm",
+      "quotas",
+      "--region",
+      "eu-north1",
+      "--name",
+      "compute.instance.non-gpu",
+    ]);
+    assert.deepEqual(quotaCalls, [{ provider: "nebius" }]);
+    assert.deepEqual(callbackResults[0], [
+      {
+        provider: "nebius",
+        region: "eu-north1",
+        name: "compute.instance.non-gpu.vcpu",
+        limit: 0,
+        usage: 0,
+        available: 0,
+      },
+    ]);
+  });
+
+  it("refuses other providers before any request", async () => {
+    const { program, quotaCalls } = harness();
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "quotas",
+        "--provider",
+        "gcp",
+      ]),
+      /nebius only/,
+    );
+    assert.deepEqual(quotaCalls, []);
+  });
+
+  it("passes the hub's admin refusal through", async () => {
+    const { program } = harness({ quotaError: new Error("not authorized") });
+    await assert.rejects(
+      program.parseAsync(["node", "cocalc", "vm", "quotas"]),
+      /not authorized/,
+    );
+  });
+
+  it("rejects project-scoped authentication", async () => {
+    const { program, quotaCalls } = harness({
+      projectId: "project-id",
+      projectAuth: true,
+    });
+    await assert.rejects(
+      program.parseAsync(["node", "cocalc", "vm", "quotas"]),
+      /account authentication/,
+    );
+    assert.deepEqual(quotaCalls, []);
   });
 });
 

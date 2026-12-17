@@ -263,10 +263,29 @@ export class ComputeCapacityError extends Error {
   constructor(
     readonly machine_type: string,
     readonly region: string,
+    message?: string,
   ) {
-    super(`no capacity for ${machine_type} in ${region} right now`);
+    super(message ?? `no capacity for ${machine_type} in ${region} right now`);
     this.name = "ComputeCapacityError";
   }
+}
+
+/** A quota of ours at the provider leaves no room for this machine in this
+ * region; the message is complete and says what to do. */
+export class ComputeQuotaError extends ComputeCapacityError {
+  constructor(
+    machine_type: string,
+    region: string,
+    readonly quota: string,
+    message: string,
+  ) {
+    super(machine_type, region, message);
+    this.name = "ComputeQuotaError";
+  }
+}
+
+export function isComputeQuotaError(err: unknown): err is ComputeQuotaError {
+  return isComputeCapacityError(err) && !!(err as any)?.quota;
 }
 
 export function isComputeCapacityError(

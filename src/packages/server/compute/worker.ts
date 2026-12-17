@@ -119,7 +119,7 @@ import {
   type OldLocationCleanup,
 } from "./cloud-home/vm-move";
 import { getComputeProviderAdapter } from "./providers";
-import { isComputeCapacityError } from "./providers/types";
+import { isComputeCapacityError, isComputeQuotaError } from "./providers/types";
 import {
   assertStoppedVmChangeSupported,
   INCOMPLETE_STOP_ERROR,
@@ -2816,6 +2816,10 @@ async function start(vm: ComputeVmRow) {
     if (shouldRecoverSpotCapacityFailure(vm, err)) {
       return await recoverFromSpotCapacityFailure(vm, err);
     }
+    // e.g. a Nebius quota with no room: stopped with the reason, not retried
+    if (isComputeCapacityError(err)) {
+      return await stopForNoCapacity(current ?? vm, err);
+    }
     throw err;
   }
 }
@@ -2826,6 +2830,7 @@ export function noCapacityMessage(
     Partial<Pick<ComputeVmRow, "home_volume_id" | "metadata">>,
   err: Error,
 ): string {
+  if (isComputeQuotaError(err)) return `${err.message}.`;
   const anyMachine =
     effectiveVmCapabilities(vm).stoppedMachineChange ===
     "any-machine-in-region";

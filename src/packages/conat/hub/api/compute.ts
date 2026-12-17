@@ -56,6 +56,22 @@ export interface ComputeEgressSummary {
   error?: string | null;
 }
 
+/** A provider quota allowance in one region, e.g. Nebius
+ * compute.instance.non-gpu.vcpu in eu-north1: limit 0, usage 0. */
+export interface ComputeProviderQuota {
+  provider: ManagedComputeProviderId;
+  region: string;
+  name: string;
+  /** undefined when the provider reports no limit */
+  limit?: number;
+  usage: number;
+  /** limit - usage, when there is a limit */
+  available?: number;
+  state: string;
+  unit: string;
+  description: string;
+}
+
 export interface ComputeOrphan {
   id: string;
   provider: ManagedComputeProviderId | "cloudflare";
@@ -414,6 +430,7 @@ export const compute = {
   revokeAgentGrant: authFirstRequireAccount,
   listOrphans: authFirstRequireAccount,
   resolveOrphan: authFirstRequireAccount,
+  listProviderQuotas: authFirstRequireAccount,
 };
 
 export interface ComputeApi
@@ -655,4 +672,10 @@ export interface ComputeApi
     orphan_id: string;
     action: "stop" | "delete" | "ignore";
   }) => Promise<ComputeOrphan>;
+  // admin only: the provider's quota allowances of this site's account, read
+  // now (e.g. Nebius compute.instance.non-gpu.vcpu per region)
+  listProviderQuotas: (opts: {
+    account_id?: string;
+    provider: ManagedComputeProviderId;
+  }) => Promise<ComputeProviderQuota[]>;
 }

@@ -721,6 +721,35 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       });
     });
 
+  vm.command("quotas")
+    .description(
+      "list the provider's quota allowances per region: name, limit, usage (admin only)",
+    )
+    .option("--provider <provider>", "provider (nebius)", "nebius")
+    .option("--region <region>", "only this region")
+    .option("--name <prefix>", "only quotas whose name starts with this")
+    .action(
+      async (
+        opts: { provider: string; region?: string; name?: string },
+        command: Command,
+      ) => {
+        await withContext(command, "vm quotas", async (ctx) => {
+          requireAccountAuth(ctx, "vm quotas");
+          if (opts.provider !== "nebius") {
+            throw new Error("quotas can be listed for nebius only");
+          }
+          const quotas = await ctx.hub.compute.listProviderQuotas({
+            provider: "nebius",
+          });
+          return quotas.filter(
+            (quota) =>
+              (!opts.region || quota.region === opts.region) &&
+              (!opts.name || quota.name.startsWith(opts.name)),
+          );
+        });
+      },
+    );
+
   vm.command("orphan-resolve <orphan-id>")
     .description(
       "stop, delete, or ignore a managed-compute orphan (admin only)",
