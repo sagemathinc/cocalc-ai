@@ -16,6 +16,7 @@ import {
 } from "./vm-ssh-identity";
 import { getComputeVmConfig, type ComputeVmConfig } from "./config";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
+import { prepareInstanceHostKey } from "./vm-host-key";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import {
   findEffectiveVmCapabilities,
@@ -150,6 +151,7 @@ export function specFor(
   subnetwork: string | undefined,
   pricingModel = vm.effective_pricing_model,
   volume?: ComputeVolumeRow,
+  bootstrap?: { hostKey?: string },
 ): HostSpec {
   const adapter = getComputeProviderAdapter(vm.provider);
   const operatingSystem = vm.operating_system ?? "linux";
@@ -222,7 +224,7 @@ export function specFor(
       startup_script:
         operatingSystem === "windows"
           ? undefined
-          : managedVmBootstrapScript(vm, volume),
+          : managedVmBootstrapScript(vm, volume, bootstrap),
     },
   };
 }
@@ -233,14 +235,23 @@ async function resolvedSpecFor(
   subnetwork: string | undefined,
   pricingModel = vm.effective_pricing_model,
   volume?: ComputeVolumeRow,
+  bootstrap?: { hostKey?: string },
 ): Promise<HostSpec> {
   assertManagedVmHomeKnown(vm, volume);
-  const managed = specFor(vm, config, subnetwork, pricingModel, volume);
+  const managed = specFor(
+    vm,
+    config,
+    subnetwork,
+    pricingModel,
+    volume,
+    bootstrap,
+  );
   return await getComputeProviderAdapter(vm.provider).resolveSpec(
     vm,
     managed,
     pricingModel,
     volume,
+    bootstrap,
   );
 }
 
@@ -470,9 +481,38 @@ if test "$old_gid" != 1001 && ! getent group 1001 >/dev/null; then
 fi`;
 }
 
+/** Bootstrap lines that install this instance's hub-generated SSH host key
+ * (vm-host-key.ts) as its ed25519 host key, root only (0600) in /etc/ssh,
+ * never under /home. The copy kept for the host identity script below is
+ * replaced too, and the other key types are removed, so sshd offers only
+ * the key the hub pinned. */
+export function managedVmInstanceHostKeyScript(privateKey: string): string {
+  if (
+    !/^-----BEGIN OPENSSH PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END OPENSSH PRIVATE KEY-----\n?$/.test(
+      privateKey,
+    )
+  ) {
+    throw new Error("unexpected SSH host private key");
+  }
+  const encoded = Buffer.from(privateKey, "utf8").toString("base64");
+  return `# this instance's SSH host key, generated and pinned by the hub
+install -d -m 0755 -o root -g root /etc/ssh
+rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
+(umask 077; printf %s '${encoded}' | base64 -d >/etc/ssh/ssh_host_ed25519_key)
+chown root:root /etc/ssh/ssh_host_ed25519_key
+chmod 0600 /etc/ssh/ssh_host_ed25519_key
+ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key >/etc/ssh/ssh_host_ed25519_key.pub
+chmod 0644 /etc/ssh/ssh_host_ed25519_key.pub
+if test -d /var/lib/cocalc-managed-vm/ssh-host-keys; then
+  rm -f /var/lib/cocalc-managed-vm/ssh-host-keys/ssh_host_*
+fi
+`;
+}
+
 export function managedVmBootstrapScript(
   vm: ComputeVmRow,
   volume?: ComputeVolumeRow,
+  bootstrap?: { hostKey?: string },
 ) {
   const cloudHome =
     !volume && !vm.home_volume_id && vm.metadata?.cloud_home === true;
@@ -485,6 +525,11 @@ export function managedVmBootstrapScript(
       ? adapter.homeVolumeDevicePath(volume)
       : undefined;
   const preserveSshHostIdentity = adapter.bootstrapSshHostIdentityScript();
+  // (before the identity script, which then keeps only this key)
+  const instanceHostKey =
+    cloudHome && bootstrap?.hostKey
+      ? managedVmInstanceHostKeyScript(bootstrap.hostKey)
+      : "";
   const volumeSetup =
     volume && adapter.capabilities.homeVolumeAttach === "in-spec"
       ? managedVmHomeVolumeSetup(volumeDevice!)
@@ -519,7 +564,7 @@ fi
 ${volumeSetup}
 install -d -m 0700 -o user -g user /home/user/.ssh
 ${sshKeyInstall}
-${preserveSshHostIdentity}
+${instanceHostKey}${preserveSshHostIdentity}
 ${cloudHome ? managedVmCloudHomeSshKeysScript(encodedKeys) : ""}
 install -d -m 0755 /var/lib/cocalc-managed-vm /run/cocalc-managed-vm
 printf '%s\n' '${vm.bootstrap_revision}' >/var/lib/cocalc-managed-vm/bootstrap-ready
@@ -895,8 +940,12 @@ export async function createProviderComputeVm(
   };
   const subnetwork = await adapter.resolveSubnetwork(vm);
   await adapter.assertNetworkSecurity(config);
+  // pinned before the server exists, so the first connection is strict
+  const hostKey = await prepareInstanceHostKey(vm, volume);
   return await adapter.cloud.createHost(
-    await resolvedSpecFor(providerVm, config, subnetwork, undefined, volume),
+    await resolvedSpecFor(providerVm, config, subnetwork, undefined, volume, {
+      hostKey,
+    }),
     creds,
   );
 }

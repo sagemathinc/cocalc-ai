@@ -225,6 +225,8 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
   // The generic spec already carries the flavor (machine_type), region, GPU
   // and the bootstrap script; Hyperstack picks the stock Ubuntu image.
   resolveSpec: async (_vm, managed) => managed,
+  // cloud-init user_data, which Hyperstack does not return
+  carriesInstanceHostKey: true,
   runtimeMetadata: () => ({}),
   bootstrapSshKeysScript: managedVmSshKeysBootstrapScript,
   bootstrapSshHostIdentityScript: managedVmSshHostIdentityBootstrapScript,

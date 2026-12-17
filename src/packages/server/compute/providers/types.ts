@@ -148,13 +148,21 @@ export interface ManagedComputeProviderAdapter {
     vm: ComputeVmRow,
     pricingModel: ComputeVmRow["effective_pricing_model"],
   ): Record<string, unknown>;
-  /** Final spec sent to the provider, from the generic managed spec. */
+  /** Final spec sent to the provider, from the generic managed spec.
+   * hostKey: the new instance's hub-generated SSH host private key, for an
+   * adapter that builds its own bootstrap (carriesInstanceHostKey). */
   resolveSpec(
     vm: ComputeVmRow,
     managed: HostSpec,
     pricingModel: ComputeVmRow["effective_pricing_model"],
     volume?: ComputeVolumeRow,
+    bootstrap?: { hostKey?: string },
   ): Promise<HostSpec>;
+  /** The create channel (user_data, the pod's entrypoint) can carry a
+   * hub-generated SSH host private key for a new cloud /home instance, and
+   * the provider doesn't hand it back in runtime metadata the hub stores
+   * (see vm-host-key.ts). */
+  carriesInstanceHostKey?: boolean;
   /** Provider-specific runtime metadata for SDK calls on an instance. */
   runtimeMetadata(vm: ComputeVmRow): Record<string, unknown>;
   /** Bootstrap script lines that install the managed authorized_keys. */

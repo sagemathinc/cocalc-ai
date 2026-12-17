@@ -17,8 +17,11 @@
 // authorized_keys on such a filesystem). The container has no other local
 // users, so the modes protect nothing.
 //
-// It carries only public SSH keys: a pod's entrypoint is account-readable
-// metadata at the provider.
+// It carries public SSH keys and, for a cloud /home pod, the pod's own SSH
+// host private key, generated and pinned by the hub (vm-host-key.ts). A
+// pod's entrypoint is metadata readable with the hub's RunPod account and,
+// in the pod, its command line: acceptable for a host key (RunPod runs the
+// server, and the VM's users have root on it), never for anything else.
 
 /** Shell-safe: base64 has no quotes. */
 function assertBase64(value: string): string {
@@ -34,8 +37,25 @@ export function managedContainerVmBootstrapScript(opts: {
   /** false: no /home volume; /home is the container's own disk, erased at
    * every stop (a temporary /home, chosen when the VM was created) */
   homeVolume?: boolean;
+  /** the pod's hub-generated SSH host private key (OpenSSH format): only
+   * with no /home volume, where each container gets a new identity */
+  hostKey?: string;
 }): string {
   const encodedKeys = assertBase64(opts.encodedKeys);
+  if (opts.hostKey && opts.homeVolume !== false) {
+    throw new Error("a hub host key is only for a pod without a /home volume");
+  }
+  if (
+    opts.hostKey &&
+    !/^-----BEGIN OPENSSH PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END OPENSSH PRIVATE KEY-----\n?$/.test(
+      opts.hostKey,
+    )
+  ) {
+    throw new Error("unexpected SSH host private key");
+  }
+  const encodedHostKey = opts.hostKey
+    ? Buffer.from(opts.hostKey, "utf8").toString("base64")
+    : undefined;
   const revision = `${opts.bootstrapRevision}`;
   if (!/^[A-Za-z0-9._:-]+$/.test(revision)) {
     throw new Error("unexpected bootstrap revision");
@@ -115,7 +135,20 @@ ${
 # saved /home and onto the next instance (cloud /home). Each instance's
 # key is pinned under its own alias instead.
 rm -f /etc/ssh/ssh_host_*
-ssh-keygen -A
+${
+  encodedHostKey
+    ? `# the key the hub generated and pinned before creating this pod (root
+# only, never under /home); the only host key sshd offers
+(umask 077; printf %s '${encodedHostKey}' | base64 -d >/etc/ssh/ssh_host_ed25519_key)
+chown root:root /etc/ssh/ssh_host_ed25519_key
+chmod 0600 /etc/ssh/ssh_host_ed25519_key
+ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key >/etc/ssh/ssh_host_ed25519_key.pub
+install -d -m 0755 /etc/ssh/sshd_config.d
+cat >/etc/ssh/sshd_config.d/00-cocalc-host-key.conf <<'EOF'
+HostKey /etc/ssh/ssh_host_ed25519_key
+EOF`
+    : "ssh-keygen -A"
+}
 `
     : `# the SSH host identity lives on /home, so it survives every stop (a new
 # container each time) and a project's pinned host key stays valid

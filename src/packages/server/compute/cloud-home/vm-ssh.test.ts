@@ -150,6 +150,26 @@ test("a key recorded by another worker wins", async () => {
   expect(calls().map((c) => c.command)).toEqual(["cat"]);
 });
 
+test("a key the hub pinned before the server was created: the very first connection is strict", async () => {
+  const store = memoryStore();
+  store.keys.set(`${VM}:3`, `${vmHostKeyAlias(VM, 3)} ${KEY_A}`);
+  const shell = makeVmShell(target(), { store, sshBin });
+  const r = await shell.run("cat", { stdin: "SECRET" });
+  expect(JSON.parse(r.stdout)).toEqual({ command: "cat", stdin: "SECRET" });
+  // no trust-on-first-use connection at all
+  expect(calls()).toEqual([
+    expect.objectContaining({ command: "cat", StrictHostKeyChecking: "yes" }),
+  ]);
+  // and a server presenting any other key gets nothing
+  presentKey(KEY_B);
+  await expect(shell.run("cat", { stdin: "SECRET" })).rejects.toThrow(
+    /doesn't match/,
+  );
+  expect(calls().filter((c) => c.StrictHostKeyChecking !== "yes")).toHaveLength(
+    0,
+  );
+});
+
 test("a new instance has its own alias and pins its own key", async () => {
   const store = memoryStore();
   await makeVmShell(target(3), { store, sshBin }).run("true");

@@ -340,6 +340,8 @@ export const nebiusComputeProviderAdapter: ManagedComputeProviderAdapter = {
     });
     return mergeManagedNebiusSpec(base, managed, securityGroupId);
   },
+  // cloud-init user_data, which Nebius does not return
+  carriesInstanceHostKey: true,
   // a Spot start under any other cap than the billed one is refused
   runtimeMetadata: (vm) =>
     vm.effective_pricing_model === "spot"

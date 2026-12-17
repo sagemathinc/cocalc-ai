@@ -5,21 +5,31 @@
 
 // The worker's shell on a managed VM for cloud /home, whose connections
 // carry R2 credentials and volume passwords. The VM's SSH host key is
-// pinned per instance:
-// - the first time, a connection that runs only `true` accepts the key the
-//   instance presents (under a per-instance HostKeyAlias) and records it on
-//   the instance row (the first record wins);
-// - every connection that runs a real command, the first included, requires
-//   exactly the recorded key (StrictHostKeyChecking=yes), so a secret is
-//   never sent over a connection whose key was just trusted.
+// pinned per instance (under a per-instance HostKeyAlias):
+// - normally before the server exists: the hub generated the instance's
+//   host key and sent it with the provider's create request
+//   (../vm-host-key.ts), so every connection, the first included, requires
+//   exactly that key (StrictHostKeyChecking=yes) and nothing is ever
+//   trusted on first use;
+// - only for an instance created without one (a provider whose create
+//   channel can't carry it, or an instance created before this), the first
+//   time, a connection that runs only `true` accepts the key the instance
+//   presents and records it on the instance row (the first record wins).
+//   This fallback is logged;
+// - every connection that runs a real command requires exactly the
+//   recorded key, so a secret is never sent over a connection whose key was
+//   just trusted.
 // A new instance (generation) gets a new alias and its own key.
 
 import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import type { VmShell, VmShellResult } from "./run";
+
+const logger = getLogger("server:compute:cloud-home:vm-ssh");
 
 export function vmHostKeyAlias(vm_id: string, generation: number): string {
   if (!/^[0-9a-f-]{36}$/.test(vm_id) || !Number.isInteger(generation)) {
@@ -172,7 +182,12 @@ export function makeVmShell(
   async function pinnedKey(dir: string): Promise<string> {
     const known = await store.get(target.vm_id, target.generation);
     if (known) return known;
-    // trust on first use, on a connection that carries nothing
+    // trust on first use, on a connection that carries nothing: only for an
+    // instance whose host key the hub didn't generate and pin
+    logger.warn(
+      "VM instance has no pinned SSH host key; trusting on first use (a connection that carries nothing)",
+      { vm_id: target.vm_id, generation: target.generation },
+    );
     const file = join(dir, "first");
     await writeFile(file, "", { mode: 0o600 });
     const first = await runSsh(

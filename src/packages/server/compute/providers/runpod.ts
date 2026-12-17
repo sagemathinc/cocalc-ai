@@ -240,7 +240,7 @@ export const runpodComputeProviderAdapter: ManagedComputeProviderAdapter = {
   // The pod: the machine from the catalog, the /home network volume, and
   // the container bootstrap as its entrypoint (instead of the VM bootstrap
   // in the generic spec, which needs systemd).
-  resolveSpec: async (vm, managed, _pricingModel, volume) => {
+  resolveSpec: async (vm, managed, _pricingModel, volume, bootstrap) => {
     // without a volume only if created with a temporary /home (also
     // checked by assertManagedVmHomeKnown before every start)
     if (!volume && vm.metadata?.temporary_home !== true) {
@@ -267,6 +267,7 @@ export const runpodComputeProviderAdapter: ManagedComputeProviderAdapter = {
       encodedKeys: managedVmAuthorizedKeysBase64(vm),
       bootstrapRevision: vm.bootstrap_revision,
       homeVolume: homeVolumeId != null,
+      hostKey: bootstrap?.hostKey,
     });
     return {
       ...managed,
@@ -281,6 +282,8 @@ export const runpodComputeProviderAdapter: ManagedComputeProviderAdapter = {
       },
     };
   },
+  // the pod's entrypoint (runtimeFor keeps none of it)
+  carriesInstanceHostKey: true,
   runtimeMetadata: () => ({}),
   // (used only by the generic VM bootstrap, which a pod does not run)
   bootstrapSshKeysScript: managedVmSshKeysBootstrapScript,
