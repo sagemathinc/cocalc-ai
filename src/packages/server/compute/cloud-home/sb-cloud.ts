@@ -366,7 +366,11 @@ export function quiesceUserCommand(controllerPublicKey: string): string {
     throw new Error("invalid controller SSH public key");
   }
   const encoded = Buffer.from(`${key}\n`).toString("base64");
-  const others = `ps -o pid=,sid= -u "$(id -u)" | awk -v s="$(ps -o sid= -p $$ | tr -d ' ')" '$2 != s {print $1}'`;
+  // every process of the user except this shell's own session and its
+  // ancestors: the per-connection sshd process runs as the user in another
+  // session, and killing it would cut the hub's own connection
+  const ancestors = `a=" "; p=$$; while [ -n "$p" ] && [ "$p" -gt 1 ]; do a="$a$p "; p=$(ps -o ppid= -p "$p" | tr -d ' '); done`;
+  const others = `ps -o pid=,sid= -u "$(id -u)" | awk -v s="$(ps -o sid= -p $$ | tr -d ' ')" -v a="$a" '$2 != s && index(a, " " $1 " ") == 0 {print $1}'`;
   return [
     "set -e",
     `t=$(mktemp)`,
@@ -375,6 +379,7 @@ export function quiesceUserCommand(controllerPublicKey: string): string {
     `sudo -n install -m 0644 -o root -g root "$t" /etc/ssh/authorized_keys.d/user`,
     `rm -f "$t"`,
     "set +e",
+    ancestors,
     `${others} | xargs -r kill -TERM 2>/dev/null`,
     `for i in 1 2 3 4 5 6 7 8 9 10; do test -z "$(${others})" && break; sleep 1; done`,
     `${others} | xargs -r kill -KILL 2>/dev/null`,

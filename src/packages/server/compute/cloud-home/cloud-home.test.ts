@@ -420,8 +420,12 @@ describe("quiescing the VM's user before the final save", () => {
       cmd.indexOf("kill -TERM"),
     );
     expect(cmd).toContain("kill -KILL");
-    // this session (the hub's) is spared
+    // this session (the hub's) is spared, and so are this shell's
+    // ancestors: the per-connection sshd runs as the user in another session
     expect(cmd).toContain("$2 != s");
+    expect(cmd).toContain('index(a, " " $1 " ") == 0');
+    expect(cmd.indexOf('a=" "; p=$$')).toBeGreaterThan(-1);
+    expect(cmd.indexOf('a=" "; p=$$')).toBeLessThan(cmd.indexOf("kill -TERM"));
     for (const bad of ["", "ssh-ed25519 AAAA'; rm -rf /", "not a key"]) {
       expect(() => quiesceUserCommand(bad)).toThrow(/invalid/);
     }
