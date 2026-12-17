@@ -131,14 +131,12 @@ function MembershipSettingsContent() {
     useState<string>("site-license");
   const [siteLicenseRefreshToken, setSiteLicenseRefreshToken] =
     useState<number>(0);
-  const impersonation = useTypedRedux("account", "impersonation");
   const offers = useMemo(
     () => summarizeClaimableOffers(claimablePackages),
     [claimablePackages],
   );
-  // Unsolicited offers stay hidden while an admin impersonates, like the app
-  // banners; the manual button below still opens the full dialog.
-  const hasOffers = impersonation == null && offers.count > 0;
+  // Shown while impersonating too: an admin must see what the user sees.
+  const hasOffers = offers.count > 0;
   // The inline panel reloads whenever the page data does, including after a
   // claim or request made from an app banner (cocalc:membership-changed).
   const siteLicensePanelRefreshToken = siteLicenseRefreshToken + dataVersion;
