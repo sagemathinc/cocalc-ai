@@ -354,7 +354,13 @@ export const CHECKPOINT_BEING_WRITTEN_COMMAND = `test -e "$HOME/${CHECKPOINT_LOC
  *   user or project can log in again;
  * - then every process of the user outside this SSH session (kernels,
  *   terminals, servers, other SSH sessions) is stopped: TERM, then KILL
- *   after 10 s.
+ *   after 10 s;
+ * - exits 0 only when a final listing of the user's processes succeeded
+ *   and found none left (zombies aside). Any listing that fails, or a
+ *   process still running after KILL, makes it exit non-zero with a short
+ *   message on stderr; if this session's ancestors can't be determined,
+ *   nothing is signalled.
+ * POSIX sh; signals go through the external kill (via env).
  * Processes the user started as root (sudo) are not covered. */
 export function quiesceUserCommand(controllerPublicKey: string): string {
   const key = `${controllerPublicKey ?? ""}`.trim();
@@ -366,11 +372,6 @@ export function quiesceUserCommand(controllerPublicKey: string): string {
     throw new Error("invalid controller SSH public key");
   }
   const encoded = Buffer.from(`${key}\n`).toString("base64");
-  // every process of the user except this shell's own session and its
-  // ancestors: the per-connection sshd process runs as the user in another
-  // session, and killing it would cut the hub's own connection
-  const ancestors = `a=" "; p=$$; while [ -n "$p" ] && [ "$p" -gt 1 ]; do a="$a$p "; p=$(ps -o ppid= -p "$p" | tr -d ' '); done`;
-  const others = `ps -o pid=,sid= -u "$(id -u)" | awk -v s="$(ps -o sid= -p $$ | tr -d ' ')" -v a="$a" '$2 != s && index(a, " " $1 " ") == 0 {print $1}'`;
   return [
     "set -e",
     `t=$(mktemp)`,
@@ -379,10 +380,41 @@ export function quiesceUserCommand(controllerPublicKey: string): string {
     `sudo -n install -m 0644 -o root -g root "$t" /etc/ssh/authorized_keys.d/user`,
     `rm -f "$t"`,
     "set +e",
-    ancestors,
-    `${others} | xargs -r kill -TERM 2>/dev/null`,
-    `for i in 1 2 3 4 5 6 7 8 9 10; do test -z "$(${others})" && break; sleep 1; done`,
-    `${others} | xargs -r kill -KILL 2>/dev/null`,
+    `fail() { echo "quiesce: $1" >&2; exit 1; }`,
+    `num() { case "$1" in ''|*[!0-9]*) return 1;; esac; }`,
+    `u=$(id -u) && num "$u" || fail "could not determine the user"`,
+    // this shell's session and its ancestors are never signalled: the
+    // per-connection sshd process runs as the user in another session, and
+    // killing it would cut the hub's own connection
+    `s=$(ps -o sid= -p $$) || fail "could not determine this session"`,
+    `s=$(printf %s "$s" | tr -d ' ') && num "$s" || fail "could not determine this session"`,
+    `a=" "; p=$$; n=0`,
+    `while [ "$p" -gt 1 ]; do`,
+    `  n=$((n + 1)); [ "$n" -le 256 ] || fail "could not determine this session's ancestors"`,
+    `  a="$a$p "`,
+    `  q=$(ps -o ppid= -p "$p") || fail "could not determine this session's ancestors"`,
+    `  p=$(printf %s "$q" | tr -d ' ') && num "$p" || fail "could not determine this session's ancestors"`,
+    `done`,
+    // sets $others to the eligible pids (one per line); non-zero unless the
+    // listing succeeded and parsed. Zombies can't write and are skipped.
+    `list() {`,
+    `  out=$(ps -o pid=,sid=,stat= -u "$u") || return 1`,
+    `  others=$(printf '%s\\n' "$out" | awk -v s="$s" -v a="$a" 'NF == 0 {next} NF != 3 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ {bad = 1; next} $2 != s && index(a, " " $1 " ") == 0 && $3 !~ /^Z/ {print $1} END {exit bad ? 2 : 0}') || return 1`,
+    `}`,
+    `list || fail "could not list the user's processes"`,
+    `if [ -n "$others" ]; then env kill -TERM $others 2>/dev/null; fi`,
+    `for i in 1 2 3 4 5 6 7 8 9 10; do`,
+    `  list || fail "could not list the user's processes"`,
+    `  [ -z "$others" ] && break`,
+    `  sleep 1`,
+    `done`,
+    `if [ -n "$others" ]; then env kill -KILL $others 2>/dev/null; fi`,
+    `for i in 1 2 3 4 5; do`,
+    `  list || fail "could not list the user's processes"`,
+    `  [ -z "$others" ] && break`,
+    `  sleep 1`,
+    `done`,
+    `if [ -n "$others" ]; then fail "$(printf '%s\\n' "$others" | wc -l | tr -d ' ') user process(es) still running"; fi`,
     "exit 0",
   ].join("\n");
 }
