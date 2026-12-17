@@ -58,12 +58,22 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
    - Tests run the real program against `/dev/shm`: a pre-created directory owned by another user, a symlinked top or role directory, a wrong mode, and a non-tmpfs parent are all refused.
    - Why not `/run`: on RunPod pods `/run` is part of the container's overlayfs root disk, and the unprivileged container can't mount a tmpfs. `/dev/shm` is tmpfs there (checked Dec 16, 2026 on the pinned PyTorch image). The same path and check are used on Hyperstack.
    - Stop removes the directory before the server is deleted.
-3. Install `sb-cloud`, pinned by sha256 from the release manifest (#1006), served from the hub's software base like reflect.
+3. Install `sb-cloud`, pinned by sha256 (see "Installing sb-cloud" below): the hub sends its binary over the pinned SSH connection, and the VM checks the sha256 again before moving it into place.
 4. Run `sb-cloud pull --to /home/user --progress --json` as `user` with `HOME=/var/lib/sb-cloud` and `SBCLOUD_NO_KEY_CACHE=1`, `home` first. Progress lines go to VM status: "Restoring /home: 3.1 of 30 GB, 170 MB/s".
 5. Only after `home` is restored is the VM "ready": the project SSH entry is enabled and kernels may start.
    - If the pull fails, the VM must not become ready with an empty /home. The failed restore is recorded and counted on the home volume and is not retried on the same server; the VM is stopped (its server is deleted, so it isn't billed) with the reason, and the owner is notified. The VM list says "Restoring /home failed (N×), so the VM was stopped. Start it to retry."; a start clears the failure and retries the restore.
    - **No HEAD generation on the hub:** a volume that was initialized before but has no `head_generation` (e.g. a first push committed in R2 whose record was lost) asks R2 for its HEAD (`sb-cloud status --json`) instead of starting empty. A HEAD is pulled; an explicit "no HEAD" starts empty; anything else fails the restore.
 6. `ckpt` restores in the background, into a staging directory (~/.ckpt-restoring), which is renamed to ~/ckpt only when its pull exits 0. Until then ~/ckpt doesn't exist, and the UI says "checkpoints restoring". This way a trainer can't write into, or rotate away, a half-restored tree.
+
+**Installing sb-cloud** (`server/compute/cloud-home/lifecycle.ts`):
+
+- The hub's binary is `COCALC_SB_CLOUD_BINARY`, or `<data>/sb-cloud/sb-cloud`. The hub sends it to a VM only if its sha256 is the pinned one; otherwise nothing is installed, the VM's start fails (the restore of /home fails, so the VM is stopped) and the error names the path, both hashes and the site setting. A binary replaced on the hub's disk is therefore never sent to VMs, which hold R2 credentials and volume passwords, without an admin's explicit pin. The hash is cached by path, size and mtime.
+- **Current pin** (`SB_CLOUD_SHA256` in `lifecycle.ts`): `5112683665b4418ceee3ee0935cb3ef06fadf04d08e94a9f8baa15ecfb0a636c`, the static (musl) build of sagebrush-agent main `2a7cff2` (`cloud/`), built 2026-12-16.
+- **Updating it:**
+  1. Get the new binary from its release and check its sha256 (`sha256sum sb-cloud`) against the release's published sha256.
+  2. Either set the site setting `managed_vm_home_sb_cloud_sha256` (Admin, Backups & Storage, Cloudflare R2) to that sha256 and install the binary at the path above, in either order: starts fail until both match. Or, for a release of CoCalc, change `SB_CLOUD_SHA256` and this paragraph, and clear the site setting.
+  3. Start a cloud /home VM and check that /home is restored.
+- An empty setting means the pin in the code; a setting that isn't 64 hex digits is an error, never ignored.
 
 **Safety rules (gpu3, Dec 15):**
 

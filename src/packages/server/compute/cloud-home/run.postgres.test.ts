@@ -51,6 +51,15 @@ jest.mock("./config", () => ({
     bucket: "vm-home",
   }),
 }));
+// the test's stand-in sb-cloud binary ("#!/bin/sh\n", below) is the pinned one
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: async () => ({
+    managed_vm_home_sb_cloud_sha256: require("node:crypto")
+      .createHash("sha256")
+      .update("#!/bin/sh\n")
+      .digest("hex"),
+  }),
+}));
 
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
