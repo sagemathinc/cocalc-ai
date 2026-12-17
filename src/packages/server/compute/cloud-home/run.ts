@@ -406,7 +406,8 @@ export async function pushCloudVolume(
       base_generation: base,
       head_snapshot: push.head!.snapshot!,
       head_generation: push.head!.generation!,
-      bytes_added: push.bytes ?? 0,
+      // the new data the save added (not the bytes it read or sent)
+      bytes_added: push.added ?? 0,
       duration_ms: ms,
     });
     switch (recorded) {

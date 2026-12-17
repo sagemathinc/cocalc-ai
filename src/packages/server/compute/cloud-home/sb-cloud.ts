@@ -158,7 +158,12 @@ export function finishCkptRestoreCommand(): string {
 }
 
 export type SbCloudOutcome =
-  | { kind: "ok"; head?: { generation?: number; snapshot?: string } }
+  | {
+      kind: "ok";
+      head?: { generation?: number; snapshot?: string };
+      /** a push's new data, from its --json summary (data_added) */
+      added?: number;
+    }
   | { kind: "stale"; found?: { generation?: number; snapshot?: string } }
   | { kind: "head-problem" }
   | { kind: "credentials-expired" }
@@ -186,9 +191,13 @@ export function classifySbCloudResult(result: {
     json.head.generation >= 0
       ? { generation: json.head.generation, snapshot: json.head.snapshot }
       : undefined;
+  // a push's summary: only the one number, and only if well-formed
+  const dataAdded = json?.summary?.data_added;
+  const added =
+    Number.isSafeInteger(dataAdded) && dataAdded >= 0 ? dataAdded : undefined;
   switch (result.exit_code) {
     case SB_CLOUD_EXIT.ok:
-      return { kind: "ok", head };
+      return added == null ? { kind: "ok", head } : { kind: "ok", head, added };
     case SB_CLOUD_EXIT.stale:
       return { kind: "stale", found: head };
     case SB_CLOUD_EXIT.headProblem:

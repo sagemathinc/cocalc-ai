@@ -81,6 +81,31 @@ describe("sb-cloud commands on a VM", () => {
     ).toThrow("invalid sb-cloud volume name");
   });
 
+  it("takes a push's new data from its summary, never the bytes it read", () => {
+    const head =
+      '"head":{"generation":9,"snapshot":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}';
+    const added = (summary: string) =>
+      (
+        classifySbCloudResult({
+          exit_code: 0,
+          stdout: `{${head},"summary":${summary}}`,
+          stderr: "",
+        }) as { added?: number }
+      ).added;
+    expect(added('{"data_added":1234,"total_bytes_processed":50000000}')).toBe(
+      1234,
+    );
+    expect(added('{"data_added":0,"total_bytes_processed":50000000}')).toBe(0);
+    for (const bad of [
+      '{"data_added":-1}',
+      '{"data_added":"7"}',
+      '{"data_added":1.5}',
+      "{}",
+    ]) {
+      expect(added(bad)).toBeUndefined();
+    }
+  });
+
   it("reads results by exit code and confirms a commit by its HEAD", () => {
     const ok = classifySbCloudResult({
       exit_code: 0,
