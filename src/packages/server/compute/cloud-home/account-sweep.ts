@@ -21,9 +21,12 @@
 //   across rehomes; once the deletion removed the directory entry, the bay
 //   this bay's row names, then every bay. Only the authoritative home bay's
 //   deleted=true counts (remoteAccountDeleted); anything ambiguous is
-//   retried, never shredded. An account homed elsewhere is
-//   asked about at most hourly, so this can take up to an hour (plus the
-//   sweep's bounded batch) after the deletion.
+//   retried, never shredded. An account homed elsewhere is asked about at
+//   most hourly. The owners homed elsewhere are visited in account id
+//   order from a rotating cursor, REMOTE_ACCOUNT_CHECKS_PER_SWEEP checks a
+//   minute, so every one is reached in turn: with N such owners on this
+//   bay, a deletion is noticed within max(1 h, N / 50 minutes) (3000
+//   owners: an hour; 6000: two), plus a minute.
 
 import getLogger from "@cocalc/backend/logger";
 import getPool, { type PoolClient } from "@cocalc/database/pool";
@@ -190,55 +193,117 @@ export const REMOTE_ACCOUNT_RETRY_MS = 15 * 60_000;
 export const REMOTE_ACCOUNT_CHECKS_PER_SWEEP = 50;
 /** how many rehomes a check follows */
 const MAX_HOPS = 4;
-/** at most this many bays are asked about an account the directory lacks */
-const MAX_BAYS = 32;
+/** at most this many bays are asked about an account the directory lacks
+ * (in pages of BAY_PAGE, concurrently within a page) */
+const MAX_BAYS = 256;
+const BAY_PAGE = 8;
+/** owners homed elsewhere read per page of the rotating cursor */
+export const REMOTE_ACCOUNT_PAGE = 500;
+/** owners examined per sweep at most (most are not due yet) */
+const MAX_EXAMINED_PER_SWEEP = 20_000;
 /** account_id -> when it may be asked about again */
 const nextRemoteCheck = new Map<string, number>();
+/** the last owner (homed elsewhere) examined: the next sweep goes on after
+ * it, and wraps around at the end */
+let remoteCursor = "";
 
 export function resetDeletedAccountSweepForTests(): void {
   nextRemoteCheck.clear();
+  remoteCursor = "";
 }
 
-/** Owners of a live VM or a not yet deleted volume on this bay: the ones
- * this bay's accounts row says are deleted, and (multibay) the ones homed
- * elsewhere or without a row here, with the home bay the row names. */
-async function sweepCandidates(): Promise<{
-  deleted: string[];
-  remote: { account_id: string; home_bay_id: string | null }[];
-}> {
-  const bay = getConfiguredBayId();
-  const { rows } = await getPool().query<{
-    account_id: string;
-    deleted: boolean | null;
-    has_row: boolean;
-    home_bay_id: string | null;
-  }>(
-    `SELECT o.owner_account_id AS account_id, a.deleted,
-            (a.account_id IS NOT NULL) AS has_row,
-            NULLIF(BTRIM(a.home_bay_id), '') AS home_bay_id
-       FROM (SELECT owner_account_id FROM compute_cloud_volumes
+const OWNERS_SQL = `(SELECT owner_account_id FROM compute_cloud_volumes
               WHERE state <> 'deleting' AND owner_account_id IS NOT NULL
              UNION
              SELECT owner_account_id FROM compute_vms
               WHERE owning_bay_id=$1 AND deleted_at IS NULL
                 AND desired_state <> 'deleted' AND owner_account_id IS NOT NULL
-                AND ${COMPUTE_VM_V2_SQL}) o
-       LEFT JOIN accounts a ON a.account_id=o.owner_account_id
+                AND ${COMPUTE_VM_V2_SQL})`;
+
+/** Owners of a live VM or a not yet deleted volume on this bay whose
+ * accounts row here says deleted. */
+async function locallyDeletedOwners(): Promise<string[]> {
+  const { rows } = await getPool().query<{ account_id: string }>(
+    `SELECT o.owner_account_id AS account_id
+       FROM ${OWNERS_SQL} o
+       JOIN accounts a ON a.account_id=o.owner_account_id
       WHERE a.deleted IS TRUE
-         OR ($2::boolean AND (a.account_id IS NULL
-             OR COALESCE(NULLIF(BTRIM(a.home_bay_id), ''), $1) <> $1))
-      LIMIT 5000`,
-    [bay, isMultiBayCluster()],
+      ORDER BY 1 LIMIT 1000`,
+    [getConfiguredBayId()],
   );
-  return {
-    deleted: rows.filter((r) => r.deleted === true).map((r) => r.account_id),
-    remote: rows
-      .filter((r) => r.deleted !== true)
-      .map((r) => ({
-        account_id: r.account_id,
-        home_bay_id: r.has_row ? r.home_bay_id : null,
-      })),
-  };
+  return rows.map((r) => r.account_id);
+}
+
+/** (multibay) The next page of owners homed elsewhere or without a row
+ * here, in account id order after `after`, with the home bay the row
+ * names. */
+async function remoteOwnersAfter(
+  after: string,
+  limit: number,
+): Promise<{ account_id: string; home_bay_id: string | null }[]> {
+  if (!isMultiBayCluster()) return [];
+  const bay = getConfiguredBayId();
+  const { rows } = await getPool().query<{
+    account_id: string;
+    has_row: boolean;
+    home_bay_id: string | null;
+  }>(
+    `SELECT o.owner_account_id AS account_id,
+            (a.account_id IS NOT NULL) AS has_row,
+            NULLIF(BTRIM(a.home_bay_id), '') AS home_bay_id
+       FROM ${OWNERS_SQL} o
+       LEFT JOIN accounts a ON a.account_id=o.owner_account_id
+      WHERE a.deleted IS NOT TRUE
+        AND (a.account_id IS NULL
+             OR COALESCE(NULLIF(BTRIM(a.home_bay_id), ''), $1) <> $1)
+        AND o.owner_account_id::text COLLATE "C" > $2
+      ORDER BY o.owner_account_id::text COLLATE "C"
+      LIMIT $3`,
+    [bay, after, limit],
+  );
+  return rows.map((r) => ({
+    account_id: r.account_id,
+    home_bay_id: r.has_row ? r.home_bay_id : null,
+  }));
+}
+
+/** The owners homed elsewhere to check now: from the cursor on, in account
+ * id order, skipping those not due, wrapping around at the end at most once
+ * (back to where it started). The cursor moves past every owner examined,
+ * so each is reached in turn whatever the order of the due times. */
+async function nextRemoteOwners(
+  checksPerSweep: number,
+  pageSize: number,
+  now: number,
+): Promise<{ account_id: string; home_bay_id: string | null }[]> {
+  const start = remoteCursor;
+  const picked: { account_id: string; home_bay_id: string | null }[] = [];
+  let cursor = start;
+  let wrapped = false;
+  let examined = 0;
+  outer: while (
+    picked.length < checksPerSweep &&
+    examined < MAX_EXAMINED_PER_SWEEP
+  ) {
+    const page = await remoteOwnersAfter(cursor, pageSize);
+    for (const owner of page) {
+      // past the start again: every owner was examined once
+      if (wrapped && owner.account_id > start) break outer;
+      examined += 1;
+      cursor = owner.account_id;
+      if ((nextRemoteCheck.get(owner.account_id) ?? 0) > now) continue;
+      picked.push(owner);
+      if (picked.length >= checksPerSweep) break outer;
+    }
+    if (page.length < pageSize) {
+      // the end of the list: from the beginning, once (if not there yet)
+      cursor = "";
+      if (wrapped || start === "") break;
+      wrapped = true;
+    }
+  }
+  remoteCursor = cursor;
+  return picked;
 }
 
 /** Whether an account homed elsewhere is deleted. Only the account's
@@ -302,8 +367,13 @@ async function remoteAccountDeleted(
   }
   const fromLocal = await follow(localHome);
   if (fromLocal !== "none") return fromLocal === "deleted";
-  for (const bay of (await deps.bays()).slice(0, MAX_BAYS)) {
-    if (!asked.has(bay)) await ask(bay);
+  // every bay, in pages: a claim may be on any of them
+  const all = [...new Set(await deps.bays())].filter((b) => !asked.has(b));
+  if (all.length > MAX_BAYS) {
+    throw Error(`more than ${MAX_BAYS} bays to ask; not deciding`);
+  }
+  for (let i = 0; i < all.length; i += BAY_PAGE) {
+    await Promise.all(all.slice(i, i + BAY_PAGE).map((bay) => ask(bay)));
   }
   const claims = [...answers].filter(
     ([bay, state]) => `${state.home_bay_id ?? ""}`.trim() === bay,
@@ -318,19 +388,19 @@ async function remoteAccountDeleted(
  * accounts whose resources it deleted. */
 export async function sweepDeletedAccountCompute(
   deps: DeletedAccountSweepDeps = defaultDeps,
+  {
+    checksPerSweep = REMOTE_ACCOUNT_CHECKS_PER_SWEEP,
+    pageSize = REMOTE_ACCOUNT_PAGE,
+    now = Date.now(),
+  }: { checksPerSweep?: number; pageSize?: number; now?: number } = {},
 ): Promise<string[]> {
-  const { deleted, remote } = await sweepCandidates();
-  const now = Date.now();
-  // forget accounts that no longer have anything here
-  const current = new Set(remote.map((r) => r.account_id));
-  for (const account_id of nextRemoteCheck.keys()) {
-    if (!current.has(account_id)) nextRemoteCheck.delete(account_id);
+  const deleted = await locallyDeletedOwners();
+  // what is due anyway needn't be remembered (bounded memory)
+  for (const [account_id, at] of nextRemoteCheck) {
+    if (at <= now) nextRemoteCheck.delete(account_id);
   }
-  let checks = 0;
+  const remote = await nextRemoteOwners(checksPerSweep, pageSize, now);
   for (const { account_id, home_bay_id } of remote) {
-    if (checks >= REMOTE_ACCOUNT_CHECKS_PER_SWEEP) break;
-    if ((nextRemoteCheck.get(account_id) ?? 0) > now) continue;
-    checks += 1;
     try {
       if (await remoteAccountDeleted(account_id, home_bay_id, deps)) {
         deleted.push(account_id);

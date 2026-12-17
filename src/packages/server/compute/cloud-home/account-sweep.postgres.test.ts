@@ -41,6 +41,7 @@ import {
   resetDeletedAccountSweepForTests,
   sweepDeletedAccountCompute,
   REMOTE_ACCOUNT_CHECKS_PER_SWEEP,
+  REMOTE_ACCOUNT_RECHECK_MS,
   type DeletedAccountSweepDeps,
 } from "./account-sweep";
 import { shredAccountCloudVolumes } from "./deletion";
@@ -438,6 +439,66 @@ describePostgres(
       for (const v of volumes) {
         expect((await volumeRow(v)).password_encrypted).toBe("enc");
       }
+    });
+
+    test("every owner homed elsewhere is reached in turn, cycle after cycle (no starved tail)", async () => {
+      mockMulti = true;
+      const owners: string[] = [];
+      // 3 pages of 10 owners each, plus some: more than a sweep checks
+      for (let i = 0; i < 37; i++) {
+        const a = await account({ home: "bay-1" });
+        await volume(a, null);
+        owners.push(a);
+      }
+      const asked = new Map<string, number>();
+      const deps: DeletedAccountSweepDeps = {
+        directoryHome: async () => "bay-1",
+        bays: async () => ["bay-0", "bay-1"],
+        askBay: async (_bay, id) => {
+          asked.set(id, (asked.get(id) ?? 0) + 1);
+          return { deleted: false, home_bay_id: "bay-1" };
+        },
+      };
+      const opts = { checksPerSweep: 5, pageSize: 10 };
+      let now = Date.now();
+      // one cycle: ceil(37 / 5) = 8 sweeps reach every owner exactly once
+      for (let i = 0; i < 8; i++) {
+        await sweepDeletedAccountCompute(deps, { ...opts, now });
+        now += 60_000;
+      }
+      expect(asked.size).toBe(37);
+      expect([...asked.values()].every((n) => n === 1)).toBe(true);
+      // nobody is due again within the hour: later sweeps ask nobody
+      asked.clear();
+      await sweepDeletedAccountCompute(deps, { ...opts, now });
+      expect(asked.size).toBe(0);
+      // the next cycles, after the recheck time: everyone again, each once
+      // per cycle (the cursor keeps rotating)
+      for (let cycle = 0; cycle < 2; cycle++) {
+        now += REMOTE_ACCOUNT_RECHECK_MS;
+        asked.clear();
+        for (let i = 0; i < 8; i++) {
+          await sweepDeletedAccountCompute(deps, { ...opts, now });
+          now += 60_000;
+        }
+        expect(asked.size).toBe(37);
+        expect([...asked.values()].every((n) => n === 1)).toBe(true);
+      }
+      // and an owner deleted at its home is found within one cycle
+      const gone = owners[23];
+      deps.askBay = async (_bay, id) => ({
+        deleted: id === gone,
+        home_bay_id: "bay-1",
+      });
+      now += REMOTE_ACCOUNT_RECHECK_MS;
+      const found: string[] = [];
+      for (let i = 0; i < 8; i++) {
+        found.push(
+          ...(await sweepDeletedAccountCompute(deps, { ...opts, now })),
+        );
+        now += 60_000;
+      }
+      expect(found).toEqual([gone]);
     });
 
     test("remote checks per sweep are bounded, and single-bay sites ask nobody", async () => {
