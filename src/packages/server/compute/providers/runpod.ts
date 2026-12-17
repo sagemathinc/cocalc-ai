@@ -34,6 +34,7 @@ import { managedContainerVmBootstrapScript } from "./container-bootstrap";
 import {
   findRunpodMachine,
   getRunpodComputeSettings,
+  loadRunpodMachines,
   RUNPOD_CONTAINER_DISK_GB,
   type RunpodMachine,
 } from "./runpod-catalog";
@@ -69,20 +70,57 @@ async function context(_region?: string) {
   return { config, creds };
 }
 
-/** The managed VM cloud, with RunPod's no-capacity answer classified so the
- * worker leaves the VM stopped with a clear error. */
+// RunPod's refusals of a pod create that mean "none of this machine here
+// now", beyond the ones the client knows (isRunpodNoCapacityError), e.g.
+// "This machine is not available" or "requested GPU type is unavailable".
+const NOT_AVAILABLE_RE =
+  /\b(gpu|gpus|machine|machines|instance|instances|pod|host|hosts|data ?center|resources?)\b[^.]{0,60}\b(is |are )?(currently |no longer )?(not available|unavailable)\b/i;
+
+/** A pod create refused because there is no capacity for it now. */
+export function isRunpodCapacityRefusal(err: unknown): boolean {
+  if (isRunpodNoCapacityError(err)) return true;
+  const status = (err as any)?.status;
+  if (status != null && status !== 400 && status !== 409) return false;
+  return NOT_AVAILABLE_RE.test(
+    `${(err as any)?.detail ?? (err as any)?.message ?? err ?? ""}`,
+  );
+}
+
+/** The managed VM cloud, with a live stock check before a create and
+ * RunPod's no-capacity answers classified, so the worker leaves the VM
+ * stopped with a clear reason instead of retrying. */
 export class RunpodComputeCloud extends RunpodManagedVmCloud {
   async createHost(
     spec: HostSpec,
     creds: RunpodManagedVmCreds,
   ): Promise<HostRuntime> {
+    const machineType = `${spec.metadata?.machine_type ?? ""}`;
+    // stock read now, not from the catalog cache the user chose from
+    const machine = await findRunpodMachine(machineType, spec.region, {
+      fresh: true,
+    }).catch(() => undefined);
+    if (machine && !machine.in_stock) {
+      throw new ComputeCapacityError(
+        machineType,
+        spec.region,
+        undefined,
+        "runpod",
+        "RunPod reports none available",
+      );
+    }
     try {
       return await super.createHost(spec, creds);
     } catch (err) {
-      if (isRunpodNoCapacityError(err)) {
+      if (isRunpodCapacityRefusal(err)) {
         throw new ComputeCapacityError(
-          `${spec.metadata?.machine_type ?? ""}`,
+          machineType,
           spec.region,
+          undefined,
+          "runpod",
+          `${(err as any)?.detail ?? (err as any)?.message ?? err}`.slice(
+            0,
+            200,
+          ),
         );
       }
       throw err;
@@ -375,6 +413,19 @@ export const runpodComputeProviderAdapter: ManagedComputeProviderAdapter = {
     // A stopped RunPod VM has no pod to detach from.
     detachFromStoppedVm: async () => {},
   },
+
+  listStockMachines: async () =>
+    (await loadRunpodMachines())?.map((m) => ({
+      provider: "runpod" as const,
+      region: m.region,
+      machine_type: m.name,
+      cpu: m.cpu,
+      ram_gb: m.ram_gb,
+      gpu_type: m.gpu_type,
+      gpu_count: m.gpu_count,
+      gpu_memory_gb: m.gpu_memory_gb,
+      in_stock: m.in_stock,
+    })),
 
   listInventory: listRunpodInventory,
   // Addresses come with pods; volumes are deleted through `volumes`.

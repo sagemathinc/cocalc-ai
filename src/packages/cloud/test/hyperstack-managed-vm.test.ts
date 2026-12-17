@@ -173,7 +173,9 @@ import {
   HYPERSTACK_MANAGED_VM_DELETE_WAIT_MS,
   HYPERSTACK_MANAGED_VM_START_WAIT_MS,
   HYPERSTACK_MANAGED_VOLUME_WAIT_MS,
+  HyperstackInstanceFailedError,
   HyperstackManagedVmCloud,
+  hyperstackInstanceIsUnusable,
   hyperstackManagedRemoteInstance,
   hyperstackManagedStatus,
   inertSshPublicKey,
@@ -379,6 +381,54 @@ describe("createHost", () => {
     expect(mockState.calls).toEqual([]);
   });
 
+  it.each(["ERROR", "FAILED", "DELETING"])(
+    "never adopts a same-named VM in %s: deletes it, then creates a fresh one",
+    async (status) => {
+      const failed = addVm(status, {
+        name: "cocalc-vm-0123456789abcdef01234567",
+      });
+      jest.useFakeTimers();
+      const done = cloud.createHost(spec(), creds);
+      // a VM already DELETING is waited for, not deleted again
+      await jest.advanceTimersByTimeAsync(1000);
+      if (status === "DELETING") mockState.vms.delete(failed);
+      await jest.advanceTimersByTimeAsync(10_000);
+      const created = await done;
+      jest.useRealTimers();
+      expect(mockState.vms.has(failed)).toBe(false);
+      expect(created.instance_id).not.toBe(String(failed));
+      expect(mockState.created).toHaveLength(1);
+      expect(mockState.calls.includes(`delete ${failed}`)).toBe(
+        status !== "DELETING",
+      );
+    },
+  );
+
+  it("fails (to be retried) when the failed VM is still being deleted, creating nothing", async () => {
+    mockState.instantDelete = false;
+    addVm("ERROR", { name: "cocalc-vm-0123456789abcdef01234567" });
+    jest.useFakeTimers();
+    const done = cloud.createHost(spec(), creds);
+    const outcome = expect(done).rejects.toThrow("is still being deleted");
+    await jest.advanceTimersByTimeAsync(
+      HYPERSTACK_MANAGED_VM_DELETE_WAIT_MS + 10_000,
+    );
+    await outcome;
+    jest.useRealTimers();
+    expect(mockState.created).toHaveLength(0);
+  });
+
+  it.each([
+    ["ERROR", true],
+    ["FAILED", true],
+    ["DELETING", true],
+    ["ACTIVE", false],
+    ["SHUTOFF", false],
+    ["CREATING", false],
+  ])("hyperstackInstanceIsUnusable(%s) is %p", (status, unusable) => {
+    expect(hyperstackInstanceIsUnusable(status)).toBe(unusable);
+  });
+
   it("(control) a same-named VM in another environment is not adopted", async () => {
     addVm("ACTIVE", {
       name: "cocalc-vm-0123456789abcdef01234567",
@@ -434,11 +484,16 @@ describe("start and stop", () => {
     expect(mockState.calls).toEqual([]);
   });
 
-  it("fails at once for a VM in ERROR", async () => {
+  it("fails at once for a VM in ERROR, with a typed error", async () => {
     const id = addVm("ERROR");
-    await expect(cloud.startHost(runtime(id), creds)).rejects.toThrow(
-      "is in ERROR",
-    );
+    const err = await cloud.startHost(runtime(id), creds).catch((e) => e);
+    expect(err).toBeInstanceOf(HyperstackInstanceFailedError);
+    expect(err).toMatchObject({
+      code: "hyperstack_instance_failed",
+      instance_id: id,
+      status: "ERROR",
+      message: `Hyperstack VM ${id} is in ERROR`,
+    });
   });
 
   it("startHost on a missing VM fails", async () => {

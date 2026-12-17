@@ -79,26 +79,71 @@ export function isHyperstackNoCapacityError(err: unknown): boolean {
   return NO_CAPACITY_RE.test(`${(err as any)?.message ?? err ?? ""}`);
 }
 
-/** The managed VM cloud, plus a stock pre-check and capacity classification
- * at create, so the worker can leave the VM stopped with a clear error. */
+/** A start found the (new) instance in ERROR. Hyperstack says nothing more;
+ * a server that never ran failing like this is in practice no capacity on
+ * the host it was placed on (seen live: NORWAY-1 n3-RTX-A4000x1, "1 in
+ * stock", Dec 2026). */
+export function isHyperstackInstanceFailedError(err: unknown): boolean {
+  return (err as any)?.code === "hyperstack_instance_failed";
+}
+
+/** The managed VM cloud, plus a live stock check before create and
+ * capacity classification at create and start, so the worker leaves the VM
+ * stopped with a clear reason instead of retrying. */
 export class HyperstackComputeCloud extends HyperstackManagedVmCloud {
   async createHost(
     spec: HostSpec,
     creds: HyperstackManagedVmCreds,
   ): Promise<HostRuntime> {
     const flavor = `${spec.metadata?.machine_type ?? ""}`;
-    const machines = await loadHyperstackMachines().catch(() => undefined);
+    // stock read now, not from the catalog cache the user chose from
+    const machines = await loadHyperstackMachines({ fresh: true }).catch(
+      () => undefined,
+    );
     const machine = machines?.find(
       (m) => m.name === flavor && m.region === spec.region,
     );
     if (machine && !machine.in_stock) {
-      throw new ComputeCapacityError(flavor, spec.region);
+      throw new ComputeCapacityError(
+        flavor,
+        spec.region,
+        undefined,
+        "hyperstack",
+        "Hyperstack reports none in stock",
+      );
     }
     try {
       return await super.createHost(spec, creds);
     } catch (err) {
       if (isHyperstackNoCapacityError(err)) {
-        throw new ComputeCapacityError(flavor, spec.region);
+        throw new ComputeCapacityError(
+          flavor,
+          spec.region,
+          undefined,
+          "hyperstack",
+          `${(err as any)?.message ?? err}`.slice(0, 200),
+        );
+      }
+      throw err;
+    }
+  }
+
+  async startHost(
+    runtime: HostRuntime,
+    creds: HyperstackManagedVmCreds,
+  ): Promise<void> {
+    try {
+      await super.startHost(runtime, creds);
+    } catch (err) {
+      if (isHyperstackInstanceFailedError(err)) {
+        // the worker deletes the failed server as part of stopping the VM
+        throw new ComputeCapacityError(
+          `${runtime.metadata?.machine_type ?? ""}`,
+          `${runtime.zone ?? ""}`,
+          undefined,
+          "hyperstack",
+          "the new server went into ERROR",
+        );
       }
       throw err;
     }
@@ -306,6 +351,18 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
       );
     },
   },
+
+  listStockMachines: async () =>
+    (await loadHyperstackMachines())?.map((m) => ({
+      provider: "hyperstack" as const,
+      region: m.region,
+      machine_type: m.name,
+      cpu: m.cpu,
+      ram_gb: m.ram_gb,
+      gpu_type: m.gpu_type,
+      gpu_count: m.gpu_count,
+      in_stock: m.in_stock,
+    })),
 
   listInventory: listHyperstackInventory,
   // Addresses come with instances; volumes are deleted through `volumes`.

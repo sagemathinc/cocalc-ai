@@ -551,7 +551,28 @@ export function CliInstallHint() {
   );
 }
 
+/** A VM error's first sentence in plain words, at most `max` characters:
+ * no "Error:" prefixes, and "could not start after 3 attempts: Error: …"
+ * as "Could not start: …". */
+export function plainErrorSentence(error: string, max = 110): string {
+  let text = `${error ?? ""}`.split("\n")[0].trim();
+  text = text.replace(
+    /^could not start after \d+ attempts:\s*/i,
+    "Could not start: ",
+  );
+  text = text.replace(/(^|: )(?:[A-Za-z]*Error:\s*)+/g, "$1").trim();
+  if (text.length > max) {
+    const cut = text.slice(0, max);
+    const space = cut.lastIndexOf(" ");
+    text = `${(space > max / 2 ? cut.slice(0, space) : cut).replace(/[\s,:;.]+$/, "")}…`;
+  }
+  return text ? text[0].toUpperCase() + text.slice(1) : "";
+}
+
 export function providerErrorSummary(error: string): string {
+  // "no capacity in Hyperstack NORWAY-1 for n3-RTX-A4000x1 right now ..."
+  const capacity = /no capacity in (.+?) for (\S+?) right now/i.exec(error);
+  if (capacity) return `No capacity in ${capacity[1]} for ${capacity[2]}`;
   if (/ZONE_RESOURCE_POOL_EXHAUSTED|not enough resources/i.test(error)) {
     return "Capacity unavailable in this zone";
   }
@@ -566,7 +587,9 @@ export function providerErrorSummary(error: string): string {
   if (/is not offered in|not available in (this|the) region/i.test(error)) {
     return "This machine isn't offered in this region now";
   }
-  return "Provider operation failed";
+  // the reason itself, not a generic "failed" (the full text is one click
+  // away)
+  return plainErrorSentence(error) || "Provider operation failed";
 }
 
 /** The VM's stop deletes the server, keeping only /home. */

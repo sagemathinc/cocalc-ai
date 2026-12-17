@@ -1093,6 +1093,71 @@ export async function stopProviderComputeVm(vm: ComputeVmRow) {
   }
 }
 
+// Statuses of an instance that is gone for good, as provider lists show it.
+const GONE_INSTANCE_STATUS = /^(TERMINATED|DELETED)$/i;
+
+/** The VM's servers still at its provider: by its recorded id, and by its
+ * instance name where the provider lists instances, so a server whose id
+ * was never recorded (a create that failed after making it) is found too.
+ * For a provider whose stops delete the server, any of these after a stop
+ * is a server left behind (still billed). */
+export async function providerComputeInstancesLeft(
+  vm: ComputeVmRow,
+): Promise<RemoteInstance[]> {
+  const adapter = getComputeProviderAdapter(vm.provider);
+  const { creds } = await context(vm.provider, vm.region);
+  const found = new Map<string, RemoteInstance>();
+  if (
+    !providerInstanceIdIsProvisional(vm) &&
+    !providerInstanceNeverCreated(vm)
+  ) {
+    try {
+      const instance = await adapter.cloud.getInstance(runtimeFor(vm), creds);
+      if (instance?.instance_id) found.set(instance.instance_id, instance);
+    } catch (err) {
+      if (!isProviderNotFound(err) && !/not found/i.test(`${err}`)) throw err;
+    }
+  }
+  const name = `${vm.metadata?.provider_instance_name ?? vm.provider_instance_id ?? ""}`;
+  if (name && adapter.cloud.listInstances) {
+    for (const instance of await adapter.cloud.listInstances(creds, {
+      namePrefix: name,
+    })) {
+      if (instance.name === name && instance.instance_id) {
+        found.set(instance.instance_id, instance);
+      }
+    }
+  }
+  return [...found.values()].filter(
+    (instance) => !GONE_INSTANCE_STATUS.test(`${instance.status ?? ""}`),
+  );
+}
+
+/** Delete one server of the VM by its id (one providerComputeInstancesLeft
+ * found), keeping its disks and address, the way the provider's stops
+ * delete it. */
+export async function deleteProviderComputeInstanceLeft(
+  vm: ComputeVmRow,
+  instance: Pick<RemoteInstance, "instance_id">,
+): Promise<void> {
+  const adapter = getComputeProviderAdapter(vm.provider);
+  if (!adapter.deleteInstanceOnly) {
+    throw new Error(
+      `${adapter.capabilities.label} can't delete a server it left behind`,
+    );
+  }
+  const { creds } = await context(vm.provider, vm.region);
+  const runtime = runtimeFor(vm);
+  await adapter.deleteInstanceOnly(
+    {
+      ...runtime,
+      instance_id: instance.instance_id,
+      metadata: { ...(runtime.metadata ?? {}), provisional_instance_id: false },
+    },
+    creds,
+  );
+}
+
 /** Delete the boot disk of a VM whose stop must not keep it
  * (stopDeletesKeptBootDisk), after its instance is deleted: by its recorded
  * id and by its name. Throws unless the disk is gone. */

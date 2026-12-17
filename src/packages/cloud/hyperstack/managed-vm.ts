@@ -168,6 +168,34 @@ export function hyperstackManagedStatus(
   }
 }
 
+/** Hyperstack states of an instance that failed for good. */
+export const HYPERSTACK_FAILED_STATES: ReadonlySet<string> = new Set([
+  "ERROR",
+  "FAILED",
+]);
+
+/** A start found the instance failed (ERROR): it never becomes ready.
+ * Hyperstack gives no reason; on a new instance it is usually no capacity
+ * for the flavor on the host it was scheduled to. */
+export class HyperstackInstanceFailedError extends Error {
+  readonly code = "hyperstack_instance_failed";
+  constructor(
+    readonly instance_id: number,
+    readonly status: string,
+  ) {
+    super(`Hyperstack VM ${instance_id} is in ${status}`);
+    this.name = "HyperstackInstanceFailedError";
+  }
+}
+
+/** An instance a create must never adopt: it failed, or it is going away. */
+export function hyperstackInstanceIsUnusable(status: unknown): boolean {
+  const raw = `${status ?? ""}`.toUpperCase();
+  return (
+    HYPERSTACK_FAILED_STATES.has(raw) || raw === "DELETING" || raw === "DELETED"
+  );
+}
+
 function useApiKey(creds: HyperstackManagedVmCreds) {
   if (!creds?.apiKey) throw new Error("Hyperstack API key is not configured");
   setHyperstackConfig({ apiKey: creds.apiKey });
@@ -260,7 +288,9 @@ async function waitForActive(id: number): Promise<VirtualMachine | undefined> {
     if (!vm) throw new Error(`Hyperstack VM ${id} is missing`);
     const status = `${vm.status ?? ""}`.toUpperCase();
     if (status === "ACTIVE") return vm;
-    if (status === "ERROR") throw new Error(`Hyperstack VM ${id} is in ERROR`);
+    if (HYPERSTACK_FAILED_STATES.has(status)) {
+      throw new HyperstackInstanceFailedError(id, status);
+    }
     if (Date.now() >= deadline) return undefined;
     await delay(START_POLL_MS);
   }
@@ -364,13 +394,24 @@ export class HyperstackManagedVmCloud implements CloudProvider {
       creds.prefix,
       region,
     );
-    // Idempotent by name: a retried create adopts the VM it already made.
+    // Idempotent by name: a retried create adopts the VM it already made,
+    // unless that VM failed (ERROR) or is being deleted: it can never become
+    // ready, so adopting it would fail every retry (seen live, Dec 2026). It
+    // is deleted (waited for, bounded; a timeout throws and the worker
+    // retries) and a fresh one created.
     const existing = (await getVirtualMachines()).find(
       (vm) =>
         vm.name === spec.name &&
         `${vm.environment?.name ?? ""}`.toLowerCase() === environment_name,
     );
-    if (existing) {
+    if (existing && hyperstackInstanceIsUnusable(existing.status)) {
+      logger.warn("createHost: deleting a failed VM instead of adopting it", {
+        name: spec.name,
+        id: existing.id,
+        status: existing.status,
+      });
+      await removeInstance(existing.id);
+    } else if (existing) {
       logger.info("createHost: adopting existing VM", {
         name: spec.name,
         id: existing.id,

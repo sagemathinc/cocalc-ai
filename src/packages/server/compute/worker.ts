@@ -119,6 +119,8 @@ import {
   stopDeletesKeptBootDisk,
   stopProviderComputeVm,
   stopOrphanProviderComputeInstance,
+  providerComputeInstancesLeft,
+  deleteProviderComputeInstanceLeft,
 } from "./provider";
 import { isComputeVmV2, isComputeVolumeV2 } from "./contract";
 import {
@@ -126,7 +128,13 @@ import {
   type OldLocationCleanup,
 } from "./cloud-home/vm-move";
 import { getComputeProviderAdapter } from "./providers";
-import { isComputeCapacityError, isComputeQuotaError } from "./providers/types";
+import {
+  isComputeCapacityError,
+  isComputeQuotaError,
+  noCapacityText,
+  type ComputeCapacityError,
+} from "./providers/types";
+import { capacitySuggestionFor } from "./capacity";
 import {
   assertStoppedVmChangeSupported,
   INCOMPLETE_STOP_ERROR,
@@ -1239,6 +1247,16 @@ export async function reconcileComputeProviderInventory() {
           !expectedAddresses.has(providerKey(provider, id)),
       )
     : [];
+  // servers of known VMs that should not be there: left by a stop, or
+  // failed (ERROR); reported (vm orphans), never mutated here: the VM's
+  // own reconcile (enqueued above for a stopped VM) deletes them
+  const lingeringInstances = providerInventory.instances.flatMap((instance) => {
+    const vm = vms.find((vm) =>
+      providerComputeInstanceIsExpected(instance, [vm]),
+    );
+    const reason = vm ? lingeringProviderInstance(vm, instance) : undefined;
+    return vm && reason ? [{ instance, vm, reason }] : [];
+  });
   const observedOrphanIds: string[] = [];
   const reconcileOrphan = async (
     observation: ComputeOrphanObservation,
@@ -1309,6 +1327,25 @@ export async function reconcileComputeProviderInventory() {
             resolved_at: new Date(),
             last_error: null,
           });
+        }
+      },
+    );
+  }
+  for (const { instance, vm, reason } of lingeringInstances) {
+    await reconcileOrphan(
+      {
+        provider: instance.provider,
+        resource_type: "instance",
+        resource_id: instance.instance_id,
+        resource_name: instance.name,
+        region: instance.region,
+        zone: instance.zone,
+        metadata: { status: instance.status, reason, vm_id: vm.id },
+      },
+      COMPUTE_ORPHAN_GRACE_MS,
+      async (row) => {
+        if (row.state === "observed") {
+          await updateComputeOrphan(row.id, { state: "lingering" });
         }
       },
     );
@@ -1440,6 +1477,14 @@ export async function reconcileComputeProviderInventory() {
       { err },
     );
   }
+  if (lingeringInstances.length) {
+    logger.warn("managed compute provider has servers of VMs left behind", {
+      instances: lingeringInstances.map(
+        ({ instance, reason }) =>
+          `${providerKey(instance.provider, instance.instance_id)} ${instance.status ?? ""} (${reason})`,
+      ),
+    });
+  }
   if (orphanInstances.length || orphanDisks.length || orphanAddresses.length) {
     logger.error("managed compute provider inventory has orphan resources", {
       orphan_instances: orphanInstances.map(({ provider, instance_id }) =>
@@ -1483,6 +1528,30 @@ export function providerComputeInstanceIsExpected(
           `${vm.metadata?.provider_instance_name ?? vm.provider_instance_id}` ===
             instance.name)),
   );
+}
+
+/** Why a known VM's server at the provider should not be there, or
+ * undefined: "error_instance" for a server that failed (e.g. Hyperstack
+ * ERROR) of a VM that is not ready; "stopped_vm_instance" for a server of a
+ * stopped VM whose stops delete the server (left by a stop, or deleted but
+ * still listed). Pure. */
+export function lingeringProviderInstance(
+  vm: Pick<ComputeVmRow, "provider" | "state" | "desired_state">,
+  instance: { status?: string },
+): "error_instance" | "stopped_vm_instance" | undefined {
+  const status = `${instance.status ?? ""}`.toUpperCase();
+  if (/^(TERMINATED|DELETED)$/.test(status)) return undefined;
+  if (/^(ERROR|FAILED)$/.test(status) && vm.state !== "ready") {
+    return "error_instance";
+  }
+  if (
+    vm.state === "stopped" &&
+    vm.desired_state === "stopped" &&
+    !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance
+  ) {
+    return "stopped_vm_instance";
+  }
+  return undefined;
 }
 
 /** A VM that is stopped (and meant to be) whose stop deleted the boot disk
@@ -2575,28 +2644,37 @@ async function provision(
     return await provisionOnce(vm, opts);
   } catch (err) {
     // (a ComputeCapacityError never gets here: provisionOnce stops the VM)
-    if (
-      err instanceof RetryableComputeWorkError ||
-      err instanceof ComputeWorkLeaseLostError
-    ) {
-      throw err;
-    }
-    const current = (await getComputeVmById(vm.id)) ?? vm;
-    if (current.desired_state !== "running") throw err;
-    const decision = provisionFailureDecision(
-      current.metadata?.provision_failures,
-      Date.now(),
-    );
-    if (decision.counted) {
-      await setComputeVmProvisionFailures(vm.id, {
-        count: decision.count,
-        last_at: new Date().toISOString(),
-        last_error: `${err}`.slice(0, 500),
-      });
-    }
-    if (!decision.giveUp) throw err;
-    return await stopAfterProvisionFailures(current, err, decision.count);
+    return await countStartFailure(vm, err);
   }
+}
+
+/** A failed provision or provider start: counted (spaced), and after
+ * PROVISION_FAILURE_LIMIT the VM is stopped with the error shown; until
+ * then the error is rethrown (and the work retried). A start of an existing
+ * instance counts too: e.g. one the provider keeps failing to start must
+ * not be retried at reconcile pace forever. */
+async function countStartFailure(vm: ComputeVmRow, err: unknown) {
+  if (
+    err instanceof RetryableComputeWorkError ||
+    err instanceof ComputeWorkLeaseLostError
+  ) {
+    throw err;
+  }
+  const current = (await getComputeVmById(vm.id)) ?? vm;
+  if (current.desired_state !== "running") throw err;
+  const decision = provisionFailureDecision(
+    current.metadata?.provision_failures,
+    Date.now(),
+  );
+  if (decision.counted) {
+    await setComputeVmProvisionFailures(vm.id, {
+      count: decision.count,
+      last_at: new Date().toISOString(),
+      last_error: `${err}`.slice(0, 500),
+    });
+  }
+  if (!decision.giveUp) throw err;
+  return await stopAfterProvisionFailures(current, err, decision.count);
 }
 
 async function stopAfterProvisionFailures(
@@ -2907,34 +2985,69 @@ async function start(vm: ComputeVmRow) {
     if (shouldRecoverSpotCapacityFailure(vm, err)) {
       return await recoverFromSpotCapacityFailure(vm, err);
     }
-    // e.g. a Nebius quota with no room: stopped with the reason, not retried
+    // e.g. a Nebius quota with no room, or a Hyperstack server in ERROR:
+    // stopped with the reason, not retried
     if (isComputeCapacityError(err)) {
       return await stopForNoCapacity(current ?? vm, err);
     }
-    throw err;
+    return await countStartFailure(current ?? vm, err);
   }
 }
 
 /** The user-facing reason a VM could not start for lack of capacity. */
 export function noCapacityMessage(
   vm: Pick<ComputeVmRow, "provider" | "region"> &
-    Partial<Pick<ComputeVmRow, "home_volume_id" | "metadata">>,
+    Partial<Pick<ComputeVmRow, "home_volume_id" | "metadata" | "machine_type">>,
   err: Error,
+  suggestion = "",
 ): string {
-  if (isComputeQuotaError(err)) return `${err.message}.`;
+  if (isComputeQuotaError(err)) {
+    return [`${err.message}.`, suggestion].filter(Boolean).join(" ");
+  }
+  // a typed error from an adapter says it for the VM as recorded (a start
+  // of an existing server may not know its region or machine)
+  const capacity = err as ComputeCapacityError;
+  const reason =
+    isComputeCapacityError(err) && capacity.provider && vm.machine_type
+      ? `${noCapacityText({
+          provider: vm.provider,
+          region: vm.region,
+          machine_type: vm.machine_type,
+        })}${capacity.detail ? ` (${capacity.detail})` : ""}`
+      : err.message;
   const anyMachine =
     effectiveVmCapabilities(vm).stoppedMachineChange ===
     "any-machine-in-region";
-  return `${err.message}. Start it again later${
-    anyMachine ? `, or choose another machine type in ${vm.region}` : ""
-  }.`;
+  return [
+    `${reason}. Start it again later${
+      anyMachine ? `, or choose another machine type in ${vm.region}` : ""
+    }.`,
+    suggestion,
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 // No capacity: leave the VM stopped with a clear error, not a retry loop.
 // This deliberately overrides the user's desired "running": they decide
-// when to try again, or which other machine to choose.
+// when to try again, or which other machine to choose (the error names
+// machines in stock now that would do).
 async function stopForNoCapacity(vm: ComputeVmRow, err: Error) {
-  await stopWithError(vm, noCapacityMessage(vm, err), "no_capacity");
+  const suggestion = await capacitySuggestionFor(vm, {
+    anywhere: cloudHomeEnabled(vm),
+  });
+  logger.info("managed compute VM has no capacity; stopping it", {
+    vm: vm.id.slice(0, 8),
+    provider: vm.provider,
+    region: vm.region,
+    machine_type: vm.machine_type,
+    err: `${err.message}`.slice(0, 300),
+  });
+  await stopWithError(
+    vm,
+    noCapacityMessage(vm, err, suggestion).slice(0, 4000),
+    "no_capacity",
+  );
 }
 
 /** Restoring /home failed: the VM never becomes ready with an empty /home,
@@ -3247,6 +3360,9 @@ async function stopCurrentVm(
       detachNebiusComputeVmForIntentionalStop(current),
     );
   }
+  if (current.desired_state !== "running") {
+    await confirmServerDeletedForStop(current);
+  }
   const networkState =
     current.desired_state === "running"
       ? current
@@ -3279,6 +3395,76 @@ async function stopCurrentVm(
       idempotency_key: `resume-after-stop:${vm.id}:${current.updated_at.toISOString()}`,
     });
   }
+}
+
+/** How soon a stop waiting for its server to be deleted looks again. */
+export const SERVER_CLEANUP_RETRY_MS = 30_000;
+
+/** A VM whose stops delete its server is marked stopped ("Server deleted")
+ * only once its provider has no server of it left: by its recorded id or by
+ * its name (a server whose id was never recorded, e.g. from a create that
+ * failed). One still there and not already being deleted is deleted (again)
+ * here. Until all are gone the VM stays "stopping" with a "cleaning up"
+ * reason, and the stop is retried; a pilot's Hyperstack server in ERROR and
+ * a Nebius instance outlived "stopped" otherwise. */
+async function confirmServerDeletedForStop(vm: ComputeVmRow) {
+  if (getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance) {
+    return;
+  }
+  const label = getManagedComputeProviderCapabilities(vm.provider).label;
+  // best effort: a listing that fails doesn't hold the stop (the inventory
+  // pass reports a server left behind; see lingeringProviderInstance)
+  const list = async () => {
+    try {
+      return await observeVmPhase(vm, "provider_confirm_server_deleted", () =>
+        providerComputeInstancesLeft(vm),
+      );
+    } catch (err) {
+      if (err instanceof ComputeWorkLeaseLostError) throw err;
+      logger.warn("could not confirm a stopped VM's server is deleted", {
+        vm: vm.id.slice(0, 8),
+        provider: vm.provider,
+        err: `${err}`.slice(0, 300),
+      });
+      return [];
+    }
+  };
+  let left = await list();
+  if (!left.length) return;
+  try {
+    for (const instance of left) {
+      if (serverBeingDeleted(instance.status)) continue;
+      logger.warn("managed compute stop left a server; deleting it", {
+        vm: vm.id.slice(0, 8),
+        provider: vm.provider,
+        instance_id: instance.instance_id,
+        status: instance.status,
+      });
+      await observeVmPhase(vm, "provider_delete_server_left", () =>
+        deleteProviderComputeInstanceLeft(vm, instance),
+      );
+    }
+  } catch (err) {
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
+    throw new RetryableComputeWorkError(
+      `Cleaning up: deleting the server at ${label} failed; it will be retried: ${(err as Error)?.message ?? err}`,
+      new Date(Date.now() + SERVER_CLEANUP_RETRY_MS),
+      "stopping",
+    );
+  }
+  left = await list();
+  if (!left.length) return;
+  throw new RetryableComputeWorkError(
+    `Cleaning up: ${label} is still deleting the server (${left
+      .map((i) => `${i.instance_id}${i.status ? ` ${i.status}` : ""}`)
+      .join(", ")}); the VM is stopped once it is gone.`,
+    new Date(Date.now() + SERVER_CLEANUP_RETRY_MS),
+    "stopping",
+  );
+}
+
+export function serverBeingDeleted(status: string | undefined): boolean {
+  return /^(DELETING|TERMINATING)$/i.test(`${status ?? ""}`);
 }
 
 const CLOUD_HOME_BLOCK = {
@@ -4044,8 +4230,25 @@ async function reconcile(vm: ComputeVmRow) {
     if (observed.status === "running" || observed.status === "starting") {
       return await stop(vm);
     }
+    // a failed server (e.g. Hyperstack ERROR) of a VM whose stop deletes the
+    // server is still there, and may be billed: the stop deletes it
+    if (
+      observed.status === "error" &&
+      !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance
+    ) {
+      return await stop(vm);
+    }
     if (providerStopIncomplete(observed.instance)) {
       return await retryIncompleteStop(vm);
+    }
+    // likewise one still listed as stopped or being deleted: the stop is not
+    // done until it is gone (shown as stopping, "cleaning up")
+    if (
+      observed.status === "stopped" &&
+      observed.instance &&
+      !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance
+    ) {
+      return await stop(vm);
     }
     if (
       (observed.status === "missing" || observed.status === "stopped") &&
