@@ -249,11 +249,32 @@ describe("site license revenue analytics", () => {
       [uuid(), gbpOrder, actor, `payment:${gbpOrder}`],
     );
 
+    // Default (what an older dashboard sends): USD rows only, so summing
+    // every row as USD stays correct during a rolling upgrade.
+    const legacy = await getSiteLicenseRevenueAnalytics({
+      request: {
+        reason: "test legacy USD-only default",
+        start: "2026-10-01",
+        end: "2026-10-02",
+      },
+      client,
+    });
+    expect(legacy.rows).toEqual([
+      {
+        day: "2026-10-01",
+        measure: "contracted",
+        currency: "usd",
+        amount_cents: 1_000,
+        source_count: 1,
+      },
+    ]);
+
     const result = await getSiteLicenseRevenueAnalytics({
       request: {
         reason: "test currency separation",
         start: "2026-10-01",
         end: "2026-10-02",
+        include_all_currencies: true,
       },
       client,
     });

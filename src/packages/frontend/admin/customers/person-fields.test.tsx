@@ -143,7 +143,7 @@ const customer = {
     generated_at: "2026-08-26T00:00:00.000Z",
     scope: "organization",
     commercial_spend_by_year: {},
-    outstanding_receivables: {},
+    outstanding_receivables: "0",
     commercial_order_count: 0,
     linked_account_count: 0,
     active_site_license_count: 0,

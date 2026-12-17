@@ -1001,7 +1001,8 @@ async function summaryForOrganization(
     open_opportunity_kinds: opportunityCount.rows[0]?.kinds ?? [],
     next_task: nextTask.rows[0] ? taskRow(nextTask.rows[0]) : null,
     latest_activity_at: iso(latest.rows[0]?.occurred_at),
-    outstanding_receivables: amountsByCurrency(outstanding.rows),
+    outstanding_receivables: legacyUsdAmount(outstanding.rows),
+    outstanding_receivables_by_currency: amountsByCurrency(outstanding.rows),
   };
 }
 
@@ -1668,6 +1669,22 @@ function amountsByCurrency(
   return Object.fromEntries(rows.map((x) => [x.currency, x.amount]));
 }
 
+// Older clients (still running during a rolling upgrade) read these legacy
+// fields as a single number, so they keep their original USD-only shape.
+function legacyUsdAmount(
+  rows: Array<{ currency: string; amount: string }>,
+): string {
+  return rows.find((x) => x.currency === "usd")?.amount ?? "0";
+}
+
+function legacyUsdSpendByYear(
+  rows: Array<{ year: string; currency: string; amount: string }>,
+): Record<string, string> {
+  return Object.fromEntries(
+    rows.filter((x) => x.currency === "usd").map((x) => [x.year, x.amount]),
+  );
+}
+
 function spendByYear(
   rows: Array<{ year: string; currency: string; amount: string }>,
 ): Record<string, CrmAmountsByCurrency> {
@@ -1748,8 +1765,10 @@ export async function getCustomerMetrics(
     organization_id: organizationId,
     generated_at: generatedAt,
     scope: "reviewed CRM links on the seed control plane",
-    commercial_spend_by_year: spendByYear(payments.rows),
-    outstanding_receivables: amountsByCurrency(outstanding.rows),
+    commercial_spend_by_year: legacyUsdSpendByYear(payments.rows),
+    outstanding_receivables: legacyUsdAmount(outstanding.rows),
+    commercial_spend_by_year_by_currency: spendByYear(payments.rows),
+    outstanding_receivables_by_currency: amountsByCurrency(outstanding.rows),
     commercial_order_count: Number(orders.rows[0]?.count ?? 0),
     active_site_license_count: Number(licenses.rows[0]?.active ?? 0),
     historical_site_license_count: Number(licenses.rows[0]?.historical ?? 0),

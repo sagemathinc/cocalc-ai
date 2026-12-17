@@ -204,7 +204,7 @@ export function CommercialOrderEditModal({
       const completed = await runFreshAuthAction(async () => {
         const request = {
           id: order.id,
-          ...prepareCommercialRevision(values),
+          ...prepareCommercialRevision(values, order),
           reason: reason.trim(),
           source: "admin-ui" as const,
           expected_version: order.version,

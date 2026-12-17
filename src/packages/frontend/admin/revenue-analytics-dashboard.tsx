@@ -16,7 +16,10 @@ import {
 import dayjs from "dayjs";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
-import type { SiteLicenseRevenueAnalytics } from "@cocalc/conat/hub/api/commercial-orders";
+import type {
+  SiteLicenseRevenueAnalytics,
+  SiteLicenseRevenueAnalyticsRequest,
+} from "@cocalc/conat/hub/api/commercial-orders";
 import type {
   AdminMembershipTierRow,
   ComputeRevenueProduct,
@@ -247,6 +250,21 @@ export function siteLicenseNonUsdSummary(
   return [...byCurrency.entries()].map(
     ([currency, parts]) => `${currency.toUpperCase()}: ${parts.join(" · ")}`,
   );
+}
+
+// The server returns only USD site-license rows unless asked for all
+// currencies (older dashboards sum every row as USD). This dashboard keeps
+// non-USD rows apart, so it opts in.
+export function siteLicenseRevenueAnalyticsRequest(
+  start: string,
+  end: string,
+): SiteLicenseRevenueAnalyticsRequest {
+  return {
+    start,
+    end,
+    reason: "Review site license revenue analytics",
+    include_all_currencies: true,
+  };
 }
 
 export function formatRevenueAnalyticsTableMoney(cents: number): string {
@@ -588,11 +606,7 @@ export function RevenueAnalyticsDashboard({
             end: todayUtc(),
           }),
           webapp_client.conat_client.hub.commercialOrders.siteLicenseRevenueAnalytics(
-            {
-              start,
-              end,
-              reason: "Review site license revenue analytics",
-            },
+            siteLicenseRevenueAnalyticsRequest(start, end),
           ),
           webapp_client.conat_client.hub.purchases.getMembershipTierAdminOverview(
             {},

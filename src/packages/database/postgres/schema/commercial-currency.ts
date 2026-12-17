@@ -27,8 +27,15 @@ interface TableState {
   table_exists: boolean;
   allowlist_exists: boolean;
   allowlist_validated: boolean;
-  legacy_exists: boolean;
+  // every other CHECK on the table that still only allows usd: normally the
+  // auto-named <table>_currency_check, but also found by definition so a
+  // renamed legacy check is removed too
+  legacy_names: string[];
 }
+
+// Serializes concurrent schema syncs (e.g. two hubs starting at once), so a
+// second process re-reads the state after the first one committed.
+const MIGRATION_LOCK_KEY = "cocalc:commercial-currency-allowlist";
 
 async function tableState(
   db: DatabaseClient,
@@ -47,11 +54,16 @@ async function tableState(
           WHERE conname=$2 AND contype='c'
             AND conrelid=to_regclass($1)
        ), false) AS allowlist_validated,
-       EXISTS (
-         SELECT 1 FROM pg_constraint
-          WHERE conname=$3 AND contype='c'
-            AND conrelid=to_regclass($1)
-       ) AS legacy_exists`,
+       COALESCE((
+         SELECT array_agg(conname::text ORDER BY conname)
+           FROM pg_constraint
+          WHERE contype='c' AND conrelid=to_regclass($1) AND conname<>$2
+            AND (conname=$3 OR (
+              pg_get_constraintdef(oid) ~* 'currency'
+              AND pg_get_constraintdef(oid) ~* '''usd'''
+              AND pg_get_constraintdef(oid) !~* '''gbp'''
+            ))
+       ), ARRAY[]::text[]) AS legacy_names`,
     [
       table,
       commercialCurrencyConstraintName(table),
@@ -64,7 +76,7 @@ async function tableState(
       table_exists: false,
       allowlist_exists: false,
       allowlist_validated: false,
-      legacy_exists: false,
+      legacy_names: [],
     }),
   };
 }
@@ -74,7 +86,7 @@ function needsSync(state: TableState): boolean {
     state.table_exists &&
     (!state.allowlist_exists ||
       !state.allowlist_validated ||
-      state.legacy_exists)
+      state.legacy_names.length > 0)
   );
 }
 
@@ -84,6 +96,10 @@ async function allStates(db: DatabaseClient): Promise<TableState[]> {
     states.push(await tableState(db, table));
   }
   return states;
+}
+
+function quoteIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
 }
 
 export async function ensureCommercialCurrencySchema(
@@ -96,6 +112,10 @@ export async function ensureCommercialCurrencySchema(
   await db.query("BEGIN");
   try {
     await db.query("SET LOCAL lock_timeout='5s'");
+    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+      MIGRATION_LOCK_KEY,
+    ]);
+    // Re-read under the lock: another process may have just migrated.
     for (const state of await allStates(db)) {
       if (!needsSync(state)) continue;
       const { table } = state;
@@ -110,14 +130,13 @@ export async function ensureCommercialCurrencySchema(
       if (!state.allowlist_validated) {
         await db.query(`ALTER TABLE ${table} VALIDATE CONSTRAINT ${name}`);
       }
-      // The legacy column-level check only allowed USD. Remove it only after
-      // the replacement allowlist has been validated.
-      await db.query(
-        `ALTER TABLE ${table}
-           DROP CONSTRAINT IF EXISTS ${legacyCommercialCurrencyConstraintName(
-             table,
-           )}`,
-      );
+      // The legacy checks only allowed USD. Remove them only after the
+      // replacement allowlist has been validated.
+      for (const legacy of state.legacy_names) {
+        await db.query(
+          `ALTER TABLE ${table} DROP CONSTRAINT IF EXISTS ${quoteIdent(legacy)}`,
+        );
+      }
     }
     await db.query("COMMIT");
   } catch (err) {

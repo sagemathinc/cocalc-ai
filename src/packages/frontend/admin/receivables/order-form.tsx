@@ -334,9 +334,18 @@ export function prepareCommercialOrder(
 
 export function prepareCommercialRevision(
   values: CommercialOrderFormValues,
-): Pick<CommercialOrderUpdateRequest, "changes" | "items" | "contacts"> {
+  original?: Pick<CommercialOrder, "currency">,
+): Pick<
+  CommercialOrderUpdateRequest,
+  "changes" | "items" | "contacts" | "currency_change_confirmed"
+> {
   const prepared = prepareCommercialOrder(values);
+  // The server rejects an unconfirmed currency change (older clients resend
+  // a hardcoded "usd"), so confirm it only when the user actually changed it.
+  const currencyChanged =
+    original != null && prepared.currency !== original.currency;
   return {
+    ...(currencyChanged ? { currency_change_confirmed: true } : {}),
     changes: {
       organization_name: prepared.organization_name,
       crm_organization_id: prepared.crm_organization_id ?? null,

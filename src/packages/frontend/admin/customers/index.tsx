@@ -74,7 +74,9 @@ import {
   crmMutationContext,
   filterCrmActivities,
   moneyByCurrency,
+  outstandingByCurrency,
   safeExternalHttpUrl,
+  spendByCurrency,
   withActivityOccurredAt,
 } from "./helpers";
 import { CustomerSelector } from "./selector";
@@ -247,7 +249,7 @@ function CustomerCard({
             </Flex>
           </Descriptions.Item>
           <Descriptions.Item label="Receivables">
-            {moneyByCurrency(customer.outstanding_receivables)} outstanding
+            {moneyByCurrency(outstandingByCurrency(customer))} outstanding
           </Descriptions.Item>
           <Descriptions.Item label="Next action">
             {customer.next_task ? (
@@ -1246,7 +1248,7 @@ function CustomerQueue({
       (x) => x.next_task && new Date(x.next_task.due_at) < new Date(),
     ).length,
     outstanding: customers.reduce(
-      (sum, x) => addAmountsByCurrency(sum, x.outstanding_receivables),
+      (sum, x) => addAmountsByCurrency(sum, outstandingByCurrency(x)),
       {} as Record<string, number>,
     ),
   };
@@ -1629,18 +1631,13 @@ function CustomerDetail({
         <Card className="crm-metric-card">
           <Statistic
             title="Historical spend"
-            value={moneyByCurrency(
-              Object.values(customer.metrics.commercial_spend_by_year).reduce(
-                (sum, byCurrency) => addAmountsByCurrency(sum, byCurrency),
-                {} as Record<string, number>,
-              ),
-            )}
+            value={moneyByCurrency(spendByCurrency(customer.metrics))}
           />
         </Card>
         <Card className="crm-metric-card">
           <Statistic
             title="Outstanding receivables"
-            value={moneyByCurrency(customer.metrics.outstanding_receivables)}
+            value={moneyByCurrency(outstandingByCurrency(customer.metrics))}
           />
         </Card>
         <Card className="crm-metric-card">

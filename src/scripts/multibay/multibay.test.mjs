@@ -6428,3 +6428,146 @@ describe("automatic snapshot and backup schedules across bays", () => {
     assert.equal((await scheduleRows())[SEED].snapshots.disabled, true);
   });
 });
+
+describe("commercial receivables reads from the attached bay", () => {
+  // Commercial orders and the CRM are seed-global. An admin homed on the
+  // attached bay reads them through its home hub; the read is routed to the
+  // seed and returns the per-currency fields alongside the legacy USD-only
+  // ones that older clients still read during a rolling upgrade.
+  const START = "2031-03-01";
+  const END = "2031-03-11";
+  let admin;
+  let organization_id;
+
+  it("routes CRM and site-license revenue reads to the seed", async () => {
+    admin = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "gus",
+    });
+    await runInBay(
+      cluster,
+      ATTACHED,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         "UPDATE accounts SET groups=ARRAY['admin'] WHERE account_id=$1",
+         [${JSON.stringify(admin.account_id)}]);`,
+    );
+    for (const bay of [SEED, ATTACHED]) {
+      const names = ["commercial_receivables_visible", "crm_visible"];
+      if (bay === SEED) names.push("commercial_receivables_gbp_enabled");
+      await runInBay(
+        cluster,
+        bay,
+        `const getPool = require("@cocalc/database/pool").default;
+         for (const name of ${JSON.stringify(names)}) {
+           await getPool().query(
+             "INSERT INTO server_settings (name, value) VALUES ($1, 'yes') ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value",
+             [name]);
+         }`,
+      );
+    }
+    admin.client = await client(admin);
+
+    // Fixture on the seed: one customer with an approved, invoiced site-license
+    // order in each of USD and GBP.
+    organization_id = await eventually(
+      async () =>
+        await runInBay(
+          cluster,
+          SEED,
+          `const { randomUUID } = require("node:crypto");
+           const crm = server("crm/store.js");
+           const orders = server("commercial-orders/store.js");
+           const actor = ${JSON.stringify(alice.account_id)};
+           const reason = "multibay commercial currency fixture";
+           const display_name = "Multibay GBP University " + randomUUID();
+           const org = { account_id: actor, display_name,
+             organization_type: "university", lifecycle_stage: "pilot", reason };
+           const preview = await crm.createOrganization(org);
+           const created = await crm.createOrganization({ ...org, commit: true,
+             expected_version: 0, idempotency_key: preview.idempotency_key });
+           const crm_organization_id = created.result.id;
+           // GBP first: if the seed still has the fence cached as off, this
+           // attempt fails before writing any order, so a retry adds nothing.
+           for (const [currency, amount] of [["gbp", "500"], ["usd", "1000"]]) {
+             const order = await orders.createCommercialOrder({
+               account_id: actor, reason, source: "cli",
+               idempotency_key: "multibay-" + currency + "-" + randomUUID(),
+               organization_name: display_name, crm_organization_id,
+               collection_mode: "manual_invoice", currency,
+               agreed_subtotal: amount, agreed_total: amount,
+               next_action: "Approve agreement",
+               items: [{ description: "Site license", quantity: "1",
+                 unit_amount: amount, subtotal: amount,
+                 product_kind: "site_license",
+                 service_start: "${START}T00:00:00Z",
+                 service_end: "${END}T00:00:00Z" }],
+               contacts: [{ role: "billing", name_snapshot: "Accounts Payable",
+                 email_snapshot: "ap@example.edu" }],
+             });
+             const approved = await orders.approveCommercialOrder({
+               account_id: actor, id: order.id,
+               expected_version: order.version, reason });
+             await orders.issueManualCommercialInvoice({
+               account_id: actor, id: approved.id,
+               expected_version: approved.version, reason,
+               idempotency_key: "multibay-invoice-" + randomUUID(),
+               invoice_reference: "MB-" + currency,
+               issued_at: "${START}T00:00:00Z",
+               due_at: "${END}T00:00:00Z",
+               evidence_reference: "multibay-ledger-" + currency });
+           }
+           return crm_organization_id;`,
+        ),
+      { timeoutMs: 30_000, what: "the seed to see the GBP setting" },
+    );
+
+    // CRM queue read, from the attached bay (the seed caches settings briefly).
+    const summary = await eventually(
+      async () => {
+        const { organizations } = await admin.client.call(
+          "crm.listOrganizations",
+          { reason: "multibay per-currency receivables", limit: 200 },
+        );
+        const row = organizations.find(({ id }) => id === organization_id);
+        if (row == null) throw new Error("organization not listed yet");
+        return row;
+      },
+      { timeoutMs: 30_000, what: "the attached bay to read the seed's CRM" },
+    );
+    assert.equal(summary.outstanding_receivables, "1000.0000000000");
+    assert.deepEqual(summary.outstanding_receivables_by_currency, {
+      gbp: "500.0000000000",
+      usd: "1000.0000000000",
+    });
+
+    // Revenue analytics: legacy default is USD only; the opt-in returns all.
+    const request = {
+      start: START,
+      end: END,
+      reason: "multibay site-license revenue",
+    };
+    const legacy = await eventually(
+      async () =>
+        await admin.client.call(
+          "commercialOrders.siteLicenseRevenueAnalytics",
+          request,
+        ),
+      { timeoutMs: 30_000, what: "commercial receivables visibility" },
+    );
+    const currencies = (rows) => [...new Set(rows.map((r) => r.currency))];
+    assert.deepEqual(currencies(legacy.rows), ["usd"]);
+    const all = await admin.client.call(
+      "commercialOrders.siteLicenseRevenueAnalytics",
+      { ...request, include_all_currencies: true },
+    );
+    assert.deepEqual(currencies(all.rows).sort(), ["gbp", "usd"]);
+    const total = (rows, currency, measure) =>
+      rows
+        .filter((r) => r.currency === currency && r.measure === measure)
+        .reduce((sum, r) => sum + r.amount_cents, 0);
+    assert.equal(total(all.rows, "gbp", "contracted"), 50_000);
+    assert.equal(total(all.rows, "usd", "contracted"), 100_000);
+    assert.equal(total(legacy.rows, "usd", "contracted"), 100_000);
+  });
+});

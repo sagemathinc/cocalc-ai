@@ -274,6 +274,27 @@ function updateFields(body: JsonObject): JsonObject {
     : { changes: body };
 }
 
+// A currency change must be explicit: older clients resend the whole order
+// (including a hardcoded "usd"), so the server rejects any currency change
+// that is not confirmed. Only --change-currency confirms it.
+function withCurrencyChange(
+  order: CommercialOrder,
+  fields: JsonObject,
+  confirmed: boolean | undefined,
+): JsonObject {
+  const changes = (fields.changes ?? {}) as JsonObject;
+  if (changes.currency == null) return fields;
+  const currency = parseCurrency(`${changes.currency}`);
+  const result = { ...fields, changes: { ...changes, currency } };
+  if (currency === order.currency) return result;
+  if (!confirmed) {
+    throw new Error(
+      `changing the order currency from ${order.currency.toUpperCase()} to ${currency.toUpperCase()} requires --change-currency`,
+    );
+  }
+  return { ...result, currency_change_confirmed: true };
+}
+
 function normalizeHttpsUrl(
   value: string | undefined,
   name: string,
@@ -703,12 +724,17 @@ function registerOrderMutationCommands(
     receivables
       .command("update <order>")
       .description("preview or update commercial order terms")
-      .requiredOption("--file <path>", "changes JSON file"),
+      .requiredOption("--file <path>", "changes JSON file")
+      .option(
+        "--change-currency",
+        "confirm that changes.currency intentionally changes the order currency",
+        false,
+      ),
     "update the commercial order",
   ).action(
     async (
       orderRef: string,
-      opts: MutationOptions & { file: string },
+      opts: MutationOptions & { file: string; changeCurrency?: boolean },
       command: Command,
     ) => {
       await deps.withContext(
@@ -720,7 +746,11 @@ function registerOrderMutationCommands(
             reason: requireReason(opts.reason),
           });
           const body = requireObject(await readJsonFile(opts.file), "--file");
-          const fields = updateFields(body);
+          const fields = withCurrencyChange(
+            order,
+            updateFields(body),
+            opts.changeCurrency,
+          );
           const request = {
             id: order.id,
             ...commonMutationRequest("update", order, opts, fields),
@@ -740,12 +770,17 @@ function registerOrderMutationCommands(
       .description(
         "preview or explicitly revise approved commercial order terms",
       )
-      .requiredOption("--file <path>", "revised terms JSON file"),
+      .requiredOption("--file <path>", "revised terms JSON file")
+      .option(
+        "--change-currency",
+        "confirm that changes.currency intentionally changes the order currency",
+        false,
+      ),
     "revise the approved commercial order terms and reset approval",
   ).action(
     async (
       orderRef: string,
-      opts: MutationOptions & { file: string },
+      opts: MutationOptions & { file: string; changeCurrency?: boolean },
       command: Command,
     ) => {
       await deps.withContext(
@@ -760,7 +795,16 @@ function registerOrderMutationCommands(
           const body = requireObject(await readJsonFile(opts.file), "--file");
           const request = {
             id: order.id,
-            ...commonMutationRequest("revise", order, opts, updateFields(body)),
+            ...commonMutationRequest(
+              "revise",
+              order,
+              opts,
+              withCurrencyChange(
+                order,
+                updateFields(body),
+                opts.changeCurrency,
+              ),
+            ),
           } as unknown as CommercialOrderRevisionRequest;
           if (!opts.commit) {
             return preview("revise", order, request as unknown as JsonObject, {

@@ -400,9 +400,21 @@ export interface CrmCustomerMetrics {
   organization_id: string;
   generated_at: string;
   scope: string;
-  /** Calendar year -> currency -> collected amount. */
-  commercial_spend_by_year: Record<string, CrmAmountsByCurrency>;
-  outstanding_receivables: CrmAmountsByCurrency;
+  /**
+   * Legacy shape kept for older clients during rolling upgrades: calendar
+   * year -> collected amount in USD ONLY. Non-USD payments are not included
+   * or converted. New code must use commercial_spend_by_year_by_currency.
+   */
+  commercial_spend_by_year: Record<string, string>;
+  /** Legacy: outstanding amount in USD ONLY (decimal string, "0" if none). */
+  outstanding_receivables: string;
+  /**
+   * Calendar year -> currency -> collected amount. Optional because older
+   * hubs do not send it; fall back to commercial_spend_by_year (USD).
+   */
+  commercial_spend_by_year_by_currency?: Record<string, CrmAmountsByCurrency>;
+  /** Currency -> outstanding amount. Optional: older hubs do not send it. */
+  outstanding_receivables_by_currency?: CrmAmountsByCurrency;
   commercial_order_count: number;
   active_site_license_count: number;
   historical_site_license_count: number;
@@ -420,7 +432,10 @@ export interface CrmOrganizationSummary extends CrmOrganization {
   open_opportunity_kinds: CrmOpportunityKind[];
   next_task?: CrmTask | null;
   latest_activity_at?: string | null;
-  outstanding_receivables: CrmAmountsByCurrency;
+  /** Legacy: outstanding amount in USD ONLY (decimal string, "0" if none). */
+  outstanding_receivables: string;
+  /** Currency -> outstanding amount. Optional: older hubs do not send it. */
+  outstanding_receivables_by_currency?: CrmAmountsByCurrency;
 }
 
 export interface CrmSupportCustomerEvidence {

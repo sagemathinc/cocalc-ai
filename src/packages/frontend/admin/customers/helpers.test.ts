@@ -9,6 +9,8 @@ import {
   crmMutationContext,
   moneyByCurrency,
   filterCrmActivities,
+  outstandingByCurrency,
+  spendByCurrency,
   safeExternalHttpUrl,
   withActivityOccurredAt,
 } from "./helpers";
@@ -107,4 +109,36 @@ test("commercial amounts stay per currency and are never summed across currencie
   expect(formatted).toContain("$1,200.00");
   expect(formatted).not.toContain("1,700");
   expect(moneyByCurrency({})).toBe(moneyByCurrency({ usd: "0" }));
+});
+
+test("legacy USD-only scalar amounts from older hubs are shown as USD", () => {
+  // An older hub (rolling upgrade) sends a single USD decimal string.
+  expect(moneyByCurrency("12.50")).toBe(moneyByCurrency({ usd: "12.50" }));
+  expect(moneyByCurrency("0")).toBe(moneyByCurrency({}));
+  expect(addAmountsByCurrency({ usd: 1 }, "2.5")).toEqual({ usd: 3.5 });
+  expect(outstandingByCurrency({ outstanding_receivables: "12.50" })).toEqual({
+    usd: "12.50",
+  });
+  expect(
+    spendByCurrency({
+      commercial_spend_by_year: { "2025": "100", "2026": "50.25" },
+    }),
+  ).toEqual({ usd: 150.25 });
+});
+
+test("per-currency fields are preferred over the legacy USD-only fields", () => {
+  expect(
+    outstandingByCurrency({
+      outstanding_receivables: "2700",
+      outstanding_receivables_by_currency: { usd: "2700", gbp: "700" },
+    }),
+  ).toEqual({ usd: "2700", gbp: "700" });
+  expect(
+    spendByCurrency({
+      commercial_spend_by_year: { "2026": "1200" },
+      commercial_spend_by_year_by_currency: {
+        "2026": { usd: "1200", gbp: "300" },
+      },
+    }),
+  ).toEqual({ usd: 1200, gbp: 300 });
 });
