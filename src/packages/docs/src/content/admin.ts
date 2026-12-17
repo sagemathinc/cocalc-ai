@@ -632,10 +632,11 @@ SWIFT wires), and GBP adds a UK virtual bank account (sort code and account
 number). Bacs Direct Debit is not offered.
 
 Membership-seat orders are fulfilled with packages created by
-\`cocalc admin purchase membership-package --price <usd>\`, which records a
-USD purchase. For a non-USD order, pass the USD equivalent of the agreed amount
-as \`--price\`, or use \`--source free\` and treat the commercial order (not the
-purchase) as the revenue record. Never pass the GBP amount as \`--price\`.
+\`cocalc admin purchase membership-package\`. For a non-USD order, always use
+\`--source free\`: the commercial order, in its own currency, is the only
+revenue record for that sale. Do not pass a converted USD \`--price\` (it would
+record an unreconcilable second revenue figure), and never pass the GBP amount
+as \`--price\`.
 
 ## Manual payments
 

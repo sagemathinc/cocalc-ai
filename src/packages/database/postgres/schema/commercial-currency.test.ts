@@ -102,4 +102,44 @@ describe("commercial currency guard", () => {
       [usd, gbp],
     ]);
   });
+
+  it("also removes a renamed USD-only check and serializes concurrent syncs", async () => {
+    const pool = getPool();
+    for (const table of COMMERCIAL_CURRENCY_TABLES) {
+      await pool.query(
+        `ALTER TABLE ${table}
+           DROP CONSTRAINT IF EXISTS ${commercialCurrencyConstraintName(table)}`,
+      );
+      await pool.query(
+        `ALTER TABLE ${table}
+           ADD CONSTRAINT ${table}_renamed_usd_only CHECK (currency = 'usd')`,
+      );
+    }
+    await expect(insertPayment("gbp")).rejects.toThrow();
+
+    // two schema syncs at once, as when two hubs start together
+    const a = await pool.connect();
+    const b = await pool.connect();
+    try {
+      await Promise.all([
+        ensureCommercialCurrencySchema(a),
+        ensureCommercialCurrencySchema(b),
+      ]);
+      expect(await commercialCurrencySchemaNeedsSync(a)).toBe(false);
+    } finally {
+      a.release();
+      b.release();
+    }
+
+    for (const table of COMMERCIAL_CURRENCY_TABLES) {
+      const { rows } = await pool.query(
+        `SELECT conname FROM pg_constraint
+          WHERE conrelid=to_regclass($1) AND conname=$2`,
+        [table, `${table}_renamed_usd_only`],
+      );
+      expect(rows).toEqual([]);
+    }
+    const gbp = await insertPayment("gbp");
+    await pool.query("DELETE FROM commercial_payments WHERE id=$1", [gbp]);
+  });
 });
