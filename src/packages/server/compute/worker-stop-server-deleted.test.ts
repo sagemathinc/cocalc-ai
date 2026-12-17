@@ -222,6 +222,41 @@ describe("a stop of a VM whose stops delete the server", () => {
     },
   );
 
+  it("reconcile doesn't finalize a stop on the recorded id alone: a same-name server, or no answer, keeps it stopping", async () => {
+    // (the stop's retry is queued; reconcile runs first and the recorded id
+    //  is gone, but a server of the VM's name is still being deleted)
+    vmRow = vm("hyperstack", {
+      state: "stopping",
+      error:
+        "Cleaning up: Hyperstack couldn't be asked whether the server is gone",
+    });
+    const reconcileWork = () =>
+      handleComputeWork({
+        id: "r",
+        resource_kind: "vm",
+        resource_id: vmRow.id,
+        action: "reconcile",
+        idempotency_key: `reconcile-${Date.now()}-${Math.random()}`,
+      } as any);
+    leftQueue = [
+      [{ instance_id: "1217999", status: "DELETING" }],
+      [{ instance_id: "1217999", status: "DELETING" }],
+    ];
+    let err = await reconcileWork().catch((e) => e);
+    expect(err).toBeInstanceOf(RetryableComputeWorkError);
+    expect(err.failureState).toBe("stopping");
+    expect(vmRow.state).toBe("stopping");
+    // (the provider can't be asked: still stopping)
+    leftQueue = [new Error("Hyperstack API: timeout")];
+    err = await reconcileWork().catch((e) => e);
+    expect(err).toBeInstanceOf(RetryableComputeWorkError);
+    expect(vmRow.state).toBe("stopping");
+    // (confirmed empty: stopped)
+    leftQueue = [[]];
+    await reconcileWork();
+    expect(vmRow.state).toBe("stopped");
+  });
+
   it("(control) a provider whose stops keep the server is not checked", async () => {
     vmRow = vm("gcp", { zone: "us-west1-a", region: "us-west1" });
     await stopWork();

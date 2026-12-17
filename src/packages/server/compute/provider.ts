@@ -1180,6 +1180,11 @@ export async function detachNebiusComputeVmForIntentionalStop(
   const adapter = getComputeProviderAdapter(vm.provider);
   if (adapter.capabilities.stopKeepsInstance || !adapter.deleteInstanceOnly)
     return;
+  // (an id that is still the instance's name, e.g. after a create that
+  //  failed, names no server to delete by id: the stop's confirmation finds
+  //  any server of that name and deletes it by its real id)
+  if (providerInstanceIdIsProvisional(vm) || providerInstanceNeverCreated(vm))
+    return;
   const { creds } = await context(vm.provider, vm.region);
   await adapter.deleteInstanceOnly(runtimeFor(vm), creds);
 }

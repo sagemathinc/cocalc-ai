@@ -4270,6 +4270,12 @@ async function reconcile(vm: ComputeVmRow) {
       // something still billed
       return await stop(vm);
     }
+    // the recorded id is gone, but a server of the VM may still be there
+    // under its name (or the provider couldn't be asked): a VM whose stops
+    // delete the server is marked stopped only on the same id-and-name
+    // confirmation the stop itself makes; until then it stays stopping,
+    // cleaning up, and nothing below runs
+    if (vm.state !== "stopped") await confirmServerDeletedForStop(vm);
     if (incompleteStopAttempts(vm)) {
       await updateComputeVmProviderObservation(vm.id, {
         incomplete_stop_attempts: 0,

@@ -43,6 +43,7 @@ jest.mock("./providers", () => ({
 
 import {
   deleteProviderComputeInstanceLeft,
+  detachNebiusComputeVmForIntentionalStop,
   providerComputeInstancesLeft,
 } from "./provider";
 
@@ -90,5 +91,37 @@ describe("providerComputeInstancesLeft", () => {
   it("deletes a server left behind by its own id", async () => {
     await deleteProviderComputeInstanceLeft(vm, { instance_id: "1217999" });
     expect(calls).toEqual(["delete 1217999 provisional=false"]);
+  });
+});
+
+describe("a stop of a VM whose id is still its instance name (a create that failed)", () => {
+  const unnamed: any = {
+    ...vm,
+    provider_instance_id: "cocalc-vm-1111",
+  };
+
+  it("deletes nothing by id (the name is no server id), and its confirmation finds nothing left", async () => {
+    await detachNebiusComputeVmForIntentionalStop(unnamed);
+    expect(await providerComputeInstancesLeft(unnamed)).toEqual([]);
+    expect(calls).toEqual(["list cocalc-vm-1111"]);
+  });
+
+  it("finds a server the create left under the name, and deletes it by its real id", async () => {
+    listed = [
+      { instance_id: "1217999", name: "cocalc-vm-1111", status: "ERROR" },
+    ];
+    await detachNebiusComputeVmForIntentionalStop(unnamed);
+    const left = await providerComputeInstancesLeft(unnamed);
+    expect(left.map((i) => i.instance_id)).toEqual(["1217999"]);
+    await deleteProviderComputeInstanceLeft(unnamed, left[0]);
+    expect(calls).toEqual([
+      "list cocalc-vm-1111",
+      expect.stringMatching(/^delete 1217999 /),
+    ]);
+  });
+
+  it("(control) a recorded numeric id is deleted by id", async () => {
+    await detachNebiusComputeVmForIntentionalStop(vm);
+    expect(calls).toEqual([expect.stringMatching(/^delete 1217933 /)]);
   });
 });
