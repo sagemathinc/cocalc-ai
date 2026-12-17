@@ -7,6 +7,12 @@
  */
 import { dirname, posix } from "node:path";
 
+/** The project root as a copy destination: "", ".", "/", "/root" or "~". */
+export function isProjectRootPath(path: string): boolean {
+  const p = `${path ?? ""}`.trim().replace(/\/+$/, "");
+  return p === "" || p === "." || p === "/root" || p === "~";
+}
+
 export type ProjectFileCheckResult = {
   step: string;
   status: "ok" | "fail" | "skip";
@@ -335,7 +341,13 @@ export function createProjectFileOps<Ctx>(deps: ProjectFileOpsDeps<Ctx>) {
     const writeFile = requireProjectFilesystemMethod(target.fs, "writeFile");
     const mkdir = requireProjectFilesystemMethod(target.fs, "mkdir");
     const srcPath = posix.normalize(src.trim() || ".");
-    const destPath = posix.normalize(dest.trim() || ".");
+    // as the hub's copy: --dest is the exact target, except the project root,
+    // which receives the source under its own name
+    const destRoot = isProjectRootPath(dest);
+    const destPath =
+      destRoot && srcPath !== "." && srcPath !== "/"
+        ? posix.basename(srcPath)
+        : posix.normalize(dest.trim() || ".");
     let files = 0;
     let bytes = 0;
     const skipped: string[] = [];

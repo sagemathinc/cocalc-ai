@@ -222,3 +222,32 @@ test("copy-path reports a missing source without writing", async () => {
   );
   assert.deepEqual(writes, []);
 });
+
+test("copy-path to the project root keeps the source's name, as the hub copy does", async () => {
+  for (const dest of ["", ".", "/", "~", "/root", "./"]) {
+    const { ops, projects } = createScopedProjects();
+    await ops.projectCopyPathData({
+      ctx: {},
+      srcProject: "own",
+      src: "own.txt",
+      destProject: "full",
+      dest,
+    });
+    assert.equal(projects.full.fs.files["own.txt"], "mine", `dest '${dest}'`);
+    assert.equal(projects.full.fs.files["."], undefined, `dest '${dest}'`);
+    await ops.projectCopyPathData({
+      ctx: {},
+      srcProject: "full",
+      src: "src",
+      destProject: "own",
+      dest,
+    });
+    assert.equal(projects.own.fs.files["src/a.txt"], "a", `dest '${dest}'`);
+    assert.equal(
+      projects.own.fs.files["src/sub/b.txt"],
+      "bb",
+      `dest '${dest}'`,
+    );
+    assert.equal(projects.own.fs.files["a.txt"], undefined, `dest '${dest}'`);
+  }
+});
