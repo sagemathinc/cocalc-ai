@@ -252,6 +252,11 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       CREATE TABLE compute_vm_instances(vm_id uuid, generation bigint,
         created_at timestamp, ready_at timestamp, stopped_at timestamp,
         deleted_at timestamp, PRIMARY KEY (vm_id, generation));
+      CREATE TABLE compute_resource_events(id uuid PRIMARY KEY,
+        resource_kind text, resource_id uuid, owner_account_id uuid,
+        project_id uuid, actor_account_id uuid, actor_kind text,
+        action text, idempotency_key text, old_state text, new_state text,
+        status text, details jsonb, created_at timestamp);
     `);
   });
 
@@ -349,6 +354,52 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       ok: false,
       reason: "not-restored",
     });
+  });
+
+  test("restore and save outcomes are durable audit rows (ids only; periodic saves sampled)", async () => {
+    const vm_id = randomUUID();
+    const vm = new FakeVm();
+    const ctx = context(vm, await instance(vm_id, 1), vm_id);
+    await restoreCloudVolume(ctx, "home");
+    const volume = (await getVmCloudVolume(vm_id, "home"))!;
+    const events = async () =>
+      (
+        await pool.query(
+          `SELECT resource_kind, owner_account_id, action, status, details
+             FROM compute_resource_events WHERE resource_id=$1
+            ORDER BY created_at, action`,
+          [volume.id],
+        )
+      ).rows;
+    // two periodic saves in a row: one event (sampled per 15 minutes)
+    await pushCloudVolume(ctx, "home", "refresh");
+    await pushCloudVolume(ctx, "home", "refresh");
+    // a final save always counts, and so does a failed one
+    await pushCloudVolume(ctx, "home", "stop");
+    vm.pushResult = "error";
+    await pushCloudVolume(ctx, "home", "stop");
+    const rows = await events();
+    expect(rows.map((r) => [r.action, r.status])).toEqual([
+      ["cloud_home_restored", "success"],
+      ["cloud_home_saved", "success"],
+      ["cloud_home_saved", "success"],
+      ["cloud_home_save_failed", "failure"],
+    ]);
+    for (const r of rows) {
+      expect(r.resource_kind).toBe("cloud_volume");
+      expect(r.owner_account_id).toBe(ctx.vm.owner_account_id);
+      expect(r.details).toMatchObject({ vm_id, role: "home" });
+    }
+    expect(rows[0].details.trigger).toBe("restore");
+    expect(rows[1].details).toMatchObject({
+      trigger: "refresh",
+      bytes_added: 6789,
+      head_generation: 1,
+    });
+    expect(rows[3].details).toMatchObject({ trigger: "stop", reason: "error" });
+    // never sb-cloud's text
+    expect(JSON.stringify(rows)).not.toContain("network unreachable");
+    expect(JSON.stringify(rows)).not.toContain("SECRET");
   });
 
   test("a rolled-back HEAD in R2 is not used, and nothing is saved over it", async () => {

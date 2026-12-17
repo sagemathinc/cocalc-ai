@@ -3,6 +3,21 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+const mockAuditEvents: any[] = [];
+let mockAuditFails = false;
+jest.mock("./audit", () => ({
+  recordCloudVolumeEvent: async (event: any) => {
+    if (mockAuditFails) throw new Error("database down");
+    mockAuditEvents.push(event);
+    return true;
+  },
+}));
+
+beforeEach(() => {
+  mockAuditEvents.length = 0;
+  mockAuditFails = false;
+});
+
 import {
   cloudCredentialId,
   cloudVolumePrefixes,
@@ -145,9 +160,9 @@ test("a failed mint is logged as a warning and rethrown", async () => {
   expect(JSON.stringify(log.mock.calls)).not.toContain("SECRET");
 });
 
-test("retire logs the key id and until when it stays valid", () => {
+test("retire logs the key id and until when it stays valid", async () => {
   const log = jest.fn();
-  retireCloudVolumeCredentials({
+  await retireCloudVolumeCredentials({
     credentials: {
       access_key_id: "tmp-access-id",
       credential_id: "c0ffee0123456789",
@@ -168,6 +183,108 @@ test("retire logs the key id and until when it stays valid", () => {
     role: "ckpt",
     reason: "stop",
     expires_at: "2026-12-16T15:00:00.000Z",
+  });
+});
+
+describe("durable audit of credentials (compute_resource_events)", () => {
+  const VOLUME = "44444444-4444-4444-8444-444444444444";
+
+  test("a mint, a failed mint and a retirement each write an ids-only row", async () => {
+    const creds = await mintCloudVolumeCredentials({
+      ...base,
+      volume_id: VOLUME,
+      role: "home",
+      reason: "start",
+      fetch_impl: okFetch() as any,
+      log: jest.fn(),
+    });
+    await expect(
+      mintCloudVolumeCredentials({
+        ...base,
+        volume_id: VOLUME,
+        role: "home",
+        reason: "refresh",
+        fetch_impl: jest.fn(
+          async () =>
+            new Response(JSON.stringify({ success: false }), { status: 403 }),
+        ) as any,
+        log: jest.fn(),
+      }),
+    ).rejects.toThrow();
+    await retireCloudVolumeCredentials({
+      credentials: creds,
+      parent_access_key_id: r2.parent_access_key_id,
+      bucket: "lite-vm-home",
+      volume_id: VOLUME,
+      role: "home",
+      vm_id: "vm-42",
+      reason: "stop",
+      log: jest.fn(),
+    });
+    expect(mockAuditEvents.map((e) => [e.action, e.status])).toEqual([
+      ["cloud_home_credential_minted", "success"],
+      ["cloud_home_credential_mint_failed", "failure"],
+      ["cloud_home_credential_retired", "success"],
+    ]);
+    expect(mockAuditEvents[0]).toMatchObject({
+      volume_id: VOLUME,
+      actor_kind: "system",
+      idempotency_key: `cloud-home-credential:mint:${creds.credential_id}`,
+      details: {
+        vm_id: "vm-42",
+        role: "home",
+        reason: "start",
+        permission: "object-read-write",
+        credential_id: creds.credential_id,
+        expires_at: "2026-12-16T15:00:00.000Z",
+      },
+    });
+    expect(mockAuditEvents[1].details.credential_id).toBeNull();
+    expect(mockAuditEvents[2].details).toMatchObject({
+      reason: "stop",
+      credential_id: creds.credential_id,
+    });
+    // ids only: no secret, token, key id or error text
+    const text = JSON.stringify(mockAuditEvents);
+    expect(text).not.toContain("SECRET");
+    expect(text).not.toContain("tmp-access-id");
+    expect(text).not.toContain("403");
+  });
+
+  test("a mint the audit can't record is not used", async () => {
+    mockAuditFails = true;
+    await expect(
+      mintCloudVolumeCredentials({
+        ...base,
+        volume_id: VOLUME,
+        role: "home",
+        reason: "start",
+        fetch_impl: okFetch() as any,
+        log: jest.fn(),
+      }),
+    ).rejects.toThrow("not using it");
+  });
+
+  test("a retirement the audit can't record still completes (logged)", async () => {
+    mockAuditFails = true;
+    const log = jest.fn();
+    await expect(
+      retireCloudVolumeCredentials({
+        credentials: {
+          access_key_id: "a",
+          credential_id: "c0ffee0123456789",
+          expires_at: new Date("2026-12-16T15:00:00Z"),
+        },
+        parent_access_key_id: "p",
+        bucket: "b",
+        volume_id: VOLUME,
+        role: "home",
+        vm_id: "vm-42",
+        reason: "stop",
+        log,
+      }),
+    ).resolves.toBeUndefined();
+    expect(log).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -14,6 +14,7 @@
 //    from an instance that didn't complete its own restore, or one not on
 //    top of the confirmed HEAD.
 
+import { recordCloudVolumeEventBestEffort } from "./audit";
 import {
   mintCloudVolumeCredentials,
   retireCloudVolumeCredentials,
@@ -190,7 +191,7 @@ async function installCredentials(
       `could not put the volume's credentials on the VM: ${parsed.error ?? `exit ${result.exit_code}`}`,
     );
   }
-  retirePrevious(ctx, volume, reason);
+  await retirePrevious(ctx, volume, reason);
   lastCredential.set(key(ctx, volume.role), {
     access_key_id: minted.access_key_id,
     expires_at: minted.expires_at,
@@ -204,15 +205,15 @@ function key(ctx: CloudHomeContext, role: CloudVolumeRole): string {
   return `${ctx.vm.id}:${role}`;
 }
 
-function retirePrevious(
+async function retirePrevious(
   ctx: CloudHomeContext,
   volume: CloudVolume,
   reason: CloudHomeCredentialReason,
-): void {
+): Promise<void> {
   const previous = lastCredential.get(key(ctx, volume.role));
   if (!previous) return;
   lastCredential.delete(key(ctx, volume.role));
-  retireCloudVolumeCredentials({
+  await retireCloudVolumeCredentials({
     credentials: previous,
     parent_access_key_id: ctx.r2.parent_access_key_id,
     bucket: volume.bucket,
@@ -290,9 +291,69 @@ async function sbCloud(
   };
 }
 
+/** The durable audit of a restore or save outcome (ids, counts and the
+ * outcome class only; never sb-cloud's text). A periodic save's events are
+ * sampled (at most one per volume and action per 15 minutes); restores and
+ * final saves always count. Never throws. */
+async function auditOutcome(
+  ctx: CloudHomeContext,
+  role: CloudVolumeRole,
+  op: "restore" | "refresh" | "stop",
+  outcome: CloudHomeOutcome,
+): Promise<void> {
+  let volume: CloudVolume | undefined;
+  try {
+    volume = await getVmCloudVolume(ctx.vm.id, role);
+  } catch {
+    volume = undefined;
+  }
+  if (!volume) return;
+  const action =
+    op === "restore"
+      ? outcome.ok
+        ? "cloud_home_restored"
+        : "cloud_home_restore_failed"
+      : outcome.ok
+        ? "cloud_home_saved"
+        : "cloud_home_save_failed";
+  await recordCloudVolumeEventBestEffort({
+    volume_id: volume.id,
+    action,
+    status: outcome.ok ? "success" : "failure",
+    actor_kind: "worker",
+    sampled: op === "refresh",
+    details: {
+      vm_id: ctx.vm.id,
+      instance: ctx.vm.instance,
+      role,
+      trigger: op,
+      head_generation: volume.head_generation,
+      ...(outcome.ok
+        ? {
+            unchanged: !!outcome.unchanged,
+            ms: outcome.ms,
+            bytes_added:
+              op !== "restore" && !outcome.unchanged
+                ? volume.last_push_bytes
+                : undefined,
+          }
+        : { reason: outcome.reason }),
+    },
+  });
+}
+
 /** Restore one volume on this VM instance (creating its repository the
  * first time). Only after this returns ok may the instance push it. */
 export async function restoreCloudVolume(
+  ctx: CloudHomeContext,
+  role: CloudVolumeRole,
+): Promise<CloudHomeOutcome> {
+  const outcome = await restoreCloudVolumeOnce(ctx, role);
+  await auditOutcome(ctx, role, "restore", outcome);
+  return outcome;
+}
+
+async function restoreCloudVolumeOnce(
   ctx: CloudHomeContext,
   role: CloudVolumeRole,
 ): Promise<CloudHomeOutcome> {
@@ -442,6 +503,16 @@ export async function pushCloudVolume(
   role: CloudVolumeRole,
   reason: "refresh" | "stop",
 ): Promise<CloudHomeOutcome> {
+  const outcome = await pushCloudVolumeOnce(ctx, role, reason);
+  await auditOutcome(ctx, role, reason, outcome);
+  return outcome;
+}
+
+async function pushCloudVolumeOnce(
+  ctx: CloudHomeContext,
+  role: CloudVolumeRole,
+  reason: "refresh" | "stop",
+): Promise<CloudHomeOutcome> {
   const volume = await getVmCloudVolume(ctx.vm.id, role);
   if (!volume) return failure("error", `no ${role} volume`);
   if (role === "base")
@@ -548,6 +619,6 @@ export async function removeCloudVolumeSecrets(
   const result = await ctx.shell.run(removeVmSecretsCommand(volume.role), {
     timeoutMs: SECRETS_TIMEOUT_MS,
   });
-  retirePrevious(ctx, volume, "stop");
+  await retirePrevious(ctx, volume, "stop");
   return result.exit_code === 0 && parseVmSecretsResult(result.stdout).ok;
 }

@@ -353,7 +353,7 @@ export interface CloudVolumeObjectStore {
   /** delete one object (a missing one is fine) */
   remove(key: string): Promise<void>;
   /** done with this volume */
-  close(): void;
+  close(): void | Promise<void>;
 }
 
 export type CloudVolumeObjectStoreFactory = (volume: {
@@ -540,7 +540,7 @@ async function cleanupOne(
     });
     return { id: volume.id, outcome: "error", deleted, error };
   } finally {
-    store?.close();
+    await store?.close();
   }
 }
 
