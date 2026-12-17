@@ -31,6 +31,8 @@ export interface ComputeAgentGrantRequest {
   hourly_usd?: number;
   total_authorized_usd?: number;
   ttl_minutes?: number;
+  /** deleting a cloud /home VM: what happens to its /home */
+  cloud_home?: "delete" | "keep";
 }
 export interface ComputeAgentGrantAuthorization {
   grant_id: string;

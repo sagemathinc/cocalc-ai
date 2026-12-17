@@ -186,6 +186,10 @@ export interface ComputeVm {
   metadata: Record<string, any>;
   /** Only for a VM whose /home is in cloud storage (metadata.cloud_home). */
   cloud_home_status?: ComputeVmCloudHomeStatus | null;
+  /** Only in saveCloudHome's result: the save request's sequence number.
+   * The request is done once cloud_home_status.save_done_seq reaches it;
+   * cloud_home_status.save_done_ok then says whether that save succeeded. */
+  cloud_home_save_seq?: number;
 }
 
 /** A safe summary of a cloud /home VM's home volume: times, sizes and a
@@ -214,6 +218,14 @@ export interface ComputeVmCloudHomeStatus {
   restore_failed?: boolean;
   /** failed restores since the last successful one */
   restore_failures?: number;
+  /** "Save /home now" requests so far (a sequence number per VM's home
+   * volume; saveCloudHome returns the one it made) */
+  save_request_seq?: number;
+  /** the latest request that a finished save covered (a save covers every
+   * request made before it started reading /home) */
+  save_done_seq?: number;
+  /** whether the save that covered save_done_seq succeeded (null: none yet) */
+  save_done_ok?: boolean | null;
 }
 
 /** A cloud /home volume without a live VM, as listed for its owner: kept
@@ -223,7 +235,8 @@ export interface ComputeCloudVolume {
   id: string;
   role: "home" | "ckpt" | "base";
   /** kept: detached and readable, billed as storage; deleting:
-   * crypto-shredded (unreadable), its stored bytes removed within 7 days */
+   * crypto-shredded (the hub's copy of its key deleted), its stored bytes
+   * removed within 7 days */
   state: "kept" | "deleting";
   owning_bay_id: string;
   /** the VM it belonged to */
@@ -577,7 +590,11 @@ export interface ComputeApi
     idempotency_key: string;
   }) => Promise<ComputeVm>;
   /** Save a running cloud /home VM's /home now (queues the same save as the
-   * periodic one; a save already queued or running is not repeated). */
+   * periodic one, never deferred for a checkpoint; a save already queued
+   * takes the request, one requested while a save runs runs after it).
+   * Refused within 60 s of the last save attempt. Agents can't call it.
+   * The result's cloud_home_save_seq identifies the request (see
+   * ComputeVmCloudHomeStatus.save_done_seq). */
   saveCloudHome: (opts: {
     account_id?: string;
     id_or_name: string;
@@ -596,10 +613,14 @@ export interface ComputeApi
     idempotency_key: string;
   }) => Promise<ComputeVm>;
   /** Delete a VM. For a cloud /home VM, `cloud_home` says what happens to
-   * its /home in cloud storage: "delete" (the default) makes it unreadable
+   * its /home in cloud storage: "delete" removes the hub's copy of its key
    * at once (crypto-shredded in the same transaction as the deletion) and
-   * removes the stored bytes within 7 days (the storage lock); "keep"
-   * detaches it and lists it in listCloudVolumes, as of its last save. */
+   * the stored bytes within 7 days (the storage lock); "keep" saves a
+   * running VM's /home first, then detaches it and lists it in
+   * listCloudVolumes. Required from the owner for a cloud /home VM; an
+   * agent's omitted value means "keep". The first decision is final: the
+   * same request again is a no-op, a different one is refused (a kept /home
+   * can be deleted later with deleteCloudVolume). */
   deleteVm: (opts: {
     account_id?: string;
     browser_id?: string;
@@ -609,12 +630,14 @@ export interface ComputeApi
     cloud_home?: "delete" | "keep";
   }) => Promise<ComputeVm>;
   /** The caller's cloud /home volumes without a live VM (kept, or being
-   * deleted), on the bay that answers. */
+   * deleted), from every bay that owns one (each volume's owning bay is
+   * authoritative). */
   listCloudVolumes: (opts: {
     account_id?: string;
   }) => Promise<ComputeCloudVolume[]>;
-  /** Delete a kept cloud /home volume (owner only, fresh auth): unreadable
-   * at once, stored bytes removed within 7 days. Returns the new list. */
+  /** Delete a kept cloud /home volume (owner only, fresh auth): the hub's
+   * copy of its key is deleted at once, its stored bytes within 7 days.
+   * Returns the new list. */
   deleteCloudVolume: (opts: {
     account_id?: string;
     browser_id?: string;

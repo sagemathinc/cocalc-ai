@@ -44,6 +44,16 @@ jest.mock("./credentials", () => {
     retireCloudVolumeCredentials: () => undefined,
   };
 });
+// R2's HEAD as the hub reads it: the fake R2 of the test's latest VM
+let mockR2: Map<string, { generation: number; snapshot: string }> | undefined;
+let mockHubHeadUnknown = false;
+jest.mock("./hub-head", () => ({
+  readCloudVolumeHeadOnHub: async (volume: { id: string }) => {
+    if (mockHubHeadUnknown) return { kind: "unknown" };
+    const head = mockR2?.get(volume.id);
+    return head ? { kind: "head", ...head } : { kind: "none" };
+  },
+}));
 
 jest.mock("./config", () => ({
   getCloudHomeConfig: async () => ({
@@ -83,6 +93,7 @@ import {
   getVmCloudVolume,
   releaseCloudVolumeInstance,
   requestCloudHomeDiscard,
+  requestCloudHomeSave,
 } from "./volumes";
 
 /** a well-formed (64 hex) snapshot id for generation n */
@@ -98,7 +109,8 @@ class FakeVm implements VmShell {
     | "error"
     | "unchanged"
     | "other-snapshot"
-    | "head-problem" = "ok";
+    | "head-problem"
+    | "denied" = "ok";
   /** `status --json` (the HEAD in R2): ok, failing, or not parseable */
   headStatus: "ok" | "error" | "garbled" = "ok";
   /** pulls that fail (interrupted) before one succeeds */
@@ -114,6 +126,7 @@ class FakeVm implements VmShell {
     remote = new Map<string, { generation: number; snapshot: string }>(),
   ) {
     this.remote = remote;
+    mockR2 = remote;
   }
   async run(command: string, opts: { stdin?: string } = {}) {
     this.commands.push(command);
@@ -204,6 +217,13 @@ class FakeVm implements VmShell {
         if (this.pushResult === "error") {
           return { exit_code: 1, stdout: "{}", stderr: "network unreachable" };
         }
+        if (this.pushResult === "denied") {
+          return {
+            exit_code: 1,
+            stdout: "{}",
+            stderr: "PUT HEAD: 403 AccessDenied",
+          };
+        }
         const next = {
           generation: (head?.generation ?? 0) + 1,
           snapshot: snap((head?.generation ?? 0) + 1),
@@ -245,10 +265,15 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         stop_instance text, stop_requested_at timestamp,
         stop_attempt_at timestamp, stop_blocked varchar(16),
         discard_requested_at timestamp, discard_requested_by uuid,
-        push_skipped_since timestamp);
+        push_skipped_since timestamp, stored_bytes bigint,
+        pushed_bytes_since_measured bigint, save_request_seq bigint,
+        save_done_seq bigint, save_done_ok boolean);
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
       CREATE TABLE compute_vms(id uuid PRIMARY KEY,
-        instance_generation bigint, deleted_at timestamp);
+        instance_generation bigint, deleted_at timestamp,
+        desired_state text DEFAULT 'running', metadata jsonb DEFAULT '{}',
+        owner_account_id uuid);
+      CREATE TABLE accounts(account_id uuid PRIMARY KEY, deleted boolean);
       CREATE TABLE compute_vm_instances(vm_id uuid, generation bigint,
         created_at timestamp, ready_at timestamp, stopped_at timestamp,
         deleted_at timestamp, PRIMARY KEY (vm_id, generation));
@@ -473,7 +498,8 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
   test("if the VM refuses the secrets directory, sb-cloud never runs", async () => {
     const vm = new FakeVm();
     vm.secretsRefused = true;
-    const ctx = context(vm, "i1", randomUUID());
+    const vm_id = randomUUID();
+    const ctx = context(vm, await instance(vm_id, 1), vm_id);
     const result = await restoreCloudVolume(ctx, "home");
     expect(result).toMatchObject({ ok: false, reason: "error" });
     expect((result as any).message).toMatch(/mode 755, not 700/);
@@ -627,8 +653,16 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     await pushCloudVolume(ctx, "home", "refresh");
     await pushCloudVolume(ctx, "home", "refresh");
     expect(await minted()).toEqual(["start"]);
-    // a failed save with a reused credential: the next one mints
+    // a save that failed for another reason (network) keeps the credential:
+    // a VM whose saves keep failing doesn't get one minted for each
     vm.pushResult = "error";
+    await pushCloudVolume(ctx, "home", "refresh");
+    await pushCloudVolume(ctx, "home", "refresh");
+    vm.pushResult = "ok";
+    await pushCloudVolume(ctx, "home", "refresh");
+    expect(await minted()).toEqual(["start"]);
+    // one refused by R2 (the credential may be what failed): the next mints
+    vm.pushResult = "denied";
     await pushCloudVolume(ctx, "home", "refresh");
     vm.pushResult = "ok";
     await pushCloudVolume(ctx, "home", "refresh");
@@ -871,7 +905,8 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       const vm2 = { ...vm, instance_generation: 2 };
       await instance(vm.id, 2);
       const shell2 = new FakeVm();
-      shell2.headStatus = "error";
+      // the hub can't read the volume's HEAD in R2
+      mockHubHeadUnknown = true;
       await expect(startCloudHome(vm2, target, shell2)).rejects.toThrow(
         CloudHomeRestoreError,
       );
@@ -887,6 +922,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       expect(again).toBeInstanceOf(CloudHomeRestoreError);
       expect(again.failures).toBe(1);
       expect(shell2.commands).toEqual([]);
+      mockHubHeadUnknown = false;
       // the next server (after the owner's Start) succeeds; the count resets
       const vm3 = { ...vm, instance_generation: 3 };
       await instance(vm.id, 3);
@@ -928,6 +964,119 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       expect(
         await saveCloudHomeNow(vm, target, shell, { trigger: "user" }),
       ).toEqual({ home: "saved" });
+    });
+
+    test("a queued periodic save that took the owner's request is the owner's: not deferred, and its outcome is the request's", async () => {
+      const { vm, shell } = await restoredVm();
+      const seq = (await requestCloudHomeSave(vm.id, `${vm.id}:g1`))!;
+      expect(seq).toBe(1);
+      shell.checkpointWriting = true;
+      expect(
+        await saveCloudHomeNow(vm, target, shell, { trigger: "timer" }),
+      ).toEqual({ home: "saved" });
+      let row = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(row).toMatchObject({ save_request_seq: 1, save_done_seq: 1 });
+      // a failed save answers the requests it covered: failed
+      const next = (await requestCloudHomeSave(vm.id, `${vm.id}:g1`))!;
+      shell.pushResult = "error";
+      expect(
+        await saveCloudHomeNow(vm, target, shell, { trigger: "user" }),
+      ).toEqual({ home: "error" });
+      const { rows } = await pool.query(
+        "SELECT save_done_seq, save_done_ok FROM compute_cloud_volumes WHERE vm_id=$1",
+        [vm.id],
+      );
+      expect(rows[0]).toEqual({
+        save_done_seq: `${next}`,
+        save_done_ok: false,
+      });
+      // a periodic save with no request waiting changes nothing of that
+      shell.pushResult = "ok";
+      shell.checkpointWriting = false;
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET last_push_at = NOW() - interval '20 minutes' WHERE vm_id=$1",
+        [vm.id],
+      );
+      await saveCloudHomeNow(vm, target, shell, { trigger: "timer" });
+      row = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(row.save_done_seq).toBe(next);
+    });
+
+    test("the final save before stop answers the owner's waiting requests", async () => {
+      const { vm, shell } = await restoredVm();
+      const seq = (await requestCloudHomeSave(vm.id, `${vm.id}:g1`))!;
+      await saveCloudHomeBeforeStop(vm, target, {
+        controllerPublicKey: KEY,
+        shell,
+      });
+      const { rows } = await pool.query(
+        "SELECT save_done_seq, save_done_ok FROM compute_cloud_volumes WHERE vm_id=$1",
+        [vm.id],
+      );
+      expect(rows[0]).toEqual({ save_done_seq: `${seq}`, save_done_ok: true });
+    });
+
+    test("a save is accepted only if R2's HEAD, as the hub reads it, is what the VM reported", async () => {
+      const { vm, shell } = await restoredVm();
+      const before = (await getVmCloudVolume(vm.id, "home"))!;
+      // the VM reports a commit that R2 doesn't have
+      const run = shell.run.bind(shell);
+      shell.run = async (command: string, opts?: any) => {
+        const result = await run(command, opts);
+        if (command.includes("sb-cloud push")) shell.remote.delete(before.id);
+        return result;
+      };
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET last_push_at = NOW() - interval '20 minutes' WHERE vm_id=$1",
+        [vm.id],
+      );
+      expect(
+        await saveCloudHomeNow(vm, target, shell, { trigger: "timer" }),
+      ).toEqual({ home: "error" });
+      const after = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(after.head_generation).toBe(before.head_generation);
+      expect(after.error).toMatch(/HEAD in R2 .* is not what the VM reported/);
+    });
+
+    test("a start pulls what R2 has as the hub reads it, not what the VM's own status says", async () => {
+      const vm = await lifecycleVm({ ready: false });
+      const shell = new FakeVm();
+      await startCloudHome(vm, target, shell);
+      const v = (await getVmCloudVolume(vm.id, "home"))!;
+      // a save committed in R2, its record lost; the VM's status lies
+      shell.remote.set(v.id, { generation: 1, snapshot: snap(1) });
+      await releaseCloudVolumeInstance(vm.id, `${vm.id}:g1`);
+      const vm2 = { ...vm, instance_generation: 2 };
+      await instance(vm.id, 2);
+      const shell2 = new FakeVm(shell.remote);
+      shell2.headStatus = "garbled";
+      await startCloudHome(vm2, target, shell2);
+      expect(sbOps(shell2)).toContain("pull");
+      expect((await getVmCloudVolume(vm.id, "home"))!.head_generation).toBe(1);
+    });
+
+    test("over the storage cap: periodic and owner-requested saves are refused; the final save still runs", async () => {
+      const { vm, shell } = await restoredVm();
+      await pool.query(
+        `UPDATE compute_cloud_volumes
+            SET stored_bytes=150e9, pushed_bytes_since_measured=60e9,
+                last_push_at = NOW() - interval '20 minutes'
+          WHERE vm_id=$1`,
+        [vm.id],
+      );
+      shell.commands = [];
+      expect(
+        await saveCloudHomeNow(vm, target, shell, { trigger: "user" }),
+      ).toEqual({ home: "over-cap" });
+      expect(sbOps(shell)).not.toContain("push");
+      expect((await getVmCloudVolume(vm.id, "home"))!.error).toMatch(
+        /over this site's 200 GB cap/,
+      );
+      await saveCloudHomeBeforeStop(vm, target, {
+        controllerPublicKey: KEY,
+        shell,
+      });
+      expect(sbOps(shell)).toContain("push");
     });
   });
 });

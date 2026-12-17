@@ -17,6 +17,17 @@ let observedStatuses: string[] = [];
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({}),
 }));
+// the stop's intent check reads the VM as the lock would (here: the mocked db)
+jest.mock("./scheduled-stop", () => {
+  const actual = jest.requireActual("./scheduled-stop");
+  return {
+    ...actual,
+    lockedStopIntent: async (id: string, expected: any, opts: any) => {
+      const row = await require("./db").getComputeVmById(id);
+      return actual.stopIntentHolds(row, expected, opts) ? row : undefined;
+    },
+  };
+});
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
   getComputeVmById: async () => vmRow,
@@ -78,7 +89,11 @@ jest.mock("./cloud-home/lifecycle", () => ({
   ...jest.requireActual("./cloud-home/lifecycle"),
   // (the real one has nothing to save without an address on a server
   // that never became ready, or once its copy was released)
-  saveCloudHomeBeforeStop: async (_vm: any, target: any) => {
+  saveCloudHomeBeforeStop: async (_vm: any, target: any, opts: any) => {
+    if (opts?.serverGone) {
+      calls.push("final save: server known down");
+      return { outcome: "lost", last_saved_at: null };
+    }
     calls.push(target ? "save /home" : "final save check, no address");
     return target
       ? { outcome: "saved", roles: ["home"] }
@@ -317,6 +332,26 @@ describe("a stop whose boot disk delete failed (the scheduled stop's reconcile p
     expect(calls.indexOf("boot disk id cleared")).toBeLessThan(
       calls.indexOf("state stopped"),
     );
+    expect(vmRow.state).toBe("stopped");
+  });
+});
+
+describe("a server its provider stopped (e.g. a Spot price stop)", () => {
+  it("is not waited for: its unsaved /home is recorded lost, and the instance and its boot disk are deleted", async () => {
+    // (the price stop cleared the address and asked for a stop)
+    vmRow = nebiusVm({ state: "stopping", public_ip: null });
+    observedStatuses = ["stopped", "stopped"];
+    await reconcileWork().catch(() => undefined); // billing is not set up here
+    expect(calls).toContain("final save: server known down");
+    expect(calls).not.toContain("save /home");
+    const order = [
+      "delete instance",
+      "delete boot disk",
+      "boot disk id cleared",
+    ];
+    const firsts = order.map((c) => calls.indexOf(c));
+    expect(firsts.every((i) => i >= 0)).toBe(true);
+    expect([...firsts].sort((a, b) => a - b)).toEqual(firsts);
     expect(vmRow.state).toBe("stopped");
   });
 });

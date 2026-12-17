@@ -26,6 +26,9 @@ export interface CloudHomeStatusRow {
   /** restore_failed_instance is the VM's current instance */
   restore_failed?: boolean | null;
   restore_failures?: number | string | null;
+  save_request_seq?: number | string | null;
+  save_done_seq?: number | string | null;
+  save_done_ok?: boolean | null;
 }
 
 const STOP_BLOCKS = ["stale", "repair", "unsaved", "budget"] as const;
@@ -62,6 +65,9 @@ export function publicCloudHomeStatus(
       STOP_BLOCKS.find((b) => b === home?.stop_blocked) ?? null,
     restore_failed: !!home?.restore_failed,
     restore_failures: count(home?.restore_failures) ?? 0,
+    save_request_seq: count(home?.save_request_seq) ?? 0,
+    save_done_seq: count(home?.save_done_seq) ?? 0,
+    save_done_ok: home?.save_done_ok ?? null,
   };
 }
 
@@ -86,6 +92,7 @@ export async function cloudHomeStatuses(
     getPool().query(
       `SELECT v.vm_id, v.last_push_at, v.last_push_ms, v.last_push_bytes,
               v.last_restore_at, v.error, v.restore_failures,
+              v.save_request_seq, v.save_done_seq, v.save_done_ok,
               CASE WHEN v.stop_instance = vm.id || ':g' || vm.instance_generation
                    THEN v.stop_blocked END AS stop_blocked,
               v.restore_failed_instance = vm.id || ':g' || vm.instance_generation

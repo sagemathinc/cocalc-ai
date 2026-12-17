@@ -16,6 +16,7 @@
 
 import { recordCloudVolumeEventBestEffort } from "./audit";
 import {
+  CLOUD_HOME_REFRESH_CREDENTIAL_TTL_SECONDS,
   mintCloudVolumeCredentials,
   retireCloudVolumeCredentials,
   type CloudHomeCredentialReason,
@@ -33,6 +34,7 @@ import {
   sbCloudCommand,
   type CloudVolumeRole,
 } from "./sb-cloud";
+import type { HubHead } from "./hub-head";
 import {
   parseVmSecretsResult,
   removeVmSecretsCommand,
@@ -97,6 +99,11 @@ export interface CloudHomeContext {
    * names only): sb-cloud's raw output is never handed out, since it may
    * contain secrets */
   onProgress?: (progress: SbCloudProgress) => void;
+  /** the volume's HEAD in R2 as the hub itself reads it (hub-head.ts):
+   * decides whether a restore pulls, and confirms every pull and push (a
+   * VM's report is accepted only if R2 says the same). Without it, the
+   * VM's report is used (tests). */
+  hubHead?: (volume: CloudVolume) => Promise<HubHead>;
 }
 
 export type CloudHomeOutcome =
@@ -161,6 +168,41 @@ function forgetCredential(ctx: CloudHomeContext, role: CloudVolumeRole) {
   lastCredential.delete(key(ctx, role));
 }
 
+/** A failure that may be the credential's (expired, refused, or gone from
+ * the VM's tmpfs): only then is a reused one replaced. Any other failure
+ * (network, the VM, sb-cloud) keeps it, so a VM whose saves keep failing
+ * doesn't get a new credential minted for each. */
+export function credentialMayHaveFailed(outcome: {
+  kind: string;
+  message?: string;
+}): boolean {
+  if (outcome.kind === "credentials-expired") return true;
+  return /AccessDenied|SignatureDoesNotMatch|InvalidAccessKeyId|ExpiredToken|InvalidToken|\b40[13]\b|credential|SBCLOUD_CREDS|session.token/i.test(
+    `${outcome.message ?? ""}`,
+  );
+}
+
+/** The hub's own reading of R2's HEAD, compared with what the VM reported
+ * (only when the hub can read it: ctx.hubHead). Returns an error message
+ * if they differ, or if the hub couldn't tell. */
+async function hubHeadMismatch(
+  ctx: CloudHomeContext,
+  volume: CloudVolume,
+  reported: { generation: number | null; snapshot: string | null },
+): Promise<string | undefined> {
+  if (!ctx.hubHead) return undefined;
+  const r2 = await ctx.hubHead(volume);
+  if (r2.kind === "unknown") {
+    return "the hub could not read the volume's HEAD in R2 to confirm the save";
+  }
+  const generation = r2.kind === "head" ? r2.generation : null;
+  const snapshot = r2.kind === "head" ? r2.snapshot : null;
+  if (generation !== reported.generation || snapshot !== reported.snapshot) {
+    return `the volume's HEAD in R2 (generation ${generation ?? "none"}) is not what the VM reported (generation ${reported.generation ?? "none"})`;
+  }
+  return undefined;
+}
+
 /** Returns whether a credential already on the VM was reused. */
 async function installCredentials(
   ctx: CloudHomeContext,
@@ -175,6 +217,9 @@ async function installCredentials(
     role: volume.role,
     vm_id: ctx.vm.id,
     reason,
+    ...(reason === "refresh"
+      ? { ttl_seconds: CLOUD_HOME_REFRESH_CREDENTIAL_TTL_SECONDS }
+      : {}),
   });
   const password = await getCloudVolumePassword(volume);
   const result = await ctx.shell.run(writeVmSecretsCommand(volume.role), {
@@ -363,6 +408,7 @@ async function restoreCloudVolumeOnce(
     owning_bay_id: ctx.vm.owning_bay_id,
     role,
     bucket: ctx.bucket,
+    instance: ctx.vm.instance,
   });
   let initializedNow = false;
   try {
@@ -386,7 +432,27 @@ async function restoreCloudVolumeOnce(
     // just now, or one whose R2 HEAD is explicitly absent, starts empty; an
     // answer that is neither is a failed restore, never an empty /home.
     let pull = volume.head_generation != null;
-    if (!pull && !initializedNow) {
+    // the hub's own reading of R2's HEAD (if it can), for the decision and
+    // to confirm the pull
+    const r2Head =
+      ctx.hubHead && !initializedNow ? await ctx.hubHead(volume) : undefined;
+    if (r2Head?.kind === "unknown") {
+      return await recordFailure(volume, {
+        kind: "error",
+        message:
+          "the hub could not read this volume's HEAD in R2; not restoring /home",
+      });
+    }
+    if (r2Head) {
+      pull = r2Head.kind === "head";
+      if (!pull && volume.head_generation != null) {
+        return await recordFailure(volume, {
+          kind: "error",
+          message:
+            "the volume's HEAD is missing in R2, though the hub recorded a save; not starting with an empty /home",
+        });
+      }
+    } else if (!pull && !initializedNow) {
       const status = await runSbCloud(
         ctx,
         volume,
@@ -422,6 +488,16 @@ async function restoreCloudVolumeOnce(
         snapshot: pulled.head.snapshot,
         generation: pulled.head.generation,
       };
+      if (
+        r2Head?.kind === "head" &&
+        (r2Head.generation !== head.generation ||
+          r2Head.snapshot !== head.snapshot)
+      ) {
+        return await recordFailure(volume, {
+          kind: "error",
+          message: `the restored HEAD (generation ${head.generation}) is not the one the hub read in R2 (generation ${r2Head.generation})`,
+        });
+      }
       if (role === "ckpt") {
         // the staging directory becomes ~/ckpt only after a complete pull
         const done = await ctx.shell.run(finishCkptRestoreCommand(), {
@@ -531,9 +607,9 @@ async function pushCloudVolumeOnce(
     if (role === "home") await scrubHome(ctx);
     const push = await sbCloud(ctx, volume, "push", PUSH_TIMEOUT_MS);
     if (push.kind !== "ok") {
-      // a reused credential may be what failed (e.g. the VM's tmpfs was
-      // cleared): the next save mints a new one
-      if (reused) forgetCredential(ctx, role);
+      // a reused credential that may be what failed (e.g. the VM's tmpfs
+      // was cleared, or it expired): the next save mints a new one
+      if (reused && credentialMayHaveFailed(push)) forgetCredential(ctx, role);
       return await recordFailure(volume, push, recordCloudVolumePushFailure);
     }
     const base = volume.head_generation;
@@ -547,6 +623,17 @@ async function pushCloudVolumeOnce(
         push.head.generation === base &&
         push.head.snapshot === volume.head_snapshot
       ) {
+        const mismatch = await hubHeadMismatch(ctx, volume, {
+          generation: base,
+          snapshot: volume.head_snapshot,
+        });
+        if (mismatch) {
+          return await recordFailure(
+            volume,
+            { kind: "error", message: mismatch },
+            recordCloudVolumePushFailure,
+          );
+        }
         const recorded = await recordCloudVolumeUnchangedPush({
           id: volume.id,
           instance: ctx.vm.instance,
@@ -569,6 +656,18 @@ async function pushCloudVolumeOnce(
         recordCloudVolumePushFailure,
       );
     }
+    // accepted only if R2 has the HEAD the VM reported
+    const mismatch = await hubHeadMismatch(ctx, volume, {
+      generation: push.head!.generation!,
+      snapshot: push.head!.snapshot!,
+    });
+    if (mismatch) {
+      return await recordFailure(
+        volume,
+        { kind: "error", message: mismatch },
+        recordCloudVolumePushFailure,
+      );
+    }
     const recorded = await recordCloudVolumePush({
       id: volume.id,
       instance: ctx.vm.instance,
@@ -582,8 +681,9 @@ async function pushCloudVolumeOnce(
     if (recorded === "recorded") return { ok: true, ms };
     return await pushNotRecordedFailure(volume, recorded);
   } catch (err) {
-    if (reused) forgetCredential(ctx, role);
     const message = `${(err as Error)?.message ?? err}`;
+    if (reused && credentialMayHaveFailed({ kind: "error", message }))
+      forgetCredential(ctx, role);
     await recordCloudVolumePushFailure(volume.id, message);
     return failure("error", message);
   }

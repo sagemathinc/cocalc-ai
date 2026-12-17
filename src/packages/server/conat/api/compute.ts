@@ -31,6 +31,7 @@ import {
   cloudVolumePushAllowed,
   getVmCloudVolume,
   requestCloudHomeDiscard,
+  requestCloudHomeSave,
 } from "@cocalc/server/compute/cloud-home/volumes";
 import {
   assertNebiusSpotOffered,
@@ -76,6 +77,7 @@ import {
   commitStoppedVmChange,
   createStopSchedule,
   requestScheduledVmState,
+  stopWorkGenerations,
   startStopSchedule,
   stopCleanupPendingError,
   type ComputeQuotaAdmission,
@@ -344,6 +346,20 @@ async function resolveVmMutationActor(
   return { ...actor, projectId };
 }
 
+/** Spot pricing whose provider stops the VM when the price rises above a
+ * cap (Nebius): that stop gives /home no chance to be saved, and keeps the
+ * stopped server's disk billed, so a cloud /home VM can't use it. */
+export function assertCloudHomeSpotAllowed(
+  provider: Parameters<typeof getManagedComputeProviderCapabilities>[0],
+): void {
+  const capabilities = getManagedComputeProviderCapabilities(provider);
+  if (capabilities.spotPricing === "max-price") {
+    throw new Error(
+      `Spot pricing isn't available for cloud /home VMs on ${capabilities.label}: its price stop can't save /home first. Use standard pricing.`,
+    );
+  }
+}
+
 async function authorizeComputeMutation(opts: {
   actor: {
     account_id?: string;
@@ -371,6 +387,8 @@ async function authorizeComputeMutation(opts: {
       .update(opts.vm_id ?? "")
       .update("\0")
       .update(`${semanticRequest.operation ?? ""}`)
+      .update("\0")
+      .update(`${semanticRequest.cloud_home ?? ""}`)
       .update("\0")
       .update(requestedOperationId)
       .digest("hex");
@@ -1532,6 +1550,9 @@ export async function createVm(
   const pricingModel = opts.pricing_model;
   if (pricingModel !== "spot" && pricingModel !== "on_demand") {
     throw new Error("pricing_model must be spot or on_demand");
+  }
+  if (pricingModel === "spot" && opts.cloud_home === true) {
+    assertCloudHomeSpotAllowed(provider);
   }
   const spotSupported = computeMachineSupportsSpot(provider, machine);
   if (pricingModel === "spot" && !spotSupported) {
@@ -3315,18 +3336,20 @@ async function stopVmLocal(opts: {
   return await requestState({ ...opts, desired_state: "stopped" });
 }
 
-/** "Save /home now" is refused this soon after the last successful save:
- * each save mints an R2 credential with the site's token (a periodic save
- * reuses one; see run.ts) and scans /home. */
+/** "Save /home now" is refused this soon after the last save attempt
+ * (successful or not): a save may mint an R2 credential with the site's
+ * token (see run.ts) and scans /home. */
 export const CLOUD_HOME_SAVE_COOLDOWN_MS = 60_000;
 
 /** Save a running cloud /home VM's /home now: queues a save work item
  * (never deferred for a checkpoint being written). A save already QUEUED is
  * not repeated; one requested while a save runs is queued and runs after
  * it (the running one may have read /home before the request). Refused
- * within CLOUD_HOME_SAVE_COOLDOWN_MS of the last successful save. Only for
- * a VM whose current instance completed its restore of /home (else it must
- * not save). */
+ * within CLOUD_HOME_SAVE_COOLDOWN_MS of the last save attempt. Only for a
+ * VM whose current instance completed its restore of /home (else it must
+ * not save). Returns the VM with the request's number
+ * (cloud_home_save_seq): it is done when cloud_home_status.save_done_seq
+ * reaches it. Agents can't call it (the hub API requires an account). */
 async function saveCloudHomeLocal(opts: {
   account_id?: string;
   id_or_name: string;
@@ -3353,20 +3376,26 @@ async function saveCloudHomeLocal(opts: {
       `/home of compute VM '${vm.name}' hasn't been restored on its current server yet, so it can't be saved`,
     );
   }
-  if (
-    home.last_push_at &&
-    Date.now() - home.last_push_at.valueOf() < CLOUD_HOME_SAVE_COOLDOWN_MS
-  ) {
+  const lastAttempt = Math.max(
+    home.last_push_at?.valueOf() ?? 0,
+    home.last_push_error_at?.valueOf() ?? 0,
+  );
+  if (lastAttempt && Date.now() - lastAttempt < CLOUD_HOME_SAVE_COOLDOWN_MS) {
     const seconds = Math.ceil(
-      (CLOUD_HOME_SAVE_COOLDOWN_MS -
-        (Date.now() - home.last_push_at.valueOf())) /
-        1000,
+      (CLOUD_HOME_SAVE_COOLDOWN_MS - (Date.now() - lastAttempt)) / 1000,
     );
     throw new Error(
-      `/home of compute VM '${vm.name}' was saved less than a minute ago; try again in ${seconds} s`,
+      `/home of compute VM '${vm.name}' was saved (or a save was tried) less than a minute ago; try again in ${seconds} s`,
     );
   }
-  // only a QUEUED save is not repeated (enqueue skips it)
+  const seq = await requestCloudHomeSave(vm.id, cloudHomeInstance(vm));
+  if (seq == null) {
+    throw new Error(
+      `/home of compute VM '${vm.name}' hasn't been restored on its current server yet, so it can't be saved`,
+    );
+  }
+  // only a QUEUED save is not repeated (enqueue skips it): a queued
+  // periodic save then takes the request (and becomes the owner's)
   await enqueueComputeWork({
     resource_id: vm.id,
     action: "cloud_home_save",
@@ -3374,7 +3403,7 @@ async function saveCloudHomeLocal(opts: {
     payload: { trigger: "user" },
     dedupe: "queued",
   });
-  return publicVm(vm);
+  return { ...(await publicVm(vm)), cloud_home_save_seq: seq };
 }
 
 /** "Stop and discard unsaved changes": the owner's explicit choice for a
@@ -3410,54 +3439,60 @@ async function stopVmDiscardUnsavedLocal(opts: {
     browser_id: opts.browser_id,
     session_hash: opts.session_hash,
   });
+  // the request, its audit event and the stop that acts on it, together;
+  // the stop runs now (a queued slow retry is moved up)
+  const stopping = vm.desired_state !== "running";
   const recorded = await requestCloudHomeDiscard({
     vm_id: vm.id,
     instance: cloudHomeInstance(vm),
     account_id: accountId,
+    audit: {
+      owner_account_id: vm.owner_account_id,
+      project_id: vm.project_id ?? null,
+      idempotency_key: idempotencyKey,
+      state: vm.state,
+      details: {
+        instance_generation: vm.instance_generation,
+        error: `${vm.error ?? ""}`.slice(0, 1000),
+      },
+    },
+    stop_work: stopping
+      ? {
+          idempotency_key: `cloud-home-discard:${vm.id}:${idempotencyKey}`,
+          payload: stopWorkGenerations(vm),
+        }
+      : undefined,
   });
   if (!recorded) {
     throw new Error(
       `compute VM '${vm.name}' has no stop waiting for a decision about unsaved /home changes`,
     );
   }
-  const next =
-    vm.desired_state === "stopped"
-      ? vm
-      : await requestScheduledVmState({
-          vm,
-          desired_state: "stopped",
-          actor_kind: "account",
-          idempotency_key: idempotencyKey,
-        });
-  await appendComputeEvent({
-    vm,
-    actor_account_id: accountId,
-    actor_kind: "account",
-    action: "cloud_home_discard_requested",
-    idempotency_key: idempotencyKey,
-    old_state: vm.state,
-    new_state: vm.state,
-    status: "requested",
-    details: {
-      instance_generation: vm.instance_generation,
-      error: `${vm.error ?? ""}`.slice(0, 1000),
-    },
-  });
-  await enqueueComputeWork({
-    resource_id: vm.id,
-    action: "stop",
-    idempotency_key: `cloud-home-discard:${vm.id}:${idempotencyKey}`,
-  });
+  // started again meanwhile: stopped now (its reconcile runs the stop)
+  const next = stopping
+    ? vm
+    : await requestScheduledVmState({
+        vm,
+        desired_state: "stopped",
+        actor_kind: "account",
+        idempotency_key: idempotencyKey,
+      });
   return publicVm(next);
 }
 
 /** The owner's cloud /home volumes without a live VM: kept when their VM
  * was deleted, or being deleted (until their stored bytes are removed).
- * Volumes live on the bay that owned their VM: this lists this bay's. */
+ * Volumes live on the bay that owned their VM: in a multibay cluster this
+ * lists every bay's (each bay reports the volumes it owns). */
 export async function listCloudVolumes(opts: {
   account_id?: string;
 }): Promise<ComputeCloudVolume[]> {
   const accountId = requireAccount(opts.account_id);
+  if (routeComputeOwnerRead()) {
+    return (await listComputeOwnerCloudVolumes(accountId)).map(
+      ({ owner_account_id: _owner, ...v }) => v,
+    );
+  }
   return (await listOwnerCloudVolumes(accountId)).map((v) => ({
     id: v.id,
     role: v.role,
@@ -3970,6 +4005,9 @@ async function setVmMachineTypeLocal(opts: {
       `the existing ${vm.boot_disk_gb} GB boot disk is too small for ${machine.machine_type}; ${minimumBootDiskGb} GB is required`,
     );
   }
+  if (vm.desired_pricing_model === "spot" && cloudHomeEnabled(vm)) {
+    assertCloudHomeSpotAllowed(provider);
+  }
   const spotSupported = computeMachineSupportsSpot(provider, machine);
   if (vm.desired_pricing_model === "spot" && !spotSupported) {
     throw new Error(
@@ -4221,6 +4259,9 @@ async function setVmPricingModelLocal(opts: {
     return await publicVm(vm);
   }
   assertStoppedVmChangeSupported(vm.provider, "pricing model");
+  if (opts.pricing_model === "spot" && cloudHomeEnabled(vm)) {
+    assertCloudHomeSpotAllowed(vm.provider);
+  }
   if (
     opts.pricing_model === "spot" &&
     !getManagedComputeProviderCapabilities(vm.provider).supportsSpot
@@ -4332,17 +4373,32 @@ async function deleteVmLocal(opts: {
   session_hash?: string;
   id_or_name: string;
   idempotency_key: string;
-  /** a cloud /home VM's /home: deleted (the default) or kept */
+  /** a cloud /home VM's /home: deleted or kept (required from the owner;
+   * an agent's omitted value keeps it) */
   cloud_home?: CloudHomeOnVmDelete;
   agent_auth?: ComputeAgentAuth;
 }) {
-  const cloudHome = opts.cloud_home ?? "delete";
-  if (cloudHome !== "delete" && cloudHome !== "keep") {
+  if (
+    opts.cloud_home != null &&
+    opts.cloud_home !== "delete" &&
+    opts.cloud_home !== "keep"
+  ) {
     throw new Error("cloud_home must be 'delete' or 'keep'");
   }
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
+  // what happens to a cloud /home VM's /home is never assumed for the
+  // owner; an agent that doesn't say keeps it (deleting it is the owner's
+  // explicit choice, shown in the grant request)
+  const cloudHome: CloudHomeOnVmDelete | undefined = cloudHomeEnabled(vm)
+    ? (opts.cloud_home ?? (opts.agent_auth ? "keep" : undefined))
+    : undefined;
+  if (cloudHomeEnabled(vm) && !cloudHome) {
+    throw new Error(
+      `compute VM '${vm.name}' keeps /home in cloud storage: say whether to delete or keep it (cloud_home: 'delete' or 'keep')`,
+    );
+  }
   await authorizeComputeMutation({
     actor: opts,
     action: "destructive",
@@ -4352,36 +4408,43 @@ async function deleteVmLocal(opts: {
       operation: "delete-vm",
       operation_id: opts.idempotency_key,
       vm_id: vm.id,
+      ...(cloudHome ? { cloud_home: cloudHome } : {}),
     },
     require_fresh_auth: true,
   });
-  // A cloud /home VM: the decision and the crypto-shred of its /home (or
-  // the record that the owner keeps it) commit together.
-  const next = cloudHomeEnabled(vm)
-    ? (
-        await recordVmDeletion({
-          vm_id: vm.id,
-          cloud_home: cloudHome,
-          actor_account_id: accountId,
-          actor_kind: actorKind,
-          idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
-        })
-      ).vm
-    : (await updateComputeVm(vm.id, {
-        desired_state: "deleted",
-        state: "deleting",
-      }))!;
-  await appendComputeEvent({
-    vm: next,
-    actor_account_id: accountId,
-    actor_kind: actorKind,
-    action: "delete",
-    idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
-    old_state: vm.state,
-    new_state: "deleting",
-    status: "requested",
-    ...(cloudHomeEnabled(vm) ? { details: { cloud_home: cloudHome } } : {}),
-  });
+  // A cloud /home VM: the decision (made once) and the crypto-shred of its
+  // /home (or the record that the owner keeps it) commit together.
+  let replay = false;
+  let next: ComputeVmRow;
+  if (cloudHome) {
+    const recorded = await recordVmDeletion({
+      vm_id: vm.id,
+      cloud_home: cloudHome,
+      actor_account_id: accountId,
+      actor_kind: actorKind,
+      idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
+    });
+    next = recorded.vm;
+    replay = recorded.replay;
+  } else {
+    next = (await updateComputeVm(vm.id, {
+      desired_state: "deleted",
+      state: "deleting",
+    }))!;
+  }
+  if (!replay) {
+    await appendComputeEvent({
+      vm: next,
+      actor_account_id: accountId,
+      actor_kind: actorKind,
+      action: "delete",
+      idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
+      old_state: vm.state,
+      new_state: "deleting",
+      status: "requested",
+      ...(cloudHome ? { details: { cloud_home: cloudHome } } : {}),
+    });
+  }
   await enqueueComputeWork({
     resource_id: vm.id,
     action: "delete",

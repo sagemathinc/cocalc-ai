@@ -84,7 +84,8 @@ function isSamePendingRequest(
     current.action === next.action &&
     current.operation === next.operation &&
     current.operation_id === next.operation_id &&
-    (current.vm_id ?? null) === (next.vm_id ?? null),
+    (current.vm_id ?? null) === (next.vm_id ?? null) &&
+    (current.cloud_home ?? null) === (next.cloud_home ?? null),
   );
 }
 
@@ -244,7 +245,10 @@ export async function requireAgentComputeGrant(
       approvedRequest?.operation === opts.request?.operation &&
       approvedRequest?.operation_id === opts.request?.operation_id &&
       (approvedRequest?.vm_id ?? null) ===
-        (opts.vm_id ?? opts.request?.vm_id ?? null));
+        (opts.vm_id ?? opts.request?.vm_id ?? null) &&
+      // the owner approved this disposition of the VM's /home
+      (approvedRequest?.cloud_home ?? null) ===
+        (opts.request?.cloud_home ?? null));
   if (grant && (!allowedActions.includes(opts.action) || !exactMutation)) {
     const request: Record<string, unknown> = {
       action: opts.action,
@@ -259,6 +263,10 @@ export async function requireAgentComputeGrant(
       hourly_usd: Number(opts.request?.hourly_usd ?? 0),
       total_authorized_usd: Number(opts.request?.total_authorized_usd ?? 0),
       ttl_minutes: Number(opts.request?.ttl_minutes ?? 0),
+      ...(opts.request?.cloud_home === "delete" ||
+      opts.request?.cloud_home === "keep"
+        ? { cloud_home: opts.request.cloud_home }
+        : {}),
       requested_at: new Date().toISOString(),
       // new for every request written: an approval names the revision the
       // owner reviewed (approveAgentComputeGrant)

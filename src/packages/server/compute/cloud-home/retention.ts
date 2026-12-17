@@ -494,6 +494,9 @@ async function recordRetentionOutcome(
             SET retention_last_at=NOW(), retention_error=NULL,
                 retention_next_at=NOW() + ($2::int * interval '1 millisecond'),
                 stored_bytes=COALESCE($3::bigint, stored_bytes),
+                -- measured now: the cap's estimate counts saves from here
+                pushed_bytes_since_measured=CASE WHEN $3::bigint IS NULL
+                     THEN pushed_bytes_since_measured ELSE 0 END,
                 stored_bytes_at=CASE WHEN $3::bigint IS NULL
                                      THEN stored_bytes_at ELSE NOW() END
           WHERE id=$1`,

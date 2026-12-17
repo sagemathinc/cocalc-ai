@@ -292,6 +292,7 @@ export type SiteSettingsExtrasKeys =
   | "managed_vm_home_r2_bucket"
   | "managed_vm_home_sb_cloud_sha256"
   | "managed_vm_home_retention_enabled"
+  | "managed_vm_home_max_volume_gb"
   | "blob_storage_heading"
   | "blob_storage_backend"
   | "blob_r2_bucket"
@@ -1695,6 +1696,19 @@ export const EXTRAS: SettingsExtras = {
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",
     order: 66,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_max_volume_gb: {
+    name: "Managed VM /home: storage cap per volume (GB)",
+    desc: "Periodic and owner-requested saves of a cloud /home volume are refused once its estimated size in R2 is above this many GB (the size from the last retention run plus what saves added since; history included). The final save before a stop is still done. Default 200.",
+    default: "200",
+    valid: only_pos_int,
+    to_val: to_int,
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 67,
     show: cloudflare_self_mode,
     hidden: true,
   },

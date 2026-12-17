@@ -36,6 +36,7 @@ import {
 } from "@cocalc/backend/r2";
 import getPool, { type PoolClient } from "@cocalc/database/pool";
 import type { ComputeVmRow } from "../types";
+import { scheduledStopLockKey } from "../vm-lock";
 import { getCloudHomeConfig } from "./config";
 import {
   cloudVolumePrefixes,
@@ -153,6 +154,37 @@ export async function shredCloudVolumes(
                 'role', s.role, 'reason', $2::text),
               NOW()
          FROM shredded s
+       RETURNING 1),
+     -- every credential minted for these volumes that hasn't expired is
+     -- retired now (R2 can't revoke one alone: it stays valid until its
+     -- expiry, which the event keeps)
+     retired AS (
+       INSERT INTO compute_resource_events (
+         id, resource_kind, resource_id, owner_account_id, project_id,
+         actor_account_id, actor_kind, action, idempotency_key, old_state,
+         new_state, status, details, created_at)
+       SELECT gen_random_uuid(), 'cloud_volume', m.resource_id,
+              m.owner_account_id, NULL, $1, $3,
+              'cloud_home_credential_retired',
+              'cloud-home-credential:retire:' || (m.details->>'credential_id'),
+              NULL, NULL, 'success',
+              jsonb_build_object(
+                'vm_id', m.details->'vm_id', 'role', m.details->'role',
+                'reason', 'shred', 'permission', m.details->'permission',
+                'credential_id', m.details->'credential_id',
+                'expires_at', m.details->'expires_at'),
+              NOW()
+         FROM compute_resource_events m
+         JOIN shredded s ON m.resource_id = s.id
+        WHERE m.resource_kind='cloud_volume'
+          AND m.action='cloud_home_credential_minted'
+          AND m.details->>'credential_id' IS NOT NULL
+          AND (m.details->>'expires_at')::timestamptz > NOW()
+          AND NOT EXISTS (
+            SELECT 1 FROM compute_resource_events r
+             WHERE r.resource_id = m.resource_id
+               AND r.action='cloud_home_credential_retired'
+               AND r.details->>'credential_id' = m.details->>'credential_id')
        RETURNING 1)
      -- (a data-modifying CTE runs whether or not it is referenced)
      SELECT id, role, COALESCE(vm_id, detached_from_vm_id) AS vm_id
@@ -189,25 +221,66 @@ async function inTransaction<T>(
 /** What happens to a deleted VM's cloud /home. */
 export type CloudHomeOnVmDelete = "delete" | "keep";
 
-/** The owner (or an agent) deletes a VM: in ONE transaction, the VM is
- * marked for deletion and, unless its /home is kept, its volumes are
- * crypto-shredded; a kept /home gets an audit event too. Returns the VM
- * row and the shredded volumes. */
+/** The VM's /home disposition once its deletion is decided
+ * (compute_vms.metadata.cloud_home_on_delete): decided once. */
+export const CLOUD_HOME_ON_DELETE_KEY = "cloud_home_on_delete";
+
+/** The owner (or an agent) deletes a VM: in ONE transaction, under the
+ * VM's lock (the one starts take), the VM is marked for deletion with its
+ * /home disposition, and, unless its /home is kept, its volumes are
+ * crypto-shredded; a kept /home gets an audit event too. The disposition
+ * is decided once: the same decision again changes nothing (replay: true),
+ * a different one is refused (a kept /home can be deleted later on its
+ * own, deleteKeptCloudVolume). Returns the VM row and the shredded
+ * volumes. */
 export async function recordVmDeletion(opts: {
   vm_id: string;
   cloud_home: CloudHomeOnVmDelete;
   actor_account_id: string;
   actor_kind: string;
   idempotency_key: string;
-}): Promise<{ vm: ComputeVmRow; shredded: ShreddedCloudVolume[] }> {
+}): Promise<{
+  vm: ComputeVmRow;
+  shredded: ShreddedCloudVolume[];
+  replay: boolean;
+}> {
+  if (opts.cloud_home !== "delete" && opts.cloud_home !== "keep") {
+    throw new Error("cloud_home must be 'delete' or 'keep'");
+  }
   return await inTransaction(async (db) => {
-    const { rows } = await db.query<ComputeVmRow>(
-      `UPDATE compute_vms SET desired_state='deleted', state='deleting',
-              updated_at=NOW()
-        WHERE id=$1 AND deleted_at IS NULL RETURNING *`,
+    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+      scheduledStopLockKey(opts.vm_id),
+    ]);
+    const { rows: locked } = await db.query<ComputeVmRow>(
+      "SELECT * FROM compute_vms WHERE id=$1 FOR UPDATE",
       [opts.vm_id],
     );
-    if (!rows[0]) throw new Error("compute VM not found");
+    const current = locked[0];
+    if (!current || current.deleted_at) {
+      throw new Error("compute VM not found");
+    }
+    const decided = current.metadata?.[CLOUD_HOME_ON_DELETE_KEY];
+    if (decided === opts.cloud_home) {
+      return { vm: current, shredded: [], replay: true };
+    }
+    if (decided === "delete" || decided === "keep") {
+      throw Object.assign(
+        new Error(
+          decided === "keep"
+            ? "this VM is already being deleted with its /home kept; delete the kept /home on its own (Kept /home data) once the VM is gone"
+            : "this VM is already being deleted together with its /home",
+        ),
+        { code: 409 },
+      );
+    }
+    const { rows } = await db.query<ComputeVmRow>(
+      `UPDATE compute_vms SET desired_state='deleted', state='deleting',
+              metadata=jsonb_set(COALESCE(metadata, '{}'::jsonb),
+                                 '{${CLOUD_HOME_ON_DELETE_KEY}}', to_jsonb($2::text)),
+              updated_at=NOW()
+        WHERE id=$1 RETURNING *`,
+      [opts.vm_id, opts.cloud_home],
+    );
     if (opts.cloud_home === "keep") {
       // kept by the owner: expires after CLOUD_VOLUME_KEEP_DAYS.owner
       await db.query(
@@ -237,7 +310,7 @@ export async function recordVmDeletion(opts: {
           CLOUD_VOLUME_KEEP_DAYS.owner,
         ],
       );
-      return { vm: rows[0], shredded: [] };
+      return { vm: rows[0], shredded: [], replay: false };
     }
     const shredded = await shredCloudVolumes(db, {
       selector: { vm_id: opts.vm_id },
@@ -246,7 +319,7 @@ export async function recordVmDeletion(opts: {
       actor_kind: opts.actor_kind,
       idempotency_key: opts.idempotency_key,
     });
-    return { vm: rows[0], shredded };
+    return { vm: rows[0], shredded, replay: false };
   });
 }
 

@@ -52,11 +52,15 @@ import {
   SB_CLOUD_BIN,
   SB_CLOUD_STATE_HOME,
 } from "./sb-cloud";
+import { readCloudVolumeHeadOnHub } from "./hub-head";
 import {
   beginCloudHomeFinalSave,
   blockCloudHomeFinalSave,
   cancelCloudHomeFinalSave,
+  cloudHomeSaveRequests,
+  cloudVolumeEstimatedBytes,
   cloudVolumePushAllowed,
+  finishCloudHomeSaveRequests,
   getVmCloudVolume,
   getVmCloudVolumes,
   recordCloudHomeFinalSaveAttempt,
@@ -236,7 +240,18 @@ async function contextFor(
     r2: config.r2,
     bucket: config.bucket,
     shell,
+    // R2's HEAD as the hub reads it: the restore decision, and every save's
+    // confirmation (never only the VM's word)
+    hubHead: (volume) => readCloudVolumeHeadOnHub(volume, vm.id),
   };
+}
+
+/** The storage cap per volume (site setting managed_vm_home_max_volume_gb,
+ * default 200 GB), in bytes. */
+export async function cloudHomeVolumeCapBytes(): Promise<number> {
+  const settings = (await getServerSettings()) as Record<string, unknown>;
+  const gb = Number(settings.managed_vm_home_max_volume_gb ?? 200);
+  return (Number.isFinite(gb) && gb > 0 ? gb : 200) * 1e9;
 }
 
 export type ShellTarget = Omit<VmShellTarget, "vm_id" | "generation">;
@@ -357,7 +372,10 @@ export type CloudHomeFinalSaveResult =
       last_saved_at: Date | null;
     }
   /** the server is gone and its copy wasn't saved */
-  | { outcome: "lost"; last_saved_at: Date | null };
+  | { outcome: "lost"; last_saved_at: Date | null }
+  /** the stop no longer holds (e.g. the owner started the VM again):
+   * nothing was done */
+  | { outcome: "cancelled" };
 
 export type FinalSavePlan =
   | { action: "save" }
@@ -509,6 +527,10 @@ export async function saveCloudHomeBeforeStop(
     serverGone?: boolean;
     /** called once a save is really attempted */
     onSaving?: () => Promise<void>;
+    /** whether the stop still holds (re-checked under the lock a start
+     * takes) right before anything is done to the server: quiescing its
+     * user, saving, or deleting it unsaved */
+    stillWanted?: () => Promise<boolean>;
     shell?: VmShell;
   } = {},
 ): Promise<CloudHomeFinalSaveResult> {
@@ -523,6 +545,13 @@ export async function saveCloudHomeBeforeStop(
     serverGone: !!opts.serverGone || facts.gone,
     hasAddress: !!target?.host,
   });
+  if (
+    plan.action !== "error" &&
+    opts.stillWanted &&
+    !(await opts.stillWanted())
+  ) {
+    return { outcome: "cancelled" };
+  }
   switch (plan.action) {
     case "nothing":
       await releaseCloudVolumeInstance(vm.id, instance);
@@ -597,6 +626,8 @@ export async function saveCloudHomeBeforeStop(
   const saved: string[] = [];
   let volumes: CloudVolume[] = [];
   let ctx: CloudHomeContext | undefined;
+  // the owner's "Save /home now" requests made before it: covered by it
+  const requests = await cloudHomeSaveRequests(vm.id);
   await opts.onSaving?.();
   try {
     await recordCloudHomeFinalSaveAttempt(vm.id, instance);
@@ -651,6 +682,7 @@ export async function saveCloudHomeBeforeStop(
   }
   // every copy is saved: this instance may not push any more
   await releaseCloudVolumeInstance(vm.id, instance);
+  await finishCloudHomeSaveRequests(vm.id, requests.seq, true);
   for (const volume of volumes) {
     try {
       await removeCloudVolumeSecrets(ctx!, volume);
@@ -664,6 +696,16 @@ export async function saveCloudHomeBeforeStop(
     }
   }
   return { outcome: "saved", roles: saved };
+}
+
+/** When this instance's final save was first attempted (its time budget
+ * counts from then): recorded now if it wasn't yet, e.g. when what failed
+ * came before the save itself (the controller identity). */
+export async function cloudHomeFinalSaveStartedAt(
+  vm: CloudHomeVm,
+): Promise<Date> {
+  const home = await beginCloudHomeFinalSave(vm.id, cloudHomeInstance(vm));
+  return home?.stop_requested_at ?? new Date();
 }
 
 /** The final save waits for the owner: recorded on the home volume (shown,
@@ -706,6 +748,11 @@ export async function recordCloudHomeSaveError(
 ): Promise<void> {
   const home = await getVmCloudVolume(vm_id, "home");
   if (home) await recordCloudVolumePushFailure(home.id, message);
+  // the owner's requests waiting for this save: it failed
+  const requests = await cloudHomeSaveRequests(vm_id);
+  if (requests.pending) {
+    await finishCloudHomeSaveRequests(vm_id, requests.seq, false);
+  }
 }
 
 async function checkpointBeingWritten(shell: VmShell): Promise<boolean> {
@@ -734,12 +781,35 @@ export async function saveCloudHomeNow(
   }),
   opts: { trigger?: "timer" | "user" } = {},
 ): Promise<Record<string, string>> {
-  const trigger = opts.trigger ?? "timer";
+  // the owner's requests made so far are covered by this save (it reads
+  // /home after this); one still waiting makes it the owner's save, even
+  // if it was queued as a periodic one: never deferred for a checkpoint
+  const requests = await cloudHomeSaveRequests(vm.id);
+  const trigger =
+    opts.trigger === "user" || requests.pending ? "user" : "timer";
+  let homeOk = false;
+  try {
+    const outcomes = await saveVolumesNow(vm, shell, trigger);
+    homeOk = outcomes.home === "saved" || outcomes.home === "unchanged";
+    return outcomes;
+  } finally {
+    if (requests.pending) {
+      await finishCloudHomeSaveRequests(vm.id, requests.seq, homeOk);
+    }
+  }
+}
+
+async function saveVolumesNow(
+  vm: CloudHomeVm,
+  shell: VmShell,
+  trigger: "timer" | "user",
+): Promise<Record<string, string>> {
   const ctx = await contextFor(vm, shell);
   const instance = ctx.vm.instance;
   const volumes = (await getVmCloudVolumes(vm.id)).filter((v) =>
     cloudVolumePushAllowed(v, instance),
   );
+  const capBytes = volumes.length ? await cloudHomeVolumeCapBytes() : 0;
   const checkpoint =
     trigger === "timer" && volumes.length > 0
       ? await checkpointBeingWritten(shell)
@@ -772,6 +842,17 @@ export async function saveCloudHomeNow(
           { vm_id: vm.id, role: volume.role },
         );
       }
+    }
+    // the storage cap: no more periodic or owner-requested saves once the
+    // volume is estimated above it (the final save at stop still runs)
+    if (cloudVolumeEstimatedBytes(volume) > capBytes) {
+      const gb = Math.round(capBytes / 1e9);
+      await recordCloudVolumePushFailure(
+        volume.id,
+        `/home in cloud storage is over this site's ${gb} GB cap per volume (saved history included), so it isn't saved while the VM runs; stopping the VM still saves it. Ask support to raise the cap.`,
+      );
+      outcomes[volume.role] = "over-cap";
+      continue;
     }
     const result = await pushCloudVolume(ctx, volume.role, "refresh");
     outcomes[volume.role] = result.ok

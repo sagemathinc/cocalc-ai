@@ -78,11 +78,15 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         stop_instance text, stop_requested_at timestamp,
         stop_attempt_at timestamp, stop_blocked varchar(16),
         discard_requested_at timestamp, discard_requested_by uuid,
-        push_skipped_since timestamp);
+        push_skipped_since timestamp, stored_bytes bigint,
+        pushed_bytes_since_measured bigint, save_request_seq bigint,
+        save_done_seq bigint, save_done_ok boolean);
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
       CREATE TABLE compute_vms(id uuid PRIMARY KEY, state text,
         desired_state text, metadata jsonb,
-        instance_generation bigint DEFAULT 1, deleted_at timestamp);
+        instance_generation bigint DEFAULT 1, deleted_at timestamp,
+        owner_account_id uuid);
+      CREATE TABLE accounts(account_id uuid PRIMARY KEY, deleted boolean);
       CREATE TABLE compute_resource_work(id uuid PRIMARY KEY, state text,
         locked_by text, locked_at timestamp, attempt integer,
         updated_at timestamp);
@@ -118,6 +122,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       owning_bay_id: "bay-0",
       role,
       bucket: "test-bucket",
+      instance: `${vm_id}:g1`,
     });
   }
 
@@ -439,7 +444,8 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         [
           id,
           opts.state ?? "ready",
-          opts.desired ?? "running",
+          // (a first volume is made only for a VM meant to run)
+          "running",
           { cloud_home: opts.cloud ?? true },
         ],
       );
@@ -453,6 +459,10 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
           head_generation: null,
         });
       }
+      await pool.query("UPDATE compute_vms SET desired_state=$2 WHERE id=$1", [
+        id,
+        opts.desired ?? "running",
+      ]);
       const ago = opts.lastPushMinAgo === undefined ? 20 : opts.lastPushMinAgo;
       await pool.query(
         `UPDATE compute_cloud_volumes

@@ -15,10 +15,41 @@ let work: { resource_id: string; action: string; state: string }[] = [];
 const inserts: any[][] = [];
 const events: any[][] = [];
 const discards: any[][] = [];
+const stopWork: any[] = [];
+const movedUp: string[] = [];
 const mockRoute = jest.fn(async (..._a: any[]) => undefined);
 const mockFreshAuth = jest.fn(async (..._a: any[]) => undefined);
 
 function query(sql: string, params: any[] = []) {
+  if (/^\s*(BEGIN|COMMIT|ROLLBACK)/.test(sql)) return { rows: [] };
+  if (/INSERT INTO compute_resource_work[\s\S]*'stop'/.test(sql)) {
+    // the discard's stop, in its transaction: unless one is queued
+    const [, resource_id, idempotency_key, payload] = params;
+    inserts.push(params);
+    if (
+      !work.some(
+        (w) =>
+          w.resource_id === resource_id &&
+          w.action === "stop" &&
+          w.state === "queued",
+      )
+    ) {
+      work.push({ resource_id, action: "stop", state: "queued" });
+      stopWork.push({ idempotency_key, payload });
+    }
+    return { rows: [], rowCount: 1 };
+  }
+  if (/UPDATE compute_resource_work SET not_before=NOW\(\)/.test(sql)) {
+    movedUp.push(params[0]);
+    return { rows: [], rowCount: 0 };
+  }
+  if (/SET save_request_seq=/.test(sql)) {
+    if (homeRow?.state === "ready" && homeRow.restored_instance === params[1]) {
+      homeRow.save_request_seq = Number(homeRow.save_request_seq ?? 0) + 1;
+      return { rows: [{ save_request_seq: homeRow.save_request_seq }] };
+    }
+    return { rows: [] };
+  }
   if (/INSERT INTO compute_resource_work/.test(sql)) {
     inserts.push(params);
     expect(sql).toMatch(/NOT EXISTS/);
@@ -68,7 +99,13 @@ function query(sql: string, params: any[] = []) {
 
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
-  default: () => ({ query: async (sql: string, p?: any[]) => query(sql, p) }),
+  default: () => ({
+    query: async (sql: string, p?: any[]) => query(sql, p),
+    connect: async () => ({
+      query: async (sql: string, p?: any[]) => query(sql, p),
+      release: () => undefined,
+    }),
+  }),
 }));
 jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
   ...jest.requireActual("@cocalc/server/compute/owner-resource-mutation"),
@@ -148,6 +185,8 @@ beforeEach(() => {
   inserts.length = 0;
   events.length = 0;
   discards.length = 0;
+  stopWork.length = 0;
+  movedUp.length = 0;
   mockFreshAuth.mockReset();
 });
 
@@ -179,15 +218,39 @@ describe("compute.saveCloudHome", () => {
     expect(inserts[0][4]).toEqual({ trigger: "user" });
   });
 
-  it("is refused within a minute of the last successful save", async () => {
+  it("is refused within a minute of the last save attempt, successful or not", async () => {
     homeRow = home({ last_push_at: new Date(Date.now() - 20_000) });
     await expect(saveCloudHome(request())).rejects.toThrow(
-      /saved less than a minute ago; try again in \d+ s/,
+      /less than a minute ago; try again in \d+ s/,
+    );
+    // a failed save counts too: a VM whose saves keep failing isn't saved
+    // (and a credential minted) on every click
+    homeRow = home({
+      last_push_at: new Date(Date.now() - 3600_000),
+      last_push_error_at: new Date(Date.now() - 10_000),
+    });
+    await expect(saveCloudHome(request())).rejects.toThrow(
+      /less than a minute ago; try again in \d+ s/,
     );
     expect(inserts).toHaveLength(0);
     homeRow = home({ last_push_at: new Date(Date.now() - 61_000) });
     await saveCloudHome(request());
     expect(inserts).toHaveLength(1);
+  });
+
+  it("returns the request's number, to wait for its own save's outcome", async () => {
+    homeRow = home({ save_request_seq: 4, save_done_seq: 4 });
+    const first = await saveCloudHome(request());
+    expect(first.cloud_home_save_seq).toBe(5);
+    expect(first.cloud_home_status).toMatchObject({
+      save_request_seq: 5,
+      save_done_seq: 4,
+    });
+    // a second request while the first is queued: its own (higher) number,
+    // the same queued save
+    const second = await saveCloudHome(request({ idempotency_key: "save-2" }));
+    expect(second.cloud_home_save_seq).toBe(6);
+    expect(work).toHaveLength(1);
   });
 
   it("is routed to the VM's owning bay like stop and start", async () => {
@@ -209,6 +272,9 @@ describe("compute.saveCloudHome", () => {
       stop_waiting_for_owner: null,
       restore_failed: false,
       restore_failures: 0,
+      save_request_seq: 1,
+      save_done_seq: 0,
+      save_done_ok: null,
     });
     const text = JSON.stringify(vm);
     for (const secret of [
@@ -288,6 +354,42 @@ describe("compute.stopVmDiscardUnsaved", () => {
     expect(events[0]).toEqual(
       expect.arrayContaining([ACCOUNT, "cloud_home_discard_requested"]),
     );
+    expect(work).toEqual([
+      { resource_id: VM_ID, action: "stop", state: "queued" },
+    ]);
+    // bound to this stop of this server; a queued slow retry runs now
+    expect(stopWork).toEqual([
+      {
+        idempotency_key: `cloud-home-discard:${VM_ID}:discard-1`,
+        payload: { stop_generation: 0, instance_generation: 3 },
+      },
+    ]);
+    expect(movedUp).toEqual([VM_ID]);
+  });
+
+  it("a slow retry already queued is moved up, not duplicated", async () => {
+    ownedVm = runningVm({ desired_state: "stopped" });
+    homeRow = waiting();
+    work = [{ resource_id: VM_ID, action: "stop", state: "queued" }];
+    await stopVmDiscardUnsaved(request({ idempotency_key: "discard-2" }));
+    expect(movedUp).toEqual([VM_ID]);
+    expect(work).toHaveLength(1);
+    expect(stopWork).toEqual([]);
+  });
+
+  it("a VM being deleted with its /home kept can have its unsaved changes discarded too", async () => {
+    ownedVm = runningVm({
+      desired_state: "deleted",
+      state: "ready",
+      metadata: {
+        temporary_home: true,
+        cloud_home: true,
+        cloud_home_on_delete: "keep",
+      },
+    });
+    homeRow = waiting();
+    await stopVmDiscardUnsaved(request({ idempotency_key: "discard-3" }));
+    expect(discards).toHaveLength(1);
     expect(work).toEqual([
       { resource_id: VM_ID, action: "stop", state: "queued" },
     ]);

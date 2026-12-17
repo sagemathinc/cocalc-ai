@@ -26,6 +26,17 @@ const enqueueComputeWork = jest.fn(async () => undefined);
 const nebiusComputeSpotPriceStopCap = jest.fn();
 const stopProviderComputeVm = jest.fn(async () => undefined);
 
+// the stop's intent check reads the VM as the lock would (here: the mocked db)
+jest.mock("./scheduled-stop", () => {
+  const actual = jest.requireActual("./scheduled-stop");
+  return {
+    ...actual,
+    lockedStopIntent: async (id: string, expected: any, opts: any) => {
+      const row = await require("./db").getComputeVmById(id);
+      return actual.stopIntentHolds(row, expected, opts) ? row : undefined;
+    },
+  };
+});
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
   getComputeVmById: async () => vmRow,

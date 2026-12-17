@@ -139,7 +139,9 @@ describePostgres(
         stop_instance text, stop_requested_at timestamp,
         stop_attempt_at timestamp, stop_blocked varchar(16),
         discard_requested_at timestamp, discard_requested_by uuid,
-        push_skipped_since timestamp, detached_from_vm_id uuid,
+        push_skipped_since timestamp,
+        pushed_bytes_since_measured bigint, save_request_seq bigint,
+        save_done_seq bigint, save_done_ok boolean, detached_from_vm_id uuid,
         detached_at timestamp, stored_bytes bigint,
         stored_bytes_at timestamp, retention_next_at timestamp,
         retention_last_at timestamp, retention_error text,
@@ -152,6 +154,11 @@ describePostgres(
         status text, details jsonb, created_at timestamp);
       CREATE TABLE compute_cloud_home_keys(name varchar(64) PRIMARY KEY,
         key_encrypted text, created_at timestamp);
+      CREATE TABLE compute_vms(id uuid PRIMARY KEY,
+        desired_state text DEFAULT 'running', metadata jsonb DEFAULT '{}',
+        instance_generation bigint DEFAULT 1, deleted_at timestamp,
+        owner_account_id uuid);
+      CREATE TABLE accounts(account_id uuid PRIMARY KEY, deleted boolean);
     `);
     });
 
@@ -176,14 +183,22 @@ describePostgres(
       await pool?.end();
     });
 
-    async function readyVolume(role: "home" | "ckpt" = "home") {
-      const v = await ensureCloudVolume({
-        vm_id: randomUUID(),
+    /** a running VM's first volume */
+    async function newVolume(role: "home" | "ckpt" = "home") {
+      const vm_id = randomUUID();
+      await pool.query("INSERT INTO compute_vms(id) VALUES ($1)", [vm_id]);
+      return await ensureCloudVolume({
+        vm_id,
         owner_account_id: randomUUID(),
         owning_bay_id: "bay-0",
         role,
         bucket: "vm-home",
+        instance: `${vm_id}:g1`,
       });
+    }
+
+    async function readyVolume(role: "home" | "ckpt" = "home") {
+      const v = await newVolume(role);
       await pool.query(
         "UPDATE compute_cloud_volumes SET state='ready', head_generation=3 WHERE id=$1",
         [v.id],
@@ -416,13 +431,7 @@ describePostgres(
     });
 
     test("only ready volumes with a confirmed save, never shredded ones", async () => {
-      const fresh = await ensureCloudVolume({
-        vm_id: randomUUID(),
-        owner_account_id: randomUUID(),
-        owning_bay_id: "bay-0",
-        role: "home",
-        bucket: "vm-home",
-      });
+      const fresh = await newVolume();
       const shredded = await readyVolume();
       await pool.query(
         "UPDATE compute_cloud_volumes SET state='deleting', password_encrypted=NULL WHERE id=$1",

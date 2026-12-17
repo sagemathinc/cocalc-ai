@@ -17,6 +17,7 @@ const mockFreshAuth = jest.fn(async (..._a: any[]) => undefined);
 const mockRecordVmDeletion = jest.fn(async (opts: any) => ({
   vm: { ...ownedVm, desired_state: "deleted", state: "deleting" },
   shredded: opts.cloud_home === "delete" ? [{ id: "v", role: "home" }] : [],
+  replay: false,
 }));
 const mockDeleteKept = jest.fn(async (..._a: any[]) => ({
   found: true,
@@ -121,8 +122,17 @@ const del = (overrides: any = {}) => ({
 });
 
 describe("compute.deleteVm of a cloud /home VM", () => {
-  it("deletes /home by default: the decision and the shred are one call (one transaction)", async () => {
-    const result = await deleteVm(del());
+  it("the owner must say what happens to /home: nothing is assumed", async () => {
+    await expect(deleteVm(del())).rejects.toThrow(
+      /keeps \/home in cloud storage: say whether to delete or keep it/,
+    );
+    expect(mockRecordVmDeletion).not.toHaveBeenCalled();
+    expect(work).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
+  it("deletes /home when asked: the decision and the shred are one call (one transaction)", async () => {
+    const result = await deleteVm(del({ cloud_home: "delete" }));
     expect(mockFreshAuth).toHaveBeenCalled();
     expect(mockRecordVmDeletion).toHaveBeenCalledWith({
       vm_id: VM_ID,
@@ -154,9 +164,36 @@ describe("compute.deleteVm of a cloud /home VM", () => {
     expect(work).toEqual([]);
   });
 
+  it("the same decision again (a retry) records nothing new", async () => {
+    mockRecordVmDeletion.mockResolvedValueOnce({
+      vm: { ...ownedVm, desired_state: "deleted", state: "deleting" },
+      shredded: [],
+      replay: true,
+    });
+    await deleteVm(del({ cloud_home: "keep" }));
+    expect(events.find((e) => e.includes("delete"))).toBeUndefined();
+    // (the deletion's work is idempotent: queued again only if missing)
+    expect(work[0]).toEqual(expect.arrayContaining([VM_ID, "delete"]));
+  });
+
+  it("a different decision than the first is refused", async () => {
+    mockRecordVmDeletion.mockRejectedValueOnce(
+      Object.assign(new Error("already being deleted with its /home kept"), {
+        code: 409,
+      }),
+    );
+    await expect(deleteVm(del({ cloud_home: "delete" }))).rejects.toThrow(
+      /already being deleted/,
+    );
+    expect(events).toEqual([]);
+    expect(work).toEqual([]);
+  });
+
   it("without fresh auth nothing is shredded", async () => {
     mockFreshAuth.mockRejectedValueOnce(new Error("fresh auth required"));
-    await expect(deleteVm(del())).rejects.toThrow(/fresh auth/);
+    await expect(deleteVm(del({ cloud_home: "delete" }))).rejects.toThrow(
+      /fresh auth/,
+    );
     expect(mockRecordVmDeletion).not.toHaveBeenCalled();
   });
 

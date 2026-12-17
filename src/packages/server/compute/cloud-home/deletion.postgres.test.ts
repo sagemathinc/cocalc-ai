@@ -130,7 +130,9 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
         stop_instance text, stop_requested_at timestamp,
         stop_attempt_at timestamp, stop_blocked varchar(16),
         discard_requested_at timestamp, discard_requested_by uuid,
-        push_skipped_since timestamp, detached_from_vm_id uuid,
+        push_skipped_since timestamp, stored_bytes bigint,
+        pushed_bytes_since_measured bigint, save_request_seq bigint,
+        save_done_seq bigint, save_done_ok boolean, detached_from_vm_id uuid,
         detached_at timestamp, delete_requested_at timestamp,
         delete_requested_by uuid, delete_reason varchar(32),
         cleanup_attempts integer, cleanup_next_at timestamp,
@@ -140,7 +142,8 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
       CREATE TABLE compute_vms(id uuid PRIMARY KEY, name text, state text,
         desired_state text, metadata jsonb,
         instance_generation bigint DEFAULT 1, deleted_at timestamp,
-        updated_at timestamp);
+        updated_at timestamp, owner_account_id uuid);
+      CREATE TABLE accounts(account_id uuid PRIMARY KEY, deleted boolean);
       CREATE TABLE compute_resource_events(id uuid PRIMARY KEY,
         resource_kind text, resource_id uuid, owner_account_id uuid,
         project_id uuid, actor_account_id uuid, actor_kind text,
@@ -178,6 +181,7 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
           owning_bay_id: "bay-0",
           role,
           bucket: "vm-home",
+          instance: `${vm_id}:g1`,
         }),
       );
     }
@@ -286,6 +290,227 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
         idempotency_key: "missing",
       }),
     ).rejects.toThrow(/not found/);
+  });
+
+  test("a VM's /home disposition is decided once: the same request is a no-op, a different one is refused", async () => {
+    const owner = randomUUID();
+    const { vm_id, volumes } = await vmWithVolumes(owner);
+    const [home] = volumes;
+    const keep = (key: string) =>
+      recordVmDeletion({
+        vm_id,
+        cloud_home: "keep",
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: key,
+      });
+    const first = await keep("k1");
+    expect(first.replay).toBe(false);
+    expect(first.vm.metadata.cloud_home_on_delete).toBe("keep");
+    const replay = await keep("k1");
+    expect(replay.replay).toBe(true);
+    // a retry with the same key but the other choice, and another request
+    for (const key of ["k1", "k2"]) {
+      await expect(
+        recordVmDeletion({
+          vm_id,
+          cloud_home: "delete",
+          actor_account_id: owner,
+          actor_kind: "account",
+          idempotency_key: key,
+        }),
+      ).rejects.toThrow(/already being deleted with its \/home kept/);
+    }
+    // still kept, readable, with one kept event and no deleted one
+    expect((await row(home.id)).state).toBe("new");
+    expect(await getCloudVolumePassword(home)).toBeTruthy();
+    expect((await events(home.id)).map((e) => e.action)).toEqual([
+      "cloud_home_volume_kept",
+    ]);
+    // the other way round
+    const other = await vmWithVolumes(owner);
+    await recordVmDeletion({
+      vm_id: other.vm_id,
+      cloud_home: "delete",
+      actor_account_id: owner,
+      actor_kind: "account",
+      idempotency_key: "d1",
+    });
+    await expect(
+      recordVmDeletion({
+        vm_id: other.vm_id,
+        cloud_home: "keep",
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: "d1",
+      }),
+    ).rejects.toThrow(/already being deleted together with its \/home/);
+  });
+
+  test("two different decisions racing: exactly one is recorded", async () => {
+    const owner = randomUUID();
+    const { vm_id, volumes } = await vmWithVolumes(owner);
+    const results = await Promise.allSettled(
+      (["keep", "delete"] as const).map((cloud_home) =>
+        recordVmDeletion({
+          vm_id,
+          cloud_home,
+          actor_account_id: owner,
+          actor_kind: "account",
+          idempotency_key: "same-key",
+        }),
+      ),
+    );
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const actions = (await events(volumes[0].id)).map((e) => e.action);
+    expect(actions).toHaveLength(1);
+    expect(["cloud_home_volume_kept", "cloud_home_volume_deleted"]).toContain(
+      actions[0],
+    );
+  });
+
+  describe("a first volume and the VM's deletion are serialized", () => {
+    async function startingVm(owner: string) {
+      const vm_id = randomUUID();
+      await pool.query(
+        `INSERT INTO compute_vms(id, name, state, desired_state, metadata, owner_account_id)
+         VALUES ($1, 'v', 'starting', 'running', '{"cloud_home": true}', $2)`,
+        [vm_id, owner],
+      );
+      return vm_id;
+    }
+    const firstVolume = (vm_id: string, owner: string) =>
+      ensureCloudVolume({
+        vm_id,
+        owner_account_id: owner,
+        owning_bay_id: "bay-0",
+        role: "home",
+        bucket: "vm-home",
+        instance: `${vm_id}:g1`,
+      });
+    const deleteHome = (vm_id: string, owner: string) =>
+      recordVmDeletion({
+        vm_id,
+        cloud_home: "delete",
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: "del",
+      });
+    const volumesOf = async (vm_id: string) =>
+      (
+        await pool.query(
+          "SELECT state, password_encrypted FROM compute_cloud_volumes WHERE vm_id=$1",
+          [vm_id],
+        )
+      ).rows;
+
+    test("deleted first: a restore still in flight creates no volume", async () => {
+      const owner = randomUUID();
+      const vm_id = await startingVm(owner);
+      await deleteHome(vm_id, owner);
+      await expect(firstVolume(vm_id, owner)).rejects.toThrow(
+        /not creating its cloud \/home: the VM is being deleted/,
+      );
+      expect(await volumesOf(vm_id)).toEqual([]);
+      // after the server is gone: nothing kept for the owner
+      await vmDeleted(vm_id);
+      expect(await listOwnerCloudVolumes(owner)).toEqual([]);
+    });
+
+    test("created first: the deletion then shreds it", async () => {
+      const owner = randomUUID();
+      const vm_id = await startingVm(owner);
+      await firstVolume(vm_id, owner);
+      await deleteHome(vm_id, owner);
+      expect(await volumesOf(vm_id)).toEqual([
+        { state: "deleting", password_encrypted: null },
+      ]);
+    });
+
+    test("racing on the VM's lock: never a readable volume of a VM whose /home was deleted", async () => {
+      for (let i = 0; i < 4; i++) {
+        const owner = randomUUID();
+        const vm_id = await startingVm(owner);
+        const ops =
+          i % 2
+            ? [firstVolume(vm_id, owner), deleteHome(vm_id, owner)]
+            : [deleteHome(vm_id, owner), firstVolume(vm_id, owner)];
+        await Promise.allSettled(ops);
+        for (const v of await volumesOf(vm_id)) {
+          expect(v).toEqual({ state: "deleting", password_encrypted: null });
+        }
+      }
+    });
+
+    test("not for a VM no longer meant to run this server, or of a deleted account", async () => {
+      const owner = randomUUID();
+      const vm_id = await startingVm(owner);
+      // a later instance runs now
+      await pool.query(
+        "UPDATE compute_vms SET instance_generation=2 WHERE id=$1",
+        [vm_id],
+      );
+      await expect(firstVolume(vm_id, owner)).rejects.toThrow(
+        /no longer meant to run this server/,
+      );
+      await pool.query(
+        "UPDATE compute_vms SET instance_generation=1 WHERE id=$1",
+        [vm_id],
+      );
+      await pool.query(
+        "INSERT INTO accounts(account_id, deleted) VALUES ($1, true)",
+        [owner],
+      );
+      await expect(firstVolume(vm_id, owner)).rejects.toThrow(
+        /account is deleted/,
+      );
+      expect(await volumesOf(vm_id)).toEqual([]);
+    });
+  });
+
+  test("deleting a volume retires its credentials that haven't expired (they stay valid until their expiry)", async () => {
+    const owner = randomUUID();
+    const { vm_id, volumes } = await vmWithVolumes(owner);
+    const [home] = volumes;
+    const minted = (credential_id: string, expires_at: Date) =>
+      pool.query(
+        `INSERT INTO compute_resource_events (id, resource_kind, resource_id,
+           owner_account_id, actor_kind, action, idempotency_key, status,
+           details, created_at)
+         VALUES ($1, 'cloud_volume', $2, $3, 'system',
+                 'cloud_home_credential_minted', $4, 'success', $5, NOW())`,
+        [
+          randomUUID(),
+          home.id,
+          owner,
+          `cloud-home-credential:mint:${credential_id}`,
+          {
+            vm_id,
+            role: "home",
+            reason: "refresh",
+            permission: "object-read-write",
+            credential_id,
+            expires_at: expires_at.toISOString(),
+          },
+        ],
+      );
+    await minted("live1", new Date(Date.now() + 3600_000));
+    await minted("expired1", new Date(Date.now() - 60_000));
+    await recordVmDeletion({
+      vm_id,
+      cloud_home: "delete",
+      actor_account_id: owner,
+      actor_kind: "account",
+      idempotency_key: "del",
+    });
+    const retired = (await events(home.id)).filter(
+      (e) => e.action === "cloud_home_credential_retired",
+    );
+    expect(retired).toHaveLength(1);
+    expect(retired[0].details).toMatchObject({
+      credential_id: "live1",
+      reason: "shred",
+    });
   });
 
   test("kept: listed for the owner, then deleted by the owner only", async () => {

@@ -194,6 +194,66 @@ describeRealPostgres("a stopped VM's move and start (real PostgreSQL)", () => {
     }
   });
 
+  it("a start supersedes queued stop work, and a stop decided before it no longer holds", async () => {
+    const read = await insertVm({ state: "ready", desired_state: "stopped" });
+    const expected = stop.stopWorkGenerations(read);
+    await getPool().query(
+      `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,not_before,created_at,updated_at)
+       VALUES ($1,'vm',$2,'stop','cloud-home-save-retry:test',$3,'queued',0,NOW() + interval '10 minutes',NOW(),NOW())`,
+      [randomUUID(), read.id, expected],
+    );
+    expect(await stop.lockedStopIntent(read.id, expected)).toMatchObject({
+      id: read.id,
+    });
+    await start(read);
+    const { rows } = await getPool().query(
+      "SELECT action, state, error FROM compute_resource_work WHERE resource_id=$1 ORDER BY queue_order",
+      [read.id],
+    );
+    expect(rows).toEqual([
+      { action: "stop", state: "done", error: "superseded by a start" },
+      { action: "reconcile", state: "queued", error: null },
+    ]);
+    // the captured stop no longer holds: running again, new stop generation
+    expect(await stop.lockedStopIntent(read.id, expected)).toBeUndefined();
+    // nor once stopped again (a newer stop generation)
+    await stop.requestScheduledVmState({
+      vm: await readVm(read.id),
+      desired_state: "stopped",
+      actor_kind: "human",
+      idempotency_key: randomUUID(),
+    });
+    expect(await stop.lockedStopIntent(read.id, expected)).toBeUndefined();
+    const again = await readVm(read.id);
+    expect(
+      await stop.lockedStopIntent(read.id, stop.stopWorkGenerations(again)),
+    ).toMatchObject({ id: read.id });
+  });
+
+  it("a stop's intent check waits for a start committing on the VM's lock", async () => {
+    const read = await insertVm({ state: "ready", desired_state: "stopped" });
+    const expected = stop.stopWorkGenerations(read);
+    const blocker = await getPool().connect();
+    let check: Promise<unknown>;
+    try {
+      await blocker.query("BEGIN");
+      await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        stop.scheduledStopLockKey(read.id),
+      ]);
+      check = stop.lockedStopIntent(read.id, expected);
+      await waitForLockWaiters((sql) => getPool().query(sql), 1);
+      // the start commits while the stop's check waits
+      await blocker.query(
+        "UPDATE compute_vms SET desired_state='running', stop_generation=stop_generation+1 WHERE id=$1",
+        [read.id],
+      );
+      await blocker.query("COMMIT");
+    } finally {
+      blocker.release();
+    }
+    await expect(check!).resolves.toBeUndefined();
+  });
+
   it("a move waits for a stop's pending boot disk cleanup", async () => {
     const read = await insertVm({
       metadata: {

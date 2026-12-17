@@ -179,6 +179,25 @@ Table({
       type: "timestamp",
       desc: "When stored_bytes was measured.",
     },
+    pushed_bytes_since_measured: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "Bytes confirmed saves added since stored_bytes was measured (all of them, if never): with stored_bytes, the hub's size estimate for the storage cap.",
+    },
+    save_request_seq: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "Owner-requested saves ('Save /home now') so far: each request gets the next number.",
+    },
+    save_done_seq: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "The latest request a finished save covered (a save covers the requests made before it started).",
+    },
+    save_done_ok: {
+      type: "boolean",
+      desc: "Whether the save that covered save_done_seq succeeded.",
+    },
     retention_next_at: {
       type: "timestamp",
       desc: "When the hub's next retention run (sb-cloud forget --prune) of this volume may start (daily after a success; sooner after a retriable failure).",

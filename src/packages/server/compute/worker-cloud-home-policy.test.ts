@@ -24,8 +24,10 @@ const events: any[] = [];
 const enqueued: any[] = [];
 const notices: string[] = [];
 const vmUpdates: any[] = [];
+const lockedChecks: any[] = [];
 const waitingFor = new Set<string>();
 let providerStatus = "running";
+let finalSaveStartedAt = new Date();
 const mockSave = jest.fn();
 const mockStartCloudHome = jest.fn();
 const mockSaveNow = jest.fn();
@@ -79,6 +81,17 @@ jest.mock("./db", () => ({
     return "w2";
   },
 }));
+jest.mock("./scheduled-stop", () => {
+  const actual = jest.requireActual("./scheduled-stop");
+  return {
+    ...actual,
+    // the row as the lock would read it
+    lockedStopIntent: async (_id: string, expected: any, opts: any) => {
+      lockedChecks.push(expected);
+      return actual.stopIntentHolds(vmRow, expected, opts) ? vmRow : undefined;
+    },
+  };
+});
 jest.mock("./contract", () => ({
   ...jest.requireActual("./contract"),
   isComputeVmV2: () => true,
@@ -116,6 +129,7 @@ jest.mock("./cloud-home/lifecycle", () => ({
     return newly;
   },
   cloudHomeStopCancelled: async () => false,
+  cloudHomeFinalSaveStartedAt: async () => finalSaveStartedAt,
 }));
 jest.mock("./funding/resource-notices", () => ({
   deliverComputeResourceNotices: async () => undefined,
@@ -194,6 +208,8 @@ beforeEach(() => {
   enqueued.length = 0;
   notices.length = 0;
   vmUpdates.length = 0;
+  lockedChecks.length = 0;
+  finalSaveStartedAt = new Date();
   waitingFor.clear();
   providerStatus = "running";
   mockSave.mockReset();
@@ -319,6 +335,107 @@ describe("the final save before stop", () => {
       }),
     );
     expect(calls).toContain("provider stop");
+  });
+});
+
+describe("a stop that no longer holds does nothing", () => {
+  it("a slow retry queued after the budget, then the owner starts the VM again: the captured stop work changes nothing", async () => {
+    vmRow = hyperstackVm({ stop_generation: 4 });
+    mockSave.mockRejectedValue(
+      new CloudHomeStopError(
+        "network unreachable",
+        "transient",
+        ago(STOP_PUSH_BUDGET_MS + 60_000),
+      ),
+    );
+    await work("stop");
+    const retry = enqueued.find((w) => w.action === "stop");
+    expect(retry.payload).toEqual({
+      stop_generation: 4,
+      instance_generation: 3,
+    });
+    // the owner starts it: running again, a new stop generation, no deadline
+    vmRow = {
+      ...vmRow,
+      state: "ready",
+      desired_state: "running",
+      stop_generation: 5,
+      stop_at: null,
+      error: null,
+    };
+    calls.length = 0;
+    vmUpdates.length = 0;
+    mockSave.mockReset();
+    mockSave.mockResolvedValue({ outcome: "saved", roles: ["home"] });
+    await handleComputeWork({
+      id: "w-retry",
+      resource_kind: "vm",
+      resource_id: VM_ID,
+      action: "stop",
+      idempotency_key: retry.idempotency_key,
+      payload: retry.payload,
+    } as any);
+    expect(mockSave).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+    expect(vmUpdates).toEqual([]);
+    expect(vmRow).toMatchObject({ state: "ready", desired_state: "running" });
+  });
+
+  it("even if the VM is meant to be stopped again later: stop work for an earlier stop generation does nothing", async () => {
+    vmRow = hyperstackVm({ stop_generation: 6 });
+    mockSave.mockResolvedValue({ outcome: "saved", roles: ["home"] });
+    await work("stop", { stop_generation: 4, instance_generation: 3 });
+    expect(mockSave).not.toHaveBeenCalled();
+    expect(calls).not.toContain("provider stop");
+  });
+
+  it("stop work for a server since replaced (another instance generation) does nothing", async () => {
+    vmRow = hyperstackVm({ stop_generation: 4, instance_generation: 7 });
+    mockSave.mockResolvedValue({ outcome: "saved", roles: ["home"] });
+    await work("stop", { stop_generation: 4, instance_generation: 3 });
+    expect(mockSave).not.toHaveBeenCalled();
+    expect(calls).not.toContain("provider stop");
+  });
+
+  it("the start is accepted while the final save is being prepared: the user is not quiesced", async () => {
+    vmRow = hyperstackVm({ stop_generation: 4 });
+    mockSave.mockImplementation(async (_vm: any, _target: any, opts: any) => {
+      // a start commits before the save quiesces the user
+      vmRow = { ...vmRow, desired_state: "running", stop_generation: 5 };
+      return (await opts.stillWanted())
+        ? { outcome: "saved", roles: ["home"] }
+        : { outcome: "cancelled" };
+    });
+    await work("stop", { stop_generation: 4, instance_generation: 3 });
+    expect(mockSave).toHaveBeenCalledTimes(1);
+    expect(calls).not.toContain("provider stop");
+    expect(calls).not.toContain("state stopping");
+  });
+
+  it("the stop of a start given up on, superseded by a new start, does nothing", async () => {
+    vmRow = hyperstackVm({
+      state: "starting",
+      desired_state: "running",
+      stop_generation: 2,
+    });
+    await work("stop", { stop_generation: 1, instance_generation: 3 });
+    expect(calls).toEqual([]);
+    expect(mockSave).not.toHaveBeenCalled();
+  });
+
+  it("a failure before the save itself (e.g. the controller identity) uses the same time budget", async () => {
+    vmRow = hyperstackVm();
+    mockSave.mockRejectedValue(new Error("could not load the controller key"));
+    finalSaveStartedAt = ago(STOP_PUSH_BUDGET_MS + 60_000);
+    await work("stop");
+    expect(calls).not.toContain("provider stop");
+    expect(vmRow.state).toBe("ready");
+    expect(vmRow.error).toMatch(/controller key/);
+    expect(notices).toEqual(["cloud_home_save_failing"]);
+    // and within the budget it is retried soon, like any transient failure
+    finalSaveStartedAt = ago(60_000);
+    const err = await work("stop").catch((e) => e);
+    expect(err).toBeInstanceOf(RetryableComputeWorkError);
   });
 });
 

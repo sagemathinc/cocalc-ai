@@ -33,6 +33,9 @@ describe("the public cloud /home summary", () => {
       stop_waiting_for_owner: null,
       restore_failed: false,
       restore_failures: 0,
+      save_request_seq: 0,
+      save_done_seq: 0,
+      save_done_ok: null,
     });
   });
 
@@ -47,6 +50,9 @@ describe("the public cloud /home summary", () => {
       stop_waiting_for_owner: null,
       restore_failed: false,
       restore_failures: 0,
+      save_request_seq: 0,
+      save_done_seq: 0,
+      save_done_ok: null,
     });
   });
 

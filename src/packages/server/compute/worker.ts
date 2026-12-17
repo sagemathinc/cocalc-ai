@@ -163,6 +163,7 @@ import {
 } from "./vm-ssh-identity";
 import {
   cloudHomeEnabled,
+  cloudHomeFinalSaveStartedAt,
   cloudHomeInstanceGone,
   cloudHomeStopCancelled,
   cloudHomeStopWaitsForOwner,
@@ -176,6 +177,7 @@ import {
   type CloudHomeFinalSaveResult,
 } from "./cloud-home/lifecycle";
 import {
+  CLOUD_HOME_ON_DELETE_KEY,
   cleanupDeletedCloudVolumes,
   detachCloudVolumesOfDeletedVm,
 } from "./cloud-home/deletion";
@@ -200,7 +202,10 @@ import {
 } from "./schema";
 import {
   enqueueScheduledComputeStops,
-  scheduledStopLockKey,
+  lockedStopIntent,
+  stopWorkGenerations,
+  stopWorkGenerationsFromPayload,
+  type StopWorkGenerations,
 } from "./scheduled-stop";
 import {
   closeDedicatedHostPurchaseSessionForAccount,
@@ -811,6 +816,7 @@ export async function enforceComputeVmFunding() {
         resource_id: vm.id,
         action: "stop",
         idempotency_key: `billing-stop:${vm.id}:${deprovisionAfter}`,
+        payload: stopWorkGenerations(vm),
       });
     }
   }
@@ -3014,6 +3020,8 @@ async function stopKeepingNothingWithError(
       action: "stop",
       idempotency_key: `${GAVE_UP_START_STOP_PREFIX}${vm.id}:${vm.instance_generation}:${retryAt.toISOString()}`,
       not_before: retryAt,
+      // a start accepted meanwhile supersedes it (and owns the server)
+      payload: stopWorkGenerations(next),
     });
     return "stopping";
   }
@@ -3149,34 +3157,45 @@ export function stopWorkKeepsError(
   );
 }
 
-async function stop(vm: ComputeVmRow, keepError = false) {
+/** A stop acts only while it still holds (stopIntentHolds): the VM is
+ * still meant to be stopped or deleted, with the stop schedule and
+ * instance generations it was decided for (`expected`, from the stop
+ * work's payload; else as `vm` was read). It is checked under the lock a
+ * start takes, held only for that check (never through the final save of
+ * /home), and again just before a cloud /home VM's user is quiesced. A stop
+ * that no longer holds does nothing: e.g. queued before the owner started
+ * the VM again, or for a server since replaced. */
+async function stop(
+  vm: ComputeVmRow,
+  keepError = false,
+  expected: StopWorkGenerations = stopWorkGenerations(vm),
+) {
   const error = keepError ? (vm.error ?? null) : null;
-  if (vm.stop_at && vm.stop_at.valueOf() <= Date.now()) {
-    await withSessionAdvisoryLock({
-      lockKey: scheduledStopLockKey(vm.id),
-      fn: async () => {
-        const current = await getComputeVmById(vm.id);
-        if (
-          !current ||
-          current.desired_state !== "stopped" ||
-          current.stop_generation !== vm.stop_generation ||
-          !current.stop_at ||
-          current.stop_at.valueOf() > Date.now()
-        )
-          return;
-        await stopCurrentVm(current, error);
-      },
+  const scheduled = !!vm.stop_at && vm.stop_at.valueOf() <= Date.now();
+  const current = await lockedStopIntent(vm.id, expected, { scheduled });
+  if (!current) {
+    logger.info("managed compute stop no longer wanted; nothing done", {
+      vm: vm.id.slice(0, 8),
+      desired_state: vm.desired_state,
     });
     return;
   }
-  await stopCurrentVm(vm, error);
+  await stopCurrentVm(current, error, expected, scheduled);
 }
 
-async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
+async function stopCurrentVm(
+  vm: ComputeVmRow,
+  error: string | null = null,
+  expected: StopWorkGenerations = stopWorkGenerations(vm),
+  scheduled = false,
+) {
   if (cloudHomeEnabled(vm)) {
     // Never delete a server holding unsaved /home: kept (and billed) until
     // its final save is confirmed, or the owner discards the changes.
-    if ((await finalCloudHomeSave(vm, error)) === "wait-owner") return;
+    const saved = await finalCloudHomeSave(vm, error, async () => {
+      return !!(await lockedStopIntent(vm.id, expected, { scheduled }));
+    });
+    if (saved !== "proceed") return;
   }
   await updateComputeVm(vm.id, { state: "stopping", error });
   const deletesBootDisk = stopDeletesKeptBootDisk(vm);
@@ -3261,7 +3280,8 @@ const CLOUD_HOME_BLOCK_NOTICE = {
 async function finalCloudHomeSave(
   vm: ComputeVmRow,
   error: string | null,
-): Promise<"proceed" | "wait-owner"> {
+  stillWanted: () => Promise<boolean>,
+): Promise<"proceed" | "wait-owner" | "cancelled"> {
   const save = (serverGone = false) =>
     observeVmPhase(vm, "cloud_home_save", async () =>
       withComputeVmControllerIdentity(vm, async (identity) =>
@@ -3278,6 +3298,7 @@ async function finalCloudHomeSave(
           {
             controllerPublicKey: identity.publicKey,
             serverGone,
+            stillWanted,
             // shown as stopping only once a save is really attempted (not
             // on each reconcile pass of a stop waiting for the owner)
             onSaving: async () => {
@@ -3289,16 +3310,39 @@ async function finalCloudHomeSave(
     );
   let result: CloudHomeFinalSaveResult | undefined;
   try {
-    result = await save();
-  } catch (err) {
-    if (!(err instanceof CloudHomeStopError)) throw err;
+    // a server without an address that the provider reports stopped or
+    // gone (e.g. its provider stopped it) can't be saved from: its unsaved
+    // changes are lost (recorded), and the stop goes on
+    result = await save(!vm.public_ip && (await providerServerDown(vm)));
+  } catch (caught) {
+    if (caught instanceof ComputeWorkLeaseLostError) throw caught;
+    // anything else that failed (e.g. the controller identity) is a
+    // transient failure too: retried within the same time budget
+    const err =
+      caught instanceof CloudHomeStopError
+        ? caught
+        : new CloudHomeStopError(
+            `Couldn't save /home before stopping, so the VM was not stopped: ${(caught as Error)?.message ?? caught}`,
+            "transient",
+            await cloudHomeFinalSaveStartedAt(vm),
+          );
     if (err.kind === "transient" && !err.waiting) {
       // a server already gone can't be saved from: nothing to wait for
       if (await providerServerGone(vm)) {
-        result = await save(true);
+        try {
+          result = await save(true);
+        } catch (again) {
+          if (again instanceof ComputeWorkLeaseLostError) throw again;
+        }
       }
     }
     if (!result) return await cloudHomeStopNotDone(vm, err);
+  }
+  if (result.outcome === "cancelled") {
+    logger.info("cloud /home final save: the stop is no longer wanted", {
+      vm: vm.id.slice(0, 8),
+    });
+    return "cancelled";
   }
   if (result && (result.outcome === "lost" || result.outcome === "discarded")) {
     await appendComputeEvent({
@@ -3320,6 +3364,17 @@ async function finalCloudHomeSave(
     });
   }
   return "proceed";
+}
+
+/** Whether the provider reports the VM's server stopped or gone; unknown
+ * counts as no. */
+async function providerServerDown(vm: ComputeVmRow): Promise<boolean> {
+  try {
+    const { status } = await inspectProviderComputeVm(vm);
+    return status === "missing" || status === "stopped";
+  } catch {
+    return false;
+  }
 }
 
 /** Whether the provider confirms the VM's server is gone (a crash between
@@ -3396,6 +3451,8 @@ async function cloudHomeStopNotDone(
       action: "stop",
       idempotency_key: `cloud-home-save-retry:${vm.id}:${vm.instance_generation}:${Math.floor(Date.now() / STOP_PUSH_SLOW_RETRY_MS)}`,
       not_before: new Date(Date.now() + STOP_PUSH_SLOW_RETRY_MS),
+      // only for this stop of this server (stop re-checks both)
+      payload: stopWorkGenerations(vm),
     });
   }
   return "wait-owner";
@@ -3547,6 +3604,18 @@ async function cleanupOldLocation(vm: ComputeVmRow) {
 }
 
 async function remove(vm: ComputeVmRow) {
+  if (
+    cloudHomeEnabled(vm) &&
+    vm.metadata?.[CLOUD_HOME_ON_DELETE_KEY] === "keep"
+  ) {
+    // (a stopped VM's copy was saved and released at its stop: nothing)
+    // the owner keeps /home: its server's copy is saved first, exactly like
+    // a stop's final save (a deletion is never undone, so it stays wanted).
+    // If that can't be done, the server is kept and the owner told, as for
+    // a stop; their "Stop and discard unsaved changes" lets it go on.
+    if ((await finalCloudHomeSave(vm, null, async () => true)) !== "proceed")
+      return;
+  }
   await updateComputeVm(vm.id, {
     state: "deleting",
     desired_state: "deleted",
@@ -3931,13 +4000,17 @@ async function reconcile(vm: ComputeVmRow) {
       return await retryIncompleteStop(vm);
     }
     if (
-      observed.status === "missing" &&
+      (observed.status === "missing" || observed.status === "stopped") &&
       stopDeletesKeptBootDisk(vm) &&
       vm.state !== "stopped" &&
-      (stopCleanupPending(vm) || vm.metadata?.runtime?.diskIds?.boot)
+      (stopCleanupPending(vm) ||
+        vm.metadata?.runtime?.diskIds?.boot ||
+        observed.status === "stopped")
     ) {
-      // the server is gone, but a disk its stop (or a start given up on)
-      // must delete may be left: only a finished stop marks it stopped
+      // the server is gone, or stopped by the provider (e.g. a Spot price
+      // stop), but what its stop must delete may be left (the instance, its
+      // boot disk): only a finished stop marks it stopped, never with
+      // something still billed
       return await stop(vm);
     }
     if (incompleteStopAttempts(vm)) {
@@ -4185,6 +4258,7 @@ export async function stopForNebiusSpotPrice(
     resource_id: vm.id,
     action: "stop",
     idempotency_key: `spot-price-stop:${vm.id}:${vm.instance_generation}:${detectedAt}`,
+    payload: stopWorkGenerations(stopped),
   });
 }
 
@@ -4297,7 +4371,11 @@ export async function handleComputeWork(row: ComputeWorkRow) {
     case "start":
       return await start(vm);
     case "stop":
-      return await stop(vm, stopWorkKeepsError(row.idempotency_key));
+      return await stop(
+        vm,
+        stopWorkKeepsError(row.idempotency_key),
+        stopWorkGenerationsFromPayload(row.payload) ?? stopWorkGenerations(vm),
+      );
     case "delete":
       return await remove(vm);
     case "reconcile":

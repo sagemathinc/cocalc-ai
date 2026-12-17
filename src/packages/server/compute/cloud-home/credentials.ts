@@ -31,8 +31,14 @@ import type { CloudVolumeRole } from "./sb-cloud";
 
 const logger = getLogger("server:compute:cloud-home:credentials");
 
-/** 3 hours: the re-mint is hourly, so two misses still leave a margin. */
+/** 3 hours: a start's credential is used for a restore of up to 2 h, and
+ * a stop's for a final save of up to 1 h. */
 export const CLOUD_HOME_CREDENTIAL_TTL_SECONDS = 3 * 60 * 60;
+
+/** A periodic save's credential: 1 hour (reused by the saves after it
+ * while 30+ minutes are left, see run.ts), so one left behind on a VM, or
+ * on a volume deleted meanwhile, stays valid for less long. */
+export const CLOUD_HOME_REFRESH_CREDENTIAL_TTL_SECONDS = 60 * 60;
 
 export type CloudHomeCredentialReason =
   | "start"
@@ -43,7 +49,11 @@ export type CloudHomeCredentialReason =
   /** the hub removes a deleted volume's objects */
   | "delete"
   /** the hub's scheduled retention run (sb-cloud forget --prune) */
-  | "retention";
+  | "retention"
+  /** the hub reads the volume's HEAD in R2 itself (hub-head.ts) */
+  | "verify"
+  /** the volume was deleted: its live credentials are retired */
+  | "shred";
 
 export interface CloudHomeR2Parent {
   account_id: string;

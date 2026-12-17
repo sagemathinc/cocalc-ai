@@ -33,6 +33,7 @@ import {
   computeWorkLeaseSql,
   markCurrentComputeWorkLeaseLost,
 } from "../work-lease";
+import { scheduledStopLockKey } from "../vm-lock";
 import { sanitizeSbCloudText, type CloudVolumeRole } from "./sb-cloud";
 
 /** deleting: crypto-shredded (no password), its R2 objects being removed
@@ -72,6 +73,14 @@ export interface CloudVolume {
   discard_requested_at: Date | null;
   discard_requested_by: string | null;
   push_skipped_since: Date | null;
+  /** the repository's size from the last retention run (hub-side) */
+  stored_bytes: number | null;
+  /** what confirmed saves added since stored_bytes was measured */
+  pushed_bytes_since_measured: number | null;
+  /** owner-requested saves so far, and the latest one a finished save
+   * covered */
+  save_request_seq: number;
+  save_done_seq: number;
 }
 
 /** Why a final save waits for the owner. */
@@ -83,7 +92,8 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket, state
   last_restored_instance, released_instance, restore_failed_instance,
   restore_failed_at, restore_failures, stop_instance, stop_requested_at,
   stop_attempt_at, stop_blocked, discard_requested_at, discard_requested_by,
-  push_skipped_since`;
+  push_skipped_since, stored_bytes, pushed_bytes_since_measured,
+  save_request_seq, save_done_seq`;
 
 const ROLES: CloudVolumeRole[] = ["home", "ckpt", "base"];
 
@@ -106,6 +116,13 @@ function fromRow(row: any): CloudVolume {
       row.last_push_bytes == null ? null : Number(row.last_push_bytes),
     last_push_ms: row.last_push_ms == null ? null : Number(row.last_push_ms),
     restore_failures: Number(row.restore_failures ?? 0),
+    stored_bytes: row.stored_bytes == null ? null : Number(row.stored_bytes),
+    pushed_bytes_since_measured:
+      row.pushed_bytes_since_measured == null
+        ? null
+        : Number(row.pushed_bytes_since_measured),
+    save_request_seq: Number(row.save_request_seq ?? 0),
+    save_done_seq: Number(row.save_done_seq ?? 0),
   };
 }
 
@@ -152,22 +169,42 @@ async function fencedVolumeUpdate(
   return 0;
 }
 
+/** A first volume can't be created for this VM (any more): its deletion,
+ * or its account's, was decided, or it no longer wants this instance to
+ * run. Nothing was written. */
+export class CloudVolumeRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CloudVolumeRefusedError";
+  }
+}
+
 /** The VM's volume for a role, created (with a new random password) if it
- * doesn't exist yet. */
+ * doesn't exist yet. The creation is serialized with the VM's and its
+ * account's deletion (and with starts and stops): under the VM's lock and
+ * row lock it is made only while the VM is still meant to run this
+ * instance (`instance`), no /home disposition was decided for it, and its
+ * account isn't deleted. A deletion committed first means no volume is
+ * created (CloudVolumeRefusedError); one committed after finds the volume
+ * and shreds or keeps it like any other. */
 export async function ensureCloudVolume({
   vm_id,
   owner_account_id,
   owning_bay_id,
   role,
   bucket,
+  instance,
 }: {
   vm_id: string;
   owner_account_id: string;
   owning_bay_id: string;
   role: CloudVolumeRole;
   bucket: string;
+  /** the VM instance restoring it: `<vm id>:g<generation>` */
+  instance: string;
 }): Promise<CloudVolume> {
   if (!ROLES.includes(role)) throw new Error("invalid cloud volume role");
+  const { generation } = requireInstance(instance);
   const existing = await getVmCloudVolume(vm_id, role);
   if (existing) return existing;
   const id = randomUUID();
@@ -175,23 +212,62 @@ export async function ensureCloudVolume({
     cloudVolumePasswordAad({ id, role, owning_bay_id }),
     randomBytes(32).toString("base64url"),
   );
-  // A concurrent first call keeps whichever row was stored first.
-  await getPool().query(
-    `INSERT INTO compute_cloud_volumes
-       (id, vm_id, owner_account_id, owning_bay_id, role, bucket,
-        password_encrypted, state, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, 'new', NOW(), NOW())
-     ON CONFLICT (vm_id, role) DO NOTHING`,
-    [
-      id,
-      vm_id,
-      owner_account_id,
-      owning_bay_id,
-      role,
-      bucket,
-      password_encrypted,
-    ],
-  );
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+      scheduledStopLockKey(vm_id),
+    ]);
+    const { rows } = await client.query(
+      `SELECT vm.desired_state, vm.deleted_at, vm.instance_generation,
+              vm.metadata->>'cloud_home_on_delete' AS disposition,
+              EXISTS (SELECT 1 FROM accounts a
+                       WHERE a.account_id = vm.owner_account_id
+                         AND a.deleted IS TRUE) AS account_deleted
+         FROM compute_vms vm WHERE vm.id=$1 FOR UPDATE OF vm`,
+      [vm_id],
+    );
+    const vm = rows[0];
+    const refused = !vm
+      ? "the VM no longer exists"
+      : vm.deleted_at || vm.desired_state === "deleted" || vm.disposition
+        ? "the VM is being deleted"
+        : vm.account_deleted
+          ? "the VM's account is deleted"
+          : vm.desired_state !== "running" ||
+              Number(vm.instance_generation) !== generation
+            ? "the VM is no longer meant to run this server"
+            : undefined;
+    if (refused) {
+      await client.query("ROLLBACK");
+      throw new CloudVolumeRefusedError(
+        `not creating its cloud /home: ${refused}`,
+      );
+    }
+    // A concurrent first call keeps whichever row was stored first.
+    await client.query(
+      `INSERT INTO compute_cloud_volumes
+         (id, vm_id, owner_account_id, owning_bay_id, role, bucket,
+          password_encrypted, state, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'new', NOW(), NOW())
+       ON CONFLICT (vm_id, role) DO NOTHING`,
+      [
+        id,
+        vm_id,
+        owner_account_id,
+        owning_bay_id,
+        role,
+        bucket,
+        password_encrypted,
+      ],
+    );
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
   const stored = await getVmCloudVolume(vm_id, role);
   if (!stored) throw new Error("cloud volume was not stored");
   return stored;
@@ -278,7 +354,8 @@ export async function recordCloudVolumeRestore({
       WHERE id=$1 AND state='ready' AND vm_id=$5::uuid
         AND EXISTS (SELECT 1 FROM compute_vms vm
                      WHERE vm.id=$5::uuid AND vm.instance_generation=$6
-                       AND vm.deleted_at IS NULL)
+                       AND vm.deleted_at IS NULL
+                       AND vm.desired_state <> 'deleted')
         AND (($4::bigint IS NULL AND head_generation IS NULL)
              OR $4::bigint >= COALESCE(head_generation, -1))`,
     [id, instance, head_snapshot, head_generation, vm_id, generation],
@@ -288,7 +365,8 @@ export async function recordCloudVolumeRestore({
     `SELECT v.state,
             EXISTS (SELECT 1 FROM compute_vms vm
                      WHERE vm.id=$2::uuid AND vm.instance_generation=$3
-                       AND vm.deleted_at IS NULL) AS current
+                       AND vm.deleted_at IS NULL
+                       AND vm.desired_state <> 'deleted') AS current
        FROM compute_cloud_volumes v WHERE v.id=$1 AND v.vm_id=$2::uuid`,
     [id, vm_id, generation],
   );
@@ -388,6 +466,8 @@ export async function recordCloudVolumePush({
     `UPDATE compute_cloud_volumes
         SET head_snapshot=$4, head_generation=$5, last_push_at=NOW(),
             last_push_bytes=$6, last_push_ms=$7, error=NULL,
+            pushed_bytes_since_measured=
+              COALESCE(pushed_bytes_since_measured, 0) + $6,
             push_skipped_since=NULL, updated_at=NOW()
       WHERE id=$1 AND role <> 'base' AND state='ready'
         AND restored_instance=$2
@@ -569,25 +649,89 @@ export async function blockCloudHomeFinalSave(
 
 /** The owner chose "Stop and discard unsaved changes" for the instance whose
  * final save waits for them. Returns false if there is no such wait (e.g.
- * the save succeeded meanwhile, or another instance runs now). */
+ * the save succeeded meanwhile, or another instance runs now). In the same
+ * transaction: the owner's audit event (`audit`), and the stop that acts on
+ * it (`stop_work`) runs now: a queued stop (e.g. a slow retry an hour away)
+ * is moved up, or one is queued (behind a stop running now, which may have
+ * read the volume before this). */
 export async function requestCloudHomeDiscard({
   vm_id,
   instance,
   account_id,
+  audit,
+  stop_work,
 }: {
   vm_id: string;
   instance: string;
   account_id: string;
+  audit?: {
+    owner_account_id: string;
+    project_id: string | null;
+    idempotency_key: string;
+    state: string;
+    details: Record<string, unknown>;
+  };
+  stop_work?: { idempotency_key: string; payload: object };
 }): Promise<boolean> {
-  const { rowCount } = await getPool().query(
-    `UPDATE compute_cloud_volumes
-        SET discard_requested_at=NOW(), discard_requested_by=$3,
-            updated_at=NOW()
-      WHERE vm_id=$1 AND role='home' AND stop_instance=$2
-        AND stop_blocked IS NOT NULL`,
-    [vm_id, instance, account_id],
-  );
-  return !!rowCount;
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const { rowCount } = await client.query(
+      `UPDATE compute_cloud_volumes
+          SET discard_requested_at=NOW(), discard_requested_by=$3,
+              updated_at=NOW()
+        WHERE vm_id=$1 AND role='home' AND stop_instance=$2
+          AND stop_blocked IS NOT NULL`,
+      [vm_id, instance, account_id],
+    );
+    if (!rowCount) {
+      await client.query("ROLLBACK");
+      return false;
+    }
+    if (audit) {
+      await client.query(
+        `INSERT INTO compute_resource_events (
+           id, resource_kind, resource_id, owner_account_id, project_id,
+           actor_account_id, actor_kind, action, idempotency_key, old_state,
+           new_state, status, details, created_at)
+         VALUES ($1,'vm',$2,$3,$4,$5,'account',$9,$6,$7,$7,'requested',$8,
+                 NOW())`,
+        [
+          randomUUID(),
+          vm_id,
+          audit.owner_account_id,
+          audit.project_id,
+          account_id,
+          audit.idempotency_key,
+          audit.state,
+          audit.details,
+          "cloud_home_discard_requested",
+        ],
+      );
+    }
+    if (stop_work) {
+      await client.query(
+        `UPDATE compute_resource_work SET not_before=NOW(), updated_at=NOW()
+          WHERE resource_id=$1 AND action='stop' AND state='queued'`,
+        [vm_id],
+      );
+      await client.query(
+        `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,not_before,created_at,updated_at)
+         SELECT $1,'vm',$2,'stop',$3,$4,'queued',0,NOW(),NOW(),NOW()
+          WHERE NOT EXISTS (
+            SELECT 1 FROM compute_resource_work
+             WHERE resource_id=$2 AND action='stop' AND state='queued')`,
+        [randomUUID(), vm_id, stop_work.idempotency_key, stop_work.payload],
+      );
+    }
+    await client.query("COMMIT");
+    return true;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 /** The owner wants the VM running again instead of the stop: the final
@@ -618,4 +762,67 @@ export async function recordCloudVolumePushSkipped(id: string): Promise<Date> {
     [id],
   );
   return rows[0]?.push_skipped_since ?? new Date();
+}
+
+/** The hub's estimate of a volume's size in R2, for the storage cap: the
+ * repository size its last retention run measured, plus what confirmed
+ * saves added since (as the VM reported them; the next retention run
+ * measures it again). */
+export function cloudVolumeEstimatedBytes(
+  volume: Pick<CloudVolume, "stored_bytes" | "pushed_bytes_since_measured">,
+): number {
+  return (
+    Math.max(0, volume.stored_bytes ?? 0) +
+    Math.max(0, volume.pushed_bytes_since_measured ?? 0)
+  );
+}
+
+/** The owner asks for a save of /home now: the request's number, if the
+ * VM's current instance holds its home volume (else undefined). */
+export async function requestCloudHomeSave(
+  vm_id: string,
+  instance: string,
+): Promise<number | undefined> {
+  const { rows } = await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET save_request_seq=COALESCE(save_request_seq, 0) + 1,
+            updated_at=NOW()
+      WHERE vm_id=$1 AND role='home' AND state='ready'
+        AND restored_instance=$2
+      RETURNING save_request_seq`,
+    [vm_id, instance],
+  );
+  return rows[0] ? Number(rows[0].save_request_seq) : undefined;
+}
+
+/** A save is starting (before it reads /home): the owner's requests it
+ * covers (every one made so far: `seq`), and whether one is still
+ * waiting (then the save is the owner's: never deferred). */
+export async function cloudHomeSaveRequests(
+  vm_id: string,
+): Promise<{ seq: number; pending: boolean }> {
+  const { rows } = await getPool().query(
+    `SELECT COALESCE(save_request_seq, 0) AS requested,
+            COALESCE(save_done_seq, 0) AS done
+       FROM compute_cloud_volumes WHERE vm_id=$1 AND role='home'`,
+    [vm_id],
+  );
+  const requested = Number(rows[0]?.requested ?? 0);
+  return { seq: requested, pending: requested > Number(rows[0]?.done ?? 0) };
+}
+
+/** A save that covered the owner's requests up to `seq` finished: whether
+ * it succeeded (only a later request than the last recorded one counts). */
+export async function finishCloudHomeSaveRequests(
+  vm_id: string,
+  seq: number,
+  ok: boolean,
+): Promise<void> {
+  if (!(seq > 0)) return;
+  await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET save_done_seq=$2, save_done_ok=$3, updated_at=NOW()
+      WHERE vm_id=$1 AND role='home' AND COALESCE(save_done_seq, 0) < $2`,
+    [vm_id, seq, ok],
+  );
 }
