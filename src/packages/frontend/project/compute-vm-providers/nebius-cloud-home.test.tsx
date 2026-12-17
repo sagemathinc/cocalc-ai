@@ -1,0 +1,337 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// Nebius with cloud /home (owner decision, Dec 16 2026): the same model as
+// RunPod and Hyperstack. Without a volume, /home is in cloud storage by
+// default; a stopped cloud /home VM keeps no boot disk, so it may change to
+// any machine (any platform) on any cloud /home provider, and chooses its
+// boot disk size at each start. Other Nebius VMs behave as before.
+
+import "@testing-library/jest-dom";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
+import { catalog as baseCatalog } from "@cocalc/frontend/course/test/course-vm-template-fixture";
+import {
+  VmCreateModal,
+  VmMachineTypeModal,
+  VmStartModal,
+} from "../compute-vms";
+
+jest.mock("@cocalc/frontend/webapp-client", () => ({
+  webapp_client: {
+    conat_client: {
+      hub: {
+        compute: { getCatalog: async () => ({}) },
+        computeFunding: {
+          listSources: async () => ({ as_of: "", sources: [] }),
+        },
+      },
+    },
+  },
+}));
+jest.mock("../../hosts/hooks/use-host-pricing-settings", () => ({
+  useHostPricingSettings: () => ({}),
+}));
+
+const nebiusCatalog: any = {
+  provider: "nebius",
+  entries: [
+    { kind: "regions", scope: "global", payload: [{ name: "eu-north1" }] },
+    {
+      kind: "instance_types",
+      scope: "global",
+      payload: [
+        {
+          name: "cpu-standard-v3",
+          platform: "amd-epyc-genoa",
+          platform_label: "AMD Epyc Genoa",
+          vcpus: 4,
+          memory_gib: 16,
+          gpus: 0,
+          regions: ["eu-north1"],
+        },
+      ],
+    },
+    {
+      kind: "prices",
+      scope: "global",
+      payload: [
+        {
+          product: "Non-GPU AMD Epyc Genoa. CPU",
+          region: "eu-north1",
+          price_usd: "0.012",
+          unit: "vCPU hour",
+        },
+        {
+          product: "Non-GPU AMD Epyc Genoa. RAM",
+          region: "eu-north1",
+          price_usd: "0.0032",
+          unit: "GiB hour",
+        },
+        {
+          product: "Network SSD disk",
+          region: "eu-north1",
+          price_usd: "0.0001",
+          unit: "GiB hour",
+        },
+      ],
+    },
+  ],
+};
+
+const catalog = (cloud: boolean): ComputeCatalog => ({
+  ...baseCatalog,
+  providers: ["nebius" as any, ...baseCatalog.providers],
+  operating_systems: baseCatalog.operating_systems.map((os) => ({
+    ...os,
+    providers:
+      os.id === "linux" ? ["nebius" as any, ...os.providers] : os.providers,
+  })),
+  provider_catalogs: {
+    ...(baseCatalog.provider_catalogs ?? {}),
+    nebius: nebiusCatalog,
+  } as any,
+  ...(cloud ? { cloud_home_providers: ["nebius" as any] } : {}),
+  defaults: {
+    ...baseCatalog.defaults,
+    provider: "nebius" as any,
+    region: "eu-north1",
+    zone: "",
+    machine_type: "cpu-standard-v3",
+  },
+});
+
+const vm = (metadata: Record<string, unknown>, extra: any = {}) =>
+  ({
+    id: "vm-id",
+    name: "nb",
+    provider: "nebius",
+    region: "eu-north1",
+    zone: null,
+    machine_type: "cpu-standard-v3",
+    provider_spec: { platform: "amd-epyc-genoa" },
+    operating_system: "linux",
+    architecture: "x86_64",
+    gpu_type: null,
+    gpu_count: 0,
+    desired_pricing_model: "on_demand",
+    funding_mode: "account-prepaid",
+    boot_disk_gb: 100,
+    state: "stopped",
+    desired_state: "stopped",
+    home_volume_id: null,
+    metadata,
+    ...extra,
+  }) as any;
+
+const CLOUD = { temporary_home: true, cloud_home: true };
+
+function renderCreate(useCatalog: ComputeCatalog, onCreate = jest.fn()) {
+  return render(
+    <VmCreateModal
+      open
+      catalog={useCatalog}
+      volumes={[]}
+      initial={
+        {
+          ...useCatalog.defaults,
+          provider: "nebius" as any,
+          provider_platform: "amd-epyc-genoa",
+          name: "test-vm",
+          funding_mode: "account-prepaid",
+          pricing_model: "on_demand",
+          allow_on_demand_fallback: false,
+          boot_disk_gb: 40,
+          new_home_volume_size_gb: 93,
+        } as any
+      }
+      projectSshPublicKey={null}
+      sshKeys={[]}
+      saving={false}
+      preferredR2Region={undefined}
+      onCancel={jest.fn()}
+      onCreate={onCreate}
+    />,
+  );
+}
+
+describe("the create dialog for Nebius", () => {
+  it("keeps /home in cloud storage by default, with a generous boot disk", async () => {
+    renderCreate(catalog(true));
+    const cloud = await screen.findByRole("radio", {
+      name: /Saved in cloud storage/,
+    });
+    await waitFor(() => expect(cloud).toBeChecked());
+    expect(
+      screen.getByRole("checkbox", { name: /Persistent home volume/ }),
+    ).not.toBeChecked();
+    expect(
+      screen.getByText(/or, without a volume, keep \/home in cloud storage/),
+    ).toBeInTheDocument();
+    // no temporary /home on Nebius: the other choice is the kept boot disk
+    expect(
+      screen.queryByRole("radio", { name: /Temporary/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("radio", { name: /On the boot disk/ }),
+    ).not.toBeChecked();
+    expect(screen.getByText("/home in cloud storage")).toBeInTheDocument();
+    expect(
+      screen.getByText(/\/home is restored onto the boot disk at every start/),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole("spinbutton", { name: /Boot disk/ })).toHaveValue(
+        "100",
+      ),
+    );
+  });
+
+  it("the boot disk choice stays chosen, with a kept boot disk (as before)", async () => {
+    const user = userEvent.setup();
+    renderCreate(catalog(true));
+    const cloud = await screen.findByRole("radio", {
+      name: /Saved in cloud storage/,
+    });
+    await waitFor(() => expect(cloud).toBeChecked());
+    const bootDisk = screen.getByRole("radio", { name: /On the boot disk/ });
+    await user.click(bootDisk);
+    await waitFor(() => expect(bootDisk).toBeChecked());
+    expect(cloud).not.toBeChecked();
+    expect(
+      screen.queryByText("/home in cloud storage"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/Boot disks cannot currently be enlarged/),
+    ).toBeInTheDocument();
+  });
+
+  it("(control) without cloud /home on the site, as before: no choice", async () => {
+    renderCreate(catalog(false));
+    await screen.findByRole("checkbox", { name: /Persistent home volume/ });
+    expect(
+      screen.queryByRole("radio", { name: /Saved in cloud storage/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Temporary \/home: erased/),
+    ).not.toBeInTheDocument();
+  });
+});
+
+function openMachines() {
+  fireEvent.mouseDown(within(screen.getByRole("dialog")).getByRole("combobox"));
+}
+
+describe("changing the machine of a stopped Nebius VM", () => {
+  it("a cloud /home VM lists Nebius machines anywhere, and saves the platform", async () => {
+    const onSave = jest.fn(async () => {});
+    render(
+      <VmMachineTypeModal
+        vm={vm(CLOUD, { machine_type: "old-preset" })}
+        catalog={catalog(true)}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={onSave}
+      />,
+    );
+    expect(
+      screen.getByText("Any Nebius machine, in any region"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/\/home is restored onto the boot disk/),
+    ).toBeInTheDocument();
+    openMachines();
+    await screen.findAllByRole("option");
+    const options = Array.from(
+      document.querySelectorAll(".ant-select-item-option"),
+    ) as HTMLElement[];
+    const offered = options.find(
+      (o) =>
+        /^eu-north1: /.test(o.textContent ?? "") &&
+        !/current/.test(o.textContent ?? ""),
+    );
+    expect(offered).toBeDefined();
+    fireEvent.click(offered!);
+    await userEvent.click(
+      screen.getByRole("button", { name: "Change machine type" }),
+    );
+    expect(onSave).toHaveBeenCalledWith(
+      "cpu-standard-v3",
+      undefined,
+      undefined,
+      "amd-epyc-genoa",
+    );
+  });
+
+  it("(control) a Nebius VM with /home on its boot disk stays in its region", () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm({})}
+        catalog={catalog(true)}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    expect(
+      screen.getByText("This VM remains in eu-north1"),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("starting a stopped cloud /home Nebius VM", () => {
+  it("chooses the boot disk size, and starts with it only when changed", async () => {
+    const user = userEvent.setup();
+    const onStart = jest.fn(async () => true);
+    render(
+      <VmStartModal
+        vm={vm(CLOUD)}
+        catalog={catalog(true)}
+        onCancel={jest.fn()}
+        onStart={onStart}
+      />,
+    );
+    const size = screen.getByRole("spinbutton", { name: "Boot disk (GB)" });
+    expect(size).toHaveValue("100");
+    await user.clear(size);
+    await user.type(size, "250");
+    await user.click(screen.getByRole("button", { name: "Start VM" }));
+    expect(onStart).toHaveBeenCalledWith(expect.anything(), null, 250);
+  });
+
+  it("an unchanged size is not sent", async () => {
+    const onStart = jest.fn(async () => true);
+    render(
+      <VmStartModal
+        vm={vm(CLOUD)}
+        catalog={catalog(true)}
+        onCancel={jest.fn()}
+        onStart={onStart}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Start VM" }));
+    expect((onStart.mock.calls[0] as any[]).length).toBe(2);
+  });
+
+  it("(control) a Nebius VM keeping its boot disk has no size to choose", () => {
+    render(
+      <VmStartModal
+        vm={vm({})}
+        catalog={catalog(true)}
+        onCancel={jest.fn()}
+        onStart={jest.fn()}
+      />,
+    );
+    expect(
+      screen.queryByRole("spinbutton", { name: "Boot disk (GB)" }),
+    ).toBeNull();
+  });
+});
