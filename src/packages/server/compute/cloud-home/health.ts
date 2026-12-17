@@ -104,7 +104,21 @@ export async function cloudHomeHealth(
     const settings = await deps.settings();
     const details: string[] = [];
     let level: CloudHomeHealth["level"] = "healthy";
-    const check = await deps.check(await deps.binaryPath());
+    // (the pin first: a binary that isn't the pinned build is never run,
+    //  not even for the readiness probe)
+    let binary: { path: string; sha256: string } | undefined;
+    let pinError: string | undefined;
+    try {
+      binary = await deps.binary();
+    } catch (err) {
+      pinError = `${(err as Error)?.message ?? err}`;
+    }
+    const check: HubSbCloudCheck = binary
+      ? await deps.check(await deps.binaryPath())
+      : {
+          ok: false,
+          error: pinError ?? "the pinned sb-cloud isn't installed on the hub",
+        };
     if (!check.ok) {
       level = "critical";
       details.push(check.error ?? "sb-cloud doesn't run on the hub");
@@ -121,17 +135,8 @@ export async function cloudHomeHealth(
         "Hub sb-cloud runs WITHOUT a sandbox (COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1): for development only, not for real users.",
       );
     }
-    let binary: { path: string; sha256: string } | undefined;
-    try {
-      binary = await deps.binary();
-      if (check.ok) {
-        details.push(
-          `Hub sb-cloud: pinned build ${binary.sha256.slice(0, 12)}`,
-        );
-      }
-    } catch (err) {
-      level = "critical";
-      details.push(`${(err as Error)?.message ?? err}`);
+    if (binary && check.ok) {
+      details.push(`Hub sb-cloud: pinned build ${binary.sha256.slice(0, 12)}`);
     }
     const retentionOn = yes(settings.managed_vm_home_retention_enabled);
     const supports =
@@ -173,15 +178,17 @@ export async function cloudHomeHealth(
       summary,
       details,
       configured: true,
-      // (the hub must be able to run its sb-cloud, sandboxed or under the
-      //  development override, for a new cloud /home VM: every save and
-      //  restore needs it)
-      newVmsAllowed: check.ok && (retentionReady || override),
-      refusal: !check.ok
-        ? `New cloud /home VMs are disabled on this site: ${check.error ?? "the hub can't run its sb-cloud"}`
-        : retentionReady || override
-          ? undefined
-          : RETENTION_GATE_MESSAGE,
+      // (a new cloud /home VM needs the pinned build installed and running
+      //  on the hub, sandboxed or under the development override, whatever
+      //  the retention override says: every save and restore needs it.
+      //  check.ok implies the pin was verified: the probe runs only then)
+      newVmsAllowed: !!binary && check.ok && (retentionReady || override),
+      refusal:
+        !binary || !check.ok
+          ? `New cloud /home VMs are disabled on this site: ${check.error ?? "the hub can't run its sb-cloud"}`
+          : retentionReady || override
+            ? undefined
+            : RETENTION_GATE_MESSAGE,
     };
   } catch (err) {
     return {

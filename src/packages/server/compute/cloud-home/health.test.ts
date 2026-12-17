@@ -143,3 +143,25 @@ test("a hub that can't run its sb-cloud (no sandbox, no override) refuses new cl
     /only inside a sandbox/,
   );
 });
+
+test("a binary that isn't the pinned build is never run, and refuses new VMs even with the retention override", async () => {
+  let probed = 0;
+  const d = {
+    ...deps({
+      pinned: false,
+      settings: { managed_vm_home_allow_without_retention: true },
+    }),
+    check: async () => {
+      probed += 1;
+      return { ok: true };
+    },
+  };
+  const h = await cloudHomeHealth(d);
+  expect(probed).toBe(0);
+  expect(h.level).toBe("critical");
+  expect(h.newVmsAllowed).toBe(false);
+  expect(h.refusal).toMatch(/not the pinned one/);
+  await expect(assertNewCloudHomeVmAllowed(d)).rejects.toThrow(
+    /not the pinned one/,
+  );
+});
