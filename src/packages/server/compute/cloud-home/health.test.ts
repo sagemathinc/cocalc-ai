@@ -164,4 +164,14 @@ test("a binary that isn't the pinned build is never run, and refuses new VMs eve
   await expect(assertNewCloudHomeVmAllowed(d)).rejects.toThrow(
     /not the pinned one/,
   );
+  // (and the details never say new VMs are allowed anyway, on a pin or a
+  //  probe failure)
+  expect(h.details.join("\n")).not.toMatch(/allowed anyway/);
+  const failing = deps({
+    runs: false,
+    settings: { managed_vm_home_allow_without_retention: true },
+  });
+  expect((await cloudHomeHealth(failing)).details.join("\n")).not.toMatch(
+    /allowed anyway/,
+  );
 });

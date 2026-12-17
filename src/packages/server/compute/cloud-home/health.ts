@@ -153,7 +153,9 @@ export async function cloudHomeHealth(
         "The pinned sb-cloud has no forget/prune (sagebrush-agent #1131).",
       );
     }
-    if (!retentionReady) {
+    // (the retention sentence only when the hub can run its pinned sb-cloud:
+    //  otherwise new VMs are refused for that reason, override or not)
+    if (!retentionReady && binary && check.ok) {
       if (level === "healthy") level = "warning";
       details.push(
         override
