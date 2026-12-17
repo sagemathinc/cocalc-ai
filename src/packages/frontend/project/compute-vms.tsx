@@ -4672,7 +4672,8 @@ export function ProjectComputeVms({
       setNotice(`Saving /home of '${vm.name}' to cloud storage.`);
       await load();
     } catch (err) {
-      setError(`${err}`);
+      // e.g. the cooldown: "saved less than a minute ago; try again in 42 s"
+      setError(`${(err as Error)?.message ?? err}`);
     } finally {
       savingCloudHomeIds.current.delete(vm.id);
       setSavingCloudHome((ids) => ids.filter((id) => id !== vm.id));
@@ -4700,6 +4701,27 @@ export function ProjectComputeVms({
     } catch (err) {
       setError(`${err}`);
       return false;
+    }
+  };
+
+  // the owner's choice while a cloud /home VM's stop waits for them
+  const stopVmDiscardUnsaved = async (vm: ComputeVm) => {
+    setError(undefined);
+    try {
+      const completed = await runFreshAuthAction(async () => {
+        await webapp_client.conat_client.hub.compute.stopVmDiscardUnsaved({
+          id_or_name: vm.id,
+          idempotency_key: uuid(),
+          browser_id: webapp_client.browser_id,
+        });
+      });
+      if (!completed) return;
+      setNotice(
+        `VM '${vm.name}' is stopping without saving /home; unsaved changes are discarded.`,
+      );
+      await load();
+    } catch (err) {
+      setError(`${(err as Error)?.message ?? err}`);
     }
   };
 
@@ -5174,7 +5196,14 @@ export function ProjectComputeVms({
                     : "Server deleted; /home kept"}
               </Text>
             )}
-            {vmHasCloudHome(vm) && <CloudHomeSaveStatus vm={vm} />}
+            {vmHasCloudHome(vm) && (
+              <CloudHomeSaveStatus
+                vm={vm}
+                onDiscardUnsaved={
+                  accountMode ? () => stopVmDiscardUnsaved(vm) : undefined
+                }
+              />
+            )}
             {vm.provider_observation_error &&
               !((state === "failed" || state === "stopped") && vm.error) && (
                 <Popover

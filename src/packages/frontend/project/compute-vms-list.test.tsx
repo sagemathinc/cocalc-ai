@@ -37,12 +37,21 @@ function vm(provider: string, name: string) {
 }
 let mockVms: any[] = [];
 const mockSaveCloudHome = jest.fn(async (..._a: any[]) => mockVms[0]);
+const mockStopVmDiscardUnsaved = jest.fn(async (..._a: any[]) => mockVms[0]);
+// fresh auth: the action runs (as after a fresh sign-in)
+const mockRunFreshAuthAction = jest.fn(async (action: () => Promise<void>) => {
+  await action();
+  return true;
+});
 beforeEach(() => {
   mockSaveCloudHome.mockClear();
+  mockStopVmDiscardUnsaved.mockClear();
+  mockRunFreshAuthAction.mockClear();
   mockVms = [vm("hyperstack", "hs-vm"), vm("gcp", "gcp-vm")];
 });
 jest.mock("@cocalc/frontend/webapp-client", () => ({
   webapp_client: {
+    browser_id: "browser-1",
     conat_client: {
       hub: {
         compute: {
@@ -52,6 +61,7 @@ jest.mock("@cocalc/frontend/webapp-client", () => ({
           listVolumes: async () => [],
           listVmProjectAccess: async () => [],
           saveCloudHome: (...a: any[]) => mockSaveCloudHome(...a),
+          stopVmDiscardUnsaved: (...a: any[]) => mockStopVmDiscardUnsaved(...a),
         },
       },
     },
@@ -63,7 +73,11 @@ jest.mock("@cocalc/frontend/app-framework", () => ({
   useTypedRedux: () => undefined,
 }));
 jest.mock("@cocalc/frontend/auth/fresh-auth", () => ({
-  useFreshAuthAction: () => ({ freshAuthModalProps: {} }),
+  useFreshAuthAction: () => ({
+    freshAuthModalProps: {},
+    runFreshAuthAction: (action: () => Promise<void>) =>
+      mockRunFreshAuthAction(action),
+  }),
   FreshAuthModal: () => null,
 }));
 jest.mock("../hosts/hooks/use-host-pricing-settings", () => ({
@@ -314,6 +328,64 @@ describe("Save /home now", () => {
     expect(await screen.findByRole("tooltip")).toHaveTextContent(
       "/home is in cloud storage: restored at every start, saved every 15 minutes and before every stop.",
     );
+  });
+
+  it("shows the Save-now cooldown error as returned", async () => {
+    mockVms[0] = cloudHome();
+    mockSaveCloudHome.mockImplementationOnce(async () => {
+      throw new Error(
+        "/home of compute VM 'hs-vm' was saved less than a minute ago; try again in 42 s",
+      );
+    });
+    render(<ProjectComputeVms />);
+    const user = await openManage("hs-vm");
+    await user.click(screen.getByRole("menuitem", { name: "Save /home now" }));
+    expect(
+      await screen.findByText(
+        "/home of compute VM 'hs-vm' was saved less than a minute ago; try again in 42 s",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("a stop waiting for the owner offers to discard, behind fresh auth", async () => {
+    mockVms[0] = cloudHome({
+      desired_state: "stopped",
+      cloud_home_status: {
+        ...cloudHome().cloud_home_status,
+        stop_waiting_for_owner: "budget",
+      },
+    });
+    render(<ProjectComputeVms />);
+    const user = userEvent.setup();
+    const r = await row("hs-vm");
+    expect(
+      within(r).getByRole("group", { name: "Cloud /home save status" }),
+    ).toHaveTextContent(/failed for 30 minutes/);
+    await user.click(
+      within(r).getByRole("button", {
+        name: "Stop and discard unsaved changes",
+      }),
+    );
+    const confirm = await screen.findByRole("dialog", {
+      name: "Stop and discard unsaved changes?",
+    });
+    expect(confirm).toHaveTextContent(
+      /Changes to \/home since .+ will be lost\. This can't be undone\./,
+    );
+    expect(mockStopVmDiscardUnsaved).not.toHaveBeenCalled();
+    await user.click(
+      within(confirm).getByRole("button", { name: "Discard and stop" }),
+    );
+    expect(mockRunFreshAuthAction).toHaveBeenCalledTimes(1);
+    expect(mockStopVmDiscardUnsaved).toHaveBeenCalledTimes(1);
+    expect(mockStopVmDiscardUnsaved.mock.calls[0][0]).toEqual({
+      id_or_name: "hs-vm-id",
+      idempotency_key: expect.any(String),
+      browser_id: "browser-1",
+    });
+    expect(
+      await screen.findByText(/VM 'hs-vm' is stopping without saving \/home/),
+    ).toBeInTheDocument();
   });
 
   it("says Saving while a save is in progress", async () => {

@@ -26,6 +26,7 @@ import {
   waitForCloudHomeSave,
   parseBootDiskGb,
   saveCloudHomeAndWait,
+  cloudHomeSaveError,
 } from "./vm";
 
 describe("scheduled stop options", () => {
@@ -134,8 +135,11 @@ function harness(
     callbackAttempts?: number;
     createVmError?: Error;
     quotaError?: Error;
+    saveError?: Error;
+    apiKey?: boolean;
   } = {},
 ) {
+  const discardCalls: any[] = [];
   const quotaCalls: any[] = [];
   const deleteVolumeCalls: any[] = [];
   const sshCalls: string[][] = [];
@@ -166,6 +170,7 @@ function harness(
       for (let attempt = 0; attempt < (opts.callbackAttempts ?? 1); attempt++) {
         result = await callback({
           globals: {},
+          ...(opts.apiKey ? { apiKey: "sk-test" } : {}),
           remote: {
             user: opts.agentAuth
               ? { auth_actor: "agent", auth_project_id: opts.projectId }
@@ -298,8 +303,19 @@ function harness(
                   metadata: { provider_internal: true },
                 };
               },
-              saveCloudHome: async (opts: any) => {
-                saveCalls.push(opts);
+              stopVmDiscardUnsaved: async (callOpts: any) => {
+                discardCalls.push(callOpts);
+                return {
+                  id: "vm-id",
+                  name: "build-vm",
+                  state: "ready",
+                  desired_state: "stopped",
+                  metadata: { provider_internal: true },
+                };
+              },
+              saveCloudHome: async (callOpts: any) => {
+                saveCalls.push(callOpts);
+                if (opts.saveError) throw opts.saveError;
                 return {
                   id: "vm-id",
                   name: "build-vm",
@@ -389,6 +405,7 @@ function harness(
     rdpCalls,
     stateCalls,
     saveCalls,
+    discardCalls,
   };
 }
 
@@ -547,6 +564,99 @@ describe("vm save --wait's baseline", () => {
       }),
       /saving \/home failed: exit 3/,
     );
+  });
+});
+
+describe("vm save's cooldown", () => {
+  it("is shown as the hub's plain message", async () => {
+    const { program } = harness({
+      saveError: new Error(
+        "Error: /home of compute VM 'build-vm' was saved less than a minute ago; try again in 42 s",
+      ),
+    });
+    await assert.rejects(
+      program.parseAsync(["node", "cocalc", "vm", "save", "build-vm"]),
+      (err: any) => {
+        assert.equal(
+          err.message,
+          "/home of compute VM 'build-vm' was saved less than a minute ago; try again in 42 s",
+        );
+        assert.equal(err.code, "cloud_home_save_cooldown");
+        return true;
+      },
+    );
+  });
+
+  it("(control) other refusals keep their message and code", () => {
+    const err = cloudHomeSaveError(
+      Object.assign(new Error("not running"), { code: 409 }),
+    );
+    assert.equal(err.message, "not running");
+    assert.equal((err as any).code, 409);
+  });
+});
+
+describe("vm stop --discard-unsaved", () => {
+  it("calls stopVmDiscardUnsaved, not stopVm", async () => {
+    const { program, discardCalls, stateCalls } = harness();
+    await program.parseAsync([
+      "node",
+      "cocalc",
+      "vm",
+      "stop",
+      "build-vm",
+      "--discard-unsaved",
+    ]);
+    assert.equal(stateCalls.length, 0);
+    assert.equal(discardCalls.length, 1);
+    assert.equal(discardCalls[0].id_or_name, "build-vm");
+    assert.match(discardCalls[0].idempotency_key, /^[0-9a-f-]{36}$/);
+  });
+
+  it("(control) a plain stop saves first, as before", async () => {
+    const { program, discardCalls, stateCalls } = harness();
+    await program.parseAsync(["node", "cocalc", "vm", "stop", "build-vm"]);
+    assert.equal(discardCalls.length, 0);
+    assert.equal(stateCalls[0].action, "stop");
+  });
+
+  it("needs a cookie-backed session: refuses an API key or an agent", async () => {
+    for (const opts of [{ apiKey: true }, { agentAuth: true }]) {
+      const { program, discardCalls, stateCalls } = harness(opts);
+      await assert.rejects(
+        program.parseAsync([
+          "node",
+          "cocalc",
+          "vm",
+          "stop",
+          "build-vm",
+          "--discard-unsaved",
+        ]),
+        (err: any) => {
+          assert.match(err.message, /cookie-backed session with fresh auth/);
+          assert.equal(err.code, "fresh_auth_required");
+          return true;
+        },
+      );
+      assert.equal(discardCalls.length, 0);
+      assert.equal(stateCalls.length, 0);
+    }
+  });
+
+  it("applies only to vm stop", async () => {
+    const { program, discardCalls, stateCalls } = harness();
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "start",
+        "build-vm",
+        "--discard-unsaved",
+      ]),
+      /--discard-unsaved applies only to vm stop/,
+    );
+    assert.equal(discardCalls.length + stateCalls.length, 0);
   });
 });
 

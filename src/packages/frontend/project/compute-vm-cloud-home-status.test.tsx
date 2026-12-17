@@ -4,11 +4,12 @@
  */
 
 import "@testing-library/jest-dom";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import CloudHomeSaveStatus, {
   canSaveCloudHomeNow,
   formatSaveDuration,
+  STOP_WAITING_TEXT,
 } from "./compute-vm-cloud-home-status";
 
 // the relative times are rendered against the real clock
@@ -205,6 +206,152 @@ describe("the cloud /home save line", () => {
       />,
     );
     expect(live).toHaveTextContent("/home save failed: R2 unreachable");
+  });
+
+  it("a stop waiting for the owner: why, in words, for each reason", () => {
+    const texts = {
+      budget:
+        "Saving /home before stopping has failed for 30 minutes. The VM keeps running (and billed); the save is retried every 10 minutes.",
+      stale:
+        "/home was saved from somewhere else meanwhile, so this VM's copy wasn't saved over it. The VM keeps running (and billed).",
+      repair:
+        "/home needs an operator's repair before it can be saved. The VM keeps running (and billed).",
+      unsaved:
+        "/home on this server can't be saved safely. The VM keeps running (and billed).",
+    };
+    expect(STOP_WAITING_TEXT).toEqual(texts);
+    for (const [reason, text] of Object.entries(texts)) {
+      const { unmount } = render(
+        <CloudHomeSaveStatus
+          vm={vm(
+            { state: "ready", desired_state: "stopped" },
+            { stop_waiting_for_owner: reason },
+          )}
+          now={NOW}
+        />,
+      );
+      expect(line()).toHaveTextContent(text);
+      expect(screen.getByText(text)).toHaveStyle({
+        color: "var(--cocalc-ui-warning)",
+      });
+      // it is no longer just "saving"
+      expect(line()).not.toHaveTextContent("Saving /home before stop…");
+      // no discard without the owner's handler
+      expect(
+        screen.queryByRole("button", {
+          name: "Stop and discard unsaved changes",
+        }),
+      ).toBeNull();
+      unmount();
+    }
+  });
+
+  it("the owner may stop and discard, after a confirmation", async () => {
+    const user = userEvent.setup();
+    const onDiscard = jest.fn(async () => {});
+    const saved = minutesAgo(40);
+    render(
+      <CloudHomeSaveStatus
+        vm={vm(
+          { state: "ready", desired_state: "stopped" },
+          { stop_waiting_for_owner: "stale", last_save_at: saved },
+        )}
+        now={NOW}
+        onDiscardUnsaved={onDiscard}
+      />,
+    );
+    const button = screen.getByRole("button", {
+      name: "Stop and discard unsaved changes",
+    });
+    await user.click(button);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Stop and discard unsaved changes?",
+    });
+    expect(dialog).toHaveTextContent(
+      `Changes to /home since ${new Date(saved).toLocaleString()} will be lost. This can't be undone.`,
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(onDiscard).not.toHaveBeenCalled();
+    await user.click(button);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", {
+          name: "Stop and discard unsaved changes?",
+        }),
+      ).getByRole("button", { name: "Discard and stop" }),
+    );
+    expect(onDiscard).toHaveBeenCalledTimes(1);
+  });
+
+  it("(control) no discard while the stop isn't waiting for the owner", () => {
+    render(
+      <CloudHomeSaveStatus
+        vm={vm({ state: "ready", desired_state: "stopped" })}
+        now={NOW}
+        onDiscardUnsaved={jest.fn()}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", {
+        name: "Stop and discard unsaved changes",
+      }),
+    ).toBeNull();
+  });
+
+  it("a failed restore: the VM was stopped, and a start retries", () => {
+    render(
+      <CloudHomeSaveStatus
+        vm={vm(
+          { state: "stopped", desired_state: "stopped" },
+          {
+            restore_failed: true,
+            restore_failures: 2,
+            error: "HEAD unreadable",
+          },
+        )}
+        now={NOW}
+      />,
+    );
+    expect(line()).toHaveTextContent(
+      "Restoring /home failed (2×), so the VM was stopped. Start it to retry.",
+    );
+    expect(line()).toHaveTextContent(
+      "Last /home restore failed: HEAD unreadable",
+    );
+    expect(line()).not.toHaveTextContent(/save failed/);
+  });
+
+  it("announces a stop waiting for the owner, and a failed restore", () => {
+    const { rerender } = render(
+      <CloudHomeSaveStatus
+        vm={vm({ state: "ready", desired_state: "stopped" })}
+        now={NOW}
+      />,
+    );
+    const live = screen.getByRole("status");
+    expect(live).toBeEmptyDOMElement();
+    rerender(
+      <CloudHomeSaveStatus
+        vm={vm(
+          { state: "ready", desired_state: "stopped" },
+          { stop_waiting_for_owner: "repair" },
+        )}
+        now={NOW}
+      />,
+    );
+    expect(live).toHaveTextContent(STOP_WAITING_TEXT.repair);
+    rerender(
+      <CloudHomeSaveStatus
+        vm={vm(
+          { state: "stopped", desired_state: "stopped" },
+          { restore_failed: true, restore_failures: 1 },
+        )}
+        now={NOW}
+      />,
+    );
+    expect(live).toHaveTextContent(
+      "Restoring /home failed (1×), so the VM was stopped. Start it to retry.",
+    );
   });
 
   it("nothing for a VM without cloud /home, or without a summary", () => {

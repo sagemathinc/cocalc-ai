@@ -350,6 +350,40 @@ export function parseBootDiskGb(value: string | undefined): number | undefined {
   return gb;
 }
 
+/** `vm save`: the hub's refusal (e.g. its 60 s cooldown after the last
+ * save) as a plain message, with no "Error: " wrapper. */
+export function cloudHomeSaveError(err: unknown): Error {
+  const message = `${(err as any)?.message ?? err ?? ""}`
+    .replace(/^(Error:\s*)+/, "")
+    .trim();
+  const cooldown = /saved less than a minute ago/i.test(message);
+  return Object.assign(new Error(message || "saving /home failed"), {
+    ...(cooldown
+      ? { code: "cloud_home_save_cooldown" }
+      : (err as any)?.code != null
+        ? { code: (err as any).code }
+        : {}),
+  });
+}
+
+/** `vm stop --discard-unsaved` is the owner's own decision, behind fresh
+ * auth: a cookie-backed human session, never an API key or an agent. */
+export function requireDiscardUnsavedSession(ctx: any) {
+  if (
+    ctx?.apiKey ||
+    ctx?.managedConnector ||
+    ctx?.remote?.user?.auth_actor === "agent" ||
+    projectScopedAuthId(ctx)
+  ) {
+    throw Object.assign(
+      new Error(
+        "vm stop --discard-unsaved requires the VM owner's cookie-backed session with fresh auth (`cocalc auth elevate`); API keys, project credentials and agents cannot discard unsaved /home changes",
+      ),
+      { code: "fresh_auth_required" },
+    );
+  }
+}
+
 function projectScopedAuthId(ctx: any): string | undefined {
   const projectId = `${
     ctx?.remote?.user?.project_id ?? ctx?.remote?.user?.auth_project_id ?? ""
@@ -1236,6 +1270,11 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         "--boot-disk-gb <gb>",
         "start with a boot disk of this size (only a cloud /home VM that gets a new boot disk at every start, e.g. on Nebius)",
       )
+      .option(
+        "--discard-unsaved",
+        "vm stop only: stop a cloud /home VM whose stop waits for its owner (its final save of /home keeps failing) WITHOUT saving; changes to /home since the last save are lost (owner only, fresh auth required)",
+        false,
+      )
       .action(
         async (
           idOrName: string,
@@ -1245,6 +1284,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
             stopAfter?: string;
             scheduledStop?: boolean;
             bootDiskGb?: string;
+            discardUnsaved?: boolean;
           },
           command: Command,
         ) => {
@@ -1263,6 +1303,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
               throw new Error("--boot-disk-gb applies only to vm start");
             }
             const bootDiskGb = parseBootDiskGb(opts.bootDiskGb);
+            if (action === "start" && opts.discardUnsaved) {
+              throw new Error("--discard-unsaved applies only to vm stop");
+            }
+            if (opts.discardUnsaved) requireDiscardUnsavedSession(ctx);
             requireAccountAuth(ctx, `vm ${action}`);
             if (!requestAnnounced) {
               progress(
@@ -1270,14 +1314,19 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
               );
               requestAnnounced = true;
             }
-            const result = await ctx.hub.compute[`${action}Vm`]({
-              id_or_name: idOrName,
-              idempotency_key: idempotencyKey,
-              ...(action === "start" ? scheduledStopOptions(opts) : {}),
-              ...(action === "start" && bootDiskGb !== undefined
-                ? { boot_disk_gb: bootDiskGb }
-                : {}),
-            });
+            const result = opts.discardUnsaved
+              ? await ctx.hub.compute.stopVmDiscardUnsaved({
+                  id_or_name: idOrName,
+                  idempotency_key: idempotencyKey,
+                })
+              : await ctx.hub.compute[`${action}Vm`]({
+                  id_or_name: idOrName,
+                  idempotency_key: idempotencyKey,
+                  ...(action === "start" ? scheduledStopOptions(opts) : {}),
+                  ...(action === "start" && bootDiskGb !== undefined
+                    ? { boot_disk_gb: bootDiskGb }
+                    : {}),
+                });
             if (!opts.wait) {
               return opts.long ? result : vmLifecycleSummary(result);
             }
@@ -1315,11 +1364,17 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
             throw new Error("--timeout must be a positive number of minutes");
           }
           requireAccountAuth(ctx, "vm save");
-          const save = () =>
-            ctx.hub.compute.saveCloudHome({
-              id_or_name: idOrName,
-              idempotency_key: idempotencyKey,
-            });
+          // the hub's refusals (e.g. its cooldown) as plain messages
+          const save = async () => {
+            try {
+              return await ctx.hub.compute.saveCloudHome({
+                id_or_name: idOrName,
+                idempotency_key: idempotencyKey,
+              });
+            } catch (err) {
+              throw cloudHomeSaveError(err);
+            }
+          };
           if (!opts.wait) return cloudHomeSaveSummary(await save());
           const final = await saveCloudHomeAndWait({
             getVm: (vm) => getVmForContext(ctx, vm),

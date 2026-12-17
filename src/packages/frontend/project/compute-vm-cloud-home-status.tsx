@@ -8,7 +8,7 @@
 // /home before stop…" while it stops, and a warning when the last save
 // failed or a running VM's save is overdue.
 
-import { Typography } from "antd";
+import { Button, Modal, Typography } from "antd";
 import { useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
@@ -103,6 +103,40 @@ const visuallyHidden = {
 } as const;
 const warningStyle = { ...lineStyle, color: UI_COLORS.warning } as const;
 
+type StopWaitingReason = NonNullable<
+  NonNullable<ComputeVm["cloud_home_status"]>["stop_waiting_for_owner"]
+>;
+
+/** Why a stop waits for the owner, in words. */
+export const STOP_WAITING_TEXT: Record<StopWaitingReason, string> = {
+  budget:
+    "Saving /home before stopping has failed for 30 minutes. The VM keeps running (and billed); the save is retried every 10 minutes.",
+  stale:
+    "/home was saved from somewhere else meanwhile, so this VM's copy wasn't saved over it. The VM keeps running (and billed).",
+  repair:
+    "/home needs an operator's repair before it can be saved. The VM keeps running (and billed).",
+  unsaved:
+    "/home on this server can't be saved safely. The VM keeps running (and billed).",
+};
+
+export function stopWaitingText(
+  reason: string | null | undefined,
+): string | undefined {
+  return reason ? STOP_WAITING_TEXT[reason as StopWaitingReason] : undefined;
+}
+
+export function restoreFailedText(failures: number | null | undefined) {
+  return `Restoring /home failed${failures ? ` (${failures}×)` : ""}, so the VM was stopped. Start it to retry.`;
+}
+
+/** The confirmation of "Stop and discard unsaved changes". */
+export function discardConfirmText(
+  lastSaveAt: string | Date | null | undefined,
+): string {
+  const at = toDate(lastSaveAt);
+  return `Changes to /home since ${at ? at.toLocaleString() : "the last save"} will be lost. This can't be undone.`;
+}
+
 /** What to announce, politely, when a save finishes or fails while the
  * row is shown: never the relative times, which change every minute. */
 function useSaveAnnouncement(
@@ -112,29 +146,41 @@ function useSaveAnnouncement(
     ? `${new Date(status.last_save_at).valueOf()}`
     : null;
   const error = status?.error ?? null;
-  const previous = useRef({ lastSaveAt, error });
+  const waiting = status?.stop_waiting_for_owner ?? null;
+  const restoreFailed = !!status?.restore_failed;
+  const previous = useRef({ lastSaveAt, error, waiting, restoreFailed });
   const [announcement, setAnnouncement] = useState("");
   useEffect(() => {
     const before = previous.current;
-    previous.current = { lastSaveAt, error };
-    if (error && error !== before.error) {
+    previous.current = { lastSaveAt, error, waiting, restoreFailed };
+    if (restoreFailed && !before.restoreFailed) {
+      setAnnouncement(restoreFailedText(status?.restore_failures));
+    } else if (waiting && waiting !== before.waiting) {
+      setAnnouncement(stopWaitingText(waiting) ?? "");
+    } else if (error && error !== before.error) {
       setAnnouncement(`/home save failed: ${error}`);
     } else if (lastSaveAt && lastSaveAt !== before.lastSaveAt) {
       setAnnouncement("/home saved to cloud storage");
     }
-  }, [lastSaveAt, error]);
+  }, [lastSaveAt, error, waiting, restoreFailed]);
   return announcement;
 }
 
 export default function CloudHomeSaveStatus({
   vm,
   now = Date.now(),
+  onDiscardUnsaved,
 }: {
   vm: CloudHomeVm;
   now?: number;
+  /** "Stop and discard unsaved changes" (the owner's choice while a stop
+   * waits for them); not offered without it */
+  onDiscardUnsaved?: () => void | Promise<void>;
 }) {
   const status = vm.cloud_home_status;
   const announcement = useSaveAnnouncement(status);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
   if (!status || !vmHasCloudHome(vm)) return null;
   const running = cloudHomeVmRunning(vm);
   const stopping = cloudHomeVmStopping(vm);
@@ -147,11 +193,29 @@ export default function CloudHomeSaveStatus({
     !status.saving &&
     savedThrough != null &&
     now - savedThrough.valueOf() > CLOUD_HOME_SAVE_OVERDUE_MS;
+  const waitingText = stopWaitingText(status.stop_waiting_for_owner);
   const lines: ReactElement[] = [];
+  if (status.restore_failed) {
+    lines.push(
+      <Text key="restore-failed" style={warningStyle}>
+        {restoreFailedText(status.restore_failures)}
+      </Text>,
+    );
+  }
+  if (waitingText) {
+    lines.push(
+      <Text key="waiting" style={warningStyle}>
+        {waitingText}
+      </Text>,
+    );
+  }
   if (status.error) {
     lines.push(
       <Text key="error" style={warningStyle}>
-        Last /home save failed: {status.error}
+        {status.restore_failed
+          ? "Last /home restore failed: "
+          : "Last /home save failed: "}
+        {status.error}
       </Text>,
     );
   }
@@ -189,7 +253,7 @@ export default function CloudHomeSaveStatus({
       </Tooltip>,
     );
   }
-  if (stopping) {
+  if (stopping && !waitingText) {
     lines.push(
       <Text key="saving" type="secondary" style={lineStyle}>
         Saving /home before stop…
@@ -202,9 +266,23 @@ export default function CloudHomeSaveStatus({
       </Text>,
     );
   }
+  if (waitingText && onDiscardUnsaved) {
+    lines.push(
+      <Button
+        key="discard"
+        danger
+        size="small"
+        style={{ width: "fit-content", marginTop: 4 }}
+        onClick={() => setConfirmDiscard(true)}
+      >
+        Stop and discard unsaved changes
+      </Button>,
+    );
+  }
   return (
     <>
-      {/* polite: only a save finishing or failing is announced */}
+      {/* polite: only real events are announced (a save finished or
+          failed, a stop waits for the owner, a restore failed) */}
       <div role="status" style={visuallyHidden}>
         {announcement}
       </div>
@@ -216,6 +294,28 @@ export default function CloudHomeSaveStatus({
         >
           {lines}
         </div>
+      )}
+      {onDiscardUnsaved && (
+        <Modal
+          open={confirmDiscard && !!waitingText}
+          title="Stop and discard unsaved changes?"
+          okText="Discard and stop"
+          okButtonProps={{ danger: true }}
+          cancelText="Cancel"
+          confirmLoading={discarding}
+          onCancel={() => setConfirmDiscard(false)}
+          onOk={async () => {
+            setDiscarding(true);
+            try {
+              await onDiscardUnsaved();
+            } finally {
+              setDiscarding(false);
+              setConfirmDiscard(false);
+            }
+          }}
+        >
+          {discardConfirmText(status.last_save_at)}
+        </Modal>
       )}
     </>
   );
