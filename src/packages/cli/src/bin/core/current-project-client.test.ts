@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { FALLBACK_ACCOUNT_UUID } from "@cocalc/util/misc";
 import { resolveCurrentProjectConatClient } from "./current-project-client";
 import { usesScopedCredential } from "./managed-connector-auth";
 
@@ -96,6 +97,39 @@ test("an ordinary account session is unaffected", async () => {
   assert.equal(
     usesScopedCredential({ remote: { user: { account_id: OTHER } } }),
     false,
+  );
+});
+
+test("a hub-password session acting for an account keeps the hub copy", () => {
+  // no account id on the remote; the account is resolved from --account-id
+  // or the default admin account
+  assert.equal(
+    usesScopedCredential({ accountId: OTHER, remote: { user: {} } }),
+    false,
+  );
+  assert.equal(usesScopedCredential({ accountId: OTHER, remote: {} }), false);
+  // but not the project-scoped fallback, nor an account id next to a
+  // project-scoped remote
+  assert.equal(
+    usesScopedCredential({
+      accountId: FALLBACK_ACCOUNT_UUID,
+      remote: { user: { project_id: OWN } },
+    }),
+    true,
+  );
+  assert.equal(
+    usesScopedCredential({
+      accountId: OTHER,
+      remote: { user: { project_id: OWN } },
+    }),
+    true,
+  );
+  assert.equal(
+    usesScopedCredential({
+      accountId: OTHER,
+      remote: { user: { auth_actor: "agent" } },
+    }),
+    true,
   );
 });
 

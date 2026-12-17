@@ -3,7 +3,7 @@
  * License: MS-RSL - see LICENSE.md for details
  */
 
-import { isValidUUID } from "@cocalc/util/misc";
+import { FALLBACK_ACCOUNT_UUID, isValidUUID } from "@cocalc/util/misc";
 import { readApiKeyFile } from "./api-key-file";
 
 export interface ManagedConnectorCredential {
@@ -71,10 +71,12 @@ export function defaultApiKey({
 
 // Whether the connection is not an account principal, so account-level hub
 // RPCs (such as the hub's copy between projects) are refused for it: managed
-// connector keys, agent tokens, and project-scoped keys or sessions (no
-// account id). Account sessions and account-level API keys are account
-// principals.
+// connector keys, agent tokens, and project-scoped keys or sessions.
+// Account sessions and account-level API keys (account id on the remote) are
+// account principals, and so is a hub-password session acting for a resolved
+// account (ctx.accountId, with no project-scoped remote).
 export function usesScopedCredential(ctx: {
+  accountId?: string;
   managedConnector?: ManagedConnectorCredential;
   remote?: {
     user?: {
@@ -84,10 +86,16 @@ export function usesScopedCredential(ctx: {
     } | null;
   } | null;
 }): boolean {
+  if (ctx.managedConnector || ctx.remote?.user?.auth_actor === "agent") {
+    return true;
+  }
+  if (isValidUUID(`${ctx.remote?.user?.account_id ?? ""}`)) return false;
+  const accountId = `${ctx.accountId ?? ""}`;
+  const projectScoped = isValidUUID(`${ctx.remote?.user?.project_id ?? ""}`);
   return (
-    !!ctx.managedConnector ||
-    ctx.remote?.user?.auth_actor === "agent" ||
-    !isValidUUID(`${ctx.remote?.user?.account_id ?? ""}`)
+    projectScoped ||
+    !isValidUUID(accountId) ||
+    accountId === FALLBACK_ACCOUNT_UUID
   );
 }
 
