@@ -111,7 +111,8 @@ export function cloudVolumePath(role: CloudVolumeRole, staging = false) {
 
 /** The shell command (run as the VM user) for one sb-cloud operation. */
 export function sbCloudCommand(opts: {
-  op: "init" | "pull" | "push" | "status";
+  /** head: the volume's HEAD in R2 only (`status --json`, no folder) */
+  op: "init" | "pull" | "push" | "status" | "head";
   role: CloudVolumeRole;
   bucket: string;
   name: string;
@@ -145,6 +146,9 @@ export function sbCloudCommand(opts: {
       break;
     case "status":
       args = ["status", "--json", shellQuote(cloudVolumePath(opts.role))];
+      break;
+    case "head":
+      args = ["status", "--json"];
       break;
   }
   return `env ${env} ${SB_CLOUD_BIN} ${args.join(" ")}`;
@@ -217,6 +221,39 @@ export function classifySbCloudResult(result: {
     return { kind: "credentials-expired" };
   }
   return { kind: "error", message };
+}
+
+/** The HEAD in R2 from `sb-cloud status --json` (op "head"): "none" only
+ * when it says so explicitly (`"head": null`); anything not well-formed is
+ * "unknown", never taken as an empty volume. */
+export function parseSbCloudHead(result: {
+  exit_code: number;
+  stdout: string;
+}):
+  | { kind: "head"; generation: number; snapshot: string }
+  | { kind: "none" }
+  | { kind: "unknown" } {
+  if (result.exit_code !== SB_CLOUD_EXIT.ok) return { kind: "unknown" };
+  let json: any;
+  try {
+    json = JSON.parse(result.stdout.trim().split("\n").pop() || "");
+  } catch {
+    return { kind: "unknown" };
+  }
+  if (json == null || typeof json !== "object" || !("head" in json)) {
+    return { kind: "unknown" };
+  }
+  if (json.head === null) return { kind: "none" };
+  const h = json.head;
+  if (
+    typeof h?.snapshot === "string" &&
+    /^[0-9a-f]{64}$/.test(h.snapshot) &&
+    Number.isSafeInteger(h.generation) &&
+    h.generation >= 0
+  ) {
+    return { kind: "head", generation: h.generation, snapshot: h.snapshot };
+  }
+  return { kind: "unknown" };
 }
 
 /** A push is confirmed only if it reports a HEAD newer than the one the
@@ -300,6 +337,50 @@ export function describeSbCloudProgress(
  * and before every push of the home volume, as a backstop: the bootstrap of
  * a VM without a home volume keeps its host keys in /etc/ssh. */
 export const HOME_SCRUB_COMMAND = `rm -rf -- "$HOME/.cocalc-managed-vm/ssh-host-keys" && { test ! -d "$HOME/.ssh" || find "$HOME/.ssh" -maxdepth 1 -type f -name '*_host_*' -delete; }`;
+
+/** A file a training job holds while it writes a checkpoint (e.g. from a
+ * TrainerCallback); the periodic save skips while it exists. */
+export const CHECKPOINT_LOCK_FILE = ".cocalc-checkpoint-writing";
+
+/** Exits 0 while a checkpoint is being written: the lock file exists, or a
+ * file under ~/ckpt changed in the last 60 s. */
+export const CHECKPOINT_BEING_WRITTEN_COMMAND = `test -e "$HOME/${CHECKPOINT_LOCK_FILE}" || { test -d "$HOME/ckpt" && test -n "$(find "$HOME/ckpt" -xdev -newermt '-60 seconds' -print -quit 2>/dev/null)"; }`;
+
+/** Before the final save at stop: nothing of the user's may write to /home
+ * after it is scanned. Run as the VM user (passwordless sudo), over the
+ * hub's own SSH session:
+ * - sshd's key file for the user (root-owned, the only one it reads on a
+ *   cloud /home VM) is replaced by the hub's controller key alone, so no
+ *   user or project can log in again;
+ * - then every process of the user outside this SSH session (kernels,
+ *   terminals, servers, other SSH sessions) is stopped: TERM, then KILL
+ *   after 10 s.
+ * Processes the user started as root (sudo) are not covered. */
+export function quiesceUserCommand(controllerPublicKey: string): string {
+  const key = `${controllerPublicKey ?? ""}`.trim();
+  if (
+    !/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+) [A-Za-z0-9+/=]+( [^\n'\\]*)?$/.test(
+      key,
+    )
+  ) {
+    throw new Error("invalid controller SSH public key");
+  }
+  const encoded = Buffer.from(`${key}\n`).toString("base64");
+  const others = `ps -o pid=,sid= -u "$(id -u)" | awk -v s="$(ps -o sid= -p $$ | tr -d ' ')" '$2 != s {print $1}'`;
+  return [
+    "set -e",
+    `t=$(mktemp)`,
+    `printf %s ${encoded} | base64 -d > "$t"`,
+    `sudo -n install -d -m 0755 -o root -g root /etc/ssh/authorized_keys.d`,
+    `sudo -n install -m 0644 -o root -g root "$t" /etc/ssh/authorized_keys.d/user`,
+    `rm -f "$t"`,
+    "set +e",
+    `${others} | xargs -r kill -TERM 2>/dev/null`,
+    `for i in 1 2 3 4 5 6 7 8 9 10; do test -z "$(${others})" && break; sleep 1; done`,
+    `${others} | xargs -r kill -KILL 2>/dev/null`,
+    "exit 0",
+  ].join("\n");
+}
 
 /** The end of a long text, starting at a line boundary (so no line is
  * cut mid-token). */

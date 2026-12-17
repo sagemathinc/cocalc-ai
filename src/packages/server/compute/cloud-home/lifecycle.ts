@@ -5,12 +5,16 @@
 
 // Cloud /home in a managed VM's lifecycle (called by the compute worker):
 // - start: install sb-cloud (verified by sha256), then restore /home before
-//   the VM is marked running; a failed restore fails the start, so the VM
-//   never runs with an empty /home;
-// - stop: save every volume this instance restored, then remove the
-//   secrets; if a save fails, the stop fails and the server is NOT deleted
-//   (the user's changes since the last save would be lost);
-// - after the provider stopped the server: no instance may save until the
+//   the VM is marked running; a failed restore fails the start (recorded on
+//   the volume, counted, and not retried until the owner starts the VM
+//   again), so the VM never runs with an empty /home;
+// - stop: a ready server is deleted only after a confirmed final save of
+//   its home volume by this instance (or the owner's explicit discard).
+//   The user's SSH keys are revoked and their processes stopped first, so
+//   nothing writes after the scan. A failed save throws CloudHomeStopError
+//   (transient, or needing the owner: stale, repair, unsaved), and the
+//   worker keeps the server (see policy.ts for the time budget);
+// - after the provider deleted the server: no instance may save until the
 //   next one restores.
 //
 // sb-cloud is a self-contained binary the hub has on disk
@@ -23,23 +27,44 @@ import { join } from "node:path";
 import { data } from "@cocalc/backend/data";
 import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
-import { PUSH_INTERVAL_MS } from "./policy";
+import {
+  PUSH_INTERVAL_MS,
+  STOP_PUSH_SLOW_RETRY_MS,
+  timerPushDecision,
+} from "./policy";
 import { getCloudHomeConfig } from "./config";
 import {
   pushCloudVolume,
   removeCloudVolumeSecrets,
   restoreCloudVolume,
   type CloudHomeContext,
+  type CloudHomeOutcome,
   type VmShell,
 } from "./run";
-import { SB_CLOUD_BIN, SB_CLOUD_STATE_HOME } from "./sb-cloud";
 import {
-  clearCloudVolumeInstances,
+  CHECKPOINT_BEING_WRITTEN_COMMAND,
+  quiesceUserCommand,
+  SB_CLOUD_BIN,
+  SB_CLOUD_STATE_HOME,
+} from "./sb-cloud";
+import {
+  beginCloudHomeFinalSave,
+  blockCloudHomeFinalSave,
+  cancelCloudHomeFinalSave,
   cloudVolumePushAllowed,
   getVmCloudVolume,
   getVmCloudVolumes,
+  recordCloudHomeFinalSaveAttempt,
+  recordCloudVolumePushFailure,
+  recordCloudVolumePushSkipped,
+  recordCloudVolumeRestoreFailure,
+  releaseCloudVolumeInstance,
+  setCloudVolumeError,
+  type CloudHomeStopBlock,
+  type CloudVolume,
 } from "./volumes";
 import { makeVmShell, type VmShellTarget } from "./vm-ssh";
+import { ComputeWorkLeaseLostError } from "../work-lease";
 
 const logger = getLogger("server:compute:cloud-home:lifecycle");
 
@@ -49,6 +74,8 @@ export interface CloudHomeVm {
   owning_bay_id: string;
   instance_generation: number;
   metadata?: Record<string, any> | null;
+  /** when the VM last became ready (with /home restored) */
+  ready_at?: Date | null;
 }
 
 /** A VM whose /home lives in R2 (no provider volume). */
@@ -151,8 +178,23 @@ async function contextFor(
 
 export type ShellTarget = Omit<VmShellTarget, "vm_id" | "generation">;
 
-/** Restore /home on a started VM. Throws if it can't: the VM must not
- * become ready with an empty /home. */
+/** Restoring /home failed: the VM must not become ready, and isn't retried
+ * until the owner starts it again. */
+export class CloudHomeRestoreError extends Error {
+  constructor(
+    message: string,
+    /** failed restores since the last successful one */
+    readonly failures: number,
+  ) {
+    super(message);
+    this.name = "CloudHomeRestoreError";
+  }
+}
+
+/** Restore /home on a started VM. Throws CloudHomeRestoreError if it can't
+ * (the failure is recorded and counted on the home volume): the VM must not
+ * become ready with an empty /home. A restore that already failed on this
+ * instance is not tried again. */
 export async function startCloudHome(
   vm: CloudHomeVm,
   target: ShellTarget,
@@ -162,61 +204,385 @@ export async function startCloudHome(
     generation: vm.instance_generation,
   }),
 ): Promise<void> {
-  const ctx = await contextFor(vm, shell);
+  const instance = cloudHomeInstance(vm);
+  const home = await getVmCloudVolume(vm.id, "home");
   // already restored by this instance (markReady runs again on a running
   // VM): never pull again over the user's live /home
-  const home = await getVmCloudVolume(vm.id, "home");
-  if (home && cloudVolumePushAllowed(home, ctx.vm.instance)) return;
-  await ensureSbCloudInstalled(shell);
+  if (home && cloudVolumePushAllowed(home, instance)) return;
+  if (home?.restore_failed_instance === instance) {
+    throw new CloudHomeRestoreError(
+      `Restoring /home failed on this server; start the VM again to retry. ${home.error ?? ""}`.trim(),
+      home.restore_failures,
+    );
+  }
   const started = Date.now();
-  const result = await restoreCloudVolume(ctx, "home");
+  let result: CloudHomeOutcome;
+  try {
+    const ctx = await contextFor(vm, shell);
+    await ensureSbCloudInstalled(shell);
+    result = await restoreCloudVolume(ctx, "home");
+  } catch (err) {
+    result = {
+      ok: false,
+      reason: "error",
+      message: `${(err as Error)?.message ?? err}`,
+    };
+  }
   if (!result.ok) {
-    throw new Error(`Restoring /home failed: ${result.message}`);
+    const message = `Restoring /home failed: ${result.message}`;
+    const volume = home ?? (await getVmCloudVolume(vm.id, "home"));
+    const failures = volume
+      ? await recordCloudVolumeRestoreFailure({
+          id: volume.id,
+          instance,
+          error: message,
+        })
+      : 0;
+    logger.warn("cloud /home restore failed", {
+      vm_id: vm.id,
+      instance,
+      reason: result.reason,
+      failures,
+    });
+    throw new CloudHomeRestoreError(message, failures);
   }
   logger.info("cloud /home restored", {
     vm_id: vm.id,
-    instance: ctx.vm.instance,
+    instance,
     ms: Date.now() - started,
   });
 }
 
-/** Save every volume this instance restored, then remove its secrets.
- * Throws if any save fails: the caller must not delete the server. */
+/** Why a final save before stop failed:
+ * - transient: retried within the time budget (then the owner is told);
+ * - stale: someone else saved the volume (exit 3): needs the owner;
+ * - repair: the volume's HEAD needs an operator (exit 5): needs the owner;
+ * - unsaved: this ready server's copy can't be saved at all (no record
+ *   that it restored the volume, no address): needs the owner. */
+export type CloudHomeStopFailureKind =
+  | "transient"
+  | "stale"
+  | "repair"
+  | "unsaved";
+
+export class CloudHomeStopError extends Error {
+  constructor(
+    message: string,
+    readonly kind: CloudHomeStopFailureKind,
+    /** when this instance's final save was first attempted */
+    readonly stopRequestedAt: Date,
+    /** already waiting for the owner: nothing was attempted */
+    readonly waiting = false,
+  ) {
+    super(message);
+    this.name = "CloudHomeStopError";
+  }
+}
+
+export type CloudHomeFinalSaveResult =
+  /** every volume this instance held was saved */
+  | { outcome: "saved"; roles: string[] }
+  /** nothing of the user's is on this server */
+  | {
+      outcome: "nothing";
+      reason: "never-ready" | "released" | "no-volume";
+    }
+  /** the owner chose to discard what wasn't saved */
+  | {
+      outcome: "discarded";
+      by: string | null;
+      last_saved_at: Date | null;
+    }
+  /** the server is gone and its copy wasn't saved */
+  | { outcome: "lost"; last_saved_at: Date | null };
+
+export type FinalSavePlan =
+  | { action: "save" }
+  | { action: "discard" }
+  | { action: "lost" }
+  | { action: "nothing"; reason: "never-ready" | "released" | "no-volume" }
+  | { action: "error"; message: string };
+
+/** What the final save before stop must do (pure). A ready instance's home
+ * volume is mandatory: a missing record that it restored /home, or a
+ * missing address, is an error (the server is kept), never a silent skip.
+ * Only a server that never became ready, or whose copy was already saved
+ * (released), has nothing to save. */
+export function finalSavePlan(opts: {
+  home?: Pick<
+    CloudVolume,
+    | "restored_instance"
+    | "last_restored_instance"
+    | "released_instance"
+    | "stop_instance"
+    | "discard_requested_at"
+  >;
+  instance: string;
+  /** this instance became ready (or that can't be ruled out) */
+  instanceReady: boolean;
+  /** the server is known to be gone (deleted by the provider or by us) */
+  serverGone: boolean;
+  hasAddress: boolean;
+}): FinalSavePlan {
+  const { home, instance, instanceReady, serverGone, hasAddress } = opts;
+  if (!home) {
+    return instanceReady && !serverGone
+      ? {
+          action: "error",
+          message:
+            "this VM keeps /home in cloud storage, but its home volume has no record",
+        }
+      : { action: "nothing", reason: "no-volume" };
+  }
+  const held = home.restored_instance === instance;
+  if (
+    (held || home.last_restored_instance === instance) &&
+    home.stop_instance === instance &&
+    home.discard_requested_at
+  ) {
+    return { action: "discard" };
+  }
+  if (held) {
+    if (!instanceReady) {
+      return hasAddress && !serverGone
+        ? { action: "save" }
+        : { action: "nothing", reason: "never-ready" };
+    }
+    if (serverGone) return { action: "lost" };
+    if (!hasAddress) {
+      return {
+        action: "error",
+        message:
+          "the VM's server has no address recorded, so /home can't be saved",
+      };
+    }
+    return { action: "save" };
+  }
+  if (home.released_instance === instance) {
+    return { action: "nothing", reason: "released" };
+  }
+  if (!instanceReady) return { action: "nothing", reason: "never-ready" };
+  if (serverGone) return { action: "lost" };
+  return {
+    action: "error",
+    message:
+      home.last_restored_instance === instance
+        ? "the hub's record that this server restored /home is missing, so /home can't be saved safely"
+        : "this server has no record of restoring /home, so it can't be saved",
+  };
+}
+
+/** Whether this instance became ready (from its instance row; if the row
+ * can't tell, conservatively yes), and whether it is known to be gone (its
+ * server deleted at a stop, or ended). */
+async function instanceFacts(
+  vm: CloudHomeVm,
+): Promise<{ ready: boolean; gone: boolean }> {
+  const { rows } = await getPool().query(
+    `SELECT created_at, ready_at, stopped_at, deleted_at
+       FROM compute_vm_instances WHERE vm_id=$1 AND generation=$2`,
+    [vm.id, vm.instance_generation],
+  );
+  const row = rows[0];
+  if (!row) return { ready: true, gone: false };
+  const ready =
+    !!row.ready_at ||
+    // the VM row is marked ready before its instance row
+    (!!vm.ready_at &&
+      !!row.created_at &&
+      new Date(vm.ready_at).valueOf() >= new Date(row.created_at).valueOf());
+  return { ready, gone: !!row.stopped_at || !!row.deleted_at };
+}
+
+function stopFailureKind(
+  outcome: Exclude<CloudHomeOutcome, { ok: true }>,
+): CloudHomeStopFailureKind {
+  switch (outcome.reason) {
+    case "stale":
+      return "stale";
+    case "head-problem":
+    case "head-behind":
+      return "repair";
+    case "not-restored":
+      return "unsaved";
+    default:
+      return "transient";
+  }
+}
+
+const KIND_ORDER: CloudHomeStopFailureKind[] = [
+  "transient",
+  "unsaved",
+  "repair",
+  "stale",
+];
+
+const BLOCK_KIND: Record<CloudHomeStopBlock, CloudHomeStopFailureKind> = {
+  stale: "stale",
+  repair: "repair",
+  unsaved: "unsaved",
+  budget: "transient",
+};
+
+/** The final save before the server is deleted. Resolves only when nothing
+ * the user may have changed on this server is left unsaved (or the owner
+ * chose to discard it, or the server is known gone); otherwise throws
+ * CloudHomeStopError and the caller must keep the server. */
 export async function saveCloudHomeBeforeStop(
   vm: CloudHomeVm,
-  target: ShellTarget,
-  shell: VmShell = makeVmShell({
-    ...target,
-    vm_id: vm.id,
-    generation: vm.instance_generation,
-  }),
-): Promise<void> {
-  const ctx = await contextFor(vm, shell);
-  const volumes = await getVmCloudVolumes(vm.id);
-  const failures: string[] = [];
-  for (const volume of volumes) {
-    // a volume this instance never restored has nothing of the user's here
-    if (!cloudVolumePushAllowed(volume, ctx.vm.instance)) continue;
-    const result = await pushCloudVolume(ctx, volume.role, "stop");
-    if (!result.ok) {
-      failures.push(`${volume.role}: ${result.message}`);
-      continue;
-    }
-    logger.info("cloud /home saved before stop", {
-      vm_id: vm.id,
-      role: volume.role,
-      unchanged: !!result.unchanged,
-      ms: result.ms,
-    });
+  target: ShellTarget | undefined,
+  opts: {
+    /** the hub's controller key: the only one left on the VM for the save */
+    controllerPublicKey?: string;
+    /** the provider confirmed the server is gone */
+    serverGone?: boolean;
+    /** called once a save is really attempted */
+    onSaving?: () => Promise<void>;
+    shell?: VmShell;
+  } = {},
+): Promise<CloudHomeFinalSaveResult> {
+  const instance = cloudHomeInstance(vm);
+  const home = await beginCloudHomeFinalSave(vm.id, instance);
+  const stopRequestedAt = home?.stop_requested_at ?? new Date();
+  const facts = await instanceFacts(vm);
+  const plan = finalSavePlan({
+    home,
+    instance,
+    instanceReady: facts.ready,
+    serverGone: !!opts.serverGone || facts.gone,
+    hasAddress: !!target?.host,
+  });
+  switch (plan.action) {
+    case "nothing":
+      await releaseCloudVolumeInstance(vm.id, instance);
+      return { outcome: "nothing", reason: plan.reason };
+    case "discard":
+      await releaseCloudVolumeInstance(vm.id, instance);
+      await setCloudVolumeError(
+        home!.id,
+        `Changes to /home since ${home!.last_push_at?.toISOString() ?? "the last save"} were discarded at the owner's request when the VM stopped`,
+      );
+      logger.warn(
+        "cloud /home: unsaved changes discarded at stop by the owner",
+        {
+          vm_id: vm.id,
+          instance,
+          by: home!.discard_requested_by,
+        },
+      );
+      return {
+        outcome: "discarded",
+        by: home!.discard_requested_by,
+        last_saved_at: home!.last_push_at,
+      };
+    case "lost":
+      await releaseCloudVolumeInstance(vm.id, instance);
+      if (home) {
+        await setCloudVolumeError(
+          home.id,
+          `The VM's server was gone before /home could be saved: changes since ${home.last_push_at?.toISOString() ?? "the last save"} are lost`,
+        );
+      }
+      logger.warn("cloud /home: server gone before its final save", {
+        vm_id: vm.id,
+        instance,
+      });
+      return { outcome: "lost", last_saved_at: home?.last_push_at ?? null };
+    case "error":
+      throw new CloudHomeStopError(
+        `Couldn't save /home before stopping, so the VM was not stopped: ${plan.message}`,
+        "unsaved",
+        stopRequestedAt,
+      );
   }
-  if (failures.length) {
-    throw new Error(
-      `Couldn't save /home before stopping, so the VM was not stopped (stopping would lose changes since the last save). ${failures.join("; ")}`,
+  // a save: unless the owner was already asked to decide
+  const blocked = home?.stop_blocked;
+  if (
+    blocked &&
+    (blocked !== "budget" ||
+      (home.stop_attempt_at &&
+        Date.now() - home.stop_attempt_at.valueOf() < STOP_PUSH_SLOW_RETRY_MS))
+  ) {
+    throw new CloudHomeStopError(
+      home.error ?? "saving /home before stopping waits for the owner",
+      BLOCK_KIND[blocked],
+      stopRequestedAt,
+      true,
     );
   }
+  const shell =
+    opts.shell ??
+    makeVmShell({
+      ...target!,
+      vm_id: vm.id,
+      generation: vm.instance_generation,
+    });
+  const failures: string[] = [];
+  let kind: CloudHomeStopFailureKind | undefined;
+  const fail = (k: CloudHomeStopFailureKind, message: string) => {
+    failures.push(message);
+    if (!kind || KIND_ORDER.indexOf(k) > KIND_ORDER.indexOf(kind)) kind = k;
+  };
+  const saved: string[] = [];
+  let volumes: CloudVolume[] = [];
+  let ctx: CloudHomeContext | undefined;
+  await opts.onSaving?.();
+  try {
+    await recordCloudHomeFinalSaveAttempt(vm.id, instance);
+    ctx = await contextFor(vm, shell);
+    // nothing of the user's may write after the scan
+    if (opts.controllerPublicKey) {
+      const quiesced = await shell.run(
+        quiesceUserCommand(opts.controllerPublicKey),
+        { timeoutMs: 60_000 },
+      );
+      if (quiesced.exit_code !== 0) {
+        throw new Error(
+          `could not stop the user's processes before saving: ${quiesced.stderr.trim().slice(-300)}`,
+        );
+      }
+    }
+    volumes = await getVmCloudVolumes(vm.id);
+    for (const volume of volumes) {
+      // (home is mandatory: the plan checked this instance holds it)
+      if (!cloudVolumePushAllowed(volume, instance)) {
+        if (volume.role === "home") {
+          fail("unsaved", "home: this server no longer holds the volume");
+        }
+        continue;
+      }
+      const result = await pushCloudVolume(ctx, volume.role, "stop");
+      if (!result.ok) {
+        fail(stopFailureKind(result), `${volume.role}: ${result.message}`);
+        continue;
+      }
+      saved.push(volume.role);
+      logger.info("cloud /home saved before stop", {
+        vm_id: vm.id,
+        role: volume.role,
+        unchanged: !!result.unchanged,
+        ms: result.ms,
+      });
+    }
+  } catch (err) {
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
+    fail("transient", `${(err as Error)?.message ?? err}`);
+  }
+  if (!saved.includes("home") && !failures.length) {
+    fail("unsaved", "home: no confirmed save");
+  }
+  if (kind) {
+    throw new CloudHomeStopError(
+      `Couldn't save /home before stopping, so the VM was not stopped (stopping would lose changes since the last save). ${failures.join("; ")}`,
+      kind,
+      stopRequestedAt,
+    );
+  }
+  // every copy is saved: this instance may not push any more
+  await releaseCloudVolumeInstance(vm.id, instance);
   for (const volume of volumes) {
     try {
-      await removeCloudVolumeSecrets(ctx, volume);
+      await removeCloudVolumeSecrets(ctx!, volume);
     } catch (err) {
       // the server is about to be deleted with its tmpfs anyway
       logger.warn("could not remove cloud /home secrets before stop", {
@@ -226,17 +592,67 @@ export async function saveCloudHomeBeforeStop(
       });
     }
   }
+  return { outcome: "saved", roles: saved };
 }
 
-/** The provider stopped (deleted) the server: no instance may save until
- * the next one restores. */
-export async function cloudHomeInstanceGone(vm_id: string): Promise<void> {
-  await clearCloudVolumeInstances(vm_id);
+/** The final save waits for the owner: recorded on the home volume (shown,
+ * with the reason). Returns true when newly waiting for this reason (the
+ * caller notifies the owner once). */
+export async function cloudHomeStopWaitsForOwner(
+  vm: CloudHomeVm,
+  block: CloudHomeStopBlock,
+  message: string,
+): Promise<boolean> {
+  return await blockCloudHomeFinalSave(
+    vm.id,
+    cloudHomeInstance(vm),
+    block,
+    message,
+  );
 }
 
-/** The periodic save (every PUSH_INTERVAL_MS) of every volume this running
- * instance restored. A failed save is recorded on the volume (and shown);
- * it never stops or fails the VM. Returns per-role outcomes. */
+/** A VM whose stop was pending (its final save failing) runs again at the
+ * owner's request: drop the final save's state. Returns true if there was
+ * one: the user's SSH keys (revoked for the save) must be restored. */
+export async function cloudHomeStopCancelled(
+  vm: CloudHomeVm,
+): Promise<boolean> {
+  return await cancelCloudHomeFinalSave(vm.id, cloudHomeInstance(vm));
+}
+
+/** The provider deleted the server: no instance may save until the next
+ * one restores (normally released already by the final save). */
+export async function cloudHomeInstanceGone(vm: CloudHomeVm): Promise<void> {
+  await releaseCloudVolumeInstance(vm.id, cloudHomeInstance(vm));
+}
+
+/** A periodic save failed before any volume's own push recorded it (e.g.
+ * the site config, the SSH identity or the VM's shell): recorded on the
+ * home volume, never on the VM. */
+export async function recordCloudHomeSaveError(
+  vm_id: string,
+  message: string,
+): Promise<void> {
+  const home = await getVmCloudVolume(vm_id, "home");
+  if (home) await recordCloudVolumePushFailure(home.id, message);
+}
+
+async function checkpointBeingWritten(shell: VmShell): Promise<boolean> {
+  try {
+    const r = await shell.run(CHECKPOINT_BEING_WRITTEN_COMMAND, {
+      timeoutMs: 30_000,
+    });
+    return r.exit_code === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** A save of every volume this running instance restored: periodic
+ * ("timer", every PUSH_INTERVAL_MS; deferred while a checkpoint is being
+ * written, for at most an hour) or asked for by the owner ("user", never
+ * deferred). A failed save is recorded on the volume (and shown); it never
+ * stops or fails the VM. Returns per-role outcomes. */
 export async function saveCloudHomeNow(
   vm: CloudHomeVm,
   target: ShellTarget,
@@ -245,11 +661,47 @@ export async function saveCloudHomeNow(
     vm_id: vm.id,
     generation: vm.instance_generation,
   }),
+  opts: { trigger?: "timer" | "user" } = {},
 ): Promise<Record<string, string>> {
+  const trigger = opts.trigger ?? "timer";
   const ctx = await contextFor(vm, shell);
+  const instance = ctx.vm.instance;
+  const volumes = (await getVmCloudVolumes(vm.id)).filter((v) =>
+    cloudVolumePushAllowed(v, instance),
+  );
+  const checkpoint =
+    trigger === "timer" && volumes.length > 0
+      ? await checkpointBeingWritten(shell)
+      : false;
   const outcomes: Record<string, string> = {};
-  for (const volume of await getVmCloudVolumes(vm.id)) {
-    if (!cloudVolumePushAllowed(volume, ctx.vm.instance)) continue;
+  const now = Date.now();
+  for (const volume of volumes) {
+    if (trigger === "timer") {
+      const decision = timerPushDecision(
+        {
+          role: volume.role,
+          restored: true,
+          lastPushAt: (
+            volume.last_push_at ?? volume.last_restore_at
+          )?.valueOf(),
+          skippingSince: volume.push_skipped_since?.valueOf(),
+        },
+        { now, checkpointBeingWritten: checkpoint },
+      );
+      if (!decision.push) {
+        if (decision.reason === "checkpoint") {
+          await recordCloudVolumePushSkipped(volume.id);
+        }
+        outcomes[volume.role] = `skipped: ${decision.reason}`;
+        continue;
+      }
+      if (decision.forced) {
+        logger.warn(
+          "cloud /home: saving while a checkpoint is being written (skipped for an hour)",
+          { vm_id: vm.id, role: volume.role },
+        );
+      }
+    }
     const result = await pushCloudVolume(ctx, volume.role, "refresh");
     outcomes[volume.role] = result.ok
       ? result.unchanged
@@ -257,10 +709,9 @@ export async function saveCloudHomeNow(
         : "saved"
       : result.reason;
   }
-  logger.info("cloud /home periodic save", { vm_id: vm.id, outcomes });
+  logger.info("cloud /home save", { vm_id: vm.id, trigger, outcomes });
   return outcomes;
 }
-
 /** Running cloud /home VMs whose home volume was last saved (or restored)
  * at least PUSH_INTERVAL_MS ago (after a failed save, retried at most
  * every 5 minutes). */

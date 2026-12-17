@@ -30,8 +30,10 @@ jest.mock("@cocalc/backend/logger", () => ({
 }));
 
 import { cloudHomeVmsDueForSave } from "./lifecycle";
+import { runWithComputeWorkLease } from "../work-lease";
 import {
-  clearCloudVolumeInstances,
+  beginCloudHomeFinalSave,
+  blockCloudHomeFinalSave,
   cloudVolumePushAllowed,
   ensureCloudVolume,
   getCloudVolumePassword,
@@ -42,6 +44,9 @@ import {
   recordCloudVolumePushFailure,
   recordCloudVolumeRestore,
   recordCloudVolumeUnchangedPush,
+  releaseCloudVolumeInstance,
+  requestCloudHomeDiscard,
+  setCloudVolumeError,
 } from "./volumes";
 
 describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
@@ -67,10 +72,20 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         last_restore_at timestamp, last_push_at timestamp,
         last_push_bytes bigint, last_push_ms bigint,
         last_push_error_at timestamp, error text, created_at timestamp,
-        updated_at timestamp);
+        updated_at timestamp, last_restored_instance text,
+        released_instance text, restore_failed_instance text,
+        restore_failed_at timestamp, restore_failures integer,
+        stop_instance text, stop_requested_at timestamp,
+        stop_attempt_at timestamp, stop_blocked varchar(16),
+        discard_requested_at timestamp, discard_requested_by uuid,
+        push_skipped_since timestamp);
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
       CREATE TABLE compute_vms(id uuid PRIMARY KEY, state text,
-        desired_state text, metadata jsonb);
+        desired_state text, metadata jsonb,
+        instance_generation bigint DEFAULT 1, deleted_at timestamp);
+      CREATE TABLE compute_resource_work(id uuid PRIMARY KEY, state text,
+        locked_by text, locked_at timestamp, attempt integer,
+        updated_at timestamp);
     `);
   });
 
@@ -80,8 +95,24 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
   });
 
   const owner = randomUUID();
-  function make(vm_id = randomUUID(), role: "home" | "ckpt" | "base" = "home") {
-    return ensureCloudVolume({
+  /** the VM's instance ids (the VM row says which generation is current) */
+  const i1 = (v: { vm_id: string | null }) => `${v.vm_id}:g1`;
+  const i2 = (v: { vm_id: string | null }) => `${v.vm_id}:g2`;
+  const setGeneration = (vm_id: string, generation: number) =>
+    pool.query("UPDATE compute_vms SET instance_generation=$2 WHERE id=$1", [
+      vm_id,
+      generation,
+    ]);
+  async function make(
+    vm_id = randomUUID(),
+    role: "home" | "ckpt" | "base" = "home",
+  ) {
+    await pool.query(
+      `INSERT INTO compute_vms(id, state, desired_state, metadata)
+       VALUES ($1, 'ready', 'running', '{}') ON CONFLICT (id) DO NOTHING`,
+      [vm_id],
+    );
+    return await ensureCloudVolume({
       vm_id,
       owner_account_id: owner,
       owning_bay_id: "bay-0",
@@ -133,7 +164,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(
       await recordCloudVolumeRestore({
         id: v.id,
-        instance: "i1",
+        instance: i1(v),
         head_snapshot: null,
         head_generation: null,
       }),
@@ -142,7 +173,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(
       await recordCloudVolumePush({
         id: v.id,
-        instance: "i1",
+        instance: i1(v),
         base_generation: null,
         head_snapshot: "s1",
         head_generation: 1,
@@ -154,18 +185,18 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(
       await recordCloudVolumeRestore({
         id: v.id,
-        instance: "i1",
+        instance: i1(v),
         head_snapshot: null,
         head_generation: null,
       }),
     ).toBe("recorded");
     let row = (await getVmCloudVolume(v.vm_id!, "home"))!;
-    expect(cloudVolumePushAllowed(row, "i1")).toBe(true);
-    expect(cloudVolumePushAllowed(row, "i2")).toBe(false);
+    expect(cloudVolumePushAllowed(row, i1(v))).toBe(true);
+    expect(cloudVolumePushAllowed(row, i2(v))).toBe(false);
     expect(
       await recordCloudVolumePush({
         id: v.id,
-        instance: "i1",
+        instance: i1(v),
         base_generation: null,
         head_snapshot: "s1",
         head_generation: 1,
@@ -177,7 +208,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(
       await recordCloudVolumePush({
         id: v.id,
-        instance: "i2",
+        instance: i2(v),
         base_generation: 1,
         head_snapshot: "s2",
         head_generation: 2,
@@ -186,13 +217,13 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       }),
     ).toBe("not-restored");
     // after the VM stops, not even i1
-    await clearCloudVolumeInstances(v.vm_id!);
+    expect(await releaseCloudVolumeInstance(v.vm_id!, i1(v))).toBe(1);
     row = (await getVmCloudVolume(v.vm_id!, "home"))!;
-    expect(cloudVolumePushAllowed(row, "i1")).toBe(false);
+    expect(cloudVolumePushAllowed(row, i1(v))).toBe(false);
     expect(
       await recordCloudVolumePush({
         id: v.id,
-        instance: "i1",
+        instance: i1(v),
         base_generation: 1,
         head_snapshot: "s2",
         head_generation: 2,
@@ -212,14 +243,14 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     await recordCloudVolumeInitialized(v.id);
     await recordCloudVolumeRestore({
       id: v.id,
-      instance: "i1",
+      instance: i1(v),
       head_snapshot: null,
       head_generation: null,
     });
     const push = (base: number | null, gen: number) =>
       recordCloudVolumePush({
         id: v.id,
-        instance: "i1",
+        instance: i1(v),
         base_generation: base,
         head_snapshot: `s${gen}`,
         head_generation: gen,
@@ -239,20 +270,21 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     await recordCloudVolumeInitialized(v.id);
     await recordCloudVolumeRestore({
       id: v.id,
-      instance: "i1",
+      instance: i1(v),
       head_snapshot: null,
       head_generation: null,
     });
     await recordCloudVolumePush({
       id: v.id,
-      instance: "i1",
+      instance: i1(v),
       base_generation: null,
       head_snapshot: "s5",
       head_generation: 5,
       bytes_added: 1,
       duration_ms: 1000,
     });
-    await clearCloudVolumeInstances(v.vm_id!);
+    await releaseCloudVolumeInstance(v.vm_id!, i1(v));
+    await setGeneration(v.vm_id!, 2);
     for (const [snapshot, gen] of [
       ["s4", 4],
       [null, null],
@@ -260,7 +292,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       expect(
         await recordCloudVolumeRestore({
           id: v.id,
-          instance: "i2",
+          instance: i2(v),
           head_snapshot: snapshot,
           head_generation: gen,
         }),
@@ -268,12 +300,12 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     }
     const row = (await getVmCloudVolume(v.vm_id!, "home"))!;
     expect(row.restored_instance).toBeNull();
-    expect(cloudVolumePushAllowed(row, "i2")).toBe(false);
+    expect(cloudVolumePushAllowed(row, i2(v))).toBe(false);
     // the same or a newer HEAD is fine
     expect(
       await recordCloudVolumeRestore({
         id: v.id,
-        instance: "i2",
+        instance: i2(v),
         head_snapshot: "s5",
         head_generation: 5,
       }),
@@ -285,13 +317,13 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     await recordCloudVolumeInitialized(v.id);
     await recordCloudVolumeRestore({
       id: v.id,
-      instance: "i1",
+      instance: i1(v),
       head_snapshot: null,
       head_generation: null,
     });
     await recordCloudVolumePush({
       id: v.id,
-      instance: "i1",
+      instance: i1(v),
       base_generation: null,
       head_snapshot: "s1",
       head_generation: 1,
@@ -321,11 +353,12 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(
       await recordCloudVolumeUnchangedPush({
         id: v.id,
-        instance: "i1",
+        instance: i1(v),
         base_generation: 1,
+        head_snapshot: "s1",
         duration_ms: 800,
       }),
-    ).toBe(true);
+    ).toBe("recorded");
     row = (await getVmCloudVolume(v.vm_id!, "home"))!;
     expect(row).toMatchObject({
       head_generation: 1,
@@ -337,19 +370,31 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(
       await recordCloudVolumeUnchangedPush({
         id: v.id,
-        instance: "i2",
+        instance: i2(v),
         base_generation: 1,
+        head_snapshot: "s1",
         duration_ms: 1,
       }),
-    ).toBe(false);
+    ).toBe("not-restored");
     expect(
       await recordCloudVolumeUnchangedPush({
         id: v.id,
-        instance: "i1",
+        instance: i1(v),
         base_generation: 0,
+        head_snapshot: "s1",
         duration_ms: 1,
       }),
-    ).toBe(false);
+    ).toBe("head-moved");
+    // the same generation with another snapshot is not "unchanged"
+    expect(
+      await recordCloudVolumeUnchangedPush({
+        id: v.id,
+        instance: i1(v),
+        base_generation: 1,
+        head_snapshot: "s1-other",
+        duration_ms: 1,
+      }),
+    ).toBe("head-moved");
   });
 
   test("base volumes are never pushed", async () => {
@@ -357,16 +402,16 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     await recordCloudVolumeInitialized(v.id);
     await recordCloudVolumeRestore({
       id: v.id,
-      instance: "i1",
+      instance: i1(v),
       head_snapshot: "b1",
       head_generation: 1,
     });
     const row = (await getVmCloudVolume(v.vm_id!, "base"))!;
-    expect(cloudVolumePushAllowed(row, "i1")).toBe(false);
+    expect(cloudVolumePushAllowed(row, i1(v))).toBe(false);
     expect(
       await recordCloudVolumePush({
         id: v.id,
-        instance: "i1",
+        instance: i1(v),
         base_generation: 1,
         head_snapshot: "b2",
         head_generation: 2,
@@ -403,7 +448,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       if (opts.restored ?? true) {
         await recordCloudVolumeRestore({
           id: v.id,
-          instance: "i1",
+          instance: i1(v),
           head_snapshot: null,
           head_generation: null,
         });
@@ -443,5 +488,211 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     ]) {
       expect(picked.has(id)).toBe(false);
     }
+  });
+
+  test("the unchanged-push record applies only if its guarded write did", async () => {
+    const v = await make();
+    await recordCloudVolumeInitialized(v.id);
+    await recordCloudVolumeRestore({
+      id: v.id,
+      instance: i1(v),
+      head_snapshot: null,
+      head_generation: null,
+    });
+    await recordCloudVolumePush({
+      id: v.id,
+      instance: i1(v),
+      base_generation: null,
+      head_snapshot: "s1",
+      head_generation: 1,
+      bytes_added: 1,
+      duration_ms: 1,
+    });
+    // the instance's hold is released (e.g. a stop) during the save
+    await releaseCloudVolumeInstance(v.vm_id!, i1(v));
+    expect(
+      await recordCloudVolumeUnchangedPush({
+        id: v.id,
+        instance: i1(v),
+        base_generation: 1,
+        head_snapshot: "s1",
+        duration_ms: 1,
+      }),
+    ).toBe("not-restored");
+    const row = (await getVmCloudVolume(v.vm_id!, "home"))!;
+    expect(row.last_push_bytes).toBe(1);
+  });
+
+  test("a restore is recorded only for the VM's current instance", async () => {
+    const v = await make();
+    await recordCloudVolumeInitialized(v.id);
+    await setGeneration(v.vm_id!, 2);
+    // a late restore from the replaced instance g1 can't take the volume
+    expect(
+      await recordCloudVolumeRestore({
+        id: v.id,
+        instance: i1(v),
+        head_snapshot: null,
+        head_generation: null,
+      }),
+    ).toBe("superseded");
+    expect(
+      await recordCloudVolumeRestore({
+        id: v.id,
+        instance: i2(v),
+        head_snapshot: null,
+        head_generation: null,
+      }),
+    ).toBe("recorded");
+    let row = (await getVmCloudVolume(v.vm_id!, "home"))!;
+    expect(row).toMatchObject({
+      restored_instance: i2(v),
+      last_restored_instance: i2(v),
+    });
+    // releasing g1 (a late stop of the old server) leaves g2's hold alone
+    expect(await releaseCloudVolumeInstance(v.vm_id!, i1(v))).toBe(0);
+    row = (await getVmCloudVolume(v.vm_id!, "home"))!;
+    expect(row.restored_instance).toBe(i2(v));
+    // an instance id not of this VM's form is refused
+    await expect(
+      recordCloudVolumeRestore({
+        id: v.id,
+        instance: "i2",
+        head_snapshot: null,
+        head_generation: null,
+      }),
+    ).rejects.toThrow(/invalid cloud \/home VM instance/);
+  });
+
+  test("a restore and a release are fenced by the current work lease", async () => {
+    const v = await make();
+    await recordCloudVolumeInitialized(v.id);
+    const lease = { id: randomUUID(), worker_id: "w1", attempt: 1 };
+    await pool.query(
+      `INSERT INTO compute_resource_work(id, state, locked_by, locked_at, attempt)
+       VALUES ($1, 'in_progress', 'w1', NOW(), 1)`,
+      [lease.id],
+    );
+    // attempt 1 holds the lease: its restore is recorded
+    expect(
+      await runWithComputeWorkLease(lease, () =>
+        recordCloudVolumeRestore({
+          id: v.id,
+          instance: i1(v),
+          head_snapshot: null,
+          head_generation: null,
+        }),
+      ),
+    ).toBe("recorded");
+    // the lease is reclaimed (attempt 2, another worker) ...
+    await pool.query(
+      "UPDATE compute_resource_work SET locked_by='w2', attempt=2 WHERE id=$1",
+      [lease.id],
+    );
+    const successor = { ...lease, worker_id: "w2", attempt: 2 };
+    await releaseCloudVolumeInstance(v.vm_id!, i1(v));
+    await setGeneration(v.vm_id!, 2);
+    expect(
+      await runWithComputeWorkLease(successor, () =>
+        recordCloudVolumeRestore({
+          id: v.id,
+          instance: i2(v),
+          head_snapshot: null,
+          head_generation: null,
+        }),
+      ),
+    ).toBe("recorded");
+    // ... and attempt 1's late writes change nothing: neither a restore
+    // (even of the current instance) nor a release of its successor's hold
+    for (const write of [
+      () =>
+        recordCloudVolumeRestore({
+          id: v.id,
+          instance: i2(v),
+          head_snapshot: null,
+          head_generation: null,
+        }),
+      () => releaseCloudVolumeInstance(v.vm_id!, i2(v)),
+    ]) {
+      await expect(runWithComputeWorkLease(lease, write)).rejects.toThrow(
+        /lease was lost/,
+      );
+    }
+    const row = (await getVmCloudVolume(v.vm_id!, "home"))!;
+    expect(row.restored_instance).toBe(i2(v));
+  });
+
+  test("the final save's time budget is kept across attempts, per instance", async () => {
+    const v = await make();
+    await recordCloudVolumeInitialized(v.id);
+    await recordCloudVolumeRestore({
+      id: v.id,
+      instance: i1(v),
+      head_snapshot: null,
+      head_generation: null,
+    });
+    const first = (await beginCloudHomeFinalSave(v.vm_id!, i1(v)))!;
+    expect(first.stop_requested_at).toBeInstanceOf(Date);
+    await pool.query(
+      "UPDATE compute_cloud_volumes SET stop_requested_at = NOW() - interval '20 minutes' WHERE id=$1",
+      [v.id],
+    );
+    const again = (await beginCloudHomeFinalSave(v.vm_id!, i1(v)))!;
+    expect(Date.now() - again.stop_requested_at!.valueOf()).toBeGreaterThan(
+      19 * 60_000,
+    );
+    // waiting for the owner: told once per reason
+    expect(await blockCloudHomeFinalSave(v.vm_id!, i1(v), "budget", "x")).toBe(
+      true,
+    );
+    expect(await blockCloudHomeFinalSave(v.vm_id!, i1(v), "budget", "x")).toBe(
+      false,
+    );
+    expect(await blockCloudHomeFinalSave(v.vm_id!, i1(v), "stale", "y")).toBe(
+      true,
+    );
+    // the owner's discard applies only to this instance's waiting stop
+    expect(
+      await requestCloudHomeDiscard({
+        vm_id: v.vm_id!,
+        instance: i2(v),
+        account_id: owner,
+      }),
+    ).toBe(false);
+    expect(
+      await requestCloudHomeDiscard({
+        vm_id: v.vm_id!,
+        instance: i1(v),
+        account_id: owner,
+      }),
+    ).toBe(true);
+    // a new restore starts afresh
+    await releaseCloudVolumeInstance(v.vm_id!, i1(v));
+    await setGeneration(v.vm_id!, 2);
+    await recordCloudVolumeRestore({
+      id: v.id,
+      instance: i2(v),
+      head_snapshot: null,
+      head_generation: null,
+    });
+    const row = (await getVmCloudVolume(v.vm_id!, "home"))!;
+    expect(row).toMatchObject({
+      stop_instance: null,
+      stop_requested_at: null,
+      stop_blocked: null,
+      discard_requested_at: null,
+      released_instance: null,
+    });
+  });
+
+  test("errors set on a volume are sanitized", async () => {
+    const v = await make();
+    await setCloudVolumeError(
+      v.id,
+      "could not put creds: https://u:hunter2@r2.example/x?X-Amz-Signature=abc",
+    );
+    const row = (await getVmCloudVolume(v.vm_id!, "home"))!;
+    expect(row.error).toMatch(/could not put creds/);
+    expect(row.error).not.toMatch(/hunter2|X-Amz-Signature=abc/);
   });
 });

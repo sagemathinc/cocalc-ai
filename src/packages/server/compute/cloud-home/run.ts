@@ -25,6 +25,7 @@ import {
   classifySbCloudResult,
   finishCkptRestoreCommand,
   HOME_SCRUB_COMMAND,
+  parseSbCloudHead,
   parseSbCloudProgress,
   type SbCloudProgress,
   pushConfirmed,
@@ -123,20 +124,49 @@ const PUSH_TIMEOUT_MS = 60 * 60_000;
 const SECRETS_TIMEOUT_MS = 30_000;
 
 // The last credential put on each VM volume, to log its retirement when it
-// is replaced or removed (best effort: in-memory, per worker process).
+// is replaced or removed, and to reuse it for periodic saves (best effort:
+// in-memory, per worker process).
 const lastCredential = new Map<
   string,
   Pick<
     MintedCloudHomeCredentials,
     "access_key_id" | "expires_at" | "credential_id"
-  >
+  > & { instance: string }
 >();
 
+/** A periodic save reuses the credential already on the VM's tmpfs while it
+ * has at least this long left (minted with a 3 h TTL): a burst of saves
+ * doesn't mint a credential each with the site's R2 admin token. A start
+ * and the final save before stop always mint a fresh one. */
+export const CREDENTIAL_REUSE_MIN_REMAINING_MS = 30 * 60_000;
+
+function reusableCredential(
+  ctx: CloudHomeContext,
+  volume: CloudVolume,
+  reason: CloudHomeCredentialReason,
+): boolean {
+  if (reason !== "refresh") return false;
+  const last = lastCredential.get(key(ctx, volume.role));
+  return (
+    !!last &&
+    last.instance === ctx.vm.instance &&
+    new Date(last.expires_at).valueOf() - Date.now() >=
+      CREDENTIAL_REUSE_MIN_REMAINING_MS
+  );
+}
+
+/** Forget a credential that may not work any more (the next save mints). */
+function forgetCredential(ctx: CloudHomeContext, role: CloudVolumeRole) {
+  lastCredential.delete(key(ctx, role));
+}
+
+/** Returns whether a credential already on the VM was reused. */
 async function installCredentials(
   ctx: CloudHomeContext,
   volume: CloudVolume,
   reason: CloudHomeCredentialReason,
-): Promise<void> {
+): Promise<boolean> {
+  if (reusableCredential(ctx, volume, reason)) return true;
   const minted = await mintCloudVolumeCredentials({
     r2: ctx.r2,
     bucket: volume.bucket,
@@ -161,7 +191,13 @@ async function installCredentials(
     );
   }
   retirePrevious(ctx, volume, reason);
-  lastCredential.set(key(ctx, volume.role), minted);
+  lastCredential.set(key(ctx, volume.role), {
+    access_key_id: minted.access_key_id,
+    expires_at: minted.expires_at,
+    credential_id: minted.credential_id,
+    instance: ctx.vm.instance,
+  });
+  return false;
 }
 
 function key(ctx: CloudHomeContext, role: CloudVolumeRole): string {
@@ -222,13 +258,13 @@ function progressListener(
   };
 }
 
-async function sbCloud(
+function runSbCloud(
   ctx: CloudHomeContext,
   volume: CloudVolume,
-  op: "init" | "pull" | "push",
+  op: "init" | "pull" | "push" | "head",
   timeoutMs: number,
 ) {
-  const result = await ctx.shell.run(
+  return ctx.shell.run(
     sbCloudCommand({
       op,
       role: volume.role,
@@ -238,6 +274,15 @@ async function sbCloud(
     }),
     { timeoutMs, onStderr: progressListener(ctx) },
   );
+}
+
+async function sbCloud(
+  ctx: CloudHomeContext,
+  volume: CloudVolume,
+  op: "init" | "pull" | "push",
+  timeoutMs: number,
+) {
+  const result = await runSbCloud(ctx, volume, op, timeoutMs);
   const { latest } = parseSbCloudProgress(`${result.stderr}\n`);
   return {
     ...classifySbCloudResult(result),
@@ -258,9 +303,11 @@ export async function restoreCloudVolume(
     role,
     bucket: ctx.bucket,
   });
+  let initializedNow = false;
   try {
     await installCredentials(ctx, volume, "start");
     if (volume.state === "new") {
+      initializedNow = true;
       const init = await sbCloud(ctx, volume, "init", PUSH_TIMEOUT_MS);
       if (init.kind !== "ok") {
         return await recordFailure(volume, init);
@@ -272,19 +319,48 @@ export async function restoreCloudVolume(
       snapshot: null,
       generation: null,
     };
-    // Never pushed: nothing to pull. (If a push happened that the hub never
-    // recorded, the first push from this empty tree has no base and exits
-    // 3 instead of overwriting it.)
-    if (volume.head_generation != null) {
-      const pull = await sbCloud(ctx, volume, "pull", RESTORE_TIMEOUT_MS);
-      if (pull.kind !== "ok") return await recordFailure(volume, pull);
-      if (pull.head?.generation == null || !pull.head.snapshot) {
+    // Pull whenever there may be a save: the hub confirmed one, or R2 has a
+    // HEAD the hub never recorded (a push committed in R2 whose record was
+    // lost, e.g. to a preemption right after it). Only a volume initialized
+    // just now, or one whose R2 HEAD is explicitly absent, starts empty; an
+    // answer that is neither is a failed restore, never an empty /home.
+    let pull = volume.head_generation != null;
+    if (!pull && !initializedNow) {
+      const status = await runSbCloud(
+        ctx,
+        volume,
+        "head",
+        SECRETS_TIMEOUT_MS * 4,
+      );
+      const remote = parseSbCloudHead(status);
+      if (remote.kind === "unknown" && status.exit_code !== 0) {
+        // (exit 5: a HEAD problem, like a pull's)
+        return await recordFailure(volume, classifySbCloudResult(status));
+      }
+      if (remote.kind === "unknown") {
+        return await recordFailure(volume, {
+          kind: "error",
+          message:
+            "could not tell whether this volume has a save in R2 (sb-cloud status failed); not starting with an empty /home",
+        });
+      }
+      pull = remote.kind === "head";
+    }
+    if (pull) {
+      // (a retry on the same disk after an interrupted pull pulls again:
+      // the instance may push only after a pull exited 0)
+      const pulled = await sbCloud(ctx, volume, "pull", RESTORE_TIMEOUT_MS);
+      if (pulled.kind !== "ok") return await recordFailure(volume, pulled);
+      if (pulled.head?.generation == null || !pulled.head.snapshot) {
         return await recordFailure(volume, {
           kind: "error",
           message: "sb-cloud pull reported no HEAD",
         });
       }
-      head = { snapshot: pull.head.snapshot, generation: pull.head.generation };
+      head = {
+        snapshot: pulled.head.snapshot,
+        generation: pulled.head.generation,
+      };
       if (role === "ckpt") {
         // the staging directory becomes ~/ckpt only after a complete pull
         const done = await ctx.shell.run(finishCkptRestoreCommand(), {
@@ -309,6 +385,12 @@ export async function restoreCloudVolume(
       const message = `the saved /home in R2 (generation ${head.generation ?? "none"}) is older than the last confirmed save (generation ${volume.head_generation}); not using it`;
       await setCloudVolumeError(volume.id, message);
       return failure("head-behind", message);
+    }
+    if (recorded === "superseded") {
+      return failure(
+        "error",
+        "this VM instance was replaced during the restore; not using it",
+      );
     }
     if (recorded !== "recorded") {
       return failure("error", "the volume is not ready");
@@ -372,30 +454,46 @@ export async function pushCloudVolume(
   }
   // the whole save as the user waits for it: credentials, scrub and push
   const started = Date.now();
+  let reused = false;
   try {
-    await installCredentials(ctx, volume, reason);
+    reused = await installCredentials(ctx, volume, reason);
     if (role === "home") await scrubHome(ctx);
     const push = await sbCloud(ctx, volume, "push", PUSH_TIMEOUT_MS);
     if (push.kind !== "ok") {
+      // a reused credential may be what failed (e.g. the VM's tmpfs was
+      // cleared): the next save mints a new one
+      if (reused) forgetCredential(ctx, role);
       return await recordFailure(volume, push, recordCloudVolumePushFailure);
     }
     const base = volume.head_generation;
     const ms = Date.now() - started;
     if (!pushConfirmed(push, base ?? undefined)) {
-      if (push.head?.generation != null && push.head.generation === base) {
-        await recordCloudVolumeUnchangedPush({
+      // Nothing new: a save only if sb-cloud kept exactly the HEAD the hub
+      // confirmed (generation AND snapshot), and the guarded record of it
+      // applied (the instance still holds the volume, HEAD unchanged).
+      if (
+        push.head?.generation != null &&
+        push.head.generation === base &&
+        push.head.snapshot === volume.head_snapshot
+      ) {
+        const recorded = await recordCloudVolumeUnchangedPush({
           id: volume.id,
           instance: ctx.vm.instance,
           base_generation: base,
+          head_snapshot: push.head.snapshot ?? null,
           duration_ms: ms,
         });
-        return { ok: true, unchanged: true, ms };
+        if (recorded === "recorded") return { ok: true, unchanged: true, ms };
+        return await pushNotRecordedFailure(volume, recorded);
       }
       return await recordFailure(
         volume,
         {
           kind: "error",
-          message: "sb-cloud push exited 0 without a newer HEAD",
+          message:
+            push.head?.generation === base
+              ? "sb-cloud push kept a HEAD other than the one last saved"
+              : "sb-cloud push exited 0 without a newer HEAD",
         },
         recordCloudVolumePushFailure,
       );
@@ -410,27 +508,34 @@ export async function pushCloudVolume(
       bytes_added: push.added ?? 0,
       duration_ms: ms,
     });
-    switch (recorded) {
-      case "recorded":
-        return { ok: true, ms };
-      case "read-only":
-        return failure("read-only", "base volumes are read-only");
-      case "not-restored":
-        return failure(
-          "not-restored",
-          "the VM instance changed during the push",
-        );
-      case "head-moved": {
-        const message =
-          "the hub recorded a different save meanwhile; check the volume before saving again";
-        await recordCloudVolumePushFailure(volume.id, message);
-        return failure("stale", message);
-      }
-    }
+    if (recorded === "recorded") return { ok: true, ms };
+    return await pushNotRecordedFailure(volume, recorded);
   } catch (err) {
+    if (reused) forgetCredential(ctx, role);
     const message = `${(err as Error)?.message ?? err}`;
     await recordCloudVolumePushFailure(volume.id, message);
     return failure("error", message);
+  }
+}
+
+async function pushNotRecordedFailure(
+  volume: CloudVolume,
+  recorded: "read-only" | "not-restored" | "head-moved",
+): Promise<CloudHomeOutcome> {
+  switch (recorded) {
+    case "read-only":
+      return failure("read-only", "base volumes are read-only");
+    case "not-restored":
+      return failure(
+        "not-restored",
+        "the VM instance no longer holds the volume (it changed during the save)",
+      );
+    case "head-moved": {
+      const message =
+        "the hub recorded a different save meanwhile; check the volume before saving again";
+      await recordCloudVolumePushFailure(volume.id, message);
+      return failure("stale", message);
+    }
   }
 }
 

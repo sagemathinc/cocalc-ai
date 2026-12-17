@@ -60,6 +60,49 @@ Table({
       type: "string",
       desc: "The VM instance whose restore of this volume completed; pushes are allowed only from it.",
     },
+    last_restored_instance: {
+      type: "string",
+      desc: "The last VM instance whose restore of this volume completed; never cleared, so a lost restored_instance is told apart from 'never restored'.",
+    },
+    released_instance: {
+      type: "string",
+      desc: "The VM instance whose copy was released at stop: saved by its final push, or discarded by the owner.",
+    },
+    restore_failed_instance: {
+      type: "string",
+      desc: "The VM instance whose restore failed; the VM is stopped and not retried until the owner starts it again.",
+    },
+    restore_failed_at: { type: "timestamp" },
+    restore_failures: {
+      type: "integer",
+      desc: "Failed restores since the last successful one.",
+    },
+    stop_instance: {
+      type: "string",
+      desc: "The VM instance whose final save (before stop) the stop_* fields describe.",
+    },
+    stop_requested_at: {
+      type: "timestamp",
+      desc: "When the final save for stop_instance was first attempted; its time budget counts from here.",
+    },
+    stop_attempt_at: {
+      type: "timestamp",
+      desc: "When the final save was last attempted.",
+    },
+    stop_blocked: {
+      type: "string",
+      pg_type: "VARCHAR(16)",
+      desc: "Why the final save waits for the owner: stale, repair, unsaved or budget (null: not waiting).",
+    },
+    discard_requested_at: {
+      type: "timestamp",
+      desc: "When the owner chose 'Stop and discard unsaved changes' for stop_instance.",
+    },
+    discard_requested_by: { type: "uuid" },
+    push_skipped_since: {
+      type: "timestamp",
+      desc: "First periodic save skipped since the last save (a checkpoint was being written).",
+    },
     last_restore_at: { type: "timestamp" },
     last_push_at: { type: "timestamp" },
     last_push_bytes: {

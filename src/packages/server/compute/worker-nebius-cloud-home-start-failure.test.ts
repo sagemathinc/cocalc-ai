@@ -93,8 +93,13 @@ jest.mock("./provider", () => ({
 }));
 jest.mock("./cloud-home/lifecycle", () => ({
   ...jest.requireActual("./cloud-home/lifecycle"),
-  saveCloudHomeBeforeStop: async () => {
-    calls.push("save /home");
+  // (the real one has nothing to save without an address on a server
+  // that never became ready, or once its copy was released)
+  saveCloudHomeBeforeStop: async (_vm: any, target: any) => {
+    calls.push(target ? "save /home" : "final save check, no address");
+    return target
+      ? { outcome: "saved", roles: ["home"] }
+      : { outcome: "nothing", reason: "released" };
   },
   cloudHomeInstanceGone: async () => {
     calls.push("instance gone");
@@ -299,7 +304,12 @@ describe("a cloud /home VM on Nebius whose start is given up on", () => {
     await startUntilGivenUp();
     expect(vmRow).toMatchObject({ state: "stopped", desired_state: "stopped" });
     expect(calls).not.toContain("delete boot disk");
-    expect(calls).not.toContain("delete instance");
+    // its instance (if the start left one) is deleted as by its stops,
+    // keeping the disks, before it is marked stopped
+    expect(calls.indexOf("delete instance")).toBeGreaterThan(-1);
+    expect(calls.indexOf("state stopped")).toBeGreaterThan(
+      calls.indexOf("delete instance"),
+    );
   });
 
   it("(control) Hyperstack has no separate disk: nothing more to delete", async () => {
@@ -308,6 +318,29 @@ describe("a cloud /home VM on Nebius whose start is given up on", () => {
     expect(vmRow).toMatchObject({ state: "stopped", desired_state: "stopped" });
     expect(calls).not.toContain("delete boot disk");
   });
+
+  it.each([
+    ["hyperstack", "CANADA-1", {}],
+    ["runpod", "US-TX-3", {}],
+    ["hyperstack", "CANADA-1", { metadata: {} }],
+  ])(
+    "a given-up start on %s deletes the instance before the VM is marked stopped",
+    async (provider, region, overrides) => {
+      vmRow = nebiusVm({ provider, region, ...overrides });
+      await startUntilGivenUp();
+      expect(vmRow).toMatchObject({
+        state: "stopped",
+        desired_state: "stopped",
+        public_ip: null,
+      });
+      // the provider's stop deletes the server (and it's not billed after)
+      expect(calls.indexOf("provider stop")).toBeGreaterThan(-1);
+      expect(calls.indexOf("state stopped")).toBeGreaterThan(
+        calls.indexOf("provider stop"),
+      );
+      expect(calls).not.toContain("save /home");
+    },
+  );
 });
 
 describe("what a moved VM left where it was", () => {

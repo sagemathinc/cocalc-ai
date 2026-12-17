@@ -32,11 +32,19 @@ export type CloudVolumeState = {
   skippingSince?: number;
   /** a push found someone else's HEAD: needs the owner */
   stale?: boolean;
+  /** HEAD needs an operator's repair-head (exit 5), or the hub lost its
+   * record that this instance restored the volume: needs the owner */
+  repairRequired?: boolean;
 };
 
 export const PUSH_INTERVAL_MS = 15 * 60_000;
 export const MAX_PUSH_SKIP_MS = 60 * 60_000;
 export const STOP_PUSH_BUDGET_MS = 30 * 60_000;
+/** Within the budget, a failed final save is retried this soon. */
+export const STOP_PUSH_RETRY_MS = 2 * 60_000;
+/** After the budget (the owner was told), the save is still retried, this
+ * often, until it succeeds or the owner discards the changes. */
+export const STOP_PUSH_SLOW_RETRY_MS = 10 * 60_000;
 
 const RESTORE_ORDER: CloudVolumeRole[] = ["home", "ckpt", "base"];
 
@@ -122,6 +130,13 @@ export function stopDecision(
       reason: `another copy of ${stale.join(", ")} was saved meanwhile; choose which to keep`,
     };
   }
+  const repair = volumes.filter((v) => v.repairRequired).map((v) => v.role);
+  if (repair.length) {
+    return {
+      action: "wait-owner",
+      reason: `saving ${repair.join(", ")} needs an operator to repair it first; the VM keeps running until it is saved or you discard the changes`,
+    };
+  }
   const pending = volumes
     .filter(
       (v) => v.role !== "base" && v.restored && !opts.pushedForStop.has(v.role),
@@ -131,7 +146,7 @@ export function stopDecision(
   if (opts.now - opts.stopRequestedAt >= STOP_PUSH_BUDGET_MS) {
     return {
       action: "wait-owner",
-      reason: `saving ${pending.join(", ")} keeps failing; the VM keeps running until it is saved or you delete it anyway`,
+      reason: `saving ${pending.join(", ")} keeps failing; the VM keeps running until it is saved or you discard the changes`,
     };
   }
   return { action: "push", roles: pending };

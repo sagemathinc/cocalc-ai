@@ -57,8 +57,13 @@ jest.mock("./provider", () => ({
 }));
 jest.mock("./cloud-home/lifecycle", () => ({
   ...jest.requireActual("./cloud-home/lifecycle"),
-  saveCloudHomeBeforeStop: async () => {
-    calls.push("save /home");
+  // (the real one has nothing to save without an address on a server
+  // that never became ready, or once its copy was released)
+  saveCloudHomeBeforeStop: async (_vm: any, target: any) => {
+    calls.push(target ? "save /home" : "final save check, no address");
+    return target
+      ? { outcome: "saved", roles: ["home"] }
+      : { outcome: "nothing", reason: "released" };
   },
   cloudHomeInstanceGone: async () => {
     calls.push("instance gone");
@@ -141,11 +146,14 @@ describe("stopping a cloud /home VM on Nebius", () => {
   it("saves /home, then deletes the instance and its boot disk, and forgets the disk", async () => {
     vmRow = nebiusVm();
     await stopWork().catch(() => undefined); // billing is not set up here
+    // (the server's deletion is recorded, and its address cleared, before
+    // its hold on the volumes is released: a retry never tries to save
+    // from a dead host)
     const order = [
       "save /home",
       "delete instance",
-      "instance gone",
       "address cleared",
+      "instance gone",
       "delete boot disk",
       "boot disk id cleared",
     ];

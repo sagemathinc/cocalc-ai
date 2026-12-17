@@ -45,6 +45,23 @@ jest.mock("./credentials", () => {
   };
 });
 
+jest.mock("./config", () => ({
+  getCloudHomeConfig: async () => ({
+    r2: { account_id: "acct", api_token: "t", parent_access_key_id: "p" },
+    bucket: "vm-home",
+  }),
+}));
+
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  CloudHomeRestoreError,
+  CloudHomeStopError,
+  saveCloudHomeBeforeStop,
+  saveCloudHomeNow,
+  startCloudHome,
+} from "./lifecycle";
 import {
   pushCloudVolume,
   removeCloudVolumeSecrets,
@@ -52,7 +69,12 @@ import {
   type CloudHomeContext,
   type VmShell,
 } from "./run";
-import { clearCloudVolumeInstances, getVmCloudVolume } from "./volumes";
+import {
+  blockCloudHomeFinalSave,
+  getVmCloudVolume,
+  releaseCloudVolumeInstance,
+  requestCloudHomeDiscard,
+} from "./volumes";
 
 /** a well-formed (64 hex) snapshot id for generation n */
 const snap = (n: number) => n.toString(16).padStart(64, "0");
@@ -61,8 +83,22 @@ const snap = (n: number) => n.toString(16).padStart(64, "0");
 class FakeVm implements VmShell {
   commands: string[] = [];
   remote: Map<string, { generation: number; snapshot: string }>;
-  pushResult: "ok" | "stale" | "error" | "unchanged" = "ok";
+  pushResult:
+    | "ok"
+    | "stale"
+    | "error"
+    | "unchanged"
+    | "other-snapshot"
+    | "head-problem" = "ok";
+  /** `status --json` (the HEAD in R2): ok, failing, or not parseable */
+  headStatus: "ok" | "error" | "garbled" = "ok";
+  /** pulls that fail (interrupted) before one succeeds */
+  pullFailures = 0;
   secretsRefused = false;
+  /** a checkpoint is being written (the periodic save's check) */
+  checkpointWriting = false;
+  /** when the user's keys were revoked and processes stopped */
+  quiescedAt?: number;
   scrubs = 0;
   secrets = new Map<string, any>();
   constructor(
@@ -72,11 +108,33 @@ class FakeVm implements VmShell {
   }
   async run(command: string, opts: { stdin?: string } = {}) {
     this.commands.push(command);
-    const done = (code: number, head?: any, bytes = 0) => ({
+    // as sb-cloud: the --json object on stdout (a push's new data in
+    // summary.data_added), progress lines on stderr (the final one carries
+    // the bytes transferred, which is not what the push added)
+    const done = (code: number, head?: any, bytes = 0, added?: number) => ({
       exit_code: code,
-      stdout: JSON.stringify({ head }),
+      stdout: JSON.stringify(
+        added == null ? { head } : { head, summary: { data_added: added } },
+      ),
       stderr: `${JSON.stringify({ phase: "done", exit_code: code, bytes, head })}\n`,
     });
+    if (command.includes("/etc/ssh/authorized_keys.d/user")) {
+      this.quiescedAt = this.commands.length;
+      return { exit_code: 0, stdout: "", stderr: "" };
+    }
+    if (command.includes(".cocalc-checkpoint-writing")) {
+      return {
+        exit_code: this.checkpointWriting ? 0 : 1,
+        stdout: "",
+        stderr: "",
+      };
+    }
+    if (
+      command.includes("sha256sum") ||
+      command.includes("install -d -m 0700")
+    ) {
+      return { exit_code: 0, stdout: "", stderr: "" };
+    }
     if (command.startsWith("python3 -I -c")) {
       const [action, , role] = command.split(" ").slice(-3);
       if (action === "write") {
@@ -106,11 +164,34 @@ class FakeVm implements VmShell {
     switch (op) {
       case "init":
         return done(0);
+      case "status":
+        if (this.headStatus === "error") {
+          return { exit_code: 1, stdout: "", stderr: "R2 unreachable" };
+        }
+        if (this.headStatus === "garbled") {
+          return { exit_code: 0, stdout: '{"head": {"x": 1}}', stderr: "" };
+        }
+        return {
+          exit_code: 0,
+          stdout: JSON.stringify({ head: head ?? null }),
+          stderr: "",
+        };
       case "pull":
-        return head ? done(0, head) : done(5);
+        if (this.pullFailures > 0) {
+          this.pullFailures--;
+          return { exit_code: 1, stdout: "{}", stderr: "connection reset" };
+        }
+        // (sb-cloud: "nothing pushed yet" for a volume without HEAD)
+        return head
+          ? done(0, head)
+          : { exit_code: 1, stdout: "{}", stderr: "nothing pushed yet" };
       case "push": {
         if (this.pushResult === "stale") return done(3, head);
-        if (this.pushResult === "unchanged") return done(0, head);
+        if (this.pushResult === "unchanged") return done(0, head, 0, 0);
+        if (this.pushResult === "head-problem") return done(5);
+        if (this.pushResult === "other-snapshot") {
+          return done(0, { ...head, snapshot: snap(999) }, 0, 0);
+        }
         if (this.pushResult === "error") {
           return { exit_code: 1, stdout: "{}", stderr: "network unreachable" };
         }
@@ -119,7 +200,8 @@ class FakeVm implements VmShell {
           snapshot: snap((head?.generation ?? 0) + 1),
         };
         this.remote.set(name, next);
-        return done(0, next, 12345);
+        // 12345 bytes sent, of which 6789 were new data
+        return done(0, next, 12345, 6789);
       }
     }
     throw new Error(`unexpected command ${op}`);
@@ -148,8 +230,19 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         last_restore_at timestamp, last_push_at timestamp,
         last_push_bytes bigint, last_push_ms bigint,
         last_push_error_at timestamp, error text, created_at timestamp,
-        updated_at timestamp);
+        updated_at timestamp, last_restored_instance text,
+        released_instance text, restore_failed_instance text,
+        restore_failed_at timestamp, restore_failures integer,
+        stop_instance text, stop_requested_at timestamp,
+        stop_attempt_at timestamp, stop_blocked varchar(16),
+        discard_requested_at timestamp, discard_requested_by uuid,
+        push_skipped_since timestamp);
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
+      CREATE TABLE compute_vms(id uuid PRIMARY KEY,
+        instance_generation bigint, deleted_at timestamp);
+      CREATE TABLE compute_vm_instances(vm_id uuid, generation bigint,
+        created_at timestamp, ready_at timestamp, stopped_at timestamp,
+        deleted_at timestamp, PRIMARY KEY (vm_id, generation));
     `);
   });
 
@@ -157,6 +250,16 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     await pool?.query(`DROP SCHEMA ${schema} CASCADE`);
     await pool?.end();
   });
+
+  /** the VM's instance `g` (made its current one) */
+  async function instance(vm_id: string, g: number) {
+    await pool.query(
+      `INSERT INTO compute_vms(id, instance_generation) VALUES ($1, $2)
+       ON CONFLICT (id) DO UPDATE SET instance_generation = $2`,
+      [vm_id, g],
+    );
+    return `${vm_id}:g${g}`;
+  }
 
   function context(shell: VmShell, instance: string, vm_id: string) {
     const ctx: CloudHomeContext = {
@@ -182,7 +285,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     const vm_id = randomUUID();
     const remote = new Map();
     const vm1 = new FakeVm(remote);
-    const ctx1 = context(vm1, "i1", vm_id);
+    const ctx1 = context(vm1, await instance(vm_id, 1), vm_id);
 
     expect(await restoreCloudVolume(ctx1, "home")).toEqual({ ok: true });
     // a new volume: created, nothing to pull
@@ -203,7 +306,8 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     expect(row).toMatchObject({
       head_generation: 2,
       head_snapshot: snap(2),
-      last_push_bytes: 12345,
+      // what the push added (its summary), not the bytes it sent
+      last_push_bytes: 6789,
       last_push_error_at: null,
       error: null,
     });
@@ -214,9 +318,9 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     expect(vm1.secrets.has("home")).toBe(false);
 
     // stop: the server is deleted; a new instance starts
-    await clearCloudVolumeInstances(vm_id);
+    await releaseCloudVolumeInstance(vm_id, ctx1.vm.instance);
     const vm2 = new FakeVm(remote);
-    const ctx2 = context(vm2, "i2", vm_id);
+    const ctx2 = context(vm2, await instance(vm_id, 2), vm_id);
     ctx2.vm.owner_account_id = ctx1.vm.owner_account_id;
     // it may not save before its own restore: not even a command runs
     expect(await pushCloudVolume(ctx2, "home", "refresh")).toMatchObject({
@@ -242,16 +346,16 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     const vm_id = randomUUID();
     const remote = new Map();
     const vm1 = new FakeVm(remote);
-    const ctx1 = context(vm1, "i1", vm_id);
+    const ctx1 = context(vm1, await instance(vm_id, 1), vm_id);
     await restoreCloudVolume(ctx1, "home");
     await pushCloudVolume(ctx1, "home", "refresh");
     await pushCloudVolume(ctx1, "home", "refresh");
-    await clearCloudVolumeInstances(vm_id);
+    await releaseCloudVolumeInstance(vm_id, ctx1.vm.instance);
     const row = (await getVmCloudVolume(vm_id, "home"))!;
     remote.set(row.id, { generation: 1, snapshot: snap(1) });
 
     const vm2 = new FakeVm(remote);
-    const ctx2 = context(vm2, "i2", vm_id);
+    const ctx2 = context(vm2, await instance(vm_id, 2), vm_id);
     expect(await restoreCloudVolume(ctx2, "home")).toMatchObject({
       ok: false,
       reason: "head-behind",
@@ -269,7 +373,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
   test("a stale push (someone else saved) is reported, never retried over", async () => {
     const vm_id = randomUUID();
     const vm = new FakeVm();
-    const ctx = context(vm, "i1", vm_id);
+    const ctx = context(vm, await instance(vm_id, 1), vm_id);
     await restoreCloudVolume(ctx, "home");
     await pushCloudVolume(ctx, "home", "refresh");
     vm.pushResult = "stale";
@@ -320,18 +424,450 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     const vm_id = randomUUID();
     const remote = new Map();
     const vm1 = new FakeVm(remote);
-    const ctx1 = context(vm1, "i1", vm_id);
+    const ctx1 = context(vm1, await instance(vm_id, 1), vm_id);
     await restoreCloudVolume(ctx1, "ckpt");
     await pushCloudVolume(ctx1, "ckpt", "refresh");
-    await clearCloudVolumeInstances(vm_id);
+    await releaseCloudVolumeInstance(vm_id, ctx1.vm.instance);
     const vm2 = new FakeVm(remote);
-    expect(await restoreCloudVolume(context(vm2, "i2", vm_id), "ckpt")).toEqual(
-      { ok: true },
-    );
+    expect(
+      await restoreCloudVolume(
+        context(vm2, await instance(vm_id, 2), vm_id),
+        "ckpt",
+      ),
+    ).toEqual({ ok: true });
     const pull = vm2.commands.findIndex((c) => c.includes("sb-cloud pull"));
     const move = vm2.commands.findIndex((c) => c.includes("mv "));
     expect(pull).toBeGreaterThan(-1);
     expect(move).toBeGreaterThan(pull);
     expect(vm2.commands[pull]).toContain(".ckpt-restoring");
+  });
+
+  test("a lost record of the first save: the HEAD in R2 is pulled, not an empty /home", async () => {
+    const vm_id = randomUUID();
+    const remote = new Map();
+    const vm1 = new FakeVm(remote);
+    const ctx1 = context(vm1, await instance(vm_id, 1), vm_id);
+    expect(await restoreCloudVolume(ctx1, "home")).toEqual({ ok: true });
+    const row = (await getVmCloudVolume(vm_id, "home"))!;
+    // the first push committed in R2, then the VM was preempted before the
+    // hub recorded it: the hub still has no generation
+    remote.set(row.id, { generation: 1, snapshot: snap(1) });
+    expect((await getVmCloudVolume(vm_id, "home"))!.head_generation).toBeNull();
+
+    const vm2 = new FakeVm(remote);
+    const ctx2 = context(vm2, await instance(vm_id, 2), vm_id);
+    expect(await restoreCloudVolume(ctx2, "home")).toEqual({ ok: true });
+    expect(sbOps(vm2)).toEqual(["status", "pull"]);
+    expect((await getVmCloudVolume(vm_id, "home"))!).toMatchObject({
+      head_generation: 1,
+      head_snapshot: snap(1),
+      restored_instance: ctx2.vm.instance,
+    });
+  });
+
+  test("an initialized volume whose R2 HEAD can't be read is not restored as empty", async () => {
+    const vm_id = randomUUID();
+    const remote = new Map();
+    const vm1 = new FakeVm(remote);
+    const ctx1 = context(vm1, await instance(vm_id, 1), vm_id);
+    await restoreCloudVolume(ctx1, "home");
+    await releaseCloudVolumeInstance(vm_id, ctx1.vm.instance);
+    for (const headStatus of ["error", "garbled"] as const) {
+      const vm2 = new FakeVm(remote);
+      vm2.headStatus = headStatus;
+      const ctx2 = context(vm2, await instance(vm_id, 2), vm_id);
+      expect(await restoreCloudVolume(ctx2, "home")).toMatchObject({
+        ok: false,
+      });
+      expect(sbOps(vm2)).toEqual(["status"]);
+      const row = (await getVmCloudVolume(vm_id, "home"))!;
+      expect(row.restored_instance).toBeNull();
+      expect(row.error).toBeTruthy();
+    }
+    // R2 says explicitly there is no HEAD: an empty /home is right
+    const vm3 = new FakeVm(remote);
+    const ctx3 = context(vm3, await instance(vm_id, 3), vm_id);
+    expect(await restoreCloudVolume(ctx3, "home")).toEqual({ ok: true });
+    expect(sbOps(vm3)).toEqual(["status"]);
+  });
+
+  test("an interrupted pull is retried on the same disk, and only then may it push", async () => {
+    const vm_id = randomUUID();
+    const remote = new Map();
+    const vm1 = new FakeVm(remote);
+    const ctx1 = context(vm1, await instance(vm_id, 1), vm_id);
+    await restoreCloudVolume(ctx1, "home");
+    await pushCloudVolume(ctx1, "home", "stop");
+    await releaseCloudVolumeInstance(vm_id, ctx1.vm.instance);
+
+    const vm2 = new FakeVm(remote);
+    vm2.pullFailures = 1;
+    const ctx2 = context(vm2, await instance(vm_id, 2), vm_id);
+    expect(await restoreCloudVolume(ctx2, "home")).toMatchObject({
+      ok: false,
+      reason: "error",
+    });
+    expect(await pushCloudVolume(ctx2, "home", "refresh")).toMatchObject({
+      ok: false,
+      reason: "not-restored",
+    });
+    // the same server (same disk) tries again
+    expect(await restoreCloudVolume(ctx2, "home")).toEqual({ ok: true });
+    expect(sbOps(vm2)).toEqual(["pull", "pull"]);
+    expect(await pushCloudVolume(ctx2, "home", "refresh")).toMatchObject({
+      ok: true,
+    });
+    expect((await getVmCloudVolume(vm_id, "home"))!.head_generation).toBe(2);
+  });
+
+  test("'nothing new' is a save only at exactly the confirmed HEAD", async () => {
+    const vm_id = randomUUID();
+    const vm = new FakeVm();
+    const ctx = context(vm, await instance(vm_id, 1), vm_id);
+    await restoreCloudVolume(ctx, "home");
+    await pushCloudVolume(ctx, "home", "refresh");
+    const before = (await getVmCloudVolume(vm_id, "home"))!;
+    // same generation, another snapshot
+    vm.pushResult = "other-snapshot";
+    expect(await pushCloudVolume(ctx, "home", "refresh")).toMatchObject({
+      ok: false,
+      reason: "error",
+    });
+    let row = (await getVmCloudVolume(vm_id, "home"))!;
+    expect(row.last_push_at).toEqual(before.last_push_at);
+    expect(row.last_push_error_at).toBeInstanceOf(Date);
+    // the instance's hold is released during the push: its guarded record
+    // changes nothing, and the push is not a save
+    vm.pushResult = "unchanged";
+    const run = vm.run.bind(vm);
+    vm.run = async (command: string, opts?: any) => {
+      const result = await run(command, opts);
+      if (command.includes("sb-cloud push")) {
+        await releaseCloudVolumeInstance(vm_id, ctx.vm.instance);
+      }
+      return result;
+    };
+    expect(await pushCloudVolume(ctx, "home", "stop")).toMatchObject({
+      ok: false,
+      reason: "not-restored",
+    });
+    row = (await getVmCloudVolume(vm_id, "home"))!;
+    expect(row.last_push_at).toEqual(before.last_push_at);
+  });
+
+  test("periodic saves reuse a fresh credential; a start and a stop always mint", async () => {
+    const vm_id = randomUUID();
+    const vm = new FakeVm();
+    const ctx = context(vm, await instance(vm_id, 1), vm_id);
+    const minted = async () => {
+      const { id } = (await getVmCloudVolume(vm_id, "home"))!;
+      return mockMints.filter((m) => m.volume_id === id).map((m) => m.reason);
+    };
+    await restoreCloudVolume(ctx, "home");
+    await pushCloudVolume(ctx, "home", "refresh");
+    await pushCloudVolume(ctx, "home", "refresh");
+    expect(await minted()).toEqual(["start"]);
+    // a failed save with a reused credential: the next one mints
+    vm.pushResult = "error";
+    await pushCloudVolume(ctx, "home", "refresh");
+    vm.pushResult = "ok";
+    await pushCloudVolume(ctx, "home", "refresh");
+    expect(await minted()).toEqual(["start", "refresh"]);
+    await pushCloudVolume(ctx, "home", "stop");
+    expect(await minted()).toEqual(["start", "refresh", "stop"]);
+  });
+
+  describe("the VM lifecycle (start, final save before stop, periodic save)", () => {
+    beforeAll(() => {
+      const dir = mkdtempSync(join(tmpdir(), "sb-cloud-bin-"));
+      process.env.COCALC_SB_CLOUD_BINARY = join(dir, "sb-cloud");
+      writeFileSync(process.env.COCALC_SB_CLOUD_BINARY, "#!/bin/sh\n");
+    });
+
+    const KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHub cocalc-controller";
+    const target = { host: "203.0.113.9", user: "user", privateKeyPath: "/k" };
+
+    /** a VM at instance generation g, its instance ready (or not) */
+    async function lifecycleVm(
+      opts: { g?: number; ready?: boolean; vm_id?: string } = {},
+    ) {
+      const vm_id = opts.vm_id ?? randomUUID();
+      const g = opts.g ?? 1;
+      await instance(vm_id, g);
+      await pool.query(
+        `INSERT INTO compute_vm_instances(vm_id, generation, created_at, ready_at)
+         VALUES ($1, $2, NOW() - interval '1 hour',
+                 CASE WHEN $3 THEN NOW() ELSE NULL END)
+         ON CONFLICT DO NOTHING`,
+        [vm_id, g, opts.ready ?? true],
+      );
+      return {
+        id: vm_id,
+        owner_account_id: randomUUID(),
+        owning_bay_id: "bay-0",
+        instance_generation: g,
+        metadata: { cloud_home: true },
+        ready_at: null,
+      };
+    }
+
+    /** a ready VM whose /home was restored (and saved once) by its server */
+    async function restoredVm() {
+      const vm = await lifecycleVm();
+      const shell = new FakeVm();
+      await startCloudHome(vm, target, shell);
+      await pushCloudVolume(
+        context(shell, `${vm.id}:g1`, vm.id),
+        "home",
+        "refresh",
+      );
+      return { vm, shell };
+    }
+
+    async function stopError(p: Promise<unknown>) {
+      try {
+        await p;
+      } catch (err) {
+        expect(err).toBeInstanceOf(CloudHomeStopError);
+        return err as CloudHomeStopError;
+      }
+      throw new Error("the final save resolved: the server would be deleted");
+    }
+
+    test("a confirmed save: users quiesced first, then pushed, then released", async () => {
+      const { vm, shell } = await restoredVm();
+      shell.commands = [];
+      const result = await saveCloudHomeBeforeStop(vm, target, {
+        controllerPublicKey: KEY,
+        shell,
+      });
+      expect(result).toEqual({ outcome: "saved", roles: ["home"] });
+      const push = shell.commands.findIndex((c) => c.includes("sb-cloud push"));
+      expect(shell.quiescedAt).toBeDefined();
+      expect(shell.quiescedAt!).toBeLessThan(push + 1);
+      expect(shell.secrets.has("home")).toBe(false);
+      const row = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(row).toMatchObject({
+        restored_instance: null,
+        released_instance: `${vm.id}:g1`,
+      });
+      // a retry after the server's deletion (released) has nothing to save
+      expect(await saveCloudHomeBeforeStop(vm, undefined, { shell })).toEqual({
+        outcome: "nothing",
+        reason: "released",
+      });
+    });
+
+    test("the restore marker cleared before stop: the stop fails, nothing is deleted", async () => {
+      const { vm, shell } = await restoredVm();
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET restored_instance=NULL WHERE vm_id=$1",
+        [vm.id],
+      );
+      shell.commands = [];
+      const err = await stopError(
+        saveCloudHomeBeforeStop(vm, target, {
+          controllerPublicKey: KEY,
+          shell,
+        }),
+      );
+      expect(err.kind).toBe("unsaved");
+      expect(err.message).toMatch(
+        /record that this server restored \/home is missing/,
+      );
+      expect(sbOps(shell)).toEqual([]);
+    });
+
+    test("a ready server without an address is an error, not a skip", async () => {
+      const { vm, shell } = await restoredVm();
+      const err = await stopError(
+        saveCloudHomeBeforeStop(vm, undefined, { shell }),
+      );
+      expect(err.kind).toBe("unsaved");
+      expect(err.message).toMatch(/no address/);
+      expect((await getVmCloudVolume(vm.id, "home"))!.restored_instance).toBe(
+        `${vm.id}:g1`,
+      );
+    });
+
+    test("released during the unchanged push: the guarded write fails, so does the stop", async () => {
+      const { vm, shell } = await restoredVm();
+      shell.pushResult = "unchanged";
+      const run = shell.run.bind(shell);
+      shell.run = async (command: string, opts?: any) => {
+        const result = await run(command, opts);
+        if (command.includes("sb-cloud push")) {
+          await pool.query(
+            "UPDATE compute_cloud_volumes SET restored_instance=NULL WHERE vm_id=$1",
+            [vm.id],
+          );
+        }
+        return result;
+      };
+      const err = await stopError(
+        saveCloudHomeBeforeStop(vm, target, {
+          controllerPublicKey: KEY,
+          shell,
+        }),
+      );
+      expect(err.kind).toBe("unsaved");
+    });
+
+    test("a server that never became ready has nothing to save", async () => {
+      const vm = await lifecycleVm({ ready: false });
+      const shell = new FakeVm();
+      expect(await saveCloudHomeBeforeStop(vm, undefined, { shell })).toEqual({
+        outcome: "nothing",
+        reason: "no-volume",
+      });
+      // ... also after a failed restore
+      shell.headStatus = "error";
+      await pool.query(
+        "INSERT INTO compute_cloud_volumes(id, vm_id, role, state, owning_bay_id, bucket, password_encrypted) SELECT gen_random_uuid(), $1, 'home', 'ready', 'bay-0', 'vm-home', 'x'",
+        [vm.id],
+      );
+      expect(await saveCloudHomeBeforeStop(vm, target, { shell })).toEqual({
+        outcome: "nothing",
+        reason: "never-ready",
+      });
+      expect(sbOps(shell)).toEqual([]);
+    });
+
+    test("a server known to be gone: unsaved changes are lost, and said so", async () => {
+      const { vm, shell } = await restoredVm();
+      expect(
+        await saveCloudHomeBeforeStop(vm, target, { serverGone: true, shell }),
+      ).toMatchObject({ outcome: "lost" });
+      const row = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(row.error).toMatch(/changes since .* are lost/);
+      expect(row.restored_instance).toBeNull();
+    });
+
+    test("stale and repair-required saves need the owner; then nothing is retried until they decide", async () => {
+      for (const [pushResult, kind] of [
+        ["stale", "stale"],
+        ["head-problem", "repair"],
+      ] as const) {
+        const { vm, shell } = await restoredVm();
+        shell.pushResult = pushResult;
+        const err = await stopError(
+          saveCloudHomeBeforeStop(vm, target, {
+            controllerPublicKey: KEY,
+            shell,
+          }),
+        );
+        expect(err.kind).toBe(kind);
+        expect(err.waiting).toBe(false);
+        await blockCloudHomeFinalSave(vm.id, `${vm.id}:g1`, kind, err.message);
+        shell.commands = [];
+        const again = await stopError(
+          saveCloudHomeBeforeStop(vm, target, {
+            controllerPublicKey: KEY,
+            shell,
+          }),
+        );
+        expect(again).toMatchObject({ kind, waiting: true });
+        expect(shell.commands).toEqual([]);
+        // the owner discards: the server may go, and nothing is pushed
+        await requestCloudHomeDiscard({
+          vm_id: vm.id,
+          instance: `${vm.id}:g1`,
+          account_id: vm.owner_account_id,
+        });
+        expect(
+          await saveCloudHomeBeforeStop(vm, target, { shell }),
+        ).toMatchObject({ outcome: "discarded", by: vm.owner_account_id });
+        expect(shell.commands).toEqual([]);
+        expect((await getVmCloudVolume(vm.id, "home"))!.error).toMatch(
+          /discarded at the owner's request/,
+        );
+      }
+    });
+
+    test("a transient failure keeps the first attempt's time (the budget)", async () => {
+      const { vm, shell } = await restoredVm();
+      shell.pushResult = "error";
+      const first = await stopError(
+        saveCloudHomeBeforeStop(vm, target, {
+          controllerPublicKey: KEY,
+          shell,
+        }),
+      );
+      expect(first.kind).toBe("transient");
+      const second = await stopError(
+        saveCloudHomeBeforeStop(vm, target, {
+          controllerPublicKey: KEY,
+          shell,
+        }),
+      );
+      expect(second.stopRequestedAt).toEqual(first.stopRequestedAt);
+    });
+
+    test("a failed restore is counted, and not retried on the same server", async () => {
+      const vm = await lifecycleVm({ ready: false });
+      const shell = new FakeVm();
+      await startCloudHome(vm, target, shell); // a new volume, initialized
+      await releaseCloudVolumeInstance(vm.id, `${vm.id}:g1`);
+      const vm2 = { ...vm, instance_generation: 2 };
+      await instance(vm.id, 2);
+      const shell2 = new FakeVm();
+      shell2.headStatus = "error";
+      await expect(startCloudHome(vm2, target, shell2)).rejects.toThrow(
+        CloudHomeRestoreError,
+      );
+      let row = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(row).toMatchObject({
+        restore_failed_instance: `${vm.id}:g2`,
+        restore_failures: 1,
+        restored_instance: null,
+      });
+      // a reconcile pass calls it again: refused without touching the VM
+      shell2.commands = [];
+      const again = await startCloudHome(vm2, target, shell2).catch((e) => e);
+      expect(again).toBeInstanceOf(CloudHomeRestoreError);
+      expect(again.failures).toBe(1);
+      expect(shell2.commands).toEqual([]);
+      // the next server (after the owner's Start) succeeds; the count resets
+      const vm3 = { ...vm, instance_generation: 3 };
+      await instance(vm.id, 3);
+      await startCloudHome(vm3, target, new FakeVm());
+      row = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(row).toMatchObject({
+        restored_instance: `${vm.id}:g3`,
+        restore_failed_instance: null,
+        restore_failures: 0,
+      });
+    });
+
+    test("periodic saves wait while a checkpoint is written; the owner's don't", async () => {
+      const { vm, shell } = await restoredVm();
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET last_push_at = NOW() - interval '20 minutes' WHERE vm_id=$1",
+        [vm.id],
+      );
+      shell.checkpointWriting = true;
+      shell.commands = [];
+      expect(
+        await saveCloudHomeNow(vm, target, shell, { trigger: "timer" }),
+      ).toEqual({ home: "skipped: checkpoint" });
+      expect(sbOps(shell)).toEqual([]);
+      expect(
+        (await getVmCloudVolume(vm.id, "home"))!.push_skipped_since,
+      ).toBeInstanceOf(Date);
+      // skipped for over an hour: saved anyway
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET push_skipped_since = NOW() - interval '61 minutes' WHERE vm_id=$1",
+        [vm.id],
+      );
+      expect(
+        await saveCloudHomeNow(vm, target, shell, { trigger: "timer" }),
+      ).toEqual({ home: "saved" });
+      expect(
+        (await getVmCloudVolume(vm.id, "home"))!.push_skipped_since,
+      ).toBeNull();
+      expect(
+        await saveCloudHomeNow(vm, target, shell, { trigger: "user" }),
+      ).toEqual({ home: "saved" });
+    });
   });
 });

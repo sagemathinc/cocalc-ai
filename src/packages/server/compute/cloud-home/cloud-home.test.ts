@@ -6,9 +6,12 @@
 import {
   classifySbCloudResult,
   finishCkptRestoreCommand,
+  parseSbCloudHead,
   pushConfirmed,
+  quiesceUserCommand,
   sbCloudCommand,
 } from "./sb-cloud";
+import { finalSavePlan } from "./lifecycle";
 import {
   cloudHomeBlocker,
   cloudHomeReady,
@@ -288,6 +291,140 @@ describe("cloud /home rules", () => {
         checkpointBeingWritten: false,
       }),
     ).toEqual({ push: false, reason: "stale" });
+  });
+});
+
+describe("what the final save before stop must do", () => {
+  const I = "11111111-1111-4111-8111-111111111111:g3";
+  const plan = (home: any, o: any = {}) =>
+    finalSavePlan({
+      home,
+      instance: I,
+      instanceReady: true,
+      serverGone: false,
+      hasAddress: true,
+      ...o,
+    });
+  const held = { restored_instance: I, last_restored_instance: I };
+
+  it("saves what this ready server holds", () => {
+    expect(plan(held)).toEqual({ action: "save" });
+  });
+
+  it("refuses (no delete) when a ready server's record or address is missing", () => {
+    // the marker cleared before the stop
+    expect(
+      plan({ restored_instance: null, last_restored_instance: I }),
+    ).toMatchObject({
+      action: "error",
+      message: expect.stringMatching(/missing/),
+    });
+    expect(plan(undefined)).toMatchObject({ action: "error" });
+    expect(plan({ restored_instance: null })).toMatchObject({
+      action: "error",
+    });
+    expect(plan(held, { hasAddress: false })).toMatchObject({
+      action: "error",
+      message: expect.stringMatching(/no address/),
+    });
+  });
+
+  it("has nothing to save for a server never ready, or already saved", () => {
+    expect(plan(held, { instanceReady: false, hasAddress: false })).toEqual({
+      action: "nothing",
+      reason: "never-ready",
+    });
+    expect(plan({ restored_instance: null }, { instanceReady: false })).toEqual(
+      {
+        action: "nothing",
+        reason: "never-ready",
+      },
+    );
+    expect(plan(undefined, { instanceReady: false })).toEqual({
+      action: "nothing",
+      reason: "no-volume",
+    });
+    expect(
+      plan({
+        restored_instance: null,
+        last_restored_instance: I,
+        released_instance: I,
+      }),
+    ).toEqual({ action: "nothing", reason: "released" });
+  });
+
+  it("a known-gone server's unsaved copy is lost; the owner's discard wins", () => {
+    expect(plan(held, { serverGone: true })).toEqual({ action: "lost" });
+    expect(
+      plan({ ...held, stop_instance: I, discard_requested_at: new Date() }),
+    ).toEqual({ action: "discard" });
+    // a discard for another instance's stop doesn't apply
+    expect(
+      plan({
+        ...held,
+        stop_instance: "11111111-1111-4111-8111-111111111111:g2",
+        discard_requested_at: new Date(),
+      }),
+    ).toEqual({ action: "save" });
+  });
+});
+
+describe("the final save's policy decisions", () => {
+  it("a HEAD needing repair (exit 5) asks the owner at once", () => {
+    const now = Date.now();
+    expect(
+      stopDecision([{ role: "home", restored: true, repairRequired: true }], {
+        now,
+        stopRequestedAt: now,
+        pushedForStop: new Set(),
+      }),
+    ).toMatchObject({ action: "wait-owner" });
+  });
+});
+
+describe("the HEAD in R2 (sb-cloud status --json)", () => {
+  const snapshot = "ab".repeat(32);
+  it("is 'none' only when R2 says so; anything unclear is 'unknown'", () => {
+    expect(
+      parseSbCloudHead({ exit_code: 0, stdout: '{"head": null}' }),
+    ).toEqual({ kind: "none" });
+    expect(
+      parseSbCloudHead({
+        exit_code: 0,
+        stdout: JSON.stringify({ head: { generation: 4, snapshot } }),
+      }),
+    ).toEqual({ kind: "head", generation: 4, snapshot });
+    for (const r of [
+      { exit_code: 0, stdout: "{}" },
+      { exit_code: 0, stdout: "" },
+      { exit_code: 0, stdout: '{"head": {"generation": "4"}}' },
+      { exit_code: 1, stdout: '{"head": null}' },
+      { exit_code: 5, stdout: "" },
+    ]) {
+      expect(parseSbCloudHead(r)).toEqual({ kind: "unknown" });
+    }
+    expect(sbCloudCommand({ op: "head", role: "home", ...vol })).toMatch(
+      /sb-cloud status --json$/,
+    );
+  });
+});
+
+describe("quiescing the VM's user before the final save", () => {
+  it("keeps only the hub's key, then stops every other session's processes", () => {
+    const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHub cocalc";
+    const cmd = quiesceUserCommand(key);
+    expect(cmd).toContain(Buffer.from(`${key}\n`).toString("base64"));
+    expect(cmd).toContain("/etc/ssh/authorized_keys.d/user");
+    // the key file is written before anything is killed
+    expect(cmd.indexOf("authorized_keys.d/user")).toBeLessThan(
+      cmd.indexOf("kill -TERM"),
+    );
+    expect(cmd).toContain("kill -KILL");
+    // this session (the hub's) is spared
+    expect(cmd).toContain("$2 != s");
+    for (const bad of ["", "ssh-ed25519 AAAA'; rm -rf /", "not a key"]) {
+      expect(() => quiesceUserCommand(bad)).toThrow(/invalid/);
+    }
   });
 });
 

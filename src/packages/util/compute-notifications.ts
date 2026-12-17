@@ -20,9 +20,26 @@ export interface ComputeResourceNotice {
   action: "stop" | "delete";
   phase: "requested" | "completed";
   observed_at: string;
-  /** Why CoCalc stopped it, when not the user or a schedule. */
-  reason?: "spot_price_above_max";
+  /** Why CoCalc stopped it, when not the user or a schedule; or why a
+   * requested stop can't finish (a cloud /home VM whose final save fails). */
+  reason?: ComputeResourceNoticeReason;
 }
+
+export const COMPUTE_RESOURCE_NOTICE_REASONS = [
+  "spot_price_above_max",
+  /** the final save of /home keeps failing: the VM keeps running */
+  "cloud_home_save_failing",
+  /** someone else saved /home meanwhile: the owner decides */
+  "cloud_home_save_stale",
+  /** /home's HEAD needs an operator's repair, or the record of this
+   * server's restore is missing: the owner decides */
+  "cloud_home_save_blocked",
+  /** restoring /home failed: the VM was stopped */
+  "cloud_home_restore_failed",
+] as const;
+
+export type ComputeResourceNoticeReason =
+  (typeof COMPUTE_RESOURCE_NOTICE_REASONS)[number];
 
 export function lowCreditThreshold(
   settings: Record<string, unknown> | null | undefined,

@@ -6,7 +6,10 @@ import { resolveAccountHomeBay } from "@cocalc/server/bay-directory";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
 import { receiveComputeResourceNotice } from "@cocalc/server/notifications/compute-resource";
-import type { ComputeResourceNotice } from "@cocalc/util/compute-notifications";
+import type {
+  ComputeResourceNotice,
+  ComputeResourceNoticeReason,
+} from "@cocalc/util/compute-notifications";
 
 const logger = getLogger("compute:funding:resource-notices");
 let cursor = "00000000-0000-0000-0000-000000000000";
@@ -109,5 +112,56 @@ export async function deliverComputeResourceNotices(): Promise<void> {
     } catch (err) {
       logger.warn("compute lifecycle notice pending", { work_id: row.id, err });
     }
+  }
+}
+
+async function sendComputeResourceNotice(
+  notice: ComputeResourceNotice,
+): Promise<void> {
+  const { home_bay_id: home } = await resolveAccountHomeBay({
+    account_id: notice.account_id,
+  });
+  if (home === getConfiguredBayId()) await receiveComputeResourceNotice(notice);
+  else
+    await createInterBayAccountLocalClient({
+      client: getInterBayFabricClient(),
+      dest_bay: home,
+      timeout: 5000,
+    }).computeFundingReceiveResourceNotice(notice);
+}
+
+/** Tell a VM's owner that its stop (or start) needs them: once per VM
+ * instance and reason (the notice id is derived from both). Best effort:
+ * a failure is logged, never thrown; the VM's state shows the same. */
+export async function notifyComputeVmOwner(
+  vm: {
+    id: string;
+    owner_account_id: string;
+    name?: string | null;
+    instance_generation: number;
+  },
+  reason: ComputeResourceNoticeReason,
+): Promise<void> {
+  try {
+    await sendComputeResourceNotice({
+      id: uuidv5(
+        `compute-vm-owner:${getConfiguredBayId()}:${vm.id}:g${vm.instance_generation}:${reason}`,
+        uuidv5.URL,
+      ),
+      account_id: vm.owner_account_id,
+      resource_id: vm.id,
+      resource_kind: "vm",
+      resource_name: `${vm.name ?? ""}`.slice(0, 200),
+      action: "stop",
+      phase: "requested",
+      reason,
+      observed_at: new Date().toISOString(),
+    });
+  } catch (err) {
+    logger.warn("compute VM owner notice not delivered", {
+      vm_id: vm.id,
+      reason,
+      err,
+    });
   }
 }

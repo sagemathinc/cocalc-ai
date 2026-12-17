@@ -14,7 +14,11 @@
 //   someone else pushed: the caller alerts, never overwrites);
 // - a volume may be pushed only from the VM instance whose restore of it
 //   completed (restored_instance), so a fresh instance can never push a
-//   half-restored or empty tree.
+//   half-restored or empty tree;
+// - a restore is recorded, and an instance released, only by the worker
+//   attempt that still holds the VM's work lease, and a restore only for the
+//   VM's current instance generation: a late write from a reclaimed attempt
+//   can't replace its successor's marker.
 
 import { randomBytes, randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
@@ -23,6 +27,12 @@ import {
   encryptSecretStorageValue,
 } from "@cocalc/database/settings/secret-settings";
 import { isEncryptedSecretSettingValue } from "@cocalc/util/secret-settings-crypto";
+import {
+  ComputeWorkLeaseLostError,
+  currentComputeWorkLease,
+  computeWorkLeaseSql,
+  markCurrentComputeWorkLeaseLost,
+} from "../work-lease";
 import { sanitizeSbCloudText, type CloudVolumeRole } from "./sb-cloud";
 
 export type CloudVolumeRowState = "new" | "ready" | "error";
@@ -45,11 +55,33 @@ export interface CloudVolume {
   last_push_ms: number | null;
   last_push_error_at: Date | null;
   error: string | null;
+  /** the last instance whose restore completed (never cleared) */
+  last_restored_instance: string | null;
+  /** the instance whose copy was saved at stop (or discarded) and released */
+  released_instance: string | null;
+  restore_failed_instance: string | null;
+  restore_failed_at: Date | null;
+  restore_failures: number;
+  /** the final save before stop, for stop_instance */
+  stop_instance: string | null;
+  stop_requested_at: Date | null;
+  stop_attempt_at: Date | null;
+  stop_blocked: CloudHomeStopBlock | null;
+  discard_requested_at: Date | null;
+  discard_requested_by: string | null;
+  push_skipped_since: Date | null;
 }
+
+/** Why a final save waits for the owner. */
+export type CloudHomeStopBlock = "stale" | "repair" | "unsaved" | "budget";
 
 const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket, state,
   head_snapshot, head_generation, restored_instance, last_restore_at,
-  last_push_at, last_push_bytes, last_push_ms, last_push_error_at, error`;
+  last_push_at, last_push_bytes, last_push_ms, last_push_error_at, error,
+  last_restored_instance, released_instance, restore_failed_instance,
+  restore_failed_at, restore_failures, stop_instance, stop_requested_at,
+  stop_attempt_at, stop_blocked, discard_requested_at, discard_requested_by,
+  push_skipped_since`;
 
 const ROLES: CloudVolumeRole[] = ["home", "ckpt", "base"];
 
@@ -71,7 +103,51 @@ function fromRow(row: any): CloudVolume {
     last_push_bytes:
       row.last_push_bytes == null ? null : Number(row.last_push_bytes),
     last_push_ms: row.last_push_ms == null ? null : Number(row.last_push_ms),
+    restore_failures: Number(row.restore_failures ?? 0),
   };
+}
+
+/** A VM instance id is `<vm id>:g<instance generation>` (cloudHomeInstance). */
+export function parseCloudHomeInstance(
+  instance: string,
+): { vm_id: string; generation: number } | undefined {
+  const m = /^([0-9a-f-]{36}):g(\d{1,15})$/.exec(`${instance ?? ""}`);
+  return m ? { vm_id: m[1], generation: Number(m[2]) } : undefined;
+}
+
+function requireInstance(instance: string) {
+  const parsed = parseCloudHomeInstance(instance);
+  if (!parsed) throw new Error("invalid cloud /home VM instance");
+  return parsed;
+}
+
+/** An UPDATE of compute_cloud_volumes fenced by the current work lease (if
+ * this runs under one): a write from an attempt whose lease was reclaimed
+ * changes nothing and throws ComputeWorkLeaseLostError. `sql` is the UPDATE
+ * without RETURNING; its WHERE clause is extended. Returns the rows changed. */
+async function fencedVolumeUpdate(
+  sql: string,
+  params: unknown[],
+): Promise<number> {
+  const lease = computeWorkLeaseSql(params.length + 1);
+  const { rowCount } = await getPool().query(
+    `${lease.cte} ${sql}${lease.clause}`,
+    [...params, ...lease.values],
+  );
+  if (rowCount) return rowCount;
+  const current = currentComputeWorkLease();
+  if (current) {
+    const { rows } = await getPool().query(
+      `SELECT 1 FROM compute_resource_work
+        WHERE id=$1 AND state='in_progress' AND locked_by=$2 AND attempt=$3`,
+      [current.id, current.worker_id, current.attempt],
+    );
+    if (!rows.length) {
+      markCurrentComputeWorkLeaseLost();
+      throw new ComputeWorkLeaseLostError();
+    }
+  }
+  return 0;
 }
 
 /** The VM's volume for a role, created (with a new random password) if it
@@ -162,13 +238,19 @@ export async function getCloudVolumePassword(
   return password;
 }
 
-export type RecordRestoreResult = "recorded" | "head-behind" | "not-ready";
+export type RecordRestoreResult =
+  | "recorded"
+  | "head-behind"
+  | "not-ready"
+  | "superseded";
 
 /** A restore (pull) of the volume exited 0 on this VM instance, at this
  * HEAD (null for an empty, just-created repository). Pushes from that
  * instance are allowed from now on, unless the restored HEAD is behind the
  * one the hub last confirmed: that is a rollback (or a missing HEAD), and
- * the volume must not be pushed over it. */
+ * the volume must not be pushed over it. Recorded only for the VM's current
+ * instance generation, under the current work lease ("superseded": the VM
+ * moved on to another instance meanwhile). */
 export async function recordCloudVolumeRestore({
   id,
   instance,
@@ -180,22 +262,73 @@ export async function recordCloudVolumeRestore({
   head_snapshot: string | null;
   head_generation: number | null;
 }): Promise<RecordRestoreResult> {
-  if (!instance) throw new Error("restore needs the VM instance");
-  const { rowCount } = await getPool().query(
+  const { vm_id, generation } = requireInstance(instance);
+  const rowCount = await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes
-        SET restored_instance=$2, last_restore_at=NOW(), updated_at=NOW(),
-            head_snapshot=$3, head_generation=$4, error=NULL
-      WHERE id=$1 AND state='ready'
+        SET restored_instance=$2, last_restored_instance=$2,
+            released_instance=NULL, last_restore_at=NOW(), updated_at=NOW(),
+            head_snapshot=$3, head_generation=$4, error=NULL,
+            restore_failed_instance=NULL, restore_failed_at=NULL,
+            restore_failures=0, stop_instance=NULL, stop_requested_at=NULL,
+            stop_attempt_at=NULL, stop_blocked=NULL,
+            discard_requested_at=NULL, discard_requested_by=NULL,
+            push_skipped_since=NULL
+      WHERE id=$1 AND state='ready' AND vm_id=$5::uuid
+        AND EXISTS (SELECT 1 FROM compute_vms vm
+                     WHERE vm.id=$5::uuid AND vm.instance_generation=$6
+                       AND vm.deleted_at IS NULL)
         AND (($4::bigint IS NULL AND head_generation IS NULL)
              OR $4::bigint >= COALESCE(head_generation, -1))`,
-    [id, instance, head_snapshot, head_generation],
+    [id, instance, head_snapshot, head_generation, vm_id, generation],
   );
   if (rowCount) return "recorded";
   const { rows } = await getPool().query(
-    "SELECT state FROM compute_cloud_volumes WHERE id=$1",
-    [id],
+    `SELECT v.state,
+            EXISTS (SELECT 1 FROM compute_vms vm
+                     WHERE vm.id=$2::uuid AND vm.instance_generation=$3
+                       AND vm.deleted_at IS NULL) AS current
+       FROM compute_cloud_volumes v WHERE v.id=$1 AND v.vm_id=$2::uuid`,
+    [id, vm_id, generation],
   );
-  return rows[0]?.state === "ready" ? "head-behind" : "not-ready";
+  if (!rows[0] || rows[0].state !== "ready") return "not-ready";
+  if (!rows[0].current) return "superseded";
+  return "head-behind";
+}
+
+/** A restore of the volume failed on this instance: the VM is stopped (never
+ * ready with an empty /home) and isn't retried until the owner starts it
+ * again. Counts the failures since the last successful restore. */
+export async function recordCloudVolumeRestoreFailure({
+  id,
+  instance,
+  error,
+}: {
+  id: string;
+  instance: string;
+  error: string;
+}): Promise<number> {
+  const { rows } = await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET restore_failed_instance=$2, restore_failed_at=NOW(),
+            restore_failures=COALESCE(restore_failures, 0) + 1,
+            error=$3, updated_at=NOW()
+      WHERE id=$1 RETURNING restore_failures`,
+    [id, instance, sanitizeVolumeError(error, "restoring /home failed")],
+  );
+  return Number(rows[0]?.restore_failures ?? 0);
+}
+
+/** The owner starts the VM again: a failed restore is retried (the count
+ * stays, for the owner and ops, until a restore succeeds). */
+export async function clearCloudVolumeRestoreFailure(
+  vm_id: string,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET restore_failed_instance=NULL, updated_at=NOW()
+      WHERE vm_id=$1 AND restore_failed_instance IS NOT NULL`,
+    [vm_id],
+  );
 }
 
 /** The volume's repository was created (sb-cloud init exited 0). */
@@ -252,7 +385,8 @@ export async function recordCloudVolumePush({
   const { rowCount } = await getPool().query(
     `UPDATE compute_cloud_volumes
         SET head_snapshot=$4, head_generation=$5, last_push_at=NOW(),
-            last_push_bytes=$6, last_push_ms=$7, error=NULL, updated_at=NOW()
+            last_push_bytes=$6, last_push_ms=$7, error=NULL,
+            push_skipped_since=NULL, updated_at=NOW()
       WHERE id=$1 AND role <> 'base' AND state='ready'
         AND restored_instance=$2
         AND head_generation IS NOT DISTINCT FROM $3::bigint
@@ -268,6 +402,50 @@ export async function recordCloudVolumePush({
     ],
   );
   if (rowCount) return "recorded";
+  return await pushNotRecorded(id, instance);
+}
+
+function durationMs(ms: number): number {
+  return Number.isFinite(ms) && ms > 0 ? Math.round(ms) : 0;
+}
+
+/** A push from this instance found nothing new to save (sb-cloud kept the
+ * confirmed HEAD): /home is saved as of now, so the save is recorded as a
+ * successful one that added nothing. Only on top of the exact confirmed HEAD
+ * (generation and snapshot) and from the instance that restored the volume,
+ * like a real push; anything else is not a save. */
+export async function recordCloudVolumeUnchangedPush({
+  id,
+  instance,
+  base_generation,
+  head_snapshot,
+  duration_ms,
+}: {
+  id: string;
+  instance: string;
+  base_generation: number | null;
+  /** the HEAD snapshot the push reported (must be the confirmed one) */
+  head_snapshot: string | null;
+  duration_ms: number;
+}): Promise<RecordPushResult> {
+  const { rowCount } = await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET last_push_at=NOW(), last_push_bytes=0, last_push_ms=$4,
+            error=NULL, push_skipped_since=NULL, updated_at=NOW()
+      WHERE id=$1 AND role <> 'base' AND state='ready'
+        AND restored_instance=$2
+        AND head_generation IS NOT DISTINCT FROM $3::bigint
+        AND head_snapshot IS NOT DISTINCT FROM $5::text`,
+    [id, instance, base_generation, durationMs(duration_ms), head_snapshot],
+  );
+  if (rowCount) return "recorded";
+  return await pushNotRecorded(id, instance);
+}
+
+async function pushNotRecorded(
+  id: string,
+  instance: string,
+): Promise<Exclude<RecordPushResult, "recorded">> {
   const { rows } = await getPool().query(
     "SELECT role, restored_instance, state FROM compute_cloud_volumes WHERE id=$1",
     [id],
@@ -280,35 +458,8 @@ export async function recordCloudVolumePush({
   return "head-moved";
 }
 
-function durationMs(ms: number): number {
-  return Number.isFinite(ms) && ms > 0 ? Math.round(ms) : 0;
-}
-
-/** A push from this instance found nothing new to save (sb-cloud kept the
- * confirmed HEAD): /home is saved as of now, so the save is recorded as a
- * successful one that added nothing. Only on top of the confirmed HEAD and
- * from the instance that restored the volume, like a real push. */
-export async function recordCloudVolumeUnchangedPush({
-  id,
-  instance,
-  base_generation,
-  duration_ms,
-}: {
-  id: string;
-  instance: string;
-  base_generation: number | null;
-  duration_ms: number;
-}): Promise<boolean> {
-  const { rowCount } = await getPool().query(
-    `UPDATE compute_cloud_volumes
-        SET last_push_at=NOW(), last_push_bytes=0, last_push_ms=$4,
-            error=NULL, updated_at=NOW()
-      WHERE id=$1 AND role <> 'base' AND state='ready'
-        AND restored_instance=$2
-        AND head_generation IS NOT DISTINCT FROM $3::bigint`,
-    [id, instance, base_generation, durationMs(duration_ms)],
-  );
-  return !!rowCount;
+function sanitizeVolumeError(error: string, fallback: string): string {
+  return sanitizeSbCloudText(`${error ?? ""}`).slice(0, 2000) || fallback;
 }
 
 /** A push failed: its message (sanitized again here: it is shown to the
@@ -321,26 +472,148 @@ export async function recordCloudVolumePushFailure(
     `UPDATE compute_cloud_volumes
         SET error=$2, last_push_error_at=NOW(), updated_at=NOW()
       WHERE id=$1`,
-    [id, sanitizeSbCloudText(error).slice(0, 2000) || "save failed"],
+    [id, sanitizeVolumeError(error, "save failed")],
   );
 }
 
-/** The VM's instance is gone (stopped or deleted): no instance may push
- * until its own restore completes. */
-export async function clearCloudVolumeInstances(vm_id: string): Promise<void> {
-  await getPool().query(
-    `UPDATE compute_cloud_volumes SET restored_instance=NULL, updated_at=NOW()
-      WHERE vm_id=$1`,
-    [vm_id],
+/** This VM instance's copy of its volumes is done with: saved by the final
+ * push before stop, discarded by the owner, or lost with a server that is
+ * gone. No instance may push until the next one restores. Only the marker
+ * of this instance is released (never a successor's), under the current
+ * work lease. Returns how many volumes it released. */
+export async function releaseCloudVolumeInstance(
+  vm_id: string,
+  instance: string,
+): Promise<number> {
+  requireInstance(instance);
+  return await fencedVolumeUpdate(
+    `UPDATE compute_cloud_volumes
+        SET restored_instance=NULL, released_instance=$2, updated_at=NOW()
+      WHERE vm_id=$1 AND restored_instance=$2`,
+    [vm_id, instance],
   );
 }
 
+/** Sanitized like a push failure's: callers pass VM stderr and the secrets
+ * writer's error text. */
 export async function setCloudVolumeError(
   id: string,
   error: string,
 ): Promise<void> {
   await getPool().query(
     `UPDATE compute_cloud_volumes SET error=$2, updated_at=NOW() WHERE id=$1`,
-    [id, error.slice(0, 2000)],
+    [id, sanitizeVolumeError(error, "error")],
   );
+}
+
+/** The final save before stop of this instance is being attempted: its time
+ * budget counts from the first attempt (kept across retries and worker
+ * restarts). Returns the home volume as it is now. */
+export async function beginCloudHomeFinalSave(
+  vm_id: string,
+  instance: string,
+): Promise<CloudVolume | undefined> {
+  const { rows } = await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET stop_requested_at=CASE WHEN stop_instance IS NOT DISTINCT FROM $2
+                                   THEN COALESCE(stop_requested_at, NOW())
+                                   ELSE NOW() END,
+            stop_blocked=CASE WHEN stop_instance IS NOT DISTINCT FROM $2
+                              THEN stop_blocked END,
+            discard_requested_at=CASE WHEN stop_instance IS NOT DISTINCT FROM $2
+                                      THEN discard_requested_at END,
+            discard_requested_by=CASE WHEN stop_instance IS NOT DISTINCT FROM $2
+                                      THEN discard_requested_by END,
+            stop_instance=$2, updated_at=NOW()
+      WHERE vm_id=$1 AND role='home'
+      RETURNING ${COLUMNS}`,
+    [vm_id, instance],
+  );
+  return rows[0] ? fromRow(rows[0]) : undefined;
+}
+
+/** A final save attempt is starting now. */
+export async function recordCloudHomeFinalSaveAttempt(
+  vm_id: string,
+  instance: string,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE compute_cloud_volumes SET stop_attempt_at=NOW(), updated_at=NOW()
+      WHERE vm_id=$1 AND role='home' AND stop_instance=$2`,
+    [vm_id, instance],
+  );
+}
+
+/** The final save waits for the owner (why, and the message shown). Returns
+ * true if it wasn't already waiting for this reason (notify the owner). */
+export async function blockCloudHomeFinalSave(
+  vm_id: string,
+  instance: string,
+  block: CloudHomeStopBlock,
+  error: string,
+): Promise<boolean> {
+  const { rows } = await getPool().query(
+    `WITH before AS (
+       SELECT stop_blocked FROM compute_cloud_volumes
+        WHERE vm_id=$1 AND role='home' AND stop_instance=$2)
+     UPDATE compute_cloud_volumes
+        SET stop_blocked=$3, error=$4, updated_at=NOW()
+      WHERE vm_id=$1 AND role='home' AND stop_instance=$2
+      RETURNING (SELECT stop_blocked FROM before) AS previous`,
+    [vm_id, instance, block, sanitizeVolumeError(error, "saving failed")],
+  );
+  return !!rows.length && rows[0].previous !== block;
+}
+
+/** The owner chose "Stop and discard unsaved changes" for the instance whose
+ * final save waits for them. Returns false if there is no such wait (e.g.
+ * the save succeeded meanwhile, or another instance runs now). */
+export async function requestCloudHomeDiscard({
+  vm_id,
+  instance,
+  account_id,
+}: {
+  vm_id: string;
+  instance: string;
+  account_id: string;
+}): Promise<boolean> {
+  const { rowCount } = await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET discard_requested_at=NOW(), discard_requested_by=$3,
+            updated_at=NOW()
+      WHERE vm_id=$1 AND role='home' AND stop_instance=$2
+        AND stop_blocked IS NOT NULL`,
+    [vm_id, instance, account_id],
+  );
+  return !!rowCount;
+}
+
+/** The owner wants the VM running again instead of the stop: the final
+ * save's state for this instance is dropped. Returns true if there was one
+ * (the user's SSH access must then be restored). */
+export async function cancelCloudHomeFinalSave(
+  vm_id: string,
+  instance: string,
+): Promise<boolean> {
+  const { rowCount } = await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET stop_instance=NULL, stop_requested_at=NULL, stop_attempt_at=NULL,
+            stop_blocked=NULL, discard_requested_at=NULL,
+            discard_requested_by=NULL, updated_at=NOW()
+      WHERE vm_id=$1 AND role='home' AND stop_instance=$2`,
+    [vm_id, instance],
+  );
+  return !!rowCount;
+}
+
+/** Periodic saves of the volume are being skipped (a checkpoint is being
+ * written): when that started, kept until the next save. */
+export async function recordCloudVolumePushSkipped(id: string): Promise<Date> {
+  const { rows } = await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET push_skipped_since=COALESCE(push_skipped_since, NOW())
+      WHERE id=$1 RETURNING push_skipped_since`,
+    [id],
+  );
+  return rows[0]?.push_skipped_since ?? new Date();
 }

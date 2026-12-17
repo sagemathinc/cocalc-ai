@@ -13,6 +13,7 @@ const events: any[] = [];
 const instanceUpdates: any[] = [];
 let createError: Error | undefined;
 const warnings: any[] = [];
+const providerCalls: string[] = [];
 
 jest.mock("@cocalc/backend/logger", () => {
   const actual = jest.requireActual("@cocalc/backend/logger");
@@ -92,6 +93,18 @@ jest.mock("./provider", () => ({
     if (createError) throw createError;
     return { instance_id: "i-1", public_ip: "1.2.3.4" };
   },
+  stopProviderComputeVm: async () => {
+    providerCalls.push("stop");
+  },
+  detachNebiusComputeVmForIntentionalStop: async () => {
+    providerCalls.push("delete instance");
+  },
+  releaseProviderComputePublicAddress: async () => undefined,
+}));
+jest.mock("./project-access", () => ({
+  ...jest.requireActual("./project-access"),
+  listComputeVmProjectAccess: async () => [],
+  updateComputeVmProjectAccessState: async () => undefined,
 }));
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
@@ -166,6 +179,7 @@ beforeEach(() => {
   events.length = 0;
   instanceUpdates.length = 0;
   warnings.length = 0;
+  providerCalls.length = 0;
   createError = new Error("provider exploded");
 });
 afterEach(() => jest.useRealTimers());
@@ -198,6 +212,13 @@ describe.each([
       expect.objectContaining({ terminal_reason: "provision_failed" }),
     );
     expect(events.map((e) => e.action)).toContain("provision_failed");
+    // what the start may have left is deleted the way the provider's stops
+    // delete it, unless its stop keeps the instance (GCP)
+    if (provider === "gcp" && !("stopKeepsInstance" in capabilities)) {
+      expect(providerCalls).toEqual([]);
+    } else {
+      expect(providerCalls).toContain("stop");
+    }
     expect(
       warnings.some(
         ([message, details]) =>
