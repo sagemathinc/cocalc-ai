@@ -86,7 +86,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 - **Dies with the hub:** `setpriv --pdeathsig KILL` (util-linux) when available, and every live child is killed when the hub process exits; it stays in the hub's process group.
 - **Resource limits, always:** `prlimit` with 4 h of CPU, 16 GB of address space, 2 GB per file and no core dumps (else the shell's `ulimit` for CPU, address space and cores).
 - **Sandbox (required; operator-set):** `COCALC_SB_CLOUD_SANDBOX`, a JSON array of argv put before the binary. An environment variable, not a site setting: it is a command line the hub runs. Without it the hub refuses to run sb-cloud at all: every hub-side run fails, the launch health check is critical and new cloud /home VMs are refused. For development only, `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1` runs it without one, shown by the health check as a warning ("WITHOUT a sandbox ... not for real users"); the health check otherwise names the sandbox command in use.
-  - **What the sandbox must hide.** A read-only bind of `/` is not enough: it stops tampering, not theft. A compromised sb-cloud could still read everything the hub's user can (the hub's config and environment files, the site master key, other runs' and other bays' secrets) and send it out over the network it needs for R2. Give it only what a run needs: the binary and the TLS/DNS files read-only, the run's own private directory read-write, a fresh `/proc`, a minimal `/dev`, an empty `/tmp`; no home directory, no `/` bind; a different uid. Each run's directory is the parent of the `HOME` the hub sets for it (`HOME=<run dir>/home`; the `--version` check sets no `HOME` and needs no directory).
+  - **What the sandbox must hide.** A read-only bind of `/` is not enough: it stops tampering, not theft. A compromised sb-cloud could still read everything the hub's user can (the hub's config and environment files, the site master key, other runs' and other bays' secrets) and send it out over the network it needs for R2. Give it only what a run needs: the binary and the TLS/DNS files read-only, the run's own private directory read-write, a fresh `/proc`, a minimal `/dev`, an empty `/tmp`; no home directory, no `/` bind; a different uid. Each run's directory is the parent of the `HOME` the hub sets for it (`HOME=<run dir>/home`; the `--version` check sets no `HOME` and needs no directory). The wrapper binds it only if it is one the hub makes on tmpfs (`/dev/shm/cocalc-sb-cloud-<uid>/cocalc-sb-cloud-…` or `/run/user/<uid>/cocalc-sb-cloud-…`): a hub that falls back to the temporary directory on disk is refused, as it should be before real users. Match against fixed paths: the hub passes sb-cloud an exact environment without `XDG_RUNTIME_DIR`, so a pattern built from it would match everything.
   - **Example** (bwrap; save as `/usr/local/bin/sb-cloud-sandbox`, mode 0755, and set `COCALC_SB_CLOUD_SANDBOX='["/usr/local/bin/sb-cloud-sandbox"]'`):
 
     ```sh
@@ -96,7 +96,17 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
     bin="$1"; shift
     run=/nonexistent
     # this run's private directory (the --version check sets no HOME)
-    [ -n "$HOME" ] && run="$(dirname "$HOME")"
+    if [ -n "$HOME" ]; then
+      run="$(dirname "$HOME")"
+      # only a run directory the hub makes on tmpfs: never "/", a parent, or
+      # anything else a strange HOME could name (it is bound read-write)
+      case "$run" in
+        *..*) echo "sb-cloud-sandbox: refusing run directory $run" >&2; exit 1 ;;
+        /dev/shm/cocalc-sb-cloud-*/cocalc-sb-cloud-*-*) ;;
+        /run/user/*/cocalc-sb-cloud-*-*) ;;
+        *) echo "sb-cloud-sandbox: refusing run directory $run" >&2; exit 1 ;;
+      esac
+    fi
     # (the run's bind comes after --dev: a later mount of /dev would hide /dev/shm/...)
     exec bwrap --die-with-parent --new-session --unshare-all --share-net \
       --unshare-user --uid 65534 --gid 65534 \
