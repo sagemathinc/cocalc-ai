@@ -35,7 +35,11 @@ function vm(overrides: any = {}, status: any = {}) {
 }
 
 const line = () =>
-  screen.getByRole("status", { name: "Cloud /home save status" });
+  screen.getByRole("group", { name: "Cloud /home save status" });
+const noLine = () =>
+  expect(
+    screen.queryByRole("group", { name: "Cloud /home save status" }),
+  ).toBeNull();
 
 describe("the cloud /home save line", () => {
   it("running, recently saved: when, how long, how much", () => {
@@ -123,7 +127,7 @@ describe("the cloud /home save line", () => {
     );
     expect(line()).toHaveTextContent(/^\/home saved .+ ago$/);
     unmount();
-    const { container } = render(
+    render(
       <CloudHomeSaveStatus
         vm={vm(
           { state: "stopped", desired_state: "stopped" },
@@ -132,7 +136,75 @@ describe("the cloud /home save line", () => {
         now={NOW}
       />,
     );
-    expect(container).toBeEmptyDOMElement();
+    noLine();
+  });
+
+  it("in any other state: the last save, and a failed save", () => {
+    const { unmount } = render(
+      <CloudHomeSaveStatus
+        vm={vm({ state: "starting" }, { last_save_at: minutesAgo(120) })}
+        now={NOW}
+      />,
+    );
+    expect(line()).toHaveTextContent(/^\/home saved .+ ago$/);
+    unmount();
+    render(
+      <CloudHomeSaveStatus
+        vm={vm(
+          { state: "failed", desired_state: "running" },
+          { last_save_at: null, error: "exit 3" },
+        )}
+        now={NOW}
+      />,
+    );
+    expect(line()).toHaveTextContent("Last /home save failed: exit 3");
+  });
+
+  it("stopping, or ready with a stop requested: saving before stop", () => {
+    for (const v of [
+      vm({ state: "stopping", desired_state: "stopped" }),
+      vm({ state: "ready", desired_state: "stopped" }),
+    ]) {
+      const { unmount } = render(<CloudHomeSaveStatus vm={v} now={NOW} />);
+      expect(line()).toHaveTextContent("Saving /home before stop…");
+      expect(line()).not.toHaveTextContent(/overdue/);
+      unmount();
+    }
+    // a failed save before stop shows both
+    render(
+      <CloudHomeSaveStatus
+        vm={vm(
+          { state: "stopping", desired_state: "stopped" },
+          { error: "exit 5" },
+        )}
+        now={NOW}
+      />,
+    );
+    expect(line()).toHaveTextContent("Last /home save failed: exit 5");
+    expect(line()).toHaveTextContent("Saving /home before stop…");
+  });
+
+  it("announces a finished or failed save, never the relative times", () => {
+    const { rerender } = render(<CloudHomeSaveStatus vm={vm()} now={NOW} />);
+    const live = screen.getByRole("status");
+    // nothing is announced for what was already there
+    expect(live).toBeEmptyDOMElement();
+    expect(line()).not.toHaveAttribute("aria-live");
+    expect(live).not.toContainElement(screen.getByText(/^Saved/));
+    rerender(
+      <CloudHomeSaveStatus
+        vm={vm({}, { last_save_at: minutesAgo(0) })}
+        now={NOW}
+      />,
+    );
+    expect(live).toHaveTextContent("/home saved to cloud storage");
+    rerender(
+      <CloudHomeSaveStatus
+        vm={vm({}, { last_save_at: minutesAgo(0), error: "R2 unreachable" })}
+        now={NOW}
+      />,
+    );
+    expect(live).toHaveTextContent("/home save failed: R2 unreachable");
   });
 
   it("nothing for a VM without cloud /home, or without a summary", () => {
@@ -140,7 +212,6 @@ describe("the cloud /home save line", () => {
       vm({ metadata: {} }),
       vm({ home_volume_id: "vol" }),
       vm({ cloud_home_status: null }),
-      vm({ state: "starting" }),
     ]) {
       const { container, unmount } = render(
         <CloudHomeSaveStatus vm={v} now={NOW} />,

@@ -4,10 +4,12 @@
  */
 
 // The last save of a cloud /home VM, in its row: "Saved 6 min ago (14 s,
-// 120 MB new)" while it runs, "/home saved 2 h ago" once stopped, and a
-// warning when the last save failed or a running VM's save is overdue.
+// 120 MB new)" while it runs, "/home saved 2 h ago" otherwise, "Saving
+// /home before stop…" while it stops, and a warning when the last save
+// failed or a running VM's save is overdue.
 
 import { Typography } from "antd";
+import { useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
 import { TimeAgo, Tooltip } from "@cocalc/frontend/components";
@@ -36,6 +38,15 @@ function cloudHomeVmRunning(vm: CloudHomeVm): boolean {
 
 /** "Save /home now" applies: a running cloud /home VM (the server still
  * refuses if its current server hasn't restored /home). */
+/** A stop of a cloud /home VM saves /home first: the VM is stopping, or
+ * still ready with a stop requested. */
+function cloudHomeVmStopping(vm: CloudHomeVm): boolean {
+  return (
+    vm.state === "stopping" ||
+    (vm.state === "ready" && vm.desired_state === "stopped")
+  );
+}
+
 export function canSaveCloudHomeNow(vm: CloudHomeVm): boolean {
   return vmHasCloudHome(vm) && cloudHomeVmRunning(vm);
 }
@@ -79,7 +90,41 @@ function toDate(value: string | Date | null | undefined): Date | undefined {
 }
 
 const lineStyle = { fontSize: 12 } as const;
+const visuallyHidden = {
+  position: "absolute",
+  width: 1,
+  height: 1,
+  margin: -1,
+  padding: 0,
+  overflow: "hidden",
+  clip: "rect(0 0 0 0)",
+  whiteSpace: "nowrap",
+  border: 0,
+} as const;
 const warningStyle = { ...lineStyle, color: UI_COLORS.warning } as const;
+
+/** What to announce, politely, when a save finishes or fails while the
+ * row is shown: never the relative times, which change every minute. */
+function useSaveAnnouncement(
+  status: NonNullable<ComputeVm["cloud_home_status"]> | null | undefined,
+): string {
+  const lastSaveAt = status?.last_save_at
+    ? `${new Date(status.last_save_at).valueOf()}`
+    : null;
+  const error = status?.error ?? null;
+  const previous = useRef({ lastSaveAt, error });
+  const [announcement, setAnnouncement] = useState("");
+  useEffect(() => {
+    const before = previous.current;
+    previous.current = { lastSaveAt, error };
+    if (error && error !== before.error) {
+      setAnnouncement(`/home save failed: ${error}`);
+    } else if (lastSaveAt && lastSaveAt !== before.lastSaveAt) {
+      setAnnouncement("/home saved to cloud storage");
+    }
+  }, [lastSaveAt, error]);
+  return announcement;
+}
 
 export default function CloudHomeSaveStatus({
   vm,
@@ -89,10 +134,10 @@ export default function CloudHomeSaveStatus({
   now?: number;
 }) {
   const status = vm.cloud_home_status;
+  const announcement = useSaveAnnouncement(status);
   if (!status || !vmHasCloudHome(vm)) return null;
   const running = cloudHomeVmRunning(vm);
-  const stopped = vm.state === "stopped";
-  if (!running && !stopped) return null;
+  const stopping = cloudHomeVmStopping(vm);
   const lastSave = toDate(status.last_save_at);
   const lastRestore = toDate(status.last_restore_at);
   // a running VM has /home as of its restore until its first save
@@ -144,22 +189,34 @@ export default function CloudHomeSaveStatus({
       </Tooltip>,
     );
   }
-  if (running && status.saving) {
+  if (stopping) {
+    lines.push(
+      <Text key="saving" type="secondary" style={lineStyle}>
+        Saving /home before stop…
+      </Text>,
+    );
+  } else if (running && status.saving) {
     lines.push(
       <Text key="saving" type="secondary" style={lineStyle}>
         Saving /home…
       </Text>,
     );
   }
-  if (!lines.length) return null;
-  // polite: a save finishing or failing is announced without moving focus
   return (
-    <div
-      role="status"
-      aria-label="Cloud /home save status"
-      style={{ display: "flex", flexDirection: "column" }}
-    >
-      {lines}
-    </div>
+    <>
+      {/* polite: only a save finishing or failing is announced */}
+      <div role="status" style={visuallyHidden}>
+        {announcement}
+      </div>
+      {lines.length > 0 && (
+        <div
+          role="group"
+          aria-label="Cloud /home save status"
+          style={{ display: "flex", flexDirection: "column" }}
+        >
+          {lines}
+        </div>
+      )}
+    </>
   );
 }

@@ -395,6 +395,8 @@ function vmDisplayState(vm: ComputeVm): string {
 }
 
 const VM_MONTHLY_HOURS = 730;
+const CLOUD_HOME_TAG_TIP =
+  "/home is in cloud storage: restored at every start, saved every 15 minutes and before every stop.";
 
 function formatVmPrice(value: number, suffix: "hr" | "mo"): string {
   return `$${value.toFixed(2)}/${suffix}`;
@@ -2038,6 +2040,7 @@ export function VmCreateModal({
                 style={{ marginBottom: 8 }}
               >
                 <Radio.Group
+                  aria-label="Without a volume, /home is"
                   value={
                     cloudHome
                       ? "cloud"
@@ -3277,6 +3280,15 @@ export function VmMachineTypeModal({
       )
     : allMachineOptions;
   const stopFirst = vm.state !== "stopped" || vm.desired_state !== "stopped";
+  // priced on the chosen machine's platform, as in the Start dialog: a
+  // preset name can be offered on several platforms at different prices
+  // (the VM's own platform only while its own machine stays chosen)
+  const pricedPlatform =
+    anyRegion || machineType === vm.machine_type ? platform : "";
+  const priceSelection: ProviderSelection = {
+    ...selection,
+    provider_platform: pricedPlatform || undefined,
+  };
   const vmHostProvider = hostProviderForVm(chosenProvider);
   // the provider's own estimate first (Hyperstack has no host provider), as
   // in the create dialog
@@ -3284,14 +3296,14 @@ export function VmMachineTypeModal({
     ? undefined
     : (providerUi.machinePriceEstimate?.(
         hostCatalog,
-        selection,
+        priceSelection,
         pricingSettings,
       ) ??
       (vmHostProvider
         ? getProviderPriceEstimate(
             vmHostProvider,
             hostCatalog,
-            selection,
+            priceSelection,
             pricingSettings,
           )
         : undefined));
@@ -3411,7 +3423,7 @@ export function VmMachineTypeModal({
       {providerUi.CapacityNotice && machineType && (
         <providerUi.CapacityNotice
           catalog={hostCatalog}
-          selection={selection}
+          selection={priceSelection}
           style={{ marginBottom: 16 }}
         />
       )}
@@ -3575,7 +3587,8 @@ export function VmStartModal({
             <div style={{ marginTop: 6 }}>
               <InputNumber
                 id="vm-start-boot-disk-gb"
-                aria-label="Boot disk (GB)"
+                aria-invalid={!bootDiskValid}
+                aria-describedby="vm-start-boot-disk-gb-help"
                 min={minimumBootDiskGb}
                 max={maximumBootDiskGb}
                 precision={0}
@@ -3586,6 +3599,7 @@ export function VmStartModal({
               />
             </div>
             <Text
+              id="vm-start-boot-disk-gb-help"
               type={bootDiskValid ? "secondary" : "danger"}
               style={{ display: "block", marginTop: 6, fontSize: 12 }}
             >
@@ -4045,6 +4059,9 @@ export function ProjectComputeVms({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
+  // VMs whose "Save /home now" request is in flight
+  const [savingCloudHome, setSavingCloudHome] = useState<string[]>([]);
+  const savingCloudHomeIds = useRef(new Set<string>());
   const [vmModalOpen, setVmModalOpen] = useState(false);
   const [courseConnectedProjectIds, setCourseConnectedProjectIds] = useState<
     Set<string>
@@ -4642,6 +4659,10 @@ export function ProjectComputeVms({
   };
 
   const saveCloudHomeNow = async (vm: ComputeVm) => {
+    // a second click while the first request is in flight sends nothing
+    if (savingCloudHomeIds.current.has(vm.id)) return;
+    savingCloudHomeIds.current.add(vm.id);
+    setSavingCloudHome((ids) => [...ids, vm.id]);
     setError(undefined);
     try {
       await webapp_client.conat_client.hub.compute.saveCloudHome({
@@ -4652,6 +4673,9 @@ export function ProjectComputeVms({
       await load();
     } catch (err) {
       setError(`${err}`);
+    } finally {
+      savingCloudHomeIds.current.delete(vm.id);
+      setSavingCloudHome((ids) => ids.filter((id) => id !== vm.id));
     }
   };
 
@@ -5033,12 +5057,15 @@ export function ProjectComputeVms({
               </Tag>
             )}
             {vmHasCloudHome(vm) && (
-              <Tag
-                title="/home is in cloud storage: restored at every start, saved every 15 minutes and before every stop."
-                style={{ width: "fit-content" }}
-              >
-                Cloud /home
-              </Tag>
+              <Tooltip title={CLOUD_HOME_TAG_TIP}>
+                <Tag
+                  tabIndex={0}
+                  aria-label={`Cloud /home: ${CLOUD_HOME_TAG_TIP}`}
+                  style={{ width: "fit-content" }}
+                >
+                  Cloud /home
+                </Tag>
+              </Tooltip>
             )}
             {accountMode && (
               <Button
@@ -5624,10 +5651,14 @@ export function ProjectComputeVms({
                       ? [
                           {
                             key: "save-home",
-                            disabled: !!vm.cloud_home_status?.saving,
-                            label: vm.cloud_home_status?.saving
-                              ? "Saving /home…"
-                              : "Save /home now",
+                            disabled:
+                              !!vm.cloud_home_status?.saving ||
+                              savingCloudHome.includes(vm.id),
+                            label:
+                              vm.cloud_home_status?.saving ||
+                              savingCloudHome.includes(vm.id)
+                                ? "Saving /home…"
+                                : "Save /home now",
                           },
                         ]
                       : []),

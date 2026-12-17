@@ -261,7 +261,7 @@ describe("Save /home now", () => {
     mockVms[0] = cloudHome();
     render(<ProjectComputeVms />);
     expect(
-      within(await row("hs-vm")).getByRole("status", {
+      within(await row("hs-vm")).getByRole("group", {
         name: "Cloud /home save status",
       }),
     ).toHaveTextContent(/Saved .+ ago \(14 s, 120 MB new\)/);
@@ -275,6 +275,45 @@ describe("Save /home now", () => {
     expect(
       await screen.findByText("Saving /home of 'hs-vm' to cloud storage."),
     ).toBeInTheDocument();
+  });
+
+  it("a second click while the request is in flight sends nothing", async () => {
+    mockVms[0] = cloudHome();
+    let resolve: () => void = () => {};
+    mockSaveCloudHome.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolve = () => r(mockVms[0]);
+        }),
+    );
+    render(<ProjectComputeVms />);
+    let user = await openManage("hs-vm");
+    await user.click(screen.getByRole("menuitem", { name: "Save /home now" }));
+    expect(mockSaveCloudHome).toHaveBeenCalledTimes(1);
+    user = await openManage("hs-vm");
+    const item = screen.getByRole("menuitem", { name: "Saving /home…" });
+    expect(item).toHaveAttribute("aria-disabled", "true");
+    await user.click(item);
+    expect(mockSaveCloudHome).toHaveBeenCalledTimes(1);
+    resolve();
+    expect(
+      await screen.findByText("Saving /home of 'hs-vm' to cloud storage."),
+    ).toBeInTheDocument();
+  });
+
+  it("the Cloud /home tag explains itself in a tooltip, and to assistive tech", async () => {
+    mockVms[0] = cloudHome();
+    render(<ProjectComputeVms />);
+    const user = userEvent.setup();
+    const tag = within(await row("hs-vm")).getByText("Cloud /home");
+    expect(tag).not.toHaveAttribute("title");
+    expect(tag).toHaveAccessibleName(
+      /^Cloud \/home: \/home is in cloud storage/,
+    );
+    await user.hover(tag);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "/home is in cloud storage: restored at every start, saved every 15 minutes and before every stop.",
+    );
   });
 
   it("says Saving while a save is in progress", async () => {
@@ -294,7 +333,7 @@ describe("Save /home now", () => {
     mockVms[0] = cloudHome({ state: "stopped", desired_state: "stopped" });
     render(<ProjectComputeVms />);
     expect(
-      within(await row("hs-vm")).getByRole("status", {
+      within(await row("hs-vm")).getByRole("group", {
         name: "Cloud /home save status",
       }),
     ).toHaveTextContent(/^\/home saved .+ ago$/);

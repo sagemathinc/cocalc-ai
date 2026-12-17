@@ -510,3 +510,175 @@ describe("the machine dialog's GPU and CPU lists, for Nebius", () => {
     // (the VM's current CPU machine stays listed: it is the selection)
   });
 });
+
+// one preset name, offered on two platforms at different prices
+const twoPlatformCatalog = (): ComputeCatalog => {
+  const base: any = catalog(true);
+  const [regions, types, prices] = nebiusCatalog.entries;
+  return {
+    ...base,
+    provider_catalogs: {
+      ...base.provider_catalogs,
+      nebius: {
+        ...nebiusCatalog,
+        entries: [
+          regions,
+          {
+            ...types,
+            payload: [
+              ...types.payload,
+              {
+                ...types.payload[0],
+                platform: "intel-ice-lake",
+                platform_label: "Intel Ice Lake",
+              },
+            ],
+          },
+          {
+            ...prices,
+            payload: [
+              ...prices.payload,
+              {
+                product: "Non-GPU Intel Ice Lake. CPU",
+                region: "eu-north1",
+                price_usd: "1",
+                unit: "vCPU hour",
+              },
+              {
+                product: "Non-GPU Intel Ice Lake. RAM",
+                region: "eu-north1",
+                price_usd: "0.0032",
+                unit: "GiB hour",
+              },
+            ],
+          },
+        ],
+      },
+    },
+  };
+};
+
+describe("the machine dialog's running cost, for a preset on two platforms", () => {
+  it("is the price on the VM's own platform, not the first one listed", () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm(CLOUD, { provider_spec: { platform: "intel-ice-lake" } })}
+        catalog={twoPlatformCatalog()}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    // 4 vCPU at $1 on Intel Ice Lake (at $0.012 on AMD Epyc Genoa)
+    expect(screen.getByRole("dialog")).toHaveTextContent(/VM\$4\.\d\d\/hr/);
+  });
+
+  it("(control) on the other platform, its price", () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm(CLOUD)}
+        catalog={twoPlatformCatalog()}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    expect(screen.getByRole("dialog")).toHaveTextContent(/VM\$0\.\d\d\/hr/);
+  });
+});
+
+describe("the machine dialog of a running VM", () => {
+  it("disables the machine controls and says to stop the VM first", () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm(CLOUD, { state: "ready", desired_state: "running" })}
+        catalog={gpuCatalog()}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    const dialog = screen.getByRole("dialog");
+    expect(
+      within(dialog).getByText("Stop nb first to change its machine type."),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByRole("combobox")).toBeDisabled();
+    expect(
+      within(dialog).getByRole("button", { name: "Change machine type" }),
+    ).toBeDisabled();
+  });
+
+  it("so does one that is stopping (a stop requested)", () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm(CLOUD, { state: "ready", desired_state: "stopped" })}
+        catalog={catalog(true)}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    expect(
+      screen.getByText("Stop nb first to change its machine type."),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("dialog")).getByRole("combobox"),
+    ).toBeDisabled();
+  });
+
+  it("(control) a stopped VM's controls are enabled, with no alert", () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm(CLOUD)}
+        catalog={catalog(true)}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    expect(screen.queryByText(/first to change its machine type/)).toBeNull();
+    expect(
+      within(screen.getByRole("dialog")).getByRole("combobox"),
+    ).toBeEnabled();
+  });
+});
+
+describe("the /home choice without a volume", () => {
+  it("is a named radio group", async () => {
+    renderCreate(catalog(true));
+    const group = await screen.findByRole("radiogroup", {
+      name: "Without a volume, /home is",
+    });
+    expect(
+      within(group).getByRole("radio", { name: /Saved in cloud storage/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(group).getByRole("radio", { name: /On the boot disk/ }),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("the Start dialog's boot disk size", () => {
+  it("an invalid size is marked invalid, with its error tied to the input", async () => {
+    const user = userEvent.setup();
+    render(
+      <VmStartModal
+        vm={vm(CLOUD)}
+        catalog={catalog(true)}
+        onCancel={jest.fn()}
+        onStart={jest.fn()}
+      />,
+    );
+    const size = screen.getByRole("spinbutton", { name: "Boot disk (GB)" });
+    expect(size).toHaveAttribute("aria-invalid", "false");
+    expect(size).toHaveAccessibleDescription(
+      /Each start creates a new boot disk/,
+    );
+    await user.clear(size);
+    expect(size).toHaveAttribute("aria-invalid", "true");
+    expect(size).toHaveAccessibleDescription(
+      /^Enter a whole number from \d+ to \d+ GB\.$/,
+    );
+    expect(screen.getByRole("button", { name: "Start VM" })).toBeDisabled();
+  });
+});
