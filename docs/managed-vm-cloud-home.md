@@ -38,9 +38,10 @@ Each VM gets:
 
 Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 
-- Fields: `id`, `vm_id` (nullable, so a volume can outlive or move between VMs), `owner_account_id`, `owning_bay_id`, `role` (home|ckpt|base), `bucket`, `prefix` (vols/<id>/), `password_enc`, `head_generation`, `head_snapshot`, `last_push_at`, `last_push_bytes`, `stored_bytes`, `state` (new, ready, error, deleting), `error`, and for Deletion `detached_from_vm_id`, `detached_at`, `delete_requested_at`, `delete_requested_by`, `delete_reason`, `cleanup_attempts`, `cleanup_next_at` and `cleanup_error`.
+- Fields: `id`, `vm_id` (nullable, so a volume can outlive or move between VMs), `owner_account_id`, `owning_bay_id`, `role` (home|ckpt|base), `bucket`, `prefix` (vols/<id>/), `password_enc`, `head_generation`, `head_snapshot`, `last_push_at`, `last_push_bytes`, `stored_bytes`, `state` (new, ready, error, deleting), `error`, and for Deletion `detached_from_vm_id`, `detached_at`, `delete_requested_at`, `delete_requested_by`, `delete_reason` (`vm-delete`, `volume-delete`, `account-delete` or `expired`), `cleanup_attempts`, `cleanup_next_at` and `cleanup_error`.
 - `password_enc`: encryptSecretStorageValue with purpose `sb-cloud-volume:v1` and AAD = volume id + role + owning bay, so a copied ciphertext does not decrypt on another row.
-- `stored_bytes`: a push reports only the bytes it added. The total comes from periodic repository stats on the hub (part of gpu3's retention work), or from summing added bytes and correcting after each prune.
+- `stored_bytes` and `stored_bytes_at`: a push reports only the bytes it added. The total is the repository's size, `repository_bytes`, from the hub's daily retention run (see Retention policy).
+- Retention: `retention_next_at`, `retention_last_at`, `retention_error`, `retention_blocked`. Kept-volume expiry: `expires_at`, `kept_by` (owner or system), `expiry_notified_days`.
 - Routing (multibay): `owning_bay_id` is the owning bay of the volume's VM (not the account's home bay), and the password's AAD binds that value. Minting, pushing and pulling happen at the bay that owns the VM.
 
 ## Worker lifecycle
@@ -189,7 +190,15 @@ A snapshot outside these is forgotten; data that no kept snapshot references is 
 
 - **Deleted files, and data written by a member who was later revoked,** persist only while a kept snapshot references them: for `home`, at most about 4 weeks (the weekly snapshots), plus the 7-day Object Lock on everything under `lock/`, plus a 48 h grace before prune deletes an unreferenced object. That is at most about 4 weeks + 7 days + 48 h after the file was deleted, or the member revoked.
 - **"Delete all but the current snapshot"** (a user action; owner decision Dec 17, 2026) is to make it immediate: every older snapshot is forgotten and pruned at once, with the 7-day lock lifted for that volume under fresh 2FA. **NOT BUILT:** it needs `sb-cloud squash` (sagebrush-agent#1131, in review) and the CoCalc lock service (per-volume lock rules lifted and re-added by the hub, under sec2's conditions 1-8 on sagebrush-agent#1082), neither of which is wired into CoCalc yet.
-- **Implementation status:** `sb-cloud forget`/`prune` is in progress (sagebrush-agent#1082). The hub's scheduled retention run is **NOT BUILT** yet: until it ships, every 15-minute snapshot is kept indefinitely. Required before the Feb 1 pilot.
+- **The hub's scheduled run** (`server/compute/cloud-home/retention.ts`, a worker sweep every 10 minutes): at most once a day per volume in state `ready` with a confirmed save, the hub runs `sb-cloud forget <volume-id> --policy <role> --prune --apply --json`.
+  - **On the hub, never on a VM**, with the hub's own sb-cloud (`<data>/sb-cloud/sb-cloud` or `COCALC_SB_CLOUD_BINARY`), only if its sha256 is the pinned one (see "Installing sb-cloud").
+  - **Secrets:** a credential the hub mints for exactly the volume's two prefixes (reason `retention`, read-write: forget and prune delete), the volume password, and the bay's retention key `SBCLOUD_HUB_KEY_FILE` (sb-cloud signs its tombstones with it, so a tombstone a VM writes drives no early drop). All three go only into files (0600) in a private temporary directory (0700) that is removed after the run; never on the command line. The process gets only the environment it needs (paths, bucket, volume name), nothing of the hub's.
+  - **The retention key:** 32 random bytes (base64url), generated once per bay and stored encrypted with the site keyring in `compute_cloud_home_keys` (AAD `compute-cloud-home-key:retention`, included in the master-key rotation). Never given to a VM.
+  - **Output:** stderr is dropped and stdout is never stored or logged. Only two fields of the `--json` summary are read: `repository_bytes` (stored as the volume's `stored_bytes` and `stored_bytes_at`, the hub-side figure for the storage display and billing) and `error`, accepted only from sb-cloud's fixed list of classes.
+  - **Exit codes:** 3 (HEAD moved while it ran: a save happened) and exit 1 with `lease-held` or `lease-lost` (another run holds the volume's prune lease) are retried within the hour. Exit 1 with `history-orphaned` stops retention for that volume: `retention_blocked='history-orphaned'` and `retention_error` are set, the hub logs at error level, and a `cloud_home_retention_failed` audit event is written; an operator must look at the volume and clear `retention_blocked`. The hub never passes `--allow-orphaned-history`. Any other failure records a fixed-class `retention_error` and is retried after 6 hours.
+  - **Audit:** `cloud_home_retention_run` (with `repository_bytes`) or `cloud_home_retention_failed` (with the class) per run, plus the credential's mint and retirement.
+- **Implementation status:** the hub's run is built, behind the site setting `managed_vm_home_retention_enabled` (Admin, Backups & Storage, Cloudflare R2; **off by default**). It waits for an sb-cloud binary with `forget` and `prune` (sagebrush-agent#1131, not merged): the pinned binary doesn't have them, so even with the setting on the hub skips the run with a logged notice (it checks `sb-cloud forget --help` once per binary). **Until both the setting and a pinned binary with #1131 are in place, every 15-minute snapshot is kept indefinitely.** Required before the Feb 1 pilot. To enable: pin and install the new binary (see "Updating it"), then turn the setting on, and check the first runs' `stored_bytes` and `retention_error`. The run uses sb-cloud's plain layout (no `--lock-age`); when the locked layout (#1044) lands, the lock age comes from the layout.
+- **Open:** `retention_blocked` and `retention_error` are visible only in the database and the hub's log; there is no admin UI for them yet.
 
 ## Deletion
 
@@ -204,10 +213,17 @@ Built in `server/compute/cloud-home/deletion.ts`.
   - A stop that is still waiting to save treats a deleting volume as having nothing to save.
 - **Keep /home**: the volume stays readable and is recorded with an audit event (`cloud_home_volume_kept`). When the provider has confirmed the server's deletion, the worker detaches it (`vm_id` NULL, `detached_from_vm_id` and `detached_at` set).
   - It is kept as of its last save. Deleting a running VM doesn't save first, so to keep its latest changes, stop it before deleting it. The dialog says so for a running VM.
-  - Kept volumes are listed for the owner: `compute.listCloudVolumes`, the "Kept /home data" section of the VMs page, and `cocalc vm volume cloud list`.
+  - Kept volumes are listed for the owner, with the date each is deleted on: `compute.listCloudVolumes`, the "Kept /home data" section of the VMs page, and `cocalc vm volume cloud list`.
+  - **Expiry:** a kept volume is kept for 180 days (`expires_at`, set in the deletion's transaction, `kept_by='owner'`).
   - The owner can delete a kept volume later: `compute.deleteCloudVolume` (owner only, fresh auth; agents can't), the Delete button in that section, or `cocalc vm volume cloud delete <id> --confirm <id>`. This uses the same crypto-shred and cleanup, with `delete_reason='volume-delete'`.
   - Attaching a kept volume to a new VM is NOT BUILT.
-- **VMs deleted by the system** (an expired lease, or billing deprovisioning) don't ask. Their volumes are kept and listed for the owner, as above.
+- **VMs deleted by the system** (an expired lease, or billing deprovisioning) don't ask. Their volumes are kept and listed for the owner, as above, for **30 days** (`expires_at` set when the volume is detached, `kept_by='system'`).
+
+**Kept-volume expiry** (`server/compute/cloud-home/expiry.ts`, run by the cleanup sweep):
+
+- **Notices:** the owner is notified 7 days and 1 day before `expires_at`, through the compute notifications ("Kept /home data is deleted in N days", with the date and how to renew). Each notice is sent once per expiry (`expiry_notified_days`); a failed delivery is retried. Audit: `cloud_home_volume_expiry_notified`.
+- **Renew** (owner only, fresh auth; agents can't): `compute.renewCloudVolume`, the Renew button in "Kept /home data", or `cocalc vm volume cloud renew <id>`. The expiry moves to the full period from the renewal (180 days for a volume the owner kept, 30 for one kept after a system deletion), never earlier than it was, and the notices start over. Audit: `cloud_home_volume_renewed` (old and new expiry).
+- **At expiry:** the volume is crypto-shredded and cleaned up exactly like a deleted one, with `delete_reason='expired'` and the audit event `cloud_home_volume_deleted` (reason `expired`, actor `system`). A renewal committed before the shred wins (the shred re-checks `expires_at` on the locked row).
 
 **Cleanup** (the rows are the durable queue; a worker sweep runs every minute):
 
@@ -225,14 +241,17 @@ Built in `server/compute/cloud-home/deletion.ts`.
 
 ## Audit
 
-**Logged today** (the hub's application log, through `getLogger`; never a secret, password or session token):
+**Durable audit** (`server/compute/cloud-home/audit.ts`): rows in `compute_resource_events` with `resource_kind='cloud_volume'` and `resource_id` = the volume id. Ids, counts and fixed classes only: never a secret, password, session token, access key id, or sb-cloud's text.
 
-- every credential mint, failed mint and retirement (`server/compute/cloud-home/credentials.ts`), with its `credential_id`, the access key id, parent key id, bucket, volume, role, VM, prefixes, permission, reason and expiry;
-- the outcome of every restore, save before stop and periodic save, per VM and volume (`server/compute/cloud-home/lifecycle.ts`), and failures of the save sweep;
-- in the VM's compute event log: `cloud_home_discard_requested`, `cloud_home_unsaved_discarded` and `cloud_home_unsaved_lost` (see Stop);
-- in `compute_resource_events` with `resource_kind='cloud_volume'` (ids only): `cloud_home_volume_deleted` (the crypto-shred, with its reason), `cloud_home_volume_kept` and `cloud_home_volume_purged` (see Deletion).
+- **Credentials** (`credentials.ts`): `cloud_home_credential_minted`, `cloud_home_credential_mint_failed` and `cloud_home_credential_retired`, each with the VM id, role, reason, permission, `credential_id` (sha256 of the session token, first 16 hex) and expiry. A mint whose audit row can't be written is not used (the start or save fails; the credential expires unused). A retirement whose row can't be written is logged at error level.
+- **Restores and saves** (`run.ts`), per volume: `cloud_home_restored`, `cloud_home_restore_failed`, `cloud_home_saved` and `cloud_home_save_failed`, with the VM id, instance, role, trigger (`restore`, `refresh` for periodic and "Save now" saves, `stop` for the final save), HEAD generation, duration and bytes added, or the failure's class (`stale`, `head-problem`, `error`, ...). Restores and final saves are always recorded; periodic saves are sampled to at most one event per volume and action per 15 minutes (at most 96 a day each).
+- **Deletion:** `cloud_home_volume_deleted` (the crypto-shred, with its reason: `vm-delete`, `volume-delete`, `account-delete` or `expired`), `cloud_home_volume_kept`, `cloud_home_volume_purged`, `cloud_home_volume_renewed` and `cloud_home_volume_expiry_notified` (see Deletion).
+- **Retention:** `cloud_home_retention_run` and `cloud_home_retention_failed` (see Retention policy).
+- In the VM's compute event log: `cloud_home_discard_requested`, `cloud_home_unsaved_discarded` and `cloud_home_unsaved_lost` (see Stop).
 
-**NOT BUILT (open item):** a durable, append-only audit store for these events, with a stated retention of at least 1 year (or a documented log pipeline that provides the same). Until then the application log is the only record, kept only as long as the host's logs are.
+**Retention of the audit:** `compute_resource_events` rows with `resource_kind='cloud_volume'` are kept for **at least 1 year**. Nothing prunes `compute_resource_events` today (it has no `expire` column, so the generic expiry sweep skips it, and no job deletes from it); any retention job added later must keep these rows for at least a year. Database backups follow the bay's backup retention.
+
+**Also logged** (the hub's application log, through `getLogger`; never a secret, password or session token): every credential event with the access key id, parent key id, bucket and prefixes too, the outcome of every restore and save per VM, and failures of the save sweep. The log is kept only as long as the host's logs are; the rows above are the record.
 
 ## Data location
 
@@ -243,9 +262,9 @@ Built in `server/compute/cloud-home/deletion.ts`.
 
 ## Billing
 
-- Stored bytes, from each push's summary, times the R2 rate, billed like volumes today: the VM's funding source, course funding included.
+- Stored bytes (`stored_bytes`: the repository size the hub measures in its daily retention run, history included) times the R2 rate, billed like volumes today: the VM's funding source, course funding included. Billing on it is not built yet.
 - No egress charges.
-- History overhead counts too, under the retention policy (gpu3).
+- History overhead counts too, under the retention policy (gpu3): `repository_bytes` includes it.
 
 ## UI
 
