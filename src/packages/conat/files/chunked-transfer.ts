@@ -21,8 +21,9 @@ Bounds are enforced by the server, never only by the client:
 - each process allows only a few chunk operations at once per project and per
   caller; over that, a call fails fast with a retryable EBUSY error (no
   queueing), so a client cannot pile up buffered chunks on the host;
-- a chunk operation that does not settle in time fails (ETIMEDOUT) and frees
-  its slots, so a hung disk cannot hold the limit forever.
+- a chunk operation that does not settle in time fails the call with a
+  retryable ETIMEDOUT, but keeps its slots until it actually settles, so a
+  hung disk shows up as EBUSY instead of growing in-flight work.
 */
 
 import { ConatError } from "@cocalc/conat/util";
@@ -54,8 +55,9 @@ export const FILE_CHUNK_MAX_CONCURRENT_PER_PROJECT_READ_ONLY = 2;
 // account or key.
 export const FILE_CHUNK_MAX_CONCURRENT_PER_CALLER = 2;
 
-// Longest a chunk operation may hold its slots: ranged reads and chunk
-// writes, and whole-file hashes (which read the whole file).
+// How long a caller waits for a chunk operation before it gets a retryable
+// ETIMEDOUT: ranged reads and chunk writes, and whole-file hashes (which read
+// the whole file).  The operation keeps its slots until it settles.
 export const FILE_CHUNK_OP_TIMEOUT_MS = 60_000;
 export const FILE_HASH_TIMEOUT_MS = 30 * 60_000;
 

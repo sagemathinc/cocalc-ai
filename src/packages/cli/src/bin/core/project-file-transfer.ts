@@ -282,6 +282,8 @@ export function createFileTransfer<Ctx>({
       for (;;) {
         if (signal?.aborted) throw abortedError();
         const fs = await current();
+        // resolving the connection may take a while: recheck right before the op
+        if (signal?.aborted) throw abortedError();
         try {
           return await op(fs);
         } catch (err) {
@@ -424,8 +426,10 @@ export function createFileTransfer<Ctx>({
         if (typeof fs.rename !== "function") {
           throw new Error("project filesystem does not support rename");
         }
+        // after any resolver wait or retry backoff, never rename once aborted
+        if (signal?.aborted) throw abortedError();
         await fs.rename(partial, dest);
-      });
+      }, signal);
       renamed = true;
       return {
         project_id: project.project_id,
@@ -481,6 +485,7 @@ export function createFileTransfer<Ctx>({
       if (typeof fs.writeFile !== "function") {
         throw new Error("project filesystem does not support writeFile");
       }
+      if (signal?.aborted) throw abortedError();
       await fs.writeFile(dest, data);
     }, signal);
     return {

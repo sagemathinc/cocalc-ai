@@ -38,6 +38,8 @@ function fakeProject({ readOnly = false }: { readOnly?: boolean } = {}) {
   const hooks: {
     beforeWriteChunk?: (n: number) => void;
     beforeReadRange?: (n: number) => void;
+    // runs before a rename is applied (and recorded); may throw to refuse it
+    beforeRename?: () => void;
     sha256?: (path: string) => { sha256: string; size: number } | undefined;
   } = {};
   let writeChunks = 0;
@@ -86,6 +88,7 @@ function fakeProject({ readOnly = false }: { readOnly?: boolean } = {}) {
         files.delete(path);
       },
       rename: async (from: string, to: string) => {
+        hooks.beforeRename?.();
         calls.push(`rename:${from}:${to}`);
         const f = files.get(from);
         if (!f) throw errnoError("ENOENT");
@@ -130,6 +133,8 @@ function fakeProject({ readOnly = false }: { readOnly?: boolean } = {}) {
 function createOps({
   maxInFlight,
   openLocal,
+  onResolve,
+  onSleep,
   projects = { own: fakeProject() } as Record<
     string,
     ReturnType<typeof fakeProject>
@@ -138,11 +143,16 @@ function createOps({
   maxInFlight?: number;
   projects?: Record<string, ReturnType<typeof fakeProject>>;
   openLocal?: FileTransferOptions["openLocal"];
+  // called with the 1-based resolve count, before each resolve completes
+  onResolve?: (n: number) => void;
+  // called at each retry backoff
+  onSleep?: () => void;
 } = {}) {
   const resolver = { calls: 0, failFrom: Infinity, error: "revoked" };
   const ops = createProjectFileOps<object>({
     resolveProjectFilesystem: async (_ctx, projectIdentifier = "own") => {
       resolver.calls += 1;
+      onResolve?.(resolver.calls);
       if (resolver.calls >= resolver.failFrom) {
         throw new Error(resolver.error);
       }
@@ -167,7 +177,9 @@ function createOps({
       chunkBytes: CHUNK,
       maxInFlight,
       retryBaseDelayMs: 1,
-      sleep: async () => {},
+      sleep: async () => {
+        onSleep?.();
+      },
       openLocal,
     },
   });
@@ -808,6 +820,67 @@ test("a cancellation during the last step never replaces dest", async () => {
         }),
         /aborted/,
       );
+      assert.deepEqual(own.files.get("dest"), Buffer.from("old"));
+      assert.deepEqual(partials(own.files), []);
+      assert.ok(!own.calls.some((c) => c.startsWith("rename:")));
+    }
+  });
+});
+
+test("a put aborted after the hash, or during a rename retry, never renames", async () => {
+  await withLocalDir(async (dir) => {
+    await writeFile(join(dir, "src"), randomBytes(CHUNK * 2));
+    // (1) abort while the connection for the rename is being resolved
+    {
+      const controller = new AbortController();
+      let hashed = false;
+      const { ops, projects } = createOps({
+        onResolve: () => {
+          if (hashed) controller.abort();
+        },
+      });
+      const own = projects.own;
+      own.files.set("dest", Buffer.from("old"));
+      own.hooks.sha256 = () => {
+        hashed = true;
+        return undefined;
+      };
+      await assert.rejects(
+        ops.projectFilePutFileData({
+          ctx: {},
+          src: join(dir, "src"),
+          dest: "dest",
+          parents: false,
+          signal: controller.signal,
+        }),
+        /aborted/,
+      );
+      assert.deepEqual(own.files.get("dest"), Buffer.from("old"));
+      assert.deepEqual(partials(own.files), []);
+      assert.ok(!own.calls.some((c) => c.startsWith("rename:")));
+    }
+    // (2) the rename is refused as busy, and the abort comes during the backoff
+    {
+      const controller = new AbortController();
+      const { ops, projects } = createOps({
+        onSleep: () => controller.abort(),
+      });
+      const own = projects.own;
+      own.files.set("dest", Buffer.from("old"));
+      own.hooks.beforeRename = () => {
+        throw errnoError("EBUSY", "file transfer busy");
+      };
+      await assert.rejects(
+        ops.projectFilePutFileData({
+          ctx: {},
+          src: join(dir, "src"),
+          dest: "dest",
+          parents: false,
+          signal: controller.signal,
+        }),
+        /aborted/,
+      );
+      own.hooks.beforeRename = undefined;
       assert.deepEqual(own.files.get("dest"), Buffer.from("old"));
       assert.deepEqual(partials(own.files), []);
       assert.ok(!own.calls.some((c) => c.startsWith("rename:")));
