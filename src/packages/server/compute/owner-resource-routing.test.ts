@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import {
   computeOwnerResourcesOnBay,
   listComputeOwnerCloudVolumes,
+  listComputeOwnerCloudVolumesByBay,
   listComputeOwnerResources,
   listComputeProjectResources,
   routeComputeOwnerRead,
@@ -228,6 +229,22 @@ describe("cloud /home volumes", () => {
     mockRemote.mockRejectedValue(Error("bay unavailable"));
     await expect(listComputeOwnerCloudVolumes(owner)).rejects.toThrow(
       "bay unavailable",
+    );
+  });
+
+  it("by bay: the reachable bays' volumes, and which bays were unavailable", async () => {
+    const local = cloudVolume("home", "2026-12-01T00:00:00Z");
+    mockLocal.mockResolvedValue([local]);
+    mockRemote.mockRejectedValue(Error("bay unavailable"));
+    const listed = await listComputeOwnerCloudVolumesByBay(owner);
+    expect(listed.volumes.map((v) => v.id)).toEqual([local.id]);
+    expect(listed.unavailable).toEqual([
+      { bay_id: "resource", error: "bay unavailable" },
+    ]);
+    // a contradictory answer still fails the whole list
+    mockRemote.mockResolvedValue({ kind: "volume", resources: [] });
+    await expect(listComputeOwnerCloudVolumesByBay(owner)).rejects.toThrow(
+      /response/,
     );
   });
 });

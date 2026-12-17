@@ -152,26 +152,43 @@ async function computeResourceBays(): Promise<string[]> {
   return bays;
 }
 
-/** The owner's cloud /home volumes without a live VM, from every bay: each
- * bay reports only the volumes it owns, and is the authority for them. */
-export async function listComputeOwnerCloudVolumes(
+/** The owner's cloud /home volumes without a live VM, from every bay that
+ * answered: each bay reports only the volumes it owns, and is the
+ * authority for them. A bay that can't be reached is listed in
+ * `unavailable` (its volumes are missing from `volumes`, never taken as
+ * none); a contradictory answer, or this bay's own failure, throws. */
+export async function listComputeOwnerCloudVolumesByBay(
   account_id: string,
-): Promise<ComputeOwnerCloudVolume[]> {
+): Promise<{
+  volumes: ComputeOwnerCloudVolume[];
+  unavailable: { bay_id: string; error: string }[];
+}> {
   fundingId(account_id, "Account");
   const local = getConfiguredBayId();
   const request = { account_id, kind: "cloud_volume" as const };
   const seen = new Set<string>();
+  const unavailable: { bay_id: string; error: string }[] = [];
   const responses = await mapParallelLimit(
     await computeResourceBays(),
     async (bay) => {
-      const response =
-        bay === local
-          ? await computeOwnerResourcesOnBay(request)
-          : await createInterBayAccountLocalClient({
-              client: getInterBayFabricClient(),
-              dest_bay: bay,
-              timeout: 5_000,
-            }).computeOwnerResources(request);
+      let response;
+      if (bay === local) {
+        response = await computeOwnerResourcesOnBay(request);
+      } else {
+        try {
+          response = await createInterBayAccountLocalClient({
+            client: getInterBayFabricClient(),
+            dest_bay: bay,
+            timeout: 5_000,
+          }).computeOwnerResources(request);
+        } catch (err) {
+          unavailable.push({
+            bay_id: bay,
+            error: `${(err as Error)?.message ?? err}`.slice(0, 300),
+          });
+          return [];
+        }
+      }
       if (
         response.kind !== "cloud_volume" ||
         !Array.isArray(response.resources) ||
@@ -201,9 +218,23 @@ export async function listComputeOwnerCloudVolumes(
     const t = v.detached_at ?? v.delete_requested_at ?? v.created_at;
     return t ? new Date(t).valueOf() || 0 : 0;
   };
-  return responses
-    .flat()
-    .sort((a, b) => time(b) - time(a) || a.id.localeCompare(b.id));
+  return {
+    volumes: responses
+      .flat()
+      .sort((a, b) => time(b) - time(a) || a.id.localeCompare(b.id)),
+    unavailable: unavailable.sort((a, b) => a.bay_id.localeCompare(b.bay_id)),
+  };
+}
+
+/** Like listComputeOwnerCloudVolumesByBay, but all or nothing: a bay that
+ * can't be reached throws (never turned into an empty list). */
+export async function listComputeOwnerCloudVolumes(
+  account_id: string,
+): Promise<ComputeOwnerCloudVolume[]> {
+  const { volumes, unavailable } =
+    await listComputeOwnerCloudVolumesByBay(account_id);
+  if (unavailable.length) throw Error(unavailable[0].error);
+  return volumes;
 }
 
 async function collectComputeResources(

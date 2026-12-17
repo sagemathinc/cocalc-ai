@@ -53,7 +53,12 @@ jest.mock("./owner-resource-routing", () => ({
   ...jest.requireActual("./owner-resource-routing"),
   routeComputeOwnerRead: () => true,
   listComputeOwnerResources: (r) => mockResources(r),
-  listComputeOwnerCloudVolumes: (r) => mockCloudVolumes(r),
+  listComputeOwnerCloudVolumesByBay: async (r) => {
+    const listed = await mockCloudVolumes(r);
+    return Array.isArray(listed)
+      ? { volumes: listed, unavailable: [] }
+      : listed;
+  },
   withLocalComputeResource: (fn) => fn(),
 }));
 jest.mock("@cocalc/server/conat/api/compute", () => ({
@@ -288,6 +293,28 @@ describe("cloud /home volumes", () => {
       ).resolves.toBe(false);
     }
     expect(mockMutate).not.toHaveBeenCalled();
+  });
+
+  it("an unreachable bay matters only when the volume isn't found elsewhere", async () => {
+    const v = volume("resource");
+    mockCloudVolumes.mockResolvedValue({
+      volumes: [v],
+      unavailable: [{ bay_id: "other", error: "timeout" }],
+    });
+    mockMutate.mockResolvedValue({ ...v, value: [] });
+    await routeCloudVolumeMutation("renewCloudVolume", {
+      account_id,
+      id: v.id,
+      idempotency_key: randomUUID(),
+    });
+    expect(mockMutate).toHaveBeenCalled();
+    await expect(
+      routeCloudVolumeMutation("renewCloudVolume", {
+        account_id,
+        id: randomUUID(),
+        idempotency_key: randomUUID(),
+      }),
+    ).rejects.toThrow(/Bay other can't be reached/);
   });
 
   it("rejects an answer from a bay that isn't the volume's", async () => {

@@ -25,7 +25,7 @@ import { resolveFreshAuthSessionHash } from "@cocalc/server/conat/socketio/fresh
 import { requireDangerousSessionAuth } from "@cocalc/server/conat/api/dangerous-session-auth";
 import {
   routeComputeOwnerRead,
-  listComputeOwnerCloudVolumes,
+  listComputeOwnerCloudVolumesByBay,
   listComputeOwnerResources,
   selectOwnedComputeResource,
   withLocalComputeResource,
@@ -296,9 +296,14 @@ export async function routeCloudVolumeMutation(
   const account_home_bay = await home(account_id);
   if (account_home_bay !== getConfiguredBayId())
     throw Error("Compute account home changed; refresh and retry.");
-  const volume = (await listComputeOwnerCloudVolumes(account_id)).find(
-    (v) => v.id === id,
-  );
+  // (a bay that can't be reached matters only if the volume isn't found)
+  const listed = await listComputeOwnerCloudVolumesByBay(account_id);
+  const volume = listed.volumes.find((v) => v.id === id);
+  if (!volume && listed.unavailable.length) {
+    throw Error(
+      `Bay ${listed.unavailable[0].bay_id} can't be reached to find this volume; retry later.`,
+    );
+  }
   if (!volume || volume.owning_bay_id === getConfiguredBayId()) return false;
   const result = await client(volume.owning_bay_id).computeOwnerMutate({
     method,
