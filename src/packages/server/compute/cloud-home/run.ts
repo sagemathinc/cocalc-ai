@@ -45,6 +45,7 @@ import {
 } from "./vm-secrets";
 import {
   cloudVolumePushAllowed,
+  cloudVolumeRetentionRunning,
   ensureCloudVolume,
   getCloudVolumePassword,
   getVmCloudVolume,
@@ -638,6 +639,15 @@ async function pushCloudVolumeOnce(
     return failure(
       "not-restored",
       "this VM instance hasn't restored the volume, so it must not save it",
+    );
+  }
+  // A hub retention run holds the volume (the VM started while it ran):
+  // the push would lose its HEAD CAS to the prune (sagebrush-agent #1183),
+  // so the save waits for the run and is retried (not recorded as a failure).
+  if (await cloudVolumeRetentionRunning(volume.id)) {
+    return failure(
+      "error",
+      "the hub's cleanup of old saves is running on this volume; the save is retried after it",
     );
   }
   // the whole save as the user waits for it: credentials, scrub and push

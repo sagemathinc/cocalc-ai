@@ -210,6 +210,10 @@ Table({
       type: "timestamp",
       desc: "When the hub's next retention run (sb-cloud forget --prune) of this volume may start (daily after a success; sooner after a retriable failure).",
     },
+    retention_running_until: {
+      type: "timestamp",
+      desc: "While set and in the future, a hub retention run holds this volume: the VM's saves wait (sb-cloud's push would lose its HEAD CAS to the prune, sagebrush-agent #1183). Cleared after the run; expires if the hub dies.",
+    },
     retention_last_at: {
       type: "timestamp",
       desc: "When the last retention run succeeded.",

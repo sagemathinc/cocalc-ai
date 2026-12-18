@@ -170,6 +170,7 @@ describePostgres(
         save_done_seq bigint, save_done_ok boolean, detached_from_vm_id uuid,
         detached_at timestamp, stored_bytes bigint,
         stored_bytes_at timestamp, retention_next_at timestamp,
+        retention_running_until timestamp,
         retention_last_at timestamp, retention_error text,
         retention_blocked varchar(32));
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
@@ -181,7 +182,7 @@ describePostgres(
       CREATE TABLE compute_cloud_home_keys(name varchar(64) PRIMARY KEY,
         key_encrypted text, created_at timestamp);
       CREATE TABLE compute_vms(id uuid PRIMARY KEY,
-        desired_state text DEFAULT 'running', metadata jsonb DEFAULT '{}',
+        state text DEFAULT 'ready', desired_state text DEFAULT 'running', metadata jsonb DEFAULT '{}',
         instance_generation bigint DEFAULT 1, deleted_at timestamp,
         owner_account_id uuid);
       CREATE TABLE accounts(account_id uuid PRIMARY KEY, deleted boolean);
@@ -228,14 +229,21 @@ describePostgres(
       });
     }
 
+    /** a ready volume of a stopped VM (no push can be in flight) */
     async function readyVolume(role: "home" | "ckpt" = "home") {
       const v = await newVolume(role);
       await pool.query(
         "UPDATE compute_cloud_volumes SET state='ready', head_generation=3 WHERE id=$1",
         [v.id],
       );
+      await setVm(v.vm_id!, "stopped", "stopped");
       return v;
     }
+    const setVm = async (id: string, state: string, desired: string) =>
+      await pool.query(
+        "UPDATE compute_vms SET state=$2, desired_state=$3 WHERE id=$1",
+        [id, state, desired],
+      );
     const row = async (id: string) =>
       (
         await pool.query("SELECT * FROM compute_cloud_volumes WHERE id=$1", [
@@ -250,6 +258,66 @@ describePostgres(
           [id],
         )
       ).rows;
+
+    test("no prune while a push may be in flight (#1183 interim): a running, starting or stopping VM's volume is skipped; a stopped, deleted or detached one runs", async () => {
+      const v = await readyVolume();
+      for (const [state, desired] of [
+        ["ready", "running"], // running
+        ["starting", "running"],
+        ["stopped", "running"], // a start requested
+        ["ready", "stopped"], // stopping: the final save may run
+      ]) {
+        await setVm(v.vm_id!, state, desired);
+        expect(await runCloudVolumeRetention(deps())).toEqual({
+          outcomes: [],
+        });
+        expect(mints).toEqual([]);
+        expect(existsSync(join(dir, "run.log"))).toBe(false);
+      }
+      await setVm(v.vm_id!, "stopped", "stopped");
+      expect((await runCloudVolumeRetention(deps())).outcomes).toEqual([
+        { id: v.id, kind: "ok", repository_bytes: 123456789 },
+      ]);
+      // detached (kept): runs
+      const k = await readyVolume();
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET vm_id=NULL, detached_from_vm_id=$2 WHERE id=$1",
+        [k.id, k.vm_id],
+      );
+      await setVm(k.vm_id!, "ready", "running");
+      expect((await runCloudVolumeRetention(deps())).outcomes).toEqual([
+        { id: k.id, kind: "ok", repository_bytes: 123456789 },
+      ]);
+    });
+
+    test("a VM that starts after the claim: no run (checked again right before it)", async () => {
+      const v = await readyVolume();
+      const d = deps();
+      const mint = d.mint!;
+      // (the VM starts while the run's credential is minted; meanwhile the
+      //  run holds the volume, so the VM's saves wait)
+      let held: any;
+      d.mint = (async (opts: any) => {
+        await setVm(v.vm_id!, "stopped", "running");
+        held = (await row(v.id)).retention_running_until;
+        return await (mint as any)(opts);
+      }) as any;
+      expect(await runCloudVolumeRetention(d)).toEqual({ outcomes: [] });
+      expect(held.valueOf()).toBeGreaterThan(Date.now());
+      // released after the run
+      expect((await row(v.id)).retention_running_until).toBeNull();
+      expect(mints.length).toBe(1);
+      expect(existsSync(join(dir, "run.log"))).toBe(false);
+      // (after it stops again, and once the claim has expired, it runs)
+      await setVm(v.vm_id!, "stopped", "stopped");
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET retention_next_at=NULL WHERE id=$1",
+        [v.id],
+      );
+      expect((await runCloudVolumeRetention(deps())).outcomes).toEqual([
+        { id: v.id, kind: "ok", repository_bytes: 123456789 },
+      ]);
+    });
 
     test("a run: argv, environment and secret files, then stored_bytes", async () => {
       const v = await readyVolume("ckpt");

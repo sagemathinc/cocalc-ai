@@ -29,6 +29,14 @@
 //   history-orphaned (HEAD no longer reaches most of the history) stops
 //   retention for that volume until an operator clears retention_blocked;
 //   --allow-orphaned-history is never passed.
+// - Only while no push can be in flight (sagebrush-agent #1183, interim
+//   rule): the volume is detached, its VM deleted, or its VM stopped and
+//   meant to stay stopped; checked at the claim and again before each phase.
+//   The claim also sets retention_running_until, cleared after the run: a
+//   VM that starts meanwhile doesn't save the volume until then (run.ts).
+//   (A prune updates HEAD's index list by CAS, so a push waiting to move
+//   HEAD then loses its CAS: a safe but failed save. Until sb-cloud retries
+//   that CAS, a running VM's volume isn't pruned.)
 // - Behind the site setting managed_vm_home_retention_enabled (off by
 //   default), and skipped, with a logged notice, while the pinned binary
 //   has no `forget` (sagebrush-agent #1131).
@@ -55,6 +63,16 @@ import { sbCloudCredsFile } from "./vm-secrets";
 import { getCloudVolumePassword } from "./volumes";
 
 const logger = getLogger("server:compute:cloud-home:retention");
+
+/** SQL on the volume `v`: no server can push to it now, so no push is in
+ * flight (the interim rule until sagebrush-agent #1183): detached, its VM
+ * deleted, or its VM stopped and meant to stay stopped. */
+export const NO_PUSH_IN_FLIGHT_SQL = `(v.vm_id IS NULL OR EXISTS (
+    SELECT 1 FROM compute_vms vm
+     WHERE vm.id=v.vm_id
+       AND (vm.deleted_at IS NOT NULL
+            OR (vm.state='stopped'
+                AND vm.desired_state IN ('stopped', 'deleted')))))`;
 
 /** a successful run: the next one a day later */
 export const RETENTION_INTERVAL_MS = 24 * 60 * 60_000;
@@ -421,10 +439,24 @@ export async function runCloudVolumeRetention(
   for (let i = 0; i < deps.limit; i++) {
     const volume = await claimNextRetention();
     if (!volume) break;
-    const outcome = await retainOne(volume, { deps, config, binary, hubKey });
-    if (outcome == null) continue; // shredded or being deleted meanwhile
-    await recordRetentionOutcome(volume, outcome);
-    outcomes.push({ id: volume.id, ...outcome });
+    try {
+      const outcome = await retainOne(volume, {
+        deps,
+        config,
+        binary,
+        hubKey,
+      });
+      // (null: shredded, being deleted, or its VM started meanwhile)
+      if (outcome == null) continue;
+      await recordRetentionOutcome(volume, outcome);
+      outcomes.push({ id: volume.id, ...outcome });
+    } finally {
+      // the VM's saves may run again (see pushCloudVolume)
+      await getPool().query(
+        "UPDATE compute_cloud_volumes SET retention_running_until=NULL WHERE id=$1",
+        [volume.id],
+      );
+    }
   }
   return { outcomes };
 }
@@ -432,13 +464,15 @@ export async function runCloudVolumeRetention(
 async function claimNextRetention(): Promise<RetentionVolume | undefined> {
   const { rows } = await getPool().query<RetentionVolume>(
     `UPDATE compute_cloud_volumes
-        SET retention_next_at=NOW() + ($1::int * interval '1 millisecond')
+        SET retention_next_at=NOW() + ($1::int * interval '1 millisecond'),
+            retention_running_until=NOW() + ($1::int * interval '1 millisecond')
       WHERE id IN (
-        SELECT id FROM compute_cloud_volumes
-         WHERE state='ready' AND password_encrypted IS NOT NULL
-           AND head_generation IS NOT NULL AND retention_blocked IS NULL
-           AND COALESCE(retention_next_at, 'epoch') <= NOW()
-         ORDER BY retention_next_at NULLS FIRST
+        SELECT v.id FROM compute_cloud_volumes v
+         WHERE v.state='ready' AND v.password_encrypted IS NOT NULL
+           AND v.head_generation IS NOT NULL AND v.retention_blocked IS NULL
+           AND COALESCE(v.retention_next_at, 'epoch') <= NOW()
+           AND ${NO_PUSH_IN_FLIGHT_SQL}
+         ORDER BY v.retention_next_at NULLS FIRST
          LIMIT 1 FOR UPDATE SKIP LOCKED)
       RETURNING id, role, bucket, owning_bay_id,
                 COALESCE(vm_id, detached_from_vm_id) AS vm_id`,
@@ -447,11 +481,14 @@ async function claimNextRetention(): Promise<RetentionVolume | undefined> {
   return rows[0];
 }
 
-/** The volume may still be touched: not shredded, not being deleted. */
+/** The volume may still be touched: not shredded, not being deleted, and
+ * no push can be in flight (a VM that started since the claim: skipped,
+ * retried after it stops). */
 async function volumeStillLive(id: string): Promise<boolean> {
   const { rows } = await getPool().query(
-    `SELECT 1 FROM compute_cloud_volumes
-      WHERE id=$1 AND state='ready' AND password_encrypted IS NOT NULL`,
+    `SELECT 1 FROM compute_cloud_volumes v
+      WHERE v.id=$1 AND v.state='ready' AND v.password_encrypted IS NOT NULL
+        AND ${NO_PUSH_IN_FLIGHT_SQL}`,
     [id],
   );
   return rows.length > 0;
@@ -479,7 +516,7 @@ async function retainOne(
   let creds: MintedCloudHomeCredentials | undefined;
   const vm_id = volume.vm_id ?? "";
   try {
-    // a shred (or deletion) since the claim: no credential is minted
+    // a shred (or deletion) or a VM start since the claim: no credential
     if (!(await volumeStillLive(volume.id))) return null;
     // a new directory, mode 0700, owned by the hub's user, on tmpfs
     dir = await makeHubRunDir("retention");

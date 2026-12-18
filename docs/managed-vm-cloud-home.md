@@ -289,11 +289,11 @@ Each of these is a gate; the launch health check "Managed VM cloud /home" (Admin
 
 Per volume role (William, Dec 18 2026: "Yes, let's do this. Let's just be very clear about what problem we're solving."; policy owner gpu3):
 
-| Role   | Kept snapshots                                                                   |
-| ------ | -------------------------------------------------------------------------------- |
-| `home` | the last 3 complete saves, HEAD included; nothing hourly, daily or weekly        |
-| `ckpt` | the last 3 saves, plus 1 per day for 2 days                                      |
-| `base` | the last 3 saves, plus every snapshot named under `bases/`                       |
+| Role   | Kept snapshots                                                            |
+| ------ | ------------------------------------------------------------------------- |
+| `home` | the last 3 complete saves, HEAD included; nothing hourly, daily or weekly |
+| `ckpt` | the last 3 saves, plus 1 per day for 2 days                               |
+| `base` | the last 3 saves, plus every snapshot named under `bases/`                |
 
 A snapshot outside these is forgotten; data that no kept snapshot references is then pruned, after prune's own 48 h grace for unreferenced objects.
 
@@ -302,6 +302,7 @@ A snapshot outside these is forgotten; data that no kept snapshot references is 
 - **Last N is not a time bound:** an idle volume keeps its last 3 saves however old. With daily pruning and the 48 h grace, stored bytes can exceed what 3 saves reference.
 - **The 48 h grace stays,** decoupled from any lock age (the hub passes `--no-lock-age`): it protects a save that is uploading new packs while prune runs.
 - **Readiness gate:** the hub runs retention only with an sb-cloud whose `forget --show-policy home --json` reports exactly this home policy (`v` 2 with exactly its keys, `last` 3, every time-based tier 0, a grace of at least 48 h, `cli_flags` with `--no-lock-age`); any other sb-cloud (an older tiered policy, no `forget`) is refused, never run with its own policy.
+- **No prune while a push may be in flight** (interim rule, Dec 18 2026, gpu3 and cloud-cli, until sagebrush-agent#1183): a prune updates HEAD's index list by CAS, so a push waiting to move HEAD loses its CAS (exit 3: safe, nothing deleted, but the save fails and needs a sync; seen on DEV in rt15). The hub runs retention on a volume only while no server can push to it: detached (kept), its VM deleted, or its VM stopped and meant to stay stopped; checked at the claim and again before minting and before the run. The claim also sets `retention_running_until` (cleared after the run; it expires with the claim if the hub dies), and every save of the volume waits while it is set (`pushCloudVolume` returns a retriable error, runs nothing and records no failure), so a VM that starts during a run can't push into it. (A lost CAS on the VM is `stale` and needs the owner, so this must not be left to chance.) A VM that never stops gets no retention until it does; a stop's final save that waits for a long run counts against the stop's save budget. Once #1183 lands (a push retries a lost CAS when only the index list changed), this rule can be relaxed in a reviewed change.
 - **"Delete all but the current snapshot"** (a user action; owner decision Dec 17, 2026): with only 3 saves kept, its purpose is mostly covered. **NOT BUILT:** it needs `sb-cloud squash` (sagebrush-agent#1131); the lock lifting it once needed is gone.
 - **The hub's scheduled run** (`server/compute/cloud-home/retention.ts`, a worker sweep every 10 minutes): at most once a day per volume in state `ready` with a confirmed save, the hub runs `sb-cloud forget <volume-id> --policy <role> --no-lock-age --prune --apply --json`.
   - **On the hub, never on a VM**, with the hub's own sb-cloud (`<data>/sb-cloud/sb-cloud` or `COCALC_SB_CLOUD_BINARY`), only if its sha256 is the pinned one (see "Installing sb-cloud").
