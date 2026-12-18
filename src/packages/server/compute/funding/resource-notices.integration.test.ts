@@ -221,7 +221,7 @@ it("tells the owner when Nebius stopped a Spot VM for price (#684)", async () =>
 });
 
 it("(control) other stops carry no price reason", async () => {
-  const f = await fixture("stop", "queued");
+  const f = await fixture("stop", "queued", "volume-funding-stop:");
   mockRemote = true;
   mockDeliver.mockImplementation(receiveComputeResourceNotice);
   await deliverComputeResourceNotices();
@@ -230,4 +230,46 @@ it("(control) other stops carry no price reason", async () => {
     .filter((n) => n.resource_id === f.vm);
   expect(delivered).toHaveLength(1);
   expect(delivered[0].reason).toBeUndefined();
+});
+
+// Stop first, never delete first (William, Dec 18 2026): each way CoCalc ends
+// a VM is a stop the owner is told about, with why and how to keep the VM.
+it.each([
+  [
+    "reconcile",
+    "lease-expired-stop:",
+    "lease_expired",
+    "deletion deadline passed",
+  ],
+  ["stop", "billing-stop:", "billing_unpaid", "Add credit, then start it"],
+  ["stop", "course-", "course_funding_ended", "switch it to your own payment"],
+])(
+  "a stop when CoCalc ends a VM (%s %s) tells the owner why and that the VM is kept",
+  async (action, prefix, reason, text) => {
+    const f = await fixture(action, "queued", prefix);
+    mockRemote = true;
+    mockDeliver.mockImplementation(receiveComputeResourceNotice);
+    await deliverComputeResourceNotices();
+    const delivered = mockDeliver.mock.calls
+      .map(([n]) => n)
+      .filter((n) => n.resource_id === f.vm);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatchObject({ action: "stop", reason });
+    const rows = await notices(f.account);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].payload_json.body_markdown).toContain(text);
+    expect(rows[0].payload_json.body_markdown).toContain(
+      "It is kept, not deleted.",
+    );
+  },
+);
+
+it("(control) an ordinary reconcile is not a lifecycle notice", async () => {
+  const f = await fixture("reconcile", "queued", "reconcile:");
+  mockRemote = true;
+  mockDeliver.mockImplementation(receiveComputeResourceNotice);
+  await deliverComputeResourceNotices();
+  expect(
+    mockDeliver.mock.calls.filter(([n]) => n.resource_id === f.vm),
+  ).toHaveLength(0);
 });

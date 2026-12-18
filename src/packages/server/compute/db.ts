@@ -1133,30 +1133,41 @@ export async function renewCurrentComputeWorkLease(): Promise<void> {
   }
 }
 
+/** A VM whose deletion deadline (lease, expires_at) passed is STOPPED with
+ * a final save of its cloud drive, never deleted (William, Dec 18 2026:
+ * stop first, never delete first; Phase 1 deletes nothing automatically).
+ * It stays stopped, with its disk or drive kept and billed to its payer,
+ * until its owner extends or clears the deadline and starts it, or deletes
+ * it. The stop is an ordinary one (reconcile -> stop), on this bay, the
+ * VM's owning bay; the owner is notified (resource-notices.ts). */
 export async function enqueueExpiredComputeVms(limit = 100) {
-  const { rows } = await pool().query<{ id: string }>(
+  const { rows } = await pool().query<{ id: string; expires_at: Date }>(
     `UPDATE compute_vms
-     SET desired_state='deleted', state='deleting', updated_at=NOW(),
-         error='lease expired'
+     SET desired_state='stopped', updated_at=NOW(), error='lease expired'
      WHERE id IN (
        SELECT id FROM compute_vms
        WHERE deleted_at IS NULL AND expires_at IS NOT NULL
-         AND expires_at <= NOW()
+         AND expires_at <= NOW() AND desired_state='running'
          AND ${COMPUTE_VM_V2_SQL}
        ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED
      )
-     RETURNING id`,
+     RETURNING id, expires_at`,
     [limit],
   );
-  for (const { id } of rows) {
+  for (const { id, expires_at } of rows) {
     await enqueueComputeWork({
       resource_id: id,
-      action: "delete",
-      idempotency_key: `expire:${id}`,
+      action: "reconcile",
+      idempotency_key: `${LEASE_EXPIRED_STOP_KEY}${id}:${new Date(expires_at).toISOString()}`,
     });
   }
   return rows.length;
 }
+
+/** The work key prefix of a stop for an expired deletion deadline. */
+export const LEASE_EXPIRED_STOP_KEY = "lease-expired-stop:";
+/** The work key prefix of a stop for unpaid personal funding. */
+export const BILLING_STOP_KEY = "billing-stop:";
 
 export async function enqueueComputeEmergencyStops(limit = 100) {
   const { rows } = await pool().query<{ id: string }>(

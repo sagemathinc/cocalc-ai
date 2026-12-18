@@ -32,6 +32,7 @@ import {
   enqueueComputeReconciliation,
   enqueueComputeEmergencyStops,
   enqueueComputeWork,
+  BILLING_STOP_KEY,
   enqueueExpiredComputeVms,
   finishComputeWork,
   heartbeatComputeWork,
@@ -234,10 +235,7 @@ import {
   getDedicatedHostPolicySnapshotForAccount,
   selectDedicatedHostFundingLane,
 } from "@cocalc/server/project-host/admission";
-import {
-  DEDICATED_HOST_BILLING_DISK_GRACE_HOURS,
-  evaluateDedicatedHostBillingEnforcement,
-} from "@cocalc/server/project-host/spend-enforcement";
+import { evaluateDedicatedHostBillingEnforcement } from "@cocalc/server/project-host/spend-enforcement";
 import {
   appendComputeVolumeEvent,
   detachComputeVolumeFromVm,
@@ -777,37 +775,11 @@ export async function enforceComputeVmFunding() {
       });
       continue;
     }
-    const deprovisionAfter =
-      previous?.deprovision_after ??
-      new Date(
-        now.getTime() + DEDICATED_HOST_BILLING_DISK_GRACE_HOURS * 60 * 60_000,
-      ).toISOString();
-    if (
-      vm.state === "stopped" &&
-      new Date(deprovisionAfter).getTime() <= now.getTime()
-    ) {
-      await updateComputeVm(vm.id, {
-        desired_state: "deleted",
-        state: "deleting",
-        metadata: {
-          ...vm.metadata,
-          billing: {
-            ...vm.metadata.billing,
-            enforcement: {
-              ...decision,
-              state: "deprovision_pending",
-              deprovision_after: deprovisionAfter,
-            },
-          },
-        },
-      });
-      await enqueueComputeWork({
-        resource_id: vm.id,
-        action: "delete",
-        idempotency_key: `billing-delete:${vm.id}:${deprovisionAfter}`,
-      });
-      continue;
-    }
+    // Stop first, never delete first (William, Dec 18 2026): an unpaid VM
+    // is stopped with a final save and kept, its disk or drive billed; it is
+    // never deprovisioned here (Phase 1 deletes nothing automatically; the
+    // cushion rule in Phase 2 decides deletion at $0).
+    const firstDetectedAt = previous?.first_detected_at ?? now.toISOString();
     await updateComputeVm(vm.id, {
       desired_state: "stopped",
       state: vm.state === "stopped" ? "stopped" : "stopping",
@@ -818,12 +790,11 @@ export async function enforceComputeVmFunding() {
           enforcement: {
             ...decision,
             state: "stopped_billing_blocked",
-            first_detected_at: previous?.first_detected_at ?? now.toISOString(),
+            first_detected_at: firstDetectedAt,
             stopped_at:
               vm.state === "stopped"
                 ? (previous?.stopped_at ?? now.toISOString())
                 : previous?.stopped_at,
-            deprovision_after: deprovisionAfter,
           },
         },
       },
@@ -832,7 +803,7 @@ export async function enforceComputeVmFunding() {
       await enqueueComputeWork({
         resource_id: vm.id,
         action: "stop",
-        idempotency_key: `billing-stop:${vm.id}:${deprovisionAfter}`,
+        idempotency_key: `${BILLING_STOP_KEY}${vm.id}:${firstDetectedAt}`,
         payload: stopWorkGenerations(vm),
       });
     }
@@ -2873,9 +2844,28 @@ async function provisionOnce(
   await markReady(starting, runtime);
 }
 
+/** A VM past its deletion deadline (lease) is stopped, never deleted
+ * (stop first, never delete first): its desired state becomes stopped and
+ * the ordinary stop runs. Returns the VM to reconcile from. */
+async function stopExpiredVm(vm: ComputeVmRow): Promise<ComputeVmRow> {
+  if (vm.desired_state === "stopped" || vm.desired_state === "deleted") {
+    return vm;
+  }
+  return (
+    (await updateComputeVm(vm.id, {
+      desired_state: "stopped",
+      error: "lease expired",
+    })) ?? { ...vm, desired_state: "stopped" }
+  );
+}
+
+function leaseExpired(vm: ComputeVmRow): boolean {
+  return !!vm.expires_at && vm.expires_at.valueOf() <= Date.now();
+}
+
 async function start(vm: ComputeVmRow) {
-  if (vm.expires_at && vm.expires_at.valueOf() <= Date.now()) {
-    return await remove(vm);
+  if (leaseExpired(vm)) {
+    return await reconcile(await stopExpiredVm(vm));
   }
   if (vm.desired_state === "stopped") return await reconcile(vm);
   if (incompleteStopAttempts(vm)) {
@@ -4228,12 +4218,11 @@ async function retryIncompleteStop(vm: ComputeVmRow) {
 }
 
 async function reconcile(vm: ComputeVmRow) {
-  if (
-    (vm.expires_at && vm.expires_at.valueOf() <= Date.now()) ||
-    vm.desired_state === "deleted"
-  ) {
+  if (vm.desired_state === "deleted") {
     return await remove(vm);
   }
+  // past its deletion deadline: stopped with a final save, never deleted
+  if (leaseExpired(vm)) vm = await stopExpiredVm(vm);
   const observed = await inspectAndRecordProviderComputeVm(vm);
   if (vm.desired_state === "stopped") {
     if (observed.status === "stopping") return;

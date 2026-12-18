@@ -708,18 +708,16 @@ export async function enqueueCourseFundingDeadlines(): Promise<void> {
     `SELECT * FROM compute_vms
     WHERE owning_bay_id=$1 AND deleted_at IS NULL AND metadata#>'{billing,course_funding,binding}' IS NOT NULL
       AND (metadata#>>'{billing,course_funding,binding,resource_generation}')::integer=instance_generation
+      AND desired_state='running'
       AND ((metadata#>>'{billing,course_funding,binding,storage_delete_at}')::timestamptz<=NOW()
-        OR (desired_state='running' AND (metadata#>>'{billing,course_funding,binding,stop_at}')::timestamptz<=NOW())) LIMIT 100`,
+        OR (metadata#>>'{billing,course_funding,binding,stop_at}')::timestamptz<=NOW()) LIMIT 100`,
     [getConfiguredBayId()],
   );
+  // Stop first, never delete first (William, Dec 18 2026): the end of a
+  // course's funding stops the VM with a final save; it is kept, never
+  // deleted here (Phase 1 deletes nothing automatically).
   for (const vm of rows) {
-    const binding = courseVmBinding(vm);
-    await queueCourseVmEnforcement(
-      vm,
-      Date.now() >= new Date(binding.storage_delete_at).valueOf()
-        ? "delete"
-        : "stop",
-    );
+    await queueCourseVmEnforcement(vm, "stop");
   }
 }
 
@@ -728,16 +726,17 @@ export async function enqueueCourseFundingDeadlines(): Promise<void> {
  */
 export async function enforceCourseVmFunding(
   vm: ComputeVmRow,
-): Promise<"stop" | "delete" | undefined> {
+): Promise<"stop" | undefined> {
   if (
     !vm.metadata?.billing?.course_funding?.binding &&
     Date.now() - vm.created_at.valueOf() < VM_FUNDING_MARGIN_MS
   )
     return;
   const binding = courseVmBinding(vm);
-  if (Date.now() >= new Date(binding.storage_delete_at).valueOf())
-    return "delete";
   if (vm.stopped_at || vm.desired_state === "stopped") return;
+  // past the storage deadline: stopped (with a final save), never deleted
+  if (Date.now() >= new Date(binding.storage_delete_at).valueOf())
+    return "stop";
   try {
     await requireCourseVmService(vm, false, true);
   } catch {

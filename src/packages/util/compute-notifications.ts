@@ -33,6 +33,12 @@ export interface ComputeResourceNotice {
 
 export const COMPUTE_RESOURCE_NOTICE_REASONS = [
   "spot_price_above_max",
+  /** the VM's deletion deadline passed: stopped (with a final save) and kept */
+  "lease_expired",
+  /** its course's funding ended: stopped (with a final save) and kept */
+  "course_funding_ended",
+  /** unpaid (personal funding ran out): stopped (with a final save) and kept */
+  "billing_unpaid",
   /** the final save of /home keeps failing: the VM keeps running */
   "cloud_home_save_failing",
   /** someone else saved /home meanwhile: the owner decides */

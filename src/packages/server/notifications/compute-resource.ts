@@ -70,7 +70,13 @@ export async function receiveComputeResourceNotice(
       const reason =
         notice.reason === "spot_price_above_max"
           ? "Nebius's spot price rose above this Spot VM's price cap, so Nebius stopped it. Start it again when the price is back under the cap, or switch it to Standard (never stopped for price). "
-          : "";
+          : notice.reason === "lease_expired"
+            ? "Its deletion deadline passed, so CoCalc stopped it with a final save of its cloud drive. It is kept, not deleted. To use it again, extend or remove the deadline, then start it. "
+            : notice.reason === "course_funding_ended"
+              ? "Its course funding ended, so CoCalc stopped it with a final save of its cloud drive. It is kept, not deleted. To keep using it, switch it to your own payment, then start it. "
+              : notice.reason === "billing_unpaid"
+                ? "There isn't enough credit to keep it running, so CoCalc stopped it with a final save of its cloud drive. It is kept, not deleted. Add credit, then start it. "
+                : "";
       const cloudHome = cloudHomeNoticeText(notice.reason);
       const detail = cloudHome
         ? cloudHome

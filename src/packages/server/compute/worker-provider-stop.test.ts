@@ -278,3 +278,48 @@ describe("an incomplete provider stop", () => {
     expect(vmRow.error).toBe("something else went wrong");
   });
 });
+
+// Stop first, never delete first (William, Dec 18 2026): a VM whose deletion
+// deadline (lease) passed is stopped by the ordinary stop, never deleted.
+describe("a VM past its deletion deadline", () => {
+  const running = {
+    status: "running",
+    instance: { instance_id: "instance-1", status: "RUNNING", metadata: {} },
+  };
+  const expired = () =>
+    gcpVm({
+      state: "running",
+      desired_state: "running",
+      expires_at: new Date(Date.now() - 60_000),
+    });
+
+  it.each(["reconcile", "start"])(
+    "%s: stopped (the ordinary stop), never deleting",
+    async (action) => {
+      vmRow = expired();
+      inspectProviderComputeVm.mockResolvedValue(running);
+      await expect(work(action)).rejects.toThrow(STOP_REACHED);
+      expect(stopProviderComputeVm).toHaveBeenCalledTimes(1);
+      expect(updateComputeVm).toHaveBeenCalledWith(vmRow.id, {
+        desired_state: "stopped",
+        error: "lease expired",
+      });
+      for (const [, patch] of updateComputeVm.mock.calls as any[]) {
+        expect(patch.desired_state).not.toBe("deleted");
+        expect(patch.state).not.toBe("deleting");
+      }
+      expect(vmRow.desired_state).toBe("stopped");
+    },
+  );
+
+  it("(control) an explicit deletion still deletes", async () => {
+    vmRow = gcpVm({
+      desired_state: "deleted",
+      expires_at: new Date(Date.now() - 60_000),
+    });
+    await expect(work("delete")).rejects.toThrow(STOP_REACHED);
+    expect(updateComputeVm.mock.calls[0][1]).toEqual(
+      expect.objectContaining({ state: "deleting" }),
+    );
+  });
+});

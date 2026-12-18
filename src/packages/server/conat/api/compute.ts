@@ -3275,7 +3275,9 @@ async function requestState(opts: {
       });
   }
   if (vm.expires_at && vm.expires_at.valueOf() <= Date.now()) {
-    throw new Error("compute VM lease has expired");
+    throw new Error(
+      "this VM's deletion deadline has passed, so it was stopped (and kept); extend or remove the deadline, then start it",
+    );
   }
   const selectedRate =
     vm.desired_pricing_model === "spot"
@@ -3685,9 +3687,8 @@ async function setVmTtlLocal(opts: {
   if (vm.desired_state === "deleted" || vm.state === "deleting") {
     throw new Error("cannot change the TTL of a deleting VM");
   }
-  if (vm.expires_at && vm.expires_at.valueOf() <= Date.now()) {
-    throw new Error("cannot change the TTL of an expired VM");
-  }
+  // (an expired VM was stopped and kept, never deleted: its owner may extend
+  //  or clear the deadline, then start it again)
   const hasTtl = Object.prototype.hasOwnProperty.call(opts, "ttl_minutes");
   const hasExtension = opts.extend_minutes != null;
   if (hasTtl === hasExtension) {
@@ -3703,7 +3704,11 @@ async function setVmTtlLocal(opts: {
     if (!vm.expires_at) {
       throw new Error("this VM has no TTL; use ttl_minutes to set one");
     }
-    expiresAt = new Date(vm.expires_at.valueOf() + minutes * 60_000);
+    // (from now when the deadline already passed: an extension always
+    //  gives that many minutes)
+    expiresAt = new Date(
+      Math.max(vm.expires_at.valueOf(), Date.now()) + minutes * 60_000,
+    );
   } else if (opts.ttl_minutes == null) {
     expiresAt = null;
   } else {
@@ -3775,7 +3780,11 @@ async function setVmTtlLocal(opts: {
     require_fresh_auth: true,
   });
 
-  const next = (await updateComputeVm(vm.id, { expires_at: expiresAt }))!;
+  const next = (await updateComputeVm(vm.id, {
+    expires_at: expiresAt,
+    // (the stop for the passed deadline no longer explains the VM's state)
+    ...(vm.error === "lease expired" ? { error: null } : {}),
+  }))!;
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
