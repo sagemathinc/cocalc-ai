@@ -137,19 +137,46 @@ describe("reading a run's result", () => {
   });
 });
 
-test("the home policy must be exactly the last 3 saves, nothing time-based", () => {
+test("the readiness check: exactly v1 of the home policy, the grace, and the flags a run passes", () => {
+  const ok = {
+    v: 1,
+    policy: "home",
+    last: 3,
+    hourly: 0,
+    daily: 0,
+    weekly: 0,
+    monthly: 0,
+    grace_hours: 48,
+    cli_flags: ["--no-lock-age"],
+  };
+  const json = (o: any) => JSON.stringify(o);
+  expect(homePolicyMatches(json(ok))).toBe(true);
+  // (sb-cloud's real output, #1131 0b2d2d1, key order as printed)
   expect(
     homePolicyMatches(
-      '{"last": 3, "hourly": 0, "daily": 0, "weekly": 0, "monthly": 0, "grace_hours": 48}',
+      '{"cli_flags":["--no-lock-age"],"daily":0,"grace_hours":48,"hourly":0,"last":3,"monthly":0,"policy":"home","v":1,"weekly":0}',
     ),
   ).toBe(true);
-  // the older tiered policy, a missing tier, garbage: refused
-  expect(
-    homePolicyMatches(
-      '{"last": 8, "hourly": 24, "daily": 7, "weekly": 4, "monthly": 0}',
-    ),
-  ).toBe(false);
-  expect(homePolicyMatches('{"last": 3}')).toBe(false);
+  expect(homePolicyMatches(json({ ...ok, grace_hours: 72 }))).toBe(true);
+  const { grace_hours: _g, ...noGrace } = ok;
+  const { cli_flags: _f, ...noFlags } = ok;
+  for (const bad of [
+    noGrace, // missing grace
+    { ...ok, grace_hours: 0 }, // zero grace
+    { ...ok, grace_hours: 47 },
+    { ...ok, grace_hours: "48" },
+    { ...ok, yearly: 1 }, // an extra tier: unknown key
+    { ...ok, extra: true },
+    noFlags,
+    { ...ok, cli_flags: [] }, // the run's flag not accepted
+    { ...ok, v: 2 },
+    { ...ok, policy: "ckpt" },
+    { ...ok, last: 8, hourly: 24, daily: 7, weekly: 4 }, // the older tiered policy
+    { ...ok, last: 4 },
+  ]) {
+    expect(homePolicyMatches(json(bad))).toBe(false);
+  }
   expect(homePolicyMatches("not json")).toBe(false);
   expect(homePolicyMatches("")).toBe(false);
+  expect(homePolicyMatches("[]")).toBe(false);
 });

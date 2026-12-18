@@ -15,9 +15,8 @@
 //    the volume any more (detached, its VM deleted or stopped), the hub
 //    removes the R2 prefixes vols/<id>/ and lock/vols/<id>/ with a
 //    credential it mints for just those prefixes from the hub's R2 admin
-//    token. Objects under lock/ can't be deleted until 7 days after each
-//    was created (Object Lock): refused deletes are retried daily until
-//    none is left; then the row is deleted.
+//    token. A refused delete is an error and is retried until none is
+//    left; then the row is deleted.
 //
 // Kept volumes: when a VM is deleted and the owner keeps its /home, the
 // volume is detached (vm_id NULL, detached_from_vm_id set) when the
@@ -495,7 +494,7 @@ export interface OwnerCloudVolume {
   last_save_at: Date | null;
   created_at: Date | null;
   delete_requested_at: Date | null;
-  /** a deleting volume's cleanup is waiting (e.g. the 7-day lock) */
+  /** a deleting volume's cleanup is waiting (e.g. a refused delete, retried) */
   cleanup_error: string | null;
   /** legacy: kept volumes no longer expire (always null) */
   expires_at: Date | null;

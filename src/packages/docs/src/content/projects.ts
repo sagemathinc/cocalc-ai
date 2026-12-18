@@ -545,8 +545,12 @@ directory or use your own backup solution (e.g., Backblaze).
   that is restored.
 - **The last 3 saves:** the drive keeps the last 3 complete saves, so an
   interrupted or broken save never leaves it without a good copy. Older saves are
-  removed automatically. This is not a way to recover deleted or changed files:
-  a change you make is saved like any other, and replaces what was there.
+  removed by a scheduled cleanup once the site enables it (until then, they are
+  kept, and count as stored data). This is not a way to recover deleted or
+  changed files: a change you make is saved like any other, and replaces what was
+  there.
+- **If CoCalc deletes the VM** (an expired lease or an unpaid bill), the drive
+  keeps its last save; changes after it are lost.
 
 ## Where the data is stored
 
@@ -571,12 +575,15 @@ the VM stops. Keep your own copy of anything you can't lose.
 
 When you delete a VM, you choose what happens to its drive:
 
-- **Delete /home:** its key is deleted at once, so the data can't be read any
-  more, also not by CoCalc. The stored data is then removed by a cleanup that
-  runs after the VM's server is gone and its last credential has expired.
+- **Delete /home:** deleting the drive is permanent. You lose access
+  immediately. CoCalc removes its key from the live database and cleans up the
+  stored data afterward; no time is promised for that cleanup.
 - **Keep /home:** the drive stays under **Kept /home data** on the VMs page,
   billed as storage, until you delete it there. It is never deleted
-  automatically.
+  automatically. A kept drive can't be attached to a new VM or downloaded yet.
+  To keep using \`/home/user\` on another machine, stop the VM instead of
+  deleting it: a stopped VM can start again on any machine, provider or region.
+  Copy what you need before deleting.
 
 ## Back up your data
 

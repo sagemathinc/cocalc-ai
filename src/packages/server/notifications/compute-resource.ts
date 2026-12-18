@@ -174,7 +174,7 @@ function keptHomeExpiryText(notice: ComputeResourceNotice): {
   const when = expires.toISOString().slice(0, 10);
   return {
     title: `Kept /home data is deleted in ${days} day${days === 1 ? "" : "s"}: ${notice.resource_name}`,
-    body: `The /home kept from the deleted VM ${notice.resource_name} expires on ${when} (UTC). Then it is deleted: unreadable at once, its stored bytes removed within 7 days. To keep it, renew it under "Kept /home data" on the VMs page (or run \`cocalc vm volume cloud renew ${notice.resource_id}\`): that keeps it ${notice.renew_days} more days from the renewal. Checked ${new Date(notice.observed_at).toISOString()}.`,
+    body: `The /home kept from the deleted VM ${notice.resource_name} expires on ${when} (UTC). Then it is deleted: access ends at once, and its stored data is cleaned up afterward. (Kept /home no longer expires; this notice is only for an expiry set by an earlier version.) To keep it, renew it under "Kept /home data" on the VMs page (or run \`cocalc vm volume cloud renew ${notice.resource_id}\`): that keeps it ${notice.renew_days} more days from the renewal. Checked ${new Date(notice.observed_at).toISOString()}.`,
   };
 }
 

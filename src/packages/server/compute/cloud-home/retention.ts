@@ -134,7 +134,33 @@ export const REQUIRED_HOME_POLICY = {
   monthly: 0,
 } as const;
 
-/** Whether sb-cloud's reported home policy is exactly the required one. */
+/** The least grace for unreferenced objects the hub accepts: it is what
+ * protects a save uploading while prune runs (no R2 lock). */
+export const MIN_PRUNE_GRACE_HOURS = 48;
+
+/** The flags of a retention run (sbCloudForgetArgs) that sb-cloud must
+ * report it accepts. */
+const REQUIRED_CLI_FLAGS = ["--no-lock-age"];
+
+/** The exact keys of `sb-cloud forget --show-policy home --json`, v1
+ * (sagebrush-agent #1131): any other set is refused. */
+const SHOW_POLICY_V1_KEYS = [
+  "v",
+  "policy",
+  "last",
+  "hourly",
+  "daily",
+  "weekly",
+  "monthly",
+  "grace_hours",
+  "cli_flags",
+].sort();
+
+/** Whether sb-cloud's `forget --show-policy home --json` is exactly what a
+ * retention run relies on: v1 with exactly its keys (an unknown key, e.g. a
+ * new tier, is refused), the home preset of exactly the required policy, a
+ * default grace of at least MIN_PRUNE_GRACE_HOURS, and every flag the run
+ * passes. */
 export function homePolicyMatches(stdout: string): boolean {
   let policy: any;
   try {
@@ -142,9 +168,25 @@ export function homePolicyMatches(stdout: string): boolean {
   } catch {
     return false;
   }
-  if (!policy || typeof policy !== "object") return false;
-  return Object.entries(REQUIRED_HOME_POLICY).every(
-    ([k, v]) => policy[k] === v,
+  if (!policy || typeof policy !== "object" || Array.isArray(policy)) {
+    return false;
+  }
+  const keys = Object.keys(policy).sort();
+  if (
+    keys.length !== SHOW_POLICY_V1_KEYS.length ||
+    keys.some((k, i) => k !== SHOW_POLICY_V1_KEYS[i])
+  ) {
+    return false;
+  }
+  return (
+    policy.v === 1 &&
+    policy.policy === "home" &&
+    Object.entries(REQUIRED_HOME_POLICY).every(([k, v]) => policy[k] === v) &&
+    typeof policy.grace_hours === "number" &&
+    Number.isFinite(policy.grace_hours) &&
+    policy.grace_hours >= MIN_PRUNE_GRACE_HOURS &&
+    Array.isArray(policy.cli_flags) &&
+    REQUIRED_CLI_FLAGS.every((f) => policy.cli_flags.includes(f))
   );
 }
 

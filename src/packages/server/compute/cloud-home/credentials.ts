@@ -8,7 +8,7 @@
 //
 // - One temporary credential per volume, limited to that volume's two
 //   prefixes: vols/<vol>/ (HEAD, TRASH, bases, manifest) and lock/vols/<vol>/
-//   (the create-only repository under the bucket's Object Lock rule).
+//   (the create-only repository).
 // - They come from a parent access key used only for VM /home (sec2), so
 //   rotating that key revokes every minted credential at once.
 // - A temporary credential can't be revoked by itself: it is valid until its

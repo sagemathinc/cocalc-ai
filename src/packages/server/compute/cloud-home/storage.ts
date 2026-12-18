@@ -7,8 +7,7 @@
 // ledger is meter.ts). Once each UTC day the hub lists each volume's
 // objects in R2 (its two prefixes, vols/<id>/ and lock/vols/<id>/, with a
 // read-only credential minted for exactly those, reason "measure") and sums
-// their sizes: the exact stored size, whatever retention did, including
-// objects under the 7-day lock. It corrects the estimate (the last
+// their sizes: the exact stored size, whatever retention did. It corrects the estimate (the last
 // measurement plus what saves added since) and is a meter event.
 //
 // - A measurement is claimed (a token and an expiry) so one worker

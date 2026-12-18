@@ -7,8 +7,8 @@
 // month, metered as each day's maximum stored size (history included); no
 // free allowance; course funding covers it; kept /home (VM deleted, /home
 // kept) is charged to its owner, until the owner deletes it. No minimum
-// charge (William, Dec 18 2026: "yes, definitely drop that"): without the
-// R2 lock, a deleted volume's storage is gone after one cleanup pass.
+// charge (William, Dec 18 2026: "yes, definitely drop that"): a deleted
+// volume is billed through the day its deletion is requested.
 
 export const CLOUD_HOME_STORAGE_USD_PER_GB_MONTH = 0.05;
 
