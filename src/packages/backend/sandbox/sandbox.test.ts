@@ -2338,6 +2338,112 @@ describeIfLinux("unsafe mode cp with force:false never replaces", () => {
   });
 });
 
+describeIfLinux(
+  "unsafe mode cp: dereferenced directory merge with force:false",
+  () => {
+    let fs;
+    let root: string;
+    beforeAll(async () => {
+      root = join(tempDir, "test-unsafe-cp-merge-deref");
+      await mkdir(root);
+      fs = new SandboxedFilesystem(root, { unsafeMode: true });
+    });
+
+    it("does not write through a dangling destination symlink", async () => {
+      await mkdir(join(root, "a/src"), { recursive: true });
+      await mkdir(join(root, "a/dst"));
+      await writeFile(join(root, "a/src/f.txt"), "new");
+      await writeFile(join(root, "a/src/g.txt"), "g");
+      await symlink(join(root, "a/victim.txt"), join(root, "a/dst/f.txt"));
+      await fs.cp("a/src", "a/dst", {
+        recursive: true,
+        dereference: true,
+        force: false,
+      });
+      await expect(lstat(join(root, "a/victim.txt"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect((await lstat(join(root, "a/dst/f.txt"))).isSymbolicLink()).toBe(
+        true,
+      );
+      // the rest of the merge still happens
+      expect(await readFile(join(root, "a/dst/g.txt"), "utf8")).toBe("g");
+    });
+
+    it("raises ERR_FS_CP_EEXIST with errorOnExist and still creates nothing behind the link", async () => {
+      await mkdir(join(root, "b/src"), { recursive: true });
+      await mkdir(join(root, "b/dst"));
+      await writeFile(join(root, "b/src/f.txt"), "new");
+      await symlink(join(root, "b/victim.txt"), join(root, "b/dst/f.txt"));
+      await expect(
+        fs.cp("b/src", "b/dst", {
+          recursive: true,
+          dereference: true,
+          force: false,
+          errorOnExist: true,
+        }),
+      ).rejects.toMatchObject({ code: "ERR_FS_CP_EEXIST" });
+      await expect(lstat(join(root, "b/victim.txt"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    });
+
+    it("does not merge into a destination directory symlink", async () => {
+      await mkdir(join(root, "c/src/sub"), { recursive: true });
+      await mkdir(join(root, "c/dst"));
+      await mkdir(join(root, "c/elsewhere"));
+      await writeFile(join(root, "c/src/sub/f.txt"), "new");
+      await symlink(join(root, "c/elsewhere"), join(root, "c/dst/sub"));
+      await fs.cp("c/src", "c/dst", {
+        recursive: true,
+        dereference: true,
+        force: false,
+      });
+      await expect(
+        lstat(join(root, "c/elsewhere/f.txt")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it("merges nested directories, follows source links, and keeps existing files", async () => {
+      await mkdir(join(root, "d/src/sub"), { recursive: true });
+      await mkdir(join(root, "d/dst/sub"), { recursive: true });
+      await writeFile(join(root, "d/src/sub/new.txt"), "new");
+      await writeFile(join(root, "d/src/sub/keep.txt"), "replacement");
+      await writeFile(join(root, "d/dst/sub/keep.txt"), "keep");
+      await writeFile(join(root, "d/target.txt"), "linked");
+      await symlink(join(root, "d/target.txt"), join(root, "d/src/link.txt"));
+      await fs.cp("d/src", "d/dst", {
+        recursive: true,
+        dereference: true,
+        force: false,
+      });
+      expect(await readFile(join(root, "d/dst/sub/new.txt"), "utf8")).toBe(
+        "new",
+      );
+      expect(await readFile(join(root, "d/dst/sub/keep.txt"), "utf8")).toBe(
+        "keep",
+      );
+      const st = await lstat(join(root, "d/dst/link.txt"));
+      expect(st.isFile()).toBe(true);
+      expect(await readFile(join(root, "d/dst/link.txt"), "utf8")).toBe(
+        "linked",
+      );
+    });
+
+    it("refuses a source symlink cycle instead of looping", async () => {
+      await mkdir(join(root, "e/src"), { recursive: true });
+      await symlink(join(root, "e/src"), join(root, "e/src/loop"));
+      await expect(
+        fs.cp("e/src", "e/dst", {
+          recursive: true,
+          dereference: true,
+          force: false,
+        }),
+      ).rejects.toMatchObject({ code: "ELOOP" });
+    });
+  },
+);
+
 describeIfLinux("safe mode cp with dereference and force:false", () => {
   let fs;
   let root: string;

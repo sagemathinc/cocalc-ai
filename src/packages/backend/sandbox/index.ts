@@ -2138,6 +2138,79 @@ export class SandboxedFilesystem {
       }
     });
 
+  // Unsafe mode: node's cp with dereference and force:false merges a
+  // directory by writing each file through whatever is at the destination,
+  // including a dangling symlink, which creates that symlink's target. Such
+  // merges are done here instead: directories are merged, and each file is
+  // created exclusively (an existing entry of any kind is never replaced).
+  private isDereferencedNoReplaceMerge = async (
+    srcPath: string,
+    options?: CopyOptions,
+  ): Promise<boolean> => {
+    if (!options?.dereference || options?.force !== false) return false;
+    return (await stat(srcPath)).isDirectory();
+  };
+
+  private cpMergeNoReplaceUnsafe = async (
+    srcAbs: string,
+    destAbs: string,
+    destInput: string,
+    opts: { errorOnExist: boolean },
+    ancestors: Set<string> = new Set(),
+  ): Promise<void> => {
+    const srcStat = await stat(srcAbs); // dereference: follow source links
+    if (srcStat.isDirectory()) {
+      const id = `${srcStat.dev}:${srcStat.ino}`;
+      if (ancestors.has(id)) {
+        const e: NodeJS.ErrnoException = new Error(
+          `cannot copy a directory into itself (symlink cycle at '${srcAbs}')`,
+        );
+        e.code = "ELOOP";
+        throw e;
+      }
+      let destStat;
+      try {
+        destStat = await lstat(destAbs);
+      } catch (err: any) {
+        if (err?.code !== "ENOENT") throw err;
+      }
+      if (destStat == null) {
+        await mkdir(destAbs, { mode: srcStat.mode & 0o7777 });
+      } else if (!destStat.isDirectory()) {
+        // a file or a symlink (even to a directory) is never merged into
+        if (opts.errorOnExist) {
+          const e: NodeJS.ErrnoException = new Error(
+            "SystemError [ERR_FS_CP_EEXIST]: Target already exists",
+          );
+          e.code = "ERR_FS_CP_EEXIST";
+          e.path = destInput;
+          throw e;
+        }
+        return;
+      }
+      const inner = new Set(ancestors).add(id);
+      for (const name of await readdir(srcAbs)) {
+        await this.cpMergeNoReplaceUnsafe(
+          join(srcAbs, name),
+          join(destAbs, name),
+          join(destInput, name),
+          opts,
+          inner,
+        );
+      }
+      return;
+    }
+    if (srcStat.isFile()) {
+      await this.copyFileNoReplaceUnsafe(srcAbs, destInput, destAbs, opts);
+      return;
+    }
+    const e: NodeJS.ErrnoException = new Error(
+      `cannot copy special file '${srcAbs}'`,
+    );
+    e.code = "ERR_FS_CP_UNKNOWN";
+    throw e;
+  };
+
   private cpSafeOne = async (
     source: string,
     sourceAbs: string,
@@ -2218,6 +2291,12 @@ export class SandboxedFilesystem {
             });
           } else if (st.isFile()) {
             await this.copyFile(source, destInput);
+          } else if (
+            await this.isDereferencedNoReplaceMerge(srcPath, options)
+          ) {
+            await this.cpMergeNoReplaceUnsafe(srcPath, destPath, destInput, {
+              errorOnExist: !!options?.errorOnExist,
+            });
           } else {
             await cp(srcPath, destPath, options);
           }
@@ -2227,6 +2306,15 @@ export class SandboxedFilesystem {
           const st = await lstat(srcPath);
           if (st.isFile()) {
             await this.copyFile(source, target);
+          } else if (
+            await this.isDereferencedNoReplaceMerge(srcPath, options)
+          ) {
+            await this.cpMergeNoReplaceUnsafe(
+              srcPath,
+              join(destPath, basename(srcPath)),
+              target,
+              { errorOnExist: !!options?.errorOnExist },
+            );
           } else {
             await cp(srcPath, join(destPath, basename(srcPath)), options);
           }
