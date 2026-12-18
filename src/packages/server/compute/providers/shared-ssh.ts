@@ -35,6 +35,10 @@ export function managedVmSshKeySyncArgs(opts: {
     `tmp=$(mktemp) && printf %s ${opts.encoded} | base64 -d > "$tmp"` +
     ` && sudo install -d -m 0755 /var/lib/cocalc-managed-vm` +
     ` && sudo install -m 0600 "$tmp" /var/lib/cocalc-managed-vm/authorized_keys` +
+    // VMs without a home volume read keys only from here (root-owned,
+    // outside /home); harmless elsewhere
+    ` && sudo install -d -m 0755 -o root -g root /etc/ssh/authorized_keys.d` +
+    ` && sudo install -m 0644 -o root -g root "$tmp" /etc/ssh/authorized_keys.d/user` +
     ` && install -d -m 0700 ~/.ssh` +
     ` && install -m 0600 "$tmp" ~/.ssh/authorized_keys` +
     ` && rm -f "$tmp"`;

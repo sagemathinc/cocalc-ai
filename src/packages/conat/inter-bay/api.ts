@@ -3873,9 +3873,17 @@ export interface InterBayAccountDirectoryApi {
 
 export interface ComputeOwnerResourcesRequest {
   account_id: string;
-  kind: "vm" | "volume";
+  /** cloud_volume: the owner's cloud /home volumes without a live VM (kept
+   * or being deleted); project_id and include_deleted don't apply */
+  kind: "vm" | "volume" | "cloud_volume";
   project_id?: string;
   include_deleted?: boolean;
+  /** cloud_volume only: just this volume */
+  id?: string;
+  /** cloud_volume only: the page after this cursor (see listCloudVolumes) */
+  after?: string;
+  /** cloud_volume only: at most this many (500 at most) */
+  limit?: number;
 }
 export interface ComputeProjectResourcesRequest {
   project_id: string;
@@ -3897,7 +3905,17 @@ export type ComputeOwnerResourcesResult =
   | {
       kind: "volume";
       resources: import("@cocalc/conat/hub/api/compute").ComputeVolume[];
+    }
+  | {
+      kind: "cloud_volume";
+      resources: ComputeOwnerCloudVolume[];
     };
+/** A cloud /home volume as one bay reports it for its owner: only volumes
+ * that bay owns (owning_bay_id), with the owner to validate against. */
+export type ComputeOwnerCloudVolume =
+  import("@cocalc/conat/hub/api/compute").ComputeCloudVolume & {
+    owner_account_id: string;
+  };
 
 export interface ComputeCreateVmWithVolumeRequest {
   account_home_bay: string;
@@ -3910,6 +3928,8 @@ export interface ComputeCreateVmWithVolumeRequest {
 export type ComputeOwnerMutationMethod =
   | "startVm"
   | "stopVm"
+  | "saveCloudHome"
+  | "stopVmDiscardUnsaved"
   | "deleteVm"
   | "setVmTtl"
   | "setVmFundingMode"
@@ -3924,7 +3944,9 @@ export type ComputeOwnerMutationMethod =
   | "prepareWindowsRdp"
   | "resizeVolume"
   | "setVolumeFundingMode"
-  | "deleteVolume";
+  | "deleteVolume"
+  | "deleteCloudVolume"
+  | "renewCloudVolume";
 export type ComputeOwnerMutationRequest = {
   [M in ComputeOwnerMutationMethod]: {
     method: M;

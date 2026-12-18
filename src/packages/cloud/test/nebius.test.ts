@@ -12,6 +12,7 @@ import {
   ResourceAdviceStatus_Availability_AvailabilityLevel,
   ResourceAdviceStatus_Availability_DataState,
 } from "@nebius/js-sdk/api/nebius/capacity/v1/index";
+import { Long } from "@nebius/js-sdk/runtime/protos/index";
 
 const disksCreateMock = jest.fn();
 const disksListMock = jest.fn();
@@ -30,6 +31,7 @@ const allocationsGetByNameMock = jest.fn();
 const allocationsDeleteMock = jest.fn();
 const projectsGetMock = jest.fn();
 const resourceAdviceListMock = jest.fn();
+const quotaAllowancesListMock = jest.fn();
 const clientDisposeMock = jest.fn();
 const instancesStartMock = jest.fn();
 const pricingPoliciesGetMock = jest.fn();
@@ -82,6 +84,7 @@ jest.mock("../nebius/client", () => {
     };
     readonly projects = { get: projectsGetMock };
     readonly resourceAdvice = { list: resourceAdviceListMock };
+    readonly quotaAllowances = { list: quotaAllowancesListMock };
     readonly pricingPolicies = {
       get: pricingPoliciesGetMock,
       getByName: pricingPoliciesGetByNameMock,
@@ -478,6 +481,105 @@ describe("NebiusProvider", () => {
     });
   });
 
+  describe("a fresh boot disk (a cloud /home VM)", () => {
+    const creds = {
+      parentId: "project-1",
+      serviceAccountId: "svc-1",
+      publicKeyId: "pub-1",
+      privateKeyPem: "key",
+      sshPublicKey: "ssh-ed25519 AAAA",
+      subnetId: "subnet-1",
+    };
+    const freshSpec = (fresh = true) =>
+      buildSpec({
+        metadata: {
+          machine_type: "spot-enabled-machine",
+          platform: "spot-platform",
+          source_image: "image-1",
+          storage_mode: "boot-only",
+          boot_disk_name: "vm-1-boot",
+          ...(fresh ? { fresh_boot_disk: true } : {}),
+        },
+      });
+    const leftover = (attachedTo = "") => {
+      disksListMock.mockResolvedValue({
+        items: [{ metadata: { id: "left-disk", name: "vm-1-boot" } }],
+        nextPageToken: "",
+      });
+      disksGetMock.mockResolvedValue({
+        metadata: { id: "left-disk", name: "vm-1-boot" },
+        status: { readWriteAttachment: attachedTo },
+      });
+    };
+
+    it("deletes a leftover disk of its name, then creates a new one", async () => {
+      leftover();
+      const runtime = await new NebiusProvider().createHost(freshSpec(), creds);
+      expect(disksDeleteMock).toHaveBeenCalledTimes(1);
+      expect(disksDeleteMock.mock.calls[0][0].id).toBe("left-disk");
+      expect(disksCreateMock).toHaveBeenCalledTimes(1);
+      expect(disksDeleteMock.mock.invocationCallOrder[0]).toBeLessThan(
+        disksCreateMock.mock.invocationCallOrder[0],
+      );
+      expect((runtime.metadata as any).diskIds.boot).toBe("boot-disk");
+    });
+
+    it("refuses a leftover disk attached to an instance, touching nothing", async () => {
+      leftover("other-instance");
+      await expect(
+        new NebiusProvider().createHost(freshSpec(), creds),
+      ).rejects.toThrow("attached to instance 'other-instance'");
+      expect(disksDeleteMock).not.toHaveBeenCalled();
+      expect(disksCreateMock).not.toHaveBeenCalled();
+      expect(instancesCreateMock).not.toHaveBeenCalled();
+    });
+
+    it("never reuses a disk that appears under its name meanwhile", async () => {
+      disksCreateMock
+        .mockReset()
+        .mockRejectedValue(new Error("ALREADY_EXISTS: disk vm-1-boot"));
+      await expect(
+        new NebiusProvider().createHost(freshSpec(), creds),
+      ).rejects.toThrow("ALREADY_EXISTS");
+      expect(instancesCreateMock).not.toHaveBeenCalled();
+    });
+
+    it("(control) other VMs reuse their disk by name, as before", async () => {
+      leftover();
+      disksCreateMock
+        .mockReset()
+        .mockRejectedValue(new Error("ALREADY_EXISTS: disk vm-1-boot"));
+      const runtime = await new NebiusProvider().createHost(
+        freshSpec(false),
+        creds,
+      );
+      expect(disksDeleteMock).not.toHaveBeenCalled();
+      expect((runtime.metadata as any).diskIds.boot).toBe("left-disk");
+    });
+  });
+
+  it("deletes a disk by id, and a missing one is deleted", async () => {
+    disksGetMock.mockResolvedValue({ metadata: { id: "d-1" }, status: {} });
+    await new NebiusProvider().deleteDiskById("d-1", {
+      parentId: "project-1",
+      serviceAccountId: "svc-1",
+      publicKeyId: "pub-1",
+      privateKeyPem: "key",
+      sshPublicKey: "unused",
+    });
+    expect(disksDeleteMock.mock.calls[0][0].id).toBe("d-1");
+    disksDeleteMock.mockClear();
+    disksGetMock.mockRejectedValue(new Error("NOT_FOUND"));
+    await new NebiusProvider().deleteDiskById("d-2", {
+      parentId: "project-1",
+      serviceAccountId: "svc-1",
+      publicKeyId: "pub-1",
+      privateKeyPem: "key",
+      sshPublicKey: "unused",
+    });
+    expect(disksDeleteMock).not.toHaveBeenCalled();
+  });
+
   it("adopts a matching instance from the paginated parent listing", async () => {
     instancesListMock
       .mockResolvedValueOnce({ items: [], nextPageToken: "next" })
@@ -650,6 +752,81 @@ describe("NebiusProvider", () => {
     ]);
     expect(resourceAdviceListMock).toHaveBeenCalledTimes(2);
     expect(resourceAdviceListMock.mock.calls[0][0].parentId).toBe("tenant-1");
+  });
+
+  it("lists the tenant's quota allowances in every region", async () => {
+    projectsGetMock.mockResolvedValue({
+      metadata: { id: "project-1", parentId: "tenant-1" },
+    });
+    quotaAllowancesListMock
+      .mockReset()
+      .mockResolvedValueOnce({
+        items: [
+          {
+            metadata: { name: "compute.instance.non-gpu.vcpu" },
+            spec: { region: "eu-north1", limit: Long.fromNumber(0) },
+            status: {
+              state: { name: "STATE_ACTIVE" },
+              usage: Long.fromNumber(0),
+              usageState: { name: "USAGE_STATE_NOT_USED" },
+              unit: "",
+              service: "compute",
+              description: "Total vCPUs of VMs without GPUs",
+            },
+          },
+          // no name: skipped
+          { metadata: {}, spec: { region: "eu-north1" } },
+        ],
+        nextPageToken: "next",
+      })
+      .mockResolvedValueOnce({
+        items: [
+          {
+            metadata: { name: "compute.instance.gpu.h100" },
+            spec: { region: "us-central1" },
+            status: {
+              state: { name: "STATE_ACTIVE" },
+              usage: Long.fromNumber(3),
+            },
+          },
+        ],
+        nextPageToken: "",
+      });
+    const allowances = await new NebiusProvider().listQuotaAllowances({
+      parentId: "project-1",
+      serviceAccountId: "svc-1",
+      publicKeyId: "pub-1",
+      privateKeyPem: "key",
+      sshPublicKey: "ssh-ed25519 AAAA",
+      subnetId: "subnet-1",
+    });
+    expect(allowances).toEqual([
+      {
+        name: "compute.instance.non-gpu.vcpu",
+        region: "eu-north1",
+        limit: 0,
+        usage: 0,
+        state: "active",
+        usage_state: "not_used",
+        unit: "",
+        service: "compute",
+        description: "Total vCPUs of VMs without GPUs",
+      },
+      {
+        name: "compute.instance.gpu.h100",
+        region: "us-central1",
+        limit: undefined,
+        usage: 3,
+        state: "active",
+        usage_state: "unspecified",
+        unit: "",
+        service: "",
+        description: "",
+      },
+    ]);
+    expect(quotaAllowancesListMock).toHaveBeenCalledTimes(2);
+    expect(quotaAllowancesListMock.mock.calls[0][0].parentId).toBe("tenant-1");
+    expect(quotaAllowancesListMock.mock.calls[1][0].pageToken).toBe("next");
   });
 
   it("rejects repeated Capacity Advisor page tokens", async () => {

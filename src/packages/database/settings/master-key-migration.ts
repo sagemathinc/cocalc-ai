@@ -579,6 +579,45 @@ function scanComputeVmSshIdentities(db: Queryable, keys: KeyMaterial) {
   });
 }
 
+function scanComputeCloudVolumes(db: Queryable, keys: KeyMaterial) {
+  return scanSecretSettingsColumn({
+    db,
+    keys,
+    table: "compute_cloud_volumes",
+    column: "password_encrypted",
+    select: `SELECT id, role, owning_bay_id, password_encrypted AS value
+               FROM compute_cloud_volumes
+              WHERE COALESCE(password_encrypted, '') <> ''`,
+    // Must match cloudVolumePasswordAad in server/compute/cloud-home/volumes.ts.
+    aad: (row) =>
+      `sb-cloud-volume:v1:${row.id}:${row.role}:${row.owning_bay_id}`,
+    update: (row, encrypted, old) => ({
+      sql: `UPDATE compute_cloud_volumes SET password_encrypted=$2
+             WHERE id=$1::UUID AND password_encrypted=$3`,
+      params: [row.id, encrypted, old],
+    }),
+  });
+}
+
+function scanComputeCloudHomeKeys(db: Queryable, keys: KeyMaterial) {
+  return scanSecretSettingsColumn({
+    db,
+    keys,
+    table: "compute_cloud_home_keys",
+    column: "key_encrypted",
+    select: `SELECT name AS id, key_encrypted AS value
+               FROM compute_cloud_home_keys
+              WHERE COALESCE(key_encrypted, '') <> ''`,
+    // Must match cloudHomeKeyAad in server/compute/cloud-home/hub-keys.ts.
+    aad: (row) => `compute-cloud-home-key:${row.id}`,
+    update: (row, encrypted, old) => ({
+      sql: `UPDATE compute_cloud_home_keys SET key_encrypted=$2
+             WHERE name=$1 AND key_encrypted=$3`,
+      params: [row.id, encrypted, old],
+    }),
+  });
+}
+
 function scanExamTokens(db: Queryable, keys: KeyMaterial) {
   return scanSecretSettingsColumn({
     db,
@@ -899,6 +938,8 @@ export async function runMasterKeyMigration({
       scanConnectorTurns,
       scanExamTokens,
       scanComputeVmSshIdentities,
+      scanComputeCloudVolumes,
+      scanComputeCloudHomeKeys,
       scanInviteEmails,
       scanInviteTokens,
       scanProjectSecrets,

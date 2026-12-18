@@ -110,10 +110,19 @@ export async function sweepComputeVmSshIdentityTempDirs(): Promise<number> {
   return removed;
 }
 
-// ssh-keygen writes the pair to disk; it does so only inside a private
-// temporary directory under the 0700 root, removed at once.
 async function generateKeypair(
   vmId: string,
+): Promise<{ private_key: string; public_key: string }> {
+  return await generateEd25519KeypairOnHub(
+    `cocalc-compute-vm:${vmId.slice(0, 8)}`,
+  );
+}
+
+/** A new ed25519 key pair (OpenSSH format). ssh-keygen writes the pair to
+ * disk; it does so only inside a private temporary directory under the 0700
+ * root, removed at once. */
+export async function generateEd25519KeypairOnHub(
+  comment: string,
 ): Promise<{ private_key: string; public_key: string }> {
   const dir = await makeTempDir();
   const privateKeyPath = join(dir, "id_ed25519");
@@ -125,7 +134,7 @@ async function generateKeypair(
       "-N",
       "",
       "-C",
-      `cocalc-compute-vm:${vmId.slice(0, 8)}`,
+      comment,
       "-f",
       privateKeyPath,
     ]);

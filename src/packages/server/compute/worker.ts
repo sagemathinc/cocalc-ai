@@ -3,7 +3,10 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
+import {
+  effectiveVmCapabilities,
+  getManagedComputeProviderCapabilities,
+} from "@cocalc/util/compute-vm-providers";
 import { nebiusSpotPriceStopMessage } from "@cocalc/util/nebius-spot-pricing";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -42,8 +45,14 @@ import {
   updateComputeInstance,
   updateComputeVmProviderObservation,
   setComputeVmProvisionFailures,
+  clearComputeVmBootDiskId,
+  clearComputeVmOldLocationCleanup,
+  markComputeVmStopCleanupPending,
+  stopCleanupPending,
+  type ComputeVmStopCleanupPending,
   updateComputeVmEgressMetadata,
   updateComputeVm,
+  updateComputeVmIf,
 } from "./db";
 import {
   ComputeWorkLeaseLostError,
@@ -59,7 +68,10 @@ import {
   computeVmDnsLabelIsOwned,
 } from "./resource-names";
 import { finalizeSettledCourseFundingPools } from "./funding/pool-lifecycle-worker";
-import { deliverComputeResourceNotices } from "./funding/resource-notices";
+import {
+  deliverComputeResourceNotices,
+  notifyComputeVmOwner,
+} from "./funding/resource-notices";
 import {
   hasCourseVmFunding,
   denyCourseVmMutation,
@@ -84,6 +96,7 @@ import {
   providerComputeSshPort,
   managedVmHostIdentityIsEphemeral,
   sshPortArgs,
+  deleteProviderComputeBootDisk,
   deleteProviderComputeVm,
   detachNebiusComputeVmForIntentionalStop,
   ensureProviderComputeVolume,
@@ -103,12 +116,25 @@ import {
   setProviderComputeMachineType,
   setProviderComputePricing,
   startProviderComputeVm,
+  stopDeletesKeptBootDisk,
   stopProviderComputeVm,
   stopOrphanProviderComputeInstance,
+  providerComputeInstancesLeft,
+  deleteProviderComputeInstanceLeft,
 } from "./provider";
 import { isComputeVmV2, isComputeVolumeV2 } from "./contract";
+import {
+  OLD_LOCATION_CLEANUP_ACTION,
+  type OldLocationCleanup,
+} from "./cloud-home/vm-move";
 import { getComputeProviderAdapter } from "./providers";
-import { isComputeCapacityError } from "./providers/types";
+import {
+  isComputeCapacityError,
+  isComputeQuotaError,
+  noCapacityText,
+  type ComputeCapacityError,
+} from "./providers/types";
+import { capacitySuggestionFor } from "./capacity";
 import {
   assertStoppedVmChangeSupported,
   INCOMPLETE_STOP_ERROR,
@@ -144,6 +170,40 @@ import {
   sweepComputeVmSshIdentityTempDirs,
   withComputeVmControllerIdentity,
 } from "./vm-ssh-identity";
+import {
+  cloudHomeEnabled,
+  cloudHomeFinalSaveStartedAt,
+  cloudHomeInstanceGone,
+  cloudHomeStopCancelled,
+  cloudHomeStopWaitsForOwner,
+  cloudHomeVmsDueForSave,
+  flagOverdueCloudHomeSaves,
+  CloudHomeRestoreError,
+  CloudHomeStopError,
+  recordCloudHomeSaveError,
+  saveCloudHomeBeforeStop,
+  saveCloudHomeNow,
+  startCloudHome,
+  type CloudHomeFinalSaveResult,
+} from "./cloud-home/lifecycle";
+import {
+  CLOUD_HOME_ON_DELETE_KEY,
+  cleanupDeletedCloudVolumes,
+  detachCloudVolumesOfDeletedVm,
+} from "./cloud-home/deletion";
+import { maintainKeptCloudVolumes } from "./cloud-home/expiry";
+import { sweepDeletedAccountCompute } from "./cloud-home/account-sweep";
+import { runCloudVolumeRetention } from "./cloud-home/retention";
+import {
+  refreshVmHomeBuckets,
+  VMHOME_BUCKET_CHECK_INTERVAL_MS,
+} from "./cloud-home/buckets";
+import { cloudHomeHubStartup } from "./cloud-home/health";
+import {
+  STOP_PUSH_RETRY_MS,
+  STOP_PUSH_SLOW_RETRY_MS,
+  stopDecision,
+} from "./cloud-home/policy";
 import { syncManagedVmProjectSshConfig } from "@cocalc/server/projects/managed-vm-ssh-config";
 import type { ComputeVmRow, ComputeVolumeRow, ComputeWorkRow } from "./types";
 import type { ComputeVmProjectAccessRow } from "./types";
@@ -158,7 +218,11 @@ import {
 } from "./schema";
 import {
   enqueueScheduledComputeStops,
-  scheduledStopLockKey,
+  lockedStopIntent,
+  stopIntentHolds,
+  stopWorkGenerations,
+  stopWorkGenerationsFromPayload,
+  type StopWorkGenerations,
 } from "./scheduled-stop";
 import {
   closeDedicatedHostPurchaseSessionForAccount,
@@ -769,6 +833,7 @@ export async function enforceComputeVmFunding() {
         resource_id: vm.id,
         action: "stop",
         idempotency_key: `billing-stop:${vm.id}:${deprovisionAfter}`,
+        payload: stopWorkGenerations(vm),
       });
     }
   }
@@ -1110,9 +1175,11 @@ export async function reconcileComputeProviderInventory() {
     ),
   );
   const expectedDisks = new Set([
-    ...vms.map(({ provider, boot_disk_id }) =>
-      providerKey(provider, boot_disk_id),
-    ),
+    // a stopped VM whose stop deletes the boot disk its provider would keep
+    // (a cloud /home VM on Nebius) has none: one there is a leak
+    ...vms
+      .filter((vm) => !stoppedVmHasNoBootDisk(vm))
+      .map(({ provider, boot_disk_id }) => providerKey(provider, boot_disk_id)),
     ...volumes.map(({ provider, provider_disk_id }) =>
       providerKey(provider, provider_disk_id),
     ),
@@ -1184,6 +1251,16 @@ export async function reconcileComputeProviderInventory() {
           !expectedAddresses.has(providerKey(provider, id)),
       )
     : [];
+  // servers of known VMs that should not be there: left by a stop, or
+  // failed (ERROR); reported (vm orphans), never mutated here: the VM's
+  // own reconcile (enqueued above for a stopped VM) deletes them
+  const lingeringInstances = providerInventory.instances.flatMap((instance) => {
+    const vm = vms.find((vm) =>
+      providerComputeInstanceIsExpected(instance, [vm]),
+    );
+    const reason = vm ? lingeringProviderInstance(vm, instance) : undefined;
+    return vm && reason ? [{ instance, vm, reason }] : [];
+  });
   const observedOrphanIds: string[] = [];
   const reconcileOrphan = async (
     observation: ComputeOrphanObservation,
@@ -1254,6 +1331,25 @@ export async function reconcileComputeProviderInventory() {
             resolved_at: new Date(),
             last_error: null,
           });
+        }
+      },
+    );
+  }
+  for (const { instance, vm, reason } of lingeringInstances) {
+    await reconcileOrphan(
+      {
+        provider: instance.provider,
+        resource_type: "instance",
+        resource_id: instance.instance_id,
+        resource_name: instance.name,
+        region: instance.region,
+        zone: instance.zone,
+        metadata: { status: instance.status, reason, vm_id: vm.id },
+      },
+      COMPUTE_ORPHAN_GRACE_MS,
+      async (row) => {
+        if (row.state === "observed") {
+          await updateComputeOrphan(row.id, { state: "lingering" });
         }
       },
     );
@@ -1385,6 +1481,14 @@ export async function reconcileComputeProviderInventory() {
       { err },
     );
   }
+  if (lingeringInstances.length) {
+    logger.warn("managed compute provider has servers of VMs left behind", {
+      instances: lingeringInstances.map(
+        ({ instance, reason }) =>
+          `${providerKey(instance.provider, instance.instance_id)} ${instance.status ?? ""} (${reason})`,
+      ),
+    });
+  }
   if (orphanInstances.length || orphanDisks.length || orphanAddresses.length) {
     logger.error("managed compute provider inventory has orphan resources", {
       orphan_instances: orphanInstances.map(({ provider, instance_id }) =>
@@ -1430,11 +1534,56 @@ export function providerComputeInstanceIsExpected(
   );
 }
 
+/** Why a known VM's server at the provider should not be there, or
+ * undefined: "error_instance" for a server that failed (e.g. Hyperstack
+ * ERROR) of a VM that is not ready; "stopped_vm_instance" for a server of a
+ * stopped VM whose stops delete the server (left by a stop, or deleted but
+ * still listed). Pure. */
+export function lingeringProviderInstance(
+  vm: Pick<ComputeVmRow, "provider" | "state" | "desired_state">,
+  instance: { status?: string },
+): "error_instance" | "stopped_vm_instance" | undefined {
+  const status = `${instance.status ?? ""}`.toUpperCase();
+  if (/^(TERMINATED|DELETED)$/.test(status)) return undefined;
+  if (/^(ERROR|FAILED)$/.test(status) && vm.state !== "ready") {
+    return "error_instance";
+  }
+  if (
+    vm.state === "stopped" &&
+    vm.desired_state === "stopped" &&
+    !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance
+  ) {
+    return "stopped_vm_instance";
+  }
+  return undefined;
+}
+
+/** A VM that is stopped (and meant to be) whose stop deleted the boot disk
+ * its provider's stops keep (stopDeletesKeptBootDisk). */
+export function stoppedVmHasNoBootDisk(
+  vm: Pick<
+    ComputeVmRow,
+    "provider" | "home_volume_id" | "metadata" | "state" | "desired_state"
+  >,
+): boolean {
+  return (
+    vm.state === "stopped" &&
+    vm.desired_state === "stopped" &&
+    stopDeletesKeptBootDisk(vm)
+  );
+}
+
 export class RetryableComputeWorkError extends Error {
   constructor(
     message: string,
     readonly retryAt: Date,
-    readonly failureState: "provisioning" | "recovering" = "recovering",
+    /** null: the VM's state and error are left as they are */
+    readonly failureState:
+      | "provisioning"
+      | "recovering"
+      | "ready"
+      | "stopping"
+      | null = "recovering",
   ) {
     super(message);
     this.name = "RetryableComputeWorkError";
@@ -2227,6 +2376,55 @@ async function syncVmProjectAccess(
   return next;
 }
 
+/** A cloud /home save of a running VM: periodic (queued by the sweep in
+ * the worker loop) or asked for by the owner ("Save /home now"). Never
+ * changes the VM's state: any failure, including the site config, the SSH
+ * identity or the VM's shell, is recorded on the home volume and shown
+ * there. Only a lost work lease propagates. */
+async function cloudHomeSave(
+  vm: ComputeVmRow,
+  trigger: "timer" | "user" = "timer",
+): Promise<void> {
+  if (
+    !cloudHomeEnabled(vm) ||
+    vm.state !== "ready" ||
+    vm.desired_state !== "running" ||
+    !vm.public_ip
+  ) {
+    return;
+  }
+  try {
+    await observeVmPhase(vm, "cloud_home_periodic_save", async () =>
+      withComputeVmControllerIdentity(vm, async (identity) =>
+        saveCloudHomeNow(
+          vm,
+          {
+            host: vm.public_ip!,
+            port: vm.public_ssh_port ?? undefined,
+            user: vm.ssh_user || "user",
+            privateKeyPath: identity.privateKeyPath,
+          },
+          undefined,
+          { trigger },
+        ),
+      ),
+    );
+  } catch (err) {
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
+    try {
+      await recordCloudHomeSaveError(
+        vm.id,
+        `Saving /home failed: ${(err as Error)?.message ?? err}`,
+      );
+    } catch (recordErr) {
+      logger.warn("could not record a failed cloud /home save", {
+        vm_id: vm.id,
+        err: `${recordErr}`,
+      });
+    }
+  }
+}
+
 async function reconcileVmSshAccess(vm: ComputeVmRow): Promise<void> {
   if (vm.state !== "ready" || !vm.public_ip) return;
   await observeVmPhase(vm, "sync_ssh_authorized_keys", async () =>
@@ -2318,25 +2516,80 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
     if (current?.desired_state === "deleted") return await remove(current);
     return;
   }
-  let next = await updateComputeVm(vm.id, {
-    state: "ready",
-    public_ip: publicIp,
-    public_ssh_port: sshPort ?? null,
-    metadata: readyVmMetadata(current.metadata, runtime),
-    ready_at: new Date(),
-    stopped_at: null,
-    error: null,
-    observed_bootstrap_revision: vm.bootstrap_revision,
-    spot_recovery_state:
-      current.effective_pricing_model === "spot"
-        ? {
-            ...(current.spot_recovery_state ?? {}),
-            phase: "idle",
-            attempt: 0,
-            last_recovered_at: new Date().toISOString(),
-          }
-        : current.spot_recovery_state,
-  });
+  if (cloudHomeEnabled(current)) {
+    // The keys sshd accepts come from the hub's records on every start,
+    // never from what the restored /home holds. Written BEFORE the restore,
+    // so access revoked since the server was created ends before /home is
+    // there (sshd reads only the root-owned file outside /home, so the
+    // restore can't change it). At this instance's address and port: the
+    // row isn't updated with them until the VM is marked ready, below.
+    await observeVmPhase(current, "cloud_home_ssh_keys", async () =>
+      ensureProviderComputeSshAccess({
+        ...current,
+        public_ip: publicIp,
+        public_ssh_port: sshPort ?? null,
+      }),
+    );
+    // /home is restored before the VM is running: never an empty /home
+    try {
+      await observeVmPhase(current, "cloud_home_restore", async () =>
+        withComputeVmControllerIdentity(current, async (identity) =>
+          startCloudHome(current, {
+            host: publicIp,
+            port: sshPort,
+            user: current.ssh_user || "user",
+            privateKeyPath: identity.privateKeyPath,
+          }),
+        ),
+      );
+    } catch (err) {
+      if (!(err instanceof CloudHomeRestoreError)) throw err;
+      return await stopForCloudHomeRestoreFailure(current, err);
+    }
+  }
+  // Ready only if the VM is still meant to run this server, checked under
+  // the lock stops and deletions take (the restore above may have taken
+  // minutes, and the owner may have stopped or deleted it meanwhile, e.g.
+  // keeping its /home): otherwise the stop or deletion goes on from here.
+  const marked = await updateComputeVmIf(
+    vm.id,
+    {
+      state: "ready",
+      public_ip: publicIp,
+      public_ssh_port: sshPort ?? null,
+      metadata: readyVmMetadata(current.metadata, runtime),
+      ready_at: new Date(),
+      stopped_at: null,
+      error: null,
+      observed_bootstrap_revision: vm.bootstrap_revision,
+      spot_recovery_state:
+        current.effective_pricing_model === "spot"
+          ? {
+              ...(current.spot_recovery_state ?? {}),
+              phase: "idle",
+              attempt: 0,
+              last_recovered_at: new Date().toISOString(),
+            }
+          : current.spot_recovery_state,
+    },
+    (latest) =>
+      latest.desired_state === "running" &&
+      (latest.instance_generation ?? 0) === (current.instance_generation ?? 0),
+  );
+  if (marked.skipped) {
+    const latest = marked.vm;
+    if (!latest || latest.deleted_at) return;
+    // (its address, for a cloud /home VM's final save of what it restored)
+    const withAddress = {
+      ...latest,
+      public_ip: publicIp,
+      public_ssh_port: sshPort ?? null,
+    };
+    if (latest.desired_state === "stopped") return await stop(withAddress);
+    if (latest.desired_state === "deleted") return await remove(withAddress);
+    return;
+  }
+  let next: ComputeVmRow | undefined = marked.vm;
   next = await ensureVmDns(next!);
   next = await syncVmProjectAccess(next!, true);
   await updateComputeInstance(next!, {
@@ -2395,28 +2648,37 @@ async function provision(
     return await provisionOnce(vm, opts);
   } catch (err) {
     // (a ComputeCapacityError never gets here: provisionOnce stops the VM)
-    if (
-      err instanceof RetryableComputeWorkError ||
-      err instanceof ComputeWorkLeaseLostError
-    ) {
-      throw err;
-    }
-    const current = (await getComputeVmById(vm.id)) ?? vm;
-    if (current.desired_state !== "running") throw err;
-    const decision = provisionFailureDecision(
-      current.metadata?.provision_failures,
-      Date.now(),
-    );
-    if (decision.counted) {
-      await setComputeVmProvisionFailures(vm.id, {
-        count: decision.count,
-        last_at: new Date().toISOString(),
-        last_error: `${err}`.slice(0, 500),
-      });
-    }
-    if (!decision.giveUp) throw err;
-    return await stopAfterProvisionFailures(current, err, decision.count);
+    return await countStartFailure(vm, err);
   }
+}
+
+/** A failed provision or provider start: counted (spaced), and after
+ * PROVISION_FAILURE_LIMIT the VM is stopped with the error shown; until
+ * then the error is rethrown (and the work retried). A start of an existing
+ * instance counts too: e.g. one the provider keeps failing to start must
+ * not be retried at reconcile pace forever. */
+async function countStartFailure(vm: ComputeVmRow, err: unknown) {
+  if (
+    err instanceof RetryableComputeWorkError ||
+    err instanceof ComputeWorkLeaseLostError
+  ) {
+    throw err;
+  }
+  const current = (await getComputeVmById(vm.id)) ?? vm;
+  if (current.desired_state !== "running") throw err;
+  const decision = provisionFailureDecision(
+    current.metadata?.provision_failures,
+    Date.now(),
+  );
+  if (decision.counted) {
+    await setComputeVmProvisionFailures(vm.id, {
+      count: decision.count,
+      last_at: new Date().toISOString(),
+      last_error: `${err}`.slice(0, 500),
+    });
+  }
+  if (!decision.giveUp) throw err;
+  return await stopAfterProvisionFailures(current, err, decision.count);
 }
 
 async function stopAfterProvisionFailures(
@@ -2431,7 +2693,7 @@ async function stopAfterProvisionFailures(
     attempts,
     err: `${err}`.slice(0, 300),
   });
-  await stopWithError(vm, error, "provision_failed");
+  const newState = await stopWithError(vm, error, "provision_failed");
   await setComputeVmProvisionFailures(vm.id, null);
   await appendComputeEvent({
     vm,
@@ -2439,7 +2701,7 @@ async function stopAfterProvisionFailures(
     action: "provision_failed",
     idempotency_key: `provision-failed:${vm.id}:${vm.instance_generation}:${Date.now()}`,
     old_state: vm.state,
-    new_state: "stopped",
+    new_state: newState,
     status: "failure",
     details: { attempts, error },
   });
@@ -2727,38 +2989,119 @@ async function start(vm: ComputeVmRow) {
     if (shouldRecoverSpotCapacityFailure(vm, err)) {
       return await recoverFromSpotCapacityFailure(vm, err);
     }
-    throw err;
+    // e.g. a Nebius quota with no room, or a Hyperstack server in ERROR:
+    // stopped with the reason, not retried
+    if (isComputeCapacityError(err)) {
+      return await stopForNoCapacity(current ?? vm, err);
+    }
+    return await countStartFailure(current ?? vm, err);
   }
 }
 
 /** The user-facing reason a VM could not start for lack of capacity. */
 export function noCapacityMessage(
-  vm: Pick<ComputeVmRow, "provider" | "region">,
+  vm: Pick<ComputeVmRow, "provider" | "region"> &
+    Partial<Pick<ComputeVmRow, "home_volume_id" | "metadata" | "machine_type">>,
   err: Error,
+  suggestion = "",
 ): string {
+  if (isComputeQuotaError(err)) {
+    return [`${err.message}.`, suggestion].filter(Boolean).join(" ");
+  }
+  // a typed error from an adapter says it for the VM as recorded (a start
+  // of an existing server may not know its region or machine)
+  const capacity = err as ComputeCapacityError;
+  const reason =
+    isComputeCapacityError(err) && capacity.provider && vm.machine_type
+      ? `${noCapacityText({
+          provider: vm.provider,
+          region: vm.region,
+          machine_type: vm.machine_type,
+        })}${capacity.detail ? ` (${capacity.detail})` : ""}`
+      : err.message;
   const anyMachine =
-    getManagedComputeProviderCapabilities(vm.provider).stoppedMachineChange ===
+    effectiveVmCapabilities(vm).stoppedMachineChange ===
     "any-machine-in-region";
-  return `${err.message}. Start it again later${
-    anyMachine ? `, or choose another machine type in ${vm.region}` : ""
-  }.`;
+  return [
+    `${reason}. Start it again later${
+      anyMachine ? `, or choose another machine type in ${vm.region}` : ""
+    }.`,
+    suggestion,
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 // No capacity: leave the VM stopped with a clear error, not a retry loop.
 // This deliberately overrides the user's desired "running": they decide
-// when to try again, or which other machine to choose.
+// when to try again, or which other machine to choose (the error names
+// machines in stock now that would do).
 async function stopForNoCapacity(vm: ComputeVmRow, err: Error) {
-  await stopWithError(vm, noCapacityMessage(vm, err), "no_capacity");
+  const suggestion = await capacitySuggestionFor(vm, {
+    anywhere: cloudHomeEnabled(vm),
+  });
+  logger.info("managed compute VM has no capacity; stopping it", {
+    vm: vm.id.slice(0, 8),
+    provider: vm.provider,
+    region: vm.region,
+    machine_type: vm.machine_type,
+    err: `${err.message}`.slice(0, 300),
+  });
+  await stopWithError(
+    vm,
+    noCapacityMessage(vm, err, suggestion).slice(0, 4000),
+    "no_capacity",
+  );
+}
+
+/** Restoring /home failed: the VM never becomes ready with an empty /home,
+ * and isn't retried on every reconcile pass while billed. The failure is
+ * recorded (and counted) on its home volume; the VM is stopped with the
+ * reason shown, its server deleted (nothing on it was the user's), and the
+ * owner told. Starting it again retries the restore. */
+async function stopForCloudHomeRestoreFailure(
+  vm: ComputeVmRow,
+  err: CloudHomeRestoreError,
+) {
+  logger.warn("cloud /home restore failed; stopping the VM", {
+    vm: vm.id.slice(0, 8),
+    provider: vm.provider,
+    failures: err.failures,
+  });
+  const error = `${err.message} Start the VM again to retry.`.slice(0, 4000);
+  // recorded and told first: the stop below may be retried
+  await appendComputeEvent({
+    vm,
+    actor_kind: "worker",
+    action: "cloud_home_restore_failed",
+    idempotency_key: `cloud-home-restore-failed:${vm.id}:${vm.instance_generation}`,
+    old_state: vm.state,
+    new_state: "stopping",
+    status: "failure",
+    details: { failures: err.failures, error },
+  });
+  await notifyComputeVmOwner(vm, "cloud_home_restore_failed");
+  await stopWithError(vm, error, "cloud_home_restore_failed");
 }
 
 // Leave a VM that could not start stopped, with the reason shown. This
 // deliberately overrides the desired "running": the user decides when to
-// try again.
+// try again. Returns the VM's state afterwards: "stopping" while a VM whose
+// stop keeps nothing still has provider resources to delete.
 async function stopWithError(
   vm: ComputeVmRow,
   error: string,
   terminalReason: string,
-) {
+): Promise<"stopped" | "stopping"> {
+  // a provider whose stop doesn't keep the instance (RunPod, Hyperstack,
+  // Nebius) may still have one running from the start given up on: it is
+  // deleted the way its stops delete it, before the VM is marked stopped
+  if (
+    stopDeletesKeptBootDisk(vm) ||
+    !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance
+  ) {
+    return await stopKeepingNothingWithError(vm, error, terminalReason);
+  }
   const next = (await updateComputeVm(vm.id, {
     state: "stopped",
     desired_state: "stopped",
@@ -2770,6 +3113,64 @@ async function stopWithError(
     terminal_reason: terminalReason,
   });
   if (!hasCourseVmFunding(next)) await reconcileVmBilling(next, "stopped");
+  return "stopped";
+}
+
+/** The idempotency key prefix of the stop that finishes a start given up
+ * on (stopKeepingNothingWithError); like a Spot price stop, it keeps the
+ * VM's error. */
+export const GAVE_UP_START_STOP_PREFIX = "gave-up-start-stop:";
+
+/** A start given up on, of a VM whose stop doesn't keep the instance
+ * (RunPod, Hyperstack, Nebius; a cloud /home VM on Nebius keeps nothing):
+ * the start may have left an instance (running, but no longer billed to the
+ * user), or a boot disk (Nebius creates it before the instance). The VM is
+ * stopped the way its stops are, deleting them by recorded id (and by name,
+ * where the provider can), before it is marked stopped. If that fails, the
+ * VM stays "stopping" and "stop" work retries it, never a VM marked stopped
+ * with something left (billed, and nothing else deletes it). Its address is
+ * cleared first: /home of a server that never became ready is not saved. */
+async function stopKeepingNothingWithError(
+  vm: ComputeVmRow,
+  error: string,
+  terminalReason: string,
+): Promise<"stopped" | "stopping"> {
+  const next = (await updateComputeVm(vm.id, {
+    state: "stopping",
+    desired_state: "stopped",
+    public_ip: null,
+    error,
+  }))!;
+  await updateComputeInstance(next, {
+    deleted: true,
+    terminal_reason: terminalReason,
+  });
+  try {
+    await stopCurrentVm(next, error);
+    return "stopped";
+  } catch (err) {
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
+    // the disk is gone and the VM stopped: what failed came after (e.g.
+    // billing), as for any other stop
+    if ((await getComputeVmById(vm.id))?.state === "stopped") throw err;
+    const retryAt =
+      err instanceof RetryableComputeWorkError
+        ? err.retryAt
+        : new Date(Date.now() + 2 * 60_000);
+    logger.warn(
+      "managed compute VM start was given up, but deleting what it left failed; the stop will be retried",
+      { vm: vm.id.slice(0, 8), provider: vm.provider, err: `${err}` },
+    );
+    await enqueueComputeWork({
+      resource_id: vm.id,
+      action: "stop",
+      idempotency_key: `${GAVE_UP_START_STOP_PREFIX}${vm.id}:${vm.instance_generation}:${retryAt.toISOString()}`,
+      not_before: retryAt,
+      // a start accepted meanwhile supersedes it (and owns the server)
+      payload: stopWorkGenerations(next),
+    });
+    return "stopping";
+  }
 }
 
 async function recoverFromSpotCapacityFailure(vm: ComputeVmRow, err: unknown) {
@@ -2890,48 +3291,81 @@ export function computePostStopTransition(
   return { state: "stopped" as const, action: undefined };
 }
 
-// A stop for a Nebius Spot price stop keeps the VM's explanation (#684).
+// A stop for a Nebius Spot price stop keeps the VM's explanation (#684), as
+// does the stop that finishes a start given up on.
 export function stopWorkKeepsError(
   idempotencyKey: string | undefined,
 ): boolean {
-  return `${idempotencyKey ?? ""}`.startsWith("spot-price-stop:");
+  const key = `${idempotencyKey ?? ""}`;
+  return (
+    key.startsWith("spot-price-stop:") ||
+    key.startsWith(GAVE_UP_START_STOP_PREFIX)
+  );
 }
 
-async function stop(vm: ComputeVmRow, keepError = false) {
+/** A stop acts only while it still holds (stopIntentHolds): the VM is
+ * still meant to be stopped or deleted, with the stop schedule and
+ * instance generations it was decided for (`expected`, from the stop
+ * work's payload; else as `vm` was read). It is checked under the lock a
+ * start takes, held only for that check (never through the final save of
+ * /home), and again just before a cloud /home VM's user is quiesced. A stop
+ * that no longer holds does nothing: e.g. queued before the owner started
+ * the VM again, or for a server since replaced. */
+async function stop(
+  vm: ComputeVmRow,
+  keepError = false,
+  expected: StopWorkGenerations = stopWorkGenerations(vm),
+) {
   const error = keepError ? (vm.error ?? null) : null;
-  if (vm.stop_at && vm.stop_at.valueOf() <= Date.now()) {
-    await withSessionAdvisoryLock({
-      lockKey: scheduledStopLockKey(vm.id),
-      fn: async () => {
-        const current = await getComputeVmById(vm.id);
-        if (
-          !current ||
-          current.desired_state !== "stopped" ||
-          current.stop_generation !== vm.stop_generation ||
-          !current.stop_at ||
-          current.stop_at.valueOf() > Date.now()
-        )
-          return;
-        await stopCurrentVm(current, error);
-      },
+  const scheduled = !!vm.stop_at && vm.stop_at.valueOf() <= Date.now();
+  const current = await lockedStopIntent(vm.id, expected, { scheduled });
+  if (!current) {
+    logger.info("managed compute stop no longer wanted; nothing done", {
+      vm: vm.id.slice(0, 8),
+      desired_state: vm.desired_state,
     });
     return;
   }
-  await stopCurrentVm(vm, error);
+  await stopCurrentVm(current, error, expected, scheduled);
 }
 
-async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
+async function stopCurrentVm(
+  vm: ComputeVmRow,
+  error: string | null = null,
+  expected: StopWorkGenerations = stopWorkGenerations(vm),
+  scheduled = false,
+) {
+  if (cloudHomeEnabled(vm)) {
+    // Never delete a server holding unsaved /home: kept (and billed) until
+    // its final save is confirmed, or the owner discards the changes.
+    const saved = await finalCloudHomeSave(
+      vm,
+      error,
+      async () => !!(await lockedStopIntent(vm.id, expected, { scheduled })),
+      (latest) => stopIntentHolds(latest, expected, { scheduled }),
+    );
+    if (saved !== "proceed") return;
+  }
   await updateComputeVm(vm.id, { state: "stopping", error });
-  await observeVmPhase(vm, "provider_stop", async () =>
-    stopProviderComputeVm(vm),
-  );
+  const deletesBootDisk = stopDeletesKeptBootDisk(vm);
+  if (deletesBootDisk) {
+    await deleteInstanceAndBootDiskForStop(vm);
+  } else {
+    await observeVmPhase(vm, "provider_stop", async () =>
+      stopProviderComputeVm(vm),
+    );
+    if (cloudHomeEnabled(vm)) await cloudHomeInstanceGone(vm);
+  }
   const current = await getComputeVmById(vm.id);
   if (!current) return;
   const transition = computePostStopTransition(current.desired_state);
-  if (current.desired_state !== "running") {
+  if (current.desired_state !== "running" && !deletesBootDisk) {
     await observeVmPhase(current, "provider_detach_for_stop", async () =>
       detachNebiusComputeVmForIntentionalStop(current),
     );
+  }
+  if (current.desired_state !== "running") {
+    await confirmServerDeletedForStop(current);
   }
   const networkState =
     current.desired_state === "running"
@@ -2967,7 +3401,465 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
   }
 }
 
+/** How soon a stop waiting for its server to be deleted looks again. */
+export const SERVER_CLEANUP_RETRY_MS = 30_000;
+
+/** A VM whose stops delete its server is marked stopped ("Server deleted")
+ * only once its provider has no server of it left: by its recorded id or by
+ * its name (a server whose id was never recorded, e.g. from a create that
+ * failed). One still there and not already being deleted is deleted (again)
+ * here. Until all are gone the VM stays "stopping" with a "cleaning up"
+ * reason, and the stop is retried; a pilot's Hyperstack server in ERROR and
+ * a Nebius instance outlived "stopped" otherwise. */
+async function confirmServerDeletedForStop(vm: ComputeVmRow) {
+  if (getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance) {
+    return;
+  }
+  const label = getManagedComputeProviderCapabilities(vm.provider).label;
+  // (a lookup that fails is not "gone": the VM stays stopping, with its
+  //  server's ids kept, and the stop is retried; only a successful empty
+  //  answer completes it. Marking it stopped on an unknown answer would tell
+  //  the owner the server is gone while it may still run and be billed)
+  const list = async () => {
+    try {
+      return await observeVmPhase(vm, "provider_confirm_server_deleted", () =>
+        providerComputeInstancesLeft(vm),
+      );
+    } catch (err) {
+      if (err instanceof ComputeWorkLeaseLostError) throw err;
+      logger.warn("could not confirm a stopped VM's server is deleted", {
+        vm: vm.id.slice(0, 8),
+        provider: vm.provider,
+        err: `${err}`.slice(0, 300),
+      });
+      throw new RetryableComputeWorkError(
+        `Cleaning up: ${label} couldn't be asked whether the server is gone; it will be asked again: ${`${(err as Error)?.message ?? err}`.slice(0, 300)}`,
+        new Date(Date.now() + SERVER_CLEANUP_RETRY_MS),
+        "stopping",
+      );
+    }
+  };
+  let left = await list();
+  if (!left.length) return;
+  try {
+    for (const instance of left) {
+      if (serverBeingDeleted(instance.status)) continue;
+      logger.warn("managed compute stop left a server; deleting it", {
+        vm: vm.id.slice(0, 8),
+        provider: vm.provider,
+        instance_id: instance.instance_id,
+        status: instance.status,
+      });
+      await observeVmPhase(vm, "provider_delete_server_left", () =>
+        deleteProviderComputeInstanceLeft(vm, instance),
+      );
+    }
+  } catch (err) {
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
+    throw new RetryableComputeWorkError(
+      `Cleaning up: deleting the server at ${label} failed; it will be retried: ${(err as Error)?.message ?? err}`,
+      new Date(Date.now() + SERVER_CLEANUP_RETRY_MS),
+      "stopping",
+    );
+  }
+  left = await list();
+  if (!left.length) return;
+  throw new RetryableComputeWorkError(
+    `Cleaning up: ${label} is still deleting the server (${left
+      .map((i) => `${i.instance_id}${i.status ? ` ${i.status}` : ""}`)
+      .join(", ")}); the VM is stopped once it is gone.`,
+    new Date(Date.now() + SERVER_CLEANUP_RETRY_MS),
+    "stopping",
+  );
+}
+
+export function serverBeingDeleted(status: string | undefined): boolean {
+  return /^(DELETING|TERMINATING)$/i.test(`${status ?? ""}`);
+}
+
+const CLOUD_HOME_BLOCK = {
+  stale: "stale",
+  repair: "repair",
+  unsaved: "unsaved",
+  transient: "budget",
+} as const;
+
+const CLOUD_HOME_BLOCK_NOTICE = {
+  stale: "cloud_home_save_stale",
+  repair: "cloud_home_save_blocked",
+  unsaved: "cloud_home_save_blocked",
+  budget: "cloud_home_save_failing",
+} as const;
+
+/** The final save of a cloud /home VM's volumes before its server is
+ * deleted (policy.ts stopDecision):
+ * - confirmed (or nothing to save, or discarded by the owner, or the
+ *   server known gone): "proceed" and delete it (a discard or a loss is
+ *   recorded as an audit event);
+ * - a transient failure within STOP_PUSH_BUDGET_MS of the first attempt:
+ *   retried soon (RetryableComputeWorkError; the VM shows "ready" and the
+ *   error meanwhile);
+ * - stale (exit 3), repair-required (exit 5), unsaved (no record this ready
+ *   server restored /home, or no address), or the budget used up: the VM
+ *   keeps running and billed, the owner is told once, and the VM's error
+ *   says why: "wait-owner". Only the owner's "Stop and discard unsaved
+ *   changes" (or a save that succeeds later, retried every
+ *   STOP_PUSH_SLOW_RETRY_MS after the budget) lets the stop finish. */
+async function finalCloudHomeSave(
+  vm: ComputeVmRow,
+  error: string | null,
+  stillWanted: () => Promise<boolean>,
+  /** the stop (or deletion) still holds for the VM as it is now */
+  holds: (latest: ComputeVmRow) => boolean,
+): Promise<"proceed" | "wait-owner" | "cancelled"> {
+  const save = (serverGone = false) =>
+    observeVmPhase(vm, "cloud_home_save", async () =>
+      withComputeVmControllerIdentity(vm, async (identity) =>
+        saveCloudHomeBeforeStop(
+          vm,
+          vm.public_ip && !serverGone
+            ? {
+                host: vm.public_ip,
+                port: vm.public_ssh_port ?? undefined,
+                user: vm.ssh_user || "user",
+                privateKeyPath: identity.privateKeyPath,
+              }
+            : undefined,
+          {
+            controllerPublicKey: identity.publicKey,
+            serverGone,
+            stillWanted,
+            // shown as stopping only once a save is really attempted (not
+            // on each reconcile pass of a stop waiting for the owner); the
+            // intent is re-checked in the same locked step, right before
+            // the user is quiesced: a start that came first cancels this
+            onSaving: async () =>
+              !(
+                await updateComputeVmIf(
+                  vm.id,
+                  { state: "stopping", error },
+                  holds,
+                )
+              ).skipped,
+          },
+        ),
+      ),
+    );
+  let result: CloudHomeFinalSaveResult | undefined;
+  try {
+    // a server without an address that the provider reports stopped or
+    // gone (e.g. its provider stopped it) can't be saved from: its unsaved
+    // changes are lost (recorded), and the stop goes on
+    result = await save(!vm.public_ip && (await providerServerDown(vm)));
+  } catch (caught) {
+    if (caught instanceof ComputeWorkLeaseLostError) throw caught;
+    // anything else that failed (e.g. the controller identity) is a
+    // transient failure too: retried within the same time budget
+    const err =
+      caught instanceof CloudHomeStopError
+        ? caught
+        : new CloudHomeStopError(
+            `Couldn't save /home before stopping, so the VM was not stopped: ${(caught as Error)?.message ?? caught}`,
+            "transient",
+            await cloudHomeFinalSaveStartedAt(vm),
+          );
+    if (err.kind === "transient" && !err.waiting) {
+      // a server already gone can't be saved from: nothing to wait for
+      if (await providerServerGone(vm)) {
+        try {
+          result = await save(true);
+        } catch (again) {
+          if (again instanceof ComputeWorkLeaseLostError) throw again;
+        }
+      }
+    }
+    if (!result) return await cloudHomeStopNotDone(vm, err);
+  }
+  if (result.outcome === "cancelled") {
+    logger.info("cloud /home final save: the stop is no longer wanted", {
+      vm: vm.id.slice(0, 8),
+    });
+    return "cancelled";
+  }
+  if (result && (result.outcome === "lost" || result.outcome === "discarded")) {
+    await appendComputeEvent({
+      vm,
+      actor_kind: result.outcome === "discarded" ? "account" : "worker",
+      actor_account_id:
+        result.outcome === "discarded" ? (result.by ?? undefined) : undefined,
+      action:
+        result.outcome === "discarded"
+          ? "cloud_home_unsaved_discarded"
+          : "cloud_home_unsaved_lost",
+      idempotency_key: `cloud-home-${result.outcome}:${vm.id}:${vm.instance_generation}`,
+      old_state: vm.state,
+      new_state: "stopping",
+      status: "success",
+      details: {
+        last_saved_at: result.last_saved_at?.toISOString() ?? null,
+      },
+    });
+  }
+  return "proceed";
+}
+
+/** Whether the provider reports the VM's server stopped or gone; unknown
+ * counts as no. */
+async function providerServerDown(vm: ComputeVmRow): Promise<boolean> {
+  try {
+    const { status } = await inspectProviderComputeVm(vm);
+    return status === "missing" || status === "stopped";
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the provider confirms the VM's server is gone (a crash between
+ * its deletion and the record of it); unknown counts as no. */
+async function providerServerGone(vm: ComputeVmRow): Promise<boolean> {
+  try {
+    return (await inspectProviderComputeVm(vm)).status === "missing";
+  } catch {
+    return false;
+  }
+}
+
+async function cloudHomeStopNotDone(
+  vm: ComputeVmRow,
+  err: CloudHomeStopError,
+): Promise<"wait-owner"> {
+  const decision = stopDecision(
+    [
+      {
+        role: "home",
+        restored: true,
+        stale: err.kind === "stale",
+        repairRequired: err.kind === "repair" || err.kind === "unsaved",
+      },
+    ],
+    {
+      now: Date.now(),
+      stopRequestedAt: err.stopRequestedAt.valueOf(),
+      pushedForStop: new Set(),
+    },
+  );
+  if (decision.action === "push" && !err.waiting) {
+    throw new RetryableComputeWorkError(
+      err.message,
+      new Date(Date.now() + STOP_PUSH_RETRY_MS),
+      "ready",
+    );
+  }
+  const block = CLOUD_HOME_BLOCK[err.kind];
+  const message =
+    decision.action === "wait-owner"
+      ? `${err.message} ${decision.reason}.`
+      : err.message;
+  if (!err.waiting) {
+    const newly = await cloudHomeStopWaitsForOwner(vm, block, message);
+    if (newly) {
+      logger.warn("cloud /home final save waits for the owner", {
+        vm: vm.id.slice(0, 8),
+        block,
+      });
+      await appendComputeEvent({
+        vm,
+        actor_kind: "worker",
+        action: "cloud_home_save_waits_for_owner",
+        idempotency_key: `cloud-home-save-waits:${vm.id}:${vm.instance_generation}:${block}`,
+        old_state: vm.state,
+        new_state: "ready",
+        status: "failure",
+        details: { block, error: message.slice(0, 2000) },
+      });
+      await notifyComputeVmOwner(vm, CLOUD_HOME_BLOCK_NOTICE[block]);
+    }
+  }
+  // the server keeps running (and billed) until the owner decides: shown
+  // as such, not as "stopping"
+  const shown = (err.waiting ? err.message : message).slice(0, 4000);
+  if (vm.state !== "ready" || vm.error !== shown) {
+    await updateComputeVm(vm.id, { state: "ready", error: shown });
+  }
+  if (block === "budget") {
+    // still retried, slowly, until it succeeds or the owner discards
+    await enqueueComputeWork({
+      resource_id: vm.id,
+      action: "stop",
+      idempotency_key: `cloud-home-save-retry:${vm.id}:${vm.instance_generation}:${Math.floor(Date.now() / STOP_PUSH_SLOW_RETRY_MS)}`,
+      not_before: new Date(Date.now() + STOP_PUSH_SLOW_RETRY_MS),
+      // only for this stop of this server (stop re-checks both)
+      payload: stopWorkGenerations(vm),
+    });
+  }
+  return "wait-owner";
+}
+
+/** The stop of a VM whose provider keeps stopped VMs' boot disks, but
+ * which must keep nothing (a cloud /home VM on Nebius; /home is already
+ * saved): delete the instance (no graceful stop first: nothing on it is
+ * kept), then its boot disk, then forget the disk's id so the next start
+ * creates a new one. Whatever fails leaves the stop pending and retried,
+ * never a VM marked stopped with a disk left: the next start would not
+ * reuse it, but it would be billed, and nothing else would delete it. Once
+ * the instance is gone its address is cleared, so a retry does not try to
+ * save /home from a server that no longer exists. */
+async function deleteInstanceAndBootDiskForStop(vm: ComputeVmRow) {
+  try {
+    await observeVmPhase(vm, "provider_delete_instance_for_stop", async () =>
+      detachNebiusComputeVmForIntentionalStop(vm),
+    );
+  } catch (err) {
+    throw new RetryableComputeWorkError(
+      `Deleting the server failed; the stop will be retried: ${(err as Error)?.message ?? err}`,
+      new Date(Date.now() + 2 * 60_000),
+    );
+  }
+  // the server is gone: recorded first (in the instance row, so a crash
+  // before the address is cleared doesn't make a retry try to save /home
+  // from a dead host: the plan then sees a known-gone server), then the
+  // address with the disk still to delete (durable: every later stop,
+  // reconcile, start or move finishes or waits for it), and the instance's
+  // hold on its volumes
+  await updateComputeInstance(vm, { stopped: true });
+  const pending: ComputeVmStopCleanupPending = {
+    provider: vm.provider,
+    region: vm.region,
+    boot_disk_name: vm.boot_disk_id ?? null,
+    boot_disk_provider_id: vm.metadata?.runtime?.diskIds?.boot
+      ? `${vm.metadata.runtime.diskIds.boot}`
+      : null,
+    instance_generation: vm.instance_generation ?? null,
+    since: new Date().toISOString(),
+  };
+  vm = (await markComputeVmStopCleanupPending(vm.id, pending)) ?? vm;
+  if (cloudHomeEnabled(vm)) await cloudHomeInstanceGone(vm);
+  await finishStopCleanup(vm);
+}
+
+/** Delete the boot disk a stop left (its instance is already deleted), then
+ * forget it and the pending cleanup together. A failure leaves both, and the
+ * VM "stopping" (never stopped), retried. The disk is deleted where it was
+ * (a VM can't move while this is pending). */
+async function finishStopCleanup(vm: ComputeVmRow): Promise<ComputeVmRow> {
+  const pending = stopCleanupPending(vm);
+  const target: ComputeVmRow = pending
+    ? {
+        ...vm,
+        provider: pending.provider as ComputeVmRow["provider"],
+        region: pending.region,
+        boot_disk_id: pending.boot_disk_name ?? vm.boot_disk_id,
+        metadata: {
+          ...(vm.metadata ?? {}),
+          runtime: {
+            ...(vm.metadata?.runtime ?? {}),
+            diskIds: {
+              ...(vm.metadata?.runtime?.diskIds ?? {}),
+              ...(pending.boot_disk_provider_id
+                ? { boot: pending.boot_disk_provider_id }
+                : {}),
+            },
+          },
+        },
+      }
+    : vm;
+  try {
+    await observeVmPhase(target, "provider_delete_boot_disk_for_stop", () =>
+      deleteProviderComputeBootDisk(target),
+    );
+  } catch (err) {
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
+    throw new RetryableComputeWorkError(
+      `Deleting the server's boot disk failed; the stop will be retried: ${(err as Error)?.message ?? err}`,
+      new Date(Date.now() + 2 * 60_000),
+      "stopping",
+    );
+  }
+  return (await clearComputeVmBootDiskId(vm.id)) ?? vm;
+}
+
+/** The VM as it was where it moved from, for deleting what is left there
+ * (with that location's credentials). */
+export function oldLocationVm(
+  vm: ComputeVmRow,
+  cleanup: OldLocationCleanup,
+): ComputeVmRow {
+  const { runtime: _runtime, ...metadata } = vm.metadata ?? {};
+  return {
+    ...vm,
+    provider: cleanup.provider,
+    region: cleanup.region,
+    zone: null,
+    provider_instance_id: cleanup.instance_id,
+    boot_disk_id: cleanup.boot_disk_name,
+    public_ip: null,
+    metadata: {
+      ...metadata,
+      provider_instance_name: cleanup.instance_name,
+      ...(cleanup.boot_disk_provider_id
+        ? { runtime: { diskIds: { boot: cleanup.boot_disk_provider_id } } }
+        : {}),
+    },
+  };
+}
+
+/** Delete what a moved VM may have left where it was: any instance and
+ * boot disk of its name there (by recorded id and by name), and make sure
+ * no disk is left. A failure is retried later, leaving the VM as it is
+ * (it may be running elsewhere by then); until it succeeds the VM can't
+ * move again. Back where it was, its own stops and starts own that name:
+ * nothing is deleted. */
+async function cleanupOldLocation(vm: ComputeVmRow) {
+  const cleanup = vm.metadata?.old_location_cleanup as
+    | OldLocationCleanup
+    | undefined;
+  if (!cleanup) return;
+  if (cleanup.provider !== vm.provider || cleanup.region !== vm.region) {
+    const old = oldLocationVm(vm, cleanup);
+    try {
+      await observeVmPhase(old, "provider_delete_old_location_instance", () =>
+        detachNebiusComputeVmForIntentionalStop(old),
+      );
+      await observeVmPhase(old, "provider_delete_old_location_boot_disk", () =>
+        deleteProviderComputeBootDisk(old),
+      );
+    } catch (err) {
+      if (err instanceof ComputeWorkLeaseLostError) throw err;
+      throw new RetryableComputeWorkError(
+        `Deleting what this VM left in ${cleanup.provider} ${cleanup.region} failed; it will be retried: ${(err as Error)?.message ?? err}`,
+        new Date(Date.now() + 10 * 60_000),
+        null,
+      );
+    }
+    logger.info("deleted what a moved managed compute VM left behind", {
+      vm: vm.id.slice(0, 8),
+      provider: cleanup.provider,
+      region: cleanup.region,
+    });
+  }
+  await clearComputeVmOldLocationCleanup(vm.id, cleanup as any);
+}
+
 async function remove(vm: ComputeVmRow) {
+  if (
+    cloudHomeEnabled(vm) &&
+    vm.metadata?.[CLOUD_HOME_ON_DELETE_KEY] === "keep"
+  ) {
+    // (a stopped VM's copy was saved and released at its stop: nothing)
+    // the owner keeps /home: its server's copy is saved first, exactly like
+    // a stop's final save (a deletion is never undone, so it stays wanted).
+    // If that can't be done, the server is kept and the owner told, as for
+    // a stop; their "Stop and discard unsaved changes" lets it go on.
+    if (
+      (await finalCloudHomeSave(
+        vm,
+        null,
+        async () => true,
+        (latest) => latest.desired_state === "deleted",
+      )) !== "proceed"
+    )
+      return;
+  }
   await updateComputeVm(vm.id, {
     state: "deleting",
     desired_state: "deleted",
@@ -3009,6 +3901,10 @@ async function remove(vm: ComputeVmRow) {
   }
   await renewCurrentComputeWorkLease();
   await detachComputeVolumeFromVm(vm.id);
+  // The server is gone, so nothing writes to its cloud /home any more: a
+  // kept volume is detached for its owner, and one being deleted (crypto-
+  // shredded when the deletion was decided) may now have its objects removed.
+  await detachCloudVolumesOfDeletedVm(vm.id);
   const next = (await updateComputeVm(vm.id, {
     state: "deleted",
     desired_state: "deleted",
@@ -3344,9 +4240,46 @@ async function reconcile(vm: ComputeVmRow) {
     if (observed.status === "running" || observed.status === "starting") {
       return await stop(vm);
     }
+    // a failed server (e.g. Hyperstack ERROR) of a VM whose stop deletes the
+    // server is still there, and may be billed: the stop deletes it
+    if (
+      observed.status === "error" &&
+      !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance
+    ) {
+      return await stop(vm);
+    }
     if (providerStopIncomplete(observed.instance)) {
       return await retryIncompleteStop(vm);
     }
+    // likewise one still listed as stopped or being deleted: the stop is not
+    // done until it is gone (shown as stopping, "cleaning up")
+    if (
+      observed.status === "stopped" &&
+      observed.instance &&
+      !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance
+    ) {
+      return await stop(vm);
+    }
+    if (
+      (observed.status === "missing" || observed.status === "stopped") &&
+      stopDeletesKeptBootDisk(vm) &&
+      vm.state !== "stopped" &&
+      (stopCleanupPending(vm) ||
+        vm.metadata?.runtime?.diskIds?.boot ||
+        observed.status === "stopped")
+    ) {
+      // the server is gone, or stopped by the provider (e.g. a Spot price
+      // stop), but what its stop must delete may be left (the instance, its
+      // boot disk): only a finished stop marks it stopped, never with
+      // something still billed
+      return await stop(vm);
+    }
+    // the recorded id is gone, but a server of the VM may still be there
+    // under its name (or the provider couldn't be asked): a VM whose stops
+    // delete the server is marked stopped only on the same id-and-name
+    // confirmation the stop itself makes; until then it stays stopping,
+    // cleaning up, and nothing below runs
+    if (vm.state !== "stopped") await confirmServerDeletedForStop(vm);
     if (incompleteStopAttempts(vm)) {
       await updateComputeVmProviderObservation(vm.id, {
         incomplete_stop_attempts: 0,
@@ -3420,6 +4353,14 @@ async function reconcile(vm: ComputeVmRow) {
     ) {
       await markReady(vm, observed.instance ?? {});
     } else {
+      if (cloudHomeEnabled(vm) && (await cloudHomeStopCancelled(vm))) {
+        // the owner wants it running again after a stop whose final save
+        // revoked the user's SSH keys (and stopped their processes)
+        await observeVmPhase(vm, "sync_ssh_authorized_keys", async () =>
+          ensureProviderComputeSshAccess(vm),
+        );
+        vm = (await updateComputeVm(vm.id, { error: null })) ?? vm;
+      }
       if (vm.dns_state !== "ready") vm = await ensureVmDns(vm);
       const projectAccess = await listComputeVmProjectAccess({
         vm_id: vm.id,
@@ -3584,8 +4525,19 @@ export async function stopForNebiusSpotPrice(
     resource_id: vm.id,
     action: "stop",
     idempotency_key: `spot-price-stop:${vm.id}:${vm.instance_generation}:${detectedAt}`,
+    payload: stopWorkGenerations(stopped),
   });
 }
+
+/** Work that finishes a stop's pending cleanup first (stopCleanupPending). */
+const STOP_CLEANUP_FIRST = new Set([
+  "provision",
+  "start",
+  "stop",
+  "reconcile",
+  "delete",
+  "probe_spot",
+]);
 
 export async function handleComputeWork(row: ComputeWorkRow) {
   if (row.resource_kind === "volume") {
@@ -3638,8 +4590,15 @@ export async function handleComputeWork(row: ComputeWorkRow) {
         );
     }
   }
-  const vm = await getComputeVmById(row.resource_id);
+  let vm = await getComputeVmById(row.resource_id);
   if (!isComputeVmV2(vm)) return;
+  if (stopCleanupPending(vm) && STOP_CLEANUP_FIRST.has(row.action)) {
+    // a stop deleted the server but not its boot disk: that disk is deleted
+    // before anything else happens to the VM (a start would create one of
+    // the same name; a stop or reconcile would mark it stopped with a
+    // billed disk left)
+    vm = await finishStopCleanup(vm);
+  }
   if (
     row.payload?.funding_epoch &&
     row.payload.funding_epoch !==
@@ -3679,7 +4638,18 @@ export async function handleComputeWork(row: ComputeWorkRow) {
     case "start":
       return await start(vm);
     case "stop":
-      return await stop(vm, stopWorkKeepsError(row.idempotency_key));
+      return await stop(
+        vm,
+        stopWorkKeepsError(row.idempotency_key),
+        // Stop work queued without generations in its payload (by an older
+        // hub, or a path that doesn't record them) is taken as meant for
+        // the VM as read now: its current stop schedule and server. It is
+        // still refused if the VM is no longer meant to be stopped, and a
+        // start that bumps stop_generation after this read makes the
+        // locked re-check (stopIntentHolds) refuse it; only a stop queued
+        // before a restart that already finished can't be told apart.
+        stopWorkGenerationsFromPayload(row.payload) ?? stopWorkGenerations(vm),
+      );
     case "delete":
       return await remove(vm);
     case "reconcile":
@@ -3690,6 +4660,13 @@ export async function handleComputeWork(row: ComputeWorkRow) {
       return await transitionVmFunding(vm, row.payload?.funding_mode);
     case "probe_spot":
       return await probeAndReturnToSpot(vm);
+    case "cloud_home_save":
+      return await cloudHomeSave(
+        vm,
+        row.payload?.trigger === "user" ? "user" : "timer",
+      );
+    case OLD_LOCATION_CLEANUP_ACTION:
+      return await cleanupOldLocation(vm);
     default:
       throw new Error(`unsupported compute work action '${row.action}'`);
   }
@@ -3802,17 +4779,20 @@ export function startComputeVmWorker(
             ? await getComputeVmById(row.resource_id)
             : undefined;
         if (vm) {
-          await updateComputeVm(vm.id, {
-            state: err.failureState,
-            error: err.failureState === "provisioning" ? null : error,
-          });
+          // (work that is not the VM's own lifecycle leaves its row alone)
+          if (err.failureState != null) {
+            await updateComputeVm(vm.id, {
+              state: err.failureState,
+              error: err.failureState === "provisioning" ? null : error,
+            });
+          }
           await appendComputeEvent({
             vm,
             actor_kind: "worker",
             action: row.action,
             idempotency_key: row.idempotency_key,
             old_state: vm.state,
-            new_state: err.failureState,
+            new_state: err.failureState ?? vm.state,
             status: "retrying",
             details: {
               error,
@@ -3920,6 +4900,8 @@ export function startComputeVmWorker(
         await ensureComputeScheduledStopSchema();
         queueSchemaReady = true;
         logger.info("managed compute work queue schema is ready");
+        // once: stale hub sb-cloud run dirs; can this hub run sb-cloud?
+        void cloudHomeHubStartup();
       }
       await enqueueExpiredComputeVms();
       await enqueueScheduledComputeStops();
@@ -4115,6 +5097,106 @@ export function startComputeVmWorker(
         closureSweepRunning = false;
       });
   }, intervalMs);
+  let cloudHomeSweepRunning = false;
+  const cloudHomeTimer = setInterval(() => {
+    if (stopped || !queueSchemaReady || cloudHomeSweepRunning) return;
+    cloudHomeSweepRunning = true;
+    void (async () => {
+      const bucket = Math.floor(Date.now() / 60_000);
+      for (const id of await cloudHomeVmsDueForSave()) {
+        // at most one queued save per VM (enqueue skips a duplicate)
+        await enqueueComputeWork({
+          resource_id: id,
+          action: "cloud_home_save",
+          idempotency_key: `cloud-home-save:${id}:${bucket}`,
+          payload: { trigger: "timer" },
+        });
+      }
+      // running VMs whose saves keep failing (or never run): say so loudly
+      await flagOverdueCloudHomeSaves();
+    })()
+      .catch((err) => logger.warn("cloud /home save sweep failed", { err }))
+      .finally(() => {
+        cloudHomeSweepRunning = false;
+      });
+  }, intervalMs);
+  // Deleted cloud /home volumes: remove their stored objects (the rows are
+  // the durable queue; locked objects are retried daily), then the rows;
+  // and expired kept volumes are deleted.
+  let cloudVolumeCleanupRunning = false;
+  let lastCloudVolumeCleanup = 0;
+  const cloudVolumeCleanupTimer = setInterval(() => {
+    if (
+      stopped ||
+      !queueSchemaReady ||
+      cloudVolumeCleanupRunning ||
+      Date.now() - lastCloudVolumeCleanup < 60_000
+    )
+      return;
+    lastCloudVolumeCleanup = Date.now();
+    cloudVolumeCleanupRunning = true;
+    // kept volumes: a legacy expiry is cleared (they never expire; see
+    // docs: Deletion); nothing is deleted
+    void maintainKeptCloudVolumes()
+      .catch((err) =>
+        logger.warn("kept cloud /home volume sweep failed", { err }),
+      )
+      // a deleted account's VMs and volumes on this bay are deleted
+      .then(() => sweepDeletedAccountCompute())
+      .catch((err) =>
+        logger.warn("deleted-account compute sweep failed", { err }),
+      )
+      .then(() => cleanupDeletedCloudVolumes())
+      .catch((err) =>
+        logger.warn("cloud /home volume cleanup sweep failed", { err }),
+      )
+      .finally(() => {
+        cloudVolumeCleanupRunning = false;
+      });
+  }, intervalMs);
+  // The hub's daily retention of cloud /home volumes (sb-cloud forget
+  // --prune, run on the hub), behind managed_vm_home_retention_enabled.
+  let cloudVolumeRetentionRunning = false;
+  let lastCloudVolumeRetention = 0;
+  const cloudVolumeRetentionTimer = setInterval(() => {
+    if (
+      stopped ||
+      !queueSchemaReady ||
+      cloudVolumeRetentionRunning ||
+      Date.now() - lastCloudVolumeRetention < 10 * 60_000
+    )
+      return;
+    lastCloudVolumeRetention = Date.now();
+    cloudVolumeRetentionRunning = true;
+    void runCloudVolumeRetention()
+      .catch((err) =>
+        logger.warn("cloud /home retention sweep failed", { err }),
+      )
+      .finally(() => {
+        cloudVolumeRetentionRunning = false;
+      });
+  }, intervalMs);
+  // Cloud /home's per-region buckets: created, configured and verified
+  // hourly (and soon after start); a region's new volumes wait for its
+  // bucket to be verified.
+  let vmHomeBucketCheckRunning = false;
+  let lastVmHomeBucketCheck = 0;
+  const vmHomeBucketTimer = setInterval(() => {
+    if (
+      stopped ||
+      !queueSchemaReady ||
+      vmHomeBucketCheckRunning ||
+      Date.now() - lastVmHomeBucketCheck < VMHOME_BUCKET_CHECK_INTERVAL_MS
+    )
+      return;
+    lastVmHomeBucketCheck = Date.now();
+    vmHomeBucketCheckRunning = true;
+    void refreshVmHomeBuckets()
+      .catch((err) => logger.warn("cloud /home bucket check failed", { err }))
+      .finally(() => {
+        vmHomeBucketCheckRunning = false;
+      });
+  }, intervalMs);
   const stopTimer = setInterval(() => {
     if (stopped || !queueSchemaReady || stopSweepRunning) return;
     stopSweepRunning = true;
@@ -4139,5 +5221,9 @@ export function startComputeVmWorker(
     clearInterval(fundingTimer);
     clearInterval(closureTimer);
     clearInterval(stopTimer);
+    clearInterval(cloudHomeTimer);
+    clearInterval(cloudVolumeCleanupTimer);
+    clearInterval(cloudVolumeRetentionTimer);
+    clearInterval(vmHomeBucketTimer);
   };
 }

@@ -12,6 +12,7 @@ import {
 } from "@cocalc/database/settings/server-settings";
 import { deleteR2ObjectsConcurrently, scanR2Objects } from "@cocalc/backend/r2";
 import { listBuckets as listR2Buckets } from "@cocalc/server/project-backup/r2";
+import { vmHomeBucketRegion } from "@cocalc/server/compute/cloud-home/buckets";
 import { updateLro } from "@cocalc/server/lro/lro-db";
 import { publishLroEvent, publishLroSummary } from "@cocalc/server/lro/stream";
 import type { LroSummary } from "@cocalc/conat/hub/api/lro";
@@ -533,7 +534,8 @@ function classifyDnsRecords(opts: {
   });
 }
 
-async function classifyR2Buckets(opts: {
+/** (exported for tests) */
+export async function classifyR2Buckets(opts: {
   names: string[];
   includeR2: boolean;
   bucketPrefix?: string;
@@ -569,6 +571,17 @@ async function classifyR2Buckets(opts: {
         name,
         reason: "bucket is referenced by CoCalc bucket metadata",
         details,
+      });
+      continue;
+    }
+    if (vmHomeBucketRegion(prefix, name)) {
+      resources.push({
+        kind: "r2_bucket",
+        classification: "safe_owned",
+        name,
+        reason:
+          "cloud /home bucket (managed VM /home volumes); its lock/ rule is removed before its objects are deleted",
+        details: { ...details, cloud_home: true },
       });
       continue;
     }
@@ -1261,6 +1274,20 @@ export async function runCloudflareTeardownApplyLro({
       if (!r2Token) throw new Error("missing Cloudflare R2 API token");
       if (!r2AccountId) throw new Error("missing Cloudflare R2 account id");
       for (const resource of r2Buckets) {
+        // a cloud /home bucket's lock rule holds lock/ objects for 7 days:
+        // removed first, or their deletes would fail
+        if (
+          resource.name &&
+          vmHomeBucketRegion(clean(settings.r2_bucket_prefix), resource.name)
+        ) {
+          await cloudflareRequest<unknown>(
+            r2Token,
+            `accounts/${r2AccountId}/r2/buckets/${encodeURIComponent(
+              resource.name,
+            )}/lock`,
+            { method: "PUT", body: JSON.stringify({ rules: [] }) },
+          );
+        }
         await deleteR2BucketContents({
           plan,
           bucket: resource,

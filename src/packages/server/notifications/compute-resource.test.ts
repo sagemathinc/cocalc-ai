@@ -68,4 +68,39 @@ describe("compute resource notices", () => {
     }
     expect(createGraph).not.toHaveBeenCalled();
   });
+
+  it("tells the owner a kept cloud /home expires soon, and how to renew", async () => {
+    const expiring = {
+      ...notice,
+      resource_kind: "cloud_volume" as const,
+      action: "delete" as const,
+      phase: "requested" as const,
+      reason: "cloud_home_volume_expiring" as const,
+      observed_at: "2026-12-17T12:00:00.000Z",
+      expires_at: "2026-12-24T12:00:00.000Z",
+      renew_days: 180,
+    };
+    await receiveComputeResourceNotice(expiring);
+    const payload = (createGraph.mock.calls[0] as any)[0].input.payload_json;
+    expect(payload.title).toBe("Kept /home data is deleted in 7 days: gpu-box");
+    expect(payload.body_markdown).toContain("expires on 2026-12-24");
+    expect(payload.body_markdown).toContain(
+      `cocalc vm volume cloud renew ${notice.resource_id}`,
+    );
+    expect(payload.body_markdown).toContain("180 more days");
+    // only fully described, and only for a cloud volume
+    for (const bad of [
+      { ...expiring, expires_at: undefined },
+      { ...expiring, renew_days: 0 },
+      { ...expiring, action: "stop" },
+      { ...expiring, phase: "completed" },
+      { ...expiring, resource_kind: "vm" },
+      { ...expiring, reason: undefined },
+      { ...notice, resource_kind: "cloud_volume" },
+    ]) {
+      await expect(receiveComputeResourceNotice(bad as any)).rejects.toThrow(
+        "Invalid resource notice",
+      );
+    }
+  });
 });

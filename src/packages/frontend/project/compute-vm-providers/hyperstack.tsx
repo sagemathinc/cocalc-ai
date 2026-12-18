@@ -232,7 +232,8 @@ export const hyperstackComputeVmUi: ComputeVmProviderUi = {
   CapacityPicker: HyperstackCapacityPicker,
   architectures: ["x86_64"],
   egressUsdPerGb: 0,
-  expectedStartMs: 2 * 60_000,
+  // SSH-ready with /home restored: 3-5 min on a pilot (Dec 2026)
+  expectedStartMs: 5 * 60_000,
   persistentVolumeLabel: "/home volume",
 
   regionOptions: (hostCatalog) =>

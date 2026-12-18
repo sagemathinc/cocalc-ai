@@ -20,7 +20,7 @@ function vm(overrides: Partial<ComputeVm> = {}) {
 describe("vmStartupExpectation", () => {
   it("sets expectations before a provider generation is recorded", () => {
     expect(vmStartupExpectation(vm(), NOW)).toEqual({
-      text: "Usually SSH-ready in about 2 min",
+      text: "Usually SSH-ready in about 5 min",
       takingLongerThanUsual: false,
     });
   });
@@ -37,7 +37,7 @@ describe("vmStartupExpectation", () => {
         NOW,
       ),
     ).toEqual({
-      text: "Usually SSH-ready in about 2 min · 48s elapsed",
+      text: "Usually SSH-ready in about 5 min · 48s elapsed",
       takingLongerThanUsual: false,
     });
   });
@@ -48,13 +48,13 @@ describe("vmStartupExpectation", () => {
         vm({
           current_instance_timing: {
             generation: 3,
-            created_at: new Date(NOW - 4 * 60_000 - 12_000),
+            created_at: new Date(NOW - 10 * 60_000 - 12_000),
           },
         }),
         NOW,
       ),
     ).toEqual({
-      text: "Taking longer than usual · 4m 12s elapsed",
+      text: "Taking longer than usual · 10m 12s elapsed",
       takingLongerThanUsual: true,
     });
   });
@@ -78,7 +78,7 @@ describe("vmStartupExpectation", () => {
     expect(
       vmStartupExpectation(vm({ current_instance_timing: previous }), NOW),
     ).toEqual({
-      text: "Usually SSH-ready in about 2 min",
+      text: "Usually SSH-ready in about 5 min",
       takingLongerThanUsual: false,
     });
     // an instance that never became ready, from before the last stop
@@ -94,8 +94,71 @@ describe("vmStartupExpectation", () => {
         NOW,
       ),
     ).toEqual({
-      text: "Usually SSH-ready in about 2 min",
+      text: "Usually SSH-ready in about 5 min",
       takingLongerThanUsual: false,
     });
+  });
+
+  // seen on a pilot: "Taking longer than usual · 187m" the instant Start
+  // was clicked, from an earlier attempt's instance that never became ready
+  it("counts a start from this browser's click, not an older attempt", () => {
+    const olderAttempt = {
+      generation: 4,
+      created_at: new Date(NOW - 187 * 60_000),
+    };
+    expect(
+      vmStartupExpectation(
+        vm({ current_instance_timing: olderAttempt }),
+        NOW,
+        NOW - 5_000,
+      ),
+    ).toEqual({
+      text: "Usually SSH-ready in about 5 min · 5s elapsed",
+      takingLongerThanUsual: false,
+    });
+    // once the new instance exists, still from the click
+    expect(
+      vmStartupExpectation(
+        vm({
+          current_instance_timing: {
+            generation: 5,
+            created_at: new Date(NOW - 60_000),
+          },
+        }),
+        NOW,
+        NOW - 90_000,
+      ),
+    ).toEqual({
+      text: "Usually SSH-ready in about 5 min · 1m 30s elapsed",
+      takingLongerThanUsual: false,
+    });
+    // a stuck start is still called out
+    expect(
+      vmStartupExpectation(vm(), NOW, NOW - 11 * 60_000)?.takingLongerThanUsual,
+    ).toBe(true);
+  });
+
+  it("ignores a click that belongs to an earlier start", () => {
+    // stopped since the click: a later start made elsewhere
+    expect(
+      vmStartupExpectation(
+        vm({
+          stopped_at: new Date(NOW - 3600_000),
+          current_instance_timing: {
+            generation: 6,
+            created_at: new Date(NOW - 20_000),
+          },
+        }),
+        NOW,
+        NOW - 2 * 3600_000,
+      ),
+    ).toEqual({
+      text: "Usually SSH-ready in about 5 min · 20s elapsed",
+      takingLongerThanUsual: false,
+    });
+    // far too old
+    expect(vmStartupExpectation(vm(), NOW, NOW - 7 * 3600_000)?.text).toBe(
+      "Usually SSH-ready in about 5 min",
+    );
   });
 });

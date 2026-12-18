@@ -49,6 +49,7 @@ const TURN = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 const HOST = "ffffffff-ffff-4fff-8fff-ffffffffffff";
 const INVITE = "12121212-1212-4212-8212-121212121212";
 const VM = "34343434-3434-4343-8343-343434343434";
+const CLOUD_VOLUME = "56565656-5656-4565-8565-565656565656";
 
 function backupSecret(secret: string, key: Buffer): string {
   const iv = randomBytes(12);
@@ -125,6 +126,20 @@ describe("site master key rotation re-encryption", () => {
       [VM, enc(`compute-vm-ssh-identity:${VM}`, "vm-private-key")],
     );
     await pool.query(
+      `INSERT INTO compute_cloud_volumes(id, vm_id, role, owning_bay_id, password_encrypted)
+       VALUES ($1, $2, 'home', 'bay-0', $3)`,
+      [
+        CLOUD_VOLUME,
+        VM,
+        enc(`sb-cloud-volume:v1:${CLOUD_VOLUME}:home:bay-0`, "volume-password"),
+      ],
+    );
+    await pool.query(
+      `INSERT INTO compute_cloud_home_keys(name, key_encrypted)
+       VALUES ('retention', $1)`,
+      [enc("compute-cloud-home-key:retention", "hub-retention-key")],
+    );
+    await pool.query(
       `INSERT INTO project_collab_invites(invite_id, project_id, email_ciphertext, email_hash, token_ciphertext)
        VALUES ($1, $2, $3, $4, $5)`,
       [
@@ -163,7 +178,7 @@ describe("site master key rotation re-encryption", () => {
     const report = await runMasterKeyMigration();
     expect(report.totals.errors).toBe(0);
     expect(report.totals.to_migrate).toBe(0);
-    expect(report.totals.current).toBe(12);
+    expect(report.totals.current).toBe(14);
   });
 
   it("moves every store from a retired key to the new active key", async () => {
@@ -180,8 +195,8 @@ describe("site master key rotation re-encryption", () => {
     ]);
     expect(dry.totals).toMatchObject({
       errors: 0,
-      rotated: 12,
-      to_migrate: 12,
+      rotated: 14,
+      to_migrate: 14,
     });
     for (const table of dry.tables.filter((t) => t.total > 0)) {
       expect(table.by_key).toEqual({
@@ -190,13 +205,13 @@ describe("site master key rotation re-encryption", () => {
     }
 
     const executed = await runMasterKeyMigration({ execute: true });
-    expect(executed.totals.migrated).toBe(12);
+    expect(executed.totals.migrated).toBe(14);
     const after = await runMasterKeyMigration();
     expect(after.totals).toMatchObject({
       rotated: 0,
       to_migrate: 0,
       errors: 0,
-      current: 12,
+      current: 14,
     });
 
     // Everything now decrypts with K2 alone.
@@ -236,6 +251,22 @@ describe("site master key rotation re-encryption", () => {
         settings2,
       ),
     ).toBe("vm-private-key");
+    expect(
+      decryptSecretSettingValue(
+        `sb-cloud-volume:v1:${CLOUD_VOLUME}:home:bay-0`,
+        (await one("SELECT password_encrypted FROM compute_cloud_volumes"))
+          .password_encrypted,
+        settings2,
+      ),
+    ).toBe("volume-password");
+    expect(
+      decryptSecretSettingValue(
+        "compute-cloud-home-key:retention",
+        (await one("SELECT key_encrypted FROM compute_cloud_home_keys"))
+          .key_encrypted,
+        settings2,
+      ),
+    ).toBe("hub-retention-key");
     const invite = await one(
       "SELECT email_ciphertext, email_hash, token_ciphertext FROM project_collab_invites",
     );

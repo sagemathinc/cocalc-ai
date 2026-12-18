@@ -366,7 +366,18 @@ export const DANGEROUS_RPC_DECISIONS: Record<string, DangerousRpcDecision> = {
   },
   "compute.deleteVm": {
     decision: "fresh-auth-required",
-    reason: "deletes a managed compute VM and its persistent root disk",
+    reason:
+      "deletes a managed compute VM and its persistent root disk, and by default its cloud /home (crypto-shredded at once)",
+  },
+  "compute.deleteCloudVolume": {
+    decision: "fresh-auth-required",
+    reason:
+      "irreversibly deletes a kept cloud /home volume: crypto-shredded at once, stored bytes removed",
+  },
+  "compute.renewCloudVolume": {
+    decision: "fresh-auth-required",
+    reason:
+      "extends how long a kept cloud /home volume (billed storage) is retained before it is deleted",
   },
   "compute.grantVmProjectAccess": {
     decision: "fresh-auth-required",
@@ -422,11 +433,22 @@ export const DANGEROUS_RPC_DECISIONS: Record<string, DangerousRpcDecision> = {
   },
   "compute.startVm": {
     decision: "fresh-auth-not-required",
-    reason: "starts an owned VM inside its existing TTL and cost envelope",
+    reason:
+      "starts an owned VM inside its existing TTL; the handler requires the owner's fresh auth (or an agent grant) for every start, and a boot_disk_gb different from the VM's is first applied as a machine change (setVmMachineType: the disk is resized and the running rate repriced, also behind fresh auth), so the start commits only at the rate it checked",
   },
   "compute.stopVm": {
     decision: "fresh-auth-not-required",
     reason: "stops an owned managed compute VM",
+  },
+  "compute.stopVmDiscardUnsaved": {
+    decision: "fresh-auth-required",
+    reason:
+      "deletes a cloud /home VM's server without saving /home: the owner's changes since the last save are lost",
+  },
+  "compute.saveCloudHome": {
+    decision: "fresh-auth-not-required",
+    reason:
+      "queues the periodic save of an owned running VM's cloud /home sooner; it only adds a newer snapshot",
   },
   "adminDb.diagnostic": {
     decision: "fresh-auth-not-required",

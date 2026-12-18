@@ -10,6 +10,7 @@ import {
   scanR2Objects,
   type R2ObjectListEntry,
 } from "@cocalc/backend/r2";
+import { vmHomeBucketRegion } from "@cocalc/server/compute/cloud-home/buckets";
 import getLogger from "@cocalc/backend/logger";
 import { updateLro } from "@cocalc/server/lro/lro-db";
 import { publishLroEvent, publishLroSummary } from "@cocalc/server/lro/stream";
@@ -98,6 +99,10 @@ export type CloudflareR2BucketUsage = {
     status?: string;
     project_backup_repos?: number;
     assigned_projects?: number;
+    /** cloud /home buckets: volumes recorded in this bucket (on this bay) */
+    cloud_home_volumes?: number;
+    /** and their measured size (history included), where measured */
+    cloud_home_stored_bytes?: number;
   };
 };
 
@@ -531,6 +536,54 @@ async function loadBucketDatabaseInfo(): Promise<
   }
 }
 
+/** The cloud /home buckets (`${r2_bucket_prefix}-vmhome-${region}`), with
+ * the volumes this bay recorded in each. */
+async function loadCloudHomeBucketInfo(
+  prefix: string | undefined,
+  names: readonly string[],
+): Promise<Map<string, NonNullable<CloudflareR2BucketUsage["database"]>>> {
+  const out = new Map<
+    string,
+    NonNullable<CloudflareR2BucketUsage["database"]>
+  >();
+  for (const name of names) {
+    const region = vmHomeBucketRegion(prefix, name);
+    if (region) {
+      out.set(name, {
+        known: true,
+        provider: "r2",
+        purpose: "cloud-home",
+        region,
+        cloud_home_volumes: 0,
+      });
+    }
+  }
+  if (out.size === 0) return out;
+  try {
+    const { rows } = await pool().query<{
+      bucket: string;
+      volumes: number | string;
+      stored: number | string | null;
+    }>(
+      `SELECT bucket, COUNT(*)::INTEGER AS volumes,
+              SUM(stored_bytes)::BIGINT AS stored
+         FROM compute_cloud_volumes
+        WHERE bucket = ANY($1::text[])
+        GROUP BY bucket`,
+      [[...out.keys()]],
+    );
+    for (const row of rows) {
+      const info = out.get(row.bucket);
+      if (!info) continue;
+      info.cloud_home_volumes = Number(row.volumes ?? 0);
+      if (row.stored != null) info.cloud_home_stored_bytes = Number(row.stored);
+    }
+  } catch {
+    // (counts are a convenience; the bucket is still marked)
+  }
+  return out;
+}
+
 function bucketNameForMetricAliases(bucket: CloudflareBucket): string[] {
   const name = clean(bucket.name);
   if (!name) return [];
@@ -580,7 +633,13 @@ export async function getCloudflareR2Usage({
       `no Cloudflare R2 buckets match configured prefix '${bucketPrefix}-' among ${allBuckets.length} visible buckets; use --all to inspect every visible bucket`,
     );
   }
-  const dbInfo = await loadBucketDatabaseInfo();
+  const dbInfo = new Map([
+    ...(await loadBucketDatabaseInfo()),
+    ...(await loadCloudHomeBucketInfo(
+      bucketPrefix,
+      buckets.map((b) => clean(b.name) ?? ""),
+    )),
+  ]);
   const endDate = new Date();
   const startDate = new Date(endDate.getTime() - 24 * 60 * 60 * 1000);
   let metrics = new Map<string, GraphqlR2StorageRow>();
@@ -743,7 +802,15 @@ async function ensureAuditCacheTable(): Promise<void> {
   );
 }
 
-function categoryForKey(key: string): string {
+/** (exported for tests) */
+export function categoryForKey(key: string): string {
+  // cloud /home buckets: volume data, and sb-cloud's locks
+  if (key.startsWith("vols/")) {
+    return "cloud_home_volumes";
+  }
+  if (key.startsWith("lock/")) {
+    return "cloud_home_locks";
+  }
   if (key.startsWith("project-backup-index/v1/")) {
     return "project_backup_index";
   }
@@ -1076,7 +1143,13 @@ export async function auditCloudflareR2Bucket({
     if (cached) return cached;
   }
 
-  const dbInfo = await loadBucketDatabaseInfo();
+  const dbInfo = new Map([
+    ...(await loadBucketDatabaseInfo()),
+    ...(await loadCloudHomeBucketInfo(
+      clean((await getServerSettings()).r2_bucket_prefix),
+      [bucketName],
+    )),
+  ]);
   const categories = new Map<
     string,
     { object_count: number; total_bytes: number; examples: string[] }
@@ -1230,7 +1303,7 @@ export async function auditCloudflareR2Bucket({
     warnings: [],
     notes: [
       "This audit is based on live S3 ListObjectsV2 metadata and is exact for objects visible to the configured R2 S3 credentials.",
-      "The refined breakdown treats rustic/* as rustic repositories, project-backup-index/v1/* as backup index files, rootfs-images/* as rootfs image artifacts, bay-backups/* as legacy bay backup files, and everything else as other bucket usage.",
+      "The refined breakdown treats rustic/* as rustic repositories, project-backup-index/v1/* as backup index files, rootfs-images/* as rootfs image artifacts, bay-backups/* as legacy bay backup files, vols/* and lock/* (in cloud /home buckets) as managed VM /home volumes and their locks, and everything else as other bucket usage.",
     ],
   };
   await saveCachedAudit(result);

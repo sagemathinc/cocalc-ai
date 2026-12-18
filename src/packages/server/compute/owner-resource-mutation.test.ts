@@ -4,6 +4,7 @@
  */
 import { randomUUID } from "node:crypto";
 import {
+  routeCloudVolumeMutation,
   routeComputeOwnerMutation,
   computeOwnerMutationOnBay,
   requireComputeOwnerFreshAuth,
@@ -16,6 +17,8 @@ const mockRemoteAuth = jest.fn();
 const mockAuth = jest.fn();
 const mockQuery = jest.fn();
 const mockStop = jest.fn();
+const mockCloudVolumes = jest.fn();
+const mockCloudVolumeApi = jest.fn();
 let mockBay = "home";
 let mockMulti = true;
 jest.mock("@cocalc/server/bay-config", () => ({
@@ -50,10 +53,18 @@ jest.mock("./owner-resource-routing", () => ({
   ...jest.requireActual("./owner-resource-routing"),
   routeComputeOwnerRead: () => true,
   listComputeOwnerResources: (r) => mockResources(r),
+  listComputeOwnerCloudVolumesByBay: async (r) => {
+    const listed = await mockCloudVolumes(r);
+    return Array.isArray(listed)
+      ? { volumes: listed, unavailable: [] }
+      : listed;
+  },
   withLocalComputeResource: (fn) => fn(),
 }));
 jest.mock("@cocalc/server/conat/api/compute", () => ({
   stopVm: (r) => mockStop(r),
+  deleteCloudVolume: (r) => mockCloudVolumeApi("deleteCloudVolume", r),
+  renewCloudVolume: (r) => mockCloudVolumeApi("renewCloudVolume", r),
 }));
 
 const account_id = randomUUID(),
@@ -230,5 +241,137 @@ describe("agent callers across bays", () => {
       idempotency_key: randomUUID(),
     });
     expect(mockMutate.mock.calls[0][0].opts.account_id).toBe(account_id);
+  });
+});
+
+describe("cloud /home volumes", () => {
+  const volume = (bay: string) => ({
+    id: randomUUID(),
+    owner_account_id: account_id,
+    owning_bay_id: bay,
+  });
+
+  it.each(["deleteCloudVolume", "renewCloudVolume"] as const)(
+    "%s is forwarded to the volume's owning bay with the session, never as an agent",
+    async (method) => {
+      const v = volume("resource");
+      mockCloudVolumes.mockResolvedValue([volume("home"), v]);
+      mockMutate.mockResolvedValue({ ...v, value: [] });
+      const idempotency_key = randomUUID();
+      await expect(
+        routeCloudVolumeMutation(method, {
+          account_id,
+          id: v.id,
+          idempotency_key,
+          browser_id: randomUUID(),
+        }),
+      ).resolves.toBe(true);
+      expect(mockCloudVolumes).toHaveBeenCalledWith(account_id);
+      expect(mockMutate).toHaveBeenCalledWith({
+        method,
+        account_home_bay: "home",
+        opts: {
+          account_id,
+          id: v.id,
+          idempotency_key,
+          session_hash: "test-session-hash",
+        },
+      });
+    },
+  );
+
+  it("runs locally for a volume this bay owns or one not found", async () => {
+    const v = volume("home");
+    mockCloudVolumes.mockResolvedValue([v]);
+    for (const id of [v.id, randomUUID()]) {
+      await expect(
+        routeCloudVolumeMutation("deleteCloudVolume", {
+          account_id,
+          id,
+          idempotency_key: randomUUID(),
+        }),
+      ).resolves.toBe(false);
+    }
+    expect(mockMutate).not.toHaveBeenCalled();
+  });
+
+  it("an unreachable bay matters only when the volume isn't found elsewhere", async () => {
+    const v = volume("resource");
+    mockCloudVolumes.mockResolvedValue({
+      volumes: [v],
+      unavailable: [{ bay_id: "other", error: "timeout" }],
+    });
+    mockMutate.mockResolvedValue({ ...v, value: [] });
+    await routeCloudVolumeMutation("renewCloudVolume", {
+      account_id,
+      id: v.id,
+      idempotency_key: randomUUID(),
+    });
+    expect(mockMutate).toHaveBeenCalled();
+    await expect(
+      routeCloudVolumeMutation("renewCloudVolume", {
+        account_id,
+        id: randomUUID(),
+        idempotency_key: randomUUID(),
+      }),
+    ).rejects.toThrow(/Bay other can't be reached/);
+  });
+
+  it("rejects an answer from a bay that isn't the volume's", async () => {
+    const v = volume("resource");
+    mockCloudVolumes.mockResolvedValue([v]);
+    mockMutate.mockResolvedValue({ ...v, owning_bay_id: "other", value: [] });
+    await expect(
+      routeCloudVolumeMutation("renewCloudVolume", {
+        account_id,
+        id: v.id,
+        idempotency_key: randomUUID(),
+      }),
+    ).rejects.toThrow(/authority changed/);
+  });
+
+  it("the owning bay checks the volume's row, then runs the local implementation", async () => {
+    mockBay = "resource";
+    const vid = randomUUID();
+    const opts = { account_id, id: vid, idempotency_key: randomUUID() };
+    mockCloudVolumeApi.mockResolvedValue([]);
+    const result = await computeOwnerMutationOnBay({
+      method: "deleteCloudVolume",
+      account_home_bay: "home",
+      opts,
+    });
+    expect(mockQuery).toHaveBeenCalledWith(
+      expect.stringContaining("FROM compute_cloud_volumes WHERE id=$1"),
+      [vid, account_id, "resource"],
+    );
+    expect(mockCloudVolumeApi).toHaveBeenCalledWith("deleteCloudVolume", opts);
+    expect(result).toEqual({
+      id: vid,
+      owner_account_id: account_id,
+      owning_bay_id: "resource",
+      value: [],
+    });
+  });
+
+  it("the owning bay refuses an agent", async () => {
+    mockBay = "resource";
+    await expect(
+      computeOwnerMutationOnBay({
+        method: "renewCloudVolume",
+        account_home_bay: "home",
+        opts: {
+          id: randomUUID(),
+          idempotency_key: randomUUID(),
+          agent_auth: {
+            account_id,
+            project_id: randomUUID(),
+            token_fingerprint: "a".repeat(64),
+            issued_at_s: 1,
+            expires_at_s: 2,
+          },
+        } as any,
+      }),
+    ).rejects.toThrow(/not found or access denied/);
+    expect(mockCloudVolumeApi).not.toHaveBeenCalled();
   });
 });

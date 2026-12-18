@@ -32,13 +32,162 @@ import {
   inspectProviderComputeVm,
   runtimeFor,
 } from "../provider";
-import type {
-  ManagedComputeProviderAdapter,
-  ProviderInventory,
-  ProviderInventoryRequest,
+import {
+  ComputeCapacityError,
+  ComputeQuotaError,
+  type ManagedComputeProviderAdapter,
+  type ProviderInventory,
+  type ProviderInventoryRequest,
 } from "./types";
+import {
+  markNebiusQuotaExhausted,
+  nebiusQuotaExceededName,
+  nebiusQuotaRefusalMessage,
+} from "./nebius-quota";
+import { invalidateNebiusQuotaCache } from "./nebius-quota-service";
+import {
+  describedNebiusError,
+  isNebiusNoCapacityError,
+  nebiusErrorReason,
+} from "./nebius-errors";
 
-const nebiusProvider = new NebiusProvider();
+/** Nebius, with a create or start that fails for a quota of ours
+ * (RESOURCE_EXHAUSTED, e.g. compute.instance.non-gpu.vcpu) or for lack of
+ * capacity classified as no capacity, so the worker leaves the VM stopped
+ * with a clear reason instead of retrying. The quota is remembered (for
+ * when quotas can't be read) and the cached quotas are read again. Any other
+ * failed operation says why (its status code, message and details), never
+ * just "Operation … failed: ". */
+export class NebiusComputeCloud extends NebiusProvider {
+  async createHost(...args: Parameters<NebiusProvider["createHost"]>) {
+    const where = {
+      region: args[0].region,
+      machine_type: `${args[0].metadata?.machine_type ?? ""}`,
+    };
+    await refuseWithoutNebiusCapacity(args[0]);
+    try {
+      return await super.createHost(...args);
+    } catch (err) {
+      throw nebiusStartError(err, where);
+    }
+  }
+
+  async startHost(...args: Parameters<NebiusProvider["startHost"]>) {
+    try {
+      return await super.startHost(...args);
+    } catch (err) {
+      throw nebiusStartError(err, {
+        // a Nebius runtime's zone is its region (runtimeFor)
+        region: `${args[0].zone ?? ""}`.trim(),
+        machine_type: `${args[0].metadata?.machine_type ?? ""}`,
+      });
+    }
+  }
+}
+
+/** Why a create or start failed, classified: a quota of ours
+ * (ComputeQuotaError), no capacity (ComputeCapacityError), or the error
+ * with its Nebius reason spelled out. */
+export function nebiusStartError(
+  err: unknown,
+  where: { region: string; machine_type: string },
+): unknown {
+  const described = describedNebiusError(err);
+  const quota = nebiusQuotaError(described, where);
+  if (quota !== described) return quota;
+  if (isNebiusNoCapacityError(err)) {
+    return new ComputeCapacityError(
+      where.machine_type,
+      where.region,
+      undefined,
+      "nebius",
+      nebiusErrorReason(err)?.slice(0, 300),
+    );
+  }
+  return described;
+}
+
+/** Before creating an instance: Nebius's Capacity Advisor (read at most a
+ * minute ago) reporting none of this preset available in the region, for
+ * the pricing model, refuses the start with no capacity, rather than
+ * creating an instance that waits in STARTING (seen in a pilot: L40S,
+ * "0 available", a start that failed after 6 minutes). Only fresh advice
+ * that says none counts; unknown or unreadable advice does not refuse. */
+async function refuseWithoutNebiusCapacity(spec: HostSpec): Promise<void> {
+  const machine_type = `${spec.metadata?.machine_type ?? ""}`;
+  if (!machine_type || !spec.region) return;
+  let advice: NebiusCapacityAdvice[];
+  try {
+    advice = await getNebiusComputeCapacityAdvice();
+  } catch {
+    return;
+  }
+  const verdict = nebiusAdvisedNoCapacity(advice, {
+    region: spec.region,
+    machine_type,
+    platform: `${spec.metadata?.platform ?? ""}` || undefined,
+    pricing_model: spec.pricing_model === "spot" ? "spot" : "on_demand",
+  });
+  if (verdict) {
+    throw new ComputeCapacityError(
+      machine_type,
+      spec.region,
+      undefined,
+      "nebius",
+      verdict,
+    );
+  }
+}
+
+/** Why the Capacity Advisor says this machine can't be had now, or
+ * undefined if it may: the best matching entry (any fabric) is fresh and
+ * has none available, or has reached its limit. Pure. */
+export function nebiusAdvisedNoCapacity(
+  advice: NebiusCapacityAdvice[],
+  want: {
+    region: string;
+    machine_type: string;
+    platform?: string;
+    pricing_model: "spot" | "on_demand";
+  },
+): string | undefined {
+  const matches = advice
+    .filter(
+      (item) =>
+        item.region === want.region &&
+        item.machine_type === want.machine_type &&
+        (!want.platform || item.platform === want.platform),
+    )
+    .map((item) => item[want.pricing_model])
+    .filter((capacity): capacity is NonNullable<typeof capacity> => !!capacity);
+  if (!matches.length) return undefined;
+  const usable = matches.some(
+    (capacity) =>
+      capacity.availability_level !== "limit_reached" &&
+      (capacity.data_state !== "fresh" || capacity.available > 0),
+  );
+  if (usable) return undefined;
+  return "Nebius Capacity Advisor reports none available";
+}
+
+/** A Nebius quota error as a ComputeQuotaError; any other error as is. */
+export function nebiusQuotaError(
+  err: unknown,
+  where: { region: string; machine_type: string },
+): unknown {
+  const quota = nebiusQuotaExceededName(err);
+  if (!quota) return err;
+  if (where.region) markNebiusQuotaExhausted(where.region, quota);
+  invalidateNebiusQuotaCache();
+  return new ComputeQuotaError(
+    where.machine_type,
+    where.region,
+    quota,
+    nebiusQuotaRefusalMessage(where.region || "this region"),
+  );
+}
+
+const nebiusProvider = new NebiusComputeCloud();
 let nebiusSecurityGroupCheck:
   | { key: string; checked_at: number; security_group_id: string }
   | undefined;
@@ -56,6 +205,11 @@ async function context(region?: string) {
   const config = await getComputeVmConfig();
   const { creds } = await getProviderContext("nebius", { region });
   return { config, creds };
+}
+
+export function resetNebiusCapacityCacheForTesting(): void {
+  nebiusCapacityCache = undefined;
+  nebiusCapacityRequests.clear();
 }
 
 export async function getNebiusComputeCapacityAdvice(): Promise<
@@ -286,6 +440,8 @@ export const nebiusComputeProviderAdapter: ManagedComputeProviderAdapter = {
     });
     return mergeManagedNebiusSpec(base, managed, securityGroupId);
   },
+  // cloud-init user_data, which Nebius does not return
+  carriesInstanceHostKey: true,
   // a Spot start under any other cap than the billed one is refused
   runtimeMetadata: (vm) =>
     vm.effective_pricing_model === "spot"
@@ -334,6 +490,43 @@ export const nebiusComputeProviderAdapter: ManagedComputeProviderAdapter = {
   },
   deleteInstanceOnly: async (runtime, creds) => {
     await nebiusProvider.deleteInstanceOnly(runtime, creds);
+  },
+  // A cloud /home VM's stop (stopDeletesKeptBootDisk): by the recorded id,
+  // then by name (a disk whose id was never recorded, e.g. from a start that
+  // failed after creating it), then make sure none is left. An instance
+  // left with the VM's name (a start that gave up before its id was
+  // recorded) would hold the disk: it is deleted first.
+  deleteBootDisk: async (vm, creds) => {
+    const instanceName = `${
+      vm.metadata?.provider_instance_name ?? vm.provider_instance_id ?? ""
+    }`;
+    if (instanceName) {
+      const instances = await nebiusProvider.listInstances(creds, {
+        namePrefix: instanceName,
+      });
+      for (const instance of instances) {
+        if (instance.name !== instanceName) continue;
+        await nebiusProvider.deleteInstanceOnly(
+          {
+            ...runtimeFor(vm),
+            instance_id: instance.instance_id,
+            metadata: {},
+          },
+          creds,
+        );
+      }
+    }
+    const id = vm.metadata?.runtime?.diskIds?.boot;
+    if (id) await nebiusProvider.deleteDiskById(`${id}`, creds);
+    await nebiusProvider.deletePersistentDisk({ name: vm.boot_disk_id }, creds);
+    if (
+      await nebiusProvider.inspectPersistentDisk(
+        { name: vm.boot_disk_id },
+        creds,
+      )
+    ) {
+      throw new Error(`Nebius boot disk '${vm.boot_disk_id}' still exists`);
+    }
   },
   ensureSshAccess: async (vm, _creds, controller) =>
     await syncManagedVmSshKeys(vm, controller),

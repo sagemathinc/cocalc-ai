@@ -83,9 +83,14 @@ import {
   type ResourceAdviceStatus_Availability,
 } from "@nebius/js-sdk/api/nebius/capacity/v1/index";
 import { GetProjectRequest } from "@nebius/js-sdk/api/nebius/iam/v2/index";
+import {
+  ListQuotaAllowancesRequest,
+  type QuotaAllowance,
+} from "@nebius/js-sdk/api/nebius/quotas/v1/index";
 import type {
   NebiusCapacityAdvice,
   NebiusCapacityAvailability,
+  NebiusQuotaAllowance,
 } from "../catalog/types";
 
 const logger = getLogger("cloud:nebius:provider");
@@ -257,6 +262,56 @@ function normalizeCapacityAvailability(
     data_state: normalizeDataState(value.dataState),
     effective_at: value.effectiveAt?.toISOString(),
   };
+}
+
+// "STATE_ACTIVE" -> "active", "USAGE_STATE_NOT_USED" -> "not_used"
+function enumName(value: unknown, prefix: string): string {
+  const name = `${(value as any)?.name ?? value ?? ""}`;
+  return (name.startsWith(prefix) ? name.slice(prefix.length) : name)
+    .toLowerCase()
+    .trim();
+}
+
+function optionalNumber(value: unknown): number | undefined {
+  if (value == null) return undefined;
+  const n = Number(`${value}`);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+export function normalizeNebiusQuotaAllowance(
+  item: QuotaAllowance,
+): NebiusQuotaAllowance | undefined {
+  const name = `${item.metadata?.name ?? ""}`.trim();
+  const region = `${item.spec?.region ?? ""}`.trim();
+  if (!name) return undefined;
+  return {
+    name,
+    region,
+    limit: optionalNumber(item.spec?.limit),
+    usage: optionalNumber(item.status?.usage) ?? 0,
+    state: enumName(item.status?.state, "STATE_") || "unspecified",
+    usage_state:
+      enumName(item.status?.usageState, "USAGE_STATE_") || "unspecified",
+    unit: `${item.status?.unit ?? ""}`,
+    service: `${item.status?.service ?? ""}`,
+    description: `${item.status?.description ?? ""}`,
+  };
+}
+
+/** The tenant of the credentials' project: capacity advice and quotas are
+ * the tenant's. */
+async function nebiusTenantId(
+  client: NebiusClient,
+  creds: NebiusProviderCreds,
+): Promise<string> {
+  const project = await client.projects.get(
+    GetProjectRequest.create({ id: creds.parentId }),
+  );
+  const tenantId = `${project.metadata?.parentId ?? ""}`.trim();
+  if (!tenantId) {
+    throw new Error(`Nebius project '${creds.parentId}' has no tenant parent`);
+  }
+  return tenantId;
 }
 
 const DISK_DELETE_MAX_ATTEMPTS = 12;
@@ -572,6 +627,7 @@ async function createDiskOrReuse(
   parentId: string,
   name: string,
   spec: DiskSpec,
+  opts?: { reuse?: boolean },
 ): Promise<string> {
   try {
     const op = await client.disks.create(
@@ -583,7 +639,7 @@ async function createDiskOrReuse(
     await op.wait();
     return op.resourceId();
   } catch (err) {
-    if (!isAlreadyExistsError(err)) throw err;
+    if (!isAlreadyExistsError(err) || opts?.reuse === false) throw err;
     const existingId = await findDiskIdByName(client, parentId, name);
     if (!existingId) {
       logger.warn("nebius: disk already exists but not found", {
@@ -596,6 +652,39 @@ async function createDiskOrReuse(
     logger.info("nebius: reusing existing disk", { name, diskId: existingId });
     return existingId;
   }
+}
+
+/** Before a boot disk that must be new (spec.metadata.fresh_boot_disk, a
+ * cloud /home VM whose stop deleted its disk): a disk left with its name
+ * (a start that failed after creating it, or a stop that could not delete
+ * it) holds nothing the VM needs, since /home is restored from cloud
+ * storage, and is deleted rather than reused. One attached to an instance
+ * is in use by something else: refuse rather than take it away. */
+async function deleteLeftoverBootDisk(
+  client: NebiusClient,
+  parentId: string,
+  name: string,
+): Promise<void> {
+  const id = await findDiskIdByName(client, parentId, name);
+  if (!id) return;
+  let disk;
+  try {
+    disk = await client.disks.get(GetDiskRequest.create({ id }));
+  } catch (err) {
+    if (isNotFoundError(err)) return;
+    throw err;
+  }
+  const attachedTo = disk.status?.readWriteAttachment ?? "";
+  if (attachedTo) {
+    throw new Error(
+      `nebius: a boot disk named '${name}' already exists and is attached to instance '${attachedTo}'; refusing to reuse or delete it`,
+    );
+  }
+  logger.info("nebius: deleting a leftover boot disk before a fresh one", {
+    name,
+    diskId: id,
+  });
+  await deleteDiskWithRetry(client, id, undefined);
 }
 
 function buildUserData(spec: HostSpec): string | undefined {
@@ -988,6 +1077,12 @@ export class NebiusProvider implements CloudProvider {
     await deleteDiskWithRetry(client, observed.id, "managed-compute-volume");
   }
 
+  /** Delete a disk by id once it is detached; a missing disk is deleted. */
+  async deleteDiskById(id: string, creds: NebiusProviderCreds): Promise<void> {
+    await using client = new NebiusClient(creds);
+    await deleteDiskWithRetry(client, id, undefined);
+  }
+
   async listPersistentDisks(
     creds: NebiusProviderCreds,
     opts?: { namePrefix?: string },
@@ -1260,6 +1355,12 @@ export class NebiusProvider implements CloudProvider {
       type: bootDiskType,
     });
     const bootDiskName = spec.metadata?.boot_disk_name ?? `${name}-boot`;
+    const freshBootDisk =
+      spec.metadata?.fresh_boot_disk === true &&
+      !spec.metadata?.boot_disk_provider_id;
+    if (freshBootDisk) {
+      await deleteLeftoverBootDisk(client, parentId, bootDiskName);
+    }
     diskIds.boot = spec.metadata?.boot_disk_provider_id
       ? spec.metadata.boot_disk_provider_id
       : await createDiskOrReuse(
@@ -1282,6 +1383,8 @@ export class NebiusProvider implements CloudProvider {
                   }),
                 },
           }),
+          // a fresh disk is never one that appeared since the delete above
+          freshBootDisk ? { reuse: false } : undefined,
         );
 
     const storageMode = spec.metadata?.storage_mode;
@@ -1623,15 +1726,7 @@ export class NebiusProvider implements CloudProvider {
     creds: NebiusProviderCreds,
   ): Promise<NebiusCapacityAdvice[]> {
     await using client = new NebiusClient(creds);
-    const project = await client.projects.get(
-      GetProjectRequest.create({ id: creds.parentId }),
-    );
-    const tenantId = `${project.metadata?.parentId ?? ""}`.trim();
-    if (!tenantId) {
-      throw new Error(
-        `Nebius project '${creds.parentId}' has no tenant parent`,
-      );
-    }
+    const tenantId = await nebiusTenantId(client, creds);
     const advice: NebiusCapacityAdvice[] = [];
     let pageToken = "";
     const seenPageTokens = new Set<string>();
@@ -1670,6 +1765,41 @@ export class NebiusProvider implements CloudProvider {
       }
     } while (pageToken);
     return advice;
+  }
+
+  /** The tenant's quota allowances in every region (Nebius quotas are the
+   * tenant's, e.g. compute.instance.non-gpu.vcpu per region), with their
+   * current usage. */
+  async listQuotaAllowances(
+    creds: NebiusProviderCreds,
+  ): Promise<NebiusQuotaAllowance[]> {
+    await using client = new NebiusClient(creds);
+    const tenantId = await nebiusTenantId(client, creds);
+    const allowances: NebiusQuotaAllowance[] = [];
+    let pageToken = "";
+    const seenPageTokens = new Set<string>();
+    do {
+      if (seenPageTokens.has(pageToken)) {
+        throw new Error("Nebius quota allowances repeated a page token");
+      }
+      seenPageTokens.add(pageToken);
+      const response = await client.quotaAllowances.list(
+        ListQuotaAllowancesRequest.create({
+          parentId: tenantId,
+          pageSize: Long.fromNumber(1000),
+          pageToken,
+        }),
+      );
+      for (const item of response.items ?? []) {
+        const allowance = normalizeNebiusQuotaAllowance(item);
+        if (allowance) allowances.push(allowance);
+      }
+      pageToken = response.nextPageToken ?? "";
+      if (allowances.length > 20_000) {
+        throw new Error("Nebius returned too many quota allowances");
+      }
+    } while (pageToken);
+    return allowances;
   }
 
   async startRefusal(

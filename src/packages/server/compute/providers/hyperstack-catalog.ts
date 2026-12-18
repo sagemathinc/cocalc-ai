@@ -78,9 +78,11 @@ let cache:
 export async function loadHyperstackCatalogData(
   apiKey: string,
   now = Date.now(),
+  opts: { fresh?: boolean } = {},
 ): Promise<HyperstackCatalogData> {
   const key = createHash("sha256").update(apiKey).digest("hex");
   if (
+    !opts.fresh &&
     cache &&
     cache.key === key &&
     now - cache.at < HYPERSTACK_CATALOG_CACHE_MS
@@ -189,13 +191,16 @@ export function hyperstackMachines(
 }
 
 /** The offered machines for the configured site, or undefined when
- * Hyperstack VMs are off or not configured. */
-export async function loadHyperstackMachines(): Promise<
-  HyperstackMachine[] | undefined
-> {
+ * Hyperstack VMs are off or not configured. fresh: read stock now (a start
+ * checks it), not from the cache, which it then refreshes. */
+export async function loadHyperstackMachines(
+  opts: { fresh?: boolean } = {},
+): Promise<HyperstackMachine[] | undefined> {
   const { apiKey, enabled } = await getHyperstackComputeSettings();
   if (!apiKey || !enabled) return undefined;
-  return hyperstackMachines(await loadHyperstackCatalogData(apiKey));
+  return hyperstackMachines(
+    await loadHyperstackCatalogData(apiKey, Date.now(), opts),
+  );
 }
 
 /** The list-price index for quotes. */

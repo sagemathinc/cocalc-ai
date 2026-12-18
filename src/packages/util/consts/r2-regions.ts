@@ -158,6 +158,40 @@ const EASTERN_NORTH_AMERICA_COUNTRIES = new Set([
   "SV",
 ]);
 
+// lowercase US state codes in Cloudflare's Western North America
+const WESTERN_US_STATES = new Set([
+  "ak",
+  "az",
+  "ca",
+  "co",
+  "hi",
+  "id",
+  "mt",
+  "nm",
+  "nv",
+  "or",
+  "ut",
+  "wa",
+  "wy",
+]);
+
+// lowercase country codes in Cloudflare's Eastern Europe
+const EASTERN_EUROPE_CODES = new Set([
+  "bg",
+  "cz",
+  "ee",
+  "gr",
+  "hu",
+  "lt",
+  "lv",
+  "pl",
+  "ro",
+  "sk",
+  "ua",
+]);
+
+const OCEANIA_CODES = new Set(["au", "nz"]);
+
 const R2_REGION_PROXIMITY: Record<R2Region, R2Region[]> = {
   wnam: ["wnam", "enam", "weur", "eeur", "apac", "oc"],
   enam: ["enam", "wnam", "weur", "eeur", "apac", "oc"],
@@ -182,6 +216,21 @@ export function mapCloudRegionToR2Region(region?: string | null): R2Region {
   if (!normalized) return DEFAULT_R2_REGION;
   const direct = parseR2Region(normalized);
   if (direct) return direct;
+  // provider names of the form <area>-<country or state>-<n>
+  // ("US-KS-2", "EUR-IS-1", "EU-RO-1", "CA-MTL-1", "AP-JP-1")
+  const coded = /^(us|eu|eur|ap)-([a-z]{2})-?\d+$/.exec(normalized);
+  if (coded) {
+    const [, area, code] = coded;
+    if (area === "us") return WESTERN_US_STATES.has(code) ? "wnam" : "enam";
+    if (area === "ap") return OCEANIA_CODES.has(code) ? "oc" : "apac";
+    return EASTERN_EUROPE_CODES.has(code) ? "eeur" : "weur";
+  }
+  if (normalized.startsWith("uk-") || normalized.startsWith("eur-")) {
+    return "weur";
+  }
+  if (normalized.startsWith("ca-")) {
+    return "enam";
+  }
   if (normalized.startsWith("africa-") || normalized.includes("africa")) {
     return "weur";
   }

@@ -27,7 +27,7 @@ import {
   Typography,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { KeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
 import { useComputeVmCatalog } from "./use-compute-vm-catalog";
@@ -72,6 +72,7 @@ import {
   type ProviderSelection,
 } from "../hosts/providers/registry";
 import {
+  CLOUD_HOME_BOOT_DISK_NOTE,
   compatibleOptions,
   effectiveVolumeSizeGb,
   defaultComputeVmLocation,
@@ -84,6 +85,7 @@ import {
   volumeIncrementNote,
   volumeResizeNote,
   stopKeepsHomeOnlyNote,
+  vmHasCloudHome,
   vmHasTemporaryHome,
   volumeSizeInput,
   volumeSizeProblem,
@@ -91,7 +93,11 @@ import {
   computeVmProviderLabel,
   hostProviderForVm,
 } from "./compute-vm-providers";
-import { findManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
+import {
+  CLOUD_HOME_DEFAULT_BOOT_DISK_GB,
+  findEffectiveVmCapabilities,
+  findManagedComputeProviderCapabilities,
+} from "@cocalc/util/compute-vm-providers";
 import {
   markRecommendedRegionOption,
   sortRegionOptionsByPreference,
@@ -135,7 +141,11 @@ import {
   SPONSORED_VOLUME_UNSUPPORTED,
 } from "@cocalc/util/compute-volume-funding";
 import { egressRateLabel, providerEgressIsFree } from "./compute-vms-egress";
-import { vmStartupExpectation } from "./compute-vms-startup";
+import {
+  noteVmStartRequested,
+  vmStartRequestedAt,
+  vmStartupExpectation,
+} from "./compute-vms-startup";
 import {
   ensureProjectDeployPublicKey,
   readProjectDeployPublicKey,
@@ -192,6 +202,14 @@ import VmFundingStatus from "./compute-vm-funding-status";
 import VolumeDeleteConfirm from "./compute-volume-delete-confirm";
 import VmPowerControls from "./compute-vm-power-controls";
 import VmShutdownButton from "./compute-vm-shutdown-button";
+import { CloudDriveBackupNote } from "./compute-vm-cloud-drive";
+import ComputeVmDeleteDialog, {
+  type CloudHomeOnDelete,
+} from "./compute-vm-delete-dialog";
+import KeptCloudHomes from "./compute-vm-kept-homes";
+import CloudHomeSaveStatus, {
+  canSaveCloudHomeNow,
+} from "./compute-vm-cloud-home-status";
 import FundingHelp from "./compute-funding-help";
 import VmPersonalFunding from "./compute-vm-personal-funding";
 import CourseCreditSummary from "./course-credit-summary";
@@ -386,6 +404,8 @@ function vmDisplayState(vm: ComputeVm): string {
 }
 
 const VM_MONTHLY_HOURS = 730;
+const CLOUD_HOME_TAG_TIP =
+  "/home is in cloud storage: restored at every start, saved every 15 minutes and before every stop.";
 
 function formatVmPrice(value: number, suffix: "hr" | "mo"): string {
   return `$${value.toFixed(2)}/${suffix}`;
@@ -438,10 +458,11 @@ function vmStoredRunningPriceEstimate(
         : []),
       vmHasTemporaryHome(vm)
         ? "Stopping deletes the server and its temporary /home; a stopped VM costs nothing."
-        : findManagedComputeProviderCapabilities(vm.provider)
-              ?.stoppedVmKeepsBootDisk === false
-          ? "Stopping deletes the server and its boot disk; only the /home volume costs money while the VM is stopped."
-          : "The persistent boot disk continues to cost money while the VM is stopped.",
+        : vmHasCloudHome(vm)
+          ? "Stopping saves /home to cloud storage, then deletes the server; a stopped VM costs nothing as a VM."
+          : findEffectiveVmCapabilities(vm)?.stoppedVmKeepsBootDisk === false
+            ? "Stopping deletes the server and its boot disk; only the /home volume costs money while the VM is stopped."
+            : "The persistent boot disk continues to cost money while the VM is stopped.",
     ],
   );
 }
@@ -463,16 +484,16 @@ function vmStoredStoppedPriceEstimate(
   vm: ComputeVm,
   homeVolume?: ComputeVolume,
 ): ProviderPriceEstimate | undefined {
-  // A provider whose stop deletes the boot disk bills a stopped VM only for
-  // its /home volume (billed as a volume, so not in the VM's own rate).
-  if (
-    findManagedComputeProviderCapabilities(vm.provider)
-      ?.stoppedVmKeepsBootDisk === false
-  ) {
+  // A VM whose stop deletes the boot disk (its provider's do, or it has a
+  // cloud /home) is billed when stopped only for its /home volume (billed as
+  // a volume, so not in the VM's own rate).
+  if (findEffectiveVmCapabilities(vm)?.stoppedVmKeepsBootDisk === false) {
     return storedPriceEstimate(homeVolume?.metadata?.billing?.rate, [
       vmHasTemporaryHome(vm)
         ? "A stopped VM keeps nothing: the server and its temporary /home are deleted."
-        : "A stopped VM keeps only its /home volume; the server and its boot disk are deleted.",
+        : vmHasCloudHome(vm)
+          ? "A stopped VM keeps only its /home, saved in cloud storage; the server is deleted."
+          : "A stopped VM keeps only its /home volume; the server and its boot disk are deleted.",
     ]);
   }
   return storedPriceEstimate(vm.metadata?.billing?.stopped_rate, [
@@ -497,7 +518,62 @@ function combinedPriceEstimate(
   };
 }
 
+/** "Use the CLI": a small button that reveals how to install the CoCalc
+ * CLI (an always-open alert looked like an error). */
+export function CliInstallHint() {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  return (
+    <div style={{ marginTop: 16 }}>
+      <Button
+        type="link"
+        size="small"
+        icon={<Icon name="terminal" />}
+        aria-expanded={open}
+        aria-controls={id}
+        onClick={() => setOpen((value) => !value)}
+        style={{ paddingLeft: 0 }}
+      >
+        Use the CLI
+      </Button>
+      {open && (
+        <div id={id} style={{ marginTop: 4 }}>
+          <Text type="secondary">
+            <a href={COCALC_CLI_DOWNLOAD_URL}>Install the CoCalc CLI</a> to
+            manage VMs from a terminal:
+          </Text>
+          <CopyToClipBoard
+            value={siteCliInstallCommand()}
+            {...COPYABLE_PROPS}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A VM error's first sentence in plain words, at most `max` characters:
+ * no "Error:" prefixes, and "could not start after 3 attempts: Error: …"
+ * as "Could not start: …". */
+export function plainErrorSentence(error: string, max = 110): string {
+  let text = `${error ?? ""}`.split("\n")[0].trim();
+  text = text.replace(
+    /^could not start after \d+ attempts:\s*/i,
+    "Could not start: ",
+  );
+  text = text.replace(/(^|: )(?:[A-Za-z]*Error:\s*)+/g, "$1").trim();
+  if (text.length > max) {
+    const cut = text.slice(0, max);
+    const space = cut.lastIndexOf(" ");
+    text = `${(space > max / 2 ? cut.slice(0, space) : cut).replace(/[\s,:;.]+$/, "")}…`;
+  }
+  return text ? text[0].toUpperCase() + text.slice(1) : "";
+}
+
 export function providerErrorSummary(error: string): string {
+  // "no capacity in Hyperstack NORWAY-1 for n3-RTX-A4000x1 right now ..."
+  const capacity = /no capacity in (.+?) for (\S+?) right now/i.exec(error);
+  if (capacity) return `No capacity in ${capacity[1]} for ${capacity[2]}`;
   if (/ZONE_RESOURCE_POOL_EXHAUSTED|not enough resources/i.test(error)) {
     return "Capacity unavailable in this zone";
   }
@@ -509,15 +585,19 @@ export function providerErrorSummary(error: string): string {
     return "System image not available for this machine";
   }
   if (/SSH readiness timed out/i.test(error)) return "Did not finish starting";
-  return "Provider operation failed";
+  if (/is not offered in|not available in (this|the) region/i.test(error)) {
+    return "This machine isn't offered in this region now";
+  }
+  // the reason itself, not a generic "failed" (the full text is one click
+  // away)
+  return plainErrorSentence(error) || "Provider operation failed";
 }
 
-/** The provider deletes the server on stop, keeping only /home. */
-function stopDeletesServer(vm: Pick<ComputeVm, "provider">): boolean {
-  return (
-    findManagedComputeProviderCapabilities(vm.provider)
-      ?.stoppedVmKeepsBootDisk === false
-  );
+/** The VM's stop deletes the server, keeping only /home. */
+function stopDeletesServer(
+  vm: Pick<ComputeVm, "provider" | "home_volume_id" | "metadata">,
+): boolean {
+  return findEffectiveVmCapabilities(vm)?.stoppedVmKeepsBootDisk === false;
 }
 
 export function vmSpotRecoverySummary(vm: ComputeVm): string | undefined {
@@ -664,6 +744,9 @@ export function VmCreateModal({
   // the user turned off the /home volume a provider recommends (a temporary
   // /home): the default must not switch it back on
   const [temporaryHomeChosen, setTemporaryHomeChosen] = useState(false);
+  // the user chose to keep /home on the boot disk (a provider whose stopped
+  // VMs keep it) over cloud storage: the default must not switch it back
+  const [bootDiskHomeChosen, setBootDiskHomeChosen] = useState(false);
   const [confirmedDraft, setConfirmedDraft] = useState<VmDraft>();
   const [sshKeyError, setSshKeyError] = useState<string>();
   const connectedProjectsSelectionHandled = useRef(false);
@@ -683,6 +766,7 @@ export function VmCreateModal({
       initial.create_home_volume === true || !!initial.home_volume,
     );
     setTemporaryHomeChosen(initial.temporary_home === true);
+    setBootDiskHomeChosen(false);
     setConfirmedDraft(undefined);
     setSshKeyError(undefined);
   }, [form, initial, open]);
@@ -731,7 +815,7 @@ export function VmCreateModal({
       !draft.create_home_volume &&
       !draft.home_volume &&
       (providerUi.capabilities.homeVolume === "required" ||
-        !draft.temporary_home));
+        (!draft.temporary_home && !draft.cloud_home)));
   const courseProjectIds = useMemo(
     () => defaultCourseConnectedProjectIds(connectedProjects),
     [connectedProjects],
@@ -829,11 +913,66 @@ export function VmCreateModal({
   const homeVolumeExpected =
     providerUi.capabilities.homeVolume !== "optional" &&
     operatingSystem === "linux";
-  const temporaryHome =
-    homeVolumeExpected &&
+  // the site keeps /home in cloud storage for this provider's VMs (also
+  // where /home could stay on a boot disk that a stop keeps, e.g. Nebius)
+  const cloudHomeAvailable =
+    operatingSystem === "linux" &&
+    !recommendationMode &&
+    !!catalog?.cloud_home_providers?.includes(provider);
+  // no /home volume, where that is a choice to show (cloud storage, a
+  // temporary /home, or the boot disk)
+  const noVolume =
+    (homeVolumeExpected || cloudHomeAvailable) &&
     !homeVolumeRequired &&
     !recommendationMode &&
     !usePersistentHomeVolume;
+  const cloudHome = noVolume && cloudHomeAvailable && !!draft.cloud_home;
+  const temporaryHome = noVolume && homeVolumeExpected && !cloudHome;
+  // cloud /home chosen, then a provider (or site) without it: fall back to
+  // a temporary /home, which must be confirmed like any other
+  useEffect(() => {
+    if (!open || !draft.cloud_home || cloudHomeAvailable) return;
+    const patch = {
+      cloud_home: false,
+      temporary_home: noVolume && homeVolumeExpected,
+      accept_temporary_home: false,
+    };
+    form.setFieldsValue(patch);
+    setDraft((current) => ({ ...current, ...patch }));
+  }, [
+    open,
+    draft.cloud_home,
+    cloudHomeAvailable,
+    noVolume,
+    homeVolumeExpected,
+    form,
+  ]);
+  // Without a volume, /home is in cloud storage by default where the site
+  // offers it, also on a provider whose stops keep the boot disk (Nebius):
+  // the same model on every provider.
+  useEffect(() => {
+    if (
+      !open ||
+      !noVolume ||
+      homeVolumeExpected ||
+      !cloudHomeAvailable ||
+      draft.cloud_home ||
+      bootDiskHomeChosen
+    ) {
+      return;
+    }
+    const patch = { cloud_home: true, temporary_home: false };
+    form.setFieldsValue(patch);
+    setDraft((current) => ({ ...current, ...patch }));
+  }, [
+    open,
+    noVolume,
+    homeVolumeExpected,
+    cloudHomeAvailable,
+    draft.cloud_home,
+    bootDiskHomeChosen,
+    form,
+  ]);
   const homeVolumeEstimate = draft.create_home_volume
     ? newVolumeEstimate
     : selectedVolume
@@ -851,9 +990,10 @@ export function VmCreateModal({
     machinePrice && homeVolumeExpected && usePersistentHomeVolume
       ? combinedPriceEstimate(machinePrice, homeVolumeEstimate)
       : machinePrice;
-  const stoppedPrice = !providerUi.capabilities.stoppedVmKeepsBootDisk
-    ? homeVolumeEstimate
-    : undefined;
+  // a cloud /home VM's stop deletes the boot disk on every provider
+  const stoppedVmKeepsBootDisk =
+    providerUi.capabilities.stoppedVmKeepsBootDisk && !cloudHome;
+  const stoppedPrice = !stoppedVmKeepsBootDisk ? homeVolumeEstimate : undefined;
   const homeSizeGb = draft.create_home_volume
     ? newVolumeEffectiveSizeGb
     : selectedVolume?.effective_size_gb;
@@ -868,6 +1008,20 @@ export function VmCreateModal({
       : providerUi.minimumBootDiskGb(hostCatalog, selection);
 
   const bootDiskFixed = providerUi.capabilities.bootDiskFixedByMachine;
+  // a cloud /home boot disk holds /home and is billed only while the VM
+  // runs: generous by default where its size is a choice
+  useEffect(() => {
+    if (!open || !cloudHome || bootDiskFixed) return;
+    const current = Number(form.getFieldValue("boot_disk_gb") ?? 0);
+    const generous = Math.min(
+      Math.max(CLOUD_HOME_DEFAULT_BOOT_DISK_GB, minimumBootDiskGb),
+      catalog.limits.max_boot_disk_gb,
+    );
+    if (current >= generous) return;
+    form.setFieldValue("boot_disk_gb", generous);
+    setDraft((value) => ({ ...value, boot_disk_gb: generous }));
+    // only when cloud /home is chosen: a smaller size set afterwards stays
+  }, [open, cloudHome, bootDiskFixed, provider]);
   useEffect(() => {
     if (!open) return;
     const current = Number(form.getFieldValue("boot_disk_gb") ?? 0);
@@ -1011,7 +1165,7 @@ export function VmCreateModal({
             />
           )}
           <Text type="secondary">
-            {providerUi.capabilities.stoppedVmKeepsBootDisk
+            {stoppedVmKeepsBootDisk
               ? "The persistent boot disk continues to cost money while the VM is stopped. "
               : "While stopped, only the /home volume is charged. "}
             Public Internet egress costs {egressPriceLabel(provider)}
@@ -1020,6 +1174,8 @@ export function VmCreateModal({
               : draft.funding_mode === "site-funded"
                 ? " and is paid by the site."
                 : " and is billed separately."}
+            {providerUi.capabilities.egressBilled &&
+              " It appears as one purchase per VM per calendar month, about five minutes behind. TCP ports 22 and 443 are public; you manage any HTTPS server and its certificate."}
           </Text>
           {maximumSpend != null && (
             <Text strong>
@@ -1150,23 +1306,34 @@ export function VmCreateModal({
                             ? `new ${confirmedDraft.new_home_volume_size_gb} GB persistent volume`
                             : confirmedDraft.home_volume
                               ? `persistent volume ${confirmedDraft.home_volume}`
-                              : confirmedDraft.temporary_home
-                                ? "temporary (erased at every stop)"
-                                : "boot disk"}
+                              : confirmedDraft.cloud_home
+                                ? "cloud storage (restored at start, saved every 15 minutes and at stop)"
+                                : confirmedDraft.temporary_home
+                                  ? "temporary (erased at every stop)"
+                                  : "boot disk"}
                         </Text>
                         <Text type="secondary">
-                          The boot disk size cannot currently be changed after
-                          creation.
+                          {/* a VM whose stop keeps no boot disk gets a new
+                              one, of a size chosen at the start, unless the
+                              machine fixes it */}
+                          {!bootDiskFixed &&
+                          !(
+                            providerUi.capabilities.stoppedVmKeepsBootDisk &&
+                            !confirmedDraft.cloud_home
+                          )
+                            ? "Each start creates a new boot disk; you can change its size when starting."
+                            : "The boot disk size cannot currently be changed after creation."}
                         </Text>
                         {selectedVolume && (
                           <VolumeFundingStatus volume={selectedVolume} />
                         )}
-                        {confirmedDraft.temporary_home && (
-                          <Text type="danger" strong>
-                            /home is temporary: everything in it is erased every
-                            time this VM stops.
-                          </Text>
-                        )}
+                        {confirmedDraft.temporary_home &&
+                          !confirmedDraft.cloud_home && (
+                            <Text type="danger" strong>
+                              /home is temporary: everything in it is erased
+                              every time this VM stops.
+                            </Text>
+                          )}
                         {confirmedDraft.create_home_volume &&
                           confirmedDraft.funding_source && (
                             <VolumeRetentionNotice />
@@ -1821,12 +1988,20 @@ export function VmCreateModal({
               placeholder={`${minimumBootDiskGb}-${catalog.limits.max_boot_disk_gb}`}
             />
           </Form.Item>
-          {providerUi.capabilities.stoppedVmKeepsBootDisk && (
+          {stoppedVmKeepsBootDisk && (
             <Text
               type="secondary"
               style={{ flex: "1 1 260px", marginTop: 34, fontSize: 12 }}
             >
               Boot disks cannot currently be enlarged after VM creation.
+            </Text>
+          )}
+          {cloudHome && !bootDiskFixed && (
+            <Text
+              type="secondary"
+              style={{ flex: "1 1 260px", marginTop: 34, fontSize: 12 }}
+            >
+              {CLOUD_HOME_BOOT_DISK_NOTE}
             </Text>
           )}
         </Flex>
@@ -1844,6 +2019,9 @@ export function VmCreateModal({
             <Form.Item name="temporary_home" hidden valuePropName="checked">
               <Checkbox />
             </Form.Item>
+            <Form.Item name="cloud_home" hidden valuePropName="checked">
+              <Checkbox />
+            </Form.Item>
             <Form.Item
               style={{ marginBottom: usePersistentHomeVolume ? 8 : 16 }}
             >
@@ -1858,6 +2036,7 @@ export function VmCreateModal({
                       home_volume: undefined,
                       create_home_volume: true,
                       temporary_home: false,
+                      cloud_home: false,
                       new_home_volume_size_gb: normalizedVolumeSizeGb(
                         provider,
                         draft.new_home_volume_size_gb,
@@ -1866,10 +2045,13 @@ export function VmCreateModal({
                   } else {
                     setUsePersistentHomeVolume(false);
                     setTemporaryHomeChosen(homeVolumeExpected);
+                    // without a volume: cloud /home where the site offers
+                    // it (nothing is lost at a stop), else temporary
                     patchDraft({
                       home_volume: undefined,
                       create_home_volume: false,
-                      temporary_home: homeVolumeExpected,
+                      temporary_home: homeVolumeExpected && !cloudHomeAvailable,
+                      cloud_home: cloudHomeAvailable,
                       accept_temporary_home: false,
                     });
                   }
@@ -1877,11 +2059,75 @@ export function VmCreateModal({
               >
                 Persistent home volume mounted at <Text code>/home/user</Text>
                 {homeVolumeRequired && ` (required for ${providerUi.label})`}
-                {homeVolumeExpected &&
+                {(homeVolumeExpected || cloudHomeAvailable) &&
                   !homeVolumeRequired &&
-                  " (recommended: without it, /home is erased every time the VM stops)"}
+                  (cloudHomeAvailable
+                    ? " (or, without a volume, put /home on the cloud drive)"
+                    : " (recommended: without it, /home is erased every time the VM stops)")}
               </Checkbox>
             </Form.Item>
+            {noVolume && cloudHomeAvailable && (
+              <Form.Item
+                label="Without a volume, /home is"
+                style={{ marginBottom: 8 }}
+              >
+                <Radio.Group
+                  aria-label="Without a volume, /home is"
+                  value={
+                    cloudHome
+                      ? "cloud"
+                      : homeVolumeExpected
+                        ? "temporary"
+                        : "boot-disk"
+                  }
+                  onChange={(event) => {
+                    const cloud = event.target.value === "cloud";
+                    setBootDiskHomeChosen(!cloud && !homeVolumeExpected);
+                    patchDraft({
+                      cloud_home: cloud,
+                      temporary_home: !cloud && homeVolumeExpected,
+                      accept_temporary_home: false,
+                    });
+                  }}
+                >
+                  <Space direction="vertical">
+                    <Radio value="cloud">
+                      Saved in cloud storage (recommended): restored when the VM
+                      starts, saved every 15 minutes and when it stops
+                    </Radio>
+                    {homeVolumeExpected ? (
+                      <Radio value="temporary">
+                        Temporary: erased every time the VM stops
+                      </Radio>
+                    ) : (
+                      <Radio value="boot-disk">
+                        On the boot disk: kept while the VM is stopped, and the
+                        disk is billed then
+                      </Radio>
+                    )}
+                  </Space>
+                </Radio.Group>
+              </Form.Item>
+            )}
+            {cloudHome && (
+              <Alert
+                showIcon
+                type="info"
+                title="/home in cloud storage"
+                description={
+                  <>
+                    <Text code>/home/user</Text> is restored onto the VM when it
+                    starts and saved every 15 minutes and before it stops, so a
+                    stop keeps your notebooks, packages and results. If the VM
+                    crashes, you get the last save. The VM is ready only after
+                    /home is restored.
+                    <br />
+                    <CloudDriveBackupNote projectId={project_id} />
+                  </>
+                }
+                style={{ marginBottom: 12 }}
+              />
+            )}
             {temporaryHome && (
               <Alert
                 showIcon
@@ -2850,6 +3096,40 @@ function VmTtlModal({
   );
 }
 
+// a provider, a region and a machine in one option value (machine names
+// repeat across regions and providers); a tab never appears in any of them
+// The platform is part of a machine's identity where the provider reuses a
+// machine name across platforms (Nebius presets); empty elsewhere.
+function providerRegionMachineValue(
+  provider: ManagedComputeProviderId,
+  region: string,
+  machine: string,
+  platform = "",
+): string {
+  return `${provider}\t${region}\t${machine}\t${platform}`;
+}
+
+function parseProviderRegionMachineValue(value: string): {
+  provider: ManagedComputeProviderId;
+  region: string;
+  machine: string;
+  platform: string;
+} {
+  const [provider, region, machine, platform = ""] = value.split("\t");
+  return {
+    provider: provider as ManagedComputeProviderId,
+    region,
+    machine,
+    platform,
+  };
+}
+
+/** The provider platform of a machine option, if it names one. */
+function optionPlatform(option: HostFieldOption): string {
+  const platform = (option.meta as any)?.platform;
+  return typeof platform === "string" ? platform : "";
+}
+
 export function VmMachineTypeModal({
   vm,
   catalog,
@@ -2863,21 +3143,34 @@ export function VmMachineTypeModal({
   saving: boolean;
   error?: string;
   onCancel: () => void;
-  onSave: (machineType: string) => Promise<void>;
+  onSave: (
+    machineType: string,
+    region?: string,
+    provider?: ManagedComputeProviderId,
+    platform?: string,
+  ) => Promise<void>;
 }) {
   const [machineType, setMachineType] = useState<string>();
+  // the machine's platform, where a machine name is offered on several
+  const [platform, setPlatform] = useState<string>("");
+  // a cloud /home VM may also move to another region, or provider
+  const [region, setRegion] = useState<string>();
+  const [provider, setProvider] = useState<ManagedComputeProviderId>();
   // list GPU or CPU-only machines, starting with the VM's own kind
   const [kind, setKind] = useState<"gpu" | "cpu">("gpu");
   const pricingSettings = useHostPricingSettings();
 
   useEffect(() => {
     setMachineType(vm?.machine_type);
+    setPlatform(`${vm?.provider_spec?.platform ?? ""}`);
+    setRegion(vm?.region);
+    setProvider(vm?.provider);
     setKind(Number(vm?.gpu_count) > 0 ? "gpu" : "cpu");
   }, [vm]);
 
   if (!vm) return null;
-  const providerUi = findComputeVmProviderUi(vm.provider);
-  if (providerUi == null) {
+  const vmProviderUi = findComputeVmProviderUi(vm.provider);
+  if (vmProviderUi == null) {
     return (
       <Modal
         open
@@ -2889,12 +3182,39 @@ export function VmMachineTypeModal({
       </Modal>
     );
   }
-  const hostCatalog = providerCatalog(catalog, vm.provider);
+  // a stopped cloud /home VM keeps no boot disk on any provider (Nebius
+  // included): nothing of it is tied to a location, so any region
+  const keepsBootDisk =
+    findEffectiveVmCapabilities(vm)?.stoppedVmKeepsBootDisk ??
+    vmProviderUi.capabilities.stoppedVmKeepsBootDisk;
+  const anyRegion =
+    vmHasCloudHome(vm) &&
+    !keepsBootDisk &&
+    !!catalog.cloud_home_providers?.includes(vm.provider);
+  // ...nor to a provider: any provider with cloud /home here (its own first)
+  const anyProviders: ManagedComputeProviderId[] = anyRegion
+    ? [
+        vm.provider,
+        ...(catalog.cloud_home_providers ?? []).filter(
+          (p) =>
+            p !== vm.provider &&
+            findComputeVmProviderUi(p) != null &&
+            providerCatalog(catalog, p) != null,
+        ),
+      ]
+    : [vm.provider];
+  const anyProvider = anyProviders.length > 1;
+  const chosenProvider = anyProvider ? (provider ?? vm.provider) : vm.provider;
+  const providerUi = findComputeVmProviderUi(chosenProvider) ?? vmProviderUi;
+  const hostCatalog = providerCatalog(catalog, chosenProvider);
+  const chosenRegion = anyRegion ? (region ?? vm.region) : vm.region;
+  const sameLocation =
+    chosenProvider === vm.provider && chosenRegion === vm.region;
   const selection: ProviderSelection = {
     operating_system: vm.operating_system,
     architecture: vm.architecture,
-    region: vm.region,
-    zone: vm.zone ?? undefined,
+    region: chosenRegion,
+    zone: sameLocation ? (vm.zone ?? undefined) : undefined,
     machine_type: machineType,
     gpu_type: vm.gpu_type ?? undefined,
     pricing_model: vm.desired_pricing_model,
@@ -2905,11 +3225,79 @@ export function VmMachineTypeModal({
     price_display: "hourly",
     pricing_settings: pricingSettings,
   };
+  // an option's location: the region, after the provider when there are
+  // several
+  const locationLabel = (p: ManagedComputeProviderId, r: string) =>
+    anyProvider ? `${findComputeVmProviderUi(p)?.label ?? p} ${r}` : r;
+  // in any region: each option is a provider, a region and a machine
+  // (names repeat across regions and providers)
   const allMachineOptions =
     sortMachineTypeOptions(
-      providerUi.machineChangeOptions(hostCatalog, selection, vm),
+      anyRegion
+        ? anyProviders.flatMap((p) => {
+            const ui = findComputeVmProviderUi(p);
+            const pCatalog = providerCatalog(catalog, p);
+            if (ui == null) return [];
+            return ui.regionOptions(pCatalog, {}).flatMap(({ value: r }) =>
+              ui
+                .machineChangeOptions(
+                  pCatalog,
+                  {
+                    ...selection,
+                    region: r,
+                    zone: undefined,
+                    disk_type: ui.capabilities.defaultVolumeDiskType,
+                  },
+                  vm,
+                )
+                .map((option) => ({
+                  ...option,
+                  value: providerRegionMachineValue(
+                    p,
+                    r,
+                    option.value,
+                    optionPlatform(option),
+                  ),
+                  label: `${locationLabel(p, r)}: ${option.label}`,
+                  mainLabel:
+                    option.mainLabel == null
+                      ? undefined
+                      : `${locationLabel(p, r)}: ${option.mainLabel}`,
+                })),
+            );
+          })
+        : providerUi.machineChangeOptions(hostCatalog, selection, vm),
       "price",
     ) ?? [];
+  const selectedValue = anyRegion
+    ? machineType &&
+      providerRegionMachineValue(
+        chosenProvider,
+        chosenRegion,
+        machineType,
+        platform,
+      )
+    : machineType;
+  // the VM's current machine may no longer be offered (e.g. a provider
+  // quota has no room for it now): show it as such, not as a raw value, nor
+  // hidden
+  if (
+    selectedValue &&
+    machineType === vm.machine_type &&
+    sameLocation &&
+    !allMachineOptions.some((o) => o.value === selectedValue)
+  ) {
+    const name = anyRegion
+      ? `${locationLabel(vm.provider, vm.region)}: ${vm.machine_type}`
+      : vm.machine_type;
+    allMachineOptions.unshift({
+      value: selectedValue,
+      label: `${name} (current; not offered now)`,
+      mainLabel: name,
+      subLabel: "current machine; not offered now",
+      meta: { compatible: false },
+    } as HostFieldOption);
+  }
   const optionGpuCount = (option: HostFieldOption): number | undefined => {
     const count = (option.meta as any)?.machine?.gpu_count;
     return count == null ? undefined : Number(count);
@@ -2921,30 +3309,38 @@ export function VmMachineTypeModal({
   const machineOptions = showKind
     ? allMachineOptions.filter(
         (o) =>
-          o.value === machineType ||
+          o.value === selectedValue ||
           (optionGpuCount(o) ?? 0) > 0 === (kind === "gpu"),
       )
     : allMachineOptions;
   const stopFirst = vm.state !== "stopped" || vm.desired_state !== "stopped";
-  const vmHostProvider = hostProviderForVm(vm.provider);
+  // priced on the chosen machine's platform, as in the Start dialog: a
+  // preset name can be offered on several platforms at different prices
+  // (the VM's own platform only while its own machine stays chosen)
+  const pricedPlatform =
+    anyRegion || machineType === vm.machine_type ? platform : "";
+  const priceSelection: ProviderSelection = {
+    ...selection,
+    provider_platform: pricedPlatform || undefined,
+  };
+  const vmHostProvider = hostProviderForVm(chosenProvider);
   // the provider's own estimate first (Hyperstack has no host provider), as
   // in the create dialog
   const estimate = !machineType
     ? undefined
     : (providerUi.machinePriceEstimate?.(
         hostCatalog,
-        selection,
+        priceSelection,
         pricingSettings,
       ) ??
       (vmHostProvider
         ? getProviderPriceEstimate(
             vmHostProvider,
             hostCatalog,
-            selection,
+            priceSelection,
             pricingSettings,
           )
         : undefined));
-  const keepsBootDisk = providerUi.capabilities.stoppedVmKeepsBootDisk;
 
   return (
     <Modal
@@ -2957,22 +3353,57 @@ export function VmMachineTypeModal({
         disabled:
           stopFirst ||
           !machineType ||
-          machineType === vm.machine_type ||
+          (machineType === vm.machine_type &&
+            sameLocation &&
+            platform === `${vm.provider_spec?.platform ?? ""}`) ||
           !estimate,
       }}
       onCancel={onCancel}
-      onOk={() => machineType && void onSave(machineType)}
+      onOk={() => {
+        if (!machineType) return;
+        // the platform where the chosen machine names one (a Nebius preset
+        // can be offered on several)
+        if (anyRegion && platform) {
+          void onSave(
+            machineType,
+            chosenRegion !== vm.region ? chosenRegion : undefined,
+            chosenProvider !== vm.provider ? chosenProvider : undefined,
+            platform,
+          );
+          return;
+        }
+        // the region and provider only when they change
+        void (chosenProvider !== vm.provider
+          ? onSave(
+              machineType,
+              chosenRegion !== vm.region ? chosenRegion : undefined,
+              chosenProvider,
+            )
+          : chosenRegion !== vm.region
+            ? onSave(machineType, chosenRegion)
+            : onSave(machineType));
+      }}
     >
       <Alert
         showIcon
         type="info"
-        title={`This VM remains in ${vm.zone ?? vm.region}`}
+        title={
+          anyRegion
+            ? `Any ${anyProviders
+                .map((p) => findComputeVmProviderUi(p)?.label ?? p)
+                .join(" or ")} machine, in any region`
+            : `This VM remains in ${vm.zone ?? vm.region}`
+        }
         description={
           keepsBootDisk
             ? "The persistent boot disk contains the VM's data and is tied to this location. Changing location requires a separate disk-migration workflow."
             : vmHasTemporaryHome(vm)
               ? "It has a temporary /home: the next start creates a new server of the chosen type with a fresh system disk and an empty /home."
-              : "Its /home volume is tied to this location. The next start creates a new server of the chosen type with a fresh system disk and attaches /home."
+              : vmHasCloudHome(vm) && anyProvider
+                ? "Its /home is in cloud storage, so nothing ties it to a location or provider: the next start creates a new server of the chosen type, with the chosen provider in its region, and restores /home onto it."
+                : vmHasCloudHome(vm)
+                  ? "Its /home is in cloud storage, so nothing ties it to a location: the next start creates a new server of the chosen type, in its region, and restores /home onto it."
+                  : "Its /home volume is tied to this location. The next start creates a new server of the chosen type with a fresh system disk and attaches /home."
         }
         style={{ marginBottom: 16 }}
       />
@@ -3005,8 +3436,20 @@ export function VmMachineTypeModal({
         <HostOptionsSelect
           aria-label="Machine"
           options={machineOptions}
-          value={machineType}
-          onChange={setMachineType}
+          value={selectedValue}
+          onChange={(value: string) => {
+            if (!anyRegion) return setMachineType(value);
+            const {
+              provider: p,
+              region: r,
+              machine,
+              platform: chosenPlatform,
+            } = parseProviderRegionMachineValue(value);
+            setProvider(p);
+            setRegion(r);
+            setMachineType(machine);
+            setPlatform(chosenPlatform);
+          }}
           disabled={stopFirst}
           style={{ width: "100%" }}
         />
@@ -3014,7 +3457,7 @@ export function VmMachineTypeModal({
       {providerUi.CapacityNotice && machineType && (
         <providerUi.CapacityNotice
           catalog={hostCatalog}
-          selection={selection}
+          selection={priceSelection}
           style={{ marginBottom: 16 }}
         />
       )}
@@ -3023,6 +3466,11 @@ export function VmMachineTypeModal({
           estimate={estimate}
           title={`${pricingLabel(vm.desired_pricing_model)} running cost after change`}
         />
+      )}
+      {vmHasCloudHome(vm) && (
+        <Text type="secondary" style={{ display: "block", marginTop: 12 }}>
+          {CLOUD_HOME_BOOT_DISK_NOTE}
+        </Text>
       )}
       {vm.operating_system === "windows" && (
         <Alert
@@ -3045,7 +3493,7 @@ export function VmMachineTypeModal({
   );
 }
 
-function VmStartModal({
+export function VmStartModal({
   vm,
   catalog,
   onCancel,
@@ -3054,22 +3502,81 @@ function VmStartModal({
   vm?: ComputeVm;
   catalog: ComputeCatalog;
   onCancel: () => void;
-  onStart: (vm: ComputeVm, stopAfterMinutes: number | null) => Promise<boolean>;
+  onStart: (
+    vm: ComputeVm,
+    stopAfterMinutes: number | null,
+    bootDiskGb?: number,
+  ) => Promise<boolean>;
 }) {
   const [starting, setStarting] = useState(false);
   const [stopAfterMinutes, setStopAfterMinutes] = useState<number | null>(null);
+  const [bootDiskGb, setBootDiskGb] = useState<number | null>(null);
+  const pricingSettings = useHostPricingSettings();
 
   useEffect(() => setStarting(false), [vm]);
   useEffect(() => setStopAfterMinutes(vm?.stop_after_minutes ?? null), [vm]);
+  useEffect(() => setBootDiskGb(vm?.boot_disk_gb ?? null), [vm]);
 
   if (!vm) return null;
-  const CapacityNotice = findComputeVmProviderUi(vm.provider)?.CapacityNotice;
+  const providerUi = findComputeVmProviderUi(vm.provider);
+  const CapacityNotice = providerUi?.CapacityNotice;
   const hostCatalog = providerCatalog(catalog, vm.provider);
   const selection: ProviderSelection = {
     region: vm.region,
     machine_type: vm.machine_type,
     pricing_model: vm.desired_pricing_model,
   };
+  // A stopped VM that gets a new boot disk at every start, of a size it
+  // chooses (a cloud /home VM on Nebius), chooses that size at each start.
+  const capabilities = findEffectiveVmCapabilities(vm);
+  const chooseBootDisk =
+    providerUi != null &&
+    capabilities?.stoppedVmKeepsBootDisk === false &&
+    !capabilities.bootDiskFixedByMachine &&
+    vm.operating_system !== "windows" &&
+    vm.state === "stopped";
+  const minimumBootDiskGb = chooseBootDisk
+    ? providerUi.minimumBootDiskGb(hostCatalog, {
+        ...selection,
+        provider_platform: vm.provider_spec?.platform,
+      })
+    : 0;
+  const maximumBootDiskGb = catalog.limits.max_boot_disk_gb;
+  const bootDiskValid =
+    !chooseBootDisk ||
+    (bootDiskGb != null &&
+      Number.isInteger(bootDiskGb) &&
+      bootDiskGb >= minimumBootDiskGb &&
+      bootDiskGb <= maximumBootDiskGb);
+  const priceSelection: ProviderSelection = {
+    ...selection,
+    operating_system: vm.operating_system,
+    architecture: vm.architecture,
+    provider_platform: vm.provider_spec?.platform,
+    storage_mode: "persistent",
+    disk_type: providerUi?.capabilities.defaultVolumeDiskType,
+    disk_gb: bootDiskGb ?? vm.boot_disk_gb,
+    funding_mode: vm.funding_mode,
+    price_display: "hourly",
+    pricing_settings: pricingSettings,
+  };
+  const hostProvider = hostProviderForVm(vm.provider);
+  const estimate =
+    chooseBootDisk && bootDiskValid
+      ? (providerUi.machinePriceEstimate?.(
+          hostCatalog,
+          priceSelection,
+          pricingSettings,
+        ) ??
+        (hostProvider
+          ? getProviderPriceEstimate(
+              hostProvider,
+              hostCatalog,
+              priceSelection,
+              pricingSettings,
+            )
+          : undefined))
+      : undefined;
 
   return (
     <Modal
@@ -3078,11 +3585,20 @@ function VmStartModal({
       okText="Start VM"
       cancelText="Cancel"
       confirmLoading={starting}
+      okButtonProps={{ disabled: !bootDiskValid }}
       onCancel={onCancel}
       onOk={async () => {
         setStarting(true);
         try {
-          await onStart(vm, stopAfterMinutes);
+          if (
+            chooseBootDisk &&
+            bootDiskGb != null &&
+            bootDiskGb !== vm.boot_disk_gb
+          ) {
+            await onStart(vm, stopAfterMinutes, bootDiskGb);
+          } else {
+            await onStart(vm, stopAfterMinutes);
+          }
         } finally {
           setStarting(false);
         }
@@ -3097,6 +3613,43 @@ function VmStartModal({
           <CapacityNotice catalog={hostCatalog} selection={selection} />
         )}
         <VmStopAfter value={stopAfterMinutes} onChange={setStopAfterMinutes} />
+        {chooseBootDisk && (
+          <div>
+            <label htmlFor="vm-start-boot-disk-gb">
+              <Text strong>Boot disk (GB)</Text>
+            </label>
+            <div style={{ marginTop: 6 }}>
+              <InputNumber
+                id="vm-start-boot-disk-gb"
+                aria-invalid={!bootDiskValid}
+                aria-describedby="vm-start-boot-disk-gb-help"
+                min={minimumBootDiskGb}
+                max={maximumBootDiskGb}
+                precision={0}
+                value={bootDiskGb}
+                onChange={(value) =>
+                  setBootDiskGb(value == null ? null : Number(value))
+                }
+              />
+            </div>
+            <Text
+              id="vm-start-boot-disk-gb-help"
+              type={bootDiskValid ? "secondary" : "danger"}
+              style={{ display: "block", marginTop: 6, fontSize: 12 }}
+            >
+              {bootDiskValid
+                ? `Each start creates a new boot disk, billed only while the VM runs. ${CLOUD_HOME_BOOT_DISK_NOTE}`
+                : `Enter a whole number from ${minimumBootDiskGb} to ${maximumBootDiskGb} GB.`}
+            </Text>
+          </div>
+        )}
+        {estimate && (
+          <HostPriceBreakdown
+            estimate={estimate}
+            title={`${pricingLabel(vm.desired_pricing_model)} running cost, boot disk included`}
+            compact
+          />
+        )}
         <Text type="secondary">
           To choose a different machine or pricing model, cancel and use the
           Manage menu while this VM is stopped.
@@ -3540,6 +4093,14 @@ export function ProjectComputeVms({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
+  // VMs whose "Save /home now" request is in flight
+  const [savingCloudHome, setSavingCloudHome] = useState<string[]>([]);
+  const savingCloudHomeIds = useRef(new Set<string>());
+  // each VM's latest "Save /home now" request from this browser (its
+  // sequence number), whose outcome the row shows
+  const [cloudHomeSaveSeqs, setCloudHomeSaveSeqs] = useState<
+    Record<string, number>
+  >({});
   const [vmModalOpen, setVmModalOpen] = useState(false);
   const [courseConnectedProjectIds, setCourseConnectedProjectIds] = useState<
     Set<string>
@@ -3580,6 +4141,8 @@ export function ProjectComputeVms({
     null,
   );
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
+  const [deleteVmTarget, setDeleteVmTarget] = useState<ComputeVm>();
+  const [keptHomesRefresh, setKeptHomesRefresh] = useState(0);
 
   const load = async ({
     refreshCatalogAndGrants = true,
@@ -4068,18 +4631,34 @@ export function ProjectComputeVms({
     }
   };
 
-  const deleteVm = async (vm: ComputeVm) => {
+  const deleteVm = async (vm: ComputeVm, cloudHome?: CloudHomeOnDelete) => {
     setError(undefined);
+    setDeleteVmTarget(undefined);
+    // deleting a cloud drive is never left implicit: the dialog says so,
+    // and the request says cloud_home: "delete"
+    if (vmHasCloudHome(vm) && cloudHome !== "delete") {
+      setError(
+        `Deleting '${vm.name}' deletes its cloud drive (/home): confirm it in the delete dialog.`,
+      );
+      return;
+    }
     try {
+      const idempotency_key = uuid();
       const completed = await runFreshAuthAction(async () => {
         await webapp_client.conat_client.hub.compute.deleteVm({
           id_or_name: vm.id,
-          idempotency_key: uuid(),
+          idempotency_key,
           browser_id: webapp_client.browser_id,
+          ...(cloudHome ? { cloud_home: cloudHome } : {}),
         });
       });
       if (!completed) return;
-      setNotice(`VM '${vm.name}' is being deleted.`);
+      setNotice(
+        cloudHome === "delete"
+          ? `VM '${vm.name}' is being deleted, with its cloud drive (/home).`
+          : `VM '${vm.name}' is being deleted.`,
+      );
+      setKeptHomesRefresh((n) => n + 1);
       await load();
     } catch (err) {
       setError(`${err}`);
@@ -4103,6 +4682,7 @@ export function ProjectComputeVms({
     vm: ComputeVm,
     running: boolean,
     stopAfterMinutes?: number | null,
+    bootDiskGb?: number,
   ): Promise<boolean> => {
     setError(undefined);
     try {
@@ -4115,11 +4695,15 @@ export function ProjectComputeVms({
           ...(running && stopAfterMinutes !== undefined
             ? { stop_after_minutes: stopAfterMinutes }
             : {}),
+          ...(running && bootDiskGb !== undefined
+            ? { boot_disk_gb: bootDiskGb }
+            : {}),
         });
       };
       if (running) {
         const completed = await runFreshAuthAction(execute);
         if (!completed) return false;
+        noteVmStartRequested(vm.id);
       } else {
         await execute();
       }
@@ -4129,6 +4713,34 @@ export function ProjectComputeVms({
     } catch (err) {
       setError(`${err}`);
       return false;
+    }
+  };
+
+  const saveCloudHomeNow = async (vm: ComputeVm) => {
+    // a second click while the first request is in flight sends nothing
+    if (savingCloudHomeIds.current.has(vm.id)) return;
+    savingCloudHomeIds.current.add(vm.id);
+    setSavingCloudHome((ids) => [...ids, vm.id]);
+    setError(undefined);
+    try {
+      const result = await webapp_client.conat_client.hub.compute.saveCloudHome(
+        {
+          id_or_name: vm.id,
+          idempotency_key: uuid(),
+        },
+      );
+      const seq = result?.cloud_home_save_seq;
+      if (seq != null && seq > 0) {
+        setCloudHomeSaveSeqs((seqs) => ({ ...seqs, [vm.id]: seq }));
+      }
+      setNotice(`Saving /home of '${vm.name}' to cloud storage.`);
+      await load();
+    } catch (err) {
+      // e.g. the cooldown: "saved less than a minute ago; try again in 42 s"
+      setError(`${(err as Error)?.message ?? err}`);
+    } finally {
+      savingCloudHomeIds.current.delete(vm.id);
+      setSavingCloudHome((ids) => ids.filter((id) => id !== vm.id));
     }
   };
 
@@ -4153,6 +4765,27 @@ export function ProjectComputeVms({
     } catch (err) {
       setError(`${err}`);
       return false;
+    }
+  };
+
+  // the owner's choice while a cloud /home VM's stop waits for them
+  const stopVmDiscardUnsaved = async (vm: ComputeVm) => {
+    setError(undefined);
+    try {
+      const completed = await runFreshAuthAction(async () => {
+        await webapp_client.conat_client.hub.compute.stopVmDiscardUnsaved({
+          id_or_name: vm.id,
+          idempotency_key: uuid(),
+          browser_id: webapp_client.browser_id,
+        });
+      });
+      if (!completed) return;
+      setNotice(
+        `VM '${vm.name}' is stopping without saving /home; unsaved changes are discarded.`,
+      );
+      await load();
+    } catch (err) {
+      setError(`${(err as Error)?.message ?? err}`);
     }
   };
 
@@ -4203,22 +4836,36 @@ export function ProjectComputeVms({
     }
   };
 
-  const saveVmMachineType = async (machineType: string) => {
+  const saveVmMachineType = async (
+    machineType: string,
+    region?: string,
+    provider?: ManagedComputeProviderId,
+    platform?: string,
+  ) => {
     if (!machineTypeVm) return;
     setSaving(true);
     setMachineTypeError(undefined);
+    const moving = !!region && region !== machineTypeVm.region;
+    const switching = !!provider && provider !== machineTypeVm.provider;
     try {
       const completed = await runFreshAuthAction(async () => {
         await webapp_client.conat_client.hub.compute.setVmMachineType({
           id_or_name: machineTypeVm.id,
           machine_type: machineType,
+          ...(moving ? { region } : {}),
+          ...(switching ? { provider } : {}),
+          ...(platform ? { provider_platform: platform } : {}),
           idempotency_key: uuid(),
           browser_id: webapp_client.browser_id,
         });
       });
       if (!completed) return;
       setNotice(
-        `Machine type for '${machineTypeVm.name}' changed to ${machineType}.`,
+        switching
+          ? `'${machineTypeVm.name}' will start as ${machineType} on ${findComputeVmProviderUi(provider)?.label ?? provider} in ${region ?? machineTypeVm.region}.`
+          : moving
+            ? `'${machineTypeVm.name}' will start as ${machineType} in ${region}.`
+            : `Machine type for '${machineTypeVm.name}' changed to ${machineType}.`,
       );
       setMachineTypeVm(undefined);
       await load();
@@ -4476,6 +5123,9 @@ export function ProjectComputeVms({
             ) : (
               <Text>{vmHardwareSummary(vm)}</Text>
             )}
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {computeVmProviderLabel(vm.provider)} · {vm.zone ?? vm.region}
+            </Text>
             {home && (
               <Text type="secondary" style={{ fontSize: 12 }}>
                 /home{"\u00a0"}
@@ -4491,6 +5141,27 @@ export function ProjectComputeVms({
               >
                 Temporary /home
               </Tag>
+            )}
+            {vmHasCloudHome(vm) && (
+              // The Tooltip sets (and clears) aria-describedby on its direct
+              // child, so the description is on the Tag inside it: a
+              // focusable note (focus shows the tooltip) described by the
+              // same text, hidden, for screen readers.
+              <Tooltip title={CLOUD_HOME_TAG_TIP} trigger={["hover", "focus"]}>
+                <span style={{ width: "fit-content" }}>
+                  <Tag
+                    tabIndex={0}
+                    role="note"
+                    aria-label="Cloud /home"
+                    aria-describedby={`cloud-home-tip-${vm.id}`}
+                  >
+                    Cloud /home
+                  </Tag>
+                  <span id={`cloud-home-tip-${vm.id}`} hidden>
+                    {CLOUD_HOME_TAG_TIP}
+                  </span>
+                </span>
+              </Tooltip>
             )}
             {accountMode && (
               <Button
@@ -4526,7 +5197,11 @@ export function ProjectComputeVms({
           state === "recovering" || vm.effective_pricing_model === "on_demand"
             ? vmSpotRecoverySummary(vm)
             : undefined;
-        const startupExpectation = vmStartupExpectation(vm);
+        const startupExpectation = vmStartupExpectation(
+          vm,
+          Date.now(),
+          vmStartRequestedAt(vm.id),
+        );
         return (
           <Space
             direction="vertical"
@@ -4594,8 +5269,19 @@ export function ProjectComputeVms({
               <Text type="secondary" style={{ fontSize: 12 }}>
                 {vmHasTemporaryHome(vm)
                   ? "Server and its temporary /home deleted"
-                  : "Server deleted; /home kept"}
+                  : vmHasCloudHome(vm)
+                    ? "Server deleted; /home saved in cloud storage"
+                    : "Server deleted; /home kept"}
               </Text>
+            )}
+            {vmHasCloudHome(vm) && (
+              <CloudHomeSaveStatus
+                vm={vm}
+                saveRequestSeq={cloudHomeSaveSeqs[vm.id]}
+                onDiscardUnsaved={
+                  accountMode ? () => stopVmDiscardUnsaved(vm) : undefined
+                }
+              />
             )}
             {vm.provider_observation_error &&
               !((state === "failed" || state === "stopped") && vm.error) && (
@@ -5069,6 +5755,21 @@ export function ProjectComputeVms({
                       key: "details",
                       label: "Details…",
                     },
+                    ...(canSaveCloudHomeNow(vm)
+                      ? [
+                          {
+                            key: "save-home",
+                            disabled:
+                              !!vm.cloud_home_status?.saving ||
+                              savingCloudHome.includes(vm.id),
+                            label:
+                              vm.cloud_home_status?.saving ||
+                              savingCloudHome.includes(vm.id)
+                                ? "Saving /home…"
+                                : "Save /home now",
+                          },
+                        ]
+                      : []),
                     { type: "divider" },
                     {
                       key: "machine-type",
@@ -5119,6 +5820,8 @@ export function ProjectComputeVms({
                       setAccessVm(vm);
                     } else if (key === "details") {
                       setDetailsVm(vm);
+                    } else if (key === "save-home") {
+                      void saveCloudHomeNow(vm);
                     } else if (key === "machine-type") {
                       setMachineTypeError(undefined);
                       setMachineTypeVm(vm);
@@ -5145,14 +5848,7 @@ export function ProjectComputeVms({
                     } else if (key === "funding") {
                       changeVmFunding(vm);
                     } else if (key === "delete") {
-                      Modal.confirm({
-                        title: `Delete ${vm.name}?`,
-                        content:
-                          "Your notebooks and saved outputs in your CoCalc project remain. This deletes the VM and its boot disk, including installed software and data not copied elsewhere. VM files are not automatically backed up. An attached home volume is retained and billed independently.",
-                        okText: "Delete VM",
-                        okButtonProps: { danger: true },
-                        onOk: () => deleteVm(vm),
-                      });
+                      setDeleteVmTarget(vm);
                     }
                   },
                 }}
@@ -5276,28 +5972,25 @@ export function ProjectComputeVms({
             </Title>
             <Popover
               trigger="click"
-              title="VMs use your membership's dedicated-host spending limits"
+              title="About virtual machines"
               content={
                 <Space direction="vertical" size={10} style={{ maxWidth: 430 }}>
                   <Paragraph style={{ marginBottom: 0 }}>
-                    VMs run either minimal Ubuntu 24.04 LTS or Windows Server
-                    2022; CoCalc and other special software are not installed.
-                    Compute, boot disks, and retained home volumes appear in
-                    Purchases. The login is <Text code>user</Text>.
+                    VMs run a minimal Ubuntu 24.04 LTS (Windows Server 2022 is
+                    available on Google Cloud); CoCalc and other special
+                    software are not installed. The login is{" "}
+                    <Text code>user</Text>.
                   </Paragraph>
                   <Paragraph style={{ marginBottom: 0 }}>
-                    Billable GCP public Internet egress costs $0.10/GB and
-                    appears as one accumulating purchase per VM per calendar
-                    month. For site-funded VMs, the site pays that GCP egress
-                    cost. Nebius egress costs $0/GB. Usage can take about five
-                    minutes to appear.
+                    Compute, disks and home volumes are charged to the VM&apos;s
+                    funding source and appear in Purchases; they count toward
+                    your membership&apos;s spending limits. Running VMs stop
+                    when funding is unavailable.
                   </Paragraph>
                   <Paragraph style={{ marginBottom: 0 }}>
-                    Running VMs stop when funding is unavailable. After
-                    authorizing an SSH key, connect with the CoCalc CLI or
-                    directly as <Text code>user</Text> at the stable hostname.
-                    TCP ports 22 and 443 are public; you manage any HTTPS server
-                    and certificate yourself.
+                    Connect from a project with the VM&apos;s SSH access, or
+                    with the CoCalc CLI. Each provider&apos;s prices, network
+                    charges and limits are shown when you create a VM.
                   </Paragraph>
                 </Space>
               }
@@ -5565,26 +6258,26 @@ export function ProjectComputeVms({
             size="small"
             style={{ marginTop: 12 }}
           />
+          <KeptCloudHomes
+            api={webapp_client.conat_client.hub.compute}
+            browserId={webapp_client.browser_id}
+            refreshKey={keptHomesRefresh}
+            runFreshAuthAction={runFreshAuthAction}
+            newIdempotencyKey={uuid}
+          />
         </>
       )}
 
-      <Alert
-        showIcon
-        type="info"
-        title={
-          <span>
-            Prefer a terminal?{" "}
-            <a href={COCALC_CLI_DOWNLOAD_URL}>Install the CoCalc CLI</a>.
-          </span>
+      <ComputeVmDeleteDialog
+        projectId={projectId}
+        vm={deleteVmTarget}
+        onCancel={() => setDeleteVmTarget(undefined)}
+        onDelete={(cloudHome) =>
+          deleteVmTarget ? deleteVm(deleteVmTarget, cloudHome) : undefined
         }
-        description={
-          <CopyToClipBoard
-            value={siteCliInstallCommand()}
-            {...COPYABLE_PROPS}
-          />
-        }
-        style={{ marginTop: 20 }}
       />
+
+      <CliInstallHint />
 
       {accountMode && vmInitial && (
         <VmCreateModal
@@ -5648,8 +6341,11 @@ export function ProjectComputeVms({
           vm={startVm}
           catalog={catalog}
           onCancel={() => setStartVm(undefined)}
-          onStart={async (vm, stopAfterMinutes) => {
-            const started = await setVmRunning(vm, true, stopAfterMinutes);
+          onStart={async (vm, stopAfterMinutes, bootDiskGb) => {
+            const started =
+              bootDiskGb === undefined
+                ? await setVmRunning(vm, true, stopAfterMinutes)
+                : await setVmRunning(vm, true, stopAfterMinutes, bootDiskGb);
             if (started) setStartVm(undefined);
             return started;
           }}

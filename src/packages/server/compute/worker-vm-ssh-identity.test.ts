@@ -15,6 +15,14 @@ const order: string[] = [];
 
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
+  // (updateComputeVmIf: the check and the write, against this mock)
+  updateComputeVmIf: async (id: string, patch: any, holds: any) => {
+    const m = jest.requireMock("./db") as any;
+    const current = await m.getComputeVmById(id);
+    return current && holds(current)
+      ? { vm: await m.updateComputeVm(id, patch) }
+      : { vm: current, skipped: true };
+  },
   getComputeVmById: async () => vmRow,
   updateComputeVm: async (_id: string, patch: any) => {
     if (patch.state === "deleted") order.push("marked deleted");
@@ -61,6 +69,14 @@ jest.mock("./vm-ssh-identity", () => ({
   ...jest.requireActual("./vm-ssh-identity"),
   deleteComputeVmSshIdentity: (...a: any[]) =>
     (deleteComputeVmSshIdentity as any)(...a),
+}));
+// a deleted VM's cloud /home volumes are detached (deletion.postgres.test.ts)
+jest.mock("./cloud-home/deletion", () => ({
+  ...jest.requireActual("./cloud-home/deletion"),
+  detachCloudVolumesOfDeletedVm: async () => {
+    order.push("cloud volumes detached");
+    return 0;
+  },
 }));
 // billing closure is covered elsewhere; record where it happens
 jest.mock("@cocalc/server/project-host/spend", () => ({
