@@ -31,6 +31,7 @@ import {
   ensureVmHomeBuckets,
   lifecycleRuleProblems,
   lockRuleProblems,
+  parentKeyScope,
   parentKeyScopeProblems,
   readParentKeyPolicies,
   refreshVmHomeBuckets,
@@ -434,16 +435,55 @@ describe("the parent key's scope", () => {
     ]);
   });
 
-  it("a missing region's bucket is a problem; deny policies don't count", () => {
+  it("a deny policy is never 'exactly the buckets'; the buckets it covers aren't reached", () => {
+    const all = allow(...BUCKETS.map(resource));
+    // allow and deny on the same six: nothing reached
+    const both = parentKeyScope(
+      [
+        all,
+        {
+          effect: "deny",
+          resources: Object.fromEntries(BUCKETS.map((b) => [resource(b), "*"])),
+        },
+      ],
+      ACCT,
+      BUCKETS,
+    );
+    expect(both.missing).toEqual(BUCKETS);
+    expect(both.problems[0]).toMatch(
+      /the parent key has a deny policy .*isn't exactly the cloud \/home buckets/,
+    );
+    // a deny elsewhere: still not verified, but the buckets are reached
+    const elsewhere = parentKeyScope(
+      [
+        all,
+        { effect: "deny", resources: { [resource("site-backups-wnam")]: "*" } },
+      ],
+      ACCT,
+      BUCKETS,
+    );
+    expect(elsewhere.missing).toEqual([]);
+    expect(elsewhere.problems).toHaveLength(1);
+    // a deny on the whole account covers them all
     expect(
-      parentKeyScopeProblems(
+      parentKeyScope(
         [
-          allow(...BUCKETS.slice(1).map(resource)),
+          all,
           {
             effect: "deny",
-            resources: { "com.cloudflare.api.account.x": "*" },
+            resources: { [`com.cloudflare.api.account.${ACCT}`]: "*" },
           },
         ],
+        ACCT,
+        BUCKETS,
+      ).missing,
+    ).toEqual(BUCKETS);
+  });
+
+  it("a missing region's bucket is a problem", () => {
+    expect(
+      parentKeyScopeProblems(
+        [allow(...BUCKETS.slice(1).map(resource))],
         ACCT,
         BUCKETS,
       ),
@@ -569,6 +609,7 @@ describe("the durable record of the buckets", () => {
     expect(params[2]).toBe("cloud_home_bucket_unusable");
     expect(JSON.parse(params[7] as string)).toEqual({
       bucket: "site-vmhome-weur",
+      account_id: null,
       region_requested: "weur",
       location_reported: "enam",
       jurisdiction_reported: null,
@@ -578,6 +619,19 @@ describe("the durable record of the buckets", () => {
       checked_at: "2026-12-18T05:00:00.000Z",
       bay_id: "bay-0",
     });
+  });
+
+  it("a verification in another account (or an unbound cache row) is not a prior one", () => {
+    const events = bucketEvents(
+      [st("enam", { account_id: "old-account" }), st("weur")],
+      [st("enam", { account_id: "acct" }), st("weur", { account_id: "acct" })],
+    );
+    expect(events.map((e) => [e.status.region, e.action, e.old_state])).toEqual(
+      [
+        ["enam", "cloud_home_bucket_verified", "unchecked"],
+        ["weur", "cloud_home_bucket_verified", "unchecked"],
+      ],
+    );
   });
 
   it("a bucket's id is a stable UUID of its name", () => {
@@ -790,4 +844,34 @@ describe("the Cloudflare adapter: only an exact, explicit answer verifies", () =
       ]),
     ).toEqual([]);
   });
+});
+
+describe("the lock rule must say it is enabled", () => {
+  it.each([undefined, null, "false", 0])(
+    "enabled: %p is repaired, or unusable when R2 keeps it",
+    async (enabled) => {
+      const odd = { rules: [{ ...desiredLockRules()[0], enabled }] };
+      expect(lockRuleProblems(odd.rules as any)).toHaveLength(1);
+      // stuck: R2 keeps the odd rule
+      const stuck = fakeR2({
+        ignoreLockPut: true,
+        existing: {
+          "site-vmhome-enam": { location: "enam", lock: odd.rules as any },
+        },
+      });
+      const bad = await ensureVmHomeBucket(stuck.api, "site", "enam");
+      expect(stuck.calls).toContain("lock site-vmhome-enam");
+      expect(bucketUsable(bad)).toBe(false);
+      expect(bad.problems.join()).toMatch(/lock rules are not exactly one/);
+      // repaired: R2 takes the desired rule
+      const fixed = fakeR2({
+        existing: {
+          "site-vmhome-enam": { location: "enam", lock: odd.rules as any },
+        },
+      });
+      const ok = await ensureVmHomeBucket(fixed.api, "site", "enam");
+      expect(fixed.calls).toContain("lock site-vmhome-enam");
+      expect(bucketUsable(ok)).toBe(true);
+    },
+  );
 });
