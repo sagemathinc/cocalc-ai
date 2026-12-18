@@ -60,6 +60,7 @@ import {
   requestCloudHomeDiscard,
   setCloudVolumeError,
 } from "./volumes";
+import { METER_TEST_DDL } from "./test/meter-schema";
 
 describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
   beforeAll(async () => {
@@ -108,6 +109,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         action text, idempotency_key text, old_state text, new_state text,
         status text, details jsonb, created_at timestamp);
     `);
+    await pool.query(METER_TEST_DDL);
   });
 
   afterAll(async () => {

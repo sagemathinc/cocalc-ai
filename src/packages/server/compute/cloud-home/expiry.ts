@@ -24,6 +24,10 @@ const logger = getLogger("server:compute:cloud-home:expiry");
 /** An owner is reminded of a kept volume this often. */
 export const CLOUD_VOLUME_REMINDER_DAYS = 30;
 
+/** After a failed delivery: 10 minutes, doubling up to 6 hours. */
+const REMINDER_RETRY_MS = 10 * 60_000;
+const REMINDER_RETRY_MAX_MS = 6 * 60 * 60_000;
+
 export type CloudVolumeNotify = (
   notice: ComputeResourceNotice,
 ) => Promise<void>;
@@ -50,6 +54,7 @@ export async function remindKeptCloudVolumes({
   const { rows } = await getPool().query(
     `SELECT v.id, v.owner_account_id, v.role, v.kept_by,
             v.stored_bytes, v.pushed_bytes_since_measured,
+            COALESCE(v.kept_remind_failures, 0) AS failures,
             COALESCE(v.vm_id, v.detached_from_vm_id) AS vm_id,
             vm.name AS vm_name,
             FLOOR(EXTRACT(EPOCH FROM (NOW() - COALESCE(v.detached_at, v.updated_at)))
@@ -63,7 +68,10 @@ export async function remindKeptCloudVolumes({
           (v.kept_by='system' AND v.kept_reminded_at IS NULL)
           OR COALESCE(v.kept_reminded_at, v.detached_at, v.updated_at)
                <= NOW() - ($2::int * interval '1 day'))
-      ORDER BY COALESCE(v.kept_reminded_at, v.detached_at, v.updated_at)
+        -- after a failed delivery: not before its retry time
+        AND (v.kept_remind_next_at IS NULL OR v.kept_remind_next_at <= NOW())
+      ORDER BY COALESCE(v.kept_remind_next_at, v.kept_reminded_at,
+                        v.detached_at, v.updated_at), v.id
       LIMIT $1`,
     [limit, CLOUD_VOLUME_REMINDER_DAYS],
   );
@@ -97,10 +105,29 @@ export async function remindKeptCloudVolumes({
         volume_id: row.id,
         err: `${(err as Error)?.message ?? err}`.slice(0, 300),
       });
+      // backing off, so the volumes after it are reached
+      await getPool()
+        .query(
+          `UPDATE compute_cloud_volumes
+              SET kept_remind_failures=COALESCE(kept_remind_failures, 0) + 1,
+                  kept_remind_next_at=NOW() + ($2::int * interval '1 millisecond')
+            WHERE id=$1`,
+          [
+            row.id,
+            Math.min(
+              REMINDER_RETRY_MAX_MS,
+              REMINDER_RETRY_MS * 2 ** Math.min(10, Number(row.failures)),
+            ),
+          ],
+        )
+        .catch(() => {});
       continue;
     }
     await getPool().query(
-      `UPDATE compute_cloud_volumes SET kept_reminded_at=NOW() WHERE id=$1`,
+      `UPDATE compute_cloud_volumes
+          SET kept_reminded_at=NOW(), kept_remind_next_at=NULL,
+              kept_remind_failures=0
+        WHERE id=$1`,
       [row.id],
     );
     await recordCloudVolumeEventBestEffort({

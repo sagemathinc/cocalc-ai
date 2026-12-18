@@ -1038,6 +1038,7 @@ export const TABLE_OWNERSHIP = {
       "compute_volumes",
       "compute_cloud_volumes",
       "compute_cloud_volume_storage_days",
+      "compute_cloud_volume_meter_writers",
     ],
     {
       ownership: "stable-bay",

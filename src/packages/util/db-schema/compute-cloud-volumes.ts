@@ -51,6 +51,14 @@ Table({
       type: "timestamp",
       desc: "When the owner was last reminded that this kept volume is still stored (and billed): kept volumes are never deleted automatically.",
     },
+    kept_remind_next_at: {
+      type: "timestamp",
+      desc: "After a reminder failed to be delivered: when it is tried again (backing off, so other volumes' reminders aren't held up).",
+    },
+    kept_remind_failures: {
+      type: "integer",
+      desc: "Reminder delivery failures in a row (for the backoff).",
+    },
     expiry_notified_days: {
       type: "integer",
       desc: "Legacy: the last expiry notice for expires_at (kept volumes no longer expire); always NULL now.",
@@ -195,6 +203,36 @@ Table({
       type: "integer",
       pg_type: "BIGINT",
       desc: "Bytes confirmed saves added since stored_bytes was measured (all of them, if never): with stored_bytes, the hub's size estimate for the storage cap.",
+    },
+    meter_generation: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "Storage meter: bumped by every recorded change of the stored size (a save, a retention run, a measurement); a measurement is accepted only if it didn't change while the measurement listed R2.",
+    },
+    measure_next_at: {
+      type: "timestamp",
+      desc: "Storage meter: when this volume is measured next (once each UTC day; sooner after a measurement rejected because the volume changed; backing off after failures).",
+    },
+    measure_claim: {
+      type: "uuid",
+      desc: "Storage meter: the measurement in progress (a result with another claim is dropped).",
+    },
+    measure_claimed_until: {
+      type: "timestamp",
+      desc: "Storage meter: when the measurement claim expires (another worker may then measure).",
+    },
+    measure_failures: {
+      type: "integer",
+      desc: "Storage meter: measurement failures in a row (for the backoff).",
+    },
+    measure_error: {
+      type: "string",
+      desc: "Storage meter: the last measurement failure, for ops.",
+    },
+    meter_pending: {
+      type: "map",
+      pg_type: "JSONB",
+      desc: "Storage meter: day events not yet written to compute_cloud_volume_storage_days because writing them failed ({day: {max, closing, measured}}); written by the next event or the rollover.",
     },
     save_request_seq: {
       type: "integer",

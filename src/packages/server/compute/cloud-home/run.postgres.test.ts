@@ -113,6 +113,7 @@ import {
   requestCloudHomeDiscard,
   requestCloudHomeSave,
 } from "./volumes";
+import { METER_TEST_DDL } from "./test/meter-schema";
 
 /** a well-formed (64 hex) snapshot id for generation n */
 const snap = (n: number) => n.toString(16).padStart(64, "0");
@@ -343,6 +344,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         action text, idempotency_key text, old_state text, new_state text,
         status text, details jsonb, created_at timestamp);
     `);
+    await pool.query(METER_TEST_DDL);
   });
 
   afterAll(async () => {
@@ -410,6 +412,30 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     // how long the save took is recorded with it
     expect(row.last_push_ms).toEqual(expect.any(Number));
     expect(row.last_push_ms).toBeGreaterThanOrEqual(0);
+    // the storage meter: each recorded save is today's event (what the
+    // saves added so far), written with the record; no save is in progress
+    const meter = await pool.query(
+      `SELECT d.max_bytes::text AS max, d.closing_bytes::text AS closing,
+              v.pushed_bytes_since_measured::text AS estimate,
+              v.meter_generation::int AS generation, v.meter_pending
+         FROM compute_cloud_volumes v
+         JOIN compute_cloud_volume_storage_days d ON d.volume_id=v.id
+        WHERE v.id=$1 AND d.day=(NOW() AT TIME ZONE 'UTC')::date`,
+      [row.id],
+    );
+    expect(meter.rows).toEqual([
+      {
+        max: `${2 * 6789}`,
+        closing: `${2 * 6789}`,
+        estimate: `${2 * 6789}`,
+        generation: 2,
+        meter_pending: null,
+      },
+    ]);
+    expect(
+      (await pool.query("SELECT 1 FROM compute_cloud_volume_meter_writers"))
+        .rowCount,
+    ).toBe(0);
     expect(await removeCloudVolumeSecrets(ctx1, row)).toBe(true);
     expect(vm1.secrets.has("home")).toBe(false);
 

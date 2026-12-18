@@ -47,6 +47,7 @@ import {
   type DeletedAccountSweepDeps,
 } from "./account-sweep";
 import { shredAccountCloudVolumes } from "./deletion";
+import { METER_TEST_DDL } from "./test/meter-schema";
 
 describePostgres(
   "a deleted account's VMs and volumes (real PostgreSQL)",
@@ -90,6 +91,7 @@ describePostgres(
         idempotency_key text, payload jsonb, state text, attempt integer,
         not_before timestamp, created_at timestamp, updated_at timestamp);
     `);
+    await pool.query(METER_TEST_DDL);
     });
 
     beforeEach(async () => {

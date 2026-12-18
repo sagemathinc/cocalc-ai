@@ -3,19 +3,26 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// The storage meter for cloud /home (William, Dec 18 2026: $0.05 per
-// GB-month, on each day's maximum stored size, history included).
+// The storage meter's measurements (see docs: The storage meter; the
+// ledger is meter.ts). Once each UTC day the hub lists each volume's
+// objects in R2 (its two prefixes, vols/<id>/ and lock/vols/<id>/, with a
+// read-only credential minted for exactly those, reason "measure") and sums
+// their sizes: the exact stored size, whatever retention did, including
+// objects under the 7-day lock. It corrects the estimate (the last
+// measurement plus what saves added since) and is a meter event.
 //
-// - Measured: once a day the hub lists each volume's objects in R2 (its
-//   two prefixes, vols/<id>/ and lock/vols/<id>/, with a read-only
-//   credential minted for exactly those, reason "measure") and sums their
-//   sizes. That is the exact stored size, whatever retention did, including
-//   objects under the 7-day lock.
-// - Between measurements, each save raises the day's maximum by what it
-//   added (recordStorageEstimate), so filling a volume and emptying it
-//   before the next measurement is still metered.
-// - Each volume's maximum per UTC day is kept in
-//   compute_cloud_volume_storage_days: the meter that billing reads.
+// - A measurement is claimed (a token and an expiry) so one worker
+//   measures a volume at a time; a result whose claim was lost is dropped.
+// - It is accepted only if nothing changed the volume's objects while it
+//   listed: no save or retention run was registered (meter.ts writers) and
+//   the volume's meter_generation (bumped by every recorded change) is the
+//   one claimed. Otherwise it is retried soon: the listing may or may not
+//   have seen the change, so it would count it twice or miss it.
+// - Accepting it (the volume's state, the estimate's reset and the day's
+//   row) is one transaction, and only for a volume still live.
+// - Each volume has its own next attempt (measure_next_at): daily after a
+//   success, backing off after failures, so failing volumes don't hold up
+//   the others; each listing has a deadline.
 
 import getLogger from "@cocalc/backend/logger";
 import { scanR2Objects, type R2ObjectStoreAuth } from "@cocalc/backend/r2";
@@ -26,12 +33,29 @@ import {
   mintCloudVolumeCredentials,
   retireCloudVolumeCredentials,
 } from "./credentials";
+import {
+  inTransaction,
+  pruneMeterWriters,
+  recordMeterEvent,
+  rollMeterDays,
+  VOLUME_ESTIMATE_SQL,
+} from "./meter";
 import type { CloudVolumeRole } from "./sb-cloud";
 
 const logger = getLogger("server:compute:cloud-home:storage");
 
-/** A volume is measured again after this long. */
-export const STORAGE_MEASURE_INTERVAL_MS = 23 * 60 * 60_000;
+/** A listing is abandoned after this long (and retried later). */
+export const STORAGE_LISTING_DEADLINE_MS = 5 * 60_000;
+/** A claim expires after this long (another worker may then measure). */
+const CLAIM_MS = STORAGE_LISTING_DEADLINE_MS + 5 * 60_000;
+/** After a measurement rejected because the volume changed meanwhile. */
+const CHANGED_RETRY_MS = 15 * 60_000;
+/** After a failure: 10 minutes, doubling up to 6 hours. */
+const FAILURE_RETRY_MS = 10 * 60_000;
+const FAILURE_RETRY_MAX_MS = 6 * 60 * 60_000;
+/** One pass stops claiming after this long (the worker runs one every 10
+ * minutes). */
+export const STORAGE_PASS_BUDGET_MS = 8 * 60_000;
 
 export interface MeasuredVolume {
   id: string;
@@ -41,11 +65,15 @@ export interface MeasuredVolume {
   owner_account_id: string;
 }
 
-/** The size of a volume's objects in bytes (replaceable in tests). */
-export type VolumeSizer = (volume: MeasuredVolume) => Promise<number>;
+/** The size of a volume's objects in bytes (replaceable in tests); throws
+ * once `deadline` (ms since the epoch) has passed. */
+export type VolumeSizer = (
+  volume: MeasuredVolume,
+  opts: { deadline: number },
+) => Promise<number>;
 
 /** List the volume's two prefixes in R2 and sum the object sizes. */
-export const sizeVolumeInR2: VolumeSizer = async (volume) => {
+export const sizeVolumeInR2: VolumeSizer = async (volume, { deadline }) => {
   const config = await getCloudHomeConfig();
   if (!config) throw new Error("cloud /home isn't configured");
   const vm_id = volume.vm_id ?? "";
@@ -57,7 +85,7 @@ export const sizeVolumeInR2: VolumeSizer = async (volume) => {
     vm_id,
     reason: "measure",
     permission: "object-read-only",
-    ttl_seconds: 15 * 60,
+    ttl_seconds: Math.ceil(CLAIM_MS / 1000),
   });
   const auth: R2ObjectStoreAuth = {
     endpoint: `https://${config.r2.account_id}.r2.cloudflarestorage.com`,
@@ -67,13 +95,20 @@ export const sizeVolumeInR2: VolumeSizer = async (volume) => {
     bucket: volume.bucket,
     region: "auto",
   };
+  const checkDeadline = () => {
+    if (Date.now() > deadline) {
+      throw new Error("the listing took too long (retried later)");
+    }
+  };
   try {
     let total = 0;
     for (const prefix of cloudVolumePrefixes(volume.id)) {
+      checkDeadline();
       const { totalSize } = await scanR2Objects({
         auth,
         prefix,
-        onPage: () => undefined,
+        // checked after every page of the listing
+        onPage: checkDeadline,
       });
       total += totalSize;
     }
@@ -97,102 +132,172 @@ export const sizeVolumeInR2: VolumeSizer = async (volume) => {
   }
 };
 
-/** Raise a volume's maximum for today to at least `bytes`. */
-async function raiseDay(
-  volume: { id: string; owner_account_id: string; vm_id: string | null },
-  bytes: number,
-  measured?: number,
-): Promise<void> {
-  await getPool().query(
-    `INSERT INTO compute_cloud_volume_storage_days
-       (volume_id, day, owner_account_id, vm_id, max_bytes, measured_bytes,
-        updated_at)
-     VALUES ($1, (NOW() AT TIME ZONE 'UTC')::date, $2, $3, $4, $5, NOW())
-     ON CONFLICT (volume_id, day) DO UPDATE SET
-       max_bytes=GREATEST(compute_cloud_volume_storage_days.max_bytes,
-                          EXCLUDED.max_bytes),
-       measured_bytes=COALESCE(EXCLUDED.measured_bytes,
-                               compute_cloud_volume_storage_days.measured_bytes),
-       owner_account_id=EXCLUDED.owner_account_id,
-       vm_id=COALESCE(EXCLUDED.vm_id, compute_cloud_volume_storage_days.vm_id),
-       updated_at=NOW()`,
-    [
-      volume.id,
-      volume.owner_account_id,
-      volume.vm_id,
-      Math.max(0, Math.round(bytes)),
-      measured == null ? null : Math.max(0, Math.round(measured)),
-    ],
-  );
+interface Claim extends MeasuredVolume {
+  claim: string;
+  generation: string;
+  failures: number;
 }
 
-/** After a save: today's maximum is at least the estimate (the last
- * measurement plus what saves added since). Never throws: metering must not
- * fail a save. */
-export async function recordStorageEstimate(volume_id: string): Promise<void> {
-  try {
-    const { rows } = await getPool().query(
-      `SELECT id, owner_account_id,
-              COALESCE(vm_id, detached_from_vm_id) AS vm_id,
-              COALESCE(stored_bytes, 0) + COALESCE(pushed_bytes_since_measured, 0)
-                AS estimate
-         FROM compute_cloud_volumes WHERE id=$1 AND state <> 'deleting'`,
-      [volume_id],
-    );
-    if (rows[0]) await raiseDay(rows[0], Number(rows[0].estimate));
-  } catch (err) {
-    logger.warn("storage estimate not recorded", {
-      volume_id,
-      err: `${err}`.slice(0, 200),
-    });
-  }
-}
-
-/** One pass: measure the volumes due (not measured for a day; never a
- * deleting one: its key is gone and it isn't billed), oldest first.
- * Records the exact size on the volume (stored_bytes) and today's maximum.
- * Returns the volumes measured. */
-export async function measureCloudVolumeStorage({
-  sizer = sizeVolumeInR2,
-  limit = 20,
-}: { sizer?: VolumeSizer; limit?: number } = {}): Promise<
-  { id: string; bytes: number }[]
-> {
+/** Claim volumes due for a measurement: live, not claimed by a live claim,
+ * no save or retention run registered. Most overdue first. */
+async function claimDue(limit: number): Promise<Claim[]> {
   const { rows } = await getPool().query(
-    `SELECT id, bucket, role, owner_account_id,
-            COALESCE(vm_id, detached_from_vm_id) AS vm_id,
-            COALESCE(pushed_bytes_since_measured, 0) AS pushed_before
-       FROM compute_cloud_volumes
-      WHERE state NOT IN ('deleting', 'new')
-        AND (stored_bytes_at IS NULL
-             OR stored_bytes_at < NOW() - ($2::int * interval '1 millisecond'))
-      ORDER BY stored_bytes_at NULLS FIRST, id
-      LIMIT $1`,
-    [limit, STORAGE_MEASURE_INTERVAL_MS],
+    `UPDATE compute_cloud_volumes v
+        SET measure_claim=gen_random_uuid(),
+            measure_claimed_until=NOW() + ($2::int * interval '1 millisecond')
+      WHERE v.id IN (
+        SELECT id FROM compute_cloud_volumes c
+         WHERE c.state NOT IN ('deleting', 'new')
+           AND COALESCE(c.measure_next_at, '-infinity') <= NOW()
+           AND (c.measure_claimed_until IS NULL
+                OR c.measure_claimed_until < NOW())
+           AND NOT EXISTS (
+             SELECT 1 FROM compute_cloud_volume_meter_writers w
+              WHERE w.volume_id=c.id AND w.until > NOW())
+         ORDER BY c.measure_next_at NULLS FIRST, c.id
+         LIMIT $1
+         FOR UPDATE SKIP LOCKED)
+      RETURNING v.id, v.bucket, v.role, v.owner_account_id,
+                COALESCE(v.vm_id, v.detached_from_vm_id) AS vm_id,
+                v.measure_claim AS claim,
+                COALESCE(v.meter_generation, 0)::text AS generation,
+                COALESCE(v.measure_failures, 0) AS failures`,
+    [limit, CLAIM_MS],
   );
-  const measured: { id: string; bytes: number }[] = [];
-  for (const row of rows) {
-    let bytes: number;
-    try {
-      bytes = await sizer(row);
-    } catch (err) {
-      logger.warn("cloud /home storage not measured (retried next pass)", {
-        volume_id: row.id,
-        err: `${err}`.slice(0, 300),
-      });
-      continue;
+  return rows;
+}
+
+export type MeasureResult =
+  | { id: string; outcome: "measured"; bytes: number }
+  | { id: string; outcome: "changed" | "lost" | "failed" };
+
+/** Accept a measurement: one transaction, under the volume's row lock. */
+async function accept(c: Claim, bytes: number): Promise<MeasureResult> {
+  return await inTransaction(async (client) => {
+    const { rows } = await client.query(
+      `SELECT state, measure_claim, COALESCE(meter_generation, 0)::text AS generation,
+              ${VOLUME_ESTIMATE_SQL} AS estimate,
+              EXISTS (SELECT 1 FROM compute_cloud_volume_meter_writers w
+                       WHERE w.volume_id=v.id AND w.until > NOW()) AS writing
+         FROM compute_cloud_volumes v WHERE id=$1 FOR UPDATE`,
+      [c.id],
+    );
+    const v = rows[0];
+    // deleted, being deleted, or another worker's claim now: not ours
+    if (!v || v.state === "deleting" || v.measure_claim !== c.claim) {
+      return { id: c.id, outcome: "lost" as const };
     }
-    // what saves added while listing stays counted until the next one
-    await getPool().query(
+    if (v.generation !== c.generation || v.writing) {
+      await client.query(
+        `UPDATE compute_cloud_volumes
+            SET measure_claim=NULL, measure_claimed_until=NULL,
+                measure_next_at=NOW() + ($2::int * interval '1 millisecond')
+          WHERE id=$1`,
+        [c.id, CHANGED_RETRY_MS],
+      );
+      return { id: c.id, outcome: "changed" as const };
+    }
+    // next: once in the next UTC day, at a time of day spread by volume
+    await client.query(
       `UPDATE compute_cloud_volumes
           SET stored_bytes=$2, stored_bytes_at=NOW(),
-              pushed_bytes_since_measured=
-                GREATEST(0, COALESCE(pushed_bytes_since_measured, 0) - $3)
-        WHERE id=$1 AND state <> 'deleting'`,
-      [row.id, bytes, Number(row.pushed_before)],
+              pushed_bytes_since_measured=0,
+              meter_generation=COALESCE(meter_generation, 0) + 1,
+              measure_claim=NULL, measure_claimed_until=NULL,
+              measure_failures=0, measure_error=NULL,
+              measure_next_at=date_trunc('day', NOW() AT TIME ZONE 'UTC')
+                + interval '1 day'
+                + (('x' || substr(md5(id::text), 1, 6))::bit(24)::int
+                   % 43200) * interval '1 second'
+        WHERE id=$1`,
+      [c.id, bytes],
     );
-    await raiseDay(row, bytes, bytes);
-    measured.push({ id: row.id, bytes });
+    await recordMeterEvent(client, c.id, {
+      before: Number(v.estimate),
+      after: bytes,
+      measured: bytes,
+    });
+    return { id: c.id, outcome: "measured" as const, bytes };
+  });
+}
+
+async function recordFailure(c: Claim, err: unknown): Promise<void> {
+  const delay = Math.min(
+    FAILURE_RETRY_MAX_MS,
+    FAILURE_RETRY_MS * 2 ** Math.min(10, c.failures),
+  );
+  await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET measure_claim=NULL, measure_claimed_until=NULL,
+            measure_failures=COALESCE(measure_failures, 0) + 1,
+            measure_error=$3,
+            measure_next_at=NOW() + ($4::int * interval '1 millisecond')
+      WHERE id=$1 AND measure_claim=$2`,
+    [c.id, c.claim, `${(err as Error)?.message ?? err}`.slice(0, 300), delay],
+  );
+}
+
+/** Measure the claimed volume; never throws (its failure is recorded on
+ * the volume and it is retried later). */
+async function measureOne(
+  c: Claim,
+  sizer: VolumeSizer,
+  deadlineMs: number,
+): Promise<MeasureResult> {
+  try {
+    const bytes = await sizer(c, { deadline: Date.now() + deadlineMs });
+    return await accept(c, bytes);
+  } catch (err) {
+    logger.warn("cloud /home storage not measured (retried later)", {
+      volume_id: c.id,
+      err: `${err}`.slice(0, 300),
+    });
+    await recordFailure(c, err).catch((err2) =>
+      logger.warn("measurement failure not recorded (the claim expires)", {
+        volume_id: c.id,
+        err: `${err2}`.slice(0, 200),
+      }),
+    );
+    return { id: c.id, outcome: "failed" };
   }
-  return measured;
+}
+
+/** Measure the volumes due, a batch at a time, until none are due or the
+ * budget is spent. */
+export async function measureCloudVolumeStorage({
+  sizer = sizeVolumeInR2,
+  batch = 20,
+  budgetMs = STORAGE_PASS_BUDGET_MS,
+  deadlineMs = STORAGE_LISTING_DEADLINE_MS,
+}: {
+  sizer?: VolumeSizer;
+  batch?: number;
+  budgetMs?: number;
+  deadlineMs?: number;
+} = {}): Promise<MeasureResult[]> {
+  const start = Date.now();
+  const results: MeasureResult[] = [];
+  while (Date.now() - start < budgetMs) {
+    const claims = await claimDue(batch);
+    if (!claims.length) break;
+    for (const c of claims) {
+      results.push(await measureOne(c, sizer, deadlineMs));
+    }
+  }
+  return results;
+}
+
+/** The worker's pass: the rollover (every volume's rows through today),
+ * expired writers removed, then the measurements due. */
+export async function runStorageMeter(
+  opts: Parameters<typeof measureCloudVolumeStorage>[0] = {},
+): Promise<{ rolled: number; measured: MeasureResult[] }> {
+  let rolled = 0;
+  for (;;) {
+    const n = await rollMeterDays({ limit: 500 });
+    rolled += n;
+    if (n < 500) break;
+  }
+  await pruneMeterWriters();
+  return { rolled, measured: await measureCloudVolumeStorage(opts) };
 }

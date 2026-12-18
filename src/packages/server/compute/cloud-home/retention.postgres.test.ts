@@ -65,6 +65,7 @@ import {
   type RetentionDeps,
 } from "./retention";
 import { ensureCloudVolume, getCloudVolumePassword } from "./volumes";
+import { METER_TEST_DDL } from "./test/meter-schema";
 
 const FAKE_SB_CLOUD = `#!/bin/sh
 d=$(dirname "$0")
@@ -165,6 +166,7 @@ describePostgres(
         owner_account_id uuid);
       CREATE TABLE accounts(account_id uuid PRIMARY KEY, deleted boolean);
     `);
+      await pool.query(METER_TEST_DDL);
     });
 
     beforeEach(() => {
@@ -312,6 +314,23 @@ describePostgres(
       expect(r.stored_bytes_at).toBeInstanceOf(Date);
       expect(r.retention_last_at).toBeInstanceOf(Date);
       expect(r.retention_error).toBeNull();
+      // the storage meter: the reported size is today's event (the size
+      // before it, 0 here, counts too), and the run is no longer a writer
+      expect(Number(r.meter_generation)).toBe(1);
+      const day = await pool.query(
+        `SELECT max_bytes::text AS max, closing_bytes::text AS closing
+           FROM compute_cloud_volume_storage_days WHERE volume_id=$1`,
+        [v.id],
+      );
+      expect(day.rows).toEqual([{ max: "123456789", closing: "123456789" }]);
+      expect(
+        (
+          await pool.query(
+            "SELECT 1 FROM compute_cloud_volume_meter_writers WHERE volume_id=$1",
+            [v.id],
+          )
+        ).rowCount,
+      ).toBe(0);
       // next run: a day later, so nothing is due now
       expect(r.retention_next_at.valueOf() - Date.now()).toBeGreaterThan(
         23 * 3600_000,

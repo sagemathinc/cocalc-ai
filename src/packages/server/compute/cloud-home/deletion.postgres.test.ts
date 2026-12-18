@@ -58,6 +58,7 @@ import { renewKeptCloudVolume } from "./deletion";
 import { maintainKeptCloudVolumes } from "./expiry";
 import { ensureCloudVolume, getCloudVolumePassword } from "./volumes";
 import { updateComputeVm, updateComputeVmIf } from "../db";
+import { METER_TEST_DDL } from "./test/meter-schema";
 
 /** An in-memory bucket. Keys in `locked` refuse deletion (409), as R2's
  * Object Lock does for 7 days after each object was written. */
@@ -155,6 +156,7 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
         action text, idempotency_key text, old_state text, new_state text,
         status text, details jsonb, created_at timestamp);
     `);
+    await pool.query(METER_TEST_DDL);
   });
 
   // each test sees only its own volumes in the cleanup queue
@@ -1020,9 +1022,7 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
         listOwnerCloudVolumes(owner, { after: "not a cursor" }),
       ).rejects.toThrow(/invalid cloud volume list cursor/);
       // the cursor's time is UTC, to the microsecond
-      expect(everything[0].cursor).toBe(
-        `2026-12-01T04:00:00.123456|${ids[4]}`,
-      );
+      expect(everything[0].cursor).toBe(`2026-12-01T04:00:00.123456|${ids[4]}`);
       // a session in another time zone reads the stored times as its local
       // time: the cursor is still in UTC, and paging still works
       const utcPool = pool;
@@ -1133,23 +1133,79 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
         ),
       ).toHaveLength(1);
 
-      // another 30 days: a new reminder, with another id; a failed delivery
-      // is retried (not marked sent)
+      const firstId = notices[0].id;
+
+      // day 61 (kept 61 days ago, reminded 30 days ago): the second period.
+      // Its delivery fails: not marked sent, retried only after a backoff,
+      // and the other volumes due are still reached meanwhile.
+      await pool.query(
+        `UPDATE compute_cloud_volumes
+            SET detached_at=NOW() - interval '61 days',
+                kept_reminded_at=NOW() - interval '30 days 1 hour'
+          WHERE id=$1`,
+        [mine.volumes[0].id],
+      );
+      const other = await vmWithVolumes(owner);
+      await recordVmDeletion({
+        vm_id: other.vm_id,
+        cloud_home: "keep",
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: "keep-other",
+      });
+      await vmDeleted(other.vm_id);
+      await keptDaysAgo(other.volumes[0].id, 31);
       notices.length = 0;
-      await keptDaysAgo(mine.volumes[0].id, 31);
+      const failed: any[] = [];
       await maintainKeptCloudVolumes({
-        notify: async () => {
-          throw new Error("account bay unreachable");
+        notify: async (n: any) => {
+          if (n.resource_id === mine.volumes[0].id) {
+            failed.push(n);
+            throw new Error("account bay unreachable");
+          }
+          notices.push(n);
         },
       });
+      expect(failed).toHaveLength(1);
+      expect(notices.map((n) => n.resource_id)).toEqual([other.volumes[0].id]);
+      let r = await row(mine.volumes[0].id);
+      expect(
+        Date.now() - new Date(r.kept_reminded_at).valueOf(),
+      ).toBeGreaterThan(29 * DAY);
+      expect(r.kept_remind_failures).toBe(1);
+      expect(new Date(r.kept_remind_next_at).valueOf()).toBeGreaterThan(
+        Date.now(),
+      );
+      // before the retry time: not tried again
+      notices.length = 0;
       await maintainKeptCloudVolumes({ notify });
-      expect(notices).toHaveLength(1);
+      expect(notices).toEqual([]);
+      // after it: delivered once, with the second period's id (the same id
+      // the failed attempt used, so a delivery that did arrive isn't doubled)
+      await pool.query(
+        `UPDATE compute_cloud_volumes
+            SET kept_remind_next_at=NOW() - interval '1 minute' WHERE id=$1`,
+        [mine.volumes[0].id],
+      );
+      await maintainKeptCloudVolumes({ notify });
+      await maintainKeptCloudVolumes({ notify });
+      expect(notices.map((n) => n.resource_id)).toEqual([mine.volumes[0].id]);
+      expect(notices[0].id).toBe(failed[0].id);
+      expect(notices[0].id).not.toBe(firstId);
       expect(notices.every((n) => n.resource_id !== live.volumes[0].id)).toBe(
         true,
       );
+      r = await row(mine.volumes[0].id);
       expect(Date.now() - DAY).toBeLessThan(
-        new Date((await row(mine.volumes[0].id)).kept_reminded_at).valueOf(),
+        new Date(r.kept_reminded_at).valueOf(),
       );
+      expect(r.kept_remind_failures).toBe(0);
+      expect(r.kept_remind_next_at).toBeNull();
+      expect(
+        (await events(mine.volumes[0].id)).filter(
+          (e) => e.action === "cloud_home_volume_kept_reminded",
+        ),
+      ).toHaveLength(2);
     });
 
     test("renewing (legacy) clears an expiry; a deleted volume can't be", async () => {

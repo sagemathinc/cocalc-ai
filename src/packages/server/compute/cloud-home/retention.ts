@@ -49,6 +49,13 @@ import {
 } from "./credentials";
 import { ensureCloudHomeKey } from "./hub-keys";
 import { makeHubRunDir, spawnHubSbCloud } from "./hub-run";
+import {
+  endMeterWriter,
+  inTransaction,
+  recordMeterEvent,
+  startMeterWriter,
+  VOLUME_ESTIMATE_SQL,
+} from "./meter";
 import { pinnedSbCloudBinary, sbCloudBinaryPath } from "./lifecycle";
 import { sanitizeSbCloudText, type CloudVolumeRole } from "./sb-cloud";
 import { sbCloudCredsFile } from "./vm-secrets";
@@ -336,10 +343,20 @@ export async function runCloudVolumeRetention(
   for (let i = 0; i < deps.limit; i++) {
     const volume = await claimNextRetention();
     if (!volume) break;
-    const outcome = await retainOne(volume, { deps, config, binary, hubKey });
-    if (outcome == null) continue; // shredded or being deleted meanwhile
-    await recordRetentionOutcome(volume, outcome);
-    outcomes.push({ id: volume.id, ...outcome });
+    // the storage meter doesn't measure the volume while it is pruned
+    const writer = await startMeterWriter(
+      volume.id,
+      "retention",
+      RETENTION_CLAIM_MS,
+    );
+    try {
+      const outcome = await retainOne(volume, { deps, config, binary, hubKey });
+      if (outcome == null) continue; // shredded or being deleted meanwhile
+      await recordRetentionOutcome(volume, outcome);
+      outcomes.push({ id: volume.id, ...outcome });
+    } finally {
+      await endMeterWriter(volume.id, writer);
+    }
   }
   return { outcomes };
 }
@@ -486,19 +503,38 @@ async function recordRetentionOutcome(
   const error = retentionErrorText(outcome);
   switch (outcome.kind) {
     case "ok":
-      await getPool().query(
-        `UPDATE compute_cloud_volumes
-            SET retention_last_at=NOW(), retention_error=NULL,
-                retention_next_at=NOW() + ($2::int * interval '1 millisecond'),
-                stored_bytes=COALESCE($3::bigint, stored_bytes),
-                -- measured now: the cap's estimate counts saves from here
-                pushed_bytes_since_measured=CASE WHEN $3::bigint IS NULL
-                     THEN pushed_bytes_since_measured ELSE 0 END,
-                stored_bytes_at=CASE WHEN $3::bigint IS NULL
-                                     THEN stored_bytes_at ELSE NOW() END
-          WHERE id=$1`,
-        [volume.id, RETENTION_INTERVAL_MS, outcome.repository_bytes ?? null],
-      );
+      // with its reported size: a meter event (meter.ts), in the same
+      // transaction (the daily measurement corrects it)
+      await inTransaction(async (client) => {
+        const { rows } = await client.query(
+          `SELECT ${VOLUME_ESTIMATE_SQL} AS estimate FROM compute_cloud_volumes
+            WHERE id=$1 FOR UPDATE`,
+          [volume.id],
+        );
+        const size = outcome.repository_bytes ?? null;
+        await client.query(
+          `UPDATE compute_cloud_volumes
+              SET retention_last_at=NOW(), retention_error=NULL,
+                  retention_next_at=NOW() + ($2::int * interval '1 millisecond'),
+                  stored_bytes=COALESCE($3::bigint, stored_bytes),
+                  -- measured now: the cap's estimate counts saves from here
+                  pushed_bytes_since_measured=CASE WHEN $3::bigint IS NULL
+                       THEN pushed_bytes_since_measured ELSE 0 END,
+                  stored_bytes_at=CASE WHEN $3::bigint IS NULL
+                                       THEN stored_bytes_at ELSE NOW() END,
+                  meter_generation=CASE WHEN $3::bigint IS NULL
+                       THEN meter_generation
+                       ELSE COALESCE(meter_generation, 0) + 1 END
+            WHERE id=$1`,
+          [volume.id, RETENTION_INTERVAL_MS, size],
+        );
+        if (rows[0] && size != null) {
+          await recordMeterEvent(client, volume.id, {
+            before: Number(rows[0].estimate),
+            after: size,
+          });
+        }
+      });
       logger.info("cloud /home retention run done", {
         volume_id: volume.id,
         role: volume.role,

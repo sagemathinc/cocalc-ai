@@ -194,7 +194,7 @@ import {
 import { maintainKeptCloudVolumes } from "./cloud-home/expiry";
 import { sweepDeletedAccountCompute } from "./cloud-home/account-sweep";
 import { runCloudVolumeRetention } from "./cloud-home/retention";
-import { measureCloudVolumeStorage } from "./cloud-home/storage";
+import { runStorageMeter } from "./cloud-home/storage";
 import {
   refreshVmHomeBuckets,
   VMHOME_BUCKET_CHECK_INTERVAL_MS,
@@ -5182,8 +5182,9 @@ export function startComputeVmWorker(
   // bucket to be verified.
   let vmHomeBucketCheckRunning = false;
   let lastVmHomeBucketCheck = 0;
-  // The cloud /home storage meter: each volume's stored size, measured in
-  // R2 once a day (a few per pass), and its daily maximum.
+  // The cloud /home storage meter (every 10 minutes): every volume's day
+  // rows through today, then the measurements due (each volume once a UTC
+  // day), within the pass's budget.
   let storageMeasureRunning = false;
   let lastStorageMeasure = 0;
   const storageMeasureTimer = setInterval(() => {
@@ -5196,7 +5197,7 @@ export function startComputeVmWorker(
       return;
     lastStorageMeasure = Date.now();
     storageMeasureRunning = true;
-    void measureCloudVolumeStorage()
+    void runStorageMeter()
       .catch((err) =>
         logger.warn("cloud /home storage measurement failed", { err }),
       )

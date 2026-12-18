@@ -43,7 +43,7 @@ import {
   vmSecretsInput,
   withVmSecretsCommand,
 } from "./vm-secrets";
-import { recordStorageEstimate } from "./storage";
+import { endMeterWriter, startMeterWriter } from "./meter";
 import {
   cloudVolumePushAllowed,
   ensureCloudVolume,
@@ -644,6 +644,12 @@ async function pushCloudVolumeOnce(
   // the whole save as the user waits for it: credentials, scrub and push
   const started = Date.now();
   let reused = false;
+  // the storage meter doesn't measure the volume while it is being saved
+  const writer = await startMeterWriter(
+    volume.id,
+    "push",
+    PUSH_TIMEOUT_MS + 10 * 60_000,
+  );
   try {
     const prepared = await prepareCredentials(ctx, volume, reason);
     reused = prepared.reused;
@@ -727,11 +733,7 @@ async function pushCloudVolumeOnce(
       bytes_added: push.added ?? 0,
       duration_ms: ms,
     });
-    if (recorded === "recorded") {
-      // the storage meter: today's maximum is at least this (never throws)
-      await recordStorageEstimate(volume.id);
-      return { ok: true, ms };
-    }
+    if (recorded === "recorded") return { ok: true, ms };
     return await pushNotRecordedFailure(volume, recorded);
   } catch (err) {
     const message = `${(err as Error)?.message ?? err}`;
@@ -739,6 +741,8 @@ async function pushCloudVolumeOnce(
       forgetCredential(ctx, role);
     await recordCloudVolumePushFailure(volume.id, message);
     return failure("error", message);
+  } finally {
+    await endMeterWriter(volume.id, writer);
   }
 }
 

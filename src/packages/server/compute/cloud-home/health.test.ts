@@ -7,6 +7,7 @@
 // on (else new cloud /home VMs are refused unless overridden), secrets on
 // tmpfs.
 
+import type { StorageMeterStatus } from "./meter";
 import {
   assertNewCloudHomeVmAllowed,
   cloudHomeHealth,
@@ -49,6 +50,7 @@ jest.mock("@cocalc/database/settings/server-settings", () => ({
 
 function deps(
   opts: {
+    meter?: Partial<StorageMeterStatus> | Error;
     settings?: Record<string, unknown>;
     configured?: boolean;
     runs?: boolean;
@@ -94,6 +96,18 @@ function deps(
       return "error" in scope ? scope : { missing: [], ...scope };
     },
     provisioning: async () => opts.provisioning ?? true,
+    meter: async () => {
+      if (opts.meter instanceof Error) throw opts.meter;
+      return {
+        live: 3,
+        overdue: 0,
+        oldest_overdue_ms: null,
+        failing: 0,
+        pending: 0,
+        uncovered: 0,
+        ...opts.meter,
+      };
+    },
   };
 }
 
@@ -290,6 +304,32 @@ test("ready: healthy, new VMs allowed", async () => {
   expect(h).toMatchObject({ level: "healthy", newVmsAllowed: true });
   expect(h.details).toContain("Hub sb-cloud: pinned build aaaaaaaaaaaa");
   await expect(assertNewCloudHomeVmAllowed(deps())).resolves.toBeUndefined();
+});
+
+test("the storage meter: a line; a warning when a volume is a day overdue, a day row is missing, or events aren't written", async () => {
+  const ok = await cloudHomeHealth(deps());
+  expect(ok.level).toBe("healthy");
+  expect(ok.details).toContain("Storage meter: 3 live volumes.");
+  // an hour or two overdue, or a failure being retried: still healthy
+  const late = await cloudHomeHealth(
+    deps({
+      meter: { overdue: 1, oldest_overdue_ms: 2 * 3600_000, failing: 1 },
+    }),
+  );
+  expect(late.level).toBe("healthy");
+  expect(late.details).toContain(
+    "Storage meter: 3 live volumes; 1 overdue for a measurement (oldest 2 h); 1 whose last measurement failed.",
+  );
+  for (const meter of [
+    { overdue: 1, oldest_overdue_ms: 25 * 3600_000 },
+    { uncovered: 1 },
+    { pending: 2 },
+  ]) {
+    expect((await cloudHomeHealth(deps({ meter }))).level).toBe("warning");
+  }
+  const unread = await cloudHomeHealth(deps({ meter: new Error("db down") }));
+  expect(unread.level).toBe("warning");
+  expect(unread.details).toContain("Storage meter status not read: db down");
 });
 
 test("not configured: nothing to report", async () => {

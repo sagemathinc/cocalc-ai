@@ -18,6 +18,11 @@
 // - the hub's secrets for its own runs are on tmpfs.
 // Shown to admins as a launch health check, logged at the worker's start.
 
+import {
+  storageMeterHealth,
+  storageMeterStatus,
+  type StorageMeterStatus,
+} from "./meter";
 import getLogger from "@cocalc/backend/logger";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import { getCloudHomeConfig, getCloudHomeProvisioning } from "./config";
@@ -79,6 +84,8 @@ export interface CloudHomeHealthDeps {
   /** the parent key's scope problems and missing buckets, or why they
    * couldn't be read */
   parentKeyScope: () => Promise<ParentKeyScopeResult | undefined>;
+  /** the storage meter's coverage (storage.ts) */
+  meter: () => Promise<StorageMeterStatus>;
   now: () => Date;
 }
 
@@ -117,6 +124,7 @@ const defaultDeps: CloudHomeHealthDeps = {
   buckets: loadBucketStatuses,
   provisioning: async () => !!(await getCloudHomeProvisioning()),
   parentKeyScope: () => checkParentKeyScope(),
+  meter: () => storageMeterStatus(),
   now: () => new Date(),
 };
 
@@ -318,6 +326,16 @@ export async function cloudHomeHealth(
     } else if (scope) {
       details.push(
         "Parent key scope: exactly the cloud /home buckets, verified.",
+      );
+    }
+    try {
+      const meter = storageMeterHealth(await deps.meter());
+      if (meter.warning && level === "healthy") level = "warning";
+      details.push(meter.detail);
+    } catch (err) {
+      if (level === "healthy") level = "warning";
+      details.push(
+        `Storage meter status not read: ${`${(err as Error)?.message ?? err}`.slice(0, 200)}`,
       );
     }
     if (!(await deps.secretsOnTmpfs())) {

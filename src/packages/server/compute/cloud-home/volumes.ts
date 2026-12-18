@@ -22,6 +22,7 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
+import { inTransaction, recordMeterEvent, VOLUME_ESTIMATE_SQL } from "./meter";
 import {
   decryptSecretStorageValue,
   encryptSecretStorageValue,
@@ -478,28 +479,40 @@ export async function recordCloudVolumePush({
   /** how long the push took */
   duration_ms: number;
 }): Promise<RecordPushResult> {
-  const { rowCount } = await getPool().query(
-    `UPDATE compute_cloud_volumes
-        SET head_snapshot=$4, head_generation=$5, last_push_at=NOW(),
-            last_push_bytes=$6, last_push_ms=$7, error=NULL,
-            pushed_bytes_since_measured=
-              COALESCE(pushed_bytes_since_measured, 0) + $6,
-            push_skipped_since=NULL, updated_at=NOW()
-      WHERE id=$1 AND role <> 'base' AND state='ready'
-        AND restored_instance=$2
-        AND head_generation IS NOT DISTINCT FROM $3::bigint
-        AND $5::bigint > COALESCE(head_generation, -1)`,
-    [
-      id,
-      instance,
-      base_generation,
-      head_snapshot,
-      head_generation,
-      bytes_added,
-      durationMs(duration_ms),
-    ],
-  );
-  if (rowCount) return "recorded";
+  const added = Math.max(0, Math.round(Number(bytes_added) || 0));
+  // the record and the storage meter's day (meter.ts) in one transaction:
+  // the save's size is bound to the day it committed
+  const recorded = await inTransaction(async (client) => {
+    const { rows } = await client.query(
+      `UPDATE compute_cloud_volumes
+          SET head_snapshot=$4, head_generation=$5, last_push_at=NOW(),
+              last_push_bytes=$6, last_push_ms=$7, error=NULL,
+              pushed_bytes_since_measured=
+                COALESCE(pushed_bytes_since_measured, 0) + $6,
+              meter_generation=COALESCE(meter_generation, 0) + 1,
+              push_skipped_since=NULL, updated_at=NOW()
+        WHERE id=$1 AND role <> 'base' AND state='ready'
+          AND restored_instance=$2
+          AND head_generation IS NOT DISTINCT FROM $3::bigint
+          AND $5::bigint > COALESCE(head_generation, -1)
+        RETURNING ${VOLUME_ESTIMATE_SQL} AS estimate`,
+      [
+        id,
+        instance,
+        base_generation,
+        head_snapshot,
+        head_generation,
+        added,
+        durationMs(duration_ms),
+      ],
+    );
+    if (!rows[0]) return false;
+    const after = Number(rows[0].estimate);
+    // never fails the save: a failed day write is kept on the volume
+    await recordMeterEvent(client, id, { before: after - added, after });
+    return true;
+  });
+  if (recorded) return "recorded";
   return await pushNotRecorded(id, instance);
 }
 
