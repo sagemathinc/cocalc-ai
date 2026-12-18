@@ -894,6 +894,29 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         });
       });
 
+      test("a bucket recreated under the same name that fails gets no earlier verification", async () => {
+        await saveBucketStatuses([st()]);
+        await saveBucketStatuses([
+          st({
+            created: true,
+            config_ok: false,
+            problems: ["R2 didn't say whether Sippy is off"],
+            checked_at: new Date("2026-12-18T06:00:00Z"),
+          }),
+        ]);
+        expect(await row("eeur")).toEqual({
+          bucket: "site-vmhome-eeur",
+          verified_at: null,
+        });
+        // (and one that passes is verified at its own check)
+        await saveBucketStatuses([
+          st({ created: true, checked_at: new Date("2026-12-18T06:30:00Z") }),
+        ]);
+        expect((await row("eeur")).verified_at.toISOString()).toBe(
+          "2026-12-18T06:30:00.000Z",
+        );
+      });
+
       test("a result from another Cloudflare account doesn't count here", async () => {
         await saveBucketStatuses([st({ account_id: "other-account" })]);
         expect(await usableVmHomeRegions(TARGET, DEPS)).not.toContain("eeur");

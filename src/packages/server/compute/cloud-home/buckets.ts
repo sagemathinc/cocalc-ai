@@ -450,6 +450,9 @@ export async function saveBucketStatuses(
              THEN EXCLUDED.checked_at
            WHEN compute_cloud_home_buckets.bucket IS DISTINCT FROM EXCLUDED.bucket
              OR compute_cloud_home_buckets.account_id IS DISTINCT FROM EXCLUDED.account_id
+             -- (a bucket this check created is a new bucket: an earlier
+             --  verification under its name was of another one)
+             OR $9::boolean
              THEN NULL
            ELSE compute_cloud_home_buckets.verified_at END`,
       [
@@ -461,6 +464,7 @@ export async function saveBucketStatuses(
         JSON.stringify(s.problems),
         s.checked_at,
         s.account_id ?? null,
+        !!s.created,
       ],
     );
   }
@@ -634,7 +638,10 @@ export async function refreshVmHomeBuckets(
     (s) => ({ ...s, account_id: config.accountId }),
   );
   // the durable record first: an event that can't be written leaves the
-  // cache as it was, so the next check records it again
+  // cache as it was, so the next check records a verification change again.
+  // Not a creation: the next check finds the bucket existing, so a created
+  // event that failed to write is lost (that bucket's evidence is then class
+  // (b) in the pilot checklist: the manual confirmation).
   await recordBucketEvents(bucketEvents(previous, statuses));
   await saveBucketStatuses(statuses);
   for (const s of statuses) {
@@ -892,11 +899,14 @@ export function bucketEvents(
         p.bucket === status.bucket &&
         p.account_id === status.account_id,
     );
-    const was = before
-      ? bucketUsable(before)
-        ? "verified"
-        : "unusable"
-      : "unchecked";
+    // (a bucket this check created is a new bucket, even under an old name:
+    //  nothing earlier verified it)
+    const was =
+      before && !status.created
+        ? bucketUsable(before)
+          ? "verified"
+          : "unusable"
+        : "unchecked";
     const now = bucketUsable(status) ? "verified" : "unusable";
     if (status.created) {
       events.push({
