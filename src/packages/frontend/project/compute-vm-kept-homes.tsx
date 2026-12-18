@@ -305,7 +305,6 @@ export default function KeptCloudHomes({
         /home of deleted VMs, kept in cloud storage until you delete it (it is
         never deleted automatically, and is billed as storage while kept). This
         includes the /home of VMs CoCalc deleted (an expired lease or billing).
-        A kept drive can't be attached to a new VM or downloaded yet.
       </Paragraph>
       <Paragraph type="secondary">
         <CloudDriveBackupNote />

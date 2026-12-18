@@ -580,10 +580,7 @@ When you delete a VM, you choose what happens to its drive:
   stored data afterward; no time is promised for that cleanup.
 - **Keep /home:** the drive stays under **Kept /home data** on the VMs page,
   billed as storage, until you delete it there. It is never deleted
-  automatically. A kept drive can't be attached to a new VM or downloaded yet.
-  To keep using \`/home/user\` on another machine, stop the VM instead of
-  deleting it: a stopped VM can start again on any machine, provider or region.
-  Copy what you need before deleting.
+  automatically. Copy what you need before deleting.
 
 ## Back up your data
 
