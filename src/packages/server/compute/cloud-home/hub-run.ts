@@ -463,18 +463,26 @@ export async function elfNeedsInterpreter(path: string): Promise<boolean> {
   const fh = await open(path, "r");
   try {
     const head = Buffer.alloc(64);
-    await fh.read(head, 0, 64, 0);
-    if (head.readUInt32BE(0) !== 0x7f454c46) throw new Error("not an ELF file");
+    const { bytesRead } = await fh.read(head, 0, 64, 0);
+    if (bytesRead < 4 || head.readUInt32BE(0) !== 0x7f454c46) {
+      throw new Error("not an ELF file");
+    }
+    if (bytesRead !== 64) throw new Error("truncated ELF header");
     if (head[4] !== 2 || head[5] !== 1) {
       throw new Error("not a 64-bit little-endian ELF file");
     }
     const phoff = Number(head.readBigUInt64LE(32));
     const phentsize = head.readUInt16LE(54);
     const phnum = head.readUInt16LE(56);
-    if (phentsize < 4 || phnum > 4096)
+    // (an ELF64 program header is exactly 56 bytes: a crafted header can't
+    //  force a large allocation)
+    if (phentsize !== 56 || phnum > 4096) {
       throw new Error("bad ELF program headers");
+    }
     const ph = Buffer.alloc(phentsize * phnum);
-    await fh.read(ph, 0, ph.length, phoff);
+    if ((await fh.read(ph, 0, ph.length, phoff)).bytesRead !== ph.length) {
+      throw new Error("truncated ELF program headers");
+    }
     for (let i = 0; i < phnum; i++) {
       if (ph.readUInt32LE(i * phentsize) === 3 /* PT_INTERP */) return true;
     }

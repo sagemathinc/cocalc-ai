@@ -128,7 +128,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
       -- "$bin" "$@"
     ```
 
-  - **Smoke test (per hub, before enabling retention):** `hub-run.ts` only checks that `--die-with-parent` is in the argv (any command with the literal passes), so this test is the evidence that a run can't outlive the hub or an abort. It runs the hub's real argv (`setpriv --pdeathsig`, `prlimit`, the wrapper, all one process, as `hub-run.ts` spawns it in its own session) with a STATIC stand-in for sb-cloud (`/bin/busybox` from `busybox-static`: the wrapper binds only the binary, so a dynamic `/usr/bin/sleep` can't run). Two trials: _hub death_ (a disposable parent, which spawned the run, is SIGKILLed) and _group abort_ (the OUTER run leader's process group is SIGKILLed, as `killGroup` does on an abort or timeout). In each, the stand-in is the _witness_: found by exact command line (a random, bounded sleep length, with no such process before the trial) among the trial's own descendants, exactly one, alive, and in a different session from the outer leader (bwrap's `--new-session`), which itself must be the leader of its own group and session. The kill target is never the witness. After the kill, the witness PID (with its start time, so a reused PID isn't mistaken for it) must be gone or a zombie. Any error, failed start, failed kill or check fails closed; PASS is printed only after both "started" and "gone" are proven. Save as `smoke.py` and run it as the hub's user: `python3 smoke.py`.
+  - **Smoke test (per hub, before enabling retention):** `hub-run.ts` only checks that `--die-with-parent` is in the argv (any command with the literal passes), so this test is the evidence that a run can't outlive the hub or an abort. It builds the hub's real argv from the hub's own `COCALC_SB_CLOUD_SANDBOX` (`setpriv --pdeathsig`, `prlimit`, then that prefix, all one process, as `hub-run.ts` spawns it in its own session) and prints, before any trial, the `COCALC_SB_CLOUD_SANDBOX` value, the wrapper file's sha256, the effective argv and the stand-in with a STATIC stand-in for sb-cloud (`/bin/busybox` from `busybox-static`: the wrapper binds only the binary, so a dynamic `/usr/bin/sleep` can't run). Two trials: _hub death_ (a disposable parent, which spawned the run, is SIGKILLed) and _group abort_ (the OUTER run leader's process group is SIGKILLed, as `killGroup` does on an abort or timeout). In each, the stand-in is the _witness_: found by exact command line (a random, bounded sleep length, with no such process before the trial) among the trial's own descendants, exactly one, alive, and in a different session from the outer leader (bwrap's `--new-session`), which itself must be the leader of its own group and session. The kill target is never the witness. After the kill, the witness PID (with its start time, so a reused PID isn't mistaken for it) must be gone or a zombie. Any error, failed start, failed kill or check fails closed; PASS is printed only after both "started" and "gone" are proven. Save as `smoke.py` and run it as the hub's user with the hub's environment: `python3 smoke.py`. The overrides `SMOKE_ARGV`/`SMOKE_STAND` are refused unless `SMOKE_DEV=1`, and a development run prints "DEVELOPMENT RUN, NOT HUB EVIDENCE". On a host whose `/proc` is mounted with `hidepid`, it can't see its own processes' command lines and fails (a false FAIL, never a false PASS): run it as a user that can.
 
     ```python
     #!/usr/bin/env python3
@@ -136,11 +136,23 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
     # Exit 0 and two PASS lines only if both trials prove propagation; any error is a FAIL (exit 1).
     import json, os, secrets, signal, subprocess, sys, time
 
-    ARGV = json.loads(os.environ.get("SMOKE_ARGV", json.dumps([
-        "/usr/bin/setpriv", "--pdeathsig", "KILL", "--",
-        "/usr/bin/prlimit", "--cpu=14400", "--as=17179869184", "--fsize=2147483648", "--core=0", "--",
-        "/usr/local/bin/sb-cloud-sandbox", "--die-with-parent"])))
-    STAND = json.loads(os.environ.get("SMOKE_STAND", '["/bin/busybox", "sleep"]'))
+    import hashlib, shutil
+
+    def hub_argv():
+        """The argv hub-run.ts spawns: setpriv --pdeathsig, prlimit, then the hub's COCALC_SB_CLOUD_SANDBOX prefix."""
+        sandbox = os.environ.get("COCALC_SB_CLOUD_SANDBOX", "")
+        if not sandbox:
+            fail("COCALC_SB_CLOUD_SANDBOX isn't set: run this with the hub's environment")
+        prefix = json.loads(sandbox)
+        if not (isinstance(prefix, list) and prefix and all(isinstance(x, str) and x for x in prefix)):
+            fail("COCALC_SB_CLOUD_SANDBOX isn't a JSON array of strings")
+        setpriv, prlimit = shutil.which("setpriv", path="/usr/bin:/bin"), shutil.which("prlimit", path="/usr/bin:/bin")
+        if not setpriv or not prlimit: fail("setpriv or prlimit is missing")
+        return [setpriv, "--pdeathsig", "KILL", "--", prlimit, "--cpu=14400", "--as=17179869184",
+                "--fsize=2147483648", "--core=0", "--", *prefix], sandbox, prefix[0]
+
+    DEV = os.environ.get("SMOKE_DEV") == "1"  # development only: SMOKE_ARGV/SMOKE_STAND; never hub evidence
+    STAND = json.loads(os.environ.get("SMOKE_STAND", '["/bin/busybox", "sleep"]')) if DEV else ["/bin/busybox", "sleep"]
     ENV = {"PATH": "/usr/bin:/bin"}  # no HOME, as the hub's --help check
     cleanup = []
 
@@ -165,6 +177,8 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
             return open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")[:-1]
         except (FileNotFoundError, ProcessLookupError):
             return None
+        except PermissionError:
+            fail("can't read /proc (mounted with hidepid?): run as a user that can see its own processes' command lines")
 
     def matches(want):
         w = [x.encode() for x in want]
@@ -230,6 +244,18 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
         print(f"PASS-{kind} outer={outer} witness={witness} N={n}", flush=True)
 
     try:
+        if not DEV and ("SMOKE_ARGV" in os.environ or "SMOKE_STAND" in os.environ):
+            fail("SMOKE_ARGV/SMOKE_STAND are for development only (SMOKE_DEV=1), never hub evidence")
+        if DEV:
+            ARGV, sandbox, wrapper = json.loads(os.environ["SMOKE_ARGV"]), "(development: SMOKE_ARGV)", None
+        else:
+            ARGV, sandbox, wrapper = hub_argv()
+        wsha = hashlib.sha256(open(wrapper, "rb").read()).hexdigest() if wrapper else "-"
+        print(f"{'DEVELOPMENT RUN, NOT HUB EVIDENCE' if DEV else 'hub run'}", flush=True)
+        print(f"COCALC_SB_CLOUD_SANDBOX={sandbox}", flush=True)
+        print(f"wrapper sha256={wsha}", flush=True)
+        print(f"argv={json.dumps(ARGV)}", flush=True)
+        print(f"stand-in={json.dumps(STAND)}", flush=True)
         trial("hub-death")
         trial("group-abort")
     except SystemExit:
@@ -238,7 +264,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
         fail(f"error: {e!r}")
     ```
 
-    It must exit 0 and print `PASS-hub-death …` and `PASS-group-abort …`; the record must contain both PASS lines and no `FAIL` line. Checked in development (bwrap itself can't run there) with `SMOKE_ARGV`/`SMOKE_STAND` set to emulate the wrapper (`setsid -w` for `--new-session`, an inner `setpriv --pdeathsig` for `--die-with-parent`, `/bin/sleep` as the stand-in): both PASS; without the inner parent-death signal the hub-death trial FAILs ("survived"); with no new session it refuses to pass; with the wrapper missing it FAILs ("exited before the stand-in started"). Record the output, per hub, in the pilot checklist item below.
+    It must exit 0 and print `PASS-hub-death …` and `PASS-group-abort …`; the record must contain both PASS lines and no `FAIL` line. Checked in development (bwrap itself can't run there) with `SMOKE_DEV=1` and `SMOKE_ARGV`/`SMOKE_STAND` emulating the wrapper (`setsid -w` for `--new-session`, an inner `setpriv --pdeathsig` for `--die-with-parent`, `/bin/sleep` as the stand-in): both PASS; without the inner parent-death signal the hub-death trial FAILs ("survived"); with no new session it refuses to pass; with the wrapper missing it FAILs ("exited before the stand-in started"). Record the output, per hub, in the pilot checklist item below.
 
   - **Check it** before real users, as the hub's user: put a canary in the hub's config directory (`echo canary > <hub config dir>/sandbox-canary`) and run a static shell through the wrapper in place of sb-cloud, as the `--help` check does (no `HOME`, so no run directory is bound): `env -u HOME /usr/local/bin/sb-cloud-sandbox --die-with-parent /bin/busybox sh -c 'echo SENTINEL-OK; /bin/busybox ls /; /bin/busybox cat <hub config dir>/sandbox-canary && echo CANARY-READ || echo CANARY-HIDDEN'; echo "exit $?"` (Ubuntu's `busybox-static` provides a static `/bin/busybox`). It passes only if ALL hold: `exit 0`; `SENTINEL-OK` is printed (the inner shell ran: a wrapper refusal or a bwrap failure prints neither and fails the check); `ls /` lists the binds above (`bin`, `dev`, `etc`, `proc`, `tmp`) and nothing else (an empty listing fails); `CANARY-HIDDEN` is printed and neither `CANARY-READ` nor the canary's text is. Then remove the canary. Unprivileged user namespaces must be allowed for bwrap (on Ubuntu 24.04 `kernel.apparmor_restrict_unprivileged_userns=1` blocks them unless an AppArmor profile allows bwrap); `systemd-run` needs `--pipe --wait` and its own `-p` limits, since the limits above then apply to `systemd-run`, not to the unit. The health check runs `sb-cloud --help` through the sandbox.
 
@@ -398,11 +424,12 @@ Each of these is a gate; the launch health check "Managed VM cloud /home" (Admin
 - [ ] **Risk acceptance (William, in his own words, with the date):** until the R2 cleanup of a deleted volume has finished, deleted /home can be recovered by someone holding a database backup and the site master key (see Deletion, "Database backups"). No time is promised for the cleanup to finish: it can START only once the server is gone and the volume's last credential has expired (at most about 3 hours after the deletion), and it retries hourly on errors. Recorded here when he gives it.
 - [ ] **The 5 lite2b test volumes were recreated in the new buckets** and passed (start, saves, stop, restore), before the old single bucket was deleted.
 - [ ] **Hub-side sb-cloud is sandboxed** (`COCALC_SB_CLOUD_SANDBOX`; see "sb-cloud on the hub"): it parses repository data that VMs write. Enforced: without it (or the development override) the hub runs no sb-cloud and refuses new cloud /home VMs. Before real users: `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED` is unset, the health check names the sandbox, and the canary check above passes (the sandboxed process can't read the hub's config directory). Record one real readiness run too: on the production hub, with the real pinned binary through the sandbox, the launch health check shows `Hub sb-cloud: pinned build <sha256 prefix>` and names the sandbox (the probe, `sb-cloud --help`, was once tested only against a stub and called a flag the real binary lacks).
-- [ ] **Per hub: the die-with-hub smoke tests passed** (see "Smoke test" under "sb-cloud on the hub"): the full `smoke.py` output, with both PASS lines and no FAIL line, plus the date, hub label, wrapper sha256 and `setpriv`/`bwrap` versions; and the "Check it" sandbox check, with its output.
+- [ ] **Per hub: the die-with-hub smoke tests passed** (see "Smoke test" under "sb-cloud on the hub"): the full `smoke.py` output, which must say "hub run" (not "DEVELOPMENT RUN"), with both PASS lines and no FAIL line; its `COCALC_SB_CLOUD_SANDBOX` line must equal the hub's setting, its wrapper sha256 the installed wrapper's, and its argv the hub's real prefix; plus the date, hub label and `setpriv`/`bwrap` versions; and the "Check it" sandbox check, with its output.
 - [ ] **Per hub: the pinned sb-cloud is a static ELF:** `file` and `readelf -l` output for the exact binary (its sha256 = the effective pin, including any site override), showing no `INTERP` program header; the health check shows "Hub sb-cloud: pinned build …", not a critical `--help` or "dynamically linked" failure.
 - [ ] **Saves while running work on every provider used** (a periodic save succeeds within 15 minutes of a start on RunPod, Hyperstack and Nebius; no `save_overdue`).
 - [ ] The "Before production" items above (dedicated parent key, narrowed admin token).
-- [ ] **Keep /home removal (see "Deletion"):** step 1 deployed on every bay (no new owner Keep); before step 3, the per-bay counts of kept rows, Keep-pending rows and queued system deletions recorded (numbers only), and William's decision on what the system does instead of keeping (lease expiry, unpaid, course end), which today still creates system-kept rows.
+- [ ] **Keep /home removal (see "Deletion"):** step 1 deployed on every bay (no new owner Keep); before step 3, the per-bay counts of user-kept rows (from before step 1) recorded (numbers only) and those rows handled. William decided (Dec 18 2026, ~1:17 PM PST) to keep the current system deletion behavior: the system-kept state, its notices and expiry, and its audited delete path stay, and step 3 must not remove them.
+- [ ] **5b built and tested:** system-kept drives get the day 0/30/60/85 notices (delivered-notice evidence, and the 30-day undelivered escalation) and are deleted on day 90 through the audited shred path; lease expiry and course end save /home before deleting the VM, or the Terms say they don't. Needed for real users whether or not retention is enabled.
 
 ## Retention policy
 
@@ -443,9 +470,9 @@ Built in `server/compute/cloud-home/deletion.ts`.
 
 1. **Done: no new Keep.** `compute.deleteVm` of a cloud-drive VM requires `cloud_home: "delete"` from the owner and from agents alike (an omitted value is refused; it no longer means keep for an agent), and refuses `cloud_home: "keep"` (`CLOUD_HOME_KEEP_REMOVED`) before any authorization or change, so an old client, CLI or Keep approval is never reinterpreted as a delete. The dialog has no Keep option and says plainly that the drive is deleted and that this can't be undone ("Delete VM and drive"); the CLI needs `--delete-home --confirm <name|id>` and refuses `--keep-home` with an explanation. A Keep recorded before (`metadata.cloud_home_on_delete = keep`) still stands: the worker finishes it as recorded, and a later delete of that VM is refused (409), never turned into a shred.
 2. **Before step 3:** drain in-flight Keeps (VMs with a recorded Keep not yet detached, queued system deletions) and old workers, then record per bay the counts of live kept rows, attached Keep-pending rows and queued system deletions (numbers only) in the release record.
-3. **When every count is zero:** remove the Kept /home list and `deleteKeptCloudVolume`, kept notices and expiry, the system-kept path, the Keep code in `recordVmDeletion` and the worker, and `kept_at` and the kept day flag in the meter (historical kept-day rows stay attributed); keep cleanup retries and billing history.
+3. **When every count of user-kept rows is zero:** remove what is left of user Keep only: the owner-facing Kept /home list and the owner's delete of a kept drive (if no system-kept drive needs them; otherwise they stay for system-kept drives), the owner-Keep code in `recordVmDeletion` and the worker, and owner-Keep billing; keep cleanup retries and billing history. **The system-kept state stays** (William, Dec 18 2026, ~1:17 PM PST: "Let's keep exactly our current behavior with no change. It first stops the VM, then deletes it after a while."), with its audited delete path and, once built, its 5b notices (days 0/30/60/85) and day-90 deletion.
 
-Open with William: what the system does instead of keeping (expired lease, unpaid, course end).
+Decided (William, Dec 18 2026, ~1:17 PM PST): the system deletion paths (lease expiry, unpaid, course end) stay as they are; a VM the system deletes leaves its drive system-kept, then 5b (notices on days 0/30/60/85, deletion on day 90; not built yet). Open: whether lease expiry and course end should stop the VM with a final save first (today lease expiry deletes directly, by three paths, and course end has no stopped guard), and how an owner accepts a system-kept drive.
 
 **Deleting a cloud /home VM** (`compute.deleteVm`, `cocalc vm delete <vm> --delete-home --confirm <name|id>`). Deleting the drive is never assumed:
 
