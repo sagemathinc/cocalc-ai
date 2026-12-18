@@ -6,14 +6,21 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-const mockFs = { exists: jest.fn(), cp: jest.fn(), rm: jest.fn() };
+const mockFs = {
+  exists: jest.fn(),
+  cp: jest.fn(),
+  rm: jest.fn(),
+  lstat: jest.fn(),
+};
+let mockEditorActions: any = undefined;
 const mockOpenFile = jest.fn();
 const mockWriteTextFile = jest.fn();
 
 jest.mock("@cocalc/frontend/app-framework", () => ({
   redux: {
     getProjectActions: () => ({ fs: () => mockFs, open_file: mockOpenFile }),
-    getEditorActions: () => undefined,
+    getEditorActions: (_project_id, path) =>
+      mockEditorActions?.path === path ? mockEditorActions : undefined,
     getActions: () => undefined,
   },
 }));
@@ -170,4 +177,51 @@ test("an invalid path is rejected before touching the project", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent("home directory");
   expect(mockFs.exists).not.toHaveBeenCalled();
   expect(mockWriteTextFile).not.toHaveBeenCalled();
+});
+
+test("a notebook that isn't saved to disk keeps the dialog open with an alert", async () => {
+  const user = userEvent.setup();
+  mockFs.exists.mockImplementation(
+    async (path) => path === "/home/user/hw1.ipynb",
+  );
+  mockFs.cp.mockResolvedValue(undefined);
+  mockFs.lstat.mockResolvedValue({ isFile: () => true });
+  const syncdb = {
+    get_state: () => "ready",
+    from_str: jest.fn(),
+    commit: jest.fn(async () => {}),
+  };
+  mockEditorActions = {
+    path: "/home/user/hw1-old.ipynb",
+    _syncstring: syncdb,
+    jupyter_actions: {
+      wait_until_ready: async () => {},
+      save: async () => {},
+      hasPendingIpynbChanges: () => true,
+      store: {
+        get: (key) =>
+          key === "ipynb_save_conflict" ? { disk_sha256: "x" } : undefined,
+      },
+    },
+  };
+  render(
+    <SaveVersionAs
+      project_id="p"
+      docpath="/home/user/hw1.ipynb"
+      version="v1"
+      versionTime={TIME}
+      doc={() => ({ to_str: () => "{}" }) as any}
+    />,
+  );
+  await user.click(
+    screen.getByRole("button", { name: /Save This Version As/ }),
+  );
+  const input = await screen.findByRole("textbox", { name: "New file path" });
+  await user.clear(input);
+  await user.type(input, "hw1-old.ipynb");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent(/not saved to disk yet/);
+  expect(screen.getByRole("dialog")).toBeInTheDocument();
+  mockEditorActions = undefined;
 });

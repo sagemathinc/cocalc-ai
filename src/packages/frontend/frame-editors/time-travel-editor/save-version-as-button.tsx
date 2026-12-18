@@ -105,9 +105,9 @@ export function SaveVersionAs({
       if (err instanceof SaveVersionAsTargetExistsError) {
         showError(`${err.message} Choose a different name.`);
       } else if (err instanceof SaveVersionAsNotSavedError) {
-        // the new notebook is open with the version, but not yet on disk
-        setOpen(false);
-        message.warning(err.message, 10);
+        // The new notebook is open with the version but not yet on disk:
+        // keep the dialog open with a persistent alert (not a toast).
+        showError(err.message);
       } else {
         showError(`${err}`);
       }

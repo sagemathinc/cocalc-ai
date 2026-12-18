@@ -21,7 +21,7 @@ The original file and its history are never modified.
 import { redux } from "@cocalc/frontend/app-framework";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import type { Document } from "@cocalc/sync/editor/generic/types";
-import { once, until } from "@cocalc/util/async-utils";
+import { until } from "@cocalc/util/async-utils";
 import { filename_extension, path_split } from "@cocalc/util/misc";
 import { displayPath, normalizeAbsolutePath } from "@cocalc/util/path-model";
 import { isObjectDoc } from "./view-document";
@@ -177,7 +177,7 @@ export class SaveVersionAsNotSavedError extends Error {
     reason: string,
   ) {
     super(
-      `${path} has the selected version open in its editor, but it is not saved to disk yet (${reason}). Open it and save it before printing or downloading.`,
+      `${path} has the selected version open in its editor, but it is not saved to disk yet (${reason}). Save it before printing or downloading.`,
     );
     this.name = "SaveVersionAsNotSavedError";
   }
@@ -355,29 +355,32 @@ async function restoreVersionInto({
     throw Error(`${path} opened as another document; refusing to change it`);
   }
   const jupyter = editorActions.jupyter_actions;
-  if (jupyter != null) {
-    // Also waits until the copied .ipynb has been loaded into the live
-    // notebook, so that load can't overwrite the version we set below.
-    await jupyter.wait_until_ready();
-  } else if (syncdoc.get_state() != "ready") {
-    await once(syncdoc, "ready");
+  if (jupyter == null) {
+    // Only Jupyter notebooks reach this path (see canSaveVersionAs).
+    throw Error(`${path} did not open as a Jupyter notebook`);
   }
+  // Also waits until the copied .ipynb has been loaded into the live
+  // notebook, so that load can't overwrite the version we set below.
+  await jupyter.wait_until_ready();
   // Exactly what revert does for a Document that isn't in this history.
   syncdoc.from_str(doc.to_str());
   await syncdoc.commit({ emitChangeImmediately: true });
-  if (jupyter != null) {
-    // save() can return without writing (not ready, a concurrent change that
-    // retries, or a conflict that needs the user), so confirm it landed.
-    await jupyter.save();
-    await waitUntilNotebookSaved(path, jupyter);
-  } else {
-    await syncdoc.save_to_disk();
-  }
+  // save() can return without writing (not ready, a concurrent change that
+  // retries, or a conflict that needs the user), so confirm it landed.
+  await jupyter.save();
+  await waitUntilNotebookSaved(path, jupyter);
 }
 
 async function waitUntilNotebookSaved(path: string, jupyter): Promise<void> {
   const conflict = () => jupyter.store?.get?.("ipynb_save_conflict") != null;
-  const pending = () => jupyter.hasPendingIpynbChanges?.() === true;
+  if (typeof jupyter.hasPendingIpynbChanges !== "function") {
+    // can't confirm the save landed: never report success blindly
+    throw new SaveVersionAsNotSavedError(
+      path,
+      "the save could not be confirmed",
+    );
+  }
+  const pending = () => jupyter.hasPendingIpynbChanges() === true;
   try {
     await until(
       async () => {
@@ -398,6 +401,9 @@ async function waitUntilNotebookSaved(path: string, jupyter): Promise<void> {
     );
   }
   if (pending()) {
-    throw new SaveVersionAsNotSavedError(path, "saving did not finish");
+    throw new SaveVersionAsNotSavedError(
+      path,
+      `saving did not finish within ${Math.round(SAVE_TIMEOUT_MS / 1000)} seconds`,
+    );
   }
 }

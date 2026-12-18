@@ -487,4 +487,46 @@ describe("notebook copy safety", () => {
       foreground: true,
     });
   });
+
+  it("never reports success when the save can't be confirmed", async () => {
+    mockFs.exists.mockImplementation(async (p) => p === "/home/user/hw1.ipynb");
+    const syncdb = fakeSyncdb();
+    const jupyter_actions = {
+      wait_until_ready: jest.fn(async () => {}),
+      save: jest.fn(async () => {}),
+      // no hasPendingIpynbChanges
+      store: { get: () => undefined },
+    };
+    mockGetEditorActions.mockImplementation((_p, path) =>
+      path === "/home/user/hw1-old.ipynb"
+        ? { path, _syncstring: syncdb, jupyter_actions }
+        : undefined,
+    );
+    const err = await saveVersionAs({
+      project_id: "p",
+      docpath: "/home/user/hw1.ipynb",
+      target: "/home/user/hw1-old.ipynb",
+      doc: fakeDoc("{}"),
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(SaveVersionAsNotSavedError);
+    expect(err.message).toMatch(/could not be confirmed/);
+  });
+
+  it("refuses to restore into something that did not open as a notebook", async () => {
+    mockFs.exists.mockImplementation(async (p) => p === "/home/user/hw1.ipynb");
+    const syncdb = fakeSyncdb();
+    mockGetEditorActions.mockImplementation((_p, path) =>
+      path === "/home/user/hw1-old.ipynb"
+        ? { path, _syncstring: syncdb }
+        : undefined,
+    );
+    const err = await saveVersionAs({
+      project_id: "p",
+      docpath: "/home/user/hw1.ipynb",
+      target: "/home/user/hw1-old.ipynb",
+      doc: fakeDoc("{}"),
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(SaveVersionAsRestoreError);
+    expect(syncdb.from_str).not.toHaveBeenCalled();
+  });
 });
