@@ -128,7 +128,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
       -- "$bin" "$@"
     ```
 
-  - **Smoke test (per hub, before enabling retention):** `hub-run.ts` only checks that `--die-with-parent` is in the argv (any command with the literal passes), so this test is the evidence that a run can't outlive the hub or an abort. It builds the hub's real argv from the hub's own `COCALC_SB_CLOUD_SANDBOX` (`setpriv --pdeathsig`, `prlimit`, then that prefix, all one process, as `hub-run.ts` spawns it in its own session) and prints, before any trial, the `COCALC_SB_CLOUD_SANDBOX` value, the wrapper file's sha256, the effective argv and the stand-in with a STATIC stand-in for sb-cloud (`/bin/busybox` from `busybox-static`: the wrapper binds only the binary, so a dynamic `/usr/bin/sleep` can't run). Two trials: _hub death_ (a disposable parent, which spawned the run, is SIGKILLed) and _group abort_ (the OUTER run leader's process group is SIGKILLed, as `killGroup` does on an abort or timeout). In each, the stand-in is the _witness_: found by exact command line (a random, bounded sleep length, with no such process before the trial) among the trial's own descendants, exactly one, alive, and in a different session from the outer leader (bwrap's `--new-session`), which itself must be the leader of its own group and session. The kill target is never the witness. After the kill, the witness PID (with its start time, so a reused PID isn't mistaken for it) must be gone or a zombie. Any error, failed start, failed kill or check fails closed; PASS is printed only after both "started" and "gone" are proven. Save as `smoke.py` and run it as the hub's user with the hub's environment: `python3 smoke.py`. The overrides `SMOKE_ARGV`/`SMOKE_STAND` are refused unless `SMOKE_DEV=1`, and a development run prints "DEVELOPMENT RUN, NOT HUB EVIDENCE". On a host whose `/proc` is mounted with `hidepid`, it can't see its own processes' command lines and fails (a false FAIL, never a false PASS): run it as a user that can.
+  - **Smoke test (per hub, before enabling retention):** `hub-run.ts` only checks that `--die-with-parent` is in the argv (any command with the literal passes), so this test is the evidence that a run can't outlive the hub or an abort. It builds the hub's real argv from the hub's own `COCALC_SB_CLOUD_SANDBOX` (`setpriv --pdeathsig`, `prlimit`, then that prefix, all one process, as `hub-run.ts` spawns it in its own session) and prints, before any trial, the `COCALC_SB_CLOUD_SANDBOX` value, the wrapper file's sha256, the effective argv and the stand-in with a STATIC stand-in for sb-cloud (`/bin/busybox` from `busybox-static`: the wrapper binds only the binary, so a dynamic `/usr/bin/sleep` can't run). Two trials: _hub death_ (a disposable parent, which spawned the run, is SIGKILLed) and _group abort_ (the OUTER run leader's process group is SIGKILLed, as `killGroup` does on an abort or timeout). In each, the stand-in is the _witness_: found by exact command line (a random, bounded sleep length, with no such process before the trial) among the trial's own descendants, exactly one, alive, and in a different session from the outer leader (bwrap's `--new-session`), which itself must be the leader of its own group and session. The kill target is never the witness. After the kill, the witness PID (with its start time, so a reused PID isn't mistaken for it) must be gone or a zombie. Any error, failed start, failed kill or check fails closed; PASS is printed only after both "started" and "gone" are proven. Save as `smoke.py` and run it as the hub's user with the hub's environment: `python3 smoke.py`. The overrides `SMOKE_ARGV`/`SMOKE_STAND` are refused unless `SMOKE_DEV=1`, and a development run prints "DEVELOPMENT RUN, NOT HUB EVIDENCE". If `/proc` is mounted with `hidepid`, other users' processes are hidden but the caller's own stay visible, so the test works as the hub's user; if reading a process's command line is ever refused, it stops with a clear FAIL (never a false PASS).
 
     ```python
     #!/usr/bin/env python3
@@ -153,14 +153,23 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 
     DEV = os.environ.get("SMOKE_DEV") == "1"  # development only: SMOKE_ARGV/SMOKE_STAND; never hub evidence
     STAND = json.loads(os.environ.get("SMOKE_STAND", '["/bin/busybox", "sleep"]')) if DEV else ["/bin/busybox", "sleep"]
-    ENV = {"PATH": "/usr/bin:/bin"}  # no HOME, as the hub's --help check
+    ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin"}  # as the hub's runs (hub-run.ts), and no HOME, as its --help check
     cleanup = []
 
     def fail(msg):
-        for pid, sig in cleanup:
-            try: os.killpg(pid, sig) if sig == "group" else os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError): pass
+        # FAIL first, so no cleanup problem can hide it; then each cleanup on its own
         print(f"FAIL {msg}", flush=True)
+        for pid, kind, start in cleanup:
+            try:
+                st = stat(pid)
+                if st is None or st[4] != start:
+                    continue  # gone, or the pid was reused: never signal a stale identity
+                if kind == "group":
+                    os.killpg(pid, signal.SIGKILL)
+                else:
+                    os.kill(pid, signal.SIGKILL)
+            except Exception as e:
+                print(f"cleanup of {pid} failed: {e!r}", flush=True)
         sys.exit(1)
 
     def stat(pid):
@@ -205,10 +214,10 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
             launcher = subprocess.Popen([sys.executable, "-c",
                 "import subprocess,sys; subprocess.Popen(sys.argv[1:], start_new_session=True).wait()",
                 *ARGV, *want], env=ENV)
-            cleanup.append((launcher.pid, "pid"))
+            cleanup.append((launcher.pid, "pid", stat(launcher.pid)[4] if stat(launcher.pid) else -1))
         else:
             launcher = subprocess.Popen(ARGV + want, env=ENV, start_new_session=True)
-            cleanup.append((launcher.pid, "group"))
+            cleanup.append((launcher.pid, "group", stat(launcher.pid)[4] if stat(launcher.pid) else -1))
         witness = None
         for _ in range(100):
             m = [p for p in matches(want) if launcher.pid in ancestors(p)]
@@ -219,7 +228,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
         if witness is None: fail(f"{kind}: the stand-in never started")
         wst = stat(witness)
         if wst is None or wst[3] == "Z": fail(f"{kind}: the stand-in isn't alive")
-        cleanup.append((witness, "pid"))
+        cleanup.append((witness, "pid", wst[4]))
         # the outer run leader: the launcher's run (setpriv -> prlimit -> wrapper -> bwrap, one pid)
         outer = launcher.pid if kind == "group-abort" else next(
             (p for p in ancestors(witness) if stat(p) and stat(p)[0] == launcher.pid), None)
@@ -425,7 +434,7 @@ Each of these is a gate; the launch health check "Managed VM cloud /home" (Admin
 - [ ] **The 5 lite2b test volumes were recreated in the new buckets** and passed (start, saves, stop, restore), before the old single bucket was deleted.
 - [ ] **Hub-side sb-cloud is sandboxed** (`COCALC_SB_CLOUD_SANDBOX`; see "sb-cloud on the hub"): it parses repository data that VMs write. Enforced: without it (or the development override) the hub runs no sb-cloud and refuses new cloud /home VMs. Before real users: `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED` is unset, the health check names the sandbox, and the canary check above passes (the sandboxed process can't read the hub's config directory). Record one real readiness run too: on the production hub, with the real pinned binary through the sandbox, the launch health check shows `Hub sb-cloud: pinned build <sha256 prefix>` and names the sandbox (the probe, `sb-cloud --help`, was once tested only against a stub and called a flag the real binary lacks).
 - [ ] **Per hub: the die-with-hub smoke tests passed** (see "Smoke test" under "sb-cloud on the hub"): the full `smoke.py` output, which must say "hub run" (not "DEVELOPMENT RUN"), with both PASS lines and no FAIL line; its `COCALC_SB_CLOUD_SANDBOX` line must equal the hub's setting, its wrapper sha256 the installed wrapper's, and its argv the hub's real prefix; plus the date, hub label and `setpriv`/`bwrap` versions; and the "Check it" sandbox check, with its output.
-- [ ] **Per hub: the pinned sb-cloud is a static ELF:** `file` and `readelf -l` output for the exact binary (its sha256 = the effective pin, including any site override), showing no `INTERP` program header; the health check shows "Hub sb-cloud: pinned build …", not a critical `--help` or "dynamically linked" failure.
+- [ ] **Per hub: the pinned sb-cloud is a static ELF:** `file`, `readelf -lW` (no `INTERP` program header) and `readelf -dW` (no `NEEDED` entry; a static-pie may still have a `DYNAMIC` segment) output for the exact binary (its sha256 = the effective pin, including any site override); the health check shows "Hub sb-cloud: pinned build …", not a critical `--help` or "dynamically linked" failure. (The Dec 18 check of `5112683665b4…` counts for development only.)
 - [ ] **Saves while running work on every provider used** (a periodic save succeeds within 15 minutes of a start on RunPod, Hyperstack and Nebius; no `save_overdue`).
 - [ ] The "Before production" items above (dedicated parent key, narrowed admin token).
 - [ ] **Old meter rows are dev-only:** storage day rows written before `kept_at` existed (the earlier meter, only on the dev site lite2b) have `kept` NULL and aren't re-marked; confirm none exist outside dev before charging starts.
