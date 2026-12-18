@@ -121,6 +121,7 @@ import { getAccountHomeBayId } from "@cocalc/server/inter-bay/accounts";
 import isAdmin from "@cocalc/server/accounts/is-admin";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import getPool from "@cocalc/database/pool";
+import { isReservedSystemKey } from "@cocalc/server/compute/system-keys";
 import { assertComputeProjectAssignedToHost } from "@cocalc/server/compute/host-authorization";
 import { requireDangerousSessionAuth } from "./dangerous-session-auth";
 import { resolveProjectReferenceAllowRemote } from "@cocalc/server/conat/project-remote-access";
@@ -129,6 +130,7 @@ import {
   addComputeVmSshPublicKey,
   allocateComputeVmPublicHostname,
   appendComputeEvent,
+  clearComputeVmSystemEnd,
   computeVmSshPublicKeys,
   enqueueComputeWork,
   insertComputeVm,
@@ -455,6 +457,9 @@ function normalizeIdempotencyKey(value: string) {
     throw new Error(
       "idempotency_key is required and must be at most 200 bytes",
     );
+  }
+  if (isReservedSystemKey(key)) {
+    throw new Error("idempotency_key uses a prefix reserved for the system");
   }
   return key;
 }
@@ -3398,6 +3403,8 @@ async function startVmLocal(opts: {
   if (result?.id) {
     await setComputeVmProvisionFailures(result.id, null);
     await clearCloudVolumeRestoreFailure(result.id);
+    // (it was started again: why CoCalc ended it no longer applies)
+    await clearComputeVmSystemEnd(result.id);
   }
   return result;
 }
@@ -3785,6 +3792,9 @@ async function setVmTtlLocal(opts: {
     // (the stop for the passed deadline no longer explains the VM's state)
     ...(vm.error === "lease expired" ? { error: null } : {}),
   }))!;
+  if (!expiresAt || expiresAt.valueOf() > Date.now()) {
+    await clearComputeVmSystemEnd(vm.id);
+  }
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
@@ -4489,6 +4499,8 @@ async function deleteVmLocal(opts: {
   cloud_home?: CloudHomeOnVmDelete;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (checked before anything changes: also refuses a reserved system key)
+  normalizeIdempotencyKey(opts.idempotency_key);
   if (opts.cloud_home === "keep") {
     // (an old client, CLI or approval: never reinterpreted as a delete)
     throw Object.assign(new Error(CLOUD_HOME_KEEP_REMOVED), { code: 400 });
@@ -4541,6 +4553,11 @@ async function deleteVmLocal(opts: {
     next = (await updateComputeVm(vm.id, {
       desired_state: "deleted",
       state: "deleting",
+      // an explicit deletion: never turned back into a stop
+      metadata: {
+        ...(vm.metadata ?? {}),
+        delete_requested_by: actorKind,
+      },
     }))!;
   }
   if (!replay) {

@@ -50,6 +50,16 @@ export async function requestAccountVmDeletion(
   opts: { account_id: string; actor_account_id: string | null },
 ): Promise<string[]> {
   const bay = getConfiguredBayId();
+  // an explicit deletion (the account's): never turned back into a stop,
+  // also for a VM the system had marked for deletion before stop-first
+  await db.query(
+    `UPDATE compute_vms
+        SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb), '{delete_requested_by}',
+                               '"account-delete"'::jsonb),
+            updated_at=NOW()
+      WHERE owner_account_id=$1 AND owning_bay_id=$2 AND deleted_at IS NULL`,
+    [opts.account_id, bay],
+  );
   await db.query(
     `UPDATE compute_vms
         SET metadata=jsonb_set(metadata, '{cloud_home_on_delete}',

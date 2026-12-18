@@ -47,6 +47,7 @@ import {
   type DeletedAccountSweepDeps,
 } from "./account-sweep";
 import { shredAccountCloudVolumes } from "./deletion";
+import { revertLegacySystemDeletion } from "../db";
 
 describePostgres(
   "a deleted account's VMs and volumes (real PostgreSQL)",
@@ -179,6 +180,38 @@ describePostgres(
           [id],
         )
       ).rows;
+
+    test("a VM the system had marked for deletion before stop-first (finding 119): the account's deletion is never turned back into a stop", async () => {
+      const owner = await account();
+      const legacy = await vm(owner, { desired_state: "deleted" });
+      await pool.query(
+        `INSERT INTO compute_resource_work(id, resource_kind, resource_id,
+           action, idempotency_key, payload, state, attempt, created_at,
+           updated_at)
+         VALUES (gen_random_uuid(), 'vm', $1, 'delete', 'expire:x', '{}',
+                 'queued', 0, NOW(), NOW())`,
+        [legacy],
+      );
+      const client = await pool.connect();
+      try {
+        await requestAccountVmDeletion(client, {
+          account_id: owner,
+          actor_account_id: null,
+        });
+      } finally {
+        client.release();
+      }
+      // its delete work is still the legacy item (deduped)...
+      expect(await work(legacy)).toEqual([
+        { action: "delete", state: "queued", idempotency_key: "expire:x" },
+      ]);
+      // ...but it is marked as an explicit deletion, so it is not reverted
+      expect((await vmRow(legacy)).metadata.delete_requested_by).toBe(
+        "account-delete",
+      );
+      expect(await revertLegacySystemDeletion(legacy)).toBe(false);
+      expect((await vmRow(legacy)).desired_state).toBe("deleted");
+    });
 
     test("account deletion marks the account's VMs for deletion with delete work, and shreds its volumes", async () => {
       const owner = await account();

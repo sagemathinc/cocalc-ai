@@ -16,6 +16,8 @@ import {
   enqueueExpiredComputeVms,
   isLegacySystemDeleteKey,
   revertLegacySystemDeletion,
+  markExpiredStopsGivenUp,
+  LEASE_EXPIRED_STOP_RETRY_LIMIT,
   updateComputeVm,
   enqueueComputeReconciliation,
   finishComputeWork,
@@ -965,6 +967,12 @@ describe("compute VM durable state", () => {
       "UPDATE compute_resource_work SET state='done' WHERE resource_id=$1",
       [vm.id],
     );
+    // backoff: not again within 15 minutes of the last stop
+    expect(await enqueueExpiredComputeVms()).toBe(0);
+    await getPool().query(
+      "UPDATE compute_resource_work SET updated_at=NOW() - interval '16 minutes' WHERE resource_id=$1",
+      [vm.id],
+    );
     expect(await enqueueExpiredComputeVms()).toBe(1);
     const work = await getPool().query(
       "SELECT idempotency_key FROM compute_resource_work WHERE resource_id=$1 ORDER BY created_at",
@@ -981,6 +989,40 @@ describe("compute VM durable state", () => {
       [vm.id],
     );
     expect(await enqueueExpiredComputeVms()).toBe(0);
+  });
+
+  it("an expiry stop is retried at most LEASE_EXPIRED_STOP_RETRY_LIMIT times, then reported once", async () => {
+    const vm = await insertComputeVm(
+      vmInput({ expires_at: new Date(Date.now() - 60_000) }),
+    );
+    await getPool().query(
+      "UPDATE compute_vms SET state='running', desired_state='running' WHERE id=$1",
+      [vm.id],
+    );
+    const stopFailed = () =>
+      getPool().query(
+        "UPDATE compute_resource_work SET state='done', updated_at=NOW() - interval '16 minutes' WHERE resource_id=$1",
+        [vm.id],
+      );
+    expect(await enqueueExpiredComputeVms()).toBe(1);
+    for (let i = 0; i < LEASE_EXPIRED_STOP_RETRY_LIMIT; i++) {
+      await stopFailed();
+      expect(await markExpiredStopsGivenUp()).toEqual([]);
+      expect(await enqueueExpiredComputeVms()).toBe(1);
+    }
+    await stopFailed();
+    expect(await enqueueExpiredComputeVms()).toBe(0);
+    const given = await markExpiredStopsGivenUp();
+    expect(given.map((r) => r.id)).toEqual([vm.id]);
+    // once
+    expect(await markExpiredStopsGivenUp()).toEqual([]);
+    // the owner extends the deadline: a fresh start (the count is cleared)
+    await clearComputeVmSystemEnd(vm.id);
+    const { rows } = await getPool().query(
+      "SELECT metadata FROM compute_vms WHERE id=$1",
+      [vm.id],
+    );
+    expect(rows[0].metadata.system_end).toBeUndefined();
   });
 
   it("the reason survives a metadata write, and is cleared only explicitly", async () => {
@@ -1028,6 +1070,33 @@ describe("compute VM durable state", () => {
     expect(isLegacySystemDeleteKey("billing-delete:x:y")).toBe(true);
     expect(isLegacySystemDeleteKey("course-delete:x:e")).toBe(true);
     expect(isLegacySystemDeleteKey("del-1")).toBe(false);
+  });
+
+  it("an explicit deletion of a VM the system had marked for deletion is never undone (finding 119)", async () => {
+    // the system marked it before stop-first ('expire:' work queued); then
+    // its owner deleted it: the owner's delete work deduped into the legacy
+    // item, so only the marker tells the two apart
+    const vm = await insertComputeVm(vmInput());
+    await getPool().query(
+      "UPDATE compute_vms SET state='deleting', desired_state='deleted' WHERE id=$1",
+      [vm.id],
+    );
+    await updateComputeVm(vm.id, {
+      metadata: { ...(vm.metadata ?? {}), delete_requested_by: "account" },
+    });
+    // a later metadata write (without the key) keeps the marker
+    await updateComputeVm(vm.id, { metadata: { other: 1 } });
+    const { rows } = await getPool().query(
+      "SELECT metadata FROM compute_vms WHERE id=$1",
+      [vm.id],
+    );
+    expect(rows[0].metadata.delete_requested_by).toBe("account");
+    expect(await revertLegacySystemDeletion(vm.id)).toBe(false);
+    const after = await getPool().query(
+      "SELECT desired_state FROM compute_vms WHERE id=$1",
+      [vm.id],
+    );
+    expect(after.rows[0].desired_state).toBe("deleted");
   });
 
   it("stopped expired VMs never fill a sweep: more than a batch of them, and a running one is still found", async () => {

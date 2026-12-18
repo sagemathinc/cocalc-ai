@@ -101,6 +101,9 @@ jest.mock("./db", () => ({
   enqueueExpiredComputeVms: (...a: any[]) => (enqueueExpired as any)(...a),
   revertLegacySystemDeletion: async (id: string) => {
     if (vmRow.id !== id || vmRow.desired_state !== "deleted") return false;
+    // (as the SQL: an explicit deletion carries one of these markers)
+    const md = vmRow.metadata ?? {};
+    if (md.cloud_home_on_delete || md.delete_requested_by) return false;
     vmRow = { ...vmRow, desired_state: "stopped", state: "stopping" };
     return true;
   },
@@ -403,6 +406,27 @@ describe("delete work", () => {
         expect(patch.state).not.toBe("deleting");
         expect(patch.deleted_at).toBeUndefined();
       }
+    },
+  );
+
+  it.each([
+    ["the owner", { delete_requested_by: "account" }],
+    ["account deletion", { delete_requested_by: "account-delete" }],
+    ["a cloud drive choice", { cloud_home_on_delete: "keep" }],
+  ])(
+    "deleted by %s after a legacy item was queued: still deleted (finding 119)",
+    async (_who, metadata) => {
+      vmRow = gcpVm({ state: "deleting", desired_state: "deleted", metadata });
+      inspectProviderComputeVm.mockResolvedValue({
+        status: "stopped",
+        instance: {
+          instance_id: "instance-1",
+          status: "SHUTOFF",
+          metadata: {},
+        },
+      });
+      await deleteWork("expire:x").catch(() => undefined);
+      expect(vmRow.desired_state).toBe("deleted");
     },
   );
 });

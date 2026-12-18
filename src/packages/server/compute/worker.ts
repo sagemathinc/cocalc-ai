@@ -34,6 +34,8 @@ import {
   enqueueComputeWork,
   BILLING_STOP_KEY,
   enqueueExpiredComputeVms,
+  markExpiredStopsGivenUp,
+  LEASE_EXPIRED_STOP_RETRY_LIMIT,
   isLegacySystemDeleteKey,
   revertLegacySystemDeletion,
   finishComputeWork,
@@ -927,6 +929,19 @@ export async function enforceComputeVolumeFunding() {
     // (kept: no automatic deletion of an unfunded volume; stop first,
     //  never delete first, William Dec 18 2026. Phase 2's cushion rule
     //  decides deletion.)
+  }
+}
+
+/** An expired VM whose stop was retried to the limit and still isn't
+ * stopped (e.g. a final save of its cloud drive that keeps failing): it is
+ * left running (stop first, never delete), and the admins are told once. */
+async function alertExpiredStopsGivenUp() {
+  for (const vm of await markExpiredStopsGivenUp()) {
+    logger.warn("expired VM not stopped after retries", { vm_id: vm.id });
+    void adminAlert({
+      subject: `Managed VM past its deletion deadline could not be stopped: ${vm.name}`,
+      body: `VM ${vm.id} (account ${vm.owner_account_id}) passed its deletion deadline, but ${LEASE_EXPIRED_STOP_RETRY_LIMIT} stops in a row did not stop it (state: ${vm.state}). CoCalc no longer retries; it is not deleted. Check why the stop fails (e.g. a blocked final save of its cloud drive), then stop it.`,
+    });
   }
 }
 
@@ -4901,6 +4916,7 @@ export function startComputeVmWorker(
         void cloudHomeHubStartup();
       }
       await enqueueExpiredComputeVms();
+      await alertExpiredStopsGivenUp();
       await enqueueScheduledComputeStops();
       await enqueueCourseFundingDeadlines();
       await enqueueCourseVolumeDeadlines();
