@@ -293,6 +293,7 @@ export type SiteSettingsExtrasKeys =
   | "managed_vm_home_retention_enabled"
   | "managed_vm_home_max_volume_gb"
   | "managed_vm_home_allow_without_retention"
+  | "managed_vm_home_provision_buckets"
   | "blob_storage_heading"
   | "blob_storage_backend"
   | "blob_r2_bucket"
@@ -1698,6 +1699,19 @@ export const EXTRAS: SettingsExtras = {
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",
     order: 67,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_provision_buckets: {
+    name: "Managed VM /home: provision storage buckets",
+    desc: "Create, configure and verify the cloud /home buckets, one per R2 region (`<r2_bucket_prefix>-vmhome-<region>`), with the R2 admin API token, hourly on every bay. Turn this on first; then create the VM /home parent key scoped to exactly those six buckets and set its id (Managed VM /home: R2 access key id). Leave off on sites that don't offer cloud /home.",
+    default: "no",
+    valid: only_booleans,
+    to_val: to_bool,
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 64,
     show: cloudflare_self_mode,
     hidden: true,
   },

@@ -58,3 +58,37 @@ export async function getCloudHomeConfig(): Promise<
     (await getServerSettings()) as Record<string, unknown>,
   );
 }
+
+/** What provisioning the per-region buckets needs (buckets.ts): the R2
+ * admin token, account and prefix, once an admin turned it on
+ * (managed_vm_home_provision_buckets). Not the parent key: that is created
+ * after the buckets, scoped to them. */
+export interface CloudHomeProvisioning {
+  accountId: string;
+  apiToken: string;
+  bucketPrefix: string;
+}
+
+export function cloudHomeProvisioningFromSettings(
+  settings: Record<string, unknown>,
+): CloudHomeProvisioning | undefined {
+  const value = (name: string) => `${settings[name] ?? ""}`.trim();
+  const on = settings.managed_vm_home_provision_buckets;
+  if (!(on === true || on === "yes" || on === "true")) return undefined;
+  const config = {
+    accountId: value("r2_account_id"),
+    apiToken: value("r2_api_token"),
+    bucketPrefix: value("r2_bucket_prefix"),
+  };
+  return config.accountId && config.apiToken && config.bucketPrefix
+    ? config
+    : undefined;
+}
+
+export async function getCloudHomeProvisioning(): Promise<
+  CloudHomeProvisioning | undefined
+> {
+  return cloudHomeProvisioningFromSettings(
+    (await getServerSettings()) as Record<string, unknown>,
+  );
+}

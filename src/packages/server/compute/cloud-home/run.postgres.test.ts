@@ -77,6 +77,16 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  bucketEvents,
+  bucketResourceId,
+  loadBucketStatuses,
+  recordBucketEvents,
+  saveBucketStatuses,
+  usableVmHomeRegions,
+  vmHomePlacement,
+  type VmHomeBucketStatus,
+} from "./buckets";
+import {
   CloudHomeRestoreError,
   CloudHomeStopError,
   saveCloudHomeBeforeStop,
@@ -783,6 +793,151 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         ready_at: null,
       };
     }
+
+    describe("the bucket cache and events, through their real writers", () => {
+      // (regions eeur and apac: the other tests' seed rows stay as they are)
+      const st = (
+        over: Partial<VmHomeBucketStatus> = {},
+      ): VmHomeBucketStatus => ({
+        region: "eeur",
+        bucket: "site-vmhome-eeur",
+        location: "eeur",
+        location_verified: true,
+        config_ok: true,
+        problems: [],
+        checked_at: new Date("2026-12-18T05:00:00Z"),
+        ...over,
+      });
+      const row = async (region: string) =>
+        (
+          await pool.query(
+            "SELECT bucket, verified_at FROM compute_cloud_home_buckets WHERE region=$1",
+            [region],
+          )
+        ).rows[0];
+      afterEach(async () => {
+        await pool.query(
+          "DELETE FROM compute_cloud_home_buckets WHERE region IN ('eeur','apac')",
+        );
+      });
+
+      test("save, load and place: a verified bucket takes new volumes", async () => {
+        await saveBucketStatuses([st()]);
+        const loaded = (await loadBucketStatuses()).find(
+          (s) => s.region === "eeur",
+        );
+        expect(loaded).toMatchObject({
+          bucket: "site-vmhome-eeur",
+          location: "eeur",
+          location_verified: true,
+          config_ok: true,
+          problems: [],
+        });
+        expect(loaded!.checked_at.toISOString()).toBe(
+          "2026-12-18T05:00:00.000Z",
+        );
+        expect(await usableVmHomeRegions("site")).toContain("eeur");
+        expect(await vmHomePlacement("site", "eeur")).toEqual({
+          bucket: "site-vmhome-eeur",
+          region: "eeur",
+        });
+        expect((await row("eeur")).verified_at.toISOString()).toBe(
+          "2026-12-18T05:00:00.000Z",
+        );
+      });
+
+      test("usable, then not: no new volumes there; when last verified is kept", async () => {
+        await saveBucketStatuses([st()]);
+        await saveBucketStatuses([
+          st({
+            location: "weur",
+            location_verified: false,
+            problems: ["R2 reports location weur"],
+            checked_at: new Date("2026-12-18T06:00:00Z"),
+          }),
+        ]);
+        expect(await usableVmHomeRegions("site")).not.toContain("eeur");
+        await expect(vmHomePlacement("site", "eeur")).rejects.toThrow(
+          /Eastern Europe \(site-vmhome-eeur\) isn't ready: R2 reports location weur/,
+        );
+        expect((await row("eeur")).verified_at.toISOString()).toBe(
+          "2026-12-18T05:00:00.000Z",
+        );
+      });
+
+      test("a bucket of another name that fails gets no earlier verification", async () => {
+        await saveBucketStatuses([st()]);
+        await saveBucketStatuses([
+          st({
+            bucket: "other-vmhome-eeur",
+            config_ok: false,
+            problems: ["no lifecycle rule aborts incomplete multipart uploads"],
+            checked_at: new Date("2026-12-18T06:00:00Z"),
+          }),
+        ]);
+        expect(await row("eeur")).toEqual({
+          bucket: "other-vmhome-eeur",
+          verified_at: null,
+        });
+      });
+
+      test("events are appended as rows", async () => {
+        const before = await saveAndCount();
+        await recordBucketEvents(
+          bucketEvents(
+            [],
+            [
+              st({ created: true, jurisdiction: "default" }),
+              st({
+                region: "apac",
+                bucket: "site-vmhome-apac",
+                location: "enam",
+                location_verified: false,
+                problems: ["R2 reports location enam"],
+              }),
+            ],
+          ),
+        );
+        const { rows } = await pool.query(
+          `SELECT resource_kind, resource_id, action, old_state, new_state,
+                  status, actor_kind, details
+             FROM compute_resource_events
+            WHERE resource_kind='cloud_home_bucket'
+            ORDER BY action`,
+        );
+        expect(rows.length - before).toBe(3);
+        const created = rows.find(
+          (r) => r.action === "cloud_home_bucket_created",
+        );
+        expect(created).toMatchObject({
+          resource_id: bucketResourceId("site-vmhome-eeur"),
+          old_state: "unchecked",
+          new_state: "created",
+          status: "success",
+          actor_kind: "system",
+        });
+        expect(created.details).toMatchObject({
+          bucket: "site-vmhome-eeur",
+          region_requested: "eeur",
+          location_reported: "eeur",
+          jurisdiction_reported: "default",
+        });
+        expect(
+          rows.find((r) => r.action === "cloud_home_bucket_unusable"),
+        ).toMatchObject({
+          resource_id: bucketResourceId("site-vmhome-apac"),
+          status: "failure",
+          new_state: "unusable",
+        });
+      });
+
+      async function saveAndCount() {
+        const { rows } = await pool.query(
+          "SELECT COUNT(*)::int AS n FROM compute_resource_events WHERE resource_kind='cloud_home_bucket'",
+        );
+        return rows[0].n;
+      }
+    });
 
     describe("where a new volume goes", () => {
       const homeRow = async (vm_id: string) =>

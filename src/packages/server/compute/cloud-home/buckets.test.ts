@@ -11,6 +11,10 @@ jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
   default: () => ({ query: mockQuery }),
 }));
+let mockSettings: Record<string, unknown> = {};
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: async () => mockSettings,
+}));
 jest.mock("@cocalc/server/bay-config", () => ({
   getConfiguredBayId: () => "bay-0",
 }));
@@ -28,6 +32,7 @@ import {
   lockRuleProblems,
   parentKeyScopeProblems,
   readParentKeyPolicies,
+  refreshVmHomeBuckets,
   usableVmHomeRegions,
   vmHomeBucketName,
   vmHomePlacement,
@@ -80,7 +85,13 @@ function fakeR2(
   const api: CloudflareR2Api = {
     getBucket: async (name) => {
       const b = buckets.get(name);
-      return b ? { name, location: b.location.toUpperCase() } : null;
+      return b
+        ? {
+            name,
+            location: b.location.toUpperCase(),
+            jurisdiction: (b as any).jurisdiction ?? "default",
+          }
+        : null;
     },
     createBucket: async (name, hint) => {
       calls.push(`create ${name} ${hint}`);
@@ -253,6 +264,22 @@ describe("ensureVmHomeBucket", () => {
     expect(bucketUsable(status)).toBe(false);
   });
 
+  it("records the jurisdiction R2 reports; another than default is unusable", async () => {
+    const ok = await ensureVmHomeBucket(fakeR2().api, "site", "weur");
+    expect(ok.jurisdiction).toBe("default");
+    const r2 = fakeR2({
+      existing: {
+        "site-vmhome-weur": { location: "weur", jurisdiction: "eu" } as any,
+      },
+    });
+    const eu = await ensureVmHomeBucket(r2.api, "site", "weur");
+    expect(eu.jurisdiction).toBe("eu");
+    expect(eu.problems).toContain(
+      "R2 reports jurisdiction eu for site-vmhome-weur, not default",
+    );
+    expect(bucketUsable(eu)).toBe(false);
+  });
+
   it("never throws: an API failure is a problem", async () => {
     const r2 = fakeR2();
     r2.api.getBucket = async () => {
@@ -343,6 +370,38 @@ describe("the parent key's scope", () => {
       "the parent key is also allowed bucket site-backups-wnam, not a cloud /home bucket",
       `the parent key is also allowed com.cloudflare.api.account.${ACCT}`,
       `the parent key is also allowed com.cloudflare.edge.r2.bucket.${ACCT}_default_*`,
+    ]);
+  });
+
+  it("a grant in another jurisdiction is another bucket", () => {
+    const eu = (bucket: string) =>
+      `com.cloudflare.edge.r2.bucket.${ACCT}_eu_${bucket}`;
+    // only eu_ grants: nothing of the real (default) buckets
+    const euOnly = parentKeyScopeProblems(
+      [allow(...BUCKETS.map(eu))],
+      ACCT,
+      BUCKETS,
+    );
+    expect(euOnly[0]).toBe(
+      "the parent key is also allowed bucket site-vmhome-wnam in jurisdiction eu, not a cloud /home bucket",
+    );
+    expect(euOnly[euOnly.length - 1]).toMatch(
+      /the parent key isn't allowed site-vmhome-wnam, .*site-vmhome-oc: volumes there can't be saved/,
+    );
+    // default grants plus an eu_ one: wider
+    expect(
+      parentKeyScopeProblems(
+        [
+          allow(...BUCKETS.map(resource)),
+          allow(
+            `com.cloudflare.edge.r2.bucket.${ACCT}_fedramp_site-vmhome-enam`,
+          ),
+        ],
+        ACCT,
+        BUCKETS,
+      ),
+    ).toEqual([
+      "the parent key is also allowed bucket site-vmhome-enam in jurisdiction fedramp, not a cloud /home bucket",
     ]);
   });
 
@@ -483,6 +542,7 @@ describe("the durable record of the buckets", () => {
       bucket: "site-vmhome-weur",
       region_requested: "weur",
       location_reported: "enam",
+      jurisdiction_reported: null,
       location_verified: false,
       config_ok: true,
       problems: "R2 reports location enam",
@@ -498,5 +558,44 @@ describe("the durable record of the buckets", () => {
     );
     expect(bucketResourceId("site-vmhome-weur")).toBe(id);
     expect(bucketResourceId("site-vmhome-eeur")).not.toBe(id);
+  });
+});
+
+describe("provisioning, before the parent key exists", () => {
+  it("creates and verifies the buckets with the admin token, prefix and the setting alone", async () => {
+    const { cloudHomeConfigFromSettings } = await import("./config");
+    mockSettings = {
+      managed_vm_home_provision_buckets: "yes",
+      r2_account_id: "acct",
+      r2_api_token: "admin-token",
+      r2_bucket_prefix: "site",
+      // no managed_vm_home_r2_access_key_id yet
+    };
+    mockQuery.mockClear();
+    const r2 = fakeR2();
+    const statuses = await refreshVmHomeBuckets({ api: r2.api });
+    expect(r2.calls.filter((c) => c.startsWith("create"))).toHaveLength(6);
+    expect(statuses.every(bucketUsable)).toBe(true);
+    // ... recorded (events, then the cache)
+    expect(
+      mockQuery.mock.calls.some(([sql]) =>
+        `${sql}`.includes("INSERT INTO compute_cloud_home_buckets"),
+      ),
+    ).toBe(true);
+    // but cloud /home isn't usable yet: no parent key, no config, so no
+    // credential is minted and no volume placed
+    expect(cloudHomeConfigFromSettings(mockSettings)).toBeUndefined();
+  });
+
+  it("does nothing unless an admin turned provisioning on", async () => {
+    mockSettings = {
+      r2_account_id: "acct",
+      r2_api_token: "admin-token",
+      r2_bucket_prefix: "site",
+      managed_vm_home_r2_access_key_id: "parent",
+    };
+    const r2 = fakeR2();
+    expect(await refreshVmHomeBuckets({ api: r2.api })).toEqual([]);
+    expect(r2.calls).toEqual([]);
   });
 });
