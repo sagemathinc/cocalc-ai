@@ -57,6 +57,7 @@ function deps(
     unsandboxed?: boolean;
     buckets?: VmHomeBucketStatus[];
     scope?: { problems: string[] } | { error: string };
+    provisioning?: boolean;
   } = {},
 ): Partial<CloudHomeHealthDeps> {
   return {
@@ -87,6 +88,7 @@ function deps(
     bucketPrefix: async () => "site",
     buckets: async () => opts.buckets ?? bucketStatuses(),
     parentKeyScope: async () => opts.scope ?? { problems: [] },
+    provisioning: async () => opts.provisioning ?? true,
   };
 }
 
@@ -156,6 +158,26 @@ describe("the per-region buckets", () => {
     expect(unread.details.join("\n")).toMatch(/Parent key scope not verified/);
   });
 
+  test("bootstrapping: buckets provisioned before the parent key exists", async () => {
+    const h = await cloudHomeHealth(deps({ configured: false }));
+    expect(h).toMatchObject({ level: "warning", configured: false });
+    expect(h.summary).toMatch(/being provisioned/);
+    expect(h.details).toContain(
+      "Storage Western Europe (weur): site-vmhome-weur, location weur verified 2026-12-18T00:00:00.000Z.",
+    );
+    expect(h.details.join("\n")).toMatch(/No VM \/home parent key yet/);
+    // nothing provisioned, nothing configured: not shown
+    expect(
+      await cloudHomeHealth(deps({ configured: false, provisioning: false })),
+    ).toMatchObject({ level: "healthy", details: [] });
+  });
+
+  test("configured without provisioning: said, and nothing is checked", async () => {
+    const h = await cloudHomeHealth(deps({ provisioning: false, buckets: [] }));
+    expect(h.details.join("\n")).toMatch(/Bucket provisioning is off/);
+    expect(h.newVmsAllowed).toBe(false);
+  });
+
   test("no verified region: new VMs are refused", async () => {
     const d = deps({ buckets: [] });
     const h = await cloudHomeHealth(d);
@@ -175,7 +197,9 @@ test("ready: healthy, new VMs allowed", async () => {
 });
 
 test("not configured: nothing to report", async () => {
-  expect(await cloudHomeHealth(deps({ configured: false }))).toMatchObject({
+  expect(
+    await cloudHomeHealth(deps({ configured: false, provisioning: false })),
+  ).toMatchObject({
     level: "healthy",
     configured: false,
     newVmsAllowed: true,

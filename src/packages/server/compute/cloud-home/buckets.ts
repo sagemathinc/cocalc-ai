@@ -156,6 +156,9 @@ export interface VmHomeBucketStatus {
   checked_at: Date;
   /** this check created the bucket (not stored) */
   created?: boolean;
+  /** the jurisdiction R2 reports for the bucket ("default" for these), if
+   * it reports one (in the audit events, not stored) */
+  jurisdiction?: string;
 }
 
 /** A bucket new volumes may be placed in. */
@@ -167,7 +170,9 @@ export function bucketUsable(status: VmHomeBucketStatus | undefined): boolean {
 
 export interface CloudflareR2Api {
   /** null when the bucket doesn't exist */
-  getBucket(name: string): Promise<{ name: string; location?: string } | null>;
+  getBucket(
+    name: string,
+  ): Promise<{ name: string; location?: string; jurisdiction?: string } | null>;
   createBucket(name: string, locationHint: R2Region): Promise<void>;
   getLockRules(name: string): Promise<R2LockRule[]>;
   putLockRules(name: string, rules: R2LockRule[]): Promise<void>;
@@ -230,7 +235,7 @@ export function cloudflareR2Api(opts: {
   const b = (name: string) => `/${encodeURIComponent(name)}`;
   return {
     getBucket: async (name) =>
-      await call<{ name: string; location?: string }>(
+      await call<{ name: string; location?: string; jurisdiction?: string }>(
         b(name),
         "GET",
         undefined,
@@ -287,8 +292,12 @@ export async function ensureVmHomeBucket(
   now: () => Date = () => new Date(),
 ): Promise<VmHomeBucketStatus> {
   let bucket = "";
+  // (the location apart: a wrong location doesn't make the configuration
+  //  wrong, but either makes the bucket unusable)
+  let locationProblem: string | undefined;
   const problems: string[] = [];
   let location: string | undefined;
+  let jurisdiction: string | undefined;
   let created = false;
   try {
     bucket = vmHomeBucketName(prefix, region);
@@ -305,10 +314,17 @@ export async function ensureVmHomeBucket(
       info = await api.getBucket(bucket);
     }
     location = info?.location ? `${info.location}`.toLowerCase() : undefined;
-    if (!locationMatches(region, location)) {
+    jurisdiction = info?.jurisdiction
+      ? `${info.jurisdiction}`.toLowerCase()
+      : undefined;
+    if (jurisdiction && jurisdiction !== "default") {
+      // (another jurisdiction is another bucket: not the one asked for)
       problems.push(
-        `R2 reports location ${location ?? "(none)"} for ${bucket}, not ${region} (${R2_REGION_LABELS[region]})`,
+        `R2 reports jurisdiction ${jurisdiction} for ${bucket}, not default`,
       );
+    }
+    if (!locationMatches(region, location)) {
+      locationProblem = `R2 reports location ${location ?? "(none)"} for ${bucket}, not ${region} (${R2_REGION_LABELS[region]})`;
     }
     // configure, then read back: only what R2 says counts
     if (lockRuleProblems(await api.getLockRules(bucket)).length) {
@@ -346,11 +362,11 @@ export async function ensureVmHomeBucket(
     bucket,
     location,
     location_verified,
-    config_ok:
-      !!bucket && problems.every((p) => p.startsWith("R2 reports location")),
-    problems,
+    config_ok: !!bucket && problems.length === 0,
+    problems: locationProblem ? [locationProblem, ...problems] : problems,
     checked_at: now(),
     ...(created ? { created } : {}),
+    ...(jurisdiction ? { jurisdiction } : {}),
   };
 }
 
@@ -377,14 +393,22 @@ export async function saveBucketStatuses(
       `INSERT INTO compute_cloud_home_buckets
          (region, bucket, location, location_verified, config_ok, problems, checked_at,
           verified_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7, CASE WHEN $4 AND $5 THEN $7 ELSE NULL END)
+       VALUES ($1::varchar, $2::text, $3::varchar, $4::boolean, $5::boolean,
+               $6::jsonb, $7::timestamp,
+               CASE WHEN $4::boolean AND $5::boolean THEN $7::timestamp
+                    ELSE NULL END)
        ON CONFLICT (region) DO UPDATE SET
          bucket=EXCLUDED.bucket, location=EXCLUDED.location,
          location_verified=EXCLUDED.location_verified, config_ok=EXCLUDED.config_ok,
          problems=EXCLUDED.problems, checked_at=EXCLUDED.checked_at,
-         verified_at=CASE WHEN EXCLUDED.location_verified AND EXCLUDED.config_ok
-                          THEN EXCLUDED.checked_at
-                          ELSE compute_cloud_home_buckets.verified_at END`,
+         -- when last verified: kept while the bucket is the same one, never
+         -- carried over to a bucket of another name
+         verified_at=CASE
+           WHEN EXCLUDED.location_verified AND EXCLUDED.config_ok
+             THEN EXCLUDED.checked_at
+           WHEN compute_cloud_home_buckets.bucket IS DISTINCT FROM EXCLUDED.bucket
+             THEN NULL
+           ELSE compute_cloud_home_buckets.verified_at END`,
       [
         s.region,
         s.bucket,
@@ -472,19 +496,21 @@ export async function vmHomePlacement(
 export const VMHOME_BUCKET_CHECK_INTERVAL_MS = 60 * 60_000;
 
 /** Ensure and verify every region's bucket with the site's R2 admin token,
- * and record the results for this bay. Nothing when cloud /home isn't
- * configured. */
+ * and record the results for this bay. Only where an admin turned on
+ * provisioning (managed_vm_home_provision_buckets): it needs the admin
+ * token, account and prefix, not the VM /home parent key, which is created
+ * after the buckets (scoped to them) and is needed only to use them. */
 export async function refreshVmHomeBuckets(
   opts: { api?: CloudflareR2Api } = {},
 ): Promise<VmHomeBucketStatus[]> {
-  const { getCloudHomeConfig } = await import("./config");
-  const config = await getCloudHomeConfig();
+  const { getCloudHomeProvisioning } = await import("./config");
+  const config = await getCloudHomeProvisioning();
   if (!config) return [];
   const api =
     opts.api ??
     cloudflareR2Api({
-      accountId: config.r2.account_id,
-      apiToken: config.r2.api_token,
+      accountId: config.accountId,
+      apiToken: config.apiToken,
     });
   const previous = await loadBucketStatuses();
   const statuses = await ensureVmHomeBuckets(api, config.bucketPrefix);
@@ -534,12 +560,18 @@ export function parentKeyScopeProblems(
         problems.push(`the parent key is also allowed ${resource}`);
         continue;
       }
-      // <account>_<jurisdiction>_<bucket>
+      // <account>_<jurisdiction>_<bucket>: the vmhome buckets are created
+      // without a jurisdiction ("default"); eu_<name> or fedramp_<name> is
+      // another bucket of the same name
       const rest = resource.slice(prefix.length);
-      const bucket = rest.slice(rest.indexOf("_") + 1);
-      if (!rest.includes("_") || !buckets.includes(bucket)) {
+      const sep = rest.indexOf("_");
+      const jurisdiction = sep < 0 ? "" : rest.slice(0, sep);
+      const bucket = sep < 0 ? rest : rest.slice(sep + 1);
+      if (jurisdiction !== "default" || !buckets.includes(bucket)) {
         problems.push(
-          `the parent key is also allowed bucket ${bucket || rest}, not a cloud /home bucket`,
+          jurisdiction && jurisdiction !== "default"
+            ? `the parent key is also allowed bucket ${bucket} in jurisdiction ${jurisdiction}, not a cloud /home bucket`
+            : `the parent key is also allowed bucket ${bucket || rest}, not a cloud /home bucket`,
         );
         continue;
       }
@@ -763,6 +795,8 @@ export async function recordBucketEvents(
           bucket: s.bucket,
           region_requested: s.region,
           location_reported: s.location ?? null,
+          // what R2 reports, not assumed (null: R2 reported none)
+          jurisdiction_reported: s.jurisdiction ?? null,
           location_verified: s.location_verified,
           config_ok: s.config_ok,
           problems: s.problems.join("; ").slice(0, 500) || null,

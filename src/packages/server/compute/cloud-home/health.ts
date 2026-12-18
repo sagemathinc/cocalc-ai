@@ -20,7 +20,7 @@
 
 import getLogger from "@cocalc/backend/logger";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
-import { getCloudHomeConfig } from "./config";
+import { getCloudHomeConfig, getCloudHomeProvisioning } from "./config";
 import {
   bucketUsable,
   checkParentKeyScope,
@@ -67,6 +67,9 @@ export interface CloudHomeHealthDeps {
   secretsOnTmpfs: () => Promise<boolean>;
   /** r2_bucket_prefix */
   bucketPrefix: () => Promise<string>;
+  /** the buckets are being provisioned (managed_vm_home_provision_buckets
+   * with the admin token, account and prefix set) */
+  provisioning: () => Promise<boolean>;
   /** this bay's last check of the per-region buckets */
   buckets: () => Promise<VmHomeBucketStatus[]>;
   /** the parent key's scope problems, or why they couldn't be read */
@@ -97,8 +100,12 @@ const defaultDeps: CloudHomeHealthDeps = {
     return await sbCloudSupportsRetention(binary);
   },
   secretsOnTmpfs: async () => (await hubSecretsLocation()).tmpfs,
-  bucketPrefix: async () => (await getCloudHomeConfig())?.bucketPrefix ?? "",
+  bucketPrefix: async () =>
+    (await getCloudHomeConfig().catch(() => undefined))?.bucketPrefix ??
+    (await getCloudHomeProvisioning())?.bucketPrefix ??
+    "",
   buckets: loadBucketStatuses,
+  provisioning: async () => !!(await getCloudHomeProvisioning()),
   parentKeyScope: () => checkParentKeyScope(),
 };
 
@@ -155,6 +162,25 @@ export async function cloudHomeHealth(
   const deps = { ...defaultDeps, ...overrides };
   try {
     if (!(await deps.configured())) {
+      // (bootstrapping: the buckets come first, then the parent key scoped
+      //  to them; until it is set, cloud /home isn't offered)
+      if (await deps.provisioning()) {
+        const buckets = bucketHealth(
+          await deps.bucketPrefix(),
+          await deps.buckets(),
+        );
+        return {
+          level: buckets.level === "critical" ? "critical" : "warning",
+          summary:
+            "Cloud /home storage is being provisioned; it isn't offered until the VM /home parent key is set.",
+          details: [
+            ...buckets.details,
+            "No VM /home parent key yet (Managed VM /home: R2 access key id): create it scoped to exactly the six buckets above.",
+          ],
+          configured: false,
+          newVmsAllowed: true,
+        };
+      }
       return {
         level: "healthy",
         summary: "Cloud /home for managed VMs is not configured.",
@@ -234,6 +260,12 @@ export async function cloudHomeHealth(
       level = "warning";
     }
     details.push(...buckets.details);
+    if (!(await deps.provisioning())) {
+      if (level === "healthy") level = "warning";
+      details.push(
+        "Bucket provisioning is off (Managed VM /home: provision storage buckets): the buckets aren't checked, so no new volume is placed.",
+      );
+    }
     // the parent key: exactly the cloud /home buckets (a wider one is wider
     // exposure if it leaks; temporary credentials are per volume anyway)
     const scope = await deps.parentKeyScope();
