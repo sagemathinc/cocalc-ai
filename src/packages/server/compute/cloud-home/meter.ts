@@ -54,8 +54,33 @@ function keptOn(day: string): string {
   return `(${at} IS NOT NULL AND ${utcDay(at)} <= ${day})`;
 }
 
+/** meter_pending with an event for today merged in (SQL, in an UPDATE of
+ * compute_cloud_volumes): today's maximum is the higher of the event's and
+ * what is pending already; the closing size is the event's (the latest);
+ * a measurement already pending is kept unless the event has one; other
+ * pending days are kept. */
+function pendingMergeSql(max: string, closing: string, measured: string) {
+  const today = `(${TODAY})::text`;
+  return `COALESCE(meter_pending, '{}'::jsonb) ||
+    jsonb_build_object(${today}, jsonb_build_object(
+      'max', GREATEST(${max},
+        COALESCE((meter_pending -> ${today} ->> 'max')::bigint, 0)),
+      'closing', ${closing},
+      'measured', COALESCE(${measured},
+        (meter_pending -> ${today} ->> 'measured')::bigint)))`;
+}
+
 /** The size the hub knows for a volume, in SQL. */
 export const VOLUME_ESTIMATE_SQL = `(COALESCE(stored_bytes, 0) + COALESCE(pushed_bytes_since_measured, 0))`;
+
+/** For the shred's UPDATE: the deletion day's size (the volume's estimate)
+ * merged into meter_pending, so the day table is written after the shred
+ * commits (rollover or purge), never inside it. */
+export const METER_PENDING_MERGE_SQL = pendingMergeSql(
+  VOLUME_ESTIMATE_SQL,
+  VOLUME_ESTIMATE_SQL,
+  "NULL::bigint",
+);
 
 function bytes(n: number | null | undefined): number {
   return Number.isFinite(Number(n)) ? Math.max(0, Math.round(Number(n))) : 0;
@@ -208,39 +233,10 @@ export async function recordMeterEvent(
     });
     await client.query(
       `UPDATE compute_cloud_volumes
-          SET meter_pending=COALESCE(meter_pending, '{}'::jsonb) ||
-            jsonb_build_object(${TODAY}::text, jsonb_build_object(
-              'max', GREATEST($2::bigint,
-                COALESCE((meter_pending -> (${TODAY}::text) ->> 'max')::bigint, 0)),
-              'closing', $3::bigint,
-              'measured', COALESCE($4::bigint,
-                (meter_pending -> (${TODAY}::text) ->> 'measured')::bigint)))
+          SET meter_pending=${pendingMergeSql("$2::bigint", "$3::bigint", "$4::bigint")}
         WHERE id=$1`,
       [volume_id, Math.max(before, after), after, measured],
     );
-  }
-}
-
-/** recordMeterEvent where the change itself must never wait for or fail
- * because of the meter (the shred: key destruction): any failure, even of
- * keeping the event pending, is rolled back to a savepoint and logged. */
-export async function recordMeterEventBestEffort(
-  client: TxClient,
-  volume_id: string,
-  event: { before: number; after: number; measured?: number | null },
-): Promise<void> {
-  await client.query("SAVEPOINT cloud_home_meter_outer");
-  try {
-    await recordMeterEvent(client, volume_id, event);
-    await client.query("RELEASE SAVEPOINT cloud_home_meter_outer");
-  } catch (err) {
-    await client
-      .query("ROLLBACK TO SAVEPOINT cloud_home_meter_outer")
-      .catch(() => {});
-    logger.warn("storage meter event not recorded", {
-      volume_id,
-      err: `${err}`.slice(0, 300),
-    });
   }
 }
 

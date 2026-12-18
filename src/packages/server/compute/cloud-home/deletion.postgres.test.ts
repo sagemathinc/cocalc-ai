@@ -56,6 +56,7 @@ import {
 } from "./deletion";
 import { renewKeptCloudVolume } from "./deletion";
 import { maintainKeptCloudVolumes } from "./expiry";
+import { rollMeterDays } from "./meter";
 import { ensureCloudVolume, getCloudVolumePassword } from "./volumes";
 import { updateComputeVm, updateComputeVmIf } from "../db";
 import { METER_TEST_DDL } from "./test/meter-schema";
@@ -953,14 +954,94 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
       "a volume deleted with its VM is never kept (an existing row: %s)",
       async (existingRow) => {
         const home = await deleted("delete", existingRow);
-        expect((await row(home.id)).kept_at).toBeNull();
-        // the day deletion was requested is metered at the size then (also
-        // when nothing was metered before), not kept
+        const r = await row(home.id);
+        expect(r.kept_at).toBeNull();
+        // the shred kept the deletion day's size on the volume, without
+        // touching the day table...
+        expect(Object.values(r.meter_pending)).toEqual([
+          { max: 500, closing: 500, measured: null },
+        ]);
+        expect(await meterDays(home.id)).toEqual(
+          existingRow ? [{ d: 0, max: 400, closing: 400, kept: false }] : [],
+        );
+        // ...written after it committed (also when nothing was metered
+        // before), not kept
+        await rollMeterDays();
         expect(await meterDays(home.id)).toEqual([
           { d: 0, max: 500, closing: 500, kept: false },
         ]);
+        expect((await row(home.id)).meter_pending).toBeNull();
       },
     );
+
+    test("the shred never waits for the day table: its locks held, the key is destroyed at once; the day is written after", async () => {
+      const owner = randomUUID();
+      const { vm_id, volumes } = await vmWithVolumes(owner);
+      const [home] = volumes;
+      await recordVmDeletion({
+        vm_id,
+        cloud_home: "keep",
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: "keep-locked",
+      });
+      await vmDeleted(vm_id);
+      // today's row (from the Keep), and a higher peak still pending
+      await pool.query(
+        `UPDATE compute_cloud_volumes
+            SET stored_bytes=300,
+                meter_pending=jsonb_build_object(
+                  ((NOW() AT TIME ZONE 'UTC')::date)::text,
+                  jsonb_build_object('max', 900, 'closing', 350,
+                                     'measured', NULL))
+          WHERE id=$1`,
+        [home.id],
+      );
+      // another session holds every day row of the volume
+      const locker = await pool.connect();
+      try {
+        await locker.query("BEGIN");
+        await locker.query(
+          `SELECT 1 FROM compute_cloud_volume_storage_days
+            WHERE volume_id=$1 FOR UPDATE`,
+          [home.id],
+        );
+        const deleter = await pool.connect();
+        const started = Date.now();
+        try {
+          await deleter.query("BEGIN");
+          // anything touching the locked rows would wait this long (the
+          // earlier version did: ~3 s here, failing the bound below)
+          await deleter.query("SET LOCAL lock_timeout = '3s'");
+          await shredAccountCloudVolumes(deleter, {
+            account_id: owner,
+            actor_account_id: null,
+          });
+          await deleter.query("COMMIT");
+        } finally {
+          deleter.release();
+        }
+        expect(Date.now() - started).toBeLessThan(1_000);
+        // committed while the day rows are still locked
+        const r = await row(home.id);
+        expect(r.state).toBe("deleting");
+        expect(r.password_encrypted).toBeNull();
+        // the pending peak is kept; the closing is the size at deletion
+        expect(Object.values(r.meter_pending)).toEqual([
+          { max: 900, closing: 300, measured: null },
+        ]);
+      } finally {
+        await locker.query("COMMIT");
+        locker.release();
+      }
+      // released: written once, through the deletion day
+      await rollMeterDays();
+      await rollMeterDays();
+      expect(await meterDays(home.id)).toEqual([
+        { d: 0, max: 900, closing: 300, kept: true },
+      ]);
+      expect((await row(home.id)).meter_pending).toBeNull();
+    });
 
     test("a volume kept before kept_at existed, deleted later: its kept days stay kept through the purge", async () => {
       const owner = randomUUID();

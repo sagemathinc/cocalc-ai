@@ -31,7 +31,7 @@
 import {
   catchUpLedger,
   recordMeterEvent,
-  recordMeterEventBestEffort,
+  METER_PENDING_MERGE_SQL,
   VOLUME_ESTIMATE_SQL,
 } from "./meter";
 import getLogger from "@cocalc/backend/logger";
@@ -141,10 +141,15 @@ export async function shredCloudVolumes(
               -- before kept_at existed, so its kept days stay the owner's
               kept_at=CASE WHEN vm_id IS NULL AND detached_at IS NOT NULL
                            THEN COALESCE(kept_at, detached_at)
-                           ELSE kept_at END
+                           ELSE kept_at END,
+              -- the storage meter: the deletion day's size, kept on the
+              -- volume (as an unwritten event) and written to the day
+              -- table after this commits, by the rollover or the purge.
+              -- The shred never touches the day table, so it never waits
+              -- for it (see docs: The storage meter).
+              meter_pending=${METER_PENDING_MERGE_SQL}
         WHERE state <> 'deleting' AND ${sel.clause}
-        RETURNING id, role, vm_id, detached_from_vm_id, owner_account_id,
-                  ${VOLUME_ESTIMATE_SQL} AS estimate),
+        RETURNING id, role, vm_id, detached_from_vm_id, owner_account_id),
      events AS (
        INSERT INTO compute_resource_events (
          id, resource_kind, resource_id, owner_account_id, project_id,
@@ -191,8 +196,7 @@ export async function shredCloudVolumes(
                AND r.details->>'credential_id' = m.details->>'credential_id')
        RETURNING 1)
      -- (a data-modifying CTE runs whether or not it is referenced)
-     SELECT id, role, COALESCE(vm_id, detached_from_vm_id) AS vm_id,
-            estimate
+     SELECT id, role, COALESCE(vm_id, detached_from_vm_id) AS vm_id
        FROM shredded`,
     [
       opts.actor_account_id,
@@ -202,13 +206,6 @@ export async function shredCloudVolumes(
       ...sel.values,
     ],
   );
-  // the storage meter: the day deletion is requested is metered at the
-  // size then (also for a volume never metered yet), best effort: the shred
-  // never waits for or fails because of it
-  for (const row of rows) {
-    const size = Number(row.estimate);
-    await recordMeterEventBestEffort(db, row.id, { before: size, after: size });
-  }
   return rows.map(({ id, role, vm_id }) => ({ id, role, vm_id }));
 }
 
