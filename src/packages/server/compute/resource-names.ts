@@ -6,6 +6,10 @@
 import type { ComputeEnvironment } from "./config";
 import { createHash } from "node:crypto";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import {
+  MANAGED_COMPUTE_PROVIDER_CAPABILITIES,
+  MANAGED_COMPUTE_PROVIDER_IDS,
+} from "@cocalc/util/compute-vm-providers";
 
 export function computeDeploymentNamespace(): string | undefined {
   const deployment = process.env.COCALC_COMPUTE_DEPLOYMENT_ID?.trim();
@@ -33,12 +37,12 @@ export function computeResourceIsOwned(
   environment: ComputeEnvironment,
   resource: "vm" | "vol" = "vm",
 ): boolean {
-  return (
-    !!computeDeploymentNamespace() &&
-    new RegExp(
-      `^${environmentPrefix(environment, resource)}[a-f0-9]{24}(?:-[a-z0-9-]+)?$`,
-    ).test(name ?? "")
-  );
+  if (!computeDeploymentNamespace()) return false;
+  const prefix = environmentPrefix(environment, resource);
+  const ids = idHexLengths(prefix)
+    .map((length) => `[a-f0-9]{${length}}`)
+    .join("|");
+  return new RegExp(`^${prefix}(?:${ids})(?:-[a-z0-9-]+)?$`).test(name ?? "");
 }
 
 const LEGACY_VM_PREFIX = "cocalc-vm-";
@@ -73,18 +77,63 @@ export function managedComputeVolumeProviderPrefix(
   return environmentPrefix(environment, "vol");
 }
 
+// The random part of a name: 24 hex digits of the resource id, fewer (never
+// below 16) when the provider limits name length; the deployment prefix is
+// never shortened, so ownership checks still see it.
+const NAME_ID_HEX = 24;
+const MIN_NAME_ID_HEX = 16;
+
+/** The id lengths the namer can produce after this prefix: the full 24, or
+ * a provider's shortened length (ownership must not accept other lengths,
+ * e.g. a truncated name). */
+function idHexLengths(prefix: string): number[] {
+  const lengths = new Set([NAME_ID_HEX]);
+  for (const id of MANAGED_COMPUTE_PROVIDER_IDS) {
+    const max = MANAGED_COMPUTE_PROVIDER_CAPABILITIES[id].maxResourceNameLength;
+    if (max == null) continue;
+    const room = max - prefix.length;
+    if (room >= MIN_NAME_ID_HEX && room < NAME_ID_HEX) lengths.add(room);
+  }
+  return [...lengths];
+}
+
+function namedWithin(
+  prefix: string,
+  id: string,
+  maxLength: number | undefined,
+): string {
+  const hex = id.replaceAll("-", "");
+  const room = maxLength == null ? NAME_ID_HEX : maxLength - prefix.length;
+  if (room < MIN_NAME_ID_HEX) {
+    throw new Error(
+      `managed compute resource name prefix '${prefix}' leaves no room for a unique id within ${maxLength} characters`,
+    );
+  }
+  return `${prefix}${hex.slice(0, Math.min(NAME_ID_HEX, room))}`;
+}
+
 export function managedComputeVmProviderName(
   id: string,
   environment: ComputeEnvironment,
+  maxLength?: number,
 ): string {
-  return `${managedComputeVmProviderPrefix(environment)}${id.replaceAll("-", "").slice(0, 24)}`;
+  return namedWithin(
+    managedComputeVmProviderPrefix(environment),
+    id,
+    maxLength,
+  );
 }
 
 export function managedComputeVolumeProviderName(
   id: string,
   environment: ComputeEnvironment,
+  maxLength?: number,
 ): string {
-  return `${managedComputeVolumeProviderPrefix(environment)}${id.replaceAll("-", "").slice(0, 24)}`;
+  return namedWithin(
+    managedComputeVolumeProviderPrefix(environment),
+    id,
+    maxLength,
+  );
 }
 
 export function managedComputeVmResourceBelongsToEnvironment(

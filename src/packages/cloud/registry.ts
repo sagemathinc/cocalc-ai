@@ -1,5 +1,4 @@
 import { GcpProvider } from "./gcp";
-import { HyperstackProvider } from "./hyperstack/provider";
 import { LambdaProvider } from "./lambda/provider";
 import { LocalProvider } from "./local";
 import { NebiusProvider } from "./nebius/provider";
@@ -7,11 +6,9 @@ import { SelfHostProvider } from "./self-host/provider";
 import type { CloudProvider, ProviderId } from "./types";
 import {
   fetchGcpCatalog,
-  fetchHyperstackCatalog,
   fetchLambdaCatalog,
   fetchNebiusCatalog,
   gcpCatalogEntries,
-  hyperstackCatalogEntries,
   lambdaCatalogEntries,
   nebiusCatalogEntries,
   type CatalogEntry,
@@ -77,13 +74,6 @@ const GCP_TTLS: Record<string, number> = {
   prices: 60 * 60 * 24,
 };
 
-const HYPERSTACK_TTLS: Record<string, number> = {
-  regions: 60 * 60 * 24 * 7,
-  flavors: 60 * 60 * 24 * 7,
-  images: 60 * 60 * 24 * 7,
-  stocks: 60 * 60 * 24 * 7,
-};
-
 const LAMBDA_TTLS: Record<string, number> = {
   regions: 60 * 30,
   instance_types: 60 * 30,
@@ -98,7 +88,6 @@ const NEBIUS_TTLS: Record<string, number> = {
 };
 
 const gcpProvider = new GcpProvider();
-const hyperstackProvider = new HyperstackProvider();
 const lambdaProvider = new LambdaProvider();
 const localProvider = new LocalProvider();
 const nebiusProvider = new NebiusProvider();
@@ -156,37 +145,9 @@ export const PROVIDERS: Record<ProviderId, ProviderEntry | undefined> = {
       toEntries: gcpCatalogEntries,
     },
   },
-  hyperstack: {
-    id: "hyperstack",
-    provider: hyperstackProvider,
-    capabilities: {
-      supportsStop: true,
-      supportsRestart: true,
-      supportsHardRestart: true,
-      supportsDiskType: false,
-      supportsDiskResize: false,
-      diskResizeRequiresStop: false,
-      supportsCustomImage: true,
-      supportsGpu: true,
-      supportsZones: false,
-      persistentStorage: { supported: true, growable: false },
-      hasRegions: true,
-      hasZones: false,
-      hasImages: true,
-      hasGpus: true,
-      supportsPersistentStorage: true,
-      supportsEphemeral: true,
-      supportsLocalDisk: true,
-      supportsGpuImages: false,
-      requiresRegion: true,
-      requiresZone: false,
-    },
-    fetchCatalog: fetchHyperstackCatalog,
-    catalog: {
-      ttlSeconds: HYPERSTACK_TTLS,
-      toEntries: hyperstackCatalogEntries,
-    },
-  },
+  // Hyperstack is only a managed compute VM provider
+  // (server/compute/providers), not a project-host provider.
+  hyperstack: undefined,
   lambda: {
     id: "lambda",
     provider: lambdaProvider,

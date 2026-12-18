@@ -183,8 +183,9 @@ export interface Customize {
   "project_hosts_google-cloud_enabled"?: boolean;
   project_hosts_gcp_surcharge_percent?: number;
   project_hosts_nebius_surcharge_percent?: number;
+  project_hosts_hyperstack_surcharge_percent?: number;
+  compute_vm_hyperstack_enabled?: boolean;
   nebius_spot_headroom_percent?: number;
-  project_hosts_hyperstack_enabled?: boolean;
   project_hosts_lambda_enabled?: boolean;
   project_hosts_local_enabled?: boolean;
   project_hosts_self_host_alpha_enabled?: boolean;

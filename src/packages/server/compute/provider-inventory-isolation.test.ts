@@ -22,6 +22,9 @@ import type { ComputeVmRow, ComputeVolumeRow } from "./types";
 // SDK and configuration dependencies are mocked; provider.ts performs the real
 // inventory filtering and orphan mutation ownership checks in this suite.
 jest.mock("@cocalc/cloud", () => ({
+  // the Hyperstack adapter extends it; without an API key its inventory is
+  // empty, so it plays no part here
+  HyperstackManagedVmCloud: class {},
   GcpProvider: jest.fn(() => ({
     listInstances: jest.fn(),
     stopHost: jest.fn(),

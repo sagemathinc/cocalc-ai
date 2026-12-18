@@ -46,15 +46,15 @@ test("parseArgs accepts repeated providers, scenarios, and runner controls", () 
 });
 
 test("buildWaitProfile uses provider defaults and converts them to attempts", () => {
-  const profile = buildWaitProfile("hyperstack", {
+  const profile = buildWaitProfile("lambda", {
     hostStoppedSeconds: undefined,
     projectReadySeconds: undefined,
     backupReadySeconds: undefined,
     hostReadySeconds: undefined,
   });
-  assert.equal(profile.host_ready_seconds, 900);
+  assert.equal(profile.host_ready_seconds, 420);
   assert.equal(profile.wait.host_running.intervalMs, 5000);
-  assert.equal(profile.wait.host_running.attempts, 180);
+  assert.equal(profile.wait.host_running.attempts, 84);
   assert.equal(profile.wait.project_ready.intervalMs, 3000);
   assert.equal(profile.wait.project_ready.attempts, 100);
 });

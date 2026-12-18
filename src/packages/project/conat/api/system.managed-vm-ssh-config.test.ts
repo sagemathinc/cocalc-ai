@@ -27,7 +27,23 @@ describe("managed VM SSH config", () => {
     expect(result.content).toContain("Host build-machine");
     expect(result.content).toContain("  User user");
     expect(result.content).toContain("  BatchMode yes");
+    // known_hosts keys on the VM, not its address, which changes on every
+    // start where a stop deletes the server
+    expect(result.content).toContain(
+      "  HostKeyAlias cocalc-managed-vm-12345678",
+    );
     expect(result.content).toContain("# <<< cocalc managed vm 12345678 <<<");
+  });
+
+  it("accepts the VM's IP address as its host name", () => {
+    const result = updateManagedVmSshConfig({
+      content: "",
+      vm_id: vmId,
+      vm_name: "build",
+      hostname: "62.169.158.57",
+      enabled: true,
+    });
+    expect(result.content).toContain("  HostName 62.169.158.57");
   });
 
   it("updates one managed block idempotently and preserves other blocks", () => {

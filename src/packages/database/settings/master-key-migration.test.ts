@@ -48,6 +48,7 @@ const REPO = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const TURN = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 const HOST = "ffffffff-ffff-4fff-8fff-ffffffffffff";
 const INVITE = "12121212-1212-4212-8212-121212121212";
+const VM = "34343434-3434-4343-8343-343434343434";
 
 function backupSecret(secret: string, key: Buffer): string {
   const iv = randomBytes(12);
@@ -119,6 +120,11 @@ describe("site master key rotation re-encryption", () => {
       [HOST, enc(`project-host-exam-token:${HOST}`, "exam-token")],
     );
     await pool.query(
+      `INSERT INTO compute_vm_ssh_identities(vm_id, public_key, private_key_encrypted)
+       VALUES ($1, 'ssh-ed25519 AAAA vm', $2)`,
+      [VM, enc(`compute-vm-ssh-identity:${VM}`, "vm-private-key")],
+    );
+    await pool.query(
       `INSERT INTO project_collab_invites(invite_id, project_id, email_ciphertext, email_hash, token_ciphertext)
        VALUES ($1, $2, $3, $4, $5)`,
       [
@@ -157,7 +163,7 @@ describe("site master key rotation re-encryption", () => {
     const report = await runMasterKeyMigration();
     expect(report.totals.errors).toBe(0);
     expect(report.totals.to_migrate).toBe(0);
-    expect(report.totals.current).toBe(11);
+    expect(report.totals.current).toBe(12);
   });
 
   it("moves every store from a retired key to the new active key", async () => {
@@ -174,8 +180,8 @@ describe("site master key rotation re-encryption", () => {
     ]);
     expect(dry.totals).toMatchObject({
       errors: 0,
-      rotated: 11,
-      to_migrate: 11,
+      rotated: 12,
+      to_migrate: 12,
     });
     for (const table of dry.tables.filter((t) => t.total > 0)) {
       expect(table.by_key).toEqual({
@@ -184,13 +190,13 @@ describe("site master key rotation re-encryption", () => {
     }
 
     const executed = await runMasterKeyMigration({ execute: true });
-    expect(executed.totals.migrated).toBe(11);
+    expect(executed.totals.migrated).toBe(12);
     const after = await runMasterKeyMigration();
     expect(after.totals).toMatchObject({
       rotated: 0,
       to_migrate: 0,
       errors: 0,
-      current: 11,
+      current: 12,
     });
 
     // Everything now decrypts with K2 alone.
@@ -219,6 +225,17 @@ describe("site master key rotation re-encryption", () => {
         settings2,
       ),
     ).toBe("ghp_retired");
+    expect(
+      decryptSecretSettingValue(
+        `compute-vm-ssh-identity:${VM}`,
+        (
+          await one(
+            "SELECT private_key_encrypted FROM compute_vm_ssh_identities",
+          )
+        ).private_key_encrypted,
+        settings2,
+      ),
+    ).toBe("vm-private-key");
     const invite = await one(
       "SELECT email_ciphertext, email_hash, token_ciphertext FROM project_collab_invites",
     );

@@ -1,6 +1,8 @@
 /** Signed by deployment tooling after the fleet and credential rollout, never by
  * an application hub. No secrets or mutable financial data belong here.
  */
+
+import type { ManagedComputeProviderId } from "@cocalc/util/compute-vm-providers";
 export const FUNDING_ACCOUNT_WRITER_ROLES = [
   "account-holds",
   "purchase-ledger",
@@ -37,7 +39,7 @@ export interface FundingCredentialRevocation {
   evidence_id: string;
 }
 export interface FundingResourceCredential {
-  provider: "gcp" | "nebius" | "cloudflare";
+  provider: ManagedComputeProviderId | "cloudflare";
   // Region/project/account scope, as returned by the configuration helper.
   scope: string;
   identity: string;

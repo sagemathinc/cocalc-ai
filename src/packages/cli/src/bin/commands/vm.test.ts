@@ -8,10 +8,12 @@ import { describe, it } from "node:test";
 import { Command } from "commander";
 import {
   buildVmSshConfigBlock,
+  resolveCliRegion,
   isTransientVmPollError,
   parseTtlMinutes,
   scheduledStopOptions,
   courseFundingSource,
+  homeVolumeNameFor,
   registerVmCommand,
   removeVmSshConfigBlock,
   resolveVmRsyncEndpoint,
@@ -126,13 +128,16 @@ function harness(
     projectAuth?: boolean;
     agentAuth?: boolean;
     callbackAttempts?: number;
+    createVmError?: Error;
   } = {},
 ) {
+  const deleteVolumeCalls: any[] = [];
   const sshCalls: string[][] = [];
   const rsyncCalls: string[][] = [];
   const callbackResults: unknown[] = [];
   const ttlCalls: any[] = [];
   const createCalls: any[] = [];
+  const createVolumeCalls: any[] = [];
   const machineCalls: any[] = [];
   const progressMessages: string[] = [];
   const sshAuthorizationCalls: any[] = [];
@@ -166,7 +171,18 @@ function harness(
               getCatalog: async (callOpts: any) => {
                 catalogCalls.push(callOpts);
                 return {
-                  provider_catalogs: { gcp: { entries: [] } },
+                  provider_catalogs: {
+                    gcp: { entries: [] },
+                    hyperstack: {
+                      entries: [
+                        {
+                          kind: "regions",
+                          scope: "global",
+                          payload: [{ name: "CANADA-1" }, { name: "NORWAY-1" }],
+                        },
+                      ],
+                    },
+                  },
                   defaults: { provider: "gcp" },
                   limits: { max_active_per_account: 3 },
                   funding_modes: [],
@@ -222,9 +238,18 @@ function harness(
                   operating_system: "windows",
                 };
               },
-              createVm: async (opts: any) => {
-                createCalls.push(opts);
-                return { id: "vm-id", name: opts.name, state: "requested" };
+              createVm: async (callOpts: any) => {
+                createCalls.push(callOpts);
+                if (opts.createVmError) throw opts.createVmError;
+                return { id: "vm-id", name: callOpts.name, state: "requested" };
+              },
+              deleteVolume: async (callOpts: any) => {
+                deleteVolumeCalls.push(callOpts);
+                return { id: "vol-id", name: callOpts.id_or_name };
+              },
+              createVolume: async (opts: any) => {
+                createVolumeCalls.push(opts);
+                return { id: "vol-id", name: opts.name, state: "requested" };
               },
               startVm: async (opts: any) => {
                 stateCalls.push({ action: "start", opts });
@@ -289,6 +314,8 @@ function harness(
   });
   return {
     program,
+    createVolumeCalls,
+    deleteVolumeCalls,
     sshCalls,
     rsyncCalls,
     callbackResults,
@@ -544,6 +571,164 @@ describe("vm availability", () => {
   });
 });
 
+describe("vm create with a new /home volume", () => {
+  it("creates the volume, then the VM with it, and leaves a fixed boot disk to the server", async () => {
+    const { program, createCalls, createVolumeCalls } = harness();
+    await program.parseAsync([
+      "node",
+      "cocalc",
+      "vm",
+      "create",
+      "GPU Box",
+      "--provider",
+      "hyperstack",
+      "--region",
+      "CANADA-1",
+      "--machine",
+      "n3-A100x1",
+      "--home-size-gb",
+      "100",
+      "--no-ssh-key",
+    ]);
+    assert.equal(createVolumeCalls.length, 1);
+    assert.deepEqual(
+      {
+        name: createVolumeCalls[0].name,
+        provider: createVolumeCalls[0].provider,
+        region: createVolumeCalls[0].region,
+        size_gb: createVolumeCalls[0].size_gb,
+      },
+      {
+        name: "gpu-box-home",
+        provider: "hyperstack",
+        region: "CANADA-1",
+        size_gb: 100,
+      },
+    );
+    assert.equal(createCalls[0].home_volume, "gpu-box-home");
+    assert.equal(createCalls[0].boot_disk_gb, undefined);
+  });
+
+  it("(control) a GCP VM still gets the default boot disk", async () => {
+    const { program, createCalls, createVolumeCalls } = harness();
+    await program.parseAsync([
+      "node",
+      "cocalc",
+      "vm",
+      "create",
+      "plain",
+      "--no-ssh-key",
+    ]);
+    assert.equal(createVolumeCalls.length, 0);
+    assert.equal(createCalls[0].boot_disk_gb, 20);
+  });
+
+  it("refuses both an existing and a new /home volume", async () => {
+    const { program } = harness();
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "create",
+        "both",
+        "--home-volume",
+        "old",
+        "--home-size-gb",
+        "50",
+      ]),
+      /only one of --home-volume and --home-size-gb/,
+    );
+  });
+
+  it("deletes the new /home volume when the VM is rejected", async () => {
+    const { program, createVolumeCalls, deleteVolumeCalls } = harness({
+      createVmError: new Error(
+        "compute volume is in a different provider location",
+      ),
+    });
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "create",
+        "GPU Box",
+        "--provider",
+        "hyperstack",
+        "--region",
+        "CANADA-1",
+        "--machine",
+        "n3-A100x1",
+        "--home-size-gb",
+        "100",
+        "--no-ssh-key",
+      ]),
+      /different provider location/,
+    );
+    assert.equal(createVolumeCalls.length, 1);
+    assert.deepEqual(
+      deleteVolumeCalls.map((c) => c.id_or_name),
+      ["gpu-box-home"],
+    );
+  });
+
+  it("(control) a rejected VM with an existing volume deletes nothing", async () => {
+    const { program, deleteVolumeCalls } = harness({
+      createVmError: new Error("nope"),
+    });
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "create",
+        "box",
+        "--no-ssh-key",
+      ]),
+      /nope/,
+    );
+    assert.equal(deleteVolumeCalls.length, 0);
+  });
+
+  it("requires --region where the provider has no default, listing regions", async () => {
+    const { program, createCalls } = harness();
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "create",
+        "box",
+        "--provider",
+        "hyperstack",
+        "--machine",
+        "n1-cpu-medium",
+        "--home-size-gb",
+        "50",
+        "--no-ssh-key",
+      ]),
+      /--region is required for Hyperstack; available: CANADA-1, NORWAY-1/,
+    );
+    assert.equal(createCalls.length, 0);
+  });
+
+  it("(control) GCP keeps its default region", async () => {
+    const ctx = { hub: { compute: { getCatalog: async () => ({}) } } };
+    assert.equal(await resolveCliRegion(ctx, "gcp", undefined), "us-central1");
+    assert.equal(
+      await resolveCliRegion(ctx, "hyperstack", "NORWAY-1"),
+      "NORWAY-1",
+    );
+  });
+
+  it("names the volume after the VM, within the volume name rules", () => {
+    assert.equal(homeVolumeNameFor("My GPU Box!"), "my-gpu-box-home");
+    assert.equal(homeVolumeNameFor("123"), "vm-home");
+    assert.match(homeVolumeNameFor("a".repeat(60)), /^[a-z][a-z0-9-]{0,31}$/);
+  });
+});
+
 describe("vm create", () => {
   it("creates an account-owned VM without a project grant", async () => {
     const { program, createCalls } = harness();
@@ -606,6 +791,8 @@ describe("vm create", () => {
       "h200-vm",
       "--provider",
       "nebius",
+      "--region",
+      "eu-north1",
       "--machine",
       "1gpu-16vcpu-200gb",
       "--provider-platform",

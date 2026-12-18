@@ -468,6 +468,27 @@ export async function updateComputeVmProviderObservation(
   return requireFencedResourceUpdate(rows[0]);
 }
 
+/** Record (or with null, clear) a VM's consecutive provision failures. */
+export async function setComputeVmProvisionFailures(
+  id: string,
+  value: Record<string, unknown> | null,
+): Promise<ComputeVmRow | undefined> {
+  const lease = computeWorkLeaseSql(3);
+  const { rows } = await pool().query<ComputeVmRow>(
+    `${lease.cte} UPDATE compute_vms
+        SET metadata=CASE WHEN $2::jsonb IS NULL
+                THEN COALESCE(metadata, '{}'::jsonb) - 'provision_failures'
+                ELSE jsonb_set(COALESCE(metadata, '{}'::jsonb),
+                               '{provision_failures}', $2::jsonb, true)
+              END,
+            updated_at=NOW()
+      WHERE id=$1${lease.clause}
+      RETURNING *`,
+    [id, value, ...lease.values],
+  );
+  return requireFencedResourceUpdate(rows[0]);
+}
+
 export async function updateComputeVm(
   id: string,
   updates: Partial<ComputeVmRow>,
@@ -478,6 +499,7 @@ export async function updateComputeVm(
     "effective_pricing_model",
     "funding_mode",
     "machine_type",
+    "boot_disk_gb",
     "cpu",
     "ram_gb",
     "gpu_type",
@@ -678,6 +700,21 @@ export async function insertComputeInstance(
         : vm.on_demand_hourly_price,
     ],
   );
+}
+
+/** The VM's current instance generation already ended (its instance was
+ * stopped or deleted): a new start must begin a new generation rather than
+ * reuse that row (its times would be the old instance's). */
+export async function computeInstanceGenerationEnded(
+  vm: Pick<ComputeVmRow, "id" | "instance_generation">,
+): Promise<boolean> {
+  const { rows } = await pool().query(
+    `SELECT 1 FROM compute_vm_instances
+      WHERE vm_id=$1 AND generation=$2
+        AND (stopped_at IS NOT NULL OR deleted_at IS NOT NULL)`,
+    [vm.id, vm.instance_generation],
+  );
+  return rows.length > 0;
 }
 
 export async function listCurrentComputeInstanceTimings(vmIds: string[]) {
