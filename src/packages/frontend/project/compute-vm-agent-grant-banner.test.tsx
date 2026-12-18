@@ -204,8 +204,36 @@ describe("ComputeVmAgentGrantBanner", () => {
       <ComputeVmAgentGrantBanner projectId="project-1" />,
     );
     expect(
-      await screen.findByText(/also deletes its \/home in cloud storage/),
+      await screen.findByText(
+        /also deletes its cloud drive \(\/home\), permanently/,
+      ),
     ).not.toBeNull();
+    unmount();
+  });
+
+  it("an old Keep request says it will be refused (Keep was removed)", async () => {
+    listAgentGrants.mockResolvedValue([
+      {
+        grant_id: "grant-3",
+        metadata: {
+          pending_request: {
+            action: "destructive",
+            operation: "delete-vm",
+            operation_id: "d".repeat(64),
+            request_revision: "rev-d",
+            vm_id: "12345678-abcd",
+            cloud_home: "keep",
+          },
+        },
+      },
+    ]);
+    const { unmount } = render(
+      <ComputeVmAgentGrantBanner projectId="project-1" />,
+    );
+    expect(
+      await screen.findByText(/Keep was removed, this request will be refused/),
+    ).not.toBeNull();
+    expect(screen.queryByText(/keeps its \/home/)).toBeNull();
     unmount();
   });
 });

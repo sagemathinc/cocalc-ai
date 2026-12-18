@@ -35,9 +35,9 @@ function pendingGrantDetails(grant: ComputeAgentGrant): string {
     request.operation ?? request.action,
     request.vm_id ? `VM ${`${request.vm_id}`.slice(0, 8)}` : undefined,
     request.cloud_home === "delete"
-      ? "also deletes its /home in cloud storage"
+      ? "also deletes its cloud drive (/home), permanently"
       : request.cloud_home === "keep"
-        ? "keeps its /home in cloud storage"
+        ? "keep its cloud drive: Keep was removed, this request will be refused"
         : undefined,
     request.provider,
     request.machine_class,

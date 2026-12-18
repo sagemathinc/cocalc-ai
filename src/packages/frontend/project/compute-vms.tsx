@@ -2062,7 +2062,7 @@ export function VmCreateModal({
                 {(homeVolumeExpected || cloudHomeAvailable) &&
                   !homeVolumeRequired &&
                   (cloudHomeAvailable
-                    ? " (or, without a volume, keep /home in cloud storage)"
+                    ? " (or, without a volume, put /home on the cloud drive)"
                     : " (recommended: without it, /home is erased every time the VM stops)")}
               </Checkbox>
             </Form.Item>
