@@ -3878,6 +3878,12 @@ export interface ComputeOwnerResourcesRequest {
   kind: "vm" | "volume" | "cloud_volume";
   project_id?: string;
   include_deleted?: boolean;
+  /** cloud_volume only: just this volume */
+  id?: string;
+  /** cloud_volume only: the page after this cursor (see listCloudVolumes) */
+  after?: string;
+  /** cloud_volume only: at most this many (500 at most) */
+  limit?: number;
 }
 export interface ComputeProjectResourcesRequest {
   project_id: string;

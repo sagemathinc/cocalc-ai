@@ -720,6 +720,52 @@ export function resolveCloudVolume(
   );
 }
 
+/** One page of listCloudVolumes is at most this many. */
+const CLOUD_VOLUME_PAGE = 500;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+type CloudVolumeLister = {
+  listCloudVolumes: (opts: {
+    id?: string;
+    after?: string;
+    limit?: number;
+  }) => Promise<ComputeCloudVolume[]>;
+};
+
+/** Every page of the caller's cloud /home volumes without a live VM (kept
+ * volumes never expire, so the list can be long). */
+export async function listAllCloudVolumes(
+  compute: CloudVolumeLister,
+): Promise<ComputeCloudVolume[]> {
+  const all: ComputeCloudVolume[] = [];
+  let after: string | undefined;
+  for (;;) {
+    const page = await compute.listCloudVolumes(after ? { after } : {});
+    all.push(...page);
+    const last = page[page.length - 1];
+    if (page.length < CLOUD_VOLUME_PAGE || !last?.cursor) return all;
+    after = last.cursor;
+  }
+}
+
+/** A volume by its full id (looked up directly) or an unambiguous prefix
+ * of at least 8 characters (searched in every page). */
+export async function findCloudVolume(
+  compute: CloudVolumeLister,
+  id: string,
+): Promise<ComputeCloudVolume> {
+  const wanted = `${id ?? ""}`.trim().toLowerCase();
+  if (UUID_RE.test(wanted)) {
+    const volume = (await compute.listCloudVolumes({ id: wanted })).find(
+      (v) => v.id === wanted,
+    );
+    if (volume) return volume;
+    throw Error(`cloud volume '${id}' not found (see vm volume cloud list)`);
+  }
+  return resolveCloudVolume(await listAllCloudVolumes(compute), id);
+}
+
 export function cloudVolumeListSummary(rows: ComputeCloudVolume[]) {
   return rows.map((v) => ({
     id: v.id,
@@ -733,7 +779,7 @@ export function cloudVolumeListSummary(rows: ComputeCloudVolume[]) {
     vm: v.vm_name ?? v.vm_id ?? null,
     last_saved: v.last_save_at ?? null,
     detached: v.detached_at ?? null,
-    // a kept volume is deleted after this unless renewed
+    // legacy: kept volumes no longer expire (always null; see docs: Deletion)
     expires: v.state === "deleting" ? null : (v.expires_at ?? null),
     renew_days: v.state === "deleting" ? null : (v.renew_days ?? null),
     bay: v.owning_bay_id,
@@ -1925,7 +1971,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       await withContext(command, "vm volume cloud list", async (ctx) => {
         requireAccountAuth(ctx, "vm volume cloud list");
         return cloudVolumeListSummary(
-          await ctx.hub.compute.listCloudVolumes({}),
+          await listAllCloudVolumes(ctx.hub.compute),
         );
       });
     });
@@ -1939,21 +1985,26 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       const idempotencyKey = randomUUID();
       await withContext(command, "vm volume cloud renew", async (ctx) => {
         requireAccountAuth(ctx, "vm volume cloud renew");
-        const volume = resolveCloudVolume(
-          await ctx.hub.compute.listCloudVolumes({}),
-          id,
-        );
+        const volume = await findCloudVolume(ctx.hub.compute, id);
         if (volume.state !== "kept") {
           throw Error(
             "this cloud volume is being deleted: it can't be renewed",
           );
         }
-        return cloudVolumeListSummary(
+        const renewed = (
           await ctx.hub.compute.renewCloudVolume({
             id: volume.id,
             idempotency_key: idempotencyKey,
-          }),
+          })
         ).filter((v) => v.id === volume.id);
+        // (the returned list is the first page: look it up if not in it)
+        return cloudVolumeListSummary(
+          renewed.length
+            ? renewed
+            : (
+                await ctx.hub.compute.listCloudVolumes({ id: volume.id })
+              ).filter((v) => v.id === volume.id),
+        );
       });
     });
 
@@ -1970,10 +2021,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         if (`${opts.confirm ?? ""}`.trim() !== `${id}`.trim()) {
           throw Error("--confirm must repeat the volume id exactly");
         }
-        const volume = resolveCloudVolume(
-          await ctx.hub.compute.listCloudVolumes({}),
-          id,
-        );
+        const volume = await findCloudVolume(ctx.hub.compute, id);
         return cloudVolumeListSummary(
           await ctx.hub.compute.deleteCloudVolume({
             id: volume.id,

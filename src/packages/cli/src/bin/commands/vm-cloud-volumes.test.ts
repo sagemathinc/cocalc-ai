@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { Command } from "commander";
-import { registerVmCommand } from "./vm";
+import { findCloudVolume, listAllCloudVolumes, registerVmCommand } from "./vm";
 
 const ID = "44444444-4444-4444-8444-444444444444";
 const kept = {
@@ -224,4 +224,40 @@ it("project credentials can't list or delete account volumes", async () => {
   );
   await assert.rejects(h.run("volume", "cloud", "renew", ID), /account/i);
   assert.equal(h.calls.length, 0);
+});
+
+it("reads every page of kept volumes, and looks a full id up directly", async () => {
+  const many = Array.from({ length: 501 }, (_, i) => ({
+    ...kept,
+    id: `00000000-0000-4000-8000-${`${i}`.padStart(12, "0")}`,
+    cursor: `2026-12-17T10:00:00.000000|${i}`,
+  }));
+  const asked: any[] = [];
+  const compute = {
+    listCloudVolumes: async (opts: any) => {
+      asked.push(opts);
+      if (opts.id) return many.filter((v) => v.id === opts.id);
+      if (!opts.after) return many.slice(0, 500);
+      return many.slice(500);
+    },
+  };
+  const all = await listAllCloudVolumes(compute as any);
+  assert.equal(all.length, 501);
+  assert.deepEqual(asked, [{}, { after: many[499].cursor }]);
+  asked.length = 0;
+  // the last one, not in the first page, by its full id: one direct lookup
+  const last = await findCloudVolume(compute as any, many[500].id);
+  assert.equal(last.id, many[500].id);
+  assert.deepEqual(asked, [{ id: many[500].id }]);
+  await assert.rejects(
+    findCloudVolume(compute as any, "99999999-9999-4999-8999-999999999999"),
+    /not found/,
+  );
+  // a prefix: searched in every page
+  asked.length = 0;
+  const byPrefix = await findCloudVolume(
+    compute as any,
+    "00000000-0000-4000-8000-000000000500",
+  );
+  assert.equal(byPrefix.id, many[500].id);
 });

@@ -3559,14 +3559,20 @@ async function stopVmDiscardUnsavedLocal(opts: {
  * lists every bay's (each bay reports the volumes it owns). */
 export async function listCloudVolumes(opts: {
   account_id?: string;
+  id?: string;
+  after?: string;
+  limit?: number;
 }): Promise<ComputeCloudVolume[]> {
   const accountId = requireAccount(opts.account_id);
+  if (opts.id != null && !isValidUUID(opts.id))
+    throw new Error("invalid cloud volume id");
+  const page = { id: opts.id, after: opts.after, limit: opts.limit };
   if (routeComputeOwnerRead()) {
-    return (await listComputeOwnerCloudVolumes(accountId)).map(
+    return (await listComputeOwnerCloudVolumes(accountId, page)).map(
       ({ owner_account_id: _owner, ...v }) => v,
     );
   }
-  return (await listOwnerCloudVolumes(accountId)).map((v) => ({
+  return (await listOwnerCloudVolumes(accountId, page)).map((v) => ({
     id: v.id,
     role: v.role,
     state: v.state,
@@ -3580,6 +3586,7 @@ export async function listCloudVolumes(opts: {
     cleanup_waiting: v.state === "deleting" && !!v.cleanup_error,
     expires_at: v.expires_at,
     renew_days: v.renew_days,
+    cursor: v.cursor,
   }));
 }
 
@@ -3622,10 +3629,9 @@ export async function deleteCloudVolume(opts: {
   return await listCloudVolumes({ account_id: accountId });
 }
 
-/** Renew a kept cloud /home volume: owner only, fresh auth. Its expiry
- * moves to the full period from now (180 days if the owner chose Keep, 30
- * if the system deleted the VM), never earlier. Audited. Runs at the
- * volume's owning bay. */
+/** Legacy: "renew" a kept cloud /home volume (owner only, fresh auth).
+ * Kept volumes no longer expire (see docs: Deletion); this only clears an
+ * expiry set before that. Audited. Runs at the volume's owning bay. */
 export async function renewCloudVolume(opts: {
   account_id?: string;
   browser_id?: string;

@@ -2,6 +2,10 @@
  * This file is part of CoCalc: Copyright (c) 2026 Sagemath, Inc.
  * License: MS-RSL - see LICENSE.md for details
  */
+import {
+  OWNER_CLOUD_VOLUME_PAGE_MAX,
+  parseOwnerCloudVolumeCursor,
+} from "@cocalc/server/compute/cloud-home/deletion";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import type { ComputeVolume, ComputeVm } from "@cocalc/conat/hub/api/compute";
@@ -45,11 +49,24 @@ export async function computeOwnerResourcesOnBay(
   const bay = getConfiguredBayId();
   if (request.kind === "cloud_volume") {
     const account_id = request.account_id;
+    if (request.id != null) fundingId(request.id, "Resource");
+    if (
+      request.limit != null &&
+      !(Number.isSafeInteger(request.limit) && request.limit >= 1)
+    )
+      throw Error("Invalid compute resource page size.");
     return localRead.run(true, async () => {
       const api = await import("@cocalc/server/conat/api/compute");
       return {
         kind: "cloud_volume",
-        resources: (await api.listCloudVolumes({ account_id }))
+        resources: (
+          await api.listCloudVolumes({
+            account_id,
+            id: request.id,
+            after: request.after,
+            limit: request.limit,
+          })
+        )
           .filter((v) => v.owning_bay_id === bay)
           .map((v) => ({ ...v, owner_account_id: account_id })),
       };
@@ -159,13 +176,27 @@ async function computeResourceBays(): Promise<string[]> {
  * none); a contradictory answer, or this bay's own failure, throws. */
 export async function listComputeOwnerCloudVolumesByBay(
   account_id: string,
+  page: { id?: string; after?: string; limit?: number } = {},
 ): Promise<{
   volumes: ComputeOwnerCloudVolume[];
   unavailable: { bay_id: string; error: string }[];
 }> {
   fundingId(account_id, "Account");
   const local = getConfiguredBayId();
-  const request = { account_id, kind: "cloud_volume" as const };
+  const limit = Math.max(
+    1,
+    Math.min(
+      OWNER_CLOUD_VOLUME_PAGE_MAX,
+      page.limit ?? OWNER_CLOUD_VOLUME_PAGE_MAX,
+    ),
+  );
+  const request = {
+    account_id,
+    kind: "cloud_volume" as const,
+    ...(page.id != null ? { id: page.id } : {}),
+    ...(page.after != null ? { after: page.after } : {}),
+    limit,
+  };
   const seen = new Set<string>();
   const unavailable: { bay_id: string; error: string }[] = [];
   const responses = await mapParallelLimit(
@@ -192,7 +223,7 @@ export async function listComputeOwnerCloudVolumesByBay(
       if (
         response.kind !== "cloud_volume" ||
         !Array.isArray(response.resources) ||
-        response.resources.length > 2000
+        response.resources.length > limit
       )
         throw Error(
           "Invalid or oversized compute resource response; refresh and retry.",
@@ -213,15 +244,23 @@ export async function listComputeOwnerCloudVolumesByBay(
     },
     4,
   );
-  // newest first, as one bay lists them
-  const time = (v: ComputeOwnerCloudVolume) => {
-    const t = v.detached_at ?? v.delete_requested_at ?? v.created_at;
-    return t ? new Date(t).valueOf() || 0 : 0;
-  };
+  // one page across bays: each bay's next page after the cursor, merged in
+  // the list's order (sort time newest first, then id) and cut to the limit
+  const key = (v: ComputeOwnerCloudVolume) =>
+    parseOwnerCloudVolumeCursor(`${v.cursor ?? ""}`);
   return {
     volumes: responses
       .flat()
-      .sort((a, b) => time(b) - time(a) || a.id.localeCompare(b.id)),
+      .sort((a, b) => {
+        const ka = key(a);
+        const kb = key(b);
+        return ka.at < kb.at
+          ? 1
+          : ka.at > kb.at
+            ? -1
+            : ka.id.localeCompare(kb.id);
+      })
+      .slice(0, limit),
     unavailable: unavailable.sort((a, b) => a.bay_id.localeCompare(b.bay_id)),
   };
 }
@@ -230,9 +269,12 @@ export async function listComputeOwnerCloudVolumesByBay(
  * can't be reached throws (never turned into an empty list). */
 export async function listComputeOwnerCloudVolumes(
   account_id: string,
+  page: { id?: string; after?: string; limit?: number } = {},
 ): Promise<ComputeOwnerCloudVolume[]> {
-  const { volumes, unavailable } =
-    await listComputeOwnerCloudVolumesByBay(account_id);
+  const { volumes, unavailable } = await listComputeOwnerCloudVolumesByBay(
+    account_id,
+    page,
+  );
   if (unavailable.length) throw Error(unavailable[0].error);
   return volumes;
 }

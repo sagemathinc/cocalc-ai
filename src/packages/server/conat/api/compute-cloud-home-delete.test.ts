@@ -234,7 +234,8 @@ describe("the owner's kept cloud /home volumes", () => {
   it("lists only safe fields", async () => {
     mockListOwner.mockResolvedValueOnce([kept]);
     const [listed] = await listCloudVolumes({ account_id: ACCOUNT });
-    expect(mockListOwner).toHaveBeenCalledWith(ACCOUNT);
+    // one page (no cursor: the first), all fields safe
+    expect(mockListOwner).toHaveBeenCalledWith(ACCOUNT, {});
     expect(listed).toEqual({
       id: VOLUME,
       role: "home",
@@ -250,6 +251,25 @@ describe("the owner's kept cloud /home volumes", () => {
       expires_at: kept.expires_at,
       renew_days: 180,
     });
+  });
+
+  it("passes the page and a lookup by id on, and refuses an invalid id", async () => {
+    mockListOwner.mockResolvedValueOnce([]);
+    await listCloudVolumes({
+      account_id: ACCOUNT,
+      after: "2026-12-01T00:00:00.000000|" + VOLUME,
+      limit: 10,
+    });
+    expect(mockListOwner).toHaveBeenLastCalledWith(ACCOUNT, {
+      after: "2026-12-01T00:00:00.000000|" + VOLUME,
+      limit: 10,
+    });
+    mockListOwner.mockResolvedValueOnce([]);
+    await listCloudVolumes({ account_id: ACCOUNT, id: VOLUME });
+    expect(mockListOwner).toHaveBeenLastCalledWith(ACCOUNT, { id: VOLUME });
+    await expect(
+      listCloudVolumes({ account_id: ACCOUNT, id: "not-a-uuid" }),
+    ).rejects.toThrow(/invalid cloud volume id/);
   });
 
   it("renewing one needs fresh auth, is the owner's only, and returns the new list", async () => {

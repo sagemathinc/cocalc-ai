@@ -3,8 +3,8 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// Kept cloud /home volumes are never deleted automatically (William, Dec 18
-// 2026: like a provider disk, deleted with its VM or never). They stay, and
+// Kept cloud /home volumes are never deleted automatically (see docs:
+// Deletion; like a provider disk, deleted with its VM or never). They stay, and
 // are billed as storage, until their owner deletes them. An expiry set
 // before this changed is cleared, and nothing is deleted for it.
 
