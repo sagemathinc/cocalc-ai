@@ -32,6 +32,8 @@ export interface ComputeAgentGrantRequest {
   total_authorized_usd?: number;
   ttl_minutes?: number;
   /** deleting a cloud /home VM: what happens to its /home */
+  /** "keep" was removed (Dec 2026): a request with it is refused before
+   * any authorization; kept in the type so old pending requests parse. */
   cloud_home?: "delete" | "keep";
 }
 export interface ComputeAgentGrantAuthorization {
