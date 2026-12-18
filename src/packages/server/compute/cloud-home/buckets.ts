@@ -100,9 +100,12 @@ export function lockRuleProblems(
   rules: readonly R2LockRule[] | undefined,
 ): string[] {
   const all = rules ?? [];
+  // (anything not explicitly disabled may be in force: counted; and the one
+  //  rule must say it is enabled, exactly true)
   const enabled = all.filter((r) => r.enabled !== false);
   const ok =
     enabled.length === 1 &&
+    enabled[0].enabled === true &&
     enabled[0].prefix === VMHOME_LOCK_PREFIX &&
     enabled[0].condition?.type === "Age" &&
     (enabled[0].condition as { maxAgeSeconds?: number }).maxAgeSeconds ===
@@ -677,10 +680,33 @@ export function parentKeyScope(
 ): { problems: string[]; missing: string[] } {
   const problems: string[] = [];
   const granted = new Set<string>();
+  const denied = new Set<string>();
+  const prefix = `${R2_BUCKET_RESOURCE}${accountId}_`;
+  // A deny (or any policy that isn't a plain allow) makes the effective
+  // scope something other than "exactly the buckets": never verified. The
+  // vmhome buckets it may cover (named, a wildcard or the account) count as
+  // not reached.
+  for (const policy of policies) {
+    if (policy.effect === "allow") continue;
+    const resources = Object.keys(policy.resources ?? {});
+    problems.push(
+      `the parent key has a ${policy.effect || "non-allow"} policy (${resources.join(", ") || "no resources"}): its scope isn't exactly the cloud /home buckets`,
+    );
+    for (const resource of resources) {
+      for (const bucket of buckets) {
+        if (
+          resource === `${prefix}default_${bucket}` ||
+          resource.includes("*") ||
+          !resource.startsWith(R2_BUCKET_RESOURCE)
+        ) {
+          denied.add(bucket);
+        }
+      }
+    }
+  }
   for (const policy of policies) {
     if (policy.effect !== "allow") continue;
     for (const resource of Object.keys(policy.resources ?? {})) {
-      const prefix = `${R2_BUCKET_RESOURCE}${accountId}_`;
       if (!resource.startsWith(prefix) || resource.includes("*")) {
         problems.push(`the parent key is also allowed ${resource}`);
         continue;
@@ -703,7 +729,7 @@ export function parentKeyScope(
       granted.add(bucket);
     }
   }
-  const missing = buckets.filter((b) => !granted.has(b));
+  const missing = buckets.filter((b) => !granted.has(b) || denied.has(b));
   if (missing.length) {
     problems.push(
       `the parent key isn't allowed ${missing.join(", ")}: volumes there can't be saved`,
@@ -857,8 +883,14 @@ export function bucketEvents(
   const events: VmHomeBucketEvent[] = [];
   for (const status of next) {
     if (!status.bucket) continue;
+    // (the same bucket checked in the same Cloudflare account: a result
+    //  from another account, or from a cache that recorded none, is not a
+    //  prior verification of this one)
     const before = previous.find(
-      (p) => p.region === status.region && p.bucket === status.bucket,
+      (p) =>
+        p.region === status.region &&
+        p.bucket === status.bucket &&
+        p.account_id === status.account_id,
     );
     const was = before
       ? bucketUsable(before)
@@ -916,6 +948,7 @@ export async function recordBucketEvents(
         e.action === "cloud_home_bucket_unusable" ? "failure" : "success",
         JSON.stringify({
           bucket: s.bucket,
+          account_id: s.account_id ?? null,
           region_requested: s.region,
           location_reported: s.location ?? null,
           // what R2 reports, not assumed (null: R2 reported none)

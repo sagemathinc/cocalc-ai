@@ -304,7 +304,7 @@ export async function cloudHomeHealth(
     if (!(await deps.provisioning())) {
       if (level === "healthy") level = "warning";
       details.push(
-        "Bucket provisioning is off (Managed VM /home: provision storage buckets): the buckets aren't checked, so no new volume is placed.",
+        "Bucket provisioning is off (Managed VM /home: provision storage buckets): the buckets aren't re-checked. A region's last result counts until it is 26 hours old; after that no new volume goes there.",
       );
     }
     if (scope && "error" in scope) {
@@ -362,9 +362,13 @@ export async function cloudHomeHealth(
         ? check.ok
           ? "Cloud /home storage needs attention: a bucket or the parent key isn't as required."
           : "Cloud /home saves and restores will fail: the hub can't run its sb-cloud."
-        : level === "warning"
-          ? "Cloud /home works, but is not ready for real users."
-          : "Cloud /home: the hub runs its sb-cloud and retention is on.";
+        : !newVmsAllowed
+          ? buckets.usable === 0
+            ? "New cloud /home VMs are refused: no region's storage is usable right now."
+            : "New cloud /home VMs are refused (see below)."
+          : level === "warning"
+            ? "Cloud /home works, but is not ready for real users."
+            : "Cloud /home: the hub runs its sb-cloud and retention is on.";
     return {
       level,
       summary,

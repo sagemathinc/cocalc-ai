@@ -260,6 +260,20 @@ describe("the per-region buckets", () => {
     );
   });
 
+  test("the summary says so when no region admits new VMs", async () => {
+    const h = await cloudHomeHealth(deps({ buckets: [] }));
+    expect(h.newVmsAllowed).toBe(false);
+    expect(h.summary).toBe(
+      "New cloud /home VMs are refused: no region's storage is usable right now.",
+    );
+    // provisioning off with a warm cache: said truthfully, still admitting
+    const warm = await cloudHomeHealth(deps({ provisioning: false }));
+    expect(warm.newVmsAllowed).toBe(true);
+    expect(warm.details.join("\n")).toMatch(
+      /aren't re-checked\. A region's last result counts until it is 26 hours old/,
+    );
+  });
+
   test("no verified region: new VMs are refused", async () => {
     const d = deps({ buckets: [] });
     const h = await cloudHomeHealth(d);
