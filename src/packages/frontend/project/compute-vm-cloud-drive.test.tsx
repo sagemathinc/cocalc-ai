@@ -71,15 +71,14 @@ describe("the cloud drive is not a backup", () => {
     expect(dialog).not.toHaveTextContent(/7 days|storage lock/);
     // (review M1 / vanta MUST-1: what the user can rely on, nothing more)
     expect(dialog).toHaveTextContent(
-      "Deleting the drive is permanent: you lose access immediately.",
+      "Deleting the drive is permanent and can't be undone: you lose access immediately.",
     );
     expect(dialog).not.toHaveTextContent(
       /can't be read or recovered|also not by CoCalc/,
     );
-    // (William, Dec 18 2026: a kept drive is meant to attach to a new VM;
-    //  the text must not say it can't)
-    expect(dialog).not.toHaveTextContent(/can't be attached/);
-    expect(dialog).toHaveTextContent("Copy what you need before deleting.");
+    // (William, Dec 18 2026: no Keep for cloud drives; stop to keep /home)
+    expect(dialog).not.toHaveTextContent(/can't be attached|Keep \/home/);
+    expect(dialog).toHaveTextContent("stop the VM instead of deleting it");
     await userEvent.click(screen.getByRole("button", { name: /Details/ }));
     expect(mockOpenProjectDocs).toHaveBeenCalledWith({
       projectId: "p1",

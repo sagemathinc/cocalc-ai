@@ -440,36 +440,7 @@ describe("Save /home now", () => {
     expect(screen.queryByRole("menuitem", { name: /Save \/home/ })).toBeNull();
   });
 
-  it("deleting a cloud /home VM asks about /home; keeping it is sent", async () => {
-    mockVms[0] = cloudHome({ state: "stopped", desired_state: "stopped" });
-    render(<ProjectComputeVms />);
-    const user = await openManage("hs-vm");
-    await user.click(screen.getByRole("menuitem", { name: /Delete VM/ }));
-    const dialog = await screen.findByRole("dialog", {
-      name: "Delete hs-vm?",
-    });
-    expect(
-      within(dialog).getByRole("radio", { name: /Delete \/home/ }),
-    ).toBeChecked();
-    await user.click(
-      within(dialog).getByRole("radio", { name: /Keep \/home/ }),
-    );
-    await user.click(within(dialog).getByRole("button", { name: "Delete VM" }));
-    expect(mockDeleteVm).toHaveBeenCalledTimes(1);
-    expect(mockDeleteVm.mock.calls[0][0]).toEqual({
-      id_or_name: "hs-vm-id",
-      idempotency_key: expect.any(String),
-      browser_id: "browser-1",
-      cloud_home: "keep",
-    });
-    expect(
-      await screen.findByText(
-        "VM 'hs-vm' is being deleted; its /home is kept under Kept /home data.",
-      ),
-    ).toBeInTheDocument();
-  });
-
-  it("deleting a cloud /home VM with the default sends cloud_home: delete explicitly", async () => {
+  it("deleting a cloud-drive VM says it deletes the drive, offers no Keep, and sends cloud_home: delete explicitly", async () => {
     mockVms[0] = cloudHome({ state: "stopped", desired_state: "stopped" });
     render(<ProjectComputeVms />);
     const user = await openManage("hs-vm");
@@ -478,7 +449,13 @@ describe("Save /home now", () => {
       name: "Delete hs-vm?",
     });
     expect(dialog).not.toHaveTextContent(/recommended/i);
-    await user.click(within(dialog).getByRole("button", { name: "Delete VM" }));
+    expect(dialog).toHaveTextContent(
+      "Deleting this VM also deletes its cloud drive (/home).",
+    );
+    expect(within(dialog).queryByRole("radio")).toBeNull();
+    await user.click(
+      within(dialog).getByRole("button", { name: "Delete VM and drive" }),
+    );
     expect(mockDeleteVm).toHaveBeenCalledTimes(1);
     expect(mockDeleteVm.mock.calls[0][0]).toEqual({
       id_or_name: "hs-vm-id",
@@ -487,7 +464,9 @@ describe("Save /home now", () => {
       cloud_home: "delete",
     });
     expect(
-      await screen.findByText("VM 'hs-vm' is being deleted, with its /home."),
+      await screen.findByText(
+        "VM 'hs-vm' is being deleted, with its cloud drive (/home).",
+      ),
     ).toBeInTheDocument();
   });
 });

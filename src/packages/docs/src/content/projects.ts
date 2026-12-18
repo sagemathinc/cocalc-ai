@@ -574,14 +574,15 @@ the VM stops. Keep your own copy of anything you can't lose.
 
 ## Deleting
 
-When you delete a VM, you choose what happens to its drive:
+Deleting a VM deletes its drive. This is permanent and can't be undone: you
+lose access immediately. CoCalc removes the drive's key from the live database
+and cleans up the stored data afterward; no time is promised for that cleanup.
+To keep \`/home/user\`, stop the VM instead: a stopped VM keeps its drive and can
+start again on any machine, provider or region. Copy what you need before
+deleting.
 
-- **Delete /home:** deleting the drive is permanent. You lose access
-  immediately. CoCalc removes its key from the live database and cleans up the
-  stored data afterward; no time is promised for that cleanup.
-- **Keep /home:** the drive stays under **Kept /home data** on the VMs page,
-  billed as storage, until you delete it there. It is never deleted
-  automatically. Copy what you need before deleting.
+A drive kept with an earlier version of CoCalc stays under **Kept /home data** on
+the VMs page until you delete it there.
 
 ## Back up your data
 

@@ -4465,36 +4465,41 @@ async function setVmPricingModelLocal(opts: {
   return publicVm(next);
 }
 
+/** A request to keep a cloud drive when its VM is deleted (an old client,
+ * CLI or approval): refused before anything changes. */
+export const CLOUD_HOME_KEEP_REMOVED =
+  "Keep /home was removed: deleting a VM with a cloud drive deletes the drive. To keep /home, stop the VM instead (a stopped VM keeps its drive). Nothing was changed.";
+
 async function deleteVmLocal(opts: {
   account_id?: string;
   browser_id?: string;
   session_hash?: string;
   id_or_name: string;
   idempotency_key: string;
-  /** a cloud /home VM's /home: deleted or kept (required from the owner;
-   * an agent's omitted value keeps it) */
+  /** a cloud-drive VM's /home: "delete", required (deleting the VM always
+   * deletes its drive; "keep" was removed, William Dec 18 2026) */
   cloud_home?: CloudHomeOnVmDelete;
   agent_auth?: ComputeAgentAuth;
 }) {
-  if (
-    opts.cloud_home != null &&
-    opts.cloud_home !== "delete" &&
-    opts.cloud_home !== "keep"
-  ) {
-    throw new Error("cloud_home must be 'delete' or 'keep'");
+  if (opts.cloud_home === "keep") {
+    // (an old client, CLI or approval: never reinterpreted as a delete)
+    throw Object.assign(new Error(CLOUD_HOME_KEEP_REMOVED), { code: 400 });
+  }
+  if (opts.cloud_home != null && opts.cloud_home !== "delete") {
+    throw new Error("cloud_home must be 'delete'");
   }
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
-  // what happens to a cloud /home VM's /home is never assumed for the
-  // owner; an agent that doesn't say keeps it (deleting it is the owner's
-  // explicit choice, shown in the grant request)
+  // deleting a cloud-drive VM deletes its drive: never assumed, from the
+  // owner or an agent alike; the request must say cloud_home: "delete"
+  // (and an agent's approval names it), before anything changes
   const cloudHome: CloudHomeOnVmDelete | undefined = cloudHomeEnabled(vm)
-    ? (opts.cloud_home ?? (opts.agent_auth ? "keep" : undefined))
+    ? opts.cloud_home
     : undefined;
-  if (cloudHomeEnabled(vm) && !cloudHome) {
+  if (cloudHomeEnabled(vm) && cloudHome !== "delete") {
     throw new Error(
-      `compute VM '${vm.name}' keeps /home in cloud storage: say whether to delete or keep it (cloud_home: 'delete' or 'keep')`,
+      `compute VM '${vm.name}' has a cloud drive (/home): deleting the VM deletes the drive, permanently. To confirm, say cloud_home: 'delete'. To keep /home, stop the VM instead.`,
     );
   }
   await authorizeComputeMutation({

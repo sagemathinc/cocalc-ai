@@ -73,6 +73,7 @@ jest.mock("@cocalc/server/compute/cloud-home/deletion", () => ({
 }));
 
 import {
+  CLOUD_HOME_KEEP_REMOVED,
   deleteCloudVolume,
   deleteVm,
   listCloudVolumes,
@@ -122,9 +123,9 @@ const del = (overrides: any = {}) => ({
 });
 
 describe("compute.deleteVm of a cloud /home VM", () => {
-  it("the owner must say what happens to /home: nothing is assumed", async () => {
+  it("deleting the drive is never assumed: an omitted choice is refused, from the owner or an agent", async () => {
     await expect(deleteVm(del())).rejects.toThrow(
-      /keeps \/home in cloud storage: say whether to delete or keep it/,
+      /has a cloud drive \(\/home\): deleting the VM deletes the drive, permanently\. To confirm, say cloud_home: 'delete'/,
     );
     expect(mockRecordVmDeletion).not.toHaveBeenCalled();
     expect(work).toEqual([]);
@@ -149,16 +150,27 @@ describe("compute.deleteVm of a cloud /home VM", () => {
     expect(event?.[11]).toEqual({ cloud_home: "delete" });
   });
 
-  it("keeps /home when asked", async () => {
-    await deleteVm(del({ cloud_home: "keep" }));
-    expect(mockRecordVmDeletion.mock.calls[0][0].cloud_home).toBe("keep");
-    const event = events.find((e) => e.includes("delete"));
-    expect(event?.[11]).toEqual({ cloud_home: "keep" });
+  it("Keep was removed: an old client's, CLI's or approval's keep is refused before anything changes, never turned into a delete", async () => {
+    await expect(deleteVm(del({ cloud_home: "keep" }))).rejects.toThrow(
+      CLOUD_HOME_KEEP_REMOVED,
+    );
+    expect(mockFreshAuth).not.toHaveBeenCalled();
+    expect(mockRecordVmDeletion).not.toHaveBeenCalled();
+    expect(vmUpdates).toEqual([]);
+    expect(work).toEqual([]);
+    expect(events).toEqual([]);
+    // (the same idempotency key, retried with keep after a delete, too)
+    await deleteVm(del({ cloud_home: "delete" }));
+    mockRecordVmDeletion.mockClear();
+    await expect(deleteVm(del({ cloud_home: "keep" }))).rejects.toThrow(
+      CLOUD_HOME_KEEP_REMOVED,
+    );
+    expect(mockRecordVmDeletion).not.toHaveBeenCalled();
   });
 
   it("refuses an unknown choice before anything happens", async () => {
     await expect(deleteVm(del({ cloud_home: "maybe" }))).rejects.toThrow(
-      /'delete' or 'keep'/,
+      /cloud_home must be 'delete'/,
     );
     expect(mockRecordVmDeletion).not.toHaveBeenCalled();
     expect(work).toEqual([]);
@@ -170,13 +182,13 @@ describe("compute.deleteVm of a cloud /home VM", () => {
       shredded: [],
       replay: true,
     });
-    await deleteVm(del({ cloud_home: "keep" }));
+    await deleteVm(del({ cloud_home: "delete" }));
     expect(events.find((e) => e.includes("delete"))).toBeUndefined();
     // (the deletion's work is idempotent: queued again only if missing)
     expect(work[0]).toEqual(expect.arrayContaining([VM_ID, "delete"]));
   });
 
-  it("a different decision than the first is refused", async () => {
+  it("a delete of a VM whose Keep was recorded before the removal is refused (the recorded Keep stands)", async () => {
     mockRecordVmDeletion.mockRejectedValueOnce(
       Object.assign(new Error("already being deleted with its /home kept"), {
         code: 409,
@@ -206,10 +218,10 @@ describe("compute.deleteVm of a cloud /home VM", () => {
 
   it("passes the choice on to the VM's owning bay", async () => {
     mockRoute.mockClear();
-    await deleteVm(del({ cloud_home: "keep" }));
+    await deleteVm(del({ cloud_home: "delete" }));
     expect(mockRoute).toHaveBeenCalledWith(
       "deleteVm",
-      del({ cloud_home: "keep" }),
+      del({ cloud_home: "delete" }),
     );
   });
 });

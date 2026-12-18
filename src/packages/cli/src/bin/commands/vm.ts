@@ -400,13 +400,13 @@ export async function saveCloudHomeAndWait({
   );
 }
 
-/** `vm delete`'s cloud /home decision: for a cloud /home VM exactly one of
- * --delete-home (with --confirm repeating its name or id) or --keep-home;
- * for any other VM neither (there is no cloud /home to decide about). */
+/** `vm delete`'s cloud /home decision: a cloud-drive VM needs --delete-home
+ * with --confirm repeating its name or id (deleting the VM deletes its
+ * drive; --keep-home was removed and is refused); any other VM neither. */
 export function vmDeleteCloudHomeChoice(
   vm: any,
   opts: { deleteHome?: boolean; keepHome?: boolean; confirm?: string },
-): "delete" | "keep" | undefined {
+): "delete" | undefined {
   const label = vm?.name || vm?.id;
   if (vm?.metadata?.cloud_home !== true) {
     if (opts.deleteHome || opts.keepHome) {
@@ -416,12 +416,17 @@ export function vmDeleteCloudHomeChoice(
     }
     return undefined;
   }
-  if (!!opts.deleteHome === !!opts.keepHome) {
+  if (opts.keepHome) {
+    // (William, Dec 18 2026: no Keep for cloud drives)
     throw new Error(
-      `'${label}' has a cloud /home: give exactly one of --delete-home (with --confirm <name|id>) to delete it, or --keep-home to keep it`,
+      `--keep-home was removed: deleting '${label}' deletes its cloud drive (/home), permanently. To keep /home, stop the VM instead (vm stop); to delete both, use --delete-home --confirm <name|id>`,
     );
   }
-  if (opts.keepHome) return "keep";
+  if (!opts.deleteHome) {
+    throw new Error(
+      `'${label}' has a cloud drive (/home): deleting the VM deletes the drive, permanently and it can't be undone. To confirm, give --delete-home --confirm <name|id>; to keep /home, stop the VM instead (vm stop)`,
+    );
+  }
   const confirm = `${opts.confirm ?? ""}`.trim();
   const names = [vm?.name, vm?.id]
     .filter((x) => x != null && `${x}`.trim() !== "")
@@ -1601,7 +1606,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
 
   vm.command("delete <vm>")
     .description(
-      "delete a VM lease and its persistent root disk. A cloud /home VM needs --delete-home --confirm <name|id> or --keep-home",
+      "delete a VM lease and its persistent root disk. A VM with a cloud drive (/home) needs --delete-home --confirm <name|id>: deleting the VM deletes the drive, permanently (to keep /home, stop the VM instead)",
     )
     .option("--wait", "wait for provider deletion", false)
     .option(
@@ -1611,7 +1616,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     )
     .option(
       "--keep-home",
-      "keep the VM's cloud /home (a running VM's /home is saved first); see vm volume cloud list",
+      "removed: a cloud drive can't be kept when its VM is deleted (refused with an explanation; stop the VM instead)",
       false,
     )
     .option(

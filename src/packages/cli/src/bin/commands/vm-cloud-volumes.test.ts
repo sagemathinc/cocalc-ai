@@ -98,15 +98,13 @@ function deletes(h: ReturnType<typeof harness>) {
   return h.calls.filter((c) => c.method === "deleteVm");
 }
 
-it("vm delete of a cloud /home VM needs exactly one of --delete-home or --keep-home", async () => {
-  for (const flags of [[], ["--delete-home", "--keep-home"]]) {
-    const h = harness();
-    await assert.rejects(
-      h.run("delete", "gpu-box", ...flags, "--confirm", "gpu-box"),
-      /--delete-home.*--keep-home/,
-    );
-    assert.equal(deletes(h).length, 0);
-  }
+it("vm delete of a cloud-drive VM needs --delete-home: deleting the drive is never assumed", async () => {
+  const h = harness();
+  await assert.rejects(
+    h.run("delete", "gpu-box", "--confirm", "gpu-box"),
+    /deleting the VM deletes the drive, permanently.*--delete-home --confirm/,
+  );
+  assert.equal(deletes(h).length, 0);
 });
 
 it("vm delete --delete-home needs --confirm repeating the VM's name or id", async () => {
@@ -127,11 +125,25 @@ it("vm delete --delete-home needs --confirm repeating the VM's name or id", asyn
   }
 });
 
-it("vm delete --keep-home passes keep, and a retry keeps its key", async () => {
+it("vm delete --keep-home was removed: refused with an explanation, never sent, never turned into a delete", async () => {
+  for (const flags of [
+    ["--keep-home"],
+    ["--keep-home", "--delete-home", "--confirm", "gpu-box"],
+  ]) {
+    const h = harness();
+    await assert.rejects(
+      h.run("delete", "gpu-box", ...flags),
+      /--keep-home was removed: .*stop the VM instead/,
+    );
+    assert.equal(deletes(h).length, 0);
+  }
+});
+
+it("vm delete --delete-home: a retry keeps its idempotency key", async () => {
   const h = harness({ attempts: 2 });
-  await h.run("delete", "gpu-box", "--keep-home");
+  await h.run("delete", "gpu-box", "--delete-home", "--confirm", "gpu-box");
   assert.equal(deletes(h).length, 2);
-  assert.equal(deletes(h)[0].args.cloud_home, "keep");
+  assert.equal(deletes(h)[0].args.cloud_home, "delete");
   assert.equal(
     deletes(h)[0].args.idempotency_key,
     deletes(h)[1].args.idempotency_key,
