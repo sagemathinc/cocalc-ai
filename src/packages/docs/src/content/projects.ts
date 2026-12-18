@@ -546,7 +546,8 @@ directory or use your own backup solution (e.g., Backblaze).
 - **The last 3 saves:** the drive keeps the last 3 complete saves, so an
   interrupted or broken save never leaves it without a good copy. Older saves are
   removed by a scheduled cleanup once the site enables it (until then, they are
-  kept, and count as stored data). This is not a way to recover deleted or
+  kept, and count as stored data). While the VM is running, older saves are
+  kept until it stops; they count as stored data. This is not a way to recover deleted or
   changed files: a change you make is saved like any other, and replaces what was
   there.
 - **If CoCalc deletes the VM** (an expired lease or an unpaid bill), the drive

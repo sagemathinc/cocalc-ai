@@ -304,6 +304,8 @@ describePostgres(
       }) as any;
       expect(await runCloudVolumeRetention(d)).toEqual({ outcomes: [] });
       expect(held.valueOf()).toBeGreaterThan(Date.now());
+      // (a short hold, renewed while the run lasts: not the claim's hours)
+      expect(held.valueOf()).toBeLessThanOrEqual(Date.now() + 10 * 60_000);
       // released after the run
       expect((await row(v.id)).retention_running_until).toBeNull();
       expect(mints.length).toBe(1);
