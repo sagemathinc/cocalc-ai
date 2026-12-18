@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   checkHubSbCloud,
+  elfNeedsInterpreter,
   HUB_SB_CLOUD_LIMITS,
   hubSbCloudArgv,
   hubSbCloudSandbox,
@@ -300,6 +301,65 @@ test("the hub's own check runs sb-cloud --help (it has no version flag), with a 
   });
 });
 
+/** A minimal 64-bit little-endian ELF with the given program header types. */
+function elf(types: number[]): Buffer {
+  const phoff = 64;
+  const phentsize = 56;
+  const b = Buffer.alloc(phoff + phentsize * types.length);
+  b.writeUInt32BE(0x7f454c46, 0);
+  b[4] = 2; // 64-bit
+  b[5] = 1; // little-endian
+  b[6] = 1;
+  b.writeBigUInt64LE(BigInt(phoff), 32);
+  b.writeUInt16LE(phentsize, 54);
+  b.writeUInt16LE(types.length, 56);
+  types.forEach((t, i) => b.writeUInt32LE(t, phoff + i * phentsize));
+  return b;
+}
+
+test("a dynamically linked binary is told apart from a static one (PT_INTERP)", async () => {
+  const dyn = join(dir, "dyn");
+  const stat = join(dir, "static");
+  // PT_PHDR, PT_INTERP, PT_LOAD, PT_DYNAMIC: a dynamic executable
+  writeFileSync(dyn, elf([6, 3, 1, 2]));
+  // PT_LOAD, PT_DYNAMIC, PT_TLS: static-pie (a dynamic section, no loader)
+  writeFileSync(stat, elf([1, 2, 7]));
+  expect(await elfNeedsInterpreter(dyn)).toBe(true);
+  expect(await elfNeedsInterpreter(stat)).toBe(false);
+  writeFileSync(join(dir, "text"), "#!/bin/sh\n");
+  await expect(elfNeedsInterpreter(join(dir, "text"))).rejects.toThrow(
+    /not an ELF/,
+  );
+});
+
+test("with a sandbox, a dynamically linked sb-cloud fails the hub's check with a clear message (SA MISS 1405)", async () => {
+  const bin = join(dir, "sb-cloud-dyn");
+  writeFileSync(bin, elf([6, 3, 1, 2]));
+  chmodSync(bin, 0o755);
+  process.env.COCALC_SB_CLOUD_SANDBOX = JSON.stringify([
+    "/usr/local/bin/sb-cloud-sandbox",
+    "--die-with-parent",
+  ]);
+  try {
+    expect(await checkHubSbCloud(bin)).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(
+        /is dynamically linked: the sandbox .* binds only the binary.*use the static musl build/,
+      ),
+    });
+    // a script isn't an ELF at all: refused too, never run
+    const script = join(dir, "sb-cloud-script");
+    writeFileSync(script, "#!/bin/sh\nexit 0\n");
+    chmodSync(script, 0o755);
+    expect(await checkHubSbCloud(script)).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/can't be read as an ELF executable/),
+    });
+  } finally {
+    delete process.env.COCALC_SB_CLOUD_SANDBOX;
+  }
+});
+
 test("without a sandbox the hub runs sb-cloud only under the development override", async () => {
   expect(
     hubSbCloudSandbox({
@@ -342,8 +402,12 @@ test("without a sandbox the hub runs sb-cloud only under the development overrid
   writeFileSync(wrapper, '#!/bin/sh\nexec "$@"\n');
   chmodSync(wrapper, 0o755);
   process.env.COCALC_SB_CLOUD_SANDBOX = JSON.stringify([wrapper]);
-  expect(await checkHubSbCloud(bin)).toEqual({
-    ok: true,
+  // (with a sandbox, the check says which; this script isn't a static ELF,
+  //  so it is refused before it runs: the sandbox binds only the binary)
+  expect(await checkHubSbCloud(bin)).toMatchObject({
+    ok: false,
+    error: expect.stringMatching(/can't be read as an ELF executable/),
     sandbox: { mode: "sandboxed", command: wrapper },
   });
+  expect(existsSync(marker)).toBe(false);
 });

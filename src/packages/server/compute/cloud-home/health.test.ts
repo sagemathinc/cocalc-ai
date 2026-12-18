@@ -221,7 +221,7 @@ describe("the per-region buckets", () => {
     });
     expect((await cloudHomeHealth(none)).newVmsAllowed).toBe(false);
     await expect(assertNewCloudHomeVmAllowed(none)).rejects.toThrow(
-      NO_STORAGE_MESSAGE,
+      CLOUD_DRIVE_UNAVAILABLE_MESSAGE,
     );
   });
 
@@ -293,9 +293,10 @@ describe("the per-region buckets", () => {
     const d = deps({ buckets: [] });
     const h = await cloudHomeHealth(d);
     expect(h.newVmsAllowed).toBe(false);
-    expect(h.refusal).toBe(NO_STORAGE_MESSAGE);
+    expect(h.refusal).toBe(CLOUD_DRIVE_UNAVAILABLE_MESSAGE);
+    expect(h.details).toContain(`Why users are refused: ${NO_STORAGE_MESSAGE}`);
     await expect(assertNewCloudHomeVmAllowed(d)).rejects.toThrow(
-      NO_STORAGE_MESSAGE,
+      CLOUD_DRIVE_UNAVAILABLE_MESSAGE,
     );
   });
 });
@@ -332,9 +333,12 @@ test("retention off, or a binary without forget: warned, new VMs refused unless 
   ]) {
     const h = await cloudHomeHealth(d);
     expect(h).toMatchObject({ level: "warning", newVmsAllowed: false });
-    expect(h.refusal).toBe(RETENTION_GATE_MESSAGE);
+    expect(h.refusal).toBe(CLOUD_DRIVE_UNAVAILABLE_MESSAGE);
+    expect(h.details).toContain(
+      `Why users are refused: ${RETENTION_GATE_MESSAGE}`,
+    );
     await expect(assertNewCloudHomeVmAllowed(d)).rejects.toThrow(
-      /allow without retention/,
+      CLOUD_DRIVE_UNAVAILABLE_MESSAGE,
     );
   }
   const overridden = deps({
@@ -379,9 +383,13 @@ test("a hub that can't run its sb-cloud (no sandbox, no override) refuses new cl
   const h = await cloudHomeHealth(d);
   expect(h.level).toBe("critical");
   expect(h.newVmsAllowed).toBe(false);
-  expect(h.refusal).toMatch(/only inside a sandbox/);
+  // a user sees the plain sentence; the reason is for admins
+  expect(h.refusal).toBe(CLOUD_DRIVE_UNAVAILABLE_MESSAGE);
+  expect(h.details.join("\n")).toMatch(
+    /Why users are refused: .*only inside a sandbox/,
+  );
   await expect(assertNewCloudHomeVmAllowed(d)).rejects.toThrow(
-    /only inside a sandbox/,
+    CLOUD_DRIVE_UNAVAILABLE_MESSAGE,
   );
 });
 
@@ -401,9 +409,12 @@ test("a binary that isn't the pinned build is never run, and refuses new VMs eve
   expect(probed).toBe(0);
   expect(h.level).toBe("critical");
   expect(h.newVmsAllowed).toBe(false);
-  expect(h.refusal).toMatch(/not the pinned one/);
+  expect(h.refusal).toBe(CLOUD_DRIVE_UNAVAILABLE_MESSAGE);
+  expect(h.details.join("\n")).toMatch(
+    /Why users are refused: .*not the pinned one/,
+  );
   await expect(assertNewCloudHomeVmAllowed(d)).rejects.toThrow(
-    /not the pinned one/,
+    CLOUD_DRIVE_UNAVAILABLE_MESSAGE,
   );
   // (and the details never say new VMs are allowed anyway, on a pin or a
   //  probe failure)
