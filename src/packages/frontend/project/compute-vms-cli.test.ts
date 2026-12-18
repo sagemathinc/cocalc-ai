@@ -36,6 +36,17 @@ describe("managed compute CLI equivalents", () => {
     expect(command).toContain("--cloud-home");
     expect(command).not.toContain("--temporary-home");
   });
+  it("includes the chosen cloud /home region, only with cloud /home", () => {
+    expect(
+      vmCreateCli({
+        api: "",
+        values: { cloud_home: true, cloud_home_region: "weur" },
+      }),
+    ).toContain("--cloud-home --cloud-home-region=weur");
+    expect(
+      vmCreateCli({ api: "", values: { cloud_home_region: "weur" } }),
+    ).not.toContain("--cloud-home-region");
+  });
   it("preserves an explicit course source in the CLI equivalent", () => {
     const command = vmCreateCli({ api: "", values: { funding_source } });
     expect(command).toContain(

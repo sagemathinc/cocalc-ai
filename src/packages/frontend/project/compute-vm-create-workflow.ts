@@ -232,7 +232,12 @@ export async function createVmWithHomeVolume({
     boot_disk_gb: values.boot_disk_gb,
     home_volume,
     ...(!home_volume && values.cloud_home
-      ? { cloud_home: true }
+      ? {
+          cloud_home: true,
+          ...(values.cloud_home_region
+            ? { cloud_home_region: values.cloud_home_region }
+            : {}),
+        }
       : !home_volume && values.temporary_home
         ? { temporary_home: true }
         : {}),

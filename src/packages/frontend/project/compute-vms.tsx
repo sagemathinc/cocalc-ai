@@ -61,6 +61,7 @@ import {
 import { openAppDocs, openProjectDocs } from "@cocalc/frontend/docs/navigation";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { mapCountryRegionToR2Region } from "@cocalc/util/consts";
+import { CloudHomeRegionField } from "./compute-vm-cloud-home-region";
 import { COCALC_CLI_DOWNLOAD_URL } from "@cocalc/util/consts/ui";
 import { siteCliInstallCommand } from "@cocalc/frontend/components/install-cocalc-cli";
 import { uuid } from "@cocalc/util/misc";
@@ -2329,6 +2330,13 @@ export function VmCreateModal({
                     </>
                   }
                   style={{ marginBottom: 12 }}
+                />
+              )}
+              {cloudHome && (
+                <CloudHomeRegionField
+                  regions={catalog?.cloud_home_regions ?? []}
+                  vmRegion={selection.region}
+                  disabled={saving}
                 />
               )}
               {temporaryHome && (
