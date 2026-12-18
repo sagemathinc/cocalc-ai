@@ -86,6 +86,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 
 - **Secrets on tmpfs:** each run's files go to a private directory (0700, named with the hub's pid) under `$XDG_RUNTIME_DIR` if that is the hub user's private tmpfs, else `/dev/shm/cocalc-sb-cloud-<uid>` (created 0700 and checked: a plain directory owned by the hub's user). Only if neither exists do they go to the temporary directory on disk, logged at error level and shown as a warning by the health check. Directories left by a hub that is gone are removed at the worker's start.
 - **Dies with the hub:** each run is its own process group, killed as a group (abort, timeout, and every live run when the hub process exits). For a hub killed outright: `setpriv --pdeathsig KILL` (util-linux), which is enough only without a sandbox; with a sandbox, its argv must contain `--die-with-parent` as its own argument and the sandbox must apply it (a sandbox may fork sb-cloud, and pdeathsig doesn't follow a fork). Retention runs are refused otherwise (`hubSbCloudDiesWithHub`).
+- **A static binary (required with the sandbox):** the documented wrapper binds only the binary, with no loader or libraries, so the hub's sb-cloud must be a static ELF (the musl build, static or static-pie) whenever `COCALC_SB_CLOUD_SANDBOX` is set. This isn't only for retention: every save's HEAD check and the restore decision run `sb-cloud status` through the sandbox (`hub-head.ts`). `checkHubSbCloud` reads the ELF program headers and, with a sandbox set, refuses a binary with a `PT_INTERP` (dynamically linked) or one that isn't an ELF executable, with a clear admin message (the health check is then critical and new cloud /home VMs are refused). A custom wrapper that provides a runtime may relax this only with its own review. The pinned build (`SB_CLOUD_SHA256` in `lifecycle.ts`, `5112683665b4…`) is static-pie (checked Dec 18 2026).
 - **Resource limits, always:** `prlimit` with 4 h of CPU, 16 GB of address space, 2 GB per file and no core dumps (else the shell's `ulimit` for CPU, address space and cores).
 - **Sandbox (required; operator-set):** `COCALC_SB_CLOUD_SANDBOX`, a JSON array of argv put before the binary. An environment variable, not a site setting: it is a command line the hub runs. Without it the hub refuses to run sb-cloud at all: every hub-side run fails, the launch health check is critical and new cloud /home VMs are refused. For development only, `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1` runs it without one, shown by the health check as a warning ("WITHOUT a sandbox ... not for real users"); the health check otherwise names the sandbox command in use.
   - **What the sandbox must hide.** A read-only bind of `/` is not enough: it stops tampering, not theft. A compromised sb-cloud could still read everything the hub's user can (the hub's config and environment files, the site master key, other runs' and other bays' secrets) and send it out over the network it needs for R2. Give it only what a run needs: the binary and the TLS/DNS files read-only, the run's own private directory read-write, a fresh `/proc`, a minimal `/dev`, an empty `/tmp`; no home directory, no `/` bind; a different uid. Each run's directory is the parent of the `HOME` the hub sets for it (`HOME=<run dir>/home`; the `--help` check sets no `HOME` and needs no directory). The wrapper binds it only if it is one the hub makes on tmpfs (`/dev/shm/cocalc-sb-cloud-<uid>/cocalc-sb-cloud-…` or `/run/user/<uid>/cocalc-sb-cloud-…`): a hub that falls back to the temporary directory on disk is refused, as it should be before real users. Match against fixed paths: the hub passes sb-cloud an exact environment without `XDG_RUNTIME_DIR`, so a pattern built from it would match everything.
@@ -127,39 +128,117 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
       -- "$bin" "$@"
     ```
 
-  - **Smoke test (per hub, before enabling retention):** `hub-run.ts` only checks that `--die-with-parent` is in the argv (any command with the literal passes), so this test is the evidence that a run can't outlive the hub or an abort. It uses the hub's real argv with a STATIC stand-in for sb-cloud (`/bin/busybox` from `busybox-static`: the wrapper binds only the binary, no loader or libraries, so a dynamic `/usr/bin/sleep` can't run). Two trials: _hub death_ (the run's parent SIGKILLed) and _group abort_ (the run's process group SIGKILLed, as the hub does on an abort or timeout; bwrap's `--new-session` moves the sandboxed process out of that group, so only `--die-with-parent` reaches it). Each trial uses its own random sleep length `N`, matched exactly (`pgrep -x -f`), shows the stand-in alive before the kill and stops at the first failure. Save as `smoke.sh` and run it as the hub's user as a script (`sh smoke.sh`), never typed at an interactive prompt (job control would make `setsid` fork; the script also checks that the group it kills is the run's session):
+  - **Smoke test (per hub, before enabling retention):** `hub-run.ts` only checks that `--die-with-parent` is in the argv (any command with the literal passes), so this test is the evidence that a run can't outlive the hub or an abort. It runs the hub's real argv (`setpriv --pdeathsig`, `prlimit`, the wrapper, all one process, as `hub-run.ts` spawns it in its own session) with a STATIC stand-in for sb-cloud (`/bin/busybox` from `busybox-static`: the wrapper binds only the binary, so a dynamic `/usr/bin/sleep` can't run). Two trials: _hub death_ (a disposable parent, which spawned the run, is SIGKILLed) and _group abort_ (the OUTER run leader's process group is SIGKILLed, as `killGroup` does on an abort or timeout). In each, the stand-in is the _witness_: found by exact command line (a random, bounded sleep length, with no such process before the trial) among the trial's own descendants, exactly one, alive, and in a different session from the outer leader (bwrap's `--new-session`), which itself must be the leader of its own group and session. The kill target is never the witness. After the kill, the witness PID (with its start time, so a reused PID isn't mistaken for it) must be gone or a zombie. Any error, failed start, failed kill or check fails closed; PASS is printed only after both "started" and "gone" are proven. Save as `smoke.py` and run it as the hub's user: `python3 smoke.py`.
 
-    ```sh
-    #!/bin/sh
-    # The die-with-hub smoke test: run as the hub's user, as a script (sh smoke.sh), never typed at an interactive prompt.
-    set -u
-    STAND=${STAND:-/bin/busybox sleep}
-    W=${W:-/usr/bin/setpriv --pdeathsig KILL -- /usr/bin/prlimit --cpu=14400 --as=17179869184 --fsize=2147483648 --core=0 -- /usr/local/bin/sb-cloud-sandbox --die-with-parent}
-    trial() { # $1: hub-death or group-abort
-      N=$((600 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 1000))
-      alive() { pgrep -x -f "$STAND $N" >/dev/null; }
-      if [ "$1" = hub-death ]; then
-        sh -c "env -u HOME $W $STAND $N & wait" & P=$!
-      else
-        setsid sh -c "exec env -u HOME $W $STAND $N" & G=$!
-      fi
-      sleep 3
-      alive || { echo "FAIL-not-started $1 N=$N"; exit 1; }
-      if [ "$1" = hub-death ]; then
-        kill -KILL "$P"
-      else
-        [ "$(ps -o sid= -p "$G" | tr -d ' ')" = "$G" ] || { echo "FAIL-not-a-session-leader $1 N=$N"; exit 1; }
-        kill -KILL "-$G"
-      fi
-      sleep 3
-      alive && { echo "FAIL-survived $1 N=$N"; exit 1; }
-      echo "PASS-$1 N=$N"
-    }
-    trial hub-death
-    trial group-abort
+    ```python
+    #!/usr/bin/env python3
+    # The die-with-hub smoke test (docs/managed-vm-cloud-home.md): run as the hub's user, `python3 smoke.py`.
+    # Exit 0 and two PASS lines only if both trials prove propagation; any error is a FAIL (exit 1).
+    import json, os, secrets, signal, subprocess, sys, time
+
+    ARGV = json.loads(os.environ.get("SMOKE_ARGV", json.dumps([
+        "/usr/bin/setpriv", "--pdeathsig", "KILL", "--",
+        "/usr/bin/prlimit", "--cpu=14400", "--as=17179869184", "--fsize=2147483648", "--core=0", "--",
+        "/usr/local/bin/sb-cloud-sandbox", "--die-with-parent"])))
+    STAND = json.loads(os.environ.get("SMOKE_STAND", '["/bin/busybox", "sleep"]'))
+    ENV = {"PATH": "/usr/bin:/bin"}  # no HOME, as the hub's --help check
+    cleanup = []
+
+    def fail(msg):
+        for pid, sig in cleanup:
+            try: os.killpg(pid, sig) if sig == "group" else os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError): pass
+        print(f"FAIL {msg}", flush=True)
+        sys.exit(1)
+
+    def stat(pid):
+        """(ppid, pgid, sid, state, starttime) or None if gone"""
+        try:
+            s = open(f"/proc/{pid}/stat").read()
+        except FileNotFoundError:
+            return None
+        f = s[s.rindex(")") + 2:].split()
+        return int(f[1]), int(f[2]), int(f[3]), f[0], int(f[19])
+
+    def cmdline(pid):
+        try:
+            return open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")[:-1]
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+
+    def matches(want):
+        w = [x.encode() for x in want]
+        return [int(p) for p in os.listdir("/proc") if p.isdigit() and cmdline(int(p)) == w]
+
+    def ancestors(pid):
+        out = []
+        while pid > 1:
+            st = stat(pid)
+            if st is None: break
+            pid = st[0]; out.append(pid)
+        return out
+
+    def gone(pid, start):
+        st = stat(pid)
+        return st is None or st[4] != start or st[3] == "Z"
+
+    def trial(kind):
+        n = 300 + secrets.randbelow(600)  # seconds: bounded, and unique (checked below)
+        want = STAND + [str(n)]
+        if matches(want): fail(f"{kind}: a process already runs {' '.join(want)}")
+        if kind == "hub-death":
+            # a disposable parent that spawns the run as the hub does (its own session) and waits
+            launcher = subprocess.Popen([sys.executable, "-c",
+                "import subprocess,sys; subprocess.Popen(sys.argv[1:], start_new_session=True).wait()",
+                *ARGV, *want], env=ENV)
+            cleanup.append((launcher.pid, "pid"))
+        else:
+            launcher = subprocess.Popen(ARGV + want, env=ENV, start_new_session=True)
+            cleanup.append((launcher.pid, "group"))
+        witness = None
+        for _ in range(100):
+            m = [p for p in matches(want) if launcher.pid in ancestors(p)]
+            if len(m) > 1: fail(f"{kind}: {len(m)} stand-ins")
+            if m: witness = m[0]; break
+            if launcher.poll() is not None: fail(f"{kind}: the run exited ({launcher.returncode}) before the stand-in started")
+            time.sleep(0.1)
+        if witness is None: fail(f"{kind}: the stand-in never started")
+        wst = stat(witness)
+        if wst is None or wst[3] == "Z": fail(f"{kind}: the stand-in isn't alive")
+        cleanup.append((witness, "pid"))
+        # the outer run leader: the launcher's run (setpriv -> prlimit -> wrapper -> bwrap, one pid)
+        outer = launcher.pid if kind == "group-abort" else next(
+            (p for p in ancestors(witness) if stat(p) and stat(p)[0] == launcher.pid), None)
+        if outer is None: fail(f"{kind}: no outer run leader")
+        ost = stat(outer)
+        if ost is None or not (ost[1] == outer and ost[2] == outer):
+            fail(f"{kind}: the outer run {outer} isn't the leader of its own group and session")
+        if wst[2] == outer: fail(f"{kind}: the stand-in is in the outer run's session (no --new-session): the trial would prove nothing")
+        print(f"started {kind}: outer={outer} witness={witness} start={wst[4]} N={n}", flush=True)
+        try:
+            if kind == "hub-death": os.kill(launcher.pid, signal.SIGKILL)
+            else: os.killpg(outer, signal.SIGKILL)
+        except OSError as e:
+            fail(f"{kind}: the kill failed: {e}")
+        for _ in range(100):
+            if gone(witness, wst[4]): break
+            time.sleep(0.1)
+        else:
+            fail(f"{kind}: the stand-in {witness} survived")
+        launcher.wait(timeout=10)
+        cleanup.clear()
+        print(f"PASS-{kind} outer={outer} witness={witness} N={n}", flush=True)
+
+    try:
+        trial("hub-death")
+        trial("group-abort")
+    except SystemExit:
+        raise
+    except BaseException as e:
+        fail(f"error: {e!r}")
     ```
 
-    It must print `PASS-hub-death N=…` and `PASS-group-abort N=…` and exit 0; any `FAIL-…` line (not started, not a session leader, survived) fails it. Record both lines with N, per hub, in the pilot checklist item below. (Checked in development with `setpriv` and a plain `sleep` in place of the wrapper: both PASS, and without `setpriv` the hub-death trial FAILs as it should; bwrap itself can't run there.)
+    It must exit 0 and print `PASS-hub-death …` and `PASS-group-abort …`; the record must contain both PASS lines and no `FAIL` line. Checked in development (bwrap itself can't run there) with `SMOKE_ARGV`/`SMOKE_STAND` set to emulate the wrapper (`setsid -w` for `--new-session`, an inner `setpriv --pdeathsig` for `--die-with-parent`, `/bin/sleep` as the stand-in): both PASS; without the inner parent-death signal the hub-death trial FAILs ("survived"); with no new session it refuses to pass; with the wrapper missing it FAILs ("exited before the stand-in started"). Record the output, per hub, in the pilot checklist item below.
 
   - **Check it** before real users, as the hub's user: put a canary in the hub's config directory (`echo canary > <hub config dir>/sandbox-canary`) and run a static shell through the wrapper in place of sb-cloud, as the `--help` check does (no `HOME`, so no run directory is bound): `env -u HOME /usr/local/bin/sb-cloud-sandbox --die-with-parent /bin/busybox sh -c 'echo SENTINEL-OK; /bin/busybox ls /; /bin/busybox cat <hub config dir>/sandbox-canary && echo CANARY-READ || echo CANARY-HIDDEN'; echo "exit $?"` (Ubuntu's `busybox-static` provides a static `/bin/busybox`). It passes only if ALL hold: `exit 0`; `SENTINEL-OK` is printed (the inner shell ran: a wrapper refusal or a bwrap failure prints neither and fails the check); `ls /` lists the binds above (`bin`, `dev`, `etc`, `proc`, `tmp`) and nothing else (an empty listing fails); `CANARY-HIDDEN` is printed and neither `CANARY-READ` nor the canary's text is. Then remove the canary. Unprivileged user namespaces must be allowed for bwrap (on Ubuntu 24.04 `kernel.apparmor_restrict_unprivileged_userns=1` blocks them unless an AppArmor profile allows bwrap); `systemd-run` needs `--pipe --wait` and its own `-p` limits, since the limits above then apply to `systemd-run`, not to the unit. The health check runs `sb-cloud --help` through the sandbox.
 
@@ -319,7 +398,8 @@ Each of these is a gate; the launch health check "Managed VM cloud /home" (Admin
 - [ ] **Risk acceptance (William, in his own words, with the date):** until the R2 cleanup of a deleted volume has finished, deleted /home can be recovered by someone holding a database backup and the site master key (see Deletion, "Database backups"). No time is promised for the cleanup to finish: it can START only once the server is gone and the volume's last credential has expired (at most about 3 hours after the deletion), and it retries hourly on errors. Recorded here when he gives it.
 - [ ] **The 5 lite2b test volumes were recreated in the new buckets** and passed (start, saves, stop, restore), before the old single bucket was deleted.
 - [ ] **Hub-side sb-cloud is sandboxed** (`COCALC_SB_CLOUD_SANDBOX`; see "sb-cloud on the hub"): it parses repository data that VMs write. Enforced: without it (or the development override) the hub runs no sb-cloud and refuses new cloud /home VMs. Before real users: `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED` is unset, the health check names the sandbox, and the canary check above passes (the sandboxed process can't read the hub's config directory). Record one real readiness run too: on the production hub, with the real pinned binary through the sandbox, the launch health check shows `Hub sb-cloud: pinned build <sha256 prefix>` and names the sandbox (the probe, `sb-cloud --help`, was once tested only against a stub and called a flag the real binary lacks).
-- [ ] **Per hub: the die-with-hub smoke tests passed** (see "Smoke test" under "sb-cloud on the hub"): hub death (parent SIGKILLed) and group abort (the run's process group SIGKILLed), each after the stand-in was shown alive, with no descendant left; record the date, hub label, wrapper sha256, `setpriv`/`bwrap` versions and both PASS lines with their N. Also the "Check it" sandbox check, with its output.
+- [ ] **Per hub: the die-with-hub smoke tests passed** (see "Smoke test" under "sb-cloud on the hub"): the full `smoke.py` output, with both PASS lines and no FAIL line, plus the date, hub label, wrapper sha256 and `setpriv`/`bwrap` versions; and the "Check it" sandbox check, with its output.
+- [ ] **Per hub: the pinned sb-cloud is a static ELF:** `file` and `readelf -l` output for the exact binary (its sha256 = the effective pin, including any site override), showing no `INTERP` program header; the health check shows "Hub sb-cloud: pinned build …", not a critical `--help` or "dynamically linked" failure.
 - [ ] **Saves while running work on every provider used** (a periodic save succeeds within 15 minutes of a start on RunPod, Hyperstack and Nebius; no `save_overdue`).
 - [ ] The "Before production" items above (dedicated parent key, narrowed admin token).
 - [ ] **Old meter rows are dev-only:** storage day rows written before `kept_at` existed (the earlier meter, only on the dev site lite2b) have `kept` NULL and aren't re-marked; confirm none exist outside dev before charging starts.

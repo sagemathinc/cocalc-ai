@@ -31,7 +31,15 @@
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, rm, statfs } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  rm,
+  statfs,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import getLogger from "@cocalc/backend/logger";
@@ -448,6 +456,34 @@ export interface HubSbCloudCheck {
  * wrapped like every run. Every save and restore needs it (the hub reads
  * R2's HEAD itself), so the binary must be built for the hub's
  * architecture, not only the VMs'. */
+/** Whether `path` is a dynamically linked ELF executable: it has a
+ * PT_INTERP program header (the loader it needs). A static or static-pie
+ * build has none. Throws if it isn't a readable 64-bit little-endian ELF. */
+export async function elfNeedsInterpreter(path: string): Promise<boolean> {
+  const fh = await open(path, "r");
+  try {
+    const head = Buffer.alloc(64);
+    await fh.read(head, 0, 64, 0);
+    if (head.readUInt32BE(0) !== 0x7f454c46) throw new Error("not an ELF file");
+    if (head[4] !== 2 || head[5] !== 1) {
+      throw new Error("not a 64-bit little-endian ELF file");
+    }
+    const phoff = Number(head.readBigUInt64LE(32));
+    const phentsize = head.readUInt16LE(54);
+    const phnum = head.readUInt16LE(56);
+    if (phentsize < 4 || phnum > 4096)
+      throw new Error("bad ELF program headers");
+    const ph = Buffer.alloc(phentsize * phnum);
+    await fh.read(ph, 0, ph.length, phoff);
+    for (let i = 0; i < phnum; i++) {
+      if (ph.readUInt32LE(i * phentsize) === 3 /* PT_INTERP */) return true;
+    }
+    return false;
+  } finally {
+    await fh.close();
+  }
+}
+
 export async function checkHubSbCloud(
   binary: string,
 ): Promise<HubSbCloudCheck> {
@@ -469,6 +505,28 @@ export async function checkHubSbCloud(
     mode: sandbox.mode,
     command: sandbox.prefix[0],
   };
+  // The documented sandbox binds only the binary (no loader, no libraries):
+  // a dynamically linked sb-cloud can't run in it, and every save's HEAD
+  // check and restore decision (hub-head.ts) would fail (SA MISS 1405).
+  if (sandbox.mode === "sandboxed") {
+    let dynamic: boolean;
+    try {
+      dynamic = await elfNeedsInterpreter(binary);
+    } catch (err) {
+      return {
+        ok: false,
+        error: `the hub's sb-cloud (${binary}) can't be read as an ELF executable: ${(err as Error).message}`,
+        sandbox: how,
+      };
+    }
+    if (dynamic) {
+      return {
+        ok: false,
+        error: `the hub's sb-cloud (${binary}) is dynamically linked: the sandbox (COCALC_SB_CLOUD_SANDBOX) binds only the binary, so it can't run there; use the static musl build`,
+        sandbox: how,
+      };
+    }
+  }
   const r = await spawnHubSbCloud({
     binary,
     args: ["--help"],

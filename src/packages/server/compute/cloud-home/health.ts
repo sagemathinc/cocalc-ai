@@ -209,9 +209,11 @@ export function bucketHealth(
 export const CLOUD_DRIVE_UNAVAILABLE_MESSAGE =
   "The cloud drive isn't available right now. Try again later, or create the VM without a cloud drive.";
 
+/** Admin text (health details), never shown to a user. */
 export const RETENTION_GATE_MESSAGE =
   "New cloud /home VMs are disabled on this site until an admin turns on scheduled retention for cloud /home (and installs an sb-cloud that supports forget and prune): without it every saved version of /home, including deleted files, is kept forever. An admin may override this with the site setting “Managed VM /home: allow without retention”.";
 
+/** Admin text (health details), never shown to a user. */
 export const NO_STORAGE_MESSAGE =
   "New cloud /home VMs are disabled on this site: no region's cloud /home storage has been verified yet (an admin can see why in the cloud /home health).";
 
@@ -373,7 +375,8 @@ export async function cloudHomeHealth(
       check.ok &&
       (retentionReady || override) &&
       buckets.usable > 0;
-    const refusal =
+    // (the reason, for admins only: a user sees CLOUD_DRIVE_UNAVAILABLE_MESSAGE)
+    const reason =
       !binary || !check.ok
         ? `New cloud /home VMs are disabled on this site: ${check.error ?? "the hub can't run its sb-cloud"}`
         : !(retentionReady || override)
@@ -383,6 +386,9 @@ export async function cloudHomeHealth(
           : buckets.usable === 0
             ? NO_STORAGE_MESSAGE
             : undefined;
+    const refusal = newVmsAllowed ? undefined : CLOUD_DRIVE_UNAVAILABLE_MESSAGE;
+    if (!newVmsAllowed && reason)
+      details.push(`Why users are refused: ${reason}`);
     // the retention sentence from the final admission (only when the hub can
     // run its pinned sb-cloud: otherwise that is the reason)
     if (!retentionReady && binary && check.ok) {
@@ -422,7 +428,7 @@ export async function cloudHomeHealth(
       details: [`${(err as Error)?.message ?? err}`],
       configured: true,
       newVmsAllowed: false,
-      refusal: "Cloud /home can't be checked on this site right now.",
+      refusal: CLOUD_DRIVE_UNAVAILABLE_MESSAGE,
     };
   }
 }
@@ -433,7 +439,7 @@ export async function assertNewCloudHomeVmAllowed(
 ): Promise<void> {
   const health = await cloudHomeHealth(overrides);
   if (!health.newVmsAllowed) {
-    throw new Error(health.refusal ?? RETENTION_GATE_MESSAGE);
+    throw new Error(health.refusal ?? CLOUD_DRIVE_UNAVAILABLE_MESSAGE);
   }
 }
 
