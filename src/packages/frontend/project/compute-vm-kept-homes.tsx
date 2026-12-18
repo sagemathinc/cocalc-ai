@@ -28,7 +28,10 @@ export const KEPT_HOME_DELETE_TEXT =
   "Its key is deleted now, and the stored data within 7 days (storage lock). It can't be recovered.";
 
 export interface KeptCloudHomesApi {
-  listCloudVolumes: (opts: { after?: string }) => Promise<ComputeCloudVolume[]>;
+  listCloudVolumes: (opts: {
+    id?: string;
+    after?: string;
+  }) => Promise<ComputeCloudVolume[]>;
   deleteCloudVolume: (opts: {
     id: string;
     idempotency_key: string;
@@ -60,24 +63,50 @@ export async function listAllKeptCloudHomes(
   api: Pick<KeptCloudHomesApi, "listCloudVolumes">,
 ): Promise<ComputeCloudVolume[]> {
   const all: ComputeCloudVolume[] = [];
+  const seen = new Set<string>();
   let after: string | undefined;
   for (;;) {
     const page = await api.listCloudVolumes(after ? { after } : {});
+    for (const v of page) {
+      // a page that doesn't move past the previous one would loop forever
+      if (seen.has(v.id)) throw Error("the list of kept /home didn't advance");
+      seen.add(v.id);
+    }
     all.push(...page);
     const last = page[page.length - 1];
     if (page.length < PAGE || !last?.cursor) return all;
+    if (last.cursor === after)
+      throw Error("the list of kept /home didn't advance");
     after = last.cursor;
   }
 }
 
-/** A mutation returns only the list's first page: update the volumes it
- * has, keep the others. */
+/** A mutation returns only the list's first page: the target is looked up
+ * if it isn't in it (null: it is gone). */
+async function mutatedVolume(
+  api: Pick<KeptCloudHomesApi, "listCloudVolumes">,
+  id: string,
+  next: ComputeCloudVolume[],
+): Promise<ComputeCloudVolume | null> {
+  return (
+    next.find((v) => v.id === id) ??
+    (await api.listCloudVolumes({ id })).find((v) => v.id === id) ??
+    null
+  );
+}
+
+/** Update the volumes the first page has, and the target (dropped if it is
+ * gone); keep the others. */
 function mergeVolumes(
   current: ComputeCloudVolume[],
   next: ComputeCloudVolume[],
+  target: { id: string; volume: ComputeCloudVolume | null },
 ): ComputeCloudVolume[] {
   const byId = new Map(next.map((v) => [v.id, v]));
-  return current.map((v) => byId.get(v.id) ?? v);
+  return current.flatMap((v) => {
+    if (v.id === target.id) return target.volume ? [target.volume] : [];
+    return [byId.get(v.id) ?? v];
+  });
 }
 
 function volumeLabel(v: ComputeCloudVolume): string {
@@ -145,7 +174,12 @@ export default function KeptCloudHomes({
         });
       });
       if (!completed) return;
-      if (next) setVolumes((current) => mergeVolumes(current, next!));
+      if (next) {
+        const volume = await mutatedVolume(api, v.id, next);
+        setVolumes((current) =>
+          mergeVolumes(current, next!, { id: v.id, volume }),
+        );
+      }
       setNotice(
         `${volumeLabel(v)} is deleted: its key now, its stored data within 7 days.`,
       );
@@ -171,8 +205,12 @@ export default function KeptCloudHomes({
         });
       });
       if (!completed) return;
-      if (next) setVolumes((current) => mergeVolumes(current, next!));
-      const renewed = next?.find((x) => x.id === v.id);
+      const renewed = next ? await mutatedVolume(api, v.id, next) : undefined;
+      if (next) {
+        setVolumes((current) =>
+          mergeVolumes(current, next!, { id: v.id, volume: renewed ?? null }),
+        );
+      }
       setNotice(
         renewed?.expires_at
           ? `${volumeLabel(v)} is kept until ${keptHomeExpiryDate(renewed.expires_at)}.`

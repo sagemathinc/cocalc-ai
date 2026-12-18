@@ -4,6 +4,7 @@
  */
 import {
   OWNER_CLOUD_VOLUME_PAGE_MAX,
+  compareOwnerCloudVolumeCursors,
   parseOwnerCloudVolumeCursor,
 } from "@cocalc/server/compute/cloud-home/deletion";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -197,6 +198,9 @@ export async function listComputeOwnerCloudVolumesByBay(
     ...(page.after != null ? { after: page.after } : {}),
     limit,
   };
+  // checked before asking any bay
+  const after =
+    page.after != null ? parseOwnerCloudVolumeCursor(page.after) : undefined;
   const seen = new Set<string>();
   const unavailable: { bay_id: string; error: string }[] = [];
   const responses = await mapParallelLimit(
@@ -240,6 +244,7 @@ export async function listComputeOwnerCloudVolumesByBay(
           );
         seen.add(volume.id);
       }
+      checkCloudVolumePage(response.resources, { id: page.id, after });
       return response.resources;
     },
     4,
@@ -251,18 +256,37 @@ export async function listComputeOwnerCloudVolumesByBay(
   return {
     volumes: responses
       .flat()
-      .sort((a, b) => {
-        const ka = key(a);
-        const kb = key(b);
-        return ka.at < kb.at
-          ? 1
-          : ka.at > kb.at
-            ? -1
-            : ka.id.localeCompare(kb.id);
-      })
+      .sort((a, b) => compareOwnerCloudVolumeCursors(key(a), key(b)))
       .slice(0, limit),
     unavailable: unavailable.sort((a, b) => a.bay_id.localeCompare(b.bay_id)),
   };
+}
+
+/** A bay's page must be what was asked for: for an id, only that volume;
+ * each row's cursor names the row and follows the previous row (or the
+ * page's `after`) strictly in the list's order, so a repeated or stale
+ * boundary is rejected. */
+function checkCloudVolumePage(
+  rows: ComputeOwnerCloudVolume[],
+  { id, after }: { id?: string; after?: { at: string; id: string } },
+): void {
+  const inconsistent = () =>
+    Error("Inconsistent compute resource page; refresh and retry.");
+  if (id != null && rows.length > 1) throw inconsistent();
+  let previous = after;
+  for (const row of rows) {
+    if (id != null && row.id !== id) throw inconsistent();
+    let key: { at: string; id: string };
+    try {
+      key = parseOwnerCloudVolumeCursor(`${row.cursor ?? ""}`);
+    } catch {
+      throw inconsistent();
+    }
+    if (key.id !== row.id) throw inconsistent();
+    if (previous && compareOwnerCloudVolumeCursors(previous, key) >= 0)
+      throw inconsistent();
+    previous = key;
+  }
 }
 
 /** Like listComputeOwnerCloudVolumesByBay, but all or nothing: a bay that

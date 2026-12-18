@@ -114,7 +114,8 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
     pool = new Pool({
       database,
       max: 4,
-      options: `-c search_path=${schema} -c statement_timeout=15000`,
+      // as every bay's pool: sessions in UTC (database/pool)
+      options: `-c search_path=${schema} -c statement_timeout=15000 -c timezone=UTC`,
     });
     // as created from util/db-schema/compute-cloud-volumes.ts and
     // compute-resource-events.ts
@@ -1018,6 +1019,35 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
       await expect(
         listOwnerCloudVolumes(owner, { after: "not a cursor" }),
       ).rejects.toThrow(/invalid cloud volume list cursor/);
+      // the cursor's time is UTC, to the microsecond
+      expect(everything[0].cursor).toBe(
+        `2026-12-01T04:00:00.123456|${ids[4]}`,
+      );
+      // a session in another time zone reads the stored times as its local
+      // time: the cursor is still in UTC, and paging still works
+      const utcPool = pool;
+      const database = (pool as any).options.database;
+      const schemaPath = `${(pool as any).options.options}`.match(
+        /search_path=(\S+)/,
+      )![1];
+      const eastern = new Pool({
+        database,
+        max: 1,
+        options: `-c search_path=${schemaPath} -c timezone=America/New_York`,
+      });
+      try {
+        pool = eastern;
+        const first = await listOwnerCloudVolumes(owner, { limit: 1 });
+        expect(first[0].cursor).toBe(`2026-12-01T09:00:00.123456|${ids[4]}`);
+        const next = await listOwnerCloudVolumes(owner, {
+          after: first[0].cursor,
+          limit: 1,
+        });
+        expect(next.map((v) => v.id)).toEqual([ids[3]]);
+      } finally {
+        pool = utcPool;
+        await eastern.end();
+      }
     });
 
     test("a legacy expiry is cleared and nothing is deleted, even long past it", async () => {
