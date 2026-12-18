@@ -196,6 +196,18 @@ test("a run dies with a hub killed outright: setpriv --pdeathsig with no sandbox
   expect(
     hubSbCloudDiesWithHub({ COCALC_SB_CLOUD_SANDBOX: wrap }, setpriv),
   ).toBe(false);
+  // the documented wrapper: the flag as its own argument (review W4)
+  expect(
+    hubSbCloudDiesWithHub(
+      {
+        COCALC_SB_CLOUD_SANDBOX: JSON.stringify([
+          "/usr/local/bin/sb-cloud-sandbox",
+          "--die-with-parent",
+        ]),
+      },
+      setpriv,
+    ),
+  ).toBe(true);
   expect(
     hubSbCloudDiesWithHub({ COCALC_SB_CLOUD_SANDBOX: "not json" }, setpriv),
   ).toBe(false);
