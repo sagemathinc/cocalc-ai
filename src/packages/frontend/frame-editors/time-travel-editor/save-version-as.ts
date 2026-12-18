@@ -1,0 +1,245 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+/*
+Save the version of a document shown in TimeTravel as a new file in the same
+project, so it can be printed, exported or downloaded with the usual tools.
+The original file and its history are never modified.
+
+- Plain text documents: the version's string *is* the file content, so it is
+  written directly.
+- Structured (syncdb) documents such as Jupyter notebooks: the on-disk format
+  differs from the history's string form (e.g., .ipynb JSON versus the
+  internal jsonl records).  Instead of converting, we copy the original file to
+  the new path (so metadata like the kernel comes along), open the copy in the
+  background, replace its live content with the version exactly like
+  "Restore This Version" does, and let the editor write it to disk.
+*/
+
+import { redux } from "@cocalc/frontend/app-framework";
+import { webapp_client } from "@cocalc/frontend/webapp-client";
+import type { Document } from "@cocalc/sync/editor/generic/types";
+import { once, until } from "@cocalc/util/async-utils";
+import { filename_extension, path_split } from "@cocalc/util/misc";
+import { displayPath, normalizeAbsolutePath } from "@cocalc/util/path-model";
+import { isObjectDoc } from "./view-document";
+
+// How long to wait for the background editor of the new file to be ready.
+const OPEN_TIMEOUT_MS = 60_000;
+
+function pad2(n: number): string {
+  return `${n}`.padStart(2, "0");
+}
+
+// YYYY-MM-DD-HHMM in the browser's local time, which is how TimeTravel shows
+// the version's time to the user.
+export function formatVersionStamp(time: Date | number): string {
+  const d = typeof time === "number" ? new Date(time) : time;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(
+    d.getDate(),
+  )}-${pad2(d.getHours())}${pad2(d.getMinutes())}`;
+}
+
+// /dir/hw1.ipynb at 2026-12-18 13:42 --> /dir/hw1-2026-12-18-1342.ipynb
+export function defaultSaveVersionAsPath(
+  docpath: string,
+  time: Date | number,
+): string {
+  const { head, tail } = path_split(docpath);
+  const stamp = formatVersionStamp(time);
+  const ext = filename_extension(tail);
+  const base = ext ? tail.slice(0, tail.length - ext.length - 1) : tail;
+  const name = ext && base ? `${base}-${stamp}.${ext}` : `${tail}-${stamp}`;
+  return head ? `${head}/${name}` : name;
+}
+
+function isInside(path: string, root: string): boolean {
+  return root === "/" || path === root || path.startsWith(`${root}/`);
+}
+
+// Turns what the user typed into an absolute path in the project, or explains
+// why it can't be used.  Relative paths are relative to the original file's
+// directory and "~" is the project's home directory.  The result must stay in
+// the home directory (or the original file's directory, for files outside of
+// home), must differ from the original and, for structured documents, must
+// keep the extension so the same editor opens it.
+export function resolveSaveVersionAsPath({
+  input,
+  docpath,
+  home,
+}: {
+  input: string;
+  docpath: string;
+  home: string;
+}): { path: string; error?: undefined } | { path?: undefined; error: string } {
+  const value = input.trim();
+  if (!value) {
+    return { error: "Enter a name for the new file." };
+  }
+  if (value.endsWith("/")) {
+    return { error: "Enter a file name, not a directory." };
+  }
+  const homeDir = normalizeAbsolutePath(home);
+  const original = normalizeAbsolutePath(docpath);
+  const dir = normalizeAbsolutePath(path_split(original).head || "/");
+  let expanded = value;
+  if (value === "~") {
+    expanded = homeDir;
+  } else if (value.startsWith("~/")) {
+    expanded = `${homeDir}/${value.slice(2)}`;
+  }
+  const path = normalizeAbsolutePath(expanded, dir);
+  if (path === homeDir || path === dir || path === "/") {
+    return { error: "Enter a file name, not a directory." };
+  }
+  if (!isInside(path, homeDir) && !isInside(path, dir)) {
+    return {
+      error: "The new file must be inside the project's home directory.",
+    };
+  }
+  if (path === original) {
+    return {
+      error: "Choose a name different from the original file.",
+    };
+  }
+  const ext = filename_extension(original);
+  if (isObjectDoc(original) && filename_extension(path) !== ext) {
+    return { error: `The new file name must end in .${ext}.` };
+  }
+  return { path };
+}
+
+export function defaultSaveVersionAsInput({
+  docpath,
+  time,
+  home,
+}: {
+  docpath: string;
+  time: Date | number;
+  home: string;
+}): string {
+  return displayPath(defaultSaveVersionAsPath(docpath, time), home);
+}
+
+export class SaveVersionAsTargetExistsError extends Error {
+  constructor(public readonly path: string) {
+    super(`A file named ${path} already exists.`);
+    this.name = "SaveVersionAsTargetExistsError";
+  }
+}
+
+// The new file was created as a copy of the original, but replacing its
+// content with the selected version failed.  We leave the copy in place
+// (deleting a file the user may already have open is worse) and say so.
+export class SaveVersionAsRestoreError extends Error {
+  constructor(
+    public readonly path: string,
+    cause: unknown,
+  ) {
+    super(
+      `Created ${path} as a copy of the current file, but could not replace its content with the selected version: ${cause}`,
+    );
+    this.name = "SaveVersionAsRestoreError";
+  }
+}
+
+// Same lookup TimeTravel uses for the original file's live document.
+export function getSyncDocFromEditorActions(actions) {
+  if (actions.path?.endsWith(".course")) {
+    return actions.course_actions?.syncdb;
+  }
+  return actions._syncstring;
+}
+
+export async function saveVersionAs({
+  project_id,
+  docpath,
+  target,
+  doc,
+}: {
+  project_id: string;
+  docpath: string;
+  target: string;
+  doc: Document;
+}): Promise<void> {
+  const projectActions = redux.getProjectActions(project_id);
+  const fs = projectActions.fs();
+  if (await fs.exists(target)) {
+    throw new SaveVersionAsTargetExistsError(target);
+  }
+  if (!isObjectDoc(docpath)) {
+    await webapp_client.project_client.write_text_file({
+      project_id,
+      path: target,
+      content: doc.to_str(),
+    });
+  } else {
+    if (await fs.exists(docpath)) {
+      await fs.cp(docpath, target, { errorOnExist: true, force: false });
+    } else {
+      // The original was deleted; an empty file is a valid starting point
+      // for every structured editor (e.g., Jupyter creates a new notebook).
+      await webapp_client.project_client.write_text_file({
+        project_id,
+        path: target,
+        content: "",
+      });
+    }
+    try {
+      await restoreVersionInto({ project_id, path: target, doc });
+    } catch (err) {
+      throw new SaveVersionAsRestoreError(target, err);
+    }
+  }
+  await projectActions.open_file({ path: target, foreground: true });
+}
+
+async function restoreVersionInto({
+  project_id,
+  path,
+  doc,
+}: {
+  project_id: string;
+  path: string;
+  doc: Document;
+}): Promise<void> {
+  const projectActions = redux.getProjectActions(project_id);
+  await projectActions.open_file({
+    path,
+    foreground: false,
+    explicit: false,
+    wait_for_ready: true,
+  });
+  let editorActions: any = undefined;
+  let syncdoc: any = undefined;
+  await until(
+    () => {
+      editorActions = redux.getEditorActions(project_id, path);
+      syncdoc =
+        editorActions == null
+          ? undefined
+          : getSyncDocFromEditorActions(editorActions);
+      return syncdoc != null && syncdoc.get_state() != "closed";
+    },
+    { timeout: OPEN_TIMEOUT_MS, start: 100, max: 1000 },
+  );
+  const jupyter = editorActions.jupyter_actions;
+  if (jupyter != null) {
+    // Also waits until the copied .ipynb has been loaded into the live
+    // notebook, so that load can't overwrite the version we set below.
+    await jupyter.wait_until_ready();
+  } else if (syncdoc.get_state() != "ready") {
+    await once(syncdoc, "ready");
+  }
+  // Exactly what revert does for a Document that isn't in this history.
+  syncdoc.from_str(doc.to_str());
+  await syncdoc.commit({ emitChangeImmediately: true });
+  if (jupyter != null) {
+    // writes the live notebook to the .ipynb file
+    await jupyter.save();
+  } else {
+    await syncdoc.save_to_disk();
+  }
+}

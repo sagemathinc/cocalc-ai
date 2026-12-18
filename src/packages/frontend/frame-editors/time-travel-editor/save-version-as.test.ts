@@ -1,0 +1,281 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+import { EventEmitter } from "events";
+
+const calls: string[] = [];
+const mockFs = {
+  exists: jest.fn(),
+  cp: jest.fn(),
+};
+const mockProjectActions = {
+  fs: () => mockFs,
+  open_file: jest.fn(),
+};
+const mockGetEditorActions = jest.fn();
+const mockWriteTextFile = jest.fn();
+
+jest.mock("@cocalc/frontend/app-framework", () => ({
+  redux: {
+    getProjectActions: () => mockProjectActions,
+    getEditorActions: (...args) => mockGetEditorActions(...args),
+  },
+}));
+
+jest.mock("@cocalc/frontend/webapp-client", () => ({
+  webapp_client: {
+    project_client: {
+      write_text_file: (opts) => mockWriteTextFile(opts),
+    },
+  },
+}));
+
+import {
+  defaultSaveVersionAsInput,
+  defaultSaveVersionAsPath,
+  formatVersionStamp,
+  resolveSaveVersionAsPath,
+  saveVersionAs,
+  SaveVersionAsRestoreError,
+  SaveVersionAsTargetExistsError,
+} from "./save-version-as";
+
+const TIME = new Date(2026, 11, 18, 13, 42, 59);
+
+function fakeDoc(str: string) {
+  return { to_str: () => str } as any;
+}
+
+beforeEach(() => {
+  calls.length = 0;
+  jest.clearAllMocks();
+  mockFs.exists.mockResolvedValue(false);
+  mockFs.cp.mockImplementation(async (src, dest) => {
+    calls.push(`cp ${src} ${dest}`);
+  });
+  mockWriteTextFile.mockImplementation(async ({ path }) => {
+    calls.push(`write ${path}`);
+  });
+  mockProjectActions.open_file.mockImplementation(async (opts) => {
+    calls.push(`open ${opts.path} ${opts.foreground ? "fg" : "bg"}`);
+  });
+});
+
+describe("default file name", () => {
+  it("formats the version time as YYYY-MM-DD-HHMM in local time", () => {
+    expect(formatVersionStamp(TIME)).toBe("2026-12-18-1342");
+    expect(formatVersionStamp(new Date(2026, 0, 2, 3, 4).valueOf())).toBe(
+      "2026-01-02-0304",
+    );
+  });
+
+  it("inserts the stamp before the extension", () => {
+    expect(defaultSaveVersionAsPath("/home/user/hw/hw1.ipynb", TIME)).toBe(
+      "/home/user/hw/hw1-2026-12-18-1342.ipynb",
+    );
+    expect(defaultSaveVersionAsPath("/home/user/a.tar.gz", TIME)).toBe(
+      "/home/user/a.tar-2026-12-18-1342.gz",
+    );
+  });
+
+  it("appends the stamp to names without an extension", () => {
+    expect(defaultSaveVersionAsPath("/home/user/Makefile", TIME)).toBe(
+      "/home/user/Makefile-2026-12-18-1342",
+    );
+    expect(defaultSaveVersionAsPath("/home/user/.bashrc", TIME)).toBe(
+      "/home/user/.bashrc-2026-12-18-1342",
+    );
+  });
+
+  it("shows paths in the home directory relative to ~", () => {
+    expect(
+      defaultSaveVersionAsInput({
+        docpath: "/home/user/hw1.ipynb",
+        time: TIME,
+        home: "/home/user",
+      }),
+    ).toBe("~/hw1-2026-12-18-1342.ipynb");
+  });
+});
+
+describe("resolveSaveVersionAsPath", () => {
+  const resolve = (input: string, docpath = "/home/user/hw/hw1.md") =>
+    resolveSaveVersionAsPath({ input, docpath, home: "/home/user" });
+
+  it("resolves relative, ~ and absolute paths", () => {
+    expect(resolve("old.md")).toEqual({ path: "/home/user/hw/old.md" });
+    expect(resolve("  ~/x/old.md ")).toEqual({ path: "/home/user/x/old.md" });
+    expect(resolve("/home/user/old.md")).toEqual({
+      path: "/home/user/old.md",
+    });
+    expect(resolve("../old.md")).toEqual({ path: "/home/user/old.md" });
+  });
+
+  it("rejects empty names, directories and the original file", () => {
+    expect(resolve("  ").error).toMatch(/Enter a name/);
+    expect(resolve("sub/").error).toMatch(/not a directory/);
+    expect(resolve("~").error).toMatch(/not a directory/);
+    expect(resolve("hw1.md").error).toMatch(/different from the original/);
+  });
+
+  it("rejects paths outside of the home directory", () => {
+    expect(resolve("../../other/x.md").error).toMatch(/home directory/);
+    expect(resolve("/etc/passwd").error).toMatch(/home directory/);
+    // files outside of home may be saved next to the original
+    expect(resolve("y.txt", "/tmp/work/x.txt")).toEqual({
+      path: "/tmp/work/y.txt",
+    });
+  });
+
+  it("requires the same extension for structured documents", () => {
+    expect(resolve("x.txt", "/home/user/hw1.ipynb").error).toMatch(
+      /end in \.ipynb/,
+    );
+    expect(resolve("x.ipynb", "/home/user/hw1.ipynb")).toEqual({
+      path: "/home/user/x.ipynb",
+    });
+    // text documents can be saved under any name
+    expect(resolve("x.txt", "/home/user/a.py")).toEqual({
+      path: "/home/user/x.txt",
+    });
+  });
+});
+
+describe("saveVersionAs", () => {
+  it("writes a text version directly and opens it", async () => {
+    await saveVersionAs({
+      project_id: "p",
+      docpath: "/home/user/a.md",
+      target: "/home/user/a-old.md",
+      doc: fakeDoc("# old"),
+    });
+    expect(mockWriteTextFile).toHaveBeenCalledWith({
+      project_id: "p",
+      path: "/home/user/a-old.md",
+      content: "# old",
+    });
+    expect(mockFs.cp).not.toHaveBeenCalled();
+    expect(calls).toEqual([
+      "write /home/user/a-old.md",
+      "open /home/user/a-old.md fg",
+    ]);
+  });
+
+  it("refuses to overwrite an existing file", async () => {
+    mockFs.exists.mockResolvedValue(true);
+    await expect(
+      saveVersionAs({
+        project_id: "p",
+        docpath: "/home/user/a.md",
+        target: "/home/user/b.md",
+        doc: fakeDoc("x"),
+      }),
+    ).rejects.toBeInstanceOf(SaveVersionAsTargetExistsError);
+    expect(mockWriteTextFile).not.toHaveBeenCalled();
+    expect(mockProjectActions.open_file).not.toHaveBeenCalled();
+  });
+
+  function fakeSyncdb(state = "ready") {
+    const syncdb: any = new EventEmitter();
+    syncdb.get_state = () => state;
+    syncdb.from_str = jest.fn((s) => calls.push(`from_str ${s}`));
+    syncdb.commit = jest.fn(async (opts) =>
+      calls.push(`commit ${JSON.stringify(opts)}`),
+    );
+    syncdb.save_to_disk = jest.fn(async () => calls.push("save_to_disk"));
+    return syncdb;
+  }
+
+  it("restores a notebook version into a copy of the original", async () => {
+    mockFs.exists.mockImplementation(
+      async (path) => path === "/home/user/hw1.ipynb",
+    );
+    const syncdb = fakeSyncdb();
+    const jupyter_actions = {
+      wait_until_ready: jest.fn(async () => calls.push("wait_until_ready")),
+      save: jest.fn(async () => calls.push("jupyter save")),
+    };
+    mockGetEditorActions.mockImplementation((_project_id, path) =>
+      calls.some((c) => c.startsWith(`open ${path} bg`))
+        ? { path, _syncstring: syncdb, jupyter_actions }
+        : undefined,
+    );
+    await saveVersionAs({
+      project_id: "p",
+      docpath: "/home/user/hw1.ipynb",
+      target: "/home/user/hw1-old.ipynb",
+      doc: fakeDoc('{"type":"cell"}'),
+    });
+    expect(mockFs.cp).toHaveBeenCalledWith(
+      "/home/user/hw1.ipynb",
+      "/home/user/hw1-old.ipynb",
+      { errorOnExist: true, force: false },
+    );
+    expect(calls).toEqual([
+      "cp /home/user/hw1.ipynb /home/user/hw1-old.ipynb",
+      "open /home/user/hw1-old.ipynb bg",
+      "wait_until_ready",
+      'from_str {"type":"cell"}',
+      'commit {"emitChangeImmediately":true}',
+      "jupyter save",
+      "open /home/user/hw1-old.ipynb fg",
+    ]);
+    expect(syncdb.save_to_disk).not.toHaveBeenCalled();
+    expect(mockWriteTextFile).not.toHaveBeenCalled();
+  });
+
+  it("waits for a non-Jupyter syncdb to be ready and saves it to disk", async () => {
+    mockFs.exists.mockImplementation(
+      async (path) => path === "/home/user/t.tasks",
+    );
+    const syncdb = fakeSyncdb("init");
+    mockGetEditorActions.mockReturnValue({
+      path: "/home/user/t-old.tasks",
+      _syncstring: syncdb,
+    });
+    syncdb.from_str.mockImplementation((s) => {
+      calls.push(`from_str ${s}`);
+    });
+    const done = saveVersionAs({
+      project_id: "p",
+      docpath: "/home/user/t.tasks",
+      target: "/home/user/t-old.tasks",
+      doc: fakeDoc("{}"),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(syncdb.from_str).not.toHaveBeenCalled();
+    syncdb.emit("ready");
+    await done;
+    expect(calls).toEqual([
+      "cp /home/user/t.tasks /home/user/t-old.tasks",
+      "open /home/user/t-old.tasks bg",
+      "from_str {}",
+      'commit {"emitChangeImmediately":true}',
+      "save_to_disk",
+      "open /home/user/t-old.tasks fg",
+    ]);
+  });
+
+  it("reports when the copy was made but the version could not be set", async () => {
+    mockFs.exists.mockImplementation(
+      async (path) => path === "/home/user/t.tasks",
+    );
+    const syncdb = fakeSyncdb();
+    syncdb.commit.mockRejectedValue(new Error("boom"));
+    mockGetEditorActions.mockReturnValue({
+      path: "/home/user/t-old.tasks",
+      _syncstring: syncdb,
+    });
+    const err = await saveVersionAs({
+      project_id: "p",
+      docpath: "/home/user/t.tasks",
+      target: "/home/user/t-old.tasks",
+      doc: fakeDoc("{}"),
+    }).catch((err) => err);
+    expect(err).toBeInstanceOf(SaveVersionAsRestoreError);
+    expect(err.message).toMatch(/Created \/home\/user\/t-old.tasks .*boom/);
+    expect(calls).not.toContain("open /home/user/t-old.tasks fg");
+  });
+});
