@@ -13,7 +13,7 @@ A managed VM's /home lives in R2 (sb-cloud volumes), not on a provider volume. T
 
 **A drive, not a backup** (William, Dec 18 2026, 11:06-11:11 AM PST: "\"cloud drive\" is a drive, not a backup. It should be modeled on Google Persistent Disks, not Google Cloud Storage."; "a fundamental property of a backup is that it should be in a different location than the data being backed up. Here we conflate things: the cloud drive _is_ the backup."). The user-facing text (approved by William): "Cloud drive is not backed up. It is saved about every 15 minutes and when the VM stops; if the VM is lost, changes since the last save can be lost. To back up data stored here, copy it periodically (via rsync) to your project's home directory or use your own backup solution (e.g., Backblaze)." It is shown in the Create VM form and the delete/Keep dialog, with a "Details" link to the user docs page `projects/cloud-drive` (src/packages/docs).
 
-The aim is cheap storage (about $0.015/GB-month), no egress, and free movement between regions and providers when GPUs are scarce. Target: a university pilot on Feb 1. End-to-end on the dev site by Jan 10.
+The aim is cheap storage (R2 Standard: $0.015/GB-month now, $0.0185 from March 2027), no egress, and free movement between regions and providers when GPUs are scarce. Target: a university pilot on Feb 1. End-to-end on the dev site by Jan 10.
 
 ## Storage modes (create form, per VM)
 
@@ -284,6 +284,7 @@ Each of these is a gate; the launch health check "Managed VM cloud /home" (Admin
 - [ ] **Hub-side sb-cloud is sandboxed** (`COCALC_SB_CLOUD_SANDBOX`; see "sb-cloud on the hub"): it parses repository data that VMs write. Enforced: without it (or the development override) the hub runs no sb-cloud and refuses new cloud /home VMs. Before real users: `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED` is unset, the health check names the sandbox, and the canary check above passes (the sandboxed process can't read the hub's config directory). Record one real readiness run too: on the production hub, with the real pinned binary through the sandbox, the launch health check shows `Hub sb-cloud: pinned build <sha256 prefix>` and names the sandbox (the probe, `sb-cloud --help`, was once tested only against a stub and called a flag the real binary lacks).
 - [ ] **Saves while running work on every provider used** (a periodic save succeeds within 15 minutes of a start on RunPod, Hyperstack and Nebius; no `save_overdue`).
 - [ ] The "Before production" items above (dedicated parent key, narrowed admin token).
+- [ ] **Old meter rows are dev-only:** storage day rows written before `kept_at` existed (the earlier meter, only on the dev site lite2b) have `kept` NULL and aren't re-marked; confirm none exist outside dev before charging starts.
 - [ ] **Kept /home never expires on every bay:** before promising this for existing rows, retire the older expiry workers on every bay (deploy this version everywhere), so no bay still runs the old sweep that deleted kept volumes past their expiry.
 
 ## Retention policy
@@ -427,7 +428,7 @@ Built in `server/compute/cloud-home/deletion.ts`.
 - **Charging (to build):**
   - each day's maximum × $0.05 / GB-month, from the day rows (never from the display estimate);
   - billed to the VM's funding source on days with its VM (course funding covers it), and to the owner on kept days (`kept`); the payer for a day is resolved from the row's owner, VM and `kept` (when charging is built: record the resolved payer, or document how it is resolved once);
-  - with a minimum of one week per volume: a volume deleted within a week of a peak is charged the rest of that week at its peak daily size (William: "no matter what you are charged for at least one week of storage"). The delete and keep choices say so;
+  - no minimum charge and no fee after deletion (William, Dec 18 2026: "yes, definitely drop that"): a volume is billed through the day its deletion is requested (the meter stops at that day); without the R2 lock its storage is gone after one cleanup pass. Cleanup retries are never billed;
   - no free allowance;
   - no egress charges.
 - Retention runs also report the repository size (`repository_bytes`, history included): a meter event, corrected by the next measurement.

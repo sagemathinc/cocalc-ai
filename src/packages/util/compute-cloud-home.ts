@@ -6,14 +6,15 @@
 // Cloud /home storage pricing (William, Dec 18 2026): $0.05 per GB per
 // month, metered as each day's maximum stored size (history included); no
 // free allowance; course funding covers it; kept /home (VM deleted, /home
-// kept) is charged to its owner, until the owner deletes it; each volume is
-// charged for at least one week of storage.
+// kept) is charged to its owner, until the owner deletes it. No minimum
+// charge (William, Dec 18 2026: "yes, definitely drop that"): without the
+// R2 lock, a deleted volume's storage is gone after one cleanup pass.
 
 export const CLOUD_HOME_STORAGE_USD_PER_GB_MONTH = 0.05;
 
 /** The price as the owner reads it, wherever storage is chosen or kept. */
 export const CLOUD_HOME_STORAGE_PRICE_TEXT =
-  "$0.05 per GB per month, on each day's largest stored size, with a one-week minimum";
+  "$0.05 per GB per month, on each day's largest stored size";
 
 /** The monthly storage cost of this many bytes. */
 export function cloudHomeStorageMonthlyUsd(bytes: number): number {

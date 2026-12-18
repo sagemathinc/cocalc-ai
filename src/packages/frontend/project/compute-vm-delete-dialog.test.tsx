@@ -62,7 +62,7 @@ describe("deleting a VM", () => {
     await waitFor(() => expect(onDelete).toHaveBeenCalledWith("delete"));
   });
 
-  it("both choices give the storage price and the one-week minimum; Keep gives /home's size when known", async () => {
+  it("both choices give the storage price, with no minimum charge; Keep gives /home's size when known", async () => {
     const { unmount } = render(
       <ComputeVmDeleteDialog
         vm={vm({ cloud_home_status: { stored_bytes: 2_500_000_000 } })}
@@ -75,7 +75,8 @@ describe("deleting a VM", () => {
     for (const choice of [keep, remove]) {
       const label = choice.closest("label")!;
       expect(label).toHaveTextContent("$0.05 per GB per month");
-      expect(label).toHaveTextContent("one-week minimum");
+      // no minimum charge (William, Dec 18 2026), no 7-day storage lock
+      expect(label).not.toHaveTextContent(/minimum|7 days|storage lock/);
     }
     expect(keep.closest("label")).toHaveTextContent(
       "/home stores about 2.5 GB now (about $0.13/month).",
