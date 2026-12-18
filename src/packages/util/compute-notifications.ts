@@ -15,8 +15,10 @@ export interface ComputeResourceNotice {
   id: string;
   account_id: string;
   resource_id: string;
-  /** cloud_volume: a kept cloud /home volume (only with action delete,
-   * phase requested and reason cloud_home_volume_expiring) */
+  /** cloud_volume: a kept cloud /home volume (only with action delete and
+   * reason cloud_home_volume_kept: the reminder that it is still stored and
+   * billed; or, legacy, phase requested and reason
+   * cloud_home_volume_expiring) */
   resource_kind: "vm" | "volume" | "cloud_volume";
   resource_name: string;
   action: "stop" | "delete";
@@ -29,6 +31,8 @@ export interface ComputeResourceNotice {
    * many days a renewal gives */
   expires_at?: string;
   renew_days?: number;
+  /** cloud_home_volume_kept: its stored size in bytes, when known */
+  stored_bytes?: number;
 }
 
 export const COMPUTE_RESOURCE_NOTICE_REASONS = [
@@ -42,8 +46,12 @@ export const COMPUTE_RESOURCE_NOTICE_REASONS = [
   "cloud_home_save_blocked",
   /** restoring /home failed: the VM was stopped */
   "cloud_home_restore_failed",
-  /** a kept cloud /home volume is deleted soon unless renewed */
+  /** legacy: a kept cloud /home volume is deleted soon unless renewed (kept
+   * volumes no longer expire) */
   "cloud_home_volume_expiring",
+  /** a kept cloud /home volume is still stored, and billed, until its owner
+   * deletes it (a periodic reminder) */
+  "cloud_home_volume_kept",
 ] as const;
 
 export type ComputeResourceNoticeReason =

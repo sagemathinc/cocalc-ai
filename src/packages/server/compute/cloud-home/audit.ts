@@ -30,7 +30,8 @@ export type CloudVolumeAuditAction =
   | "cloud_home_retention_run"
   | "cloud_home_retention_failed"
   | "cloud_home_volume_renewed"
-  | "cloud_home_volume_expiry_notified";
+  | "cloud_home_volume_expiry_notified"
+  | "cloud_home_volume_kept_reminded";
 
 /** At most one sampled event per volume and action in this window: a
  * periodic save runs every 15 minutes, so this caps those at 96 a day. */

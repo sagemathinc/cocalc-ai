@@ -6,6 +6,10 @@ import {
   type ComputeResourceNotice,
 } from "@cocalc/util/compute-notifications";
 import { fundingId } from "@cocalc/util/compute-funding";
+import {
+  formatStorageMonthly,
+  formatStoredBytes,
+} from "@cocalc/util/compute-cloud-home";
 
 /** Internal bay-service endpoint. Delivery follows account authority, while the
  * work record and all resource operations remain at the owning bay.
@@ -16,6 +20,7 @@ export async function receiveComputeResourceNotice(
   for (const id of [notice.id, notice.account_id, notice.resource_id])
     fundingId(id, "Notice identity");
   const expiring = notice.reason === "cloud_home_volume_expiring";
+  const keptReminder = notice.reason === "cloud_home_volume_kept";
   if (
     !["vm", "volume", "cloud_volume"].includes(notice.resource_kind) ||
     !["stop", "delete"].includes(notice.action) ||
@@ -26,8 +31,16 @@ export async function receiveComputeResourceNotice(
     (notice.resource_kind === "volume" && notice.action === "stop") ||
     (notice.reason != null &&
       !COMPUTE_RESOURCE_NOTICE_REASONS.includes(notice.reason)) ||
-    // a kept cloud /home volume's expiry: only that, fully described
-    (notice.resource_kind === "cloud_volume") !== expiring ||
+    // a kept cloud /home volume: its reminder (or, legacy, its expiry) only
+    (notice.resource_kind === "cloud_volume") !== (expiring || keptReminder) ||
+    (keptReminder &&
+      (notice.action !== "delete" ||
+        notice.phase !== "completed" ||
+        (notice.stored_bytes != null &&
+          !(
+            Number.isSafeInteger(notice.stored_bytes) &&
+            notice.stored_bytes >= 0
+          )))) ||
     (expiring &&
       (notice.action !== "delete" ||
         notice.phase !== "requested" ||
@@ -38,6 +51,7 @@ export async function receiveComputeResourceNotice(
         notice.renew_days! > 366)) ||
     (notice.reason != null &&
       !expiring &&
+      !keptReminder &&
       (notice.resource_kind !== "vm" || notice.action !== "stop"))
   )
     throw Error("Invalid resource notice");
@@ -79,7 +93,11 @@ export async function receiveComputeResourceNotice(
           : notice.resource_kind === "vm"
             ? "The VM's boot disk, installed software, and data on that disk are removed on deletion. A separate home volume has its own retention and funding policy."
             : "Data on this home volume is removed on deletion. There is no automatic VM or volume backup.";
-      const expiry = expiring ? keptHomeExpiryText(notice) : undefined;
+      const expiry = expiring
+        ? keptHomeExpiryText(notice)
+        : keptReminder
+          ? keptHomeReminderText(notice)
+          : undefined;
       const summary = {
         notice_type: "billing_compute_resource_lifecycle",
         title: expiry
@@ -125,7 +143,23 @@ export async function receiveComputeResourceNotice(
   });
 }
 
-/** The notice for a kept cloud /home volume that expires soon. */
+/** The reminder that a kept cloud /home volume is still stored, and
+ * billed, until its owner deletes it (it is never deleted automatically). */
+function keptHomeReminderText(notice: ComputeResourceNotice): {
+  title: string;
+  body: string;
+} {
+  const size =
+    notice.stored_bytes != null
+      ? ` (${formatStoredBytes(notice.stored_bytes)}, ${formatStorageMonthly(notice.stored_bytes)})`
+      : "";
+  return {
+    title: `Kept /home data is still stored${size}: ${notice.resource_name}`,
+    body: `The /home kept from the deleted VM ${notice.resource_name} is still stored, and billed as storage, until you delete it. It is never deleted automatically. If you no longer need it, delete it under "Kept /home data" on the VMs page (or run \`cocalc vm volume cloud delete ${notice.resource_id}\`): it is unreadable at once and billing stops. Checked ${new Date(notice.observed_at).toISOString()}.`,
+  };
+}
+
+/** Legacy: the notice for a kept cloud /home volume that expires soon. */
 function keptHomeExpiryText(notice: ComputeResourceNotice): {
   title: string;
   body: string;

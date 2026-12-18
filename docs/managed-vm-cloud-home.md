@@ -337,6 +337,11 @@ Built in `server/compute/cloud-home/deletion.ts`.
 
 **Kept volumes don't expire** (`server/compute/cloud-home/expiry.ts`, run by the cleanup sweep):
 
+- **Reminders:** kept data stays, and is billed as storage, until its owner deletes it, so the owner is reminded it is there:
+  - **Notifications** through the compute notifications ("Kept /home data is still stored (34 GB, $1.70/month)", reason `cloud_home_volume_kept`, with how to delete it). They go out at once for a volume the system kept (the owner didn't choose Keep), then every 30 days after it was kept (`kept_reminded_at`). Each is sent once per 30-day period; a failed delivery is retried. Audit: `cloud_home_volume_kept_reminded`.
+  - **A banner** at the top of the VMs page while any /home is kept ("You are keeping the /home of N deleted VMs (size, monthly cost)"), with a button to the list. Dismissing it hides it for two weeks, in that browser.
+  - The list ("Kept /home data") shows each one's stored size and monthly cost (the last measurement plus what saves added since).
+
 - The sweep only clears an expiry set before kept volumes stopped expiring (`expires_at`, `expiry_notified_days`). Nothing is deleted automatically; the auto-delete path (`delete_reason='expired'`) is removed, and the value remains only for existing audit rows.
 - **Renew** (legacy, owner only, fresh auth; agents can't): `compute.renewCloudVolume`, or `cocalc vm volume cloud renew <id>`. It now only clears such an expiry. Audit: `cloud_home_volume_renewed`.
 

@@ -14,6 +14,10 @@
 import { Alert, Button, Modal, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useCallback, useEffect, useState } from "react";
+import {
+  formatStorageMonthly,
+  formatStoredBytes,
+} from "@cocalc/util/compute-cloud-home";
 import type { ComputeCloudVolume } from "@cocalc/conat/hub/api/compute";
 import { TimeAgo } from "@cocalc/frontend/components";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
@@ -59,8 +63,11 @@ export default function KeptCloudHomes({
   refreshKey,
   runFreshAuthAction,
   newIdempotencyKey,
+  onVolumes,
 }: {
   api: KeptCloudHomesApi;
+  /** told the list whenever it is loaded (for the page's banner) */
+  onVolumes?: (volumes: ComputeCloudVolume[]) => void;
   browserId?: string;
   /** changes when the list may have changed (e.g. a VM was deleted) */
   refreshKey?: unknown;
@@ -77,7 +84,9 @@ export default function KeptCloudHomes({
 
   const load = useCallback(async () => {
     try {
-      setVolumes(await api.listCloudVolumes({}));
+      const list = await api.listCloudVolumes({});
+      setVolumes(list);
+      onVolumes?.(list);
       setError(undefined);
     } catch (err) {
       setError(`${err}`);
@@ -166,6 +175,21 @@ export default function KeptCloudHomes({
       key: "saved",
       render: (_, v) =>
         v.last_save_at ? <TimeAgo date={v.last_save_at} /> : "never",
+    },
+    {
+      title: "Stored",
+      key: "stored",
+      render: (_, v) =>
+        v.state !== "kept" ? null : v.stored_bytes == null ? (
+          <Text style={{ color: UI_COLORS.secondary }}>not measured yet</Text>
+        ) : (
+          <Text>
+            {formatStoredBytes(v.stored_bytes)}{" "}
+            <Text style={{ color: UI_COLORS.secondary }}>
+              · {formatStorageMonthly(v.stored_bytes)}
+            </Text>
+          </Text>
+        ),
     },
     {
       title: "Deleted on",
@@ -259,5 +283,64 @@ export default function KeptCloudHomes({
         style={{ marginTop: 12 }}
       />
     </section>
+  );
+}
+
+/** How long a dismissed banner stays hidden. */
+export const KEPT_HOME_BANNER_SNOOZE_MS = 14 * 24 * 3600_000;
+const BANNER_KEY = "cocalc-kept-cloud-home-banner-dismissed";
+
+/** The reminder at the top of the VMs page that kept /home data is still
+ * stored, and billed, until deleted (it is never deleted automatically).
+ * Dismissing it hides it for two weeks, on this browser. */
+export function KeptCloudHomesBanner({
+  volumes,
+  onReview,
+  now = () => Date.now(),
+  storage = typeof localStorage === "undefined" ? undefined : localStorage,
+}: {
+  volumes: ComputeCloudVolume[];
+  onReview?: () => void;
+  now?: () => number;
+  storage?: Pick<Storage, "getItem" | "setItem">;
+}) {
+  const [dismissedAt, setDismissedAt] = useState<number>(() =>
+    Number(storage?.getItem(BANNER_KEY) ?? 0),
+  );
+  const kept = volumes.filter((v) => v.state === "kept");
+  if (!kept.length || now() - dismissedAt < KEPT_HOME_BANNER_SNOOZE_MS) {
+    return null;
+  }
+  const measured = kept.filter((v) => v.stored_bytes != null);
+  const bytes = measured.reduce((t, v) => t + (v.stored_bytes ?? 0), 0);
+  const size = measured.length
+    ? ` (${formatStoredBytes(bytes)}, ${formatStorageMonthly(bytes)}${measured.length < kept.length ? " so far" : ""})`
+    : "";
+  const what =
+    kept.length === 1
+      ? "the /home of 1 deleted VM"
+      : `the /home of ${kept.length} deleted VMs`;
+  return (
+    <Alert
+      showIcon
+      closable
+      type="info"
+      role="status"
+      title={`You are keeping ${what}${size}.`}
+      description="Kept /home data stays, and is billed as storage, until you delete it. It is never deleted automatically."
+      action={
+        onReview ? (
+          <Button size="small" onClick={onReview}>
+            Review kept /home data
+          </Button>
+        ) : undefined
+      }
+      onClose={() => {
+        const at = now();
+        storage?.setItem(BANNER_KEY, `${at}`);
+        setDismissedAt(at);
+      }}
+      style={{ marginBottom: 12 }}
+    />
   );
 }

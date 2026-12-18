@@ -69,6 +69,48 @@ describe("compute resource notices", () => {
     expect(createGraph).not.toHaveBeenCalled();
   });
 
+  it("reminds the owner a kept cloud /home is still stored and billed, with its size", async () => {
+    const kept = {
+      ...notice,
+      resource_kind: "cloud_volume" as const,
+      action: "delete" as const,
+      phase: "completed" as const,
+      reason: "cloud_home_volume_kept" as const,
+      observed_at: "2026-12-18T12:00:00.000Z",
+      stored_bytes: 34_000_000_000,
+    };
+    await receiveComputeResourceNotice(kept);
+    const payload = (createGraph.mock.calls.at(-1) as any)[0].input
+      .payload_json;
+    expect(payload.title).toBe(
+      "Kept /home data is still stored (34 GB, $1.70/month): gpu-box",
+    );
+    expect(payload.body_markdown).toContain("never deleted automatically");
+    expect(payload.body_markdown).toContain(
+      `cocalc vm volume cloud delete ${notice.resource_id}`,
+    );
+    // without a known size, no size
+    await receiveComputeResourceNotice({
+      ...kept,
+      id: "33333333-3333-4333-8333-333333333333",
+      stored_bytes: undefined,
+    });
+    expect(
+      (createGraph.mock.calls.at(-1) as any)[0].input.payload_json.title,
+    ).toBe("Kept /home data is still stored: gpu-box");
+    for (const bad of [
+      { ...kept, action: "stop" },
+      { ...kept, phase: "requested" },
+      { ...kept, resource_kind: "vm" },
+      { ...kept, stored_bytes: -1 },
+      { ...kept, stored_bytes: 1.5 },
+    ]) {
+      await expect(receiveComputeResourceNotice(bad as any)).rejects.toThrow(
+        "Invalid resource notice",
+      );
+    }
+  });
+
   it("tells the owner a kept cloud /home expires soon, and how to renew", async () => {
     const expiring = {
       ...notice,

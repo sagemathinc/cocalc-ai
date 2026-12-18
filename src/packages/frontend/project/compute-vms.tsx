@@ -35,6 +35,7 @@ import { useComputeVmCatalog } from "./use-compute-vm-catalog";
 import type {
   ComputeAgentGrant,
   ComputeCatalog,
+  ComputeCloudVolume,
   ComputeVolume,
   ComputeVm,
   ComputeVmProjectAccess,
@@ -205,7 +206,7 @@ import VmShutdownButton from "./compute-vm-shutdown-button";
 import ComputeVmDeleteDialog, {
   type CloudHomeOnDelete,
 } from "./compute-vm-delete-dialog";
-import KeptCloudHomes from "./compute-vm-kept-homes";
+import KeptCloudHomes, { KeptCloudHomesBanner } from "./compute-vm-kept-homes";
 import CloudHomeSaveStatus, {
   canSaveCloudHomeNow,
 } from "./compute-vm-cloud-home-status";
@@ -4140,6 +4141,7 @@ export function ProjectComputeVms({
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
   const [deleteVmTarget, setDeleteVmTarget] = useState<ComputeVm>();
   const [keptHomesRefresh, setKeptHomesRefresh] = useState(0);
+  const [keptHomes, setKeptHomes] = useState<ComputeCloudVolume[]>([]);
 
   const load = async ({
     refreshCatalogAndGrants = true,
@@ -6128,6 +6130,14 @@ export function ProjectComputeVms({
             style={{ marginBottom: 12 }}
           />
         )}
+      <KeptCloudHomesBanner
+        volumes={keptHomes}
+        onReview={() =>
+          document
+            .getElementById("kept-cloud-home-title")
+            ?.scrollIntoView({ behavior: "smooth", block: "start" })
+        }
+      />
       {notice && (
         <Alert
           closable
@@ -6262,6 +6272,7 @@ export function ProjectComputeVms({
             refreshKey={keptHomesRefresh}
             runFreshAuthAction={runFreshAuthAction}
             newIdempotencyKey={uuid}
+            onVolumes={setKeptHomes}
           />
         </>
       )}

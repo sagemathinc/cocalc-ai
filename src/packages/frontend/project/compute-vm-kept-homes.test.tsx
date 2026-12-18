@@ -9,6 +9,7 @@ import userEvent from "@testing-library/user-event";
 import { ConfigProvider } from "antd";
 import type { ReactElement } from "react";
 import KeptCloudHomes, {
+  KeptCloudHomesBanner,
   KEPT_HOME_DELETE_TEXT,
   keptHomeExpiryDate,
 } from "./compute-vm-kept-homes";
@@ -64,6 +65,40 @@ function setup(
 }
 
 describe("Kept /home data", () => {
+  it("shows each kept /home's stored size and monthly cost, and tells the page", async () => {
+    const onVolumes = jest.fn();
+    const list = [
+      {
+        ...kept,
+        expires_at: null,
+        renew_days: null,
+        stored_bytes: 2_500_000_000,
+      },
+      {
+        ...kept,
+        id: "55555555-5555-4555-8555-555555555555",
+        vm_name: "other",
+        expires_at: null,
+        renew_days: null,
+        stored_bytes: null,
+      },
+    ];
+    render(
+      <KeptCloudHomes
+        api={{ listCloudVolumes: async () => list } as any}
+        runFreshAuthAction={async () => true}
+        newIdempotencyKey={() => "k"}
+        onVolumes={onVolumes}
+      />,
+    );
+    expect(await screen.findByText("2.5 GB")).toBeInTheDocument();
+    expect(screen.getByText("· $0.13/month")).toBeInTheDocument();
+    expect(screen.getByText("not measured yet")).toBeInTheDocument();
+    // no renew without an expiry
+    expect(screen.queryByRole("button", { name: /Renew/ })).toBeNull();
+    expect(onVolumes).toHaveBeenCalledWith(list);
+  });
+
   it("shows nothing when nothing is kept", async () => {
     const { api } = setup([]);
     await waitFor(() => expect(api.listCloudVolumes).toHaveBeenCalled());
@@ -219,5 +254,97 @@ describe("Kept /home data", () => {
       name: "Kept /home data",
     });
     expect(within(section).queryByRole("button", { name: /Renew/ })).toBeNull();
+  });
+});
+
+describe("KeptCloudHomesBanner", () => {
+  const base = {
+    id: "v1",
+    role: "home" as const,
+    state: "kept" as const,
+    owning_bay_id: "bay-0",
+    vm_id: "vm1",
+    vm_name: "gpu-box",
+    detached_at: null,
+    last_save_at: null,
+    created_at: null,
+    delete_requested_at: null,
+    cleanup_waiting: false,
+  };
+  const store = () => {
+    const m = new Map<string, string>();
+    return {
+      getItem: (k: string) => m.get(k) ?? null,
+      setItem: (k: string, v: string) => void m.set(k, v),
+    };
+  };
+
+  it("says kept /home is still stored and billed, with its size and cost, and snoozes for two weeks", async () => {
+    const storage = store();
+    let t = Date.parse("2026-12-18T08:00:00Z");
+    const onReview = jest.fn();
+    const volumes = [
+      { ...base, stored_bytes: 30_000_000_000 },
+      { ...base, id: "v2", stored_bytes: 4_000_000_000 },
+      { ...base, id: "v3", state: "deleting" as const, stored_bytes: 1 },
+    ];
+    const { unmount } = render(
+      <KeptCloudHomesBanner
+        volumes={volumes}
+        onReview={onReview}
+        now={() => t}
+        storage={storage}
+      />,
+    );
+    expect(
+      screen.getByText(
+        "You are keeping the /home of 2 deleted VMs (34 GB, $1.70/month).",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/never deleted automatically/)).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Review kept /home data" }),
+    );
+    expect(onReview).toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: /close/i }));
+    expect(screen.queryByText(/You are keeping/)).toBeNull();
+    unmount();
+    // still dismissed a week later; back after two weeks
+    t += 7 * 24 * 3600_000;
+    const again = render(
+      <KeptCloudHomesBanner
+        volumes={volumes}
+        now={() => t}
+        storage={storage}
+      />,
+    );
+    expect(screen.queryByText(/You are keeping/)).toBeNull();
+    again.unmount();
+    t += 8 * 24 * 3600_000;
+    render(
+      <KeptCloudHomesBanner
+        volumes={volumes}
+        now={() => t}
+        storage={storage}
+      />,
+    );
+    expect(screen.getByText(/You are keeping/)).toBeInTheDocument();
+  });
+
+  it("shows nothing without kept /home, and no size when none is measured", () => {
+    const { container, unmount } = render(
+      <KeptCloudHomesBanner volumes={[]} storage={store()} />,
+    );
+    expect(container).toBeEmptyDOMElement();
+    unmount();
+    render(
+      <KeptCloudHomesBanner
+        volumes={[{ ...base, stored_bytes: null }]}
+        storage={store()}
+      />,
+    );
+    expect(
+      screen.getByText("You are keeping the /home of 1 deleted VM."),
+    ).toBeInTheDocument();
   });
 });

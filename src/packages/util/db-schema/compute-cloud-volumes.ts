@@ -47,6 +47,10 @@ Table({
       pg_type: "VARCHAR(16)",
       desc: "Why the volume is kept: owner (the owner chose Keep when deleting the VM) or system (the system deleted the VM: expired lease, billing). Sets the renewal period.",
     },
+    kept_reminded_at: {
+      type: "timestamp",
+      desc: "When the owner was last reminded that this kept volume is still stored (and billed): kept volumes are never deleted automatically.",
+    },
     expiry_notified_days: {
       type: "integer",
       desc: "The last expiry notice sent for the current expires_at: 7 or 1 (days before). Cleared on renewal.",

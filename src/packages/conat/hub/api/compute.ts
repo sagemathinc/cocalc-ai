@@ -253,12 +253,14 @@ export interface ComputeCloudVolume {
   delete_requested_at: string | Date | null;
   /** deleting, but some stored bytes are still locked (retried daily) */
   cleanup_waiting: boolean;
-  /** a kept volume is deleted after this unless renewed (null while
-   * deleting, or before a system-deleted VM's volume is detached) */
+  /** Legacy: kept volumes no longer expire (they stay, billed, until the
+   * owner deletes them), so this is always null now. */
   expires_at?: string | Date | null;
-  /** how many days a renewal keeps it from then: 180 if the owner chose
-   * Keep, 30 if the system deleted the VM */
+  /** Legacy: always null (nothing to renew). */
   renew_days?: number | null;
+  /** its stored size in bytes, history included: the last measurement plus
+   * what saves added since (null: not measured and nothing saved yet) */
+  stored_bytes?: number | null;
 }
 
 export interface ComputeVmInstanceTiming {
@@ -656,9 +658,9 @@ export interface ComputeApi
     id: string;
     idempotency_key: string;
   }) => Promise<ComputeCloudVolume[]>;
-  /** Renew a kept cloud /home volume (owner only, fresh auth): it then
-   * expires renew_days from now (never earlier than before). Returns the
-   * new list. */
+  /** Legacy (owner only, fresh auth): kept volumes no longer expire; this
+   * clears an expiry set before they stopped expiring. Returns the new
+   * list. */
   renewCloudVolume: (opts: {
     account_id?: string;
     browser_id?: string;

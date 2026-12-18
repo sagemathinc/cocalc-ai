@@ -3580,6 +3580,7 @@ export async function listCloudVolumes(opts: {
     cleanup_waiting: v.state === "deleting" && !!v.cleanup_error,
     expires_at: v.expires_at,
     renew_days: v.renew_days,
+    stored_bytes: v.stored_bytes,
   }));
 }
 

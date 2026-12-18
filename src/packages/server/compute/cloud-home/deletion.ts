@@ -25,7 +25,8 @@
 // can delete it later the same way. A kept volume is never deleted
 // automatically (William, Dec 18 2026: like a provider disk, deleted with
 // the VM or never): it stays, and is billed, until its owner deletes it;
-// expires_at is no longer set; a legacy expiry is cleared (expiry.ts).
+// expires_at is no longer set; a legacy expiry is cleared, and the owner
+// is reminded the data is still there (expiry.ts).
 
 import getLogger from "@cocalc/backend/logger";
 import {
@@ -467,6 +468,9 @@ export interface OwnerCloudVolume {
   expires_at: Date | null;
   /** legacy: always null */
   renew_days: number | null;
+  /** stored size in bytes, history included (estimate: last measurement
+   * plus what saves added since) */
+  stored_bytes: number | null;
 }
 
 /** The owner's volumes without a live VM: kept ones, and ones being
@@ -478,7 +482,8 @@ export async function listOwnerCloudVolumes(
     `SELECT v.id, v.role, v.state, v.owning_bay_id,
             COALESCE(v.vm_id, v.detached_from_vm_id) AS vm_id,
             vm.name AS vm_name, v.detached_at, v.last_push_at, v.created_at,
-            v.delete_requested_at, v.cleanup_error, v.kept_by
+            v.delete_requested_at, v.cleanup_error, v.kept_by,
+            v.stored_bytes, v.pushed_bytes_since_measured
        FROM compute_cloud_volumes v
        LEFT JOIN compute_vms vm
          ON vm.id = COALESCE(v.vm_id, v.detached_from_vm_id)
@@ -504,6 +509,11 @@ export async function listOwnerCloudVolumes(
     cleanup_error: row.cleanup_error ?? null,
     expires_at: null,
     renew_days: null,
+    stored_bytes:
+      row.stored_bytes == null && row.pushed_bytes_since_measured == null
+        ? null
+        : Number(row.stored_bytes ?? 0) +
+          Number(row.pushed_bytes_since_measured ?? 0),
   }));
 }
 

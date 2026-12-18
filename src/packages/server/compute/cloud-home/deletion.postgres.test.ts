@@ -895,7 +895,7 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
     expect(bucket.objects.size).toBe(0);
   });
 
-  describe("kept volumes never expire", () => {
+  describe("kept volumes never expire; their owners are reminded", () => {
     const DAY = 24 * 3600_000;
     const notices: any[] = [];
     const notify = async (n: any) => {
@@ -975,6 +975,81 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
       expect(
         notices.some((n) => n.reason === "cloud_home_volume_expiring"),
       ).toBe(false);
+    });
+
+    test("reminders: at once when the system kept it, then every 30 days; once per period; retried on failure", async () => {
+      const owner = randomUUID();
+      // the owner chose Keep: no reminder until 30 days later
+      const mine = await vmWithVolumes(owner);
+      await recordVmDeletion({
+        vm_id: mine.vm_id,
+        cloud_home: "keep",
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: "keep",
+      });
+      await vmDeleted(mine.vm_id);
+      await pool.query(
+        `UPDATE compute_cloud_volumes
+            SET stored_bytes=2000000000, pushed_bytes_since_measured=500000000
+          WHERE id=$1`,
+        [mine.volumes[0].id],
+      );
+      // the system kept this one: the owner is told at once
+      const system = await vmWithVolumes(owner);
+      await pool.query(
+        "UPDATE compute_vms SET desired_state='deleted' WHERE id=$1",
+        [system.vm_id],
+      );
+      await vmDeleted(system.vm_id);
+      // a live VM's volume: never
+      const live = await vmWithVolumes(owner);
+
+      await maintainKeptCloudVolumes({ notify });
+      await maintainKeptCloudVolumes({ notify });
+      expect(notices.map((n) => n.resource_id)).toEqual([system.volumes[0].id]);
+      expect(notices[0]).toMatchObject({
+        account_id: owner,
+        resource_kind: "cloud_volume",
+        action: "delete",
+        phase: "completed",
+        reason: "cloud_home_volume_kept",
+      });
+
+      // 30 days after the owner kept it: reminded, with its size
+      notices.length = 0;
+      await keptDaysAgo(mine.volumes[0].id, 31);
+      await maintainKeptCloudVolumes({ notify });
+      await maintainKeptCloudVolumes({ notify });
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toMatchObject({
+        resource_id: mine.volumes[0].id,
+        stored_bytes: 2500000000,
+      });
+      expect((await row(mine.volumes[0].id)).kept_reminded_at).not.toBeNull();
+      expect(
+        (await events(mine.volumes[0].id)).filter(
+          (e) => e.action === "cloud_home_volume_kept_reminded",
+        ),
+      ).toHaveLength(1);
+
+      // another 30 days: a new reminder, with another id; a failed delivery
+      // is retried (not marked sent)
+      notices.length = 0;
+      await keptDaysAgo(mine.volumes[0].id, 31);
+      await maintainKeptCloudVolumes({
+        notify: async () => {
+          throw new Error("account bay unreachable");
+        },
+      });
+      await maintainKeptCloudVolumes({ notify });
+      expect(notices).toHaveLength(1);
+      expect(notices.every((n) => n.resource_id !== live.volumes[0].id)).toBe(
+        true,
+      );
+      expect(Date.now() - DAY).toBeLessThan(
+        new Date((await row(mine.volumes[0].id)).kept_reminded_at).valueOf(),
+      );
     });
 
     test("renewing (legacy) clears an expiry; a deleted volume can't be", async () => {

@@ -1,0 +1,29 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// Cloud /home storage pricing (William, Dec 18 2026): $0.05 per GB per
+// month, metered as each day's maximum stored size (history included); no
+// free allowance; course funding covers it; kept /home (VM deleted, /home
+// kept) is charged the same, until its owner deletes it.
+
+export const CLOUD_HOME_STORAGE_USD_PER_GB_MONTH = 0.05;
+
+/** The monthly storage cost of this many bytes. */
+export function cloudHomeStorageMonthlyUsd(bytes: number): number {
+  return (Math.max(0, bytes) / 1e9) * CLOUD_HOME_STORAGE_USD_PER_GB_MONTH;
+}
+
+/** "1.2 GB", "340 MB" */
+export function formatStoredBytes(bytes: number): string {
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(bytes >= 1e10 ? 0 : 1)} GB`;
+  if (bytes >= 1e6) return `${Math.round(bytes / 1e6)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1e3))} KB`;
+}
+
+/** "$0.06/month"; below a cent, "under $0.01/month" */
+export function formatStorageMonthly(bytes: number): string {
+  const usd = cloudHomeStorageMonthlyUsd(bytes);
+  return usd < 0.01 ? "under $0.01/month" : `$${usd.toFixed(2)}/month`;
+}
