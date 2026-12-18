@@ -34,6 +34,7 @@ function bucketStatuses(
     config_ok: true,
     problems: [],
     checked_at: new Date("2026-12-18T00:00:00Z"),
+    account_id: "acct",
     ...over[region],
   }));
 }
@@ -56,7 +57,7 @@ function deps(
     tmpfs?: boolean;
     unsandboxed?: boolean;
     buckets?: VmHomeBucketStatus[];
-    scope?: { problems: string[] } | { error: string };
+    scope?: { problems: string[]; missing?: string[] } | { error: string };
     provisioning?: boolean;
   } = {},
 ): Partial<CloudHomeHealthDeps> {
@@ -85,9 +86,13 @@ function deps(
     },
     supportsRetention: async () => opts.supports ?? true,
     secretsOnTmpfs: async () => opts.tmpfs ?? true,
-    bucketPrefix: async () => "site",
+    target: async () => ({ prefix: "site", accountId: "acct" }),
+    now: () => new Date("2026-12-18T00:30:00Z"),
     buckets: async () => opts.buckets ?? bucketStatuses(),
-    parentKeyScope: async () => opts.scope ?? { problems: [] },
+    parentKeyScope: async () => {
+      const scope = opts.scope ?? { problems: [] };
+      return "error" in scope ? scope : { missing: [], ...scope };
+    },
     provisioning: async () => opts.provisioning ?? true,
   };
 }
@@ -176,6 +181,83 @@ describe("the per-region buckets", () => {
     const h = await cloudHomeHealth(deps({ provisioning: false, buckets: [] }));
     expect(h.details.join("\n")).toMatch(/Bucket provisioning is off/);
     expect(h.newVmsAllowed).toBe(false);
+  });
+
+  test("a bucket the parent key doesn't reach is excluded; the others still admit VMs", async () => {
+    const one = await cloudHomeHealth(
+      deps({
+        scope: {
+          problems: ["the parent key isn't allowed site-vmhome-enam"],
+          missing: ["site-vmhome-enam"],
+        },
+      }),
+    );
+    expect(one.level).toBe("critical");
+    expect(one.details.join("\n")).toMatch(
+      /Storage Eastern North America \(enam\): site-vmhome-enam NOT USABLE.*parent key isn't allowed this bucket/,
+    );
+    expect(one.newVmsAllowed).toBe(true);
+    // none reachable: refused
+    const none = deps({
+      scope: {
+        problems: ["the parent key isn't allowed any"],
+        missing: R2_REGIONS.map((r) => `site-vmhome-${r}`),
+      },
+    });
+    expect((await cloudHomeHealth(none)).newVmsAllowed).toBe(false);
+    await expect(assertNewCloudHomeVmAllowed(none)).rejects.toThrow(
+      NO_STORAGE_MESSAGE,
+    );
+  });
+
+  test("missed hourly checks: a warning after hours, unusable after a day", async () => {
+    const at = (iso: string) =>
+      cloudHomeHealth({
+        ...deps(),
+        now: () => new Date(iso),
+      });
+    const late = await at("2026-12-18T05:00:00Z");
+    expect(late.level).toBe("warning");
+    expect(late.details.join("\n")).toMatch(
+      /last checked 5 h ago; hourly checks are being missed/,
+    );
+    expect(late.newVmsAllowed).toBe(true);
+    const dead = await at("2026-12-19T03:00:00Z");
+    expect(dead.level).toBe("critical");
+    expect(dead.details.join("\n")).toMatch(/the hourly check isn't running/);
+    expect(dead.newVmsAllowed).toBe(false);
+  });
+
+  test("a result from another Cloudflare account is not this account's", async () => {
+    const h = await cloudHomeHealth(
+      deps({ buckets: bucketStatuses({ weur: { account_id: "old" } }) }),
+    );
+    expect(h.level).toBe("warning");
+    expect(h.details.join("\n")).toMatch(
+      /site-vmhome-weur last checked in another Cloudflare account/,
+    );
+  });
+
+  test("the retention override's sentence follows the final admission", async () => {
+    const d = (buckets: VmHomeBucketStatus[]) =>
+      deps({
+        settings: {
+          managed_vm_home_retention_enabled: false,
+          managed_vm_home_allow_without_retention: true,
+        },
+        buckets,
+      });
+    const allowed = await cloudHomeHealth(d(bucketStatuses()));
+    expect(allowed.newVmsAllowed).toBe(true);
+    expect(allowed.details).toContain(
+      "New cloud /home VMs are allowed anyway (Managed VM /home: allow without retention).",
+    );
+    const blocked = await cloudHomeHealth(d([]));
+    expect(blocked.newVmsAllowed).toBe(false);
+    expect(blocked.details.join("\n")).not.toMatch(/allowed anyway/);
+    expect(blocked.details).toContain(
+      "Managed VM /home: allow without retention is on, but new cloud /home VMs are still refused: no region's storage is usable.",
+    );
   });
 
   test("no verified region: new VMs are refused", async () => {

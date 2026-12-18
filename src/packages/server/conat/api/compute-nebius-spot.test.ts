@@ -212,7 +212,9 @@ jest.mock("@cocalc/server/compute/cloud-home/health", () => ({
 jest.mock("@cocalc/server/compute/cloud-home/config", () => ({
   ...jest.requireActual("@cocalc/server/compute/cloud-home/config"),
   getCloudHomeConfig: async () =>
-    cloudHomeConfigured ? { bucketPrefix: "test" } : undefined,
+    cloudHomeConfigured
+      ? { bucketPrefix: "test", r2: { account_id: "acct" } }
+      : undefined,
 }));
 // the regions whose cloud /home bucket is verified
 let mockUsableCloudHomeRegions = ["enam", "weur"];
