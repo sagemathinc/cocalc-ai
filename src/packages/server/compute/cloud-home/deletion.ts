@@ -477,8 +477,12 @@ export interface OwnerCloudVolume {
 /** The most volumes one page lists. */
 export const OWNER_CLOUD_VOLUME_PAGE_MAX = 500;
 
-/** "<sort time to the microsecond>|<id>": the list's order is by sort
- * time (when it was detached, deleted, or created) newest first, then id. */
+/** "<sort time in UTC to the microsecond>|<id>": the list's order is by
+ * sort time (when it was detached, deleted, or created) newest first, then
+ * id. The time is UTC on every bay: timestamps are stored without a time
+ * zone and every pool session is UTC (database/pool), and the query
+ * converts from the session's time zone explicitly anyway, so cursors from
+ * different bays compare as text. */
 const CURSOR =
   /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6})\|([0-9a-f-]{36})$/;
 
@@ -489,6 +493,16 @@ export function parseOwnerCloudVolumeCursor(cursor: string): {
   const m = CURSOR.exec(`${cursor ?? ""}`);
   if (!m) throw new Error("invalid cloud volume list cursor");
   return { at: m[1], id: m[2] };
+}
+
+/** The list's order of two cursors: negative if `a` comes first (newer,
+ * or as new with the smaller id: uuid order is the lowercase hex order). */
+export function compareOwnerCloudVolumeCursors(
+  a: { at: string; id: string },
+  b: { at: string; id: string },
+): number {
+  if (a.at !== b.at) return a.at > b.at ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
 /** The owner's volumes without a live VM: kept ones, and ones being
@@ -516,8 +530,11 @@ export async function listOwnerCloudVolumes(
               COALESCE(v.vm_id, v.detached_from_vm_id) AS vm_id,
               vm.name AS vm_name, v.detached_at, v.last_push_at, v.created_at,
               v.delete_requested_at, v.cleanup_error, v.kept_by,
-              COALESCE(v.detached_at, v.delete_requested_at, v.created_at,
-                       'epoch'::timestamp) AS sort_at
+              -- in UTC (see CURSOR)
+              (COALESCE(v.detached_at, v.delete_requested_at, v.created_at,
+                        'epoch'::timestamp)
+                 AT TIME ZONE current_setting('TimeZone')) AT TIME ZONE 'UTC'
+                AS sort_at
          FROM compute_cloud_volumes v
          LEFT JOIN compute_vms vm
            ON vm.id = COALESCE(v.vm_id, v.detached_from_vm_id)

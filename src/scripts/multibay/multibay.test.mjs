@@ -6272,15 +6272,21 @@ describe("cloud /home volumes on a bay other than the owner's home", () => {
   });
 
   it("renews and deletes a volume at its owning bay", async () => {
-    const before = new Date((await volumeRow(ATTACHED, onAttached)).expires_at);
+    // (the row has a legacy expiry)
+    assert.notEqual((await volumeRow(ATTACHED, onAttached)).expires_at, null);
     const renewed = await carol.client.call("compute.renewCloudVolume", {
       id: onAttached,
       idempotency_key: randomUUID(),
     });
     assert.ok(renewed.some((v) => v.id === onSeed));
-    const after = new Date((await volumeRow(ATTACHED, onAttached)).expires_at);
-    // kept by the owner: 180 days from the renewal
-    assert.ok(after.valueOf() - before.valueOf() > 150 * 24 * 3600_000);
+    // renewing only clears the legacy expiry: kept volumes never expire
+    assert.equal((await volumeRow(ATTACHED, onAttached)).expires_at, null);
+    const [still] = await carol.client.call("compute.listCloudVolumes", {
+      id: onAttached,
+    });
+    assert.equal(still?.id, onAttached);
+    assert.equal(still.state, "kept");
+    assert.equal(still.expires_at, null);
 
     const listed = await carol.client.call("compute.deleteCloudVolume", {
       id: onAttached,
@@ -6292,6 +6298,144 @@ describe("cloud /home volumes on a bay other than the owner's home", () => {
     assert.equal(row.delete_reason, "volume-delete");
     // the seed's volume is untouched
     assert.equal((await volumeRow(SEED, onSeed)).shredded, false);
+  });
+
+  /** kept volumes with fixed detach times (UTC), put in place at once */
+  async function keptVolumesAt(bay, owner_account_id, rows) {
+    await runInBay(
+      cluster,
+      bay,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         \`INSERT INTO compute_cloud_volumes (id, vm_id, owner_account_id,
+            owning_bay_id, role, bucket, password_encrypted, state,
+            detached_from_vm_id, detached_at, expires_at, kept_by,
+            created_at, updated_at)
+          SELECT r.id, NULL, $2, $3, 'home', 'vm-home', 'test-ciphertext',
+            'ready', gen_random_uuid(), r.at, NOW() + interval '20 days',
+            'owner', NOW(), NOW()
+            FROM unnest($1::uuid[], $4::timestamp[]) AS r(id, at)\`,
+         [${JSON.stringify(rows.map((r) => r.id))},
+          ${JSON.stringify(owner_account_id)}, ${JSON.stringify(bay)},
+          ${JSON.stringify(rows.map((r) => r.at))}]);`,
+    );
+  }
+
+  /** a uuid that sorts by its first 8 hex digits */
+  const uuidWith = (prefix) => `${prefix}${randomUUID().slice(8)}`;
+
+  /** every page at `limit`, through the first empty one */
+  async function walk(account, limit) {
+    const ids = [];
+    const cursors = [];
+    let after;
+    for (let pages = 0; pages < 20; pages += 1) {
+      const page = await account.client.call("compute.listCloudVolumes", {
+        ...(after ? { after } : {}),
+        limit,
+      });
+      assert.ok(page.length <= limit);
+      if (!page.length) return { ids, cursors };
+      ids.push(...page.map((v) => v.id));
+      cursors.push(...page.map((v) => v.cursor));
+      after = page[page.length - 1].cursor;
+    }
+    throw Error("the list didn't end");
+  }
+
+  it("pages across both bays in one order: ties by id, split at a page boundary, and a 1-µs neighbor", async () => {
+    const erin = await createAccount(cluster, {
+      home_bay_id: SEED,
+      name: "erin",
+    });
+    erin.client = await client(erin);
+    const T = "2026-11-01T12:00:00.500000";
+    const newest = {
+      id: uuidWith("0a000000"),
+      at: "2026-11-01T12:00:01.500000",
+    };
+    const tieSeed = { id: uuidWith("10000000"), at: T };
+    const tieAttached = { id: uuidWith("20000000"), at: T };
+    // 1 µs older, with the smallest id: time comes first
+    const neighbor = {
+      id: uuidWith("00000000"),
+      at: "2026-11-01T12:00:00.499999",
+    };
+    const oldest = {
+      id: uuidWith("30000000"),
+      at: "2026-11-01T11:59:59.500000",
+    };
+    await keptVolumesAt(SEED, erin.account_id, [newest, tieSeed, oldest]);
+    await keptVolumesAt(ATTACHED, erin.account_id, [tieAttached, neighbor]);
+    const order = [newest, tieSeed, tieAttached, neighbor, oldest].map(
+      (v) => v.id,
+    );
+    // one at a time: the tie is split between pages
+    const one = await walk(erin, 1);
+    assert.deepEqual(one.ids, order);
+    assert.deepEqual(
+      one.cursors,
+      [newest, tieSeed, tieAttached, neighbor, oldest].map(
+        (v) => `${v.at}|${v.id}`,
+      ),
+    );
+    // two at a time: pages [newest, tieSeed], [tieAttached, neighbor], [oldest]
+    assert.deepEqual((await walk(erin, 2)).ids, order);
+    // one big page: the same order
+    assert.deepEqual(
+      (await erin.client.call("compute.listCloudVolumes", {})).map((v) => v.id),
+      order,
+    );
+  });
+
+  it("looks up, renews and deletes a remote volume behind the first page", async () => {
+    const fay = await createAccount(cluster, {
+      home_bay_id: SEED,
+      name: "fay",
+    });
+    fay.client = await client(fay);
+    // more remote volumes than a page (the old 500 cap), all newer
+    const newer = Array.from({ length: 501 }, (_, i) => ({
+      id: randomUUID(),
+      at: new Date(Date.UTC(2026, 10, 2) + i * 1000)
+        .toISOString()
+        .replace("Z", "000"),
+    }));
+    const target = { id: randomUUID(), at: "2026-10-01T00:00:00.000000" };
+    await keptVolumesAt(ATTACHED, fay.account_id, [...newer, target]);
+    const onHome = { id: randomUUID(), at: "2026-11-01T00:00:00.000000" };
+    await keptVolumesAt(SEED, fay.account_id, [onHome]);
+
+    const first = await fay.client.call("compute.listCloudVolumes", {});
+    assert.equal(first.length, 500);
+    assert.ok(!first.some((v) => v.id === target.id));
+    // by id: exactly that one, from its owning bay
+    const [found, ...more] = await fay.client.call("compute.listCloudVolumes", {
+      id: target.id,
+    });
+    assert.equal(more.length, 0);
+    assert.equal(found.id, target.id);
+    assert.equal(found.owning_bay_id, ATTACHED);
+
+    await fay.client.call("compute.renewCloudVolume", {
+      id: target.id,
+      idempotency_key: randomUUID(),
+    });
+    assert.equal((await volumeRow(ATTACHED, target.id)).expires_at, null);
+    await fay.client.call("compute.deleteCloudVolume", {
+      id: target.id,
+      idempotency_key: randomUUID(),
+    });
+    const row = await volumeRow(ATTACHED, target.id);
+    assert.equal(row.state, "deleting");
+    assert.equal(row.shredded, true);
+    const [deleting] = await fay.client.call("compute.listCloudVolumes", {
+      id: target.id,
+    });
+    assert.equal(deleting?.state, "deleting");
+    // the others are untouched
+    assert.equal((await volumeRow(SEED, onHome.id)).shredded, false);
+    assert.equal((await volumeRow(ATTACHED, newer[0].id)).shredded, false);
   });
 
   it("refuses an unknown volume", async () => {

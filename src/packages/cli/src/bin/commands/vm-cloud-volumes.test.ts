@@ -6,7 +6,12 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { Command } from "commander";
-import { findCloudVolume, listAllCloudVolumes, registerVmCommand } from "./vm";
+import {
+  cloudVolumeOutcome,
+  findCloudVolume,
+  listAllCloudVolumes,
+  registerVmCommand,
+} from "./vm";
 
 const ID = "44444444-4444-4444-8444-444444444444";
 const kept = {
@@ -260,4 +265,52 @@ it("reads every page of kept volumes, and looks a full id up directly", async ()
     "00000000-0000-4000-8000-000000000500",
   );
   assert.equal(byPrefix.id, many[500].id);
+});
+
+it("stops a list whose pages don't advance", async () => {
+  const page = Array.from({ length: 500 }, (_, i) => ({
+    ...kept,
+    id: `00000000-0000-4000-8000-${`${i}`.padStart(12, "0")}`,
+    cursor: `2026-12-17T10:00:00.000000|${i}`,
+  }));
+  // the same full page again
+  await assert.rejects(
+    listAllCloudVolumes({ listCloudVolumes: async () => page } as any),
+    /didn't advance/,
+  );
+});
+
+it("a delete or renew reports the target, also beyond the first page or purged", async () => {
+  const target = { ...kept, id: "55555555-5555-4555-8555-555555555555" };
+  const other = { ...kept, id: "66666666-6666-4666-8666-666666666666" };
+  const asked: any[] = [];
+  const compute = (rows: any[]) => ({
+    listCloudVolumes: async (opts: any) => {
+      asked.push(opts);
+      return rows;
+    },
+  });
+  // in the returned first page
+  assert.equal(
+    (
+      await cloudVolumeOutcome(compute([]) as any, target.id, [target as any])
+    )[0].id,
+    target.id,
+  );
+  assert.deepEqual(asked, []);
+  // not in it: looked up by id
+  const deleting = { ...target, state: "deleting" };
+  const found = await cloudVolumeOutcome(
+    compute([deleting]) as any,
+    target.id,
+    [other as any],
+  );
+  assert.equal(found[0].id, target.id);
+  assert.match(String(found[0].state), /deleting/);
+  assert.deepEqual(asked, [{ id: target.id }]);
+  // gone: deleted
+  assert.deepEqual(
+    await cloudVolumeOutcome(compute([]) as any, target.id, [other as any]),
+    [{ id: target.id, state: "deleted" }],
+  );
 });

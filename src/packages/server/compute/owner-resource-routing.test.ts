@@ -217,7 +217,8 @@ describe("cloud /home volumes", () => {
     const b = cloudVolume("home", "2026-12-02T00:00:00Z");
     const c = cloudVolume("resource", "2026-12-04T00:00:00Z");
     const d = cloudVolume("resource", "2026-12-01T00:00:00Z");
-    mockLocal.mockResolvedValue([a, b]);
+    // each bay answers its rows after the cursor (a is the boundary)
+    mockLocal.mockResolvedValue([b]);
     mockRemote.mockResolvedValue({
       kind: "cloud_volume",
       resources: [c, d].map((v) => ({ ...v, owner_account_id: owner })),
@@ -227,7 +228,7 @@ describe("cloud /home volumes", () => {
       after,
       limit: 3,
     });
-    expect(listed.map((v) => v.id)).toEqual([a.id, c.id, b.id]);
+    expect(listed.map((v) => v.id)).toEqual([c.id, b.id, d.id]);
     expect(mockRemote).toHaveBeenCalledWith({
       account_id: owner,
       kind: "cloud_volume",
@@ -264,6 +265,93 @@ describe("cloud /home volumes", () => {
     await expect(
       listComputeOwnerCloudVolumes(owner, { limit: 1 }),
     ).rejects.toThrow(/oversized/);
+  });
+
+  it("merges ties by id, and a 1-µs neighbor after them", async () => {
+    const at = "2026-12-05T00:00:00.000001";
+    const row = (bay: string, id: string, time = at) => ({
+      ...cloudVolume(bay, "2026-12-05T00:00:00Z"),
+      id,
+      cursor: `${time}|${id}`,
+      owner_account_id: owner,
+    });
+    const t1 = row("home", "10000000-0000-4000-8000-000000000000");
+    const t2 = row("resource", "20000000-0000-4000-8000-000000000000");
+    const t3 = row("home", "30000000-0000-4000-8000-000000000000");
+    const older = row(
+      "resource",
+      "00000000-0000-4000-8000-000000000000",
+      "2026-12-05T00:00:00.000000",
+    );
+    mockLocal.mockResolvedValue([t1, t3]);
+    mockRemote.mockResolvedValue({
+      kind: "cloud_volume",
+      resources: [t2, older],
+    });
+    expect(
+      (await listComputeOwnerCloudVolumes(owner, { limit: 2 })).map(
+        (v) => v.id,
+      ),
+    ).toEqual([t1.id, t2.id]);
+    // after the tie's first row
+    mockLocal.mockResolvedValue([t3]);
+    mockRemote.mockResolvedValue({
+      kind: "cloud_volume",
+      resources: [t2, older],
+    });
+    expect(
+      (
+        await listComputeOwnerCloudVolumes(owner, {
+          after: t1.cursor,
+          limit: 2,
+        })
+      ).map((v) => v.id),
+    ).toEqual([t2.id, t3.id]);
+  });
+
+  it.each([
+    ["repeats the boundary", "boundary"],
+    ["goes back before the boundary", "stale"],
+    ["is out of order", "order"],
+    ["has a cursor naming another row", "cursor-id"],
+    ["has no cursor", "no-cursor"],
+    ["answers another id", "other-id"],
+    ["answers more than the id", "extra"],
+  ])("rejects a page that %s", async (_, kind) => {
+    const a = cloudVolume("resource", "2026-12-05T00:00:00Z");
+    const b = cloudVolume("resource", "2026-12-04T00:00:00Z");
+    const c = cloudVolume("resource", "2026-12-03T00:00:00Z");
+    let rows: any[] = [b, c];
+    let page: { id?: string; after?: string } = { after: a.cursor };
+    if (kind === "boundary") rows = [a, b];
+    if (kind === "stale")
+      rows = [cloudVolume("resource", "2026-12-06T00:00:00Z")];
+    if (kind === "order") rows = [c, b];
+    if (kind === "cursor-id") rows = [{ ...b, cursor: c.cursor }];
+    if (kind === "no-cursor") rows = [{ ...b, cursor: undefined }];
+    if (kind === "other-id") {
+      page = { id: b.id };
+      rows = [c];
+    }
+    if (kind === "extra") {
+      page = { id: b.id };
+      rows = [b, c];
+    }
+    mockLocal.mockResolvedValue([]);
+    mockRemote.mockResolvedValue({
+      kind: "cloud_volume",
+      resources: rows.map((v) => ({ ...v, owner_account_id: owner })),
+    });
+    await expect(listComputeOwnerCloudVolumes(owner, page)).rejects.toThrow(
+      /Inconsistent compute resource page/,
+    );
+  });
+
+  it("rejects an invalid cursor before asking any bay", async () => {
+    await expect(
+      listComputeOwnerCloudVolumes(owner, { after: "2026-12-05|x" }),
+    ).rejects.toThrow(/invalid cloud volume list cursor/);
+    expect(mockRemote).not.toHaveBeenCalled();
   });
 
   it.each(["owner", "bay", "duplicate", "kind"])(

@@ -10,6 +10,7 @@ import { ConfigProvider } from "antd";
 import type { ReactElement } from "react";
 import KeptCloudHomes, {
   KEPT_HOME_DELETE_TEXT,
+  listAllKeptCloudHomes,
   keptHomeExpiryDate,
 } from "./compute-vm-kept-homes";
 
@@ -73,9 +74,19 @@ describe("Kept /home data", () => {
       renew_days: null,
       cursor: `2026-12-17T10:00:00.000000|${i}`,
     }));
+    // by id: the volume as the server has it now (vm-501 is gone)
+    const byId = new Map<string, any>([
+      [many[500].id, { ...many[500], state: "deleting" }],
+    ]);
     const api = {
       listCloudVolumes: jest.fn(async (opts: any) =>
-        opts.after ? many.slice(500) : many.slice(0, 500),
+        opts.id
+          ? byId.has(opts.id)
+            ? [byId.get(opts.id)]
+            : []
+          : opts.after
+            ? many.slice(500)
+            : many.slice(0, 500),
       ),
       deleteCloudVolume: jest.fn(async ({ id }: any) =>
         many
@@ -98,6 +109,67 @@ describe("Kept /home data", () => {
     expect(api.listCloudVolumes).toHaveBeenCalledWith({
       after: many[499].cursor,
     });
+    // deleting the one beyond the first page: its own state is looked up
+    const user = userEvent.setup();
+    const row = () => screen.getByText("/home of vm-500").closest("tr")!;
+    await user.click(
+      within(row()).getByRole("button", {
+        name: "Delete the kept /home of vm-500",
+      }),
+    );
+    await user.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete /home data",
+      }),
+    );
+    expect(
+      await within(row()).findByText(/Deleted: key removed/),
+    ).toBeInTheDocument();
+    expect(within(row()).queryByText("Kept")).toBeNull();
+    expect(within(row()).queryByRole("button", { name: /Delete/ })).toBeNull();
+    expect(api.listCloudVolumes).toHaveBeenCalledWith({ id: many[500].id });
+  }, 30_000);
+
+  it("drops a volume that is gone after a delete, and stops a list that doesn't advance", async () => {
+    const gone = { ...kept, expires_at: null, renew_days: null };
+    const api = {
+      listCloudVolumes: jest.fn(async (opts: any) => (opts.id ? [] : [gone])),
+      deleteCloudVolume: jest.fn(async () => []),
+      renewCloudVolume: jest.fn(),
+    };
+    const user = userEvent.setup();
+    render(
+      <KeptCloudHomes
+        api={api as any}
+        runFreshAuthAction={async (action) => {
+          await action();
+          return true;
+        }}
+        newIdempotencyKey={() => "k"}
+      />,
+    );
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Delete the kept /home of gpu-box",
+      }),
+    );
+    await user.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete /home data",
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("/home of gpu-box")).toBeNull(),
+    );
+    // the same full page again
+    const page = Array.from({ length: 500 }, (_, i) => ({
+      ...kept,
+      id: `00000000-0000-4000-8000-${`${i}`.padStart(12, "0")}`,
+      cursor: `2026-12-17T10:00:00.000000|${i}`,
+    }));
+    await expect(
+      listAllKeptCloudHomes({ listCloudVolumes: async () => page } as any),
+    ).rejects.toThrow(/didn't advance/);
   });
 
   it("shows nothing when nothing is kept", async () => {
