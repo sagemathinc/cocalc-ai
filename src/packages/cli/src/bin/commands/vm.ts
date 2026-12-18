@@ -1933,7 +1933,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
   cloudVolume
     .command("renew <id>")
     .description(
-      "renew a kept cloud /home volume: it is then kept for its full period from now (180 days if you chose to keep it, 30 if the VM was deleted by the system)",
+      "legacy: kept cloud /home volumes no longer expire (they stay until you delete them); this clears an expiry set before that changed",
     )
     .action(async (id: string, _opts: unknown, command: Command) => {
       const idempotencyKey = randomUUID();

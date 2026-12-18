@@ -5,10 +5,11 @@
 
 // "Kept /home data": the account's cloud /home volumes whose VM was deleted
 // with "Keep /home", and ones being deleted (their key is deleted already;
-// their stored bytes are removed within 7 days). A kept one expires (180 days
-// after the owner chose Keep, 30 after a VM the system deleted) unless it
-// is renewed. Deleting or renewing one needs fresh authentication; deleting
-// asks for confirmation (a hook-based modal, so it follows the app's theme).
+// their stored bytes are removed within 7 days). A kept one is never
+// deleted automatically: it stays, billed as storage, until its owner
+// deletes it. (Renew only clears a legacy expiry.) Deleting or renewing one
+// needs fresh authentication; deleting asks for confirmation (a hook-based
+// modal, so it follows the app's theme).
 
 import { Alert, Button, Modal, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
@@ -234,10 +235,9 @@ export default function KeptCloudHomes({
         Kept /home data
       </Title>
       <Paragraph style={{ color: UI_COLORS.secondary }}>
-        /home of deleted VMs, kept in cloud storage: for 180 days if you chose
-        to keep it, or 30 days if CoCalc deleted the VM (an expired lease or
-        billing). You are notified 7 days and 1 day before; renew to keep it
-        longer.
+        /home of deleted VMs, kept in cloud storage until you delete it (it is
+        never deleted automatically, and is billed as storage while kept). This
+        includes the /home of VMs CoCalc deleted (an expired lease or billing).
       </Paragraph>
       {error && <Alert type="error" showIcon message={error} role="alert" />}
       {notice && (

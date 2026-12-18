@@ -30,7 +30,7 @@ export const CLOUD_HOME_DELETE_TEXT =
   "Deleting this VM also deletes its /home in cloud storage: its key is deleted now, and the stored data within 7 days (storage lock). It can't be recovered.";
 
 export const CLOUD_HOME_KEEP_TEXT =
-  "Keep /home in cloud storage under Kept /home data. You can delete it there later; until then it is stored.";
+  "Keep /home in cloud storage under Kept /home data. It is never deleted automatically: it stays, billed as storage, until you delete it there.";
 
 export const CLOUD_HOME_KEEP_RUNNING_TEXT =
   "The VM is running: /home is saved first, then the server is deleted. If that save fails, nothing is deleted.";

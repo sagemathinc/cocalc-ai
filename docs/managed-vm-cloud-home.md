@@ -41,7 +41,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 - Fields: `id`, `vm_id` (nullable, so a volume can outlive or move between VMs), `owner_account_id`, `owning_bay_id`, `role` (home|ckpt|base), `bucket`, `prefix` (vols/<id>/), `password_enc`, `head_generation`, `head_snapshot`, `last_push_at`, `last_push_bytes`, `stored_bytes`, `state` (new, ready, error, deleting), `error`, and for Deletion `detached_from_vm_id`, `detached_at`, `delete_requested_at`, `delete_requested_by`, `delete_reason` (`vm-delete`, `volume-delete`, `account-delete` or `expired`), `cleanup_attempts`, `cleanup_next_at` and `cleanup_error`.
 - `password_enc`: encryptSecretStorageValue with purpose `sb-cloud-volume:v1` and AAD = volume id + role + owning bay, so a copied ciphertext does not decrypt on another row.
 - `stored_bytes` and `stored_bytes_at`: a push reports only the bytes it added. The total is the repository's size, `repository_bytes`, from the hub's daily retention run (see Retention policy).
-- Retention: `retention_next_at`, `retention_last_at`, `retention_error`, `retention_blocked`. Kept-volume expiry: `expires_at`, `kept_by` (owner or system), `expiry_notified_days`.
+- Retention: `retention_next_at`, `retention_last_at`, `retention_error`, `retention_blocked`. Kept volumes: `kept_by` (owner or system); `expires_at` and `expiry_notified_days` are legacy (always NULL now: kept volumes don't expire).
 - Routing (multibay): `owning_bay_id` is the owning bay of the volume's VM (not the account's home bay), and the password's AAD binds that value. Minting, pushing and pulling happen at the bay that owns the VM.
 
 ## Worker lifecycle
@@ -329,17 +329,16 @@ Built in `server/compute/cloud-home/deletion.ts`.
   - A stop that is still waiting to save treats a deleting volume as having nothing to save.
 - **Keep /home**: the volume stays readable and is recorded with an audit event (`cloud_home_volume_kept`). When the provider has confirmed the server's deletion, the worker detaches it (`vm_id` NULL, `detached_from_vm_id` and `detached_at` set).
   - A running VM's /home is saved first, exactly like a stop's final save (quiesce, push, release); only then is the server deleted. If that save can't be done, the server is kept (and billed) and the owner told, as for a stop; their "Stop and discard unsaved changes" lets the deletion go on.
-  - Kept volumes are listed for the owner, with the date each is deleted on: `compute.listCloudVolumes`, the "Kept /home data" section of the VMs page, and `cocalc vm volume cloud list`. The list comes from every bay (see Multibay).
-  - **Expiry:** a kept volume is kept for 180 days (`expires_at`, set in the deletion's transaction, `kept_by='owner'`).
+  - Kept volumes are listed for the owner: `compute.listCloudVolumes`, the "Kept /home data" section of the VMs page, and `cocalc vm volume cloud list`. The list comes from every bay (see Multibay).
+  - **No expiry:** a kept volume is never deleted automatically (William, Dec 18 2026: like a provider disk, deleted with its VM or never). It stays, and is billed as storage, until its owner deletes it. `expires_at` is no longer set; an expiry set before this changed is cleared by the cleanup sweep (`expiry.ts`), and nothing is deleted for it.
   - The owner can delete a kept volume later: `compute.deleteCloudVolume` (owner only, fresh auth; agents can't), the Delete button in that section, or `cocalc vm volume cloud delete <id> --confirm <id>`. This uses the same crypto-shred and cleanup, with `delete_reason='volume-delete'`.
   - Attaching a kept volume to a new VM is NOT BUILT.
-- **VMs deleted by the system** (an expired lease, or billing deprovisioning) don't ask. Their volumes are kept and listed for the owner, as above, for **30 days** (`expires_at` set when the volume is detached, `kept_by='system'`), as of their last save (no save first: a save that can't be done would keep the server running and billed).
+- **VMs deleted by the system** (an expired lease, or billing deprovisioning) don't ask. Their volumes are kept and listed for the owner, as above, without an expiry (`kept_by='system'` when the volume is detached), as of their last save (no save first: a save that can't be done would keep the server running and billed).
 
-**Kept-volume expiry** (`server/compute/cloud-home/expiry.ts`, run by the cleanup sweep):
+**Kept volumes don't expire** (`server/compute/cloud-home/expiry.ts`, run by the cleanup sweep):
 
-- **Notices:** the owner is notified 7 days and 1 day before `expires_at`, through the compute notifications ("Kept /home data is deleted in N days", with the date and how to renew). Each notice is sent once per expiry (`expiry_notified_days`); a failed delivery is retried. Audit: `cloud_home_volume_expiry_notified`.
-- **Renew** (owner only, fresh auth; agents can't): `compute.renewCloudVolume`, the Renew button in "Kept /home data", or `cocalc vm volume cloud renew <id>`. The expiry moves to the full period from the renewal (180 days for a volume the owner kept, 30 for one kept after a system deletion), never earlier than it was, and the notices start over. Audit: `cloud_home_volume_renewed` (old and new expiry).
-- **At expiry:** the volume is crypto-shredded and cleaned up exactly like a deleted one, with `delete_reason='expired'` and the audit event `cloud_home_volume_deleted` (reason `expired`, actor `system`). A renewal committed before the shred wins (the shred re-checks `expires_at` on the locked row).
+- The sweep only clears an expiry set before kept volumes stopped expiring (`expires_at`, `expiry_notified_days`). Nothing is deleted automatically; the auto-delete path (`delete_reason='expired'`) is removed, and the value remains only for existing audit rows.
+- **Renew** (legacy, owner only, fresh auth; agents can't): `compute.renewCloudVolume`, or `cocalc vm volume cloud renew <id>`. It now only clears such an expiry. Audit: `cloud_home_volume_renewed`.
 
 **Cleanup** (the rows are the durable queue; a worker sweep runs every minute):
 
