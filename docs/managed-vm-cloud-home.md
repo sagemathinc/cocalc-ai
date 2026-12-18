@@ -127,12 +127,39 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
       -- "$bin" "$@"
     ```
 
-  - **Smoke test (per hub, before enabling retention):** `hub-run.ts` only checks that `--die-with-parent` is in the argv (any command with the literal passes), so this test is the evidence that a run can't outlive the hub or an abort. It uses the hub's real argv with a STATIC stand-in for sb-cloud (`/bin/busybox` from `busybox-static`: the wrapper binds only the binary, no loader or libraries, so a dynamic `/usr/bin/sleep` can't run). As the hub's user, with `A='/usr/bin/setpriv --pdeathsig KILL -- /usr/bin/prlimit --cpu=14400 --as=17179869184 --fsize=2147483648 --core=0 -- /usr/local/bin/sb-cloud-sandbox --die-with-parent /bin/busybox sleep 600'` and `alive() { pgrep -f '^/bin/busybox sleep 600$' >/dev/null; }`:
-    - _Hub death:_ `sh -c "env -u HOME $A & wait" & P=$!`; `sleep 3; alive || echo FAIL-not-started`; `kill -KILL $P`; `sleep 3; alive && echo FAIL-survived || echo PASS-hub-death`.
-    - _Abort (the hub kills the run's process group; bwrap's `--new-session` moves the sandboxed process out of that group, so only `--die-with-parent` reaches it):_ `setsid sh -c "exec env -u HOME $A" & G=$!`; `sleep 3; alive || echo FAIL-not-started`; `kill -KILL -- -$G`; `sleep 3; alive && echo FAIL-survived || echo PASS-group-abort`.
-    - Both must print PASS, after the stand-in was shown alive (a run that never started proves nothing). Record both, per hub, in the pilot checklist item below.
+  - **Smoke test (per hub, before enabling retention):** `hub-run.ts` only checks that `--die-with-parent` is in the argv (any command with the literal passes), so this test is the evidence that a run can't outlive the hub or an abort. It uses the hub's real argv with a STATIC stand-in for sb-cloud (`/bin/busybox` from `busybox-static`: the wrapper binds only the binary, no loader or libraries, so a dynamic `/usr/bin/sleep` can't run). Two trials: _hub death_ (the run's parent SIGKILLed) and _group abort_ (the run's process group SIGKILLed, as the hub does on an abort or timeout; bwrap's `--new-session` moves the sandboxed process out of that group, so only `--die-with-parent` reaches it). Each trial uses its own random sleep length `N`, matched exactly (`pgrep -x -f`), shows the stand-in alive before the kill and stops at the first failure. Save as `smoke.sh` and run it as the hub's user as a script (`sh smoke.sh`), never typed at an interactive prompt (job control would make `setsid` fork; the script also checks that the group it kills is the run's session):
 
-    The run's files belong to the hub's user, which the user namespace maps to the uid inside, so the run can read them; nothing else of the host's filesystem is visible. For a stricter setup, run it as a dedicated host user (a wrapper using `sudo -u` or `setpriv`, with the run directory made readable to it) and limit that user's network to the R2 endpoint with an egress firewall rule (`iptables -m owner --uid-owner`); bwrap alone can't limit the network.
+    ```sh
+    #!/bin/sh
+    # The die-with-hub smoke test: run as the hub's user, as a script (sh smoke.sh), never typed at an interactive prompt.
+    set -u
+    STAND=${STAND:-/bin/busybox sleep}
+    W=${W:-/usr/bin/setpriv --pdeathsig KILL -- /usr/bin/prlimit --cpu=14400 --as=17179869184 --fsize=2147483648 --core=0 -- /usr/local/bin/sb-cloud-sandbox --die-with-parent}
+    trial() { # $1: hub-death or group-abort
+      N=$((600 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 1000))
+      alive() { pgrep -x -f "$STAND $N" >/dev/null; }
+      if [ "$1" = hub-death ]; then
+        sh -c "env -u HOME $W $STAND $N & wait" & P=$!
+      else
+        setsid sh -c "exec env -u HOME $W $STAND $N" & G=$!
+      fi
+      sleep 3
+      alive || { echo "FAIL-not-started $1 N=$N"; exit 1; }
+      if [ "$1" = hub-death ]; then
+        kill -KILL "$P"
+      else
+        [ "$(ps -o sid= -p "$G" | tr -d ' ')" = "$G" ] || { echo "FAIL-not-a-session-leader $1 N=$N"; exit 1; }
+        kill -KILL "-$G"
+      fi
+      sleep 3
+      alive && { echo "FAIL-survived $1 N=$N"; exit 1; }
+      echo "PASS-$1 N=$N"
+    }
+    trial hub-death
+    trial group-abort
+    ```
+
+    It must print `PASS-hub-death N=…` and `PASS-group-abort N=…` and exit 0; any `FAIL-…` line (not started, not a session leader, survived) fails it. Record both lines with N, per hub, in the pilot checklist item below. (Checked in development with `setpriv` and a plain `sleep` in place of the wrapper: both PASS, and without `setpriv` the hub-death trial FAILs as it should; bwrap itself can't run there.)
 
   - **Check it** before real users, as the hub's user: put a canary in the hub's config directory (`echo canary > <hub config dir>/sandbox-canary`) and run a static shell through the wrapper in place of sb-cloud, as the `--help` check does (no `HOME`, so no run directory is bound): `env -u HOME /usr/local/bin/sb-cloud-sandbox --die-with-parent /bin/busybox sh -c 'echo SENTINEL-OK; /bin/busybox ls /; /bin/busybox cat <hub config dir>/sandbox-canary && echo CANARY-READ || echo CANARY-HIDDEN'; echo "exit $?"` (Ubuntu's `busybox-static` provides a static `/bin/busybox`). It passes only if ALL hold: `exit 0`; `SENTINEL-OK` is printed (the inner shell ran: a wrapper refusal or a bwrap failure prints neither and fails the check); `ls /` lists the binds above (`bin`, `dev`, `etc`, `proc`, `tmp`) and nothing else (an empty listing fails); `CANARY-HIDDEN` is printed and neither `CANARY-READ` nor the canary's text is. Then remove the canary. Unprivileged user namespaces must be allowed for bwrap (on Ubuntu 24.04 `kernel.apparmor_restrict_unprivileged_userns=1` blocks them unless an AppArmor profile allows bwrap); `systemd-run` needs `--pipe --wait` and its own `-p` limits, since the limits above then apply to `systemd-run`, not to the unit. The health check runs `sb-cloud --help` through the sandbox.
 
@@ -292,7 +319,7 @@ Each of these is a gate; the launch health check "Managed VM cloud /home" (Admin
 - [ ] **Risk acceptance (William, in his own words, with the date):** until the R2 cleanup of a deleted volume has finished, deleted /home can be recovered by someone holding a database backup and the site master key (see Deletion, "Database backups"). No time is promised for the cleanup to finish: it can START only once the server is gone and the volume's last credential has expired (at most about 3 hours after the deletion), and it retries hourly on errors. Recorded here when he gives it.
 - [ ] **The 5 lite2b test volumes were recreated in the new buckets** and passed (start, saves, stop, restore), before the old single bucket was deleted.
 - [ ] **Hub-side sb-cloud is sandboxed** (`COCALC_SB_CLOUD_SANDBOX`; see "sb-cloud on the hub"): it parses repository data that VMs write. Enforced: without it (or the development override) the hub runs no sb-cloud and refuses new cloud /home VMs. Before real users: `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED` is unset, the health check names the sandbox, and the canary check above passes (the sandboxed process can't read the hub's config directory). Record one real readiness run too: on the production hub, with the real pinned binary through the sandbox, the launch health check shows `Hub sb-cloud: pinned build <sha256 prefix>` and names the sandbox (the probe, `sb-cloud --help`, was once tested only against a stub and called a flag the real binary lacks).
-- [ ] **Per hub: the die-with-hub smoke tests passed** (see "Smoke test" under "sb-cloud on the hub"): hub death (parent SIGKILLed) and group abort (the run's process group SIGKILLed), each after the stand-in was shown alive, with no descendant left; record the date, hub label, wrapper sha256, `setpriv`/`bwrap` versions and both PASS lines. Also the "Check it" sandbox check, with its output.
+- [ ] **Per hub: the die-with-hub smoke tests passed** (see "Smoke test" under "sb-cloud on the hub"): hub death (parent SIGKILLed) and group abort (the run's process group SIGKILLed), each after the stand-in was shown alive, with no descendant left; record the date, hub label, wrapper sha256, `setpriv`/`bwrap` versions and both PASS lines with their N. Also the "Check it" sandbox check, with its output.
 - [ ] **Saves while running work on every provider used** (a periodic save succeeds within 15 minutes of a start on RunPod, Hyperstack and Nebius; no `save_overdue`).
 - [ ] The "Before production" items above (dedicated parent key, narrowed admin token).
 - [ ] **Keep /home removal (see "Deletion"):** step 1 deployed on every bay (no new owner Keep); before step 3, the per-bay counts of kept rows, Keep-pending rows and queued system deletions recorded (numbers only), and William's decision on what the system does instead of keeping (lease expiry, unpaid, course end), which today still creates system-kept rows.
