@@ -129,8 +129,22 @@ export function lifecycleRuleProblems(
       problems.push(`lifecycle rule ${r.id} changes storage class`);
     }
   }
-  if (!enabled.some((r) => r.abortMultipartUploadsTransition != null)) {
-    problems.push("no lifecycle rule aborts incomplete multipart uploads");
+  // the abort rule must cover the whole bucket (no prefix), by age
+  const wholeBucketAbort = enabled.some((r) => {
+    const condition = r.abortMultipartUploadsTransition?.condition;
+    const prefix = r.conditions?.prefix;
+    return (
+      r.enabled === true &&
+      (prefix == null || prefix === "") &&
+      condition?.type === "Age" &&
+      Number.isFinite(condition.maxAge) &&
+      condition.maxAge > 0
+    );
+  });
+  if (!wholeBucketAbort) {
+    problems.push(
+      "no enabled lifecycle rule aborts incomplete multipart uploads in the whole bucket",
+    );
   }
   return problems;
 }
@@ -146,6 +160,9 @@ export function locationMatches(
 export interface VmHomeBucketStatus {
   region: R2Region;
   bucket: string;
+  /** the Cloudflare account the bucket was checked in (a result is only
+   * good for that account) */
+  account_id?: string;
   /** the location R2 reports for the bucket (lower case), if read */
   location?: string;
   /** reported location equals the region requested */
@@ -154,6 +171,8 @@ export interface VmHomeBucketStatus {
   config_ok: boolean;
   problems: string[];
   checked_at: Date;
+  /** when this bay last verified this bucket (from the cache) */
+  verified_at?: Date;
   /** this check created the bucket (not stored) */
   created?: boolean;
   /** the jurisdiction R2 reports for the bucket ("default" for these), if
@@ -178,13 +197,15 @@ export interface CloudflareR2Api {
   putLockRules(name: string, rules: R2LockRule[]): Promise<void>;
   getLifecycleRules(name: string): Promise<R2LifecycleRule[]>;
   putLifecycleRules(name: string, rules: R2LifecycleRule[]): Promise<void>;
+  // (the reads below return undefined when R2's answer doesn't say: a
+  //  missing field is not "off")
   /** the r2.dev public URL */
-  getManagedDomainEnabled(name: string): Promise<boolean>;
+  getManagedDomainEnabled(name: string): Promise<boolean | undefined>;
   setManagedDomainEnabled(name: string, enabled: boolean): Promise<void>;
   /** custom domains attached to the bucket (enabled ones are public) */
-  getCustomDomainsEnabled(name: string): Promise<boolean>;
+  getCustomDomainsEnabled(name: string): Promise<boolean | undefined>;
   /** Sippy (incremental migration from another store) */
-  getSippyEnabled(name: string): Promise<boolean>;
+  getSippyEnabled(name: string): Promise<boolean | undefined>;
 }
 
 const TIMEOUT_MS = 20_000;
@@ -255,29 +276,24 @@ export function cloudflareR2Api(opts: {
     putLifecycleRules: async (name, rules) => {
       await call(`${b(name)}/lifecycle`, "PUT", { rules });
     },
-    getManagedDomainEnabled: async (name) =>
-      !!(await call<{ enabled?: boolean }>(`${b(name)}/domains/managed`))
-        ?.enabled,
+    getManagedDomainEnabled: async (name) => {
+      const r = await call<{ enabled?: unknown }>(`${b(name)}/domains/managed`);
+      return typeof r?.enabled === "boolean" ? r.enabled : undefined;
+    },
     setManagedDomainEnabled: async (name, enabled) => {
       await call(`${b(name)}/domains/managed`, "PUT", { enabled });
     },
-    getCustomDomainsEnabled: async (name) =>
-      (
-        (
-          await call<{ domains?: { enabled?: boolean }[] }>(
-            `${b(name)}/domains/custom`,
-          )
-        )?.domains ?? []
-      ).some((d) => d.enabled !== false),
-    getSippyEnabled: async (name) =>
-      !!(
-        await call<{ enabled?: boolean }>(
-          `${b(name)}/sippy`,
-          "GET",
-          undefined,
-          true,
-        )
-      )?.enabled,
+    getCustomDomainsEnabled: async (name) => {
+      const r = await call<{ domains?: unknown }>(`${b(name)}/domains/custom`);
+      if (!Array.isArray(r?.domains)) return undefined;
+      return (r.domains as { enabled?: boolean }[]).some(
+        (d) => d?.enabled !== false,
+      );
+    },
+    getSippyEnabled: async (name) => {
+      const r = await call<{ enabled?: unknown }>(`${b(name)}/sippy`);
+      return typeof r?.enabled === "boolean" ? r.enabled : undefined;
+    },
   };
 }
 
@@ -313,14 +329,22 @@ export async function ensureVmHomeBucket(
       }
       info = await api.getBucket(bucket);
     }
-    location = info?.location ? `${info.location}`.toLowerCase() : undefined;
-    jurisdiction = info?.jurisdiction
+    // only R2's answer about exactly this bucket counts
+    if (!info || info.name !== bucket) {
+      throw new Error(
+        `R2 did not return bucket ${bucket}${info ? ` (it returned ${info.name})` : ""}`,
+      );
+    }
+    location = info.location ? `${info.location}`.toLowerCase() : undefined;
+    jurisdiction = info.jurisdiction
       ? `${info.jurisdiction}`.toLowerCase()
       : undefined;
-    if (jurisdiction && jurisdiction !== "default") {
+    if (jurisdiction !== "default") {
       // (another jurisdiction is another bucket: not the one asked for)
       problems.push(
-        `R2 reports jurisdiction ${jurisdiction} for ${bucket}, not default`,
+        jurisdiction
+          ? `R2 reports jurisdiction ${jurisdiction} for ${bucket}, not default`
+          : `R2 reports no jurisdiction for ${bucket}`,
       );
     }
     if (!locationMatches(region, location)) {
@@ -337,20 +361,33 @@ export async function ensureVmHomeBucket(
     problems.push(
       ...lifecycleRuleProblems(await api.getLifecycleRules(bucket)),
     );
-    if (await api.getManagedDomainEnabled(bucket)) {
+    // public access: each must be explicitly off (an answer that doesn't
+    // say is not "off")
+    if ((await api.getManagedDomainEnabled(bucket)) !== false) {
       await api.setManagedDomainEnabled(bucket, false);
     }
-    if (await api.getManagedDomainEnabled(bucket)) {
-      problems.push("the public r2.dev URL is still enabled");
-    }
-    if (await api.getCustomDomainsEnabled(bucket)) {
+    const managed = await api.getManagedDomainEnabled(bucket);
+    if (managed !== false) {
       problems.push(
-        "a public custom domain is attached; remove it in Cloudflare",
+        managed
+          ? "the public r2.dev URL is still enabled"
+          : "R2 didn't say whether the public r2.dev URL is off",
       );
     }
-    if (await api.getSippyEnabled(bucket)) {
+    const custom = await api.getCustomDomainsEnabled(bucket);
+    if (custom !== false) {
       problems.push(
-        "Sippy (migration from another store) is enabled; disable it in Cloudflare",
+        custom
+          ? "a public custom domain is attached; remove it in Cloudflare"
+          : "R2 didn't list the bucket's custom domains",
+      );
+    }
+    const sippy = await api.getSippyEnabled(bucket);
+    if (sippy !== false) {
+      problems.push(
+        sippy
+          ? "Sippy (migration from another store) is enabled; disable it in Cloudflare"
+          : "R2 didn't say whether Sippy is off",
       );
     }
   } catch (err) {
@@ -392,13 +429,15 @@ export async function saveBucketStatuses(
     await pool.query(
       `INSERT INTO compute_cloud_home_buckets
          (region, bucket, location, location_verified, config_ok, problems, checked_at,
-          verified_at)
+          verified_at, account_id)
        VALUES ($1::varchar, $2::text, $3::varchar, $4::boolean, $5::boolean,
                $6::jsonb, $7::timestamp,
                CASE WHEN $4::boolean AND $5::boolean THEN $7::timestamp
-                    ELSE NULL END)
+                    ELSE NULL END,
+               $8::text)
        ON CONFLICT (region) DO UPDATE SET
          bucket=EXCLUDED.bucket, location=EXCLUDED.location,
+         account_id=EXCLUDED.account_id,
          location_verified=EXCLUDED.location_verified, config_ok=EXCLUDED.config_ok,
          problems=EXCLUDED.problems, checked_at=EXCLUDED.checked_at,
          -- when last verified: kept while the bucket is the same one, never
@@ -407,6 +446,7 @@ export async function saveBucketStatuses(
            WHEN EXCLUDED.location_verified AND EXCLUDED.config_ok
              THEN EXCLUDED.checked_at
            WHEN compute_cloud_home_buckets.bucket IS DISTINCT FROM EXCLUDED.bucket
+             OR compute_cloud_home_buckets.account_id IS DISTINCT FROM EXCLUDED.account_id
              THEN NULL
            ELSE compute_cloud_home_buckets.verified_at END`,
       [
@@ -417,6 +457,7 @@ export async function saveBucketStatuses(
         s.config_ok,
         JSON.stringify(s.problems),
         s.checked_at,
+        s.account_id ?? null,
       ],
     );
   }
@@ -424,7 +465,8 @@ export async function saveBucketStatuses(
 
 export async function loadBucketStatuses(): Promise<VmHomeBucketStatus[]> {
   const { rows } = await getPool().query(
-    `SELECT region, bucket, location, location_verified, config_ok, problems, checked_at
+    `SELECT region, bucket, location, location_verified, config_ok, problems,
+            checked_at, verified_at, account_id
        FROM compute_cloud_home_buckets ORDER BY region`,
   );
   return rows
@@ -437,24 +479,94 @@ export async function loadBucketStatuses(): Promise<VmHomeBucketStatus[]> {
       config_ok: !!r.config_ok,
       problems: Array.isArray(r.problems) ? r.problems : [],
       checked_at: new Date(r.checked_at),
+      ...(r.verified_at ? { verified_at: new Date(r.verified_at) } : {}),
+      ...(r.account_id ? { account_id: r.account_id } : {}),
     }));
 }
 
 // --- placing new volumes -----------------------------------------------------
 
-/** The regions whose bucket this bay has verified: where a new volume may
- * go. */
+/** The site's buckets: their prefix and Cloudflare account. */
+export interface VmHomeTarget {
+  prefix: string;
+  accountId: string;
+}
+
+/** A check older than this (missed hourly refreshes) no longer counts. */
+export const VMHOME_BUCKET_MAX_AGE_MS = 26 * 60 * 60_000;
+/** Older than this, health says refreshes are being missed. */
+export const VMHOME_BUCKET_STALE_MS = 3 * 60 * 60_000;
+
+/** Whether a region's bucket takes new volumes, and why not: verified, for
+ * this prefix and account, recently, and reachable by the parent key (a
+ * known missing grant excludes it: temporary credentials can't exceed the
+ * parent's permissions). */
+export function regionUsable(
+  region: R2Region,
+  statuses: readonly VmHomeBucketStatus[],
+  target: VmHomeTarget,
+  opts: { now?: Date; missingGrants?: ReadonlySet<string> } = {},
+): { usable: true; bucket: string } | { usable: false; reason: string } {
+  const bucket = safeBucketName(target.prefix, region);
+  if (!bucket) return { usable: false, reason: "invalid bucket name" };
+  const status = statuses.find((s) => s.region === region);
+  if (!status || status.bucket !== bucket) {
+    return { usable: false, reason: "not checked yet" };
+  }
+  if (status.account_id !== target.accountId) {
+    return {
+      usable: false,
+      reason:
+        "last checked in another Cloudflare account; not checked yet in this one",
+    };
+  }
+  if (!bucketUsable(status)) {
+    return {
+      usable: false,
+      reason: status.problems.join("; ") || "not verified",
+    };
+  }
+  const age = (opts.now ?? new Date()).getTime() - status.checked_at.getTime();
+  if (!(age <= VMHOME_BUCKET_MAX_AGE_MS)) {
+    return {
+      usable: false,
+      reason: `not checked since ${status.checked_at.toISOString()} (the hourly check isn't running)`,
+    };
+  }
+  if (opts.missingGrants?.has(bucket)) {
+    return {
+      usable: false,
+      reason: "the VM /home parent key isn't allowed this bucket",
+    };
+  }
+  return { usable: true, bucket };
+}
+
+/** The buckets the parent key is known not to reach (from its scope; empty
+ * when the scope can't be read, which health reports apart). */
+export async function knownMissingGrants(): Promise<Set<string>> {
+  const scope = await checkParentKeyScope();
+  return new Set(scope && "missing" in scope ? scope.missing : []);
+}
+
+export interface PlacementDeps {
+  load?: () => Promise<VmHomeBucketStatus[]>;
+  missingGrants?: () => Promise<ReadonlySet<string>>;
+  now?: () => Date;
+}
+
+/** The regions where a new volume may go now. */
 export async function usableVmHomeRegions(
-  prefix: string,
-  load: () => Promise<VmHomeBucketStatus[]> = loadBucketStatuses,
+  target: VmHomeTarget,
+  deps: PlacementDeps = {},
 ): Promise<R2Region[]> {
-  const statuses = await load();
-  return R2_REGIONS.filter((region) => {
-    const status = statuses.find((s) => s.region === region);
-    return (
-      bucketUsable(status) && status?.bucket === safeBucketName(prefix, region)
-    );
-  });
+  const statuses = await (deps.load ?? loadBucketStatuses)();
+  const missingGrants = await (deps.missingGrants ?? knownMissingGrants)();
+  const now = deps.now?.() ?? new Date();
+  return R2_REGIONS.filter(
+    (region) =>
+      regionUsable(region, statuses, target, { now, missingGrants }).usable,
+  );
 }
 
 function safeBucketName(prefix: string, region: R2Region): string | undefined {
@@ -466,24 +578,26 @@ function safeBucketName(prefix: string, region: R2Region): string | undefined {
 }
 
 /** Where a new volume in this region goes: the region's bucket, only when
- * verified (its location is the region, and lock, lifecycle and access are
- * as required). Throws otherwise. Called once, when the volume is created:
- * the volume row keeps the bucket and region for good. */
+ * usable (regionUsable). Throws otherwise. Called once, when the volume is
+ * created: the volume row keeps the bucket and region for good. */
 export async function vmHomePlacement(
-  prefix: string,
+  target: VmHomeTarget,
   region: R2Region,
-  load: () => Promise<VmHomeBucketStatus[]> = loadBucketStatuses,
+  deps: PlacementDeps = {},
 ): Promise<{ bucket: string; region: R2Region }> {
-  const bucket = vmHomeBucketName(prefix, region);
-  const status = (await load()).find((s) => s.region === region);
-  if (!bucketUsable(status) || status?.bucket !== bucket) {
-    const why = status?.problems?.length
-      ? `: ${status.problems.join("; ")}`
-      : status
-        ? ""
-        : ": not checked yet";
+  const bucket = vmHomeBucketName(target.prefix, region);
+  const result = regionUsable(
+    region,
+    await (deps.load ?? loadBucketStatuses)(),
+    target,
+    {
+      now: deps.now?.() ?? new Date(),
+      missingGrants: await (deps.missingGrants ?? knownMissingGrants)(),
+    },
+  );
+  if (!result.usable) {
     throw new Error(
-      `cloud /home storage in ${R2_REGION_LABELS[region]} (${bucket}) isn't ready${why}`.slice(
+      `cloud /home storage in ${R2_REGION_LABELS[region]} (${bucket}) isn't ready: ${result.reason}`.slice(
         0,
         600,
       ),
@@ -513,7 +627,9 @@ export async function refreshVmHomeBuckets(
       apiToken: config.apiToken,
     });
   const previous = await loadBucketStatuses();
-  const statuses = await ensureVmHomeBuckets(api, config.bucketPrefix);
+  const statuses = (await ensureVmHomeBuckets(api, config.bucketPrefix)).map(
+    (s) => ({ ...s, account_id: config.accountId }),
+  );
   // the durable record first: an event that can't be written leaves the
   // cache as it was, so the next check records it again
   await recordBucketEvents(bucketEvents(previous, statuses));
@@ -550,6 +666,15 @@ export function parentKeyScopeProblems(
   accountId: string,
   buckets: readonly string[],
 ): string[] {
+  return parentKeyScope(policies, accountId, buckets).problems;
+}
+
+/** The scope's problems, and the cloud /home buckets it doesn't reach. */
+export function parentKeyScope(
+  policies: readonly CloudflareTokenPolicy[],
+  accountId: string,
+  buckets: readonly string[],
+): { problems: string[]; missing: string[] } {
   const problems: string[] = [];
   const granted = new Set<string>();
   for (const policy of policies) {
@@ -584,7 +709,7 @@ export function parentKeyScopeProblems(
       `the parent key isn't allowed ${missing.join(", ")}: volumes there can't be saved`,
     );
   }
-  return problems;
+  return { problems, missing };
 }
 
 /** The parent key's policies, read with the site's R2 admin token: an
@@ -634,16 +759,20 @@ let scopeCache:
   | {
       at: number;
       key: string;
-      result: { problems: string[] } | { error: string };
+      result: ParentKeyScopeResult;
     }
   | undefined;
 const SCOPE_CACHE_MS = 10 * 60_000;
 
-/** The parent key's scope problems (cached 10 minutes), or why it couldn't
- * be read. Never throws. */
+export type ParentKeyScopeResult =
+  | { problems: string[]; missing: string[] }
+  | { error: string };
+
+/** The parent key's scope problems and the buckets it doesn't reach (cached
+ * 10 minutes), or why it couldn't be read. Never throws. */
 export async function checkParentKeyScope(
   opts: { fetchImpl?: typeof fetch; now?: () => number } = {},
-): Promise<{ problems: string[] } | { error: string } | undefined> {
+): Promise<ParentKeyScopeResult | undefined> {
   const now = opts.now ?? Date.now;
   try {
     const { getCloudHomeConfig } = await import("./config");
@@ -660,7 +789,7 @@ export async function checkParentKeyScope(
     ) {
       return scopeCache.result;
     }
-    let result: { problems: string[] } | { error: string };
+    let result: ParentKeyScopeResult;
     try {
       const policies = await readParentKeyPolicies({
         accountId: config.r2.account_id,
@@ -668,13 +797,7 @@ export async function checkParentKeyScope(
         keyId: config.r2.parent_access_key_id,
         fetchImpl: opts.fetchImpl,
       });
-      result = {
-        problems: parentKeyScopeProblems(
-          policies,
-          config.r2.account_id,
-          buckets,
-        ),
-      };
+      result = parentKeyScope(policies, config.r2.account_id, buckets);
     } catch (err) {
       result = { error: `${(err as Error)?.message ?? err}`.slice(0, 400) };
     }

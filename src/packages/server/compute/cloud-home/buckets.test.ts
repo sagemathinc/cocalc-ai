@@ -23,6 +23,7 @@ import {
   bucketEvents,
   bucketResourceId,
   bucketUsable,
+  cloudflareR2Api,
   recordBucketEvents,
   desiredLifecycleRules,
   desiredLockRules,
@@ -33,6 +34,7 @@ import {
   parentKeyScopeProblems,
   readParentKeyPolicies,
   refreshVmHomeBuckets,
+  regionUsable,
   usableVmHomeRegions,
   vmHomeBucketName,
   vmHomePlacement,
@@ -181,7 +183,7 @@ describe("the bucket configuration", () => {
       ]),
     ).toEqual(["lifecycle rule expire deletes objects"]);
     expect(lifecycleRuleProblems([])).toEqual([
-      "no lifecycle rule aborts incomplete multipart uploads",
+      "no enabled lifecycle rule aborts incomplete multipart uploads in the whole bucket",
     ]);
   });
 });
@@ -298,6 +300,8 @@ describe("ensureVmHomeBucket", () => {
 });
 
 describe("placing a new volume", () => {
+  const NOW = new Date("2026-12-18T07:00:00Z");
+  const TARGET = { prefix: "site", accountId: "acct" };
   const status = (
     region: R2Region,
     over: Partial<VmHomeBucketStatus> = {},
@@ -308,35 +312,60 @@ describe("placing a new volume", () => {
     location_verified: true,
     config_ok: true,
     problems: [],
-    checked_at: new Date(),
+    checked_at: new Date("2026-12-18T06:30:00Z"),
+    account_id: "acct",
     ...over,
   });
-  const load = async () => [
-    status("enam"),
-    status("weur", {
-      location: "enam",
-      location_verified: false,
-      problems: ["R2 reports location enam for site-vmhome-weur, not weur"],
-    }),
-    // a bucket of another prefix (the setting changed): not this site's
-    status("apac", { bucket: "old-vmhome-apac" }),
-  ];
+  const deps = (missing: string[] = []) => ({
+    load: async () => [
+      status("enam"),
+      status("weur", {
+        location: "enam",
+        location_verified: false,
+        problems: ["R2 reports location enam for site-vmhome-weur, not weur"],
+      }),
+      // a bucket of another prefix (the setting changed): not this site's
+      status("apac", { bucket: "old-vmhome-apac" }),
+      // checked in another Cloudflare account
+      status("eeur", { account_id: "old-account" }),
+      // last checked over a day ago: the hourly check isn't running
+      status("wnam", { checked_at: new Date("2026-12-17T04:00:00Z") }),
+      status("oc"),
+    ],
+    missingGrants: async () => new Set(missing),
+    now: () => NOW,
+  });
 
-  it("only verified buckets of this prefix take new volumes", async () => {
-    expect(await usableVmHomeRegions("site", load)).toEqual(["enam"]);
-    expect(await vmHomePlacement("site", "enam", load)).toEqual({
+  it("only verified, current buckets of this prefix and account take new volumes", async () => {
+    expect(await usableVmHomeRegions(TARGET, deps())).toEqual(["enam", "oc"]);
+    expect(await vmHomePlacement(TARGET, "enam", deps())).toEqual({
       bucket: "site-vmhome-enam",
       region: "enam",
     });
-    await expect(vmHomePlacement("site", "weur", load)).rejects.toThrow(
+    await expect(vmHomePlacement(TARGET, "weur", deps())).rejects.toThrow(
       /Western Europe \(site-vmhome-weur\) isn't ready: R2 reports location enam/,
     );
-    await expect(vmHomePlacement("site", "apac", load)).rejects.toThrow(
-      /isn't ready/,
+    await expect(vmHomePlacement(TARGET, "apac", deps())).rejects.toThrow(
+      /isn't ready: not checked yet/,
     );
-    await expect(vmHomePlacement("site", "oc", load)).rejects.toThrow(
-      /not checked yet/,
+    await expect(vmHomePlacement(TARGET, "eeur", deps())).rejects.toThrow(
+      /another Cloudflare account/,
     );
+    await expect(vmHomePlacement(TARGET, "wnam", deps())).rejects.toThrow(
+      /not checked since 2026-12-17T04:00:00.000Z/,
+    );
+  });
+
+  it("a bucket the parent key is known not to reach takes no new volume; the others still do", async () => {
+    const d = deps(["site-vmhome-enam"]);
+    expect(await usableVmHomeRegions(TARGET, d)).toEqual(["oc"]);
+    await expect(vmHomePlacement(TARGET, "enam", d)).rejects.toThrow(
+      /parent key isn't allowed this bucket/,
+    );
+    expect(regionUsable("oc", await d.load(), TARGET, { now: NOW })).toEqual({
+      usable: true,
+      bucket: "site-vmhome-oc",
+    });
   });
 });
 
@@ -597,5 +626,168 @@ describe("provisioning, before the parent key exists", () => {
     const r2 = fakeR2();
     expect(await refreshVmHomeBuckets({ api: r2.api })).toEqual([]);
     expect(r2.calls).toEqual([]);
+  });
+});
+
+describe("the Cloudflare adapter: only an exact, explicit answer verifies", () => {
+  const BUCKET = "site-vmhome-weur";
+  /** R2's API for one healthy bucket, with `over` replacing results by
+   * "METHOD path-suffix"; PUTs are recorded, and applied only if asked */
+  function fakeFetch(
+    over: Record<string, unknown> = {},
+    opts: { applyPuts?: boolean } = {},
+  ) {
+    const state: Record<string, unknown> = {
+      "GET ": { name: BUCKET, location: "WEUR", jurisdiction: "default" },
+      "GET /lock": { rules: desiredLockRules() },
+      "GET /lifecycle": { rules: desiredLifecycleRules() },
+      "GET /domains/managed": { enabled: false, domain: "x.r2.dev" },
+      "GET /domains/custom": { domains: [] },
+      "GET /sippy": { enabled: false },
+      ...over,
+    };
+    const puts: string[] = [];
+    const impl = (async (
+      url: string,
+      init: { method: string; body?: string },
+    ) => {
+      const path = decodeURIComponent(
+        url.replace(/^.*\/r2\/buckets\/?/, ""),
+      ).replace(BUCKET, "");
+      if (init.method === "PUT") {
+        puts.push(path);
+        if (opts.applyPuts) {
+          state[`GET ${path}`] = JSON.parse(init.body ?? "{}");
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, result: {} }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          result: state[`${init.method} ${path}`],
+        }),
+      };
+    }) as unknown as typeof fetch;
+    return {
+      api: cloudflareR2Api({ accountId: "a", apiToken: "t", fetchImpl: impl }),
+      puts,
+    };
+  }
+
+  it("(control) a healthy bucket verifies, with nothing to change", async () => {
+    const { api, puts } = fakeFetch();
+    const s = await ensureVmHomeBucket(api, "site", "weur");
+    expect(s.problems).toEqual([]);
+    expect(bucketUsable(s)).toBe(true);
+    expect(puts).toEqual([]);
+  });
+
+  it("a GET naming another bucket isn't this bucket", async () => {
+    const { api, puts } = fakeFetch({
+      "GET ": {
+        name: "site-vmhome-weur-old",
+        location: "WEUR",
+        jurisdiction: "default",
+      },
+    });
+    const s = await ensureVmHomeBucket(api, "site", "weur");
+    expect(bucketUsable(s)).toBe(false);
+    expect(s.location_verified).toBe(false);
+    expect(s.problems.join()).toMatch(
+      /R2 did not return bucket site-vmhome-weur \(it returned site-vmhome-weur-old\)/,
+    );
+    expect(puts).toEqual([]); // nothing configured on it
+  });
+
+  it.each([
+    [
+      "GET /domains/managed",
+      {},
+      /didn't say whether the public r2.dev URL is off/,
+    ],
+    ["GET /domains/custom", {}, /didn't list the bucket's custom domains/],
+    ["GET /sippy", {}, /didn't say whether Sippy is off/],
+    ["GET /sippy", { enabled: "false" }, /didn't say whether Sippy is off/],
+  ])(
+    "an answer without the field (%s) is not off",
+    async (key, result, problem) => {
+      const { api } = fakeFetch({ [key]: result });
+      const s = await ensureVmHomeBucket(api, "site", "weur");
+      expect(bucketUsable(s)).toBe(false);
+      expect(s.problems.join()).toMatch(problem);
+    },
+  );
+
+  it("a jurisdiction R2 doesn't report is not assumed", async () => {
+    const { api } = fakeFetch({ "GET ": { name: BUCKET, location: "WEUR" } });
+    const s = await ensureVmHomeBucket(api, "site", "weur");
+    expect(bucketUsable(s)).toBe(false);
+    expect(s.problems).toContain(`R2 reports no jurisdiction for ${BUCKET}`);
+  });
+
+  it("an abort rule on an unrelated prefix only is repaired, and re-read", async () => {
+    const unrelated = {
+      rules: [
+        {
+          id: "abort-unrelated",
+          enabled: true,
+          conditions: { prefix: "unrelated/" },
+          abortMultipartUploadsTransition: {
+            condition: { type: "Age", maxAge: 86400 },
+          },
+        },
+      ],
+    };
+    // R2 applies the repair: verified
+    const fixed = fakeFetch(
+      { "GET /lifecycle": unrelated },
+      { applyPuts: true },
+    );
+    expect(
+      bucketUsable(await ensureVmHomeBucket(fixed.api, "site", "weur")),
+    ).toBe(true);
+    expect(fixed.puts).toEqual(["/lifecycle"]);
+    // R2 keeps the old rules: unusable, with the reason
+    const stuck = fakeFetch({ "GET /lifecycle": unrelated });
+    const bad = await ensureVmHomeBucket(stuck.api, "site", "weur");
+    expect(bucketUsable(bad)).toBe(false);
+    expect(bad.problems).toContain(
+      "no enabled lifecycle rule aborts incomplete multipart uploads in the whole bucket",
+    );
+  });
+
+  it("a disabled or ageless abort rule doesn't count; R2's default rule does", () => {
+    const rule = desiredLifecycleRules()[0];
+    expect(lifecycleRuleProblems([{ ...rule, enabled: false }])).toHaveLength(
+      1,
+    );
+    expect(
+      lifecycleRuleProblems([
+        {
+          ...rule,
+          abortMultipartUploadsTransition: {
+            condition: { type: "Age", maxAge: 0 },
+          },
+        },
+      ]),
+    ).toHaveLength(1);
+    expect(
+      lifecycleRuleProblems([
+        {
+          id: "Default Multipart Abort Rule",
+          enabled: true,
+          conditions: {},
+          abortMultipartUploadsTransition: {
+            condition: { type: "Age", maxAge: 604800 },
+          },
+        },
+      ]),
+    ).toEqual([]);
   });
 });

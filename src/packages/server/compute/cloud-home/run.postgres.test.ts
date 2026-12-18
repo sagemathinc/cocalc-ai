@@ -73,6 +73,12 @@ jest.mock("@cocalc/database/settings/server-settings", () => ({
   }),
 }));
 
+// no network in tests: the parent key's scope reads as unreadable (no
+// known missing grant)
+global.fetch = (async () => {
+  throw new Error("no network in tests");
+}) as unknown as typeof fetch;
+
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -316,13 +322,13 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       CREATE TABLE compute_cloud_home_buckets(region varchar(16) PRIMARY KEY,
         bucket text, location text, location_verified boolean,
         config_ok boolean, problems jsonb, checked_at timestamp,
-        verified_at timestamp);
+        verified_at timestamp, account_id text);
       -- enam and weur verified; wnam's location isn't the one requested
       INSERT INTO compute_cloud_home_buckets VALUES
-        ('enam', 'site-vmhome-enam', 'enam', true, true, '[]', NOW(), NOW()),
-        ('weur', 'site-vmhome-weur', 'weur', true, true, '[]', NOW(), NOW()),
+        ('enam', 'site-vmhome-enam', 'enam', true, true, '[]', NOW(), NOW(), 'acct'),
+        ('weur', 'site-vmhome-weur', 'weur', true, true, '[]', NOW(), NOW(), 'acct'),
         ('wnam', 'site-vmhome-wnam', 'enam', false, true,
-         '["R2 reports location enam"]', NOW(), NULL);
+         '["R2 reports location enam"]', NOW(), NULL, 'acct');
       CREATE TABLE compute_vms(id uuid PRIMARY KEY,
         instance_generation bigint, deleted_at timestamp,
         desired_state text DEFAULT 'running', metadata jsonb DEFAULT '{}',
@@ -806,8 +812,15 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         config_ok: true,
         problems: [],
         checked_at: new Date("2026-12-18T05:00:00Z"),
+        account_id: "acct",
         ...over,
       });
+      const TARGET = { prefix: "site", accountId: "acct" };
+      // (a fixed clock, and the parent key reaching every bucket)
+      const DEPS = {
+        now: () => new Date("2026-12-18T07:00:00Z"),
+        missingGrants: async () => new Set<string>(),
+      };
       const row = async (region: string) =>
         (
           await pool.query(
@@ -836,8 +849,8 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         expect(loaded!.checked_at.toISOString()).toBe(
           "2026-12-18T05:00:00.000Z",
         );
-        expect(await usableVmHomeRegions("site")).toContain("eeur");
-        expect(await vmHomePlacement("site", "eeur")).toEqual({
+        expect(await usableVmHomeRegions(TARGET, DEPS)).toContain("eeur");
+        expect(await vmHomePlacement(TARGET, "eeur", DEPS)).toEqual({
           bucket: "site-vmhome-eeur",
           region: "eeur",
         });
@@ -856,8 +869,8 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
             checked_at: new Date("2026-12-18T06:00:00Z"),
           }),
         ]);
-        expect(await usableVmHomeRegions("site")).not.toContain("eeur");
-        await expect(vmHomePlacement("site", "eeur")).rejects.toThrow(
+        expect(await usableVmHomeRegions(TARGET, DEPS)).not.toContain("eeur");
+        await expect(vmHomePlacement(TARGET, "eeur", DEPS)).rejects.toThrow(
           /Eastern Europe \(site-vmhome-eeur\) isn't ready: R2 reports location weur/,
         );
         expect((await row("eeur")).verified_at.toISOString()).toBe(
@@ -879,6 +892,23 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
           bucket: "other-vmhome-eeur",
           verified_at: null,
         });
+      });
+
+      test("a result from another Cloudflare account doesn't count here", async () => {
+        await saveBucketStatuses([st({ account_id: "other-account" })]);
+        expect(await usableVmHomeRegions(TARGET, DEPS)).not.toContain("eeur");
+        await expect(vmHomePlacement(TARGET, "eeur", DEPS)).rejects.toThrow(
+          /another Cloudflare account/,
+        );
+        // checked again in this account, but failing: no earlier verification
+        await saveBucketStatuses([
+          st({
+            config_ok: false,
+            problems: ["R2 didn't say whether Sippy is off"],
+            checked_at: new Date("2026-12-18T06:00:00Z"),
+          }),
+        ]);
+        expect((await row("eeur")).verified_at).toBeNull();
       });
 
       test("events are appended as rows", async () => {

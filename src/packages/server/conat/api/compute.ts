@@ -1184,7 +1184,12 @@ async function cloudHomeAvailable(): Promise<boolean> {
 async function cloudHomeUsableRegions(): Promise<R2Region[]> {
   try {
     const config = await getCloudHomeConfig();
-    return config ? await usableVmHomeRegions(config.bucketPrefix) : [];
+    return config
+      ? await usableVmHomeRegions({
+          prefix: config.bucketPrefix,
+          accountId: config.r2.account_id,
+        })
+      : [];
   } catch (err) {
     catalogLogger.warn("cloud /home regions unavailable", { err: `${err}` });
     return [];

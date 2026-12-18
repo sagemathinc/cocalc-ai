@@ -45,7 +45,11 @@ Table({
     },
     verified_at: {
       type: "timestamp",
-      desc: "The last check that found the bucket usable.",
+      desc: "The last check that found this bucket (same name and account) usable.",
+    },
+    account_id: {
+      type: "string",
+      desc: "The Cloudflare account the bucket was checked in: a result counts only for that account.",
     },
   },
 });

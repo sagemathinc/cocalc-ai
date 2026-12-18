@@ -22,11 +22,15 @@ import getLogger from "@cocalc/backend/logger";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import { getCloudHomeConfig, getCloudHomeProvisioning } from "./config";
 import {
-  bucketUsable,
   checkParentKeyScope,
   loadBucketStatuses,
+  regionUsable,
   vmHomeBucketName,
+  VMHOME_BUCKET_MAX_AGE_MS,
+  VMHOME_BUCKET_STALE_MS,
+  type ParentKeyScopeResult,
   type VmHomeBucketStatus,
+  type VmHomeTarget,
 } from "./buckets";
 import { R2_REGIONS, R2_REGION_LABELS } from "@cocalc/util/consts/r2-regions";
 import {
@@ -65,17 +69,17 @@ export interface CloudHomeHealthDeps {
     sha256: string;
   }) => Promise<boolean>;
   secretsOnTmpfs: () => Promise<boolean>;
-  /** r2_bucket_prefix */
-  bucketPrefix: () => Promise<string>;
+  /** the buckets' prefix (r2_bucket_prefix) and Cloudflare account */
+  target: () => Promise<VmHomeTarget | undefined>;
   /** the buckets are being provisioned (managed_vm_home_provision_buckets
    * with the admin token, account and prefix set) */
   provisioning: () => Promise<boolean>;
   /** this bay's last check of the per-region buckets */
   buckets: () => Promise<VmHomeBucketStatus[]>;
-  /** the parent key's scope problems, or why they couldn't be read */
-  parentKeyScope: () => Promise<
-    { problems: string[] } | { error: string } | undefined
-  >;
+  /** the parent key's scope problems and missing buckets, or why they
+   * couldn't be read */
+  parentKeyScope: () => Promise<ParentKeyScopeResult | undefined>;
+  now: () => Date;
 }
 
 const defaultDeps: CloudHomeHealthDeps = {
@@ -100,49 +104,86 @@ const defaultDeps: CloudHomeHealthDeps = {
     return await sbCloudSupportsRetention(binary);
   },
   secretsOnTmpfs: async () => (await hubSecretsLocation()).tmpfs,
-  bucketPrefix: async () =>
-    (await getCloudHomeConfig().catch(() => undefined))?.bucketPrefix ??
-    (await getCloudHomeProvisioning())?.bucketPrefix ??
-    "",
+  target: async () => {
+    const config = await getCloudHomeConfig().catch(() => undefined);
+    if (config) {
+      return { prefix: config.bucketPrefix, accountId: config.r2.account_id };
+    }
+    const provisioning = await getCloudHomeProvisioning();
+    return provisioning
+      ? { prefix: provisioning.bucketPrefix, accountId: provisioning.accountId }
+      : undefined;
+  },
   buckets: loadBucketStatuses,
   provisioning: async () => !!(await getCloudHomeProvisioning()),
   parentKeyScope: () => checkParentKeyScope(),
+  now: () => new Date(),
 };
 
-/** Each region's bucket as health lines; critical when one exists but isn't
- * usable (wrong location, or a configuration it couldn't fix). */
+/** Each region's bucket as health lines, by the same rule that admits new
+ * volumes (regionUsable): critical when a bucket of this site isn't usable
+ * (its last check found a problem, its checks stopped, or the parent key
+ * doesn't reach it); a warning when it isn't checked yet in this account,
+ * or its last check is hours old. */
 export function bucketHealth(
-  prefix: string,
+  target: VmHomeTarget | undefined,
   statuses: readonly VmHomeBucketStatus[],
+  opts: { now?: Date; missingGrants?: ReadonlySet<string> } = {},
 ): { level: CloudHomeHealth["level"]; details: string[]; usable: number } {
   let level: CloudHomeHealth["level"] = "healthy";
+  const warn = () => {
+    if (level === "healthy") level = "warning";
+  };
   const details: string[] = [];
   let usable = 0;
+  if (!target) {
+    return {
+      level: "critical",
+      details: ["Storage: no R2 account and bucket prefix configured."],
+      usable,
+    };
+  }
+  const now = opts.now ?? new Date();
   for (const region of R2_REGIONS) {
     const label = `${R2_REGION_LABELS[region]} (${region})`;
     let expected: string;
     try {
-      expected = vmHomeBucketName(prefix, region);
+      expected = vmHomeBucketName(target.prefix, region);
     } catch (err) {
       level = "critical";
       details.push(`Storage ${label}: ${(err as Error).message}`);
       continue;
     }
     const status = statuses.find((s) => s.region === region);
-    if (!status || status.bucket !== expected) {
-      if (level === "healthy") level = "warning";
-      details.push(
-        `Storage ${label}: ${expected} not checked yet; no new volumes there until it is.`,
-      );
-    } else if (bucketUsable(status)) {
+    const result = regionUsable(region, statuses, target, {
+      now,
+      missingGrants: opts.missingGrants,
+    });
+    if (result.usable) {
       usable += 1;
+      const age = now.getTime() - status!.checked_at.getTime();
       details.push(
-        `Storage ${label}: ${expected}, location ${status.location} verified ${status.checked_at.toISOString()}.`,
+        `Storage ${label}: ${expected}, location ${status!.location} verified ${status!.checked_at.toISOString()}.`,
+      );
+      if (age > VMHOME_BUCKET_STALE_MS) {
+        warn();
+        details.push(
+          `Storage ${label}: last checked ${Math.round(age / 3_600_000)} h ago; hourly checks are being missed (no new volumes there after ${VMHOME_BUCKET_MAX_AGE_MS / 3_600_000} h).`,
+        );
+      }
+    } else if (
+      !status ||
+      status.bucket !== expected ||
+      status.account_id !== target.accountId
+    ) {
+      warn();
+      details.push(
+        `Storage ${label}: ${expected} ${result.reason}; no new volumes there until it is verified.`,
       );
     } else {
       level = "critical";
       details.push(
-        `Storage ${label}: ${expected} NOT USABLE (no new volumes there): ${status.problems.join("; ") || "not verified"}.`,
+        `Storage ${label}: ${expected} NOT USABLE (no new volumes there): ${result.reason}.`,
       );
     }
   }
@@ -166,8 +207,11 @@ export async function cloudHomeHealth(
       //  to them; until it is set, cloud /home isn't offered)
       if (await deps.provisioning()) {
         const buckets = bucketHealth(
-          await deps.bucketPrefix(),
+          await deps.target(),
           await deps.buckets(),
+          {
+            now: deps.now(),
+          },
         );
         return {
           level: buckets.level === "critical" ? "critical" : "warning",
@@ -241,20 +285,17 @@ export async function cloudHomeHealth(
         "The pinned sb-cloud has no forget/prune (sagebrush-agent #1131).",
       );
     }
-    // (the retention sentence only when the hub can run its pinned sb-cloud:
-    //  otherwise new VMs are refused for that reason, override or not)
-    if (!retentionReady && binary && check.ok) {
-      if (level === "healthy") level = "warning";
-      details.push(
-        override
-          ? "New cloud /home VMs are allowed anyway (Managed VM /home: allow without retention)."
-          : "New cloud /home VMs are refused until retention is ready, or an admin sets Managed VM /home: allow without retention.",
-      );
-    }
-    const buckets = bucketHealth(
-      await deps.bucketPrefix(),
-      await deps.buckets(),
+    // the parent key first: a bucket it is known not to reach takes no new
+    // volumes. Its scope must be exactly the cloud /home buckets (a wider
+    // one is wider exposure if it leaks).
+    const scope = await deps.parentKeyScope();
+    const missingGrants = new Set(
+      scope && "missing" in scope ? scope.missing : [],
     );
+    const buckets = bucketHealth(await deps.target(), await deps.buckets(), {
+      now: deps.now(),
+      missingGrants,
+    });
     if (buckets.level === "critical") level = "critical";
     else if (buckets.level === "warning" && level === "healthy") {
       level = "warning";
@@ -266,9 +307,6 @@ export async function cloudHomeHealth(
         "Bucket provisioning is off (Managed VM /home: provision storage buckets): the buckets aren't checked, so no new volume is placed.",
       );
     }
-    // the parent key: exactly the cloud /home buckets (a wider one is wider
-    // exposure if it leaks; temporary credentials are per volume anyway)
-    const scope = await deps.parentKeyScope();
     if (scope && "error" in scope) {
       if (level === "healthy") level = "warning";
       details.push(`Parent key scope not verified: ${scope.error}`);
@@ -288,6 +326,37 @@ export async function cloudHomeHealth(
         "No private tmpfs for the hub's sb-cloud secrets (XDG_RUNTIME_DIR or /dev/shm): they are written to the temporary directory on disk.",
       );
     }
+    // (a new cloud /home VM needs the pinned build installed and running on
+    //  the hub, sandboxed or under the development override, whatever the
+    //  retention override says: every save and restore needs it. check.ok
+    //  implies the pin was verified: the probe runs only then. It also needs
+    //  a usable bucket in some region; which region is checked when the VM
+    //  is created and again when its volume is placed.)
+    const newVmsAllowed =
+      !!binary &&
+      check.ok &&
+      (retentionReady || override) &&
+      buckets.usable > 0;
+    const refusal =
+      !binary || !check.ok
+        ? `New cloud /home VMs are disabled on this site: ${check.error ?? "the hub can't run its sb-cloud"}`
+        : !(retentionReady || override)
+          ? RETENTION_GATE_MESSAGE
+          : buckets.usable === 0
+            ? NO_STORAGE_MESSAGE
+            : undefined;
+    // the retention sentence from the final admission (only when the hub can
+    // run its pinned sb-cloud: otherwise that is the reason)
+    if (!retentionReady && binary && check.ok) {
+      if (level === "healthy") level = "warning";
+      details.push(
+        !override
+          ? "New cloud /home VMs are refused until retention is ready, or an admin sets Managed VM /home: allow without retention."
+          : newVmsAllowed
+            ? "New cloud /home VMs are allowed anyway (Managed VM /home: allow without retention)."
+            : "Managed VM /home: allow without retention is on, but new cloud /home VMs are still refused: no region's storage is usable.",
+      );
+    }
     const summary =
       level === "critical"
         ? check.ok
@@ -301,25 +370,8 @@ export async function cloudHomeHealth(
       summary,
       details,
       configured: true,
-      // (a new cloud /home VM needs the pinned build installed and running
-      //  on the hub, sandboxed or under the development override, whatever
-      //  the retention override says: every save and restore needs it.
-      //  check.ok implies the pin was verified: the probe runs only then.
-      //  A new VM also needs a verified bucket in some region; which region
-      //  is checked when the VM is created.)
-      newVmsAllowed:
-        !!binary &&
-        check.ok &&
-        (retentionReady || override) &&
-        buckets.usable > 0,
-      refusal:
-        !binary || !check.ok
-          ? `New cloud /home VMs are disabled on this site: ${check.error ?? "the hub can't run its sb-cloud"}`
-          : !(retentionReady || override)
-            ? RETENTION_GATE_MESSAGE
-            : buckets.usable === 0
-              ? NO_STORAGE_MESSAGE
-              : undefined,
+      newVmsAllowed,
+      refusal,
     };
   } catch (err) {
     return {

@@ -175,7 +175,13 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
   - **Lifecycle:** only a rule that aborts incomplete multipart uploads. No rule ever expires or moves objects, on `vols/` or anywhere else: saved versions are removed only by sb-cloud's retention, and an expiry would delete the live data of a /home that hasn't changed. Any other rule is replaced.
   - **No public access:** the r2.dev URL is turned off; a custom domain or Sippy makes the bucket unusable (to be removed by an admin in Cloudflare).
   - R2 has no object versioning and no replication, so there is nothing to turn off.
-- **The check's results** are kept per bay in `compute_cloud_home_buckets` (a cache). A bucket is usable only if its last check passed. The health check lists every region: verified, NOT USABLE (with the reason), or not checked yet.
+- **Only an exact, explicit answer verifies.** R2's bucket must come back under exactly the name asked for, with the jurisdiction `default`. Each public-access read must say "off" explicitly: a missing field or an empty answer is not "off". The abort rule must be enabled, cover the whole bucket and have an age. Anything else is a problem, and the bucket isn't usable.
+- **The check's results** are kept per bay in `compute_cloud_home_buckets` (a cache), with the Cloudflare account they were checked in. A region takes new volumes only when all of these hold (the same rule for the create form's list, `createVm`, the first volume placement and health):
+  - its last check passed;
+  - the check was for this prefix and this account (a result from another account doesn't count, and `verified_at` is never carried over to another bucket name or account);
+  - the check is less than 26 hours old (health warns after 3 hours of missed hourly checks);
+  - the parent key isn't known to lack a grant on it (from the key's scope; an unreadable scope is a warning, not an exclusion).
+- The health check lists every region: verified, NOT USABLE (with the reason), or not checked yet.
 - **A volume's region and bucket are fixed when it is created** and recorded on its row (`compute_cloud_volumes.region` and `bucket`). Every later start, save, restore, retention run and deletion uses the recorded bucket, never the settings or the VM's region. A prefix change or a VM move doesn't move a volume. Volumes from before the per-region buckets have no `region` and keep their bucket.
 - **The prefix must be unique per Cloudflare account,** and no other site's bucket names may collide with it: site A's `<p>-vmhome-<region>` is also site B's backup bucket `<p'>-<region>` when B's prefix p' is `<p>-vmhome`. Choose prefixes that aren't extensions of each other.
 - **Which region:** chosen when the VM is created (`createVm`'s `cloud_home_region`, offered under the create form's advanced options; only regions whose bucket is verified, listed in the catalog's `cloud_home_regions`). The default is the region nearest the VM (`mapCloudRegionToR2Region` of its provider region). It is stored as `metadata.cloud_home_region`. If the region's bucket isn't usable, the VM isn't created; a VM whose first start finds its region's bucket unusable gets no volume, and the start fails with the reason.
@@ -235,6 +241,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 **Before production (owner: William):**
 
 - Create a dedicated VM /home parent key: Object Read & Write, limited to exactly the six `${r2_bucket_prefix}-vmhome-*` buckets, used for nothing else. Set only its key id in the site settings; the hub never needs its secret. The buckets must exist first (the hub creates them; see Buckets).
+- **Before narrowing an existing parent key to the six buckets** (or after any prefix change): volumes recorded in older buckets keep using them (the recorded bucket wins), and a narrowed key can't reach those. So first, on every bay, recreate or delete every volume in an old bucket, attached, kept or detached, and let pending cleanups finish (no `compute_cloud_volumes` row naming an old bucket). Only then narrow the key, and only then delete the old bucket.
 - Delete any stored copy of a VM /home key's secret (on lite2b: `/run/secrets/cocalc/r2-vm-home`).
 - In the Cloudflare dashboard, confirm and narrow the R2 admin API token (`r2_api_token`) to "Workers R2 Storage: Edit" for this account only. Remove any Workers permission. Give it an expiry (e.g. 90 days) and rotate it before then: create the new token, update `r2_api_token`, then delete the old one.
 

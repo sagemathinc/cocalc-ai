@@ -265,7 +265,11 @@ async function contextFor(
     r2: config.r2,
     // a new volume goes to its region's verified bucket; asked only when the
     // volume doesn't exist yet (an existing one keeps its recorded bucket)
-    placement: () => vmHomePlacement(config.bucketPrefix, cloudHomeRegion(vm)),
+    placement: () =>
+      vmHomePlacement(
+        { prefix: config.bucketPrefix, accountId: config.r2.account_id },
+        cloudHomeRegion(vm),
+      ),
     shell,
     // R2's HEAD as the hub reads it: the restore decision, and every save's
     // confirmation (never only the VM's word)
