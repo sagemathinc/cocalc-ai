@@ -12,6 +12,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -174,22 +175,72 @@ test("an aborted run is killed", async () => {
   expect(Date.now() - started).toBeLessThan(10_000);
 });
 
-test("a run dies with a hub killed outright only with pdeathsig or the sandbox's --die-with-parent", () => {
+test("a run dies with a hub killed outright: setpriv --pdeathsig with no sandbox, or a sandbox with --die-with-parent (SA W4 r13 SHOULD-A)", () => {
   const bwrap = JSON.stringify(["bwrap", "--die-with-parent", "--"]);
   const wrap = JSON.stringify(["/usr/local/bin/wrap"]);
-  // setpriv --pdeathsig: whatever the sandbox
-  expect(hubSbCloudDiesWithHub({}, { setpriv: "/usr/bin/setpriv" })).toBe(true);
-  // without it: only bwrap's --die-with-parent
+  const setpriv = { setpriv: "/usr/bin/setpriv" };
+  // no sandbox: pdeathsig on sb-cloud's own process
+  expect(hubSbCloudDiesWithHub({}, setpriv)).toBe(true);
+  expect(hubSbCloudDiesWithHub({}, {})).toBe(false);
+  // a sandbox may fork sb-cloud, which pdeathsig doesn't follow: it must
+  // have --die-with-parent itself, setpriv or not
   expect(hubSbCloudDiesWithHub({ COCALC_SB_CLOUD_SANDBOX: bwrap }, {})).toBe(
     true,
   );
+  expect(
+    hubSbCloudDiesWithHub({ COCALC_SB_CLOUD_SANDBOX: bwrap }, setpriv),
+  ).toBe(true);
   expect(hubSbCloudDiesWithHub({ COCALC_SB_CLOUD_SANDBOX: wrap }, {})).toBe(
     false,
   );
-  expect(hubSbCloudDiesWithHub({}, {})).toBe(false);
   expect(
-    hubSbCloudDiesWithHub({ COCALC_SB_CLOUD_SANDBOX: "not json" }, {}),
+    hubSbCloudDiesWithHub({ COCALC_SB_CLOUD_SANDBOX: wrap }, setpriv),
   ).toBe(false);
+  expect(
+    hubSbCloudDiesWithHub({ COCALC_SB_CLOUD_SANDBOX: "not json" }, setpriv),
+  ).toBe(false);
+});
+
+test("an abort kills what a forking wrapper started too (the run's process group)", async () => {
+  const wrapper = join(dir, "forking-sandbox");
+  const pidFile = join(dir, "grandchild.pid");
+  // a sandbox that forks the command and stays as its parent (like bwrap)
+  writeFileSync(wrapper, `#!/bin/sh\n"$@" &\necho $! > ${pidFile}\nwait\n`);
+  chmodSync(wrapper, 0o755);
+  process.env.COCALC_SB_CLOUD_SANDBOX = JSON.stringify([wrapper]);
+  try {
+    const abort = new AbortController();
+    const started = Date.now();
+    const run = spawnHubSbCloud({
+      binary: "/bin/sleep",
+      args: ["60"],
+      env: { PATH: "/usr/bin:/bin" },
+      timeoutMs: 120_000,
+      signal: abort.signal,
+    });
+    for (let i = 0; i < 100 && !existsSync(pidFile); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(pid).toBeGreaterThan(0);
+    abort.abort();
+    const r = await run;
+    expect(r.exit_code).toBe(-1);
+    // the run returned promptly (the grandchild no longer holds its pipes)
+    expect(Date.now() - started).toBeLessThan(20_000);
+    let alive = true;
+    for (let i = 0; i < 50 && alive; i++) {
+      try {
+        process.kill(pid, 0);
+        await new Promise((r) => setTimeout(r, 50));
+      } catch {
+        alive = false;
+      }
+    }
+    expect(alive).toBe(false);
+  } finally {
+    delete process.env.COCALC_SB_CLOUD_SANDBOX;
+  }
 });
 
 test("the operator's sandbox prefix wraps the binary", async () => {
