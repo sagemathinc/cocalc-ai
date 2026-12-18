@@ -9,7 +9,10 @@
 // like the project-backup buckets, and verifies each before any volume may
 // be placed in it:
 // - the location R2 reports is the one requested (else: not usable);
-// - exactly one Object Lock rule, on lock/, 7 days (sb-cloud's lock layout);
+// - NO Object Lock rule (William, Dec 18 2026: cloud /home is a drive, not a
+//   backup; see docs: Buckets): any rule is removed, also the 7-day rule on
+//   lock/ earlier versions set (removing it frees the objects it covered at
+//   once, checked on R2 Dec 18);
 // - one lifecycle rule, aborting incomplete multipart uploads; NO expiry or
 //   transition rule anywhere: saved versions are pruned by sb-cloud's
 //   retention, and a bucket rule would delete the live data of a /home that
@@ -31,10 +34,10 @@ import {
 
 const logger = getLogger("server:compute:cloud-home:buckets");
 
+/** Earlier versions locked this prefix (removed Dec 18 2026); data may
+ * still live under it, so credentials, the meter and cleanup keep it. */
 export const VMHOME_LOCK_PREFIX = "lock/";
-export const VMHOME_LOCK_AGE_SECONDS = 7 * 24 * 60 * 60;
 export const VMHOME_ABORT_MULTIPART_AGE_SECONDS = 3 * 24 * 60 * 60;
-const LOCK_RULE_ID = "cocalc-vmhome-lock";
 const ABORT_RULE_ID = "cocalc-vmhome-abort-multipart";
 
 /** The same rule Cloudflare bootstrap applies to every bucket name. */
@@ -70,15 +73,9 @@ export interface R2LifecycleRule {
   };
 }
 
+/** No Object Lock rule on a cloud /home bucket (see the header). */
 export function desiredLockRules(): R2LockRule[] {
-  return [
-    {
-      id: LOCK_RULE_ID,
-      enabled: true,
-      prefix: VMHOME_LOCK_PREFIX,
-      condition: { type: "Age", maxAgeSeconds: VMHOME_LOCK_AGE_SECONDS },
-    },
-  ];
+  return [];
 }
 
 export function desiredLifecycleRules(): R2LifecycleRule[] {
@@ -94,25 +91,15 @@ export function desiredLifecycleRules(): R2LifecycleRule[] {
   ];
 }
 
-/** What is wrong with a bucket's lock rules (none: they are exactly the
- * lock/ rule). */
+/** What is wrong with a bucket's lock rules (none: there are none, or
+ * all are disabled). Anything not explicitly disabled may be in force. */
 export function lockRuleProblems(
   rules: readonly R2LockRule[] | undefined,
 ): string[] {
-  const all = rules ?? [];
-  // (anything not explicitly disabled may be in force: counted; and the one
-  //  rule must say it is enabled, exactly true)
-  const enabled = all.filter((r) => r.enabled !== false);
-  const ok =
-    enabled.length === 1 &&
-    enabled[0].enabled === true &&
-    enabled[0].prefix === VMHOME_LOCK_PREFIX &&
-    enabled[0].condition?.type === "Age" &&
-    (enabled[0].condition as { maxAgeSeconds?: number }).maxAgeSeconds ===
-      VMHOME_LOCK_AGE_SECONDS;
-  if (ok) return [];
+  const enabled = (rules ?? []).filter((r) => r.enabled !== false);
+  if (!enabled.length) return [];
   return [
-    `lock rules are not exactly one ${VMHOME_LOCK_AGE_SECONDS / 86400}-day rule on ${VMHOME_LOCK_PREFIX} (found ${JSON.stringify(enabled)})`,
+    `an Object Lock rule is set (cloud /home buckets have none; found ${JSON.stringify(enabled)})`,
   ];
 }
 

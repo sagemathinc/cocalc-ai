@@ -211,7 +211,7 @@ it("vm volume cloud delete needs the id repeated, resolves a prefix, and keeps i
     deletes[0].args.idempotency_key,
     deletes[1].args.idempotency_key,
   );
-  assert.match(h.results[0][0].state, /deleting.*7-day storage lock/);
+  assert.match(h.results[0][0].state, /deleting.*cleanup will retry/);
 
   const short = harness();
   await assert.rejects(

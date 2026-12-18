@@ -39,13 +39,21 @@ import {
   usableVmHomeRegions,
   vmHomeBucketName,
   vmHomePlacement,
-  VMHOME_LOCK_AGE_SECONDS,
   type CloudflareR2Api,
   type R2LifecycleRule,
   type R2LockRule,
   type VmHomeBucketStatus,
 } from "./buckets";
 import { R2_REGIONS, type R2Region } from "@cocalc/util/consts/r2-regions";
+
+/** The rule earlier versions set on every cloud /home bucket (removed Dec
+ * 18 2026: a drive, not a backup). */
+const OLD_LOCK_RULE: R2LockRule = {
+  id: "cocalc-vmhome-lock",
+  enabled: true,
+  prefix: "lock/",
+  condition: { type: "Age", maxAgeSeconds: 7 * 24 * 3600 },
+};
 
 /** An R2 account in memory; `locationFor` is where R2 actually puts a new
  * bucket (by default where it was asked to). */
@@ -146,21 +154,16 @@ describe("the bucket configuration", () => {
     );
   });
 
-  it("locks exactly lock/ for 7 days", () => {
-    expect(desiredLockRules()).toEqual([
-      expect.objectContaining({
-        enabled: true,
-        prefix: "lock/",
-        condition: { type: "Age", maxAgeSeconds: VMHOME_LOCK_AGE_SECONDS },
-      }),
-    ]);
-    expect(VMHOME_LOCK_AGE_SECONDS).toBe(7 * 24 * 3600);
-    expect(lockRuleProblems(desiredLockRules())).toEqual([]);
-    expect(lockRuleProblems([])).toHaveLength(1);
-    // a lock on everything would block sb-cloud's own deletes under vols/
-    expect(
-      lockRuleProblems([{ ...desiredLockRules()[0], prefix: "" }]),
-    ).toHaveLength(1);
+  it("sets no Object Lock rule; any rule that may be in force is a problem", () => {
+    expect(desiredLockRules()).toEqual([]);
+    expect(lockRuleProblems([])).toEqual([]);
+    expect(lockRuleProblems(undefined)).toEqual([]);
+    // the 7-day rule on lock/ earlier versions set
+    expect(lockRuleProblems([OLD_LOCK_RULE])).toHaveLength(1);
+    // a disabled one is harmless
+    expect(lockRuleProblems([{ ...OLD_LOCK_RULE, enabled: false }])).toEqual(
+      [],
+    );
   });
 
   it("only aborts incomplete uploads: no rule ever expires or moves objects", () => {
@@ -193,10 +196,7 @@ describe("ensureVmHomeBucket", () => {
   it("creates, configures and verifies a missing bucket in its region", async () => {
     const r2 = fakeR2();
     const status = await ensureVmHomeBucket(r2.api, "site", "weur");
-    expect(r2.calls).toEqual([
-      "create site-vmhome-weur weur",
-      "lock site-vmhome-weur",
-    ]);
+    expect(r2.calls).toEqual(["create site-vmhome-weur weur"]);
     expect(status).toMatchObject({
       region: "weur",
       bucket: "site-vmhome-weur",
@@ -217,11 +217,12 @@ describe("ensureVmHomeBucket", () => {
     expect(bucketUsable(status)).toBe(false);
   });
 
-  it("fixes an existing bucket: a public URL off, expiry rules replaced", async () => {
+  it("fixes an existing bucket: the old lock rule removed, a public URL off, expiry rules replaced", async () => {
     const r2 = fakeR2({
       existing: {
         "site-vmhome-enam": {
           location: "enam",
+          lock: [OLD_LOCK_RULE],
           managedDomain: true,
           lifecycle: [
             {
@@ -242,6 +243,7 @@ describe("ensureVmHomeBucket", () => {
       "managed-domain site-vmhome-enam false",
     ]);
     expect(bucketUsable(status)).toBe(true);
+    expect(r2.buckets.get("site-vmhome-enam")!.lock).toEqual([]);
     expect(r2.buckets.get("site-vmhome-enam")!.lifecycle).toEqual(
       desiredLifecycleRules(),
     );
@@ -253,6 +255,7 @@ describe("ensureVmHomeBucket", () => {
       existing: {
         "site-vmhome-apac": {
           location: "apac",
+          lock: [OLD_LOCK_RULE],
           customDomain: true,
           sippy: true,
         },
@@ -261,7 +264,7 @@ describe("ensureVmHomeBucket", () => {
     const status = await ensureVmHomeBucket(r2.api, "site", "apac");
     expect(status.location_verified).toBe(true);
     expect(status.config_ok).toBe(false);
-    expect(status.problems.join("\n")).toMatch(/lock rules/);
+    expect(status.problems.join("\n")).toMatch(/Object Lock rule is set/);
     expect(status.problems.join("\n")).toMatch(/custom domain/);
     expect(status.problems.join("\n")).toMatch(/Sippy/);
     expect(bucketUsable(status)).toBe(false);
@@ -876,11 +879,11 @@ describe("the Cloudflare adapter: only an exact, explicit answer verifies", () =
   });
 });
 
-describe("the lock rule must say it is enabled", () => {
+describe("a lock rule counts unless it says it is disabled", () => {
   it.each([undefined, null, "false", 0])(
-    "enabled: %p is repaired, or unusable when R2 keeps it",
+    "enabled: %p is removed, or unusable when R2 keeps it",
     async (enabled) => {
-      const odd = { rules: [{ ...desiredLockRules()[0], enabled }] };
+      const odd = { rules: [{ ...OLD_LOCK_RULE, enabled }] };
       expect(lockRuleProblems(odd.rules as any)).toHaveLength(1);
       // stuck: R2 keeps the odd rule
       const stuck = fakeR2({
@@ -892,8 +895,8 @@ describe("the lock rule must say it is enabled", () => {
       const bad = await ensureVmHomeBucket(stuck.api, "site", "enam");
       expect(stuck.calls).toContain("lock site-vmhome-enam");
       expect(bucketUsable(bad)).toBe(false);
-      expect(bad.problems.join()).toMatch(/lock rules are not exactly one/);
-      // repaired: R2 takes the desired rule
+      expect(bad.problems.join()).toMatch(/Object Lock rule is set/);
+      // repaired: R2 removes it
       const fixed = fakeR2({
         existing: {
           "site-vmhome-enam": { location: "enam", lock: odd.rules as any },
@@ -901,6 +904,7 @@ describe("the lock rule must say it is enabled", () => {
       });
       const ok = await ensureVmHomeBucket(fixed.api, "site", "enam");
       expect(fixed.calls).toContain("lock site-vmhome-enam");
+      expect(fixed.buckets.get("site-vmhome-enam")!.lock).toEqual([]);
       expect(bucketUsable(ok)).toBe(true);
     },
   );
