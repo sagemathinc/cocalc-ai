@@ -355,7 +355,7 @@ describe("the create dialog for Hyperstack", () => {
       screen.queryByText(/recommended: without it, \/home is erased/),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByText(/or, without a volume, keep \/home in cloud storage/),
+      screen.getByText(/or, without a volume, put \/home on the cloud drive/),
     ).toBeInTheDocument();
     // no choice while the volume is on
     expect(

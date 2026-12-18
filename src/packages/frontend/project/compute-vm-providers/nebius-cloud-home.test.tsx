@@ -175,7 +175,7 @@ describe("the create dialog for Nebius", () => {
       screen.getByRole("checkbox", { name: /Persistent home volume/ }),
     ).not.toBeChecked();
     expect(
-      screen.getByText(/or, without a volume, keep \/home in cloud storage/),
+      screen.getByText(/or, without a volume, put \/home on the cloud drive/),
     ).toBeInTheDocument();
     // no temporary /home on Nebius: the other choice is the kept boot disk
     expect(
