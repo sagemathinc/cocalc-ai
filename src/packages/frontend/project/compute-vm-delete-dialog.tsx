@@ -34,7 +34,7 @@ export const HOME_VOLUME_RETAINED_TEXT =
 
 export const CLOUD_HOME_DELETE_TEXT = `Deleting this VM also deletes its /home in cloud storage. Deleting the drive is permanent: you lose access immediately. CoCalc removes its key from the live database and cleans up the stored data afterward. Storage is billed through the day you request deletion (${CLOUD_HOME_STORAGE_PRICE_TEXT}). Cleanup adds no charge.`;
 
-export const CLOUD_HOME_KEEP_TEXT = `Keep /home in cloud storage under Kept /home data. It is never deleted automatically: it stays until it is deleted there, billed to the VM's owner as storage (${CLOUD_HOME_STORAGE_PRICE_TEXT}). A kept drive can't be attached to a new VM or downloaded yet: to keep using /home on another machine, stop this VM instead of deleting it (a stopped VM can start again on any machine, provider or region). Copy what you need before deleting.`;
+export const CLOUD_HOME_KEEP_TEXT = `Keep /home in cloud storage under Kept /home data. It is never deleted automatically: it stays until it is deleted there, billed to the VM's owner as storage (${CLOUD_HOME_STORAGE_PRICE_TEXT}). Copy what you need before deleting.`;
 
 /** "/home stores about 2.5 GB now (about $0.13/month)." */
 export function cloudHomeSizeText(bytes: number | null | undefined): string {

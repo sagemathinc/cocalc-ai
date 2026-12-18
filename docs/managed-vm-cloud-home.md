@@ -339,7 +339,7 @@ Built in `server/compute/cloud-home/deletion.ts`.
   - Kept volumes are listed for the owner: `compute.listCloudVolumes`, the "Kept /home data" section of the VMs page, and `cocalc vm volume cloud list`. The list comes from every bay (see Multibay).
   - **No expiry:** a kept volume is never deleted automatically (William, Dec 18 2026: like a provider disk, deleted with its VM or never). It stays, and is billed as storage, until its owner deletes it. `expires_at` is no longer set; an expiry set before this changed is cleared by the cleanup sweep (`expiry.ts`), and nothing is deleted for it.
   - The owner can delete a kept volume later: `compute.deleteCloudVolume` (owner only, fresh auth; agents can't), the Delete button in that section, or `cocalc vm volume cloud delete <id> --confirm <id>`. This uses the same crypto-shred and cleanup, with `delete_reason='volume-delete'`.
-  - Attaching a kept volume to a new VM is NOT BUILT.
+  - Attaching a kept volume to a new VM is NOT BUILT yet; it is wanted (William, Dec 18 2026: "It can be."), so user-facing text must not say a kept drive can't be attached.
 - **VMs deleted by the system** (an expired lease, or billing deprovisioning) don't ask. Their volumes are kept and listed for the owner, as above, without an expiry (`kept_by='system'` when the volume is detached), as of their last save (no save first: a save that can't be done would keep the server running and billed).
 
 **Kept volumes don't expire** (`server/compute/cloud-home/expiry.ts`, run by the cleanup sweep):

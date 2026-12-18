@@ -76,10 +76,10 @@ describe("the cloud drive is not a backup", () => {
     expect(dialog).not.toHaveTextContent(
       /can't be read or recovered|also not by CoCalc/,
     );
-    expect(dialog).toHaveTextContent(
-      "A kept drive can't be attached to a new VM or downloaded yet",
-    );
-    expect(dialog).toHaveTextContent("stop this VM instead of deleting it");
+    // (William, Dec 18 2026: a kept drive is meant to attach to a new VM;
+    //  the text must not say it can't)
+    expect(dialog).not.toHaveTextContent(/can't be attached/);
+    expect(dialog).toHaveTextContent("Copy what you need before deleting.");
     await userEvent.click(screen.getByRole("button", { name: /Details/ }));
     expect(mockOpenProjectDocs).toHaveBeenCalledWith({
       projectId: "p1",
