@@ -13,6 +13,11 @@
 import { Modal, Radio, Space, Typography } from "antd";
 import { useEffect, useId, useState } from "react";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
+import {
+  CLOUD_HOME_STORAGE_PRICE_TEXT,
+  formatStorageMonthly,
+  formatStoredBytes,
+} from "@cocalc/util/compute-cloud-home";
 import { vmHasCloudHome } from "./compute-vm-providers";
 
 const { Paragraph, Text } = Typography;
@@ -26,11 +31,15 @@ export const VM_DELETE_TEXT =
 export const HOME_VOLUME_RETAINED_TEXT =
   "Its attached home volume is retained and billed independently.";
 
-export const CLOUD_HOME_DELETE_TEXT =
-  "Deleting this VM also deletes its /home in cloud storage: its key is deleted now, and the stored data within 7 days (storage lock). It can't be recovered.";
+export const CLOUD_HOME_DELETE_TEXT = `Deleting this VM also deletes its /home in cloud storage: its key is deleted now, and the stored data within 7 days (storage lock). It can't be recovered. Storage already used is still billed (${CLOUD_HOME_STORAGE_PRICE_TEXT}: deleting within a week doesn't avoid that week).`;
 
-export const CLOUD_HOME_KEEP_TEXT =
-  "Keep /home in cloud storage under Kept /home data. It is never deleted automatically: it stays, billed as storage, until you delete it there.";
+export const CLOUD_HOME_KEEP_TEXT = `Keep /home in cloud storage under Kept /home data. It is never deleted automatically: it stays until you delete it there, billed to you as storage (${CLOUD_HOME_STORAGE_PRICE_TEXT}).`;
+
+/** "/home stores about 2.5 GB now (about $0.13/month)." */
+export function cloudHomeSizeText(bytes: number | null | undefined): string {
+  if (bytes == null) return "";
+  return `/home stores about ${formatStoredBytes(bytes)} now (about ${formatStorageMonthly(bytes)}).`;
+}
 
 export const CLOUD_HOME_KEEP_RUNNING_TEXT =
   "The VM is running: /home is saved first, then the server is deleted. If that save fails, nothing is deleted.";
@@ -43,7 +52,12 @@ export default function ComputeVmDeleteDialog({
   /** the VM to delete; no dialog when undefined */
   vm?: Pick<
     ComputeVm,
-    "name" | "state" | "desired_state" | "home_volume_id" | "metadata"
+    | "name"
+    | "state"
+    | "desired_state"
+    | "home_volume_id"
+    | "metadata"
+    | "cloud_home_status"
   >;
   onCancel: () => void;
   onDelete: (cloudHome?: CloudHomeOnDelete) => void | Promise<void>;
@@ -53,6 +67,7 @@ export default function ComputeVmDeleteDialog({
   const labelId = useId();
   const cloudHome = !!vm && vmHasCloudHome(vm);
   const running = vm?.state === "ready" || vm?.state === "starting";
+  const size = cloudHomeSizeText(vm?.cloud_home_status?.stored_bytes);
 
   // every dialog starts with the default: delete
   useEffect(() => {
@@ -97,6 +112,7 @@ export default function ComputeVmDeleteDialog({
               </Radio>
               <Radio value="keep">
                 <Text strong>Keep /home</Text>. {CLOUD_HOME_KEEP_TEXT}
+                {size ? ` ${size}` : ""}
                 {running ? ` ${CLOUD_HOME_KEEP_RUNNING_TEXT}` : ""}
               </Radio>
             </Space>

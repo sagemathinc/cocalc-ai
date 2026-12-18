@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { CLOUD_HOME_STORAGE_PRICE_TEXT } from "@cocalc/util/compute-cloud-home";
 import {
   Alert,
   Button,
@@ -2120,7 +2121,8 @@ export function VmCreateModal({
                     starts and saved every 15 minutes and before it stops, so a
                     stop keeps your notebooks, packages and results. If the VM
                     crashes, you get the last save. The VM is ready only after
-                    /home is restored.
+                    /home is restored. Its storage is billed:{" "}
+                    {CLOUD_HOME_STORAGE_PRICE_TEXT}.
                   </>
                 }
                 style={{ marginBottom: 12 }}

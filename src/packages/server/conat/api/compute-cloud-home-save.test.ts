@@ -276,6 +276,7 @@ describe("compute.saveCloudHome", () => {
       save_done_seq: 0,
       save_done_ok: null,
       save_overdue: false,
+      stored_bytes: null,
     });
     const text = JSON.stringify(vm);
     for (const secret of [

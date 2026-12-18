@@ -230,6 +230,9 @@ export interface ComputeVmCloudHomeStatus {
    * than two periodic save intervals (since the later of the last save and
    * the last restore): work since then is at risk if the server is lost */
   save_overdue?: boolean;
+  /** /home's stored size in bytes, history included (the last measurement
+   * plus what saves added since; null: not measured and nothing saved) */
+  stored_bytes?: number | null;
 }
 
 /** A cloud /home volume without a live VM, as listed for its owner: kept

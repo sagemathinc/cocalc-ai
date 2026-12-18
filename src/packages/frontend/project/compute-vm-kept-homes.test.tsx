@@ -393,7 +393,19 @@ describe("KeptCloudHomesBanner", () => {
     const onReview = jest.fn();
     const volumes = [
       { ...base, stored_bytes: 30_000_000_000 },
-      { ...base, id: "v2", stored_bytes: 4_000_000_000 },
+      // the same VM's ~/ckpt: one VM, two volumes
+      {
+        ...base,
+        id: "v4",
+        role: "ckpt" as const,
+        stored_bytes: 1_000_000_000,
+      },
+      {
+        ...base,
+        id: "v2",
+        vm_id: "another-vm",
+        stored_bytes: 4_000_000_000,
+      },
       { ...base, id: "v3", state: "deleting" as const, stored_bytes: 1 },
     ];
     const { unmount } = render(
@@ -406,7 +418,7 @@ describe("KeptCloudHomesBanner", () => {
     );
     expect(
       screen.getByText(
-        "You are keeping the /home of 2 deleted VMs (34 GB, $1.70/month).",
+        "You are keeping the /home data of 2 deleted VMs (35 GB, $1.75/month).",
       ),
     ).toBeInTheDocument();
     expect(screen.getByText(/never deleted automatically/)).toBeInTheDocument();
@@ -452,7 +464,7 @@ describe("KeptCloudHomesBanner", () => {
       />,
     );
     expect(
-      screen.getByText("You are keeping the /home of 1 deleted VM."),
+      screen.getByText("You are keeping the /home data of 1 deleted VM."),
     ).toBeInTheDocument();
   });
 });

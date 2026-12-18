@@ -9,6 +9,7 @@ import userEvent from "@testing-library/user-event";
 import ComputeVmDeleteDialog, {
   CLOUD_HOME_DELETE_TEXT,
   CLOUD_HOME_KEEP_RUNNING_TEXT,
+  CLOUD_HOME_KEEP_TEXT,
   HOME_VOLUME_RETAINED_TEXT,
 } from "./compute-vm-delete-dialog";
 
@@ -59,6 +60,41 @@ describe("deleting a VM", () => {
     expect(dialog).not.toHaveTextContent(CLOUD_HOME_KEEP_RUNNING_TEXT);
     await user.click(screen.getByRole("button", { name: "Delete VM" }));
     await waitFor(() => expect(onDelete).toHaveBeenCalledWith("delete"));
+  });
+
+  it("both choices give the storage price and the one-week minimum; Keep gives /home's size when known", async () => {
+    const { unmount } = render(
+      <ComputeVmDeleteDialog
+        vm={vm({ cloud_home_status: { stored_bytes: 2_500_000_000 } })}
+        onCancel={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+    const keep = await screen.findByRole("radio", { name: /Keep \/home/ });
+    const remove = screen.getByRole("radio", { name: /Delete \/home/ });
+    for (const choice of [keep, remove]) {
+      const label = choice.closest("label")!;
+      expect(label).toHaveTextContent("$0.05 per GB per month");
+      expect(label).toHaveTextContent("one-week minimum");
+    }
+    expect(keep.closest("label")).toHaveTextContent(
+      "/home stores about 2.5 GB now (about $0.13/month).",
+    );
+    expect(keep.closest("label")).toHaveTextContent(CLOUD_HOME_KEEP_TEXT);
+    unmount();
+    // size unknown: no size
+    render(
+      <ComputeVmDeleteDialog
+        vm={vm()}
+        onCancel={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+    expect(
+      (await screen.findByRole("radio", { name: /Keep \/home/ })).closest(
+        "label",
+      ),
+    ).not.toHaveTextContent("/home stores about");
   });
 
   it("a VM with a provider home volume says the volume is retained", async () => {

@@ -14,6 +14,8 @@ describe("the public cloud /home summary", () => {
         last_push_bytes: "120000000",
         last_restore_at: "2026-12-17T10:00:00Z",
         error: null,
+        stored_bytes: "2000000000",
+        pushed_bytes_since_measured: "500000000",
         // a full row: none of these may leave
         ...({
           password_encrypted: "secret",
@@ -37,6 +39,8 @@ describe("the public cloud /home summary", () => {
       save_done_seq: 0,
       save_done_ok: null,
       save_overdue: false,
+      // the estimate: measured plus saved since
+      stored_bytes: 2500000000,
     });
   });
 
@@ -55,6 +59,7 @@ describe("the public cloud /home summary", () => {
       save_done_seq: 0,
       save_done_ok: null,
       save_overdue: false,
+      stored_bytes: null,
     });
   });
 

@@ -32,6 +32,8 @@ export interface CloudHomeStatusRow {
   save_done_ok?: boolean | null;
   /** see saveOverdueSql */
   save_overdue?: boolean | null;
+  stored_bytes?: number | string | null;
+  pushed_bytes_since_measured?: number | string | null;
 }
 
 const STOP_BLOCKS = ["stale", "repair", "unsaved", "budget"] as const;
@@ -72,6 +74,12 @@ export function publicCloudHomeStatus(
     save_done_seq: count(home?.save_done_seq) ?? 0,
     save_done_ok: home?.save_done_ok ?? null,
     save_overdue: !!home?.save_overdue,
+    // the estimate (the last measurement plus what saves added since)
+    stored_bytes:
+      home?.stored_bytes == null && home?.pushed_bytes_since_measured == null
+        ? null
+        : (count(home?.stored_bytes) ?? 0) +
+          (count(home?.pushed_bytes_since_measured) ?? 0),
   };
 }
 
@@ -97,6 +105,7 @@ export async function cloudHomeStatuses(
       `SELECT v.vm_id, v.last_push_at, v.last_push_ms, v.last_push_bytes,
               v.last_restore_at, v.error, v.restore_failures,
               v.save_request_seq, v.save_done_seq, v.save_done_ok,
+              v.stored_bytes, v.pushed_bytes_since_measured,
               CASE WHEN v.stop_instance = vm.id || ':g' || vm.instance_generation
                    THEN v.stop_blocked END AS stop_blocked,
               v.restore_failed_instance = vm.id || ':g' || vm.instance_generation

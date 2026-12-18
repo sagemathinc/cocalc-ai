@@ -15,6 +15,7 @@ import { Alert, Button, Modal, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useCallback, useEffect, useState } from "react";
 import {
+  CLOUD_HOME_STORAGE_PRICE_TEXT,
   formatStorageMonthly,
   formatStoredBytes,
 } from "@cocalc/util/compute-cloud-home";
@@ -331,8 +332,9 @@ export default function KeptCloudHomes({
       </Title>
       <Paragraph style={{ color: UI_COLORS.secondary }}>
         /home of deleted VMs, kept in cloud storage until you delete it (it is
-        never deleted automatically, and is billed as storage while kept). This
-        includes the /home of VMs CoCalc deleted (an expired lease or billing).
+        never deleted automatically, and is billed as storage while kept:{" "}
+        {CLOUD_HOME_STORAGE_PRICE_TEXT}). This includes the /home of VMs CoCalc
+        deleted (an expired lease or billing).
       </Paragraph>
       {error && <Alert type="error" showIcon message={error} role="alert" />}
       {notice && (
@@ -387,10 +389,12 @@ export function KeptCloudHomesBanner({
   const size = measured.length
     ? ` (${formatStoredBytes(bytes)}, ${formatStorageMonthly(bytes)}${measured.length < kept.length ? " so far" : ""})`
     : "";
+  // a VM may have kept more than one volume (/home and ~/ckpt)
+  const vms = new Set(kept.map((v) => v.vm_id ?? v.id)).size;
   const what =
-    kept.length === 1
-      ? "the /home of 1 deleted VM"
-      : `the /home of ${kept.length} deleted VMs`;
+    vms === 1
+      ? "the /home data of 1 deleted VM"
+      : `the /home data of ${vms} deleted VMs`;
   return (
     <Alert
       showIcon
