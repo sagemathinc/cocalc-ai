@@ -17,11 +17,12 @@ import { useCallback, useEffect, useState } from "react";
 import type { ComputeCloudVolume } from "@cocalc/conat/hub/api/compute";
 import { TimeAgo } from "@cocalc/frontend/components";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
+import { CloudDriveBackupNote } from "./compute-vm-cloud-drive";
 
 const { Paragraph, Text, Title } = Typography;
 
 export const KEPT_HOME_DELETE_TEXT =
-  "Its key is deleted now, so it can't be read or recovered, and the stored data is removed afterwards.";
+  "Deleting the drive is permanent: you lose access immediately. CoCalc removes its key from the live database and cleans up the stored data afterward.";
 
 export interface KeptCloudHomesApi {
   listCloudVolumes: (opts: {
@@ -167,7 +168,7 @@ export default function KeptCloudHomes({
         );
       }
       setNotice(
-        `${volumeLabel(v)} is deleted: its key now, its stored data afterwards.`,
+        `${volumeLabel(v)} is deleted: you no longer have access, and its stored data is cleaned up afterward.`,
       );
     } catch (err) {
       setError(`${err}`);
@@ -304,6 +305,10 @@ export default function KeptCloudHomes({
         /home of deleted VMs, kept in cloud storage until you delete it (it is
         never deleted automatically, and is billed as storage while kept). This
         includes the /home of VMs CoCalc deleted (an expired lease or billing).
+        A kept drive can't be attached to a new VM or downloaded yet.
+      </Paragraph>
+      <Paragraph type="secondary">
+        <CloudDriveBackupNote />
       </Paragraph>
       {error && <Alert type="error" showIcon message={error} role="alert" />}
       {notice && (

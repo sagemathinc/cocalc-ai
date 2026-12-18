@@ -1606,7 +1606,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     .option("--wait", "wait for provider deletion", false)
     .option(
       "--delete-home",
-      "delete the VM's cloud /home: its key is deleted now, its stored bytes afterwards; needs --confirm",
+      "delete the VM's cloud /home (permanent): access ends now, the stored bytes are cleaned up afterward; needs --confirm",
       false,
     )
     .option(
@@ -2030,7 +2030,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
   cloudVolume
     .command("delete <id>")
     .description(
-      "delete a kept cloud /home volume: its key is deleted now, its stored bytes afterwards",
+      "delete a kept cloud /home volume (permanent): access ends now, the stored bytes are cleaned up afterward",
     )
     .requiredOption("--confirm <id>", "repeat the volume id")
     .action(async (id: string, opts: { confirm: string }, command: Command) => {

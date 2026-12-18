@@ -69,6 +69,17 @@ describe("the cloud drive is not a backup", () => {
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveTextContent("Cloud drive is not backed up.");
     expect(dialog).not.toHaveTextContent(/7 days|storage lock/);
+    // (review M1 / vanta MUST-1: what the user can rely on, nothing more)
+    expect(dialog).toHaveTextContent(
+      "Deleting the drive is permanent: you lose access immediately.",
+    );
+    expect(dialog).not.toHaveTextContent(
+      /can't be read or recovered|also not by CoCalc/,
+    );
+    expect(dialog).toHaveTextContent(
+      "A kept drive can't be attached to a new VM or downloaded yet",
+    );
+    expect(dialog).toHaveTextContent("stop this VM instead of deleting it");
     await userEvent.click(screen.getByRole("button", { name: /Details/ }));
     expect(mockOpenProjectDocs).toHaveBeenCalledWith({
       projectId: "p1",

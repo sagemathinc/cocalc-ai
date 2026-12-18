@@ -28,10 +28,10 @@ export const HOME_VOLUME_RETAINED_TEXT =
   "Its attached home volume is retained and billed independently.";
 
 export const CLOUD_HOME_DELETE_TEXT =
-  "Deleting this VM also deletes its /home in cloud storage: its key is deleted now, so it can't be read or recovered, and the stored data is removed afterwards.";
+  "Deleting this VM also deletes its /home in cloud storage. Deleting the drive is permanent: you lose access immediately. CoCalc removes its key from the live database and cleans up the stored data afterward.";
 
 export const CLOUD_HOME_KEEP_TEXT =
-  "Keep /home in cloud storage under Kept /home data. It is never deleted automatically: it stays, billed as storage, until you delete it there.";
+  "Keep /home in cloud storage under Kept /home data. It is never deleted automatically: it stays, billed as storage, until you delete it there. A kept drive can't be attached to a new VM or downloaded yet: to keep using /home on another machine, stop this VM instead of deleting it (a stopped VM can start again on any machine, provider or region). Copy what you need before deleting.";
 
 export const CLOUD_HOME_KEEP_RUNNING_TEXT =
   "The VM is running: /home is saved first, then the server is deleted. If that save fails, nothing is deleted.";
