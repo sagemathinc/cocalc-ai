@@ -1788,8 +1788,12 @@ export function VmCreateModal({
               label="Architecture"
               required={false}
               rules={[{ required: true }]}
-              // only a choice where the provider offers more than one
-              hidden={providerUi.architectures.length < 2}
+              // only a choice where the provider offers more than one, and
+              // (ARM) one of the "more machine options" in the CPU view
+              hidden={
+                providerUi.architectures.length < 2 ||
+                (vmKind === "cpu" && !recommendationMode && !showMachineDetails)
+              }
               style={{ flex: "1 1 180px", order: -1 }}
             >
               <Radio.Group
@@ -1960,6 +1964,11 @@ export function VmCreateModal({
                 required={false}
                 rules={[{ required: providerUi.capabilities.supportsZones }]}
                 style={{ flex: "1 1 280px" }}
+                // (the region's default zone, unless chosen under "more
+                //  machine options")
+                hidden={
+                  vmKind === "cpu" && !recommendationMode && !showMachineDetails
+                }
               >
                 {!providerUi.capabilities.supportsZones ? (
                   <Input disabled placeholder="Provider-managed location" />
