@@ -578,22 +578,21 @@ describe("the machine change dialog for Hyperstack", () => {
     fireEvent.mouseDown(within(dialog).getByRole("combobox"));
     expect(screen.queryByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/)).toBeNull();
     fireEvent.click(within(dialog).getByRole("radio", { name: "GPU" }));
-    // only CANADA-1 machines in stock are offered
-    fireEvent.mouseDown(within(dialog).getByRole("combobox"));
-    expect(
-      await screen.findByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/),
-    ).toBeInTheDocument();
-    expect(screen.queryByTitle(/^n1-cpu-large/)).toBeNull();
-    // always cheapest first; there is no other ordering to choose
-    expect(within(dialog).queryByText("Sort by price")).toBeNull();
-    const order = Array.from(
-      document.querySelectorAll(".ant-select-item-option"),
-    ).map((el) => el.getAttribute("title") ?? el.textContent);
-    const at = (re: RegExp) => order.findIndex((t) => re.test(t ?? ""));
-    expect(at(/^n3-A100x1/)).toBeGreaterThan(-1);
-    expect(at(/^a1-pricey/)).toBe(-1); // a CPU machine
-
-    fireEvent.click(screen.getByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/));
+    // GPU machines: the same picker as the create dialog, with only CANADA-1
+    // machines in stock (a volume ties this VM to its region)
+    const group = within(dialog).getByRole("radiogroup", {
+      name: "GPU machine",
+    });
+    const rows = within(group)
+      .getAllByRole("radio")
+      .map((r) => r.closest("label")?.textContent ?? "");
+    expect(rows.some((t) => /A100/.test(t) && /CANADA-1/.test(t))).toBe(true);
+    expect(rows.every((t) => /CANADA-1/.test(t))).toBe(true);
+    expect(rows.some((t) => /pricey|n1-cpu/.test(t))).toBe(false);
+    const a100 = within(group)
+      .getAllByRole("radio")
+      .find((r) => /A100/.test(r.closest("label")?.textContent ?? ""))!;
+    fireEvent.click(a100);
     await waitFor(() => expect(change).toBeEnabled());
     expect(
       within(dialog).getByText(/running cost after change/),

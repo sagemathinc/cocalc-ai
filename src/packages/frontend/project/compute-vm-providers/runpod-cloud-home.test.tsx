@@ -89,8 +89,28 @@ const vm = (metadata: Record<string, unknown>) =>
     metadata,
   }) as any;
 
-function openMachines() {
-  fireEvent.mouseDown(within(screen.getByRole("dialog")).getByRole("combobox"));
+// The GPU machines of the change dialog: the same picker as the create
+// dialog, a radio group (all of them listed).
+async function machineRadios(): Promise<HTMLElement[]> {
+  const dialog = screen.getByRole("dialog");
+  const showAll = within(dialog).queryByRole("button", {
+    name: /^Show all \d+ GPU machines$/,
+  });
+  if (showAll) await userEvent.click(showAll);
+  const group = within(dialog).getByRole("radiogroup", { name: "GPU machine" });
+  return within(group).getAllByRole("radio");
+}
+
+function machineRow(radio: HTMLElement): string {
+  return radio.closest("label")?.textContent ?? "";
+}
+
+async function chooseMachine(pattern: RegExp) {
+  const radio = (await machineRadios()).find((r) =>
+    pattern.test(machineRow(r)),
+  );
+  if (!radio) throw new Error(`no GPU machine matching ${pattern}`);
+  await userEvent.click(radio);
 }
 
 describe("changing the machine of a stopped cloud /home RunPod VM", () => {
@@ -108,16 +128,11 @@ describe("changing the machine of a stopped cloud /home RunPod VM", () => {
     expect(
       screen.getByText("Any RunPod machine, in any region"),
     ).toBeInTheDocument();
-    openMachines();
-    const options = await screen.findAllByRole("option");
-    const titles = options.map((o) => o.getAttribute("title") ?? o.textContent);
-    expect(titles.some((t) => /^US-TX-3: /.test(t ?? ""))).toBe(true);
-    expect(titles.some((t) => /^EU-RO-1: /.test(t ?? ""))).toBe(true);
+    const rows = (await machineRadios()).map(machineRow);
+    expect(rows.some((t) => /US-TX-3/.test(t))).toBe(true);
+    expect(rows.some((t) => /EU-RO-1/.test(t))).toBe(true);
     // the same machine name in another region is a different choice
-    const other = document.querySelector(
-      '.ant-select-item-option[title^="US-TX-3: "]',
-    ) as HTMLElement;
-    fireEvent.click(other);
+    await chooseMachine(/US-TX-3/);
     await userEvent.click(
       screen.getByRole("button", { name: "Change machine type" }),
     );
@@ -135,11 +150,9 @@ describe("changing the machine of a stopped cloud /home RunPod VM", () => {
       />,
     );
     expect(screen.getByText("This VM remains in EU-RO-1")).toBeInTheDocument();
-    openMachines();
-    const options = await screen.findAllByRole("option");
-    expect(
-      options.some((o) => /US-TX-3/.test(o.getAttribute("title") ?? "")),
-    ).toBe(false);
+    const rows = (await machineRadios()).map(machineRow);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((t) => /EU-RO-1/.test(t))).toBe(true);
   });
 
   it("(control) without cloud /home on the site, a cloud /home VM stays too", () => {
@@ -238,19 +251,16 @@ describe("changing the provider of a stopped cloud /home VM", () => {
     expect(
       screen.getByText("Any RunPod or Hyperstack machine, in any region"),
     ).toBeInTheDocument();
-    openMachines();
-    const options = await screen.findAllByRole("option");
-    const titles = options.map((o) => o.getAttribute("title") ?? "");
-    expect(titles.some((t) => /^RunPod EU-RO-1: /.test(t))).toBe(true);
-    expect(titles.some((t) => /^RunPod US-TX-3: /.test(t))).toBe(true);
-    expect(titles.some((t) => /^Hyperstack CANADA-1: n3-A100x1/.test(t))).toBe(
-      true,
-    );
-    fireEvent.click(
-      document.querySelector(
-        '.ant-select-item-option[title^="Hyperstack CANADA-1: n3-A100x1"]',
-      ) as HTMLElement,
-    );
+    // every provider's machines, each saying its provider and region
+    const rows = (await machineRadios()).map(machineRow);
+    expect(rows.some((t) => /RunPod/.test(t) && /EU-RO-1/.test(t))).toBe(true);
+    expect(rows.some((t) => /RunPod/.test(t) && /US-TX-3/.test(t))).toBe(true);
+    expect(
+      rows.some(
+        (t) => /Hyperstack/.test(t) && /CANADA-1/.test(t) && /A100/.test(t),
+      ),
+    ).toBe(true);
+    await chooseMachine(/CANADA-1/);
     const change = screen.getByRole("button", { name: "Change machine type" });
     expect(change).toBeEnabled();
     await userEvent.click(change);
@@ -268,13 +278,7 @@ describe("changing the provider of a stopped cloud /home VM", () => {
         onSave={onSave}
       />,
     );
-    openMachines();
-    await screen.findAllByRole("option");
-    fireEvent.click(
-      document.querySelector(
-        '.ant-select-item-option[title^="RunPod US-TX-3: "]',
-      ) as HTMLElement,
-    );
+    await chooseMachine(/US-TX-3/);
     await userEvent.click(
       screen.getByRole("button", { name: "Change machine type" }),
     );
@@ -293,9 +297,7 @@ describe("changing the provider of a stopped cloud /home VM", () => {
       />,
     );
     expect(screen.getByText("This VM remains in EU-RO-1")).toBeInTheDocument();
-    openMachines();
-    const options = await screen.findAllByRole("option");
-    const titles = options.map((o) => o.getAttribute("title") ?? "");
-    expect(titles.some((t) => /Hyperstack|A100|US-TX-3/.test(t))).toBe(false);
+    const rows = (await machineRadios()).map(machineRow);
+    expect(rows.some((t) => /Hyperstack|A100|US-TX-3/.test(t))).toBe(false);
   });
 });

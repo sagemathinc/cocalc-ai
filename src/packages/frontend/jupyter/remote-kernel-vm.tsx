@@ -47,7 +47,9 @@ import { openHostsPage } from "@cocalc/frontend/hosts/navigation";
 import {
   CapacityAlternatives,
   providerErrorSummary,
+  VmMachineTypeModal,
 } from "@cocalc/frontend/project/compute-vms";
+import type { ManagedComputeProviderId } from "@cocalc/util/compute-vm-providers";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { uuid } from "@cocalc/util/misc";
 import {
@@ -135,6 +137,9 @@ export default function RemoteKernelVm({
   const [startedAt, setStartedAt] = useState<number>();
   const [now, setNow] = useState(Date.now());
   const [catalog, setCatalog] = useState<ComputeCatalog>();
+  // "no capacity": choosing among every machine this VM may switch to (the
+  // same picker as creating a VM), then starting it
+  const [choosing, setChoosing] = useState<{ fromDialog: boolean }>();
   const [startError, setStartError] = useState<string>();
   // the VM came up and is not answering SSH from the project yet
   const [connecting, setConnecting] = useState(false);
@@ -401,8 +406,18 @@ export default function RemoteKernelVm({
    * meanwhile is not asked about again */
   const start = async ({
     machineType,
+    region,
+    provider,
+    platform,
     fromDialog,
-  }: { machineType?: string; fromDialog?: boolean } = {}) => {
+  }: {
+    machineType?: string;
+    /** a machine elsewhere (only for a VM whose /home is in the cloud) */
+    region?: string;
+    provider?: ManagedComputeProviderId;
+    platform?: string;
+    fromDialog?: boolean;
+  } = {}) => {
     setBusy(true);
     setStartError(undefined);
     if (fromDialog) dismissed.current.add("stopped").add("not ready");
@@ -410,10 +425,18 @@ export default function RemoteKernelVm({
     startGeneration.current = vm.stop_generation ?? 0;
     try {
       const completed = await runFreshAuthAction(async () => {
-        if (machineType && machineType !== vm.machine_type) {
+        const moving = !!region && region !== vm.region;
+        const switching = !!provider && provider !== vm.provider;
+        if (
+          machineType &&
+          (machineType !== vm.machine_type || moving || switching || platform)
+        ) {
           await webapp_client.conat_client.hub.compute.setVmMachineType({
             id_or_name: vm.id,
             machine_type: machineType,
+            ...(moving ? { region } : {}),
+            ...(switching ? { provider } : {}),
+            ...(platform ? { provider_platform: platform } : {}),
             idempotency_key: uuid(),
             browser_id: webapp_client.browser_id,
           });
@@ -504,6 +527,16 @@ export default function RemoteKernelVm({
               void start({ machineType, fromDialog });
             }}
           />
+        )}
+        {noCapacity && !startError && catalog && (
+          <Button
+            size="small"
+            type="link"
+            style={{ paddingLeft: 0 }}
+            onClick={() => setChoosing({ fromDialog })}
+          >
+            Choose another machine...
+          </Button>
         )}
         <Typography.Text type="secondary" copyable={{ text: problem }}>
           {problem}
@@ -695,6 +728,30 @@ export default function RemoteKernelVm({
           Or choose another kernel, such as one in this project.
         </Typography.Paragraph>
       </Modal>
+      {choosing && catalog && (
+        <VmMachineTypeModal
+          vm={vm}
+          catalog={catalog}
+          saving={busy}
+          okText="Change and start"
+          onCancel={() => setChoosing(undefined)}
+          onSave={async (machineType, region, provider, platform) => {
+            const { fromDialog } = choosing;
+            setChoosing(undefined);
+            if (fromDialog) {
+              setAskToStart(false);
+              if (!held) void actions?.halt().catch(() => undefined);
+            }
+            await start({
+              machineType,
+              region,
+              provider,
+              platform,
+              fromDialog,
+            });
+          }}
+        />
+      )}
       <FreshAuthModal {...freshAuthModalProps} />
     </span>
   );

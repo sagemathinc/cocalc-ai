@@ -762,6 +762,8 @@ export function VmCreateModal({
   const [vmKind, setVmKind] = useState<"gpu" | "cpu">("cpu");
   const [showMachineDetails, setShowMachineDetails] = useState(false);
   const [showHomeOptions, setShowHomeOptions] = useState(false);
+  // (a name of its own: radios of one name in a form are one native group)
+  const homeModeName = useId();
 
   useEffect(() => {
     if (!open) return;
@@ -2275,6 +2277,7 @@ export function VmCreateModal({
                   style={{ marginBottom: 8 }}
                 >
                   <Radio.Group
+                    name={homeModeName}
                     aria-label="Without a volume, /home is"
                     value={
                       cloudHome
@@ -3350,7 +3353,10 @@ export function VmMachineTypeModal({
   error,
   onCancel,
   onSave,
+  okText = "Change machine type",
 }: {
+  /** the OK button's label (e.g. "Change and start") */
+  okText?: string;
   vm?: ComputeVm;
   catalog: ComputeCatalog;
   saving: boolean;
@@ -3526,6 +3532,54 @@ export function VmMachineTypeModal({
           (optionGpuCount(o) ?? 0) > 0 === (kind === "gpu"),
       )
     : allMachineOptions;
+  // GPU machines: the same picker as the create dialog (GPU memory,
+  // location, startup and price), offering only what this VM may change to
+  // (the options above: same provider and region unless /home is in the
+  // cloud, compatible machines). Its value is the option's value.
+  const allowedValues = new Set(allMachineOptions.map((o) => o.value));
+  const pickerOffers: GpuOffer[] = gpuOffers(catalog).flatMap((offer) => {
+    if (!anyProviders.includes(offer.provider)) return [];
+    if (!anyRegion && offer.region !== vm.region) return [];
+    const candidates = anyRegion
+      ? [
+          providerRegionMachineValue(
+            offer.provider,
+            offer.region,
+            offer.machineType,
+            offer.platform ?? "",
+          ),
+          providerRegionMachineValue(
+            offer.provider,
+            offer.region,
+            offer.machineType,
+          ),
+        ]
+      : [offer.machineType];
+    const value = candidates.find((v) => allowedValues.has(v));
+    return value == null ? [] : [{ ...offer, key: value }];
+  });
+  const gpuListed = showKind
+    ? kind === "gpu"
+    : allMachineOptions.some((o) => (optionGpuCount(o) ?? 0) > 0);
+  const usePicker = gpuListed && pickerOffers.length > 0;
+  const currentNotOffered =
+    usePicker &&
+    sameLocation &&
+    machineType === vm.machine_type &&
+    !pickerOffers.some((o) => o.key === selectedValue);
+  const chooseValue = (value: string) => {
+    if (!anyRegion) return setMachineType(value);
+    const {
+      provider: p,
+      region: r,
+      machine,
+      platform: chosenPlatform,
+    } = parseProviderRegionMachineValue(value);
+    setProvider(p);
+    setRegion(r);
+    setMachineType(machine);
+    setPlatform(chosenPlatform);
+  };
   const stopFirst = vm.state !== "stopped" || vm.desired_state !== "stopped";
   // priced on the chosen machine's platform, as in the Start dialog: a
   // preset name can be offered on several platforms at different prices
@@ -3558,9 +3612,9 @@ export function VmMachineTypeModal({
   return (
     <Modal
       open
-      width={720}
+      width={usePicker ? "min(1120px, 96vw)" : 720}
       title={`Change machine type for ${vm.name}`}
-      okText="Change machine type"
+      okText={okText}
       confirmLoading={saving}
       okButtonProps={{
         disabled:
@@ -3646,26 +3700,34 @@ export function VmMachineTypeModal({
         )}
       </Flex>
       <div style={{ marginBottom: 16, marginTop: 6 }}>
-        <HostOptionsSelect
-          aria-label="Machine"
-          options={machineOptions}
-          value={selectedValue}
-          onChange={(value: string) => {
-            if (!anyRegion) return setMachineType(value);
-            const {
-              provider: p,
-              region: r,
-              machine,
-              platform: chosenPlatform,
-            } = parseProviderRegionMachineValue(value);
-            setProvider(p);
-            setRegion(r);
-            setMachineType(machine);
-            setPlatform(chosenPlatform);
-          }}
-          disabled={stopFirst}
-          style={{ width: "100%" }}
-        />
+        {usePicker ? (
+          <>
+            {currentNotOffered && (
+              <Text type="secondary" style={{ display: "block" }}>
+                Now:{" "}
+                {anyRegion
+                  ? `${locationLabel(vm.provider, vm.region)}: ${vm.machine_type}`
+                  : vm.machine_type}{" "}
+                (not offered at the moment). Choose a machine below.
+              </Text>
+            )}
+            <GpuOfferPicker
+              offers={pickerOffers}
+              value={selectedValue}
+              disabled={stopFirst}
+              onChange={(offer) => chooseValue(offer.key)}
+            />
+          </>
+        ) : (
+          <HostOptionsSelect
+            aria-label="Machine"
+            options={machineOptions}
+            value={selectedValue}
+            onChange={(value: string) => chooseValue(value)}
+            disabled={stopFirst}
+            style={{ width: "100%" }}
+          />
+        )}
       </div>
       {providerUi.CapacityNotice && machineType && (
         <providerUi.CapacityNotice
