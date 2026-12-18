@@ -28,6 +28,12 @@ import {
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { GpuOfferPicker, VmKindChooser } from "./compute-vm-gpu-offer-picker";
+import {
+  filterGpuOffers,
+  gpuOffers,
+  type GpuOffer,
+} from "./compute-vm-gpu-offers";
 import type { ReactNode } from "react";
 import { KeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
 import { useComputeVmCatalog } from "./use-compute-vm-catalog";
@@ -750,9 +756,20 @@ export function VmCreateModal({
   const [sshKeyError, setSshKeyError] = useState<string>();
   const connectedProjectsSelectionHandled = useRef(false);
   const pricingSettings = useHostPricingSettings();
+  // GPU or CPU: what the dialog asks first (capabilities.createDialogGroup of
+  // the provider), and whether the full machine and /home options are shown
+  const [vmKind, setVmKind] = useState<"gpu" | "cpu">("cpu");
+  const [showMachineDetails, setShowMachineDetails] = useState(false);
+  const [showHomeOptions, setShowHomeOptions] = useState(false);
 
   useEffect(() => {
     if (!open) return;
+    setVmKind(
+      findComputeVmProviderUi(initial.provider)?.capabilities
+        .createDialogGroup ?? "cpu",
+    );
+    setShowMachineDetails(false);
+    setShowHomeOptions(false);
     connectedProjectsSelectionHandled.current = false;
     form.setFieldsValue({
       funding_source: undefined,
@@ -786,6 +803,21 @@ export function VmCreateModal({
   const knownProviders = catalog.providers.filter(
     (value) => findComputeVmProviderUi(value) != null,
   );
+  const providersOfKind = (kind: "gpu" | "cpu") =>
+    knownProviders.filter(
+      (value) =>
+        getComputeVmProviderUi(value).capabilities.createDialogGroup === kind,
+    );
+  // the GPU list: every "gpu" provider's GPU machines (a new VM's /home is
+  // empty, so the start time is the provider's own)
+  const offers = useMemo(() => gpuOffers(catalog), [catalog]);
+  const chosenOfferKey = offers.find(
+    (o) =>
+      o.provider === provider &&
+      o.region === draft.region &&
+      o.machineType === draft.machine_type &&
+      (o.platform ?? undefined) === (draft.provider_platform ?? undefined),
+  )?.key;
   const availableVolumes = volumes.filter(
     (volume) =>
       operatingSystem === "linux" &&
@@ -947,13 +979,14 @@ export function VmCreateModal({
     form,
   ]);
   // Without a volume, /home is in cloud storage by default where the site
-  // offers it, also on a provider whose stops keep the boot disk (Nebius):
-  // the same model on every provider.
+  // offers it, also on a provider whose stops keep the boot disk (Nebius)
+  // and on one that recommends a volume (unless a temporary /home was
+  // chosen): the same model on every provider.
   useEffect(() => {
     if (
       !open ||
       !noVolume ||
-      homeVolumeExpected ||
+      (homeVolumeExpected && temporaryHomeChosen) ||
       !cloudHomeAvailable ||
       draft.cloud_home ||
       bootDiskHomeChosen
@@ -967,6 +1000,7 @@ export function VmCreateModal({
     open,
     noVolume,
     homeVolumeExpected,
+    temporaryHomeChosen,
     cloudHomeAvailable,
     draft.cloud_home,
     bootDiskHomeChosen,
@@ -1038,11 +1072,14 @@ export function VmCreateModal({
     }));
   }, [bootDiskFixed, form, minimumBootDiskGb, open]);
 
-  // A provider that requires /home starts with a new /home volume.
+  // A provider that requires /home starts with a new /home volume, unless
+  // the site offers cloud /home for it: then /home is in cloud storage by
+  // default (a volume is one of the other /home options).
   useEffect(() => {
     if (
       !open ||
       recommendationMode ||
+      cloudHomeAvailable ||
       providerUi.capabilities.homeVolume === "optional" ||
       operatingSystem !== "linux" ||
       draft.create_home_volume ||
@@ -1072,6 +1109,7 @@ export function VmCreateModal({
     providerUi.capabilities.homeVolume,
     recommendationMode,
     temporaryHomeChosen,
+    cloudHomeAvailable,
   ]);
 
   const patchDraft = (patch: Partial<VmDraft>) => {
@@ -1115,6 +1153,83 @@ export function VmCreateModal({
     providerUi.machinePatch(hostCatalog, nextSelection, machine_type, {
       bootDiskGb: draft.boot_disk_gb,
     });
+
+  // Another provider, with its default placement; extra fields (a chosen
+  // machine) are applied on top. /home choices start over for it.
+  const switchProvider = (
+    nextProvider: ManagedComputeProviderId,
+    extra: Partial<VmDraft> = {},
+  ) => {
+    const nextUi = getComputeVmProviderUi(nextProvider);
+    const placement =
+      nextProvider === provider && Object.keys(extra).length > 0
+        ? {}
+        : nextUi.defaultPlacement({
+            catalog,
+            hostCatalog: providerCatalog(catalog, nextProvider),
+            selection,
+            bootDiskGb: draft.boot_disk_gb,
+          });
+    const patch: Partial<VmDraft> = { ...placement, ...extra };
+    patchDraft({
+      provider: nextProvider,
+      ...patch,
+      allow_on_demand_fallback: patch.pricing_model === "spot",
+      home_volume: undefined,
+      create_home_volume: false,
+      new_home_volume_size_gb: normalizedVolumeSizeGb(
+        nextProvider,
+        draft.new_home_volume_size_gb,
+      ),
+      temporary_home: false,
+    });
+    setUsePersistentHomeVolume(false);
+    // the new provider's default applies again
+    setTemporaryHomeChosen(false);
+  };
+
+  // A machine from the GPU list: its provider, region and machine, on demand.
+  const chooseOffer = (offer: GpuOffer) => {
+    const nextUi = getComputeVmProviderUi(offer.provider);
+    const nextSelection: ProviderSelection = {
+      ...selection,
+      operating_system: "linux",
+      region: offer.region,
+      zone: undefined,
+    };
+    switchProvider(offer.provider, {
+      operating_system: "linux",
+      architecture: nextUi.architectures[0],
+      region: offer.region,
+      zone: undefined,
+      provider_platform: offer.platform,
+      gpu_type: offer.gpuLabel,
+      gpu_count: offer.gpuCount,
+      pricing_model: "on_demand",
+      ...nextUi.machinePatch(
+        providerCatalog(catalog, offer.provider),
+        nextSelection,
+        offer.machineType,
+        { bootDiskGb: draft.boot_disk_gb },
+      ),
+    });
+  };
+
+  // GPU: the cheapest GPU machine (unless one is already chosen); CPU: the
+  // first general-purpose provider's default machine.
+  const chooseKind = (kind: "gpu" | "cpu") => {
+    setVmKind(kind);
+    setShowMachineDetails(false);
+    if (kind === "gpu") {
+      if (chosenOfferKey) return;
+      const cheapest = filterGpuOffers(offers, {}, "price")[0];
+      if (cheapest) chooseOffer(cheapest);
+      return;
+    }
+    if (providerUi.capabilities.createDialogGroup === "cpu") return;
+    const cpuProvider = providersOfKind("cpu")[0];
+    if (cpuProvider) switchProvider(cpuProvider);
+  };
 
   const withResolvedSshKey = (values: VmDraft): VmDraft => ({
     ...values,
@@ -1452,8 +1567,14 @@ export function VmCreateModal({
       >
         {intro}
         {!recommendationMode && (
-          <VmFormSection title="Name and funding" first />
+          <VmKindChooser
+            value={vmKind}
+            gpuAvailable={offers.length > 0}
+            disabled={saving}
+            onChange={chooseKind}
+          />
         )}
+        {!recommendationMode && <VmFormSection title="Name and funding" />}
         {!recommendationMode ? (
           <Flex gap={12} wrap>
             <Form.Item
@@ -1552,291 +1673,279 @@ export function VmCreateModal({
               }}
             />
           )}
-        <VmFormSection title="Machine" />
-        <Flex gap={12} wrap>
-          <Form.Item
-            name="operating_system"
-            label="Operating system"
-            required={false}
-            rules={[{ required: true }]}
-            style={{ flex: "1 1 260px" }}
-          >
-            <Select
-              options={catalog.operating_systems.map((entry) => ({
-                value: entry.value,
-                label: entry.label,
-              }))}
-              onChange={(nextOs: "linux" | "windows") => {
-                if (nextOs === "windows") {
-                  // Windows runs only where a provider supports it.
-                  const windowsProvider =
-                    knownProviders.find(
-                      (value) =>
-                        getComputeVmProviderUi(value).capabilities
-                          .windowsSupported,
-                    ) ?? provider;
-                  const windowsPlacement = getComputeVmProviderUi(
-                    windowsProvider,
-                  ).defaultPlacement({
-                    catalog,
-                    hostCatalog: providerCatalog(catalog, windowsProvider),
-                    selection: { ...selection, operating_system: "windows" },
-                    bootDiskGb: draft.boot_disk_gb,
-                  });
-                  patchDraft({
-                    operating_system: "windows",
-                    provider: windowsProvider,
-                    architecture: "x86_64",
-                    region: windowsPlacement.region,
-                    zone: windowsPlacement.zone,
-                    machine_type: windowsPlacement.machine_type,
-                    provider_platform: undefined,
-                    gpu_type: undefined,
-                    gpu_count: 0,
-                    home_volume: undefined,
-                    create_home_volume: false,
-                    boot_disk_gb: Math.max(Number(draft.boot_disk_gb ?? 0), 80),
-                  });
-                } else {
-                  patchDraft({ operating_system: "linux" });
-                }
-                if (nextOs === "windows") {
-                  setUsePersistentHomeVolume(false);
-                }
-              }}
-            />
-          </Form.Item>
-          <Form.Item
-            name="provider"
-            label="Cloud provider"
-            required={false}
-            rules={[{ required: true }]}
-            style={{ flex: "1 1 220px" }}
-          >
-            <Select
-              disabled={operatingSystem === "windows"}
-              options={knownProviders
-                .filter(
-                  (value) =>
-                    operatingSystem !== "windows" ||
-                    getComputeVmProviderUi(value).capabilities.windowsSupported,
-                )
-                .map((value) => ({
-                  value,
-                  label: computeVmProviderLabel(value),
-                }))}
-              onChange={(nextProvider: ManagedComputeProviderId) => {
-                const placement = getComputeVmProviderUi(
-                  nextProvider,
-                ).defaultPlacement({
-                  catalog,
-                  hostCatalog: providerCatalog(catalog, nextProvider),
-                  selection,
-                  bootDiskGb: draft.boot_disk_gb,
-                });
-                patchDraft({
-                  provider: nextProvider,
-                  ...placement,
-                  allow_on_demand_fallback: placement.pricing_model === "spot",
-                  home_volume: undefined,
-                  create_home_volume: false,
-                  new_home_volume_size_gb: normalizedVolumeSizeGb(
-                    nextProvider,
-                    draft.new_home_volume_size_gb,
-                  ),
-                  temporary_home: false,
-                });
-                setUsePersistentHomeVolume(false);
-                // the new provider's default applies again
-                setTemporaryHomeChosen(false);
-              }}
-            />
-          </Form.Item>
-          <Form.Item
-            name="architecture"
-            label="Architecture"
-            required={false}
-            rules={[{ required: true }]}
-            // only a choice where the provider offers more than one
-            hidden={providerUi.architectures.length < 2}
-            style={{ flex: "1 1 180px", order: -1 }}
-          >
-            <Radio.Group
-              optionType="button"
-              buttonStyle="solid"
-              disabled={
-                providerUi.architectures.length < 2 ||
-                operatingSystem === "windows"
-              }
-              onChange={(event) => {
-                const architecture = event.target.value as "x86_64" | "arm64";
-                const architectureSelection: ProviderSelection = {
-                  ...selection,
-                  architecture,
-                  machine_type: undefined,
-                  gpu_type: undefined,
-                  region: undefined,
-                  zone: undefined,
-                };
-                const compatibleRegions = rankRegions(
-                  providerUi.regionOptions(hostCatalog, architectureSelection),
-                );
-                const region = compatibleRegions.some(
-                  (option) => option.value === draft.region,
-                )
-                  ? draft.region
-                  : compatibleRegions[0]?.value;
-                const zoneSelection = {
-                  ...architectureSelection,
-                  region,
-                };
-                const compatibleZones = providerUi.zoneOptions(
-                  hostCatalog,
-                  zoneSelection,
-                );
-                const zone = compatibleZones.some(
-                  (option) => option.value === draft.zone,
-                )
-                  ? draft.zone
-                  : compatibleZones[0]?.value;
-                const machineSelection = { ...zoneSelection, zone };
-                const machine_type = providerUi.machineOptions(
-                  hostCatalog,
-                  machineSelection,
-                )[0]?.value;
-                patchDraft({
-                  architecture,
-                  region,
-                  zone,
-                  gpu_type: undefined,
-                  ...machinePatch(machine_type, machineSelection),
-                });
-              }}
-            >
-              <Radio.Button value="x86_64">x86-64</Radio.Button>
-              <Radio.Button value="arm64">ARM64</Radio.Button>
-            </Radio.Group>
-          </Form.Item>
-        </Flex>
-        {providerUi.placementPicker === "capacity-picker" &&
-          providerUi.CapacityPicker && (
-            <>
-              <Form.Item name="region" hidden rules={[{ required: true }]}>
-                <Input />
-              </Form.Item>
-              <Form.Item
-                name="machine_type"
-                hidden
-                rules={[{ required: true }]}
-              >
-                <Input />
-              </Form.Item>
-              <Form.Item name="provider_platform" hidden>
-                <Input />
-              </Form.Item>
-              <Form.Item name="pricing_model" hidden>
-                <Input />
-              </Form.Item>
-              <Form.Item label={`Available ${providerUi.label} machines`}>
-                <providerUi.CapacityPicker
-                  catalog={hostCatalog}
-                  selection={selection}
-                  disabled={selectedVolume != null}
-                  onPricingModelChange={(pricing_model) => {
-                    patchDraft({
-                      pricing_model,
-                      allow_on_demand_fallback: pricing_model === "spot",
-                    });
-                  }}
-                  onSelect={(choice) => {
-                    const choiceSelection = {
-                      ...selection,
-                      region: choice.region,
-                      zone: undefined,
-                    };
-                    patchDraft({
-                      region: choice.region,
-                      zone: undefined,
-                      provider_platform: choice.platform,
-                      gpu_type: choice.gpuLabel,
-                      gpu_count: choice.gpuCount,
-                      ...machinePatch(choice.machineType, choiceSelection),
-                    });
-                  }}
-                />
-              </Form.Item>
-            </>
-          )}
-        {providerUi.placementPicker === "fields" && (
+        <VmFormSection
+          title={
+            vmKind === "gpu" && !recommendationMode ? "GPU machine" : "Machine"
+          }
+        />
+        {vmKind === "gpu" && !recommendationMode && (
+          <GpuOfferPicker
+            offers={offers}
+            value={chosenOfferKey}
+            onChange={chooseOffer}
+            disabled={saving || selectedVolume != null}
+          />
+        )}
+        <div
+          style={{
+            display:
+              vmKind === "gpu" && !recommendationMode && !showMachineDetails
+                ? "none"
+                : undefined,
+          }}
+        >
           <Flex gap={12} wrap>
             <Form.Item
-              name="region"
+              name="operating_system"
+              label="Operating system"
               required={false}
-              label={
-                <Flex align="center" justify="space-between" gap={12}>
-                  <span>Region</span>
-                  <Space size={6}>
-                    <Text type="secondary" style={{ fontWeight: 400 }}>
-                      Sort by price
-                    </Text>
-                    <Switch
-                      size="small"
-                      checked={sortRegionsByPrice}
-                      onChange={setSortRegionsByPrice}
-                    />
-                  </Space>
-                </Flex>
-              }
               rules={[{ required: true }]}
-              style={{ flex: "1 1 280px" }}
+              style={{ flex: "1 1 260px" }}
             >
-              <HostOptionsSelect
-                options={regionOptions}
-                disabled={selectedVolume != null || !regionOptions.length}
-                placeholder={
-                  regionOptions.length
-                    ? "Select a region"
-                    : "No regions available"
-                }
-                onChange={(region) => {
-                  const nextSelection = {
-                    ...selection,
-                    region,
-                    zone: undefined,
-                  };
-                  const nextZone = providerUi.zoneOptions(
-                    hostCatalog,
-                    nextSelection,
-                  )[0]?.value;
-                  const zoneSelection = { ...nextSelection, zone: nextZone };
-                  patchDraft({
-                    region,
-                    zone: nextZone,
-                    ...machinePatch(
-                      chooseMachine(zoneSelection),
-                      zoneSelection,
-                    ),
-                  });
+              <Select
+                options={catalog.operating_systems.map((entry) => ({
+                  value: entry.value,
+                  label: entry.label,
+                }))}
+                onChange={(nextOs: "linux" | "windows") => {
+                  if (nextOs === "windows") {
+                    // Windows runs only where a provider supports it.
+                    const windowsProvider =
+                      knownProviders.find(
+                        (value) =>
+                          getComputeVmProviderUi(value).capabilities
+                            .windowsSupported,
+                      ) ?? provider;
+                    const windowsPlacement = getComputeVmProviderUi(
+                      windowsProvider,
+                    ).defaultPlacement({
+                      catalog,
+                      hostCatalog: providerCatalog(catalog, windowsProvider),
+                      selection: { ...selection, operating_system: "windows" },
+                      bootDiskGb: draft.boot_disk_gb,
+                    });
+                    patchDraft({
+                      operating_system: "windows",
+                      provider: windowsProvider,
+                      architecture: "x86_64",
+                      region: windowsPlacement.region,
+                      zone: windowsPlacement.zone,
+                      machine_type: windowsPlacement.machine_type,
+                      provider_platform: undefined,
+                      gpu_type: undefined,
+                      gpu_count: 0,
+                      home_volume: undefined,
+                      create_home_volume: false,
+                      boot_disk_gb: Math.max(
+                        Number(draft.boot_disk_gb ?? 0),
+                        80,
+                      ),
+                    });
+                  } else {
+                    patchDraft({ operating_system: "linux" });
+                  }
+                  if (nextOs === "windows") {
+                    setUsePersistentHomeVolume(false);
+                  }
                 }}
               />
             </Form.Item>
             <Form.Item
-              name="zone"
-              label="Zone"
+              name="provider"
+              label="Cloud provider"
               required={false}
-              rules={[{ required: providerUi.capabilities.supportsZones }]}
-              style={{ flex: "1 1 280px" }}
+              rules={[{ required: true }]}
+              style={{ flex: "1 1 220px" }}
+              // the simple CPU view: the general-purpose provider, chosen
+              hidden={
+                vmKind === "cpu" &&
+                !recommendationMode &&
+                !showMachineDetails &&
+                providersOfKind("cpu").length === 1 &&
+                providerUi.capabilities.createDialogGroup === "cpu"
+              }
             >
-              {!providerUi.capabilities.supportsZones ? (
-                <Input disabled placeholder="Provider-managed location" />
-              ) : zoneOptions.length ? (
+              <Select
+                disabled={operatingSystem === "windows"}
+                options={knownProviders
+                  .filter(
+                    (value) =>
+                      operatingSystem !== "windows" ||
+                      getComputeVmProviderUi(value).capabilities
+                        .windowsSupported,
+                  )
+                  .map((value) => ({
+                    value,
+                    label: computeVmProviderLabel(value),
+                  }))}
+                onChange={(nextProvider: ManagedComputeProviderId) =>
+                  switchProvider(nextProvider)
+                }
+              />
+            </Form.Item>
+            <Form.Item
+              name="architecture"
+              label="Architecture"
+              required={false}
+              rules={[{ required: true }]}
+              // only a choice where the provider offers more than one
+              hidden={providerUi.architectures.length < 2}
+              style={{ flex: "1 1 180px", order: -1 }}
+            >
+              <Radio.Group
+                optionType="button"
+                buttonStyle="solid"
+                disabled={
+                  providerUi.architectures.length < 2 ||
+                  operatingSystem === "windows"
+                }
+                onChange={(event) => {
+                  const architecture = event.target.value as "x86_64" | "arm64";
+                  const architectureSelection: ProviderSelection = {
+                    ...selection,
+                    architecture,
+                    machine_type: undefined,
+                    gpu_type: undefined,
+                    region: undefined,
+                    zone: undefined,
+                  };
+                  const compatibleRegions = rankRegions(
+                    providerUi.regionOptions(
+                      hostCatalog,
+                      architectureSelection,
+                    ),
+                  );
+                  const region = compatibleRegions.some(
+                    (option) => option.value === draft.region,
+                  )
+                    ? draft.region
+                    : compatibleRegions[0]?.value;
+                  const zoneSelection = {
+                    ...architectureSelection,
+                    region,
+                  };
+                  const compatibleZones = providerUi.zoneOptions(
+                    hostCatalog,
+                    zoneSelection,
+                  );
+                  const zone = compatibleZones.some(
+                    (option) => option.value === draft.zone,
+                  )
+                    ? draft.zone
+                    : compatibleZones[0]?.value;
+                  const machineSelection = { ...zoneSelection, zone };
+                  const machine_type = providerUi.machineOptions(
+                    hostCatalog,
+                    machineSelection,
+                  )[0]?.value;
+                  patchDraft({
+                    architecture,
+                    region,
+                    zone,
+                    gpu_type: undefined,
+                    ...machinePatch(machine_type, machineSelection),
+                  });
+                }}
+              >
+                <Radio.Button value="x86_64">x86-64</Radio.Button>
+                <Radio.Button value="arm64">ARM64</Radio.Button>
+              </Radio.Group>
+            </Form.Item>
+          </Flex>
+          {providerUi.placementPicker === "capacity-picker" &&
+            providerUi.CapacityPicker && (
+              <>
+                <Form.Item name="region" hidden rules={[{ required: true }]}>
+                  <Input />
+                </Form.Item>
+                <Form.Item
+                  name="machine_type"
+                  hidden
+                  rules={[{ required: true }]}
+                >
+                  <Input />
+                </Form.Item>
+                <Form.Item name="provider_platform" hidden>
+                  <Input />
+                </Form.Item>
+                <Form.Item name="pricing_model" hidden>
+                  <Input />
+                </Form.Item>
+                <Form.Item label={`Available ${providerUi.label} machines`}>
+                  <providerUi.CapacityPicker
+                    catalog={hostCatalog}
+                    selection={selection}
+                    disabled={selectedVolume != null}
+                    onPricingModelChange={(pricing_model) => {
+                      patchDraft({
+                        pricing_model,
+                        allow_on_demand_fallback: pricing_model === "spot",
+                      });
+                    }}
+                    onSelect={(choice) => {
+                      const choiceSelection = {
+                        ...selection,
+                        region: choice.region,
+                        zone: undefined,
+                      };
+                      patchDraft({
+                        region: choice.region,
+                        zone: undefined,
+                        provider_platform: choice.platform,
+                        gpu_type: choice.gpuLabel,
+                        gpu_count: choice.gpuCount,
+                        ...machinePatch(choice.machineType, choiceSelection),
+                      });
+                    }}
+                  />
+                </Form.Item>
+              </>
+            )}
+          {providerUi.placementPicker === "fields" && (
+            <Flex gap={12} wrap>
+              <Form.Item
+                name="region"
+                required={false}
+                label={
+                  <Flex align="center" justify="space-between" gap={12}>
+                    <span>Region</span>
+                    <Space size={6}>
+                      <Text type="secondary" style={{ fontWeight: 400 }}>
+                        Sort by price
+                      </Text>
+                      <Switch
+                        size="small"
+                        checked={sortRegionsByPrice}
+                        onChange={setSortRegionsByPrice}
+                      />
+                    </Space>
+                  </Flex>
+                }
+                rules={[{ required: true }]}
+                style={{ flex: "1 1 280px" }}
+              >
                 <HostOptionsSelect
-                  options={zoneOptions}
-                  disabled={selectedVolume != null}
-                  onChange={(zone) => {
-                    const zoneSelection = { ...selection, zone };
+                  options={regionOptions}
+                  disabled={selectedVolume != null || !regionOptions.length}
+                  placeholder={
+                    regionOptions.length
+                      ? "Select a region"
+                      : "No regions available"
+                  }
+                  onChange={(region) => {
+                    const nextSelection = {
+                      ...selection,
+                      region,
+                      zone: undefined,
+                    };
+                    const nextZone = providerUi.zoneOptions(
+                      hostCatalog,
+                      nextSelection,
+                    )[0]?.value;
+                    const zoneSelection = { ...nextSelection, zone: nextZone };
                     patchDraft({
-                      zone,
+                      region,
+                      zone: nextZone,
                       ...machinePatch(
                         chooseMachine(zoneSelection),
                         zoneSelection,
@@ -1844,308 +1953,495 @@ export function VmCreateModal({
                     });
                   }}
                 />
-              ) : (
-                <Input disabled={selectedVolume != null} />
-              )}
-            </Form.Item>
-          </Flex>
-        )}
-        {!!hostProvider &&
-          getProviderDescriptor(hostProvider).supports.gpuType &&
-          operatingSystem === "linux" &&
-          draft.architecture !== "arm64" &&
-          gpuOptions.length > 0 && (
-            <Flex gap={12} wrap>
-              <Form.Item
-                name="gpu_type"
-                label="GPU"
-                style={{ flex: "1 1 280px" }}
-              >
-                <HostOptionsSelect
-                  options={gpuOptions}
-                  placeholder="No GPU"
-                  onChange={(value) => {
-                    const gpu_type = value === "none" ? undefined : value;
-                    if (providerUi.placementPicker !== "fields") {
-                      patchDraft({ gpu_type });
-                      return;
-                    }
-                    // A GPU limits the regions, zones and machines: keep the
-                    // current ones where they still fit.
-                    const baseSelection: ProviderSelection = {
-                      ...selection,
-                      architecture: "x86_64",
-                      gpu_type,
-                      machine_type: undefined,
-                      region: undefined,
-                      zone: undefined,
-                    };
-                    const regions = rankRegions(
-                      providerUi.regionOptions(hostCatalog, baseSelection),
-                    );
-                    const region = regions.some(
-                      ({ value }) => value === draft.region,
-                    )
-                      ? draft.region
-                      : regions[0]?.value;
-                    const regionSelection = { ...baseSelection, region };
-                    const zones = providerUi.zoneOptions(
-                      hostCatalog,
-                      regionSelection,
-                    );
-                    const zone = zones.some(({ value }) => value === draft.zone)
-                      ? draft.zone
-                      : zones[0]?.value;
-                    const machineSelection = { ...regionSelection, zone };
-                    const machine_type = chooseMachine(
-                      machineSelection,
-                      undefined,
-                    );
-                    patchDraft({
-                      architecture: "x86_64",
-                      gpu_type,
-                      region,
-                      zone,
-                      ...machinePatch(machine_type, machineSelection),
-                    });
-                  }}
-                />
               </Form.Item>
               <Form.Item
-                name="gpu_count"
-                label="GPU count"
-                style={{ flex: "1 1 160px" }}
+                name="zone"
+                label="Zone"
+                required={false}
+                rules={[{ required: providerUi.capabilities.supportsZones }]}
+                style={{ flex: "1 1 280px" }}
               >
-                <InputNumber disabled min={0} max={8} />
+                {!providerUi.capabilities.supportsZones ? (
+                  <Input disabled placeholder="Provider-managed location" />
+                ) : zoneOptions.length ? (
+                  <HostOptionsSelect
+                    options={zoneOptions}
+                    disabled={selectedVolume != null}
+                    onChange={(zone) => {
+                      const zoneSelection = { ...selection, zone };
+                      patchDraft({
+                        zone,
+                        ...machinePatch(
+                          chooseMachine(zoneSelection),
+                          zoneSelection,
+                        ),
+                      });
+                    }}
+                  />
+                ) : (
+                  <Input disabled={selectedVolume != null} />
+                )}
               </Form.Item>
             </Flex>
           )}
-        <Flex gap={12} wrap>
-          {providerUi.placementPicker === "fields" && (
-            <Form.Item
-              name="machine_type"
-              required={false}
-              label="Machine"
-              rules={[{ required: true }]}
-              style={{ flex: "1 1 260px" }}
-            >
-              <HostOptionsSelect
-                options={machineOptions}
-                disabled={machineOptions.length === 0}
-                placeholder="Select a machine available in this zone"
-                onChange={(machine_type) => {
-                  patchDraft(machinePatch(machine_type));
+          {!!hostProvider &&
+            getProviderDescriptor(hostProvider).supports.gpuType &&
+            operatingSystem === "linux" &&
+            draft.architecture !== "arm64" &&
+            gpuOptions.length > 0 && (
+              <Flex
+                gap={12}
+                wrap
+                // (kept mounted in the simple CPU view, so its values are
+                //  still submitted: a GPU on a CPU provider is an advanced
+                //  choice)
+                style={{
+                  display:
+                    vmKind === "cpu" &&
+                    !showMachineDetails &&
+                    !recommendationMode
+                      ? "none"
+                      : undefined,
                 }}
-              />
-            </Form.Item>
-          )}
-          {bootDiskFixed && (
-            <Text
-              type="secondary"
-              style={{
-                flex: "1 1 260px",
-                marginTop: providerUi.placementPicker === "fields" ? 34 : -12,
-                marginBottom: 16,
-              }}
-            >
-              Boot disk: {minimumBootDiskGb} GB (fixed by the machine type)
-            </Text>
-          )}
-          <Form.Item
-            name="boot_disk_gb"
-            label="Boot disk (GB)"
-            hidden={bootDiskFixed}
-            required={false}
-            rules={[
-              { required: true },
-              {
-                validator: async (_rule, value) => {
-                  const size = Number(value);
-                  if (bootDiskFixed) {
-                    if (size !== minimumBootDiskGb) {
+              >
+                <Form.Item
+                  name="gpu_type"
+                  label="GPU"
+                  style={{ flex: "1 1 280px" }}
+                >
+                  <HostOptionsSelect
+                    options={gpuOptions}
+                    placeholder="No GPU"
+                    onChange={(value) => {
+                      const gpu_type = value === "none" ? undefined : value;
+                      if (providerUi.placementPicker !== "fields") {
+                        patchDraft({ gpu_type });
+                        return;
+                      }
+                      // A GPU limits the regions, zones and machines: keep the
+                      // current ones where they still fit.
+                      const baseSelection: ProviderSelection = {
+                        ...selection,
+                        architecture: "x86_64",
+                        gpu_type,
+                        machine_type: undefined,
+                        region: undefined,
+                        zone: undefined,
+                      };
+                      const regions = rankRegions(
+                        providerUi.regionOptions(hostCatalog, baseSelection),
+                      );
+                      const region = regions.some(
+                        ({ value }) => value === draft.region,
+                      )
+                        ? draft.region
+                        : regions[0]?.value;
+                      const regionSelection = { ...baseSelection, region };
+                      const zones = providerUi.zoneOptions(
+                        hostCatalog,
+                        regionSelection,
+                      );
+                      const zone = zones.some(
+                        ({ value }) => value === draft.zone,
+                      )
+                        ? draft.zone
+                        : zones[0]?.value;
+                      const machineSelection = { ...regionSelection, zone };
+                      const machine_type = chooseMachine(
+                        machineSelection,
+                        undefined,
+                      );
+                      patchDraft({
+                        architecture: "x86_64",
+                        gpu_type,
+                        region,
+                        zone,
+                        ...machinePatch(machine_type, machineSelection),
+                      });
+                    }}
+                  />
+                </Form.Item>
+                <Form.Item
+                  name="gpu_count"
+                  label="GPU count"
+                  style={{ flex: "1 1 160px" }}
+                >
+                  <InputNumber disabled min={0} max={8} />
+                </Form.Item>
+              </Flex>
+            )}
+          <Flex gap={12} wrap>
+            {providerUi.placementPicker === "fields" && (
+              <Form.Item
+                name="machine_type"
+                required={false}
+                label="Machine"
+                rules={[{ required: true }]}
+                style={{ flex: "1 1 260px" }}
+              >
+                <HostOptionsSelect
+                  options={machineOptions}
+                  disabled={machineOptions.length === 0}
+                  placeholder="Select a machine available in this zone"
+                  onChange={(machine_type) => {
+                    patchDraft(machinePatch(machine_type));
+                  }}
+                />
+              </Form.Item>
+            )}
+            {bootDiskFixed && (
+              <Text
+                type="secondary"
+                style={{
+                  flex: "1 1 260px",
+                  marginTop: providerUi.placementPicker === "fields" ? 34 : -12,
+                  marginBottom: 16,
+                }}
+              >
+                Boot disk: {minimumBootDiskGb} GB (fixed by the machine type)
+              </Text>
+            )}
+            <Form.Item
+              name="boot_disk_gb"
+              label="Boot disk (GB)"
+              hidden={bootDiskFixed}
+              required={false}
+              rules={[
+                { required: true },
+                {
+                  validator: async (_rule, value) => {
+                    const size = Number(value);
+                    if (bootDiskFixed) {
+                      if (size !== minimumBootDiskGb) {
+                        throw new Error(
+                          `The boot disk of this machine is ${minimumBootDiskGb} GB.`,
+                        );
+                      }
+                      return;
+                    }
+                    if (
+                      !Number.isInteger(size) ||
+                      size < minimumBootDiskGb ||
+                      size > catalog.limits.max_boot_disk_gb
+                    ) {
                       throw new Error(
-                        `The boot disk of this machine is ${minimumBootDiskGb} GB.`,
+                        `Enter a whole number from ${minimumBootDiskGb} to ${catalog.limits.max_boot_disk_gb} GB.`,
                       );
                     }
-                    return;
-                  }
-                  if (
-                    !Number.isInteger(size) ||
-                    size < minimumBootDiskGb ||
-                    size > catalog.limits.max_boot_disk_gb
-                  ) {
-                    throw new Error(
-                      `Enter a whole number from ${minimumBootDiskGb} to ${catalog.limits.max_boot_disk_gb} GB.`,
-                    );
-                  }
+                  },
                 },
-              },
-            ]}
-            style={{ flex: "0 1 150px" }}
+              ]}
+              style={{ flex: "0 1 150px" }}
+            >
+              <InputNumber
+                placeholder={`${minimumBootDiskGb}-${catalog.limits.max_boot_disk_gb}`}
+              />
+            </Form.Item>
+            {stoppedVmKeepsBootDisk && (
+              <Text
+                type="secondary"
+                style={{ flex: "1 1 260px", marginTop: 34, fontSize: 12 }}
+              >
+                Boot disks cannot currently be enlarged after VM creation.
+              </Text>
+            )}
+            {cloudHome && !bootDiskFixed && (
+              <Text
+                type="secondary"
+                style={{ flex: "1 1 260px", marginTop: 34, fontSize: 12 }}
+              >
+                {CLOUD_HOME_BOOT_DISK_NOTE}
+              </Text>
+            )}
+          </Flex>
+        </div>
+        {!recommendationMode && (
+          <Button
+            type="link"
+            style={{ paddingLeft: 0, marginBottom: 8 }}
+            aria-expanded={showMachineDetails}
+            onClick={() => setShowMachineDetails(!showMachineDetails)}
           >
-            <InputNumber
-              placeholder={`${minimumBootDiskGb}-${catalog.limits.max_boot_disk_gb}`}
-            />
-          </Form.Item>
-          {stoppedVmKeepsBootDisk && (
-            <Text
-              type="secondary"
-              style={{ flex: "1 1 260px", marginTop: 34, fontSize: 12 }}
-            >
-              Boot disks cannot currently be enlarged after VM creation.
-            </Text>
-          )}
-          {cloudHome && !bootDiskFixed && (
-            <Text
-              type="secondary"
-              style={{ flex: "1 1 260px", marginTop: 34, fontSize: 12 }}
-            >
-              {CLOUD_HOME_BOOT_DISK_NOTE}
-            </Text>
-          )}
-        </Flex>
+            {showMachineDetails
+              ? "Hide machine details"
+              : vmKind === "gpu"
+                ? "Machine details, CPU-only machines and other options"
+                : "More machine options (GPUs, other providers)"}
+          </Button>
+        )}
         {!recommendationMode && operatingSystem === "linux" && (
           <VmFormSection title="Storage" />
         )}
+        {!recommendationMode && operatingSystem === "linux" && cloudHome && (
+          <Flex gap={8} align="baseline" wrap style={{ marginBottom: 12 }}>
+            <Text>
+              <Text strong>/home is saved to the cloud.</Text> Your files are
+              kept when the VM stops and follow it to another GPU or provider.
+            </Text>
+            <Button
+              type="link"
+              style={{ padding: 0 }}
+              aria-expanded={showHomeOptions}
+              onClick={() => setShowHomeOptions(!showHomeOptions)}
+            >
+              {showHomeOptions ? "Hide /home options" : "Other /home options"}
+            </Button>
+          </Flex>
+        )}
         {!recommendationMode && operatingSystem === "linux" && (
           <>
-            <Form.Item name="create_home_volume" hidden valuePropName="checked">
-              <Checkbox />
-            </Form.Item>
-            <Form.Item name="home_volume" hidden>
-              <Input />
-            </Form.Item>
-            <Form.Item name="temporary_home" hidden valuePropName="checked">
-              <Checkbox />
-            </Form.Item>
-            <Form.Item name="cloud_home" hidden valuePropName="checked">
-              <Checkbox />
-            </Form.Item>
-            <Form.Item
-              style={{ marginBottom: usePersistentHomeVolume ? 8 : 16 }}
+            <div
+              style={{
+                display:
+                  !recommendationMode && cloudHome && !showHomeOptions
+                    ? "none"
+                    : undefined,
+              }}
             >
-              <Checkbox
-                checked={usePersistentHomeVolume}
-                disabled={homeVolumeRequired}
-                onChange={(event) => {
-                  if (event.target.checked) {
-                    setUsePersistentHomeVolume(true);
-                    setTemporaryHomeChosen(false);
-                    patchDraft({
-                      home_volume: undefined,
-                      create_home_volume: true,
-                      temporary_home: false,
-                      cloud_home: false,
-                      new_home_volume_size_gb: normalizedVolumeSizeGb(
-                        provider,
-                        draft.new_home_volume_size_gb,
-                      ),
-                    });
-                  } else {
-                    setUsePersistentHomeVolume(false);
-                    setTemporaryHomeChosen(homeVolumeExpected);
-                    // without a volume: cloud /home where the site offers
-                    // it (nothing is lost at a stop), else temporary
-                    patchDraft({
-                      home_volume: undefined,
-                      create_home_volume: false,
-                      temporary_home: homeVolumeExpected && !cloudHomeAvailable,
-                      cloud_home: cloudHomeAvailable,
-                      accept_temporary_home: false,
-                    });
-                  }
-                }}
-              >
-                Persistent home volume mounted at <Text code>/home/user</Text>
-                {homeVolumeRequired && ` (required for ${providerUi.label})`}
-                {(homeVolumeExpected || cloudHomeAvailable) &&
-                  !homeVolumeRequired &&
-                  (cloudHomeAvailable
-                    ? " (or, without a volume, keep /home in cloud storage)"
-                    : " (recommended: without it, /home is erased every time the VM stops)")}
-              </Checkbox>
-            </Form.Item>
-            {noVolume && cloudHomeAvailable && (
               <Form.Item
-                label="Without a volume, /home is"
-                style={{ marginBottom: 8 }}
+                name="create_home_volume"
+                hidden
+                valuePropName="checked"
               >
-                <Radio.Group
-                  aria-label="Without a volume, /home is"
-                  value={
-                    cloudHome
-                      ? "cloud"
-                      : homeVolumeExpected
-                        ? "temporary"
-                        : "boot-disk"
-                  }
+                <Checkbox />
+              </Form.Item>
+              <Form.Item name="home_volume" hidden>
+                <Input />
+              </Form.Item>
+              <Form.Item name="temporary_home" hidden valuePropName="checked">
+                <Checkbox />
+              </Form.Item>
+              <Form.Item name="cloud_home" hidden valuePropName="checked">
+                <Checkbox />
+              </Form.Item>
+              <Form.Item
+                style={{ marginBottom: usePersistentHomeVolume ? 8 : 16 }}
+              >
+                <Checkbox
+                  checked={usePersistentHomeVolume}
+                  disabled={homeVolumeRequired}
                   onChange={(event) => {
-                    const cloud = event.target.value === "cloud";
-                    setBootDiskHomeChosen(!cloud && !homeVolumeExpected);
-                    patchDraft({
-                      cloud_home: cloud,
-                      temporary_home: !cloud && homeVolumeExpected,
-                      accept_temporary_home: false,
-                    });
+                    if (event.target.checked) {
+                      setUsePersistentHomeVolume(true);
+                      setTemporaryHomeChosen(false);
+                      patchDraft({
+                        home_volume: undefined,
+                        create_home_volume: true,
+                        temporary_home: false,
+                        cloud_home: false,
+                        new_home_volume_size_gb: normalizedVolumeSizeGb(
+                          provider,
+                          draft.new_home_volume_size_gb,
+                        ),
+                      });
+                    } else {
+                      setUsePersistentHomeVolume(false);
+                      setTemporaryHomeChosen(homeVolumeExpected);
+                      // without a volume: cloud /home where the site offers
+                      // it (nothing is lost at a stop), else temporary
+                      patchDraft({
+                        home_volume: undefined,
+                        create_home_volume: false,
+                        temporary_home:
+                          homeVolumeExpected && !cloudHomeAvailable,
+                        cloud_home: cloudHomeAvailable,
+                        accept_temporary_home: false,
+                      });
+                    }
                   }}
                 >
-                  <Space direction="vertical">
-                    <Radio value="cloud">
-                      Saved in cloud storage (recommended): restored when the VM
-                      starts, saved every 15 minutes and when it stops
-                    </Radio>
-                    {homeVolumeExpected ? (
-                      <Radio value="temporary">
-                        Temporary: erased every time the VM stops
-                      </Radio>
-                    ) : (
-                      <Radio value="boot-disk">
-                        On the boot disk: kept while the VM is stopped, and the
-                        disk is billed then
-                      </Radio>
-                    )}
-                  </Space>
-                </Radio.Group>
+                  Persistent home volume mounted at <Text code>/home/user</Text>
+                  {homeVolumeRequired && ` (required for ${providerUi.label})`}
+                  {(homeVolumeExpected || cloudHomeAvailable) &&
+                    !homeVolumeRequired &&
+                    (cloudHomeAvailable
+                      ? " (or, without a volume, keep /home in cloud storage)"
+                      : " (recommended: without it, /home is erased every time the VM stops)")}
+                </Checkbox>
               </Form.Item>
-            )}
-            {cloudHome && (
-              <Alert
-                showIcon
-                type="info"
-                title="/home in cloud storage"
-                description={
+              {noVolume && cloudHomeAvailable && (
+                <Form.Item
+                  label="Without a volume, /home is"
+                  style={{ marginBottom: 8 }}
+                >
+                  <Radio.Group
+                    aria-label="Without a volume, /home is"
+                    value={
+                      cloudHome
+                        ? "cloud"
+                        : homeVolumeExpected
+                          ? "temporary"
+                          : "boot-disk"
+                    }
+                    onChange={(event) => {
+                      const cloud = event.target.value === "cloud";
+                      setBootDiskHomeChosen(!cloud && !homeVolumeExpected);
+                      // (a chosen temporary /home stays chosen: cloud /home
+                      //  is only the default)
+                      setTemporaryHomeChosen(!cloud && homeVolumeExpected);
+                      patchDraft({
+                        cloud_home: cloud,
+                        temporary_home: !cloud && homeVolumeExpected,
+                        accept_temporary_home: false,
+                      });
+                    }}
+                  >
+                    <Space direction="vertical">
+                      <Radio value="cloud">
+                        Saved in cloud storage (recommended): restored when the
+                        VM starts, saved every 15 minutes and when it stops
+                      </Radio>
+                      {homeVolumeExpected ? (
+                        <Radio value="temporary">
+                          Temporary: erased every time the VM stops
+                        </Radio>
+                      ) : (
+                        <Radio value="boot-disk">
+                          On the boot disk: kept while the VM is stopped, and
+                          the disk is billed then
+                        </Radio>
+                      )}
+                    </Space>
+                  </Radio.Group>
+                </Form.Item>
+              )}
+              {cloudHome && (
+                <Alert
+                  showIcon
+                  type="info"
+                  title="/home in cloud storage"
+                  description={
+                    <>
+                      <Text code>/home/user</Text> is restored onto the VM when
+                      it starts and saved every 15 minutes and before it stops,
+                      so a stop keeps your notebooks, packages and results. If
+                      the VM crashes, you get the last save. The VM is ready
+                      only after /home is restored.
+                    </>
+                  }
+                  style={{ marginBottom: 12 }}
+                />
+              )}
+              {temporaryHome && (
+                <Alert
+                  showIcon
+                  type="error"
+                  title="Temporary /home: erased every time this VM stops"
+                  description={
+                    <>
+                      <div style={{ marginBottom: 8 }}>
+                        Without a home volume, <Text code>/home/user</Text> is
+                        on this VM&apos;s own disk, and {providerUi.label}{" "}
+                        deletes that disk whenever the VM stops, including at
+                        its automatic stop time. Notebooks, installed packages,
+                        downloaded models and results in <Text code>/home</Text>{" "}
+                        are lost at every stop. Keep a home volume for anything
+                        you want to keep, or copy it elsewhere before the VM
+                        stops.
+                      </div>
+                      <Form.Item
+                        name="accept_temporary_home"
+                        valuePropName="checked"
+                        style={{ marginBottom: 0 }}
+                        rules={[
+                          {
+                            validator: (_, value) =>
+                              value
+                                ? Promise.resolve()
+                                : Promise.reject(
+                                    Error(
+                                      "Confirm that /home is erased every time this VM stops, or keep a home volume.",
+                                    ),
+                                  ),
+                          },
+                        ]}
+                      >
+                        <Checkbox>
+                          I understand that everything in /home is erased every
+                          time this VM stops.
+                        </Checkbox>
+                      </Form.Item>
+                    </>
+                  }
+                  style={{ marginBottom: 12 }}
+                />
+              )}
+              {!temporaryHome &&
+                stopKeepsHomeOnlyNote(provider, homeSizeGb) && (
+                  <Alert
+                    showIcon
+                    type="info"
+                    title={stopKeepsHomeOnlyNote(provider, homeSizeGb)}
+                    style={{ marginBottom: 12 }}
+                  />
+                )}
+              {usePersistentHomeVolume && (
+                <Form.Item
+                  label="Home volume"
+                  style={{ marginBottom: draft.create_home_volume ? 12 : 16 }}
+                >
+                  <Select
+                    aria-label="Home volume"
+                    value={
+                      draft.create_home_volume ? "__new__" : draft.home_volume
+                    }
+                    options={[
+                      {
+                        value: "__new__",
+                        label: "Create a new persistent home volume",
+                      },
+                      ...availableVolumes.map((volume) => ({
+                        value: volume.name,
+                        label: `${volume.name} · ${volumeFundingLabel(volume)} · ${volume.effective_size_gb} GB · ${volume.region}${volume.zone ? `/${volume.zone}` : ""}${
+                          volume.region === draft.region &&
+                          (!volume.zone || volume.zone === draft.zone)
+                            ? ""
+                            : " · unavailable in this location"
+                        }`,
+                        disabled:
+                          volumeFundingUnavailable(volume) ||
+                          volume.region !== draft.region ||
+                          (!!volume.zone && volume.zone !== draft.zone),
+                      })),
+                    ]}
+                    onChange={(value) => {
+                      if (value === "__new__") {
+                        patchDraft({
+                          home_volume: undefined,
+                          create_home_volume: true,
+                          new_home_volume_size_gb: normalizedVolumeSizeGb(
+                            provider,
+                            draft.new_home_volume_size_gb,
+                          ),
+                        });
+                      } else {
+                        patchDraft({
+                          home_volume: value,
+                          create_home_volume: false,
+                        });
+                      }
+                    }}
+                  />
+                </Form.Item>
+              )}
+              {usePersistentHomeVolume && selectedVolume && (
+                <VolumeFundingStatus volume={selectedVolume} />
+              )}
+              {volumeUnsupported && (
+                <Alert
+                  showIcon
+                  type="warning"
+                  title={SPONSORED_VOLUME_UNSUPPORTED}
+                />
+              )}
+              {usePersistentHomeVolume &&
+                draft.create_home_volume &&
+                draft.funding_source && (
                   <>
-                    <Text code>/home/user</Text> is restored onto the VM when it
-                    starts and saved every 15 minutes and before it stops, so a
-                    stop keeps your notebooks, packages and results. If the VM
-                    crashes, you get the last save. The VM is ready only after
-                    /home is restored.
-                  </>
-                }
-                style={{ marginBottom: 12 }}
-              />
-            )}
-            {temporaryHome && (
-              <Alert
-                showIcon
-                type="error"
-                title="Temporary /home: erased every time this VM stops"
-                description={
-                  <>
-                    <div style={{ marginBottom: 8 }}>
-                      Without a home volume, <Text code>/home/user</Text> is on
-                      this VM&apos;s own disk, and {providerUi.label} deletes
-                      that disk whenever the VM stops, including at its
-                      automatic stop time. Notebooks, installed packages,
-                      downloaded models and results in <Text code>/home</Text>{" "}
-                      are lost at every stop. Keep a home volume for anything
-                      you want to keep, or copy it elsewhere before the VM
-                      stops.
-                    </div>
+                    <VolumeRetentionNotice />
                     <Form.Item
-                      name="accept_temporary_home"
+                      name="accept_course_retention"
                       valuePropName="checked"
-                      style={{ marginBottom: 0 }}
                       rules={[
                         {
                           validator: (_, value) =>
@@ -2153,178 +2449,81 @@ export function VmCreateModal({
                               ? Promise.resolve()
                               : Promise.reject(
                                   Error(
-                                    "Confirm that /home is erased every time this VM stops, or keep a home volume.",
+                                    "Accept the home volume retention policy.",
                                   ),
                                 ),
                         },
                       ]}
                     >
                       <Checkbox>
-                        I understand that everything in /home is erased every
-                        time this VM stops.
+                        I accept this home volume's independent course-funded
+                        retention and deletion policy.
                       </Checkbox>
                     </Form.Item>
                   </>
-                }
-                style={{ marginBottom: 12 }}
-              />
-            )}
-            {!temporaryHome && stopKeepsHomeOnlyNote(provider, homeSizeGb) && (
-              <Alert
-                showIcon
-                type="info"
-                title={stopKeepsHomeOnlyNote(provider, homeSizeGb)}
-                style={{ marginBottom: 12 }}
-              />
-            )}
-            {usePersistentHomeVolume && (
-              <Form.Item
-                label="Home volume"
-                style={{ marginBottom: draft.create_home_volume ? 12 : 16 }}
-              >
-                <Select
-                  aria-label="Home volume"
-                  value={
-                    draft.create_home_volume ? "__new__" : draft.home_volume
-                  }
-                  options={[
-                    {
-                      value: "__new__",
-                      label: "Create a new persistent home volume",
-                    },
-                    ...availableVolumes.map((volume) => ({
-                      value: volume.name,
-                      label: `${volume.name} · ${volumeFundingLabel(volume)} · ${volume.effective_size_gb} GB · ${volume.region}${volume.zone ? `/${volume.zone}` : ""}${
-                        volume.region === draft.region &&
-                        (!volume.zone || volume.zone === draft.zone)
-                          ? ""
-                          : " · unavailable in this location"
-                      }`,
-                      disabled:
-                        volumeFundingUnavailable(volume) ||
-                        volume.region !== draft.region ||
-                        (!!volume.zone && volume.zone !== draft.zone),
-                    })),
-                  ]}
-                  onChange={(value) => {
-                    if (value === "__new__") {
-                      patchDraft({
-                        home_volume: undefined,
-                        create_home_volume: true,
-                        new_home_volume_size_gb: normalizedVolumeSizeGb(
-                          provider,
-                          draft.new_home_volume_size_gb,
-                        ),
-                      });
-                    } else {
-                      patchDraft({
-                        home_volume: value,
-                        create_home_volume: false,
-                      });
-                    }
-                  }}
-                />
-              </Form.Item>
-            )}
-            {usePersistentHomeVolume && selectedVolume && (
-              <VolumeFundingStatus volume={selectedVolume} />
-            )}
-            {volumeUnsupported && (
-              <Alert
-                showIcon
-                type="warning"
-                title={SPONSORED_VOLUME_UNSUPPORTED}
-              />
-            )}
-            {usePersistentHomeVolume &&
-              draft.create_home_volume &&
-              draft.funding_source && (
+                )}
+              {usePersistentHomeVolume && draft.create_home_volume && (
                 <>
-                  <VolumeRetentionNotice />
-                  <Form.Item
-                    name="accept_course_retention"
-                    valuePropName="checked"
-                    rules={[
-                      {
-                        validator: (_, value) =>
-                          value
-                            ? Promise.resolve()
-                            : Promise.reject(
-                                Error(
-                                  "Accept the home volume retention policy.",
-                                ),
-                              ),
-                      },
-                    ]}
+                  <Flex gap={12} wrap>
+                    <Form.Item
+                      name="new_home_volume_name"
+                      label="New home volume name"
+                      required={false}
+                      rules={[
+                        { required: true },
+                        {
+                          pattern: /^[a-z][a-z0-9-]{0,31}$/,
+                          message:
+                            "Use at most 32 lowercase letters, digits, or hyphens.",
+                        },
+                      ]}
+                      style={{ flex: "1 1 260px" }}
+                    >
+                      <Input />
+                    </Form.Item>
+                    <Form.Item
+                      name="new_home_volume_size_gb"
+                      label="Size (GB)"
+                      required={false}
+                      rules={volumeSizeRules(provider)}
+                      style={{ flex: "1 1 160px" }}
+                    >
+                      <InputNumber
+                        {...volumeSizeInput(provider)}
+                        max={catalog.limits.max_volume_gb}
+                        precision={0}
+                        style={{ width: "100%" }}
+                      />
+                    </Form.Item>
+                  </Flex>
+                  <Space
+                    direction="vertical"
+                    size={2}
+                    style={{ marginBottom: 16, marginTop: -8 }}
                   >
-                    <Checkbox>
-                      I accept this home volume's independent course-funded
-                      retention and deletion policy.
-                    </Checkbox>
-                  </Form.Item>
+                    <Text>
+                      {newVolumePrice
+                        ? `New home volume: ${newVolumePrice.monthly_label}, billed while running and while stopped.`
+                        : "New home volume pricing is unavailable"}
+                    </Text>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      Created in {draft.zone ?? draft.region}, attached to this
+                      VM, and kept if the VM is deleted.
+                    </Text>
+                    {volumeIncrementNote(provider) && (
+                      <Text strong style={{ fontSize: 12 }}>
+                        {volumeIncrementNote(provider)}
+                      </Text>
+                    )}
+                    {volumeResizeNote(provider) && (
+                      <Text strong style={{ fontSize: 12 }}>
+                        {volumeResizeNote(provider)}
+                      </Text>
+                    )}
+                  </Space>
                 </>
               )}
-            {usePersistentHomeVolume && draft.create_home_volume && (
-              <>
-                <Flex gap={12} wrap>
-                  <Form.Item
-                    name="new_home_volume_name"
-                    label="New home volume name"
-                    required={false}
-                    rules={[
-                      { required: true },
-                      {
-                        pattern: /^[a-z][a-z0-9-]{0,31}$/,
-                        message:
-                          "Use at most 32 lowercase letters, digits, or hyphens.",
-                      },
-                    ]}
-                    style={{ flex: "1 1 260px" }}
-                  >
-                    <Input />
-                  </Form.Item>
-                  <Form.Item
-                    name="new_home_volume_size_gb"
-                    label="Size (GB)"
-                    required={false}
-                    rules={volumeSizeRules(provider)}
-                    style={{ flex: "1 1 160px" }}
-                  >
-                    <InputNumber
-                      {...volumeSizeInput(provider)}
-                      max={catalog.limits.max_volume_gb}
-                      precision={0}
-                      style={{ width: "100%" }}
-                    />
-                  </Form.Item>
-                </Flex>
-                <Space
-                  direction="vertical"
-                  size={2}
-                  style={{ marginBottom: 16, marginTop: -8 }}
-                >
-                  <Text>
-                    {newVolumePrice
-                      ? `New home volume: ${newVolumePrice.monthly_label}, billed while running and while stopped.`
-                      : "New home volume pricing is unavailable"}
-                  </Text>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    Created in {draft.zone ?? draft.region}, attached to this
-                    VM, and kept if the VM is deleted.
-                  </Text>
-                  {volumeIncrementNote(provider) && (
-                    <Text strong style={{ fontSize: 12 }}>
-                      {volumeIncrementNote(provider)}
-                    </Text>
-                  )}
-                  {volumeResizeNote(provider) && (
-                    <Text strong style={{ fontSize: 12 }}>
-                      {volumeResizeNote(provider)}
-                    </Text>
-                  )}
-                </Space>
-              </>
-            )}
+            </div>
           </>
         )}
         {!recommendationMode && <VmFormSection title="Access and auto-stop" />}

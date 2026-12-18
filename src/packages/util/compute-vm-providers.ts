@@ -61,6 +61,12 @@ export interface ManagedComputeProviderCapabilities {
   egressBilled: boolean;
   /** Windows VMs are supported. */
   windowsSupported: boolean;
+  /** Where the create dialog offers this provider's machines first: "gpu"
+   * (one list of GPU machines across these providers, filtered by GPU memory,
+   * location, startup time and price) or "cpu" (general-purpose machines,
+   * including Windows). A "gpu" provider's CPU-only machines are still offered
+   * under Advanced, and a "cpu" provider's GPU machines likewise. */
+  createDialogGroup: "gpu" | "cpu";
   /** "reserved-attach": a reserved static address is attached to the running
    * instance. "instance-spec": a preallocated address is bound in the
    * immutable instance spec; without one the provider assigns an address that
@@ -144,6 +150,7 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     defaultBootDiskGb: 20,
     egressBilled: true,
     windowsSupported: true,
+    createDialogGroup: "cpu",
     publicAddressModel: "reserved-attach",
     stopKeepsInstance: true,
     pricingModelChange: "in-place",
@@ -173,6 +180,7 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     defaultBootDiskGb: 40,
     egressBilled: false,
     windowsSupported: false,
+    createDialogGroup: "gpu",
     publicAddressModel: "instance-spec",
     stopKeepsInstance: false,
     pricingModelChange: "replace-instance",
@@ -207,6 +215,7 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     defaultBootDiskGb: 100,
     egressBilled: false,
     windowsSupported: false,
+    createDialogGroup: "gpu",
     publicAddressModel: "instance-spec",
     stopKeepsInstance: false,
     pricingModelChange: "unsupported",
@@ -240,6 +249,7 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     defaultBootDiskGb: 40,
     egressBilled: false,
     windowsSupported: false,
+    createDialogGroup: "gpu",
     publicAddressModel: "instance-spec",
     stopKeepsInstance: false,
     pricingModelChange: "unsupported",

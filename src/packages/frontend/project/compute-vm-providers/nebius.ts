@@ -13,8 +13,13 @@ import {
   type NebiusPlacementOption,
 } from "@cocalc/frontend/hosts/providers/registry";
 import { MANAGED_COMPUTE_PROVIDER_CAPABILITIES } from "@cocalc/util/compute-vm-providers";
+import { gpuMemoryGb } from "@cocalc/util/compute-vm-gpus";
 import { NEBIUS_SPOT_OFFERED } from "@cocalc/util/consts/nebius-spot";
-import { compatibleOptions, selectablePlacementOptions } from "./options";
+import {
+  capacityAvailability,
+  compatibleOptions,
+  selectablePlacementOptions,
+} from "./options";
 import type { ComputeVmPlacement, ComputeVmProviderUi } from "./types";
 
 const capabilities = MANAGED_COMPUTE_PROVIDER_CAPABILITIES.nebius;
@@ -28,6 +33,14 @@ function placement(option: NebiusPlacementOption): ComputeVmPlacement {
     platform: option.platform,
     gpuLabel: option.gpuLabel,
     gpuCount: option.gpuCount,
+    hourlyUsd: option.hourlyRate,
+    gpuMemoryGb:
+      option.gpuCount > 0
+        ? gpuMemoryGb(option.gpuLabel ?? option.platformLabel)
+        : undefined,
+    cpu: option.cpu,
+    ramGb: option.ramGiB,
+    availability: capacityAvailability(option.capacity.availabilityLevel),
   };
 }
 
