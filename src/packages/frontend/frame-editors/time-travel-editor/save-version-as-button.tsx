@@ -18,6 +18,7 @@ import {
   defaultSaveVersionAsInput,
   resolveSaveVersionAsPath,
   saveVersionAs,
+  SaveVersionAsNotSavedError,
   SaveVersionAsTargetExistsError,
 } from "./save-version-as";
 
@@ -103,6 +104,10 @@ export function SaveVersionAs({
       setSaving(false);
       if (err instanceof SaveVersionAsTargetExistsError) {
         showError(`${err.message} Choose a different name.`);
+      } else if (err instanceof SaveVersionAsNotSavedError) {
+        // the new notebook is open with the version, but not yet on disk
+        setOpen(false);
+        message.warning(err.message, 10);
       } else {
         showError(`${err}`);
       }

@@ -10,6 +10,7 @@ const mockFs = {
   exists: jest.fn(),
   cp: jest.fn(),
   rm: jest.fn(),
+  lstat: jest.fn(),
 };
 const mockProjectActions = {
   fs: () => mockFs,
@@ -40,6 +41,7 @@ import {
   formatVersionStamp,
   resolveSaveVersionAsPath,
   saveVersionAs,
+  SaveVersionAsNotSavedError,
   SaveVersionAsRestoreError,
   SaveVersionAsTargetExistsError,
 } from "./save-version-as";
@@ -54,6 +56,7 @@ beforeEach(() => {
   calls.length = 0;
   jest.clearAllMocks();
   mockFs.exists.mockResolvedValue(false);
+  mockFs.lstat.mockResolvedValue({ isFile: () => true });
   mockFs.cp.mockImplementation(async (src, dest) => {
     calls.push(`cp ${src} ${dest}`);
   });
@@ -242,6 +245,8 @@ describe("saveVersionAs", () => {
     const jupyter_actions = {
       wait_until_ready: jest.fn(async () => calls.push("wait_until_ready")),
       save: jest.fn(async () => calls.push("jupyter save")),
+      hasPendingIpynbChanges: () => false,
+      store: { get: () => undefined },
     };
     mockGetEditorActions.mockImplementation((_project_id, path) =>
       calls.some((c) => c.startsWith(`open ${path} bg`))
@@ -257,7 +262,7 @@ describe("saveVersionAs", () => {
     expect(mockFs.cp).toHaveBeenCalledWith(
       "/home/user/hw1.ipynb",
       "/home/user/hw1-old.ipynb",
-      { errorOnExist: true, force: false },
+      { errorOnExist: true, force: false, dereference: true },
     );
     expect(calls).toEqual([
       "cp /home/user/hw1.ipynb /home/user/hw1-old.ipynb",
@@ -308,12 +313,14 @@ describe("saveVersionAs", () => {
     const jupyter_actions = {
       wait_until_ready: jest.fn(async () => {}),
       save: jest.fn(async () => {}),
+      hasPendingIpynbChanges: () => false,
+      store: { get: () => undefined },
     };
-    mockGetEditorActions.mockReturnValue({
-      path: "/home/user/hw1-old.ipynb",
-      _syncstring: syncdb,
-      jupyter_actions,
-    });
+    mockGetEditorActions.mockImplementation((_p, path) =>
+      path === "/home/user/hw1-old.ipynb"
+        ? { path, _syncstring: syncdb, jupyter_actions }
+        : undefined,
+    );
     const err = await saveVersionAs({
       project_id: "p",
       docpath: "/home/user/hw1.ipynb",
@@ -366,5 +373,118 @@ describe("target extension", () => {
         home: "/home/user",
       }).path,
     ).toBe("/home/user/notes-old.md");
+  });
+});
+
+describe("notebook copy safety", () => {
+  function fakeSyncdb() {
+    const syncdb: any = new EventEmitter();
+    syncdb.get_state = () => "ready";
+    syncdb.from_str = jest.fn((x) => calls.push(`from_str ${x}`));
+    syncdb.commit = jest.fn(async () => calls.push("commit"));
+    return syncdb;
+  }
+
+  it("refuses to change a document that is the original's (an alias)", async () => {
+    mockFs.exists.mockImplementation(async (p) => p === "/home/user/hw1.ipynb");
+    const shared = fakeSyncdb();
+    const jupyter_actions = {
+      wait_until_ready: jest.fn(async () => {}),
+      save: jest.fn(async () => {}),
+      hasPendingIpynbChanges: () => false,
+      store: { get: () => undefined },
+    };
+    // both paths resolve to the same live document
+    mockGetEditorActions.mockImplementation((_p, path) => ({
+      path,
+      _syncstring: shared,
+      jupyter_actions,
+    }));
+    const err = await saveVersionAs({
+      project_id: "p",
+      docpath: "/home/user/hw1.ipynb",
+      target: "/home/user/hw1-old.ipynb",
+      doc: fakeDoc("{}"),
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(SaveVersionAsRestoreError);
+    expect(err.message).toMatch(/opened as another document/);
+    expect(shared.from_str).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the copy is not a regular file", async () => {
+    mockFs.exists.mockImplementation(async (p) => p === "/home/user/hw1.ipynb");
+    mockFs.lstat.mockResolvedValue({ isFile: () => false });
+    const err = await saveVersionAs({
+      project_id: "p",
+      docpath: "/home/user/hw1.ipynb",
+      target: "/home/user/hw1-old.ipynb",
+      doc: fakeDoc("{}"),
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(SaveVersionAsRestoreError);
+    expect(err.message).toMatch(/not a regular file/);
+    expect(mockGetEditorActions).not.toHaveBeenCalled();
+  });
+
+  it("reports a notebook that is not saved to disk (save conflict)", async () => {
+    mockFs.exists.mockImplementation(async (p) => p === "/home/user/hw1.ipynb");
+    const syncdb = fakeSyncdb();
+    const jupyter_actions = {
+      wait_until_ready: jest.fn(async () => {}),
+      // save() returns normally, but nothing was written
+      save: jest.fn(async () => {}),
+      hasPendingIpynbChanges: () => true,
+      store: {
+        get: (key) =>
+          key === "ipynb_save_conflict" ? { disk_sha256: "x" } : undefined,
+      },
+    };
+    mockGetEditorActions.mockImplementation((_p, path) =>
+      path === "/home/user/hw1-old.ipynb"
+        ? { path, _syncstring: syncdb, jupyter_actions }
+        : undefined,
+    );
+    const err = await saveVersionAs({
+      project_id: "p",
+      docpath: "/home/user/hw1.ipynb",
+      target: "/home/user/hw1-old.ipynb",
+      doc: fakeDoc("{}"),
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(SaveVersionAsNotSavedError);
+    expect(err.message).toMatch(/not saved to disk yet .*conflict/);
+    // the new notebook is shown so the user can resolve it
+    expect(mockProjectActions.open_file).toHaveBeenCalledWith({
+      path: "/home/user/hw1-old.ipynb",
+      foreground: true,
+    });
+  });
+
+  it("waits for a save that completes after a retry", async () => {
+    mockFs.exists.mockImplementation(async (p) => p === "/home/user/hw1.ipynb");
+    const syncdb = fakeSyncdb();
+    let pending = true;
+    const jupyter_actions = {
+      wait_until_ready: jest.fn(async () => {}),
+      save: jest.fn(async () => {
+        if (jupyter_actions.save.mock.calls.length >= 2) pending = false;
+      }),
+      hasPendingIpynbChanges: () => pending,
+      store: { get: () => undefined },
+    };
+    mockGetEditorActions.mockImplementation((_p, path) =>
+      path === "/home/user/hw1-old.ipynb"
+        ? { path, _syncstring: syncdb, jupyter_actions }
+        : undefined,
+    );
+    await saveVersionAs({
+      project_id: "p",
+      docpath: "/home/user/hw1.ipynb",
+      target: "/home/user/hw1-old.ipynb",
+      doc: fakeDoc("{}"),
+    });
+    expect(jupyter_actions.save.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(mockProjectActions.open_file).toHaveBeenLastCalledWith({
+      path: "/home/user/hw1-old.ipynb",
+      foreground: true,
+    });
   });
 });

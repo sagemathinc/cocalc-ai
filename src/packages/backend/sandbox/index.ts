@@ -39,6 +39,7 @@ Remaining work:
 */
 
 import {
+  copyFile as copyFileNode,
   cp,
   constants,
   link,
@@ -2113,6 +2114,30 @@ export class SandboxedFilesystem {
     }
   };
 
+  // Unsafe mode only: copy a regular file without ever replacing what is at
+  // the destination. COPYFILE_EXCL opens the destination with O_CREAT|O_EXCL,
+  // so any existing entry, including a dangling symlink, makes it fail.
+  private copyFileNoReplaceUnsafe = async (
+    srcPath: string,
+    destInput: string,
+    destPath: string,
+    { errorOnExist }: { errorOnExist: boolean },
+  ): Promise<void> =>
+    await this.withMutationLocks([destInput], async () => {
+      try {
+        await copyFileNode(srcPath, destPath, constants.COPYFILE_EXCL);
+      } catch (err: any) {
+        if (err?.code !== "EEXIST") throw err;
+        if (!errorOnExist) return;
+        const e: NodeJS.ErrnoException = new Error(
+          "SystemError [ERR_FS_CP_EEXIST]: Target already exists",
+        );
+        e.code = "ERR_FS_CP_EEXIST";
+        e.path = destInput;
+        throw e;
+      }
+    });
+
   private cpSafeOne = async (
     source: string,
     sourceAbs: string,
@@ -2178,7 +2203,13 @@ export class SandboxedFilesystem {
         const source = srcInput[i];
         if (typeof src == "string") {
           const st = await lstat(srcPath);
-          if (st.isFile()) {
+          if (st.isFile() && options?.force === false) {
+            // node semantics for force:false (never replace an existing
+            // entry, incl. a dangling symlink; errorOnExist throws).
+            await this.copyFileNoReplaceUnsafe(srcPath, destInput, destPath, {
+              errorOnExist: !!options?.errorOnExist,
+            });
+          } else if (st.isFile()) {
             await this.copyFile(source, destInput);
           } else {
             await cp(srcPath, destPath, options);

@@ -2273,3 +2273,41 @@ describeIfLinux("rootfs option sandbox", () => {
 afterAll(async () => {
   await rm(tempDir, { force: true, recursive: true });
 });
+
+describeIfLinux("unsafe mode cp with force:false never replaces", () => {
+  let fs;
+  let root: string;
+  beforeAll(async () => {
+    root = join(tempDir, "test-unsafe-cp-no-replace");
+    await mkdir(root);
+    fs = new SandboxedFilesystem(root, { unsafeMode: true });
+    await writeFile(join(root, "src.txt"), "new");
+  });
+
+  it("copies when the destination does not exist", async () => {
+    await fs.cp("src.txt", "fresh.txt", { errorOnExist: true, force: false });
+    expect(await readFile(join(root, "fresh.txt"), "utf8")).toBe("new");
+  });
+
+  it("refuses an existing regular file and leaves it unchanged", async () => {
+    await writeFile(join(root, "existing.txt"), "keep");
+    await expect(
+      fs.cp("src.txt", "existing.txt", { errorOnExist: true, force: false }),
+    ).rejects.toMatchObject({ code: "ERR_FS_CP_EEXIST" });
+    expect(await readFile(join(root, "existing.txt"), "utf8")).toBe("keep");
+  });
+
+  it("refuses a dangling symlink at the destination and does not create its target", async () => {
+    await symlink(join(root, "nowhere.txt"), join(root, "dangling.txt"));
+    await expect(
+      fs.cp("src.txt", "dangling.txt", { errorOnExist: true, force: false }),
+    ).rejects.toMatchObject({ code: "ERR_FS_CP_EEXIST" });
+    await expect(readFile(join(root, "nowhere.txt"), "utf8")).rejects.toThrow();
+  });
+
+  it("silently skips an existing file without errorOnExist (node semantics)", async () => {
+    await writeFile(join(root, "skip.txt"), "keep");
+    await fs.cp("src.txt", "skip.txt", { force: false });
+    expect(await readFile(join(root, "skip.txt"), "utf8")).toBe("keep");
+  });
+});

@@ -169,6 +169,20 @@ export class SaveVersionAsTargetExistsError extends Error {
 // The new file was created as a copy of the original, but replacing its
 // content with the selected version failed.  We leave the copy in place
 // (deleting a file the user may already have open is worse) and say so.
+// The new notebook has the selected version in its editor, but it was not
+// (yet) written to disk, e.g. because of a save conflict that needs the user.
+export class SaveVersionAsNotSavedError extends Error {
+  constructor(
+    public readonly path: string,
+    reason: string,
+  ) {
+    super(
+      `${path} has the selected version open in its editor, but it is not saved to disk yet (${reason}). Open it and save it before printing or downloading.`,
+    );
+    this.name = "SaveVersionAsNotSavedError";
+  }
+}
+
 export class SaveVersionAsRestoreError extends Error {
   constructor(
     public readonly path: string,
@@ -217,15 +231,26 @@ export async function saveVersionAs({
     });
   } else {
     if (await fs.exists(docpath)) {
-      await fs.cp(docpath, target, { errorOnExist: true, force: false });
+      // dereference: the copy is always a regular file of its own, never a
+      // symlink to (and so an alias of) the original notebook
+      await fs.cp(docpath, target, {
+        errorOnExist: true,
+        force: false,
+        dereference: true,
+      });
     } else {
       // The original was deleted; an empty file is a valid starting point
       // for every structured editor (e.g., Jupyter creates a new notebook).
       await createTextFileExclusive({ project_id, fs, target, content: "" });
     }
     try {
-      await restoreVersionInto({ project_id, path: target, doc });
+      await restoreVersionInto({ project_id, docpath, path: target, doc });
     } catch (err) {
+      if (err instanceof SaveVersionAsNotSavedError) {
+        // the version is in the new notebook's editor; let the user see it
+        await projectActions.open_file({ path: target, foreground: true });
+        throw err;
+      }
       throw new SaveVersionAsRestoreError(target, err);
     }
   }
@@ -275,16 +300,28 @@ async function createTextFileExclusive({
   }
 }
 
+// How long to wait for the new notebook's save to land on disk.
+const SAVE_TIMEOUT_MS = 30_000;
+
 async function restoreVersionInto({
   project_id,
+  docpath,
   path,
   doc,
 }: {
   project_id: string;
+  docpath: string;
   path: string;
   doc: Document;
 }): Promise<void> {
   const projectActions = redux.getProjectActions(project_id);
+  const fs = projectActions.fs();
+  // The copy must be a regular file of its own, so it can never share the
+  // original's sync identity.
+  const st = await fs.lstat(path);
+  if (!st.isFile()) {
+    throw Error(`${path} is not a regular file`);
+  }
   await projectActions.open_file({
     path,
     foreground: false,
@@ -304,6 +341,19 @@ async function restoreVersionInto({
     },
     { timeout: OPEN_TIMEOUT_MS, start: 100, max: 1000 },
   );
+  // Never write the version into the original's document (e.g. if the new
+  // path were collapsed onto an already open alias of the original).
+  const originalActions = redux.getEditorActions(project_id, docpath);
+  const originalSyncdoc =
+    originalActions == null
+      ? undefined
+      : getSyncDocFromEditorActions(originalActions);
+  if (
+    (editorActions.path != null && editorActions.path !== path) ||
+    (originalSyncdoc != null && originalSyncdoc === syncdoc)
+  ) {
+    throw Error(`${path} opened as another document; refusing to change it`);
+  }
   const jupyter = editorActions.jupyter_actions;
   if (jupyter != null) {
     // Also waits until the copied .ipynb has been loaded into the live
@@ -316,9 +366,38 @@ async function restoreVersionInto({
   syncdoc.from_str(doc.to_str());
   await syncdoc.commit({ emitChangeImmediately: true });
   if (jupyter != null) {
-    // writes the live notebook to the .ipynb file
+    // save() can return without writing (not ready, a concurrent change that
+    // retries, or a conflict that needs the user), so confirm it landed.
     await jupyter.save();
+    await waitUntilNotebookSaved(path, jupyter);
   } else {
     await syncdoc.save_to_disk();
+  }
+}
+
+async function waitUntilNotebookSaved(path: string, jupyter): Promise<void> {
+  const conflict = () => jupyter.store?.get?.("ipynb_save_conflict") != null;
+  const pending = () => jupyter.hasPendingIpynbChanges?.() === true;
+  try {
+    await until(
+      async () => {
+        if (conflict()) return true;
+        if (!pending()) return true;
+        await jupyter.save();
+        return false;
+      },
+      { timeout: SAVE_TIMEOUT_MS, start: 250, max: 2000 },
+    );
+  } catch {
+    // timed out
+  }
+  if (conflict()) {
+    throw new SaveVersionAsNotSavedError(
+      path,
+      "a save conflict needs your decision",
+    );
+  }
+  if (pending()) {
+    throw new SaveVersionAsNotSavedError(path, "saving did not finish");
   }
 }
