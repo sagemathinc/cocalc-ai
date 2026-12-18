@@ -892,11 +892,14 @@ export function bucketEvents(
         p.bucket === status.bucket &&
         p.account_id === status.account_id,
     );
-    const was = before
-      ? bucketUsable(before)
-        ? "verified"
-        : "unusable"
-      : "unchecked";
+    // (a bucket this check created is a new bucket, even under an old name:
+    //  nothing earlier verified it)
+    const was =
+      before && !status.created
+        ? bucketUsable(before)
+          ? "verified"
+          : "unusable"
+        : "unchecked";
     const now = bucketUsable(status) ? "verified" : "unusable";
     if (status.created) {
       events.push({
