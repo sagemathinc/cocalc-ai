@@ -148,11 +148,14 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
             fail("COCALC_SB_CLOUD_SANDBOX isn't a JSON array of strings")
         setpriv, prlimit = shutil.which("setpriv", path="/usr/bin:/bin"), shutil.which("prlimit", path="/usr/bin:/bin")
         if not setpriv or not prlimit: fail("setpriv or prlimit is missing")
+        # (the wrapper as the hub's exec would find it: a bare name is looked up in the hub's PATH)
+        wrapper = prefix[0] if "/" in prefix[0] else shutil.which(prefix[0], path=ENV["PATH"])
+        if not wrapper: fail(f"the sandbox command {prefix[0]} isn't found in {ENV['PATH']}")
         return [setpriv, "--pdeathsig", "KILL", "--", prlimit, "--cpu=14400", "--as=17179869184",
-                "--fsize=2147483648", "--core=0", "--", *prefix], sandbox, prefix[0]
+                "--fsize=2147483648", "--core=0", "--", *prefix], sandbox, wrapper
 
     DEV = os.environ.get("SMOKE_DEV") == "1"  # development only: SMOKE_ARGV/SMOKE_STAND; never hub evidence
-    STAND = json.loads(os.environ.get("SMOKE_STAND", '["/bin/busybox", "sleep"]')) if DEV else ["/bin/busybox", "sleep"]
+    STAND = ["/bin/busybox", "sleep"]  # (a dev run may replace it with SMOKE_STAND, parsed below)
     ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin"}  # as the hub's runs (hub-run.ts), and no HOME, as its --help check
     cleanup = []
 
@@ -257,6 +260,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
             fail("SMOKE_ARGV/SMOKE_STAND are for development only (SMOKE_DEV=1), never hub evidence")
         if DEV:
             ARGV, sandbox, wrapper = json.loads(os.environ["SMOKE_ARGV"]), "(development: SMOKE_ARGV)", None
+            STAND = json.loads(os.environ.get("SMOKE_STAND", json.dumps(STAND)))
         else:
             ARGV, sandbox, wrapper = hub_argv()
         wsha = hashlib.sha256(open(wrapper, "rb").read()).hexdigest() if wrapper else "-"
