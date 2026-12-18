@@ -214,6 +214,10 @@ Table({
       type: "timestamp",
       desc: "While set and in the future, a hub retention run holds this volume: the VM's saves wait (sb-cloud's push would lose its HEAD CAS to the prune, sagebrush-agent #1183). Cleared after the run; expires if the hub dies.",
     },
+    retention_run_id: {
+      type: "uuid",
+      desc: "The claim of the retention run holding retention_running_until: only that run renews or releases the hold.",
+    },
     retention_last_at: {
       type: "timestamp",
       desc: "When the last retention run succeeded.",

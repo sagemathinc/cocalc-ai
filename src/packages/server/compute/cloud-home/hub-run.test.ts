@@ -26,6 +26,7 @@ import {
   makeHubRunDir,
   resetHubSecretsLocationForTests,
   sbCloudSandboxPrefix,
+  hubSbCloudDiesWithHub,
   spawnHubSbCloud,
   sweepStaleHubRunDirs,
 } from "./hub-run";
@@ -156,6 +157,39 @@ test("a run that times out is killed", async () => {
   });
   expect(r.exit_code).toBe(-1);
   expect(Date.now() - started).toBeLessThan(10_000);
+});
+
+test("an aborted run is killed", async () => {
+  const started = Date.now();
+  const abort = new AbortController();
+  setTimeout(() => abort.abort(), 200);
+  const r = await spawnHubSbCloud({
+    binary: "/bin/sleep",
+    args: ["30"],
+    env: { PATH: "/usr/bin:/bin" },
+    timeoutMs: 60_000,
+    signal: abort.signal,
+  });
+  expect(r.exit_code).toBe(-1);
+  expect(Date.now() - started).toBeLessThan(10_000);
+});
+
+test("a run dies with a hub killed outright only with pdeathsig or the sandbox's --die-with-parent", () => {
+  const bwrap = JSON.stringify(["bwrap", "--die-with-parent", "--"]);
+  const wrap = JSON.stringify(["/usr/local/bin/wrap"]);
+  // setpriv --pdeathsig: whatever the sandbox
+  expect(hubSbCloudDiesWithHub({}, { setpriv: "/usr/bin/setpriv" })).toBe(true);
+  // without it: only bwrap's --die-with-parent
+  expect(hubSbCloudDiesWithHub({ COCALC_SB_CLOUD_SANDBOX: bwrap }, {})).toBe(
+    true,
+  );
+  expect(hubSbCloudDiesWithHub({ COCALC_SB_CLOUD_SANDBOX: wrap }, {})).toBe(
+    false,
+  );
+  expect(hubSbCloudDiesWithHub({}, {})).toBe(false);
+  expect(
+    hubSbCloudDiesWithHub({ COCALC_SB_CLOUD_SANDBOX: "not json" }, {}),
+  ).toBe(false);
 });
 
 test("the operator's sandbox prefix wraps the binary", async () => {

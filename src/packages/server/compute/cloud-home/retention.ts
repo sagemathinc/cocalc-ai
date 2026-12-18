@@ -32,10 +32,15 @@
 // - Only while no push can be in flight (sagebrush-agent #1183, interim
 //   rule): the volume is detached, its VM deleted, or its VM stopped and
 //   meant to stay stopped; checked at the claim and again before each phase.
-//   The claim also sets retention_running_until (10 minutes, renewed every
-//   2 while the run lasts, cleared after it): a VM that starts meanwhile
-//   doesn't save the volume until then (run.ts); a hub that dies mid-run
-//   holds it at most 10 minutes more.
+//   The claim also sets a hold, retention_running_until with its claim
+//   retention_run_id (10 minutes, renewed every 2 while the run lasts,
+//   released after it, each only by its own claim): a VM that starts
+//   meanwhile doesn't save the volume until then (run.ts). The hold always
+//   outlives the sb-cloud process: a renewal that fails, or finds the hold
+//   expired or no longer this run's, kills the run at once (8 minutes
+//   before the hold could lapse), and runs are refused unless the process
+//   dies with the hub even when the hub is killed outright (pdeathsig or the
+//   sandbox's --die-with-parent).
 //   (A prune updates HEAD's index list by CAS, so a push waiting to move
 //   HEAD then loses its CAS: a safe but failed save. Until sb-cloud retries
 //   that CAS, a running VM's volume isn't pruned.)
@@ -58,7 +63,11 @@ import {
   type MintedCloudHomeCredentials,
 } from "./credentials";
 import { ensureCloudHomeKey } from "./hub-keys";
-import { makeHubRunDir, spawnHubSbCloud } from "./hub-run";
+import {
+  hubSbCloudDiesWithHub,
+  makeHubRunDir,
+  spawnHubSbCloud,
+} from "./hub-run";
 import { pinnedSbCloudBinary, sbCloudBinaryPath } from "./lifecycle";
 import { sanitizeSbCloudText, type CloudVolumeRole } from "./sb-cloud";
 import { sbCloudCredsFile } from "./vm-secrets";
@@ -301,6 +310,8 @@ export type RetentionRunner = (opts: {
   args: string[];
   env: Record<string, string>;
   timeoutMs: number;
+  /** aborted: the run is killed */
+  signal?: AbortSignal;
 }) => Promise<RetentionProcessResult>;
 
 /** Spawn sb-cloud on the hub with exactly `env` (hub-run.ts: wrapped with
@@ -313,6 +324,7 @@ export const spawnRetentionRunner: RetentionRunner = (opts) =>
 // binary (path and sha256) -> supported, or when "unsupported" was seen
 const supportCache = new Map<string, true | number>();
 const unsupportedNoticeLogged = new Set<string>();
+let dieWithHubNoticeLogged = false;
 /** an "unsupported" answer (which may be a transient failure to run the
  * binary) is asked again after this */
 export const RETENTION_SUPPORT_RECHECK_MS = 10 * 60_000;
@@ -369,6 +381,9 @@ interface RetentionVolume {
   bucket: string;
   owning_bay_id: string;
   vm_id: string | null;
+  /** this run's claim of the hold (retention_run_id): only it renews or
+   * releases the hold */
+  run_id: string;
 }
 
 export interface RetentionDeps {
@@ -381,6 +396,11 @@ export interface RetentionDeps {
   mint: typeof mintCloudVolumeCredentials;
   hubKey: () => Promise<string>;
   limit: number;
+  /** a run dies with the hub even when the hub is killed outright (so the
+   * hold, which lapses, never outlives a still-running prune) */
+  diesWithHub: () => boolean;
+  /** how often the hold is renewed while a run lasts */
+  holdRenewMs: number;
 }
 
 async function retentionEnabled(): Promise<boolean> {
@@ -400,6 +420,8 @@ const defaultDeps: RetentionDeps = {
   mint: mintCloudVolumeCredentials,
   hubKey: () => ensureCloudHomeKey("retention"),
   limit: 5,
+  diesWithHub: () => hubSbCloudDiesWithHub(),
+  holdRenewMs: RETENTION_HOLD_RENEW_MS,
 };
 
 export type RetentionSweepResult =
@@ -408,7 +430,8 @@ export type RetentionSweepResult =
         | "disabled"
         | "not-configured"
         | "binary-not-pinned"
-        | "unsupported";
+        | "unsupported"
+        | "no-die-with-hub";
     }
   | { outcomes: Array<{ id: string } & RetentionOutcome> };
 
@@ -442,27 +465,30 @@ export async function runCloudVolumeRetention(
     }
     return { skipped: "unsupported" };
   }
+  if (!deps.diesWithHub()) {
+    if (!dieWithHubNoticeLogged) {
+      dieWithHubNoticeLogged = true;
+      logger.error(
+        "cloud /home retention refused: a run could outlive a hub killed outright (no setpriv --pdeathsig, and COCALC_SB_CLOUD_SANDBOX has no --die-with-parent); nothing is pruned",
+      );
+    }
+    return { skipped: "no-die-with-hub" };
+  }
   const hubKey = await deps.hubKey();
   const outcomes: Array<{ id: string } & RetentionOutcome> = [];
   for (let i = 0; i < deps.limit; i++) {
     const volume = await claimNextRetention();
     if (!volume) break;
-    // (the hold is renewed while the run lasts; see RETENTION_HOLD_MS)
+    // (the hold is renewed while the run lasts, see RETENTION_HOLD_MS; a
+    //  renewal that fails or finds no hold kills the run: the VM's saves
+    //  may no longer be waiting for it)
+    const abort = new AbortController();
+    let renewing: Promise<void> = Promise.resolve();
     const renew = setInterval(() => {
-      getPool()
-        .query(
-          `UPDATE compute_cloud_volumes
-              SET retention_running_until=NOW() + ($2::int * interval '1 millisecond')
-            WHERE id=$1 AND retention_running_until IS NOT NULL`,
-          [volume.id, RETENTION_HOLD_MS],
-        )
-        .catch((err) =>
-          logger.warn("retention hold not renewed", {
-            volume_id: volume.id,
-            err: `${err}`.slice(0, 200),
-          }),
-        );
-    }, RETENTION_HOLD_RENEW_MS);
+      renewing = renewRetentionHold(volume.id, volume.run_id).then((held) => {
+        if (!held && !abort.signal.aborted) abort.abort();
+      });
+    }, deps.holdRenewMs);
     renew.unref?.();
     try {
       const outcome = await retainOne(volume, {
@@ -470,6 +496,7 @@ export async function runCloudVolumeRetention(
         config,
         binary,
         hubKey,
+        signal: abort.signal,
       });
       // (null: shredded, being deleted, or its VM started meanwhile)
       if (outcome == null) continue;
@@ -477,21 +504,61 @@ export async function runCloudVolumeRetention(
       outcomes.push({ id: volume.id, ...outcome });
     } finally {
       clearInterval(renew);
+      // (a renewal in flight must not commit after the hold is cleared)
+      await renewing;
       // the VM's saves may run again (see pushCloudVolume)
-      await getPool().query(
-        "UPDATE compute_cloud_volumes SET retention_running_until=NULL WHERE id=$1",
-        [volume.id],
-      );
+      await releaseRetentionHold(volume.id, volume.run_id);
     }
   }
   return { outcomes };
+}
+
+/** Extend this run's hold; false (logged) if it failed, or the hold is
+ * no longer this run's or has expired (never extended after it lapsed: a
+ * save may have been admitted meanwhile). The caller then kills the run. */
+export async function renewRetentionHold(
+  id: string,
+  run_id: string,
+): Promise<boolean> {
+  try {
+    const { rowCount } = await getPool().query(
+      `UPDATE compute_cloud_volumes
+          SET retention_running_until=NOW() + ($3::int * interval '1 millisecond')
+        WHERE id=$1 AND retention_run_id=$2
+          AND retention_running_until > clock_timestamp()`,
+      [id, run_id, RETENTION_HOLD_MS],
+    );
+    if (rowCount) return true;
+    logger.warn("retention hold lapsed: the run is killed", { volume_id: id });
+  } catch (err) {
+    logger.warn("retention hold not renewed: the run is killed", {
+      volume_id: id,
+      err: `${err}`.slice(0, 200),
+    });
+  }
+  return false;
+}
+
+/** Release this run's hold (only its own: a stale release never clears a
+ * later run's). */
+export async function releaseRetentionHold(
+  id: string,
+  run_id: string,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET retention_running_until=NULL, retention_run_id=NULL
+      WHERE id=$1 AND retention_run_id=$2`,
+    [id, run_id],
+  );
 }
 
 async function claimNextRetention(): Promise<RetentionVolume | undefined> {
   const { rows } = await getPool().query<RetentionVolume>(
     `UPDATE compute_cloud_volumes
         SET retention_next_at=NOW() + ($1::int * interval '1 millisecond'),
-            retention_running_until=NOW() + ($2::int * interval '1 millisecond')
+            retention_running_until=NOW() + ($2::int * interval '1 millisecond'),
+            retention_run_id=gen_random_uuid()
       WHERE id IN (
         SELECT v.id FROM compute_cloud_volumes v
          WHERE v.state='ready' AND v.password_encrypted IS NOT NULL
@@ -501,7 +568,8 @@ async function claimNextRetention(): Promise<RetentionVolume | undefined> {
          ORDER BY v.retention_next_at NULLS FIRST
          LIMIT 1 FOR UPDATE SKIP LOCKED)
       RETURNING id, role, bucket, owning_bay_id,
-                COALESCE(vm_id, detached_from_vm_id) AS vm_id`,
+                COALESCE(vm_id, detached_from_vm_id) AS vm_id,
+                retention_run_id AS run_id`,
     [RETENTION_CLAIM_MS, RETENTION_HOLD_MS],
   );
   return rows[0];
@@ -531,11 +599,13 @@ async function retainOne(
     config,
     binary,
     hubKey,
+    signal,
   }: {
     deps: RetentionDeps;
     config: CloudHomeConfig;
     binary: { path: string; sha256: string };
     hubKey: string;
+    signal?: AbortSignal;
   },
 ): Promise<RetentionOutcome | null> {
   let dir: string | undefined;
@@ -581,6 +651,7 @@ async function retainOne(
       args: sbCloudForgetArgs(volume),
       env,
       timeoutMs: RETENTION_TIMEOUT_MS,
+      signal,
     });
     return classifyRetentionResult(result);
   } catch (err) {

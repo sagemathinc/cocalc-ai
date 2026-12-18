@@ -61,6 +61,8 @@ import {
   resetRetentionSupportCache,
   RETENTION_SUPPORT_RECHECK_MS,
   sbCloudSupportsRetention,
+  releaseRetentionHold,
+  renewRetentionHold,
   runCloudVolumeRetention,
   type RetentionDeps,
 } from "./retention";
@@ -170,7 +172,7 @@ describePostgres(
         save_done_seq bigint, save_done_ok boolean, detached_from_vm_id uuid,
         detached_at timestamp, stored_bytes bigint,
         stored_bytes_at timestamp, retention_next_at timestamp,
-        retention_running_until timestamp,
+        retention_running_until timestamp, retention_run_id uuid,
         retention_last_at timestamp, retention_error text,
         retention_blocked varchar(32));
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
@@ -288,6 +290,92 @@ describePostgres(
       expect((await runCloudVolumeRetention(deps())).outcomes).toEqual([
         { id: k.id, kind: "ok", repository_bytes: 123456789 },
       ]);
+    });
+
+    test("no run when a run could outlive a hub killed outright", async () => {
+      await readyVolume();
+      const result = await runCloudVolumeRetention({
+        ...deps(),
+        diesWithHub: () => false,
+      });
+      expect(result).toEqual({ skipped: "no-die-with-hub" });
+      expect(mints).toEqual([]);
+    });
+
+    test("the hold: renewed only by its own claim and only while live; released only by its own claim", async () => {
+      const v = await readyVolume();
+      const mine = randomUUID();
+      const set = (until: string, run: string | null) =>
+        pool.query(
+          `UPDATE compute_cloud_volumes SET retention_running_until=${until}, retention_run_id=$2 WHERE id=$1`,
+          [v.id, run],
+        );
+      // live and ours: extended
+      await set("NOW() + interval '1 minute'", mine);
+      expect(await renewRetentionHold(v.id, mine)).toBe(true);
+      expect(
+        (await row(v.id)).retention_running_until.valueOf(),
+      ).toBeGreaterThan(Date.now() + 5 * 60_000);
+      // expired: never extended (a save may have been admitted meanwhile)
+      await set("NOW() - interval '1 second'", mine);
+      expect(await renewRetentionHold(v.id, mine)).toBe(false);
+      // another run's: neither extended nor released by us
+      const theirs = randomUUID();
+      await set("NOW() + interval '5 minutes'", theirs);
+      expect(await renewRetentionHold(v.id, mine)).toBe(false);
+      await releaseRetentionHold(v.id, mine);
+      expect((await row(v.id)).retention_run_id).toBe(theirs);
+      expect((await row(v.id)).retention_running_until).not.toBeNull();
+      await releaseRetentionHold(v.id, theirs);
+      expect((await row(v.id)).retention_running_until).toBeNull();
+    });
+
+    test("a hold that lapses while the run is active kills the run before it returns (review W4)", async () => {
+      const v = await readyVolume();
+      let killed = false;
+      const result = await runCloudVolumeRetention({
+        ...deps(),
+        holdRenewMs: 50,
+        runner: withPolicy(async (opts: any) => {
+          // (the hold lapses, e.g. renewals failed for a while)
+          await pool.query(
+            "UPDATE compute_cloud_volumes SET retention_running_until=NOW() - interval '1 second' WHERE id=$1",
+            [v.id],
+          );
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 10_000);
+            opts.signal.addEventListener("abort", () => {
+              killed = true;
+              clearTimeout(t);
+              resolve();
+            });
+          });
+          return { exit_code: -1, stdout: "" };
+        }),
+      });
+      expect(killed).toBe(true);
+      expect(result).toMatchObject({
+        outcomes: [{ id: v.id, kind: "error" }],
+      });
+      expect((await row(v.id)).retention_running_until).toBeNull();
+    });
+
+    test("the run gets the abort signal its renewals control", async () => {
+      const v = await readyVolume();
+      let signal: AbortSignal | undefined;
+      const result = await runCloudVolumeRetention({
+        ...deps(),
+        runner: withPolicy(async (opts: any) => {
+          signal = opts.signal;
+          return {
+            exit_code: 0,
+            stdout: '{"applied": true, "plan": [], "repository_bytes": 1}',
+          };
+        }),
+      });
+      expect(result).toMatchObject({ outcomes: [{ id: v.id, kind: "ok" }] });
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(signal!.aborted).toBe(false);
     });
 
     test("a VM that starts after the claim: no run (checked again right before it)", async () => {

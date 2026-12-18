@@ -55,6 +55,7 @@ function deps(
     pinned?: boolean;
     supports?: boolean;
     tmpfs?: boolean;
+    diesWithHub?: boolean;
     unsandboxed?: boolean;
     buckets?: VmHomeBucketStatus[];
     scope?: { problems: string[]; missing?: string[] } | { error: string };
@@ -86,6 +87,7 @@ function deps(
     },
     supportsRetention: async () => opts.supports ?? true,
     secretsOnTmpfs: async () => opts.tmpfs ?? true,
+    diesWithHub: () => opts.diesWithHub ?? true,
     target: async () => ({ prefix: "site", accountId: "acct" }),
     now: () => new Date("2026-12-18T00:30:00Z"),
     buckets: async () => opts.buckets ?? bucketStatuses(),
@@ -96,6 +98,16 @@ function deps(
     provisioning: async () => opts.provisioning ?? true,
   };
 }
+
+test("retention runs are refused (and new cloud /home VMs with them) when a run could outlive a hub killed outright (SA W4 r11 SHOULD-1)", async () => {
+  const h = await cloudHomeHealth(deps({ diesWithHub: false }));
+  expect(h.level).toBe("warning");
+  expect(h.newVmsAllowed).toBe(false);
+  expect(h.details.join("\n")).toMatch(
+    /Retention runs are refused: a run could outlive a hub killed outright/,
+  );
+  expect((await cloudHomeHealth(deps())).newVmsAllowed).toBe(true);
+});
 
 describe("the per-region buckets", () => {
   test("each verified region is a line; all verified is healthy", async () => {
