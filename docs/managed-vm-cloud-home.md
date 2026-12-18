@@ -85,16 +85,22 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 **sb-cloud on the hub** (`server/compute/cloud-home/hub-run.ts`): it reads repository data that VMs can write, so it is contained:
 
 - **Secrets on tmpfs:** each run's files go to a private directory (0700, named with the hub's pid) under `$XDG_RUNTIME_DIR` if that is the hub user's private tmpfs, else `/dev/shm/cocalc-sb-cloud-<uid>` (created 0700 and checked: a plain directory owned by the hub's user). Only if neither exists do they go to the temporary directory on disk, logged at error level and shown as a warning by the health check. Directories left by a hub that is gone are removed at the worker's start.
-- **Dies with the hub:** `setpriv --pdeathsig KILL` (util-linux) when available, and every live child is killed when the hub process exits; it stays in the hub's process group.
+- **Dies with the hub:** each run is its own process group, killed as a group (abort, timeout, and every live run when the hub process exits). For a hub killed outright: `setpriv --pdeathsig KILL` (util-linux), which is enough only without a sandbox; with a sandbox, its argv must contain `--die-with-parent` as its own argument and the sandbox must apply it (a sandbox may fork sb-cloud, and pdeathsig doesn't follow a fork). Retention runs are refused otherwise (`hubSbCloudDiesWithHub`).
 - **Resource limits, always:** `prlimit` with 4 h of CPU, 16 GB of address space, 2 GB per file and no core dumps (else the shell's `ulimit` for CPU, address space and cores).
 - **Sandbox (required; operator-set):** `COCALC_SB_CLOUD_SANDBOX`, a JSON array of argv put before the binary. An environment variable, not a site setting: it is a command line the hub runs. Without it the hub refuses to run sb-cloud at all: every hub-side run fails, the launch health check is critical and new cloud /home VMs are refused. For development only, `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1` runs it without one, shown by the health check as a warning ("WITHOUT a sandbox ... not for real users"); the health check otherwise names the sandbox command in use.
   - **What the sandbox must hide.** A read-only bind of `/` is not enough: it stops tampering, not theft. A compromised sb-cloud could still read everything the hub's user can (the hub's config and environment files, the site master key, other runs' and other bays' secrets) and send it out over the network it needs for R2. Give it only what a run needs: the binary and the TLS/DNS files read-only, the run's own private directory read-write, a fresh `/proc`, a minimal `/dev`, an empty `/tmp`; no home directory, no `/` bind; a different uid. Each run's directory is the parent of the `HOME` the hub sets for it (`HOME=<run dir>/home`; the `--help` check sets no `HOME` and needs no directory). The wrapper binds it only if it is one the hub makes on tmpfs (`/dev/shm/cocalc-sb-cloud-<uid>/cocalc-sb-cloud-…` or `/run/user/<uid>/cocalc-sb-cloud-…`): a hub that falls back to the temporary directory on disk is refused, as it should be before real users. Match against fixed paths: the hub passes sb-cloud an exact environment without `XDG_RUNTIME_DIR`, so a pattern built from it would match everything.
-  - **Example** (bwrap; save as `/usr/local/bin/sb-cloud-sandbox`, mode 0755, and set `COCALC_SB_CLOUD_SANDBOX='["/usr/local/bin/sb-cloud-sandbox"]'`):
+  - **Example** (bwrap; save as `/usr/local/bin/sb-cloud-sandbox`, mode 0755, and set `COCALC_SB_CLOUD_SANDBOX='["/usr/local/bin/sb-cloud-sandbox", "--die-with-parent"]'`; the flag is its own argument so the hub can see the run dies with it, and the wrapper refuses to run without it and passes it to bwrap):
 
     ```sh
     #!/bin/sh
-    # $1 is the sb-cloud binary, the rest its arguments
+    # $1 is --die-with-parent (from COCALC_SB_CLOUD_SANDBOX), $2 the sb-cloud
+    # binary, the rest its arguments
     set -e
+    if [ "$1" != --die-with-parent ]; then
+      echo "sb-cloud-sandbox: the first argument must be --die-with-parent" >&2
+      exit 1
+    fi
+    shift
     bin="$1"; shift
     run=/nonexistent
     # this run's private directory (the --help check sets no HOME)
@@ -120,6 +126,8 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
       --bind-try "$run" "$run" --chdir / \
       -- "$bin" "$@"
     ```
+
+  - **Smoke test:** Before enabling retention, smoke-test the real wrapper's parent-death behavior on the hub: start a run through the hub's argv (`setpriv`, `prlimit`, the wrapper, then a stand-in such as `sleep 600` for the binary), SIGKILL the parent, and check that no descendant is left (with `--new-session` the sandboxed process depends on `--die-with-parent`; the flag being in the argv doesn't prove it works). Record the result per hub in the enable record.
 
     The run's files belong to the hub's user, which the user namespace maps to the uid inside, so the run can read them; nothing else of the host's filesystem is visible. For a stricter setup, run it as a dedicated host user (a wrapper using `sudo -u` or `setpriv`, with the run directory made readable to it) and limit that user's network to the R2 endpoint with an egress firewall rule (`iptables -m owner --uid-owner`); bwrap alone can't limit the network.
 

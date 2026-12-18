@@ -295,7 +295,7 @@ export async function cloudHomeHealth(
     if (retentionOn && !diesWithHub) {
       if (level === "healthy") level = "warning";
       details.push(
-        "Retention runs are refused: a run could outlive a hub killed outright (install util-linux setpriv with --pdeathsig, or add --die-with-parent to the COCALC_SB_CLOUD_SANDBOX bwrap command).",
+        "Retention runs are refused: a run could outlive a hub killed outright (without a sandbox: install util-linux setpriv with --pdeathsig; with a sandbox, setpriv isn't enough: put --die-with-parent in COCALC_SB_CLOUD_SANDBOX as its own argument and have the sandbox apply it).",
       );
     }
     if (binary && check.ok && !supports) {
