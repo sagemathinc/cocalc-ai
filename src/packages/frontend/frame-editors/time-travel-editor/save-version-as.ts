@@ -136,6 +136,14 @@ export function resolveSaveVersionAsPath({
   if (isObjectDoc(original) && filename_extension(path) !== ext) {
     return { error: `The new file name must end in .${ext}.` };
   }
+  // The new file opens in the editor for its own extension, so a text
+  // version must not be saved under a name that opens in a refused
+  // structured editor (e.g. "notes.course").
+  if (!canSaveVersionAs(path)) {
+    return {
+      error: `Files ending in .${filename_extension(path)} can't be created this way; choose another name.`,
+    };
+  }
   return { path };
 }
 
@@ -246,12 +254,12 @@ async function createTextFileExclusive({
   const temp = `${head ? `${head}/` : ""}.${tail}.save-version-${Math.random()
     .toString(36)
     .slice(2)}.tmp`;
-  await webapp_client.project_client.write_text_file({
-    project_id,
-    path: temp,
-    content,
-  });
   try {
+    await webapp_client.project_client.write_text_file({
+      project_id,
+      path: temp,
+      content,
+    });
     await fs.cp(temp, target, { errorOnExist: true, force: false });
   } catch (err) {
     if (`${(err as any)?.code ?? err}`.includes("EEXIST")) {

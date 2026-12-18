@@ -324,4 +324,47 @@ describe("saveVersionAs", () => {
     expect(err.message).toMatch(/Created \/home\/user\/hw1-old.ipynb .*boom/);
     expect(calls).not.toContain("open /home/user/hw1-old.ipynb fg");
   });
+
+  it("removes the temporary file even if writing it fails", async () => {
+    mockWriteTextFile.mockRejectedValueOnce(new Error("disk full"));
+    await expect(
+      saveVersionAs({
+        project_id: "p",
+        docpath: "/home/user/a.md",
+        target: "/home/user/a-old.md",
+        doc: fakeDoc("x"),
+      }),
+    ).rejects.toThrow(/disk full/);
+    expect(mockFs.rm).toHaveBeenCalledWith(
+      expect.stringMatching(/\.a-old\.md\.save-version-[a-z0-9]+\.tmp$/),
+      { force: true },
+    );
+    expect(mockFs.cp).not.toHaveBeenCalled();
+  });
+});
+
+describe("target extension", () => {
+  it("refuses a target that would open in a refused structured editor", () => {
+    expect(
+      resolveSaveVersionAsPath({
+        input: "notes.course",
+        docpath: "/home/user/notes.md",
+        home: "/home/user",
+      }).error,
+    ).toMatch(/\.course can't be created/);
+    expect(
+      resolveSaveVersionAsPath({
+        input: "notes.chat",
+        docpath: "/home/user/notes.md",
+        home: "/home/user",
+      }).error,
+    ).toMatch(/\.chat can't be created/);
+    expect(
+      resolveSaveVersionAsPath({
+        input: "notes-old.md",
+        docpath: "/home/user/notes.md",
+        home: "/home/user",
+      }).path,
+    ).toBe("/home/user/notes-old.md");
+  });
 });
