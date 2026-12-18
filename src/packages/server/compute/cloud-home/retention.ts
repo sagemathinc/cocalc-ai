@@ -142,9 +142,10 @@ export const MIN_PRUNE_GRACE_HOURS = 48;
  * report it accepts. */
 const REQUIRED_CLI_FLAGS = ["--no-lock-age"];
 
-/** The exact keys of `sb-cloud forget --show-policy home --json`, v1
- * (sagebrush-agent #1131): any other set is refused. */
-const SHOW_POLICY_V1_KEYS = [
+/** The exact keys of `sb-cloud forget --show-policy home --json`, v2
+ * (sagebrush-agent #1131; v1, at ba7dae8 only, had "no_lock_age" instead of
+ * "cli_flags" and is refused): any other set is refused. */
+const SHOW_POLICY_V2_KEYS = [
   "v",
   "policy",
   "last",
@@ -157,7 +158,7 @@ const SHOW_POLICY_V1_KEYS = [
 ].sort();
 
 /** Whether sb-cloud's `forget --show-policy home --json` is exactly what a
- * retention run relies on: v1 with exactly its keys (an unknown key, e.g. a
+ * retention run relies on: v2 with exactly its keys (an unknown key, e.g. a
  * new tier, is refused), the home preset of exactly the required policy, a
  * default grace of at least MIN_PRUNE_GRACE_HOURS, and every flag the run
  * passes. */
@@ -173,13 +174,13 @@ export function homePolicyMatches(stdout: string): boolean {
   }
   const keys = Object.keys(policy).sort();
   if (
-    keys.length !== SHOW_POLICY_V1_KEYS.length ||
-    keys.some((k, i) => k !== SHOW_POLICY_V1_KEYS[i])
+    keys.length !== SHOW_POLICY_V2_KEYS.length ||
+    keys.some((k, i) => k !== SHOW_POLICY_V2_KEYS[i])
   ) {
     return false;
   }
   return (
-    policy.v === 1 &&
+    policy.v === 2 &&
     policy.policy === "home" &&
     Object.entries(REQUIRED_HOME_POLICY).every(([k, v]) => policy[k] === v) &&
     typeof policy.grace_hours === "number" &&

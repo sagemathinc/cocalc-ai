@@ -83,9 +83,9 @@ if [ "$1" = forget ] && [ "$2" = --help ]; then
 fi
 if [ "$1" = forget ] && [ "$2" = --show-policy ] && [ "$3" = home ]; then
   if test -e "$d/old-policy"; then
-    printf '{"v": 1, "policy": "home", "last": 8, "hourly": 24, "daily": 7, "weekly": 4, "monthly": 0, "grace_hours": 48, "cli_flags": ["--no-lock-age"]}\n'
+    printf '{"v": 2, "policy": "home", "last": 8, "hourly": 24, "daily": 7, "weekly": 4, "monthly": 0, "grace_hours": 48, "cli_flags": ["--no-lock-age"]}\n'
   else
-    printf '{"v": 1, "policy": "home", "last": 3, "hourly": 0, "daily": 0, "weekly": 0, "monthly": 0, "grace_hours": 48, "cli_flags": ["--no-lock-age"]}\n'
+    printf '{"v": 2, "policy": "home", "last": 3, "hourly": 0, "daily": 0, "weekly": 0, "monthly": 0, "grace_hours": 48, "cli_flags": ["--no-lock-age"]}\n'
   fi
   exit 0
 fi
@@ -140,7 +140,7 @@ describePostgres(
             ? {
                 exit_code: 0,
                 stdout:
-                  '{"v": 1, "policy": "home", "last": 3, "hourly": 0, "daily": 0, "weekly": 0, "monthly": 0, "grace_hours": 48, "cli_flags": ["--no-lock-age"]}',
+                  '{"v": 2, "policy": "home", "last": 3, "hourly": 0, "daily": 0, "weekly": 0, "monthly": 0, "grace_hours": 48, "cli_flags": ["--no-lock-age"]}',
               }
             : await run(opts);
     const runLog = () => readFileSync(join(dir, "run.log"), "utf8");
