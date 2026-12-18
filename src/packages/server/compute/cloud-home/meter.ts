@@ -28,6 +28,9 @@
 
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
+
+/** A client inside a transaction (savepoints are used). */
+type TxClient = Pick<PoolClient, "query">;
 import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 
@@ -61,7 +64,7 @@ function bytes(n: number | null | undefined): number {
 /** Fill the days after the volume's last row, through `through` (SQL
  * date), at the last row's closing size (unless it was 0). */
 async function fillGap(
-  client: PoolClient,
+  client: TxClient,
   volume_id: string,
   through: string,
 ): Promise<void> {
@@ -89,18 +92,22 @@ async function fillGap(
 /** Write one day's event: the day's maximum is at least `max`, its closing
  * size is `closing` (when given; an existing row keeps its own otherwise). */
 async function writeDay(
-  client: PoolClient,
+  client: TxClient,
   volume_id: string,
   day: string,
   { max, closing, measured }: DayEvent,
 ): Promise<void> {
   if (max <= 0) {
     // no row for a day at size 0; an existing one closes at 0
+    // (a Keep at size 0 still marks the day kept)
     if (closing != null) {
       await client.query(
-        `UPDATE compute_cloud_volume_storage_days
-            SET closing_bytes=$2, updated_at=NOW()
-          WHERE volume_id=$1 AND day=${day}`,
+        `UPDATE compute_cloud_volume_storage_days d
+            SET closing_bytes=$2,
+                kept=COALESCE(d.kept, false) OR ${keptOn(day)},
+                updated_at=NOW()
+           FROM compute_cloud_volumes v
+          WHERE v.id=d.volume_id AND d.volume_id=$1 AND d.day=${day}`,
         [volume_id, closing],
       );
     }
@@ -124,7 +131,8 @@ async function writeDay(
                                compute_cloud_volume_storage_days.measured_bytes),
        owner_account_id=EXCLUDED.owner_account_id,
        vm_id=COALESCE(EXCLUDED.vm_id, compute_cloud_volume_storage_days.vm_id),
-       kept=compute_cloud_volume_storage_days.kept OR EXCLUDED.kept,
+       kept=COALESCE(compute_cloud_volume_storage_days.kept, false)
+            OR EXCLUDED.kept,
        updated_at=NOW()`,
     [volume_id, max, closing ?? null, measured ?? null],
   );
@@ -142,7 +150,7 @@ interface DayEvent {
  * closing size and measurement replace what an existing row has. Pending is
  * cleared in the same transaction, once all are written. */
 async function flushPending(
-  client: PoolClient,
+  client: TxClient,
   volume_id: string,
 ): Promise<void> {
   const { rows } = await client.query(
@@ -174,7 +182,7 @@ async function flushPending(
  * which holds the volume's row lock (it changed the row). Never throws for
  * the meter's own failures: the event is then kept on the volume. */
 export async function recordMeterEvent(
-  client: PoolClient,
+  client: TxClient,
   volume_id: string,
   event: { before: number; after: number; measured?: number | null },
 ): Promise<void> {
@@ -213,6 +221,29 @@ export async function recordMeterEvent(
   }
 }
 
+/** recordMeterEvent where the change itself must never wait for or fail
+ * because of the meter (the shred: key destruction): any failure, even of
+ * keeping the event pending, is rolled back to a savepoint and logged. */
+export async function recordMeterEventBestEffort(
+  client: TxClient,
+  volume_id: string,
+  event: { before: number; after: number; measured?: number | null },
+): Promise<void> {
+  await client.query("SAVEPOINT cloud_home_meter_outer");
+  try {
+    await recordMeterEvent(client, volume_id, event);
+    await client.query("RELEASE SAVEPOINT cloud_home_meter_outer");
+  } catch (err) {
+    await client
+      .query("ROLLBACK TO SAVEPOINT cloud_home_meter_outer")
+      .catch(() => {});
+    logger.warn("storage meter event not recorded", {
+      volume_id,
+      err: `${err}`.slice(0, 300),
+    });
+  }
+}
+
 /** Run `fn` in a transaction. */
 export async function inTransaction<T>(
   fn: (client: PoolClient) => Promise<T>,
@@ -236,7 +267,7 @@ export async function inTransaction<T>(
  * deleting volume: through the day its deletion was requested). The purge
  * runs this before the volume's row is removed. */
 export async function catchUpLedger(
-  client: PoolClient,
+  client: TxClient,
   volume_id: string,
 ): Promise<void> {
   const { rows } = await client.query(
@@ -346,13 +377,23 @@ export async function startMeterWriter(
           RETURNING meter_generation::text AS generation`,
         [volume_id],
       );
+      // (under the volume's row lock, which the update above holds)
+      const { rowCount: others } = await client.query(
+        `SELECT 1 FROM compute_cloud_volume_meter_writers
+          WHERE volume_id=$1 AND until > clock_timestamp() LIMIT 1`,
+        [volume_id],
+      );
       await client.query(
         `INSERT INTO compute_cloud_volume_meter_writers
            (volume_id, writer_id, kind, started_at, until)
          VALUES ($1, $2, $3, NOW(), NOW() + ($4::int * interval '1 millisecond'))`,
         [volume_id, writer_id, kind, Math.round(ms)],
       );
-      return { writer_id, generation: rows[0]?.generation ?? null };
+      return {
+        writer_id,
+        generation: rows[0]?.generation ?? null,
+        othersActive: !!others,
+      };
     });
   } catch (err) {
     logger.warn("storage meter writer not registered", {
@@ -368,6 +409,9 @@ export interface MeterWriter {
   writer_id: string;
   /** the volume's meter_generation right after the writer started */
   generation: string | null;
+  /** another writer was active when this one started (e.g. a save whose
+   * upload may be in R2 before the hub records it) */
+  othersActive: boolean;
 }
 
 export async function endMeterWriter(
@@ -405,8 +449,9 @@ export interface StorageMeterStatus {
   overdue: number;
   /** how long the most overdue one has waited (ms) */
   oldest_overdue_ms: number | null;
-  /** how long ago the least recently measured live volume was measured
-   * (or created, if never) */
+  /** how long ago the least recently measured live volume was listed in
+   * R2 (measured_at: measurements only, not retention's size), or created
+   * if never */
   oldest_measurement_age_ms: number | null;
   /** live volumes whose last measurement failed */
   failing: number;
@@ -437,7 +482,7 @@ export async function storageMeterStatus(): Promise<StorageMeterStatus> {
                           < NOW() - interval '1 hour')
          AS oldest_overdue_ms,
        (SELECT EXTRACT(EPOCH FROM NOW() - MIN(
-                 COALESCE(stored_bytes_at, created_at))) * 1000
+                 COALESCE(measured_at, created_at))) * 1000
           FROM live) AS oldest_measurement_age_ms,
        (SELECT COUNT(*)::int FROM live WHERE measure_failures > 0) AS failing,
        (SELECT COUNT(*)::int FROM compute_cloud_volumes

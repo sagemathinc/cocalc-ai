@@ -519,10 +519,15 @@ async function recordRetentionOutcome(
           [volume.id],
         );
         const v = rows[0];
+        // and no other writer was active when the run started: a save
+        // whose upload was already in R2 (and so in the reported size)
+        // but not yet recorded would be counted again by its record
         const current =
           !!v &&
           v.state !== "deleting" &&
-          writer?.generation != null &&
+          !!writer &&
+          !writer.othersActive &&
+          writer.generation != null &&
           v.generation === writer.generation;
         const size = current ? (outcome.repository_bytes ?? null) : null;
         await client.query(

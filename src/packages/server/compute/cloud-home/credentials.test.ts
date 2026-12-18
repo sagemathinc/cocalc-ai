@@ -106,6 +106,34 @@ test("mint asks for read-write on both prefixes and logs without secrets", async
   expect(JSON.stringify(log.mock.calls)).not.toContain("SECRET");
 });
 
+test("the mint's signal reaches its request (a measurement's deadline cancels it)", async () => {
+  const fetch_impl = okFetch();
+  const controller = new AbortController();
+  await mintCloudVolumeCredentials({
+    ...base,
+    role: "home",
+    reason: "measure",
+    permission: "object-read-only",
+    fetch_impl: fetch_impl as any,
+    signal: controller.signal,
+    log: () => {},
+  });
+  expect(fetch_impl.mock.calls[0][1].signal).toBe(controller.signal);
+  // aborted: the mint fails, even if the response arrived
+  controller.abort(new Error("deadline"));
+  await expect(
+    mintCloudVolumeCredentials({
+      ...base,
+      role: "home",
+      reason: "measure",
+      permission: "object-read-only",
+      fetch_impl: okFetch() as any,
+      signal: controller.signal,
+      log: () => {},
+    }),
+  ).rejects.toThrow("deadline");
+});
+
 test("base volumes are read-only", async () => {
   const fetch_impl = okFetch();
   await mintCloudVolumeCredentials({

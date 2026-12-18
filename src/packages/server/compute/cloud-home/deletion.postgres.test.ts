@@ -954,11 +954,109 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
       async (existingRow) => {
         const home = await deleted("delete", existingRow);
         expect((await row(home.id)).kept_at).toBeNull();
-        expect(await meterDays(home.id)).toEqual(
-          existingRow ? [{ d: 0, max: 400, closing: 400, kept: false }] : [],
-        );
+        // the day deletion was requested is metered at the size then (also
+        // when nothing was metered before), not kept
+        expect(await meterDays(home.id)).toEqual([
+          { d: 0, max: 500, closing: 500, kept: false },
+        ]);
       },
     );
+
+    test("a volume kept before kept_at existed, deleted later: its kept days stay kept through the purge", async () => {
+      const owner = randomUUID();
+      const { vm_id, volumes } = await vmWithVolumes(owner);
+      const [home] = volumes;
+      await recordVmDeletion({
+        vm_id,
+        cloud_home: "keep",
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: "keep-legacy",
+      });
+      await vmDeleted(vm_id);
+      // as before kept_at: kept 3 days ago, a kept row 2 days ago
+      await pool.query(
+        "DELETE FROM compute_cloud_volume_storage_days WHERE volume_id=$1",
+        [home.id],
+      );
+      await pool.query(
+        `UPDATE compute_cloud_volumes
+            SET kept_at=NULL, detached_at=NOW() - interval '3 days',
+                stored_bytes=200
+          WHERE id=$1`,
+        [home.id],
+      );
+      await pool.query(
+        `INSERT INTO compute_cloud_volume_storage_days
+           (volume_id, day, max_bytes, closing_bytes, kept, updated_at)
+         VALUES ($1, (NOW() AT TIME ZONE 'UTC')::date - 2, 200, 200, true,
+                 NOW())`,
+        [home.id],
+      );
+      expect(
+        await deleteKeptCloudVolume({
+          id: home.id,
+          owner_account_id: owner,
+          idempotency_key: "del-legacy",
+        }),
+      ).toEqual({ found: true, shredded: true });
+      const bucket = new FakeBucket();
+      await cleanupDeletedCloudVolumes({ store: bucket.factory });
+      expect(await row(home.id)).toBeUndefined();
+      expect(await meterDays(home.id)).toEqual([
+        { d: -2, max: 200, closing: 200, kept: true },
+        { d: -1, max: 200, closing: 200, kept: true },
+        { d: 0, max: 200, closing: 200, kept: true },
+      ]);
+    });
+
+    test("Keep at size 0 still marks the day kept (no empty days are made)", async () => {
+      const owner = randomUUID();
+      const { vm_id, volumes } = await vmWithVolumes(owner);
+      const [home] = volumes;
+      // the day's peak was 110; it is empty now
+      await dayRow(home.id, 0, 110);
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET stored_bytes=0 WHERE id=$1",
+        [home.id],
+      );
+      await recordVmDeletion({
+        vm_id,
+        cloud_home: "keep",
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: "keep-zero",
+      });
+      await vmDeleted(vm_id);
+      expect(await meterDays(home.id)).toEqual([
+        { d: 0, max: 110, closing: 0, kept: true },
+      ]);
+    });
+
+    test("a volume never metered, deleted with its VM and purged before any rollover: its deletion day is metered", async () => {
+      const owner = randomUUID();
+      const { vm_id, volumes } = await vmWithVolumes(owner);
+      const [home] = volumes;
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET stored_bytes=110 WHERE id=$1",
+        [home.id],
+      );
+      await recordVmDeletion({
+        vm_id,
+        cloud_home: "delete",
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: "del-legacy-estimate",
+      });
+      await vmDeleted(vm_id);
+      const bucket = new FakeBucket();
+      await cleanupDeletedCloudVolumes({ store: bucket.factory });
+      expect(await row(home.id)).toBeUndefined();
+      // no history is invented: only the deletion day
+      expect(await meterDays(home.id)).toEqual([
+        { d: 0, max: 110, closing: 110, kept: false },
+      ]);
+    });
 
     test("the purge completes the ledger first: quiet days and pending events through the deletion day", async () => {
       const owner = randomUUID();

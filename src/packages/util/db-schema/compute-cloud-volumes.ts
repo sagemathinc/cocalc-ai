@@ -213,6 +213,10 @@ Table({
       pg_type: "BIGINT",
       desc: "Storage meter: bumped by every recorded change of the stored size (a save, a retention run, a measurement); a measurement is accepted only if it didn't change while the measurement listed R2.",
     },
+    measured_at: {
+      type: "timestamp",
+      desc: "Storage meter: when the volume's objects were last listed in R2 (measurements only; stored_bytes_at also moves with retention's size).",
+    },
     measure_next_at: {
       type: "timestamp",
       desc: "Storage meter: when this volume is measured next (once each UTC day; sooner after a measurement rejected because the volume changed; backing off after failures).",

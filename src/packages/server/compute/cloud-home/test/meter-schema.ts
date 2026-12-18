@@ -16,6 +16,7 @@ export const METER_TEST_DDL = `
     ADD COLUMN IF NOT EXISTS delete_requested_at timestamp,
     ADD COLUMN IF NOT EXISTS stored_bytes bigint,
     ADD COLUMN IF NOT EXISTS stored_bytes_at timestamp,
+    ADD COLUMN IF NOT EXISTS measured_at timestamp,
     ADD COLUMN IF NOT EXISTS pushed_bytes_since_measured bigint,
     ADD COLUMN IF NOT EXISTS meter_generation bigint,
     ADD COLUMN IF NOT EXISTS measure_next_at timestamp,

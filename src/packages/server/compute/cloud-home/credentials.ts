@@ -157,6 +157,7 @@ export async function mintCloudVolumeCredentials({
   ttl_seconds = CLOUD_HOME_CREDENTIAL_TTL_SECONDS,
   now = () => new Date(),
   fetch_impl,
+  signal,
   log = defaultLog,
   audit = defaultDurableAudit,
 }: {
@@ -170,6 +171,8 @@ export async function mintCloudVolumeCredentials({
   ttl_seconds?: number;
   now?: () => Date;
   fetch_impl?: typeof fetch;
+  /** cancels the mint (e.g. a measurement's deadline) */
+  signal?: AbortSignal;
   log?: AuditLog;
   audit?: DurableAudit;
 }): Promise<MintedCloudHomeCredentials> {
@@ -197,6 +200,7 @@ export async function mintCloudVolumeCredentials({
       ttl_seconds,
       permission,
       fetch_impl,
+      signal,
     });
   } catch (err) {
     // Cloudflare's error codes and messages: no secrets in them

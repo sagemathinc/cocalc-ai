@@ -32,6 +32,7 @@ import {
   cloudVolumePrefixes,
   mintCloudVolumeCredentials,
   retireCloudVolumeCredentials,
+  type MintedCloudHomeCredentials,
 } from "./credentials";
 import {
   inTransaction,
@@ -74,6 +75,32 @@ export type VolumeSizer = (
   opts: { deadline: number; signal: AbortSignal },
 ) => Promise<number>;
 
+/** `promise`, or a rejection as soon as `signal` aborts (for work that
+ * might not honor the signal itself). */
+export function untilAborted<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(signal.reason ?? new Error("aborted"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 /** List the volume's two prefixes in R2 and sum the object sizes. */
 export const sizeVolumeInR2: VolumeSizer = async (
   volume,
@@ -82,7 +109,25 @@ export const sizeVolumeInR2: VolumeSizer = async (
   const config = await getCloudHomeConfig();
   if (!config) throw new Error("cloud /home isn't configured");
   const vm_id = volume.vm_id ?? "";
-  const creds = await mintCloudVolumeCredentials({
+  const retire = (creds: MintedCloudHomeCredentials) =>
+    retireCloudVolumeCredentials({
+      credentials: creds,
+      parent_access_key_id: config.r2.parent_access_key_id,
+      bucket: volume.bucket,
+      volume_id: volume.id,
+      role: volume.role,
+      vm_id,
+      reason: "measure",
+      permission: "object-read-only",
+    }).catch((err) =>
+      logger.warn("measure credential not retired", {
+        volume_id: volume.id,
+        err: `${err}`.slice(0, 200),
+      }),
+    );
+  // the mint is cancelled by the deadline too (the request and its
+  // response); one that completes after it was abandoned is retired
+  const minting = mintCloudVolumeCredentials({
     r2: config.r2,
     bucket: volume.bucket,
     volume_id: volume.id,
@@ -93,7 +138,15 @@ export const sizeVolumeInR2: VolumeSizer = async (
     ttl_seconds: Math.ceil(
       (Math.max(0, deadline - Date.now()) + CLAIM_MARGIN_MS) / 1000,
     ),
+    signal,
   });
+  let creds: MintedCloudHomeCredentials;
+  try {
+    creds = await untilAborted(minting, signal);
+  } catch (err) {
+    void minting.then(retire, () => {});
+    throw err;
+  }
   const auth: R2ObjectStoreAuth = {
     endpoint: `https://${config.r2.account_id}.r2.cloudflarestorage.com`,
     accessKey: creds.access_key_id,
@@ -122,25 +175,11 @@ export const sizeVolumeInR2: VolumeSizer = async (
     }
     return total;
   } finally {
-    await retireCloudVolumeCredentials({
-      credentials: creds,
-      parent_access_key_id: config.r2.parent_access_key_id,
-      bucket: volume.bucket,
-      volume_id: volume.id,
-      role: volume.role,
-      vm_id,
-      reason: "measure",
-      permission: "object-read-only",
-    }).catch((err) =>
-      logger.warn("measure credential not retired", {
-        volume_id: volume.id,
-        err: `${err}`.slice(0, 200),
-      }),
-    );
+    await retire(creds);
   }
 };
 
-interface Claim extends MeasuredVolume {
+export interface Claim extends MeasuredVolume {
   claim: string;
   generation: string;
   failures: number;
@@ -148,7 +187,7 @@ interface Claim extends MeasuredVolume {
 
 /** Claim volumes due for a measurement: live, not claimed by a live claim,
  * no save or retention run registered. Most overdue first. */
-async function claimDue(
+export async function claimDue(
   limit: number,
   claimMs: number,
   exclude: string[] = [],
@@ -188,23 +227,20 @@ export type MeasureResult =
 async function accept(c: Claim, bytes: number): Promise<MeasureResult> {
   return await inTransaction(async (client) => {
     const { rows } = await client.query(
-      `SELECT state, measure_claim, measure_claimed_until > NOW() AS claim_live,
+      `SELECT state, measure_claim,
               COALESCE(meter_generation, 0)::text AS generation,
               ${VOLUME_ESTIMATE_SQL} AS estimate,
               EXISTS (SELECT 1 FROM compute_cloud_volume_meter_writers w
-                       WHERE w.volume_id=v.id AND w.until > NOW()) AS writing
+                       WHERE w.volume_id=v.id
+                         AND w.until > clock_timestamp()) AS writing
          FROM compute_cloud_volumes v WHERE id=$1 FOR UPDATE`,
       [c.id],
     );
     const v = rows[0];
-    // deleted, being deleted, another worker's claim now, or our claim
-    // expired (another worker may be measuring): not ours
-    if (
-      !v ||
-      v.state === "deleting" ||
-      v.measure_claim !== c.claim ||
-      !v.claim_live
-    ) {
+    // deleted, being deleted, or another worker's claim now: not ours
+    // (whether our claim is still unexpired is checked by the wall clock
+    // below, after the lock was obtained)
+    if (!v || v.state === "deleting" || v.measure_claim !== c.claim) {
       return { id: c.id, outcome: "lost" as const };
     }
     if (v.generation !== c.generation || v.writing) {
@@ -217,10 +253,12 @@ async function accept(c: Claim, bytes: number): Promise<MeasureResult> {
       );
       return { id: c.id, outcome: "changed" as const };
     }
-    // next: once in the next UTC day, at a time of day spread by volume
-    await client.query(
+    // next: once in the next UTC day, at a time of day spread by volume.
+    // Only if our claim is unexpired now (wall clock, not the transaction's
+    // start): otherwise another worker may already be measuring.
+    const { rowCount } = await client.query(
       `UPDATE compute_cloud_volumes
-          SET stored_bytes=$2, stored_bytes_at=NOW(),
+          SET stored_bytes=$2, stored_bytes_at=NOW(), measured_at=NOW(),
               pushed_bytes_since_measured=0,
               meter_generation=COALESCE(meter_generation, 0) + 1,
               measure_claim=NULL, measure_claimed_until=NULL,
@@ -229,9 +267,11 @@ async function accept(c: Claim, bytes: number): Promise<MeasureResult> {
                 + interval '1 day'
                 + (('x' || substr(md5(id::text), 1, 6))::bit(24)::int
                    % 43200) * interval '1 second'
-        WHERE id=$1`,
-      [c.id, bytes],
+        WHERE id=$1 AND measure_claim=$3
+          AND measure_claimed_until > clock_timestamp()`,
+      [c.id, bytes, c.claim],
     );
+    if (!rowCount) return { id: c.id, outcome: "lost" as const };
     await recordMeterEvent(client, c.id, {
       before: Number(v.estimate),
       after: bytes,
@@ -239,6 +279,16 @@ async function accept(c: Claim, bytes: number): Promise<MeasureResult> {
     });
     return { id: c.id, outcome: "measured" as const, bytes };
   });
+}
+
+/** Give back a claim that won't be used (no failure, still due). */
+async function releaseClaim(c: Claim): Promise<void> {
+  await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET measure_claim=NULL, measure_claimed_until=NULL
+      WHERE id=$1 AND measure_claim=$2`,
+    [c.id, c.claim],
+  );
 }
 
 async function recordFailure(c: Claim, err: unknown): Promise<void> {
@@ -270,10 +320,13 @@ async function measureOne(
     listingMs,
   );
   try {
-    const bytes = await sizer(c, {
-      deadline: Date.now() + listingMs,
-      signal: controller.signal,
-    });
+    const bytes = await untilAborted(
+      sizer(c, {
+        deadline: Date.now() + listingMs,
+        signal: controller.signal,
+      }),
+      controller.signal,
+    );
     clearTimeout(timer);
     return await accept(c, bytes);
   } catch (err) {
@@ -301,8 +354,11 @@ export async function measureCloudVolumeStorage({
   budgetMs = STORAGE_PASS_BUDGET_MS,
   deadlineMs = STORAGE_LISTING_DEADLINE_MS,
   minListingMs = 10_000,
+  claim = claimDue,
 }: {
   sizer?: VolumeSizer;
+  /** (replaceable in tests) */
+  claim?: typeof claimDue;
   budgetMs?: number;
   deadlineMs?: number;
   /** no new claim with less than this left of the budget */
@@ -314,11 +370,21 @@ export async function measureCloudVolumeStorage({
   // for the next pass)
   const tried: string[] = [];
   for (;;) {
-    const listingMs = Math.min(deadlineMs, end - Date.now());
-    if (listingMs < Math.min(minListingMs, deadlineMs)) break;
-    const [c] = await claimDue(1, listingMs + CLAIM_MARGIN_MS, tried);
+    const minimum = Math.min(minListingMs, deadlineMs);
+    if (end - Date.now() < minimum) break;
+    const [c] = await claim(
+      1,
+      Math.min(deadlineMs, end - Date.now()) + CLAIM_MARGIN_MS,
+      tried,
+    );
     if (!c) break;
     tried.push(c.id);
+    // the time left after claiming (the claim itself may have been slow)
+    const listingMs = Math.min(deadlineMs, end - Date.now());
+    if (listingMs < minimum) {
+      await releaseClaim(c);
+      break;
+    }
     results.push(await measureOne(c, sizer, listingMs));
   }
   return results;

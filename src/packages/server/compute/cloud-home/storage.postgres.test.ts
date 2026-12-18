@@ -41,6 +41,7 @@ import {
   storageMeterStatus,
 } from "./meter";
 import {
+  claimDue,
   measureCloudVolumeStorage,
   runStorageMeter,
   type MeasuredVolume,
@@ -645,6 +646,64 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
         }),
       ).toEqual([]);
       expect((await row(v.id)).measure_claim).toBeNull();
+    });
+  });
+
+  describe("review round 3", () => {
+    test("a claim that took too long is given back unused (no listing past the budget)", async () => {
+      const v = await volume({ stored_bytes: 1 });
+      await onlyDue(v.id);
+      let listed = 0;
+      const results = await measureCloudVolumeStorage({
+        budgetMs: 500,
+        minListingMs: 300,
+        // the claim itself takes 400 ms: 100 ms left, under the minimum
+        claim: async (...args) => {
+          const claims = await claimDue(...args);
+          await new Promise((r) => setTimeout(r, 400));
+          return claims;
+        },
+        sizer: async () => {
+          listed += 1;
+          return 1;
+        },
+      });
+      expect(results).toEqual([]);
+      expect(listed).toBe(0);
+      const r = await row(v.id);
+      expect(r.measure_claim).toBeNull();
+      expect(r.measure_failures ?? 0).toBe(0);
+    });
+
+    test("a lease that expires while waiting for the volume's lock: the result is lost, nothing written", async () => {
+      const v = await volume({ stored_bytes: 100 });
+      await onlyDue(v.id);
+      const locker = await pool.connect();
+      try {
+        const results = await measureCloudVolumeStorage({
+          sizer: async () => {
+            // 300 ms of lease left; another transaction holds the row 600 ms
+            await pool.query(
+              `UPDATE compute_cloud_volumes
+                  SET measure_claimed_until=clock_timestamp() + interval '300 milliseconds'
+                WHERE id=$1`,
+              [v.id],
+            );
+            await locker.query("BEGIN");
+            await locker.query(
+              "SELECT 1 FROM compute_cloud_volumes WHERE id=$1 FOR UPDATE",
+              [v.id],
+            );
+            setTimeout(() => void locker.query("COMMIT"), 600);
+            return 333;
+          },
+        });
+        expect(results).toEqual([{ id: v.id, outcome: "lost" }]);
+      } finally {
+        locker.release();
+      }
+      expect(Number((await row(v.id)).stored_bytes)).toBe(100);
+      expect(await days(v.id)).toEqual([]);
     });
   });
 

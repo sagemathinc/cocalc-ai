@@ -194,6 +194,8 @@ export interface TemporaryR2CredentialsOptions {
   prefixes: string[];
   ttl_seconds: number;
   fetch_impl?: typeof fetch;
+  /** cancels the request and the reading of its response */
+  signal?: AbortSignal;
 }
 
 export async function createTemporaryR2ReadCredentials(
@@ -217,6 +219,7 @@ export async function createTemporaryR2Credentials({
   ttl_seconds,
   permission,
   fetch_impl = fetch,
+  signal,
 }: TemporaryR2CredentialsOptions & {
   permission: TemporaryR2Permission;
 }): Promise<TemporaryR2Credentials> {
@@ -241,9 +244,11 @@ export async function createTemporaryR2Credentials({
         ttlSeconds: ttl_seconds,
         prefixes: normalizedPrefixes,
       }),
+      signal,
     },
   );
   const body = (await response.json().catch(() => undefined)) as any;
+  signal?.throwIfAborted();
   const access_key_id = `${body?.result?.accessKeyId ?? ""}`.trim();
   const secret_access_key = `${body?.result?.secretAccessKey ?? ""}`.trim();
   const session_token = `${body?.result?.sessionToken ?? ""}`.trim();

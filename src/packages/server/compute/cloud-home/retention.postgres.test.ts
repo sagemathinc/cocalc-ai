@@ -66,6 +66,13 @@ import {
 } from "./retention";
 import { ensureCloudVolume, getCloudVolumePassword } from "./volumes";
 import { METER_TEST_DDL } from "./test/meter-schema";
+import {
+  endMeterWriter,
+  inTransaction,
+  recordMeterEvent,
+  startMeterWriter,
+} from "./meter";
+import { measureCloudVolumeStorage } from "./storage";
 
 const FAKE_SB_CLOUD = `#!/bin/sh
 d=$(dirname "$0")
@@ -521,6 +528,67 @@ describePostgres(
       r = await row(w.id);
       expect(r.stored_bytes).toBeNull();
       expect(await days(w.id)).toBe(0);
+    });
+
+    test("the storage meter: a save in flight when the run starts (its upload already in R2) isn't counted twice, also after a measurement", async () => {
+      const day = async (id: string) =>
+        (
+          await pool.query(
+            `SELECT max_bytes::int AS max, closing_bytes::int AS closing
+               FROM compute_cloud_volume_storage_days
+              WHERE volume_id=$1 AND day=(NOW() AT TIME ZONE 'UTC')::date`,
+            [id],
+          )
+        ).rows[0];
+      // the first save is recorded: 6789
+      const v = await readyVolume();
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET pushed_bytes_since_measured=6789 WHERE id=$1",
+        [v.id],
+      );
+      // the second save has uploaded its 6789 and waits for the hub's HEAD
+      // check: registered, not recorded
+      const push = await startMeterWriter(v.id, "push", 60_000);
+      await runCloudVolumeRetention({
+        ...deps(),
+        runner: async (opts) => ({
+          exit_code: 0,
+          // R2 already holds both saves
+          stdout:
+            opts.env.SBCLOUD_NAME === v.id
+              ? '{"repository_bytes": 13578}'
+              : '{"repository_bytes": 1}',
+        }),
+      });
+      // the size isn't used: the in-flight save's bytes are in it
+      let r = await row(v.id);
+      expect(r.stored_bytes).toBeNull();
+      expect(Number(r.pushed_bytes_since_measured)).toBe(6789);
+      // now the second save is recorded (as recordCloudVolumePush does)
+      await inTransaction(async (client) => {
+        await client.query(
+          `UPDATE compute_cloud_volumes
+              SET pushed_bytes_since_measured=pushed_bytes_since_measured + 6789,
+                  meter_generation=meter_generation + 1
+            WHERE id=$1`,
+          [v.id],
+        );
+        await recordMeterEvent(client, v.id, { before: 6789, after: 13578 });
+      });
+      await endMeterWriter(v.id, push);
+      // and the next measurement finds the same 13578: no inflated peak
+      await pool.query(
+        `UPDATE compute_cloud_volumes
+            SET measure_next_at=CASE WHEN id=$1 THEN NULL
+                                     ELSE NOW() + interval '1 day' END`,
+        [v.id],
+      );
+      expect(
+        await measureCloudVolumeStorage({ sizer: async () => 13578 }),
+      ).toEqual([{ id: v.id, outcome: "measured", bytes: 13578 }]);
+      r = await row(v.id);
+      expect(Number(r.stored_bytes)).toBe(13578);
+      expect(await day(v.id)).toEqual({ max: 13578, closing: 13578 });
     });
 
     test("exit 3 (HEAD moved) and lease-held are retried within the hour", async () => {
