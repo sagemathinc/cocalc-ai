@@ -53,7 +53,7 @@ jest.mock("@cocalc/backend/logger", () => ({
 jest.mock("./config", () => ({
   getCloudHomeConfig: async () => ({
     r2: { account_id: "acct", api_token: "t", parent_access_key_id: "p" },
-    bucket: "vm-home",
+    bucketPrefix: "site",
   }),
 }));
 
@@ -132,7 +132,7 @@ describePostgres(
       await pool.query(`
       CREATE TABLE compute_cloud_volumes(
         id uuid PRIMARY KEY, vm_id uuid, owner_account_id uuid,
-        owning_bay_id varchar(64), role varchar(16), bucket text,
+        owning_bay_id varchar(64), role varchar(16), bucket text, region varchar(16),
         password_encrypted text, state varchar(16), head_snapshot text,
         head_generation bigint, restored_instance text,
         last_restore_at timestamp, last_push_at timestamp,
@@ -202,7 +202,7 @@ describePostgres(
         owner_account_id: randomUUID(),
         owning_bay_id: "bay-0",
         role,
-        bucket: "vm-home",
+        placement: async () => ({ bucket: "vm-home", region: "enam" }),
         instance: `${vm_id}:g1`,
       });
     }

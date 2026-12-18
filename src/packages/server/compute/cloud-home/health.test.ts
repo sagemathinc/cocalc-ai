@@ -10,9 +10,33 @@
 import {
   assertNewCloudHomeVmAllowed,
   cloudHomeHealth,
+  NO_STORAGE_MESSAGE,
   RETENTION_GATE_MESSAGE,
   type CloudHomeHealthDeps,
 } from "./health";
+import type { VmHomeBucketStatus } from "./buckets";
+import { R2_REGIONS, type R2Region } from "@cocalc/util/consts/r2-regions";
+
+jest.mock("@cocalc/database/pool", () => ({
+  __esModule: true,
+  default: jest.fn(),
+}));
+
+/** every region's bucket verified, except as given */
+function bucketStatuses(
+  over: Partial<Record<R2Region, Partial<VmHomeBucketStatus> | null>> = {},
+): VmHomeBucketStatus[] {
+  return R2_REGIONS.filter((r) => over[r] !== null).map((region) => ({
+    region,
+    bucket: `site-vmhome-${region}`,
+    location: region,
+    location_verified: true,
+    config_ok: true,
+    problems: [],
+    checked_at: new Date("2026-12-18T00:00:00Z"),
+    ...over[region],
+  }));
+}
 
 jest.mock("@cocalc/backend/logger", () => {
   const logger = () => ({ info() {}, warn() {}, debug() {}, error() {} });
@@ -31,6 +55,8 @@ function deps(
     supports?: boolean;
     tmpfs?: boolean;
     unsandboxed?: boolean;
+    buckets?: VmHomeBucketStatus[];
+    scope?: { problems: string[] } | { error: string };
   } = {},
 ): Partial<CloudHomeHealthDeps> {
   return {
@@ -58,8 +84,88 @@ function deps(
     },
     supportsRetention: async () => opts.supports ?? true,
     secretsOnTmpfs: async () => opts.tmpfs ?? true,
+    bucketPrefix: async () => "site",
+    buckets: async () => opts.buckets ?? bucketStatuses(),
+    parentKeyScope: async () => opts.scope ?? { problems: [] },
   };
 }
+
+describe("the per-region buckets", () => {
+  test("each verified region is a line; all verified is healthy", async () => {
+    const h = await cloudHomeHealth(deps());
+    expect(h.level).toBe("healthy");
+    expect(h.details).toContain(
+      "Storage Western Europe (weur): site-vmhome-weur, location weur verified 2026-12-18T00:00:00.000Z.",
+    );
+  });
+
+  test("a bucket in the wrong location is critical, and not used", async () => {
+    const h = await cloudHomeHealth(
+      deps({
+        buckets: bucketStatuses({
+          oc: {
+            location: "apac",
+            location_verified: false,
+            problems: ["R2 reports location apac for site-vmhome-oc, not oc"],
+          },
+        }),
+      }),
+    );
+    expect(h.level).toBe("critical");
+    expect(h.summary).toMatch(/a bucket or the parent key isn't as required/);
+    expect(h.details.join("\n")).toMatch(
+      /Storage Oceania \(oc\): site-vmhome-oc NOT USABLE.*reports location apac/,
+    );
+    // the other regions still take new VMs
+    expect(h.newVmsAllowed).toBe(true);
+  });
+
+  test("a bucket not checked yet (or of an old prefix) is a warning", async () => {
+    const h = await cloudHomeHealth(
+      deps({
+        buckets: bucketStatuses({
+          eeur: null,
+          apac: { bucket: "old-vmhome-apac" },
+        }),
+      }),
+    );
+    expect(h.level).toBe("warning");
+    expect(h.details.join("\n")).toMatch(/site-vmhome-eeur not checked yet/);
+    expect(h.details.join("\n")).toMatch(/site-vmhome-apac not checked yet/);
+  });
+
+  test("the parent key's scope: verified, wrong (critical), or unreadable (warning)", async () => {
+    expect((await cloudHomeHealth(deps())).details).toContain(
+      "Parent key scope: exactly the cloud /home buckets, verified.",
+    );
+    const wide = await cloudHomeHealth(
+      deps({
+        scope: {
+          problems: ["the parent key is also allowed bucket site-backups-wnam"],
+        },
+      }),
+    );
+    expect(wide.level).toBe("critical");
+    expect(wide.details.join("\n")).toMatch(
+      /Parent key scope is wrong.*site-backups-wnam/,
+    );
+    const unread = await cloudHomeHealth(
+      deps({ scope: { error: "can't read the parent key's scope (403)" } }),
+    );
+    expect(unread.level).toBe("warning");
+    expect(unread.details.join("\n")).toMatch(/Parent key scope not verified/);
+  });
+
+  test("no verified region: new VMs are refused", async () => {
+    const d = deps({ buckets: [] });
+    const h = await cloudHomeHealth(d);
+    expect(h.newVmsAllowed).toBe(false);
+    expect(h.refusal).toBe(NO_STORAGE_MESSAGE);
+    await expect(assertNewCloudHomeVmAllowed(d)).rejects.toThrow(
+      NO_STORAGE_MESSAGE,
+    );
+  });
+});
 
 test("ready: healthy, new VMs allowed", async () => {
   const h = await cloudHomeHealth(deps());

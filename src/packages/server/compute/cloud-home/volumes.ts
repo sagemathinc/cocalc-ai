@@ -40,13 +40,24 @@ import { sanitizeSbCloudText, type CloudVolumeRole } from "./sb-cloud";
  * (deletion.ts) */
 export type CloudVolumeRowState = "new" | "ready" | "error" | "deleting";
 
+/** Where a new cloud volume is stored. */
+export interface CloudVolumePlacement {
+  bucket: string;
+  region: string;
+}
+
 export interface CloudVolume {
   id: string;
   vm_id: string | null;
   owner_account_id: string;
   owning_bay_id: string;
   role: CloudVolumeRole;
+  /** the bucket recorded when the volume was created: every start, save,
+   * restore and delete uses this, never the current settings */
   bucket: string;
+  /** its R2 region, fixed at creation (null: from before per-region
+   * buckets) */
+  region: string | null;
   state: CloudVolumeRowState;
   head_snapshot: string | null;
   head_generation: number | null;
@@ -86,7 +97,7 @@ export interface CloudVolume {
 /** Why a final save waits for the owner. */
 export type CloudHomeStopBlock = "stale" | "repair" | "unsaved" | "budget";
 
-const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket, state,
+const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket, region, state,
   head_snapshot, head_generation, restored_instance, last_restore_at,
   last_push_at, last_push_bytes, last_push_ms, last_push_error_at, error,
   last_restored_instance, released_instance, restore_failed_instance,
@@ -192,14 +203,17 @@ export async function ensureCloudVolume({
   owner_account_id,
   owning_bay_id,
   role,
-  bucket,
+  placement,
   instance,
 }: {
   vm_id: string;
   owner_account_id: string;
   owning_bay_id: string;
   role: CloudVolumeRole;
-  bucket: string;
+  /** where a NEW volume goes (its region's verified bucket); asked only
+   * when the volume doesn't exist yet: an existing volume keeps the bucket
+   * recorded on its row */
+  placement: () => Promise<CloudVolumePlacement>;
   /** the VM instance restoring it: `<vm id>:g<generation>` */
   instance: string;
 }): Promise<CloudVolume> {
@@ -207,6 +221,7 @@ export async function ensureCloudVolume({
   const { generation } = requireInstance(instance);
   const existing = await getVmCloudVolume(vm_id, role);
   if (existing) return existing;
+  const { bucket, region } = await placement();
   const id = randomUUID();
   const password_encrypted = await encryptSecretStorageValue(
     cloudVolumePasswordAad({ id, role, owning_bay_id }),
@@ -247,9 +262,9 @@ export async function ensureCloudVolume({
     // A concurrent first call keeps whichever row was stored first.
     await client.query(
       `INSERT INTO compute_cloud_volumes
-         (id, vm_id, owner_account_id, owning_bay_id, role, bucket,
+         (id, vm_id, owner_account_id, owning_bay_id, role, bucket, region,
           password_encrypted, state, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'new', NOW(), NOW())
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'new', NOW(), NOW())
        ON CONFLICT (vm_id, role) DO NOTHING`,
       [
         id,
@@ -258,6 +273,7 @@ export async function ensureCloudVolume({
         owning_bay_id,
         role,
         bucket,
+        region,
         password_encrypted,
       ],
     );

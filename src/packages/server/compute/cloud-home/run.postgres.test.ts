@@ -60,7 +60,7 @@ jest.mock("./hub-head", () => ({
 jest.mock("./config", () => ({
   getCloudHomeConfig: async () => ({
     r2: { account_id: "acct", api_token: "t", parent_access_key_id: "p" },
-    bucket: "vm-home",
+    bucketPrefix: "site",
   }),
 }));
 // the test's stand-in sb-cloud binary ("#!/bin/sh\n", below) is the pinned one
@@ -287,7 +287,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     await pool.query(`
       CREATE TABLE compute_cloud_volumes(
         id uuid PRIMARY KEY, vm_id uuid, owner_account_id uuid,
-        owning_bay_id varchar(64), role varchar(16), bucket text,
+        owning_bay_id varchar(64), role varchar(16), bucket text, region varchar(16),
         password_encrypted text, state varchar(16), head_snapshot text,
         head_generation bigint, restored_instance text,
         last_restore_at timestamp, last_push_at timestamp,
@@ -303,6 +303,16 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         pushed_bytes_since_measured bigint, save_request_seq bigint,
         save_done_seq bigint, save_done_ok boolean);
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
+      CREATE TABLE compute_cloud_home_buckets(region varchar(16) PRIMARY KEY,
+        bucket text, location text, location_verified boolean,
+        config_ok boolean, problems jsonb, checked_at timestamp,
+        verified_at timestamp);
+      -- enam and weur verified; wnam's location isn't the one requested
+      INSERT INTO compute_cloud_home_buckets VALUES
+        ('enam', 'site-vmhome-enam', 'enam', true, true, '[]', NOW(), NOW()),
+        ('weur', 'site-vmhome-weur', 'weur', true, true, '[]', NOW(), NOW()),
+        ('wnam', 'site-vmhome-wnam', 'enam', false, true,
+         '["R2 reports location enam"]', NOW(), NULL);
       CREATE TABLE compute_vms(id uuid PRIMARY KEY,
         instance_generation bigint, deleted_at timestamp,
         desired_state text DEFAULT 'running', metadata jsonb DEFAULT '{}',
@@ -343,7 +353,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         instance,
       },
       r2: { account_id: "acct", api_token: "t", parent_access_key_id: "p" },
-      bucket: "vm-home",
+      placement: async () => ({ bucket: "vm-home", region: "enam" }),
       shell,
     };
     return ctx;
@@ -745,7 +755,13 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
 
     /** a VM at instance generation g, its instance ready (or not) */
     async function lifecycleVm(
-      opts: { g?: number; ready?: boolean; vm_id?: string } = {},
+      opts: {
+        g?: number;
+        ready?: boolean;
+        vm_id?: string;
+        region?: string;
+        metadata?: Record<string, unknown>;
+      } = {},
     ) {
       const vm_id = opts.vm_id ?? randomUUID();
       const g = opts.g ?? 1;
@@ -762,10 +778,83 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         owner_account_id: randomUUID(),
         owning_bay_id: "bay-0",
         instance_generation: g,
-        metadata: { cloud_home: true },
+        region: opts.region ?? "us-east1",
+        metadata: { cloud_home: true, ...opts.metadata },
         ready_at: null,
       };
     }
+
+    describe("where a new volume goes", () => {
+      const homeRow = async (vm_id: string) =>
+        (
+          await pool.query(
+            "SELECT bucket, region FROM compute_cloud_volumes WHERE vm_id=$1 AND role='home'",
+            [vm_id],
+          )
+        ).rows[0];
+
+      test("by default, the verified bucket of the region nearest the VM", async () => {
+        const vm = await lifecycleVm({ region: "US-KS-2" });
+        await startCloudHome(vm, target, new FakeVm());
+        expect(await homeRow(vm.id)).toEqual({
+          bucket: "site-vmhome-enam",
+          region: "enam",
+        });
+      });
+
+      test("the region chosen at creation overrides the default", async () => {
+        const vm = await lifecycleVm({
+          region: "us-central1",
+          metadata: { cloud_home_region: "weur" },
+        });
+        await startCloudHome(vm, target, new FakeVm());
+        expect(await homeRow(vm.id)).toEqual({
+          bucket: "site-vmhome-weur",
+          region: "weur",
+        });
+      });
+
+      test("a region whose bucket isn't verified gets no volume", async () => {
+        const vm = await lifecycleVm({ region: "us-west1" }); // wnam
+        await expect(startCloudHome(vm, target, new FakeVm())).rejects.toThrow(
+          /Western North America.*isn't ready/,
+        );
+        expect(await homeRow(vm.id)).toBeUndefined();
+      });
+
+      test("an existing volume keeps its recorded bucket, whatever changes later", async () => {
+        const vm_id = randomUUID();
+        const first = await lifecycleVm({ vm_id, region: "us-east1" });
+        await startCloudHome(first, target, new FakeVm());
+        expect(await homeRow(vm_id)).toEqual({
+          bucket: "site-vmhome-enam",
+          region: "enam",
+        });
+        // the VM moves, its chosen region changes, and enam's bucket stops
+        // being usable: the next start still uses the recorded bucket
+        await pool.query(
+          "UPDATE compute_cloud_home_buckets SET config_ok=false WHERE region='enam'",
+        );
+        try {
+          const second = await lifecycleVm({
+            vm_id,
+            g: 2,
+            region: "europe-west4",
+            metadata: { cloud_home_region: "weur" },
+          });
+          const shell = new FakeVm();
+          await startCloudHome(second, target, shell);
+          expect(await homeRow(vm_id)).toEqual({
+            bucket: "site-vmhome-enam",
+            region: "enam",
+          });
+        } finally {
+          await pool.query(
+            "UPDATE compute_cloud_home_buckets SET config_ok=true WHERE region='enam'",
+          );
+        }
+      });
+    });
 
     /** a ready VM whose /home was restored (and saved once) by its server */
     async function restoredVm() {

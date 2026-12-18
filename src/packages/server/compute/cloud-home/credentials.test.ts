@@ -354,17 +354,17 @@ describe("cloud /home configuration", () => {
     r2_api_token: "admin-token",
     r2_access_key_id: "backup-key",
     managed_vm_home_r2_access_key_id: "vm-home-key",
-    managed_vm_home_r2_bucket: "vm-home",
+    r2_bucket_prefix: "site",
   };
 
-  test("uses the dedicated key id and bucket", () => {
+  test("uses the dedicated key id and the site's bucket prefix", () => {
     expect(cloudHomeConfigFromSettings(settings)).toEqual({
       r2: {
         account_id: "acct",
         api_token: "admin-token",
         parent_access_key_id: "vm-home-key",
       },
-      bucket: "vm-home",
+      bucketPrefix: "site",
     });
   });
 
@@ -373,7 +373,7 @@ describe("cloud /home configuration", () => {
       "r2_account_id",
       "r2_api_token",
       "managed_vm_home_r2_access_key_id",
-      "managed_vm_home_r2_bucket",
+      "r2_bucket_prefix",
     ]) {
       expect(
         cloudHomeConfigFromSettings({ ...settings, [name]: " " }),

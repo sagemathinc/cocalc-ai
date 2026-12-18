@@ -965,6 +965,7 @@ export const TABLE_OWNERSHIP = {
     [
       "cloud_catalog_cache",
       "cloud_pricing_cache",
+      "compute_cloud_home_buckets",
       "cloud_reconcile_state",
       "email_counter",
       "notification_email_outbox",

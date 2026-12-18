@@ -121,7 +121,7 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
     await pool.query(`
       CREATE TABLE compute_cloud_volumes(
         id uuid PRIMARY KEY, vm_id uuid, owner_account_id uuid,
-        owning_bay_id varchar(64), role varchar(16), bucket text,
+        owning_bay_id varchar(64), role varchar(16), bucket text, region varchar(16),
         password_encrypted text, state varchar(16), head_snapshot text,
         head_generation bigint, restored_instance text,
         last_restore_at timestamp, last_push_at timestamp,
@@ -184,7 +184,7 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
           owner_account_id: owner,
           owning_bay_id: "bay-0",
           role,
-          bucket: "vm-home",
+          placement: async () => ({ bucket: "vm-home", region: "enam" }),
           instance: `${vm_id}:g1`,
         }),
       );
@@ -457,7 +457,7 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
         owner_account_id: owner,
         owning_bay_id: "bay-0",
         role: "home",
-        bucket: "vm-home",
+        placement: async () => ({ bucket: "vm-home", region: "enam" }),
         instance: `${vm_id}:g1`,
       });
     const deleteHome = (vm_id: string, owner: string) =>

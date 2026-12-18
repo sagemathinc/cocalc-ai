@@ -62,7 +62,15 @@ Table({
       pg_type: "VARCHAR(16)",
       desc: "home (the VM user's home), ckpt (~/ckpt) or base (read-only course data).",
     },
-    bucket: { type: "string", desc: "R2 bucket holding the volume." },
+    bucket: {
+      type: "string",
+      desc: "R2 bucket holding the volume, recorded when the volume is created and used for every start, save, restore and delete (never re-derived from settings or the VM's region).",
+    },
+    region: {
+      type: "string",
+      pg_type: "VARCHAR(16)",
+      desc: "R2 region of the bucket (wnam, enam, weur, eeur, apac, oc), fixed when the volume is created. Null for volumes from before per-region buckets.",
+    },
     password_encrypted: {
       type: "string",
       desc: "The sb-cloud repository password, encrypted with the site keyring. NULL once the volume is being deleted (crypto-shredded: the repository can't be read any more).",

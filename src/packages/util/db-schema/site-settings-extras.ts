@@ -289,7 +289,6 @@ export type SiteSettingsExtrasKeys =
   | "r2_secret_access_key"
   | "r2_bucket_prefix"
   | "managed_vm_home_r2_access_key_id"
-  | "managed_vm_home_r2_bucket"
   | "managed_vm_home_sb_cloud_sha256"
   | "managed_vm_home_retention_enabled"
   | "managed_vm_home_max_volume_gb"
@@ -1660,17 +1659,6 @@ export const EXTRAS: SettingsExtras = {
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",
     order: 62,
-    show: cloudflare_self_mode,
-    hidden: true,
-  },
-  managed_vm_home_r2_bucket: {
-    name: "Managed VM /home: R2 Bucket",
-    desc: "R2 bucket for managed VM cloud /home volumes. It must have one Object Lock rule on the prefix lock/ with a 7-day age.",
-    default: "",
-    tags: ["Backups", "Cloudflare"],
-    group: "Backups & Storage",
-    subgroup: "Cloudflare R2",
-    order: 64,
     show: cloudflare_self_mode,
     hidden: true,
   },
