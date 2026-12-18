@@ -20,6 +20,7 @@
 // Each bay checks the buckets itself (they are site-wide: one Cloudflare
 // account) and keeps the result in compute_cloud_home_buckets, a cache.
 
+import { createHash, randomUUID } from "node:crypto";
 import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import {
@@ -153,6 +154,8 @@ export interface VmHomeBucketStatus {
   config_ok: boolean;
   problems: string[];
   checked_at: Date;
+  /** this check created the bucket (not stored) */
+  created?: boolean;
 }
 
 /** A bucket new volumes may be placed in. */
@@ -286,12 +289,14 @@ export async function ensureVmHomeBucket(
   let bucket = "";
   const problems: string[] = [];
   let location: string | undefined;
+  let created = false;
   try {
     bucket = vmHomeBucketName(prefix, region);
     let info = await api.getBucket(bucket);
     if (!info) {
       try {
         await api.createBucket(bucket, region);
+        created = true;
         logger.info("cloud /home bucket created", { bucket, region });
       } catch (err) {
         // (another bay may have created it meanwhile)
@@ -345,6 +350,7 @@ export async function ensureVmHomeBucket(
       !!bucket && problems.every((p) => p.startsWith("R2 reports location")),
     problems,
     checked_at: now(),
+    ...(created ? { created } : {}),
   };
 }
 
@@ -480,7 +486,11 @@ export async function refreshVmHomeBuckets(
       accountId: config.r2.account_id,
       apiToken: config.r2.api_token,
     });
+  const previous = await loadBucketStatuses();
   const statuses = await ensureVmHomeBuckets(api, config.bucketPrefix);
+  // the durable record first: an event that can't be written leaves the
+  // cache as it was, so the next check records it again
+  await recordBucketEvents(bucketEvents(previous, statuses));
   await saveBucketStatuses(statuses);
   for (const s of statuses) {
     if (!bucketUsable(s)) {
@@ -651,4 +661,120 @@ export function vmHomeBucketRegion(
   const p = `${prefix ?? ""}`.trim();
   if (!p) return undefined;
   return R2_REGIONS.find((r) => name === `${p}-vmhome-${r}`);
+}
+
+// --- the durable record ------------------------------------------------------
+//
+// The cache above is overwritten by every check. What establishes the location
+// promise is kept as append-only rows in compute_resource_events
+// (resource_kind 'cloud_home_bucket', kept >= 1 year like the volume events):
+// a bucket created by this bay, its first verification, and every change
+// between verified and not usable, with the region requested and the
+// location R2 reported. Names and fixed facts only.
+
+export type VmHomeBucketAuditAction =
+  | "cloud_home_bucket_created"
+  | "cloud_home_bucket_verified"
+  | "cloud_home_bucket_unusable";
+
+export interface VmHomeBucketEvent {
+  action: VmHomeBucketAuditAction;
+  status: VmHomeBucketStatus;
+  old_state: "verified" | "unusable" | "unchecked";
+  new_state: "verified" | "unusable" | "created";
+}
+
+/** The stable id of a bucket's audit rows (a UUID from its name). */
+export function bucketResourceId(bucket: string): string {
+  const h = createHash("sha256")
+    .update(`cloud_home_bucket:${bucket}`)
+    .digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-${((parseInt(h[16], 16) & 3) | 8).toString(16)}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+/** The events between two checks of the buckets: created; verified when
+ * not verified before (or before under another name); unusable when it was
+ * verified, or on its first check. */
+export function bucketEvents(
+  previous: readonly VmHomeBucketStatus[],
+  next: readonly VmHomeBucketStatus[],
+): VmHomeBucketEvent[] {
+  const events: VmHomeBucketEvent[] = [];
+  for (const status of next) {
+    if (!status.bucket) continue;
+    const before = previous.find(
+      (p) => p.region === status.region && p.bucket === status.bucket,
+    );
+    const was = before
+      ? bucketUsable(before)
+        ? "verified"
+        : "unusable"
+      : "unchecked";
+    const now = bucketUsable(status) ? "verified" : "unusable";
+    if (status.created) {
+      events.push({
+        action: "cloud_home_bucket_created",
+        status,
+        old_state: "unchecked",
+        new_state: "created",
+      });
+    }
+    if (now !== was) {
+      events.push({
+        action:
+          now === "verified"
+            ? "cloud_home_bucket_verified"
+            : "cloud_home_bucket_unusable",
+        status,
+        old_state: was,
+        new_state: now,
+      });
+    }
+  }
+  return events;
+}
+
+/** Append the events (throws if one can't be written). */
+export async function recordBucketEvents(
+  events: readonly VmHomeBucketEvent[],
+): Promise<void> {
+  if (events.length === 0) return;
+  const { getConfiguredBayId } = await import("@cocalc/server/bay-config");
+  const bay_id = getConfiguredBayId();
+  const pool = getPool();
+  for (const e of events) {
+    const s = e.status;
+    await pool.query(
+      `INSERT INTO compute_resource_events (
+         id, resource_kind, resource_id, owner_account_id, project_id,
+         actor_account_id, actor_kind, action, idempotency_key, old_state,
+         new_state, status, details, created_at)
+       VALUES ($1, 'cloud_home_bucket', $2::uuid, NULL, NULL, NULL, 'system',
+               $3, $4, $5, $6, $7, $8::jsonb, NOW())`,
+      [
+        randomUUID(),
+        bucketResourceId(s.bucket),
+        e.action,
+        `${e.action}:${bay_id}:${s.bucket}:${s.checked_at.toISOString()}`,
+        e.old_state,
+        e.new_state,
+        e.action === "cloud_home_bucket_unusable" ? "failure" : "success",
+        JSON.stringify({
+          bucket: s.bucket,
+          region_requested: s.region,
+          location_reported: s.location ?? null,
+          location_verified: s.location_verified,
+          config_ok: s.config_ok,
+          problems: s.problems.join("; ").slice(0, 500) || null,
+          checked_at: s.checked_at.toISOString(),
+          bay_id,
+        }),
+      ],
+    );
+    logger.info("cloud /home bucket event", {
+      action: e.action,
+      bucket: s.bucket,
+      region: s.region,
+    });
+  }
 }
