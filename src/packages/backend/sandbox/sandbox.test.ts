@@ -1,4 +1,5 @@
 import {
+  isSameOrWithin,
   relativePathWithin,
   SandboxedFilesystem,
 } from "@cocalc/backend/sandbox";
@@ -118,6 +119,15 @@ describe("sandbox path containment", () => {
     expect(
       relativePathWithin("D:\\Users\\user\\CoCalc\\a.md", base, path.win32),
     ).toBeUndefined();
+  });
+
+  it("isSameOrWithin compares by segments, including a root base", () => {
+    expect(isSameOrWithin("/x/y", "/")).toBe(true);
+    expect(isSameOrWithin("/", "/")).toBe(true);
+    expect(isSameOrWithin("/a/b", "/a")).toBe(true);
+    expect(isSameOrWithin("/a", "/a")).toBe(true);
+    expect(isSameOrWithin("/ab", "/a")).toBe(false);
+    expect(isSameOrWithin("/a", "/a/b")).toBe(false);
   });
 });
 
@@ -2460,6 +2470,11 @@ describeIfLinux(
         code: "ERR_FS_CP_EINVAL",
       });
       await expect(fs.cp(["f/src"], "f/src", opts)).rejects.toMatchObject({
+        code: "ERR_FS_CP_EINVAL",
+      });
+      // a two-level destination inside the source: nothing is created,
+      // not even the intermediate parent directory
+      await expect(fs.cp("f/src", "f/src/a/b", opts)).rejects.toMatchObject({
         code: "ERR_FS_CP_EINVAL",
       });
       expect((await readdir(join(root, "f/src"))).sort()).toEqual(["a.txt"]);

@@ -431,6 +431,29 @@ async function realpathOfPossiblyMissing(p: string): Promise<string> {
   }
 }
 
+// True if `candidate` is `base` or inside it. Compares by path segments
+// (relativePathWithin), so a base of "/" is handled.
+export function isSameOrWithin(candidate: string, base: string): boolean {
+  return relativePathWithin(candidate, base) !== undefined;
+}
+
+async function assertNotCopyIntoSelf(
+  srcAbs: string,
+  destAbs: string,
+  destInput: string,
+): Promise<void> {
+  const srcReal = await realpath(srcAbs);
+  const destReal = await realpathOfPossiblyMissing(destAbs);
+  if (isSameOrWithin(destReal, srcReal)) {
+    const e: NodeJS.ErrnoException = new Error(
+      `SystemError [ERR_FS_CP_EINVAL]: cannot copy ${srcAbs} to a subdirectory of self ${destAbs}`,
+    );
+    e.code = "ERR_FS_CP_EINVAL";
+    e.path = destInput;
+    throw e;
+  }
+}
+
 // If you add any methods below that are NOT for the public api
 // be sure to exclude them here!
 const INTERNAL_METHODS = new Set([
@@ -2173,6 +2196,9 @@ export class SandboxedFilesystem {
   // create, so an entry that exists when it is created is never replaced.
   // (This is per entry; it is not atomic against concurrent changes to the
   // destination tree.) Other cp options are not supported on this path.
+  // New directories are created 0700 and get the source's mode after their
+  // children are copied, so a copy that fails partway can leave directories
+  // it created at 0700.
   private isDereferencedNoReplaceMerge = async (
     srcPath: string,
     options?: CopyOptions,
@@ -2194,6 +2220,11 @@ export class SandboxedFilesystem {
     destInput: string,
     opts: { errorOnExist: boolean; preserveTimestamps: boolean },
   ): Promise<void> => {
+    // Check before creating anything, including the parent directories:
+    // cp("d", "d/a/b") must not create d/a inside the source.
+    if ((await stat(srcAbs)).isDirectory()) {
+      await assertNotCopyIntoSelf(srcAbs, destAbs, destInput);
+    }
     // like node's cp, create the destination's parent directories
     await mkdir(dirname(destAbs), { recursive: true });
     await this.cpMergeNoReplaceUnsafeWalk(
@@ -2223,18 +2254,10 @@ export class SandboxedFilesystem {
         throw e;
       }
       // Refuse to copy a directory into itself or one of its descendants
-      // (also via links), before creating anything: the walk would read its
-      // own output without bound, since each new directory is a new inode.
-      const srcReal = await realpath(srcAbs);
-      const destReal = await realpathOfPossiblyMissing(destAbs);
-      if (destReal == srcReal || destReal.startsWith(srcReal + "/")) {
-        const e: NodeJS.ErrnoException = new Error(
-          `SystemError [ERR_FS_CP_EINVAL]: cannot copy ${srcAbs} to a subdirectory of self ${destAbs}`,
-        );
-        e.code = "ERR_FS_CP_EINVAL";
-        e.path = destInput;
-        throw e;
-      }
+      // (also via source links), before creating anything: the walk would
+      // read its own output without bound, since each new directory is a
+      // new inode.
+      await assertNotCopyIntoSelf(srcAbs, destAbs, destInput);
       let destStat;
       try {
         destStat = await lstat(destAbs);
@@ -2327,6 +2350,26 @@ export class SandboxedFilesystem {
   cp = async (src: string | string[], dest: string, options?: CopyOptions) => {
     const destInput = dest;
     const destPath = await this.resolveWritableSandboxPath(destInput);
+    const srcInput = typeof src == "string" ? [src] : src;
+    const v = await this.safeAbsPaths(srcInput);
+
+    if (this.unsafeMode && !options?.reflink) {
+      // A no-replace dereferenced merge into the source itself must fail
+      // before anything is created, including the containing directory
+      // created just below.
+      for (const srcPath of v) {
+        if (await this.isDereferencedNoReplaceMerge(srcPath, options)) {
+          const [targetAbs, targetInput] =
+            typeof src == "string"
+              ? [destPath, destInput]
+              : [
+                  join(destPath, basename(srcPath)),
+                  join(destInput, basename(srcPath)),
+                ];
+          await assertNotCopyIntoSelf(srcPath, targetAbs, targetInput);
+        }
+      }
+    }
 
     // ensure containing directory of destination exists -- node cp doesn't
     // do this but for cocalc this is very convenient and saves some network
@@ -2340,8 +2383,6 @@ export class SandboxedFilesystem {
       await this.mkdir(destInputDir, { recursive: true });
     }
 
-    const srcInput = typeof src == "string" ? [src] : src;
-    const v = await this.safeAbsPaths(srcInput);
     if (!this.unsafeMode) {
       for (let i = 0; i < v.length; i++) {
         const source = srcInput[i];
