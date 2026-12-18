@@ -235,18 +235,12 @@ it("(control) other stops carry no price reason", async () => {
 // Stop first, never delete first (William, Dec 18 2026): each way CoCalc ends
 // a VM is a stop the owner is told about, with why and how to keep the VM.
 it.each([
-  [
-    "reconcile",
-    "lease-expired-stop:",
-    "lease_expired",
-    "deletion deadline passed",
-  ],
-  ["stop", "billing-stop:", "billing_unpaid", "Add credit, then start it"],
-  ["stop", "course-", "course_funding_ended", "switch it to your own payment"],
+  ["lease-expired-stop:", "lease_expired", "deletion deadline passed"],
+  ["billing-stop:", "billing_unpaid", "Add credit, then start it"],
 ])(
-  "a stop when CoCalc ends a VM (%s %s) tells the owner why and that the VM is kept",
-  async (action, prefix, reason, text) => {
-    const f = await fixture(action, "queued", prefix);
+  "a stop when CoCalc ends a VM (%s) tells the owner why, that it is stopping and kept",
+  async (prefix, reason, text) => {
+    const f = await fixture("stop", "queued", prefix);
     mockRemote = true;
     mockDeliver.mockImplementation(receiveComputeResourceNotice);
     await deliverComputeResourceNotices();
@@ -254,15 +248,71 @@ it.each([
       .map(([n]) => n)
       .filter((n) => n.resource_id === f.vm);
     expect(delivered).toHaveLength(1);
-    expect(delivered[0]).toMatchObject({ action: "stop", reason });
-    const rows = await notices(f.account);
-    expect(rows).toHaveLength(1);
-    expect(rows[0].payload_json.body_markdown).toContain(text);
-    expect(rows[0].payload_json.body_markdown).toContain(
-      "It is kept, not deleted.",
-    );
+    expect(delivered[0]).toMatchObject({
+      action: "stop",
+      phase: "requested",
+      reason,
+    });
+    const body = (await notices(f.account))[0].payload_json.body_markdown;
+    expect(body).toContain(text);
+    expect(body).toContain("CoCalc is stopping it");
+    expect(body).not.toContain("final save");
+    expect(body).toContain("It is kept, not deleted");
   },
 );
+
+async function makeCourseVm(vm: string, payer: string, ended: boolean) {
+  const stopAt = new Date(Date.now() + (ended ? -3_600_000 : 3_600_000));
+  await getPool().query(
+    `UPDATE compute_vms SET metadata=$2::jsonb WHERE id=$1`,
+    [
+      vm,
+      JSON.stringify({
+        billing: {
+          course_funding: {
+            binding: { stop_at: stopAt.toISOString(), payer_account_id: payer },
+          },
+        },
+      }),
+    ],
+  );
+}
+
+it("a course stop after its funding window: 'funding ended', to the student AND the instructor (payer)", async () => {
+  const payer = randomUUID();
+  await getPool().query(
+    "INSERT INTO accounts (account_id,home_bay_id) VALUES ($1,$2)",
+    [payer, getConfiguredBayId()],
+  );
+  const f = await fixture("stop", "queued");
+  await makeCourseVm(f.vm, payer, true);
+  mockRemote = true;
+  mockDeliver.mockImplementation(receiveComputeResourceNotice);
+  await deliverComputeResourceNotices();
+  const student = (await notices(f.account))[0].payload_json.body_markdown;
+  expect(student).toContain("ask your instructor to renew the course funding");
+  const instructor = await notices(payer);
+  expect(instructor).toHaveLength(1);
+  expect(instructor[0].payload_json.body_markdown).toContain(
+    "Its course funding ended",
+  );
+});
+
+it("(control) a course stop inside its funding window (an outage) never says 'funding ended'", async () => {
+  const payer = randomUUID();
+  const f = await fixture("stop", "queued");
+  await makeCourseVm(f.vm, payer, false);
+  mockRemote = true;
+  mockDeliver.mockImplementation(receiveComputeResourceNotice);
+  await deliverComputeResourceNotices();
+  const delivered = mockDeliver.mock.calls
+    .map(([n]) => n)
+    .filter((n) => n.resource_id === f.vm);
+  expect(delivered[0].reason).toBeUndefined();
+  expect(
+    (await notices(f.account))[0].payload_json.body_markdown,
+  ).not.toContain("funding ended");
+});
 
 it("(control) an ordinary reconcile is not a lifecycle notice", async () => {
   const f = await fixture("reconcile", "queued", "reconcile:");

@@ -11,7 +11,12 @@ import {
   claimComputeWork,
   enqueueComputeWork,
   enqueueComputeEmergencyStops,
+  clearComputeVmSystemEnd,
+  enqueueComputeWork,
   enqueueExpiredComputeVms,
+  isLegacySystemDeleteKey,
+  revertLegacySystemDeletion,
+  updateComputeVm,
   enqueueComputeReconciliation,
   finishComputeWork,
   heartbeatComputeWork,
@@ -911,13 +916,118 @@ describe("compute VM durable state", () => {
     );
     expect(work.rows).toEqual([
       {
-        action: "reconcile",
+        action: "stop",
         state: "queued",
         idempotency_key: expect.stringMatching(/^lease-expired-stop:/),
       },
     ]);
-    // once stopped, later sweeps leave it alone (kept, not re-queued)
+    // its stop work is queued: later sweeps add nothing
     expect(await enqueueExpiredComputeVms()).toBe(0);
+    const marked = await getPool().query(
+      "SELECT metadata->'system_end'->>'reason' AS reason FROM compute_vms WHERE id=$1",
+      [vm.id],
+    );
+    expect(marked.rows[0].reason).toBe("lease_expired");
+  });
+
+  it("an ordinary reconcile already in flight can't swallow the expiry stop (review W4)", async () => {
+    const vm = await insertComputeVm(
+      vmInput({ expires_at: new Date(Date.now() - 60_000) }),
+    );
+    await getPool().query(
+      "UPDATE compute_vms SET state='running', desired_state='running' WHERE id=$1",
+      [vm.id],
+    );
+    await enqueueComputeWork({
+      resource_id: vm.id,
+      action: "reconcile",
+      idempotency_key: "ordinary",
+    });
+    expect(await enqueueExpiredComputeVms()).toBe(1);
+    const work = await getPool().query(
+      "SELECT action FROM compute_resource_work WHERE resource_id=$1 ORDER BY action",
+      [vm.id],
+    );
+    expect(work.rows.map((r) => r.action)).toEqual(["reconcile", "stop"]);
+  });
+
+  it("an expiry stop that didn't finish (its work gone, the VM not stopped) is queued again, without a second notice key", async () => {
+    const vm = await insertComputeVm(
+      vmInput({ expires_at: new Date(Date.now() - 60_000) }),
+    );
+    await getPool().query(
+      "UPDATE compute_vms SET state='running', desired_state='running' WHERE id=$1",
+      [vm.id],
+    );
+    expect(await enqueueExpiredComputeVms()).toBe(1);
+    // the stop work finished without stopping (e.g. superseded), or was lost
+    await getPool().query(
+      "UPDATE compute_resource_work SET state='done' WHERE resource_id=$1",
+      [vm.id],
+    );
+    expect(await enqueueExpiredComputeVms()).toBe(1);
+    const work = await getPool().query(
+      "SELECT idempotency_key FROM compute_resource_work WHERE resource_id=$1 ORDER BY created_at",
+      [vm.id],
+    );
+    expect(work.rows[1].idempotency_key).toMatch(/^lease-expired-stop-retry:/);
+    // stopped: nothing more
+    await getPool().query(
+      "UPDATE compute_vms SET state='stopped' WHERE id=$1",
+      [vm.id],
+    );
+    await getPool().query(
+      "UPDATE compute_resource_work SET state='done' WHERE resource_id=$1",
+      [vm.id],
+    );
+    expect(await enqueueExpiredComputeVms()).toBe(0);
+  });
+
+  it("the reason survives a metadata write, and is cleared only explicitly", async () => {
+    const vm = await insertComputeVm(
+      vmInput({ expires_at: new Date(Date.now() - 60_000) }),
+    );
+    await getPool().query(
+      "UPDATE compute_vms SET state='running', desired_state='running' WHERE id=$1",
+      [vm.id],
+    );
+    await enqueueExpiredComputeVms();
+    await updateComputeVm(vm.id, { metadata: { other: 1 } });
+    const r = async () =>
+      (
+        await getPool().query("SELECT metadata FROM compute_vms WHERE id=$1", [
+          vm.id,
+        ])
+      ).rows[0].metadata;
+    expect((await r()).system_end.reason).toBe("lease_expired");
+    expect((await r()).other).toBe(1);
+    await clearComputeVmSystemEnd(vm.id);
+    expect((await r()).system_end).toBeUndefined();
+  });
+
+  it("a legacy system deletion becomes a stop; an owner's deletion is never undone", async () => {
+    const sys = await insertComputeVm(vmInput());
+    await getPool().query(
+      "UPDATE compute_vms SET state='deleting', desired_state='deleted' WHERE id=$1",
+      [sys.id],
+    );
+    expect(await revertLegacySystemDeletion(sys.id)).toBe(true);
+    const a = await getPool().query(
+      "SELECT state, desired_state FROM compute_vms WHERE id=$1",
+      [sys.id],
+    );
+    expect(a.rows[0]).toEqual({ state: "stopping", desired_state: "stopped" });
+    const owner = await insertComputeVm(vmInput());
+    await getPool().query(
+      `UPDATE compute_vms SET state='deleting', desired_state='deleted',
+         metadata=jsonb_build_object('cloud_home_on_delete','delete') WHERE id=$1`,
+      [owner.id],
+    );
+    expect(await revertLegacySystemDeletion(owner.id)).toBe(false);
+    expect(isLegacySystemDeleteKey("expire:x")).toBe(true);
+    expect(isLegacySystemDeleteKey("billing-delete:x:y")).toBe(true);
+    expect(isLegacySystemDeleteKey("course-delete:x:e")).toBe(true);
+    expect(isLegacySystemDeleteKey("del-1")).toBe(false);
   });
 
   it("stopped expired VMs never fill a sweep: more than a batch of them, and a running one is still found", async () => {

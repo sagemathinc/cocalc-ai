@@ -25,6 +25,9 @@ export async function deliverComputeResourceNotices(): Promise<void> {
     resource_kind: "vm" | "volume";
     account_id: string;
     resource_name: string;
+    cloud_home: boolean;
+    course_ended: boolean | null;
+    course_payer: string | null;
     action: string;
     state: string;
     idempotency_key: string;
@@ -35,17 +38,21 @@ export async function deliverComputeResourceNotices(): Promise<void> {
     `SELECT w.id,w.resource_id,w.resource_kind,w.action,w.state,w.idempotency_key,w.created_at,w.updated_at,
     COALESCE(v.owner_account_id,d.owner_account_id) AS account_id,
     COALESCE(v.name,d.name,'') AS resource_name,
-    CASE WHEN w.action IN ('stop','reconcile') THEN v.stopped_at ELSE COALESCE(v.deleted_at,d.deleted_at) END AS completed_at
+    COALESCE(v.metadata->>'cloud_home','') = 'true' AS cloud_home,
+    CASE WHEN w.action='stop' THEN v.stopped_at ELSE COALESCE(v.deleted_at,d.deleted_at) END AS completed_at,
+    -- a course VM's stop is "funding ended" only once its funding window
+    -- closed (not a payer outage), and its payer (the instructor) is told too
+    (v.metadata#>>'{billing,course_funding,binding,stop_at}')::timestamptz <= w.created_at AS course_ended,
+    v.metadata#>>'{billing,course_funding,binding,payer_account_id}' AS course_payer
     FROM compute_resource_work w
     LEFT JOIN compute_vms v ON w.resource_kind='vm' AND v.id=w.resource_id
     LEFT JOIN compute_volumes d ON w.resource_kind='volume' AND d.id=w.resource_id
     WHERE COALESCE(v.owning_bay_id,d.owning_bay_id)=$1 AND w.id>$2
-      AND w.action IN ('stop','delete','delete_volume','reconcile')
-      AND (w.action <> 'reconcile' OR w.idempotency_key LIKE 'lease-expired-stop:%')
+      AND w.action IN ('stop','delete','delete_volume')
       AND (w.idempotency_key LIKE 'course-%' OR w.idempotency_key LIKE 'volume-funding-stop:%'
         OR (w.action='stop' AND w.idempotency_key LIKE 'spot-price-stop:%')
         OR (w.action='stop' AND w.idempotency_key LIKE 'billing-stop:%')
-        OR (w.action='reconcile' AND w.idempotency_key LIKE 'lease-expired-stop:%')
+        OR (w.action='stop' AND w.idempotency_key LIKE 'lease-expired-stop:%')
         OR COALESCE(v.metadata#>'{billing,course_funding}',d.metadata#>'{billing,course_funding}') IS NOT NULL)
       AND CASE WHEN w.state='done' THEN w.payload->>'funding_notice_completed' IS DISTINCT FROM 'true'
         ELSE w.payload->>'funding_notice_requested' IS DISTINCT FROM 'true' END
@@ -89,12 +96,10 @@ export async function deliverComputeResourceNotices(): Promise<void> {
         resource_id: row.resource_id,
         resource_kind: row.resource_kind,
         resource_name: row.resource_name.slice(0, 200),
-        action:
-          row.action === "stop" || row.action === "reconcile"
-            ? "stop"
-            : "delete",
+        action: row.action === "stop" ? "stop" : "delete",
         phase,
-        ...stopNoticeReason(row),
+        ...stopNoticeReason({ ...row, course_ended: !!row.course_ended }),
+        ...(row.cloud_home ? { cloud_home: true } : {}),
         observed_at: (phase === "completed"
           ? row.completed_at!
           : row.created_at
@@ -108,6 +113,20 @@ export async function deliverComputeResourceNotices(): Promise<void> {
           dest_bay: home,
           timeout: 5000,
         }).computeFundingReceiveResourceNotice(notice);
+      // a distinct payer (a course's instructor) is told too when CoCalc ends
+      // the VM (its own notice id, so each is delivered once)
+      if (
+        notice.reason &&
+        notice.reason !== "spot_price_above_max" &&
+        row.course_payer &&
+        row.course_payer !== row.account_id
+      ) {
+        await sendComputeResourceNotice({
+          ...notice,
+          id: uuidv5(`${notice.id}:payer:${row.course_payer}`, uuidv5.URL),
+          account_id: row.course_payer,
+        });
+      }
       await getPool().query(
         `UPDATE compute_resource_work SET payload=COALESCE(payload,'{}') || $2::jsonb WHERE id=$1`,
         [row.id, JSON.stringify({ [`funding_notice_${phase}`]: true })],
@@ -122,15 +141,17 @@ export async function deliverComputeResourceNotices(): Promise<void> {
 export function stopNoticeReason(row: {
   action: string;
   idempotency_key: string;
+  course_ended?: boolean;
 }): { reason?: ComputeResourceNotice["reason"] } {
   const key = row.idempotency_key;
-  if (row.action === "stop" && key.startsWith("spot-price-stop:"))
+  if (row.action !== "stop") return {};
+  if (key.startsWith("spot-price-stop:"))
     return { reason: "spot_price_above_max" };
-  if (row.action === "reconcile" && key.startsWith("lease-expired-stop:"))
-    return { reason: "lease_expired" };
-  if (row.action === "stop" && key.startsWith("billing-stop:"))
-    return { reason: "billing_unpaid" };
-  if (row.action === "stop" && key.startsWith("course-stop:"))
+  if (key.startsWith("lease-expired-stop:")) return { reason: "lease_expired" };
+  if (key.startsWith("billing-stop:")) return { reason: "billing_unpaid" };
+  // (a course stop from a payer outage or a failed check is not "funding
+  //  ended": it gets the generic stop text)
+  if (key.startsWith("course-stop:") && row.course_ended)
     return { reason: "course_funding_ended" };
   return {};
 }

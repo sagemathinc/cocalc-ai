@@ -454,7 +454,7 @@ it("recovers an existing lost reservation after cancellation without minting ano
   ).toBe("0.0000000000");
 });
 
-it("enqueues expiry from local state, refuses uncertain attachment deletion, then detaches a confirmed stopped VM without deleting its boot disk", async () => {
+it("past its storage deadline, a course volume is kept: no deletion is queued (stop first, never delete first)", async () => {
   const f = await fixture();
   await work(f.id, "provision_volume");
   const volume = (await getComputeVolumeById(f.id))!;
@@ -466,7 +466,33 @@ it("enqueues expiry from local state, refuses uncertain attachment deletion, the
     [f.id, JSON.stringify(binding)],
   );
   await enqueueCourseVolumeDeadlines();
-  expect((await getComputeVolumeById(f.id))!.desired_state).toBe("deleted");
+  const kept = (await getComputeVolumeById(f.id))!;
+  expect(kept.desired_state).not.toBe("deleted");
+  expect(kept.deleted_at).toBeFalsy();
+  const { rows } = await getPool().query(
+    "SELECT 1 FROM compute_resource_work WHERE resource_id=$1 AND action='delete_volume'",
+    [f.id],
+  );
+  expect(rows).toEqual([]);
+});
+
+it("an explicit volume deletion refuses uncertain attachment deletion, then detaches a confirmed stopped VM without deleting its boot disk", async () => {
+  const f = await fixture();
+  await work(f.id, "provision_volume");
+  const volume = (await getComputeVolumeById(f.id))!;
+  const binding = courseVolumeBinding(volume);
+  binding.stop_at = new Date(Date.now() - 1000).toISOString();
+  binding.storage_delete_at = new Date(Date.now() - 500).toISOString();
+  await getPool().query(
+    "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,binding}',$2::jsonb) WHERE id=$1",
+    [f.id, JSON.stringify(binding)],
+  );
+  await enqueueCourseVolumeDeadlines();
+  // (the owner deletes it explicitly)
+  await getPool().query(
+    "UPDATE compute_volumes SET desired_state='deleted', state='deleting' WHERE id=$1",
+    [f.id],
+  );
   const vm = randomUUID();
   await getPool().query(
     "INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,home_volume_id,state,desired_state,stopped_at) VALUES ($1,$2,$3,$4,'stopped','stopped',NOW())",

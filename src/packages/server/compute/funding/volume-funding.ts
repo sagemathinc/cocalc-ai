@@ -437,24 +437,9 @@ export async function endCourseVolumeService(
       `volume-funding-stop:${volume.id}:${epoch}`,
     ],
   );
-  if (
-    new Date(volumeFundingDeadline(volume, "storage_delete_at")).valueOf() <=
-    Date.now()
-  )
-    await getPool().query(
-      `WITH expired AS (UPDATE compute_volumes SET desired_state='deleted',state='deleting',updated_at=NOW()
-      WHERE id=$1 AND owning_bay_id=$2 AND metadata#>>'{billing,course_funding,funding_epoch}'=$3 AND deleted_at IS NULL RETURNING id)
-      INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,not_before,created_at,updated_at)
-      SELECT $4,'volume',id,'delete_volume',$5,jsonb_build_object('funding_epoch',$3::text),'queued',0,NOW(),NOW(),NOW() FROM expired
-      WHERE NOT EXISTS (SELECT 1 FROM compute_resource_work WHERE resource_id=$1 AND action='delete_volume' AND state IN ('queued','in_progress'))`,
-      [
-        volume.id,
-        volume.owning_bay_id,
-        epoch,
-        randomUUID(),
-        `course-volume-delete:${volume.id}:${epoch}`,
-      ],
-    );
+  // Past its storage deadline the volume is KEPT (stop first, never delete
+  // first; William, Dec 18 2026): its VM was stopped above; deletion follows
+  // the cushion rule (Phase 2), never this deadline.
 }
 
 export async function enforceCourseVolumeFunding(

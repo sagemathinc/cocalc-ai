@@ -21,6 +21,8 @@ export interface ComputeResourceNotice {
   resource_name: string;
   action: "stop" | "delete";
   phase: "requested" | "completed";
+  /** the VM's /home is a cloud drive (its stop saves it first) */
+  cloud_home?: boolean;
   observed_at: string;
   /** Why CoCalc stopped it, when not the user or a schedule; or why a
    * requested stop can't finish (a cloud /home VM whose final save fails). */

@@ -32,6 +32,26 @@ const updateComputeVmProviderObservation = jest.fn(
     return vmRow;
   },
 );
+const enqueueExpired = jest.fn(async (_limit: number, id?: string) => {
+  if (
+    vmRow.id === id &&
+    vmRow.desired_state === "running" &&
+    vmRow.expires_at &&
+    vmRow.expires_at.valueOf() <= Date.now()
+  ) {
+    vmRow = {
+      ...vmRow,
+      desired_state: "stopped",
+      error: "lease expired",
+      metadata: {
+        ...(vmRow.metadata ?? {}),
+        system_end: { reason: "lease_expired" },
+      },
+    };
+    return 1;
+  }
+  return 0;
+});
 const inspectProviderComputeVm = jest.fn();
 const stopProviderComputeVm = jest.fn(async () => {
   throw new Error(STOP_REACHED);
@@ -77,6 +97,13 @@ jest.mock("./db", () => ({
     (updateComputeVmProviderObservation as any)(...a),
   appendComputeEvent: async () => undefined,
   enqueueComputeWork: async () => undefined,
+  // (the expiry sweep's locked step for one VM, against this mock)
+  enqueueExpiredComputeVms: (...a: any[]) => (enqueueExpired as any)(...a),
+  revertLegacySystemDeletion: async (id: string) => {
+    if (vmRow.id !== id || vmRow.desired_state !== "deleted") return false;
+    vmRow = { ...vmRow, desired_state: "stopped", state: "stopping" };
+    return true;
+  },
 }));
 jest.mock("./project-access", () => ({
   ...jest.requireActual("./project-access"),
@@ -160,6 +187,7 @@ beforeEach(() => {
   ]) {
     m.mockClear();
   }
+  enqueueExpired.mockClear();
 });
 
 describe("stopBeforeDelete", () => {
@@ -300,17 +328,29 @@ describe("a VM past its deletion deadline", () => {
       inspectProviderComputeVm.mockResolvedValue(running);
       await expect(work(action)).rejects.toThrow(STOP_REACHED);
       expect(stopProviderComputeVm).toHaveBeenCalledTimes(1);
-      expect(updateComputeVm).toHaveBeenCalledWith(vmRow.id, {
-        desired_state: "stopped",
-        error: "lease expired",
-      });
+      // the locked step that records the stop, its reason and its work
+      expect(enqueueExpired).toHaveBeenCalledWith(1, vmRow.id);
       for (const [, patch] of updateComputeVm.mock.calls as any[]) {
         expect(patch.desired_state).not.toBe("deleted");
         expect(patch.state).not.toBe("deleting");
       }
       expect(vmRow.desired_state).toBe("stopped");
+      expect(vmRow.metadata.system_end.reason).toBe("lease_expired");
     },
   );
+
+  it("an extension committed meanwhile wins: the start goes on, nothing is stopped", async () => {
+    vmRow = expired();
+    // (extended just before the locked step runs)
+    enqueueExpired.mockImplementationOnce(async () => {
+      vmRow = { ...vmRow, expires_at: new Date(Date.now() + 3_600_000) };
+      return 0;
+    });
+    inspectProviderComputeVm.mockResolvedValue(running);
+    await work("start").catch(() => undefined);
+    expect(stopProviderComputeVm).not.toHaveBeenCalled();
+    expect(vmRow.desired_state).toBe("running");
+  });
 
   it("(control) an explicit deletion still deletes", async () => {
     vmRow = gcpVm({
@@ -322,4 +362,47 @@ describe("a VM past its deletion deadline", () => {
       expect.objectContaining({ state: "deleting" }),
     );
   });
+});
+
+// Stop first: delete work deletes only a VM meant to be deleted, and a
+// deletion the system queued before the upgrade becomes a stop (review W4).
+describe("delete work", () => {
+  const deleteWork = (key: string) =>
+    handleComputeWork({
+      id: "work-2",
+      resource_kind: "vm",
+      resource_id: vmRow.id,
+      action: "delete",
+      idempotency_key: key,
+    } as any);
+
+  it("for a VM not meant to be deleted: ignored", async () => {
+    vmRow = gcpVm({ state: "running", desired_state: "running" });
+    await deleteWork("stale-delete");
+    expect(stopProviderComputeVm).not.toHaveBeenCalled();
+    for (const [, patch] of updateComputeVm.mock.calls as any[]) {
+      expect(patch.state).not.toBe("deleting");
+    }
+  });
+
+  it.each(["expire:x", "billing-delete:x:y", "course-delete:x:e"])(
+    "a legacy system deletion (%s) becomes a stop: the VM is kept",
+    async (key) => {
+      vmRow = gcpVm({ state: "deleting", desired_state: "deleted" });
+      inspectProviderComputeVm.mockResolvedValue({
+        status: "stopped",
+        instance: {
+          instance_id: "instance-1",
+          status: "SHUTOFF",
+          metadata: {},
+        },
+      });
+      await deleteWork(key).catch(() => undefined);
+      expect(vmRow.desired_state).toBe("stopped");
+      for (const [, patch] of updateComputeVm.mock.calls as any[]) {
+        expect(patch.state).not.toBe("deleting");
+        expect(patch.deleted_at).toBeUndefined();
+      }
+    },
+  );
 });

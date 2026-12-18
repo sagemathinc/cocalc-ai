@@ -34,6 +34,8 @@ import {
   enqueueComputeWork,
   BILLING_STOP_KEY,
   enqueueExpiredComputeVms,
+  isLegacySystemDeleteKey,
+  revertLegacySystemDeletion,
   finishComputeWork,
   heartbeatComputeWork,
   renewCurrentComputeWorkLease,
@@ -810,7 +812,7 @@ export async function enforceComputeVmFunding() {
   }
 }
 
-async function enforceComputeVolumeFunding() {
+export async function enforceComputeVolumeFunding() {
   const [volumes, config] = await Promise.all([
     listComputeVolumesForInventory(),
     getComputeVmConfig(),
@@ -918,26 +920,13 @@ async function enforceComputeVolumeFunding() {
     });
     void adminAlert({
       subject: `Managed compute volume is unfunded: ${volume.name}`,
-      body: `Volume ${volume.id} (${volume.size_gb} GB, account ${volume.owner_account_id}, project ${volume.project_id}) is unfunded. Estimated storage is $${(hourlyCost * 730).toFixed(2)}/month; current unfunded exposure is $${exposureUsd.toFixed(2)}. Automatic deletion is scheduled by ${deleteAfter.toISOString()} or at $${config.unfunded_volume_max_exposure_usd.toFixed(2)} exposure. Attachment state: ${volume.attachment_state}.`,
+      body: `Volume ${volume.id} (${volume.size_gb} GB, account ${volume.owner_account_id}, project ${volume.project_id}) is unfunded. Estimated storage is $${(hourlyCost * 730).toFixed(2)}/month; current unfunded exposure is $${exposureUsd.toFixed(2)}${shouldDelete ? " (past the old automatic-deletion threshold)" : ""}. It is kept: CoCalc no longer deletes unfunded volumes automatically (stop first, never delete first); deletion follows the cushion rule once built. Attachment state: ${volume.attachment_state}.`,
       dedupMinutes: 4 * 60,
       dedupBySubject: true,
     });
-    if (
-      shouldDelete &&
-      !volume.attached_vm_id &&
-      volume.attachment_state === "detached"
-    ) {
-      await updateComputeVolume(volume.id, {
-        desired_state: "deleted",
-        state: "deleting",
-      });
-      await enqueueComputeWork({
-        resource_kind: "volume",
-        resource_id: volume.id,
-        action: "delete_volume",
-        idempotency_key: `billing-delete-volume:${volume.id}:${deleteAfter.toISOString()}`,
-      });
-    }
+    // (kept: no automatic deletion of an unfunded volume; stop first,
+    //  never delete first, William Dec 18 2026. Phase 2's cushion rule
+    //  decides deletion.)
   }
 }
 
@@ -2845,18 +2834,14 @@ async function provisionOnce(
 }
 
 /** A VM past its deletion deadline (lease) is stopped, never deleted
- * (stop first, never delete first): its desired state becomes stopped and
- * the ordinary stop runs. Returns the VM to reconcile from. */
+ * (stop first, never delete first): the same locked, conditional step as
+ * the expiry sweep records the stop intent, its reason and a dedicated stop
+ * work item together, and rechecks the deadline under the row lock (an
+ * extension that already committed wins). Returns the VM as it is now. */
 async function stopExpiredVm(vm: ComputeVmRow): Promise<ComputeVmRow> {
-  if (vm.desired_state === "stopped" || vm.desired_state === "deleted") {
-    return vm;
-  }
-  return (
-    (await updateComputeVm(vm.id, {
-      desired_state: "stopped",
-      error: "lease expired",
-    })) ?? { ...vm, desired_state: "stopped" }
-  );
+  if (vm.desired_state === "deleted") return vm;
+  await enqueueExpiredComputeVms(1, vm.id);
+  return (await getComputeVmById(vm.id)) ?? vm;
 }
 
 function leaseExpired(vm: ComputeVmRow): boolean {
@@ -2865,7 +2850,10 @@ function leaseExpired(vm: ComputeVmRow): boolean {
 
 async function start(vm: ComputeVmRow) {
   if (leaseExpired(vm)) {
-    return await reconcile(await stopExpiredVm(vm));
+    // (re-read after the locked step: an extension committed meanwhile wins,
+    //  and the start goes on)
+    vm = await stopExpiredVm(vm);
+    if (leaseExpired(vm)) return await reconcile(vm);
   }
   if (vm.desired_state === "stopped") return await reconcile(vm);
   if (incompleteStopAttempts(vm)) {
@@ -4640,6 +4628,26 @@ export async function handleComputeWork(row: ComputeWorkRow) {
         stopWorkGenerationsFromPayload(row.payload) ?? stopWorkGenerations(vm),
       );
     case "delete":
+      // only a VM meant to be deleted (stop first, never delete first)
+      if (vm.desired_state !== "deleted") {
+        logger.warn("delete work for a VM not meant to be deleted: ignored", {
+          vm_id: vm.id,
+          key: row.idempotency_key,
+        });
+        return;
+      }
+      // a deletion the system queued before stop-first: the VM is kept
+      if (
+        isLegacySystemDeleteKey(row.idempotency_key) &&
+        (await revertLegacySystemDeletion(vm.id))
+      ) {
+        logger.info("legacy system deletion turned into a stop", {
+          vm_id: vm.id,
+          key: row.idempotency_key,
+        });
+        const kept = await getComputeVmById(vm.id);
+        return kept ? await reconcile(kept) : undefined;
+      }
       return await remove(vm);
     case "reconcile":
       return await reconcile(vm);
