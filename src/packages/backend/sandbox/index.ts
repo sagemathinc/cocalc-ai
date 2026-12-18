@@ -2203,7 +2203,14 @@ export class SandboxedFilesystem {
         const source = srcInput[i];
         if (typeof src == "string") {
           const st = await lstat(srcPath);
-          if (st.isFile() && options?.force === false) {
+          // with dereference, a symlink to a regular file is copied as that
+          // file, so it must take the same no-replace path
+          const isFileSource =
+            st.isFile() ||
+            (!!options?.dereference &&
+              st.isSymbolicLink() &&
+              (await stat(srcPath)).isFile());
+          if (isFileSource && options?.force === false) {
             // node semantics for force:false (never replace an existing
             // entry, incl. a dangling symlink; errorOnExist throws).
             await this.copyFileNoReplaceUnsafe(srcPath, destInput, destPath, {

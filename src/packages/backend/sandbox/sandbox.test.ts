@@ -4,6 +4,7 @@ import {
 } from "@cocalc/backend/sandbox";
 import {
   chmod,
+  lstat,
   mkdtemp,
   mkdir,
   readdir,
@@ -2309,5 +2310,76 @@ describeIfLinux("unsafe mode cp with force:false never replaces", () => {
     await writeFile(join(root, "skip.txt"), "keep");
     await fs.cp("src.txt", "skip.txt", { force: false });
     expect(await readFile(join(root, "skip.txt"), "utf8")).toBe("keep");
+  });
+
+  it("with a symlinked source and dereference, still never replaces a dangling destination", async () => {
+    await writeFile(join(root, "real.ipynb"), "{}");
+    await symlink(join(root, "real.ipynb"), join(root, "link.ipynb"));
+    await symlink(join(root, "nowhere2.ipynb"), join(root, "dangling2.ipynb"));
+    await expect(
+      fs.cp("link.ipynb", "dangling2.ipynb", {
+        errorOnExist: true,
+        force: false,
+        dereference: true,
+      }),
+    ).rejects.toMatchObject({ code: "ERR_FS_CP_EEXIST" });
+    await expect(
+      readFile(join(root, "nowhere2.ipynb"), "utf8"),
+    ).rejects.toThrow();
+    // and a fresh destination becomes a regular file, not a link
+    await fs.cp("link.ipynb", "copy.ipynb", {
+      errorOnExist: true,
+      force: false,
+      dereference: true,
+    });
+    const st = await lstat(join(root, "copy.ipynb"));
+    expect(st.isFile()).toBe(true);
+    expect(st.isSymbolicLink()).toBe(false);
+  });
+});
+
+describeIfLinux("safe mode cp with dereference and force:false", () => {
+  let fs;
+  let root: string;
+  beforeAll(async () => {
+    root = join(tempDir, "test-safe-cp-deref");
+    await mkdir(root);
+    fs = new SandboxedFilesystem(root);
+    await writeFile(join(root, "real.ipynb"), "{}");
+    await symlink("real.ipynb", join(root, "link.ipynb"));
+    await symlink("nowhere.ipynb", join(root, "dangling.ipynb"));
+  });
+
+  it("never replaces a dangling destination", async () => {
+    await expect(
+      fs.cp("link.ipynb", "dangling.ipynb", {
+        errorOnExist: true,
+        force: false,
+        dereference: true,
+      }),
+    ).rejects.toMatchObject({ code: "ERR_FS_CP_EEXIST" });
+    await expect(
+      readFile(join(root, "nowhere.ipynb"), "utf8"),
+    ).rejects.toThrow();
+  });
+
+  it("copies a symlinked source as a regular file, or refuses; never as a link", async () => {
+    let error: any;
+    try {
+      await fs.cp("link.ipynb", "copy.ipynb", {
+        errorOnExist: true,
+        force: false,
+        dereference: true,
+      });
+    } catch (err) {
+      error = err;
+    }
+    if (error == null) {
+      const st = await lstat(join(root, "copy.ipynb"));
+      expect(st.isFile()).toBe(true);
+      expect(await readFile(join(root, "copy.ipynb"), "utf8")).toBe("{}");
+    } else {
+      await expect(lstat(join(root, "copy.ipynb"))).rejects.toThrow();
+    }
   });
 });
