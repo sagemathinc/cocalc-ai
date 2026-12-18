@@ -81,6 +81,14 @@ if [ "$1" = forget ] && [ "$2" = --help ]; then
   test -e "$d/unsupported" && exit 2
   exit 0
 fi
+if [ "$1" = forget ] && [ "$2" = --show-policy ] && [ "$3" = home ]; then
+  if test -e "$d/old-policy"; then
+    printf '{"last": 8, "hourly": 24, "daily": 7, "weekly": 4, "monthly": 0}\n'
+  else
+    printf '{"last": 3, "hourly": 0, "daily": 0, "weekly": 0, "monthly": 0}\n'
+  fi
+  exit 0
+fi
 {
   echo "ARGS $*"
   env | sort | sed 's/^/ENV /'
@@ -122,6 +130,19 @@ describePostgres(
       }) as any,
     });
     const mode = (m: string) => writeFileSync(join(dir, "mode"), m);
+    /** a test runner that also answers the readiness checks (forget --help
+     * and the required home policy) */
+    const withPolicy =
+      (run: (opts: any) => Promise<any>) => async (opts: any) =>
+        opts.args?.[1] === "--help"
+          ? { exit_code: 0, stdout: "" }
+          : opts.args?.[1] === "--show-policy"
+            ? {
+                exit_code: 0,
+                stdout:
+                  '{"last": 3, "hourly": 0, "daily": 0, "weekly": 0, "monthly": 0}',
+              }
+            : await run(opts);
     const runLog = () => readFileSync(join(dir, "run.log"), "utf8");
 
     beforeAll(async () => {
@@ -248,7 +269,7 @@ describePostgres(
       const log = runLog();
       // the command line: no secret on it
       expect(log).toContain(
-        `ARGS forget ${v.id} --policy ckpt --prune --apply --json`,
+        `ARGS forget ${v.id} --policy ckpt --no-lock-age --prune --apply --json`,
       );
       const args = log.split("\n").find((l) => l.startsWith("ARGS"))!;
       const password = await getCloudVolumePassword(v);
@@ -412,13 +433,34 @@ describePostgres(
       expect(readFileSync(join(dir, "help.log"), "utf8")).toBe("help\nhelp\n");
     });
 
+    test("an sb-cloud with any other home policy (e.g. the older tiered one) is refused, never run", async () => {
+      resetRetentionSupportCache();
+      writeFileSync(join(dir, "old-policy"), "");
+      try {
+        const v = await readyVolume();
+        expect(await runCloudVolumeRetention(deps())).toEqual({
+          skipped: "unsupported",
+        });
+        expect(existsSync(join(dir, "run.log"))).toBe(false);
+        expect((await row(v.id)).retention_next_at).toBeNull();
+      } finally {
+        unlinkSync(join(dir, "old-policy"));
+        // the fake with the required policy is supported again (cached, as
+        // the later tests expect)
+        resetRetentionSupportCache();
+        expect(
+          await sbCloudSupportsRetention(await (deps().binary as any)()),
+        ).toBe(true);
+      }
+    });
+
     test("each volume is claimed just before its own run; a shred meanwhile stops it", async () => {
       const a = await readyVolume();
       const b = await readyVolume();
       const claimedAt: Record<string, string | null> = {};
       const result = await runCloudVolumeRetention({
         ...deps(),
-        runner: async (opts) => {
+        runner: withPolicy(async (opts) => {
           // when a runs, b is not claimed yet (and vice versa)
           for (const v of [a, b]) {
             claimedAt[`${opts.env.SBCLOUD_NAME}:${v.id}`] = (
@@ -426,7 +468,7 @@ describePostgres(
             ).retention_next_at;
           }
           return { exit_code: 0, stdout: '{"repository_bytes": 1}' };
-        },
+        }),
       });
       expect((result as any).outcomes).toHaveLength(2);
       const first = (result as any).outcomes[0].id;
@@ -444,10 +486,10 @@ describePostgres(
           );
           return await (deps().mint as any)(opts);
         }) as any,
-        runner: async () => {
+        runner: withPolicy(async () => {
           ran += 1;
           return { exit_code: 0, stdout: "{}" };
-        },
+        }),
       };
       expect(await runCloudVolumeRetention(shredOnMint)).toEqual({
         outcomes: [],
@@ -474,7 +516,7 @@ describePostgres(
       expect(
         await runCloudVolumeRetention({
           ...deps(),
-          runner: async (opts) => {
+          runner: withPolicy(async (opts) => {
             if (opts.env.SBCLOUD_NAME !== v.id) {
               return { exit_code: 0, stdout: '{"repository_bytes": 1}' };
             }
@@ -487,7 +529,7 @@ describePostgres(
               [v.id],
             );
             return { exit_code: 0, stdout: '{"repository_bytes": 400}' };
-          },
+          }),
         }),
       ).toMatchObject({
         outcomes: expect.arrayContaining([
@@ -506,7 +548,7 @@ describePostgres(
       expect(
         await runCloudVolumeRetention({
           ...deps(),
-          runner: async (opts) => {
+          runner: withPolicy(async (opts) => {
             if (opts.env.SBCLOUD_NAME !== w.id) {
               return { exit_code: 0, stdout: '{"repository_bytes": 1}' };
             }
@@ -518,7 +560,7 @@ describePostgres(
               [w.id],
             );
             return { exit_code: 0, stdout: '{"repository_bytes": 400}' };
-          },
+          }),
         }),
       ).toMatchObject({
         outcomes: expect.arrayContaining([
@@ -551,14 +593,14 @@ describePostgres(
       const push = await startMeterWriter(v.id, "push", 60_000);
       await runCloudVolumeRetention({
         ...deps(),
-        runner: async (opts) => ({
+        runner: withPolicy(async (opts) => ({
           exit_code: 0,
           // R2 already holds both saves
           stdout:
             opts.env.SBCLOUD_NAME === v.id
               ? '{"repository_bytes": 13578}'
               : '{"repository_bytes": 1}',
-        }),
+        })),
       });
       // the size isn't used: the in-flight save's bytes are in it
       let r = await row(v.id);

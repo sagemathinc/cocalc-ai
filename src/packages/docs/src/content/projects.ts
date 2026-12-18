@@ -292,6 +292,11 @@ fallback, a deletion deadline, and SSH settings. Before anything is purchased,
 **Create VM** shows a confirmation with the exact operating system, machine,
 location, capacity, boot-disk size, home storage, and estimated price.
 
+On GPU providers, \`/home/user\` can live on the cloud drive instead: saved to
+cloud storage, restored at every start, and portable between machines,
+providers and regions. It is not backed up; see
+[VM cloud drive](/docs/projects/cloud-drive).
+
 The persistent boot disk holds the operating system and any data not placed on
 a separate home volume. It survives stop/start and automatic Spot recovery, but
 it is deleted with the VM. Choose its size carefully: **boot disks cannot
@@ -506,6 +511,88 @@ audited.
 This lets an approved agent create, start, stop, resize home volumes, or delete
 managed resources without placing account cookies, cloud credentials, or broad
 billing authority in the collaborative project.
+`;
+
+export const CLOUD_DRIVE_BODY = String.raw`
+## What the cloud drive is
+
+On managed VMs from GPU providers such as Hyperstack, Nebius and RunPod,
+\`/home/user\` can live on CoCalc's **cloud drive** (shown as "cloud /home" in
+the VM form). It is a drive, modeled on a cloud provider's persistent disk, but
+not tied to one server: a stopped VM can start again on a different machine,
+provider or region, and \`/home/user\` comes with it.
+
+It is a drive, not a backup and not object storage.
+
+## Not backed up
+
+Cloud drive is not backed up. It is saved about every 15 minutes and when the
+VM stops; if the VM is lost, changes since the last save can be lost. To back up
+data stored here, copy it periodically (via rsync) to your project's home
+directory or use your own backup solution (e.g., Backblaze).
+
+## How it works
+
+- **Start:** \`/home/user\` is restored from the drive before the VM is ready.
+- **While the VM runs:** changes are saved about every 15 minutes. A save sends
+  only data that changed. The VM page shows when the last save finished, and
+  **Save /home now** saves on demand. A save can fail or be postponed; the VM
+  page then says so.
+- **Stop:** \`/home/user\` is saved, then the server is deleted. Only the drive
+  remains, so a stopped VM costs storage, not compute.
+- **Complete saves only:** a save counts only after CoCalc has confirmed it is
+  complete. If a save is interrupted, the previous complete save stays the one
+  that is restored.
+- **The last 3 saves:** the drive keeps the last 3 complete saves, so an
+  interrupted or broken save never leaves it without a good copy. Older saves are
+  removed automatically. This is not a way to recover deleted or changed files:
+  a change you make is saved like any other, and replaces what was there.
+
+## Where the data is stored
+
+- In a Cloudflare R2 bucket in the region chosen when the VM was created (by
+  default the region nearest the VM). The region is fixed for the life of the
+  drive.
+- Encrypted, with a key for each drive. CoCalc holds the keys. A VM gets
+  short-lived credentials (valid up to 3 hours) for its own drive only.
+- In a deduplicated, encrypted repository format based on rustic, a Rust
+  implementation of the restic repository format. You can't open the repository
+  with restic yourself, because CoCalc holds the keys and the storage
+  credentials. To get your files out, copy them from the running VM.
+
+## What can erase it
+
+Like any disk, the drive holds what the VM writes. Anyone with root on the VM,
+or code running there, can delete or overwrite files, and the next save keeps
+that. A credential taken from the VM stays valid for up to 3 hours, also after
+the VM stops. Keep your own copy of anything you can't lose.
+
+## Deleting
+
+When you delete a VM, you choose what happens to its drive:
+
+- **Delete /home:** its key is deleted at once, so the data can't be read any
+  more, also not by CoCalc. The stored data is then removed by a cleanup that
+  runs after the VM's server is gone and its last credential has expired.
+- **Keep /home:** the drive stays under **Kept /home data** on the VMs page,
+  billed as storage, until you delete it there. It is never deleted
+  automatically.
+
+## Back up your data
+
+Copy what you need to your project, for example:
+
+\`\`\`bash
+cocalc vm rsync -a my-vm:/home/user/results/ ./results/
+\`\`\`
+
+or use your own backup tool from the VM (for example, Backblaze B2 with rclone
+or restic). Copy on a schedule that matches how much work you could lose.
+
+## Related docs
+
+- [Virtual machines](/docs/projects/virtual-machines)
+- [Remote Jupyter kernels](/docs/jupyter/remote-kernels)
 `;
 
 export const RSTUDIO_PROJECT_BODY = String.raw`

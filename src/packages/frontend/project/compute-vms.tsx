@@ -204,6 +204,7 @@ import VmFundingStatus from "./compute-vm-funding-status";
 import VolumeDeleteConfirm from "./compute-volume-delete-confirm";
 import VmPowerControls from "./compute-vm-power-controls";
 import VmShutdownButton from "./compute-vm-shutdown-button";
+import { CloudDriveBackupNote } from "./compute-vm-cloud-drive";
 import ComputeVmDeleteDialog, {
   type CloudHomeOnDelete,
 } from "./compute-vm-delete-dialog";
@@ -2123,6 +2124,8 @@ export function VmCreateModal({
                     crashes, you get the last save. The VM is ready only after
                     /home is restored. Its storage is billed:{" "}
                     {CLOUD_HOME_STORAGE_PRICE_TEXT}.
+                    <br />
+                    <CloudDriveBackupNote projectId={project_id} />
                   </>
                 }
                 style={{ marginBottom: 12 }}
@@ -6280,6 +6283,7 @@ export function ProjectComputeVms({
       )}
 
       <ComputeVmDeleteDialog
+        projectId={projectId}
         vm={deleteVmTarget}
         onCancel={() => setDeleteVmTarget(undefined)}
         onDelete={(cloudHome) =>

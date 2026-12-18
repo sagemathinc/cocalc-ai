@@ -10,7 +10,7 @@ import { managedPostgresTestDatabase } from "../../test/real-postgres";
 // Opt-in real PostgreSQL test (COCALC_TEST_MANAGED_POSTGRES_DB): deleting a
 // cloud /home volume crypto-shreds it in the decision's own transaction,
 // and the durable cleanup removes its R2 objects (a fake store here),
-// retrying refused (locked) deletes until none is left.
+// retrying a pass R2 refused (an error, recorded) until none is left.
 // (CI: a throwaway server where the image has PostgreSQL)
 const database = managedPostgresTestDatabase("cloud_home_deletion_test");
 const describePostgres = database ? describe : describe.skip;
@@ -665,7 +665,7 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
     ).toEqual({ found: true, shredded: false });
   });
 
-  test("cleanup waits for the server, retries locked objects daily, then removes the row", async () => {
+  test("cleanup waits for the server, retries a delete R2 refused as an error (hourly, recorded), then removes the row", async () => {
     const owner = randomUUID();
     const bucket = new FakeBucket();
     const { vm_id, volumes } = await vmWithVolumes(owner);
@@ -687,8 +687,15 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
     await vmDeleted(vm_id);
 
     const first = await cleanupDeletedCloudVolumes({ store: bucket.factory });
+    // (no Object Lock on cloud /home: a refusal is an error, not a wait)
     expect(first).toEqual([
-      { id: home.id, outcome: "locked", deleted: 2, locked: 1 },
+      {
+        id: home.id,
+        outcome: "error",
+        deleted: 2,
+        error:
+          "1 object(s) still in storage: 1 delete(s) refused by R2 (409); retried",
+      },
     ]);
     expect([...bucket.objects].sort()).toEqual(
       [`lock/vols/${home.id}/repo/keys/k1`, unrelated].sort(),
@@ -697,9 +704,10 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
     let r = await row(home.id);
     expect(r.state).toBe("deleting");
     expect(r.cleanup_attempts).toBe(1);
-    expect(r.cleanup_error).toMatch(/locked.*7 days.*retried daily/);
+    expect(r.cleanup_error).toMatch(/refused by R2 \(409\); retried/);
+    expect(r.cleanup_error).not.toMatch(/7 days|lock/i);
     const { rows } = await pool.query(
-      "SELECT cleanup_next_at - NOW() > interval '23 hours' AS later FROM compute_cloud_volumes WHERE id=$1",
+      "SELECT cleanup_next_at - NOW() BETWEEN interval '50 minutes' AND interval '61 minutes' AS later FROM compute_cloud_volumes WHERE id=$1",
       [home.id],
     );
     expect(rows[0].later).toBe(true);
@@ -711,7 +719,7 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
       (await listOwnerCloudVolumes(owner)).find((v) => v.id === home.id),
     ).toMatchObject({ state: "deleting", cleanup_error: expect.any(String) });
 
-    // a day later the lock has expired
+    // an hour later R2 accepts it
     await pool.query(
       "UPDATE compute_cloud_volumes SET cleanup_next_at=NOW() - interval '1 second' WHERE id=$1",
       [home.id],

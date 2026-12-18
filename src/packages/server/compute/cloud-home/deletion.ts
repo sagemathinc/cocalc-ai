@@ -616,9 +616,9 @@ export async function listOwnerCloudVolumes(
 
 // ---------- cleanup: remove the R2 objects, then the row ----------
 
-/** A pass that couldn't finish because objects are still locked is retried
- * after a day; one that failed otherwise after an hour. */
-export const CLOUD_VOLUME_LOCKED_RETRY_MS = 24 * 60 * 60_000;
+/** A pass that didn't finish (an error, objects left, or a delete R2
+ * refused) is retried after an hour. There is no Object Lock on cloud /home
+ * (see docs: Buckets), so nothing is expected to wait days. */
 export const CLOUD_VOLUME_ERROR_RETRY_MS = 60 * 60_000;
 /** a claimed pass that didn't finish (a crashed hub) is retried after this */
 const CLAIM_MS = 30 * 60_000;
@@ -704,11 +704,12 @@ async function unexpiredCredentialUntil(
 /** after the last credential's expiry, before the final pass */
 const CREDENTIAL_EXPIRY_MARGIN_MS = 2 * 60_000;
 
-/** R2 refuses to delete an object under Object Lock (409
- * ObjectLockedByBucketPolicy; 403 is treated the same): retried later. */
-function refusedDelete(err: unknown): boolean {
+/** A delete R2 refused (403, or 409 as under an Object Lock rule, which
+ * cloud /home buckets no longer have): the other objects are still deleted,
+ * and the pass ends as an error, retried, with the refusal recorded. */
+function refusedDelete(err: unknown): number | undefined {
   const status = (err as { statusCode?: number })?.statusCode;
-  return status === 403 || status === 409;
+  return status === 403 || status === 409 ? status : undefined;
 }
 
 export type CloudVolumeCleanupOutcome =
@@ -717,7 +718,6 @@ export type CloudVolumeCleanupOutcome =
    * HEAD check or retention run) is still valid and could write again:
    * listed and deleted again after it expired, then the row goes */
   | { id: string; outcome: "waiting"; deleted: number; until: Date }
-  | { id: string; outcome: "locked"; deleted: number; locked: number }
   | { id: string; outcome: "error"; deleted: number; error: string };
 
 /** Claim the volumes due for cleanup (crypto-shredded, and no server can
@@ -770,7 +770,7 @@ async function cleanupOne(
   factory: CloudVolumeObjectStoreFactory,
 ): Promise<CloudVolumeCleanupOutcome> {
   let deleted = 0;
-  let locked = 0;
+  const refused = new Map<number, number>();
   let store: CloudVolumeObjectStore | undefined;
   try {
     store = await factory(volume);
@@ -782,8 +782,9 @@ async function cleanupOne(
           await store.remove(key);
           deleted += 1;
         } catch (err) {
-          if (!refusedDelete(err)) throw err;
-          locked += 1;
+          const status = refusedDelete(err);
+          if (status == null) throw err;
+          refused.set(status, (refused.get(status) ?? 0) + 1);
         }
       }
     }
@@ -853,15 +854,18 @@ async function cleanupOne(
       });
       return { id: volume.id, outcome: "purged", deleted };
     }
-    const message = `${left} object(s) still in storage${locked ? ` (${locked} locked: Object Lock keeps each for 7 days after it was written)` : ""}; retried daily`;
-    await scheduleCleanup(volume.id, CLOUD_VOLUME_LOCKED_RETRY_MS, message);
-    logger.info("cloud /home volume cleanup waits for the storage lock", {
+    const refusals = [...refused]
+      .map(([status, n]) => `${n} delete(s) refused by R2 (${status})`)
+      .join(", ");
+    const error = `${left} object(s) still in storage${refusals ? `: ${refusals}` : ""}; retried`;
+    await scheduleCleanup(volume.id, CLOUD_VOLUME_ERROR_RETRY_MS, error);
+    logger.warn("cloud /home volume cleanup didn't finish (retried)", {
       volume_id: volume.id,
       deleted,
-      locked,
       left,
+      refused: Object.fromEntries(refused),
     });
-    return { id: volume.id, outcome: "locked", deleted, locked: left };
+    return { id: volume.id, outcome: "error", deleted, error };
   } catch (err) {
     const error =
       sanitizeSbCloudText(`${(err as Error)?.message ?? err}`).slice(0, 500) ||

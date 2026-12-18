@@ -6,7 +6,7 @@
 // The confirmation for deleting a managed VM. A VM whose /home is in cloud
 // storage also asks what happens to it, and always says (the server requires
 // the owner's explicit choice): deleted with the VM (the default selection;
-// its key is deleted at once, the stored bytes within 7 days), or kept under
+// its key is deleted at once, the stored bytes afterwards), or kept under
 // "Kept /home data" (a running VM's /home is saved first; if that save fails
 // the deletion is refused).
 
@@ -18,6 +18,7 @@ import {
   formatStorageMonthly,
   formatStoredBytes,
 } from "@cocalc/util/compute-cloud-home";
+import { CloudDriveBackupNote } from "./compute-vm-cloud-drive";
 import { vmHasCloudHome } from "./compute-vm-providers";
 
 const { Paragraph, Text } = Typography;
@@ -31,7 +32,7 @@ export const VM_DELETE_TEXT =
 export const HOME_VOLUME_RETAINED_TEXT =
   "Its attached home volume is retained and billed independently.";
 
-export const CLOUD_HOME_DELETE_TEXT = `Deleting this VM also deletes its /home in cloud storage: its key is deleted now, and the stored data within 7 days (storage lock). It can't be recovered. Storage already used is still billed (${CLOUD_HOME_STORAGE_PRICE_TEXT}: deleting within a week doesn't avoid that week).`;
+export const CLOUD_HOME_DELETE_TEXT = `Deleting this VM also deletes its /home in cloud storage: its key is deleted now, so it can't be read or recovered, and the stored data is removed afterwards. Storage is billed up to the day it is deleted (${CLOUD_HOME_STORAGE_PRICE_TEXT}).`;
 
 export const CLOUD_HOME_KEEP_TEXT = `Keep /home in cloud storage under Kept /home data. It is never deleted automatically: it stays until it is deleted there, billed to the VM's owner as storage (${CLOUD_HOME_STORAGE_PRICE_TEXT}).`;
 
@@ -48,7 +49,10 @@ export default function ComputeVmDeleteDialog({
   vm,
   onCancel,
   onDelete,
+  projectId,
 }: {
+  /** for the docs link (the project's docs panel; else the app's) */
+  projectId?: string;
   /** the VM to delete; no dialog when undefined */
   vm?: Pick<
     ComputeVm,
@@ -117,6 +121,9 @@ export default function ComputeVmDeleteDialog({
               </Radio>
             </Space>
           </Radio.Group>
+          <Paragraph type="secondary" style={{ marginTop: 12 }}>
+            <CloudDriveBackupNote projectId={projectId} />
+          </Paragraph>
         </>
       )}
     </Modal>

@@ -798,7 +798,7 @@ export function cloudVolumeListSummary(rows: ComputeCloudVolume[]) {
     state:
       v.state === "deleting"
         ? v.cleanup_waiting
-          ? "deleting (key deleted; stored bytes removed after the 7-day storage lock)"
+          ? "deleting (key deleted; removing the stored bytes, cleanup will retry)"
           : "deleting (key deleted)"
         : "kept",
     vm: v.vm_name ?? v.vm_id ?? null,
@@ -1606,7 +1606,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     .option("--wait", "wait for provider deletion", false)
     .option(
       "--delete-home",
-      "delete the VM's cloud /home: its key is deleted now, its stored bytes within 7 days (storage lock); needs --confirm",
+      "delete the VM's cloud /home: its key is deleted now, its stored bytes afterwards; needs --confirm",
       false,
     )
     .option(
@@ -2030,7 +2030,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
   cloudVolume
     .command("delete <id>")
     .description(
-      "delete a kept cloud /home volume: its key is deleted now, its stored bytes within 7 days (storage lock)",
+      "delete a kept cloud /home volume: its key is deleted now, its stored bytes afterwards",
     )
     .requiredOption("--confirm <id>", "repeat the volume id")
     .action(async (id: string, opts: { confirm: string }, command: Command) => {

@@ -5,7 +5,7 @@
 
 // "Kept /home data": the account's cloud /home volumes whose VM was deleted
 // with "Keep /home", and ones being deleted (their key is deleted already;
-// their stored bytes are removed within 7 days). A kept one is never
+// their stored bytes are removed afterwards). A kept one is never
 // deleted automatically: it stays, billed as storage, until its owner
 // deletes it. (Renew only clears a legacy expiry.) Deleting or renewing one
 // needs fresh authentication; deleting asks for confirmation (a hook-based
@@ -26,7 +26,7 @@ import { UI_COLORS } from "@cocalc/util/appearance-palette";
 const { Paragraph, Text, Title } = Typography;
 
 export const KEPT_HOME_DELETE_TEXT =
-  "Its key is deleted now, and the stored data within 7 days (storage lock). It can't be recovered.";
+  "Its key is deleted now, so it can't be read or recovered, and the stored data is removed afterwards.";
 
 export interface KeptCloudHomesApi {
   listCloudVolumes: (opts: {
@@ -182,7 +182,7 @@ export default function KeptCloudHomes({
         );
       }
       setNotice(
-        `${volumeLabel(v)} is deleted: its key now, its stored data within 7 days.`,
+        `${volumeLabel(v)} is deleted: its key now, its stored data afterwards.`,
       );
     } catch (err) {
       setError(`${err}`);
@@ -286,8 +286,8 @@ export default function KeptCloudHomes({
       render: (_, v) =>
         v.state === "deleting" ? (
           <Text style={{ color: UI_COLORS.secondary }}>
-            Deleted: key removed; stored data removed within 7 days
-            {v.cleanup_waiting ? " (waiting for the storage lock)" : ""}
+            Deleted: key removed; stored data being removed
+            {v.cleanup_waiting ? " (cleanup will retry)" : ""}
           </Text>
         ) : (
           <Tag>Kept</Tag>

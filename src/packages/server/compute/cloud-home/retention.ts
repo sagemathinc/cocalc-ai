@@ -113,10 +113,39 @@ export function sbCloudForgetArgs(volume: {
     volumeName(volume.id),
     "--policy",
     volume.role,
+    // no R2 lock on cloud /home (see docs: Retention policy); prune keeps
+    // its own unreferenced-object grace (48 h), which protects a save
+    // uploading while prune runs
+    "--no-lock-age",
     "--prune",
     "--apply",
     "--json",
   ];
+}
+
+/** The home policy the hub requires of sb-cloud (William, Dec 18 2026: a
+ * drive, not a backup): the last 3 complete saves, HEAD included, nothing
+ * time-based. Protects only against an interrupted or broken save. */
+export const REQUIRED_HOME_POLICY = {
+  last: 3,
+  hourly: 0,
+  daily: 0,
+  weekly: 0,
+  monthly: 0,
+} as const;
+
+/** Whether sb-cloud's reported home policy is exactly the required one. */
+export function homePolicyMatches(stdout: string): boolean {
+  let policy: any;
+  try {
+    policy = JSON.parse(`${stdout ?? ""}`.trim());
+  } catch {
+    return false;
+  }
+  if (!policy || typeof policy !== "object") return false;
+  return Object.entries(REQUIRED_HOME_POLICY).every(
+    ([k, v]) => policy[k] === v,
+  );
 }
 
 /** The whole environment of a retention run (nothing of the hub's own):
@@ -241,13 +270,26 @@ export async function sbCloudSupportsRetention(
   if (cached != null && now - cached < RETENTION_SUPPORT_RECHECK_MS) {
     return false;
   }
-  const result = await runner({
+  const env = { PATH: "/usr/local/bin:/usr/bin:/bin" };
+  const help = await runner({
     binary: binary.path,
     args: ["forget", "--help"],
-    env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
+    env,
     timeoutMs: 30_000,
   });
-  const supported = result.exit_code === 0;
+  // an sb-cloud without the required home policy (e.g. the older tiered
+  // one) is refused, never run with its own policy
+  const policy =
+    help.exit_code === 0
+      ? await runner({
+          binary: binary.path,
+          args: ["forget", "--show-policy", "home", "--json"],
+          env,
+          timeoutMs: 30_000,
+        })
+      : undefined;
+  const supported =
+    !!policy && policy.exit_code === 0 && homePolicyMatches(policy.stdout);
   supportCache.set(key, supported ? true : now);
   return supported;
 }
@@ -333,7 +375,7 @@ export async function runCloudVolumeRetention(
     if (!unsupportedNoticeLogged.has(key)) {
       unsupportedNoticeLogged.add(key);
       logger.warn(
-        "cloud /home retention skipped: the pinned sb-cloud has no `forget` yet (sagebrush-agent #1131); every snapshot is kept",
+        "cloud /home retention skipped: the pinned sb-cloud has no `forget` with the required home policy (the last 3 complete saves; sagebrush-agent #1131); nothing is pruned",
         { path: binary.path, sha256: binary.sha256 },
       );
     }

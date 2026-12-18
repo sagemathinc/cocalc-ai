@@ -14,6 +14,7 @@ import {
   PUBLISH_ROOTFS_BODY,
   RSTUDIO_PROJECT_BODY,
   VIRTUAL_MACHINES_BODY,
+  CLOUD_DRIVE_BODY,
 } from "../content/projects";
 import { OPEN_TERMINAL_BODY } from "../content/terminal";
 import { WEB_BROWSER_BODY } from "../content/web-browser";
@@ -180,6 +181,23 @@ export const PROJECTS_ENTRIES: DocsEntry[] = [
     summary:
       "Create and operate managed Linux or Windows VMs with SSH, stable DNS, GPUs, metered costs, and persistent storage.",
     title: "Virtual machines",
+  },
+  {
+    audiences: ["agents", "instructors", "researchers", "students", "teams"],
+    body: CLOUD_DRIVE_BODY.trim(),
+    category: "Projects",
+    id: "projects.cloud-drive",
+    lastReviewed: "2026-12-18",
+    noActionReason:
+      "This page is opened from the VM form and dialogs that describe the cloud drive; there is no separate panel to open.",
+    requiredFeatures: ["compute-vms"],
+    searchKeywords:
+      "cloud drive cloud home /home persistent disk vm save restore r2 rustic restic encrypted backup not backed up rsync kept home delete",
+    slug: "projects/cloud-drive",
+    status: "ready",
+    summary:
+      "How a managed VM's cloud drive (/home/user) is saved, stored and deleted, and why it is not a backup.",
+    title: "VM cloud drive",
   },
   {
     audiences: ["agents", "instructors", "researchers", "students", "teams"],

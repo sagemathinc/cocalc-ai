@@ -245,7 +245,7 @@ describe("Kept /home data", () => {
     expect(runFreshAuthAction).toHaveBeenCalled();
     expect(
       await within(section).findByText(
-        /Deleted: key removed; stored data removed within 7 days/,
+        /Deleted: key removed; stored data being removed/,
       ),
     ).toBeInTheDocument();
     expect(

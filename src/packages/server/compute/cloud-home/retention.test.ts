@@ -4,6 +4,7 @@
  */
 
 import {
+  homePolicyMatches,
   classifyRetentionResult,
   sbCloudForgetArgs,
   sbCloudRetentionEnv,
@@ -17,6 +18,7 @@ test("the command line names the volume and the role's policy, never a secret", 
     ID,
     "--policy",
     "home",
+    "--no-lock-age",
     "--prune",
     "--apply",
     "--json",
@@ -133,4 +135,21 @@ describe("reading a run's result", () => {
       exit_code: -1,
     });
   });
+});
+
+test("the home policy must be exactly the last 3 saves, nothing time-based", () => {
+  expect(
+    homePolicyMatches(
+      '{"last": 3, "hourly": 0, "daily": 0, "weekly": 0, "monthly": 0, "grace_hours": 48}',
+    ),
+  ).toBe(true);
+  // the older tiered policy, a missing tier, garbage: refused
+  expect(
+    homePolicyMatches(
+      '{"last": 8, "hourly": 24, "daily": 7, "weekly": 4, "monthly": 0}',
+    ),
+  ).toBe(false);
+  expect(homePolicyMatches('{"last": 3}')).toBe(false);
+  expect(homePolicyMatches("not json")).toBe(false);
+  expect(homePolicyMatches("")).toBe(false);
 });
