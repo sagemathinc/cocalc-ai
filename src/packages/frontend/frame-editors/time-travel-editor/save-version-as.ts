@@ -26,16 +26,32 @@ import { filename_extension, path_split } from "@cocalc/util/misc";
 import { displayPath, normalizeAbsolutePath } from "@cocalc/util/path-model";
 import { isObjectDoc } from "./view-document";
 
-// Documents whose editor acts on OTHER projects (a course file configures and
-// distributes to student projects). A second copy holding an old roster or
-// old assignment state could later reconfigure or re-invite students, so
-// these are never saved as a new file.
-const SAVE_VERSION_AS_EXCLUDED_EXTENSIONS = new Set(["course"]);
+// Which documents may be saved as a new file: plain text files, and among
+// structured (syncdb) documents only Jupyter notebooks. A structured copy is
+// opened in a live editor, and some editors act on other projects or people
+// when loaded: a course file reconfigures student projects and (re)sends
+// invitations from its stored roster, so an old version could email students
+// who left the course or give a removed student access again. Other
+// structured types (.tasks, .board, .chat, ...) are left out until their
+// editors are reviewed for side effects on load.
+const SAVE_VERSION_AS_STRUCTURED_EXTENSIONS = new Set(["ipynb"]);
+// Known structured types, refused even if their editor isn't registered yet
+// (so the decision never depends on load order).
+const SAVE_VERSION_AS_REFUSED_EXTENSIONS = new Set([
+  "course",
+  "tasks",
+  "board",
+  "chat",
+  "sage-chat",
+  "slides",
+  "sage-jupyter2",
+]);
 
 export function canSaveVersionAs(docpath: string): boolean {
-  return !SAVE_VERSION_AS_EXCLUDED_EXTENSIONS.has(
-    filename_extension(docpath).toLowerCase(),
-  );
+  const ext = filename_extension(docpath).toLowerCase();
+  if (SAVE_VERSION_AS_STRUCTURED_EXTENSIONS.has(ext)) return true;
+  if (SAVE_VERSION_AS_REFUSED_EXTENSIONS.has(ext)) return false;
+  return !isObjectDoc(docpath);
 }
 
 // How long to wait for the background editor of the new file to be ready.

@@ -34,6 +34,7 @@ jest.mock("@cocalc/frontend/webapp-client", () => ({
 }));
 
 import {
+  canSaveVersionAs,
   defaultSaveVersionAsInput,
   defaultSaveVersionAsPath,
   formatVersionStamp,
@@ -271,56 +272,56 @@ describe("saveVersionAs", () => {
     expect(mockWriteTextFile).not.toHaveBeenCalled();
   });
 
-  it("waits for a non-Jupyter syncdb to be ready and saves it to disk", async () => {
-    mockFs.exists.mockImplementation(
-      async (path) => path === "/home/user/t.tasks",
-    );
-    const syncdb = fakeSyncdb("init");
-    mockGetEditorActions.mockReturnValue({
-      path: "/home/user/t-old.tasks",
-      _syncstring: syncdb,
-    });
-    syncdb.from_str.mockImplementation((s) => {
-      calls.push(`from_str ${s}`);
-    });
-    const done = saveVersionAs({
-      project_id: "p",
-      docpath: "/home/user/t.tasks",
-      target: "/home/user/t-old.tasks",
-      doc: fakeDoc("{}"),
-    });
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(syncdb.from_str).not.toHaveBeenCalled();
-    syncdb.emit("ready");
-    await done;
-    expect(calls).toEqual([
-      "cp /home/user/t.tasks /home/user/t-old.tasks",
-      "open /home/user/t-old.tasks bg",
-      "from_str {}",
-      'commit {"emitChangeImmediately":true}',
-      "save_to_disk",
-      "open /home/user/t-old.tasks fg",
-    ]);
+  it("only offers text files and Jupyter notebooks", () => {
+    expect(canSaveVersionAs("/home/user/a.py")).toBe(true);
+    expect(canSaveVersionAs("/home/user/a.md")).toBe(true);
+    expect(canSaveVersionAs("/home/user/hw1.ipynb")).toBe(true);
+    for (const path of [
+      "/home/user/class.course",
+      "/home/user/t.tasks",
+      "/home/user/b.board",
+      "/home/user/c.chat",
+    ]) {
+      expect(canSaveVersionAs(path)).toBe(false);
+    }
+  });
+
+  it("refuses other structured documents without touching anything", async () => {
+    await expect(
+      saveVersionAs({
+        project_id: "p",
+        docpath: "/home/user/t.tasks",
+        target: "/home/user/t-old.tasks",
+        doc: fakeDoc("{}"),
+      }),
+    ).rejects.toThrow(/cannot be saved/);
+    expect(mockFs.cp).not.toHaveBeenCalled();
+    expect(mockProjectActions.open_file).not.toHaveBeenCalled();
   });
 
   it("reports when the copy was made but the version could not be set", async () => {
     mockFs.exists.mockImplementation(
-      async (path) => path === "/home/user/t.tasks",
+      async (path) => path === "/home/user/hw1.ipynb",
     );
     const syncdb = fakeSyncdb();
     syncdb.commit.mockRejectedValue(new Error("boom"));
+    const jupyter_actions = {
+      wait_until_ready: jest.fn(async () => {}),
+      save: jest.fn(async () => {}),
+    };
     mockGetEditorActions.mockReturnValue({
-      path: "/home/user/t-old.tasks",
+      path: "/home/user/hw1-old.ipynb",
       _syncstring: syncdb,
+      jupyter_actions,
     });
     const err = await saveVersionAs({
       project_id: "p",
-      docpath: "/home/user/t.tasks",
-      target: "/home/user/t-old.tasks",
+      docpath: "/home/user/hw1.ipynb",
+      target: "/home/user/hw1-old.ipynb",
       doc: fakeDoc("{}"),
     }).catch((err) => err);
     expect(err).toBeInstanceOf(SaveVersionAsRestoreError);
-    expect(err.message).toMatch(/Created \/home\/user\/t-old.tasks .*boom/);
-    expect(calls).not.toContain("open /home/user/t-old.tasks fg");
+    expect(err.message).toMatch(/Created \/home\/user\/hw1-old.ipynb .*boom/);
+    expect(calls).not.toContain("open /home/user/hw1-old.ipynb fg");
   });
 });
