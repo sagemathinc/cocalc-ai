@@ -15,10 +15,12 @@
 // - Each run's directory is named with the hub's pid; directories left by a
 //   hub that is gone (a crash) are removed at the worker's start.
 // - The child dies with the hub: PR_SET_PDEATHSIG (via setpriv, when
-//   available), and every live child is killed when the hub exits. Only
-//   pdeathsig (or a sandbox's --die-with-parent) covers a hub killed
-//   outright; retention runs are refused without one
-//   (hubSbCloudDiesWithHub).
+//   available), and every live child's process group is killed when the
+//   hub exits. Only pdeathsig (with no sandbox) or the sandbox's
+//   --die-with-parent covers a hub killed outright; retention runs are
+//   refused without it (hubSbCloudDiesWithHub).
+// - Each run is its own process group: an abort or a timeout SIGKILLs the
+//   group, so whatever a wrapper or sandbox forked goes too.
 // - Resource limits always apply (prlimit, else the shell's ulimit): CPU
 //   time, address space, file size, no core dumps.
 // - An optional sandbox: COCALC_SB_CLOUD_SANDBOX, a JSON array of argv put
@@ -268,14 +270,17 @@ export function hubSbCloudDiesWithHub(
   env: NodeJS.ProcessEnv = process.env,
   { setpriv }: { setpriv?: string } = wrapperTools(),
 ): boolean {
-  if (setpriv) return true;
   let prefix: string[] = [];
   try {
     prefix = sbCloudSandboxPrefix(env.COCALC_SB_CLOUD_SANDBOX);
   } catch {
     return false;
   }
-  return prefix.includes("--die-with-parent");
+  // A sandbox may fork sb-cloud (bwrap does): pdeathsig, set on the
+  // sandbox's process, isn't inherited across that fork, so any sandbox
+  // must itself kill sb-cloud when its parent dies (SA W4 r13 SHOULD-A).
+  if (prefix.length) return prefix.includes("--die-with-parent");
+  return !!setpriv;
 }
 
 /** Tests only. */
@@ -319,6 +324,19 @@ export function hubSbCloudArgv(
     : limited;
 }
 
+/** SIGKILL a run's whole process group (it was spawned detached, as the
+ * group's leader); its pid alone if that fails. */
+function killGroup(child: ChildProcess): void {
+  if (child.pid == null) return;
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {}
+  }
+}
+
 const children = new Set<ChildProcess>();
 let exitHook = false;
 
@@ -328,11 +346,7 @@ function track(child: ChildProcess) {
   if (!exitHook) {
     exitHook = true;
     process.once("exit", () => {
-      for (const c of children) {
-        try {
-          c.kill("SIGKILL");
-        } catch {}
-      }
+      for (const c of children) killGroup(c);
     });
   }
 }
@@ -377,8 +391,11 @@ export function spawnHubSbCloud({
       child = spawn(file, argv, {
         env,
         stdio: ["ignore", "pipe", "pipe"],
-        // in the hub's process group: dies with it on a group signal
-        detached: false,
+        // its own process group, so a kill (abort, timeout, the hub's exit)
+        // reaches everything a wrapper or sandbox forked, not just the pid
+        // spawned (SA W4 r13 SHOULD-A); a hub killed outright is covered
+        // by pdeathsig or the sandbox's --die-with-parent
+        detached: true,
       });
     } catch (err) {
       logger.warn("cloud /home: could not start sb-cloud on the hub", {
@@ -388,8 +405,8 @@ export function spawnHubSbCloud({
       return;
     }
     track(child);
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
-    const abort = () => child.kill("SIGKILL");
+    const timer = setTimeout(() => killGroup(child), timeoutMs);
+    const abort = () => killGroup(child);
     if (signal?.aborted) abort();
     else signal?.addEventListener("abort", abort, { once: true });
     child.stdout!.setEncoding("utf8");

@@ -360,6 +360,37 @@ describePostgres(
       expect((await row(v.id)).retention_running_until).toBeNull();
     });
 
+    test("a renewal that never settles: a local deadline kills the run anyway (SA W4 r13 SHOULD-B)", async () => {
+      const v = await readyVolume();
+      let killedAfter = -1;
+      const started = Date.now();
+      const result = await runCloudVolumeRetention({
+        ...deps(),
+        // (deadline: 1000 - 2 * 100 = 800 ms without a successful renewal)
+        holdMs: 1000,
+        holdRenewMs: 100,
+        renewHold: () => new Promise<boolean>(() => {}),
+        runner: withPolicy(async (opts: any) => {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 20_000);
+            opts.signal.addEventListener("abort", () => {
+              killedAfter = Date.now() - started;
+              clearTimeout(t);
+              resolve();
+            });
+          });
+          return { exit_code: -1, stdout: "" };
+        }),
+      });
+      expect(killedAfter).toBeGreaterThanOrEqual(800);
+      expect(killedAfter).toBeLessThan(5000);
+      expect(result).toMatchObject({
+        outcomes: [{ id: v.id, kind: "error" }],
+      });
+      // released even though the renewal never settled
+      expect((await row(v.id)).retention_running_until).toBeNull();
+    });
+
     test("the run gets the abort signal its renewals control", async () => {
       const v = await readyVolume();
       let signal: AbortSignal | undefined;

@@ -401,6 +401,10 @@ export interface RetentionDeps {
   diesWithHub: () => boolean;
   /** how often the hold is renewed while a run lasts */
   holdRenewMs: number;
+  /** the hold's length (RETENTION_HOLD_MS) */
+  holdMs: number;
+  /** renew a run's hold (renewRetentionHold) */
+  renewHold: (id: string, run_id: string, holdMs: number) => Promise<boolean>;
 }
 
 async function retentionEnabled(): Promise<boolean> {
@@ -422,6 +426,8 @@ const defaultDeps: RetentionDeps = {
   limit: 5,
   diesWithHub: () => hubSbCloudDiesWithHub(),
   holdRenewMs: RETENTION_HOLD_RENEW_MS,
+  holdMs: RETENTION_HOLD_MS,
+  renewHold: (id, run_id, holdMs) => renewRetentionHold(id, run_id, holdMs),
 };
 
 export type RetentionSweepResult =
@@ -477,17 +483,38 @@ export async function runCloudVolumeRetention(
   const hubKey = await deps.hubKey();
   const outcomes: Array<{ id: string } & RetentionOutcome> = [];
   for (let i = 0; i < deps.limit; i++) {
-    const volume = await claimNextRetention();
+    const claimedAt = Date.now();
+    const volume = await claimNextRetention(deps.holdMs);
     if (!volume) break;
     // (the hold is renewed while the run lasts, see RETENTION_HOLD_MS; a
     //  renewal that fails or finds no hold kills the run: the VM's saves
     //  may no longer be waiting for it)
     const abort = new AbortController();
-    let renewing: Promise<void> = Promise.resolve();
+    // (a local deadline that doesn't depend on the database: with no
+    //  successful renewal for the hold's length minus two renew periods, the
+    //  run is killed, even if a renewal hangs and never settles; SA W4 r13
+    //  SHOULD-B. The hold was set at the claim, after `claimedAt`.)
+    let renewedAt = claimedAt;
+    const deadlineMs = deps.holdMs - 2 * deps.holdRenewMs;
     const renew = setInterval(() => {
-      renewing = renewRetentionHold(volume.id, volume.run_id).then((held) => {
-        if (!held && !abort.signal.aborted) abort.abort();
-      });
+      if (abort.signal.aborted) return;
+      if (Date.now() - renewedAt > deadlineMs) {
+        logger.warn("retention hold not renewed in time: the run is killed", {
+          volume_id: volume.id,
+        });
+        abort.abort();
+        return;
+      }
+      const started = Date.now();
+      deps
+        .renewHold(volume.id, volume.run_id, deps.holdMs)
+        .then((held) => {
+          if (held) renewedAt = Math.max(renewedAt, started);
+          else if (!abort.signal.aborted) abort.abort();
+        })
+        .catch(() => {
+          if (!abort.signal.aborted) abort.abort();
+        });
     }, deps.holdRenewMs);
     renew.unref?.();
     try {
@@ -504,8 +531,8 @@ export async function runCloudVolumeRetention(
       outcomes.push({ id: volume.id, ...outcome });
     } finally {
       clearInterval(renew);
-      // (a renewal in flight must not commit after the hold is cleared)
-      await renewing;
+      // (a renewal still in flight can't revive the hold: the release
+      //  clears the run id it matches on)
       // the VM's saves may run again (see pushCloudVolume)
       await releaseRetentionHold(volume.id, volume.run_id);
     }
@@ -519,6 +546,7 @@ export async function runCloudVolumeRetention(
 export async function renewRetentionHold(
   id: string,
   run_id: string,
+  holdMs: number = RETENTION_HOLD_MS,
 ): Promise<boolean> {
   try {
     const { rowCount } = await getPool().query(
@@ -526,7 +554,7 @@ export async function renewRetentionHold(
           SET retention_running_until=NOW() + ($3::int * interval '1 millisecond')
         WHERE id=$1 AND retention_run_id=$2
           AND retention_running_until > clock_timestamp()`,
-      [id, run_id, RETENTION_HOLD_MS],
+      [id, run_id, holdMs],
     );
     if (rowCount) return true;
     logger.warn("retention hold lapsed: the run is killed", { volume_id: id });
@@ -553,7 +581,9 @@ export async function releaseRetentionHold(
   );
 }
 
-async function claimNextRetention(): Promise<RetentionVolume | undefined> {
+async function claimNextRetention(
+  holdMs: number,
+): Promise<RetentionVolume | undefined> {
   const { rows } = await getPool().query<RetentionVolume>(
     `UPDATE compute_cloud_volumes
         SET retention_next_at=NOW() + ($1::int * interval '1 millisecond'),
@@ -570,7 +600,7 @@ async function claimNextRetention(): Promise<RetentionVolume | undefined> {
       RETURNING id, role, bucket, owning_bay_id,
                 COALESCE(vm_id, detached_from_vm_id) AS vm_id,
                 retention_run_id AS run_id`,
-    [RETENTION_CLAIM_MS, RETENTION_HOLD_MS],
+    [RETENTION_CLAIM_MS, holdMs],
   );
   return rows[0];
 }

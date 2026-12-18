@@ -9,6 +9,7 @@
 
 import {
   assertNewCloudHomeVmAllowed,
+  CLOUD_DRIVE_UNAVAILABLE_MESSAGE,
   cloudHomeHealth,
   NO_STORAGE_MESSAGE,
   RETENTION_GATE_MESSAGE,
@@ -106,6 +107,8 @@ test("retention runs are refused (and new cloud /home VMs with them) when a run 
   expect(h.details.join("\n")).toMatch(
     /Retention runs are refused: a run could outlive a hub killed outright/,
   );
+  // a user sees a plain sentence, not the hub's internals (vanta)
+  expect(h.refusal).toBe(CLOUD_DRIVE_UNAVAILABLE_MESSAGE);
   expect((await cloudHomeHealth(deps())).newVmsAllowed).toBe(true);
 });
 

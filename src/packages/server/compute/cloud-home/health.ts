@@ -196,6 +196,11 @@ export function bucketHealth(
   return { level, details, usable };
 }
 
+/** What a user sees when new cloud drives are refused for an operational
+ * reason of the hub's (the admin detail is in the health check). */
+export const CLOUD_DRIVE_UNAVAILABLE_MESSAGE =
+  "The cloud drive isn't available right now. Try again later, or create the VM without a cloud drive.";
+
 export const RETENTION_GATE_MESSAGE =
   "New cloud /home VMs are disabled on this site until an admin turns on scheduled retention for cloud /home (and installs an sb-cloud that supports forget and prune): without it every saved version of /home, including deleted files, is kept forever. An admin may override this with the site setting “Managed VM /home: allow without retention”.";
 
@@ -354,7 +359,9 @@ export async function cloudHomeHealth(
       !binary || !check.ok
         ? `New cloud /home VMs are disabled on this site: ${check.error ?? "the hub can't run its sb-cloud"}`
         : !(retentionReady || override)
-          ? RETENTION_GATE_MESSAGE
+          ? retentionOn && supports && !diesWithHub
+            ? CLOUD_DRIVE_UNAVAILABLE_MESSAGE
+            : RETENTION_GATE_MESSAGE
           : buckets.usable === 0
             ? NO_STORAGE_MESSAGE
             : undefined;
