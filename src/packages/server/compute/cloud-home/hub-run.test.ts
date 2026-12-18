@@ -326,6 +326,18 @@ test("a dynamically linked binary is told apart from a static one (PT_INTERP)", 
   writeFileSync(stat, elf([1, 2, 7]));
   expect(await elfNeedsInterpreter(dyn)).toBe(true);
   expect(await elfNeedsInterpreter(stat)).toBe(false);
+  // truncated: never read as zeros ("static")
+  writeFileSync(join(dir, "short"), elf([6, 3, 1, 2]).subarray(0, 64 + 56));
+  await expect(elfNeedsInterpreter(join(dir, "short"))).rejects.toThrow(
+    /truncated/,
+  );
+  // a crafted program-header size is refused, not allocated
+  const crafted = elf([1]);
+  crafted.writeUInt16LE(65535, 54);
+  writeFileSync(join(dir, "crafted"), crafted);
+  await expect(elfNeedsInterpreter(join(dir, "crafted"))).rejects.toThrow(
+    /bad ELF program headers/,
+  );
   writeFileSync(join(dir, "text"), "#!/bin/sh\n");
   await expect(elfNeedsInterpreter(join(dir, "text"))).rejects.toThrow(
     /not an ELF/,
