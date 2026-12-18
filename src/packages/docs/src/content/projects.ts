@@ -550,8 +550,10 @@ directory or use your own backup solution (e.g., Backblaze).
   kept until it stops; they count as stored data. This is not a way to recover deleted or
   changed files: a change you make is saved like any other, and replaces what was
   there.
-- **If CoCalc deletes the VM** (an expired lease or an unpaid bill), the drive
-  keeps its last save; changes after it are lost.
+- **If CoCalc ends the VM** (its deletion deadline passed, its course funding
+  ended, or credit ran low), CoCalc stops it with a final save of the drive, like
+  a normal stop, and keeps the VM and its drive, billed to whoever pays for the
+  VM. To use it again, add credit or extend the deadline, then start it.
 
 ## Where the data is stored
 

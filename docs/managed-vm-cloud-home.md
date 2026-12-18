@@ -442,7 +442,7 @@ Each of these is a gate; the launch health check "Managed VM cloud /home" (Admin
 - [ ] **Saves while running work on every provider used** (a periodic save succeeds within 15 minutes of a start on RunPod, Hyperstack and Nebius; no `save_overdue`).
 - [ ] The "Before production" items above (dedicated parent key, narrowed admin token).
 - [ ] **Keep /home removal (see "Deletion"):** step 1 deployed on every bay (no new owner Keep); before step 3, the per-bay counts of user-kept rows (from before step 1) recorded (numbers only) and those rows handled. William decided (Dec 18 2026, ~1:17 PM PST) to keep the current system deletion behavior: the system-kept state, its notices and expiry, and its audited delete path stay, and step 3 must not remove them.
-- [ ] **5b built and tested:** system-kept drives get the day 0/30/60/85 notices (delivered-notice evidence, and the 30-day undelivered escalation) and are deleted on day 90 through the audited shred path; lease expiry and course end save /home before deleting the VM, or the Terms say they don't. Needed for real users whether or not retention is enabled.
+- [ ] **The cushion rule built and tested** (see "When CoCalc ends a VM"): Phase 1 (stop-first on every path, nothing deleted automatically) and Phase 2 (the cushion reserve and the deletion at $0): would-delete mode first; the floor (a DELIVERED notice, then at least 24 h, CoCalc paying that day); delivered-notice evidence; student notices and takeover; no deletion on a stale or unavailable balance, a dispute, or a blocked save; every draw on credit (compute, membership and team-license renewals) respects the reserve. Needed for real users whether or not retention is enabled.
 
 ## Retention policy
 
@@ -475,6 +475,18 @@ A snapshot outside these is forgotten; data that no kept snapshot references is 
 - **New cloud /home VMs are refused while retention isn't ready** (the setting is off, or the pinned binary has no forget/prune), with a message saying so, unless an admin sets `managed_vm_home_allow_without_retention` ("Managed VM /home: allow without retention"; for pilots and testing only). Existing VMs keep working. The launch health check "Managed VM cloud /home" (Admin) warns while retention isn't ready (`server/compute/cloud-home/health.ts`).
 - **Open:** `retention_blocked` and `retention_error` are visible only in the database and the hub's log; there is no admin UI for them yet.
 
+## When CoCalc ends a VM
+
+Decided by William, Dec 18 2026, ~1:41-2:08 PM PST. One rule for every path; it replaces the 90-day 5b schedule, the fixed 72 h for courses and leases, and the 72 h unpaid deprovision.
+
+- **Stop first, never delete first.** When a lease (the optional deletion deadline, `expires_at`) passes, a course's funding ends, or a payer's credit falls below their cushion, CoCalc stops the VM with a final save of its cloud drive. This is the ordinary stop: a blocked save keeps the server and tells the owner. The VM and its disk or cloud drive are kept and billed to its payer (the owner; for a course, the instructor's course funding).
+- **The cushion X is a reserve** (default $5, set per account, and per course in the course configuration). New compute needs `balance - holds - new >= X`. Storage may draw the balance below X, and so do no other charges: membership and team-license renewals respect the reserve too.
+- **At $0, deletion only after a delay:** a notice must have been DELIVERED and at least 24 h must have passed, with CoCalc paying that day. It must not run while the balance is stale or unavailable, under a dispute (a chargeback goes to the notice path), or while a final save is blocked. It runs first in "would delete" mode (audit events only). Course students get their own notices and can switch to their own funding before their drive is deleted.
+- **Getting it back:** adding credit at any time before the deletion keeps everything. An owner can extend or clear an expired deadline and start the VM again.
+- **Phases:**
+  - **Phase 1:** stop-first on every path, nothing deleted automatically. Lease, course and unpaid VMs stay stopped and billed. Only account deletion and an owner's explicit delete remove data.
+  - **Phase 2:** the cushion reserve and the deletion at $0, behind would-delete mode.
+
 ## Deletion
 
 Built in `server/compute/cloud-home/deletion.ts`.
@@ -485,7 +497,7 @@ Built in `server/compute/cloud-home/deletion.ts`.
 2. **Before step 3:** drain in-flight Keeps (VMs with a recorded Keep not yet detached, queued system deletions) and old workers, then record per bay the counts of live kept rows, attached Keep-pending rows and queued system deletions (numbers only) in the release record.
 3. **When every count of user-kept rows is zero:** remove what is left of user Keep only: the owner-facing Kept /home list and the owner's delete of a kept drive (if no system-kept drive needs them; otherwise they stay for system-kept drives), the owner-Keep code in `recordVmDeletion` and the worker, and owner-Keep billing; keep cleanup retries and billing history. **The system-kept state stays** (William, Dec 18 2026, ~1:17 PM PST: "Let's keep exactly our current behavior with no change. It first stops the VM, then deletes it after a while."), with its audited delete path and, once built, its 5b notices (days 0/30/60/85) and day-90 deletion.
 
-Decided (William, Dec 18 2026, ~1:17 PM PST): the system deletion paths (lease expiry, unpaid, course end) stay as they are; a VM the system deletes leaves its drive system-kept, then 5b (notices on days 0/30/60/85, deletion on day 90; not built yet). Open: whether lease expiry and course end should stop the VM with a final save first (today lease expiry deletes directly, by three paths, and course end has no stopped guard), and how an owner accepts a system-kept drive.
+Superseded (William, Dec 18 2026, ~1:41-2:08 PM PST): the 90-day 5b schedule for system-kept drives, the fixed 72 h before deleting a course or lease VM, and "unpaid deletion after a long notice" are all replaced by stop-first plus the cushion rule; see "When CoCalc ends a VM".
 
 **Deleting a cloud /home VM** (`compute.deleteVm`, `cocalc vm delete <vm> --delete-home --confirm <name|id>`). Deleting the drive is never assumed:
 
