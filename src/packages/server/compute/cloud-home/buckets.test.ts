@@ -632,6 +632,25 @@ describe("the durable record of the buckets", () => {
     ]);
   });
 
+  it("a bucket recreated under a verified name that fails its read-back is created + unusable, never verified", () => {
+    const events = bucketEvents(
+      [st("enam", { account_id: "acct" })],
+      [
+        st("enam", {
+          account_id: "acct",
+          created: true,
+          location: "weur",
+          location_verified: false,
+          problems: ["R2 reports location weur"],
+        }),
+      ],
+    );
+    expect(events.map((e) => [e.action, e.old_state, e.new_state])).toEqual([
+      ["cloud_home_bucket_created", "unchecked", "created"],
+      ["cloud_home_bucket_unusable", "unchecked", "unusable"],
+    ]);
+  });
+
   it("a verification in another account (or an unbound cache row) is not a prior one", () => {
     const events = bucketEvents(
       [st("enam", { account_id: "old-account" }), st("weur")],
