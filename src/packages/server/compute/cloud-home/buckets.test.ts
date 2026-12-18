@@ -3,13 +3,23 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+const mockQuery = jest.fn(async (..._args: unknown[]) => ({
+  rows: [],
+  rowCount: 1,
+}));
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
-  default: jest.fn(),
+  default: () => ({ query: mockQuery }),
+}));
+jest.mock("@cocalc/server/bay-config", () => ({
+  getConfiguredBayId: () => "bay-0",
 }));
 
 import {
+  bucketEvents,
+  bucketResourceId,
   bucketUsable,
+  recordBucketEvents,
   desiredLifecycleRules,
   desiredLockRules,
   ensureVmHomeBucket,
@@ -404,5 +414,89 @@ describe("the parent key's scope", () => {
     ).rejects.toThrow(
       "can't read the parent key's scope (accounts: forbidden; user: forbidden)",
     );
+  });
+});
+
+describe("the durable record of the buckets", () => {
+  const st = (
+    region: R2Region,
+    over: Partial<VmHomeBucketStatus> = {},
+  ): VmHomeBucketStatus => ({
+    region,
+    bucket: `site-vmhome-${region}`,
+    location: region,
+    location_verified: true,
+    config_ok: true,
+    problems: [],
+    checked_at: new Date("2026-12-18T05:00:00Z"),
+    ...over,
+  });
+  const bad = {
+    location: "enam",
+    location_verified: false,
+    problems: ["R2 reports location enam"],
+  };
+
+  it("records creation, first verification and each change, nothing when unchanged", () => {
+    const events = bucketEvents(
+      [
+        st("enam"),
+        st("weur"),
+        st("apac", bad),
+        st("oc", { bucket: "old-vmhome-oc" }),
+      ],
+      [
+        st("wnam", { created: true }), // new: created and verified
+        st("enam"), // unchanged
+        st("weur", bad), // verified -> unusable
+        st("apac"), // unusable -> verified
+        st("oc"), // another name before: a first verification
+        st("eeur", { ...bad, created: true }), // created, never verified
+      ],
+    );
+    expect(
+      events.map((e) => [e.status.region, e.action, e.old_state, e.new_state]),
+    ).toEqual([
+      ["wnam", "cloud_home_bucket_created", "unchecked", "created"],
+      ["wnam", "cloud_home_bucket_verified", "unchecked", "verified"],
+      ["weur", "cloud_home_bucket_unusable", "verified", "unusable"],
+      ["apac", "cloud_home_bucket_verified", "unusable", "verified"],
+      ["oc", "cloud_home_bucket_verified", "unchecked", "verified"],
+      ["eeur", "cloud_home_bucket_created", "unchecked", "created"],
+      ["eeur", "cloud_home_bucket_unusable", "unchecked", "unusable"],
+    ]);
+  });
+
+  it("appends rows with the region requested and the location R2 reported", async () => {
+    mockQuery.mockClear();
+    await recordBucketEvents(bucketEvents([], [st("weur", bad)]));
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+    const [sql, params] = mockQuery.mock.calls[0] as unknown as [
+      string,
+      unknown[],
+    ];
+    expect(sql).toMatch(/INSERT INTO compute_resource_events/);
+    expect(sql).toMatch(/'cloud_home_bucket'/);
+    expect(params[1]).toBe(bucketResourceId("site-vmhome-weur"));
+    expect(params[2]).toBe("cloud_home_bucket_unusable");
+    expect(JSON.parse(params[7] as string)).toEqual({
+      bucket: "site-vmhome-weur",
+      region_requested: "weur",
+      location_reported: "enam",
+      location_verified: false,
+      config_ok: true,
+      problems: "R2 reports location enam",
+      checked_at: "2026-12-18T05:00:00.000Z",
+      bay_id: "bay-0",
+    });
+  });
+
+  it("a bucket's id is a stable UUID of its name", () => {
+    const id = bucketResourceId("site-vmhome-weur");
+    expect(id).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(bucketResourceId("site-vmhome-weur")).toBe(id);
+    expect(bucketResourceId("site-vmhome-eeur")).not.toBe(id);
   });
 });
