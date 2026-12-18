@@ -8,7 +8,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import ComputeVmDeleteDialog, {
   CLOUD_HOME_DELETE_TEXT,
-  CLOUD_HOME_KEEP_RUNNING_TEXT,
+  CLOUD_HOME_STOP_INSTEAD_TEXT,
   HOME_VOLUME_RETAINED_TEXT,
 } from "./compute-vm-delete-dialog";
 
@@ -23,41 +23,36 @@ function vm(overrides: any = {}) {
   } as any;
 }
 
-const choices = () =>
-  screen.getByRole("radiogroup", {
-    name: "The VM's /home in cloud storage",
-  });
-
 describe("deleting a VM", () => {
-  it("a cloud /home VM: deleting /home is the default, and says what it means", async () => {
+  it("a cloud-drive VM: deleting it deletes the drive, said plainly; there is no Keep option", async () => {
     const user = userEvent.setup();
     const onDelete = jest.fn();
     render(
       <ComputeVmDeleteDialog
-        vm={vm()}
+        vm={vm({ state: "ready", desired_state: "running" })}
         onCancel={() => {}}
         onDelete={onDelete}
       />,
     );
-    expect(
-      await screen.findByRole("dialog", { name: "Delete gpu-box?" }),
-    ).toBeInTheDocument();
-    expect(choices()).toBeInTheDocument();
-    expect(screen.getByRole("radio", { name: /Delete \/home/ })).toBeChecked();
-    expect(
-      screen.getByRole("radio", { name: /Keep \/home/ }),
-    ).not.toBeChecked();
-    expect(
-      screen.getByText(CLOUD_HOME_DELETE_TEXT, { exact: false }),
-    ).toBeInTheDocument();
-    // the destructive choice is the default, but not called "recommended"
-    const dialog = screen.getByRole("dialog", { name: "Delete gpu-box?" });
-    expect(dialog).not.toHaveTextContent(/recommended/i);
-    expect(dialog).not.toHaveTextContent(/unreadable/i);
-    // no provider home volume to retain: no claim that one is
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete gpu-box?",
+    });
+    expect(dialog).toHaveTextContent(CLOUD_HOME_DELETE_TEXT);
+    expect(dialog).toHaveTextContent(
+      "Deleting this VM also deletes its cloud drive (/home).",
+    );
+    expect(dialog).toHaveTextContent(
+      "Deleting the drive is permanent and can't be undone",
+    );
+    expect(dialog).toHaveTextContent(CLOUD_HOME_STOP_INSTEAD_TEXT);
+    // (William, Dec 18 2026: no Keep for cloud drives)
+    expect(screen.queryByRole("radiogroup")).toBeNull();
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(dialog).not.toHaveTextContent(/Keep \/home|Kept \/home/);
     expect(dialog).not.toHaveTextContent(HOME_VOLUME_RETAINED_TEXT);
-    expect(dialog).not.toHaveTextContent(CLOUD_HOME_KEEP_RUNNING_TEXT);
-    await user.click(screen.getByRole("button", { name: "Delete VM" }));
+    await user.click(
+      screen.getByRole("button", { name: "Delete VM and drive" }),
+    );
     await waitFor(() => expect(onDelete).toHaveBeenCalledWith("delete"));
   });
 
@@ -74,31 +69,6 @@ describe("deleting a VM", () => {
     });
     expect(dialog).toHaveTextContent(HOME_VOLUME_RETAINED_TEXT);
     expect(dialog).not.toHaveTextContent(CLOUD_HOME_DELETE_TEXT);
-  });
-
-  it("keeping /home is chosen from the keyboard", async () => {
-    const user = userEvent.setup();
-    const onDelete = jest.fn();
-    render(
-      <ComputeVmDeleteDialog
-        vm={vm({ state: "ready", desired_state: "running" })}
-        onCancel={() => {}}
-        onDelete={onDelete}
-      />,
-    );
-    const del = await screen.findByRole("radio", { name: /Delete \/home/ });
-    del.focus();
-    await user.keyboard("{ArrowDown}");
-    const keep = screen.getByRole("radio", { name: /Keep \/home/ });
-    expect(keep).toBeChecked();
-    expect(keep).toHaveFocus();
-    // a running VM: /home is saved first, then the server is deleted
-    expect(
-      screen.getByRole("dialog", { name: "Delete gpu-box?" }),
-    ).toHaveTextContent(CLOUD_HOME_KEEP_RUNNING_TEXT);
-    expect(screen.queryByText(/stop it/i)).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Delete VM" }));
-    await waitFor(() => expect(onDelete).toHaveBeenCalledWith("keep"));
   });
 
   it("a VM without cloud /home has no choice to make", async () => {

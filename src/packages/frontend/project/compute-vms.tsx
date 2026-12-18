@@ -4634,10 +4634,11 @@ export function ProjectComputeVms({
   const deleteVm = async (vm: ComputeVm, cloudHome?: CloudHomeOnDelete) => {
     setError(undefined);
     setDeleteVmTarget(undefined);
-    // the owner must say what happens to a cloud /home: never left implicit
-    if (vmHasCloudHome(vm) && !cloudHome) {
+    // deleting a cloud drive is never left implicit: the dialog says so,
+    // and the request says cloud_home: "delete"
+    if (vmHasCloudHome(vm) && cloudHome !== "delete") {
       setError(
-        `Choose whether to delete or keep the /home of '${vm.name}' before deleting it.`,
+        `Deleting '${vm.name}' deletes its cloud drive (/home): confirm it in the delete dialog.`,
       );
       return;
     }
@@ -4653,11 +4654,9 @@ export function ProjectComputeVms({
       });
       if (!completed) return;
       setNotice(
-        cloudHome === "keep"
-          ? `VM '${vm.name}' is being deleted; its /home is kept under Kept /home data.`
-          : cloudHome === "delete"
-            ? `VM '${vm.name}' is being deleted, with its /home.`
-            : `VM '${vm.name}' is being deleted.`,
+        cloudHome === "delete"
+          ? `VM '${vm.name}' is being deleted, with its cloud drive (/home).`
+          : `VM '${vm.name}' is being deleted.`,
       );
       setKeptHomesRefresh((n) => n + 1);
       await load();

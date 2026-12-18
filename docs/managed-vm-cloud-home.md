@@ -320,9 +320,17 @@ A snapshot outside these is forgotten; data that no kept snapshot references is 
 
 Built in `server/compute/cloud-home/deletion.ts`.
 
-**Deleting a cloud /home VM** (`compute.deleteVm`, `cocalc vm delete <vm> --delete-home --confirm <name|id>` or `--keep-home`). What happens to its /home is never assumed for the owner:
+**Keep /home is removed** (William, Dec 18 2026, 12:09 PM PST: "Let's eliminate that completely ... there's absolutely no need for kept /home"). Deleting a cloud-drive VM deletes its drive; to keep /home, stop the VM (a stopped VM can start on any machine, provider or region). Provider-volume Keep (Hyperstack, RunPod home volumes) is unchanged. The removal is staged (SA 12594, review, vanta):
 
-- The API requires `cloud_home` (`delete` or `keep`) from the owner; the CLI requires `--delete-home` (with `--confirm <name|id>`) or `--keep-home`; the dialog asks, with Delete selected by default.
+1. **Done: no new Keep.** `compute.deleteVm` of a cloud-drive VM requires `cloud_home: "delete"` from the owner and from agents alike (an omitted value is refused; it no longer means keep for an agent), and refuses `cloud_home: "keep"` (`CLOUD_HOME_KEEP_REMOVED`) before any authorization or change, so an old client, CLI or Keep approval is never reinterpreted as a delete. The dialog has no Keep option and says plainly that the drive is deleted and that this can't be undone ("Delete VM and drive"); the CLI needs `--delete-home --confirm <name|id>` and refuses `--keep-home` with an explanation. A Keep recorded before (`metadata.cloud_home_on_delete = keep`) still stands: the worker finishes it as recorded, and a later delete of that VM is refused (409), never turned into a shred.
+2. **Before step 3:** drain in-flight Keeps (VMs with a recorded Keep not yet detached, queued system deletions) and old workers, then record per bay the counts of live kept rows, attached Keep-pending rows and queued system deletions (numbers only) in the release record.
+3. **When every count is zero:** remove the Kept /home list and `deleteKeptCloudVolume`, kept notices and expiry, the system-kept path, the Keep code in `recordVmDeletion` and the worker, and `kept_at` and the kept day flag in the meter (historical kept-day rows stay attributed); keep cleanup retries and billing history.
+
+Open with William: what the system does instead of keeping (expired lease, unpaid, course end).
+
+**Deleting a cloud /home VM** (`compute.deleteVm`, `cocalc vm delete <vm> --delete-home --confirm <name|id>`). Deleting the drive is never assumed:
+
+- The API requires `cloud_home: "delete"` (owner or agent); the CLI requires `--delete-home` (with `--confirm <name|id>`); the dialog says what is deleted.
 - An agent that doesn't say keeps it. An agent's deletion needs the owner's approval, and the approval request shows (and is bound to) the disposition.
 - **Decided once**, under the VM's lock, recorded as `compute_vms.metadata.cloud_home_on_delete`: the same request again changes nothing; a different one is refused. A kept /home can be deleted later on its own (below).
 - **Kept across the worker's writes:** a write of the VM's metadata keeps `cloud_home_on_delete` as the row has it, and `desired_state='deleted'` is never changed by an update (`updateComputeVm`), so a worker writing from a copy it read before a long step (a restore) can't drop the decision. A start marks the VM ready only if it is still meant to run that server, checked under the lock deletions take (`updateComputeVmIf`); otherwise the deletion (or stop) goes on, saving /home first if it is kept.
