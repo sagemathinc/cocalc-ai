@@ -137,9 +137,9 @@ describe("reading a run's result", () => {
   });
 });
 
-test("the readiness check: exactly v1 of the home policy, the grace, and the flags a run passes", () => {
+test("the readiness check: exactly v2 of the home policy, the grace, and the flags a run passes", () => {
   const ok = {
-    v: 1,
+    v: 2,
     policy: "home",
     last: 3,
     hourly: 0,
@@ -151,10 +151,10 @@ test("the readiness check: exactly v1 of the home policy, the grace, and the fla
   };
   const json = (o: any) => JSON.stringify(o);
   expect(homePolicyMatches(json(ok))).toBe(true);
-  // (sb-cloud's real output, #1131 0b2d2d1, key order as printed)
+  // (sb-cloud's real output, #1131 0bf0f75, key order as printed)
   expect(
     homePolicyMatches(
-      '{"cli_flags":["--no-lock-age"],"daily":0,"grace_hours":48,"hourly":0,"last":3,"monthly":0,"policy":"home","v":1,"weekly":0}',
+      '{"cli_flags":["--no-lock-age"],"daily":0,"grace_hours":48,"hourly":0,"last":3,"monthly":0,"policy":"home","v":2,"weekly":0}',
     ),
   ).toBe(true);
   expect(homePolicyMatches(json({ ...ok, grace_hours: 72 }))).toBe(true);
@@ -169,7 +169,11 @@ test("the readiness check: exactly v1 of the home policy, the grace, and the fla
     { ...ok, extra: true },
     noFlags,
     { ...ok, cli_flags: [] }, // the run's flag not accepted
-    { ...ok, v: 2 },
+    { ...ok, v: 1 },
+    { ...ok, v: 3 },
+    { ...ok, v: "2" },
+    // v1 (#1131 ba7dae8): no_lock_age instead of cli_flags
+    { ...noFlags, v: 1, no_lock_age: true },
     { ...ok, policy: "ckpt" },
     { ...ok, last: 8, hourly: 24, daily: 7, weekly: 4 }, // the older tiered policy
     { ...ok, last: 4 },
