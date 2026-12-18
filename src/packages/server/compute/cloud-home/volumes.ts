@@ -855,3 +855,16 @@ export async function finishCloudHomeSaveRequests(
     [vm_id, seq, ok],
   );
 }
+
+/** Whether a hub retention run holds the volume now (retention.ts): the
+ * VM's saves wait until it is done (sagebrush-agent #1183 interim rule). */
+export async function cloudVolumeRetentionRunning(
+  id: string,
+): Promise<boolean> {
+  const { rows } = await getPool().query(
+    `SELECT 1 FROM compute_cloud_volumes
+      WHERE id=$1 AND retention_running_until > NOW()`,
+    [id],
+  );
+  return rows.length > 0;
+}

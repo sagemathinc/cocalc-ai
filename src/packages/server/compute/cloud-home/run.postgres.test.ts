@@ -318,7 +318,8 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         discard_requested_at timestamp, discard_requested_by uuid,
         push_skipped_since timestamp, stored_bytes bigint,
         pushed_bytes_since_measured bigint, save_request_seq bigint,
-        save_done_seq bigint, save_done_ok boolean);
+        save_done_seq bigint, save_done_ok boolean,
+        retention_running_until timestamp);
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
       CREATE TABLE compute_cloud_home_buckets(region varchar(16) PRIMARY KEY,
         bucket text, location text, location_verified boolean,
@@ -462,6 +463,39 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     expect(await pushCloudVolume(ctx1, "home", "refresh")).toMatchObject({
       ok: false,
       reason: "not-restored",
+    });
+  });
+
+  test("a save waits while a hub retention run holds the volume (#1183 interim): no command runs, nothing recorded", async () => {
+    const vm_id = randomUUID();
+    const vm = new FakeVm();
+    const ctx = context(vm, await instance(vm_id, 1), vm_id);
+    expect(await restoreCloudVolume(ctx, "home")).toEqual({ ok: true });
+    const volume = (await getVmCloudVolume(vm_id, "home"))!;
+    await pool.query(
+      "UPDATE compute_cloud_volumes SET retention_running_until=NOW() + interval '1 hour' WHERE id=$1",
+      [volume.id],
+    );
+    const before = vm.commands.length;
+    for (const reason of ["refresh", "stop"] as const) {
+      expect(await pushCloudVolume(ctx, "home", reason)).toMatchObject({
+        ok: false,
+        reason: "error",
+        message: expect.stringContaining("retried after it"),
+      });
+    }
+    expect(vm.commands.length).toBe(before);
+    expect((await getVmCloudVolume(vm_id, "home"))!).toMatchObject({
+      head_generation: volume.head_generation,
+      last_push_error_at: null,
+    });
+    // an expired hold (a hub that died mid-run) doesn't block saves
+    await pool.query(
+      "UPDATE compute_cloud_volumes SET retention_running_until=NOW() - interval '1 second' WHERE id=$1",
+      [volume.id],
+    );
+    expect(await pushCloudVolume(ctx, "home", "refresh")).toMatchObject({
+      ok: true,
     });
   });
 
