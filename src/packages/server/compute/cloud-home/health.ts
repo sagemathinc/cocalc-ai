@@ -22,6 +22,14 @@ import getLogger from "@cocalc/backend/logger";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import { getCloudHomeConfig } from "./config";
 import {
+  bucketUsable,
+  checkParentKeyScope,
+  loadBucketStatuses,
+  vmHomeBucketName,
+  type VmHomeBucketStatus,
+} from "./buckets";
+import { R2_REGIONS, R2_REGION_LABELS } from "@cocalc/util/consts/r2-regions";
+import {
   checkHubSbCloud,
   hubSecretsLocation,
   sweepStaleHubRunDirs,
@@ -57,6 +65,14 @@ export interface CloudHomeHealthDeps {
     sha256: string;
   }) => Promise<boolean>;
   secretsOnTmpfs: () => Promise<boolean>;
+  /** r2_bucket_prefix */
+  bucketPrefix: () => Promise<string>;
+  /** this bay's last check of the per-region buckets */
+  buckets: () => Promise<VmHomeBucketStatus[]>;
+  /** the parent key's scope problems, or why they couldn't be read */
+  parentKeyScope: () => Promise<
+    { problems: string[] } | { error: string } | undefined
+  >;
 }
 
 const defaultDeps: CloudHomeHealthDeps = {
@@ -81,10 +97,56 @@ const defaultDeps: CloudHomeHealthDeps = {
     return await sbCloudSupportsRetention(binary);
   },
   secretsOnTmpfs: async () => (await hubSecretsLocation()).tmpfs,
+  bucketPrefix: async () => (await getCloudHomeConfig())?.bucketPrefix ?? "",
+  buckets: loadBucketStatuses,
+  parentKeyScope: () => checkParentKeyScope(),
 };
+
+/** Each region's bucket as health lines; critical when one exists but isn't
+ * usable (wrong location, or a configuration it couldn't fix). */
+export function bucketHealth(
+  prefix: string,
+  statuses: readonly VmHomeBucketStatus[],
+): { level: CloudHomeHealth["level"]; details: string[]; usable: number } {
+  let level: CloudHomeHealth["level"] = "healthy";
+  const details: string[] = [];
+  let usable = 0;
+  for (const region of R2_REGIONS) {
+    const label = `${R2_REGION_LABELS[region]} (${region})`;
+    let expected: string;
+    try {
+      expected = vmHomeBucketName(prefix, region);
+    } catch (err) {
+      level = "critical";
+      details.push(`Storage ${label}: ${(err as Error).message}`);
+      continue;
+    }
+    const status = statuses.find((s) => s.region === region);
+    if (!status || status.bucket !== expected) {
+      if (level === "healthy") level = "warning";
+      details.push(
+        `Storage ${label}: ${expected} not checked yet; no new volumes there until it is.`,
+      );
+    } else if (bucketUsable(status)) {
+      usable += 1;
+      details.push(
+        `Storage ${label}: ${expected}, location ${status.location} verified ${status.checked_at.toISOString()}.`,
+      );
+    } else {
+      level = "critical";
+      details.push(
+        `Storage ${label}: ${expected} NOT USABLE (no new volumes there): ${status.problems.join("; ") || "not verified"}.`,
+      );
+    }
+  }
+  return { level, details, usable };
+}
 
 export const RETENTION_GATE_MESSAGE =
   "New cloud /home VMs are disabled on this site until an admin turns on scheduled retention for cloud /home (and installs an sb-cloud that supports forget and prune): without it every saved version of /home, including deleted files, is kept forever. An admin may override this with the site setting “Managed VM /home: allow without retention”.";
+
+export const NO_STORAGE_MESSAGE =
+  "New cloud /home VMs are disabled on this site: no region's cloud /home storage has been verified yet (an admin can see why in the cloud /home health).";
 
 /** The admin-facing state of cloud /home on this hub. Never throws. */
 export async function cloudHomeHealth(
@@ -163,6 +225,31 @@ export async function cloudHomeHealth(
           : "New cloud /home VMs are refused until retention is ready, or an admin sets Managed VM /home: allow without retention.",
       );
     }
+    const buckets = bucketHealth(
+      await deps.bucketPrefix(),
+      await deps.buckets(),
+    );
+    if (buckets.level === "critical") level = "critical";
+    else if (buckets.level === "warning" && level === "healthy") {
+      level = "warning";
+    }
+    details.push(...buckets.details);
+    // the parent key: exactly the cloud /home buckets (a wider one is wider
+    // exposure if it leaks; temporary credentials are per volume anyway)
+    const scope = await deps.parentKeyScope();
+    if (scope && "error" in scope) {
+      if (level === "healthy") level = "warning";
+      details.push(`Parent key scope not verified: ${scope.error}`);
+    } else if (scope && scope.problems.length) {
+      level = "critical";
+      details.push(
+        `Parent key scope is wrong (Managed VM /home R2 access key): ${scope.problems.join("; ")}.`,
+      );
+    } else if (scope) {
+      details.push(
+        "Parent key scope: exactly the cloud /home buckets, verified.",
+      );
+    }
     if (!(await deps.secretsOnTmpfs())) {
       if (level === "healthy") level = "warning";
       details.push(
@@ -171,7 +258,9 @@ export async function cloudHomeHealth(
     }
     const summary =
       level === "critical"
-        ? "Cloud /home saves and restores will fail: the hub can't run its sb-cloud."
+        ? check.ok
+          ? "Cloud /home storage needs attention: a bucket or the parent key isn't as required."
+          : "Cloud /home saves and restores will fail: the hub can't run its sb-cloud."
         : level === "warning"
           ? "Cloud /home works, but is not ready for real users."
           : "Cloud /home: the hub runs its sb-cloud and retention is on.";
@@ -183,14 +272,22 @@ export async function cloudHomeHealth(
       // (a new cloud /home VM needs the pinned build installed and running
       //  on the hub, sandboxed or under the development override, whatever
       //  the retention override says: every save and restore needs it.
-      //  check.ok implies the pin was verified: the probe runs only then)
-      newVmsAllowed: !!binary && check.ok && (retentionReady || override),
+      //  check.ok implies the pin was verified: the probe runs only then.
+      //  A new VM also needs a verified bucket in some region; which region
+      //  is checked when the VM is created.)
+      newVmsAllowed:
+        !!binary &&
+        check.ok &&
+        (retentionReady || override) &&
+        buckets.usable > 0,
       refusal:
         !binary || !check.ok
           ? `New cloud /home VMs are disabled on this site: ${check.error ?? "the hub can't run its sb-cloud"}`
-          : retentionReady || override
-            ? undefined
-            : RETENTION_GATE_MESSAGE,
+          : !(retentionReady || override)
+            ? RETENTION_GATE_MESSAGE
+            : buckets.usable === 0
+              ? NO_STORAGE_MESSAGE
+              : undefined,
     };
   } catch (err) {
     return {

@@ -55,6 +55,7 @@ import {
   recordCloudVolumeUnchangedPush,
   setCloudVolumeError,
   type CloudVolume,
+  type CloudVolumePlacement,
 } from "./volumes";
 
 export interface VmShellResult {
@@ -95,7 +96,10 @@ export interface CloudHomeContext {
     instance: string;
   };
   r2: CloudHomeR2Parent;
-  bucket: string;
+  /** where this VM's volumes go when they are first created (its cloud
+   * /home region's verified bucket); existing volumes keep their recorded
+   * bucket */
+  placement: () => Promise<CloudVolumePlacement>;
   shell: VmShell;
   /** progress of the running sb-cloud command, parsed (numbers and phase
    * names only): sb-cloud's raw output is never handed out, since it may
@@ -437,7 +441,7 @@ async function restoreCloudVolumeOnce(
     owner_account_id: ctx.vm.owner_account_id,
     owning_bay_id: ctx.vm.owning_bay_id,
     role,
-    bucket: ctx.bucket,
+    placement: ctx.placement,
     instance: ctx.vm.instance,
   });
   let initializedNow = false;

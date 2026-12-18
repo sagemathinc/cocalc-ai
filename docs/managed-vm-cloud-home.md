@@ -166,6 +166,20 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
   - The verify step takes about 3–5 min per 20–40 GB; `--verify=index` is the fast triage. The hub also refuses a restored HEAD older than the last confirmed save.
 - Credentials expired: re-mint and retry.
 
+## Buckets: one per R2 region (decided Dec 17, 2026, William)
+
+- **Names:** `${r2_bucket_prefix}-vmhome-${region}`, one for each of the six R2 regions (`wnam`, `enam`, `weur`, `eeur`, `apac`, `oc`). There is no bucket setting.
+- **Created and configured by the hub** (`server/compute/cloud-home/buckets.ts`). Every bay's worker checks all six hourly, with the R2 admin token. A missing bucket is created with its region as the location hint. Then each bucket is configured, and the configuration is read back from R2; only what R2 reports counts:
+  - **Location:** R2's reported location must be the region asked for. If R2 put the bucket anywhere else, it is not usable: no new volume goes there, and the health check is critical. (A hint is only a hint; a bucket can't be moved, so an admin must delete it and let the hub create it again.)
+  - **Lock:** exactly one rule, on `lock/`, 7 days (below).
+  - **Lifecycle:** only a rule that aborts incomplete multipart uploads. No rule ever expires or moves objects, on `vols/` or anywhere else: saved versions are removed only by sb-cloud's retention, and an expiry would delete the live data of a /home that hasn't changed. Any other rule is replaced.
+  - **No public access:** the r2.dev URL is turned off; a custom domain or Sippy makes the bucket unusable (to be removed by an admin in Cloudflare).
+  - R2 has no object versioning and no replication, so there is nothing to turn off.
+- **The check's results** are kept per bay in `compute_cloud_home_buckets` (a cache). A bucket is usable only if its last check passed. The health check lists every region: verified, NOT USABLE (with the reason), or not checked yet.
+- **A volume's region and bucket are fixed when it is created** and recorded on its row (`compute_cloud_volumes.region` and `bucket`). Every later start, save, restore, retention run and deletion uses the recorded bucket, never the settings or the VM's region. A prefix change or a VM move doesn't move a volume. Volumes from before the per-region buckets have no `region` and keep their bucket.
+- **Which region:** chosen when the VM is created (`createVm`'s `cloud_home_region`, offered under the create form's advanced options; only regions whose bucket is verified, listed in the catalog's `cloud_home_regions`). The default is the region nearest the VM (`mapCloudRegionToR2Region` of its provider region). It is stored as `metadata.cloud_home_region`. If the region's bucket isn't usable, the VM isn't created; a VM whose first start finds its region's bucket unusable gets no volume, and the start fails with the reason.
+- **Teardown and usage:** a site's Cloudflare teardown includes the vmhome buckets as owned, and removes each one's lock rule before deleting its objects. The R2 usage report marks them (purpose `cloud-home`, region, volumes recorded and measured bytes on this bay), and its audit counts `vols/` and `lock/` separately.
+
 ## R2 layout and lock (decided Dec 16, 2026 with sec2 and sb-cloud; verified on R2)
 
 - **Layout:** sb-cloud's `SBCLOUD_LAYOUT=locked` (target Dec 22) puts the repository at `lock/vols/<vol>/repo/` and the create-only `sbx/` objects at `lock/vols/<vol>/sbx/`. HEAD, TRASH, `bases/` and the search manifest stay at `vols/<vol>/`. Nothing that is ever deleted or rewritten lives under `lock/`.
@@ -178,7 +192,8 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
   - after the lock age, delete works (the age counts from each object's creation);
   - HEAD takes conditional PUTs, and a stale one is refused (412);
   - another volume is refused under both roots (403).
-- **Dedicated parent key** (verified Dec 16, 2026): VM credentials are minted, with the hub's R2 admin token, from a parent key used for nothing else: an R2 token with Object Read & Write on the one bucket.
+- **Dedicated parent key** (verified Dec 16, 2026): VM credentials are minted, with the hub's R2 admin token, from a parent key used for nothing else: an R2 token with Object Read & Write on exactly the six vmhome buckets.
+  - **Its scope is checked:** the health check reads the key's policies (with the admin token, as an account token or else a user token). Any other bucket, an account-wide grant or a wildcard is critical, as is a vmhome bucket the key lacks (saves there would fail). If the policies can't be read, that is a warning ("not verified").
   - The parent caps what can be minted: a read-only parent refuses read-write mints.
   - The key's own API token can't mint at all.
   - **Rotating it is the emergency revoke.** Rolling the key cut off every live temporary credential within about 5 s (403 SignatureDoesNotMatch), long before the 3 h TTL.
@@ -217,7 +232,7 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
 
 **Before production (owner: William):**
 
-- Create a dedicated VM /home parent key for the production bucket or buckets: Object Read & Write, limited to them, used for nothing else. Set only its key id and the bucket in the site settings; the hub never needs its secret.
+- Create a dedicated VM /home parent key: Object Read & Write, limited to exactly the six `${r2_bucket_prefix}-vmhome-*` buckets, used for nothing else. Set only its key id in the site settings; the hub never needs its secret. The buckets must exist first (the hub creates them; see Buckets).
 - Delete any stored copy of a VM /home key's secret (on lite2b: `/run/secrets/cocalc/r2-vm-home`).
 - In the Cloudflare dashboard, confirm and narrow the R2 admin API token (`r2_api_token`) to "Workers R2 Storage: Edit" for this account only. Remove any Workers permission. Give it an expiry (e.g. 90 days) and rotate it before then: create the new token, update `r2_api_token`, then delete the old one.
 
@@ -238,7 +253,11 @@ Each of these is a gate; the launch health check "Managed VM cloud /home" (Admin
 - [ ] **The pinned sb-cloud has forget and prune** (sagebrush-agent #1131) and runs on the hub (the health check runs `sb-cloud --help` through the sandbox; see "Installing sb-cloud").
 - [ ] **Scheduled retention is on** (`managed_vm_home_retention_enabled`), and `managed_vm_home_allow_without_retention` is off. Without retention every saved version of /home, including deleted files, is kept forever.
 - [ ] **One full retention run recorded** on a real volume: a `cloud_home_retention_run` audit event, `stored_bytes` set, no `retention_error`.
-- [ ] **The bucket has no object versioning and no replication** (Cloudflare dashboard): either would keep copies of deleted and pruned objects outside the hub's control, so neither the cleanup nor retention would remove them.
+- [ ] **Every region's bucket is verified** (health: six "Storage ..." lines, none NOT USABLE): location as requested, the `lock/` rule, no expiry, no public access.
+- [ ] **The parent key's scope is verified** (health: "Parent key scope: exactly the cloud /home buckets, verified."). If the admin token can't read token policies, check it in the dashboard and record that here.
+- [ ] **No object versioning and no replication** on the vmhome buckets (R2 has neither today; re-check if Cloudflare adds them): either would keep copies of deleted and pruned objects outside the hub's control.
+- [ ] **Database backups are kept for more than 7 days, and that is accepted** (see Deletion, "Database backups"): a deleted volume's password stays in the backups for their retention window, and its data stays in R2 for up to 7 days (the `lock/` rule) plus a day.
+- [ ] **The 5 lite2b test volumes were recreated in the new buckets** and passed (start, saves, stop, restore), before the old single bucket was deleted.
 - [ ] **Hub-side sb-cloud is sandboxed** (`COCALC_SB_CLOUD_SANDBOX`; see "sb-cloud on the hub"): it parses repository data that VMs write. Enforced: without it (or the development override) the hub runs no sb-cloud and refuses new cloud /home VMs. Before real users: `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED` is unset, the health check names the sandbox, and the canary check above passes (the sandboxed process can't read the hub's config directory). Record one real readiness run too: on the production hub, with the real pinned binary through the sandbox, the launch health check shows `Hub sb-cloud: pinned build <sha256 prefix>` and names the sandbox (the probe, `sb-cloud --help`, was once tested only against a stub and called a flag the real binary lacks).
 - [ ] **Saves while running work on every provider used** (a periodic save succeeds within 15 minutes of a start on RunPod, Hyperstack and Nebius; no `save_overdue`).
 - [ ] The "Before production" items above (dedicated parent key, narrowed admin token).
@@ -285,6 +304,7 @@ Built in `server/compute/cloud-home/deletion.ts`.
   - From that commit on, the live system can't open the repository: the volume password decrypts the repository key, and the hub's copy is gone. The only other copy, in the running server's tmpfs, goes with the server.
   - **Credentials already minted** for the volume can't be revoked one by one (R2): the shred records each one not yet expired as retired (`cloud_home_credential_retired`, reason `shred`), and the server holding it is deleted, but until its expiry (at most 3 h; 1 h for a periodic save's) it would still let its holder read or write the volume's objects. Writing new objects there gains nothing: the cleanup keeps the volume's row until the latest such credential has expired, then lists and deletes the volume's objects once more before the row goes (outcome `waiting`). Reading them needs the password. Rotating the parent key cuts them off at once (see the runbook).
   - **Database backups:** The shred holds for the live database. The bay's PITR and base backups keep the old `password_encrypted` for their retention window, and with the site master key it still decrypts. But a backup holds only the encrypted password; the data is only in R2. So the repository stays openable from a backup until the R2 cleanup has finished (up to 7 days plus a day for the retry), given no versioning or replication on the bucket (see the pilot checklist). After that a restored password opens nothing.
+  - **So crypto-deletion is complete only when both are true:** the R2 cleanup has finished, or every database backup from before the shred has expired. Database backups are kept longer than 7 days, so in practice the R2 cleanup is what ends it: deleted /home data can be recovered, by someone holding a database backup and the site master key, for at most about 8 days after the deletion.
   - A stop that is still waiting to save treats a deleting volume as having nothing to save.
 - **Keep /home**: the volume stays readable and is recorded with an audit event (`cloud_home_volume_kept`). When the provider has confirmed the server's deletion, the worker detaches it (`vm_id` NULL, `detached_from_vm_id` and `detached_at` set).
   - A running VM's /home is saved first, exactly like a stop's final save (quiesce, push, release); only then is the server deleted. If that save can't be done, the server is kept (and billed) and the owner told, as for a stop; their "Stop and discard unsaved changes" lets the deletion go on.
@@ -348,7 +368,8 @@ Built in `server/compute/cloud-home/deletion.ts`.
 ## Data location
 
 - **While a VM runs,** its /home is in plaintext on the disk of the VM's provider (RunPod, Hyperstack or Nebius), in the VM's region, like any provider disk.
-- **At rest,** /home is in Cloudflare R2, encrypted by `sb-cloud` with the volume's password (which the hub keeps encrypted with the site keyring). The bucket's location and jurisdiction are recorded with the site's R2 settings (compliance record, open).
+- **At rest,** /home is in Cloudflare R2, encrypted by `sb-cloud` with the volume's password (which the hub keeps encrypted with the site keyring), in the bucket of the volume's R2 region (see Buckets).
+- **The location promise:** a volume's data is stored only in the R2 region recorded on it: the one its owner chose when creating the VM, or else the one nearest the VM. The hub places a volume only in a bucket whose location R2 reports as that region, re-checks every bucket hourly, and never moves a volume to another region. What this does not cover: while the VM runs, /home is on the provider's disk in the VM's region, which may be elsewhere; and R2's regions are locations Cloudflare reports, not a jurisdiction (no EU jurisdiction bucket is used).
 - **Moves across providers and regions** (allowed for a stopped cloud /home VM) copy /home to the new provider: the next start restores it onto a server of the chosen provider, in the chosen region.
 - **Measured throughput** (Dec 17, 2026, 23–32 GB of /home between RunPod US-KS-2 or EU-RO-1 and the test bucket): save about 160–270 MB/s, restore about 200–300 MB/s.
 

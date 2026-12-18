@@ -69,7 +69,7 @@ describePostgres(
         home_bay_id text);
       CREATE TABLE compute_cloud_volumes(
         id uuid PRIMARY KEY, vm_id uuid, owner_account_id uuid,
-        owning_bay_id varchar(64), role varchar(16), bucket text,
+        owning_bay_id varchar(64), role varchar(16), bucket text, region varchar(16),
         password_encrypted text, state varchar(16), restored_instance text,
         detached_from_vm_id uuid, delete_requested_at timestamp,
         delete_requested_by uuid, delete_reason varchar(32),

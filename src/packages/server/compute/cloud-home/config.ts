@@ -7,13 +7,17 @@
 // with the R2 admin API token (r2_api_token) from the dedicated VM /home
 // parent key, named by its id only: the hub never holds that key's secret,
 // so rolling it in Cloudflare (the emergency revoke) needs no change here.
+// Volumes live in one bucket per R2 region, `${r2_bucket_prefix}-vmhome-
+// ${region}` (buckets.ts); a volume's bucket is recorded on its row when it
+// is created, and never derived again.
 
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import type { CloudHomeR2Parent } from "./credentials";
 
 export interface CloudHomeConfig {
   r2: CloudHomeR2Parent;
-  bucket: string;
+  /** r2_bucket_prefix: the buckets are `${bucketPrefix}-vmhome-${region}` */
+  bucketPrefix: string;
 }
 
 export function cloudHomeConfigFromSettings(
@@ -26,13 +30,13 @@ export function cloudHomeConfigFromSettings(
       api_token: value("r2_api_token"),
       parent_access_key_id: value("managed_vm_home_r2_access_key_id"),
     },
-    bucket: value("managed_vm_home_r2_bucket"),
+    bucketPrefix: value("r2_bucket_prefix"),
   };
   if (
     !config.r2.account_id ||
     !config.r2.api_token ||
     !config.r2.parent_access_key_id ||
-    !config.bucket
+    !config.bucketPrefix
   ) {
     return undefined;
   }

@@ -11,6 +11,13 @@ import {
   sbCloudBinaryPath,
 } from "@cocalc/server/compute/cloud-home/lifecycle";
 import { assertNewCloudHomeVmAllowed } from "@cocalc/server/compute/cloud-home/health";
+import { usableVmHomeRegions } from "@cocalc/server/compute/cloud-home/buckets";
+import {
+  mapCloudRegionToR2Region,
+  parseR2Region,
+  R2_REGION_LABELS,
+  type R2Region,
+} from "@cocalc/util/consts/r2-regions";
 import { cloudHomeStatuses } from "@cocalc/server/compute/cloud-home/status";
 import {
   CLOUD_HOME_PROVIDERS,
@@ -1173,6 +1180,42 @@ async function cloudHomeAvailable(): Promise<boolean> {
   }
 }
 
+/** The R2 regions whose cloud /home bucket this bay has verified. */
+async function cloudHomeUsableRegions(): Promise<R2Region[]> {
+  try {
+    const config = await getCloudHomeConfig();
+    return config ? await usableVmHomeRegions(config.bucketPrefix) : [];
+  } catch (err) {
+    catalogLogger.warn("cloud /home regions unavailable", { err: `${err}` });
+    return [];
+  }
+}
+
+/** The R2 region of a new cloud /home VM's storage: the one asked for, else
+ * the one nearest the VM; either way, one whose bucket is verified. */
+async function resolveNewCloudHomeRegion(
+  requested: string | undefined,
+  vmRegion: string,
+): Promise<R2Region> {
+  const asked = `${requested ?? ""}`.trim();
+  const region = asked
+    ? parseR2Region(asked)
+    : mapCloudRegionToR2Region(vmRegion);
+  if (!region) {
+    throw new Error(`unknown cloud /home region '${asked}'`);
+  }
+  const usable = await cloudHomeUsableRegions();
+  if (!usable.includes(region)) {
+    throw new Error(
+      `cloud /home storage in ${R2_REGION_LABELS[region]} isn't available on this site right now` +
+        (usable.length
+          ? ` (available: ${usable.map((r) => R2_REGION_LABELS[r]).join(", ")})`
+          : ""),
+    );
+  }
+  return region;
+}
+
 export async function getCatalog(opts: {
   account_id?: string;
 }): Promise<ComputeCatalog> {
@@ -1281,11 +1324,17 @@ export async function getCatalog(opts: {
   const cloudHomeProviders = (await cloudHomeAvailable())
     ? CLOUD_HOME_PROVIDERS.filter((p) => providers.includes(p))
     : [];
+  const cloudHomeRegions = cloudHomeProviders.length
+    ? await cloudHomeUsableRegions()
+    : [];
   return {
     sponsored_home_volumes: sponsoredHomeVolumes,
     providers,
     ...(cloudHomeProviders.length
-      ? { cloud_home_providers: cloudHomeProviders }
+      ? {
+          cloud_home_providers: cloudHomeProviders,
+          cloud_home_regions: cloudHomeRegions,
+        }
       : {}),
     provider_catalogs: providerCatalogs,
     ...(Object.keys(providerErrors).length
@@ -1440,6 +1489,10 @@ export async function createVm(
     throw new Error(
       "Home volume funding version changed; review its independent storage policy",
     );
+  if (opts.cloud_home_region != null && opts.cloud_home !== true) {
+    throw new Error("cloud_home_region is only for cloud /home VMs");
+  }
+  let cloudHomeRegion: R2Region | undefined;
   if (opts.cloud_home === true) {
     if (homeVolume || opts.temporary_home) {
       throw new Error(
@@ -1459,6 +1512,10 @@ export async function createVm(
     }
     // retention ready (or an admin's override): see cloud-home/health.ts
     await assertNewCloudHomeVmAllowed();
+    cloudHomeRegion = await resolveNewCloudHomeRegion(
+      opts.cloud_home_region,
+      region,
+    );
     // Account deletion shreds an account's volumes on its home bay only (no
     // inter-bay fan-out yet), so cloud /home volumes are created only there.
     if ((await getAccountHomeBayId(accountId)) !== getConfiguredBayId()) {
@@ -1845,8 +1902,13 @@ export async function createVm(
           : {}),
         // cloud /home: no volume (the VM's own disk is a working copy),
         // restored at start, saved every 15 min and before every stop
+        // (with the region of its storage, fixed when the volume is made)
         ...(!homeVolume && opts.cloud_home === true
-          ? { temporary_home: true, cloud_home: true }
+          ? {
+              temporary_home: true,
+              cloud_home: true,
+              cloud_home_region: cloudHomeRegion,
+            }
           : {}),
         ssh_public_keys:
           !configureProjectSsh && sshPublicKey ? [sshPublicKey] : [],

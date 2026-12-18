@@ -42,6 +42,12 @@ import {
 } from "./policy";
 import { recordCloudVolumeEvent } from "./audit";
 import { getCloudHomeConfig } from "./config";
+import { vmHomePlacement } from "./buckets";
+import {
+  mapCloudRegionToR2Region,
+  parseR2Region,
+  type R2Region,
+} from "@cocalc/util/consts/r2-regions";
 import {
   pushCloudVolume,
   removeCloudVolumeSecrets,
@@ -87,6 +93,8 @@ export interface CloudHomeVm {
   owning_bay_id: string;
   instance_generation: number;
   metadata?: Record<string, any> | null;
+  /** the provider region the VM runs in */
+  region?: string | null;
   /** when the VM last became ready (with /home restored) */
   ready_at?: Date | null;
 }
@@ -224,6 +232,19 @@ export async function ensureSbCloudInstalled(shell: VmShell): Promise<void> {
   }
 }
 
+/** The R2 region of a VM's cloud /home: the one chosen at creation
+ * (metadata.cloud_home_region), else the one nearest the VM's provider
+ * region. Only used to place a new volume; an existing volume's region is the
+ * one recorded on its row. */
+export function cloudHomeRegion(
+  vm: Pick<CloudHomeVm, "metadata" | "region">,
+): R2Region {
+  return (
+    parseR2Region(vm.metadata?.cloud_home_region) ??
+    mapCloudRegionToR2Region(vm.region)
+  );
+}
+
 async function contextFor(
   vm: CloudHomeVm,
   shell: VmShell,
@@ -242,7 +263,9 @@ async function contextFor(
       instance: cloudHomeInstance(vm),
     },
     r2: config.r2,
-    bucket: config.bucket,
+    // a new volume goes to its region's verified bucket; asked only when the
+    // volume doesn't exist yet (an existing one keeps its recorded bucket)
+    placement: () => vmHomePlacement(config.bucketPrefix, cloudHomeRegion(vm)),
     shell,
     // R2's HEAD as the hub reads it: the restore decision, and every save's
     // confirmation (never only the VM's word)

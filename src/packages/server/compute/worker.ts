@@ -194,6 +194,10 @@ import {
 import { maintainKeptCloudVolumes } from "./cloud-home/expiry";
 import { sweepDeletedAccountCompute } from "./cloud-home/account-sweep";
 import { runCloudVolumeRetention } from "./cloud-home/retention";
+import {
+  refreshVmHomeBuckets,
+  VMHOME_BUCKET_CHECK_INTERVAL_MS,
+} from "./cloud-home/buckets";
 import { cloudHomeHubStartup } from "./cloud-home/health";
 import {
   STOP_PUSH_RETRY_MS,
@@ -5172,6 +5176,27 @@ export function startComputeVmWorker(
         cloudVolumeRetentionRunning = false;
       });
   }, intervalMs);
+  // Cloud /home's per-region buckets: created, configured and verified
+  // hourly (and soon after start); a region's new volumes wait for its
+  // bucket to be verified.
+  let vmHomeBucketCheckRunning = false;
+  let lastVmHomeBucketCheck = 0;
+  const vmHomeBucketTimer = setInterval(() => {
+    if (
+      stopped ||
+      !queueSchemaReady ||
+      vmHomeBucketCheckRunning ||
+      Date.now() - lastVmHomeBucketCheck < VMHOME_BUCKET_CHECK_INTERVAL_MS
+    )
+      return;
+    lastVmHomeBucketCheck = Date.now();
+    vmHomeBucketCheckRunning = true;
+    void refreshVmHomeBuckets()
+      .catch((err) => logger.warn("cloud /home bucket check failed", { err }))
+      .finally(() => {
+        vmHomeBucketCheckRunning = false;
+      });
+  }, intervalMs);
   const stopTimer = setInterval(() => {
     if (stopped || !queueSchemaReady || stopSweepRunning) return;
     stopSweepRunning = true;
@@ -5199,5 +5224,6 @@ export function startComputeVmWorker(
     clearInterval(cloudHomeTimer);
     clearInterval(cloudVolumeCleanupTimer);
     clearInterval(cloudVolumeRetentionTimer);
+    clearInterval(vmHomeBucketTimer);
   };
 }

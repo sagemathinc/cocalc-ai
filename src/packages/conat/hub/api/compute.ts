@@ -300,6 +300,10 @@ export interface CreateComputeVmRequest {
    * whose other VMs keep the boot disk). Only for providers in the
    * catalog's cloud_home_providers. */
   cloud_home?: boolean;
+  /** cloud /home only: the Cloudflare R2 region its storage is in (one of
+   * the catalog's cloud_home_regions). Omitted: the region nearest the VM.
+   * Fixed for the volume's life. */
+  cloud_home_region?: string;
   expected_home_volume_funding_version?: string;
   funding_mode?: ManagedComputeFundingMode;
   ssh_public_key?: string;
@@ -395,6 +399,9 @@ export interface ComputeCatalog {
   /** Providers on which a VM may keep /home in the site's cloud storage
    * (empty unless the site has cloud /home set up). */
   cloud_home_providers?: ManagedComputeProviderId[];
+  /** The R2 regions whose cloud /home storage is verified: where a new
+   * cloud /home may be kept (a VM's default is the one nearest it). */
+  cloud_home_regions?: string[];
   funding_modes: Array<{
     value: ManagedComputeFundingMode;
     label: string;

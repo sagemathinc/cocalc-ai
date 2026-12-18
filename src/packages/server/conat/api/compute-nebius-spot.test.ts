@@ -212,7 +212,12 @@ jest.mock("@cocalc/server/compute/cloud-home/health", () => ({
 jest.mock("@cocalc/server/compute/cloud-home/config", () => ({
   ...jest.requireActual("@cocalc/server/compute/cloud-home/config"),
   getCloudHomeConfig: async () =>
-    cloudHomeConfigured ? { bucket: "test" } : undefined,
+    cloudHomeConfigured ? { bucketPrefix: "test" } : undefined,
+}));
+// the regions whose cloud /home bucket is verified
+let mockUsableCloudHomeRegions = ["enam", "weur"];
+jest.mock("@cocalc/server/compute/cloud-home/buckets", () => ({
+  usableVmHomeRegions: async () => mockUsableCloudHomeRegions,
 }));
 jest.mock("node:fs/promises", () => ({
   ...jest.requireActual("node:fs/promises"),
@@ -223,6 +228,7 @@ jest.mock("@cocalc/server/compute/volume-db", () => ({
   resolveOwnedComputeVolume: async () => mockOwnedVolume,
 }));
 
+import { mapCloudRegionToR2Region } from "@cocalc/util/consts/r2-regions";
 import {
   createVm,
   resizeVolume,
@@ -895,6 +901,82 @@ describe("a cloud /home VM on Nebius", () => {
     expect(row.boot_disk_gb).toBe(100);
     expect(row.metadata).toMatchObject({ cloud_home: true });
     expect(Number(row.metadata.billing.stopped_rate.hourly_cost_usd)).toBe(0);
+  });
+
+  describe("the region of its storage", () => {
+    afterEach(() => {
+      mockUsableCloudHomeRegions = ["enam", "weur"];
+    });
+    const created = () => (insertComputeVm.mock.calls[0] as any)[0];
+
+    it("by default, the R2 region nearest the VM, recorded on the VM", async () => {
+      await expect(
+        createVm(
+          createRequest({ pricing_model: "on_demand", cloud_home: true }),
+        ),
+      ).rejects.toThrow(STOP);
+      expect(created().metadata.cloud_home_region).toBe(
+        mapCloudRegionToR2Region(created().region),
+      );
+    });
+
+    it("a chosen region (verified) overrides the default", async () => {
+      const nearest = mapCloudRegionToR2Region(
+        createRequest({ pricing_model: "on_demand" }).region,
+      );
+      const other = nearest === "enam" ? "weur" : "enam";
+      await expect(
+        createVm(
+          createRequest({
+            pricing_model: "on_demand",
+            cloud_home: true,
+            cloud_home_region: other.toUpperCase(),
+          }),
+        ),
+      ).rejects.toThrow(STOP);
+      expect(created().metadata.cloud_home_region).toBe(other);
+    });
+
+    it("is refused in a region whose storage isn't verified, or unknown", async () => {
+      await expect(
+        createVm(
+          createRequest({
+            pricing_model: "on_demand",
+            cloud_home: true,
+            cloud_home_region: "oc",
+          }),
+        ),
+      ).rejects.toThrow(
+        "cloud /home storage in Oceania isn't available on this site right now (available: Eastern North America, Western Europe)",
+      );
+      await expect(
+        createVm(
+          createRequest({
+            pricing_model: "on_demand",
+            cloud_home: true,
+            cloud_home_region: "mars",
+          }),
+        ),
+      ).rejects.toThrow("unknown cloud /home region 'mars'");
+      mockUsableCloudHomeRegions = [];
+      await expect(
+        createVm(
+          createRequest({ pricing_model: "on_demand", cloud_home: true }),
+        ),
+      ).rejects.toThrow(/isn't available on this site right now$/);
+      expect(insertComputeVm).not.toHaveBeenCalled();
+    });
+
+    it("is only for cloud /home VMs", async () => {
+      await expect(
+        createVm(
+          createRequest({
+            pricing_model: "on_demand",
+            cloud_home_region: "enam",
+          }),
+        ),
+      ).rejects.toThrow("cloud_home_region is only for cloud /home VMs");
+    });
   });
 
   it("is refused off the account's home bay (no inter-bay shred yet)", async () => {
