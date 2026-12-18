@@ -34,10 +34,11 @@ import {
   enqueueComputeWork,
   BILLING_STOP_KEY,
   enqueueExpiredComputeVms,
-  markExpiredStopsGivenUp,
+  listExpiredStopsGivenUp,
+  markExpiredStopGivenUp,
   LEASE_EXPIRED_STOP_RETRY_LIMIT,
-  isLegacySystemDeleteKey,
-  revertLegacySystemDeletion,
+  revertLegacySystemDeletions,
+  revertLegacySystemVolumeDeletions,
   finishComputeWork,
   heartbeatComputeWork,
   renewCurrentComputeWorkLease,
@@ -932,16 +933,53 @@ export async function enforceComputeVolumeFunding() {
   }
 }
 
+/** Deletions the system decided before stop-first become stops (VMs) or
+ * are cancelled (volumes) before any work is claimed; each gets a
+ * reconcile. (remove() and deleteVolume() check again, for one claimed
+ * before this pass.) */
+async function revertLegacySystemDeletionsBeforeWork() {
+  for (const id of await revertLegacySystemDeletions()) {
+    logger.info("legacy system deletion turned into a stop", { vm_id: id });
+    await enqueueComputeWork({
+      resource_id: id,
+      action: "reconcile",
+      idempotency_key: `legacy-revert:${id}`,
+    });
+  }
+  for (const id of await revertLegacySystemVolumeDeletions()) {
+    logger.info("legacy system volume deletion reverted: kept", {
+      volume_id: id,
+    });
+    await enqueueComputeWork({
+      resource_kind: "volume",
+      resource_id: id,
+      action: "reconcile_volume",
+      idempotency_key: `legacy-revert-volume:${id}`,
+    });
+  }
+}
+
 /** An expired VM whose stop was retried to the limit and still isn't
  * stopped (e.g. a final save of its cloud drive that keeps failing): it is
  * left running (stop first, never delete), and the admins are told once. */
 async function alertExpiredStopsGivenUp() {
-  for (const vm of await markExpiredStopsGivenUp()) {
+  for (const vm of await listExpiredStopsGivenUp()) {
     logger.warn("expired VM not stopped after retries", { vm_id: vm.id });
-    void adminAlert({
-      subject: `Managed VM past its deletion deadline could not be stopped: ${vm.name}`,
-      body: `VM ${vm.id} (account ${vm.owner_account_id}) passed its deletion deadline, but ${LEASE_EXPIRED_STOP_RETRY_LIMIT} stops in a row did not stop it (state: ${vm.state}). CoCalc no longer retries; it is not deleted. Check why the stop fails (e.g. a blocked final save of its cloud drive), then stop it.`,
-    });
+    try {
+      // (marked only once the alert was sent: a failure is retried on the
+      //  next pass)
+      await adminAlert({
+        subject: `Managed VM past its deletion deadline could not be stopped: ${vm.name}`,
+        body: `VM ${vm.id} (account ${vm.owner_account_id}) passed its deletion deadline, but ${LEASE_EXPIRED_STOP_RETRY_LIMIT} stops in a row did not stop it (state: ${vm.state}). CoCalc no longer retries; it is not deleted. Check why the stop fails (e.g. a blocked final save of its cloud drive, or the provider), then stop it.`,
+        errorOnFail: true,
+      });
+      await markExpiredStopGivenUp(vm.id);
+    } catch (err) {
+      logger.warn("give-up alert not sent (retried next pass)", {
+        vm_id: vm.id,
+        err: `${err}`.slice(0, 200),
+      });
+    }
   }
 }
 
@@ -3834,6 +3872,14 @@ async function cleanupOldLocation(vm: ComputeVmRow) {
 }
 
 async function remove(vm: ComputeVmRow) {
+  // stop first, never delete first: a deletion the system decided before
+  // stop-first becomes a stop here, the one place a VM is removed, so it
+  // holds whichever work item gets here (delete, reconcile, start, ...)
+  if ((await revertLegacySystemDeletions({ id: vm.id })).length) {
+    logger.info("legacy system deletion turned into a stop", { vm_id: vm.id });
+    const kept = await getComputeVmById(vm.id);
+    return kept ? await reconcile(kept) : undefined;
+  }
   if (
     cloudHomeEnabled(vm) &&
     vm.metadata?.[CLOUD_HOME_ON_DELETE_KEY] === "keep"
@@ -4011,6 +4057,21 @@ async function resizeVolume(volume: ComputeVolumeRow) {
 async function deleteVolume(volume: ComputeVolumeRow) {
   if (volume.deleted_at)
     return await closeVolumeBilling(await recoverCourseVolumeFunding(volume));
+  // stop first, never delete first: only a volume meant to be deleted, and
+  // not one whose deletion the system decided before stop-first (kept)
+  if (volume.desired_state !== "deleted") {
+    logger.warn("delete work for a volume not meant to be deleted: ignored", {
+      volume_id: volume.id,
+    });
+    return;
+  }
+  if ((await revertLegacySystemVolumeDeletions({ id: volume.id })).length) {
+    logger.info("legacy system volume deletion reverted: kept", {
+      volume_id: volume.id,
+    });
+    const kept = await getComputeVolumeById(volume.id);
+    return kept ? await reconcileVolume(kept) : undefined;
+  }
   if (hasCourseVolumeFunding(volume)) {
     volume = await recoverCourseVolumeFunding(volume);
     if (volume.attached_vm_id) {
@@ -4651,18 +4712,8 @@ export async function handleComputeWork(row: ComputeWorkRow) {
         });
         return;
       }
-      // a deletion the system queued before stop-first: the VM is kept
-      if (
-        isLegacySystemDeleteKey(row.idempotency_key) &&
-        (await revertLegacySystemDeletion(vm.id))
-      ) {
-        logger.info("legacy system deletion turned into a stop", {
-          vm_id: vm.id,
-          key: row.idempotency_key,
-        });
-        const kept = await getComputeVmById(vm.id);
-        return kept ? await reconcile(kept) : undefined;
-      }
+      // (a deletion the system decided before stop-first is turned into a
+      //  stop by remove(), whatever work reaches it first)
       return await remove(vm);
     case "reconcile":
       return await reconcile(vm);
@@ -4915,6 +4966,7 @@ export function startComputeVmWorker(
         // once: stale hub sb-cloud run dirs; can this hub run sb-cloud?
         void cloudHomeHubStartup();
       }
+      await revertLegacySystemDeletionsBeforeWork();
       await enqueueExpiredComputeVms();
       await alertExpiredStopsGivenUp();
       await enqueueScheduledComputeStops();

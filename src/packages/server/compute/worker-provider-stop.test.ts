@@ -10,6 +10,8 @@
 const STOP_REACHED = "provider stop reached";
 const ACCESS_SYNC_REACHED = "project access sync reached";
 let vmRow: any;
+// (whether the mocked VM carries the system's legacy deletion mark)
+let legacyMarked = false;
 let capabilityOverrides: Record<string, unknown> = {};
 const updateComputeVm = jest.fn(async (_id: string, patch: any) => {
   vmRow = { ...vmRow, ...patch };
@@ -99,13 +101,15 @@ jest.mock("./db", () => ({
   enqueueComputeWork: async () => undefined,
   // (the expiry sweep's locked step for one VM, against this mock)
   enqueueExpiredComputeVms: (...a: any[]) => (enqueueExpired as any)(...a),
-  revertLegacySystemDeletion: async (id: string) => {
-    if (vmRow.id !== id || vmRow.desired_state !== "deleted") return false;
-    // (as the SQL: an explicit deletion carries one of these markers)
+  // (the provenance query, against this mock: a legacy key on the VM's work
+  //  stands for the system's mark; an explicit deletion carries a marker)
+  revertLegacySystemDeletions: async ({ id }: { id: string }) => {
+    if (vmRow.id !== id || vmRow.desired_state !== "deleted") return [];
     const md = vmRow.metadata ?? {};
-    if (md.cloud_home_on_delete || md.delete_requested_by) return false;
+    if (md.cloud_home_on_delete || md.delete_requested_by) return [];
+    if (!legacyMarked) return [];
     vmRow = { ...vmRow, desired_state: "stopped", state: "stopping" };
-    return true;
+    return [id];
   },
 }));
 jest.mock("./project-access", () => ({
@@ -388,9 +392,20 @@ describe("delete work", () => {
     }
   });
 
-  it.each(["expire:x", "billing-delete:x:y", "course-delete:x:e"])(
-    "a legacy system deletion (%s) becomes a stop: the VM is kept",
-    async (key) => {
+  afterEach(() => {
+    legacyMarked = false;
+  });
+
+  it.each([
+    ["delete", "expire:x"],
+    ["delete", "billing-delete:x:y"],
+    ["delete", "course-delete:x:e"],
+    // an ordinary reconcile reaching it before the delete job
+    ["reconcile", "reconcile-1"],
+  ])(
+    "a legacy system deletion reached by %s work (%s) becomes a stop: the VM is kept",
+    async (action, key) => {
+      legacyMarked = true;
       vmRow = gcpVm({ state: "deleting", desired_state: "deleted" });
       inspectProviderComputeVm.mockResolvedValue({
         status: "stopped",
@@ -400,7 +415,13 @@ describe("delete work", () => {
           metadata: {},
         },
       });
-      await deleteWork(key).catch(() => undefined);
+      await handleComputeWork({
+        id: "work-2",
+        resource_kind: "vm",
+        resource_id: vmRow.id,
+        action,
+        idempotency_key: key,
+      } as any).catch(() => undefined);
       expect(vmRow.desired_state).toBe("stopped");
       for (const [, patch] of updateComputeVm.mock.calls as any[]) {
         expect(patch.state).not.toBe("deleting");
@@ -416,6 +437,7 @@ describe("delete work", () => {
   ])(
     "deleted by %s after a legacy item was queued: still deleted (finding 119)",
     async (_who, metadata) => {
+      legacyMarked = true;
       vmRow = gcpVm({ state: "deleting", desired_state: "deleted", metadata });
       inspectProviderComputeVm.mockResolvedValue({
         status: "stopped",
@@ -427,6 +449,12 @@ describe("delete work", () => {
       });
       await deleteWork("expire:x").catch(() => undefined);
       expect(vmRow.desired_state).toBe("deleted");
+      // the removal went on
+      expect(
+        (updateComputeVm.mock.calls as any[]).some(
+          ([, patch]) => patch.state === "deleting",
+        ),
+      ).toBe(true);
     },
   );
 });

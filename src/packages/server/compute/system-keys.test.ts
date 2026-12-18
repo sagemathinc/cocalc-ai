@@ -8,6 +8,7 @@ import {
   BILLING_STOP_KEY,
   LEASE_EXPIRED_STOP_KEY,
   LEASE_EXPIRED_STOP_RETRY_KEY,
+  LEGACY_SYSTEM_VOLUME_DELETE_KEYS,
   isLegacySystemDeleteKey,
 } from "./db";
 
@@ -20,6 +21,14 @@ describe("system work keys", () => {
       `${LEASE_EXPIRED_STOP_KEY}x:2026`,
       `${LEASE_EXPIRED_STOP_RETRY_KEY}x:1`,
       `${BILLING_STOP_KEY}x:2026`,
+      ...LEGACY_SYSTEM_VOLUME_DELETE_KEYS.map((p) => `${p}x`),
+      "legacy-revert:x",
+      "legacy-revert-volume:x",
+      "course-stop:x:e",
+      "course-x",
+      "volume-funding-stop:x:e",
+      "spot-price-stop:x:1:t",
+      "account-delete:x",
     ]) {
       expect(isReservedSystemKey(key)).toBe(true);
     }

@@ -40,7 +40,7 @@ function query(sql: string, params: any[] = []) {
     work.push(params);
     return { rows: [], rowCount: 1 };
   }
-  if (/UPDATE compute_vms SET/.test(sql)) {
+  if (/UPDATE compute_vms\s+SET/.test(sql)) {
     vmUpdates.push(params);
     return {
       rows: [{ ...ownedVm, desired_state: "deleted", state: "deleting" }],
@@ -214,6 +214,18 @@ describe("compute.deleteVm of a cloud /home VM", () => {
     await deleteVm(del());
     expect(mockRecordVmDeletion).not.toHaveBeenCalled();
     expect(vmUpdates).toHaveLength(1);
+    // the explicit deletion's marker, written on the current row
+    expect(vmUpdates[0]).toEqual([ownedVm.id, "human"]);
+  });
+
+  it("a key reserved for the system is refused before anything changes", async () => {
+    ownedVm = vm({ metadata: {} });
+    await expect(
+      deleteVm(del({ idempotency_key: "expire:x" })),
+    ).rejects.toThrow(/reserved/);
+    expect(vmUpdates).toEqual([]);
+    expect(events).toEqual([]);
+    expect(work).toEqual([]);
   });
 
   it("passes the choice on to the VM's owning bay", async () => {

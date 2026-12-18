@@ -653,9 +653,14 @@ function computeVmUpdateQuery(
   const assignments = entries.map(([key], index) => {
     const p = `$${index + 2}`;
     if (key === "metadata") {
-      // (kept across writes: the deletion disposition, and why CoCalc ended
-      //  the VM, cleared only by clearComputeVmSystemEnd)
-      return `metadata=COALESCE(${p}::jsonb, '{}'::jsonb)
+      // Server-owned keys: the deletion disposition, the explicit deletion
+      // marker, and why CoCalc ended the VM. Written only by their own SQL
+      // (recordVmDeletion, markComputeVmDeleteRequested, the expiry sweep;
+      // cleared by clearComputeVmSystemEnd), never from a snapshot: the
+      // incoming copy is dropped and the row's current value kept, so a
+      // stale snapshot can neither lose nor resurrect one.
+      return `metadata=(COALESCE(${p}::jsonb, '{}'::jsonb)
+             - '${DISPOSITION_KEY}' - 'system_end' - 'delete_requested_by')
         || jsonb_strip_nulls(jsonb_build_object(
              '${DISPOSITION_KEY}', compute_vms.metadata->'${DISPOSITION_KEY}',
              'system_end', compute_vms.metadata->'system_end',
@@ -1150,7 +1155,7 @@ export async function renewCurrentComputeWorkLease(): Promise<void> {
  * reconcile already in flight can lose the stop. A VM whose expiry stop
  * hasn't finished (not stopped, and no stop work queued or running) gets a
  * new stop work item on a later sweep (at most every 15 minutes, at most
- * LEASE_EXPIRED_STOP_RETRY_LIMIT times; then markExpiredStopsGivenUp
+ * LEASE_EXPIRED_STOP_RETRY_LIMIT times; then listExpiredStopsGivenUp
  * reports it to the admins); only the first one is a notice. */
 export async function enqueueExpiredComputeVms(limit = 100, vm_id?: string) {
   const { rows } = await pool().query<{ id: string }>(
@@ -1165,6 +1170,12 @@ export async function enqueueExpiredComputeVms(limit = 100, vm_id?: string) {
                    AND state <> 'stopped'
                    AND COALESCE((metadata#>>'{system_end,retries}')::int, 0)
                        < ${LEASE_EXPIRED_STOP_RETRY_LIMIT}
+                   -- backoff on the VM row itself: a concurrent sweep that
+                   -- locks the row after this one committed re-checks this
+                   -- on the new row version (its snapshot of the work
+                   -- table below may be older)
+                   AND COALESCE((metadata#>>'{system_end,queued_at}')::timestamptz,
+                                '-infinity') < NOW() - interval '15 minutes'
                    AND NOT EXISTS (
                      SELECT 1 FROM compute_resource_work w
                       WHERE w.resource_id=c.id AND w.action='stop'
@@ -1172,27 +1183,42 @@ export async function enqueueExpiredComputeVms(limit = 100, vm_id?: string) {
                              -- (backoff: a stop that finished recently,
                              --  e.g. one waiting on a blocked final save)
                              OR w.updated_at > NOW() - interval '15 minutes'))))
-        ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED),
+        -- first stops before retries: blocked retries never hold up a
+        -- VM that is still meant to run
+        ORDER BY (desired_state='running') DESC, expires_at
+        LIMIT $1 FOR UPDATE SKIP LOCKED),
      marked AS (
        UPDATE compute_vms v
           SET desired_state='stopped', updated_at=NOW(), error='lease expired',
               metadata=jsonb_set(COALESCE(v.metadata,'{}'::jsonb), '{system_end}',
-                jsonb_build_object(
-                  'reason', 'lease_expired',
-                  'expires_at', v.expires_at,
-                  'at', COALESCE(v.metadata#>'{system_end,at}', to_jsonb(NOW())),
-                  'retry', (v.desired_state <> 'running'),
-                  'retries', COALESCE((v.metadata#>>'{system_end,retries}')::int, 0)
-                    + CASE WHEN v.desired_state <> 'running' THEN 1 ELSE 0 END))
+                CASE WHEN v.desired_state='running'
+                  -- a new expiry (a first stop): nothing carried over from
+                  -- an earlier one
+                  THEN jsonb_build_object(
+                    'reason', 'lease_expired',
+                    'expires_at', v.expires_at,
+                    'at', to_jsonb(NOW()),
+                    'retry', false,
+                    'queued_at', to_jsonb(NOW()),
+                    'retries', 0)
+                  ELSE jsonb_build_object(
+                    'reason', 'lease_expired',
+                    'expires_at', v.expires_at,
+                    'at', COALESCE(v.metadata#>'{system_end,at}', to_jsonb(NOW())),
+                    'retry', true,
+                    'queued_at', to_jsonb(NOW()),
+                    'retries', COALESCE((v.metadata#>>'{system_end,retries}')::int, 0) + 1)
+                END)
          FROM due WHERE v.id=due.id
        RETURNING v.id, v.expires_at, v.stop_generation, v.instance_generation,
-                 (v.metadata#>>'{system_end,retry}')::boolean AS retry)
+                 (v.metadata#>>'{system_end,retry}')::boolean AS retry,
+                 (v.metadata#>>'{system_end,retries}')::int AS retries)
      INSERT INTO compute_resource_work (
        id, resource_kind, resource_id, action, idempotency_key, payload,
        state, attempt, not_before, created_at, updated_at)
      SELECT gen_random_uuid(), 'vm', m.id, 'stop',
             CASE WHEN m.retry
-              THEN '${LEASE_EXPIRED_STOP_RETRY_KEY}' || m.id || ':' || floor(extract(epoch from clock_timestamp()))::bigint
+              THEN '${LEASE_EXPIRED_STOP_RETRY_KEY}' || m.id || ':' || to_char(m.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') || ':' || m.retries
               ELSE '${LEASE_EXPIRED_STOP_KEY}' || m.id || ':' || to_char(m.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
             END,
             jsonb_build_object('stop_generation', m.stop_generation,
@@ -1200,6 +1226,9 @@ export async function enqueueExpiredComputeVms(limit = 100, vm_id?: string) {
                                'reason', 'lease_expired'),
             'queued', 0, NULL, NOW(), NOW()
        FROM marked m
+     -- one active expiry stop per VM (the unique index
+     -- compute_resource_work_one_active_expiry_stop)
+     ON CONFLICT DO NOTHING
      RETURNING resource_id AS id`,
     [limit, vm_id ?? null],
   );
@@ -1211,15 +1240,14 @@ export async function enqueueExpiredComputeVms(limit = 100, vm_id?: string) {
 export const LEASE_EXPIRED_STOP_RETRY_LIMIT = 8;
 
 /** Expired VMs whose stop was retried LEASE_EXPIRED_STOP_RETRY_LIMIT times
- * and still isn't done (not stopped, no stop work queued or running):
- * marked (system_end.gave_up_at) and returned once, to alert the admins. */
-export async function markExpiredStopsGivenUp(): Promise<
+ * and still isn't done (not stopped, no stop work queued or running), not
+ * yet reported: the worker alerts, then marks each with
+ * markExpiredStopGivenUp (so a failed alert is retried on the next pass). */
+export async function listExpiredStopsGivenUp(): Promise<
   { id: string; name: string; owner_account_id: string; state: string }[]
 > {
   const { rows } = await pool().query(
-    `UPDATE compute_vms c
-        SET metadata=jsonb_set(c.metadata, '{system_end,gave_up_at}', to_jsonb(NOW())),
-            updated_at=NOW()
+    `SELECT id, name, owner_account_id, state FROM compute_vms c
       WHERE deleted_at IS NULL AND desired_state <> 'deleted'
         AND metadata#>>'{system_end,reason}'='lease_expired'
         AND state <> 'stopped'
@@ -1230,9 +1258,23 @@ export async function markExpiredStopsGivenUp(): Promise<
           SELECT 1 FROM compute_resource_work w
            WHERE w.resource_id=c.id AND w.action='stop'
              AND w.state IN ('queued','in_progress'))
-      RETURNING id, name, owner_account_id, state`,
+      LIMIT 100`,
   );
   return rows;
+}
+
+/** Record that the give-up was reported (system_end.gave_up_at); false if
+ * the VM's expiry state changed meanwhile (e.g. cleared by its owner). */
+export async function markExpiredStopGivenUp(id: string): Promise<boolean> {
+  const { rowCount } = await pool().query(
+    `UPDATE compute_vms
+        SET metadata=jsonb_set(metadata, '{system_end,gave_up_at}', to_jsonb(NOW())),
+            updated_at=NOW()
+      WHERE id=$1 AND metadata#>>'{system_end,reason}'='lease_expired'
+        AND NOT (metadata->'system_end' ? 'gave_up_at')`,
+    [id],
+  );
+  return !!rowCount;
 }
 
 /** The work key prefixes of deletions the system queued before stop-first
@@ -1247,22 +1289,129 @@ export function isLegacySystemDeleteKey(key?: string | null): boolean {
   return !!key && LEGACY_SYSTEM_DELETE_KEYS.some((p) => key.startsWith(p));
 }
 
-/** A deletion the system queued before stop-first becomes a stop: the VM is
- * kept. Only a VM the system marked (no owner disposition, not deleted yet);
- * an owner's or account deletion is never undone. Returns whether it was
- * reverted. */
-export async function revertLegacySystemDeletion(id: string): Promise<boolean> {
-  const { rowCount } = await pool().query(
-    `UPDATE compute_vms
+/** The work key prefixes of volume deletions the system queued before
+ * stop-first (unfunded, course storage ended). */
+export const LEGACY_SYSTEM_VOLUME_DELETE_KEYS = [
+  "billing-delete-volume:",
+  "course-volume-delete:",
+];
+
+const likeAny = (col: string, prefixes: string[]) =>
+  `(${prefixes.map((p) => `${col} LIKE '${p}%'`).join(" OR ")})`;
+
+/** Deletions the system decided before stop-first become stops: the VM is
+ * kept (stop first, never delete first). Classified by the state itself,
+ * not by whichever work item comes first (a delete job, or a reconcile or
+ * start that would remove a VM meant to be deleted):
+ *
+ * - a SYSTEM deletion: a legacy system delete key on the VM's work (any
+ *   state), or what those paths wrote: error 'lease expired' (expiry) or
+ *   billing enforcement 'deprovision_pending' (unpaid);
+ * - never an EXPLICIT one: every explicit deletion (the owner's deleteVm,
+ *   account deletion, the cloud drive choice) records a 'delete' event
+ *   and, since stop-first, a marker (delete_requested_by or
+ *   cloud_home_on_delete) that metadata writes keep.
+ *
+ * `id` limits it to one VM (the worker's check before removing a VM);
+ * without it, a batch (the worker's pass before claiming work). Returns
+ * the reverted VMs; each is left with a stop intent and the reason
+ * (metadata.system_end, legacy). */
+export async function revertLegacySystemDeletions(
+  opts: { id?: string; limit?: number } = {},
+): Promise<string[]> {
+  const { rows } = await pool().query<{ id: string }>(
+    `WITH due AS (
+       SELECT id FROM compute_vms v
+        WHERE desired_state='deleted' AND deleted_at IS NULL
+          AND ($1::uuid IS NULL OR id=$1::uuid)
+          AND NOT (COALESCE(metadata,'{}'::jsonb) ? '${DISPOSITION_KEY}')
+          AND NOT (COALESCE(metadata,'{}'::jsonb) ? 'delete_requested_by')
+          AND NOT EXISTS (
+            SELECT 1 FROM compute_resource_events e
+             WHERE e.resource_kind='vm' AND e.resource_id=v.id
+               AND e.action='delete')
+          AND (v.error='lease expired'
+               OR v.metadata#>>'{billing,enforcement,state}'='deprovision_pending'
+               OR EXISTS (
+                 SELECT 1 FROM compute_resource_work w
+                  WHERE w.resource_id=v.id AND w.action='delete'
+                    AND ${likeAny("w.idempotency_key", LEGACY_SYSTEM_DELETE_KEYS)}))
+        LIMIT $2 FOR UPDATE SKIP LOCKED)
+     UPDATE compute_vms v
         SET desired_state='stopped',
-            state=CASE WHEN state='deleting' THEN 'stopping' ELSE state END,
+            state=CASE WHEN v.state='deleting' THEN 'stopping' ELSE v.state END,
+            metadata=jsonb_set(COALESCE(v.metadata,'{}'::jsonb), '{system_end}',
+              jsonb_build_object(
+                'reason', CASE
+                  WHEN v.metadata#>>'{billing,enforcement,state}'='deprovision_pending'
+                    THEN 'billing_unpaid'
+                  WHEN v.metadata#>'{billing,course_funding}' IS NOT NULL
+                       AND v.error IS DISTINCT FROM 'lease expired'
+                    THEN 'course_funding_ended'
+                  ELSE 'lease_expired' END,
+                'expires_at', v.expires_at,
+                'at', to_jsonb(NOW()),
+                'legacy', true)),
             updated_at=NOW()
-      WHERE id=$1 AND desired_state='deleted' AND deleted_at IS NULL
-        AND NOT (COALESCE(metadata,'{}'::jsonb) ? '${DISPOSITION_KEY}')
-        AND NOT (COALESCE(metadata,'{}'::jsonb) ? 'delete_requested_by')`,
-    [id],
+       FROM due WHERE v.id=due.id
+     RETURNING v.id`,
+    [opts.id ?? null, opts.limit ?? 100],
   );
-  return !!rowCount;
+  return rows.map((r) => r.id);
+}
+
+/** The same for volumes (compute_volumes): a volume deletion the system
+ * decided before stop-first (a legacy key on its work, or no 'delete'
+ * event while unfunded or past its course storage) becomes ready again:
+ * kept. An owner's deletion always has a 'delete' event. */
+export async function revertLegacySystemVolumeDeletions(
+  opts: { id?: string; limit?: number } = {},
+): Promise<string[]> {
+  const { rows } = await pool().query<{ id: string }>(
+    `WITH due AS (
+       SELECT id FROM compute_volumes v
+        WHERE desired_state='deleted' AND deleted_at IS NULL
+          AND ($1::uuid IS NULL OR id=$1::uuid)
+          AND NOT EXISTS (
+            SELECT 1 FROM compute_resource_events e
+             WHERE e.resource_kind='volume' AND e.resource_id=v.id
+               AND e.action='delete')
+          AND (v.metadata#>>'{billing,enforcement,state}'='unfunded'
+               OR v.metadata#>>'{billing,course_funding,service_ended_at}' IS NOT NULL
+               OR EXISTS (
+                 SELECT 1 FROM compute_resource_work w
+                  WHERE w.resource_id=v.id AND w.action='delete_volume'
+                    AND ${likeAny("w.idempotency_key", LEGACY_SYSTEM_VOLUME_DELETE_KEYS)}))
+        LIMIT $2 FOR UPDATE SKIP LOCKED)
+     UPDATE compute_volumes v
+        SET desired_state='ready',
+            state=CASE WHEN v.state='deleting' THEN 'ready' ELSE v.state END,
+            updated_at=NOW()
+       FROM due WHERE v.id=due.id
+     RETURNING v.id`,
+    [opts.id ?? null, opts.limit ?? 100],
+  );
+  return rows.map((r) => r.id);
+}
+
+/** An explicit deletion (the owner's or an agent's deleteVm, of a VM
+ * without a cloud drive): the intent and its marker in one statement on the
+ * current row (never a metadata snapshot). The first marker stays. */
+export async function markComputeVmDeleteRequested(
+  id: string,
+  requested_by: string,
+): Promise<ComputeVmRow | undefined> {
+  const { rows } = await pool().query<ComputeVmRow>(
+    `UPDATE compute_vms
+        SET desired_state='deleted', state='deleting',
+            metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb), '{delete_requested_by}',
+              COALESCE(metadata->'delete_requested_by', to_jsonb($2::text))),
+            updated_at=NOW()
+      WHERE id=$1 AND deleted_at IS NULL
+      RETURNING *`,
+    [id, requested_by],
+  );
+  return rows[0];
 }
 
 /** Forget why CoCalc ended the VM (metadata.system_end): its owner

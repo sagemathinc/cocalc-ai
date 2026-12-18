@@ -47,7 +47,7 @@ import {
   type DeletedAccountSweepDeps,
 } from "./account-sweep";
 import { shredAccountCloudVolumes } from "./deletion";
-import { revertLegacySystemDeletion } from "../db";
+import { revertLegacySystemDeletions } from "../db";
 
 describePostgres(
   "a deleted account's VMs and volumes (real PostgreSQL)",
@@ -80,6 +80,7 @@ describePostgres(
         desired_state text, metadata jsonb, owner_account_id uuid,
         owning_bay_id text, project_id uuid, public_hostname text,
         bootstrap_revision text, funding_mode text, deleted_at timestamp,
+        error text, expires_at timestamp,
         updated_at timestamp);
       CREATE TABLE compute_resource_events(id uuid PRIMARY KEY,
         resource_kind text, resource_id uuid, owner_account_id uuid,
@@ -209,7 +210,7 @@ describePostgres(
       expect((await vmRow(legacy)).metadata.delete_requested_by).toBe(
         "account-delete",
       );
-      expect(await revertLegacySystemDeletion(legacy)).toBe(false);
+      expect(await revertLegacySystemDeletions({ id: legacy })).toEqual([]);
       expect((await vmRow(legacy)).desired_state).toBe("deleted");
     });
 
