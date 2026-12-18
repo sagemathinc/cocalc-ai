@@ -372,7 +372,7 @@ describe("a VM past its deletion deadline", () => {
 });
 
 // Stop first: delete work deletes only a VM meant to be deleted, and a
-// deletion the system queued before the upgrade becomes a stop (review W4).
+// deletion the system queued before the upgrade becomes a stop.
 describe("delete work", () => {
   const deleteWork = (key: string) =>
     handleComputeWork({
@@ -435,7 +435,7 @@ describe("delete work", () => {
     ["account deletion", { delete_requested_by: "account-delete" }],
     ["a cloud drive choice", { cloud_home_on_delete: "keep" }],
   ])(
-    "deleted by %s after a legacy item was queued: still deleted (finding 119)",
+    "deleted by %s after a legacy item was queued: still deleted",
     async (_who, metadata) => {
       legacyMarked = true;
       vmRow = gcpVm({ state: "deleting", desired_state: "deleted", metadata });

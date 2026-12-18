@@ -190,7 +190,7 @@ describePostgres(
         )
       ).rows;
 
-    test("a VM the system had marked for deletion before stop-first (finding 119): the account's deletion is never turned back into a stop", async () => {
+    test("a VM the system had marked for deletion before stop-first: the account's deletion is never turned back into a stop", async () => {
       const owner = await account();
       const legacy = await vm(owner, { desired_state: "deleted" });
       await pool.query(

@@ -936,7 +936,7 @@ describe("compute VM durable state", () => {
     expect(marked.rows[0].reason).toBe("lease_expired");
   });
 
-  it("an ordinary reconcile already in flight can't swallow the expiry stop (review W4)", async () => {
+  it("an ordinary reconcile already in flight can't swallow the expiry stop", async () => {
     const vm = await insertComputeVm(
       vmInput({ expires_at: new Date(Date.now() - 60_000) }),
     );
@@ -1005,7 +1005,7 @@ describe("compute VM durable state", () => {
     expect(await enqueueExpiredComputeVms()).toBe(0);
   });
 
-  it("two sweeps can't both queue an expiry stop (review 1): the row-level backoff and the unique index", async () => {
+  it("two sweeps can't both queue an expiry stop: the row-level backoff and the unique index", async () => {
     const vm = await insertComputeVm(
       vmInput({ expires_at: new Date(Date.now() - 60_000) }),
     );
@@ -1038,7 +1038,7 @@ describe("compute VM durable state", () => {
     ).rejects.toThrow(/duplicate key|unique/);
   });
 
-  it("fresh expiries go first: blocked retries never hold up a VM still meant to run (review 1)", async () => {
+  it("fresh expiries go first: blocked retries never hold up a VM still meant to run", async () => {
     const old = new Date(Date.now() - 3_600_000);
     const blocked: string[] = [];
     for (let i = 0; i < 3; i++) {
@@ -1079,7 +1079,7 @@ describe("compute VM durable state", () => {
     expect(rows.map((r) => r.n)).toEqual([2, 2, 2]);
   });
 
-  it("server-owned metadata never comes from a snapshot (review MUST 2)", async () => {
+  it("server-owned metadata never comes from a snapshot", async () => {
     const vm = await insertComputeVm(
       vmInput({ expires_at: new Date(Date.now() - 60_000) }),
     );
@@ -1119,7 +1119,7 @@ describe("compute VM durable state", () => {
     expect(row.metadata.stop_cleanup_pending).toBe(true);
   });
 
-  it("a new expiry starts fresh: nothing carried over from a given-up one (review MUST 2)", async () => {
+  it("a new expiry starts fresh: nothing carried over from a given-up one", async () => {
     const vm = await insertComputeVm(
       vmInput({ expires_at: new Date(Date.now() - 60_000) }),
     );
@@ -1206,7 +1206,7 @@ describe("compute VM durable state", () => {
     expect((await r()).system_end).toBeUndefined();
   });
 
-  describe("deletions the system decided before stop-first (review 2, finding 119)", () => {
+  describe("deletions the system decided before stop-first", () => {
     const markDeleted = (id: string, extra = "") =>
       getPool().query(
         `UPDATE compute_vms SET state='deleting', desired_state='deleted'${extra} WHERE id=$1`,
@@ -1347,7 +1347,7 @@ describe("compute VM durable state", () => {
       );
     });
 
-    it("an owner's volume deletion is never reverted, even before its event is written (vanta MUST-1, SA 121)", async () => {
+    it("an owner's volume deletion is never reverted, even before its event is written", async () => {
       // unfunded: what the revert looks for
       const vol = await insertComputeVolume(
         volumeInput({

@@ -9,8 +9,7 @@ import { join } from "node:path";
 // A caller's idempotency key is validated (e.g. refused for a prefix reserved
 // for the system) before anything changes: every managed-compute API
 // function that validates it does so as its first statement, so a refusal
-// never follows a write (review on #1802: deleteVolume and setVmTtl wrote,
-// then threw).
+// never follows a write.
 describe("managed-compute idempotency keys", () => {
   const source = readFileSync(
     join(__dirname, "..", "conat/api/compute.ts"),

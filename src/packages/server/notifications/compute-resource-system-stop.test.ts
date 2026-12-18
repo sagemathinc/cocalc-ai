@@ -4,11 +4,11 @@
  */
 
 // The notice when CoCalc ends a VM (stop first, never delete first): why,
-// what is kept and billed, and how to use it again (vanta, #1802).
+// what is kept and billed, and how to use it again.
 
 import { systemStopText } from "./compute-resource";
 
-it("a requested stop says it is stopping; only a completed one says stopped (review)", () => {
+it("a requested stop says it is stopping; only a completed one says stopped", () => {
   expect(
     systemStopText({ reason: "lease_expired", phase: "requested" }),
   ).toContain("so CoCalc is stopping it.");
@@ -65,7 +65,7 @@ it.each([
   "billing_unpaid",
   "lease_expired_stop_failed",
 ] as const)(
-  "%s: the payer's copy has its own text, about a student's VM (vanta SHOULD-1)",
+  "%s: the payer's copy has its own text, about a student's VM",
   (reason) => {
     const student = systemStopText({ reason, phase: "completed" });
     const payer = systemStopText({
@@ -80,7 +80,7 @@ it.each([
   },
 );
 
-it("a stop CoCalc gave up on: says so, and that it may still run and be billed (vanta SHOULD-2)", () => {
+it("a stop CoCalc gave up on: says so, and that it may still run and be billed", () => {
   const text = systemStopText({ reason: "lease_expired_stop_failed" });
   expect(text).toContain("CoCalc could not stop it; we're looking into it");
   expect(text).toContain("its compute is billed while it runs");

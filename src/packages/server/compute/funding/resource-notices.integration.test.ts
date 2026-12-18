@@ -293,7 +293,7 @@ it("a course stop after its funding window: 'funding ended', to the student AND 
   expect(student).toContain("ask your instructor to renew the course funding");
   const instructor = await notices(payer);
   expect(instructor).toHaveLength(1);
-  // the payer's own text (vanta SHOULD-1): a student's VM, renew the funding
+  // the payer's own text: a student's VM, renew the funding
   const text = instructor[0].payload_json.body_markdown;
   expect(text).toContain("A VM your course pays for (owned by a student)");
   expect(text).toContain("Renew the course funding");
@@ -301,7 +301,7 @@ it("a course stop after its funding window: 'funding ended', to the student AND 
   expect(text).not.toBe(student);
 });
 
-// One notice per phase per actual stop (review r22 item 4)
+// One notice per phase per actual stop
 it("an expiry stop's retry is never a second 'stopping' notice, also for a course VM", async () => {
   for (const course of [false, true]) {
     const f = await fixture("stop", "queued", "lease-expired-stop-retry:");

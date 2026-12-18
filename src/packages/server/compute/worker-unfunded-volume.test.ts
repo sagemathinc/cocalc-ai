@@ -5,8 +5,8 @@
 
 // Stop first, never delete first (William, Dec 18 2026): an unfunded volume
 // (a provider disk, e.g. a VM's /home volume) is recorded and alerted on, but
-// never deleted automatically, however long it stays unfunded (SA finding
-// 118). Phase 2's cushion rule decides deletion.
+// never deleted automatically, however long it stays unfunded. Phase 2's
+// cushion rule decides deletion.
 
 const volumeUpdates: any[] = [];
 const work: any[] = [];

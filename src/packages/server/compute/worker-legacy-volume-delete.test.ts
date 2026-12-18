@@ -6,7 +6,7 @@
 // Stop first, never delete first: a volume deletion the system decided
 // before stop-first (unfunded, course storage ended) is cancelled by the
 // worker whichever work reaches the volume first, a delete_volume job or an
-// ordinary reconcile (review on #1802, item 2). An owner's deletion goes on.
+// ordinary reconcile. An owner's deletion goes on.
 
 let volume: any;
 let legacy = false;
