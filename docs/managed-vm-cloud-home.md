@@ -403,6 +403,17 @@ Built in `server/compute/cloud-home/deletion.ts`.
 
 ## Billing
 
+**The storage meter** (`server/compute/cloud-home/storage.ts`; William, Dec 18 2026: $0.05 per GB-month, on each day's maximum, history included):
+
+- **Measured** once a day per volume. The hub lists the volume's objects in R2 under both prefixes, with a read-only credential minted for exactly those (reason `measure`, 15 min, retired after), and sums their sizes. That is the exact stored size, whatever retention did, including objects held by the 7-day lock. It is written to `stored_bytes` and `stored_bytes_at`. What saves added during the listing stays in `pushed_bytes_since_measured`.
+- **Between measurements,** each recorded save raises the day's maximum to the estimate: the last measurement plus what saves added since. Filling a volume and emptying it before the next measurement is still metered.
+- **The meter:** `compute_cloud_volume_storage_days`, one row per volume per UTC day (`max_bytes`, `measured_bytes`, owner, VM), on the volume's owning bay. A deleting volume is neither measured nor estimated (its key is gone; it isn't billed).
+- **Charging (to build):**
+  - each day's maximum × $0.05 / GB-month;
+  - billed to the VM's funding source (course funding covers it), or to the owner for kept /home;
+  - with a minimum of one week per volume: a volume deleted within a week of a peak is charged the rest of that week at its peak daily size (William: "no matter what you are charged for at least one week of storage").
+  - No free allowance.
+
 - Stored bytes (`stored_bytes`: the repository size the hub measures in its daily retention run, history included) times the R2 rate, billed like volumes today: the VM's funding source, course funding included. Billing on it is not built yet.
 - No egress charges.
 - History overhead counts too, under the retention policy (gpu3): `repository_bytes` includes it.

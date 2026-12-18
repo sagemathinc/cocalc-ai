@@ -1037,6 +1037,7 @@ export const TABLE_OWNERSHIP = {
       "compute_vm_ssh_identities",
       "compute_volumes",
       "compute_cloud_volumes",
+      "compute_cloud_volume_storage_days",
     ],
     {
       ownership: "stable-bay",

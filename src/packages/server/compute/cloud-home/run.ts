@@ -43,6 +43,7 @@ import {
   vmSecretsInput,
   withVmSecretsCommand,
 } from "./vm-secrets";
+import { recordStorageEstimate } from "./storage";
 import {
   cloudVolumePushAllowed,
   ensureCloudVolume,
@@ -726,7 +727,11 @@ async function pushCloudVolumeOnce(
       bytes_added: push.added ?? 0,
       duration_ms: ms,
     });
-    if (recorded === "recorded") return { ok: true, ms };
+    if (recorded === "recorded") {
+      // the storage meter: today's maximum is at least this (never throws)
+      await recordStorageEstimate(volume.id);
+      return { ok: true, ms };
+    }
     return await pushNotRecordedFailure(volume, recorded);
   } catch (err) {
     const message = `${(err as Error)?.message ?? err}`;

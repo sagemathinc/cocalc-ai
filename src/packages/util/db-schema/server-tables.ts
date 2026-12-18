@@ -51,6 +51,7 @@ import "./compute-vm-instances";
 import "./compute-vm-orphans";
 import "./compute-cloud-volumes";
 import "./compute-cloud-home-buckets";
+import "./compute-cloud-volume-storage-days";
 import "./compute-vm-ssh-identities";
 import "./compute-cloud-home-keys";
 import "./compute-vm-project-access";

@@ -52,6 +52,8 @@ export type CloudHomeCredentialReason =
   | "retention"
   /** the hub reads the volume's HEAD in R2 itself (hub-head.ts) */
   | "verify"
+  /** the hub measures the volume's stored size (storage.ts; read-only) */
+  | "measure"
   /** the volume was deleted: its live credentials are retired */
   | "shred";
 
