@@ -18,12 +18,21 @@ import {
   Tag,
   Typography,
 } from "antd";
-import { useId, useMemo, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import {
-  REGION_AREA_LABELS,
-  type RegionArea,
-} from "@cocalc/util/compute-vm-gpus";
+  R2_REGION_LABELS,
+  R2_REGIONS,
+  type R2Region,
+} from "@cocalc/util/consts";
 import type { ComputeVmAvailability } from "./compute-vm-providers/types";
 import {
   filterGpuOffers,
@@ -95,7 +104,7 @@ export function GpuOfferPicker({
   const [minMemory, setMinMemory] = useState<number>(
     initialFilters?.minGpuMemoryGb ?? 0,
   );
-  const [area, setArea] = useState<RegionArea | "any">(
+  const [area, setArea] = useState<R2Region | "any">(
     initialFilters?.area ?? "any",
   );
   const [maxPrice, setMaxPrice] = useState<number>(
@@ -107,13 +116,17 @@ export function GpuOfferPicker({
   // a name of its own: radios of one name in a form are one native group
   const radioName = useId();
 
-  const areas = useMemo(
-    () =>
-      [...new Set(offers.map((o) => o.area))].sort((a, b) =>
-        REGION_AREA_LABELS[a].localeCompare(REGION_AREA_LABELS[b]),
-      ),
-    [offers],
-  );
+  // the standard regions, in their usual order, with how many machines each
+  // has (a region without GPU machines isn't listed)
+  const areas = useMemo(() => {
+    const counts = new Map<R2Region, number>();
+    for (const o of offers) counts.set(o.area, (counts.get(o.area) ?? 0) + 1);
+    return R2_REGIONS.filter((r) => counts.has(r)).map((r) => ({
+      region: r,
+      count: counts.get(r) ?? 0,
+    }));
+  }, [offers]);
+  const [wrapper, narrow] = useNarrow(NARROW_PX);
   const fastestStart = useMemo(
     () =>
       Math.min(
@@ -149,7 +162,7 @@ export function GpuOfferPicker({
   const filtered = minMemory > 0 || area !== "any" || maxPrice > 0 || fastOnly;
 
   return (
-    <div>
+    <div ref={wrapper}>
       <Space wrap size={[16, 8]} style={{ marginBottom: 12 }}>
         <Space direction="vertical" size={2}>
           <Typography.Text id="gpu-offer-memory-label" strong>
@@ -170,13 +183,16 @@ export function GpuOfferPicker({
           </Typography.Text>
           <Select
             aria-labelledby="gpu-offer-area-label"
-            style={{ minWidth: 170 }}
+            style={{ minWidth: 240 }}
             value={area}
             onChange={setArea}
             disabled={disabled}
             options={[
               { label: "Anywhere", value: "any" },
-              ...areas.map((a) => ({ label: REGION_AREA_LABELS[a], value: a })),
+              ...areas.map(({ region, count }) => ({
+                label: `${R2_REGION_LABELS[region]} (${count})`,
+                value: region,
+              })),
             ]}
           />
         </Space>
@@ -250,6 +266,7 @@ export function GpuOfferPicker({
         </Empty>
       ) : (
         <>
+          {!narrow && <GpuOfferHeader />}
           <Radio.Group
             name={radioName}
             aria-label="GPU machine"
@@ -267,7 +284,7 @@ export function GpuOfferPicker({
             }}
           >
             {visible.map((offer) => (
-              <GpuOfferRow key={offer.key} offer={offer} />
+              <GpuOfferRow key={offer.key} offer={offer} narrow={narrow} />
             ))}
           </Radio.Group>
           {shown.length > SHOWN_AT_FIRST && (
@@ -286,7 +303,103 @@ export function GpuOfferPicker({
   );
 }
 
-function GpuOfferRow({ offer }: { offer: GpuOffer }) {
+// Below this width the rows stack instead of being columns.
+const NARROW_PX = 640;
+
+// One set of column widths for the header and every row, so the columns line
+// up: the machine and its location share what's left after the fixed ones.
+const COLUMNS = "minmax(0, 1.4fr) minmax(0, 1.2fr) 6.5em 6.5em 12.5em";
+const ROW_BORDER = 1;
+const ROW_PADDING = "8px 12px";
+// the radio's circle and the gap after it
+const RADIO_INDENT = 24;
+
+/** [ref, narrow]: whether the element is narrower than px (wide until
+ * measured, e.g. in tests). */
+function useNarrow(px: number) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [narrow, setNarrow] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (el == null || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) =>
+      setNarrow(entry.contentRect.width < px),
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [px]);
+  return [ref, narrow] as const;
+}
+
+function gridStyle(narrow: boolean): CSSProperties {
+  return narrow
+    ? { display: "flex", flexDirection: "column", rowGap: 2 }
+    : {
+        display: "grid",
+        gridTemplateColumns: COLUMNS,
+        columnGap: 16,
+        alignItems: "start",
+      };
+}
+
+function GpuOfferHeader() {
+  const label = (text: string, end?: boolean) => (
+    <Typography.Text
+      type="secondary"
+      style={{ fontSize: "0.85em", textAlign: end ? "end" : undefined }}
+    >
+      {text}
+    </Typography.Text>
+  );
+  // the same columns as the rows; the rows say each fact in words, so a
+  // screen reader doesn't need these
+  return (
+    <div
+      aria-hidden
+      style={{
+        ...gridStyle(false),
+        padding: ROW_PADDING,
+        paddingTop: 0,
+        paddingBottom: 4,
+        paddingInlineStart: `calc(12px + ${ROW_BORDER + RADIO_INDENT}px)`,
+        paddingInlineEnd: 12 + ROW_BORDER,
+      }}
+    >
+      {label("GPU")}
+      {label("Location")}
+      {label("Start", true)}
+      {label("Price", true)}
+      {label("Availability")}
+    </div>
+  );
+}
+
+function Cell({
+  main,
+  detail,
+  end,
+  strong,
+}: {
+  main: ReactNode;
+  detail?: ReactNode;
+  end?: boolean;
+  strong?: boolean;
+}) {
+  return (
+    <div style={{ minWidth: 0, textAlign: end ? "end" : undefined }}>
+      <Typography.Text strong={strong}>{main}</Typography.Text>
+      {detail != null && (
+        <div>
+          <Typography.Text type="secondary" style={{ fontSize: "0.9em" }}>
+            {detail}
+          </Typography.Text>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function GpuOfferRow({ offer, narrow }: { offer: GpuOffer; narrow: boolean }) {
   const availability = offer.availability ?? "unknown";
   const memory =
     offer.gpuMemoryGb != null
@@ -295,56 +408,54 @@ function GpuOfferRow({ offer }: { offer: GpuOffer }) {
   const specs = [
     offer.cpu != null ? `${offer.cpu} vCPU` : undefined,
     offer.ramGb != null ? `${Math.round(offer.ramGb)} GB RAM` : undefined,
+    offer.providerLabel,
   ]
     .filter(Boolean)
     .join(" · ");
+  const start =
+    offer.typicalStartMinutes != null
+      ? `~${offer.typicalStartMinutes} min`
+      : "not known";
   return (
     <Radio
       value={offer.key}
       style={{
+        display: "flex",
+        alignItems: "flex-start",
         width: "100%",
-        padding: "8px 12px",
-        border: `1px solid ${UI_COLORS.border}`,
+        padding: ROW_PADDING,
+        border: `${ROW_BORDER}px solid ${UI_COLORS.border}`,
         borderRadius: 8,
         marginInlineEnd: 0,
       }}
+      styles={{ label: { flex: 1, minWidth: 0, paddingInlineEnd: 0 } }}
     >
-      <div
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "baseline",
-          columnGap: 16,
-          rowGap: 2,
-          width: "100%",
-        }}
-      >
-        <span style={{ minWidth: 190 }}>
-          <Typography.Text strong>{offerGpuLabel(offer)}</Typography.Text>{" "}
-          <Typography.Text>{memory}</Typography.Text>
-        </span>
-        <Typography.Text style={{ minWidth: 150 }}>
-          {REGION_AREA_LABELS[offer.area]}{" "}
-          <Typography.Text type="secondary">({offer.region})</Typography.Text>
-        </Typography.Text>
-        <Typography.Text style={{ minWidth: 110 }}>
-          {offer.typicalStartMinutes != null
-            ? `~${offer.typicalStartMinutes} min typical start`
-            : "start time not known"}
-        </Typography.Text>
-        <Typography.Text strong style={{ minWidth: 100 }}>
-          {money(offer.hourlyUsd)}
-        </Typography.Text>
-        <Tag
-          color={AVAILABILITY_COLOR[availability]}
-          style={{ marginInlineEnd: 0 }}
-        >
-          {AVAILABILITY_TEXT[availability]}
-        </Tag>
+      <div style={gridStyle(narrow)}>
+        <Cell
+          main={
+            <>
+              <Typography.Text strong>{offerGpuLabel(offer)}</Typography.Text>{" "}
+              {memory}
+            </>
+          }
+          detail={specs}
+        />
+        <Cell main={R2_REGION_LABELS[offer.area]} detail={offer.region} />
+        <Cell
+          main={narrow ? `${start} typical start` : start}
+          detail={narrow ? undefined : "typical start"}
+          end={!narrow}
+        />
+        <Cell main={money(offer.hourlyUsd)} strong end={!narrow} />
+        <div>
+          <Tag
+            color={AVAILABILITY_COLOR[availability]}
+            style={{ marginInlineEnd: 0, whiteSpace: "normal" }}
+          >
+            {AVAILABILITY_TEXT[availability]}
+          </Tag>
+        </div>
       </div>
-      <Typography.Text type="secondary" style={{ fontSize: "0.9em" }}>
-        {[specs, offer.providerLabel].filter(Boolean).join(" · ")}
-      </Typography.Text>
     </Radio>
   );
 }

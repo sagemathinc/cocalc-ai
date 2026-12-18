@@ -6,7 +6,7 @@
  */
 
 import "@testing-library/jest-dom";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { fromJS } from "immutable";
 import { useState } from "react";
@@ -88,15 +88,15 @@ it("resolves course metadata that is omitted from the project list", async () =>
   expect(getCourseInfo).toHaveBeenCalledTimes(2);
 });
 
-it("toggles projects and provides a clear unselect-all action", async () => {
+it("shows connected projects as removable tags and connects the most recent one in one click", async () => {
   const user = userEvent.setup();
   const projects: VmConnectedProject[] = [
     { project_id: "one", title: "First", course: true },
     { project_id: "two", title: "Second", course: false },
   ];
 
-  function Harness() {
-    const [value, setValue] = useState(["one", "two"]);
+  function Harness({ initial }: { initial: string[] }) {
+    const [value, setValue] = useState(initial);
     return (
       <ConnectedProjectsSelect
         projects={projects}
@@ -106,23 +106,53 @@ it("toggles projects and provides a clear unselect-all action", async () => {
     );
   }
 
-  render(<Harness />);
-  await user.click(
-    screen.getByRole("button", { name: /2 connected projects/i }),
-  );
+  render(<Harness initial={["one", "two"]} />);
   expect(
-    screen.getByText(/easily add or remove project access later/i),
+    screen.getByText(/connect or disconnect projects at any time/i),
   ).toBeInTheDocument();
+  const list = screen.getByRole("list", { name: "Connected projects" });
+  expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+
+  // one click disconnects
+  await user.click(screen.getByRole("button", { name: "Disconnect Second" }));
+  expect(within(list).getAllByRole("listitem")).toHaveLength(1);
+
+  // the full list, and unselect all
+  await user.click(
+    screen.getByRole("button", { name: "Add or remove projects..." }),
+  );
   expect(
     screen.getByText(/add a public key in advanced options/i),
   ).toBeInTheDocument();
   expect(screen.getByRole("checkbox", { name: /first/i })).toBeChecked();
-  await user.click(screen.getByRole("checkbox", { name: /second/i }));
-  expect(
-    screen.getByRole("button", { name: /1 connected project/i }),
-  ).toBeVisible();
+  expect(screen.getByRole("checkbox", { name: /second/i })).not.toBeChecked();
   await user.click(screen.getByRole("button", { name: /unselect all/i }));
+  expect(screen.getByText("No projects connected yet.")).toBeInTheDocument();
+
+  // one click connects the project used most recently (listed first)
+  await user.click(screen.getByRole("button", { name: /Connect First$/ }));
   expect(
-    screen.getByRole("button", { name: /0 connected projects/i }),
-  ).toBeVisible();
+    within(screen.getByRole("list", { name: "Connected projects" })).getByText(
+      "First",
+    ),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /Connect First$/ }),
+  ).not.toBeInTheDocument();
+});
+
+it("for someone with one project, offers just the one-click connect", () => {
+  render(
+    <ConnectedProjectsSelect
+      projects={[{ project_id: "only", title: "My class", course: true }]}
+      value={[]}
+      onChange={jest.fn()}
+    />,
+  );
+  expect(
+    screen.getByRole("button", { name: /Connect My class$/ }),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Choose projects..." }),
+  ).not.toBeInTheDocument();
 });

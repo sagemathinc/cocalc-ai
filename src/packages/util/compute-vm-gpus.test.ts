@@ -3,7 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { gpuMemoryGb, regionArea } from "./compute-vm-gpus";
+import { gpuMemoryGb } from "./compute-vm-gpus";
 
 describe("gpuMemoryGb", () => {
   it.each([
@@ -37,30 +37,5 @@ describe("gpuMemoryGb", () => {
     expect(gpuMemoryGb(undefined)).toBeUndefined();
     expect(gpuMemoryGb("")).toBeUndefined();
     expect(gpuMemoryGb("Some Future GPU")).toBeUndefined();
-  });
-});
-
-describe("regionArea", () => {
-  it.each([
-    ["us-central1", "north-america"],
-    ["US-1", "north-america"],
-    ["CANADA-1", "north-america"],
-    ["CA-MTL-1", "north-america"],
-    ["northamerica-northeast1", "north-america"],
-    ["eu-north1", "europe"],
-    ["EUR-IS-1", "europe"],
-    ["EU-RO-1", "europe"],
-    ["NORWAY-1", "europe"],
-    ["uk-south1", "europe"],
-    ["europe-west4", "europe"],
-    ["me-west1", "middle-east"],
-    ["asia-east1", "asia-pacific"],
-    ["AP-JP-1", "asia-pacific"],
-    ["australia-southeast1", "asia-pacific"],
-    ["southamerica-east1", "south-america"],
-    ["africa-south1", "africa"],
-    ["somewhere", "other"],
-  ])("%s is in %s", (region, area) => {
-    expect(regionArea(region)).toBe(area);
   });
 });

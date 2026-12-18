@@ -2537,7 +2537,7 @@ export function VmCreateModal({
         )}
         {!recommendationMode && <VmFormSection title="Access and auto-stop" />}
         {!recommendationMode && (
-          <Form.Item name="connected_project_ids" label="Project SSH access">
+          <Form.Item name="connected_project_ids" label="Connected projects">
             <ConnectedProjectsSelect
               projects={connectedProjects}
               disabled={saving}

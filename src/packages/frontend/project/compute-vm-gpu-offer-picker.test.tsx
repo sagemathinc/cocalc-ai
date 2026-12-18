@@ -26,7 +26,7 @@ function offer(over: Partial<GpuOffer>): GpuOffer {
     availability: "high",
     provider: "hyperstack" as any,
     providerLabel: "Provider A",
-    area: "north-america",
+    area: "enam",
     typicalStartMinutes: 5,
     ...over,
   };
@@ -39,7 +39,7 @@ const OFFERS: GpuOffer[] = [
     gpuMemoryGb: 16,
     hourlyUsd: 0.16,
     region: "NORWAY-1",
-    area: "europe",
+    area: "weur",
     availability: "medium",
   }),
   offer({ key: "l40", gpuLabel: "L40", gpuMemoryGb: 48, hourlyUsd: 1.01 }),
@@ -49,7 +49,7 @@ const OFFERS: GpuOffer[] = [
     gpuMemoryGb: 80,
     hourlyUsd: 4.5,
     region: "eu-north1",
-    area: "europe",
+    area: "weur",
     providerLabel: "Provider B",
     typicalStartMinutes: 3,
   }),
@@ -73,9 +73,9 @@ describe("filterGpuOffers", () => {
     expect(
       filterGpuOffers(OFFERS, { minGpuMemoryGb: 48 }).map((o) => o.key),
     ).toEqual(["l40", "h100", "nopr"]);
-    expect(
-      filterGpuOffers(OFFERS, { area: "europe" }).map((o) => o.key),
-    ).toEqual(["a4000", "h100"]);
+    expect(filterGpuOffers(OFFERS, { area: "weur" }).map((o) => o.key)).toEqual(
+      ["a4000", "h100"],
+    );
     expect(
       filterGpuOffers(OFFERS, { maxHourlyUsd: 2 }).map((o) => o.key),
     ).toEqual(["a4000", "l40"]);
@@ -99,16 +99,16 @@ describe("typicalStartMinutes", () => {
       typicalStartMinutes({
         expectedStartMs: 3 * 60_000,
         homeGb: 12,
-        area: "europe",
-        storageArea: "europe",
+        area: "weur",
+        storageArea: "weur",
       }),
     ).toBe(5);
     expect(
       typicalStartMinutes({
         expectedStartMs: 3 * 60_000,
         homeGb: 12,
-        area: "europe",
-        storageArea: "north-america",
+        area: "weur",
+        storageArea: "enam",
       }),
     ).toBe(9);
   });
@@ -133,12 +133,13 @@ describe("GpuOfferPicker", () => {
     expect(
       within(group).getByText("Availability not reported"),
     ).toBeInTheDocument();
-    expect(
-      within(group).getAllByText("~5 min typical start").length,
-    ).toBeGreaterThan(0);
+    expect(within(group).getAllByText("~5 min").length).toBeGreaterThan(0);
     // the price is text, and "H100" without the brand marks
     expect(within(group).getByText("$4.50/hour")).toBeInTheDocument();
     expect(within(group).getByText("H100 NVLink")).toBeInTheDocument();
+    // locations are the standard Cloudflare regions, with the provider's name
+    expect(within(group).getAllByText("Western Europe").length).toBe(2);
+    expect(within(group).getByText("NORWAY-1")).toBeInTheDocument();
     radios[0].focus();
     await user.keyboard("{ArrowDown}");
     expect(onChange).toHaveBeenCalledWith(
@@ -159,6 +160,26 @@ describe("GpuOfferPicker", () => {
     expect(screen.getAllByRole("radio", { name: /RTX-A4000|L40/ }).length).toBe(
       2,
     );
+  });
+});
+
+describe("GpuOfferPicker location filter", () => {
+  it("lists the standard regions that have machines, in the usual order, with counts", async () => {
+    const user = userEvent.setup();
+    render(<GpuOfferPicker offers={OFFERS} onChange={jest.fn()} />);
+    await user.click(screen.getByRole("combobox", { name: "Location" }));
+    const options = screen
+      .getAllByRole("option")
+      .map((o) => o.textContent ?? "");
+    expect(options.length).toBeGreaterThan(0);
+    const titles = Array.from(
+      document.querySelectorAll(".ant-select-item-option-content"),
+    ).map((e) => e.textContent);
+    expect(titles).toEqual([
+      "Anywhere",
+      "Eastern North America (2)",
+      "Western Europe (2)",
+    ]);
   });
 });
 

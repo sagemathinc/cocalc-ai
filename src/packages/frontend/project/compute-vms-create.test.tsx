@@ -165,18 +165,24 @@ it("waits for course projects before applying the course-funded default", async 
     within(dialog).queryByText("GCP network charges can exceed course credit"),
   ).not.toBeInTheDocument();
   await waitFor(() =>
-    expect(within(dialog).getByText("0 Connected Projects...")).toBeVisible(),
+    expect(
+      within(dialog).getByText("No projects connected yet."),
+    ).toBeVisible(),
   );
 
   rerender(<VmCreateModal {...props} connectedProjects={projects} />);
-  expect(
-    await within(dialog).findByText("2 Connected Projects..."),
-  ).toBeVisible();
+  // the course projects are connected
+  const connected = await within(dialog).findByRole("list", {
+    name: "Connected projects",
+  });
+  expect(within(connected).getAllByRole("listitem")).toHaveLength(2);
 
-  await user.click(within(dialog).getByText("2 Connected Projects..."));
+  await user.click(
+    within(dialog).getByRole("button", { name: "Add or remove projects..." }),
+  );
   await user.click(screen.getByRole("button", { name: /unselect all/i }));
-  expect(within(dialog).getByText("0 Connected Projects...")).toBeVisible();
+  expect(within(dialog).getByText("No projects connected yet.")).toBeVisible();
 
   rerender(<VmCreateModal {...props} connectedProjects={[...projects]} />);
-  expect(within(dialog).getByText("0 Connected Projects...")).toBeVisible();
+  expect(within(dialog).getByText("No projects connected yet.")).toBeVisible();
 });

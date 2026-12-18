@@ -11,7 +11,7 @@
 import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
 import type { ProviderSelection } from "@cocalc/frontend/hosts/providers/registry";
 import type { ManagedComputeProviderId } from "@cocalc/util/compute-vm-providers";
-import { regionArea, type RegionArea } from "@cocalc/util/compute-vm-gpus";
+import { mapCloudRegionToR2Region, type R2Region } from "@cocalc/util/consts";
 import { getComputeVmProviderUi } from "./compute-vm-providers";
 import type {
   ComputeVmAvailability,
@@ -21,7 +21,9 @@ import type {
 export interface GpuOffer extends ComputeVmPlacement {
   provider: ManagedComputeProviderId;
   providerLabel: string;
-  area: RegionArea;
+  /** the Cloudflare region the machine is in (the regions used for every
+   * location in CoCalc) */
+  area: R2Region;
   /** Typical minutes from a start until the VM is usable. */
   typicalStartMinutes?: number;
 }
@@ -29,7 +31,7 @@ export interface GpuOffer extends ComputeVmPlacement {
 export interface GpuOfferFilters {
   /** Smallest acceptable memory per GPU in GB. */
   minGpuMemoryGb?: number;
-  area?: RegionArea;
+  area?: R2Region;
   maxStartMinutes?: number;
   maxHourlyUsd?: number;
 }
@@ -37,8 +39,8 @@ export interface GpuOfferFilters {
 export type GpuOfferSort = "price" | "memory" | "start";
 
 /** Restoring /home from cloud storage at start: about this many GB per
- * minute when the VM is in the same part of the world as the storage, and
- * fewer across continents. A new VM's /home is empty. */
+ * minute when the VM is in the storage's region, and fewer from another
+ * region. A new VM's /home is empty. */
 export const CLOUD_HOME_RESTORE_GB_PER_MINUTE = { near: 6, far: 2 } as const;
 
 /** Typical minutes until a VM is usable: the provider's own start time plus
@@ -47,8 +49,8 @@ export const CLOUD_HOME_RESTORE_GB_PER_MINUTE = { near: 6, far: 2 } as const;
 export function typicalStartMinutes(opts: {
   expectedStartMs?: number;
   homeGb?: number;
-  area?: RegionArea;
-  storageArea?: RegionArea;
+  area?: R2Region;
+  storageArea?: R2Region;
 }): number | undefined {
   if (opts.expectedStartMs == null) return undefined;
   const boot = opts.expectedStartMs / 60_000;
@@ -64,7 +66,7 @@ export function typicalStartMinutes(opts: {
  * offers. */
 export function gpuOffers(
   catalog: ComputeCatalog | undefined,
-  opts: { homeGb?: number; storageArea?: RegionArea } = {},
+  opts: { homeGb?: number; storageArea?: R2Region } = {},
 ): GpuOffer[] {
   if (!catalog) return [];
   const offers: GpuOffer[] = [];
@@ -85,7 +87,7 @@ export function gpuOffers(
     };
     for (const placement of ui.listPlacements(hostCatalog, selection)) {
       if (!(placement.gpuCount > 0)) continue;
-      const area = regionArea(placement.region);
+      const area = mapCloudRegionToR2Region(placement.region);
       offers.push({
         ...placement,
         provider,

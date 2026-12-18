@@ -3,9 +3,9 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// What a person choosing a GPU VM cares about, from what the provider
-// catalogs say: the memory of each GPU (most catalogs name only the model)
-// and the part of the world a region is in.
+// What a person choosing a GPU VM cares about that the provider catalogs
+// don't say directly: the memory of each GPU (most catalogs name only the
+// model). Where a region is: mapCloudRegionToR2Region in @cocalc/util/consts.
 
 // Memory per GPU in GB, by model. Checked in order: a more specific name
 // (e.g. "L40S", "A100 40") comes before one it contains ("L40", "A100").
@@ -54,45 +54,4 @@ export function gpuMemoryGb(
     if (pattern.test(name)) return gb;
   }
   return undefined;
-}
-
-export type RegionArea =
-  | "north-america"
-  | "europe"
-  | "middle-east"
-  | "asia-pacific"
-  | "south-america"
-  | "africa"
-  | "other";
-
-export const REGION_AREA_LABELS: Readonly<Record<RegionArea, string>> = {
-  "north-america": "North America",
-  europe: "Europe",
-  "middle-east": "Middle East",
-  "asia-pacific": "Asia–Pacific",
-  "south-america": "South America",
-  africa: "Africa",
-  other: "Other",
-};
-
-// By the region name's prefix, across the providers' naming styles:
-// "us-central1", "US-1", "CANADA-1", "CA-MTL-1", "northamerica-northeast1",
-// "eu-north1", "EUR-IS-1", "EU-RO-1", "NORWAY-1", "uk-south1", "me-west1",
-// "asia-east1", "AP-JP-1", "australia-southeast1", "southamerica-east1".
-const REGION_AREAS: readonly [RegExp, RegionArea][] = [
-  [/^(us|ca|canada|northamerica|mx)(-|\d|$)/i, "north-america"],
-  [/^(eu|eur|europe|uk|norway|is|se|ro|nl|fr|de|fi|cz|pl)(-|\d|$)/i, "europe"],
-  [/^(me|il)(-|\d|$)/i, "middle-east"],
-  [/^(asia|ap|au|australia|jp|kr|sg|in)(-|\d|$)/i, "asia-pacific"],
-  [/^(southamerica|sa|br)(-|\d|$)/i, "south-america"],
-  [/^(africa|af|za)(-|\d|$)/i, "africa"],
-];
-
-/** The part of the world a provider region is in. */
-export function regionArea(region: string | null | undefined): RegionArea {
-  const name = `${region ?? ""}`.trim();
-  for (const [pattern, area] of REGION_AREAS) {
-    if (pattern.test(name)) return area;
-  }
-  return "other";
 }
