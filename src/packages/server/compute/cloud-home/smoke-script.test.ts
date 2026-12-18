@@ -36,7 +36,16 @@ function scriptFromDoc(): string {
 }
 
 const tools = ["/usr/bin/python3", "/usr/bin/setpriv", "/usr/bin/setsid"];
-const maybe = tools.every((t) => existsSync(t)) ? describe : describe.skip;
+const haveTools = tools.every((t) => existsSync(t));
+// (Linux CI must run these, never skip them silently: its image has the tools)
+const required = !!process.env.CI && process.platform === "linux";
+const maybe = haveTools || required ? describe : describe.skip;
+
+if (required && !haveTools) {
+  test("the smoke test's tools are on this CI image", () => {
+    expect(tools.filter((t) => !existsSync(t))).toEqual([]);
+  });
+}
 
 maybe("the smoke test script from the doc (development mode)", () => {
   let dir: string;
