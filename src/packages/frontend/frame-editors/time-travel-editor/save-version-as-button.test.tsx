@@ -6,7 +6,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-const mockFs = { exists: jest.fn(), cp: jest.fn() };
+const mockFs = { exists: jest.fn(), cp: jest.fn(), rm: jest.fn() };
 const mockOpenFile = jest.fn();
 const mockWriteTextFile = jest.fn();
 
@@ -125,10 +125,12 @@ test("saves a text version to the chosen path and opens it", async () => {
       foreground: true,
     }),
   );
-  expect(mockWriteTextFile).toHaveBeenCalledWith({
-    project_id: "p",
-    path: "/home/user/printable.py",
-    content: "print('old')\n",
+  // written to a temporary file, then created exclusively at the target
+  const temp = mockWriteTextFile.mock.calls[0][0];
+  expect(temp).toMatchObject({ project_id: "p", content: "print('old')\n" });
+  expect(mockFs.cp).toHaveBeenCalledWith(temp.path, "/home/user/printable.py", {
+    errorOnExist: true,
+    force: false,
   });
   await waitFor(() =>
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),

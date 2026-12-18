@@ -111,15 +111,24 @@ export function SaveVersionAs({
 
   return (
     <>
-      <Tooltip title="Save the displayed version as a new file, e.g., to print or download it. The original file is not changed.">
-        <Button
-          ref={buttonRef}
-          size="small"
-          onClick={show}
-          disabled={version == null}
-        >
-          <Icon name="save" /> Save This Version As…
-        </Button>
+      <Tooltip
+        title={
+          version == null
+            ? "Select a version to save it as a new file."
+            : "Save the displayed version as a new file, e.g., to print or download it. The original file is not changed."
+        }
+      >
+        {/* a disabled button gets no pointer events, so the tooltip needs a wrapper */}
+        <span style={{ display: "inline-block" }}>
+          <Button
+            ref={buttonRef}
+            size="small"
+            onClick={show}
+            disabled={version == null}
+          >
+            <Icon name="save" /> Save This Version As…
+          </Button>
+        </span>
       </Tooltip>
       <Modal
         open={open}

@@ -26,6 +26,18 @@ import { filename_extension, path_split } from "@cocalc/util/misc";
 import { displayPath, normalizeAbsolutePath } from "@cocalc/util/path-model";
 import { isObjectDoc } from "./view-document";
 
+// Documents whose editor acts on OTHER projects (a course file configures and
+// distributes to student projects). A second copy holding an old roster or
+// old assignment state could later reconfigure or re-invite students, so
+// these are never saved as a new file.
+const SAVE_VERSION_AS_EXCLUDED_EXTENSIONS = new Set(["course"]);
+
+export function canSaveVersionAs(docpath: string): boolean {
+  return !SAVE_VERSION_AS_EXCLUDED_EXTENSIONS.has(
+    filename_extension(docpath).toLowerCase(),
+  );
+}
+
 // How long to wait for the background editor of the new file to be ready.
 const OPEN_TIMEOUT_MS = 60_000;
 
@@ -164,15 +176,19 @@ export async function saveVersionAs({
   target: string;
   doc: Document;
 }): Promise<void> {
+  if (!canSaveVersionAs(docpath)) {
+    throw Error("this kind of file cannot be saved as a new file");
+  }
   const projectActions = redux.getProjectActions(project_id);
   const fs = projectActions.fs();
   if (await fs.exists(target)) {
     throw new SaveVersionAsTargetExistsError(target);
   }
   if (!isObjectDoc(docpath)) {
-    await webapp_client.project_client.write_text_file({
+    await createTextFileExclusive({
       project_id,
-      path: target,
+      fs,
+      target,
       content: doc.to_str(),
     });
   } else {
@@ -181,11 +197,7 @@ export async function saveVersionAs({
     } else {
       // The original was deleted; an empty file is a valid starting point
       // for every structured editor (e.g., Jupyter creates a new notebook).
-      await webapp_client.project_client.write_text_file({
-        project_id,
-        path: target,
-        content: "",
-      });
+      await createTextFileExclusive({ project_id, fs, target, content: "" });
     }
     try {
       await restoreVersionInto({ project_id, path: target, doc });
@@ -194,6 +206,49 @@ export async function saveVersionAs({
     }
   }
   await projectActions.open_file({ path: target, foreground: true });
+}
+
+// Create `target` with `content` without ever overwriting an existing file
+// (or a dangling symlink) created after the existence check: write a
+// temporary file next to it, then copy it with errorOnExist (an exclusive
+// create), and remove the temporary file.
+async function createTextFileExclusive({
+  project_id,
+  fs,
+  target,
+  content,
+}: {
+  project_id: string;
+  fs: {
+    cp: (src: string, dest: string, options?) => Promise<void>;
+    rm: (path: string, options?) => Promise<void>;
+  };
+  target: string;
+  content: string;
+}): Promise<void> {
+  const { head, tail } = path_split(target);
+  const temp = `${head ? `${head}/` : ""}.${tail}.save-version-${Math.random()
+    .toString(36)
+    .slice(2)}.tmp`;
+  await webapp_client.project_client.write_text_file({
+    project_id,
+    path: temp,
+    content,
+  });
+  try {
+    await fs.cp(temp, target, { errorOnExist: true, force: false });
+  } catch (err) {
+    if (`${(err as any)?.code ?? err}`.includes("EEXIST")) {
+      throw new SaveVersionAsTargetExistsError(target);
+    }
+    throw err;
+  } finally {
+    try {
+      await fs.rm(temp, { force: true });
+    } catch {
+      // best effort: a leftover hidden temp file is harmless
+    }
+  }
 }
 
 async function restoreVersionInto({

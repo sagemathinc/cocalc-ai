@@ -9,6 +9,7 @@ const calls: string[] = [];
 const mockFs = {
   exists: jest.fn(),
   cp: jest.fn(),
+  rm: jest.fn(),
 };
 const mockProjectActions = {
   fs: () => mockFs,
@@ -144,23 +145,67 @@ describe("resolveSaveVersionAsPath", () => {
 });
 
 describe("saveVersionAs", () => {
-  it("writes a text version directly and opens it", async () => {
+  it("writes a text version via an exclusive create and opens it", async () => {
     await saveVersionAs({
       project_id: "p",
       docpath: "/home/user/a.md",
       target: "/home/user/a-old.md",
       doc: fakeDoc("# old"),
     });
-    expect(mockWriteTextFile).toHaveBeenCalledWith({
-      project_id: "p",
-      path: "/home/user/a-old.md",
-      content: "# old",
-    });
-    expect(mockFs.cp).not.toHaveBeenCalled();
+    const tempWrite = mockWriteTextFile.mock.calls[0][0];
+    expect(tempWrite.content).toBe("# old");
+    expect(tempWrite.path).toMatch(
+      /^\/home\/user\/\.a-old\.md\.save-version-[a-z0-9]+\.tmp$/,
+    );
+    expect(mockFs.cp).toHaveBeenCalledWith(
+      tempWrite.path,
+      "/home/user/a-old.md",
+      {
+        errorOnExist: true,
+        force: false,
+      },
+    );
+    expect(mockFs.rm).toHaveBeenCalledWith(tempWrite.path, { force: true });
     expect(calls).toEqual([
-      "write /home/user/a-old.md",
+      `write ${tempWrite.path}`,
+      `cp ${tempWrite.path} /home/user/a-old.md`,
       "open /home/user/a-old.md fg",
     ]);
+  });
+
+  it("never overwrites a text target created after the existence check", async () => {
+    mockFs.cp.mockRejectedValueOnce(
+      Object.assign(new Error("exists"), { code: "EEXIST" }),
+    );
+    await expect(
+      saveVersionAs({
+        project_id: "p",
+        docpath: "/home/user/a.md",
+        target: "/home/user/raced.md",
+        doc: fakeDoc("x"),
+      }),
+    ).rejects.toBeInstanceOf(SaveVersionAsTargetExistsError);
+    // the temporary file is cleaned up and the target is never written directly
+    expect(mockFs.rm).toHaveBeenCalled();
+    expect(
+      mockWriteTextFile.mock.calls.some(
+        ([o]) => o.path === "/home/user/raced.md",
+      ),
+    ).toBe(false);
+    expect(mockProjectActions.open_file).not.toHaveBeenCalled();
+  });
+
+  it("refuses course files, whose editor acts on student projects", async () => {
+    await expect(
+      saveVersionAs({
+        project_id: "p",
+        docpath: "/home/user/class.course",
+        target: "/home/user/class-old.course",
+        doc: fakeDoc("x"),
+      }),
+    ).rejects.toThrow(/cannot be saved/);
+    expect(mockFs.cp).not.toHaveBeenCalled();
+    expect(mockWriteTextFile).not.toHaveBeenCalled();
   });
 
   it("refuses to overwrite an existing file", async () => {

@@ -32,6 +32,7 @@ import { OpenSnapshots } from "./open-snapshots";
 import { RangeSlider } from "./range-slider";
 import { RevertFile } from "./revert-file";
 import { SaveVersionAs } from "./save-version-as-button";
+import { canSaveVersionAs } from "./save-version-as";
 import {
   resolveTimeTravelGitBrowserCommitHash,
   TIME_TRAVEL_GIT_REVIEW_SUBMISSION_HELP,
@@ -911,7 +912,13 @@ export function TimeTravel(props: Props) {
   };
 
   const renderSaveVersionAs = () => {
-    if (doc == null || changesMode || logMode || docpath == null) {
+    if (
+      doc == null ||
+      changesMode ||
+      logMode ||
+      docpath == null ||
+      !canSaveVersionAs(docpath)
+    ) {
       return;
     }
     return (
