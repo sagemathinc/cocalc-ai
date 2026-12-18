@@ -28,7 +28,7 @@ export const KEPT_HOME_DELETE_TEXT =
   "Its key is deleted now, and the stored data within 7 days (storage lock). It can't be recovered.";
 
 export interface KeptCloudHomesApi {
-  listCloudVolumes: (opts: {}) => Promise<ComputeCloudVolume[]>;
+  listCloudVolumes: (opts: { after?: string }) => Promise<ComputeCloudVolume[]>;
   deleteCloudVolume: (opts: {
     id: string;
     idempotency_key: string;
@@ -52,6 +52,34 @@ export function keptHomeExpiryDate(value: string | Date): string {
 
 const SOON_MS = 7 * 24 * 3600_000;
 
+/** One page of listCloudVolumes is at most this many. */
+const PAGE = 500;
+
+/** Every page of the list (kept /home never expires, so it can be long). */
+export async function listAllKeptCloudHomes(
+  api: Pick<KeptCloudHomesApi, "listCloudVolumes">,
+): Promise<ComputeCloudVolume[]> {
+  const all: ComputeCloudVolume[] = [];
+  let after: string | undefined;
+  for (;;) {
+    const page = await api.listCloudVolumes(after ? { after } : {});
+    all.push(...page);
+    const last = page[page.length - 1];
+    if (page.length < PAGE || !last?.cursor) return all;
+    after = last.cursor;
+  }
+}
+
+/** A mutation returns only the list's first page: update the volumes it
+ * has, keep the others. */
+function mergeVolumes(
+  current: ComputeCloudVolume[],
+  next: ComputeCloudVolume[],
+): ComputeCloudVolume[] {
+  const byId = new Map(next.map((v) => [v.id, v]));
+  return current.map((v) => byId.get(v.id) ?? v);
+}
+
 function volumeLabel(v: ComputeCloudVolume): string {
   const what = v.role === "home" ? "/home" : `~/${v.role}`;
   return `${what} of ${v.vm_name ?? `VM ${(v.vm_id ?? v.id).slice(0, 8)}`}`;
@@ -66,7 +94,7 @@ export default function KeptCloudHomes({
   onVolumes,
 }: {
   api: KeptCloudHomesApi;
-  /** told the list whenever it is loaded (for the page's banner) */
+  /** told the list whenever it changes (for the page's banner) */
   onVolumes?: (volumes: ComputeCloudVolume[]) => void;
   browserId?: string;
   /** changes when the list may have changed (e.g. a VM was deleted) */
@@ -75,6 +103,7 @@ export default function KeptCloudHomes({
   newIdempotencyKey: () => string;
 }) {
   const [volumes, setVolumes] = useState<ComputeCloudVolume[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [deleting, setDeleting] = useState<string>();
@@ -84,9 +113,8 @@ export default function KeptCloudHomes({
 
   const load = useCallback(async () => {
     try {
-      const list = await api.listCloudVolumes({});
-      setVolumes(list);
-      onVolumes?.(list);
+      setVolumes(await listAllKeptCloudHomes(api));
+      setLoaded(true);
       setError(undefined);
     } catch (err) {
       setError(`${err}`);
@@ -96,6 +124,11 @@ export default function KeptCloudHomes({
   useEffect(() => {
     void load();
   }, [load, refreshKey]);
+
+  // after loading and after each delete or renew
+  useEffect(() => {
+    if (loaded) onVolumes?.(volumes);
+  }, [loaded, volumes]);
 
   const remove = async (v: ComputeCloudVolume) => {
     setError(undefined);
@@ -112,7 +145,7 @@ export default function KeptCloudHomes({
         });
       });
       if (!completed) return;
-      if (next) setVolumes(next);
+      if (next) setVolumes((current) => mergeVolumes(current, next!));
       setNotice(
         `${volumeLabel(v)} is deleted: its key now, its stored data within 7 days.`,
       );
@@ -138,7 +171,7 @@ export default function KeptCloudHomes({
         });
       });
       if (!completed) return;
-      if (next) setVolumes(next);
+      if (next) setVolumes((current) => mergeVolumes(current, next!));
       const renewed = next?.find((x) => x.id === v.id);
       setNotice(
         renewed?.expires_at

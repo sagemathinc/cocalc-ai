@@ -4,7 +4,7 @@
  */
 
 // Cloud /home's R2 buckets: one per R2 region, `${r2_bucket_prefix}-vmhome-
-// ${region}` (William, Dec 17 2026), so a volume's data can be kept in the
+// ${region}` (see docs: Buckets), so a volume's data can be kept in the
 // part of the world its owner chose. The hub creates and configures them,
 // like the project-backup buckets, and verifies each before any volume may
 // be placed in it:

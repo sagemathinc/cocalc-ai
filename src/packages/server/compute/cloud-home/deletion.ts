@@ -23,7 +23,7 @@
 // volume is detached (vm_id NULL, detached_from_vm_id set) when the
 // provider confirmed the server's deletion, and listed for the owner, who
 // can delete it later the same way. A kept volume is never deleted
-// automatically (William, Dec 18 2026: like a provider disk, deleted with
+// automatically (see docs: Deletion; like a provider disk, deleted with
 // the VM or never): it stays, and is billed, until its owner deletes it;
 // expires_at is no longer set; a legacy expiry is cleared, and the owner
 // is reminded the data is still there (expiry.ts).
@@ -378,6 +378,8 @@ export async function detachCloudVolumesOfDeletedVm(
             kept_by=CASE WHEN state='deleting' THEN kept_by
                          ELSE COALESCE(kept_by, 'system') END,
             expires_at=CASE WHEN state='deleting' THEN expires_at ELSE NULL END,
+            expiry_notified_days=CASE WHEN state='deleting'
+                                      THEN expiry_notified_days ELSE NULL END,
             released_instance=COALESCE(restored_instance, released_instance),
             restored_instance=NULL, stop_instance=NULL,
             stop_requested_at=NULL, stop_attempt_at=NULL, stop_blocked=NULL,
@@ -471,29 +473,75 @@ export interface OwnerCloudVolume {
   /** stored size in bytes, history included (estimate: last measurement
    * plus what saves added since) */
   stored_bytes: number | null;
+  /** its place in the list: pass the last one's as `after` for the next
+   * page (opaque) */
+  cursor: string;
+}
+
+/** The most volumes one page lists. */
+export const OWNER_CLOUD_VOLUME_PAGE_MAX = 500;
+
+/** "<sort time to the microsecond>|<id>": the list's order is by sort
+ * time (when it was detached, deleted, or created) newest first, then id. */
+const CURSOR =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6})\|([0-9a-f-]{36})$/;
+
+export function parseOwnerCloudVolumeCursor(cursor: string): {
+  at: string;
+  id: string;
+} {
+  const m = CURSOR.exec(`${cursor ?? ""}`);
+  if (!m) throw new Error("invalid cloud volume list cursor");
+  return { at: m[1], id: m[2] };
 }
 
 /** The owner's volumes without a live VM: kept ones, and ones being
- * deleted (until their R2 objects are gone). */
+ * deleted (until their R2 objects are gone). One page at a time (kept
+ * volumes never expire, so the list can grow): `after` is the last listed
+ * volume's cursor. `id`: just that volume (if it is the owner's and has no
+ * live VM). */
 export async function listOwnerCloudVolumes(
   owner_account_id: string,
+  opts: { id?: string; after?: string; limit?: number } = {},
 ): Promise<OwnerCloudVolume[]> {
+  const limit = Math.max(
+    1,
+    Math.min(
+      OWNER_CLOUD_VOLUME_PAGE_MAX,
+      opts.limit ?? OWNER_CLOUD_VOLUME_PAGE_MAX,
+    ),
+  );
+  const after = opts.after ? parseOwnerCloudVolumeCursor(opts.after) : null;
   const { rows } = await getPool().query(
-    `SELECT v.id, v.role, v.state, v.owning_bay_id,
-            COALESCE(v.vm_id, v.detached_from_vm_id) AS vm_id,
-            vm.name AS vm_name, v.detached_at, v.last_push_at, v.created_at,
-            v.delete_requested_at, v.cleanup_error, v.kept_by,
-            v.stored_bytes, v.pushed_bytes_since_measured
-       FROM compute_cloud_volumes v
-       LEFT JOIN compute_vms vm
-         ON vm.id = COALESCE(v.vm_id, v.detached_from_vm_id)
-      WHERE v.owner_account_id=$1
-        AND (v.vm_id IS NULL OR v.state='deleting'
-             OR vm.desired_state='deleted' OR vm.deleted_at IS NOT NULL)
-      ORDER BY COALESCE(v.detached_at, v.delete_requested_at, v.created_at)
-               DESC NULLS LAST, v.id
-      LIMIT 500`,
-    [owner_account_id],
+    `SELECT x.*,
+            to_char(x.sort_at, 'YYYY-MM-DD"T"HH24:MI:SS.US') AS sort_key
+       FROM (
+       SELECT v.id, v.role, v.state, v.owning_bay_id,
+              COALESCE(v.vm_id, v.detached_from_vm_id) AS vm_id,
+              vm.name AS vm_name, v.detached_at, v.last_push_at, v.created_at,
+              v.delete_requested_at, v.cleanup_error, v.kept_by,
+              v.stored_bytes, v.pushed_bytes_since_measured,
+              COALESCE(v.detached_at, v.delete_requested_at, v.created_at,
+                       'epoch'::timestamp) AS sort_at
+         FROM compute_cloud_volumes v
+         LEFT JOIN compute_vms vm
+           ON vm.id = COALESCE(v.vm_id, v.detached_from_vm_id)
+        WHERE v.owner_account_id=$1
+          AND (v.vm_id IS NULL OR v.state='deleting'
+               OR vm.desired_state='deleted' OR vm.deleted_at IS NOT NULL)
+          AND ($2::uuid IS NULL OR v.id=$2::uuid)) x
+      WHERE $3::timestamp IS NULL
+         OR x.sort_at < $3::timestamp
+         OR (x.sort_at = $3::timestamp AND x.id > $4::uuid)
+      ORDER BY x.sort_at DESC, x.id
+      LIMIT $5`,
+    [
+      owner_account_id,
+      opts.id ?? null,
+      after?.at ?? null,
+      after?.id ?? null,
+      limit,
+    ],
   );
   return rows.map((row) => ({
     id: row.id,
@@ -514,6 +562,7 @@ export async function listOwnerCloudVolumes(
         ? null
         : Number(row.stored_bytes ?? 0) +
           Number(row.pushed_bytes_since_measured ?? 0),
+    cursor: `${row.sort_key}|${row.id}`,
   }));
 }
 

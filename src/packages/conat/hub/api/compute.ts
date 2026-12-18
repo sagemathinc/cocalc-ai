@@ -253,14 +253,16 @@ export interface ComputeCloudVolume {
   delete_requested_at: string | Date | null;
   /** deleting, but some stored bytes are still locked (retried daily) */
   cleanup_waiting: boolean;
-  /** Legacy: kept volumes no longer expire (they stay, billed, until the
-   * owner deletes them), so this is always null now. */
+  /** Legacy: kept volumes no longer expire (see docs: Deletion), so this
+   * is always null now. */
   expires_at?: string | Date | null;
   /** Legacy: always null (nothing to renew). */
   renew_days?: number | null;
   /** its stored size in bytes, history included: the last measurement plus
    * what saves added since (null: not measured and nothing saved yet) */
   stored_bytes?: number | null;
+  /** its place in the list (opaque): `after` for the next page */
+  cursor?: string;
 }
 
 export interface ComputeVmInstanceTiming {
@@ -644,13 +646,19 @@ export interface ComputeApi
   }) => Promise<ComputeVm>;
   /** The caller's cloud /home volumes without a live VM (kept, or being
    * deleted), from every bay that owns one (each volume's owning bay is
-   * authoritative). */
+   * authoritative). One page, newest first: pass the last volume's
+   * `cursor` as `after` for the next (fewer than `limit` returned: the
+   * end). `id`: just that volume. */
   listCloudVolumes: (opts: {
     account_id?: string;
+    id?: string;
+    after?: string;
+    /** at most 500 (the default) */
+    limit?: number;
   }) => Promise<ComputeCloudVolume[]>;
   /** Delete a kept cloud /home volume (owner only, fresh auth): the hub's
    * copy of its key is deleted at once, its stored bytes within 7 days.
-   * Returns the new list. */
+   * Returns the first page of the new list. */
   deleteCloudVolume: (opts: {
     account_id?: string;
     browser_id?: string;
@@ -658,9 +666,9 @@ export interface ComputeApi
     id: string;
     idempotency_key: string;
   }) => Promise<ComputeCloudVolume[]>;
-  /** Legacy (owner only, fresh auth): kept volumes no longer expire; this
-   * clears an expiry set before they stopped expiring. Returns the new
-   * list. */
+  /** Legacy (owner only, fresh auth): kept volumes no longer expire (see
+   * docs: Deletion); this only clears an expiry set before that. Returns
+   * the first page of the list. */
   renewCloudVolume: (opts: {
     account_id?: string;
     browser_id?: string;

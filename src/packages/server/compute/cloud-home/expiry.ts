@@ -3,8 +3,8 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// Kept cloud /home volumes are never deleted automatically (William, Dec 18
-// 2026: like a provider disk, deleted with its VM or never). Instead their
+// Kept cloud /home volumes are never deleted automatically (see docs:
+// Deletion; like a provider disk, deleted with its VM or never). Instead their
 // owners are reminded that the data is still there, and billed: through the
 // compute notifications, when the system kept a volume (nobody chose Keep),
 // and then every CLOUD_VOLUME_REMINDER_DAYS. An expiry set before this

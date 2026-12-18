@@ -945,9 +945,79 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
       expect(r.kept_by).toBe("system");
       expect(r.expires_at).toBeNull();
       const listed = await listOwnerCloudVolumes(owner);
+      expect(listed.map((v) => v.id).sort()).toEqual(
+        [mine.volumes[0].id, system.volumes[0].id].sort(),
+      );
       expect(
         listed.every((v) => v.expires_at === null && v.renew_days === null),
       ).toBe(true);
+    });
+
+    test("detaching clears a legacy expiry and its notice mark", async () => {
+      const owner = randomUUID();
+      const { vm_id, volumes } = await vmWithVolumes(owner);
+      await pool.query(
+        `UPDATE compute_cloud_volumes
+            SET expires_at=NOW() + interval '3 days', expiry_notified_days=7
+          WHERE id=$1`,
+        [volumes[0].id],
+      );
+      await pool.query(
+        "UPDATE compute_vms SET desired_state='deleted' WHERE id=$1",
+        [vm_id],
+      );
+      await vmDeleted(vm_id);
+      const r = await row(volumes[0].id);
+      expect(r.expires_at).toBeNull();
+      expect(r.expiry_notified_days).toBeNull();
+    });
+
+    test("the owner's list is paged by cursor, newest first, and a volume can be looked up by id", async () => {
+      const owner = randomUUID();
+      const ids: string[] = [];
+      for (let i = 0; i < 5; i += 1) {
+        const { vm_id, volumes } = await vmWithVolumes(owner);
+        await pool.query(
+          "UPDATE compute_vms SET desired_state='deleted' WHERE id=$1",
+          [vm_id],
+        );
+        await vmDeleted(vm_id);
+        // distinct times, and two with the same time (ordered by id)
+        await pool.query(
+          `UPDATE compute_cloud_volumes
+              SET detached_at=TIMESTAMP '2026-12-01 00:00:00.123456'
+                             + ($2::int * interval '1 hour')
+            WHERE id=$1`,
+          [volumes[0].id, i < 2 ? 0 : i],
+        );
+        ids.push(volumes[0].id);
+      }
+      const everything = await listOwnerCloudVolumes(owner);
+      expect(everything).toHaveLength(5);
+      const pages: string[] = [];
+      let after: string | undefined;
+      for (;;) {
+        const page = await listOwnerCloudVolumes(owner, { after, limit: 2 });
+        pages.push(...page.map((v) => v.id));
+        if (page.length < 2) break;
+        after = page[page.length - 1].cursor;
+      }
+      // every volume once, in the same order as one big page
+      expect(pages).toEqual(everything.map((v) => v.id));
+      expect(new Set(pages).size).toBe(5);
+      // newest first; the two at the same time by id
+      expect(pages.slice(0, 3)).toEqual([ids[4], ids[3], ids[2]]);
+      expect(pages.slice(3)).toEqual([ids[0], ids[1]].sort());
+      // by id: just that one; another owner's: nothing
+      expect(
+        (await listOwnerCloudVolumes(owner, { id: ids[1] })).map((v) => v.id),
+      ).toEqual([ids[1]]);
+      expect(await listOwnerCloudVolumes(randomUUID(), { id: ids[1] })).toEqual(
+        [],
+      );
+      await expect(
+        listOwnerCloudVolumes(owner, { after: "not a cursor" }),
+      ).rejects.toThrow(/invalid cloud volume list cursor/);
     });
 
     test("a legacy expiry is cleared and nothing is deleted, even long past it", async () => {
@@ -1079,6 +1149,28 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
       });
       expect(renewed).toEqual({ found: true, expires_at: undefined });
       expect((await row(home.id)).expires_at).toBeNull();
+      const renewEvent = (await events(home.id)).find(
+        (e) => e.action === "cloud_home_volume_renewed",
+      );
+      expect(renewEvent?.details?.expires_at).toBeNull();
+      expect(
+        Date.parse(renewEvent?.details?.previous_expires_at),
+      ).toBeGreaterThan(Date.now());
+      // once deleted, it can't be renewed
+      expect(
+        await deleteKeptCloudVolume({
+          id: home.id,
+          owner_account_id: owner,
+          idempotency_key: "delete",
+        }),
+      ).toMatchObject({ found: true, shredded: true });
+      await expect(
+        renewKeptCloudVolume({
+          id: home.id,
+          owner_account_id: owner,
+          idempotency_key: "late",
+        }),
+      ).rejects.toThrow(/already deleted/);
     });
 
     test("a renewal of a live VM's volume is refused", async () => {

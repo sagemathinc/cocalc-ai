@@ -174,19 +174,24 @@ it("supports non-unique display names only when the caller selects an ID", () =>
 });
 
 describe("cloud /home volumes", () => {
-  const cloudVolume = (bay: string, detached_at: string) => ({
-    id: randomUUID(),
-    role: "home",
-    state: "kept",
-    owning_bay_id: bay,
-    vm_id: randomUUID(),
-    vm_name: "vm",
-    detached_at,
-    last_save_at: null,
-    created_at: null,
-    delete_requested_at: null,
-    cleanup_waiting: false,
-  });
+  const cloudVolume = (bay: string, detached_at: string) => {
+    const id = randomUUID();
+    const at = new Date(detached_at).toISOString().replace("Z", "000");
+    return {
+      id,
+      role: "home",
+      state: "kept",
+      owning_bay_id: bay,
+      vm_id: randomUUID(),
+      vm_name: "vm",
+      detached_at,
+      last_save_at: null,
+      created_at: null,
+      delete_requested_at: null,
+      cleanup_waiting: false,
+      cursor: `${at}|${id}`,
+    };
+  };
 
   it("lists each bay's own volumes, newest first, with the owner checked", async () => {
     const local = cloudVolume("home", "2026-12-01T00:00:00Z");
@@ -202,8 +207,63 @@ describe("cloud /home volumes", () => {
     expect(mockRemote).toHaveBeenCalledWith({
       account_id: owner,
       kind: "cloud_volume",
+      limit: 500,
     });
-    expect(mockLocal).toHaveBeenCalledWith({ account_id: owner });
+    expect(mockLocal).toHaveBeenCalledWith({ account_id: owner, limit: 500 });
+  });
+
+  it("pages across bays: each bay's page after the cursor, merged newest first and cut to the limit", async () => {
+    const a = cloudVolume("home", "2026-12-05T00:00:00Z");
+    const b = cloudVolume("home", "2026-12-02T00:00:00Z");
+    const c = cloudVolume("resource", "2026-12-04T00:00:00Z");
+    const d = cloudVolume("resource", "2026-12-01T00:00:00Z");
+    mockLocal.mockResolvedValue([a, b]);
+    mockRemote.mockResolvedValue({
+      kind: "cloud_volume",
+      resources: [c, d].map((v) => ({ ...v, owner_account_id: owner })),
+    });
+    const after = a.cursor;
+    const listed = await listComputeOwnerCloudVolumes(owner, {
+      after,
+      limit: 3,
+    });
+    expect(listed.map((v) => v.id)).toEqual([a.id, c.id, b.id]);
+    expect(mockRemote).toHaveBeenCalledWith({
+      account_id: owner,
+      kind: "cloud_volume",
+      after,
+      limit: 3,
+    });
+    expect(mockLocal).toHaveBeenCalledWith({
+      account_id: owner,
+      after,
+      limit: 3,
+    });
+    // by id: asked of every bay (the owning bay answers)
+    mockLocal.mockResolvedValue([]);
+    mockRemote.mockResolvedValue({
+      kind: "cloud_volume",
+      resources: [{ ...d, owner_account_id: owner }],
+    });
+    expect(
+      (
+        await listComputeOwnerCloudVolumesByBay(owner, { id: d.id })
+      ).volumes.map((v) => v.id),
+    ).toEqual([d.id]);
+    expect(mockRemote).toHaveBeenLastCalledWith({
+      account_id: owner,
+      kind: "cloud_volume",
+      id: d.id,
+      limit: 500,
+    });
+    // a bay answering more than the page is rejected
+    mockRemote.mockResolvedValue({
+      kind: "cloud_volume",
+      resources: [c, d].map((v) => ({ ...v, owner_account_id: owner })),
+    });
+    await expect(
+      listComputeOwnerCloudVolumes(owner, { limit: 1 }),
+    ).rejects.toThrow(/oversized/);
   });
 
   it.each(["owner", "bay", "duplicate", "kind"])(

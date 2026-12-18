@@ -296,8 +296,9 @@ export async function routeCloudVolumeMutation(
   const account_home_bay = await home(account_id);
   if (account_home_bay !== getConfiguredBayId())
     throw Error("Compute account home changed; refresh and retry.");
-  // (a bay that can't be reached matters only if the volume isn't found)
-  const listed = await listComputeOwnerCloudVolumesByBay(account_id);
+  // (a bay that can't be reached matters only if the volume isn't found;
+  //  looked up by id, so a long list never hides it)
+  const listed = await listComputeOwnerCloudVolumesByBay(account_id, { id });
   const volume = listed.volumes.find((v) => v.id === id);
   if (!volume && listed.unavailable.length) {
     throw Error(

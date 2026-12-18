@@ -40,12 +40,12 @@ Table({
     detached_at: { type: "timestamp" },
     expires_at: {
       type: "timestamp",
-      desc: "A kept volume (its VM deleted) is deleted after this (delete_reason expired): 180 days after the owner chose Keep, 30 days after a VM deleted by the system. The owner can renew it.",
+      desc: "Legacy: kept volumes no longer expire (see docs: Deletion); always NULL now (an older value is cleared).",
     },
     kept_by: {
       type: "string",
       pg_type: "VARCHAR(16)",
-      desc: "Why the volume is kept: owner (the owner chose Keep when deleting the VM) or system (the system deleted the VM: expired lease, billing). Sets the renewal period.",
+      desc: "Why the volume is kept: owner (the owner chose Keep when deleting the VM) or system (the system deleted the VM: expired lease, billing).",
     },
     kept_reminded_at: {
       type: "timestamp",
@@ -53,7 +53,7 @@ Table({
     },
     expiry_notified_days: {
       type: "integer",
-      desc: "The last expiry notice sent for the current expires_at: 7 or 1 (days before). Cleared on renewal.",
+      desc: "Legacy: the last expiry notice for expires_at (kept volumes no longer expire); always NULL now.",
     },
     owner_account_id: { type: "uuid", desc: "Account that owns the volume." },
     owning_bay_id: {

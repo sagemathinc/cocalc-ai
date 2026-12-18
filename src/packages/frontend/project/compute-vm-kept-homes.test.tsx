@@ -99,6 +99,42 @@ describe("Kept /home data", () => {
     expect(onVolumes).toHaveBeenCalledWith(list);
   });
 
+  it("lists every page", async () => {
+    const many = Array.from({ length: 501 }, (_, i) => ({
+      ...kept,
+      id: `00000000-0000-4000-8000-${`${i}`.padStart(12, "0")}`,
+      vm_name: `vm-${i}`,
+      expires_at: null,
+      renew_days: null,
+      cursor: `2026-12-17T10:00:00.000000|${i}`,
+    }));
+    const api = {
+      listCloudVolumes: jest.fn(async (opts: any) =>
+        opts.after ? many.slice(500) : many.slice(0, 500),
+      ),
+      deleteCloudVolume: jest.fn(async ({ id }: any) =>
+        many
+          .slice(0, 500)
+          .map((v) => (v.id === id ? { ...v, state: "deleting" } : v)),
+      ),
+      renewCloudVolume: jest.fn(),
+    };
+    render(
+      <KeptCloudHomes
+        api={api as any}
+        runFreshAuthAction={async (action) => {
+          await action();
+          return true;
+        }}
+        newIdempotencyKey={() => "k"}
+      />,
+    );
+    expect(await screen.findByText(/vm-500/)).toBeInTheDocument();
+    expect(api.listCloudVolumes).toHaveBeenCalledWith({
+      after: many[499].cursor,
+    });
+  });
+
   it("shows nothing when nothing is kept", async () => {
     const { api } = setup([]);
     await waitFor(() => expect(api.listCloudVolumes).toHaveBeenCalled());

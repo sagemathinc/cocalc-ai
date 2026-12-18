@@ -5136,11 +5136,11 @@ export function startComputeVmWorker(
       return;
     lastCloudVolumeCleanup = Date.now();
     cloudVolumeCleanupRunning = true;
-    // kept volumes past their expiry are deleted first (then cleaned up
-    // like any deleted volume), and owners of soon-expiring ones told
+    // kept volumes: a legacy expiry is cleared (they never expire; see
+    // docs: Deletion); nothing is deleted
     void maintainKeptCloudVolumes()
       .catch((err) =>
-        logger.warn("kept cloud /home volume expiry sweep failed", { err }),
+        logger.warn("kept cloud /home volume sweep failed", { err }),
       )
       // a deleted account's VMs and volumes on this bay are deleted
       .then(() => sweepDeletedAccountCompute())
