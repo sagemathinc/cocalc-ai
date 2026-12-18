@@ -973,6 +973,12 @@ async function alertExpiredStopsGivenUp() {
         body: `VM ${vm.id} (account ${vm.owner_account_id}) passed its deletion deadline, but ${LEASE_EXPIRED_STOP_RETRY_LIMIT} stops in a row did not stop it (state: ${vm.state}). CoCalc no longer retries; it is not deleted. Check why the stop fails (e.g. a blocked final save of its cloud drive, or the provider), then stop it.`,
         errorOnFail: true,
       });
+      // and its owner: their last notice said CoCalc is stopping it
+      // (one per expiry: its system_end.at)
+      await notifyComputeVmOwner(vm, "lease_expired_stop_failed", {
+        edge: vm.expiry_at,
+        throwOnFail: true,
+      });
       await markExpiredStopGivenUp(vm.id);
     } catch (err) {
       logger.warn("give-up alert not sent (retried next pass)", {

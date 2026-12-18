@@ -31,6 +31,9 @@ export interface ComputeResourceNotice {
    * many days a renewal gives */
   expires_at?: string;
   renew_days?: number;
+  /** "payer": the copy for a course VM's payer (the instructor), not its
+   * owner (a student): its own text */
+  audience?: "payer";
 }
 
 export const COMPUTE_RESOURCE_NOTICE_REASONS = [
@@ -41,6 +44,9 @@ export const COMPUTE_RESOURCE_NOTICE_REASONS = [
   "course_funding_ended",
   /** unpaid (personal funding ran out): stopped (with a final save) and kept */
   "billing_unpaid",
+  /** the deletion deadline passed, but its stop failed again and again:
+   * CoCalc gave up retrying, the VM may still be running (admins alerted) */
+  "lease_expired_stop_failed",
   /** the final save of /home keeps failing: the VM keeps running */
   "cloud_home_save_failing",
   /** someone else saved /home meanwhile: the owner decides */

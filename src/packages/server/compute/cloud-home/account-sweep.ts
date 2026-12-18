@@ -44,7 +44,9 @@ type Queryable = Pick<PoolClient, "query">;
  * 'delete' event and 'delete' work queued, all on `db` (pass the client of
  * the deletion's transaction). A cloud /home VM's /home is deleted
  * (cloud_home_on_delete 'delete'), overriding an earlier choice: the
- * account's volumes are all shredded anyway. Returns the VMs marked now. */
+ * account's volumes are all shredded anyway. (Its compute volumes:
+ * requestAccountVolumeDeletion, in the same transaction.) Returns the VMs
+ * marked now. */
 export async function requestAccountVmDeletion(
   db: Queryable,
   opts: { account_id: string; actor_account_id: string | null },
@@ -123,16 +125,80 @@ export async function requestAccountVmDeletion(
   return rows.map(({ id }) => id);
 }
 
+/** Account deletion also deletes the account's compute volumes on this bay
+ * (detached, attached and course ones): each is marked for deletion
+ * (desired_state 'deleted', with the explicit deletion marker
+ * delete_requested_by 'account-delete', so it is never reverted as a
+ * deletion the system decided), with a 'delete' event and 'delete_volume'
+ * work, on `db` (the deletion's transaction). An attached one is deleted
+ * once its VM (deleted with the account) has released it. Returns the
+ * volumes marked now. */
+export async function requestAccountVolumeDeletion(
+  db: Queryable,
+  opts: { account_id: string; actor_account_id: string | null },
+): Promise<string[]> {
+  const { rows } = await db.query<{ id: string }>(
+    `WITH target AS (
+       SELECT id, state FROM compute_volumes
+        WHERE owner_account_id=$1 AND owning_bay_id=$2 AND deleted_at IS NULL
+        FOR UPDATE),
+     marked AS (
+       UPDATE compute_volumes v
+          SET desired_state='deleted', state='deleting',
+              metadata=jsonb_set(COALESCE(v.metadata,'{}'::jsonb), '{delete_requested_by}',
+                COALESCE(v.metadata->'delete_requested_by', '"account-delete"'::jsonb)),
+              updated_at=NOW()
+         FROM target t
+        WHERE v.id=t.id
+        RETURNING v.id, v.owner_account_id, t.state AS old_state),
+     events AS (
+       INSERT INTO compute_resource_events (
+         id, resource_kind, resource_id, owner_account_id, project_id,
+         actor_account_id, actor_kind, action, idempotency_key, old_state,
+         new_state, status, details, created_at)
+       SELECT gen_random_uuid(), 'volume', m.id, m.owner_account_id, NULL,
+              $3, $4, 'delete', $5, m.old_state, 'deleting', 'requested',
+              jsonb_build_object('reason', 'account-delete'), NOW()
+         FROM marked m
+       RETURNING 1),
+     work AS (
+       INSERT INTO compute_resource_work (
+         id, resource_kind, resource_id, action, idempotency_key, payload,
+         state, attempt, created_at, updated_at)
+       SELECT gen_random_uuid(), 'volume', m.id, 'delete_volume', $5, '{}'::jsonb,
+              'queued', 0, NOW(), NOW()
+         FROM marked m
+        WHERE NOT EXISTS (
+          SELECT 1 FROM compute_resource_work w
+           WHERE w.resource_id=m.id AND w.action='delete_volume'
+             AND w.state IN ('queued', 'in_progress'))
+       RETURNING 1)
+     SELECT id FROM marked`,
+    [
+      opts.account_id,
+      getConfiguredBayId(),
+      opts.actor_account_id,
+      opts.actor_account_id ? "human" : "system",
+      `account-delete:${opts.account_id}`,
+    ],
+  );
+  return rows.map(({ id }) => id);
+}
+
 /** In one transaction: mark the account's live VMs on this bay for
  * deletion and shred its volumes (actor: system). */
 async function deleteComputeOfDeletedAccount(
   account_id: string,
-): Promise<{ volumes: number; vms: number }> {
+): Promise<{ volumes: number; vms: number; computeVolumes: number }> {
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
     // VMs first (row locks), then the shred: as in accounts/delete.ts
     const vms = await requestAccountVmDeletion(client, {
+      account_id,
+      actor_account_id: null,
+    });
+    const computeVolumes = await requestAccountVolumeDeletion(client, {
       account_id,
       actor_account_id: null,
     });
@@ -144,7 +210,11 @@ async function deleteComputeOfDeletedAccount(
       idempotency_key: `account-delete:${account_id}`,
     });
     await client.query("COMMIT");
-    return { volumes: shredded.length, vms: vms.length };
+    return {
+      volumes: shredded.length,
+      vms: vms.length,
+      computeVolumes: computeVolumes.length,
+    };
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     throw err;
@@ -228,9 +298,13 @@ const OWNERS_SQL = `(SELECT owner_account_id FROM compute_cloud_volumes
              SELECT owner_account_id FROM compute_vms
               WHERE owning_bay_id=$1 AND deleted_at IS NULL
                 AND desired_state <> 'deleted' AND owner_account_id IS NOT NULL
-                AND ${COMPUTE_VM_V2_SQL})`;
+                AND ${COMPUTE_VM_V2_SQL}
+             UNION
+             SELECT owner_account_id FROM compute_volumes
+              WHERE owning_bay_id=$1 AND deleted_at IS NULL
+                AND desired_state <> 'deleted' AND owner_account_id IS NOT NULL)`;
 
-/** Owners of a live VM or a not yet deleted volume on this bay whose
+/** Owners of a live VM, compute volume or a not yet deleted cloud volume on this bay whose
  * accounts row here says deleted, and for whom this bay is authoritative:
  * in a multibay cluster, only rows whose home is this bay (or names none).
  * A row here naming another bay as home is never taken on its own word,
@@ -435,12 +509,14 @@ export async function sweepDeletedAccountCompute(
   const done: string[] = [];
   for (const account_id of deleted) {
     try {
-      const { volumes, vms } = await deleteComputeOfDeletedAccount(account_id);
-      if (volumes || vms) {
+      const { volumes, vms, computeVolumes } =
+        await deleteComputeOfDeletedAccount(account_id);
+      if (volumes || vms || computeVolumes) {
         logger.info("deleted account's compute resources on this bay deleted", {
           account_id,
           volumes,
           vms,
+          computeVolumes,
         });
         done.push(account_id);
       }

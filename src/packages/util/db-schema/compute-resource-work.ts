@@ -17,7 +17,7 @@ Table({
         // enqueueExpiredComputeVms in server/compute/db.ts)
         name: "compute_resource_work_one_active_expiry_stop",
         query:
-          "(resource_id) WHERE action='stop' AND state IN ('queued','in_progress') AND idempotency_key LIKE 'lease-expired-stop%'",
+          "(resource_id) WHERE action='stop' AND state IN ('queued','in_progress') AND (idempotency_key LIKE 'lease-expired-stop:%' OR idempotency_key LIKE 'lease-expired-stop-retry:%')",
         unique: true,
       },
     ],

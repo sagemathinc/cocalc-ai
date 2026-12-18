@@ -10,7 +10,11 @@ import { withFundingAccountTransaction } from "./backing";
 import { createCourseFundingPoolInTransaction } from "./pools";
 import { setPolicy } from "./__tests__/policy-source";
 import { handleComputeWork } from "../worker";
-import { getComputeVolumeById, updateComputeVolume } from "../volume-db";
+import {
+  getComputeVolumeById,
+  markComputeVolumeDeleteRequested,
+  updateComputeVolume,
+} from "../volume-db";
 import {
   ensureProviderComputeVolume,
   inspectProviderComputeVolume,
@@ -488,11 +492,8 @@ it("an explicit volume deletion refuses uncertain attachment deletion, then deta
     [f.id, JSON.stringify(binding)],
   );
   await enqueueCourseVolumeDeadlines();
-  // (the owner deletes it explicitly)
-  await getPool().query(
-    "UPDATE compute_volumes SET desired_state='deleted', state='deleting' WHERE id=$1",
-    [f.id],
-  );
+  // (the owner deletes it explicitly: deleteVolume's intent and marker)
+  await markComputeVolumeDeleteRequested(f.id, "human");
   const vm = randomUUID();
   await getPool().query(
     "INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,home_volume_id,state,desired_state,stopped_at) VALUES ($1,$2,$3,$4,'stopped','stopped',NOW())",

@@ -58,3 +58,31 @@ it("(control) any other notice gets no system-stop text", () => {
   expect(systemStopText({ reason: "spot_price_above_max" })).toBe("");
   expect(systemStopText({})).toBe("");
 });
+
+it.each([
+  "course_funding_ended",
+  "lease_expired",
+  "billing_unpaid",
+  "lease_expired_stop_failed",
+] as const)(
+  "%s: the payer's copy has its own text, about a student's VM (vanta SHOULD-1)",
+  (reason) => {
+    const student = systemStopText({ reason, phase: "completed" });
+    const payer = systemStopText({
+      reason,
+      phase: "completed",
+      audience: "payer",
+    });
+    expect(payer).toContain("A VM your course pays for (owned by a student)");
+    expect(payer).not.toBe(student);
+    expect(payer).not.toContain("ask your instructor");
+    expect(payer).not.toContain("until you delete the VM");
+  },
+);
+
+it("a stop CoCalc gave up on: says so, and that it may still run and be billed (vanta SHOULD-2)", () => {
+  const text = systemStopText({ reason: "lease_expired_stop_failed" });
+  expect(text).toContain("CoCalc could not stop it; we're looking into it");
+  expect(text).toContain("its compute is billed while it runs");
+  expect(text).not.toContain("CoCalc is stopping it");
+});

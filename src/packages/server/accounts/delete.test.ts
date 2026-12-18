@@ -289,6 +289,28 @@ describe("delete account", () => {
     ]);
   });
 
+  it("also deletes the account's compute volumes on this bay, in the same transaction", async () => {
+    const db = { query: jest.fn(async () => ({ rows: [], rowCount: 1 })) };
+    withAccountRehomeWriteFenceMock.mockImplementation(async ({ fn }) => {
+      await fn(db);
+    });
+    const { default: deleteAccount } = await import("./delete");
+    await deleteAccount(ACCOUNT_ID);
+    const calls = db.query.mock.calls as any[];
+    const volumes = calls.findIndex(([sql]) =>
+      `${sql}`.includes("UPDATE compute_volumes"),
+    );
+    const mark = calls.findIndex(([sql]) =>
+      `${sql}`.startsWith("UPDATE accounts"),
+    );
+    expect(volumes).toBeGreaterThanOrEqual(0);
+    expect(volumes).toBeLessThan(mark);
+    // the explicit deletion marker (never reverted) and delete_volume work
+    expect(calls[volumes][0]).toContain("delete_requested_by");
+    expect(calls[volumes][0]).toContain("'delete_volume'");
+    expect(calls[volumes][1][0]).toBe(ACCOUNT_ID);
+  });
+
   it("records a system deletion when no initiator is given", async () => {
     const db = { query: jest.fn(async () => ({ rows: [], rowCount: 1 })) };
     withAccountRehomeWriteFenceMock.mockImplementation(async ({ fn }) => {

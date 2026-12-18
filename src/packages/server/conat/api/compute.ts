@@ -185,6 +185,7 @@ import {
   resolveProjectComputeVolume,
   resolveOwnedComputeVolume,
   updateComputeVolume,
+  markComputeVolumeDeleteRequested,
 } from "@cocalc/server/compute/volume-db";
 import {
   effectiveComputeVolumeSizeGb,
@@ -2528,11 +2529,10 @@ async function deleteVolumeLocal(opts: {
   if (volume.attached_vm_id || volume.attachment_state !== "detached") {
     throw new Error("cannot delete an attached or uncertain compute volume");
   }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_state: "deleted",
-    state: "deleting",
-    error: null,
-  }))!;
+  // an explicit deletion: the intent and its marker in one statement, so
+  // it is never taken for a deletion the system decided before stop-first
+  const next = await markComputeVolumeDeleteRequested(volume.id, actorKind);
+  if (!next) throw new Error("volume not found");
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,

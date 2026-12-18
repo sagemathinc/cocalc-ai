@@ -293,8 +293,65 @@ it("a course stop after its funding window: 'funding ended', to the student AND 
   expect(student).toContain("ask your instructor to renew the course funding");
   const instructor = await notices(payer);
   expect(instructor).toHaveLength(1);
-  expect(instructor[0].payload_json.body_markdown).toContain(
-    "Its course funding ended",
+  // the payer's own text (vanta SHOULD-1): a student's VM, renew the funding
+  const text = instructor[0].payload_json.body_markdown;
+  expect(text).toContain("A VM your course pays for (owned by a student)");
+  expect(text).toContain("Renew the course funding");
+  expect(text).not.toContain("ask your instructor");
+  expect(text).not.toBe(student);
+});
+
+// One notice per phase per actual stop (review r22 item 4)
+it("an expiry stop's retry is never a second 'stopping' notice, also for a course VM", async () => {
+  for (const course of [false, true]) {
+    const f = await fixture("stop", "queued", "lease-expired-stop-retry:");
+    if (course) await makeCourseVm(f.vm, randomUUID(), false);
+    mockRemote = true;
+    mockDeliver.mockImplementation(receiveComputeResourceNotice);
+    await deliverComputeResourceNotices();
+    expect(
+      mockDeliver.mock.calls
+        .map(([n]) => n)
+        .filter((n) => n.resource_id === f.vm),
+    ).toEqual([]);
+    expect(await notices(f.account)).toEqual([]);
+    mockDeliver.mockReset();
+  }
+});
+
+it("the retry that actually stops the VM brings the 'stopped' notice, once", async () => {
+  // the first stop finished without stopping the VM: no completion
+  const f = await fixture("stop", "done", "lease-expired-stop:");
+  mockRemote = true;
+  mockDeliver.mockImplementation(receiveComputeResourceNotice);
+  await deliverComputeResourceNotices();
+  expect(
+    mockDeliver.mock.calls
+      .map(([n]) => n)
+      .filter((n) => n.resource_id === f.vm),
+  ).toEqual([]);
+  // a retry stops it
+  await getPool().query(
+    `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,created_at,updated_at)
+     VALUES ($1,'vm',$2,'stop',$3,'{}','done',now()-interval '1 second',now())`,
+    [randomUUID(), f.vm, `lease-expired-stop-retry:${f.vm}:x:1`],
+  );
+  await getPool().query(
+    "UPDATE compute_vms SET state='stopped', stopped_at=now() WHERE id=$1",
+    [f.vm],
+  );
+  await deliverComputeResourceNotices();
+  await deliverComputeResourceNotices();
+  const delivered = mockDeliver.mock.calls
+    .map(([n]) => n)
+    .filter((n) => n.resource_id === f.vm);
+  expect(delivered).toHaveLength(1);
+  expect(delivered[0]).toMatchObject({
+    phase: "completed",
+    reason: "lease_expired",
+  });
+  expect((await notices(f.account))[0].payload_json.body_markdown).toContain(
+    "CoCalc stopped it",
   );
 });
 

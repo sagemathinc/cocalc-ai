@@ -50,6 +50,7 @@ import {
   listComputeVolumesForInventory,
   listOwnedComputeVolumes,
   updateComputeVolume,
+  markComputeVolumeDeleteRequested,
 } from "./volume-db";
 import {
   ComputeWorkLeaseLostError,
@@ -1343,6 +1344,36 @@ describe("compute VM durable state", () => {
       expect((await getComputeVolumeById(sys.id))?.state).toBe("ready");
       expect((await getComputeVolumeById(owner.id))?.desired_state).toBe(
         "deleted",
+      );
+    });
+
+    it("an owner's volume deletion is never reverted, even before its event is written (vanta MUST-1, SA 121)", async () => {
+      // unfunded: what the revert looks for
+      const vol = await insertComputeVolume(
+        volumeInput({
+          metadata: { billing: { enforcement: { state: "unfunded" } } },
+        } as any),
+        4,
+      );
+      await getPool().query(
+        `UPDATE compute_volumes SET metadata=jsonb_build_object('billing',
+           jsonb_build_object('enforcement', jsonb_build_object('state','unfunded')))
+          WHERE id=$1`,
+        [vol.id],
+      );
+      // deleteVolume's first statement (intent and marker); the worker's
+      // revert runs before the event is written (or the hub crashed)
+      const marked = await markComputeVolumeDeleteRequested(vol.id, "human");
+      expect(marked?.desired_state).toBe("deleted");
+      expect(await revertLegacySystemVolumeDeletions()).toEqual([]);
+      // a stale snapshot written back keeps the marker, and can't forge one
+      await updateComputeVolume(vol.id, { metadata: { other: 1 } as any });
+      const row = (await getComputeVolumeById(vol.id))!;
+      expect(row.metadata.delete_requested_by).toBe("human");
+      expect(row.metadata.other).toBe(1);
+      expect(row.desired_state).toBe("deleted");
+      expect(await revertLegacySystemVolumeDeletions({ id: vol.id })).toEqual(
+        [],
       );
     });
 

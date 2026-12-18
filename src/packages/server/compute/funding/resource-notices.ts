@@ -6,6 +6,10 @@ import { resolveAccountHomeBay } from "@cocalc/server/bay-directory";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
 import { receiveComputeResourceNotice } from "@cocalc/server/notifications/compute-resource";
+import {
+  LEASE_EXPIRED_STOP_KEY,
+  LEASE_EXPIRED_STOP_RETRY_KEY,
+} from "@cocalc/server/compute/db";
 import type {
   ComputeResourceNotice,
   ComputeResourceNoticeReason,
@@ -52,7 +56,8 @@ export async function deliverComputeResourceNotices(): Promise<void> {
       AND (w.idempotency_key LIKE 'course-%' OR w.idempotency_key LIKE 'volume-funding-stop:%'
         OR (w.action='stop' AND w.idempotency_key LIKE 'spot-price-stop:%')
         OR (w.action='stop' AND w.idempotency_key LIKE 'billing-stop:%')
-        OR (w.action='stop' AND w.idempotency_key LIKE 'lease-expired-stop:%')
+        -- (an expiry stop's retries: only for the completion, below)
+        OR (w.action='stop' AND w.idempotency_key LIKE 'lease-expired-stop%')
         OR COALESCE(v.metadata#>'{billing,course_funding}',d.metadata#>'{billing,course_funding}') IS NOT NULL)
       AND CASE WHEN w.state='done' THEN w.payload->>'funding_notice_completed' IS DISTINCT FROM 'true'
         ELSE w.payload->>'funding_notice_requested' IS DISTINCT FROM 'true' END
@@ -65,6 +70,22 @@ export async function deliverComputeResourceNotices(): Promise<void> {
       : "00000000-0000-0000-0000-000000000000";
   for (const row of rows) {
     try {
+      // One notice per phase per actual stop: an expiry stop's retry is
+      // never a second "stopping" notice (the first stop's was), but the
+      // retry that actually stops the VM brings the "stopped" one (the
+      // first stop may have finished without stopping it). The completion's
+      // id comes from the VM's stopped_at, so it is sent once whichever
+      // stop completes.
+      if (
+        row.state !== "done" &&
+        row.idempotency_key.startsWith(LEASE_EXPIRED_STOP_RETRY_KEY)
+      ) {
+        await getPool().query(
+          "UPDATE compute_resource_work SET payload=COALESCE(payload,'{}') || '{\"funding_notice_requested\":true}'::jsonb WHERE id=$1",
+          [row.id],
+        );
+        continue;
+      }
       // A work item may complete as a no-op after its generation is superseded.
       // Never call that a confirmed stop/deletion without a resource timestamp.
       if (
@@ -125,6 +146,8 @@ export async function deliverComputeResourceNotices(): Promise<void> {
           ...notice,
           id: uuidv5(`${notice.id}:payer:${row.course_payer}`, uuidv5.URL),
           account_id: row.course_payer,
+          // (its own text: a student's VM, not the payer's)
+          audience: "payer",
         });
       }
       await getPool().query(
@@ -147,7 +170,11 @@ export function stopNoticeReason(row: {
   if (row.action !== "stop") return {};
   if (key.startsWith("spot-price-stop:"))
     return { reason: "spot_price_above_max" };
-  if (key.startsWith("lease-expired-stop:")) return { reason: "lease_expired" };
+  if (
+    key.startsWith(LEASE_EXPIRED_STOP_KEY) ||
+    key.startsWith(LEASE_EXPIRED_STOP_RETRY_KEY)
+  )
+    return { reason: "lease_expired" };
   if (key.startsWith("billing-stop:")) return { reason: "billing_unpaid" };
   // (a course stop from a payer outage or a failed check is not "funding
   //  ended": it gets the generic stop text)
@@ -182,11 +209,18 @@ export async function notifyComputeVmOwner(
     instance_generation: number;
   },
   reason: ComputeResourceNoticeReason,
+  opts: {
+    /** what the notice is about beyond the VM instance (e.g. one expiry):
+     * once per edge */
+    edge?: string;
+    /** throw a failed delivery (the caller retries) instead of logging it */
+    throwOnFail?: boolean;
+  } = {},
 ): Promise<void> {
   try {
     await sendComputeResourceNotice({
       id: uuidv5(
-        `compute-vm-owner:${getConfiguredBayId()}:${vm.id}:g${vm.instance_generation}:${reason}`,
+        `compute-vm-owner:${getConfiguredBayId()}:${vm.id}:g${vm.instance_generation}:${reason}${opts.edge ? `:${opts.edge}` : ""}`,
         uuidv5.URL,
       ),
       account_id: vm.owner_account_id,
@@ -199,6 +233,7 @@ export async function notifyComputeVmOwner(
       observed_at: new Date().toISOString(),
     });
   } catch (err) {
+    if (opts.throwOnFail) throw err;
     logger.warn("compute VM owner notice not delivered", {
       vm_id: vm.id,
       reason,

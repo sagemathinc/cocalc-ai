@@ -1244,10 +1244,19 @@ export const LEASE_EXPIRED_STOP_RETRY_LIMIT = 8;
  * yet reported: the worker alerts, then marks each with
  * markExpiredStopGivenUp (so a failed alert is retried on the next pass). */
 export async function listExpiredStopsGivenUp(): Promise<
-  { id: string; name: string; owner_account_id: string; state: string }[]
+  {
+    id: string;
+    name: string;
+    owner_account_id: string;
+    state: string;
+    instance_generation: number;
+    expiry_at: string;
+  }[]
 > {
   const { rows } = await pool().query(
-    `SELECT id, name, owner_account_id, state FROM compute_vms c
+    `SELECT id, name, owner_account_id, state, instance_generation,
+            metadata#>>'{system_end,at}' AS expiry_at
+       FROM compute_vms c
       WHERE deleted_at IS NULL AND desired_state <> 'deleted'
         AND metadata#>>'{system_end,reason}'='lease_expired'
         AND state <> 'stopped'
@@ -1363,7 +1372,9 @@ export async function revertLegacySystemDeletions(
 /** The same for volumes (compute_volumes): a volume deletion the system
  * decided before stop-first (a legacy key on its work, or no 'delete'
  * event while unfunded or past its course storage) becomes ready again:
- * kept. An owner's deletion always has a 'delete' event. */
+ * kept. Never an explicit one: since stop-first it carries a marker
+ * (delete_requested_by, set in the same statement as the intent), and one
+ * from before has a 'delete' event. */
 export async function revertLegacySystemVolumeDeletions(
   opts: { id?: string; limit?: number } = {},
 ): Promise<string[]> {
@@ -1372,6 +1383,7 @@ export async function revertLegacySystemVolumeDeletions(
        SELECT id FROM compute_volumes v
         WHERE desired_state='deleted' AND deleted_at IS NULL
           AND ($1::uuid IS NULL OR id=$1::uuid)
+          AND NOT (COALESCE(metadata,'{}'::jsonb) ? 'delete_requested_by')
           AND NOT EXISTS (
             SELECT 1 FROM compute_resource_events e
              WHERE e.resource_kind='volume' AND e.resource_id=v.id
