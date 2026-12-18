@@ -12,11 +12,13 @@
 
 import { Select, Typography } from "antd";
 import type { HostCatalog } from "@cocalc/conat/hub/api/hosts";
+import { stockLevelAvailability } from "./options";
 import type {
   HostFieldOption,
   ProviderPriceEstimate,
 } from "@cocalc/frontend/hosts/providers/registry";
 import { MANAGED_COMPUTE_PROVIDER_CAPABILITIES } from "@cocalc/util/compute-vm-providers";
+import { gpuMemoryGb } from "@cocalc/util/compute-vm-gpus";
 import type {
   CapacityPickerProps,
   ComputeVmPlacement,
@@ -282,6 +284,13 @@ export const runpodComputeVmUi: ComputeVmProviderUi = {
         machineType: m.name,
         gpuLabel: m.gpu_type ?? undefined,
         gpuCount: m.gpu_count,
+        hourlyUsd: m.customer_usd_per_hour,
+        gpuMemoryGb: m.gpu_type
+          ? (m.gpu_memory_gb ?? gpuMemoryGb(m.gpu_type))
+          : undefined,
+        cpu: m.cpu,
+        ramGb: m.ram_gb,
+        availability: stockLevelAvailability(m.stock),
       })),
 
   machineGpu: () => undefined,

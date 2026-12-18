@@ -339,38 +339,49 @@ describe("the create dialog for Hyperstack", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("offers cloud /home (selected) where the site has it, with no erase warning", async () => {
+  it("keeps /home in cloud storage by default where the site has it, with no erase warning", async () => {
     const user = userEvent.setup();
     const onCreate = jest.fn();
     renderCreate(onCreate, {
       ...catalog,
       cloud_home_providers: ["hyperstack" as any],
     });
+    // the simple view: one line saying /home is saved to the cloud
+    expect(
+      await screen.findByText("/home is saved to the cloud."),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Other /home options" }),
+    );
     const home = screen.getByRole("checkbox", {
       name: /Persistent home volume mounted at/,
     });
-    await waitFor(() => expect(home).toBeChecked());
+    expect(home).not.toBeChecked();
     // the volume's label doesn't claim /home would be erased without it
     expect(
       screen.queryByText(/recommended: without it, \/home is erased/),
     ).not.toBeInTheDocument();
-    expect(
-      screen.getByText(/or, without a volume, keep \/home in cloud storage/),
-    ).toBeInTheDocument();
-    // no choice while the volume is on
-    expect(
-      screen.queryByRole("radio", { name: /Saved in cloud storage/ }),
-    ).not.toBeInTheDocument();
-    await user.click(home);
     const cloud = screen.getByRole("radio", { name: /Saved in cloud storage/ });
     expect(cloud).toBeChecked();
     expect(
       screen.getByRole("radio", { name: /Temporary: erased every time/ }),
     ).not.toBeChecked();
+    // (the boot disk note, with the machine details)
+    await user.click(screen.getByRole("button", { name: /^Machine details/ }));
     expect(screen.getByText("/home in cloud storage")).toBeVisible();
     expect(
       screen.queryByText("Temporary /home: erased every time this VM stops"),
     ).not.toBeInTheDocument();
+    // (a volume is still one of the options; then there is no /home choice)
+    await user.click(home);
+    expect(home).toBeChecked();
+    expect(
+      screen.queryByRole("radio", { name: /Saved in cloud storage/ }),
+    ).not.toBeInTheDocument();
+    await user.click(home);
+    expect(
+      screen.getByRole("radio", { name: /Saved in cloud storage/ }),
+    ).toBeChecked();
     // no erase confirmation needed
     await user.click(screen.getByRole("button", { name: "Create VM" }));
     expect(
@@ -396,11 +407,9 @@ describe("the create dialog for Hyperstack", () => {
       ...catalog,
       cloud_home_providers: ["hyperstack" as any],
     });
-    const home = screen.getByRole("checkbox", {
-      name: /Persistent home volume mounted at/,
-    });
-    await waitFor(() => expect(home).toBeChecked());
-    await user.click(home);
+    await user.click(
+      await screen.findByRole("button", { name: "Other /home options" }),
+    );
     const temporary = screen.getByRole("radio", {
       name: /Temporary: erased every time/,
     });
@@ -569,22 +578,21 @@ describe("the machine change dialog for Hyperstack", () => {
     fireEvent.mouseDown(within(dialog).getByRole("combobox"));
     expect(screen.queryByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/)).toBeNull();
     fireEvent.click(within(dialog).getByRole("radio", { name: "GPU" }));
-    // only CANADA-1 machines in stock are offered
-    fireEvent.mouseDown(within(dialog).getByRole("combobox"));
-    expect(
-      await screen.findByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/),
-    ).toBeInTheDocument();
-    expect(screen.queryByTitle(/^n1-cpu-large/)).toBeNull();
-    // always cheapest first; there is no other ordering to choose
-    expect(within(dialog).queryByText("Sort by price")).toBeNull();
-    const order = Array.from(
-      document.querySelectorAll(".ant-select-item-option"),
-    ).map((el) => el.getAttribute("title") ?? el.textContent);
-    const at = (re: RegExp) => order.findIndex((t) => re.test(t ?? ""));
-    expect(at(/^n3-A100x1/)).toBeGreaterThan(-1);
-    expect(at(/^a1-pricey/)).toBe(-1); // a CPU machine
-
-    fireEvent.click(screen.getByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/));
+    // GPU machines: the same picker as the create dialog, with only CANADA-1
+    // machines in stock (a volume ties this VM to its region)
+    const group = within(dialog).getByRole("radiogroup", {
+      name: "GPU machine",
+    });
+    const rows = within(group)
+      .getAllByRole("radio")
+      .map((r) => r.closest("label")?.textContent ?? "");
+    expect(rows.some((t) => /A100/.test(t) && /CANADA-1/.test(t))).toBe(true);
+    expect(rows.every((t) => /CANADA-1/.test(t))).toBe(true);
+    expect(rows.some((t) => /pricey|n1-cpu/.test(t))).toBe(false);
+    const a100 = within(group)
+      .getAllByRole("radio")
+      .find((r) => /A100/.test(r.closest("label")?.textContent ?? ""))!;
+    fireEvent.click(a100);
     await waitFor(() => expect(change).toBeEnabled());
     expect(
       within(dialog).getByText(/running cost after change/),

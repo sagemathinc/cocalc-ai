@@ -39,7 +39,20 @@ export interface ComputeVmMachineChoice {
 export interface ComputeVmPlacement extends ComputeVmMachineChoice {
   key: string;
   label: string;
+  /** Customer price per hour on demand, when known. */
+  hourlyUsd?: number;
+  /** Memory of one GPU in GB, when known. */
+  gpuMemoryGb?: number;
+  /** vCPUs and RAM of the machine, when known. */
+  cpu?: number;
+  ramGb?: number;
+  /** How likely a start finds capacity now, from the provider's own stock or
+   * capacity report ("unknown" when it reports none). Not a promise: a start
+   * can still find none. */
+  availability?: ComputeVmAvailability;
 }
+
+export type ComputeVmAvailability = "high" | "medium" | "low" | "unknown";
 
 /** The placement and hardware fields of a VM draft that an adapter fills in. */
 export interface ComputeVmPlacementPatch {

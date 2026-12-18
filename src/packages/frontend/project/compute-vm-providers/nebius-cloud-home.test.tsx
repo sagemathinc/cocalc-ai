@@ -135,6 +135,19 @@ const vm = (metadata: Record<string, unknown>, extra: any = {}) =>
 
 const CLOUD = { temporary_home: true, cloud_home: true };
 
+/** /home is in cloud storage by default; its other options are one click
+ * away ("Other /home options"). */
+async function openHomeOptions() {
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Other /home options" }),
+  );
+}
+
+/** A GPU provider's machine fields are behind "Machine details ...". */
+function openMachineDetails() {
+  fireEvent.click(screen.getByRole("button", { name: /^Machine details/ }));
+}
+
 function renderCreate(useCatalog: ComputeCatalog, onCreate = jest.fn()) {
   return render(
     <VmCreateModal
@@ -167,6 +180,7 @@ function renderCreate(useCatalog: ComputeCatalog, onCreate = jest.fn()) {
 describe("the create dialog for Nebius", () => {
   it("keeps /home in cloud storage by default, with a generous boot disk", async () => {
     renderCreate(catalog(true));
+    await openHomeOptions();
     const cloud = await screen.findByRole("radio", {
       name: /Saved in cloud storage/,
     });
@@ -188,6 +202,7 @@ describe("the create dialog for Nebius", () => {
     expect(
       screen.getByText(/\/home is restored onto the boot disk at every start/),
     ).toBeInTheDocument();
+    openMachineDetails();
     await waitFor(() =>
       expect(screen.getByRole("spinbutton", { name: /Boot disk/ })).toHaveValue(
         "100",
@@ -198,6 +213,7 @@ describe("the create dialog for Nebius", () => {
   it("the boot disk choice stays chosen, with a kept boot disk (as before)", async () => {
     const user = userEvent.setup();
     renderCreate(catalog(true));
+    await openHomeOptions();
     const cloud = await screen.findByRole("radio", {
       name: /Saved in cloud storage/,
     });
@@ -217,6 +233,7 @@ describe("the create dialog for Nebius", () => {
   it("the confirmation says each start creates a new boot disk, of a size chosen then", async () => {
     const user = userEvent.setup();
     renderCreate(catalog(true));
+    await openHomeOptions();
     const cloud = await screen.findByRole("radio", {
       name: /Saved in cloud storage/,
     });
@@ -235,6 +252,7 @@ describe("the create dialog for Nebius", () => {
   it("(control) with /home on the kept boot disk, its size can't change", async () => {
     const user = userEvent.setup();
     renderCreate(catalog(true));
+    await openHomeOptions();
     const cloud = await screen.findByRole("radio", {
       name: /Saved in cloud storage/,
     });
@@ -646,6 +664,7 @@ describe("the machine dialog of a running VM", () => {
 describe("the /home choice without a volume", () => {
   it("is a named radio group", async () => {
     renderCreate(catalog(true));
+    await openHomeOptions();
     const group = await screen.findByRole("radiogroup", {
       name: "Without a volume, /home is",
     });

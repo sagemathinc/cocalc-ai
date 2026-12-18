@@ -1062,6 +1062,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       "--cloud-home",
       "no /home volume: /home is kept in the site's cloud storage, restored at start and saved every 15 minutes and before every stop (where the site offers it)",
     )
+    .option(
+      "--cloud-home-region <region>",
+      "with --cloud-home: the R2 region of its storage (wnam, enam, weur, eeur, apac or oc; default: the one nearest the VM); fixed for the volume's life",
+    )
     .option("--gpu-type <type>", "provider GPU type")
     .option("--gpu-count <count>", "number of GPUs")
     .option(
@@ -1102,6 +1106,8 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
           throw Error(
             "--cloud-home means /home in cloud storage: drop --temporary-home/--home-volume/--home-size-gb",
           );
+        if (opts.cloudHomeRegion && !opts.cloudHome)
+          throw Error("--cloud-home-region is only with --cloud-home");
         if (opts.homeSizeGb != null && fundingSource)
           throw Error(
             "--home-size-gb is for personally funded VMs; create course storage with vm volume create",
@@ -1194,6 +1200,9 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
             home_volume: homeVolume,
             ...(opts.temporaryHome ? { temporary_home: true } : {}),
             ...(opts.cloudHome ? { cloud_home: true } : {}),
+            ...(opts.cloudHome && opts.cloudHomeRegion
+              ? { cloud_home_region: `${opts.cloudHomeRegion}` }
+              : {}),
             expected_home_volume_funding_version: opts.homeVolumeFundingVersion,
             ssh_public_key: key.key,
             configure_project_ssh:

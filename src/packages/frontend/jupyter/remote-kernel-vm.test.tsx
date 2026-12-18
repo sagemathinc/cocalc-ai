@@ -52,6 +52,15 @@ jest.mock("@cocalc/frontend/project/compute-vms", () => ({
         Switch to n1-cpu-small and start
       </button>
     ) : null,
+  // the machine-change dialog of the VMs page (tested with that page): here,
+  // one machine in another region of another provider
+  VmMachineTypeModal: ({ okText, onSave }) => (
+    <div role="dialog" aria-label="machine">
+      <button onClick={() => onSave("l4-x1", "US-TX-3", "runpod", "")}>
+        {okText}: RunPod US-TX-3 l4-x1
+      </button>
+    </div>
+  ),
 }));
 jest.mock("@cocalc/frontend/auth/fresh-auth", () => ({
   useFreshAuthAction: () => ({
@@ -256,6 +265,56 @@ it("says why a start failed and switches to a machine in stock", async () => {
     }),
   );
   expect(openDrawer).not.toHaveBeenCalled();
+});
+
+it("offers every machine the VM may switch to (the shared picker), then changes and starts it", async () => {
+  const user = userEvent.setup();
+  const order: string[] = [];
+  mockSetVmMachineType.mockImplementation(async () => {
+    order.push("machine");
+  });
+  (startKernelVm as jest.Mock).mockImplementation(async () => {
+    order.push("start");
+  });
+  (listKernelVms as jest.Mock).mockResolvedValue([
+    {
+      ...vm("stopped"),
+      provider: "hyperstack",
+      region: "NORWAY-1",
+      machine_type: "n3-RTX-A4000x1",
+      error: "no capacity for n3-RTX-A4000x1 in NORWAY-1 right now.",
+    },
+  ]);
+  render(
+    <RemoteKernelVm
+      project_id="p"
+      kernel="reflect-hs2"
+      actions={kernelActions()}
+    />,
+  );
+  await user.click(
+    await screen.findByRole("button", { name: /No capacity for this machine/ }),
+  );
+  await user.click(
+    await screen.findByRole("button", { name: "Choose another machine..." }),
+  );
+  await user.click(
+    await screen.findByRole("button", {
+      name: "Change and start: RunPod US-TX-3 l4-x1",
+    }),
+  );
+  await waitFor(() => expect(order).toEqual(["machine", "start"]));
+  expect(mockSetVmMachineType).toHaveBeenCalledWith(
+    expect.objectContaining({
+      id_or_name: "vm-1",
+      machine_type: "l4-x1",
+      region: "US-TX-3",
+      provider: "runpod",
+    }),
+  );
+  expect(
+    (mockSetVmMachineType.mock.calls.at(-1) as any[])[0].provider_platform,
+  ).toBeUndefined();
 });
 
 it("(control) shows no failure for a VM that was simply stopped", async () => {
