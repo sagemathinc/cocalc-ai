@@ -630,15 +630,15 @@ export interface ComputeApi
     id_or_name: string;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
-  /** Delete a VM. For a cloud /home VM, `cloud_home` says what happens to
-   * its /home in cloud storage: "delete" removes the hub's copy of its key
-   * at once (crypto-shredded in the same transaction as the deletion) and
-   * the stored bytes within 7 days (the storage lock); "keep" saves a
-   * running VM's /home first, then detaches it and lists it in
-   * listCloudVolumes. Required from the owner for a cloud /home VM; an
-   * agent's omitted value means "keep". The first decision is final: the
-   * same request again is a no-op, a different one is refused (a kept /home
-   * can be deleted later with deleteCloudVolume). */
+  /** Delete a VM. Deleting a VM with a cloud drive (/home in cloud
+   * storage) deletes the drive: `cloud_home: "delete"` is required, from
+   * the owner and from agents alike (an omitted value is refused). It
+   * removes the live database's copy of the drive's key at once (in the
+   * same transaction as the deletion); the stored bytes are cleaned up
+   * afterward. "keep" was removed (Dec 2026) and is refused before
+   * anything changes; it is still in the type only so that old clients get
+   * that refusal. The same request again is a no-op; a delete of a VM whose
+   * Keep was recorded before the removal is refused. */
   deleteVm: (opts: {
     account_id?: string;
     browser_id?: string;

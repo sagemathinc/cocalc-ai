@@ -491,7 +491,8 @@ export async function runCloudVolumeRetention(
   const hubKey = await deps.hubKey();
   const outcomes: Array<{ id: string } & RetentionOutcome> = [];
   for (let i = 0; i < deps.limit; i++) {
-    const claimedAt = Date.now();
+    // (monotonic: a wall-clock step backward can't delay the kill)
+    const claimedAt = performance.now();
     const volume = await claimNextRetention(deps.holdMs);
     if (!volume) break;
     // (the hold is renewed while the run lasts, see RETENTION_HOLD_MS; a
@@ -506,14 +507,14 @@ export async function runCloudVolumeRetention(
     const deadlineMs = deps.holdMs - 2 * deps.holdRenewMs;
     const renew = setInterval(() => {
       if (abort.signal.aborted) return;
-      if (Date.now() - renewedAt > deadlineMs) {
+      if (performance.now() - renewedAt > deadlineMs) {
         logger.warn("retention hold not renewed in time: the run is killed", {
           volume_id: volume.id,
         });
         abort.abort();
         return;
       }
-      const started = Date.now();
+      const started = performance.now();
       deps
         .renewHold(volume.id, volume.run_id, deps.holdMs)
         .then((held) => {
