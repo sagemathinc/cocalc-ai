@@ -14,6 +14,7 @@ import {
   readFile,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import {
@@ -2440,6 +2441,78 @@ describeIfLinux(
           force: false,
         }),
       ).rejects.toMatchObject({ code: "ELOOP" });
+    });
+
+    const opts = { recursive: true, dereference: true, force: false };
+
+    it("refuses to copy a directory into its own subdirectory, creating nothing", async () => {
+      await mkdir(join(root, "f/src"), { recursive: true });
+      await writeFile(join(root, "f/src/a.txt"), "a");
+      await expect(fs.cp("f/src", "f/src/sub", opts)).rejects.toMatchObject({
+        code: "ERR_FS_CP_EINVAL",
+      });
+      await expect(fs.cp("f/src", "f/src", opts)).rejects.toMatchObject({
+        code: "ERR_FS_CP_EINVAL",
+      });
+      // also through an alias of the source, and as an array target
+      await symlink(join(root, "f/src"), join(root, "f/alias"));
+      await expect(fs.cp("f/src", "f/alias/sub", opts)).rejects.toMatchObject({
+        code: "ERR_FS_CP_EINVAL",
+      });
+      await expect(fs.cp(["f/src"], "f/src", opts)).rejects.toMatchObject({
+        code: "ERR_FS_CP_EINVAL",
+      });
+      expect((await readdir(join(root, "f/src"))).sort()).toEqual(["a.txt"]);
+    }, 10000);
+
+    it("without recursive, refuses a directory and copies nothing (as node does)", async () => {
+      await mkdir(join(root, "g/src"), { recursive: true });
+      await writeFile(join(root, "g/src/a.txt"), "a");
+      await expect(
+        fs.cp("g/src", "g/dst", { dereference: true, force: false }),
+      ).rejects.toMatchObject({ code: "ERR_FS_EISDIR" });
+      await expect(
+        fs.cp(["g/src"], "g/dst2", { dereference: true, force: false }),
+      ).rejects.toMatchObject({ code: "ERR_FS_EISDIR" });
+      await expect(lstat(join(root, "g/dst/a.txt"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      await expect(lstat(join(root, "g/dst2/src"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    });
+
+    it("an array source creates a missing destination directory", async () => {
+      await mkdir(join(root, "h/src"), { recursive: true });
+      await writeFile(join(root, "h/src/a.txt"), "a");
+      await fs.cp(["h/src"], "h/dest", opts);
+      expect(await readFile(join(root, "h/dest/src/a.txt"), "utf8")).toBe("a");
+      // a conflict is still skipped, or an error with errorOnExist
+      await writeFile(join(root, "h/src/a.txt"), "changed");
+      await fs.cp(["h/src"], "h/dest", opts);
+      expect(await readFile(join(root, "h/dest/src/a.txt"), "utf8")).toBe("a");
+      await expect(
+        fs.cp(["h/src"], "h/dest", { ...opts, errorOnExist: true }),
+      ).rejects.toMatchObject({ code: "ERR_FS_CP_EEXIST" });
+    });
+
+    it("preserves timestamps when asked, and read-only directory modes", async () => {
+      await mkdir(join(root, "i/src/ro"), { recursive: true });
+      await writeFile(join(root, "i/src/ro/a.txt"), "a");
+      const t = new Date("2001-02-03T04:05:06Z");
+      await utimes(join(root, "i/src/ro/a.txt"), t, t);
+      await chmod(join(root, "i/src/ro"), 0o555);
+      try {
+        await fs.cp("i/src", "i/dst", { ...opts, preserveTimestamps: true });
+        expect(await readFile(join(root, "i/dst/ro/a.txt"), "utf8")).toBe("a");
+        expect((await stat(join(root, "i/dst/ro/a.txt"))).mtime.getTime()).toBe(
+          t.getTime(),
+        );
+        expect((await stat(join(root, "i/dst/ro"))).mode & 0o777).toBe(0o555);
+      } finally {
+        await chmod(join(root, "i/src/ro"), 0o755);
+        await chmod(join(root, "i/dst/ro"), 0o755).catch(() => {});
+      }
     });
   },
 );
