@@ -40,6 +40,7 @@ import {
 import { R2_REGIONS, R2_REGION_LABELS } from "@cocalc/util/consts/r2-regions";
 import {
   checkHubSbCloud,
+  hubSbCloudDiesWithHub,
   hubSecretsLocation,
   sweepStaleHubRunDirs,
   type HubSbCloudCheck,
@@ -74,6 +75,10 @@ export interface CloudHomeHealthDeps {
     sha256: string;
   }) => Promise<boolean>;
   secretsOnTmpfs: () => Promise<boolean>;
+  /** a hub-side sb-cloud run dies with the hub even when it is killed
+   * outright (setpriv --pdeathsig, or the sandbox's --die-with-parent):
+   * retention runs are refused without it */
+  diesWithHub: () => boolean;
   /** the buckets' prefix (r2_bucket_prefix) and Cloudflare account */
   target: () => Promise<VmHomeTarget | undefined>;
   /** the buckets are being provisioned (managed_vm_home_provision_buckets
@@ -111,6 +116,7 @@ const defaultDeps: CloudHomeHealthDeps = {
     return await sbCloudSupportsRetention(binary);
   },
   secretsOnTmpfs: async () => (await hubSecretsLocation()).tmpfs,
+  diesWithHub: () => hubSbCloudDiesWithHub(),
   target: async () => {
     const config = await getCloudHomeConfig().catch(() => undefined);
     if (config) {
@@ -281,11 +287,18 @@ export async function cloudHomeHealth(
     const retentionOn = yes(settings.managed_vm_home_retention_enabled);
     const supports =
       binary && check.ok ? await deps.supportsRetention(binary) : false;
-    const retentionReady = retentionOn && supports;
+    const diesWithHub = deps.diesWithHub();
+    const retentionReady = retentionOn && supports && diesWithHub;
     const override = yes(settings.managed_vm_home_allow_without_retention);
     if (!retentionOn) {
       details.push(
         "Scheduled retention (Managed VM /home: scheduled retention) is off: every snapshot is kept.",
+      );
+    }
+    if (retentionOn && !diesWithHub) {
+      if (level === "healthy") level = "warning";
+      details.push(
+        "Retention runs are refused: a run could outlive a hub killed outright (install util-linux setpriv with --pdeathsig, or add --die-with-parent to the COCALC_SB_CLOUD_SANDBOX bwrap command).",
       );
     }
     if (binary && check.ok && !supports) {

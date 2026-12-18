@@ -15,7 +15,10 @@
 // - Each run's directory is named with the hub's pid; directories left by a
 //   hub that is gone (a crash) are removed at the worker's start.
 // - The child dies with the hub: PR_SET_PDEATHSIG (via setpriv, when
-//   available), and every live child is killed when the hub exits.
+//   available), and every live child is killed when the hub exits. Only
+//   pdeathsig (or a sandbox's --die-with-parent) covers a hub killed
+//   outright; retention runs are refused without one
+//   (hubSbCloudDiesWithHub).
 // - Resource limits always apply (prlimit, else the shell's ulimit): CPU
 //   time, address space, file size, no core dumps.
 // - An optional sandbox: COCALC_SB_CLOUD_SANDBOX, a JSON array of argv put
@@ -257,6 +260,24 @@ function wrapperTools() {
   return tools;
 }
 
+/** Whether a hub-side sb-cloud run dies with the hub even when the hub is
+ * killed outright (SIGKILL, OOM): setpriv --pdeathsig is available, or the
+ * operator's sandbox has bwrap's --die-with-parent. (The exit hook below
+ * only runs on an orderly exit.) */
+export function hubSbCloudDiesWithHub(
+  env: NodeJS.ProcessEnv = process.env,
+  { setpriv }: { setpriv?: string } = wrapperTools(),
+): boolean {
+  if (setpriv) return true;
+  let prefix: string[] = [];
+  try {
+    prefix = sbCloudSandboxPrefix(env.COCALC_SB_CLOUD_SANDBOX);
+  } catch {
+    return false;
+  }
+  return prefix.includes("--die-with-parent");
+}
+
 /** Tests only. */
 export function resetHubRunToolsForTests(): void {
   tools = undefined;
@@ -331,12 +352,15 @@ export function spawnHubSbCloud({
   env,
   timeoutMs,
   maxStdoutBytes = 16 * 1024 * 1024,
+  signal,
 }: {
   binary: string;
   args: string[];
   env: Record<string, string>;
   timeoutMs: number;
   maxStdoutBytes?: number;
+  /** aborted: the run is killed (SIGKILL), as at its timeout */
+  signal?: AbortSignal;
 }): Promise<HubSbCloudResult> {
   return new Promise((resolve) => {
     let stdout = "";
@@ -365,6 +389,9 @@ export function spawnHubSbCloud({
     }
     track(child);
     const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    const abort = () => child.kill("SIGKILL");
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", (chunk: string) => {
       bytes += chunk.length;
@@ -377,10 +404,12 @@ export function spawnHubSbCloud({
     child.stderr!.on("data", () => {});
     child.on("error", () => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
       resolve({ exit_code: -1, stdout: "" });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
       resolve({ exit_code: code ?? -1, stdout: overflow ? "" : stdout });
     });
   });
