@@ -32,8 +32,10 @@
 // - Only while no push can be in flight (sagebrush-agent #1183, interim
 //   rule): the volume is detached, its VM deleted, or its VM stopped and
 //   meant to stay stopped; checked at the claim and again before each phase.
-//   The claim also sets retention_running_until, cleared after the run: a
-//   VM that starts meanwhile doesn't save the volume until then (run.ts).
+//   The claim also sets retention_running_until (10 minutes, renewed every
+//   2 while the run lasts, cleared after it): a VM that starts meanwhile
+//   doesn't save the volume until then (run.ts); a hub that dies mid-run
+//   holds it at most 10 minutes more.
 //   (A prune updates HEAD's index list by CAS, so a push waiting to move
 //   HEAD then loses its CAS: a safe but failed save. Until sb-cloud retries
 //   that CAS, a running VM's volume isn't pruned.)
@@ -93,6 +95,12 @@ export const RETENTION_TIMEOUT_MS = 2 * 60 * 60_000;
 /** a claimed run that never finished (a crashed hub) is retried after this
  * (each volume is claimed just before its own run) */
 const RETENTION_CLAIM_MS = RETENTION_TIMEOUT_MS + 30 * 60_000;
+/** How long a run holds the volume against the VM's saves
+ * (retention_running_until): short, and renewed while the run lasts, so a
+ * hub that dies mid-run blocks a VM's saves for minutes, not the claim's
+ * hours. */
+export const RETENTION_HOLD_MS = 10 * 60_000;
+const RETENTION_HOLD_RENEW_MS = 2 * 60_000;
 /** stdout beyond this is not read (the plan lists every snapshot) */
 const MAX_STDOUT_BYTES = 16 * 1024 * 1024;
 
@@ -447,6 +455,23 @@ export async function runCloudVolumeRetention(
   for (let i = 0; i < deps.limit; i++) {
     const volume = await claimNextRetention();
     if (!volume) break;
+    // (the hold is renewed while the run lasts; see RETENTION_HOLD_MS)
+    const renew = setInterval(() => {
+      getPool()
+        .query(
+          `UPDATE compute_cloud_volumes
+              SET retention_running_until=NOW() + ($2::int * interval '1 millisecond')
+            WHERE id=$1 AND retention_running_until IS NOT NULL`,
+          [volume.id, RETENTION_HOLD_MS],
+        )
+        .catch((err) =>
+          logger.warn("retention hold not renewed", {
+            volume_id: volume.id,
+            err: `${err}`.slice(0, 200),
+          }),
+        );
+    }, RETENTION_HOLD_RENEW_MS);
+    renew.unref?.();
     try {
       // the storage meter doesn't measure the volume while it is pruned
       const writer = await startMeterWriter(
@@ -469,6 +494,7 @@ export async function runCloudVolumeRetention(
         await endMeterWriter(volume.id, writer);
       }
     } finally {
+      clearInterval(renew);
       // the VM's saves may run again (see pushCloudVolume)
       await getPool().query(
         "UPDATE compute_cloud_volumes SET retention_running_until=NULL WHERE id=$1",
@@ -483,7 +509,7 @@ async function claimNextRetention(): Promise<RetentionVolume | undefined> {
   const { rows } = await getPool().query<RetentionVolume>(
     `UPDATE compute_cloud_volumes
         SET retention_next_at=NOW() + ($1::int * interval '1 millisecond'),
-            retention_running_until=NOW() + ($1::int * interval '1 millisecond')
+            retention_running_until=NOW() + ($2::int * interval '1 millisecond')
       WHERE id IN (
         SELECT v.id FROM compute_cloud_volumes v
          WHERE v.state='ready' AND v.password_encrypted IS NOT NULL
@@ -494,7 +520,7 @@ async function claimNextRetention(): Promise<RetentionVolume | undefined> {
          LIMIT 1 FOR UPDATE SKIP LOCKED)
       RETURNING id, role, bucket, owning_bay_id,
                 COALESCE(vm_id, detached_from_vm_id) AS vm_id`,
-    [RETENTION_CLAIM_MS],
+    [RETENTION_CLAIM_MS, RETENTION_HOLD_MS],
   );
   return rows[0];
 }
