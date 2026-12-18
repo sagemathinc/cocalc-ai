@@ -986,14 +986,15 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
         idempotency_key: "keep-locked",
       });
       await vmDeleted(vm_id);
-      // today's row (from the Keep), and a higher peak still pending
+      // today's row, and a higher peak (with a measurement) still pending
+      await dayRow(home.id, 0, 250);
       await pool.query(
         `UPDATE compute_cloud_volumes
             SET stored_bytes=300,
                 meter_pending=jsonb_build_object(
                   ((NOW() AT TIME ZONE 'UTC')::date)::text,
                   jsonb_build_object('max', 900, 'closing', 350,
-                                     'measured', NULL))
+                                     'measured', 270))
           WHERE id=$1`,
         [home.id],
       );
@@ -1001,17 +1002,19 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
       const locker = await pool.connect();
       try {
         await locker.query("BEGIN");
-        await locker.query(
+        const locked = await locker.query(
           `SELECT 1 FROM compute_cloud_volume_storage_days
             WHERE volume_id=$1 FOR UPDATE`,
           [home.id],
         );
+        // the day row really is locked
+        expect(locked.rowCount).toBe(1);
         const deleter = await pool.connect();
         const started = Date.now();
         try {
           await deleter.query("BEGIN");
-          // anything touching the locked rows would wait this long (the
-          // earlier version did: ~3 s here, failing the bound below)
+          // anything touching the locked row would wait this long (the
+          // earlier version did: ~3 s, failing the bound below)
           await deleter.query("SET LOCAL lock_timeout = '3s'");
           await shredAccountCloudVolumes(deleter, {
             account_id: owner,
@@ -1026,9 +1029,14 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
         const r = await row(home.id);
         expect(r.state).toBe("deleting");
         expect(r.password_encrypted).toBeNull();
-        // the pending peak is kept; the closing is the size at deletion
+        // the pending peak and measurement are kept; the closing is the
+        // size at deletion
         expect(Object.values(r.meter_pending)).toEqual([
-          { max: 900, closing: 300, measured: null },
+          { max: 900, closing: 300, measured: 270 },
+        ]);
+        // the locked day row is untouched
+        expect(await meterDays(home.id)).toEqual([
+          { d: 0, max: 250, closing: 250, kept: false },
         ]);
       } finally {
         await locker.query("COMMIT");
@@ -1040,6 +1048,12 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
       expect(await meterDays(home.id)).toEqual([
         { d: 0, max: 900, closing: 300, kept: true },
       ]);
+      const { rows: measured } = await pool.query(
+        `SELECT measured_bytes::int AS m FROM compute_cloud_volume_storage_days
+          WHERE volume_id=$1`,
+        [home.id],
+      );
+      expect(measured).toEqual([{ m: 270 }]);
       expect((await row(home.id)).meter_pending).toBeNull();
     });
 
