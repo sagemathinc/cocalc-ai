@@ -47,6 +47,10 @@ Table({
       pg_type: "VARCHAR(16)",
       desc: "Why the volume is kept: owner (the owner chose Keep when deleting the VM) or system (the system deleted the VM: expired lease, billing).",
     },
+    kept_at: {
+      type: "timestamp",
+      desc: "When the volume was kept: detached from its deleted VM and not being deleted (the owner chose Keep, or the system deleted the VM). The storage meter marks the days from then as kept (billed to the owner).",
+    },
     kept_reminded_at: {
       type: "timestamp",
       desc: "When the owner was last reminded that this kept volume is still stored (and billed): kept volumes are never deleted automatically.",

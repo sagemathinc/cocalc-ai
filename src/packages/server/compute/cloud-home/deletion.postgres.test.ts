@@ -898,6 +898,106 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
     expect(bucket.objects.size).toBe(0);
   });
 
+  describe("the storage meter's ledger at Keep and at the purge", () => {
+    /** the volume's day rows, days relative to today (UTC) */
+    const meterDays = async (id: string) =>
+      (
+        await pool.query(
+          `SELECT (day - (NOW() AT TIME ZONE 'UTC')::date) AS d,
+                  max_bytes::int AS max, closing_bytes::int AS closing, kept
+             FROM compute_cloud_volume_storage_days WHERE volume_id=$1
+            ORDER BY day`,
+          [id],
+        )
+      ).rows.map((r) => ({ ...r, d: Number(r.d) }));
+    const dayRow = (id: string, daysAgo: number, bytes: number) =>
+      pool.query(
+        `INSERT INTO compute_cloud_volume_storage_days
+           (volume_id, day, max_bytes, closing_bytes, kept, updated_at)
+         VALUES ($1, (NOW() AT TIME ZONE 'UTC')::date - $2::int, $3, $3,
+                 false, NOW())`,
+        [id, daysAgo, bytes],
+      );
+    async function deleted(choice: "keep" | "delete", existingRow: boolean) {
+      const owner = randomUUID();
+      const { vm_id, volumes } = await vmWithVolumes(owner);
+      const [home] = volumes;
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET stored_bytes=500 WHERE id=$1",
+        [home.id],
+      );
+      if (existingRow) await dayRow(home.id, 0, 400);
+      await recordVmDeletion({
+        vm_id,
+        cloud_home: choice,
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: `del-${choice}`,
+      });
+      await vmDeleted(vm_id);
+      return home;
+    }
+
+    test.each([false, true])(
+      "Keep is recorded on its day: today's row is kept, billed to the owner (an existing row: %s)",
+      async (existingRow) => {
+        const home = await deleted("keep", existingRow);
+        expect((await row(home.id)).kept_at).not.toBeNull();
+        expect(await meterDays(home.id)).toEqual([
+          { d: 0, max: 500, closing: 500, kept: true },
+        ]);
+      },
+    );
+
+    test.each([false, true])(
+      "a volume deleted with its VM is never kept (an existing row: %s)",
+      async (existingRow) => {
+        const home = await deleted("delete", existingRow);
+        expect((await row(home.id)).kept_at).toBeNull();
+        expect(await meterDays(home.id)).toEqual(
+          existingRow ? [{ d: 0, max: 400, closing: 400, kept: false }] : [],
+        );
+      },
+    );
+
+    test("the purge completes the ledger first: quiet days and pending events through the deletion day", async () => {
+      const owner = randomUUID();
+      const { vm_id, volumes } = await vmWithVolumes(owner);
+      const [home] = volumes;
+      await recordVmDeletion({
+        vm_id,
+        cloud_home: "delete",
+        actor_account_id: owner,
+        actor_kind: "account",
+        idempotency_key: "del-purge",
+      });
+      await vmDeleted(vm_id);
+      // deletion requested 2 days ago; the last row 4 days ago; an event
+      // 3 days ago that wasn't written
+      await dayRow(home.id, 4, 300);
+      await pool.query(
+        `UPDATE compute_cloud_volumes
+            SET delete_requested_at=NOW() - interval '2 days',
+                meter_pending=jsonb_build_object(
+                  ((NOW() AT TIME ZONE 'UTC')::date - 3)::text,
+                  jsonb_build_object('max', 350, 'closing', 320,
+                                     'measured', NULL))
+          WHERE id=$1`,
+        [home.id],
+      );
+      const bucket = new FakeBucket();
+      expect(
+        await cleanupDeletedCloudVolumes({ store: bucket.factory }),
+      ).toEqual([{ id: home.id, outcome: "purged", deleted: 0 }]);
+      expect(await row(home.id)).toBeUndefined();
+      expect(await meterDays(home.id)).toEqual([
+        { d: -4, max: 300, closing: 300, kept: false },
+        { d: -3, max: 350, closing: 320, kept: false },
+        { d: -2, max: 320, closing: 320, kept: false },
+      ]);
+    });
+  });
+
   describe("kept volumes never expire; their owners are reminded", () => {
     const DAY = 24 * 3600_000;
     const notices: any[] = [];
@@ -907,6 +1007,18 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
     beforeEach(() => {
       notices.length = 0;
     });
+    /** seconds since a timestamp column (in SQL: the test's own time zone
+     * doesn't matter) */
+    const secondsAgo = async (id: string, column: string) =>
+      Number(
+        (
+          await pool.query(
+            `SELECT EXTRACT(EPOCH FROM (NOW() AT TIME ZONE 'UTC') - ${column}) AS s
+               FROM compute_cloud_volumes WHERE id=$1`,
+            [id],
+          )
+        ).rows[0].s,
+      );
     /** time passing since the volume was kept (or last reminded) */
     const keptDaysAgo = (id: string, days: number) =>
       pool.query(
@@ -1170,12 +1282,12 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
       expect(notices.map((n) => n.resource_id)).toEqual([other.volumes[0].id]);
       let r = await row(mine.volumes[0].id);
       expect(
-        Date.now() - new Date(r.kept_reminded_at).valueOf(),
-      ).toBeGreaterThan(29 * DAY);
+        await secondsAgo(mine.volumes[0].id, "kept_reminded_at"),
+      ).toBeGreaterThan((29 * DAY) / 1000);
       expect(r.kept_remind_failures).toBe(1);
-      expect(new Date(r.kept_remind_next_at).valueOf()).toBeGreaterThan(
-        Date.now(),
-      );
+      expect(
+        await secondsAgo(mine.volumes[0].id, "kept_remind_next_at"),
+      ).toBeLessThan(0);
       // before the retry time: not tried again
       notices.length = 0;
       await maintainKeptCloudVolumes({ notify });
@@ -1196,9 +1308,9 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
         true,
       );
       r = await row(mine.volumes[0].id);
-      expect(Date.now() - DAY).toBeLessThan(
-        new Date(r.kept_reminded_at).valueOf(),
-      );
+      expect(
+        await secondsAgo(mine.volumes[0].id, "kept_reminded_at"),
+      ).toBeLessThan(DAY / 1000);
       expect(r.kept_remind_failures).toBe(0);
       expect(r.kept_remind_next_at).toBeNull();
       expect(

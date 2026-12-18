@@ -28,6 +28,7 @@
 // expires_at is no longer set; a legacy expiry is cleared, and the owner
 // is reminded the data is still there (expiry.ts).
 
+import { catchUpLedger, recordMeterEvent, VOLUME_ESTIMATE_SQL } from "./meter";
 import getLogger from "@cocalc/backend/logger";
 import {
   deleteR2Object,
@@ -372,11 +373,15 @@ export async function shredAccountCloudVolumes(
 export async function detachCloudVolumesOfDeletedVm(
   vm_id: string,
 ): Promise<number> {
-  const { rowCount } = await getPool().query(
-    `UPDATE compute_cloud_volumes
+  return await inTransaction(async (client) => {
+    const { rows } = await client.query(
+      `UPDATE compute_cloud_volumes
         SET vm_id=NULL, detached_from_vm_id=$1, detached_at=NOW(),
             kept_by=CASE WHEN state='deleting' THEN kept_by
                          ELSE COALESCE(kept_by, 'system') END,
+            -- kept now (one being deleted isn't kept)
+            kept_at=CASE WHEN state='deleting' THEN kept_at
+                         ELSE COALESCE(kept_at, NOW()) END,
             expires_at=CASE WHEN state='deleting' THEN expires_at ELSE NULL END,
             expiry_notified_days=CASE WHEN state='deleting'
                                       THEN expiry_notified_days ELSE NULL END,
@@ -385,10 +390,19 @@ export async function detachCloudVolumesOfDeletedVm(
             stop_requested_at=NULL, stop_attempt_at=NULL, stop_blocked=NULL,
             discard_requested_at=NULL, discard_requested_by=NULL,
             updated_at=NOW()
-      WHERE vm_id=$1`,
-    [vm_id],
-  );
-  return rowCount ?? 0;
+      WHERE vm_id=$1
+      RETURNING id, state, ${VOLUME_ESTIMATE_SQL} AS estimate`,
+      [vm_id],
+    );
+    // the storage meter: today's row records the Keep (billed to the owner
+    // from today), in the same transaction
+    for (const row of rows) {
+      if (row.state === "deleting") continue;
+      const size = Number(row.estimate);
+      await recordMeterEvent(client, row.id, { before: size, after: size });
+    }
+    return rows.length;
+  });
 }
 
 /** "Renew" a kept volume: kept volumes no longer expire, so this clears a
@@ -784,8 +798,20 @@ async function cleanupOne(
       return { id: volume.id, outcome: "waiting", deleted, until };
     }
     if (left === 0) {
-      await getPool().query(
-        `WITH gone AS (
+      // the storage meter's rows are completed (through the day deletion
+      // was requested, with any events not yet written) before the row,
+      // their only source, is removed; if that fails, the purge is retried
+      // (the key is long gone: only the row's removal waits)
+      await inTransaction(async (client) => {
+        const { rowCount } = await client.query(
+          `SELECT 1 FROM compute_cloud_volumes
+            WHERE id=$1 AND state='deleting' AND password_encrypted IS NULL
+            FOR UPDATE`,
+          [volume.id],
+        );
+        if (rowCount) await catchUpLedger(client, volume.id);
+        await client.query(
+          `WITH gone AS (
            DELETE FROM compute_cloud_volumes
             WHERE id=$1 AND state='deleting' AND password_encrypted IS NULL
             RETURNING id, owner_account_id, role)
@@ -801,8 +827,9 @@ async function cleanupOne(
                                    'objects_deleted', $3::int),
                 NOW()
            FROM gone g`,
-        [volume.id, volume.vm_id, deleted],
-      );
+          [volume.id, volume.vm_id, deleted],
+        );
+      });
       logger.info("cloud /home volume purged", {
         volume_id: volume.id,
         deleted,

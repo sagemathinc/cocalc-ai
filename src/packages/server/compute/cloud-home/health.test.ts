@@ -324,6 +324,8 @@ test("the storage meter: a line; a warning when a volume is a day overdue, a day
     { overdue: 1, oldest_overdue_ms: 25 * 3600_000 },
     { uncovered: 1 },
     { pending: 2 },
+    // nothing overdue by its schedule, but unmeasured for over two days
+    { oldest_measurement_age_ms: 49 * 3600_000 },
   ]) {
     expect((await cloudHomeHealth(deps({ meter }))).level).toBe("warning");
   }

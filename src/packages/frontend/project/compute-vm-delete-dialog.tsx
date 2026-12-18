@@ -33,7 +33,7 @@ export const HOME_VOLUME_RETAINED_TEXT =
 
 export const CLOUD_HOME_DELETE_TEXT = `Deleting this VM also deletes its /home in cloud storage: its key is deleted now, and the stored data within 7 days (storage lock). It can't be recovered. Storage already used is still billed (${CLOUD_HOME_STORAGE_PRICE_TEXT}: deleting within a week doesn't avoid that week).`;
 
-export const CLOUD_HOME_KEEP_TEXT = `Keep /home in cloud storage under Kept /home data. It is never deleted automatically: it stays until you delete it there, billed to you as storage (${CLOUD_HOME_STORAGE_PRICE_TEXT}).`;
+export const CLOUD_HOME_KEEP_TEXT = `Keep /home in cloud storage under Kept /home data. It is never deleted automatically: it stays until it is deleted there, billed to the VM's owner as storage (${CLOUD_HOME_STORAGE_PRICE_TEXT}).`;
 
 /** "/home stores about 2.5 GB now (about $0.13/month)." */
 export function cloudHomeSizeText(bytes: number | null | undefined): string {

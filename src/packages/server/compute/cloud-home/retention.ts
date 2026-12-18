@@ -55,6 +55,7 @@ import {
   recordMeterEvent,
   startMeterWriter,
   VOLUME_ESTIMATE_SQL,
+  type MeterWriter,
 } from "./meter";
 import { pinnedSbCloudBinary, sbCloudBinaryPath } from "./lifecycle";
 import { sanitizeSbCloudText, type CloudVolumeRole } from "./sb-cloud";
@@ -352,7 +353,7 @@ export async function runCloudVolumeRetention(
     try {
       const outcome = await retainOne(volume, { deps, config, binary, hubKey });
       if (outcome == null) continue; // shredded or being deleted meanwhile
-      await recordRetentionOutcome(volume, outcome);
+      await recordRetentionOutcome(volume, outcome, writer);
       outcomes.push({ id: volume.id, ...outcome });
     } finally {
       await endMeterWriter(volume.id, writer);
@@ -499,19 +500,31 @@ function retentionErrorText(outcome: RetentionOutcome): string | null {
 async function recordRetentionOutcome(
   volume: RetentionVolume,
   outcome: RetentionOutcome,
+  writer?: MeterWriter,
 ): Promise<void> {
   const error = retentionErrorText(outcome);
   switch (outcome.kind) {
     case "ok":
       // with its reported size: a meter event (meter.ts), in the same
-      // transaction (the daily measurement corrects it)
+      // transaction (the daily measurement corrects it). The size is used
+      // only if the volume is still live and nothing changed it since the
+      // run started (its generation is the one the run's start left): a
+      // save recorded meanwhile isn't in the reported size, so the size is
+      // dropped rather than reverting the save.
       await inTransaction(async (client) => {
         const { rows } = await client.query(
-          `SELECT ${VOLUME_ESTIMATE_SQL} AS estimate FROM compute_cloud_volumes
-            WHERE id=$1 FOR UPDATE`,
+          `SELECT state, COALESCE(meter_generation, 0)::text AS generation,
+                  ${VOLUME_ESTIMATE_SQL} AS estimate
+             FROM compute_cloud_volumes WHERE id=$1 FOR UPDATE`,
           [volume.id],
         );
-        const size = outcome.repository_bytes ?? null;
+        const v = rows[0];
+        const current =
+          !!v &&
+          v.state !== "deleting" &&
+          writer?.generation != null &&
+          v.generation === writer.generation;
+        const size = current ? (outcome.repository_bytes ?? null) : null;
         await client.query(
           `UPDATE compute_cloud_volumes
               SET retention_last_at=NOW(), retention_error=NULL,
@@ -528,11 +541,16 @@ async function recordRetentionOutcome(
             WHERE id=$1`,
           [volume.id, RETENTION_INTERVAL_MS, size],
         );
-        if (rows[0] && size != null) {
+        if (size != null) {
           await recordMeterEvent(client, volume.id, {
-            before: Number(rows[0].estimate),
+            before: Number(v.estimate),
             after: size,
           });
+        } else if (v && outcome.repository_bytes != null) {
+          logger.info(
+            "cloud /home retention size not used: the volume changed or is being deleted (the next measurement counts)",
+            { volume_id: volume.id },
+          );
         }
       });
       logger.info("cloud /home retention run done", {

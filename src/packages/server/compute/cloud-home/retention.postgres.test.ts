@@ -316,7 +316,8 @@ describePostgres(
       expect(r.retention_error).toBeNull();
       // the storage meter: the reported size is today's event (the size
       // before it, 0 here, counts too), and the run is no longer a writer
-      expect(Number(r.meter_generation)).toBe(1);
+      // (its start and its size each moved the generation)
+      expect(Number(r.meter_generation)).toBe(2);
       const day = await pool.query(
         `SELECT max_bytes::text AS max, closing_bytes::text AS closing
            FROM compute_cloud_volume_storage_days WHERE volume_id=$1`,
@@ -446,6 +447,80 @@ describePostgres(
       });
       expect(ran).toBe(0);
       expect((await row(c.id)).retention_error).toBeNull();
+    });
+
+    test("the storage meter: a size reported after a save landed, or for a volume being deleted, is not used", async () => {
+      const days = async (id: string) =>
+        (
+          await pool.query(
+            "SELECT 1 FROM compute_cloud_volume_storage_days WHERE volume_id=$1",
+            [id],
+          )
+        ).rowCount;
+      // a save is recorded while the run prunes (as recordCloudVolumePush
+      // does: the size it added and a new generation)
+      const v = await readyVolume();
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET stored_bytes=500 WHERE id=$1",
+        [v.id],
+      );
+      expect(
+        await runCloudVolumeRetention({
+          ...deps(),
+          runner: async (opts) => {
+            if (opts.env.SBCLOUD_NAME !== v.id) {
+              return { exit_code: 0, stdout: '{"repository_bytes": 1}' };
+            }
+            await pool.query(
+              `UPDATE compute_cloud_volumes
+                  SET pushed_bytes_since_measured=
+                        COALESCE(pushed_bytes_since_measured, 0) + 60,
+                      meter_generation=meter_generation + 1
+                WHERE id=$1`,
+              [v.id],
+            );
+            return { exit_code: 0, stdout: '{"repository_bytes": 400}' };
+          },
+        }),
+      ).toMatchObject({
+        outcomes: expect.arrayContaining([
+          { id: v.id, kind: "ok", repository_bytes: 400 },
+        ]),
+      });
+      let r = await row(v.id);
+      // the save is kept; the stale size isn't used
+      expect(Number(r.stored_bytes)).toBe(500);
+      expect(Number(r.pushed_bytes_since_measured)).toBe(60);
+      expect(r.retention_last_at).toBeInstanceOf(Date);
+      expect(await days(v.id)).toBe(0);
+
+      // deleted (requested yesterday) while the run prunes: nothing metered
+      const w = await readyVolume();
+      expect(
+        await runCloudVolumeRetention({
+          ...deps(),
+          runner: async (opts) => {
+            if (opts.env.SBCLOUD_NAME !== w.id) {
+              return { exit_code: 0, stdout: '{"repository_bytes": 1}' };
+            }
+            await pool.query(
+              `UPDATE compute_cloud_volumes
+                  SET state='deleting',
+                      delete_requested_at=NOW() - interval '1 day'
+                WHERE id=$1`,
+              [w.id],
+            );
+            return { exit_code: 0, stdout: '{"repository_bytes": 400}' };
+          },
+        }),
+      ).toMatchObject({
+        outcomes: expect.arrayContaining([
+          { id: w.id, kind: "ok", repository_bytes: 400 },
+        ]),
+      });
+      r = await row(w.id);
+      expect(r.stored_bytes).toBeNull();
+      expect(await days(w.id)).toBe(0);
     });
 
     test("exit 3 (HEAD moved) and lease-held are retried within the hour", async () => {

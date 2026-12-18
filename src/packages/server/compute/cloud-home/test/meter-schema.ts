@@ -11,6 +11,8 @@ export const METER_TEST_DDL = `
   ALTER TABLE compute_cloud_volumes
     ADD COLUMN IF NOT EXISTS detached_from_vm_id uuid,
     ADD COLUMN IF NOT EXISTS detached_at timestamp,
+    ADD COLUMN IF NOT EXISTS kept_at timestamp,
+    ADD COLUMN IF NOT EXISTS created_at timestamp,
     ADD COLUMN IF NOT EXISTS delete_requested_at timestamp,
     ADD COLUMN IF NOT EXISTS stored_bytes bigint,
     ADD COLUMN IF NOT EXISTS stored_bytes_at timestamp,

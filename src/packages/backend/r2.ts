@@ -52,6 +52,43 @@ type RetryableError = Error & {
   statusCode?: number;
 };
 
+/** The error a cancelled request rejects with (never retried). */
+function abortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  const err = new Error(
+    reason instanceof Error ? reason.message : "R2 request aborted",
+  ) as RetryableError;
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  err.retryable = false;
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal);
+}
+
+function isAbortError(err: unknown): boolean {
+  return (err as RetryableError)?.code === "ABORT_ERR";
+}
+
+/** A wait between retries that ends early (rejecting) when aborted. */
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return delay(ms) as Promise<void>;
+  throwIfAborted(signal);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function delay(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -62,22 +99,30 @@ async function retryOperation<T>({
   baseDelayMs,
   isRetryable,
   fn,
+  signal,
 }: {
   label: string;
   maxAttempts: number;
   baseDelayMs: number;
   isRetryable: (err: unknown) => boolean;
   fn: (attempt: number) => Promise<T>;
+  signal?: AbortSignal;
 }): Promise<T> {
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    throwIfAborted(signal);
     try {
       return await fn(attempt);
     } catch (err) {
-      if (attempt === maxAttempts || !isRetryable(err)) {
-        throw err;
+      if (
+        attempt === maxAttempts ||
+        isAbortError(err) ||
+        signal?.aborted ||
+        !isRetryable(err)
+      ) {
+        throw signal?.aborted ? abortError(signal) : err;
       }
       const waitMs = baseDelayMs * attempt;
-      await delay(waitMs);
+      await abortableDelay(waitMs, signal);
     }
   }
   throw new Error(`unreachable retry state for ${label}`);
@@ -260,17 +305,34 @@ async function sendRequest({
   body,
   createBodyStream,
   label,
+  signal,
 }: {
   method: R2RequestMethod;
   signed: SignedR2Request;
   body?: Buffer;
   createBodyStream?: () => NodeJS.ReadableStream;
   label: string;
+  /** cancels the request (also while waiting for or reading the
+   * response, and between retries) */
+  signal?: AbortSignal;
 }): Promise<RequestResponse> {
   for (let attempt = 1; attempt <= REQUEST_MAX_ATTEMPTS; attempt += 1) {
     const family = attempt >= 2 ? 4 : undefined;
+    throwIfAborted(signal);
     try {
-      return await new Promise((resolve, reject) => {
+      return await new Promise((resolveRaw, rejectRaw) => {
+        let onAbort: (() => void) | undefined;
+        const done = () => {
+          if (onAbort) signal?.removeEventListener("abort", onAbort);
+        };
+        const resolve = (value: RequestResponse) => {
+          done();
+          resolveRaw(value);
+        };
+        const reject = (err: unknown) => {
+          done();
+          rejectRaw(err);
+        };
         const req = https.request(
           {
             method,
@@ -285,6 +347,7 @@ async function sendRequest({
           },
           (res) => {
             const chunks: Buffer[] = [];
+            res.on("error", reject);
             res.on("data", (chunk) =>
               chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)),
             );
@@ -298,6 +361,14 @@ async function sendRequest({
           },
         );
         req.on("error", reject);
+        if (signal) {
+          onAbort = () => {
+            const err = abortError(signal);
+            req.destroy(err);
+            reject(err);
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
         // Keepalive probes keep a quiet connection (a server-side copy) alive
         // through NAT and idle timeouts.
         req.on("socket", (socket) => socket.setKeepAlive(true, 15_000));
@@ -315,11 +386,16 @@ async function sendRequest({
         req.end();
       });
     } catch (err) {
-      if (attempt === REQUEST_MAX_ATTEMPTS || !isRetryableRequestError(err)) {
-        throw err;
+      if (
+        attempt === REQUEST_MAX_ATTEMPTS ||
+        isAbortError(err) ||
+        signal?.aborted ||
+        !isRetryableRequestError(err)
+      ) {
+        throw signal?.aborted ? abortError(signal) : err;
       }
       const waitMs = REQUEST_RETRY_BASE_DELAY_MS * attempt;
-      await delay(waitMs);
+      await abortableDelay(waitMs, signal);
     }
   }
   throw new Error(`unreachable request state for ${label}`);
@@ -336,6 +412,7 @@ export async function sendR2Request({
   createBodyStream,
   bucketInPath = true,
   label,
+  signal,
 }: {
   auth: R2ObjectStoreAuth;
   method: R2RequestMethod;
@@ -347,6 +424,8 @@ export async function sendR2Request({
   createBodyStream?: () => NodeJS.ReadableStream;
   bucketInPath?: boolean;
   label: string;
+  /** cancels the request and its retries */
+  signal?: AbortSignal;
 }): Promise<RequestResponse> {
   const bodyBuffer =
     payload == null
@@ -359,6 +438,7 @@ export async function sendR2Request({
     maxAttempts: OBJECT_IO_MAX_ATTEMPTS,
     baseDelayMs: OBJECT_IO_RETRY_BASE_DELAY_MS,
     isRetryable: isRetryableObjectIoError,
+    signal,
     fn: async () => {
       const signed = signR2Request({
         auth,
@@ -376,6 +456,7 @@ export async function sendR2Request({
         body: bodyBuffer,
         createBodyStream,
         label,
+        signal,
       });
       if (response.statusCode === 429 || response.statusCode >= 500) {
         throw createHttpStatusError(response.statusCode, response.body);
@@ -961,16 +1042,21 @@ export async function scanR2Objects({
   auth,
   prefix,
   onPage,
+  signal,
 }: {
   auth: R2ObjectStoreAuth;
   prefix?: string;
   onPage: (entries: R2ObjectListEntry[]) => void | Promise<void>;
+  /** cancels the listing, also in the middle of a page */
+  signal?: AbortSignal;
 }): Promise<{ objectCount: number; totalSize: number }> {
   let objectCount = 0;
   let totalSize = 0;
   let continuationToken: string | undefined;
   while (true) {
+    throwIfAborted(signal);
     const response = await sendR2Request({
+      signal,
       auth,
       method: "GET",
       key: "",

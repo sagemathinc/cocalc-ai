@@ -89,8 +89,11 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
       `INSERT INTO compute_cloud_volumes
          (id, vm_id, owner_account_id, role, bucket, state, restored_instance,
           head_generation, stored_bytes, pushed_bytes_since_measured,
-          detached_at, delete_requested_at)
-       VALUES ($1,$2,$3,'home','site-vmhome-weur',$4,'inst-1',$5,$6,$7,$8,$9)`,
+          detached_at, delete_requested_at, created_at)
+       VALUES ($1,$2,$3,'home','site-vmhome-weur',$4,'inst-1',$5,$6,$7,
+               NOW() - ($8::float * interval '1 hour'),
+               NOW() - ($9::float * interval '1 hour'),
+               NOW() - ($10::float * interval '1 hour'))`,
       [
         v.id,
         v.vm_id,
@@ -99,12 +102,26 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
         over.head_generation ?? 1,
         over.stored_bytes ?? null,
         over.pushed_bytes_since_measured ?? null,
-        over.detached_at ?? null,
-        over.delete_requested_at ?? null,
+        // (times as hours ago, computed in SQL: UTC like every bay)
+        over.detached_hours_ago ?? null,
+        over.delete_requested_hours_ago ?? null,
+        over.created_hours_ago ?? 0,
       ],
     );
     return v;
   }
+  /** seconds from now to a timestamp column (in SQL, so the test's own
+   * time zone doesn't matter) */
+  const secondsUntil = async (id: string, column: string) =>
+    Number(
+      (
+        await pool.query(
+          `SELECT EXTRACT(EPOCH FROM ${column} - (NOW() AT TIME ZONE 'UTC')) AS s
+             FROM compute_cloud_volumes WHERE id=$1`,
+          [id],
+        )
+      ).rows[0].s,
+    );
   const row = async (id: string) =>
     (await pool.query("SELECT * FROM compute_cloud_volumes WHERE id=$1", [id]))
       .rows[0];
@@ -220,7 +237,7 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
       const v = await volume({
         state: "deleting",
         stored_bytes: 800,
-        delete_requested_at: new Date(Date.now() - 36 * 3600_000),
+        delete_requested_hours_ago: 36,
       });
       await dayRow(v.id, 5, 800, 800);
       await rollMeterDays();
@@ -261,7 +278,7 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
     test("kept days are marked (the volume detached from its deleted VM)", async () => {
       const v = await volume({
         stored_bytes: 100,
-        detached_at: new Date(Date.now() - 24 * 3600_000),
+        detached_hours_ago: 24,
       });
       await dayRow(v.id, 3, 100, 100);
       await rollMeterDays();
@@ -313,11 +330,17 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
       expect(Number(r.stored_bytes)).toBe(1_100);
       expect(Number(r.pushed_bytes_since_measured)).toBe(0);
       expect(r.measure_claim).toBeNull();
-      const next = new Date(r.measure_next_at).valueOf();
-      const tomorrow = new Date();
-      tomorrow.setUTCHours(24, 0, 0, 0);
-      expect(next).toBeGreaterThanOrEqual(tomorrow.valueOf());
-      expect(next).toBeLessThan(tomorrow.valueOf() + 12 * 3600_000);
+      // within the first 12 hours of the next UTC day (compared in SQL)
+      const { rows: when } = await pool.query(
+        `SELECT measure_next_at >= tomorrow AND
+                measure_next_at < tomorrow + interval '12 hours' AS ok
+           FROM compute_cloud_volumes,
+                LATERAL (SELECT date_trunc('day', NOW() AT TIME ZONE 'UTC')
+                                + interval '1 day' AS tomorrow) t
+          WHERE id=$1`,
+        [v.id],
+      );
+      expect(when[0].ok).toBe(true);
       // before: the estimate 1200; after: 1100
       expect(await days(v.id)).toMatchObject([
         { d: 0, max: 1_200, closing: 1_100, measured: 1_100 },
@@ -343,7 +366,7 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
       // the estimate is the save's: 100 + 60, not 160 + 60
       expect(Number(r.stored_bytes)).toBe(100);
       expect(Number(r.pushed_bytes_since_measured)).toBe(60);
-      expect(new Date(r.measure_next_at).valueOf()).toBeGreaterThan(Date.now());
+      expect(await secondsUntil(v.id, "measure_next_at")).toBeGreaterThan(0);
       expect(await days(v.id)).toMatchObject([
         { d: 0, max: 160, closing: 160 },
       ]);
@@ -467,7 +490,6 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
       const deadlines: number[] = [];
       const t0 = Date.now();
       const results = await measureCloudVolumeStorage({
-        batch: 1,
         deadlineMs: 1_000,
         sizer: async (m: MeasuredVolume, { deadline }) => {
           deadlines.push(deadline);
@@ -490,8 +512,8 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
       expect(r.measure_failures).toBe(1);
       expect(r.measure_error).toMatch(/R2 unreachable/);
       expect(r.measure_claim).toBeNull();
-      expect(new Date(r.measure_next_at).valueOf()).toBeGreaterThan(
-        Date.now() + 5 * 60_000,
+      expect(await secondsUntil(bad.id, "measure_next_at")).toBeGreaterThan(
+        5 * 60,
       );
       // the backoff doubles
       await due(bad.id);
@@ -502,9 +524,127 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
       });
       const r2 = await row(bad.id);
       expect(r2.measure_failures).toBe(2);
-      expect(new Date(r2.measure_next_at).valueOf()).toBeGreaterThan(
-        Date.now() + 15 * 60_000,
+      expect(await secondsUntil(bad.id, "measure_next_at")).toBeGreaterThan(
+        15 * 60,
       );
+    });
+  });
+
+  describe("review round 2", () => {
+    /** a pending event `daysAgo` days ago (as a failed write leaves it) */
+    const pendingAt = async (
+      id: string,
+      events: Array<[daysAgo: number, max: number, closing: number]>,
+    ) => {
+      for (const [daysAgo, max, closing] of events) {
+        await pool.query(
+          `UPDATE compute_cloud_volumes
+              SET meter_pending=COALESCE(meter_pending, '{}'::jsonb) ||
+                jsonb_build_object(
+                  ((NOW() AT TIME ZONE 'UTC')::date - $2::int)::text,
+                  jsonb_build_object('max', $3::bigint, 'closing', $4::bigint,
+                                     'measured', NULL))
+            WHERE id=$1`,
+          [id, daysAgo, max, closing],
+        );
+      }
+    };
+
+    test("pending events are replayed in order across a gap: each day before them filled first", async () => {
+      const v = await volume({ stored_bytes: 90 });
+      await dayRow(v.id, 3, 100, 100);
+      await pendingAt(v.id, [
+        [2, 150, 120],
+        [0, 130, 90],
+      ]);
+      await rollMeterDays();
+      expect(await days(v.id)).toMatchObject([
+        { d: -3, max: 100, closing: 100 },
+        { d: -2, max: 150, closing: 120 },
+        { d: -1, max: 120, closing: 120 },
+        { d: 0, max: 130, closing: 90 },
+      ]);
+      expect((await row(v.id)).meter_pending).toBeNull();
+    });
+
+    test("a pending event over an existing row: the maximum is kept, its later closing size replaces the row's", async () => {
+      const v = await volume({ stored_bytes: 150 });
+      await dayRow(v.id, 0, 100, 100);
+      await pendingAt(v.id, [[0, 150, 150]]);
+      // the next event flushes it first, then counts itself
+      await event(v.id, { before: 150, after: 140 });
+      expect(await days(v.id)).toMatchObject([
+        { d: 0, max: 150, closing: 140 },
+      ]);
+      // and without a later event: the rollover
+      const w = await volume({ stored_bytes: 150 });
+      await dayRow(w.id, 0, 100, 100);
+      await pendingAt(w.id, [[0, 150, 120]]);
+      await rollMeterDays();
+      expect(await days(w.id)).toMatchObject([
+        { d: 0, max: 150, closing: 120 },
+      ]);
+    });
+
+    test("a writer that starts and ends inside a listing, recording no size, still rejects it", async () => {
+      const v = await volume({ stored_bytes: 100 });
+      await onlyDue(v.id);
+      const results = await measureCloudVolumeStorage({
+        sizer: async () => {
+          // e.g. a prune that reported no size
+          const w = await startMeterWriter(v.id, "retention", 60_000);
+          await endMeterWriter(v.id, w);
+          return 70;
+        },
+      });
+      expect(results).toEqual([{ id: v.id, outcome: "changed" }]);
+      expect(Number((await row(v.id)).stored_bytes)).toBe(100);
+    });
+
+    test("an expired claim nobody took over is not accepted", async () => {
+      const v = await volume({ stored_bytes: 100 });
+      await onlyDue(v.id);
+      const results = await measureCloudVolumeStorage({
+        sizer: async () => {
+          await pool.query(
+            `UPDATE compute_cloud_volumes
+                SET measure_claimed_until=NOW() - interval '1 second'
+              WHERE id=$1`,
+            [v.id],
+          );
+          return 55;
+        },
+      });
+      expect(results).toEqual([{ id: v.id, outcome: "lost" }]);
+      expect(Number((await row(v.id)).stored_bytes)).toBe(100);
+    });
+
+    test("a stalled listing is cancelled at its deadline, and nothing is claimed without enough budget", async () => {
+      const v = await volume({ stored_bytes: 1 });
+      await onlyDue(v.id);
+      const started = Date.now();
+      const results = await measureCloudVolumeStorage({
+        deadlineMs: 200,
+        minListingMs: 100,
+        // a page that never arrives: only the signal ends it
+        sizer: (_m, { signal }) =>
+          new Promise((_, reject) =>
+            signal.addEventListener("abort", () => reject(signal.reason)),
+          ),
+      });
+      expect(results).toEqual([{ id: v.id, outcome: "failed" }]);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect((await row(v.id)).measure_error).toMatch(/too long/);
+      // a budget too small for a listing: nothing claimed
+      await due(v.id);
+      expect(
+        await measureCloudVolumeStorage({
+          budgetMs: 50,
+          minListingMs: 1_000,
+          sizer: async () => 1,
+        }),
+      ).toEqual([]);
+      expect((await row(v.id)).measure_claim).toBeNull();
     });
   });
 
@@ -524,16 +664,23 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
     );
     // metered 3 days ago, no row for yesterday
     await dayRow(late.id, 3, 10, 10);
+    // never measured, created 3 days ago: overdue since then
+    await volume({ stored_bytes: 5, created_hours_ago: 72 });
+    await pool.query(
+      `UPDATE compute_cloud_volumes SET measure_next_at=NULL
+        WHERE created_at < NOW() - interval '71 hours'`,
+    );
     const gone = await volume({ state: "deleting" });
     await dayRow(gone.id, 3, 10, 10);
     const s = await storageMeterStatus();
     expect(s).toMatchObject({
-      live: 2,
-      overdue: 1,
+      live: 3,
+      overdue: 2,
       failing: 1,
       pending: 1,
       uncovered: 1,
     });
-    expect(s.oldest_overdue_ms).toBeGreaterThan(29 * 3600_000);
+    expect(s.oldest_overdue_ms).toBeGreaterThan(71 * 3600_000);
+    expect(s.oldest_measurement_age_ms).toBeGreaterThan(71 * 3600_000);
   });
 });

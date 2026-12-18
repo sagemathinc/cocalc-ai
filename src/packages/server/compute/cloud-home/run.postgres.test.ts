@@ -428,7 +428,8 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         max: `${2 * 6789}`,
         closing: `${2 * 6789}`,
         estimate: `${2 * 6789}`,
-        generation: 2,
+        // each save moves it twice: at its start and at its record
+        generation: 4,
         meter_pending: null,
       },
     ]);

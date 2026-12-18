@@ -41,11 +41,14 @@ function utcDay(column: string): string {
   return `((${column} AT TIME ZONE current_setting('TimeZone')) AT TIME ZONE 'UTC')::date`;
 }
 
-/** Whether the volume was kept (no VM) on the row's day: a volume is
- * detached from its VM once, when the VM is deleted, and never attached
- * again; charging tells funded-VM days from owner-paid kept days by this. */
+/** Whether the volume was kept on the row's day: kept_at is when it was
+ * detached from its deleted VM and kept (not when one being deleted was
+ * detached); a volume is detached once and never attached again. Charging
+ * tells funded-VM days from owner-paid kept days by this. (A volume kept
+ * before kept_at existed: its detach time, if it isn't being deleted.) */
 function keptOn(day: string): string {
-  return `(v.detached_at IS NOT NULL AND ${utcDay("v.detached_at")} <= ${day})`;
+  const at = `COALESCE(v.kept_at, CASE WHEN v.state <> 'deleting' THEN v.detached_at END)`;
+  return `(${at} IS NOT NULL AND ${utcDay(at)} <= ${day})`;
 }
 
 /** The size the hub knows for a volume, in SQL. */
@@ -133,7 +136,11 @@ interface DayEvent {
   measured?: number | null;
 }
 
-/** Write the events kept on the volume because writing them failed. */
+/** Write the events kept on the volume because writing them failed, in
+ * order: the days before each are filled first, and each is the latest
+ * event of its day (every later write flushes pending first), so its
+ * closing size and measurement replace what an existing row has. Pending is
+ * cleared in the same transaction, once all are written. */
 async function flushPending(
   client: PoolClient,
   volume_id: string,
@@ -148,29 +155,13 @@ async function flushPending(
   for (const day of Object.keys(pending).sort()) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
     const e = pending[day] ?? {};
-    // the day's own later events (if any) keep their closing size
-    await client.query(
-      `INSERT INTO compute_cloud_volume_storage_days
-         (volume_id, day, owner_account_id, vm_id, kept, max_bytes,
-          closing_bytes, measured_bytes, updated_at)
-       SELECT v.id, $2::date, v.owner_account_id,
-              COALESCE(v.vm_id, v.detached_from_vm_id), ${keptOn("$2::date")},
-              $3, $4, $5, NOW()
-         FROM compute_cloud_volumes v WHERE v.id=$1 AND $3::bigint > 0
-       ON CONFLICT (volume_id, day) DO UPDATE SET
-         max_bytes=GREATEST(compute_cloud_volume_storage_days.max_bytes,
-                            EXCLUDED.max_bytes),
-         measured_bytes=COALESCE(compute_cloud_volume_storage_days.measured_bytes,
-                                 EXCLUDED.measured_bytes),
-         updated_at=NOW()`,
-      [
-        volume_id,
-        day,
-        bytes(e.max),
-        bytes(e.closing ?? e.max),
-        e.measured == null ? null : bytes(e.measured),
-      ],
-    );
+    const date = `'${day}'::date`;
+    await fillGap(client, volume_id, `${date} - 1`);
+    await writeDay(client, volume_id, date, {
+      max: bytes(e.max),
+      closing: bytes(e.closing ?? e.max),
+      measured: e.measured == null ? null : bytes(e.measured),
+    });
   }
   await client.query(
     `UPDATE compute_cloud_volumes SET meter_pending=NULL WHERE id=$1`,
@@ -240,6 +231,42 @@ export async function inTransaction<T>(
   }
 }
 
+/** Bring a volume's ledger up to date, in the caller's transaction, which
+ * holds its row lock: pending events written, and rows through today (a
+ * deleting volume: through the day its deletion was requested). The purge
+ * runs this before the volume's row is removed. */
+export async function catchUpLedger(
+  client: PoolClient,
+  volume_id: string,
+): Promise<void> {
+  const { rows } = await client.query(
+    `SELECT state, ${VOLUME_ESTIMATE_SQL} AS estimate,
+            ${utcDay("COALESCE(delete_requested_at, NOW())")}::text AS delete_day
+       FROM compute_cloud_volumes WHERE id=$1`,
+    [volume_id],
+  );
+  const v = rows[0];
+  if (!v) return;
+  await flushPending(client, volume_id);
+  const through =
+    v.state === "deleting" ? `LEAST(${TODAY}, '${v.delete_day}'::date)` : TODAY;
+  await fillGap(client, volume_id, through);
+  if (v.state !== "deleting") {
+    // a volume never metered (e.g. saved before the meter existed)
+    const { rowCount } = await client.query(
+      `SELECT 1 FROM compute_cloud_volume_storage_days
+        WHERE volume_id=$1 LIMIT 1`,
+      [volume_id],
+    );
+    if (!rowCount) {
+      await writeDay(client, volume_id, TODAY, {
+        max: bytes(v.estimate),
+        closing: bytes(v.estimate),
+      });
+    }
+  }
+}
+
 /** The rollover: each volume gets its rows through today (a deleting one
  * through the day its deletion was requested), and pending events are
  * written. Volumes furthest behind first, each in its own transaction, so
@@ -247,7 +274,13 @@ export async function inTransaction<T>(
  * date. */
 export async function rollMeterDays({
   limit = 500,
-}: { limit?: number } = {}): Promise<number> {
+  deadline,
+}: {
+  limit?: number;
+  /** stop (and leave the rest to the next pass) after this time (ms since
+   * the epoch) */
+  deadline?: number;
+} = {}): Promise<number> {
   const { rows } = await getPool().query(
     `SELECT v.id
        FROM compute_cloud_volumes v
@@ -269,36 +302,14 @@ export async function rollMeterDays({
   );
   let done = 0;
   for (const { id } of rows) {
+    if (deadline != null && Date.now() > deadline) break;
     try {
       await inTransaction(async (client) => {
-        const { rows: vols } = await client.query(
-          `SELECT state, ${VOLUME_ESTIMATE_SQL} AS estimate,
-                  ${utcDay("COALESCE(delete_requested_at, NOW())")}::text AS delete_day
-             FROM compute_cloud_volumes WHERE id=$1 FOR UPDATE`,
+        await client.query(
+          "SELECT 1 FROM compute_cloud_volumes WHERE id=$1 FOR UPDATE",
           [id],
         );
-        const v = vols[0];
-        if (!v) return;
-        await flushPending(client, id);
-        const through =
-          v.state === "deleting"
-            ? `LEAST(${TODAY}, '${v.delete_day}'::date)`
-            : TODAY;
-        await fillGap(client, id, through);
-        if (v.state !== "deleting") {
-          // a volume never metered (e.g. saved before the meter existed)
-          const { rowCount } = await client.query(
-            `SELECT 1 FROM compute_cloud_volume_storage_days
-              WHERE volume_id=$1 LIMIT 1`,
-            [id],
-          );
-          if (!rowCount) {
-            await writeDay(client, id, TODAY, {
-              max: bytes(v.estimate),
-              closing: bytes(v.estimate),
-            });
-          }
-        }
+        await catchUpLedger(client, id);
       });
       done += 1;
     } catch (err) {
@@ -312,25 +323,38 @@ export async function rollMeterDays({
 }
 
 /** A save or retention run is changing the volume's objects: registered
- * until `endMeterWriter` (or `ms` from now, if the process dies). */
+ * until `endMeterWriter` (or `ms` from now, if the process dies). Its start
+ * bumps the volume's meter_generation under the row lock, so a measurement
+ * listing meanwhile is rejected even if the writer ends before the
+ * measurement does and records no size. Returns the writer and the
+ * generation after its start (a retention run's size is accepted only if
+ * nothing changed the volume since); undefined if registering failed (the
+ * save or run goes on: the measurement's check of the generation the save
+ * records still applies, and the run's size is then dropped). */
 export async function startMeterWriter(
   volume_id: string,
   kind: "push" | "retention",
   ms: number,
-): Promise<string | undefined> {
+): Promise<MeterWriter | undefined> {
   const writer_id = randomUUID();
   try {
-    await getPool().query(
-      `INSERT INTO compute_cloud_volume_meter_writers
-         (volume_id, writer_id, kind, started_at, until)
-       VALUES ($1, $2, $3, NOW(), NOW() + ($4::int * interval '1 millisecond'))`,
-      [volume_id, writer_id, kind, Math.round(ms)],
-    );
-    return writer_id;
+    return await inTransaction(async (client) => {
+      const { rows } = await client.query(
+        `UPDATE compute_cloud_volumes
+            SET meter_generation=COALESCE(meter_generation, 0) + 1
+          WHERE id=$1
+          RETURNING meter_generation::text AS generation`,
+        [volume_id],
+      );
+      await client.query(
+        `INSERT INTO compute_cloud_volume_meter_writers
+           (volume_id, writer_id, kind, started_at, until)
+         VALUES ($1, $2, $3, NOW(), NOW() + ($4::int * interval '1 millisecond'))`,
+        [volume_id, writer_id, kind, Math.round(ms)],
+      );
+      return { writer_id, generation: rows[0]?.generation ?? null };
+    });
   } catch (err) {
-    // the save goes on; a measurement meanwhile is still rejected by the
-    // generation the save's record bumps (only an upload in flight while a
-    // measurement finishes could then be counted twice, until the next)
     logger.warn("storage meter writer not registered", {
       volume_id,
       kind,
@@ -340,11 +364,18 @@ export async function startMeterWriter(
   }
 }
 
+export interface MeterWriter {
+  writer_id: string;
+  /** the volume's meter_generation right after the writer started */
+  generation: string | null;
+}
+
 export async function endMeterWriter(
   volume_id: string,
-  writer_id: string | undefined,
+  writer: MeterWriter | undefined,
 ): Promise<void> {
-  if (!writer_id) return;
+  if (!writer) return;
+  const { writer_id } = writer;
   await getPool()
     .query(
       `DELETE FROM compute_cloud_volume_meter_writers
@@ -374,6 +405,9 @@ export interface StorageMeterStatus {
   overdue: number;
   /** how long the most overdue one has waited (ms) */
   oldest_overdue_ms: number | null;
+  /** how long ago the least recently measured live volume was measured
+   * (or created, if never) */
+  oldest_measurement_age_ms: number | null;
   /** live volumes whose last measurement failed */
   failing: number;
   /** volumes with day events not yet written */
@@ -392,11 +426,19 @@ export async function storageMeterStatus(): Promise<StorageMeterStatus> {
         WHERE v.state NOT IN ('new', 'deleting'))
      SELECT
        (SELECT COUNT(*)::int FROM live) AS live,
+       -- due: its next measurement, or (never measured) when it was
+       -- created; age: since its last successful measurement (or creation)
        (SELECT COUNT(*)::int FROM live
-         WHERE measure_next_at < NOW() - interval '1 hour') AS overdue,
-       (SELECT EXTRACT(EPOCH FROM NOW() - MIN(measure_next_at)) * 1000
-          FROM live WHERE measure_next_at < NOW() - interval '1 hour')
+         WHERE COALESCE(measure_next_at, created_at, '-infinity')
+               < NOW() - interval '1 hour') AS overdue,
+       (SELECT EXTRACT(EPOCH FROM NOW() - MIN(
+                 COALESCE(measure_next_at, created_at))) * 1000
+          FROM live WHERE COALESCE(measure_next_at, created_at, '-infinity')
+                          < NOW() - interval '1 hour')
          AS oldest_overdue_ms,
+       (SELECT EXTRACT(EPOCH FROM NOW() - MIN(
+                 COALESCE(stored_bytes_at, created_at))) * 1000
+          FROM live) AS oldest_measurement_age_ms,
        (SELECT COUNT(*)::int FROM live WHERE measure_failures > 0) AS failing,
        (SELECT COUNT(*)::int FROM compute_cloud_volumes
          WHERE meter_pending IS NOT NULL) AS pending,
@@ -423,6 +465,10 @@ export async function storageMeterStatus(): Promise<StorageMeterStatus> {
       r.oldest_overdue_ms == null
         ? null
         : Math.round(Number(r.oldest_overdue_ms)),
+    oldest_measurement_age_ms:
+      r.oldest_measurement_age_ms == null
+        ? null
+        : Math.round(Number(r.oldest_measurement_age_ms)),
     failing: r.failing,
     pending: r.pending,
     uncovered: r.uncovered,
@@ -443,11 +489,17 @@ export function storageMeterHealth(s: StorageMeterStatus): {
       `${s.overdue} overdue for a measurement (oldest ${hours(s.oldest_overdue_ms ?? 0)})`,
     );
   }
+  if ((s.oldest_measurement_age_ms ?? 0) > 26 * 3600_000) {
+    parts.push(
+      `the least recently measured ${hours(s.oldest_measurement_age_ms ?? 0)} ago`,
+    );
+  }
   if (s.failing) parts.push(`${s.failing} whose last measurement failed`);
   if (s.uncovered) parts.push(`${s.uncovered} without yesterday's row`);
   if (s.pending) parts.push(`${s.pending} with day events not yet written`);
   const warning =
     (s.oldest_overdue_ms ?? 0) > 24 * 3600_000 ||
+    (s.oldest_measurement_age_ms ?? 0) > 48 * 3600_000 ||
     s.uncovered > 0 ||
     s.pending > 0;
   return { warning, detail: `Storage meter: ${parts.join("; ")}.` };

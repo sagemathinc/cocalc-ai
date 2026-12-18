@@ -46,8 +46,8 @@ const logger = getLogger("server:compute:cloud-home:storage");
 
 /** A listing is abandoned after this long (and retried later). */
 export const STORAGE_LISTING_DEADLINE_MS = 5 * 60_000;
-/** A claim expires after this long (another worker may then measure). */
-const CLAIM_MS = STORAGE_LISTING_DEADLINE_MS + 5 * 60_000;
+/** A claim lasts the listing's deadline plus this (minting and accepting). */
+const CLAIM_MARGIN_MS = 2 * 60_000;
 /** After a measurement rejected because the volume changed meanwhile. */
 const CHANGED_RETRY_MS = 15 * 60_000;
 /** After a failure: 10 minutes, doubling up to 6 hours. */
@@ -55,7 +55,9 @@ const FAILURE_RETRY_MS = 10 * 60_000;
 const FAILURE_RETRY_MAX_MS = 6 * 60 * 60_000;
 /** One pass stops claiming after this long (the worker runs one every 10
  * minutes). */
-export const STORAGE_PASS_BUDGET_MS = 8 * 60_000;
+export const STORAGE_PASS_BUDGET_MS = 6 * 60_000;
+/** The rollover's share of a pass. */
+const ROLLOVER_BUDGET_MS = 2 * 60_000;
 
 export interface MeasuredVolume {
   id: string;
@@ -65,15 +67,18 @@ export interface MeasuredVolume {
   owner_account_id: string;
 }
 
-/** The size of a volume's objects in bytes (replaceable in tests); throws
- * once `deadline` (ms since the epoch) has passed. */
+/** The size of a volume's objects in bytes (replaceable in tests). It is
+ * cancelled by `signal`, which aborts at `deadline` (ms since the epoch). */
 export type VolumeSizer = (
   volume: MeasuredVolume,
-  opts: { deadline: number },
+  opts: { deadline: number; signal: AbortSignal },
 ) => Promise<number>;
 
 /** List the volume's two prefixes in R2 and sum the object sizes. */
-export const sizeVolumeInR2: VolumeSizer = async (volume, { deadline }) => {
+export const sizeVolumeInR2: VolumeSizer = async (
+  volume,
+  { deadline, signal },
+) => {
   const config = await getCloudHomeConfig();
   if (!config) throw new Error("cloud /home isn't configured");
   const vm_id = volume.vm_id ?? "";
@@ -85,7 +90,9 @@ export const sizeVolumeInR2: VolumeSizer = async (volume, { deadline }) => {
     vm_id,
     reason: "measure",
     permission: "object-read-only",
-    ttl_seconds: Math.ceil(CLAIM_MS / 1000),
+    ttl_seconds: Math.ceil(
+      (Math.max(0, deadline - Date.now()) + CLAIM_MARGIN_MS) / 1000,
+    ),
   });
   const auth: R2ObjectStoreAuth = {
     endpoint: `https://${config.r2.account_id}.r2.cloudflarestorage.com`,
@@ -96,7 +103,7 @@ export const sizeVolumeInR2: VolumeSizer = async (volume, { deadline }) => {
     region: "auto",
   };
   const checkDeadline = () => {
-    if (Date.now() > deadline) {
+    if (signal.aborted || Date.now() > deadline) {
       throw new Error("the listing took too long (retried later)");
     }
   };
@@ -107,7 +114,8 @@ export const sizeVolumeInR2: VolumeSizer = async (volume, { deadline }) => {
       const { totalSize } = await scanR2Objects({
         auth,
         prefix,
-        // checked after every page of the listing
+        // cancels a request in flight (a stalled page) at the deadline
+        signal,
         onPage: checkDeadline,
       });
       total += totalSize;
@@ -140,7 +148,11 @@ interface Claim extends MeasuredVolume {
 
 /** Claim volumes due for a measurement: live, not claimed by a live claim,
  * no save or retention run registered. Most overdue first. */
-async function claimDue(limit: number): Promise<Claim[]> {
+async function claimDue(
+  limit: number,
+  claimMs: number,
+  exclude: string[] = [],
+): Promise<Claim[]> {
   const { rows } = await getPool().query(
     `UPDATE compute_cloud_volumes v
         SET measure_claim=gen_random_uuid(),
@@ -148,6 +160,7 @@ async function claimDue(limit: number): Promise<Claim[]> {
       WHERE v.id IN (
         SELECT id FROM compute_cloud_volumes c
          WHERE c.state NOT IN ('deleting', 'new')
+           AND NOT (c.id = ANY($3::uuid[]))
            AND COALESCE(c.measure_next_at, '-infinity') <= NOW()
            AND (c.measure_claimed_until IS NULL
                 OR c.measure_claimed_until < NOW())
@@ -162,7 +175,7 @@ async function claimDue(limit: number): Promise<Claim[]> {
                 v.measure_claim AS claim,
                 COALESCE(v.meter_generation, 0)::text AS generation,
                 COALESCE(v.measure_failures, 0) AS failures`,
-    [limit, CLAIM_MS],
+    [limit, Math.round(claimMs), exclude],
   );
   return rows;
 }
@@ -175,7 +188,8 @@ export type MeasureResult =
 async function accept(c: Claim, bytes: number): Promise<MeasureResult> {
   return await inTransaction(async (client) => {
     const { rows } = await client.query(
-      `SELECT state, measure_claim, COALESCE(meter_generation, 0)::text AS generation,
+      `SELECT state, measure_claim, measure_claimed_until > NOW() AS claim_live,
+              COALESCE(meter_generation, 0)::text AS generation,
               ${VOLUME_ESTIMATE_SQL} AS estimate,
               EXISTS (SELECT 1 FROM compute_cloud_volume_meter_writers w
                        WHERE w.volume_id=v.id AND w.until > NOW()) AS writing
@@ -183,8 +197,14 @@ async function accept(c: Claim, bytes: number): Promise<MeasureResult> {
       [c.id],
     );
     const v = rows[0];
-    // deleted, being deleted, or another worker's claim now: not ours
-    if (!v || v.state === "deleting" || v.measure_claim !== c.claim) {
+    // deleted, being deleted, another worker's claim now, or our claim
+    // expired (another worker may be measuring): not ours
+    if (
+      !v ||
+      v.state === "deleting" ||
+      v.measure_claim !== c.claim ||
+      !v.claim_live
+    ) {
       return { id: c.id, outcome: "lost" as const };
     }
     if (v.generation !== c.generation || v.writing) {
@@ -242,12 +262,22 @@ async function recordFailure(c: Claim, err: unknown): Promise<void> {
 async function measureOne(
   c: Claim,
   sizer: VolumeSizer,
-  deadlineMs: number,
+  listingMs: number,
 ): Promise<MeasureResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error("the listing took too long")),
+    listingMs,
+  );
   try {
-    const bytes = await sizer(c, { deadline: Date.now() + deadlineMs });
+    const bytes = await sizer(c, {
+      deadline: Date.now() + listingMs,
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
     return await accept(c, bytes);
   } catch (err) {
+    clearTimeout(timer);
     logger.warn("cloud /home storage not measured (retried later)", {
       volume_id: c.id,
       err: `${err}`.slice(0, 300),
@@ -262,27 +292,34 @@ async function measureOne(
   }
 }
 
-/** Measure the volumes due, a batch at a time, until none are due or the
- * budget is spent. */
+/** Measure the volumes due, most overdue first, one at a time: each is
+ * claimed just before it is listed, its listing ends by the deadline and by
+ * the pass's remaining budget (so nothing is claimed that can't be started
+ * and finished in time), until none are due or the budget is spent. */
 export async function measureCloudVolumeStorage({
   sizer = sizeVolumeInR2,
-  batch = 20,
   budgetMs = STORAGE_PASS_BUDGET_MS,
   deadlineMs = STORAGE_LISTING_DEADLINE_MS,
+  minListingMs = 10_000,
 }: {
   sizer?: VolumeSizer;
-  batch?: number;
   budgetMs?: number;
   deadlineMs?: number;
+  /** no new claim with less than this left of the budget */
+  minListingMs?: number;
 } = {}): Promise<MeasureResult[]> {
-  const start = Date.now();
+  const end = Date.now() + budgetMs;
   const results: MeasureResult[] = [];
-  while (Date.now() - start < budgetMs) {
-    const claims = await claimDue(batch);
-    if (!claims.length) break;
-    for (const c of claims) {
-      results.push(await measureOne(c, sizer, deadlineMs));
-    }
+  // each volume at most once per pass (one whose result was rejected waits
+  // for the next pass)
+  const tried: string[] = [];
+  for (;;) {
+    const listingMs = Math.min(deadlineMs, end - Date.now());
+    if (listingMs < Math.min(minListingMs, deadlineMs)) break;
+    const [c] = await claimDue(1, listingMs + CLAIM_MARGIN_MS, tried);
+    if (!c) break;
+    tried.push(c.id);
+    results.push(await measureOne(c, sizer, listingMs));
   }
   return results;
 }
@@ -292,11 +329,13 @@ export async function measureCloudVolumeStorage({
 export async function runStorageMeter(
   opts: Parameters<typeof measureCloudVolumeStorage>[0] = {},
 ): Promise<{ rolled: number; measured: MeasureResult[] }> {
+  // the rollover: at most 2 minutes (the rest next pass)
+  const deadline = Date.now() + ROLLOVER_BUDGET_MS;
   let rolled = 0;
   for (;;) {
-    const n = await rollMeterDays({ limit: 500 });
+    const n = await rollMeterDays({ limit: 500, deadline });
     rolled += n;
-    if (n < 500) break;
+    if (n < 500 || Date.now() > deadline) break;
   }
   await pruneMeterWriters();
   return { rolled, measured: await measureCloudVolumeStorage(opts) };
