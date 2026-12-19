@@ -377,25 +377,22 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
     expect(receipts).toEqual([{ n: 3 }]);
   });
 
-  test("a lost COMMIT answer, then a retry past the horizon after its receipt was pruned: not written again, logged as unknown", async () => {
-    const mod = freshModule();
-    mod.__test__.stopRetries();
-    mod.__test__.setUncertainHorizonMs(300);
-    const actor = randomUUID();
+  /** COMMITs whose answer is lost (they did commit): by their number */
+  const loseCommitAnswers = (which: number[]) => {
     const connect = pool.connect.bind(pool);
-    let lose = 1;
-    const spy = jest.spyOn(pool, "connect").mockImplementation(((
-      ...args: any[]
-    ) => {
+    let commits = 0;
+    return jest.spyOn(pool, "connect").mockImplementation(((...args: any[]) => {
       if (args.length) return (connect as any)(...args);
       return (async () => {
         const client: any = await connect();
         const query = client.query.bind(client);
         client.query = async (...q: any[]) => {
           const result = await query(...q);
-          if (q[0] === "COMMIT" && lose > 0) {
-            lose -= 1;
-            throw new Error("connection reset after COMMIT");
+          if (q[0] === "COMMIT") {
+            commits += 1;
+            if (which.includes(commits)) {
+              throw new Error("connection reset after COMMIT");
+            }
           }
           return result;
         };
@@ -409,42 +406,120 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
         return client;
       })();
     }) as any);
+  };
+  const unknownRows = async () =>
+    (
+      await pool.query(
+        "SELECT id, value FROM central_log WHERE event='cloud_home_repair_refused_unknown'",
+      )
+    ).rows;
+
+  test("a lost COMMIT answer, then a retry past the horizon (database time) after its receipt was pruned: not written again; ONE durable unknown row listing each code", async () => {
+    const mod = freshModule();
+    mod.__test__.stopRetries();
+    mod.__test__.setUncertainHorizonMs(300);
+    const actor = randomUUID();
+    // the first batch (one refusal) commits; the second (two codes, which
+    // arrived while the first was being written) commits, its answer lost
+    const spy = loseCommitAnswers([2]);
     try {
-      await refuse(mod, actor, "not-admin");
+      await Promise.all([
+        refuse(mod, actor, "not-admin"),
+        refuse(mod, actor, "not-admin", target(1)),
+        refuse(mod, actor, "bad-address", target(2)),
+      ]);
     } finally {
       spy.mockRestore();
     }
-    // (it committed: one full row)
-    expect(await rows("cloud_home_repair_refused")).toHaveLength(1);
-    // a long pause; its receipt is pruned
+    const full = async () =>
+      (await rows("cloud_home_repair_refused")).map((r) => r.code).sort();
+    expect(await full()).toEqual(["bad-address", "not-admin"]);
+    const counts = async () => ({
+      notAdmin: (await counter(actor, "not-admin")).suppressed_count,
+      badAddress: (await counter(actor, "bad-address")).suppressed_count,
+      probe: (
+        await pool.query(
+          "SELECT SUM(refusals)::int AS n FROM compute_cloud_volume_repair_probe_counters WHERE actor_key=$1",
+          [actor],
+        )
+      ).rows[0].n,
+    });
+    const before = await counts();
+    expect(before).toEqual({ notAdmin: 1, badAddress: 0, probe: 3 });
+    // past the horizon; the receipts are pruned
     await sleep(400);
     await pool.query(
       "DELETE FROM compute_cloud_volume_repair_refusal_receipts WHERE actor_key=$1",
       [actor],
     );
     await mod.flushRepairRefusalSummaries();
-    expect(await rows("cloud_home_repair_refused")).toHaveLength(1);
-    expect(await counter(actor, "not-admin")).toMatchObject({
-      suppressed_count: 0,
+    expect(await full()).toEqual(["bad-address", "not-admin"]);
+    expect(await counts()).toEqual(before);
+    const unknown = await unknownRows();
+    expect(unknown).toHaveLength(1);
+    expect(unknown[0].value).toMatchObject({
+      actor_account_id: actor,
+      attempts: 1,
+      reason: "receipt horizon passed",
+      batch_id: unknown[0].id,
     });
-    const { rows: hour } = await pool.query(
-      "SELECT SUM(refusals)::int AS n FROM compute_cloud_volume_repair_probe_counters WHERE actor_key=$1",
-      [actor],
-    );
-    expect(hour).toEqual([{ n: 1 }]);
-    expect(mockUnknown).toEqual([
+    expect(
+      [...unknown[0].value.codes].sort((x: any, y: any) =>
+        x.code.localeCompare(y.code),
+      ),
+    ).toEqual([
       expect.objectContaining({
-        why: "outcome unknown",
-        actor_key: actor,
+        code: "bad-address",
+        count: 1,
+        distinct_targets_capped: 1,
+      }),
+      expect.objectContaining({
         code: "not-admin",
         count: 1,
+        distinct_targets_capped: 1,
       }),
     ]);
-    expect(JSON.stringify(mockUnknown)).not.toMatch(/bay-0/);
-    // (logged once: not again at exit)
+    expect(JSON.stringify(unknown)).not.toMatch(/bay-0/);
+    // a second retry writes nothing
+    await mod.flushRepairRefusalSummaries();
+    expect(await unknownRows()).toHaveLength(1);
+    expect(await full()).toEqual(["bad-address", "not-admin"]);
+    // (and nothing more at exit)
     const lines: string[] = [];
     mod.logLostOnExit((line) => lines.push(line));
     expect(lines).toEqual([]);
+  });
+
+  test("the unknown row is idempotent (its id is the batch id); if it can't be written, a log line with the same codes", async () => {
+    const mod = freshModule();
+    mod.__test__.stopRetries();
+    mod.__test__.setUncertainHorizonMs(300);
+    const actor = randomUUID();
+    const spy = loseCommitAnswers([1]);
+    try {
+      await refuse(mod, actor, "not-admin");
+    } finally {
+      spy.mockRestore();
+    }
+    await sleep(400);
+    await pool.query(
+      "DELETE FROM compute_cloud_volume_repair_refusal_receipts WHERE actor_key=$1",
+      [actor],
+    );
+    await failEvent("cloud_home_repair_refused_unknown");
+    try {
+      await mod.flushRepairRefusalSummaries();
+    } finally {
+      await unfail();
+    }
+    expect(await unknownRows()).toEqual([]);
+    expect(mockUnknown).toEqual([
+      expect.objectContaining({
+        actor_account_id: actor,
+        reason: "receipt horizon passed",
+        codes: [expect.objectContaining({ code: "not-admin", count: 1 })],
+      }),
+    ]);
   });
 
   test("a retry within the horizon whose receipt is missing is written (it never committed)", async () => {
@@ -637,7 +712,7 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
     expect(1 + summaries[0].suppressed_count).toBe(2);
   });
 
-  test("a batch that failed once is not dropped a day later: the next refusal writes it", async () => {
+  test("this host's clock never drops a batch: 3 failures and Date.now 48 hours later (database time unchanged), it is written normally", async () => {
     const mod = freshModule();
     mod.__test__.stopRetries();
     const actor = randomUUID();
@@ -648,6 +723,9 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
     );
     try {
       await refuse(mod, actor, "not-admin");
+      // (two more failed attempts: 3 in all)
+      await mod.flushRepairRefusalSummaries();
+      await mod.flushRepairRefusalSummaries();
     } finally {
       await pool.query(
         "ALTER TABLE compute_cloud_volume_repair_refusal_counters DROP CONSTRAINT no_count",
@@ -656,7 +734,7 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
     const now = Date.now();
     const clock = jest
       .spyOn(Date, "now")
-      .mockImplementation(() => now + 24 * 60 * 60 * 1000 + 1);
+      .mockImplementation(() => now + 48 * 60 * 60 * 1000);
     try {
       await refuse(mod, actor, "not-admin");
     } finally {
@@ -667,7 +745,11 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
       [actor],
     );
     expect(hour).toEqual([{ n: 4 }]);
+    expect(await counter(actor, "not-admin")).toMatchObject({
+      suppressed_count: 3,
+    });
     expect(mockLost).toEqual([]);
+    expect(await unknownRows()).toEqual([]);
   });
 
   test("shutdown with the database refusing writes: it ends within the bound and logs the lost counts", async () => {

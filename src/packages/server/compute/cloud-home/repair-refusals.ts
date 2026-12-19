@@ -34,7 +34,10 @@
 // - Every process retries its own failed batches (1 s, doubling, at most a
 //   minute): the RPCs run on every hub API worker, the sweep only on the
 //   primary. A batch that failed 3 times no longer holds newer refusals
-//   back; one still failing after 24 hours is dropped and logged.
+//   back. A batch is never dropped for its age on this host's clock: it
+//   is retried (at most once a minute) until the database answers, and
+//   the database time decides then (below). At most 3 failed batches are
+//   kept per actor.
 // - Late rows: a retried batch keeps the window its first write read. If
 //   that window was summarized meanwhile, or a later one opened, its
 //   refusals go into a summary row for that window with late: true. A
@@ -49,10 +52,12 @@
 //   that path: until the process has a shared shutdown owner that calls
 //   flushRepairRefusalsOnShutdown, counts pending at SIGTERM may be lost
 //   without a log line. Otherwise counts are exact unless the hub dies
-//   while the database is refusing writes, or a batch keeps failing for 24
-//   hours; both are logged. A retry more than 36 hours after its first
-//   attempt whose receipt is missing (receipts are pruned after 48 hours)
-//   has an unknown outcome: logged, never written again.
+//   while the database is refusing writes (logged). A retry more than 24
+//   hours (database time)
+//   after its first attempt whose receipt is missing (receipts are pruned
+//   after 48 hours) may or may not have committed: never written again,
+//   one cloud_home_repair_refused_unknown row instead (per code: window,
+//   count, distinct targets), not part of any window's sum.
 // - Probing: a caller with more than 50 refused repair calls in a clock
 //   hour gets one admin alert per UTC day: a claim row, unique per actor
 //   and day, inserted in the counting transaction; only its inserter
@@ -95,9 +100,6 @@ export const RECEIPT_RETENTION_HOURS = 48;
 export const REFUSAL_AUDIT_WAIT_MS = 5_000;
 /** counting transactions at a time, per process */
 export const MAX_CONCURRENT_WRITES = 2;
-/** a batch still failing after this is dropped (logged): its receipt may
- * be pruned after RECEIPT_RETENTION_HOURS */
-const MAX_BATCH_AGE_MS = 24 * 60 * 60 * 1000;
 const BATCH = 500;
 const SWEEP_BATCHES = 20;
 
@@ -417,15 +419,6 @@ async function flushActor(key: string, state: ActorState): Promise<void> {
       state.open = undefined;
     }
     tried.add(batch);
-    if (
-      batch.attempts >= POISON_ATTEMPTS &&
-      Date.now() - batch.first.valueOf() > MAX_BATCH_AGE_MS
-    ) {
-      // (its receipt may be gone: it isn't retried any longer)
-      logLostBatch(key, batch, "kept failing");
-      removeUncertain(state, batch);
-      continue;
-    }
     let result: WriteResult;
     state.writing = batch;
     try {
@@ -447,7 +440,7 @@ async function flushActor(key: string, state: ActorState): Promise<void> {
     removeUncertain(state, batch);
     resolveWaiters(batch);
     if (result === "unknown") {
-      logLostBatch(key, batch, "outcome unknown");
+      await recordUnknown(key, batch);
       continue;
     }
     if (result.alertDue) {
@@ -495,22 +488,63 @@ function logLostBatch(key: string, batch: ActorBatch, why: string) {
   if (loggedLost.has(batch)) return;
   loggedLost.add(batch);
   for (const entry of lostEntries(key, batch, why)) {
+    logger.error("cloud /home repair refusals lost (not audited)", entry);
+  }
+}
+
+/** A batch past the horizon with no receipt (see writeBatch): it may or
+ * may not have committed, so it is never written again. One durable row
+ * per batch (cloud_home_repair_refused_unknown, its id the batch id, so a
+ * repeat writes nothing), in its own transaction; if that fails, a log
+ * line with the same fields. Ids and counts only; not part of any window's
+ * sum. */
+async function recordUnknown(key: string, batch: ActorBatch): Promise<void> {
+  loggedLost.add(batch);
+  const value = {
+    actor_account_id: key === "invalid" ? null : key,
+    batch_id: batch.id,
+    attempts: batch.attempts,
+    reason: "receipt horizon passed",
+    codes: [...batch.codes].map(([code, b]) => ({
+      code,
+      window_start: (b.window ?? batch.at ?? batch.first).toISOString(),
+      count: b.count,
+      distinct_targets_capped: distinctTargetsCapped(b.samples, b.overflow),
+    })),
+  };
+  try {
+    await acquireWrite();
+    try {
+      const client = await connectWithinBound();
+      try {
+        await client.query(
+          `INSERT INTO central_log(id, event, value, time, expire)
+           VALUES ($1, 'cloud_home_repair_refused_unknown', $2, NOW(),
+                   NOW() + INTERVAL '1 YEAR')
+           ON CONFLICT (id) DO NOTHING`,
+          [batch.id, value],
+        );
+      } finally {
+        client.release();
+      }
+    } finally {
+      releaseWrite();
+    }
+  } catch (err) {
     logger.error(
-      why === "outcome unknown"
-        ? "cloud /home repair refusals: outcome unknown (maybe audited; not written again)"
-        : "cloud /home repair refusals lost (not audited)",
-      entry,
+      "cloud /home repair refusals: outcome unknown (row not written)",
+      { ...value, err: `${err}`.slice(0, 200) },
     );
   }
 }
 
 /** The batch's receipt, counters, audit rows and probing claim, in one
  * transaction. Returns whether this write claimed a probing alert. */
-/** A retried batch older than this (by database time, since its first
- * attempt) whose receipt is missing has an unknown outcome: its receipt
- * may have been pruned (RECEIPT_RETENTION_HOURS) after it committed. It is
- * logged, never written again. */
-export const UNCERTAIN_HORIZON_HOURS = 36;
+/** A batch first attempted longer ago than this (database time) whose
+ * receipt is missing has an unknown outcome: it may have committed, and
+ * its receipt been pruned (RECEIPT_RETENTION_HOURS) since. It is never
+ * written again (recordUnknown). */
+export const UNCERTAIN_HORIZON_HOURS = 24;
 /** (tests shorten it) */
 let uncertainHorizonMs = UNCERTAIN_HORIZON_HOURS * 60 * 60 * 1000;
 
@@ -528,28 +562,30 @@ async function writeBatch(
     let broken: Error | undefined;
     try {
       await client.query("BEGIN");
+      // (no time yet: no attempt reached the receipt, so none committed)
+      const firstAttempt = !batch.at;
       if (!batch.at) {
         const { rows } = await client.query("SELECT NOW() AS at");
         batch.at = rows[0].at as Date;
       }
       const at = batch.at;
-      // (a retry of a batch that committed after all: done)
+      // the receipt first: there already, the batch committed (done)
       const { rows: receipt } = await client.query(
         `INSERT INTO compute_cloud_volume_repair_refusal_receipts
            (batch_id, actor_key, created)
          VALUES ($1, $2, NOW())
          ON CONFLICT (batch_id) DO NOTHING
          RETURNING batch_id,
-                   NOW() - $3::timestamptz > ($4::bigint * interval '1 millisecond') AS beyond`,
+                   clock_timestamp() - $3::timestamptz > ($4::bigint * interval '1 millisecond') AS beyond`,
         [batch.id, key, at, uncertainHorizonMs],
       );
       if (!receipt.length) {
         await client.query("ROLLBACK");
         return { alertDue: false };
       }
-      if (batch.attempts > 0 && receipt[0].beyond) {
-        // (no receipt, but it may have been pruned after a commit: not
-        //  written again)
+      // no receipt, and older than the horizon (database time, now, not at
+      // BEGIN): it may have committed and its receipt been pruned since
+      if (!firstAttempt && receipt[0].beyond) {
         await client.query("ROLLBACK");
         return "unknown";
       }
