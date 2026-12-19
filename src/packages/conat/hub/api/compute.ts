@@ -253,6 +253,7 @@ export interface CloudVolumeRepairPlan {
   outcome:
     | "ok"
     | "nothing-to-repair"
+    | "unverified"
     | "ambiguous"
     | "verify-failed"
     | "refused"

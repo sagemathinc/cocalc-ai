@@ -45,6 +45,7 @@ const cand = (snapshot: string, time = T) => ({
 });
 const planOut = (extra: any = {}) => ({
   verify: "full",
+  index_source: "list",
   unreadable_snapshots: [],
   skipped_no_volume: [],
   unconfirmed_volume: [],
@@ -128,6 +129,7 @@ describe("the dry run of a HEAD repair", () => {
       classifyRepairHeadPlan(
         run(0, {
           verify: "full",
+          index_source: "list",
           head_found: { state: "ok", snapshot: A, generation: 4 },
           applied: false,
         }),
@@ -138,6 +140,56 @@ describe("the dry run of a HEAD repair", () => {
       head_found: { state: "ok", snapshot_id: A, generation: 4 },
     });
   });
+
+  // (a verifier that reads every index file in the store, not only the ones
+  //  the saved copy lists, can pass a HEAD a cold pull can't restore: only
+  //  index_source "list" proves anything)
+  it.each([
+    ["no index_source (a build without filtered verification)", {}],
+    ["index_source null", { index_source: null }],
+    ["index_source listing (a legacy HEAD)", { index_source: "listing" }],
+    ["an unknown index_source", { index_source: "everything" }],
+    ["a non-string index_source", { index_source: ["list"] }],
+  ])(
+    "a HEAD that verifies, %s: unverified, never nothing to repair",
+    (_name, extra) => {
+      expect(
+        classifyRepairHeadPlan(
+          run(0, {
+            verify: "full",
+            head_found: { state: "ok", snapshot: A, generation: 4 },
+            applied: false,
+            ...extra,
+          }),
+        ),
+      ).toEqual({
+        outcome: "unverified",
+        verify: "full",
+        head_found: { state: "ok", snapshot_id: A, generation: 4 },
+      });
+    },
+  );
+
+  it.each([
+    ["no index_source", { index_source: undefined }],
+    ["index_source listing", { index_source: "listing" }],
+  ])(
+    "a chosen snapshot, %s: unverified, never a usable choice",
+    (_name, extra) => {
+      const plan = classifyRepairHeadPlan(
+        run(0, planOut({ head_validator: '"0x8DCE1"', ...extra })),
+      );
+      expect(plan.outcome).toBe("unverified");
+      // (what it found is still shown, but no HEAD to write)
+      expect(plan.chosen).toEqual({
+        snapshot_id: A,
+        time: "2025-12-17T19:33:20.000Z",
+      });
+      expect(plan).not.toHaveProperty("would_set");
+      // (nor the HEAD validator an apply would bind to)
+      expect(plan).not.toHaveProperty("head_validator");
+    },
+  );
 
   it("ambiguous: every candidate, the chosen one first, never a choice", () => {
     expect(
@@ -150,10 +202,40 @@ describe("the dry run of a HEAD repair", () => {
           ambiguous: [cand(C, T + 10)],
           applied: false,
           error: "the newest snapshot is ambiguous",
+          index_source: "list",
         }),
       ),
     ).toMatchObject({
       outcome: "ambiguous",
+      candidates: [
+        { snapshot_id: A, time: "2025-12-17T19:33:20.000Z" },
+        { snapshot_id: C, time: "2025-12-17T19:33:30.000Z" },
+      ],
+    });
+  });
+
+  it.each([
+    ["no index_source", {}],
+    ["index_source listing", { index_source: "listing" }],
+  ])("ambiguous, %s: unverified, the candidates shown", (_name, extra) => {
+    expect(
+      classifyRepairHeadPlan(
+        run(1, {
+          verify: "full",
+          head_found: { state: "missing" },
+          rejected: [],
+          chosen: cand(A, T),
+          ambiguous: [cand(C, T + 10)],
+          applied: false,
+          error: "the newest snapshot is ambiguous",
+          head_validator: "absent",
+          ...extra,
+        }),
+      ),
+    ).toEqual({
+      outcome: "unverified",
+      verify: "full",
+      head_found: { state: "missing" },
       candidates: [
         { snapshot_id: A, time: "2025-12-17T19:33:20.000Z" },
         { snapshot_id: C, time: "2025-12-17T19:33:30.000Z" },

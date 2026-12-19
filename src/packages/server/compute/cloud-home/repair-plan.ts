@@ -72,9 +72,31 @@ const ERROR_MAX_CHARS = 300;
 export const APPLY_UNAVAILABLE =
   "apply-unavailable: applying a repair plan isn't available yet (it needs sb-cloud's conditional --expect-head); review the plan and repair by hand per the runbook";
 
+/** Whether sb-cloud verified against the saved copy's own index list
+ * (`index_source: "list"`). A verifier that reads every index file in the
+ * store can pass a snapshot a cold pull can't restore (an index file the
+ * list omits but the store still holds), so anything else, including no
+ * field at all (builds without filtered verification), is "unverified":
+ * never "nothing-to-repair", never a usable choice. */
+function listVerified(json: any): boolean {
+  return json?.index_source === "list";
+}
+
+/** An "unverified" plan: what it found, as diagnostics only. It keeps no
+ * input an apply could use: no HEAD to write (would_set) and no HEAD
+ * validator to bind one to. */
+function unverified(
+  plan: Partial<RepairPlanResult>,
+  found: Pick<RepairPlanResult, "chosen" | "candidates">,
+): RepairPlanResult {
+  const { head_validator: _validator, would_set: _set, ...rest } = plan;
+  return { ...rest, ...found, outcome: "unverified" };
+}
+
 export type RepairPlanOutcome =
   | "ok"
   | "nothing-to-repair"
+  | "unverified"
   | "ambiguous"
   | "verify-failed"
   | "refused"
@@ -223,9 +245,12 @@ export function classifyRepairHeadPlan(result: {
       return { ...plan, outcome: "error", error: MALFORMED };
     }
     if (json.chosen == null && json.would_set == null) {
-      return head_found.state === "ok"
+      if (head_found.state !== "ok") {
+        return { ...plan, outcome: "error", error: MALFORMED };
+      }
+      return listVerified(json)
         ? { ...plan, outcome: "nothing-to-repair" }
-        : { ...plan, outcome: "error", error: MALFORMED };
+        : unverified(plan, {});
     }
     // (a HEAD that verifies is never replaced in a dry run without
     //  --snapshot, which a plan never passes)
@@ -245,6 +270,12 @@ export function classifyRepairHeadPlan(result: {
     ) {
       return { ...plan, outcome: "error", error: MALFORMED };
     }
+    // (a choice verified other than against the saved copy's own index
+    //  list proves nothing: see listVerified. Shown, but with no HEAD to
+    //  write, so it can't be used as one)
+    if (!listVerified(json)) {
+      return unverified(plan, { chosen });
+    }
     return {
       ...plan,
       outcome: "ok",
@@ -262,11 +293,12 @@ export function classifyRepairHeadPlan(result: {
     ) {
       return { ...plan, outcome: "error", error: MALFORMED };
     }
-    return {
-      ...plan,
-      outcome: "ambiguous",
-      candidates: [chosen, ...(others as RepairCandidate[])],
-    };
+    // (candidates that passed only a verifier reading every index file in
+    //  the store are no real choices either: shown, as unverified)
+    const candidates = [chosen, ...(others as RepairCandidate[])];
+    return listVerified(json)
+      ? { ...plan, outcome: "ambiguous", candidates }
+      : unverified(plan, { candidates });
   }
   if (
     result.exit_code === 1 &&
