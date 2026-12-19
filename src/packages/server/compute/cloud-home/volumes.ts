@@ -595,14 +595,22 @@ export async function releaseCloudVolumeInstance(
   );
 }
 
-/** sb-cloud found the volume's HEAD needs repair (exit 5): saves wait for
- * the hub's repair (kept if already set: the first time counts). */
-export async function markCloudVolumeRepairRequired(id: string): Promise<void> {
-  await getPool().query(
+/** sb-cloud found the volume's HEAD needs repair (exit 5): the error and
+ * the hold in one update, fenced by the current work lease (a stale attempt
+ * can't hold its successor's saves). Saves wait for the hub's repair; the
+ * first time is kept. */
+export async function recordCloudVolumeRepairRequired(
+  id: string,
+  error: string,
+  { push }: { push: boolean },
+): Promise<void> {
+  await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes
-        SET repair_required_at=COALESCE(repair_required_at, NOW()), updated_at=NOW()
+        SET error=$2, repair_required_at=COALESCE(repair_required_at, NOW()),
+            last_push_error_at=CASE WHEN $3::boolean THEN NOW() ELSE last_push_error_at END,
+            updated_at=NOW()
       WHERE id=$1`,
-    [id],
+    [id, sanitizeVolumeError(error, "save failed"), push],
   );
 }
 

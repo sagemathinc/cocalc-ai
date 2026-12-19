@@ -1431,6 +1431,29 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         }),
       );
       expect(err.kind).toBe("repair");
+      // the server is kept: its copy isn't released or discarded, and the
+      // stop isn't blocked until the worker handles the error ...
+      let held = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(held).toMatchObject({
+        restored_instance: `${vm.id}:g1`,
+        released_instance: null,
+        discard_requested_at: null,
+        stop_blocked: null,
+      });
+      // ... which then blocks it for the owner
+      await blockCloudHomeFinalSave(
+        vm.id,
+        `${vm.id}:g1`,
+        err.kind,
+        err.message,
+      );
+      held = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(held).toMatchObject({
+        restored_instance: `${vm.id}:g1`,
+        released_instance: null,
+        discard_requested_at: null,
+        stop_blocked: "repair",
+      });
       // only the hub's confirmed repair clears it (never a save that happens
       // to succeed); then periodic saves resume
       await clearCloudVolumeRepairRequired(row.id);

@@ -51,7 +51,7 @@ import {
   getCloudVolumePassword,
   clearCloudVolumeRepairRequired,
   getVmCloudVolume,
-  markCloudVolumeRepairRequired,
+  recordCloudVolumeRepairRequired,
   getVmCloudVolumes,
   recordCloudVolumeInitialized,
   recordCloudVolumePush,
@@ -603,7 +603,9 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     // HEAD needs the hub's repair: no periodic save until it's cleared
     const repairHeld = await vm();
     const held = (await getVmCloudVolume(repairHeld, "home"))!;
-    await markCloudVolumeRepairRequired(held.id);
+    await recordCloudVolumeRepairRequired(held.id, "HEAD needs repair", {
+      push: true,
+    });
     const picked = new Set(await cloudHomeVmsDueForSave(1000));
     expect(picked.has(due)).toBe(true);
     expect(picked.has(neverPushed)).toBe(true);
@@ -751,6 +753,11 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
           head_generation: null,
         }),
       () => releaseCloudVolumeInstance(v.vm_id!, i2(v)),
+      // nor a hold on its successor's saves
+      () =>
+        recordCloudVolumeRepairRequired(v.id, "HEAD needs repair", {
+          push: true,
+        }),
     ]) {
       await expect(runWithComputeWorkLease(lease, write)).rejects.toThrow(
         /lease was lost/,
@@ -758,6 +765,8 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     }
     const row = (await getVmCloudVolume(v.vm_id!, "home"))!;
     expect(row.restored_instance).toBe(i2(v));
+    expect(row.repair_required_at).toBeNull();
+    expect(row.error).toBeNull();
   });
 
   test("the final save's time budget is kept across attempts, per instance", async () => {
