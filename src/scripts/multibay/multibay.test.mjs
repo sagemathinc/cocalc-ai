@@ -6670,15 +6670,18 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
       );
       vm_id = randomUUID();
       volume_id = randomUUID();
-      // a full managed VM (the worker runs work for it) and its home
-      // volume, held for a repair
+      // a managed VM and its home volume, held for a repair. The worker
+      // runs repair work for any undeleted VM of its bay; the VM has NO
+      // public_hostname, so it isn't one the periodic reconcile picks up
+      // (that needs a provider, which this cluster doesn't have: a
+      // reconcile would fail it, unrelated to the repair)
       await sql(
         ATTACHED,
         `INSERT INTO compute_vms(id, owner_account_id, owning_bay_id, state, desired_state,
            metadata, instance_generation, public_hostname, bootstrap_revision,
            funding_mode, created_at, updated_at)
          VALUES ($1, $2, $3, 'ready', 'running', '{"cloud_home": true}', 1,
-           'repair-vm.example.test', 1, 'site-funded', NOW(), NOW())`,
+           NULL, 1, 'site-funded', NOW(), NOW())`,
         [vm_id, randomUUID(), ATTACHED],
       );
       await sql(
@@ -6821,6 +6824,15 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
       [vm_id],
     );
     assert.notEqual(vm.state, "failed");
+    // (no other work ran for the VM: the repair alone is what's tested)
+    assert.equal(
+      await count(
+        ATTACHED,
+        "SELECT COUNT(*)::INT AS n FROM compute_resource_work WHERE resource_id=$1 AND action <> 'cloud_home_repair_plan'",
+        [vm_id],
+      ),
+      0,
+    );
   });
 
   it("polls the plan with its address (forwarded); refuses it through the wrong owning bay and to another admin", async () => {

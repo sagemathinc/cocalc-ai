@@ -740,8 +740,14 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
       await gate;
     };
     const old = sweepCloudVolumeRepairAlerts();
-    // its connection is lost (its lock and transaction with it)
-    await pool.query("SELECT pg_terminate_backend($1)", [await pid]);
+    // its connection is lost (its lock and transaction with it); waits
+    // until that backend is gone, so its row lock is released (else the
+    // next sweep skips the still-locked alert: SKIP LOCKED)
+    const { rows: terminated } = await pool.query(
+      "SELECT pg_terminate_backend($1, 10000) AS gone",
+      [await pid],
+    );
+    expect(terminated).toEqual([{ gone: true }]);
     expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 1 });
     resume();
     await expect(old).rejects.toThrow();
