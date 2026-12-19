@@ -1,4 +1,5 @@
 import {
+  isSameOrWithin,
   relativePathWithin,
   SandboxedFilesystem,
 } from "@cocalc/backend/sandbox";
@@ -14,6 +15,7 @@ import {
   readFile,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import {
@@ -117,6 +119,15 @@ describe("sandbox path containment", () => {
     expect(
       relativePathWithin("D:\\Users\\user\\CoCalc\\a.md", base, path.win32),
     ).toBeUndefined();
+  });
+
+  it("isSameOrWithin compares by segments, including a root base", () => {
+    expect(isSameOrWithin("/x/y", "/")).toBe(true);
+    expect(isSameOrWithin("/", "/")).toBe(true);
+    expect(isSameOrWithin("/a/b", "/a")).toBe(true);
+    expect(isSameOrWithin("/a", "/a")).toBe(true);
+    expect(isSameOrWithin("/ab", "/a")).toBe(false);
+    expect(isSameOrWithin("/a", "/a/b")).toBe(false);
   });
 });
 
@@ -2337,6 +2348,189 @@ describeIfLinux("unsafe mode cp with force:false never replaces", () => {
     expect(st.isSymbolicLink()).toBe(false);
   });
 });
+
+describeIfLinux(
+  "unsafe mode cp: dereferenced directory merge with force:false",
+  () => {
+    let fs;
+    let root: string;
+    beforeAll(async () => {
+      root = join(tempDir, "test-unsafe-cp-merge-deref");
+      await mkdir(root);
+      fs = new SandboxedFilesystem(root, { unsafeMode: true });
+    });
+
+    it("does not write through a dangling destination symlink", async () => {
+      await mkdir(join(root, "a/src"), { recursive: true });
+      await mkdir(join(root, "a/dst"));
+      await writeFile(join(root, "a/src/f.txt"), "new");
+      await writeFile(join(root, "a/src/g.txt"), "g");
+      await symlink(join(root, "a/victim.txt"), join(root, "a/dst/f.txt"));
+      await fs.cp("a/src", "a/dst", {
+        recursive: true,
+        dereference: true,
+        force: false,
+      });
+      await expect(lstat(join(root, "a/victim.txt"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect((await lstat(join(root, "a/dst/f.txt"))).isSymbolicLink()).toBe(
+        true,
+      );
+      // the rest of the merge still happens
+      expect(await readFile(join(root, "a/dst/g.txt"), "utf8")).toBe("g");
+    });
+
+    it("raises ERR_FS_CP_EEXIST with errorOnExist and still creates nothing behind the link", async () => {
+      await mkdir(join(root, "b/src"), { recursive: true });
+      await mkdir(join(root, "b/dst"));
+      await writeFile(join(root, "b/src/f.txt"), "new");
+      await symlink(join(root, "b/victim.txt"), join(root, "b/dst/f.txt"));
+      await expect(
+        fs.cp("b/src", "b/dst", {
+          recursive: true,
+          dereference: true,
+          force: false,
+          errorOnExist: true,
+        }),
+      ).rejects.toMatchObject({ code: "ERR_FS_CP_EEXIST" });
+      await expect(lstat(join(root, "b/victim.txt"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    });
+
+    it("does not merge into a destination directory symlink", async () => {
+      await mkdir(join(root, "c/src/sub"), { recursive: true });
+      await mkdir(join(root, "c/dst"));
+      await mkdir(join(root, "c/elsewhere"));
+      await writeFile(join(root, "c/src/sub/f.txt"), "new");
+      await symlink(join(root, "c/elsewhere"), join(root, "c/dst/sub"));
+      await fs.cp("c/src", "c/dst", {
+        recursive: true,
+        dereference: true,
+        force: false,
+      });
+      await expect(
+        lstat(join(root, "c/elsewhere/f.txt")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it("merges nested directories, follows source links, and keeps existing files", async () => {
+      await mkdir(join(root, "d/src/sub"), { recursive: true });
+      await mkdir(join(root, "d/dst/sub"), { recursive: true });
+      await writeFile(join(root, "d/src/sub/new.txt"), "new");
+      await writeFile(join(root, "d/src/sub/keep.txt"), "replacement");
+      await writeFile(join(root, "d/dst/sub/keep.txt"), "keep");
+      await writeFile(join(root, "d/target.txt"), "linked");
+      await symlink(join(root, "d/target.txt"), join(root, "d/src/link.txt"));
+      await fs.cp("d/src", "d/dst", {
+        recursive: true,
+        dereference: true,
+        force: false,
+      });
+      expect(await readFile(join(root, "d/dst/sub/new.txt"), "utf8")).toBe(
+        "new",
+      );
+      expect(await readFile(join(root, "d/dst/sub/keep.txt"), "utf8")).toBe(
+        "keep",
+      );
+      const st = await lstat(join(root, "d/dst/link.txt"));
+      expect(st.isFile()).toBe(true);
+      expect(await readFile(join(root, "d/dst/link.txt"), "utf8")).toBe(
+        "linked",
+      );
+    });
+
+    it("refuses a source symlink cycle instead of looping", async () => {
+      await mkdir(join(root, "e/src"), { recursive: true });
+      await symlink(join(root, "e/src"), join(root, "e/src/loop"));
+      await expect(
+        fs.cp("e/src", "e/dst", {
+          recursive: true,
+          dereference: true,
+          force: false,
+        }),
+      ).rejects.toMatchObject({ code: "ELOOP" });
+    });
+
+    const opts = { recursive: true, dereference: true, force: false };
+
+    it("refuses to copy a directory into its own subdirectory, creating nothing", async () => {
+      await mkdir(join(root, "f/src"), { recursive: true });
+      await writeFile(join(root, "f/src/a.txt"), "a");
+      await expect(fs.cp("f/src", "f/src/sub", opts)).rejects.toMatchObject({
+        code: "ERR_FS_CP_EINVAL",
+      });
+      await expect(fs.cp("f/src", "f/src", opts)).rejects.toMatchObject({
+        code: "ERR_FS_CP_EINVAL",
+      });
+      // also through an alias of the source, and as an array target
+      await symlink(join(root, "f/src"), join(root, "f/alias"));
+      await expect(fs.cp("f/src", "f/alias/sub", opts)).rejects.toMatchObject({
+        code: "ERR_FS_CP_EINVAL",
+      });
+      await expect(fs.cp(["f/src"], "f/src", opts)).rejects.toMatchObject({
+        code: "ERR_FS_CP_EINVAL",
+      });
+      // a two-level destination inside the source: nothing is created,
+      // not even the intermediate parent directory
+      await expect(fs.cp("f/src", "f/src/a/b", opts)).rejects.toMatchObject({
+        code: "ERR_FS_CP_EINVAL",
+      });
+      expect((await readdir(join(root, "f/src"))).sort()).toEqual(["a.txt"]);
+    }, 10000);
+
+    it("without recursive, refuses a directory and copies nothing (as node does)", async () => {
+      await mkdir(join(root, "g/src"), { recursive: true });
+      await writeFile(join(root, "g/src/a.txt"), "a");
+      await expect(
+        fs.cp("g/src", "g/dst", { dereference: true, force: false }),
+      ).rejects.toMatchObject({ code: "ERR_FS_EISDIR" });
+      await expect(
+        fs.cp(["g/src"], "g/dst2", { dereference: true, force: false }),
+      ).rejects.toMatchObject({ code: "ERR_FS_EISDIR" });
+      await expect(lstat(join(root, "g/dst/a.txt"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      await expect(lstat(join(root, "g/dst2/src"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    });
+
+    it("an array source creates a missing destination directory", async () => {
+      await mkdir(join(root, "h/src"), { recursive: true });
+      await writeFile(join(root, "h/src/a.txt"), "a");
+      await fs.cp(["h/src"], "h/dest", opts);
+      expect(await readFile(join(root, "h/dest/src/a.txt"), "utf8")).toBe("a");
+      // a conflict is still skipped, or an error with errorOnExist
+      await writeFile(join(root, "h/src/a.txt"), "changed");
+      await fs.cp(["h/src"], "h/dest", opts);
+      expect(await readFile(join(root, "h/dest/src/a.txt"), "utf8")).toBe("a");
+      await expect(
+        fs.cp(["h/src"], "h/dest", { ...opts, errorOnExist: true }),
+      ).rejects.toMatchObject({ code: "ERR_FS_CP_EEXIST" });
+    });
+
+    it("preserves timestamps when asked, and read-only directory modes", async () => {
+      await mkdir(join(root, "i/src/ro"), { recursive: true });
+      await writeFile(join(root, "i/src/ro/a.txt"), "a");
+      const t = new Date("2001-02-03T04:05:06Z");
+      await utimes(join(root, "i/src/ro/a.txt"), t, t);
+      await chmod(join(root, "i/src/ro"), 0o555);
+      try {
+        await fs.cp("i/src", "i/dst", { ...opts, preserveTimestamps: true });
+        expect(await readFile(join(root, "i/dst/ro/a.txt"), "utf8")).toBe("a");
+        expect((await stat(join(root, "i/dst/ro/a.txt"))).mtime.getTime()).toBe(
+          t.getTime(),
+        );
+        expect((await stat(join(root, "i/dst/ro"))).mode & 0o777).toBe(0o555);
+      } finally {
+        await chmod(join(root, "i/src/ro"), 0o755);
+        await chmod(join(root, "i/dst/ro"), 0o755).catch(() => {});
+      }
+    });
+  },
+);
 
 describeIfLinux("safe mode cp with dereference and force:false", () => {
   let fs;
