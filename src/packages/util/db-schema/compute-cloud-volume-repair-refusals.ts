@@ -7,7 +7,7 @@ import { Table } from "./types";
 
 // Counters that bound the audit rows written for refused cloud /home repair
 // calls (server/compute/cloud-home/repair-refusals.ts). Kept in the
-// database, so a hub restart loses no count. Ids only: an actor key (an
+// database. Ids only: an actor key (an
 // account id, or "invalid"), a fixed refusal code, and up to 10 validated
 // (bay, volume) samples.
 
@@ -46,6 +46,12 @@ Table({
       pg_default: "false",
       desc: "A distinct target beyond the 10 samples was refused in this window.",
     },
+    flush_retried: {
+      type: "boolean",
+      not_null: true,
+      pg_default: "false",
+      desc: "Some of this window's count was written by a retry, after a failed write.",
+    },
   },
   rules: {
     primary_key: ["actor_key", "code"],
@@ -82,14 +88,90 @@ Table({
       pg_default: "false",
       desc: "A distinct target beyond the 10 samples was refused in this hour.",
     },
-    alerted_day: {
-      type: "string",
-      pg_type: "VARCHAR(10)",
-      desc: "The UTC day (YYYY-MM-DD) admins were alerted about this actor, if any.",
-    },
   },
   rules: {
     primary_key: ["actor_key", "hour_start"],
     pg_indexes: ["hour_start"],
+  },
+});
+
+Table({
+  name: "compute_cloud_volume_repair_probe_alerts",
+  fields: {
+    actor_key: {
+      type: "string",
+      pg_type: "VARCHAR(40)",
+      desc: "The refused caller's account id, or 'invalid'.",
+    },
+    day: {
+      type: "string",
+      pg_type: "VARCHAR(10)",
+      desc: "The UTC day (YYYY-MM-DD): one alert per actor per day.",
+    },
+    state: {
+      type: "string",
+      pg_type: "VARCHAR(16)",
+      not_null: true,
+      pg_check: "CHECK (state IN ('pending','delivered','admin'))",
+      desc: "pending (to be delivered), delivered, or admin (closed without an alert: the actor is a site admin).",
+    },
+    refusals: {
+      type: "integer",
+      not_null: true,
+      desc: "The refusals counted in the clock hour that passed the threshold.",
+    },
+    hour_start: { type: "timestamp", desc: "That clock hour." },
+    distinct_targets_capped: {
+      type: "string",
+      pg_type: "VARCHAR(16)",
+      desc: "Its distinct refused targets: exact up to 10, else 'more than 10'.",
+    },
+    created: {
+      type: "timestamp",
+      not_null: true,
+      pg_default: "NOW()",
+      desc: "When it became due.",
+    },
+    attempts: {
+      type: "integer",
+      not_null: true,
+      pg_default: "0",
+      desc: "Delivery attempts that didn't deliver.",
+    },
+    last_error: {
+      type: "string",
+      desc: "Why the last attempt didn't deliver (a fixed text).",
+    },
+    message_id: { type: "integer", desc: "The delivered message." },
+    closed_at: { type: "timestamp", desc: "When it was delivered or closed." },
+  },
+  rules: {
+    primary_key: ["actor_key", "day"],
+    pg_indexes: ["state"],
+  },
+});
+
+Table({
+  name: "compute_cloud_volume_repair_refusal_receipts",
+  fields: {
+    batch_id: {
+      type: "uuid",
+      desc: "A batch of refusals written by one hub (the same id on every retry).",
+    },
+    actor_key: {
+      type: "string",
+      pg_type: "VARCHAR(40)",
+      desc: "The batch's actor: an account id, or 'invalid'.",
+    },
+    created: {
+      type: "timestamp",
+      not_null: true,
+      pg_default: "NOW()",
+      desc: "When the batch was written (in the same transaction as its counts).",
+    },
+  },
+  rules: {
+    primary_key: "batch_id",
+    pg_indexes: ["created"],
   },
 });

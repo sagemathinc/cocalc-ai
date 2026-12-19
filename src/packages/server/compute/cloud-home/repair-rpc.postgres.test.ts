@@ -91,6 +91,8 @@ const TABLES = [
   "compute_cloud_volume_repair_plans",
   "compute_cloud_volume_repair_refusal_counters",
   "compute_cloud_volume_repair_probe_counters",
+  "compute_cloud_volume_repair_probe_alerts",
+  "compute_cloud_volume_repair_refusal_receipts",
 ];
 
 describePostgres("the admin RPCs of a cloud /home HEAD repair", () => {

@@ -1065,6 +1065,8 @@ export const TABLE_OWNERSHIP = {
     [
       "compute_cloud_volume_repair_refusal_counters",
       "compute_cloud_volume_repair_probe_counters",
+      "compute_cloud_volume_repair_probe_alerts",
+      "compute_cloud_volume_repair_refusal_receipts",
     ],
     {
       ownership: "stable-bay",
