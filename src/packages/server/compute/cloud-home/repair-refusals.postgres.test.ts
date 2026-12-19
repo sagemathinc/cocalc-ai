@@ -395,7 +395,7 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
     expect(mockLost).toEqual([]);
   });
 
-  test("an exit logs what is still pending, synchronously, once; the shutdown flush writes a pending batch", async () => {
+  test("logLostOnExit (the process exit hook, called directly here) logs what is still pending, once; the shutdown flush writes a pending batch", async () => {
     const mod = freshModule();
     const actor = randomUUID();
     await failEvent("cloud_home_repair_refused");

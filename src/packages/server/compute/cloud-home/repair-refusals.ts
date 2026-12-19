@@ -38,7 +38,11 @@
 // - Late rows: a retried batch keeps the window its first write read. If
 //   that window was summarized meanwhile, or a later one opened, its
 //   refusals go into a summary row for that window with late: true. A
-//   window's count is the sum of its summary rows, plus its full row.
+//   window's count is the sum of its summary rows, plus its full row(s):
+//   a late row is a retried batch, or a first write that raced another
+//   process. (If the window's counter was pruned meanwhile, 24 hours idle,
+//   a retry opens the window again: a second full row for it, flagged
+//   flush_retried.)
 // - Exit: on an exit through Node's exit path (process.exit, or the event
 //   loop ending), whatever is still pending is logged synchronously (ids
 //   and counts only). A signal with no handler (a default SIGTERM) skips
@@ -471,7 +475,8 @@ function lostEntries(key: string, batch: ActorBatch, why: string) {
     why,
     actor_key: key,
     code,
-    window_start: (batch.at ?? batch.first).toISOString(),
+    // (the window it belongs to, once a write read it)
+    window_start: (b.window ?? batch.at ?? batch.first).toISOString(),
     count: b.count,
     distinct_targets_capped: distinctTargetsCapped(b.samples, b.overflow),
   }));
