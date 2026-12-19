@@ -52,6 +52,12 @@ Table({
       pg_default: "false",
       desc: "Some of this window's count was written by a retry, after a failed write.",
     },
+    closed: {
+      type: "boolean",
+      not_null: true,
+      pg_default: "false",
+      desc: "This window's summary was written by the sweep (a later retry for it writes a late row).",
+    },
   },
   rules: {
     primary_key: ["actor_key", "code"],
@@ -112,8 +118,8 @@ Table({
       type: "string",
       pg_type: "VARCHAR(16)",
       not_null: true,
-      pg_check: "CHECK (state IN ('pending','delivered','admin'))",
-      desc: "pending (to be delivered), delivered, or admin (closed without an alert: the actor is a site admin).",
+      pg_check: "CHECK (state IN ('pending','delivered','admin','expired'))",
+      desc: "pending (to be delivered), delivered, admin (closed without an alert: the actor is a site admin), or expired (still undelivered after 7 days: logged, then closed).",
     },
     refusals: {
       type: "integer",

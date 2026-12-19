@@ -25,6 +25,7 @@ jest.mock("@cocalc/database/pool", () => ({
   getClient: () => new Client({ database, options }),
 }));
 const mockLost: any[] = [];
+const mockExpired: any[] = [];
 jest.mock("@cocalc/backend/logger", () => {
   const logger = () => ({
     info: () => {},
@@ -32,6 +33,7 @@ jest.mock("@cocalc/backend/logger", () => {
     debug: () => {},
     error: (message: string, data: any) => {
       if (message.includes("lost")) mockLost.push(data);
+      if (message.includes("expired")) mockExpired.push(data);
     },
     silly: () => {},
   });
@@ -86,14 +88,22 @@ const TABLES = [
   "compute_cloud_volume_repair_refusal_receipts",
 ];
 
+const modules: Array<typeof import("./repair-refusals")> = [];
+
 /** the module as a freshly started hub process has it */
 function freshModule(): typeof import("./repair-refusals") {
   let mod: any;
   jest.isolateModules(() => {
     mod = require("./repair-refusals");
   });
+  modules.push(mod);
   return mod;
 }
+
+// (some tests wait for short real windows)
+jest.setTimeout(20_000);
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describePostgres("bounded audit of refused cloud /home repair calls", () => {
   beforeAll(async () => {
@@ -113,6 +123,11 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
     );
   }, 60_000);
 
+  afterEach(() => {
+    // (no retry of one test's batches runs into the next test)
+    for (const mod of modules.splice(0)) mod.__test__.stopRetries();
+  });
+
   afterAll(async () => {
     await pool?.query(`DROP SCHEMA ${schema} CASCADE`);
     await pool?.end();
@@ -121,6 +136,7 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
   beforeEach(async () => {
     admins.clear();
     mockLost.length = 0;
+    mockExpired.length = 0;
     roleLookupFails = false;
     sendFails = false;
     beforeInsert = undefined;
@@ -376,6 +392,193 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
     expect(
       (await rows("cloud_home_repair_refused")).map((r) => r.code).sort(),
     ).toEqual(["bad-address", "not-admin"]);
+    expect(mockLost).toEqual([]);
+  });
+
+  test("an exit logs what is still pending, synchronously, once; the shutdown flush writes a pending batch", async () => {
+    const mod = freshModule();
+    const actor = randomUUID();
+    await failEvent("cloud_home_repair_refused");
+    try {
+      await refuse(mod, actor, "not-admin");
+    } finally {
+      await unfail();
+    }
+    mod.__test__.stopRetries();
+    const lines: string[] = [];
+    mod.logLostOnExit((line) => lines.push(line));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(`"actor_key":"${actor}"`);
+    expect(lines[0]).toContain('"count":1');
+    expect(lines[0]).not.toMatch(/bay-0/);
+    // (logged once)
+    mod.logLostOnExit((line) => lines.push(line));
+    expect(lines).toHaveLength(1);
+    // another pending batch: the shutdown flush writes it, nothing logged
+    const other = randomUUID();
+    await failEvent("cloud_home_repair_refused");
+    try {
+      await refuse(mod, other, "not-admin");
+    } finally {
+      await unfail();
+    }
+    await mod.flushRepairRefusalsOnShutdown();
+    expect(
+      (await rows("cloud_home_repair_refused")).map((r) => r.actor_account_id),
+    ).toContain(other);
+    const after: string[] = [];
+    mod.logLostOnExit((line) => after.push(line));
+    expect(after.join("")).not.toContain(other);
+  });
+
+  test("an idle process retries its failed batch by itself (no new refusal, no sweep)", async () => {
+    const mod = freshModule();
+    const actor = randomUUID();
+    await failEvent("cloud_home_repair_refused");
+    try {
+      await refuse(mod, actor, "not-admin");
+    } finally {
+      await unfail();
+    }
+    expect(await rows("cloud_home_repair_refused")).toEqual([]);
+    await sleep(mod.RETRY_BASE_MS + 700);
+    expect(await rows("cloud_home_repair_refused")).toEqual([
+      expect.objectContaining({ actor_account_id: actor, flush_retried: true }),
+    ]);
+  });
+
+  /** fail the next counting write of `actor` once its probe count reaches
+   * `refusals` (after its window was read) */
+  const failProbeAt = (refusals: number) =>
+    pool.query(
+      `ALTER TABLE compute_cloud_volume_repair_probe_counters ADD CONSTRAINT no_probe CHECK (refusals < ${refusals}) NOT VALID`,
+    );
+  const unfailProbe = () =>
+    pool.query(
+      "ALTER TABLE compute_cloud_volume_repair_probe_counters DROP CONSTRAINT no_probe",
+    );
+  const windowStart = async (actor: string, code = "not-admin") =>
+    new Date(
+      (
+        await pool.query(
+          "SELECT window_start FROM compute_cloud_volume_repair_refusal_counters WHERE actor_key=$1 AND code=$2",
+          [actor, code],
+        )
+      ).rows[0].window_start,
+    ).toISOString();
+
+  test("late row: a retry after the sweep summarized its window keeps that window, late: true, and the counts sum", async () => {
+    const shortWindow = 1_500;
+    const a = freshModule();
+    const b = freshModule();
+    for (const mod of [a, b]) mod.__test__.setWindowMs(shortWindow);
+    b.__test__.stopRetries();
+    const actor = randomUUID();
+    await refuse(b, actor, "not-admin");
+    await refuse(b, actor, "not-admin", target(1));
+    const w = await windowStart(actor);
+    // the third fails (after it read its window), then the sweep closes it
+    await failProbeAt(3);
+    try {
+      await refuse(b, actor, "not-admin", target(2));
+    } finally {
+      await unfailProbe();
+    }
+    await sleep(shortWindow + 100);
+    expect(await a.flushRepairRefusalSummaries()).toBe(1);
+    // the retry (with the next refusal, which opens a new window)
+    await refuse(b, actor, "not-admin", target(3));
+    const summaries = (await rows("cloud_home_repair_refused_summary")).filter(
+      (r) => r.window_start === w,
+    );
+    expect(summaries).toEqual([
+      expect.objectContaining({ suppressed_count: 1 }),
+      expect.objectContaining({
+        suppressed_count: 1,
+        late: true,
+        flush_retried: true,
+      }),
+    ]);
+    expect(summaries[0].late).toBeUndefined();
+    expect(summaries[1].window_end).toBe(summaries[0].window_end);
+    // (3 refusals in w: its full row and the two summary rows)
+    expect(1 + summaries.reduce((n, r) => n + r.suppressed_count, 0)).toBe(3);
+    expect(await rows("cloud_home_repair_refused")).toHaveLength(2);
+  });
+
+  test("late row: the counter update fails after the window was read; the window ends, the sweep runs, another worker opens a newer one; the retry keeps the original window", async () => {
+    const shortWindow = 1_500;
+    const a = freshModule();
+    const b = freshModule();
+    for (const mod of [a, b]) mod.__test__.setWindowMs(shortWindow);
+    b.__test__.stopRetries();
+    const actor = randomUUID();
+    await refuse(b, actor, "not-admin");
+    const w = await windowStart(actor);
+    // (the counter UPDATE of the second refusal fails once)
+    await pool.query(
+      "ALTER TABLE compute_cloud_volume_repair_refusal_counters ADD CONSTRAINT no_count CHECK (suppressed_count < 1) NOT VALID",
+    );
+    try {
+      await refuse(b, actor, "not-admin", target(1));
+    } finally {
+      await pool.query(
+        "ALTER TABLE compute_cloud_volume_repair_refusal_counters DROP CONSTRAINT no_count",
+      );
+    }
+    await sleep(shortWindow + 100);
+    await a.flushRepairRefusalSummaries();
+    // another worker: a newer window
+    await refuse(a, actor, "not-admin", target(2));
+    expect(await windowStart(actor)).not.toBe(w);
+    // b's retry
+    await b.flushRepairRefusalSummaries();
+    const summaries = await rows("cloud_home_repair_refused_summary");
+    expect(summaries).toEqual([
+      expect.objectContaining({
+        window_start: w,
+        window_end: new Date(new Date(w).valueOf() + shortWindow).toISOString(),
+        suppressed_count: 1,
+        late: true,
+        flush_retried: true,
+      }),
+    ]);
+    // (2 refusals in w: its full row and the late row; 1 in the newer one)
+    const full = await rows("cloud_home_repair_refused");
+    expect(full).toHaveLength(2);
+    expect(1 + summaries[0].suppressed_count).toBe(2);
+  });
+
+  test("a batch that failed once is not dropped a day later: the next refusal writes it", async () => {
+    const mod = freshModule();
+    mod.__test__.stopRetries();
+    const actor = randomUUID();
+    await refuse(mod, actor, "not-admin");
+    await refuse(mod, actor, "not-admin");
+    await pool.query(
+      "ALTER TABLE compute_cloud_volume_repair_refusal_counters ADD CONSTRAINT no_count CHECK (suppressed_count < 2) NOT VALID",
+    );
+    try {
+      await refuse(mod, actor, "not-admin");
+    } finally {
+      await pool.query(
+        "ALTER TABLE compute_cloud_volume_repair_refusal_counters DROP CONSTRAINT no_count",
+      );
+    }
+    const now = Date.now();
+    const clock = jest
+      .spyOn(Date, "now")
+      .mockImplementation(() => now + 24 * 60 * 60 * 1000 + 1);
+    try {
+      await refuse(mod, actor, "not-admin");
+    } finally {
+      clock.mockRestore();
+    }
+    const { rows: hour } = await pool.query(
+      "SELECT SUM(refusals)::int AS n FROM compute_cloud_volume_repair_probe_counters WHERE actor_key=$1",
+      [actor],
+    );
+    expect(hour).toEqual([{ n: 4 }]);
     expect(mockLost).toEqual([]);
   });
 
@@ -649,6 +852,59 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
     );
     expect(sent[0].body).not.toMatch(/role unknown/);
     expect(await claims()).toEqual([{ state: "delivered", last_error: null }]);
+  });
+
+  test("a claim still undelivered after 7 days is expired (logged, ids only), then pruned as closed", async () => {
+    const mod = freshModule();
+    const actor = randomUUID();
+    await pool.query(
+      `INSERT INTO compute_cloud_volume_repair_probe_alerts
+         (actor_key, day, state, refusals, created, attempts, last_error)
+       VALUES ($1, '2026-01-01', 'pending', 60, NOW() - interval '8 days', 9, 'send failed'),
+              ($1, '2026-01-02', 'pending', 60, NOW() - interval '6 days', 9, 'send failed')`,
+      [actor],
+    );
+    await mod.pruneRepairRefusalCounters();
+    const { rows: claims } = await pool.query(
+      "SELECT day, state FROM compute_cloud_volume_repair_probe_alerts ORDER BY day",
+    );
+    expect(claims).toEqual([
+      { day: "2026-01-01", state: "expired" },
+      { day: "2026-01-02", state: "pending" },
+    ]);
+    expect(mockExpired).toEqual([
+      {
+        actor_key: actor,
+        day: "2026-01-01",
+        attempts: 9,
+        last_error: "send failed",
+      },
+    ]);
+    await pool.query(
+      "UPDATE compute_cloud_volume_repair_probe_alerts SET closed_at = NOW() - interval '49 hours' WHERE state='expired'",
+    );
+    await mod.pruneRepairRefusalCounters();
+    const { rows: left } = await pool.query(
+      "SELECT day FROM compute_cloud_volume_repair_probe_alerts",
+    );
+    expect(left).toEqual([{ day: "2026-01-02" }]);
+  });
+
+  test("retention: a backlog of expired receipts is pruned in chunks in one pass; younger ones stay", async () => {
+    const mod = freshModule();
+    await pool.query(
+      `INSERT INTO compute_cloud_volume_repair_refusal_receipts (batch_id, actor_key, created)
+       SELECT gen_random_uuid(), 'invalid', NOW() - interval '49 hours' FROM generate_series(1, 1001)`,
+    );
+    await pool.query(
+      `INSERT INTO compute_cloud_volume_repair_refusal_receipts (batch_id, actor_key, created)
+       SELECT gen_random_uuid(), 'invalid', NOW() - interval '47 hours' FROM generate_series(1, 3)`,
+    );
+    await mod.pruneRepairRefusalCounters();
+    const { rows: left } = await pool.query(
+      "SELECT COUNT(*)::int AS n FROM compute_cloud_volume_repair_refusal_receipts",
+    );
+    expect(left).toEqual([{ n: 3 }]);
   });
 
   test("retention: old idle counters, probe hours, receipts and closed claims go; owed summaries and pending alerts stay", async () => {

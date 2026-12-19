@@ -31,10 +31,19 @@
 //   before the actor's next batch, and in the sweep. As a COMMIT that
 //   failed may still have committed, the retry first looks for its
 //   receipt: found, it is done. The rows a retry writes say flush_retried.
-// - Shutdown: SIGTERM or SIGINT flushes what is pending, for at most the
-//   same 5 seconds. Counts are exact unless the hub dies while the
-//   database is refusing writes; then each lost count is logged (ids and
-//   counts only).
+// - Every process retries its own failed batches (1 s, doubling, at most a
+//   minute): the RPCs run on every hub API worker, the sweep only on the
+//   primary. A batch that failed 3 times no longer holds newer refusals
+//   back; one still failing after 24 hours is dropped and logged.
+// - Late rows: a retried batch keeps the window its first write read. If
+//   that window was summarized meanwhile, or a later one opened, its
+//   refusals go into a summary row for that window with late: true. A
+//   window's count is the sum of its summary rows, plus its full row.
+// - Exit: on any exit, whatever is still pending is logged synchronously
+//   (ids and counts only). flushRepairRefusalsOnShutdown is for the
+//   process's shutdown sequence. Counts are exact unless the hub dies
+//   while the database is refusing writes, or a batch keeps failing for 24
+//   hours; both are logged.
 // - Probing: a caller with more than 50 refused repair calls in a clock
 //   hour gets one admin alert per UTC day: a claim row, unique per actor
 //   and day, inserted in the counting transaction; only its inserter
@@ -46,7 +55,8 @@
 // - Retention: idle refusal counters (nothing owed) are pruned 24 hours
 //   after their window, hourly probe counts, batch receipts and closed
 //   claims after 48 hours, in bounded batches; a counter that owes a
-//   summary and a pending claim are never pruned.
+//   summary and a pending claim are never pruned; a claim still pending
+//   after 7 days is expired (logged, ids only), then pruned as closed.
 
 import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
@@ -56,16 +66,21 @@ import adminAlert from "@cocalc/server/messages/admin-alert";
 import { afterMessageCommitted } from "@cocalc/server/messages/send";
 import { isValidUUID } from "@cocalc/util/misc";
 import { randomUUID } from "node:crypto";
+import { writeSync } from "node:fs";
 
 const logger = getLogger("server:compute:cloud-home:repair-refusals");
 
 export const REFUSAL_WINDOW_MS = 60_000;
+/** (tests shorten it) */
+let windowMs = REFUSAL_WINDOW_MS;
 export const MAX_SAMPLES = 10;
 export const PROBING_THRESHOLD = 50;
 export const MORE_THAN_10 = "more than 10";
 export const REFUSAL_COUNTER_RETENTION_HOURS = 24;
 export const PROBE_COUNTER_RETENTION_HOURS = 48;
 export const PROBE_CLAIM_RETENTION_HOURS = 48;
+/** a claim still undelivered after this is expired (logged) */
+export const PROBE_CLAIM_EXPIRE_DAYS = 7;
 export const RECEIPT_RETENTION_HOURS = 48;
 /** how long a refusal waits for its audit write; also the shutdown flush */
 export const REFUSAL_AUDIT_WAIT_MS = 5_000;
@@ -138,6 +153,7 @@ interface CounterRow extends Sampled {
   window_start: Date;
   suppressed_count: number;
   flush_retried?: boolean;
+  late?: boolean;
 }
 
 async function writeSummary(db: Db, row: CounterRow): Promise<void> {
@@ -146,7 +162,7 @@ async function writeSummary(db: Db, row: CounterRow): Promise<void> {
     code: row.code,
     window_start: new Date(row.window_start).toISOString(),
     window_end: new Date(
-      new Date(row.window_start).valueOf() + REFUSAL_WINDOW_MS,
+      new Date(row.window_start).valueOf() + windowMs,
     ).toISOString(),
     suppressed_count: Number(row.suppressed_count),
     distinct_targets_capped: distinctTargetsCapped(
@@ -155,6 +171,7 @@ async function writeSummary(db: Db, row: CounterRow): Promise<void> {
     ),
     samples: row.samples ?? [],
     ...(row.flush_retried ? { flush_retried: true } : {}),
+    ...(row.late ? { late: true } : {}),
   });
 }
 
@@ -165,6 +182,9 @@ interface CodeBatch extends Sampled {
   count: number;
   /** the full row of its first refusal (written if it opens a window) */
   full: Record<string, unknown>;
+  /** the window it belongs to, as its first write read it (kept across
+   * retries: a retry never moves it to a later window) */
+  window?: Date;
 }
 
 interface ActorBatch {
@@ -172,26 +192,53 @@ interface ActorBatch {
   id: string;
   /** when it arrived (for a lost batch's log line) */
   first: Date;
-  /** the database time of its first write attempt: its windows and hour,
-   * kept across retries */
+  /** the database time of its first write attempt: its minute, hour and
+   * day, kept across retries */
   at?: Date;
   attempts: number;
   codes: Map<string, CodeBatch>;
   probe: Sampled & { count: number };
-  waiters: Array<() => void>;
+  /** refusals waiting for it (each leaves after REFUSAL_AUDIT_WAIT_MS) */
+  waiters: Set<() => void>;
 }
 
 interface ActorState {
   /** never attempted: new refusals join it */
   open?: ActorBatch;
-  /** attempted, outcome unknown: retried as it is, nothing joins it */
-  uncertain?: ActorBatch;
+  /** attempted, outcome unknown, oldest first: each retried as it is,
+   * nothing joins it */
+  uncertain: ActorBatch[];
   /** being written now */
   writing?: ActorBatch;
   flushing?: Promise<void>;
+  retry?: ReturnType<typeof setTimeout>;
 }
 
+/** a batch failing this often no longer holds back newer ones */
+export const POISON_ATTEMPTS = 3;
+/** failed batches kept per actor (beyond it, newer refusals wait) */
+const MAX_UNCERTAIN = 3;
+/** the retry of a failed batch, in every process: 1 s, doubling, at most
+ * a minute (no new refusal and no sweep needed) */
+export const RETRY_BASE_MS = 1_000;
+const RETRY_MAX_MS = 60_000;
+
 const actors = new Map<string, ActorState>();
+/** (tests: no retry timers once a test ended) */
+let stopped = false;
+
+export const __test__ = {
+  setWindowMs(ms: number) {
+    windowMs = ms;
+  },
+  stopRetries() {
+    stopped = true;
+    for (const state of actors.values()) {
+      if (state.retry) clearTimeout(state.retry);
+      state.retry = undefined;
+    }
+  },
+};
 
 function newBatch(): ActorBatch {
   return {
@@ -200,7 +247,7 @@ function newBatch(): ActorBatch {
     attempts: 0,
     codes: new Map(),
     probe: { count: 0, samples: [], overflow: false },
-    waiters: [],
+    waiters: new Set(),
   };
 }
 
@@ -223,6 +270,33 @@ function releaseWrite(): void {
   else writing -= 1;
 }
 
+/** a connection within REFUSAL_AUDIT_WAIT_MS, else an error (a connection
+ * that comes later is released at once) */
+async function connectWithinBound(): Promise<PoolClient> {
+  const pending = getPool().connect();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("no database connection in time")),
+          REFUSAL_AUDIT_WAIT_MS,
+        );
+        timer.unref?.();
+      }),
+    ]);
+  } catch (err) {
+    void pending.then(
+      (client) => client.release(),
+      () => {},
+    );
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Record one refusal. Resolves once the write that includes it committed,
  * or failed, or after REFUSAL_AUDIT_WAIT_MS, whichever is first. Never
  * throws: the refusal itself always happens. */
@@ -239,7 +313,7 @@ export async function recordRepairRefusal({
 }): Promise<void> {
   installShutdownFlush();
   const key = actorKey(account_id);
-  const state = actors.get(key) ?? {};
+  const state = actors.get(key) ?? { uncertain: [] };
   actors.set(key, state);
   const batch = (state.open ??= newBatch());
   const codeBatch = batch.codes.get(code);
@@ -257,43 +331,87 @@ export async function recordRepairRefusal({
   Object.assign(batch.probe, addSample(batch.probe, target));
   batch.probe.count += 1;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const done = new Promise<void>((resolve) => {
-    batch.waiters.push(resolve);
-    timer = setTimeout(resolve, REFUSAL_AUDIT_WAIT_MS);
+  await new Promise<void>((resolve) => {
+    const waiter = () => {
+      clearTimeout(timer);
+      batch.waiters.delete(waiter);
+      resolve();
+    };
+    batch.waiters.add(waiter);
+    // (it leaves the batch then: nothing is held per waiting refusal)
+    timer = setTimeout(waiter, REFUSAL_AUDIT_WAIT_MS);
+    timer.unref?.();
+    void startFlush(key);
   });
-  startFlush(key);
-  await done;
-  clearTimeout(timer);
 }
 
 function startFlush(key: string): Promise<void> {
   const state = actors.get(key);
   if (!state) return Promise.resolve();
-  state.flushing ??= flushActor(key, state).finally(() => {
-    state.flushing = undefined;
-    if (!state.open && !state.uncertain) actors.delete(key);
-  });
+  if (state.retry) {
+    clearTimeout(state.retry);
+    state.retry = undefined;
+  }
+  state.flushing ??= flushActor(key, state)
+    .catch((err) =>
+      logger.error("cloud /home repair refusal writer failed", {
+        actor_key: key,
+        err: `${err}`.slice(0, 200),
+      }),
+    )
+    .finally(() => {
+      state.flushing = undefined;
+      if (!state.open && !state.uncertain.length) {
+        actors.delete(key);
+      } else if (state.open && !blocked(state)) {
+        // (refusals that arrived as the writer ended: written now)
+        void startFlush(key);
+      } else {
+        scheduleRetry(key, state);
+      }
+    });
   return state.flushing;
 }
 
-function resolveWaiters(batch?: ActorBatch) {
-  for (const resolve of batch?.waiters.splice(0) ?? []) resolve();
+/** pending batches are retried in this process, whatever else happens */
+function scheduleRetry(key: string, state: ActorState) {
+  if (state.retry || stopped) return;
+  const attempts = Math.max(0, ...state.uncertain.map((b) => b.attempts));
+  const delay = Math.min(
+    RETRY_MAX_MS,
+    RETRY_BASE_MS * 2 ** Math.max(0, Math.min(attempts - 1, 10)),
+  );
+  state.retry = setTimeout(() => {
+    state.retry = undefined;
+    void startFlush(key);
+  }, delay);
+  state.retry.unref?.();
 }
 
-/** One writer per actor: the uncertain batch (if any) first, then what is
- * open, until nothing is, or a write fails. */
+function resolveWaiters(batch?: ActorBatch) {
+  for (const resolve of [...(batch?.waiters ?? [])]) resolve();
+}
+
+/** One writer per actor: the failed batches (oldest first), then what is
+ * open. A failed batch holds newer refusals back until it failed
+ * POISON_ATTEMPTS times. Each batch is tried at most once a run. */
 async function flushActor(key: string, state: ActorState): Promise<void> {
+  const tried = new Set<ActorBatch>();
   for (;;) {
-    const batch = state.uncertain ?? state.open;
-    if (!batch) return;
-    if (batch === state.open) state.open = undefined;
+    let batch = state.uncertain.find((b) => !tried.has(b));
+    if (!batch) {
+      if (!state.open || blocked(state)) break;
+      batch = state.open;
+      state.open = undefined;
+    }
+    tried.add(batch);
     if (
-      batch.attempts > 0 &&
+      batch.attempts >= POISON_ATTEMPTS &&
       Date.now() - batch.first.valueOf() > MAX_BATCH_AGE_MS
     ) {
       // (its receipt may be gone: it isn't retried any longer)
       logLostBatch(key, batch, "kept failing");
-      state.uncertain = undefined;
+      removeUncertain(state, batch);
       continue;
     }
     let alertDue = false;
@@ -303,21 +421,18 @@ async function flushActor(key: string, state: ActorState): Promise<void> {
     } catch (err) {
       state.writing = undefined;
       batch.attempts += 1;
-      state.uncertain = batch;
+      if (!state.uncertain.includes(batch)) state.uncertain.push(batch);
       logger.error("cloud /home repair refusals not audited yet (retried)", {
         actor_key: key,
         batch_id: batch.id,
         attempts: batch.attempts,
         err: `${err}`.slice(0, 200),
       });
-      // (no loop on a failure: retried with the actor's next refusal, or
-      //  by the sweep; nobody waits for it)
       resolveWaiters(batch);
-      resolveWaiters(state.open);
-      return;
+      continue;
     }
     state.writing = undefined;
-    state.uncertain = undefined;
+    removeUncertain(state, batch);
     resolveWaiters(batch);
     if (alertDue) {
       void deliverProbingAlerts().catch((err) =>
@@ -327,18 +442,43 @@ async function flushActor(key: string, state: ActorState): Promise<void> {
       );
     }
   }
+  // (held back by a failed batch: not written in this run, nobody waits)
+  resolveWaiters(state.open);
+}
+
+/** a failed batch holds newer refusals back (until it failed
+ * POISON_ATTEMPTS times; at most MAX_UNCERTAIN are kept) */
+function blocked(state: ActorState): boolean {
+  return (
+    state.uncertain.some((b) => b.attempts < POISON_ATTEMPTS) ||
+    state.uncertain.length >= MAX_UNCERTAIN
+  );
+}
+
+function removeUncertain(state: ActorState, batch: ActorBatch) {
+  const i = state.uncertain.indexOf(batch);
+  if (i >= 0) state.uncertain.splice(i, 1);
+}
+
+/** batches already logged as lost (logged once) */
+const loggedLost = new WeakSet<ActorBatch>();
+
+function lostEntries(key: string, batch: ActorBatch, why: string) {
+  return [...batch.codes].map(([code, b]) => ({
+    why,
+    actor_key: key,
+    code,
+    window_start: (batch.at ?? batch.first).toISOString(),
+    count: b.count,
+    distinct_targets_capped: distinctTargetsCapped(b.samples, b.overflow),
+  }));
 }
 
 function logLostBatch(key: string, batch: ActorBatch, why: string) {
-  for (const [code, b] of batch.codes) {
-    logger.error("cloud /home repair refusals lost (not audited)", {
-      why,
-      actor_key: key,
-      code,
-      window_start: (batch.at ?? batch.first).toISOString(),
-      count: b.count,
-      distinct_targets_capped: distinctTargetsCapped(b.samples, b.overflow),
-    });
+  if (loggedLost.has(batch)) return;
+  loggedLost.add(batch);
+  for (const entry of lostEntries(key, batch, why)) {
+    logger.error("cloud /home repair refusals lost (not audited)", entry);
   }
 }
 
@@ -347,7 +487,7 @@ function logLostBatch(key: string, batch: ActorBatch, why: string) {
 async function writeBatch(key: string, batch: ActorBatch): Promise<boolean> {
   await acquireWrite();
   try {
-    const client = await getPool().connect();
+    const client = await connectWithinBound();
     let broken: Error | undefined;
     try {
       await client.query("BEGIN");
@@ -388,6 +528,9 @@ async function writeBatch(key: string, batch: ActorBatch): Promise<boolean> {
   }
 }
 
+/** One code of a batch: joins its window, or opens a new one, or (its
+ * window already summarized, or a later one opened) writes a late row for
+ * its window. */
 async function writeCode(
   client: Db,
   key: string,
@@ -401,65 +544,92 @@ async function writeCode(
   const { rows } = await client.query(
     `INSERT INTO compute_cloud_volume_repair_refusal_counters
        (actor_key, code, window_start, suppressed_count, samples, overflow,
-        flush_retried)
-     VALUES ($1, $2, 'epoch', 0, '[]'::jsonb, false, false)
+        flush_retried, closed)
+     VALUES ($1, $2, 'epoch', 0, '[]'::jsonb, false, false, false)
      ON CONFLICT (actor_key, code) DO UPDATE SET actor_key=EXCLUDED.actor_key
      RETURNING actor_key, code, window_start, suppressed_count, samples,
-               overflow, flush_retried,
-               window_start + ($3::bigint * interval '1 millisecond') <= $4::timestamptz AS rolled,
-               window_start > $4::timestamptz AS later`,
-    [key, code, REFUSAL_WINDOW_MS, at],
+               overflow, flush_retried, closed`,
+    [key, code],
   );
   const row = rows[0];
-  if (row.later) {
-    // (a retry, after another hub opened a later window: these refusals
-    //  are summarized on their own, with their time)
-    await writeSummary(client, {
+  const current = new Date(row.window_start).valueOf();
+  const time = at.valueOf();
+  const late = (window_start: Date) =>
+    // (all of this batch's refusals: the window's count is the sum of its
+    //  summary rows, plus its full row)
+    writeSummary(client, {
       actor_key: key,
       code,
-      window_start: at,
+      window_start,
       suppressed_count: b.count,
       samples: b.samples,
       overflow: b.overflow,
-      flush_retried: true,
+      flush_retried: retried,
+      late: true,
     });
+  if (!b.window) {
+    if (time < current) {
+      // (a retry whose first attempt never read the row, after a later
+      //  window opened: its own time stands for its window)
+      await late(at);
+      return;
+    }
+    b.window = time < current + windowMs ? new Date(current) : new Date(time);
+  }
+  const window = b.window.valueOf();
+  if (window < current) {
+    // a later window opened since (another worker, or a retry's delay)
+    await late(b.window);
     return;
   }
-  if (row.rolled) {
-    if (Number(row.suppressed_count) > 0) await writeSummary(client, row);
-    // (a new window: its first refusal in full, the rest counted)
-    await auditRow(
-      client,
-      "cloud_home_repair_refused",
-      retried ? { ...b.full, flush_retried: true } : b.full,
+  if (window === current || time < current + windowMs) {
+    if (row.closed) {
+      // (already summarized: a second row for the same window)
+      await late(new Date(current));
+      return;
+    }
+    const next = merge(
+      { samples: row.samples ?? [], overflow: !!row.overflow },
+      b,
     );
     await client.query(
       `UPDATE compute_cloud_volume_repair_refusal_counters
-          SET window_start=$3, suppressed_count=$4, samples=$5::jsonb,
-              overflow=$6, flush_retried=$7
+          SET suppressed_count=suppressed_count + $3, samples=$4::jsonb,
+              overflow=$5, flush_retried=flush_retried OR $6
         WHERE actor_key=$1 AND code=$2`,
       [
         key,
         code,
-        at,
-        b.count - 1,
-        JSON.stringify(b.samples),
-        b.overflow,
-        retried && b.count > 1,
+        b.count,
+        JSON.stringify(next.samples),
+        next.overflow,
+        retried,
       ],
     );
     return;
   }
-  const next = merge(
-    { samples: row.samples ?? [], overflow: !!row.overflow },
-    b,
+  // a new window: the last one's summary if owed, this one's first refusal
+  // in full, the rest counted
+  if (Number(row.suppressed_count) > 0) await writeSummary(client, row);
+  await auditRow(
+    client,
+    "cloud_home_repair_refused",
+    retried ? { ...b.full, flush_retried: true } : b.full,
   );
   await client.query(
     `UPDATE compute_cloud_volume_repair_refusal_counters
-        SET suppressed_count=suppressed_count + $3, samples=$4::jsonb,
-            overflow=$5, flush_retried=flush_retried OR $6
+        SET window_start=$3, suppressed_count=$4, samples=$5::jsonb,
+            overflow=$6, flush_retried=$7, closed=false
       WHERE actor_key=$1 AND code=$2`,
-    [key, code, b.count, JSON.stringify(next.samples), next.overflow, retried],
+    [
+      key,
+      code,
+      b.window,
+      b.count - 1,
+      JSON.stringify(b.samples),
+      b.overflow,
+      retried && b.count > 1,
+    ],
   );
 }
 
@@ -522,17 +692,35 @@ async function writeProbe(
 let shutdownInstalled = false;
 
 function installShutdownFlush(): void {
-  // (not in tests: they call flushRepairRefusalsOnShutdown directly)
+  // (not in tests: they call logLostOnExit directly)
   if (shutdownInstalled || process.env.JEST_WORKER_ID) return;
   shutdownInstalled = true;
-  for (const signal of ["SIGTERM", "SIGINT"] as const) {
-    process.once(signal, () => {
-      // (another handler for this signal owns the exit; alone, so do we)
-      const alone = process.listenerCount(signal) === 0;
-      void flushRepairRefusalsOnShutdown().finally(() => {
-        if (alone) process.exit(signal === "SIGINT" ? 130 : 0);
-      });
-    });
+  // (no signal handler of its own: the process's shutdown sequence calls
+  //  flushRepairRefusalsOnShutdown. On every exit, whatever is still
+  //  pending is logged now, synchronously)
+  process.once("exit", () => logLostOnExit());
+}
+
+/** Synchronous: the process is exiting (no more I/O after this). */
+export function logLostOnExit(
+  write: (line: string) => void = (line) => {
+    try {
+      writeSync(2, line);
+    } catch {
+      // (stderr closed: nothing more can be done)
+    }
+  },
+): void {
+  for (const [key, state] of actors) {
+    for (const batch of [state.writing, ...state.uncertain, state.open]) {
+      if (!batch || loggedLost.has(batch)) continue;
+      for (const entry of lostEntries(key, batch, "exit")) {
+        write(
+          `cloud /home repair refusals lost (not audited) ${JSON.stringify(entry)}\n`,
+        );
+      }
+      loggedLost.add(batch);
+    }
   }
 }
 
@@ -545,7 +733,9 @@ export async function flushRepairRefusalsOnShutdown(
   await withinBound(flushAllActors(), timeoutMs);
   for (const [key, state] of actors) {
     if (state.writing) logLostBatch(key, state.writing, "shutdown");
-    if (state.uncertain) logLostBatch(key, state.uncertain, "shutdown");
+    for (const batch of state.uncertain) {
+      logLostBatch(key, batch, "shutdown");
+    }
     if (state.open) logLostBatch(key, state.open, "shutdown");
   }
 }
@@ -768,7 +958,7 @@ async function summarizeEndedWindows(): Promise<number> {
           ORDER BY window_start
           LIMIT $2
           FOR UPDATE SKIP LOCKED`,
-        [REFUSAL_WINDOW_MS, BATCH],
+        [windowMs, BATCH],
       );
       for (const row of rows) {
         await writeSummary(client, row);
@@ -776,7 +966,7 @@ async function summarizeEndedWindows(): Promise<number> {
         await client.query(
           `UPDATE compute_cloud_volume_repair_refusal_counters
               SET suppressed_count=0, samples='[]'::jsonb, overflow=false,
-                  flush_retried=false
+                  flush_retried=false, closed=true
             WHERE actor_key=$1 AND code=$2`,
           [row.actor_key, row.code],
         );
@@ -796,12 +986,44 @@ async function summarizeEndedWindows(): Promise<number> {
   }
 }
 
+/** prune time per sweep, per kind of row */
+export const PRUNE_BUDGET_MS = 2_000;
+
+/** A bounded delete (its own LIMIT), repeated while chunks come back full,
+ * within PRUNE_BUDGET_MS. */
+async function pruneChunks(sql: string, params: unknown[]): Promise<void> {
+  const until = Date.now() + PRUNE_BUDGET_MS;
+  do {
+    const { rowCount } = await getPool().query(sql, params);
+    if ((rowCount ?? 0) < BATCH) return;
+  } while (Date.now() < until);
+}
+
 /** Bounded deletes: idle refusal counters (nothing owed) 24 hours after
  * their window; hourly probe counts, batch receipts and closed claims after
  * 48 hours. A counter owing a summary and a pending claim stay. Rows being
  * written are skipped (SKIP LOCKED) and left for the next pass. */
 export async function pruneRepairRefusalCounters(): Promise<void> {
-  await getPool().query(
+  const { rows: expired } = await getPool().query(
+    `UPDATE compute_cloud_volume_repair_probe_alerts
+        SET state='expired', closed_at=NOW()
+      WHERE (actor_key, day) IN (
+        SELECT actor_key, day FROM compute_cloud_volume_repair_probe_alerts
+         WHERE state='pending'
+           AND created < NOW() - ($1::int * interval '1 day')
+         LIMIT $2 FOR UPDATE SKIP LOCKED)
+      RETURNING actor_key, day, attempts, last_error`,
+    [PROBE_CLAIM_EXPIRE_DAYS, BATCH],
+  );
+  for (const row of expired) {
+    logger.error("cloud /home repair probing alert never delivered (expired)", {
+      actor_key: row.actor_key,
+      day: row.day,
+      attempts: row.attempts,
+      last_error: row.last_error,
+    });
+  }
+  await pruneChunks(
     `DELETE FROM compute_cloud_volume_repair_refusal_counters
       WHERE (actor_key, code) IN (
         SELECT actor_key, code FROM compute_cloud_volume_repair_refusal_counters
@@ -810,15 +1032,15 @@ export async function pruneRepairRefusalCounters(): Promise<void> {
          LIMIT $2 FOR UPDATE SKIP LOCKED)`,
     [REFUSAL_COUNTER_RETENTION_HOURS, BATCH],
   );
-  await getPool().query(
+  await pruneChunks(
     `DELETE FROM compute_cloud_volume_repair_probe_counters
       WHERE (actor_key, hour_start) IN (
         SELECT actor_key, hour_start FROM compute_cloud_volume_repair_probe_counters
-         WHERE hour_start < NOW() - ($1::int * interval '1 hour')
+         WHERE hour_start < (NOW() AT TIME ZONE 'UTC') - ($1::int * interval '1 hour')
          LIMIT $2 FOR UPDATE SKIP LOCKED)`,
     [PROBE_COUNTER_RETENTION_HOURS, BATCH],
   );
-  await getPool().query(
+  await pruneChunks(
     `DELETE FROM compute_cloud_volume_repair_probe_alerts
       WHERE (actor_key, day) IN (
         SELECT actor_key, day FROM compute_cloud_volume_repair_probe_alerts
@@ -827,7 +1049,7 @@ export async function pruneRepairRefusalCounters(): Promise<void> {
          LIMIT $2 FOR UPDATE SKIP LOCKED)`,
     [PROBE_CLAIM_RETENTION_HOURS, BATCH],
   );
-  await getPool().query(
+  await pruneChunks(
     `DELETE FROM compute_cloud_volume_repair_refusal_receipts
       WHERE batch_id IN (
         SELECT batch_id FROM compute_cloud_volume_repair_refusal_receipts
@@ -835,4 +1057,17 @@ export async function pruneRepairRefusalCounters(): Promise<void> {
          LIMIT $2 FOR UPDATE SKIP LOCKED)`,
     [RECEIPT_RETENTION_HOURS, BATCH],
   );
+  // (receipts are the most numerous: one per committed batch)
+  const { rows: overdue } = await getPool().query(
+    `SELECT MIN(created) AS oldest, COUNT(*)::int AS n
+       FROM compute_cloud_volume_repair_refusal_receipts
+      WHERE created < NOW() - ($1::int * interval '1 hour')`,
+    [RECEIPT_RETENTION_HOURS],
+  );
+  if (overdue[0]?.n > 0) {
+    logger.warn("cloud /home repair refusal receipts overdue for pruning", {
+      oldest: overdue[0].oldest,
+      count: overdue[0].n,
+    });
+  }
 }
