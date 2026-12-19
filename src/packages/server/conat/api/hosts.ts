@@ -4922,6 +4922,33 @@ export async function listHosts(opts: ListHostsOptions): Promise<Host[]> {
 export async function listHostsInternal(
   opts: ListHostsOptions,
 ): Promise<Host[]> {
+  return await listHostsAcrossBays(opts, { strict: false });
+}
+
+/** Thrown by the strict listing when a bay doesn't answer: the inventory
+ * would be incomplete. Its message is fixed (the bay is only logged). */
+export class HostInventoryIncompleteError extends Error {
+  code = "host_inventory_incomplete";
+  constructor() {
+    super("the host inventory is incomplete: a bay didn't answer");
+  }
+}
+
+/** Every bay's hosts or an error: a bay that fails or times out fails the
+ * whole call (never a partial list). For monitoring, which must not read a
+ * missing bay as hosts that are gone. The caller's options, without trusted_*. */
+export async function listHostsFromAllBays(
+  opts: ListHostsOptions,
+): Promise<Host[]> {
+  return await listHostsAcrossBays(withoutTrustedOptions(opts), {
+    strict: true,
+  });
+}
+
+async function listHostsAcrossBays(
+  opts: ListHostsOptions,
+  { strict }: { strict: boolean },
+): Promise<Host[]> {
   // Local authorization first: listHostsLocal refuses a request this account
   // may not make before any remote bay is asked.  The remote bays get the
   // options without trusted_* (each decides what it trusts).
@@ -4933,12 +4960,14 @@ export async function listHostsInternal(
       .map(async (bay_id) => {
         try {
           return await getInterBayBridge()
-            .hostConnection(bay_id)
+            // (strict: a bay that doesn't answer in time fails the call)
+            .hostConnection(bay_id, strict ? { timeout_ms: 30_000 } : {})
             .list(remoteOpts);
         } catch (err) {
           logger.warn(
             `listHosts: failed to load hosts from remote bay ${bay_id} -- ${err}`,
           );
+          if (strict) throw new HostInventoryIncompleteError();
           return [];
         }
       }),

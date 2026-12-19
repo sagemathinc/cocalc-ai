@@ -22,7 +22,11 @@ import type {
   ApiKeyCapability,
   ApiKeyScope,
 } from "@cocalc/util/db-schema/api-keys";
-import { normalizeApiKeyScopeV1 } from "@cocalc/util/api-key-scope";
+import {
+  HOST_MONITORING_API_KEY_CAPABILITY,
+  isHostMonitoringApiKeyScope,
+  normalizeApiKeyScopeV1,
+} from "@cocalc/util/api-key-scope";
 import { assertScopeProjectsCollaborator } from "./scope-project-access";
 import { withApiKeyIssuance } from "./issuance-sequence";
 import {
@@ -39,6 +43,7 @@ import {
 import {
   type ApiKeyPrincipal,
   effectiveApiKeyScope,
+  isHostMonitoringApiKeyPrincipal,
   normalizeApiKeyScope,
 } from "./api-key-scope";
 import { assertAccountTrustedForProductAccess } from "@cocalc/server/accounts/trusted-product-access";
@@ -259,13 +264,14 @@ async function numKeys(account_id: string): Promise<number> {
   return rows[0].count;
 }
 
-async function createApiKey({
+export async function createApiKey({
   account_id,
   expire,
   name,
   capabilities,
   allowed_project_ids,
   scope: requestedScope,
+  hostMonitoring = false,
 }: {
   account_id: string;
   expire?: Date | null;
@@ -273,6 +279,8 @@ async function createApiKey({
   capabilities?: ApiKeyCapability[];
   allowed_project_ids?: string[];
   scope?: ApiKeyScope;
+  /** only the admin mint of a host-monitoring key sets this */
+  hostMonitoring?: boolean;
 }): Promise<ApiKeyType> {
   await assertAccountTrustedForProductAccess(account_id, "create API keys");
   const pool = getPool();
@@ -291,6 +299,16 @@ async function createApiKey({
       : { capabilities: [], allowed_project_ids: [] };
   const canonicalScope =
     requestedScope == null ? null : normalizeApiKeyScopeV1(requestedScope);
+  const monitoring =
+    isHostMonitoringApiKeyScope(canonicalScope) ||
+    scope.capabilities.includes(HOST_MONITORING_API_KEY_CAPABILITY);
+  if (monitoring !== hostMonitoring) {
+    throw Error(
+      monitoring
+        ? "host monitoring keys are made only by an admin's mint"
+        : "not a host monitoring key",
+    );
+  }
   if (canonicalScope != null) {
     await assertScopeProjectsCollaborator({
       account_id,
@@ -468,6 +486,15 @@ async function doManageApiKeys({
       if (apiKey == null) {
         throw Error(`no api key with id ${id}`);
       }
+      if (
+        isHostMonitoringApiKeyPrincipal(apiKey) ||
+        isHostMonitoringApiKeyScope(scope) ||
+        (capabilities ?? []).includes(HOST_MONITORING_API_KEY_CAPABILITY)
+      ) {
+        throw Error(
+          "host monitoring keys can't be edited; mint a new one and delete this one",
+        );
+      }
       let changed = false;
       if (name != null && apiKey.name != name) {
         apiKey.name = name;
@@ -533,7 +560,43 @@ Record that access happened by updating last_active.
 */
 export async function getAccountWithApiKey(
   secret: string,
-  { recordActivity = true }: { recordActivity?: boolean } = {},
+  {
+    recordActivity = true,
+    allowHostMonitoringKey = false,
+  }: {
+    recordActivity?: boolean;
+    /** only the HTTP hub route sets this: a host-monitoring key is refused
+     * everywhere else */
+    allowHostMonitoringKey?: boolean;
+  } = {},
+): Promise<ApiKeyPrincipal | undefined> {
+  const principal = await resolveApiKeyPrincipal(secret, { recordActivity });
+  // (on the final principal, from either branch: this bay's rows or the
+  //  cluster directory for a key homed on another bay)
+  if (
+    principal != null &&
+    !allowHostMonitoringKey &&
+    isHostMonitoringApiKeyPrincipal(principal)
+  ) {
+    recordApiKeyAuditEventSoon({
+      event: "api_key_denied",
+      value: {
+        account_id: principal.account_id,
+        api_key_id: principal.api_key_id,
+        key_id: principal.key_id,
+        source: "api-key-auth",
+        reason: "a host monitoring key is only accepted by its one hub method",
+        code: "api_key_monitoring_only",
+      },
+    });
+    return undefined;
+  }
+  return principal;
+}
+
+async function resolveApiKeyPrincipal(
+  secret: string,
+  { recordActivity }: { recordActivity: boolean },
 ): Promise<ApiKeyPrincipal | undefined> {
   log.debug("getAccountWithApiKey");
   // This read is also the socket revalidation authority. A query cache both

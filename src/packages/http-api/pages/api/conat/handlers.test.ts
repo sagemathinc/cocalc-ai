@@ -31,6 +31,18 @@ jest.mock("@cocalc/server/projects/is-collaborator", () => jest.fn());
 jest.mock("@cocalc/server/api/api-key-audit", () => ({
   recordApiKeyAuditEventSoon: jest.fn(),
 }));
+const mockCallHubWithHostMonitoringKey = jest.fn();
+jest.mock("@cocalc/server/api/host-monitoring-key", () => ({
+  apiKeyRejectedError: () =>
+    Object.assign(
+      new Error(
+        "must be signed in and MUST provide an api key (cookies are not allowed)",
+      ),
+      { code: "api_key_rejected" },
+    ),
+  callHubWithHostMonitoringKey: (...args: any[]) =>
+    mockCallHubWithHostMonitoringKey(...args),
+}));
 
 const mockConat = jest.mocked(conat);
 const mockGetAccountFromApiKey = jest.mocked(getAccountFromApiKey);
@@ -39,6 +51,60 @@ const mockProjectBridge = jest.mocked(projectBridge);
 const mockIsCollaborator = jest.mocked(isCollaborator);
 
 describe("/api/conat/hub", () => {
+  test("a host monitoring key goes only to its own branch, never the general policy or the hub bridge", async () => {
+    const principal = {
+      account_id: "acc-1",
+      api_key_id: 7,
+      key_id: "key-mon",
+      auth_method: "api_key",
+      capabilities: [],
+      allowed_project_ids: [],
+      scope: { version: 1, account: ["hosts:read-admin-view"], projects: [] },
+    } as any;
+    mockGetAccountFromApiKey.mockResolvedValue(principal);
+    mockHubBridge.mockClear();
+    const rows = [
+      {
+        id: "h",
+        name: "n",
+        status: "running",
+        funding_mode: null,
+        bay_id: "bay-0",
+      },
+    ];
+    mockCallHubWithHostMonitoringKey.mockResolvedValueOnce(rows);
+    let { req, res } = createMocks({
+      method: "POST",
+      body: { name: "hosts.listHosts", args: [{ admin_view: true }] },
+    });
+    await hubHandler(req, res);
+    expect(res._getJSONData()).toEqual(rows);
+    expect(mockGetAccountFromApiKey).toHaveBeenLastCalledWith(req, {
+      allowHostMonitoringKey: true,
+    });
+    expect(mockCallHubWithHostMonitoringKey).toHaveBeenLastCalledWith({
+      principal,
+      name: "hosts.listHosts",
+      args: [{ admin_view: true }],
+    });
+    // a refusal keeps its code (the CLI and the monitor read it)
+    mockCallHubWithHostMonitoringKey.mockRejectedValueOnce(
+      Object.assign(new Error("rate limited"), {
+        code: "api_key_rate_limited",
+      }),
+    );
+    ({ req, res } = createMocks({
+      method: "POST",
+      body: { name: "hosts.listHosts", args: [{ admin_view: true }] },
+    }));
+    await hubHandler(req, res);
+    expect(res._getJSONData()).toEqual({
+      error: "rate limited",
+      code: "api_key_rate_limited",
+    });
+    expect(mockHubBridge).not.toHaveBeenCalled();
+  });
+
   test("returns a structured summary rate denial without retry or account bridge fallback", async () => {
     mockGetAccountFromApiKey.mockResolvedValue({
       account_id: "acc-1",
@@ -108,6 +174,7 @@ describe("/api/conat/hub", () => {
     expect(res._getJSONData()).toEqual({
       error:
         "must be signed in and MUST provide an api key (cookies are not allowed)",
+      code: "api_key_rejected",
     });
   });
   test("waits for membership authorization before dispatching project RPC", async () => {
@@ -210,6 +277,7 @@ describe("/api/conat/hub", () => {
     expect(mockHubBridge).not.toHaveBeenCalled();
     expect(res._getJSONData()).toEqual({
       error: "API keys are not allowed to call hub RPC 'system.deleteAccount'",
+      code: "api_key_rpc_denied",
     });
   });
 });

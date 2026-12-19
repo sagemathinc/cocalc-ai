@@ -579,6 +579,154 @@ describe("manageApiKeys local bay access", () => {
     expect(getClusterAccountApiKeyByKeyIdMock).not.toHaveBeenCalled();
   });
 
+  describe("host monitoring keys", () => {
+    const MONITORING_SCOPE = {
+      version: 1,
+      account: ["hosts:read-admin-view"],
+      projects: [],
+    };
+
+    function localMonitoringKey() {
+      queryMock = jest.fn(async (sql) => {
+        if (`${sql}`.includes("WHERE key_id=$1")) {
+          return {
+            rows: [
+              {
+                id: 7,
+                key_id: "key-mon",
+                account_id: ACCOUNT_ID,
+                hash: "hash",
+                expire: new Date(Date.now() + 86_400_000),
+                capabilities: [],
+                allowed_project_ids: [],
+                scope: MONITORING_SCOPE,
+                scope_revision: 1,
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      });
+    }
+
+    function remoteMonitoringKey() {
+      getClusterAccountApiKeyByKeyIdMock = jest.fn(async () => ({
+        key_id: "key-mon",
+        account_id: ACCOUNT_ID,
+        home_bay_id: "bay-1",
+        hash: "hash",
+        capabilities: [],
+        allowed_project_ids: [],
+        scope: MONITORING_SCOPE,
+        scope_revision: 1,
+        expire: null,
+        last_active: null,
+      }));
+      getClusterAccountByIdMock = jest.fn(async () => ({
+        account_id: ACCOUNT_ID,
+        home_bay_id: "bay-1",
+      }));
+      getApiKeyAuthorizationStateMock = jest.fn(async () => ({
+        hash: "hash",
+        scope_revision: 1,
+        scope: MONITORING_SCOPE,
+      }));
+    }
+
+    for (const [where, setup] of [
+      ["on its home bay", localMonitoringKey],
+      [
+        "on a bay that is not its home (cluster directory)",
+        remoteMonitoringKey,
+      ],
+    ] as const) {
+      it(`is refused by the resolver ${where} unless the caller opts in`, async () => {
+        setup();
+        const { getAccountWithApiKey } = await import("./manage");
+        const secret = "sk-cocalc-v2.key-mon.secret-part";
+        await expect(getAccountWithApiKey(secret)).resolves.toBeUndefined();
+        await flushAuditEvents();
+        expect(centralLogMock).toHaveBeenCalledWith({
+          event: "api_key_denied",
+          value: expect.objectContaining({
+            key_id: "key-mon",
+            code: "api_key_monitoring_only",
+          }),
+        });
+        const principal = await getAccountWithApiKey(secret, {
+          allowHostMonitoringKey: true,
+        });
+        expect(principal?.scope?.account).toEqual(["hosts:read-admin-view"]);
+      });
+    }
+
+    it("can't be made or given by the general create or edit", async () => {
+      const { default: manageApiKeys } = await import("./manage");
+      await expect(
+        manageApiKeys({
+          account_id: ACCOUNT_ID,
+          action: "create",
+          name: "m",
+          scope: MONITORING_SCOPE as any,
+        }),
+      ).rejects.toThrow(/only by an admin's mint/);
+      await expect(
+        manageApiKeys({
+          account_id: ACCOUNT_ID,
+          action: "create",
+          name: "m",
+          capabilities: ["hosts:read-admin-view"],
+          allowed_project_ids: [],
+        }),
+      ).rejects.toThrow(/only by an admin's mint/);
+      // nor combined with anything else
+      await expect(
+        manageApiKeys({
+          account_id: ACCOUNT_ID,
+          action: "create",
+          name: "m",
+          scope: {
+            version: 1,
+            account: ["hosts:read-admin-view", "account:read"],
+            projects: [],
+          } as any,
+        }),
+      ).rejects.toThrow(/can't be combined/);
+    });
+
+    it("can't be edited, nor can an edit add the capability", async () => {
+      queryMock = jest.fn(async (sql) => {
+        if (`${sql}`.includes("WHERE id=$1 AND account_id=$2")) {
+          return {
+            rows: [
+              {
+                id: 7,
+                key_id: "key-mon",
+                account_id: ACCOUNT_ID,
+                name: "m",
+                expire: new Date(Date.now() + 86_400_000),
+                capabilities: [],
+                allowed_project_ids: [],
+                scope: MONITORING_SCOPE,
+                scope_revision: 1,
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      });
+      const { default: manageApiKeys } = await import("./manage");
+      await expect(
+        manageApiKeys({
+          account_id: ACCOUNT_ID,
+          action: "edit",
+          id: 7,
+          expire: new Date(Date.now() + 365 * 86_400_000),
+        }),
+      ).rejects.toThrow(/can't be edited/);
+    });
+  });
+
   it("falls back to the cluster api key directory when the local bay lacks the key row", async () => {
     const secret = "sk-cocalc-v2.key-id-remote.secret-part";
     getClusterAccountApiKeyByKeyIdMock = jest.fn(async () => ({
