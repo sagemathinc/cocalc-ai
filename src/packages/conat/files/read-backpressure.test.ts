@@ -473,6 +473,9 @@ describe("bounded reads over real Conat and HTTP sockets", () => {
         path: source,
         admissionWaitMs: 800,
       }).next();
+      // (the read set its deadline during that first .next(), which runs
+      //  synchronously until its first wait: at the latest, now)
+      const deadlineOrigin = Date.now();
       const failed = expect(waiting).rejects.toThrow(PRODUCER_BUSY);
       await sleep(500);
       expect(busy.requests).toHaveLength(0); // still waiting for a local slot
@@ -481,9 +484,8 @@ describe("bounded reads over real Conat and HTTP sockets", () => {
       // one shared 800 ms budget, not 500 ms + a fresh 800 ms
       expect(Date.now() - start).toBeLessThan(1150);
       expect(dispatched.length).toBeGreaterThan(0);
-      // (the read's deadline is 800 ms from its own start, taken just after
-      //  `start`: a couple of ms of slack for that)
-      expect(dispatched.every((t) => t < start + 800 + 5)).toBe(true);
+      // (none sent at or after the deadline)
+      expect(dispatched.every((t) => t < deadlineOrigin + 800)).toBe(true);
       await until(() => busy.requests.length === dispatched.length);
     } finally {
       dispatch?.mockRestore();
