@@ -557,7 +557,10 @@ directory or use your own backup solution (e.g., Backblaze).
 - **If CoCalc ends the VM** (its deletion deadline passed, its course funding
   ended, or credit ran low), CoCalc stops it with a final save of the drive, like
   a normal stop, and keeps the VM and its drive, still billed as storage to
-  whoever pays for the VM, until the VM is deleted. To use it again:
+  whoever pays for the VM, until the VM is deleted. A course VM's storage is
+  charged to the course only up to the course's storage deadline: after it,
+  the instructor is no longer charged, and for now CoCalc keeps the disk at
+  its own cost. To use it again:
   - deadline passed: extend or clear the deadline, then start it;
   - credit ran low: add credit, then start it;
   - course funding ended: the instructor renews the course funding, or you

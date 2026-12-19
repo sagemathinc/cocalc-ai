@@ -480,6 +480,86 @@ it("past its storage deadline, a course volume is kept: no deletion is queued (s
   expect(rows).toEqual([]);
 });
 
+// Until the storage cushion ships, CoCalc pays for a kept course volume's
+// storage after the course storage deadline: the course's payer is charged
+// only up to that deadline, nobody else is charged instead (not the student
+// who owns it), and the disk is kept.
+it("past the course storage deadline the payer's charge stops (an interval spanning it is cut there), no one else is charged, and the disk is kept", async () => {
+  const f = await fixture();
+  await work(f.id, "provision_volume");
+  const hour = 3600_000;
+  const now = Date.now();
+  const startedAt = new Date(now - 5 * hour).toISOString();
+  const stopAt = new Date(now - 3 * hour).toISOString();
+  const storageDeleteAt = new Date(now - 1 * hour).toISOString();
+  const volume = (await getComputeVolumeById(f.id))!;
+  const binding = courseVolumeBinding(volume);
+  const { reservation_id } = binding;
+  binding.stop_at = stopAt;
+  binding.authorized_until = stopAt;
+  binding.storage_delete_at = storageDeleteAt;
+  // the service ran from 5 h ago until the course stop 3 h ago; storage
+  // continues to now, past the storage deadline 1 h ago
+  await getPool().query(
+    `UPDATE compute_volumes SET ready_at=$3::timestamptz,
+       metadata=jsonb_set(jsonb_set(metadata,'{billing,course_funding,binding}',$2::jsonb),
+         '{billing,course_funding,started_at}', to_jsonb($3::text))
+      WHERE id=$1`,
+    [f.id, JSON.stringify(binding), startedAt],
+  );
+  await getPool().query(
+    `UPDATE compute_funding_reservations SET dispatched_at=$2::timestamptz,
+       authorized_until=$3::timestamptz,
+       pricing_snapshot=jsonb_set(jsonb_set(jsonb_set(pricing_snapshot #- '{meter}',
+         '{binding,stop_at}', to_jsonb($3::text)),
+         '{binding,authorized_until}', to_jsonb($3::text)),
+         '{binding,storage_delete_at}', to_jsonb($4::text))
+      WHERE id=$1`,
+    [reservation_id, startedAt, stopAt, storageDeleteAt],
+  );
+  const reservation = async () =>
+    (
+      await getPool().query(
+        "SELECT spent_usd, pricing_snapshot FROM compute_funding_reservations WHERE id=$1",
+        [reservation_id],
+      )
+    ).rows[0];
+  const charges = async (account_id: string) =>
+    (
+      await getPool().query(
+        "SELECT COALESCE(SUM(cost),0)::numeric AS total, count(*)::int AS n FROM purchases WHERE account_id=$1 AND service <> 'credit'",
+        [account_id],
+      )
+    ).rows[0];
+  await meterCourseVolume((await getComputeVolumeById(f.id))!);
+  const first = await reservation();
+  // charged at most for the service and the storage up to the deadline
+  // (here also capped by what the reservation authorized), never after
+  const rate = Number(first.pricing_snapshot.request.storage_hourly_cost_usd);
+  const runRate = Number(first.pricing_snapshot.request.hourly_cost_usd);
+  expect(Number(first.spent_usd)).toBeGreaterThan(0);
+  expect(Number(first.spent_usd)).toBeLessThanOrEqual(
+    runRate * 2 + rate * 2 + 1e-9,
+  );
+  // the hour past the deadline is CoCalc's (the platform overrun), exactly
+  expect(Number(first.pricing_snapshot.meter.platform_overrun_usd)).toBeCloseTo(
+    rate * 1,
+    4,
+  );
+  // later meters add nothing for the payer
+  await new Promise((r) => setTimeout(r, 1500));
+  await meterCourseVolume((await getComputeVolumeById(f.id))!);
+  expect((await reservation()).spent_usd).toBe(first.spent_usd);
+  // nobody else is charged: not the student who owns it
+  expect((await charges(f.student)).n).toBe(0);
+  // and the disk is kept
+  await enqueueCourseVolumeDeadlines();
+  const kept = (await getComputeVolumeById(f.id))!;
+  expect(kept.desired_state).toBe("ready");
+  expect(kept.deleted_at).toBeFalsy();
+  expect(deleteProviderComputeVolume).not.toHaveBeenCalled();
+});
+
 it("an explicit volume deletion refuses uncertain attachment deletion, then detaches a confirmed stopped VM without deleting its boot disk", async () => {
   const f = await fixture();
   await work(f.id, "provision_volume");
