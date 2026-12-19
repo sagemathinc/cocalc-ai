@@ -50,7 +50,9 @@
 //   flushRepairRefusalsOnShutdown, counts pending at SIGTERM may be lost
 //   without a log line. Otherwise counts are exact unless the hub dies
 //   while the database is refusing writes, or a batch keeps failing for 24
-//   hours; both are logged.
+//   hours; both are logged. A retry more than 36 hours after its first
+//   attempt whose receipt is missing (receipts are pruned after 48 hours)
+//   has an unknown outcome: logged, never written again.
 // - Probing: a caller with more than 50 refused repair calls in a clock
 //   hour gets one admin alert per UTC day: a claim row, unique per actor
 //   and day, inserted in the counting transaction; only its inserter
@@ -238,6 +240,9 @@ export const __test__ = {
   setWindowMs(ms: number) {
     windowMs = ms;
   },
+  setUncertainHorizonMs(ms: number) {
+    uncertainHorizonMs = ms;
+  },
   stopRetries() {
     stopped = true;
     for (const state of actors.values()) {
@@ -421,10 +426,10 @@ async function flushActor(key: string, state: ActorState): Promise<void> {
       removeUncertain(state, batch);
       continue;
     }
-    let alertDue = false;
+    let result: WriteResult;
     state.writing = batch;
     try {
-      alertDue = await writeBatch(key, batch);
+      result = await writeBatch(key, batch);
     } catch (err) {
       state.writing = undefined;
       batch.attempts += 1;
@@ -441,7 +446,11 @@ async function flushActor(key: string, state: ActorState): Promise<void> {
     state.writing = undefined;
     removeUncertain(state, batch);
     resolveWaiters(batch);
-    if (alertDue) {
+    if (result === "unknown") {
+      logLostBatch(key, batch, "outcome unknown");
+      continue;
+    }
+    if (result.alertDue) {
       void deliverProbingAlerts().catch((err) =>
         logger.warn("cloud /home repair probing alert not delivered yet", {
           err: `${err}`.slice(0, 200),
@@ -486,13 +495,33 @@ function logLostBatch(key: string, batch: ActorBatch, why: string) {
   if (loggedLost.has(batch)) return;
   loggedLost.add(batch);
   for (const entry of lostEntries(key, batch, why)) {
-    logger.error("cloud /home repair refusals lost (not audited)", entry);
+    logger.error(
+      why === "outcome unknown"
+        ? "cloud /home repair refusals: outcome unknown (maybe audited; not written again)"
+        : "cloud /home repair refusals lost (not audited)",
+      entry,
+    );
   }
 }
 
 /** The batch's receipt, counters, audit rows and probing claim, in one
  * transaction. Returns whether this write claimed a probing alert. */
-async function writeBatch(key: string, batch: ActorBatch): Promise<boolean> {
+/** A retried batch older than this (by database time, since its first
+ * attempt) whose receipt is missing has an unknown outcome: its receipt
+ * may have been pruned (RECEIPT_RETENTION_HOURS) after it committed. It is
+ * logged, never written again. */
+export const UNCERTAIN_HORIZON_HOURS = 36;
+/** (tests shorten it) */
+let uncertainHorizonMs = UNCERTAIN_HORIZON_HOURS * 60 * 60 * 1000;
+
+/** written, with whether it claimed a probing alert; or its outcome is
+ * unknown (not written again) */
+type WriteResult = { alertDue: boolean } | "unknown";
+
+async function writeBatch(
+  key: string,
+  batch: ActorBatch,
+): Promise<WriteResult> {
   await acquireWrite();
   try {
     const client = await connectWithinBound();
@@ -509,12 +538,20 @@ async function writeBatch(key: string, batch: ActorBatch): Promise<boolean> {
         `INSERT INTO compute_cloud_volume_repair_refusal_receipts
            (batch_id, actor_key, created)
          VALUES ($1, $2, NOW())
-         ON CONFLICT (batch_id) DO NOTHING RETURNING batch_id`,
-        [batch.id, key],
+         ON CONFLICT (batch_id) DO NOTHING
+         RETURNING batch_id,
+                   NOW() - $3::timestamptz > ($4::bigint * interval '1 millisecond') AS beyond`,
+        [batch.id, key, at, uncertainHorizonMs],
       );
       if (!receipt.length) {
         await client.query("ROLLBACK");
-        return false;
+        return { alertDue: false };
+      }
+      if (batch.attempts > 0 && receipt[0].beyond) {
+        // (no receipt, but it may have been pruned after a commit: not
+        //  written again)
+        await client.query("ROLLBACK");
+        return "unknown";
       }
       const retried = batch.attempts > 0;
       for (const [code, b] of batch.codes) {
@@ -522,7 +559,7 @@ async function writeBatch(key: string, batch: ActorBatch): Promise<boolean> {
       }
       const alertDue = await writeProbe(client, key, batch, at);
       await client.query("COMMIT");
-      return alertDue;
+      return { alertDue };
     } catch (err) {
       await client.query("ROLLBACK").catch((rollbackErr) => {
         broken = rollbackErr;

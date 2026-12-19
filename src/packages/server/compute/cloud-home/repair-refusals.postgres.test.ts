@@ -26,6 +26,7 @@ jest.mock("@cocalc/database/pool", () => ({
 }));
 const mockLost: any[] = [];
 const mockExpired: any[] = [];
+const mockUnknown: any[] = [];
 jest.mock("@cocalc/backend/logger", () => {
   const logger = () => ({
     info: () => {},
@@ -34,6 +35,7 @@ jest.mock("@cocalc/backend/logger", () => {
     error: (message: string, data: any) => {
       if (message.includes("lost")) mockLost.push(data);
       if (message.includes("expired")) mockExpired.push(data);
+      if (message.includes("outcome unknown")) mockUnknown.push(data);
     },
     silly: () => {},
   });
@@ -137,6 +139,7 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
     admins.clear();
     mockLost.length = 0;
     mockExpired.length = 0;
+    mockUnknown.length = 0;
     roleLookupFails = false;
     sendFails = false;
     beforeInsert = undefined;
@@ -372,6 +375,91 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
       [actor],
     );
     expect(receipts).toEqual([{ n: 3 }]);
+  });
+
+  test("a lost COMMIT answer, then a retry past the horizon after its receipt was pruned: not written again, logged as unknown", async () => {
+    const mod = freshModule();
+    mod.__test__.stopRetries();
+    mod.__test__.setUncertainHorizonMs(300);
+    const actor = randomUUID();
+    const connect = pool.connect.bind(pool);
+    let lose = 1;
+    const spy = jest.spyOn(pool, "connect").mockImplementation(((
+      ...args: any[]
+    ) => {
+      if (args.length) return (connect as any)(...args);
+      return (async () => {
+        const client: any = await connect();
+        const query = client.query.bind(client);
+        client.query = async (...q: any[]) => {
+          const result = await query(...q);
+          if (q[0] === "COMMIT" && lose > 0) {
+            lose -= 1;
+            throw new Error("connection reset after COMMIT");
+          }
+          return result;
+        };
+        client.release = (
+          (release) =>
+          (...r: any[]) => {
+            client.query = query;
+            return release(...r);
+          }
+        )(client.release.bind(client));
+        return client;
+      })();
+    }) as any);
+    try {
+      await refuse(mod, actor, "not-admin");
+    } finally {
+      spy.mockRestore();
+    }
+    // (it committed: one full row)
+    expect(await rows("cloud_home_repair_refused")).toHaveLength(1);
+    // a long pause; its receipt is pruned
+    await sleep(400);
+    await pool.query(
+      "DELETE FROM compute_cloud_volume_repair_refusal_receipts WHERE actor_key=$1",
+      [actor],
+    );
+    await mod.flushRepairRefusalSummaries();
+    expect(await rows("cloud_home_repair_refused")).toHaveLength(1);
+    expect(await counter(actor, "not-admin")).toMatchObject({
+      suppressed_count: 0,
+    });
+    const { rows: hour } = await pool.query(
+      "SELECT SUM(refusals)::int AS n FROM compute_cloud_volume_repair_probe_counters WHERE actor_key=$1",
+      [actor],
+    );
+    expect(hour).toEqual([{ n: 1 }]);
+    expect(mockUnknown).toEqual([
+      expect.objectContaining({
+        why: "outcome unknown",
+        actor_key: actor,
+        code: "not-admin",
+        count: 1,
+      }),
+    ]);
+    expect(JSON.stringify(mockUnknown)).not.toMatch(/bay-0/);
+    // (logged once: not again at exit)
+    const lines: string[] = [];
+    mod.logLostOnExit((line) => lines.push(line));
+    expect(lines).toEqual([]);
+  });
+
+  test("a retry within the horizon whose receipt is missing is written (it never committed)", async () => {
+    const mod = freshModule();
+    mod.__test__.stopRetries();
+    const actor = randomUUID();
+    await failEvent("cloud_home_repair_refused");
+    try {
+      await refuse(mod, actor, "not-admin");
+    } finally {
+      await unfail();
+    }
+    await mod.flushRepairRefusalSummaries();
+    expect(await rows("cloud_home_repair_refused")).toHaveLength(1);
+    expect(mockUnknown).toEqual([]);
   });
 
   test("shutdown: pending batches are written, within the bound", async () => {
