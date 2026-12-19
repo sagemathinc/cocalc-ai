@@ -10,6 +10,11 @@ import getLogger from "@cocalc/backend/logger";
 import { getClient } from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import {
+  installShutdownOwner,
+  raiseShutdownMaxMs,
+  registerShutdownStep,
+} from "@cocalc/conat/process-shutdown";
+import {
   getConfiguredClusterRole,
   getConfiguredClusterSeedBayId,
 } from "@cocalc/server/cluster-config";
@@ -938,18 +943,26 @@ export async function stopBillingAuthorityService({
   await leaseClient?.end().catch(() => undefined);
 }
 
+/** this process's shutdown cap (the 30 s stop fits; below the unit's 45 s) */
+export const BILLING_SHUTDOWN_MAX_MS = 40_000;
+
 function installBillingAuthorityShutdownHooks(): void {
   if (shutdownHooksInstalled) return;
   shutdownHooksInstalled = true;
-  for (const signal of ["SIGTERM", "SIGINT"] as const) {
-    process.once(signal, () => {
-      void stopBillingAuthorityService()
-        .catch((err) =>
-          logger.error("billing authority graceful shutdown failed", { err }),
-        )
-        .finally(() => process.exit(signal === "SIGINT" ? 130 : 0));
-    });
-  }
+  // (a step of the process's shutdown, process-shutdown.ts, which ends the
+  //  process once all its steps ended; stopBillingAuthorityService bounds
+  //  itself, 30 s by default; the process's cap is 40 s, below the billing
+  //  unit's TimeoutStopSec of 45 s)
+  installShutdownOwner();
+  raiseShutdownMaxMs(BILLING_SHUTDOWN_MAX_MS);
+  registerShutdownStep({
+    name: "billing authority",
+    phase: "flush",
+    run: () =>
+      stopBillingAuthorityService().catch((err) =>
+        logger.error("billing authority graceful shutdown failed", { err }),
+      ),
+  });
 }
 
 export const __test__ = {

@@ -46,14 +46,16 @@
 //   process. (If the window's counter was pruned meanwhile, 24 hours idle,
 //   a retry opens the window again: a second full row for it, flagged
 //   flush_retried.)
-// - Exit: on an exit through Node's exit path (process.exit, or the event
-//   loop ending), whatever is still pending is logged synchronously (ids
-//   and counts only). A signal with no handler (a default SIGTERM) skips
-//   that path: until the process has a shared shutdown owner that calls
-//   flushRepairRefusalsOnShutdown, counts pending at SIGTERM may be lost
-//   without a log line. Otherwise counts are exact unless the hub dies
-//   while the database is refusing writes (logged). A retry more than 24
-//   hours (database time)
+// - Shutdown: on SIGTERM, SIGINT, SIGHUP or SIGQUIT the process's shutdown
+//   owner (@cocalc/conat/process-shutdown) runs
+//   flushRepairRefusalsOnShutdown first: pending batches are written, for
+//   at most REFUSAL_AUDIT_WAIT_MS, and what remains is logged (ids and
+//   counts only), before the process ends. On an exit through Node's exit
+//   path (process.exit, or the event loop ending), whatever is still
+//   pending is logged synchronously. Only an uncatchable end (SIGKILL, a
+//   crash of the runtime) loses pending counts without a log line.
+//   Otherwise counts are exact unless the hub dies while the database is
+//   refusing writes (logged). A retry more than 24 hours (database time)
 //   after its first attempt whose receipt is missing (receipts are pruned
 //   after 48 hours) may or may not have committed: never written again,
 //   one cloud_home_repair_refused_unknown row instead (per code: window,
@@ -79,6 +81,11 @@ import isAdmin from "@cocalc/server/accounts/is-admin";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { afterMessageCommitted } from "@cocalc/server/messages/send";
 import { isValidUUID } from "@cocalc/util/misc";
+import {
+  installShutdownOwner,
+  registerShutdownStep,
+  registerShutdownSync,
+} from "@cocalc/conat/process-shutdown";
 import { randomUUID } from "node:crypto";
 import { writeSync } from "node:fs";
 
@@ -219,6 +226,9 @@ interface ActorState {
   /** attempted, outcome unknown, oldest first: each retried as it is,
    * nothing joins it */
   uncertain: ActorBatch[];
+  /** past the horizon, outcome unknown: its durable row not yet written
+   * (visible to shutdown and exit until then) */
+  markers: ActorBatch[];
   /** being written now */
   writing?: ActorBatch;
   flushing?: Promise<void>;
@@ -327,7 +337,7 @@ export async function recordRepairRefusal({
 }): Promise<void> {
   installShutdownFlush();
   const key = actorKey(account_id);
-  const state = actors.get(key) ?? { uncertain: [] };
+  const state = actors.get(key) ?? { uncertain: [], markers: [] };
   actors.set(key, state);
   const batch = (state.open ??= newBatch());
   const codeBatch = batch.codes.get(code);
@@ -375,7 +385,7 @@ function startFlush(key: string): Promise<void> {
     )
     .finally(() => {
       state.flushing = undefined;
-      if (!state.open && !state.uncertain.length) {
+      if (!state.open && !state.uncertain.length && !state.markers.length) {
         actors.delete(key);
       } else if (state.open && !blocked(state)) {
         // (refusals that arrived as the writer ended: written now)
@@ -419,6 +429,12 @@ async function flushActor(key: string, state: ActorState): Promise<void> {
       state.open = undefined;
     }
     tried.add(batch);
+    if (loggedLost.has(batch)) {
+      // (already reported, by a shutdown's scan: never written as well)
+      removeUncertain(state, batch);
+      resolveWaiters(batch);
+      continue;
+    }
     let result: WriteResult;
     state.writing = batch;
     try {
@@ -436,13 +452,26 @@ async function flushActor(key: string, state: ActorState): Promise<void> {
       resolveWaiters(batch);
       continue;
     }
+    if (result === "reported") {
+      // (already reported lost by a shutdown's scan, never written)
+      state.writing = undefined;
+      removeUncertain(state, batch);
+      resolveWaiters(batch);
+      continue;
+    }
+    if (result === "unknown") {
+      // (a marker until its row or its log line is written)
+      state.markers.push(batch);
+      state.writing = undefined;
+      removeUncertain(state, batch);
+      resolveWaiters(batch);
+      await recordUnknown(key, batch);
+      state.markers.splice(state.markers.indexOf(batch), 1);
+      continue;
+    }
     state.writing = undefined;
     removeUncertain(state, batch);
     resolveWaiters(batch);
-    if (result === "unknown") {
-      await recordUnknown(key, batch);
-      continue;
-    }
     if (result.alertDue) {
       void deliverProbingAlerts().catch((err) =>
         logger.warn("cloud /home repair probing alert not delivered yet", {
@@ -484,23 +513,14 @@ function lostEntries(key: string, batch: ActorBatch, why: string) {
   }));
 }
 
-function logLostBatch(key: string, batch: ActorBatch, why: string) {
-  if (loggedLost.has(batch)) return;
-  loggedLost.add(batch);
-  for (const entry of lostEntries(key, batch, why)) {
-    logger.error("cloud /home repair refusals lost (not audited)", entry);
-  }
-}
-
 /** A batch past the horizon with no receipt (see writeBatch): it may or
  * may not have committed, so it is never written again. One durable row
  * per batch (cloud_home_repair_refused_unknown, its id the batch id, so a
  * repeat writes nothing), in its own transaction; if that fails, a log
  * line with the same fields. Ids and counts only; not part of any window's
  * sum. */
-async function recordUnknown(key: string, batch: ActorBatch): Promise<void> {
-  loggedLost.add(batch);
-  const value = {
+function unknownPayload(key: string, batch: ActorBatch) {
+  return {
     actor_account_id: key === "invalid" ? null : key,
     batch_id: batch.id,
     attempts: batch.attempts,
@@ -512,6 +532,10 @@ async function recordUnknown(key: string, batch: ActorBatch): Promise<void> {
       distinct_targets_capped: distinctTargetsCapped(b.samples, b.overflow),
     })),
   };
+}
+
+async function recordUnknown(key: string, batch: ActorBatch): Promise<void> {
+  const value = unknownPayload(key, batch);
   try {
     await acquireWrite();
     try {
@@ -530,12 +554,20 @@ async function recordUnknown(key: string, batch: ActorBatch): Promise<void> {
     } finally {
       releaseWrite();
     }
-  } catch (err) {
-    logger.error(
-      "cloud /home repair refusals: outcome unknown (row not written)",
-      { ...value, err: `${err}`.slice(0, 200) },
-    );
+  } catch {
+    // (the row may still have been written: a lost answer). Unless it was
+    // already reported (a shutdown's scan), now and synchronously: the
+    // process may die by a signal right after this
+    if (!loggedLost.has(batch)) {
+      loggedLost.add(batch);
+      const message =
+        "cloud /home repair refusals: outcome unknown (write unconfirmed)";
+      writeStderr(`${message} ${JSON.stringify(value)}\n`);
+      logger.error(message, value);
+    }
   }
+  // (accounted for: the row, or the line)
+  loggedLost.add(batch);
 }
 
 /** The batch's receipt, counters, audit rows and probing claim, in one
@@ -550,22 +582,37 @@ let uncertainHorizonMs = UNCERTAIN_HORIZON_HOURS * 60 * 60 * 1000;
 
 /** written, with whether it claimed a probing alert; or its outcome is
  * unknown (not written again) */
-type WriteResult = { alertDue: boolean } | "unknown";
+type WriteResult = { alertDue: boolean } | "unknown" | "reported";
 
 async function writeBatch(
   key: string,
   batch: ActorBatch,
 ): Promise<WriteResult> {
+  // A batch without a time that a shutdown's scan reported "lost (not
+  // audited)" is never written: checked after every wait before it gets
+  // its time (the report can only happen during a wait), so the label is
+  // true. Once it has its time, a report says "outcome unknown" instead.
+  const reported = () => !batch.at && loggedLost.has(batch);
   await acquireWrite();
   try {
+    if (reported()) return "reported";
     const client = await connectWithinBound();
     let broken: Error | undefined;
     try {
+      if (reported()) return "reported";
       await client.query("BEGIN");
+      if (reported()) {
+        await client.query("ROLLBACK");
+        return "reported";
+      }
       // (no time yet: no attempt reached the receipt, so none committed)
       const firstAttempt = !batch.at;
       if (!batch.at) {
         const { rows } = await client.query("SELECT NOW() AS at");
+        if (reported()) {
+          await client.query("ROLLBACK");
+          return "reported";
+        }
         batch.at = rows[0].at as Date;
       }
       const at = batch.at;
@@ -776,32 +823,72 @@ function installShutdownFlush(): void {
   // (not in tests: they call logLostOnExit directly)
   if (shutdownInstalled || process.env.JEST_WORKER_ID) return;
   shutdownInstalled = true;
-  // (no signal handler of its own: the process's shutdown sequence calls
-  //  flushRepairRefusalsOnShutdown. On an exit through Node's exit path,
-  //  whatever is still pending is logged now, synchronously; a signal with
-  //  no handler skips it)
+  // (a step of the process's shutdown, process-shutdown.ts: on a signal,
+  //  pending batches are written, at most REFUSAL_AUDIT_WAIT_MS, and what
+  //  remains is logged, before the process ends)
+  installShutdownOwner();
+  registerShutdownStep({
+    name: "cloud /home repair refusal audit",
+    phase: "flush",
+    run: () => flushRepairRefusalsOnShutdown(),
+  });
+  // (just before the end, whichever way: also what arrived after the flush
+  //  step, or once the shutdown had begun)
+  registerShutdownSync("cloud /home repair refusal audit", (why) =>
+    logLostOnExit(writeStderr, why),
+  );
+  // (any other exit through Node's exit path: what is still pending is
+  //  logged now, synchronously)
   process.once("exit", () => logLostOnExit());
 }
 
 /** Synchronous: the process is exiting (no more I/O after this). */
+const writeStderr = (line: string) => {
+  try {
+    writeSync(2, line);
+  } catch {
+    // (stderr closed: nothing more can be done)
+  }
+};
+
+/** Synchronous: whatever is still pending is accounted for now (each batch
+ * once), on stderr (writeSync: it reaches the file before the process
+ * dies by a signal, whatever the logger's set up) and to the logger. A
+ * batch that reached the database (it has a time) may have committed:
+ * "outcome unknown"; one that didn't: "lost (not audited)"; a marker past
+ * the horizon: its unknown payload. Ids and counts only. */
 export function logLostOnExit(
-  write: (line: string) => void = (line) => {
-    try {
-      writeSync(2, line);
-    } catch {
-      // (stderr closed: nothing more can be done)
-    }
-  },
+  write: (line: string) => void = writeStderr,
+  why = "exit",
 ): void {
   for (const [key, state] of actors) {
-    for (const batch of [state.writing, ...state.uncertain, state.open]) {
-      if (!batch || loggedLost.has(batch)) continue;
-      for (const entry of lostEntries(key, batch, "exit")) {
-        write(
-          `cloud /home repair refusals lost (not audited) ${JSON.stringify(entry)}\n`,
-        );
-      }
+    for (const batch of state.markers) {
+      if (loggedLost.has(batch)) continue;
       loggedLost.add(batch);
+      const entry = { why, ...unknownPayload(key, batch) };
+      const message =
+        "cloud /home repair refusals: outcome unknown (write unconfirmed)";
+      write(`${message} ${JSON.stringify(entry)}\n`);
+      logger.error(message, entry);
+    }
+    // (reported, the open batch is detached: a refusal arriving later
+    //  starts a new one, which a later scan reports; a reported batch is
+    //  never changed or written again)
+    const open = state.open;
+    if (open && !loggedLost.has(open)) {
+      state.open = undefined;
+      resolveWaiters(open);
+    }
+    for (const batch of [state.writing, ...state.uncertain, open]) {
+      if (!batch || loggedLost.has(batch)) continue;
+      loggedLost.add(batch);
+      const message = batch.at
+        ? "cloud /home repair refusals: outcome unknown (may or may not have committed)"
+        : "cloud /home repair refusals lost (not audited)";
+      for (const entry of lostEntries(key, batch, why)) {
+        write(`${message} ${JSON.stringify(entry)}\n`);
+        logger.error(message, entry);
+      }
     }
   }
 }
@@ -813,13 +900,7 @@ export async function flushRepairRefusalsOnShutdown(
   timeoutMs = REFUSAL_AUDIT_WAIT_MS,
 ): Promise<void> {
   await withinBound(flushAllActors(), timeoutMs);
-  for (const [key, state] of actors) {
-    if (state.writing) logLostBatch(key, state.writing, "shutdown");
-    for (const batch of state.uncertain) {
-      logLostBatch(key, batch, "shutdown");
-    }
-    if (state.open) logLostBatch(key, state.open, "shutdown");
-  }
+  logLostOnExit(writeStderr, "shutdown");
 }
 
 /** waits for `work`, at most `ms` (it goes on after that) */

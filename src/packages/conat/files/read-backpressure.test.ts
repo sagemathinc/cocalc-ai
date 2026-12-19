@@ -424,6 +424,7 @@ describe("bounded reads over real Conat and HTTP sockets", () => {
   });
 
   it("waiting for a local slot and for a busy reader share one deadline", async () => {
+    let dispatch: jest.SpyInstance | undefined;
     await close({ project_id, name });
     const blocked: PassThrough[] = [];
     await createServer({
@@ -451,6 +452,19 @@ describe("bounded reads over real Conat and HTTP sockets", () => {
     );
     try {
       await until(() => blocked.length === 4);
+      // when each request to the busy reader is SENT (the deadline rule is
+      // about sending; one sent just before the deadline may arrive after it)
+      const dispatched: number[] = [];
+      const requestMany = consumer.requestMany.bind(consumer);
+      dispatch = jest.spyOn(consumer, "requestMany").mockImplementation(((
+        subject: string,
+        ...rest: any[]
+      ) => {
+        if (`${subject}`.includes(":busy-later")) {
+          dispatched.push(Date.now());
+        }
+        return (requestMany as any)(subject, ...rest);
+      }) as any);
       const start = Date.now();
       const waiting = readFile({
         client: consumer,
@@ -459,6 +473,9 @@ describe("bounded reads over real Conat and HTTP sockets", () => {
         path: source,
         admissionWaitMs: 800,
       }).next();
+      // (the read set its deadline during that first .next(), which runs
+      //  synchronously until its first wait: at the latest, now)
+      const deadlineOrigin = Date.now();
       const failed = expect(waiting).rejects.toThrow(PRODUCER_BUSY);
       await sleep(500);
       expect(busy.requests).toHaveLength(0); // still waiting for a local slot
@@ -466,8 +483,12 @@ describe("bounded reads over real Conat and HTTP sockets", () => {
       await failed;
       // one shared 800 ms budget, not 500 ms + a fresh 800 ms
       expect(Date.now() - start).toBeLessThan(1150);
-      expect(busy.requests.every((t) => t < start + 800)).toBe(true);
+      expect(dispatched.length).toBeGreaterThan(0);
+      // (none sent at or after the deadline)
+      expect(dispatched.every((t) => t < deadlineOrigin + 800)).toBe(true);
+      await until(() => busy.requests.length === dispatched.length);
     } finally {
+      dispatch?.mockRestore();
       controllers.forEach((controller) => controller.abort());
       await Promise.allSettled(holding);
       await until(() => blocked.every((stream) => stream.destroyed));

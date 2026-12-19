@@ -27,6 +27,7 @@ jest.mock("@cocalc/database/pool", () => ({
 const mockLost: any[] = [];
 const mockExpired: any[] = [];
 const mockUnknown: any[] = [];
+const mockUnknownMessages: string[] = [];
 jest.mock("@cocalc/backend/logger", () => {
   const logger = () => ({
     info: () => {},
@@ -35,7 +36,10 @@ jest.mock("@cocalc/backend/logger", () => {
     error: (message: string, data: any) => {
       if (message.includes("lost")) mockLost.push(data);
       if (message.includes("expired")) mockExpired.push(data);
-      if (message.includes("outcome unknown")) mockUnknown.push(data);
+      if (message.includes("outcome unknown")) {
+        mockUnknown.push(data);
+        mockUnknownMessages.push(message);
+      }
     },
     silly: () => {},
   });
@@ -140,6 +144,7 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
     mockLost.length = 0;
     mockExpired.length = 0;
     mockUnknown.length = 0;
+    mockUnknownMessages.length = 0;
     roleLookupFails = false;
     sendFails = false;
     beforeInsert = undefined;
@@ -490,6 +495,51 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
     expect(lines).toEqual([]);
   });
 
+  test("an unknown batch whose row is still being written stays visible: an exit then logs it with its unknown payload", async () => {
+    const mod = freshModule();
+    mod.__test__.stopRetries();
+    mod.__test__.setUncertainHorizonMs(300);
+    const actor = randomUUID();
+    const spy = loseCommitAnswers([1]);
+    try {
+      await refuse(mod, actor, "not-admin");
+    } finally {
+      spy.mockRestore();
+    }
+    await sleep(400);
+    await pool.query(
+      "DELETE FROM compute_cloud_volume_repair_refusal_receipts WHERE actor_key=$1",
+      [actor],
+    );
+    // (central_log locked: the unknown row's INSERT waits)
+    const locker = await pool.connect();
+    let run: Promise<unknown> | undefined;
+    try {
+      await locker.query("BEGIN");
+      await locker.query("LOCK TABLE central_log IN ACCESS EXCLUSIVE MODE");
+      run = mod.flushRepairRefusalSummaries();
+      await sleep(300);
+      const lines: string[] = [];
+      mod.logLostOnExit((line) => lines.push(line));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/outcome unknown \(write unconfirmed\)/);
+      const entry = JSON.parse(lines[0].slice(lines[0].indexOf("{")));
+      expect(entry).toMatchObject({
+        actor_account_id: actor,
+        reason: "receipt horizon passed",
+        codes: [expect.objectContaining({ code: "not-admin", count: 1 })],
+      });
+      // (once)
+      mod.logLostOnExit((line) => lines.push(line));
+      expect(lines).toHaveLength(1);
+    } finally {
+      await locker.query("COMMIT");
+      locker.release();
+    }
+    await run;
+    expect(await unknownRows()).toHaveLength(1);
+  });
+
   test("the unknown row is idempotent (its id is the batch id); if it can't be written, a log line with the same codes", async () => {
     const mod = freshModule();
     mod.__test__.stopRetries();
@@ -519,6 +569,11 @@ describePostgres("bounded audit of refused cloud /home repair calls", () => {
         reason: "receipt horizon passed",
         codes: [expect.objectContaining({ code: "not-admin", count: 1 })],
       }),
+    ]);
+    // (ids and counts only: no raw error)
+    expect(mockUnknown[0].err).toBeUndefined();
+    expect(mockUnknownMessages).toEqual([
+      "cloud /home repair refusals: outcome unknown (write unconfirmed)",
     ]);
   });
 
