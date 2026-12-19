@@ -324,6 +324,21 @@ it("a deadline too close to restart: refused before any pending restart is store
   expect(prepared!.binding.resource_generation).toBe(2);
 });
 
+it("a stop time too soon to restart: says to choose a later stop time (not the deadline)", async () => {
+  const f = await stoppedCourseVm();
+  await getPool().query(
+    "UPDATE compute_vms SET expires_at=NOW() + interval '2 hours' WHERE id=$1",
+    [f.vmId],
+  );
+  await expect(
+    prepareCourseVmRestart(
+      (await getComputeVmById(f.vmId))!,
+      randomUUID(),
+      new Date(Date.now() + 5 * 60_000),
+    ),
+  ).rejects.toThrow(/stop time is too soon/);
+});
+
 it("replaces a stale pending restart from another key that never reserved", async () => {
   const f = await stoppedCourseVm();
   const old = restartRequest(f, new Date(Date.now() - 2 * 3600_000));

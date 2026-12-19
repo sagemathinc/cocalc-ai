@@ -402,3 +402,32 @@ it("course funding held by another bay's authority: refused clearly (after autho
   expect((await row(vm)).expires_at).toEqual(before.expires_at);
   expect(await events(vm)).toEqual([]);
 });
+
+it("a failed funding-authority lookup: an unauthorized caller still gets only the common refusal; the payer is told to retry", async () => {
+  const student = await account();
+  const payer = await account();
+  const vm = await courseVm({ student, payer });
+  const spy = jest
+    .spyOn(vmFunding, "payerFundingIsLocal")
+    .mockRejectedValue(new Error("payer home bay unreachable"));
+  try {
+    const err = await recoverCourseVmDeadline({
+      account_id: student,
+      vm_id: vm,
+      idempotency_key: randomUUID(),
+    }).catch((e) => e);
+    expect(err.message).toBe(COURSE_VM_RECOVERY_REFUSAL);
+    // (not even asked for a caller who is neither the payer nor an admin)
+    expect(spy).not.toHaveBeenCalled();
+    await expect(
+      recoverCourseVmDeadline({
+        account_id: payer,
+        vm_id: vm,
+        idempotency_key: randomUUID(),
+      }),
+    ).rejects.toThrow(/can't be checked right now; try again later/);
+  } finally {
+    spy.mockRestore();
+  }
+  expect(await events(vm)).toEqual([]);
+});

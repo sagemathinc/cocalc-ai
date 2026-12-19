@@ -65,7 +65,17 @@ export async function recoverCourseVmDeadline(opts: {
     [opts.vm_id, getConfiguredBayId()],
   );
   const peekPayer: string | undefined = peek[0]?.payer ?? undefined;
-  const fundingLocal = peekPayer ? await payerFundingIsLocal(peekPayer) : false;
+  // only for the payer or an admin (anyone else gets the common refusal,
+  // whatever this lookup would say); a failed lookup is "unavailable", never
+  // an error that would reveal the VM
+  let funding: "local" | "remote" | "unavailable" = "unavailable";
+  if (peekPayer && (opts.account_id === peekPayer || admin)) {
+    try {
+      funding = (await payerFundingIsLocal(peekPayer)) ? "local" : "remote";
+    } catch {
+      funding = "unavailable";
+    }
+  }
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
@@ -103,7 +113,13 @@ export async function recoverCourseVmDeadline(opts: {
     // (only after authorization) the course funding must be held here: the
     // pool and grant are read from this bay's database, which is only
     // authoritative when it holds them
-    if (payer !== peekPayer || !fundingLocal) {
+    if (payer !== peekPayer || funding === "unavailable") {
+      refuse(
+        "this course's funding can't be checked right now; try again later",
+        503,
+      );
+    }
+    if (funding === "remote") {
       refuse(
         "this course's funding is managed on another server of this site, so its VM can't be recovered here yet; contact support",
         409,
