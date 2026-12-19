@@ -39,6 +39,11 @@ import {
   recoverTerminalCourseVolumeFunding,
 } from "./volume-recovery";
 import { fundingResourceFixtures } from "./__tests__/resource-fixtures";
+import {
+  assertFundingExposureAvailable,
+  courseStoragePastDeadlineUsd,
+  FUNDING_RESERVATION_EXPOSURE_SQL,
+} from "./exposure";
 import { enableTestSponsorshipRollout } from "./__tests__/rollout-fixture";
 import {
   ComputeWorkLeaseLostError,
@@ -549,7 +554,68 @@ it("past the course storage deadline the payer's charge stops (an interval spann
   // later meters add nothing for the payer
   await new Promise((r) => setTimeout(r, 1500));
   await meterCourseVolume((await getComputeVolumeById(f.id))!);
-  expect((await reservation()).spent_usd).toBe(first.spent_usd);
+  const second = await reservation();
+  expect(second.spent_usd).toBe(first.spent_usd);
+  // the overrun (CoCalc's) keeps accruing: its true amount, not the first one
+  expect(
+    Number(second.pricing_snapshot.meter.platform_overrun_usd),
+  ).toBeGreaterThan(Number(first.pricing_snapshot.meter.platform_overrun_usd));
+  // and it never reduces what the payer's bay may sponsor: the reservation
+  // counts only what is still authorized, not CoCalc's storage cost
+  const {
+    rows: [exposure],
+  } = await getPool().query(
+    `SELECT ${FUNDING_RESERVATION_EXPOSURE_SQL} AS amount,
+            authorized_usd-spent_usd-released_usd AS authorized_left
+       FROM compute_funding_reservations WHERE id=$1`,
+    [reservation_id],
+  );
+  expect(Number(exposure.amount)).toBeCloseTo(
+    Number(exposure.authorized_left),
+    9,
+  );
+  // a new admission near the bay's cap is not blocked by CoCalc's storage
+  // cost, also once it grows large; an ordinary overrun still counts
+  const exposureNow = async () =>
+    Number(
+      (
+        await getPool().query(
+          `SELECT COALESCE(SUM(${FUNDING_RESERVATION_EXPOSURE_SQL}),0)::text AS amount FROM compute_funding_reservations`,
+        )
+      ).rows[0].amount,
+    );
+  const admit = async (limit: number) => {
+    const client = await getPool().connect();
+    try {
+      await assertFundingExposureAvailable(
+        client,
+        { limit_usd: limit.toFixed(10) } as any,
+        "1.00",
+      );
+    } finally {
+      client.release();
+    }
+  };
+  const bumpOverrun = (storage: string, total: string) =>
+    getPool().query(
+      `UPDATE compute_funding_reservations SET pricing_snapshot=jsonb_set(jsonb_set(pricing_snapshot,
+         '{meter,platform_storage_overrun_usd}', to_jsonb($2::text)),
+         '{meter,platform_overrun_usd}', to_jsonb($3::text)) WHERE id=$1`,
+      [reservation_id, storage, total],
+    );
+  // a cap with room for exactly one more 1.00 admission
+  const limit = (await exposureNow()) + 1.5;
+  await expect(admit(limit)).resolves.toBeUndefined();
+  // CoCalc's storage cost grows large: still admitted
+  await bumpOverrun("500.0000000000", "500.0000000000");
+  await expect(admit(limit)).resolves.toBeUndefined();
+  expect(
+    Number(await courseStoragePastDeadlineUsd(getPool())),
+  ).toBeGreaterThanOrEqual(500);
+  // (control) an overrun that isn't kept course storage still counts
+  await bumpOverrun("500.0000000000", "550.0000000000");
+  await expect(admit(limit)).rejects.toThrow(/exposure quota/);
+  await bumpOverrun("500.0000000000", "500.0000000000");
   // nobody else is charged: not the student who owns it
   expect((await charges(f.student)).n).toBe(0);
   // and the disk is kept
@@ -558,6 +624,19 @@ it("past the course storage deadline the payer's charge stops (an interval spann
   expect(kept.desired_state).toBe("ready");
   expect(kept.deleted_at).toBeFalsy();
   expect(deleteProviderComputeVolume).not.toHaveBeenCalled();
+  // once its owner deletes the disk (the reservation settles), a new
+  // admission near the cap is still not blocked
+  await markComputeVolumeDeleteRequested(f.id, "human");
+  await work(f.id, "delete_volume");
+  expect(deleteProviderComputeVolume).toHaveBeenCalledTimes(1);
+  expect((await getComputeVolumeById(f.id))!.deleted_at).toBeTruthy();
+  await expect(admit(limit)).resolves.toBeUndefined();
+  // the payer's canonical binding (the reservation's) still ends storage at
+  // the deadline, and nobody else was charged meanwhile
+  expect((await reservation()).pricing_snapshot.binding.storage_delete_at).toBe(
+    storageDeleteAt,
+  );
+  expect((await charges(f.student)).n).toBe(0);
 });
 
 it("an explicit volume deletion refuses uncertain attachment deletion, then detaches a confirmed stopped VM without deleting its boot disk", async () => {

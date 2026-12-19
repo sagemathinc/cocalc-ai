@@ -52,6 +52,7 @@ import {
 } from "./account-sweep";
 import { shredAccountCloudVolumes } from "./deletion";
 import {
+  decideVolumeDeletion,
   revertLegacySystemDeletions,
   revertLegacySystemVolumeDeletions,
 } from "../db";
@@ -501,6 +502,56 @@ describePostgres(
       }
       expect(await work(otherRole)).toEqual([]);
       expect(await countLegacyComputeVolumesOfDeletedAccounts()).toBe(2);
+    });
+
+    test("a managed disk the system meant to delete before stop-first is marked by the account's deletion, so it is never reverted (batch or per disk)", async () => {
+      const gone = await account({ deleted: true, deleted_at: beforeCutoff });
+      const vol = await computeVolume(gone, {
+        metadata: { billing: { enforcement: { state: "unfunded" } } },
+      });
+      await pool.query(
+        "UPDATE compute_volumes SET desired_state='deleted', state='deleting' WHERE id=$1",
+        [vol],
+      );
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        await requestAccountVolumeDeletion(client, {
+          account_id: gone,
+          actor_account_id: null,
+        });
+        await client.query("COMMIT");
+        // a replay adds nothing
+        await requestAccountVolumeDeletion(client, {
+          account_id: gone,
+          actor_account_id: null,
+        });
+      } finally {
+        client.release();
+      }
+      const row = async () =>
+        (await pool.query("SELECT * FROM compute_volumes WHERE id=$1", [vol]))
+          .rows[0];
+      expect((await row()).metadata.delete_requested_by).toBe("account-delete");
+      expect(await work(vol)).toHaveLength(1);
+      expect(await vmEvents(vol)).toHaveLength(1);
+      // the batch revert and the sweep (setting off) leave it deleted
+      expect(await revertLegacySystemVolumeDeletions()).toEqual([]);
+      await sweepDeletedAccountCompute(undefined, { computeVolumes: false });
+      expect((await row()).desired_state).toBe("deleted");
+      // and so does the removal's own decision
+      expect((await decideVolumeDeletion(vol)).decision).toBe("delete");
+      expect((await row()).desired_state).toBe("deleted");
+    });
+
+    test("legacy counts include a volume whose funding mode is unset", async () => {
+      const gone = await account({ deleted: true });
+      const vol = await computeVolume(gone);
+      await pool.query(
+        "UPDATE compute_volumes SET funding_mode=NULL WHERE id=$1",
+        [vol],
+      );
+      expect(await countLegacyComputeVolumesOfDeletedAccounts()).toBe(1);
     });
 
     test("a volume already being deleted is not marked or queued again", async () => {

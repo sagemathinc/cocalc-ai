@@ -1455,34 +1455,8 @@ describe("compute VM durable state", () => {
     });
 
     // The one place a VM or volume is removed decides under a BLOCKING row
-    // lock, never on a row another transaction holds or an older copy.
-    it("removal waits for a transaction holding the VM's row, then decides on the row as it is (a revert meanwhile: keep)", async () => {
-      const vm = await insertComputeVm(vmInput());
-      await markDeleted(vm.id, ", error='lease expired'");
-      // another transaction holds the row (e.g. a batch revert in progress)
-      const other = await getPool().connect();
-      try {
-        await other.query("BEGIN");
-        await other.query("SELECT 1 FROM compute_vms WHERE id=$1 FOR UPDATE", [
-          vm.id,
-        ]);
-        // the batch skips it...
-        expect(await revertLegacySystemDeletions()).toEqual([]);
-        // ...but the removal's decision waits for it
-        let settled = false;
-        const decision = decideVmDeletion(vm.id).then((d) => {
-          settled = true;
-          return d;
-        });
-        await new Promise((r) => setTimeout(r, 300));
-        expect(settled).toBe(false);
-        await other.query("COMMIT");
-        expect(await decision).toEqual({ decision: "keep", reverted: true });
-      } finally {
-        other.release();
-      }
-      expect((await vmState(vm.id)).desired_state).toBe("stopped");
-    });
+    // lock, never on a row another transaction holds or an older copy (the
+    // two-connection cases: deletion-decision.postgres.test.ts).
 
     it("a batch revert before the removal's decision: keep (never 'nothing to revert, delete')", async () => {
       const vm = await insertComputeVm(vmInput());
@@ -1504,37 +1478,7 @@ describe("compute VM durable state", () => {
         decision: "keep",
         reverted: false,
       });
-    });
-
-    it("a volume held by another transaction: the removal waits, then keeps a system deletion", async () => {
-      const vol = await insertComputeVolume(volumeInput(), 6);
-      await getPool().query(
-        `UPDATE compute_volumes SET desired_state='deleted', state='deleting',
-           metadata=jsonb_build_object('billing', jsonb_build_object('enforcement',
-             jsonb_build_object('state','unfunded'))) WHERE id=$1`,
-        [vol.id],
-      );
-      const other = await getPool().connect();
-      try {
-        await other.query("BEGIN");
-        await other.query(
-          "SELECT 1 FROM compute_volumes WHERE id=$1 FOR UPDATE",
-          [vol.id],
-        );
-        let settled = false;
-        const decision = decideVolumeDeletion(vol.id).then((d) => {
-          settled = true;
-          return d;
-        });
-        await new Promise((r) => setTimeout(r, 300));
-        expect(settled).toBe(false);
-        await other.query("COMMIT");
-        expect(await decision).toEqual({ decision: "keep", reverted: true });
-      } finally {
-        other.release();
-      }
-      expect((await getComputeVolumeById(vol.id))?.desired_state).toBe("ready");
-    });
+    }, 30_000);
 
     it("legacy keys", () => {
       expect(isLegacySystemDeleteKey("expire:x")).toBe(true);

@@ -126,6 +126,29 @@ export async function loadFundingExposureBudget(
   };
 }
 
+/** One reservation's part of a bay's sponsored exposure (SQL over a
+ * compute_funding_reservations row): what is still authorized, plus the
+ * platform's overrun, except storage kept past the storage deadline, which
+ * is CoCalc's own cost and never reduces what the bay may sponsor. */
+export const FUNDING_RESERVATION_EXPOSURE_SQL = `(authorized_usd-spent_usd-released_usd
+    + COALESCE((pricing_snapshot#>>'{meter,platform_overrun_usd}')::numeric,0)
+    - COALESCE((pricing_snapshot#>>'{meter,platform_storage_overrun_usd}')::numeric,0))`;
+
+/** CoCalc's own cost of course storage kept past its storage deadline on
+ * this payer bay (metered, outside the sponsored-admission budget: for
+ * monitoring). */
+export async function courseStoragePastDeadlineUsd(db: {
+  query: (...args: any[]) => Promise<{ rows: any[] }>;
+}): Promise<string> {
+  const {
+    rows: [row],
+  } = await db.query(
+    `SELECT COALESCE(SUM(COALESCE((pricing_snapshot#>>'{meter,platform_storage_overrun_usd}')::numeric,0)),0)::text AS amount
+       FROM compute_funding_reservations`,
+  );
+  return row.amount;
+}
+
 /** Each payer-home database owns one static portion of the site exposure.
  * Policy is durably pinned: applications cannot reallocate quota while old
  * obligations may remain elsewhere. Operator migration must reconcile all bays.
@@ -164,7 +187,7 @@ export async function assertFundingExposureAvailable(
   const {
     rows: [exposure],
   } = await db.query<{ amount: string }>(`SELECT COALESCE(SUM(
-    authorized_usd-spent_usd-released_usd + COALESCE((pricing_snapshot#>>'{meter,platform_overrun_usd}')::numeric,0)),0)::text AS amount
+    ${FUNDING_RESERVATION_EXPOSURE_SQL}),0)::text AS amount
     FROM compute_funding_reservations`);
   if (
     toDecimal(exposure.amount)

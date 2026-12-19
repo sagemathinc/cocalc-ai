@@ -141,8 +141,11 @@ export async function requestAccountVolumeDeletion(
     `WITH target AS (
        SELECT id, state FROM compute_volumes
         WHERE owner_account_id=$1 AND owning_bay_id=$2 AND deleted_at IS NULL
-          -- (already being deleted: not marked or queued again)
-          AND desired_state <> 'deleted'
+          -- (already explicitly being deleted: not marked or queued again;
+          --  one the system meant to delete before stop-first, without the
+          --  marker, is marked now, so it is never reverted)
+          AND (desired_state <> 'deleted'
+               OR NOT (COALESCE(metadata,'{}'::jsonb) ? 'delete_requested_by'))
           -- managed (v2) volumes only: the worker handles no other
           -- (legacy ones are counted, not touched: legacyComputeVolumesOfDeletedAccounts)
           AND ${COMPUTE_VOLUME_V2_SQL}
@@ -165,6 +168,10 @@ export async function requestAccountVolumeDeletion(
               $3, $4, 'delete', $5, m.old_state, 'deleting', 'requested',
               jsonb_build_object('reason', 'account-delete'), NOW()
          FROM marked m
+        WHERE NOT EXISTS (
+          SELECT 1 FROM compute_resource_events e
+           WHERE e.resource_kind='volume' AND e.resource_id=m.id
+             AND e.action='delete' AND e.idempotency_key=$5)
        RETURNING 1),
      work AS (
        INSERT INTO compute_resource_work (
@@ -568,7 +575,7 @@ async function countDeletedAccountsVolumes(v2: boolean): Promise<number> {
        FROM (SELECT owner_account_id FROM compute_volumes
               WHERE owning_bay_id=$1 AND deleted_at IS NULL
                 AND desired_state <> 'deleted'
-                AND ${v2 ? "" : "NOT"} (${COMPUTE_VOLUME_V2_SQL})) v
+                AND (${COMPUTE_VOLUME_V2_SQL}) IS ${v2 ? "" : "NOT"} TRUE) v
        JOIN accounts a ON a.account_id=v.owner_account_id
       WHERE a.deleted IS TRUE
         ${v2 ? "AND (a.deleted_at IS NULL OR a.deleted_at < $2::timestamptz)" : ""}`,
@@ -606,8 +613,10 @@ export async function sweepDeletedAccountCompute(
     const legacy = await countLegacyComputeVolumesOfDeletedAccounts();
     if (kept || legacy) {
       logger.info("compute volumes of deleted accounts kept", {
-        // (numbers only) managed volumes kept while the site setting is
-        // off, and legacy (non-v2) volumes, never touched here
+        // (numbers only; estimates from this bay's own account rows, so
+        // they can't bound the backlog of accounts homed elsewhere)
+        // managed volumes kept while the site setting is off, and legacy
+        // (non-v2) volumes, never touched here
         managed: kept,
         legacy,
       });
