@@ -69,7 +69,7 @@ async function handle(
   }
   if (account.banned) {
     // Never send a reset email for a banned account (a banned account can't
-    // sign in anyway); answer exactly as for an unknown or hidden account.
+    // sign in anyway); return the generic response in either mode.
     logger.debug("password reset requested for a banned account; not sent");
     return { success: GENERIC_RESET_MESSAGE };
   }
