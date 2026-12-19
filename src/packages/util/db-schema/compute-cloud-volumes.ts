@@ -157,6 +157,10 @@ Table({
       desc: "When the owner chose 'Stop and discard unsaved changes' for stop_instance.",
     },
     discard_requested_by: { type: "uuid" },
+    repair_required_at: {
+      type: "timestamp",
+      desc: "The volume's HEAD needs an operator's repair (sb-cloud exit 5): no periodic or owner-requested save runs until the hub's confirmed repair (repair-head --apply exit 0) clears it; never cleared by a save.",
+    },
     push_skipped_since: {
       type: "timestamp",
       desc: "First periodic save skipped since the last save (a checkpoint was being written).",

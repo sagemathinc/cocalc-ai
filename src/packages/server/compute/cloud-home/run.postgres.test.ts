@@ -108,6 +108,7 @@ import {
 } from "./run";
 import {
   blockCloudHomeFinalSave,
+  clearCloudVolumeRepairRequired,
   getVmCloudVolume,
   releaseCloudVolumeInstance,
   requestCloudHomeDiscard,
@@ -315,7 +316,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         stop_instance text, stop_requested_at timestamp,
         stop_attempt_at timestamp, stop_blocked varchar(16),
         discard_requested_at timestamp, discard_requested_by uuid,
-        push_skipped_since timestamp, stored_bytes bigint,
+        push_skipped_since timestamp, repair_required_at timestamp, stored_bytes bigint,
         pushed_bytes_since_measured bigint, save_request_seq bigint,
         save_done_seq bigint, save_done_ok boolean,
         retention_running_until timestamp);
@@ -1393,6 +1394,82 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       expect(
         await saveCloudHomeNow(vm, target, shell, { trigger: "user" }),
       ).toEqual({ home: "saved" });
+    });
+
+    test("a HEAD that needs repair (exit 5) holds every save until the hub's confirmed repair clears it; then saves resume, and a stale first push doesn't set it again", async () => {
+      const { vm, shell } = await restoredVm();
+      const due = () =>
+        pool.query(
+          "UPDATE compute_cloud_volumes SET last_push_at = NOW() - interval '20 minutes' WHERE vm_id=$1",
+          [vm.id],
+        );
+      await due();
+      shell.pushResult = "head-problem";
+      expect(
+        await saveCloudHomeNow(vm, target, shell, { trigger: "timer" }),
+      ).toEqual({ home: "head-problem" });
+      let row = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(row.repair_required_at).toBeInstanceOf(Date);
+      expect(row.error).toMatch(/HEAD needs repair/);
+      // held: neither a periodic nor the owner's save runs sb-cloud
+      shell.pushResult = "ok";
+      for (const trigger of ["timer", "user"] as const) {
+        await due();
+        shell.commands = [];
+        shell.ops = [];
+        expect(await saveCloudHomeNow(vm, target, shell, { trigger })).toEqual({
+          home: "skipped: repair",
+        });
+        expect(sbOps(shell)).toEqual([]);
+      }
+      // the final save at stop still holds, as before: it needs the owner
+      shell.pushResult = "head-problem";
+      const err = await stopError(
+        saveCloudHomeBeforeStop(vm, target, {
+          controllerPublicKey: KEY,
+          shell,
+        }),
+      );
+      expect(err.kind).toBe("repair");
+      // the server is kept: its copy isn't released or discarded, and the
+      // stop isn't blocked until the worker handles the error ...
+      let held = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(held).toMatchObject({
+        restored_instance: `${vm.id}:g1`,
+        released_instance: null,
+        discard_requested_at: null,
+        stop_blocked: null,
+      });
+      // ... which then blocks it for the owner
+      await blockCloudHomeFinalSave(
+        vm.id,
+        `${vm.id}:g1`,
+        err.kind,
+        err.message,
+      );
+      held = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(held).toMatchObject({
+        restored_instance: `${vm.id}:g1`,
+        released_instance: null,
+        discard_requested_at: null,
+        stop_blocked: "repair",
+      });
+      // only the hub's confirmed repair clears it (never a save that happens
+      // to succeed); then periodic saves resume
+      await clearCloudVolumeRepairRequired(row.id);
+      row = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(row.repair_required_at).toBeNull();
+      await due();
+      // the repair may have moved HEAD to an older snapshot: the first push
+      // is stale, handled as stale (never forced), and not a repair again
+      shell.pushResult = "stale";
+      expect(
+        await saveCloudHomeNow(vm, target, shell, { trigger: "timer" }),
+      ).toEqual({ home: "stale" });
+      row = (await getVmCloudVolume(vm.id, "home"))!;
+      expect(row.repair_required_at).toBeNull();
+      expect(row.error).toMatch(/someone else saved/);
+      expect(shell.commands.join("\n")).not.toMatch(/--force/);
     });
 
     test("a queued periodic save that took the owner's request is the owner's: not deferred, and its outcome is the request's", async () => {

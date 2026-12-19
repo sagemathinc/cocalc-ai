@@ -102,11 +102,20 @@ export function timerPushDecision(
   | { push: true; forced?: boolean }
   | {
       push: false;
-      reason: "not-restored" | "read-only" | "stale" | "not-due" | "checkpoint";
+      reason:
+        | "not-restored"
+        | "read-only"
+        | "stale"
+        | "repair"
+        | "not-due"
+        | "checkpoint";
     } {
   if (v.role === "base") return { push: false, reason: "read-only" };
   if (!v.restored) return { push: false, reason: "not-restored" };
   if (v.stale) return { push: false, reason: "stale" };
+  // (every push would exit 5 again, and racing the hub's repair: hold until
+  //  its confirmed repair clears it)
+  if (v.repairRequired) return { push: false, reason: "repair" };
   if (v.lastPushAt != null && opts.now - v.lastPushAt < PUSH_INTERVAL_MS) {
     return { push: false, reason: "not-due" };
   }

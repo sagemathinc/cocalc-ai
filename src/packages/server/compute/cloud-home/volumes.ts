@@ -84,6 +84,9 @@ export interface CloudVolume {
   discard_requested_at: Date | null;
   discard_requested_by: string | null;
   push_skipped_since: Date | null;
+  /** HEAD needs an operator's repair (exit 5): periodic and owner-requested
+   * saves wait until the hub's confirmed repair clears it */
+  repair_required_at: Date | null;
   /** the repository's size from the last retention run (hub-side) */
   stored_bytes: number | null;
   /** what confirmed saves added since stored_bytes was measured */
@@ -103,8 +106,8 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket, regio
   last_restored_instance, released_instance, restore_failed_instance,
   restore_failed_at, restore_failures, stop_instance, stop_requested_at,
   stop_attempt_at, stop_blocked, discard_requested_at, discard_requested_by,
-  push_skipped_since, stored_bytes, pushed_bytes_since_measured,
-  save_request_seq, save_done_seq`;
+  push_skipped_since, repair_required_at, stored_bytes,
+  pushed_bytes_since_measured, save_request_seq, save_done_seq`;
 
 const ROLES: CloudVolumeRole[] = ["home", "ckpt", "base"];
 
@@ -566,7 +569,8 @@ export async function recordCloudVolumePushFailure(
   id: string,
   error: string,
 ): Promise<void> {
-  await getPool().query(
+  // (fenced: a reclaimed attempt's failure never lands on its successor)
+  await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes
         SET error=$2, last_push_error_at=NOW(), updated_at=NOW()
       WHERE id=$1`,
@@ -592,13 +596,45 @@ export async function releaseCloudVolumeInstance(
   );
 }
 
+/** sb-cloud found the volume's HEAD needs repair (exit 5): the error and
+ * the hold in one update, fenced by the current work lease (a stale attempt
+ * can't hold its successor's saves). Saves wait for the hub's repair; the
+ * first time is kept. */
+export async function recordCloudVolumeRepairRequired(
+  id: string,
+  error: string,
+  { push }: { push: boolean },
+): Promise<void> {
+  await fencedVolumeUpdate(
+    `UPDATE compute_cloud_volumes
+        SET error=$2, repair_required_at=COALESCE(repair_required_at, NOW()),
+            last_push_error_at=CASE WHEN $3::boolean THEN NOW() ELSE last_push_error_at END,
+            updated_at=NOW()
+      WHERE id=$1`,
+    [id, sanitizeVolumeError(error, "save failed"), push],
+  );
+}
+
+/** Only the hub's confirmed repair (sb-cloud repair-head --apply exiting 0)
+ * calls this, never a save that happens to succeed: periodic saves resume. */
+export async function clearCloudVolumeRepairRequired(
+  id: string,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET repair_required_at=NULL, error=NULL, updated_at=NOW()
+      WHERE id=$1`,
+    [id],
+  );
+}
+
 /** Sanitized like a push failure's: callers pass VM stderr and the secrets
  * writer's error text. */
 export async function setCloudVolumeError(
   id: string,
   error: string,
 ): Promise<void> {
-  await getPool().query(
+  await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes SET error=$2, updated_at=NOW() WHERE id=$1`,
     [id, sanitizeVolumeError(error, "error")],
   );

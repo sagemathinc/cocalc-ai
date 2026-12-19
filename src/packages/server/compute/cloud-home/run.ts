@@ -36,6 +36,7 @@ import {
   type CloudVolumeRole,
 } from "./sb-cloud";
 import type { HubHead } from "./hub-head";
+import { ComputeWorkLeaseLostError } from "../work-lease";
 import {
   parseVmSecretsResult,
   removeVmSecretsCommand,
@@ -49,6 +50,7 @@ import {
   ensureCloudVolume,
   getCloudVolumePassword,
   getVmCloudVolume,
+  recordCloudVolumeRepairRequired,
   recordCloudVolumeInitialized,
   recordCloudVolumePush,
   recordCloudVolumePushFailure,
@@ -576,6 +578,8 @@ async function restoreCloudVolumeOnce(
     }
     return { ok: true };
   } catch (err) {
+    // (a lost work lease is the caller's to handle, never a volume error)
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
     const message = `${(err as Error)?.message ?? err}`;
     await setCloudVolumeError(volume.id, message);
     return failure("error", message);
@@ -610,7 +614,17 @@ async function recordFailure(
     default:
       result = failure("error", "unexpected sb-cloud result");
   }
-  if (!result.ok) await record(volume.id, result.message);
+  if (!result.ok) {
+    if (outcome.kind === "head-problem") {
+      // (the error and the hold at once, under the work lease: saves wait
+      //  for the hub's repair)
+      await recordCloudVolumeRepairRequired(volume.id, result.message, {
+        push: record === recordCloudVolumePushFailure,
+      });
+    } else {
+      await record(volume.id, result.message);
+    }
+  }
   return result;
 }
 
@@ -739,6 +753,8 @@ async function pushCloudVolumeOnce(
     if (recorded === "recorded") return { ok: true, ms };
     return await pushNotRecordedFailure(volume, recorded);
   } catch (err) {
+    // (a lost work lease is the caller's to handle, never a volume error)
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
     const message = `${(err as Error)?.message ?? err}`;
     if (reused && credentialMayHaveFailed({ kind: "error", message }))
       forgetCredential(ctx, role);

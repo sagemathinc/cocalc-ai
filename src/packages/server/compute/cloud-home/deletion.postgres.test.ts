@@ -134,7 +134,7 @@ describePostgres("deleting cloud /home volumes (real PostgreSQL)", () => {
         stop_instance text, stop_requested_at timestamp,
         stop_attempt_at timestamp, stop_blocked varchar(16),
         discard_requested_at timestamp, discard_requested_by uuid,
-        push_skipped_since timestamp, stored_bytes bigint,
+        push_skipped_since timestamp, repair_required_at timestamp, stored_bytes bigint,
         pushed_bytes_since_measured bigint, save_request_seq bigint,
         save_done_seq bigint, save_done_ok boolean, detached_from_vm_id uuid,
         detached_at timestamp, delete_requested_at timestamp,

@@ -49,7 +49,9 @@ import {
   cloudVolumePushAllowed,
   ensureCloudVolume,
   getCloudVolumePassword,
+  clearCloudVolumeRepairRequired,
   getVmCloudVolume,
+  recordCloudVolumeRepairRequired,
   getVmCloudVolumes,
   recordCloudVolumeInitialized,
   recordCloudVolumePush,
@@ -90,7 +92,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
         stop_instance text, stop_requested_at timestamp,
         stop_attempt_at timestamp, stop_blocked varchar(16),
         discard_requested_at timestamp, discard_requested_by uuid,
-        push_skipped_since timestamp, stored_bytes bigint,
+        push_skipped_since timestamp, repair_required_at timestamp, stored_bytes bigint,
         pushed_bytes_since_measured bigint, save_request_seq bigint,
         save_done_seq bigint, save_done_ok boolean);
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
@@ -598,6 +600,12 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     const notRestored = await vm({ restored: false });
     const failedLongAgo = await vm({ error: "x", errorMinAgo: 10 });
     const failedJustNow = await vm({ error: "x", errorMinAgo: 1 });
+    // HEAD needs the hub's repair: no periodic save until it's cleared
+    const repairHeld = await vm();
+    const held = (await getVmCloudVolume(repairHeld, "home"))!;
+    await recordCloudVolumeRepairRequired(held.id, "HEAD needs repair", {
+      push: true,
+    });
     const picked = new Set(await cloudHomeVmsDueForSave(1000));
     expect(picked.has(due)).toBe(true);
     expect(picked.has(neverPushed)).toBe(true);
@@ -609,9 +617,17 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       notCloud,
       notRestored,
       failedJustNow,
+      repairHeld,
     ]) {
       expect(picked.has(id)).toBe(false);
     }
+    // the hub's confirmed repair clears it: due again
+    await clearCloudVolumeRepairRequired(held.id);
+    await pool.query(
+      "UPDATE compute_cloud_volumes SET updated_at = NOW() - interval '30 minutes' WHERE id=$1",
+      [held.id],
+    );
+    expect(await cloudHomeVmsDueForSave(1000)).toContain(repairHeld);
   });
 
   test("the unchanged-push record applies only if its guarded write did", async () => {
@@ -737,6 +753,13 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
           head_generation: null,
         }),
       () => releaseCloudVolumeInstance(v.vm_id!, i2(v)),
+      // nor a hold on its successor's saves, nor an error on its volume
+      () =>
+        recordCloudVolumeRepairRequired(v.id, "HEAD needs repair", {
+          push: true,
+        }),
+      () => recordCloudVolumePushFailure(v.id, "save failed"),
+      () => setCloudVolumeError(v.id, "error"),
     ]) {
       await expect(runWithComputeWorkLease(lease, write)).rejects.toThrow(
         /lease was lost/,
@@ -744,6 +767,9 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     }
     const row = (await getVmCloudVolume(v.vm_id!, "home"))!;
     expect(row.restored_instance).toBe(i2(v));
+    expect(row.repair_required_at).toBeNull();
+    expect(row.error).toBeNull();
+    expect(row.last_push_error_at).toBeNull();
   });
 
   test("the final save's time budget is kept across attempts, per instance", async () => {
