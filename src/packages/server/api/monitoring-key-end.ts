@@ -11,7 +11,8 @@ transaction and passes the deleted rows here, on the same client: for each
 host monitoring key among them, both audit events (api_key_monitoring_revoked
 and api_key_deleted) are written in that transaction (a failed write rolls the
 delete back), and its cluster directory entry is queued for removal in the
-same transaction. The removal itself runs after commit and is retried from the
+same transaction (table api_key_directory_cleanups, in util/db-schema). The
+removal itself runs after commit and is retried from the
 queue until it succeeds, by key id (the key row is gone by then).
 */
 
@@ -31,27 +32,6 @@ export interface DeletedApiKeyRow {
   key_id: string | null;
   capabilities?: string[] | null;
   scope?: any;
-}
-
-let schemaReady: Promise<void> | undefined;
-export function ensureApiKeyDirectoryCleanupSchema(): Promise<void> {
-  schemaReady ??= getPool()
-    .query(
-      `CREATE TABLE IF NOT EXISTS api_key_directory_cleanups (
-         key_id TEXT PRIMARY KEY,
-         account_id UUID NOT NULL,
-         home_bay_id TEXT NOT NULL,
-         created TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-         attempts INTEGER NOT NULL DEFAULT 0,
-         last_error TEXT
-       )`,
-    )
-    .then(() => undefined)
-    .catch((err) => {
-      schemaReady = undefined;
-      throw err;
-    });
-  return schemaReady;
 }
 
 /** Inside the caller's transaction, right after its DELETE ... RETURNING:
@@ -78,7 +58,6 @@ export async function recordHostMonitoringKeyEnds(
     isHostMonitoringApiKeyPrincipal(row as any),
   );
   if (ended.length === 0) return [];
-  await ensureApiKeyDirectoryCleanupSchema();
   const queued: string[] = [];
   for (const row of ended) {
     await centralLog({
@@ -120,7 +99,6 @@ export async function flushApiKeyDirectoryCleanups(
   key_ids?: string[],
 ): Promise<{ done: number; failed: number }> {
   if (key_ids != null && key_ids.length === 0) return { done: 0, failed: 0 };
-  await ensureApiKeyDirectoryCleanupSchema();
   const pool = getPool();
   const { rows } = await pool.query(
     key_ids == null
