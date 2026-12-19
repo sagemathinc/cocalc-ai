@@ -55,7 +55,7 @@ describe("persist child process lifecycle", () => {
       require("./start-server").createForkedPersistServer("persist-1");
     });
     const ended: string[] = [];
-    owner.__test__.setEndProcess((signal: string) => ended.push(signal));
+    owner.__test__.setTerminate((signal: string) => ended.push(signal));
     return {
       child,
       fork,
@@ -111,11 +111,11 @@ describe("persist child process lifecycle", () => {
     }
   });
 
-  it("on SIGQUIT the children get SIGQUIT; on SIGINT, SIGTERM", async () => {
+  it("the children get SIGTERM whatever the signal (their persist flush handles TERM)", async () => {
     const quit = forkOneChild({ exited: true });
     try {
       await quit.signal("SIGQUIT");
-      expect(quit.child.kill).toHaveBeenCalledWith("SIGQUIT");
+      expect(quit.child.kill).toHaveBeenCalledWith("SIGTERM");
       expect(quit.ended).toEqual(["SIGQUIT"]);
     } finally {
       quit.cleanup();
@@ -127,6 +127,36 @@ describe("persist child process lifecycle", () => {
       expect(int.ended).toEqual(["SIGINT"]);
     } finally {
       int.cleanup();
+    }
+  });
+
+  it("no restart once the shutdown began: a child exiting during it, or a restart already scheduled", async () => {
+    jest.useFakeTimers();
+    const { child, fork, owner, cleanup } = forkOneChild();
+    try {
+      // a crash just before the shutdown: a restart is scheduled (2 s)
+      child.exitCode = 1;
+      child.emit("exit", 1, null);
+      owner.__test__.onSignal("SIGTERM");
+      await jest.advanceTimersByTimeAsync(3_000);
+      expect(fork).toHaveBeenCalledTimes(1);
+    } finally {
+      cleanup();
+      jest.useRealTimers();
+    }
+    jest.useFakeTimers();
+    const second = forkOneChild();
+    try {
+      second.owner.__test__.onSignal("SIGTERM");
+      await jest.advanceTimersByTimeAsync(0);
+      // the child exits during the drain
+      second.child.exitCode = 0;
+      second.child.emit("exit", 0, null);
+      await jest.advanceTimersByTimeAsync(3_000);
+      expect(second.fork).toHaveBeenCalledTimes(1);
+    } finally {
+      second.cleanup();
+      jest.useRealTimers();
     }
   });
 

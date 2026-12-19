@@ -592,6 +592,9 @@ async function main(): Promise<void> {
       return;
     }
     if (process.env.COCALC_LOCAL_POSTGRES === "1") {
+      // (before the local Postgres: it then stops as the shutdown's last
+      //  step, instead of exiting the process on a signal by itself)
+      installShutdownOwner();
       const localPg = await ensureLocalPostgres({
         enabled: true,
         logExports: true,

@@ -12,6 +12,10 @@ import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import getLogger from "@cocalc/backend/logger";
+import {
+  isShutdownOwnerInstalled,
+  registerShutdownStep,
+} from "@cocalc/conat/process-shutdown";
 
 const logger = getLogger("database:postgres:dev");
 
@@ -769,8 +773,22 @@ export async function ensureLocalPostgres(opts?: {
   };
   running = info;
 
-  const stop = () => stopLocalPostgres();
+  armLocalPostgresStop(() => stopLocalPostgres());
+
+  return info;
+}
+
+/** How a Postgres this process started is stopped (not one it reused).
+ * On any exit through Node's exit path (also a failed startup). On a
+ * signal: with a shutdown owner (a hub), as its last step, after the
+ * other steps that may still need the database; without one (standalone),
+ * at once, then the process exits. */
+export function armLocalPostgresStop(stop: () => void): void {
   process.once("exit", stop);
+  if (isShutdownOwnerInstalled()) {
+    registerShutdownStep({ name: "local postgres", phase: "final", run: stop });
+    return;
+  }
   process.once("SIGINT", () => {
     stop();
     process.exit(0);
@@ -779,8 +797,6 @@ export async function ensureLocalPostgres(opts?: {
     stop();
     process.exit(0);
   });
-
-  return info;
 }
 
 export async function runLocalPostgresStandalone(): Promise<void> {

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import getLogger from "@cocalc/backend/logger";
 import {
   installShutdownOwner,
+  isShuttingDown,
   registerShutdownStep,
 } from "@cocalc/conat/process-shutdown";
 import type { PersistMaintenanceWorkerEvent } from "@cocalc/conat/persist/maintenance/protocol";
@@ -28,17 +29,16 @@ function installLifecycleHandlers() {
 
   process.once("exit", close);
   // A step of the process's shutdown (process-shutdown.ts), which ends the
-  // process once all its steps ended: the children are told to stop (by
-  // the same signal for SIGTERM and SIGQUIT, else SIGTERM) and get to
-  // close their sqlite files, for at most CHILD_EXIT_GRACE_MS.
+  // process once all its steps ended: the children are told to stop by
+  // SIGTERM (whatever the signal: their own persist flush handles TERM)
+  // and get to close their sqlite files, for at most CHILD_EXIT_GRACE_MS.
+  // From the moment the shutdown begins, no child is restarted.
   installShutdownOwner();
   registerShutdownStep({
     name: "persist children",
     phase: "drain",
-    run: async (signal) => {
+    run: async () => {
       shuttingDown = true;
-      const childSignal: NodeJS.Signals =
-        signal === "SIGQUIT" ? "SIGQUIT" : "SIGTERM";
       const exited = [...children.values()].map(
         (child) =>
           new Promise<void>((resolve) => {
@@ -47,7 +47,7 @@ function installLifecycleHandlers() {
           }),
       );
       for (const child of children.values()) {
-        child.kill(childSignal);
+        child.kill("SIGTERM");
       }
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
@@ -117,13 +117,16 @@ export function createForkedPersistServer(
     children.delete(id);
     maintenance?.unregisterWorker(id);
 
-    if (shuttingDown) return; // we're intentionally stopping everything
+    // (we're intentionally stopping everything)
+    if (shuttingDown || isShuttingDown()) return;
 
     logger.debug(
       `WARNING: Persist server [${id}] exited (code=${code}, signal=${signal}), restarting shortly...`,
     );
 
     setTimeout(() => {
+      // (a shutdown may have begun meanwhile)
+      if (shuttingDown || isShuttingDown()) return;
       createForkedPersistServer(id, maintenance);
     }, 2000); // restart after 2 seconds
   });
