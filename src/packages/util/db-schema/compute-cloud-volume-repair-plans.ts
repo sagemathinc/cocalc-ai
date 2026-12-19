@@ -9,8 +9,8 @@ import { Table } from "./types";
 // repair-head without --apply), run as compute work on the volume's VM
 // (server/compute/cloud-home/repair-plan.ts). Only allowlisted, validated
 // fields of sb-cloud's --json summary are kept: never its output, paths,
-// credentials or file names. head_validator is opaque and shown only in the
-// admin summary.
+// credentials or file names. head_validator is opaque and kept on the
+// server only.
 Table({
   name: "compute_cloud_volume_repair_plans",
   fields: {
@@ -69,7 +69,7 @@ Table({
     },
     head_validator: {
       type: "string",
-      desc: "HEAD's exact object validator from the dry run (an opaque ETag, or 'absent'), when the pinned sb-cloud reports one: for a later conditional apply. Admin summary only.",
+      desc: "HEAD's exact object validator from the dry run (an opaque ETag, or 'absent'), when the pinned sb-cloud reports one: for a later conditional apply. Kept on the server only: never in a response.",
     },
     verify: {
       type: "string",

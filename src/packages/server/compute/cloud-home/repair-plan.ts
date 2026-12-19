@@ -383,14 +383,27 @@ export async function requestCloudVolumeRepairPlan({
         "not-eligible",
       );
     }
-    const { rows: active } = await client.query(
-      `SELECT 1 FROM compute_cloud_volume_repair_plans
-        WHERE volume_id=$1 AND state IN ('queued','running')`,
+    // (a plan is in progress only while its work is queued or running; one
+    //  whose work ended without settling it, e.g. a crash, is settled here)
+    const { rows: open } = await client.query(
+      `SELECT p.id, p.actor_account_id,
+              EXISTS (SELECT 1 FROM compute_resource_work w
+                       WHERE w.idempotency_key = 'cloud-home-repair-plan:' || p.id
+                         AND w.state IN ('queued','in_progress')) AS live
+         FROM compute_cloud_volume_repair_plans p
+        WHERE p.volume_id=$1 AND p.state IN ('queued','running')
+        FOR UPDATE OF p`,
       [volume_id],
     );
-    if (active.length) {
+    for (const row of open.filter((r) => !r.live)) {
+      await settleStrandedPlan(client, `${row.id}`, volume_id);
+    }
+    const live = open.find((r) => r.live);
+    if (live) {
       throw new RepairRefused(
-        "refused: a plan for this volume is already in progress",
+        `${live.actor_account_id}` === actor_account_id
+          ? `refused: your plan ${live.id} for this volume is still in progress; poll it`
+          : "refused: a plan for this volume is already in progress",
         "in-progress",
       );
     }
@@ -509,9 +522,43 @@ export async function getCloudVolumeRepairPlan(
 
 type Settled = RepairPlanResult | { outcome: "refused"; error: string };
 
+const INTERRUPTED = "the dry run was interrupted; request a new plan";
+
+/** A plan whose work ended without settling it: settled as interrupted
+ * (in the caller's transaction), with its audit row. */
+async function settleStrandedPlan(
+  db: { query: (sql: string, params?: any[]) => Promise<any> },
+  plan_id: string,
+  volume_id: string,
+): Promise<void> {
+  const { rowCount } = await db.query(
+    `UPDATE compute_cloud_volume_repair_plans
+        SET state='done', outcome='error', error=$2, finished_at=NOW(),
+            expires=NOW()
+      WHERE id=$1 AND state <> 'done'`,
+    [plan_id, INTERRUPTED],
+  );
+  if (!rowCount) return;
+  await recordCloudVolumeEvent(
+    {
+      volume_id,
+      action: "cloud_home_repair_plan_done",
+      status: "failure",
+      actor_kind: "worker",
+      idempotency_key: `cloud-home-repair-plan-done:${plan_id}`,
+      details: { plan_id, outcome: "error", interrupted: true },
+    },
+    db as any,
+  );
+}
+
 /** Record a plan's result: under the current work lease (a reclaimed
  * attempt commits nothing), once. Returns whether it was recorded. */
-async function finishPlan(plan_id: string, result: Settled): Promise<boolean> {
+async function finishPlan(
+  plan_id: string,
+  result: Settled,
+  current?: { row: PlanRow; bay: string },
+): Promise<boolean> {
   const plan = result as RepairPlanResult;
   const params = [
     plan_id,
@@ -527,6 +574,28 @@ async function finishPlan(plan_id: string, result: Settled): Promise<boolean> {
     REPAIR_PLAN_TTL_MS,
     plan.verify ?? null,
   ];
+  // (a result other than a refusal or an error is recorded only while the
+  //  volume is still as planned: checked in the same statement)
+  let stillAsPlanned = "";
+  if (current && result.outcome !== "refused" && result.outcome !== "error") {
+    const n = params.length;
+    params.push(
+      current.row.volume_id,
+      current.bay,
+      current.row.vm_id,
+      current.row.repair_revision,
+      current.row.instance_generation,
+      current.row.repair_episode_id,
+    );
+    stillAsPlanned = ` AND EXISTS (
+      SELECT 1 FROM compute_cloud_volumes v
+       WHERE v.id=$${n + 1} AND ${PLANNABLE_SQL.replaceAll("$2", `$${n + 2}`)}
+         AND v.vm_id=$${n + 3} AND v.repair_revision=$${n + 4}
+         AND v.repair_episode_id=$${n + 6}
+         AND EXISTS (SELECT 1 FROM compute_vms vm2
+                      WHERE vm2.id=v.vm_id
+                        AND vm2.instance_generation IS NOT DISTINCT FROM $${n + 5}::bigint))`;
+  }
   const lease = computeWorkLeaseSql(params.length + 1);
   const { rowCount } = await getPool().query(
     `${lease.cte} UPDATE compute_cloud_volume_repair_plans
@@ -534,7 +603,7 @@ async function finishPlan(plan_id: string, result: Settled): Promise<boolean> {
             chosen=$5::jsonb, candidates=$6::jsonb, would_set=$7::jsonb,
             error=$8, finished_at=NOW(), verify=$10,
             expires=NOW() + ($9::bigint * interval '1 millisecond')
-      WHERE id=$1 AND state <> 'done'${lease.clause}`,
+      WHERE id=$1 AND state <> 'done'${stillAsPlanned}${lease.clause}`,
     [...params, ...lease.values],
   );
   return !!rowCount;
@@ -617,8 +686,16 @@ export async function runCloudVolumeRepairWork(
     if (typeof plan_id !== "string" || !isValidUUID(plan_id)) return;
     await runCloudVolumeRepairPlan(plan_id, row.resource_id, overrides);
   } catch (err) {
-    // (a lost lease, or the database: logged; the plan is settled by the
-    //  work's next attempt, or stays for the admin to see)
+    // (anything else: the plan is settled as an error under this attempt's
+    //  lease if it can be; else the next request for the volume settles it,
+    //  as its work is over)
+    const plan_id = row.payload?.plan_id;
+    if (typeof plan_id === "string" && isValidUUID(plan_id)) {
+      await finishPlan(plan_id, {
+        outcome: "error",
+        error: "the dry run failed",
+      }).catch(() => {});
+    }
     logger.warn("cloud /home repair work failed", {
       vm_id: row.resource_id,
       action: row.action,
@@ -649,7 +726,14 @@ export async function runCloudVolumeRepairPlan(
   if (!plan || plan.state === "done") return;
   const settle = async (result: Settled) => {
     try {
-      if (await finishPlan(plan_id, result)) await auditDone(plan, result);
+      if (await finishPlan(plan_id, result, { row: plan, bay })) {
+        await auditDone(plan, result);
+      } else if (result.outcome !== "refused" && result.outcome !== "error") {
+        // (the volume changed between the check and the record)
+        if (await finishPlan(plan_id, { outcome: "refused", error: CHANGED })) {
+          await auditDone(plan, { outcome: "refused", error: CHANGED });
+        }
+      }
     } catch (err) {
       // (this attempt was replaced: it records nothing; its successor
       //  settles the plan)
@@ -667,10 +751,7 @@ export async function runCloudVolumeRepairPlan(
   if (plan.state === "running") {
     // (an earlier attempt started it and was replaced, e.g. a crash: never
     //  run twice; settled under this attempt's lease)
-    return await settle({
-      outcome: "error",
-      error: "the dry run was interrupted; request a new plan",
-    });
+    return await settle({ outcome: "error", error: INTERRUPTED });
   }
   // (claimed under the work lease: a reclaimed attempt can't start it)
   const lease = computeWorkLeaseSql(2);

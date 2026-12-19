@@ -283,7 +283,7 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
   test("refused: not held, being deleted, a retention run, another bay's, detached, another plan in progress", async () => {
     const v = await volume();
     await request(v);
-    await expect(request(v)).rejects.toThrow(/already in progress/);
+    await expect(request(v)).rejects.toThrow(/still in progress/);
     const unheld = await volume();
     await pool.query(
       "UPDATE compute_cloud_volumes SET repair_required_at=NULL, repair_episode_id=NULL WHERE id=$1",
@@ -552,6 +552,65 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
       [v.vm_id],
     );
     expect(rows).toEqual([{ state: "ready", error: null }]);
+    // the plan couldn't be recorded: it is left running while its work is
+    // live, and refused as in progress (to its admin, with its id)
+    expect(await plan(plan_id)).toMatchObject({ state: "running" });
+    await expect(request(v)).rejects.toThrow(
+      new RegExp(`your plan ${plan_id} for this volume is still in progress`),
+    );
+    // its work ends (the worker marks it done): the next request settles it
+    // as interrupted, audited, and plans again
+    await pool.query(
+      "UPDATE compute_resource_work SET state='done' WHERE idempotency_key=$1",
+      [`cloud-home-repair-plan:${plan_id}`],
+    );
+    const next = await request(v);
+    expect(next).not.toBe(plan_id);
+    expect(await plan(plan_id)).toMatchObject({
+      state: "done",
+      outcome: "error",
+      error: expect.stringMatching(/interrupted/),
+    });
+    const { rows: audits } = await pool.query(
+      "SELECT details FROM compute_resource_events WHERE resource_id=$1 AND action='cloud_home_repair_plan_done'",
+      [v.id],
+    );
+    expect(audits).toEqual([
+      {
+        details: expect.objectContaining({
+          plan_id,
+          outcome: "error",
+          interrupted: true,
+        }),
+      },
+    ]);
+  });
+
+  test("a plan whose work is gone (never queued, or deleted) is settled by the next request", async () => {
+    const v = await volume();
+    const plan_id = await request(v);
+    await pool.query(
+      "DELETE FROM compute_resource_work WHERE idempotency_key=$1",
+      [`cloud-home-repair-plan:${plan_id}`],
+    );
+    await request(v);
+    expect(await plan(plan_id)).toMatchObject({
+      state: "done",
+      outcome: "error",
+    });
+  });
+
+  test("another admin's live plan: in progress, without its id", async () => {
+    const v = await volume();
+    await request(v);
+    await expect(
+      requestCloudVolumeRepairPlan({
+        actor_account_id: randomUUID(),
+        volume_id: v.id,
+      }),
+    ).rejects.toThrow(
+      /^refused: a plan for this volume is already in progress$/,
+    );
   });
 
   test("through the worker's real dispatch: repair work runs before the VM checks, and its failures never mark the VM failed", async () => {

@@ -6627,11 +6627,17 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
       "SELECT COUNT(*)::INT AS n FROM hub_api_forwarded_calls WHERE name=$1 AND source_bay_id=$2",
       [name, SEED],
     );
-  const settleOpenPlans = () =>
-    sql(
-      ATTACHED,
-      "UPDATE compute_cloud_volume_repair_plans SET state='done', outcome='error' WHERE volume_id=$1 AND state <> 'done' RETURNING id",
-      [volume_id],
+  /** every plan of the volume finished (the attached bay's worker runs
+   * them; a plan whose work ended unsettled is settled by the next request) */
+  const plansFinished = () =>
+    eventually(
+      async () =>
+        (await count(
+          ATTACHED,
+          "SELECT COUNT(*)::INT AS n FROM compute_resource_work WHERE resource_id=$1 AND action='cloud_home_repair_plan' AND state IN ('queued','in_progress')",
+          [vm_id],
+        )) === 0 || undefined,
+      { timeoutMs: 120_000, intervalMs: 2_000, what: "the plans' work to end" },
     );
 
   before(async () => {
@@ -6833,12 +6839,7 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
   });
 
   it("a forwarded call repeated with the same call id (a lost reply) runs once: one plan, one work row, one request audit", async () => {
-    await settleOpenPlans();
-    await sql(
-      ATTACHED,
-      "UPDATE compute_resource_work SET state='done' WHERE resource_id=$1",
-      [vm_id],
-    );
+    await plansFinished();
     const plansBefore = await plans(ATTACHED);
     const worksBefore = await works(ATTACHED);
     const auditsBefore = await requestAudits(ATTACHED);
@@ -6878,27 +6879,25 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
     assert.equal(results.result.plan_id, latest.id);
   });
 
-  it("with the owning bay unreachable: the outcome is unknown, and nothing runs where the call arrived", async () => {
-    await settleOpenPlans();
-    await sql(
-      ATTACHED,
-      "UPDATE compute_resource_work SET state='done' WHERE resource_id=$1",
-      [vm_id],
-    );
+  it("with the owning bay unreachable: the outcome is unknown, nothing runs where the call arrived, and after it resumes there is no plan or exactly one", async () => {
+    await plansFinished();
+    const plansBefore = await plans(ATTACHED);
+    const worksBefore = await works(ATTACHED);
+    const auditsBefore = await requestAudits(ATTACHED);
     cluster.signal(ATTACHED, "SIGSTOP");
     let error;
     try {
       await admin.call("compute.planCloudVolumeRepair", {
         bay_id: ATTACHED,
         volume_id,
-        timeout: 35_000,
+        timeout: 45_000,
       });
     } catch (err) {
       error = err;
     } finally {
       cluster.signal(ATTACHED, "SIGCONT");
     }
-    assert.ok(error, "the call must not succeed while its bay is frozen");
+    assert.equal(error?.code, "OUTCOME_UNKNOWN", `${error}`);
     // never run on the seed instead
     assert.equal(await plans(SEED), 0);
     assert.equal(
@@ -6909,18 +6908,26 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
       ),
       0,
     );
+    // after the bay resumes, the call it may still receive runs once at
+    // most (its call id): no plan, or exactly one with one work row and one
+    // request audit
+    const snapshot = async () => ({
+      plans: (await plans(ATTACHED)) - plansBefore,
+      works: (await works(ATTACHED)) - worksBefore,
+      audits: (await requestAudits(ATTACHED)) - auditsBefore,
+    });
+    await sleep(20_000);
+    const first = await snapshot();
+    await sleep(10_000);
+    const settled = await snapshot();
+    assert.deepEqual(settled, first, "the result is settled");
+    assert.ok([0, 1].includes(settled.plans), JSON.stringify(settled));
+    assert.equal(settled.works, settled.plans);
+    assert.equal(settled.audits, settled.plans);
   });
 
   it("refuses a volume that is being deleted: no plan", async () => {
-    await eventually(async () => (await plans(ATTACHED)) >= 0, {
-      what: "the attached bay back",
-    });
-    await settleOpenPlans();
-    await sql(
-      ATTACHED,
-      "UPDATE compute_resource_work SET state='done' WHERE resource_id=$1",
-      [vm_id],
-    );
+    await plansFinished();
     await sql(
       ATTACHED,
       "UPDATE compute_cloud_volumes SET delete_requested_at=NOW() WHERE id=$1",
