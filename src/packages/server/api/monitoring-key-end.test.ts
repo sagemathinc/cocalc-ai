@@ -190,4 +190,18 @@ describe("the end of a host monitoring key", () => {
       ),
     ).toBe(true);
   });
+
+  it("never throws after a commit, even when the queue can't be read", async () => {
+    poolQueryMock = jest.fn(async () => {
+      throw new Error("database unavailable");
+    });
+    await expect(flushApiKeyDirectoryCleanups(["key-mon"])).resolves.toEqual({
+      done: 0,
+      failed: 1,
+    });
+    await expect(flushApiKeyDirectoryCleanups()).resolves.toEqual({
+      done: 0,
+      failed: 0,
+    });
+  });
 });

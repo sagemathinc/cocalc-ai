@@ -98,13 +98,31 @@ export async function recordHostMonitoringKeyEnds(
 export async function flushApiKeyDirectoryCleanups(
   key_ids?: string[],
 ): Promise<{ done: number; failed: number }> {
+  // (runs after a commit: it never throws, so a caller whose change is
+  //  already committed doesn't report a failure; the queue keeps the work)
+  try {
+    return await flushQueued(key_ids);
+  } catch (err) {
+    log.warn("API key directory cleanup deferred", { err: `${err}` });
+    return { done: 0, failed: key_ids?.length ?? 0 };
+  }
+}
+
+/** A queued removal failing this many times is logged as an error, for ops
+ * (a leftover entry only locates a key: it grants nothing without the home
+ * row). */
+export const DIRECTORY_CLEANUP_ALERT_ATTEMPTS = 10;
+
+async function flushQueued(
+  key_ids?: string[],
+): Promise<{ done: number; failed: number }> {
   if (key_ids != null && key_ids.length === 0) return { done: 0, failed: 0 };
   const pool = getPool();
   const { rows } = await pool.query(
     key_ids == null
-      ? `SELECT key_id, account_id, home_bay_id FROM api_key_directory_cleanups
+      ? `SELECT key_id, account_id, home_bay_id, attempts FROM api_key_directory_cleanups
           ORDER BY created LIMIT 100`
-      : `SELECT key_id, account_id, home_bay_id FROM api_key_directory_cleanups
+      : `SELECT key_id, account_id, home_bay_id, attempts FROM api_key_directory_cleanups
           WHERE key_id = ANY($1::TEXT[])`,
     key_ids == null ? [] : [key_ids],
   );
@@ -136,6 +154,12 @@ export async function flushApiKeyDirectoryCleanups(
           [row.key_id, `${err}`.slice(0, 500)],
         )
         .catch(() => {});
+      if (Number(row.attempts ?? 0) + 1 >= DIRECTORY_CLEANUP_ALERT_ATTEMPTS) {
+        log.error("API key directory cleanup keeps failing", {
+          key_id: row.key_id,
+          attempts: Number(row.attempts ?? 0) + 1,
+        });
+      }
     }
   }
   return { done, failed };
