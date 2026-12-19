@@ -44,7 +44,7 @@ Table({
     outcome: {
       type: "string",
       pg_type: "VARCHAR(32)",
-      desc: "When done: ok, nothing-to-repair, ambiguous, verify-failed, refused or error.",
+      desc: "When done: ok, nothing-to-repair, unverified (verified other than against the saved copy's own index list), ambiguous, verify-failed, refused or error.",
     },
     repair_revision: {
       type: "integer",

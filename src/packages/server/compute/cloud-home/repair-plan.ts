@@ -72,9 +72,20 @@ const ERROR_MAX_CHARS = 300;
 export const APPLY_UNAVAILABLE =
   "apply-unavailable: applying a repair plan isn't available yet (it needs sb-cloud's conditional --expect-head); review the plan and repair by hand per the runbook";
 
+/** Whether sb-cloud verified against the saved copy's own index list
+ * (`index_source: "list"`). A verifier that reads every index file in the
+ * store can pass a snapshot a cold pull can't restore (an index file the
+ * list omits but the store still holds), so anything else, including no
+ * field at all (builds without filtered verification), is "unverified":
+ * never "nothing-to-repair", never a usable choice. */
+function listVerified(json: any): boolean {
+  return json?.index_source === "list";
+}
+
 export type RepairPlanOutcome =
   | "ok"
   | "nothing-to-repair"
+  | "unverified"
   | "ambiguous"
   | "verify-failed"
   | "refused"
@@ -223,9 +234,12 @@ export function classifyRepairHeadPlan(result: {
       return { ...plan, outcome: "error", error: MALFORMED };
     }
     if (json.chosen == null && json.would_set == null) {
-      return head_found.state === "ok"
+      if (head_found.state !== "ok") {
+        return { ...plan, outcome: "error", error: MALFORMED };
+      }
+      return listVerified(json)
         ? { ...plan, outcome: "nothing-to-repair" }
-        : { ...plan, outcome: "error", error: MALFORMED };
+        : { ...plan, outcome: "unverified" };
     }
     // (a HEAD that verifies is never replaced in a dry run without
     //  --snapshot, which a plan never passes)
@@ -247,7 +261,9 @@ export function classifyRepairHeadPlan(result: {
     }
     return {
       ...plan,
-      outcome: "ok",
+      // (a choice verified other than against the saved copy's own index
+      //  list proves nothing: see listVerified)
+      outcome: listVerified(json) ? "ok" : "unverified",
       chosen,
       would_set: { snapshot_id, generation },
     };

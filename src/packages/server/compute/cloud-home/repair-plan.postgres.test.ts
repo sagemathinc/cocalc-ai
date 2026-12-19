@@ -127,6 +127,7 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
   const A_TIME = 1766000000;
   const GOOD = {
     verify: "full",
+    index_source: "list",
     head_found: { state: "missing" },
     head_validator: "absent",
     rejected: [],
