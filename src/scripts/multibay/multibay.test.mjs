@@ -6824,6 +6824,15 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
       [vm_id],
     );
     assert.notEqual(vm.state, "failed");
+    // (the repair work recorded no failure on the VM)
+    assert.equal(
+      await count(
+        ATTACHED,
+        "SELECT COUNT(*)::INT AS n FROM compute_resource_events WHERE resource_id=$1 AND action='cloud_home_repair_plan' AND (status='failure' OR new_state='failed')",
+        [vm_id],
+      ),
+      0,
+    );
     // (no other work ran for the VM: the repair alone is what's tested)
     assert.equal(
       await count(
