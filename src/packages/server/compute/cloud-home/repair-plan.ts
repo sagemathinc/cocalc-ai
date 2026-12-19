@@ -82,6 +82,17 @@ function listVerified(json: any): boolean {
   return json?.index_source === "list";
 }
 
+/** An "unverified" plan: what it found, as diagnostics only. It keeps no
+ * input an apply could use: no HEAD to write (would_set) and no HEAD
+ * validator to bind one to. */
+function unverified(
+  plan: Partial<RepairPlanResult>,
+  found: Pick<RepairPlanResult, "chosen" | "candidates">,
+): RepairPlanResult {
+  const { head_validator: _validator, would_set: _set, ...rest } = plan;
+  return { ...rest, ...found, outcome: "unverified" };
+}
+
 export type RepairPlanOutcome =
   | "ok"
   | "nothing-to-repair"
@@ -239,7 +250,7 @@ export function classifyRepairHeadPlan(result: {
       }
       return listVerified(json)
         ? { ...plan, outcome: "nothing-to-repair" }
-        : { ...plan, outcome: "unverified" };
+        : unverified(plan, {});
     }
     // (a HEAD that verifies is never replaced in a dry run without
     //  --snapshot, which a plan never passes)
@@ -263,7 +274,7 @@ export function classifyRepairHeadPlan(result: {
     //  list proves nothing: see listVerified. Shown, but with no HEAD to
     //  write, so it can't be used as one)
     if (!listVerified(json)) {
-      return { ...plan, outcome: "unverified", chosen };
+      return unverified(plan, { chosen });
     }
     return {
       ...plan,
@@ -284,11 +295,10 @@ export function classifyRepairHeadPlan(result: {
     }
     // (candidates that passed only a verifier reading every index file in
     //  the store are no real choices either: shown, as unverified)
-    return {
-      ...plan,
-      outcome: listVerified(json) ? "ambiguous" : "unverified",
-      candidates: [chosen, ...(others as RepairCandidate[])],
-    };
+    const candidates = [chosen, ...(others as RepairCandidate[])];
+    return listVerified(json)
+      ? { ...plan, outcome: "ambiguous", candidates }
+      : unverified(plan, { candidates });
   }
   if (
     result.exit_code === 1 &&

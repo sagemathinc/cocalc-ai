@@ -176,7 +176,9 @@ describe("the dry run of a HEAD repair", () => {
   ])(
     "a chosen snapshot, %s: unverified, never a usable choice",
     (_name, extra) => {
-      const plan = classifyRepairHeadPlan(run(0, planOut(extra)));
+      const plan = classifyRepairHeadPlan(
+        run(0, planOut({ head_validator: '"0x8DCE1"', ...extra })),
+      );
       expect(plan.outcome).toBe("unverified");
       // (what it found is still shown, but no HEAD to write)
       expect(plan.chosen).toEqual({
@@ -184,6 +186,8 @@ describe("the dry run of a HEAD repair", () => {
         time: "2025-12-17T19:33:20.000Z",
       });
       expect(plan).not.toHaveProperty("would_set");
+      // (nor the HEAD validator an apply would bind to)
+      expect(plan).not.toHaveProperty("head_validator");
     },
   );
 
@@ -224,6 +228,7 @@ describe("the dry run of a HEAD repair", () => {
           ambiguous: [cand(C, T + 10)],
           applied: false,
           error: "the newest snapshot is ambiguous",
+          head_validator: "absent",
           ...extra,
         }),
       ),

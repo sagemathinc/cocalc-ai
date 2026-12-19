@@ -284,6 +284,26 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
     });
   });
 
+  test("a dry run not verified against the saved copy's own index list: unverified, and nothing an apply could use is stored", async () => {
+    const v = await volume();
+    const plan_id = await request(v);
+    const { index_source: _list, ...unfiltered } = GOOD;
+    const { deps } = fakeDeps(unfiltered);
+    await runCloudVolumeRepairPlan(plan_id, v.vm_id!, deps);
+    const done = await plan(plan_id);
+    expect(done).toMatchObject({
+      state: "done",
+      outcome: "unverified",
+      chosen: { snapshot_id: A },
+    });
+    expect(done.would_set ?? null).toBeNull();
+    const { rows: stored } = await pool.query(
+      "SELECT head_validator, would_set FROM compute_cloud_volume_repair_plans WHERE id=$1",
+      [plan_id],
+    );
+    expect(stored).toEqual([{ head_validator: null, would_set: null }]);
+  });
+
   test("refused: not held, being deleted, a retention run, another bay's, detached, another plan in progress", async () => {
     const v = await volume();
     await request(v);
