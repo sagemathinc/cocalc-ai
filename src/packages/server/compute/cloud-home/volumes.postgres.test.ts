@@ -769,6 +769,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(row.restored_instance).toBe(i2(v));
     expect(row.repair_required_at).toBeNull();
     expect(row.error).toBeNull();
+    expect(row.last_push_error_at).toBeNull();
   });
 
   test("the final save's time budget is kept across attempts, per instance", async () => {
