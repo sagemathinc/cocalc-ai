@@ -1258,7 +1258,10 @@ export async function listExpiredStopsGivenUp(): Promise<
   const { rows } = await pool().query(
     `SELECT id, name, owner_account_id, state, instance_generation,
             metadata#>>'{system_end,at}' AS expiry_at,
-            metadata#>>'{billing,course_funding,binding,payer_account_id}' AS course_payer
+            -- (a COURSE binding: personal funding uses the same slot)
+            CASE WHEN metadata#>>'{billing,course_funding,binding,source,kind}'='course'
+              THEN metadata#>>'{billing,course_funding,binding,payer_account_id}'
+            END AS course_payer
        FROM compute_vms c
       WHERE deleted_at IS NULL AND desired_state <> 'deleted'
         -- (still expired: an extension or a start clears system_end, but

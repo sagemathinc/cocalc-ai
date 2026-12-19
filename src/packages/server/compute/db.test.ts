@@ -1179,6 +1179,33 @@ describe("compute VM durable state", () => {
     expect(row.metadata.system_end).toBeUndefined();
   });
 
+  it("a give-up names a course payer only for a course binding (personal funding uses the same slot)", async () => {
+    const payer = randomUUID();
+    const ids: Record<string, string> = {};
+    for (const kind of ["course", "personal"]) {
+      const vm = await insertComputeVm(
+        vmInput({ expires_at: new Date(Date.now() - 60_000) }),
+      );
+      ids[kind] = vm.id;
+      await getPool().query(
+        `UPDATE compute_vms SET state='running', desired_state='stopped',
+           metadata=jsonb_build_object(
+             'system_end', jsonb_build_object('reason','lease_expired',
+               'at','2026-12-18T00:00:00.000Z','retries',${LEASE_EXPIRED_STOP_RETRY_LIMIT}),
+             'billing', jsonb_build_object('course_funding', jsonb_build_object(
+               'binding', jsonb_build_object('payer_account_id', $2::text,
+                 'source', jsonb_build_object('kind', $3::text)))))
+          WHERE id=$1`,
+        [vm.id, payer, kind],
+      );
+    }
+    const listed = await listExpiredStopsGivenUp();
+    const payerOf = (id: string) =>
+      listed.find((r) => r.id === id)?.course_payer;
+    expect(payerOf(ids.course)).toBe(payer);
+    expect(payerOf(ids.personal)).toBeNull();
+  });
+
   it("a give-up is listed and acknowledged only for the expiry it is about", async () => {
     const vm = await insertComputeVm(
       vmInput({ expires_at: new Date(Date.now() - 60_000) }),
