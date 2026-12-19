@@ -36,7 +36,8 @@
 // - A failed send (or a site with no admin to send to, so the owner is told
 //   to contact support) is retried with backoff (up to an hour); the oldest
 //   failing alerts can't starve the others (least-tried first).
-// - The text is fixed: volume and VM ids only.
+// - The text is fixed: the volume, VM and owning bay ids only (the bay and
+//   the volume id are a repair's address).
 
 import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
@@ -81,9 +82,12 @@ export function repairAlertBody(alert: {
   kind: RepairAlertKind;
   volume_id: string;
   vm_id: string | null;
+  /** the volume's owning bay, from its locked row: the address of a repair
+   * ({bay_id, volume_id}) */
+  bay_id: string;
 }): string {
   return [
-    `Saving of cloud /home volume ${alert.volume_id} (VM ${alert.vm_id ?? "none"}) is held because the saved copy (HEAD) needs repair.`,
+    `Saving of cloud /home volume ${alert.volume_id} (VM ${alert.vm_id ?? "none"}, bay ${alert.bay_id}) is held because the saved copy (HEAD) needs repair.`,
     alert.kind === "age24h" ? "The hold is over 24 hours old." : "",
     "A save never clears this; see the runbook (managed VM cloud /home: repair of a saved copy).",
   ]
@@ -165,7 +169,7 @@ type Outcome = { delivered: number } | "superseded" | "failed";
  * then the volume's; nothing locks them the other way round.) */
 async function deliverLocked(db: Db, alert: Alert): Promise<Outcome> {
   const { rows: held } = await db.query(
-    `SELECT 1 FROM compute_cloud_volumes
+    `SELECT owning_bay_id FROM compute_cloud_volumes
       WHERE id=$1 AND repair_required_at IS NOT NULL AND repair_episode_id=$2
       FOR SHARE`,
     [alert.volume_id, alert.episode_id],
@@ -185,7 +189,7 @@ async function deliverLocked(db: Db, alert: Alert): Promise<Outcome> {
   try {
     message_id = await adminAlert({
       subject: repairAlertSubject(alert),
-      body: repairAlertBody(alert),
+      body: repairAlertBody({ ...alert, bay_id: `${held[0].owning_bay_id}` }),
       errorOnFail: true,
       dedupBySubject: true,
       client: db,

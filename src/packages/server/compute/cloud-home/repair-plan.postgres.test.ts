@@ -52,6 +52,7 @@ jest.mock("./hub-run", () => {
 import { SCHEMA } from "@cocalc/util/schema";
 import { syncSchema } from "@cocalc/database/postgres/schema";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { runWithComputeWorkLease } from "../work-lease";
 import {
   ensureCloudVolume,
   recordCloudVolumeInitialized,
@@ -99,10 +100,10 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
   async function volume() {
     const vm_id = randomUUID();
     await pool.query(
-      `INSERT INTO compute_vms(id, owner_account_id, state, desired_state, metadata,
-         instance_generation, created_at, updated_at)
-       VALUES ($1, $2, 'ready', 'running', '{"cloud_home": true}', 3, NOW(), NOW())`,
-      [vm_id, randomUUID()],
+      `INSERT INTO compute_vms(id, owner_account_id, owning_bay_id, state, desired_state,
+         metadata, instance_generation, created_at, updated_at)
+       VALUES ($1, $2, $3, 'ready', 'running', '{"cloud_home": true}', 3, NOW(), NOW())`,
+      [vm_id, randomUUID(), getConfiguredBayId()],
     );
     const v = await ensureCloudVolume({
       vm_id,
@@ -274,6 +275,75 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
     expect(await getCloudVolumeRepairPlan(plan_id)).toMatchObject({
       state: "done",
       outcome: "refused",
+    });
+  });
+
+  test("stale work never runs sb-cloud: re-marked, a new VM instance, detached, deleted, or another bay's", async () => {
+    const changes: Array<(v: any) => Promise<unknown>> = [
+      (v) =>
+        recordCloudVolumeRepairRequired(v.id, "HEAD needs repair", {
+          push: false,
+        }),
+      (v) =>
+        pool.query(
+          "UPDATE compute_vms SET instance_generation=instance_generation+1 WHERE id=$1",
+          [v.vm_id],
+        ),
+      (v) =>
+        pool.query("UPDATE compute_cloud_volumes SET vm_id=NULL WHERE id=$1", [
+          v.id,
+        ]),
+      (v) =>
+        pool.query(
+          "UPDATE compute_cloud_volumes SET state='deleting' WHERE id=$1",
+          [v.id],
+        ),
+      (v) =>
+        pool.query(
+          "UPDATE compute_cloud_volumes SET owning_bay_id='bay-elsewhere' WHERE id=$1",
+          [v.id],
+        ),
+    ];
+    for (const change of changes) {
+      const v = await volume();
+      const plan_id = await requestCloudVolumeRepairPlan({
+        actor_account_id: ADMIN,
+        volume_id: v.id,
+      });
+      await change(v);
+      const { deps, calls } = fakeDeps({});
+      await runCloudVolumeRepairPlan(plan_id, deps);
+      expect(calls).toHaveLength(0);
+      expect(deps.mint).not.toHaveBeenCalled();
+      expect(await getCloudVolumeRepairPlan(plan_id)).toMatchObject({
+        state: "done",
+        outcome: "refused",
+      });
+    }
+  });
+
+  test("a reclaimed attempt can't start a plan", async () => {
+    const v = await volume();
+    const plan_id = await requestCloudVolumeRepairPlan({
+      actor_account_id: ADMIN,
+      volume_id: v.id,
+    });
+    const lease = { id: randomUUID(), worker_id: "w1", attempt: 1 };
+    await pool.query(
+      `INSERT INTO compute_resource_work(id, resource_id, action, idempotency_key,
+         state, locked_by, locked_at, attempt, created_at, updated_at)
+       VALUES ($1, $2, 'x', $3, 'in_progress', 'w2', NOW(), 2, NOW(), NOW())`,
+      [lease.id, v.vm_id, `lease-${lease.id}`],
+    );
+    const { deps, calls } = fakeDeps({});
+    await expect(
+      runWithComputeWorkLease(lease, () =>
+        runCloudVolumeRepairPlan(plan_id, deps),
+      ),
+    ).rejects.toThrow(/lease was lost/);
+    expect(calls).toHaveLength(0);
+    expect(await getCloudVolumeRepairPlan(plan_id)).toMatchObject({
+      state: "queued",
     });
   });
 

@@ -34,6 +34,12 @@ import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { isValidUUID } from "@cocalc/util/misc";
 import { enqueueComputeWork } from "../db";
+import {
+  ComputeWorkLeaseLostError,
+  computeWorkLeaseSql,
+  currentComputeWorkLease,
+  markCurrentComputeWorkLeaseLost,
+} from "../work-lease";
 import { recordCloudVolumeEvent } from "./audit";
 import { getCloudHomeConfig, type CloudHomeConfig } from "./config";
 import {
@@ -234,9 +240,26 @@ export function sbCloudRepairPlanEnv(opts: {
   };
 }
 
+/** codes of a refused plan request (fixed, no customer data) */
+export type RepairRefusalCode =
+  | "not-owned-here"
+  | "not-eligible"
+  | "in-progress"
+  | "invalid";
+
 export class RepairRefused extends Error {
   code = "refused";
+  constructor(
+    message: string,
+    public refusal: RepairRefusalCode = "not-eligible",
+  ) {
+    super(message);
+  }
 }
+
+/** The same answer for a volume that doesn't exist and one another bay
+ * owns: a refusal never tells whether a volume exists elsewhere. */
+export const NOT_OWNED_HERE = "refused: no such cloud volume on this bay";
 
 export class RepairApplyUnavailable extends Error {
   code = "apply-unavailable";
@@ -251,41 +274,62 @@ export function refuseCloudVolumeRepairApply(): never {
 }
 
 /** the WHERE of a volume a plan may run on (alias v): a ready home volume
- * with a live VM, owned here, not under a retention run */
+ * owned here, attached to a live VM also owned here, not under a
+ * retention run */
 const PLANNABLE_SQL = `v.role='home' AND v.state='ready' AND v.vm_id IS NOT NULL
   AND v.password_encrypted IS NOT NULL AND v.owning_bay_id=$2
   AND (v.retention_running_until IS NULL OR v.retention_running_until < NOW())
   AND EXISTS (SELECT 1 FROM compute_vms vm
-               WHERE vm.id=v.vm_id AND vm.deleted_at IS NULL)`;
+               WHERE vm.id=v.vm_id AND vm.deleted_at IS NULL
+                 AND vm.owning_bay_id=$2)`;
 
 /** On the bay that owns the volume: record the admin's plan request and
  * queue its dry run on the volume's VM. Returns the plan id. */
 export async function requestCloudVolumeRepairPlan({
   actor_account_id,
   volume_id,
+  edge_bay_id,
 }: {
   actor_account_id: string;
   volume_id: string;
+  /** the bay where the admin's request arrived (from the call's origin) */
+  edge_bay_id?: string;
 }): Promise<string> {
-  if (!isValidUUID(volume_id)) throw new RepairRefused("invalid volume id");
-  if (!isValidUUID(actor_account_id)) throw new RepairRefused("invalid actor");
+  if (!isValidUUID(volume_id)) {
+    throw new RepairRefused(NOT_OWNED_HERE, "not-owned-here");
+  }
+  if (!isValidUUID(actor_account_id)) {
+    throw new RepairRefused("invalid actor", "invalid");
+  }
   const bay = getConfiguredBayId();
   const plan_id = randomUUID();
   const client = await getPool().connect();
   let vm_id: string;
   try {
     await client.query("BEGIN");
+    // (the volume's row, locked: its owner and its VM's must be this bay)
+    const { rows: owned } = await client.query(
+      `SELECT 1 FROM compute_cloud_volumes v
+        WHERE v.id=$1 AND v.owning_bay_id=$2
+          AND (v.vm_id IS NULL OR EXISTS (
+                SELECT 1 FROM compute_vms vm
+                 WHERE vm.id=v.vm_id AND vm.owning_bay_id=$2))
+        FOR UPDATE OF v`,
+      [volume_id, bay],
+    );
+    if (!owned.length)
+      throw new RepairRefused(NOT_OWNED_HERE, "not-owned-here");
     const { rows } = await client.query(
       `SELECT v.id, v.vm_id, v.repair_revision, vm.instance_generation
          FROM compute_cloud_volumes v
          JOIN compute_vms vm ON vm.id = v.vm_id
-        WHERE v.id=$1 AND ${PLANNABLE_SQL}
-        FOR UPDATE OF v`,
+        WHERE v.id=$1 AND ${PLANNABLE_SQL}`,
       [volume_id, bay],
     );
     if (!rows[0]) {
       throw new RepairRefused(
-        "the volume isn't a ready home volume with a VM on this bay, or a retention run holds it",
+        "refused: the volume isn't a ready home volume attached to a VM, or a retention run holds it",
+        "not-eligible",
       );
     }
     const { rows: active } = await client.query(
@@ -295,7 +339,10 @@ export async function requestCloudVolumeRepairPlan({
       [volume_id, REPAIR_PLAN_STALE_MS],
     );
     if (active.length) {
-      throw new RepairRefused("a plan for this volume is already in progress");
+      throw new RepairRefused(
+        "refused: a plan for this volume is already in progress",
+        "in-progress",
+      );
     }
     vm_id = `${rows[0].vm_id}`;
     await client.query(
@@ -321,7 +368,7 @@ export async function requestCloudVolumeRepairPlan({
         actor_kind: "admin",
         actor_account_id,
         idempotency_key: `cloud-home-repair-plan-requested:${plan_id}`,
-        details: { plan_id, vm_id },
+        details: { plan_id, vm_id, edge_bay_id: edge_bay_id ?? bay },
       },
       client,
     );
@@ -348,15 +395,31 @@ export async function requestCloudVolumeRepairPlan({
   return plan_id;
 }
 
-/** The admin's view of a plan (allowlisted fields only), or undefined. */
-export async function getCloudVolumeRepairPlan(plan_id: string) {
+/** The admin's view of a plan (allowlisted fields only), or undefined:
+ * only on the bay that owns it, for its volume and the admin who asked for
+ * it. */
+export async function getCloudVolumeRepairPlan(
+  plan_id: string,
+  {
+    volume_id,
+    actor_account_id,
+  }: { volume_id?: string; actor_account_id?: string } = {},
+) {
   if (!isValidUUID(plan_id)) return undefined;
   const { rows } = await getPool().query(
     `SELECT id, volume_id, vm_id, owning_bay_id, state, outcome,
             repair_revision, head_found, head_validator, chosen, candidates,
             would_set, error, created, finished_at, expires
-       FROM compute_cloud_volume_repair_plans WHERE id=$1`,
-    [plan_id],
+       FROM compute_cloud_volume_repair_plans
+      WHERE id=$1 AND owning_bay_id=$2
+        AND ($3::uuid IS NULL OR volume_id=$3::uuid)
+        AND ($4::uuid IS NULL OR actor_account_id=$4::uuid)`,
+    [
+      plan_id,
+      getConfiguredBayId(),
+      volume_id ?? null,
+      actor_account_id ?? null,
+    ],
   );
   const row = rows[0];
   if (!row) return undefined;
@@ -445,19 +508,44 @@ export async function runCloudVolumeRepairPlan(
 ): Promise<void> {
   const deps = { ...defaultDeps, ...overrides };
   const bay = getConfiguredBayId();
+  // (claimed under the work lease: a reclaimed attempt can't start it)
+  const lease = computeWorkLeaseSql(2);
   const { rows } = await getPool().query(
-    `UPDATE compute_cloud_volume_repair_plans
+    `${lease.cte} UPDATE compute_cloud_volume_repair_plans
         SET state='running', started_at=NOW()
-      WHERE id=$1 AND state='queued' AND mode='plan'
-      RETURNING volume_id, vm_id, actor_account_id`,
-    [plan_id],
+      WHERE id=$1 AND state='queued' AND mode='plan'${lease.clause}
+      RETURNING volume_id, vm_id, actor_account_id, repair_revision,
+                instance_generation`,
+    [plan_id, ...lease.values],
   );
   const plan = rows[0];
-  if (!plan) return; // (done or running already: nothing to do)
+  if (!plan) {
+    if (currentComputeWorkLease()) {
+      const { rows: held } = await getPool().query(
+        `SELECT 1 FROM compute_resource_work
+          WHERE id=$1 AND state='in_progress' AND locked_by=$2 AND attempt=$3`,
+        lease.values,
+      );
+      if (!held.length) {
+        markCurrentComputeWorkLeaseLost();
+        throw new ComputeWorkLeaseLostError();
+      }
+    }
+    return; // (done or running already: nothing to do)
+  }
   const volume_id = `${plan.volume_id}`;
   let result: RepairPlanResult | { outcome: "refused"; error: string };
   try {
-    result = await dryRun(volume_id, `${plan.vm_id}`, bay, deps);
+    result = await dryRun(
+      {
+        volume_id,
+        vm_id: `${plan.vm_id}`,
+        repair_revision: plan.repair_revision,
+        instance_generation: plan.instance_generation,
+      },
+      bay,
+      deps,
+    );
   } catch (err) {
     logger.warn("cloud /home repair plan could not run", {
       plan_id,
@@ -491,11 +579,32 @@ export async function runCloudVolumeRepairPlan(
   }
 }
 
-async function stillPlannable(volume_id: string, bay: string) {
+/** The volume as the plan was requested for, still: plannable, attached
+ * to the same VM, at the same repair revision and VM instance generation
+ * (else the work is stale and sb-cloud never runs). */
+async function stillPlannable(
+  plan: {
+    volume_id: string;
+    vm_id: string;
+    repair_revision: number | string;
+    instance_generation: number | string | null;
+  },
+  bay: string,
+) {
   const { rows } = await getPool().query(
     `SELECT v.id, v.bucket, v.role, v.owning_bay_id FROM compute_cloud_volumes v
-      WHERE v.id=$1 AND ${PLANNABLE_SQL}`,
-    [volume_id, bay],
+      WHERE v.id=$1 AND ${PLANNABLE_SQL}
+        AND v.vm_id=$3 AND v.repair_revision=$4
+        AND EXISTS (SELECT 1 FROM compute_vms vm
+                     WHERE vm.id=v.vm_id
+                       AND vm.instance_generation IS NOT DISTINCT FROM $5::bigint)`,
+    [
+      plan.volume_id,
+      bay,
+      plan.vm_id,
+      plan.repair_revision,
+      plan.instance_generation,
+    ],
   );
   return rows[0] as
     | { id: string; bucket: string; role: "home"; owning_bay_id: string }
@@ -503,17 +612,22 @@ async function stillPlannable(volume_id: string, bay: string) {
 }
 
 async function dryRun(
-  volume_id: string,
-  vm_id: string,
+  plan: {
+    volume_id: string;
+    vm_id: string;
+    repair_revision: number | string;
+    instance_generation: number | string | null;
+  },
   bay: string,
   deps: RepairPlanDeps,
 ): Promise<RepairPlanResult | { outcome: "refused"; error: string }> {
-  const volume = await stillPlannable(volume_id, bay);
+  const { volume_id, vm_id } = plan;
+  const volume = await stillPlannable(plan, bay);
   if (!volume) {
     return {
       outcome: "refused",
       error:
-        "the volume is no longer a ready home volume with a VM, or a retention run holds it",
+        "the volume changed since the plan was requested (moved, detached, deleted, held again, a new VM instance, or a retention run): request a new plan",
     };
   }
   const config = await deps.config();

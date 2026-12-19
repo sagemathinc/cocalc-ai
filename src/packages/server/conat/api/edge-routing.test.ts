@@ -19,6 +19,10 @@ const runForwardedCallOnce = jest.fn(async ({ call_id, run }) => {
 
 jest.mock("@cocalc/server/bay-config", () => ({
   getConfiguredBayId: () => "bay-0",
+  getConfiguredClusterBayCatalog: () => [
+    { bay_id: "bay-0", label: "bay-0", region: null },
+    { bay_id: "bay-1", label: "bay-1", region: null },
+  ],
 }));
 jest.mock("@cocalc/server/inter-bay/directory", () => ({
   resolveProjectBay,
@@ -58,6 +62,8 @@ jest.mock("@cocalc/server/projects/collaborators", () => ({
 }));
 
 import {
+  CLOUD_VOLUME_ROUTE_REFUSED,
+  currentHubCallOrigin,
   executeHubApiCall,
   handleForwardedHubApiCall,
   registerHubApiLocalExecutor,
@@ -847,5 +853,89 @@ describe("a call on several projects", () => {
     await executeHubApiCall(call);
     expect(forward).not.toHaveBeenCalled();
     expect(local).toHaveBeenCalledWith(call);
+  });
+});
+
+describe("a cloud volume call: addressed explicitly by its bay", () => {
+  const VOLUME = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+  const call = (opts: any) => ({
+    name: "compute.planCloudVolumeRepair",
+    args: [opts],
+    account_id: ACCOUNT,
+    auth_session_hash: "session",
+  });
+
+  it("is refused without a well-formed address of a bay of this cluster: never run here, never forwarded", async () => {
+    for (const opts of [
+      {},
+      { volume_id: VOLUME },
+      { bay_id: "bay-0" },
+      { bay_id: "bay-0", volume_id: "nope" },
+      { bay_id: "bay-9", volume_id: VOLUME },
+      { bay_id: "Bay-0", volume_id: VOLUME },
+    ]) {
+      await expect(executeHubApiCall(call(opts))).rejects.toThrow(
+        CLOUD_VOLUME_ROUTE_REFUSED,
+      );
+    }
+    expect(local).not.toHaveBeenCalled();
+    expect(forward).not.toHaveBeenCalled();
+    expect(resolveProjectBay).not.toHaveBeenCalled();
+  });
+
+  it("runs here for this bay, with this bay as its origin", async () => {
+    let origin: any;
+    local.mockImplementationOnce(async (c) => {
+      origin = currentHubCallOrigin();
+      return { ranHere: c.name };
+    });
+    await executeHubApiCall(call({ bay_id: "bay-0", volume_id: VOLUME }));
+    expect(local).toHaveBeenCalledTimes(1);
+    expect(forward).not.toHaveBeenCalled();
+    expect(origin).toMatchObject({ edge_bay_id: "bay-0" });
+  });
+
+  it("is forwarded once to the bay it names", async () => {
+    forward.mockResolvedValue({ ok: true, result: { done: true } });
+    expect(
+      await executeHubApiCall(call({ bay_id: "bay-1", volume_id: VOLUME })),
+    ).toEqual({ done: true });
+    expect(createInterBayHubApiClient).toHaveBeenCalledWith(
+      expect.objectContaining({ bay_id: "bay-1" }),
+    );
+    expect(local).not.toHaveBeenCalled();
+  });
+
+  it("on the owning bay: runs with the forwarding bay as its origin (from the fabric, not the arguments)", async () => {
+    let origin: any;
+    local.mockImplementationOnce(async (c) => {
+      origin = currentHubCallOrigin();
+      return { ranHere: c.name };
+    });
+    const result = await handleForwardedHubApiCall({
+      ...call({ bay_id: "bay-0", volume_id: VOLUME, edge_bay_id: "forged" }),
+      source_bay_id: "bay-1",
+      call_id: "22222222-2222-4222-8222-222222222222",
+    });
+    expect(result).toMatchObject({ ok: true });
+    expect(origin).toEqual({
+      edge_bay_id: "bay-1",
+      call_id: "22222222-2222-4222-8222-222222222222",
+    });
+  });
+
+  it("on another bay than it names: never forwarded onward, never run", async () => {
+    const result = await handleForwardedHubApiCall({
+      ...call({ bay_id: "bay-1", volume_id: VOLUME }),
+      source_bay_id: "bay-1",
+    });
+    expect(result).toMatchObject({ ok: false, attrs: { code: 409 } });
+    const malformed = await handleForwardedHubApiCall({
+      ...call({ bay_id: "bay-0" }),
+      source_bay_id: "bay-1",
+    });
+    expect(malformed).toMatchObject({ ok: false });
+    expect(forward).not.toHaveBeenCalled();
+    expect(local).not.toHaveBeenCalled();
   });
 });

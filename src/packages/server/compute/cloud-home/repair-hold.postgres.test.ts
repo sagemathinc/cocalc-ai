@@ -610,6 +610,7 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
     expect(sent[0].subject).toContain(v.id);
     expect(sent[0].body).toContain(v.id);
     expect(sent[0].body).toContain(v.vm_id!);
+    expect(sent[0].body).toContain(`bay ${v.owning_bay_id}`);
     // a repeat mark in the same episode: nothing new
     await mark(v.id);
     expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 0 });
