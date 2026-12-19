@@ -24,7 +24,9 @@ export function getCodexPaymentSourceOptions(
       label: "Automatic",
       description: lite
         ? "Use the designated local ChatGPT subscription, then configured API keys."
-        : "Prefer your ChatGPT Plan, then project or account API keys, then your CoCalc Membership.",
+        : includedAvailable
+          ? "Prefer your ChatGPT Plan, then project or account API keys, then your CoCalc Membership."
+          : "Prefer your ChatGPT Plan, then project or account API keys.",
     },
     ...(lite
       ? paymentSource?.hasSiteApiKey
@@ -42,7 +44,7 @@ export function getCodexPaymentSourceOptions(
             label: "CoCalc Membership",
             description: includedAvailable
               ? "Use the Codex allowance provided by your CoCalc membership."
-              : "Membership-funded Codex usage is not currently available for this account.",
+              : "Not included with your membership. AI in CoCalc uses your own ChatGPT plan or OpenAI API key.",
             disabled: !includedAvailable,
           },
         ]),

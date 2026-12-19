@@ -226,7 +226,8 @@ function MembershipUsageMeters({
   if (!status) {
     return (
       <Text type="secondary">
-        CoCalc Membership usage is not available for this account.
+        AI usage is not included with your membership. Connect your own ChatGPT
+        plan or OpenAI API key above.
       </Text>
     );
   }

@@ -749,7 +749,7 @@ export function FirstRunOnboarding({
     }
     if (prompt && !codexAvailable) {
       setError(
-        "Codex access is not currently available for this account. Choose another project type or connect a ChatGPT plan in Account settings.",
+        "AI in CoCalc uses your own subscription or API key. Connect a ChatGPT plan or an OpenAI API key in AI settings, or choose another project type.",
       );
       return;
     }

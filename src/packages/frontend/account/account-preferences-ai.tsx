@@ -118,10 +118,12 @@ export function AccountPreferencesAI() {
         }
         mode="ai"
       />
-      <Panel header="AI usage">
+      <Panel header="Your AI subscription">
         <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
-          Current 5-hour and 7-day AI usage for your account. These limits apply
-          even when you use CoCalc&apos;s shared API access.
+          AI in CoCalc uses your own subscription or API key. Connect a ChatGPT
+          plan or an OpenAI API key below to use Codex. To use Claude Code,
+          connect your Claude Pro or Max subscription with &ldquo;Configure
+          Claude Code&rdquo; when you set up a Claude Code agent.
         </Typography.Paragraph>
         <AIUsageStatus variant="full" showHelp />
       </Panel>

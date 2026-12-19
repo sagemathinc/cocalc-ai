@@ -97,17 +97,30 @@ export function AIUsageHelpContent() {
   return (
     <>
       <Paragraph>
-        Your CoCalc membership determines the site-provided AI allowance shown
-        here. Usage resets automatically with the displayed windows.
+        AI in CoCalc uses your own subscription or API key: a ChatGPT plan or
+        OpenAI API key for Codex (connect it in{" "}
+        <A href="/settings/account/ai">AI settings</A>), and a Claude Pro or Max
+        subscription for Claude Code (connect it with &ldquo;Configure Claude
+        Code&rdquo; when you set up a Claude Code agent).
       </Paragraph>
       <Paragraph>
-        To use AI in CoCalc, sign up for a ChatGPT plan at{" "}
-        <A href="https://chatgpt.com/pricing">chatgpt.com/pricing</A>, then
-        connect it in <A href="/settings/account/ai">CoCalc AI settings</A>.
+        Usage limits shown here apply only if your membership includes AI usage;
+        they reset automatically with the displayed windows.
       </Paragraph>
     </>
   );
 }
+
+// True if the account's membership includes any AI usage (a positive limit in
+// some window). Otherwise AI runs only on the user's own subscription or key.
+export function hasIncludedAIUsage(
+  status?: AIUsageStatusResponse | null,
+): boolean {
+  return !!status?.windows?.some((w) => (w.limit ?? 0) > 0);
+}
+
+export const AI_BRING_YOUR_OWN_TEXT =
+  "AI in CoCalc uses your own subscription or API key.";
 
 export function AIUsageStatus({
   variant = "full",
@@ -157,6 +170,18 @@ export function AIUsageStatus({
   }
   if (loading || !status) {
     return <Text type="secondary">Loading usage…</Text>;
+  }
+
+  if (!hasIncludedAIUsage(status)) {
+    if (variant === "compact") {
+      return <Text type="secondary">Your own subscription</Text>;
+    }
+    return (
+      <Text type="secondary">
+        {AI_BRING_YOUR_OWN_TEXT}{" "}
+        <A href="/settings/account/ai">Open AI settings</A>
+      </Text>
+    );
   }
 
   const window5h = status.windows.find((w) => w.window === "5h");

@@ -57,7 +57,7 @@ describe("AIUsageWarning pill", () => {
     const dialog = await screen.findByRole("dialog");
     expect(dialog.textContent).toContain("AI usage nearing limit");
     expect(dialog.textContent).toContain(
-      "Higher CoCalc memberships include more AI usage.",
+      "connect your own ChatGPT plan or OpenAI API key",
     );
     expect(dialog.textContent).not.toContain("do not currently include");
 

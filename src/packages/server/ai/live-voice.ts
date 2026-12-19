@@ -293,8 +293,8 @@ async function eligibility(
       own_key_available,
       allowance: usage,
       reason: own
-        ? "Included live voice requires a paid membership. Select your own API key to continue."
-        : "Live voice requires a paid membership or your own OpenAI API key.",
+        ? "Live voice uses your own OpenAI API key. Select it to continue."
+        : "Live voice uses your own OpenAI API key. Add one in AI settings.",
     };
   }
   const site = await siteCredential();
@@ -311,7 +311,8 @@ async function eligibility(
       credential: undefined,
       own_key_available,
       allowance: usage,
-      reason: "Your included AI allowance is exhausted.",
+      reason:
+        "Your included AI allowance is exhausted. Select your own OpenAI API key to continue.",
     };
   }
   return { credential: site, own_key_available, allowance: usage };

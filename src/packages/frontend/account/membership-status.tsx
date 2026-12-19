@@ -36,6 +36,7 @@ import {
   ManagedEgressTopProjectsSummary,
 } from "@cocalc/frontend/purchases/managed-egress-history";
 import { capitalize, humanSize, round2 } from "@cocalc/util/misc";
+import { AI_BRING_YOUR_OWN_TIER_VALUE } from "@cocalc/util/membership-tier-presentation";
 import type {
   MembershipDetails,
   MembershipResolution,
@@ -174,6 +175,11 @@ function extractLimit(
     }
   }
   return undefined;
+}
+
+function formatIncludedAiLimit(limit: number | undefined): string {
+  if (limit == null) return "No limit";
+  return limit > 0 ? `${limit} units` : AI_BRING_YOUR_OWN_TIER_VALUE;
 }
 
 function formatFeatureTag(key: string, value: unknown): string | null {
@@ -1085,10 +1091,10 @@ export function MembershipStatusPanel({
             <Text strong>AI limits</Text>
             <Descriptions size="small" column={1} style={{ marginTop: "6px" }}>
               <Descriptions.Item label="5-hour window">
-                {limit5h != null ? `${limit5h} units` : "No limit"}
+                {formatIncludedAiLimit(limit5h)}
               </Descriptions.Item>
               <Descriptions.Item label="7-day window">
-                {limit7d != null ? `${limit7d} units` : "No limit"}
+                {formatIncludedAiLimit(limit7d)}
               </Descriptions.Item>
             </Descriptions>
             <div style={{ marginTop: "8px" }}>
