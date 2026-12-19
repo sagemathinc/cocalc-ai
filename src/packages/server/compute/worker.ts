@@ -204,6 +204,11 @@ import { sweepDeletedAccountCompute } from "./cloud-home/account-sweep";
 import { runCloudVolumeRetention } from "./cloud-home/retention";
 import { sweepCloudVolumeRepairAlerts } from "./cloud-home/repair-alerts";
 import {
+  REPAIR_APPLY_ACTION,
+  REPAIR_PLAN_ACTION,
+  runCloudVolumeRepairWork,
+} from "./cloud-home/repair-plan";
+import {
   refreshVmHomeBuckets,
   VMHOME_BUCKET_CHECK_INTERVAL_MS,
 } from "./cloud-home/buckets";
@@ -4684,6 +4689,12 @@ export async function handleComputeWork(row: ComputeWorkRow) {
         );
     }
   }
+  if (row.action === REPAIR_PLAN_ACTION || row.action === REPAIR_APPLY_ACTION) {
+    // (cloud /home repair work: about the VM's volume, not the VM: before
+    //  the VM checks below, which may skip it or run or stop the VM instead;
+    //  it never throws, so its failures never become the VM's state)
+    return await runCloudVolumeRepairWork(row);
+  }
   let vm = await getComputeVmById(row.resource_id);
   if (!isComputeVmV2(vm)) return;
   if (stopCleanupPending(vm) && STOP_CLEANUP_FIRST.has(row.action)) {
@@ -4795,6 +4806,189 @@ async function sweepStaleComputeVmSshIdentities(): Promise<void> {
   }
 }
 
+/** Run one claimed work item under its lease: the action, then the
+ * queue's record of it; a failure is the resource's (except repair work,
+ * which is about a volume, never its VM). */
+export async function processComputeWorkWithLease(
+  row: ComputeWorkRow,
+  workerId: string,
+): Promise<void> {
+  const startedAt = Date.now();
+  const heartbeat = setInterval(() => {
+    void heartbeatComputeWork({
+      id: row.id,
+      worker_id: workerId,
+      attempt: row.attempt,
+    })
+      .then((owned) => {
+        if (!owned) markCurrentComputeWorkLeaseLost();
+      })
+      .catch((err) => {
+        markCurrentComputeWorkLeaseLost();
+        logger.warn("managed compute work heartbeat failed", {
+          id: row.id,
+          resource_id: row.resource_id,
+          err,
+        });
+      });
+  }, 60_000);
+  heartbeat.unref();
+  try {
+    await handleComputeWork(row);
+    const finished = await finishComputeWork({
+      id: row.id,
+      worker_id: workerId,
+      attempt: row.attempt,
+      state: "done",
+    });
+    if (!finished) {
+      logger.warn("managed compute work completion lost its lease", {
+        id: row.id,
+        resource_id: row.resource_id,
+        action: row.action,
+      });
+      return;
+    }
+    markCurrentComputeWorkLeaseCompleted();
+    logger.info("managed compute work completed", {
+      id: row.id,
+      resource_kind: row.resource_kind,
+      resource_id: row.resource_id,
+      action: row.action,
+      outcome: "success",
+      duration_ms: Date.now() - startedAt,
+    });
+  } catch (err) {
+    const error = `${err}`.slice(0, 4000);
+    if (
+      row.action === REPAIR_PLAN_ACTION ||
+      row.action === REPAIR_APPLY_ACTION
+    ) {
+      // (repair work is about a volume: whatever failed, even the queue's own
+      //  record of it, never becomes the VM's state, error or events; the
+      //  work is ended as failed when it can be, else reclaimed later, and
+      //  its plan is settled by the next request for the volume)
+      logger.warn("cloud /home repair work not finished cleanly", {
+        id: row.id,
+        resource_id: row.resource_id,
+        action: row.action,
+        err,
+      });
+      await finishComputeWork({
+        id: row.id,
+        worker_id: workerId,
+        attempt: row.attempt,
+        state: "failed",
+        error,
+      }).catch(() => {});
+      return;
+    }
+    logger.warn("compute work failed", {
+      id: row.id,
+      resource_id: row.resource_id,
+      action: row.action,
+      outcome: "failure",
+      duration_ms: Date.now() - startedAt,
+      err,
+    });
+    if (err instanceof RetryableComputeWorkError) {
+      const vm =
+        row.resource_kind === "vm"
+          ? await getComputeVmById(row.resource_id)
+          : undefined;
+      if (vm) {
+        // (work that is not the VM's own lifecycle leaves its row alone)
+        if (err.failureState != null) {
+          await updateComputeVm(vm.id, {
+            state: err.failureState,
+            error: err.failureState === "provisioning" ? null : error,
+          });
+        }
+        await appendComputeEvent({
+          vm,
+          actor_kind: "worker",
+          action: row.action,
+          idempotency_key: row.idempotency_key,
+          old_state: vm.state,
+          new_state: err.failureState ?? vm.state,
+          status: "retrying",
+          details: {
+            error,
+            retry_at: err.retryAt.toISOString(),
+          },
+        });
+      }
+      // Keep the work lease active until every resource write is complete.
+      // updateComputeVm is fenced by this exact work generation, so a
+      // reclaimed attempt cannot overwrite its successor.
+      const finished = await finishComputeWork({
+        id: row.id,
+        worker_id: workerId,
+        attempt: row.attempt,
+        state: "failed",
+        error,
+      });
+      if (!finished) return;
+      markCurrentComputeWorkLeaseCompleted();
+      await enqueueComputeWork({
+        resource_kind: row.resource_kind,
+        resource_id: row.resource_id,
+        action: row.action,
+        idempotency_key: `retry:${row.resource_id}:${row.action}:${err.retryAt.toISOString()}`,
+        payload: row.payload,
+        not_before: err.retryAt,
+      });
+      return;
+    }
+    const vm =
+      row.resource_kind === "vm"
+        ? await getComputeVmById(row.resource_id)
+        : undefined;
+    if (vm) {
+      await updateComputeVm(vm.id, { state: "failed", error });
+      await appendComputeEvent({
+        vm,
+        actor_kind: "worker",
+        action: row.action,
+        idempotency_key: row.idempotency_key,
+        old_state: vm.state,
+        new_state: "failed",
+        status: "failure",
+        details: { error },
+      });
+    }
+    if (row.resource_kind === "volume") {
+      const volume = await getComputeVolumeById(row.resource_id);
+      if (volume) {
+        await updateComputeVolume(volume.id, { state: "failed", error });
+        await appendComputeVolumeEvent({
+          volume,
+          actor_kind: "worker",
+          action: row.action,
+          idempotency_key: row.idempotency_key,
+          old_state: volume.state,
+          new_state: "failed",
+          status: "failure",
+          details: { error },
+        });
+      }
+    }
+    // Resource failure is part of this attempt. Commit it while the lease is
+    // still active, then release the queue row so no successor can race it.
+    const finished = await finishComputeWork({
+      id: row.id,
+      worker_id: workerId,
+      attempt: row.attempt,
+      state: "failed",
+      error,
+    });
+    if (!finished) return;
+    markCurrentComputeWorkLeaseCompleted();
+  } finally {
+    clearInterval(heartbeat);
+  }
+}
+
 export function startComputeVmWorker(
   opts: { interval_ms?: number; concurrency?: number } = {},
 ) {
@@ -4821,159 +5015,8 @@ export function startComputeVmWorker(
   let queueSchemaReady = false;
   const activeWork = new Set<Promise<void>>();
 
-  const processWorkWithLease = async (row: ComputeWorkRow) => {
-    const startedAt = Date.now();
-    const heartbeat = setInterval(() => {
-      void heartbeatComputeWork({
-        id: row.id,
-        worker_id: workerId,
-        attempt: row.attempt,
-      })
-        .then((owned) => {
-          if (!owned) markCurrentComputeWorkLeaseLost();
-        })
-        .catch((err) => {
-          markCurrentComputeWorkLeaseLost();
-          logger.warn("managed compute work heartbeat failed", {
-            id: row.id,
-            resource_id: row.resource_id,
-            err,
-          });
-        });
-    }, 60_000);
-    heartbeat.unref();
-    try {
-      await handleComputeWork(row);
-      const finished = await finishComputeWork({
-        id: row.id,
-        worker_id: workerId,
-        attempt: row.attempt,
-        state: "done",
-      });
-      if (!finished) {
-        logger.warn("managed compute work completion lost its lease", {
-          id: row.id,
-          resource_id: row.resource_id,
-          action: row.action,
-        });
-        return;
-      }
-      markCurrentComputeWorkLeaseCompleted();
-      logger.info("managed compute work completed", {
-        id: row.id,
-        resource_kind: row.resource_kind,
-        resource_id: row.resource_id,
-        action: row.action,
-        outcome: "success",
-        duration_ms: Date.now() - startedAt,
-      });
-    } catch (err) {
-      const error = `${err}`.slice(0, 4000);
-      logger.warn("compute work failed", {
-        id: row.id,
-        resource_id: row.resource_id,
-        action: row.action,
-        outcome: "failure",
-        duration_ms: Date.now() - startedAt,
-        err,
-      });
-      if (err instanceof RetryableComputeWorkError) {
-        const vm =
-          row.resource_kind === "vm"
-            ? await getComputeVmById(row.resource_id)
-            : undefined;
-        if (vm) {
-          // (work that is not the VM's own lifecycle leaves its row alone)
-          if (err.failureState != null) {
-            await updateComputeVm(vm.id, {
-              state: err.failureState,
-              error: err.failureState === "provisioning" ? null : error,
-            });
-          }
-          await appendComputeEvent({
-            vm,
-            actor_kind: "worker",
-            action: row.action,
-            idempotency_key: row.idempotency_key,
-            old_state: vm.state,
-            new_state: err.failureState ?? vm.state,
-            status: "retrying",
-            details: {
-              error,
-              retry_at: err.retryAt.toISOString(),
-            },
-          });
-        }
-        // Keep the work lease active until every resource write is complete.
-        // updateComputeVm is fenced by this exact work generation, so a
-        // reclaimed attempt cannot overwrite its successor.
-        const finished = await finishComputeWork({
-          id: row.id,
-          worker_id: workerId,
-          attempt: row.attempt,
-          state: "failed",
-          error,
-        });
-        if (!finished) return;
-        markCurrentComputeWorkLeaseCompleted();
-        await enqueueComputeWork({
-          resource_kind: row.resource_kind,
-          resource_id: row.resource_id,
-          action: row.action,
-          idempotency_key: `retry:${row.resource_id}:${row.action}:${err.retryAt.toISOString()}`,
-          payload: row.payload,
-          not_before: err.retryAt,
-        });
-        return;
-      }
-      const vm =
-        row.resource_kind === "vm"
-          ? await getComputeVmById(row.resource_id)
-          : undefined;
-      if (vm) {
-        await updateComputeVm(vm.id, { state: "failed", error });
-        await appendComputeEvent({
-          vm,
-          actor_kind: "worker",
-          action: row.action,
-          idempotency_key: row.idempotency_key,
-          old_state: vm.state,
-          new_state: "failed",
-          status: "failure",
-          details: { error },
-        });
-      }
-      if (row.resource_kind === "volume") {
-        const volume = await getComputeVolumeById(row.resource_id);
-        if (volume) {
-          await updateComputeVolume(volume.id, { state: "failed", error });
-          await appendComputeVolumeEvent({
-            volume,
-            actor_kind: "worker",
-            action: row.action,
-            idempotency_key: row.idempotency_key,
-            old_state: volume.state,
-            new_state: "failed",
-            status: "failure",
-            details: { error },
-          });
-        }
-      }
-      // Resource failure is part of this attempt. Commit it while the lease is
-      // still active, then release the queue row so no successor can race it.
-      const finished = await finishComputeWork({
-        id: row.id,
-        worker_id: workerId,
-        attempt: row.attempt,
-        state: "failed",
-        error,
-      });
-      if (!finished) return;
-      markCurrentComputeWorkLeaseCompleted();
-    } finally {
-      clearInterval(heartbeat);
-    }
-  };
+  const processWorkWithLease = async (row: ComputeWorkRow) =>
+    await processComputeWorkWithLease(row, workerId);
 
   const processWork = async (row: ComputeWorkRow) =>
     await runWithComputeWorkLease(

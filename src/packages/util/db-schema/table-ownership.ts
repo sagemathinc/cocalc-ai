@@ -1061,6 +1061,14 @@ export const TABLE_OWNERSHIP = {
       "Delivery state of the alerts and notices about a cloud /home repair hold, kept on the bay that owns the volume (where its holds are marked and swept).",
   }),
 
+  ...entries(["compute_cloud_volume_repair_plans"], {
+    ownership: "stable-bay",
+    authority: "local",
+    portability: "stable",
+    notes:
+      "Admins' dry runs of a cloud /home HEAD repair, kept on the bay that owns the volume (where they run as compute work on its VM).",
+  }),
+
   ...entries(["compute_cloud_home_keys"], {
     ownership: "stable-bay",
     authority: "local",

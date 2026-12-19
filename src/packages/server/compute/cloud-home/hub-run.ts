@@ -128,11 +128,12 @@ export function resetHubSecretsLocationForTests(): void {
   warnedOnDisk = false;
 }
 
-const RUN_DIR = /^cocalc-sb-cloud-(head|retention)-(?:(\d+)-)?[A-Za-z0-9]{6}$/;
+const RUN_DIR =
+  /^cocalc-sb-cloud-(head|retention|repair-plan)-(?:(\d+)-)?[A-Za-z0-9]{6}$/;
 
 /** A new private directory (0700) for one run's secrets and state. */
 export async function makeHubRunDir(
-  kind: "head" | "retention",
+  kind: "head" | "retention" | "repair-plan",
 ): Promise<string> {
   const { dir } = await hubSecretsLocation();
   return await mkdtemp(join(dir, `cocalc-sb-cloud-${kind}-${process.pid}-`));

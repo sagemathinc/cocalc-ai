@@ -243,6 +243,41 @@ export interface ComputeVmCloudHomeStatus {
   save_overdue?: boolean;
 }
 
+/** An admin's dry run of a cloud /home volume's HEAD repair. */
+export interface CloudVolumeRepairPlan {
+  plan_id: string;
+  volume_id: string;
+  vm_id: string;
+  owning_bay_id: string;
+  state: "queued" | "running" | "done";
+  outcome:
+    | "ok"
+    | "nothing-to-repair"
+    | "ambiguous"
+    | "verify-failed"
+    | "refused"
+    | "error"
+    | null;
+  /** the volume's repair revision at the request (a decimal string) */
+  revision: string;
+  head_found: {
+    state: string;
+    snapshot_id?: string;
+    generation?: number;
+  } | null;
+  /** how the candidates were verified ("full") */
+  verify: "full" | null;
+  chosen: { snapshot_id: string; time: string } | null;
+  candidates: { snapshot_id: string; time: string }[] | null;
+  would_set: { snapshot_id: string; generation: number } | null;
+  error: string | null;
+  created: string | Date;
+  finished_at: string | Date | null;
+  expires: string | Date | null;
+  /** applying a plan isn't available in this version */
+  apply: "unavailable";
+}
+
 /** A cloud /home volume without a live VM, as listed for its owner: kept
  * when its VM was deleted, or being deleted. Never credentials, bucket or
  * repository details. */
@@ -491,6 +526,9 @@ export const compute = {
   deleteVm: authFirstRequireAccountOrComputeAgent,
   listCloudVolumes: authFirstRequireAccount,
   deleteCloudVolume: authFirstRequireAccount,
+  planCloudVolumeRepair: authFirstRequireAccount,
+  getCloudVolumeRepairPlan: authFirstRequireAccount,
+  applyCloudVolumeRepairPlan: authFirstRequireAccount,
   renewCloudVolume: authFirstRequireAccount,
   setVmTtl: authFirstRequireAccountOrComputeAgent,
   recoverCourseVmDeadline: authFirstRequireAccount,
@@ -675,6 +713,36 @@ export interface ComputeApi
     id: string;
     idempotency_key: string;
   }) => Promise<ComputeCloudVolume[]>;
+  /** Site admins only, fresh auth with a second factor: a dry run of the
+   * repair of a cloud /home volume's saved copy (HEAD), on the bay that owns
+   * it, addressed by that bay and the volume's id. Returns the plan
+   * (queued); poll getCloudVolumeRepairPlan. */
+  planCloudVolumeRepair: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    bay_id: string;
+    volume_id: string;
+  }) => Promise<CloudVolumeRepairPlan>;
+  /** Site admins only, fresh auth with a second factor: a repair plan
+   * (only the admin who asked for it). */
+  getCloudVolumeRepairPlan: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    bay_id: string;
+    volume_id: string;
+    plan_id: string;
+  }) => Promise<CloudVolumeRepairPlan>;
+  /** Applying a repair plan: refused ("apply-unavailable") in this version. */
+  applyCloudVolumeRepairPlan: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    bay_id: string;
+    volume_id: string;
+    plan_id: string;
+  }) => Promise<never>;
   /** Legacy (owner only, fresh auth): kept volumes no longer expire (see
    * docs: Deletion); this only clears an expiry set before that. Returns
    * the first page of the list. */

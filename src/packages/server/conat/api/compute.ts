@@ -4943,3 +4943,45 @@ export async function resolveOrphan(opts: {
   if (!resolved) throw new Error("managed compute orphan audit row vanished");
   return resolved;
 }
+
+/** Site admins: a dry run of the repair of a cloud /home volume's saved
+ * copy, on the bay that owns it (compute/cloud-home/repair-rpc.ts). */
+export async function planCloudVolumeRepair(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  bay_id: string;
+  volume_id: string;
+}) {
+  const { planCloudVolumeRepair } =
+    await import("@cocalc/server/compute/cloud-home/repair-rpc");
+  return await planCloudVolumeRepair(opts);
+}
+
+/** Site admins: a repair plan, for the admin who asked for it. */
+export async function getCloudVolumeRepairPlan(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  bay_id: string;
+  volume_id: string;
+  plan_id: string;
+}) {
+  const { getCloudVolumeRepairPlanRpc } =
+    await import("@cocalc/server/compute/cloud-home/repair-rpc");
+  return await getCloudVolumeRepairPlanRpc(opts);
+}
+
+/** Applying a repair plan: refused ("apply-unavailable") in this version. */
+export async function applyCloudVolumeRepairPlan(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  bay_id: string;
+  volume_id: string;
+  plan_id: string;
+}): Promise<never> {
+  const { applyCloudVolumeRepairPlan } =
+    await import("@cocalc/server/compute/cloud-home/repair-rpc");
+  return await applyCloudVolumeRepairPlan(opts);
+}

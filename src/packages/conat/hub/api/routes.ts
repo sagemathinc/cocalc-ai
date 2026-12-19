@@ -36,6 +36,15 @@ export type HubApiRoute =
       key: (args: any[]) => unknown;
     }
   | {
+      // A cloud /home volume, addressed explicitly by the bay that owns it
+      // and its id ({bay_id, volume_id}): there is no directory of volumes,
+      // and a volume's owning bay is stable. The address is checked strictly
+      // (cloudVolumeRouteAddress): a call without a well-formed one is
+      // refused, never run locally; the owning bay checks the volume is its.
+      owner: "cloud-volume";
+      key: (args: any[]) => unknown;
+    }
+  | {
       // Several projects, possibly on several bays. The call runs once per
       // owning bay, with the project ids cut down to that bay's projects, and
       // the per-project results are merged in input order. The method takes
@@ -59,6 +68,30 @@ export type HubApiRoute =
     };
 
 export type CollabInviteRouteKey = { invite_id?: string; token?: string };
+
+export type CloudVolumeRouteKey = { bay_id: string; volume_id: string };
+
+/** a bay id as configured (env), never free text from another field */
+const BAY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** The explicit address of a cloud-volume call, or undefined if it isn't
+ * well formed (then the call is refused). Whether the bay is in the
+ * cluster is checked where the call arrives. */
+export function cloudVolumeRouteAddress(
+  args: any[],
+): CloudVolumeRouteKey | undefined {
+  const opts = args?.[0];
+  const bay_id = opts?.bay_id;
+  const volume_id = opts?.volume_id;
+  if (typeof bay_id !== "string" || !BAY_ID.test(bay_id)) return;
+  if (typeof volume_id !== "string" || !isValidUUID(volume_id)) return;
+  return { bay_id, volume_id };
+}
+
+const cloudVolumeFromOpts: HubApiRoute = {
+  owner: "cloud-volume",
+  key: (args) => cloudVolumeRouteAddress(args),
+};
 
 const projectFromOpts: HubApiRoute = {
   owner: "project",
@@ -127,6 +160,11 @@ const leftOrDeletedProjects: HubApiRoute = {
 };
 
 const HUB_API_ROUTES: Record<string, HubApiRoute> = {
+  // An admin's repair of a cloud /home volume's saved copy: on the bay that
+  // owns the volume, addressed explicitly
+  "compute.planCloudVolumeRepair": cloudVolumeFromOpts,
+  "compute.getCloudVolumeRepairPlan": cloudVolumeFromOpts,
+  "compute.applyCloudVolumeRepairPlan": cloudVolumeFromOpts,
   "lro.get": hostLroScope,
   "lro.list": hostLroScope,
   "lro.cancel": hostLroScope,
@@ -307,9 +345,10 @@ const MAX_INVITE_TOKEN_LENGTH = 512;
 export function hubApiRouteKey(
   route: HubApiRoute,
   args: any[],
-): string | CollabInviteRouteKey | undefined {
+): string | CollabInviteRouteKey | CloudVolumeRouteKey | undefined {
   // A call on several projects is split by bay instead (splitProjectIds).
   if (route.owner === "projects") return;
+  if (route.owner === "cloud-volume") return cloudVolumeRouteAddress(args);
   const key = route.key(args);
   if (route.owner === "project" || route.owner === "host") {
     return typeof key === "string" && isValidUUID(key) ? key : undefined;

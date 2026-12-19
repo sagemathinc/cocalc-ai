@@ -6575,3 +6575,428 @@ describe("cloud /home volumes on a bay other than the owner's home", () => {
     );
   });
 });
+
+describe("an admin's cloud volume repair plan, addressed by its bay", () => {
+  // The volume and its VM are owned by the attached bay; the admin is homed
+  // on the seed (account home separate from the volume's stable owner). A
+  // repair call names the volume's bay explicitly: there is no directory of
+  // volumes.
+  let wade; // the admin's account
+  let admin; // the admin, signed in through the seed (AccountClient)
+  let owner; // another admin, homed on the attached bay (the owning bay)
+  let user; // not an admin
+  let volume_id;
+  let vm_id;
+  const sql = (bay, text, params = []) =>
+    runInBay(
+      cluster,
+      bay,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(${JSON.stringify(text)}, ${JSON.stringify(params)});
+       return rows;`,
+    );
+  const count = async (bay, text, params = []) =>
+    (await sql(bay, text, params))[0].n;
+  const plans = (bay) =>
+    count(
+      bay,
+      "SELECT COUNT(*)::INT AS n FROM compute_cloud_volume_repair_plans WHERE volume_id=$1",
+      [volume_id],
+    );
+  const works = (bay) =>
+    count(
+      bay,
+      "SELECT COUNT(*)::INT AS n FROM compute_resource_work WHERE resource_id=$1 AND action='cloud_home_repair_plan'",
+      [vm_id],
+    );
+  const requestAudits = (bay) =>
+    count(
+      bay,
+      "SELECT COUNT(*)::INT AS n FROM compute_resource_events WHERE resource_id=$1 AND action='cloud_home_repair_plan_requested'",
+      [volume_id],
+    );
+  const refusals = (bay, account_id) =>
+    sql(
+      bay,
+      "SELECT value FROM central_log WHERE event='cloud_home_repair_refused' AND value->>'actor_account_id'=$1 ORDER BY time",
+      [account_id],
+    );
+  const forwarded = (name) =>
+    count(
+      ATTACHED,
+      "SELECT COUNT(*)::INT AS n FROM hub_api_forwarded_calls WHERE name=$1 AND source_bay_id=$2",
+      [name, SEED],
+    );
+  /** every plan of the volume finished (the attached bay's worker runs
+   * them; a plan whose work ended unsettled is settled by the next request) */
+  const plansFinished = () =>
+    eventually(
+      async () =>
+        (await count(
+          ATTACHED,
+          "SELECT COUNT(*)::INT AS n FROM compute_resource_work WHERE resource_id=$1 AND action='cloud_home_repair_plan' AND state IN ('queued','in_progress')",
+          [vm_id],
+        )) === 0 || undefined,
+      { timeoutMs: 120_000, intervalMs: 2_000, what: "the plans' work to end" },
+    );
+
+  /** a site admin with an active second factor on its home bay (the
+   * harness session is freshly verified with it) */
+  async function makeAdmin(home_bay_id, name) {
+    const account = await createAccount(cluster, { home_bay_id, name });
+    await sql(
+      home_bay_id,
+      "UPDATE accounts SET groups=ARRAY['admin'] WHERE account_id=$1",
+      [account.account_id],
+    );
+    await sql(
+      home_bay_id,
+      "INSERT INTO account_second_factors (id, account_id, type, label, secret_encrypted, status, created, activated_at, metadata) VALUES (gen_random_uuid(), $1, 'totp', 'multibay test', 'unused', 'active', NOW(), NOW(), '{}'::jsonb)",
+      [account.account_id],
+    );
+    return account;
+  }
+
+  before(async () => {
+    // (a setup failure says why: otherwise every case fails without it)
+    try {
+      wade = await makeAdmin(SEED, "repairadmin");
+      admin = await client(wade);
+      // (an account's clients connect to its home bay; an admin homed on
+      //  the owning bay is the other edge)
+      owner = await client(await makeAdmin(ATTACHED, "repairowner"));
+      user = await client(
+        await createAccount(cluster, { home_bay_id: SEED, name: "repairuser" }),
+      );
+      vm_id = randomUUID();
+      volume_id = randomUUID();
+      // a full managed VM (the worker runs work for it) and its home
+      // volume, held for a repair
+      await sql(
+        ATTACHED,
+        `INSERT INTO compute_vms(id, owner_account_id, owning_bay_id, state, desired_state,
+           metadata, instance_generation, public_hostname, bootstrap_revision,
+           funding_mode, created_at, updated_at)
+         VALUES ($1, $2, $3, 'ready', 'running', '{"cloud_home": true}', 1,
+           'repair-vm.example.test', 1, 'site-funded', NOW(), NOW())`,
+        [vm_id, randomUUID(), ATTACHED],
+      );
+      await sql(
+        ATTACHED,
+        `INSERT INTO compute_cloud_volumes(id, vm_id, owner_account_id, owning_bay_id,
+           role, bucket, region, state, password_encrypted, repair_revision,
+           repair_required_at, repair_episode_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 'home', 'b', 'enam', 'ready', 'x', 1, NOW(),
+           gen_random_uuid(), NOW(), NOW())`,
+        [volume_id, vm_id, randomUUID(), ATTACHED],
+      );
+    } catch (err) {
+      console.error("cloud volume repair setup failed:", err?.stack ?? err);
+      throw err;
+    }
+  });
+
+  it("refuses a malformed or unknown address where it arrives: never forwarded, one audit row each", async () => {
+    const before = await forwarded("compute.planCloudVolumeRepair");
+    for (const opts of [
+      { bay_id: "bay-9", volume_id },
+      { bay_id: ATTACHED, volume_id: "not-a-uuid" },
+      { volume_id },
+    ]) {
+      await assert.rejects(
+        admin.call("compute.planCloudVolumeRepair", opts),
+        /addressed by its owning bay/,
+      );
+    }
+    assert.equal(await forwarded("compute.planCloudVolumeRepair"), before);
+    const audited = await refusals(SEED, wade.account_id);
+    assert.deepEqual(
+      audited.slice(-3).map((r) => r.value.code),
+      ["bad-address", "bad-address", "bad-address"],
+    );
+    assert.equal(audited.at(-2).value.volume_id, "invalid");
+    assert.equal(await plans(ATTACHED), 0);
+  });
+
+  it("refuses a non-admin where the call arrives", async () => {
+    const before = await forwarded("compute.planCloudVolumeRepair");
+    await assert.rejects(
+      user.call("compute.planCloudVolumeRepair", {
+        bay_id: ATTACHED,
+        volume_id,
+      }),
+      /limited to site admins/,
+    );
+    assert.equal(await forwarded("compute.planCloudVolumeRepair"), before);
+  });
+
+  it("refuses the wrong (valid) bay: not owned here, no effects on either bay but one audit row", async () => {
+    const seedBefore = (await refusals(SEED, wade.account_id)).length;
+    const attachedBefore = (await refusals(ATTACHED, wade.account_id)).length;
+    await assert.rejects(
+      admin.call("compute.planCloudVolumeRepair", {
+        bay_id: SEED,
+        volume_id,
+      }),
+      /no such cloud volume on this bay/,
+    );
+    assert.equal(await plans(SEED), 0);
+    assert.equal(await plans(ATTACHED), 0);
+    assert.equal(await works(ATTACHED), 0);
+    const audited = await refusals(SEED, wade.account_id);
+    assert.equal(audited.length, seedBefore + 1);
+    assert.equal(audited.at(-1).value.code, "not-owned-here");
+    assert.equal(
+      (await refusals(ATTACHED, wade.account_id)).length,
+      attachedBefore,
+    );
+  });
+
+  let plan;
+  it("plans on the owning bay (forwarded once), audited there with the bay it came through; the worker runs it to its end", async () => {
+    const before = await forwarded("compute.planCloudVolumeRepair");
+    plan = await admin.call("compute.planCloudVolumeRepair", {
+      bay_id: ATTACHED,
+      volume_id,
+    });
+    assert.equal(plan.owning_bay_id, ATTACHED);
+    assert.equal(plan.apply, "unavailable");
+    assert.equal("head_validator" in plan, false);
+    assert.equal(await forwarded("compute.planCloudVolumeRepair"), before + 1);
+    assert.equal(await plans(ATTACHED), 1);
+    assert.equal(await plans(SEED), 0);
+    assert.equal(await works(ATTACHED), 1);
+    const events = await sql(
+      ATTACHED,
+      "SELECT details FROM compute_resource_events WHERE resource_id=$1 AND action='cloud_home_repair_plan_requested'",
+      [volume_id],
+    );
+    assert.equal(events.length, 1);
+    assert.equal(events[0].details.edge_bay_id, SEED);
+    assert.equal(events[0].details.plan_id, plan.plan_id);
+    assert.equal(
+      await count(
+        SEED,
+        "SELECT COUNT(*)::INT AS n FROM compute_resource_events WHERE resource_id=$1",
+        [volume_id],
+      ),
+      0,
+    );
+    // the attached bay's worker runs the plan's work (this cluster has no
+    // cloud /home configuration, so it ends as an error), and never marks
+    // the VM failed
+    const done = await eventually(
+      async () => {
+        const got = await admin.call("compute.getCloudVolumeRepairPlan", {
+          bay_id: ATTACHED,
+          volume_id,
+          plan_id: plan.plan_id,
+        });
+        return got.state === "done" ? got : undefined;
+      },
+      { timeoutMs: 120_000, intervalMs: 2_000, what: "the plan to finish" },
+    );
+    assert.ok(["error", "refused"].includes(done.outcome));
+    const [work] = await sql(
+      ATTACHED,
+      "SELECT state FROM compute_resource_work WHERE resource_id=$1 AND action='cloud_home_repair_plan'",
+      [vm_id],
+    );
+    assert.equal(work.state, "done");
+    const [vm] = await sql(
+      ATTACHED,
+      "SELECT state FROM compute_vms WHERE id=$1",
+      [vm_id],
+    );
+    assert.notEqual(vm.state, "failed");
+  });
+
+  it("polls the plan with its address (forwarded); refuses it through the wrong owning bay and to another admin", async () => {
+    const got = await admin.call("compute.getCloudVolumeRepairPlan", {
+      bay_id: ATTACHED,
+      volume_id,
+      plan_id: plan.plan_id,
+    });
+    assert.equal(got.plan_id, plan.plan_id);
+    assert.equal("head_validator" in got, false);
+    // (a plan is its admin's: another admin, here on the owning bay itself,
+    //  gets no such plan)
+    await assert.rejects(
+      owner.call("compute.getCloudVolumeRepairPlan", {
+        bay_id: ATTACHED,
+        volume_id,
+        plan_id: plan.plan_id,
+      }),
+      /no such repair plan/,
+    );
+    await assert.rejects(
+      admin.call("compute.getCloudVolumeRepairPlan", {
+        bay_id: SEED,
+        volume_id,
+        plan_id: plan.plan_id,
+      }),
+      /no such repair plan/,
+    );
+  });
+
+  it("an admin on the owning bay's own edge plans and polls its own plan there (not forwarded)", async () => {
+    await plansFinished();
+    const before = await forwarded("compute.planCloudVolumeRepair");
+    const own = await owner.call("compute.planCloudVolumeRepair", {
+      bay_id: ATTACHED,
+      volume_id,
+    });
+    assert.equal(await forwarded("compute.planCloudVolumeRepair"), before);
+    const polled = await owner.call("compute.getCloudVolumeRepairPlan", {
+      bay_id: ATTACHED,
+      volume_id,
+      plan_id: own.plan_id,
+    });
+    assert.equal(polled.plan_id, own.plan_id);
+    const [event] = await sql(
+      ATTACHED,
+      "SELECT details FROM compute_resource_events WHERE resource_id=$1 AND action='cloud_home_repair_plan_requested' AND details->>'plan_id'=$2",
+      [volume_id, own.plan_id],
+    );
+    assert.equal(event.details.edge_bay_id, ATTACHED);
+  });
+
+  it("refuses to apply a plan (apply-unavailable), on the owning bay", async () => {
+    await assert.rejects(
+      admin.call("compute.applyCloudVolumeRepairPlan", {
+        bay_id: ATTACHED,
+        volume_id,
+        plan_id: plan.plan_id,
+      }),
+      /apply-unavailable/,
+    );
+    const audited = await refusals(ATTACHED, wade.account_id);
+    assert.equal(audited.at(-1).value.code, "apply-unavailable");
+    assert.equal(audited.at(-1).value.edge_bay_id, SEED);
+  });
+
+  it("a forwarded call repeated with the same call id (a lost reply) runs once: one plan, one work row, one request audit", async () => {
+    await plansFinished();
+    const plansBefore = await plans(ATTACHED);
+    const worksBefore = await works(ATTACHED);
+    const auditsBefore = await requestAudits(ATTACHED);
+    const results = await runInBay(
+      cluster,
+      SEED,
+      `const { createInterBayHubApiClient } = require("@cocalc/conat/inter-bay/hub-api");
+       const { getInterBayFabricClient } = server("inter-bay/fabric.js");
+       const call = {
+         name: "compute.planCloudVolumeRepair",
+         args: [{ bay_id: ${JSON.stringify(ATTACHED)}, volume_id: ${JSON.stringify(volume_id)} }],
+         account_id: ${JSON.stringify(wade.account_id)},
+         auth_session_hash: ${JSON.stringify(admin.client.info?.user?.auth_session_hash ?? null)},
+         source_bay_id: ${JSON.stringify(SEED)},
+         call_id: ${JSON.stringify(randomUUID())},
+       };
+       const api = createInterBayHubApiClient({
+         client: getInterBayFabricClient(),
+         bay_id: ${JSON.stringify(ATTACHED)},
+         timeout: 20000,
+       });
+       // the first reply is dropped (never read); the call is sent again
+       // with the same call id
+       await api.call(call);
+       const again = await api.call(call);
+       return again;`,
+    );
+    assert.equal(results.ok, true, JSON.stringify(results));
+    assert.equal(await plans(ATTACHED), plansBefore + 1);
+    assert.equal(await works(ATTACHED), worksBefore + 1);
+    assert.equal(await requestAudits(ATTACHED), auditsBefore + 1);
+    const [latest] = await sql(
+      ATTACHED,
+      "SELECT id FROM compute_cloud_volume_repair_plans WHERE volume_id=$1 ORDER BY created DESC LIMIT 1",
+      [volume_id],
+    );
+    assert.equal(results.result.plan_id, latest.id);
+  });
+
+  it("with the owning bay unreachable: the outcome is unknown, nothing runs where the call arrived, and after it resumes there is no plan or exactly one", async () => {
+    await plansFinished();
+    const plansBefore = await plans(ATTACHED);
+    const worksBefore = await works(ATTACHED);
+    const auditsBefore = await requestAudits(ATTACHED);
+    cluster.signal(ATTACHED, "SIGSTOP");
+    let error;
+    try {
+      await admin.call("compute.planCloudVolumeRepair", {
+        bay_id: ATTACHED,
+        volume_id,
+        timeout: 45_000,
+      });
+    } catch (err) {
+      error = err;
+    } finally {
+      cluster.signal(ATTACHED, "SIGCONT");
+    }
+    assert.equal(error?.code, "OUTCOME_UNKNOWN", `${error}`);
+    // never run on the seed instead
+    assert.equal(await plans(SEED), 0);
+    assert.equal(
+      await count(
+        SEED,
+        "SELECT COUNT(*)::INT AS n FROM compute_resource_work WHERE resource_id=$1",
+        [vm_id],
+      ),
+      0,
+    );
+    // after the bay resumes, the call it may still receive runs once at
+    // most (its call id): no plan, or exactly one with one work row and one
+    // request audit
+    const snapshot = async () => ({
+      plans: (await plans(ATTACHED)) - plansBefore,
+      works: (await works(ATTACHED)) - worksBefore,
+      audits: (await requestAudits(ATTACHED)) - auditsBefore,
+    });
+    await sleep(20_000);
+    const first = await snapshot();
+    await sleep(10_000);
+    const settled = await snapshot();
+    assert.deepEqual(settled, first, "the result is settled");
+    assert.ok([0, 1].includes(settled.plans), JSON.stringify(settled));
+    assert.equal(settled.works, settled.plans);
+    assert.equal(settled.audits, settled.plans);
+    // (which way it went, in the log: a change of behaviour shows)
+    console.log(
+      `cloud volume repair, owning bay unreachable: ${settled.plans} plan(s) after it resumed`,
+    );
+    if (settled.plans === 1) {
+      // the late plan runs to its end, and its admin can poll it
+      await plansFinished();
+      const [late] = await sql(
+        ATTACHED,
+        "SELECT id FROM compute_cloud_volume_repair_plans WHERE volume_id=$1 ORDER BY created DESC LIMIT 1",
+        [volume_id],
+      );
+      const got = await admin.call("compute.getCloudVolumeRepairPlan", {
+        bay_id: ATTACHED,
+        volume_id,
+        plan_id: late.id,
+      });
+      assert.equal(got.state, "done");
+    }
+  });
+
+  it("refuses a volume that is being deleted: no plan", async () => {
+    await plansFinished();
+    await sql(
+      ATTACHED,
+      "UPDATE compute_cloud_volumes SET delete_requested_at=NOW() WHERE id=$1",
+      [volume_id],
+    );
+    const before = await plans(ATTACHED);
+    await assert.rejects(
+      admin.call("compute.planCloudVolumeRepair", {
+        bay_id: ATTACHED,
+        volume_id,
+      }),
+      /refused/,
+    );
+    assert.equal(await plans(ATTACHED), before);
+  });
+});

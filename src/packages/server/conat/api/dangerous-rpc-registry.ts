@@ -374,6 +374,21 @@ export const DANGEROUS_RPC_DECISIONS: Record<string, DangerousRpcDecision> = {
     reason:
       "irreversibly deletes a kept cloud /home volume: crypto-shredded at once, stored bytes removed",
   },
+  "compute.planCloudVolumeRepair": {
+    decision: "fresh-auth-required",
+    reason:
+      "site admins only: runs a dry run of a cloud volume's HEAD repair on its bay; checked with a second factor, no impersonation",
+  },
+  "compute.getCloudVolumeRepairPlan": {
+    decision: "fresh-auth-required",
+    reason:
+      "site admins only: a plan names snapshots of a user's volume; checked with a second factor on the owning bay",
+  },
+  "compute.applyCloudVolumeRepairPlan": {
+    decision: "fresh-auth-required",
+    reason:
+      "site admins only, and refused in this version (apply-unavailable); a future apply needs a second factor",
+  },
   "compute.renewCloudVolume": {
     decision: "fresh-auth-required",
     reason:

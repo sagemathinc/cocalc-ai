@@ -17,9 +17,11 @@ import {
   isHubApiPrincipalAllowed,
 } from "@cocalc/conat/hub/api";
 import {
+  cloudVolumeRouteAddress,
   getHubApiRoute,
   hubApiRouteKey,
   splitProjectIds,
+  type CollabInviteRouteKey,
   type HubApiRoute,
 } from "@cocalc/conat/hub/api/routes";
 import {
@@ -27,7 +29,10 @@ import {
   type ForwardedHubApiCall,
 } from "@cocalc/conat/inter-bay/hub-api";
 import { isAccountBannedCached } from "@cocalc/server/accounts/security-state";
-import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import {
+  getConfiguredBayId,
+  getConfiguredClusterBayCatalog,
+} from "@cocalc/server/bay-config";
 import {
   resolveHostBay,
   resolveProjectBay,
@@ -41,6 +46,7 @@ import {
 } from "@cocalc/server/inter-bay/forwarded-calls";
 import { mapParallelLimit } from "@cocalc/util/async-utils";
 import { isValidUUID } from "@cocalc/util/misc";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 
 const logger = getLogger("server:conat:api:edge-routing");
@@ -101,6 +107,10 @@ async function ownerBay(
   route: HubApiRoute,
   args: any[],
 ): Promise<string | undefined> {
+  if (route.owner === "cloud-volume") {
+    // (never run locally for lack of an address: refused)
+    return cloudVolumeOwnerBay(args);
+  }
   // Malformed keys run locally, where the method rejects them as usual.
   const key = hubApiRouteKey(route, args);
   if (key == null) return;
@@ -119,9 +129,44 @@ async function ownerBay(
         : undefined;
     case "collab-invite":
       return typeof key === "object"
-        ? await collabInviteOwnerBay(key)
+        ? await collabInviteOwnerBay(key as CollabInviteRouteKey)
         : undefined;
   }
+}
+
+export const CLOUD_VOLUME_ROUTE_REFUSED =
+  "refused: a cloud volume is addressed by its owning bay (one of this cluster's bays) and its id";
+
+/** A cloud-volume call's bay: its explicit address, checked strictly (a
+ * well-formed address whose bay is in this cluster's configured catalog,
+ * exactly). Anything else is refused, never run here. */
+function cloudVolumeOwnerBay(args: any[]): string {
+  const address = cloudVolumeRouteAddress(args);
+  if (
+    address == null ||
+    !getConfiguredClusterBayCatalog().some(
+      ({ bay_id }) => bay_id === address.bay_id,
+    )
+  ) {
+    throw Object.assign(new Error(CLOUD_VOLUME_ROUTE_REFUSED), {
+      code: "refused",
+    });
+  }
+  return address.bay_id;
+}
+
+/** Who a hub API call came from, as this bay knows it (never from the
+ * call's arguments): the bay where it arrived, and the call's id. */
+export interface HubCallOrigin {
+  edge_bay_id: string;
+  call_id: string;
+}
+
+const hubCallOrigin = new AsyncLocalStorage<HubCallOrigin>();
+
+/** The origin of the hub API call being run, if any. */
+export function currentHubCallOrigin(): HubCallOrigin | undefined {
+  return hubCallOrigin.getStore();
 }
 
 async function collabInviteOwnerBay({
@@ -163,7 +208,12 @@ export async function executeHubApiCall(call: HubApiCall): Promise<any> {
   }
   const owner = await ownerBay(route, call.args);
   const here = getConfiguredBayId();
-  if (owner == null || owner === here) return await requireExecutor()(call);
+  if (owner == null || owner === here) {
+    return await hubCallOrigin.run(
+      { edge_bay_id: here, call_id: randomUUID() },
+      async () => await requireExecutor()(call),
+    );
+  }
   return await forwardHubApiCall(owner, call, forwardBudgetMs(call.args));
 }
 
@@ -470,7 +520,13 @@ async function runForwardedHubApiCall(
         { code: 409 },
       );
     }
-    return { ok: true, result: (await requireExecutor()(rest)) ?? null };
+    // (the origin the methods see: this call's, from the fabric, never from
+    //  its arguments)
+    const result = await hubCallOrigin.run(
+      { edge_bay_id: source_bay_id, call_id: call.call_id ?? randomUUID() },
+      async () => await requireExecutor()(rest),
+    );
+    return { ok: true, result: result ?? null };
   } catch (err) {
     return {
       ok: false,
