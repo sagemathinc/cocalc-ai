@@ -594,6 +594,7 @@ async function claimNextRetention(
         SELECT v.id FROM compute_cloud_volumes v
          WHERE v.state='ready' AND v.password_encrypted IS NOT NULL
            AND v.head_generation IS NOT NULL AND v.retention_blocked IS NULL
+           AND v.repair_required_at IS NULL
            AND COALESCE(v.retention_next_at, 'epoch') <= NOW()
            AND ${NO_PUSH_IN_FLIGHT_SQL}
          ORDER BY v.retention_next_at NULLS FIRST
@@ -606,13 +607,15 @@ async function claimNextRetention(
   return rows[0];
 }
 
-/** The volume may still be touched: not shredded, not being deleted, and
- * no push can be in flight (a VM that started since the claim: skipped,
+/** The volume may still be touched: not shredded, not being deleted, not
+ * held for a repair (its snapshots are the repair's evidence), and no push
+ * can be in flight (a VM that started since the claim: skipped,
  * retried after it stops). */
 async function volumeStillLive(id: string): Promise<boolean> {
   const { rows } = await getPool().query(
     `SELECT 1 FROM compute_cloud_volumes v
       WHERE v.id=$1 AND v.state='ready' AND v.password_encrypted IS NOT NULL
+        AND v.repair_required_at IS NULL
         AND ${NO_PUSH_IN_FLIGHT_SQL}`,
     [id],
   );

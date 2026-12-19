@@ -345,6 +345,7 @@ export async function startCloudHome(
           id: volume.id,
           instance,
           error: message,
+          repair: result.reason === "head-problem",
         })
       : 0;
     logger.warn("cloud /home restore failed", {

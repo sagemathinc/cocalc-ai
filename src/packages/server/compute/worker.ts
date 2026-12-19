@@ -202,6 +202,7 @@ import {
 import { maintainKeptCloudVolumes } from "./cloud-home/expiry";
 import { sweepDeletedAccountCompute } from "./cloud-home/account-sweep";
 import { runCloudVolumeRetention } from "./cloud-home/retention";
+import { sweepCloudVolumeRepairAlerts } from "./cloud-home/repair-alerts";
 import {
   refreshVmHomeBuckets,
   VMHOME_BUCKET_CHECK_INTERVAL_MS,
@@ -5242,7 +5243,12 @@ export function startComputeVmWorker(
     cloudVolumeCleanupRunning = true;
     // kept volumes: a legacy expiry is cleared (they never expire; see
     // docs: Deletion); nothing is deleted
-    void maintainKeptCloudVolumes()
+    // saving held for a repair of the saved copy: admins are alerted
+    void sweepCloudVolumeRepairAlerts()
+      .catch((err) =>
+        logger.warn("cloud /home repair alert sweep failed", { err }),
+      )
+      .then(() => maintainKeptCloudVolumes())
       .catch((err) =>
         logger.warn("kept cloud /home volume sweep failed", { err }),
       )

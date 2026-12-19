@@ -152,11 +152,30 @@ Table({
       pg_type: "VARCHAR(16)",
       desc: "Why the final save waits for the owner: stale, repair, unsaved or budget (null: not waiting).",
     },
+    restore_failed_episode_id: {
+      type: "uuid",
+      desc: "For a failed restore because the HEAD needs repair: the hold episode it failed in (the owner is then told /home can't be loaded).",
+    },
+    stop_blocked_episode_id: {
+      type: "uuid",
+      desc: "For stop_blocked='repair': the repair hold episode that blocked the stop (only that episode's repair lifts it).",
+    },
     discard_requested_at: {
       type: "timestamp",
       desc: "When the owner chose 'Stop and discard unsaved changes' for stop_instance.",
     },
     discard_requested_by: { type: "uuid" },
+    repair_revision: {
+      type: "integer",
+      pg_type: "BIGINT",
+      not_null: true,
+      pg_default: "0",
+      desc: "Advances on every repair mark (exit 5), repeat marks included: a repair clears only the revision it reviewed.",
+    },
+    repair_episode_id: {
+      type: "uuid",
+      desc: "The current repair hold: set when a hold begins (not on repeat marks), so alerts and notices are once per hold.",
+    },
     repair_required_at: {
       type: "timestamp",
       desc: "The volume's HEAD needs an operator's repair (sb-cloud exit 5): no periodic or owner-requested save runs until the hub's confirmed repair (repair-head --apply exit 0) clears it; never cleared by a save.",
@@ -209,6 +228,11 @@ Table({
     save_done_ok: {
       type: "boolean",
       desc: "Whether the save that covered save_done_seq succeeded.",
+    },
+    save_outcomes: {
+      type: "array",
+      pg_type: "JSONB",
+      desc: "The outcomes of the last finished saves that covered owner requests: [{from, to, ok}] (request numbers from..to), newest last, at most 20; a request's outcome is the one of the save that first covered it.",
     },
     retention_next_at: {
       type: "timestamp",

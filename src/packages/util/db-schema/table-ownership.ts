@@ -1053,6 +1053,14 @@ export const TABLE_OWNERSHIP = {
     },
   ),
 
+  ...entries(["compute_cloud_volume_repair_alerts"], {
+    ownership: "stable-bay",
+    authority: "local",
+    portability: "stable",
+    notes:
+      "Delivery state of the alerts and notices about a cloud /home repair hold, kept on the bay that owns the volume (where its holds are marked and swept).",
+  }),
+
   ...entries(["compute_cloud_home_keys"], {
     ownership: "stable-bay",
     authority: "local",

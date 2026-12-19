@@ -210,6 +210,69 @@ describe("the cloud /home save line", () => {
     expect(live).toHaveTextContent("/home save failed: R2 unreachable");
   });
 
+  it("saving held for a repair: the owner's text as an alert, instead of the stored error", () => {
+    const { unmount } = render(
+      <CloudHomeSaveStatus
+        vm={vm(
+          {},
+          {
+            error: "the volume's HEAD needs repair (sb-cloud repair-head)",
+            save_held: {
+              case: "running",
+              last_save_at: minutesAgo(6),
+              alerted: true,
+              volume_id: "vol-1",
+            },
+          },
+        )}
+        now={NOW}
+      />,
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(
+      /^Saving is paused because the saved copy of \/home needs a repair\. Last confirmed save: .+\. Changes made since then are on this VM and are not saved yet\. After the repair, request a new save and wait for it to succeed before deleting this VM or discarding unsaved changes\. CoCalc has been alerted\. Reference: volume vol-1\.$/,
+    );
+    expect(screen.queryByText(/sb-cloud repair-head/)).toBeNull();
+    unmount();
+    // a start that failed in this hold: not "start it to retry"
+    render(
+      <CloudHomeSaveStatus
+        vm={vm(
+          { state: "off", desired_state: "stopped" },
+          {
+            restore_failed: true,
+            restore_failures: 1,
+            save_held: {
+              case: "start",
+              last_save_at: null,
+              alerted: false,
+              volume_id: "vol-1",
+            },
+          },
+        )}
+        now={NOW}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "This VM's /home can't be loaded because its saved copy needs a repair. Last confirmed save: no confirmed save yet. Please contact support and mention the reference below. Reference: volume vol-1.",
+    );
+    expect(screen.queryByText(/Start it to retry/)).toBeNull();
+  });
+
+  it("a request keeps the outcome of the save that first covered it", () => {
+    const status = {
+      save_done_seq: 8,
+      save_done_ok: true,
+      last_save_bytes: 0,
+      save_outcomes: [
+        { from: 1, to: 7, ok: false },
+        { from: 8, to: 8, ok: true },
+      ],
+    } as any;
+    expect(saveRequestOutcome(status, 7)).toBe("failed");
+    expect(saveRequestOutcome(status, 8)).toBe("unchanged");
+  });
+
   it("a stop waiting for the owner: why, in words, for each reason", () => {
     const texts = {
       budget:

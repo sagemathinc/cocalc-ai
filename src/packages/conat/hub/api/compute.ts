@@ -3,6 +3,10 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import type {
+  CloudHomeRepairHold,
+  CloudHomeSaveOutcomeRange,
+} from "@cocalc/util/compute/cloud-home-save";
 import {
   authFirstRequireAccount,
   authFirstRequireHost,
@@ -226,6 +230,13 @@ export interface ComputeVmCloudHomeStatus {
   save_done_seq?: number;
   /** whether the save that covered save_done_seq succeeded (null: none yet) */
   save_done_ok?: boolean | null;
+  /** the outcomes of the last finished saves, by the requests each covered
+   * (a request's outcome is the one of the save that first covered it; see
+   * cloudHomeSaveRequestOutcome in @cocalc/util/compute/cloud-home-save) */
+  save_outcomes?: CloudHomeSaveOutcomeRange[];
+  /** saving /home is held until CoCalc repairs its saved copy (a save
+   * never ends this); the owner's text is cloudHomeRepairHoldText */
+  save_held?: CloudHomeRepairHold | null;
   /** the VM is running and /home hasn't been saved successfully for more
    * than two periodic save intervals (since the later of the last save and
    * the last restore): work since then is at risk if the server is lost */

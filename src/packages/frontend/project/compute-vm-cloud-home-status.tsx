@@ -6,7 +6,8 @@
 // The last save of a cloud /home VM, in its row: "Saved 6 min ago (14 s,
 // 120 MB new)" while it runs, "/home saved 2 h ago" otherwise, "Saving
 // /home before stop…" while it stops, and a warning when the last save
-// failed or a running VM's save is overdue.
+// failed or a running VM's save is overdue, or is held until CoCalc repairs
+// the saved copy.
 
 import { Alert, Button, Modal, Typography } from "antd";
 import { useEffect, useRef, useState } from "react";
@@ -14,6 +15,10 @@ import type { ReactElement } from "react";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
 import { TimeAgo, Tooltip } from "@cocalc/frontend/components";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
+import {
+  cloudHomeRepairHoldText,
+  cloudHomeSaveRequestOutcome,
+} from "@cocalc/util/compute/cloud-home-save";
 import { human_readable_size } from "@cocalc/util/misc";
 import { vmHasCloudHome } from "./compute-vm-providers";
 
@@ -94,19 +99,32 @@ export type SaveRequestOutcome =
   | "failed";
 
 /** Where the "Save /home now" request with sequence number `seq` stands:
- * done once save_done_seq reaches it (save_done_ok says how it went; a
- * save that added nothing is "unchanged"); otherwise saving or queued. */
+ * done once a finished save covers it, as the save that first covered it
+ * went (a later save doesn't change it; the latest save that added nothing
+ * is "unchanged"); otherwise saving or queued. */
 export function saveRequestOutcome(
   status: CloudHomeStatus | null | undefined,
   seq: number | null | undefined,
 ): SaveRequestOutcome | undefined {
   if (!status || seq == null || !(seq > 0)) return;
-  if ((status.save_done_seq ?? 0) >= seq) {
-    if (status.save_done_ok === false) return "failed";
-    if (status.save_done_ok !== true) return;
-    return status.last_save_bytes === 0 ? "unchanged" : "saved";
+  const done = cloudHomeSaveRequestOutcome(status, seq);
+  if (done) {
+    if (done.ok === false) return "failed";
+    if (done.ok !== true) return;
+    return seq === status.save_done_seq && status.last_save_bytes === 0
+      ? "unchanged"
+      : "saved";
   }
   return status.saving ? "saving" : "queued";
+}
+
+/** The owner's text while saving is held for a repair of the saved copy. */
+export function saveHeldText(status: CloudHomeStatus): string | undefined {
+  return status.save_held
+    ? cloudHomeRepairHoldText(status.save_held, (t) =>
+        new Date(t).toLocaleString(),
+      )
+    : undefined;
 }
 
 /** The row's text for a "Save /home now" request. */
@@ -124,6 +142,9 @@ export function saveRequestText(
     case "unchanged":
       return "Save /home now: done, nothing changed since the last save";
     case "failed":
+      if (status.save_held) {
+        return `Save /home now failed. ${saveHeldText(status)}`;
+      }
       return status.error
         ? `Save /home now failed: ${status.error}`
         : "Save /home now failed";
@@ -288,7 +309,22 @@ export default function CloudHomeSaveStatus({
       />,
     );
   }
-  if (status.restore_failed) {
+  const heldText = saveHeldText(status);
+  if (heldText) {
+    // (an Alert, role="alert": announced when it appears. The hold's own
+    //  text says what to do: the stored error and "start it to retry"
+    //  would only contradict it)
+    lines.push(
+      <Alert
+        key="held"
+        type="warning"
+        showIcon
+        style={{ ...lineStyle, padding: "2px 8px", marginBottom: 2 }}
+        message={heldText}
+      />,
+    );
+  }
+  if (status.restore_failed && status.save_held?.case !== "start") {
     lines.push(
       <Text key="restore-failed" style={warningStyle}>
         {restoreFailedText(status.restore_failures)}
@@ -302,7 +338,7 @@ export default function CloudHomeSaveStatus({
       </Text>,
     );
   }
-  if (status.error) {
+  if (status.error && !heldText) {
     lines.push(
       <Text key="error" style={warningStyle}>
         {status.restore_failed
