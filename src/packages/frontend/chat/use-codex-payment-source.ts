@@ -44,7 +44,9 @@ export function getCodexPaymentSourceOptions(
             label: "CoCalc Membership",
             description: includedAvailable
               ? "Use the Codex allowance provided by your CoCalc membership."
-              : "Not included with your membership. AI in CoCalc uses your own ChatGPT plan or OpenAI API key.",
+              : paymentSource?.siteAiUsageLimitPositive === false
+                ? "Not included with your membership. AI in CoCalc uses your own ChatGPT plan or OpenAI API key."
+                : "CoCalc Membership usage is unavailable right now.",
             disabled: !includedAvailable,
           },
         ]),

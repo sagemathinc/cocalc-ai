@@ -2,7 +2,7 @@ import { Button, Popover, Space } from "antd";
 import { BaseType } from "antd/es/typography/Base";
 
 import { CSS } from "@cocalc/frontend/app-framework";
-import { A, HelpIcon, Paragraph, Text } from "@cocalc/frontend/components";
+import { HelpIcon, Paragraph, Text } from "@cocalc/frontend/components";
 import type {
   AIUsageStatus as AIUsageStatusResponse,
   AIUsageWindowStatus,
@@ -12,6 +12,7 @@ import { round2down, round2up } from "@cocalc/util/misc";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { useEffect, useState } from "react";
 import { lite } from "@cocalc/frontend/lite";
+import { openAccountSettings } from "@cocalc/frontend/account/settings-routing";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import {
   UsageWindowMeters,
@@ -99,9 +100,17 @@ export function AIUsageHelpContent() {
       <Paragraph>
         AI in CoCalc uses your own subscription or API key: a ChatGPT plan or
         OpenAI API key for Codex (connect it in{" "}
-        <A href="/settings/account/ai">AI settings</A>), and a Claude Pro or Max
-        subscription for Claude Code (connect it with &ldquo;Configure Claude
-        Code&rdquo; when you set up a Claude Code agent).
+        <Button
+          type="link"
+          size="small"
+          style={{ padding: 0, height: "auto" }}
+          onClick={() => openAccountSettings({ page: "ai" })}
+        >
+          AI settings
+        </Button>
+        ), and a Claude Pro or Max subscription for Claude Code (connect it with
+        &ldquo;Configure Claude Code&rdquo; when you set up a Claude Code
+        agent).
       </Paragraph>
       <Paragraph>
         Usage limits shown here apply only if your membership includes AI usage;
@@ -179,7 +188,14 @@ export function AIUsageStatus({
     return (
       <Text type="secondary">
         {AI_BRING_YOUR_OWN_TEXT}{" "}
-        <A href="/settings/account/ai">Open AI settings</A>
+        <Button
+          type="link"
+          size="small"
+          style={{ padding: 0, height: "auto" }}
+          onClick={() => openAccountSettings({ page: "ai" })}
+        >
+          Open AI settings
+        </Button>
       </Text>
     );
   }

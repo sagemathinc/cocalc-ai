@@ -17,6 +17,7 @@ import {
   useTypedRedux,
 } from "@cocalc/frontend/app-framework";
 import { Tooltip } from "@cocalc/frontend/components";
+import { openAccountSettings } from "@cocalc/frontend/account/settings-routing";
 import { Icon } from "@cocalc/frontend/components/icon";
 import type { PageStyle } from "@cocalc/frontend/app/top-nav-consts";
 import { TOP_BAR_ELEMENT_CLASS } from "@cocalc/frontend/app/top-nav-consts";
@@ -269,7 +270,14 @@ export const AIUsageWarning: React.FC<{
           >
             View ChatGPT plans
           </Button>,
-          <Button key="settings" type="primary" href="/settings/account/ai">
+          <Button
+            key="settings"
+            type="primary"
+            onClick={() => {
+              setOpen(false);
+              openAccountSettings({ page: "ai" });
+            }}
+          >
             Open AI settings
           </Button>,
         ]}

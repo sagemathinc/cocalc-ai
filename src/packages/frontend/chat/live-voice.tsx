@@ -158,6 +158,8 @@ export function ChatLiveVoice({
     "site",
   );
   const [capabilities, setCapabilities] = useState<LiveVoiceResult>();
+  // the site refused included voice: don't offer switching back to it
+  const [siteRefused, setSiteRefused] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [phase, setPhase] = useState<"idle" | "connecting" | "live">("idle");
   const [muted, setMuted] = useState(false);
@@ -251,7 +253,9 @@ export function ChatLiveVoice({
     setCapabilities(undefined);
     void rpc({ action: "capabilities" })
       .then((value) => {
-        if (active) setCapabilities(value);
+        if (!active) return;
+        setCapabilities(value);
+        if (fundingPreference === "site") setSiteRefused(!value?.enabled);
       })
       .catch((cause) => {
         if (active) setError(String(cause));
@@ -259,7 +263,7 @@ export function ChatLiveVoice({
     return () => {
       active = false;
     };
-  }, [rpc]);
+  }, [rpc, fundingPreference]);
   useEffect(() => {
     callRef.current?.bridge.observe(messages);
   }, [messages]);
@@ -589,7 +593,9 @@ export function ChatLiveVoice({
     );
   }
   const choice =
-    capabilities.own_key_available && phase === "idle" ? (
+    capabilities.own_key_available &&
+    phase === "idle" &&
+    !(fundingPreference === "own" && siteRefused) ? (
       <Button
         type="link"
         onClick={() =>
