@@ -49,6 +49,7 @@ import {
   ensureCloudVolume,
   getCloudVolumePassword,
   getVmCloudVolume,
+  markCloudVolumeRepairRequired,
   recordCloudVolumeInitialized,
   recordCloudVolumePush,
   recordCloudVolumePushFailure,
@@ -611,6 +612,10 @@ async function recordFailure(
       result = failure("error", "unexpected sb-cloud result");
   }
   if (!result.ok) await record(volume.id, result.message);
+  // (saves wait for the hub's repair, see markCloudVolumeRepairRequired)
+  if (outcome.kind === "head-problem") {
+    await markCloudVolumeRepairRequired(volume.id);
+  }
   return result;
 }
 

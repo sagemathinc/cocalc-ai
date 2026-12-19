@@ -855,11 +855,18 @@ async function saveVolumesNow(
   const outcomes: Record<string, string> = {};
   const now = Date.now();
   for (const volume of volumes) {
+    // HEAD needs the hub's repair: no save (periodic or the owner's) until
+    // its confirmed repair clears it; the final save at stop is separate
+    if (trigger === "user" && volume.repair_required_at != null) {
+      outcomes[volume.role] = "skipped: repair";
+      continue;
+    }
     if (trigger === "timer") {
       const decision = timerPushDecision(
         {
           role: volume.role,
           restored: true,
+          repairRequired: volume.repair_required_at != null,
           lastPushAt: (
             volume.last_push_at ?? volume.last_restore_at
           )?.valueOf(),
@@ -913,6 +920,8 @@ export async function cloudHomeVmsDueForSave(limit = 50): Promise<string[]> {
       WHERE vm.state = 'ready' AND vm.desired_state = 'running'
         AND vm.metadata->>'cloud_home' = 'true'
         AND v.state = 'ready' AND v.restored_instance IS NOT NULL
+        -- HEAD needs the hub's repair: no periodic save until it's done
+        AND v.repair_required_at IS NULL
         -- after a failed save, retry at most every 5 minutes
         AND (v.error IS NULL OR v.updated_at < NOW() - interval '5 minutes')
         AND COALESCE(v.last_push_at, v.last_restore_at, 'epoch')

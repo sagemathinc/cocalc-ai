@@ -215,6 +215,15 @@ describe("cloud /home rules", () => {
     ).toEqual({ push: false, reason: "read-only" });
   });
 
+  it("holds timer pushes while the volume's HEAD needs repair", () => {
+    expect(
+      timerPushDecision(home({ repairRequired: true }), {
+        now,
+        checkpointBeingWritten: false,
+      }),
+    ).toEqual({ push: false, reason: "repair" });
+  });
+
   it("skips timer pushes while a checkpoint is written, but at most an hour", () => {
     expect(
       timerPushDecision(home({ skippingSince: now - 10 * 60_000 }), {
