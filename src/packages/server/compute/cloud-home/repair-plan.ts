@@ -346,14 +346,17 @@ export function refuseCloudVolumeRepairApply(): never {
  * for a repair (an active hold), ready and not being deleted, owned here,
  * attached to a live VM also owned here, not under a retention run (which
  * also never claims a held volume) */
-const PLANNABLE_SQL = `v.role='home' AND v.state='ready' AND v.vm_id IS NOT NULL
+/** the volume-side predicates (alias v; $2: this bay) */
+const PLANNABLE_VOLUME_SQL = `v.role='home' AND v.state='ready' AND v.vm_id IS NOT NULL
   AND v.password_encrypted IS NOT NULL AND v.owning_bay_id=$2
   AND v.delete_requested_at IS NULL
   AND v.repair_required_at IS NOT NULL AND v.repair_episode_id IS NOT NULL
-  AND (v.retention_running_until IS NULL OR v.retention_running_until < NOW())
+  AND (v.retention_running_until IS NULL OR v.retention_running_until < NOW())`;
+/** the VM-side predicates, on a joined VM row (alias vm; $2: this bay) */
+const PLANNABLE_VM_SQL = `vm.deleted_at IS NULL AND vm.owning_bay_id=$2`;
+const PLANNABLE_SQL = `${PLANNABLE_VOLUME_SQL}
   AND EXISTS (SELECT 1 FROM compute_vms vm
-               WHERE vm.id=v.vm_id AND vm.deleted_at IS NULL
-                 AND vm.owning_bay_id=$2)`;
+               WHERE vm.id=v.vm_id AND ${PLANNABLE_VM_SQL})`;
 
 /** On the bay that owns the volume: record the admin's plan request and
  * queue its dry run on the volume's VM, in one transaction. Returns the
@@ -626,10 +629,12 @@ async function finishPlan(
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
+    // (every predicate on the locked rows themselves, no subquery: a change
+    //  committed while this waits for a lock is seen)
     const { rows } = await client.query(
       `SELECT v.id FROM compute_cloud_volumes v
          JOIN compute_vms vm ON vm.id = v.vm_id
-        WHERE v.id=$1 AND ${PLANNABLE_SQL}
+        WHERE v.id=$1 AND ${PLANNABLE_VOLUME_SQL} AND ${PLANNABLE_VM_SQL}
           AND v.vm_id=$3 AND v.repair_revision=$4 AND v.repair_episode_id=$6
           AND vm.instance_generation IS NOT DISTINCT FROM $5::bigint
         FOR SHARE OF v, vm`,

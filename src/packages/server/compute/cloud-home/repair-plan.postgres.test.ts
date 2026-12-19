@@ -782,6 +782,34 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
     expect(rows).toEqual([{ chosen: null, would_set: null }]);
   });
 
+  test("no stale success: a VM deleted or moved, committed while the record waits for the VM's row, is refused", async () => {
+    for (const change of [
+      "UPDATE compute_vms SET deleted_at=NOW() WHERE id=$1",
+      "UPDATE compute_vms SET owning_bay_id='bay-elsewhere' WHERE id=$1",
+    ]) {
+      const v = await volume();
+      const plan_id = await request(v);
+      const other = await pool.connect();
+      const fake = fakeDeps(GOOD, {
+        duringRun: async () => {
+          await other.query("BEGIN");
+          await other.query(change, [v.vm_id]);
+          setTimeout(() => other.query("COMMIT").catch(() => {}), 500);
+        },
+      });
+      try {
+        await runCloudVolumeRepairPlan(plan_id, v.vm_id!, fake.deps);
+      } finally {
+        other.release();
+      }
+      expect(await plan(plan_id)).toMatchObject({
+        state: "done",
+        outcome: "refused",
+        error: expect.stringMatching(/changed/),
+      });
+    }
+  });
+
   test("a result recorded first holds the volume's row: a concurrent change waits until it commits", async () => {
     const v = await volume();
     const plan_id = await request(v);
