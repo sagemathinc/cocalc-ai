@@ -1146,6 +1146,34 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       });
     });
 
+    test("only home is saved at stop: another role's volume, even held for a repair, can't block or tag home", async () => {
+      const { vm, shell } = await restoredVm();
+      // (as if a ckpt volume were restored on this server and held)
+      await pool.query(
+        `INSERT INTO compute_cloud_volumes(id, vm_id, owner_account_id, owning_bay_id,
+           role, bucket, state, restored_instance, repair_required_at,
+           repair_episode_id, repair_revision)
+         VALUES (gen_random_uuid(), $1, $2, 'bay-0', 'ckpt', 'test-bucket', 'ready',
+           $3, NOW(), gen_random_uuid(), 1)`,
+        [vm.id, randomUUID(), `${vm.id}:g1`],
+      );
+      shell.commands = [];
+      shell.ops = [];
+      const result = await saveCloudHomeBeforeStop(vm, target, {
+        controllerPublicKey: KEY,
+        shell,
+      });
+      expect(result).toEqual({ outcome: "saved", roles: ["home"] });
+      expect(
+        sbOps(shell).filter((op: any) => `${op}`.includes("ckpt")),
+      ).toEqual([]);
+      expect(await getVmCloudVolume(vm.id, "home")).toMatchObject({
+        stop_blocked: null,
+        stop_blocked_episode_id: null,
+        repair_required_at: null,
+      });
+    });
+
     test("a start that commits after the early check but before the quiesce cancels the stop: nothing done to the server", async () => {
       const { vm, shell } = await restoredVm();
       shell.commands = [];

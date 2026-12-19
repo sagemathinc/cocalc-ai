@@ -611,11 +611,38 @@ describe("vm save --wait's request sequence number", () => {
     assert.equal(rows.length, 0);
   });
 
-  it("a later save covering the request counts", async () => {
+  it("a later save covering the request counts, by its recorded range", async () => {
+    const final = await waitForCloudHomeSaveSeq(
+      async () =>
+        status({
+          save_done_seq: 9,
+          save_done_ok: true,
+          save_outcomes: [{ from: 7, to: 9, ok: true }],
+        }),
+      "vm-id",
+      7,
+      60_000,
+      0,
+    );
+    assert.equal(final.cloud_home_status.save_done_seq, 9);
+  });
+
+  it("without a range covering the request, its outcome is unknown (a hub without per-request outcomes)", async () => {
+    await assert.rejects(
+      waitForCloudHomeSaveSeq(
+        async () => status({ save_done_seq: 9, save_done_ok: true }),
+        "vm-id",
+        7,
+        60_000,
+        0,
+      ),
+      /the outcome of this save request is no longer recorded/,
+    );
+    // (the latest one is known)
     const final = await waitForCloudHomeSaveSeq(
       async () => status({ save_done_seq: 9, save_done_ok: true }),
       "vm-id",
-      7,
+      9,
       60_000,
       0,
     );

@@ -11,6 +11,7 @@ import CloudHomeSaveStatus, {
   formatSaveDuration,
   SAVE_OVERDUE_TEXT,
   saveRequestOutcome,
+  saveRequestText,
   STOP_WAITING_TEXT,
 } from "./compute-vm-cloud-home-status";
 
@@ -259,6 +260,79 @@ describe("the cloud /home save line", () => {
     expect(screen.queryByText(/Start it to retry/)).toBeNull();
   });
 
+  it("while held and overdue: only the hold's alert, never 'try Save /home now'", () => {
+    const held = {
+      case: "running",
+      last_save_at: minutesAgo(120),
+      alerted: true,
+      volume_id: "vol-1",
+    };
+    render(
+      <CloudHomeSaveStatus
+        vm={vm(
+          {},
+          {
+            last_save_at: minutesAgo(120),
+            save_overdue: true,
+            error: "the volume's HEAD needs repair",
+            save_held: held,
+          },
+        )}
+        now={NOW}
+      />,
+    );
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent(/Saving is paused/);
+    expect(screen.queryByText(/Try "Save \/home now"/)).toBeNull();
+  });
+
+  it("announces the hold, not the stored error or 'start it to retry'", () => {
+    const held = {
+      case: "start",
+      last_save_at: null,
+      alerted: true,
+      volume_id: "vol-1",
+    };
+    const { rerender } = render(
+      <CloudHomeSaveStatus
+        vm={vm({ state: "off", desired_state: "stopped" })}
+        now={NOW}
+      />,
+    );
+    rerender(
+      <CloudHomeSaveStatus
+        vm={vm(
+          { state: "off", desired_state: "stopped" },
+          {
+            restore_failed: true,
+            restore_failures: 1,
+            error: "Restoring /home failed: HEAD needs repair",
+            save_held: held,
+          },
+        )}
+        now={NOW}
+      />,
+    );
+    const status = screen.queryByRole("status");
+    expect(status?.textContent ?? "").not.toMatch(/retry|HEAD needs repair/);
+    expect(screen.getByRole("alert")).toHaveTextContent(/can't be loaded/);
+  });
+
+  it("a finished request whose outcome isn't recorded says so", () => {
+    // (a hub without per-request outcomes: an older request than the latest)
+    const status = {
+      save_done_seq: 9,
+      save_done_ok: true,
+      last_save_bytes: 10,
+    } as any;
+    expect(saveRequestOutcome(status, 9)).toBe("saved");
+    expect(saveRequestOutcome(status, 7)).toBe("unknown");
+    expect(saveRequestText("unknown", status)).toMatch(
+      /outcome isn't recorded/,
+    );
+  });
+
   it("a request keeps the outcome of the save that first covered it", () => {
     const status = {
       save_done_seq: 8,
@@ -441,6 +515,22 @@ describe("the cloud /home save line", () => {
     ).toBe(false);
     expect(canSaveCloudHomeNow(vm({ desired_state: "stopped" }))).toBe(false);
     expect(canSaveCloudHomeNow(vm({ state: "starting" }))).toBe(false);
+    // not while saving is held for a repair (such a save is refused)
+    expect(
+      canSaveCloudHomeNow(
+        vm(
+          {},
+          {
+            save_held: {
+              case: "running",
+              last_save_at: null,
+              alerted: true,
+              volume_id: "vol-1",
+            },
+          },
+        ),
+      ),
+    ).toBe(false);
   });
 
   it("formats durations compactly", () => {
@@ -521,13 +611,25 @@ describe("the cloud /home save line", () => {
         5,
       ),
     ).toBe("saved");
-    // a later save covering the request counts
+    // a later save covering the request counts, by its recorded range
+    expect(
+      saveRequestOutcome(
+        {
+          ...status,
+          save_done_seq: 7,
+          save_done_ok: true,
+          save_outcomes: [{ from: 1, to: 7, ok: true }],
+        },
+        5,
+      ),
+    ).toBe("saved");
+    // without a range covering it, its outcome is unknown
     expect(
       saveRequestOutcome(
         { ...status, save_done_seq: 7, save_done_ok: true },
         5,
       ),
-    ).toBe("saved");
+    ).toBe("unknown");
     expect(
       saveRequestOutcome({ ...status, save_done_seq: 4, saving: true }, 5),
     ).toBe("saving");

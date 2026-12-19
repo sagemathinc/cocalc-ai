@@ -276,6 +276,8 @@ describe("compute.saveCloudHome", () => {
       save_done_seq: 0,
       save_done_ok: null,
       save_overdue: false,
+      save_outcomes: [],
+      save_held: null,
     });
     const text = JSON.stringify(vm);
     for (const secret of [
@@ -287,6 +289,50 @@ describe("compute.saveCloudHome", () => {
       "restored_instance",
     ]) {
       expect(text).not.toContain(secret);
+    }
+  });
+
+  it("while saving is held: only the hold's case, last save, alerted and the volume id leave; never episode or revision internals", async () => {
+    const EPISODE = "55555555-5555-4555-8555-555555555555";
+    homeRow = home({
+      error: "the volume's HEAD needs repair",
+      repair_required_at: new Date("2026-12-18T09:00:00Z"),
+      repair_revision: "3",
+      repair_episode_id: EPISODE,
+      stop_blocked_episode_id: EPISODE,
+      restore_failed_episode_id: EPISODE,
+      // (the status query's own columns)
+      repair_restored: true,
+      repair_start_failed: false,
+      repair_alerted: false,
+      save_outcomes: [
+        { from: 1, to: 1, ok: true },
+        { from: 2, to: 2, ok: false, extra: "x" },
+        { from: "bad" },
+      ],
+    });
+    const vm = await saveCloudHome(request());
+    expect(vm.cloud_home_status).toMatchObject({
+      save_held: {
+        case: "running",
+        last_save_at: new Date("2026-12-16T10:15:00Z"),
+        alerted: false,
+        volume_id: "44444444-4444-4444-8444-444444444444",
+      },
+      save_outcomes: [
+        { from: 1, to: 1, ok: true },
+        { from: 2, to: 2, ok: false },
+      ],
+    });
+    expect(Object.keys(vm.cloud_home_status!.save_held!).sort()).toEqual([
+      "alerted",
+      "case",
+      "last_save_at",
+      "volume_id",
+    ]);
+    const text = JSON.stringify(vm);
+    for (const internal of [EPISODE, "repair_revision", "episode", "extra"]) {
+      expect(text).not.toContain(internal);
     }
   });
 

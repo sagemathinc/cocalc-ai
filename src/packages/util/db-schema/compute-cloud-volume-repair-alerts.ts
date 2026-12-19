@@ -6,8 +6,8 @@
 import { Table } from "./types";
 
 // Admin alerts and owner notices about a cloud /home repair hold, once per
-// hold episode and kind, delivered by a sweep that claims each row
-// atomically and retries until delivered (server/compute/cloud-home/
+// hold episode and kind, delivered by a sweep that locks each row while it
+// sends and retries (with backoff) until delivered (server/compute/cloud-home/
 // repair-alerts.ts). Ids and timestamps only: no owner names, paths or
 // error text.
 Table({
@@ -34,8 +34,10 @@ Table({
       pg_default: "NOW()",
       desc: "When the row was made.",
     },
-    claimed_by: { type: "string", desc: "The sweeper delivering it now." },
-    claimed_at: { type: "timestamp", desc: "When it was claimed." },
+    next_attempt_at: {
+      type: "timestamp",
+      desc: "After a failed delivery: not retried before this (backoff).",
+    },
     attempts: {
       type: "integer",
       not_null: true,

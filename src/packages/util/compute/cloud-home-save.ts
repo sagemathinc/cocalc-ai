@@ -49,10 +49,11 @@ export function cloudHomeSaveRequestOutcome(
       return { ok: range.ok === true };
     }
   }
-  // (a hub without per-request outcomes: only the latest save's is known)
-  if (!status.save_outcomes?.length) {
-    return { ok: status.save_done_ok ?? null };
-  }
+  // (not in the recorded outcomes, e.g. from a hub that didn't record
+  //  them: only the request the latest save ended on has a known outcome;
+  //  an older one may have been covered by an earlier save that went
+  //  differently)
+  if (seq === done) return { ok: status.save_done_ok ?? null };
   return { ok: null };
 }
 

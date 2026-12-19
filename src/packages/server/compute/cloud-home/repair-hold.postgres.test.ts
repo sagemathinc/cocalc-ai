@@ -37,24 +37,43 @@ jest.mock("@cocalc/backend/logger", () => ({
   }),
 }));
 
-// The message system as adminAlert uses it here: deduplicated by subject
-// (a repeat returns the earlier message's id).
-const sent: Array<{ id: number; subject: string; body: string }> = [];
+// adminAlert as the real one behaves: messages/send.ts's dedup is a SELECT
+// of a recent message with the same subject AND recipients, then an INSERT
+// (not atomic; recipient-dependent and time-limited), both on the caller's
+// client when given. Here into a messages table, with hooks between the
+// steps to make races and crashes.
+let admins: string[] = ["admin-1"];
 let adminMode: "ok" | "no-admins" | "fail" = "ok";
-let beforeSend: (() => Promise<void>) | undefined;
+let calls = 0;
+let beforeInsert: ((db: any) => Promise<void>) | undefined;
+let afterInsert: (() => Promise<void>) | undefined;
+jest.mock("@cocalc/server/messages/send", () => ({
+  __esModule: true,
+  afterMessageCommitted: jest.fn(async () => {}),
+}));
 jest.mock("@cocalc/server/messages/admin-alert", () => ({
   __esModule: true,
   default: jest.fn(async (opts: any) => {
-    await beforeSend?.();
+    calls += 1;
     if (adminMode === "fail") throw new Error("database unavailable");
     if (adminMode === "no-admins") return undefined;
     expect(opts.errorOnFail).toBe(true);
-    expect(opts.dedupBySubject).toBe(true);
-    const earlier = sent.find((m) => m.subject === opts.subject);
-    if (earlier) return earlier.id;
-    const id = sent.length + 1;
-    sent.push({ id, subject: opts.subject, body: opts.body });
-    return id;
+    const subject = `Admin Alert - ${opts.subject}`;
+    const db = opts.client ?? pool;
+    const { rows } = await db.query(
+      `SELECT id FROM messages WHERE subject=$1 AND to_ids=$2
+          AND sent >= NOW() - interval '4 hours' LIMIT 1`,
+      [subject, admins],
+    );
+    if (rows[0]) return rows[0].id;
+    await beforeInsert?.(db);
+    const inserted = await db.query(
+      `INSERT INTO messages(subject, body, to_ids, system_notice, sent)
+       VALUES ($1, $2, $3, true, NOW()) RETURNING id`,
+      [subject, `${opts.body}`, admins],
+    );
+    await afterInsert?.();
+    return inserted.rows[0].id;
   }),
 }));
 
@@ -67,6 +86,8 @@ import {
 import {
   beginCloudHomeFinalSave,
   blockCloudHomeFinalSave,
+  cancelCloudHomeFinalSave,
+  recordCloudVolumePushSkipped,
   ensureCloudVolume,
   finishCloudHomeSaveRequests,
   getVmCloudVolume,
@@ -97,6 +118,8 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
       max: 6,
       options: `-c search_path=${schema} -c statement_timeout=15000`,
     });
+    // (a test terminates a sender's connection)
+    pool.on("error", () => {});
     // as created from util/db-schema/compute-cloud-volumes.ts and
     // compute-cloud-volume-repair-alerts.ts
     await pool.query(`
@@ -125,10 +148,12 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
         id uuid PRIMARY KEY, episode_id uuid NOT NULL, volume_id uuid NOT NULL,
         vm_id uuid, kind varchar(16) NOT NULL
           CHECK (kind IN ('initial','age24h','cleared')),
-        created timestamp NOT NULL DEFAULT NOW(), claimed_by text,
-        claimed_at timestamp, attempts integer NOT NULL DEFAULT 0,
+        created timestamp NOT NULL DEFAULT NOW(),
+        next_attempt_at timestamp, attempts integer NOT NULL DEFAULT 0,
         delivered_at timestamp, message_id integer, superseded_at timestamp,
         last_error text, UNIQUE (episode_id, kind));
+      CREATE TABLE messages(id serial PRIMARY KEY, subject text, body text,
+        to_ids text[], system_notice boolean, sent timestamp);
       CREATE TABLE compute_vms(id uuid PRIMARY KEY, state text,
         desired_state text, metadata jsonb,
         instance_generation bigint DEFAULT 1, deleted_at timestamp,
@@ -151,11 +176,14 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
   });
 
   beforeEach(async () => {
-    sent.length = 0;
+    admins = ["admin-1"];
     adminMode = "ok";
-    beforeSend = undefined;
-    // (each test's alerts only)
+    calls = 0;
+    beforeInsert = undefined;
+    afterInsert = undefined;
+    // (each test's alerts and messages only)
     await pool.query("DELETE FROM compute_cloud_volume_repair_alerts");
+    await pool.query("DELETE FROM messages");
     await pool.query(
       "UPDATE compute_cloud_volumes SET repair_required_at=NULL, repair_episode_id=NULL",
     );
@@ -193,6 +221,14 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
   }
 
   const row = async (vm_id: string) => (await getVmCloudVolume(vm_id, "home"))!;
+  const messages = async () =>
+    (await pool.query("SELECT id, subject, body FROM messages ORDER BY id"))
+      .rows;
+  /** failed deliveries are due again now (skip the backoff) */
+  const dueNow = () =>
+    pool.query(
+      "UPDATE compute_cloud_volume_repair_alerts SET next_attempt_at=NULL",
+    );
   const mark = (id: string) =>
     recordCloudVolumeRepairRequired(id, "HEAD needs repair", { push: true });
   /** the hub's reviewed repair, written directly (not in this PR) */
@@ -427,10 +463,146 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
     });
   });
 
+  test("'saving is paused' only while /home is live on a running VM; otherwise neutral", async () => {
+    const v = await restored();
+    const vm_id = v.vm_id!;
+    await mark(v.id);
+    const held = async () =>
+      (await cloudHomeStatuses([vm_id])).get(vm_id)!.save_held?.case;
+    expect(await held()).toBe("running");
+    // same generation (restored), but the VM isn't ready and running
+    for (const [state, desired] of [
+      ["ready", "stopped"],
+      ["stopping", "stopped"],
+      ["off", "stopped"],
+      ["starting", "running"],
+    ]) {
+      await pool.query(
+        "UPDATE compute_vms SET state=$2, desired_state=$3 WHERE id=$1",
+        [vm_id, state, desired],
+      );
+      expect([state, desired, await held()]).toEqual([
+        state,
+        desired,
+        "neutral",
+      ]);
+    }
+    // deleted
+    await pool.query(
+      "UPDATE compute_vms SET state='ready', desired_state='running', deleted_at=NOW() WHERE id=$1",
+      [vm_id],
+    );
+    expect(await held()).toBe("neutral");
+    // ready and running, but another generation than the one restored
+    await pool.query(
+      "UPDATE compute_vms SET deleted_at=NULL, instance_generation=2 WHERE id=$1",
+      [vm_id],
+    );
+    expect(await held()).toBe("neutral");
+  });
+
+  test("a stale attempt can't cancel a stop, record skipped saves or an initialized volume", async () => {
+    const v = await restored();
+    const vm_id = v.vm_id!;
+    await mark(v.id);
+    await beginCloudHomeFinalSave(vm_id, i1(vm_id));
+    await blockCloudHomeFinalSave(vm_id, i1(vm_id), "repair", "needs repair");
+    const episode = (await row(vm_id)).repair_episode_id;
+    // attempt 2 (worker w2) owns the work now
+    const stale = { id: randomUUID(), worker_id: "w1", attempt: 1 };
+    await pool.query(
+      `INSERT INTO compute_resource_work(id, state, locked_by, locked_at, attempt)
+       VALUES ($1, 'in_progress', 'w2', NOW(), 2)`,
+      [stale.id],
+    );
+    const fresh = randomUUID();
+    await pool.query(
+      `INSERT INTO compute_cloud_volumes(id, vm_id, role, state, repair_revision)
+       VALUES ($1, $2, 'ckpt', 'new', 0)`,
+      [fresh, vm_id],
+    );
+    for (const write of [
+      () => cancelCloudHomeFinalSave(vm_id, i1(vm_id)),
+      () => recordCloudVolumePushSkipped(v.id),
+      () => recordCloudVolumeInitialized(fresh),
+    ]) {
+      await expect(runWithComputeWorkLease(stale, write)).rejects.toThrow(
+        /lease was lost/,
+      );
+    }
+    expect(await row(vm_id)).toMatchObject({
+      stop_blocked: "repair",
+      stop_blocked_episode_id: episode,
+      push_skipped_since: null,
+    });
+    const { rows } = await pool.query(
+      "SELECT state FROM compute_cloud_volumes WHERE id=$1",
+      [fresh],
+    );
+    expect(rows).toEqual([{ state: "new" }]);
+    // the current attempt's cancellation clears the block and its tag
+    const current = { ...stale, worker_id: "w2", attempt: 2 };
+    expect(
+      await runWithComputeWorkLease(current, () =>
+        cancelCloudHomeFinalSave(vm_id, i1(vm_id)),
+      ),
+    ).toBe(true);
+    expect(await row(vm_id)).toMatchObject({
+      stop_blocked: null,
+      stop_blocked_episode_id: null,
+    });
+    expect(
+      await runWithComputeWorkLease(current, () =>
+        recordCloudVolumePushSkipped(v.id),
+      ),
+    ).toBeInstanceOf(Date);
+  });
+
+  test("a successful restore clears the stop block's and the failed start's tags", async () => {
+    const v = await restored();
+    const vm_id = v.vm_id!;
+    await mark(v.id);
+    await beginCloudHomeFinalSave(vm_id, i1(vm_id));
+    await blockCloudHomeFinalSave(vm_id, i1(vm_id), "repair", "needs repair");
+    await recordCloudVolumeRestoreFailure({
+      id: v.id,
+      instance: i1(vm_id),
+      error: "HEAD needs repair",
+      repair: true,
+    });
+    expect(await row(vm_id)).toMatchObject({
+      stop_blocked_episode_id: expect.any(String),
+    });
+    await pool.query(
+      "UPDATE compute_vms SET instance_generation=2 WHERE id=$1",
+      [vm_id],
+    );
+    expect(
+      await recordCloudVolumeRestore({
+        id: v.id,
+        instance: `${vm_id}:g2`,
+        head_snapshot: null,
+        head_generation: null,
+      }),
+    ).toBe("recorded");
+    const { rows } = await pool.query(
+      "SELECT stop_blocked, stop_blocked_episode_id, restore_failed_episode_id FROM compute_cloud_volumes WHERE id=$1",
+      [v.id],
+    );
+    expect(rows).toEqual([
+      {
+        stop_blocked: null,
+        stop_blocked_episode_id: null,
+        restore_failed_episode_id: null,
+      },
+    ]);
+  });
+
   test("admins are alerted once per hold episode and kind, with ids only", async () => {
     const v = await restored();
     await mark(v.id);
     expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 1 });
+    let sent = await messages();
     expect(sent).toHaveLength(1);
     expect(sent[0].subject).toContain(v.id);
     expect(sent[0].body).toContain(v.id);
@@ -438,7 +610,7 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
     // a repeat mark in the same episode: nothing new
     await mark(v.id);
     expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 0 });
-    expect(sent).toHaveLength(1);
+    expect(await messages()).toHaveLength(1);
     // a day into the hold: the age alert, once
     await pool.query(
       "UPDATE compute_cloud_volumes SET repair_required_at = NOW() - ($2::bigint * interval '1 millisecond') - interval '1 minute' WHERE id=$1",
@@ -446,6 +618,7 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
     );
     expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 1 });
     expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 0 });
+    sent = await messages();
     expect(sent.map((m) => m.subject)).toEqual([
       expect.stringContaining("initial"),
       expect.stringContaining("age24h"),
@@ -459,77 +632,178 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
     await endHold(v.id);
     await mark(v.id);
     expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 1 });
+    const sent = await messages();
     expect(sent).toHaveLength(2);
     expect(sent[0].subject).not.toBe(sent[1].subject);
     const { rows } = await pool.query(
-      "SELECT DISTINCT message_id FROM compute_cloud_volume_repair_alerts WHERE delivered_at IS NOT NULL",
+      "SELECT message_id FROM compute_cloud_volume_repair_alerts WHERE delivered_at IS NOT NULL ORDER BY created",
     );
-    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.message_id)).toEqual(sent.map((m) => m.id));
   });
 
-  test("competing sweepers send each alert once", async () => {
+  test("competing sweepers send each alert once, and each counts only its own deliveries", async () => {
     const vs = await Promise.all([restored(), restored(), restored()]);
     for (const v of vs) await mark(v.id);
+    // (a slow sender, so the sweeps overlap)
+    beforeInsert = () => new Promise((resolve) => setTimeout(resolve, 50));
     const results = await Promise.all([
-      sweepCloudVolumeRepairAlerts({ worker: "a" }),
-      sweepCloudVolumeRepairAlerts({ worker: "b" }),
-      sweepCloudVolumeRepairAlerts({ worker: "c" }),
+      sweepCloudVolumeRepairAlerts(),
+      sweepCloudVolumeRepairAlerts(),
+      sweepCloudVolumeRepairAlerts(),
     ]);
     expect(results.reduce((n, r) => n + r.delivered, 0)).toBe(3);
-    expect(sent).toHaveLength(3);
+    expect(await messages()).toHaveLength(3);
+    expect(calls).toBe(3);
   });
 
-  test("a crash after the send: the stale claim is taken over and the retry sends nothing new", async () => {
+  test("while one sweeper is sending an alert, another doesn't take it over", async () => {
     const v = await restored();
     await mark(v.id);
-    // the first sweeper sends, then dies before recording delivery
-    const spy = jest.spyOn(pool, "query").mockImplementation(async function (
-      this: any,
-      ...args: any[]
-    ) {
-      if (`${args[0]}`.includes("SET delivered_at=NOW()")) {
-        throw new Error("crashed");
-      }
-      return (Pool.prototype.query as any).apply(this, args);
-    } as any);
-    await expect(
-      sweepCloudVolumeRepairAlerts({ worker: "dead" }),
-    ).rejects.toThrow("crashed");
-    spy.mockRestore();
-    expect(sent).toHaveLength(1);
-    // the claim is still fresh: another sweeper leaves it
-    expect(await sweepCloudVolumeRepairAlerts({ worker: "w" })).toEqual({
-      delivered: 0,
-    });
-    // stale: taken over, and the message system returns the earlier one
-    await pool.query(
-      "UPDATE compute_cloud_volume_repair_alerts SET claimed_at = NOW() - interval '1 hour'",
-    );
-    expect(await sweepCloudVolumeRepairAlerts({ worker: "w" })).toEqual({
-      delivered: 1,
-    });
-    expect(sent).toHaveLength(1);
-    const { rows } = await pool.query(
-      "SELECT message_id, attempts FROM compute_cloud_volume_repair_alerts",
-    );
-    expect(rows).toEqual([{ message_id: 1, attempts: 2 }]);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let sending!: () => void;
+    const started = new Promise<void>((resolve) => (sending = resolve));
+    beforeInsert = async () => {
+      beforeInsert = undefined;
+      sending();
+      await gate;
+    };
+    const first = sweepCloudVolumeRepairAlerts();
+    await started;
+    // (however long the first send takes: no claim expires)
+    expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 0 });
+    release();
+    expect(await first).toEqual({ delivered: 1 });
+    expect(calls).toBe(1);
+    expect(await messages()).toHaveLength(1);
   });
 
-  test("no admin to send to, or a failed send: not delivered, retried", async () => {
+  test("a send whose delivery record fails commits no message: the retry sends it once", async () => {
+    const v = await restored();
+    await mark(v.id);
+    const connect = pool.connect.bind(pool);
+    let crashed = false;
+    // (only the sweep's own transaction: pool.query connects with a
+    //  callback, and is left alone)
+    const spy = jest.spyOn(pool, "connect").mockImplementation(((
+      ...args: any[]
+    ) => {
+      if (args.length) return (connect as any)(...args);
+      return wrapped();
+    }) as any);
+    const wrapped = async () => {
+      const client: any = await connect();
+      const query = client.query.bind(client);
+      client.query = async (...args: any[]) => {
+        if (!crashed && `${args[0]}`.includes("SET delivered_at=NOW()")) {
+          crashed = true;
+          throw new Error("crashed");
+        }
+        return await query(...args);
+      };
+      return client;
+    };
+    try {
+      await expect(sweepCloudVolumeRepairAlerts()).rejects.toThrow("crashed");
+    } finally {
+      spy.mockRestore();
+    }
+    // (the message was in the same transaction)
+    expect(await messages()).toHaveLength(0);
+    expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 1 });
+    const sent = await messages();
+    expect(sent).toHaveLength(1);
+    const { rows } = await pool.query(
+      "SELECT message_id FROM compute_cloud_volume_repair_alerts",
+    );
+    expect(rows).toEqual([{ message_id: sent[0].id }]);
+  });
+
+  test("a sender stalled after the dedup check loses its connection: a new sweeper sends, and the stalled one stores nothing", async () => {
+    const v = await restored();
+    await mark(v.id);
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => (resume = resolve));
+    let stalled!: (pid: number) => void;
+    const pid = new Promise<number>((resolve) => (stalled = resolve));
+    beforeInsert = async (db) => {
+      beforeInsert = undefined;
+      const { rows } = await db.query("SELECT pg_backend_pid() AS pid");
+      stalled(rows[0].pid);
+      await gate;
+    };
+    const old = sweepCloudVolumeRepairAlerts();
+    // its connection is lost (its lock and transaction with it)
+    await pool.query("SELECT pg_terminate_backend($1)", [await pid]);
+    expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 1 });
+    resume();
+    await expect(old).rejects.toThrow();
+    expect(await messages()).toHaveLength(1);
+    expect(calls).toBe(2);
+  });
+
+  test("no admin to send to, or a failed send: not delivered, retried after a backoff", async () => {
     const v = await restored();
     await mark(v.id);
     for (const mode of ["no-admins", "fail"] as const) {
       adminMode = mode;
+      await dueNow();
       expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 0 });
       const status = (await cloudHomeStatuses([v.vm_id!])).get(v.vm_id!)!;
       expect(status.save_held?.alerted).toBe(false);
     }
     const { rows } = await pool.query(
-      "SELECT last_error, claimed_by FROM compute_cloud_volume_repair_alerts",
+      "SELECT last_error, attempts, next_attempt_at > NOW() AS backing_off FROM compute_cloud_volume_repair_alerts",
     );
-    expect(rows).toEqual([{ last_error: "send failed", claimed_by: null }]);
+    expect(rows).toEqual([
+      { last_error: "send failed", attempts: 2, backing_off: true },
+    ]);
     adminMode = "ok";
+    // (backing off: not yet)
+    expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 0 });
+    await dueNow();
     expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 1 });
+  });
+
+  test("alerts that keep failing don't starve the others", async () => {
+    const failing = [];
+    for (let i = 0; i < 20; i++) failing.push(await restored());
+    for (const v of failing) await mark(v.id);
+    const ok = await restored();
+    await mark(ok.id);
+    // (the alert rows, made by a pass whose sends all fail; then the 20
+    //  failing ones are the oldest, and nothing has been tried yet)
+    adminMode = "fail";
+    await sweepCloudVolumeRepairAlerts();
+    adminMode = "ok";
+    await pool.query(
+      `UPDATE compute_cloud_volume_repair_alerts
+          SET attempts=0, next_attempt_at=NULL, last_error=NULL,
+              created = CASE WHEN volume_id=$1 THEN NOW() ELSE NOW() - interval '1 hour' END`,
+      [ok.id],
+    );
+    const failIds = new Set(failing.map((v) => v.id));
+    const mock = jest.requireMock("@cocalc/server/messages/admin-alert")
+      .default as jest.Mock;
+    const real = mock.getMockImplementation()!;
+    mock.mockImplementation(async (opts: any) => {
+      if ([...failIds].some((id) => opts.subject.includes(id))) {
+        calls += 1;
+        throw new Error("send failed");
+      }
+      return await real(opts);
+    });
+    try {
+      // the 20 oldest fail (and back off) ...
+      expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 0 });
+      // ... and the next pass reaches the newest
+      expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 1 });
+    } finally {
+      mock.mockImplementation(real);
+    }
+    const sent = await messages();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].subject).toContain(ok.id);
   });
 
   test("an alert whose hold ended (or became another) is never sent", async () => {
@@ -539,33 +813,38 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
     await sweepCloudVolumeRepairAlerts();
     await endHold(v.id);
     adminMode = "ok";
+    await dueNow();
     expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 0 });
-    expect(sent).toHaveLength(0);
-    const { rows } = await pool.query(
+    expect(await messages()).toHaveLength(0);
+    let { rows } = await pool.query(
       "SELECT superseded_at IS NOT NULL AS superseded FROM compute_cloud_volume_repair_alerts",
     );
     expect(rows).toEqual([{ superseded: true }]);
-    // ended between the claim and the send: rechecked, superseded
+    // a new hold: its own alert, sent; the old one stays superseded
     await mark(v.id);
-    // (the recheck runs right before sending)
-    const original = pool.query.bind(pool);
-    const spy = jest
-      .spyOn(pool, "query")
-      .mockImplementation(async (...args: any[]) => {
-        if (`${args[0]}`.includes("repair_episode_id=$2")) {
-          await original(
-            "UPDATE compute_cloud_volumes SET repair_required_at=NULL, repair_episode_id=NULL WHERE id=$1",
-            [v.id],
-          );
-        }
-        return await (original as any)(...args);
-      });
-    try {
-      expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 0 });
-    } finally {
-      spy.mockRestore();
-    }
-    expect(sent).toHaveLength(0);
+    expect(await sweepCloudVolumeRepairAlerts()).toEqual({ delivered: 1 });
+    ({ rows } = await pool.query(
+      "SELECT superseded_at IS NOT NULL AS superseded, delivered_at IS NOT NULL AS delivered FROM compute_cloud_volume_repair_alerts ORDER BY created",
+    ));
+    expect(rows).toEqual([
+      { superseded: true, delivered: false },
+      { superseded: false, delivered: true },
+    ]);
+  });
+
+  test("a request's outcome: only the latest one is known without recorded outcomes", () => {
+    // (a hub without per-request outcomes, or a mixed-version answer)
+    const legacy = { save_done_seq: 2, save_done_ok: true, save_outcomes: [] };
+    expect(cloudHomeSaveRequestOutcome(legacy, 2)).toEqual({ ok: true });
+    expect(cloudHomeSaveRequestOutcome(legacy, 1)).toEqual({ ok: null });
+    expect(cloudHomeSaveRequestOutcome(legacy, 3)).toBeUndefined();
+    const mixed = {
+      save_done_seq: 5,
+      save_done_ok: true,
+      save_outcomes: [{ from: 5, to: 5, ok: true }],
+    };
+    expect(cloudHomeSaveRequestOutcome(mixed, 4)).toEqual({ ok: null });
+    expect(cloudHomeSaveRequestOutcome(mixed, 5)).toEqual({ ok: true });
   });
 
   test("the owner's texts", () => {

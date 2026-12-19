@@ -41,7 +41,8 @@ export interface CloudHomeStatusRow {
   /** the volume's id, for the owner's reference */
   id?: string | null;
   repair_required_at?: Date | string | null;
-  /** held, and /home is restored on the VM's current instance */
+  /** held, and /home is live on the VM: its current instance restored it,
+   * and the VM is ready, not deleted, and meant to keep running */
   repair_restored?: boolean | null;
   /** held, and the current instance's start failed in this hold */
   repair_start_failed?: boolean | null;
@@ -150,7 +151,11 @@ export async function cloudHomeStatuses(
                 AS restore_failed,
               ${saveOverdueSql("$2", "$3")} AS save_overdue,
               v.save_outcomes, v.id, v.repair_required_at,
-              v.restored_instance = vm.id || ':g' || vm.instance_generation
+              -- (case a: /home is live on a running VM, the VM's current
+              --  instance restored it, and it is meant to keep running)
+              (v.restored_instance = vm.id || ':g' || vm.instance_generation
+                AND vm.deleted_at IS NULL AND vm.state = 'ready'
+                AND vm.desired_state = 'running')
                 AS repair_restored,
               (v.restore_failed_instance = vm.id || ':g' || vm.instance_generation
                 AND v.restore_failed_episode_id = v.repair_episode_id)

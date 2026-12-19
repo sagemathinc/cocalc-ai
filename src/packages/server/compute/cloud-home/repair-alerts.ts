@@ -15,41 +15,48 @@
 // - The rows are created by the sweep from the volumes themselves, so a
 //   hold whose alert row was never written (a crash right after the mark)
 //   is recovered on the next pass.
-// - The sweep claims rows atomically (FOR UPDATE SKIP LOCKED; a claim older
-//   than CLAIM_STALE_MS is taken over), rechecks the hold before sending,
-//   and records delivery only under its own claim. An alert whose episode
-//   ended, or was replaced by a new one, is superseded and never sent.
-// - The episode and kind are in the subject, and the message system dedups
-//   by subject: a crash after the send and before the record sends nothing
-//   new on the retry (it returns the earlier message), and an alert of
-//   another episode is never taken for this one.
-// - A site with no admin to send to: not delivered (the owner is then told
-//   to contact support), logged, retried.
+// - Exactly once: the message is stored in the same transaction that
+//   records the alert as delivered (adminAlert's `client`), with the
+//   alert's row locked (SELECT ... FOR UPDATE SKIP LOCKED) and recorded
+//   only if still undelivered (UPDATE ... WHERE delivered_at IS NULL
+//   RETURNING; else the whole transaction, message included, rolls back).
+//   The row is unique per episode and kind, so a second message for one
+//   alert can never be committed: another sweeper skips the locked row, and
+//   a sender that stalls or loses its connection commits nothing (its lock
+//   and its message go with its transaction). There are no claims that
+//   expire, and nothing to find after a crash.
+// - A sweep counts only the deliveries it committed itself.
+// - The hold is rechecked under the lock before sending: an alert whose
+//   hold ended, or became another episode, is superseded and never sent.
+// - A failed send (or a site with no admin to send to, so the owner is told
+//   to contact support) is retried with backoff (up to an hour); the oldest
+//   failing alerts can't starve the others (least-tried first).
 // - The text is fixed: volume and VM ids only.
 
-import { randomUUID } from "node:crypto";
 import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import adminAlert from "@cocalc/server/messages/admin-alert";
+import { afterMessageCommitted } from "@cocalc/server/messages/send";
 import { seedCloudVolumeRepairEpisodes } from "./volumes";
 
 const logger = getLogger("server:compute:cloud-home:repair-alerts");
 
 export const REPAIR_ALERT_AGE_MS = 24 * 60 * 60 * 1000;
-export const REPAIR_ALERT_CLAIM_STALE_MS = 10 * 60 * 1000;
-/** the message system's dedup window for these alerts: longer than any
- * retry of one alert */
-const DEDUP_MINUTES = 60 * 24 * 30;
+/** the longest wait before retrying a failed delivery */
+export const REPAIR_ALERT_MAX_BACKOFF_MS = 60 * 60 * 1000;
+/** at most this many deliveries tried per pass */
 const BATCH = 20;
 
 export type RepairAlertKind = "initial" | "age24h";
 
-interface ClaimedAlert {
+interface Alert {
   id: string;
   episode_id: string;
   volume_id: string;
   vm_id: string | null;
   kind: RepairAlertKind;
+  created: Date;
+  attempts: number;
 }
 
 export function repairAlertSubject(alert: {
@@ -94,126 +101,184 @@ async function createDueAlerts(): Promise<void> {
   );
 }
 
-/** Undelivered alerts whose hold ended or became another episode. */
+/** the WHERE of an alert whose hold ended or became another episode */
+const HOLD_ENDED_SQL = `NOT EXISTS (
+  SELECT 1 FROM compute_cloud_volumes v
+   WHERE v.id = a.volume_id AND v.repair_required_at IS NOT NULL
+     AND v.repair_episode_id = a.episode_id)`;
+
+/** Undelivered alerts whose hold ended or became another episode (rows a
+ * sender holds are skipped: it rechecks them itself). */
 async function supersedeEndedAlerts(): Promise<void> {
   await getPool().query(
-    `UPDATE compute_cloud_volume_repair_alerts a
-        SET superseded_at=NOW(), claimed_by=NULL, claimed_at=NULL
-      WHERE a.delivered_at IS NULL AND a.superseded_at IS NULL
-        AND a.kind IN ('initial', 'age24h')
-        AND NOT EXISTS (
-          SELECT 1 FROM compute_cloud_volumes v
-           WHERE v.id = a.volume_id AND v.repair_required_at IS NOT NULL
-             AND v.repair_episode_id = a.episode_id)`,
+    `UPDATE compute_cloud_volume_repair_alerts
+        SET superseded_at=NOW()
+      WHERE id IN (
+        SELECT a.id FROM compute_cloud_volume_repair_alerts a
+         WHERE a.delivered_at IS NULL AND a.superseded_at IS NULL
+           AND a.kind IN ('initial', 'age24h') AND ${HOLD_ENDED_SQL}
+         FOR UPDATE SKIP LOCKED)`,
   );
 }
 
-async function claimAlerts(worker: string): Promise<ClaimedAlert[]> {
-  const { rows } = await getPool().query(
-    `UPDATE compute_cloud_volume_repair_alerts
-        SET claimed_by=$1, claimed_at=NOW(), attempts=COALESCE(attempts, 0) + 1
-      WHERE id IN (
-        SELECT id FROM compute_cloud_volume_repair_alerts
-         WHERE delivered_at IS NULL AND superseded_at IS NULL
-           AND kind IN ('initial', 'age24h')
-           AND (claimed_at IS NULL
-                OR claimed_at <= NOW() - ($2::bigint * interval '1 millisecond'))
-         ORDER BY created, id
-         LIMIT $3 FOR UPDATE SKIP LOCKED)
-      RETURNING id, episode_id, volume_id, vm_id, kind`,
-    [worker, REPAIR_ALERT_CLAIM_STALE_MS, BATCH],
+type Db = { query: (sql: string, params?: any[]) => Promise<any> };
+
+/** Lock the next alert due for delivery (skipping those another sender
+ * holds, and those tried in this pass). */
+async function lockNextDue(db: Db, skip: string[]): Promise<Alert | undefined> {
+  const { rows } = await db.query(
+    `SELECT id, episode_id, volume_id, vm_id, kind, created, attempts
+       FROM compute_cloud_volume_repair_alerts
+      WHERE delivered_at IS NULL AND superseded_at IS NULL
+        AND kind IN ('initial', 'age24h')
+        AND COALESCE(next_attempt_at, 'epoch') <= NOW()
+        AND NOT (id = ANY($1::uuid[]))
+      ORDER BY attempts, created, id
+      LIMIT 1 FOR UPDATE SKIP LOCKED`,
+    [skip],
   );
-  return rows.map((row) => ({
+  const row = rows[0];
+  if (!row) return undefined;
+  return {
     id: `${row.id}`,
     episode_id: `${row.episode_id}`,
     volume_id: `${row.volume_id}`,
     vm_id: row.vm_id == null ? null : `${row.vm_id}`,
     kind: row.kind,
-  }));
+    created: row.created,
+    attempts: Number(row.attempts ?? 0),
+  };
 }
 
-/** The alert's hold is still the volume's current one. */
-async function stillHeld(alert: ClaimedAlert): Promise<boolean> {
-  const { rows } = await getPool().query(
+type Outcome = { delivered: number } | "superseded" | "failed";
+
+/** With the alert's row locked (in db's transaction). */
+async function deliverLocked(db: Db, alert: Alert): Promise<Outcome> {
+  const { rows: held } = await db.query(
     `SELECT 1 FROM compute_cloud_volumes
       WHERE id=$1 AND repair_required_at IS NOT NULL AND repair_episode_id=$2`,
     [alert.volume_id, alert.episode_id],
   );
-  return rows.length > 0;
-}
-
-async function release(
-  alert: ClaimedAlert,
-  worker: string,
-  error: string,
-): Promise<void> {
-  await getPool().query(
-    `UPDATE compute_cloud_volume_repair_alerts
-        SET claimed_by=NULL, claimed_at=NULL, last_error=$3
-      WHERE id=$1 AND claimed_by=$2`,
-    [alert.id, worker, error.slice(0, 500)],
-  );
-}
-
-async function deliver(alert: ClaimedAlert, worker: string): Promise<boolean> {
-  if (!(await stillHeld(alert))) {
-    await getPool().query(
-      `UPDATE compute_cloud_volume_repair_alerts
-          SET superseded_at=NOW(), claimed_by=NULL, claimed_at=NULL
-        WHERE id=$1 AND claimed_by=$2 AND delivered_at IS NULL`,
-      [alert.id, worker],
+  if (!held.length) {
+    await db.query(
+      `UPDATE compute_cloud_volume_repair_alerts SET superseded_at=NOW()
+        WHERE id=$1`,
+      [alert.id],
     );
-    return false;
+    return "superseded";
   }
   let message_id: number | undefined;
+  let error: string | undefined;
+  // (a failed send doesn't abort the transaction: its failure is recorded)
+  await db.query("SAVEPOINT repair_alert_send");
   try {
     message_id = await adminAlert({
       subject: repairAlertSubject(alert),
       body: repairAlertBody(alert),
       errorOnFail: true,
       dedupBySubject: true,
-      dedupMinutes: DEDUP_MINUTES,
+      client: db,
     });
+    if (message_id == null) error = "no recipient";
   } catch (err) {
+    await db.query("ROLLBACK TO SAVEPOINT repair_alert_send");
     logger.warn("cloud /home repair alert not sent (retried)", {
       volume_id: alert.volume_id,
       kind: alert.kind,
       err: `${err}`.slice(0, 200),
     });
-    await release(alert, worker, "send failed");
-    return false;
+    error = "send failed";
   }
   if (message_id == null) {
-    // (no admin to send it to: not delivered; the owner is told to
-    //  contact support)
-    logger.warn("cloud /home repair alert: no admin to send it to", {
-      volume_id: alert.volume_id,
-      kind: alert.kind,
-    });
-    await release(alert, worker, "no recipient");
-    return false;
+    if (error === "no recipient") {
+      logger.warn("cloud /home repair alert: no admin to send it to", {
+        volume_id: alert.volume_id,
+        kind: alert.kind,
+      });
+    }
+    // (backoff: 1, 2, 4, ... minutes, at most an hour)
+    const backoffMs = Math.min(
+      REPAIR_ALERT_MAX_BACKOFF_MS,
+      60_000 * 2 ** Math.min(alert.attempts, 20),
+    );
+    await db.query(
+      `UPDATE compute_cloud_volume_repair_alerts
+          SET attempts=attempts + 1, last_error=$2,
+              next_attempt_at=NOW() + ($3::bigint * interval '1 millisecond')
+        WHERE id=$1`,
+      [alert.id, error ?? "send failed", backoffMs],
+    );
+    return "failed";
   }
-  await getPool().query(
+  const { rows } = await db.query(
     `UPDATE compute_cloud_volume_repair_alerts
-        SET delivered_at=NOW(), message_id=$3, last_error=NULL,
-            claimed_by=NULL, claimed_at=NULL
-      WHERE id=$1 AND claimed_by=$2 AND delivered_at IS NULL`,
-    [alert.id, worker, message_id],
+        SET delivered_at=NOW(), message_id=$2, attempts=attempts + 1,
+            last_error=NULL, next_attempt_at=NULL
+      WHERE id=$1 AND delivered_at IS NULL
+      RETURNING message_id`,
+    [alert.id, message_id],
   );
-  return true;
+  // (not ours to record: the whole transaction, message included, is
+  //  rolled back by the caller)
+  if (!rows.length) throw new AlertAlreadyDelivered();
+  return { delivered: Number(rows[0].message_id) };
+}
+
+class AlertAlreadyDelivered extends Error {
+  constructor() {
+    super("the alert was already delivered");
+  }
 }
 
 /** One pass: seed episodes of holds marked before them, create the due
- * alerts, supersede ended ones, then send what this sweeper claims. */
-export async function sweepCloudVolumeRepairAlerts({
-  worker = randomUUID(),
-}: { worker?: string } = {}): Promise<{ delivered: number }> {
+ * alerts, supersede ended ones, then deliver what is due. Returns how many
+ * deliveries this pass recorded (committed). */
+export async function sweepCloudVolumeRepairAlerts(): Promise<{
+  delivered: number;
+}> {
   await seedCloudVolumeRepairEpisodes();
   await createDueAlerts();
   await supersedeEndedAlerts();
   let delivered = 0;
-  for (const alert of await claimAlerts(worker)) {
-    if (await deliver(alert, worker)) delivered += 1;
+  const tried: string[] = [];
+  const client = await getPool().connect();
+  let broken: Error | undefined;
+  // (a connection lost while checked out: its error ends this pass, never
+  //  the process)
+  const onError = (err: Error) => {
+    broken = err;
+  };
+  client.on("error", onError);
+  try {
+    for (let i = 0; i < BATCH; i++) {
+      await client.query("BEGIN");
+      let outcome: Outcome | undefined;
+      try {
+        const alert = await lockNextDue(client, tried);
+        if (!alert) {
+          await client.query("ROLLBACK");
+          break;
+        }
+        tried.push(alert.id);
+        outcome = await deliverLocked(client, alert);
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK").catch((rollbackErr) => {
+          broken = rollbackErr;
+        });
+        if (err instanceof AlertAlreadyDelivered) continue;
+        throw err;
+      }
+      if (typeof outcome === "object") {
+        delivered += 1;
+        // (unread counts and the admins' notices, now that it exists)
+        await afterMessageCommitted(outcome.delivered);
+      }
+    }
+  } finally {
+    // (a connection that was lost or couldn't even roll back isn't reused)
+    client.removeListener("error", onError);
+    client.release(broken);
   }
   return { delivered };
 }

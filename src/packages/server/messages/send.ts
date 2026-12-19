@@ -34,6 +34,7 @@ export default async function send({
   dedupBySubject,
   requireAccountNoticeDelivery,
   operationalIncident,
+  client,
 }: {
   // account_id's of user (or users) to send the message to.
   to_ids: string[];
@@ -60,11 +61,22 @@ export default async function send({
   // Classify a named operator's incident for immediate critical-lane email.
   // Only internal system messages may set this flag.
   operationalIncident?: boolean;
+  // Store the message in this client's open transaction, so it exists only
+  // if the caller's transaction commits (e.g. with the caller's own record
+  // that it was sent, for exactly-once delivery). The dedup lookup uses it
+  // too. Nothing else happens before the commit: the caller then calls
+  // afterMessageCommitted(id) (unread counts, the account notice).
+  client?: { query: (sql: string, params?: any[]) => Promise<any> };
 }) {
   logger.debug("send a message");
   const isInternalSystemMessage = !from_id;
   if (operationalIncident && !isInternalSystemMessage) {
     throw Error("operational incidents must be internal system messages");
+  }
+  if (client && requireAccountNoticeDelivery) {
+    throw Error(
+      "a message stored in the caller's transaction gets its account notice after the commit",
+    );
   }
   if (operationalIncident && !requireAccountNoticeDelivery) {
     throw Error(
@@ -119,6 +131,7 @@ export default async function send({
       thread_id,
       maxAgeMinutes: dedupMinutes,
       dedupBySubject,
+      client,
     });
     if (id != null) {
       logger.debug(`message is duplicate of id=${id}`);
@@ -137,7 +150,7 @@ export default async function send({
   }
 
   // create the message
-  const { rows } = await pool.query(
+  const { rows } = await (client ?? pool).query(
     "INSERT INTO messages(from_id,to_ids,subject,body,system_notice,sent,thread_id) VALUES($1,$2,$3,$4,$5,NOW(),$6) RETURNING id",
     [from_id, to_ids, subject, body, isInternalSystemMessage, thread_id],
   );
@@ -148,6 +161,7 @@ export default async function send({
     // synchronous (instead of async) and much faster.
     testMessages.push({ id, from_id, to_ids, subject, body, thread_id });
   }
+  if (client) return id;
 
   updateUnread(to_ids); // don't block on this...
   if (isInternalSystemMessage) {
@@ -166,6 +180,32 @@ export default async function send({
     }
   }
   return id;
+}
+
+/** For a message stored in the caller's transaction (send's `client`),
+ * after the commit: what send does after storing a message (unread counts,
+ * the account notice of a system message). Never throws. */
+export async function afterMessageCommitted(id: number): Promise<void> {
+  try {
+    const { rows } = await getPool().query(
+      "SELECT from_id, to_ids, subject, body, system_notice FROM messages WHERE id=$1",
+      [id],
+    );
+    const message = rows[0];
+    if (!message) return;
+    updateUnread(message.to_ids ?? []);
+    if (message.system_notice) {
+      void mirrorSystemMessageToAccountNoticeBestEffort({
+        from_id: message.from_id,
+        to_ids: message.to_ids,
+        subject: message.subject,
+        body: message.body,
+        message_id: id,
+      });
+    }
+  } catch (err) {
+    logger.debug(`after a committed message: ${err}`);
+  }
 }
 
 async function updateUnread(account_ids) {
@@ -208,6 +248,7 @@ export async function getRecentMessage({
   thread_id,
   maxAgeMinutes,
   dedupBySubject = false,
+  client,
 }: {
   to_ids: string[];
   from_id: string;
@@ -216,8 +257,9 @@ export async function getRecentMessage({
   thread_id?: number | null;
   maxAgeMinutes: number;
   dedupBySubject?: boolean;
+  client?: { query: (sql: string, params?: any[]) => Promise<any> };
 }): Promise<number | undefined> {
-  const pool = getPool();
+  const pool = client ?? getPool();
   const query = `
   SELECT id FROM messages where
       to_ids=$1 AND from_id=$2 AND subject=$3 AND

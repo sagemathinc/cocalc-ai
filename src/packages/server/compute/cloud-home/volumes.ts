@@ -19,6 +19,13 @@
 //   attempt that still holds the VM's work lease, and a restore only for the
 //   VM's current instance generation: a late write from a reclaimed attempt
 //   can't replace its successor's marker.
+// - Every write the worker makes to a volume is fenced by its work lease
+//   (fencedVolumeUpdate): a reclaimed attempt's late write changes nothing.
+//   Deliberately not fenced: ensureCloudVolume (an idempotent insert of the
+//   VM's row, serialized by an advisory lock), the owner's requests from the
+//   API (requestCloudHomeSave, requestCloudHomeDiscard,
+//   clearCloudVolumeRestoreFailure: no work lease there), and the hub's
+//   sweeps that hold no lease (seedCloudVolumeRepairEpisodes).
 
 import { randomBytes, randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
@@ -398,6 +405,7 @@ export async function recordCloudVolumeRestore({
             restore_failed_instance=NULL, restore_failed_at=NULL,
             restore_failures=0, stop_instance=NULL, stop_requested_at=NULL,
             stop_attempt_at=NULL, stop_blocked=NULL,
+            stop_blocked_episode_id=NULL, restore_failed_episode_id=NULL,
             discard_requested_at=NULL, discard_requested_by=NULL,
             push_skipped_since=NULL
       WHERE id=$1 AND state='ready' AND vm_id=$5::uuid
@@ -474,7 +482,7 @@ export async function clearCloudVolumeRestoreFailure(
 
 /** The volume's repository was created (sb-cloud init exited 0). */
 export async function recordCloudVolumeInitialized(id: string): Promise<void> {
-  await getPool().query(
+  await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes SET state='ready', error=NULL, updated_at=NOW()
       WHERE id=$1 AND state='new'`,
     [id],
@@ -853,11 +861,12 @@ export async function cancelCloudHomeFinalSave(
   vm_id: string,
   instance: string,
 ): Promise<boolean> {
-  const { rowCount } = await getPool().query(
+  const rowCount = await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes
         SET stop_instance=NULL, stop_requested_at=NULL, stop_attempt_at=NULL,
-            stop_blocked=NULL, discard_requested_at=NULL,
-            discard_requested_by=NULL, updated_at=NOW()
+            stop_blocked=NULL, stop_blocked_episode_id=NULL,
+            discard_requested_at=NULL, discard_requested_by=NULL,
+            updated_at=NOW()
       WHERE vm_id=$1 AND role='home' AND stop_instance=$2`,
     [vm_id, instance],
   );
@@ -867,11 +876,12 @@ export async function cancelCloudHomeFinalSave(
 /** Periodic saves of the volume are being skipped (a checkpoint is being
  * written): when that started, kept until the next save. */
 export async function recordCloudVolumePushSkipped(id: string): Promise<Date> {
-  const { rows } = await getPool().query(
+  const rows = await fencedVolumeUpdateReturning(
     `UPDATE compute_cloud_volumes
         SET push_skipped_since=COALESCE(push_skipped_since, NOW())
-      WHERE id=$1 RETURNING push_skipped_since`,
+      WHERE id=$1`,
     [id],
+    "push_skipped_since",
   );
   return rows[0]?.push_skipped_since ?? new Date();
 }

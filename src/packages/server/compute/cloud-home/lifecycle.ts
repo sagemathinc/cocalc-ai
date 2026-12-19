@@ -685,6 +685,20 @@ export async function saveCloudHomeBeforeStop(
     }
     volumes = await getVmCloudVolumes(vm.id);
     for (const volume of volumes) {
+      // Only home is saved before a stop. A VM's start restores only home
+      // (startCloudHome), so no other role is ever pushable from a VM, and
+      // the stop's outcome, including an owner block and its repair tag
+      // (worker.ts cloudHomeStopNotDone), is home's alone: another role
+      // can't block the stop, or hold home for a repair of its own.
+      if (volume.role !== "home") {
+        if (cloudVolumePushAllowed(volume, instance)) {
+          logger.warn("cloud /home: a non-home volume is not saved at stop", {
+            vm_id: vm.id,
+            role: volume.role,
+          });
+        }
+        continue;
+      }
       // (home is mandatory: the plan checked this instance holds it)
       if (!cloudVolumePushAllowed(volume, instance)) {
         if (volume.role === "home") {
