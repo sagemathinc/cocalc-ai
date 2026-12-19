@@ -27,6 +27,12 @@ export const FULL_PROJECT_API_KEY_CAPABILITIES: readonly ApiKeyCapability[] = [
 export const VIEWER_PROJECT_API_KEY_CAPABILITIES: readonly ApiKeyCapability[] =
   ["file:read"];
 
+/** The host-monitoring capability: a read-only host inventory (one hub
+ * method). A key that has it has nothing else, and is only made by an admin's
+ * mint (never by the general key create or edit). */
+export const HOST_MONITORING_API_KEY_CAPABILITY: ApiKeyCapability =
+  "hosts:read-admin-view";
+
 const ACCOUNT_CAPABILITIES = new Set<ApiKeyCapability>([
   "account:read",
   "api-key:revoke:request",
@@ -44,6 +50,10 @@ const PROJECT_CAPABILITIES = new Set<ApiKeyCapability>([
   "file:write",
   "project:exec",
   "codex:run",
+]);
+const ACCOUNT_SCOPE_CAPABILITIES = new Set<ApiKeyCapability>([
+  ...ACCOUNT_CAPABILITIES,
+  HOST_MONITORING_API_KEY_CAPABILITY,
 ]);
 const ALL_CAPABILITIES = new Set<string>(API_KEY_CAPABILITIES);
 const MAX_PROJECTS = 100;
@@ -165,7 +175,11 @@ export function normalizeApiKeyScopeV1(
   if (value.projects.length > MAX_PROJECTS) {
     throw Error(`API key scope exceeds ${MAX_PROJECTS} projects`);
   }
-  const account = capabilities(value.account, ACCOUNT_CAPABILITIES, "account");
+  const account = capabilities(
+    value.account,
+    ACCOUNT_SCOPE_CAPABILITIES,
+    "account",
+  );
   const seen = new Set<string>();
   const projects = value.projects.map((raw) => {
     const grant = record(raw, "project grant");
@@ -198,6 +212,14 @@ export function normalizeApiKeyScopeV1(
     all_projects = projectPermissions(grant);
   }
   if (
+    account.includes(HOST_MONITORING_API_KEY_CAPABILITY) &&
+    (account.length !== 1 || projects.length > 0 || all_projects != null)
+  ) {
+    throw Error(
+      "the host monitoring capability can't be combined with any other capability",
+    );
+  }
+  if (
     !allowEmpty &&
     account.length === 0 &&
     projects.length === 0 &&
@@ -227,7 +249,9 @@ export function legacyApiKeyScope({
   capabilities: ApiKeyCapability[];
   allowed_project_ids: string[];
 }): ApiKeyScope {
-  const account = input.filter((value) => ACCOUNT_CAPABILITIES.has(value));
+  const account = input.filter((value) =>
+    ACCOUNT_SCOPE_CAPABILITIES.has(value),
+  );
   const projectCapabilities = input.filter((value) =>
     PROJECT_CAPABILITIES.has(value),
   );
@@ -296,4 +320,11 @@ export function viewerPolicyForApiKeyGrant(
       ),
     ],
   };
+}
+
+/** Whether a key's scope is the host-monitoring class (its only capability). */
+export function isHostMonitoringApiKeyScope(
+  scope: ApiKeyScope | null | undefined,
+): boolean {
+  return !!scope?.account?.includes(HOST_MONITORING_API_KEY_CAPABILITY);
 }

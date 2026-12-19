@@ -45,11 +45,14 @@ const PII_EVENTS = new Set([
 export default async function centralLog({
   event,
   value,
+  client,
 }: {
   event: string;
   value: object;
+  /** write within the caller's transaction (same database) */
+  client?: { query: (sql: string, params?: any[]) => Promise<unknown> };
 }) {
-  const pool = getPool();
+  const pool = client ?? getPool();
 
   let expire;
   if (MEMBERSHIP_AUDIT_EVENTS.has(event)) {

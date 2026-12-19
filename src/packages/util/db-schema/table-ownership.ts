@@ -186,6 +186,7 @@ export const TABLE_OWNERSHIP = {
       "account_second_factor_recovery_codes",
       "account_second_factors",
       "admin_membership_package_intents",
+      "api_key_directory_cleanups",
       "api_keys",
       "membership_grants",
       "membership_package_assignments",
@@ -478,7 +479,8 @@ export const TABLE_OWNERSHIP = {
     authority: "account_id",
     portability: "unsupported",
     secondary_reference_fields: {
-      project_id: "Agent locator for usage telemetry, not project placement authority.",
+      project_id:
+        "Agent locator for usage telemetry, not project placement authority.",
       host_id: "Reporting host, informational.",
     },
     notes:
