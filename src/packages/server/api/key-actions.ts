@@ -240,7 +240,7 @@ export async function decideApiKeyActionLocal({
       });
     },
   });
-  await flushApiKeyDirectoryCleanups(queuedDirectoryCleanups);
+  await flushApiKeyDirectoryCleanups(queuedDirectoryCleanups).catch(() => {});
   if (result.status === "executed") {
     // Remote authorization consults account home, so the committed deletion is
     // effective even if directory cleanup fails. Retrying only repeats cleanup.

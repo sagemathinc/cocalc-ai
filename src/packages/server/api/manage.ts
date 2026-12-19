@@ -276,8 +276,9 @@ export async function deleteApiKey({
     } finally {
       client.release();
     }
-    // (after commit; a failure stays queued and is retried)
-    await flushApiKeyDirectoryCleanups(queued);
+    // (after commit; never fails the committed delete: a failure stays
+    //  queued and is retried)
+    await flushApiKeyDirectoryCleanups(queued).catch(() => {});
     return;
   }
   await pool.query("DELETE FROM api_keys WHERE account_id=$1 AND id=$2", [

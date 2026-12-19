@@ -815,6 +815,22 @@ describe("manageApiKeys local bay access", () => {
       ).toBe(false);
     });
 
+    it("a failed directory cleanup after the commit doesn't fail the committed delete", async () => {
+      const statements = deletableKey(MONITORING_SCOPE);
+      const base = queryMock;
+      queryMock = jest.fn(async (sql, params) => {
+        if (`${sql}`.includes("FROM api_key_directory_cleanups")) {
+          throw new Error("database unavailable");
+        }
+        return await base(sql, params);
+      });
+      const { default: manageApiKeys } = await import("./manage");
+      await expect(
+        manageApiKeys({ account_id: ACCOUNT_ID, action: "delete", id: 7 }),
+      ).resolves.toBeUndefined();
+      expect(statements).toContain("COMMIT");
+    });
+
     it("an ordinary key's delete is unchanged (no monitoring event)", async () => {
       deletableKey({ version: 1, account: ["account:read"], projects: [] });
       const { default: manageApiKeys } = await import("./manage");

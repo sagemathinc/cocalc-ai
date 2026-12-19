@@ -272,6 +272,23 @@ describe("delete account", () => {
     expect(flushApiKeyDirectoryCleanupsMock).toHaveBeenCalledWith(["key-mon"]);
   });
 
+  it("a failed directory cleanup after commit neither fails the deletion nor skips the account's directory removal", async () => {
+    const db = { query: jest.fn(async () => ({ rows: [], rowCount: 1 })) };
+    withAccountRehomeWriteFenceMock.mockImplementation(async ({ fn }) => {
+      await fn(db);
+    });
+    recordHostMonitoringKeyEndsMock.mockResolvedValueOnce(["key-mon"]);
+    flushApiKeyDirectoryCleanupsMock.mockRejectedValueOnce(
+      new Error("database unavailable"),
+    );
+    deleteClusterAccountDirectoryEntryMock.mockClear();
+    const { default: deleteAccount } = await import("./delete");
+    await expect(deleteAccount(ACCOUNT_ID)).resolves.toBeUndefined();
+    expect(deleteClusterAccountDirectoryEntryMock).toHaveBeenCalledWith(
+      ACCOUNT_ID,
+    );
+  });
+
   it("a failed key-end write fails the deletion's transaction (not marked deleted; retryable)", async () => {
     const db = { query: jest.fn(async () => ({ rows: [], rowCount: 1 })) };
     let committed = false;

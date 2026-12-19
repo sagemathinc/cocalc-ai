@@ -83,8 +83,9 @@ export async function recordHostMonitoringKeyEnds(
     });
     if (row.key_id) {
       await db.query(
-        `INSERT INTO api_key_directory_cleanups (key_id, account_id, home_bay_id)
-         VALUES ($1, $2, $3) ON CONFLICT (key_id) DO NOTHING`,
+        `INSERT INTO api_key_directory_cleanups
+           (key_id, account_id, home_bay_id, created, attempts)
+         VALUES ($1, $2, $3, NOW(), 0) ON CONFLICT (key_id) DO NOTHING`,
         [row.key_id, account_id, home_bay_id],
       );
       queued.push(row.key_id);
@@ -121,7 +122,7 @@ async function flushQueued(
   const { rows } = await pool.query(
     key_ids == null
       ? `SELECT key_id, account_id, home_bay_id, attempts FROM api_key_directory_cleanups
-          ORDER BY created LIMIT 100`
+          ORDER BY attempts, created, key_id LIMIT 100`
       : `SELECT key_id, account_id, home_bay_id, attempts FROM api_key_directory_cleanups
           WHERE key_id = ANY($1::TEXT[])`,
     key_ids == null ? [] : [key_ids],
@@ -149,7 +150,7 @@ async function flushQueued(
       await pool
         .query(
           `UPDATE api_key_directory_cleanups
-              SET attempts = attempts + 1, last_error = $2
+              SET attempts = COALESCE(attempts, 0) + 1, last_error = $2
             WHERE key_id = $1`,
           [row.key_id, `${err}`.slice(0, 500)],
         )

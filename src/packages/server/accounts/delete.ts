@@ -164,8 +164,9 @@ export async function markAccountDeleted(
     },
   });
   await dropOnHosts(revoked);
-  // (after commit; a failure stays queued and is retried)
-  await flushApiKeyDirectoryCleanups(queuedKeyCleanups);
+  // (after commit; never fails the deletion: a failure stays queued and is
+  //  retried)
+  await flushApiKeyDirectoryCleanups(queuedKeyCleanups).catch(() => {});
 }
 
 export async function cancelStripeEverything(

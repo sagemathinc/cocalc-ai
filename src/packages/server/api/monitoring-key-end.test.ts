@@ -165,7 +165,7 @@ describe("the end of a host monitoring key", () => {
     });
     expect(
       poolQueryMock.mock.calls.some(([sql]) =>
-        `${sql}`.includes("attempts = attempts + 1"),
+        `${sql}`.includes("attempts = COALESCE(attempts, 0) + 1"),
       ),
     ).toBe(true);
     expect(
