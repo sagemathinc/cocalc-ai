@@ -89,6 +89,8 @@ const TABLES = [
   "compute_resource_work",
   "compute_resource_events",
   "compute_cloud_volume_repair_plans",
+  "compute_cloud_volume_repair_refusal_counters",
+  "compute_cloud_volume_repair_probe_counters",
 ];
 
 describePostgres("the admin RPCs of a cloud /home HEAD repair", () => {
@@ -121,7 +123,7 @@ describePostgres("the admin RPCs of a cloud /home HEAD repair", () => {
     freshAuth = true;
     isAdminMock.mockClear();
     freshAuthMock.mockClear();
-    await pool.query("DELETE FROM central_log");
+    await freshWindows();
     // (every function of both modules)
     routingSpies = [ownerRouting, ownerMutation].flatMap((mod: any) =>
       Object.keys(mod)
@@ -158,6 +160,18 @@ describePostgres("the admin RPCs of a cloud /home HEAD repair", () => {
     return v;
   }
 
+  /** (each refusal below is the first of its minute, so written in full;
+   *  the bound itself is tested in repair-refusals.postgres.test.ts) */
+  async function freshWindows() {
+    await pool.query("DELETE FROM central_log");
+    await clearCounters();
+  }
+  async function clearCounters() {
+    await pool.query(
+      "DELETE FROM compute_cloud_volume_repair_refusal_counters",
+    );
+  }
+
   async function refusals() {
     const { rows } = await pool.query(
       "SELECT value FROM central_log WHERE event='cloud_home_repair_refused' ORDER BY time",
@@ -183,6 +197,7 @@ describePostgres("the admin RPCs of a cloud /home HEAD repair", () => {
       [{ bay_id: "bay-9", volume_id: v }],
       [{ bay_id: "BAY-0", volume_id: v }],
     ]) {
+      await clearCounters();
       await expect(
         assertCloudVolumeRepairBeforeRouting({ name, args, account_id: ADMIN }),
       ).rejects.toThrow(REPAIR_BAD_ADDRESS);
@@ -201,6 +216,7 @@ describePostgres("the admin RPCs of a cloud /home HEAD repair", () => {
       volume_id: "invalid",
     });
     // a well-formed address of a bay of this cluster: then admin
+    await clearCounters();
     await expect(
       assertCloudVolumeRepairBeforeRouting({
         name,
@@ -265,6 +281,7 @@ describePostgres("the admin RPCs of a cloud /home HEAD repair", () => {
       { account_id: OTHER_ADMIN, volume_id: v.id },
       { account_id: ADMIN, volume_id: randomUUID() },
     ]) {
+      await clearCounters();
       await expect(
         getCloudVolumeRepairPlanRpc({
           ...opts,
@@ -319,12 +336,12 @@ describePostgres("the admin RPCs of a cloud /home HEAD repair", () => {
       ],
     ];
     for (const [opts, message, code] of cases) {
-      await pool.query("DELETE FROM central_log");
+      await freshWindows();
       await expect(planCloudVolumeRepair(opts)).rejects.toThrow(message);
       expect((await refusals()).map((r) => r.code)).toEqual([code]);
     }
     freshAuth = false;
-    await pool.query("DELETE FROM central_log");
+    await freshWindows();
     await expect(
       planCloudVolumeRepair({
         account_id: ADMIN,

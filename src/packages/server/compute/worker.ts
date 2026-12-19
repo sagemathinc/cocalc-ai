@@ -203,6 +203,7 @@ import { maintainKeptCloudVolumes } from "./cloud-home/expiry";
 import { sweepDeletedAccountCompute } from "./cloud-home/account-sweep";
 import { runCloudVolumeRetention } from "./cloud-home/retention";
 import { sweepCloudVolumeRepairAlerts } from "./cloud-home/repair-alerts";
+import { flushRepairRefusalSummaries } from "./cloud-home/repair-refusals";
 import {
   REPAIR_APPLY_ACTION,
   REPAIR_PLAN_ACTION,
@@ -5286,10 +5287,15 @@ export function startComputeVmWorker(
     cloudVolumeCleanupRunning = true;
     // kept volumes: a legacy expiry is cleared (they never expire; see
     // docs: Deletion); nothing is deleted
-    // saving held for a repair of the saved copy: admins are alerted
+    // saving held for a repair of the saved copy: admins are alerted; and
+    // the summaries of refused repair calls whose window ended are written
     void sweepCloudVolumeRepairAlerts()
       .catch((err) =>
         logger.warn("cloud /home repair alert sweep failed", { err }),
+      )
+      .then(() => flushRepairRefusalSummaries())
+      .catch((err) =>
+        logger.warn("cloud /home repair refusal summary sweep failed", { err }),
       )
       .then(() => maintainKeptCloudVolumes())
       .catch((err) =>

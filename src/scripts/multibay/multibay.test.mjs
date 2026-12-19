@@ -6696,7 +6696,7 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
     }
   });
 
-  it("refuses a malformed or unknown address where it arrives: never forwarded, one audit row each", async () => {
+  it("refuses a malformed or unknown address where it arrives: never forwarded; audited once a minute, the rest counted", async () => {
     const before = await forwarded("compute.planCloudVolumeRepair");
     for (const opts of [
       { bay_id: "bay-9", volume_id },
@@ -6709,12 +6709,24 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
       );
     }
     assert.equal(await forwarded("compute.planCloudVolumeRepair"), before);
+    // (the first refusal of the minute in full, on the seed; the other two
+    //  counted there, with their validated targets)
     const audited = await refusals(SEED, wade.account_id);
     assert.deepEqual(
-      audited.slice(-3).map((r) => r.value.code),
-      ["bad-address", "bad-address", "bad-address"],
+      audited.map((r) => r.value.code),
+      ["bad-address"],
     );
-    assert.equal(audited.at(-2).value.volume_id, "invalid");
+    assert.equal(audited[0].value.requested_bay_id, "bay-9");
+    const [counter] = await sql(
+      SEED,
+      "SELECT suppressed_count, samples FROM compute_cloud_volume_repair_refusal_counters WHERE actor_key=$1 AND code='bad-address'",
+      [wade.account_id],
+    );
+    assert.equal(counter.suppressed_count, 2);
+    assert.ok(
+      counter.samples.some((t) => t.volume_id === "invalid"),
+      JSON.stringify(counter.samples),
+    );
     assert.equal(await plans(ATTACHED), 0);
   });
 
