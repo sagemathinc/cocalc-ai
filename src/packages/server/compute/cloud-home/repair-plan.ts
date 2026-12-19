@@ -259,11 +259,15 @@ export function classifyRepairHeadPlan(result: {
     ) {
       return { ...plan, outcome: "error", error: MALFORMED };
     }
+    // (a choice verified other than against the saved copy's own index
+    //  list proves nothing: see listVerified. Shown, but with no HEAD to
+    //  write, so it can't be used as one)
+    if (!listVerified(json)) {
+      return { ...plan, outcome: "unverified", chosen };
+    }
     return {
       ...plan,
-      // (a choice verified other than against the saved copy's own index
-      //  list proves nothing: see listVerified)
-      outcome: listVerified(json) ? "ok" : "unverified",
+      outcome: "ok",
       chosen,
       would_set: { snapshot_id, generation },
     };
@@ -278,9 +282,11 @@ export function classifyRepairHeadPlan(result: {
     ) {
       return { ...plan, outcome: "error", error: MALFORMED };
     }
+    // (candidates that passed only a verifier reading every index file in
+    //  the store are no real choices either: shown, as unverified)
     return {
       ...plan,
-      outcome: "ambiguous",
+      outcome: listVerified(json) ? "ambiguous" : "unverified",
       candidates: [chosen, ...(others as RepairCandidate[])],
     };
   }

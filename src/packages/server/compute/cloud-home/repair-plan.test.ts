@@ -178,11 +178,12 @@ describe("the dry run of a HEAD repair", () => {
     (_name, extra) => {
       const plan = classifyRepairHeadPlan(run(0, planOut(extra)));
       expect(plan.outcome).toBe("unverified");
-      // (what it found is still shown)
+      // (what it found is still shown, but no HEAD to write)
       expect(plan.chosen).toEqual({
         snapshot_id: A,
         time: "2025-12-17T19:33:20.000Z",
       });
+      expect(plan).not.toHaveProperty("would_set");
     },
   );
 
@@ -197,10 +198,39 @@ describe("the dry run of a HEAD repair", () => {
           ambiguous: [cand(C, T + 10)],
           applied: false,
           error: "the newest snapshot is ambiguous",
+          index_source: "list",
         }),
       ),
     ).toMatchObject({
       outcome: "ambiguous",
+      candidates: [
+        { snapshot_id: A, time: "2025-12-17T19:33:20.000Z" },
+        { snapshot_id: C, time: "2025-12-17T19:33:30.000Z" },
+      ],
+    });
+  });
+
+  it.each([
+    ["no index_source", {}],
+    ["index_source listing", { index_source: "listing" }],
+  ])("ambiguous, %s: unverified, the candidates shown", (_name, extra) => {
+    expect(
+      classifyRepairHeadPlan(
+        run(1, {
+          verify: "full",
+          head_found: { state: "missing" },
+          rejected: [],
+          chosen: cand(A, T),
+          ambiguous: [cand(C, T + 10)],
+          applied: false,
+          error: "the newest snapshot is ambiguous",
+          ...extra,
+        }),
+      ),
+    ).toEqual({
+      outcome: "unverified",
+      verify: "full",
+      head_found: { state: "missing" },
       candidates: [
         { snapshot_id: A, time: "2025-12-17T19:33:20.000Z" },
         { snapshot_id: C, time: "2025-12-17T19:33:30.000Z" },
