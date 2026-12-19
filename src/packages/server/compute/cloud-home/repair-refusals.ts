@@ -46,14 +46,16 @@
 //   process. (If the window's counter was pruned meanwhile, 24 hours idle,
 //   a retry opens the window again: a second full row for it, flagged
 //   flush_retried.)
-// - Exit: on an exit through Node's exit path (process.exit, or the event
-//   loop ending), whatever is still pending is logged synchronously (ids
-//   and counts only). A signal with no handler (a default SIGTERM) skips
-//   that path: until the process has a shared shutdown owner that calls
-//   flushRepairRefusalsOnShutdown, counts pending at SIGTERM may be lost
-//   without a log line. Otherwise counts are exact unless the hub dies
-//   while the database is refusing writes (logged). A retry more than 24
-//   hours (database time)
+// - Shutdown: on SIGTERM, SIGINT, SIGHUP or SIGQUIT the process's shutdown
+//   owner (@cocalc/conat/process-shutdown) runs
+//   flushRepairRefusalsOnShutdown first: pending batches are written, for
+//   at most REFUSAL_AUDIT_WAIT_MS, and what remains is logged (ids and
+//   counts only), before the process ends. On an exit through Node's exit
+//   path (process.exit, or the event loop ending), whatever is still
+//   pending is logged synchronously. Only an uncatchable end (SIGKILL, a
+//   crash of the runtime) loses pending counts without a log line.
+//   Otherwise counts are exact unless the hub dies while the database is
+//   refusing writes (logged). A retry more than 24 hours (database time)
 //   after its first attempt whose receipt is missing (receipts are pruned
 //   after 48 hours) may or may not have committed: never written again,
 //   one cloud_home_repair_refused_unknown row instead (per code: window,
@@ -79,6 +81,10 @@ import isAdmin from "@cocalc/server/accounts/is-admin";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { afterMessageCommitted } from "@cocalc/server/messages/send";
 import { isValidUUID } from "@cocalc/util/misc";
+import {
+  installShutdownOwner,
+  registerShutdownStep,
+} from "@cocalc/conat/process-shutdown";
 import { randomUUID } from "node:crypto";
 import { writeSync } from "node:fs";
 
@@ -776,10 +782,17 @@ function installShutdownFlush(): void {
   // (not in tests: they call logLostOnExit directly)
   if (shutdownInstalled || process.env.JEST_WORKER_ID) return;
   shutdownInstalled = true;
-  // (no signal handler of its own: the process's shutdown sequence calls
-  //  flushRepairRefusalsOnShutdown. On an exit through Node's exit path,
-  //  whatever is still pending is logged now, synchronously; a signal with
-  //  no handler skips it)
+  // (a step of the process's shutdown, process-shutdown.ts: on a signal,
+  //  pending batches are written, at most REFUSAL_AUDIT_WAIT_MS, and what
+  //  remains is logged, before the process ends)
+  installShutdownOwner();
+  registerShutdownStep({
+    name: "cloud /home repair refusal audit",
+    phase: "flush",
+    run: () => flushRepairRefusalsOnShutdown(),
+  });
+  // (any other exit through Node's exit path: what is still pending is
+  //  logged now, synchronously)
   process.once("exit", () => logLostOnExit());
 }
 

@@ -94,10 +94,7 @@ import {
   rateLimitedError,
   type Charge,
 } from "./write-budget";
-import {
-  writeOrderError,
-  type WriteOrder,
-} from "./write-order";
+import { writeOrderError, type WriteOrder } from "./write-order";
 import type { JSONValue } from "@cocalc/util/types";
 import { EventEmitter } from "events";
 import {
@@ -107,6 +104,10 @@ import {
 } from "@cocalc/conat/core/client";
 import TTL from "@isaacs/ttlcache";
 import { getLogger } from "@cocalc/conat/logger";
+import {
+  isShutdownOwnerInstalled,
+  registerShutdownStep,
+} from "@cocalc/conat/process-shutdown";
 import { reuseInFlight } from "@cocalc/util/reuse-in-flight";
 import { throttle } from "lodash";
 import type { PersistMaintenanceHandle } from "./maintenance/types";
@@ -181,7 +182,8 @@ export function sameWriteOperation(
     (a.key ?? null) === (b.key ?? null) &&
     (a.ttl ?? null) === (b.ttl ?? null) &&
     (a.previousSeq ?? null) === (b.previousSeq ?? null) &&
-    JSON.stringify(a.checkpoint ?? null) === JSON.stringify(b.checkpoint ?? null)
+    JSON.stringify(a.checkpoint ?? null) ===
+      JSON.stringify(b.checkpoint ?? null)
   );
 }
 
@@ -326,11 +328,7 @@ function detachConnectionWrappers(db: Database | undefined): void {
 // (its own build target, never part of a production bundle) sets it, to time
 // a hard reset into a phase.
 export type FaultPhase =
-  | "commit"
-  | "acked"
-  | "checkpoint"
-  | "after-restart"
-  | "close";
+  "commit" | "acked" | "checkpoint" | "after-restart" | "close";
 let faultPhase:
   | ((phase: FaultPhase, info: Record<string, string | number>) => void)
   | undefined = undefined;
@@ -362,7 +360,10 @@ function poisonProject(owner: string, info: Record<string, string | number>) {
   durability?.poisonProject(owner, info);
   durabilityHealth.project_poisons_total += 1;
   for (const stream of [...openStreams.keys()]) {
-    if (stream.logicalId != null && streamOwners.get(stream.logicalId) === owner) {
+    if (
+      stream.logicalId != null &&
+      streamOwners.get(stream.logicalId) === owner
+    ) {
       stream.poisonForProject(`${info.where ?? "project"}`, owner);
     }
   }
@@ -454,9 +455,12 @@ function settleOpenBarrier(
 function ownerForSyncOpen(id: string): string {
   const owner = streamOwners.get(id) ?? unregisteredStreamOwner?.(id);
   if (owner == null) {
-    logger.warn("persist: a disk stream's owner is not known; refused (finding 028)", {
-      id,
-    });
+    logger.warn(
+      "persist: a disk stream's owner is not known; refused (finding 028)",
+      {
+        id,
+      },
+    );
     throw new ConatError(
       "persist: this stream's owner is not known, so it is refused",
       { code: 503 },
@@ -642,7 +646,10 @@ export function retryParkedStreams(under: (path: string) => boolean): void {
 
 // tests only: a retry that captured `generation` (e.g. one in flight across
 // an adoption and a new park)
-export function attemptParkedCloseForTests(path: string, generation: number): boolean {
+export function attemptParkedCloseForTests(
+  path: string,
+  generation: number,
+): boolean {
   return attemptParkedClose(path, generation);
 }
 export function parkedGenerationForTests(path: string): number | undefined {
@@ -706,7 +713,8 @@ async function verifyProjectLeftovers(
 ): Promise<void> {
   if (durability == null) return;
   if (owner === "host") {
-    if (durability.check(id, owner) == "leftover") await verifyLeftover(id, dbPath);
+    if (durability.check(id, owner) == "leftover")
+      await verifyLeftover(id, dbPath);
     return;
   }
   let pending = verifyingProject.get(owner);
@@ -860,10 +868,25 @@ const exitWithoutClosing = (): void => {
 // A signal that already has a listener is left alone; one that gets a
 // listener later is flushed, and then that listener owns the shutdown.
 let signalFlushInstalled = false;
-export const PERSIST_FLUSH_SIGNALS: NodeJS.Signals[] = ["SIGTERM", "SIGINT", "SIGHUP"];
+export const PERSIST_FLUSH_SIGNALS: NodeJS.Signals[] = [
+  "SIGTERM",
+  "SIGINT",
+  "SIGHUP",
+];
 export function installPersistSignalFlush(): void {
   if (signalFlushInstalled) return;
   signalFlushInstalled = true;
+  if (isShutdownOwnerInstalled()) {
+    // the process's shutdown owner (process-shutdown.ts) ends it, after its
+    // other steps (and its persist children's drain): the queued writes
+    // are committed as its last step, and it then re-raises the signal
+    registerShutdownStep({
+      name: "persist queued writes",
+      phase: "persist",
+      run: () => flushAllPersistWrites(),
+    });
+    return;
+  }
   const handlers = new Map<NodeJS.Signals, () => void>();
   for (const sig of PERSIST_FLUSH_SIGNALS) {
     if (process.listenerCount(sig) > 0) continue;
@@ -871,7 +894,10 @@ export function installPersistSignalFlush(): void {
       try {
         flushAllPersistWrites();
       } catch (err) {
-        logger.warn("persist: flush at a signal failed", { sig, err: `${err}` });
+        logger.warn("persist: flush at a signal failed", {
+          sig,
+          err: `${err}`,
+        });
       }
       for (const [s, h] of handlers) process.removeListener(s, h);
       // another handler of this process, installed after this one, got the
@@ -1738,11 +1764,7 @@ export interface ResetHistoryResult {
 //  - unknown: the evidence is gone or was never complete (older servers, an
 //    expired archive, deleted messages).  Never treat this as absent.
 export type InclusionStatus =
-  | "live"
-  | "included"
-  | "excluded"
-  | "absent"
-  | "unknown";
+  "live" | "included" | "excluded" | "absent" | "unknown";
 
 export interface HistoryInclusion {
   history_epoch: number;
@@ -1932,10 +1954,7 @@ export interface CheckpointsOperation {
 }
 
 export type ChangefeedOperation =
-  | SetOperation
-  | DeleteOperation
-  | MetadataOperation
-  | CheckpointsOperation;
+  SetOperation | DeleteOperation | MetadataOperation | CheckpointsOperation;
 
 export const DEFAULT_ARCHIVE_INTERVAL = 30_000; // 30 seconds
 
@@ -2175,8 +2194,7 @@ export class PersistentStream extends EventEmitter {
   // group commit: the set/setMany requests not committed yet
   private writeQueue: WriteRequest[] = [];
   private flushTimer?:
-    | ReturnType<typeof setImmediate>
-    | ReturnType<typeof setTimeout>;
+    ReturnType<typeof setImmediate> | ReturnType<typeof setTimeout>;
   private flushing = false;
   // changes waiting to be emitted, and whether they are being emitted now
   private pendingEmits: ChangefeedOperation[] = [];
@@ -2200,10 +2218,9 @@ export class PersistentStream extends EventEmitter {
     this.closeUnderlying = this.close;
     if (parked.has(options.path)) {
       // a parked connection to this path is still open: never a second one
-      throw new ConatError(
-        "persist: this stream is still closing; try again",
-        { code: 503 },
-      );
+      throw new ConatError("persist: this stream is still closing; try again", {
+        code: 503,
+      });
     }
     openPaths.add(options.path);
     try {
@@ -2322,7 +2339,11 @@ export class PersistentStream extends EventEmitter {
     if (state == "poisoned") {
       throw retryableWriteError("poisoned");
     }
-    if (state == "unverified" || state == "leftover" || state == "needs-check") {
+    if (
+      state == "unverified" ||
+      state == "leftover" ||
+      state == "needs-check"
+    ) {
       // another process may be writing it now, or a dead one left it
       // mid-write; only the server's asynchronous open verifies the latter
       // (prepareDurableOpen), so this construction is refused
@@ -2524,8 +2545,7 @@ export class PersistentStream extends EventEmitter {
     try {
       faultPhase?.("checkpoint", { path: `${this.options?.path}`, mode });
       const result = this.db.prepare(`PRAGMA wal_checkpoint(${mode})`).get() as
-        | { busy: number; log: number; checkpointed: number }
-        | undefined;
+        { busy: number; log: number; checkpointed: number } | undefined;
       const complete =
         result != null && !result.busy && result.checkpointed >= result.log;
       if (complete) this.walRestarted = true;
@@ -2801,8 +2821,7 @@ export class PersistentStream extends EventEmitter {
         "SELECT initialized, counted_through_seq FROM stream_counts WHERE id=1",
       )
       .get() as
-      | { initialized: number; counted_through_seq: number | null }
-      | undefined;
+      { initialized: number; counted_through_seq: number | null } | undefined;
     if (row == null) {
       const probe = this.db
         .prepare(
@@ -3261,8 +3280,7 @@ export class PersistentStream extends EventEmitter {
 
   private readSqliteCacheKiB = (): number => {
     const cacheRow = this.db.prepare("PRAGMA cache_size").get() as
-      | { cache_size?: number }
-      | undefined;
+      { cache_size?: number } | undefined;
     const cacheSize = Number(cacheRow?.cache_size);
     if (!Number.isFinite(cacheSize)) {
       return 0;
@@ -3271,8 +3289,7 @@ export class PersistentStream extends EventEmitter {
       return Math.abs(cacheSize);
     }
     const pageRow = this.db.prepare("PRAGMA page_size").get() as
-      | { page_size?: number }
-      | undefined;
+      { page_size?: number } | undefined;
     const pageSize = Number(pageRow?.page_size);
     return Number.isFinite(pageSize)
       ? Math.ceil((cacheSize * pageSize) / 1024)
@@ -3283,22 +3300,19 @@ export class PersistentStream extends EventEmitter {
     const pageCount = Number(
       (
         this.db.prepare("PRAGMA page_count").get() as
-          | { page_count?: number }
-          | undefined
+          { page_count?: number } | undefined
       )?.page_count ?? 0,
     );
     const freePageCount = Number(
       (
         this.db.prepare("PRAGMA freelist_count").get() as
-          | { freelist_count?: number }
-          | undefined
+          { freelist_count?: number } | undefined
       )?.freelist_count ?? 0,
     );
     const pageSize = Number(
       (
         this.db.prepare("PRAGMA page_size").get() as
-          | { page_size?: number }
-          | undefined
+          { page_size?: number } | undefined
       )?.page_size ?? 0,
     );
     const fileBytes = this.dbPath ? fileSize(this.dbPath) : 0;
@@ -3370,8 +3384,7 @@ export class PersistentStream extends EventEmitter {
   // The connection's durability PRAGMAs, read back (undefined if poisoned
   // or unreadable).  Diagnostics only.
   readDurabilityPragmas = ():
-    | { synchronous: number; walAutocheckpoint: number }
-    | undefined => {
+    { synchronous: number; walAutocheckpoint: number } | undefined => {
     if (this.poisoned || this.db == null) return;
     try {
       return {
@@ -3637,8 +3650,7 @@ export class PersistentStream extends EventEmitter {
       // msg id finds it (§5, §7 F1).
       const existing =
         (this.msgIDs?.get(msgID) as
-          | { seq: number; time: number }
-          | undefined) ?? this.storedMsgID(msgID);
+          { seq: number; time: number } | undefined) ?? this.storedMsgID(msgID);
       if (existing != null) {
         // 087: only the SAME write is answered as a duplicate; another body
         // (raw, encoding, headers, key, ttl, checkpoint) under a stored
@@ -3848,7 +3860,13 @@ export class PersistentStream extends EventEmitter {
     order?: WriteOrder,
   ): Promise<{ seq: number; time: number }> =>
     new Promise((resolve, reject) => {
-      this.enqueueWrite({ kind: "set", ops: [operation], resolve, reject, order });
+      this.enqueueWrite({
+        kind: "set",
+        ops: [operation],
+        resolve,
+        reject,
+        order,
+      });
     });
 
   setManyQueued = (
@@ -3856,7 +3874,13 @@ export class PersistentStream extends EventEmitter {
     order?: WriteOrder,
   ): Promise<SetManyResult> =>
     new Promise((resolve, reject) => {
-      this.enqueueWrite({ kind: "setMany", ops: operations, resolve, reject, order });
+      this.enqueueWrite({
+        kind: "setMany",
+        ops: operations,
+        resolve,
+        reject,
+        order,
+      });
     });
 
   // A write of a client that is not a set/setMany (delete, metadata, config,
@@ -4270,14 +4294,20 @@ export class PersistentStream extends EventEmitter {
         }
       }
     } else {
-      faultPhase?.("commit", { path: `${this.options?.path}`, requests: batch.length });
+      faultPhase?.("commit", {
+        path: `${this.options?.path}`,
+        requests: batch.length,
+      });
       try {
         this.db.exec("COMMIT");
       } catch (err) {
         this.abortWriteBatch(batch, err);
         return [];
       }
-      faultPhase?.("acked", { path: `${this.options?.path}`, requests: batch.length });
+      faultPhase?.("acked", {
+        path: `${this.options?.path}`,
+        requests: batch.length,
+      });
       this.markMaintenanceMutation();
       for (const { msgID, seq, time } of newMsgIDs) {
         this.msgIDs.set(msgID, { seq, time });
@@ -4380,9 +4410,7 @@ export class PersistentStream extends EventEmitter {
 
   private checkRequiredHeaders = (headers?: JSONValue): void => {
     const required = this.conf.required_headers as
-      | Record<string, unknown>
-      | null
-      | undefined;
+      Record<string, unknown> | null | undefined;
     if (required == null || typeof required !== "object") {
       return;
     }
@@ -4403,8 +4431,7 @@ export class PersistentStream extends EventEmitter {
     seq,
     key,
   }: { seq: number; key: undefined } | { seq: undefined; key: string }):
-    | StoredMessage
-    | undefined => {
+    StoredMessage | undefined => {
     const ttl = this.conf.allow_msg_ttl ? ", ttl" : "";
     // Check the size before reading the (possibly huge) data.
     let meta: { seq: number; size: number } | undefined;
@@ -6225,8 +6252,7 @@ export class PersistentStream extends EventEmitter {
         "SELECT seq, time, data_json FROM stream_checkpoints WHERE name = ?",
       )
       .get(name) as
-      | { seq: number; time: number; data_json?: string | null }
-      | undefined;
+      { seq: number; time: number; data_json?: string | null } | undefined;
     if (row == null) {
       return undefined;
     }

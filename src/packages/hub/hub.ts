@@ -78,6 +78,7 @@ import { conatWithProjectRouting } from "@cocalc/server/conat/route-client";
 import { createProjectHostProxyHandlers } from "./proxy/project-host";
 import { ensureSelfHostReverseTunnelsOnStartup } from "@cocalc/server/self-host/ssh-target";
 import { assertLocalBindOrInsecure } from "@cocalc/backend/network/policy";
+import { installShutdownOwner } from "@cocalc/conat/process-shutdown";
 import {
   setWorkerStartupPhase,
   startWorkerDiagnosticsServer,
@@ -191,6 +192,9 @@ async function maybeInitOnPremTls(): Promise<void> {
 
 async function startServer(): Promise<void> {
   logger.info("start_server");
+  // (first: modules started below register their shutdown steps into it,
+  //  instead of handling signals themselves)
+  installShutdownOwner();
 
   setWorkerStartupPhase("validate-network-policy");
   assertLocalBindOrInsecure({

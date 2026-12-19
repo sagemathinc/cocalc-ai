@@ -10,6 +10,10 @@ import getLogger from "@cocalc/backend/logger";
 import { getClient } from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import {
+  installShutdownOwner,
+  registerShutdownStep,
+} from "@cocalc/conat/process-shutdown";
+import {
   getConfiguredClusterRole,
   getConfiguredClusterSeedBayId,
 } from "@cocalc/server/cluster-config";
@@ -941,15 +945,18 @@ export async function stopBillingAuthorityService({
 function installBillingAuthorityShutdownHooks(): void {
   if (shutdownHooksInstalled) return;
   shutdownHooksInstalled = true;
-  for (const signal of ["SIGTERM", "SIGINT"] as const) {
-    process.once(signal, () => {
-      void stopBillingAuthorityService()
-        .catch((err) =>
-          logger.error("billing authority graceful shutdown failed", { err }),
-        )
-        .finally(() => process.exit(signal === "SIGINT" ? 130 : 0));
-    });
-  }
+  // (a step of the process's shutdown, process-shutdown.ts, which ends the
+  //  process once all its steps ended; stopBillingAuthorityService bounds
+  //  itself, 30 s by default)
+  installShutdownOwner();
+  registerShutdownStep({
+    name: "billing authority",
+    phase: "flush",
+    run: () =>
+      stopBillingAuthorityService().catch((err) =>
+        logger.error("billing authority graceful shutdown failed", { err }),
+      ),
+  });
 }
 
 export const __test__ = {
