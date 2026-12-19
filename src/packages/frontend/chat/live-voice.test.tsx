@@ -306,7 +306,7 @@ it("ends an active call when the selected agent thread changes", async () => {
   }
 });
 
-it("offers free users membership or their own key from a dialog", async () => {
+it("points users without included voice to their own key from a dialog", async () => {
   mockLiveVoice.mockImplementation(async ({ funding_preference }) =>
     funding_preference === "own"
       ? { enabled: true, max_seconds: 120, funding_source: "account" }
@@ -314,21 +314,21 @@ it("offers free users membership or their own key from a dialog", async () => {
           enabled: false,
           max_seconds: 120,
           own_key_available: true,
-          reason: "Included live voice requires a paid membership.",
+          reason:
+            "Live voice uses your own OpenAI API key. Select it to continue.",
         },
   );
   const user = userEvent.setup();
   render(<ChatLiveVoice {...props} />);
-  expect(
-    await screen.findByText(/requires a paid membership/),
-  ).toBeInTheDocument();
+  expect(await screen.findByText(/Select it to continue/)).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Live voice" }));
   expect(screen.getByRole("dialog")).toBeInTheDocument();
-  await user.click(
-    screen.getByRole("button", { name: "View membership plans" }),
-  );
-  expect(mockOpenAccountSettings).toHaveBeenCalledWith({ page: "membership" });
-  await user.click(screen.getByRole("button", { name: "Live voice" }));
+  expect(
+    screen.getByText("Live voice uses your own OpenAI API key"),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "View membership plans" }),
+  ).toBeNull();
   await user.click(screen.getByRole("button", { name: "Use my OpenAI key" }));
   await waitFor(() =>
     expect(

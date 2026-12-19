@@ -245,6 +245,21 @@ async function credentialForLease(row: Lease) {
   return credential;
 }
 
+// True if the account's membership includes no AI usage (no window with a
+// positive limit), as opposed to an allowance that is used up.
+async function includesNoAI(account_id: string): Promise<boolean> {
+  const status = await getAIUsageStatus({ account_id });
+  return !status.windows.some(
+    (window) => typeof window.limit === "number" && window.limit > 0,
+  );
+}
+
+function ownKeyGuidance(own_key_available: boolean): string {
+  return own_key_available
+    ? "Select your own OpenAI API key to continue."
+    : "Add your own OpenAI API key in AI settings to continue.";
+}
+
 async function allowance(
   account_id: string,
 ): Promise<LiveVoiceResult["allowance"]> {
@@ -293,8 +308,8 @@ async function eligibility(
       own_key_available,
       allowance: usage,
       reason: own
-        ? "Included live voice requires a paid membership. Select your own API key to continue."
-        : "Live voice requires a paid membership or your own OpenAI API key.",
+        ? "Live voice uses your own OpenAI API key. Select it to continue."
+        : "Live voice uses your own OpenAI API key. Add one in AI settings.",
     };
   }
   const site = await siteCredential();
@@ -307,11 +322,14 @@ async function eligibility(
     };
   }
   if (usage?.some((window) => window.remaining_percent <= 0)) {
+    const none = await includesNoAI(account_id).catch(() => false);
     return {
       credential: undefined,
       own_key_available,
       allowance: usage,
-      reason: "Your included AI allowance is exhausted.",
+      reason: none
+        ? `Live voice uses your own OpenAI API key. ${ownKeyGuidance(own_key_available)}`
+        : `Your included AI allowance is exhausted. ${ownKeyGuidance(own_key_available)}`,
     };
   }
   return { credential: site, own_key_available, allowance: usage };

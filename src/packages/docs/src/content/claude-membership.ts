@@ -11,7 +11,7 @@ export const CLAUDE_MEMBERSHIP_BODY = String.raw`
 CoCalc-funded Claude (**CoCalc Membership**) is not available. Claude Code runs
 in the project's own container, and a membership-funded Claude turn fails with
 "CoCalc-funded Claude is not available; use your own Claude subscription or API
-key". Your membership's included AI allowance still pays for Codex.
+key". AI in CoCalc uses your own subscription or API key.
 
 To use Claude Code, choose your own Claude Pro/Max subscription, an Anthropic
 API key stored in your account, or a project ANTHROPIC_API_KEY secret as the

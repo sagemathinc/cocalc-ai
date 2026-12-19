@@ -186,12 +186,16 @@ function formatMoneyLimit(value: unknown): string | undefined {
   return numberValue > 0 ? currency(numberValue) : "Not available";
 }
 
+export const AI_BRING_YOUR_OWN_TIER_VALUE = "None: bring your own subscription";
+
 function formatAiUnits(value: unknown): string | undefined {
   const numberValue = asNumber(value);
   if (numberValue == null) return;
+  // AI in CoCalc uses the member's own subscription or API key unless a
+  // tier explicitly includes AI units.
   return numberValue > 0
     ? `${round2(numberValue).toLocaleString()} units`
-    : "Not included";
+    : AI_BRING_YOUR_OWN_TIER_VALUE;
 }
 
 function formatComputePriority(value: unknown): string | undefined {

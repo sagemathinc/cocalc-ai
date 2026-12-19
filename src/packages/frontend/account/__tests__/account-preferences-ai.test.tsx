@@ -105,15 +105,14 @@ describe("AccountPreferencesAI", () => {
     }
   });
 
-  it("shows AI usage in non-lite AI preferences", () => {
+  it("explains bring-your-own AI in non-lite AI preferences", () => {
     render(<AccountPreferencesAI />);
 
-    expect(screen.getByText("AI usage")).toBeTruthy();
+    expect(screen.getByText("Your AI subscription")).toBeTruthy();
     expect(
-      screen.getByText(
-        /These limits apply even when you use CoCalc's shared API access/i,
-      ),
+      screen.getByText(/AI in CoCalc uses your own subscription or API key/i),
     ).toBeTruthy();
+    expect(screen.getByText(/Configure Claude Code/)).toBeTruthy();
     expect(screen.getByText("AIUsageStatus")).toBeTruthy();
     // Agent messaging controls moved to Settings > Connectors.
     expect(
