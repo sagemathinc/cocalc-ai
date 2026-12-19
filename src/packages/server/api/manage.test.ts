@@ -660,6 +660,93 @@ describe("manageApiKeys local bay access", () => {
       });
     }
 
+    it("a refused presentation is not a use; an accepted one is", async () => {
+      localMonitoringKey();
+      const { getAccountWithApiKey } = await import("./manage");
+      const secret = "sk-cocalc-v2.key-mon.secret-part";
+      const touches = () =>
+        queryMock.mock.calls.filter(([sql]) =>
+          `${sql}`.includes("SET last_active=NOW()"),
+        ).length;
+      await expect(getAccountWithApiKey(secret)).resolves.toBeUndefined();
+      expect(touches()).toBe(0);
+      expect(
+        touchClusterAccountApiKeyDirectoryEntryMock,
+      ).not.toHaveBeenCalled();
+      await getAccountWithApiKey(secret, { allowHostMonitoringKey: true });
+      expect(touches()).toBe(1);
+      expect(touchClusterAccountApiKeyDirectoryEntryMock).toHaveBeenCalledWith({
+        key_id: "key-mon",
+      });
+    });
+
+    it("a use through another bay is recorded in the cluster directory, and a refused one is not", async () => {
+      remoteMonitoringKey();
+      const { getAccountWithApiKey } = await import("./manage");
+      const secret = "sk-cocalc-v2.key-mon.secret-part";
+      await getAccountWithApiKey(secret);
+      expect(
+        touchClusterAccountApiKeyDirectoryEntryMock,
+      ).not.toHaveBeenCalled();
+      await getAccountWithApiKey(secret, { allowHostMonitoringKey: true });
+      expect(touchClusterAccountApiKeyDirectoryEntryMock).toHaveBeenCalledWith({
+        key_id: "key-mon",
+      });
+    });
+
+    it("its owner's delete is recorded as the key's end (an ordinary key's isn't)", async () => {
+      for (const [scope, monitoring] of [
+        [MONITORING_SCOPE, true],
+        [{ version: 1, account: ["account:read"], projects: [] }, false],
+      ] as const) {
+        centralLogMock.mockClear();
+        queryMock = jest.fn(async (sql) => {
+          if (`${sql}`.includes("WHERE id=$1 AND account_id=$2")) {
+            return {
+              rows: [
+                {
+                  id: 7,
+                  key_id: "key-mon",
+                  account_id: ACCOUNT_ID,
+                  capabilities: [],
+                  allowed_project_ids: [],
+                  scope,
+                },
+              ],
+            };
+          }
+          return { rows: [] };
+        });
+        const { default: manageApiKeys } = await import("./manage");
+        await manageApiKeys({
+          account_id: ACCOUNT_ID,
+          action: "delete",
+          id: 7,
+        });
+        const rows = centralLogMock.mock.calls.filter(
+          ([e]) => e.event === "api_key_monitoring_revoked",
+        );
+        expect(rows).toEqual(
+          monitoring
+            ? [
+                [
+                  {
+                    event: "api_key_monitoring_revoked",
+                    value: {
+                      actor_account_id: ACCOUNT_ID,
+                      owner_account_id: ACCOUNT_ID,
+                      api_key_id: 7,
+                      key_id: "key-mon",
+                      reason: "owner_deleted",
+                    },
+                  },
+                ],
+              ]
+            : [],
+        );
+      }
+    });
+
     it("can't be made or given by the general create or edit", async () => {
       const { default: manageApiKeys } = await import("./manage");
       await expect(

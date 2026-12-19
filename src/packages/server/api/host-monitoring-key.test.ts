@@ -21,9 +21,23 @@ jest.mock("@cocalc/database/postgres/central-log", () => ({
   __esModule: true,
   default: (...args: any[]) => centralLogMock(...args),
 }));
+let poolQueryMock: jest.Mock = jest.fn(async () => ({ rows: [] }));
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
-  default: jest.fn(() => ({ query: jest.fn(async () => ({ rows: [] })) })),
+  default: jest.fn(() => ({
+    query: (...args: any[]) => poolQueryMock(...args),
+  })),
+}));
+const createApiKeyMock = jest.fn();
+const deleteApiKeyMock = jest.fn();
+jest.mock("./manage", () => ({
+  createApiKey: (...args: any[]) => createApiKeyMock(...args),
+  deleteApiKey: (...args: any[]) => deleteApiKeyMock(...args),
+}));
+let directoryEntryMock: jest.Mock = jest.fn(async () => null);
+jest.mock("@cocalc/server/inter-bay/accounts", () => ({
+  getClusterAccountApiKeyByKeyId: (...args: any[]) =>
+    directoryEntryMock(...args),
 }));
 jest.mock("@cocalc/backend/logger", () => ({
   __esModule: true,
@@ -46,7 +60,11 @@ import {
   API_KEY_REJECTED_TEXT,
   callHubWithHostMonitoringKey,
   isMonitoringListArgs,
+  deleteHostMonitoringApiKeysForAccount,
+  listHostMonitoringApiKeys,
+  mintHostMonitoringApiKey,
   MONITORING_HOST_FIELDS,
+  revokeHostMonitoringApiKey,
   resetHostMonitoringRateLimitForTests,
   toMonitoringHostRow,
 } from "./host-monitoring-key";
@@ -299,6 +317,46 @@ describe("the one method a monitoring key may call", () => {
     ).rejects.toMatchObject({ code: "host_inventory_incomplete" });
   });
 
+  it("never lets a listing failure's own text out", async () => {
+    for (const [thrown, expected] of [
+      [
+        Object.assign(new Error(`incomplete ${SENTINEL}`), {
+          code: "host_inventory_incomplete",
+        }),
+        {
+          message: "the host inventory is incomplete: a bay didn't answer",
+          code: "host_inventory_incomplete",
+        },
+      ],
+      [
+        Object.assign(new Error(`local enrichment failed ${SENTINEL}`), {
+          code: "XX000",
+        }),
+        {
+          message: "the host inventory couldn't be read",
+          code: "host_inventory_failed",
+        },
+      ],
+    ] as const) {
+      resetHostMonitoringRateLimitForTests();
+      listHostsFromAllBaysMock = jest.fn(async () => {
+        throw thrown;
+      });
+      let err: any;
+      try {
+        await callHubWithHostMonitoringKey({
+          principal: monitoringPrincipal(),
+          name: "hosts.listHosts",
+          args: [{ admin_view: true }],
+        });
+      } catch (e) {
+        err = e;
+      }
+      expect({ message: err?.message, code: err?.code }).toEqual(expected);
+      expect(JSON.stringify({ m: err?.message })).not.toContain(SENTINEL);
+    }
+  });
+
   it("refuses an ordinary key", async () => {
     await expect(
       callHubWithHostMonitoringKey({
@@ -366,5 +424,189 @@ describe("where a monitoring key is accepted", () => {
     for (const file of files) {
       expect(readFileSync(file, "utf8")).not.toMatch(/allowHostMonitoringKey/);
     }
+  });
+});
+
+describe("minting, listing and revoking (admin)", () => {
+  const DAY = 24 * 3600 * 1000;
+  beforeEach(() => {
+    createApiKeyMock.mockReset().mockImplementation(async ({ expire }) => ({
+      id: 7,
+      key_id: "key-mon",
+      secret: "sk-cocalc-v2.key-mon.SECRET",
+      expire,
+    }));
+    deleteApiKeyMock.mockReset().mockResolvedValue(undefined);
+    poolQueryMock = jest.fn(async () => ({ rows: [] }));
+    directoryEntryMock = jest.fn(async () => null);
+  });
+
+  it("a non-admin can't mint, list or revoke", async () => {
+    isAdminMock = jest.fn(async () => false);
+    await expect(
+      mintHostMonitoringApiKey({
+        actor_account_id: ADMIN,
+        name: "m",
+        expire: new Date(Date.now() + DAY),
+      }),
+    ).rejects.toThrow(/only an admin/);
+    await expect(
+      listHostMonitoringApiKeys({ actor_account_id: ADMIN }),
+    ).rejects.toThrow(/only an admin/);
+    await expect(
+      revokeHostMonitoringApiKey({ actor_account_id: ADMIN, key_id: "k" }),
+    ).rejects.toThrow(/only an admin/);
+    expect(createApiKeyMock).not.toHaveBeenCalled();
+    expect(deleteApiKeyMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses a missing, past or over-90-day expiry", async () => {
+    for (const expire of [
+      undefined,
+      new Date("not a date"),
+      new Date(Date.now() - 1000),
+      new Date(Date.now() + 91 * DAY),
+    ]) {
+      await expect(
+        mintHostMonitoringApiKey({
+          actor_account_id: ADMIN,
+          name: "m",
+          expire: expire as any,
+        }),
+      ).rejects.toThrow(/expire within 90 days/);
+    }
+    expect(createApiKeyMock).not.toHaveBeenCalled();
+  });
+
+  it("records the mint (key id, acting admin, expiry; never the secret) and makes only a monitoring key", async () => {
+    const expire = new Date(Date.now() + 90 * DAY - 60_000);
+    const key = await mintHostMonitoringApiKey({
+      actor_account_id: ADMIN,
+      name: "m",
+      expire,
+    });
+    expect(key).toMatchObject({ key_id: "key-mon", expire });
+    expect(createApiKeyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        account_id: ADMIN,
+        hostMonitoring: true,
+        scope: {
+          version: 1,
+          account: ["hosts:read-admin-view"],
+          projects: [],
+        },
+      }),
+    );
+    expect(centralLogMock).toHaveBeenCalledWith({
+      event: "api_key_monitoring_minted",
+      value: {
+        actor_account_id: ADMIN,
+        api_key_id: 7,
+        key_id: "key-mon",
+        expire: expire.toISOString(),
+      },
+    });
+    expect(JSON.stringify(centralLogMock.mock.calls)).not.toContain("SECRET");
+  });
+
+  it("removes the new key when its mint can't be recorded (no orphan)", async () => {
+    centralLogMock = jest.fn(async () => {
+      throw new Error("central_log unavailable");
+    });
+    await expect(
+      mintHostMonitoringApiKey({
+        actor_account_id: ADMIN,
+        name: "m",
+        expire: new Date(Date.now() + DAY),
+      }),
+    ).rejects.toThrow("central_log unavailable");
+    expect(deleteApiKeyMock).toHaveBeenCalledWith({
+      account_id: ADMIN,
+      id: 7,
+      actor_account_id: ADMIN,
+      reason: "mint_not_recorded",
+    });
+  });
+
+  it("revokes through the key delete, which records the acting admin", async () => {
+    const OWNER = "44444444-4444-4444-8444-444444444444";
+    poolQueryMock = jest.fn(async () => ({
+      rows: [{ id: 9, account_id: OWNER }],
+    }));
+    await revokeHostMonitoringApiKey({
+      actor_account_id: ADMIN,
+      key_id: "key-mon",
+    });
+    expect(deleteApiKeyMock).toHaveBeenCalledWith({
+      account_id: OWNER,
+      id: 9,
+      actor_account_id: ADMIN,
+      reason: "admin_revoked",
+    });
+    poolQueryMock = jest.fn(async () => ({ rows: [] }));
+    await expect(
+      revokeHostMonitoringApiKey({ actor_account_id: ADMIN, key_id: "other" }),
+    ).rejects.toThrow(/no host monitoring key/);
+  });
+
+  it("ends every monitoring key of a deleted account, each recorded", async () => {
+    const OWNER = "44444444-4444-4444-8444-444444444444";
+    poolQueryMock = jest.fn(async () => ({ rows: [{ id: 3 }, { id: 4 }] }));
+    expect(
+      await deleteHostMonitoringApiKeysForAccount({
+        account_id: OWNER,
+        actor_account_id: ADMIN,
+      }),
+    ).toBe(2);
+    expect(deleteApiKeyMock.mock.calls.map(([opts]) => opts)).toEqual([
+      {
+        account_id: OWNER,
+        id: 3,
+        actor_account_id: ADMIN,
+        reason: "account_deleted",
+      },
+      {
+        account_id: OWNER,
+        id: 4,
+        actor_account_id: ADMIN,
+        reason: "account_deleted",
+      },
+    ]);
+  });
+
+  it("shows the latest use, on this bay or through another (the cluster directory)", async () => {
+    const here = new Date("2026-12-19T01:00:00Z");
+    const elsewhere = new Date("2026-12-19T02:00:00Z");
+    poolQueryMock = jest.fn(async () => ({
+      rows: [
+        {
+          id: 7,
+          key_id: "key-mon",
+          account_id: ADMIN,
+          name: "m",
+          created: here,
+          expire: elsewhere,
+          last_active: here,
+        },
+        {
+          id: 8,
+          key_id: "key-unused",
+          account_id: ADMIN,
+          name: "n",
+          created: here,
+          expire: elsewhere,
+          last_active: null,
+        },
+      ],
+    }));
+    directoryEntryMock = jest.fn(async (key_id) =>
+      key_id === "key-mon" ? { last_active: elsewhere.valueOf() } : null,
+    );
+    const keys = await listHostMonitoringApiKeys({ actor_account_id: ADMIN });
+    expect(keys.map((k) => [k.key_id, k.last_used])).toEqual([
+      ["key-mon", elsewhere],
+      ["key-unused", null],
+    ]);
+    expect(JSON.stringify(keys)).not.toMatch(/hash|secret/i);
   });
 });

@@ -77,6 +77,15 @@ export default async function deleteAccount(
   // views.ts).
   await deleteShareViewsForAccount(account_id);
 
+  // Its host monitoring keys end here, each with its audit row (other keys
+  // stop working with the account).
+  const { deleteHostMonitoringApiKeysForAccount } =
+    await import("@cocalc/server/api/host-monitoring-key");
+  await deleteHostMonitoringApiKeysForAccount({
+    account_id,
+    actor_account_id: context.actor_account_id ?? null,
+  });
+
   // Mark the account as deleted -- do this last since once done, user is locked out.
   // Any step above could fail, and user could just try again in that case.
   await markAccountDeleted(account_id, context);

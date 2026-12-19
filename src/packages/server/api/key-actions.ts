@@ -28,7 +28,11 @@ import {
   isAccountBannedCached,
 } from "@cocalc/server/accounts/security-state";
 import { ensureApiKeysV2Schema } from "./manage";
-import { effectiveApiKeyScope } from "./api-key-scope";
+import {
+  effectiveApiKeyScope,
+  isHostMonitoringApiKeyPrincipal,
+} from "./api-key-scope";
+import centralLog from "@cocalc/database/postgres/central-log";
 import { ApiKeyActionStore } from "./key-action-store";
 
 const CAPABILITY = "api-key:revoke:request";
@@ -202,6 +206,7 @@ export async function decideApiKeyActionLocal({
   };
   await fresh();
   await ensureApiKeysV2Schema();
+  let revokedMonitoringKey: { id: number; key_id: string } | undefined;
   const store = new ApiKeyActionStore(getPool());
   await store.ensureSchema();
   const result = await store.decide({
@@ -218,16 +223,32 @@ export async function decideApiKeyActionLocal({
       }
     },
     execute: async (db, review) => {
-      await db.query(
-        "DELETE FROM api_keys WHERE account_id=$1 AND key_id=$2 AND scope_revision=$3",
+      const { rows } = await db.query(
+        "DELETE FROM api_keys WHERE account_id=$1 AND key_id=$2 AND scope_revision=$3 RETURNING id, key_id, capabilities, scope",
         [
           account_id,
           review.binding.target_key_id,
           review.binding.target_scope_revision,
         ],
       );
+      revokedMonitoringKey = rows.find((row) =>
+        isHostMonitoringApiKeyPrincipal(row),
+      );
     },
   });
+  if (result.status === "executed" && revokedMonitoringKey) {
+    // a host monitoring key's end is always on record
+    await centralLog({
+      event: "api_key_monitoring_revoked",
+      value: {
+        actor_account_id: account_id,
+        owner_account_id: account_id,
+        api_key_id: revokedMonitoringKey.id,
+        key_id: revokedMonitoringKey.key_id,
+        reason: "owner_approved_revocation",
+      },
+    });
+  }
   if (result.status === "executed") {
     // Remote authorization consults account home, so the committed deletion is
     // effective even if directory cleanup fails. Retrying only repeats cleanup.

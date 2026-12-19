@@ -3607,10 +3607,24 @@ async function hostListWithApiKey(
     globals = resolveApiKeyFileGlobals(applied.globals as GlobalOptions);
     apiBaseUrl = globals.api ? normalizeUrl(globals.api) : defaultApiBaseUrl();
     assertMonitoringListOptions(opts);
+    // (no row cap: an explicit --limit, even the default value, is refused)
+    if (optionValueSource(command, "limit") === "cli") {
+      throw Object.assign(
+        new Error("--limit isn't available with an API key"),
+        { code: "usage" },
+      );
+    }
+    // (the server may take its 30 s per bay plus its own work: 60 s unless
+    //  --rpc-timeout is given)
+    const explicitTimeout = ["cli", "env"].includes(
+      optionValueSource(command, "rpcTimeout") ?? "",
+    );
     const rows = await listHostsWithMonitoringKey({
       apiBaseUrl,
       apiKey: normalizeOptionalSecret(globals.apiKey)!,
-      timeoutMs: durationToMs(globals.rpcTimeout, 60_000),
+      timeoutMs: explicitTimeout
+        ? durationToMs(globals.rpcTimeout, 60_000)
+        : 60_000,
     });
     emitSuccess({ globals, apiBaseUrl }, "host list", rows);
   } catch (error) {

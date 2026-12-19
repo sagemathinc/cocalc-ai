@@ -11,7 +11,12 @@ import {
   listHostsWithMonitoringKey,
   writePrivateFile,
 } from "./host-monitoring-key";
-import { parseMonitoringKeyExpiry } from "../commands/admin/host-monitoring-key";
+import {
+  parseMonitoringKeyExpiry,
+  registerAdminHostMonitoringKeyCommand,
+} from "../commands/admin/host-monitoring-key";
+import { Command } from "commander";
+import { existsSync, writeFileSync } from "node:fs";
 
 function row(i: number) {
   return {
@@ -208,8 +213,107 @@ test("the CLI exits non-zero with the refusal's code, and 2 for an unsupported f
     (err: any) =>
       err.code === 1 && /api_key_rejected/.test(`${err.stdout}${err.stderr}`),
   );
-  await assert.rejects(
-    runCli(["host", "list", "--admin-view", "--include-deleted", "--json"], []),
-    (err: any) => err.code === 2,
+  for (const flags of [
+    ["--include-deleted"],
+    ["--limit", "1"],
+    ["--limit", "500"],
+  ]) {
+    await assert.rejects(
+      runCli(["host", "list", "--admin-view", ...flags, "--json"], []),
+      (err: any) => err.code === 2,
+    );
+  }
+});
+
+async function runMint(out: string, mint: () => Promise<any>) {
+  let calls = 0;
+  let failure: unknown;
+  let result: unknown;
+  const program = new Command();
+  program.exitOverride();
+  const admin = program.command("admin");
+  registerAdminHostMonitoringKeyCommand(admin, {
+    withContext: async (_command, _name, fn) => {
+      try {
+        result = await fn({
+          hub: {
+            system: {
+              mintHostMonitoringApiKey: async () => {
+                calls += 1;
+                return await mint();
+              },
+            },
+          },
+        });
+      } catch (err) {
+        failure = err;
+      }
+    },
+  });
+  await program.parseAsync(
+    [
+      "admin",
+      "api-key",
+      "mint-host-monitoring",
+      "--name",
+      "m",
+      "--expire",
+      "30d",
+      "--out",
+      out,
+    ],
+    { from: "user" },
   );
+  return { calls, failure, result };
+}
+
+test("mint: both files are reserved before the key exists; a collision mints nothing and leaves others' files alone", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mint-"));
+  const key = {
+    id: 7,
+    key_id: "key-mon",
+    secret: "sk-cocalc-v2.key-mon.SECRET",
+    expire: "2027-01-01T00:00:00.000Z",
+  };
+  try {
+    // the key file exists
+    const out1 = join(dir, "a");
+    writeFileSync(out1, "theirs\n");
+    let r = await runMint(out1, async () => key);
+    assert.equal(r.calls, 0);
+    assert.ok(r.failure);
+    assert.equal(readFileSync(out1, "utf8"), "theirs\n");
+    assert.equal(existsSync(`${out1}.expires`), false);
+    // the expiry file exists
+    const out2 = join(dir, "b");
+    writeFileSync(`${out2}.expires`, "theirs\n");
+    r = await runMint(out2, async () => key);
+    assert.equal(r.calls, 0);
+    assert.ok(r.failure);
+    assert.equal(existsSync(out2), false);
+    assert.equal(readFileSync(`${out2}.expires`, "utf8"), "theirs\n");
+    // the mint fails: neither file stays
+    const out3 = join(dir, "c");
+    r = await runMint(out3, async () => {
+      throw new Error("fresh auth is required");
+    });
+    assert.equal(r.calls, 1);
+    assert.equal(existsSync(out3), false);
+    assert.equal(existsSync(`${out3}.expires`), false);
+    // success: the secret in one 0600 file, the server's expiry and the key
+    // id (no secret) in the other
+    const out4 = join(dir, "d");
+    r = await runMint(out4, async () => key);
+    assert.equal(r.failure, undefined);
+    assert.equal(readFileSync(out4, "utf8"), `${key.secret}\n`);
+    assert.deepEqual(JSON.parse(readFileSync(`${out4}.expires`, "utf8")), {
+      key_id: "key-mon",
+      expire: key.expire,
+    });
+    assert.equal(statSync(out4).mode & 0o777, 0o600);
+    assert.equal(statSync(`${out4}.expires`).mode & 0o777, 0o600);
+    assert.ok(!JSON.stringify(r.result).includes("SECRET"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -4,7 +4,7 @@
  */
 
 import { Command } from "commander";
-import { writePrivateFile } from "../../core/host-monitoring-key";
+import { reservePrivateFile } from "../../core/host-monitoring-key";
 
 export type HostMonitoringKeyCommandDeps = {
   withContext: any;
@@ -53,16 +53,40 @@ export function registerAdminHostMonitoringKeyCommand(
           "admin api-key mint-host-monitoring",
           async (ctx) => {
             const expire = parseMonitoringKeyExpiry(opts.expire);
-            const key = await ctx.hub.system.mintHostMonitoringApiKey({
-              name: opts.name,
-              expire: expire.toISOString(),
-            });
-            writePrivateFile(opts.out, `${key.secret}\n`);
-            // (the server's expiry and the key id, never the secret)
-            writePrivateFile(
-              `${opts.out}.expires`,
-              `${JSON.stringify({ key_id: key.key_id, expire: key.expire })}\n`,
-            );
+            // both files are created (empty, 0600) before the key exists, so
+            // a collision fails before anything is minted
+            const keyFile = reservePrivateFile(opts.out);
+            let expiresFile: ReturnType<typeof reservePrivateFile>;
+            try {
+              expiresFile = reservePrivateFile(`${opts.out}.expires`);
+            } catch (err) {
+              keyFile.remove();
+              throw err;
+            }
+            let key;
+            try {
+              key = await ctx.hub.system.mintHostMonitoringApiKey({
+                name: opts.name,
+                expire: expire.toISOString(),
+              });
+            } catch (err) {
+              keyFile.remove();
+              expiresFile.remove();
+              throw err;
+            }
+            try {
+              keyFile.write(`${key.secret}\n`);
+              // (the server's expiry and the key id, never the secret)
+              expiresFile.write(
+                `${JSON.stringify({ key_id: key.key_id, expire: key.expire })}\n`,
+              );
+            } catch (err) {
+              keyFile.remove();
+              expiresFile.remove();
+              throw new Error(
+                `the key ${key.key_id} was minted but couldn't be saved (${(err as Error)?.message ?? err}); revoke it with: cocalc admin api-key revoke-host-monitoring ${key.key_id}`,
+              );
+            }
             return {
               key_id: key.key_id,
               expire: key.expire,

@@ -9,7 +9,14 @@ key: one HTTP call (no session, no Conat connection), exactly
 [{admin_view: true}], and the reply checked row by row. Anything else fails.
 */
 
-import { chmodSync, closeSync, openSync, writeSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  fchmodSync,
+  openSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
 import { callHubWithApiKey } from "./api-key-hub";
 
 export interface MonitoringHostRow {
@@ -103,14 +110,44 @@ export async function listHostsWithMonitoringKey({
   }));
 }
 
+/** A file only its owner can read, created now (0600, never through a
+ * symlink, never over an existing file) and written later; remove() deletes
+ * it only if this run created it. */
+export function reservePrivateFile(path: string): {
+  write: (content: string) => void;
+  remove: () => void;
+} {
+  const fd = openSync(path, "wx", 0o600);
+  fchmodSync(fd, 0o600);
+  let open = true;
+  const close = () => {
+    if (open) {
+      open = false;
+      closeSync(fd);
+    }
+  };
+  return {
+    write: (content: string) => {
+      try {
+        writeSync(fd, content);
+      } finally {
+        close();
+      }
+    },
+    remove: () => {
+      close();
+      try {
+        unlinkSync(path);
+      } catch {
+        // (already gone)
+      }
+    },
+  };
+}
+
 /** Write a file only its owner can read (created 0600, never through a
  * symlink, never over an existing file). */
 export function writePrivateFile(path: string, content: string): void {
-  const fd = openSync(path, "wx", 0o600);
-  try {
-    writeSync(fd, content);
-  } finally {
-    closeSync(fd);
-  }
+  reservePrivateFile(path).write(content);
   chmodSync(path, 0o600);
 }

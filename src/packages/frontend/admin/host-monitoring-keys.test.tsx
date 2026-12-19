@@ -45,7 +45,7 @@ const KEY = {
   id: 7,
   key_id: "key-mon",
   owner_account_id: "11111111-1111-4111-8111-111111111111",
-  name: "better stack",
+  name: "uptime monitor",
   created: "2026-12-19T00:00:00.000Z",
   expire: "2027-03-19T00:00:00.000Z",
   last_used: null,
@@ -62,7 +62,7 @@ describe("host monitoring keys (admin)", () => {
     revokeMock.mockResolvedValue(undefined);
     render(<HostMonitoringKeys />);
     expect(await screen.findByText("key-mon")).toBeInTheDocument();
-    expect(screen.getByText("better stack")).toBeInTheDocument();
+    expect(screen.getByText("uptime monitor")).toBeInTheDocument();
     expect(screen.getByText("2027-03-19T00:00:00.000Z")).toBeInTheDocument();
     expect(screen.getByText("not yet")).toBeInTheDocument();
 

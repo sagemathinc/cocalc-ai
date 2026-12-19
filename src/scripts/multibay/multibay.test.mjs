@@ -2687,6 +2687,11 @@ describe("a host monitoring key across bays", () => {
   const SENTINEL = "SENTINEL-must-not-leave-the-server";
   const seedHosts = Array.from({ length: 14 }, () => randomUUID());
   const attachedHost = randomUUID();
+  const REJECTED = {
+    error:
+      "must be signed in and MUST provide an api key (cookies are not allowed)",
+    code: "api_key_rejected",
+  };
   let admin;
 
   const mint = async () =>
@@ -2702,6 +2707,20 @@ describe("a host monitoring key across bays", () => {
        return { key_id: key.key_id, secret: key.secret };`,
     );
 
+  // (the admin list, on the admin's home bay)
+  const lastUsed = async (key_id) =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const { listHostMonitoringApiKeys } = server("api/host-monitoring-key.js");
+       const keys = await listHostMonitoringApiKeys({
+         actor_account_id: ${JSON.stringify(admin.account_id)},
+       });
+       const key = keys.find((k) => k.key_id === ${JSON.stringify(key_id)});
+       if (!key) throw new Error("key not listed");
+       return key.last_used ? new Date(key.last_used).toISOString() : null;`,
+    );
+
   const listVia = async (bay, secret) => {
     const response = await fetch(`${cluster.url(bay)}/api/conat/hub`, {
       method: "POST",
@@ -2715,25 +2734,30 @@ describe("a host monitoring key across bays", () => {
       }),
       signal: AbortSignal.timeout(120_000),
     });
+    assert.equal(response.status, 200);
     return await response.json();
   };
+
+  const setAdmin = async (on) =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         "UPDATE accounts SET groups=${on ? "ARRAY['admin']" : "ARRAY[]::TEXT[]"} WHERE account_id=$1",
+         [${JSON.stringify(admin.account_id)}]);`,
+    );
 
   const mine = (rows) =>
     rows.filter((row) => [...seedHosts, attachedHost].includes(row.id));
 
   before(async () => {
     admin = await createAccount(cluster, { home_bay_id: SEED, name: "mona" });
-    await runInBay(
-      cluster,
-      SEED,
-      `const getPool = require("@cocalc/database/pool").default;
-       await getPool().query(
-         "UPDATE accounts SET groups=ARRAY['admin'] WHERE account_id=$1",
-         [${JSON.stringify(admin.account_id)}]);`,
-    );
+    await setAdmin(true);
     const metadata = {
       owner: admin.account_id,
       machine: { startup_script: SENTINEL, metadata: { token: SENTINEL } },
+      runtime: { public_ip: SENTINEL },
     };
     for (const [bay, ids] of [
       [SEED, seedHosts],
@@ -2745,15 +2769,16 @@ describe("a host monitoring key across bays", () => {
         `const getPool = require("@cocalc/database/pool").default;
          for (const id of ${JSON.stringify(ids)}) {
            await getPool().query(
-             "INSERT INTO project_hosts (id, name, status, metadata, created, updated, bay_id, public_ip) VALUES ($1, $2, 'running', $3, NOW(), NOW(), $4, $5)",
-             [id, "monitored-" + id.slice(0, 8), ${JSON.stringify(metadata)}, ${JSON.stringify(bay)}, ${JSON.stringify(SENTINEL)}]);
+             "INSERT INTO project_hosts (id, name, status, metadata, created, updated, bay_id) VALUES ($1, $2, 'running', $3, NOW(), NOW(), $4)",
+             [id, "monitored-" + id.slice(0, 8), ${JSON.stringify(metadata)}, ${JSON.stringify(bay)}]);
          }`,
       );
     }
   });
 
-  it("lists every bay's hosts, five fields each, through either bay", async () => {
+  it("lists every bay's hosts, five fields each, through either bay; a use through the other bay counts as used", async () => {
     const key = await mint();
+    assert.equal(await lastUsed(key.key_id), null);
     for (const bay of [ATTACHED, SEED]) {
       const rows = await listVia(bay, key.secret);
       assert.ok(Array.isArray(rows), JSON.stringify(rows).slice(0, 300));
@@ -2779,20 +2804,29 @@ describe("a host monitoring key across bays", () => {
         ]);
       }
       assert.ok(!JSON.stringify(rows).includes(SENTINEL));
+      if (bay === ATTACHED) {
+        // (before any use on the seed could mask it)
+        assert.notEqual(await lastUsed(key.key_id), null);
+      }
     }
   });
 
-  it("is refused on a v2 route and on the socket at a bay that isn't its home", async () => {
+  it("is refused on a v2 route and on the socket at a bay that isn't its home, and that isn't a use", async () => {
     const key = await mint();
     const response = await fetch(
       `${cluster.url(ATTACHED)}/api/v2/accounts/profile`,
       {
         method: "POST",
-        headers: { Authorization: `Bearer ${key.secret}` },
+        headers: {
+          Authorization: `Bearer ${key.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
       },
     );
-    const body = await response.json().catch(() => ({}));
-    assert.notEqual(body?.profile?.account_id, admin.account_id);
+    assert.equal(response.status, 200);
+    // (no account: the private profile of nobody)
+    assert.deepEqual(await response.json(), { profile: {} });
     const require = createRequire(
       path.join(SRC, "packages/backend/package.json"),
     );
@@ -2810,51 +2844,52 @@ describe("a host monitoring key across bays", () => {
     } finally {
       socket.close();
     }
+    assert.equal(await lastUsed(key.key_id), null);
   });
 
-  it("is rejected once its owner is no longer an admin, and once revoked", async () => {
-    const demoted = await mint();
-    const revoked = await mint();
+  it("a revoked key is rejected (its owner still an admin)", async () => {
+    const key = await mint();
+    assert.ok(Array.isArray(await listVia(SEED, key.secret)));
     await runInBay(
       cluster,
       SEED,
       `const { revokeHostMonitoringApiKey } = server("api/host-monitoring-key.js");
        await revokeHostMonitoringApiKey({
          actor_account_id: ${JSON.stringify(admin.account_id)},
-         key_id: ${JSON.stringify(revoked.key_id)},
-       });
-       const getPool = require("@cocalc/database/pool").default;
-       await getPool().query(
-         "UPDATE accounts SET groups=ARRAY[]::TEXT[] WHERE account_id=$1",
-         [${JSON.stringify(admin.account_id)}]);`,
+         key_id: ${JSON.stringify(key.key_id)},
+       });`,
     );
-    try {
-      for (const [key, bay] of [
-        [demoted, ATTACHED],
-        [revoked, SEED],
-      ]) {
-        const reply = await eventually(
+    for (const bay of [ATTACHED, SEED]) {
+      assert.deepEqual(
+        await eventually(
           async () => {
             const r = await listVia(bay, key.secret);
             return r?.code === "api_key_rejected" ? r : undefined;
           },
-          { timeoutMs: 60_000, what: `the key refused via ${bay}` },
-        );
-        assert.deepEqual(reply, {
-          error:
-            "must be signed in and MUST provide an api key (cookies are not allowed)",
-          code: "api_key_rejected",
-        });
-      }
-    } finally {
-      await runInBay(
-        cluster,
-        SEED,
-        `const getPool = require("@cocalc/database/pool").default;
-         await getPool().query(
-           "UPDATE accounts SET groups=ARRAY['admin'] WHERE account_id=$1",
-           [${JSON.stringify(admin.account_id)}]);`,
+          { timeoutMs: 90_000, intervalMs: 31_000, what: `revoked via ${bay}` },
+        ),
+        REJECTED,
       );
+    }
+  });
+
+  it("a working key is rejected once its owner is no longer an admin", async () => {
+    const key = await mint();
+    assert.ok(Array.isArray(await listVia(ATTACHED, key.secret)));
+    await setAdmin(false);
+    try {
+      assert.deepEqual(
+        await eventually(
+          async () => {
+            const r = await listVia(ATTACHED, key.secret);
+            return r?.code === "api_key_rejected" ? r : undefined;
+          },
+          { timeoutMs: 120_000, intervalMs: 31_000, what: "demoted owner" },
+        ),
+        REJECTED,
+      );
+    } finally {
+      await setAdmin(true);
     }
   });
 

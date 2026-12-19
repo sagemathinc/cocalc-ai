@@ -18,6 +18,9 @@ const deleteClusterAccountDirectoryEntryMock = jest.fn();
 const cleanupSiteLicenseAccessForAccountDeletionMock = jest.fn();
 const queueOAuthClientPurgesMock = jest.fn();
 
+jest.mock("@cocalc/server/api/host-monitoring-key", () => ({
+  deleteHostMonitoringApiKeysForAccount: jest.fn(async () => 0),
+}));
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
   default: jest.fn(() => ({ query: poolQueryMock })),
@@ -228,6 +231,26 @@ describe("delete account", () => {
     expect(audit[1][2]).toBe("account-deletion");
     expect(audit[1][3]).toBe(ADMIN_ID);
     expect(JSON.parse(audit[1][5])).toEqual({ initiator: "admin" });
+  });
+
+  it("ends the account's host monitoring keys before marking it deleted", async () => {
+    const { deleteHostMonitoringApiKeysForAccount } = jest.requireMock(
+      "@cocalc/server/api/host-monitoring-key",
+    );
+    deleteHostMonitoringApiKeysForAccount.mockClear();
+    const db = { query: jest.fn(async () => ({ rows: [], rowCount: 1 })) };
+    withAccountRehomeWriteFenceMock.mockImplementation(async ({ fn }) => {
+      await fn(db);
+    });
+    const { default: deleteAccount } = await import("./delete");
+    await deleteAccount(ACCOUNT_ID, {
+      initiator: "admin",
+      actor_account_id: "99999999-9999-4999-8999-999999999999",
+    } as any);
+    expect(deleteHostMonitoringApiKeysForAccount).toHaveBeenCalledWith({
+      account_id: ACCOUNT_ID,
+      actor_account_id: "99999999-9999-4999-8999-999999999999",
+    });
   });
 
   it("records a system deletion when no initiator is given", async () => {

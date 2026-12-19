@@ -28,6 +28,9 @@ import { isValidUUID } from "@cocalc/util/misc";
 import type { ApiKeyPrincipal } from "./api-key-scope";
 import { isHostMonitoringApiKeyPrincipal } from "./api-key-scope";
 import { recordApiKeyAuditEventSoon } from "./api-key-audit";
+import getLogger from "@cocalc/backend/logger";
+
+const logger = getLogger("server:api:host-monitoring-key");
 
 export const HOST_MONITORING_RPC = "hosts.listHosts";
 export const HOST_MONITORING_MAX_EXPIRE_MS = 90 * 24 * 60 * 60 * 1000;
@@ -188,10 +191,26 @@ export async function callHubWithHostMonitoringKey({
     deny(principal, name, API_KEY_REJECTED_CODE);
     throw apiKeyRejectedError();
   }
-  const hosts = await listHostsFromAllBays({
-    account_id: principal.account_id,
-    admin_view: true,
-  });
+  let hosts: unknown[];
+  try {
+    hosts = await listHostsFromAllBays({
+      account_id: principal.account_id,
+      admin_view: true,
+    });
+  } catch (err) {
+    // (only fixed texts leave: a missing bay is said as such; anything else,
+    //  here or on another bay, is a failed read, its details only logged)
+    if ((err as any)?.code === "host_inventory_incomplete") {
+      throw Object.assign(
+        new Error("the host inventory is incomplete: a bay didn't answer"),
+        { code: "host_inventory_incomplete" },
+      );
+    }
+    logger.warn("host monitoring: listing hosts failed", { err: `${err}` });
+    throw Object.assign(new Error("the host inventory couldn't be read"), {
+      code: "host_inventory_failed",
+    });
+  }
   return hosts.map(toMonitoringHostRow);
 }
 
@@ -238,7 +257,7 @@ export async function mintHostMonitoringApiKey({
   if (!label || label.length > 200) {
     throw Error("a host monitoring key needs a name (at most 200 characters)");
   }
-  const { createApiKey } = await import("./manage");
+  const { createApiKey, deleteApiKey } = await import("./manage");
   const key = await createApiKey({
     account_id: actor_account_id,
     name: label,
@@ -253,12 +272,25 @@ export async function mintHostMonitoringApiKey({
   if (!key.secret || !key.key_id || key.expire == null) {
     throw Error("minting the host monitoring key failed");
   }
-  await writeCentralLog("api_key_monitoring_minted", {
-    actor_account_id,
-    api_key_id: key.id,
-    key_id: key.key_id,
-    expire: new Date(key.expire).toISOString(),
-  });
+  try {
+    // (the minted row is the evidence: no key without it)
+    await writeCentralLog("api_key_monitoring_minted", {
+      actor_account_id,
+      api_key_id: key.id,
+      key_id: key.key_id,
+      expire: new Date(key.expire).toISOString(),
+    });
+  } catch (err) {
+    // its secret is never returned, so remove the key rather than leave an
+    // orphan
+    await deleteApiKey({
+      account_id: actor_account_id,
+      id: key.id,
+      actor_account_id,
+      reason: "mint_not_recorded",
+    }).catch(() => {});
+    throw err;
+  }
   return {
     id: key.id,
     key_id: key.key_id,
@@ -286,15 +318,32 @@ export async function listHostMonitoringApiKeys({
   const { rows } = await getPool().query(MONITORING_KEYS_SQL, [
     HOST_MONITORING_API_KEY_CAPABILITY,
   ]);
-  return rows.map((row) => ({
-    id: row.id,
-    key_id: row.key_id,
-    owner_account_id: row.account_id,
-    name: row.name,
-    created: row.created ?? null,
-    expire: row.expire ?? null,
-    last_used: row.last_active ?? null,
-  }));
+  const { getClusterAccountApiKeyByKeyId } =
+    await import("@cocalc/server/inter-bay/accounts");
+  const latest = (...dates: unknown[]): Date | null => {
+    const times = dates
+      .map((d) => (d == null ? NaN : new Date(d as any).valueOf()))
+      .filter((t) => Number.isFinite(t));
+    return times.length ? new Date(Math.max(...times)) : null;
+  };
+  return await Promise.all(
+    rows.map(async (row) => {
+      // (a use through another bay is recorded in the cluster directory,
+      //  not on this row)
+      const entry = await getClusterAccountApiKeyByKeyId(row.key_id).catch(
+        () => null,
+      );
+      return {
+        id: row.id,
+        key_id: row.key_id,
+        owner_account_id: row.account_id,
+        name: row.name,
+        created: row.created ?? null,
+        expire: row.expire ?? null,
+        last_used: latest(row.last_active, entry?.last_active),
+      };
+    }),
+  );
 }
 
 /** An admin revokes any host monitoring key (its owner can also delete it
@@ -317,16 +366,38 @@ export async function revokeHostMonitoringApiKey({
   if (rows.length !== 1) {
     throw Error("no host monitoring key with that id on this server");
   }
-  const { default: manageApiKeys } = await import("./manage");
-  await manageApiKeys({
+  const { deleteApiKey } = await import("./manage");
+  // (writes the api_key_monitoring_revoked row, naming this admin)
+  await deleteApiKey({
     account_id: rows[0].account_id,
-    action: "delete",
     id: rows[0].id,
-  });
-  await writeCentralLog("api_key_monitoring_revoked", {
     actor_account_id,
-    owner_account_id: rows[0].account_id,
-    api_key_id: rows[0].id,
-    key_id,
+    reason: "admin_revoked",
   });
+}
+
+/** The owner's account is being deleted: its host monitoring keys go too,
+ * each with its api_key_monitoring_revoked row. */
+export async function deleteHostMonitoringApiKeysForAccount({
+  account_id,
+  actor_account_id,
+}: {
+  account_id: string;
+  actor_account_id?: string | null;
+}): Promise<number> {
+  const { rows } = await getPool().query(
+    `SELECT id FROM api_keys
+      WHERE account_id=$1 AND (scope->'account' ? $2 OR $2 = ANY(capabilities))`,
+    [account_id, HOST_MONITORING_API_KEY_CAPABILITY],
+  );
+  const { deleteApiKey } = await import("./manage");
+  for (const row of rows) {
+    await deleteApiKey({
+      account_id,
+      id: row.id,
+      actor_account_id: actor_account_id ?? null,
+      reason: "account_deleted",
+    });
+  }
+  return rows.length;
 }

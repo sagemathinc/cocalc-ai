@@ -11,6 +11,7 @@ they have no password, then the provided one is ignored.
 */
 
 import getPool from "@cocalc/database/pool";
+import centralLog from "@cocalc/database/postgres/central-log";
 import { randomBytes } from "node:crypto";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { tokenHash, verifyToken } from "@cocalc/backend/auth/password-hash";
@@ -222,7 +223,21 @@ async function getApiKey({ id, account_id }) {
 
 // We require the account_id here even though the id would technically suffice,
 // so a user can't just delete random api keys they don't own.
-async function deleteApiKey({ account_id, id }) {
+//
+// A host monitoring key's end is also written to central_log
+// (api_key_monitoring_revoked): by its owner (this path), an admin's revoke
+// (actor_account_id) or the owner's account deletion (reason).
+export async function deleteApiKey({
+  account_id,
+  id,
+  actor_account_id,
+  reason = "owner_deleted",
+}: {
+  account_id: string;
+  id: number;
+  actor_account_id?: string | null;
+  reason?: string;
+}) {
   const pool = getPool();
   const existing = await getApiKey({ id, account_id });
   const account = existing?.key_id
@@ -240,6 +255,18 @@ async function deleteApiKey({ account_id, id }) {
       key_id: existing.key_id,
       account_id,
       home_bay_id: account!.home_bay_id,
+    });
+  }
+  if (existing != null && isHostMonitoringApiKeyPrincipal(existing)) {
+    await centralLog({
+      event: "api_key_monitoring_revoked",
+      value: {
+        actor_account_id: actor_account_id ?? account_id,
+        owner_account_id: account_id,
+        api_key_id: existing.id,
+        key_id: existing.key_id,
+        reason,
+      },
     });
   }
   if (existing != null) {
@@ -570,7 +597,11 @@ export async function getAccountWithApiKey(
     allowHostMonitoringKey?: boolean;
   } = {},
 ): Promise<ApiKeyPrincipal | undefined> {
-  const principal = await resolveApiKeyPrincipal(secret, { recordActivity });
+  // (activity is recorded only once the key is accepted below: a refused
+  //  presentation never counts as a use)
+  const principal = await resolveApiKeyPrincipal(secret, {
+    recordActivity: false,
+  });
   // (on the final principal, from either branch: this bay's rows or the
   //  cluster directory for a key homed on another bay)
   if (
@@ -591,7 +622,31 @@ export async function getAccountWithApiKey(
     });
     return undefined;
   }
+  if (principal != null && recordActivity) {
+    await recordApiKeyUse(principal);
+  }
   return principal;
+}
+
+/** A use of an accepted key: its last_active on this bay's row (a key
+ * homed here), the cluster directory's (every key), and an audit row. */
+async function recordApiKeyUse(principal: ApiKeyPrincipal): Promise<void> {
+  const local = principal.api_key_id > 0;
+  if (local) {
+    await getPool().query("UPDATE api_keys SET last_active=NOW() WHERE id=$1", [
+      principal.api_key_id,
+    ]);
+  }
+  await touchClusterAccountApiKeyDirectoryEntry({ key_id: principal.key_id });
+  recordApiKeyAuditEventSoon({
+    event: "api_key_used",
+    value: {
+      account_id: principal.account_id,
+      api_key_id: principal.api_key_id,
+      key_id: principal.key_id,
+      source: local ? "api-key-auth-local" : "api-key-auth-directory",
+    },
+  });
 }
 
 async function resolveApiKeyPrincipal(
