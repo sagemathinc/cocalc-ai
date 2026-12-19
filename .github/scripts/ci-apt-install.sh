@@ -50,7 +50,10 @@ if [ -f "$mirrors" ]; then
 fi
 
 here=$(cd "$(dirname "$0")" && pwd)
-"$here/ci-apt-mirror.sh"
+if ! "$here/ci-apt-mirror.sh"; then
+  echo "rewriting the mirror list failed; trying the runner's own list"
+  if [ -n "$original" ]; then sudo cp "$original" "$mirrors"; fi
+fi
 if try_install; then
   exit 0
 fi
