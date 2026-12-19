@@ -1,0 +1,134 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// Recovering a course VM whose deletion deadline passed (stop first, never
+// delete first: CoCalc stopped it and kept it). Its deadline can be moved,
+// on the VM's owning bay, by the course's payer (the instructor named in the
+// VM's funding binding, never a value the caller sends) or by an admin
+// (support), never by the student who owns it nor by an agent: extending it
+// spends the course's money. The new deadline is bounded by the course
+// funding's stop_at, and only a stopped VM is changed. Each change is an
+// audit event naming the actor; a replay of the same request changes
+// nothing again.
+
+import getPool from "@cocalc/database/pool";
+import { randomUUID } from "node:crypto";
+import isAdmin from "@cocalc/server/accounts/is-admin";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { isReservedSystemKey } from "@cocalc/server/compute/system-keys";
+import type { ComputeVmRow } from "@cocalc/server/compute/types";
+
+export const RECOVER_COURSE_VM_DEADLINE_ACTION = "recover_course_deadline";
+
+function refuse(message: string, code: number): never {
+  throw Object.assign(new Error(message), { code });
+}
+
+export async function recoverCourseVmDeadline(opts: {
+  /** the caller, from the authenticated session (never a client value) */
+  account_id: string;
+  /** set when the caller is an agent: always refused */
+  agent?: boolean;
+  vm_id: string;
+  /** the new deadline; omitted or null: the course funding's stop_at */
+  until?: Date | null;
+  idempotency_key: string;
+}): Promise<ComputeVmRow> {
+  // (refused before anything is read or changed)
+  if (opts.agent) {
+    refuse("an agent cannot change a course VM's deletion deadline", 403);
+  }
+  const key = `${opts.idempotency_key ?? ""}`.trim();
+  if (!key || key.length > 200 || isReservedSystemKey(key)) {
+    refuse("invalid idempotency_key", 400);
+  }
+  // (before the transaction: it may ask the caller's home bay)
+  const admin = await isAdmin(opts.account_id);
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query<ComputeVmRow>(
+      "SELECT * FROM compute_vms WHERE id=$1 AND owning_bay_id=$2 FOR UPDATE",
+      [opts.vm_id, getConfiguredBayId()],
+    );
+    const vm = rows[0];
+    if (!vm || vm.deleted_at || vm.desired_state === "deleted") {
+      refuse("VM not found", 404);
+    }
+    const binding = vm.metadata?.billing?.course_funding?.binding;
+    const payer = binding?.payer_account_id;
+    // only the course's payer or an admin; anyone else learns nothing more
+    if (!binding || !payer || (opts.account_id !== payer && !admin)) {
+      refuse("VM not found", 404);
+    }
+    const replay = await client.query(
+      `SELECT 1 FROM compute_resource_events
+        WHERE resource_kind='vm' AND resource_id=$1 AND action=$2
+          AND idempotency_key=$3 LIMIT 1`,
+      [vm.id, RECOVER_COURSE_VM_DEADLINE_ACTION, key],
+    );
+    if (replay.rows.length) {
+      await client.query("COMMIT");
+      return vm;
+    }
+    if (vm.state !== "stopped" || vm.desired_state !== "stopped") {
+      refuse("stop the VM first: only a stopped VM's deadline is changed", 409);
+    }
+    const stopAt = new Date(binding.stop_at);
+    if (!(stopAt.valueOf() > Date.now())) {
+      refuse(
+        "the course funding for this VM has ended; renew it before extending the deadline",
+        409,
+      );
+    }
+    const until =
+      opts.until == null
+        ? stopAt
+        : new Date(Math.min(new Date(opts.until).valueOf(), stopAt.valueOf()));
+    if (!(until.valueOf() > Date.now())) {
+      refuse("the new deadline must be in the future", 400);
+    }
+    // the deadline, the "lease expired" error and why CoCalc ended the VM,
+    // in one statement
+    const { rows: updated } = await client.query<ComputeVmRow>(
+      `UPDATE compute_vms
+          SET expires_at=$2,
+              error=CASE WHEN error='lease expired' THEN NULL ELSE error END,
+              metadata=COALESCE(metadata,'{}'::jsonb) - 'system_end',
+              updated_at=NOW()
+        WHERE id=$1 RETURNING *`,
+      [vm.id, until],
+    );
+    await client.query(
+      `INSERT INTO compute_resource_events (id, resource_kind, resource_id,
+         owner_account_id, project_id, actor_account_id, actor_kind, action,
+         idempotency_key, old_state, new_state, status, details, created_at)
+       VALUES ($1,'vm',$2,$3,$4,$5,$6,$7,$8,$9,$9,'completed',$10,NOW())`,
+      [
+        randomUUID(),
+        vm.id,
+        vm.owner_account_id,
+        vm.project_id ?? null,
+        opts.account_id,
+        opts.account_id === payer ? "course-payer" : "admin",
+        RECOVER_COURSE_VM_DEADLINE_ACTION,
+        key,
+        vm.state,
+        {
+          old_expires_at: vm.expires_at,
+          expires_at: until.toISOString(),
+          course_stop_at: stopAt.toISOString(),
+        },
+      ],
+    );
+    await client.query("COMMIT");
+    return updated[0];
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
