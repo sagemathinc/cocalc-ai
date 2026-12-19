@@ -5,7 +5,8 @@
 # - Nothing is downloaded when every package is already installed (the hosted
 #   images often ship them).
 # - First try: kernel.org's Ubuntu mirror first (ci-apt-mirror.sh; see there
-#   for why), with apt's own retries and a time limit per command.
+#   for why), with apt's own retries and a time limit per command (2 min
+#   update, 3 min install).
 # - If that fails or times out (kernel.org's mirror is sometimes the slow one,
 #   e.g. Dec 18 2026), the runner's original mirror list is restored and apt
 #   tries once more. The job fails only if both tries fail.
@@ -37,9 +38,11 @@ APT_RETRY=(
   -o Acquire::https::Timeout=15
 )
 
+# At most 2 + 3 minutes per try, so both tries (10 minutes) still fit the
+# test job's 15-minute limit; a successful install usually takes under one.
 try_install() {
-  sudo timeout 4m apt-get "${APT_RETRY[@]}" update &&
-    sudo timeout 4m apt-get "${APT_RETRY[@]}" install -y "${missing[@]}"
+  sudo timeout 2m apt-get "${APT_RETRY[@]}" update &&
+    sudo timeout 3m apt-get "${APT_RETRY[@]}" install -y "${missing[@]}"
 }
 
 mirrors=/etc/apt/apt-mirrors.txt
