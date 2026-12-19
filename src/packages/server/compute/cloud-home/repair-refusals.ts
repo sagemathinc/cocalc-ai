@@ -39,9 +39,12 @@
 //   that window was summarized meanwhile, or a later one opened, its
 //   refusals go into a summary row for that window with late: true. A
 //   window's count is the sum of its summary rows, plus its full row.
-// - Exit: on any exit, whatever is still pending is logged synchronously
-//   (ids and counts only). flushRepairRefusalsOnShutdown is for the
-//   process's shutdown sequence. Counts are exact unless the hub dies
+// - Exit: on an exit through Node's exit path (process.exit, or the event
+//   loop ending), whatever is still pending is logged synchronously (ids
+//   and counts only). A signal with no handler (a default SIGTERM) skips
+//   that path: until the process has a shared shutdown owner that calls
+//   flushRepairRefusalsOnShutdown, counts pending at SIGTERM may be lost
+//   without a log line. Otherwise counts are exact unless the hub dies
 //   while the database is refusing writes, or a batch keeps failing for 24
 //   hours; both are logged.
 // - Probing: a caller with more than 50 refused repair calls in a clock
@@ -696,8 +699,9 @@ function installShutdownFlush(): void {
   if (shutdownInstalled || process.env.JEST_WORKER_ID) return;
   shutdownInstalled = true;
   // (no signal handler of its own: the process's shutdown sequence calls
-  //  flushRepairRefusalsOnShutdown. On every exit, whatever is still
-  //  pending is logged now, synchronously)
+  //  flushRepairRefusalsOnShutdown. On an exit through Node's exit path,
+  //  whatever is still pending is logged now, synchronously; a signal with
+  //  no handler skips it)
   process.once("exit", () => logLostOnExit());
 }
 
