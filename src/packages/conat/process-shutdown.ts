@@ -116,6 +116,18 @@ export function getShutdownMaxMs(): number {
 }
 
 async function runPhase(phase: ShutdownPhase, signal: NodeJS.Signals) {
+  const started = Date.now();
+  await runPhaseSteps(phase, signal);
+  // (how long each phase took: a slow persist commit shows up here before
+  //  it ever meets a supervisor's SIGKILL)
+  logger.info("shutdown phase done", {
+    phase,
+    ms: Date.now() - started,
+    steps: steps.filter((s) => s.phase === phase).map((s) => s.name),
+  });
+}
+
+async function runPhaseSteps(phase: ShutdownPhase, signal: NodeJS.Signals) {
   await Promise.all(
     steps
       .filter((step) => step.phase === phase)

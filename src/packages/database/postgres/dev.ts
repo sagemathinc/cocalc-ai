@@ -15,6 +15,7 @@ import getLogger from "@cocalc/backend/logger";
 import {
   isShutdownOwnerInstalled,
   registerShutdownStep,
+  registerShutdownSync,
 } from "@cocalc/conat/process-shutdown";
 
 const logger = getLogger("database:postgres:dev");
@@ -773,7 +774,18 @@ export async function ensureLocalPostgres(opts?: {
   };
   running = info;
 
-  armLocalPostgresStop(() => stopLocalPostgres());
+  armLocalPostgresStop(
+    () => stopLocalPostgres(),
+    // (a fast-shutdown request to the postmaster this process started, not
+    //  waited for)
+    () => {
+      try {
+        child.kill("SIGINT");
+      } catch {
+        // (already gone)
+      }
+    },
+  );
 
   return info;
 }
@@ -783,10 +795,20 @@ export async function ensureLocalPostgres(opts?: {
  * signal: with a shutdown owner (a hub), as its last step, after the
  * other steps that may still need the database; without one (standalone),
  * at once, then the process exits. */
-export function armLocalPostgresStop(stop: () => void): void {
+export function armLocalPostgresStop(
+  stop: () => void,
+  requestStop?: () => void,
+): void {
   process.once("exit", stop);
   if (isShutdownOwnerInstalled()) {
     registerShutdownStep({ name: "local postgres", phase: "final", run: stop });
+    // (a second signal ends the process before the final steps: then only
+    //  a stop request, synchronous and not waited for)
+    if (requestStop) {
+      registerShutdownSync("local postgres", (why) => {
+        if (why === "second signal") requestStop();
+      });
+    }
     return;
   }
   process.once("SIGINT", () => {

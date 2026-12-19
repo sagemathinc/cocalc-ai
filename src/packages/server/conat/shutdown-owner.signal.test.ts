@@ -29,7 +29,13 @@ Each ends by the signal itself.
 */
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,7 +52,18 @@ const DIST = {
 interface Options {
   /** the backend logger: a stub writing to stdout, or the real one */
   logger: "stub" | "real";
-  db: "ok" | "down";
+  /** ok: the first checkout fails, later ones work; down: never answers;
+   * lost-ack: the first COMMIT commits but its answer is lost, a retry
+   * finds no receipt past the horizon, and the unknown row fails */
+  db: "ok" | "down" | "lost-ack" | "recovering";
+  /** the real logger without test flags (its file transport on) */
+  productionLogger?: boolean;
+  /** a second signal (SIGINT) this long after the first */
+  secondSignalAtMs?: number;
+  /** refusals at once for one actor, plus one more late in a long drain */
+  burst?: number;
+  lateAtMs?: number;
+  drainMs?: number;
   persist: "none" | "in-process" | "forked";
   /** a refusal only once the shutdown has begun (from the drain) */
   lateRefusal?: boolean;
@@ -68,6 +85,13 @@ const cp = require("child_process");
 const say = (line) => fs.writeSync(1, line + "\\n");
 // (a test process's own persist records, data and sync directories)
 require(dist.backend + "/../test/setup.js");
+if (opts.productionLogger) {
+  // (the real logger as in production: no test flags, so its file
+  //  transport is on; the test's own directories from setup.js stay)
+  delete process.env.COCALC_TEST_MODE;
+  delete process.env.SMC_TEST;
+  delete process.env.NODE_ENV;
+}
 const resolve = (id) => require.resolve(id, { paths: [dist.server] });
 const stub = (id, exports) => {
   const file = resolve(id);
@@ -85,12 +109,30 @@ if (opts.logger === "stub") {
 // the database: "down" never answers; otherwise the first checkout fails
 // (the batch stays pending) and later ones succeed
 let checkouts = 0;
+// committed refusals: each counting transaction sets its hour's count to
+// the batch's (the fake hour starts at 0); summed at COMMIT
+let pendingCount = 0;
+let committed = 0;
 const client = {
   async query(sql, params) {
     const text = typeof sql === "string" ? sql : sql.text;
     if (/^\\s*SELECT NOW\\(\\) AS at/.test(text)) return { rows: [{ at: new Date() }] };
     if (/INSERT INTO compute_cloud_volume_repair_refusal_receipts/.test(text))
-      return { rows: [{ batch_id: params[0], beyond: false }] };
+      // ("lost-ack": a retry finds no receipt, past the horizon)
+      return { rows: [{ batch_id: params[0], beyond: opts.db === "lost-ack" && checkouts > 1 }] };
+    if (/UPDATE compute_cloud_volume_repair_probe_counters/.test(text)) pendingCount = params[2];
+    if (/cloud_home_repair_refused_unknown/.test(text)) {
+      // ("lost-ack": the unknown row can't be written)
+      if (opts.db === "lost-ack") throw new Error("database refuses the row");
+    }
+    if (text === "ROLLBACK") pendingCount = 0;
+    if (text === "COMMIT") {
+      committed += pendingCount;
+      pendingCount = 0;
+      say("COMMITTED " + committed);
+      // ("lost-ack": the first COMMIT committed, its answer is lost)
+      if (opts.db === "lost-ack" && checkouts === 1) throw new Error("connection reset after COMMIT");
+    }
     if (/INSERT INTO compute_cloud_volume_repair_refusal_counters/.test(text))
       return { rows: [{ actor_key: params[0], code: params[1], window_start: new Date(0),
         suppressed_count: 0, samples: [], overflow: false, flush_retried: false, closed: false }] };
@@ -105,7 +147,14 @@ const client = {
 const pool = {
   connect() {
     checkouts += 1;
+    say("CHECKOUT " + checkouts);
     if (opts.db === "down") return new Promise(() => {});
+    if (opts.db === "recovering") {
+      // (the first checkout hangs; the database is back for later ones)
+      if (checkouts === 1) return new Promise(() => {});
+      return new Promise((resolve) => setTimeout(() => resolve(client), 500));
+    }
+    if (opts.db === "lost-ack") return Promise.resolve(client);
     if (checkouts === 1) return Promise.reject(new Error("database restarting"));
     return Promise.resolve(client);
   },
@@ -201,14 +250,32 @@ owner.installShutdownOwner();
   }
 
   const refusals = require(dist.server + "/compute/cloud-home/repair-refusals.js");
-  const refuse = (n) =>
-    refusals.recordRepairRefusal({
+  const refuse = (n) => (say("SENT"), refusals.recordRepairRefusal({
       account_id: "00000000-0000-4000-8000-00000000000" + n,
       code: "not-admin",
       target: { bay_id: "bay-0", volume_id: "00000000-0000-4000-8000-000000000009" },
       full: { code: "not-admin" },
+    }));
+  if (opts.burst) {
+    // a few refusals at once for one actor, and one more for the same actor
+    // late in a long drain (after the bounded flush already reported)
+    for (let i = 0; i < opts.burst; i++) void refuse(1);
+    owner.registerShutdownStep({
+      name: "test: a long drain with a late refusal",
+      phase: "drain",
+      run: () => new Promise((resolve) => {
+        setTimeout(() => { void refuse(1); }, opts.lateAtMs);
+        setTimeout(resolve, opts.drainMs);
+      }),
     });
-  if (opts.lateRefusal) {
+  } else if (opts.drainMs) {
+    void refuse(1);
+    owner.registerShutdownStep({
+      name: "test: a long drain",
+      phase: "drain",
+      run: () => new Promise((resolve) => setTimeout(resolve, opts.drainMs)),
+    });
+  } else if (opts.lateRefusal) {
     // the first refusal of this process, once the shutdown has begun
     owner.registerShutdownStep({
       name: "test: a refusal during the drain",
@@ -218,13 +285,35 @@ owner.installShutdownOwner();
   } else {
     void refuse(1);
   }
-  setTimeout(() => {
+  const fire = () => {
     say("READY");
     if (!opts.groupSignal) {
       say("SIGNAL");
       process.kill(process.pid, "SIGTERM");
+      if (opts.secondSignalAtMs) {
+        setTimeout(() => {
+          say("SECOND SIGNAL");
+          process.kill(process.pid, "SIGINT");
+        }, opts.secondSignalAtMs);
+      }
     }
-  }, opts.crashBefore ? 400 : 200);
+  };
+  if (opts.productionLogger) {
+    // a sentinel through the real logger must reach its file first
+    const sentinel = "SENTINEL-" + process.pid;
+    require(resolve("@cocalc/backend/logger")).default("shutdown-test").info(sentinel);
+    const poll = setInterval(() => {
+      let text = "";
+      try { text = fs.readFileSync(process.env.DEBUG_FILE, "utf8"); } catch {}
+      if (text.includes(sentinel)) {
+        clearInterval(poll);
+        say("SENTINEL IN FILE");
+        fire();
+      }
+    }, 50);
+  } else {
+    setTimeout(fire, opts.crashBefore ? 400 : 200);
+  }
   setTimeout(() => say("STILL ALIVE"), 30000);
 })().catch((err) => { say("HARNESS ERROR " + err); process.exit(3); });
 `;
@@ -333,6 +422,36 @@ const LOST =
 const lostLines = (stderr: string) =>
   stderr.split("\n").filter((l) => LOST.test(l));
 
+/** refusals sent; committed to the database; reported on stderr (lost, or
+ * outcome unknown: per code, or a marker's per-code list) */
+function tally(r: Run) {
+  const sent = r.lines.filter((l) => l === "SENT").length;
+  const commits = r.lines.filter((l) => l.startsWith("COMMITTED "));
+  const committed = commits.length
+    ? Number(commits[commits.length - 1].split(" ")[1])
+    : 0;
+  let reported = 0;
+  for (const line of r.stderr.split("\n")) {
+    if (!/cloud \/home repair refusals/.test(line)) continue;
+    const entry = JSON.parse(line.slice(line.indexOf("{")));
+    reported += entry.codes
+      ? entry.codes.reduce((n: number, c: any) => n + c.count, 0)
+      : entry.count;
+  }
+  return { sent, committed, reported };
+}
+
+/** Rule (a), for fixtures whose outcomes are disjoint: every refusal is
+ * either in the database (committed) or in a stderr "lost" line, never
+ * both, never neither; and no "outcome unknown" line (that would make it
+ * an ambiguous case, rule (b)). */
+function expectConserved(r: Run) {
+  const { sent, committed, reported } = tally(r);
+  expect(sent).toBeGreaterThan(0);
+  expect(r.stderr).not.toMatch(/outcome unknown/);
+  expect(committed + reported).toBe(sent);
+}
+
 describe("the shutdown owner, with a real signal, in each hub configuration", () => {
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), "shutdown-owner-"));
@@ -355,6 +474,8 @@ describe("the shutdown owner, with a real signal, in each hub configuration", ()
   test("API-only hub: the pending refusal batch is written, then the process dies by SIGTERM", () => {
     const r = run({ logger: "stub", db: "ok", persist: "none" });
     expect(r.signal).toBe("SIGTERM");
+    // (rule (a): disjoint outcomes)
+    expectConserved(r);
     const after = r.lines.slice(r.lines.indexOf("SIGNAL") + 1);
     expect(after).toEqual(
       expect.arrayContaining(["AUDIT cloud_home_repair_refused", "COMMIT"]),
@@ -369,36 +490,112 @@ describe("the shutdown owner, with a real signal, in each hub configuration", ()
       childEnv({ DEBUG: undefined, DEBUG_FILE: undefined }),
     );
     expect(r.signal).toBe("SIGTERM");
+    // (rule (a): disjoint outcomes)
+    expectConserved(r);
     const lost = lostLines(r.stderr);
     expect(lost).toHaveLength(1);
     expect(lost[0]).not.toContain("bay-0");
     expect(r.ms).toBeLessThan(12_000);
   });
 
-  test("API-only hub, the database never answers, the real logger with DEBUG_FILE set: the lost line reaches stderr within the bound, then SIGTERM", () => {
+  test("API-only hub, the database never answers, the real logger as in production (no test flags) with DEBUG_FILE set: a sentinel reaches the file before the signal, the lost line reaches stderr after it", () => {
+    const file = join(dir, "debug.log");
     const r = run(
-      { logger: "real", db: "down", persist: "none" },
-      childEnv({ DEBUG: "cocalc:*", DEBUG_FILE: join(dir, "debug.log") }),
+      { logger: "real", db: "down", persist: "none", productionLogger: true },
+      childEnv({ DEBUG: "cocalc:*", DEBUG_FILE: file, NODE_ENV: undefined }),
     );
+    expect(r.lines.indexOf("SENTINEL IN FILE")).toBeGreaterThanOrEqual(0);
+    expect(r.lines.indexOf("SENTINEL IN FILE")).toBeLessThan(
+      r.lines.indexOf("SIGNAL"),
+    );
+    expect(readFileSync(file, "utf8")).toMatch(/SENTINEL-\d+/);
     expect(r.signal).toBe("SIGTERM");
+    // (rule (a): disjoint outcomes)
+    expectConserved(r);
     expect(lostLines(r.stderr)).toHaveLength(1);
     expect(r.ms).toBeLessThan(12_000);
   });
-
   test("a refusal that arrives only once the shutdown began (the module's first): its lost line reaches stderr before the end", () => {
     const r = run(
       { logger: "real", db: "down", persist: "none", lateRefusal: true },
       childEnv(),
     );
     expect(r.signal).toBe("SIGTERM");
+    // (rule (a): disjoint outcomes)
+    expectConserved(r);
     const lost = lostLines(r.stderr);
     expect(lost).toHaveLength(1);
     expect(lost[0]).toMatch(/0000000002/);
   });
 
+  test("a long drain: refusals for one actor reported at the bound, then one more for that actor late in the drain: all 3 accounted (the late one in its own line)", () => {
+    const r = run(
+      {
+        logger: "real",
+        db: "down",
+        persist: "none",
+        burst: 2,
+        lateAtMs: 5_300,
+        drainMs: 5_600,
+      },
+      childEnv({ DEBUG: undefined, DEBUG_FILE: undefined }),
+    );
+    expect(r.signal).toBe("SIGTERM");
+    // (rule (a): disjoint outcomes)
+    expectConserved(r);
+    expect(tally(r)).toEqual({ sent: 3, committed: 0, reported: 3 });
+    // (one line per batch: the first refusal's batch was being written
+    //  when the second came, so each is its own; the late one too)
+    expect(
+      lostLines(r.stderr).map((l) => JSON.parse(l.slice(l.indexOf("{"))).count),
+    ).toEqual([1, 1, 1]);
+  });
+
+  test("the database recovers during the drain, after the bound reported the batch lost: it is never written (the lost line is true)", () => {
+    const r = run(
+      { logger: "real", db: "recovering", persist: "none", drainMs: 6_000 },
+      childEnv({ DEBUG: undefined, DEBUG_FILE: undefined }),
+    );
+    expect(r.signal).toBe("SIGTERM");
+    // (a second checkout started, and answered, after the report)
+    expect(r.lines).toContain("CHECKOUT 2");
+    // (rule (a): disjoint outcomes: lost, and not written)
+    expectConserved(r);
+    expect(tally(r)).toEqual({ sent: 1, committed: 0, reported: 1 });
+    expect(r.lines.filter((l) => l.startsWith("COMMIT"))).toEqual([]);
+  });
+
+  test("a committed batch whose answer was lost, retried during the shutdown past the horizon, whose unknown row can't be written: one 'write unconfirmed' line on stderr (DEBUG unset), the audited count unchanged", () => {
+    const r = run(
+      { logger: "real", db: "lost-ack", persist: "none" },
+      childEnv({ DEBUG: undefined, DEBUG_FILE: undefined }),
+    );
+    expect(r.signal).toBe("SIGTERM");
+    // (rule (b): ambiguous, the batch committed AND has an unknown line;
+    //  the audited count unchanged and one line, asserted separately, never
+    //  summed)
+    const { sent, committed } = tally(r);
+    expect(sent).toBe(1);
+    expect(committed).toBe(1);
+    const unknown = r.stderr
+      .split("\n")
+      .filter((l) => l.includes("outcome unknown (write unconfirmed)"));
+    expect(unknown).toHaveLength(1);
+    const entry = JSON.parse(unknown[0].slice(unknown[0].indexOf("{")));
+    expect(entry).toMatchObject({
+      actor_account_id: "00000000-0000-4000-8000-000000000001",
+      reason: "receipt horizon passed",
+      codes: [expect.objectContaining({ code: "not-admin", count: 1 })],
+    });
+    expect(unknown[0]).not.toContain("bay-0");
+    expect(r.stderr).not.toMatch(/lost \(not audited\)/);
+  });
+
   test("persistence in process: the queued writes are committed first (before the drain), then the refusal batch, then SIGTERM", () => {
     const r = run({ logger: "stub", db: "ok", persist: "in-process" });
     expect(r.signal).toBe("SIGTERM");
+    // (rule (a): disjoint outcomes)
+    expectConserved(r);
     expect(r.lines).toContain("DRAIN-STEP rows=5");
     expect(r.lines).toEqual(
       expect.arrayContaining(["AUDIT cloud_home_repair_refused", "COMMIT"]),
@@ -415,6 +612,8 @@ describe("the shutdown owner, with a real signal, in each hub configuration", ()
       groupSignal: true,
     });
     expect(r.signal).toBe("SIGTERM");
+    // (rule (a): disjoint outcomes)
+    expectConserved(r);
     // (two children; the crashed one is not restarted)
     expect(r.lines.filter((l) => l.startsWith("FORK"))).toEqual([
       "FORK slow",
@@ -467,6 +666,8 @@ describe("the shutdown owner, with a real signal, in each hub configuration", ()
       );
       expect(r.lines).toContain("PG fresh");
       expect(r.signal).toBe("SIGTERM");
+      // (rule (a): disjoint outcomes)
+      expectConserved(r);
       expect(r.lines.filter((l) => l.startsWith("PERSIST-STEP"))).toEqual([
         "PERSIST-STEP pg-ready=true",
         "PERSIST-STEP pg-ready=true",
@@ -474,6 +675,31 @@ describe("the shutdown owner, with a real signal, in each hub configuration", ()
       expect(r.lines).toEqual(
         expect.arrayContaining(["AUDIT cloud_home_repair_refused", "COMMIT"]),
       );
+      expect(ready()).toBe(false);
+    }, 60_000);
+
+    test("started by the hub, and a second signal during a long drain: the hub ends at once (SIGINT) and its Postgres gets a stop request", () => {
+      const r = run(
+        {
+          logger: "stub",
+          db: "ok",
+          persist: "none",
+          localPg: pg,
+          drainMs: 5_000,
+          secondSignalAtMs: 200,
+        },
+        pgEnv(),
+      );
+      expect(r.lines).toContain("PG fresh");
+      expect(r.lines).toContain("SECOND SIGNAL");
+      expect(r.signal).toBe("SIGINT");
+      // (rule (a): disjoint outcomes)
+      expectConserved(r);
+      // (the fast shutdown wasn't waited for: it ends shortly after)
+      const until = Date.now() + 15_000;
+      while (ready() && Date.now() < until) {
+        spawnSync("sleep", ["0.2"]);
+      }
       expect(ready()).toBe(false);
     }, 60_000);
 
@@ -491,6 +717,8 @@ describe("the shutdown owner, with a real signal, in each hub configuration", ()
       );
       expect(r.lines).toContain("PG reuse");
       expect(r.signal).toBe("SIGTERM");
+      // (rule (a): disjoint outcomes)
+      expectConserved(r);
       expect(ready()).toBe(true);
     }, 60_000);
   });

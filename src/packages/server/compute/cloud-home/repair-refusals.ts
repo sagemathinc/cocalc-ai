@@ -429,6 +429,12 @@ async function flushActor(key: string, state: ActorState): Promise<void> {
       state.open = undefined;
     }
     tried.add(batch);
+    if (loggedLost.has(batch)) {
+      // (already reported, by a shutdown's scan: never written as well)
+      removeUncertain(state, batch);
+      resolveWaiters(batch);
+      continue;
+    }
     let result: WriteResult;
     state.writing = batch;
     try {
@@ -443,6 +449,13 @@ async function flushActor(key: string, state: ActorState): Promise<void> {
         attempts: batch.attempts,
         err: `${err}`.slice(0, 200),
       });
+      resolveWaiters(batch);
+      continue;
+    }
+    if (result === "reported") {
+      // (already reported lost by a shutdown's scan, never written)
+      state.writing = undefined;
+      removeUncertain(state, batch);
       resolveWaiters(batch);
       continue;
     }
@@ -542,11 +555,16 @@ async function recordUnknown(key: string, batch: ActorBatch): Promise<void> {
       releaseWrite();
     }
   } catch {
-    // (the row may still have been written: a lost answer)
-    logger.error(
-      "cloud /home repair refusals: outcome unknown (write unconfirmed)",
-      value,
-    );
+    // (the row may still have been written: a lost answer). Unless it was
+    // already reported (a shutdown's scan), now and synchronously: the
+    // process may die by a signal right after this
+    if (!loggedLost.has(batch)) {
+      loggedLost.add(batch);
+      const message =
+        "cloud /home repair refusals: outcome unknown (write unconfirmed)";
+      writeStderr(`${message} ${JSON.stringify(value)}\n`);
+      logger.error(message, value);
+    }
   }
   // (accounted for: the row, or the line)
   loggedLost.add(batch);
@@ -564,22 +582,37 @@ let uncertainHorizonMs = UNCERTAIN_HORIZON_HOURS * 60 * 60 * 1000;
 
 /** written, with whether it claimed a probing alert; or its outcome is
  * unknown (not written again) */
-type WriteResult = { alertDue: boolean } | "unknown";
+type WriteResult = { alertDue: boolean } | "unknown" | "reported";
 
 async function writeBatch(
   key: string,
   batch: ActorBatch,
 ): Promise<WriteResult> {
+  // A batch without a time that a shutdown's scan reported "lost (not
+  // audited)" is never written: checked after every wait before it gets
+  // its time (the report can only happen during a wait), so the label is
+  // true. Once it has its time, a report says "outcome unknown" instead.
+  const reported = () => !batch.at && loggedLost.has(batch);
   await acquireWrite();
   try {
+    if (reported()) return "reported";
     const client = await connectWithinBound();
     let broken: Error | undefined;
     try {
+      if (reported()) return "reported";
       await client.query("BEGIN");
+      if (reported()) {
+        await client.query("ROLLBACK");
+        return "reported";
+      }
       // (no time yet: no attempt reached the receipt, so none committed)
       const firstAttempt = !batch.at;
       if (!batch.at) {
         const { rows } = await client.query("SELECT NOW() AS at");
+        if (reported()) {
+          await client.query("ROLLBACK");
+          return "reported";
+        }
         batch.at = rows[0].at as Date;
       }
       const at = batch.at;
@@ -838,7 +871,15 @@ export function logLostOnExit(
       write(`${message} ${JSON.stringify(entry)}\n`);
       logger.error(message, entry);
     }
-    for (const batch of [state.writing, ...state.uncertain, state.open]) {
+    // (reported, the open batch is detached: a refusal arriving later
+    //  starts a new one, which a later scan reports; a reported batch is
+    //  never changed or written again)
+    const open = state.open;
+    if (open && !loggedLost.has(open)) {
+      state.open = undefined;
+      resolveWaiters(open);
+    }
+    for (const batch of [state.writing, ...state.uncertain, open]) {
       if (!batch || loggedLost.has(batch)) continue;
       loggedLost.add(batch);
       const message = batch.at
