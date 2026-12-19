@@ -714,6 +714,39 @@ describe("vm save --wait's request sequence number", () => {
     );
   });
 
+  it("an older request whose outcome isn't recorded is unknown, not failed, even while saving is held now", async () => {
+    await assert.rejects(
+      waitForCloudHomeSaveSeq(
+        async () =>
+          status({
+            saving: false,
+            save_done_seq: 30,
+            save_done_ok: false,
+            save_outcomes: [{ from: 11, to: 30, ok: false }],
+            save_held: {
+              case: "running",
+              last_save_at: before,
+              alerted: true,
+              volume_id: "vol-1",
+            },
+          }),
+        "vm-id",
+        3,
+        60_000,
+        0,
+      ),
+      (err: any) => {
+        assert.match(
+          err.message,
+          /^the outcome of this save request is no longer recorded/,
+        );
+        assert.match(err.message, /Currently: Saving is paused/);
+        assert.doesNotMatch(err.message, /^saving \/home failed/);
+        return true;
+      },
+    );
+  });
+
   it("fails when the save covering the request failed", async () => {
     await assert.rejects(
       waitForCloudHomeSaveSeq(

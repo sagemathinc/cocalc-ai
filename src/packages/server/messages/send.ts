@@ -5,6 +5,7 @@ Send an internal message via cocalc's internal messaging system.
 import { join } from "path";
 import { getLogger } from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
+import type { PoolClient } from "@cocalc/database/pool";
 import { updateUnreadMessageCount } from "@cocalc/database/postgres/changefeed/messages";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import isValidAccount from "@cocalc/server/accounts/is-valid-account";
@@ -13,6 +14,7 @@ import type { Message } from "@cocalc/util/db-schema/messages";
 import {
   mirrorSystemMessageToAccountNotice,
   mirrorSystemMessageToAccountNoticeBestEffort,
+  mirrorSystemMessageToAccountNoticeInTransaction,
 } from "./account-notice";
 import { getSupportAccountId } from "./support-account";
 import siteUrl from "@cocalc/server/hub/site-url";
@@ -64,9 +66,10 @@ export default async function send({
   // Store the message in this client's open transaction, so it exists only
   // if the caller's transaction commits (e.g. with the caller's own record
   // that it was sent, for exactly-once delivery). The dedup lookup uses it
-  // too. Nothing else happens before the commit: the caller then calls
-  // afterMessageCommitted(id) (unread counts, the account notice).
-  client?: { query: (sql: string, params?: any[]) => Promise<any> };
+  // too, and a system message's account notice is written in it as well
+  // (durably, with the message). After the commit the caller calls
+  // afterMessageCommitted(id) (unread counts).
+  client?: PoolClient;
 }) {
   logger.debug("send a message");
   const isInternalSystemMessage = !from_id;
@@ -155,13 +158,25 @@ export default async function send({
     [from_id, to_ids, subject, body, isInternalSystemMessage, thread_id],
   );
   const { id } = rows[0];
+  if (client) {
+    // (a new message only: a duplicate already has its notice)
+    if (isInternalSystemMessage) {
+      await mirrorSystemMessageToAccountNoticeInTransaction(client, {
+        from_id,
+        to_ids,
+        subject,
+        body,
+        message_id: id,
+      });
+    }
+    return id;
+  }
   if (process.env.COCALC_TEST_MODE) {
     // In testing mode, we also push emails into an in-memory list.  The test framework can then check to see
     // what happened, reset it, etc.  Testing could alternatively look in the database, but this is simpler,
     // synchronous (instead of async) and much faster.
     testMessages.push({ id, from_id, to_ids, subject, body, thread_id });
   }
-  if (client) return id;
 
   updateUnread(to_ids); // don't block on this...
   if (isInternalSystemMessage) {
@@ -183,26 +198,20 @@ export default async function send({
 }
 
 /** For a message stored in the caller's transaction (send's `client`),
- * after the commit: what send does after storing a message (unread counts,
- * the account notice of a system message). Never throws. */
+ * after the commit: the unread counts (its account notice was written in
+ * the transaction). Never throws. */
 export async function afterMessageCommitted(id: number): Promise<void> {
   try {
     const { rows } = await getPool().query(
-      "SELECT from_id, to_ids, subject, body, system_notice FROM messages WHERE id=$1",
+      "SELECT from_id, to_ids, subject, body, thread_id FROM messages WHERE id=$1",
       [id],
     );
     const message = rows[0];
     if (!message) return;
-    updateUnread(message.to_ids ?? []);
-    if (message.system_notice) {
-      void mirrorSystemMessageToAccountNoticeBestEffort({
-        from_id: message.from_id,
-        to_ids: message.to_ids,
-        subject: message.subject,
-        body: message.body,
-        message_id: id,
-      });
+    if (process.env.COCALC_TEST_MODE) {
+      testMessages.push({ id, ...message });
     }
+    updateUnread(message.to_ids ?? []);
   } catch (err) {
     logger.debug(`after a committed message: ${err}`);
   }
@@ -257,7 +266,7 @@ export async function getRecentMessage({
   thread_id?: number | null;
   maxAgeMinutes: number;
   dedupBySubject?: boolean;
-  client?: { query: (sql: string, params?: any[]) => Promise<any> };
+  client?: PoolClient;
 }): Promise<number | undefined> {
   const pool = client ?? getPool();
   const query = `

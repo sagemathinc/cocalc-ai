@@ -326,16 +326,18 @@ function cloudHomeSaveSeqOutcome(row: any, seq: number): any | Error {
   const outcome = cloudHomeSaveRequestOutcome(status, seq);
   if (outcome === undefined) return undefined;
   if (outcome.ok === true) return row;
-  if (status?.save_held) {
-    return new Error(
-      `saving /home failed: ${cloudHomeRepairHoldText(status.save_held, (t) => new Date(t).toISOString())}`,
-    );
-  }
+  const held = status?.save_held
+    ? cloudHomeRepairHoldText(status.save_held, (t) =>
+        new Date(t).toISOString(),
+      )
+    : undefined;
   if (outcome.ok == null) {
+    // (unknown: the request's own outcome, never the current hold's)
     return new Error(
-      "the outcome of this save request is no longer recorded; check `vm get` for the last save",
+      `the outcome of this save request is no longer recorded; check \`vm get\` for the last save${held ? `. Currently: ${held}` : ""}`,
     );
   }
+  if (held) return new Error(`saving /home failed: ${held}`);
   return new Error(
     status.error
       ? `saving /home failed: ${status.error}`

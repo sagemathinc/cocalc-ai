@@ -26,8 +26,13 @@
 //   and its message go with its transaction). There are no claims that
 //   expire, and nothing to find after a crash.
 // - A sweep counts only the deliveries it committed itself.
-// - The hold is rechecked under the lock before sending: an alert whose
-//   hold ended, or became another episode, is superseded and never sent.
+// - The hold is rechecked before sending, with the volume's row locked
+//   (FOR SHARE) until the commit: an alert whose hold ended, or became
+//   another episode, is superseded and never sent, and a hold can't end
+//   between the check and the commit.
+// - The message's account notices (the admins' visible delivery: system
+//   messages aren't in their inbox) are written in the same transaction
+//   (send's `client`), so a delivery is never recorded without them.
 // - A failed send (or a site with no admin to send to, so the owner is told
 //   to contact support) is retried with backoff (up to an hour); the oldest
 //   failing alerts can't starve the others (least-tried first).
@@ -35,6 +40,7 @@
 
 import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
+import type { PoolClient } from "@cocalc/database/pool";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { afterMessageCommitted } from "@cocalc/server/messages/send";
 import { seedCloudVolumeRepairEpisodes } from "./volumes";
@@ -121,7 +127,7 @@ async function supersedeEndedAlerts(): Promise<void> {
   );
 }
 
-type Db = { query: (sql: string, params?: any[]) => Promise<any> };
+type Db = PoolClient;
 
 /** Lock the next alert due for delivery (skipping those another sender
  * holds, and those tried in this pass). */
@@ -152,11 +158,16 @@ async function lockNextDue(db: Db, skip: string[]): Promise<Alert | undefined> {
 
 type Outcome = { delivered: number } | "superseded" | "failed";
 
-/** With the alert's row locked (in db's transaction). */
+/** With the alert's row locked (in db's transaction). The volume's row is
+ * locked too (FOR SHARE) while it is still held in this episode: a clear or
+ * a new mark waits until the delivery commits, so an alert is never
+ * committed for a hold that already ended. (Lock order: the alert's row,
+ * then the volume's; nothing locks them the other way round.) */
 async function deliverLocked(db: Db, alert: Alert): Promise<Outcome> {
   const { rows: held } = await db.query(
     `SELECT 1 FROM compute_cloud_volumes
-      WHERE id=$1 AND repair_required_at IS NOT NULL AND repair_episode_id=$2`,
+      WHERE id=$1 AND repair_required_at IS NOT NULL AND repair_episode_id=$2
+      FOR SHARE`,
     [alert.volume_id, alert.episode_id],
   );
   if (!held.length) {

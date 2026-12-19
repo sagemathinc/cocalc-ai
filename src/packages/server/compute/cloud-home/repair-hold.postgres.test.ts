@@ -78,6 +78,8 @@ jest.mock("@cocalc/server/messages/admin-alert", () => ({
 }));
 
 import { cloudHomeStatuses } from "./status";
+import { afterMessageCommitted } from "@cocalc/server/messages/send";
+const afterCommitted = afterMessageCommitted as jest.Mock;
 import { runWithComputeWorkLease } from "../work-lease";
 import {
   REPAIR_ALERT_AGE_MS,
@@ -177,6 +179,7 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
 
   beforeEach(async () => {
     admins = ["admin-1"];
+    afterCommitted.mockClear();
     adminMode = "ok";
     calls = 0;
     beforeInsert = undefined;
@@ -717,6 +720,9 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
       "SELECT message_id FROM compute_cloud_volume_repair_alerts",
     );
     expect(rows).toEqual([{ message_id: sent[0].id }]);
+    // once, for the committed message only (never the rolled-back attempt)
+    expect(afterCommitted).toHaveBeenCalledTimes(1);
+    expect(afterCommitted).toHaveBeenCalledWith(sent[0].id);
   });
 
   test("a sender stalled after the dedup check loses its connection: a new sweeper sends, and the stalled one stores nothing", async () => {
@@ -740,6 +746,9 @@ describePostgres("cloud /home repair hold (real PostgreSQL)", () => {
     await expect(old).rejects.toThrow();
     expect(await messages()).toHaveLength(1);
     expect(calls).toBe(2);
+    const sent = await messages();
+    expect(afterCommitted).toHaveBeenCalledTimes(1);
+    expect(afterCommitted).toHaveBeenCalledWith(sent[0].id);
   });
 
   test("no admin to send to, or a failed send: not delivered, retried after a backoff", async () => {

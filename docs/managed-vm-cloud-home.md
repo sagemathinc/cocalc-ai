@@ -327,7 +327,8 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
     - A stop blocked by the hold is tagged with its episode (`stop_blocked_episode_id`), and so is a start that failed because of it (`restore_failed_episode_id`). Holds from before episodes existed get one, tagged the same way, on the first sweep.
     - Retention skips held volumes.
     - Admins are alerted once per episode when the hold begins and again after 24 h (`repair-alerts.ts`; table `compute_cloud_volume_repair_alerts`). The alert carries volume and VM ids only.
-      - Exactly once: the message is stored in the same transaction that records the alert as delivered, with the alert's row locked. A sender that stalls or loses its connection commits nothing, and another sender skips a locked row.
+      - Exactly once: the message and its account notices (notification event and outbox rows) are stored in the same transaction that records the alert as delivered, with the alert's row locked. A sender that stalls or loses its connection commits nothing, and another sender skips a locked row. A failed notice write fails the whole delivery, which is retried.
+      - The volume's row is locked (FOR SHARE) from the hold check to the commit, so a hold can't end, or become another episode, under a delivery.
       - A failed send is retried with backoff (up to an hour), least-tried first, so failing alerts can't starve the others. A site with no admin counts as not delivered.
     - Only home is saved before a stop: a start restores only home, so the stop's outcome and its repair tag are home's alone.
     - Every worker write to a volume is fenced by its work lease. The exceptions (owner requests from the API, the idempotent creation of a VM's row, lease-less hub sweeps) are listed in `volumes.ts`.
