@@ -30,9 +30,11 @@ jest.mock("@cocalc/database/pool", () => ({
 }));
 const createApiKeyMock = jest.fn();
 const deleteApiKeyMock = jest.fn();
+const recordApiKeyUseMock = jest.fn();
 jest.mock("./manage", () => ({
   createApiKey: (...args: any[]) => createApiKeyMock(...args),
   deleteApiKey: (...args: any[]) => deleteApiKeyMock(...args),
+  recordApiKeyUse: (...args: any[]) => recordApiKeyUseMock(...args),
 }));
 let directoryEntryMock: jest.Mock = jest.fn(async () => null);
 jest.mock("@cocalc/server/inter-bay/accounts", () => ({
@@ -60,7 +62,6 @@ import {
   API_KEY_REJECTED_TEXT,
   callHubWithHostMonitoringKey,
   isMonitoringListArgs,
-  deleteHostMonitoringApiKeysForAccount,
   listHostMonitoringApiKeys,
   mintHostMonitoringApiKey,
   MONITORING_HOST_FIELDS,
@@ -268,6 +269,33 @@ describe("the one method a monitoring key may call", () => {
       }),
     ).rejects.toMatchObject({ code: "api_key_rpc_denied" });
     expect(listHostsFromAllBaysMock).not.toHaveBeenCalled();
+  });
+
+  it("counts as a use only once the call is accepted (never when refused)", async () => {
+    const call = (opts: any = {}) =>
+      callHubWithHostMonitoringKey({
+        principal: monitoringPrincipal(opts.key_id ?? "key-use"),
+        name: opts.name ?? "hosts.listHosts",
+        args: [{ admin_view: true }],
+      });
+    recordApiKeyUseMock.mockClear();
+    // another method
+    await expect(call({ name: "system.ping" })).rejects.toBeTruthy();
+    // a demoted owner
+    isAdminMock = jest.fn(async () => false);
+    await expect(call({ key_id: "key-demoted" })).rejects.toMatchObject({
+      code: "api_key_rejected",
+    });
+    isAdminMock = jest.fn(async () => true);
+    expect(recordApiKeyUseMock).not.toHaveBeenCalled();
+    // accepted
+    await call();
+    expect(recordApiKeyUseMock).toHaveBeenCalledTimes(1);
+    // rate limited: not another use
+    await expect(call()).rejects.toMatchObject({
+      code: "api_key_rate_limited",
+    });
+    expect(recordApiKeyUseMock).toHaveBeenCalledTimes(1);
   });
 
   it("is rate limited per key: one call per 30 s", async () => {
@@ -547,31 +575,6 @@ describe("minting, listing and revoking (admin)", () => {
     await expect(
       revokeHostMonitoringApiKey({ actor_account_id: ADMIN, key_id: "other" }),
     ).rejects.toThrow(/no host monitoring key/);
-  });
-
-  it("ends every monitoring key of a deleted account, each recorded", async () => {
-    const OWNER = "44444444-4444-4444-8444-444444444444";
-    poolQueryMock = jest.fn(async () => ({ rows: [{ id: 3 }, { id: 4 }] }));
-    expect(
-      await deleteHostMonitoringApiKeysForAccount({
-        account_id: OWNER,
-        actor_account_id: ADMIN,
-      }),
-    ).toBe(2);
-    expect(deleteApiKeyMock.mock.calls.map(([opts]) => opts)).toEqual([
-      {
-        account_id: OWNER,
-        id: 3,
-        actor_account_id: ADMIN,
-        reason: "account_deleted",
-      },
-      {
-        account_id: OWNER,
-        id: 4,
-        actor_account_id: ADMIN,
-        reason: "account_deleted",
-      },
-    ]);
   });
 
   it("shows the latest use, on this bay or through another (the cluster directory)", async () => {

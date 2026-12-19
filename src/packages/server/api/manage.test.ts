@@ -35,7 +35,13 @@ jest.mock("./schema-columns", () => ({
 
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
-  default: jest.fn(() => ({ query: queryMock })),
+  default: jest.fn(() => ({
+    query: (...args: any[]) => queryMock(...args),
+    connect: async () => ({
+      query: (...args: any[]) => queryMock(...args),
+      release: () => {},
+    }),
+  })),
 }));
 
 jest.mock("@cocalc/server/accounts/is-valid-account", () => ({
@@ -673,7 +679,14 @@ describe("manageApiKeys local bay access", () => {
       expect(
         touchClusterAccountApiKeyDirectoryEntryMock,
       ).not.toHaveBeenCalled();
-      await getAccountWithApiKey(secret, { allowHostMonitoringKey: true });
+      // (resolving it for its route isn't a use yet: the route records the
+      //  use once it accepts the call)
+      const principal = await getAccountWithApiKey(secret, {
+        allowHostMonitoringKey: true,
+      });
+      expect(touches()).toBe(0);
+      const { recordApiKeyUse } = await import("./manage");
+      await recordApiKeyUse(principal!);
       expect(touches()).toBe(1);
       expect(touchClusterAccountApiKeyDirectoryEntryMock).toHaveBeenCalledWith({
         key_id: "key-mon",
@@ -688,63 +701,132 @@ describe("manageApiKeys local bay access", () => {
       expect(
         touchClusterAccountApiKeyDirectoryEntryMock,
       ).not.toHaveBeenCalled();
-      await getAccountWithApiKey(secret, { allowHostMonitoringKey: true });
+      const principal = await getAccountWithApiKey(secret, {
+        allowHostMonitoringKey: true,
+      });
+      expect(
+        touchClusterAccountApiKeyDirectoryEntryMock,
+      ).not.toHaveBeenCalled();
+      const { recordApiKeyUse } = await import("./manage");
+      await recordApiKeyUse(principal!);
       expect(touchClusterAccountApiKeyDirectoryEntryMock).toHaveBeenCalledWith({
         key_id: "key-mon",
       });
     });
 
-    it("its owner's delete is recorded as the key's end (an ordinary key's isn't)", async () => {
-      for (const [scope, monitoring] of [
-        [MONITORING_SCOPE, true],
-        [{ version: 1, account: ["account:read"], projects: [] }, false],
-      ] as const) {
-        centralLogMock.mockClear();
-        queryMock = jest.fn(async (sql) => {
-          if (`${sql}`.includes("WHERE id=$1 AND account_id=$2")) {
-            return {
-              rows: [
-                {
-                  id: 7,
-                  key_id: "key-mon",
-                  account_id: ACCOUNT_ID,
-                  capabilities: [],
-                  allowed_project_ids: [],
-                  scope,
-                },
-              ],
-            };
-          }
-          return { rows: [] };
-        });
-        const { default: manageApiKeys } = await import("./manage");
-        await manageApiKeys({
-          account_id: ACCOUNT_ID,
-          action: "delete",
-          id: 7,
-        });
-        const rows = centralLogMock.mock.calls.filter(
-          ([e]) => e.event === "api_key_monitoring_revoked",
-        );
-        expect(rows).toEqual(
-          monitoring
-            ? [
-                [
-                  {
-                    event: "api_key_monitoring_revoked",
-                    value: {
-                      actor_account_id: ACCOUNT_ID,
-                      owner_account_id: ACCOUNT_ID,
-                      api_key_id: 7,
-                      key_id: "key-mon",
-                      reason: "owner_deleted",
-                    },
-                  },
-                ],
-              ]
-            : [],
-        );
-      }
+    function deletableKey(scope: any, { failAudit = false } = {}) {
+      const statements: string[] = [];
+      queryMock = jest.fn(async (sql) => {
+        const text = `${sql}`.trim();
+        statements.push(text.split(/\s+/).slice(0, 3).join(" "));
+        if (text.includes("WHERE id=$1 AND account_id=$2")) {
+          return {
+            rows: [
+              {
+                id: 7,
+                key_id: "key-mon",
+                account_id: ACCOUNT_ID,
+                capabilities: [],
+                allowed_project_ids: [],
+                scope,
+              },
+            ],
+          };
+        }
+        if (text.includes("RETURNING id, key_id, capabilities, scope")) {
+          return {
+            rows: [{ id: 7, key_id: "key-mon", capabilities: [], scope }],
+          };
+        }
+        if (failAudit && text.startsWith("INSERT INTO central_log")) {
+          throw new Error("central_log unavailable");
+        }
+        return { rows: [] };
+      });
+      // (the real writer inserts on the caller's client when given one)
+      centralLogMock = jest.fn(async ({ event, value, client }) => {
+        if (client) {
+          await client.query(
+            "INSERT INTO central_log(id,event,value) VALUES($1,$2,$3)",
+            ["id", event, value],
+          );
+        }
+      });
+      return statements;
+    }
+
+    it("its owner's delete commits the key's end with both audit events in one transaction", async () => {
+      const statements = deletableKey(MONITORING_SCOPE);
+      const { default: manageApiKeys } = await import("./manage");
+      await manageApiKeys({ account_id: ACCOUNT_ID, action: "delete", id: 7 });
+      const logged = queryMock.mock.calls
+        .filter(([sql]) =>
+          `${sql}`.trim().startsWith("INSERT INTO central_log"),
+        )
+        .map(([, params]) => [params[1], params[2]]);
+      expect(logged).toEqual([
+        [
+          "api_key_monitoring_revoked",
+          {
+            actor_account_id: ACCOUNT_ID,
+            owner_account_id: ACCOUNT_ID,
+            api_key_id: 7,
+            key_id: "key-mon",
+            reason: "owner_deleted",
+          },
+        ],
+        [
+          "api_key_deleted",
+          {
+            account_id: ACCOUNT_ID,
+            api_key_id: 7,
+            key_id: "key-mon",
+            source: "account-api-key-management",
+          },
+        ],
+      ]);
+      const begin = statements.indexOf("BEGIN");
+      const commit = statements.indexOf("COMMIT");
+      expect(begin).toBeGreaterThanOrEqual(0);
+      expect(commit).toBeGreaterThan(begin);
+      // the directory removal is queued in the transaction, run after it
+      const queued = statements.findIndex((x) =>
+        x.startsWith("INSERT INTO api_key_directory_cleanups"),
+      );
+      expect(queued).toBeGreaterThan(begin);
+      expect(queued).toBeLessThan(commit);
+    });
+
+    it("a failed audit write leaves the key in place: rolled back, no event, no directory change", async () => {
+      const statements = deletableKey(MONITORING_SCOPE, { failAudit: true });
+      const { default: manageApiKeys } = await import("./manage");
+      await expect(
+        manageApiKeys({ account_id: ACCOUNT_ID, action: "delete", id: 7 }),
+      ).rejects.toThrow("central_log unavailable");
+      expect(statements).toContain("ROLLBACK");
+      expect(statements).not.toContain("COMMIT");
+      expect(
+        deleteClusterAccountApiKeyDirectoryEntryMock,
+      ).not.toHaveBeenCalled();
+      expect(
+        statements.some((x) =>
+          x.startsWith("INSERT INTO api_key_directory_cleanups"),
+        ),
+      ).toBe(false);
+    });
+
+    it("an ordinary key's delete is unchanged (no monitoring event)", async () => {
+      deletableKey({ version: 1, account: ["account:read"], projects: [] });
+      const { default: manageApiKeys } = await import("./manage");
+      await manageApiKeys({ account_id: ACCOUNT_ID, action: "delete", id: 7 });
+      expect(
+        queryMock.mock.calls.some(([sql]) =>
+          `${sql}`.trim().startsWith("INSERT INTO central_log"),
+        ),
+      ).toBe(false);
+      expect(centralLogMock).toHaveBeenCalledWith(
+        expect.objectContaining({ event: "api_key_deleted" }),
+      );
     });
 
     it("can't be made or given by the general create or edit", async () => {

@@ -15,7 +15,7 @@ import {
   fchmodSync,
   openSync,
   unlinkSync,
-  writeSync,
+  writeFileSync,
 } from "node:fs";
 import { callHubWithApiKey } from "./api-key-hub";
 
@@ -129,7 +129,8 @@ export function reservePrivateFile(path: string): {
   return {
     write: (content: string) => {
       try {
-        writeSync(fd, content);
+        // (the whole buffer, or an error)
+        writeFileSync(fd, content);
       } finally {
         close();
       }

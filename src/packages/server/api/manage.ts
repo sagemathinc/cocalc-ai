@@ -11,7 +11,10 @@ they have no password, then the provided one is ignored.
 */
 
 import getPool from "@cocalc/database/pool";
-import centralLog from "@cocalc/database/postgres/central-log";
+import {
+  flushApiKeyDirectoryCleanups,
+  recordHostMonitoringKeyEnds,
+} from "./monitoring-key-end";
 import { randomBytes } from "node:crypto";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { tokenHash, verifyToken } from "@cocalc/backend/auth/password-hash";
@@ -246,6 +249,37 @@ export async function deleteApiKey({
   if (existing?.key_id && !account?.home_bay_id) {
     throw new Error(`unable to resolve home bay for account ${account_id}`);
   }
+  const monitoring =
+    existing != null && isHostMonitoringApiKeyPrincipal(existing);
+  if (monitoring) {
+    // A host monitoring key's end is on record or it doesn't end: the delete,
+    // both audit events and the queued directory removal commit together.
+    const client = await pool.connect();
+    let queued: string[] = [];
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query(
+        "DELETE FROM api_keys WHERE account_id=$1 AND id=$2 RETURNING id, key_id, capabilities, scope",
+        [account_id, id],
+      );
+      queued = await recordHostMonitoringKeyEnds(client, rows, {
+        account_id,
+        home_bay_id: account?.home_bay_id ?? getConfiguredBayId(),
+        actor_account_id:
+          actor_account_id === undefined ? account_id : actor_account_id,
+        reason,
+      });
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+    // (after commit; a failure stays queued and is retried)
+    await flushApiKeyDirectoryCleanups(queued);
+    return;
+  }
   await pool.query("DELETE FROM api_keys WHERE account_id=$1 AND id=$2", [
     account_id,
     id,
@@ -255,18 +289,6 @@ export async function deleteApiKey({
       key_id: existing.key_id,
       account_id,
       home_bay_id: account!.home_bay_id,
-    });
-  }
-  if (existing != null && isHostMonitoringApiKeyPrincipal(existing)) {
-    await centralLog({
-      event: "api_key_monitoring_revoked",
-      value: {
-        actor_account_id: actor_account_id ?? account_id,
-        owner_account_id: account_id,
-        api_key_id: existing.id,
-        key_id: existing.key_id,
-        reason,
-      },
     });
   }
   if (existing != null) {
@@ -622,7 +644,13 @@ export async function getAccountWithApiKey(
     });
     return undefined;
   }
-  if (principal != null && recordActivity) {
+  // (a host monitoring key's use is recorded by its one route, once that
+  //  accepts the call: method, rate limit and admin check passed)
+  if (
+    principal != null &&
+    recordActivity &&
+    !isHostMonitoringApiKeyPrincipal(principal)
+  ) {
     await recordApiKeyUse(principal);
   }
   return principal;
@@ -630,7 +658,9 @@ export async function getAccountWithApiKey(
 
 /** A use of an accepted key: its last_active on this bay's row (a key
  * homed here), the cluster directory's (every key), and an audit row. */
-async function recordApiKeyUse(principal: ApiKeyPrincipal): Promise<void> {
+export async function recordApiKeyUse(
+  principal: ApiKeyPrincipal,
+): Promise<void> {
   const local = principal.api_key_id > 0;
   if (local) {
     await getPool().query("UPDATE api_keys SET last_active=NOW() WHERE id=$1", [

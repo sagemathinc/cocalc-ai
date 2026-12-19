@@ -2876,6 +2876,8 @@ describe("a host monitoring key across bays", () => {
   it("a working key is rejected once its owner is no longer an admin", async () => {
     const key = await mint();
     assert.ok(Array.isArray(await listVia(ATTACHED, key.secret)));
+    const usedBefore = await lastUsed(key.key_id);
+    assert.notEqual(usedBefore, null);
     await setAdmin(false);
     try {
       assert.deepEqual(
@@ -2891,6 +2893,9 @@ describe("a host monitoring key across bays", () => {
     } finally {
       await setAdmin(true);
     }
+    // refused calls (rate-limited or rejected) are not uses (read once the
+    // owner is an admin again: the list is admin-only)
+    assert.equal(await lastUsed(key.key_id), usedBefore);
   });
 
   it("fails the whole call when a bay with monitored hosts doesn't answer (14 healthy hosts are not a partial answer)", async () => {

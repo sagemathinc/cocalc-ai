@@ -28,11 +28,11 @@ import {
   isAccountBannedCached,
 } from "@cocalc/server/accounts/security-state";
 import { ensureApiKeysV2Schema } from "./manage";
+import { effectiveApiKeyScope } from "./api-key-scope";
 import {
-  effectiveApiKeyScope,
-  isHostMonitoringApiKeyPrincipal,
-} from "./api-key-scope";
-import centralLog from "@cocalc/database/postgres/central-log";
+  flushApiKeyDirectoryCleanups,
+  recordHostMonitoringKeyEnds,
+} from "./monitoring-key-end";
 import { ApiKeyActionStore } from "./key-action-store";
 
 const CAPABILITY = "api-key:revoke:request";
@@ -206,7 +206,7 @@ export async function decideApiKeyActionLocal({
   };
   await fresh();
   await ensureApiKeysV2Schema();
-  let revokedMonitoringKey: { id: number; key_id: string } | undefined;
+  let queuedDirectoryCleanups: string[] = [];
   const store = new ApiKeyActionStore(getPool());
   await store.ensureSchema();
   const result = await store.decide({
@@ -231,24 +231,16 @@ export async function decideApiKeyActionLocal({
           review.binding.target_scope_revision,
         ],
       );
-      revokedMonitoringKey = rows.find((row) =>
-        isHostMonitoringApiKeyPrincipal(row),
-      );
+      // (a host monitoring key's end is recorded in this transaction)
+      queuedDirectoryCleanups = await recordHostMonitoringKeyEnds(db, rows, {
+        account_id,
+        home_bay_id: getConfiguredBayId(),
+        actor_account_id: account_id,
+        reason: "owner_approved_revocation",
+      });
     },
   });
-  if (result.status === "executed" && revokedMonitoringKey) {
-    // a host monitoring key's end is always on record
-    await centralLog({
-      event: "api_key_monitoring_revoked",
-      value: {
-        actor_account_id: account_id,
-        owner_account_id: account_id,
-        api_key_id: revokedMonitoringKey.id,
-        key_id: revokedMonitoringKey.key_id,
-        reason: "owner_approved_revocation",
-      },
-    });
-  }
+  await flushApiKeyDirectoryCleanups(queuedDirectoryCleanups);
   if (result.status === "executed") {
     // Remote authorization consults account home, so the committed deletion is
     // effective even if directory cleanup fails. Retrying only repeats cleanup.

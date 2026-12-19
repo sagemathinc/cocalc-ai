@@ -191,6 +191,9 @@ export async function callHubWithHostMonitoringKey({
     deny(principal, name, API_KEY_REJECTED_CODE);
     throw apiKeyRejectedError();
   }
+  // (accepted: only now is it a use)
+  const { recordApiKeyUse } = await import("./manage");
+  await recordApiKeyUse(principal);
   let hosts: unknown[];
   try {
     hosts = await listHostsFromAllBays({
@@ -374,30 +377,4 @@ export async function revokeHostMonitoringApiKey({
     actor_account_id,
     reason: "admin_revoked",
   });
-}
-
-/** The owner's account is being deleted: its host monitoring keys go too,
- * each with its api_key_monitoring_revoked row. */
-export async function deleteHostMonitoringApiKeysForAccount({
-  account_id,
-  actor_account_id,
-}: {
-  account_id: string;
-  actor_account_id?: string | null;
-}): Promise<number> {
-  const { rows } = await getPool().query(
-    `SELECT id FROM api_keys
-      WHERE account_id=$1 AND (scope->'account' ? $2 OR $2 = ANY(capabilities))`,
-    [account_id, HOST_MONITORING_API_KEY_CAPABILITY],
-  );
-  const { deleteApiKey } = await import("./manage");
-  for (const row of rows) {
-    await deleteApiKey({
-      account_id,
-      id: row.id,
-      actor_account_id: actor_account_id ?? null,
-      reason: "account_deleted",
-    });
-  }
-  return rows.length;
 }
