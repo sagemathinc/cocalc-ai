@@ -6583,7 +6583,7 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
   // volumes.
   let wade; // the admin's account
   let admin; // the admin, signed in through the seed (AccountClient)
-  let adminViaAttached; // the same admin, through the attached bay
+  let owner; // another admin, homed on the attached bay (the owning bay)
   let user; // not an admin
   let volume_id;
   let vm_id;
@@ -6640,53 +6640,60 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
       { timeoutMs: 120_000, intervalMs: 2_000, what: "the plans' work to end" },
     );
 
-  before(async () => {
-    wade = await createAccount(cluster, {
-      home_bay_id: SEED,
-      name: "repairadmin",
-    });
-    // a site admin with an active second factor (the harness session is
-    // freshly verified with it)
+  /** a site admin with an active second factor on its home bay (the
+   * harness session is freshly verified with it) */
+  async function makeAdmin(home_bay_id, name) {
+    const account = await createAccount(cluster, { home_bay_id, name });
     await sql(
-      SEED,
+      home_bay_id,
       "UPDATE accounts SET groups=ARRAY['admin'] WHERE account_id=$1",
-      [wade.account_id],
+      [account.account_id],
     );
     await sql(
-      SEED,
+      home_bay_id,
       "INSERT INTO account_second_factors (id, account_id, type, label, secret_encrypted, status, created, activated_at, metadata) VALUES (gen_random_uuid(), $1, 'totp', 'multibay test', 'unused', 'active', NOW(), NOW(), '{}'::jsonb)",
-      [wade.account_id],
+      [account.account_id],
     );
-    admin = await client(wade);
-    adminViaAttached = await new AccountClient(cluster, wade, {
-      bay: ATTACHED,
-    }).ready();
-    clients.push(adminViaAttached);
-    user = await client(
-      await createAccount(cluster, { home_bay_id: SEED, name: "repairuser" }),
-    );
-    vm_id = randomUUID();
-    volume_id = randomUUID();
-    // a full managed VM (the worker runs work for it) and its home volume,
-    // held for a repair
-    await sql(
-      ATTACHED,
-      `INSERT INTO compute_vms(id, owner_account_id, owning_bay_id, state, desired_state,
-         metadata, instance_generation, public_hostname, bootstrap_revision,
-         funding_mode, created_at, updated_at)
-       VALUES ($1, $2, $3, 'ready', 'running', '{"cloud_home": true}', 1,
-         'repair-vm.example.test', 1, 'site-funded', NOW(), NOW())`,
-      [vm_id, randomUUID(), ATTACHED],
-    );
-    await sql(
-      ATTACHED,
-      `INSERT INTO compute_cloud_volumes(id, vm_id, owner_account_id, owning_bay_id,
-         role, bucket, region, state, password_encrypted, repair_revision,
-         repair_required_at, repair_episode_id, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, 'home', 'b', 'enam', 'ready', 'x', 1, NOW(),
-         gen_random_uuid(), NOW(), NOW())`,
-      [volume_id, vm_id, randomUUID(), ATTACHED],
-    );
+    return account;
+  }
+
+  before(async () => {
+    // (a setup failure says why: otherwise every case fails without it)
+    try {
+      wade = await makeAdmin(SEED, "repairadmin");
+      admin = await client(wade);
+      // (an account's clients connect to its home bay; an admin homed on
+      //  the owning bay is the other edge)
+      owner = await client(await makeAdmin(ATTACHED, "repairowner"));
+      user = await client(
+        await createAccount(cluster, { home_bay_id: SEED, name: "repairuser" }),
+      );
+      vm_id = randomUUID();
+      volume_id = randomUUID();
+      // a full managed VM (the worker runs work for it) and its home
+      // volume, held for a repair
+      await sql(
+        ATTACHED,
+        `INSERT INTO compute_vms(id, owner_account_id, owning_bay_id, state, desired_state,
+           metadata, instance_generation, public_hostname, bootstrap_revision,
+           funding_mode, created_at, updated_at)
+         VALUES ($1, $2, $3, 'ready', 'running', '{"cloud_home": true}', 1,
+           'repair-vm.example.test', 1, 'site-funded', NOW(), NOW())`,
+        [vm_id, randomUUID(), ATTACHED],
+      );
+      await sql(
+        ATTACHED,
+        `INSERT INTO compute_cloud_volumes(id, vm_id, owner_account_id, owning_bay_id,
+           role, bucket, region, state, password_encrypted, repair_revision,
+           repair_required_at, repair_episode_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 'home', 'b', 'enam', 'ready', 'x', 1, NOW(),
+           gen_random_uuid(), NOW(), NOW())`,
+        [volume_id, vm_id, randomUUID(), ATTACHED],
+      );
+    } catch (err) {
+      console.error("cloud volume repair setup failed:", err?.stack ?? err);
+      throw err;
+    }
   });
 
   it("refuses a malformed or unknown address where it arrives: never forwarded, one audit row each", async () => {
@@ -6804,16 +6811,24 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
     assert.notEqual(vm.state, "failed");
   });
 
-  it("polls the plan through either bay with its address; refuses it through the wrong owning bay", async () => {
-    for (const c of [admin, adminViaAttached]) {
-      const got = await c.call("compute.getCloudVolumeRepairPlan", {
+  it("polls the plan with its address (forwarded); refuses it through the wrong owning bay and to another admin", async () => {
+    const got = await admin.call("compute.getCloudVolumeRepairPlan", {
+      bay_id: ATTACHED,
+      volume_id,
+      plan_id: plan.plan_id,
+    });
+    assert.equal(got.plan_id, plan.plan_id);
+    assert.equal("head_validator" in got, false);
+    // (a plan is its admin's: another admin, here on the owning bay itself,
+    //  gets no such plan)
+    await assert.rejects(
+      owner.call("compute.getCloudVolumeRepairPlan", {
         bay_id: ATTACHED,
         volume_id,
         plan_id: plan.plan_id,
-      });
-      assert.equal(got.plan_id, plan.plan_id);
-      assert.equal("head_validator" in got, false);
-    }
+      }),
+      /no such repair plan/,
+    );
     await assert.rejects(
       admin.call("compute.getCloudVolumeRepairPlan", {
         bay_id: SEED,
@@ -6822,6 +6837,28 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
       }),
       /no such repair plan/,
     );
+  });
+
+  it("an admin on the owning bay's own edge plans and polls its own plan there (not forwarded)", async () => {
+    await plansFinished();
+    const before = await forwarded("compute.planCloudVolumeRepair");
+    const own = await owner.call("compute.planCloudVolumeRepair", {
+      bay_id: ATTACHED,
+      volume_id,
+    });
+    assert.equal(await forwarded("compute.planCloudVolumeRepair"), before);
+    const polled = await owner.call("compute.getCloudVolumeRepairPlan", {
+      bay_id: ATTACHED,
+      volume_id,
+      plan_id: own.plan_id,
+    });
+    assert.equal(polled.plan_id, own.plan_id);
+    const [event] = await sql(
+      ATTACHED,
+      "SELECT details FROM compute_resource_events WHERE resource_id=$1 AND action='cloud_home_repair_plan_requested' AND details->>'plan_id'=$2",
+      [volume_id, own.plan_id],
+    );
+    assert.equal(event.details.edge_bay_id, ATTACHED);
   });
 
   it("refuses to apply a plan (apply-unavailable), on the owning bay", async () => {
@@ -6924,6 +6961,25 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
     assert.ok([0, 1].includes(settled.plans), JSON.stringify(settled));
     assert.equal(settled.works, settled.plans);
     assert.equal(settled.audits, settled.plans);
+    // (which way it went, in the log: a change of behaviour shows)
+    console.log(
+      `cloud volume repair, owning bay unreachable: ${settled.plans} plan(s) after it resumed`,
+    );
+    if (settled.plans === 1) {
+      // the late plan runs to its end, and its admin can poll it
+      await plansFinished();
+      const [late] = await sql(
+        ATTACHED,
+        "SELECT id FROM compute_cloud_volume_repair_plans WHERE volume_id=$1 ORDER BY created DESC LIMIT 1",
+        [volume_id],
+      );
+      const got = await admin.call("compute.getCloudVolumeRepairPlan", {
+        bay_id: ATTACHED,
+        volume_id,
+        plan_id: late.id,
+      });
+      assert.equal(got.state, "done");
+    }
   });
 
   it("refuses a volume that is being deleted: no plan", async () => {

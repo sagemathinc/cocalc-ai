@@ -92,13 +92,20 @@ describe("the dry run of a HEAD repair", () => {
         encoding: "utf8",
         timeout: 20_000,
       });
-      expect(ours.status).not.toBe(2);
+      // (parsed, then refused for the missing credentials: exit 1, its own
+      //  error, no signal)
+      expect(ours.error).toBeUndefined();
+      expect(ours.signal).toBeNull();
+      expect(ours.status).toBe(1);
+      expect(ours.stderr).toMatch(/set SBCLOUD_CREDS/);
       expect(ours.stderr).not.toMatch(/unexpected argument|Usage:/);
       const positional = spawnSync(binary!, ["repair-head", VOLUME, "--json"], {
         env,
         encoding: "utf8",
         timeout: 20_000,
       });
+      expect(positional.error).toBeUndefined();
+      expect(positional.signal).toBeNull();
       expect(positional.status).toBe(2);
     },
   );
@@ -195,9 +202,45 @@ describe("the dry run of a HEAD repair", () => {
       run(0, planOut({ would_set: { snapshot: B, generation: 8 } })),
       // a generation that doesn't go forward
       run(0, planOut({ would_set: { snapshot: A, generation: 7 } })),
-      // times out of range
+      // times out of range (3000-01-01 itself is out)
       run(0, planOut({ chosen: cand(A, 5) })),
       run(0, planOut({ chosen: cand(A, 99_999_999_999) })),
+      run(0, planOut({ chosen: cand(A, 32_503_680_000) })),
+      // a named HEAD with an invalid or missing generation (then no
+      // forward check could be made)
+      run(
+        0,
+        planOut({
+          head_found: { state: "absent-snapshot", snapshot: B, generation: -1 },
+        }),
+      ),
+      run(
+        0,
+        planOut({
+          head_found: {
+            state: "absent-snapshot",
+            snapshot: B,
+            generation: 1e19,
+          },
+        }),
+      ),
+      run(
+        0,
+        planOut({ head_found: { state: "fails-verification", snapshot: B } }),
+      ),
+      run(
+        0,
+        planOut({
+          head_found: { state: "unreadable", reason: "x", generation: -3 },
+        }),
+      ),
+      // exit 0 with an ambiguous choice
+      run(0, planOut({ ambiguous: [cand(C)] })),
+      // a HEAD that verifies, with a replacement (needs --snapshot)
+      run(
+        0,
+        planOut({ head_found: { state: "ok", snapshot: B, generation: 7 } }),
+      ),
       // an ambiguous answer with a bad candidate
       run(
         1,

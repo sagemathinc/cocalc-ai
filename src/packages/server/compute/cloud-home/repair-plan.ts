@@ -141,23 +141,36 @@ function candidateOf(value: any): RepairCandidate | undefined {
   if (
     !Number.isSafeInteger(seconds) ||
     seconds < MIN_SECONDS ||
-    seconds > MAX_SECONDS
+    seconds >= MAX_SECONDS
   ) {
     return;
   }
   return { snapshot_id, time: new Date(seconds * 1000).toISOString() };
 }
 
+/** HEAD as the dry run found it, or undefined if malformed: a known
+ * state; a HEAD that names a snapshot names it in full with a valid
+ * generation (a safe nonnegative integer); an unreadable HEAD's generation,
+ * if given, is valid too; a missing HEAD has neither. */
 function headFoundOf(value: any): RepairHeadFound | undefined {
   const state = value?.state;
   if (!(HEAD_STATES as readonly string[]).includes(state)) return;
   const found: RepairHeadFound = { state };
-  const snapshot_id = snapshotOf(value?.snapshot);
-  if (snapshot_id) found.snapshot_id = snapshot_id;
+  const hasGeneration = value?.generation != null;
   const generation = generationOf(value?.generation);
-  if (generation != null) found.generation = generation;
-  // (a HEAD that names a snapshot names it in full)
-  if (state !== "missing" && state !== "unreadable" && !snapshot_id) return;
+  if (hasGeneration && generation == null) return;
+  if (state === "missing") {
+    if (value?.snapshot != null || hasGeneration) return;
+    return found;
+  }
+  if (state === "unreadable") {
+    if (generation != null) found.generation = generation;
+    return found;
+  }
+  const snapshot_id = snapshotOf(value?.snapshot);
+  if (!snapshot_id || generation == null) return;
+  found.snapshot_id = snapshot_id;
+  found.generation = generation;
   return found;
 }
 
@@ -205,10 +218,19 @@ export function classifyRepairHeadPlan(result: {
     plan.head_validator = validator;
   }
   if (result.exit_code === 0) {
+    // (an ambiguous choice never exits 0)
+    if (json.ambiguous != null) {
+      return { ...plan, outcome: "error", error: MALFORMED };
+    }
     if (json.chosen == null && json.would_set == null) {
       return head_found.state === "ok"
         ? { ...plan, outcome: "nothing-to-repair" }
         : { ...plan, outcome: "error", error: MALFORMED };
+    }
+    // (a HEAD that verifies is never replaced in a dry run without
+    //  --snapshot, which a plan never passes)
+    if (head_found.state === "ok") {
+      return { ...plan, outcome: "error", error: MALFORMED };
     }
     const chosen = candidateOf(json.chosen);
     const snapshot_id = snapshotOf(json.would_set?.snapshot);
@@ -574,45 +596,81 @@ async function finishPlan(
     REPAIR_PLAN_TTL_MS,
     plan.verify ?? null,
   ];
-  // (a result other than a refusal or an error is recorded only while the
-  //  volume is still as planned: checked in the same statement)
-  let stillAsPlanned = "";
-  if (current && result.outcome !== "refused" && result.outcome !== "error") {
-    const n = params.length;
-    params.push(
-      current.row.volume_id,
-      current.bay,
-      current.row.vm_id,
-      current.row.repair_revision,
-      current.row.instance_generation,
-      current.row.repair_episode_id,
-    );
-    stillAsPlanned = ` AND EXISTS (
-      SELECT 1 FROM compute_cloud_volumes v
-       WHERE v.id=$${n + 1} AND ${PLANNABLE_SQL.replaceAll("$2", `$${n + 2}`)}
-         AND v.vm_id=$${n + 3} AND v.repair_revision=$${n + 4}
-         AND v.repair_episode_id=$${n + 6}
-         AND EXISTS (SELECT 1 FROM compute_vms vm2
-                      WHERE vm2.id=v.vm_id
-                        AND vm2.instance_generation IS NOT DISTINCT FROM $${n + 5}::bigint))`;
-  }
   const lease = computeWorkLeaseSql(params.length + 1);
-  const { rowCount } = await getPool().query(
-    `${lease.cte} UPDATE compute_cloud_volume_repair_plans
+  const update = `${lease.cte} UPDATE compute_cloud_volume_repair_plans
         SET state='done', outcome=$2, head_found=$3::jsonb, head_validator=$4,
             chosen=$5::jsonb, candidates=$6::jsonb, would_set=$7::jsonb,
             error=$8, finished_at=NOW(), verify=$10,
             expires=NOW() + ($9::bigint * interval '1 millisecond')
-      WHERE id=$1 AND state <> 'done'${stillAsPlanned}${lease.clause}`,
-    [...params, ...lease.values],
-  );
-  return !!rowCount;
+      WHERE id=$1 AND state <> 'done'${lease.clause}`;
+  if (!current || result.outcome === "refused" || result.outcome === "error") {
+    const { rowCount } = await getPool().query(update, [
+      ...params,
+      ...lease.values,
+    ]);
+    return !!rowCount;
+  }
+  // A result is recorded only while the volume is still as planned: the
+  // check and the record in one short transaction, with the volume's and
+  // its VM's rows locked (FOR SHARE), so a re-mark, a move or a new instance
+  // either came first (the check fails: nothing recorded) or waits until
+  // the record commits. No lock is held over the run.
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query(
+      `SELECT v.id FROM compute_cloud_volumes v
+         JOIN compute_vms vm ON vm.id = v.vm_id
+        WHERE v.id=$1 AND ${PLANNABLE_SQL}
+          AND v.vm_id=$3 AND v.repair_revision=$4 AND v.repair_episode_id=$6
+          AND vm.instance_generation IS NOT DISTINCT FROM $5::bigint
+        FOR SHARE OF v, vm`,
+      [
+        current.row.volume_id,
+        current.bay,
+        current.row.vm_id,
+        current.row.repair_revision,
+        current.row.instance_generation,
+        current.row.repair_episode_id,
+      ],
+    );
+    if (!rows.length) {
+      await client.query("ROLLBACK");
+      throw new PlanStale();
+    }
+    // (then the plan's row: the request path's order, volume then plan)
+    await client.query(
+      "SELECT 1 FROM compute_cloud_volume_repair_plans WHERE id=$1 FOR UPDATE",
+      [plan_id],
+    );
+    const { rowCount } = await client.query(update, [
+      ...params,
+      ...lease.values,
+    ]);
+    await client.query("COMMIT");
+    return !!rowCount;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** The volume changed between the run and its record. */
+class PlanStale extends Error {
+  constructor() {
+    super("stale plan");
+  }
 }
 
 /** The current work lease is still this attempt's (true without one). */
 async function leaseHeld(): Promise<boolean> {
   const current = currentComputeWorkLease();
   if (!current) return true;
+  // (lost, e.g. a failed heartbeat, or completed: not this attempt's any
+  //  more, whatever the row says)
+  if (current.lost || current.completed) return false;
   const { rows } = await getPool().query(
     `SELECT 1 FROM compute_resource_work
       WHERE id=$1 AND state='in_progress' AND locked_by=$2 AND attempt=$3`,
@@ -691,10 +749,20 @@ export async function runCloudVolumeRepairWork(
     //  as its work is over)
     const plan_id = row.payload?.plan_id;
     if (typeof plan_id === "string" && isValidUUID(plan_id)) {
-      await finishPlan(plan_id, {
-        outcome: "error",
-        error: "the dry run failed",
-      }).catch(() => {});
+      const failed: Settled = { outcome: "error", error: "the dry run failed" };
+      const settled = await finishPlan(plan_id, failed).catch(() => false);
+      if (settled) {
+        // (its lasting record, as for every other way a plan ends)
+        const { rows } = await getPool()
+          .query(
+            `SELECT id, volume_id, vm_id, actor_account_id, state, repair_revision,
+                    repair_episode_id, instance_generation
+               FROM compute_cloud_volume_repair_plans WHERE id=$1`,
+            [plan_id],
+          )
+          .catch(() => ({ rows: [] as any[] }));
+        if (rows[0]) await auditDone(rows[0], failed);
+      }
     }
     logger.warn("cloud /home repair work failed", {
       vm_id: row.resource_id,
@@ -726,14 +794,17 @@ export async function runCloudVolumeRepairPlan(
   if (!plan || plan.state === "done") return;
   const settle = async (result: Settled) => {
     try {
-      if (await finishPlan(plan_id, result, { row: plan, bay })) {
-        await auditDone(plan, result);
-      } else if (result.outcome !== "refused" && result.outcome !== "error") {
-        // (the volume changed between the check and the record)
-        if (await finishPlan(plan_id, { outcome: "refused", error: CHANGED })) {
-          await auditDone(plan, { outcome: "refused", error: CHANGED });
-        }
+      let recorded: Settled = result;
+      let done: boolean;
+      try {
+        done = await finishPlan(plan_id, result, { row: plan, bay });
+      } catch (err) {
+        if (!(err instanceof PlanStale)) throw err;
+        // (the volume changed between the run and the record)
+        recorded = { outcome: "refused", error: CHANGED };
+        done = await finishPlan(plan_id, recorded);
       }
+      if (done) await auditDone(plan, recorded);
     } catch (err) {
       // (this attempt was replaced: it records nothing; its successor
       //  settles the plan)
@@ -897,12 +968,13 @@ async function dryRun(
       return { outcome: "error", error: "the work lease was lost" };
     }
     // (killed if the lease is lost while it runs)
+    // (killed if the lease is lost, or can't be checked)
     watch = setInterval(() => {
       leaseHeld().then(
         (held) => {
           if (!held) abort.abort();
         },
-        () => {},
+        () => abort.abort(),
       );
     }, deps.leaseCheckMs);
     const result = await deps.runner({

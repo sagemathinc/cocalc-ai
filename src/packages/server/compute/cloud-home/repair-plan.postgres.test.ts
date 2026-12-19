@@ -52,7 +52,10 @@ jest.mock("./hub-run", () => {
 import { SCHEMA } from "@cocalc/util/schema";
 import { syncSchema } from "@cocalc/database/postgres/schema";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { runWithComputeWorkLease } from "../work-lease";
+import {
+  markCurrentComputeWorkLeaseLost,
+  runWithComputeWorkLease,
+} from "../work-lease";
 import {
   ensureCloudVolume,
   recordCloudVolumeInitialized,
@@ -655,6 +658,207 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
       attempt: 1,
     } as any);
     expect(await plan(plan_id)).toMatchObject({ state: "done" });
+  });
+
+  /** claim the plan's queued work as worker w1, attempt 1 */
+  async function claim(plan_id: string) {
+    const { rows } = await pool.query(
+      `UPDATE compute_resource_work
+          SET state='in_progress', locked_by='w1', locked_at=NOW(), attempt=1
+        WHERE idempotency_key=$1
+        RETURNING id, resource_kind, resource_id, action, idempotency_key,
+                  payload, attempt`,
+      [`cloud-home-repair-plan:${plan_id}`],
+    );
+    return rows[0];
+  }
+
+  test("the whole worker: a failure to record the work as done never marks the VM failed, and the plan isn't run again", async () => {
+    const { processComputeWorkWithLease } = await import("../worker");
+    const v = await volume();
+    const plan_id = await request(v);
+    const row = await claim(plan_id);
+    await pool.query(
+      `ALTER TABLE compute_resource_work ADD CONSTRAINT no_done
+         CHECK (state <> 'done') NOT VALID`,
+    );
+    try {
+      await runWithComputeWorkLease(
+        { id: row.id, worker_id: "w1", attempt: 1 },
+        () => processComputeWorkWithLease(row, "w1"),
+      );
+    } finally {
+      await pool.query(
+        "ALTER TABLE compute_resource_work DROP CONSTRAINT no_done",
+      );
+    }
+    const { rows: vm } = await pool.query(
+      "SELECT state, error FROM compute_vms WHERE id=$1",
+      [v.vm_id],
+    );
+    expect(vm).toEqual([{ state: "ready", error: null }]);
+    const { rows: vmEvents } = await pool.query(
+      "SELECT 1 FROM compute_resource_events WHERE resource_id=$1 AND status='failure'",
+      [v.vm_id],
+    );
+    expect(vmEvents).toEqual([]);
+    // the queue ended it as failed; the plan is settled and stays so
+    const { rows: work } = await pool.query(
+      "SELECT state FROM compute_resource_work WHERE id=$1",
+      [row.id],
+    );
+    expect(work).toEqual([{ state: "failed" }]);
+    const settled = await plan(plan_id);
+    expect(settled).toMatchObject({ state: "done" });
+    const { deps, calls } = fakeDeps();
+    await runCloudVolumeRepairPlan(plan_id, v.vm_id!, deps);
+    expect(calls).toHaveLength(0);
+    expect(await plan(plan_id)).toEqual(settled);
+  });
+
+  test("a lease lost in memory (a failed heartbeat) during the mint: no launch, and the plan is settled later as interrupted", async () => {
+    const v = await volume();
+    const plan_id = await request(v);
+    const row = await claim(plan_id);
+    const fake = fakeDeps(GOOD, {
+      duringMint: async () => markCurrentComputeWorkLeaseLost(),
+    });
+    await runWithComputeWorkLease(
+      { id: row.id, worker_id: "w1", attempt: 1 },
+      () => runCloudVolumeRepairPlan(plan_id, v.vm_id!, fake.deps),
+    );
+    expect(fake.calls).toHaveLength(0);
+    expect(await plan(plan_id)).toMatchObject({ state: "running" });
+    // its work ends (here, as the worker would); the next request settles
+    await pool.query(
+      "UPDATE compute_resource_work SET state='done' WHERE id=$1",
+      [row.id],
+    );
+    await request(v);
+    expect(await plan(plan_id)).toMatchObject({
+      state: "done",
+      outcome: "error",
+      error: expect.stringMatching(/interrupted/),
+    });
+  });
+
+  test("no stale success: a revision bump committed while the record waits for the volume's row is refused, never ok", async () => {
+    const v = await volume();
+    const plan_id = await request(v);
+    const other = await pool.connect();
+    let committed = false;
+    const fake = fakeDeps(GOOD, {
+      duringRun: async () => {
+        // a second connection changes the volume and holds its row
+        await other.query("BEGIN");
+        await other.query(
+          "UPDATE compute_cloud_volumes SET repair_revision=repair_revision+1 WHERE id=$1",
+          [v.id],
+        );
+        setTimeout(() => {
+          committed = true;
+          other.query("COMMIT").catch(() => {});
+        }, 500);
+      },
+    });
+    try {
+      // (the post-run check sees the old revision, the change not being
+      //  committed; the record then waits for the row, and sees the change)
+      await runCloudVolumeRepairPlan(plan_id, v.vm_id!, fake.deps);
+    } finally {
+      other.release();
+    }
+    expect(committed).toBe(true);
+    expect(await plan(plan_id)).toMatchObject({
+      state: "done",
+      outcome: "refused",
+      error: expect.stringMatching(/changed/),
+    });
+    const { rows } = await pool.query(
+      "SELECT chosen, would_set FROM compute_cloud_volume_repair_plans WHERE id=$1",
+      [plan_id],
+    );
+    expect(rows).toEqual([{ chosen: null, would_set: null }]);
+  });
+
+  test("a result recorded first holds the volume's row: a concurrent change waits until it commits", async () => {
+    const v = await volume();
+    const plan_id = await request(v);
+    let changed: Promise<unknown> | undefined;
+    let changeDone = false;
+    const connect = pool.connect.bind(pool);
+    // (right after the record's row locks are taken, a change starts)
+    const spy = jest.spyOn(pool, "connect").mockImplementation(((
+      ...args: any[]
+    ) => {
+      if (args.length) return (connect as any)(...args);
+      return (async () => {
+        const client: any = await connect();
+        const query = client.query.bind(client);
+        client.query = async (...q: any[]) => {
+          const result = await query(...q);
+          if (`${q[0]}`.includes("FOR SHARE OF v, vm") && !changed) {
+            changed = pool
+              .query(
+                "UPDATE compute_cloud_volumes SET repair_revision=repair_revision+1 WHERE id=$1",
+                [v.id],
+              )
+              .then(() => (changeDone = true));
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            expect(changeDone).toBe(false);
+          }
+          return result;
+        };
+        return client;
+      })();
+    }) as any);
+    try {
+      await runCloudVolumeRepairPlan(plan_id, v.vm_id!, fakeDeps().deps);
+    } finally {
+      spy.mockRestore();
+    }
+    await changed;
+    expect(changeDone).toBe(true);
+    expect(await plan(plan_id)).toMatchObject({ state: "done", outcome: "ok" });
+  });
+
+  test("a plan settled by the work's failure handler has its lasting audit row", async () => {
+    const v = await volume();
+    const plan_id = await request(v);
+    // (the normal record of an ok result fails; the handler's error record
+    //  succeeds)
+    await pool.query(
+      `ALTER TABLE compute_cloud_volume_repair_plans ADD CONSTRAINT no_ok
+         CHECK (outcome IS DISTINCT FROM 'ok') NOT VALID`,
+    );
+    try {
+      await runCloudVolumeRepairWork(
+        {
+          resource_id: v.vm_id!,
+          action: REPAIR_PLAN_ACTION,
+          payload: { plan_id },
+        },
+        fakeDeps().deps,
+      );
+    } finally {
+      await pool.query(
+        "ALTER TABLE compute_cloud_volume_repair_plans DROP CONSTRAINT no_ok",
+      );
+    }
+    expect(await plan(plan_id)).toMatchObject({
+      state: "done",
+      outcome: "error",
+    });
+    const { rows } = await pool.query(
+      "SELECT status, details FROM compute_resource_events WHERE resource_id=$1 AND action='cloud_home_repair_plan_done'",
+      [v.id],
+    );
+    expect(rows).toEqual([
+      {
+        status: "failure",
+        details: expect.objectContaining({ plan_id, outcome: "error" }),
+      },
+    ]);
   });
 
   test("work asking to apply a plan is refused and recorded, never run", async () => {
