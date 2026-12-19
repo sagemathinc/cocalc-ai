@@ -240,8 +240,11 @@ export async function decideApiKeyActionLocal({
       });
     },
   });
-  await flushApiKeyDirectoryCleanups(queuedDirectoryCleanups).catch(() => {});
-  if (result.status === "executed") {
+  if (queuedDirectoryCleanups.length > 0) {
+    // (a host monitoring key: its queued removal, best effort, retried from
+    //  the queue; never fails the committed decision)
+    await flushApiKeyDirectoryCleanups(queuedDirectoryCleanups).catch(() => {});
+  } else if (result.status === "executed") {
     // Remote authorization consults account home, so the committed deletion is
     // effective even if directory cleanup fails. Retrying only repeats cleanup.
     await deleteClusterAccountApiKeyDirectoryEntry({
