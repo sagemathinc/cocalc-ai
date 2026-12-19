@@ -51,14 +51,20 @@ export const accountFactsHome: InterBayAccountFactsApi = {
     const { rows } = await getPool().query<{
       deleted: boolean | null;
       home_bay_id: string | null;
-    }>("SELECT deleted, home_bay_id FROM accounts WHERE account_id=$1", [
-      account_id,
-    ]);
+      deleted_at: Date | null;
+    }>(
+      "SELECT deleted, home_bay_id, deleted_at FROM accounts WHERE account_id=$1",
+      [account_id],
+    );
     if (!rows[0]) return { deleted: false, home_bay_id: null };
     return {
       deleted: rows[0].deleted === true,
       home_bay_id:
         `${rows[0].home_bay_id ?? ""}`.trim() || getConfiguredBayId(),
+      deleted_at:
+        rows[0].deleted === true && rows[0].deleted_at
+          ? new Date(rows[0].deleted_at).toISOString()
+          : null,
     };
   },
 };

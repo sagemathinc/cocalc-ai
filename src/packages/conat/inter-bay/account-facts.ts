@@ -37,9 +37,12 @@ export interface InterBayAccountFactsApi {
    * bays): never exposed to browsers, projects or the hub API, since it
    * answers about any account id. A caller believes deleted=true only from
    * the bay whose row names itself as the home (cloud-home/account-sweep). */
-  accountDeletionState(opts: {
-    account_id: string;
-  }): Promise<{ deleted: boolean; home_bay_id: string | null }>;
+  accountDeletionState(opts: { account_id: string }): Promise<{
+    deleted: boolean;
+    home_bay_id: string | null;
+    /** when the account was deleted (ISO), if known (an older bay omits it) */
+    deleted_at?: string | null;
+  }>;
 }
 
 const SERVICE = "inter-bay-account-facts";

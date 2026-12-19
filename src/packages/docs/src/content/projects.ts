@@ -288,7 +288,8 @@ The currently supported combinations are:
 
 Configure the name, funding source, cloud, region, machine, and boot disk in the
 main form. Expand **Advanced options** for Spot/Standard capacity, automatic
-fallback, a deletion deadline, and SSH settings. Before anything is purchased,
+fallback, a deletion deadline (when it passes, CoCalc stops the VM and keeps
+it, still billed for storage), and SSH settings. Before anything is purchased,
 **Create VM** shows a confirmation with the exact operating system, machine,
 location, capacity, boot-disk size, home storage, and estimated price.
 
@@ -488,7 +489,10 @@ tab, which adds the other controls below. Use:
 - **Manage > Project access** to choose which projects can SSH to the VM;
 - **Manage > Change machine type** after stopping a VM;
 - **Manage > Set deletion deadline**, shown as **Change deletion deadline**
-  once a deadline is set, to add, change, or clear automatic deletion;
+  once a deadline is set, to add, change, or clear it. When the deadline
+  passes, CoCalc stops the VM with a final save and keeps it: its disk or cloud
+  drive is still billed as storage until you delete the VM. To use it again,
+  extend or clear the deadline, then start it;
 - **Manage > Create similar** to start a new form from that VM's configuration;
 - **Manage > Change funding** to move between eligible funding lanes; and
 - **Manage > Delete VM** to delete the VM, boot disk, public address, and DNS
@@ -550,8 +554,21 @@ directory or use your own backup solution (e.g., Backblaze).
   kept until it stops; they count as stored data. This is not a way to recover deleted or
   changed files: a change you make is saved like any other, and replaces what was
   there.
-- **If CoCalc deletes the VM** (an expired lease or an unpaid bill), the drive
-  keeps its last save; changes after it are lost.
+- **If CoCalc ends the VM** (its deletion deadline passed, its course funding
+  ended, or credit ran low), CoCalc stops it with a final save of the drive, like
+  a normal stop, and keeps the VM and its drive, still billed as storage to
+  whoever pays for the VM, until the VM is deleted. A course VM's storage is
+  charged to the course only up to the course's storage deadline: after it,
+  the instructor is no longer charged, and for now CoCalc keeps the disk at
+  its own cost. To use it again:
+  - deadline passed: extend or clear the deadline, then start it. For a
+    course VM, the instructor who pays for the course or CoCalc support
+    extends it (within the course funding); ask them;
+  - credit ran low: add credit, then start it;
+  - course funding ended: the instructor renews the course funding, or you
+    switch the VM to your own payment (an approved personal takeover), then
+    start it. As a student you can't change a course VM's deadline, and
+    adding credit to your own account alone doesn't move the VM to it.
 
 ## Where the data is stored
 

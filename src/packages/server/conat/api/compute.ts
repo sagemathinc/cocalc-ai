@@ -121,6 +121,7 @@ import { getAccountHomeBayId } from "@cocalc/server/inter-bay/accounts";
 import isAdmin from "@cocalc/server/accounts/is-admin";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import getPool from "@cocalc/database/pool";
+import { isReservedSystemKey } from "@cocalc/server/compute/system-keys";
 import { assertComputeProjectAssignedToHost } from "@cocalc/server/compute/host-authorization";
 import { requireDangerousSessionAuth } from "./dangerous-session-auth";
 import { resolveProjectReferenceAllowRemote } from "@cocalc/server/conat/project-remote-access";
@@ -129,6 +130,8 @@ import {
   addComputeVmSshPublicKey,
   allocateComputeVmPublicHostname,
   appendComputeEvent,
+  setComputeVmExpiresAt,
+  markComputeVmDeleteRequested,
   computeVmSshPublicKeys,
   enqueueComputeWork,
   insertComputeVm,
@@ -182,6 +185,7 @@ import {
   resolveProjectComputeVolume,
   resolveOwnedComputeVolume,
   updateComputeVolume,
+  markComputeVolumeDeleteRequested,
 } from "@cocalc/server/compute/volume-db";
 import {
   effectiveComputeVolumeSizeGb,
@@ -455,6 +459,9 @@ function normalizeIdempotencyKey(value: string) {
     throw new Error(
       "idempotency_key is required and must be at most 200 bytes",
     );
+  }
+  if (isReservedSystemKey(key)) {
+    throw new Error("idempotency_key uses a prefix reserved for the system");
   }
   return key;
 }
@@ -1408,6 +1415,8 @@ async function estimateStoppedVmRate(
 export async function createVm(
   opts: CreateComputeVmRequest & { agent_auth?: ComputeAgentAuth },
 ) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const { accountId, actorKind } = resolveComputeActor(opts, opts.project_id);
   const placed = await routeVmToHomeVolume(opts);
   if (placed !== undefined) return placed;
@@ -2005,6 +2014,8 @@ export async function createVm(
 export async function createVolume(
   opts: CreateComputeVolumeRequest & { agent_auth?: ComputeAgentAuth },
 ) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const fundingSource = normalizeVmFundingSource(opts.funding_source);
   if (fundingSource) {
     await requireSponsoredVmAdmission();
@@ -2249,6 +2260,8 @@ async function resizeVolumeLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const accountId = requireAccount(computeCallerAccountId(opts));
   const config = await getComputeVmConfig();
   requireComputeVmCreateAllowed(config, accountId);
@@ -2414,6 +2427,8 @@ async function setVolumeFundingModeLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const accountId = requireAccount(computeCallerAccountId(opts));
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
   if (hasCourseVolumeFunding(volume))
@@ -2491,6 +2506,8 @@ async function deleteVolumeLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const accountId = requireAccount(computeCallerAccountId(opts));
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
   const { actorKind } = resolveComputeActor(opts, volume.project_id ?? "");
@@ -2512,11 +2529,10 @@ async function deleteVolumeLocal(opts: {
   if (volume.attached_vm_id || volume.attachment_state !== "detached") {
     throw new Error("cannot delete an attached or uncertain compute volume");
   }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_state: "deleted",
-    state: "deleting",
-    error: null,
-  }))!;
+  // an explicit deletion: the intent and its marker in one statement, so
+  // it is never taken for a deletion the system decided before stop-first
+  const next = await markComputeVolumeDeleteRequested(volume.id, actorKind);
+  if (!next) throw new Error("volume not found");
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,
@@ -2609,6 +2625,8 @@ export async function grantVmProjectAccess(opts: {
   ssh_public_key?: string;
   idempotency_key: string;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const routed = await routeComputeOwnerMutation("grantVmProjectAccess", opts);
   if (routed !== undefined) return routed;
   const accountId = requireAccount(opts.account_id);
@@ -2666,6 +2684,8 @@ export async function revokeVmProjectAccess(opts: {
   project_id: string;
   idempotency_key: string;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const routed = await routeComputeOwnerMutation("revokeVmProjectAccess", opts);
   if (routed !== undefined) return routed;
   const accountId = requireAccount(opts.account_id);
@@ -2917,6 +2937,8 @@ export async function revokeSshKey(opts: {
   ssh_public_key: string;
   idempotency_key: string;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const routed = await routeComputeOwnerMutation("revokeSshKey", opts);
   if (routed !== undefined) return routed;
   const accountId = requireAccount(opts.account_id);
@@ -3007,6 +3029,8 @@ async function authorizeSshKeyForVm(opts: {
   actor_kind: "human" | "project";
   beforeAdd?: () => Promise<void>;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const { vm, key } = opts;
   const providerReady = vm.state === "ready" && !!vm.public_ip;
   const existingKeys = Array.from(
@@ -3240,6 +3264,8 @@ async function requestState(opts: {
   stop_after_minutes?: number | null;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const accountId = requireAccount(computeCallerAccountId(opts));
   if (opts.desired_state === "running") {
     requireComputeVmStartAllowed(await getComputeVmConfig(), accountId);
@@ -3275,7 +3301,9 @@ async function requestState(opts: {
       });
   }
   if (vm.expires_at && vm.expires_at.valueOf() <= Date.now()) {
-    throw new Error("compute VM lease has expired");
+    throw new Error(
+      "this VM's deletion deadline has passed, so it was stopped (and kept); extend or remove the deadline, then start it",
+    );
   }
   const selectedRate =
     vm.desired_pricing_model === "spot"
@@ -3366,6 +3394,8 @@ async function startVmLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   if (opts.boot_disk_gb != null) {
     // A VM that gets a new boot disk at every start (a cloud /home VM on
     // Nebius) may choose its size at each start: changed (and repriced, as
@@ -3396,6 +3426,8 @@ async function startVmLocal(opts: {
   if (result?.id) {
     await setComputeVmProvisionFailures(result.id, null);
     await clearCloudVolumeRestoreFailure(result.id);
+    // (why CoCalc ended it was forgotten by the start itself:
+    //  requestScheduledVmState)
   }
   return result;
 }
@@ -3429,6 +3461,8 @@ async function saveCloudHomeLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
   await resolveVmMutationActor(opts, vm);
@@ -3493,6 +3527,8 @@ async function stopVmDiscardUnsavedLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   if (opts.agent_auth) {
     throw Object.assign(
       new Error("only the VM's owner can discard unsaved /home changes"),
@@ -3601,6 +3637,8 @@ export async function deleteCloudVolume(opts: {
   id: string;
   idempotency_key: string;
 }): Promise<ComputeCloudVolume[]> {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const accountId = requireAccount(opts.account_id);
   if (!isValidUUID(opts.id)) throw new Error("invalid cloud volume id");
   if (
@@ -3609,6 +3647,8 @@ export async function deleteCloudVolume(opts: {
       account_id: accountId,
     })
   ) {
+    // (validated before anything changes: e.g. a key reserved for the system)
+    normalizeIdempotencyKey(opts.idempotency_key);
     return await listCloudVolumes({ account_id: accountId });
   }
   await requireComputeOwnerFreshAuth({
@@ -3639,6 +3679,8 @@ export async function renewCloudVolume(opts: {
   id: string;
   idempotency_key: string;
 }): Promise<ComputeCloudVolume[]> {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const accountId = requireAccount(opts.account_id);
   if (!isValidUUID(opts.id)) throw new Error("invalid cloud volume id");
   if (
@@ -3647,6 +3689,8 @@ export async function renewCloudVolume(opts: {
       account_id: accountId,
     })
   ) {
+    // (validated before anything changes: e.g. a key reserved for the system)
+    normalizeIdempotencyKey(opts.idempotency_key);
     return await listCloudVolumes({ account_id: accountId });
   }
   await requireComputeOwnerFreshAuth({
@@ -3677,6 +3721,8 @@ async function setVmTtlLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const accountId = requireAccount(computeCallerAccountId(opts));
   const config = await getComputeVmConfig();
   const vm = await resolveOwned(accountId, opts.id_or_name);
@@ -3685,9 +3731,8 @@ async function setVmTtlLocal(opts: {
   if (vm.desired_state === "deleted" || vm.state === "deleting") {
     throw new Error("cannot change the TTL of a deleting VM");
   }
-  if (vm.expires_at && vm.expires_at.valueOf() <= Date.now()) {
-    throw new Error("cannot change the TTL of an expired VM");
-  }
+  // (an expired VM was stopped and kept, never deleted: its owner may extend
+  //  or clear the deadline, then start it again)
   const hasTtl = Object.prototype.hasOwnProperty.call(opts, "ttl_minutes");
   const hasExtension = opts.extend_minutes != null;
   if (hasTtl === hasExtension) {
@@ -3703,7 +3748,11 @@ async function setVmTtlLocal(opts: {
     if (!vm.expires_at) {
       throw new Error("this VM has no TTL; use ttl_minutes to set one");
     }
-    expiresAt = new Date(vm.expires_at.valueOf() + minutes * 60_000);
+    // (from now when the deadline already passed: an extension always
+    //  gives that many minutes)
+    expiresAt = new Date(
+      Math.max(vm.expires_at.valueOf(), Date.now()) + minutes * 60_000,
+    );
   } else if (opts.ttl_minutes == null) {
     expiresAt = null;
   } else {
@@ -3775,7 +3824,9 @@ async function setVmTtlLocal(opts: {
     require_fresh_auth: true,
   });
 
-  const next = (await updateComputeVm(vm.id, { expires_at: expiresAt }))!;
+  // the deadline, and (for one in the future, or none) forgetting why
+  // CoCalc ended the VM, in one statement
+  const next = (await setComputeVmExpiresAt(vm.id, expiresAt))!;
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
@@ -3803,6 +3854,8 @@ async function setVmFundingModeLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
@@ -3934,6 +3987,8 @@ async function setVmMachineTypeLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
@@ -4342,6 +4397,8 @@ async function setVmPricingModelLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (validated before anything changes: e.g. a key reserved for the system)
+  normalizeIdempotencyKey(opts.idempotency_key);
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
@@ -4480,6 +4537,8 @@ async function deleteVmLocal(opts: {
   cloud_home?: CloudHomeOnVmDelete;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (checked before anything changes: also refuses a reserved system key)
+  normalizeIdempotencyKey(opts.idempotency_key);
   if (opts.cloud_home === "keep") {
     // (an old client, CLI or approval: never reinterpreted as a delete)
     throw Object.assign(new Error(CLOUD_HOME_KEEP_REMOVED), { code: 400 });
@@ -4529,10 +4588,10 @@ async function deleteVmLocal(opts: {
     next = recorded.vm;
     replay = recorded.replay;
   } else {
-    next = (await updateComputeVm(vm.id, {
-      desired_state: "deleted",
-      state: "deleting",
-    }))!;
+    // an explicit deletion: never turned back into a stop
+    const marked = await markComputeVmDeleteRequested(vm.id, actorKind);
+    if (!marked) throw new Error("VM not found");
+    next = marked;
   }
   if (!replay) {
     await appendComputeEvent({
@@ -4584,6 +4643,54 @@ export async function deleteVm(opts: Parameters<typeof deleteVmLocal>[0]) {
     (await routeComputeOwnerMutation("deleteVm", opts)) ?? deleteVmLocal(opts)
   );
 }
+/** A course VM whose deletion deadline passed (CoCalc stopped and kept
+ * it): its course payer, or an admin, gives it a new deadline within the
+ * course funding. On the VM's owning bay only (cross-bay routing is a
+ * follow-up); agents are refused. Returns only the VM id and its new
+ * deadline (the caller isn't the VM's owner). */
+export async function recoverCourseVmDeadline(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  agent_auth?: ComputeAgentAuth;
+  id: string;
+  /** ISO time; omitted or null: the course funding's end */
+  until?: string | null;
+  idempotency_key: string;
+}): Promise<{ id: string; expires_at: string | null }> {
+  // (refused before anything is read or changed)
+  if (opts.agent_auth) {
+    throw Object.assign(
+      new Error("an agent cannot change a course VM's deletion deadline"),
+      { code: 403 },
+    );
+  }
+  normalizeIdempotencyKey(opts.idempotency_key);
+  const accountId = requireAccount(opts.account_id);
+  if (!isValidUUID(opts.id)) throw new Error("invalid VM id");
+  const until = opts.until == null ? null : new Date(`${opts.until}`);
+  if (until && !Number.isFinite(until.valueOf())) {
+    throw new Error("until must be a time");
+  }
+  await requireComputeOwnerFreshAuth({
+    account_id: accountId,
+    browser_id: opts.browser_id,
+    session_hash: opts.session_hash,
+  });
+  const { recoverCourseVmDeadline: recover } =
+    await import("@cocalc/server/compute/funding/course-vm-recovery");
+  const vm = await recover({
+    account_id: accountId,
+    vm_id: opts.id,
+    until,
+    idempotency_key: opts.idempotency_key,
+  });
+  return {
+    id: vm.id,
+    expires_at: vm.expires_at ? new Date(vm.expires_at).toISOString() : null,
+  };
+}
+
 export async function setVmTtl(opts: Parameters<typeof setVmTtlLocal>[0]) {
   return (
     (await routeComputeOwnerMutation("setVmTtl", opts)) ?? setVmTtlLocal(opts)

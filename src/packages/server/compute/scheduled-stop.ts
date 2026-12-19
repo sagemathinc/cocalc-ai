@@ -311,9 +311,17 @@ export async function requestScheduledVmState(opts: {
           ? vm.state
           : "starting"
         : "stopping";
+    // A real start (not a replay, not of a VM already meant to run) of a
+    // VM whose deadline hasn't passed forgets why CoCalc ended it
+    // (metadata.system_end), in this same statement: a later expiry writes
+    // its own.
     const updated = await client.query<ComputeVmRow>(
       `UPDATE compute_vms SET desired_state=$2, state=$3, stop_at=$4,
-       stop_after_minutes=$5, stop_generation=$6, error=NULL, updated_at=NOW()
+       stop_after_minutes=$5, stop_generation=$6, error=NULL,
+       metadata=CASE WHEN $7::boolean AND (expires_at IS NULL OR expires_at > NOW())
+                     THEN COALESCE(metadata,'{}'::jsonb) - 'system_end'
+                     ELSE metadata END,
+       updated_at=NOW()
        WHERE id=$1 RETURNING *`,
       [
         vm.id,
@@ -322,6 +330,7 @@ export async function requestScheduledVmState(opts: {
         schedule.stop_at,
         schedule.stop_after_minutes,
         schedule.stop_generation,
+        opts.desired_state === "running" && vm.desired_state !== "running",
       ],
     );
     await client.query(

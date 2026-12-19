@@ -482,6 +482,7 @@ export const compute = {
   deleteCloudVolume: authFirstRequireAccount,
   renewCloudVolume: authFirstRequireAccount,
   setVmTtl: authFirstRequireAccountOrComputeAgent,
+  recoverCourseVmDeadline: authFirstRequireAccount,
   setVmFundingMode: authFirstRequireAccountOrComputeAgent,
   setVmMachineType: authFirstRequireAccountOrComputeAgent,
   setVmPricingModel: authFirstRequireAccountOrComputeAgent,
@@ -682,6 +683,17 @@ export interface ComputeApi
     extend_minutes?: number;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
+  /** A course VM whose deletion deadline passed: its course payer (or an
+   * admin) gives it a new deadline within the course funding. On the VM's
+   * owning bay only, for now. */
+  recoverCourseVmDeadline: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    id: string;
+    until?: string | null;
+    idempotency_key: string;
+  }) => Promise<{ id: string; expires_at: string | null }>;
   setVmFundingMode: (opts: {
     account_id?: string;
     browser_id?: string;

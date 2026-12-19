@@ -167,6 +167,35 @@ describe("durable scheduled stops", () => {
       ).rows.every(({ action }) => action === "reconcile"),
     ).toBe(true);
   });
+  it("a real start forgets why CoCalc ended the VM, in the start's own statement; a replay doesn't", async () => {
+    const due = await vm();
+    await enqueueScheduledComputeStops();
+    await getPool().query(
+      `UPDATE compute_vms SET metadata=COALESCE(metadata,'{}'::jsonb)
+         || '{"system_end":{"reason":"lease_expired","retries":3}}' WHERE id=$1`,
+      [due.id],
+    );
+    const stopped = (await getComputeVmById(due.id))!;
+    const opts = {
+      vm: stopped,
+      desired_state: "running" as const,
+      actor_kind: "human",
+      idempotency_key: randomUUID(),
+    };
+    const started = await requestScheduledVmState(opts);
+    expect(started.metadata?.system_end).toBeUndefined();
+    // a new expiry's reason written after the start is not touched by a
+    // replay of that start
+    await getPool().query(
+      `UPDATE compute_vms SET metadata=COALESCE(metadata,'{}'::jsonb)
+         || '{"system_end":{"reason":"lease_expired","retries":0}}' WHERE id=$1`,
+      [due.id],
+    );
+    await requestScheduledVmState(opts);
+    expect(
+      (await getComputeVmById(due.id))!.metadata?.system_end?.retries,
+    ).toBe(0);
+  });
   it("updates a running VM shutdown timer without changing its ready state", async () => {
     const running = await vm(
       getConfiguredBayId(),

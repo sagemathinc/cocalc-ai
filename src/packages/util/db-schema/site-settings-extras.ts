@@ -400,6 +400,7 @@ export type SiteSettingsExtrasKeys =
   | "compute_vm_max_volume_gb"
   | "compute_vm_unfunded_volume_delete_days"
   | "compute_vm_unfunded_volume_max_exposure_usd"
+  | "compute_vm_sweep_deleted_account_volumes"
   | "compute_vm_hyperstack_enabled"
   | "compute_vm_runpod_enabled"
   | "lambda_cloud_api_key"
@@ -2239,6 +2240,16 @@ export const EXTRAS: SettingsExtras = {
     to_val: toFloat,
     valid: onlyPosFloat,
     tags: ["Cloud", "Pay as you Go", "Security"],
+    group: "Compute / Managed VMs",
+    subgroup: "Limits",
+  },
+  compute_vm_sweep_deleted_account_volumes: {
+    name: "Managed Compute VMs: Sweep Deletes Compute Volumes of Accounts Deleted Earlier",
+    desc: "Deleting an account deletes its managed compute volumes: on its own bay in the deletion itself, on other bays by their periodic sweep. This setting covers only accounts deleted before Dec 19 2026 (the backlog): when yes, the sweep deletes their compute volumes too, all at once; when no, it only counts them in its log.",
+    default: "no",
+    to_val: to_bool,
+    valid: only_booleans,
+    tags: ["Cloud", "Security"],
     group: "Compute / Managed VMs",
     subgroup: "Limits",
   },

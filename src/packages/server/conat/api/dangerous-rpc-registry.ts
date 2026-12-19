@@ -387,6 +387,11 @@ export const DANGEROUS_RPC_DECISIONS: Record<string, DangerousRpcDecision> = {
     decision: "fresh-auth-required",
     reason: "changes or removes a managed compute VM spending deadline",
   },
+  "compute.recoverCourseVmDeadline": {
+    decision: "fresh-auth-required",
+    reason:
+      "extends a course VM's spending deadline, paid by the course's funding",
+  },
   "compute.createVolume": {
     decision: "fresh-auth-required",
     reason: "creates billable persistent managed compute storage",

@@ -21,6 +21,8 @@ export interface ComputeResourceNotice {
   resource_name: string;
   action: "stop" | "delete";
   phase: "requested" | "completed";
+  /** the VM's /home is a cloud drive (its stop saves it first) */
+  cloud_home?: boolean;
   observed_at: string;
   /** Why CoCalc stopped it, when not the user or a schedule; or why a
    * requested stop can't finish (a cloud /home VM whose final save fails). */
@@ -29,10 +31,25 @@ export interface ComputeResourceNotice {
    * many days a renewal gives */
   expires_at?: string;
   renew_days?: number;
+  /** "payer": the copy for a course VM's payer (the instructor), not its
+   * owner (a student): its own text */
+  audience?: "payer";
+  /** a course VM (its course funding pays): the owner (a student) can't
+   * change its deadline themselves */
+  course?: boolean;
 }
 
 export const COMPUTE_RESOURCE_NOTICE_REASONS = [
   "spot_price_above_max",
+  /** the VM's deletion deadline passed: stopped (with a final save) and kept */
+  "lease_expired",
+  /** its course's funding ended: stopped (with a final save) and kept */
+  "course_funding_ended",
+  /** unpaid (personal funding ran out): stopped (with a final save) and kept */
+  "billing_unpaid",
+  /** the deletion deadline passed, but its stop failed again and again:
+   * CoCalc gave up retrying, the VM may still be running (admins alerted) */
+  "lease_expired_stop_failed",
   /** the final save of /home keeps failing: the VM keeps running */
   "cloud_home_save_failing",
   /** someone else saved /home meanwhile: the owner decides */

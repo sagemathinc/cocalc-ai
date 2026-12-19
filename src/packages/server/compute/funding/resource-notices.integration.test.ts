@@ -221,7 +221,7 @@ it("tells the owner when Nebius stopped a Spot VM for price (#684)", async () =>
 });
 
 it("(control) other stops carry no price reason", async () => {
-  const f = await fixture("stop", "queued");
+  const f = await fixture("stop", "queued", "volume-funding-stop:");
   mockRemote = true;
   mockDeliver.mockImplementation(receiveComputeResourceNotice);
   await deliverComputeResourceNotices();
@@ -230,4 +230,193 @@ it("(control) other stops carry no price reason", async () => {
     .filter((n) => n.resource_id === f.vm);
   expect(delivered).toHaveLength(1);
   expect(delivered[0].reason).toBeUndefined();
+});
+
+// Stop first, never delete first (William, Dec 18 2026): each way CoCalc ends
+// a VM is a stop the owner is told about, with why and how to keep the VM.
+it.each([
+  ["lease-expired-stop:", "lease_expired", "deletion deadline passed"],
+  ["billing-stop:", "billing_unpaid", "Add credit, then start it"],
+])(
+  "a stop when CoCalc ends a VM (%s) tells the owner why, that it is stopping and kept",
+  async (prefix, reason, text) => {
+    const f = await fixture("stop", "queued", prefix);
+    mockRemote = true;
+    mockDeliver.mockImplementation(receiveComputeResourceNotice);
+    await deliverComputeResourceNotices();
+    const delivered = mockDeliver.mock.calls
+      .map(([n]) => n)
+      .filter((n) => n.resource_id === f.vm);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatchObject({
+      action: "stop",
+      phase: "requested",
+      reason,
+    });
+    const body = (await notices(f.account))[0].payload_json.body_markdown;
+    expect(body).toContain(text);
+    expect(body).toContain("CoCalc is stopping it");
+    expect(body).not.toContain("final save");
+    expect(body).toContain("It is kept, not deleted");
+  },
+);
+
+async function makeCourseVm(vm: string, payer: string, ended: boolean) {
+  const stopAt = new Date(Date.now() + (ended ? -3_600_000 : 3_600_000));
+  await getPool().query(
+    `UPDATE compute_vms SET metadata=$2::jsonb WHERE id=$1`,
+    [
+      vm,
+      JSON.stringify({
+        billing: {
+          course_funding: {
+            binding: {
+              stop_at: stopAt.toISOString(),
+              payer_account_id: payer,
+              source: { kind: "course", payer_account_id: payer },
+            },
+          },
+        },
+      }),
+    ],
+  );
+}
+
+it("a course stop after its funding window: 'funding ended', to the student AND the instructor (payer)", async () => {
+  const payer = randomUUID();
+  await getPool().query(
+    "INSERT INTO accounts (account_id,home_bay_id) VALUES ($1,$2)",
+    [payer, getConfiguredBayId()],
+  );
+  const f = await fixture("stop", "queued");
+  await makeCourseVm(f.vm, payer, true);
+  mockRemote = true;
+  mockDeliver.mockImplementation(receiveComputeResourceNotice);
+  await deliverComputeResourceNotices();
+  const student = (await notices(f.account))[0].payload_json.body_markdown;
+  expect(student).toContain("ask your instructor to renew the course funding");
+  const instructor = await notices(payer);
+  expect(instructor).toHaveLength(1);
+  // the payer's own text: a student's VM, renew the funding
+  const text = instructor[0].payload_json.body_markdown;
+  expect(text).toContain("A VM your course pays for (owned by a student)");
+  expect(text).toContain("Renew the course funding");
+  expect(text).not.toContain("ask your instructor");
+  expect(text).not.toBe(student);
+});
+
+// One notice per phase per actual stop
+it("an expiry stop's retry is never a second 'stopping' notice, also for a course VM", async () => {
+  for (const course of [false, true]) {
+    const f = await fixture("stop", "queued", "lease-expired-stop-retry:");
+    if (course) await makeCourseVm(f.vm, randomUUID(), false);
+    mockRemote = true;
+    mockDeliver.mockImplementation(receiveComputeResourceNotice);
+    await deliverComputeResourceNotices();
+    expect(
+      mockDeliver.mock.calls
+        .map(([n]) => n)
+        .filter((n) => n.resource_id === f.vm),
+    ).toEqual([]);
+    expect(await notices(f.account)).toEqual([]);
+    mockDeliver.mockReset();
+  }
+});
+
+it("the retry that actually stops the VM brings the 'stopped' notice, once", async () => {
+  // the first stop finished without stopping the VM: no completion
+  const f = await fixture("stop", "done", "lease-expired-stop:");
+  mockRemote = true;
+  mockDeliver.mockImplementation(receiveComputeResourceNotice);
+  await deliverComputeResourceNotices();
+  expect(
+    mockDeliver.mock.calls
+      .map(([n]) => n)
+      .filter((n) => n.resource_id === f.vm),
+  ).toEqual([]);
+  // a retry stops it
+  await getPool().query(
+    `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,created_at,updated_at)
+     VALUES ($1,'vm',$2,'stop',$3,'{}','done',now()-interval '1 second',now())`,
+    [randomUUID(), f.vm, `lease-expired-stop-retry:${f.vm}:x:1`],
+  );
+  await getPool().query(
+    "UPDATE compute_vms SET state='stopped', stopped_at=now() WHERE id=$1",
+    [f.vm],
+  );
+  await deliverComputeResourceNotices();
+  await deliverComputeResourceNotices();
+  const delivered = mockDeliver.mock.calls
+    .map(([n]) => n)
+    .filter((n) => n.resource_id === f.vm);
+  expect(delivered).toHaveLength(1);
+  expect(delivered[0]).toMatchObject({
+    phase: "completed",
+    reason: "lease_expired",
+  });
+  expect((await notices(f.account))[0].payload_json.body_markdown).toContain(
+    "CoCalc stopped it",
+  );
+});
+
+it("personal funding in the same metadata slot is not a course: no payer copy, no course text", async () => {
+  const payer = randomUUID();
+  await getPool().query(
+    "INSERT INTO accounts (account_id,home_bay_id) VALUES ($1,$2)",
+    [payer, getConfiguredBayId()],
+  );
+  const f = await fixture("stop", "queued", "lease-expired-stop:");
+  await getPool().query(
+    `UPDATE compute_vms SET metadata=$2::jsonb WHERE id=$1`,
+    [
+      f.vm,
+      JSON.stringify({
+        billing: {
+          course_funding: {
+            binding: {
+              stop_at: new Date(Date.now() - 3_600_000).toISOString(),
+              payer_account_id: payer,
+              source: { kind: "personal", payer_account_id: payer },
+            },
+          },
+        },
+      }),
+    ],
+  );
+  mockRemote = true;
+  mockDeliver.mockImplementation(receiveComputeResourceNotice);
+  await deliverComputeResourceNotices();
+  const delivered = mockDeliver.mock.calls
+    .map(([n]) => n)
+    .filter((n) => n.resource_id === f.vm);
+  expect(delivered).toHaveLength(1);
+  expect(delivered[0].account_id).toBe(f.account);
+  expect(delivered[0].course).toBeUndefined();
+  expect(await notices(payer)).toEqual([]);
+});
+
+it("(control) a course stop inside its funding window (an outage) never says 'funding ended'", async () => {
+  const payer = randomUUID();
+  const f = await fixture("stop", "queued");
+  await makeCourseVm(f.vm, payer, false);
+  mockRemote = true;
+  mockDeliver.mockImplementation(receiveComputeResourceNotice);
+  await deliverComputeResourceNotices();
+  const delivered = mockDeliver.mock.calls
+    .map(([n]) => n)
+    .filter((n) => n.resource_id === f.vm);
+  expect(delivered[0].reason).toBeUndefined();
+  expect(
+    (await notices(f.account))[0].payload_json.body_markdown,
+  ).not.toContain("funding ended");
+});
+
+it("(control) an ordinary reconcile is not a lifecycle notice", async () => {
+  const f = await fixture("reconcile", "queued", "reconcile:");
+  mockRemote = true;
+  mockDeliver.mockImplementation(receiveComputeResourceNotice);
+  await deliverComputeResourceNotices();
+  expect(
+    mockDeliver.mock.calls.filter(([n]) => n.resource_id === f.vm),
+  ).toHaveLength(0);
 });

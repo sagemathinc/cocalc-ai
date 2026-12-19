@@ -119,6 +119,45 @@ async function releaseUndispatchedReservation(
   return released;
 }
 
+/** Storage kept past the storage deadline: from the later of the deadline
+ * and the end of running (while running, the running price already
+ * includes the disk) to the end of storage; never negative. For a course
+ * it is CoCalc's own cost (the disk is kept, never deleted automatically,
+ * and nobody is charged for it), recorded apart and outside the
+ * sponsored-admission budget (platformStorageOverrun); for personal
+ * funding it stays an ordinary platform overrun. */
+export function storageOverrunParts(opts: {
+  source_kind?: string;
+  storage_hourly_cost_usd?: string | number | null;
+  running_started: boolean;
+  run_end: Date;
+  storage_end?: Date;
+  storage_delete_at: string;
+}): {
+  storageOverrun: ReturnType<typeof toDecimal>;
+  platformStorageOverrun: ReturnType<typeof toDecimal>;
+} {
+  const ms =
+    opts.running_started && opts.storage_end
+      ? Math.max(
+          0,
+          opts.storage_end.valueOf() -
+            Math.max(
+              opts.run_end.valueOf(),
+              new Date(opts.storage_delete_at).valueOf(),
+            ),
+        )
+      : 0;
+  const storageOverrun = toDecimal(opts.storage_hourly_cost_usd ?? 0)
+    .mul(ms)
+    .div(3600_000);
+  return {
+    storageOverrun,
+    platformStorageOverrun:
+      opts.source_kind === "course" ? storageOverrun : toDecimal(0),
+  };
+}
+
 export async function settleComputeVmFundingLocal(
   opts: SettleComputeVmFundingRequest,
 ): Promise<ComputeVmFundingSettlement> {
@@ -370,6 +409,14 @@ export async function settleComputeVmFundingLocal(
         storageEnd > new Date(binding.storage_delete_at)
       ) ||
       egressExact.gt(allocatedEgress);
+    const { storageOverrun, platformStorageOverrun } = storageOverrunParts({
+      source_kind: binding.source?.kind,
+      storage_hourly_cost_usd: request.storage_hourly_cost_usd,
+      running_started: !!runStart,
+      run_end: runEnd,
+      storage_end: storageEnd,
+      storage_delete_at: binding.storage_delete_at,
+    });
     const platformOverrun = toDecimal(request.hourly_cost_usd)
       .mul(
         runStart
@@ -377,19 +424,7 @@ export async function settleComputeVmFundingLocal(
           : 0,
       )
       .div(3600_000)
-      .plus(
-        toDecimal(request.storage_hourly_cost_usd)
-          .mul(
-            runStart && storageEnd
-              ? Math.max(
-                  0,
-                  storageEnd.valueOf() -
-                    new Date(binding.storage_delete_at).valueOf(),
-                )
-              : 0,
-          )
-          .div(3600_000),
-      )
+      .plus(storageOverrun)
       .plus(pool ? 0 : egressExact.minus(allocatedEgress));
     if (purchaseDelta.gt(0)) {
       // Each ledger segment is closed and has an explicit cost. In particular,
@@ -503,6 +538,9 @@ export async function settleComputeVmFundingLocal(
       egress_finalized:
         opts.egress_finalized ?? previous?.egress_finalized ?? false,
       platform_overrun_usd: moneyToDbString(platformOverrun),
+      // (for a course, its part for storage past the storage deadline:
+      //  CoCalc's cost, not counted in the bay's sponsored exposure)
+      platform_storage_overrun_usd: moneyToDbString(platformStorageOverrun),
       payer_egress_overage_usd: moneyToDbString(payerEgressOverage),
       transferred_at: transferredAt,
       successor_reservation_id: successorId,

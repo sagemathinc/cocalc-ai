@@ -39,7 +39,11 @@ jest.mock("@cocalc/server/cluster-config", () => ({
 }));
 
 import {
+  ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE,
+  countKeptComputeVolumesOfDeletedAccounts,
+  countLegacyComputeVolumesOfDeletedAccounts,
   requestAccountVmDeletion,
+  requestAccountVolumeDeletion,
   resetDeletedAccountSweepForTests,
   sweepDeletedAccountCompute,
   REMOTE_ACCOUNT_CHECKS_PER_SWEEP,
@@ -47,6 +51,11 @@ import {
   type DeletedAccountSweepDeps,
 } from "./account-sweep";
 import { shredAccountCloudVolumes } from "./deletion";
+import {
+  decideVolumeDeletion,
+  revertLegacySystemDeletions,
+  revertLegacySystemVolumeDeletions,
+} from "../db";
 
 describePostgres(
   "a deleted account's VMs and volumes (real PostgreSQL)",
@@ -66,7 +75,7 @@ describePostgres(
       // the columns used here, as in util/db-schema
       await pool.query(`
       CREATE TABLE accounts(account_id uuid PRIMARY KEY, deleted boolean,
-        home_bay_id text);
+        home_bay_id text, deleted_at timestamp);
       CREATE TABLE compute_cloud_volumes(
         id uuid PRIMARY KEY, vm_id uuid, owner_account_id uuid,
         owning_bay_id varchar(64), role varchar(16), bucket text, region varchar(16),
@@ -79,7 +88,13 @@ describePostgres(
         desired_state text, metadata jsonb, owner_account_id uuid,
         owning_bay_id text, project_id uuid, public_hostname text,
         bootstrap_revision text, funding_mode text, deleted_at timestamp,
+        error text, expires_at timestamp,
         updated_at timestamp);
+      CREATE TABLE compute_volumes(id uuid PRIMARY KEY, name text,
+        owner_account_id uuid, owning_bay_id text, state text,
+        role text, funding_mode text,
+        desired_state text, attached_vm_id uuid, attachment_state text,
+        metadata jsonb, deleted_at timestamp, updated_at timestamp);
       CREATE TABLE compute_resource_events(id uuid PRIMARY KEY,
         resource_kind text, resource_id uuid, owner_account_id uuid,
         project_id uuid, actor_account_id uuid, actor_kind text,
@@ -96,6 +111,7 @@ describePostgres(
       mockMulti = false;
       resetDeletedAccountSweepForTests();
       await pool.query(`DELETE FROM accounts; DELETE FROM compute_cloud_volumes;
+      DELETE FROM compute_volumes;
       DELETE FROM compute_vms; DELETE FROM compute_resource_events;
       DELETE FROM compute_resource_work`);
     });
@@ -105,14 +121,25 @@ describePostgres(
       await pool?.end();
     });
 
-    async function account(opts: { deleted?: boolean; home?: string } = {}) {
+    async function account(
+      opts: { deleted?: boolean; home?: string; deleted_at?: Date } = {},
+    ) {
       const id = randomUUID();
       await pool.query(
-        "INSERT INTO accounts(account_id, deleted, home_bay_id) VALUES ($1,$2,$3)",
-        [id, opts.deleted ?? false, opts.home ?? "bay-0"],
+        "INSERT INTO accounts(account_id, deleted, home_bay_id, deleted_at) VALUES ($1,$2,$3,$4)",
+        [
+          id,
+          opts.deleted ?? false,
+          opts.home ?? "bay-0",
+          opts.deleted ? (opts.deleted_at ?? new Date()) : null,
+        ],
       );
       return id;
     }
+    /** deleted before the cutoff (the backlog) */
+    const beforeCutoff = new Date(
+      ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE.valueOf() - 86400_000,
+    );
 
     async function vm(
       owner: string,
@@ -179,6 +206,38 @@ describePostgres(
           [id],
         )
       ).rows;
+
+    test("a VM the system had marked for deletion before stop-first: the account's deletion is never turned back into a stop", async () => {
+      const owner = await account();
+      const legacy = await vm(owner, { desired_state: "deleted" });
+      await pool.query(
+        `INSERT INTO compute_resource_work(id, resource_kind, resource_id,
+           action, idempotency_key, payload, state, attempt, created_at,
+           updated_at)
+         VALUES (gen_random_uuid(), 'vm', $1, 'delete', 'expire:x', '{}',
+                 'queued', 0, NOW(), NOW())`,
+        [legacy],
+      );
+      const client = await pool.connect();
+      try {
+        await requestAccountVmDeletion(client, {
+          account_id: owner,
+          actor_account_id: null,
+        });
+      } finally {
+        client.release();
+      }
+      // its delete work is still the legacy item (deduped)...
+      expect(await work(legacy)).toEqual([
+        { action: "delete", state: "queued", idempotency_key: "expire:x" },
+      ]);
+      // ...but it is marked as an explicit deletion, so it is not reverted
+      expect((await vmRow(legacy)).metadata.delete_requested_by).toBe(
+        "account-delete",
+      );
+      expect(await revertLegacySystemDeletions()).toEqual([]);
+      expect((await vmRow(legacy)).desired_state).toBe("deleted");
+    });
 
     test("account deletion marks the account's VMs for deletion with delete work, and shreds its volumes", async () => {
       const owner = await account();
@@ -290,6 +349,297 @@ describePostgres(
         { action: "delete", state: "queued", idempotency_key: "earlier" },
       ]);
       expect((await vmEvents(id))[0].actor_kind).toBe("system");
+    });
+
+    async function computeVolume(
+      owner: string,
+      opts: {
+        attached_vm_id?: string;
+        metadata?: object;
+        role?: string;
+        funding_mode?: string;
+      } = {},
+    ) {
+      const id = randomUUID();
+      await pool.query(
+        `INSERT INTO compute_volumes(id, name, owner_account_id, owning_bay_id,
+           state, desired_state, attached_vm_id, attachment_state, metadata,
+           role, funding_mode, updated_at)
+         VALUES ($1, 'data', $2, 'bay-0', 'ready', 'ready', $3, $4, $5, $6, $7, NOW())`,
+        [
+          id,
+          owner,
+          opts.attached_vm_id ?? null,
+          opts.attached_vm_id ? "attached" : "detached",
+          opts.metadata ?? {},
+          opts.role ?? "home",
+          opts.funding_mode ?? "account-prepaid",
+        ],
+      );
+      return id;
+    }
+
+    test("account deletion also deletes the account's compute volumes (detached, attached, course); none is reverted", async () => {
+      const gone = await account({ deleted: true });
+      const other = await account();
+      const goneVm = await vm(gone);
+      const detached = await computeVolume(gone);
+      const attached = await computeVolume(gone, { attached_vm_id: goneVm });
+      // a course volume whose service ended (what the revert of deletions
+      // the system decided before stop-first looks for)
+      const course = await computeVolume(gone, {
+        metadata: {
+          billing: {
+            course_funding: { service_ended_at: new Date().toISOString() },
+          },
+        },
+      });
+      const unfunded = await computeVolume(gone, {
+        metadata: { billing: { enforcement: { state: "unfunded" } } },
+      });
+      const others = await computeVolume(other);
+      expect(
+        await sweepDeletedAccountCompute(undefined, { computeVolumes: true }),
+      ).toEqual([gone]);
+      const ids = [detached, attached, course, unfunded];
+      for (const id of ids) {
+        const row = (
+          await pool.query("SELECT * FROM compute_volumes WHERE id=$1", [id])
+        ).rows[0];
+        expect(row.desired_state).toBe("deleted");
+        expect(row.state).toBe("deleting");
+        expect(row.metadata.delete_requested_by).toBe("account-delete");
+        expect(await work(id)).toEqual([
+          {
+            action: "delete_volume",
+            state: "queued",
+            idempotency_key: `account-delete:${gone}`,
+          },
+        ]);
+        expect((await vmEvents(id))[0]).toMatchObject({
+          action: "delete",
+          actor_kind: "system",
+        });
+      }
+      // never taken for a deletion the system decided: not even without the
+      // event (the marker alone)
+      await pool.query("DELETE FROM compute_resource_events");
+      expect(await revertLegacySystemVolumeDeletions()).toEqual([]);
+      for (const id of ids) {
+        expect(
+          (
+            await pool.query(
+              "SELECT desired_state FROM compute_volumes WHERE id=$1",
+              [id],
+            )
+          ).rows[0].desired_state,
+        ).toBe("deleted");
+      }
+      expect(
+        (
+          await pool.query(
+            "SELECT desired_state FROM compute_volumes WHERE id=$1",
+            [others],
+          )
+        ).rows[0].desired_state,
+      ).toBe("ready");
+    });
+
+    test("by default (site setting off) the sweep keeps the compute volumes of an account deleted before the cutoff and only counts them", async () => {
+      const gone = await account({ deleted: true, deleted_at: beforeCutoff });
+      const vol = await computeVolume(gone);
+      expect(await countKeptComputeVolumesOfDeletedAccounts()).toBe(1);
+      // (the site setting is unavailable here: off)
+      expect(await sweepDeletedAccountCompute()).toEqual([]);
+      expect(
+        await sweepDeletedAccountCompute(undefined, { computeVolumes: false }),
+      ).toEqual([]);
+      const row = (
+        await pool.query("SELECT * FROM compute_volumes WHERE id=$1", [vol])
+      ).rows[0];
+      expect(row.desired_state).toBe("ready");
+      expect(row.metadata.delete_requested_by).toBeUndefined();
+      expect(await work(vol)).toEqual([]);
+      expect(await countKeptComputeVolumesOfDeletedAccounts()).toBe(1);
+      // with it on: deleted
+      expect(
+        await sweepDeletedAccountCompute(undefined, { computeVolumes: true }),
+      ).toEqual([gone]);
+      expect(await work(vol)).toHaveLength(1);
+      expect(await countKeptComputeVolumesOfDeletedAccounts()).toBe(0);
+    });
+
+    test("a volume that isn't a managed (v2) one is never touched by account deletion: no change, event or work; counted apart", async () => {
+      const gone = await account({ deleted: true });
+      const otherRole = await computeVolume(gone, { role: "other" });
+      const otherFunding = await computeVolume(gone, {
+        funding_mode: "legacy",
+      });
+      const managed = await computeVolume(gone);
+      expect(await countLegacyComputeVolumesOfDeletedAccounts()).toBe(2);
+      expect(
+        await sweepDeletedAccountCompute(undefined, { computeVolumes: true }),
+      ).toEqual([gone]);
+      for (const id of [otherRole, otherFunding]) {
+        const row = (
+          await pool.query("SELECT * FROM compute_volumes WHERE id=$1", [id])
+        ).rows[0];
+        expect(row.desired_state).toBe("ready");
+        expect(row.metadata.delete_requested_by).toBeUndefined();
+        expect(await work(id)).toEqual([]);
+        expect(await vmEvents(id)).toEqual([]);
+      }
+      expect(await work(managed)).toHaveLength(1);
+      // the deletion itself, in its transaction: the same
+      const client = await pool.connect();
+      try {
+        await requestAccountVolumeDeletion(client, {
+          account_id: gone,
+          actor_account_id: null,
+        });
+      } finally {
+        client.release();
+      }
+      expect(await work(otherRole)).toEqual([]);
+      expect(await countLegacyComputeVolumesOfDeletedAccounts()).toBe(2);
+    });
+
+    test("a managed disk the system meant to delete before stop-first is marked by the account's deletion, so it is never reverted (batch or per disk)", async () => {
+      const gone = await account({ deleted: true, deleted_at: beforeCutoff });
+      const vol = await computeVolume(gone, {
+        metadata: { billing: { enforcement: { state: "unfunded" } } },
+      });
+      await pool.query(
+        "UPDATE compute_volumes SET desired_state='deleted', state='deleting' WHERE id=$1",
+        [vol],
+      );
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        await requestAccountVolumeDeletion(client, {
+          account_id: gone,
+          actor_account_id: null,
+        });
+        await client.query("COMMIT");
+        // a replay adds nothing
+        await requestAccountVolumeDeletion(client, {
+          account_id: gone,
+          actor_account_id: null,
+        });
+      } finally {
+        client.release();
+      }
+      const row = async () =>
+        (await pool.query("SELECT * FROM compute_volumes WHERE id=$1", [vol]))
+          .rows[0];
+      expect((await row()).metadata.delete_requested_by).toBe("account-delete");
+      expect(await work(vol)).toHaveLength(1);
+      expect(await vmEvents(vol)).toHaveLength(1);
+      // the batch revert and the sweep (setting off) leave it deleted
+      expect(await revertLegacySystemVolumeDeletions()).toEqual([]);
+      await sweepDeletedAccountCompute(undefined, { computeVolumes: false });
+      expect((await row()).desired_state).toBe("deleted");
+      // and so does the removal's own decision
+      expect((await decideVolumeDeletion(vol)).decision).toBe("delete");
+      expect((await row()).desired_state).toBe("deleted");
+    });
+
+    test("legacy counts include a volume whose funding mode is unset", async () => {
+      const gone = await account({ deleted: true });
+      const vol = await computeVolume(gone);
+      await pool.query(
+        "UPDATE compute_volumes SET funding_mode=NULL WHERE id=$1",
+        [vol],
+      );
+      expect(await countLegacyComputeVolumesOfDeletedAccounts()).toBe(1);
+    });
+
+    test("a volume already being deleted is not marked or queued again", async () => {
+      const gone = await account({ deleted: true });
+      const vol = await computeVolume(gone);
+      const client = await pool.connect();
+      try {
+        for (let i = 0; i < 2; i++) {
+          await requestAccountVolumeDeletion(client, {
+            account_id: gone,
+            actor_account_id: null,
+          });
+        }
+      } finally {
+        client.release();
+      }
+      expect(await work(vol)).toHaveLength(1);
+      expect(await vmEvents(vol)).toHaveLength(1);
+    });
+
+    test("an account deleted since the cutoff: the sweep deletes its compute volumes even with the setting off (local and homed on another bay)", async () => {
+      // homed here
+      const local = await account({ deleted: true });
+      const localVolume = await computeVolume(local);
+      expect(
+        await sweepDeletedAccountCompute(undefined, { computeVolumes: false }),
+      ).toEqual([local]);
+      expect(await work(localVolume)).toHaveLength(1);
+      expect(await countKeptComputeVolumesOfDeletedAccounts()).toBe(0);
+    });
+
+    test("a volume left on this bay by an account homed (and deleted, since the cutoff) on another bay is deleted by this bay's sweep, setting off", async () => {
+      mockMulti = true;
+      // e.g. created here, then the account moved to bay-1, which deleted it
+      const gone = await account({ home: "bay-1" });
+      const backlog = await account({ home: "bay-1" });
+      const goneVolume = await computeVolume(gone);
+      const backlogVolume = await computeVolume(backlog);
+      const deps: DeletedAccountSweepDeps = {
+        directoryHome: async () => null,
+        bays: async () => ["bay-0", "bay-1"],
+        askBay: async (_bay, id) => ({
+          deleted: true,
+          home_bay_id: "bay-1",
+          deleted_at: (id === gone ? new Date() : beforeCutoff).toISOString(),
+        }),
+      };
+      expect(
+        (
+          await sweepDeletedAccountCompute(deps, { computeVolumes: false })
+        ).sort(),
+      ).toEqual([gone]);
+      expect(await work(goneVolume)).toHaveLength(1);
+      expect(
+        (
+          await pool.query("SELECT metadata FROM compute_volumes WHERE id=$1", [
+            goneVolume,
+          ])
+        ).rows[0].metadata.delete_requested_by,
+      ).toBe("account-delete");
+      // the backlog one (deleted before the cutoff) waits for the setting
+      expect(await work(backlogVolume)).toEqual([]);
+      // an older bay that doesn't say when: treated as the backlog
+      resetDeletedAccountSweepForTests();
+      const unknown = await account({ home: "bay-1" });
+      const unknownVolume = await computeVolume(unknown);
+      expect(
+        await sweepDeletedAccountCompute(
+          {
+            ...deps,
+            askBay: async () => ({ deleted: true, home_bay_id: "bay-1" }),
+          },
+          { computeVolumes: false },
+        ),
+      ).toEqual([]);
+      expect(await work(unknownVolume)).toEqual([]);
+    });
+
+    test("the sweep finds an account that has only compute volumes", async () => {
+      const gone = await account({ deleted: true });
+      const only = await computeVolume(gone);
+      expect(
+        await sweepDeletedAccountCompute(undefined, { computeVolumes: true }),
+      ).toEqual([gone]);
+      expect(await work(only)).toHaveLength(1);
+      expect(
+        await sweepDeletedAccountCompute(undefined, { computeVolumes: true }),
+      ).toEqual([]);
     });
 
     test("the sweep deletes a locally deleted account's volumes and VMs and leaves others", async () => {

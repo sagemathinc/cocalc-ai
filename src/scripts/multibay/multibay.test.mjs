@@ -6240,6 +6240,43 @@ describe("cloud /home volumes on a bay other than the owner's home", () => {
     );
   }
 
+  /** a managed (v2) compute volume (a provider disk), detached */
+  async function computeVolume(bay, owner_account_id) {
+    const id = randomUUID();
+    await runInBay(
+      cluster,
+      bay,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         \`INSERT INTO compute_volumes (id, name, owner_account_id,
+            owning_bay_id, provider, region, zone, role, funding_mode,
+            size_gb, desired_size_gb, effective_size_gb, state,
+            desired_state, attachment_state, attachment_generation,
+            created_at, metadata)
+          VALUES ($1, 'data', $2, $3, 'gcp', 'us-central1',
+            'us-central1-a', 'home', 'account-prepaid', 10, 10, 10,
+            'ready', 'ready', 'detached', 0, NOW(), '{}')\`,
+         [${JSON.stringify(id)}, ${JSON.stringify(owner_account_id)},
+          ${JSON.stringify(bay)}]);`,
+    );
+    return id;
+  }
+
+  async function computeVolumeRow(bay, id) {
+    return await runInBay(
+      cluster,
+      bay,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(
+         \`SELECT desired_state, metadata->>'delete_requested_by' AS requested_by,
+                 (SELECT COUNT(*)::int FROM compute_resource_work w
+                   WHERE w.resource_id=v.id AND w.action='delete_volume') AS delete_work
+            FROM compute_volumes v WHERE id=$1\`,
+         [${JSON.stringify(id)}]);
+       return rows[0] ?? null;`,
+    );
+  }
+
   /** the attached bay's sweep, in a process of its own (no throttle state) */
   async function sweepAttached() {
     return await runInBay(
@@ -6458,6 +6495,11 @@ describe("cloud /home volumes on a bay other than the owner's home", () => {
     const remoteVm = await stoppedCloudHomeVm(ATTACHED, dave.account_id);
     const remoteVolume = await keptVolume(ATTACHED, dave.account_id);
     const carolsVolume = await keptVolume(ATTACHED, carol.account_id);
+    // compute volumes (provider disks) too: one on each bay, and another
+    // account's on the attached bay
+    const homeDisk = await computeVolume(SEED, dave.account_id);
+    const remoteDisk = await computeVolume(ATTACHED, dave.account_id);
+    const carolsDisk = await computeVolume(ATTACHED, carol.account_id);
 
     // while dave exists, the attached bay's sweep leaves his resources alone
     await sweepAttached();
@@ -6508,5 +6550,28 @@ describe("cloud /home volumes on a bay other than the owner's home", () => {
     assert.ok(remote.delete_work >= 1);
     // another account's volume on that bay is untouched
     assert.equal((await volumeRow(ATTACHED, carolsVolume)).shredded, false);
+
+    // compute volumes: on the home bay in the deletion's transaction, on
+    // the attached bay by its sweep, with the backlog setting at its
+    // default (off): a fresh deletion is never part of the backlog
+    const homeDiskRow = await computeVolumeRow(SEED, homeDisk);
+    assert.equal(homeDiskRow.desired_state, "deleted");
+    assert.equal(homeDiskRow.requested_by, "account-delete");
+    assert.ok(homeDiskRow.delete_work >= 1);
+    const remoteDiskRow = await eventually(
+      async () => {
+        const row = await computeVolumeRow(ATTACHED, remoteDisk);
+        if (row.desired_state === "deleted") return row;
+        await sweepAttached();
+        return undefined;
+      },
+      { timeoutMs: 120_000, intervalMs: 2_000, what: "the remote disk" },
+    );
+    assert.equal(remoteDiskRow.requested_by, "account-delete");
+    assert.ok(remoteDiskRow.delete_work >= 1);
+    assert.equal(
+      (await computeVolumeRow(ATTACHED, carolsDisk)).desired_state,
+      "ready",
+    );
   });
 });

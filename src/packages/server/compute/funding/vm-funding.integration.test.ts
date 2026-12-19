@@ -3,6 +3,7 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
+import { FUNDING_RESERVATION_EXPOSURE_SQL } from "./exposure";
 import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { before, after } from "@cocalc/server/test";
@@ -208,9 +209,9 @@ describe("actual sponsored VM reservation and settlement", () => {
     const second = await fixture();
     const {
       rows: [existing],
-    } = await getPool().query(`SELECT COALESCE(SUM(
-      authorized_usd-spent_usd-released_usd + COALESCE((pricing_snapshot#>>'{meter,platform_overrun_usd}')::numeric,0)),0)::text AS amount
-      FROM compute_funding_reservations`);
+    } = await getPool().query(
+      `SELECT COALESCE(SUM(${FUNDING_RESERVATION_EXPOSURE_SQL}),0)::text AS amount FROM compute_funding_reservations`,
+    );
     const quote = quoteVmFundingAdmission(first.request, new Date());
     const limit = toDecimal(existing.amount)
       .plus(quote.authorized_usd)
@@ -232,9 +233,9 @@ describe("actual sponsored VM reservation and settlement", () => {
       expect(rejected.reason.message).toMatch(/exposure (limit|quota)/);
       const {
         rows: [current],
-      } = await getPool().query(`SELECT COALESCE(SUM(
-        authorized_usd-spent_usd-released_usd + COALESCE((pricing_snapshot#>>'{meter,platform_overrun_usd}')::numeric,0)),0)::text AS amount
-        FROM compute_funding_reservations`);
+      } = await getPool().query(
+        `SELECT COALESCE(SUM(${FUNDING_RESERVATION_EXPOSURE_SQL}),0)::text AS amount FROM compute_funding_reservations`,
+      );
       expect(toDecimal(current.amount).lte(limit)).toBe(true);
     } finally {
       if (previous == null)

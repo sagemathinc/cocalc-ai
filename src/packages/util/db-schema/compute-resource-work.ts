@@ -10,6 +10,17 @@ Table({
   rules: {
     primary_key: "id",
     pg_indexes: ["resource_id", "state", "not_before", "locked_at"],
+    pg_custom_indexes: [
+      {
+        // at most one active stop for an expired deletion deadline per VM
+        // (two concurrent sweeps can't both queue one; see
+        // enqueueExpiredComputeVms in server/compute/db.ts)
+        name: "compute_resource_work_one_active_expiry_stop",
+        query:
+          "(resource_id) WHERE action='stop' AND state IN ('queued','in_progress') AND (idempotency_key LIKE 'lease-expired-stop:%' OR idempotency_key LIKE 'lease-expired-stop-retry:%')",
+        unique: true,
+      },
+    ],
   },
   fields: {
     id: { type: "uuid", desc: "Durable work identifier." },

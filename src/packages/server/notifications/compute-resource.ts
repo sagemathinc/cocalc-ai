@@ -7,6 +7,59 @@ import {
 } from "@cocalc/util/compute-notifications";
 import { fundingId } from "@cocalc/util/compute-funding";
 
+/** Why CoCalc stopped the VM (stop first, never delete first), what is
+ * kept and billed, and how to use it again; "" for any other notice. */
+export function systemStopText(
+  notice: Pick<
+    ComputeResourceNotice,
+    "reason" | "cloud_home" | "phase" | "audience" | "course"
+  >,
+): string {
+  const done = notice.phase !== "requested";
+  // (a completed stop of a cloud-drive VM can't finish without its final
+  //  save or the owner's discard, so the drive keeps its last save; a
+  //  requested one is still going)
+  const how = done
+    ? notice.cloud_home
+      ? "CoCalc stopped it; its cloud drive keeps its last save"
+      : "CoCalc stopped it"
+    : notice.cloud_home
+      ? "CoCalc is stopping it, saving its cloud drive first"
+      : "CoCalc is stopping it";
+  const kept =
+    "It is kept, not deleted, and its storage is still billed until you delete the VM.";
+  if (notice.audience === "payer") {
+    // the course's payer (the instructor): a student's VM, not theirs
+    const vm = "A VM your course pays for (owned by a student)";
+    switch (notice.reason) {
+      case "course_funding_ended":
+        return `${vm}: the course funding ended, so ${how}. It is kept, not deleted. Renew the course funding to let the student use it again. `;
+      case "lease_expired":
+        return `${vm} passed its deletion deadline, so ${how}. It is kept, not deleted. No action is needed from you. `;
+      case "billing_unpaid":
+        return `${vm}: there isn't enough credit to keep it running, so ${how}. It is kept, not deleted. Add credit to the course's payment account to let the student use it again. `;
+      case "lease_expired_stop_failed":
+        return `${vm} passed its deletion deadline, but CoCalc could not stop it; we're looking into it. It may still be running, and billed to the course funding until it is stopped. No action is needed from you. `;
+      default:
+        return "";
+    }
+  }
+  switch (notice.reason) {
+    case "lease_expired":
+      return notice.course
+        ? `Its deletion deadline passed, so ${how}. It is kept, not deleted. To use it again, ask your instructor (who pays for the course) or CoCalc support to extend the deadline, then start it. `
+        : `Its deletion deadline passed, so ${how}. ${kept} To use it again, extend or remove the deadline, then start it. `;
+    case "billing_unpaid":
+      return `There isn't enough credit to keep it running, so ${how}. ${kept} Add credit, then start it. `;
+    case "lease_expired_stop_failed":
+      return "Its deletion deadline passed, but CoCalc could not stop it; we're looking into it. It may still be running, and its compute is billed while it runs. You can stop or delete it yourself. ";
+    case "course_funding_ended":
+      return `Its course funding ended, so ${how}. It is kept, not deleted. To keep using it, ask your instructor to renew the course funding, or switch it to your own payment, then start it. `;
+    default:
+      return "";
+  }
+}
+
 /** Internal bay-service endpoint. Delivery follows account authority, while the
  * work record and all resource operations remain at the owning bay.
  */
@@ -23,6 +76,14 @@ export async function receiveComputeResourceNotice(
     typeof notice.resource_name !== "string" ||
     notice.resource_name.length > 200 ||
     !Number.isFinite(Date.parse(notice.observed_at)) ||
+    (notice.cloud_home != null && typeof notice.cloud_home !== "boolean") ||
+    (notice.course != null && typeof notice.course !== "boolean") ||
+    // the payer's copy: only of a VM stop CoCalc made, with its reason
+    (notice.audience != null &&
+      (notice.audience !== "payer" ||
+        notice.resource_kind !== "vm" ||
+        notice.action !== "stop" ||
+        notice.reason == null)) ||
     (notice.resource_kind === "volume" && notice.action === "stop") ||
     (notice.reason != null &&
       !COMPUTE_RESOURCE_NOTICE_REASONS.includes(notice.reason)) ||
@@ -70,7 +131,7 @@ export async function receiveComputeResourceNotice(
       const reason =
         notice.reason === "spot_price_above_max"
           ? "Nebius's spot price rose above this Spot VM's price cap, so Nebius stopped it. Start it again when the price is back under the cap, or switch it to Standard (never stopped for price). "
-          : "";
+          : systemStopText(notice);
       const cloudHome = cloudHomeNoticeText(notice.reason);
       const detail = cloudHome
         ? cloudHome
@@ -86,9 +147,11 @@ export async function receiveComputeResourceNotice(
           ? expiry.title
           : notice.reason === "cloud_home_restore_failed"
             ? `VM stopped, restoring /home failed: ${notice.resource_name}`
-            : cloudHome
-              ? `VM still running, /home not saved: ${notice.resource_name}`
-              : `${kind} ${action}: ${notice.resource_name}`,
+            : notice.reason === "lease_expired_stop_failed"
+              ? `VM past its deadline could not be stopped: ${notice.resource_name}`
+              : cloudHome
+                ? `VM still running, /home not saved: ${notice.resource_name}`
+                : `${kind} ${action}: ${notice.resource_name}`,
         severity: "warning",
         origin_label: "Compute billing",
         body_markdown: expiry

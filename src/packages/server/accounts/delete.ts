@@ -24,7 +24,10 @@ import {
 import { deleteClusterAccountDirectoryEntry } from "./cluster-directory";
 import { CLEAR_DELETED_ACCOUNT_FIELDS_SQL } from "./deleted-account-retention";
 import { shredAccountCloudVolumes } from "@cocalc/server/compute/cloud-home/deletion";
-import { requestAccountVmDeletion } from "@cocalc/server/compute/cloud-home/account-sweep";
+import {
+  requestAccountVmDeletion,
+  requestAccountVolumeDeletion,
+} from "@cocalc/server/compute/cloud-home/account-sweep";
 import {
   dropOnHosts,
   revokeComputersForAccount,
@@ -129,6 +132,11 @@ export async function markAccountDeleted(
       // or sees its VM being deleted. Resources on other bays: the per-bay
       // sweep (compute/cloud-home/account-sweep.ts).
       await requestAccountVmDeletion(db, {
+        account_id,
+        actor_account_id: context.actor_account_id ?? null,
+      });
+      // and its compute volumes on this bay (marked as an explicit deletion)
+      await requestAccountVolumeDeletion(db, {
         account_id,
         actor_account_id: context.actor_account_id ?? null,
       });

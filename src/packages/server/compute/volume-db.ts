@@ -239,10 +239,17 @@ export async function updateComputeVolume(
   const values = entries.map(([, value]) => value);
   // Provider observations must not overwrite a concurrently renewed funding
   // binding or metering checkpoint carried in an older metadata snapshot.
+  // The explicit deletion marker (delete_requested_by) is server-owned:
+  // written only by markComputeVolumeDeleteRequested and account deletion,
+  // never taken from a snapshot (the row's value is kept).
+  const incoming = (i: number) =>
+    `((COALESCE($${i}::jsonb,'{}'::jsonb) - 'delete_requested_by')
+      || jsonb_strip_nulls(jsonb_build_object('delete_requested_by',
+           compute_volumes.metadata->'delete_requested_by')))`;
   const assignments = entries.map(([key], index) =>
     key === "metadata"
       ? `metadata=CASE WHEN metadata#>'{billing,course_funding}' IS NOT NULL
-        THEN jsonb_set($${index + 2}::jsonb,'{billing,course_funding}',metadata#>'{billing,course_funding}') ELSE $${index + 2}::jsonb END`
+        THEN jsonb_set(${incoming(index + 2)},'{billing,course_funding}',metadata#>'{billing,course_funding}') ELSE ${incoming(index + 2)} END`
       : key === "ready_at"
         ? `ready_at=COALESCE(ready_at,$${index + 2})`
         : `${key}=$${index + 2}`,
@@ -254,6 +261,28 @@ export async function updateComputeVolume(
     [id, ...values, ...lease.values],
   );
   return requireFencedResourceUpdate(rows[0]);
+}
+
+/** An explicit deletion of a compute volume (its owner's deleteVolume):
+ * the intent and its marker in one statement on the current row, so the
+ * revert of deletions the system decided before stop-first
+ * (revertLegacySystemVolumeDeletions) never undoes it. The first marker
+ * stays. */
+export async function markComputeVolumeDeleteRequested(
+  id: string,
+  requested_by: string,
+): Promise<ComputeVolumeRow | undefined> {
+  const { rows } = await pool().query<ComputeVolumeRow>(
+    `UPDATE compute_volumes
+        SET desired_state='deleted', state='deleting', error=NULL,
+            metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb), '{delete_requested_by}',
+              COALESCE(metadata->'delete_requested_by', to_jsonb($2::text))),
+            updated_at=NOW()
+      WHERE id=$1 AND deleted_at IS NULL
+      RETURNING *`,
+    [id, requested_by],
+  );
+  return rows[0];
 }
 
 export async function detachComputeVolumeFromVm(vmId: string) {

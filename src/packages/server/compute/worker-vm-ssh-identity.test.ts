@@ -32,6 +32,12 @@ jest.mock("./db", () => ({
   updateComputeInstance: async () => undefined,
   appendComputeEvent: async () => undefined,
   enqueueComputeWork: async () => undefined,
+  // (a removal decides on the current row: here, meant to be deleted)
+  decideVmDeletion: async () =>
+    vmRow?.desired_state === "deleted"
+      ? { decision: "delete", row: vmRow }
+      : { decision: "keep", reverted: false },
+  revertLegacySystemDeletions: async () => [],
 }));
 jest.mock("./volume-db", () => ({
   ...jest.requireActual("./volume-db"),
