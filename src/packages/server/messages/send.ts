@@ -78,7 +78,7 @@ export default async function send({
   }
   if (client && requireAccountNoticeDelivery) {
     throw Error(
-      "a message stored in the caller's transaction gets its account notice after the commit",
+      "requireAccountNoticeDelivery doesn't apply to a message stored in the caller's transaction: its account notice is written in that transaction",
     );
   }
   if (operationalIncident && !requireAccountNoticeDelivery) {

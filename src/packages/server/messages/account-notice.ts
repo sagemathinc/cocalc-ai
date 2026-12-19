@@ -45,6 +45,11 @@ async function systemMessageNoticeInput(
     return undefined;
   }
   const source_bay_id = getConfiguredBayId();
+  // (one local SELECT, on `db` when given: it throws for a target without a
+  // local, non-deleted account row. Admin alerts draw their recipients from
+  // exactly those rows (accounts/admins.ts), so only an account removed
+  // concurrently can fail it, and then only that pass: the caller rolls
+  // back, backs off and selects the recipients again.)
   const target_home_bays = await resolveNotificationTargetHomeBays({
     account_ids: target_account_ids,
     default_bay_id: source_bay_id,
