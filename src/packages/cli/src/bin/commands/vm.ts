@@ -12,6 +12,10 @@ import { Command } from "commander";
 import type { ComputeCloudVolume } from "@cocalc/conat/hub/api/compute";
 import type { CourseVmFundingSource } from "@cocalc/util/compute-vm-funding";
 import {
+  cloudHomeRepairHoldText,
+  cloudHomeSaveRequestOutcome,
+} from "@cocalc/util/compute/cloud-home-save";
+import {
   requireSponsoredHomeVolumes,
   requireVolumeFundingVersion,
 } from "@cocalc/util/compute-volume-funding";
@@ -261,6 +265,13 @@ export function cloudHomeSaveSummary(row: any) {
     last_save_ms: status.last_save_ms ?? null,
     last_save_bytes: status.last_save_bytes ?? null,
     ...(status.error ? { error: status.error } : {}),
+    ...(status.save_held
+      ? {
+          save_held: cloudHomeRepairHoldText(status.save_held, (t) =>
+            new Date(t).toISOString(),
+          ),
+        }
+      : {}),
   };
 }
 
@@ -307,12 +318,26 @@ export async function waitForCloudHomeSave(
 }
 
 /** Whether the save request `seq` is done on `row`: undefined while not,
- * else the row (a save covering it succeeded) or an error (it failed). */
+ * else the row (the save that first covered it succeeded) or an error (it
+ * failed; while saving is held for a repair, with the owner's text). A
+ * later save doesn't change a request's outcome. */
 function cloudHomeSaveSeqOutcome(row: any, seq: number): any | Error {
   const status = row?.cloud_home_status;
-  const done = status?.save_done_seq;
-  if (typeof done !== "number" || done < seq) return undefined;
-  if (status.save_done_ok === true) return row;
+  const outcome = cloudHomeSaveRequestOutcome(status, seq);
+  if (outcome === undefined) return undefined;
+  if (outcome.ok === true) return row;
+  const held = status?.save_held
+    ? cloudHomeRepairHoldText(status.save_held, (t) =>
+        new Date(t).toISOString(),
+      )
+    : undefined;
+  if (outcome.ok == null) {
+    // (unknown: the request's own outcome, never the current hold's)
+    return new Error(
+      `the outcome of this save request is no longer recorded; check \`vm get\` for the last save${held ? `. Currently: ${held}` : ""}`,
+    );
+  }
+  if (held) return new Error(`saving /home failed: ${held}`);
   return new Error(
     status.error
       ? `saving /home failed: ${status.error}`

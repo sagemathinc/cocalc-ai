@@ -322,6 +322,23 @@ Data model: a new table `compute_cloud_volumes` in the owning bay's database.
   - An operator then runs `sb-cloud repair-head` (a dry run: exit 0 with `head_found`, `verify`, `rejected[]`, `chosen`, `would_set`) and only after reviewing it `repair-head --apply` (a conditional PUT; exit 3 there means HEAD moved meanwhile: repeat from the dry run). "Ambiguous" (exit 1, two verified candidates of the same depth) is never auto-picked: `--apply --snapshot ID` after asking the owner. Soon `--apply` requires the full verify unless `--snapshot` is given (#1029/#1030).
   - Until sb-cloud's output redaction lands (#1056), repair-head output, like all sb-cloud output, is not kept in shared or retained logs.
   - The verify step takes about 3–5 min per 20–40 GB; `--verify=index` is the fast triage. The hub also refuses a restored HEAD older than the last confirmed save.
+  - **The repair hold** (`compute_cloud_volumes.repair_required_at`): exit 5 holds every save of the volume, periodic or requested by the owner. A save never clears the hold.
+    - Each mark advances `repair_revision`. A hold keeps its episode (`repair_episode_id`) and its start time across repeat marks; a hold after an ended one is a new episode.
+    - A stop blocked by the hold is tagged with its episode (`stop_blocked_episode_id`), and so is a start that failed because of it (`restore_failed_episode_id`). Holds from before episodes existed get one, tagged the same way, on the first sweep.
+    - Retention skips held volumes.
+    - Admins are alerted once per episode when the hold begins and again after 24 h (`repair-alerts.ts`; table `compute_cloud_volume_repair_alerts`). The alert carries volume and VM ids only.
+      - Exactly once: the message and its account notices (notification event and outbox rows) are stored in the same transaction that records the alert as delivered, with the alert's row locked. A sender that stalls or loses its connection commits nothing, and another sender skips a locked row. A failed notice write fails the whole delivery, which is retried.
+      - The volume's row is locked (FOR SHARE) from the hold check to the commit, so a hold can't end, or become another episode, under a delivery.
+      - A failed send is retried with backoff (up to an hour), least-tried first, so failing alerts can't starve the others. A site with no admin counts as not delivered.
+    - Only home is saved before a stop: a start restores only home, so the stop's outcome and its repair tag are home's alone.
+    - Every worker write to a volume is fenced by its work lease. The exceptions (owner requests from the API, the idempotent creation of a VM's row, lease-less hub sweeps) are listed in `volumes.ts`.
+    - The owner's text (`cloud_home_status.save_held`, `cloudHomeRepairHoldText`) depends on the VM's state: saving paused on a running VM; /home can't be loaded after a failed start in this episode; neutral otherwise. It says CoCalc was alerted only once the alert is recorded as delivered; until then it asks the owner to contact support. Its reference is the volume id.
+    - Each "Save /home now" request keeps the outcome of the save that first covered it (`save_outcomes`, the last 20), so `vm save --wait` reports that save's outcome even when a later save went differently.
+  - **Interim limitation:** there is no supported way to clear a hold yet. The hub's reviewed repair (plan, then apply, verify and clear) is a follow-up.
+    - Until it ships, a hold is cleared only by hand, only by William or another named human admin (never an agent), and only on CoCalc staff VMs.
+    - Each manual clear is recorded in the ops change record: the time, the volume id, the episode id, the reason, and what repair was done.
+    - A customer VM held before the reviewed repair ships is an incident, handled as one, not a routine clear.
+    - Customer gate: no customer VM uses cloud /home until both the hold model and the repair (with apply enabled behind sb-cloud's `--expect-head`) are merged and deployed, and a repair has been shown to work end to end.
 - Credentials expired: re-mint and retry.
 
 ## Buckets: one per R2 region (decided Dec 17, 2026, William)

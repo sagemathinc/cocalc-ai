@@ -108,7 +108,6 @@ import {
 } from "./run";
 import {
   blockCloudHomeFinalSave,
-  clearCloudVolumeRepairRequired,
   getVmCloudVolume,
   releaseCloudVolumeInstance,
   requestCloudHomeDiscard,
@@ -316,7 +315,7 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         stop_instance text, stop_requested_at timestamp,
         stop_attempt_at timestamp, stop_blocked varchar(16),
         discard_requested_at timestamp, discard_requested_by uuid,
-        push_skipped_since timestamp, repair_required_at timestamp, stored_bytes bigint,
+        push_skipped_since timestamp, repair_required_at timestamp, repair_revision bigint NOT NULL DEFAULT 0, repair_episode_id uuid, stop_blocked_episode_id uuid, restore_failed_episode_id uuid, save_outcomes jsonb, stored_bytes bigint,
         pushed_bytes_since_measured bigint, save_request_seq bigint,
         save_done_seq bigint, save_done_ok boolean,
         retention_running_until timestamp);
@@ -1147,6 +1146,34 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       });
     });
 
+    test("only home is saved at stop: another role's volume, even held for a repair, can't block or tag home", async () => {
+      const { vm, shell } = await restoredVm();
+      // (as if a ckpt volume were restored on this server and held)
+      await pool.query(
+        `INSERT INTO compute_cloud_volumes(id, vm_id, owner_account_id, owning_bay_id,
+           role, bucket, state, restored_instance, repair_required_at,
+           repair_episode_id, repair_revision)
+         VALUES (gen_random_uuid(), $1, $2, 'bay-0', 'ckpt', 'test-bucket', 'ready',
+           $3, NOW(), gen_random_uuid(), 1)`,
+        [vm.id, randomUUID(), `${vm.id}:g1`],
+      );
+      shell.commands = [];
+      shell.ops = [];
+      const result = await saveCloudHomeBeforeStop(vm, target, {
+        controllerPublicKey: KEY,
+        shell,
+      });
+      expect(result).toEqual({ outcome: "saved", roles: ["home"] });
+      expect(
+        sbOps(shell).filter((op: any) => `${op}`.includes("ckpt")),
+      ).toEqual([]);
+      expect(await getVmCloudVolume(vm.id, "home")).toMatchObject({
+        stop_blocked: null,
+        stop_blocked_episode_id: null,
+        repair_required_at: null,
+      });
+    });
+
     test("a start that commits after the early check but before the quiesce cancels the stop: nothing done to the server", async () => {
       const { vm, shell } = await restoredVm();
       shell.commands = [];
@@ -1454,9 +1481,12 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
         discard_requested_at: null,
         stop_blocked: "repair",
       });
-      // only the hub's confirmed repair clears it (never a save that happens
-      // to succeed); then periodic saves resume
-      await clearCloudVolumeRepairRequired(row.id);
+      // only the hub's reviewed repair ends it (never a save that happens
+      // to succeed; written directly here); then periodic saves resume
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET repair_required_at=NULL, repair_episode_id=NULL WHERE id=$1",
+        [row.id],
+      );
       row = (await getVmCloudVolume(vm.id, "home"))!;
       expect(row.repair_required_at).toBeNull();
       await due();

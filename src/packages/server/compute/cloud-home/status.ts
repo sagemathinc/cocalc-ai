@@ -5,14 +5,19 @@
 
 // The owner-visible summary of a cloud /home VM's home volume
 // (ComputeVm.cloud_home_status): when /home was last saved and restored, how
-// long the save took, whether a save is queued or running, and a short
-// sanitized error. Only these columns are read: never the password,
-// bucket, snapshot or credentials.
+// long the save took, whether a save is queued or running, a short
+// sanitized error, and whether saving is held for a repair (with the
+// volume's id as the owner's reference). Only these columns are read:
+// never the password, bucket, snapshot or credentials.
 
 import getPool from "@cocalc/database/pool";
 import type { ComputeVmCloudHomeStatus } from "@cocalc/conat/hub/api/compute";
 import { MAX_PUSH_SKIP_MS, SAVE_OVERDUE_MS, saveOverdueSql } from "./policy";
 import { sanitizeSbCloudText } from "./sb-cloud";
+import type {
+  CloudHomeRepairHold,
+  CloudHomeSaveOutcomeRange,
+} from "@cocalc/util/compute/cloud-home-save";
 
 const ERROR_MAX_CHARS = 300;
 
@@ -32,6 +37,17 @@ export interface CloudHomeStatusRow {
   save_done_ok?: boolean | null;
   /** see saveOverdueSql */
   save_overdue?: boolean | null;
+  save_outcomes?: unknown;
+  /** the volume's id, for the owner's reference */
+  id?: string | null;
+  repair_required_at?: Date | string | null;
+  /** held, and /home is live on the VM: its current instance restored it,
+   * and the VM is ready, not deleted, and meant to keep running */
+  repair_restored?: boolean | null;
+  /** held, and the current instance's start failed in this hold */
+  repair_start_failed?: boolean | null;
+  /** this hold's initial alert is recorded as delivered */
+  repair_alerted?: boolean | null;
 }
 
 const STOP_BLOCKS = ["stale", "repair", "unsaved", "budget"] as const;
@@ -53,6 +69,36 @@ export function publicCloudHomeError(error?: string | null): string | null {
     : text;
 }
 
+/** Only well-formed ranges, at most the 20 the hub keeps. */
+function saveOutcomes(value: unknown): CloudHomeSaveOutcomeRange[] {
+  if (!Array.isArray(value)) return [];
+  const ranges: CloudHomeSaveOutcomeRange[] = [];
+  for (const item of value.slice(-20)) {
+    const from = count(item?.from);
+    const to = count(item?.to);
+    if (from == null || to == null || from > to) continue;
+    ranges.push({ from, to, ok: item?.ok === true });
+  }
+  return ranges;
+}
+
+function repairHold(
+  home: CloudHomeStatusRow | undefined,
+): CloudHomeRepairHold | null {
+  if (home?.repair_required_at == null || !home.id) return null;
+  return {
+    // (a failed start is the hold's only when tied to this hold episode)
+    case: home.repair_start_failed
+      ? "start"
+      : home.repair_restored
+        ? "running"
+        : "neutral",
+    last_save_at: home.last_push_at ?? null,
+    alerted: !!home.repair_alerted,
+    volume_id: `${home.id}`,
+  };
+}
+
 export function publicCloudHomeStatus(
   home: CloudHomeStatusRow | undefined,
   saving: boolean,
@@ -72,6 +118,8 @@ export function publicCloudHomeStatus(
     save_done_seq: count(home?.save_done_seq) ?? 0,
     save_done_ok: home?.save_done_ok ?? null,
     save_overdue: !!home?.save_overdue,
+    save_outcomes: saveOutcomes(home?.save_outcomes),
+    save_held: repairHold(home),
   };
 }
 
@@ -101,7 +149,21 @@ export async function cloudHomeStatuses(
                    THEN v.stop_blocked END AS stop_blocked,
               v.restore_failed_instance = vm.id || ':g' || vm.instance_generation
                 AS restore_failed,
-              ${saveOverdueSql("$2", "$3")} AS save_overdue
+              ${saveOverdueSql("$2", "$3")} AS save_overdue,
+              v.save_outcomes, v.id, v.repair_required_at,
+              -- (case a: /home is live on a running VM, the VM's current
+              --  instance restored it, and it is meant to keep running)
+              (v.restored_instance = vm.id || ':g' || vm.instance_generation
+                AND vm.deleted_at IS NULL AND vm.state = 'ready'
+                AND vm.desired_state = 'running')
+                AS repair_restored,
+              (v.restore_failed_instance = vm.id || ':g' || vm.instance_generation
+                AND v.restore_failed_episode_id = v.repair_episode_id)
+                AS repair_start_failed,
+              EXISTS (SELECT 1 FROM compute_cloud_volume_repair_alerts a
+                       WHERE a.episode_id = v.repair_episode_id
+                         AND a.kind = 'initial' AND a.delivered_at IS NOT NULL)
+                AS repair_alerted
          FROM compute_cloud_volumes v
          JOIN compute_vms vm ON vm.id = v.vm_id
         WHERE v.vm_id = ANY($1::uuid[]) AND v.role = 'home'`,

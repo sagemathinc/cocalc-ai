@@ -611,15 +611,140 @@ describe("vm save --wait's request sequence number", () => {
     assert.equal(rows.length, 0);
   });
 
-  it("a later save covering the request counts", async () => {
+  it("a later save covering the request counts, by its recorded range", async () => {
     const final = await waitForCloudHomeSaveSeq(
-      async () => status({ save_done_seq: 9, save_done_ok: true }),
+      async () =>
+        status({
+          save_done_seq: 9,
+          save_done_ok: true,
+          save_outcomes: [{ from: 7, to: 9, ok: true }],
+        }),
       "vm-id",
       7,
       60_000,
       0,
     );
     assert.equal(final.cloud_home_status.save_done_seq, 9);
+  });
+
+  it("without a range covering the request, its outcome is unknown (a hub without per-request outcomes)", async () => {
+    await assert.rejects(
+      waitForCloudHomeSaveSeq(
+        async () => status({ save_done_seq: 9, save_done_ok: true }),
+        "vm-id",
+        7,
+        60_000,
+        0,
+      ),
+      /the outcome of this save request is no longer recorded/,
+    );
+    // (the latest one is known)
+    const final = await waitForCloudHomeSaveSeq(
+      async () => status({ save_done_seq: 9, save_done_ok: true }),
+      "vm-id",
+      9,
+      60_000,
+      0,
+    );
+    assert.equal(final.cloud_home_status.save_done_seq, 9);
+  });
+
+  it("a request keeps the outcome of the save that first covered it", async () => {
+    // request 7's save failed while saving was held; request 8's succeeded
+    await assert.rejects(
+      waitForCloudHomeSaveSeq(
+        async () =>
+          status({
+            saving: false,
+            save_done_seq: 8,
+            save_done_ok: true,
+            save_outcomes: [
+              { from: 1, to: 7, ok: false },
+              { from: 8, to: 8, ok: true },
+            ],
+          }),
+        "vm-id",
+        7,
+        60_000,
+        0,
+      ),
+      /saving \/home failed/,
+    );
+    const final = await waitForCloudHomeSaveSeq(
+      async () =>
+        status({
+          save_done_seq: 8,
+          save_done_ok: true,
+          save_outcomes: [
+            { from: 1, to: 7, ok: false },
+            { from: 8, to: 8, ok: true },
+          ],
+        }),
+      "vm-id",
+      8,
+      60_000,
+      0,
+    );
+    assert.equal(final.cloud_home_status.save_done_seq, 8);
+  });
+
+  it("while saving is held for a repair, a failed request says so", async () => {
+    await assert.rejects(
+      waitForCloudHomeSaveSeq(
+        async () =>
+          status({
+            saving: false,
+            save_done_seq: 7,
+            save_done_ok: false,
+            save_outcomes: [{ from: 7, to: 7, ok: false }],
+            error: "the volume's HEAD needs repair",
+            save_held: {
+              case: "running",
+              last_save_at: before,
+              alerted: false,
+              volume_id: "vol-1",
+            },
+          }),
+        "vm-id",
+        7,
+        60_000,
+        0,
+      ),
+      /Saving is paused because the saved copy of \/home needs a repair\. Last confirmed save: 2026-12-17T10:00:00\.000Z\..*Please contact support and mention the reference below\. Reference: volume vol-1\./,
+    );
+  });
+
+  it("an older request whose outcome isn't recorded is unknown, not failed, even while saving is held now", async () => {
+    await assert.rejects(
+      waitForCloudHomeSaveSeq(
+        async () =>
+          status({
+            saving: false,
+            save_done_seq: 30,
+            save_done_ok: false,
+            save_outcomes: [{ from: 11, to: 30, ok: false }],
+            save_held: {
+              case: "running",
+              last_save_at: before,
+              alerted: true,
+              volume_id: "vol-1",
+            },
+          }),
+        "vm-id",
+        3,
+        60_000,
+        0,
+      ),
+      (err: any) => {
+        assert.match(
+          err.message,
+          /^the outcome of this save request is no longer recorded/,
+        );
+        assert.match(err.message, /Currently: Saving is paused/);
+        assert.doesNotMatch(err.message, /^saving \/home failed/);
+        return true;
+      },
+    );
   });
 
   it("fails when the save covering the request failed", async () => {

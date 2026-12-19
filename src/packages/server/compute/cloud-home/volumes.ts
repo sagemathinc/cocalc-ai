@@ -19,6 +19,13 @@
 //   attempt that still holds the VM's work lease, and a restore only for the
 //   VM's current instance generation: a late write from a reclaimed attempt
 //   can't replace its successor's marker.
+// - Every write the worker makes to a volume is fenced by its work lease
+//   (fencedVolumeUpdate): a reclaimed attempt's late write changes nothing.
+//   Deliberately not fenced: ensureCloudVolume (an idempotent insert of the
+//   VM's row, serialized by an advisory lock), the owner's requests from the
+//   API (requestCloudHomeSave, requestCloudHomeDiscard,
+//   clearCloudVolumeRestoreFailure: no work lease there), and the hub's
+//   sweeps that hold no lease (seedCloudVolumeRepairEpisodes).
 
 import { randomBytes, randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
@@ -87,6 +94,12 @@ export interface CloudVolume {
   /** HEAD needs an operator's repair (exit 5): periodic and owner-requested
    * saves wait until the hub's confirmed repair clears it */
   repair_required_at: Date | null;
+  /** advances on every repair mark (repeat marks too) */
+  repair_revision: number;
+  /** the current hold: set when it begins, kept across repeat marks */
+  repair_episode_id: string | null;
+  /** for stop_blocked='repair': the hold episode that blocked the stop */
+  stop_blocked_episode_id: string | null;
   /** the repository's size from the last retention run (hub-side) */
   stored_bytes: number | null;
   /** what confirmed saves added since stored_bytes was measured */
@@ -106,8 +119,9 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket, regio
   last_restored_instance, released_instance, restore_failed_instance,
   restore_failed_at, restore_failures, stop_instance, stop_requested_at,
   stop_attempt_at, stop_blocked, discard_requested_at, discard_requested_by,
-  push_skipped_since, repair_required_at, stored_bytes,
-  pushed_bytes_since_measured, save_request_seq, save_done_seq`;
+  push_skipped_since, repair_required_at, repair_revision, repair_episode_id,
+  stop_blocked_episode_id, stored_bytes, pushed_bytes_since_measured,
+  save_request_seq, save_done_seq`;
 
 const ROLES: CloudVolumeRole[] = ["home", "ckpt", "base"];
 
@@ -137,6 +151,7 @@ function fromRow(row: any): CloudVolume {
         : Number(row.pushed_bytes_since_measured),
     save_request_seq: Number(row.save_request_seq ?? 0),
     save_done_seq: Number(row.save_done_seq ?? 0),
+    repair_revision: Number(row.repair_revision ?? 0),
   };
 }
 
@@ -168,19 +183,41 @@ async function fencedVolumeUpdate(
     [...params, ...lease.values],
   );
   if (rowCount) return rowCount;
-  const current = currentComputeWorkLease();
-  if (current) {
-    const { rows } = await getPool().query(
-      `SELECT 1 FROM compute_resource_work
-        WHERE id=$1 AND state='in_progress' AND locked_by=$2 AND attempt=$3`,
-      [current.id, current.worker_id, current.attempt],
-    );
-    if (!rows.length) {
-      markCurrentComputeWorkLeaseLost();
-      throw new ComputeWorkLeaseLostError();
-    }
-  }
+  await throwIfComputeWorkLeaseLost();
   return 0;
+}
+
+/** Like fencedVolumeUpdate, for an UPDATE whose rows are needed back:
+ * `update` is the UPDATE without RETURNING, `returning` the RETURNING list
+ * (whose subqueries see the rows as they were before the update). */
+async function fencedVolumeUpdateReturning(
+  update: string,
+  params: unknown[],
+  returning: string,
+): Promise<any[]> {
+  const lease = computeWorkLeaseSql(params.length + 1);
+  const { rows } = await getPool().query(
+    `${lease.cte} ${update}${lease.clause} RETURNING ${returning}`,
+    [...params, ...lease.values],
+  );
+  if (rows.length) return rows;
+  await throwIfComputeWorkLeaseLost();
+  return [];
+}
+
+/** No row was updated: because the work lease was lost? */
+async function throwIfComputeWorkLeaseLost(): Promise<void> {
+  const current = currentComputeWorkLease();
+  if (!current) return;
+  const { rows } = await getPool().query(
+    `SELECT 1 FROM compute_resource_work
+      WHERE id=$1 AND state='in_progress' AND locked_by=$2 AND attempt=$3`,
+    [current.id, current.worker_id, current.attempt],
+  );
+  if (!rows.length) {
+    markCurrentComputeWorkLeaseLost();
+    throw new ComputeWorkLeaseLostError();
+  }
 }
 
 /** A first volume can't be created for this VM (any more): its deletion,
@@ -368,6 +405,7 @@ export async function recordCloudVolumeRestore({
             restore_failed_instance=NULL, restore_failed_at=NULL,
             restore_failures=0, stop_instance=NULL, stop_requested_at=NULL,
             stop_attempt_at=NULL, stop_blocked=NULL,
+            stop_blocked_episode_id=NULL, restore_failed_episode_id=NULL,
             discard_requested_at=NULL, discard_requested_by=NULL,
             push_skipped_since=NULL
       WHERE id=$1 AND state='ready' AND vm_id=$5::uuid
@@ -401,18 +439,29 @@ export async function recordCloudVolumeRestoreFailure({
   id,
   instance,
   error,
+  repair = false,
 }: {
   id: string;
   instance: string;
   error: string;
+  /** it failed because the volume's HEAD needs repair (then held): the
+   * failure is tied to the current hold episode */
+  repair?: boolean;
 }): Promise<number> {
-  const { rows } = await getPool().query(
+  const rows = await fencedVolumeUpdateReturning(
     `UPDATE compute_cloud_volumes
         SET restore_failed_instance=$2, restore_failed_at=NOW(),
             restore_failures=COALESCE(restore_failures, 0) + 1,
+            restore_failed_episode_id=CASE WHEN $4::boolean THEN repair_episode_id END,
             error=$3, updated_at=NOW()
-      WHERE id=$1 RETURNING restore_failures`,
-    [id, instance, sanitizeVolumeError(error, "restoring /home failed")],
+      WHERE id=$1`,
+    [
+      id,
+      instance,
+      sanitizeVolumeError(error, "restoring /home failed"),
+      repair,
+    ],
+    "restore_failures",
   );
   return Number(rows[0]?.restore_failures ?? 0);
 }
@@ -424,7 +473,8 @@ export async function clearCloudVolumeRestoreFailure(
 ): Promise<void> {
   await getPool().query(
     `UPDATE compute_cloud_volumes
-        SET restore_failed_instance=NULL, updated_at=NOW()
+        SET restore_failed_instance=NULL, restore_failed_episode_id=NULL,
+            updated_at=NOW()
       WHERE vm_id=$1 AND restore_failed_instance IS NOT NULL`,
     [vm_id],
   );
@@ -432,7 +482,7 @@ export async function clearCloudVolumeRestoreFailure(
 
 /** The volume's repository was created (sb-cloud init exited 0). */
 export async function recordCloudVolumeInitialized(id: string): Promise<void> {
-  await getPool().query(
+  await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes SET state='ready', error=NULL, updated_at=NOW()
       WHERE id=$1 AND state='new'`,
     [id],
@@ -481,7 +531,7 @@ export async function recordCloudVolumePush({
   /** how long the push took */
   duration_ms: number;
 }): Promise<RecordPushResult> {
-  const { rowCount } = await getPool().query(
+  const rowCount = await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes
         SET head_snapshot=$4, head_generation=$5, last_push_at=NOW(),
             last_push_bytes=$6, last_push_ms=$7, error=NULL,
@@ -529,7 +579,7 @@ export async function recordCloudVolumeUnchangedPush({
   head_snapshot: string | null;
   duration_ms: number;
 }): Promise<RecordPushResult> {
-  const { rowCount } = await getPool().query(
+  const rowCount = await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes
         SET last_push_at=NOW(), last_push_bytes=0, last_push_ms=$4,
             error=NULL, push_skipped_since=NULL, updated_at=NOW()
@@ -598,8 +648,10 @@ export async function releaseCloudVolumeInstance(
 
 /** sb-cloud found the volume's HEAD needs repair (exit 5): the error and
  * the hold in one update, fenced by the current work lease (a stale attempt
- * can't hold its successor's saves). Saves wait for the hub's repair; the
- * first time is kept. */
+ * can't hold its successor's saves). Every mark advances repair_revision; a
+ * new hold (none before) gets a new episode, a repeat mark keeps the
+ * episode and its start time. Saves wait for the hub's repair: a save
+ * never clears this. */
 export async function recordCloudVolumeRepairRequired(
   id: string,
   error: string,
@@ -607,7 +659,11 @@ export async function recordCloudVolumeRepairRequired(
 ): Promise<void> {
   await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes
-        SET error=$2, repair_required_at=COALESCE(repair_required_at, NOW()),
+        SET error=$2,
+            repair_episode_id=CASE WHEN repair_required_at IS NULL OR repair_episode_id IS NULL
+                                   THEN gen_random_uuid() ELSE repair_episode_id END,
+            repair_required_at=COALESCE(repair_required_at, NOW()),
+            repair_revision=COALESCE(repair_revision, 0) + 1,
             last_push_error_at=CASE WHEN $3::boolean THEN NOW() ELSE last_push_error_at END,
             updated_at=NOW()
       WHERE id=$1`,
@@ -615,17 +671,25 @@ export async function recordCloudVolumeRepairRequired(
   );
 }
 
-/** Only the hub's confirmed repair (sb-cloud repair-head --apply exiting 0)
- * calls this, never a save that happens to succeed: periodic saves resume. */
-export async function clearCloudVolumeRepairRequired(
-  id: string,
-): Promise<void> {
+/** Holds marked before episodes existed get one (and a revision), and a
+ * stop blocked by such a hold is tagged with it. Idempotent; run by the
+ * sweep. (There is no clear here: a hold ends only through the hub's
+ * reviewed repair.) */
+export async function seedCloudVolumeRepairEpisodes(): Promise<number> {
+  const { rowCount } = await getPool().query(
+    `UPDATE compute_cloud_volumes
+        SET repair_episode_id=gen_random_uuid(),
+            repair_revision=GREATEST(COALESCE(repair_revision, 0), 1),
+            updated_at=NOW()
+      WHERE repair_required_at IS NOT NULL AND repair_episode_id IS NULL`,
+  );
   await getPool().query(
     `UPDATE compute_cloud_volumes
-        SET repair_required_at=NULL, error=NULL, updated_at=NOW()
-      WHERE id=$1`,
-    [id],
+        SET stop_blocked_episode_id=repair_episode_id, updated_at=NOW()
+      WHERE stop_blocked='repair' AND stop_blocked_episode_id IS NULL
+        AND repair_episode_id IS NOT NULL`,
   );
+  return rowCount ?? 0;
 }
 
 /** Sanitized like a push failure's: callers pass VM stderr and the secrets
@@ -647,7 +711,7 @@ export async function beginCloudHomeFinalSave(
   vm_id: string,
   instance: string,
 ): Promise<CloudVolume | undefined> {
-  const { rows } = await getPool().query(
+  const rows = await fencedVolumeUpdateReturning(
     `UPDATE compute_cloud_volumes
         SET stop_requested_at=CASE WHEN stop_instance IS NOT DISTINCT FROM $2
                                    THEN COALESCE(stop_requested_at, NOW())
@@ -658,10 +722,12 @@ export async function beginCloudHomeFinalSave(
                                       THEN discard_requested_at END,
             discard_requested_by=CASE WHEN stop_instance IS NOT DISTINCT FROM $2
                                       THEN discard_requested_by END,
+            stop_blocked_episode_id=CASE WHEN stop_instance IS NOT DISTINCT FROM $2
+                                         THEN stop_blocked_episode_id END,
             stop_instance=$2, updated_at=NOW()
-      WHERE vm_id=$1 AND role='home'
-      RETURNING ${COLUMNS}`,
+      WHERE vm_id=$1 AND role='home'`,
     [vm_id, instance],
+    COLUMNS,
   );
   return rows[0] ? fromRow(rows[0]) : undefined;
 }
@@ -671,7 +737,7 @@ export async function recordCloudHomeFinalSaveAttempt(
   vm_id: string,
   instance: string,
 ): Promise<void> {
-  await getPool().query(
+  await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes SET stop_attempt_at=NOW(), updated_at=NOW()
       WHERE vm_id=$1 AND role='home' AND stop_instance=$2`,
     [vm_id, instance],
@@ -686,15 +752,17 @@ export async function blockCloudHomeFinalSave(
   block: CloudHomeStopBlock,
   error: string,
 ): Promise<boolean> {
-  const { rows } = await getPool().query(
-    `WITH before AS (
-       SELECT stop_blocked FROM compute_cloud_volumes
-        WHERE vm_id=$1 AND role='home' AND stop_instance=$2)
-     UPDATE compute_cloud_volumes
-        SET stop_blocked=$3, error=$4, updated_at=NOW()
-      WHERE vm_id=$1 AND role='home' AND stop_instance=$2
-      RETURNING (SELECT stop_blocked FROM before) AS previous`,
+  // (the previous block, read in the same statement; a repair block is
+  //  tagged with the volume's current hold episode)
+  const rows = await fencedVolumeUpdateReturning(
+    `UPDATE compute_cloud_volumes
+        SET stop_blocked=$3::text,
+            stop_blocked_episode_id=CASE WHEN $3::text='repair' THEN repair_episode_id END,
+            error=$4, updated_at=NOW()
+      WHERE vm_id=$1 AND role='home' AND stop_instance=$2`,
     [vm_id, instance, block, sanitizeVolumeError(error, "saving failed")],
+    `(SELECT before.stop_blocked FROM compute_cloud_volumes before
+        WHERE before.id=compute_cloud_volumes.id) AS previous`,
   );
   return !!rows.length && rows[0].previous !== block;
 }
@@ -793,11 +861,12 @@ export async function cancelCloudHomeFinalSave(
   vm_id: string,
   instance: string,
 ): Promise<boolean> {
-  const { rowCount } = await getPool().query(
+  const rowCount = await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes
         SET stop_instance=NULL, stop_requested_at=NULL, stop_attempt_at=NULL,
-            stop_blocked=NULL, discard_requested_at=NULL,
-            discard_requested_by=NULL, updated_at=NOW()
+            stop_blocked=NULL, stop_blocked_episode_id=NULL,
+            discard_requested_at=NULL, discard_requested_by=NULL,
+            updated_at=NOW()
       WHERE vm_id=$1 AND role='home' AND stop_instance=$2`,
     [vm_id, instance],
   );
@@ -807,11 +876,12 @@ export async function cancelCloudHomeFinalSave(
 /** Periodic saves of the volume are being skipped (a checkpoint is being
  * written): when that started, kept until the next save. */
 export async function recordCloudVolumePushSkipped(id: string): Promise<Date> {
-  const { rows } = await getPool().query(
+  const rows = await fencedVolumeUpdateReturning(
     `UPDATE compute_cloud_volumes
         SET push_skipped_since=COALESCE(push_skipped_since, NOW())
-      WHERE id=$1 RETURNING push_skipped_since`,
+      WHERE id=$1`,
     [id],
+    "push_skipped_since",
   );
   return rows[0]?.push_skipped_since ?? new Date();
 }
@@ -871,9 +941,21 @@ export async function finishCloudHomeSaveRequests(
   ok: boolean,
 ): Promise<void> {
   if (!(seq > 0)) return;
-  await getPool().query(
+  // (the save covered the requests after the last covered one, up to seq:
+  //  each keeps this outcome even when a later save turns out differently)
+  await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes
-        SET save_done_seq=$2, save_done_ok=$3, updated_at=NOW()
+        SET save_outcomes=(
+              SELECT COALESCE(jsonb_agg(o ORDER BY (o->>'to')::bigint), '[]'::jsonb)
+                FROM (
+                  SELECT o FROM jsonb_array_elements(
+                    COALESCE(save_outcomes, '[]'::jsonb) ||
+                    jsonb_build_array(jsonb_build_object(
+                      'from', COALESCE(save_done_seq, 0) + 1, 'to', $2::bigint, 'ok', $3::boolean))
+                  ) AS o
+                  ORDER BY (o->>'to')::bigint DESC LIMIT 20
+                ) recent),
+            save_done_seq=$2, save_done_ok=$3, updated_at=NOW()
       WHERE vm_id=$1 AND role='home' AND COALESCE(save_done_seq, 0) < $2`,
     [vm_id, seq, ok],
   );

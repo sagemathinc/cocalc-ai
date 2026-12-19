@@ -6,6 +6,7 @@
 import getLogger from "@cocalc/backend/logger";
 import {
   createNotificationEventGraph,
+  createNotificationEventGraphInTransaction,
   resolveNotificationTargetHomeBays,
 } from "@cocalc/database/postgres/notifications-core";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
@@ -14,14 +15,25 @@ const logger = getLogger("server:messages:account-notice");
 
 const DEFAULT_ORIGIN_LABEL = "Messages";
 
-export async function mirrorSystemMessageToAccountNotice(opts: {
+interface SystemMessageNotice {
   from_id: string;
   to_ids: string[];
   subject: string;
   body: string;
   message_id: number;
   operationalIncident?: boolean;
-}) {
+}
+
+type Db = Parameters<typeof createNotificationEventGraphInTransaction>[0]["db"];
+
+/** The account notice of a system message; undefined without targets. */
+async function systemMessageNoticeInput(
+  opts: SystemMessageNotice,
+  db?: Db,
+): Promise<
+  | Parameters<typeof createNotificationEventGraphInTransaction>[0]["input"]
+  | undefined
+> {
   const target_account_ids = Array.from(
     new Set(
       (Array.isArray(opts.to_ids) ? opts.to_ids : []).filter(
@@ -30,14 +42,15 @@ export async function mirrorSystemMessageToAccountNotice(opts: {
     ),
   );
   if (target_account_ids.length === 0) {
-    return;
+    return undefined;
   }
   const source_bay_id = getConfiguredBayId();
   const target_home_bays = await resolveNotificationTargetHomeBays({
     account_ids: target_account_ids,
     default_bay_id: source_bay_id,
+    db,
   });
-  await createNotificationEventGraph({
+  return {
     kind: "account_notice",
     source_bay_id,
     source_project_id: null,
@@ -68,7 +81,28 @@ export async function mirrorSystemMessageToAccountNotice(opts: {
         message_id: opts.message_id,
       },
     })),
-  });
+  };
+}
+
+export async function mirrorSystemMessageToAccountNotice(
+  opts: SystemMessageNotice,
+) {
+  const input = await systemMessageNoticeInput(opts);
+  if (input == null) return;
+  await createNotificationEventGraph(input);
+}
+
+/** The account notice of a system message stored in the caller's open
+ * transaction (send's `client`): written in that transaction, so the
+ * message, its notice and whatever the caller records commit together or
+ * not at all. Throws on failure (the caller rolls back). */
+export async function mirrorSystemMessageToAccountNoticeInTransaction(
+  db: Db,
+  opts: SystemMessageNotice,
+) {
+  const input = await systemMessageNoticeInput(opts, db);
+  if (input == null) return;
+  await createNotificationEventGraphInTransaction({ db, input });
 }
 
 export async function mirrorSystemMessageToAccountNoticeBestEffort(opts: {

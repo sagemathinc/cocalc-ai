@@ -6,7 +6,8 @@
 // The last save of a cloud /home VM, in its row: "Saved 6 min ago (14 s,
 // 120 MB new)" while it runs, "/home saved 2 h ago" otherwise, "Saving
 // /home before stop…" while it stops, and a warning when the last save
-// failed or a running VM's save is overdue.
+// failed or a running VM's save is overdue, or is held until CoCalc repairs
+// the saved copy.
 
 import { Alert, Button, Modal, Typography } from "antd";
 import { useEffect, useRef, useState } from "react";
@@ -14,6 +15,10 @@ import type { ReactElement } from "react";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
 import { TimeAgo, Tooltip } from "@cocalc/frontend/components";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
+import {
+  cloudHomeRepairHoldText,
+  cloudHomeSaveRequestOutcome,
+} from "@cocalc/util/compute/cloud-home-save";
 import { human_readable_size } from "@cocalc/util/misc";
 import { vmHasCloudHome } from "./compute-vm-providers";
 
@@ -49,7 +54,12 @@ function cloudHomeVmStopping(vm: CloudHomeVm): boolean {
 }
 
 export function canSaveCloudHomeNow(vm: CloudHomeVm): boolean {
-  return vmHasCloudHome(vm) && cloudHomeVmRunning(vm);
+  // (not while saving is held for a repair: such a save is refused)
+  return (
+    vmHasCloudHome(vm) &&
+    cloudHomeVmRunning(vm) &&
+    !vm.cloud_home_status?.save_held
+  );
 }
 
 export function formatSaveDuration(ms: number): string {
@@ -91,22 +101,36 @@ export type SaveRequestOutcome =
   | "saving"
   | "saved"
   | "unchanged"
-  | "failed";
+  | "failed"
+  | "unknown";
 
 /** Where the "Save /home now" request with sequence number `seq` stands:
- * done once save_done_seq reaches it (save_done_ok says how it went; a
- * save that added nothing is "unchanged"); otherwise saving or queued. */
+ * done once a finished save covers it, as the save that first covered it
+ * went (a later save doesn't change it; the latest save that added nothing
+ * is "unchanged"); otherwise saving or queued. */
 export function saveRequestOutcome(
   status: CloudHomeStatus | null | undefined,
   seq: number | null | undefined,
 ): SaveRequestOutcome | undefined {
   if (!status || seq == null || !(seq > 0)) return;
-  if ((status.save_done_seq ?? 0) >= seq) {
-    if (status.save_done_ok === false) return "failed";
-    if (status.save_done_ok !== true) return;
-    return status.last_save_bytes === 0 ? "unchanged" : "saved";
+  const done = cloudHomeSaveRequestOutcome(status, seq);
+  if (done) {
+    if (done.ok === false) return "failed";
+    if (done.ok !== true) return "unknown";
+    return seq === status.save_done_seq && status.last_save_bytes === 0
+      ? "unchanged"
+      : "saved";
   }
   return status.saving ? "saving" : "queued";
+}
+
+/** The owner's text while saving is held for a repair of the saved copy. */
+export function saveHeldText(status: CloudHomeStatus): string | undefined {
+  return status.save_held
+    ? cloudHomeRepairHoldText(status.save_held, (t) =>
+        new Date(t).toLocaleString(),
+      )
+    : undefined;
 }
 
 /** The row's text for a "Save /home now" request. */
@@ -123,7 +147,12 @@ export function saveRequestText(
       return `Save /home now: saved${saveDetails(status)}`;
     case "unchanged":
       return "Save /home now: done, nothing changed since the last save";
+    case "unknown":
+      return "Save /home now: finished, but its outcome isn't recorded; see the last save";
     case "failed":
+      if (status.save_held) {
+        return `Save /home now failed. ${saveHeldText(status)}`;
+      }
       return status.error
         ? `Save /home now failed: ${status.error}`
         : "Save /home now failed";
@@ -197,9 +226,13 @@ function useSaveAnnouncement(
   const lastSaveAt = status?.last_save_at
     ? `${new Date(status.last_save_at).valueOf()}`
     : null;
-  const error = status?.error ?? null;
-  const waiting = status?.stop_waiting_for_owner ?? null;
-  const restoreFailed = !!status?.restore_failed;
+  const error = (!status?.save_held && status?.error) || null;
+  const waiting =
+    (!status?.save_held && status?.stop_waiting_for_owner) || null;
+  // (while saving is held, its alert, role="alert", is what is announced:
+  //  not the stored error, a stop waiting for it, or "start it to retry")
+  const held = !!status?.save_held;
+  const restoreFailed = !!status?.restore_failed && !held;
   const previous = useRef({
     lastSaveAt,
     error,
@@ -222,7 +255,8 @@ function useSaveAnnouncement(
       requestOutcome !== before.requestOutcome &&
       (requestOutcome === "saved" ||
         requestOutcome === "unchanged" ||
-        requestOutcome === "failed");
+        requestOutcome === "failed" ||
+        requestOutcome === "unknown");
     if (requestDone && status) {
       setAnnouncement(saveRequestText(requestOutcome, status));
     } else if (restoreFailed && !before.restoreFailed) {
@@ -267,7 +301,9 @@ export default function CloudHomeSaveStatus({
   const savedThrough = lastSave ?? (running ? lastRestore : undefined);
   // the hub's report (running, no successful save for two intervals) or
   // the row's own reading of the times
-  const hubOverdue = running && !!status.save_overdue;
+  // (while saving is held, the hold's alert says what to do: no "try Save
+  //  /home now")
+  const hubOverdue = running && !!status.save_overdue && !status.save_held;
   const overdue =
     hubOverdue ||
     (running &&
@@ -288,7 +324,22 @@ export default function CloudHomeSaveStatus({
       />,
     );
   }
-  if (status.restore_failed) {
+  const heldText = saveHeldText(status);
+  if (heldText) {
+    // (an Alert, role="alert": announced when it appears. The hold's own
+    //  text says what to do: the stored error and "start it to retry"
+    //  would only contradict it)
+    lines.push(
+      <Alert
+        key="held"
+        type="warning"
+        showIcon
+        style={{ ...lineStyle, padding: "2px 8px", marginBottom: 2 }}
+        message={heldText}
+      />,
+    );
+  }
+  if (status.restore_failed && status.save_held?.case !== "start") {
     lines.push(
       <Text key="restore-failed" style={warningStyle}>
         {restoreFailedText(status.restore_failures)}
@@ -302,7 +353,7 @@ export default function CloudHomeSaveStatus({
       </Text>,
     );
   }
-  if (status.error) {
+  if (status.error && !heldText) {
     lines.push(
       <Text key="error" style={warningStyle}>
         {status.restore_failed
@@ -353,8 +404,10 @@ export default function CloudHomeSaveStatus({
         type={requestOutcome === "failed" ? undefined : "secondary"}
         style={requestOutcome === "failed" ? warningStyle : lineStyle}
       >
-        {requestOutcome === "failed" && status.error
-          ? "Save /home now failed (the error is above)"
+        {requestOutcome === "failed" && (status.save_held || status.error)
+          ? status.save_held
+            ? "Save /home now failed: saving is paused (see above)"
+            : "Save /home now failed (the error is above)"
           : saveRequestText(requestOutcome, status)}
       </Text>,
     );

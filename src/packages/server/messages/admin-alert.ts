@@ -20,6 +20,7 @@ is broken.
 import { getLogger } from "@cocalc/backend/logger";
 import { db } from "@cocalc/database";
 import getAdmins from "@cocalc/server/accounts/admins";
+import type { PoolClient } from "@cocalc/database/pool";
 import send from "./send";
 
 const logger = getLogger("server:messages:admin");
@@ -58,6 +59,7 @@ export default async function adminAlert({
   dedupMinutes = 60 * 4,
   dedupBySubject,
   to_ids,
+  client,
 }: {
   subject: string;
   body?: any;
@@ -71,6 +73,10 @@ export default async function adminAlert({
   // If not given, send to all admins. This is useful for alert categories
   // where individual admins can opt out.
   to_ids?: string[];
+  // Store the message (and its account notices) in this client's open
+  // transaction (see send's `client`); then call afterMessageCommitted(id)
+  // after the commit.
+  client?: PoolClient;
 }): Promise<number | undefined> {
   const stack = stackTrace
     ? "\n\n---\n" + "```js\n" + getStackTrace() + "\n```\n"
@@ -88,6 +94,7 @@ export default async function adminAlert({
       to_ids: targets,
       dedupMinutes,
       dedupBySubject,
+      client,
     });
   } catch (err) {
     if (errorOnFail) {
