@@ -246,20 +246,61 @@ export type AccountDeletionState = {
   deleted_at?: string | null;
 };
 
-/** Accounts deleted at or after this time have their compute volumes
- * deleted by the sweep too, on every bay, without the site setting: since
- * then account deletion deletes them (on its own bay, in its transaction;
- * on other bays, by their sweep). Accounts deleted before it (the backlog)
- * only with the setting compute_vm_sweep_deleted_account_volumes. */
+/** The earliest possible cutoff: when account deletion started deleting
+ * the account's compute volumes. */
 export const ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE = new Date(
   "2026-12-19T00:00:00Z",
 );
 
-function deletedSinceCutoff(deleted_at: Date | string | null | undefined) {
+/** Where this bay's database records when this code first ran here. */
+export const COMPUTE_VOLUME_SWEEP_FIRST_RUN_SETTING =
+  "compute_volume_account_sweep_first_run";
+
+let cutoffCache: Date | undefined;
+
+export function resetComputeVolumeSweepCutoffForTests(): void {
+  cutoffCache = undefined;
+}
+
+/** Accounts deleted at or after the cutoff have their compute volumes
+ * deleted by the sweep too, on every bay, without the site setting (since
+ * then, account deletion deletes them: on its own bay in its transaction,
+ * on other bays by their sweep). Accounts deleted before it (the backlog)
+ * only with the setting compute_vm_sweep_deleted_account_volumes. The
+ * cutoff is the later of the constant and the first time this code ran on
+ * this bay (stored once in its database), so a deployment that upgrades
+ * later never sweeps its interim deletions without its operator's choice. */
+export async function computeVolumeSweepCutoff(): Promise<Date> {
+  if (cutoffCache) return cutoffCache;
+  await getPool().query(
+    `INSERT INTO server_settings (name, value) VALUES ($1, $2)
+     ON CONFLICT (name) DO NOTHING`,
+    [COMPUTE_VOLUME_SWEEP_FIRST_RUN_SETTING, new Date().toISOString()],
+  );
+  const { rows } = await getPool().query<{ value: string }>(
+    "SELECT value FROM server_settings WHERE name=$1",
+    [COMPUTE_VOLUME_SWEEP_FIRST_RUN_SETTING],
+  );
+  const firstRun = Date.parse(rows[0]?.value ?? "");
+  if (!Number.isFinite(firstRun)) {
+    // (never sweeps more than the backlog would; no cache: retried)
+    return new Date(8.64e15);
+  }
+  cutoffCache = new Date(
+    Math.max(
+      firstRun,
+      ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE.valueOf(),
+    ),
+  );
+  return cutoffCache;
+}
+
+function deletedSinceCutoff(
+  deleted_at: Date | string | null | undefined,
+  cutoff: Date,
+) {
   return (
-    deleted_at != null &&
-    new Date(deleted_at).valueOf() >=
-      ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE.valueOf()
+    deleted_at != null && new Date(deleted_at).valueOf() >= cutoff.valueOf()
   );
 }
 
@@ -352,6 +393,7 @@ const ownersSql = (
  * which asks that account's home bay, since the shred can't be undone. */
 async function locallyDeletedOwners(
   backlogVolumes: boolean,
+  cutoff: Date,
 ): Promise<{ account_id: string; deleted_at: Date | null }[]> {
   // (an owner with only compute volumes counts only if their deletion is
   //  to be done: deleted since the cutoff, or the backlog is enabled)
@@ -370,12 +412,7 @@ async function locallyDeletedOwners(
         AND ($2::boolean IS NOT TRUE
              OR COALESCE(NULLIF(BTRIM(a.home_bay_id), ''), $1) = $1)
       ORDER BY 1 LIMIT 1000`,
-    [
-      getConfiguredBayId(),
-      isMultiBayCluster(),
-      backlogVolumes,
-      ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE,
-    ],
+    [getConfiguredBayId(), isMultiBayCluster(), backlogVolumes, cutoff],
   );
   return rows;
 }
@@ -533,7 +570,7 @@ async function remoteAccountDeleted(
 }
 
 /** Whether the sweep also deletes the compute volumes of deleted accounts
- * deleted BEFORE ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE (the
+ * deleted before the cutoff (computeVolumeSweepCutoff: the
  * backlog): the site setting compute_vm_sweep_deleted_account_volumes,
  * default off; until then it only counts them
  * (countKeptComputeVolumesOfDeletedAccounts). Accounts deleted since are
@@ -580,7 +617,7 @@ async function countDeletedAccountsVolumes(v2: boolean): Promise<number> {
       WHERE a.deleted IS TRUE
         ${v2 ? "AND (a.deleted_at IS NULL OR a.deleted_at < $2::timestamptz)" : ""}`,
     v2
-      ? [getConfiguredBayId(), ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE]
+      ? [getConfiguredBayId(), await computeVolumeSweepCutoff()]
       : [getConfiguredBayId()],
   );
   return rows[0]?.n ?? 0;
@@ -622,7 +659,8 @@ export async function sweepDeletedAccountCompute(
       });
     }
   }
-  const deleted = await locallyDeletedOwners(withComputeVolumes);
+  const cutoff = await computeVolumeSweepCutoff();
+  const deleted = await locallyDeletedOwners(withComputeVolumes, cutoff);
   // what is due anyway needn't be remembered (bounded memory)
   for (const [account_id, at] of nextRemoteCheck) {
     if (at <= now) nextRemoteCheck.delete(account_id);
@@ -657,7 +695,7 @@ export async function sweepDeletedAccountCompute(
       const { volumes, vms, computeVolumes } =
         await deleteComputeOfDeletedAccount(
           account_id,
-          withComputeVolumes || deletedSinceCutoff(deleted_at),
+          withComputeVolumes || deletedSinceCutoff(deleted_at, cutoff),
         );
       if (volumes || vms || computeVolumes) {
         logger.info("deleted account's compute resources on this bay deleted", {

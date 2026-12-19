@@ -121,6 +121,7 @@ export async function deliverComputeResourceNotices(): Promise<void> {
         phase,
         ...stopNoticeReason({ ...row, course_ended: !!row.course_ended }),
         ...(row.cloud_home ? { cloud_home: true } : {}),
+        ...(row.course_payer ? { course: true } : {}),
         observed_at: (phase === "completed"
           ? row.completed_at!
           : row.created_at

@@ -34,6 +34,9 @@ export interface ComputeResourceNotice {
   /** "payer": the copy for a course VM's payer (the instructor), not its
    * owner (a student): its own text */
   audience?: "payer";
+  /** a course VM (its course funding pays): the owner (a student) can't
+   * change its deadline themselves */
+  course?: boolean;
 }
 
 export const COMPUTE_RESOURCE_NOTICE_REASONS = [

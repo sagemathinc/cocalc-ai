@@ -12,7 +12,7 @@ import { fundingId } from "@cocalc/util/compute-funding";
 export function systemStopText(
   notice: Pick<
     ComputeResourceNotice,
-    "reason" | "cloud_home" | "phase" | "audience"
+    "reason" | "cloud_home" | "phase" | "audience" | "course"
   >,
 ): string {
   const done = notice.phase !== "requested";
@@ -46,7 +46,9 @@ export function systemStopText(
   }
   switch (notice.reason) {
     case "lease_expired":
-      return `Its deletion deadline passed, so ${how}. ${kept} To use it again, extend or remove the deadline, then start it. `;
+      return notice.course
+        ? `Its deletion deadline passed, so ${how}. It is kept, not deleted. To use it again, ask your instructor (who pays for the course) or CoCalc support to extend the deadline, then start it. `
+        : `Its deletion deadline passed, so ${how}. ${kept} To use it again, extend or remove the deadline, then start it. `;
     case "billing_unpaid":
       return `There isn't enough credit to keep it running, so ${how}. ${kept} Add credit, then start it. `;
     case "lease_expired_stop_failed":
@@ -75,6 +77,7 @@ export async function receiveComputeResourceNotice(
     notice.resource_name.length > 200 ||
     !Number.isFinite(Date.parse(notice.observed_at)) ||
     (notice.cloud_home != null && typeof notice.cloud_home !== "boolean") ||
+    (notice.course != null && typeof notice.course !== "boolean") ||
     // the payer's copy: only of a VM stop CoCalc made, with its reason
     (notice.audience != null &&
       (notice.audience !== "payer" ||

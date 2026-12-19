@@ -8,6 +8,7 @@ import getPool from "@cocalc/database/pool";
 import { after, before } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import {
+  COURSE_VM_RECOVERY_REFUSAL,
   recoverCourseVmDeadline,
   RECOVER_COURSE_VM_DEADLINE_ACTION,
 } from "./course-vm-recovery";
@@ -114,15 +115,19 @@ it("the course's payer gives a stopped course VM a new deadline within the cours
     stopAt.valueOf(),
   );
   expect(await events(vm)).toHaveLength(1);
-  // a shorter deadline within the funding is kept as asked
-  const until = new Date(Date.now() + 5 * hour);
-  const shorter = await recoverCourseVmDeadline({
-    account_id: payer,
-    vm_id: vm,
-    until,
-    idempotency_key: randomUUID(),
-  });
-  expect(new Date(shorter.expires_at!).valueOf()).toBe(until.valueOf());
+  // recovery only extends: a deadline below the current one is refused,
+  // and nothing changes
+  const current = (await row(vm)).expires_at;
+  await expect(
+    recoverCourseVmDeadline({
+      account_id: payer,
+      vm_id: vm,
+      until: new Date(new Date(current).valueOf() - hour),
+      idempotency_key: randomUUID(),
+    }),
+  ).rejects.toThrow(/only extends/);
+  expect((await row(vm)).expires_at).toEqual(current);
+  expect(await events(vm)).toHaveLength(1);
 });
 
 it("an admin (support) can do it, audited as the admin", async () => {
@@ -140,20 +145,21 @@ it("an admin (support) can do it, audited as the admin", async () => {
   ]);
 });
 
-it("the student, an unrelated account and an agent are refused, with nothing changed", async () => {
+it("the student owner, another student, a co-instructor who isn't the payer and an agent are refused, with nothing changed", async () => {
   const student = await account();
   const payer = await account();
-  const other = await account();
+  const otherStudent = await account();
+  const coInstructor = await account();
   const vm = await courseVm({ student, payer });
   const before = await row(vm);
-  for (const account_id of [student, other]) {
-    await expect(
-      recoverCourseVmDeadline({
-        account_id,
-        vm_id: vm,
-        idempotency_key: randomUUID(),
-      }),
-    ).rejects.toThrow(/not found/);
+  for (const account_id of [student, otherStudent, coInstructor]) {
+    const err = await recoverCourseVmDeadline({
+      account_id,
+      vm_id: vm,
+      idempotency_key: randomUUID(),
+    }).catch((e) => e);
+    // the one refusal: nothing about the VM, its owner or its bay
+    expect(err.message).toBe(COURSE_VM_RECOVERY_REFUSAL);
   }
   await expect(
     recoverCourseVmDeadline({
@@ -167,6 +173,27 @@ it("the student, an unrelated account and an agent are refused, with nothing cha
   expect(after.expires_at).toEqual(before.expires_at);
   expect(after.metadata.system_end).toEqual(before.metadata.system_end);
   expect(await events(vm)).toEqual([]);
+});
+
+it("a VM on another bay, or none: the same refusal, nothing changed", async () => {
+  const student = await account();
+  const payer = await account();
+  const elsewhere = await courseVm({ student, payer });
+  await getPool().query(
+    "UPDATE compute_vms SET owning_bay_id='another-bay' WHERE id=$1",
+    [elsewhere],
+  );
+  const before = await row(elsewhere);
+  for (const vm_id of [elsewhere, randomUUID()]) {
+    const err = await recoverCourseVmDeadline({
+      account_id: payer,
+      vm_id,
+      idempotency_key: randomUUID(),
+    }).catch((e) => e);
+    expect(err.message).toBe(COURSE_VM_RECOVERY_REFUSAL);
+  }
+  expect((await row(elsewhere)).expires_at).toEqual(before.expires_at);
+  expect(await events(elsewhere)).toEqual([]);
 });
 
 it("refused for a VM that isn't stopped, or whose course funding ended", async () => {

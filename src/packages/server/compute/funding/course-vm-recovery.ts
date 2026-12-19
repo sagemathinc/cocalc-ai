@@ -5,7 +5,8 @@
 
 // Recovering a course VM whose deletion deadline passed (stop first, never
 // delete first: CoCalc stopped it and kept it). Its deadline can be moved,
-// on the VM's owning bay, by the course's payer (the instructor named in the
+// on the VM's owning bay only (a call on another bay is refused like an
+// unknown VM; cross-bay routing is a follow-up), by the course's payer (the instructor named in the
 // VM's funding binding, never a value the caller sends) or by an admin
 // (support), never by the student who owns it nor by an agent: extending it
 // spends the course's money. The new deadline is bounded by the course
@@ -21,6 +22,12 @@ import { isReservedSystemKey } from "@cocalc/server/compute/system-keys";
 import type { ComputeVmRow } from "@cocalc/server/compute/types";
 
 export const RECOVER_COURSE_VM_DEADLINE_ACTION = "recover_course_deadline";
+
+/** The one refusal for a VM that isn't on this bay, doesn't exist, isn't a
+ * course VM or that the caller may not recover: it reveals neither that the
+ * VM exists, nor whose it is, nor where. */
+export const COURSE_VM_RECOVERY_REFUSAL =
+  "VM not found here. If you pay for this course VM, contact support.";
 
 function refuse(message: string, code: number): never {
   throw Object.assign(new Error(message), { code });
@@ -55,13 +62,13 @@ export async function recoverCourseVmDeadline(opts: {
     );
     const vm = rows[0];
     if (!vm || vm.deleted_at || vm.desired_state === "deleted") {
-      refuse("VM not found", 404);
+      refuse(COURSE_VM_RECOVERY_REFUSAL, 404);
     }
     const binding = vm.metadata?.billing?.course_funding?.binding;
     const payer = binding?.payer_account_id;
     // only the course's payer or an admin; anyone else learns nothing more
     if (!binding || !payer || (opts.account_id !== payer && !admin)) {
-      refuse("VM not found", 404);
+      refuse(COURSE_VM_RECOVERY_REFUSAL, 404);
     }
     const replay = await client.query(
       `SELECT 1 FROM compute_resource_events
@@ -89,6 +96,13 @@ export async function recoverCourseVmDeadline(opts: {
         : new Date(Math.min(new Date(opts.until).valueOf(), stopAt.valueOf()));
     if (!(until.valueOf() > Date.now())) {
       refuse("the new deadline must be in the future", 400);
+    }
+    // recovery only extends: never below the deadline already set
+    if (vm.expires_at && until.valueOf() <= new Date(vm.expires_at).valueOf()) {
+      refuse(
+        "the new deadline must be later than the current one (recovery only extends it)",
+        400,
+      );
     }
     // the deadline, the "lease expired" error and why CoCalc ended the VM,
     // in one statement

@@ -4643,6 +4643,54 @@ export async function deleteVm(opts: Parameters<typeof deleteVmLocal>[0]) {
     (await routeComputeOwnerMutation("deleteVm", opts)) ?? deleteVmLocal(opts)
   );
 }
+/** A course VM whose deletion deadline passed (CoCalc stopped and kept
+ * it): its course payer, or an admin, gives it a new deadline within the
+ * course funding. On the VM's owning bay only (cross-bay routing is a
+ * follow-up); agents are refused. Returns only the VM id and its new
+ * deadline (the caller isn't the VM's owner). */
+export async function recoverCourseVmDeadline(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  agent_auth?: ComputeAgentAuth;
+  id: string;
+  /** ISO time; omitted or null: the course funding's end */
+  until?: string | null;
+  idempotency_key: string;
+}): Promise<{ id: string; expires_at: string | null }> {
+  // (refused before anything is read or changed)
+  if (opts.agent_auth) {
+    throw Object.assign(
+      new Error("an agent cannot change a course VM's deletion deadline"),
+      { code: 403 },
+    );
+  }
+  normalizeIdempotencyKey(opts.idempotency_key);
+  const accountId = requireAccount(opts.account_id);
+  if (!isValidUUID(opts.id)) throw new Error("invalid VM id");
+  const until = opts.until == null ? null : new Date(`${opts.until}`);
+  if (until && !Number.isFinite(until.valueOf())) {
+    throw new Error("until must be a time");
+  }
+  await requireComputeOwnerFreshAuth({
+    account_id: accountId,
+    browser_id: opts.browser_id,
+    session_hash: opts.session_hash,
+  });
+  const { recoverCourseVmDeadline: recover } =
+    await import("@cocalc/server/compute/funding/course-vm-recovery");
+  const vm = await recover({
+    account_id: accountId,
+    vm_id: opts.id,
+    until,
+    idempotency_key: opts.idempotency_key,
+  });
+  return {
+    id: vm.id,
+    expires_at: vm.expires_at ? new Date(vm.expires_at).toISOString() : null,
+  };
+}
+
 export async function setVmTtl(opts: Parameters<typeof setVmTtlLocal>[0]) {
   return (
     (await routeComputeOwnerMutation("setVmTtl", opts)) ?? setVmTtlLocal(opts)

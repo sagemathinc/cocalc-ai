@@ -40,6 +40,9 @@ jest.mock("@cocalc/server/cluster-config", () => ({
 
 import {
   ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE,
+  COMPUTE_VOLUME_SWEEP_FIRST_RUN_SETTING,
+  computeVolumeSweepCutoff,
+  resetComputeVolumeSweepCutoffForTests,
   countKeptComputeVolumesOfDeletedAccounts,
   countLegacyComputeVolumesOfDeletedAccounts,
   requestAccountVmDeletion,
@@ -76,6 +79,8 @@ describePostgres(
       await pool.query(`
       CREATE TABLE accounts(account_id uuid PRIMARY KEY, deleted boolean,
         home_bay_id text, deleted_at timestamp);
+      CREATE TABLE server_settings(name text PRIMARY KEY, value text,
+        readonly boolean);
       CREATE TABLE compute_cloud_volumes(
         id uuid PRIMARY KEY, vm_id uuid, owner_account_id uuid,
         owning_bay_id varchar(64), role varchar(16), bucket text, region varchar(16),
@@ -110,6 +115,16 @@ describePostgres(
     beforeEach(async () => {
       mockMulti = false;
       resetDeletedAccountSweepForTests();
+      resetComputeVolumeSweepCutoffForTests();
+      // this code first ran here at the constant cutoff
+      await pool.query(
+        `INSERT INTO server_settings(name, value) VALUES ($1, $2)
+         ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value`,
+        [
+          COMPUTE_VOLUME_SWEEP_FIRST_RUN_SETTING,
+          ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE.toISOString(),
+        ],
+      );
       await pool.query(`DELETE FROM accounts; DELETE FROM compute_cloud_volumes;
       DELETE FROM compute_volumes;
       DELETE FROM compute_vms; DELETE FROM compute_resource_events;
@@ -630,6 +645,50 @@ describePostgres(
       expect(await work(unknownVolume)).toEqual([]);
     });
 
+    test("the cutoff is the later of the constant and the first run on this bay (stored once): a deployment that upgrades later keeps its interim deletions as backlog", async () => {
+      // a deployment where this code first ran 3 days after the constant
+      const firstRun = new Date(
+        ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE.valueOf() +
+          3 * 86400_000,
+      );
+      await pool.query("UPDATE server_settings SET value=$2 WHERE name=$1", [
+        COMPUTE_VOLUME_SWEEP_FIRST_RUN_SETTING,
+        firstRun.toISOString(),
+      ]);
+      resetComputeVolumeSweepCutoffForTests();
+      expect((await computeVolumeSweepCutoff()).valueOf()).toBe(
+        firstRun.valueOf(),
+      );
+      // deleted between the constant and this deployment's first run
+      const interim = await account({
+        deleted: true,
+        deleted_at: new Date(firstRun.valueOf() - 86400_000),
+      });
+      const interimVolume = await computeVolume(interim);
+      const fresh = await account({
+        deleted: true,
+        deleted_at: new Date(firstRun.valueOf() + 1000),
+      });
+      const freshVolume = await computeVolume(fresh);
+      expect(
+        await sweepDeletedAccountCompute(undefined, { computeVolumes: false }),
+      ).toEqual([fresh]);
+      expect(await work(interimVolume)).toEqual([]);
+      expect(await work(freshVolume)).toHaveLength(1);
+      // no row yet: the first call stores now, once
+      await pool.query("DELETE FROM server_settings WHERE name=$1", [
+        COMPUTE_VOLUME_SWEEP_FIRST_RUN_SETTING,
+      ]);
+      resetComputeVolumeSweepCutoffForTests();
+      const before = Date.now();
+      const stored = await computeVolumeSweepCutoff();
+      expect(stored.valueOf()).toBeGreaterThanOrEqual(before - 1000);
+      resetComputeVolumeSweepCutoffForTests();
+      expect((await computeVolumeSweepCutoff()).valueOf()).toBe(
+        stored.valueOf(),
+      );
+    });
+
     test("the sweep finds an account that has only compute volumes", async () => {
       const gone = await account({ deleted: true });
       const only = await computeVolume(gone);
@@ -826,6 +885,16 @@ describePostgres(
       // (single bay: this bay's row is the only one, and is believed)
       mockMulti = false;
       resetDeletedAccountSweepForTests();
+      resetComputeVolumeSweepCutoffForTests();
+      // this code first ran here at the constant cutoff
+      await pool.query(
+        `INSERT INTO server_settings(name, value) VALUES ($1, $2)
+         ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value`,
+        [
+          COMPUTE_VOLUME_SWEEP_FIRST_RUN_SETTING,
+          ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE.toISOString(),
+        ],
+      );
       expect(await sweepDeletedAccountCompute(deps)).toEqual(
         expect.arrayContaining([live, unavailable]),
       );

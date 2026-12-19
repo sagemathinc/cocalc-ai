@@ -561,7 +561,9 @@ directory or use your own backup solution (e.g., Backblaze).
   charged to the course only up to the course's storage deadline: after it,
   the instructor is no longer charged, and for now CoCalc keeps the disk at
   its own cost. To use it again:
-  - deadline passed: extend or clear the deadline, then start it;
+  - deadline passed: extend or clear the deadline, then start it. For a
+    course VM, the instructor who pays for the course or CoCalc support
+    extends it (within the course funding); ask them;
   - credit ran low: add credit, then start it;
   - course funding ended: the instructor renews the course funding, or you
     switch the VM to your own payment (an approved personal takeover), then

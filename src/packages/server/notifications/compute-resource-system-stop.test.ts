@@ -95,3 +95,11 @@ it("the payer's copy of a stop CoCalc gave up on says the course funding may sti
     }),
   ).toContain("billed to the course funding until it is stopped");
 });
+
+it("a course VM's deadline passed: the student is told to ask the instructor or support (they can't change it)", () => {
+  const text = systemStopText({ reason: "lease_expired", course: true });
+  expect(text).toContain(
+    "ask your instructor (who pays for the course) or CoCalc support",
+  );
+  expect(text).not.toContain("extend or remove the deadline");
+});
