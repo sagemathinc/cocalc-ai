@@ -252,47 +252,17 @@ export const ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE = new Date(
   "2026-12-19T00:00:00Z",
 );
 
-/** Where this bay's database records when this code first ran here. */
-export const COMPUTE_VOLUME_SWEEP_FIRST_RUN_SETTING =
-  "compute_volume_account_sweep_first_run";
-
-let cutoffCache: Date | undefined;
-
-export function resetComputeVolumeSweepCutoffForTests(): void {
-  cutoffCache = undefined;
-}
-
 /** Accounts deleted at or after the cutoff have their compute volumes
  * deleted by the sweep too, on every bay, without the site setting (since
  * then, account deletion deletes them: on its own bay in its transaction,
  * on other bays by their sweep). Accounts deleted before it (the backlog)
- * only with the setting compute_vm_sweep_deleted_account_volumes. The
- * cutoff is the later of the constant and the first time this code ran on
- * this bay (stored once in its database), so a deployment that upgrades
- * later never sweeps its interim deletions without its operator's choice. */
+ * only with the setting compute_vm_sweep_deleted_account_volumes. One
+ * fixed time for the whole deployment (not per bay: a staggered upgrade of
+ * bays must not skip a fresh deletion on another bay); a deployment that
+ * upgrades later sweeps the deletions made since then on its first run
+ * (see the PR's deploy notes). */
 export async function computeVolumeSweepCutoff(): Promise<Date> {
-  if (cutoffCache) return cutoffCache;
-  await getPool().query(
-    `INSERT INTO server_settings (name, value) VALUES ($1, $2)
-     ON CONFLICT (name) DO NOTHING`,
-    [COMPUTE_VOLUME_SWEEP_FIRST_RUN_SETTING, new Date().toISOString()],
-  );
-  const { rows } = await getPool().query<{ value: string }>(
-    "SELECT value FROM server_settings WHERE name=$1",
-    [COMPUTE_VOLUME_SWEEP_FIRST_RUN_SETTING],
-  );
-  const firstRun = Date.parse(rows[0]?.value ?? "");
-  if (!Number.isFinite(firstRun)) {
-    // (never sweeps more than the backlog would; no cache: retried)
-    return new Date(8.64e15);
-  }
-  cutoffCache = new Date(
-    Math.max(
-      firstRun,
-      ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE.valueOf(),
-    ),
-  );
-  return cutoffCache;
+  return ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE;
 }
 
 function deletedSinceCutoff(

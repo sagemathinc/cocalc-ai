@@ -23,6 +23,7 @@ import * as vmFunding from "./vm-funding";
 import { courseVmBinding, meterCourseVm, payerApi } from "./vm-funding";
 import { settleComputeVmFundingLocal } from "./vm-settlement";
 import { prepareCourseVmRestart } from "./vm-restart";
+import { recoverCourseVmDeadline } from "./course-vm-recovery";
 import { restartClock } from "./restart-clock";
 import * as exposure from "./exposure";
 import { fundingResourceFixtures } from "./__tests__/resource-fixtures";
@@ -117,12 +118,19 @@ async function stoppedCourseVm() {
     pricing_snapshot: { provider: "nebius" },
     requested_until: new Date(Date.now() + 25 * 60_000).toISOString(),
   });
-  await checkComputeVmFundingLocal({ account_id: payer, binding, dispatch: true });
+  await checkComputeVmFundingLocal({
+    account_id: payer,
+    binding,
+    dispatch: true,
+  });
   await getPool().query(
     "UPDATE compute_funding_reservations SET dispatched_at=NOW()-interval '1 minute' WHERE id=$1",
     [binding.reservation_id],
   );
-  const rate = { hourly_cost_usd: "6", pricing_snapshot: { provider: "nebius" } };
+  const rate = {
+    hourly_cost_usd: "6",
+    pricing_snapshot: { provider: "nebius" },
+  };
   await getPool().query(
     `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,funding_mode,state,desired_state,stop_generation,boot_disk_id,provider,instance_generation,metadata,effective_pricing_model,desired_pricing_model)
     VALUES ($1,$2,$3,'restart-test',$1::uuid::text || '.example',2,'account-prepaid','ready','running',1,'retained-disk','nebius',1,$4,'spot','spot')`,
@@ -250,6 +258,43 @@ async function stubPayer(
   return real;
 }
 
+it("a course VM whose deadline passed can't restart; its payer recovers it within the course funding, then it restarts", async () => {
+  const f = await stoppedCourseVm();
+  // CoCalc stopped it when its deletion deadline passed
+  await getPool().query(
+    `UPDATE compute_vms SET expires_at=NOW() - interval '1 hour', error='lease expired',
+       metadata=jsonb_set(metadata, '{system_end}', '{"reason":"lease_expired"}')
+      WHERE id=$1`,
+    [f.vmId],
+  );
+  await expect(
+    prepareCourseVmRestart(
+      (await getComputeVmById(f.vmId))!,
+      randomUUID(),
+      null,
+    ),
+  ).rejects.toThrow();
+  const until = new Date(Date.now() + 2 * 3600_000);
+  const recovered = await recoverCourseVmDeadline({
+    account_id: f.payer,
+    vm_id: f.vmId,
+    until,
+    idempotency_key: randomUUID(),
+  });
+  expect(new Date(recovered.expires_at!).valueOf()).toBe(until.valueOf());
+  expect(recovered.metadata.system_end).toBeUndefined();
+  // the restart reserves within it, with its usual admission
+  const prepared = await prepareCourseVmRestart(
+    (await getComputeVmById(f.vmId))!,
+    randomUUID(),
+    null,
+  );
+  expect(prepared!.binding.resource_generation).toBe(2);
+  expect(new Date(prepared!.binding.stop_at).valueOf()).toBeGreaterThan(
+    Date.now(),
+  );
+});
+
 it("replaces a stale pending restart from another key that never reserved", async () => {
   const f = await stoppedCourseVm();
   const old = restartRequest(f, new Date(Date.now() - 2 * 3600_000));
@@ -283,14 +328,18 @@ it("lets the same key retry after its authorization expired, releasing the old r
   const oldBinding = await reserveComputeVmFundingLocal(old);
   await expire(oldBinding);
   const before = await reservedTotals(f);
-  const authorized = Number((await reservation(oldBinding.reservation_id)).authorized_usd);
+  const authorized = Number(
+    (await reservation(oldBinding.reservation_id)).authorized_usd,
+  );
   const real = await payerApi(f.payer);
   const order: string[] = [];
   await stubPayer(f.payer, {
     settleComputeVmFunding: async (opts) => {
       const result = await real.settleComputeVmFunding(opts);
       // The confirmation is observed while the VM still holds the old request.
-      order.push(`settle:${(await storedPending(f.vmId)).request.funding_epoch}`);
+      order.push(
+        `settle:${(await storedPending(f.vmId)).request.funding_epoch}`,
+      );
       return result;
     },
     reserveComputeVmFunding: async (opts) => {
@@ -373,7 +422,9 @@ it("refuses an old prepared restart after its replacement, at apply and at dispa
   ).rejects.toThrow("VM service authorization has ended.");
   const vmAfter = (await getComputeVmById(f.vmId))!;
   expect(vmAfter.instance_generation).toBe(1);
-  expect((await reservation(first!.binding.reservation_id)).dispatched_at).toBeNull();
+  expect(
+    (await reservation(first!.binding.reservation_id)).dispatched_at,
+  ).toBeNull();
 });
 
 it("releases only an expired, undispatched, unspent sponsored reservation", async () => {
@@ -464,7 +515,11 @@ it("treats a recent pending restart without a reservation as in flight", async (
   const old = restartRequest(f, new Date(Date.now() + 22 * 60_000));
   await storePending(f.vmId, operation, old);
   await expect(
-    prepareCourseVmRestart((await getComputeVmById(f.vmId))!, randomUUID(), null),
+    prepareCourseVmRestart(
+      (await getComputeVmById(f.vmId))!,
+      randomUUID(),
+      null,
+    ),
   ).rejects.toThrow("Another sponsored restart is pending.");
   expect((await storedPending(f.vmId)).request.funding_epoch).toBe(
     old.funding_epoch,
@@ -489,7 +544,11 @@ it("never treats a failed lookup or a non-time barrier failure as absence", asyn
     },
   });
   await expect(
-    prepareCourseVmRestart((await getComputeVmById(f.vmId))!, randomUUID(), null),
+    prepareCourseVmRestart(
+      (await getComputeVmById(f.vmId))!,
+      randomUUID(),
+      null,
+    ),
   ).rejects.toThrow("payer bay unreachable");
   expect(JSON.stringify(await storedPending(f.vmId))).toBe(stored);
   jest.restoreAllMocks();
@@ -499,7 +558,11 @@ it("never treats a failed lookup or a non-time barrier failure as absence", asyn
     },
   });
   await expect(
-    prepareCourseVmRestart((await getComputeVmById(f.vmId))!, randomUUID(), null),
+    prepareCourseVmRestart(
+      (await getComputeVmById(f.vmId))!,
+      randomUUID(),
+      null,
+    ),
   ).rejects.toThrow("Billing is restricted for this funding account.");
   expect(JSON.stringify(await storedPending(f.vmId))).toBe(stored);
 });
@@ -550,7 +613,11 @@ it("recognises a billing-authority payer's deadline refusal and nothing looser",
     ),
   });
   await expect(
-    prepareCourseVmRestart((await getComputeVmById(f.vmId))!, randomUUID(), null),
+    prepareCourseVmRestart(
+      (await getComputeVmById(f.vmId))!,
+      randomUUID(),
+      null,
+    ),
   ).rejects.toThrow("almost");
   expect(JSON.stringify(await storedPending(f.vmId))).toBe(stored);
   jest.restoreAllMocks();

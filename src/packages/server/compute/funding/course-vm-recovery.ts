@@ -10,7 +10,9 @@
 // VM's funding binding, never a value the caller sends) or by an admin
 // (support), never by the student who owns it nor by an agent: extending it
 // spends the course's money. The new deadline is bounded by the course
-// funding's stop_at, and only a stopped VM is changed. Each change is an
+// funding as it is now (its pool and the student's grant), and only a
+// stopped VM with a deadline is changed (a restart then reserves funding
+// within it, with its usual admission). Each change is an
 // audit event naming the actor; a replay of the same request changes
 // nothing again.
 
@@ -39,7 +41,7 @@ export async function recoverCourseVmDeadline(opts: {
   /** set when the caller is an agent: always refused */
   agent?: boolean;
   vm_id: string;
-  /** the new deadline; omitted or null: the course funding's stop_at */
+  /** the new deadline; omitted or null: the end of the course funding (pool and grant) */
   until?: Date | null;
   idempotency_key: string;
 }): Promise<ComputeVmRow> {
@@ -66,8 +68,15 @@ export async function recoverCourseVmDeadline(opts: {
     }
     const binding = vm.metadata?.billing?.course_funding?.binding;
     const payer = binding?.payer_account_id;
-    // only the course's payer or an admin; anyone else learns nothing more
-    if (!binding || !payer || (opts.account_id !== payer && !admin)) {
+    // a current COURSE binding (personal funding uses the same slot), and
+    // only its payer or an admin; anyone else learns nothing more
+    if (
+      !binding ||
+      binding.source?.kind !== "course" ||
+      !payer ||
+      binding.source?.payer_account_id !== payer ||
+      (opts.account_id !== payer && !admin)
+    ) {
       refuse(COURSE_VM_RECOVERY_REFUSAL, 404);
     }
     const replay = await client.query(
@@ -83,17 +92,52 @@ export async function recoverCourseVmDeadline(opts: {
     if (vm.state !== "stopped" || vm.desired_state !== "stopped") {
       refuse("stop the VM first: only a stopped VM's deadline is changed", 409);
     }
-    const stopAt = new Date(binding.stop_at);
-    if (!(stopAt.valueOf() > Date.now())) {
+    // a VM without a deadline has nothing to extend (setting one would
+    // shorten it)
+    if (!vm.expires_at) {
+      refuse("this VM has no deletion deadline to extend", 409);
+    }
+    // bounded by the course funding as it is NOW (the pool and the
+    // student's grant, both live), not by the old run's stop_at: a restart
+    // then reserves funding within it, with its usual admission and limits
+    const { rows: pools } = await client.query(
+      `SELECT state, starts_at, ends_at FROM compute_funding_pools
+        WHERE id=$1 AND payer_account_id=$2`,
+      [binding.source.pool_id, payer],
+    );
+    const { rows: grants } = await client.query(
+      `SELECT state, starts_at, ends_at, beneficiary_account_id
+         FROM compute_funding_grants WHERE id=$1 AND pool_id=$2`,
+      [binding.source.grant_id, binding.source.pool_id],
+    );
+    const now = Date.now();
+    const live = (source: any) =>
+      !!source &&
+      ["active", "scheduled"].includes(source.state) &&
+      new Date(source.starts_at).valueOf() <= now &&
+      new Date(source.ends_at).valueOf() > now;
+    if (
+      !live(pools[0]) ||
+      !live(grants[0]) ||
+      grants[0].beneficiary_account_id !== vm.owner_account_id
+    ) {
       refuse(
         "the course funding for this VM has ended; renew it before extending the deadline",
         409,
       );
     }
+    const fundingEnd = new Date(
+      Math.min(
+        new Date(pools[0].ends_at).valueOf(),
+        new Date(grants[0].ends_at).valueOf(),
+      ),
+    );
     const until =
       opts.until == null
-        ? stopAt
-        : new Date(Math.min(new Date(opts.until).valueOf(), stopAt.valueOf()));
+        ? fundingEnd
+        : new Date(
+            Math.min(new Date(opts.until).valueOf(), fundingEnd.valueOf()),
+          );
     if (!(until.valueOf() > Date.now())) {
       refuse("the new deadline must be in the future", 400);
     }
@@ -133,7 +177,7 @@ export async function recoverCourseVmDeadline(opts: {
         {
           old_expires_at: vm.expires_at,
           expires_at: until.toISOString(),
-          course_stop_at: stopAt.toISOString(),
+          course_funding_end: fundingEnd.toISOString(),
         },
       ],
     );

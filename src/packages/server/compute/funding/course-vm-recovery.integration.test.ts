@@ -7,6 +7,10 @@ import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { after, before } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { withFundingAccountTransaction } from "./backing";
+import { createCourseFundingPoolInTransaction } from "./pools";
+import { fundingResourceFixtures } from "./__tests__/resource-fixtures";
+import { enableTestSponsorshipRollout } from "./__tests__/rollout-fixture";
 import {
   COURSE_VM_RECOVERY_REFUSAL,
   recoverCourseVmDeadline,
@@ -17,8 +21,32 @@ import {
 // its payer (the instructor) or an admin can give it a new deadline within
 // the course funding; the student, anyone else and agents cannot.
 
-beforeAll(async () => before({ noConat: true }), 60_000);
-afterAll(after);
+jest.mock("@cocalc/server/project-host/admission", () =>
+  require("./__tests__/policy-source").mockPolicySource(),
+);
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: async () => ({ compute_vm_course_funding_enabled: true }),
+}));
+jest.mock("@cocalc/server/bay-directory", () => ({
+  resolveAccountHomeBay: async () => ({
+    home_bay_id: require("@cocalc/server/bay-config").getConfiguredBayId(),
+  }),
+}));
+
+const fixtures = fundingResourceFixtures();
+let stopRollout: (() => void) | undefined;
+beforeAll(async () => {
+  await before({ noConat: true });
+  stopRollout = await enableTestSponsorshipRollout();
+}, 60_000);
+afterAll(async () => {
+  try {
+    await fixtures.cleanup();
+  } finally {
+    stopRollout?.();
+    await after();
+  }
+});
 
 const hour = 3600_000;
 
@@ -31,21 +59,67 @@ async function account(groups: string[] = []) {
   return id;
 }
 
+/** A course funding pool of `payer` with a grant for `student`, ending
+ * `ends_in` from now. */
+async function courseFunding(
+  payer: string,
+  student: string,
+  ends_in = 48 * hour,
+) {
+  fixtures.add(payer, student);
+  await getPool().query(
+    "INSERT INTO purchases (account_id,cost,service,time) VALUES ($1,-100,'credit',NOW())",
+    [payer],
+  );
+  const allocation = await withFundingAccountTransaction(payer, (db) =>
+    createCourseFundingPoolInTransaction(db, {
+      payer_account_id: payer,
+      operation_id: randomUUID(),
+      terms: {
+        course_project_id: randomUUID(),
+        course_instance_id: randomUUID(),
+        currency: "USD",
+        lane: "prepaid",
+        amount_usd: "50",
+        allow_overcommit: false,
+        starts_at: new Date(Date.now() - 1000).toISOString(),
+        ends_at: new Date(Date.now() + ends_in).toISOString(),
+        recipients: [{ beneficiary_account_id: student, amount_usd: "50" }],
+      },
+    }),
+  );
+  return {
+    kind: "course" as const,
+    pool_id: allocation.pool.id,
+    grant_id: allocation.grants[0].id,
+    payer_account_id: payer,
+  };
+}
+
+/** A stopped course VM whose deadline passed; its old run's binding ended
+ * with that deadline (stop_at == expires_at, as a real reservation has). */
 async function courseVm(opts: {
   student: string;
   payer: string;
-  stop_at?: Date;
   state?: string;
+  kind?: "course" | "personal";
+  expires_at?: Date | null;
+  ends_in?: number;
 }) {
   const id = randomUUID();
+  const source =
+    opts.kind === "personal"
+      ? { kind: "personal", payer_account_id: opts.payer }
+      : await courseFunding(opts.payer, opts.student, opts.ends_in);
+  const expired = new Date(Date.now() - hour);
   const metadata = {
     billing: {
       course_funding: {
+        source,
         binding: {
+          source,
           payer_account_id: opts.payer,
-          stop_at: (
-            opts.stop_at ?? new Date(Date.now() + 48 * hour)
-          ).toISOString(),
+          stop_at: expired.toISOString(),
         },
       },
     },
@@ -57,7 +131,7 @@ async function courseVm(opts: {
        desired_state, provider, instance_generation, expires_at, error,
        metadata)
      VALUES ($1,$2,$3,'course-gpu',$6,2,'account-prepaid',
-       $4,$4,'gcp',1,NOW() - interval '1 hour','lease expired',$5)`,
+       $4,$4,'gcp',1,$7,'lease expired',$5)`,
     [
       id,
       opts.student,
@@ -65,9 +139,22 @@ async function courseVm(opts: {
       opts.state ?? "stopped",
       metadata,
       `${id}.example`,
+      opts.expires_at === undefined ? expired : opts.expires_at,
     ],
   );
   return id;
+}
+
+/** The end of the VM's course funding now: its pool's and grant's. */
+async function fundingEnd(vm: string) {
+  const source = (await row(vm)).metadata.billing.course_funding.source;
+  const { rows } = await getPool().query(
+    `SELECT LEAST(p.ends_at, g.ends_at) AS ends_at
+       FROM compute_funding_pools p JOIN compute_funding_grants g ON g.pool_id=p.id
+      WHERE p.id=$1 AND g.id=$2`,
+    [source.pool_id, source.grant_id],
+  );
+  return new Date(rows[0].ends_at);
 }
 
 const row = async (id: string) =>
@@ -84,10 +171,12 @@ const events = async (id: string) =>
 it("the course's payer gives a stopped course VM a new deadline within the course funding, audited; a replay changes nothing", async () => {
   const student = await account();
   const payer = await account();
-  const stopAt = new Date(Date.now() + 48 * hour);
-  const vm = await courseVm({ student, payer, stop_at: stopAt });
+  const vm = await courseVm({ student, payer });
+  const stopAt = await fundingEnd(vm);
+  expect(stopAt.valueOf()).toBeGreaterThan(Date.now() + 47 * hour);
   const key = randomUUID();
-  // asked for longer than the course funding: bounded by its stop_at
+  // asked for longer than the course funding: bounded by its end now (the
+  // pool and the student's grant), not by the old run's stop_at
   const recovered = await recoverCourseVmDeadline({
     account_id: payer,
     vm_id: vm,
@@ -207,11 +296,12 @@ it("refused for a VM that isn't stopped, or whose course funding ended", async (
       idempotency_key: randomUUID(),
     }),
   ).rejects.toThrow(/stop the VM first/);
-  const ended = await courseVm({
-    student,
-    payer,
-    stop_at: new Date(Date.now() - hour),
-  });
+  // the course funding ended (the student's grant expired)
+  const ended = await courseVm({ student, payer });
+  await getPool().query(
+    "UPDATE compute_funding_grants SET state='expired' WHERE id=$1",
+    [(await row(ended)).metadata.billing.course_funding.source.grant_id],
+  );
   await expect(
     recoverCourseVmDeadline({
       account_id: payer,
@@ -221,4 +311,36 @@ it("refused for a VM that isn't stopped, or whose course funding ended", async (
   ).rejects.toThrow(/course funding for this VM has ended/);
   expect(await events(running)).toEqual([]);
   expect(await events(ended)).toEqual([]);
+});
+
+it("personal funding in the same metadata slot is not a course VM: the same refusal, nothing changed", async () => {
+  const student = await account();
+  const payer = await account();
+  const vm = await courseVm({ student, payer, kind: "personal" });
+  const before = await row(vm);
+  const err = await recoverCourseVmDeadline({
+    account_id: payer,
+    vm_id: vm,
+    idempotency_key: randomUUID(),
+  }).catch((e) => e);
+  expect(err.message).toBe(COURSE_VM_RECOVERY_REFUSAL);
+  expect((await row(vm)).expires_at).toEqual(before.expires_at);
+  expect(await events(vm)).toEqual([]);
+});
+
+it("a VM without a deadline is refused: setting one would shorten it", async () => {
+  const student = await account();
+  const payer = await account();
+  const vm = await courseVm({ student, payer, expires_at: null });
+  await expect(
+    recoverCourseVmDeadline({
+      account_id: payer,
+      vm_id: vm,
+      idempotency_key: randomUUID(),
+    }),
+  ).rejects.toThrow(/no deletion deadline to extend/);
+  const after = await row(vm);
+  expect(after.expires_at).toBeNull();
+  expect(after.metadata.system_end).toBeDefined();
+  expect(await events(vm)).toEqual([]);
 });

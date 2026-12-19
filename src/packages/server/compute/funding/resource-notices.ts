@@ -46,8 +46,13 @@ export async function deliverComputeResourceNotices(): Promise<void> {
     CASE WHEN w.action='stop' THEN v.stopped_at ELSE COALESCE(v.deleted_at,d.deleted_at) END AS completed_at,
     -- a course VM's stop is "funding ended" only once its funding window
     -- closed (not a payer outage), and its payer (the instructor) is told too
-    (v.metadata#>>'{billing,course_funding,binding,stop_at}')::timestamptz <= w.created_at AS course_ended,
-    v.metadata#>>'{billing,course_funding,binding,payer_account_id}' AS course_payer
+    -- (a COURSE binding: personal funding uses the same slot)
+    CASE WHEN v.metadata#>>'{billing,course_funding,binding,source,kind}'='course'
+      THEN (v.metadata#>>'{billing,course_funding,binding,stop_at}')::timestamptz <= w.created_at
+    END AS course_ended,
+    CASE WHEN v.metadata#>>'{billing,course_funding,binding,source,kind}'='course'
+      THEN v.metadata#>>'{billing,course_funding,binding,payer_account_id}'
+    END AS course_payer
     FROM compute_resource_work w
     LEFT JOIN compute_vms v ON w.resource_kind='vm' AND v.id=w.resource_id
     LEFT JOIN compute_volumes d ON w.resource_kind='volume' AND d.id=w.resource_id
