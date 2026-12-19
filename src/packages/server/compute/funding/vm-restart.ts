@@ -14,7 +14,11 @@ import { toDecimal } from "@cocalc/util/money";
 import type { ComputeVmRow } from "../types";
 import { restartClock } from "./restart-clock";
 import { insertComputeInstance } from "../db";
-import { fundingConflict } from "./vm-reservations";
+import {
+  fundingConflict,
+  VM_FUNDING_MARGIN_MS,
+  VM_FUNDING_RUN_MS,
+} from "./vm-reservations";
 import {
   courseVmBinding,
   payerApi,
@@ -68,6 +72,15 @@ export async function prepareCourseVmRestart(
       stopAt ? stopAt.valueOf() + 5 * 60_000 : Infinity,
     ),
   );
+  // (checked before a pending restart is stored: a too-short request would
+  //  otherwise block a later, longer one as "another restart pending")
+  if (until.valueOf() - Date.now() < VM_FUNDING_RUN_MS + VM_FUNDING_MARGIN_MS) {
+    fundingConflict(
+      `This VM's deletion deadline is too close to restart it: a restart needs at least ${Math.round(
+        (VM_FUNDING_RUN_MS + VM_FUNDING_MARGIN_MS) / 60_000,
+      )} minutes before the deadline. Extend the deadline first.`,
+    );
+  }
   const rate = vm.metadata.billing.running_rates?.[vm.effective_pricing_model];
   const request: ReserveComputeVmFundingRequest = {
     account_id: previous.payer_account_id,

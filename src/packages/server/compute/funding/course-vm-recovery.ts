@@ -19,6 +19,8 @@
 import getPool from "@cocalc/database/pool";
 import { randomUUID } from "node:crypto";
 import isAdmin from "@cocalc/server/accounts/is-admin";
+import { payerFundingIsLocal } from "./vm-funding";
+import { VM_FUNDING_MARGIN_MS, VM_FUNDING_RUN_MS } from "./vm-reservations";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { isReservedSystemKey } from "@cocalc/server/compute/system-keys";
 import type { ComputeVmRow } from "@cocalc/server/compute/types";
@@ -53,8 +55,17 @@ export async function recoverCourseVmDeadline(opts: {
   if (!key || key.length > 200 || isReservedSystemKey(key)) {
     refuse("invalid idempotency_key", 400);
   }
-  // (before the transaction: it may ask the caller's home bay)
+  // (before the transaction: these may ask other bays) the caller's admin
+  // status, and whether the course funding of the VM's payer (read without
+  // a lock here, checked again under it) is held by this bay's database
   const admin = await isAdmin(opts.account_id);
+  const { rows: peek } = await getPool().query(
+    `SELECT metadata#>>'{billing,course_funding,binding,payer_account_id}' AS payer
+       FROM compute_vms WHERE id=$1 AND owning_bay_id=$2`,
+    [opts.vm_id, getConfiguredBayId()],
+  );
+  const peekPayer: string | undefined = peek[0]?.payer ?? undefined;
+  const fundingLocal = peekPayer ? await payerFundingIsLocal(peekPayer) : false;
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
@@ -88,6 +99,15 @@ export async function recoverCourseVmDeadline(opts: {
     if (replay.rows.length) {
       await client.query("COMMIT");
       return vm;
+    }
+    // (only after authorization) the course funding must be held here: the
+    // pool and grant are read from this bay's database, which is only
+    // authoritative when it holds them
+    if (payer !== peekPayer || !fundingLocal) {
+      refuse(
+        "this course's funding is managed on another server of this site, so its VM can't be recovered here yet; contact support",
+        409,
+      );
     }
     if (vm.state !== "stopped" || vm.desired_state !== "stopped") {
       refuse("stop the VM first: only a stopped VM's deadline is changed", 409);
@@ -138,8 +158,16 @@ export async function recoverCourseVmDeadline(opts: {
         : new Date(
             Math.min(new Date(opts.until).valueOf(), fundingEnd.valueOf()),
           );
-    if (!(until.valueOf() > Date.now())) {
-      refuse("the new deadline must be in the future", 400);
+    // long enough to restart (the minimum a restart reserves); say why
+    // when the course funding's end is what limits it
+    const minimum = VM_FUNDING_RUN_MS + VM_FUNDING_MARGIN_MS;
+    if (until.valueOf() - Date.now() < minimum) {
+      refuse(
+        until.valueOf() === fundingEnd.valueOf()
+          ? `the course funding ends at ${fundingEnd.toISOString()}, too soon to restart the VM (a restart needs at least ${minimum / 60_000} minutes); extend the course funding first`
+          : `the new deadline must be at least ${minimum / 60_000} minutes from now, so the VM can restart`,
+        400,
+      );
     }
     // recovery only extends: never below the deadline already set
     if (vm.expires_at && until.valueOf() <= new Date(vm.expires_at).valueOf()) {

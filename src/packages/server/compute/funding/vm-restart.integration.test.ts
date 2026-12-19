@@ -295,6 +295,35 @@ it("a course VM whose deadline passed can't restart; its payer recovers it withi
   );
 });
 
+it("a deadline too close to restart: refused before any pending restart is stored, so a longer one then restarts with a new key", async () => {
+  const f = await stoppedCourseVm();
+  await getPool().query(
+    "UPDATE compute_vms SET expires_at=NOW() + interval '10 minutes' WHERE id=$1",
+    [f.vmId],
+  );
+  await expect(
+    prepareCourseVmRestart(
+      (await getComputeVmById(f.vmId))!,
+      randomUUID(),
+      null,
+    ),
+  ).rejects.toThrow(/too close to restart/);
+  // nothing pending was stored
+  expect(
+    (await getComputeVmById(f.vmId))!.metadata.billing.course_funding.restart,
+  ).toBeUndefined();
+  await getPool().query(
+    "UPDATE compute_vms SET expires_at=NOW() + interval '60 minutes' WHERE id=$1",
+    [f.vmId],
+  );
+  const prepared = await prepareCourseVmRestart(
+    (await getComputeVmById(f.vmId))!,
+    randomUUID(),
+    null,
+  );
+  expect(prepared!.binding.resource_generation).toBe(2);
+});
+
 it("replaces a stale pending restart from another key that never reserved", async () => {
   const f = await stoppedCourseVm();
   const old = restartRequest(f, new Date(Date.now() - 2 * 3600_000));

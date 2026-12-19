@@ -8,6 +8,7 @@ import getPool from "@cocalc/database/pool";
 import { after, before } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { withFundingAccountTransaction } from "./backing";
+import * as vmFunding from "./vm-funding";
 import { createCourseFundingPoolInTransaction } from "./pools";
 import { fundingResourceFixtures } from "./__tests__/resource-fixtures";
 import { enableTestSponsorshipRollout } from "./__tests__/rollout-fixture";
@@ -342,5 +343,62 @@ it("a VM without a deadline is refused: setting one would shorten it", async () 
   const after = await row(vm);
   expect(after.expires_at).toBeNull();
   expect(after.metadata.system_end).toBeDefined();
+  expect(await events(vm)).toEqual([]);
+});
+
+it("a deadline too close to restart is refused with what to do, also when the course funding's end limits it", async () => {
+  const student = await account();
+  const payer = await account();
+  const vm = await courseVm({ student, payer });
+  await expect(
+    recoverCourseVmDeadline({
+      account_id: payer,
+      vm_id: vm,
+      until: new Date(Date.now() + 10 * 60_000),
+      idempotency_key: randomUUID(),
+    }),
+  ).rejects.toThrow(/at least 20 minutes from now/);
+  // the course funding ends in 10 minutes
+  const soon = await courseVm({ student, payer, ends_in: 10 * 60_000 });
+  await expect(
+    recoverCourseVmDeadline({
+      account_id: payer,
+      vm_id: soon,
+      idempotency_key: randomUUID(),
+    }),
+  ).rejects.toThrow(
+    /course funding ends at .* extend the course funding first/,
+  );
+  expect(await events(vm)).toEqual([]);
+  expect(await events(soon)).toEqual([]);
+});
+
+it("course funding held by another bay's authority: refused clearly (after authorization), nothing changed", async () => {
+  const student = await account();
+  const payer = await account();
+  const vm = await courseVm({ student, payer });
+  const before = await row(vm);
+  const spy = jest
+    .spyOn(vmFunding, "payerFundingIsLocal")
+    .mockResolvedValue(false);
+  try {
+    await expect(
+      recoverCourseVmDeadline({
+        account_id: payer,
+        vm_id: vm,
+        idempotency_key: randomUUID(),
+      }),
+    ).rejects.toThrow(/managed on another server of this site/);
+    // an unauthorized caller still gets only the common refusal
+    const err = await recoverCourseVmDeadline({
+      account_id: student,
+      vm_id: vm,
+      idempotency_key: randomUUID(),
+    }).catch((e) => e);
+    expect(err.message).toBe(COURSE_VM_RECOVERY_REFUSAL);
+  } finally {
+    spy.mockRestore();
+  }
+  expect((await row(vm)).expires_at).toEqual(before.expires_at);
   expect(await events(vm)).toEqual([]);
 });

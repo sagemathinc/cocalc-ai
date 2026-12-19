@@ -122,6 +122,13 @@ export async function payerApi(payer: string): Promise<VmFundingInternalApi> {
   });
 }
 
+/** Whether the payer's course funding is held by this bay's own database
+ * (the authority payerApi uses is local). Recovery reads the pool and
+ * grant directly, so it needs that. */
+export async function payerFundingIsLocal(payer: string): Promise<boolean> {
+  return (await payerApi(payer)) === local;
+}
+
 export function normalizeVmFundingSource(
   source: unknown,
 ): CourseVmFundingSource | undefined {
