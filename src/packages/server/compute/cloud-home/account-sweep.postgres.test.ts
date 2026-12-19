@@ -39,6 +39,7 @@ jest.mock("@cocalc/server/cluster-config", () => ({
 }));
 
 import {
+  ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE,
   countKeptComputeVolumesOfDeletedAccounts,
   countLegacyComputeVolumesOfDeletedAccounts,
   requestAccountVmDeletion,
@@ -73,7 +74,7 @@ describePostgres(
       // the columns used here, as in util/db-schema
       await pool.query(`
       CREATE TABLE accounts(account_id uuid PRIMARY KEY, deleted boolean,
-        home_bay_id text);
+        home_bay_id text, deleted_at timestamp);
       CREATE TABLE compute_cloud_volumes(
         id uuid PRIMARY KEY, vm_id uuid, owner_account_id uuid,
         owning_bay_id varchar(64), role varchar(16), bucket text, region varchar(16),
@@ -119,14 +120,25 @@ describePostgres(
       await pool?.end();
     });
 
-    async function account(opts: { deleted?: boolean; home?: string } = {}) {
+    async function account(
+      opts: { deleted?: boolean; home?: string; deleted_at?: Date } = {},
+    ) {
       const id = randomUUID();
       await pool.query(
-        "INSERT INTO accounts(account_id, deleted, home_bay_id) VALUES ($1,$2,$3)",
-        [id, opts.deleted ?? false, opts.home ?? "bay-0"],
+        "INSERT INTO accounts(account_id, deleted, home_bay_id, deleted_at) VALUES ($1,$2,$3,$4)",
+        [
+          id,
+          opts.deleted ?? false,
+          opts.home ?? "bay-0",
+          opts.deleted ? (opts.deleted_at ?? new Date()) : null,
+        ],
       );
       return id;
     }
+    /** deleted before the cutoff (the backlog) */
+    const beforeCutoff = new Date(
+      ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE.valueOf() - 86400_000,
+    );
 
     async function vm(
       owner: string,
@@ -432,8 +444,8 @@ describePostgres(
       ).toBe("ready");
     });
 
-    test("by default (site setting off) the sweep keeps a deleted account's compute volumes and only counts them", async () => {
-      const gone = await account({ deleted: true });
+    test("by default (site setting off) the sweep keeps the compute volumes of an account deleted before the cutoff and only counts them", async () => {
+      const gone = await account({ deleted: true, deleted_at: beforeCutoff });
       const vol = await computeVolume(gone);
       expect(await countKeptComputeVolumesOfDeletedAccounts()).toBe(1);
       // (the site setting is unavailable here: off)
@@ -507,6 +519,64 @@ describePostgres(
       }
       expect(await work(vol)).toHaveLength(1);
       expect(await vmEvents(vol)).toHaveLength(1);
+    });
+
+    test("an account deleted since the cutoff: the sweep deletes its compute volumes even with the setting off (local and homed on another bay)", async () => {
+      // homed here
+      const local = await account({ deleted: true });
+      const localVolume = await computeVolume(local);
+      expect(
+        await sweepDeletedAccountCompute(undefined, { computeVolumes: false }),
+      ).toEqual([local]);
+      expect(await work(localVolume)).toHaveLength(1);
+      expect(await countKeptComputeVolumesOfDeletedAccounts()).toBe(0);
+    });
+
+    test("a volume left on this bay by an account homed (and deleted, since the cutoff) on another bay is deleted by this bay's sweep, setting off", async () => {
+      mockMulti = true;
+      // e.g. created here, then the account moved to bay-1, which deleted it
+      const gone = await account({ home: "bay-1" });
+      const backlog = await account({ home: "bay-1" });
+      const goneVolume = await computeVolume(gone);
+      const backlogVolume = await computeVolume(backlog);
+      const deps: DeletedAccountSweepDeps = {
+        directoryHome: async () => null,
+        bays: async () => ["bay-0", "bay-1"],
+        askBay: async (_bay, id) => ({
+          deleted: true,
+          home_bay_id: "bay-1",
+          deleted_at: (id === gone ? new Date() : beforeCutoff).toISOString(),
+        }),
+      };
+      expect(
+        (
+          await sweepDeletedAccountCompute(deps, { computeVolumes: false })
+        ).sort(),
+      ).toEqual([gone]);
+      expect(await work(goneVolume)).toHaveLength(1);
+      expect(
+        (
+          await pool.query("SELECT metadata FROM compute_volumes WHERE id=$1", [
+            goneVolume,
+          ])
+        ).rows[0].metadata.delete_requested_by,
+      ).toBe("account-delete");
+      // the backlog one (deleted before the cutoff) waits for the setting
+      expect(await work(backlogVolume)).toEqual([]);
+      // an older bay that doesn't say when: treated as the backlog
+      resetDeletedAccountSweepForTests();
+      const unknown = await account({ home: "bay-1" });
+      const unknownVolume = await computeVolume(unknown);
+      expect(
+        await sweepDeletedAccountCompute(
+          {
+            ...deps,
+            askBay: async () => ({ deleted: true, home_bay_id: "bay-1" }),
+          },
+          { computeVolumes: false },
+        ),
+      ).toEqual([]);
+      expect(await work(unknownVolume)).toEqual([]);
     });
 
     test("the sweep finds an account that has only compute volumes", async () => {

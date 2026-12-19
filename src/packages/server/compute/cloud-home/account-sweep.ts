@@ -235,7 +235,26 @@ async function deleteComputeOfDeletedAccount(
 export type AccountDeletionState = {
   deleted: boolean;
   home_bay_id: string | null;
+  /** when the account was deleted, if known */
+  deleted_at?: string | null;
 };
+
+/** Accounts deleted at or after this time have their compute volumes
+ * deleted by the sweep too, on every bay, without the site setting: since
+ * then account deletion deletes them (on its own bay, in its transaction;
+ * on other bays, by their sweep). Accounts deleted before it (the backlog)
+ * only with the setting compute_vm_sweep_deleted_account_volumes. */
+export const ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE = new Date(
+  "2026-12-19T00:00:00Z",
+);
+
+function deletedSinceCutoff(deleted_at: Date | string | null | undefined) {
+  return (
+    deleted_at != null &&
+    new Date(deleted_at).valueOf() >=
+      ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE.valueOf()
+  );
+}
 
 export interface DeletedAccountSweepDeps {
   /** ask `bay_id` what its accounts row says */
@@ -306,8 +325,7 @@ const LIVE_COMPUTE_VOLUMES_SQL = `SELECT owner_account_id FROM compute_volumes
                 AND desired_state <> 'deleted' AND owner_account_id IS NOT NULL
                 AND ${COMPUTE_VOLUME_V2_SQL}`;
 
-/** The owners the sweep looks at; their compute volumes only when the
- * sweep deletes those (see sweepDeletesComputeVolumes). */
+/** The owners the sweep looks at (with their compute volumes, or not). */
 const ownersSql = (
   computeVolumes: boolean,
 ) => `(SELECT owner_account_id FROM compute_cloud_volumes
@@ -326,19 +344,33 @@ const ownersSql = (
  * deleted or not: it goes through the remote check (remoteOwnersAfter),
  * which asks that account's home bay, since the shred can't be undone. */
 async function locallyDeletedOwners(
-  computeVolumes: boolean,
-): Promise<string[]> {
-  const { rows } = await getPool().query<{ account_id: string }>(
-    `SELECT o.owner_account_id AS account_id
-       FROM ${ownersSql(computeVolumes)} o
+  backlogVolumes: boolean,
+): Promise<{ account_id: string; deleted_at: Date | null }[]> {
+  // (an owner with only compute volumes counts only if their deletion is
+  //  to be done: deleted since the cutoff, or the backlog is enabled)
+  const { rows } = await getPool().query<{
+    account_id: string;
+    deleted_at: Date | null;
+  }>(
+    `SELECT o.owner_account_id AS account_id, a.deleted_at
+       FROM (${ownersSql(false)}
+             UNION
+             SELECT cv.owner_account_id FROM (${LIVE_COMPUTE_VOLUMES_SQL}) cv
+               JOIN accounts av ON av.account_id=cv.owner_account_id
+              WHERE $3::boolean OR av.deleted_at >= $4::timestamptz) o
        JOIN accounts a ON a.account_id=o.owner_account_id
       WHERE a.deleted IS TRUE
         AND ($2::boolean IS NOT TRUE
              OR COALESCE(NULLIF(BTRIM(a.home_bay_id), ''), $1) = $1)
       ORDER BY 1 LIMIT 1000`,
-    [getConfiguredBayId(), isMultiBayCluster()],
+    [
+      getConfiguredBayId(),
+      isMultiBayCluster(),
+      backlogVolumes,
+      ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE,
+    ],
   );
-  return rows.map((r) => r.account_id);
+  return rows;
 }
 
 /** (multibay) The next page of owners homed elsewhere or without a row
@@ -348,7 +380,6 @@ async function locallyDeletedOwners(
 async function remoteOwnersAfter(
   after: string,
   limit: number,
-  computeVolumes: boolean,
 ): Promise<{ account_id: string; home_bay_id: string | null }[]> {
   if (!isMultiBayCluster()) return [];
   const bay = getConfiguredBayId();
@@ -360,7 +391,7 @@ async function remoteOwnersAfter(
     `SELECT o.owner_account_id AS account_id,
             (a.account_id IS NOT NULL) AS has_row,
             NULLIF(BTRIM(a.home_bay_id), '') AS home_bay_id
-       FROM ${ownersSql(computeVolumes)} o
+       FROM ${ownersSql(true)} o
        LEFT JOIN accounts a ON a.account_id=o.owner_account_id
       WHERE (a.account_id IS NULL
              OR COALESCE(NULLIF(BTRIM(a.home_bay_id), ''), $1) <> $1)
@@ -383,7 +414,6 @@ async function nextRemoteOwners(
   checksPerSweep: number,
   pageSize: number,
   now: number,
-  computeVolumes: boolean,
 ): Promise<{ account_id: string; home_bay_id: string | null }[]> {
   const start = remoteCursor;
   const picked: { account_id: string; home_bay_id: string | null }[] = [];
@@ -394,7 +424,7 @@ async function nextRemoteOwners(
     picked.length < checksPerSweep &&
     examined < MAX_EXAMINED_PER_SWEEP
   ) {
-    const page = await remoteOwnersAfter(cursor, pageSize, computeVolumes);
+    const page = await remoteOwnersAfter(cursor, pageSize);
     for (const owner of page) {
       // past the start again: every owner was examined once
       if (wrapped && owner.account_id > start) break outer;
@@ -435,7 +465,7 @@ async function remoteAccountDeleted(
   account_id: string,
   localHome: string | null,
   deps: DeletedAccountSweepDeps,
-): Promise<boolean> {
+): Promise<AccountDeletionState | null> {
   const here = getConfiguredBayId();
   const asked = new Set<string>([here]);
   const answers = new Map<string, AccountDeletionState>();
@@ -455,13 +485,13 @@ async function remoteAccountDeleted(
    * "none" if the chain ends at a bay without a row, or loops */
   const follow = async (
     start: string | null,
-  ): Promise<"deleted" | "live" | "none"> => {
+  ): Promise<AccountDeletionState | "none"> => {
     let bay = start;
     for (let hop = 0; hop < MAX_HOPS && bay && !asked.has(bay); hop++) {
       const state = await ask(bay);
       const home = `${state.home_bay_id ?? ""}`.trim() || null;
       if (home == null) return "none";
-      if (home === bay) return state.deleted ? "deleted" : "live";
+      if (home === bay) return state;
       bay = home;
     }
     return "none";
@@ -472,10 +502,10 @@ async function remoteAccountDeleted(
     if (answer === "none") {
       throw Error("the directory's home bay chain ended without a home");
     }
-    return answer === "deleted";
+    return answer.deleted ? answer : null;
   }
   const fromLocal = await follow(localHome);
-  if (fromLocal !== "none") return fromLocal === "deleted";
+  if (fromLocal !== "none") return fromLocal.deleted ? fromLocal : null;
   // every bay, in pages: a claim may be on any of them
   const all = [...new Set(await deps.bays())].filter((b) => !asked.has(b));
   if (all.length > MAX_BAYS) {
@@ -490,15 +520,17 @@ async function remoteAccountDeleted(
   if (claims.length > 1) {
     throw Error("more than one bay claims to be the account's home");
   }
-  return claims.length === 1 && claims[0][1].deleted === true;
+  return claims.length === 1 && claims[0][1].deleted === true
+    ? claims[0][1]
+    : null;
 }
 
 /** Whether the sweep also deletes the compute volumes of deleted accounts
- * (the site setting compute_vm_sweep_deleted_account_volumes, default
- * off). Account deletion itself always deletes the account's compute
- * volumes on its bay, in its own transaction; the sweep would also reach
- * accounts deleted before that, all at once, so it waits for the setting
- * (until then it only counts them: countKeptComputeVolumesOfDeletedAccounts). */
+ * deleted BEFORE ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE (the
+ * backlog): the site setting compute_vm_sweep_deleted_account_volumes,
+ * default off; until then it only counts them
+ * (countKeptComputeVolumesOfDeletedAccounts). Accounts deleted since are
+ * always done, on every bay. */
 async function sweepDeletesComputeVolumes(): Promise<boolean> {
   try {
     const { getServerSettings } =
@@ -529,6 +561,8 @@ export async function countLegacyComputeVolumesOfDeletedAccounts(): Promise<numb
 }
 
 async function countDeletedAccountsVolumes(v2: boolean): Promise<number> {
+  // (managed: only the backlog, accounts deleted before the cutoff; the
+  //  others are deleted by the sweep anyway)
   const { rows } = await getPool().query<{ n: number }>(
     `SELECT count(*)::int AS n
        FROM (SELECT owner_account_id FROM compute_volumes
@@ -536,8 +570,11 @@ async function countDeletedAccountsVolumes(v2: boolean): Promise<number> {
                 AND desired_state <> 'deleted'
                 AND ${v2 ? "" : "NOT"} (${COMPUTE_VOLUME_V2_SQL})) v
        JOIN accounts a ON a.account_id=v.owner_account_id
-      WHERE a.deleted IS TRUE`,
-    [getConfiguredBayId()],
+      WHERE a.deleted IS TRUE
+        ${v2 ? "AND (a.deleted_at IS NULL OR a.deleted_at < $2::timestamptz)" : ""}`,
+    v2
+      ? [getConfiguredBayId(), ACCOUNT_DELETION_DELETES_COMPUTE_VOLUMES_SINCE]
+      : [getConfiguredBayId()],
   );
   return rows[0]?.n ?? 0;
 }
@@ -581,16 +618,17 @@ export async function sweepDeletedAccountCompute(
   for (const [account_id, at] of nextRemoteCheck) {
     if (at <= now) nextRemoteCheck.delete(account_id);
   }
-  const remote = await nextRemoteOwners(
-    checksPerSweep,
-    pageSize,
-    now,
-    withComputeVolumes,
-  );
+  // (owners with compute volumes are always checked: an account deleted
+  //  since the cutoff has them deleted here too)
+  const remote = await nextRemoteOwners(checksPerSweep, pageSize, now);
   for (const { account_id, home_bay_id } of remote) {
     try {
-      if (await remoteAccountDeleted(account_id, home_bay_id, deps)) {
-        deleted.push(account_id);
+      const state = await remoteAccountDeleted(account_id, home_bay_id, deps);
+      if (state) {
+        deleted.push({
+          account_id,
+          deleted_at: state.deleted_at ? new Date(state.deleted_at) : null,
+        });
         nextRemoteCheck.delete(account_id);
       } else {
         nextRemoteCheck.set(account_id, now + REMOTE_ACCOUNT_RECHECK_MS);
@@ -604,10 +642,14 @@ export async function sweepDeletedAccountCompute(
     }
   }
   const done: string[] = [];
-  for (const account_id of deleted) {
+  for (const { account_id, deleted_at } of deleted) {
     try {
+      // its compute volumes: deleted since the cutoff, or the backlog is on
       const { volumes, vms, computeVolumes } =
-        await deleteComputeOfDeletedAccount(account_id, withComputeVolumes);
+        await deleteComputeOfDeletedAccount(
+          account_id,
+          withComputeVolumes || deletedSinceCutoff(deleted_at),
+        );
       if (volumes || vms || computeVolumes) {
         logger.info("deleted account's compute resources on this bay deleted", {
           account_id,

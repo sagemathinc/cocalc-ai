@@ -2244,8 +2244,8 @@ export const EXTRAS: SettingsExtras = {
     subgroup: "Limits",
   },
   compute_vm_sweep_deleted_account_volumes: {
-    name: "Managed Compute VMs: Sweep Deletes Compute Volumes of Deleted Accounts",
-    desc: "Deleting an account always deletes its compute volumes on its own bay. When yes, the periodic per-bay sweep also deletes the compute volumes of every other deleted account it finds (including accounts deleted earlier, all at once). When no, the sweep only counts them in its log.",
+    name: "Managed Compute VMs: Sweep Deletes Compute Volumes of Accounts Deleted Earlier",
+    desc: "Deleting an account deletes its managed compute volumes: on its own bay in the deletion itself, on other bays by their periodic sweep. This setting covers only accounts deleted before Dec 19 2026 (the backlog): when yes, the sweep deletes their compute volumes too, all at once; when no, it only counts them in its log.",
     default: "no",
     to_val: to_bool,
     valid: only_booleans,
