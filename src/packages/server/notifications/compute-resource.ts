@@ -39,7 +39,7 @@ export function systemStopText(
       case "billing_unpaid":
         return `${vm}: there isn't enough credit to keep it running, so ${how}. It is kept, not deleted. Add credit to the course's payment account to let the student use it again. `;
       case "lease_expired_stop_failed":
-        return `${vm} passed its deletion deadline, but CoCalc could not stop it; we're looking into it. No action is needed from you. `;
+        return `${vm} passed its deletion deadline, but CoCalc could not stop it; we're looking into it. It may still be running, and billed to the course funding until it is stopped. No action is needed from you. `;
       default:
         return "";
     }

@@ -39,6 +39,8 @@ import {
   LEASE_EXPIRED_STOP_RETRY_LIMIT,
   revertLegacySystemDeletions,
   revertLegacySystemVolumeDeletions,
+  decideVmDeletion,
+  decideVolumeDeletion,
   finishComputeWork,
   heartbeatComputeWork,
   renewCurrentComputeWorkLease,
@@ -968,18 +970,27 @@ async function alertExpiredStopsGivenUp() {
     try {
       // (marked only once the alert was sent: a failure is retried on the
       //  next pass)
-      await adminAlert({
+      const sent = await adminAlert({
         subject: `Managed VM past its deletion deadline could not be stopped: ${vm.name}`,
         body: `VM ${vm.id} (account ${vm.owner_account_id}) passed its deletion deadline, but ${LEASE_EXPIRED_STOP_RETRY_LIMIT} stops in a row did not stop it (state: ${vm.state}). CoCalc no longer retries; it is not deleted. Check why the stop fails (e.g. a blocked final save of its cloud drive, or the provider), then stop it.`,
         errorOnFail: true,
       });
+      if (sent == null) {
+        // (a site without admins resolves without sending: logged here,
+        //  the owner is still told)
+        logger.warn("give-up alert: no admin to send it to", {
+          vm_id: vm.id,
+        });
+      }
       // and its owner: their last notice said CoCalc is stopping it
       // (one per expiry: its system_end.at)
+      // (and a course VM's payer, with the payer's own text)
       await notifyComputeVmOwner(vm, "lease_expired_stop_failed", {
         edge: vm.expiry_at,
         throwOnFail: true,
+        payer: vm.course_payer,
       });
-      await markExpiredStopGivenUp(vm.id);
+      await markExpiredStopGivenUp(vm.id, vm.expiry_at);
     } catch (err) {
       logger.warn("give-up alert not sent (retried next pass)", {
         vm_id: vm.id,
@@ -3881,11 +3892,20 @@ async function remove(vm: ComputeVmRow) {
   // stop first, never delete first: a deletion the system decided before
   // stop-first becomes a stop here, the one place a VM is removed, so it
   // holds whichever work item gets here (delete, reconcile, start, ...)
-  if ((await revertLegacySystemDeletions({ id: vm.id })).length) {
-    logger.info("legacy system deletion turned into a stop", { vm_id: vm.id });
+  // (decided under the VM's row lock; never on the row this work read)
+  const decided = await decideVmDeletion(vm.id);
+  if (decided.decision !== "delete") {
+    if (decided.reverted) {
+      logger.info("legacy system deletion turned into a stop", {
+        vm_id: vm.id,
+      });
+    }
     const kept = await getComputeVmById(vm.id);
-    return kept ? await reconcile(kept) : undefined;
+    return kept && kept.desired_state !== "deleted" && !kept.deleted_at
+      ? await reconcile(kept)
+      : undefined;
   }
+  vm = decided.row;
   if (
     cloudHomeEnabled(vm) &&
     vm.metadata?.[CLOUD_HOME_ON_DELETE_KEY] === "keep"
@@ -3905,10 +3925,9 @@ async function remove(vm: ComputeVmRow) {
     )
       return;
   }
-  await updateComputeVm(vm.id, {
-    state: "deleting",
-    desired_state: "deleted",
-  });
+  // (only the state: the intent is the row's own, decided above; never
+  //  written back from an older copy)
+  await updateComputeVm(vm.id, { state: "deleting" });
   if (getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete) {
     await stopProviderComputeVm(vm);
     await renewCurrentComputeWorkLease();
@@ -4064,20 +4083,23 @@ async function deleteVolume(volume: ComputeVolumeRow) {
   if (volume.deleted_at)
     return await closeVolumeBilling(await recoverCourseVolumeFunding(volume));
   // stop first, never delete first: only a volume meant to be deleted, and
-  // not one whose deletion the system decided before stop-first (kept)
-  if (volume.desired_state !== "deleted") {
+  // not one whose deletion the system decided before stop-first (kept),
+  // decided under its row lock; it goes on with the current row
+  const decided = await decideVolumeDeletion(volume.id);
+  if (decided.decision !== "delete") {
+    if (decided.reverted) {
+      logger.info("legacy system volume deletion reverted: kept", {
+        volume_id: volume.id,
+      });
+      const kept = await getComputeVolumeById(volume.id);
+      return kept ? await reconcileVolume(kept) : undefined;
+    }
     logger.warn("delete work for a volume not meant to be deleted: ignored", {
       volume_id: volume.id,
     });
     return;
   }
-  if ((await revertLegacySystemVolumeDeletions({ id: volume.id })).length) {
-    logger.info("legacy system volume deletion reverted: kept", {
-      volume_id: volume.id,
-    });
-    const kept = await getComputeVolumeById(volume.id);
-    return kept ? await reconcileVolume(kept) : undefined;
-  }
+  volume = decided.row;
   if (hasCourseVolumeFunding(volume)) {
     volume = await recoverCourseVolumeFunding(volume);
     if (volume.attached_vm_id) {
@@ -4146,6 +4168,18 @@ async function deleteVolume(volume: ComputeVolumeRow) {
       volume = (await updateComputeVolume(volume.id, {
         attachment_state: "detached",
       }))!;
+  }
+  if (volume.attached_vm_id) {
+    // (e.g. an account deletion: its VM is being deleted too and releases
+    //  the volume; retried, not failed)
+    const vm = await getComputeVmById(volume.attached_vm_id);
+    if (vm && !vm.deleted_at && vm.desired_state === "deleted") {
+      throw new RetryableComputeWorkError(
+        "waiting for its VM's deletion to release the volume",
+        new Date(Date.now() + 5 * 60_000),
+        null,
+      );
+    }
   }
   if (volume.attached_vm_id || volume.attachment_state !== "detached") {
     throw new Error("cannot delete an attached or uncertain compute volume");

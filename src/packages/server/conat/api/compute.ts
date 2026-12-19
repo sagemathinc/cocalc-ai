@@ -130,7 +130,7 @@ import {
   addComputeVmSshPublicKey,
   allocateComputeVmPublicHostname,
   appendComputeEvent,
-  clearComputeVmSystemEnd,
+  setComputeVmExpiresAt,
   markComputeVmDeleteRequested,
   computeVmSshPublicKeys,
   enqueueComputeWork,
@@ -3426,8 +3426,8 @@ async function startVmLocal(opts: {
   if (result?.id) {
     await setComputeVmProvisionFailures(result.id, null);
     await clearCloudVolumeRestoreFailure(result.id);
-    // (it was started again: why CoCalc ended it no longer applies)
-    await clearComputeVmSystemEnd(result.id);
+    // (why CoCalc ended it was forgotten by the start itself:
+    //  requestScheduledVmState)
   }
   return result;
 }
@@ -3824,14 +3824,9 @@ async function setVmTtlLocal(opts: {
     require_fresh_auth: true,
   });
 
-  const next = (await updateComputeVm(vm.id, {
-    expires_at: expiresAt,
-    // (the stop for the passed deadline no longer explains the VM's state)
-    ...(vm.error === "lease expired" ? { error: null } : {}),
-  }))!;
-  if (!expiresAt || expiresAt.valueOf() > Date.now()) {
-    await clearComputeVmSystemEnd(vm.id);
-  }
+  // the deadline, and (for one in the future, or none) forgetting why
+  // CoCalc ended the VM, in one statement
+  const next = (await setComputeVmExpiresAt(vm.id, expiresAt))!;
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,

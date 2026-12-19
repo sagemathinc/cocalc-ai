@@ -215,6 +215,9 @@ export async function notifyComputeVmOwner(
     edge?: string;
     /** throw a failed delivery (the caller retries) instead of logging it */
     throwOnFail?: boolean;
+    /** also tell this payer (a course VM's instructor), with the payer's
+     * own text, when it isn't the owner */
+    payer?: string | null;
   } = {},
 ): Promise<void> {
   try {
@@ -232,6 +235,23 @@ export async function notifyComputeVmOwner(
       reason,
       observed_at: new Date().toISOString(),
     });
+    if (opts.payer && opts.payer !== vm.owner_account_id) {
+      await sendComputeResourceNotice({
+        id: uuidv5(
+          `compute-vm-owner:${getConfiguredBayId()}:${vm.id}:g${vm.instance_generation}:${reason}${opts.edge ? `:${opts.edge}` : ""}:payer:${opts.payer}`,
+          uuidv5.URL,
+        ),
+        account_id: opts.payer,
+        resource_id: vm.id,
+        resource_kind: "vm",
+        resource_name: `${vm.name ?? ""}`.slice(0, 200),
+        action: "stop",
+        phase: "requested",
+        reason,
+        audience: "payer",
+        observed_at: new Date().toISOString(),
+      });
+    }
   } catch (err) {
     if (opts.throwOnFail) throw err;
     logger.warn("compute VM owner notice not delivered", {

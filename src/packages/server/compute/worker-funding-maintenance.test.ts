@@ -105,6 +105,17 @@ beforeEach(() => {
   jest.mocked(db.listComputeVmsForEgressMetering).mockResolvedValue([]);
   jest.mocked(db.listComputeVmsForInventory).mockResolvedValue([]);
   jest.mocked(db.claimComputeWork).mockResolvedValue([]);
+  // (stop first: nothing the system decided before stop-first to revert,
+  //  no expiry stop given up; a removal decides on the current row)
+  jest.mocked(db.revertLegacySystemDeletions).mockResolvedValue([]);
+  jest.mocked(db.revertLegacySystemVolumeDeletions).mockResolvedValue([]);
+  jest.mocked(db.listExpiredStopsGivenUp).mockResolvedValue([]);
+  jest.mocked(db.decideVmDeletion).mockImplementation(async (id) => {
+    const row = await db.getComputeVmById(id);
+    return row?.desired_state === "deleted"
+      ? { decision: "delete", row }
+      : { decision: "keep", reverted: false };
+  });
   jest.mocked(volumes.listComputeVolumesForInventory).mockResolvedValue([]);
   jest.mocked(access.listComputeVmProjectAccess).mockResolvedValue([]);
   jest

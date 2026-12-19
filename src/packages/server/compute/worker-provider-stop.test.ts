@@ -103,13 +103,15 @@ jest.mock("./db", () => ({
   enqueueExpiredComputeVms: (...a: any[]) => (enqueueExpired as any)(...a),
   // (the provenance query, against this mock: a legacy key on the VM's work
   //  stands for the system's mark; an explicit deletion carries a marker)
-  revertLegacySystemDeletions: async ({ id }: { id: string }) => {
-    if (vmRow.id !== id || vmRow.desired_state !== "deleted") return [];
+  decideVmDeletion: async (id: string) => {
+    if (vmRow.id !== id || vmRow.desired_state !== "deleted")
+      return { decision: "keep", reverted: false };
     const md = vmRow.metadata ?? {};
-    if (md.cloud_home_on_delete || md.delete_requested_by) return [];
-    if (!legacyMarked) return [];
-    vmRow = { ...vmRow, desired_state: "stopped", state: "stopping" };
-    return [id];
+    if (!md.cloud_home_on_delete && !md.delete_requested_by && legacyMarked) {
+      vmRow = { ...vmRow, desired_state: "stopped", state: "stopping" };
+      return { decision: "keep", reverted: true };
+    }
+    return { decision: "delete", row: vmRow };
   },
 }));
 jest.mock("./project-access", () => ({

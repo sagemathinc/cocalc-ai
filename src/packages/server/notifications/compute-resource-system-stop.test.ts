@@ -86,3 +86,12 @@ it("a stop CoCalc gave up on: says so, and that it may still run and be billed",
   expect(text).toContain("its compute is billed while it runs");
   expect(text).not.toContain("CoCalc is stopping it");
 });
+
+it("the payer's copy of a stop CoCalc gave up on says the course funding may still be billed", () => {
+  expect(
+    systemStopText({
+      reason: "lease_expired_stop_failed",
+      audience: "payer",
+    }),
+  ).toContain("billed to the course funding until it is stopped");
+});
