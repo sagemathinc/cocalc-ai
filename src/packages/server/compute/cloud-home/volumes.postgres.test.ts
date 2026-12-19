@@ -753,11 +753,13 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
           head_generation: null,
         }),
       () => releaseCloudVolumeInstance(v.vm_id!, i2(v)),
-      // nor a hold on its successor's saves
+      // nor a hold on its successor's saves, nor an error on its volume
       () =>
         recordCloudVolumeRepairRequired(v.id, "HEAD needs repair", {
           push: true,
         }),
+      () => recordCloudVolumePushFailure(v.id, "save failed"),
+      () => setCloudVolumeError(v.id, "error"),
     ]) {
       await expect(runWithComputeWorkLease(lease, write)).rejects.toThrow(
         /lease was lost/,

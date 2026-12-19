@@ -569,7 +569,8 @@ export async function recordCloudVolumePushFailure(
   id: string,
   error: string,
 ): Promise<void> {
-  await getPool().query(
+  // (fenced: a reclaimed attempt's failure never lands on its successor)
+  await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes
         SET error=$2, last_push_error_at=NOW(), updated_at=NOW()
       WHERE id=$1`,
@@ -633,7 +634,7 @@ export async function setCloudVolumeError(
   id: string,
   error: string,
 ): Promise<void> {
-  await getPool().query(
+  await fencedVolumeUpdate(
     `UPDATE compute_cloud_volumes SET error=$2, updated_at=NOW() WHERE id=$1`,
     [id, sanitizeVolumeError(error, "error")],
   );
