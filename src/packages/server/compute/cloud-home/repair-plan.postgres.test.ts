@@ -575,11 +575,12 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
       error: expect.stringMatching(/interrupted/),
     });
     const { rows: audits } = await pool.query(
-      "SELECT details FROM compute_resource_events WHERE resource_id=$1 AND action='cloud_home_repair_plan_done'",
+      "SELECT actor_account_id, details FROM compute_resource_events WHERE resource_id=$1 AND action='cloud_home_repair_plan_done'",
       [v.id],
     );
     expect(audits).toEqual([
       {
+        actor_account_id: ADMIN,
         details: expect.objectContaining({
           plan_id,
           outcome: "error",
@@ -850,12 +851,14 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
       outcome: "error",
     });
     const { rows } = await pool.query(
-      "SELECT status, details FROM compute_resource_events WHERE resource_id=$1 AND action='cloud_home_repair_plan_done'",
+      "SELECT status, actor_account_id, details FROM compute_resource_events WHERE resource_id=$1 AND action='cloud_home_repair_plan_done'",
       [v.id],
     );
     expect(rows).toEqual([
       {
         status: "failure",
+        // (the admin who asked)
+        actor_account_id: ADMIN,
         details: expect.objectContaining({ plan_id, outcome: "error" }),
       },
     ]);

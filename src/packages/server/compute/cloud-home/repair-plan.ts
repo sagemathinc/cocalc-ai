@@ -418,7 +418,12 @@ export async function requestCloudVolumeRepairPlan({
       [volume_id],
     );
     for (const row of open.filter((r) => !r.live)) {
-      await settleStrandedPlan(client, `${row.id}`, volume_id);
+      await settleStrandedPlan(
+        client,
+        `${row.id}`,
+        volume_id,
+        `${row.actor_account_id}`,
+      );
     }
     const live = open.find((r) => r.live);
     if (live) {
@@ -552,6 +557,8 @@ async function settleStrandedPlan(
   db: { query: (sql: string, params?: any[]) => Promise<any> },
   plan_id: string,
   volume_id: string,
+  /** the admin who asked for the plan */
+  actor_account_id: string,
 ): Promise<void> {
   const { rowCount } = await db.query(
     `UPDATE compute_cloud_volume_repair_plans
@@ -567,6 +574,7 @@ async function settleStrandedPlan(
       action: "cloud_home_repair_plan_done",
       status: "failure",
       actor_kind: "worker",
+      actor_account_id,
       idempotency_key: `cloud-home-repair-plan-done:${plan_id}`,
       details: { plan_id, outcome: "error", interrupted: true },
     },
