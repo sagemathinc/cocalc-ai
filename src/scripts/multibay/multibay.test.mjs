@@ -6670,15 +6670,18 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
       );
       vm_id = randomUUID();
       volume_id = randomUUID();
-      // a full managed VM (the worker runs work for it) and its home
-      // volume, held for a repair
+      // a managed VM and its home volume, held for a repair. The worker
+      // runs repair work for any undeleted VM of its bay; the VM has NO
+      // public_hostname, so it isn't one the periodic reconcile picks up
+      // (that needs a provider, which this cluster doesn't have: a
+      // reconcile would fail it, unrelated to the repair)
       await sql(
         ATTACHED,
         `INSERT INTO compute_vms(id, owner_account_id, owning_bay_id, state, desired_state,
            metadata, instance_generation, public_hostname, bootstrap_revision,
            funding_mode, created_at, updated_at)
          VALUES ($1, $2, $3, 'ready', 'running', '{"cloud_home": true}', 1,
-           'repair-vm.example.test', 1, 'site-funded', NOW(), NOW())`,
+           NULL, 1, 'site-funded', NOW(), NOW())`,
         [vm_id, randomUUID(), ATTACHED],
       );
       await sql(
@@ -6696,7 +6699,7 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
     }
   });
 
-  it("refuses a malformed or unknown address where it arrives: never forwarded, one audit row each", async () => {
+  it("refuses a malformed or unknown address where it arrives: never forwarded; audited once a minute, the rest counted", async () => {
     const before = await forwarded("compute.planCloudVolumeRepair");
     for (const opts of [
       { bay_id: "bay-9", volume_id },
@@ -6709,12 +6712,24 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
       );
     }
     assert.equal(await forwarded("compute.planCloudVolumeRepair"), before);
+    // (the first refusal of the minute in full, on the seed; the other two
+    //  counted there, with their validated targets)
     const audited = await refusals(SEED, wade.account_id);
     assert.deepEqual(
-      audited.slice(-3).map((r) => r.value.code),
-      ["bad-address", "bad-address", "bad-address"],
+      audited.map((r) => r.value.code),
+      ["bad-address"],
     );
-    assert.equal(audited.at(-2).value.volume_id, "invalid");
+    assert.equal(audited[0].value.requested_bay_id, "bay-9");
+    const [counter] = await sql(
+      SEED,
+      "SELECT suppressed_count, samples FROM compute_cloud_volume_repair_refusal_counters WHERE actor_key=$1 AND code='bad-address'",
+      [wade.account_id],
+    );
+    assert.equal(counter.suppressed_count, 2);
+    assert.ok(
+      counter.samples.some((t) => t.volume_id === "invalid"),
+      JSON.stringify(counter.samples),
+    );
     assert.equal(await plans(ATTACHED), 0);
   });
 
@@ -6809,6 +6824,24 @@ describe("an admin's cloud volume repair plan, addressed by its bay", () => {
       [vm_id],
     );
     assert.notEqual(vm.state, "failed");
+    // (the repair work recorded no failure on the VM)
+    assert.equal(
+      await count(
+        ATTACHED,
+        "SELECT COUNT(*)::INT AS n FROM compute_resource_events WHERE resource_id=$1 AND action='cloud_home_repair_plan' AND (status='failure' OR new_state='failed')",
+        [vm_id],
+      ),
+      0,
+    );
+    // (no other work ran for the VM: the repair alone is what's tested)
+    assert.equal(
+      await count(
+        ATTACHED,
+        "SELECT COUNT(*)::INT AS n FROM compute_resource_work WHERE resource_id=$1 AND action <> 'cloud_home_repair_plan'",
+        [vm_id],
+      ),
+      0,
+    );
   });
 
   it("polls the plan with its address (forwarded); refuses it through the wrong owning bay and to another admin", async () => {

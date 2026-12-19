@@ -1061,6 +1061,22 @@ export const TABLE_OWNERSHIP = {
       "Delivery state of the alerts and notices about a cloud /home repair hold, kept on the bay that owns the volume (where its holds are marked and swept).",
   }),
 
+  ...entries(
+    [
+      "compute_cloud_volume_repair_refusal_counters",
+      "compute_cloud_volume_repair_probe_counters",
+      "compute_cloud_volume_repair_probe_alerts",
+      "compute_cloud_volume_repair_refusal_receipts",
+    ],
+    {
+      ownership: "stable-bay",
+      authority: "local",
+      portability: "stable",
+      notes:
+        "Counters bounding the audit rows of refused cloud /home repair calls, kept on the bay that refused them.",
+    },
+  ),
+
   ...entries(["compute_cloud_volume_repair_plans"], {
     ownership: "stable-bay",
     authority: "local",

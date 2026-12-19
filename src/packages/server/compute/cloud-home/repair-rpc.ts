@@ -20,16 +20,16 @@
 //   is this bay. Then, under the volume's row lock, its owner and its VM's
 //   owner must be this bay (repair-plan.ts). A volume that doesn't exist
 //   and one another bay owns get the same fixed refusal.
-// - Every refusal is one audit row (central_log cloud_home_repair_refused:
+// - Every refusal is audited (central_log cloud_home_repair_refused:
 //   actor, requested bay and volume ids, a fixed code, the bay where the
-//   call arrived; nothing else). A request is audited on the owning bay
+//   call arrived; nothing else), bounded per actor and code
+//   (repair-refusals.ts: the first per minute in full, the rest counted
+//   into a summary). A request is audited on the owning bay
 //   (compute_resource_events), with the bay where it arrived.
 // - These calls never look volumes up across bays (no owner-resource
 //   routing): the address is the only way to a volume.
 // - Applying a plan is refused ("apply-unavailable").
 
-import getLogger from "@cocalc/backend/logger";
-import centralLog from "@cocalc/database/postgres/central-log";
 import isAdmin from "@cocalc/server/accounts/is-admin";
 import {
   getConfiguredBayId,
@@ -47,8 +47,7 @@ import {
   requestCloudVolumeRepairPlan,
   type RepairRefusalCode,
 } from "./repair-plan";
-
-const logger = getLogger("server:compute:cloud-home:repair-rpc");
+import { recordRepairRefusal } from "./repair-refusals";
 
 export const CLOUD_VOLUME_REPAIR_METHODS: ReadonlySet<string> = new Set([
   "compute.planCloudVolumeRepair",
@@ -90,29 +89,25 @@ export async function auditRepairRefusal(opts: {
     typeof requested.volume_id === "string" && isValidUUID(requested.volume_id)
       ? requested.volume_id
       : "invalid";
-  try {
-    await centralLog({
-      event: "cloud_home_repair_refused",
-      value: {
-        method: opts.method,
-        actor_account_id:
-          opts.account_id && isValidUUID(opts.account_id)
-            ? opts.account_id
-            : null,
-        requested_bay_id: bay_id,
-        volume_id,
-        code: opts.code,
-        bay_id: getConfiguredBayId(),
-        edge_bay_id:
-          currentHubCallOrigin()?.edge_bay_id ?? getConfiguredBayId(),
-      },
-    });
-  } catch (err) {
-    logger.error("cloud /home repair refusal not audited", {
+  // (every refusal happens; its audit row is written in full, or counted:
+  //  see repair-refusals.ts)
+  await recordRepairRefusal({
+    account_id: opts.account_id,
+    code: opts.code,
+    target: { bay_id, volume_id },
+    full: {
+      method: opts.method,
+      actor_account_id:
+        opts.account_id && isValidUUID(opts.account_id)
+          ? opts.account_id
+          : null,
+      requested_bay_id: bay_id,
+      volume_id,
       code: opts.code,
-      err: `${err}`.slice(0, 200),
-    });
-  }
+      bay_id: getConfiguredBayId(),
+      edge_bay_id: currentHubCallOrigin()?.edge_bay_id ?? getConfiguredBayId(),
+    },
+  });
 }
 
 /** Where a call arrives, before it is routed: a well-formed address of a

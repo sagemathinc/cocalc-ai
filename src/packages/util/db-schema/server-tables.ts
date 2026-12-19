@@ -52,6 +52,7 @@ import "./compute-vm-orphans";
 import "./compute-cloud-volumes";
 import "./compute-cloud-volume-repair-alerts";
 import "./compute-cloud-volume-repair-plans";
+import "./compute-cloud-volume-repair-refusals";
 import "./compute-cloud-home-buckets";
 import "./compute-vm-ssh-identities";
 import "./compute-cloud-home-keys";
