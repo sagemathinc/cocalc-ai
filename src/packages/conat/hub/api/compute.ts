@@ -265,8 +265,8 @@ export interface CloudVolumeRepairPlan {
     snapshot_id?: string;
     generation?: number;
   } | null;
-  /** opaque (for a later conditional apply) */
-  head_validator: string | null;
+  /** how the candidates were verified ("full") */
+  verify: "full" | null;
   chosen: { snapshot_id: string; time: string } | null;
   candidates: { snapshot_id: string; time: string }[] | null;
   would_set: { snapshot_id: string; generation: number } | null;
@@ -724,9 +724,12 @@ export interface ComputeApi
     bay_id: string;
     volume_id: string;
   }) => Promise<CloudVolumeRepairPlan>;
-  /** Site admins only: a repair plan (only the admin who asked for it). */
+  /** Site admins only, fresh auth with a second factor: a repair plan
+   * (only the admin who asked for it). */
   getCloudVolumeRepairPlan: (opts: {
     account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
     bay_id: string;
     volume_id: string;
     plan_id: string;

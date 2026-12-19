@@ -924,6 +924,16 @@ describe("a cloud volume call: addressed explicitly by its bay", () => {
     });
   });
 
+  it("on the owning bay: refuses an agent principal", async () => {
+    const result = await handleForwardedHubApiCall({
+      ...call({ bay_id: "bay-0", volume_id: VOLUME }),
+      auth_actor: "agent",
+      source_bay_id: "bay-1",
+    } as any);
+    expect(result).toMatchObject({ ok: false, attrs: { code: 403 } });
+    expect(local).not.toHaveBeenCalled();
+  });
+
   it("on another bay than it names: never forwarded onward, never run", async () => {
     const result = await handleForwardedHubApiCall({
       ...call({ bay_id: "bay-1", volume_id: VOLUME }),

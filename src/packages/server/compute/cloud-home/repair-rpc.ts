@@ -249,7 +249,8 @@ export async function getCloudVolumeRepairPlanRpc(
   opts: RepairCallOpts & { plan_id: string },
 ) {
   const method = "compute.getCloudVolumeRepairPlan";
-  const account_id = await authorizeHere(method, opts, { fresh: false });
+  // (fresh auth here too: a plan names snapshots of a user's volume)
+  const account_id = await authorizeHere(method, opts, { fresh: true });
   const plan =
     typeof opts.plan_id === "string"
       ? await getCloudVolumeRepairPlan(opts.plan_id, {

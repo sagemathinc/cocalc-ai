@@ -13,6 +13,7 @@ jest.mock("@cocalc/backend/logger", () => {
   return { __esModule: true, default: logger, getLogger: logger };
 });
 
+import { spawnSync } from "node:child_process";
 import {
   APPLY_UNAVAILABLE,
   classifyRepairHeadPlan,
@@ -23,43 +24,93 @@ import {
 const A = "a".repeat(64);
 const B = "b".repeat(64);
 const C = "c".repeat(64);
+const T = 1766000000; // 2025-12-17T19:33:20Z
 const run = (exit_code: number, summary: unknown) => ({
   exit_code,
   stdout: `${JSON.stringify(summary)}\n`,
 });
+/** a candidate as the pinned repair-head prints it */
+const cand = (snapshot: string, time = T) => ({
+  snapshot,
+  parent: null,
+  depth: 3,
+  time,
+  host: "h",
+  has_children: false,
+  registered: false,
+  verified: true,
+  trees: 1,
+  packs: 1,
+  pack_bytes: 10,
+});
+const planOut = (extra: any = {}) => ({
+  verify: "full",
+  unreadable_snapshots: [],
+  skipped_no_volume: [],
+  unconfirmed_volume: [],
+  head_found: { state: "absent-snapshot", snapshot: B, generation: 7 },
+  rejected: [],
+  chosen: cand(A),
+  would_set: {
+    snapshot: A,
+    generation: 8,
+    host: "cocalc-hub",
+    time: "t",
+    index: ["x"],
+  },
+  applied: false,
+  ...extra,
+});
+const VOLUME = "11111111-1111-4111-8111-111111111111";
 
 describe("the dry run of a HEAD repair", () => {
-  it("never applies: no --apply, no --snapshot, no secret on the argv", () => {
-    const id = "11111111-1111-4111-8111-111111111111";
-    expect(sbCloudRepairHeadPlanArgs(id)).toEqual([
+  it("argv: repair-head with no volume argument (the volume is SBCLOUD_NAME), full verification, --json; never --apply or --snapshot", () => {
+    expect(sbCloudRepairHeadPlanArgs(VOLUME)).toEqual([
       "repair-head",
-      id,
+      "--verify",
+      "full",
       "--json",
     ]);
     expect(() => sbCloudRepairHeadPlanArgs("../x")).toThrow();
   });
 
-  it("a plan: the chosen snapshot in full, its time, and the HEAD an apply would write", () => {
+  // Run against the pinned sb-cloud when SBCLOUD_TEST_BINARY names it: its
+  // own parser accepts the argv (no usage error, exit 2), and rejects the
+  // form with a volume argument. No repository is needed: it fails later,
+  // on the missing credentials, never on the arguments.
+  const binary = process.env.SBCLOUD_TEST_BINARY;
+  (binary ? it : it.skip)(
+    "the pinned sb-cloud's parser accepts the argv",
+    () => {
+      const env = {
+        PATH: "/usr/bin:/bin",
+        HOME: "/nonexistent",
+        SBCLOUD_NAME: VOLUME,
+      };
+      const ours = spawnSync(binary!, sbCloudRepairHeadPlanArgs(VOLUME), {
+        env,
+        encoding: "utf8",
+        timeout: 20_000,
+      });
+      expect(ours.status).not.toBe(2);
+      expect(ours.stderr).not.toMatch(/unexpected argument|Usage:/);
+      const positional = spawnSync(binary!, ["repair-head", VOLUME, "--json"], {
+        env,
+        encoding: "utf8",
+        timeout: 20_000,
+      });
+      expect(positional.status).toBe(2);
+    },
+  );
+
+  it("a plan: a dry run, fully verified, from a recognised HEAD", () => {
     expect(
-      classifyRepairHeadPlan(
-        run(0, {
-          head_found: { state: "absent-snapshot", snapshot: B, generation: 7 },
-          head_validator: '"0x8DCE1"',
-          chosen: { snapshot: A, time: 1766000000, host: "h", depth: 3 },
-          would_set: {
-            snapshot: A,
-            generation: 8,
-            host: "cocalc-hub",
-            index: ["x"],
-          },
-          applied: false,
-          rejected: [],
-        }),
-      ),
+      classifyRepairHeadPlan(run(0, planOut({ head_validator: '"0x8DCE1"' }))),
     ).toEqual({
       outcome: "ok",
       head_found: { state: "absent-snapshot", snapshot_id: B, generation: 7 },
       head_validator: '"0x8DCE1"',
+      verify: "full",
       chosen: { snapshot_id: A, time: "2025-12-17T19:33:20.000Z" },
       would_set: { snapshot_id: A, generation: 8 },
     });
@@ -69,12 +120,14 @@ describe("the dry run of a HEAD repair", () => {
     expect(
       classifyRepairHeadPlan(
         run(0, {
+          verify: "full",
           head_found: { state: "ok", snapshot: A, generation: 4 },
           applied: false,
         }),
       ),
     ).toEqual({
       outcome: "nothing-to-repair",
+      verify: "full",
       head_found: { state: "ok", snapshot_id: A, generation: 4 },
     });
   });
@@ -83,17 +136,20 @@ describe("the dry run of a HEAD repair", () => {
     expect(
       classifyRepairHeadPlan(
         run(1, {
+          verify: "full",
           head_found: { state: "missing" },
-          chosen: { snapshot: A, time: 10 },
-          ambiguous: [{ snapshot: C, time: 20 }],
+          rejected: [],
+          chosen: cand(A, T),
+          ambiguous: [cand(C, T + 10)],
           applied: false,
+          error: "the newest snapshot is ambiguous",
         }),
       ),
     ).toMatchObject({
       outcome: "ambiguous",
       candidates: [
-        { snapshot_id: A, time: "1970-01-01T00:00:10.000Z" },
-        { snapshot_id: C, time: "1970-01-01T00:00:20.000Z" },
+        { snapshot_id: A, time: "2025-12-17T19:33:20.000Z" },
+        { snapshot_id: C, time: "2025-12-17T19:33:30.000Z" },
       ],
     });
   });
@@ -102,9 +158,11 @@ describe("the dry run of a HEAD repair", () => {
     expect(
       classifyRepairHeadPlan(
         run(1, {
+          verify: "full",
           head_found: { state: "unreadable", reason: "x", generation: 2 },
-          rejected: [{ snapshot: A }],
+          rejected: [cand(A)],
           applied: false,
+          error: "no snapshot verifies",
         }),
       ),
     ).toMatchObject({
@@ -113,52 +171,58 @@ describe("the dry run of a HEAD repair", () => {
     });
   });
 
-  it("anything unexpected is an error, never a plan", () => {
+  it("anything not a valid, fully verified dry run is an error, never a plan", () => {
     const cases = [
+      // index verification only
+      run(0, planOut({ verify: "index" })),
+      // a candidate not verified
+      run(0, planOut({ chosen: { ...cand(A), verified: false } })),
+      // no "applied", or applied
+      run(0, planOut({ applied: undefined })),
+      run(0, planOut({ applied: true })),
+      // an unknown HEAD state, or none
+      run(0, planOut({ head_found: { state: "weird" } })),
+      run(0, planOut({ head_found: undefined })),
       // a short id
-      run(0, {
-        chosen: { snapshot: "abcd", time: 1 },
-        would_set: { snapshot: "abcd", generation: 1 },
-      }),
+      run(
+        0,
+        planOut({
+          chosen: cand("abcd"),
+          would_set: { snapshot: "abcd", generation: 8 },
+        }),
+      ),
       // the chosen snapshot and the HEAD to write disagree
-      run(0, {
-        chosen: { snapshot: A, time: 1 },
-        would_set: { snapshot: B, generation: 1 },
-      }),
-      // a dry run that says it applied
-      run(0, {
-        chosen: { snapshot: A, time: 1 },
-        would_set: { snapshot: A, generation: 1 },
-        applied: true,
-      }),
-      // no summary
+      run(0, planOut({ would_set: { snapshot: B, generation: 8 } })),
+      // a generation that doesn't go forward
+      run(0, planOut({ would_set: { snapshot: A, generation: 7 } })),
+      // times out of range
+      run(0, planOut({ chosen: cand(A, 5) })),
+      run(0, planOut({ chosen: cand(A, 99_999_999_999) })),
+      // an ambiguous answer with a bad candidate
+      run(
+        1,
+        planOut({
+          would_set: undefined,
+          ambiguous: [{ ...cand(C), verified: false }],
+        }),
+      ),
+      // no summary; killed; an unknown failure with caller text
       { exit_code: 0, stdout: "HEAD set\n" },
-      // killed
       { exit_code: -1, stdout: "" },
-      // an unknown failure
-      run(2, { error: "boom /home/secret/path" }),
+      run(2, {
+        verify: "full",
+        head_found: { state: "missing" },
+        applied: false,
+        error: "boom /home/secret/path",
+      }),
     ];
     for (const result of cases) {
       const plan = classifyRepairHeadPlan(result);
       expect(plan.outcome).toBe("error");
       expect(plan).not.toHaveProperty("would_set");
+      expect(plan).not.toHaveProperty("chosen");
       expect(JSON.stringify(plan)).not.toContain("/home/secret");
     }
-  });
-
-  it("keeps only validated fields: an unknown HEAD state, a validator with spaces or a negative generation are dropped", () => {
-    const plan = classifyRepairHeadPlan(
-      run(0, {
-        head_found: { state: "weird", snapshot: A },
-        head_validator: "has spaces",
-        chosen: { snapshot: A, time: 1, problems: ["/path"] },
-        would_set: { snapshot: A, generation: -1 },
-      }),
-    );
-    expect(plan.outcome).toBe("error");
-    expect(plan.head_found).toBeUndefined();
-    expect(plan.head_validator).toBeUndefined();
-    expect(JSON.stringify(plan)).not.toContain("/path");
   });
 });
 

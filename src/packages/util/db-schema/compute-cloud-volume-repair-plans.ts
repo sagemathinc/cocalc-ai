@@ -52,6 +52,11 @@ Table({
       not_null: true,
       desc: "The volume's repair_revision when the plan was requested.",
     },
+    repair_episode_id: {
+      type: "uuid",
+      not_null: true,
+      desc: "The volume's repair hold episode when the plan was requested (a plan is only for a held volume, and only for this hold).",
+    },
     instance_generation: {
       type: "integer",
       pg_type: "BIGINT",
@@ -65,6 +70,11 @@ Table({
     head_validator: {
       type: "string",
       desc: "HEAD's exact object validator from the dry run (an opaque ETag, or 'absent'), when the pinned sb-cloud reports one: for a later conditional apply. Admin summary only.",
+    },
+    verify: {
+      type: "string",
+      pg_type: "VARCHAR(8)",
+      desc: "How the dry run verified its candidates: full (every object read and checked).",
     },
     chosen: {
       type: "map",

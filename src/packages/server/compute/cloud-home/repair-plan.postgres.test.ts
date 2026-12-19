@@ -59,11 +59,12 @@ import {
   recordCloudVolumeRepairRequired,
 } from "./volumes";
 import {
+  REPAIR_APPLY_ACTION,
   REPAIR_PLAN_ACTION,
   getCloudVolumeRepairPlan,
-  refuseCloudVolumeRepairApplyWork,
   requestCloudVolumeRepairPlan,
   runCloudVolumeRepairPlan,
+  runCloudVolumeRepairWork,
 } from "./repair-plan";
 
 const TABLES = [
@@ -120,7 +121,31 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
     return v;
   }
 
-  const fakeDeps = (summary: unknown, exit_code = 0) => {
+  const A_TIME = 1766000000;
+  const GOOD = {
+    verify: "full",
+    head_found: { state: "missing" },
+    head_validator: "absent",
+    rejected: [],
+    chosen: { snapshot: A, time: A_TIME, verified: true },
+    would_set: { snapshot: A, generation: 5 },
+    applied: false,
+  };
+
+  const fakeDeps = (
+    summary: unknown = GOOD,
+    {
+      exit_code = 0,
+      duringMint,
+      duringRun,
+      admin = true,
+    }: {
+      exit_code?: number;
+      duringMint?: () => Promise<unknown>;
+      duringRun?: () => Promise<unknown>;
+      admin?: boolean;
+    } = {},
+  ) => {
     const calls: any[] = [];
     const deps = {
       config: async () =>
@@ -133,25 +158,52 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
         // (the secret files exist while it runs)
         expect(existsSync(opts.env.SBCLOUD_CREDS)).toBe(true);
         expect(existsSync(opts.env.SBCLOUD_PASSWORD_FILE)).toBe(true);
+        await duringRun?.();
         return { exit_code, stdout: JSON.stringify(summary) };
       }),
-      mint: jest.fn(async () => ({
-        access_key_id: "k",
-        secret_access_key: "s",
-        session_token: "t",
-        expires: new Date(Date.now() + 3600_000),
-      })) as any,
+      mint: jest.fn(async () => {
+        await duringMint?.();
+        return {
+          access_key_id: "k",
+          secret_access_key: "s",
+          session_token: "t",
+          expires: new Date(Date.now() + 3600_000),
+        };
+      }) as any,
       retire: jest.fn(async () => undefined) as any,
+      isAdmin: jest.fn(async () => admin),
+      leaseCheckMs: 50,
     };
     return { deps, calls };
   };
 
-  test("a plan is queued as compute work on the volume's VM, then run as a read-only dry run", async () => {
-    const v = await volume();
-    const plan_id = await requestCloudVolumeRepairPlan({
+  const request = (v: { id: string }) =>
+    requestCloudVolumeRepairPlan({
       actor_account_id: ADMIN,
       volume_id: v.id,
+      edge_bay_id: "bay-edge",
     });
+  const plan = (plan_id: string) => getCloudVolumeRepairPlan(plan_id);
+  /** a work lease held by this attempt (w1, attempt 1) */
+  async function leaseFor(vm_id: string) {
+    const lease = { id: randomUUID(), worker_id: "w1", attempt: 1 };
+    await pool.query(
+      `INSERT INTO compute_resource_work(id, resource_id, action, idempotency_key,
+         state, locked_by, locked_at, attempt, created_at, updated_at)
+       VALUES ($1, $2, 'lease', $3, 'in_progress', 'w1', NOW(), 1, NOW(), NOW())`,
+      [lease.id, vm_id, `lease-${lease.id}`],
+    );
+    return lease;
+  }
+  const reclaim = (lease: { id: string }) =>
+    pool.query(
+      "UPDATE compute_resource_work SET locked_by='w2', attempt=2 WHERE id=$1",
+      [lease.id],
+    );
+
+  test("a plan and its work are queued together, then run as a read-only, fully verified dry run", async () => {
+    const v = await volume();
+    const plan_id = await request(v);
     const { rows: work } = await pool.query(
       "SELECT resource_id, action, payload FROM compute_resource_work WHERE idempotency_key=$1",
       [`cloud-home-repair-plan:${plan_id}`],
@@ -163,22 +215,21 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
         payload: { plan_id },
       },
     ]);
-    expect(await getCloudVolumeRepairPlan(plan_id)).toMatchObject({
+    expect(await plan(plan_id)).toMatchObject({
       state: "queued",
       revision: "1",
       apply: "unavailable",
     });
-
-    const { deps, calls } = fakeDeps({
-      head_found: { state: "missing" },
-      head_validator: "absent",
-      chosen: { snapshot: A, time: 1766000000 },
-      would_set: { snapshot: A, generation: 5 },
-      applied: false,
-    });
-    await runCloudVolumeRepairPlan(plan_id, deps);
+    const { deps, calls } = fakeDeps();
+    await runCloudVolumeRepairPlan(plan_id, v.vm_id!, deps);
     expect(calls).toHaveLength(1);
-    expect(calls[0].args).toEqual(["repair-head", v.id, "--json"]);
+    expect(calls[0].args).toEqual([
+      "repair-head",
+      "--verify",
+      "full",
+      "--json",
+    ]);
+    expect(calls[0].env.SBCLOUD_NAME).toBe(v.id);
     expect(deps.mint).toHaveBeenCalledWith(
       expect.objectContaining({
         permission: "object-read-only",
@@ -186,24 +237,27 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
       }),
     );
     expect(deps.retire).toHaveBeenCalledTimes(1);
-    // (the secret files are gone)
     expect(existsSync(calls[0].env.SBCLOUD_CREDS)).toBe(false);
-    const plan = await getCloudVolumeRepairPlan(plan_id);
-    expect(plan).toMatchObject({
+    const done = await plan(plan_id);
+    expect(done).toMatchObject({
       state: "done",
       outcome: "ok",
-      head_validator: "absent",
+      verify: "full",
       chosen: { snapshot_id: A },
       would_set: { snapshot_id: A, generation: 5 },
-      apply: "unavailable",
     });
-    expect(plan!.expires).toBeInstanceOf(Date);
-    // the run happens once: a replay of the work does nothing
-    await runCloudVolumeRepairPlan(plan_id, deps);
+    // the head validator stays on the server
+    expect(done).not.toHaveProperty("head_validator");
+    const { rows: stored } = await pool.query(
+      "SELECT head_validator FROM compute_cloud_volume_repair_plans WHERE id=$1",
+      [plan_id],
+    );
+    expect(stored).toEqual([{ head_validator: "absent" }]);
+    // a replay of the work does nothing
+    await runCloudVolumeRepairPlan(plan_id, v.vm_id!, deps);
     expect(calls).toHaveLength(1);
-    // audited: requested and done, ids and classes only
     const { rows: events } = await pool.query(
-      "SELECT action, actor_account_id, details FROM compute_resource_events WHERE resource_id=$1 AND action LIKE 'cloud_home_repair%' ORDER BY created_at",
+      "SELECT action, actor_account_id, owner_account_id, details FROM compute_resource_events WHERE resource_id=$1 AND action LIKE 'cloud_home_repair%' ORDER BY created_at",
       [v.id],
     );
     expect(events.map((e) => e.action)).toEqual([
@@ -211,22 +265,35 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
       "cloud_home_repair_plan_done",
     ]);
     expect(events[0].actor_account_id).toBe(ADMIN);
-    expect(events[1].details).toMatchObject({ plan_id, outcome: "ok" });
+    expect(events[0].owner_account_id).toBe(v.owner_account_id);
+    expect(events[0].details).toMatchObject({
+      plan_id,
+      repair_revision: "1",
+      repair_episode_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      edge_bay_id: "bay-edge",
+    });
+    expect(events[1].details).toMatchObject({
+      plan_id,
+      outcome: "ok",
+      chosen: A,
+      chosen_time: new Date(A_TIME * 1000).toISOString(),
+    });
   });
 
-  test("refused: another plan in progress, a retention run, another bay's volume, a volume without a VM", async () => {
+  test("refused: not held, being deleted, a retention run, another bay's, detached, another plan in progress", async () => {
     const v = await volume();
-    await requestCloudVolumeRepairPlan({
-      actor_account_id: ADMIN,
-      volume_id: v.id,
-    });
-    await expect(
-      requestCloudVolumeRepairPlan({
-        actor_account_id: ADMIN,
-        volume_id: v.id,
-      }),
-    ).rejects.toThrow(/already in progress/);
-
+    await request(v);
+    await expect(request(v)).rejects.toThrow(/already in progress/);
+    const unheld = await volume();
+    await pool.query(
+      "UPDATE compute_cloud_volumes SET repair_required_at=NULL, repair_episode_id=NULL WHERE id=$1",
+      [unheld.id],
+    );
+    const deleting = await volume();
+    await pool.query(
+      "UPDATE compute_cloud_volumes SET delete_requested_at=NOW() WHERE id=$1",
+      [deleting.id],
+    );
     const held = await volume();
     await pool.query(
       "UPDATE compute_cloud_volumes SET retention_running_until=NOW() + interval '5 minutes' WHERE id=$1",
@@ -242,48 +309,52 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
       "UPDATE compute_cloud_volumes SET vm_id=NULL WHERE id=$1",
       [detached.id],
     );
-    for (const id of [held.id, other.id, detached.id, randomUUID()]) {
-      await expect(
-        requestCloudVolumeRepairPlan({
-          actor_account_id: ADMIN,
-          volume_id: id,
-        }),
-      ).rejects.toMatchObject({ code: "refused" });
+    for (const x of [unheld, deleting, held, other, detached]) {
+      await expect(request(x)).rejects.toMatchObject({ code: "refused" });
+      const { rows } = await pool.query(
+        "SELECT 1 FROM compute_cloud_volume_repair_plans WHERE volume_id=$1",
+        [x.id],
+      );
+      expect(rows).toEqual([]);
     }
-    await expect(
-      requestCloudVolumeRepairPlan({
-        actor_account_id: ADMIN,
-        volume_id: "not-a-uuid",
-      }),
-    ).rejects.toMatchObject({ code: "refused" });
+    await expect(request({ id: randomUUID() })).rejects.toMatchObject({
+      code: "refused",
+    });
   });
 
-  test("a volume that changed before the run: refused, sb-cloud never runs", async () => {
+  test("a plan is never left without its work: a failed work insert leaves no plan", async () => {
     const v = await volume();
-    const plan_id = await requestCloudVolumeRepairPlan({
-      actor_account_id: ADMIN,
-      volume_id: v.id,
-    });
     await pool.query(
-      "UPDATE compute_cloud_volumes SET retention_running_until=NOW() + interval '5 minutes' WHERE id=$1",
+      `ALTER TABLE compute_resource_work ADD CONSTRAINT no_repair_work
+         CHECK (action <> '${REPAIR_PLAN_ACTION}') NOT VALID`,
+    );
+    try {
+      await expect(request(v)).rejects.toThrow();
+    } finally {
+      await pool.query(
+        "ALTER TABLE compute_resource_work DROP CONSTRAINT no_repair_work",
+      );
+    }
+    const { rows } = await pool.query(
+      "SELECT 1 FROM compute_cloud_volume_repair_plans WHERE volume_id=$1",
       [v.id],
     );
-    const { deps, calls } = fakeDeps({});
-    await runCloudVolumeRepairPlan(plan_id, deps);
-    expect(calls).toHaveLength(0);
-    expect(deps.mint).not.toHaveBeenCalled();
-    expect(await getCloudVolumeRepairPlan(plan_id)).toMatchObject({
-      state: "done",
-      outcome: "refused",
-    });
+    expect(rows).toEqual([]);
+    // and a new request then works
+    await request(v);
   });
 
-  test("stale work never runs sb-cloud: re-marked, a new VM instance, detached, deleted, or another bay's", async () => {
+  test("stale work never runs sb-cloud: re-marked, a new hold, a new VM instance, detached, deleted, moved, or work for another VM", async () => {
     const changes: Array<(v: any) => Promise<unknown>> = [
       (v) =>
         recordCloudVolumeRepairRequired(v.id, "HEAD needs repair", {
           push: false,
         }),
+      (v) =>
+        pool.query(
+          "UPDATE compute_cloud_volumes SET repair_episode_id=gen_random_uuid() WHERE id=$1",
+          [v.id],
+        ),
       (v) =>
         pool.query(
           "UPDATE compute_vms SET instance_generation=instance_generation+1 WHERE id=$1",
@@ -299,6 +370,10 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
           [v.id],
         ),
       (v) =>
+        pool.query("UPDATE compute_vms SET deleted_at=NOW() WHERE id=$1", [
+          v.vm_id,
+        ]),
+      (v) =>
         pool.query(
           "UPDATE compute_cloud_volumes SET owning_bay_id='bay-elsewhere' WHERE id=$1",
           [v.id],
@@ -306,51 +381,228 @@ describePostgres("admins' dry runs of a cloud /home HEAD repair", () => {
     ];
     for (const change of changes) {
       const v = await volume();
-      const plan_id = await requestCloudVolumeRepairPlan({
-        actor_account_id: ADMIN,
-        volume_id: v.id,
-      });
+      const plan_id = await request(v);
       await change(v);
-      const { deps, calls } = fakeDeps({});
-      await runCloudVolumeRepairPlan(plan_id, deps);
+      const { deps, calls } = fakeDeps();
+      await runCloudVolumeRepairPlan(plan_id, v.vm_id!, deps);
       expect(calls).toHaveLength(0);
       expect(deps.mint).not.toHaveBeenCalled();
-      expect(await getCloudVolumeRepairPlan(plan_id)).toMatchObject({
+      expect(await plan(plan_id)).toMatchObject({
         state: "done",
         outcome: "refused",
       });
     }
+    const v = await volume();
+    const plan_id = await request(v);
+    const { deps, calls } = fakeDeps();
+    await runCloudVolumeRepairPlan(plan_id, randomUUID(), deps);
+    expect(calls).toHaveLength(0);
+    expect(await plan(plan_id)).toMatchObject({ outcome: "refused" });
+  });
+
+  test("the admin who asked must still be one when it runs: no credential, no run", async () => {
+    const v = await volume();
+    const plan_id = await request(v);
+    const { deps, calls } = fakeDeps(GOOD, { admin: false });
+    await runCloudVolumeRepairPlan(plan_id, v.vm_id!, deps);
+    expect(deps.mint).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+    expect(await plan(plan_id)).toMatchObject({
+      state: "done",
+      outcome: "refused",
+      error: expect.stringMatching(/no longer a site admin/),
+    });
+  });
+
+  test("checked again right before the run: a re-mark or a reclaim during the credential mint never launches sb-cloud", async () => {
+    // re-marked during the mint
+    let v = await volume();
+    let plan_id = await request(v);
+    let lease = await leaseFor(v.vm_id!);
+    let fake = fakeDeps(GOOD, {
+      duringMint: () =>
+        recordCloudVolumeRepairRequired(v.id, "again", { push: false }),
+    });
+    await runWithComputeWorkLease(lease, () =>
+      runCloudVolumeRepairPlan(plan_id, v.vm_id!, fake.deps),
+    );
+    expect(fake.calls).toHaveLength(0);
+    expect(await plan(plan_id)).toMatchObject({ outcome: "refused" });
+    // reclaimed during the mint: no run, and nothing committed by the
+    // replaced attempt (its successor settles the plan)
+    v = await volume();
+    plan_id = await request(v);
+    lease = await leaseFor(v.vm_id!);
+    fake = fakeDeps(GOOD, { duringMint: () => reclaim(lease) });
+    await runWithComputeWorkLease(lease, () =>
+      runCloudVolumeRepairPlan(plan_id, v.vm_id!, fake.deps),
+    );
+    expect(fake.calls).toHaveLength(0);
+    expect(await plan(plan_id)).toMatchObject({ state: "running" });
+    const successor = { ...lease, worker_id: "w2", attempt: 2 };
+    const next = fakeDeps();
+    await runWithComputeWorkLease(successor, () =>
+      runCloudVolumeRepairPlan(plan_id, v.vm_id!, next.deps),
+    );
+    expect(next.calls).toHaveLength(0);
+    expect(await plan(plan_id)).toMatchObject({
+      state: "done",
+      outcome: "error",
+      error: expect.stringMatching(/interrupted/),
+    });
+  });
+
+  test("no stale success: a re-mark during the run, or a reclaim, and its result isn't recorded as a plan", async () => {
+    let v = await volume();
+    let plan_id = await request(v);
+    let fake = fakeDeps(GOOD, {
+      duringRun: () =>
+        recordCloudVolumeRepairRequired(v.id, "again", { push: false }),
+    });
+    await runCloudVolumeRepairPlan(plan_id, v.vm_id!, fake.deps);
+    expect(fake.calls).toHaveLength(1);
+    expect(await plan(plan_id)).toMatchObject({
+      state: "done",
+      outcome: "refused",
+    });
+    // reclaimed while it runs: killed (the signal), nothing recorded
+    v = await volume();
+    plan_id = await request(v);
+    const lease = await leaseFor(v.vm_id!);
+    let aborted = false;
+    fake = fakeDeps(GOOD, {
+      duringRun: async () => {
+        await reclaim(lease);
+        const signal: AbortSignal = fake.calls[0].signal;
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) return resolve();
+          signal.addEventListener("abort", () => resolve());
+        });
+        aborted = true;
+      },
+    });
+    await runWithComputeWorkLease(lease, () =>
+      runCloudVolumeRepairPlan(plan_id, v.vm_id!, fake.deps),
+    );
+    expect(aborted).toBe(true);
+    expect(await plan(plan_id)).toMatchObject({ state: "running" });
+  });
+
+  test("a plan left running by a crashed attempt is settled by the next one, never run twice", async () => {
+    const v = await volume();
+    const plan_id = await request(v);
+    await pool.query(
+      "UPDATE compute_cloud_volume_repair_plans SET state='running', started_at=NOW() - interval '11 minutes' WHERE id=$1",
+      [plan_id],
+    );
+    const { deps, calls } = fakeDeps();
+    await runCloudVolumeRepairPlan(plan_id, v.vm_id!, deps);
+    expect(calls).toHaveLength(0);
+    expect(await plan(plan_id)).toMatchObject({
+      state: "done",
+      outcome: "error",
+    });
+    // and the volume can be planned again (once its work is done)
+    await pool.query(
+      "UPDATE compute_resource_work SET state='done' WHERE resource_id=$1",
+      [v.vm_id],
+    );
+    await request(v);
   });
 
   test("a reclaimed attempt can't start a plan", async () => {
     const v = await volume();
-    const plan_id = await requestCloudVolumeRepairPlan({
-      actor_account_id: ADMIN,
-      volume_id: v.id,
-    });
-    const lease = { id: randomUUID(), worker_id: "w1", attempt: 1 };
-    await pool.query(
-      `INSERT INTO compute_resource_work(id, resource_id, action, idempotency_key,
-         state, locked_by, locked_at, attempt, created_at, updated_at)
-       VALUES ($1, $2, 'x', $3, 'in_progress', 'w2', NOW(), 2, NOW(), NOW())`,
-      [lease.id, v.vm_id, `lease-${lease.id}`],
+    const plan_id = await request(v);
+    const lease = await leaseFor(v.vm_id!);
+    await reclaim(lease);
+    const { deps, calls } = fakeDeps();
+    await runWithComputeWorkLease(lease, () =>
+      runCloudVolumeRepairPlan(plan_id, v.vm_id!, deps),
     );
-    const { deps, calls } = fakeDeps({});
-    await expect(
-      runWithComputeWorkLease(lease, () =>
-        runCloudVolumeRepairPlan(plan_id, deps),
-      ),
-    ).rejects.toThrow(/lease was lost/);
     expect(calls).toHaveLength(0);
-    expect(await getCloudVolumeRepairPlan(plan_id)).toMatchObject({
-      state: "queued",
-    });
+    expect(await plan(plan_id)).toMatchObject({ state: "queued" });
+  });
+
+  test("repair work never throws, and never touches the VM: a plan whose result can't be recorded", async () => {
+    const v = await volume();
+    const plan_id = await request(v);
+    await pool.query(
+      `ALTER TABLE compute_cloud_volume_repair_plans ADD CONSTRAINT no_done
+         CHECK (state <> 'done') NOT VALID`,
+    );
+    const { deps } = fakeDeps();
+    try {
+      await expect(
+        runCloudVolumeRepairWork(
+          {
+            resource_id: v.vm_id!,
+            action: REPAIR_PLAN_ACTION,
+            payload: { plan_id },
+          },
+          deps,
+        ),
+      ).resolves.toBeUndefined();
+    } finally {
+      await pool.query(
+        "ALTER TABLE compute_cloud_volume_repair_plans DROP CONSTRAINT no_done",
+      );
+    }
+    const { rows } = await pool.query(
+      "SELECT state, error FROM compute_vms WHERE id=$1",
+      [v.vm_id],
+    );
+    expect(rows).toEqual([{ state: "ready", error: null }]);
+  });
+
+  test("through the worker's real dispatch: repair work runs before the VM checks, and its failures never mark the VM failed", async () => {
+    const { handleComputeWork } = await import("../worker");
+    // (a VM the worker would skip: not a full managed VM)
+    const v = await volume();
+    const plan_id = await request(v);
+    await pool.query(
+      `ALTER TABLE compute_cloud_volume_repair_plans ADD CONSTRAINT no_done
+         CHECK (state <> 'done') NOT VALID`,
+    );
+    try {
+      await expect(
+        handleComputeWork({
+          id: randomUUID(),
+          resource_kind: "vm",
+          resource_id: v.vm_id!,
+          action: REPAIR_PLAN_ACTION,
+          payload: { plan_id },
+          attempt: 1,
+        } as any),
+      ).resolves.toBeUndefined();
+    } finally {
+      await pool.query(
+        "ALTER TABLE compute_cloud_volume_repair_plans DROP CONSTRAINT no_done",
+      );
+    }
+    const { rows } = await pool.query(
+      "SELECT state, error FROM compute_vms WHERE id=$1",
+      [v.vm_id],
+    );
+    expect(rows).toEqual([{ state: "ready", error: null }]);
+    // the dispatch reached the plan (it isn't skipped as the VM would be):
+    // with the default dependencies it ran and settled it (no cloud /home
+    // configuration here)
+    await handleComputeWork({
+      id: randomUUID(),
+      resource_kind: "vm",
+      resource_id: v.vm_id!,
+      action: REPAIR_PLAN_ACTION,
+      payload: { plan_id },
+      attempt: 1,
+    } as any);
+    expect(await plan(plan_id)).toMatchObject({ state: "done" });
   });
 
   test("work asking to apply a plan is refused and recorded, never run", async () => {
     const v = await volume();
-    await refuseCloudVolumeRepairApplyWork({
-      vm_id: v.vm_id!,
+    await runCloudVolumeRepairWork({
+      resource_id: v.vm_id!,
+      action: REPAIR_APPLY_ACTION,
       payload: { volume_id: v.id, plan_id: randomUUID() },
     });
     const { rows } = await pool.query(

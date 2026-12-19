@@ -4961,6 +4961,8 @@ export async function planCloudVolumeRepair(opts: {
 /** Site admins: a repair plan, for the admin who asked for it. */
 export async function getCloudVolumeRepairPlan(opts: {
   account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
   bay_id: string;
   volume_id: string;
   plan_id: string;

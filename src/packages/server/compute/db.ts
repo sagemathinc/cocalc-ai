@@ -1011,11 +1011,13 @@ export async function enqueueComputeWork(opts: {
    * requested while one runs runs after it (e.g. "Save /home now" during a
    * periodic save that read /home before the request) */
   dedupe?: "queued" | "active";
+  /** in this client's open transaction (e.g. with the record it serves) */
+  db?: { query: (sql: string, params?: any[]) => Promise<any> };
 }) {
   const id = randomUUID();
   const states =
     opts.dedupe === "queued" ? ["queued"] : ["queued", "in_progress"];
-  const { rowCount } = await pool().query(
+  const { rowCount } = await (opts.db ?? pool()).query(
     `INSERT INTO compute_resource_work (
        id, resource_kind, resource_id, action, idempotency_key, payload,
        state, attempt, not_before, created_at, updated_at

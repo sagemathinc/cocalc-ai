@@ -33,6 +33,7 @@ import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { isValidUUID } from "@cocalc/util/misc";
+import isAdmin from "@cocalc/server/accounts/is-admin";
 import { enqueueComputeWork } from "../db";
 import {
   ComputeWorkLeaseLostError,
@@ -65,9 +66,6 @@ export const REPAIR_APPLY_ACTION = "cloud_home_repair_apply";
 export const REPAIR_PLAN_TTL_MS = 15 * 60_000;
 /** a dry run verifies every candidate: bounded */
 export const REPAIR_PLAN_TIMEOUT_MS = 60 * 60_000;
-/** a plan queued or running longer than this is not "in progress" any
- * more (its work was lost, e.g. a crash before it was queued) */
-const REPAIR_PLAN_STALE_MS = 2 * REPAIR_PLAN_TIMEOUT_MS;
 const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
 const ERROR_MAX_CHARS = 300;
 
@@ -105,8 +103,10 @@ export interface RepairCandidate {
 export interface RepairPlanResult {
   outcome: Exclude<RepairPlanOutcome, "refused">;
   head_found?: RepairHeadFound;
-  /** opaque; admin summary only */
+  /** opaque; kept on the server only (never in a response) */
   head_validator?: string;
+  /** how the candidates were verified: always "full" for a plan */
+  verify?: "full";
   chosen?: RepairCandidate;
   candidates?: RepairCandidate[];
   would_set?: { snapshot_id: string; generation: number };
@@ -116,6 +116,9 @@ export interface RepairPlanResult {
 const SNAPSHOT_ID = /^[0-9a-f]{64}$/;
 /** an ETag or version id: printable, no spaces, bounded */
 const VALIDATOR = /^[\x21-\x7e]{1,200}$/;
+/** a snapshot's time: after 2000, before 3000 (seconds) */
+const MIN_SECONDS = 946_684_800;
+const MAX_SECONDS = 32_503_680_000;
 
 function generationOf(value: unknown): number | undefined {
   return Number.isSafeInteger(value) && (value as number) >= 0
@@ -129,10 +132,19 @@ function snapshotOf(value: unknown): string | undefined {
     : undefined;
 }
 
+/** A candidate as the dry run reports it: a full id, a time in range, and
+ * fully verified (verified: true). */
 function candidateOf(value: any): RepairCandidate | undefined {
   const snapshot_id = snapshotOf(value?.snapshot);
   const seconds = value?.time;
-  if (!snapshot_id || !Number.isSafeInteger(seconds) || seconds < 0) return;
+  if (!snapshot_id || value?.verified !== true) return;
+  if (
+    !Number.isSafeInteger(seconds) ||
+    seconds < MIN_SECONDS ||
+    seconds > MAX_SECONDS
+  ) {
+    return;
+  }
   return { snapshot_id, time: new Date(seconds * 1000).toISOString() };
 }
 
@@ -144,83 +156,118 @@ function headFoundOf(value: any): RepairHeadFound | undefined {
   if (snapshot_id) found.snapshot_id = snapshot_id;
   const generation = generationOf(value?.generation);
   if (generation != null) found.generation = generation;
+  // (a HEAD that names a snapshot names it in full)
+  if (state !== "missing" && state !== "unreadable" && !snapshot_id) return;
   return found;
 }
 
 function parseSummary(stdout: string): any {
   try {
     const value = JSON.parse(stdout.trim().split("\n").pop() ?? "");
-    return value && typeof value === "object" ? value : undefined;
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? value
+      : undefined;
   } catch {
     return undefined;
   }
 }
 
-/** The plan from a dry run's exit code and --json summary: only validated
- * fields (full snapshot ids, safe integers, known states), nothing else. */
+const MALFORMED = "the dry run's output isn't a valid plan";
+
+/** The plan from a dry run's exit code and --json summary (the pinned
+ * sb-cloud's repair-head): only validated fields, and only from a summary
+ * that is a dry run (applied: false), fully verified (verify: "full"), with
+ * a HEAD it recognises. Anything else is an error, never a plan. */
 export function classifyRepairHeadPlan(result: {
   exit_code: number;
   stdout: string;
 }): RepairPlanResult {
   const json = parseSummary(result.stdout);
-  const plan: Partial<RepairPlanResult> = {};
-  const head_found = headFoundOf(json?.head_found);
-  if (head_found) plan.head_found = head_found;
-  const validator = json?.head_validator;
+  if (!json) {
+    return {
+      outcome: "error",
+      error:
+        result.exit_code === -1
+          ? "the dry run timed out or couldn't start"
+          : `sb-cloud repair-head failed (exit ${result.exit_code})`,
+    };
+  }
+  if (json.applied !== false) {
+    // (a dry run never applies: whatever ran, it isn't ours to trust)
+    return { outcome: "error", error: MALFORMED };
+  }
+  if (json.verify !== "full") return { outcome: "error", error: MALFORMED };
+  const head_found = headFoundOf(json.head_found);
+  if (!head_found) return { outcome: "error", error: MALFORMED };
+  const plan: Partial<RepairPlanResult> = { head_found, verify: "full" };
+  const validator = json.head_validator;
   if (typeof validator === "string" && VALIDATOR.test(validator)) {
     plan.head_validator = validator;
   }
-  const chosen = candidateOf(json?.chosen);
-  if (result.exit_code === 0 && json) {
-    if (json.applied === true) {
-      // (a dry run never applies: whatever ran, it isn't ours to trust)
-      return { ...plan, outcome: "error", error: "unexpected apply" };
+  if (result.exit_code === 0) {
+    if (json.chosen == null && json.would_set == null) {
+      return head_found.state === "ok"
+        ? { ...plan, outcome: "nothing-to-repair" }
+        : { ...plan, outcome: "error", error: MALFORMED };
     }
+    const chosen = candidateOf(json.chosen);
     const snapshot_id = snapshotOf(json.would_set?.snapshot);
     const generation = generationOf(json.would_set?.generation);
-    if (snapshot_id && generation != null && chosen) {
-      if (chosen.snapshot_id !== snapshot_id) {
-        return { ...plan, outcome: "error", error: "inconsistent plan" };
-      }
-      return {
-        ...plan,
-        outcome: "ok",
-        chosen,
-        would_set: { snapshot_id, generation },
-      };
+    if (
+      !chosen ||
+      !snapshot_id ||
+      generation == null ||
+      generation < 1 ||
+      chosen.snapshot_id !== snapshot_id ||
+      (head_found.generation != null && generation <= head_found.generation)
+    ) {
+      return { ...plan, outcome: "error", error: MALFORMED };
     }
-    if (head_found?.state === "ok" && json.would_set == null) {
-      return { ...plan, outcome: "nothing-to-repair" };
-    }
-    return { ...plan, outcome: "error", error: "malformed plan" };
+    return {
+      ...plan,
+      outcome: "ok",
+      chosen,
+      would_set: { snapshot_id, generation },
+    };
   }
-  if (Array.isArray(json?.ambiguous) && json.ambiguous.length > 0 && chosen) {
+  if (result.exit_code === 1 && Array.isArray(json.ambiguous)) {
+    const chosen = candidateOf(json.chosen);
     const others = json.ambiguous.map(candidateOf);
-    if (others.every((c: RepairCandidate | undefined) => c != null)) {
-      return {
-        ...plan,
-        outcome: "ambiguous",
-        candidates: [chosen, ...(others as RepairCandidate[])],
-      };
+    if (
+      !chosen ||
+      others.length === 0 ||
+      others.some((c: RepairCandidate | undefined) => c == null)
+    ) {
+      return { ...plan, outcome: "error", error: MALFORMED };
     }
-    return { ...plan, outcome: "error", error: "malformed plan" };
+    return {
+      ...plan,
+      outcome: "ambiguous",
+      candidates: [chosen, ...(others as RepairCandidate[])],
+    };
   }
-  if (json && json.chosen == null && Array.isArray(json.rejected)) {
+  if (
+    result.exit_code === 1 &&
+    json.chosen == null &&
+    Array.isArray(json.rejected)
+  ) {
     return { ...plan, outcome: "verify-failed" };
   }
   return {
     ...plan,
     outcome: "error",
-    error:
-      result.exit_code === -1
-        ? "the dry run timed out or couldn't start"
-        : `sb-cloud repair-head failed (exit ${result.exit_code})`,
+    error: `sb-cloud repair-head failed (exit ${result.exit_code})`,
   };
 }
 
-/** argv of a dry run: no secret, never --apply. */
+/** argv of a dry run, for the pinned sb-cloud: `repair-head` takes no
+ * volume argument (the volume is SBCLOUD_NAME in the environment), only
+ * --apply (never passed), --verify and --snapshot, and the global --json.
+ * No secret is ever on it. */
 export function sbCloudRepairHeadPlanArgs(volume_id: string): string[] {
-  return ["repair-head", assertCloudVolumeId(volume_id), "--json"];
+  // (the volume id is checked here, though it travels in the environment)
+  assertCloudVolumeId(volume_id);
+  return ["repair-head", "--verify", "full", "--json"];
 }
 
 export function sbCloudRepairPlanEnv(opts: {
@@ -273,18 +320,22 @@ export function refuseCloudVolumeRepairApply(): never {
   throw new RepairApplyUnavailable();
 }
 
-/** the WHERE of a volume a plan may run on (alias v): a ready home volume
- * owned here, attached to a live VM also owned here, not under a
- * retention run */
+/** the WHERE of a volume a plan may run on (alias v): a home volume held
+ * for a repair (an active hold), ready and not being deleted, owned here,
+ * attached to a live VM also owned here, not under a retention run (which
+ * also never claims a held volume) */
 const PLANNABLE_SQL = `v.role='home' AND v.state='ready' AND v.vm_id IS NOT NULL
   AND v.password_encrypted IS NOT NULL AND v.owning_bay_id=$2
+  AND v.delete_requested_at IS NULL
+  AND v.repair_required_at IS NOT NULL AND v.repair_episode_id IS NOT NULL
   AND (v.retention_running_until IS NULL OR v.retention_running_until < NOW())
   AND EXISTS (SELECT 1 FROM compute_vms vm
                WHERE vm.id=v.vm_id AND vm.deleted_at IS NULL
                  AND vm.owning_bay_id=$2)`;
 
 /** On the bay that owns the volume: record the admin's plan request and
- * queue its dry run on the volume's VM. Returns the plan id. */
+ * queue its dry run on the volume's VM, in one transaction. Returns the
+ * plan id. */
 export async function requestCloudVolumeRepairPlan({
   actor_account_id,
   volume_id,
@@ -304,7 +355,6 @@ export async function requestCloudVolumeRepairPlan({
   const bay = getConfiguredBayId();
   const plan_id = randomUUID();
   const client = await getPool().connect();
-  let vm_id: string;
   try {
     await client.query("BEGIN");
     // (the volume's row, locked: its owner and its VM's must be this bay)
@@ -320,7 +370,8 @@ export async function requestCloudVolumeRepairPlan({
     if (!owned.length)
       throw new RepairRefused(NOT_OWNED_HERE, "not-owned-here");
     const { rows } = await client.query(
-      `SELECT v.id, v.vm_id, v.repair_revision, vm.instance_generation
+      `SELECT v.id, v.vm_id, v.owner_account_id, v.repair_revision,
+              v.repair_episode_id, vm.instance_generation
          FROM compute_cloud_volumes v
          JOIN compute_vms vm ON vm.id = v.vm_id
         WHERE v.id=$1 AND ${PLANNABLE_SQL}`,
@@ -328,15 +379,14 @@ export async function requestCloudVolumeRepairPlan({
     );
     if (!rows[0]) {
       throw new RepairRefused(
-        "refused: the volume isn't a ready home volume attached to a VM, or a retention run holds it",
+        "refused: the volume isn't held for a repair, or isn't a ready home volume attached to a VM, or is being deleted, or a retention run holds it",
         "not-eligible",
       );
     }
     const { rows: active } = await client.query(
       `SELECT 1 FROM compute_cloud_volume_repair_plans
-        WHERE volume_id=$1 AND state IN ('queued','running')
-          AND created > NOW() - ($2::bigint * interval '1 millisecond')`,
-      [volume_id, REPAIR_PLAN_STALE_MS],
+        WHERE volume_id=$1 AND state IN ('queued','running')`,
+      [volume_id],
     );
     if (active.length) {
       throw new RepairRefused(
@@ -344,22 +394,39 @@ export async function requestCloudVolumeRepairPlan({
         "in-progress",
       );
     }
-    vm_id = `${rows[0].vm_id}`;
+    const v = rows[0];
+    const vm_id = `${v.vm_id}`;
     await client.query(
       `INSERT INTO compute_cloud_volume_repair_plans
          (id, volume_id, vm_id, owning_bay_id, actor_account_id, mode, state,
-          repair_revision, instance_generation, created)
-       VALUES ($1, $2, $3, $4, $5, 'plan', 'queued', $6, $7, NOW())`,
+          repair_revision, repair_episode_id, instance_generation, created)
+       VALUES ($1, $2, $3, $4, $5, 'plan', 'queued', $6, $7, $8, NOW())`,
       [
         plan_id,
         volume_id,
         vm_id,
         bay,
         actor_account_id,
-        rows[0].repair_revision ?? 0,
-        rows[0].instance_generation ?? null,
+        v.repair_revision ?? 0,
+        v.repair_episode_id,
+        v.instance_generation ?? null,
       ],
     );
+    // (the work, in the same transaction: a plan is never left without it)
+    const work = await enqueueComputeWork({
+      resource_id: vm_id,
+      action: REPAIR_PLAN_ACTION,
+      idempotency_key: `cloud-home-repair-plan:${plan_id}`,
+      payload: { plan_id },
+      dedupe: "queued",
+      db: client,
+    });
+    if (!work) {
+      throw new RepairRefused(
+        "refused: a plan for this volume is already queued",
+        "in-progress",
+      );
+    }
     await recordCloudVolumeEvent(
       {
         volume_id,
@@ -368,7 +435,14 @@ export async function requestCloudVolumeRepairPlan({
         actor_kind: "admin",
         actor_account_id,
         idempotency_key: `cloud-home-repair-plan-requested:${plan_id}`,
-        details: { plan_id, vm_id, edge_bay_id: edge_bay_id ?? bay },
+        details: {
+          plan_id,
+          vm_id,
+          owner_account_id: v.owner_account_id ?? null,
+          repair_episode_id: `${v.repair_episode_id}`,
+          repair_revision: `${v.repair_revision ?? 0}`,
+          edge_bay_id: edge_bay_id ?? bay,
+        },
       },
       client,
     );
@@ -379,25 +453,12 @@ export async function requestCloudVolumeRepairPlan({
   } finally {
     client.release();
   }
-  const work = await enqueueComputeWork({
-    resource_id: vm_id,
-    action: REPAIR_PLAN_ACTION,
-    idempotency_key: `cloud-home-repair-plan:${plan_id}`,
-    payload: { plan_id },
-    dedupe: "queued",
-  });
-  if (!work) {
-    await finishPlan(plan_id, {
-      outcome: "error",
-      error: "the dry run couldn't be queued; try again",
-    });
-  }
   return plan_id;
 }
 
-/** The admin's view of a plan (allowlisted fields only), or undefined:
- * only on the bay that owns it, for its volume and the admin who asked for
- * it. */
+/** The admin's view of a plan (allowlisted fields only; the head validator
+ * stays on the server), or undefined: only on the bay that owns it, for its
+ * volume and the admin who asked for it. */
 export async function getCloudVolumeRepairPlan(
   plan_id: string,
   {
@@ -408,7 +469,7 @@ export async function getCloudVolumeRepairPlan(
   if (!isValidUUID(plan_id)) return undefined;
   const { rows } = await getPool().query(
     `SELECT id, volume_id, vm_id, owning_bay_id, state, outcome,
-            repair_revision, head_found, head_validator, chosen, candidates,
+            repair_revision, head_found, verify, chosen, candidates,
             would_set, error, created, finished_at, expires
        FROM compute_cloud_volume_repair_plans
       WHERE id=$1 AND owning_bay_id=$2
@@ -433,7 +494,7 @@ export async function getCloudVolumeRepairPlan(
     // (a decimal string: a bigint)
     revision: `${row.repair_revision}`,
     head_found: row.head_found ?? null,
-    head_validator: row.head_validator ?? null,
+    verify: (row.verify ?? null) as "full" | null,
     chosen: row.chosen ?? null,
     candidates: row.candidates ?? null,
     would_set: row.would_set ?? null,
@@ -446,33 +507,50 @@ export async function getCloudVolumeRepairPlan(
   };
 }
 
-async function finishPlan(
-  plan_id: string,
-  result: RepairPlanResult | { outcome: "refused"; error: string },
-): Promise<boolean> {
+type Settled = RepairPlanResult | { outcome: "refused"; error: string };
+
+/** Record a plan's result: under the current work lease (a reclaimed
+ * attempt commits nothing), once. Returns whether it was recorded. */
+async function finishPlan(plan_id: string, result: Settled): Promise<boolean> {
   const plan = result as RepairPlanResult;
+  const params = [
+    plan_id,
+    result.outcome,
+    plan.head_found ? JSON.stringify(plan.head_found) : null,
+    plan.head_validator ?? null,
+    plan.chosen ? JSON.stringify(plan.chosen) : null,
+    plan.candidates ? JSON.stringify(plan.candidates) : null,
+    plan.would_set ? JSON.stringify(plan.would_set) : null,
+    result.error
+      ? sanitizeSbCloudText(result.error).slice(0, ERROR_MAX_CHARS)
+      : null,
+    REPAIR_PLAN_TTL_MS,
+    plan.verify ?? null,
+  ];
+  const lease = computeWorkLeaseSql(params.length + 1);
   const { rowCount } = await getPool().query(
-    `UPDATE compute_cloud_volume_repair_plans
+    `${lease.cte} UPDATE compute_cloud_volume_repair_plans
         SET state='done', outcome=$2, head_found=$3::jsonb, head_validator=$4,
             chosen=$5::jsonb, candidates=$6::jsonb, would_set=$7::jsonb,
-            error=$8, finished_at=NOW(),
+            error=$8, finished_at=NOW(), verify=$10,
             expires=NOW() + ($9::bigint * interval '1 millisecond')
-      WHERE id=$1 AND state <> 'done'`,
-    [
-      plan_id,
-      result.outcome,
-      plan.head_found ? JSON.stringify(plan.head_found) : null,
-      plan.head_validator ?? null,
-      plan.chosen ? JSON.stringify(plan.chosen) : null,
-      plan.candidates ? JSON.stringify(plan.candidates) : null,
-      plan.would_set ? JSON.stringify(plan.would_set) : null,
-      result.error
-        ? sanitizeSbCloudText(result.error).slice(0, ERROR_MAX_CHARS)
-        : null,
-      REPAIR_PLAN_TTL_MS,
-    ],
+      WHERE id=$1 AND state <> 'done'${lease.clause}`,
+    [...params, ...lease.values],
   );
   return !!rowCount;
+}
+
+/** The current work lease is still this attempt's (true without one). */
+async function leaseHeld(): Promise<boolean> {
+  const current = currentComputeWorkLease();
+  if (!current) return true;
+  const { rows } = await getPool().query(
+    `SELECT 1 FROM compute_resource_work
+      WHERE id=$1 AND state='in_progress' AND locked_by=$2 AND attempt=$3`,
+    [current.id, current.worker_id, current.attempt],
+  );
+  if (!rows.length) markCurrentComputeWorkLeaseLost();
+  return rows.length > 0;
 }
 
 export interface RepairPlanDeps {
@@ -483,9 +561,13 @@ export interface RepairPlanDeps {
     args: string[];
     env: Record<string, string>;
     timeoutMs: number;
+    signal?: AbortSignal;
   }) => Promise<{ exit_code: number; stdout: string }>;
   mint: typeof mintCloudVolumeCredentials;
   retire: typeof retireCloudVolumeCredentials;
+  isAdmin: (account_id: string) => Promise<boolean>;
+  /** how often the lease is checked while sb-cloud runs (killed if lost) */
+  leaseCheckMs: number;
 }
 
 const defaultDeps: RepairPlanDeps = {
@@ -498,58 +580,114 @@ const defaultDeps: RepairPlanDeps = {
     spawnHubSbCloud({ ...opts, maxStdoutBytes: MAX_STDOUT_BYTES }),
   mint: mintCloudVolumeCredentials,
   retire: retireCloudVolumeCredentials,
+  isAdmin: (account_id) => isAdmin(account_id),
+  leaseCheckMs: 30_000,
 };
 
-/** The worker's run of a queued plan (compute work on the volume's VM).
- * Never throws for the plan's own failures: they are its outcome. */
+interface PlanRow {
+  id: string;
+  volume_id: string;
+  vm_id: string;
+  actor_account_id: string;
+  state: "queued" | "running" | "done";
+  repair_revision: number | string;
+  repair_episode_id: string;
+  instance_generation: number | string | null;
+}
+
+const CHANGED =
+  "the volume changed since the plan was requested (its hold ended or was marked again, it moved, was detached or deleted, its VM has a new instance, or a retention run holds it): request a new plan";
+
+/** The worker's handling of repair work (compute work on a VM): a plan's
+ * dry run, or a refused apply. Never throws: its failures are the plan's
+ * outcome, and never the VM's state or error. */
+export async function runCloudVolumeRepairWork(
+  row: { resource_id: string; action: string; payload?: any },
+  overrides: Partial<RepairPlanDeps> = {},
+): Promise<void> {
+  try {
+    if (row.action === REPAIR_APPLY_ACTION) {
+      await refuseCloudVolumeRepairApplyWork({
+        vm_id: row.resource_id,
+        payload: row.payload,
+      });
+      return;
+    }
+    const plan_id = row.payload?.plan_id;
+    if (typeof plan_id !== "string" || !isValidUUID(plan_id)) return;
+    await runCloudVolumeRepairPlan(plan_id, row.resource_id, overrides);
+  } catch (err) {
+    // (a lost lease, or the database: logged; the plan is settled by the
+    //  work's next attempt, or stays for the admin to see)
+    logger.warn("cloud /home repair work failed", {
+      vm_id: row.resource_id,
+      action: row.action,
+      err: sanitizeSbCloudText(`${(err as Error)?.message ?? err}`).slice(
+        0,
+        ERROR_MAX_CHARS,
+      ),
+    });
+  }
+}
+
+/** A plan's dry run, by the work on `resource_id` (the plan's VM). */
 export async function runCloudVolumeRepairPlan(
   plan_id: string,
+  resource_id: string,
   overrides: Partial<RepairPlanDeps> = {},
 ): Promise<void> {
   const deps = { ...defaultDeps, ...overrides };
   const bay = getConfiguredBayId();
+  const { rows } = await getPool().query(
+    `SELECT id, volume_id, vm_id, actor_account_id, state, repair_revision,
+            repair_episode_id, instance_generation
+       FROM compute_cloud_volume_repair_plans
+      WHERE id=$1 AND owning_bay_id=$2 AND mode='plan'`,
+    [plan_id, bay],
+  );
+  const plan = rows[0] as PlanRow | undefined;
+  if (!plan || plan.state === "done") return;
+  const settle = async (result: Settled) => {
+    try {
+      if (await finishPlan(plan_id, result)) await auditDone(plan, result);
+    } catch (err) {
+      // (this attempt was replaced: it records nothing; its successor
+      //  settles the plan)
+      if (err instanceof ComputeWorkLeaseLostError) return;
+      throw err;
+    }
+  };
+  if (`${plan.vm_id}` !== resource_id) {
+    // (work for another VM than the plan's: never runs it)
+    return await settle({
+      outcome: "refused",
+      error: "the work was for another VM than the plan's",
+    });
+  }
+  if (plan.state === "running") {
+    // (an earlier attempt started it and was replaced, e.g. a crash: never
+    //  run twice; settled under this attempt's lease)
+    return await settle({
+      outcome: "error",
+      error: "the dry run was interrupted; request a new plan",
+    });
+  }
   // (claimed under the work lease: a reclaimed attempt can't start it)
   const lease = computeWorkLeaseSql(2);
-  const { rows } = await getPool().query(
+  const claimed = await getPool().query(
     `${lease.cte} UPDATE compute_cloud_volume_repair_plans
         SET state='running', started_at=NOW()
-      WHERE id=$1 AND state='queued' AND mode='plan'${lease.clause}
-      RETURNING volume_id, vm_id, actor_account_id, repair_revision,
-                instance_generation`,
+      WHERE id=$1 AND state='queued'${lease.clause}`,
     [plan_id, ...lease.values],
   );
-  const plan = rows[0];
-  if (!plan) {
-    if (currentComputeWorkLease()) {
-      const { rows: held } = await getPool().query(
-        `SELECT 1 FROM compute_resource_work
-          WHERE id=$1 AND state='in_progress' AND locked_by=$2 AND attempt=$3`,
-        lease.values,
-      );
-      if (!held.length) {
-        markCurrentComputeWorkLeaseLost();
-        throw new ComputeWorkLeaseLostError();
-      }
-    }
-    return; // (done or running already: nothing to do)
-  }
-  const volume_id = `${plan.volume_id}`;
-  let result: RepairPlanResult | { outcome: "refused"; error: string };
+  if (!claimed.rowCount) return;
+  let result: Settled;
   try {
-    result = await dryRun(
-      {
-        volume_id,
-        vm_id: `${plan.vm_id}`,
-        repair_revision: plan.repair_revision,
-        instance_generation: plan.instance_generation,
-      },
-      bay,
-      deps,
-    );
+    result = await dryRun(plan, bay, deps);
   } catch (err) {
     logger.warn("cloud /home repair plan could not run", {
       plan_id,
-      volume_id,
+      volume_id: plan.volume_id,
       err: sanitizeSbCloudText(`${(err as Error)?.message ?? err}`).slice(
         0,
         ERROR_MAX_CHARS,
@@ -557,44 +695,46 @@ export async function runCloudVolumeRepairPlan(
     });
     result = { outcome: "error", error: "the dry run couldn't run" };
   }
-  if (await finishPlan(plan_id, result)) {
-    await recordCloudVolumeEvent({
-      volume_id,
-      action: "cloud_home_repair_plan_done",
-      status: result.outcome === "ok" ? "success" : "failure",
-      actor_kind: "worker",
-      actor_account_id: plan.actor_account_id,
-      idempotency_key: `cloud-home-repair-plan-done:${plan_id}`,
-      details: {
-        plan_id,
-        outcome: result.outcome,
-        chosen: (result as RepairPlanResult).chosen?.snapshot_id ?? null,
-      },
-    }).catch((err) =>
-      logger.error("cloud /home repair plan audit not recorded", {
-        plan_id,
-        err: `${err}`.slice(0, 200),
-      }),
-    );
+  // (a result is recorded only if the volume is still as planned: never a
+  //  stale success)
+  if (result.outcome !== "refused" && !(await stillPlannable(plan, bay))) {
+    result = { outcome: "refused", error: CHANGED };
   }
+  await settle(result);
 }
 
-/** The volume as the plan was requested for, still: plannable, attached
- * to the same VM, at the same repair revision and VM instance generation
- * (else the work is stale and sb-cloud never runs). */
-async function stillPlannable(
-  plan: {
-    volume_id: string;
-    vm_id: string;
-    repair_revision: number | string;
-    instance_generation: number | string | null;
-  },
-  bay: string,
-) {
+async function auditDone(plan: PlanRow, result: Settled): Promise<void> {
+  const chosen = (result as RepairPlanResult).chosen;
+  await recordCloudVolumeEvent({
+    volume_id: `${plan.volume_id}`,
+    action: "cloud_home_repair_plan_done",
+    status: result.outcome === "ok" ? "success" : "failure",
+    actor_kind: "worker",
+    actor_account_id: plan.actor_account_id,
+    idempotency_key: `cloud-home-repair-plan-done:${plan.id}`,
+    details: {
+      plan_id: `${plan.id}`,
+      outcome: result.outcome,
+      chosen: chosen?.snapshot_id ?? null,
+      chosen_time: chosen?.time ?? null,
+    },
+  }).catch((err) =>
+    logger.error("cloud /home repair plan audit not recorded", {
+      plan_id: plan.id,
+      err: `${err}`.slice(0, 200),
+    }),
+  );
+}
+
+/** The volume as the plan was requested for, still: plannable (held, in
+ * the same hold episode, at the same repair revision), attached to the
+ * same VM, at the same VM instance generation (else the work is stale and
+ * sb-cloud never runs, or its result isn't recorded). */
+async function stillPlannable(plan: PlanRow, bay: string) {
   const { rows } = await getPool().query(
     `SELECT v.id, v.bucket, v.role, v.owning_bay_id FROM compute_cloud_volumes v
       WHERE v.id=$1 AND ${PLANNABLE_SQL}
-        AND v.vm_id=$3 AND v.repair_revision=$4
+        AND v.vm_id=$3 AND v.repair_revision=$4 AND v.repair_episode_id=$6
         AND EXISTS (SELECT 1 FROM compute_vms vm
                      WHERE vm.id=v.vm_id
                        AND vm.instance_generation IS NOT DISTINCT FROM $5::bigint)`,
@@ -604,6 +744,7 @@ async function stillPlannable(
       plan.vm_id,
       plan.repair_revision,
       plan.instance_generation,
+      plan.repair_episode_id,
     ],
   );
   return rows[0] as
@@ -612,30 +753,29 @@ async function stillPlannable(
 }
 
 async function dryRun(
-  plan: {
-    volume_id: string;
-    vm_id: string;
-    repair_revision: number | string;
-    instance_generation: number | string | null;
-  },
+  plan: PlanRow,
   bay: string,
   deps: RepairPlanDeps,
-): Promise<RepairPlanResult | { outcome: "refused"; error: string }> {
-  const { volume_id, vm_id } = plan;
-  const volume = await stillPlannable(plan, bay);
-  if (!volume) {
+): Promise<Settled> {
+  const volume_id = `${plan.volume_id}`;
+  const vm_id = `${plan.vm_id}`;
+  // (the admin who asked must still be one)
+  if (!(await deps.isAdmin(`${plan.actor_account_id}`))) {
     return {
       outcome: "refused",
-      error:
-        "the volume changed since the plan was requested (moved, detached, deleted, held again, a new VM instance, or a retention run): request a new plan",
+      error: "the admin who asked for this plan is no longer a site admin",
     };
   }
+  const volume = await stillPlannable(plan, bay);
+  if (!volume) return { outcome: "refused", error: CHANGED };
   const config = await deps.config();
   if (!config)
     return { outcome: "error", error: "cloud /home isn't configured" };
   const binary = await deps.binary();
   let dir: string | undefined;
   let creds: MintedCloudHomeCredentials | undefined;
+  const abort = new AbortController();
+  let watch: ReturnType<typeof setInterval> | undefined;
   try {
     dir = await makeHubRunDir("repair-plan");
     const env = sbCloudRepairPlanEnv({
@@ -668,14 +808,35 @@ async function dryRun(
       await getCloudVolumePassword(volume),
       { mode: 0o600, flag: "wx" },
     );
+    // (immediately before the run: still as planned, still this attempt's)
+    if (!(await stillPlannable(plan, bay))) {
+      return { outcome: "refused", error: CHANGED };
+    }
+    if (!(await leaseHeld())) {
+      return { outcome: "error", error: "the work lease was lost" };
+    }
+    // (killed if the lease is lost while it runs)
+    watch = setInterval(() => {
+      leaseHeld().then(
+        (held) => {
+          if (!held) abort.abort();
+        },
+        () => {},
+      );
+    }, deps.leaseCheckMs);
     const result = await deps.runner({
       binary: binary.path,
       args: sbCloudRepairHeadPlanArgs(volume_id),
       env,
       timeoutMs: REPAIR_PLAN_TIMEOUT_MS,
+      signal: abort.signal,
     });
+    if (abort.signal.aborted) {
+      return { outcome: "error", error: "the work lease was lost" };
+    }
     return classifyRepairHeadPlan(result);
   } finally {
+    if (watch) clearInterval(watch);
     if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
     if (creds) {
       await deps

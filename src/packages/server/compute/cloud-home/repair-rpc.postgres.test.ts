@@ -65,7 +65,12 @@ jest.mock("@cocalc/server/conat/api/dangerous-session-auth", () => ({
 import { SCHEMA } from "@cocalc/util/schema";
 import { syncSchema } from "@cocalc/database/postgres/schema";
 import * as ownerRouting from "@cocalc/server/compute/owner-resource-routing";
-import { ensureCloudVolume, recordCloudVolumeInitialized } from "./volumes";
+import * as ownerMutation from "@cocalc/server/compute/owner-resource-mutation";
+import {
+  ensureCloudVolume,
+  recordCloudVolumeInitialized,
+  recordCloudVolumeRepairRequired,
+} from "./volumes";
 import {
   applyCloudVolumeRepairPlan,
   assertCloudVolumeRepairBeforeRouting,
@@ -117,9 +122,12 @@ describePostgres("the admin RPCs of a cloud /home HEAD repair", () => {
     isAdminMock.mockClear();
     freshAuthMock.mockClear();
     await pool.query("DELETE FROM central_log");
-    routingSpies = Object.keys(ownerRouting)
-      .filter((name) => typeof (ownerRouting as any)[name] === "function")
-      .map((name) => jest.spyOn(ownerRouting as any, name));
+    // (every function of both modules)
+    routingSpies = [ownerRouting, ownerMutation].flatMap((mod: any) =>
+      Object.keys(mod)
+        .filter((name) => typeof mod[name] === "function")
+        .map((name) => jest.spyOn(mod, name)),
+    );
   });
   afterEach(() => {
     // no repair call looks a volume up across bays
@@ -144,6 +152,9 @@ describePostgres("the admin RPCs of a cloud /home HEAD repair", () => {
       instance: `${vm_id}:g1`,
     });
     await recordCloudVolumeInitialized(v.id);
+    await recordCloudVolumeRepairRequired(v.id, "HEAD needs repair", {
+      push: false,
+    });
     return v;
   }
 
@@ -236,14 +247,19 @@ describePostgres("the admin RPCs of a cloud /home HEAD repair", () => {
       state: "queued",
       apply: "unavailable",
     });
-    expect(
-      await getCloudVolumeRepairPlanRpc({
-        account_id: ADMIN,
-        bay_id: "bay-0",
-        volume_id: v.id,
-        plan_id: plan.plan_id,
-      }),
-    ).toMatchObject({ plan_id: plan.plan_id });
+    // (the head validator stays on the server)
+    expect(plan).not.toHaveProperty("head_validator");
+    freshAuthMock.mockClear();
+    const polled = await getCloudVolumeRepairPlanRpc({
+      account_id: ADMIN,
+      bay_id: "bay-0",
+      volume_id: v.id,
+      plan_id: plan.plan_id,
+    });
+    expect(polled).toMatchObject({ plan_id: plan.plan_id });
+    expect(polled).not.toHaveProperty("head_validator");
+    // (fresh auth on a poll too)
+    expect(freshAuthMock).toHaveBeenCalledTimes(1);
     // another admin, another volume: no such plan (and audited)
     for (const opts of [
       { account_id: OTHER_ADMIN, volume_id: v.id },
@@ -325,6 +341,23 @@ describePostgres("the admin RPCs of a cloud /home HEAD repair", () => {
       [v.vm_id, foreign.vm_id],
     );
     expect(rows).toEqual([]);
+  });
+
+  test("an admin who passed the check where the call arrived but isn't one on the owning bay any more: one refusal, no effects", async () => {
+    const v = await volume();
+    const args = [{ bay_id: "bay-0", volume_id: v.id }];
+    await assertCloudVolumeRepairBeforeRouting({
+      name: "compute.planCloudVolumeRepair",
+      args,
+      account_id: ADMIN,
+    });
+    admins.delete(ADMIN);
+    await expect(
+      planCloudVolumeRepair({ account_id: ADMIN, ...args[0] }),
+    ).rejects.toThrow(REPAIR_ADMIN_ONLY);
+    expect((await refusals()).map((r) => r.code)).toEqual(["not-admin"]);
+    expect(await planRows(v.id)).toEqual([]);
+    expect(freshAuthMock).not.toHaveBeenCalled();
   });
 
   test("applying a plan: apply-unavailable, audited", async () => {

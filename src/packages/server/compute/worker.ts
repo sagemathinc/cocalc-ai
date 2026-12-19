@@ -206,8 +206,7 @@ import { sweepCloudVolumeRepairAlerts } from "./cloud-home/repair-alerts";
 import {
   REPAIR_APPLY_ACTION,
   REPAIR_PLAN_ACTION,
-  refuseCloudVolumeRepairApplyWork,
-  runCloudVolumeRepairPlan,
+  runCloudVolumeRepairWork,
 } from "./cloud-home/repair-plan";
 import {
   refreshVmHomeBuckets,
@@ -4690,26 +4689,14 @@ export async function handleComputeWork(row: ComputeWorkRow) {
         );
     }
   }
+  if (row.action === REPAIR_PLAN_ACTION || row.action === REPAIR_APPLY_ACTION) {
+    // (cloud /home repair work: about the VM's volume, not the VM: before
+    //  the VM checks below, which may skip it or run or stop the VM instead;
+    //  it never throws, so its failures never become the VM's state)
+    return await runCloudVolumeRepairWork(row);
+  }
   let vm = await getComputeVmById(row.resource_id);
   if (!isComputeVmV2(vm)) return;
-  // (cloud /home repair work: about the VM's volume, not the VM's state, so
-  //  before the funding and schedule checks below, which may run or stop
-  //  the VM instead of the queued action)
-  if (row.action === REPAIR_PLAN_ACTION) {
-    // an admin's dry run (writes nothing to the volume); its own failures
-    // are its outcome
-    const plan_id = row.payload?.plan_id;
-    if (typeof plan_id === "string") await runCloudVolumeRepairPlan(plan_id);
-    return;
-  }
-  if (row.action === REPAIR_APPLY_ACTION) {
-    // never queued in this version: refused, recorded, never run (a
-    // replayed or hand-made row can't apply a repair)
-    return await refuseCloudVolumeRepairApplyWork({
-      vm_id: vm.id,
-      payload: row.payload,
-    });
-  }
   if (stopCleanupPending(vm) && STOP_CLEANUP_FIRST.has(row.action)) {
     // a stop deleted the server but not its boot disk: that disk is deleted
     // before anything else happens to the VM (a start would create one of
