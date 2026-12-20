@@ -334,4 +334,11 @@ export interface VolumeDetails {
   callback_url: string;
   created_at: string;
   updated_at: string;
+  /** (GET core/volumes/{id}) the VMs it is or was attached to */
+  attachments?: Array<{
+    id?: number;
+    instance_id?: number;
+    device?: string;
+    status?: string;
+  }>;
 }

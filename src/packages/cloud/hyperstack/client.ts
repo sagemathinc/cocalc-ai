@@ -703,6 +703,38 @@ export async function getVolumes(cache = true): Promise<VolumeDetails[]> {
   return volumes;
 }
 
+/** One volume by id (GET core/volumes/{volume_id}), never cached. */
+export async function getVolume(id: number): Promise<VolumeDetails> {
+  if (!Number.isInteger(id) || id <= 0)
+    throw Error("volume id must be a positive integer");
+  const { volume } = await call({
+    method: "get",
+    url: `core/volumes/${id}`,
+  });
+  return volume;
+}
+
+/** Every volume (with `search`, those whose name contains it,
+ * case-insensitive), across all pages of GET core/volumes, never cached. */
+export async function searchVolumes(search?: string): Promise<VolumeDetails[]> {
+  const pageSize = 100;
+  const all: VolumeDetails[] = [];
+  for (let page = 1; page <= 1000; page += 1) {
+    const { volumes } = await call({
+      method: "get",
+      url: "core/volumes",
+      params: {
+        params:
+          search == null ? { page, pageSize } : { search, page, pageSize },
+      },
+    });
+    const got: VolumeDetails[] = volumes ?? [];
+    all.push(...got);
+    if (got.length < pageSize) return all;
+  }
+  throw Error(`too many Hyperstack volumes match '${search ?? ""}'`);
+}
+
 export async function createVolume(params: {
   name: string;
   size: number; // in GB

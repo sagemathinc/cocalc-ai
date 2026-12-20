@@ -472,6 +472,8 @@ The worker's SSH connections to a cloud /home VM carry the R2 credentials and th
 
 Each of these is a gate; the launch health check "Managed VM cloud /home" (Admin) shows the first three.
 
+- [ ] **Each site's own Hyperstack namespace:** `COCALC_COMPUTE_DEPLOYMENT_ID` is set on every hub, unique per site, and recorded here per site. Hyperstack names (environments, volumes, VMs) are matched by prefix, and one Hyperstack account may serve several sites; without it the hub does nothing on Hyperstack. Set it before any Hyperstack VM exists on the site: names made under another value are not this site's.
+- [ ] **Every provider switch set explicitly on every site, and recorded:** `compute_vm_gcp_enabled`, `project_hosts_nebius_enabled`, `compute_vm_hyperstack_enabled`, `compute_vm_runpod_enabled` (don't rely on the defaults).
 - [ ] **The pinned sb-cloud has forget and prune** (sagebrush-agent #1131) and runs on the hub (the health check runs `sb-cloud --help` through the sandbox; see "Installing sb-cloud").
 - [ ] **Scheduled retention is on** (`managed_vm_home_retention_enabled`), and `managed_vm_home_allow_without_retention` is off. Without retention every saved version of /home, including deleted files, is kept forever.
 - [ ] **One full retention run recorded** on a real volume: a `cloud_home_retention_run` audit event, `stored_bytes` set, no `retention_error`.

@@ -29,8 +29,13 @@ jest.mock("@cocalc/cloud", () => {
   return { ...actual, HyperstackManagedVmCloud };
 });
 jest.mock("@cocalc/cloud/hyperstack/client", () => ({
-  getVolumes: async () => mockVolumes,
+  searchVolumes: async (search?: string) =>
+    mockVolumes.filter((v) => !search || `${v.name}`.includes(search)),
   getVirtualMachines: async () => [],
+}));
+jest.mock("../config", () => ({
+  ...jest.requireActual("../config"),
+  getComputeVmConfig: async () => ({ environment: "production" }),
 }));
 jest.mock("./hyperstack-catalog", () => ({
   ...jest.requireActual("./hyperstack-catalog"),
@@ -232,7 +237,13 @@ describe("volumes and the home device", () => {
 
   it("attaches by the volume's id and returns the reported device", async () => {
     mockVolumes = [
-      { id: 57, name: "cocalc-vol-abc", size: 50, attachments: [] },
+      {
+        id: 57,
+        name: "cocalc-vol-abc",
+        size: 50,
+        environment: { name: "cocalc-vm-canada-1" },
+        attachments: [],
+      },
     ];
     mockAttach.mockResolvedValue({ device: "/dev/disk/by-id/virtio-abc" });
     await expect(
@@ -264,6 +275,45 @@ describe("volumes and the home device", () => {
       status: "in-use",
       users: ["1211"],
     });
+  });
+
+  it("a volume of the same name in another environment is not this row's", async () => {
+    mockVolumes = [
+      {
+        id: 58,
+        name: "cocalc-vol-abc",
+        size: 50,
+        environment: { name: "other-deployment-canada-1" },
+        attachments: [],
+      },
+    ];
+    await expect(
+      adapter.volumes!.inspect(volume, creds),
+    ).resolves.toBeUndefined();
+    await expect(
+      adapter.volumes!.attachToRunningVm!(
+        { provider_instance_id: "1211" } as any,
+        volume,
+        creds,
+      ),
+    ).rejects.toThrow("is missing");
+    expect(mockAttach).not.toHaveBeenCalled();
+  });
+
+  it("two of the same name in this environment are refused, not guessed", async () => {
+    const one = {
+      name: "cocalc-vol-abc",
+      size: 50,
+      environment: { name: "cocalc-vm-canada-1" },
+      attachments: [],
+    };
+    mockVolumes = [
+      { id: 57, ...one },
+      { id: 59, ...one },
+    ];
+    await expect(adapter.volumes!.inspect(volume, creds)).rejects.toThrow(
+      "more than one Hyperstack volume",
+    );
   });
 
   it("inspect is undefined for a missing volume", async () => {
@@ -318,5 +368,60 @@ describe("capabilities", () => {
       egressBilled: false,
       windowsSupported: false,
     });
+  });
+});
+
+describe("each site's own namespace on a shared Hyperstack account", () => {
+  const saved = process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
+  afterEach(() => {
+    if (saved == null) delete process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
+    else process.env.COCALC_COMPUTE_DEPLOYMENT_ID = saved;
+  });
+
+  it("without COCALC_COMPUTE_DEPLOYMENT_ID nothing is done on Hyperstack", async () => {
+    delete process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
+    await expect(adapter.getContext!("CANADA-1")).rejects.toThrow(
+      "Hyperstack needs this site's own resource namespace",
+    );
+  });
+
+  it("two sites get distinct prefixes, never the shared legacy one, so neither finds the other's volume", async () => {
+    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "site-a";
+    const a = (await adapter.getContext!("CANADA-1")).creds as any;
+    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "site-b";
+    const b = (await adapter.getContext!("CANADA-1")).creds as any;
+    expect(a.prefix).not.toBe(b.prefix);
+    expect(a.prefix).not.toBe("cocalc-vm");
+    expect(b.prefix).not.toBe("cocalc-vm");
+    // site A's volume, under site A's environment, as Hyperstack lists it
+    const volume: any = {
+      provider_disk_id: "cocalc-vol-shared-name",
+      region: "CANADA-1",
+      metadata: {},
+    };
+    mockVolumes = [
+      {
+        id: 61,
+        name: "cocalc-vol-shared-name",
+        size: 50,
+        environment: { name: `${a.prefix}-canada-1` },
+        attachments: [],
+      },
+    ];
+    await expect(adapter.volumes!.inspect(volume, a)).resolves.toMatchObject({
+      id: "61",
+    });
+    await expect(adapter.volumes!.inspect(volume, b)).resolves.toBeUndefined();
+    // (site B's delete finds nothing of its own: no delete call is made; the
+    //  mocked cloud has no deleteVolume, so a call would reject)
+    await expect(adapter.volumes!.delete(volume, b)).resolves.toBeUndefined();
+    await expect(
+      adapter.volumes!.attachToRunningVm!(
+        { provider_instance_id: "1211" } as any,
+        volume,
+        b,
+      ),
+    ).rejects.toThrow("is missing");
+    expect(mockAttach).not.toHaveBeenCalled();
   });
 });
