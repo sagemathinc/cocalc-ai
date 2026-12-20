@@ -48,7 +48,12 @@ function harness({
       : {}),
   };
   const api: any = {
-    getCatalog: async () => ({ sponsored_home_volumes: supported }),
+    // (a site with GCP turned on: the CLI's default provider)
+    getCatalog: async () => ({
+      sponsored_home_volumes: supported,
+      providers: ["gcp"],
+      defaults: { provider: "gcp", machine_type: "e2-standard-2" },
+    }),
     getVolume: async () => current,
   };
   for (const method of [
