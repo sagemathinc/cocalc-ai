@@ -188,6 +188,7 @@ import {
   readyVmMetadata,
 } from "./worker";
 import { ComputeCapacityError } from "./providers/types";
+import { ProviderTurnedOffError } from "./provider";
 
 function vm(provider: string) {
   return {
@@ -412,6 +413,17 @@ describe("a provider switched off", () => {
     await startWork(spaced(0)).catch(() => undefined);
     expect(providerCalls).toContain("set machine type");
     expect(providerCalls).toContain("start");
+  });
+
+  it("switched off between the worker's check and the provider call: the backstop's refusal stops the VM, not counted as a failure", async () => {
+    vmRow = vm("hyperstack");
+    createError = new ProviderTurnedOffError("hyperstack");
+    await startWork(spaced(0));
+    expect(vmRow).toMatchObject({
+      desired_state: "stopped",
+      error: expect.stringMatching(/is turned off on this site/),
+    });
+    expect(vmRow.metadata.provision_failures).toBeUndefined();
   });
 
   it("(control) with the switch on, the same start reaches the provider", async () => {

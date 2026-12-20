@@ -4673,6 +4673,10 @@ async function reconcile(vm: ComputeVmRow) {
     vm = interrupted;
   }
   if (shouldReplaceNebiusSpotInterruption(vm)) {
+    // (a replacement creates an instance: none while the provider is off;
+    //  the preempted VM is stopped with the reason instead)
+    if (await providerSwitchedOff(vm.provider))
+      return await stopForProviderTurnedOff(vm);
     denyCourseVmMutation(vm, "Provider generation replacement");
     // A stopped Nebius preemptible instance can be evicted again immediately
     // when restarted on the same placement. Recreate only the instance so the

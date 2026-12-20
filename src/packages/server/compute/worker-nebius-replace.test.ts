@@ -44,6 +44,22 @@ const mockSettings: Record<string, unknown> = {
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({ ...mockSettings }),
 }));
+// (Nebius Spot isn't offered yet; a test may offer it, to reach the
+//  replacement of a preempted Spot instance)
+let mockNebiusSpotOffered = false;
+jest.mock("@cocalc/util/compute-vm-providers", () => {
+  const actual = jest.requireActual("@cocalc/util/compute-vm-providers");
+  return {
+    ...actual,
+    getManagedComputeProviderCapabilities: (provider: string) => {
+      const capabilities =
+        actual.getManagedComputeProviderCapabilities(provider);
+      return provider === "nebius" && mockNebiusSpotOffered
+        ? { ...capabilities, supportsSpot: true }
+        : capabilities;
+    },
+  };
+});
 jest.mock("./scheduled-stop", () => {
   const actual = jest.requireActual("./scheduled-stop");
   return {
@@ -372,6 +388,62 @@ describe("reconcile of a Nebius Spot VM that Nebius stopped (#684)", () => {
     expect(actions(appendComputeEvent)).toEqual(["spot_interrupted"]);
     expect(vmRow.state).toBe("recovering");
     expect(actions(enqueueComputeWork)).not.toContain("stop");
+  });
+});
+
+describe("replacing a preempted Nebius Spot instance on a provider switched off", () => {
+  const recovering = () =>
+    nebiusVm({
+      state: "recovering",
+      spot_recovery_state: {
+        phase: "retrying_spot",
+        last_preempted_at: "2026-11-06T00:00:00.000Z",
+      },
+    });
+  beforeEach(() => {
+    for (const m of [
+      updateComputeVm,
+      replaceProviderComputeInstance,
+      inspectProviderComputeVm,
+      nebiusComputeSpotPriceStopCap,
+    ])
+      m.mockReset();
+    updateComputeVm.mockImplementation(async (_id: string, patch: any) => {
+      vmRow = { ...vmRow, ...patch };
+      return vmRow;
+    });
+    replaceProviderComputeInstance.mockRejectedValue(
+      new Error("replace reached"),
+    );
+    inspectProviderComputeVm.mockResolvedValue(preempted());
+    nebiusComputeSpotPriceStopCap.mockResolvedValue(undefined);
+    mockNebiusSpotOffered = true;
+  });
+  afterEach(() => {
+    mockNebiusSpotOffered = false;
+    replaceProviderComputeInstance.mockReset();
+    replaceProviderComputeInstance.mockResolvedValue(undefined);
+  });
+
+  it("no replacement: the VM is stopped with the reason", async () => {
+    vmRow = recovering();
+    mockSettings.project_hosts_nebius_enabled = false;
+    try {
+      await work(vmRow, "reconcile", "reconcile-off");
+    } finally {
+      mockSettings.project_hosts_nebius_enabled = true;
+    }
+    expect(replaceProviderComputeInstance).not.toHaveBeenCalled();
+    expect(vmRow.desired_state).toBe("stopped");
+    expect(vmRow.error).toMatch(/is turned off on this site/);
+  });
+
+  it("(control) switched on: the instance is replaced", async () => {
+    vmRow = recovering();
+    await expect(work(vmRow, "reconcile", "reconcile-on")).rejects.toThrow(
+      "replace reached",
+    );
+    expect(replaceProviderComputeInstance).toHaveBeenCalledTimes(1);
   });
 });
 
