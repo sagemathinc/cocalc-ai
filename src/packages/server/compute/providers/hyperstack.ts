@@ -492,8 +492,10 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
       }),
     // (a settlement's strict read: the complete list, every page, or it
     //  throws; any volume of the name, in any environment, means present.
-    //  Read-only: its own context, which needs this hub's existing namespace
-    //  binding and claim, and never makes them.)
+    //  No provider or namespace writes: its own context, which needs this
+    //  hub's existing namespace binding and claim, and never makes them.
+    //  Reading the site settings can, as on every path, migrate a legacy
+    //  plaintext secret setting; that is the settings layer's own write.)
     settlementAbsent: async (volume) => {
       const name = volume.provider_disk_id;
       // (only a name in the form this site creates: anything else can't be

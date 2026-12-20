@@ -4,10 +4,13 @@
  */
 
 // A settlement's strict read, through the real Hyperstack client, the real
-// namespace check and the real adapter, against a fake HTTP API: it is
-// read-only (a hub with no namespace binding yet is refused before anything
-// is written, here or on Hyperstack), and a malformed but successful reply
-// (a volume without a usable name) is refused, never taken as absent.
+// namespace check and the real adapter, against a fake HTTP API: it makes no
+// provider or namespace writes (a hub with no namespace binding yet is
+// refused before any: no environment, claim key or binding is made), and a
+// malformed but successful reply (a volume without a usable name) is
+// refused, never taken as absent. (Reading the site settings may, as on
+// every path, migrate a legacy plaintext secret setting; that is the
+// settings layer's own write, not this read's: it is mocked here.)
 
 const mockStore: Record<string, any[]> = {
   keypairs: [],
@@ -78,10 +81,12 @@ jest.mock("axios", () => ({
   __esModule: true,
   default: { create: () => mockHttp },
 }));
+const mockSettingsReads = jest.fn();
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({
-    compute_vm_hyperstack_namespace: "abcdef",
-  }),
+  getServerSettings: async () => {
+    mockSettingsReads();
+    return { compute_vm_hyperstack_namespace: "abcdef" };
+  },
 }));
 jest.mock("@cocalc/server/bay-config", () => ({
   getConfiguredBayId: () => "bay-0",
@@ -106,13 +111,14 @@ jest.mock("@cocalc/database/pool", () => ({
 }));
 jest.mock("./hyperstack-catalog", () => ({
   ...jest.requireActual("./hyperstack-catalog"),
-  getHyperstackComputeSettings: async () => ({
-    apiKey: "synthetic-key",
-    enabled: true,
-  }),
+  getHyperstackComputeSettings: async () => {
+    mockSettingsReads();
+    return { apiKey: "synthetic-key", enabled: true };
+  },
 }));
 
 import { hyperstackComputeProviderAdapter as adapter } from "./hyperstack";
+import { providerComputeVolumeSettlementAbsent } from "../provider";
 import { requireHyperstackNamespace } from "./hyperstack-namespace";
 import { setHyperstackConfig } from "@cocalc/cloud/hyperstack/config";
 
@@ -141,12 +147,39 @@ beforeEach(() => {
   process.env.COCALC_HYPERSTACK_SITE_IDENTITY = "site-prod";
 });
 
-describe("read-only: no first-use setup", () => {
-  it("a hub with no namespace binding yet: refused, nothing written here or on Hyperstack", async () => {
+describe("no provider or namespace writes: no first-use setup", () => {
+  it("a hub with no namespace binding yet: refused, no namespace binding or provider write", async () => {
     await expect(absent()).rejects.toThrow("no Hyperstack namespace binding");
     expect(mockWrites).toEqual([]);
     expect(mockRows.size).toBe(0);
   });
+
+  it("the same through the generic settlement lookup (no shared context, which could set up the namespace)", async () => {
+    await expect(providerComputeVolumeSettlementAbsent(row)).rejects.toThrow(
+      "no Hyperstack namespace binding",
+    );
+    expect(mockWrites).toEqual([]);
+    expect(mockRows.size).toBe(0);
+  });
+
+  it.each([
+    ["no name", null],
+    ["padded", " cocalc-vol-s"],
+    ["upper case", "COCALC-VOL-S"],
+  ])(
+    "a target name that is %s: refused before reading settings or the provider",
+    async (_what, name) => {
+      mockSettingsReads.mockClear();
+      await expect(
+        providerComputeVolumeSettlementAbsent({
+          ...row,
+          provider_disk_id: name,
+        }),
+      ).rejects.toThrow("can't be proved absent");
+      expect(mockSettingsReads).not.toHaveBeenCalled();
+      expect(mockHttp.get).not.toHaveBeenCalled();
+    },
+  );
 
   it("(control) a hub already bound, with its claim: the read is made, and writes nothing", async () => {
     // (bound beforehand, as a hub's first ordinary use does)
