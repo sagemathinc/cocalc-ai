@@ -11,6 +11,10 @@ they have no password, then the provided one is ignored.
 */
 
 import getPool from "@cocalc/database/pool";
+import {
+  flushApiKeyDirectoryCleanups,
+  recordHostMonitoringKeyEnds,
+} from "./monitoring-key-end";
 import { randomBytes } from "node:crypto";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { tokenHash, verifyToken } from "@cocalc/backend/auth/password-hash";
@@ -22,7 +26,11 @@ import type {
   ApiKeyCapability,
   ApiKeyScope,
 } from "@cocalc/util/db-schema/api-keys";
-import { normalizeApiKeyScopeV1 } from "@cocalc/util/api-key-scope";
+import {
+  HOST_MONITORING_API_KEY_CAPABILITY,
+  isHostMonitoringApiKeyScope,
+  normalizeApiKeyScopeV1,
+} from "@cocalc/util/api-key-scope";
 import { assertScopeProjectsCollaborator } from "./scope-project-access";
 import { withApiKeyIssuance } from "./issuance-sequence";
 import {
@@ -39,6 +47,7 @@ import {
 import {
   type ApiKeyPrincipal,
   effectiveApiKeyScope,
+  isHostMonitoringApiKeyPrincipal,
   normalizeApiKeyScope,
 } from "./api-key-scope";
 import { assertAccountTrustedForProductAccess } from "@cocalc/server/accounts/trusted-product-access";
@@ -217,7 +226,21 @@ async function getApiKey({ id, account_id }) {
 
 // We require the account_id here even though the id would technically suffice,
 // so a user can't just delete random api keys they don't own.
-async function deleteApiKey({ account_id, id }) {
+//
+// A host monitoring key's end is also written to central_log
+// (api_key_monitoring_revoked): by its owner (this path), an admin's revoke
+// (actor_account_id) or the owner's account deletion (reason).
+export async function deleteApiKey({
+  account_id,
+  id,
+  actor_account_id,
+  reason = "owner_deleted",
+}: {
+  account_id: string;
+  id: number;
+  actor_account_id?: string | null;
+  reason?: string;
+}) {
   const pool = getPool();
   const existing = await getApiKey({ id, account_id });
   const account = existing?.key_id
@@ -225,6 +248,38 @@ async function deleteApiKey({ account_id, id }) {
     : undefined;
   if (existing?.key_id && !account?.home_bay_id) {
     throw new Error(`unable to resolve home bay for account ${account_id}`);
+  }
+  const monitoring =
+    existing != null && isHostMonitoringApiKeyPrincipal(existing);
+  if (monitoring) {
+    // A host monitoring key's end is on record or it doesn't end: the delete,
+    // both audit events and the queued directory removal commit together.
+    const client = await pool.connect();
+    let queued: string[] = [];
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query(
+        "DELETE FROM api_keys WHERE account_id=$1 AND id=$2 RETURNING id, key_id, capabilities, scope",
+        [account_id, id],
+      );
+      queued = await recordHostMonitoringKeyEnds(client, rows, {
+        account_id,
+        home_bay_id: account?.home_bay_id ?? getConfiguredBayId(),
+        actor_account_id:
+          actor_account_id === undefined ? account_id : actor_account_id,
+        reason,
+      });
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+    // (after commit; never fails the committed delete: a failure stays
+    //  queued and is retried)
+    await flushApiKeyDirectoryCleanups(queued).catch(() => {});
+    return;
   }
   await pool.query("DELETE FROM api_keys WHERE account_id=$1 AND id=$2", [
     account_id,
@@ -259,13 +314,14 @@ async function numKeys(account_id: string): Promise<number> {
   return rows[0].count;
 }
 
-async function createApiKey({
+export async function createApiKey({
   account_id,
   expire,
   name,
   capabilities,
   allowed_project_ids,
   scope: requestedScope,
+  hostMonitoring = false,
 }: {
   account_id: string;
   expire?: Date | null;
@@ -273,6 +329,8 @@ async function createApiKey({
   capabilities?: ApiKeyCapability[];
   allowed_project_ids?: string[];
   scope?: ApiKeyScope;
+  /** only the admin mint of a host-monitoring key sets this */
+  hostMonitoring?: boolean;
 }): Promise<ApiKeyType> {
   await assertAccountTrustedForProductAccess(account_id, "create API keys");
   const pool = getPool();
@@ -291,6 +349,16 @@ async function createApiKey({
       : { capabilities: [], allowed_project_ids: [] };
   const canonicalScope =
     requestedScope == null ? null : normalizeApiKeyScopeV1(requestedScope);
+  const monitoring =
+    isHostMonitoringApiKeyScope(canonicalScope) ||
+    scope.capabilities.includes(HOST_MONITORING_API_KEY_CAPABILITY);
+  if (monitoring !== hostMonitoring) {
+    throw Error(
+      monitoring
+        ? "host monitoring keys are made only by an admin's mint"
+        : "not a host monitoring key",
+    );
+  }
   if (canonicalScope != null) {
     await assertScopeProjectsCollaborator({
       account_id,
@@ -468,6 +536,15 @@ async function doManageApiKeys({
       if (apiKey == null) {
         throw Error(`no api key with id ${id}`);
       }
+      if (
+        isHostMonitoringApiKeyPrincipal(apiKey) ||
+        isHostMonitoringApiKeyScope(scope) ||
+        (capabilities ?? []).includes(HOST_MONITORING_API_KEY_CAPABILITY)
+      ) {
+        throw Error(
+          "host monitoring keys can't be edited; mint a new one and delete this one",
+        );
+      }
       let changed = false;
       if (name != null && apiKey.name != name) {
         apiKey.name = name;
@@ -533,7 +610,79 @@ Record that access happened by updating last_active.
 */
 export async function getAccountWithApiKey(
   secret: string,
-  { recordActivity = true }: { recordActivity?: boolean } = {},
+  {
+    recordActivity = true,
+    allowHostMonitoringKey = false,
+  }: {
+    recordActivity?: boolean;
+    /** only the HTTP hub route sets this: a host-monitoring key is refused
+     * everywhere else */
+    allowHostMonitoringKey?: boolean;
+  } = {},
+): Promise<ApiKeyPrincipal | undefined> {
+  // (activity is recorded only once the key is accepted below: a refused
+  //  presentation never counts as a use)
+  const principal = await resolveApiKeyPrincipal(secret, {
+    recordActivity: false,
+  });
+  // (on the final principal, from either branch: this bay's rows or the
+  //  cluster directory for a key homed on another bay)
+  if (
+    principal != null &&
+    !allowHostMonitoringKey &&
+    isHostMonitoringApiKeyPrincipal(principal)
+  ) {
+    recordApiKeyAuditEventSoon({
+      event: "api_key_denied",
+      value: {
+        account_id: principal.account_id,
+        api_key_id: principal.api_key_id,
+        key_id: principal.key_id,
+        source: "api-key-auth",
+        reason: "a host monitoring key is only accepted by its one hub method",
+        code: "api_key_monitoring_only",
+      },
+    });
+    return undefined;
+  }
+  // (a host monitoring key's use is recorded by its one route, once that
+  //  accepts the call: method, rate limit and admin check passed)
+  if (
+    principal != null &&
+    recordActivity &&
+    !isHostMonitoringApiKeyPrincipal(principal)
+  ) {
+    await recordApiKeyUse(principal);
+  }
+  return principal;
+}
+
+/** A use of an accepted key: its last_active on this bay's row (a key
+ * homed here), the cluster directory's (every key), and an audit row. */
+export async function recordApiKeyUse(
+  principal: ApiKeyPrincipal,
+): Promise<void> {
+  const local = principal.api_key_id > 0;
+  if (local) {
+    await getPool().query("UPDATE api_keys SET last_active=NOW() WHERE id=$1", [
+      principal.api_key_id,
+    ]);
+  }
+  await touchClusterAccountApiKeyDirectoryEntry({ key_id: principal.key_id });
+  recordApiKeyAuditEventSoon({
+    event: "api_key_used",
+    value: {
+      account_id: principal.account_id,
+      api_key_id: principal.api_key_id,
+      key_id: principal.key_id,
+      source: local ? "api-key-auth-local" : "api-key-auth-directory",
+    },
+  });
+}
+
+async function resolveApiKeyPrincipal(
+  secret: string,
+  { recordActivity }: { recordActivity: boolean },
 ): Promise<ApiKeyPrincipal | undefined> {
   log.debug("getAccountWithApiKey");
   // This read is also the socket revalidation authority. A query cache both

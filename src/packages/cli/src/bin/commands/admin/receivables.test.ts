@@ -242,8 +242,14 @@ test("receivables list maps combined states and assignee filters", async () => {
     "2026-09-01T00:00:00.000Z",
     "--limit",
     "25",
+    "--currency",
+    "GBP",
+    "--min-amount",
+    "1000",
   ]);
 
+  assert.equal(captured.currency, "gbp");
+  assert.equal(captured.min_amount, "1000");
   assert.deepEqual(captured.workflow_states, ["ready_to_invoice"]);
   assert.deepEqual(captured.collection_states, ["overdue"]);
   assert.deepEqual(captured.fulfillment_states, ["not_provisioned"]);
@@ -1023,6 +1029,55 @@ test("receivables revise previews approved-term reset and commits explicitly", a
   assert.equal(captured.source, "cli");
 });
 
+test("receivables update requires --change-currency to change the order currency", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "cocalc-ar-currency-"));
+  const toUsd = join(directory, "to-usd.json");
+  await writeFile(toUsd, JSON.stringify({ currency: "USD", po_number: "1" }));
+  const same = join(directory, "same.json");
+  await writeFile(same, JSON.stringify({ currency: "gbp", po_number: "2" }));
+  const calls: any[] = [];
+  const api = {
+    get: async () => order({ currency: "gbp", workflow_state: "draft" }),
+    update: async (opts: any) => {
+      calls.push(opts);
+      return order({ currency: opts.changes.currency, version: 8 });
+    },
+  };
+  const args = (file: string, ...extra: string[]) => [
+    "node",
+    "test",
+    "admin",
+    "receivables",
+    "update",
+    "AR-2026-000123",
+    "--file",
+    file,
+    "--reason",
+    "correct the currency",
+    "--expected-version",
+    "7",
+    "--commit",
+    ...extra,
+  ];
+
+  await assert.rejects(
+    setup(api).program.parseAsync(args(toUsd)),
+    /from GBP to USD requires --change-currency/,
+  );
+  assert.equal(calls.length, 0);
+
+  await setup(api).program.parseAsync(args(toUsd, "--change-currency"));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].changes.currency, "usd");
+  assert.equal(calls[0].currency_change_confirmed, true);
+
+  // Same currency: no flag needed and no confirmation is sent.
+  await setup(api).program.parseAsync(args(same));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].changes.currency, "gbp");
+  assert.equal(calls[1].currency_change_confirmed, undefined);
+});
+
 test("invoice reconcile uses server preview and never mutates by default", async () => {
   let reconcileCalls = 0;
   let previewArgs: any;
@@ -1270,6 +1325,43 @@ test("manual payment requires commit and forwards exact decimal values", async (
   ]);
   assert.equal(calls, 1);
   assert.equal(captured.expected_version, 7);
+  assert.equal(captured.currency, "usd");
+});
+
+test("manual payment currency defaults to the order's currency", async () => {
+  let captured: any;
+  const api = {
+    get: async () => order({ currency: "gbp" }),
+    recordManualPayment: async (opts: any) => {
+      captured = opts;
+      return order({ currency: "gbp", collection_state: "paid", version: 8 });
+    },
+  };
+  const args = [
+    "node",
+    "test",
+    "admin",
+    "receivables",
+    "payment",
+    "record",
+    "AR-2026-000123",
+    "--amount",
+    "3900.00",
+    "--method",
+    "bank-transfer",
+    "--reference",
+    "BANK-2026-08-22",
+    "--expected-version",
+    "7",
+    "--reason",
+    "bank transfer confirmed",
+    "--commit",
+  ];
+  await setup(api).program.parseAsync(args);
+  assert.equal(captured.currency, "gbp");
+
+  await setup(api).program.parseAsync([...args, "--currency", "USD"]);
+  // An explicit currency is forwarded as given; the server rejects a mismatch.
   assert.equal(captured.currency, "usd");
 });
 

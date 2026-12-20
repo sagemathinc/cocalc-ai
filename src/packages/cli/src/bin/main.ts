@@ -38,6 +38,10 @@ import { PROJECT_HOST_HTTP_AUTH_QUERY_PARAM } from "@cocalc/conat/auth/project-h
 import type { ProjectHostApiKeyBinding } from "@cocalc/conat/auth/project-host-token";
 import { apiKeyViewerFsSubject } from "@cocalc/conat/auth/project-host-api-key-subject";
 import { resolveApiKeyFileGlobals } from "./core/api-key-file";
+import {
+  assertMonitoringListOptions,
+  listHostsWithMonitoringKey,
+} from "./core/host-monitoring-key";
 import { resolveCookieFileGlobals } from "./core/cookie-file";
 import { displayNameFromAccount } from "@cocalc/util/accounts/display-name";
 import type { HubApi } from "@cocalc/conat/hub/api";
@@ -3586,6 +3590,50 @@ const cloudflareCommandDeps = {
 
 registerCloudflareCommand(program, cloudflareCommandDeps);
 
+/** `host list` with an explicit API key (--api-key-file or --api-key): the
+ * host monitoring key's path, over HTTP only (no session, no Conat
+ * connection). Returns false without one, for the usual session path. */
+async function hostListWithApiKey(
+  command: Command,
+  opts: Record<string, unknown>,
+): Promise<boolean> {
+  let globals: GlobalOptions = globalsFrom(command);
+  if (!globals.apiKeyFile && !normalizeOptionalSecret(globals.apiKey)) {
+    return false;
+  }
+  let apiBaseUrl: string | undefined;
+  try {
+    const applied = applyAuthProfile(globals, loadAuthConfig());
+    globals = resolveApiKeyFileGlobals(applied.globals as GlobalOptions);
+    apiBaseUrl = globals.api ? normalizeUrl(globals.api) : defaultApiBaseUrl();
+    assertMonitoringListOptions(opts);
+    // (no row cap: an explicit --limit, even the default value, is refused)
+    if (optionValueSource(command, "limit") === "cli") {
+      throw Object.assign(
+        new Error("--limit isn't available with an API key"),
+        { code: "usage" },
+      );
+    }
+    // (the server may take its 30 s per bay plus its own work: 60 s unless
+    //  --rpc-timeout is given)
+    const explicitTimeout = ["cli", "env"].includes(
+      optionValueSource(command, "rpcTimeout") ?? "",
+    );
+    const rows = await listHostsWithMonitoringKey({
+      apiBaseUrl,
+      apiKey: normalizeOptionalSecret(globals.apiKey)!,
+      timeoutMs: explicitTimeout
+        ? durationToMs(globals.rpcTimeout, 60_000)
+        : 60_000,
+    });
+    emitSuccess({ globals, apiBaseUrl }, "host list", rows);
+  } catch (error) {
+    emitError({ globals, apiBaseUrl }, "host list", error);
+    process.exitCode = (error as any)?.code === "usage" ? 2 : 1;
+  }
+  return true;
+}
+
 const hostCommandDeps = {
   withContext,
   listHosts,
@@ -3607,6 +3655,7 @@ const hostCommandDeps = {
   HOST_CREATE_STORAGE_MODES,
   waitForHostCreateReady,
   resolveProject,
+  hostListWithApiKey,
 } satisfies HostCommandDeps;
 
 registerHostCommand(program, hostCommandDeps);

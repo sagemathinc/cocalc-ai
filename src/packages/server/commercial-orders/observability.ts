@@ -5,6 +5,7 @@
 
 import { getLogger } from "@cocalc/backend/logger";
 import * as metrics from "@cocalc/backend/metrics";
+import { COMMERCIAL_CURRENCIES } from "@cocalc/util/commercial-orders";
 import type { CommercialOrderDiagnostics } from "@cocalc/util/commercial-orders";
 
 const logger = getLogger("server:commercial-orders:observability");
@@ -104,6 +105,12 @@ export function recordCommercialWebhookLatency(latencyMs: number): void {
   }
 }
 
+const QUEUE_AMOUNT_LABELS = [
+  "open_amount",
+  "overdue_amount",
+  "fulfilled_unpaid_amount",
+] as const;
+
 export function updateCommercialQueueMetrics(
   diagnostics: CommercialOrderDiagnostics,
 ): void {
@@ -111,10 +118,30 @@ export function updateCommercialQueueMetrics(
   for (const [queue, value] of Object.entries(diagnostics.counts)) {
     current.queueCount?.labels(queue).set(value);
   }
-  for (const [queue, amount] of Object.entries(diagnostics.amounts)) {
-    const numeric = Number(amount);
-    if (Number.isFinite(numeric)) {
-      current.queueAmount?.labels(queue, "usd").set(numeric);
+  // One series per currency; amounts are never summed across currencies.
+  // Every supported currency is set (to 0 when absent) so a series does not
+  // keep a stale value after its last open invoice is paid.
+  const byCurrency = diagnostics.amounts_by_currency;
+  const currencies = new Set<string>([
+    ...COMMERCIAL_CURRENCIES,
+    ...Object.keys(byCurrency ?? {}),
+  ]);
+  for (const currency of currencies) {
+    const amounts = byCurrency?.[currency];
+    const queues: Record<string, string | undefined> = byCurrency
+      ? {
+          open_amount: amounts?.invoice_outstanding,
+          overdue_amount: amounts?.invoice_overdue,
+          fulfilled_unpaid_amount: amounts?.fulfilled_invoice_outstanding,
+        }
+      : currency === "usd"
+        ? diagnostics.amounts
+        : {};
+    for (const queue of QUEUE_AMOUNT_LABELS) {
+      const numeric = Number(queues[queue] ?? 0);
+      if (Number.isFinite(numeric)) {
+        current.queueAmount?.labels(queue, currency).set(numeric);
+      }
     }
   }
   current.reconciliationLag?.set(

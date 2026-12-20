@@ -30,9 +30,13 @@ import type {
 import {
   COMMERCIAL_COLLECTION_MODES,
   COMMERCIAL_CONTACT_ROLES,
+  COMMERCIAL_CURRENCIES,
   COMMERCIAL_NEXT_ACTIONS,
+  DEFAULT_COMMERCIAL_CURRENCY,
+  isCommercialCurrency,
   type CommercialCollectionMode,
   type CommercialContactRole,
+  type CommercialCurrency,
   type CommercialNextAction,
   type CommercialOrder,
   type CommercialSiteLicensePlan,
@@ -85,6 +89,7 @@ export interface CommercialOrderFormValues {
   zendesk_ticket_ids?: string;
   workflow_state: "draft" | "awaiting_customer";
   collection_mode: CommercialCollectionMode;
+  currency: CommercialCurrency;
   agreed_subtotal: string;
   agreed_total: string;
   service_starts_at?: string;
@@ -310,7 +315,7 @@ export function prepareCommercialOrder(
     zendesk_ticket_ids: parseZendeskTicketIds(values.zendesk_ticket_ids),
     workflow_state: values.workflow_state,
     collection_mode: values.collection_mode,
-    currency: "usd",
+    currency: values.currency ?? DEFAULT_COMMERCIAL_CURRENCY,
     agreed_subtotal: values.agreed_subtotal.trim(),
     agreed_total: values.agreed_total.trim(),
     service_starts_at: optionalIso(values.service_starts_at),
@@ -329,9 +334,18 @@ export function prepareCommercialOrder(
 
 export function prepareCommercialRevision(
   values: CommercialOrderFormValues,
-): Pick<CommercialOrderUpdateRequest, "changes" | "items" | "contacts"> {
+  original?: Pick<CommercialOrder, "currency">,
+): Pick<
+  CommercialOrderUpdateRequest,
+  "changes" | "items" | "contacts" | "currency_change_confirmed"
+> {
   const prepared = prepareCommercialOrder(values);
+  // The server rejects an unconfirmed currency change (older clients resend
+  // a hardcoded "usd"), so confirm it only when the user actually changed it.
+  const currencyChanged =
+    original != null && prepared.currency !== original.currency;
   return {
+    ...(currencyChanged ? { currency_change_confirmed: true } : {}),
     changes: {
       organization_name: prepared.organization_name,
       crm_organization_id: prepared.crm_organization_id ?? null,
@@ -375,6 +389,9 @@ export function commercialOrderInitialValues(
         ? "awaiting_customer"
         : "draft",
     collection_mode: order?.collection_mode ?? "stripe_invoice",
+    currency: isCommercialCurrency(order?.currency)
+      ? order?.currency
+      : DEFAULT_COMMERCIAL_CURRENCY,
     agreed_subtotal: order?.agreed_subtotal ?? "",
     agreed_total: order?.agreed_total ?? "",
     service_starts_at: localDate(order?.service_starts_at),
@@ -480,6 +497,9 @@ export function CommercialOrderForm({
     form,
   );
   const crmOrganizationId = Form.useWatch("crm_organization_id", form);
+  const currencyCode = `${
+    Form.useWatch("currency", form) ?? DEFAULT_COMMERCIAL_CURRENCY
+  }`.toUpperCase();
   return (
     <Form
       form={form}
@@ -597,18 +617,28 @@ export function CommercialOrderForm({
               }))}
             />
           </Form.Item>
-          <Form.Item label="Currency">
-            <Input value="USD" disabled aria-label="Currency: USD only" />
+          <Form.Item
+            label="Currency"
+            name="currency"
+            rules={[{ required: true }]}
+            extra="Quotes, invoices, and payments use this currency. Amounts are never converted, and the currency cannot change once a quote, invoice, or payment exists."
+          >
+            <Select
+              options={COMMERCIAL_CURRENCIES.map((value) => ({
+                value,
+                label: value.toUpperCase(),
+              }))}
+            />
           </Form.Item>
           <Form.Item
-            label="Agreed subtotal (USD)"
+            label={`Agreed subtotal (${currencyCode})`}
             name="agreed_subtotal"
             rules={[{ required: true, whitespace: true }, moneyRule]}
           >
             <Input inputMode="decimal" placeholder="3900.00" />
           </Form.Item>
           <Form.Item
-            label="Agreed total (USD)"
+            label={`Agreed total (${currencyCode})`}
             name="agreed_total"
             dependencies={["agreed_subtotal"]}
             rules={[
@@ -815,14 +845,14 @@ export function CommercialOrderForm({
                       <Input inputMode="decimal" />
                     </Form.Item>
                     <Form.Item
-                      label="Unit amount (USD)"
+                      label={`Unit amount (${currencyCode})`}
                       name={[field.name, "unit_amount"]}
                       rules={[{ required: true, whitespace: true }, moneyRule]}
                     >
                       <Input inputMode="decimal" />
                     </Form.Item>
                     <Form.Item
-                      label="Subtotal (USD)"
+                      label={`Subtotal (${currencyCode})`}
                       name={[field.name, "subtotal"]}
                       rules={[{ required: true, whitespace: true }, moneyRule]}
                     >
@@ -1185,12 +1215,12 @@ export function CommercialOrderRequestPreview({
     {
       title: "Unit amount",
       dataIndex: "unit_amount",
-      render: (value) => formatMoney(value, "usd"),
+      render: (value) => formatMoney(value, prepared.currency),
     },
     {
       title: "Subtotal",
       dataIndex: "subtotal",
-      render: (value) => formatMoney(value, "usd"),
+      render: (value) => formatMoney(value, prepared.currency),
     },
     { title: "Product", dataIndex: "product_kind" },
   ];
@@ -1212,13 +1242,16 @@ export function CommercialOrderRequestPreview({
         <Descriptions.Item label="Collection mode">
           {humanizeKey(prepared.collection_mode ?? "stripe_invoice")}
         </Descriptions.Item>
+        <Descriptions.Item label="Currency">
+          {prepared.currency.toUpperCase()}
+        </Descriptions.Item>
         <Descriptions.Item label="Agreed subtotal">
-          {formatMoney(prepared.agreed_subtotal, "usd")}
+          {formatMoney(prepared.agreed_subtotal, prepared.currency)}
         </Descriptions.Item>
         <Descriptions.Item label="Agreed total">
           {formatMoney(
             prepared.agreed_total ?? prepared.agreed_subtotal,
-            "usd",
+            prepared.currency,
           )}
         </Descriptions.Item>
         <Descriptions.Item label="Payment terms">

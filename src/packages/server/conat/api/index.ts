@@ -574,7 +574,7 @@ async function getResponseLocal({
 registerBillingAuthorityHubApiExecutor(getResponseLocal);
 registerHubApiLocalExecutor(getResponseLocal);
 
-const AGENT_HUB_API_METHODS = new Set([
+export const AGENT_HUB_API_METHODS: ReadonlySet<string> = new Set([
   "system.getPublicSiteUrl",
   "projects.status",
   "notifications.startCodexFreshAuthAction",

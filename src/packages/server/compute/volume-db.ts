@@ -256,6 +256,30 @@ export async function updateComputeVolume(
   return requireFencedResourceUpdate(rows[0]);
 }
 
+/** Marks a funding switch as pending, only on a live volume: not deleted and
+ * not being deleted, checked in the write itself (a delete can begin while
+ * the request is being authorized). Returns undefined when the volume is
+ * deleted or being deleted, and nothing is written. */
+export async function beginComputeVolumeFundingTransition(
+  id: string,
+  pending_funding_mode: string,
+): Promise<ComputeVolumeRow | undefined> {
+  const { rows } = await pool().query<ComputeVolumeRow>(
+    `UPDATE compute_volumes
+     SET billing_state='transitioning',
+         metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object(
+           'billing',
+           COALESCE(metadata->'billing','{}'::jsonb)
+             || jsonb_build_object('pending_funding_mode',$2::text)),
+         updated_at=NOW()
+     WHERE id=$1 AND deleted_at IS NULL
+       AND desired_state IS DISTINCT FROM 'deleted'
+     RETURNING *`,
+    [id, pending_funding_mode],
+  );
+  return rows[0];
+}
+
 export async function detachComputeVolumeFromVm(vmId: string) {
   const { rows } = await pool().query<ComputeVolumeRow>(
     `UPDATE compute_volumes

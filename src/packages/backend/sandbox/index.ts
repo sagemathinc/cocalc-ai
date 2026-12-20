@@ -39,6 +39,8 @@ Remaining work:
 */
 
 import {
+  chmod as chmodNode,
+  copyFile as copyFileNode,
   cp,
   constants,
   link,
@@ -54,6 +56,8 @@ import {
   stat,
   symlink,
   unlink,
+  utimes,
+  lutimes,
 } from "node:fs/promises";
 import {
   close as closeFdCallback,
@@ -409,6 +413,47 @@ export function relativePathWithin(
   return rel;
 }
 
+// realpath of a path whose tail may not exist yet: resolve the deepest
+// existing ancestor and append the rest.
+async function realpathOfPossiblyMissing(p: string): Promise<string> {
+  const rest: string[] = [];
+  let cur = p;
+  for (;;) {
+    try {
+      return join(await realpath(cur), ...rest.reverse());
+    } catch (err: any) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") throw err;
+      const parent = dirname(cur);
+      if (parent == cur) throw err;
+      rest.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+// True if `candidate` is `base` or inside it. Compares by path segments
+// (relativePathWithin), so a base of "/" is handled.
+export function isSameOrWithin(candidate: string, base: string): boolean {
+  return relativePathWithin(candidate, base) !== undefined;
+}
+
+async function assertNotCopyIntoSelf(
+  srcAbs: string,
+  destAbs: string,
+  destInput: string,
+): Promise<void> {
+  const srcReal = await realpath(srcAbs);
+  const destReal = await realpathOfPossiblyMissing(destAbs);
+  if (isSameOrWithin(destReal, srcReal)) {
+    const e: NodeJS.ErrnoException = new Error(
+      `SystemError [ERR_FS_CP_EINVAL]: cannot copy ${srcAbs} to a subdirectory of self ${destAbs}`,
+    );
+    e.code = "ERR_FS_CP_EINVAL";
+    e.path = destInput;
+    throw e;
+  }
+}
+
 // If you add any methods below that are NOT for the public api
 // be sure to exclude them here!
 const INTERNAL_METHODS = new Set([
@@ -464,6 +509,10 @@ const INTERNAL_METHODS = new Set([
   "cpSafeSymlink",
   "cpSafeDirectoryRecursive",
   "cpSafeOne",
+  "copyFileNoReplaceUnsafe",
+  "isDereferencedNoReplaceMerge",
+  "cpMergeNoReplaceUnsafe",
+  "cpMergeNoReplaceUnsafeWalk",
   "resolveAnchoredPath",
 ]);
 
@@ -2113,6 +2162,164 @@ export class SandboxedFilesystem {
     }
   };
 
+  // Unsafe mode only: copy a regular file without ever replacing what is at
+  // the destination. COPYFILE_EXCL opens the destination with O_CREAT|O_EXCL,
+  // so any existing entry, including a dangling symlink, makes it fail.
+  private copyFileNoReplaceUnsafe = async (
+    srcPath: string,
+    destInput: string,
+    destPath: string,
+    { errorOnExist }: { errorOnExist: boolean },
+  ): Promise<boolean> =>
+    // true if the file was created, false if an existing entry was skipped
+    await this.withMutationLocks([destInput], async () => {
+      try {
+        await copyFileNode(srcPath, destPath, constants.COPYFILE_EXCL);
+        return true;
+      } catch (err: any) {
+        if (err?.code !== "EEXIST") throw err;
+        if (!errorOnExist) return false;
+        const e: NodeJS.ErrnoException = new Error(
+          "SystemError [ERR_FS_CP_EEXIST]: Target already exists",
+        );
+        e.code = "ERR_FS_CP_EEXIST";
+        e.path = destInput;
+        throw e;
+      }
+    });
+
+  // Unsafe mode: node's cp with dereference and force:false merges a
+  // directory by writing each file through whatever is at the destination,
+  // including a dangling symlink, which creates that symlink's target. Such
+  // recursive merges are done here instead: only real destination
+  // directories are merged into, and each file is created with an exclusive
+  // create, so an entry that exists when it is created is never replaced.
+  // (This is per entry; it is not atomic against concurrent changes to the
+  // destination tree.) Other cp options are not supported on this path.
+  // New directories are created 0700 and get the source's mode after their
+  // children are copied, so a copy that fails partway can leave directories
+  // it created at 0700.
+  private isDereferencedNoReplaceMerge = async (
+    srcPath: string,
+    options?: CopyOptions,
+  ): Promise<boolean> => {
+    if (
+      !options?.recursive ||
+      !options?.dereference ||
+      options?.force !== false
+    ) {
+      // without recursive, node's cp raises ERR_FS_EISDIR for a directory
+      return false;
+    }
+    return (await stat(srcPath)).isDirectory();
+  };
+
+  private cpMergeNoReplaceUnsafe = async (
+    srcAbs: string,
+    destAbs: string,
+    destInput: string,
+    opts: { errorOnExist: boolean; preserveTimestamps: boolean },
+  ): Promise<void> => {
+    // Check before creating anything, including the parent directories:
+    // cp("d", "d/a/b") must not create d/a inside the source.
+    if ((await stat(srcAbs)).isDirectory()) {
+      await assertNotCopyIntoSelf(srcAbs, destAbs, destInput);
+    }
+    // like node's cp, create the destination's parent directories
+    await mkdir(dirname(destAbs), { recursive: true });
+    await this.cpMergeNoReplaceUnsafeWalk(
+      srcAbs,
+      destAbs,
+      destInput,
+      opts,
+      new Set(),
+    );
+  };
+
+  private cpMergeNoReplaceUnsafeWalk = async (
+    srcAbs: string,
+    destAbs: string,
+    destInput: string,
+    opts: { errorOnExist: boolean; preserveTimestamps: boolean },
+    ancestors: Set<string>,
+  ): Promise<void> => {
+    const srcStat = await stat(srcAbs); // dereference: follow source links
+    if (srcStat.isDirectory()) {
+      const id = `${srcStat.dev}:${srcStat.ino}`;
+      if (ancestors.has(id)) {
+        const e: NodeJS.ErrnoException = new Error(
+          `cannot copy a directory into itself (symlink cycle at '${srcAbs}')`,
+        );
+        e.code = "ELOOP";
+        throw e;
+      }
+      // Refuse to copy a directory into itself or one of its descendants
+      // (also via source links), before creating anything: the walk would
+      // read its own output without bound, since each new directory is a
+      // new inode.
+      await assertNotCopyIntoSelf(srcAbs, destAbs, destInput);
+      let destStat;
+      try {
+        destStat = await lstat(destAbs);
+      } catch (err: any) {
+        if (err?.code !== "ENOENT") throw err;
+      }
+      let created = false;
+      if (destStat == null) {
+        // owner-writable while the children are copied; the source's mode
+        // is applied at the end (so read-only directories work)
+        await mkdir(destAbs, { mode: 0o700 });
+        created = true;
+      } else if (!destStat.isDirectory()) {
+        // a file or a symlink (even to a directory) is never merged into
+        if (opts.errorOnExist) {
+          const e: NodeJS.ErrnoException = new Error(
+            "SystemError [ERR_FS_CP_EEXIST]: Target already exists",
+          );
+          e.code = "ERR_FS_CP_EEXIST";
+          e.path = destInput;
+          throw e;
+        }
+        return;
+      }
+      const inner = new Set(ancestors).add(id);
+      for (const name of await readdir(srcAbs)) {
+        await this.cpMergeNoReplaceUnsafeWalk(
+          join(srcAbs, name),
+          join(destAbs, name),
+          join(destInput, name),
+          opts,
+          inner,
+        );
+      }
+      if (created) {
+        if (opts.preserveTimestamps) {
+          await utimes(destAbs, srcStat.atime, srcStat.mtime);
+        }
+        await chmodNode(destAbs, srcStat.mode & 0o7777);
+      }
+      return;
+    }
+    if (srcStat.isFile()) {
+      const created = await this.copyFileNoReplaceUnsafe(
+        srcAbs,
+        destInput,
+        destAbs,
+        opts,
+      );
+      if (created && opts.preserveTimestamps) {
+        // lutimes: never follow a link someone put there meanwhile
+        await lutimes(destAbs, srcStat.atime, srcStat.mtime);
+      }
+      return;
+    }
+    const e: NodeJS.ErrnoException = new Error(
+      `cannot copy special file '${srcAbs}'`,
+    );
+    e.code = "ERR_FS_CP_UNKNOWN";
+    throw e;
+  };
+
   private cpSafeOne = async (
     source: string,
     sourceAbs: string,
@@ -2143,6 +2350,26 @@ export class SandboxedFilesystem {
   cp = async (src: string | string[], dest: string, options?: CopyOptions) => {
     const destInput = dest;
     const destPath = await this.resolveWritableSandboxPath(destInput);
+    const srcInput = typeof src == "string" ? [src] : src;
+    const v = await this.safeAbsPaths(srcInput);
+
+    if (this.unsafeMode && !options?.reflink) {
+      // A no-replace dereferenced merge into the source itself must fail
+      // before anything is created, including the containing directory
+      // created just below.
+      for (const srcPath of v) {
+        if (await this.isDereferencedNoReplaceMerge(srcPath, options)) {
+          const [targetAbs, targetInput] =
+            typeof src == "string"
+              ? [destPath, destInput]
+              : [
+                  join(destPath, basename(srcPath)),
+                  join(destInput, basename(srcPath)),
+                ];
+          await assertNotCopyIntoSelf(srcPath, targetAbs, targetInput);
+        }
+      }
+    }
 
     // ensure containing directory of destination exists -- node cp doesn't
     // do this but for cocalc this is very convenient and saves some network
@@ -2156,8 +2383,6 @@ export class SandboxedFilesystem {
       await this.mkdir(destInputDir, { recursive: true });
     }
 
-    const srcInput = typeof src == "string" ? [src] : src;
-    const v = await this.safeAbsPaths(srcInput);
     if (!this.unsafeMode) {
       for (let i = 0; i < v.length; i++) {
         const source = srcInput[i];
@@ -2178,8 +2403,28 @@ export class SandboxedFilesystem {
         const source = srcInput[i];
         if (typeof src == "string") {
           const st = await lstat(srcPath);
-          if (st.isFile()) {
+          // with dereference, a symlink to a regular file is copied as that
+          // file, so it must take the same no-replace path
+          const isFileSource =
+            st.isFile() ||
+            (!!options?.dereference &&
+              st.isSymbolicLink() &&
+              (await stat(srcPath)).isFile());
+          if (isFileSource && options?.force === false) {
+            // node semantics for force:false (never replace an existing
+            // entry, incl. a dangling symlink; errorOnExist throws).
+            await this.copyFileNoReplaceUnsafe(srcPath, destInput, destPath, {
+              errorOnExist: !!options?.errorOnExist,
+            });
+          } else if (st.isFile()) {
             await this.copyFile(source, destInput);
+          } else if (
+            await this.isDereferencedNoReplaceMerge(srcPath, options)
+          ) {
+            await this.cpMergeNoReplaceUnsafe(srcPath, destPath, destInput, {
+              errorOnExist: !!options?.errorOnExist,
+              preserveTimestamps: !!options?.preserveTimestamps,
+            });
           } else {
             await cp(srcPath, destPath, options);
           }
@@ -2189,6 +2434,18 @@ export class SandboxedFilesystem {
           const st = await lstat(srcPath);
           if (st.isFile()) {
             await this.copyFile(source, target);
+          } else if (
+            await this.isDereferencedNoReplaceMerge(srcPath, options)
+          ) {
+            await this.cpMergeNoReplaceUnsafe(
+              srcPath,
+              join(destPath, basename(srcPath)),
+              target,
+              {
+                errorOnExist: !!options?.errorOnExist,
+                preserveTimestamps: !!options?.preserveTimestamps,
+              },
+            );
           } else {
             await cp(srcPath, join(destPath, basename(srcPath)), options);
           }

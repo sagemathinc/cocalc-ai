@@ -21,6 +21,7 @@ type Queryable = CachedReadPool;
 
 interface ContractRow {
   item_id: string;
+  currency: string;
   subtotal: string;
   starts_at: Date;
   ends_at: Date | null;
@@ -28,6 +29,7 @@ interface ContractRow {
 
 interface PointInTimeRow {
   source_id: string;
+  currency: string;
   occurred_at: Date;
   amount: string;
   site_subtotal: string;
@@ -77,15 +79,18 @@ function cents(value: string): number {
   return moneyRoundToCents(value).mul(100).toNumber();
 }
 
+// Amounts are aggregated per currency and never converted or summed across
+// currencies; each output row carries its currency.
 function add(
   aggregates: Map<string, Aggregate>,
   measure: SiteLicenseRevenueMeasure,
+  currency: string,
   day: Date,
   amountCents: number,
   sourceId: string,
 ): void {
   if (amountCents === 0) return;
-  const key = `${dayKey(day)}\0${measure}`;
+  const key = `${dayKey(day)}\0${measure}\0${currency}`;
   const aggregate = aggregates.get(key) ?? {
     amount_cents: 0,
     source_ids: new Set<string>(),
@@ -122,6 +127,7 @@ async function listContracts(
 ): Promise<ContractRow[]> {
   const { rows } = await client.query<ContractRow>(
     `SELECT item.id AS item_id,
+            o.currency,
             item.subtotal::text AS subtotal,
             COALESCE(item.service_start,o.service_starts_at,o.approved_at) AS starts_at,
             COALESCE(item.service_end,o.service_ends_at) AS ends_at
@@ -148,6 +154,7 @@ async function listInvoices(
 ): Promise<PointInTimeRow[]> {
   const { rows } = await client.query<PointInTimeRow>(
     `SELECT invoice.id AS source_id,
+            invoice.currency,
             COALESCE(invoice.sent_at,invoice.created_at) AS occurred_at,
             invoice.subtotal::text AS amount,
             site.site_subtotal::text,
@@ -177,6 +184,7 @@ async function listPayments(
 ): Promise<PointInTimeRow[]> {
   const { rows } = await client.query<PointInTimeRow>(
     `SELECT payment.id AS source_id,
+            payment.currency,
             payment.received_at AS occurred_at,
             payment.amount::text AS amount,
             site.site_subtotal::text,
@@ -227,6 +235,7 @@ export async function getSiteLicenseRevenueAnalytics({
         add(
           aggregates,
           "contracted",
+          contract.currency,
           day,
           allocations[index],
           contract.item_id,
@@ -238,6 +247,7 @@ export async function getSiteLicenseRevenueAnalytics({
     add(
       aggregates,
       "invoiced",
+      invoice.currency,
       utcDay(invoice.occurred_at),
       siteShareCents(invoice),
       invoice.source_id,
@@ -247,26 +257,35 @@ export async function getSiteLicenseRevenueAnalytics({
     add(
       aggregates,
       "collected",
+      payment.currency,
       utcDay(payment.occurred_at),
       siteShareCents(payment),
       payment.source_id,
     );
   }
+  // Legacy-compatible default: older dashboards sum every row as USD, so
+  // only USD rows are returned unless the caller explicitly asks for all.
+  const includeAllCurrencies = request.include_all_currencies === true;
   const rows: SiteLicenseRevenueAnalyticsRow[] = [...aggregates.entries()]
     .map(([key, value]) => {
-      const [day, measure] = key.split("\0") as [
+      const [day, measure, currency] = key.split("\0") as [
         string,
         SiteLicenseRevenueMeasure,
+        string,
       ];
       return {
         day,
         measure,
+        currency,
         amount_cents: value.amount_cents,
         source_count: value.source_ids.size,
       };
     })
+    .filter(({ currency }) => includeAllCurrencies || currency === "usd")
     .sort((a, b) =>
-      `${a.day}\0${a.measure}`.localeCompare(`${b.day}\0${b.measure}`),
+      `${a.day}\0${a.measure}\0${a.currency}`.localeCompare(
+        `${b.day}\0${b.measure}\0${b.currency}`,
+      ),
     );
   return {
     checked_at: now.toISOString(),
