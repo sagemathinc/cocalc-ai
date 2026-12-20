@@ -90,6 +90,31 @@ jest.mock("./db", () => ({
 jest.mock("./contract", () => ({
   ...jest.requireActual("./contract"),
   isComputeVmV2: () => true,
+  isComputeVolumeV2: () => true,
+}));
+// course funding: what is reserved or ended (the rest as is)
+let volumeRow: any;
+const volumeUpdates: any[] = [];
+const mockReserveCourseVmLaunch = jest.fn(async (vm: any) => vm);
+const mockReserveCourseVolume = jest.fn(async (volume: any) => volume);
+const mockEndCourseVolumeService = jest.fn(async () => undefined);
+jest.mock("./funding/vm-funding", () => ({
+  ...jest.requireActual("./funding/vm-funding"),
+  reserveCourseVmLaunch: (vm: any) => mockReserveCourseVmLaunch(vm),
+}));
+jest.mock("./funding/volume-funding", () => ({
+  ...jest.requireActual("./funding/volume-funding"),
+  reserveCourseVolume: (volume: any) => mockReserveCourseVolume(volume),
+  endCourseVolumeService: (volume: any) => mockEndCourseVolumeService(volume),
+}));
+jest.mock("./volume-db", () => ({
+  ...jest.requireActual("./volume-db"),
+  getComputeVolumeById: async () => volumeRow,
+  updateComputeVolume: async (_id: string, patch: any) => {
+    volumeUpdates.push(patch);
+    volumeRow = { ...volumeRow, ...patch };
+    return volumeRow;
+  },
 }));
 jest.mock("../cloud/dns", () => ({
   ...jest.requireActual("../cloud/dns"),
@@ -111,7 +136,9 @@ jest.mock("./provider", () => ({
     providerCalls.push("start");
     if (startError) throw startError;
   },
-  setProviderComputeMachineType: async () => undefined,
+  setProviderComputeMachineType: async () => {
+    providerCalls.push("set machine type");
+  },
   ensureProviderComputePublicAddressAttached: async () => undefined,
   ensureProviderComputePublicAddress: async () => ({
     id: "addr-1",
@@ -305,10 +332,141 @@ describe("a provider switched off", () => {
     },
   );
 
+  it.each(["gcp", "nebius"])(
+    "%s: an existing stopped instance is not started, machine-changed or given an address; the VM is stopped with the reason",
+    async (provider) => {
+      vmRow = vm(provider);
+      inspectStatus = "stopped";
+      const key = {
+        gcp: "compute_vm_gcp_enabled",
+        nebius: "project_hosts_nebius_enabled",
+      }[provider]!;
+      mockSettings[key] = false;
+      try {
+        await startWork(spaced(0));
+        expect(providerCalls).not.toContain("start");
+        expect(providerCalls).not.toContain("set machine type");
+        expect(providerCalls).not.toContain("create");
+        expect(vmRow).toMatchObject({
+          desired_state: "stopped",
+          error: expect.stringMatching(
+            /is turned off on this site, so nothing was created on it/,
+          ),
+        });
+      } finally {
+        mockSettings[key] = true;
+      }
+    },
+  );
+
+  it("(control) switched on, the same existing stopped instance is started", async () => {
+    vmRow = vm("gcp");
+    inspectStatus = "stopped";
+    await startWork(spaced(0)).catch(() => undefined);
+    expect(providerCalls).toContain("set machine type");
+    expect(providerCalls).toContain("start");
+  });
+
   it("(control) with the switch on, the same start reaches the provider", async () => {
     vmRow = vm("hyperstack");
     await expect(startWork(spaced(0))).rejects.toThrow("provider exploded");
     expect(providerCalls).toContain("create");
+  });
+});
+
+describe("course funding on a provider switched off", () => {
+  const course = (binding?: any) => ({
+    billing: {
+      course_funding: {
+        funding_epoch: "e1",
+        source: {
+          kind: "course",
+          pool_id: "33333333-3333-4333-8333-333333333333",
+          grant_id: "44444444-4444-4444-8444-444444444444",
+        },
+        ...(binding ? { binding } : {}),
+      },
+    },
+  });
+  beforeEach(() => {
+    mockReserveCourseVmLaunch.mockClear();
+    mockReserveCourseVolume.mockClear();
+    mockEndCourseVolumeService.mockClear();
+    volumeUpdates.length = 0;
+  });
+
+  it("an unlaunched course VM: nothing is reserved, nothing created; stopped with the reason", async () => {
+    vmRow = { ...vm("gcp"), state: "requested", metadata: course() };
+    mockSettings.compute_vm_gcp_enabled = false;
+    try {
+      await startWork(spaced(0));
+    } finally {
+      mockSettings.compute_vm_gcp_enabled = true;
+    }
+    expect(mockReserveCourseVmLaunch).not.toHaveBeenCalled();
+    expect(providerCalls).not.toContain("create");
+    expect(vmRow.desired_state).toBe("stopped");
+    expect(vmRow.error).toMatch(/is turned off on this site/);
+  });
+
+  it("an uncreated course volume: nothing is reserved; marked failed with the reason", async () => {
+    volumeRow = {
+      id: "55555555-5555-4555-8555-555555555555",
+      name: "home",
+      provider: "gcp",
+      desired_state: "ready",
+      state: "requested",
+      ready_at: null,
+      metadata: course(),
+    };
+    mockSettings.compute_vm_gcp_enabled = false;
+    try {
+      await handleComputeWork({
+        id: "w",
+        resource_kind: "volume",
+        resource_id: volumeRow.id,
+        action: "provision_volume",
+        idempotency_key: "pv",
+      } as any);
+    } finally {
+      mockSettings.compute_vm_gcp_enabled = true;
+    }
+    expect(mockReserveCourseVolume).not.toHaveBeenCalled();
+    expect(volumeUpdates).toContainEqual(
+      expect.objectContaining({
+        state: "failed",
+        error: expect.stringMatching(/is turned off on this site/),
+      }),
+    );
+  });
+
+  it("a course volume reserved before the switch went off: its service is ended (the reservation settles)", async () => {
+    volumeRow = {
+      id: "55555555-5555-4555-8555-555555555556",
+      name: "home",
+      provider: "gcp",
+      desired_state: "ready",
+      state: "requested",
+      ready_at: null,
+      metadata: course({ authorized_until: "2027-01-01T00:00:00Z" }),
+    };
+    mockSettings.compute_vm_gcp_enabled = false;
+    try {
+      await handleComputeWork({
+        id: "w",
+        resource_kind: "volume",
+        resource_id: volumeRow.id,
+        action: "provision_volume",
+        idempotency_key: "pv2",
+      } as any);
+    } finally {
+      mockSettings.compute_vm_gcp_enabled = true;
+    }
+    expect(mockReserveCourseVolume).not.toHaveBeenCalled();
+    expect(mockEndCourseVolumeService).toHaveBeenCalledTimes(1);
+    expect(volumeUpdates).toContainEqual(
+      expect.objectContaining({ state: "failed" }),
+    );
   });
 });
 

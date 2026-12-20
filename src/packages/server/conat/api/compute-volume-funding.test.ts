@@ -173,22 +173,46 @@ it.each([false, undefined])(
     expect(insertComputeVolume).not.toHaveBeenCalled();
   },
 );
-it("refuses a volume on a provider whose switch is off, before anything is reserved", async () => {
-  const key = {
-    gcp: "compute_vm_gcp_enabled",
-    nebius: "project_hosts_nebius_enabled",
-    hyperstack: "compute_vm_hyperstack_enabled",
-    runpod: "compute_vm_runpod_enabled",
-  }[(request as any).provider as string]!;
-  mockSettings[key] = false;
+// A parser-valid synthetic Nebius config: fake strings only, never a secret.
+const SYNTHETIC_NEBIUS_CONFIG = JSON.stringify({
+  "eu-north1": {
+    nebius_credentials_json: JSON.stringify({
+      "subject-credentials": {
+        iss: "serviceaccount-fake",
+        kid: "publickey-fake",
+        "private-key": "FAKE PRIVATE KEY FOR TESTS",
+      },
+    }),
+    nebius_parent_id: "project-fake",
+    nebius_subnet_id: "subnet-fake",
+  },
+});
+
+it("refuses a volume on a provider switched off with its credentials set, before anything is reserved, inserted or queued; (control) switched on, the same request is inserted", async () => {
+  const { parseNebiusRegionConfig } = jest.requireActual(
+    "@cocalc/server/cloud/nebius-credentials",
+  );
+  expect(Object.keys(parseNebiusRegionConfig(SYNTHETIC_NEBIUS_CONFIG))).toEqual(
+    ["eu-north1"],
+  );
+  expect((request as any).provider).toBe("nebius");
+  mockSettings.nebius_region_config_json = SYNTHETIC_NEBIUS_CONFIG;
+  mockSettings.project_hosts_nebius_enabled = false;
   try {
     await expect(api.createVolume(request)).rejects.toThrow(
-      /VMs are turned off on this site/,
+      "Nebius VMs are turned off on this site",
     );
     expect(reserveCourseVolume).not.toHaveBeenCalled();
     expect(insertComputeVolume).not.toHaveBeenCalled();
+    expect(enqueueComputeWork).not.toHaveBeenCalled();
+    // (control: the spies do fire when the switch is on)
+    mockSettings.project_hosts_nebius_enabled = true;
+    await api.createVolume(request);
+    expect(insertComputeVolume).toHaveBeenCalledTimes(1);
+    expect(enqueueComputeWork).toHaveBeenCalled();
   } finally {
-    mockSettings[key] = true;
+    mockSettings.project_hosts_nebius_enabled = true;
+    delete mockSettings.nebius_region_config_json;
   }
 });
 it("does not queue provider work when payer reservation fails", async () => {

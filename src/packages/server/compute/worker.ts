@@ -2762,16 +2762,7 @@ async function provisionOnce(
   // provider whose stop deletes the instance, each such start would be a new
   // paid instance). A VM that is already running isn't touched.
   if (await providerSwitchedOff(vm.provider)) {
-    logger.info("managed compute VM's provider is turned off; stopping it", {
-      vm: vm.id.slice(0, 8),
-      provider: vm.provider,
-    });
-    await stopWithError(
-      vm,
-      providerTurnedOffMessage(vm.provider),
-      "provider_turned_off",
-    );
-    return;
+    return await stopForProviderTurnedOff(vm);
   }
   await refreshCourseVmForProvider(vm);
   const replacingReadyGeneration =
@@ -2957,6 +2948,19 @@ async function start(vm: ComputeVmRow) {
     await updateComputeVmProviderObservation(vm.id, {
       incomplete_stop_attempts: 0,
     });
+  }
+  // A provider switched off starts nothing: an existing stopped instance
+  // isn't started, machine-changed or given an address, and nothing is
+  // reserved for it; the VM is stopped with the reason. One already running
+  // (or still in transition) is handled as before.
+  if (
+    !runningVmWorkAlreadySatisfied(vm) &&
+    (await providerSwitchedOff(vm.provider))
+  ) {
+    const status = (await inspectAndRecordProviderComputeVm(vm)).status;
+    const disposition = providerStartDisposition(status);
+    if (disposition === "wait") return;
+    if (disposition !== "ready") return await stopForProviderTurnedOff(vm);
   }
   await refreshCourseVmForProvider(vm);
   if (runningVmWorkAlreadySatisfied(vm)) return;
@@ -4025,6 +4029,20 @@ async function providerSwitchedOff(provider: string): Promise<boolean> {
   return !isComputeVmProviderEnabled(provider, await getServerSettings());
 }
 
+/** A VM whose provider was switched off is stopped with the reason;
+ * nothing is created, started or reserved for it. */
+async function stopForProviderTurnedOff(vm: ComputeVmRow) {
+  logger.info("managed compute VM's provider is turned off; stopping it", {
+    vm: vm.id.slice(0, 8),
+    provider: vm.provider,
+  });
+  await stopWithError(
+    vm,
+    providerTurnedOffMessage(vm.provider),
+    "provider_turned_off",
+  );
+}
+
 export function providerTurnedOffMessage(provider: string): string {
   const label = isManagedComputeProviderId(provider)
     ? getManagedComputeProviderCapabilities(provider).label
@@ -4032,17 +4050,24 @@ export function providerTurnedOffMessage(provider: string): string {
   return `${label} is turned off on this site, so nothing was created on it.`;
 }
 
+/** A volume not yet created on a provider switched off: marked failed with
+ * the reason; nothing is created or reserved. */
+async function failVolumeForProviderTurnedOff(volume: ComputeVolumeRow) {
+  // (a course reservation made before the switch went off is ended, so it
+  //  settles, as when course service ends)
+  if (hasCourseVolumeFunding(volume)) await endCourseVolumeService(volume);
+  await updateComputeVolume(volume.id, {
+    state: "failed",
+    error: providerTurnedOffMessage(volume.provider),
+  });
+}
+
 async function provisionVolume(volume: ComputeVolumeRow) {
   if (volume.desired_state === "deleted") return await deleteVolume(volume);
   // (a volume requested just before its provider was switched off is never
   //  created there, and nothing is reserved for it)
-  if (!volume.ready_at && (await providerSwitchedOff(volume.provider))) {
-    await updateComputeVolume(volume.id, {
-      state: "failed",
-      error: providerTurnedOffMessage(volume.provider),
-    });
-    return;
-  }
+  if (!volume.ready_at && (await providerSwitchedOff(volume.provider)))
+    return await failVolumeForProviderTurnedOff(volume);
   if (hasCourseVolumeFunding(volume)) {
     volume = await reserveCourseVolume(volume);
     if (volume.ready_at) return await reconcileVolume(volume);
@@ -4698,6 +4723,10 @@ export async function handleComputeWork(row: ComputeWorkRow) {
         );
       if (volume.desired_state === "deleted" || row.action === "delete_volume")
         return await deleteVolume(volume);
+      // (a volume not yet created on a provider switched off: nothing is
+      //  reserved for it, see provisionVolume)
+      if (!volume.ready_at && (await providerSwitchedOff(volume.provider)))
+        return await failVolumeForProviderTurnedOff(volume);
       if (!volume.metadata.billing.course_funding.binding)
         volume = await reserveCourseVolume(volume);
       try {
@@ -4758,6 +4787,9 @@ export async function handleComputeWork(row: ComputeWorkRow) {
     !vm.metadata?.billing?.course_funding?.binding &&
     vm.desired_state === "running"
   ) {
+    // (not yet launched: on a provider switched off, nothing is reserved)
+    if (await providerSwitchedOff(vm.provider))
+      return await stopForProviderTurnedOff(vm);
     return await reconcile(await reserveCourseVmLaunch(vm));
   }
   if (hasCourseVmFunding(vm) && vm.desired_state === "running") {

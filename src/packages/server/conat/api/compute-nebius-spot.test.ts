@@ -174,7 +174,6 @@ jest.mock("@cocalc/server/compute/provider", () => ({
 jest.mock("@cocalc/server/compute/db", () => ({
   ...jest.requireActual("@cocalc/server/compute/db"),
   insertComputeVm: (...a: any[]) => (insertComputeVm as any)(...a),
-  insertComputeVolume: (...a: any[]) => mockInsertComputeVolume(...a),
   updateComputeVm: (...a: any[]) => (updateComputeVm as any)(...a),
   allocateComputeVmPublicHostname: async () => "vm.example",
   resolveOwnedComputeVm: async () => ownedVm,
@@ -183,7 +182,6 @@ jest.mock("@cocalc/server/compute/db", () => ({
   appendComputeEvent: async () => undefined,
   enqueueComputeWork: (...a: any[]) => mockEnqueueComputeWork(...a),
 }));
-const mockInsertComputeVolume = jest.fn(async (volume: any) => volume);
 const mockEnqueueComputeWork = jest.fn(async () => undefined);
 
 // a Nebius quota of ours: undefined leaves room, a string refuses
@@ -241,7 +239,6 @@ jest.mock("@cocalc/server/compute/volume-db", () => ({
 
 import { mapCloudRegionToR2Region } from "@cocalc/util/consts/r2-regions";
 import {
-  createVolume,
   createVm,
   resizeVolume,
   startVm,
@@ -1088,17 +1085,30 @@ describe("a cloud /home VM on Nebius", () => {
   });
 });
 
+// A parser-valid synthetic Nebius config: fake strings only, never a secret.
+const SYNTHETIC_NEBIUS_CONFIG = JSON.stringify({
+  "eu-north1": {
+    nebius_credentials_json: JSON.stringify({
+      "subject-credentials": {
+        iss: "serviceaccount-fake",
+        kid: "publickey-fake",
+        "private-key": "FAKE PRIVATE KEY FOR TESTS",
+      },
+    }),
+    nebius_parent_id: "project-fake",
+    nebius_subnet_id: "subnet-fake",
+  },
+});
+
 describe("a provider switched off, with its credentials set", () => {
-  // (a synthetic, non-empty Nebius credential: the switch alone decides)
   beforeEach(() => {
-    mockSettings.project_hosts_nebius_enabled = false;
-    mockSettings.nebius_region_config_json = '{"eu-north1":{"project":"p"}}';
+    mockSettings.nebius_region_config_json = SYNTHETIC_NEBIUS_CONFIG;
     insertComputeVm.mockClear();
     updateComputeVm.mockClear();
-    mockInsertComputeVolume.mockClear();
     mockEnqueueComputeWork.mockClear();
     mockSetProvisionFailures.mockClear();
     quote.mockClear();
+    mockQuotaRefusal = undefined;
     mockQuotaRefusalCalls.length = 0;
   });
   afterEach(() => {
@@ -1106,54 +1116,51 @@ describe("a provider switched off, with its credentials set", () => {
     delete mockSettings.nebius_region_config_json;
   });
 
-  it.each([
-    [
-      "create a VM",
-      () =>
-        createVm(
-          createRequest({
-            pricing_model: "on_demand",
-            home_volume_size_gb: 50,
-          }),
-        ),
-    ],
-    [
-      "create a volume",
-      () =>
-        createVolume({
-          account_id: ACCOUNT,
-          name: "home",
-          provider: "nebius",
-          region: "eu-north1",
-          size_gb: 50,
-          funding_mode: "account-prepaid",
-          idempotency_key: "volume-off",
-        } as any),
-    ],
-    [
-      "start a VM",
-      () => {
-        ownedVm = stoppedVm();
-        return startVm({
-          account_id: ACCOUNT,
-          id_or_name: ownedVm.id,
-          idempotency_key: "start-off-key",
-        } as any);
-      },
-    ],
-  ])(
-    "%s is refused before anything is written, reserved or queued",
-    async (_label, action) => {
-      await expect(action()).rejects.toThrow(
-        "Nebius VMs are turned off on this site",
-      );
-      expect(insertComputeVm).not.toHaveBeenCalled();
-      expect(mockInsertComputeVolume).not.toHaveBeenCalled();
-      expect(updateComputeVm).not.toHaveBeenCalled();
-      expect(mockEnqueueComputeWork).not.toHaveBeenCalled();
-      expect(mockSetProvisionFailures).not.toHaveBeenCalled();
-      expect(quote).not.toHaveBeenCalled();
-      expect(mockQuotaRefusalCalls).toEqual([]);
-    },
-  );
+  it("the synthetic credentials parse (so they are really set)", () => {
+    const { parseNebiusRegionConfig } = jest.requireActual(
+      "@cocalc/server/cloud/nebius-credentials",
+    );
+    expect(
+      Object.keys(parseNebiusRegionConfig(SYNTHETIC_NEBIUS_CONFIG)),
+    ).toEqual(["eu-north1"]);
+  });
+
+  const createOnStandard = () =>
+    createVm(createRequest({ pricing_model: "on_demand" }));
+  const start = () => {
+    ownedVm = stoppedVm();
+    return startVm({
+      account_id: ACCOUNT,
+      id_or_name: ownedVm.id,
+      idempotency_key: "start-switch",
+    } as any);
+  };
+
+  it("create VM: refused before any row; (control) switched on, it reaches the insert", async () => {
+    mockSettings.project_hosts_nebius_enabled = false;
+    await expect(createOnStandard()).rejects.toThrow(
+      "Nebius VMs are turned off on this site",
+    );
+    expect(insertComputeVm).not.toHaveBeenCalled();
+    expect(mockEnqueueComputeWork).not.toHaveBeenCalled();
+    expect(mockQuotaRefusalCalls).toEqual([]);
+    mockSettings.project_hosts_nebius_enabled = true;
+    await expect(createOnStandard()).rejects.toThrow(STOP);
+    expect(insertComputeVm).toHaveBeenCalledTimes(1);
+  });
+
+  it("start: refused before any check or write; (control) switched on, it goes ahead", async () => {
+    mockSettings.project_hosts_nebius_enabled = false;
+    await expect(start()).rejects.toThrow(
+      "Nebius VMs are turned off on this site",
+    );
+    expect(updateComputeVm).not.toHaveBeenCalled();
+    expect(mockSetProvisionFailures).not.toHaveBeenCalled();
+    expect(mockEnqueueComputeWork).not.toHaveBeenCalled();
+    expect(mockQuotaRefusalCalls).toEqual([]);
+    mockSettings.project_hosts_nebius_enabled = true;
+    await start();
+    expect(mockQuotaRefusalCalls).toHaveLength(1);
+    expect(mockSetProvisionFailures).toHaveBeenCalled();
+  });
 });
