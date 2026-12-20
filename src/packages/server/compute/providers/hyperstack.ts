@@ -26,8 +26,10 @@ import {
   adoptableVolume,
   hyperstackManagedEnvironmentName,
   isHyperstackVolumePendingError,
+  isHyperstackVolumeObservedError,
 } from "@cocalc/cloud/hyperstack/managed-vm";
 import {
+  ProviderVolumeObservedError,
   RetryableComputeWorkError,
   UNKNOWN_CREATE_OUTCOME_STATE,
 } from "../retryable-error";
@@ -92,6 +94,16 @@ async function pendingIsRetryable<T>(
         null,
         { state: (err as any).state ?? "a pending state", deadline_ms, op },
       );
+    }
+    // (a volume of its name or id that can't be used: a positive report,
+    //  kept on the row by the worker)
+    if (isHyperstackVolumeObservedError(err)) {
+      const { state, id, name } = err.observed;
+      throw new ProviderVolumeObservedError(err.message, {
+        state,
+        ...(id != null ? { id: `${id}` } : {}),
+        ...(name ? { name } : {}),
+      });
     }
     throw err;
   }
@@ -285,8 +297,13 @@ async function findVolume(
   if (id != null) {
     const found = await hyperstackCloud.getVolume(id, creds);
     if (found && !isThisRowsVolume(found, volume, environment)) {
-      throw new Error(
+      throw new ProviderVolumeObservedError(
         `Hyperstack volume ${id} is no longer '${name}' in ${environment}; nothing was done`,
+        {
+          state: "recorded id holds another volume",
+          id: `${id}`,
+          name: `${found.name ?? ""}`,
+        },
       );
     }
     return found;
@@ -523,10 +540,11 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
           );
         }
         const listed = v.name.trim().toLowerCase();
-        // (the same name, or one it begins with, should the provider ever
-        //  have shortened it)
+        // (the same name, ours with something appended (e.g. "-clone"), or
+        //  one ours begins with, should the provider ever have shortened it)
         return (
           listed === want ||
+          listed.startsWith(want) ||
           (listed.length >= SETTLEMENT_NAME_MIN_PREFIX &&
             want.startsWith(listed))
         );

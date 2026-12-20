@@ -121,9 +121,13 @@ import { providerComputeVolumeSettlementAbsent } from "../provider";
 import { requireHyperstackNamespace } from "./hyperstack-namespace";
 import { setHyperstackConfig } from "@cocalc/cloud/hyperstack/config";
 import { resetServerSettingsCache } from "@cocalc/database/settings/server-settings";
+import { secrets } from "@cocalc/backend/data";
+import { rmSync } from "node:fs";
 
 const savedIdentity = process.env.COCALC_HYPERSTACK_SITE_IDENTITY;
 afterAll(() => {
+  // (the private secrets directory made for this test)
+  rmSync(secrets, { recursive: true, force: true });
   if (savedIdentity == null) delete process.env.COCALC_HYPERSTACK_SITE_IDENTITY;
   else process.env.COCALC_HYPERSTACK_SITE_IDENTITY = savedIdentity;
 });

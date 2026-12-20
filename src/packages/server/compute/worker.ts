@@ -7,6 +7,7 @@ import {
   boundedPendingRetry,
   pendingSince,
   PROVIDER_PENDING_KEY,
+  ProviderVolumeObservedError,
   RetryableComputeWorkError,
   UNKNOWN_CREATE_OUTCOME_STATE,
 } from "./retryable-error";
@@ -270,6 +271,7 @@ import {
   listComputeVolumesForInventory,
   setComputeVolumeBillingEnforcement,
   setComputeVolumeProviderPending,
+  recordComputeVolumeProviderSeen,
   updateComputeVolume,
 } from "./volume-db";
 import {
@@ -4604,8 +4606,10 @@ export async function settleNeverCreatedComputeVolume(opts: {
           AND v.state='failed' AND v.attached_vm_id IS NULL
           AND COALESCE(v.provider_disk_id,'') <> ''
           -- (no sign the provider ever reported it: no pending provider
-          --  state, no provider record of any kind)
+          --  state, no report of it in any state (provider_seen), no
+          --  provider record of any kind)
           AND NOT (COALESCE(v.metadata,'{}'::jsonb) ? 'provider_pending')
+          AND NOT (COALESCE(v.metadata,'{}'::jsonb) ? 'provider_seen')
           AND COALESCE(v.metadata->'provider','null'::jsonb) = 'null'::jsonb
           -- (no create attempted since the checks above: those refused a
           --  create whose outcome may still be unknown, within
@@ -4621,7 +4625,7 @@ export async function settleNeverCreatedComputeVolume(opts: {
     if (!settled) {
       await client.query("ROLLBACK");
       throw new SettleNeverCreatedRefused(
-        "only a failed volume that never became ready, isn't deleted or attached, has a provider name, has no work queued or running, has had no create attempted since the checks, and that the provider never reported (no pending provider state and no provider record) can be settled this way",
+        "only a failed volume that never became ready, isn't deleted or attached, has a provider name, has no work queued or running, has had no create attempted since the checks, and that the provider never reported (no pending provider state, no recorded report of it in any state, and no provider record) can be settled this way",
       );
     }
     await appendComputeVolumeEvent({
@@ -4653,6 +4657,7 @@ export async function settleNeverCreatedComputeVolume(opts: {
         provider_create_attempt:
           (settled.metadata as any)?.provider_create_attempt ?? null,
         provider_pending: (settled.metadata as any)?.provider_pending ?? null,
+        provider_seen: (settled.metadata as any)?.provider_seen ?? null,
         provider: (settled.metadata as any)?.provider ?? null,
       },
     });
@@ -5408,6 +5413,30 @@ export async function processComputeWorkWithLease(
       duration_ms: Date.now() - startedAt,
       err,
     });
+    // (any positive report by the provider of this volume, in any state,
+    //  retryable or not: kept on the row until it is ready, so it is never
+    //  settled as never created; an unknown earlier outcome isn't a report)
+    if (row.resource_kind === "volume") {
+      const observed =
+        err instanceof ProviderVolumeObservedError
+          ? err.observed
+          : err instanceof RetryableComputeWorkError &&
+              err.pending &&
+              err.pending.state !== UNKNOWN_CREATE_OUTCOME_STATE
+            ? { state: err.pending.state }
+            : undefined;
+      if (observed) {
+        await recordComputeVolumeProviderSeen(row.resource_id, {
+          ...observed,
+          at: new Date().toISOString(),
+        }).catch((recordErr) =>
+          logger.warn("couldn't record the provider's report of a volume", {
+            volume_id: row.resource_id,
+            err: `${recordErr}`,
+          }),
+        );
+      }
+    }
     // (a pending provider state is retried with backoff, but not forever:
     //  past its deadline it fails like any other error, with the reason)
     let retryAt =

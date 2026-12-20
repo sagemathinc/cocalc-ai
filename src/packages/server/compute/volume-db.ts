@@ -259,17 +259,20 @@ export async function updateComputeVolume(
   // only by setComputeVolumeProviderPending / clearComputeVolumeProviderPending.
   // So is the record of the last provider create attempt
   // (provider_create_attempt), written before every provider create and
-  // dropped with the pending record when the volume is ready.
+  // dropped with the pending record when the volume is ready, and the record
+  // of any positive provider report (provider_seen,
+  // recordComputeVolumeProviderSeen), dropped likewise.
   const kept = (key: string) =>
     opts.dropProviderPending
       ? "NULL::jsonb"
       : `compute_volumes.metadata->'${key}'`;
   const incoming = (i: number) =>
-    `((COALESCE($${i}::jsonb,'{}'::jsonb) - 'delete_requested_by' - 'provider_pending' - 'provider_create_attempt')
+    `((COALESCE($${i}::jsonb,'{}'::jsonb) - 'delete_requested_by' - 'provider_pending' - 'provider_create_attempt' - 'provider_seen')
       || jsonb_strip_nulls(jsonb_build_object(
            'delete_requested_by', compute_volumes.metadata->'delete_requested_by',
            'provider_pending', ${kept("provider_pending")},
-           'provider_create_attempt', ${kept("provider_create_attempt")})))`;
+           'provider_create_attempt', ${kept("provider_create_attempt")},
+           'provider_seen', ${kept("provider_seen")})))`;
   const assignments = entries.map(([key], index) =>
     key === "metadata"
       ? `metadata=CASE WHEN metadata#>'{billing,course_funding}' IS NOT NULL
@@ -391,6 +394,30 @@ export async function enqueueComputeVolumeReconciliation(limit = 100) {
 /** Record a provider state still pending for the volume (its single key, on
  * the current row). For a create, only while the volume isn't ready: a
  * stale or reclaimed worker never marks a ready volume. */
+/** A positive report by the provider of a volume that may be this row's (by
+ * name or recorded id), in any state: kept on the row (provider_seen) until
+ * the volume is ready, through every retry and snapshot write, so a
+ * settlement refuses it. Server-owned and lease-fenced, like the pending
+ * record; never on a row that is ready or deleted. The first report's time
+ * is kept (first_at). */
+export async function recordComputeVolumeProviderSeen(
+  id: string,
+  seen: { state: string; id?: string; name?: string; at: string },
+): Promise<boolean> {
+  const lease = computeWorkLeaseSql(3);
+  const { rowCount } = await pool().query(
+    `${lease.cte} UPDATE compute_volumes
+        SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{provider_seen}',
+              $2::jsonb || jsonb_build_object('first_at',
+                COALESCE(metadata#>'{provider_seen,first_at}', $2::jsonb->'at')),
+              true),
+            updated_at=NOW()
+      WHERE id=$1 AND deleted_at IS NULL AND ready_at IS NULL${lease.clause}`,
+    [id, JSON.stringify(seen), ...lease.values],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
 export async function setComputeVolumeProviderPending(
   id: string,
   marker: { state: string; since: string; last_seen: string; op: string },

@@ -600,12 +600,20 @@ export async function adoptableVolume(
         environment_name.toLowerCase() && Number(v.size) === opts.size_gb,
   );
   if (ours.length !== 1 || named.length !== 1) {
-    throw new Error(
+    throw new HyperstackVolumeObservedError(
       `a Hyperstack volume named '${opts.name}' already exists ${
         ours.length === 0
           ? "outside this deployment's environment or at another size"
           : "more than once"
       }; it was not adopted, and no volume was created`,
+      {
+        state:
+          ours.length === 0
+            ? "elsewhere or another size"
+            : "more than one of the name",
+        id: named[0]?.id,
+        name: opts.name,
+      },
     );
   }
   // (read fresh by id, identity checked again: a volume this create made is
@@ -620,8 +628,9 @@ export async function adoptableVolume(
       ? read.value
       : undefined;
   if (!fresh) {
-    throw new Error(
+    throw new HyperstackVolumeObservedError(
       `a Hyperstack volume named '${opts.name}' already exists but couldn't be read again as this one; it was not adopted, and no volume was created`,
+      { state: "not readable again", id: ours[0].id, name: opts.name },
     );
   }
   // (adopted only on POSITIVE evidence that it is free: "available", with no
@@ -635,9 +644,30 @@ export async function adoptableVolume(
       status,
     );
   }
-  throw new Error(
+  throw new HyperstackVolumeObservedError(
     `a Hyperstack volume named '${opts.name}' already exists in state '${fresh.status ?? "(none)"}', not free; it was not adopted, and no volume was created`,
+    { state: `${fresh.status ?? "(none)"}`, id: fresh.id, name: opts.name },
   );
+}
+
+/** A volume of this name (or recorded id) found at Hyperstack that can't be
+ * used (not free, a duplicate, the wrong size, unreadable): a positive
+ * report the caller keeps, not a retryable state. */
+export class HyperstackVolumeObservedError extends Error {
+  readonly code = "hyperstack_volume_observed";
+  constructor(
+    message: string,
+    readonly observed: { state: string; id?: number; name?: string },
+  ) {
+    super(message);
+    this.name = "HyperstackVolumeObservedError";
+  }
+}
+
+export function isHyperstackVolumeObservedError(
+  err: unknown,
+): err is HyperstackVolumeObservedError {
+  return (err as any)?.code === "hyperstack_volume_observed";
 }
 
 /** A volume still settling (creating, reserved): not a failure; the work is
@@ -854,9 +884,10 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     hooks: {
       /** awaited immediately before the create request itself, after this
        * method's own lookup (an existing volume is adopted, or a pending one
-       * throws) and the environment's setup: never when nothing is sent */
-      beforeCreate?: () => Promise<void>;
-    } = {},
+       * throws) and the environment's setup: never when nothing is sent.
+       * Required: no create is sent without its attempt being recorded. */
+      beforeCreate: () => Promise<void>;
+    },
   ): Promise<VolumeDetails> {
     useApiKey(creds);
     const environment_name = hyperstackManagedEnvironmentName(
@@ -866,7 +897,7 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     const existing = await adoptableVolume(opts, environment_name);
     if (existing) return existing;
     await ensureEnvironmentNamed(environment_name, opts.region);
-    await hooks.beforeCreate?.();
+    await hooks.beforeCreate();
     try {
       return await createVolume({
         name: opts.name,

@@ -20,6 +20,7 @@ import {
 } from "../worker";
 import { finalizeClosingCourseFundingPoolInTransaction } from "./pool-lifecycle";
 import {
+  ProviderVolumeObservedError,
   RetryableComputeWorkError,
   UNKNOWN_CREATE_OUTCOME_STATE,
 } from "../retryable-error";
@@ -1195,6 +1196,50 @@ describe("a volume the provider reports as still settling (pending, not failed)"
       expect((await getComputeVolumeById(f.id))!.deleted_at).toBeFalsy();
     });
 
+    const seenError = (v: any) => {
+      throw new ProviderVolumeObservedError(
+        `a Hyperstack volume named '${v.provider_disk_id}' already exists in state 'error', not free`,
+        { state: "error", id: "456", name: v.provider_disk_id },
+      );
+    };
+    const seen = async (id: string) =>
+      ((await getComputeVolumeById(id))!.metadata as any).provider_seen;
+
+    it("lost create, the disk then seen in state error (a plain failure), later gone from the listing: kept as reported, so it can't be settled", async () => {
+      const f = await fixture("gcp");
+      await step(f.id, lostCreate);
+      await step(f.id, seenError);
+      expect(await seen(f.id)).toMatchObject({ state: "error", id: "456" });
+      // (kept through a later work's snapshot write)
+      const stale = (await getComputeVolumeById(f.id))!;
+      await updateComputeVolume(f.id, {
+        metadata: { ...stale.metadata, provider_seen: undefined } as any,
+      });
+      expect(await seen(f.id)).toMatchObject({ state: "error" });
+      // (the strict read now finds nothing of the name: renamed or gone)
+      await expect(settle(f.id)).rejects.toThrow(SettleNeverCreatedRefused);
+      expect((await getComputeVolumeById(f.id))!.deleted_at).toBeFalsy();
+    });
+
+    it("(control) lost create, never seen: settled", async () => {
+      const f = await fixture("gcp");
+      await step(f.id, lostCreate);
+      expect(await seen(f.id)).toBeUndefined();
+      await expect(settle(f.id)).resolves.toMatchObject({
+        volume: { deleted_at: expect.anything() },
+      });
+    });
+
+    it("a report is dropped only when the volume is ready", async () => {
+      const f = await fixture("gcp");
+      await step(f.id, seenError);
+      expect(await seen(f.id)).toBeTruthy();
+      await step(f.id, async () => ({ size_gb: 10, users: [] }));
+      const ready = (await getComputeVolumeById(f.id))!;
+      expect(ready.ready_at).toBeTruthy();
+      expect((ready.metadata as any).provider_seen).toBeUndefined();
+    });
+
     it("(control) with no report from the provider, the same sequence can be settled", async () => {
       const f = await fixture("gcp");
       await step(f.id, lostCreate);
@@ -1451,6 +1496,7 @@ describe("an admin settles a failed volume that never became ready and that the 
           },
           provider_create_attempt: null,
           provider_pending: null,
+          provider_seen: null,
           provider: null,
         },
       },

@@ -33,6 +33,22 @@ export class RetryableComputeWorkError extends Error {
   }
 }
 
+/** The provider positively reported a volume that may be this row's (by its
+ * name or recorded id) but that can't be used: not free (e.g. "error",
+ * "deleting"), a duplicate, the wrong size, another name under the recorded
+ * id, or one that couldn't be read again. Not retryable by itself; the
+ * worker records it on the row (provider_seen) whatever happens next, and a
+ * settlement refuses while it is there. */
+export class ProviderVolumeObservedError extends Error {
+  constructor(
+    message: string,
+    readonly observed: { state: string; id?: string; name?: string },
+  ) {
+    super(message);
+    this.name = "ProviderVolumeObservedError";
+  }
+}
+
 /** The pending state of a create deferred because an earlier create of the
  * same volume has no known outcome yet (nothing was found at the provider).
  * Its record is dropped when the next create is dispatched (see

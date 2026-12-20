@@ -104,6 +104,7 @@ import {
 } from "./hyperstack";
 import { isComputeCapacityError } from "./types";
 import {
+  ProviderVolumeObservedError,
   RetryableComputeWorkError,
   UNKNOWN_CREATE_OUTCOME_STATE,
 } from "../retryable-error";
@@ -856,6 +857,7 @@ describe("the strict read a settlement needs", () => {
     ["differing only in case", { name: "COCALC-VOL-S" }],
     ["padded with whitespace", { name: " cocalc-vol-s " }],
     ["shortened by the provider", { name: "cocalc-vol" }],
+    ["with a suffix appended", { name: "cocalc-vol-s-clone" }],
   ])("a volume of the name %s: present (blocks)", async (_what, extra) => {
     mockVolumes = [{ id: 2, name: "cocalc-vol-s", ...extra }];
     await expect(absent()).resolves.toBe(false);
@@ -887,5 +889,82 @@ describe("the strict read a settlement needs", () => {
     } finally {
       client.searchVolumes = real;
     }
+  });
+});
+
+describe("a volume of this row's name or id that can't be used is a report, kept by the worker", () => {
+  const creds = { apiKey: "k", prefix: "cocalc-hs-abcdef" } as any;
+  const spec = { name: "cocalc-vol-o", size_gb: 50 } as any;
+  const row = (metadata: any = {}): any => ({
+    id: "vol-o",
+    provider_disk_id: "cocalc-vol-o",
+    region: "CANADA-1",
+    desired_size_gb: 50,
+    metadata,
+  });
+  const volume = (extra: any = {}) => ({
+    id: 456,
+    name: "cocalc-vol-o",
+    size: 50,
+    status: "available",
+    environment: { name: "cocalc-hs-abcdef-canada-1" },
+    attachments: [],
+    ...extra,
+  });
+  const noCreate = async () => {
+    throw new Error("no create may be attempted");
+  };
+
+  it.each([
+    ["in state error", [volume({ status: "error" })], "error"],
+    ["in state deleting", [volume({ status: "deleting" })], "deleting"],
+    ["at another size", [volume({ size: 60 })], "elsewhere or another size"],
+    ["twice", [volume(), volume({ id: 457 })], "more than one of the name"],
+  ])(
+    "found %s: an observation (state and id), nothing created",
+    async (_what, volumes, state) => {
+      mockVolumes = volumes;
+      for (const v of volumes) mockVolumesById.set(v.id, v);
+      const err = await adapter
+        .volumes!.ensure(row(), spec, creds, noCreate)
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(ProviderVolumeObservedError);
+      expect(err.observed).toMatchObject({ state, id: "456" });
+      expect(mockVolumeCreates).toEqual([]);
+    },
+  );
+
+  it("found but not readable again as this one: an observation", async () => {
+    mockVolumes = [volume()];
+    mockVolumesById.set(456, volume({ name: "someone-else" }));
+    const err = await adapter
+      .volumes!.ensure(row(), spec, creds, noCreate)
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderVolumeObservedError);
+    expect(err.observed).toMatchObject({
+      state: "not readable again",
+      id: "456",
+    });
+  });
+
+  it("the recorded id now holds another volume: an observation", async () => {
+    mockVolumesById.set(456, volume({ name: "cocalc-vol-other" }));
+    const err = await adapter
+      .volumes!.inspect(row({ provider: { id: "456" } }), creds)
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderVolumeObservedError);
+    expect(err.observed).toMatchObject({
+      state: "recorded id holds another volume",
+      id: "456",
+      name: "cocalc-vol-other",
+    });
+  });
+
+  it("(control) nothing of the name: no observation, created", async () => {
+    const err = await adapter
+      .volumes!.ensure(row(), spec, creds, async () => {})
+      .catch((e) => e);
+    expect(err).not.toBeInstanceOf(Error);
+    expect(mockVolumeCreates).toHaveLength(1);
   });
 });
