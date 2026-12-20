@@ -1891,6 +1891,11 @@ async function setVolumeFundingModeLocal(opts: {
     );
   }
   if (volume.funding_mode === fundingMode && !pendingFundingMode) {
+    // (already this funding: anything its billing still owes, e.g. a switch
+    //  whose purchase never opened, is queued again)
+    const { enqueueVolumeBillingFollowUps } =
+      await import("@cocalc/server/compute/worker");
+    await enqueueVolumeBillingFollowUps(volume.id);
     return publicVolume(volume);
   }
   await authorizeComputeMutation({

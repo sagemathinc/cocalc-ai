@@ -35,6 +35,10 @@ import type { ComputeVmRow } from "./types";
 import type { ComputeVolumeRow } from "./types";
 import {
   beginComputeVolumeFundingTransition,
+  clearComputeVolumePendingFundingMode,
+  markComputeVolumeTermsApplied,
+  recordComputeVolumeFundingSwitch,
+  setComputeVolumeBillingRate,
   getComputeVolumeById,
   insertComputeVolume,
   enqueueComputeVolumeReconciliation,
@@ -1113,5 +1117,72 @@ describe("one funding switch at a time", () => {
     await expect(
       beginComputeVolumeFundingTransition(volume.id, "account-postpaid"),
     ).resolves.toBeTruthy();
+  });
+});
+
+describe("the writers of a volume's billing terms, on the stored row", () => {
+  async function pendingVolume(pending: string) {
+    const volume = await insertComputeVolume(volumeInput());
+    await updateComputeVolume(volume.id, {
+      metadata: { billing: { rate: { hourly_cost_usd: "1" } } },
+    });
+    await beginComputeVolumeFundingTransition(volume.id, pending);
+    return volume;
+  }
+
+  it("a failed switch's clear drops only its own pending target", async () => {
+    const volume = await pendingVolume("account-postpaid");
+    await clearComputeVolumePendingFundingMode(volume.id, "account-prepaid");
+    expect(
+      (await getComputeVolumeById(volume.id))?.metadata?.billing
+        ?.pending_funding_mode,
+    ).toBe("account-postpaid");
+    await clearComputeVolumePendingFundingMode(volume.id, "account-postpaid");
+    expect(
+      (await getComputeVolumeById(volume.id))?.metadata?.billing
+        ?.pending_funding_mode,
+    ).toBeNull();
+  });
+
+  it("a switch is recorded only for the pending target", async () => {
+    const volume = await pendingVolume("account-postpaid");
+    const other = await recordComputeVolumeFundingSwitch(
+      volume.id,
+      "account-prepaid",
+      new Date(),
+    );
+    expect(other.switched).toBe(false);
+    expect(other.volume.funding_mode).toBe("account-prepaid");
+    expect(other.volume.metadata?.billing?.pending_funding_mode).toBe(
+      "account-postpaid",
+    );
+    const same = await recordComputeVolumeFundingSwitch(
+      volume.id,
+      "account-postpaid",
+      new Date(),
+    );
+    expect(same.switched).toBe(true);
+    expect(same.volume.funding_mode).toBe("account-postpaid");
+    expect(same.volume.metadata?.billing?.pending_funding_mode).toBeNull();
+  });
+
+  it("terms are marked applied only for the rate still stored", async () => {
+    const volume = await insertComputeVolume(volumeInput());
+    await setComputeVolumeBillingRate(volume.id, {
+      hourly_cost_usd: "0.36",
+      pricing_snapshot: { version: 1 },
+    });
+    const first = (await getComputeVolumeById(volume.id))!.metadata.billing
+      .rate_since;
+    await setComputeVolumeBillingRate(volume.id, {
+      hourly_cost_usd: "0.72",
+      pricing_snapshot: { version: 1 },
+    });
+    // (a reconcile that billed the first rate: not the stored one any more)
+    await markComputeVolumeTermsApplied(volume.id, `${first}`);
+    expect(
+      (await getComputeVolumeById(volume.id))!.metadata.billing
+        .rate_applied_since,
+    ).toBeUndefined();
   });
 });

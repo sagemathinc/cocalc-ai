@@ -345,12 +345,14 @@ export async function clearComputeVolumePendingFundingMode(
   id: string,
   target: string,
 ): Promise<void> {
+  // (fenced by the work lease: a stale attempt never clears it)
+  const lease = computeWorkLeaseSql(3);
   await pool().query(
-    `UPDATE compute_volumes
+    `${lease.cte} UPDATE compute_volumes
         SET metadata=jsonb_set(metadata,'{billing,pending_funding_mode}','null'::jsonb),
             updated_at=NOW()
-      WHERE id=$1 AND metadata#>>'{billing,pending_funding_mode}' = $2`,
-    [id, target],
+      WHERE id=$1 AND metadata#>>'{billing,pending_funding_mode}' = $2${lease.clause}`,
+    [id, target, ...lease.values],
   );
 }
 
@@ -363,29 +365,43 @@ export function computeVolumeTermsUnapplied(volume: ComputeVolumeRow): boolean {
   );
 }
 
-/** A funding switch, on the stored row: the funding mode, the time it took
- * effect (funding_since: the new funding's purchase starts then, on this
- * run or any retry), and the pending switch cleared. No other metadata is
- * written. Fenced by the work lease. */
+/** A funding switch, on the stored row, applied only if it is still the
+ * pending request (billing.pending_funding_mode = funding_mode): the funding
+ * mode, the time it took effect (funding_since: the new funding's purchase
+ * starts then, on this run or any retry), and the pending switch cleared. A
+ * request superseded meanwhile is never applied (switched: false, nothing
+ * written). No other metadata is written. Fenced by the work lease. */
 export async function recordComputeVolumeFundingSwitch(
   id: string,
   funding_mode: ComputeVolumeRow["funding_mode"],
   at: Date,
-): Promise<ComputeVolumeRow> {
+): Promise<{ volume: ComputeVolumeRow; switched: boolean }> {
   const lease = computeWorkLeaseSql(4);
-  const { rows } = await pool().query<ComputeVolumeRow>(
-    `${lease.cte} UPDATE compute_volumes
-        SET funding_mode=$2, billing_state='transitioning', billing_updated_at=$3::timestamptz,
-            metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('billing',
-              COALESCE(metadata->'billing','{}'::jsonb) || jsonb_build_object(
-                'funding_mode',$2::text,
-                'pending_funding_mode',NULL,
-                'funding_since',to_jsonb($3::timestamptz))),
+  const { rows } = await pool().query(
+    `${lease.cte ? `${lease.cte},` : "WITH"} old AS (
+       SELECT id,
+              metadata#>>'{billing,pending_funding_mode}' = $2 AS applies
+         FROM compute_volumes WHERE id=$1 FOR UPDATE)
+     UPDATE compute_volumes v
+        SET funding_mode=CASE WHEN old.applies THEN $2 ELSE v.funding_mode END,
+            billing_state=CASE WHEN old.applies THEN 'transitioning' ELSE v.billing_state END,
+            billing_updated_at=CASE WHEN old.applies THEN $3::timestamptz ELSE v.billing_updated_at END,
+            metadata=CASE WHEN old.applies
+              THEN COALESCE(v.metadata,'{}'::jsonb) || jsonb_build_object('billing',
+                COALESCE(v.metadata->'billing','{}'::jsonb) || jsonb_build_object(
+                  'funding_mode',$2::text,
+                  'pending_funding_mode',NULL,
+                  'funding_since',to_jsonb($3::timestamptz)))
+              ELSE v.metadata END,
             updated_at=NOW()
-      WHERE id=$1${lease.clause} RETURNING *`,
+       FROM old WHERE v.id=old.id${lease.clause}
+     RETURNING v.*, COALESCE(old.applies,false) AS switched`,
     [id, funding_mode, at, ...lease.values],
   );
-  return requireFencedResourceUpdate(rows[0])!;
+  const row = requireFencedResourceUpdate(rows[0]);
+  if (!row) throw new Error(`compute volume ${id} not found`);
+  const { switched, ...volume } = row;
+  return { volume: volume as ComputeVolumeRow, switched: !!switched };
 }
 
 /** A volume's billing enforcement state, patched on the current row: no

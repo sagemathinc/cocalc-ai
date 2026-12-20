@@ -47,6 +47,7 @@ import {
   markCurrentComputeWorkLeaseCompleted,
   markCurrentComputeWorkLeaseLost,
   runWithComputeWorkLease,
+  ComputeWorkLeaseLostError,
 } from "./work-lease";
 import { getComputeVmConfig } from "./config";
 import { processVmPersonalFundingHandoffs } from "./funding/vm-personal";
@@ -462,26 +463,54 @@ async function markVolumeTermsApplied(volume: ComputeVolumeRow) {
   if (since != null) await markComputeVolumeTermsApplied(volume.id, `${since}`);
 }
 
-/** A volume whose stored rate isn't yet applied to its billing gets work
- * that applies it (the resize work reconciles billing at an equal size).
- * Called after every finished volume action, so a repricing whose own
- * enqueue was suppressed or lost is still applied. */
-export async function enqueueUnappliedVolumeTerms(volumeId: string) {
+/** Work for whatever a live, ready volume's billing still owes, queued
+ * after every successful volume action, by the funding sweep and by the API:
+ * a funding switch requested but not applied (its own work, so a request
+ * accepted while other work ran isn't stranded); billing left closed or
+ * mid-switch with no purchase for the current funding (reopened); and a
+ * stored rate not yet applied (the resize work reconciles billing at an
+ * equal size). Nothing for a volume deleted or being deleted, or course
+ * funded. */
+export async function enqueueVolumeBillingFollowUps(volumeId: string) {
   const volume = await getComputeVolumeById(volumeId);
   if (
     !volume ||
     !volume.ready_at ||
     volume.deleted_at ||
-    hasCourseVolumeFunding(volume) ||
-    !computeVolumeTermsUnapplied(volume)
+    volume.desired_state === "deleted" ||
+    hasCourseVolumeFunding(volume)
   )
     return;
-  await enqueueComputeWork({
-    resource_kind: "volume",
-    resource_id: volume.id,
-    action: "resize_volume",
-    idempotency_key: `terms:${volume.id}:${(volume.metadata as any).billing.rate_since}`,
-  });
+  const billing = (volume.metadata as any)?.billing ?? {};
+  const pending = billing.pending_funding_mode;
+  if (pending && pending !== volume.funding_mode) {
+    await enqueueComputeWork({
+      resource_kind: "volume",
+      resource_id: volume.id,
+      action: "funding_transition",
+      idempotency_key: `switch:${volume.id}:${pending}:${Date.now()}`,
+      payload: { funding_mode: pending },
+    });
+  } else if (
+    volume.billing_state === "transitioning" ||
+    volume.billing_state === "closed"
+  ) {
+    await enqueueComputeWork({
+      resource_kind: "volume",
+      resource_id: volume.id,
+      action: "funding_transition",
+      idempotency_key: `billing:${volume.id}:${Date.now()}`,
+      payload: { funding_mode: volume.funding_mode },
+    });
+  }
+  if (computeVolumeTermsUnapplied(volume)) {
+    await enqueueComputeWork({
+      resource_kind: "volume",
+      resource_id: volume.id,
+      action: "resize_volume",
+      idempotency_key: `terms:${volume.id}:${billing.rate_since}`,
+    });
+  }
 }
 
 async function closeVolumeBilling(
@@ -595,27 +624,48 @@ async function transitionVolumeFunding(
     );
   const target = requireFundingTransitionTarget(targetValue);
   if (volume.funding_mode !== target) {
+    // (only the request still pending is applied: one superseded or never
+    //  requested is skipped before anything is closed, and the stored
+    //  request, if any, gets its own work)
+    if (volume.metadata?.billing?.pending_funding_mode !== target) {
+      await enqueueVolumeBillingFollowUps(volume.id);
+      return;
+    }
     // (one switch time: the old funding ends and the new one starts then,
     //  kept on the row so a retry of the new funding's purchase starts then
     //  too)
     const switchedAt = new Date();
     try {
       await closeVolumeBilling(volume, switchedAt);
-      volume = await recordComputeVolumeFundingSwitch(
+      const result = await recordComputeVolumeFundingSwitch(
         volume.id,
         target,
         switchedAt,
       );
+      if (!result.switched) {
+        // (superseded meanwhile: not applied; billing is reopened for what
+        //  is stored, and any newer request gets its own work)
+        await enqueueVolumeBillingFollowUps(volume.id);
+        return;
+      }
+      volume = result.volume;
     } catch (err) {
-      // (failed before the switch was recorded: the request is dropped, so
-      //  it doesn't block every later switch; the owner may ask again)
-      await clearComputeVolumePendingFundingMode(volume.id, target).catch(
-        (clearErr) =>
-          logger.warn("couldn't clear a failed funding switch", {
-            volume_id: volume.id,
-            err: `${clearErr}`,
-          }),
-      );
+      // (a terminal failure before the switch was recorded drops the
+      //  request, so it doesn't block every later switch; a retryable
+      //  failure or a lost lease keeps it, for the retry or the current
+      //  attempt)
+      if (
+        !(err instanceof RetryableComputeWorkError) &&
+        !(err instanceof ComputeWorkLeaseLostError)
+      ) {
+        await clearComputeVolumePendingFundingMode(volume.id, target).catch(
+          (clearErr) =>
+            logger.warn("couldn't clear a failed funding switch", {
+              volume_id: volume.id,
+              err: `${clearErr}`,
+            }),
+        );
+      }
       throw err;
     }
   }
@@ -805,7 +855,7 @@ export async function enforceComputeVmFunding() {
 //  told)
 const UNAPPLIED_TERMS_ALERT_MS = 60 * 60_000;
 
-async function enforceComputeVolumeFunding() {
+export async function enforceComputeVolumeFunding() {
   const [volumes, config] = await Promise.all([
     listComputeVolumesForInventory(),
     getComputeVmConfig(),
@@ -816,31 +866,39 @@ async function enforceComputeVolumeFunding() {
   >();
   for (const volume of volumes) {
     if (!isComputeVolumeV2(volume)) continue;
-    // (a stored rate not yet applied to billing: queued again here too, so it
-    //  can't stay unapplied whatever lost its work; an operator is told if it
-    //  stays unapplied for an hour)
+    // (whatever a live volume's billing still owes, queued again here too,
+    //  whatever lost its work: a requested switch, billing left mid-switch,
+    //  an unapplied rate; an operator is told if one stays for an hour)
+    await enqueueVolumeBillingFollowUps(volume.id).catch((err) =>
+      logger.warn("couldn't queue a volume's billing follow-up", {
+        volume_id: volume.id,
+        err: `${err}`,
+      }),
+    );
     if (
       volume.ready_at &&
       !volume.deleted_at &&
-      !hasCourseVolumeFunding(volume) &&
-      computeVolumeTermsUnapplied(volume)
+      volume.desired_state !== "deleted" &&
+      !hasCourseVolumeFunding(volume)
     ) {
-      await enqueueUnappliedVolumeTerms(volume.id).catch((err) =>
-        logger.warn("couldn't queue a volume's unapplied billing terms", {
-          volume_id: volume.id,
-          err: `${err}`,
-        }),
-      );
-      const since = Date.parse(
-        `${(volume.metadata as any).billing.rate_since}`,
-      );
-      if (
-        Number.isFinite(since) &&
-        Date.now() - since > UNAPPLIED_TERMS_ALERT_MS
-      ) {
+      const billing = (volume.metadata as any)?.billing ?? {};
+      const rateSince = Date.parse(`${billing.rate_since ?? ""}`);
+      const unapplied =
+        computeVolumeTermsUnapplied(volume) &&
+        Number.isFinite(rateSince) &&
+        Date.now() - rateSince > UNAPPLIED_TERMS_ALERT_MS;
+      const switching =
+        (volume.billing_state === "transitioning" ||
+          volume.billing_state === "closed" ||
+          (billing.pending_funding_mode &&
+            billing.pending_funding_mode !== volume.funding_mode)) &&
+        volume.billing_updated_at != null &&
+        Date.now() - new Date(volume.billing_updated_at).valueOf() >
+          UNAPPLIED_TERMS_ALERT_MS;
+      if (unapplied || switching) {
         void adminAlert({
-          subject: `A compute volume's new rate isn't billed yet: ${volume.name}`,
-          body: `Volume ${volume.id} has had a new rate since ${new Date(since).toISOString()} that its billing hasn't applied yet. Its billing work keeps being queued; check why it fails.`,
+          subject: `A compute volume's billing change isn't applied yet: ${volume.name}`,
+          body: `Volume ${volume.id} has ${unapplied ? `a new rate since ${new Date(rateSince).toISOString()}` : `a funding change (billing ${volume.billing_state}, pending ${billing.pending_funding_mode ?? "none"})`} that its billing hasn't applied for over an hour. Its work keeps being queued; check why it fails.`,
           dedupMinutes: 4 * 60,
         });
       }
@@ -3396,6 +3454,171 @@ export async function handleComputeWork(row: ComputeWorkRow) {
 
 export const SPONSORED_RESOURCE_WRITER_PROTOCOL_VERSION = 1;
 
+/** Run one claimed work item under its lease: the action, then the
+ * queue's record of it, then (for a volume) any follow-up its billing
+ * needs. The worker loop calls it inside runWithComputeWorkLease. */
+export async function processComputeWorkWithLease(
+  row: ComputeWorkRow,
+  workerId: string,
+): Promise<void> {
+  const startedAt = Date.now();
+  const heartbeat = setInterval(() => {
+    void heartbeatComputeWork({
+      id: row.id,
+      worker_id: workerId,
+      attempt: row.attempt,
+    })
+      .then((owned) => {
+        if (!owned) markCurrentComputeWorkLeaseLost();
+      })
+      .catch((err) => {
+        markCurrentComputeWorkLeaseLost();
+        logger.warn("managed compute work heartbeat failed", {
+          id: row.id,
+          resource_id: row.resource_id,
+          err,
+        });
+      });
+  }, 60_000);
+  heartbeat.unref();
+  try {
+    await handleComputeWork(row);
+    const finished = await finishComputeWork({
+      id: row.id,
+      worker_id: workerId,
+      attempt: row.attempt,
+      state: "done",
+    });
+    if (!finished) {
+      logger.warn("managed compute work completion lost its lease", {
+        id: row.id,
+        resource_id: row.resource_id,
+        action: row.action,
+      });
+      return;
+    }
+    markCurrentComputeWorkLeaseCompleted();
+    if (row.resource_kind === "volume") {
+      await enqueueVolumeBillingFollowUps(row.resource_id).catch((err) =>
+        logger.warn("couldn't queue a volume's unapplied billing terms", {
+          volume_id: row.resource_id,
+          err: `${err}`,
+        }),
+      );
+    }
+    logger.info("managed compute work completed", {
+      id: row.id,
+      resource_kind: row.resource_kind,
+      resource_id: row.resource_id,
+      action: row.action,
+      outcome: "success",
+      duration_ms: Date.now() - startedAt,
+    });
+  } catch (err) {
+    const error = `${err}`.slice(0, 4000);
+    logger.warn("compute work failed", {
+      id: row.id,
+      resource_id: row.resource_id,
+      action: row.action,
+      outcome: "failure",
+      duration_ms: Date.now() - startedAt,
+      err,
+    });
+    if (err instanceof RetryableComputeWorkError) {
+      const vm =
+        row.resource_kind === "vm"
+          ? await getComputeVmById(row.resource_id)
+          : undefined;
+      if (vm) {
+        await updateComputeVm(vm.id, {
+          state: err.failureState,
+          error: err.failureState === "provisioning" ? null : error,
+        });
+        await appendComputeEvent({
+          vm,
+          actor_kind: "worker",
+          action: row.action,
+          idempotency_key: row.idempotency_key,
+          old_state: vm.state,
+          new_state: err.failureState,
+          status: "retrying",
+          details: {
+            error,
+            retry_at: err.retryAt.toISOString(),
+          },
+        });
+      }
+      // Keep the work lease active until every resource write is complete.
+      // updateComputeVm is fenced by this exact work generation, so a
+      // reclaimed attempt cannot overwrite its successor.
+      const finished = await finishComputeWork({
+        id: row.id,
+        worker_id: workerId,
+        attempt: row.attempt,
+        state: "failed",
+        error,
+      });
+      if (!finished) return;
+      markCurrentComputeWorkLeaseCompleted();
+      await enqueueComputeWork({
+        resource_kind: row.resource_kind,
+        resource_id: row.resource_id,
+        action: row.action,
+        idempotency_key: `retry:${row.resource_id}:${row.action}:${err.retryAt.toISOString()}`,
+        payload: row.payload,
+        not_before: err.retryAt,
+      });
+      return;
+    }
+    const vm =
+      row.resource_kind === "vm"
+        ? await getComputeVmById(row.resource_id)
+        : undefined;
+    if (vm) {
+      await updateComputeVm(vm.id, { state: "failed", error });
+      await appendComputeEvent({
+        vm,
+        actor_kind: "worker",
+        action: row.action,
+        idempotency_key: row.idempotency_key,
+        old_state: vm.state,
+        new_state: "failed",
+        status: "failure",
+        details: { error },
+      });
+    }
+    if (row.resource_kind === "volume") {
+      const volume = await getComputeVolumeById(row.resource_id);
+      if (volume) {
+        await updateComputeVolume(volume.id, { state: "failed", error });
+        await appendComputeVolumeEvent({
+          volume,
+          actor_kind: "worker",
+          action: row.action,
+          idempotency_key: row.idempotency_key,
+          old_state: volume.state,
+          new_state: "failed",
+          status: "failure",
+          details: { error },
+        });
+      }
+    }
+    // Resource failure is part of this attempt. Commit it while the lease is
+    // still active, then release the queue row so no successor can race it.
+    const finished = await finishComputeWork({
+      id: row.id,
+      worker_id: workerId,
+      attempt: row.attempt,
+      state: "failed",
+      error,
+    });
+    if (!finished) return;
+    markCurrentComputeWorkLeaseCompleted();
+  } finally {
+    clearInterval(heartbeat);
+  }
+}
+
 export function startComputeVmWorker(
   opts: { interval_ms?: number; concurrency?: number } = {},
 ) {
@@ -3422,164 +3645,8 @@ export function startComputeVmWorker(
   let queueSchemaReady = false;
   const activeWork = new Set<Promise<void>>();
 
-  const processWorkWithLease = async (row: ComputeWorkRow) => {
-    const startedAt = Date.now();
-    const heartbeat = setInterval(() => {
-      void heartbeatComputeWork({
-        id: row.id,
-        worker_id: workerId,
-        attempt: row.attempt,
-      })
-        .then((owned) => {
-          if (!owned) markCurrentComputeWorkLeaseLost();
-        })
-        .catch((err) => {
-          markCurrentComputeWorkLeaseLost();
-          logger.warn("managed compute work heartbeat failed", {
-            id: row.id,
-            resource_id: row.resource_id,
-            err,
-          });
-        });
-    }, 60_000);
-    heartbeat.unref();
-    try {
-      await handleComputeWork(row);
-      const finished = await finishComputeWork({
-        id: row.id,
-        worker_id: workerId,
-        attempt: row.attempt,
-        state: "done",
-      });
-      if (!finished) {
-        logger.warn("managed compute work completion lost its lease", {
-          id: row.id,
-          resource_id: row.resource_id,
-          action: row.action,
-        });
-        return;
-      }
-      markCurrentComputeWorkLeaseCompleted();
-      if (row.resource_kind === "volume") {
-        await enqueueUnappliedVolumeTerms(row.resource_id).catch((err) =>
-          logger.warn("couldn't queue a volume's unapplied billing terms", {
-            volume_id: row.resource_id,
-            err: `${err}`,
-          }),
-        );
-      }
-      logger.info("managed compute work completed", {
-        id: row.id,
-        resource_kind: row.resource_kind,
-        resource_id: row.resource_id,
-        action: row.action,
-        outcome: "success",
-        duration_ms: Date.now() - startedAt,
-      });
-    } catch (err) {
-      const error = `${err}`.slice(0, 4000);
-      logger.warn("compute work failed", {
-        id: row.id,
-        resource_id: row.resource_id,
-        action: row.action,
-        outcome: "failure",
-        duration_ms: Date.now() - startedAt,
-        err,
-      });
-      if (err instanceof RetryableComputeWorkError) {
-        const vm =
-          row.resource_kind === "vm"
-            ? await getComputeVmById(row.resource_id)
-            : undefined;
-        if (vm) {
-          await updateComputeVm(vm.id, {
-            state: err.failureState,
-            error: err.failureState === "provisioning" ? null : error,
-          });
-          await appendComputeEvent({
-            vm,
-            actor_kind: "worker",
-            action: row.action,
-            idempotency_key: row.idempotency_key,
-            old_state: vm.state,
-            new_state: err.failureState,
-            status: "retrying",
-            details: {
-              error,
-              retry_at: err.retryAt.toISOString(),
-            },
-          });
-        }
-        // Keep the work lease active until every resource write is complete.
-        // updateComputeVm is fenced by this exact work generation, so a
-        // reclaimed attempt cannot overwrite its successor.
-        const finished = await finishComputeWork({
-          id: row.id,
-          worker_id: workerId,
-          attempt: row.attempt,
-          state: "failed",
-          error,
-        });
-        if (!finished) return;
-        markCurrentComputeWorkLeaseCompleted();
-        await enqueueComputeWork({
-          resource_kind: row.resource_kind,
-          resource_id: row.resource_id,
-          action: row.action,
-          idempotency_key: `retry:${row.resource_id}:${row.action}:${err.retryAt.toISOString()}`,
-          payload: row.payload,
-          not_before: err.retryAt,
-        });
-        return;
-      }
-      const vm =
-        row.resource_kind === "vm"
-          ? await getComputeVmById(row.resource_id)
-          : undefined;
-      if (vm) {
-        await updateComputeVm(vm.id, { state: "failed", error });
-        await appendComputeEvent({
-          vm,
-          actor_kind: "worker",
-          action: row.action,
-          idempotency_key: row.idempotency_key,
-          old_state: vm.state,
-          new_state: "failed",
-          status: "failure",
-          details: { error },
-        });
-      }
-      if (row.resource_kind === "volume") {
-        const volume = await getComputeVolumeById(row.resource_id);
-        if (volume) {
-          await updateComputeVolume(volume.id, { state: "failed", error });
-          await appendComputeVolumeEvent({
-            volume,
-            actor_kind: "worker",
-            action: row.action,
-            idempotency_key: row.idempotency_key,
-            old_state: volume.state,
-            new_state: "failed",
-            status: "failure",
-            details: { error },
-          });
-        }
-      }
-      // Resource failure is part of this attempt. Commit it while the lease is
-      // still active, then release the queue row so no successor can race it.
-      const finished = await finishComputeWork({
-        id: row.id,
-        worker_id: workerId,
-        attempt: row.attempt,
-        state: "failed",
-        error,
-      });
-      if (!finished) return;
-      markCurrentComputeWorkLeaseCompleted();
-    } finally {
-      clearInterval(heartbeat);
-    }
-  };
+  const processWorkWithLease = async (row: ComputeWorkRow) =>
+    await processComputeWorkWithLease(row, workerId);
 
   const processWork = async (row: ComputeWorkRow) =>
     await runWithComputeWorkLease(

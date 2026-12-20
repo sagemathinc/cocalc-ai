@@ -14,7 +14,16 @@ import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { before, after } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { enqueueUnappliedVolumeTerms, handleComputeWork } from "../worker";
+import {
+  enforceComputeVolumeFunding,
+  enqueueVolumeBillingFollowUps,
+  handleComputeWork,
+  processComputeWorkWithLease,
+} from "../worker";
+import { runWithComputeWorkLease } from "../work-lease";
+import { ComputeWorkLeaseLostError } from "../work-lease";
+import { RetryableComputeWorkError } from "../worker";
+import { beginComputeVolumeFundingTransition } from "../volume-db";
 import * as computeDb from "../db";
 import * as spend from "@cocalc/server/project-host/spend";
 import {
@@ -33,6 +42,9 @@ jest.mock("@cocalc/server/project-host/admission", () => ({
   ...require("./__tests__/policy-source").mockPolicySource(),
   // (the owner may resize: admission isn't what is tested here)
   assertDedicatedHostAdmissionForAccount: async () => undefined,
+  getDedicatedHostPolicySnapshotForAccount: async () => ({}),
+  applyDedicatedHostFundingModeOverride: (snapshot: any) => snapshot,
+  selectDedicatedHostFundingLane: () => "prepaid",
 }));
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({}),
@@ -51,6 +63,9 @@ jest.mock("@cocalc/server/project-host/spend", () => {
     closeDedicatedHostPurchaseSessionForAccount: jest.fn((...args: any[]) =>
       actual.closeDedicatedHostPurchaseSessionForAccount(...args),
     ),
+    reconcileDedicatedHostPurchaseSessionForAccount: jest.fn((...args: any[]) =>
+      actual.reconcileDedicatedHostPurchaseSessionForAccount(...args),
+    ),
   };
 });
 jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
@@ -64,6 +79,8 @@ jest.mock("../config", () => ({
     environment: "development",
     mode: "enabled",
     max_volume_gb: 1024,
+    unfunded_volume_delete_days: 7,
+    unfunded_volume_max_exposure_usd: 10,
     max_volumes_per_account: 10,
   }),
 }));
@@ -132,7 +149,14 @@ const work = (id: string, action: string, payload = {}) =>
 // (the volume's billing reconciled as it is: opens the first purchase)
 const reconcile = (id: string, funding_mode: string) =>
   work(id, "funding_transition", { funding_mode });
-const switchTo = reconcile;
+// (a switch the owner requested: marked pending, as the API does, then its
+//  work run)
+const switchTo = async (id: string, funding_mode: string) => {
+  expect(
+    await beginComputeVolumeFundingTransition(id, funding_mode),
+  ).toBeTruthy();
+  return await work(id, "funding_transition", { funding_mode });
+};
 
 /** A resize through the real API at the quoted rate, then its queued work
  * run (as the worker would). */
@@ -153,14 +177,39 @@ async function resize(
 }
 
 /** Runs the volume's queued work, in order; returns how many ran. */
-async function runQueued(id: string) {
-  const { rows } = await getPool().query(
-    `DELETE FROM compute_resource_work WHERE resource_id=$1 AND state='queued'
-     RETURNING action, payload`,
-    [id],
-  );
-  for (const w of rows) await work(id, w.action, w.payload ?? {});
-  return rows.map((w) => w.action);
+/** Runs the volume's queued work as the worker does (claimed, under its
+ * lease, through the leased processor, so its follow-ups are queued too),
+ * until none is left. Returns the actions run, in order. */
+async function runQueued(id: string, rounds = 10) {
+  const ran: string[] = [];
+  for (let round = 0; round < rounds; round++) {
+    const { rows } = await getPool().query(
+      `UPDATE compute_resource_work
+          SET state='in_progress', attempt=attempt+1, locked_by='worker-1', locked_at=NOW()
+        WHERE resource_id=$1 AND state='queued'
+        RETURNING id, action, idempotency_key, payload, attempt`,
+      [id],
+    );
+    if (!rows.length) break;
+    for (const w of rows) {
+      ran.push(w.action);
+      const lease = { id: w.id, worker_id: "worker-1", attempt: w.attempt };
+      await runWithComputeWorkLease(lease, () =>
+        processComputeWorkWithLease(
+          {
+            ...lease,
+            resource_kind: "volume",
+            resource_id: id,
+            action: w.action,
+            idempotency_key: w.idempotency_key,
+            payload: w.payload ?? {},
+          } as any,
+          "worker-1",
+        ),
+      );
+    }
+  }
+  return ran;
 }
 
 /** A rate change that took effect `hoursAgo` hours ago (as the API's write,
@@ -549,19 +598,19 @@ describe("an accepted rate is always applied, and stored terms survive", () => {
         )
       ).rows,
     ).toEqual([]);
-    // (the running one finishes; the worker then checks for unapplied terms)
+    // (the running one finishes; the worker then queues what billing owes)
     await getPool().query(
       "UPDATE compute_resource_work SET state='done' WHERE id=$1",
       [active],
     );
-    await enqueueUnappliedVolumeTerms(id);
+    await enqueueVolumeBillingFollowUps(id);
     expect(await runQueued(id)).toEqual(["resize_volume"]);
     const rows = await purchases(id);
     expect(rows).toHaveLength(2);
     expect(rows[1]).toMatchObject({ rate: 0.18, cost: null });
     near(rows[1].start_ago, 0, 60);
     // (applied: nothing more to queue)
-    await enqueueUnappliedVolumeTerms(id);
+    await enqueueVolumeBillingFollowUps(id);
     expect(await runQueued(id)).toEqual([]);
   });
 
@@ -625,38 +674,187 @@ describe("an accepted rate is always applied, and stored terms survive", () => {
   });
 });
 
-it("a funding switch that fails before it is recorded: its pending request is dropped, so another can be made", async () => {
-  const { id, owner } = await volume("account-prepaid");
-  await reconcile(id, "account-prepaid");
-  await setVolumeFundingMode({
+const request = (id: string, owner: string, funding_mode: string) =>
+  setVolumeFundingMode({
     account_id: owner,
     id_or_name: id,
-    funding_mode: "account-postpaid",
+    funding_mode,
     idempotency_key: randomUUID(),
   } as any);
-  (
-    spend.closeDedicatedHostPurchaseSessionForAccount as jest.Mock
-  ).mockRejectedValueOnce(new Error("the old purchase couldn't be closed"));
-  await runQueued(id).catch(() => {});
-  jest.restoreAllMocks();
-  const after = (await getComputeVolumeById(id))!;
-  expect(after.funding_mode).toBe("account-prepaid");
-  expect(after.metadata.billing.pending_funding_mode ?? null).toBeNull();
-  // (a switch to another target is accepted again)
-  await expect(
-    setVolumeFundingMode({
-      account_id: owner,
-      id_or_name: id,
-      funding_mode: "site-funded",
-      idempotency_key: randomUUID(),
-    } as any),
-  ).rejects.toThrow(/site admin/);
-  await expect(
-    setVolumeFundingMode({
-      account_id: owner,
-      id_or_name: id,
-      funding_mode: "account-postpaid",
-      idempotency_key: randomUUID(),
-    } as any),
-  ).resolves.toBeTruthy();
+
+describe("funding switches: one at a time, applied only as requested, never stranded", () => {
+  it("a switch that fails terminally before it is recorded: dropped, and another target is admitted and applied", async () => {
+    const { id, owner } = await volume("site-funded");
+    await reconcile(id, "site-funded");
+    await request(id, owner, "account-postpaid");
+    (
+      spend.closeDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mockRejectedValueOnce(new Error("the old purchase couldn't be closed"));
+    await runQueued(id).catch(() => {});
+    let after = (await getComputeVolumeById(id))!;
+    expect(after.funding_mode).toBe("site-funded");
+    expect(after.metadata.billing.pending_funding_mode ?? null).toBeNull();
+    // (another target is accepted, and applied)
+    await request(id, owner, "account-prepaid");
+    await runQueued(id);
+    after = (await getComputeVolumeById(id))!;
+    expect(after.funding_mode).toBe("account-prepaid");
+    expect((await purchases(id)).map((r) => r.lane)).toEqual(["prepaid"]);
+  });
+
+  it.each([
+    [
+      "retryably",
+      () =>
+        new RetryableComputeWorkError(
+          "the provider is busy",
+          new Date(Date.now() + 1000),
+        ),
+    ],
+    ["with a lost lease", () => new ComputeWorkLeaseLostError()],
+  ])(
+    "a switch that fails %s after the close: still pending, another target refused, then applied; the next is applied after it",
+    async (_what, failure) => {
+      const { id, owner } = await volume("account-prepaid");
+      await reconcile(id, "account-prepaid");
+      await request(id, owner, "account-postpaid");
+      const real = jest.requireActual("@cocalc/server/project-host/spend");
+      (
+        spend.closeDedicatedHostPurchaseSessionForAccount as jest.Mock
+      ).mockImplementationOnce(async (...args: any[]) => {
+        await real.closeDedicatedHostPurchaseSessionForAccount(...args);
+        throw failure();
+      });
+      // (only this attempt: its retry, if any, isn't run yet)
+      await runQueued(id, 1).catch(() => {});
+      expect(
+        (await getComputeVolumeById(id))!.metadata.billing.pending_funding_mode,
+      ).toBe("account-postpaid");
+      await expect(request(id, owner, "site-funded")).rejects.toThrow();
+      await expect(request(id, owner, "account-prepaid")).rejects.toThrow(
+        /pending/,
+      );
+      // (the switch runs again and is applied)
+      await getPool().query(
+        "DELETE FROM compute_resource_work WHERE resource_id=$1",
+        [id],
+      );
+      await work(id, "funding_transition", {
+        funding_mode: "account-postpaid",
+      });
+      expect((await getComputeVolumeById(id))!.funding_mode).toBe(
+        "account-postpaid",
+      );
+      // (then the next request is admitted and applied)
+      await request(id, owner, "account-prepaid");
+      await runQueued(id);
+      expect((await getComputeVolumeById(id))!.funding_mode).toBe(
+        "account-prepaid",
+      );
+      const rows = await purchases(id);
+      expect(rows[rows.length - 1]).toMatchObject({
+        lane: "prepaid",
+        cost: null,
+      });
+    },
+  );
+
+  it("a request accepted while a switch is running (its own work suppressed): applied after that switch finishes", async () => {
+    const { id, owner } = await volume("site-funded");
+    await reconcile(id, "site-funded");
+    await request(id, owner, "account-postpaid");
+    // (once the postpaid purchase is opened, the owner asks for prepaid;
+    //  the postpaid switch's work is still running, so that enqueue is
+    //  suppressed)
+    const real = jest.requireActual("@cocalc/server/project-host/spend");
+    let asked = false;
+    (
+      spend.reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mockImplementation(async (...args: any[]) => {
+      await real.reconcileDedicatedHostPurchaseSessionForAccount(...args);
+      if (!asked) {
+        asked = true;
+        await request(id, owner, "account-prepaid");
+      }
+    });
+    await runQueued(id);
+    (
+      spend.reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mockImplementation((...args: any[]) =>
+      real.reconcileDedicatedHostPurchaseSessionForAccount(...args),
+    );
+    expect(asked).toBe(true);
+    const after = (await getComputeVolumeById(id))!;
+    expect(after.funding_mode).toBe("account-prepaid");
+    expect(after.metadata.billing.pending_funding_mode ?? null).toBeNull();
+    const rows = await purchases(id);
+    expect(rows.map((r) => r.lane)).toEqual(["credit", "prepaid"]);
+    expect(rows[1].cost).toBeNull();
+    expectNoOverlap(rows);
+  });
+
+  it.each([
+    ["the funding sweep", async () => await enforceComputeVolumeFunding()],
+    [
+      "the same request again",
+      async (id: string, owner: string) =>
+        await request(id, owner, "account-postpaid"),
+    ],
+  ])(
+    "a switch whose new purchase failed to open is recovered by %s",
+    async (_what, recover) => {
+      const { id, owner } = await volume("account-prepaid");
+      await reconcile(id, "account-prepaid");
+      await request(id, owner, "account-postpaid");
+      (
+        spend.reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
+      ).mockRejectedValueOnce(new Error("the purchase couldn't be opened"));
+      await runQueued(id).catch(() => {});
+      let after = (await getComputeVolumeById(id))!;
+      expect(after.funding_mode).toBe("account-postpaid");
+      expect(after.billing_state).toBe("transitioning");
+      expect((await purchases(id)).filter((r) => r.cost == null)).toEqual([]);
+      await (recover as any)(id, owner);
+      await runQueued(id);
+      after = (await getComputeVolumeById(id))!;
+      expect(after.billing_state).toBe("storage");
+      const open = (await purchases(id)).filter((r) => r.cost == null);
+      expect(open).toMatchObject([{ lane: "credit" }]);
+    },
+  );
+
+  it("transition work for a target nobody requested (stale or superseded): skipped, nothing closed", async () => {
+    const { id } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    await work(id, "funding_transition", { funding_mode: "account-postpaid" });
+    expect((await getComputeVolumeById(id))!.funding_mode).toBe(
+      "account-prepaid",
+    );
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ lane: "prepaid", cost: null });
+  });
+
+  it("the funding sweep queues a ready volume's unapplied rate; never a volume being deleted", async () => {
+    const live = await volume("account-prepaid");
+    const deleting = await volume("account-prepaid");
+    for (const v of [live, deleting]) {
+      await reconcile(v.id, "account-prepaid");
+      await setComputeVolumeBillingRate(v.id, rate("0.18"));
+    }
+    await getPool().query(
+      "UPDATE compute_volumes SET desired_state='deleted' WHERE id=$1",
+      [deleting.id],
+    );
+    await enforceComputeVolumeFunding();
+    const queued = async (id: string) =>
+      (
+        await getPool().query(
+          "SELECT action FROM compute_resource_work WHERE resource_id=$1 AND state='queued'",
+          [id],
+        )
+      ).rows.map((r) => r.action);
+    expect(await queued(live.id)).toEqual(["resize_volume"]);
+    expect(await queued(deleting.id)).toEqual([]);
+  });
 });
