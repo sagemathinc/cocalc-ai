@@ -25,6 +25,7 @@ import { ComputeWorkLeaseLostError } from "../work-lease";
 import { RetryableComputeWorkError } from "../worker";
 import { beginComputeVolumeFundingTransition } from "../volume-db";
 import * as computeDb from "../db";
+import * as volumeDb from "../volume-db";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import * as spend from "@cocalc/server/project-host/spend";
 import {
@@ -1023,6 +1024,51 @@ describe("funding switches: one at a time, applied only as requested, never stra
     // (the race really opened a purchase after the deletion: zero-length)
     expect(rows.length).toBeGreaterThan(1);
     for (const r of rows.slice(1)) expect(r.cost).toBe(0);
+  });
+
+  it("a deleted volume's billing closed late (its delete work retried a minute later): charged through the deletion only", async () => {
+    // (ready 4 h 48 s before its deletion, a minute ago: 1.4448 at 0.36/h
+    //  rounds to 1.44; through now it would be 1.45)
+    const deletedAt = new Date(Date.now() - 60_000);
+    const { id } = await volume(
+      "account-prepaid",
+      new Date(deletedAt.valueOf() - (4 * 3600 + 48) * 1000),
+    );
+    await reconcile(id, "account-prepaid");
+    await getPool().query(
+      `UPDATE compute_volumes SET state='deleted', desired_state='deleted', deleted_at=$2,
+         metadata=jsonb_set(metadata,'{delete_requested_by}','"human"') WHERE id=$1`,
+      [id, deletedAt],
+    );
+    await work(id, "delete_volume");
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].cost).toBeCloseTo(1.44, 2);
+    near(rows[0].end_ago, 60, 2);
+  });
+
+  it("a volume's deletion whose close runs late (its event slow to record): the purchase ends at the deletion time", async () => {
+    const { id } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    const real = volumeDb.appendComputeVolumeEvent;
+    jest
+      .spyOn(volumeDb, "appendComputeVolumeEvent")
+      .mockImplementation(async (opts: any) => {
+        const r = await (real as any)(opts);
+        if (opts?.action === "delete")
+          await new Promise((ok) => setTimeout(ok, 2000));
+        return r;
+      });
+    await deleteNow(id);
+    jest.restoreAllMocks();
+    const { rows } = await getPool().query(
+      `SELECT EXTRACT(EPOCH FROM (p.period_end - v.deleted_at::timestamp))::float AS after_deletion
+         FROM purchases p, compute_volumes v
+        WHERE v.id=$1::uuid AND p.service='dedicated-host' AND p.description->>'host_id'=$1::text`,
+      [id],
+    );
+    expect(rows).toHaveLength(1);
+    expect(Math.abs(rows[0].after_deletion)).toBeLessThan(0.05);
   });
 
   it("a volume deleted an hour ago, found while its purchase was being opened: closed at its deletion, not now", async () => {

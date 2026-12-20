@@ -213,6 +213,15 @@ export async function updateComputeVolume(
   id: string,
   updates: Partial<ComputeVolumeRow>,
 ) {
+  // (billing metadata is an object or absent: anything else, an array
+  //  included, would lose the named billing terms, so it is refused)
+  const billing = (updates.metadata as any)?.billing;
+  if (
+    billing != null &&
+    (typeof billing !== "object" || Array.isArray(billing))
+  ) {
+    throw new Error("a compute volume's billing metadata must be an object");
+  }
   const allowed = new Set([
     "project_id",
     "size_gb",
@@ -265,7 +274,8 @@ export async function updateComputeVolume(
     .join(" || ");
   // (stripped from the incoming metadata whenever it has billing, even if
   //  the row has none of them yet: only their writers set them. Billing
-  //  metadata that isn't an object fails the write, fail-closed.)
+  //  metadata that isn't an object, an array included, is refused before
+  //  the write.)
   const terms = (i: number) =>
     `CASE WHEN COALESCE(metadata->'billing','{}'::jsonb) ?| array[${termKeys.map((k) => `'${k}'`).join(",")}]
               OR COALESCE($${i}::jsonb,'{}'::jsonb) ? 'billing'

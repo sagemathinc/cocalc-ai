@@ -12,6 +12,7 @@ import {
   type AccountLocalReconcileDedicatedHostPurchaseSessionRequest,
 } from "@cocalc/conat/inter-bay/api";
 import getPool, { type PoolClient } from "@cocalc/database/pool";
+import getLogger from "@cocalc/backend/logger";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { resolveAccountHomeBay } from "@cocalc/server/bay-directory";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
@@ -49,6 +50,7 @@ import {
   type NebiusCatalogPriceItem,
 } from "@cocalc/util/project-host-pricing";
 
+const logger = getLogger("server:project-host:spend");
 export type DedicatedHostFundingLane = "prepaid" | "credit";
 
 export interface DedicatedHostWindowUsageSnapshot {
@@ -621,7 +623,7 @@ async function finalizeDedicatedHostPurchaseRowByIdLocal({
   client?: PoolClient;
 }): Promise<void> {
   const pool = client ?? getPool();
-  await pool.query(
+  const { rows } = await pool.query(
     `
       UPDATE purchases
       -- (never before the purchase's own start: no reversed period; a
@@ -638,9 +640,16 @@ async function finalizeDedicatedHostPurchaseRowByIdLocal({
             )
           )
       WHERE id=$1
+      RETURNING period_start > $2::timestamp AS reversed
     `,
     [purchase_id, ended_at],
   );
+  if (rows[0]?.reversed) {
+    logger.warn("a purchase was closed before its start; kept zero-length", {
+      purchase_id,
+      ended_at,
+    });
+  }
 }
 
 async function insertDedicatedHostPurchaseSegmentLocal({

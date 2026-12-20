@@ -1327,3 +1327,14 @@ describe("a funding switch recorded after its volume was deleted", () => {
     expect(result.volume.funding_mode).toBe("account-prepaid");
   });
 });
+
+describe("a compute volume's billing metadata", () => {
+  it("must be an object: an array is refused, and nothing is written", async () => {
+    const volume = await insertComputeVolume(volumeInput());
+    const before = (await getComputeVolumeById(volume.id))!.metadata;
+    await expect(
+      updateComputeVolume(volume.id, { metadata: { billing: [] } as any }),
+    ).rejects.toThrow("must be an object");
+    expect((await getComputeVolumeById(volume.id))!.metadata).toEqual(before);
+  });
+});

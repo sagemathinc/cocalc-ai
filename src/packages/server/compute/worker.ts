@@ -542,8 +542,10 @@ export async function enqueueVolumeBillingFollowUps(volumeId: string) {
 
 async function closeVolumeBilling(
   volume: ComputeVolumeRow,
-  // (when it ends: now, or a funding switch's time)
-  at: Date = new Date(),
+  // (when it ends: a funding switch's time; else now, or the volume's stored
+  //  deletion time if that is earlier, so a deleted volume's billing ends at
+  //  its deletion however late the close runs, retries included)
+  at: Date = closeTimeFor(volume),
 ) {
   if (hasCourseVolumeFunding(volume)) return await meterCourseVolume(volume);
   if (volume.funding_mode === "site-funded") {
@@ -568,6 +570,12 @@ async function closeVolumeBilling(
     billing_state: "closed",
     billing_updated_at: at,
   });
+}
+
+function closeTimeFor(volume: ComputeVolumeRow): Date {
+  const now = new Date();
+  const deletedAt = volume.deleted_at ? new Date(volume.deleted_at) : undefined;
+  return deletedAt && deletedAt < now ? deletedAt : now;
 }
 
 async function recordSiteFundedVolumeInterval(
