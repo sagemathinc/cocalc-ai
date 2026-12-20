@@ -812,6 +812,21 @@ describe("a volume the provider reports as still settling (pending, not failed)"
       )
     ).rows;
 
+  it("a pending state the provider reports is also kept as a report of the volume (provider_seen)", async () => {
+    const f = await fixture("gcp");
+    (ensureProviderComputeVolume as jest.Mock).mockRejectedValueOnce(
+      creating(),
+    );
+    const claimed = await leased(f.id);
+    await runWithComputeWorkLease(
+      { id: claimed.id, worker_id: "worker-1", attempt: claimed.attempt },
+      async () => await processComputeWorkWithLease(claimed, "worker-1"),
+    ).catch(() => {});
+    expect(
+      ((await getComputeVolumeById(f.id))!.metadata as any).provider_seen,
+    ).toMatchObject({ state: "creating" });
+  });
+
   it("before its deadline: retried with backoff, the first-pending time recorded on the volume, and a retrying event recorded", async () => {
     const f = await fixture("gcp");
     (ensureProviderComputeVolume as jest.Mock).mockRejectedValueOnce(

@@ -586,6 +586,13 @@ export async function adoptableVolume(
    * create: never make a second of the name), or "ignore" (a lookup of this
    * site's volume: another site's is not it, and never blocks it) */
   elsewhere: "refuse" | "ignore" = "refuse",
+  /** told of the first positive sighting (a volume of the name listed),
+   * before any further request that could fail */
+  onSeen?: (seen: {
+    state: string;
+    id?: number;
+    name?: string;
+  }) => Promise<void>,
 ): Promise<VolumeDetails | undefined> {
   const named = (await findVolumesByName(opts.name)).filter(
     (v) =>
@@ -594,6 +601,11 @@ export async function adoptableVolume(
         environment_name.toLowerCase(),
   );
   if (named.length === 0) return undefined;
+  await onSeen?.({
+    state: `${named[0].status ?? "listed"}`,
+    id: named[0].id,
+    name: opts.name,
+  });
   const ours = named.filter(
     (v) =>
       `${v.environment?.name ?? ""}`.toLowerCase() ===
@@ -887,6 +899,13 @@ export class HyperstackManagedVmCloud implements CloudProvider {
        * throws) and the environment's setup: never when nothing is sent.
        * Required: no create is sent without its attempt being recorded. */
       beforeCreate: () => Promise<void>;
+      /** told of a volume of the name found by this method's own lookup,
+       * before any further request */
+      onSeen?: (seen: {
+        state: string;
+        id?: number;
+        name?: string;
+      }) => Promise<void>;
     },
   ): Promise<VolumeDetails> {
     useApiKey(creds);
@@ -894,7 +913,12 @@ export class HyperstackManagedVmCloud implements CloudProvider {
       creds.prefix,
       opts.region,
     );
-    const existing = await adoptableVolume(opts, environment_name);
+    const existing = await adoptableVolume(
+      opts,
+      environment_name,
+      "refuse",
+      hooks.onSeen,
+    );
     if (existing) return existing;
     await ensureEnvironmentNamed(environment_name, opts.region);
     await hooks.beforeCreate();
@@ -906,7 +930,12 @@ export class HyperstackManagedVmCloud implements CloudProvider {
       });
     } catch (err) {
       if (!isAlreadyExists(err)) throw err;
-      const created = await adoptableVolume(opts, environment_name);
+      const created = await adoptableVolume(
+        opts,
+        environment_name,
+        "refuse",
+        hooks.onSeen,
+      );
       if (!created) throw err;
       return created;
     }

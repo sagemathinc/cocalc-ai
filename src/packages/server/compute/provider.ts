@@ -7,7 +7,12 @@
 // delegated to the adapter from ./providers (see ./providers/types.ts); this
 // file must not branch on provider ids.
 
-import { recordComputeVolumeCreateAttempt } from "./volume-db";
+import {
+  recordComputeVolumeCreateAttempt,
+  recordComputeVolumeProviderSeen,
+} from "./volume-db";
+import { RetryableComputeWorkError } from "./retryable-error";
+import type { ProviderVolumeSeenHook } from "./providers/types";
 import type { HostRuntime, HostSpec, RemoteInstance } from "@cocalc/cloud";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -1452,12 +1457,57 @@ export async function ensureProviderComputeVolume(volume: ComputeVolumeRow) {
       );
     }
   };
-  return await requireVolumeOps(volume.provider).ensure(
+  const onSeen = providerVolumeSeenRecorder(volume);
+  const disk = await requireVolumeOps(volume.provider).ensure(
     volume,
     spec,
     creds,
     beforeCreate,
+    onSeen,
   );
+  // (the provider's answer, e.g. a create's response, is a sighting too:
+  //  kept before the caller does anything else with it)
+  if (disk) await onSeen(sightingOf(disk));
+  return disk;
+}
+
+/** Keeps every positive sighting of the volume on its row (provider_seen)
+ * as soon as it happens, before any further request that could fail; a
+ * settlement never settles a volume with one. When it can't be kept, the
+ * work is retried rather than failed, so a failure is never final on an
+ * unrecorded sighting. (Never a ready or deleted row: see
+ * recordComputeVolumeProviderSeen.) */
+function providerVolumeSeenRecorder(
+  volume: ComputeVolumeRow,
+): ProviderVolumeSeenHook {
+  return async (seen) => {
+    try {
+      await recordComputeVolumeProviderSeen(volume.id, {
+        state: `${seen.state}`,
+        ...(seen.id != null ? { id: `${seen.id}` } : {}),
+        ...(seen.name ? { name: `${seen.name}` } : {}),
+        at: new Date().toISOString(),
+      });
+    } catch (err) {
+      throw new RetryableComputeWorkError(
+        `the provider reported volume ${volume.id}, but that couldn't be recorded yet (retried): ${err}`,
+        new Date(Date.now() + 60_000),
+        null,
+      );
+    }
+  };
+}
+
+function sightingOf(disk: any): {
+  state: string;
+  id?: string;
+  name?: string;
+} {
+  return {
+    state: `${disk?.status ?? "reported"}`,
+    ...(disk?.id != null ? { id: `${disk.id}` } : {}),
+    ...(disk?.name ? { name: `${disk.name}` } : {}),
+  };
 }
 
 /** The strict provider read a settlement needs (see settlementAbsent):
@@ -1479,7 +1529,14 @@ export async function providerComputeVolumeSettlementAbsent(
 
 export async function inspectProviderComputeVolume(volume: ComputeVolumeRow) {
   const { creds } = await context(volume.provider, volume.region);
-  return await requireVolumeOps(volume.provider).inspect(volume, creds);
+  const onSeen = providerVolumeSeenRecorder(volume);
+  const disk = await requireVolumeOps(volume.provider).inspect(
+    volume,
+    creds,
+    onSeen,
+  );
+  if (disk) await onSeen(sightingOf(disk));
+  return disk;
 }
 
 export async function resizeProviderComputeVolume(volume: ComputeVolumeRow) {
@@ -1494,7 +1551,11 @@ export async function resizeProviderComputeVolume(volume: ComputeVolumeRow) {
 
 export async function deleteProviderComputeVolume(volume: ComputeVolumeRow) {
   const { creds } = await context(volume.provider, volume.region);
-  await requireVolumeOps(volume.provider).delete(volume, creds);
+  await requireVolumeOps(volume.provider).delete(
+    volume,
+    creds,
+    providerVolumeSeenRecorder(volume),
+  );
 }
 
 /** Funded volume cleanup must preserve the VM boot disk and prove detachment

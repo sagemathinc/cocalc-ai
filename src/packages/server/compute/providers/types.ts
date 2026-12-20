@@ -107,6 +107,16 @@ export interface ProviderVolumeSpec {
   labels: Record<string, string>;
 }
 
+/** Told of a positive sighting of a volume that may be the row's (its name
+ * listed, its recorded id read, a create's response): kept on the row before
+ * any further request that could fail. Throws (retryably) when it can't be
+ * kept, so nothing proceeds on an unrecorded sighting. */
+export type ProviderVolumeSeenHook = (seen: {
+  state: string;
+  id?: string;
+  name?: string;
+}) => Promise<void>;
+
 export interface ProviderComputeVolumeOps {
   /** `beforeCreate` records the create attempt (and throws when it can't be
    * recorded): awaited immediately before the call that may create, after
@@ -119,8 +129,13 @@ export interface ProviderComputeVolumeOps {
     spec: ProviderVolumeSpec,
     creds: any,
     beforeCreate: () => Promise<void>,
+    onSeen?: ProviderVolumeSeenHook,
   ): any;
-  inspect(volume: ComputeVolumeRow, creds: any): any;
+  inspect(
+    volume: ComputeVolumeRow,
+    creds: any,
+    onSeen?: ProviderVolumeSeenHook,
+  ): any;
   /** For settling a volume that never became ready: true only on an
    * explicit, complete, authoritative answer that the provider has no
    * volume of its name; false when any volume of its name is found (no
@@ -134,7 +149,11 @@ export interface ProviderComputeVolumeOps {
     spec: { name: string; size_gb: number },
     creds: any,
   ): Promise<void>;
-  delete(volume: ComputeVolumeRow, creds: any): Promise<void>;
+  delete(
+    volume: ComputeVolumeRow,
+    creds: any,
+    onSeen?: ProviderVolumeSeenHook,
+  ): Promise<void>;
   /** capabilities.homeVolumeAttach "after-create": attach the VM's home
    * volume to its running instance and return the /dev/disk/by-id path the
    * provider reports for it. */

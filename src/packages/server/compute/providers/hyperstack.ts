@@ -57,6 +57,7 @@ import {
   type ManagedComputeProviderAdapter,
   type ProviderInventory,
   type ProviderInventoryRequest,
+  type ProviderVolumeSeenHook,
 } from "./types";
 
 const ALLOWED_INGRESS = new Set(["tcp:22", "tcp:443"]);
@@ -286,6 +287,8 @@ async function findVolume(
     "provider_disk_id" | "region" | "metadata" | "desired_size_gb"
   >,
   creds: HyperstackManagedVmCreds,
+  // (told of the first positive sighting, before any further request)
+  onSeen?: ProviderVolumeSeenHook,
 ): Promise<VolumeDetails | undefined> {
   useApiKey(creds);
   const name = volume.provider_disk_id;
@@ -296,6 +299,13 @@ async function findVolume(
   const id = recordedVolumeId(volume);
   if (id != null) {
     const found = await hyperstackCloud.getVolume(id, creds);
+    if (found) {
+      await onSeen?.({
+        state: `${found.status ?? "found"}`,
+        id: `${id}`,
+        name: `${found.name ?? ""}`,
+      });
+    }
     if (found && !isThisRowsVolume(found, volume, environment)) {
       throw new ProviderVolumeObservedError(
         `Hyperstack volume ${id} is no longer '${name}' in ${environment}; nothing was done`,
@@ -312,6 +322,12 @@ async function findVolume(
     { name, size_gb: volume.desired_size_gb },
     environment,
     "ignore",
+    onSeen &&
+      (async (seen) =>
+        await onSeen({
+          ...seen,
+          id: seen.id == null ? undefined : `${seen.id}`,
+        })),
   );
 }
 
@@ -463,9 +479,9 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
     // (it may not be listed yet). The attempt (provider_create_attempt) is
     // recorded only immediately before a create is sent, so a deferral never
     // moves its own window; the ready write drops it.
-    ensure: async (volume, spec, creds, beforeCreate) =>
+    ensure: async (volume, spec, creds, beforeCreate, onSeen) =>
       await pendingIsRetryable(async () => {
-        const existing = await findVolume(volume, creds);
+        const existing = await findVolume(volume, creds, onSeen);
         if (existing) return hyperstackVolumeObservation(existing);
         // (the last create sent, as recorded immediately before it)
         const attempted = Date.parse(
@@ -498,13 +514,22 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
           await hyperstackCloud.createVolume(
             { name: spec.name, size_gb: spec.size_gb, region: volume.region },
             creds,
-            { beforeCreate },
+            {
+              beforeCreate,
+              onSeen:
+                onSeen &&
+                (async (seen) =>
+                  await onSeen({
+                    ...seen,
+                    id: seen.id == null ? undefined : `${seen.id}`,
+                  })),
+            },
           ),
         );
       }),
-    inspect: async (volume, creds) =>
+    inspect: async (volume, creds, onSeen) =>
       await pendingIsRetryable(async () => {
-        const found = await findVolume(volume, creds);
+        const found = await findVolume(volume, creds, onSeen);
         return found ? hyperstackVolumeObservation(found) : undefined;
       }),
     // (a settlement's strict read: the complete list, every page, or it
@@ -560,19 +585,19 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
     // Both: identity (name, this site's environment) checked again on every
     // fresh read the delete makes; a volume adopted without a recorded id
     // also keeps its size.
-    delete: async (volume, creds) =>
+    delete: async (volume, creds, onSeen) =>
       await pendingIsRetryable(
         async () => {
           const id = recordedVolumeId(volume);
           if (id != null) {
-            const found = await findVolume(volume, creds); // (identity check)
+            const found = await findVolume(volume, creds, onSeen); // (identity check)
             if (found)
               await hyperstackCloud.deleteVolume(id, creds, {
                 name: volume.provider_disk_id,
               });
             return;
           }
-          const found = await findVolume(volume, creds);
+          const found = await findVolume(volume, creds, onSeen);
           if (!found) {
             throw new Error(
               `Hyperstack volume '${volume.provider_disk_id}' has no recorded id and isn't found by name; it is not taken as deleted`,

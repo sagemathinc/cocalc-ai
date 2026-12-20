@@ -1288,6 +1288,20 @@ export async function reconcileComputeProviderInventory() {
   }
   for (const volume of volumes) {
     if (!isComputeVolumeV2(volume)) continue;
+    // (the provider lists a disk of the name of a volume never ready: a
+    //  positive sighting, kept so it is never settled as never created)
+    if (
+      !volume.ready_at &&
+      !volume.deleted_at &&
+      volume.provider_disk_id &&
+      providerDisks.has(providerKey(volume.provider, volume.provider_disk_id))
+    ) {
+      await recordComputeVolumeProviderSeen(volume.id, {
+        state: "listed in the provider's inventory",
+        name: volume.provider_disk_id,
+        at: new Date().toISOString(),
+      });
+    }
     if (
       providerInventory.disks_observed &&
       !providerDisks.has(
@@ -5426,15 +5440,25 @@ export async function processComputeWorkWithLease(
             ? { state: err.pending.state }
             : undefined;
       if (observed) {
-        await recordComputeVolumeProviderSeen(row.resource_id, {
-          ...observed,
-          at: new Date().toISOString(),
-        }).catch((recordErr) =>
+        try {
+          await recordComputeVolumeProviderSeen(row.resource_id, {
+            ...observed,
+            at: new Date().toISOString(),
+          });
+        } catch (recordErr) {
+          // (never final on an unrecorded report: retried, the volume left
+          //  as it is, so it can't become settleable)
           logger.warn("couldn't record the provider's report of a volume", {
             volume_id: row.resource_id,
             err: `${recordErr}`,
-          }),
-        );
+          });
+          err = new RetryableComputeWorkError(
+            `the provider reported this volume, but that couldn't be recorded yet (retried): ${err}`,
+            new Date(Date.now() + 60_000),
+            null,
+          );
+          error = `${(err as Error).message}`.slice(0, 4000);
+        }
       }
     }
     // (a pending provider state is retried with backoff, but not forever:

@@ -165,6 +165,14 @@ jest.mock("./volume-db", () => ({
     };
     return true;
   },
+  // (what the database write does: keeps the sighting on the row)
+  recordComputeVolumeProviderSeen: async (_id: string, seen: any) => {
+    mockRow = {
+      ...mockRow,
+      metadata: { ...mockRow.metadata, provider_seen: seen },
+    };
+    return true;
+  },
 }));
 
 import { ensureProviderComputeVolume } from "./provider";
@@ -226,6 +234,11 @@ it("control: a fresh volume with no earlier attempt creates on its first ensure,
   expect(result).not.toBeInstanceOf(Error);
   expect(creates()).toBe(1);
   expect(attemptAt()).toBe(new Date(start).toISOString());
+  // (the create's response is a sighting too, kept at once)
+  expect(mockRow.metadata.provider_seen).toMatchObject({
+    state: "available",
+    name: "cocalc-vol-d",
+  });
 });
 
 it("the cloud layer's own lookup finds the volume still creating: nothing sent, no attempt recorded", async () => {
@@ -246,6 +259,11 @@ it("the cloud layer's own lookup finds the volume still creating: nothing sent, 
   expect(err.pending).toMatchObject({ state: "creating", op: "create" });
   expect(creates()).toBe(0);
   expect(attemptAt()).toBeUndefined();
+  // (the sighting is kept as soon as it is listed)
+  expect(mockRow.metadata.provider_seen).toMatchObject({
+    state: "creating",
+    id: "500",
+  });
 });
 
 describe("an earlier create at minute 0 with no known outcome, and no volume found", () => {

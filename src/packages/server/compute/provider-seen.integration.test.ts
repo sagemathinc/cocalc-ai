@@ -1,0 +1,404 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// Once the provider has positively reported a volume, the report is kept on
+// its row (provider_seen) before any further step that could fail, so the
+// volume is never settled as never created, whatever happens next (a read
+// that times out, a failed delete, a failed ready write) and even after the
+// disk is renamed outside the name rules or gone from the listing. If the
+// report itself can't be kept, the work is retried, never failed.
+//
+// PGlite, the real lease wrapper and worker, the real generic provider
+// layer, Hyperstack adapter, cloud class and client; only the HTTP API is
+// fake.
+
+import { randomUUID } from "node:crypto";
+import getPool from "@cocalc/database/pool";
+import { before, after } from "@cocalc/server/test";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { setHyperstackConfig } from "@cocalc/cloud/hyperstack/config";
+
+const mockStore: Record<string, any[]> = {
+  keypairs: [],
+  environments: [],
+  instances: [],
+  volumes: [],
+};
+// (per request kind: throw this instead of answering)
+const mockFail: { getVolume?: Error; deleteVolume?: Error } = {};
+let mockNextId = 1000;
+
+const FIELD_OF: Record<string, string> = {
+  keypairs: "keypairs",
+  environments: "environments",
+  "virtual-machines": "instances",
+  volumes: "volumes",
+};
+const notFound = () =>
+  Object.assign(new Error("not found"), {
+    response: { status: 404, data: { status: false, message: "Not Found" } },
+  });
+
+const mockHttp = {
+  get: jest.fn(async (url: string, opts?: any) => {
+    const path = url.replace(/^\/?core\//, "");
+    const byId = /^volumes\/(\d+)$/.exec(path);
+    if (byId) {
+      if (mockFail.getVolume) throw mockFail.getVolume;
+      const found = mockStore.volumes.find((v) => v.id === Number(byId[1]));
+      if (!found) throw notFound();
+      return { data: { status: true, volume: found } };
+    }
+    const field = FIELD_OF[path];
+    if (!field) throw new Error(`unexpected GET ${url}`);
+    const { page, pageSize, search } = opts?.params ?? {};
+    let all = mockStore[field];
+    if (search)
+      all = all.filter((x) =>
+        `${x.name}`.toLowerCase().includes(`${search}`.toLowerCase()),
+      );
+    const size = pageSize ?? 10;
+    const from = ((page ?? 1) - 1) * size;
+    return {
+      data: {
+        status: true,
+        [field]: all.slice(from, from + size),
+        count: all.length,
+      },
+    };
+  }),
+  post: jest.fn(async (url: string, body: any) => {
+    const path = url.replace(/^\/?core\//, "");
+    if (path === "keypairs") {
+      const key = {
+        id: mockNextId++,
+        name: body.name,
+        environment: { name: body.environment_name },
+        public_key: body.public_key,
+      };
+      mockStore.keypairs.push(key);
+      return { data: { status: true, keypair: key } };
+    }
+    if (path === "environments") {
+      mockStore.environments.push({ id: mockNextId++, name: body.name });
+      return { data: { status: true } };
+    }
+    if (path === "volumes") {
+      const volume = {
+        id: mockNextId++,
+        name: body.name,
+        size: body.size,
+        status: "available",
+        environment: { name: body.environment_name },
+        attachments: [],
+      };
+      mockStore.volumes.push(volume);
+      return { data: { status: true, volume } };
+    }
+    throw new Error(`unexpected POST ${url}`);
+  }),
+  put: jest.fn(async (url: string) => {
+    throw new Error(`unexpected PUT ${url}`);
+  }),
+  delete: jest.fn(async (url: string) => {
+    if (mockFail.deleteVolume) throw mockFail.deleteVolume;
+    throw new Error(`unexpected DELETE ${url}`);
+  }),
+};
+jest.mock("axios", () => ({
+  __esModule: true,
+  default: { create: () => mockHttp },
+}));
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  ...jest.requireActual("@cocalc/database/settings/server-settings"),
+  getServerSettings: async () => ({
+    compute_vm_hyperstack_enabled: true,
+    compute_vm_hyperstack_namespace: "abcdef",
+  }),
+}));
+jest.mock("./providers/hyperstack-catalog", () => ({
+  ...jest.requireActual("./providers/hyperstack-catalog"),
+  getHyperstackComputeSettings: async () => ({
+    apiKey: "synthetic-key",
+    enabled: true,
+  }),
+}));
+
+import * as volumeDb from "./volume-db";
+import * as providerModule from "./provider";
+import {
+  processComputeWorkWithLease,
+  reconcileComputeProviderInventory,
+  settleNeverCreatedComputeVolume,
+  SettleNeverCreatedRefused,
+} from "./worker";
+import { runWithComputeWorkLease } from "./work-lease";
+import { requireHyperstackNamespace } from "./providers/hyperstack-namespace";
+
+const ENV = "cocalc-hs-abcdef-canada-1";
+const savedIdentity = process.env.COCALC_HYPERSTACK_SITE_IDENTITY;
+
+beforeAll(async () => {
+  await before({ noConat: true });
+  process.env.COCALC_HYPERSTACK_SITE_IDENTITY = "site-prod";
+  setHyperstackConfig({ apiKey: "synthetic-key" });
+  // (this hub's namespace, bound as its first ordinary use does)
+  await requireHyperstackNamespace();
+}, 60_000);
+afterAll(async () => {
+  await after();
+  if (savedIdentity == null) delete process.env.COCALC_HYPERSTACK_SITE_IDENTITY;
+  else process.env.COCALC_HYPERSTACK_SITE_IDENTITY = savedIdentity;
+});
+beforeEach(() => {
+  mockStore.volumes = [];
+  delete mockFail.getVolume;
+  delete mockFail.deleteVolume;
+  jest.restoreAllMocks();
+});
+
+/** A Hyperstack volume row that never became ready. */
+async function row(patch: { state?: string; desired_state?: string } = {}) {
+  const owner = randomUUID();
+  const id = randomUUID();
+  const name = `cocalc-vol-${id.slice(0, 8)}`;
+  await getPool().query("INSERT INTO accounts (account_id) VALUES ($1)", [
+    owner,
+  ]);
+  await getPool().query(
+    `INSERT INTO compute_volumes (id,name,owner_account_id,owning_bay_id,provider,region,role,funding_mode,provider_disk_id,
+      size_gb,desired_size_gb,effective_size_gb,state,desired_state,attachment_state,attachment_generation,created_at,metadata)
+     VALUES ($1,'home',$2,$3,'hyperstack','CANADA-1','home','site-funded',$4,10,10,10,$5,$6,'detached',0,NOW(),$7)`,
+    [
+      id,
+      owner,
+      getConfiguredBayId(),
+      name,
+      patch.state ?? "provisioning",
+      patch.desired_state ?? "ready",
+      JSON.stringify({
+        billing: {
+          funding_mode: "site-funded",
+          rate: {
+            hourly_cost_usd: "0.01",
+            pricing_snapshot: { version: 1, components: [] },
+          },
+        },
+      }),
+    ],
+  );
+  return { id, name };
+}
+
+/** Our disk at the provider. */
+function disk(name: string, extra: Record<string, any> = {}) {
+  const volume = {
+    id: mockNextId++,
+    name,
+    size: 10,
+    status: "available",
+    environment: { name: ENV },
+    attachments: [],
+    ...extra,
+  };
+  mockStore.volumes.push(volume);
+  return volume;
+}
+
+/** One work item, as the worker runs it: claimed, under its lease. */
+async function work(id: string, action: string) {
+  const workId = randomUUID();
+  await getPool().query(
+    `INSERT INTO compute_resource_work
+      (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
+     VALUES ($1,'volume',$2,$3,$4,'{}','in_progress',1,'worker-1',NOW(),NOW(),NOW())`,
+    [workId, id, action, `${action}:${id}:${workId}`],
+  );
+  const lease = { id: workId, worker_id: "worker-1", attempt: 1 };
+  await runWithComputeWorkLease(lease, () =>
+    processComputeWorkWithLease(
+      {
+        ...lease,
+        resource_kind: "volume",
+        resource_id: id,
+        action,
+        idempotency_key: `${action}:${id}:${workId}`,
+        payload: {},
+      } as any,
+      "worker-1",
+    ),
+  );
+}
+
+const seen = async (id: string) =>
+  ((await volumeDb.getComputeVolumeById(id))!.metadata as any).provider_seen;
+
+/** The disk renamed outside the name rules (or gone): the strict read finds
+ * nothing. Then a settlement must be refused by the kept report alone:
+ * refused, and settled once that record is removed. */
+async function expectSettlementBlockedByTheReport(id: string) {
+  mockStore.volumes = mockStore.volumes.map((v) => ({
+    ...v,
+    name: `zz-${v.id}`,
+  }));
+  await getPool().query(
+    `UPDATE compute_volumes SET state='failed', desired_state='ready', error='failed',
+       metadata=metadata - 'provider_create_attempt' - 'provider_pending' WHERE id=$1`,
+    [id],
+  );
+  await getPool().query(
+    "DELETE FROM compute_resource_work WHERE resource_id=$1 AND state IN ('queued','in_progress')",
+    [id],
+  );
+  const name = (await volumeDb.getComputeVolumeById(id))!.provider_disk_id;
+  const settle = async () =>
+    await settleNeverCreatedComputeVolume({
+      volume_id: id,
+      actor_account_id: randomUUID(),
+      evidence: {
+        provider: "hyperstack",
+        region: "CANADA-1",
+        searched: `${name}`,
+        checked_at: new Date().toISOString(),
+      },
+    });
+  const refused = await settle().catch((err) => err);
+  expect(refused).toBeInstanceOf(SettleNeverCreatedRefused);
+  // (refused by the conditional write, for the recorded report)
+  expect(`${refused.message}`).toMatch("no recorded report of it");
+  expect((await volumeDb.getComputeVolumeById(id))!.deleted_at).toBeFalsy();
+  // (control: without the report, the same row settles)
+  await getPool().query(
+    "UPDATE compute_volumes SET metadata=metadata - 'provider_seen' WHERE id=$1",
+    [id],
+  );
+  await expect(settle()).resolves.toMatchObject({
+    volume: { deleted_at: expect.anything() },
+  });
+}
+
+/** The ready write (state 'ready') rejected once, as a database fault. */
+function rejectReadyWriteOnce() {
+  const real = volumeDb.updateComputeVolume;
+  let rejected = false;
+  jest
+    .spyOn(volumeDb, "updateComputeVolume")
+    .mockImplementation(async (...args: any[]) => {
+      if (!rejected && args[1]?.state === "ready") {
+        rejected = true;
+        throw new Error("the ready write was rejected");
+      }
+      return await (real as any)(...args);
+    });
+}
+
+describe("every positive sighting is kept before any further step", () => {
+  it("our disk listed, then its read by id times out", async () => {
+    const { id, name } = await row();
+    const listed = disk(name);
+    mockFail.getVolume = Object.assign(
+      new Error("timeout of 30000ms exceeded"),
+      { code: "ECONNABORTED" },
+    );
+    await work(id, "provision_volume").catch(() => {});
+    expect(await seen(id)).toMatchObject({
+      state: "available",
+      id: `${listed.id}`,
+    });
+    await expectSettlementBlockedByTheReport(id);
+  });
+
+  it("our free disk found, then its delete fails", async () => {
+    const { id, name } = await row({
+      state: "failed",
+      desired_state: "deleted",
+    });
+    await getPool().query(
+      "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{delete_requested_by}','\"human\"') WHERE id=$1",
+      [id],
+    );
+    const listed = disk(name);
+    mockFail.deleteVolume = new Error("the delete request failed");
+    await work(id, "delete_volume").catch(() => {});
+    expect(await seen(id)).toMatchObject({ id: `${listed.id}` });
+    await expectSettlementBlockedByTheReport(id);
+  });
+
+  it("our free disk adopted, then the ready write is rejected", async () => {
+    const { id, name } = await row();
+    disk(name);
+    rejectReadyWriteOnce();
+    await work(id, "provision_volume").catch(() => {});
+    expect((await volumeDb.getComputeVolumeById(id))!.ready_at).toBeFalsy();
+    expect(await seen(id)).toMatchObject({ state: "available" });
+    jest.restoreAllMocks();
+    await expectSettlementBlockedByTheReport(id);
+  });
+
+  it("a successful create (its response), then the ready write is rejected", async () => {
+    const { id } = await row();
+    rejectReadyWriteOnce();
+    await work(id, "provision_volume").catch(() => {});
+    expect(mockStore.volumes).toHaveLength(1);
+    expect(await seen(id)).toMatchObject({
+      id: `${mockStore.volumes[0].id}`,
+    });
+    jest.restoreAllMocks();
+    await expectSettlementBlockedByTheReport(id);
+  });
+
+  it("a reconcile's inspection finds the disk, then the ready write is rejected", async () => {
+    const { id, name } = await row({ state: "failed" });
+    disk(name);
+    rejectReadyWriteOnce();
+    await work(id, "reconcile_volume").catch(() => {});
+    expect(await seen(id)).toBeTruthy();
+    jest.restoreAllMocks();
+    await expectSettlementBlockedByTheReport(id);
+  });
+
+  it("our disk in state error, and the report can't be kept: retried, never failed", async () => {
+    const { id, name } = await row();
+    disk(name, { status: "error" });
+    jest
+      .spyOn(volumeDb, "recordComputeVolumeProviderSeen")
+      .mockRejectedValue(new Error("the report write was rejected"));
+    await work(id, "provision_volume").catch(() => {});
+    const after = (await volumeDb.getComputeVolumeById(id))!;
+    expect(after.state).not.toBe("failed");
+    const { rows } = await getPool().query(
+      "SELECT 1 FROM compute_resource_work WHERE resource_id=$1 AND state='queued'",
+      [id],
+    );
+    expect(rows.length).toBeGreaterThan(0);
+    // (once it can be kept, it is)
+    jest.restoreAllMocks();
+    await work(id, "provision_volume").catch(() => {});
+    expect(await seen(id)).toMatchObject({ state: "error" });
+    await expectSettlementBlockedByTheReport(id);
+  });
+
+  it("the provider's inventory lists the disk of a volume never ready", async () => {
+    const { id, name } = await row({ state: "failed" });
+    jest
+      .spyOn(providerModule, "listProviderComputeInventory")
+      .mockResolvedValue({
+        instances: [],
+        disks: [{ provider: "hyperstack", name, region: "CANADA-1" }],
+        addresses: [],
+        disks_observed: true,
+      } as any);
+    await reconcileComputeProviderInventory();
+    expect(await seen(id)).toMatchObject({ name });
+    jest.restoreAllMocks();
+    await expectSettlementBlockedByTheReport(id);
+  });
+
+  it("(control) nothing of the name at the provider: no report, and it settles", async () => {
+    const { id } = await row({ state: "failed" });
+    await work(id, "reconcile_volume").catch(() => {});
+    expect(await seen(id)).toBeUndefined();
+  });
+});
