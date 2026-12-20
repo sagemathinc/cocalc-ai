@@ -337,8 +337,10 @@ export async function appendComputeVolumeEvent(opts: {
   new_state?: string;
   status: string;
   details?: Record<string, any>;
+  /** in this client's open transaction (e.g. with the change it records) */
+  db?: { query: (sql: string, params?: any[]) => Promise<any> };
 }) {
-  await pool().query(
+  await (opts.db ?? pool()).query(
     `INSERT INTO compute_resource_events (
        id, resource_kind, resource_id, owner_account_id, project_id,
        actor_account_id, actor_kind, action, idempotency_key, old_state,

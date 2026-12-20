@@ -4158,10 +4158,12 @@ async function failVolumeForProviderTurnedOff(volume: ComputeVolumeRow) {
   // (a course reservation made before the switch went off is ended, so it
   //  settles, as when course service ends)
   if (hasCourseVolumeFunding(volume)) await endCourseVolumeService(volume);
-  await updateComputeVolume(volume.id, {
-    state: "failed",
-    error: providerTurnedOffMessage(volume.provider),
-  });
+  // (never on a deleted row: a settled volume stays deleted)
+  await updateComputeVolume(
+    volume.id,
+    { state: "failed", error: providerTurnedOffMessage(volume.provider) },
+    { fence: "not-deleted" },
+  );
 }
 
 async function provisionVolume(volume: ComputeVolumeRow) {
@@ -4239,7 +4241,19 @@ async function resizeVolume(volume: ComputeVolumeRow) {
     throw new Error("compute volumes cannot be shrunk");
   }
   if (volume.desired_size_gb === volume.size_gb) return;
-  await updateComputeVolume(volume.id, { state: "resizing", error: null });
+  // (fenced: never on a volume deleted or being deleted meanwhile, e.g.
+  //  settled while this work read the provider; nothing is resized)
+  const resizing = await updateComputeVolume(
+    volume.id,
+    { state: "resizing", error: null },
+    { fence: "live" },
+  );
+  if (!resizing) {
+    logger.info("volume deleted meanwhile: not resized", {
+      volume_id: volume.id,
+    });
+    return;
+  }
   await resizeProviderComputeVolume(volume);
   await renewCurrentComputeWorkLease();
   if (hasCourseVolumeFunding(volume)) {
@@ -4252,20 +4266,33 @@ async function resizeVolume(volume: ComputeVolumeRow) {
       throw new Error("Volume growth is not yet confirmed by the provider");
     await recordCourseVolumeGrowth(volume, disk.size_gb);
   }
-  const next = (await updateComputeVolume(volume.id, {
-    state: "ready",
-    size_gb: volume.desired_size_gb,
-    effective_size_gb: effectiveComputeVolumeSizeGb(
-      volume.provider,
-      volume.desired_size_gb,
-    ),
-    resized_at: new Date(),
-    error: null,
-    metadata: {
-      ...(volume.metadata ?? {}),
-      filesystem_resize_pending: !!volume.attached_vm_id,
+  // (never on a deleted row; a late provider result is left for the orphan
+  //  review)
+  const next = await updateComputeVolume(
+    volume.id,
+    {
+      state: "ready",
+      size_gb: volume.desired_size_gb,
+      effective_size_gb: effectiveComputeVolumeSizeGb(
+        volume.provider,
+        volume.desired_size_gb,
+      ),
+      resized_at: new Date(),
+      error: null,
+      metadata: {
+        ...(volume.metadata ?? {}),
+        filesystem_resize_pending: !!volume.attached_vm_id,
+      },
     },
-  }))!;
+    { fence: "not-deleted" },
+  );
+  if (!next) {
+    logger.error(
+      "volume deleted while it was resized: left for the orphan review",
+      { volume_id: volume.id, provider: volume.provider },
+    );
+    return;
+  }
   await appendComputeVolumeEvent({
     volume: next,
     actor_kind: "worker",
@@ -4300,6 +4327,10 @@ async function deleteVolume(volume: ComputeVolumeRow) {
     return;
   }
   volume = decided.row;
+  // (the row as decided, read now: one deleted meanwhile, e.g. settled, only
+  //  has its billing closed; the provider is never called for it)
+  if (volume.deleted_at)
+    return await closeVolumeBilling(await recoverCourseVolumeFunding(volume));
   if (hasCourseVolumeFunding(volume)) {
     volume = await recoverCourseVolumeFunding(volume);
     if (volume.attached_vm_id) {
@@ -4384,7 +4415,22 @@ async function deleteVolume(volume: ComputeVolumeRow) {
   if (volume.attached_vm_id || volume.attachment_state !== "detached") {
     throw new Error("cannot delete an attached or uncertain compute volume");
   }
-  await updateComputeVolume(volume.id, { state: "deleting", error: null });
+  // (fenced: never on a row deleted meanwhile; the provider isn't called)
+  const deleting = await updateComputeVolume(
+    volume.id,
+    { state: "deleting", error: null },
+    { fence: "not-deleted" },
+  );
+  if (!deleting) {
+    logger.info("volume already deleted: the provider delete isn't called", {
+      volume_id: volume.id,
+    });
+    return await closeVolumeBilling(
+      await recoverCourseVolumeFunding(
+        (await getComputeVolumeById(volume.id)) ?? volume,
+      ),
+    );
+  }
   await deleteProviderComputeVolume(volume);
   await renewCurrentComputeWorkLease();
   const next = (await updateComputeVolume(volume.id, {
@@ -4438,17 +4484,22 @@ export async function settleNeverCreatedComputeVolume(opts: {
   volume_id: string;
   actor_account_id: string;
   evidence: NeverCreatedVolumeEvidence;
-}): Promise<ComputeVolumeRow> {
+  /** (tests: false = stop right after the commit, as a crash would; the
+   *  course recovery sweep then settles the funding) */
+  closeBilling?: boolean;
+}): Promise<{ volume: ComputeVolumeRow; billing_closed: boolean }> {
   const evidence = opts.evidence ?? ({} as NeverCreatedVolumeEvidence);
   const before = await getComputeVolumeById(opts.volume_id);
   if (!before) throw new SettleNeverCreatedRefused("volume not found");
   const checkedAt = Date.parse(`${evidence.checked_at ?? ""}`);
   const problems = [
+    !before.provider_disk_id && "the volume has no provider name to search for",
     `${evidence.provider ?? ""}` !== before.provider &&
       `provider must be the volume's (${before.provider})`,
     `${evidence.region ?? ""}` !== `${before.region ?? ""}` &&
       `region must be the volume's (${before.region})`,
-    `${evidence.searched ?? ""}` !== `${before.provider_disk_id ?? ""}` &&
+    (!`${evidence.searched ?? ""}`.trim() ||
+      `${evidence.searched}` !== `${before.provider_disk_id ?? ""}`) &&
       `searched must be the volume's provider name (${before.provider_disk_id})`,
     (!Number.isFinite(checkedAt) ||
       checkedAt > Date.now() + 60_000 ||
@@ -4460,52 +4511,94 @@ export async function settleNeverCreatedComputeVolume(opts: {
       `the evidence is incomplete: ${problems.join("; ")}`,
     );
   }
-  const {
-    rows: [settled],
-  } = await getPool().query<ComputeVolumeRow>(
-    `UPDATE compute_volumes v
-        SET state='deleted', desired_state='deleted', deleted_at=NOW(),
-            error=NULL, updated_at=NOW()
-      WHERE v.id=$1 AND v.ready_at IS NULL AND v.deleted_at IS NULL
-        AND v.state='failed' AND v.attached_vm_id IS NULL
-        AND NOT (COALESCE(v.metadata,'{}'::jsonb) ? 'provider_pending')
-        AND COALESCE(v.metadata->'provider'->>'id','') = ''
-        AND NOT EXISTS (
-          SELECT 1 FROM compute_resource_work w
-           WHERE w.resource_kind='volume' AND w.resource_id=v.id
-             AND w.state IN ('queued','in_progress'))
-      RETURNING *`,
-    [opts.volume_id],
-  );
-  if (!settled) {
-    throw new SettleNeverCreatedRefused(
-      "only a failed volume that never became ready, isn't deleted or attached, has no work queued or running, and that the provider never reported (no pending provider state and no recorded provider id) can be settled this way",
-    );
-  }
-  await appendComputeVolumeEvent({
-    volume: settled,
-    actor_account_id: opts.actor_account_id,
-    actor_kind: "admin",
-    action: "settle_never_created",
-    idempotency_key: `volume-settle-never-created:${settled.id}`,
-    old_state: "failed",
-    new_state: "deleted",
-    status: "success",
-    details: {
-      evidence: {
-        provider: evidence.provider,
-        region: evidence.region,
-        searched: evidence.searched,
-        checked_at: new Date(checkedAt).toISOString(),
-        ...(evidence.note ? { note: `${evidence.note}`.slice(0, 1000) } : {}),
+  // The deletion and its audit event commit together, or not at all.
+  const client = await getPool().connect();
+  let settled: ComputeVolumeRow | undefined;
+  try {
+    await client.query("BEGIN");
+    ({
+      rows: [settled],
+    } = await client.query<ComputeVolumeRow>(
+      `UPDATE compute_volumes v
+          SET state='deleted', desired_state='deleted', deleted_at=NOW(),
+              error=NULL, updated_at=NOW()
+        WHERE v.id=$1 AND v.ready_at IS NULL AND v.deleted_at IS NULL
+          AND v.state='failed' AND v.attached_vm_id IS NULL
+          AND COALESCE(v.provider_disk_id,'') <> ''
+          -- (no sign the provider ever reported it: no pending provider
+          --  state, no provider record of any kind)
+          AND NOT (COALESCE(v.metadata,'{}'::jsonb) ? 'provider_pending')
+          AND COALESCE(v.metadata->'provider','null'::jsonb) = 'null'::jsonb
+          -- (nor a create whose outcome may still be unknown: within the
+          --  10 minutes a late disk can still appear)
+          AND NOT (COALESCE(v.metadata->>'hyperstack_create_attempted_at','') <> ''
+                   AND (v.metadata->>'hyperstack_create_attempted_at')::timestamptz
+                       > NOW() - interval '10 minutes')
+          AND NOT EXISTS (
+            SELECT 1 FROM compute_resource_work w
+             WHERE w.resource_kind='volume' AND w.resource_id=v.id
+               AND w.state IN ('queued','in_progress'))
+        RETURNING *`,
+      [opts.volume_id],
+    ));
+    if (!settled) {
+      await client.query("ROLLBACK");
+      throw new SettleNeverCreatedRefused(
+        "only a failed volume that never became ready, isn't deleted or attached, has a provider name, has no work queued or running, has no create of unknown outcome in the last 10 minutes, and that the provider never reported (no pending provider state and no provider record) can be settled this way",
+      );
+    }
+    await appendComputeVolumeEvent({
+      db: client,
+      volume: settled,
+      actor_account_id: opts.actor_account_id,
+      actor_kind: "admin",
+      action: "settle_never_created",
+      idempotency_key: `volume-settle-never-created:${settled.id}`,
+      old_state: "failed",
+      new_state: "deleted",
+      status: "success",
+      details: {
+        evidence: {
+          provider: evidence.provider,
+          region: evidence.region,
+          searched: evidence.searched,
+          checked_at: new Date(checkedAt).toISOString(),
+          ...(evidence.note ? { note: `${evidence.note}`.slice(0, 1000) } : {}),
+        },
+        // (the row's provider fields, as the settling statement saw them)
+        provider_pending: (settled.metadata as any)?.provider_pending ?? null,
+        provider: (settled.metadata as any)?.provider ?? null,
       },
-      // (the row's provider fields as they were, before the settlement)
-      provider_pending: (before.metadata as any)?.provider_pending ?? null,
-      provider: (before.metadata as any)?.provider ?? null,
-    },
-  });
-  await closeVolumeBilling(settled);
-  return (await getComputeVolumeById(settled.id)) ?? settled;
+    });
+    await client.query("COMMIT");
+  } catch (err) {
+    if (!(err instanceof SettleNeverCreatedRefused)) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+  // Funding is settled after the commit (a payer call may be remote). If it
+  // fails or is interrupted, the course recovery sweep settles it
+  // (recoverTerminalCourseVolumeFunding); a never-ready volume of any other
+  // funding opened no billing (it opens only on the ready write).
+  let billing_closed = false;
+  if (opts.closeBilling !== false) {
+    try {
+      await closeVolumeBilling(settled);
+      billing_closed = true;
+    } catch (err) {
+      logger.warn("settled volume's billing left to the recovery sweep", {
+        volume_id: settled.id,
+        err: `${err}`,
+      });
+    }
+  }
+  return {
+    volume: (await getComputeVolumeById(settled.id)) ?? settled,
+    billing_closed,
+  };
 }
 
 async function reconcileVolume(volume: ComputeVolumeRow) {
@@ -4560,7 +4653,16 @@ async function reconcileVolume(volume: ComputeVolumeRow) {
     },
     { fence: "not-deleted", dropProviderPending: true },
   );
-  if (next && hasCourseVolumeFunding(next)) await reconcileVolumeBilling(next);
+  if (!next) {
+    // (deleted meanwhile, e.g. settled: the disk observed now is left for
+    //  the orphan review)
+    logger.error(
+      "volume deleted while a disk was observed for it: left for the orphan review",
+      { volume_id: volume.id, provider: volume.provider, observed },
+    );
+    return;
+  }
+  if (hasCourseVolumeFunding(next)) await reconcileVolumeBilling(next);
 }
 
 async function reconcileRetainedVolume(volume: ComputeVolumeRow) {
@@ -5780,3 +5882,11 @@ export function startComputeVmWorker(
     clearInterval(vmHomeBucketTimer);
   };
 }
+
+/** (tests: the volume work steps, called with a given — possibly stale —
+ *  snapshot, as a worker that read the row earlier would) */
+export const volumeWorkForTests = {
+  deleteVolume,
+  resizeVolume,
+  failVolumeForProviderTurnedOff,
+};

@@ -737,7 +737,12 @@ export interface ComputeApi
       checked_at: string;
       note?: string;
     };
-  }) => Promise<{ volume_id: string; state: string }>;
+  }) => Promise<{
+    volume_id: string;
+    state: string;
+    /** false: settled, its funding left to the recovery sweep */
+    billing_closed: boolean;
+  }>;
   /** Site admins only, fresh auth with a second factor: a dry run of the
    * repair of a cloud /home volume's saved copy (HEAD), on the bay that owns
    * it, addressed by that bay and the volume's id. Returns the plan

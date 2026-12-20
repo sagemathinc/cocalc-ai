@@ -2402,22 +2402,28 @@ async function resizeVolumeLocal(opts: {
       `compute volume funding transition to '${pendingFundingMode}' is already pending`,
     );
   }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_size_gb: sizeGb,
-    monthly_price_per_gb: (monthlyCost / effectiveSizeGb).toFixed(6),
-    authorized_monthly_cost: monthlyCost.toFixed(6),
-    state: sizeGb === volume.size_gb ? volume.state : "resizing",
-    error: null,
-    metadata: {
-      ...volume.metadata,
-      billing: {
-        ...volume.metadata?.billing,
-        funding_mode: volume.funding_mode,
-        pending_funding_mode: fundingChanging ? fundingMode : null,
-        rate: volumeRate,
+  // (fenced: never on a volume deleted or being deleted meanwhile)
+  const next = await updateComputeVolume(
+    volume.id,
+    {
+      desired_size_gb: sizeGb,
+      monthly_price_per_gb: (monthlyCost / effectiveSizeGb).toFixed(6),
+      authorized_monthly_cost: monthlyCost.toFixed(6),
+      state: sizeGb === volume.size_gb ? volume.state : "resizing",
+      error: null,
+      metadata: {
+        ...volume.metadata,
+        billing: {
+          ...volume.metadata?.billing,
+          funding_mode: volume.funding_mode,
+          pending_funding_mode: fundingChanging ? fundingMode : null,
+          rate: volumeRate,
+        },
       },
     },
-  }))!;
+    { fence: "live" },
+  );
+  if (!next) throw new Error("the volume is deleted or being deleted");
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,
@@ -4994,7 +5000,7 @@ export async function settleNeverCreatedCloudVolume(opts: {
     checked_at: string;
     note?: string;
   };
-}): Promise<{ volume_id: string; state: string }> {
+}): Promise<{ volume_id: string; state: string; billing_closed: boolean }> {
   const accountId = requireAccount(opts.account_id);
   if (!(await isAdmin(accountId))) throw new Error("not authorized");
   const { cloudVolumeRouteAddress } =
@@ -5017,19 +5023,23 @@ export async function settleNeverCreatedCloudVolume(opts: {
       value: { account_id: accountId, volume_id: opts.volume_id, ...value },
     });
   await log({ status: "requested", evidence: opts.evidence ?? null });
-  const { settleNeverCreatedComputeVolume } =
+  const { settleNeverCreatedComputeVolume, SettleNeverCreatedRefused } =
     await import("@cocalc/server/compute/worker");
   try {
-    const settled = await settleNeverCreatedComputeVolume({
+    const { volume, billing_closed } = await settleNeverCreatedComputeVolume({
       volume_id: opts.volume_id,
       actor_account_id: accountId,
       evidence: opts.evidence,
     });
-    await log({ status: "completed" });
-    return { volume_id: settled.id, state: settled.state };
+    await log({ status: "completed", billing_closed });
+    return { volume_id: volume.id, state: volume.state, billing_closed };
   } catch (err) {
-    // (a refused or failed settlement is logged too)
-    await log({ status: "refused", error: `${err}`.slice(0, 1000) });
+    // (a refusal changed nothing; any other failure is logged as such: the
+    //  deletion and its audit event commit together or not at all)
+    await log({
+      status: err instanceof SettleNeverCreatedRefused ? "refused" : "failed",
+      error: `${err}`.slice(0, 1000),
+    });
     throw err;
   }
 }

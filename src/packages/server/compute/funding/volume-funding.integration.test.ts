@@ -14,7 +14,10 @@ import {
   handleComputeWork,
   processComputeWorkWithLease,
   settleNeverCreatedComputeVolume,
+  SettleNeverCreatedRefused,
+  volumeWorkForTests,
 } from "../worker";
+import { recoverTerminalCourseVolumeFunding } from "./volume-recovery";
 import { finalizeClosingCourseFundingPoolInTransaction } from "./pool-lifecycle";
 import { RetryableComputeWorkError } from "../retryable-error";
 import {
@@ -1212,6 +1215,33 @@ describe("other writers never disturb the pending record or the provider's", () 
   });
 });
 
+async function expectPoolCloses(f: any) {
+  const {
+    rows: [pool],
+  } = await getPool().query(
+    "SELECT reserved_usd FROM compute_funding_pools WHERE id=$1",
+    [f.source.pool_id],
+  );
+  expect(Number(pool.reserved_usd)).toBe(0);
+  await getPool().query(
+    "UPDATE compute_funding_pools SET state='closing' WHERE id=$1",
+    [f.source.pool_id],
+  );
+  expect(
+    await withFundingAccountTransaction(f.payer, (db) =>
+      finalizeClosingCourseFundingPoolInTransaction(db, {
+        payer_account_id: f.payer,
+        pool_id: f.source.pool_id,
+        operation_id: randomUUID(),
+        home_bay_by_account_id: {
+          [f.payer]: getConfiguredBayId(),
+          [f.student]: getConfiguredBayId(),
+        },
+      }),
+    ),
+  ).toBe(true);
+}
+
 describe("an admin settles a failed volume that never became ready and that the provider never reported", () => {
   const evidence = (v: any, extra: any = {}) => ({
     provider: v.provider,
@@ -1228,8 +1258,8 @@ describe("an admin settles a failed volume that never became ready and that the 
     );
     await expect(work(f.id, "provision_volume")).rejects.toThrow();
     await getPool().query(
-      "UPDATE compute_volumes SET state='failed' WHERE id=$1",
-      [f.id],
+      "UPDATE compute_volumes SET state='failed', provider_disk_id=$2 WHERE id=$1",
+      [f.id, `cocalc-vol-${f.id.slice(0, 8)}`],
     );
     return { f, v: (await getComputeVolumeById(f.id))! };
   };
@@ -1242,12 +1272,14 @@ describe("an admin settles a failed volume that never became ready and that the 
   it("its course reservation is released (nothing charged), the pool can close, and the audit records the evidence", async () => {
     const { f, v } = await failedCreate();
     const admin = randomUUID();
-    const settled = await settleNeverCreatedComputeVolume({
-      volume_id: f.id,
-      actor_account_id: admin,
-      evidence: evidence(v, { note: "console search, no match" }),
-    });
+    const { volume: settled, billing_closed } =
+      await settleNeverCreatedComputeVolume({
+        volume_id: f.id,
+        actor_account_id: admin,
+        evidence: evidence(v, { note: "console search, no match" }),
+      });
     expect(settled.deleted_at).toBeTruthy();
+    expect(billing_closed).toBe(true);
     const {
       rows: [reservation],
     } = await getPool().query(
@@ -1329,6 +1361,23 @@ describe("an admin settles a failed volume that never became ready and that the 
       (id: string) => setMeta(id, "provider", { id: "91", size_gb: 10 }),
     ],
     [
+      "a provider record without an id",
+      (id: string) => setMeta(id, "provider", { status: "creating" }),
+    ],
+    [
+      "a create attempted within the last 10 minutes (outcome unknown)",
+      (id: string) =>
+        setMeta(id, "hyperstack_create_attempted_at", new Date().toISOString()),
+    ],
+    [
+      "no provider name",
+      (id: string) =>
+        getPool().query(
+          "UPDATE compute_volumes SET provider_disk_id=NULL WHERE id=$1",
+          [id],
+        ),
+    ],
+    [
       "work queued for it",
       (id: string) =>
         getPool().query(
@@ -1346,10 +1395,181 @@ describe("an admin settles a failed volume that never became ready and that the 
         actor_account_id: randomUUID(),
         evidence: evidence(v),
       }),
-    ).rejects.toThrow("can be settled this way");
+    ).rejects.toThrow(/can be settled this way|no provider name/);
     const after = (await getComputeVolumeById(f.id))!;
     expect(after.deleted_at).toBeFalsy();
     expect(after.state).toBe("failed");
+  });
+
+  it("an audit event that can't be written: nothing is settled (one transaction), and it isn't reported as a refusal", async () => {
+    const { f, v } = await failedCreate();
+    await getPool()
+      .query(`CREATE OR REPLACE FUNCTION fail_settle_event() RETURNS trigger AS $$
+      BEGIN
+        IF NEW.action = 'settle_never_created' THEN
+          RAISE EXCEPTION 'event store unavailable';
+        END IF;
+        RETURN NEW;
+      END $$ LANGUAGE plpgsql`);
+    await getPool().query(
+      "CREATE TRIGGER fail_settle_event BEFORE INSERT ON compute_resource_events FOR EACH ROW EXECUTE FUNCTION fail_settle_event()",
+    );
+    try {
+      const err = await settleNeverCreatedComputeVolume({
+        volume_id: f.id,
+        actor_account_id: randomUUID(),
+        evidence: evidence(v),
+      }).catch((e) => e);
+      expect(`${err}`).toMatch("event store unavailable");
+      expect(err).not.toBeInstanceOf(SettleNeverCreatedRefused);
+    } finally {
+      await getPool().query(
+        "DROP TRIGGER fail_settle_event ON compute_resource_events",
+      );
+    }
+    const after = (await getComputeVolumeById(f.id))!;
+    expect(after.deleted_at).toBeFalsy();
+    expect(after.state).toBe("failed");
+    // (so it can still be settled)
+    await settleNeverCreatedComputeVolume({
+      volume_id: f.id,
+      actor_account_id: randomUUID(),
+      evidence: evidence(v),
+    });
+    expect((await getComputeVolumeById(f.id))!.deleted_at).toBeTruthy();
+  });
+
+  it("settled but interrupted before its funding settled: the course recovery sweep releases the reservation, and the pool can close", async () => {
+    const { f, v } = await failedCreate();
+    const { billing_closed } = await settleNeverCreatedComputeVolume({
+      volume_id: f.id,
+      actor_account_id: randomUUID(),
+      evidence: evidence(v),
+      closeBilling: false, // (as a crash right after the commit)
+    });
+    expect(billing_closed).toBe(false);
+    const state = async () =>
+      (
+        await getPool().query(
+          "SELECT state FROM compute_funding_reservations WHERE resource_id=$1",
+          [f.id],
+        )
+      ).rows.map((r) => r.state);
+    expect(await state()).not.toContain("settled");
+    await recoverTerminalCourseVolumeFunding();
+    expect(await state()).toEqual(["settled"]);
+    await expectPoolCloses(f);
+  });
+
+  it("a reservation made late, from a snapshot read before the settlement: kept, then released by the course recovery sweep", async () => {
+    // (a course volume whose create failed before anything was reserved)
+    const f = await fixture("gcp");
+    await getPool().query(
+      "UPDATE compute_volumes SET state='failed', provider_disk_id=$2 WHERE id=$1",
+      [f.id, `cocalc-vol-${f.id.slice(0, 8)}`],
+    );
+    const stale = (await getComputeVolumeById(f.id))!;
+    expect(
+      (stale.metadata as any).billing.course_funding.binding,
+    ).toBeUndefined();
+    await settleNeverCreatedComputeVolume({
+      volume_id: f.id,
+      actor_account_id: randomUUID(),
+      evidence: evidence(stale),
+    });
+    // the worker that read the row before the settlement reserves now
+    await reserveCourseVolume(stale);
+    const bound = (await getComputeVolumeById(f.id))!;
+    expect(bound.deleted_at).toBeTruthy();
+    expect((bound.metadata as any).billing.course_funding.binding).toBeTruthy();
+    await recoverTerminalCourseVolumeFunding();
+    const { rows } = await getPool().query(
+      "SELECT state, spent_usd FROM compute_funding_reservations WHERE resource_id=$1",
+      [f.id],
+    );
+    expect(rows.map((r) => r.state)).toEqual(["settled"]);
+    expect(Number(rows[0].spent_usd)).toBe(0);
+    await expectPoolCloses(f);
+  });
+
+  it("a resize read before the settlement (paused in the provider read, size below desired): nothing is resized, it stays deleted", async () => {
+    const owner = randomUUID();
+    const id = randomUUID();
+    await getPool().query("INSERT INTO accounts (account_id) VALUES ($1)", [
+      owner,
+    ]);
+    await getPool().query(
+      `INSERT INTO compute_volumes (id,name,owner_account_id,owning_bay_id,provider,region,zone,role,funding_mode,provider_disk_id,
+      size_gb,desired_size_gb,effective_size_gb,state,desired_state,attachment_state,attachment_generation,created_at,metadata)
+      VALUES ($1,'plain-home',$2,$3,'gcp','us-central1','us-central1-a','home','account-prepaid','cocalc-vol-grow',50,60,50,'failed','ready','detached',0,NOW(),'{}')`,
+      [id, owner, getConfiguredBayId()],
+    );
+    const v = (await getComputeVolumeById(id))!;
+    let resume!: () => void;
+    const paused = new Promise<void>((r) => (resume = r));
+    let reached!: () => void;
+    const inInspect = new Promise<void>((r) => (reached = r));
+    (inspectProviderComputeVolume as jest.Mock).mockImplementationOnce(
+      async () => {
+        reached();
+        await paused;
+        return { size_gb: 50, users: [] };
+      },
+    );
+    (resizeProviderComputeVolume as jest.Mock).mockClear();
+    const running = work(id, "reconcile_volume").catch((e) => e);
+    await inInspect;
+    await settleNeverCreatedComputeVolume({
+      volume_id: id,
+      actor_account_id: randomUUID(),
+      evidence: evidence(v),
+    });
+    resume();
+    await running;
+    const after = (await getComputeVolumeById(id))!;
+    expect(after.state).toBe("deleted");
+    expect(after.ready_at).toBeFalsy();
+    expect(resizeProviderComputeVolume).not.toHaveBeenCalled();
+  });
+
+  it("a delete from a snapshot read before the settlement: the provider isn't called, it stays deleted", async () => {
+    const { f, v } = await failedCreate();
+    const stale = { ...v, desired_state: "deleted" } as any;
+    await settleNeverCreatedComputeVolume({
+      volume_id: f.id,
+      actor_account_id: randomUUID(),
+      evidence: evidence(v),
+    });
+    (deleteProviderComputeVolume as jest.Mock).mockClear();
+    await volumeWorkForTests.deleteVolume(stale);
+    expect(deleteProviderComputeVolume).not.toHaveBeenCalled();
+    const after = (await getComputeVolumeById(f.id))!;
+    expect(after.state).toBe("deleted");
+  });
+
+  it("a settled volume's queued delete work only closes billing: zero provider calls", async () => {
+    const { f, v } = await failedCreate();
+    await settleNeverCreatedComputeVolume({
+      volume_id: f.id,
+      actor_account_id: randomUUID(),
+      evidence: evidence(v),
+    });
+    (deleteProviderComputeVolume as jest.Mock).mockClear();
+    (inspectProviderComputeVolume as jest.Mock).mockClear();
+    await work(f.id, "delete_volume");
+    expect(deleteProviderComputeVolume).not.toHaveBeenCalled();
+    expect(inspectProviderComputeVolume).not.toHaveBeenCalled();
+  });
+
+  it("a provider switched off after the settlement: the turned-off failure isn't written on the deleted row", async () => {
+    const { f, v } = await failedCreate();
+    await settleNeverCreatedComputeVolume({
+      volume_id: f.id,
+      actor_account_id: randomUUID(),
+      evidence: evidence(v),
+    });
+    await volumeWorkForTests.failVolumeForProviderTurnedOff(v);
+    expect((await getComputeVolumeById(f.id))!.state).toBe("deleted");
   });
 
   it.each([
