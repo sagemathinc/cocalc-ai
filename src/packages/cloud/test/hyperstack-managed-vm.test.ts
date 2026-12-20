@@ -571,7 +571,12 @@ describe("start and stop", () => {
     const id = addVm("ACTIVE", { floating_ip: "1.2.3.4" });
     const vol = addVolume();
     await cloud.attachVolume(
-      { instance_id: String(id), volume_id: vol },
+      {
+        instance_id: String(id),
+        instance_name: `vm-${id}`,
+        volume_id: vol,
+        volume_name: `vol-${vol}`,
+      },
       creds,
     );
     mockState.calls = [];
@@ -590,7 +595,12 @@ describe("start and stop", () => {
     const id = addVm("ACTIVE", { floating_ip: "1.2.3.4" });
     const vol = addVolume();
     await cloud.attachVolume(
-      { instance_id: String(id), volume_id: vol },
+      {
+        instance_id: String(id),
+        instance_name: `vm-${id}`,
+        volume_id: vol,
+        volume_name: `vol-${vol}`,
+      },
       creds,
     );
     mockState.calls = [];
@@ -623,7 +633,12 @@ describe.each([
       for (let k = 0; k < count; k += 1) {
         const vol = addVolume();
         await cloud.attachVolume(
-          { instance_id: String(id), volume_id: vol },
+          {
+            instance_id: String(id),
+            instance_name: `vm-${id}`,
+            volume_id: vol,
+            volume_name: `vol-${vol}`,
+          },
           creds,
         );
         vols.push(vol);
@@ -950,7 +965,7 @@ describe("volumes", () => {
       { instance_id: 5, status: "ATTACHED" },
     ];
     jest.useFakeTimers();
-    const done = cloud.deleteVolume(vol, creds);
+    const done = cloud.deleteVolume(vol, creds, { name: `vol-${vol}` });
     const outcome = expect(done).rejects.toThrow("not free to delete");
     await jest.advanceTimersByTimeAsync(
       HYPERSTACK_MANAGED_VOLUME_WAIT_MS + 10_000,
@@ -962,7 +977,7 @@ describe("volumes", () => {
   it("delete is done only when a read by id says the volume is gone", async () => {
     const vol = addVolume("available");
     jest.useFakeTimers();
-    const done = cloud.deleteVolume(vol, creds);
+    const done = cloud.deleteVolume(vol, creds, { name: `vol-${vol}` });
     await jest.advanceTimersByTimeAsync(10_000);
     await done;
     expect(mockState.calls).toContain(`deleteVolume ${vol}`);
@@ -973,12 +988,22 @@ describe("volumes", () => {
     const id = addVm("ACTIVE", { floating_ip: "1.2.3.4" });
     const vol = addVolume();
     const first = await cloud.attachVolume(
-      { instance_id: String(id), volume_id: vol },
+      {
+        instance_id: String(id),
+        instance_name: `vm-${id}`,
+        volume_id: vol,
+        volume_name: `vol-${vol}`,
+      },
       creds,
     );
     expect(first.device).toBe(`/dev/disk/by-id/virtio-${vol}-serial`);
     const again = await cloud.attachVolume(
-      { instance_id: String(id), volume_id: vol },
+      {
+        instance_id: String(id),
+        instance_name: `vm-${id}`,
+        volume_id: vol,
+        volume_name: `vol-${vol}`,
+      },
       creds,
     );
     expect(again).toEqual(first);
@@ -992,7 +1017,12 @@ describe("volumes", () => {
     const vol = addVolume("reserved", { reservedPolls: 2 });
     jest.useFakeTimers();
     const done = cloud.attachVolume(
-      { instance_id: String(id), volume_id: vol },
+      {
+        instance_id: String(id),
+        instance_name: `vm-${id}`,
+        volume_id: vol,
+        volume_name: `vol-${vol}`,
+      },
       creds,
     );
     await jest.advanceTimersByTimeAsync(30_000);
@@ -1001,12 +1031,14 @@ describe("volumes", () => {
 
   it("delete refuses an attached volume and waits out reserved", async () => {
     const attached = addVolume("in-use");
-    await expect(cloud.deleteVolume(attached, creds)).rejects.toThrow(
-      "is still attached",
-    );
+    await expect(
+      cloud.deleteVolume(attached, creds, { name: `vol-${attached}` }),
+    ).rejects.toThrow("is still attached");
     const reserved = addVolume("reserved", { reservedPolls: 2 });
     jest.useFakeTimers();
-    const done = cloud.deleteVolume(reserved, creds);
+    const done = cloud.deleteVolume(reserved, creds, {
+      name: `vol-${reserved}`,
+    });
     await jest.advanceTimersByTimeAsync(30_000);
     await done;
     expect(mockState.volumes.has(reserved)).toBe(false);
@@ -1016,7 +1048,7 @@ describe("volumes", () => {
   it("delete gives up (to be retried) on a volume reserved too long", async () => {
     const vol = addVolume("reserved", { reservedPolls: -1 });
     jest.useFakeTimers();
-    const done = cloud.deleteVolume(vol, creds);
+    const done = cloud.deleteVolume(vol, creds, { name: `vol-${vol}` });
     const outcome = expect(done).rejects.toThrow("is not free to delete");
     await jest.advanceTimersByTimeAsync(
       HYPERSTACK_MANAGED_VOLUME_WAIT_MS + 10_000,
@@ -1119,5 +1151,178 @@ describe("selectUbuntuImage", () => {
     expect(selectUbuntuImage(restricted, "R", true, "n3-B300-SXM6x8")).toBe(
       "u2404-cuda-13",
     );
+  });
+});
+
+describe("ownership is checked on the fresh read every operation acts on", () => {
+  afterEach(() => jest.useRealTimers());
+  const foreign = [
+    [
+      "in another site's environment",
+      { environment: { name: "other-site-canada-1" } },
+    ],
+    ["with another name than the one recorded", { name: "someone-else" }],
+  ] as const;
+
+  it.each(foreign)(
+    "start: a server %s is not started, restored or given an address",
+    async (_what, extra) => {
+      for (const status of ["SHUTOFF", "HIBERNATED", "ACTIVE"]) {
+        mockState.calls = [];
+        const id = addVm(status, extra as any);
+        const runtime_ = runtime(id, `vm-${id}`);
+        await expect(cloud.startHost(runtime_, creds)).rejects.toThrow(
+          "nothing was done",
+        );
+        expect(mockState.calls).toEqual([]);
+      }
+    },
+  );
+
+  it("start: a server that is no longer this VM by the time it is active gets no address", async () => {
+    const id = addVm("SHUTOFF");
+    // (the second read, after the start, reports another server's name)
+    mockState.vmReplies = [
+      (vmId) => mockState.vms.get(vmId),
+      (vmId) => ({
+        ...mockState.vms.get(vmId),
+        status: "ACTIVE",
+        name: "someone-else",
+      }),
+    ];
+    await expect(cloud.startHost(runtime(id), creds)).rejects.toThrow(
+      "not 'vm-",
+    );
+    expect(mockState.calls).toEqual([`start ${id}`]);
+  });
+
+  it("(control) start of this site's server goes ahead", async () => {
+    const id = addVm("SHUTOFF");
+    await cloud.startHost(runtime(id), creds);
+    expect(mockState.calls).toContain(`start ${id}`);
+  });
+
+  it.each(foreign)(
+    "attach: to a server %s, refused, nothing attached",
+    async (_what, extra) => {
+      const id = addVm("ACTIVE", extra as any);
+      const vol = addVolume();
+      await expect(
+        cloud.attachVolume(
+          {
+            instance_id: String(id),
+            instance_name: `vm-${id}`,
+            volume_id: vol,
+            volume_name: `vol-${vol}`,
+          },
+          creds,
+        ),
+      ).rejects.toThrow("nothing was done");
+      expect(mockState.calls).toEqual([]);
+    },
+  );
+
+  it.each([
+    [
+      "in another site's environment",
+      { environment: { name: "other-site-canada-1" } },
+    ],
+    ["with another name than the one recorded", { name: "someone-elses-vol" }],
+  ])("attach: a volume %s, refused, nothing attached", async (_what, extra) => {
+    const id = addVm("ACTIVE");
+    const vol = addVolume("available", extra as any);
+    await expect(
+      cloud.attachVolume(
+        {
+          instance_id: String(id),
+          instance_name: `vm-${id}`,
+          volume_id: vol,
+          volume_name: `vol-${vol}`,
+        },
+        creds,
+      ),
+    ).rejects.toThrow("nothing was done");
+    expect(mockState.calls).toEqual([]);
+  });
+
+  it.each(foreign)(
+    "detach: from a server %s, refused, nothing detached",
+    async (_what, extra) => {
+      const vol = addVolume("in-use");
+      const id = addVm("ACTIVE", {
+        ...(extra as any),
+        volume_attachments: [{ volume: { id: vol }, status: "ATTACHED" }],
+      });
+      await expect(
+        cloud.detachVolume(
+          {
+            instance_id: String(id),
+            instance_name: `vm-${id}`,
+            volume_id: vol,
+          },
+          creds,
+        ),
+      ).rejects.toThrow("nothing was done");
+      expect(mockState.calls).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["renamed", { name: "someone-elses-vol" }],
+    ["resized", { size: 100 }],
+    [
+      "moved to another environment",
+      { environment: { name: "other-site-canada-1" } },
+    ],
+  ])(
+    "delete: a volume that, on a later fresh read while waiting, is %s: refused, not deleted",
+    async (_what, extra) => {
+      const vol = addVolume("reserved");
+      mockState.volumes.get(vol)!.reservedPolls = -1;
+      mockState.volumeReplies = [
+        (id) => mockState.volumes.get(id),
+        (id) => ({ ...mockState.volumes.get(id), ...extra }),
+      ];
+      jest.useFakeTimers();
+      const done = cloud
+        .deleteVolume(vol, creds, { name: `vol-${vol}`, size_gb: 50 })
+        .catch((e) => e);
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(`${await done}`).toMatch("nothing was done");
+      expect(mockState.calls).toEqual([]);
+    },
+  );
+
+  it.each(foreign)(
+    "status and instance: a server %s under the recorded id is never reported as the VM, nor as its absence",
+    async (_what, extra) => {
+      const id = addVm("ACTIVE", extra as any);
+      await expect(
+        cloud.getStatus(runtime(id, `vm-${id}`), creds),
+      ).rejects.toThrow("nothing was done");
+      await expect(
+        cloud.getInstance(runtime(id, `vm-${id}`), creds),
+      ).rejects.toThrow("nothing was done");
+    },
+  );
+
+  it("(control) status and instance of this site's server", async () => {
+    const id = addVm("ACTIVE", { floating_ip: "1.2.3.4" });
+    await expect(cloud.getStatus(runtime(id), creds)).resolves.toBe("running");
+    await expect(cloud.getInstance(runtime(id), creds)).resolves.toMatchObject({
+      instance_id: String(id),
+    });
+  });
+
+  it("listInstances: only this site's environments, even for the same name", async () => {
+    const ours = addVm("ACTIVE", { name: "cocalc-vm-same" });
+    addVm("ACTIVE", {
+      name: "cocalc-vm-same",
+      environment: { name: "other-site-canada-1" },
+    });
+    const listed = await cloud.listInstances(creds, {
+      namePrefix: "cocalc-vm-same",
+    });
+    expect(listed.map((i) => i.instance_id)).toEqual([String(ours)]);
   });
 });

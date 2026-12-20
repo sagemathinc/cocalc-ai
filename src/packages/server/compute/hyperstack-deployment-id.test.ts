@@ -11,6 +11,8 @@
 
 const mockVms = new Map<number, any>();
 const mockCalls: string[] = [];
+// an error every read by id gives (an upstream failure), when set
+let mockReadError: Error | undefined;
 const notFound = () =>
   Object.assign(new Error("Virtual machine not_found"), { status: 404 });
 
@@ -21,6 +23,7 @@ jest.mock("@cocalc/cloud/hyperstack/client", () => ({
   ...jest.requireActual("@cocalc/cloud/hyperstack/client"),
   getVirtualMachines: async () => [...mockVms.values()],
   getVirtualMachine: async (id: number) => {
+    if (mockReadError) throw mockReadError;
     const vm = mockVms.get(id);
     if (!vm) throw notFound();
     return vm;
@@ -46,7 +49,12 @@ jest.mock("./providers/hyperstack-catalog", () => ({
   getHyperstackComputeSettings: async () => ({ apiKey: "k", enabled: true }),
 }));
 
-import { deleteProviderComputeVm, stopProviderComputeVm } from "./provider";
+import {
+  deleteProviderComputeVm,
+  inspectProviderComputeVm,
+  stopOrphanProviderComputeInstance,
+  stopProviderComputeVm,
+} from "./provider";
 import { managedComputeVmProviderName } from "./resource-names";
 
 const VM_ID = "0123abcd-0123-4abc-8def-0123456789ab";
@@ -73,6 +81,7 @@ function existingVm(name: string, id = 501) {
 }
 
 beforeEach(() => {
+  mockReadError = undefined;
   mockVms.clear();
   mockCalls.length = 0;
   delete process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
@@ -116,4 +125,46 @@ describe("a Hyperstack VM made before COCALC_COMPUTE_DEPLOYMENT_ID was set", () 
       expect(mockVms.has(501)).toBe(true);
     },
   );
+});
+
+describe("a Hyperstack upstream error whose message says 'not found' is never taken as absence", () => {
+  const upstream = () =>
+    Object.assign(new Error("upstream not found"), { status: 503 });
+
+  it("stop: the error propagates (the VM isn't taken as stopped), nothing deleted", async () => {
+    const vm = existingVm(managedComputeVmProviderName(VM_ID, "production"));
+    mockReadError = upstream();
+    await expect(stopProviderComputeVm(vm)).rejects.toThrow(
+      "upstream not found",
+    );
+    expect(mockVms.has(501)).toBe(true);
+  });
+
+  it("inspect: the error propagates (never 'missing', which would create a second server)", async () => {
+    const vm = existingVm(managedComputeVmProviderName(VM_ID, "production"));
+    vm.state = "ready";
+    mockReadError = upstream();
+    await expect(inspectProviderComputeVm(vm)).rejects.toThrow(
+      "upstream not found",
+    );
+  });
+
+  it("orphan stop: refused (a Hyperstack name is never the generic sweep's orphan), never a no-op success", async () => {
+    existingVm(managedComputeVmProviderName(VM_ID, "production"));
+    mockReadError = upstream();
+    await expect(
+      stopOrphanProviderComputeInstance({
+        provider: "hyperstack",
+        resource_id: "501",
+        resource_name: managedComputeVmProviderName(VM_ID, "production"),
+        region: "CANADA-1",
+      } as any),
+    ).rejects.toThrow();
+  });
+
+  it("(control) an authoritative 404 on the read by id: the stop is done", async () => {
+    const vm = existingVm(managedComputeVmProviderName(VM_ID, "production"));
+    mockVms.delete(501);
+    await expect(stopProviderComputeVm(vm)).resolves.toBeUndefined();
+  });
 });

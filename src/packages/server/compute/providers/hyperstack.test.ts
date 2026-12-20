@@ -10,6 +10,9 @@ let mockVolumes: any[] = [];
 // volumes as read by id, and the ids deleted
 const mockVolumesById = new Map<number, any>();
 const mockDeletes: number[] = [];
+// what each delete was told the volume must still be (checked by the cloud
+// layer on every fresh read)
+const mockDeleteExpected: any[] = [];
 let mockPrefix = "cocalc-hs-abcdef";
 let mockMachines: any[] | undefined;
 const mockMachineLoads: any[] = [];
@@ -32,8 +35,9 @@ jest.mock("@cocalc/cloud", () => {
     async getVolume(id: number) {
       return mockVolumesById.get(id);
     }
-    async deleteVolume(id: number) {
+    async deleteVolume(id: number, _creds: any, expected: any) {
       mockDeletes.push(id);
+      mockDeleteExpected.push(expected);
     }
   }
   return { ...actual, HyperstackManagedVmCloud };
@@ -41,6 +45,13 @@ jest.mock("@cocalc/cloud", () => {
 jest.mock("@cocalc/cloud/hyperstack/client", () => ({
   searchVolumes: async (search?: string) =>
     mockVolumes.filter((v) => !search || `${v.name}`.includes(search)),
+  // (a read by id, fresh: the listed volume, or an authoritative 404)
+  getVolume: async (id: number) => {
+    const found =
+      mockVolumesById.get(id) ?? mockVolumes.find((v) => v.id === id);
+    if (!found) throw Object.assign(new Error("not found"), { status: 404 });
+    return found;
+  },
   getVirtualMachines: async () => [],
 }));
 jest.mock("../config", () => ({
@@ -93,6 +104,7 @@ beforeEach(() => {
   mockVolumes = [];
   mockVolumesById.clear();
   mockDeletes.length = 0;
+  mockDeleteExpected.length = 0;
   mockPrefix = "cocalc-hs-abcdef";
   mockMachines = undefined;
   mockMachineLoads.length = 0;
@@ -252,6 +264,7 @@ describe("volumes and the home device", () => {
   const volume: any = {
     provider_disk_id: "cocalc-vol-abc",
     region: "CANADA-1",
+    desired_size_gb: 50,
     metadata: {},
   };
 
@@ -275,7 +288,9 @@ describe("volumes and the home device", () => {
     ).resolves.toEqual({ device: "/dev/disk/by-id/virtio-abc" });
     expect(mockAttach).toHaveBeenCalledWith({
       instance_id: "1211",
+      instance_name: undefined,
       volume_id: 57,
+      volume_name: "cocalc-vol-abc",
     });
   });
 
@@ -332,7 +347,7 @@ describe("volumes and the home device", () => {
       { id: 59, ...one },
     ];
     await expect(adapter.volumes!.inspect(volume, creds)).rejects.toThrow(
-      "more than one Hyperstack volume",
+      "more than once",
     );
   });
 
@@ -411,31 +426,42 @@ describe("each site's own namespace on a shared Hyperstack account", () => {
     const volume: any = {
       provider_disk_id: "cocalc-vol-shared-name",
       region: "CANADA-1",
+      desired_size_gb: 50,
       metadata: {},
     };
-    mockVolumes = [
+    const onlyIn = (environment: string) => [
       {
         id: 61,
         name: "cocalc-vol-shared-name",
         size: 50,
-        environment: { name: "cocalc-hs-abcdef-canada-1" },
+        environment: { name: environment },
         attachments: [],
       },
     ];
-    await expect(adapter.volumes!.inspect(volume, a)).resolves.toMatchObject({
-      id: "61",
-    });
-    await expect(adapter.volumes!.inspect(volume, b)).resolves.toBeUndefined();
-    await expect(adapter.volumes!.delete(volume, b)).rejects.toThrow(
-      "not taken as deleted",
-    );
-    await expect(
-      adapter.volumes!.attachToRunningVm!(
-        { provider_instance_id: "1211" } as any,
-        volume,
-        b,
-      ),
-    ).rejects.toThrow("is missing");
+    // each direction: only the owner finds it; the other neither finds,
+    // attaches nor deletes it
+    for (const [owner, other, environment] of [
+      [a, b, "cocalc-hs-abcdef-canada-1"],
+      [b, a, "cocalc-hs-abcdefg-canada-1"],
+    ] as const) {
+      mockVolumes = onlyIn(environment);
+      await expect(
+        adapter.volumes!.inspect(volume, owner),
+      ).resolves.toMatchObject({ id: "61" });
+      await expect(
+        adapter.volumes!.inspect(volume, other),
+      ).resolves.toBeUndefined();
+      await expect(adapter.volumes!.delete(volume, other)).rejects.toThrow(
+        "not taken as deleted",
+      );
+      await expect(
+        adapter.volumes!.attachToRunningVm!(
+          { provider_instance_id: "1211" } as any,
+          volume,
+          other,
+        ),
+      ).rejects.toThrow("is missing");
+    }
     expect(mockAttach).not.toHaveBeenCalled();
     expect(mockDeletes).toEqual([]);
   });
@@ -489,6 +515,92 @@ describe("volume delete and inspect go by the recorded Hyperstack id", () => {
     expect(mockDeletes).toEqual([]);
   });
 
+  it("by recorded id: the delete is told the volume's name, rechecked on each read", async () => {
+    mockVolumesById.set(77, ours(77));
+    await adapter.volumes!.delete(row(77), creds);
+    expect(mockDeleteExpected).toEqual([{ name: "cocalc-vol-x" }]);
+  });
+});
+
+describe("a volume whose create succeeded but whose id was never recorded (the hub stopped right after)", () => {
+  const creds = { apiKey: "k", prefix: "cocalc-hs-abcdef" } as any;
+  // the row as the worker left it: no recorded id
+  const row: any = {
+    provider_disk_id: "cocalc-vol-x",
+    region: "CANADA-1",
+    desired_size_gb: 50,
+    metadata: {},
+  };
+  const made = (extra: any = {}) => ({
+    id: 88,
+    name: "cocalc-vol-x",
+    size: 50,
+    status: "available",
+    environment: { name: "cocalc-hs-abcdef-canada-1" },
+    attachments: [],
+    ...extra,
+  });
+
+  it("reconciliation: the volume it made is found, through the adoption checks (read fresh by id)", async () => {
+    mockVolumes = [made()];
+    await expect(adapter.volumes!.inspect(row, creds)).resolves.toMatchObject({
+      id: "88",
+      size_gb: 50,
+    });
+  });
+
+  it.each([
+    ["larger than the row's size", { size: 100 }],
+    [
+      "attached to a server",
+      {
+        status: "in-use",
+        attachments: [{ instance_id: 5, status: "ATTACHED" }],
+      },
+    ],
+  ])(
+    "reconciliation: a same-named volume %s is refused, never recorded as this row's",
+    async (_what, extra) => {
+      mockVolumes = [made(extra)];
+      await expect(adapter.volumes!.inspect(row, creds)).rejects.toThrow(
+        "was not adopted",
+      );
+    },
+  );
+
+  it("reconciliation: the list and a fresh read by id disagree (size): refused", async () => {
+    mockVolumes = [made()];
+    mockVolumesById.set(88, made({ size: 100 }));
+    await expect(adapter.volumes!.inspect(row, creds)).rejects.toThrow(
+      "was not adopted",
+    );
+  });
+
+  it("the no-id delete: only through the adoption checks, and the delete is told name AND size to recheck on each read", async () => {
+    mockVolumes = [made()];
+    await adapter.volumes!.delete(row, creds);
+    expect(mockDeletes).toEqual([88]);
+    expect(mockDeleteExpected).toEqual([{ name: "cocalc-vol-x", size_gb: 50 }]);
+  });
+
+  it("the no-id delete of a same-named volume of another size: refused, nothing deleted", async () => {
+    mockVolumes = [made({ size: 100 })];
+    await expect(adapter.volumes!.delete(row, creds)).rejects.toThrow(
+      "was not adopted",
+    );
+    expect(mockDeletes).toEqual([]);
+  });
+
+  it("the retry of the create adopts the volume it made: no second create", async () => {
+    mockVolumes = [made()];
+    const cloud = jest.requireActual("@cocalc/cloud/hyperstack/managed-vm");
+    const adopted = await cloud.adoptableVolume(
+      { name: "cocalc-vol-x", size_gb: 50 },
+      "cocalc-hs-abcdef-canada-1",
+    );
+    expect(adopted?.id).toBe(88);
+  });
+
   it("a malformed list page is an error, not an empty page: nothing deleted", async () => {
     const client = jest.requireMock("@cocalc/cloud/hyperstack/client") as any;
     const real = client.searchVolumes;
@@ -496,7 +608,7 @@ describe("volume delete and inspect go by the recorded Hyperstack id", () => {
       throw new Error("Hyperstack returned a volume list page without volumes");
     };
     try {
-      await expect(adapter.volumes!.delete(row(), creds)).rejects.toThrow(
+      await expect(adapter.volumes!.delete(row, creds)).rejects.toThrow(
         "page without volumes",
       );
     } finally {
