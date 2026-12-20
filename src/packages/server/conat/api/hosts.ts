@@ -168,7 +168,10 @@ import {
 import { getProviderContext } from "@cocalc/server/cloud/provider-context";
 import { getNebiusComputeCapacityAdvice } from "@cocalc/server/compute/provider";
 import { assertNebiusProjectHostSpotRefused } from "@cocalc/util/consts/nebius-spot";
-import { assertProjectHostProviderOffered } from "@cocalc/server/cloud/project-host-provider-offered";
+import {
+  assertHostProviderNotTurnedOff,
+  assertProjectHostProviderOffered,
+} from "@cocalc/server/cloud/project-host-provider-offered";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import { revokeProjectHostTokensForHost } from "@cocalc/server/project-host/bootstrap-token";
 import {
@@ -1054,6 +1057,8 @@ async function loadHostForDestructiveAction(
     account_id: actor,
     permission: "destructive",
   });
+  // (after the permission check, before anything is changed)
+  assertHostProviderNotTurnedOff(row.metadata?.machine?.cloud);
   return row;
 }
 
@@ -1195,6 +1200,8 @@ async function loadHostForStartStop(
     account_id: actor,
     permission: "start-stop",
   });
+  // (after the permission check, before anything is changed)
+  assertHostProviderNotTurnedOff(row.metadata?.machine?.cloud);
   return row;
 }
 
@@ -8014,6 +8021,7 @@ async function updateHostMachineLocked({
 }): Promise<Host> {
   const actor = requireAccount(account_id);
   const row = await loadHostForMachineUpdate(id, actor);
+  assertHostProviderNotTurnedOff(row.metadata?.machine?.cloud);
   assertHostNotUnderMaintenance(row);
   const billingOwner = hostBillingOwnerAccountId(row, actor);
   const metadata = row.metadata ?? {};
