@@ -168,6 +168,20 @@ describe("upgradeHostSoftwareInternalHelper", () => {
 
     expect(waitFor).toHaveBeenCalledWith({ maxWait: 8000 });
     expect(upgradeSoftware).toHaveBeenCalled();
+    // the upgrade call is reported as its own step, after the preflight and
+    // before the call, so a timeout in the call is attributed to it
+    const phases = onProgress.mock.calls.map(
+      ([update]: any) => update.rollout_phase,
+    );
+    expect(phases).toEqual([
+      "host_control.preflight",
+      "host_control.ready",
+      "artifact.host_upgrade_call",
+    ]);
+    expect(
+      onProgress.mock.invocationCallOrder[2] <
+        upgradeSoftware.mock.invocationCallOrder[0],
+    ).toBe(true);
     expect(onProgress).toHaveBeenCalledWith(
       expect.objectContaining({
         rollout_phase: "host_control.preflight",
