@@ -18,6 +18,12 @@ let inspectStatus = "missing";
 let inspectSequence: string[] = [];
 const inspections: string[] = [];
 let startError: Error | undefined;
+// hooks a test uses to turn a switch off at an exact point of a start
+let onInspect: (() => void) | undefined;
+let onVmUpdate: ((patch: any) => void) | undefined;
+let inspectPricing: string | undefined;
+// the readiness check over SSH: denied (as after a lost authorization)
+let sshDenied: (() => void) | undefined;
 
 jest.mock("@cocalc/backend/logger", () => {
   const actual = jest.requireActual("@cocalc/backend/logger");
@@ -69,6 +75,7 @@ jest.mock("./db", () => ({
   computeInstanceGenerationEnded: async () => mockGenerationEnded,
   getComputeVmById: async () => vmRow,
   updateComputeVm: async (_id: string, patch: any) => {
+    onVmUpdate?.(patch);
     vmRow = { ...vmRow, ...patch };
     return vmRow;
   },
@@ -133,6 +140,7 @@ jest.mock("./provider", () => ({
       ? inspectSequence.shift()!
       : inspectStatus;
     inspections.push(status);
+    onInspect?.();
     return {
       status,
       instance:
@@ -140,16 +148,23 @@ jest.mock("./provider", () => ({
           ? undefined
           : {
               instance_id: "i-1",
-              metadata: {},
+              metadata: inspectPricing ? { pricing_model: inspectPricing } : {},
               ...(status === "running" ? { public_ip: "1.2.3.4" } : {}),
             },
     };
   },
-  startProviderComputeVm: async () => {
+  // (the gated mutations refuse as the provider layer's backstop does)
+  startProviderComputeVm: async (vm: any) => {
+    await jest
+      .requireActual("./provider")
+      .assertProviderSwitchedOn(vm.provider);
     providerCalls.push("start");
     if (startError) throw startError;
   },
-  setProviderComputeMachineType: async () => {
+  setProviderComputeMachineType: async (vm: any) => {
+    await jest
+      .requireActual("./provider")
+      .assertProviderSwitchedOn(vm.provider);
     providerCalls.push("set machine type");
   },
   ensureProviderComputePublicAddressAttached: async () => undefined,
@@ -170,6 +185,19 @@ jest.mock("./provider", () => ({
   },
   releaseProviderComputePublicAddress: async () => undefined,
 }));
+jest.mock("./vm-ssh-identity", () => {
+  const actual = jest.requireActual("./vm-ssh-identity");
+  return {
+    ...actual,
+    withComputeVmControllerIdentity: async (vm: any, fn: any) => {
+      if (sshDenied) {
+        sshDenied();
+        throw new Error("user@1.2.3.4: Permission denied (publickey).");
+      }
+      return await actual.withComputeVmControllerIdentity(vm, fn);
+    },
+  };
+});
 jest.mock("./project-access", () => ({
   ...jest.requireActual("./project-access"),
   listComputeVmProjectAccess: async () => [],
@@ -255,6 +283,10 @@ beforeEach(() => {
   inspectSequence = [];
   inspections.length = 0;
   startError = undefined;
+  onInspect = undefined;
+  onVmUpdate = undefined;
+  inspectPricing = undefined;
+  sshDenied = undefined;
 });
 afterEach(() => jest.useRealTimers());
 
@@ -430,6 +462,95 @@ describe("a provider switched off", () => {
     vmRow = vm("hyperstack");
     await expect(startWork(spaced(0))).rejects.toThrow("provider exploded");
     expect(providerCalls).toContain("create");
+  });
+});
+
+describe("the switch turned off DURING a start", () => {
+  // an existing stopped VM that was ready before (its SSH authorization is
+  // then lost: the readiness check is denied, and the repair would replace
+  // the instance)
+  const wasReady = () => ({
+    ...vm("gcp"),
+    state: "stopped",
+    ready_at: new Date("2026-11-01T00:00:00Z"),
+    metadata: {
+      ...vm("gcp").metadata,
+      provider_generation_provisioning: false,
+    },
+  });
+  const turnOff = () => (mockSettings.compute_vm_gcp_enabled = false);
+  afterEach(() => {
+    mockSettings.compute_vm_gcp_enabled = true;
+  });
+  // (GCP with SSH key sync, so the lost-SSH repair applies to it)
+  beforeEach(() => {
+    mockCapabilities = { sshKeySync: "ssh" };
+  });
+
+  const expectKeptRunning = () => {
+    expect(providerCalls).toEqual(["set machine type", "start"]);
+    expect(vmRow).toMatchObject({
+      desired_state: "running",
+      error: expect.stringMatching(
+        /Permission denied \(publickey\).*the instance is kept/,
+      ),
+    });
+    expect(vmRow.state).not.toMatch(/stopp/);
+    expect(instanceUpdates).toEqual([]);
+  };
+
+  it("seen running, readiness denied, turned off at the repair's recovering write: the running instance is kept, not replaced, stopped or counted", async () => {
+    vmRow = wasReady();
+    inspectSequence = ["stopped", "running"];
+    sshDenied = () => undefined;
+    onVmUpdate = (patch) => {
+      if (patch.state === "recovering") turnOff();
+    };
+    await startWork(spaced(0));
+    expectKeptRunning();
+    expect(vmRow.metadata.provision_failures).toBeUndefined();
+  });
+
+  it("seen running, turned off just before the repair's check, with two prior failures: kept, not counted as the third", async () => {
+    vmRow = wasReady();
+    vmRow.metadata.provision_failures = {
+      count: 2,
+      last_at: new Date(spaced(-1)).toISOString(),
+      last_error: "earlier",
+    };
+    inspectSequence = ["stopped", "running"];
+    sshDenied = turnOff;
+    await startWork(spaced(0));
+    expectKeptRunning();
+    expect(vmRow.metadata.provision_failures.count).toBe(2);
+  });
+
+  it("a stopped instance, turned off during the first inspection: the machine-type change is refused; stopped with the reason, the work ends", async () => {
+    vmRow = wasReady();
+    inspectStatus = "stopped";
+    onInspect = turnOff;
+    await startWork(spaced(0));
+    expect(providerCalls).toEqual([]);
+    expect(vmRow).toMatchObject({
+      desired_state: "stopped",
+      error: expect.stringMatching(/is turned off on this site/),
+    });
+    expect(vmRow.state).not.toBe("failed");
+    expect(vmRow.metadata.provision_failures).toBeUndefined();
+  });
+
+  it("an instance seen running whose reprice is refused (turned off during the inspection): kept running with the reason, not stopped", async () => {
+    vmRow = { ...wasReady(), state: "starting", public_ip: "1.2.3.4" };
+    inspectStatus = "running";
+    inspectPricing = "spot";
+    onInspect = turnOff;
+    await startWork(spaced(0));
+    expect(providerCalls).toEqual([]);
+    expect(vmRow).toMatchObject({
+      desired_state: "running",
+      error: expect.stringMatching(/is turned off on this site/),
+    });
+    expect(vmRow.state).not.toMatch(/stopp|failed/);
   });
 });
 

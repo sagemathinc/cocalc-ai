@@ -513,15 +513,19 @@ describe("the lost-SSH repair (replace the instance, provision again)", () => {
       vmRow = running(provider);
       mockSettings[key] = false;
       try {
-        await expect(repairLostSshAccess(vmRow, lostSsh)).rejects.toThrow(
-          /Permission denied \(publickey\).*the instance is kept/,
-        );
+        await repairLostSshAccess(vmRow, lostSsh);
       } finally {
         mockSettings[key] = true;
       }
       expect(replaceProviderComputeInstance).not.toHaveBeenCalled();
       expect(insertComputeInstance).not.toHaveBeenCalled();
-      expect(updateComputeVm).not.toHaveBeenCalled();
+      expect(vmRow).toMatchObject({
+        state: "starting",
+        desired_state: "running",
+        error: expect.stringMatching(
+          /Permission denied \(publickey\).*the instance is kept/,
+        ),
+      });
     },
   );
 
