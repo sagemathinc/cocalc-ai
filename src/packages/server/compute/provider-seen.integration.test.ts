@@ -834,3 +834,30 @@ describe("every positive sighting is kept before any further step", () => {
     ).resolves.toMatchObject({ volume: { deleted_at: expect.anything() } });
   });
 });
+
+describe("the volume's one sighting carrier", () => {
+  it("upserts: one row, the latest sighting kept, queued again once it has run", async () => {
+    const { id } = await row({ state: "failed" });
+    const carry = (state: string) =>
+      computeDb.upsertProviderSightingWork(id, {
+        provider_seen_unrecorded: {
+          state,
+          name: "x",
+          at: new Date().toISOString(),
+        },
+      });
+    expect(await carry("first")).toBe(true);
+    await getPool().query(
+      "UPDATE compute_resource_work SET state='done' WHERE resource_id=$1 AND action='record_provider_sighting'",
+      [id],
+    );
+    expect(await carry("second")).toBe(true);
+    const { rows } = await getPool().query(
+      "SELECT state, payload FROM compute_resource_work WHERE resource_id=$1 AND action='record_provider_sighting'",
+      [id],
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].state).toBe("queued");
+    expect(rows[0].payload.provider_seen_unrecorded.state).toBe("second");
+  });
+});
