@@ -487,6 +487,37 @@ describe("course funding on a provider switched off", () => {
     );
   });
 
+  it("an uncreated course volume reached by reconcile work: nothing is reserved; marked failed", async () => {
+    volumeRow = {
+      id: "55555555-5555-4555-8555-555555555557",
+      name: "home",
+      provider: "gcp",
+      desired_state: "ready",
+      state: "requested",
+      ready_at: null,
+      metadata: course(),
+    };
+    mockSettings.compute_vm_gcp_enabled = false;
+    try {
+      await handleComputeWork({
+        id: "w",
+        resource_kind: "volume",
+        resource_id: volumeRow.id,
+        action: "reconcile_volume",
+        idempotency_key: "rv",
+      } as any);
+    } finally {
+      mockSettings.compute_vm_gcp_enabled = true;
+    }
+    expect(mockReserveCourseVolume).not.toHaveBeenCalled();
+    expect(volumeUpdates).toContainEqual(
+      expect.objectContaining({
+        state: "failed",
+        error: expect.stringMatching(/is turned off on this site/),
+      }),
+    );
+  });
+
   it("a course volume reserved before the switch went off: its service is ended (the reservation settles)", async () => {
     volumeRow = {
       id: "55555555-5555-4555-8555-555555555556",
