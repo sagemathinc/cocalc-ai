@@ -239,19 +239,34 @@ export async function updateComputeVolume(
   const values = entries.map(([, value]) => value);
   // Provider observations must not overwrite a concurrently renewed funding
   // binding or metering checkpoint carried in an older metadata snapshot.
-  // Nor the volume's billing terms: its rate (with its pricing snapshot) and
-  // when its rate and funding took effect (rate_since, funding_since). Those
-  // are written only by setComputeVolumeBillingRate and
-  // recordComputeVolumeFundingSwitch, on the stored row; any snapshot write
-  // keeps the row's values.
+  // Nor the volume's billing terms: its rate (with its pricing snapshot),
+  // when its rate and funding took effect (rate_since, funding_since), which
+  // rate its billing has applied (rate_applied_since), and a pending funding
+  // switch (pending_funding_mode). Those are written only by their own
+  // writers on the stored row (setComputeVolumeBillingRate,
+  // markComputeVolumeTermsApplied, recordComputeVolumeFundingSwitch,
+  // beginComputeVolumeFundingTransition); any snapshot write keeps the row's
+  // values, exactly (nested nulls included).
+  const termKeys = [
+    "rate",
+    "rate_since",
+    "rate_applied_since",
+    "funding_since",
+    "pending_funding_mode",
+  ];
+  const storedTerms = termKeys
+    .map(
+      (key) =>
+        `CASE WHEN COALESCE(metadata->'billing','{}'::jsonb) ? '${key}'
+           THEN jsonb_build_object('${key}', metadata#>'{billing,${key}}')
+           ELSE '{}'::jsonb END`,
+    )
+    .join(" || ");
   const terms = (i: number) =>
-    `CASE WHEN COALESCE(metadata->'billing','{}'::jsonb) ?| array['rate','rate_since','funding_since']
+    `CASE WHEN COALESCE(metadata->'billing','{}'::jsonb) ?| array[${termKeys.map((k) => `'${k}'`).join(",")}]
        THEN jsonb_set(COALESCE($${i}::jsonb,'{}'::jsonb),'{billing}',
-         (COALESCE($${i}::jsonb->'billing','{}'::jsonb) - 'rate' - 'rate_since' - 'funding_since')
-         || jsonb_strip_nulls(jsonb_build_object(
-              'rate', metadata#>'{billing,rate}',
-              'rate_since', metadata#>'{billing,rate_since}',
-              'funding_since', metadata#>'{billing,funding_since}')),
+         (COALESCE($${i}::jsonb->'billing','{}'::jsonb) ${termKeys.map((k) => `- '${k}'`).join(" ")})
+         || ${storedTerms},
          true)
        ELSE $${i}::jsonb END`;
   const assignments = entries.map(([key], index) =>
@@ -304,6 +319,34 @@ export async function setComputeVolumeBillingRate(
   return { volume: volume as ComputeVolumeRow, changed: !!terms_changed };
 }
 
+/** The volume's billing has applied the rate that took effect at
+ * `rate_since` (a reconcile opened or kept the purchase for it): recorded
+ * only if that is still the stored rate's start, so a newer rate stays
+ * unapplied. */
+export async function markComputeVolumeTermsApplied(
+  id: string,
+  rate_since: string,
+): Promise<void> {
+  await pool().query(
+    `UPDATE compute_volumes
+        SET metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('billing',
+              COALESCE(metadata->'billing','{}'::jsonb)
+              || jsonb_build_object('rate_applied_since',$2::text)),
+            updated_at=NOW()
+      WHERE id=$1 AND metadata#>>'{billing,rate_since}' = $2`,
+    [id, rate_since],
+  );
+}
+
+/** Whether the volume's stored rate isn't yet applied to its billing. */
+export function computeVolumeTermsUnapplied(volume: ComputeVolumeRow): boolean {
+  const billing = (volume.metadata as any)?.billing;
+  return (
+    billing?.rate_since != null &&
+    `${billing.rate_since}` !== `${billing.rate_applied_since ?? ""}`
+  );
+}
+
 /** A funding switch, on the stored row: the funding mode, the time it took
  * effect (funding_since: the new funding's purchase starts then, on this
  * run or any retry), and the pending switch cleared. No other metadata is
@@ -347,8 +390,9 @@ export async function setComputeVolumeBillingEnforcement(
 
 /** Marks a funding switch as pending, only on a live volume: not deleted and
  * not being deleted, checked in the write itself (a delete can begin while
- * the request is being authorized). Returns undefined when the volume is
- * deleted or being deleted, and nothing is written. */
+ * the request is being authorized), and with no switch to another target
+ * already pending (one target at a time, until the switch is recorded).
+ * Returns undefined, and nothing is written, otherwise. */
 export async function beginComputeVolumeFundingTransition(
   id: string,
   pending_funding_mode: string,
@@ -363,6 +407,7 @@ export async function beginComputeVolumeFundingTransition(
          updated_at=NOW()
      WHERE id=$1 AND deleted_at IS NULL
        AND desired_state IS DISTINCT FROM 'deleted'
+       AND COALESCE(metadata#>>'{billing,pending_funding_mode}', $2) = $2
      RETURNING *`,
     [id, pending_funding_mode],
   );

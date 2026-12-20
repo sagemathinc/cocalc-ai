@@ -130,6 +130,7 @@ import {
   resolveProjectComputeVolume,
   resolveOwnedComputeVolume,
   setComputeVolumeBillingRate,
+  computeVolumeTermsUnapplied,
   updateComputeVolume,
 } from "@cocalc/server/compute/volume-db";
 import {
@@ -1808,15 +1809,17 @@ async function resizeVolumeLocal(opts: {
     authorized_monthly_cost: monthlyCost.toFixed(6),
     state: sizeGb === volume.size_gb ? volume.state : "resizing",
     error: null,
-    metadata: {
-      ...volume.metadata,
-      billing: {
-        ...volume.metadata?.billing,
-        funding_mode: volume.funding_mode,
-        pending_funding_mode: fundingChanging ? fundingMode : null,
-      },
-    },
   }))!;
+  // (a funding change: marked pending on the stored row, refused if a switch
+  //  to another target is pending meanwhile)
+  if (
+    fundingChanging &&
+    !(await beginComputeVolumeFundingTransition(volume.id, fundingMode))
+  ) {
+    throw new Error(
+      "the volume is deleted or being deleted, or another funding switch is pending",
+    );
+  }
   // (the rate, on the stored row: a new rate or snapshot takes effect now,
   //  rate_since; the same one changes nothing)
   const repriced = await setComputeVolumeBillingRate(volume.id, volumeRate);
@@ -1840,9 +1843,14 @@ async function resizeVolumeLocal(opts: {
       payload: { funding_mode: fundingMode },
     });
   }
-  // (growth, or a new rate at the same size: the resize work reconciles the
-  //  billing either way)
-  if (sizeGb > volume.size_gb || repriced?.changed) {
+  // (growth, or a stored rate not yet applied to billing, new now or from an
+  //  earlier request whose work was lost: the resize work reconciles the
+  //  billing either way; if that work is suppressed by one already running,
+  //  the worker queues it again when that one finishes)
+  if (
+    sizeGb > volume.size_gb ||
+    (repriced && computeVolumeTermsUnapplied(repriced.volume))
+  ) {
     await enqueueComputeWork({
       resource_kind: "volume",
       resource_id: volume.id,
@@ -1909,7 +1917,10 @@ async function setVolumeFundingModeLocal(opts: {
     volume.id,
     fundingMode,
   );
-  if (!next) throw new Error("the volume is deleted or being deleted");
+  if (!next)
+    throw new Error(
+      "the volume is deleted or being deleted, or another funding switch is pending",
+    );
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,

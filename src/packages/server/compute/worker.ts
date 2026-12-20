@@ -159,6 +159,8 @@ import {
   listComputeVolumesForInventory,
   recordComputeVolumeFundingSwitch,
   setComputeVolumeBillingEnforcement,
+  markComputeVolumeTermsApplied,
+  computeVolumeTermsUnapplied,
   updateComputeVolume,
 } from "./volume-db";
 import { volumeBillingTermsStart } from "./volume-billing-terms";
@@ -420,6 +422,7 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
       billing_state: "site-funded-storage",
       billing_updated_at: endedAt,
     });
+    await markVolumeTermsApplied(volume);
     return;
   }
   const rate = volume.metadata?.billing?.rate;
@@ -447,6 +450,36 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
   await updateComputeVolume(volume.id, {
     billing_state: "storage",
     billing_updated_at: new Date(),
+  });
+  await markVolumeTermsApplied(volume);
+}
+
+// (the rate this reconcile billed is applied: recorded only if it is still
+//  the stored one)
+async function markVolumeTermsApplied(volume: ComputeVolumeRow) {
+  const since = (volume.metadata as any)?.billing?.rate_since;
+  if (since != null) await markComputeVolumeTermsApplied(volume.id, `${since}`);
+}
+
+/** A volume whose stored rate isn't yet applied to its billing gets work
+ * that applies it (the resize work reconciles billing at an equal size).
+ * Called after every finished volume action, so a repricing whose own
+ * enqueue was suppressed or lost is still applied. */
+export async function enqueueUnappliedVolumeTerms(volumeId: string) {
+  const volume = await getComputeVolumeById(volumeId);
+  if (
+    !volume ||
+    !volume.ready_at ||
+    volume.deleted_at ||
+    hasCourseVolumeFunding(volume) ||
+    !computeVolumeTermsUnapplied(volume)
+  )
+    return;
+  await enqueueComputeWork({
+    resource_kind: "volume",
+    resource_id: volume.id,
+    action: "resize_volume",
+    idempotency_key: `terms:${volume.id}:${(volume.metadata as any).billing.rate_since}`,
   });
 }
 
@@ -3380,6 +3413,14 @@ export function startComputeVmWorker(
         return;
       }
       markCurrentComputeWorkLeaseCompleted();
+      if (row.resource_kind === "volume") {
+        await enqueueUnappliedVolumeTerms(row.resource_id).catch((err) =>
+          logger.warn("couldn't queue a volume's unapplied billing terms", {
+            volume_id: row.resource_id,
+            err: `${err}`,
+          }),
+        );
+      }
       logger.info("managed compute work completed", {
         id: row.id,
         resource_kind: row.resource_kind,

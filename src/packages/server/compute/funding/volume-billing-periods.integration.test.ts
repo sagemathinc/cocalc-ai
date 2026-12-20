@@ -14,14 +14,18 @@ import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { before, after } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { handleComputeWork } from "../worker";
+import { enqueueUnappliedVolumeTerms, handleComputeWork } from "../worker";
+import * as computeDb from "../db";
 import {
   getComputeVolumeById,
   setComputeVolumeBillingRate,
   updateComputeVolume,
 } from "../volume-db";
 import { resizeProviderComputeVolume } from "../provider";
-import { resizeVolume } from "@cocalc/server/conat/api/compute";
+import {
+  resizeVolume,
+  setVolumeFundingMode,
+} from "@cocalc/server/conat/api/compute";
 import { estimateDedicatedHostRate } from "@cocalc/server/project-host/spend";
 
 jest.mock("@cocalc/server/project-host/admission", () => ({
@@ -474,5 +478,141 @@ describe("a funding switch starts the new funding's purchase at the switch", () 
     expect(rows).toHaveLength(2);
     expect(rows[0].cost).toBeCloseTo(1.44, 2);
     expectNoOverlap(rows);
+  });
+});
+
+describe("an accepted rate is always applied, and stored terms survive", () => {
+  // (a real quote's shape: its configuration carries explicit nulls)
+  const quote = (hourly: string) => ({
+    hourly_cost_usd: hourly,
+    pricing_snapshot: {
+      version: 1,
+      components: [],
+      configuration: {
+        shared_disk_gb: null,
+        shared_disk_type: null,
+        storage_mode: null,
+      },
+    },
+  });
+
+  it("a quote with nested nulls, a stale snapshot write, then the identical request: nothing is lost or billed twice", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    await resize(id, owner, 20, quote("0.72"));
+    const stale = (await getComputeVolumeById(id))!;
+    await updateComputeVolume(id, { metadata: stale.metadata });
+    const stored = (await getComputeVolumeById(id))!.metadata.billing.rate;
+    expect(stored.pricing_snapshot.configuration).toEqual({
+      shared_disk_gb: null,
+      shared_disk_type: null,
+      storage_mode: null,
+    });
+    // (the same size and quote again: nothing to do)
+    expect(await resize(id, owner, 20, quote("0.72"))).toEqual([]);
+    const rows = await purchases(id);
+    expect(rows.map((r) => r.rate)).toEqual([0.36, 0.72]);
+  });
+
+  it("a repricing while the same action is already running: its work is queued when that one finishes", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    // (a resize already in progress: the repricing's enqueue is suppressed)
+    const active = randomUUID();
+    await getPool().query(
+      `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
+       VALUES ($1,'volume',$2,'resize_volume',$3,'{}','in_progress',1,'worker-1',NOW(),NOW(),NOW())`,
+      [active, id, `active:${id}`],
+    );
+    (estimateDedicatedHostRate as jest.Mock).mockResolvedValueOnce(
+      rate("0.18"),
+    );
+    await resizeVolume({
+      account_id: owner,
+      id_or_name: id,
+      size_gb: 10,
+      idempotency_key: randomUUID(),
+    } as any);
+    expect(
+      (
+        await getPool().query(
+          "SELECT 1 FROM compute_resource_work WHERE resource_id=$1 AND state='queued'",
+          [id],
+        )
+      ).rows,
+    ).toEqual([]);
+    // (the running one finishes; the worker then checks for unapplied terms)
+    await getPool().query(
+      "UPDATE compute_resource_work SET state='done' WHERE id=$1",
+      [active],
+    );
+    await enqueueUnappliedVolumeTerms(id);
+    expect(await runQueued(id)).toEqual(["resize_volume"]);
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({ rate: 0.18, cost: null });
+    near(rows[1].start_ago, 0, 60);
+    // (applied: nothing more to queue)
+    await enqueueUnappliedVolumeTerms(id);
+    expect(await runQueued(id)).toEqual([]);
+  });
+
+  it("a repricing whose enqueue was lost, then the identical request again: the work is queued and applied", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    const key = randomUUID();
+    jest
+      .spyOn(computeDb, "enqueueComputeWork")
+      .mockRejectedValueOnce(new Error("the enqueue was lost"));
+    (estimateDedicatedHostRate as jest.Mock).mockResolvedValueOnce(
+      rate("0.18"),
+    );
+    await expect(
+      resizeVolume({
+        account_id: owner,
+        id_or_name: id,
+        size_gb: 10,
+        idempotency_key: key,
+      } as any),
+    ).rejects.toThrow("the enqueue was lost");
+    jest.restoreAllMocks();
+    (resizeProviderComputeVolume as jest.Mock).mockResolvedValue(undefined);
+    expect(await resize(id, owner, 10, rate("0.18"))).toEqual([
+      "resize_volume",
+    ]);
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({ rate: 0.18, cost: null });
+  });
+
+  it("a funding switch pending, a stale snapshot write, then a switch to another target: refused; the purchase's lane matches the volume", async () => {
+    const { id, owner } = await volume("site-funded");
+    await reconcile(id, "site-funded");
+    const stale = (await getComputeVolumeById(id))!;
+    await setVolumeFundingMode({
+      account_id: owner,
+      id_or_name: id,
+      funding_mode: "account-postpaid",
+      idempotency_key: randomUUID(),
+    } as any);
+    // (a reconcile that read the row before writes its snapshot back)
+    await updateComputeVolume(id, { metadata: stale.metadata });
+    expect(
+      (await getComputeVolumeById(id))!.metadata.billing.pending_funding_mode,
+    ).toBe("account-postpaid");
+    await expect(
+      setVolumeFundingMode({
+        account_id: owner,
+        id_or_name: id,
+        funding_mode: "account-prepaid",
+        idempotency_key: randomUUID(),
+      } as any),
+    ).rejects.toThrow(/pending/);
+    await runQueued(id);
+    const after = (await getComputeVolumeById(id))!;
+    expect(after.funding_mode).toBe("account-postpaid");
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].lane).toBe("credit");
   });
 });
