@@ -4987,7 +4987,13 @@ export async function settleNeverCreatedCloudVolume(opts: {
   session_hash?: string;
   bay_id: string;
   volume_id: string;
-  reason: string;
+  evidence: {
+    provider: string;
+    region: string;
+    searched: string;
+    checked_at: string;
+    note?: string;
+  };
 }): Promise<{ volume_id: string; state: string }> {
   const accountId = requireAccount(opts.account_id);
   if (!(await isAdmin(accountId))) throw new Error("not authorized");
@@ -5005,31 +5011,27 @@ export async function settleNeverCreatedCloudVolume(opts: {
     session_hash: opts.session_hash,
     require_second_factor: "if_enabled",
   });
-  await centralLog({
-    event: "managed_compute_volume_settle_never_created",
-    value: {
-      account_id: accountId,
-      volume_id: opts.volume_id,
-      reason: `${opts.reason ?? ""}`.slice(0, 1000),
-      status: "requested",
-    },
-  });
+  const log = async (value: Record<string, unknown>) =>
+    await centralLog({
+      event: "managed_compute_volume_settle_never_created",
+      value: { account_id: accountId, volume_id: opts.volume_id, ...value },
+    });
+  await log({ status: "requested", evidence: opts.evidence ?? null });
   const { settleNeverCreatedComputeVolume } =
     await import("@cocalc/server/compute/worker");
-  const settled = await settleNeverCreatedComputeVolume({
-    volume_id: opts.volume_id,
-    actor_account_id: accountId,
-    reason: opts.reason,
-  });
-  await centralLog({
-    event: "managed_compute_volume_settle_never_created",
-    value: {
-      account_id: accountId,
-      volume_id: settled.id,
-      status: "completed",
-    },
-  });
-  return { volume_id: settled.id, state: settled.state };
+  try {
+    const settled = await settleNeverCreatedComputeVolume({
+      volume_id: opts.volume_id,
+      actor_account_id: accountId,
+      evidence: opts.evidence,
+    });
+    await log({ status: "completed" });
+    return { volume_id: settled.id, state: settled.state };
+  } catch (err) {
+    // (a refused or failed settlement is logged too)
+    await log({ status: "refused", error: `${err}`.slice(0, 1000) });
+    throw err;
+  }
 }
 
 /** Site admins: a dry run of the repair of a cloud /home volume's saved

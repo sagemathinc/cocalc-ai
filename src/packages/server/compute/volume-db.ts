@@ -212,6 +212,15 @@ export async function listComputeVolumesForInventory() {
 export async function updateComputeVolume(
   id: string,
   updates: Partial<ComputeVolumeRow>,
+  opts: {
+    /** "not-deleted": only while the row isn't deleted (deleted_at null);
+     * "live": nor being deleted (desired_state not 'deleted'). The row is
+     * left as it is, and undefined returned, otherwise. */
+    fence?: "not-deleted" | "live";
+    /** the pending record dropped in this same write (the volume is ready:
+     * resolved) */
+    dropProviderPending?: boolean;
+  } = {},
 ) {
   const allowed = new Set([
     "project_id",
@@ -248,7 +257,11 @@ export async function updateComputeVolume(
     `((COALESCE($${i}::jsonb,'{}'::jsonb) - 'delete_requested_by' - 'provider_pending')
       || jsonb_strip_nulls(jsonb_build_object(
            'delete_requested_by', compute_volumes.metadata->'delete_requested_by',
-           'provider_pending', compute_volumes.metadata->'provider_pending')))`;
+           'provider_pending', ${
+             opts.dropProviderPending
+               ? "NULL::jsonb"
+               : "compute_volumes.metadata->'provider_pending'"
+           })))`;
   const assignments = entries.map(([key], index) =>
     key === "metadata"
       ? `metadata=CASE WHEN metadata#>'{billing,course_funding}' IS NOT NULL
@@ -258,11 +271,26 @@ export async function updateComputeVolume(
         : `${key}=$${index + 2}`,
   );
   const lease = computeWorkLeaseSql(values.length + 2);
+  const fence =
+    opts.fence == null
+      ? ""
+      : opts.fence === "live"
+        ? " AND deleted_at IS NULL AND desired_state <> 'deleted'"
+        : " AND deleted_at IS NULL";
   const { rows } = await pool().query<ComputeVolumeRow>(
     `${lease.cte} UPDATE compute_volumes SET ${assignments.join(", ")}, updated_at=NOW()
-     WHERE id=$1${lease.clause} RETURNING *`,
+     WHERE id=$1${fence}${lease.clause} RETURNING *`,
     [id, ...values, ...lease.values],
   );
+  if (!rows[0] && fence) {
+    // (the deletion fence, not the lease, refused it: undefined, as for any
+    //  write that doesn't apply)
+    const { rows: fenced } = await pool().query(
+      `SELECT 1 FROM compute_volumes WHERE id=$1 AND NOT (TRUE${fence})`,
+      [id],
+    );
+    if (fenced.length) return undefined;
+  }
   return requireFencedResourceUpdate(rows[0]);
 }
 
@@ -358,12 +386,15 @@ export async function setComputeVolumeProviderPending(
   marker: { state: string; since: string; last_seen: string; op: string },
   opts: { onlyIfNotReady: boolean },
 ): Promise<boolean> {
+  // (fenced by the current work lease, like updateComputeVolume: a stale
+  //  attempt writes nothing)
+  const lease = computeWorkLeaseSql(3);
   const { rowCount } = await pool().query(
-    `UPDATE compute_volumes
+    `${lease.cte} UPDATE compute_volumes
         SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{provider_pending}',$2::jsonb,true),
             updated_at=NOW()
-      WHERE id=$1 AND deleted_at IS NULL${opts.onlyIfNotReady ? " AND ready_at IS NULL" : ""}`,
-    [id, JSON.stringify(marker)],
+      WHERE id=$1 AND deleted_at IS NULL${opts.onlyIfNotReady ? " AND ready_at IS NULL" : ""}${lease.clause}`,
+    [id, JSON.stringify(marker), ...lease.values],
   );
   return (rowCount ?? 0) > 0;
 }
@@ -372,11 +403,12 @@ export async function setComputeVolumeProviderPending(
 export async function clearComputeVolumeProviderPending(
   id: string,
 ): Promise<void> {
+  const lease = computeWorkLeaseSql(2);
   await pool().query(
-    `UPDATE compute_volumes
+    `${lease.cte} UPDATE compute_volumes
         SET metadata=metadata - 'provider_pending', updated_at=NOW()
-      WHERE id=$1 AND metadata ? 'provider_pending'`,
-    [id],
+      WHERE id=$1 AND metadata ? 'provider_pending'${lease.clause}`,
+    [id, ...lease.values],
   );
 }
 
