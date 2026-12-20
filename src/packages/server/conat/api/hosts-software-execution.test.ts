@@ -166,7 +166,7 @@ describe("upgradeHostSoftwareInternalHelper", () => {
       ],
     });
 
-    expect(waitFor).toHaveBeenCalledWith({ maxWait: 8000 });
+    expect(waitFor).toHaveBeenCalledWith({ maxWait: 90_000 });
     expect(upgradeSoftware).toHaveBeenCalled();
     // the upgrade call is reported as its own step, after the preflight and
     // before the call, so a timeout in the call is attributed to it
