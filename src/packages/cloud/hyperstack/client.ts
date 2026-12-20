@@ -221,6 +221,10 @@ export async function listAllPages<T extends { id?: number }>(
   url: string,
   field: string,
   extra: Record<string, unknown> = {},
+  /** each page's items as they arrive, before the rest is read: what a page
+   * shows is known even if a later page fails (absence still needs the
+   * complete list, which is only what this returns) */
+  onPage?: (items: T[]) => Promise<void>,
 ): Promise<T[]> {
   const all: T[] = [];
   const ids = new Set<number>();
@@ -244,6 +248,7 @@ export async function listAllPages<T extends { id?: number }>(
         `Hyperstack's ${field} list changed while it was read (${total}, then ${count}); try again`,
       );
     }
+    await onPage?.(items as T[]);
     for (const item of items as T[]) {
       const id = item?.id;
       if (typeof id !== "number" || ids.has(id)) {
@@ -770,11 +775,15 @@ export async function getVolume(id: number): Promise<VolumeDetails> {
  * case-insensitive), across all pages of GET core/volumes, never cached. */
 /** Every volume, or those matching `search` (all pages, the count checked:
  * see listAllPages). */
-export async function searchVolumes(search?: string): Promise<VolumeDetails[]> {
+export async function searchVolumes(
+  search?: string,
+  onPage?: (volumes: VolumeDetails[]) => Promise<void>,
+): Promise<VolumeDetails[]> {
   return await listAllPages<VolumeDetails>(
     "core/volumes",
     "volumes",
     search == null ? {} : { search },
+    onPage,
   );
 }
 

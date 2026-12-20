@@ -408,8 +408,20 @@ async function waitForActive(
 }
 
 /** The volumes with exactly this name, from every page of the list. */
-async function findVolumesByName(name: string): Promise<VolumeDetails[]> {
-  return (await searchVolumes(name)).filter((v) => v.name === name);
+async function findVolumesByName(
+  name: string,
+  // (each exact match told as its page arrives, before later pages)
+  onMatch?: (volume: VolumeDetails) => Promise<void>,
+): Promise<VolumeDetails[]> {
+  return (
+    await searchVolumes(
+      name,
+      onMatch &&
+        (async (page) => {
+          for (const v of page) if (v?.name === name) await onMatch(v);
+        }),
+    )
+  ).filter((v) => v.name === name);
 }
 
 function isFree(volume: VolumeDetails | undefined): boolean {
@@ -594,18 +606,27 @@ export async function adoptableVolume(
     name?: string;
   }) => Promise<void>,
 ): Promise<VolumeDetails | undefined> {
-  const named = (await findVolumesByName(opts.name)).filter(
-    (v) =>
-      elsewhere === "refuse" ||
-      `${v.environment?.name ?? ""}`.toLowerCase() ===
-        environment_name.toLowerCase(),
-  );
+  const counts = (v: VolumeDetails) =>
+    elsewhere === "refuse" ||
+    `${v.environment?.name ?? ""}`.toLowerCase() ===
+      environment_name.toLowerCase();
+  // (each sighting told as its page arrives: a later page that fails can't
+  //  lose it)
+  const named = (
+    await findVolumesByName(
+      opts.name,
+      onSeen &&
+        (async (v) => {
+          if (!counts(v)) return;
+          await onSeen({
+            state: `${v.status ?? "listed"}`,
+            id: v.id,
+            name: opts.name,
+          });
+        }),
+    )
+  ).filter(counts);
   if (named.length === 0) return undefined;
-  await onSeen?.({
-    state: `${named[0].status ?? "listed"}`,
-    id: named[0].id,
-    name: opts.name,
-  });
   const ours = named.filter(
     (v) =>
       `${v.environment?.name ?? ""}`.toLowerCase() ===

@@ -11,7 +11,7 @@ import {
   recordComputeVolumeCreateAttempt,
   recordComputeVolumeProviderSeen,
 } from "./volume-db";
-import { RetryableComputeWorkError } from "./retryable-error";
+import { ProviderSightingUnrecordedError } from "./retryable-error";
 import type { ProviderVolumeSeenHook } from "./providers/types";
 import type { HostRuntime, HostSpec, RemoteInstance } from "@cocalc/cloud";
 import { execFile } from "node:child_process";
@@ -1481,18 +1481,21 @@ function providerVolumeSeenRecorder(
   volume: ComputeVolumeRow,
 ): ProviderVolumeSeenHook {
   return async (seen) => {
+    // (a ready volume is resolved: a sighting adds nothing)
+    if (volume.ready_at) return;
+    const sighting = {
+      state: `${seen.state}`,
+      ...(seen.id != null ? { id: `${seen.id}` } : {}),
+      ...(seen.name ? { name: `${seen.name}` } : {}),
+      at: new Date().toISOString(),
+    };
     try {
-      await recordComputeVolumeProviderSeen(volume.id, {
-        state: `${seen.state}`,
-        ...(seen.id != null ? { id: `${seen.id}` } : {}),
-        ...(seen.name ? { name: `${seen.name}` } : {}),
-        at: new Date().toISOString(),
-      });
+      await recordComputeVolumeProviderSeen(volume.id, sighting);
     } catch (err) {
-      throw new RetryableComputeWorkError(
+      // (carried by the retry until it is recorded)
+      throw new ProviderSightingUnrecordedError(
         `the provider reported volume ${volume.id}, but that couldn't be recorded yet (retried): ${err}`,
-        new Date(Date.now() + 60_000),
-        null,
+        sighting,
       );
     }
   };

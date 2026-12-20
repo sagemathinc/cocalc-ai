@@ -49,6 +49,21 @@ export class ProviderVolumeObservedError extends Error {
   }
 }
 
+/** A provider's sighting of a volume that couldn't be written to its row
+ * yet. Retried, never failed: the worker carries the sighting in the retry
+ * work's payload (PROVIDER_SEEN_UNRECORDED_KEY), and the retry records it
+ * first, before any provider call. */
+export class ProviderSightingUnrecordedError extends RetryableComputeWorkError {
+  constructor(
+    message: string,
+    readonly seen: { state: string; id?: string; name?: string; at: string },
+  ) {
+    super(message, new Date(Date.now() + 30_000), null);
+    this.name = "ProviderSightingUnrecordedError";
+  }
+}
+export const PROVIDER_SEEN_UNRECORDED_KEY = "provider_seen_unrecorded";
+
 /** The pending state of a create deferred because an earlier create of the
  * same volume has no known outcome yet (nothing was found at the provider).
  * Its record is dropped when the next create is dispatched (see

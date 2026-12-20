@@ -10,7 +10,14 @@ import {
   ProviderVolumeObservedError,
   RetryableComputeWorkError,
   UNKNOWN_CREATE_OUTCOME_STATE,
+  ProviderSightingUnrecordedError,
+  PROVIDER_SEEN_UNRECORDED_KEY,
+  PENDING_RETRY_FIRST_MS,
+  PENDING_RETRY_MAX_MS,
 } from "./retryable-error";
+
+// (after this many failed attempts to record a sighting, an operator is told)
+const SIGHTING_RECORD_ALERT_ATTEMPTS = 3;
 import {
   effectiveVmCapabilities,
   getManagedComputeProviderCapabilities,
@@ -1296,11 +1303,35 @@ export async function reconcileComputeProviderInventory() {
       volume.provider_disk_id &&
       providerDisks.has(providerKey(volume.provider, volume.provider_disk_id))
     ) {
-      await recordComputeVolumeProviderSeen(volume.id, {
+      const sighting = {
         state: "listed in the provider's inventory",
         name: volume.provider_disk_id,
         at: new Date().toISOString(),
-      });
+      };
+      try {
+        await recordComputeVolumeProviderSeen(volume.id, sighting);
+      } catch (err) {
+        // (not lost, and the pass goes on: work that records it first, and
+        //  that a settlement waits for)
+        logger.warn("couldn't record an inventory sighting; carried by work", {
+          volume_id: volume.id,
+          err: `${err}`,
+        });
+        await enqueueComputeWork({
+          resource_kind: "volume",
+          resource_id: volume.id,
+          action: "reconcile_volume",
+          idempotency_key: `inventory-sighting:${volume.id}:${sighting.at}`,
+          payload: { [PROVIDER_SEEN_UNRECORDED_KEY]: sighting },
+        }).catch(
+          (enqueueErr) =>
+            void adminAlert({
+              subject: `A provider's sighting of compute volume ${volume.id} couldn't be recorded or queued`,
+              body: `The provider's inventory lists the disk of volume ${volume.id}, which never became ready, but neither recording that nor queuing it worked: ${enqueueErr}. Don't settle this volume as never created; check the database.`,
+              dedupMinutes: 60,
+            }),
+        );
+      }
     }
     if (
       providerInventory.disks_observed &&
@@ -5370,6 +5401,22 @@ export async function processComputeWorkWithLease(
   }, 60_000);
   heartbeat.unref();
   try {
+    // (a sighting an earlier attempt couldn't record, carried here: recorded
+    //  first, before any provider call, and carried on until it is)
+    const carried =
+      row.resource_kind === "volume"
+        ? row.payload?.[PROVIDER_SEEN_UNRECORDED_KEY]
+        : undefined;
+    if (carried) {
+      try {
+        await recordComputeVolumeProviderSeen(row.resource_id, carried);
+      } catch (recordErr) {
+        throw new ProviderSightingUnrecordedError(
+          `a carried provider sighting couldn't be recorded yet (retried): ${recordErr}`,
+          carried,
+        );
+      }
+    }
     await handleComputeWork(row);
     const finished = await finishComputeWork({
       id: row.id,
@@ -5446,16 +5493,16 @@ export async function processComputeWorkWithLease(
             at: new Date().toISOString(),
           });
         } catch (recordErr) {
-          // (never final on an unrecorded report: retried, the volume left
-          //  as it is, so it can't become settleable)
+          // (never final on an unrecorded report: retried with the sighting
+          //  carried, the volume left as it is, so it can't become
+          //  settleable)
           logger.warn("couldn't record the provider's report of a volume", {
             volume_id: row.resource_id,
             err: `${recordErr}`,
           });
-          err = new RetryableComputeWorkError(
+          err = new ProviderSightingUnrecordedError(
             `the provider reported this volume, but that couldn't be recorded yet (retried): ${err}`,
-            new Date(Date.now() + 60_000),
-            null,
+            { ...observed, at: new Date().toISOString() },
           );
           error = `${(err as Error).message}`.slice(0, 4000);
         }
@@ -5521,6 +5568,32 @@ export async function processComputeWorkWithLease(
           pending_attempts: next.attempts,
           ...(volume ? {} : { [PROVIDER_PENDING_KEY]: marker }),
         };
+      }
+    }
+    // (a sighting not yet recorded: carried in the retry's payload, in the
+    //  same write that schedules it, with backoff; an operator is told if it
+    //  keeps failing)
+    if (err instanceof ProviderSightingUnrecordedError) {
+      const attempts = Number(row.payload?.seen_record_attempts) || 0;
+      retrying = true;
+      retryAt = new Date(
+        Date.now() +
+          Math.min(
+            PENDING_RETRY_MAX_MS,
+            PENDING_RETRY_FIRST_MS * 2 ** attempts,
+          ),
+      );
+      retryPayload = {
+        ...(retryPayload ?? {}),
+        [PROVIDER_SEEN_UNRECORDED_KEY]: err.seen,
+        seen_record_attempts: attempts + 1,
+      };
+      if (attempts + 1 >= SIGHTING_RECORD_ALERT_ATTEMPTS) {
+        void adminAlert({
+          subject: `A provider's sighting of compute volume ${row.resource_id} can't be recorded`,
+          body: `Attempt ${attempts + 1} to record a provider's sighting of volume ${row.resource_id} failed: ${error}. The work keeps retrying (the volume is never marked failed or settled meanwhile). Check the database.`,
+          dedupMinutes: 60,
+        });
       }
     }
     if (retrying && err instanceof RetryableComputeWorkError && retryAt) {

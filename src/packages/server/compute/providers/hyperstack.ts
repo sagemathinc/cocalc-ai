@@ -338,7 +338,11 @@ export function hyperstackVolumeObservation(volume: VolumeDetails) {
     name: volume.name,
     size_gb: Number(volume.size),
     status: volume.status,
-    users: ((volume as any).attachments ?? [])
+    // (tolerant of a malformed reply: no list of attachments, none known)
+    users: (Array.isArray((volume as any).attachments)
+      ? (volume as any).attachments
+      : []
+    )
       .map((a: any) => `${a?.instance_id ?? ""}`)
       .filter(Boolean),
   };
@@ -510,22 +514,30 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
         // (the attempt is recorded inside, immediately before the create
         //  request: after the cloud layer's own lookup, which can still adopt
         //  or find it pending, and the environment's setup)
-        return hyperstackVolumeObservation(
-          await hyperstackCloud.createVolume(
-            { name: spec.name, size_gb: spec.size_gb, region: volume.region },
-            creds,
-            {
-              beforeCreate,
-              onSeen:
-                onSeen &&
-                (async (seen) =>
-                  await onSeen({
-                    ...seen,
-                    id: seen.id == null ? undefined : `${seen.id}`,
-                  })),
-            },
-          ),
+        const created = await hyperstackCloud.createVolume(
+          { name: spec.name, size_gb: spec.size_gb, region: volume.region },
+          creds,
+          {
+            beforeCreate,
+            onSeen:
+              onSeen &&
+              (async (seen) =>
+                await onSeen({
+                  ...seen,
+                  id: seen.id == null ? undefined : `${seen.id}`,
+                })),
+          },
         );
+        // (the create's response, recorded as it is before anything reads
+        //  it further)
+        await onSeen?.({
+          state: `${(created as any)?.status ?? "created"}`,
+          ...((created as any)?.id != null
+            ? { id: `${(created as any).id}` }
+            : {}),
+          name: `${(created as any)?.name ?? spec.name}`,
+        });
+        return hyperstackVolumeObservation(created);
       }),
     inspect: async (volume, creds, onSeen) =>
       await pendingIsRetryable(async () => {
