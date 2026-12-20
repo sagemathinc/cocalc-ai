@@ -871,9 +871,22 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
     return;
   }
   // (the purchase replaced ends, and the new one starts, at the change; never
-  //  before the open purchase began, so no time is charged twice)
+  //  before the open purchase began, nor before any earlier purchase for
+  //  this resource ended, so no time is charged twice, whatever start the
+  //  caller passed)
   if (newest?.period_start && new Date(newest.period_start) > periodStart) {
     periodStart = new Date(newest.period_start);
+  }
+  const {
+    rows: [ended],
+  } = await client.query<{ last_end: Date | null }>(
+    `SELECT MAX(period_end) AS last_end FROM purchases
+      WHERE account_id=$1 AND service='dedicated-host' AND tag=$2
+        AND period_end IS NOT NULL`,
+    [account_id, purchaseTag(host_id)],
+  );
+  if (ended?.last_end && new Date(ended.last_end) > periodStart) {
+    periodStart = new Date(ended.last_end);
   }
   await closeDedicatedHostPurchaseSessionUnlocked({
     account_id,

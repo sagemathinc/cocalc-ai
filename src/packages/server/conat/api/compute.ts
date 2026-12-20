@@ -123,14 +123,15 @@ import {
 } from "@cocalc/server/compute/config";
 import {
   appendComputeVolumeEvent,
+  beginComputeVolumeFundingTransition,
   insertComputeVolume,
   listOwnedComputeVolumes,
   listProjectComputeVolumes,
   resolveProjectComputeVolume,
   resolveOwnedComputeVolume,
+  setComputeVolumeBillingRate,
   updateComputeVolume,
 } from "@cocalc/server/compute/volume-db";
-import { billingWithVolumeRate } from "@cocalc/server/compute/volume-billing-terms";
 import {
   effectiveComputeVolumeSizeGb,
   validComputeVolumeSizeIncrement,
@@ -1810,17 +1811,15 @@ async function resizeVolumeLocal(opts: {
     metadata: {
       ...volume.metadata,
       billing: {
-        // (a new rate or snapshot takes effect now: rate_since)
-        ...billingWithVolumeRate(
-          volume.metadata?.billing,
-          volumeRate,
-          new Date(),
-        ),
+        ...volume.metadata?.billing,
         funding_mode: volume.funding_mode,
         pending_funding_mode: fundingChanging ? fundingMode : null,
       },
     },
   }))!;
+  // (the rate, on the stored row: a new rate or snapshot takes effect now,
+  //  rate_since; the same one changes nothing)
+  const repriced = await setComputeVolumeBillingRate(volume.id, volumeRate);
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,
@@ -1841,7 +1840,9 @@ async function resizeVolumeLocal(opts: {
       payload: { funding_mode: fundingMode },
     });
   }
-  if (sizeGb > volume.size_gb) {
+  // (growth, or a new rate at the same size: the resize work reconciles the
+  //  billing either way)
+  if (sizeGb > volume.size_gb || repriced?.changed) {
     await enqueueComputeWork({
       resource_kind: "volume",
       resource_id: volume.id,
@@ -1849,7 +1850,7 @@ async function resizeVolumeLocal(opts: {
       idempotency_key: opts.idempotency_key,
     });
   }
-  return publicVolume(next);
+  return publicVolume(repriced?.volume ?? next);
 }
 
 async function setVolumeFundingModeLocal(opts: {
@@ -1900,16 +1901,15 @@ async function setVolumeFundingModeLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = (await updateComputeVolume(volume.id, {
-    billing_state: "transitioning",
-    metadata: {
-      ...volume.metadata,
-      billing: {
-        ...volume.metadata?.billing,
-        pending_funding_mode: fundingMode,
-      },
-    },
-  }))!;
+  // (a deleted volume's funding isn't switched: refused before any write)
+  if (volume.deleted_at || volume.desired_state === "deleted")
+    throw new Error("the volume is deleted or being deleted");
+  // (and again in the write: a delete may have begun during authorization)
+  const next = await beginComputeVolumeFundingTransition(
+    volume.id,
+    fundingMode,
+  );
+  if (!next) throw new Error("the volume is deleted or being deleted");
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,

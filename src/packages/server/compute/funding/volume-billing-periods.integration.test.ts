@@ -5,27 +5,54 @@
 
 // A volume's account purchases cover each moment once: when its terms change
 // (a funding switch, a new rate or pricing snapshot), the open purchase ends
-// and the next begins at the change, never at ready_at, kept across retries.
-// Real worker, spend and purchases on PGlite; only the provider is mocked.
+// and the next begins at the change, never at ready_at, kept across retries
+// and across stale snapshot writes. Real resize API, worker, spend and
+// purchases on PGlite; only the provider, the price quote, the fresh-auth
+// check and owner routing are mocked.
 
 import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { before, after } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { handleComputeWork } from "../worker";
-import { getComputeVolumeById } from "../volume-db";
-import { billingWithVolumeRate } from "../volume-billing-terms";
+import {
+  getComputeVolumeById,
+  setComputeVolumeBillingRate,
+  updateComputeVolume,
+} from "../volume-db";
 import { resizeProviderComputeVolume } from "../provider";
+import { resizeVolume } from "@cocalc/server/conat/api/compute";
+import { estimateDedicatedHostRate } from "@cocalc/server/project-host/spend";
 
-jest.mock("@cocalc/server/project-host/admission", () =>
-  require("./__tests__/policy-source").mockPolicySource(),
-);
+jest.mock("@cocalc/server/project-host/admission", () => ({
+  ...require("./__tests__/policy-source").mockPolicySource(),
+  // (the owner may resize: admission isn't what is tested here)
+  assertDedicatedHostAdmissionForAccount: async () => undefined,
+}));
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({}),
 }));
 jest.mock("@cocalc/server/bay-directory", () => ({
   resolveAccountHomeBay: async () => ({
     home_bay_id: require("@cocalc/server/bay-config").getConfiguredBayId(),
+  }),
+}));
+jest.mock("@cocalc/server/project-host/spend", () => ({
+  ...jest.requireActual("@cocalc/server/project-host/spend"),
+  estimateDedicatedHostRate: jest.fn(),
+}));
+jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
+  ...jest.requireActual("@cocalc/server/compute/owner-resource-mutation"),
+  routeComputeOwnerMutation: async () => undefined,
+  requireComputeOwnerFreshAuth: async () => undefined,
+}));
+jest.mock("../config", () => ({
+  ...jest.requireActual("../config"),
+  getComputeVmConfig: async () => ({
+    environment: "development",
+    mode: "enabled",
+    max_volume_gb: 1024,
+    max_volumes_per_account: 10,
   }),
 }));
 jest.mock("../provider", () => ({
@@ -95,19 +122,48 @@ const reconcile = (id: string, funding_mode: string) =>
   work(id, "funding_transition", { funding_mode });
 const switchTo = reconcile;
 
-/** What the resize API writes: the new rate, taking effect at `at`. */
-async function newRate(id: string, r: Record<string, any>, at = new Date()) {
-  const v = (await getComputeVolumeById(id))!;
+/** A resize through the real API at the quoted rate, then its queued work
+ * run (as the worker would). */
+async function resize(
+  id: string,
+  owner: string,
+  size_gb: number,
+  r: Record<string, any>,
+) {
+  (estimateDedicatedHostRate as jest.Mock).mockResolvedValueOnce(r);
+  await resizeVolume({
+    account_id: owner,
+    id_or_name: id,
+    size_gb,
+    idempotency_key: randomUUID(),
+  } as any);
+  return await runQueued(id);
+}
+
+/** Runs the volume's queued work, in order; returns how many ran. */
+async function runQueued(id: string) {
+  const { rows } = await getPool().query(
+    `DELETE FROM compute_resource_work WHERE resource_id=$1 AND state='queued'
+     RETURNING action, payload`,
+    [id],
+  );
+  for (const w of rows) await work(id, w.action, w.payload ?? {});
+  return rows.map((w) => w.action);
+}
+
+/** A rate change that took effect `hoursAgo` hours ago (as the API's write,
+ * moved back in time). */
+async function rateChangedAgo(
+  id: string,
+  r: Record<string, any>,
+  hoursAgo: number,
+) {
+  await setComputeVolumeBillingRate(id, r);
   await getPool().query(
-    "UPDATE compute_volumes SET desired_size_gb=$2, metadata=$3 WHERE id=$1",
-    [
-      id,
-      v.size_gb + 10,
-      JSON.stringify({
-        ...v.metadata,
-        billing: billingWithVolumeRate(v.metadata?.billing, r, at),
-      }),
-    ],
+    `UPDATE compute_volumes SET size_gb=size_gb+10, desired_size_gb=size_gb+10,
+       metadata=jsonb_set(metadata,'{billing,rate_since}',to_jsonb((NOW() - make_interval(hours => $2))::timestamptz))
+     WHERE id=$1`,
+    [id, hoursAgo],
   );
 }
 
@@ -140,12 +196,13 @@ const near = (seconds: number, expected: number, slack = 30) => {
   expect(seconds).toBeLessThan(expected + slack);
 };
 
-describe("a rate change re-rates only from the change", () => {
+describe("a rate change re-rates only from the change (through the resize API)", () => {
   it("resize up (0.36/h to 0.72/h after 4 h): 1.44 for the first 4 h, the new rate from the change", async () => {
-    const { id } = await volume("account-prepaid");
+    const { id, owner } = await volume("account-prepaid");
     await reconcile(id, "account-prepaid");
-    await newRate(id, rate("0.72"));
-    await work(id, "resize_volume");
+    expect(await resize(id, owner, 20, rate("0.72"))).toEqual([
+      "resize_volume",
+    ]);
     const rows = await purchases(id);
     expect(rows).toHaveLength(2);
     near(rows[0].start_ago, 4 * 3600);
@@ -156,11 +213,12 @@ describe("a rate change re-rates only from the change", () => {
     expectNoOverlap(rows);
   });
 
-  it("a lower rate (0.36/h to 0.18/h): the 4 h already used stay at 0.36", async () => {
-    const { id } = await volume("account-prepaid");
+  it("the same size at a new rate (a fresh 0.18/h quote): billing work is queued, and the new rate applies from the change", async () => {
+    const { id, owner } = await volume("account-prepaid");
     await reconcile(id, "account-prepaid");
-    await newRate(id, rate("0.18"));
-    await work(id, "resize_volume");
+    expect(await resize(id, owner, 10, rate("0.18"))).toEqual([
+      "resize_volume",
+    ]);
     const rows = await purchases(id);
     expect(rows).toHaveLength(2);
     expect(rows[0].cost).toBeCloseTo(1.44, 2);
@@ -169,11 +227,22 @@ describe("a rate change re-rates only from the change", () => {
     expectNoOverlap(rows);
   });
 
-  it("a new pricing snapshot at the same rate: the open purchase is closed at the change, not zeroed", async () => {
-    const { id } = await volume("account-prepaid");
+  it("the same size, rate and snapshot again: nothing changes and nothing is queued", async () => {
+    const { id, owner } = await volume("account-prepaid");
     await reconcile(id, "account-prepaid");
-    await newRate(id, rate("0.36", 2));
-    await work(id, "resize_volume");
+    const before = (await getComputeVolumeById(id))!.metadata.billing;
+    // (the same rate written with more decimals is still the same rate)
+    expect(await resize(id, owner, 10, rate("0.360000"))).toEqual([]);
+    expect((await getComputeVolumeById(id))!.metadata.billing.rate_since).toBe(
+      before.rate_since,
+    );
+    expect(await purchases(id)).toHaveLength(1);
+  });
+
+  it("a new pricing snapshot at the same rate: the open purchase is closed at the change, not zeroed", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    await resize(id, owner, 10, rate("0.36", 2));
     const rows = await purchases(id);
     expect(rows).toHaveLength(2);
     near(rows[0].end_ago, 0);
@@ -182,13 +251,12 @@ describe("a rate change re-rates only from the change", () => {
     expectNoOverlap(rows);
   });
 
-  it("repeated changes (at 2 h ago, then now): each purchase covers only its own span", async () => {
-    const { id } = await volume("account-prepaid");
+  it("repeated changes (2 h ago, then now): each purchase covers only its own span", async () => {
+    const { id, owner } = await volume("account-prepaid");
     await reconcile(id, "account-prepaid");
-    await newRate(id, rate("0.72"), new Date(Date.now() - 2 * HOUR));
+    await rateChangedAgo(id, rate("0.72"), 2);
     await work(id, "resize_volume");
-    await newRate(id, rate("1.08"));
-    await work(id, "resize_volume");
+    await resize(id, owner, 30, rate("1.08"));
     const rows = await purchases(id);
     expect(rows).toHaveLength(3);
     // 2 h at 0.36, then 2 h at 0.72, then 1.08 from now
@@ -207,13 +275,12 @@ describe("a rate change re-rates only from the change", () => {
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1),
     );
     // ready 1 h before this month began
-    const { id } = await volume(
+    const { id, owner } = await volume(
       "account-postpaid",
       new Date(monthStart.valueOf() - HOUR),
     );
     await reconcile(id, "account-postpaid");
-    await newRate(id, rate("0.72"));
-    await work(id, "resize_volume");
+    await resize(id, owner, 20, rate("0.72"));
     const rows = await purchases(id);
     const hoursSinceReady = (now.valueOf() - monthStart.valueOf()) / HOUR + 1;
     // (all at 0.36 up to the change; a segment per calendar month)
@@ -225,6 +292,62 @@ describe("a rate change re-rates only from the change", () => {
     expect(last).toMatchObject({ rate: 0.72, cost: null });
     near(last.start_ago, 0);
     expectNoOverlap(rows);
+  });
+
+  it("a resize the provider confirmed whose billing failed: its retry reconciles the new rate", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    // (the provider grew it, then billing failed: the size is recorded, the
+    //  purchase is still the old one)
+    (estimateDedicatedHostRate as jest.Mock).mockResolvedValueOnce(
+      rate("0.72"),
+    );
+    await resizeVolume({
+      account_id: owner,
+      id_or_name: id,
+      size_gb: 20,
+      idempotency_key: randomUUID(),
+    } as any);
+    await getPool().query(
+      "UPDATE compute_volumes SET size_gb=20, effective_size_gb=20 WHERE id=$1",
+      [id],
+    );
+    expect(await purchases(id)).toHaveLength(1);
+    // (the retried work: the size is already as asked)
+    await runQueued(id);
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(2);
+    expect(rows[0].cost).toBeCloseTo(1.44, 2);
+    expect(rows[1]).toMatchObject({ rate: 0.72, cost: null });
+    expectNoOverlap(rows);
+  });
+
+  it("a stale snapshot write after the rate change keeps the new rate and its start", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    const stale = (await getComputeVolumeById(id))!;
+    (estimateDedicatedHostRate as jest.Mock).mockResolvedValueOnce(
+      rate("0.72"),
+    );
+    await resizeVolume({
+      account_id: owner,
+      id_or_name: id,
+      size_gb: 20,
+      idempotency_key: randomUUID(),
+    } as any);
+    const since = (await getComputeVolumeById(id))!.metadata.billing.rate_since;
+    expect(since).toBeTruthy();
+    // (another writer's older snapshot of the metadata, written back)
+    await updateComputeVolume(id, { metadata: stale.metadata });
+    const after = (await getComputeVolumeById(id))!.metadata.billing;
+    expect(after.rate_since).toBe(since);
+    expect(after.rate.hourly_cost_usd).toBe("0.72");
+    await runQueued(id);
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(2);
+    expect(rows[0].cost).toBeCloseTo(1.44, 2);
+    expect(rows[1]).toMatchObject({ rate: 0.72 });
+    near(rows[1].start_ago, 0);
   });
 });
 
@@ -257,7 +380,7 @@ describe("a funding switch starts the new funding's purchase at the switch", () 
     expectNoOverlap(rows);
   });
 
-  it("prepaid to postpaid: the two purchases don't overlap", async () => {
+  it("prepaid to postpaid: the old purchase ends exactly where the new one starts", async () => {
     const { id } = await volume("account-prepaid");
     await reconcile(id, "account-prepaid");
     await switchTo(id, "account-postpaid");
@@ -266,18 +389,26 @@ describe("a funding switch starts the new funding's purchase at the switch", () 
     expect(rows[0]).toMatchObject({ lane: "prepaid" });
     expect(rows[0].cost).toBeCloseTo(1.44, 2);
     expect(rows[1]).toMatchObject({ lane: "credit", cost: null });
-    near(rows[1].start_ago, 0);
-    expectNoOverlap(rows);
+    // (one switch time: no gap, no overlap)
+    expect(rows[1].start_ago).toBeCloseTo(rows[0].end_ago, 3);
   });
+
+  // (the new funding's purchase can't be opened yet: no pricing snapshot)
+  const breakSnapshot = (id: string) =>
+    getPool().query(
+      "UPDATE compute_volumes SET metadata=metadata #- '{billing,rate,pricing_snapshot}' WHERE id=$1",
+      [id],
+    );
+  const restoreSnapshot = (id: string) =>
+    getPool().query(
+      "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,rate,pricing_snapshot}',$2::jsonb) WHERE id=$1",
+      [id, JSON.stringify(snapshot(1))],
+    );
 
   it("a switch whose purchase fails to open, retried later: it starts at the original switch time", async () => {
     const { id } = await volume("site-funded");
     await reconcile(id, "site-funded");
-    // (the new funding's purchase can't be opened yet: no pricing snapshot)
-    await getPool().query(
-      "UPDATE compute_volumes SET metadata=metadata #- '{billing,rate,pricing_snapshot}' WHERE id=$1",
-      [id],
-    );
+    await breakSnapshot(id);
     await expect(switchTo(id, "account-prepaid")).rejects.toThrow(
       "no pricing snapshot",
     );
@@ -285,18 +416,63 @@ describe("a funding switch starts the new funding's purchase at the switch", () 
       (await getComputeVolumeById(id))!.metadata.billing.funding_since,
     );
     expect(Number.isFinite(switchedAt)).toBe(true);
-    // (an hour later in effect: the switch is backdated an hour, then the
+    // (an hour later in effect: the switch is moved back an hour, then the
     //  snapshot is back and the same work is retried)
     const earlier = new Date(switchedAt - HOUR).toISOString();
     await getPool().query(
-      `UPDATE compute_volumes SET metadata=jsonb_set(jsonb_set(metadata,'{billing,funding_since}',to_jsonb($2::text)),
-         '{billing,rate,pricing_snapshot}',$3::jsonb) WHERE id=$1`,
-      [id, earlier, JSON.stringify(snapshot(1))],
+      `UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,funding_since}',to_jsonb($2::text)) WHERE id=$1`,
+      [id, earlier],
     );
+    await restoreSnapshot(id);
     await switchTo(id, "account-prepaid");
     const rows = await purchases(id);
     expect(rows).toHaveLength(1);
     // (from the switch, an hour ago: not from ready_at, 4 h ago, nor now)
     near(rows[0].start_ago, 3600);
+  });
+
+  it("a stale snapshot write between the switch and its retry keeps the switch time", async () => {
+    const { id } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    const stale = (await getComputeVolumeById(id))!;
+    await breakSnapshot(id);
+    await expect(switchTo(id, "account-postpaid")).rejects.toThrow(
+      "no pricing snapshot",
+    );
+    const since = (await getComputeVolumeById(id))!.metadata.billing
+      .funding_since;
+    expect(since).toBeTruthy();
+    // (an older snapshot written back, e.g. by a sweep that read it before)
+    await updateComputeVolume(id, { metadata: stale.metadata });
+    expect(
+      (await getComputeVolumeById(id))!.metadata.billing.funding_since,
+    ).toBe(since);
+    await restoreSnapshot(id);
+    await switchTo(id, "account-postpaid");
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(2);
+    expect(rows[0].cost).toBeCloseTo(1.44, 2);
+    near(rows[1].start_ago, 0);
+    expectNoOverlap(rows);
+  });
+
+  it("even with the switch time lost, a new purchase never starts before the last one ended", async () => {
+    const { id } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    await breakSnapshot(id);
+    await expect(switchTo(id, "account-postpaid")).rejects.toThrow(
+      "no pricing snapshot",
+    );
+    // (lost by some other means)
+    await getPool().query(
+      "UPDATE compute_volumes SET metadata=metadata #- '{billing,funding_since}' WHERE id=$1",
+      [id],
+    );
+    await restoreSnapshot(id);
+    await switchTo(id, "account-postpaid");
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(2);
+    expect(rows[0].cost).toBeCloseTo(1.44, 2);
+    expectNoOverlap(rows);
   });
 });

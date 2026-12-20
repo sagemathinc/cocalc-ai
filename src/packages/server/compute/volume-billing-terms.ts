@@ -13,30 +13,6 @@
 // new terms for time already charged (or paid by the site) under the old.
 
 import type { ComputeVolumeRow } from "./types";
-import { isDeepStrictEqual } from "node:util";
-
-type Billing = Record<string, any> | undefined;
-
-/** The billing metadata with a new rate: rate_since is the time of the
- * change, or kept as it was when neither the rate nor its pricing snapshot
- * changed. */
-export function billingWithVolumeRate(
-  billing: Billing,
-  rate: Record<string, any>,
-  now: Date,
-): Record<string, any> {
-  const unchanged =
-    `${billing?.rate?.hourly_cost_usd ?? ""}` === `${rate?.hourly_cost_usd}` &&
-    isDeepStrictEqual(
-      billing?.rate?.pricing_snapshot ?? null,
-      rate?.pricing_snapshot ?? null,
-    );
-  return {
-    ...(billing ?? {}),
-    rate,
-    rate_since: unchanged ? (billing?.rate_since ?? null) : now.toISOString(),
-  };
-}
 
 /** Where a purchase for the volume's current terms starts: the latest of
  * ready_at, the last rate change and the last funding switch. */

@@ -239,10 +239,25 @@ export async function updateComputeVolume(
   const values = entries.map(([, value]) => value);
   // Provider observations must not overwrite a concurrently renewed funding
   // binding or metering checkpoint carried in an older metadata snapshot.
+  // Nor the volume's billing terms: its rate (with its pricing snapshot) and
+  // when its rate and funding took effect (rate_since, funding_since). Those
+  // are written only by setComputeVolumeBillingRate and
+  // recordComputeVolumeFundingSwitch, on the stored row; any snapshot write
+  // keeps the row's values.
+  const terms = (i: number) =>
+    `CASE WHEN COALESCE(metadata->'billing','{}'::jsonb) ?| array['rate','rate_since','funding_since']
+       THEN jsonb_set(COALESCE($${i}::jsonb,'{}'::jsonb),'{billing}',
+         (COALESCE($${i}::jsonb->'billing','{}'::jsonb) - 'rate' - 'rate_since' - 'funding_since')
+         || jsonb_strip_nulls(jsonb_build_object(
+              'rate', metadata#>'{billing,rate}',
+              'rate_since', metadata#>'{billing,rate_since}',
+              'funding_since', metadata#>'{billing,funding_since}')),
+         true)
+       ELSE $${i}::jsonb END`;
   const assignments = entries.map(([key], index) =>
     key === "metadata"
       ? `metadata=CASE WHEN metadata#>'{billing,course_funding}' IS NOT NULL
-        THEN jsonb_set($${index + 2}::jsonb,'{billing,course_funding}',metadata#>'{billing,course_funding}') ELSE $${index + 2}::jsonb END`
+        THEN jsonb_set(${terms(index + 2)},'{billing,course_funding}',metadata#>'{billing,course_funding}') ELSE ${terms(index + 2)} END`
       : key === "ready_at"
         ? `ready_at=COALESCE(ready_at,$${index + 2})`
         : `${key}=$${index + 2}`,
@@ -254,6 +269,104 @@ export async function updateComputeVolume(
     [id, ...values, ...lease.values],
   );
   return requireFencedResourceUpdate(rows[0]);
+}
+
+/** A volume's rate (with its pricing snapshot), written on the stored row:
+ * rate_since moves to now only when the rate or the snapshot differs from the
+ * stored one (compared as numbers and as JSON), so a repeated request
+ * changes nothing. Returns the row and whether the terms changed. */
+export async function setComputeVolumeBillingRate(
+  id: string,
+  rate: Record<string, any>,
+): Promise<{ volume: ComputeVolumeRow; changed: boolean } | undefined> {
+  const { rows } = await pool().query(
+    `WITH old AS (
+       SELECT id,
+              NOT (NULLIF(metadata#>>'{billing,rate,hourly_cost_usd}','')::numeric
+                     IS NOT DISTINCT FROM NULLIF($2::jsonb->>'hourly_cost_usd','')::numeric
+                   AND metadata#>'{billing,rate,pricing_snapshot}'
+                     IS NOT DISTINCT FROM $2::jsonb->'pricing_snapshot') AS changed
+         FROM compute_volumes WHERE id=$1 FOR UPDATE)
+     UPDATE compute_volumes v
+        SET metadata=COALESCE(v.metadata,'{}'::jsonb) || jsonb_build_object('billing',
+              COALESCE(v.metadata->'billing','{}'::jsonb)
+              || jsonb_build_object('rate',$2::jsonb)
+              || CASE WHEN old.changed
+                   THEN jsonb_build_object('rate_since',to_jsonb(clock_timestamp()))
+                   ELSE '{}'::jsonb END),
+            updated_at=NOW()
+       FROM old WHERE v.id=old.id
+     RETURNING v.*, old.changed AS terms_changed`,
+    [id, JSON.stringify(rate)],
+  );
+  if (!rows[0]) return undefined;
+  const { terms_changed, ...volume } = rows[0];
+  return { volume: volume as ComputeVolumeRow, changed: !!terms_changed };
+}
+
+/** A funding switch, on the stored row: the funding mode, the time it took
+ * effect (funding_since: the new funding's purchase starts then, on this
+ * run or any retry), and the pending switch cleared. No other metadata is
+ * written. Fenced by the work lease. */
+export async function recordComputeVolumeFundingSwitch(
+  id: string,
+  funding_mode: ComputeVolumeRow["funding_mode"],
+  at: Date,
+): Promise<ComputeVolumeRow> {
+  const lease = computeWorkLeaseSql(4);
+  const { rows } = await pool().query<ComputeVolumeRow>(
+    `${lease.cte} UPDATE compute_volumes
+        SET funding_mode=$2, billing_state='transitioning', billing_updated_at=$3::timestamptz,
+            metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('billing',
+              COALESCE(metadata->'billing','{}'::jsonb) || jsonb_build_object(
+                'funding_mode',$2::text,
+                'pending_funding_mode',NULL,
+                'funding_since',to_jsonb($3::timestamptz))),
+            updated_at=NOW()
+      WHERE id=$1${lease.clause} RETURNING *`,
+    [id, funding_mode, at, ...lease.values],
+  );
+  return requireFencedResourceUpdate(rows[0])!;
+}
+
+/** A volume's billing enforcement state, patched on the current row: no
+ * other metadata is rewritten (the provider's record, a pending state). */
+export async function setComputeVolumeBillingEnforcement(
+  id: string,
+  enforcement: Record<string, any>,
+): Promise<void> {
+  await pool().query(
+    `UPDATE compute_volumes
+        SET metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('billing',
+              COALESCE(metadata->'billing','{}'::jsonb) || jsonb_build_object('enforcement',$2::jsonb)),
+            updated_at=NOW()
+      WHERE id=$1`,
+    [id, JSON.stringify(enforcement)],
+  );
+}
+
+/** Marks a funding switch as pending, only on a live volume: not deleted and
+ * not being deleted, checked in the write itself (a delete can begin while
+ * the request is being authorized). Returns undefined when the volume is
+ * deleted or being deleted, and nothing is written. */
+export async function beginComputeVolumeFundingTransition(
+  id: string,
+  pending_funding_mode: string,
+): Promise<ComputeVolumeRow | undefined> {
+  const { rows } = await pool().query<ComputeVolumeRow>(
+    `UPDATE compute_volumes
+     SET billing_state='transitioning',
+         metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object(
+           'billing',
+           COALESCE(metadata->'billing','{}'::jsonb)
+             || jsonb_build_object('pending_funding_mode',$2::text)),
+         updated_at=NOW()
+     WHERE id=$1 AND deleted_at IS NULL
+       AND desired_state IS DISTINCT FROM 'deleted'
+     RETURNING *`,
+    [id, pending_funding_mode],
+  );
+  return rows[0];
 }
 
 export async function detachComputeVolumeFromVm(vmId: string) {

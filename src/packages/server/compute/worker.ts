@@ -157,6 +157,8 @@ import {
   enqueueComputeVolumeReconciliation,
   getComputeVolumeById,
   listComputeVolumesForInventory,
+  recordComputeVolumeFundingSwitch,
+  setComputeVolumeBillingEnforcement,
   updateComputeVolume,
 } from "./volume-db";
 import { volumeBillingTermsStart } from "./volume-billing-terms";
@@ -448,14 +450,19 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
   });
 }
 
-async function closeVolumeBilling(volume: ComputeVolumeRow) {
+async function closeVolumeBilling(
+  volume: ComputeVolumeRow,
+  // (when it ends: now, or a funding switch's time)
+  at: Date = new Date(),
+) {
   if (hasCourseVolumeFunding(volume)) return await meterCourseVolume(volume);
   if (volume.funding_mode === "site-funded") {
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: volume.owner_account_id,
       host_id: volume.id,
+      ended_at: at,
     });
-    const endedAt = await recordSiteFundedVolumeInterval(volume);
+    const endedAt = await recordSiteFundedVolumeInterval(volume, at);
     await updateComputeVolume(volume.id, {
       billing_state: "closed",
       billing_updated_at: endedAt,
@@ -465,17 +472,18 @@ async function closeVolumeBilling(volume: ComputeVolumeRow) {
   await closeDedicatedHostPurchaseSessionForAccount({
     account_id: volume.owner_account_id,
     host_id: volume.id,
+    ended_at: at,
   });
   await updateComputeVolume(volume.id, {
     billing_state: "closed",
-    billing_updated_at: new Date(),
+    billing_updated_at: at,
   });
 }
 
 async function recordSiteFundedVolumeInterval(
   volume: ComputeVolumeRow,
+  endedAt: Date = new Date(),
 ): Promise<Date> {
-  const endedAt = new Date();
   const startedAt = volume.billing_updated_at ?? endedAt;
   const rate = volume.metadata?.billing?.rate;
   const seconds = Math.max(0, (endedAt.valueOf() - startedAt.valueOf()) / 1000);
@@ -553,28 +561,16 @@ async function transitionVolumeFunding(
     );
   const target = requireFundingTransitionTarget(targetValue);
   if (volume.funding_mode !== target) {
-    if (volume.funding_mode === "site-funded") {
-      await reconcileVolumeBilling(volume);
-    } else {
-      await closeVolumeBilling(volume);
-    }
-    // (the switch time, kept on the row: the new funding's purchase starts
-    //  then, on this run or any retry)
+    // (one switch time: the old funding ends and the new one starts then,
+    //  kept on the row so a retry of the new funding's purchase starts then
+    //  too)
     const switchedAt = new Date();
-    volume = (await updateComputeVolume(volume.id, {
-      funding_mode: target,
-      billing_state: "transitioning",
-      billing_updated_at: switchedAt,
-      metadata: {
-        ...volume.metadata,
-        billing: {
-          ...volume.metadata?.billing,
-          funding_mode: target,
-          pending_funding_mode: null,
-          funding_since: switchedAt.toISOString(),
-        },
-      },
-    }))!;
+    await closeVolumeBilling(volume, switchedAt);
+    volume = await recordComputeVolumeFundingSwitch(
+      volume.id,
+      target,
+      switchedAt,
+    );
   }
   await reconcileVolumeBilling(volume);
 }
@@ -819,17 +815,11 @@ async function enforceComputeVolumeFunding() {
     const previous = volume.metadata?.billing?.enforcement;
     if (laneAllowed) {
       if (previous?.state === "unfunded") {
-        await updateComputeVolume(volume.id, {
-          metadata: {
-            ...volume.metadata,
-            billing: {
-              ...volume.metadata.billing,
-              enforcement: {
-                state: "ok",
-                recovered_at: new Date().toISOString(),
-              },
-            },
-          },
+        // (only the enforcement state, on the current row: an older
+        //  snapshot of the rest is never written back)
+        await setComputeVolumeBillingEnforcement(volume.id, {
+          state: "ok",
+          recovered_at: new Date().toISOString(),
         });
       }
       continue;
@@ -858,12 +848,7 @@ async function enforceComputeVolumeFunding() {
       delete_after: deleteAfter.toISOString(),
       estimated_exposure_usd: exposureUsd.toFixed(6),
     };
-    await updateComputeVolume(volume.id, {
-      metadata: {
-        ...volume.metadata,
-        billing: { ...volume.metadata.billing, enforcement },
-      },
-    });
+    await setComputeVolumeBillingEnforcement(volume.id, enforcement);
     void adminAlert({
       subject: `Managed compute volume is unfunded: ${volume.name}`,
       body: `Volume ${volume.id} (${volume.size_gb} GB, account ${volume.owner_account_id}, project ${volume.project_id}) is unfunded. Estimated storage is $${(hourlyCost * 730).toFixed(2)}/month; current unfunded exposure is $${exposureUsd.toFixed(2)}. Automatic deletion is scheduled by ${deleteAfter.toISOString()} or at $${config.unfunded_volume_max_exposure_usd.toFixed(2)} exposure. Attachment state: ${volume.attachment_state}.`,
@@ -2742,7 +2727,14 @@ async function resizeVolume(volume: ComputeVolumeRow) {
   if (volume.desired_size_gb < volume.size_gb) {
     throw new Error("compute volumes cannot be shrunk");
   }
-  if (volume.desired_size_gb === volume.size_gb) return;
+  if (volume.desired_size_gb === volume.size_gb) {
+    // (nothing to grow: a repricing at the same size, or a retry after the
+    //  provider confirmed the size but billing wasn't reconciled; billing
+    //  only for a volume that exists)
+    if (volume.ready_at && !volume.deleted_at)
+      await reconcileVolumeBilling(volume);
+    return;
+  }
   await updateComputeVolume(volume.id, { state: "resizing", error: null });
   await resizeProviderComputeVolume(volume);
   await renewCurrentComputeWorkLease();
