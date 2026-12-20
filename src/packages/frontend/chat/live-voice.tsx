@@ -604,7 +604,7 @@ export function ChatLiveVoice({
       >
         {fundingPreference === "site"
           ? "Use my OpenAI key"
-          : "Use included AI instead"}
+          : "Use included live voice instead"}
       </Button>
     ) : null;
   const included = capabilities.funding_source === "site";
@@ -669,9 +669,9 @@ export function ChatLiveVoice({
           </div>
         ) : confirming ? (
           <div className="cocalc-live-voice-detail">
-            Uses {included ? "included AI" : "your OpenAI key"}. CoCalc asks the
-            voice service to stop after two minutes. Agent work may use a
-            separate payment source and continue after you hang up.
+            Uses {included ? "included live voice" : "your OpenAI key"}. CoCalc
+            asks the voice service to stop after two minutes. Agent work may use
+            a separate payment source and continue after you hang up.
           </div>
         ) : !capabilities.enabled ? (
           <div className="cocalc-live-voice-detail">
@@ -701,7 +701,7 @@ export function ChatLiveVoice({
       {included && !!capabilities.allowance?.length && (
         <div
           className="cocalc-live-voice-meters"
-          aria-label="Included AI allowance"
+          aria-label="Included live voice allowance"
         >
           {capabilities.allowance.map((window) => (
             <div className="cocalc-live-voice-meter" key={window.window}>

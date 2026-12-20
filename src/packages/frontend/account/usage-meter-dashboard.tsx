@@ -227,10 +227,17 @@ function UsageMeterRow({ meter }: { meter: AccountUsageMeter }): ReactElement {
   );
 }
 
+// With site-funded Codex off, no membership includes AI for Codex or Claude
+// Code; the AI windows only limit AI usage that CoCalc pays for.
+export const AI_WINDOWS_SCOPE_NOTE =
+  "These AI limits apply only to AI usage that CoCalc pays for. Codex and Claude Code use your own subscription or API key.";
+
 function UsageMeterGroupCard({
   group,
+  includedAi,
 }: {
   group: UsageMeterGroup;
+  includedAi: boolean;
 }): ReactElement {
   const aiMeters = group.meters.filter(({ category }) => category === "ai");
   const otherMeters = group.meters.filter(({ category }) => category !== "ai");
@@ -266,7 +273,19 @@ function UsageMeterGroupCard({
       title={group.title}
       style={{ height: "100%", width: "100%" }}
     >
-      {aiWindows.length > 0 ? <UsageWindowMeters windows={aiWindows} /> : null}
+      {aiWindows.length > 0 ? (
+        <>
+          {!includedAi ? (
+            <Text
+              type="secondary"
+              style={{ display: "block", marginBottom: 8 }}
+            >
+              {AI_WINDOWS_SCOPE_NOTE}
+            </Text>
+          ) : null}
+          <UsageWindowMeters windows={aiWindows} />
+        </>
+      ) : null}
       {otherMeters.map((meter, index) => (
         <div key={meter.id}>
           {index > 0 || aiWindows.length > 0 ? (
@@ -280,8 +299,11 @@ function UsageMeterGroupCard({
 }
 
 export function UsageMeterDashboard({
+  includedAi = false,
   meters,
 }: {
+  // whether the site funds AI (site-funded Codex on)
+  includedAi?: boolean;
   meters: AccountUsageMeter[];
 }): ReactElement {
   const groups = groupUsageMeters(meters);
@@ -296,7 +318,7 @@ export function UsageMeterDashboard({
     <Row gutter={[16, 16]} align="stretch">
       {groups.map((group) => (
         <Col key={group.key} xs={24} xl={12} style={{ display: "flex" }}>
-          <UsageMeterGroupCard group={group} />
+          <UsageMeterGroupCard group={group} includedAi={includedAi} />
         </Col>
       ))}
     </Row>

@@ -23,6 +23,7 @@ import type { PageStyle } from "@cocalc/frontend/app/top-nav-consts";
 import { TOP_BAR_ELEMENT_CLASS } from "@cocalc/frontend/app/top-nav-consts";
 import type { AIUsageStatus as AIUsageStatusResponse } from "@cocalc/conat/hub/api/purchases";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
+import { useIncludedAiEnabled } from "@cocalc/frontend/misc/use-included-ai";
 import { SITE_FUNDED_USAGE_WARNING_THRESHOLDS } from "@cocalc/util/ai/site-funded-codex";
 
 const { Text } = Typography;
@@ -118,12 +119,22 @@ function getSummaryTooltip(warnings: AIWindowWarning[]): string {
     .join(" • ");
 }
 
+// The dialog's explanation. With site-funded Codex off no membership includes
+// AI for Codex or Claude Code, so the windows only limit AI that CoCalc pays
+// for.
+export function aiUsageWarningText(includedAi: boolean): string {
+  return includedAi
+    ? "Included AI usage is limited by both a 5-hour window and a 7-day window. When a limit is hit, AI features and agent turns that use included AI usage stop until usage rolls out of the window. To keep going, connect your own ChatGPT plan or OpenAI API key in AI settings."
+    : "These 5-hour and 7-day limits apply only to AI usage that CoCalc pays for. When a limit is hit, that usage stops until it rolls out of the window. Codex and Claude Code use your own subscription or API key, which these limits do not affect.";
+}
+
 export const AIUsageWarning: React.FC<{
   pageStyle: PageStyle;
 }> = React.memo(({ pageStyle }: { pageStyle: PageStyle }) => {
   const account_id = useTypedRedux("account", "account_id");
   const is_logged_in = useTypedRedux("account", "is_logged_in");
   const page_actions = useActions("page");
+  const includedAi = useIncludedAiEnabled();
   const [status, setStatus] = useState<AIUsageStatusResponse | null>(null);
   const [open, setOpen] = useState(false);
   const [dismissedWarningKey, setDismissedWarningKey] = useState<
@@ -284,13 +295,7 @@ export const AIUsageWarning: React.FC<{
         width={720}
       >
         <Space vertical size="middle" style={{ width: "100%" }}>
-          <Text>
-            Included AI usage is limited by both a 5-hour window and a 7-day
-            window. When a limit is hit, AI features and agent turns that use
-            included AI usage stop until usage rolls out of the window. To keep
-            going, connect your own ChatGPT plan or OpenAI API key in AI
-            settings.
-          </Text>
+          <Text>{aiUsageWarningText(includedAi)}</Text>
           {warnings.map((warning) => (
             <div key={warning.window}>
               <Space
