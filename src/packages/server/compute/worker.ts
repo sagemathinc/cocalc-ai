@@ -122,6 +122,7 @@ import {
   ensureProviderComputeSshAccess,
   inspectProviderComputeVm,
   inspectProviderComputeVolume,
+  providerComputeVolumeSettlementAbsent,
   getProviderComputePublicEgressBytes,
   listProviderComputeInventory,
   nebiusComputeInstanceReplacementReason,
@@ -598,8 +599,20 @@ async function closeVolumeBilling(volume: ComputeVolumeRow) {
 async function recordSiteFundedVolumeInterval(
   volume: ComputeVolumeRow,
 ): Promise<Date> {
-  const endedAt = new Date();
-  const startedAt = volume.billing_updated_at ?? endedAt;
+  const now = new Date();
+  // Site usage is only for a volume that existed: from when it became ready
+  // (never before, e.g. from a funding switch before it was created) to its
+  // deletion. A volume never ready records nothing.
+  if (!volume.ready_at) return now;
+  const readyAt = new Date(volume.ready_at);
+  const endedAt =
+    volume.deleted_at && new Date(volume.deleted_at) < now
+      ? new Date(volume.deleted_at)
+      : now;
+  const from = volume.billing_updated_at ?? endedAt;
+  const startedAt = new Date(
+    Math.min(endedAt.valueOf(), Math.max(from.valueOf(), readyAt.valueOf())),
+  );
   const rate = volume.metadata?.billing?.rate;
   const seconds = Math.max(0, (endedAt.valueOf() - startedAt.valueOf()) / 1000);
   await recordSiteFundedUsage({
@@ -4528,7 +4541,7 @@ export async function settleNeverCreatedComputeVolume(opts: {
   const knownAfter = Number.isFinite(attemptAt)
     ? attemptAt + CREATE_OUTCOME_UNKNOWN_MS
     : undefined;
-  if (knownAfter != null && Date.now() < knownAfter) {
+  if (knownAfter != null && Date.now() <= knownAfter) {
     throw new SettleNeverCreatedRefused(
       `a create attempted at ${new Date(attemptAt).toISOString()} has no known outcome before ${new Date(knownAfter).toISOString()}`,
     );
@@ -4536,7 +4549,7 @@ export async function settleNeverCreatedComputeVolume(opts: {
   const problems = [
     knownAfter != null &&
       Number.isFinite(checkedAt) &&
-      checkedAt < knownAfter &&
+      checkedAt <= knownAfter &&
       `checked_at must be after ${new Date(knownAfter).toISOString()} (the last create attempt and its window)`,
     !before.provider_disk_id && "the volume has no provider name to search for",
     `${evidence.provider ?? ""}` !== before.provider &&
@@ -4556,17 +4569,19 @@ export async function settleNeverCreatedComputeVolume(opts: {
       `the evidence is incomplete: ${problems.join("; ")}`,
     );
   }
-  // A read-only provider lookup of its own: a disk found, or a provider that
-  // can't be read, refuses.
-  let found: unknown;
+  // A strict, read-only provider lookup of its own: only an authoritative
+  // answer that the provider has no volume of its name lets it proceed; a
+  // volume of the name, any error or ambiguity, or a provider without such a
+  // read refuses.
+  let absent: boolean;
   try {
-    found = await inspectProviderComputeVolume(before);
+    absent = await providerComputeVolumeSettlementAbsent(before);
   } catch (err) {
     throw new SettleNeverCreatedRefused(
-      `the provider couldn't be read to confirm there is no disk: ${err}`,
+      `the provider couldn't confirm there is no disk: ${err}`,
     );
   }
-  if (found) {
+  if (!absent) {
     throw new SettleNeverCreatedRefused(
       "the provider has a volume for it: it is resolved by adopting or deleting that volume, not settled",
     );
@@ -4624,7 +4639,13 @@ export async function settleNeverCreatedComputeVolume(opts: {
           checked_at: new Date(checkedAt).toISOString(),
           ...(evidence.note ? { note: `${evidence.note}`.slice(0, 1000) } : {}),
         },
-        provider_lookup: "no match",
+        provider_lookup: {
+          result: "no match",
+          // (what was looked up)
+          provider: settled.provider,
+          region: settled.region,
+          name: settled.provider_disk_id,
+        },
         // (the row's provider fields, as the settling statement saw them)
         provider_create_attempt:
           (settled.metadata as any)?.provider_create_attempt ?? null,

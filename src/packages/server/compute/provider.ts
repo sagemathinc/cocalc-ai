@@ -1442,8 +1442,29 @@ export async function ensureProviderComputeVolume(volume: ComputeVolumeRow) {
   };
   // (recorded before the provider is asked, on every provider: a create whose
   //  result is lost leaves this, so its outcome isn't taken as known)
-  await recordComputeVolumeCreateAttempt(volume.id);
+  if (!(await recordComputeVolumeCreateAttempt(volume.id))) {
+    // (stopped before the provider is asked: nothing is created)
+    throw new Error(
+      `volume ${volume.id} wasn't recorded as being created (its work no longer holds it, or it is deleted or being deleted): nothing was created`,
+    );
+  }
   return await requireVolumeOps(volume.provider).ensure(volume, spec, creds);
+}
+
+/** The strict provider read a settlement needs (see settlementAbsent):
+ * true only when the provider authoritatively has no volume of the name.
+ * Throws for a provider without such a read. */
+export async function providerComputeVolumeSettlementAbsent(
+  volume: ComputeVolumeRow,
+): Promise<boolean> {
+  const ops = requireVolumeOps(volume.provider);
+  if (!ops.settlementAbsent) {
+    throw new Error(
+      `${getComputeProviderAdapter(volume.provider).capabilities.label} has no strict read that can prove a volume absent, so its volumes aren't settled this way; resolve it at the provider`,
+    );
+  }
+  const { creds } = await context(volume.provider, volume.region);
+  return await ops.settlementAbsent(volume, creds);
 }
 
 export async function inspectProviderComputeVolume(volume: ComputeVolumeRow) {

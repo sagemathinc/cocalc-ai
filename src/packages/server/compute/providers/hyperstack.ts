@@ -471,6 +471,19 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
         const found = await findVolume(volume, creds);
         return found ? hyperstackVolumeObservation(found) : undefined;
       }),
+    // (a settlement's strict read: the complete list, every page, or it
+    //  throws; any volume of the name, in any environment, means present)
+    settlementAbsent: async (volume, creds) => {
+      useApiKey(creds);
+      const name = `${volume.provider_disk_id ?? ""}`;
+      if (!name) throw new Error("the volume has no provider name");
+      // (every volume, unfiltered: the provider's own search isn't relied on
+      //  to match names, e.g. by case)
+      const all = await searchVolumes();
+      return !all.some(
+        (v) => `${v.name ?? ""}`.toLowerCase() === name.toLowerCase(),
+      );
+    },
     resize: async () => {
       throw new Error("Hyperstack volumes can't be enlarged");
     },

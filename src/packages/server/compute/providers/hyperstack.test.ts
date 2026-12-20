@@ -793,3 +793,42 @@ describe("a volume still settling is pending, not failed (the work is retried)",
     expect(mockVolumeCreates).toEqual([]);
   });
 });
+
+describe("the strict read a settlement needs", () => {
+  const creds = { apiKey: "k", prefix: "cocalc-hs-abcdef" } as any;
+  const row: any = {
+    provider_disk_id: "cocalc-vol-s",
+    region: "CANADA-1",
+    metadata: {},
+  };
+  const absent = () => adapter.volumes!.settlementAbsent!(row, creds);
+
+  it("no volume of the name in the complete list: absent", async () => {
+    mockVolumes = [
+      { id: 1, name: "cocalc-vol-other", environment: { name: "e" } },
+    ];
+    await expect(absent()).resolves.toBe(true);
+  });
+
+  it.each([
+    ["in another site's environment", { environment: { name: "other-env" } }],
+    ["with no environment at all", {}],
+    ["differing only in case", { name: "COCALC-VOL-S" }],
+  ])("a volume of the name %s: present (blocks)", async (_what, extra) => {
+    mockVolumes = [{ id: 2, name: "cocalc-vol-s", ...extra }];
+    await expect(absent()).resolves.toBe(false);
+  });
+
+  it("an incomplete or malformed list: refused, never taken as absent", async () => {
+    const client = jest.requireMock("@cocalc/cloud/hyperstack/client") as any;
+    const real = client.searchVolumes;
+    client.searchVolumes = async () => {
+      throw new Error("Hyperstack returned an incomplete volumes list");
+    };
+    try {
+      await expect(absent()).rejects.toThrow("incomplete");
+    } finally {
+      client.searchVolumes = real;
+    }
+  });
+});

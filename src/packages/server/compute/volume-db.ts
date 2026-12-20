@@ -440,14 +440,18 @@ export async function setComputeVolumeBillingEnforcement(
  * nothing (see settleNeverCreatedComputeVolume). Fenced by the work lease. */
 export async function recordComputeVolumeCreateAttempt(
   id: string,
-): Promise<void> {
+): Promise<boolean> {
+  // (false: not recorded, so the create must not be sent: the work's lease
+  //  is lost, or the volume is deleted or being deleted)
   const lease = computeWorkLeaseSql(2);
-  await pool().query(
+  const { rows } = await pool().query(
     `${lease.cte} UPDATE compute_volumes
         SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{provider_create_attempt}',
               jsonb_build_object('op','create','at',to_jsonb(clock_timestamp())),true),
             updated_at=NOW()
-      WHERE id=$1 AND deleted_at IS NULL${lease.clause}`,
+      WHERE id=$1 AND deleted_at IS NULL AND desired_state <> 'deleted'${lease.clause}
+      RETURNING id`,
     [id, ...lease.values],
   );
+  return rows.length > 0;
 }

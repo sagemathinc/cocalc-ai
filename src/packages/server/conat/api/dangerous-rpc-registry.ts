@@ -389,6 +389,11 @@ export const DANGEROUS_RPC_DECISIONS: Record<string, DangerousRpcDecision> = {
     reason:
       "site admins only, and refused in this version (apply-unavailable); a future apply needs a second factor",
   },
+  "compute.settleNeverCreatedCloudVolume": {
+    decision: "fresh-auth-required",
+    reason:
+      "site admins only: marks a never-ready volume deleted and closes its billing on the owning bay; audited, checked with a second factor",
+  },
   "compute.renewCloudVolume": {
     decision: "fresh-auth-required",
     reason:

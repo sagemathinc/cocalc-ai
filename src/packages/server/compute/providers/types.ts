@@ -110,6 +110,13 @@ export interface ProviderVolumeSpec {
 export interface ProviderComputeVolumeOps {
   ensure(volume: ComputeVolumeRow, spec: ProviderVolumeSpec, creds: any): any;
   inspect(volume: ComputeVolumeRow, creds: any): any;
+  /** For settling a volume that never became ready: true only on an
+   * explicit, complete, authoritative answer that the provider has no
+   * volume of its name; false when any volume of its name is found (no
+   * proof of identity needed); throws on anything ambiguous (an incomplete
+   * list, an error, a malformed reply). A provider without it can't have a
+   * volume settled that way. */
+  settlementAbsent?(volume: ComputeVolumeRow, creds: any): Promise<boolean>;
   resize(
     volume: ComputeVolumeRow,
     spec: { name: string; size_gb: number },

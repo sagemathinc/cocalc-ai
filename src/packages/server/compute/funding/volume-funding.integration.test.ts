@@ -17,13 +17,13 @@ import {
   SettleNeverCreatedRefused,
   volumeWorkForTests,
 } from "../worker";
-import { recoverTerminalCourseVolumeFunding } from "./volume-recovery";
 import { finalizeClosingCourseFundingPoolInTransaction } from "./pool-lifecycle";
 import { RetryableComputeWorkError } from "../retryable-error";
 import {
   clearComputeVolumeProviderPending,
   getComputeVolumeById,
   markComputeVolumeDeleteRequested,
+  recordComputeVolumeCreateAttempt,
   setComputeVolumeProviderPending,
   updateComputeVolume,
 } from "../volume-db";
@@ -33,6 +33,7 @@ import {
   resizeProviderComputeVolume,
   deleteProviderComputeVolume,
   detachProviderComputeHomeVolume,
+  providerComputeVolumeSettlementAbsent,
 } from "../provider";
 import {
   reserveCourseVolume,
@@ -86,6 +87,7 @@ jest.mock("../provider", () => ({
   resizeProviderComputeVolume: jest.fn(),
   deleteProviderComputeVolume: jest.fn(),
   detachProviderComputeHomeVolume: jest.fn(),
+  providerComputeVolumeSettlementAbsent: jest.fn(),
 }));
 const deployment = process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
 const fixtures = fundingResourceFixtures();
@@ -1247,6 +1249,10 @@ describe("an admin settles a failed volume that never became ready and that the 
   //  otherwise)
   beforeEach(() => {
     (inspectProviderComputeVolume as jest.Mock).mockResolvedValue(undefined);
+    // (the settlement's strict provider read: absent, unless a test says so)
+    (providerComputeVolumeSettlementAbsent as jest.Mock).mockResolvedValue(
+      true,
+    );
   });
   const evidence = (v: any, extra: any = {}) => ({
     provider: v.provider,
@@ -1333,7 +1339,12 @@ describe("an admin settles a failed volume that never became ready and that the 
             searched: v.provider_disk_id,
             note: "console search, no match",
           }),
-          provider_lookup: "no match",
+          provider_lookup: {
+            result: "no match",
+            provider: v.provider,
+            region: v.region,
+            name: v.provider_disk_id,
+          },
           provider_create_attempt: null,
           provider_pending: null,
           provider: null,
@@ -1473,20 +1484,22 @@ describe("an admin settles a failed volume that never became ready and that the 
   });
 
   it.each([
-    ["finds a disk", () => Promise.resolve({ size_gb: 10, users: [] })],
-    ["can't read the provider", () => Promise.reject(new Error("503"))],
+    ["finds a volume of its name", () => Promise.resolve(false)],
+    ["is ambiguous or fails", () => Promise.reject(new Error("503"))],
   ])(
-    "the settlement's own provider lookup %s: refused",
+    "the settlement's strict provider read %s: refused",
     async (_what, read) => {
       const { f, v } = await failedCreate();
-      (inspectProviderComputeVolume as jest.Mock).mockImplementationOnce(read);
+      (
+        providerComputeVolumeSettlementAbsent as jest.Mock
+      ).mockImplementationOnce(read);
       await expect(
         settleNeverCreatedComputeVolume({
           volume_id: f.id,
           actor_account_id: randomUUID(),
           evidence: evidence(v),
         }),
-      ).rejects.toThrow(/has a volume for it|couldn't be read/);
+      ).rejects.toThrow(/has a volume for it|couldn't confirm/);
       expect((await getComputeVolumeById(f.id))!.deleted_at).toBeFalsy();
     },
   );
@@ -1831,5 +1844,117 @@ describe("a stale work attempt can't touch the pending record", () => {
     expect(
       ((await getComputeVolumeById(f.id))!.metadata as any).provider_pending,
     ).toEqual(deleteMarker);
+  });
+});
+
+describe("a create's attempt record, written before the provider is asked", () => {
+  const plain = async (extra = "") => {
+    const owner = randomUUID();
+    const id = randomUUID();
+    await getPool().query("INSERT INTO accounts (account_id) VALUES ($1)", [
+      owner,
+    ]);
+    await getPool().query(
+      `INSERT INTO compute_volumes (id,name,owner_account_id,owning_bay_id,provider,region,zone,role,funding_mode,provider_disk_id,
+      size_gb,desired_size_gb,effective_size_gb,state,desired_state,attachment_state,attachment_generation,created_at,metadata)
+      VALUES ($1,'plain-home',$2,$3,'gcp','us-central1','us-central1-a','home','account-prepaid','cocalc-vol-a',10,10,10,'provisioning','ready','detached',0,NOW(),'{}')`,
+      [id, owner, getConfiguredBayId()],
+    );
+    if (extra) await getPool().query(extra, [id]);
+    return id;
+  };
+
+  it("(control) written on a live volume", async () => {
+    const id = await plain();
+    expect(await recordComputeVolumeCreateAttempt(id)).toBe(true);
+    expect(
+      ((await getComputeVolumeById(id))!.metadata as any)
+        .provider_create_attempt,
+    ).toMatchObject({ op: "create" });
+  });
+
+  it.each([
+    [
+      "deleted",
+      "UPDATE compute_volumes SET deleted_at=NOW(), state='deleted' WHERE id=$1",
+    ],
+    [
+      "being deleted",
+      "UPDATE compute_volumes SET desired_state='deleted' WHERE id=$1",
+    ],
+  ])(
+    "not written on a volume %s: false (the create must not be sent)",
+    async (_what, sql) => {
+      const id = await plain(sql);
+      expect(await recordComputeVolumeCreateAttempt(id)).toBe(false);
+    },
+  );
+
+  it("not written by work whose lease was reclaimed: false", async () => {
+    const id = await plain();
+    const workId = randomUUID();
+    await getPool().query(
+      `INSERT INTO compute_resource_work
+        (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
+       VALUES ($1,'volume',$2,'provision_volume',$3,'{}','in_progress',2,'worker-new',NOW(),NOW(),NOW())`,
+      [workId, id, `reclaimed:${workId}`],
+    );
+    expect(
+      await runWithComputeWorkLease(
+        { id: workId, worker_id: "worker-old", attempt: 1 },
+        async () => recordComputeVolumeCreateAttempt(id),
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("site-funded usage is recorded only while a volume exists", () => {
+  // a site-funded volume never ready, whose funding was switched to the site
+  // 600 s ago (billing_updated_at then)
+  const siteVolume = async () => {
+    const owner = randomUUID();
+    const id = randomUUID();
+    await getPool().query("INSERT INTO accounts (account_id) VALUES ($1)", [
+      owner,
+    ]);
+    await getPool().query(
+      `INSERT INTO compute_volumes (id,name,owner_account_id,owning_bay_id,provider,region,zone,role,funding_mode,provider_disk_id,
+      size_gb,desired_size_gb,effective_size_gb,state,desired_state,attachment_state,attachment_generation,created_at,
+      billing_state,billing_updated_at,metadata)
+      VALUES ($1,'site-home',$2,$3,'gcp','us-central1','us-central1-a','home','site-funded','cocalc-vol-site',10,10,10,'failed','ready','detached',0,NOW(),
+      'transitioning', NOW() - interval '600 seconds',
+      '{"billing":{"funding_mode":"site-funded","rate":{"hourly_cost_usd":"0.36","pricing_snapshot":{"version":1,"components":[]}}}}')`,
+      [id, owner, getConfiguredBayId()],
+    );
+    return id;
+  };
+  const usage = async (id: string) =>
+    (
+      await getPool().query(
+        "SELECT quantity FROM compute_site_funded_usage WHERE resource_id=$1",
+        [id],
+      )
+    ).rows.map((r) => Number(r.quantity));
+
+  it("a volume never ready, deleted: no site usage at all", async () => {
+    const id = await siteVolume();
+    await getPool().query(
+      "UPDATE compute_volumes SET desired_state='deleted', metadata=jsonb_set(metadata,'{delete_requested_by}','\"human\"') WHERE id=$1",
+      [id],
+    );
+    await work(id, "delete_volume");
+    expect((await getComputeVolumeById(id))!.deleted_at).toBeTruthy();
+    expect(await usage(id)).toEqual([]);
+  });
+
+  it("a volume provisioned 600 s after its switch to site funding: nothing from before it was ready", async () => {
+    const id = await siteVolume();
+    await getPool().query(
+      "UPDATE compute_volumes SET state='requested' WHERE id=$1",
+      [id],
+    );
+    await work(id, "provision_volume");
+    expect((await getComputeVolumeById(id))!.ready_at).toBeTruthy();
+    for (const seconds of await usage(id)) expect(seconds).toBeLessThan(5);
   });
 });
