@@ -605,4 +605,28 @@ describe("site-funded usage is recorded only while a volume exists", () => {
     expect((await getComputeVolumeById(id))!.ready_at).toBeTruthy();
     for (const seconds of await usage(id)) expect(seconds).toBeLessThan(5);
   });
+
+  it("a volume deleted 100 s ago: usage ends at the deletion, once, however often its delete work runs", async () => {
+    // ready 500 s ago, billed through 600 s ago, deleted 100 s ago: the site
+    // paid for 400 s (ready to deleted), not 500 s (ready to now)
+    const id = await siteVolume();
+    await getPool().query(
+      `UPDATE compute_volumes SET state='deleted', desired_state='deleted', billing_state='active',
+       ready_at=NOW() - interval '500 seconds', deleted_at=NOW() - interval '100 seconds',
+       metadata=jsonb_set(metadata,'{delete_requested_by}','"human"') WHERE id=$1`,
+      [id],
+    );
+    const deletedAt = (await getComputeVolumeById(id))!.deleted_at!;
+    for (let run = 0; run < 2; run++) {
+      await work(id, "delete_volume");
+      const row = (await getComputeVolumeById(id))!;
+      expect(row.billing_state).toBe("closed");
+      expect(new Date(row.billing_updated_at!).valueOf()).toBe(
+        new Date(deletedAt).valueOf(),
+      );
+      const recorded = await usage(id);
+      expect(recorded).toHaveLength(1);
+      expect(recorded[0]).toBeCloseTo(400, 0);
+    }
+  });
 });
