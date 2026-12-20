@@ -18,7 +18,10 @@ import {
   volumeWorkForTests,
 } from "../worker";
 import { finalizeClosingCourseFundingPoolInTransaction } from "./pool-lifecycle";
-import { RetryableComputeWorkError } from "../retryable-error";
+import {
+  RetryableComputeWorkError,
+  UNKNOWN_CREATE_OUTCOME_STATE,
+} from "../retryable-error";
 import {
   clearComputeVolumeProviderPending,
   getComputeVolumeById,
@@ -1871,6 +1874,43 @@ describe("a create's attempt record, written before the provider is asked", () =
       ((await getComputeVolumeById(id))!.metadata as any)
         .provider_create_attempt,
     ).toMatchObject({ op: "create" });
+  });
+
+  it("(control) written on a live volume with no desired state recorded", async () => {
+    const id = await plain(
+      "UPDATE compute_volumes SET desired_state=NULL WHERE id=$1",
+    );
+    expect(await recordComputeVolumeCreateAttempt(id)).toBe(true);
+  });
+
+  it("ends a deferral's pending record (an earlier create with no known outcome), and only that", async () => {
+    const marker = (state: string) =>
+      JSON.stringify({
+        state,
+        since: new Date().toISOString(),
+        last_seen: new Date().toISOString(),
+        op: "create",
+      });
+    const deferred = await plain();
+    await getPool().query(
+      "UPDATE compute_volumes SET metadata=jsonb_build_object('provider_pending',$2::jsonb) WHERE id=$1",
+      [deferred, marker(UNKNOWN_CREATE_OUTCOME_STATE)],
+    );
+    expect(await recordComputeVolumeCreateAttempt(deferred)).toBe(true);
+    const after = (await getComputeVolumeById(deferred))!.metadata as any;
+    expect(after.provider_pending).toBeUndefined();
+    expect(after.provider_create_attempt).toMatchObject({ op: "create" });
+    // (a provider-reported pending state is the provider's to resolve)
+    const creating = await plain();
+    await getPool().query(
+      "UPDATE compute_volumes SET metadata=jsonb_build_object('provider_pending',$2::jsonb) WHERE id=$1",
+      [creating, marker("creating")],
+    );
+    expect(await recordComputeVolumeCreateAttempt(creating)).toBe(true);
+    expect(
+      ((await getComputeVolumeById(creating))!.metadata as any).provider_pending
+        ?.state,
+    ).toBe("creating");
   });
 
   it.each([

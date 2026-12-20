@@ -27,7 +27,10 @@ import {
   hyperstackManagedEnvironmentName,
   isHyperstackVolumePendingError,
 } from "@cocalc/cloud/hyperstack/managed-vm";
-import { RetryableComputeWorkError } from "../retryable-error";
+import {
+  RetryableComputeWorkError,
+  UNKNOWN_CREATE_OUTCOME_STATE,
+} from "../retryable-error";
 import { setHyperstackConfig } from "@cocalc/cloud/hyperstack/config";
 import { MANAGED_COMPUTE_PROVIDER_CAPABILITIES } from "@cocalc/util/compute-vm-providers";
 import type { VolumeDetails } from "@cocalc/util/compute/cloud/hyperstack/api-types";
@@ -434,14 +437,14 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
     // clear answer, or the hub stopped) is resolved before any new create:
     // the volume it made is adopted through the adoption checks; while none
     // is found and the earlier attempt is recent, nothing is created again
-    // (it may not be listed yet). The attempt is recorded before each create
-    // on every provider (provider_create_attempt); the ready write drops it.
-    ensure: async (volume, spec, creds) =>
+    // (it may not be listed yet). The attempt (provider_create_attempt) is
+    // recorded only immediately before a create is sent, so a deferral never
+    // moves its own window; the ready write drops it.
+    ensure: async (volume, spec, creds, beforeCreate) =>
       await pendingIsRetryable(async () => {
         const existing = await findVolume(volume, creds);
         if (existing) return hyperstackVolumeObservation(existing);
-        // (the last attempt, as recorded before it on every provider; this
-        //  snapshot was read before the current attempt's record)
+        // (the last create sent, as recorded immediately before it)
         const attempted = Date.parse(
           `${(volume.metadata as any)?.provider_create_attempt?.at ?? ""}`,
         );
@@ -449,7 +452,8 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
           Number.isFinite(attempted) &&
           Date.now() - attempted < HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS
         ) {
-          // (pending, not failed: looked at again once the window ends)
+          // (pending, not failed: looked at again once the window ends, and
+          //  bounded like any pending create)
           const retryAt = new Date(
             attempted + HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS,
           );
@@ -457,8 +461,14 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
             `an earlier create of Hyperstack volume '${volume.provider_disk_id}' has no known outcome yet; it isn't created again before ${retryAt.toISOString()}`,
             retryAt,
             null,
+            {
+              state: UNKNOWN_CREATE_OUTCOME_STATE,
+              deadline_ms: HYPERSTACK_VOLUME_PENDING_DEADLINE_MS,
+              op: "create",
+            },
           );
         }
+        await beforeCreate();
         return hyperstackVolumeObservation(
           await hyperstackCloud.createVolume(
             { name: spec.name, size_gb: spec.size_gb, region: volume.region },

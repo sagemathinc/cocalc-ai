@@ -33,6 +33,13 @@ export class RetryableComputeWorkError extends Error {
   }
 }
 
+/** The pending state of a create deferred because an earlier create of the
+ * same volume has no known outcome yet (nothing was found at the provider).
+ * Its record is dropped when the next create is dispatched (see
+ * recordComputeVolumeCreateAttempt). */
+export const UNKNOWN_CREATE_OUTCOME_STATE =
+  "an earlier create with no known outcome";
+
 // backoff of a pending retry: 30 s, doubling, at most 15 min
 export const PENDING_RETRY_FIRST_MS = 30_000;
 export const PENDING_RETRY_MAX_MS = 15 * 60_000;

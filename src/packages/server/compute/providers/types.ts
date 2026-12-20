@@ -108,7 +108,18 @@ export interface ProviderVolumeSpec {
 }
 
 export interface ProviderComputeVolumeOps {
-  ensure(volume: ComputeVolumeRow, spec: ProviderVolumeSpec, creds: any): any;
+  /** `beforeCreate` records the create attempt (and throws when it can't be
+   * recorded): awaited immediately before the call that may create, after
+   * any lookup, adoption or deferral the adapter does itself. Never on a
+   * path that defers: a deferral that recorded an attempt would move its
+   * own window forward and never create. (Where the lookup and the create
+   * are one provider call, it is awaited before that call.) */
+  ensure(
+    volume: ComputeVolumeRow,
+    spec: ProviderVolumeSpec,
+    creds: any,
+    beforeCreate: () => Promise<void>,
+  ): any;
   inspect(volume: ComputeVolumeRow, creds: any): any;
   /** For settling a volume that never became ready: true only on an
    * explicit, complete, authoritative answer that the provider has no

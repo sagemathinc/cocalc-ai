@@ -9,6 +9,10 @@ import { COMPUTE_VOLUME_V2_SQL } from "./contract";
 import { enqueueComputeWork } from "./db";
 import type { ComputeVolumeRow } from "./types";
 import { computeWorkLeaseSql, requireFencedResourceUpdate } from "./work-lease";
+import {
+  PROVIDER_PENDING_KEY,
+  UNKNOWN_CREATE_OUTCOME_STATE,
+} from "./retryable-error";
 
 const pool = () => getPool();
 
@@ -434,24 +438,33 @@ export async function setComputeVolumeBillingEnforcement(
   );
 }
 
-/** Record, on its own key and before the provider is asked, that a create of
- * the volume is being attempted now. Its outcome is unknown until the volume
- * is ready (the ready write drops this) or a provider read after it finds
- * nothing (see settleNeverCreatedComputeVolume). Fenced by the work lease. */
+/** Record, on its own key, that a create of the volume is being sent to the
+ * provider now: called immediately before the create itself, never on an
+ * ensure that only looks up, adopts or defers (so a deferral can't keep
+ * moving its own window). Its outcome is unknown until the volume is ready
+ * (the ready write drops this) or a provider read after it finds nothing
+ * (see settleNeverCreatedComputeVolume). A deferral's pending record (state
+ * UNKNOWN_CREATE_OUTCOME_STATE) ends here, in the same write. Fenced by the
+ * work lease. */
 export async function recordComputeVolumeCreateAttempt(
   id: string,
 ): Promise<boolean> {
   // (false: not recorded, so the create must not be sent: the work's lease
   //  is lost, or the volume is deleted or being deleted)
-  const lease = computeWorkLeaseSql(2);
+  const lease = computeWorkLeaseSql(3);
   const { rows } = await pool().query(
     `${lease.cte} UPDATE compute_volumes
-        SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{provider_create_attempt}',
+        SET metadata=jsonb_set(
+              CASE WHEN metadata#>>'{${PROVIDER_PENDING_KEY},state}'=$2
+                THEN metadata - '${PROVIDER_PENDING_KEY}'
+                ELSE COALESCE(metadata,'{}'::jsonb) END,
+              '{provider_create_attempt}',
               jsonb_build_object('op','create','at',to_jsonb(clock_timestamp())),true),
             updated_at=NOW()
-      WHERE id=$1 AND deleted_at IS NULL AND desired_state <> 'deleted'${lease.clause}
+      WHERE id=$1 AND deleted_at IS NULL
+        AND desired_state IS DISTINCT FROM 'deleted'${lease.clause}
       RETURNING id`,
-    [id, ...lease.values],
+    [id, UNKNOWN_CREATE_OUTCOME_STATE, ...lease.values],
   );
   return rows.length > 0;
 }

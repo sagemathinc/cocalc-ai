@@ -101,7 +101,10 @@ import {
   isHyperstackNoCapacityError,
 } from "./hyperstack";
 import { isComputeCapacityError } from "./types";
-import { RetryableComputeWorkError } from "../retryable-error";
+import {
+  RetryableComputeWorkError,
+  UNKNOWN_CREATE_OUTCOME_STATE,
+} from "../retryable-error";
 
 const creds = { apiKey: "k", prefix: "cocalc-vm" };
 const rule = (port: number, extra: any = {}) => ({
@@ -676,6 +679,14 @@ describe("a create whose outcome was never recorded is resolved before any new c
             },
           },
   });
+  // (the generic layer's record of the attempt: when, relative to creates)
+  const recorded: number[] = [];
+  const beforeCreate = async () => {
+    recorded.push(mockVolumeCreates.length);
+  };
+  beforeEach(() => {
+    recorded.length = 0;
+  });
   const made = {
     id: 90,
     name: "cocalc-vol-y",
@@ -685,30 +696,51 @@ describe("a create whose outcome was never recorded is resolved before any new c
     attachments: [],
   };
 
-  it("a first create (no earlier attempt recorded): it creates once (the attempt itself is recorded by the generic layer, before every provider)", async () => {
-    await adapter.volumes!.ensure(row(), spec, creds);
+  it("a first create (no earlier attempt recorded): the attempt is recorded immediately before it, and it creates once", async () => {
+    await adapter.volumes!.ensure(row(), spec, creds, beforeCreate);
     expect(mockVolumeUpdates).toEqual([]);
     expect(mockVolumeCreates).toHaveLength(1);
+    // (recorded once, when no create had been sent yet)
+    expect(recorded).toEqual([0]);
   });
 
-  it("an earlier attempt, recent, and nothing found yet: refused, nothing created again", async () => {
+  it("an attempt that can't be recorded: nothing is created", async () => {
     await expect(
-      adapter.volumes!.ensure(row(60_000), spec, creds),
-    ).rejects.toThrow("has no known outcome yet");
+      adapter.volumes!.ensure(row(), spec, creds, async () => {
+        throw new Error("nothing was created");
+      }),
+    ).rejects.toThrow("nothing was created");
     expect(mockVolumeCreates).toEqual([]);
+  });
+
+  it("an earlier attempt, recent, and nothing found yet: deferred as a bounded pending create; nothing created, no attempt recorded", async () => {
+    const err = await adapter
+      .volumes!.ensure(row(60_000), spec, creds, beforeCreate)
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(RetryableComputeWorkError);
+    expect(`${err.message}`).toMatch("has no known outcome yet");
+    expect(err.pending).toEqual({
+      state: UNKNOWN_CREATE_OUTCOME_STATE,
+      deadline_ms: 60 * 60_000,
+      op: "create",
+    });
+    expect(mockVolumeCreates).toEqual([]);
+    expect(recorded).toEqual([]);
   });
 
   it("an earlier attempt that did make the volume: adopted (through the adoption checks), no second create", async () => {
     mockVolumes = [made];
     await expect(
-      adapter.volumes!.ensure(row(60_000), spec, creds),
+      adapter.volumes!.ensure(row(60_000), spec, creds, beforeCreate),
     ).resolves.toMatchObject({ id: "90" });
     expect(mockVolumeCreates).toEqual([]);
+    expect(recorded).toEqual([]);
   });
 
   it("an earlier attempt long enough ago, still nothing found: created", async () => {
-    await adapter.volumes!.ensure(row(11 * 60_000), spec, creds);
+    await adapter.volumes!.ensure(row(11 * 60_000), spec, creds, beforeCreate);
     expect(mockVolumeCreates).toHaveLength(1);
+    expect(recorded).toEqual([0]);
   });
 });
 
@@ -742,6 +774,9 @@ describe("a volume still settling is pending, not failed (the work is retried)",
               row,
               { name: "cocalc-vol-z", size_gb: 50 } as any,
               creds,
+              async () => {
+                throw new Error("no create may be attempted while pending");
+              },
             ),
           60 * 60_000,
         ],
@@ -785,6 +820,9 @@ describe("a volume still settling is pending, not failed (the work is retried)",
         },
         { name: "cocalc-vol-z", size_gb: 50 } as any,
         creds,
+        async () => {
+          throw new Error("no create may be attempted while deferred");
+        },
       )
       .catch((e) => e);
     expect(err).toBeInstanceOf(RetryableComputeWorkError);

@@ -35,7 +35,13 @@ jest.mock("./providers", () => {
       ...actual.getComputeProviderAdapter(provider),
       getContext: async () => ({ config: {}, creds: {} }),
       volumes: {
-        ensure: async () => {
+        ensure: async (
+          _volume: unknown,
+          _spec: unknown,
+          _creds: unknown,
+          beforeCreate: () => Promise<void>,
+        ) => {
+          await beforeCreate();
           order.push("provider create dispatched");
           // (the create went out; its result is lost)
           throw new Error("connection reset after the create was sent");
@@ -117,3 +123,26 @@ it("the real adapters: only Hyperstack has a strict settlement read today", () =
     "hyperstack",
   ]);
 });
+
+it.each(["gcp", "nebius", "runpod"])(
+  "the real %s adapter records the attempt before its create call",
+  async (provider) => {
+    const { getComputeProviderAdapter } = jest.requireActual("./providers");
+    const ops = getComputeProviderAdapter(provider).volumes;
+    await expect(
+      ops.ensure(
+        { ...row(provider), disk_type: "balanced", zone: "us-central1-a" },
+        {
+          name: "cocalc-vol-x",
+          size_gb: 10,
+          disk_type: "balanced",
+          labels: {},
+        },
+        {},
+        async () => {
+          throw new Error("the attempt is recorded first");
+        },
+      ),
+    ).rejects.toThrow("the attempt is recorded first");
+  },
+);

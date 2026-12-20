@@ -1440,15 +1440,24 @@ export async function ensureProviderComputeVolume(volume: ComputeVolumeRow) {
       owner: volume.owner_account_id.replaceAll("-", "").slice(0, 40),
     },
   };
-  // (recorded before the provider is asked, on every provider: a create whose
-  //  result is lost leaves this, so its outcome isn't taken as known)
-  if (!(await recordComputeVolumeCreateAttempt(volume.id))) {
-    // (stopped before the provider is asked: nothing is created)
-    throw new Error(
-      `volume ${volume.id} wasn't recorded as being created (its work no longer holds it, or it is deleted or being deleted): nothing was created`,
-    );
-  }
-  return await requireVolumeOps(volume.provider).ensure(volume, spec, creds);
+  // (recorded by every provider's ensure immediately before its create call,
+  //  never on a lookup, adoption or deferral: a create whose result is lost
+  //  leaves this, so its outcome isn't taken as known, and an ensure that
+  //  creates nothing leaves the earlier attempt's time as it was)
+  const beforeCreate = async () => {
+    if (!(await recordComputeVolumeCreateAttempt(volume.id))) {
+      // (stopped before the provider is asked: nothing is created)
+      throw new Error(
+        `volume ${volume.id} wasn't recorded as being created (its work no longer holds it, or it is deleted or being deleted): nothing was created`,
+      );
+    }
+  };
+  return await requireVolumeOps(volume.provider).ensure(
+    volume,
+    spec,
+    creds,
+    beforeCreate,
+  );
 }
 
 /** The strict provider read a settlement needs (see settlementAbsent):
