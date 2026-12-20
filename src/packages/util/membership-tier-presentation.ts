@@ -750,13 +750,14 @@ function buildMembershipTierDetailGroups({
 
 export interface MembershipTierPresentationOptions {
   // Whether the site funds AI (site-funded Codex on). When false, no tier is
-  // presented as including AI usage, whatever its AI limits. Default: true.
+  // presented as including AI usage, whatever its AI limits. Default: false
+  // (fail closed): callers pass the site's setting.
   includedAi?: boolean;
 }
 
 export function buildMembershipTierPresentation(
   tier: MembershipTierPresentationInput,
-  { includedAi = true }: MembershipTierPresentationOptions = {},
+  { includedAi = false }: MembershipTierPresentationOptions = {},
 ): MembershipTierPresentation {
   const projectDefaults = asRecord(tier.project_defaults);
   const aiLimits = asRecord(tier.ai_limits);

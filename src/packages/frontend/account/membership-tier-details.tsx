@@ -34,7 +34,7 @@ function presentationFor(
   if (tier.presentation?.detailGroups != null) {
     return tier.presentation;
   }
-  return buildMembershipTierPresentation(tier);
+  return buildMembershipTierPresentation(tier, { includedAi });
 }
 
 function DetailsNotice() {

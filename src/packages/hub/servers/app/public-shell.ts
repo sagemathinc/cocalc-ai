@@ -273,24 +273,39 @@ interface PricingData {
 }
 let pricingTiersCache: ({ at: number } & PricingData) | undefined;
 
-const loadPricingTiers = reuseInFlight(async (): Promise<PricingData> => {
-  // Like the RootFS catalog above, load the membership module only when a
-  // pricing page needs it.
-  const { getSeedMembershipTiers } =
-    await import("@cocalc/server/membership/tiers");
-  // AI is presented as included only while the site funds it.
+// The tiers are built for the site's current setting (the cache is keyed on
+// it), so a change shows on the next request, not after the cache expires.
+const loadPricingTiers = reuseInFlight(
+  async (includedAi: boolean): Promise<PricingData> => {
+    // Like the RootFS catalog above, load the membership module only when a
+    // pricing page needs it.
+    const { getSeedMembershipTiers } =
+      await import("@cocalc/server/membership/tiers");
+    const tiers = publicStoreMembershipTiers(
+      await getSeedMembershipTiers({ includeDisabled: false }),
+    ).map((tier) => ({
+      ...tier,
+      presentation: buildMembershipTierPresentation(tier, { includedAi }),
+    }));
+    pricingTiersCache = { at: Date.now(), tiers, includedAi };
+    return { tiers, includedAi };
+  },
+);
+
+// AI is presented as included only while the site funds it.
+async function loadPricingData(): Promise<PricingData> {
   const includedAi = isIncludedAiEnabled(
     (await getServerSettings()).site_funded_codex_enabled,
   );
-  const tiers = publicStoreMembershipTiers(
-    await getSeedMembershipTiers({ includeDisabled: false }),
-  ).map((tier) => ({
-    ...tier,
-    presentation: buildMembershipTierPresentation(tier, { includedAi }),
-  }));
-  pricingTiersCache = { at: Date.now(), tiers, includedAi };
-  return { tiers, includedAi };
-});
+  if (
+    pricingTiersCache != null &&
+    pricingTiersCache.includedAi === includedAi &&
+    Date.now() - pricingTiersCache.at <= PRICING_TIERS_TTL_MS
+  ) {
+    return pricingTiersCache;
+  }
+  return await loadPricingTiers(includedAi);
+}
 
 async function resolvePricingTiers(
   route: ReturnType<typeof getPublicMetadataRouteFromPath>,
@@ -303,14 +318,8 @@ async function resolvePricingTiers(
   ) {
     return undefined;
   }
-  if (
-    pricingTiersCache != null &&
-    Date.now() - pricingTiersCache.at <= PRICING_TIERS_TTL_MS
-  ) {
-    return pricingTiersCache;
-  }
   try {
-    return await withTimeout(loadPricingTiers(), PRICING_TIERS_WAIT_MS);
+    return await withTimeout(loadPricingData(), PRICING_TIERS_WAIT_MS);
   } catch (err) {
     logger.warn("loading membership tiers for the pricing page failed", {
       err: `${err}`,

@@ -24,7 +24,9 @@ function getPresentation(
 ): MembershipTierPresentation {
   // A server-built presentation assumes the site funds AI.
   if (!includedAi) return buildMembershipTierPresentation(tier, { includedAi });
-  return tier.presentation ?? buildMembershipTierPresentation(tier);
+  return (
+    tier.presentation ?? buildMembershipTierPresentation(tier, { includedAi })
+  );
 }
 
 function BulletList({ items, limit }: { items: string[]; limit?: number }) {

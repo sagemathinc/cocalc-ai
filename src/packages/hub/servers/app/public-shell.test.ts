@@ -993,6 +993,8 @@ describe("pricing tiers in the initial HTML", () => {
   });
 
   it("says AI is bring-your-own while site-funded Codex is off", async () => {
+    // a cached page from while it was on is not reused
+    await renderPublicShell(request("/pricing"));
     mockServerSettings.site_funded_codex_enabled = false;
     try {
       const { html } = await renderPublicShell(request("/pricing"));
