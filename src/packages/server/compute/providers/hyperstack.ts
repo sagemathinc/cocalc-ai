@@ -63,9 +63,18 @@ export const HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS = 10 * 60_000;
 // how soon a volume still settling (creating, reserved) is looked at again
 export const HYPERSTACK_VOLUME_PENDING_RETRY_MS = 30_000;
 
+// how long a volume may stay settling before the work fails with the reason:
+// creating or adopting it, 1 hour; deleting it, 24 hours
+export const HYPERSTACK_VOLUME_PENDING_DEADLINE_MS = 60 * 60_000;
+export const HYPERSTACK_VOLUME_DELETE_PENDING_DEADLINE_MS = 24 * 60 * 60_000;
+
 /** A volume still settling is pending, not failed: the work is tried again
- * (the volume's state and error are left as they are). */
-async function pendingIsRetryable<T>(f: () => Promise<T>): Promise<T> {
+ * with backoff (the volume's state and error are left as they are), until
+ * the deadline for this operation, then it fails with the reason. */
+async function pendingIsRetryable<T>(
+  f: () => Promise<T>,
+  deadline_ms = HYPERSTACK_VOLUME_PENDING_DEADLINE_MS,
+): Promise<T> {
   try {
     return await f();
   } catch (err) {
@@ -74,6 +83,7 @@ async function pendingIsRetryable<T>(f: () => Promise<T>): Promise<T> {
         (err as Error).message,
         new Date(Date.now() + HYPERSTACK_VOLUME_PENDING_RETRY_MS),
         null,
+        { state: (err as any).state ?? "a pending state", deadline_ms },
       );
     }
     throw err;
@@ -498,7 +508,7 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
           name: volume.provider_disk_id,
           size_gb: volume.desired_size_gb,
         });
-      }),
+      }, HYPERSTACK_VOLUME_DELETE_PENDING_DEADLINE_MS),
     // A stopped Hyperstack VM has no instance to detach from.
     detachFromStoppedVm: async () => {},
     attachToRunningVm: async (vm, volume, creds) => {

@@ -739,21 +739,26 @@ describe("a volume still settling is pending, not failed (the work is retried)",
   it.each(["creating", "reserved"])(
     "%s: inspect, ensure and delete throw a retryable error that leaves the volume as it is",
     async (status) => {
-      for (const call of [
-        () => adapter.volumes!.inspect(row, creds),
-        () =>
-          adapter.volumes!.ensure(
-            row,
-            { name: "cocalc-vol-z", size_gb: 50 } as any,
-            creds,
-          ),
-        () => adapter.volumes!.delete(row, creds),
-      ]) {
+      // (each bounded: 1 hour to create or adopt it, 24 hours to delete it)
+      for (const [call, deadline] of [
+        [() => adapter.volumes!.inspect(row, creds), 60 * 60_000],
+        [
+          () =>
+            adapter.volumes!.ensure(
+              row,
+              { name: "cocalc-vol-z", size_gb: 50 } as any,
+              creds,
+            ),
+          60 * 60_000,
+        ],
+        [() => adapter.volumes!.delete(row, creds), 24 * 60 * 60_000],
+      ] as const) {
         mockVolumes = [made(status)];
         const err = await call().catch((e) => e);
         expect(err).toBeInstanceOf(RetryableComputeWorkError);
         expect(err.failureState).toBeNull();
         expect(err.retryAt.valueOf()).toBeGreaterThan(Date.now());
+        expect(err.pending).toEqual({ state: status, deadline_ms: deadline });
       }
       expect(mockVolumeCreates).toEqual([]);
       expect(mockDeletes).toEqual([]);

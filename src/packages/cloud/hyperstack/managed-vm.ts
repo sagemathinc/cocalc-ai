@@ -632,6 +632,7 @@ export async function adoptableVolume(
   if (ADOPTION_PENDING_STATES.has(status)) {
     throw new HyperstackVolumePendingError(
       `a Hyperstack volume named '${opts.name}' is still ${status}; it is adopted once available (retried), and no volume was created`,
+      status,
     );
   }
   throw new Error(
@@ -643,7 +644,11 @@ export async function adoptableVolume(
  * tried again. */
 export class HyperstackVolumePendingError extends Error {
   readonly code = "hyperstack_volume_pending";
-  constructor(message: string) {
+  constructor(
+    message: string,
+    /** the volume's state, e.g. "creating" */
+    readonly state?: string,
+  ) {
     super(message);
     this.name = "HyperstackVolumePendingError";
   }

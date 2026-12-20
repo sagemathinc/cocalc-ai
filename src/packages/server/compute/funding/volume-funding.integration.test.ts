@@ -751,13 +751,13 @@ it("cannot stop a freshly renewed volume using a stale deadline snapshot", async
 });
 
 describe("a volume the provider reports as still settling (pending, not failed)", () => {
-  const leased = async (id: string) => {
+  const leased = async (id: string, payload: Record<string, any> = {}) => {
     const workId = randomUUID();
     await getPool().query(
       `INSERT INTO compute_resource_work
         (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
-       VALUES ($1,'volume',$2,'provision_volume',$3,'{}','in_progress',1,'worker-1',NOW(),NOW(),NOW())`,
-      [workId, id, `provision:${id}:${workId}`],
+       VALUES ($1,'volume',$2,'provision_volume',$3,$4,'in_progress',1,'worker-1',NOW(),NOW(),NOW())`,
+      [workId, id, `provision:${id}:${workId}`, JSON.stringify(payload)],
     );
     return {
       id: workId,
@@ -765,10 +765,218 @@ describe("a volume the provider reports as still settling (pending, not failed)"
       resource_id: id,
       action: "provision_volume",
       idempotency_key: `provision:${id}:${workId}`,
-      payload: {},
+      payload,
       attempt: 1,
     } as any;
   };
+  const HOUR = 60 * 60_000;
+  const creating = () =>
+    new RetryableComputeWorkError(
+      "a Hyperstack volume is still creating",
+      new Date(Date.now() + 30_000),
+      null,
+      { state: "creating", deadline_ms: HOUR },
+    );
+  const retryRows = async (id: string) =>
+    (
+      await getPool().query(
+        `SELECT payload, not_before FROM compute_resource_work
+          WHERE resource_id=$1 AND idempotency_key LIKE 'retry:%'`,
+        [id],
+      )
+    ).rows;
+  const retryingEvents = async (id: string) =>
+    (
+      await getPool().query(
+        `SELECT details FROM compute_resource_events
+          WHERE resource_kind='volume' AND resource_id=$1 AND status='retrying'`,
+        [id],
+      )
+    ).rows;
+
+  it("before its deadline: retried with backoff, the first-pending time recorded on the volume, and a retrying event recorded", async () => {
+    const f = await fixture("gcp");
+    (ensureProviderComputeVolume as jest.Mock).mockRejectedValueOnce(
+      creating(),
+    );
+    await processComputeWorkWithLease(await leased(f.id), "worker-1");
+    expect((await getComputeVolumeById(f.id))!.state).not.toBe("failed");
+    const [retry] = await retryRows(f.id);
+    expect(retry.payload).toMatchObject({ pending_attempts: 1 });
+    // (the episode's start is on the volume row, for every later action)
+    expect(
+      ((await getComputeVolumeById(f.id))!.metadata as any).provider_pending,
+    ).toMatchObject({ state: "creating", since: expect.any(String) });
+    const events = await retryingEvents(f.id);
+    expect(events).toHaveLength(1);
+    expect(events[0].details).toMatchObject({
+      error: expect.stringMatching(/still creating/),
+      retry_at: expect.any(String),
+    });
+  });
+
+  const markPending = async (id: string, since: number, lastSeen: number) => {
+    const v = (await getComputeVolumeById(id))!;
+    await updateComputeVolume(id, {
+      metadata: {
+        ...(v.metadata ?? {}),
+        provider_pending: {
+          state: "creating",
+          since: new Date(since).toISOString(),
+          last_seen: new Date(lastSeen).toISOString(),
+        },
+      },
+    });
+  };
+
+  it("past its deadline since it was first pending (recorded on the volume): failed with how long it was stuck, no retry, and the course is charged nothing", async () => {
+    const f = await fixture("gcp");
+    const since = Date.now() - HOUR - 1000;
+    await markPending(f.id, since, Date.now() - 60_000);
+    (ensureProviderComputeVolume as jest.Mock).mockRejectedValueOnce(
+      creating(),
+    );
+    await processComputeWorkWithLease(await leased(f.id), "worker-1");
+    const failed = (await getComputeVolumeById(f.id))!;
+    expect(failed.state).toBe("failed");
+    expect(failed.error).toMatch(
+      `stuck in creating since ${new Date(since).toISOString()}`,
+    );
+    expect(await retryRows(f.id)).toEqual([]);
+    // (it never became ready, so nothing is metered for it)
+    await meterCourseVolume(failed);
+    expect(
+      (
+        await getPool().query(
+          "SELECT id FROM purchases WHERE tag LIKE 'course-compute:%' AND account_id=$1",
+          [f.payer],
+        )
+      ).rows,
+    ).toHaveLength(0);
+  });
+
+  it("a fresh work chain after the deadline (another scan, a new action, no payload) can't restart the clock: it fails at once", async () => {
+    const f = await fixture("gcp");
+    await markPending(f.id, Date.now() - 2 * HOUR, Date.now() - 60_000);
+    (inspectProviderComputeVolume as jest.Mock).mockRejectedValueOnce(
+      creating(),
+    );
+    const workId = randomUUID();
+    await getPool().query(
+      `INSERT INTO compute_resource_work
+        (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
+       VALUES ($1,'volume',$2,'reconcile_volume',$3,'{}','in_progress',1,'worker-1',NOW(),NOW(),NOW())`,
+      [workId, f.id, `scan:${workId}`],
+    );
+    await updateComputeVolume(f.id, { ready_at: new Date() } as any);
+    await processComputeWorkWithLease(
+      {
+        id: workId,
+        resource_kind: "volume",
+        resource_id: f.id,
+        action: "reconcile_volume",
+        idempotency_key: `scan:${workId}`,
+        payload: {},
+        attempt: 1,
+      } as any,
+      "worker-1",
+    );
+    expect((await getComputeVolumeById(f.id))!.error).toMatch(
+      /stuck in creating since/,
+    );
+    expect(await retryRows(f.id)).toEqual([]);
+  });
+
+  it("(control) a recorded episode last seen long ago is a new one: retried, not failed", async () => {
+    const f = await fixture("gcp");
+    await markPending(f.id, Date.now() - 3 * HOUR, Date.now() - 2 * HOUR);
+    (ensureProviderComputeVolume as jest.Mock).mockRejectedValueOnce(
+      creating(),
+    );
+    await processComputeWorkWithLease(await leased(f.id), "worker-1");
+    expect((await getComputeVolumeById(f.id))!.state).not.toBe("failed");
+    expect(await retryRows(f.id)).toHaveLength(1);
+  });
+
+  it("(control) a delete pending for 2 hours is still retried: its deadline is 24 hours", async () => {
+    const f = await fixture("gcp");
+    await markPending(f.id, Date.now() - 2 * HOUR, Date.now() - 60_000);
+    await markComputeVolumeDeleteRequested({
+      id: f.id,
+      account_id: f.student,
+    } as any).catch(() => undefined);
+    await getPool().query(
+      "UPDATE compute_volumes SET desired_state='deleted' WHERE id=$1",
+      [f.id],
+    );
+    (deleteProviderComputeVolume as jest.Mock).mockRejectedValueOnce(
+      new RetryableComputeWorkError(
+        "a Hyperstack volume is still reserved",
+        new Date(Date.now() + 30_000),
+        null,
+        { state: "reserved", deadline_ms: 24 * HOUR },
+      ),
+    );
+    const workId = randomUUID();
+    await getPool().query(
+      `INSERT INTO compute_resource_work
+        (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
+       VALUES ($1,'volume',$2,'delete_volume',$3,'{}','in_progress',1,'worker-1',NOW(),NOW(),NOW())`,
+      [workId, f.id, `delete:${workId}`],
+    );
+    await processComputeWorkWithLease(
+      {
+        id: workId,
+        resource_kind: "volume",
+        resource_id: f.id,
+        action: "delete_volume",
+        idempotency_key: `delete:${workId}`,
+        payload: {},
+        attempt: 1,
+      } as any,
+      "worker-1",
+    );
+    expect((await getComputeVolumeById(f.id))!.state).not.toBe("failed");
+    expect(await retryRows(f.id)).toHaveLength(1);
+  });
+
+  it("a provision retry that a reconcile got ahead of (the volume became available meanwhile): stays ready, no failure, no second create", async () => {
+    // (a volume with no course funding, as most are)
+    const owner = randomUUID();
+    const id = randomUUID();
+    await getPool().query("INSERT INTO accounts (account_id) VALUES ($1)", [
+      owner,
+    ]);
+    await getPool().query(
+      `INSERT INTO compute_volumes (id,name,owner_account_id,owning_bay_id,provider,region,zone,role,funding_mode,
+      size_gb,desired_size_gb,effective_size_gb,state,desired_state,attachment_state,attachment_generation,created_at,metadata)
+      VALUES ($1,'plain-home',$2,$3,'gcp','us-central1','us-central1-a','home','account-prepaid',10,10,10,'requested','ready','detached',0,NOW(),'{}')`,
+      [id, owner, getConfiguredBayId()],
+    );
+    // 1. provision sees it still creating: a retry is queued
+    (ensureProviderComputeVolume as jest.Mock).mockRejectedValueOnce(
+      creating(),
+    );
+    await processComputeWorkWithLease(await leased(id), "worker-1");
+    expect(await retryRows(id)).toHaveLength(1);
+    // 2. the reconcile scan gets ahead of it: available, so ready
+    await work(id, "reconcile_volume");
+    const ready = (await getComputeVolumeById(id))!;
+    expect(ready.ready_at).toBeInstanceOf(Date);
+    expect((ready.metadata as any).provider_pending).toBeUndefined();
+    // 3. the delayed provision retry runs: nothing changes
+    await processComputeWorkWithLease(await leased(id), "worker-1");
+    const after = (await getComputeVolumeById(id))!;
+    expect(after.state).toBe("ready");
+    expect(after.ready_at).toEqual(ready.ready_at);
+    expect(ensureProviderComputeVolume).toHaveBeenCalledTimes(1);
+    const failures = await getPool().query(
+      `SELECT id FROM compute_resource_events
+        WHERE resource_kind='volume' AND resource_id=$1 AND status='failure'`,
+      [id],
+    );
+    expect(failures.rows).toEqual([]);
+  });
   const retries = async (id: string) =>
     (
       await getPool().query(

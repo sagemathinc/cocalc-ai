@@ -3,7 +3,13 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { RetryableComputeWorkError } from "./retryable-error";
+import {
+  boundedPendingRetry,
+  pendingSince,
+  PROVIDER_PENDING_KEY,
+  RetryableComputeWorkError,
+  withoutProviderPending,
+} from "./retryable-error";
 import {
   effectiveVmCapabilities,
   getManagedComputeProviderCapabilities,
@@ -4167,11 +4173,9 @@ async function provisionVolume(volume: ComputeVolumeRow) {
     if (volume.ready_at) return await reconcileVolume(volume);
     volume = await refreshCourseVolumeForProvider(volume);
   }
-  if (volume.ready_at) {
-    throw new Error(
-      `refusing to recreate previously ready compute volume '${volume.name}'`,
-    );
-  }
+  // (already ready, e.g. a provision retry that a reconcile got ahead of:
+  //  never created again; reconciled instead, which never recreates either)
+  if (volume.ready_at) return await reconcileVolume(volume);
   const provisioning = (await updateComputeVolume(volume.id, {
     state: "provisioning",
     error: null,
@@ -4186,7 +4190,7 @@ async function provisionVolume(volume: ComputeVolumeRow) {
     effective_size_gb: disk.size_gb,
     ready_at: volume.ready_at ?? new Date(),
     error: null,
-    metadata: { ...(volume.metadata ?? {}), provider: disk },
+    metadata: { ...withoutProviderPending(volume.metadata), provider: disk },
   }))!;
   await appendComputeVolumeEvent({
     volume: next,
@@ -4417,7 +4421,10 @@ async function reconcileVolume(volume: ComputeVolumeRow) {
           ? "reserved"
           : "detached",
     error: null,
-    metadata: { ...(volume.metadata ?? {}), provider: observed },
+    metadata: {
+      ...withoutProviderPending(volume.metadata),
+      provider: observed,
+    },
   });
   if (next && hasCourseVolumeFunding(next)) await reconcileVolumeBilling(next);
 }
@@ -5034,7 +5041,7 @@ export async function processComputeWorkWithLease(
       duration_ms: Date.now() - startedAt,
     });
   } catch (err) {
-    const error = `${err}`.slice(0, 4000);
+    let error = `${err}`.slice(0, 4000);
     if (
       row.action === REPAIR_PLAN_ACTION ||
       row.action === REPAIR_APPLY_ACTION
@@ -5066,7 +5073,54 @@ export async function processComputeWorkWithLease(
       duration_ms: Date.now() - startedAt,
       err,
     });
-    if (err instanceof RetryableComputeWorkError) {
+    // (a pending provider state is retried with backoff, but not forever:
+    //  past its deadline it fails like any other error, with the reason)
+    let retryAt =
+      err instanceof RetryableComputeWorkError ? err.retryAt : undefined;
+    let retryPayload = row.payload;
+    let retrying = err instanceof RetryableComputeWorkError;
+    if (err instanceof RetryableComputeWorkError && err.pending) {
+      const now = Date.now();
+      const attempts = Number(row.payload?.pending_attempts) || 0;
+      // (a volume's pending episode is recorded on its row, so no other
+      //  action, scan or requeue restarts its clock)
+      const volume =
+        row.resource_kind === "volume"
+          ? await getComputeVolumeById(row.resource_id)
+          : undefined;
+      const since = pendingSince(
+        volume
+          ? (volume.metadata as any)?.[PROVIDER_PENDING_KEY]
+          : row.payload?.[PROVIDER_PENDING_KEY],
+        now,
+      );
+      const marker = {
+        state: err.pending.state,
+        since: new Date(since).toISOString(),
+        last_seen: new Date(now).toISOString(),
+      };
+      if (volume) {
+        await updateComputeVolume(volume.id, {
+          metadata: {
+            ...(volume.metadata ?? {}),
+            [PROVIDER_PENDING_KEY]: marker,
+          },
+        });
+      }
+      const next = boundedPendingRetry({ since, attempts }, err.pending, now);
+      if (next.give_up) {
+        retrying = false;
+        error = `${next.message}: ${error}`.slice(0, 4000);
+      } else {
+        retryAt = next.retryAt;
+        retryPayload = {
+          ...(row.payload ?? {}),
+          pending_attempts: next.attempts,
+          ...(volume ? {} : { [PROVIDER_PENDING_KEY]: marker }),
+        };
+      }
+    }
+    if (retrying && err instanceof RetryableComputeWorkError && retryAt) {
       const vm =
         row.resource_kind === "vm"
           ? await getComputeVmById(row.resource_id)
@@ -5089,8 +5143,26 @@ export async function processComputeWorkWithLease(
           status: "retrying",
           details: {
             error,
-            retry_at: err.retryAt.toISOString(),
+            retry_at: retryAt.toISOString(),
           },
+        });
+      }
+      // (a volume's retry is recorded too: the reason and when it is next
+      //  tried; its state and error are left as they are)
+      const volume =
+        row.resource_kind === "volume"
+          ? await getComputeVolumeById(row.resource_id)
+          : undefined;
+      if (volume) {
+        await appendComputeVolumeEvent({
+          volume,
+          actor_kind: "worker",
+          action: row.action,
+          idempotency_key: `${row.idempotency_key}:retrying`,
+          old_state: volume.state,
+          new_state: volume.state,
+          status: "retrying",
+          details: { error, retry_at: retryAt.toISOString() },
         });
       }
       // Keep the work lease active until every resource write is complete.
@@ -5109,9 +5181,9 @@ export async function processComputeWorkWithLease(
         resource_kind: row.resource_kind,
         resource_id: row.resource_id,
         action: row.action,
-        idempotency_key: `retry:${row.resource_id}:${row.action}:${err.retryAt.toISOString()}`,
-        payload: row.payload,
-        not_before: err.retryAt,
+        idempotency_key: `retry:${row.resource_id}:${row.action}:${retryAt.toISOString()}`,
+        payload: retryPayload,
+        not_before: retryAt,
       });
       return;
     }
