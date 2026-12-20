@@ -13,6 +13,14 @@ const mockDeletes: number[] = [];
 // what each delete was told the volume must still be (checked by the cloud
 // layer on every fresh read)
 const mockDeleteExpected: any[] = [];
+const mockVolumeCreates: any[] = [];
+const mockVolumeUpdates: any[] = [];
+jest.mock("../volume-db", () => ({
+  updateComputeVolume: async (_id: string, patch: any) => {
+    mockVolumeUpdates.push(patch);
+    return undefined;
+  },
+}));
 let mockPrefix = "cocalc-hs-abcdef";
 let mockMachines: any[] | undefined;
 const mockMachineLoads: any[] = [];
@@ -34,6 +42,17 @@ jest.mock("@cocalc/cloud", () => {
     }
     async getVolume(id: number) {
       return mockVolumesById.get(id);
+    }
+    async createVolume(opts: any) {
+      mockVolumeCreates.push(opts);
+      return {
+        id: 99,
+        name: opts.name,
+        size: opts.size_gb,
+        status: "available",
+        environment: { name: "cocalc-hs-abcdef-canada-1" },
+        attachments: [],
+      };
     }
     async deleteVolume(id: number, _creds: any, expected: any) {
       mockDeletes.push(id);
@@ -105,6 +124,8 @@ beforeEach(() => {
   mockVolumesById.clear();
   mockDeletes.length = 0;
   mockDeleteExpected.length = 0;
+  mockVolumeCreates.length = 0;
+  mockVolumeUpdates.length = 0;
   mockPrefix = "cocalc-hs-abcdef";
   mockMachines = undefined;
   mockMachineLoads.length = 0;
@@ -615,5 +636,65 @@ describe("a volume whose create succeeded but whose id was never recorded (the h
       client.searchVolumes = real;
     }
     expect(mockDeletes).toEqual([]);
+  });
+});
+
+describe("a create whose outcome was never recorded is resolved before any new create", () => {
+  const creds = { apiKey: "k", prefix: "cocalc-hs-abcdef" } as any;
+  const spec = { name: "cocalc-vol-y", size_gb: 50 } as any;
+  const row = (attemptedAgoMs?: number): any => ({
+    id: "vol-row",
+    provider_disk_id: "cocalc-vol-y",
+    region: "CANADA-1",
+    desired_size_gb: 50,
+    metadata:
+      attemptedAgoMs == null
+        ? {}
+        : {
+            hyperstack_create_attempted_at: new Date(
+              Date.now() - attemptedAgoMs,
+            ).toISOString(),
+          },
+  });
+  const made = {
+    id: 90,
+    name: "cocalc-vol-y",
+    size: 50,
+    status: "available",
+    environment: { name: "cocalc-hs-abcdef-canada-1" },
+    attachments: [],
+  };
+
+  it("a first create: the attempt is recorded before the create, then it creates once", async () => {
+    await adapter.volumes!.ensure(row(), spec, creds);
+    expect(mockVolumeUpdates).toEqual([
+      {
+        metadata: {
+          hyperstack_create_attempted_at: expect.any(String),
+        },
+      },
+    ]);
+    expect(mockVolumeCreates).toHaveLength(1);
+  });
+
+  it("an earlier attempt, recent, and nothing found yet: refused, nothing created again", async () => {
+    await expect(
+      adapter.volumes!.ensure(row(60_000), spec, creds),
+    ).rejects.toThrow("has no known outcome yet");
+    expect(mockVolumeCreates).toEqual([]);
+    expect(mockVolumeUpdates).toEqual([]);
+  });
+
+  it("an earlier attempt that did make the volume: adopted (through the adoption checks), no second create", async () => {
+    mockVolumes = [made];
+    await expect(
+      adapter.volumes!.ensure(row(60_000), spec, creds),
+    ).resolves.toMatchObject({ id: "90" });
+    expect(mockVolumeCreates).toEqual([]);
+  });
+
+  it("an earlier attempt long enough ago, still nothing found: created", async () => {
+    await adapter.volumes!.ensure(row(11 * 60_000), spec, creds);
+    expect(mockVolumeCreates).toHaveLength(1);
   });
 });

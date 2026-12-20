@@ -30,6 +30,7 @@ import { setHyperstackConfig } from "@cocalc/cloud/hyperstack/config";
 import { MANAGED_COMPUTE_PROVIDER_CAPABILITIES } from "@cocalc/util/compute-vm-providers";
 import type { VolumeDetails } from "@cocalc/util/compute/cloud/hyperstack/api-types";
 import { getComputeVmConfig } from "../config";
+import { updateComputeVolume } from "../volume-db";
 import {
   isUnderHyperstackPrefix,
   requireHyperstackNamespace,
@@ -53,6 +54,10 @@ import {
 } from "./types";
 
 const ALLOWED_INGRESS = new Set(["tcp:22", "tcp:443"]);
+
+// (see volumes.ensure: an earlier create with no recorded outcome)
+const HYPERSTACK_CREATE_ATTEMPTED = "hyperstack_create_attempted_at";
+export const HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS = 10 * 60_000;
 
 async function context(_region?: string) {
   const config = await getComputeVmConfig();
@@ -396,13 +401,41 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
   publicEgressBytes: async () => 0,
 
   volumes: {
-    ensure: async (volume, spec, creds) =>
-      hyperstackVolumeObservation(
+    // A create whose outcome was never recorded (its call failed without a
+    // clear answer, or the hub stopped) is resolved before any new create:
+    // the volume it made is adopted through the adoption checks; while none
+    // is found and the earlier attempt is recent, nothing is created again
+    // (it may not be listed yet). The marker is written before each create;
+    // the worker's success write, from the row read before it, drops it.
+    ensure: async (volume, spec, creds) => {
+      const existing = await findVolume(volume, creds);
+      if (existing) return hyperstackVolumeObservation(existing);
+      const attempted = Date.parse(
+        `${(volume.metadata as any)?.[HYPERSTACK_CREATE_ATTEMPTED] ?? ""}`,
+      );
+      if (
+        Number.isFinite(attempted) &&
+        Date.now() - attempted < HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS
+      ) {
+        throw new Error(
+          `an earlier create of Hyperstack volume '${volume.provider_disk_id}' has no known outcome yet; it isn't created again before ${new Date(
+            attempted + HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS,
+          ).toISOString()}`,
+        );
+      }
+      await updateComputeVolume(volume.id, {
+        metadata: {
+          ...(volume.metadata ?? {}),
+          [HYPERSTACK_CREATE_ATTEMPTED]: new Date().toISOString(),
+        },
+      });
+      return hyperstackVolumeObservation(
         await hyperstackCloud.createVolume(
           { name: spec.name, size_gb: spec.size_gb, region: volume.region },
           creds,
         ),
-      ),
+      );
+    },
     inspect: async (volume, creds) => {
       const found = await findVolume(volume, creds);
       return found ? hyperstackVolumeObservation(found) : undefined;
