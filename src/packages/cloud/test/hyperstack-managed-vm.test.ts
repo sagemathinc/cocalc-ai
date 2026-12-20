@@ -240,11 +240,13 @@ const spec = (overrides: any = {}) =>
     gpu: { type: "RTX-A6000", count: 1 },
     ...overrides,
   }) as any;
-const runtime = (id: number) =>
+// (with the name CoCalc recorded for the VM: addVm's default name)
+const runtime = (id: number, instance_name: string | undefined = `vm-${id}`) =>
   ({
     provider: "hyperstack",
     instance_id: String(id),
     ssh_user: "ubuntu",
+    metadata: { instance_name },
   }) as any;
 function addVm(status: string, extra: Partial<FakeVm> = {}): number {
   const id = mockState.nextId++;
@@ -803,14 +805,33 @@ describe.each([
       expect(mockState.calls).toEqual([]);
     });
 
-    it("a VM in this site's environment whose name lacks the site's VM prefix is never touched", async () => {
+    it("a VM in this site's environment whose name isn't the one recorded for it is never touched", async () => {
       const id = addVm("ACTIVE", { name: "someone-else-vm" });
-      const site = { ...creds, namePrefix: "cocalc-vm-" };
       await expect(
         _entry === "stopHost"
-          ? cloud.stopHost(runtime(id), site)
-          : cloud.deleteHost(runtime(id), site),
-      ).rejects.toThrow("not one of this site's");
+          ? cloud.stopHost(runtime(id), creds)
+          : cloud.deleteHost(runtime(id), creds),
+      ).rejects.toThrow(`not 'vm-${id}'`);
+      expect(mockState.calls).toEqual([]);
+    });
+
+    it("a prefix of the recorded name is not the name: never touched", async () => {
+      const id = addVm("ACTIVE", { name: "cocalc-vm-abc-x" });
+      await expect(
+        _entry === "stopHost"
+          ? cloud.stopHost(runtime(id, "cocalc-vm-abc"), creds)
+          : cloud.deleteHost(runtime(id, "cocalc-vm-abc"), creds),
+      ).rejects.toThrow("nothing was done");
+      expect(mockState.calls).toEqual([]);
+    });
+
+    it("no recorded name: refused, never touched", async () => {
+      const id = addVm("ACTIVE");
+      await expect(
+        _entry === "stopHost"
+          ? cloud.stopHost(runtime(id, ""), creds)
+          : cloud.deleteHost(runtime(id, ""), creds),
+      ).rejects.toThrow("no recorded name");
       expect(mockState.calls).toEqual([]);
     });
 

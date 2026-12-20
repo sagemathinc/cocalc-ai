@@ -392,10 +392,15 @@ describe("capabilities", () => {
 });
 
 describe("each site's own namespace on a shared Hyperstack account", () => {
-  it("the context's prefix is this site's Hyperstack namespace, and its VM names carry the site's VM prefix", async () => {
+  it("the context's prefix is this site's Hyperstack namespace; a VM is identified by the name recorded on its row, never a recomputed prefix", async () => {
     const { creds } = (await adapter.getContext!("CANADA-1")) as any;
     expect(creds.prefix).toBe("cocalc-hs-abcdef");
-    expect(creds.namePrefix).toBe("cocalc-vm-");
+    expect(creds.namePrefix).toBeUndefined();
+    expect(
+      adapter.runtimeMetadata({
+        metadata: { provider_instance_name: "cocalc-vm-0123" },
+      } as any),
+    ).toEqual({ instance_name: "cocalc-vm-0123" });
   });
 
   it("two sites (abcdef, abcdefg) on one account: neither finds, attaches or deletes the other's volume", async () => {

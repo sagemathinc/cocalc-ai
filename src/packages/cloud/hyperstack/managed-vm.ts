@@ -78,10 +78,6 @@ export type HyperstackManagedVmCreds = {
   /** Namespace of this deployment's managed VMs, e.g. "cocalc-vm"; names
    * their environment and inert key pair in each region. */
   prefix: string;
-  /** The prefix this site's VM names start with (delimiter included, e.g.
-   * "cocalc-vm-"): a VM by id whose name lacks it is never stopped or
-   * deleted. */
-  namePrefix?: string;
   catalog?: { images?: Image[] };
 };
 
@@ -561,13 +557,23 @@ export async function adoptableVolume(
   return fresh;
 }
 
+/** The name CoCalc recorded for the instance (the VM row's, or an orphan's
+ * as listed), passed in the runtime's metadata. */
+function recordedInstanceName(runtime: HostRuntime): string | undefined {
+  const name = runtime.metadata?.instance_name;
+  return typeof name === "string" && name ? name : undefined;
+}
+
 /** Delete an instance, never with a volume attached, and only one of this
- * site's (its environment under `prefix`). Gone (an authoritative 404) is
- * done; a delete is made only after detachAndConfirm confirmed every
- * volume free. */
+ * site's: its environment is under `prefix` and its name is exactly the one
+ * CoCalc recorded for it (`name`, from the VM's row, never recomputed, so a
+ * deployment setting that changes how new names are made doesn't strand an
+ * existing VM). Gone (an authoritative 404) is done; a delete is made only
+ * after detachAndConfirm confirmed every volume free. */
 async function removeInstance(
   id: number,
-  creds: Pick<HyperstackManagedVmCreds, "prefix" | "namePrefix">,
+  name: string | undefined,
+  creds: Pick<HyperstackManagedVmCreds, "prefix">,
 ): Promise<void> {
   const first = await readVm(id);
   if (first.gone) return;
@@ -580,9 +586,14 @@ async function removeInstance(
       `Hyperstack VM ${id} is in environment '${vm.environment?.name ?? ""}', not this site's; nothing was done`,
     );
   }
-  if (creds.namePrefix && !`${vm.name ?? ""}`.startsWith(creds.namePrefix)) {
+  if (!name) {
     throw new Error(
-      `Hyperstack VM ${id} is named '${vm.name ?? ""}', not one of this site's; nothing was done`,
+      `Hyperstack VM ${id}: CoCalc has no recorded name for it, so it can't be confirmed as this VM; nothing was done`,
+    );
+  }
+  if (`${vm.name ?? ""}` !== name) {
+    throw new Error(
+      `Hyperstack VM ${id} is named '${vm.name ?? ""}', not '${name}'; nothing was done`,
     );
   }
   if (`${vm.status ?? ""}`.toUpperCase() !== "DELETING") {
@@ -635,7 +646,7 @@ export class HyperstackManagedVmCloud implements CloudProvider {
         id: existing.id,
         status: existing.status,
       });
-      await removeInstance(existing.id, creds);
+      await removeInstance(existing.id, spec.name, creds);
     } else if (existing) {
       logger.info("createHost: adopting existing VM", {
         name: spec.name,
@@ -724,7 +735,11 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     creds: HyperstackManagedVmCreds,
   ): Promise<void> {
     useApiKey(creds);
-    await removeInstance(parseInstanceId(runtime.instance_id), creds);
+    await removeInstance(
+      parseInstanceId(runtime.instance_id),
+      recordedInstanceName(runtime),
+      creds,
+    );
   }
 
   async deleteHost(
@@ -732,7 +747,11 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     creds: HyperstackManagedVmCreds,
   ): Promise<void> {
     useApiKey(creds);
-    await removeInstance(parseInstanceId(runtime.instance_id), creds);
+    await removeInstance(
+      parseInstanceId(runtime.instance_id),
+      recordedInstanceName(runtime),
+      creds,
+    );
   }
 
   /** A volume in this deployment's environment for the region. */

@@ -27,7 +27,6 @@ import { setHyperstackConfig } from "@cocalc/cloud/hyperstack/config";
 import { MANAGED_COMPUTE_PROVIDER_CAPABILITIES } from "@cocalc/util/compute-vm-providers";
 import type { VolumeDetails } from "@cocalc/util/compute/cloud/hyperstack/api-types";
 import { getComputeVmConfig } from "../config";
-import { managedComputeVmProviderPrefix } from "../resource-names";
 import {
   isUnderHyperstackPrefix,
   requireHyperstackNamespace,
@@ -65,11 +64,7 @@ async function context(_region?: string) {
   //  see hyperstack-namespace.ts; nothing is done on Hyperstack without it)
   setHyperstackConfig({ apiKey });
   const { prefix } = await requireHyperstackNamespace();
-  const creds: HyperstackManagedVmCreds = {
-    apiKey,
-    prefix,
-    namePrefix: managedComputeVmProviderPrefix(config.environment),
-  };
+  const creds: HyperstackManagedVmCreds = { apiKey, prefix };
   return { config, creds };
 }
 
@@ -337,7 +332,11 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
   resolveSpec: async (_vm, managed) => managed,
   // cloud-init user_data, which Hyperstack does not return
   carriesInstanceHostKey: true,
-  runtimeMetadata: () => ({}),
+  // (the name CoCalc recorded at create: a stop or delete by id goes ahead
+  //  only on a server with exactly this name; see removeInstance)
+  runtimeMetadata: (vm) => ({
+    instance_name: vm.metadata?.provider_instance_name,
+  }),
   bootstrapSshKeysScript: managedVmSshKeysBootstrapScript,
   bootstrapSshHostIdentityScript: managedVmSshHostIdentityBootstrapScript,
   // The path Hyperstack reported when the volume was attached; there is no
