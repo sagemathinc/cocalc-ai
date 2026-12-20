@@ -20,6 +20,7 @@ import type {
   Image as HyperstackImage,
 } from "@cocalc/util/compute/cloud/hyperstack/api-types";
 import { sendSelfHostCommand } from "@cocalc/server/self-host/commands";
+import { HYPERSTACK_PROJECT_HOSTS_DISABLED } from "./project-host-provider-offered";
 
 export type ProviderCredsContext = {
   settings: Awaited<ReturnType<typeof getServerSettings>>;
@@ -174,13 +175,7 @@ function getGcpCatalogFetchOptions(settings: ProviderCredsContext["settings"]) {
   return { projectId: parsed.project_id, credentials: parsed };
 }
 
-/** Hyperstack project hosts are turned off in this version: Hyperstack's
- * list calls are paged, and this provider read only the first page, so a
- * host's lookups could be incomplete. Every operation through the provider
- * context refuses, whatever project_hosts_hyperstack_enabled says, until
- * the replacement Hyperstack support lands. */
-export const HYPERSTACK_PROJECT_HOSTS_DISABLED =
-  "Hyperstack project hosts are turned off in this version of CoCalc: nothing was done on Hyperstack. Existing Hyperstack project hosts need to be removed in the Hyperstack console.";
+export { HYPERSTACK_PROJECT_HOSTS_DISABLED };
 
 // (no catalog is fetched, as with no API key: see
 //  HYPERSTACK_PROJECT_HOSTS_DISABLED)

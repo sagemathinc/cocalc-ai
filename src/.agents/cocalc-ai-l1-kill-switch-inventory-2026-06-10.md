@@ -34,8 +34,9 @@ These settings are dynamic server settings, not environment variables, so they c
 
 ### Hyperstack project hosts are turned off in code
 
-In this version every Hyperstack project-host operation refuses, whatever `project_hosts_hyperstack_enabled` says. The old provider read only the first page of Hyperstack's paged list calls, so its lookups could be incomplete. The replacement Hyperstack support (managed VMs) reads every page. Until then:
+In this version Hyperstack project hosts are refused at admission, regardless of the setting, and every action on an existing Hyperstack project host is refused before anything is changed. The old provider read only the first page of Hyperstack's paged list calls, so its lookups could be incomplete. The replacement Hyperstack support (managed VMs) reads every page. Until then:
 
+- Turn `project_hosts_hyperstack_enabled` off on every site: while it is on, the host creation dialog still offers Hyperstack, and every attempt is refused.
 - Remove any remaining Hyperstack project hosts in the Hyperstack console. CoCalc no longer acts on them.
 - Never delete a Hyperstack resource that a CoCalc host record calls "deprovisioned", or that looks orphaned, without first reading that resource by its id. A missing entry in a list read is not proof that a resource is gone, nor that it is unused.
 

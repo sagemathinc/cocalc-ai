@@ -59,6 +59,8 @@ describe("Hyperstack project hosts are turned off", () => {
         {},
       ),
     ).resolves.toBe("unknown");
+    // (a guard: the reconcile must never go back to deciding from a
+    //  Hyperstack list read)
     expect(mockGetVolumes).not.toHaveBeenCalled();
   });
 });
