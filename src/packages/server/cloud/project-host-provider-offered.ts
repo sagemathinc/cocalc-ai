@@ -30,8 +30,11 @@ export function assertHostProviderNotTurnedOff(cloud: unknown): void {
 }
 
 /** Refuses to create a project host on, or switch one to, a provider that is
- * not offered for new project hosts. Existing hosts keep working: their
- * owners can still start, stop, deprovision and delete them. */
+ * not offered for new project hosts. For Nebius, existing hosts keep
+ * working: their owners can still start, stop, deprovision and delete them.
+ * Hyperstack is refused here regardless of the setting, and actions on
+ * existing Hyperstack hosts are refused too (assertHostProviderNotTurnedOff
+ * on the lifecycle and provider paths). */
 export async function assertProjectHostProviderOffered(
   cloud: unknown,
   settings?: Record<string, unknown>,
