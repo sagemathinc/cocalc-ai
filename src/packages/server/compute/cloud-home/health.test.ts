@@ -45,7 +45,13 @@ jest.mock("@cocalc/backend/logger", () => {
   return { __esModule: true, default: logger, getLogger: logger };
 });
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({}),
+  getServerSettings: async () => ({
+    // (every managed VM provider's switch on, as on a site that uses them)
+    compute_vm_gcp_enabled: true,
+    project_hosts_nebius_enabled: true,
+    compute_vm_hyperstack_enabled: true,
+    compute_vm_runpod_enabled: true,
+  }),
 }));
 
 function deps(

@@ -33,7 +33,14 @@ jest.mock("@cocalc/server/project-host/admission", () =>
   require("./__tests__/policy-source").mockPolicySource(),
 );
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({ compute_vm_course_funding_enabled: true }),
+  getServerSettings: async () => ({
+    compute_vm_course_funding_enabled: true,
+    // (every managed VM provider's switch on, as on a site that uses them)
+    compute_vm_gcp_enabled: true,
+    project_hosts_nebius_enabled: true,
+    compute_vm_hyperstack_enabled: true,
+    compute_vm_runpod_enabled: true,
+  }),
 }));
 jest.mock("@cocalc/server/bay-directory", () => ({
   resolveAccountHomeBay: async () => ({
