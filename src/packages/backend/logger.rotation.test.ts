@@ -5,11 +5,13 @@
 
 import { spawn } from "child_process";
 import {
+  appendFileSync,
   chmodSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
@@ -109,6 +111,90 @@ describe("RotatingLogFile", () => {
       "b2 (before b checks)",
     ]);
     expect(lines(file).sort()).toEqual(["a3", "b3"]);
+  });
+
+  test("two writers past the limit at once: the second neither renames nor loses the rotated log", async () => {
+    // The interleaving a check-then-rename would lose: B checks while the
+    // path is still the old, too-large file, but only after A has started
+    // its rotation. Without the rotation lock B would rename the old file
+    // itself, and A would then rename B's new file over log.1.
+    writeFileSync(file, "old-1\nold-2 0123456789012345678901234567890123\n");
+    let b: RotatingLogFile | undefined;
+    let bDuringA: string[] = [];
+    const a = new RotatingLogFile(file, 20, undefined, {
+      ...MANUAL,
+      hooks: {
+        beforeRename: () => {
+          // A holds the lock; the path is still the old file, past the limit
+          b!.check();
+          bDuringA = lines(file);
+        },
+      },
+    });
+    b = new RotatingLogFile(file, 20, undefined, MANUAL);
+    a.check(); // A rotates; B's check runs inside A's rotation
+    expect(bDuringA).toEqual([
+      "old-1",
+      "old-2 0123456789012345678901234567890123",
+    ]);
+    b.check(); // B follows A's rotation instead of rotating again
+    a.write("a-new\n");
+    b.write("b-new\n");
+    await flush(a);
+    await flush(b);
+    a.check();
+    b.check();
+    await close(a, b);
+    expect(lines(`${file}.1`)).toEqual([
+      "old-1",
+      "old-2 0123456789012345678901234567890123",
+    ]);
+    expect(lines(file).sort()).toEqual(["a-new", "b-new"]);
+    expect(() => statSync(`${file}.rotate-lock`)).toThrow();
+  });
+
+  test("a writer that checked before another writer's whole rotation re-checks inside the lock", async () => {
+    // B checks (old file, past the limit) and starts rotating; before B takes
+    // the lock, A rotates completely and A's new file is already past the
+    // limit too. Inside the lock B must see that the path is no longer its
+    // file and follow it, not rename A's new file over log.1.
+    writeFileSync(file, "old 0123456789012345678901234567890\n");
+    const a = new RotatingLogFile(file, 20, undefined, MANUAL);
+    const b = new RotatingLogFile(file, 20, undefined, {
+      ...MANUAL,
+      hooks: {
+        beforeLock: () => {
+          a.check(); // A rotates: log -> log.1, a new log
+          appendFileSync(file, "a-new 0123456789012345678901234567890\n");
+        },
+      },
+    });
+    b.check();
+    b.write("b-after\n");
+    await close(a, b);
+    expect(lines(`${file}.1`)).toEqual(["old 0123456789012345678901234567890"]);
+    expect(lines(file)).toEqual([
+      "a-new 0123456789012345678901234567890",
+      "b-after",
+    ]);
+  });
+
+  test("a rotation lock left by a dead writer is removed, then rotation proceeds", async () => {
+    writeFileSync(file, "x".repeat(40) + "\n");
+    const lock = `${file}.rotate-lock`;
+    writeFileSync(lock, "");
+    const log = new RotatingLogFile(file, 20, undefined, MANUAL);
+    log.check(); // a fresh lock: another writer is rotating, so back off
+    expect(() => statSync(`${file}.1`)).toThrow();
+    const old = Date.now() / 1000 - 120;
+    utimesSync(lock, old, old);
+    log.check(); // stale: removed
+    expect(() => statSync(lock)).toThrow();
+    log.check(); // rotates
+    log.write("after\n");
+    await close(log);
+    expect(lines(`${file}.1`)).toEqual(["x".repeat(40)]);
+    expect(lines(file)).toEqual(["after"]);
   });
 
   test("rotation while another process holds the file open", async () => {

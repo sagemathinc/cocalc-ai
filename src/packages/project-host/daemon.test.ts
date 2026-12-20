@@ -2122,6 +2122,16 @@ describe("project-host daemon stop", () => {
     expect(resolved.env.COCALC_PROJECT_RUNNER_MOUNTPOINT).toBeUndefined();
   });
 
+  it("turns debug log size rotation off on project hosts unless the host env sets it", () => {
+    process.env.COCALC_DATA = mkTempDir("cocalc-project-host-daemon-");
+    delete process.env.COCALC_DEBUG_FILE_MAX_BYTES;
+    expect(__test__.resolveEnv(0).env.COCALC_DEBUG_FILE_MAX_BYTES).toBe("0");
+    process.env.COCALC_DEBUG_FILE_MAX_BYTES = "52428800";
+    expect(__test__.resolveEnv(0).env.COCALC_DEBUG_FILE_MAX_BYTES).toBe(
+      "52428800",
+    );
+  });
+
   it("uses /mnt/cocalc for both file-server and runner when it is btrfs", () => {
     jest.spyOn(fs, "readFileSync").mockImplementation(((file, ...args) => {
       if (file === "/proc/mounts") {

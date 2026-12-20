@@ -13,6 +13,7 @@ process.env.DEBUG_HIDE_DATE = "yes"; // since we supply it ourselves
 
 import debug, { Debugger } from "debug";
 import {
+  closeSync,
   createWriteStream,
   fchmodSync,
   fstatSync,
@@ -20,6 +21,7 @@ import {
   openSync,
   renameSync,
   statSync,
+  unlinkSync,
   type Stats,
   type WriteStream,
 } from "fs";
@@ -39,6 +41,10 @@ function maxFileSizeBytes(): number {
   const n = Number(raw);
   return Number.isFinite(n) && n >= 0 ? n : DEFAULT_MAX_FILE_SIZE_BYTES;
 }
+
+// A rotation lock older than this was left by a writer that died while
+// rotating (a rotation takes milliseconds); the next writer removes it.
+const STALE_ROTATE_LOCK_MS = 60_000;
 
 const COCALC = debug("cocalc");
 
@@ -62,9 +68,11 @@ function isTestRuntime(): boolean {
 //   or when check() is called). If the path is no longer the file this writer
 //   has open (another writer rotated it, or it was removed), the writer
 //   reopens the path, so it never keeps writing into a renamed file.
-// - The first writer that sees the path's size past maxBytes renames it to
-//   "<file>.1" (replacing an older one), but only if the path is still the
-//   file it has open, and recreates the path with the old file's mode.
+// - A writer that sees the path's size past maxBytes takes the rotation lock
+//   ("<file>.rotate-lock", O_EXCL), re-checks there that the path is still
+//   the file it has open and still too large, renames it to "<file>.1"
+//   (replacing an older one) and recreates the path with the old file's
+//   mode. A writer that finds the lock taken follows at its next check.
 // - Lines still buffered in a replaced stream land in the renamed file in
 //   order; lines from up to one interval after another writer's rotation
 //   land in "<file>.1". No line is dropped.
@@ -81,15 +89,26 @@ export class RotatingLogFile {
   private lastCheck = 0;
   private readonly checkIntervalMs: number;
   private readonly now: () => number;
+  // test-only: beforeLock runs when a rotation starts, before the lock;
+  // beforeRename runs inside the lock, just before the rename
+  private readonly hooks: {
+    beforeLock?: () => void;
+    beforeRename?: () => void;
+  };
 
   constructor(
     public readonly file: string,
     private readonly maxBytes: number,
     private readonly onError: (err: Error) => void = () => {},
-    opts: { checkIntervalMs?: number; now?: () => number } = {},
+    opts: {
+      checkIntervalMs?: number;
+      now?: () => number;
+      hooks?: { beforeLock?: () => void; beforeRename?: () => void };
+    } = {},
   ) {
     this.checkIntervalMs = opts.checkIntervalMs ?? 1000;
     this.now = opts.now ?? Date.now;
+    this.hooks = opts.hooks ?? {};
     this.open();
   }
 
@@ -174,26 +193,72 @@ export class RotatingLogFile {
     }
   }
 
+  // Rotation is serialized between writers by an O_EXCL lock file next to the
+  // log. Inside the lock the writer re-checks that the path is still its own
+  // file and still past the limit, then renames. Without the lock, a writer
+  // that checked before another writer's rename could rename that writer's
+  // NEW file over "<file>.1" and lose the rotated log.
   private rotate(mode: number): void {
-    // Re-check identity right before the rename: if another writer rotated
-    // in the meantime, follow it instead of renaming its new file.
+    const lock = `${this.file}.rotate-lock`;
+    this.hooks.beforeLock?.();
+    let lockFd: number;
     try {
-      const st = statSync(this.file);
-      if (st.ino !== this.ino || st.dev !== this.dev) {
-        this.reopen(this.mode);
-        return;
-      }
-      renameSync(this.file, `${this.file}.1`);
+      lockFd = openSync(lock, "wx", 0o600);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-        this.reopen(mode);
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        // Another writer is rotating: follow it at the next check. A lock
+        // left by a writer that died mid-rotation is removed after a while.
+        this.removeStaleLock(lock);
         return;
       }
-      // Keep logging to the current file; try again at the next check.
       this.onError(err as Error);
       return;
     }
-    this.reopen(mode);
+    try {
+      let st: Stats;
+      try {
+        st = statSync(this.file);
+      } catch (_) {
+        this.reopen(this.mode);
+        return;
+      }
+      if (st.ino !== this.ino || st.dev !== this.dev) {
+        // rotated by another writer since this writer's check: follow it
+        this.reopen(this.mode);
+        return;
+      }
+      if (!(this.maxBytes > 0 && st.size > this.maxBytes)) return;
+      this.hooks.beforeRename?.();
+      try {
+        renameSync(this.file, `${this.file}.1`);
+      } catch (err) {
+        // Keep logging to the current file; try again at the next check.
+        this.onError(err as Error);
+        return;
+      }
+      this.reopen(mode);
+    } finally {
+      try {
+        closeSync(lockFd);
+      } catch (_) {
+        // ignore
+      }
+      try {
+        unlinkSync(lock);
+      } catch (_) {
+        // ignore
+      }
+    }
+  }
+
+  private removeStaleLock(lock: string): void {
+    try {
+      if (Date.now() - statSync(lock).mtimeMs > STALE_ROTATE_LOCK_MS) {
+        unlinkSync(lock);
+      }
+    } catch (_) {
+      // gone already, or not ours to remove
+    }
   }
 
   end(): void {

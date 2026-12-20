@@ -796,6 +796,14 @@ function resolveEnv(index: number): {
   if (!env.DEBUG_FILE) {
     env.DEBUG_FILE = logPath;
   }
+  // No size rotation on project hosts until the log retention design lands
+  // (production logs must be kept for 30 days; log + log.1 alone would keep
+  // less on a busy host). The logs are archived on each start as before;
+  // writers still follow a rotation, and stdio has its own file. Set
+  // COCALC_DEBUG_FILE_MAX_BYTES in the host env file to turn rotation on.
+  if (env.COCALC_DEBUG_FILE_MAX_BYTES == null) {
+    env.COCALC_DEBUG_FILE_MAX_BYTES = "0";
+  }
   if (!env.DEBUG_CONSOLE) {
     env.DEBUG_CONSOLE = "no";
   }
