@@ -174,15 +174,20 @@ function getGcpCatalogFetchOptions(settings: ProviderCredsContext["settings"]) {
   return { projectId: parsed.project_id, credentials: parsed };
 }
 
+/** Hyperstack project hosts are turned off in this version: Hyperstack's
+ * list calls are paged, and this provider read only the first page, so a
+ * host's lookups could be incomplete. Every operation through the provider
+ * context refuses, whatever project_hosts_hyperstack_enabled says, until
+ * the replacement Hyperstack support lands. */
+export const HYPERSTACK_PROJECT_HOSTS_DISABLED =
+  "Hyperstack project hosts are turned off in this version of CoCalc: nothing was done on Hyperstack. Existing Hyperstack project hosts need to be removed in the Hyperstack console.";
+
+// (no catalog is fetched, as with no API key: see
+//  HYPERSTACK_PROJECT_HOSTS_DISABLED)
 function getHyperstackCatalogFetchOptions(
-  settings: ProviderCredsContext["settings"],
-) {
-  const { hyperstack_api_key } = settings;
-  if (!hyperstack_api_key) {
-    return undefined;
-  }
-  const prefix = getProviderPrefix("hyperstack", settings);
-  return { apiKey: hyperstack_api_key, prefix };
+  _settings: ProviderCredsContext["settings"],
+): undefined {
+  return undefined;
 }
 
 function getLambdaCatalogFetchOptions(
@@ -253,19 +258,8 @@ const SERVER_PROVIDER_OVERRIDES: Record<ProviderId, ServerProviderOverrides> = {
       `/dev/disk/by-id/google-${spec.name}-scratch`,
   },
   hyperstack: {
-    getCreds: async ({ settings, sshPublicKeys, prefix }) => {
-      const { hyperstack_api_key } = settings;
-      if (!hyperstack_api_key) {
-        throw new Error("hyperstack_api_key is not configured");
-      }
-      const sshPublicKey = requireSshPublicKey(sshPublicKeys, "Hyperstack");
-      const catalog = await loadHyperstackCatalog();
-      return {
-        apiKey: hyperstack_api_key,
-        sshPublicKey,
-        prefix,
-        catalog,
-      };
+    getCreds: async () => {
+      throw new Error(HYPERSTACK_PROJECT_HOSTS_DISABLED);
     },
     getCatalogFetchOptions: getHyperstackCatalogFetchOptions,
     getBootstrapDataDiskDevices: () =>

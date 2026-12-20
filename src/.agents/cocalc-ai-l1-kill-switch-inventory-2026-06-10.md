@@ -32,6 +32,13 @@ These settings are dynamic server settings, not environment variables, so they c
 | Limit new signups by domain/Google SSO       | Google SSO signup mode and allowed-domain settings                                                                                                                                                               |
 | Egress/usage pressure controls               | Existing admin limits and monitoring settings                                                                                                                                                                    |
 
+### Hyperstack project hosts are turned off in code
+
+In this version every Hyperstack project-host operation refuses, whatever `project_hosts_hyperstack_enabled` says. The old provider read only the first page of Hyperstack's paged list calls, so its lookups could be incomplete. The replacement Hyperstack support (managed VMs) reads every page. Until then:
+
+- Remove any remaining Hyperstack project hosts in the Hyperstack console. CoCalc no longer acts on them.
+- Never delete a Hyperstack resource that a CoCalc host record calls "deprovisioned", or that looks orphaned, without first reading that resource by its id. A missing entry in a list read is not proof that a resource is gone, nor that it is unused.
+
 ## Still Gaps After First Pass
 
 | Gap                          | Why it is not covered yet                                                                                                                                                                     | Proposed next step                                                                     |
