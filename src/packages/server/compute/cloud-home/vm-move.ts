@@ -122,6 +122,7 @@ export function stoppedVmProviderChangeUpdates(
     vm.id,
     environment,
     getManagedComputeProviderCapabilities(provider).maxResourceNameLength,
+    provider,
   );
   const {
     runtime: _runtime,

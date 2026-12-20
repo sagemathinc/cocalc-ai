@@ -170,3 +170,77 @@ describe("provider name length limits", () => {
     );
   });
 });
+
+describe("Hyperstack names don't depend on COCALC_COMPUTE_DEPLOYMENT_ID", () => {
+  const names = () =>
+    (["production", "staging"] as const).flatMap((environment) => [
+      managedComputeVmProviderName(ID, environment, 50, "hyperstack"),
+      managedComputeVolumeProviderName(ID, environment, 50, "hyperstack"),
+    ]);
+
+  it("the same ids give the same names, set or unset, and they are what the hub made before the variable existed", () => {
+    const unset = names();
+    expect(unset).toEqual([
+      "cocalc-vm-1234567812344abc9def1234",
+      "cocalc-vol-1234567812344abc9def1234",
+      "cocalc-staging-vm-1234567812344abc9def1234",
+      "cocalc-staging-vol-1234567812344abc9def1234",
+    ]);
+    expect(unset[0]).toBe(managedComputeVmProviderName(ID, "production", 50));
+    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "isolated-19200";
+    expect(names()).toEqual(unset);
+    for (const name of unset) expect(name.length).toBeLessThanOrEqual(50);
+  });
+
+  it("(control) GCP and Nebius names still follow the variable", () => {
+    const unset = managedComputeVmProviderName(
+      ID,
+      "production",
+      undefined,
+      "gcp",
+    );
+    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "isolated-19200";
+    expect(
+      managedComputeVmProviderName(ID, "production", undefined, "gcp"),
+    ).not.toBe(unset);
+    expect(
+      managedComputeVmProviderName(ID, "production", undefined, "nebius"),
+    ).toBe(managedComputeVmProviderName(ID, "production"));
+  });
+
+  it("the generic orphan sweep never takes a Hyperstack name as its own, set or unset (a lost row's /home volume is never deleted as a boot disk)", () => {
+    for (const deployment of [undefined, "isolated-19200"]) {
+      if (deployment) process.env.COCALC_COMPUTE_DEPLOYMENT_ID = deployment;
+      else delete process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
+      for (const name of names()) {
+        const environment = name.includes("staging") ? "staging" : "production";
+        expect(computeResourceIsOwned(name, environment)).toBe(false);
+        expect(computeResourceIsOwned(name, environment, "vol")).toBe(false);
+        expect(computeResourceIsOwned(`${name}-boot`, environment)).toBe(false);
+      }
+    }
+  });
+});
+
+describe("a VM moved to Hyperstack gets the deployment-independent name", () => {
+  it("with COCALC_COMPUTE_DEPLOYMENT_ID set, the moved VM's name is the same as without it", () => {
+    const { stoppedVmProviderChangeUpdates } =
+      require("./cloud-home/vm-move") as typeof import("./cloud-home/vm-move");
+    const moved = () =>
+      stoppedVmProviderChangeUpdates(
+        { id: ID, metadata: {} } as any,
+        "hyperstack",
+        "production",
+      );
+    const unset = moved();
+    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "isolated-19200";
+    const set = moved();
+    expect(set.metadata.provider_instance_name).toBe(
+      "cocalc-vm-1234567812344abc9def1234",
+    );
+    expect(set.metadata.provider_instance_name).toBe(
+      unset.metadata.provider_instance_name,
+    );
+    expect(set.provider_instance_id).toBe(unset.provider_instance_id);
+  });
+});

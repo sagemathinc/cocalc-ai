@@ -1858,6 +1858,7 @@ export async function createVm(
     id,
     config.environment,
     capabilities.maxResourceNameLength,
+    provider,
   );
   let vm = await insertComputeVm(
     {
@@ -2170,6 +2171,7 @@ export async function createVolume(
         id,
         config.environment,
         getManagedComputeProviderCapabilities(provider).maxResourceNameLength,
+        provider,
       ),
       state: "requested",
       desired_state: "ready",
