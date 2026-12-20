@@ -624,7 +624,9 @@ async function finalizeDedicatedHostPurchaseRowByIdLocal({
   await pool.query(
     `
       UPDATE purchases
-      SET period_end = $2::timestamp,
+      -- (never before the purchase's own start: no reversed period; a
+      --  purchase closed at or before its start is zero-length, cost 0)
+      SET period_end = GREATEST($2::timestamp, period_start),
           cost = COALESCE(
             cost,
             ROUND(

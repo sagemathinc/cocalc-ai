@@ -973,6 +973,12 @@ describe("funding switches: one at a time, applied only as requested, never stra
       [randomUUID(), id, `provision:${id}`],
     );
     await runQueued(id, 1).catch(() => {});
+    // (the provision itself completed: only billing was held back)
+    const { rows: done } = await getPool().query(
+      "SELECT state FROM compute_resource_work WHERE resource_id=$1 AND action='provision_volume'",
+      [id],
+    );
+    expect(done.map((r) => r.state)).toEqual(["done"]);
     expect(await purchases(id)).toEqual([]);
   });
 
@@ -989,6 +995,34 @@ describe("funding switches: one at a time, applied only as requested, never stra
     const rows = await purchases(id);
     expect(rows).toHaveLength(1);
     expect(rows[0].cost).not.toBeNull();
+  });
+
+  it("a deletion completed while a purchase's open was paused inside spend: no reversed purchase", async () => {
+    const { id } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    // (a new rate, so the next reconcile opens a new purchase)
+    await setComputeVolumeBillingRate(id, rate("0.72"));
+    const real = jest.requireActual("@cocalc/server/project-host/spend");
+    (
+      spend.reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mockImplementationOnce(async (...args: any[]) => {
+      // (paused here, the volume is deleted completely: its billing closed)
+      await markDeleting(id);
+      await work(id, "delete_volume");
+      expect((await getComputeVolumeById(id))!.deleted_at).toBeTruthy();
+      await real.reconcileDedicatedHostPurchaseSessionForAccount(...args);
+    });
+    await work(id, "resize_volume");
+    const rows = await purchases(id);
+    expect(rows[0].cost).toBeCloseTo(1.44, 2);
+    for (const r of rows) {
+      expect(r.end_ago).not.toBeNull();
+      // (no period ends before it starts)
+      expect(r.end_ago).toBeLessThanOrEqual(r.start_ago);
+    }
+    // (the race really opened a purchase after the deletion: zero-length)
+    expect(rows.length).toBeGreaterThan(1);
+    for (const r of rows.slice(1)) expect(r.cost).toBe(0);
   });
 
   it("a volume deleted an hour ago, found while its purchase was being opened: closed at its deletion, not now", async () => {
@@ -1091,4 +1125,23 @@ describe("the funding sweep's alert for a billing change not yet applied", () =>
     await enforceComputeVolumeFunding();
     expect(alerted(id)).toBe(true);
   });
+});
+
+it("the alert: billing left closed while another request waits is measured by the older of the two ages", async () => {
+  const { id, owner } = await volume("account-prepaid");
+  await reconcile(id, "account-prepaid");
+  await request(id, owner, "account-postpaid");
+  await getPool().query(
+    `UPDATE compute_volumes SET billing_state='closed', billing_updated_at=NOW() - interval '2 hours',
+       metadata=jsonb_set(metadata,'{billing,pending_since}',to_jsonb(NOW()::timestamptz)) WHERE id=$1`,
+    [id],
+  );
+  (adminAlert as jest.Mock).mockClear();
+  await enforceComputeVolumeFunding();
+  expect(
+    (adminAlert as jest.Mock).mock.calls.some(
+      ([a]: any[]) =>
+        `${a?.subject}`.includes("billing change") && `${a?.body}`.includes(id),
+    ),
+  ).toBe(true);
 });

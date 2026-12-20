@@ -264,7 +264,8 @@ export async function updateComputeVolume(
     )
     .join(" || ");
   // (stripped from the incoming metadata whenever it has billing, even if
-  //  the row has none of them yet: only their writers set them)
+  //  the row has none of them yet: only their writers set them. Billing
+  //  metadata that isn't an object fails the write, fail-closed.)
   const terms = (i: number) =>
     `CASE WHEN COALESCE(metadata->'billing','{}'::jsonb) ?| array[${termKeys.map((k) => `'${k}'`).join(",")}]
               OR COALESCE($${i}::jsonb,'{}'::jsonb) ? 'billing'

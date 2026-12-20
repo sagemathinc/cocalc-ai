@@ -1309,7 +1309,7 @@ describe("a volume's billing terms belong to their own writers", () => {
   });
 });
 
-describe("a funding switch on a volume deleted meanwhile", () => {
+describe("a funding switch recorded after its volume was deleted", () => {
   it("isn't recorded (switched: false), whatever is pending", async () => {
     const volume = await insertComputeVolume(volumeInput());
     await beginComputeVolumeFundingTransition(volume.id, "account-postpaid");

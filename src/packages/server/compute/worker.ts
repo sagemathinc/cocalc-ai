@@ -927,13 +927,20 @@ export async function enforceComputeVolumeFunding() {
         billing.pending_funding_mode &&
         billing.pending_funding_mode !== volume.funding_mode;
       const stamped = Date.parse(`${billing.pending_since ?? ""}`);
+      const billedAt = Date.parse(`${volume.billing_updated_at ?? ""}`);
+      const recovering =
+        volume.billing_state === "transitioning" ||
+        volume.billing_state === "closed";
+      // (both at once: billing closed while another request waits; the older
+      //  of the two ages, so neither hides the other)
       const since = outstanding
         ? Number.isFinite(stamped)
-          ? stamped
-          : Date.parse(`${volume.billing_updated_at ?? ""}`)
-        : volume.billing_state === "transitioning" ||
-            volume.billing_state === "closed"
-          ? Date.parse(`${volume.billing_updated_at ?? ""}`)
+          ? volume.billing_state === "closed" && Number.isFinite(billedAt)
+            ? Math.min(stamped, billedAt)
+            : stamped
+          : billedAt
+        : recovering
+          ? billedAt
           : NaN;
       const switching =
         Number.isFinite(since) && Date.now() - since > UNAPPLIED_TERMS_ALERT_MS;
