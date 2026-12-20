@@ -2935,6 +2935,24 @@ function leaseExpired(vm: ComputeVmRow): boolean {
   return !!vm.expires_at && vm.expires_at.valueOf() <= Date.now();
 }
 
+/** A VM whose instance was observed running: ready, once its address is
+ * the reserved one. */
+async function markObservedRunningReady(
+  vm: ComputeVmRow,
+  instance: { public_ip?: string | null } | undefined,
+) {
+  if (
+    vm.public_ip &&
+    instance?.public_ip &&
+    instance.public_ip !== vm.public_ip
+  ) {
+    throw new Error(
+      `running VM public IP drifted from reserved address '${vm.public_ip}' to '${instance.public_ip}'`,
+    );
+  }
+  return await markReady(vm, (instance ?? {}) as any);
+}
+
 async function start(vm: ComputeVmRow) {
   if (leaseExpired(vm)) {
     // (re-read after the locked step: an extension committed meanwhile wins,
@@ -2949,18 +2967,23 @@ async function start(vm: ComputeVmRow) {
       incomplete_stop_attempts: 0,
     });
   }
-  // A provider switched off starts nothing: an existing stopped instance
-  // isn't started, machine-changed or given an address, and nothing is
-  // reserved for it; the VM is stopped with the reason. One already running
-  // (or still in transition) is handled as before.
+  // A provider switched off starts nothing, and this branch always ends the
+  // work, from ONE observation: an existing stopped instance isn't started,
+  // machine-changed, repriced, replaced or given an address, and nothing is
+  // reserved for it; the VM is stopped with the reason. One still in
+  // transition is left as it is. One already running is only marked ready
+  // (its address checked), nothing else.
   if (
     !runningVmWorkAlreadySatisfied(vm) &&
     (await providerSwitchedOff(vm.provider))
   ) {
-    const status = (await inspectAndRecordProviderComputeVm(vm)).status;
-    const disposition = providerStartDisposition(status);
+    const observed = await inspectAndRecordProviderComputeVm(vm);
+    const disposition = providerStartDisposition(observed.status);
     if (disposition === "wait") return;
     if (disposition !== "ready") return await stopForProviderTurnedOff(vm);
+    // (the funding checks a running VM gets, which reserve nothing)
+    await refreshCourseVmForProvider(vm);
+    return await markObservedRunningReady(vm, observed.instance);
   }
   await refreshCourseVmForProvider(vm);
   if (runningVmWorkAlreadySatisfied(vm)) return;
@@ -2994,16 +3017,7 @@ async function start(vm: ComputeVmRow) {
     if (disposition === "wait") return;
   }
   if (disposition === "ready") {
-    if (
-      vm.public_ip &&
-      observed.instance?.public_ip &&
-      observed.instance.public_ip !== vm.public_ip
-    ) {
-      throw new Error(
-        `running VM public IP drifted from reserved address '${vm.public_ip}' to '${observed.instance.public_ip}'`,
-      );
-    }
-    return await markReady(vm, observed.instance ?? {});
+    return await markObservedRunningReady(vm, observed.instance);
   }
   // A stopped Nebius instance whose preset, platform or Spot cap no longer
   // matches the VM (a machine change, or a new cap) is replaced, never started
