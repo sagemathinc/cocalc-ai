@@ -4522,7 +4522,9 @@ export const CREATE_OUTCOME_UNKNOWN_MS = 30 * 60_000;
  * running for it; the worker's provisioning, attach and ready writes are
  * fenced on deletion, so work that started earlier can't bring it back. The
  * audit event records the evidence, the actor and the row's provider fields
- * as they were. It never calls the provider. */
+ * as they were. Its only provider call is the strict, read-only lookup
+ * (providerComputeVolumeSettlementAbsent) after the window: it never
+ * creates, changes or deletes anything at the provider. */
 export async function settleNeverCreatedComputeVolume(opts: {
   volume_id: string;
   actor_account_id: string;
@@ -4605,9 +4607,9 @@ export async function settleNeverCreatedComputeVolume(opts: {
           --  state, no provider record of any kind)
           AND NOT (COALESCE(v.metadata,'{}'::jsonb) ? 'provider_pending')
           AND COALESCE(v.metadata->'provider','null'::jsonb) = 'null'::jsonb
-          -- (nor a create whose outcome may still be unknown: within the
-          --  10 minutes a late disk can still appear)
-          -- (no create attempted since the checks above)
+          -- (no create attempted since the checks above: those refused a
+          --  create whose outcome may still be unknown, within
+          --  CREATE_OUTCOME_UNKNOWN_MS of its attempt)
           AND COALESCE(v.metadata->'provider_create_attempt'->>'at','') = $2
           AND NOT EXISTS (
             SELECT 1 FROM compute_resource_work w

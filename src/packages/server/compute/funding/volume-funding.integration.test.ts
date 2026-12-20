@@ -14,6 +14,7 @@ import {
   handleComputeWork,
   processComputeWorkWithLease,
   settleNeverCreatedComputeVolume,
+  CREATE_OUTCOME_UNKNOWN_MS,
   SettleNeverCreatedRefused,
   volumeWorkForTests,
 } from "../worker";
@@ -1446,6 +1447,68 @@ describe("an admin settles a failed volume that never became ready and that the 
     expect((await getComputeVolumeById(f.id))!.deleted_at).toBeFalsy();
   });
 
+  describe("the window's edge belongs to the window", () => {
+    // (attempted at a fixed time; its outcome is known only AFTER
+    //  attempt + CREATE_OUTCOME_UNKNOWN_MS, not at that instant)
+    const attempt = Date.now() - 60 * 60_000;
+    const knownAfter = attempt + CREATE_OUTCOME_UNKNOWN_MS;
+    afterEach(() => jest.restoreAllMocks());
+
+    it("a request at exactly the end of the window: refused", async () => {
+      const { f, v } = await failedCreate();
+      await setMeta(f.id, "provider_create_attempt", {
+        op: "create",
+        at: new Date(attempt).toISOString(),
+      });
+      jest.spyOn(Date, "now").mockReturnValue(knownAfter);
+      await expect(
+        settleNeverCreatedComputeVolume({
+          volume_id: f.id,
+          actor_account_id: randomUUID(),
+          evidence: evidence(v, {
+            checked_at: new Date(knownAfter).toISOString(),
+          }),
+        }),
+      ).rejects.toThrow("no known outcome");
+      jest.restoreAllMocks();
+      expect((await getComputeVolumeById(f.id))!.deleted_at).toBeFalsy();
+    });
+
+    it("evidence checked at exactly the end of the window: refused", async () => {
+      const { f, v } = await failedCreate();
+      await setMeta(f.id, "provider_create_attempt", {
+        op: "create",
+        at: new Date(attempt).toISOString(),
+      });
+      await expect(
+        settleNeverCreatedComputeVolume({
+          volume_id: f.id,
+          actor_account_id: randomUUID(),
+          evidence: evidence(v, {
+            checked_at: new Date(knownAfter).toISOString(),
+          }),
+        }),
+      ).rejects.toThrow("checked_at must be after");
+      expect((await getComputeVolumeById(f.id))!.deleted_at).toBeFalsy();
+    });
+
+    it("(control) evidence checked 1 ms after the window, requested after it: settled", async () => {
+      const { f, v } = await failedCreate();
+      await setMeta(f.id, "provider_create_attempt", {
+        op: "create",
+        at: new Date(attempt).toISOString(),
+      });
+      await settleNeverCreatedComputeVolume({
+        volume_id: f.id,
+        actor_account_id: randomUUID(),
+        evidence: evidence(v, {
+          checked_at: new Date(knownAfter + 1).toISOString(),
+        }),
+      });
+      expect((await getComputeVolumeById(f.id))!.deleted_at).toBeTruthy();
+    });
+  });
+
   it("(control) the attempt's window over, evidence checked after it, the provider read finds nothing: settled", async () => {
     const { f, v } = await failedCreate();
     await setMeta(f.id, "provider_create_attempt", {
@@ -1996,5 +2059,29 @@ describe("site-funded usage is recorded only while a volume exists", () => {
     await work(id, "provision_volume");
     expect((await getComputeVolumeById(id))!.ready_at).toBeTruthy();
     for (const seconds of await usage(id)) expect(seconds).toBeLessThan(5);
+  });
+
+  it("a volume deleted 100 s ago: usage ends at the deletion, once, however often its delete work runs", async () => {
+    // ready 500 s ago, billed through 600 s ago, deleted 100 s ago: the site
+    // paid for 400 s (ready to deleted), not 500 s (ready to now)
+    const id = await siteVolume();
+    await getPool().query(
+      `UPDATE compute_volumes SET state='deleted', desired_state='deleted', billing_state='active',
+       ready_at=NOW() - interval '500 seconds', deleted_at=NOW() - interval '100 seconds',
+       metadata=jsonb_set(metadata,'{delete_requested_by}','"human"') WHERE id=$1`,
+      [id],
+    );
+    const deletedAt = (await getComputeVolumeById(id))!.deleted_at!;
+    for (let run = 0; run < 2; run++) {
+      await work(id, "delete_volume");
+      const row = (await getComputeVolumeById(id))!;
+      expect(row.billing_state).toBe("closed");
+      expect(new Date(row.billing_updated_at!).valueOf()).toBe(
+        new Date(deletedAt).valueOf(),
+      );
+      const recorded = await usage(id);
+      expect(recorded).toHaveLength(1);
+      expect(recorded[0]).toBeCloseTo(400, 0);
+    }
   });
 });

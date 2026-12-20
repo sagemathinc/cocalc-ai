@@ -1472,8 +1472,9 @@ export async function providerComputeVolumeSettlementAbsent(
       `${getComputeProviderAdapter(volume.provider).capabilities.label} has no strict read that can prove a volume absent, so its volumes aren't settled this way; resolve it at the provider`,
     );
   }
-  const { creds } = await context(volume.provider, volume.region);
-  return await ops.settlementAbsent(volume, creds);
+  // (no shared context: that can do a provider's first-use setup; the strict
+  //  read makes its own, read-only)
+  return await ops.settlementAbsent(volume);
 }
 
 export async function inspectProviderComputeVolume(volume: ComputeVolumeRow) {

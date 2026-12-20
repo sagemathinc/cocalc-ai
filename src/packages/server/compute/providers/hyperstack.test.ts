@@ -839,7 +839,7 @@ describe("the strict read a settlement needs", () => {
     region: "CANADA-1",
     metadata: {},
   };
-  const absent = () => adapter.volumes!.settlementAbsent!(row, creds);
+  const absent = () => adapter.volumes!.settlementAbsent!(row);
 
   it("no volume of the name in the complete list: absent", async () => {
     mockVolumes = [
@@ -852,10 +852,27 @@ describe("the strict read a settlement needs", () => {
     ["in another site's environment", { environment: { name: "other-env" } }],
     ["with no environment at all", {}],
     ["differing only in case", { name: "COCALC-VOL-S" }],
+    ["padded with whitespace", { name: " cocalc-vol-s " }],
+    ["shortened by the provider", { name: "cocalc-vol" }],
   ])("a volume of the name %s: present (blocks)", async (_what, extra) => {
     mockVolumes = [{ id: 2, name: "cocalc-vol-s", ...extra }];
     await expect(absent()).resolves.toBe(false);
   });
+
+  it.each([
+    ["no name", null],
+    ["a number", 42],
+    ["whitespace only", "   "],
+    ["padded", " cocalc-vol-s"],
+    ["upper case", "COCALC-VOL-S"],
+  ])(
+    "a target name that is %s: refused before any read, never absent",
+    async (_what, name) => {
+      await expect(
+        adapter.volumes!.settlementAbsent!({ ...row, provider_disk_id: name }),
+      ).rejects.toThrow("can't be proved absent");
+    },
+  );
 
   it("an incomplete or malformed list: refused, never taken as absent", async () => {
     const client = jest.requireMock("@cocalc/cloud/hyperstack/client") as any;

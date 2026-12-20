@@ -392,7 +392,7 @@ export const DANGEROUS_RPC_DECISIONS: Record<string, DangerousRpcDecision> = {
   "compute.settleNeverCreatedCloudVolume": {
     decision: "fresh-auth-required",
     reason:
-      "site admins only: marks a never-ready volume deleted and closes its billing on the owning bay; audited, checked with a second factor",
+      "site admins only: marks a never-ready volume deleted and closes its billing on the owning bay; audited; a fresh session, and a second factor if the admin has one enrolled",
   },
   "compute.renewCloudVolume": {
     decision: "fresh-auth-required",

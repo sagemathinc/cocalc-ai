@@ -65,6 +65,12 @@ export const HYPERSTACK_VOLUME_PENDING_RETRY_MS = 30_000;
 
 // how long a volume may stay settling before the work fails with the reason:
 // creating or adopting it, 1 hour; deleting it, 24 hours
+// the provider names a settlement can check: as this site creates them
+// (cocalc-vol-...: lowercase letters, digits and hyphens)
+const SETTLEMENT_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+// a listed name this long or longer that ours begins with counts as ours
+const SETTLEMENT_NAME_MIN_PREFIX = 10;
+
 export const HYPERSTACK_VOLUME_PENDING_DEADLINE_MS = 60 * 60_000;
 export const HYPERSTACK_VOLUME_DELETE_PENDING_DEADLINE_MS = 24 * 60 * 60_000;
 
@@ -482,17 +488,42 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
         return found ? hyperstackVolumeObservation(found) : undefined;
       }),
     // (a settlement's strict read: the complete list, every page, or it
-    //  throws; any volume of the name, in any environment, means present)
-    settlementAbsent: async (volume, creds) => {
-      useApiKey(creds);
-      const name = `${volume.provider_disk_id ?? ""}`;
-      if (!name) throw new Error("the volume has no provider name");
+    //  throws; any volume of the name, in any environment, means present.
+    //  Read-only: its own context, which needs this hub's existing namespace
+    //  binding and claim, and never makes them.)
+    settlementAbsent: async (volume) => {
+      const name = volume.provider_disk_id;
+      // (only a name in the form this site creates: anything else can't be
+      //  matched reliably, so it isn't proved absent)
+      if (typeof name !== "string" || !SETTLEMENT_NAME_RE.test(name)) {
+        throw new Error(
+          "the volume's provider name isn't one this site creates, so it can't be proved absent",
+        );
+      }
+      const { apiKey } = await getHyperstackComputeSettings();
+      if (!apiKey) throw new Error("the Hyperstack API key is not configured");
+      setHyperstackConfig({ apiKey });
+      await requireHyperstackNamespace({ existingOnly: true });
       // (every volume, unfiltered: the provider's own search isn't relied on
       //  to match names, e.g. by case)
       const all = await searchVolumes();
-      return !all.some(
-        (v) => `${v.name ?? ""}`.toLowerCase() === name.toLowerCase(),
-      );
+      const want = name.toLowerCase();
+      return !all.some((v) => {
+        // (a reply row without a usable name proves nothing: refused)
+        if (typeof v?.name !== "string" || !v.name.trim()) {
+          throw new Error(
+            "Hyperstack's volume list has an entry without a name; nothing is taken from it",
+          );
+        }
+        const listed = v.name.trim().toLowerCase();
+        // (the same name, or one it begins with, should the provider ever
+        //  have shortened it)
+        return (
+          listed === want ||
+          (listed.length >= SETTLEMENT_NAME_MIN_PREFIX &&
+            want.startsWith(listed))
+        );
+      });
     },
     resize: async () => {
       throw new Error("Hyperstack volumes can't be enlarged");
