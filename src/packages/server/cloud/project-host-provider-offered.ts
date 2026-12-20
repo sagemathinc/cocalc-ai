@@ -13,9 +13,10 @@ export const NEBIUS_PROJECT_HOSTS_SETTING =
   "project_hosts_nebius_hosts_enabled";
 
 /** Hyperstack project hosts are turned off in this version: refused at
- * admission, regardless of the setting, and every action on an existing
- * Hyperstack project host is refused before anything is changed, until the
- * replacement lands. */
+ * admission, regardless of the setting, and the lifecycle and provider
+ * actions on an existing Hyperstack project host (start, stop, restart,
+ * delete, deprovision, machine change, queued host work) are refused before
+ * anything is changed, until the replacement lands. */
 export const HYPERSTACK_PROJECT_HOSTS_DISABLED =
   "Hyperstack project hosts are turned off in this version of CoCalc: nothing was done. Existing Hyperstack project hosts need to be removed in the Hyperstack console.";
 
