@@ -43,9 +43,21 @@ describe("assertProjectHostProviderOffered", () => {
   });
 
   it("never blocks other providers, and doesn't read settings for them", async () => {
-    for (const cloud of ["gcp", "hyperstack", "self-host", undefined, ""]) {
+    for (const cloud of ["gcp", "self-host", undefined, ""]) {
       await expect(assertProjectHostProviderOffered(cloud)).resolves.toBe(
         undefined,
+      );
+    }
+    expect(mockGetServerSettings).not.toHaveBeenCalled();
+  });
+
+  it("refuses Hyperstack project hosts at admission, regardless of the setting, without reading settings", async () => {
+    mockGetServerSettings.mockResolvedValue({
+      project_hosts_hyperstack_enabled: true,
+    });
+    for (const cloud of ["hyperstack", "HYPERSTACK"]) {
+      await expect(assertProjectHostProviderOffered(cloud)).rejects.toThrow(
+        /Hyperstack project hosts are turned off/,
       );
     }
     expect(mockGetServerSettings).not.toHaveBeenCalled();

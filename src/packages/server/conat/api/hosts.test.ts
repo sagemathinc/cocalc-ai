@@ -2065,6 +2065,49 @@ describe("hosts.createHost", () => {
     expect(queryMock).not.toHaveBeenCalled();
   });
 
+  it.each([
+    "startHost",
+    "startHostInternal",
+    "queueHostStop",
+    "stopHostInternal",
+    "restartHostInternal",
+  ])(
+    "%s of a Hyperstack project host (turned off in this version): refused before anything is changed",
+    async (fn) => {
+      getServerSettingsMock = jest.fn(async () => ({
+        project_hosts_hyperstack_enabled: true,
+      }));
+      const writes: string[] = [];
+      queryMock = jest.fn(async (sql: string) => {
+        if (sql.includes("SELECT * FROM project_hosts WHERE id=$1")) {
+          return {
+            rows: [
+              {
+                id: HOST_ID,
+                name: "hs",
+                region: "CANADA-1",
+                status: "running",
+                metadata: {
+                  owner: ACCOUNT_ID,
+                  machine: { cloud: "hyperstack" },
+                },
+              },
+            ],
+          };
+        }
+        if (!/^\s*SELECT/i.test(sql)) writes.push(sql);
+        return { rows: [] };
+      });
+      const api = (await import("./hosts")) as any;
+      await expect(
+        api[fn]({ account_id: ACCOUNT_ID, id: HOST_ID }),
+      ).rejects.toThrow(/Hyperstack project hosts are turned off/);
+      expect(createLroMock).not.toHaveBeenCalled();
+      expect(eraseActiveExamRunBeforeHostStopLocalMock).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+    },
+  );
+
   it("refuses to start a local host for non-admins (057)", async () => {
     isAdminMock = jest.fn(async () => false);
     queryMock = jest.fn(async (sql: string) => {
