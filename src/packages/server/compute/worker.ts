@@ -407,6 +407,21 @@ async function closeVmBilling(vm: ComputeVmRow) {
 
 async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
   if (hasCourseVolumeFunding(volume)) return await meterCourseVolume(volume);
+  // Billing is only for a volume that exists: ready (ready_at set) and not
+  // deleted. A deleted volume only has its billing closed. One never ready
+  // has no disk to bill for: a session already open for it (e.g. from a
+  // funding mode switch before it was created) is closed, and none is opened.
+  // Its billing opens on its first ready write.
+  if (!volume.ready_at) {
+    // (never ready, deleted or not: nothing was used, so no interval is
+    //  recorded either)
+    await closeDedicatedHostPurchaseSessionForAccount({
+      account_id: volume.owner_account_id,
+      host_id: volume.id,
+    });
+    return;
+  }
+  if (volume.deleted_at) return await closeVolumeBilling(volume);
   if (volume.funding_mode === "site-funded") {
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: volume.owner_account_id,
@@ -544,6 +559,8 @@ async function transitionVolumeFunding(
   volume: ComputeVolumeRow,
   targetValue: unknown,
 ): Promise<void> {
+  // (a deleted volume's funding isn't switched: its billing is closed)
+  if (volume.deleted_at) return;
   if (hasCourseVolumeFunding(volume))
     throw new Error(
       "Volume payer changes require separately approved funding terms",
