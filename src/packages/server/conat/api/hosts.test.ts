@@ -813,7 +813,7 @@ describe("site-funded Codex account directory routing", () => {
         allowed: false,
         code: "account_limit_7d",
         reason:
-          "You have used your weekly included AI allowance. Wait for usage to reset, upgrade your CoCalc membership, or use your own key.",
+          "You have used your weekly included AI allowance. Wait for usage to reset, or use your own key.",
       });
 
     const { reserveSiteFundedCodexTurn } = await import("./hosts");
@@ -824,7 +824,7 @@ describe("site-funded Codex account directory routing", () => {
       resetAt: resets7d,
     });
     expect(!admission.allowed && admission.reason).toMatch(
-      /^You have used your weekly included AI allowance\. It resets in about 3 d, at .+ UTC\. Wait for usage to reset, upgrade your CoCalc membership, or use your own key\.$/,
+      /^You have used your weekly included AI allowance\. It resets in about 3 d, at .+ UTC\. Wait for usage to reset, or use your own key\.$/,
     );
   });
 

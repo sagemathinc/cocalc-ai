@@ -42,6 +42,7 @@ export interface PublicConfig {
   cocalc_product?: string;
   compute_vm_enabled?: boolean;
   site_funded_claude_enabled?: boolean;
+  site_funded_codex_enabled?: boolean;
   cookie_banner_enabled?: boolean;
   cookie_banner_text?: string;
   dns?: string;

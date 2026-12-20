@@ -8,6 +8,9 @@ import {
   DEFAULT_DIRECT_REQUEST_RECIPIENTS_PER_DAY,
 } from "./direct-conversations";
 import { currency, humanSize, plural, round2 } from "./misc";
+import { AI_BRING_YOUR_OWN_TIER_VALUE } from "./ai/included-ai";
+
+export { AI_BRING_YOUR_OWN_TIER_VALUE } from "./ai/included-ai";
 
 export interface MembershipTierPresentationInput {
   id: string;
@@ -186,12 +189,17 @@ function formatMoneyLimit(value: unknown): string | undefined {
   return numberValue > 0 ? currency(numberValue) : "Not available";
 }
 
-function formatAiUnits(value: unknown): string | undefined {
+function formatAiUnits(
+  value: unknown,
+  includedAi: boolean,
+): string | undefined {
   const numberValue = asNumber(value);
   if (numberValue == null) return;
-  return numberValue > 0
+  // AI in CoCalc uses the member's own subscription or API key unless the
+  // site funds AI and the tier includes AI units.
+  return includedAi && numberValue > 0
     ? `${round2(numberValue).toLocaleString()} units`
-    : "Not included";
+    : AI_BRING_YOUR_OWN_TIER_VALUE;
 }
 
 function formatComputePriority(value: unknown): string | undefined {
@@ -214,12 +222,14 @@ function buildMembershipTierDetailGroups({
   aiLimits,
   features,
   usageLimits,
+  includedAi,
 }: {
   tier: MembershipTierPresentationInput;
   projectDefaults: Record<string, unknown>;
   aiLimits: Record<string, unknown>;
   features: Record<string, unknown>;
   usageLimits: Record<string, unknown>;
+  includedAi: boolean;
 }): MembershipTierDetailGroup[] {
   const groups = new Map<DetailGroupKey, MembershipTierDetail[]>();
   const add = ({
@@ -376,13 +386,13 @@ function buildMembershipTierDetailGroups({
     group: "ai-automation",
     key: "ai_units_5h",
     label: "Included AI usage, rolling 5 hours",
-    value: formatAiUnits(aiLimits.units_5h ?? aiLimits.limit_5h),
+    value: formatAiUnits(aiLimits.units_5h ?? aiLimits.limit_5h, includedAi),
   });
   add({
     group: "ai-automation",
     key: "ai_units_7d",
     label: "Included AI usage, rolling 7 days",
-    value: formatAiUnits(aiLimits.units_7d ?? aiLimits.limit_7d),
+    value: formatAiUnits(aiLimits.units_7d ?? aiLimits.limit_7d, includedAi),
   });
   add({
     group: "ai-automation",
@@ -738,8 +748,16 @@ function buildMembershipTierDetailGroups({
     .filter(({ details }) => details.length > 0);
 }
 
+export interface MembershipTierPresentationOptions {
+  // Whether the site funds AI (site-funded Codex on). When false, no tier is
+  // presented as including AI usage, whatever its AI limits. Default: false
+  // (fail closed): callers pass the site's setting.
+  includedAi?: boolean;
+}
+
 export function buildMembershipTierPresentation(
   tier: MembershipTierPresentationInput,
+  { includedAi = false }: MembershipTierPresentationOptions = {},
 ): MembershipTierPresentation {
   const projectDefaults = asRecord(tier.project_defaults);
   const aiLimits = asRecord(tier.ai_limits);
@@ -756,6 +774,7 @@ export function buildMembershipTierPresentation(
     aiLimits,
     features,
     usageLimits,
+    includedAi,
   });
 
   const tierLabel = tier.label ?? tier.id;
@@ -794,7 +813,7 @@ export function buildMembershipTierPresentation(
 
   const ai5h = asNumber(aiLimits.units_5h ?? aiLimits.limit_5h);
   const ai7d = asNumber(aiLimits.units_7d ?? aiLimits.limit_7d);
-  if (ai5h != null && ai5h > 0) {
+  if (includedAi && ai5h != null && ai5h > 0) {
     benefits.push("Included AI usage allowance.");
   }
 
@@ -848,10 +867,10 @@ export function buildMembershipTierPresentation(
       limits.push(limit);
     }
   }
-  if (ai5h != null && ai5h > 0) {
+  if (includedAi && ai5h != null && ai5h > 0) {
     limits.push(`AI: ${round2(ai5h)} units per 5 hours`);
   }
-  if (ai7d != null && ai7d > 0) {
+  if (includedAi && ai7d != null && ai7d > 0) {
     limits.push(`AI: ${round2(ai7d)} units per rolling 7 days`);
   }
 
