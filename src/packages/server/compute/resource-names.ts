@@ -7,6 +7,7 @@ import type { ComputeEnvironment } from "./config";
 import { createHash } from "node:crypto";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import {
+  isManagedComputeProviderId,
   MANAGED_COMPUTE_PROVIDER_CAPABILITIES,
   MANAGED_COMPUTE_PROVIDER_IDS,
 } from "@cocalc/util/compute-vm-providers";
@@ -57,7 +58,12 @@ const LEGACY_VOLUME_PREFIX = "cocalc-vol-";
 export function namesIndependentOfDeployment(
   provider: string | undefined,
 ): boolean {
-  return provider === "hyperstack";
+  if (provider == null) return false;
+  return (
+    isManagedComputeProviderId(provider) &&
+    !!MANAGED_COMPUTE_PROVIDER_CAPABILITIES[provider]
+      .namesIndependentOfDeployment
+  );
 }
 
 function environmentPrefix(
