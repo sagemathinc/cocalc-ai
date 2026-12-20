@@ -58,6 +58,7 @@ import {
   buildCodexOnboardingPrompt,
   codexAvailableForOnboarding,
   codexOnboardingFundingDescription,
+  codexOnboardingUnavailableMessage,
 } from "./codex";
 import {
   FIRST_RUN_ONBOARDING_SETTING,
@@ -748,9 +749,7 @@ export function FirstRunOnboarding({
       return;
     }
     if (prompt && !codexAvailable) {
-      setError(
-        "AI in CoCalc uses your own subscription or API key. Connect a ChatGPT plan or an OpenAI API key in AI settings, or choose another project type.",
-      );
+      setError(codexOnboardingUnavailableMessage(codexPaymentSource));
       return;
     }
     if (overrides?.selectionOutcome) {
@@ -1188,7 +1187,9 @@ export function FirstRunOnboarding({
                 type="warning"
                 showIcon
                 title="Codex is not available for this account"
-                description="Choose another project type or connect a ChatGPT plan in Account settings."
+                description={codexOnboardingUnavailableMessage(
+                  codexPaymentSource,
+                )}
               />
             ) : null}
             {busy === "create" ? (

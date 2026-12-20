@@ -255,6 +255,8 @@ it("keeps site funding off for free accounts but permits explicit own-key use", 
   });
   expect(included.enabled).toBe(false);
   expect(included.own_key_available).toBe(true);
+  // the site funds voice, so a paid membership would include it
+  expect(included.reason).toMatch(/requires a paid membership/);
   const own = await liveVoice({
     account_id,
     project_id,
@@ -448,6 +450,33 @@ it("can end an existing call after live voice and new site-funded starts are dis
       openai_api_key: "site-secret",
     } as any);
     jest.mocked(isAiLaunchDisabled).mockResolvedValue(false);
+  }
+});
+
+it("says voice uses your own key, for every membership, when the site does not fund it", async () => {
+  jest.mocked(getServerSettings).mockResolvedValue({
+    openai_enabled: false,
+    openai_api_key: "site-secret",
+  } as any);
+  try {
+    for (const membershipClass of ["free", "plus"]) {
+      jest.mocked(resolveMembershipForAccount).mockResolvedValue({
+        class: membershipClass,
+      } as any);
+      const result = await liveVoice({
+        account_id,
+        project_id,
+        action: "capabilities",
+      });
+      expect(result.enabled).toBe(false);
+      expect(result.reason).toMatch(/^Live voice uses your own OpenAI API key/);
+      expect(result.reason).not.toMatch(/membership/);
+    }
+  } finally {
+    jest.mocked(getServerSettings).mockResolvedValue({
+      openai_enabled: true,
+      openai_api_key: "site-secret",
+    } as any);
   }
 });
 

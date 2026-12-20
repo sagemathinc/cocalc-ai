@@ -14,6 +14,8 @@ import { useEffect, useState } from "react";
 import { lite } from "@cocalc/frontend/lite";
 import { openAccountSettings } from "@cocalc/frontend/account/settings-routing";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
+import { AI_BRING_YOUR_OWN_TEXT } from "@cocalc/util/ai/included-ai";
+import { useIncludedAiEnabled } from "./use-included-ai";
 import {
   UsageWindowMeters,
   type UsageWindowMeter,
@@ -95,11 +97,20 @@ export function calculateUsageEstimateRange(
 }
 
 export function AIUsageHelpContent() {
+  const includedAi = useIncludedAiEnabled();
   return (
     <>
+      {includedAi ? (
+        <Paragraph>
+          Your CoCalc membership determines the AI usage included with it, shown
+          here. Usage resets automatically with the displayed windows.
+        </Paragraph>
+      ) : null}
       <Paragraph>
-        AI in CoCalc uses your own subscription or API key: a ChatGPT plan or
-        OpenAI API key for Codex (connect it in{" "}
+        {includedAi
+          ? "You can also use your own subscription or API key"
+          : "AI in CoCalc uses your own subscription or API key"}
+        : a ChatGPT plan or OpenAI API key for Codex (connect it in{" "}
         <Button
           type="link"
           size="small"
@@ -111,10 +122,6 @@ export function AIUsageHelpContent() {
         ), and a Claude Pro or Max subscription for Claude Code (connect it with
         &ldquo;Configure Claude Code&rdquo; when you set up a Claude Code
         agent).
-      </Paragraph>
-      <Paragraph>
-        Usage limits shown here apply only if your membership includes AI usage;
-        they reset automatically with the displayed windows.
       </Paragraph>
     </>
   );
@@ -128,8 +135,28 @@ export function hasIncludedAIUsage(
   return !!status?.windows?.some((w) => (w.limit ?? 0) > 0);
 }
 
-export const AI_BRING_YOUR_OWN_TEXT =
-  "AI in CoCalc uses your own subscription or API key.";
+export { AI_BRING_YOUR_OWN_TEXT };
+
+// No AI usage is included (the site does not fund AI, or the membership
+// includes none): AI runs on the user's own subscription or API key.
+function BringYourOwnAI({ variant }: { variant: "full" | "compact" }) {
+  if (variant === "compact") {
+    return <Text type="secondary">Your own subscription</Text>;
+  }
+  return (
+    <Text type="secondary">
+      {AI_BRING_YOUR_OWN_TEXT}{" "}
+      <Button
+        type="link"
+        size="small"
+        style={{ padding: 0, height: "auto" }}
+        onClick={() => openAccountSettings({ page: "ai" })}
+      >
+        Open AI settings
+      </Button>
+    </Text>
+  );
+}
 
 export function AIUsageStatus({
   variant = "full",
@@ -142,6 +169,8 @@ export function AIUsageStatus({
   compactWidth?: number;
   compactSingle?: boolean;
 }) {
+  // whether the site funds AI at all (site-funded Codex on)
+  const includedAi = useIncludedAiEnabled();
   const [status, setStatus] = useState<AIUsageStatusResponse | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [loading, setLoading] = useState(true);
@@ -174,6 +203,8 @@ export function AIUsageStatus({
 
   if (lite) return null;
 
+  if (!includedAi) return <BringYourOwnAI variant={variant} />;
+
   if (error) {
     return <Text type="secondary">AI usage unavailable.</Text>;
   }
@@ -182,22 +213,7 @@ export function AIUsageStatus({
   }
 
   if (!hasIncludedAIUsage(status)) {
-    if (variant === "compact") {
-      return <Text type="secondary">Your own subscription</Text>;
-    }
-    return (
-      <Text type="secondary">
-        {AI_BRING_YOUR_OWN_TEXT}{" "}
-        <Button
-          type="link"
-          size="small"
-          style={{ padding: 0, height: "auto" }}
-          onClick={() => openAccountSettings({ page: "ai" })}
-        >
-          Open AI settings
-        </Button>
-      </Text>
-    );
+    return <BringYourOwnAI variant={variant} />;
   }
 
   const window5h = status.windows.find((w) => w.window === "5h");

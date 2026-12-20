@@ -478,7 +478,7 @@ export const PUBLIC_FEATURE_PAGES: PublicFeaturePage[] = [
       {
         title: "Integrated Codex and Claude Code",
         paragraphs: [
-          "Codex works with project files, terminals, commands, and live notebook state through CoCalc's project chat. On sites that enable it, Claude Code is integrated too. Both use your own subscription or API key: a ChatGPT plan or OpenAI API key for Codex, and a Claude Pro or Max subscription or an Anthropic API key for Claude Code.",
+          "Codex works with project files, terminals, commands, and live notebook state through CoCalc's project chat. On sites that enable it, Claude Code is integrated too. Both use your own subscription or API key: a ChatGPT plan or OpenAI API key for Codex, and a Claude Pro or Max subscription or an Anthropic API key for Claude Code. On sites whose memberships include AI usage, Codex can also use that allowance.",
         ],
         links: [
           { href: "/docs/ai/codex-chat", label: "Read the Codex guide" },

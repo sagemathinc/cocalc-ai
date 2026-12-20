@@ -63,8 +63,24 @@ describe("Codex payment source choices", () => {
       ...available,
       siteFundedCodex: { enabled: false },
     });
-    expect(options.find(({ value }) => value === "site-api-key")).toEqual(
-      expect.objectContaining({ disabled: true }),
+    const membership = options.find(({ value }) => value === "site-api-key");
+    expect(membership).toEqual(expect.objectContaining({ disabled: true }));
+    // site-funded Codex OFF: say AI is bring-your-own, not "upgrade"
+    expect(membership?.description).toMatch(
+      /AI in CoCalc uses your own ChatGPT plan or OpenAI API key/,
+    );
+    expect(
+      options.find(({ value }) => value === "auto")?.description,
+    ).not.toMatch(/Membership/);
+  });
+
+  it("with site-funded Codex ON, offers membership usage, not bring-your-own only", () => {
+    const options = getCodexPaymentSourceOptions(available);
+    expect(
+      options.find(({ value }) => value === "site-api-key")?.description,
+    ).toBe("Use the Codex allowance provided by your CoCalc membership.");
+    expect(options.find(({ value }) => value === "auto")?.description).toMatch(
+      /then your CoCalc Membership/,
     );
   });
 

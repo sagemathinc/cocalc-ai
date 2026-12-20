@@ -223,6 +223,15 @@ function MembershipUsageMeters({
   paymentSource?: CodexPaymentSourceInfo;
 }) {
   const status = paymentSource?.siteFundedCodex?.status?.account;
+  if (paymentSource?.siteFundedCodex?.enabled === false) {
+    // the site does not fund AI: no membership includes any
+    return (
+      <Text type="secondary">
+        No membership includes AI usage on this site. AI in CoCalc uses your own
+        subscription or API key: connect a ChatGPT plan or OpenAI API key above.
+      </Text>
+    );
+  }
   if (paymentSource?.siteAiUsageLimitPositive === false) {
     // the membership includes no AI usage
     return (

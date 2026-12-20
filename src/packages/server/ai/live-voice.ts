@@ -300,25 +300,26 @@ async function eligibility(
       reason: own ? undefined : "Connect an account or project OpenAI API key.",
     };
   }
-  const membership = await resolveMembershipForAccount(account_id);
+  const site = await siteCredential();
   const usage = await allowance(account_id);
+  if (!site) {
+    // The site does not fund voice: no membership includes it.
+    return {
+      credential: undefined,
+      own_key_available,
+      allowance: usage,
+      reason: `Live voice uses your own OpenAI API key. ${ownKeyGuidance(own_key_available)}`,
+    };
+  }
+  const membership = await resolveMembershipForAccount(account_id);
   if (membership.class === "free") {
     return {
       credential: undefined,
       own_key_available,
       allowance: usage,
       reason: own
-        ? "Live voice uses your own OpenAI API key. Select it to continue."
-        : "Live voice uses your own OpenAI API key. Add one in AI settings.",
-    };
-  }
-  const site = await siteCredential();
-  if (!site) {
-    return {
-      credential: undefined,
-      own_key_available,
-      allowance: usage,
-      reason: "Included live voice is unavailable right now.",
+        ? "Included live voice requires a paid membership. Select your own API key to continue."
+        : "Live voice requires a paid membership or your own OpenAI API key.",
     };
   }
   if (usage?.some((window) => window.remaining_percent <= 0)) {

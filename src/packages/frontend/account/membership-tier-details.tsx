@@ -26,7 +26,10 @@ export const SHARED_SERVICE_PARAMETERS_NOTICE =
 
 function presentationFor(
   tier: MembershipTierDetailsTier,
+  includedAi: boolean,
 ): MembershipTierPresentation {
+  // A server-built presentation assumes the site funds AI.
+  if (!includedAi) return buildMembershipTierPresentation(tier, { includedAi });
   // Rebuild when talking to an older API during a rolling deployment.
   if (tier.presentation?.detailGroups != null) {
     return tier.presentation;
@@ -59,13 +62,16 @@ function DetailLabel({ detail }: { detail: MembershipTierDetail }) {
 }
 
 export function MembershipTierDetails({
+  includedAi = true,
   showNotice = true,
   tier,
 }: {
+  // whether the site funds AI (site-funded Codex on)
+  includedAi?: boolean;
   showNotice?: boolean;
   tier: MembershipTierDetailsTier;
 }) {
-  const presentation = presentationFor(tier);
+  const presentation = presentationFor(tier, includedAi);
   return (
     <Space orientation="vertical" size="middle" style={{ width: "100%" }}>
       {showNotice ? <DetailsNotice /> : null}
@@ -142,17 +148,20 @@ function detailValue(
 
 export function MembershipTierComparison({
   currentTierId,
+  includedAi = true,
   showNotice = true,
   showTitle = true,
   tiers,
 }: {
   currentTierId?: string;
+  // whether the site funds AI (site-funded Codex on)
+  includedAi?: boolean;
   showNotice?: boolean;
   showTitle?: boolean;
   tiers: readonly MembershipTierDetailsTier[];
 }) {
   const { token } = theme.useToken();
-  const presentations = tiers.map(presentationFor);
+  const presentations = tiers.map((tier) => presentationFor(tier, includedAi));
   const groups = mergedGroups(presentations);
   const border = `1px solid ${token.colorBorderSecondary}`;
   const tableStyle: CSSProperties = {

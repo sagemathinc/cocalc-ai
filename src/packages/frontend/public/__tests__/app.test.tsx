@@ -30,6 +30,7 @@ import { PUBLIC_FEATURES_HEADLINE } from "@cocalc/util/public-features-index";
 import {
   getPublicPricingCustomerOperated,
   membershipPriceDisplay,
+  PUBLIC_PRICING_BRING_YOUR_OWN_AI_ALERT,
   PUBLIC_PRICING_INCLUDED_AI_ALERT,
   PUBLIC_PRICING_ORGANIZATION_LICENSING,
   PUBLIC_PRICING_PROJECT_HOSTS,
@@ -880,6 +881,7 @@ describe("PublicApp", () => {
         config={{
           cocalc_product: "launchpad",
           is_authenticated: true,
+          site_funded_codex_enabled: true,
           site_name: "Launchpad",
           zendesk: true,
         }}
@@ -1239,6 +1241,10 @@ describe("PublicApp", () => {
     expect(
       screen.queryByText(/memberships on this site include AI usage/i),
     ).toBeNull();
+    // site-funded Codex is off (not set): AI is bring-your-own
+    expect(
+      screen.getByText(PUBLIC_PRICING_BRING_YOUR_OWN_AI_ALERT),
+    ).not.toBeNull();
     expect(screen.queryByText(/included for everyone at no cost/i)).toBeNull();
   });
 

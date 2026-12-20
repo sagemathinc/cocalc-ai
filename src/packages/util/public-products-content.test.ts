@@ -536,7 +536,8 @@ describe("the Where to run CoCalc comparison", () => {
         ({ label }) => label === "Codex",
       ),
     ).toEqual({
-      cocalcAi: "Built in; it uses your own subscription or OpenAI API key",
+      cocalcAi:
+        "Built in; it uses your own subscription or OpenAI API key, or AI usage a membership includes where the site offers it",
       label: "Codex",
       star: "On by default; each person connects their own OpenAI API key, or an administrator sets a site key",
     });

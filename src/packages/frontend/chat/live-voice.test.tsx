@@ -344,6 +344,26 @@ it("points users without included voice to their own key from a dialog", async (
   );
 });
 
+it("offers membership plans when the site funds voice for paid members", async () => {
+  mockLiveVoice.mockResolvedValue({
+    enabled: false,
+    max_seconds: 120,
+    own_key_available: true,
+    reason:
+      "Included live voice requires a paid membership. Select your own API key to continue.",
+  });
+  const user = userEvent.setup();
+  render(<ChatLiveVoice {...props} />);
+  await user.click(await screen.findByRole("button", { name: "Live voice" }));
+  expect(
+    screen.getByText("Live voice needs a paid plan or your own API key"),
+  ).toBeInTheDocument();
+  await user.click(
+    screen.getByRole("button", { name: "View membership plans" }),
+  );
+  expect(mockOpenAccountSettings).toHaveBeenCalledWith({ page: "membership" });
+});
+
 it("sends free users without a key to AI settings", async () => {
   mockLiveVoice.mockResolvedValue({
     enabled: false,

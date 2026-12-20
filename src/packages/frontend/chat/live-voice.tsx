@@ -609,12 +609,15 @@ export function ChatLiveVoice({
     ) : null;
   const included = capabilities.funding_source === "site";
   const active = phase !== "idle";
-  // The server says live voice needs the user's own key. ("paid membership"
-  // is the wording of older servers.)
-  const needsMembership =
+  // The server says how live voice can be funded: a paid membership (the
+  // site funds voice) or only the user's own key (the site does not).
+  const upgradeIncludesVoice =
+    !capabilities.enabled && !!capabilities.reason?.includes("paid membership");
+  const needsOwnKey =
     !capabilities.enabled &&
-    (!!capabilities.reason?.includes("your own OpenAI API key") ||
-      !!capabilities.reason?.includes("paid membership"));
+    !upgradeIncludesVoice &&
+    !!capabilities.reason?.includes("your own OpenAI API key");
+  const needsMembership = upgradeIncludesVoice || needsOwnKey;
   const heading = !capabilities.enabled
     ? needsMembership
       ? "Talk with your agent"
@@ -820,19 +823,35 @@ export function ChatLiveVoice({
         )}
       </div>
       <Modal
-        title="Live voice uses your own OpenAI API key"
+        title={
+          upgradeIncludesVoice
+            ? "Live voice needs a paid plan or your own API key"
+            : "Live voice uses your own OpenAI API key"
+        }
         open={needsMembership && confirming}
         onCancel={() => setConfirming(false)}
         footer={null}
         destroyOnHidden
       >
         <p>
-          AI in CoCalc uses your own subscription or API key. Live voice runs on
-          your own OpenAI API key, and you pay OpenAI directly.
+          {upgradeIncludesVoice
+            ? "Included live voice is available with a paid CoCalc membership. You can also use your own OpenAI API key and pay OpenAI directly."
+            : "AI in CoCalc uses your own subscription or API key. Live voice runs on your own OpenAI API key, and you pay OpenAI directly."}
         </p>
         <div className="cocalc-live-voice-modal-actions">
+          {upgradeIncludesVoice ? (
+            <Button
+              type="primary"
+              onClick={() => {
+                setConfirming(false);
+                openAccountSettings({ page: "membership" });
+              }}
+            >
+              View membership plans
+            </Button>
+          ) : null}
           <Button
-            type="primary"
+            type={upgradeIncludesVoice ? "default" : "primary"}
             onClick={() => {
               setConfirming(false);
               if (capabilities.own_key_available) {
