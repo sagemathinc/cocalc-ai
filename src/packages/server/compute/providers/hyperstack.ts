@@ -20,13 +20,21 @@ import {
 } from "@cocalc/cloud";
 import {
   getVirtualMachines,
-  getVolumes,
+  searchVolumes,
 } from "@cocalc/cloud/hyperstack/client";
+import {
+  adoptableVolume,
+  hyperstackManagedEnvironmentName,
+} from "@cocalc/cloud/hyperstack/managed-vm";
 import { setHyperstackConfig } from "@cocalc/cloud/hyperstack/config";
 import { MANAGED_COMPUTE_PROVIDER_CAPABILITIES } from "@cocalc/util/compute-vm-providers";
 import type { VolumeDetails } from "@cocalc/util/compute/cloud/hyperstack/api-types";
 import { getComputeVmConfig } from "../config";
-import { managedComputeVmProviderPrefix } from "../resource-names";
+import { updateComputeVolume } from "../volume-db";
+import {
+  isUnderHyperstackPrefix,
+  requireHyperstackNamespace,
+} from "./hyperstack-namespace";
 import { assertManagedVmDevicePath } from "../provider";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
 import {
@@ -47,6 +55,10 @@ import {
 
 const ALLOWED_INGRESS = new Set(["tcp:22", "tcp:443"]);
 
+// (see volumes.ensure: an earlier create with no recorded outcome)
+const HYPERSTACK_CREATE_ATTEMPTED = "hyperstack_create_attempted_at";
+export const HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS = 10 * 60_000;
+
 async function context(_region?: string) {
   const config = await getComputeVmConfig();
   const { apiKey } = await getHyperstackComputeSettings();
@@ -56,13 +68,11 @@ async function context(_region?: string) {
   if (!apiKey) {
     throw new Error("the Hyperstack API key is not configured");
   }
-  const creds: HyperstackManagedVmCreds = {
-    apiKey,
-    prefix: managedComputeVmProviderPrefix(config.environment).replace(
-      /-$/,
-      "",
-    ),
-  };
+  // (this site's own namespace on the shared account, claimed and checked:
+  //  see hyperstack-namespace.ts; nothing is done on Hyperstack without it)
+  setHyperstackConfig({ apiKey });
+  const { prefix } = await requireHyperstackNamespace();
+  const creds: HyperstackManagedVmCreds = { apiKey, prefix };
   return { config, creds };
 }
 
@@ -191,12 +201,63 @@ export function hyperstackInstanceReplacementReason(
   return undefined;
 }
 
+/** The Hyperstack id recorded for this row when its volume was created or
+ * adopted (metadata.provider.id), if any. */
+function recordedVolumeId(
+  volume: Pick<ComputeVolumeRow, "metadata">,
+): number | undefined {
+  const id = Number((volume.metadata as any)?.provider?.id);
+  return Number.isInteger(id) && id > 0 ? id : undefined;
+}
+
+function isThisRowsVolume(
+  found: VolumeDetails,
+  volume: Pick<ComputeVolumeRow, "provider_disk_id" | "region">,
+  environment: string,
+): boolean {
+  return (
+    found.name === volume.provider_disk_id &&
+    `${found.environment?.name ?? ""}`.toLowerCase() === environment
+  );
+}
+
+/** This row's volume: by its recorded Hyperstack id when there is one (read
+ * by id; undefined only when Hyperstack says it is gone; one that is now some
+ * other volume refuses). Else (a create whose id was never recorded, e.g. the
+ * hub stopped right after it) only through the same checks a retried create
+ * adopts with (adoptableVolume): from the complete list, exactly one volume
+ * of this name, in this site's environment for the row's region, of the
+ * row's size; then read fresh by id, identity and size checked again, and
+ * attached to nothing. Anything else refuses. Undefined from that search
+ * means "not found", never "deleted". */
 async function findVolume(
-  name: string,
+  volume: Pick<
+    ComputeVolumeRow,
+    "provider_disk_id" | "region" | "metadata" | "desired_size_gb"
+  >,
   creds: HyperstackManagedVmCreds,
 ): Promise<VolumeDetails | undefined> {
   useApiKey(creds);
-  return (await getVolumes(false)).find((v) => v.name === name);
+  const name = volume.provider_disk_id;
+  const environment = hyperstackManagedEnvironmentName(
+    creds.prefix,
+    volume.region,
+  ).toLowerCase();
+  const id = recordedVolumeId(volume);
+  if (id != null) {
+    const found = await hyperstackCloud.getVolume(id, creds);
+    if (found && !isThisRowsVolume(found, volume, environment)) {
+      throw new Error(
+        `Hyperstack volume ${id} is no longer '${name}' in ${environment}; nothing was done`,
+      );
+    }
+    return found;
+  }
+  return await adoptableVolume(
+    { name, size_gb: volume.desired_size_gb },
+    environment,
+    "ignore",
+  );
 }
 
 /** A Hyperstack volume in the shape the generic volume code records. */
@@ -213,10 +274,13 @@ export function hyperstackVolumeObservation(volume: VolumeDetails) {
 }
 
 async function requireVolume(
-  volume: Pick<ComputeVolumeRow, "provider_disk_id">,
+  volume: Pick<
+    ComputeVolumeRow,
+    "provider_disk_id" | "region" | "metadata" | "desired_size_gb"
+  >,
   creds: HyperstackManagedVmCreds,
 ) {
-  const found = await findVolume(volume.provider_disk_id, creds);
+  const found = await findVolume(volume, creds);
   if (!found) {
     throw new Error(
       `Hyperstack volume '${volume.provider_disk_id}' is missing`,
@@ -231,13 +295,21 @@ async function listHyperstackInventory(
   const { apiKey } = await getHyperstackComputeSettings();
   if (!apiKey) return undefined;
   setHyperstackConfig({ apiKey });
+  // (only this site's namespace is inventoried: another site's resources on
+  //  the shared account are never seen, so never swept)
+  const { prefix } = await requireHyperstackNamespace();
+  const ours = (environment: string | undefined) =>
+    isUnderHyperstackPrefix(environment, prefix);
   const [vms, volumes] = await Promise.all([
     getVirtualMachines(),
-    getVolumes(false),
+    searchVolumes(),
   ]);
   return {
     instances: vms
-      .filter((vm) => request.includeVmName(vm.name))
+      .filter(
+        (vm) =>
+          ours((vm as any).environment?.name) && request.includeVmName(vm.name),
+      )
       .map((vm) => ({
         provider: "hyperstack" as const,
         instance_id: String(vm.id),
@@ -246,7 +318,9 @@ async function listHyperstackInventory(
         region: (vm as any).environment?.region,
       })),
     disks: volumes
-      .filter((v) => request.includeDiskName(v.name))
+      .filter(
+        (v) => ours(v.environment?.name) && request.includeDiskName(v.name),
+      )
       .map((v) => ({
         provider: "hyperstack" as const,
         id: String(v.id),
@@ -272,7 +346,11 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
   resolveSpec: async (_vm, managed) => managed,
   // cloud-init user_data, which Hyperstack does not return
   carriesInstanceHostKey: true,
-  runtimeMetadata: () => ({}),
+  // (the name CoCalc recorded at create: a stop or delete by id goes ahead
+  //  only on a server with exactly this name; see removeInstance)
+  runtimeMetadata: (vm) => ({
+    instance_name: vm.metadata?.provider_instance_name,
+  }),
   bootstrapSshKeysScript: managedVmSshKeysBootstrapScript,
   bootstrapSshHostIdentityScript: managedVmSshHostIdentityBootstrapScript,
   // The path Hyperstack reported when the volume was attached; there is no
@@ -323,30 +401,87 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
   publicEgressBytes: async () => 0,
 
   volumes: {
-    ensure: async (volume, spec, creds) =>
-      hyperstackVolumeObservation(
+    // A create whose outcome was never recorded (its call failed without a
+    // clear answer, or the hub stopped) is resolved before any new create:
+    // the volume it made is adopted through the adoption checks; while none
+    // is found and the earlier attempt is recent, nothing is created again
+    // (it may not be listed yet). The marker is written before each create;
+    // the worker's success write, from the row read before it, drops it.
+    ensure: async (volume, spec, creds) => {
+      const existing = await findVolume(volume, creds);
+      if (existing) return hyperstackVolumeObservation(existing);
+      const attempted = Date.parse(
+        `${(volume.metadata as any)?.[HYPERSTACK_CREATE_ATTEMPTED] ?? ""}`,
+      );
+      if (
+        Number.isFinite(attempted) &&
+        Date.now() - attempted < HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS
+      ) {
+        throw new Error(
+          `an earlier create of Hyperstack volume '${volume.provider_disk_id}' has no known outcome yet; it isn't created again before ${new Date(
+            attempted + HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS,
+          ).toISOString()}`,
+        );
+      }
+      await updateComputeVolume(volume.id, {
+        metadata: {
+          ...(volume.metadata ?? {}),
+          [HYPERSTACK_CREATE_ATTEMPTED]: new Date().toISOString(),
+        },
+      });
+      return hyperstackVolumeObservation(
         await hyperstackCloud.createVolume(
           { name: spec.name, size_gb: spec.size_gb, region: volume.region },
           creds,
         ),
-      ),
+      );
+    },
     inspect: async (volume, creds) => {
-      const found = await findVolume(volume.provider_disk_id, creds);
+      const found = await findVolume(volume, creds);
       return found ? hyperstackVolumeObservation(found) : undefined;
     },
     resize: async () => {
       throw new Error("Hyperstack volumes can't be enlarged");
     },
+    // Deleted only by id, and done only when Hyperstack says by id that it is
+    // gone (deleteVolume confirms it). A row with no recorded id whose name
+    // isn't found refuses: name absence never counts as deleted, so the
+    // worker never marks it deleted on a no-op.
+    // Both: identity (name, this site's environment) checked again on every
+    // fresh read the delete makes; a volume adopted without a recorded id
+    // also keeps its size.
     delete: async (volume, creds) => {
-      const found = await findVolume(volume.provider_disk_id, creds);
-      if (found) await hyperstackCloud.deleteVolume(found.id, creds);
+      const id = recordedVolumeId(volume);
+      if (id != null) {
+        const found = await findVolume(volume, creds); // (identity check)
+        if (found)
+          await hyperstackCloud.deleteVolume(id, creds, {
+            name: volume.provider_disk_id,
+          });
+        return;
+      }
+      const found = await findVolume(volume, creds);
+      if (!found) {
+        throw new Error(
+          `Hyperstack volume '${volume.provider_disk_id}' has no recorded id and isn't found by name; it is not taken as deleted`,
+        );
+      }
+      await hyperstackCloud.deleteVolume(found.id, creds, {
+        name: volume.provider_disk_id,
+        size_gb: volume.desired_size_gb,
+      });
     },
     // A stopped Hyperstack VM has no instance to detach from.
     detachFromStoppedVm: async () => {},
     attachToRunningVm: async (vm, volume, creds) => {
       const found = await requireVolume(volume, creds);
       return await hyperstackCloud.attachVolume(
-        { instance_id: `${vm.provider_instance_id}`, volume_id: found.id },
+        {
+          instance_id: `${vm.provider_instance_id}`,
+          instance_name: vm.metadata?.provider_instance_name,
+          volume_id: found.id,
+          volume_name: volume.provider_disk_id,
+        },
         creds,
       );
     },

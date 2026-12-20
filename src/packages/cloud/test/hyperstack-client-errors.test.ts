@@ -95,3 +95,97 @@ describe("Hyperstack API errors", () => {
     await expect(getVolumes()).rejects.toBe(network);
   });
 });
+
+describe("complete lists: every page, the count checked", () => {
+  const client = () => jest.requireActual("../hyperstack/client");
+  const items = (n: number, from: number) =>
+    Array.from({ length: n }, (_, k) => ({
+      id: from + k,
+      name: `r${from + k}`,
+    }));
+  const reply = (field: string, list: any[], count: number) => ({
+    data: { status: true, [field]: list, count },
+  });
+  const lists = [
+    ["getVirtualMachines", "instances", () => client().getVirtualMachines()],
+    ["getEnvironments", "environments", () => client().getEnvironments(false)],
+    ["getKeyPairs", "keypairs", () => client().getKeyPairs(false)],
+    ["searchVolumes", "volumes", () => client().searchVolumes("r")],
+  ] as const;
+
+  describe.each(lists)("%s", (_name, field, list) => {
+    it("reads every page, asking for each by number", async () => {
+      fake.get
+        .mockResolvedValueOnce(reply(field, items(100, 0), 103))
+        .mockResolvedValueOnce(reply(field, items(3, 100), 103));
+      const got = await list();
+      expect(got).toHaveLength(103);
+      // (the second page is where an item past the first 100 lives: a
+      //  conflict there is seen)
+      expect(got.map((x: any) => x.id)).toContain(102);
+      expect(fake.get.mock.calls.map((c) => c[1]?.params?.page)).toEqual([
+        1, 2,
+      ]);
+    });
+
+    it("an empty list is complete only when the count says so", async () => {
+      fake.get.mockResolvedValueOnce(reply(field, [], 0));
+      expect(await list()).toEqual([]);
+    });
+
+    it.each([
+      [
+        "a page without its list",
+        { data: { status: true, count: 3 } },
+        "incomplete",
+      ],
+      [
+        "a page without its count",
+        { data: { status: true, [field]: items(3, 0) } },
+        "incomplete",
+      ],
+      [
+        "a page whose list isn't a list",
+        { data: { status: true, [field]: {}, count: 0 } },
+        "incomplete",
+      ],
+    ])(
+      "%s: refused, never taken as empty or complete",
+      async (_what, data, message) => {
+        fake.get.mockResolvedValueOnce(data);
+        await expect(list()).rejects.toThrow(message);
+      },
+    );
+
+    it("the count changing between pages: refused", async () => {
+      fake.get
+        .mockResolvedValueOnce(reply(field, items(100, 0), 103))
+        .mockResolvedValueOnce(reply(field, items(4, 100), 104));
+      await expect(list()).rejects.toThrow("changed while it was read");
+    });
+
+    it("an empty page before the count is reached: refused", async () => {
+      fake.get
+        .mockResolvedValueOnce(reply(field, items(100, 0), 150))
+        .mockResolvedValueOnce(reply(field, [], 150));
+      await expect(list()).rejects.toThrow("inconsistent");
+    });
+
+    it("the same id on two pages (paging ignored or shifted): refused", async () => {
+      fake.get
+        .mockResolvedValueOnce(reply(field, items(100, 0), 200))
+        .mockResolvedValueOnce(reply(field, items(100, 50), 200));
+      await expect(list()).rejects.toThrow("twice");
+    });
+
+    it("more than the count: refused", async () => {
+      fake.get.mockResolvedValueOnce(reply(field, items(5, 0), 3));
+      await expect(list()).rejects.toThrow("inconsistent");
+    });
+
+    it("an entry without an id: refused", async () => {
+      fake.get.mockResolvedValueOnce(reply(field, [{ name: "x" }], 1));
+      await expect(list()).rejects.toThrow("without an id");
+    });
+  });
+});

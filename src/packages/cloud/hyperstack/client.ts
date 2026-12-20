@@ -207,15 +207,71 @@ export async function getStocks(cache = true): Promise<Stock[]> {
   return stocks;
 }
 
+// Complete lists. Hyperstack pages its lists (page, pageSize) and says how
+// many there are (count). Unpaged, the VM list returns only its first 10
+// (seen on the API, Dec 2026). Ownership, adoption and the namespace's
+// first-use scan need the whole list, so every page is read, fresh, and the
+// result must be exactly `count` distinct ids. A page without its list or
+// count, a count that changes between pages, an early empty page, or a
+// repeated id throws: an inconclusive read is never taken as complete.
+const LIST_PAGE_SIZE = 100;
+const LIST_MAX_PAGES = 1000;
+
+export async function listAllPages<T extends { id?: number }>(
+  url: string,
+  field: string,
+  extra: Record<string, unknown> = {},
+): Promise<T[]> {
+  const all: T[] = [];
+  const ids = new Set<number>();
+  let total: number | undefined;
+  for (let page = 1; page <= LIST_MAX_PAGES; page += 1) {
+    const reply = await call({
+      method: "get",
+      url,
+      params: { params: { ...extra, page, pageSize: LIST_PAGE_SIZE } },
+    });
+    const items = reply?.[field];
+    const count = reply?.count;
+    if (!Array.isArray(items) || typeof count !== "number" || count < 0) {
+      throw Error(
+        `Hyperstack returned an incomplete ${field} list (page ${page} without its ${Array.isArray(items) ? "count" : field}); nothing is taken from it`,
+      );
+    }
+    if (total == null) total = count;
+    else if (count !== total) {
+      throw Error(
+        `Hyperstack's ${field} list changed while it was read (${total}, then ${count}); try again`,
+      );
+    }
+    for (const item of items as T[]) {
+      const id = item?.id;
+      if (typeof id !== "number" || ids.has(id)) {
+        throw Error(
+          `Hyperstack's ${field} list has ${typeof id !== "number" ? "an entry without an id" : `id ${id} twice`}; nothing is taken from it`,
+        );
+      }
+      ids.add(id);
+      all.push(item);
+    }
+    if (all.length === total) return all;
+    if (all.length > total || items.length === 0) {
+      throw Error(
+        `Hyperstack's ${field} list is inconsistent (${all.length} read, ${total} reported); nothing is taken from it`,
+      );
+    }
+  }
+  throw Error(`Hyperstack's ${field} list is too long to read`);
+}
+
 // Environments
 
-export async function getEnvironments(cache = true): Promise<Environment[]> {
-  const { environments } = await call({
-    method: "get",
-    url: "core/environments",
-    cache,
-  });
-  return environments;
+/** Every environment (all pages, always read fresh; `cache` is ignored). */
+export async function getEnvironments(_cache = true): Promise<Environment[]> {
+  return await listAllPages<Environment & { id: number }>(
+    "core/environments",
+    "environments",
+  );
 }
 
 export async function deleteEnvironment(id: number): Promise<Environment[]> {
@@ -233,13 +289,12 @@ export async function createEnvironment(params: {
 
 // Key Pairs
 
-export async function getKeyPairs(useCache = true): Promise<KeyPair[]> {
-  const { keypairs } = await call({
-    method: "get",
-    url: "/core/keypairs",
-    cache: useCache,
-  });
-  return keypairs;
+/** Every key pair (all pages, always read fresh; `useCache` is ignored). */
+export async function getKeyPairs(_useCache = true): Promise<KeyPair[]> {
+  return await listAllPages<KeyPair & { id: number }>(
+    "/core/keypairs",
+    "keypairs",
+  );
 }
 
 export async function importKeyPair(params: {
@@ -323,12 +378,12 @@ export async function createVirtualMachines(params: {
   return instances;
 }
 
+/** Every VM (all pages: unpaged, Hyperstack returns only the first 10). */
 export async function getVirtualMachines(): Promise<VirtualMachine[]> {
-  const { instances } = await call({
-    method: "get",
-    url: "/core/virtual-machines",
-  });
-  return instances;
+  return await listAllPages<VirtualMachine>(
+    "/core/virtual-machines",
+    "instances",
+  );
 }
 
 export async function getVirtualMachine(id: number): Promise<VirtualMachine> {
@@ -694,13 +749,33 @@ export async function getVolumeTypes(cache = true): Promise<VolumeType[]> {
   return volume_types;
 }
 
-export async function getVolumes(cache = true): Promise<VolumeDetails[]> {
-  const { volumes } = await call({
+/** Every volume (all pages, always read fresh; `cache` is ignored): see
+ * listAllPages. */
+export async function getVolumes(_cache = true): Promise<VolumeDetails[]> {
+  return await listAllPages<VolumeDetails>("core/volumes", "volumes");
+}
+
+/** One volume by id (GET core/volumes/{volume_id}), never cached. */
+export async function getVolume(id: number): Promise<VolumeDetails> {
+  if (!Number.isInteger(id) || id <= 0)
+    throw Error("volume id must be a positive integer");
+  const { volume } = await call({
     method: "get",
-    url: "core/volumes",
-    cache,
+    url: `core/volumes/${id}`,
   });
-  return volumes;
+  return volume;
+}
+
+/** Every volume (with `search`, those whose name contains it,
+ * case-insensitive), across all pages of GET core/volumes, never cached. */
+/** Every volume, or those matching `search` (all pages, the count checked:
+ * see listAllPages). */
+export async function searchVolumes(search?: string): Promise<VolumeDetails[]> {
+  return await listAllPages<VolumeDetails>(
+    "core/volumes",
+    "volumes",
+    search == null ? {} : { search },
+  );
 }
 
 export async function createVolume(params: {

@@ -7,6 +7,7 @@ import type { ComputeEnvironment } from "./config";
 import { createHash } from "node:crypto";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import {
+  isManagedComputeProviderId,
   MANAGED_COMPUTE_PROVIDER_CAPABILITIES,
   MANAGED_COMPUTE_PROVIDER_IDS,
 } from "@cocalc/util/compute-vm-providers";
@@ -48,11 +49,31 @@ export function computeResourceIsOwned(
 const LEGACY_VM_PREFIX = "cocalc-vm-";
 const LEGACY_VOLUME_PREFIX = "cocalc-vol-";
 
+/** Providers whose resource names never depend on
+ * COCALC_COMPUTE_DEPLOYMENT_ID. Hyperstack isolates each site by its own
+ * namespace instead (every resource is in an environment under
+ * cocalc-hs-<namespace>, see providers/hyperstack-namespace.ts), so its names
+ * stay the same whether or not that variable is set, and setting it later
+ * never renames, strands or hides an existing Hyperstack resource. */
+export function namesIndependentOfDeployment(
+  provider: string | undefined,
+): boolean {
+  if (provider == null) return false;
+  return (
+    isManagedComputeProviderId(provider) &&
+    !!MANAGED_COMPUTE_PROVIDER_CAPABILITIES[provider]
+      .namesIndependentOfDeployment
+  );
+}
+
 function environmentPrefix(
   environment: ComputeEnvironment,
   resource: "vm" | "vol",
+  provider?: string,
 ): string {
-  const namespace = computeDeploymentNamespace();
+  const namespace = namesIndependentOfDeployment(provider)
+    ? undefined
+    : computeDeploymentNamespace();
   // Do not nest under a legacy prefix: unchanged older hubs sweep that prefix.
   if (namespace)
     return `cocalc-d${namespace}-${environment.slice(0, 1)}-${resource}-`;
@@ -67,14 +88,31 @@ function environmentPrefix(
 
 export function managedComputeVmProviderPrefix(
   environment: ComputeEnvironment,
+  provider?: string,
 ): string {
-  return environmentPrefix(environment, "vm");
+  return environmentPrefix(environment, "vm", provider);
 }
 
 export function managedComputeVolumeProviderPrefix(
   environment: ComputeEnvironment,
+  provider?: string,
 ): string {
-  return environmentPrefix(environment, "vol");
+  return environmentPrefix(environment, "vol", provider);
+}
+
+/** A name this site's Hyperstack namer makes (the namespace's environment
+ * is checked separately, and is what isolates sites). Independent of
+ * COCALC_COMPUTE_DEPLOYMENT_ID. */
+export function hyperstackResourceNameIsOurs(
+  name: string | null | undefined,
+  environment: ComputeEnvironment,
+  resource: "vm" | "vol" = "vm",
+): boolean {
+  const prefix = environmentPrefix(environment, resource, "hyperstack");
+  const ids = idHexLengths(prefix)
+    .map((length) => `[a-f0-9]{${length}}`)
+    .join("|");
+  return new RegExp(`^${prefix}(?:${ids})(?:-[a-z0-9-]+)?$`).test(name ?? "");
 }
 
 // The random part of a name: 24 hex digits of the resource id, fewer (never
@@ -116,9 +154,10 @@ export function managedComputeVmProviderName(
   id: string,
   environment: ComputeEnvironment,
   maxLength?: number,
+  provider?: string,
 ): string {
   return namedWithin(
-    managedComputeVmProviderPrefix(environment),
+    managedComputeVmProviderPrefix(environment, provider),
     id,
     maxLength,
   );
@@ -128,9 +167,10 @@ export function managedComputeVolumeProviderName(
   id: string,
   environment: ComputeEnvironment,
   maxLength?: number,
+  provider?: string,
 ): string {
   return namedWithin(
-    managedComputeVolumeProviderPrefix(environment),
+    managedComputeVolumeProviderPrefix(environment, provider),
     id,
     maxLength,
   );

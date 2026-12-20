@@ -62,6 +62,23 @@ export function isProviderNotFound(err: unknown): boolean {
   return /not found|was not found|code.?5|404/i.test(`${err}`);
 }
 
+/** Whether an error from a provider call means the resource is already gone
+ * (or stopped, with `also`). Never for a provider whose adapter decides
+ * absence itself (authoritativeAbsence): its errors propagate. */
+function providerErrorMeansAbsent(
+  provider: string,
+  err: unknown,
+  also?: RegExp,
+): boolean {
+  if (
+    isManagedComputeProviderId(provider) &&
+    getManagedComputeProviderCapabilities(provider).authoritativeAbsence
+  ) {
+    return false;
+  }
+  return isProviderNotFound(err) || (also?.test(`${err}`) ?? false);
+}
+
 export function providerComputeStatusWithPresence(
   status: "starting" | "running" | "stopped" | "error",
   instance: RemoteInstance | undefined,
@@ -876,8 +893,11 @@ export async function stopOrphanProviderComputeInstance(
     await provider.stopHost(orphanRuntime(resource), creds);
   } catch (err) {
     if (
-      !isProviderNotFound(err) &&
-      !/already.*stopped|terminated/i.test(`${err}`)
+      !providerErrorMeansAbsent(
+        resource.provider,
+        err,
+        /already.*stopped|terminated/i,
+      )
     ) {
       throw err;
     }
@@ -895,7 +915,7 @@ export async function deleteOrphanProviderComputeInstance(
       preserveDataDisk: true,
     });
   } catch (err) {
-    if (!isProviderNotFound(err)) throw err;
+    if (!providerErrorMeansAbsent(resource.provider, err)) throw err;
   }
 }
 
@@ -1124,8 +1144,11 @@ export async function stopProviderComputeVm(vm: ComputeVmRow) {
     );
   } catch (err) {
     if (
-      !isProviderNotFound(err) &&
-      !/already.*stopped|terminated|not.*running/i.test(`${err}`)
+      !providerErrorMeansAbsent(
+        vm.provider,
+        err,
+        /already.*stopped|terminated|not.*running/i,
+      )
     ) {
       throw err;
     }
@@ -1154,7 +1177,7 @@ export async function providerComputeInstancesLeft(
       const instance = await adapter.cloud.getInstance(runtimeFor(vm), creds);
       if (instance?.instance_id) found.set(instance.instance_id, instance);
     } catch (err) {
-      if (!isProviderNotFound(err) && !/not found/i.test(`${err}`)) throw err;
+      if (!providerErrorMeansAbsent(vm.provider, err, /not found/i)) throw err;
     }
   }
   const name = `${vm.metadata?.provider_instance_name ?? vm.provider_instance_id ?? ""}`;
@@ -1344,7 +1367,14 @@ export async function inspectProviderComputeVm(vm: ComputeVmRow) {
     await adapter.assertInstanceSecurity(vm, instance, config, subnetwork);
     return { status: observedStatus, instance };
   } catch (err) {
-    if (/not found|was not found|code.?5/i.test(`${err}`)) {
+    // (never for a provider that decides absence itself: "missing" makes
+    //  the worker create a new instance, so an upstream error saying "not
+    //  found" must not read as it)
+    if (
+      !getManagedComputeProviderCapabilities(vm.provider)
+        .authoritativeAbsence &&
+      /not found|was not found|code.?5/i.test(`${err}`)
+    ) {
       return { status: "missing" as const, instance: undefined };
     }
     throw err;

@@ -56,9 +56,10 @@ import {
   getKeyPairs,
   getVirtualMachine,
   getVirtualMachines,
-  getVolumes,
+  getVolume,
   importKeyPair,
   restoreHibernatedVirtualMachine,
+  searchVolumes,
   startVirtualMachine,
 } from "./client";
 import { setHyperstackConfig } from "./config";
@@ -66,7 +67,6 @@ import {
   ensureEnvironmentNamed,
   hyperstackSafeName,
   isAlreadyExists,
-  isHyperstackNotFound,
   parseInstanceId,
   selectUbuntuImage,
 } from "./shared";
@@ -244,6 +244,7 @@ function runtimeFor(vm: VirtualMachine, region: string): HostRuntime {
     ssh_user: "ubuntu",
     zone: region,
     metadata: {
+      instance_name: vm.name,
       environment_name: vm.environment?.name,
       flavor_name: vm.flavor?.name,
       image_name: vm.image?.name,
@@ -251,15 +252,121 @@ function runtimeFor(vm: VirtualMachine, region: string): HostRuntime {
   };
 }
 
+/** Whether a Hyperstack call failed because the resource asked for doesn't
+ * exist: only an HTTP 404 for it counts (never a message that happens to say
+ * "not found", e.g. from an upstream 503). */
+export function isHyperstackResourceGone(err: unknown): boolean {
+  const status = (err as any)?.status ?? (err as any)?.response?.status;
+  return status === 404;
+}
+
+type Read<T> = { gone: true } | { gone: false; value: T };
+
+/** One VM by id: gone only on an authoritative 404; a reply that isn't a VM
+ * with this id throws. */
+async function readVm(id: number): Promise<Read<VirtualMachine>> {
+  let vm: any;
+  try {
+    vm = await getVirtualMachine(id);
+  } catch (err) {
+    if (isHyperstackResourceGone(err)) return { gone: true };
+    throw err;
+  }
+  if (!vm || typeof vm !== "object" || Number(vm.id) !== id) {
+    throw new Error(
+      `Hyperstack returned no well-formed VM ${id}; nothing was done`,
+    );
+  }
+  return { gone: false, value: vm };
+}
+
+/** One volume by id (GET core/volumes/{id}): gone only on an authoritative
+ * 404; a reply that isn't a volume with this id throws. */
+async function readVolume(id: number): Promise<Read<VolumeDetails>> {
+  let volume: any;
+  try {
+    volume = await getVolume(id);
+  } catch (err) {
+    if (isHyperstackResourceGone(err)) return { gone: true };
+    throw err;
+  }
+  if (!volume || typeof volume !== "object" || Number(volume.id) !== id) {
+    throw new Error(
+      `Hyperstack returned no well-formed volume ${id}; nothing was done`,
+    );
+  }
+  return { gone: false, value: volume };
+}
+
+/** What a VM operation expects of the server it acts on: in an
+ * environment under this site's prefix, with the name CoCalc recorded. */
+type VmOwner = { prefix: string; name: string | undefined };
+
+function underPrefix(environment: unknown, prefix: string): boolean {
+  // (delimiter-exact: "cocalc-hs-abcdef-" never matches "cocalc-hs-abcdefg-")
+  return `${environment ?? ""}`
+    .toLowerCase()
+    .startsWith(`${hyperstackSafeName(prefix)}-`);
+}
+
+/** Ownership, checked on the FRESH read an operation acts on: the server's
+ * environment is under this site's prefix and its name is exactly the one
+ * recorded for it (required). Throws, so nothing is done, otherwise. */
+function assertOwnedVm(vm: VirtualMachine, id: number, owner: VmOwner): void {
+  if (!underPrefix(vm.environment?.name, owner.prefix)) {
+    throw new Error(
+      `Hyperstack VM ${id} is in environment '${vm.environment?.name ?? ""}', not this site's; nothing was done`,
+    );
+  }
+  if (!owner.name) {
+    throw new Error(
+      `Hyperstack VM ${id}: CoCalc has no recorded name for it, so it can't be confirmed as this VM; nothing was done`,
+    );
+  }
+  if (`${vm.name ?? ""}` !== owner.name) {
+    throw new Error(
+      `Hyperstack VM ${id} is named '${vm.name ?? ""}', not '${owner.name}'; nothing was done`,
+    );
+  }
+}
+
+/** A volume, on a fresh read: in an environment under this site's prefix,
+ * and (when given) with the expected name and size. */
+function assertOwnedVolume(
+  volume: VolumeDetails,
+  id: number,
+  prefix: string,
+  expected: { name?: string; size_gb?: number } = {},
+): void {
+  if (!underPrefix(volume.environment?.name, prefix)) {
+    throw new Error(
+      `Hyperstack volume ${id} is in environment '${volume.environment?.name ?? ""}', not this site's; nothing was done`,
+    );
+  }
+  if (expected.name != null && volume.name !== expected.name) {
+    throw new Error(
+      `Hyperstack volume ${id} is named '${volume.name ?? ""}', not '${expected.name}'; nothing was done`,
+    );
+  }
+  if (expected.size_gb != null && Number(volume.size) !== expected.size_gb) {
+    throw new Error(
+      `Hyperstack volume ${id} is ${volume.size} GB, not ${expected.size_gb} GB; nothing was done`,
+    );
+  }
+}
+
 async function getVmOrUndefined(
   id: number,
 ): Promise<VirtualMachine | undefined> {
-  try {
-    return (await getVirtualMachine(id)) ?? undefined;
-  } catch (err) {
-    if (isHyperstackNotFound(err)) return undefined;
-    throw err;
-  }
+  const read = await readVm(id);
+  return read.gone ? undefined : read.value;
+}
+
+async function getVolumeOrUndefined(
+  id: number,
+): Promise<VolumeDetails | undefined> {
+  const read = await readVolume(id);
+  return read.gone ? undefined : read.value;
 }
 
 async function ensureInertKeyPair(
@@ -281,11 +388,15 @@ async function ensureInertKeyPair(
   return name;
 }
 
-async function waitForActive(id: number): Promise<VirtualMachine | undefined> {
+async function waitForActive(
+  id: number,
+  owner: VmOwner,
+): Promise<VirtualMachine | undefined> {
   const deadline = Date.now() + HYPERSTACK_MANAGED_VM_START_WAIT_MS;
   for (;;) {
     const vm = await getVmOrUndefined(id);
     if (!vm) throw new Error(`Hyperstack VM ${id} is missing`);
+    assertOwnedVm(vm, id, owner);
     const status = `${vm.status ?? ""}`.toUpperCase();
     if (status === "ACTIVE") return vm;
     if (HYPERSTACK_FAILED_STATES.has(status)) {
@@ -296,16 +407,9 @@ async function waitForActive(id: number): Promise<VirtualMachine | undefined> {
   }
 }
 
-async function getVolumeOrUndefined(
-  id: number,
-): Promise<VolumeDetails | undefined> {
-  return (await getVolumes(false)).find((v) => v.id === id);
-}
-
-async function findVolumeByName(
-  name: string,
-): Promise<VolumeDetails | undefined> {
-  return (await getVolumes(false)).find((v) => v.name === name);
+/** The volumes with exactly this name, from every page of the list. */
+async function findVolumesByName(name: string): Promise<VolumeDetails[]> {
+  return (await searchVolumes(name)).filter((v) => v.name === name);
 }
 
 function isFree(volume: VolumeDetails | undefined): boolean {
@@ -314,65 +418,268 @@ function isFree(volume: VolumeDetails | undefined): boolean {
 
 async function waitForVolume(
   id: number,
-  done: (volume: VolumeDetails | undefined) => boolean,
+  done: (volume: VolumeDetails) => boolean,
   what: string,
-): Promise<VolumeDetails | undefined> {
+  /** run on EVERY read (e.g. the volume's identity): throws to stop */
+  check?: (volume: VolumeDetails) => void,
+): Promise<VolumeDetails> {
   const deadline = Date.now() + HYPERSTACK_MANAGED_VOLUME_WAIT_MS;
   for (;;) {
-    const volume = await getVolumeOrUndefined(id);
+    const read = await readVolume(id);
+    if (read.gone) throw new Error(`Hyperstack volume ${id} is gone`);
+    const volume = read.value;
+    check?.(volume);
     if (done(volume)) return volume;
     if (Date.now() >= deadline) {
       throw new Error(
-        `Hyperstack volume ${id} is not ${what} (status ${volume?.status ?? "missing"})`,
+        `Hyperstack volume ${id} is not ${what} (status ${volume.status})`,
       );
     }
     await delay(VOLUME_POLL_MS);
   }
 }
 
-/** Detach the volumes and confirm each is free; throws (without deleting
- * anything) if a volume stays attached. */
+/** The volume ids a VM reports: `active` (any attachment not reported
+ * DETACHED) and `all` (DETACHED ones too, which are still checked by id). An
+ * attachment whose volume id is missing or not a positive integer can't be
+ * checked: that throws, so nothing is deleted. */
+export function reportedVolumeIds(vm: VirtualMachine): {
+  active: number[];
+  all: number[];
+} {
+  const active: number[] = [];
+  const all: number[] = [];
+  for (const a of (vm.volume_attachments ?? []) as any[]) {
+    const id = Number(a?.volume?.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      throw new Error(
+        `Hyperstack VM ${vm.id} reports an attachment without a usable volume id; nothing was deleted`,
+      );
+    }
+    all.push(id);
+    if (`${a?.status ?? ""}`.toUpperCase() !== "DETACHED") active.push(id);
+  }
+  return { active, all };
+}
+
+/** Whether a volume, read by id, is positively free of this VM: listed
+ * "available", and not reporting an attachment to it that isn't DETACHED. */
+function confirmedFreeOf(
+  volume: VolumeDetails | undefined,
+  instanceId?: number,
+): boolean {
+  if (!volume || !isFree(volume)) return false;
+  return !(volume.attachments ?? []).some(
+    (a) =>
+      (instanceId == null || Number(a?.instance_id) === instanceId) &&
+      `${a?.status ?? ""}`.toUpperCase() !== "DETACHED",
+  );
+}
+
+/** Detach a VM's volumes (all it reports; with `only`, just those) and
+ * confirm, on fresh positive evidence only, that they are free. Every volume
+ * the VM has reported (from `first`, its first observation, on), DETACHED or
+ * not, stays checked. In each round, after any detach call, each is read by
+ * id and must be "available" with no attachment to the VM, and THEN a fresh
+ * read of the VM must report its attachment list explicitly (a missing field
+ * is unknown) with none of them active; with no `only`, none at all. A volume
+ * that reads as gone, a malformed attachment or reply, or the two reads
+ * disagreeing is not confirmation: retried until
+ * HYPERSTACK_MANAGED_VOLUME_WAIT_MS, then this throws and nothing is deleted.
+ * A volume newly attached while this runs refuses at once. "gone": the VM
+ * itself read as gone (an authoritative 404), so there is nothing to delete. */
 async function detachAndConfirm(
   instanceId: number,
-  volumeIds: number[],
-): Promise<void> {
-  for (const volumeId of volumeIds) {
-    const volume = await getVolumeOrUndefined(volumeId);
-    if (!volume || isFree(volume)) continue;
-    if (volume.status === "in-use") {
-      try {
-        await detachVolume({
-          virtual_machine_id: instanceId,
-          volume_ids: [volumeId],
-        });
-      } catch (err) {
-        if (!isHyperstackNotFound(err)) throw err;
+  opts: { only?: number[]; first?: VirtualMachine; owner: VmOwner },
+): Promise<"confirmed" | "gone"> {
+  const { only } = opts;
+  const deadline = Date.now() + HYPERSTACK_MANAGED_VOLUME_WAIT_MS;
+  const detachRequested = new Set<number>();
+  const inScope = (id: number) => !only || only.includes(id);
+  const seen = new Set<number>(only ?? []);
+  let firstActive = new Set<number>();
+  if (opts.first) {
+    assertOwnedVm(opts.first, instanceId, opts.owner);
+    if (!Array.isArray(opts.first.volume_attachments)) {
+      // (unknown at first: nothing can be compared against it)
+      firstActive = new Set();
+    } else {
+      const { active, all } = reportedVolumeIds(opts.first);
+      for (const id of all.filter(inScope)) seen.add(id);
+      firstActive = new Set(active.filter(inScope));
+    }
+  }
+  let why = "not yet checked";
+  for (let round = 0; ; round += 1) {
+    // (volumes first, then the VM: the VM's report is the later evidence)
+    const volumes = new Map<number, VolumeDetails | undefined>();
+    for (const id of seen) {
+      const read = await readVolume(id);
+      if (!read.gone) assertOwnedVolume(read.value, id, opts.owner.prefix);
+      volumes.set(id, read.gone ? undefined : read.value);
+    }
+    const vmRead = await readVm(instanceId);
+    if (vmRead.gone) return "gone";
+    const vm = vmRead.value;
+    assertOwnedVm(vm, instanceId, opts.owner);
+    if (!Array.isArray(vm.volume_attachments)) {
+      why = "the VM doesn't report its attachments";
+    } else {
+      const reported = reportedVolumeIds(vm);
+      const active = reported.active.filter(inScope);
+      const newlyActive = active.filter(
+        (id) => !seen.has(id) && !firstActive.has(id),
+      );
+      if ((opts.first || round > 0) && newlyActive.length) {
+        throw new Error(
+          `Hyperstack VM ${instanceId}: volume(s) ${newlyActive.join(", ")} were attached while it was being stopped; nothing was deleted`,
+        );
+      }
+      for (const id of reported.all.filter(inScope)) seen.add(id);
+      const pending = [...seen].filter(
+        (id) =>
+          active.includes(id) ||
+          !volumes.has(id) ||
+          !confirmedFreeOf(volumes.get(id), instanceId),
+      );
+      if (pending.length === 0 && (only || reported.active.length === 0))
+        return "confirmed";
+      why = pending.length
+        ? `volume(s) ${pending
+            .map(
+              (id) =>
+                `${id} (${volumes.has(id) ? (volumes.get(id)?.status ?? "gone") : "unread"})`,
+            )
+            .join(", ")} not confirmed detached`
+        : "the VM still reports attachments";
+      for (const id of active) {
+        if (detachRequested.has(id)) continue;
+        detachRequested.add(id);
+        try {
+          await detachVolume({
+            virtual_machine_id: instanceId,
+            volume_ids: [id],
+          });
+        } catch (err) {
+          if (!isHyperstackResourceGone(err)) throw err;
+        }
       }
     }
-    await waitForVolume(volumeId, (v) => !v || isFree(v), "detached");
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Hyperstack VM ${instanceId}: ${why}; its volumes could not be confirmed detached; nothing was deleted`,
+      );
+    }
+    await delay(VOLUME_POLL_MS);
   }
 }
 
-/** Delete an instance, never with a volume attached. */
-async function removeInstance(id: number): Promise<void> {
-  const vm = await getVmOrUndefined(id);
-  if (!vm) return;
+/** A volume this create may adopt (a retried create of the same volume):
+ * one with this exact name, in this deployment's environment for the region,
+ * of the requested size. A volume with the name but anywhere else, or of
+ * another size, is never adopted (it may be another deployment's): that
+ * throws. Undefined: there is none, create it. */
+export async function adoptableVolume(
+  opts: { name: string; size_gb: number },
+  environment_name: string,
+  /** a volume of this name in another environment: "refuse" (before a
+   * create: never make a second of the name), or "ignore" (a lookup of this
+   * site's volume: another site's is not it, and never blocks it) */
+  elsewhere: "refuse" | "ignore" = "refuse",
+): Promise<VolumeDetails | undefined> {
+  const named = (await findVolumesByName(opts.name)).filter(
+    (v) =>
+      elsewhere === "refuse" ||
+      `${v.environment?.name ?? ""}`.toLowerCase() ===
+        environment_name.toLowerCase(),
+  );
+  if (named.length === 0) return undefined;
+  const ours = named.filter(
+    (v) =>
+      `${v.environment?.name ?? ""}`.toLowerCase() ===
+        environment_name.toLowerCase() && Number(v.size) === opts.size_gb,
+  );
+  if (ours.length !== 1 || named.length !== 1) {
+    throw new Error(
+      `a Hyperstack volume named '${opts.name}' already exists ${
+        ours.length === 0
+          ? "outside this deployment's environment or at another size"
+          : "more than once"
+      }; it was not adopted, and no volume was created`,
+    );
+  }
+  // (read fresh by id, identity checked again: a volume this create made is
+  //  attached to nothing)
+  const read = await readVolume(ours[0].id);
+  const fresh =
+    !read.gone &&
+    read.value.name === opts.name &&
+    `${read.value.environment?.name ?? ""}`.toLowerCase() ===
+      environment_name.toLowerCase() &&
+    Number(read.value.size) === opts.size_gb
+      ? read.value
+      : undefined;
+  if (!fresh) {
+    throw new Error(
+      `a Hyperstack volume named '${opts.name}' already exists but couldn't be read again as this one; it was not adopted, and no volume was created`,
+    );
+  }
+  // (adopted only on POSITIVE evidence that it is free: "available", with no
+  //  attachment that isn't DETACHED; one still settling is retried later;
+  //  any other state refuses)
+  if (confirmedFreeOf(fresh)) return fresh;
+  const status = `${fresh.status ?? ""}`.toLowerCase();
+  if (ADOPTION_PENDING_STATES.has(status)) {
+    throw new Error(
+      `a Hyperstack volume named '${opts.name}' is still ${status}; it is adopted once available (retried), and no volume was created`,
+    );
+  }
+  throw new Error(
+    `a Hyperstack volume named '${opts.name}' already exists in state '${fresh.status ?? "(none)"}', not free; it was not adopted, and no volume was created`,
+  );
+}
+
+// (states a volume passes through on its own to "available": just created,
+//  or reserved for a while after a detach)
+const ADOPTION_PENDING_STATES = new Set(["creating", "reserved"]);
+
+/** The name CoCalc recorded for the instance (the VM row's, or an orphan's
+ * as listed), passed in the runtime's metadata. */
+function recordedInstanceName(runtime: HostRuntime): string | undefined {
+  const name = runtime.metadata?.instance_name;
+  return typeof name === "string" && name ? name : undefined;
+}
+
+/** Delete an instance, never with a volume attached, and only one of this
+ * site's: its environment is under `prefix` and its name is exactly the one
+ * CoCalc recorded for it (`name`, from the VM's row, never recomputed, so a
+ * deployment setting that changes how new names are made doesn't strand an
+ * existing VM). Gone (an authoritative 404) is done; a delete is made only
+ * after detachAndConfirm confirmed every volume free. */
+async function removeInstance(
+  id: number,
+  name: string | undefined,
+  creds: Pick<HyperstackManagedVmCreds, "prefix">,
+): Promise<void> {
+  const owner = { prefix: creds.prefix, name };
+  const first = await readVm(id);
+  if (first.gone) return;
+  const vm = first.value;
+  assertOwnedVm(vm, id, owner);
   if (`${vm.status ?? ""}`.toUpperCase() !== "DELETING") {
-    const volumeIds = (vm.volume_attachments ?? [])
-      .map((a: any) => Number(a?.volume?.id))
-      .filter((n) => Number.isInteger(n) && n > 0);
-    // throws, leaving the instance, if a volume can't be confirmed detached
-    await detachAndConfirm(id, volumeIds);
+    // throws, leaving the instance, unless every volume is confirmed detached
+    // (ownership checked again on each of its fresh reads)
+    if ((await detachAndConfirm(id, { first: vm, owner })) === "gone") return;
     try {
       await deleteVirtualMachine(id);
     } catch (err) {
-      if (isHyperstackNotFound(err)) return;
+      if (isHyperstackResourceGone(err)) return;
       throw err;
     }
   }
   const deadline = Date.now() + HYPERSTACK_MANAGED_VM_DELETE_WAIT_MS;
   while (Date.now() < deadline) {
-    if (!(await getVmOrUndefined(id))) return;
+    if ((await readVm(id)).gone) return;
     await delay(DELETE_POLL_MS);
   }
   // the work is retried; a later pass sees the VM gone
@@ -410,7 +717,7 @@ export class HyperstackManagedVmCloud implements CloudProvider {
         id: existing.id,
         status: existing.status,
       });
-      await removeInstance(existing.id);
+      await removeInstance(existing.id, spec.name, creds);
     } else if (existing) {
       logger.info("createHost: adopting existing VM", {
         name: spec.name,
@@ -464,8 +771,10 @@ export class HyperstackManagedVmCloud implements CloudProvider {
   ): Promise<void> {
     useApiKey(creds);
     const id = parseInstanceId(runtime.instance_id);
+    const owner = { prefix: creds.prefix, name: recordedInstanceName(runtime) };
     const vm = await getVmOrUndefined(id);
     if (!vm) throw new Error(`Hyperstack VM ${id} is missing`);
+    assertOwnedVm(vm, id, owner);
     const status = `${vm.status ?? ""}`.toUpperCase();
     if (status === "HIBERNATED") {
       await restoreHibernatedVirtualMachine(id);
@@ -476,7 +785,8 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     // it back, and the worker waits for a VM without one as "starting"
     // without calling startHost again: wait (bounded; the worker keeps its
     // lease alive) for the VM to be active, then attach an address.
-    const active = await waitForActive(id);
+    // (each read checked: the address is attached only to this site's VM)
+    const active = await waitForActive(id, owner);
     if (!active) {
       // retried by the worker; a later call finds it active
       throw new Error(`Hyperstack VM ${id} is not active yet`);
@@ -499,7 +809,11 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     creds: HyperstackManagedVmCreds,
   ): Promise<void> {
     useApiKey(creds);
-    await removeInstance(parseInstanceId(runtime.instance_id));
+    await removeInstance(
+      parseInstanceId(runtime.instance_id),
+      recordedInstanceName(runtime),
+      creds,
+    );
   }
 
   async deleteHost(
@@ -507,7 +821,11 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     creds: HyperstackManagedVmCreds,
   ): Promise<void> {
     useApiKey(creds);
-    await removeInstance(parseInstanceId(runtime.instance_id));
+    await removeInstance(
+      parseInstanceId(runtime.instance_id),
+      recordedInstanceName(runtime),
+      creds,
+    );
   }
 
   /** A volume in this deployment's environment for the region. */
@@ -516,12 +834,12 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     creds: HyperstackManagedVmCreds,
   ): Promise<VolumeDetails> {
     useApiKey(creds);
-    const existing = await findVolumeByName(opts.name);
-    if (existing) return existing;
     const environment_name = hyperstackManagedEnvironmentName(
       creds.prefix,
       opts.region,
     );
+    const existing = await adoptableVolume(opts, environment_name);
+    if (existing) return existing;
     await ensureEnvironmentNamed(environment_name, opts.region);
     try {
       return await createVolume({
@@ -531,7 +849,7 @@ export class HyperstackManagedVmCloud implements CloudProvider {
       });
     } catch (err) {
       if (!isAlreadyExists(err)) throw err;
-      const created = await findVolumeByName(opts.name);
+      const created = await adoptableVolume(opts, environment_name);
       if (!created) throw err;
       return created;
     }
@@ -549,18 +867,49 @@ export class HyperstackManagedVmCloud implements CloudProvider {
    * the only place that path is exposed (it stays the same for later
    * attaches of the volume). */
   async attachVolume(
-    opts: { instance_id: string; volume_id: number },
+    opts: {
+      instance_id: string;
+      /** the server's recorded name */
+      instance_name: string | undefined;
+      volume_id: number;
+      /** the volume's recorded name */
+      volume_name: string;
+    },
     creds: HyperstackManagedVmCreds,
   ): Promise<{ device?: string }> {
     useApiKey(creds);
     const instanceId = parseInstanceId(opts.instance_id);
-    const attached = (
-      await getVmOrUndefined(instanceId)
-    )?.volume_attachments?.find(
+    const vm = await getVmOrUndefined(instanceId);
+    if (!vm) throw new Error(`Hyperstack VM ${instanceId} is missing`);
+    assertOwnedVm(vm, instanceId, {
+      prefix: creds.prefix,
+      name: opts.instance_name,
+    });
+    const owner = { prefix: creds.prefix, name: opts.instance_name };
+    // (the volume's identity, checked on every read it is waited through)
+    const ownVolume = (v: VolumeDetails) =>
+      assertOwnedVolume(v, opts.volume_id, creds.prefix, {
+        name: opts.volume_name,
+      });
+    const volumeRead = await readVolume(opts.volume_id);
+    if (volumeRead.gone) {
+      throw new Error(`Hyperstack volume ${opts.volume_id} is missing`);
+    }
+    ownVolume(volumeRead.value);
+    const attached = vm.volume_attachments?.find(
       (a: any) => Number(a?.volume?.id) === opts.volume_id,
     ) as any;
     if (attached?.device) return { device: attached.device };
-    await waitForVolume(opts.volume_id, (v) => isFree(v), "free to attach");
+    await waitForVolume(
+      opts.volume_id,
+      (v) => isFree(v),
+      "free to attach",
+      ownVolume,
+    );
+    // (the VM read again right before the attach: still this site's VM)
+    const current = await getVmOrUndefined(instanceId);
+    if (!current) throw new Error(`Hyperstack VM ${instanceId} is missing`);
+    assertOwnedVm(current, instanceId, owner);
     const result: any[] = await attachVolume({
       virtual_machine_id: instanceId,
       volume_ids: [opts.volume_id],
@@ -569,6 +918,7 @@ export class HyperstackManagedVmCloud implements CloudProvider {
       opts.volume_id,
       (v) => v?.status === "in-use",
       "attached",
+      ownVolume,
     );
     const device = result?.find(
       (a) => Number(a?.volume_id) === opts.volume_id,
@@ -579,30 +929,65 @@ export class HyperstackManagedVmCloud implements CloudProvider {
   }
 
   async detachVolume(
-    opts: { instance_id: string; volume_id: number },
+    opts: {
+      instance_id: string;
+      /** the server's recorded name */
+      instance_name: string | undefined;
+      volume_id: number;
+    },
     creds: HyperstackManagedVmCreds,
   ): Promise<void> {
     useApiKey(creds);
-    await detachAndConfirm(parseInstanceId(opts.instance_id), [opts.volume_id]);
+    await detachAndConfirm(parseInstanceId(opts.instance_id), {
+      only: [opts.volume_id],
+      owner: { prefix: creds.prefix, name: opts.instance_name },
+    });
   }
 
-  /** Delete a volume (it must be detached); "reserved" is waited out, at
-   * most HYPERSTACK_MANAGED_VOLUME_WAIT_MS. */
+  /** Delete a volume: only once it is positively free (read by id:
+   * "available", no attachment that isn't DETACHED; "reserved" is waited
+   * out, at most HYPERSTACK_MANAGED_VOLUME_WAIT_MS), and done only when a read
+   * by id says it is gone (an authoritative 404). */
   async deleteVolume(
     volumeId: number,
     creds: HyperstackManagedVmCreds,
+    /** what the volume must still be, on every fresh read (its recorded
+     * name; its size, when known) */
+    expected: { name: string; size_gb?: number },
   ): Promise<void> {
     useApiKey(creds);
-    const volume = await getVolumeOrUndefined(volumeId);
-    if (!volume) return;
-    if (volume.status === "in-use") {
+    const first = await readVolume(volumeId);
+    if (first.gone) return;
+    assertOwnedVolume(first.value, volumeId, creds.prefix, expected);
+    if (first.value.status === "in-use") {
       throw new Error(`Hyperstack volume ${volumeId} is still attached`);
     }
-    await waitForVolume(volumeId, (v) => !v || isFree(v), "free to delete");
+    const deadline = Date.now() + HYPERSTACK_MANAGED_VOLUME_WAIT_MS;
+    for (;;) {
+      const read = await readVolume(volumeId);
+      if (read.gone) return;
+      assertOwnedVolume(read.value, volumeId, creds.prefix, expected);
+      if (confirmedFreeOf(read.value)) break;
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Hyperstack volume ${volumeId} is not free to delete (status ${read.value.status})`,
+        );
+      }
+      await delay(VOLUME_POLL_MS);
+    }
     try {
       await deleteVolume(volumeId);
     } catch (err) {
-      if (!isHyperstackNotFound(err)) throw err;
+      if (!isHyperstackResourceGone(err)) throw err;
+    }
+    for (;;) {
+      if ((await readVolume(volumeId)).gone) return;
+      if (Date.now() >= deadline + HYPERSTACK_MANAGED_VOLUME_WAIT_MS) {
+        throw new Error(
+          `Hyperstack volume ${volumeId} is not confirmed deleted; it is not taken as deleted`,
+        );
+      }
+      await delay(VOLUME_POLL_MS);
     }
   }
 
@@ -615,8 +1000,16 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     creds: HyperstackManagedVmCreds,
   ): Promise<"starting" | "running" | "stopped" | "error"> {
     useApiKey(creds);
-    const vm = await getVmOrUndefined(parseInstanceId(runtime.instance_id));
-    return vm ? hyperstackManagedStatus(vm).status : "stopped";
+    const id = parseInstanceId(runtime.instance_id);
+    const vm = await getVmOrUndefined(id);
+    if (!vm) return "stopped";
+    // (a server under this id that isn't this site's VM is never reported
+    //  as the VM, nor taken as its absence: that throws)
+    assertOwnedVm(vm, id, {
+      prefix: creds.prefix,
+      name: recordedInstanceName(runtime),
+    });
+    return hyperstackManagedStatus(vm).status;
   }
 
   async getInstance(
@@ -624,8 +1017,14 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     creds: HyperstackManagedVmCreds,
   ): Promise<RemoteInstance | undefined> {
     useApiKey(creds);
-    const vm = await getVmOrUndefined(parseInstanceId(runtime.instance_id));
-    return vm ? hyperstackManagedRemoteInstance(vm) : undefined;
+    const id = parseInstanceId(runtime.instance_id);
+    const vm = await getVmOrUndefined(id);
+    if (!vm) return undefined;
+    assertOwnedVm(vm, id, {
+      prefix: creds.prefix,
+      name: recordedInstanceName(runtime),
+    });
+    return hyperstackManagedRemoteInstance(vm);
   }
 
   async listInstances(
@@ -633,7 +1032,10 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     opts?: { namePrefix?: string },
   ): Promise<RemoteInstance[]> {
     useApiKey(creds);
+    // (only this site's environments: never another site's server, even one
+    //  with the same name)
     return (await getVirtualMachines())
+      .filter((vm) => underPrefix(vm.environment?.name, creds.prefix))
       .filter((vm) =>
         opts?.namePrefix ? vm.name?.startsWith(opts.namePrefix) : true,
       )

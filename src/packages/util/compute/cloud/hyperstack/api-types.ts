@@ -89,7 +89,8 @@ export interface Environment {
 export interface KeyPair {
   id: number;
   name: string;
-  environment: string;
+  // (as the API returns it, Dec 2026: the environment the key belongs to)
+  environment?: { id?: number; name?: string } | string;
   public_key: string;
   fingerprint: string;
   created_at: string;
@@ -334,4 +335,11 @@ export interface VolumeDetails {
   callback_url: string;
   created_at: string;
   updated_at: string;
+  /** (GET core/volumes/{id}) the VMs it is or was attached to */
+  attachments?: Array<{
+    id?: number;
+    instance_id?: number;
+    device?: string;
+    status?: string;
+  }>;
 }

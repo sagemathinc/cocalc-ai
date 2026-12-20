@@ -142,6 +142,16 @@ export interface ManagedComputeProviderCapabilities {
   /** Longest provider resource name (VMs, volumes, ...) the provider
    * accepts; undefined when names of any length the namer makes fit. */
   maxResourceNameLength?: number;
+  /** Resource names never include the deployment namespace
+   * (COCALC_COMPUTE_DEPLOYMENT_ID): the provider isolates each site its own
+   * way (Hyperstack: an environment under the site's namespace), so names
+   * stay the same whether or not the variable is set. */
+  namesIndependentOfDeployment?: true;
+  /** The adapter itself decides that a resource is gone, only from an
+   * authoritative answer (Hyperstack: HTTP 404 on a read by id). Its errors
+   * are never read as absence by message ("not found" may come from an
+   * upstream 503): they propagate. */
+  authoritativeAbsence?: true;
   /** The SSH identity the worker uses to reach the VM. "bay": the bay's
    * host-owner key. "per-vm": a key pair per VM, stored encrypted in the
    * owning bay's database (server/compute/vm-ssh-identity.ts). */
@@ -218,6 +228,8 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     label: "Hyperstack",
     // checked live: VM, volume, environment and keypair names <= 50
     maxResourceNameLength: 50,
+    namesIndependentOfDeployment: true,
+    authoritativeAbsence: true,
     supportsZones: false,
     // on-demand only in the first version
     supportsSpot: false,
