@@ -4,6 +4,7 @@
  */
 
 import { spawn } from "child_process";
+import * as fs from "fs";
 import {
   appendFileSync,
   chmodSync,
@@ -226,12 +227,19 @@ describe("RotatingLogFile", () => {
     expect(() => statSync(`${file}.1`)).toThrow(); // no rotation
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("log rotation is paused");
+    // reported in the log file itself too (a file-only setup sees it), once
+    await flush(log);
+    const reported = lines(file).filter((l) =>
+      l.includes("log rotation is paused"),
+    );
+    expect(reported).toHaveLength(1);
+    expect(reported[0]).toContain(`${lock} is held by a writer that is gone`);
     // the offline recovery: with no writer running, remove the lock
     unlinkSync(lock);
     log.check(); // rotates again
     log.write("after\n");
     await close(log);
-    expect(lines(`${file}.1`)).toEqual(["x".repeat(40)]);
+    expect(lines(`${file}.1`)).toEqual(["x".repeat(40), reported[0]]);
     expect(lines(file)).toEqual(["after"]);
   });
 
@@ -293,6 +301,39 @@ describe("RotatingLogFile", () => {
     expect(() => statSync(lock)).not.toThrow();
     expect(errors).toHaveLength(1);
     await close(log);
+  });
+
+  test("a holder that cannot fstat its new lock removes it and does not pause rotation", async () => {
+    writeFileSync(file, "x".repeat(40) + "\n");
+    const lock = `${file}.rotate-lock`;
+    const errors: string[] = [];
+    let fail = true;
+    const log = new RotatingLogFile(
+      file,
+      20,
+      (err) => errors.push(err.message),
+      {
+        ...MANUAL,
+        hooks: {
+          fstatLock: (fd) => {
+            if (fail) {
+              fail = false;
+              throw new Error("fstat failed (test)");
+            }
+            return fs.fstatSync(fd);
+          },
+        },
+      },
+    );
+    log.check(); // the lock's fstat fails: no rotation, lock removed
+    expect(errors).toEqual(["fstat failed (test)"]);
+    expect(() => statSync(lock)).toThrow();
+    expect(() => statSync(`${file}.1`)).toThrow();
+    log.check(); // the next check rotates normally
+    log.write("after\n");
+    await close(log);
+    expect(lines(`${file}.1`)).toEqual(["x".repeat(40)]);
+    expect(lines(file)).toEqual(["after"]);
   });
 
   test("a writer releases only its own lock, never a newer holder's", async () => {

@@ -118,10 +118,12 @@ export class RotatingLogFile {
   private readonly checkIntervalMs: number;
   private readonly now: () => number;
   // test-only: beforeLock runs when a rotation starts, before the lock;
-  // beforeRename runs inside the lock, just before the rename
+  // beforeRename runs inside the lock, just before the rename;
+  // fstatLock replaces fstat of the lock fd (to test its failure)
   private readonly hooks: {
     beforeLock?: () => void;
     beforeRename?: () => void;
+    fstatLock?: (fd: number) => Stats;
   };
 
   constructor(
@@ -134,6 +136,7 @@ export class RotatingLogFile {
       hooks?: {
         beforeLock?: () => void;
         beforeRename?: () => void;
+        fstatLock?: (fd: number) => Stats;
       };
     } = {},
   ) {
@@ -259,14 +262,30 @@ export class RotatingLogFile {
     try {
       writeSync(lockFd, `${process.pid}\n`);
     } catch (_) {
-      // an unowned lock is removed after UNOWNED_ROTATE_LOCK_MS
+      // a lock without a pid is reported as stuck once it is old (never
+      // removed automatically); this holder still releases it below
     }
-    let lockId: { ino: number; dev: number } | undefined;
+    let lockId: { ino: number; dev: number };
     try {
-      const lst = fstatSync(lockFd);
+      const lst = (this.hooks.fstatLock ?? fstatSync)(lockFd);
       lockId = { ino: lst.ino, dev: lst.dev };
-    } catch (_) {
-      // unknown identity: the lock is then left for stale removal
+    } catch (err) {
+      // Without its identity this holder could not release the lock later.
+      // Nothing else removes a lock automatically, so the lock it just
+      // created (O_EXCL) is still its own: give up this rotation and
+      // remove it now rather than pause rotation for good.
+      try {
+        closeSync(lockFd);
+      } catch (_) {
+        // ignore
+      }
+      try {
+        unlinkSync(lock);
+      } catch (_) {
+        // ignore
+      }
+      this.onError(err as Error);
+      return;
     }
     try {
       let st: Stats;
@@ -300,7 +319,7 @@ export class RotatingLogFile {
       // release only the lock this writer created (never a newer holder's)
       try {
         const cur = statSync(lock);
-        if (lockId && cur.ino === lockId.ino && cur.dev === lockId.dev) {
+        if (cur.ino === lockId.ino && cur.dev === lockId.dev) {
           unlinkSync(lock);
         }
       } catch (_) {
@@ -335,11 +354,14 @@ export class RotatingLogFile {
         : Date.now() - st.mtimeMs >= UNOWNED_ROTATE_LOCK_MS;
     if (!stuck) return;
     this.reportedStuckLock = id;
-    this.onError(
-      new Error(
-        `log rotation is paused: ${lock} is held by a writer that is gone; remove it while no writer runs`,
-      ),
+    const message = `log rotation is paused: ${lock} is held by a writer that is gone; remove it while no writer runs`;
+    // Into the log file itself too: onError is printed only when the console
+    // transport is on, and project hosts (and many self-hosted setups) log
+    // to the file only, where the report would otherwise be invisible.
+    this.stream?.write(
+      `${new Date().toISOString()} (${process.pid}):cocalc:error:logger ${message}\n`,
     );
+    this.onError(new Error(message));
   }
 
   end(): void {
