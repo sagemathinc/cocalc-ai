@@ -1243,6 +1243,11 @@ async function expectPoolCloses(f: any) {
 }
 
 describe("an admin settles a failed volume that never became ready and that the provider never reported", () => {
+  // (the settlement's own provider lookup finds nothing, unless a test says
+  //  otherwise)
+  beforeEach(() => {
+    (inspectProviderComputeVolume as jest.Mock).mockResolvedValue(undefined);
+  });
   const evidence = (v: any, extra: any = {}) => ({
     provider: v.provider,
     region: v.region,
@@ -1328,6 +1333,8 @@ describe("an admin settles a failed volume that never became ready and that the 
             searched: v.provider_disk_id,
             note: "console search, no match",
           }),
+          provider_lookup: "no match",
+          provider_create_attempt: null,
           provider_pending: null,
           provider: null,
         },
@@ -1365,9 +1372,12 @@ describe("an admin settles a failed volume that never became ready and that the 
       (id: string) => setMeta(id, "provider", { status: "creating" }),
     ],
     [
-      "a create attempted within the last 10 minutes (outcome unknown)",
+      "a create attempted within its unknown-outcome window",
       (id: string) =>
-        setMeta(id, "hyperstack_create_attempted_at", new Date().toISOString()),
+        setMeta(id, "provider_create_attempt", {
+          op: "create",
+          at: new Date(Date.now() - 60_000).toISOString(),
+        }),
     ],
     [
       "no provider name",
@@ -1395,11 +1405,91 @@ describe("an admin settles a failed volume that never became ready and that the 
         actor_account_id: randomUUID(),
         evidence: evidence(v),
       }),
-    ).rejects.toThrow(/can be settled this way|no provider name/);
+    ).rejects.toThrow(
+      /can be settled this way|no provider name|no known outcome/,
+    );
     const after = (await getComputeVolumeById(f.id))!;
     expect(after.deleted_at).toBeFalsy();
     expect(after.state).toBe("failed");
   });
+
+  it("evidence checked before the last create attempt's outcome was known: refused", async () => {
+    const { f, v } = await failedCreate();
+    // (attempted 40 min ago: known after 10 min ago; checked 35 min ago)
+    await setMeta(f.id, "provider_create_attempt", {
+      op: "create",
+      at: new Date(Date.now() - 40 * 60_000).toISOString(),
+    });
+    await expect(
+      settleNeverCreatedComputeVolume({
+        volume_id: f.id,
+        actor_account_id: randomUUID(),
+        evidence: evidence(v, {
+          checked_at: new Date(Date.now() - 35 * 60_000).toISOString(),
+        }),
+      }),
+    ).rejects.toThrow("checked_at must be after");
+    expect((await getComputeVolumeById(f.id))!.deleted_at).toBeFalsy();
+  });
+
+  it("(control) the attempt's window over, evidence checked after it, the provider read finds nothing: settled", async () => {
+    const { f, v } = await failedCreate();
+    await setMeta(f.id, "provider_create_attempt", {
+      op: "create",
+      at: new Date(Date.now() - 40 * 60_000).toISOString(),
+    });
+    await settleNeverCreatedComputeVolume({
+      volume_id: f.id,
+      actor_account_id: randomUUID(),
+      evidence: evidence(v),
+    });
+    expect((await getComputeVolumeById(f.id))!.deleted_at).toBeTruthy();
+  });
+
+  it("a stale whole-metadata write (e.g. a funding mode switch from an old snapshot) can't erase the create-attempt record", async () => {
+    const { f, v } = await failedCreate();
+    const old = (await getComputeVolumeById(f.id))!;
+    await setMeta(f.id, "provider_create_attempt", {
+      op: "create",
+      at: new Date().toISOString(),
+    });
+    await updateComputeVolume(f.id, {
+      metadata: {
+        ...old.metadata,
+        billing: { ...old.metadata.billing, pending_funding_mode: null },
+      },
+    });
+    expect(
+      ((await getComputeVolumeById(f.id))!.metadata as any)
+        .provider_create_attempt,
+    ).toBeTruthy();
+    await expect(
+      settleNeverCreatedComputeVolume({
+        volume_id: f.id,
+        actor_account_id: randomUUID(),
+        evidence: evidence(v),
+      }),
+    ).rejects.toThrow("no known outcome");
+  });
+
+  it.each([
+    ["finds a disk", () => Promise.resolve({ size_gb: 10, users: [] })],
+    ["can't read the provider", () => Promise.reject(new Error("503"))],
+  ])(
+    "the settlement's own provider lookup %s: refused",
+    async (_what, read) => {
+      const { f, v } = await failedCreate();
+      (inspectProviderComputeVolume as jest.Mock).mockImplementationOnce(read);
+      await expect(
+        settleNeverCreatedComputeVolume({
+          volume_id: f.id,
+          actor_account_id: randomUUID(),
+          evidence: evidence(v),
+        }),
+      ).rejects.toThrow(/has a volume for it|couldn't be read/);
+      expect((await getComputeVolumeById(f.id))!.deleted_at).toBeFalsy();
+    },
+  );
 
   it("an audit event that can't be written: nothing is settled (one transaction), and it isn't reported as a refusal", async () => {
     const { f, v } = await failedCreate();

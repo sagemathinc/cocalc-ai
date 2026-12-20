@@ -518,6 +518,21 @@ async function closeVmBilling(vm: ComputeVmRow) {
 
 async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
   if (hasCourseVolumeFunding(volume)) return await meterCourseVolume(volume);
+  // Billing is only for a volume that exists: ready (ready_at set) and not
+  // deleted. A deleted volume only has its billing closed. One never ready
+  // has no disk to bill for: a session already open for it (e.g. from a
+  // funding mode switch before it was created) is closed, and none is opened.
+  // Its billing opens on its first ready write.
+  if (!volume.ready_at) {
+    // (never ready, deleted or not: nothing was used, so no interval is
+    //  recorded either)
+    await closeDedicatedHostPurchaseSessionForAccount({
+      account_id: volume.owner_account_id,
+      host_id: volume.id,
+    });
+    return;
+  }
+  if (volume.deleted_at) return await closeVolumeBilling(volume);
   if (volume.funding_mode === "site-funded") {
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: volume.owner_account_id,
@@ -655,6 +670,8 @@ async function transitionVolumeFunding(
   volume: ComputeVolumeRow,
   targetValue: unknown,
 ): Promise<void> {
+  // (a deleted volume's funding isn't switched: its billing is closed)
+  if (volume.deleted_at) return;
   if (hasCourseVolumeFunding(volume))
     throw new Error(
       "Volume payer changes require separately approved funding terms",
@@ -4278,6 +4295,9 @@ async function resizeVolume(volume: ComputeVolumeRow) {
         volume.desired_size_gb,
       ),
       resized_at: new Date(),
+      // (ready means ready_at is set: a volume is never marked ready without
+      //  it; an earlier value is kept)
+      ready_at: volume.ready_at ?? new Date(),
       error: null,
       metadata: {
         ...(volume.metadata ?? {}),
@@ -4468,6 +4488,15 @@ export interface NeverCreatedVolumeEvidence {
 
 export class SettleNeverCreatedRefused extends Error {}
 
+// How long after a create attempt its outcome is taken as unknown, on every
+// provider: a disk from a create whose result was lost may still appear
+// until then. Every provider here makes an accepted create readable (by
+// name) once its call returns; this bound is a margin above that for a call
+// still in flight (the worker's provider calls and their retries are well
+// within it), not a measured provider guarantee. The settlement also reads
+// the provider itself after it (refusing on a match or a failed read).
+export const CREATE_OUTCOME_UNKNOWN_MS = 30 * 60_000;
+
 /** An admin's settlement of a volume that never became ready and failed,
  * where the provider never reported a disk for it: no pending provider
  * state recorded (of either operation) and no provider record with an id.
@@ -4492,7 +4521,23 @@ export async function settleNeverCreatedComputeVolume(opts: {
   const before = await getComputeVolumeById(opts.volume_id);
   if (!before) throw new SettleNeverCreatedRefused("volume not found");
   const checkedAt = Date.parse(`${evidence.checked_at ?? ""}`);
+  // (the last create attempt, as recorded before it: its outcome is unknown
+  //  until CREATE_OUTCOME_UNKNOWN_MS after it)
+  const attemptRaw = `${(before.metadata as any)?.provider_create_attempt?.at ?? ""}`;
+  const attemptAt = Date.parse(attemptRaw);
+  const knownAfter = Number.isFinite(attemptAt)
+    ? attemptAt + CREATE_OUTCOME_UNKNOWN_MS
+    : undefined;
+  if (knownAfter != null && Date.now() < knownAfter) {
+    throw new SettleNeverCreatedRefused(
+      `a create attempted at ${new Date(attemptAt).toISOString()} has no known outcome before ${new Date(knownAfter).toISOString()}`,
+    );
+  }
   const problems = [
+    knownAfter != null &&
+      Number.isFinite(checkedAt) &&
+      checkedAt < knownAfter &&
+      `checked_at must be after ${new Date(knownAfter).toISOString()} (the last create attempt and its window)`,
     !before.provider_disk_id && "the volume has no provider name to search for",
     `${evidence.provider ?? ""}` !== before.provider &&
       `provider must be the volume's (${before.provider})`,
@@ -4509,6 +4554,21 @@ export async function settleNeverCreatedComputeVolume(opts: {
   if (problems.length) {
     throw new SettleNeverCreatedRefused(
       `the evidence is incomplete: ${problems.join("; ")}`,
+    );
+  }
+  // A read-only provider lookup of its own: a disk found, or a provider that
+  // can't be read, refuses.
+  let found: unknown;
+  try {
+    found = await inspectProviderComputeVolume(before);
+  } catch (err) {
+    throw new SettleNeverCreatedRefused(
+      `the provider couldn't be read to confirm there is no disk: ${err}`,
+    );
+  }
+  if (found) {
+    throw new SettleNeverCreatedRefused(
+      "the provider has a volume for it: it is resolved by adopting or deleting that volume, not settled",
     );
   }
   // The deletion and its audit event commit together, or not at all.
@@ -4531,20 +4591,19 @@ export async function settleNeverCreatedComputeVolume(opts: {
           AND COALESCE(v.metadata->'provider','null'::jsonb) = 'null'::jsonb
           -- (nor a create whose outcome may still be unknown: within the
           --  10 minutes a late disk can still appear)
-          AND NOT (COALESCE(v.metadata->>'hyperstack_create_attempted_at','') <> ''
-                   AND (v.metadata->>'hyperstack_create_attempted_at')::timestamptz
-                       > NOW() - interval '10 minutes')
+          -- (no create attempted since the checks above)
+          AND COALESCE(v.metadata->'provider_create_attempt'->>'at','') = $2
           AND NOT EXISTS (
             SELECT 1 FROM compute_resource_work w
              WHERE w.resource_kind='volume' AND w.resource_id=v.id
                AND w.state IN ('queued','in_progress'))
         RETURNING *`,
-      [opts.volume_id],
+      [opts.volume_id, attemptRaw],
     ));
     if (!settled) {
       await client.query("ROLLBACK");
       throw new SettleNeverCreatedRefused(
-        "only a failed volume that never became ready, isn't deleted or attached, has a provider name, has no work queued or running, has no create of unknown outcome in the last 10 minutes, and that the provider never reported (no pending provider state and no provider record) can be settled this way",
+        "only a failed volume that never became ready, isn't deleted or attached, has a provider name, has no work queued or running, has had no create attempted since the checks, and that the provider never reported (no pending provider state and no provider record) can be settled this way",
       );
     }
     await appendComputeVolumeEvent({
@@ -4565,10 +4624,23 @@ export async function settleNeverCreatedComputeVolume(opts: {
           checked_at: new Date(checkedAt).toISOString(),
           ...(evidence.note ? { note: `${evidence.note}`.slice(0, 1000) } : {}),
         },
+        provider_lookup: "no match",
         // (the row's provider fields, as the settling statement saw them)
+        provider_create_attempt:
+          (settled.metadata as any)?.provider_create_attempt ?? null,
         provider_pending: (settled.metadata as any)?.provider_pending ?? null,
         provider: (settled.metadata as any)?.provider ?? null,
       },
+    });
+    // (durable: its billing is closed by this work even if the close below
+    //  is interrupted; deleteVolume's deleted-row branch never calls the
+    //  provider)
+    await enqueueComputeWork({
+      db: client,
+      resource_kind: "volume",
+      resource_id: settled.id,
+      action: "delete_volume",
+      idempotency_key: `settle-close-billing:${settled.id}`,
     });
     await client.query("COMMIT");
   } catch (err) {
@@ -4580,9 +4652,12 @@ export async function settleNeverCreatedComputeVolume(opts: {
     client.release();
   }
   // Funding is settled after the commit (a payer call may be remote). If it
-  // fails or is interrupted, the course recovery sweep settles it
-  // (recoverTerminalCourseVolumeFunding); a never-ready volume of any other
-  // funding opened no billing (it opens only on the ready write).
+  // fails or is interrupted, it is settled anyway: course funding by the
+  // course recovery sweep (recoverTerminalCourseVolumeFunding), any other by
+  // the delete work queued in the same transaction, whose deleted-row branch
+  // only closes billing (no provider call). A never-ready volume of non-course
+  // funding has no open billing in any case (reconcileVolumeBilling opens
+  // none before ready and closes any found).
   let billing_closed = false;
   if (opts.closeBilling !== false) {
     try {

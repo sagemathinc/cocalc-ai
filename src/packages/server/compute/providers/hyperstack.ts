@@ -32,7 +32,6 @@ import { setHyperstackConfig } from "@cocalc/cloud/hyperstack/config";
 import { MANAGED_COMPUTE_PROVIDER_CAPABILITIES } from "@cocalc/util/compute-vm-providers";
 import type { VolumeDetails } from "@cocalc/util/compute/cloud/hyperstack/api-types";
 import { getComputeVmConfig } from "../config";
-import { updateComputeVolume } from "../volume-db";
 import {
   isUnderHyperstackPrefix,
   requireHyperstackNamespace,
@@ -57,8 +56,6 @@ import {
 
 const ALLOWED_INGRESS = new Set(["tcp:22", "tcp:443"]);
 
-// (see volumes.ensure: an earlier create with no recorded outcome)
-const HYPERSTACK_CREATE_ATTEMPTED = "hyperstack_create_attempted_at";
 export const HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS = 10 * 60_000;
 // how soon a volume still settling (creating, reserved) is looked at again
 export const HYPERSTACK_VOLUME_PENDING_RETRY_MS = 30_000;
@@ -437,14 +434,16 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
     // clear answer, or the hub stopped) is resolved before any new create:
     // the volume it made is adopted through the adoption checks; while none
     // is found and the earlier attempt is recent, nothing is created again
-    // (it may not be listed yet). The marker is written before each create;
-    // the worker's success write, from the row read before it, drops it.
+    // (it may not be listed yet). The attempt is recorded before each create
+    // on every provider (provider_create_attempt); the ready write drops it.
     ensure: async (volume, spec, creds) =>
       await pendingIsRetryable(async () => {
         const existing = await findVolume(volume, creds);
         if (existing) return hyperstackVolumeObservation(existing);
+        // (the last attempt, as recorded before it on every provider; this
+        //  snapshot was read before the current attempt's record)
         const attempted = Date.parse(
-          `${(volume.metadata as any)?.[HYPERSTACK_CREATE_ATTEMPTED] ?? ""}`,
+          `${(volume.metadata as any)?.provider_create_attempt?.at ?? ""}`,
         );
         if (
           Number.isFinite(attempted) &&
@@ -460,12 +459,6 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
             null,
           );
         }
-        await updateComputeVolume(volume.id, {
-          metadata: {
-            ...(volume.metadata ?? {}),
-            [HYPERSTACK_CREATE_ATTEMPTED]: new Date().toISOString(),
-          },
-        });
         return hyperstackVolumeObservation(
           await hyperstackCloud.createVolume(
             { name: spec.name, size_gb: spec.size_gb, region: volume.region },

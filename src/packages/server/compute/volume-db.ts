@@ -253,15 +253,19 @@ export async function updateComputeVolume(
   // never taken from a snapshot (the row's value is kept). So is the record
   // of a provider state still pending (provider_pending): set and cleared
   // only by setComputeVolumeProviderPending / clearComputeVolumeProviderPending.
+  // So is the record of the last provider create attempt
+  // (provider_create_attempt), written before every provider create and
+  // dropped with the pending record when the volume is ready.
+  const kept = (key: string) =>
+    opts.dropProviderPending
+      ? "NULL::jsonb"
+      : `compute_volumes.metadata->'${key}'`;
   const incoming = (i: number) =>
-    `((COALESCE($${i}::jsonb,'{}'::jsonb) - 'delete_requested_by' - 'provider_pending')
+    `((COALESCE($${i}::jsonb,'{}'::jsonb) - 'delete_requested_by' - 'provider_pending' - 'provider_create_attempt')
       || jsonb_strip_nulls(jsonb_build_object(
            'delete_requested_by', compute_volumes.metadata->'delete_requested_by',
-           'provider_pending', ${
-             opts.dropProviderPending
-               ? "NULL::jsonb"
-               : "compute_volumes.metadata->'provider_pending'"
-           })))`;
+           'provider_pending', ${kept("provider_pending")},
+           'provider_create_attempt', ${kept("provider_create_attempt")})))`;
   const assignments = entries.map(([key], index) =>
     key === "metadata"
       ? `metadata=CASE WHEN metadata#>'{billing,course_funding}' IS NOT NULL
@@ -427,5 +431,23 @@ export async function setComputeVolumeBillingEnforcement(
             updated_at=NOW()
       WHERE id=$1`,
     [id, JSON.stringify(enforcement)],
+  );
+}
+
+/** Record, on its own key and before the provider is asked, that a create of
+ * the volume is being attempted now. Its outcome is unknown until the volume
+ * is ready (the ready write drops this) or a provider read after it finds
+ * nothing (see settleNeverCreatedComputeVolume). Fenced by the work lease. */
+export async function recordComputeVolumeCreateAttempt(
+  id: string,
+): Promise<void> {
+  const lease = computeWorkLeaseSql(2);
+  await pool().query(
+    `${lease.cte} UPDATE compute_volumes
+        SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{provider_create_attempt}',
+              jsonb_build_object('op','create','at',to_jsonb(clock_timestamp())),true),
+            updated_at=NOW()
+      WHERE id=$1 AND deleted_at IS NULL${lease.clause}`,
+    [id, ...lease.values],
   );
 }

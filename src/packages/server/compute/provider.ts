@@ -7,6 +7,7 @@
 // delegated to the adapter from ./providers (see ./providers/types.ts); this
 // file must not branch on provider ids.
 
+import { recordComputeVolumeCreateAttempt } from "./volume-db";
 import type { HostRuntime, HostSpec, RemoteInstance } from "@cocalc/cloud";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -1439,6 +1440,9 @@ export async function ensureProviderComputeVolume(volume: ComputeVolumeRow) {
       owner: volume.owner_account_id.replaceAll("-", "").slice(0, 40),
     },
   };
+  // (recorded before the provider is asked, on every provider: a create whose
+  //  result is lost leaves this, so its outcome isn't taken as known)
+  await recordComputeVolumeCreateAttempt(volume.id);
   return await requireVolumeOps(volume.provider).ensure(volume, spec, creds);
 }
 

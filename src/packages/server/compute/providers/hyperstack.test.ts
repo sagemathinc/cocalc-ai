@@ -670,9 +670,10 @@ describe("a create whose outcome was never recorded is resolved before any new c
       attemptedAgoMs == null
         ? {}
         : {
-            hyperstack_create_attempted_at: new Date(
-              Date.now() - attemptedAgoMs,
-            ).toISOString(),
+            provider_create_attempt: {
+              op: "create",
+              at: new Date(Date.now() - attemptedAgoMs).toISOString(),
+            },
           },
   });
   const made = {
@@ -684,15 +685,9 @@ describe("a create whose outcome was never recorded is resolved before any new c
     attachments: [],
   };
 
-  it("a first create: the attempt is recorded before the create, then it creates once", async () => {
+  it("a first create (no earlier attempt recorded): it creates once (the attempt itself is recorded by the generic layer, before every provider)", async () => {
     await adapter.volumes!.ensure(row(), spec, creds);
-    expect(mockVolumeUpdates).toEqual([
-      {
-        metadata: {
-          hyperstack_create_attempted_at: expect.any(String),
-        },
-      },
-    ]);
+    expect(mockVolumeUpdates).toEqual([]);
     expect(mockVolumeCreates).toHaveLength(1);
   });
 
@@ -701,7 +696,6 @@ describe("a create whose outcome was never recorded is resolved before any new c
       adapter.volumes!.ensure(row(60_000), spec, creds),
     ).rejects.toThrow("has no known outcome yet");
     expect(mockVolumeCreates).toEqual([]);
-    expect(mockVolumeUpdates).toEqual([]);
   });
 
   it("an earlier attempt that did make the volume: adopted (through the adoption checks), no second create", async () => {
@@ -783,7 +777,10 @@ describe("a volume still settling is pending, not failed (the work is retried)",
         {
           ...row,
           metadata: {
-            hyperstack_create_attempted_at: new Date(attempted).toISOString(),
+            provider_create_attempt: {
+              op: "create",
+              at: new Date(attempted).toISOString(),
+            },
           },
         },
         { name: "cocalc-vol-z", size_gb: 50 } as any,
