@@ -176,17 +176,31 @@ it("a volume never ready: any session already open for it is closed, not reopene
   expect(sessionsClosed.map((c) => c.host_id)).toContain(volumeRow.id);
 });
 
-it("late funding work on a deleted volume does nothing: no session opened, its funding mode not switched", async () => {
-  volumeRow = {
-    ...volume(true, "account-postpaid"),
-    state: "deleted",
-    desired_state: "deleted",
-    deleted_at: new Date(),
-  };
-  await switchTo("account-prepaid");
-  expect(sessionsOpened).toEqual([]);
-  expect(volumeRow.funding_mode).toBe("account-postpaid");
-});
+it.each([
+  [
+    "deleted",
+    { state: "deleted", desired_state: "deleted", deleted_at: new Date() },
+  ],
+  [
+    "being deleted (desired_state 'deleted', no deleted_at yet)",
+    { desired_state: "deleted", deleted_at: null },
+  ],
+])(
+  "late funding work on a volume %s, with the switch pending, does nothing: no session closed or opened, its funding mode not switched",
+  async (_what, patch) => {
+    volumeRow = { ...volume(true, "account-postpaid"), ...patch };
+    await switchTo("account-prepaid");
+    // (the switch was pending: nothing refused it before the work ran)
+    expect(volumeRow.metadata.billing.pending_funding_mode).toBe(
+      "account-prepaid",
+    );
+    // (its billing is its deletion's to close, at the deletion time: the
+    //  late work closes nothing, at its own time, and opens nothing)
+    expect(sessionsClosed).toEqual([]);
+    expect(sessionsOpened).toEqual([]);
+    expect(volumeRow.funding_mode).toBe("account-postpaid");
+  },
+);
 
 it("a volume never ready, its funding switched to the mode it already has (a retry): the guard closes its session (exactly once) and opens none", async () => {
   volumeRow = volume(false, "account-prepaid");
