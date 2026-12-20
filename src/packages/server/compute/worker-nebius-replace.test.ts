@@ -25,16 +25,24 @@ const appendComputeEvent = jest.fn(async () => undefined);
 const enqueueComputeWork = jest.fn(async () => undefined);
 const nebiusComputeSpotPriceStopCap = jest.fn();
 const stopProviderComputeVm = jest.fn(async () => undefined);
+let mockProbeResult = true;
+let mockDuringProbe: (() => void) | undefined;
+const probeProviderComputeSpot = jest.fn(async () => {
+  mockDuringProbe?.();
+  return mockProbeResult;
+});
+const setProviderComputePricing = jest.fn(async () => undefined);
 
 // the stop's intent check reads the VM as the lock would (here: the mocked db)
-// (every provider's switch on)
+// (every provider's switch on; a test may turn one off)
+const mockSettings: Record<string, unknown> = {
+  compute_vm_gcp_enabled: true,
+  project_hosts_nebius_enabled: true,
+  compute_vm_hyperstack_enabled: true,
+  compute_vm_runpod_enabled: true,
+};
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({
-    compute_vm_gcp_enabled: true,
-    project_hosts_nebius_enabled: true,
-    compute_vm_hyperstack_enabled: true,
-    compute_vm_runpod_enabled: true,
-  }),
+  getServerSettings: async () => ({ ...mockSettings }),
 }));
 jest.mock("./scheduled-stop", () => {
   const actual = jest.requireActual("./scheduled-stop");
@@ -85,6 +93,10 @@ jest.mock("./provider", () => {
       (nebiusComputeSpotPriceStopCap as any)(...a),
     stopProviderComputeVm: (...a: any[]) =>
       (stopProviderComputeVm as any)(...a),
+    probeProviderComputeSpot: (...a: any[]) =>
+      (probeProviderComputeSpot as any)(...a),
+    setProviderComputePricing: (...a: any[]) =>
+      (setProviderComputePricing as any)(...a),
     // the real decision, with the observed policy cap from a fake Nebius
     nebiusComputeInstanceReplacementReason: async (vm: any, instance: any) =>
       actual.nebiusInstanceReplacementReason(vm, {
@@ -97,7 +109,11 @@ jest.mock("./provider", () => {
   };
 });
 
-import { handleComputeWork } from "./worker";
+import {
+  handleComputeWork,
+  repairLostSshAccess,
+  switchToOnDemand,
+} from "./worker";
 import { specFor } from "./provider";
 
 function nebiusVm(overrides: any = {}) {
@@ -397,5 +413,211 @@ describe("the stop after a price stop keeps its explanation (#684)", () => {
     expect(updateComputeVm.mock.calls[0][1]).toEqual(
       expect.objectContaining({ state: "stopping", error: null }),
     );
+  });
+});
+
+describe("the lost-SSH repair (replace the instance, provision again)", () => {
+  const lostSsh = new Error("user@host: Permission denied (publickey).");
+  const running = (provider: string) => ({
+    ...nebiusVm(),
+    provider,
+    state: "starting",
+    desired_state: "running",
+    ready_at: new Date(),
+    metadata: { provider_generation_provisioning: false },
+  });
+  beforeEach(() => {
+    replaceProviderComputeInstance.mockClear();
+    insertComputeInstance.mockClear();
+    updateComputeVm.mockClear();
+  });
+
+  it.each([
+    ["nebius", "project_hosts_nebius_enabled"],
+    ["hyperstack", "compute_vm_hyperstack_enabled"],
+  ])(
+    "%s switched off: the running instance is kept (no replacement, no provision); the readiness failure is shown",
+    async (provider, key) => {
+      vmRow = running(provider);
+      mockSettings[key] = false;
+      try {
+        await expect(repairLostSshAccess(vmRow, lostSsh)).rejects.toThrow(
+          /Permission denied \(publickey\).*the instance is kept/,
+        );
+      } finally {
+        mockSettings[key] = true;
+      }
+      expect(replaceProviderComputeInstance).not.toHaveBeenCalled();
+      expect(insertComputeInstance).not.toHaveBeenCalled();
+      expect(updateComputeVm).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["nebius", "hyperstack"])(
+    "(control) %s switched on: the repair replaces the instance and provisions",
+    async (provider) => {
+      vmRow = running(provider);
+      await expect(repairLostSshAccess(vmRow, lostSsh)).rejects.toThrow(
+        PROVISION_REACHED,
+      );
+      expect(replaceProviderComputeInstance).toHaveBeenCalledTimes(1);
+    },
+  );
+});
+
+describe("returning a Standard fallback to Spot (the probe creates an instance)", () => {
+  // a GCP Spot VM running on its authorized Standard fallback, its hold over
+  const fallback = () => ({
+    ...nebiusVm(),
+    provider: "gcp",
+    region: "us-west1",
+    zone: "us-west1-a",
+    machine_type: "n1-standard-4",
+    state: "ready",
+    desired_state: "running",
+    desired_pricing_model: "spot",
+    effective_pricing_model: "on_demand",
+    allow_on_demand_fallback: true,
+    spot_recovery_state: {
+      phase: "running_standard_fallback",
+      standard_hold_until: new Date(Date.now() - 60_000).toISOString(),
+    },
+    metadata: {},
+  });
+  const probeWork = () =>
+    handleComputeWork({
+      id: "w",
+      resource_kind: "vm",
+      resource_id: vmRow.id,
+      action: "probe_spot",
+      idempotency_key: "probe-spot:x",
+    } as any);
+  beforeEach(() => {
+    probeProviderComputeSpot.mockClear();
+    setProviderComputePricing.mockClear();
+    updateComputeVm.mockClear();
+    enqueueComputeWork.mockClear();
+    stopProviderComputeVm.mockClear();
+    mockProbeResult = true;
+    mockDuringProbe = undefined;
+  });
+
+  it("switched off, work queued before: no probe, no reprice, the running fallback is kept", async () => {
+    vmRow = fallback();
+    mockSettings.compute_vm_gcp_enabled = false;
+    try {
+      await probeWork();
+    } finally {
+      mockSettings.compute_vm_gcp_enabled = true;
+    }
+    expect(probeProviderComputeSpot).not.toHaveBeenCalled();
+    expect(setProviderComputePricing).not.toHaveBeenCalled();
+    expect(updateComputeVm).not.toHaveBeenCalled();
+    expect(vmRow).toMatchObject({
+      state: "ready",
+      effective_pricing_model: "on_demand",
+    });
+  });
+
+  it("switched off DURING the probe: no reprice, no stop of the running fallback", async () => {
+    vmRow = fallback();
+    mockDuringProbe = () => (mockSettings.compute_vm_gcp_enabled = false);
+    try {
+      await probeWork();
+    } finally {
+      mockSettings.compute_vm_gcp_enabled = true;
+    }
+    expect(probeProviderComputeSpot).toHaveBeenCalledTimes(1);
+    expect(setProviderComputePricing).not.toHaveBeenCalled();
+    expect(updateComputeVm).not.toHaveBeenCalled();
+    expect(stopProviderComputeVm).not.toHaveBeenCalled();
+    expect(vmRow.state).toBe("ready");
+  });
+
+  it("(control) switched on: the probe runs and the VM returns to Spot", async () => {
+    vmRow = fallback();
+    await probeWork().catch(() => undefined);
+    expect(probeProviderComputeSpot).toHaveBeenCalledTimes(1);
+    expect(setProviderComputePricing).toHaveBeenCalledWith(
+      expect.anything(),
+      "spot",
+    );
+  });
+
+  it("switched off: a reconcile of the running fallback queues no probe", async () => {
+    vmRow = fallback();
+    inspectProviderComputeVm.mockResolvedValue({
+      status: "running",
+      instance: { instance_id: "i-1", public_ip: vmRow.public_ip },
+    });
+    mockSettings.compute_vm_gcp_enabled = false;
+    try {
+      await handleComputeWork({
+        id: "w",
+        resource_kind: "vm",
+        resource_id: vmRow.id,
+        action: "reconcile",
+        idempotency_key: "reconcile:x",
+      } as any).catch(() => undefined);
+    } finally {
+      mockSettings.compute_vm_gcp_enabled = true;
+    }
+    expect(
+      enqueueComputeWork.mock.calls.filter(
+        (c: any) => c[0]?.action === "probe_spot",
+      ),
+    ).toEqual([]);
+    expect(probeProviderComputeSpot).not.toHaveBeenCalled();
+  });
+
+  it("(control) switched on: the same reconcile queues the probe", async () => {
+    vmRow = fallback();
+    inspectProviderComputeVm.mockResolvedValue({
+      status: "running",
+      instance: { instance_id: "i-1", public_ip: vmRow.public_ip },
+    });
+    await handleComputeWork({
+      id: "w",
+      resource_kind: "vm",
+      resource_id: vmRow.id,
+      action: "reconcile",
+      idempotency_key: "reconcile:y",
+    } as any).catch(() => undefined);
+    expect(
+      enqueueComputeWork.mock.calls.filter(
+        (c: any) => c[0]?.action === "probe_spot",
+      ),
+    ).toHaveLength(1);
+  });
+});
+
+describe("the automatic Standard fallback on a provider switched off", () => {
+  it("doesn't reprice or start: the VM is stopped with the reason", async () => {
+    vmRow = {
+      ...nebiusVm(),
+      provider: "gcp",
+      region: "us-west1",
+      zone: "us-west1-a",
+      state: "starting",
+      desired_state: "running",
+      desired_pricing_model: "spot",
+      effective_pricing_model: "spot",
+      allow_on_demand_fallback: true,
+      metadata: {},
+    };
+    setProviderComputePricing.mockClear();
+    startProviderComputeVm.mockClear();
+    mockSettings.compute_vm_gcp_enabled = false;
+    try {
+      await switchToOnDemand(vmRow).catch(() => undefined);
+    } finally {
+      mockSettings.compute_vm_gcp_enabled = true;
+    }
+    expect(setProviderComputePricing).not.toHaveBeenCalled();
+    expect(startProviderComputeVm).not.toHaveBeenCalled();
+    expect(vmRow).toMatchObject({
+      desired_state: "stopped",
+      error: expect.stringMatching(/is turned off on this site/),
+    });
   });
 });
