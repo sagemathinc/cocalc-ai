@@ -71,6 +71,7 @@ import { registerReceivablesCommand } from "./admin/receivables";
 import { registerCrmCommand } from "./admin/crm";
 import { registerParallelOpsCommand } from "./admin/parallel-ops";
 import { registerAdminUsernameCommand } from "./personal-urls";
+import { registerAdminHostMonitoringKeyCommand } from "./admin/host-monitoring-key";
 import { registerAdminReleaseApprovalCommand } from "./release-approvals";
 import { registerAdminReleaseCommand } from "./releases";
 
@@ -1145,6 +1146,7 @@ export function registerAdminCommand(
 
   const admin = program.command("admin").description("site admin operations");
   registerAdminUsernameCommand(admin, { withContext });
+  registerAdminHostMonitoringKeyCommand(admin, { withContext });
   registerAdminReleaseApprovalCommand(admin, { withContext });
   registerAdminReleaseCommand(admin, { withContext });
   const adminUser = admin.command("user").description("admin user management");

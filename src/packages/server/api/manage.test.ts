@@ -35,7 +35,13 @@ jest.mock("./schema-columns", () => ({
 
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
-  default: jest.fn(() => ({ query: queryMock })),
+  default: jest.fn(() => ({
+    query: (...args: any[]) => queryMock(...args),
+    connect: async () => ({
+      query: (...args: any[]) => queryMock(...args),
+      release: () => {},
+    }),
+  })),
 }));
 
 jest.mock("@cocalc/server/accounts/is-valid-account", () => ({
@@ -577,6 +583,333 @@ describe("manageApiKeys local bay access", () => {
       getAccountWithApiKey("sk-cocalc-v2.bad-revision.secret-part"),
     ).resolves.toBeUndefined();
     expect(getClusterAccountApiKeyByKeyIdMock).not.toHaveBeenCalled();
+  });
+
+  describe("host monitoring keys", () => {
+    const MONITORING_SCOPE = {
+      version: 1,
+      account: ["hosts:read-admin-view"],
+      projects: [],
+    };
+
+    function localMonitoringKey() {
+      queryMock = jest.fn(async (sql) => {
+        if (`${sql}`.includes("WHERE key_id=$1")) {
+          return {
+            rows: [
+              {
+                id: 7,
+                key_id: "key-mon",
+                account_id: ACCOUNT_ID,
+                hash: "hash",
+                expire: new Date(Date.now() + 86_400_000),
+                capabilities: [],
+                allowed_project_ids: [],
+                scope: MONITORING_SCOPE,
+                scope_revision: 1,
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      });
+    }
+
+    function remoteMonitoringKey() {
+      getClusterAccountApiKeyByKeyIdMock = jest.fn(async () => ({
+        key_id: "key-mon",
+        account_id: ACCOUNT_ID,
+        home_bay_id: "bay-1",
+        hash: "hash",
+        capabilities: [],
+        allowed_project_ids: [],
+        scope: MONITORING_SCOPE,
+        scope_revision: 1,
+        expire: null,
+        last_active: null,
+      }));
+      getClusterAccountByIdMock = jest.fn(async () => ({
+        account_id: ACCOUNT_ID,
+        home_bay_id: "bay-1",
+      }));
+      getApiKeyAuthorizationStateMock = jest.fn(async () => ({
+        hash: "hash",
+        scope_revision: 1,
+        scope: MONITORING_SCOPE,
+      }));
+    }
+
+    for (const [where, setup] of [
+      ["on its home bay", localMonitoringKey],
+      [
+        "on a bay that is not its home (cluster directory)",
+        remoteMonitoringKey,
+      ],
+    ] as const) {
+      it(`is refused by the resolver ${where} unless the caller opts in`, async () => {
+        setup();
+        const { getAccountWithApiKey } = await import("./manage");
+        const secret = "sk-cocalc-v2.key-mon.secret-part";
+        await expect(getAccountWithApiKey(secret)).resolves.toBeUndefined();
+        await flushAuditEvents();
+        expect(centralLogMock).toHaveBeenCalledWith({
+          event: "api_key_denied",
+          value: expect.objectContaining({
+            key_id: "key-mon",
+            code: "api_key_monitoring_only",
+          }),
+        });
+        const principal = await getAccountWithApiKey(secret, {
+          allowHostMonitoringKey: true,
+        });
+        expect(principal?.scope?.account).toEqual(["hosts:read-admin-view"]);
+      });
+    }
+
+    it("a refused presentation is not a use; an accepted one is", async () => {
+      localMonitoringKey();
+      const { getAccountWithApiKey } = await import("./manage");
+      const secret = "sk-cocalc-v2.key-mon.secret-part";
+      const touches = () =>
+        queryMock.mock.calls.filter(([sql]) =>
+          `${sql}`.includes("SET last_active=NOW()"),
+        ).length;
+      await expect(getAccountWithApiKey(secret)).resolves.toBeUndefined();
+      expect(touches()).toBe(0);
+      expect(
+        touchClusterAccountApiKeyDirectoryEntryMock,
+      ).not.toHaveBeenCalled();
+      // (resolving it for its route isn't a use yet: the route records the
+      //  use once it accepts the call)
+      const principal = await getAccountWithApiKey(secret, {
+        allowHostMonitoringKey: true,
+      });
+      expect(touches()).toBe(0);
+      const { recordApiKeyUse } = await import("./manage");
+      await recordApiKeyUse(principal!);
+      expect(touches()).toBe(1);
+      expect(touchClusterAccountApiKeyDirectoryEntryMock).toHaveBeenCalledWith({
+        key_id: "key-mon",
+      });
+    });
+
+    it("a use through another bay is recorded in the cluster directory, and a refused one is not", async () => {
+      remoteMonitoringKey();
+      const { getAccountWithApiKey } = await import("./manage");
+      const secret = "sk-cocalc-v2.key-mon.secret-part";
+      await getAccountWithApiKey(secret);
+      expect(
+        touchClusterAccountApiKeyDirectoryEntryMock,
+      ).not.toHaveBeenCalled();
+      const principal = await getAccountWithApiKey(secret, {
+        allowHostMonitoringKey: true,
+      });
+      expect(
+        touchClusterAccountApiKeyDirectoryEntryMock,
+      ).not.toHaveBeenCalled();
+      const { recordApiKeyUse } = await import("./manage");
+      await recordApiKeyUse(principal!);
+      expect(touchClusterAccountApiKeyDirectoryEntryMock).toHaveBeenCalledWith({
+        key_id: "key-mon",
+      });
+    });
+
+    function deletableKey(scope: any, { failAudit = false } = {}) {
+      const statements: string[] = [];
+      queryMock = jest.fn(async (sql) => {
+        const text = `${sql}`.trim();
+        statements.push(text.split(/\s+/).slice(0, 3).join(" "));
+        if (text.includes("WHERE id=$1 AND account_id=$2")) {
+          return {
+            rows: [
+              {
+                id: 7,
+                key_id: "key-mon",
+                account_id: ACCOUNT_ID,
+                capabilities: [],
+                allowed_project_ids: [],
+                scope,
+              },
+            ],
+          };
+        }
+        if (text.includes("RETURNING id, key_id, capabilities, scope")) {
+          return {
+            rows: [{ id: 7, key_id: "key-mon", capabilities: [], scope }],
+          };
+        }
+        if (failAudit && text.startsWith("INSERT INTO central_log")) {
+          throw new Error("central_log unavailable");
+        }
+        return { rows: [] };
+      });
+      // (the real writer inserts on the caller's client when given one)
+      centralLogMock = jest.fn(async ({ event, value, client }) => {
+        if (client) {
+          await client.query(
+            "INSERT INTO central_log(id,event,value) VALUES($1,$2,$3)",
+            ["id", event, value],
+          );
+        }
+      });
+      return statements;
+    }
+
+    it("its owner's delete commits the key's end with both audit events in one transaction", async () => {
+      const statements = deletableKey(MONITORING_SCOPE);
+      const { default: manageApiKeys } = await import("./manage");
+      await manageApiKeys({ account_id: ACCOUNT_ID, action: "delete", id: 7 });
+      const logged = queryMock.mock.calls
+        .filter(([sql]) =>
+          `${sql}`.trim().startsWith("INSERT INTO central_log"),
+        )
+        .map(([, params]) => [params[1], params[2]]);
+      expect(logged).toEqual([
+        [
+          "api_key_monitoring_revoked",
+          {
+            actor_account_id: ACCOUNT_ID,
+            owner_account_id: ACCOUNT_ID,
+            api_key_id: 7,
+            key_id: "key-mon",
+            reason: "owner_deleted",
+          },
+        ],
+        [
+          "api_key_deleted",
+          {
+            account_id: ACCOUNT_ID,
+            api_key_id: 7,
+            key_id: "key-mon",
+            source: "account-api-key-management",
+          },
+        ],
+      ]);
+      const begin = statements.indexOf("BEGIN");
+      const commit = statements.indexOf("COMMIT");
+      expect(begin).toBeGreaterThanOrEqual(0);
+      expect(commit).toBeGreaterThan(begin);
+      // the directory removal is queued in the transaction, run after it
+      const queued = statements.findIndex((x) =>
+        x.startsWith("INSERT INTO api_key_directory_cleanups"),
+      );
+      expect(queued).toBeGreaterThan(begin);
+      expect(queued).toBeLessThan(commit);
+    });
+
+    it("a failed audit write leaves the key in place: rolled back, no event, no directory change", async () => {
+      const statements = deletableKey(MONITORING_SCOPE, { failAudit: true });
+      const { default: manageApiKeys } = await import("./manage");
+      await expect(
+        manageApiKeys({ account_id: ACCOUNT_ID, action: "delete", id: 7 }),
+      ).rejects.toThrow("central_log unavailable");
+      expect(statements).toContain("ROLLBACK");
+      expect(statements).not.toContain("COMMIT");
+      expect(
+        deleteClusterAccountApiKeyDirectoryEntryMock,
+      ).not.toHaveBeenCalled();
+      expect(
+        statements.some((x) =>
+          x.startsWith("INSERT INTO api_key_directory_cleanups"),
+        ),
+      ).toBe(false);
+    });
+
+    it("a failed directory cleanup after the commit doesn't fail the committed delete", async () => {
+      const statements = deletableKey(MONITORING_SCOPE);
+      const base = queryMock;
+      queryMock = jest.fn(async (sql, params) => {
+        if (`${sql}`.includes("FROM api_key_directory_cleanups")) {
+          throw new Error("database unavailable");
+        }
+        return await base(sql, params);
+      });
+      const { default: manageApiKeys } = await import("./manage");
+      await expect(
+        manageApiKeys({ account_id: ACCOUNT_ID, action: "delete", id: 7 }),
+      ).resolves.toBeUndefined();
+      expect(statements).toContain("COMMIT");
+    });
+
+    it("an ordinary key's delete is unchanged (no monitoring event)", async () => {
+      deletableKey({ version: 1, account: ["account:read"], projects: [] });
+      const { default: manageApiKeys } = await import("./manage");
+      await manageApiKeys({ account_id: ACCOUNT_ID, action: "delete", id: 7 });
+      expect(
+        queryMock.mock.calls.some(([sql]) =>
+          `${sql}`.trim().startsWith("INSERT INTO central_log"),
+        ),
+      ).toBe(false);
+      expect(centralLogMock).toHaveBeenCalledWith(
+        expect.objectContaining({ event: "api_key_deleted" }),
+      );
+    });
+
+    it("can't be made or given by the general create or edit", async () => {
+      const { default: manageApiKeys } = await import("./manage");
+      await expect(
+        manageApiKeys({
+          account_id: ACCOUNT_ID,
+          action: "create",
+          name: "m",
+          scope: MONITORING_SCOPE as any,
+        }),
+      ).rejects.toThrow(/only by an admin's mint/);
+      await expect(
+        manageApiKeys({
+          account_id: ACCOUNT_ID,
+          action: "create",
+          name: "m",
+          capabilities: ["hosts:read-admin-view"],
+          allowed_project_ids: [],
+        }),
+      ).rejects.toThrow(/only by an admin's mint/);
+      // nor combined with anything else
+      await expect(
+        manageApiKeys({
+          account_id: ACCOUNT_ID,
+          action: "create",
+          name: "m",
+          scope: {
+            version: 1,
+            account: ["hosts:read-admin-view", "account:read"],
+            projects: [],
+          } as any,
+        }),
+      ).rejects.toThrow(/can't be combined/);
+    });
+
+    it("can't be edited, nor can an edit add the capability", async () => {
+      queryMock = jest.fn(async (sql) => {
+        if (`${sql}`.includes("WHERE id=$1 AND account_id=$2")) {
+          return {
+            rows: [
+              {
+                id: 7,
+                key_id: "key-mon",
+                account_id: ACCOUNT_ID,
+                name: "m",
+                expire: new Date(Date.now() + 86_400_000),
+                capabilities: [],
+                allowed_project_ids: [],
+                scope: MONITORING_SCOPE,
+                scope_revision: 1,
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      });
+      const { default: manageApiKeys } = await import("./manage");
+      await expect(
+        manageApiKeys({
+          account_id: ACCOUNT_ID,
+          action: "edit",
+          id: 7,
+          expire: new Date(Date.now() + 365 * 86_400_000),
+        }),
+      ).rejects.toThrow(/can't be edited/);
+    });
   });
 
   it("falls back to the cluster api key directory when the local bay lacks the key row", async () => {

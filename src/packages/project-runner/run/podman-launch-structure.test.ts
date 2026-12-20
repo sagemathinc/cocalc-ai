@@ -206,7 +206,14 @@ const HELPER_CALLS: Record<string, number> = {
   "project-host/shared-browser-containers.ts": 17,
   "project-host/snapshot-backup-maintenance.ts": 22,
   "project-host/storage-admission.ts": 4,
-  "project-host/upgrade.ts": 60,
+  // Artifact downloads and checksums in subprocesses (#1789), each through
+  // runCommandCapture (spawn with an argv array, no shell, a timeout):
+  // - sha256File runs `sha256sum -- <archive>` (it hashed in-process before),
+  //   and its call site in the install path now counts;
+  // - downloadToTemporaryFile runs `curl -q -fsSL --proto =https,http,file
+  //   --proto-redir =https,http <timeouts> -o <tmp> <url>` (the earlier curl
+  //   fallback call moved into it), and its call site now counts.
+  "project-host/upgrade.ts": 63,
   // the browsers' rootfs leases (runSeparateBrowser and its release): the
   // proof a browser container is gone, the release of the leases of
   // browsers no longer listed (stop, start), the last holder's take-down;

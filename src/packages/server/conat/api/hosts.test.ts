@@ -8780,6 +8780,38 @@ describe("hosts.listHosts bootstrap normalization", () => {
     });
   });
 
+  it("the strict all-bays listing fails the whole call when a bay doesn't answer", async () => {
+    process.env.COCALC_CLUSTER_BAY_IDS = "bay-0,bay-1,bay-2";
+    process.env.COCALC_BAY_ID = "bay-0";
+    hostConnectionListMock = jest.fn(async () => {
+      throw new Error("bay-2 timed out");
+    });
+    const { listHosts, listHostsFromAllBays } = await import("./hosts");
+    // (the general listing still skips a bay that fails)
+    expect(
+      (await listHosts({ account_id: ACCOUNT_ID, admin_view: true })).map(
+        (host) => host.id,
+      ),
+    ).toEqual([HOST_ID]);
+    await expect(
+      listHostsFromAllBays({ account_id: ACCOUNT_ID, admin_view: true }),
+    ).rejects.toMatchObject({
+      code: "host_inventory_incomplete",
+      message: "the host inventory is incomplete: a bay didn't answer",
+    });
+    // and it never forwards trusted options
+    hostConnectionListMock = jest.fn(async () => []);
+    isAdminMock = jest.fn(async () => false);
+    await expect(
+      listHostsFromAllBays({
+        account_id: ACCOUNT_ID,
+        admin_view: true,
+        trusted_admin_view: true,
+      } as any),
+    ).rejects.toThrow("not authorized");
+    expect(hostConnectionListMock).not.toHaveBeenCalled();
+  });
+
   it("allows trusted inter-bay admin_view without a local admin row", async () => {
     isAdminMock = jest.fn(async () => false);
 

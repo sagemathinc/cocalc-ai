@@ -29,6 +29,10 @@ import {
 } from "@cocalc/server/accounts/security-state";
 import { ensureApiKeysV2Schema } from "./manage";
 import { effectiveApiKeyScope } from "./api-key-scope";
+import {
+  flushApiKeyDirectoryCleanups,
+  recordHostMonitoringKeyEnds,
+} from "./monitoring-key-end";
 import { ApiKeyActionStore } from "./key-action-store";
 
 const CAPABILITY = "api-key:revoke:request";
@@ -202,6 +206,7 @@ export async function decideApiKeyActionLocal({
   };
   await fresh();
   await ensureApiKeysV2Schema();
+  let queuedDirectoryCleanups: string[] = [];
   const store = new ApiKeyActionStore(getPool());
   await store.ensureSchema();
   const result = await store.decide({
@@ -218,17 +223,28 @@ export async function decideApiKeyActionLocal({
       }
     },
     execute: async (db, review) => {
-      await db.query(
-        "DELETE FROM api_keys WHERE account_id=$1 AND key_id=$2 AND scope_revision=$3",
+      const { rows } = await db.query(
+        "DELETE FROM api_keys WHERE account_id=$1 AND key_id=$2 AND scope_revision=$3 RETURNING id, key_id, capabilities, scope",
         [
           account_id,
           review.binding.target_key_id,
           review.binding.target_scope_revision,
         ],
       );
+      // (a host monitoring key's end is recorded in this transaction)
+      queuedDirectoryCleanups = await recordHostMonitoringKeyEnds(db, rows, {
+        account_id,
+        home_bay_id: getConfiguredBayId(),
+        actor_account_id: account_id,
+        reason: "owner_approved_revocation",
+      });
     },
   });
-  if (result.status === "executed") {
+  if (queuedDirectoryCleanups.length > 0) {
+    // (a host monitoring key: its queued removal, best effort, retried from
+    //  the queue; never fails the committed decision)
+    await flushApiKeyDirectoryCleanups(queuedDirectoryCleanups).catch(() => {});
+  } else if (result.status === "executed") {
     // Remote authorization consults account home, so the committed deletion is
     // effective even if directory cleanup fails. Retrying only repeats cleanup.
     await deleteClusterAccountApiKeyDirectoryEntry({

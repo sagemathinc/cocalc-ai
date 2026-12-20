@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -2675,6 +2676,241 @@ describe("host reads across bays", () => {
        return rows[0]?.dismissed ?? null;`,
     );
     assert.equal(dismissed, true, "dismissed on the host's bay");
+  });
+});
+
+describe("a host monitoring key across bays", () => {
+  // A read-only, expiring key minted by an admin homed on the seed. It lists
+  // every bay's hosts (five fields each) through either bay's HTTP hub
+  // route, is refused everywhere else, and fails the whole call when a bay
+  // doesn't answer.
+  const SENTINEL = "SENTINEL-must-not-leave-the-server";
+  const seedHosts = Array.from({ length: 14 }, () => randomUUID());
+  const attachedHost = randomUUID();
+  const REJECTED = {
+    error:
+      "must be signed in and MUST provide an api key (cookies are not allowed)",
+    code: "api_key_rejected",
+  };
+  let admin;
+
+  const mint = async () =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const { mintHostMonitoringApiKey } = server("api/host-monitoring-key.js");
+       const key = await mintHostMonitoringApiKey({
+         actor_account_id: ${JSON.stringify(admin.account_id)},
+         name: "multibay monitor",
+         expire: new Date(Date.now() + 7 * 24 * 3600 * 1000),
+       });
+       return { key_id: key.key_id, secret: key.secret };`,
+    );
+
+  // (the admin list, on the admin's home bay)
+  const lastUsed = async (key_id) =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const { listHostMonitoringApiKeys } = server("api/host-monitoring-key.js");
+       const keys = await listHostMonitoringApiKeys({
+         actor_account_id: ${JSON.stringify(admin.account_id)},
+       });
+       const key = keys.find((k) => k.key_id === ${JSON.stringify(key_id)});
+       if (!key) throw new Error("key not listed");
+       return key.last_used ? new Date(key.last_used).toISOString() : null;`,
+    );
+
+  const listVia = async (bay, secret) => {
+    const response = await fetch(`${cluster.url(bay)}/api/conat/hub`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "hosts.listHosts",
+        args: [{ admin_view: true }],
+      }),
+      signal: AbortSignal.timeout(120_000),
+    });
+    assert.equal(response.status, 200);
+    return await response.json();
+  };
+
+  const setAdmin = async (on) =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         "UPDATE accounts SET groups=${on ? "ARRAY['admin']" : "ARRAY[]::TEXT[]"} WHERE account_id=$1",
+         [${JSON.stringify(admin.account_id)}]);`,
+    );
+
+  const mine = (rows) =>
+    rows.filter((row) => [...seedHosts, attachedHost].includes(row.id));
+
+  before(async () => {
+    admin = await createAccount(cluster, { home_bay_id: SEED, name: "mona" });
+    await setAdmin(true);
+    const metadata = {
+      owner: admin.account_id,
+      machine: { startup_script: SENTINEL, metadata: { token: SENTINEL } },
+      runtime: { public_ip: SENTINEL },
+    };
+    for (const [bay, ids] of [
+      [SEED, seedHosts],
+      [ATTACHED, [attachedHost]],
+    ]) {
+      await runInBay(
+        cluster,
+        bay,
+        `const getPool = require("@cocalc/database/pool").default;
+         for (const id of ${JSON.stringify(ids)}) {
+           await getPool().query(
+             "INSERT INTO project_hosts (id, name, status, metadata, created, updated, bay_id) VALUES ($1, $2, 'running', $3, NOW(), NOW(), $4)",
+             [id, "monitored-" + id.slice(0, 8), ${JSON.stringify(metadata)}, ${JSON.stringify(bay)}]);
+         }`,
+      );
+    }
+  });
+
+  it("lists every bay's hosts, five fields each, through either bay; a use through the other bay counts as used", async () => {
+    const key = await mint();
+    assert.equal(await lastUsed(key.key_id), null);
+    for (const bay of [ATTACHED, SEED]) {
+      const rows = await listVia(bay, key.secret);
+      assert.ok(Array.isArray(rows), JSON.stringify(rows).slice(0, 300));
+      const found = mine(rows);
+      assert.equal(found.length, 15, `via ${bay}`);
+      assert.deepEqual(
+        found.find((row) => row.id === attachedHost),
+        {
+          id: attachedHost,
+          name: `monitored-${attachedHost.slice(0, 8)}`,
+          status: "running",
+          funding_mode: null,
+          bay_id: ATTACHED,
+        },
+      );
+      for (const row of rows) {
+        assert.deepEqual(Object.keys(row).sort(), [
+          "bay_id",
+          "funding_mode",
+          "id",
+          "name",
+          "status",
+        ]);
+      }
+      assert.ok(!JSON.stringify(rows).includes(SENTINEL));
+      if (bay === ATTACHED) {
+        // (before any use on the seed could mask it)
+        assert.notEqual(await lastUsed(key.key_id), null);
+      }
+    }
+  });
+
+  it("is refused on a v2 route and on the socket at a bay that isn't its home, and that isn't a use", async () => {
+    const key = await mint();
+    const response = await fetch(
+      `${cluster.url(ATTACHED)}/api/v2/accounts/profile`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${key.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      },
+    );
+    assert.equal(response.status, 200);
+    // (no account: the private profile of nobody)
+    assert.deepEqual(await response.json(), { profile: {} });
+    const require = createRequire(
+      path.join(SRC, "packages/backend/package.json"),
+    );
+    const { connect } = require("@cocalc/conat/core/client");
+    const { API_COOKIE_NAME } = require("@cocalc/backend/auth/cookie-names");
+    const socket = connect({
+      address: cluster.url(ATTACHED),
+      noCache: true,
+      reconnection: false,
+      extraHeaders: { Cookie: `${API_COOKIE_NAME}=${key.secret}` },
+    });
+    try {
+      await assert.rejects(socket.waitUntilSignedIn({ timeout: 15_000 }));
+      assert.notEqual(socket.info?.user?.account_id, admin.account_id);
+    } finally {
+      socket.close();
+    }
+    assert.equal(await lastUsed(key.key_id), null);
+  });
+
+  it("a revoked key is rejected (its owner still an admin)", async () => {
+    const key = await mint();
+    assert.ok(Array.isArray(await listVia(SEED, key.secret)));
+    await runInBay(
+      cluster,
+      SEED,
+      `const { revokeHostMonitoringApiKey } = server("api/host-monitoring-key.js");
+       await revokeHostMonitoringApiKey({
+         actor_account_id: ${JSON.stringify(admin.account_id)},
+         key_id: ${JSON.stringify(key.key_id)},
+       });`,
+    );
+    for (const bay of [ATTACHED, SEED]) {
+      assert.deepEqual(
+        await eventually(
+          async () => {
+            const r = await listVia(bay, key.secret);
+            return r?.code === "api_key_rejected" ? r : undefined;
+          },
+          { timeoutMs: 90_000, intervalMs: 31_000, what: `revoked via ${bay}` },
+        ),
+        REJECTED,
+      );
+    }
+  });
+
+  it("a working key is rejected once its owner is no longer an admin", async () => {
+    const key = await mint();
+    assert.ok(Array.isArray(await listVia(ATTACHED, key.secret)));
+    const usedBefore = await lastUsed(key.key_id);
+    assert.notEqual(usedBefore, null);
+    await setAdmin(false);
+    try {
+      assert.deepEqual(
+        await eventually(
+          async () => {
+            const r = await listVia(ATTACHED, key.secret);
+            return r?.code === "api_key_rejected" ? r : undefined;
+          },
+          { timeoutMs: 120_000, intervalMs: 31_000, what: "demoted owner" },
+        ),
+        REJECTED,
+      );
+    } finally {
+      await setAdmin(true);
+    }
+    // refused calls (rate-limited or rejected) are not uses (read once the
+    // owner is an admin again: the list is admin-only)
+    assert.equal(await lastUsed(key.key_id), usedBefore);
+  });
+
+  it("fails the whole call when a bay with monitored hosts doesn't answer (14 healthy hosts are not a partial answer)", async () => {
+    const key = await mint();
+    cluster.signal(ATTACHED, "SIGSTOP");
+    let reply;
+    try {
+      reply = await listVia(SEED, key.secret);
+    } finally {
+      cluster.signal(ATTACHED, "SIGCONT");
+    }
+    assert.deepEqual(reply, {
+      error: "the host inventory is incomplete: a bay didn't answer",
+      code: "host_inventory_incomplete",
+    });
   });
 });
 
