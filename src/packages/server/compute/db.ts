@@ -1094,7 +1094,11 @@ export async function claimComputeWork(opts: {
 
 /** The same work row queued again, carrying `payload`, in one statement
  * fenced by this attempt's lease: no separate insert that could fail or be
- * dropped as a duplicate. False when the lease no longer holds it. */
+ * dropped as a duplicate. False when the lease no longer holds it. (It
+ * writes the payload this attempt read: a sighting upserted into the row
+ * while it ran is replaced by the one it carried. The row still carries a
+ * sighting, so a settlement stays refused; only which sighting it holds may
+ * be the earlier one.) */
 export async function requeueComputeWorkWithPayload(opts: {
   id: string;
   worker_id: string;
