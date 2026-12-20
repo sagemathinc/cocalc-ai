@@ -17,6 +17,12 @@ const mockAccount = {
   vms: [] as any[],
   volumes: [] as any[],
   imports: [] as any[],
+  // how the account treats a second key pair of the same name (both are
+  // tested: see "a race to claim")
+  duplicates: "reject" as "reject" | "allow",
+  // runs once, just before the next import: a competing claim lands
+  // between this hub's checks and its import
+  race: undefined as undefined | (() => void),
 };
 
 jest.mock("@cocalc/database/settings/server-settings", () => ({
@@ -49,6 +55,17 @@ jest.mock("@cocalc/cloud/hyperstack/client", () => ({
   searchVolumes: async (search: string) =>
     mockAccount.volumes.filter((v) => `${v.name}`.includes(search ?? "")),
   importKeyPair: async (key: any) => {
+    const race = mockAccount.race;
+    mockAccount.race = undefined;
+    race?.();
+    if (
+      mockAccount.duplicates === "reject" &&
+      mockAccount.keypairs.some((k) => k.name === key.name)
+    ) {
+      throw Object.assign(new Error("key pair name already exists"), {
+        status: 409,
+      });
+    }
     mockAccount.imports.push(key);
     mockAccount.keypairs.push(key);
     return key;
@@ -94,6 +111,8 @@ function reset(namespace = "abcdef", identity = "site-prod") {
   mockAccount.vms = [];
   mockAccount.volumes = [];
   mockAccount.imports = [];
+  mockAccount.duplicates = "reject";
+  mockAccount.race = undefined;
 }
 
 beforeEach(() => reset());
@@ -256,6 +275,67 @@ describe("first use", () => {
     });
     await expect(requireHyperstackNamespace()).rejects.toThrow(
       "another site's claim",
+    );
+    expect(mockRows.size).toBe(0);
+  });
+});
+
+describe("a race to claim (both ways Hyperstack may treat a duplicate key pair name)", () => {
+  const claimOf = (hash: string) => ({
+    name: "cocalc-hs-abcdef-owner",
+    public_key: `ssh-ed25519 AAAA cocalc-hs-claim:${hash}`,
+  });
+  // this site's claim hash, as its own first use writes it
+  async function ownHash(): Promise<string> {
+    await requireHyperstackNamespace();
+    const hash = mockAccount.keypairs[0].public_key.split(":").pop();
+    reset();
+    return hash;
+  }
+
+  describe.each(["reject", "allow"] as const)("duplicates %s", (duplicates) => {
+    beforeEach(() => {
+      mockAccount.duplicates = duplicates;
+    });
+
+    it("another site claims the same namespace first: refused, no binding, and refused again later", async () => {
+      mockAccount.race = () =>
+        mockAccount.keypairs.push(claimOf("2".repeat(64)));
+      await expect(requireHyperstackNamespace()).rejects.toThrow(
+        "nothing was done",
+      );
+      expect(mockRows.size).toBe(0);
+      // (the account is left with the other site's claim, or both: never
+      //  this site's alone)
+      await expect(requireHyperstackNamespace()).rejects.toThrow(
+        /another site's claim/,
+      );
+      expect(mockRows.size).toBe(0);
+    });
+
+    it("another process of this same hub claims first: it proceeds, bound once", async () => {
+      const hash = await ownHash();
+      mockAccount.duplicates = duplicates;
+      mockAccount.race = () => mockAccount.keypairs.push(claimOf(hash));
+      await expect(requireHyperstackNamespace()).resolves.toMatchObject({
+        prefix: "cocalc-hs-abcdef",
+      });
+      expect(
+        JSON.parse(mockRows.get(HYPERSTACK_NAMESPACE_BINDING)!),
+      ).toMatchObject({ identity: "site-prod" });
+      // later operations still pass the claim check
+      await expect(requireHyperstackNamespace()).resolves.toMatchObject({
+        prefix: "cocalc-hs-abcdef",
+      });
+    });
+  });
+
+  it("an import that fails for another reason, with no claim left: refused with the reason", async () => {
+    mockAccount.race = () => {
+      throw new Error("Hyperstack unavailable");
+    };
+    await expect(requireHyperstackNamespace()).rejects.toThrow(
+      /none found; the claim's import failed: Error: Hyperstack unavailable/,
     );
     expect(mockRows.size).toBe(0);
   });

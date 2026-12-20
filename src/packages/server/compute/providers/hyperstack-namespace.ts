@@ -125,16 +125,25 @@ async function writeBinding(binding: Binding): Promise<boolean> {
   return (rowCount ?? 0) > 0;
 }
 
-/** The claim key pair's hash, if the account has one for this prefix. */
+function claimHashOf(key: { public_key?: string }): string | null {
+  const comment = `${key.public_key ?? ""}`.trim().split(/\s+/)[2] ?? "";
+  const match = /^cocalc-hs-claim:([0-9a-f]{64})$/.exec(comment);
+  return match ? match[1] : null;
+}
+
+/** The claim key pair's hash, if the account has one for this prefix: null
+ * if it is unreadable, or there are several that don't all carry the same
+ * hash (two sites raced to claim; never anyone's). Several with one hash
+ * are one site's (two of its hub processes raced, on an account that
+ * allows duplicate key pair names). */
 async function readClaim(prefix: string): Promise<string | null | undefined> {
   const name = claimName(prefix);
   const keys = (await getKeyPairs(false)) ?? [];
   const claims = keys.filter((k) => `${k.name ?? ""}`.toLowerCase() === name);
   if (claims.length === 0) return undefined;
-  if (claims.length > 1) return null; // ambiguous: never ours
-  const comment = `${claims[0].public_key ?? ""}`.trim().split(/\s+/)[2] ?? "";
-  const match = /^cocalc-hs-claim:([0-9a-f]{64})$/.exec(comment);
-  return match ? match[1] : null;
+  const hashes = new Set(claims.map(claimHashOf));
+  if (hashes.size > 1) return null;
+  return [...hashes][0];
 }
 
 /** Whether the account already holds anything under the prefix (other than
@@ -222,15 +231,33 @@ export async function requireHyperstackNamespace(): Promise<HyperstackNamespace>
   if (claim === undefined) {
     const environment_name = claimEnvironment(prefix);
     await ensureEnvironmentNamed(environment_name, CLAIM_REGION);
-    await importKeyPair({
-      name: claimName(prefix),
-      environment_name,
-      // (the inert key's own comment replaced by the claim)
-      public_key: `${inertSshPublicKey().split(" ").slice(0, 2).join(" ")} cocalc-hs-claim:${hash}`,
-    });
-    if ((await readClaim(prefix)) !== hash) {
+    let importError: unknown;
+    try {
+      await importKeyPair({
+        name: claimName(prefix),
+        environment_name,
+        // (the inert key's own comment replaced by the claim)
+        public_key: `${inertSshPublicKey().split(" ").slice(0, 2).join(" ")} cocalc-hs-claim:${hash}`,
+      });
+    } catch (err) {
+      importError = err;
+      // (a racing claim, on an account that refuses a duplicate name: fine
+      //  only if it is this site's own, checked just below)
+      logger.warn("Hyperstack claim import failed; re-reading the claim", {
+        prefix,
+        err: `${err}`,
+      });
+    }
+    const confirmed = await readClaim(prefix);
+    if (confirmed !== hash) {
       throw new Error(
-        `the Hyperstack claim on ${prefix} couldn't be confirmed; nothing was done`,
+        `the Hyperstack claim on ${prefix} couldn't be confirmed (${
+          confirmed === undefined
+            ? "none found"
+            : confirmed === null
+              ? "several claims, not all this site's"
+              : "another site's claim"
+        }${importError ? `; the claim's import failed: ${importError}` : ""}); nothing was done`,
       );
     }
   }
