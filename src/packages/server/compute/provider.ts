@@ -22,7 +22,10 @@ import {
   findEffectiveVmCapabilities,
   findManagedComputeProviderCapabilities,
   getManagedComputeProviderCapabilities,
+  isComputeVmProviderEnabled,
+  isManagedComputeProviderId,
 } from "@cocalc/util/compute-vm-providers";
+import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import {
   managedComputeVmResourceBelongsToEnvironment,
   computeResourceIsOwned,
@@ -924,6 +927,7 @@ export async function deleteOrphanProviderComputeBootDisk(
 export async function ensureProviderComputePublicAddress(
   vm: ComputeVmRow,
 ): Promise<{ id: string; ip: string }> {
+  await assertProviderSwitchedOn(vm.provider);
   return await getComputeProviderAdapter(vm.provider).ensurePublicAddress(vm);
 }
 
@@ -939,10 +943,43 @@ export async function releaseProviderComputePublicAddress(
   await getComputeProviderAdapter(vm.provider).releasePublicAddress(vm);
 }
 
+/** Thrown before any provider call that would create, start, reprice,
+ * replace, resize or set the machine type of a provider's resource while
+ * that provider's switch is off. Stops, deletes and cleanup are never gated:
+ * they only reduce what runs and is billed. */
+export class ProviderTurnedOffError extends Error {
+  constructor(readonly provider: string) {
+    super(
+      `${
+        isManagedComputeProviderId(provider)
+          ? getManagedComputeProviderCapabilities(provider).label
+          : provider
+      } is turned off on this site, so nothing was created on it.`,
+    );
+    this.name = "ProviderTurnedOffError";
+  }
+}
+
+export function isProviderTurnedOffError(
+  err: unknown,
+): err is ProviderTurnedOffError {
+  return err instanceof ProviderTurnedOffError;
+}
+
+/** The backstop under every gated provider mutation (see
+ * ProviderTurnedOffError). */
+export async function assertProviderSwitchedOn(provider: string) {
+  if (!isManagedComputeProviderId(provider)) return;
+  if (!isComputeVmProviderEnabled(provider, await getServerSettings())) {
+    throw new ProviderTurnedOffError(provider);
+  }
+}
+
 export async function createProviderComputeVm(
   vm: ComputeVmRow,
   volume?: ComputeVolumeRow,
 ) {
+  await assertProviderSwitchedOn(vm.provider);
   const { config, creds } = await context(vm.provider, vm.region);
   const adapter = getComputeProviderAdapter(vm.provider);
   const controllerPublicKey = await ensureComputeVmControllerPublicKey(vm);
@@ -968,6 +1005,7 @@ export async function createProviderComputeVm(
 }
 
 export async function startProviderComputeVm(vm: ComputeVmRow) {
+  await assertProviderSwitchedOn(vm.provider);
   const { creds } = await context(vm.provider, vm.region);
   await getComputeProviderAdapter(vm.provider).cloud.startHost(
     runtimeFor(vm),
@@ -976,6 +1014,7 @@ export async function startProviderComputeVm(vm: ComputeVmRow) {
 }
 
 export async function setProviderComputeMachineType(vm: ComputeVmRow) {
+  await assertProviderSwitchedOn(vm.provider);
   const adapter = getComputeProviderAdapter(vm.provider);
   if (
     adapter.capabilities.machineTypeChange !== "in-place" ||
@@ -1316,6 +1355,7 @@ export async function setProviderComputePricing(
   vm: ComputeVmRow,
   pricingModel: "spot" | "on_demand",
 ) {
+  await assertProviderSwitchedOn(vm.provider);
   if (providerInstanceIdIsProvisional(vm)) return;
   const { creds } = await context(vm.provider, vm.region);
   await getComputeProviderAdapter(vm.provider).setPricingModel(
@@ -1326,6 +1366,7 @@ export async function setProviderComputePricing(
 }
 
 export async function replaceProviderComputeInstance(vm: ComputeVmRow) {
+  await assertProviderSwitchedOn(vm.provider);
   const adapter = getComputeProviderAdapter(vm.provider);
   if (!adapter.deleteInstanceOnly) {
     throw new Error(
@@ -1338,6 +1379,7 @@ export async function replaceProviderComputeInstance(vm: ComputeVmRow) {
 }
 
 export async function probeProviderComputeSpot(vm: ComputeVmRow) {
+  await assertProviderSwitchedOn(vm.provider);
   return await getComputeProviderAdapter(vm.provider).probeSpot(vm);
 }
 
@@ -1352,6 +1394,7 @@ function requireVolumeOps(provider: ComputeVolumeRow["provider"]) {
 }
 
 export async function ensureProviderComputeVolume(volume: ComputeVolumeRow) {
+  await assertProviderSwitchedOn(volume.provider);
   const { creds } = await context(volume.provider, volume.region);
   const spec = {
     name: volume.provider_disk_id,
@@ -1375,6 +1418,7 @@ export async function inspectProviderComputeVolume(volume: ComputeVolumeRow) {
 }
 
 export async function resizeProviderComputeVolume(volume: ComputeVolumeRow) {
+  await assertProviderSwitchedOn(volume.provider);
   const { creds } = await context(volume.provider, volume.region);
   const spec = {
     name: volume.provider_disk_id,

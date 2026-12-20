@@ -22,6 +22,15 @@ const events: string[] = [];
 const queries: { sql: string; params: any[] }[] = [];
 let pinRows = 1;
 
+// (every provider's switch on)
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: async () => ({
+    compute_vm_gcp_enabled: true,
+    project_hosts_nebius_enabled: true,
+    compute_vm_hyperstack_enabled: true,
+    compute_vm_runpod_enabled: true,
+  }),
+}));
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
   default: () => ({

@@ -188,6 +188,7 @@ import {
   readyVmMetadata,
 } from "./worker";
 import { ComputeCapacityError } from "./providers/types";
+import { ProviderTurnedOffError } from "./provider";
 
 function vm(provider: string) {
   return {
@@ -414,6 +415,17 @@ describe("a provider switched off", () => {
     expect(providerCalls).toContain("start");
   });
 
+  it("switched off between the worker's check and the provider call: the backstop's refusal stops the VM, not counted as a failure", async () => {
+    vmRow = vm("hyperstack");
+    createError = new ProviderTurnedOffError("hyperstack");
+    await startWork(spaced(0));
+    expect(vmRow).toMatchObject({
+      desired_state: "stopped",
+      error: expect.stringMatching(/is turned off on this site/),
+    });
+    expect(vmRow.metadata.provision_failures).toBeUndefined();
+  });
+
   it("(control) with the switch on, the same start reaches the provider", async () => {
     vmRow = vm("hyperstack");
     await expect(startWork(spaced(0))).rejects.toThrow("provider exploded");
@@ -474,6 +486,37 @@ describe("course funding on a provider switched off", () => {
         resource_id: volumeRow.id,
         action: "provision_volume",
         idempotency_key: "pv",
+      } as any);
+    } finally {
+      mockSettings.compute_vm_gcp_enabled = true;
+    }
+    expect(mockReserveCourseVolume).not.toHaveBeenCalled();
+    expect(volumeUpdates).toContainEqual(
+      expect.objectContaining({
+        state: "failed",
+        error: expect.stringMatching(/is turned off on this site/),
+      }),
+    );
+  });
+
+  it("an uncreated course volume reached by reconcile work: nothing is reserved; marked failed", async () => {
+    volumeRow = {
+      id: "55555555-5555-4555-8555-555555555557",
+      name: "home",
+      provider: "gcp",
+      desired_state: "ready",
+      state: "requested",
+      ready_at: null,
+      metadata: course(),
+    };
+    mockSettings.compute_vm_gcp_enabled = false;
+    try {
+      await handleComputeWork({
+        id: "w",
+        resource_kind: "volume",
+        resource_id: volumeRow.id,
+        action: "reconcile_volume",
+        idempotency_key: "rv",
       } as any);
     } finally {
       mockSettings.compute_vm_gcp_enabled = true;
