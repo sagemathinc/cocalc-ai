@@ -13,11 +13,14 @@ process.env.DEBUG_HIDE_DATE = "yes"; // since we supply it ourselves
 
 import debug, { Debugger } from "debug";
 import {
-  mkdirSync,
   createWriteStream,
+  fchmodSync,
+  fstatSync,
+  mkdirSync,
   openSync,
   renameSync,
   statSync,
+  type Stats,
   type WriteStream,
 } from "fs";
 import { format, inspect } from "util";
@@ -52,38 +55,67 @@ function isTestRuntime(): boolean {
   );
 }
 
-// An append-mode log file that rotates itself by size. Rotation is a rename,
-// so lines still buffered in the old stream land in "<file>.1" in order.
-// Another process appending to the same path keeps writing to the renamed
-// file until it rotates or restarts; that only affects dev setups where
-// several processes share one log file.
+// An append-mode log file that several processes may share (on a project
+// host, the daemon and the host-agent both write DEBUG_FILE=<data>/log).
+//
+// - Each writer checks the path at most once per checkIntervalMs (on a write,
+//   or when check() is called). If the path is no longer the file this writer
+//   has open (another writer rotated it, or it was removed), the writer
+//   reopens the path, so it never keeps writing into a renamed file.
+// - The first writer that sees the path's size past maxBytes renames it to
+//   "<file>.1" (replacing an older one), but only if the path is still the
+//   file it has open, and recreates the path with the old file's mode.
+// - Lines still buffered in a replaced stream land in the renamed file in
+//   order; lines from up to one interval after another writer's rotation
+//   land in "<file>.1". No line is dropped.
+// - maxBytes <= 0 disables rotation (writers still follow a rotated path).
+//
+// Child process stdout/stderr must NOT be opened on this path: an inherited
+// fd cannot follow a rename. The project-host daemon gives them their own
+// "<file>.stdio".
 export class RotatingLogFile {
   private stream?: WriteStream;
-  private bytes = 0;
+  private ino?: number;
+  private dev?: number;
+  private mode = 0o600;
+  private lastCheck = 0;
+  private readonly checkIntervalMs: number;
+  private readonly now: () => number;
 
   constructor(
     public readonly file: string,
     private readonly maxBytes: number,
     private readonly onError: (err: Error) => void = () => {},
+    opts: { checkIntervalMs?: number; now?: () => number } = {},
   ) {
+    this.checkIntervalMs = opts.checkIntervalMs ?? 1000;
+    this.now = opts.now ?? Date.now;
     this.open();
   }
 
-  private open(): void {
-    try {
-      this.bytes = statSync(this.file).size;
-    } catch (_) {
-      this.bytes = 0;
-    }
-    // Open synchronously, so a rename always moves the file this stream
+  // Open the path for appending. createMode is the mode a newly created file
+  // gets (umask is not applied, so a rotation keeps the old file's mode); an
+  // existing file keeps its own mode.
+  private open(createMode?: number): boolean {
+    // Open synchronously, so the identity we record is the file this stream
     // writes to (createWriteStream alone opens the path later).
     let fd: number;
+    let st: Stats;
     try {
-      fd = openSync(this.file, "a");
+      let existed = true;
+      try {
+        statSync(this.file);
+      } catch (_) {
+        existed = false;
+      }
+      fd = openSync(this.file, "a", createMode ?? this.mode);
+      if (!existed && createMode != null) {
+        fchmodSync(fd, createMode);
+      }
+      st = fstatSync(fd);
     } catch (err) {
-      this.stream = undefined;
       this.onError(err as Error);
-      return;
+      return false;
     }
     const stream = createWriteStream(this.file, { fd });
     stream.on("error", (err) => {
@@ -91,6 +123,21 @@ export class RotatingLogFile {
       this.onError(err);
     });
     this.stream = stream;
+    this.ino = st.ino;
+    this.dev = st.dev;
+    this.mode = st.mode & 0o777;
+    return true;
+  }
+
+  // Switch to a fresh open of the path; the old stream flushes what it holds
+  // into the file it already has open.
+  private reopen(createMode?: number): void {
+    const old = this.stream;
+    if (!this.open(createMode)) {
+      // Could not open the path: keep the old stream rather than lose lines.
+      return;
+    }
+    old?.end();
   }
 
   get closed(): boolean {
@@ -100,24 +147,53 @@ export class RotatingLogFile {
   write(line: string): void {
     if (this.stream == null) return;
     this.stream.write(line);
-    this.bytes += Buffer.byteLength(line);
-    this.rotateIfTooLarge();
+    if (this.now() - this.lastCheck >= this.checkIntervalMs) {
+      this.check();
+    }
   }
 
-  rotateIfTooLarge(): void {
-    if (this.stream == null || this.maxBytes <= 0) return;
-    if (this.bytes <= this.maxBytes) return;
-    const old = this.stream;
+  // Follow a rotation done by another writer, and rotate if the path is too
+  // large. Safe to call at any time (the hub calls it on a timer).
+  check(): void {
+    if (this.stream == null) return;
+    this.lastCheck = this.now();
+    let st: Stats;
     try {
+      st = statSync(this.file);
+    } catch (_) {
+      // Removed, or another writer is between its rename and its recreate.
+      this.reopen(this.mode);
+      return;
+    }
+    if (st.ino !== this.ino || st.dev !== this.dev) {
+      this.reopen(this.mode);
+      return;
+    }
+    if (this.maxBytes > 0 && st.size > this.maxBytes) {
+      this.rotate(st.mode & 0o777);
+    }
+  }
+
+  private rotate(mode: number): void {
+    // Re-check identity right before the rename: if another writer rotated
+    // in the meantime, follow it instead of renaming its new file.
+    try {
+      const st = statSync(this.file);
+      if (st.ino !== this.ino || st.dev !== this.dev) {
+        this.reopen(this.mode);
+        return;
+      }
       renameSync(this.file, `${this.file}.1`);
     } catch (err) {
-      // Keep logging to the current file; try again after another maxBytes.
-      this.bytes = 0;
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        this.reopen(mode);
+        return;
+      }
+      // Keep logging to the current file; try again at the next check.
       this.onError(err as Error);
       return;
     }
-    old.end();
-    this.open();
+    this.reopen(mode);
   }
 
   end(): void {
@@ -128,9 +204,10 @@ export class RotatingLogFile {
 
 let logFile: RotatingLogFile | undefined;
 
-// Kept for callers that check the log size on a timer (the hub).
+// Kept for callers that check the log on a timer (the hub): follow another
+// writer's rotation and rotate if the file is too large.
 export function trimLogFileSize() {
-  logFile?.rotateIfTooLarge();
+  logFile?.check();
 }
 
 // Errors are logged through a strict allowlist. Library errors can carry

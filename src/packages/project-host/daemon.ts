@@ -73,6 +73,10 @@ const PROJECT_HOST_LOG_HISTORY_DIR = "log-history";
 const PROJECT_HOST_LOG_HISTORY_PREFIX = "project-host-";
 const CONAT_PERSIST_LOG_HISTORY_PREFIX = "conat-persist-";
 const HOST_AGENT_LOG_HISTORY_PREFIX = "host-agent-";
+// Archived "<log>.stdio" files; these prefixes must not start with a log
+// prefix above, so each kind keeps its own retention count.
+const PROJECT_HOST_STDIO_HISTORY_PREFIX = "stdio-project-host-";
+const CONAT_PERSIST_STDIO_HISTORY_PREFIX = "stdio-conat-persist-";
 const DEFAULT_PROJECT_HOST_ROOTCTL =
   "/usr/local/sbin/cocalc-project-host-rootctl";
 const TRUE_VALUES = new Set(["1", "true", "yes", "on"]);
@@ -1142,6 +1146,51 @@ function archivePreviousComponentLog(
   return archivePath;
 }
 
+// A component's stdout/stderr go to "<log>.stdio", never to its DEBUG_FILE:
+// the debug logger rotates that file by renaming it (backend/logger.ts) and
+// an inherited fd cannot follow a rename, so crash traces would end up in a
+// renamed or deleted file. The stdio file holds what a process prints
+// outside the logger (crash traces, warnings). It is not rotated; on start
+// it is archived like the log (archivePrefix), or removed when the component
+// truncates its log on start (the router).
+//
+// The DEBUG_FILE itself is still created here with mode 0600, so its first
+// writer does not pick the mode.
+function openComponentStdio(opts: {
+  dataDir: string;
+  logPath: string;
+  archivePrefix?: string;
+}): { stdout: number; stderr: number; stdioPath: string } {
+  const stdioPath = `${opts.logPath}.stdio`;
+  if (opts.archivePrefix) {
+    try {
+      archivePreviousComponentLog(opts.dataDir, stdioPath, opts.archivePrefix);
+    } catch (err) {
+      console.error(
+        `warning: unable to archive existing log at ${stdioPath}; preserving it by appending:`,
+        err,
+      );
+    }
+  } else {
+    try {
+      fs.rmSync(stdioPath, { force: true });
+    } catch (err) {
+      console.error(`warning: unable to truncate log at ${stdioPath}:`, err);
+    }
+  }
+  fs.closeSync(fs.openSync(opts.logPath, "a", 0o600));
+  const stdout = fs.openSync(stdioPath, "a", 0o600);
+  const stderr = fs.openSync(stdioPath, "a", 0o600);
+  for (const file of [opts.logPath, stdioPath]) {
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {
+      // best effort
+    }
+  }
+  return { stdout, stderr, stdioPath };
+}
+
 function sleepMs(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -1839,13 +1888,10 @@ function startManagedConatRouter(opts: {
   } catch (err) {
     console.error(`warning: unable to truncate log at ${routerLogPath}:`, err);
   }
-  const stdout = fs.openSync(routerLogPath, "a");
-  const stderr = fs.openSync(routerLogPath, "a");
-  try {
-    fs.chmodSync(routerLogPath, 0o600);
-  } catch {
-    // best effort
-  }
+  const { stdout, stderr } = openComponentStdio({
+    dataDir: path.dirname(routerLogPath),
+    logPath: routerLogPath,
+  });
   const root = opts.runtimeRoot ?? projectHostRuntimeRoot(env);
   const { command, args } = resolveExec(root);
   const childEnv = withoutHostAgentEnv(env);
@@ -2177,13 +2223,11 @@ function startManagedConatPersist(opts: {
       err,
     );
   }
-  const stdout = fs.openSync(persistLogPath, "a");
-  const stderr = fs.openSync(persistLogPath, "a");
-  try {
-    fs.chmodSync(persistLogPath, 0o600);
-  } catch {
-    // best effort
-  }
+  const { stdout, stderr } = openComponentStdio({
+    dataDir,
+    logPath: persistLogPath,
+    archivePrefix: CONAT_PERSIST_STDIO_HISTORY_PREFIX,
+  });
   const root = opts.runtimeRoot ?? projectHostRuntimeRoot(env);
   // never a bundle from before persist volumes once histories moved into them
   assertBundleKeepsPersistVolumes(root, { dataDir, env });
@@ -2676,13 +2720,11 @@ export function startDaemon(index = 0): void {
       err,
     );
   }
-  const stdout = fs.openSync(logPath, "a");
-  const stderr = fs.openSync(logPath, "a");
-  try {
-    fs.chmodSync(logPath, 0o600);
-  } catch {
-    // best effort
-  }
+  const { stdout, stderr } = openComponentStdio({
+    dataDir,
+    logPath,
+    archivePrefix: PROJECT_HOST_STDIO_HISTORY_PREFIX,
+  });
   ensurePodmanHealthy(env);
   const root = projectHostRuntimeRoot(env);
   const selectedVersion = selectedProjectHostVersion(env);
@@ -3362,6 +3404,8 @@ export const __test__ = {
   },
   waitForHealthCheckSync,
   archivePreviousComponentLog,
+  openComponentStdio,
+  PROJECT_HOST_STDIO_HISTORY_PREFIX,
   captureDirFromRootctlOutput,
   captureProcessForensics,
   checkHealthSync,
