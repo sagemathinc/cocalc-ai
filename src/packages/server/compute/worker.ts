@@ -487,8 +487,20 @@ async function closeVolumeBilling(volume: ComputeVolumeRow) {
 async function recordSiteFundedVolumeInterval(
   volume: ComputeVolumeRow,
 ): Promise<Date> {
-  const endedAt = new Date();
-  const startedAt = volume.billing_updated_at ?? endedAt;
+  const now = new Date();
+  // Site usage is only for a volume that existed: from when it became ready
+  // (never before, e.g. from a funding switch before it was created) to its
+  // deletion. A volume never ready records nothing.
+  if (!volume.ready_at) return now;
+  const readyAt = new Date(volume.ready_at);
+  const endedAt =
+    volume.deleted_at && new Date(volume.deleted_at) < now
+      ? new Date(volume.deleted_at)
+      : now;
+  const from = volume.billing_updated_at ?? endedAt;
+  const startedAt = new Date(
+    Math.min(endedAt.valueOf(), Math.max(from.valueOf(), readyAt.valueOf())),
+  );
   const rate = volume.metadata?.billing?.rate;
   const seconds = Math.max(0, (endedAt.valueOf() - startedAt.valueOf()) / 1000);
   await recordSiteFundedUsage({
@@ -2774,6 +2786,9 @@ async function resizeVolume(volume: ComputeVolumeRow) {
       volume.desired_size_gb,
     ),
     resized_at: new Date(),
+    // (a resize the provider confirmed means the disk exists: a volume marked
+    //  ready has ready_at, so its billing opens; an earlier value is kept)
+    ready_at: volume.ready_at ?? new Date(),
     error: null,
     metadata: {
       ...(volume.metadata ?? {}),

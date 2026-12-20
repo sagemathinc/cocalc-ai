@@ -1895,6 +1895,9 @@ async function setVolumeFundingModeLocal(opts: {
     },
     require_fresh_auth: true,
   });
+  // (a deleted volume's funding isn't switched: refused before any write)
+  if (volume.deleted_at || volume.desired_state === "deleted")
+    throw new Error("the volume is deleted or being deleted");
   const next = (await updateComputeVolume(volume.id, {
     billing_state: "transitioning",
     metadata: {
@@ -1905,6 +1908,7 @@ async function setVolumeFundingModeLocal(opts: {
       },
     },
   }))!;
+  if (next.deleted_at) throw new Error("the volume was deleted meanwhile");
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,

@@ -19,9 +19,19 @@ jest.mock("./volume-db", () => ({
   },
   appendComputeVolumeEvent: async () => undefined,
 }));
-jest.mock("./contract", () => ({
-  ...jest.requireActual("./contract"),
-  isComputeVolumeV2: () => true,
+// (the provider: a disk observed at the sizes the test sets, resized on
+//  request)
+let observedSizes: number[] = [];
+const resizes: number[] = [];
+jest.mock("./provider", () => ({
+  ...jest.requireActual("./provider"),
+  inspectProviderComputeVolume: async () =>
+    observedSizes.length
+      ? { size_gb: observedSizes.shift(), users: [] }
+      : undefined,
+  resizeProviderComputeVolume: async (v: any) => {
+    resizes.push(v.desired_size_gb);
+  },
 }));
 const sessionsClosed: any[] = [];
 jest.mock("@cocalc/server/project-host/spend", () => ({
@@ -40,6 +50,11 @@ function volume(ready: boolean, funding_mode = "site-funded") {
   return {
     id: "11111111-1111-4111-8111-111111111111",
     name: "home",
+    role: "home",
+    size_gb: 50,
+    desired_size_gb: 50,
+    attached_vm_id: null,
+    attachment_state: "detached",
     owner_account_id: "22222222-2222-4222-8222-222222222222",
     owning_bay_id: "bay-0",
     provider: "gcp",
@@ -72,6 +87,8 @@ const switchTo = async (funding_mode: string) =>
   } as any);
 
 beforeEach(() => {
+  observedSizes = [];
+  resizes.length = 0;
   sessionsOpened.length = 0;
   sessionsClosed.length = 0;
 });
@@ -115,4 +132,36 @@ it("late funding work on a deleted volume does nothing: no session opened, its f
   await switchTo("account-prepaid");
   expect(sessionsOpened).toEqual([]);
   expect(volumeRow.funding_mode).toBe("account-postpaid");
+});
+
+it("a volume never ready, its funding switched to the mode it already has (a retry): the guard closes its session (exactly once) and opens none", async () => {
+  volumeRow = volume(false, "account-prepaid");
+  await switchTo("account-prepaid");
+  expect(sessionsOpened).toEqual([]);
+  expect(sessionsClosed.map((c) => c.host_id)).toEqual([volumeRow.id]);
+});
+
+it("a disk found at 50 GB for a volume never ready, desired 60: the confirmed resize makes it ready (ready_at set now), and its billing opens exactly once across two reconciles", async () => {
+  volumeRow = { ...volume(false, "account-prepaid"), desired_size_gb: 60 };
+  const reconcile = async () =>
+    await handleComputeWork({
+      id: "w",
+      resource_kind: "volume",
+      resource_id: volumeRow.id,
+      action: "reconcile_volume",
+      idempotency_key: `reconcile-${Math.random()}`,
+    } as any);
+  const before = Date.now();
+  observedSizes = [50];
+  await reconcile();
+  expect(resizes).toEqual([60]);
+  expect(volumeRow.state).toBe("ready");
+  expect(new Date(volumeRow.ready_at).valueOf()).toBeGreaterThanOrEqual(before);
+  observedSizes = [60];
+  await reconcile();
+  expect(sessionsOpened).toHaveLength(1);
+  // (billing starts when it became ready: not backdated)
+  expect(
+    new Date(sessionsOpened[0].started_at).valueOf(),
+  ).toBeGreaterThanOrEqual(before);
 });
