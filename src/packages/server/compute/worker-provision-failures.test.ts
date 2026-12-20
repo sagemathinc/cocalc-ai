@@ -15,6 +15,8 @@ let createError: Error | undefined;
 const warnings: any[] = [];
 const providerCalls: string[] = [];
 let inspectStatus = "missing";
+let inspectSequence: string[] = [];
+const inspections: string[] = [];
 let startError: Error | undefined;
 
 jest.mock("@cocalc/backend/logger", () => {
@@ -125,13 +127,24 @@ jest.mock("./provider", () => ({
   ...jest.requireActual("./provider"),
   // (the provider has no server of the VM left: the stop completes)
   providerComputeInstancesLeft: async () => [],
-  inspectProviderComputeVm: async () => ({
-    status: inspectStatus,
-    instance:
-      inspectStatus === "missing"
-        ? undefined
-        : { instance_id: "i-1", metadata: {} },
-  }),
+  inspectProviderComputeVm: async () => {
+    // (a test may give a sequence of observations; then the constant)
+    const status = inspectSequence.length
+      ? inspectSequence.shift()!
+      : inspectStatus;
+    inspections.push(status);
+    return {
+      status,
+      instance:
+        status === "missing"
+          ? undefined
+          : {
+              instance_id: "i-1",
+              metadata: {},
+              ...(status === "running" ? { public_ip: "1.2.3.4" } : {}),
+            },
+    };
+  },
   startProviderComputeVm: async () => {
     providerCalls.push("start");
     if (startError) throw startError;
@@ -238,6 +251,8 @@ beforeEach(() => {
   providerCalls.length = 0;
   createError = new Error("provider exploded");
   inspectStatus = "missing";
+  inspectSequence = [];
+  inspections.length = 0;
   startError = undefined;
 });
 afterEach(() => jest.useRealTimers());
@@ -358,6 +373,38 @@ describe("a provider switched off", () => {
       }
     },
   );
+
+  it("an instance seen running, then stopped on a later read: one observation decides, nothing is started", async () => {
+    vmRow = { ...vm("gcp"), state: "starting" };
+    inspectSequence = ["running", "stopped", "stopped"];
+    mockSettings.compute_vm_gcp_enabled = false;
+    try {
+      await startWork(spaced(0)).catch(() => undefined);
+    } finally {
+      mockSettings.compute_vm_gcp_enabled = true;
+    }
+    expect(inspections).toEqual(["running"]);
+    expect(providerCalls).not.toContain("start");
+    expect(providerCalls).not.toContain("set machine type");
+    expect(providerCalls).not.toContain("create");
+  });
+
+  it("(control) an instance seen running with the switch off is only marked ready", async () => {
+    vmRow = { ...vm("gcp"), state: "starting", public_ip: "1.2.3.4" };
+    inspectSequence = ["running", "running"];
+    mockSettings.compute_vm_gcp_enabled = false;
+    try {
+      // (it reaches markReady, whose host SSH setup this harness doesn't run)
+      await startWork(spaced(0)).catch(() => undefined);
+    } finally {
+      mockSettings.compute_vm_gcp_enabled = true;
+    }
+    expect(inspections).toEqual(["running"]);
+    expect(providerCalls).toEqual([]);
+    // (not stopped: the ready path, not the refusal)
+    expect(vmRow.desired_state).toBe("running");
+    expect(`${vmRow.error ?? ""}`).not.toMatch(/turned off/);
+  });
 
   it("(control) switched on, the same existing stopped instance is started", async () => {
     vmRow = vm("gcp");
