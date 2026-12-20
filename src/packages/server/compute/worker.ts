@@ -461,11 +461,16 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
     //  first, the change time for any later one, kept across retries)
     started_at: volumeBillingTermsStart(volume),
   });
-  // (deleted while it was being opened: closed again at once)
-  if (await volumeDeletedOrDeleting(volume.id)) {
+  // (deleted while it was being opened: closed again at once, at its
+  //  deletion time if that is earlier, so nothing after it is charged)
+  const raced = await getComputeVolumeById(volume.id);
+  if (!raced || raced.deleted_at || raced.desired_state === "deleted") {
+    const now = new Date();
+    const deletedAt = raced?.deleted_at ? new Date(raced.deleted_at) : now;
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: volume.owner_account_id,
       host_id: volume.id,
+      ended_at: deletedAt < now ? deletedAt : now,
     });
     return;
   }
@@ -914,17 +919,24 @@ export async function enforceComputeVolumeFunding() {
         Date.now() - rateSince > UNAPPLIED_TERMS_ALERT_MS;
       // (a pending request's age, from when it was marked; billing left
       //  mid-switch or closed, from its last billing update)
-      const pendingSince = Date.parse(`${billing.pending_since ?? ""}`);
+      // (a request for another funding still outstanding: its age, from
+      //  pending_since; a request marked before that existed (or with an
+      //  invalid stamp) falls back to its billing's last update. Otherwise,
+      //  billing left closed or mid-switch: from its last billing update)
+      const outstanding =
+        billing.pending_funding_mode &&
+        billing.pending_funding_mode !== volume.funding_mode;
+      const stamped = Date.parse(`${billing.pending_since ?? ""}`);
+      const since = outstanding
+        ? Number.isFinite(stamped)
+          ? stamped
+          : Date.parse(`${volume.billing_updated_at ?? ""}`)
+        : volume.billing_state === "transitioning" ||
+            volume.billing_state === "closed"
+          ? Date.parse(`${volume.billing_updated_at ?? ""}`)
+          : NaN;
       const switching =
-        (billing.pending_funding_mode &&
-          billing.pending_funding_mode !== volume.funding_mode &&
-          Number.isFinite(pendingSince) &&
-          Date.now() - pendingSince > UNAPPLIED_TERMS_ALERT_MS) ||
-        ((volume.billing_state === "transitioning" ||
-          volume.billing_state === "closed") &&
-          volume.billing_updated_at != null &&
-          Date.now() - new Date(volume.billing_updated_at).valueOf() >
-            UNAPPLIED_TERMS_ALERT_MS);
+        Number.isFinite(since) && Date.now() - since > UNAPPLIED_TERMS_ALERT_MS;
       if (unapplied || switching) {
         void adminAlert({
           subject: `A compute volume's billing change isn't applied yet: ${volume.name}`,

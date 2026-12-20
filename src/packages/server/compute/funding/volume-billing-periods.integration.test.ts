@@ -25,13 +25,17 @@ import { ComputeWorkLeaseLostError } from "../work-lease";
 import { RetryableComputeWorkError } from "../worker";
 import { beginComputeVolumeFundingTransition } from "../volume-db";
 import * as computeDb from "../db";
+import adminAlert from "@cocalc/server/messages/admin-alert";
 import * as spend from "@cocalc/server/project-host/spend";
 import {
   getComputeVolumeById,
   setComputeVolumeBillingRate,
   updateComputeVolume,
 } from "../volume-db";
-import { resizeProviderComputeVolume } from "../provider";
+import {
+  ensureProviderComputeVolume,
+  resizeProviderComputeVolume,
+} from "../provider";
 import {
   resizeVolume,
   setVolumeFundingMode,
@@ -48,6 +52,10 @@ jest.mock("@cocalc/server/project-host/admission", () => ({
 }));
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({}),
+}));
+jest.mock("@cocalc/server/messages/admin-alert", () => ({
+  __esModule: true,
+  default: jest.fn(async () => true),
 }));
 jest.mock("@cocalc/server/bay-directory", () => ({
   resolveAccountHomeBay: async () => ({
@@ -939,6 +947,70 @@ describe("funding switches: one at a time, applied only as requested, never stra
     ).toBe("account-postpaid");
   });
 
+  const markDeleting = (id: string) =>
+    getPool().query(
+      `UPDATE compute_volumes SET desired_state='deleted',
+         metadata=jsonb_set(metadata,'{delete_requested_by}','"human"') WHERE id=$1`,
+      [id],
+    );
+
+  it("a volume marked for deletion while it is being made ready (not a funding switch): no purchase is opened, or even created", async () => {
+    const { id } = await volume("account-prepaid");
+    await getPool().query(
+      "UPDATE compute_volumes SET ready_at=NULL, state='requested' WHERE id=$1",
+      [id],
+    );
+    // (the provider's create returns while the owner deletes the volume)
+    (ensureProviderComputeVolume as jest.Mock).mockImplementationOnce(
+      async () => {
+        await markDeleting(id);
+        return { size_gb: 10, users: [] };
+      },
+    );
+    await getPool().query(
+      `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,created_at,updated_at)
+       VALUES ($1,'volume',$2,'provision_volume',$3,'{}','queued',0,NOW(),NOW())`,
+      [randomUUID(), id, `provision:${id}`],
+    );
+    await runQueued(id, 1).catch(() => {});
+    expect(await purchases(id)).toEqual([]);
+  });
+
+  it("a volume marked for deletion while its purchase is being opened: closed at once, nothing left open", async () => {
+    const { id } = await volume("account-prepaid");
+    const real = jest.requireActual("@cocalc/server/project-host/spend");
+    (
+      spend.reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mockImplementationOnce(async (...args: any[]) => {
+      await real.reconcileDedicatedHostPurchaseSessionForAccount(...args);
+      await markDeleting(id);
+    });
+    await reconcile(id, "account-prepaid");
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].cost).not.toBeNull();
+  });
+
+  it("a volume deleted an hour ago, found while its purchase was being opened: closed at its deletion, not now", async () => {
+    const { id } = await volume("account-prepaid");
+    const real = jest.requireActual("@cocalc/server/project-host/spend");
+    (
+      spend.reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mockImplementationOnce(async (...args: any[]) => {
+      await real.reconcileDedicatedHostPurchaseSessionForAccount(...args);
+      await getPool().query(
+        "UPDATE compute_volumes SET desired_state='deleted', deleted_at=NOW() - interval '1 hour' WHERE id=$1",
+        [id],
+      );
+    });
+    await reconcile(id, "account-prepaid");
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(1);
+    // (ready 4 h ago, deleted 1 h ago: 3 h at 0.36/h)
+    expect(rows[0].cost).toBeCloseTo(1.08, 2);
+    near(rows[0].end_ago, 3600);
+  });
+
   it("transition work for a target nobody requested (stale or superseded): skipped, nothing closed", async () => {
     const { id } = await volume("account-prepaid");
     await reconcile(id, "account-prepaid");
@@ -972,5 +1044,51 @@ describe("funding switches: one at a time, applied only as requested, never stra
       ).rows.map((r) => r.action);
     expect(await queued(live.id)).toEqual(["resize_volume"]);
     expect(await queued(deleting.id)).toEqual([]);
+  });
+});
+
+describe("the funding sweep's alert for a billing change not yet applied", () => {
+  const alerted = (id: string) =>
+    (adminAlert as jest.Mock).mock.calls.some(
+      ([a]: any[]) =>
+        `${a?.subject}`.includes("billing change") && `${a?.body}`.includes(id),
+    );
+  const setBilling = (id: string, patch: string) =>
+    getPool().query(`UPDATE compute_volumes SET ${patch} WHERE id=$1`, [id]);
+
+  it("a request just made on a volume last billed hours ago: no alert", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    await setBilling(id, "billing_updated_at=NOW() - interval '4 hours'");
+    await request(id, owner, "account-postpaid");
+    (adminAlert as jest.Mock).mockClear();
+    await enforceComputeVolumeFunding();
+    expect(alerted(id)).toBe(false);
+  });
+
+  it("a request pending for two hours, its billing updated just now: alerted (measured from the request)", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    await request(id, owner, "account-postpaid");
+    await setBilling(
+      id,
+      `billing_updated_at=NOW(), metadata=jsonb_set(metadata,'{billing,pending_since}',to_jsonb((NOW() - interval '2 hours')::timestamptz))`,
+    );
+    (adminAlert as jest.Mock).mockClear();
+    await enforceComputeVolumeFunding();
+    expect(alerted(id)).toBe(true);
+  });
+
+  it("an old request with no stamp (marked before there was one): alerted from its billing's last update", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    await request(id, owner, "account-postpaid");
+    await setBilling(
+      id,
+      `billing_updated_at=NOW() - interval '2 hours', metadata=metadata #- '{billing,pending_since}'`,
+    );
+    (adminAlert as jest.Mock).mockClear();
+    await enforceComputeVolumeFunding();
+    expect(alerted(id)).toBe(true);
   });
 });

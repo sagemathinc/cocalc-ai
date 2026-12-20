@@ -263,8 +263,11 @@ export async function updateComputeVolume(
            ELSE '{}'::jsonb END`,
     )
     .join(" || ");
+  // (stripped from the incoming metadata whenever it has billing, even if
+  //  the row has none of them yet: only their writers set them)
   const terms = (i: number) =>
     `CASE WHEN COALESCE(metadata->'billing','{}'::jsonb) ?| array[${termKeys.map((k) => `'${k}'`).join(",")}]
+              OR COALESCE($${i}::jsonb,'{}'::jsonb) ? 'billing'
        THEN jsonb_set(COALESCE($${i}::jsonb,'{}'::jsonb),'{billing}',
          (COALESCE($${i}::jsonb->'billing','{}'::jsonb) ${termKeys.map((k) => `- '${k}'`).join(" ")})
          || ${storedTerms},
@@ -350,7 +353,8 @@ export async function clearComputeVolumePendingFundingMode(
   const lease = computeWorkLeaseSql(3);
   await pool().query(
     `${lease.cte} UPDATE compute_volumes
-        SET metadata=jsonb_set(metadata,'{billing,pending_funding_mode}','null'::jsonb),
+        SET metadata=jsonb_set(jsonb_set(metadata,'{billing,pending_funding_mode}','null'::jsonb),
+              '{billing,pending_since}','null'::jsonb),
             updated_at=NOW()
       WHERE id=$1 AND metadata#>>'{billing,pending_funding_mode}' = $2${lease.clause}`,
     [id, target, ...lease.values],
@@ -367,7 +371,8 @@ export async function healComputeVolumeEqualModePending(
   const lease = computeWorkLeaseSql(2);
   await pool().query(
     `${lease.cte} UPDATE compute_volumes
-        SET metadata=jsonb_set(metadata,'{billing,pending_funding_mode}','null'::jsonb),
+        SET metadata=jsonb_set(jsonb_set(metadata,'{billing,pending_funding_mode}','null'::jsonb),
+              '{billing,pending_since}','null'::jsonb),
             updated_at=NOW()
       WHERE id=$1 AND metadata#>>'{billing,pending_funding_mode}' = funding_mode${lease.clause}`,
     [id, ...lease.values],
@@ -413,6 +418,7 @@ export async function recordComputeVolumeFundingSwitch(
                 COALESCE(v.metadata->'billing','{}'::jsonb) || jsonb_build_object(
                   'funding_mode',$2::text,
                   'pending_funding_mode',NULL,
+                  'pending_since',NULL,
                   'funding_since',to_jsonb($3::timestamptz)))
               ELSE v.metadata END,
             updated_at=CASE WHEN old.applies THEN NOW() ELSE v.updated_at END
@@ -462,7 +468,8 @@ export async function beginComputeVolumeFundingTransition(
            'billing',
            COALESCE(metadata->'billing','{}'::jsonb)
              || CASE WHEN funding_mode = $2
-                  THEN jsonb_build_object('pending_funding_mode', NULL)
+                  THEN jsonb_build_object('pending_funding_mode', NULL,
+                                          'pending_since', NULL)
                   ELSE jsonb_build_object(
                     'pending_funding_mode', $2::text,
                     'pending_since', COALESCE(
