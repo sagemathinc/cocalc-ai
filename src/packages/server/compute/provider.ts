@@ -12,6 +12,7 @@ import {
   recordComputeVolumeProviderSeen,
 } from "./volume-db";
 import { ProviderSightingUnrecordedError } from "./retryable-error";
+import { keepVolumeSighting } from "./provider-sighting";
 import type { ProviderVolumeSeenHook } from "./providers/types";
 import type { HostRuntime, HostSpec, RemoteInstance } from "@cocalc/cloud";
 import { execFile } from "node:child_process";
@@ -1491,8 +1492,9 @@ function providerVolumeSeenRecorder(
       ...(seen.name ? { name: `${seen.name}` } : {}),
       at: new Date().toISOString(),
     };
+    let recorded: boolean;
     try {
-      await recordComputeVolumeProviderSeen(volume.id, sighting);
+      recorded = await recordComputeVolumeProviderSeen(volume.id, sighting);
     } catch (err) {
       // (carried by the retry until it is recorded)
       throw new ProviderSightingUnrecordedError(
@@ -1501,6 +1503,10 @@ function providerVolumeSeenRecorder(
         volume.id,
       );
     }
+    // (not written although the volume is unresolved, e.g. this work's lease
+    //  was lost: handed to the volume's own carrier)
+    if (!recorded)
+      await keepVolumeSighting(volume.id, sighting, { recordFirst: false });
   };
 }
 

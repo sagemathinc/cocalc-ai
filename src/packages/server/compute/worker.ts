@@ -33,6 +33,7 @@ import { promisify } from "node:util";
 import getLogger from "@cocalc/backend/logger";
 import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
 import adminAlert from "@cocalc/server/messages/admin-alert";
+import { keepVolumeSighting } from "./provider-sighting";
 import { nextCalendarMonthStartAfter } from "@cocalc/server/purchases/billing-period";
 import type { HostRuntime, RemoteInstance } from "@cocalc/cloud";
 import {
@@ -50,7 +51,6 @@ import {
   enqueueComputeReconciliation,
   enqueueComputeEmergencyStops,
   enqueueComputeWork,
-  insertProviderSightingWork,
   RECORD_PROVIDER_SIGHTING_ACTION,
   requeueComputeWorkWithPayload,
   BILLING_STOP_KEY,
@@ -1222,45 +1222,6 @@ async function enforceCourseVmLiveEgress() {
       () => observeNext(),
     ),
   );
-}
-
-/** A sighting kept outside any work item (the inventory): recorded on the
- * volume, or else carried by work that always gets written (never dropped as
- * a duplicate) and that a settlement waits for. Never throws, so the pass
- * goes on; if nothing durable could be written, an operator is alerted. */
-async function keepVolumeSighting(
-  volumeId: string,
-  sighting: { state: string; id?: string; name?: string; at: string },
-  // (false: its record already failed; only the carrier is written)
-  { recordFirst = true }: { recordFirst?: boolean } = {},
-) {
-  if (recordFirst) {
-    try {
-      await recordComputeVolumeProviderSeen(volumeId, sighting);
-      return;
-    } catch (err) {
-      logger.warn("couldn't record a provider sighting; carried by work", {
-        volume_id: volumeId,
-        err: `${err}`,
-      });
-    }
-  }
-  let written = false;
-  let failure: unknown;
-  try {
-    written = await insertProviderSightingWork(volumeId, {
-      [PROVIDER_SEEN_UNRECORDED_KEY]: sighting,
-    });
-  } catch (err) {
-    failure = err;
-  }
-  if (!written) {
-    void adminAlert({
-      subject: `A provider's sighting of compute volume ${volumeId} couldn't be kept`,
-      body: `The provider lists the disk of volume ${volumeId}, which never became ready, but neither recording that nor writing work that carries it worked${failure ? `: ${failure}` : ""}. Don't settle this volume as never created; check the database.`,
-      dedupMinutes: 60,
-    });
-  }
 }
 
 export async function reconcileComputeProviderInventory() {
@@ -5239,6 +5200,9 @@ const STOP_CLEANUP_FIRST = new Set([
 ]);
 
 export async function handleComputeWork(row: ComputeWorkRow) {
+  // (work that only carries a sighting: recorded first, from its payload;
+  //  nothing else is done, whatever the volume's funding or state)
+  if (row.action === RECORD_PROVIDER_SIGHTING_ACTION) return;
   if (row.resource_kind === "volume") {
     let volume = await getComputeVolumeById(row.resource_id);
     if (!isComputeVolumeV2(volume)) return;
@@ -5277,9 +5241,6 @@ export async function handleComputeWork(row: ComputeWorkRow) {
       }
     }
     switch (row.action) {
-      case RECORD_PROVIDER_SIGHTING_ACTION:
-        // (its sighting was recorded first, from its payload)
-        return;
       case "provision_volume":
         return await provisionVolume(volume);
       case "resize_volume":
@@ -5452,7 +5413,12 @@ export async function processComputeWorkWithLease(
         : undefined;
     if (carried) {
       try {
-        await recordComputeVolumeProviderSeen(row.resource_id, carried);
+        // (not written, e.g. this lease was lost: still carried, by the
+        //  volume's own carrier)
+        if (!(await recordComputeVolumeProviderSeen(row.resource_id, carried)))
+          await keepVolumeSighting(row.resource_id, carried, {
+            recordFirst: false,
+          });
       } catch (recordErr) {
         throw new ProviderSightingUnrecordedError(
           `a carried provider sighting couldn't be recorded yet (retried): ${recordErr}`,
@@ -5531,10 +5497,13 @@ export async function processComputeWorkWithLease(
             : undefined;
       if (observed) {
         try {
-          await recordComputeVolumeProviderSeen(row.resource_id, {
-            ...observed,
-            at: new Date().toISOString(),
-          });
+          const sighting = { ...observed, at: new Date().toISOString() };
+          if (
+            !(await recordComputeVolumeProviderSeen(row.resource_id, sighting))
+          )
+            await keepVolumeSighting(row.resource_id, sighting, {
+              recordFirst: false,
+            });
         } catch (recordErr) {
           // (never final on an unrecorded report: retried with the sighting
           //  carried, the volume left as it is, so it can't become
@@ -5666,10 +5635,11 @@ export async function processComputeWorkWithLease(
         return false;
       });
       if (!requeued) {
-        void adminAlert({
-          subject: `A provider's sighting of compute volume ${row.resource_id} may be unrecorded`,
-          body: `Work ${row.id} couldn't record a provider's sighting of volume ${row.resource_id} (${error}) nor requeue itself carrying it. Don't settle this volume as never created until it is resolved; check the database.`,
-          dedupMinutes: 60,
+        // (the lease was lost, or the requeue failed: the sighting goes to
+        //  the volume's own carrier, which doesn't depend on this lease; that
+        //  alerts an operator if it can't be written either)
+        await keepVolumeSighting(row.resource_id, err.seen, {
+          recordFirst: false,
         });
         return;
       }

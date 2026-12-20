@@ -20,6 +20,13 @@ Table({
           "(resource_id) WHERE action='stop' AND state IN ('queued','in_progress') AND (idempotency_key LIKE 'lease-expired-stop:%' OR idempotency_key LIKE 'lease-expired-stop-retry:%')",
         unique: true,
       },
+      {
+        // one carrier per volume of a provider sighting not yet recorded
+        // (upsertProviderSightingWork in server/compute/db.ts)
+        name: "compute_resource_work_one_sighting_carrier",
+        query: "(resource_id) WHERE action='record_provider_sighting'",
+        unique: true,
+      },
     ],
   },
   fields: {

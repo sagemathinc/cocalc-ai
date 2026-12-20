@@ -537,23 +537,102 @@ describe("every positive sighting is kept before any further step", () => {
     expect((await volumeDb.getComputeVolumeById(id))!.ready_at).toBeTruthy();
   });
 
-  it("the record fails and the requeue fails too: the claimed work stays, so nothing can settle", async () => {
+  const carriers = async (id: string) =>
+    (
+      await getPool().query(
+        "SELECT state, payload FROM compute_resource_work WHERE resource_id=$1 AND action='record_provider_sighting'",
+        [id],
+      )
+    ).rows;
+
+  it.each([
+    ["misses (the lease was lost)", () => Promise.resolve(false)],
+    ["throws", () => Promise.reject(new Error("the requeue was rejected"))],
+  ])(
+    "the record fails and the requeue %s: the volume's own carrier keeps the sighting",
+    async (_what, requeue) => {
+      const { id, name } = await row();
+      disk(name, { status: "error" });
+      jest
+        .spyOn(volumeDb, "recordComputeVolumeProviderSeen")
+        .mockRejectedValue(new Error("the report write was rejected"));
+      jest
+        .spyOn(computeDb, "requeueComputeWorkWithPayload")
+        .mockImplementation(requeue as any);
+      await work(id, "provision_volume").catch(() => {});
+      jest.restoreAllMocks();
+      expect(await carriers(id)).toHaveLength(1);
+      expect(
+        (await carriers(id))[0].payload.provider_seen_unrecorded,
+      ).toMatchObject({ state: "error" });
+      // (the claimed row taken over with its old, empty payload, the disk
+      //  renamed away, a new create lost: still refused)
+      renameAway();
+      mockFail.createVolume = new Error("socket hang up");
+      await runQueued(id);
+      expect(await seen(id)).toMatchObject({ state: "error" });
+      await expectSettlementBlockedByTheReport(id);
+    },
+  );
+
+  it("the record doesn't apply (the lease changed before it): handed to the volume's own carrier", async () => {
     const { id, name } = await row();
-    disk(name, { status: "error" });
+    disk(name, { status: "available" });
+    jest
+      .spyOn(volumeDb, "recordComputeVolumeProviderSeen")
+      .mockResolvedValueOnce(false);
+    await work(id, "provision_volume").catch(() => {});
+    jest.restoreAllMocks();
+    expect(await carriers(id)).toHaveLength(1);
+  });
+
+  it("repeated inventory passes whose record keeps failing: one carrier per volume", async () => {
+    const { id, name } = await row({ state: "failed" });
+    disk(name);
     jest
       .spyOn(volumeDb, "recordComputeVolumeProviderSeen")
       .mockRejectedValue(new Error("the report write was rejected"));
-    jest
-      .spyOn(computeDb, "requeueComputeWorkWithPayload")
-      .mockRejectedValue(new Error("the requeue was rejected"));
-    await work(id, "provision_volume").catch(() => {});
+    for (let pass = 0; pass < 3; pass++)
+      await reconcileComputeProviderInventory().catch(() => {});
     jest.restoreAllMocks();
-    const { rows } = await getPool().query(
-      "SELECT state FROM compute_resource_work WHERE resource_id=$1",
+    expect(await carriers(id)).toHaveLength(1);
+  });
+
+  it("a carrier replayed for a course volume being deleted: recorded, and nothing else is done", async () => {
+    const { id, name } = await row({
+      state: "failed",
+      desired_state: "deleted",
+    });
+    // (course funding: its work would otherwise start with the deletion)
+    await getPool().query(
+      `UPDATE compute_volumes SET metadata=jsonb_set(jsonb_set(metadata,'{billing,course_funding}','{"funding_epoch":"e1"}'::jsonb),'{delete_requested_by}','"human"') WHERE id=$1`,
       [id],
     );
-    expect(rows.map((r) => r.state)).toEqual(["in_progress"]);
-    expect((await volumeDb.getComputeVolumeById(id))!.state).not.toBe("failed");
+    await getPool().query(
+      `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,created_at,updated_at)
+       VALUES ($1,'volume',$2,'record_provider_sighting',$3,$4,'queued',0,NOW(),NOW())`,
+      [
+        randomUUID(),
+        id,
+        `sighting:${id}`,
+        JSON.stringify({
+          provider_seen_unrecorded: {
+            state: "error",
+            name,
+            at: new Date().toISOString(),
+          },
+        }),
+      ],
+    );
+    mockHttp.get.mockClear();
+    await runQueued(id);
+    expect(await seen(id)).toMatchObject({ state: "error" });
+    expect(mockHttp.get).not.toHaveBeenCalled();
+    // (the carrier is done; the volume's lifecycle wasn't touched)
+    expect(await carriers(id)).toMatchObject([{ state: "done" }]);
+    const after = (await volumeDb.getComputeVolumeById(id))!;
+    expect(after.deleted_at).toBeFalsy();
+    expect(after.error).toBeNull();
   });
 
   it("the record fails while the same action is already queued: the work requeues itself carrying the sighting", async () => {

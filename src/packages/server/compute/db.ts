@@ -1124,11 +1124,13 @@ export async function requeueComputeWorkWithPayload(opts: {
  * (carried in its payload; recorded first, as for any volume work). */
 export const RECORD_PROVIDER_SIGHTING_ACTION = "record_provider_sighting";
 
-/** Work carrying a provider's sighting that couldn't be recorded: always
- * inserted (never dropped as a duplicate of other work), so the sighting is
- * kept durably; a settlement refuses while any work row carries one. True
- * if the row was written. */
-export async function insertProviderSightingWork(
+/** The volume's one sighting carrier: a work row (action
+ * RECORD_PROVIDER_SIGHTING_ACTION, unique per volume) carrying the latest
+ * sighting that couldn't be recorded. Written whatever other work exists
+ * (never dropped as a duplicate of it, never merged into it); queued again
+ * if it had already run. A settlement refuses while any work row carries a
+ * sighting. True if the row was written. */
+export async function upsertProviderSightingWork(
   volume_id: string,
   payload: Record<string, any>,
 ): Promise<boolean> {
@@ -1137,10 +1139,22 @@ export async function insertProviderSightingWork(
     `INSERT INTO compute_resource_work (
        id, resource_kind, resource_id, action, idempotency_key, payload,
        state, attempt, created_at, updated_at
-     ) VALUES ($1,'volume',$2,$3,$4,$5,'queued',0,NOW(),NOW())`,
-    [id, volume_id, RECORD_PROVIDER_SIGHTING_ACTION, `sighting:${id}`, payload],
+     ) VALUES ($1,'volume',$2,$3,$4,$5,'queued',0,NOW(),NOW())
+     ON CONFLICT (resource_id) WHERE action='${RECORD_PROVIDER_SIGHTING_ACTION}'
+     DO UPDATE SET
+       payload=compute_resource_work.payload || EXCLUDED.payload,
+       state=CASE WHEN compute_resource_work.state IN ('done','failed')
+                  THEN 'queued' ELSE compute_resource_work.state END,
+       not_before=NULL, updated_at=NOW()`,
+    [
+      id,
+      volume_id,
+      RECORD_PROVIDER_SIGHTING_ACTION,
+      `sighting:${volume_id}`,
+      payload,
+    ],
   );
-  return result.rowCount === 1;
+  return (result.rowCount ?? 0) > 0;
 }
 
 export async function finishComputeWork(opts: {
