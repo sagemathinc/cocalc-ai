@@ -3,23 +3,155 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// A deferred create must not move its own window: the attempt is recorded
-// only immediately before a create is sent. Run through the generic ensure
-// and the real Hyperstack adapter (its client mocked), on a simulated clock:
-// an earlier create with no known outcome and no volume found defers until
-// its window ends, then creates exactly once.
+// A volume create's attempt is recorded only immediately before the create
+// request itself, so an ensure that sends nothing (it defers, adopts, or
+// finds the volume still pending) never moves the earlier attempt's window.
+// Run through the generic ensure, the real Hyperstack adapter, managed-vm
+// class, client and namespace check: only the HTTP API is fake (and the
+// database's write of the attempt, which stamps the row with the clock).
 
-const mockCreates: any[] = [];
-let mockVolumes: any[] = [];
+const mockStore: Record<string, any[]> = {
+  keypairs: [],
+  environments: [],
+  instances: [],
+  volumes: [],
+};
+// (replies for the next volume list reads, in order, instead of the store)
+const mockVolumeLists: any[][] = [];
+const mockPosts: string[] = [];
+let mockNextId = 1;
+const mockRows = new Map<string, string>();
 // the volume's row, as the database holds it
 let mockRow: any;
 
+const FIELD_OF: Record<string, string> = {
+  keypairs: "keypairs",
+  environments: "environments",
+  "virtual-machines": "instances",
+  volumes: "volumes",
+};
+function mockNotFound() {
+  return Object.assign(new Error("not found"), {
+    response: { status: 404, data: { status: false, message: "Not Found" } },
+  });
+}
+
+const mockHttp = {
+  get: jest.fn(async (url: string, opts?: any) => {
+    const path = url.replace(/^\/?core\//, "");
+    const byId = /^volumes\/(\d+)$/.exec(path);
+    if (byId) {
+      const found = mockStore.volumes.find((v) => v.id === Number(byId[1]));
+      if (!found) throw mockNotFound();
+      return { data: { status: true, volume: found } };
+    }
+    const field = FIELD_OF[path];
+    if (!field) throw new Error(`unexpected GET ${url}`);
+    const { page, pageSize, search } = opts?.params ?? {};
+    let all =
+      field === "volumes" && mockVolumeLists.length
+        ? mockVolumeLists.shift()!
+        : mockStore[field];
+    if (search)
+      all = all.filter((x) =>
+        `${x.name}`.toLowerCase().includes(`${search}`.toLowerCase()),
+      );
+    const size = pageSize ?? 10;
+    const from = ((page ?? 1) - 1) * size;
+    return {
+      data: {
+        status: true,
+        [field]: all.slice(from, from + size),
+        count: all.length,
+      },
+    };
+  }),
+  post: jest.fn(async (url: string, body: any) => {
+    const path = url.replace(/^\/?core\//, "");
+    mockPosts.push(path);
+    if (path === "keypairs") {
+      const key = {
+        id: mockNextId++,
+        name: body.name,
+        environment: { name: body.environment_name },
+        public_key: body.public_key,
+      };
+      mockStore.keypairs.push(key);
+      return { data: { status: true, keypair: key } };
+    }
+    if (path === "environments") {
+      mockStore.environments.push({
+        id: mockNextId++,
+        name: body.name,
+        region: body.region,
+      });
+      return { data: { status: true } };
+    }
+    if (path === "volumes") {
+      const volume = {
+        id: mockNextId++,
+        name: body.name,
+        size: body.size,
+        status: "available",
+        environment: { name: body.environment_name },
+        attachments: [],
+      };
+      mockStore.volumes.push(volume);
+      return { data: { status: true, volume } };
+    }
+    throw new Error(`unexpected POST ${url}`);
+  }),
+  put: jest.fn(async (url: string) => {
+    throw new Error(`unexpected PUT ${url}`);
+  }),
+  delete: jest.fn(async (url: string) => {
+    throw new Error(`unexpected DELETE ${url}`);
+  }),
+};
+jest.mock("axios", () => ({
+  __esModule: true,
+  default: { create: () => mockHttp },
+}));
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({ compute_vm_hyperstack_enabled: true }),
+  getServerSettings: async () => ({
+    compute_vm_hyperstack_enabled: true,
+    compute_vm_hyperstack_namespace: "abcdef",
+  }),
+}));
+jest.mock("@cocalc/server/bay-config", () => ({
+  getConfiguredBayId: () => "bay-0",
+}));
+jest.mock("@cocalc/database/pool", () => ({
+  __esModule: true,
+  default: () => ({
+    query: async (sql: string, params: any[]) => {
+      if (sql.startsWith("SELECT")) {
+        const value = mockRows.get(params[0]);
+        return { rows: value == null ? [] : [{ value }] };
+      }
+      if (sql.startsWith("INSERT")) {
+        if (mockRows.has(params[0])) return { rowCount: 0 };
+        mockRows.set(params[0], params[1]);
+        return { rowCount: 1 };
+      }
+      throw new Error(`unexpected query ${sql}`);
+    },
+  }),
+}));
+jest.mock("./providers/hyperstack-catalog", () => ({
+  ...jest.requireActual("./providers/hyperstack-catalog"),
+  getHyperstackComputeSettings: async () => ({
+    apiKey: "synthetic-key",
+    enabled: true,
+  }),
+}));
+jest.mock("./config", () => ({
+  ...jest.requireActual("./config"),
+  getComputeVmConfig: async () => ({ environment: "production" }),
 }));
 jest.mock("./volume-db", () => ({
   ...jest.requireActual("./volume-db"),
-  // (what the database write does: stamps the attempt with the current time)
+  // (what the database write does: stamps the attempt with the clock)
   recordComputeVolumeCreateAttempt: async () => {
     mockRow = {
       ...mockRow,
@@ -34,51 +166,14 @@ jest.mock("./volume-db", () => ({
     return true;
   },
 }));
-jest.mock("@cocalc/cloud", () => {
-  const actual = jest.requireActual("@cocalc/cloud");
-  class HyperstackManagedVmCloud {
-    async createVolume(opts: any) {
-      mockCreates.push(opts);
-      return {
-        id: 99,
-        name: opts.name,
-        size: opts.size_gb,
-        status: "available",
-        environment: { name: "cocalc-hs-abcdef-canada-1" },
-        attachments: [],
-      };
-    }
-  }
-  return { ...actual, HyperstackManagedVmCloud };
-});
-jest.mock("@cocalc/cloud/hyperstack/client", () => ({
-  searchVolumes: async () => mockVolumes,
-  getVolume: async () => {
-    throw Object.assign(new Error("not found"), { status: 404 });
-  },
-  getVirtualMachines: async () => [],
-}));
-jest.mock("./config", () => ({
-  ...jest.requireActual("./config"),
-  getComputeVmConfig: async () => ({ environment: "production" }),
-}));
-jest.mock("./providers/hyperstack-namespace", () => ({
-  ...jest.requireActual("./providers/hyperstack-namespace"),
-  requireHyperstackNamespace: async () => ({
-    namespace: "abcdef",
-    prefix: "cocalc-hs-abcdef",
-  }),
-}));
-jest.mock("./providers/hyperstack-catalog", () => ({
-  ...jest.requireActual("./providers/hyperstack-catalog"),
-  getHyperstackComputeSettings: async () => ({ apiKey: "k", enabled: true }),
-}));
 
 import { ensureProviderComputeVolume } from "./provider";
 import {
   RetryableComputeWorkError,
   UNKNOWN_CREATE_OUTCOME_STATE,
 } from "./retryable-error";
+import { setHyperstackConfig } from "@cocalc/cloud/hyperstack/config";
+import { requireHyperstackNamespace } from "./providers/hyperstack-namespace";
 
 const MINUTE = 60_000;
 const start = Date.parse("2026-12-20T00:00:00Z");
@@ -86,11 +181,26 @@ let clock = start;
 const at = (minutes: number) => {
   clock = start + minutes * MINUTE;
 };
+const savedIdentity = process.env.COCALC_HYPERSTACK_SITE_IDENTITY;
+afterAll(() => {
+  if (savedIdentity == null) delete process.env.COCALC_HYPERSTACK_SITE_IDENTITY;
+  else process.env.COCALC_HYPERSTACK_SITE_IDENTITY = savedIdentity;
+});
 
-beforeEach(() => {
+const ENVIRONMENT = "cocalc-hs-abcdef-canada-1";
+
+beforeEach(async () => {
+  for (const field of Object.keys(mockStore)) mockStore[field] = [];
+  mockVolumeLists.length = 0;
+  mockRows.clear();
+  mockNextId = 1;
+  process.env.COCALC_HYPERSTACK_SITE_IDENTITY = "site-prod";
+  // (this hub's namespace, bound as its first ordinary use does)
+  setHyperstackConfig({ apiKey: "synthetic-key" });
+  await requireHyperstackNamespace();
+  mockPosts.length = 0;
+  clock = start;
   jest.spyOn(Date, "now").mockImplementation(() => clock);
-  mockCreates.length = 0;
-  mockVolumes = [];
   mockRow = {
     id: "vol-1",
     provider: "hyperstack",
@@ -108,13 +218,34 @@ afterEach(() => jest.restoreAllMocks());
 const ensure = async () =>
   await ensureProviderComputeVolume({ ...mockRow }).catch((err) => err);
 const attemptAt = () => mockRow.metadata.provider_create_attempt?.at;
+const creates = () => mockPosts.filter((p) => p === "volumes").length;
 
-it("control: a fresh volume with no earlier attempt creates on its first ensure", async () => {
+it("control: a fresh volume with no earlier attempt creates on its first ensure, the attempt recorded", async () => {
   at(0);
   const result = await ensure();
   expect(result).not.toBeInstanceOf(Error);
-  expect(mockCreates).toHaveLength(1);
+  expect(creates()).toBe(1);
   expect(attemptAt()).toBe(new Date(start).toISOString());
+});
+
+it("the cloud layer's own lookup finds the volume still creating: nothing sent, no attempt recorded", async () => {
+  at(0);
+  mockStore.volumes.push({
+    id: 500,
+    name: "cocalc-vol-d",
+    size: 50,
+    status: "creating",
+    environment: { name: ENVIRONMENT },
+    attachments: [],
+  });
+  // (the adapter's lookup sees nothing yet; the cloud layer's, just after,
+  //  sees the volume, and its read by id says creating)
+  mockVolumeLists.push([]);
+  const err = await ensure();
+  expect(err).toBeInstanceOf(RetryableComputeWorkError);
+  expect(err.pending).toMatchObject({ state: "creating", op: "create" });
+  expect(creates()).toBe(0);
+  expect(attemptAt()).toBeUndefined();
 });
 
 describe("an earlier create at minute 0 with no known outcome, and no volume found", () => {
@@ -139,7 +270,7 @@ describe("an earlier create at minute 0 with no known outcome, and no volume fou
       expect(err.retryAt.valueOf()).toBe(start + 10 * MINUTE);
       expect(attemptAt()).toBe(new Date(start).toISOString());
     }
-    expect(mockCreates).toEqual([]);
+    expect(creates()).toBe(0);
   });
 
   it("deferred at minute 2, then a retry after the window creates exactly once", async () => {
@@ -148,7 +279,7 @@ describe("an earlier create at minute 0 with no known outcome, and no volume fou
     at(10);
     const result = await ensure();
     expect(result).not.toBeInstanceOf(Error);
-    expect(mockCreates).toHaveLength(1);
+    expect(creates()).toBe(1);
     // (the new create's own attempt, recorded as it was sent)
     expect(attemptAt()).toBe(new Date(start + 10 * MINUTE).toISOString());
   });

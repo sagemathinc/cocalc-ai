@@ -474,11 +474,14 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
             },
           );
         }
-        await beforeCreate();
+        // (the attempt is recorded inside, immediately before the create
+        //  request: after the cloud layer's own lookup, which can still adopt
+        //  or find it pending, and the environment's setup)
         return hyperstackVolumeObservation(
           await hyperstackCloud.createVolume(
             { name: spec.name, size_gb: spec.size_gb, region: volume.region },
             creds,
+            { beforeCreate },
           ),
         );
       }),
@@ -502,6 +505,8 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
       }
       const { apiKey } = await getHyperstackComputeSettings();
       if (!apiKey) throw new Error("the Hyperstack API key is not configured");
+      // (the process-wide client key: the same site key the normal path,
+      //  context(), sets; no other key is ever set here)
       setHyperstackConfig({ apiKey });
       await requireHyperstackNamespace({ existingOnly: true });
       // (every volume, unfiltered: the provider's own search isn't relied on

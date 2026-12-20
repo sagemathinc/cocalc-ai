@@ -5449,13 +5449,15 @@ export async function processComputeWorkWithLease(
         retrying = false;
         // (a volume the provider reported but never made ready: its reserved
         //  funds stay held until the provider's volume is resolved there)
-        // (a create deferred for an unknown earlier outcome: the provider
-        //  reported nothing, so that isn't claimed)
+        // (a create deferred for an unknown earlier outcome, with no earlier
+        //  report from the provider kept: that isn't claimed)
+        const storedState = (volume?.metadata as any)?.[PROVIDER_PENDING_KEY]
+          ?.state;
+        const reported =
+          err.pending.state !== UNKNOWN_CREATE_OUTCOME_STATE ||
+          (!!storedState && storedState !== UNKNOWN_CREATE_OUTCOME_STATE);
         const release =
-          volume &&
-          op === "create" &&
-          !volume.ready_at &&
-          err.pending.state !== UNKNOWN_CREATE_OUTCOME_STATE
+          volume && op === "create" && !volume.ready_at && reported
             ? ". The provider reports a volume for it, so any funds reserved for it stay held until that volume is resolved at the provider (it becomes available and is adopted, or it is deleted there)"
             : "";
         error = `${next.message}: ${error}${release}`.slice(0, 4000);

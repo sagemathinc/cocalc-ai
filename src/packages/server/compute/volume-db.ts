@@ -398,13 +398,25 @@ export async function setComputeVolumeProviderPending(
 ): Promise<boolean> {
   // (fenced by the current work lease, like updateComputeVolume: a stale
   //  attempt writes nothing)
-  const lease = computeWorkLeaseSql(3);
+  // An unknown create outcome never replaces a state the provider reported
+  // (e.g. "creating"), checked on the stored row: that report is kept as it
+  // is, with its own start (so its deadline), and only last_seen moves. Only
+  // an unknown record is ever dropped when the next create is sent (see
+  // recordComputeVolumeCreateAttempt), so a provider's report stays until
+  // the volume is ready.
+  const lease = computeWorkLeaseSql(4);
   const { rowCount } = await pool().query(
     `${lease.cte} UPDATE compute_volumes
-        SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{provider_pending}',$2::jsonb,true),
+        SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{${PROVIDER_PENDING_KEY}}',
+              CASE WHEN $2::jsonb->>'state' = $3
+                    AND COALESCE(metadata#>>'{${PROVIDER_PENDING_KEY},state}','') NOT IN ('', $3)
+                THEN (metadata->'${PROVIDER_PENDING_KEY}')
+                     || jsonb_build_object('last_seen', $2::jsonb->'last_seen')
+                ELSE $2::jsonb END,
+              true),
             updated_at=NOW()
       WHERE id=$1 AND deleted_at IS NULL${opts.onlyIfNotReady ? " AND ready_at IS NULL" : ""}${lease.clause}`,
-    [id, JSON.stringify(marker), ...lease.values],
+    [id, JSON.stringify(marker), UNKNOWN_CREATE_OUTCOME_STATE, ...lease.values],
   );
   return (rowCount ?? 0) > 0;
 }
@@ -456,6 +468,7 @@ export async function recordComputeVolumeCreateAttempt(
     `${lease.cte} UPDATE compute_volumes
         SET metadata=jsonb_set(
               CASE WHEN metadata#>>'{${PROVIDER_PENDING_KEY},state}'=$2
+                 AND metadata#>>'{${PROVIDER_PENDING_KEY},op}'='create'
                 THEN metadata - '${PROVIDER_PENDING_KEY}'
                 ELSE COALESCE(metadata,'{}'::jsonb) END,
               '{provider_create_attempt}',

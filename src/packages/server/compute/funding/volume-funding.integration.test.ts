@@ -1112,6 +1112,106 @@ describe("a volume the provider reports as still settling (pending, not failed)"
       ).toISOString(),
     );
   });
+
+  describe("a provider's report survives unknown-outcome deferrals and later creates", () => {
+    const unknown = () =>
+      new RetryableComputeWorkError(
+        "an earlier create has no known outcome yet",
+        new Date(Date.now() + 30_000),
+        null,
+        {
+          state: UNKNOWN_CREATE_OUTCOME_STATE,
+          deadline_ms: HOUR,
+          op: "create",
+        },
+      );
+    // (a create sent: its attempt recorded as the real hook does, then lost)
+    const lostCreate = async (v: any) => {
+      expect(await recordComputeVolumeCreateAttempt(v.id)).toBe(true);
+      throw new Error("connection reset after the create was sent");
+    };
+    const step = async (id: string, ensure: (v: any) => Promise<any>) => {
+      (ensureProviderComputeVolume as jest.Mock).mockImplementationOnce(ensure);
+      await processComputeWorkWithLease(await leased(id), "worker-1");
+      expect(ensureProviderComputeVolume).toHaveBeenCalled();
+      (ensureProviderComputeVolume as jest.Mock).mockClear();
+    };
+    const pending = async (id: string) =>
+      ((await getComputeVolumeById(id))!.metadata as any).provider_pending;
+    // (then: failed, the last attempt 31 min ago, nothing queued, evidence
+    //  checked now, and a clean, empty provider listing)
+    const settle = async (id: string) => {
+      await getPool().query(
+        `UPDATE compute_volumes SET state='failed', provider_disk_id=$2,
+           metadata=jsonb_set(metadata,'{provider_create_attempt}',
+             jsonb_build_object('op','create','at',$3::text),true)
+         WHERE id=$1`,
+        [
+          id,
+          `cocalc-vol-${id.slice(0, 8)}`,
+          new Date(Date.now() - 31 * 60_000).toISOString(),
+        ],
+      );
+      await getPool().query(
+        "DELETE FROM compute_resource_work WHERE resource_id=$1 AND state IN ('queued','in_progress')",
+        [id],
+      );
+      (providerComputeVolumeSettlementAbsent as jest.Mock).mockResolvedValue(
+        true,
+      );
+      const v = (await getComputeVolumeById(id))!;
+      return await settleNeverCreatedComputeVolume({
+        volume_id: id,
+        actor_account_id: randomUUID(),
+        evidence: {
+          provider: v.provider,
+          region: `${v.region ?? ""}`,
+          searched: `${v.provider_disk_id}`,
+          checked_at: new Date().toISOString(),
+        },
+      });
+    };
+
+    it("lost create, provider reports creating, unknown deferral, lost create again: the report stays, so it can't be settled", async () => {
+      const f = await fixture("gcp");
+      await step(f.id, lostCreate);
+      await step(f.id, async () => {
+        throw creating();
+      });
+      const reported = await pending(f.id);
+      expect(reported).toMatchObject({ state: "creating", op: "create" });
+      // (an unknown outcome doesn't replace the report, nor its start)
+      await step(f.id, async () => {
+        throw unknown();
+      });
+      expect(await pending(f.id)).toMatchObject({
+        state: "creating",
+        since: reported.since,
+      });
+      // (nor does sending the next create drop it)
+      await step(f.id, lostCreate);
+      expect(await pending(f.id)).toMatchObject({ state: "creating" });
+      await expect(settle(f.id)).rejects.toThrow(SettleNeverCreatedRefused);
+      expect((await getComputeVolumeById(f.id))!.deleted_at).toBeFalsy();
+    });
+
+    it("(control) with no report from the provider, the same sequence can be settled", async () => {
+      const f = await fixture("gcp");
+      await step(f.id, lostCreate);
+      await step(f.id, async () => {
+        throw unknown();
+      });
+      expect(await pending(f.id)).toMatchObject({
+        state: UNKNOWN_CREATE_OUTCOME_STATE,
+      });
+      // (the next create sent ends the unknown record)
+      await step(f.id, lostCreate);
+      expect(await pending(f.id)).toBeUndefined();
+      await expect(settle(f.id)).resolves.toMatchObject({
+        volume: { deleted_at: expect.anything() },
+      });
+    });
+  });
 });
 
 describe("other writers never disturb the pending record or the provider's", () => {
@@ -1947,13 +2047,24 @@ describe("a create's attempt record, written before the provider is asked", () =
   });
 
   it("ends a deferral's pending record (an earlier create with no known outcome), and only that", async () => {
-    const marker = (state: string) =>
+    const marker = (state: string, op = "create") =>
       JSON.stringify({
         state,
         since: new Date().toISOString(),
         last_seen: new Date().toISOString(),
-        op: "create",
+        op,
       });
+    // (the same state under another operation isn't a create's deferral)
+    const otherOp = await plain();
+    await getPool().query(
+      "UPDATE compute_volumes SET metadata=jsonb_build_object('provider_pending',$2::jsonb) WHERE id=$1",
+      [otherOp, marker(UNKNOWN_CREATE_OUTCOME_STATE, "delete")],
+    );
+    expect(await recordComputeVolumeCreateAttempt(otherOp)).toBe(true);
+    expect(
+      ((await getComputeVolumeById(otherOp))!.metadata as any).provider_pending
+        ?.op,
+    ).toBe("delete");
     const deferred = await plain();
     await getPool().query(
       "UPDATE compute_volumes SET metadata=jsonb_build_object('provider_pending',$2::jsonb) WHERE id=$1",

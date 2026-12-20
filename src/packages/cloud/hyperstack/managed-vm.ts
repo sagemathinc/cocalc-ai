@@ -851,6 +851,12 @@ export class HyperstackManagedVmCloud implements CloudProvider {
   async createVolume(
     opts: { name: string; size_gb: number; region: string },
     creds: HyperstackManagedVmCreds,
+    hooks: {
+      /** awaited immediately before the create request itself, after this
+       * method's own lookup (an existing volume is adopted, or a pending one
+       * throws) and the environment's setup: never when nothing is sent */
+      beforeCreate?: () => Promise<void>;
+    } = {},
   ): Promise<VolumeDetails> {
     useApiKey(creds);
     const environment_name = hyperstackManagedEnvironmentName(
@@ -860,6 +866,7 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     const existing = await adoptableVolume(opts, environment_name);
     if (existing) return existing;
     await ensureEnvironmentNamed(environment_name, opts.region);
+    await hooks.beforeCreate?.();
     try {
       return await createVolume({
         name: opts.name,

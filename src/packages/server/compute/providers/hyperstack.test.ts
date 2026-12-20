@@ -43,7 +43,9 @@ jest.mock("@cocalc/cloud", () => {
     async getVolume(id: number) {
       return mockVolumesById.get(id);
     }
-    async createVolume(opts: any) {
+    async createVolume(opts: any, _creds: any, hooks: any = {}) {
+      // (as the real class: the attempt recorded right before the request)
+      await hooks.beforeCreate?.();
       mockVolumeCreates.push(opts);
       return {
         id: 99,
