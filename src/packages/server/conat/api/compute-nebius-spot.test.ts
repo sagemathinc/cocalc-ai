@@ -115,11 +115,17 @@ jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
   routeComputeOwnerMutation: async () => undefined,
   requireComputeOwnerFreshAuth: async () => undefined,
 }));
+// (every provider's switch on; a test may turn one off)
+const mockSettings: Record<string, unknown> = {
+  compute_vm_gcp_enabled: true,
+  project_hosts_nebius_enabled: true,
+  compute_vm_hyperstack_enabled: true,
+  compute_vm_runpod_enabled: true,
+  project_hosts_nebius_surcharge_percent: 10,
+  nebius_spot_headroom_percent: 20,
+};
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({
-    project_hosts_nebius_surcharge_percent: 10,
-    nebius_spot_headroom_percent: 20,
-  }),
+  getServerSettings: async () => ({ ...mockSettings }),
 }));
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
@@ -174,8 +180,9 @@ jest.mock("@cocalc/server/compute/db", () => ({
   setComputeVmProvisionFailures: (...a: any[]) =>
     mockSetProvisionFailures(...a),
   appendComputeEvent: async () => undefined,
-  enqueueComputeWork: async () => undefined,
+  enqueueComputeWork: (...a: any[]) => mockEnqueueComputeWork(...a),
 }));
+const mockEnqueueComputeWork = jest.fn(async () => undefined);
 
 // a Nebius quota of ours: undefined leaves room, a string refuses
 let mockQuotaRefusal: string | undefined;
@@ -794,6 +801,25 @@ describe("a Nebius quota with no room", () => {
     expect(mockQuotaRefusalCalls).toEqual([]);
   });
 
+  it("refuses a start when the VM's provider is turned off, before any check", async () => {
+    mockQuotaRefusal = undefined;
+    ownedVm = stoppedVm();
+    mockSettings.project_hosts_nebius_enabled = false;
+    try {
+      await expect(
+        startVm({
+          account_id: ACCOUNT,
+          id_or_name: ownedVm.id,
+          idempotency_key: "start-off",
+        } as any),
+      ).rejects.toThrow("Nebius VMs are turned off on this site");
+      expect(mockQuotaRefusalCalls).toEqual([]);
+      expect(mockSetProvisionFailures).not.toHaveBeenCalled();
+    } finally {
+      mockSettings.project_hosts_nebius_enabled = true;
+    }
+  });
+
   it("(control) a start with room goes ahead", async () => {
     mockQuotaRefusal = undefined;
     ownedVm = stoppedVm();
@@ -1056,5 +1082,85 @@ describe("a cloud /home VM on Nebius", () => {
       idempotency_key: "start-plain",
     } as any);
     expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+});
+
+// A parser-valid synthetic Nebius config: fake strings only, never a secret.
+const SYNTHETIC_NEBIUS_CONFIG = JSON.stringify({
+  "eu-north1": {
+    nebius_credentials_json: JSON.stringify({
+      "subject-credentials": {
+        iss: "serviceaccount-fake",
+        kid: "publickey-fake",
+        "private-key": "FAKE PRIVATE KEY FOR TESTS",
+      },
+    }),
+    nebius_parent_id: "project-fake",
+    nebius_subnet_id: "subnet-fake",
+  },
+});
+
+describe("a provider switched off, with its credentials set", () => {
+  beforeEach(() => {
+    mockSettings.nebius_region_config_json = SYNTHETIC_NEBIUS_CONFIG;
+    insertComputeVm.mockClear();
+    updateComputeVm.mockClear();
+    mockEnqueueComputeWork.mockClear();
+    mockSetProvisionFailures.mockClear();
+    quote.mockClear();
+    mockQuotaRefusal = undefined;
+    mockQuotaRefusalCalls.length = 0;
+  });
+  afterEach(() => {
+    mockSettings.project_hosts_nebius_enabled = true;
+    delete mockSettings.nebius_region_config_json;
+  });
+
+  it("the synthetic credentials parse (so they are really set)", () => {
+    const { parseNebiusRegionConfig } = jest.requireActual(
+      "@cocalc/server/cloud/nebius-credentials",
+    );
+    expect(
+      Object.keys(parseNebiusRegionConfig(SYNTHETIC_NEBIUS_CONFIG)),
+    ).toEqual(["eu-north1"]);
+  });
+
+  const createOnStandard = () =>
+    createVm(createRequest({ pricing_model: "on_demand" }));
+  const start = () => {
+    ownedVm = stoppedVm();
+    return startVm({
+      account_id: ACCOUNT,
+      id_or_name: ownedVm.id,
+      idempotency_key: "start-switch",
+    } as any);
+  };
+
+  it("create VM: refused before any row; (control) switched on, it reaches the insert", async () => {
+    mockSettings.project_hosts_nebius_enabled = false;
+    await expect(createOnStandard()).rejects.toThrow(
+      "Nebius VMs are turned off on this site",
+    );
+    expect(insertComputeVm).not.toHaveBeenCalled();
+    expect(mockEnqueueComputeWork).not.toHaveBeenCalled();
+    expect(mockQuotaRefusalCalls).toEqual([]);
+    mockSettings.project_hosts_nebius_enabled = true;
+    await expect(createOnStandard()).rejects.toThrow(STOP);
+    expect(insertComputeVm).toHaveBeenCalledTimes(1);
+  });
+
+  it("start: refused before any check or write; (control) switched on, it goes ahead", async () => {
+    mockSettings.project_hosts_nebius_enabled = false;
+    await expect(start()).rejects.toThrow(
+      "Nebius VMs are turned off on this site",
+    );
+    expect(updateComputeVm).not.toHaveBeenCalled();
+    expect(mockSetProvisionFailures).not.toHaveBeenCalled();
+    expect(mockEnqueueComputeWork).not.toHaveBeenCalled();
+    expect(mockQuotaRefusalCalls).toEqual([]);
+    mockSettings.project_hosts_nebius_enabled = true;
+    await start();
+    expect(mockQuotaRefusalCalls).toHaveLength(1);
+    expect(mockSetProvisionFailures).toHaveBeenCalled();
   });
 });

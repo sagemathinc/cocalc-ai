@@ -3,6 +3,17 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+// (every provider's switch on; a test may turn one off)
+const mockSwitches: Record<string, unknown> = {
+  compute_vm_gcp_enabled: true,
+  project_hosts_nebius_enabled: true,
+  compute_vm_hyperstack_enabled: true,
+  compute_vm_runpod_enabled: true,
+};
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: async () => ({ ...mockSwitches }),
+}));
+
 import {
   nebiusSpotSpecMetadata,
   gcpInstanceIdForEgress,
@@ -23,6 +34,7 @@ import {
   specFor,
   stopDeletesKeptBootDisk,
 } from "./provider";
+import * as provider from "./provider";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
 
 describe("managedVmBootstrapScript", () => {
@@ -500,5 +512,52 @@ describe("a cloud /home VM on Nebius", () => {
     expect(script).toContain("RemoveIPC=no");
     expect(script).toContain("test -d /run/systemd/system");
     expect(managedVmBootstrapScript(nebiusVm({}))).not.toContain("RemoveIPC");
+  });
+});
+
+describe("the provider-layer backstop: nothing is created, started or repriced on a provider switched off", () => {
+  const vm: any = {
+    id: "11111111-1111-4111-8111-111111111111",
+    provider: "hyperstack",
+    region: "CANADA-1",
+    provider_instance_id: "123",
+    machine_type: "n3-RTX-A6000x1",
+    metadata: {},
+  };
+  const volume: any = {
+    id: "22222222-2222-4222-8222-222222222222",
+    provider: "hyperstack",
+    region: "CANADA-1",
+    provider_disk_id: "cocalc-vol-x",
+    desired_size_gb: 50,
+    owner_account_id: "33333333-3333-4333-8333-333333333333",
+    metadata: {},
+  };
+  beforeEach(() => (mockSwitches.compute_vm_hyperstack_enabled = false));
+  afterEach(() => (mockSwitches.compute_vm_hyperstack_enabled = true));
+
+  it.each([
+    ["create", () => provider.createProviderComputeVm(vm)],
+    ["start", () => provider.startProviderComputeVm(vm)],
+    ["set machine type", () => provider.setProviderComputeMachineType(vm)],
+    ["reprice", () => provider.setProviderComputePricing(vm, "on_demand")],
+    ["replace", () => provider.replaceProviderComputeInstance(vm)],
+    ["probe Spot", () => provider.probeProviderComputeSpot(vm)],
+    [
+      "reserve an address",
+      () => provider.ensureProviderComputePublicAddress(vm),
+    ],
+    ["create a volume", () => provider.ensureProviderComputeVolume(volume)],
+    ["resize a volume", () => provider.resizeProviderComputeVolume(volume)],
+  ])("%s refuses before any provider call", async (_what, call) => {
+    await expect(call()).rejects.toBeInstanceOf(
+      provider.ProviderTurnedOffError,
+    );
+  });
+
+  it("(control) a stop or delete is not gated (it only reduces what runs)", async () => {
+    // (it gets past the switch: whatever it fails on is not the switch)
+    const err = await provider.stopProviderComputeVm(vm).catch((e) => e);
+    expect(err).not.toBeInstanceOf(provider.ProviderTurnedOffError);
   });
 });

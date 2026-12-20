@@ -6,7 +6,10 @@
 import {
   effectiveVmCapabilities,
   getManagedComputeProviderCapabilities,
+  isComputeVmProviderEnabled,
+  isManagedComputeProviderId,
 } from "@cocalc/util/compute-vm-providers";
+import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import { nebiusSpotPriceStopMessage } from "@cocalc/util/nebius-spot-pricing";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -118,6 +121,7 @@ import {
   nebiusComputeInstanceReplacementReason,
   nebiusComputeSpotPriceStopCap,
   probeProviderComputeSpot,
+  isProviderTurnedOffError,
   releaseProviderComputePublicAddress,
   replaceProviderComputeInstance,
   resizeProviderComputeVolume,
@@ -1711,6 +1715,69 @@ export function runningVmWorkAlreadySatisfied(
   );
 }
 
+/** A previously ready VM whose managed SSH authorization was lost after a
+ * restart: the instance alone is replaced (disks and address kept) and
+ * provisioned again. Never on a provider switched off: then the readiness
+ * failure is shown and the instance is kept. */
+export async function repairLostSshAccess(current: ComputeVmRow, err: unknown) {
+  // (the repair deletes the instance and provisions a new one: never on a
+  //  provider switched off)
+  if (await providerSwitchedOff(current.provider)) {
+    return await keepRunningInstanceForProviderTurnedOff(current, err);
+  }
+  const message =
+    "Nebius VM lost its managed SSH authorization after restart; replacing only the instance while preserving its disks and address";
+  const repairing = (await updateComputeVm(current.id, {
+    state: "recovering",
+    error: message,
+  }))!;
+  await appendComputeEvent({
+    vm: repairing,
+    actor_kind: "worker",
+    action: "repair_ssh_access",
+    idempotency_key: `repair-ssh:${repairing.id}:${repairing.instance_generation}`,
+    old_state: current.state,
+    new_state: "recovering",
+    status: "started",
+    details: { provider: repairing.provider },
+  });
+  try {
+    await observeVmPhase(repairing, "provider_replace_lost_ssh", async () =>
+      replaceProviderComputeInstance(repairing),
+    );
+  } catch (replaceErr) {
+    // (switched off after the check above: the provider layer refused the
+    //  replacement before doing anything, so the instance is still there)
+    if (isProviderTurnedOffError(replaceErr)) {
+      return await keepRunningInstanceForProviderTurnedOff(current, err);
+    }
+    throw replaceErr;
+  }
+  await updateComputeInstance(repairing, {
+    deleted: true,
+    terminal_reason: "lost_managed_ssh_authorization",
+  });
+  return await provision(repairing);
+}
+
+/** A running instance that failed its readiness check, on a provider
+ * switched off: kept as it is, with its running intent. The readiness
+ * failure is shown on the VM; nothing is replaced, stopped or provisioned,
+ * and it isn't counted as a start failure (the work ends). A later reconcile
+ * checks readiness again, and repairs once the provider is back on. */
+async function keepRunningInstanceForProviderTurnedOff(
+  current: ComputeVmRow,
+  err: unknown,
+): Promise<void> {
+  const error = `${err instanceof Error ? err.message : err} (the instance is kept: its provider is turned off on this site, so it isn't replaced)`;
+  logger.warn("readiness failed on a provider switched off: instance kept", {
+    vm_id: current.id,
+    provider: current.provider,
+    err: `${err}`,
+  });
+  await updateComputeVm(current.id, { state: current.state, error });
+}
+
 export function vmReadinessIntentIsRunning(
   vm: Pick<ComputeVmRow, "desired_state"> | undefined,
 ): boolean {
@@ -2520,30 +2587,7 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   } catch (err) {
     const current = await getComputeVmById(vm.id);
     if (current && shouldRepairNebiusSshAfterRestart(current, err)) {
-      const message =
-        "Nebius VM lost its managed SSH authorization after restart; replacing only the instance while preserving its disks and address";
-      const repairing = (await updateComputeVm(current.id, {
-        state: "recovering",
-        error: message,
-      }))!;
-      await appendComputeEvent({
-        vm: repairing,
-        actor_kind: "worker",
-        action: "repair_ssh_access",
-        idempotency_key: `repair-ssh:${repairing.id}:${repairing.instance_generation}`,
-        old_state: current.state,
-        new_state: "recovering",
-        status: "started",
-        details: { provider: repairing.provider },
-      });
-      await observeVmPhase(repairing, "provider_replace_lost_ssh", async () =>
-        replaceProviderComputeInstance(repairing),
-      );
-      await updateComputeInstance(repairing, {
-        deleted: true,
-        terminal_reason: "lost_managed_ssh_authorization",
-      });
-      return await provision(repairing);
+      return await repairLostSshAccess(current, err);
     }
     throw err;
   }
@@ -2695,6 +2739,11 @@ async function provision(
  * instance counts too: e.g. one the provider keeps failing to start must
  * not be retried at reconcile pace forever. */
 async function countStartFailure(vm: ComputeVmRow, err: unknown) {
+  // (the provider-layer backstop refused a mutation: the switch is off; the
+  //  VM is stopped with the reason, not counted as a failure)
+  if (isProviderTurnedOffError(err)) {
+    return await stopForProviderTurnedOff(vm);
+  }
   if (
     err instanceof RetryableComputeWorkError ||
     err instanceof ComputeWorkLeaseLostError
@@ -2754,6 +2803,13 @@ async function provisionOnce(
     return;
   }
   if (runningVmWorkAlreadySatisfied(vm, opts)) return;
+  // A provider switched off creates nothing more: a VM requested just before,
+  // or one whose instance is gone, is stopped with the reason instead (on a
+  // provider whose stop deletes the instance, each such start would be a new
+  // paid instance). A VM that is already running isn't touched.
+  if (await providerSwitchedOff(vm.provider)) {
+    return await stopForProviderTurnedOff(vm);
+  }
   await refreshCourseVmForProvider(vm);
   const replacingReadyGeneration =
     !!vm.ready_at && vm.metadata?.provider_generation_provisioning !== true;
@@ -2925,6 +2981,24 @@ function leaseExpired(vm: ComputeVmRow): boolean {
   return !!vm.expires_at && vm.expires_at.valueOf() <= Date.now();
 }
 
+/** A VM whose instance was observed running: ready, once its address is
+ * the reserved one. */
+async function markObservedRunningReady(
+  vm: ComputeVmRow,
+  instance: { public_ip?: string | null } | undefined,
+) {
+  if (
+    vm.public_ip &&
+    instance?.public_ip &&
+    instance.public_ip !== vm.public_ip
+  ) {
+    throw new Error(
+      `running VM public IP drifted from reserved address '${vm.public_ip}' to '${instance.public_ip}'`,
+    );
+  }
+  return await markReady(vm, (instance ?? {}) as any);
+}
+
 async function start(vm: ComputeVmRow) {
   if (leaseExpired(vm)) {
     // (re-read after the locked step: an extension committed meanwhile wins,
@@ -2939,76 +3013,97 @@ async function start(vm: ComputeVmRow) {
       incomplete_stop_attempts: 0,
     });
   }
+  // A provider switched off starts nothing, and this branch always ends the
+  // work, from ONE observation: an existing stopped instance isn't started,
+  // machine-changed, repriced, replaced or given an address, and nothing is
+  // reserved for it; the VM is stopped with the reason. One still in
+  // transition is left as it is. One already running is only marked ready
+  // (its address checked), nothing else.
+  if (
+    !runningVmWorkAlreadySatisfied(vm) &&
+    (await providerSwitchedOff(vm.provider))
+  ) {
+    const observed = await inspectAndRecordProviderComputeVm(vm);
+    const disposition = providerStartDisposition(observed.status);
+    if (disposition === "wait") return;
+    if (disposition !== "ready") return await stopForProviderTurnedOff(vm);
+    // (the course-funding check a running VM gets: requireCourseVmService
+    //  with dispatch, no renewal; no new reservation, though it may sync the
+    //  dispatch and binding state)
+    await refreshCourseVmForProvider(vm);
+    return await markObservedRunningReady(vm, observed.instance);
+  }
   await refreshCourseVmForProvider(vm);
   if (runningVmWorkAlreadySatisfied(vm)) return;
   let observed = await inspectAndRecordProviderComputeVm(vm);
   let disposition = providerStartDisposition(observed.status);
   if (disposition === "provision") return await provision(vm);
   if (disposition === "wait") return;
-  if (
-    observed.status === "error" &&
-    !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance &&
-    vm.effective_pricing_model === "spot"
-  ) {
-    // A terminal Nebius instance cannot be started reliably. Replace only the
-    // instance while preserving its named boot/home disks and static address.
-    await observeVmPhase(vm, "provider_replace_failed_spot", async () =>
-      setProviderComputePricing(vm, vm.effective_pricing_model),
-    );
-    return await provision(vm);
-  }
-  const observedPricingModel = observed.instance?.metadata?.pricing_model;
-  if (
-    (observedPricingModel === "spot" || observedPricingModel === "on_demand") &&
-    observedPricingModel !== vm.effective_pricing_model
-  ) {
-    await observeVmPhase(vm, "provider_set_pricing", async () =>
-      setProviderComputePricing(vm, vm.effective_pricing_model),
-    );
-    observed = await inspectAndRecordProviderComputeVm(vm);
-    disposition = providerStartDisposition(observed.status);
-    if (disposition === "provision") return await provision(vm);
-    if (disposition === "wait") return;
-  }
-  if (disposition === "ready") {
+  // (the provider layer refuses these mutations once the switch is off,
+  //  e.g. turned off since the check above: what happens then follows the
+  //  last observation, see startRefusedAsTurnedOff)
+  try {
     if (
-      vm.public_ip &&
-      observed.instance?.public_ip &&
-      observed.instance.public_ip !== vm.public_ip
+      observed.status === "error" &&
+      !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance &&
+      vm.effective_pricing_model === "spot"
     ) {
-      throw new Error(
-        `running VM public IP drifted from reserved address '${vm.public_ip}' to '${observed.instance.public_ip}'`,
+      // A terminal Nebius instance cannot be started reliably. Replace only the
+      // instance while preserving its named boot/home disks and static address.
+      await observeVmPhase(vm, "provider_replace_failed_spot", async () =>
+        setProviderComputePricing(vm, vm.effective_pricing_model),
       );
+      return await provision(vm);
     }
-    return await markReady(vm, observed.instance ?? {});
-  }
-  // A stopped Nebius instance whose preset, platform or Spot cap no longer
-  // matches the VM (a machine change, or a new cap) is replaced, never started
-  // as is: billing and the provider must agree (#684).
-  const replacementReason = await nebiusComputeInstanceReplacementReason(
-    vm,
-    observed.instance,
-  );
-  if (replacementReason) {
-    await observeVmPhase(vm, "provider_replace_stale_instance", async () =>
-      replaceProviderComputeInstance(vm),
+    const observedPricingModel = observed.instance?.metadata?.pricing_model;
+    if (
+      (observedPricingModel === "spot" ||
+        observedPricingModel === "on_demand") &&
+      observedPricingModel !== vm.effective_pricing_model
+    ) {
+      await observeVmPhase(vm, "provider_set_pricing", async () =>
+        setProviderComputePricing(vm, vm.effective_pricing_model),
+      );
+      observed = await inspectAndRecordProviderComputeVm(vm);
+      disposition = providerStartDisposition(observed.status);
+      if (disposition === "provision") return await provision(vm);
+      if (disposition === "wait") return;
+    }
+    if (disposition === "ready") {
+      return await markObservedRunningReady(vm, observed.instance);
+    }
+    // A stopped Nebius instance whose preset, platform or Spot cap no longer
+    // matches the VM (a machine change, or a new cap) is replaced, never started
+    // as is: billing and the provider must agree (#684).
+    const replacementReason = await nebiusComputeInstanceReplacementReason(
+      vm,
+      observed.instance,
     );
-    await updateComputeInstance(vm, {
-      deleted: true,
-      terminal_reason: `replaced_${replacementReason}`,
-    });
-    return await provision(vm);
+    if (replacementReason) {
+      await observeVmPhase(vm, "provider_replace_stale_instance", async () =>
+        replaceProviderComputeInstance(vm),
+      );
+      await updateComputeInstance(vm, {
+        deleted: true,
+        terminal_reason: `replaced_${replacementReason}`,
+      });
+      return await provision(vm);
+    }
+    await observeVmPhase(vm, "provider_set_machine_type", async () =>
+      setProviderComputeMachineType(vm),
+    );
+    vm = await ensureVmPublicAddress(vm);
+    await ensureProviderComputePublicAddressAttached(vm);
+  } catch (err) {
+    if (!isProviderTurnedOffError(err)) throw err;
+    return await startRefusedAsTurnedOff(vm, err, observed);
   }
-  await observeVmPhase(vm, "provider_set_machine_type", async () =>
-    setProviderComputeMachineType(vm),
-  );
-  vm = await ensureVmPublicAddress(vm);
-  await ensureProviderComputePublicAddressAttached(vm);
   await renewCurrentComputeWorkLease();
   vm = (await updateComputeVm(vm.id, {
     state: "starting",
     error: null,
   }))!;
+  let confirmedRunning = false;
   try {
     await observeVmPhase(vm, "provider_start", async () => {
       await refreshCourseVmForProvider(vm);
@@ -3023,6 +3118,7 @@ async function start(vm: ComputeVmRow) {
         `provider VM did not enter a running state after start (status=${observed.status})`,
       );
     }
+    confirmedRunning = true;
     if (vm.home_volume_id) {
       const volume = await getComputeVolumeById(vm.home_volume_id);
       if (!volume) throw new Error("attached compute volume is unavailable");
@@ -3049,8 +3145,32 @@ async function start(vm: ComputeVmRow) {
     if (isComputeCapacityError(err)) {
       return await stopForNoCapacity(current ?? vm, err);
     }
+    // (a refusal after the instance was seen running: it is kept, never
+    //  stopped or counted as a failed start)
+    if (confirmedRunning && isProviderTurnedOffError(err)) {
+      return await keepRunningInstanceForProviderTurnedOff(current ?? vm, err);
+    }
     return await countStartFailure(current ?? vm, err);
   }
+}
+
+/** A start whose provider mutation was refused because the provider is now
+ * switched off (the provider-layer backstop), before the start itself:
+ * nothing was done at the provider. An instance last seen running is kept,
+ * with its running intent and the reason shown; any other is stopped with
+ * the reason. */
+async function startRefusedAsTurnedOff(
+  vm: ComputeVmRow,
+  err: unknown,
+  observed: { status: Parameters<typeof providerStartDisposition>[0] },
+): Promise<void> {
+  if (providerStartDisposition(observed.status) === "ready") {
+    return await keepRunningInstanceForProviderTurnedOff(
+      (await getComputeVmById(vm.id)) ?? vm,
+      err,
+    );
+  }
+  return await stopForProviderTurnedOff(vm);
 }
 
 /** The user-facing reason a VM could not start for lack of capacity. */
@@ -3246,7 +3366,12 @@ async function recoverFromSpotCapacityFailure(vm: ComputeVmRow, err: unknown) {
   throw new RetryableComputeWorkError(`${err}`, decision.retryAt);
 }
 
-async function switchToOnDemand(vm: ComputeVmRow) {
+export async function switchToOnDemand(vm: ComputeVmRow) {
+  // (the fallback reprices and starts an instance: on a provider switched off
+  //  the VM is stopped with the reason instead)
+  if (await providerSwitchedOff(vm.provider)) {
+    return await stopForProviderTurnedOff(vm);
+  }
   denyCourseVmMutation(vm, "On-demand fallback");
   if (!vm.allow_on_demand_fallback) {
     throw new Error("Standard fallback is not authorized");
@@ -3294,8 +3419,14 @@ async function probeAndReturnToSpot(vm: ComputeVmRow) {
   denyCourseVmMutation(vm, "Spot pricing switch");
   if (spotStandardHoldIsActive(spotState(vm))) return;
   assertStoppedVmChangeSupported(vm.provider, "pricing model");
+  // (a probe creates an instance, and a return to Spot stops and reprices the
+  //  running fallback: none of it while the provider is off, which keeps the
+  //  fallback running as it is; also work queued before the switch-off)
+  if (await providerSwitchedOff(vm.provider)) return;
   const available = await probeProviderComputeSpot(vm);
   await renewCurrentComputeWorkLease();
+  // (the probe is slow: the switch may have gone off meanwhile)
+  if (await providerSwitchedOff(vm.provider)) return;
   if (!available) {
     const nextProbe = new Date(
       Date.now() + spotProbeIntervalMs(vm.spot_recovery_policy),
@@ -3999,8 +4130,52 @@ async function remove(vm: ComputeVmRow) {
   }
 }
 
+/** Whether the site has switched this provider off (see
+ * COMPUTE_VM_PROVIDER_ENABLED_SETTING): then nothing new is created on it. */
+async function providerSwitchedOff(provider: string): Promise<boolean> {
+  if (!isManagedComputeProviderId(provider)) return false;
+  return !isComputeVmProviderEnabled(provider, await getServerSettings());
+}
+
+/** A VM whose provider was switched off is stopped with the reason;
+ * nothing is created, started or reserved for it. */
+async function stopForProviderTurnedOff(vm: ComputeVmRow) {
+  logger.info("managed compute VM's provider is turned off; stopping it", {
+    vm: vm.id.slice(0, 8),
+    provider: vm.provider,
+  });
+  await stopWithError(
+    vm,
+    providerTurnedOffMessage(vm.provider),
+    "provider_turned_off",
+  );
+}
+
+export function providerTurnedOffMessage(provider: string): string {
+  const label = isManagedComputeProviderId(provider)
+    ? getManagedComputeProviderCapabilities(provider).label
+    : provider;
+  return `${label} is turned off on this site, so nothing was created on it.`;
+}
+
+/** A volume not yet created on a provider switched off: marked failed with
+ * the reason; nothing is created or reserved. */
+async function failVolumeForProviderTurnedOff(volume: ComputeVolumeRow) {
+  // (a course reservation made before the switch went off is ended, so it
+  //  settles, as when course service ends)
+  if (hasCourseVolumeFunding(volume)) await endCourseVolumeService(volume);
+  await updateComputeVolume(volume.id, {
+    state: "failed",
+    error: providerTurnedOffMessage(volume.provider),
+  });
+}
+
 async function provisionVolume(volume: ComputeVolumeRow) {
   if (volume.desired_state === "deleted") return await deleteVolume(volume);
+  // (a volume requested just before its provider was switched off is never
+  //  created there, and nothing is reserved for it)
+  if (!volume.ready_at && (await providerSwitchedOff(volume.provider)))
+    return await failVolumeForProviderTurnedOff(volume);
   if (hasCourseVolumeFunding(volume)) {
     volume = await reserveCourseVolume(volume);
     if (volume.ready_at) return await reconcileVolume(volume);
@@ -4437,7 +4612,9 @@ async function reconcile(vm: ComputeVmRow) {
     if (
       vm.desired_pricing_model === "spot" &&
       vm.effective_pricing_model === "on_demand" &&
-      !spotStandardHoldIsActive(spotState(vm))
+      !spotStandardHoldIsActive(spotState(vm)) &&
+      // (a probe creates an instance: none while the provider is off)
+      !(await providerSwitchedOff(vm.provider))
     ) {
       await enqueueComputeWork({
         resource_id: vm.id,
@@ -4555,6 +4732,10 @@ async function reconcile(vm: ComputeVmRow) {
     vm = interrupted;
   }
   if (shouldReplaceNebiusSpotInterruption(vm)) {
+    // (a replacement creates an instance: none while the provider is off;
+    //  the preempted VM is stopped with the reason instead)
+    if (await providerSwitchedOff(vm.provider))
+      return await stopForProviderTurnedOff(vm);
     denyCourseVmMutation(vm, "Provider generation replacement");
     // A stopped Nebius preemptible instance can be evicted again immediately
     // when restarted on the same placement. Recreate only the instance so the
@@ -4656,6 +4837,10 @@ export async function handleComputeWork(row: ComputeWorkRow) {
         );
       if (volume.desired_state === "deleted" || row.action === "delete_volume")
         return await deleteVolume(volume);
+      // (a volume not yet created on a provider switched off: nothing is
+      //  reserved for it, see provisionVolume)
+      if (!volume.ready_at && (await providerSwitchedOff(volume.provider)))
+        return await failVolumeForProviderTurnedOff(volume);
       if (!volume.metadata.billing.course_funding.binding)
         volume = await reserveCourseVolume(volume);
       try {
@@ -4716,6 +4901,9 @@ export async function handleComputeWork(row: ComputeWorkRow) {
     !vm.metadata?.billing?.course_funding?.binding &&
     vm.desired_state === "running"
   ) {
+    // (not yet launched: on a provider switched off, nothing is reserved)
+    if (await providerSwitchedOff(vm.provider))
+      return await stopForProviderTurnedOff(vm);
     return await reconcile(await reserveCourseVmLaunch(vm));
   }
   if (hasCourseVmFunding(vm) && vm.desired_state === "running") {

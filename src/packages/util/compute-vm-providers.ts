@@ -21,6 +21,29 @@ export const MANAGED_COMPUTE_PROVIDER_IDS = [
 export type ManagedComputeProviderId =
   (typeof MANAGED_COMPUTE_PROVIDER_IDS)[number];
 
+/** The site setting that turns each provider on or off for managed VMs. The
+ * switch alone decides: a provider whose switch is off is hidden, and new
+ * VMs, new volumes and starts on it are refused, whether or not its
+ * credentials are set. Nebius shares the "Enable Nebius Cloud" switch with
+ * dedicated VMs. */
+export const COMPUTE_VM_PROVIDER_ENABLED_SETTING: Record<
+  ManagedComputeProviderId,
+  string
+> = {
+  gcp: "compute_vm_gcp_enabled",
+  nebius: "project_hosts_nebius_enabled",
+  hyperstack: "compute_vm_hyperstack_enabled",
+  runpod: "compute_vm_runpod_enabled",
+};
+
+/** Whether the provider's switch is on in these (parsed) server settings. */
+export function isComputeVmProviderEnabled(
+  provider: ManagedComputeProviderId,
+  settings: Record<string, unknown> | null | undefined,
+): boolean {
+  return settings?.[COMPUTE_VM_PROVIDER_ENABLED_SETTING[provider]] === true;
+}
+
 /** "in-place": the provider changes the stopped instance.
  * "replace-instance": the next start provisions a new instance; disks and
  *   address are kept. Requires stopKeepsInstance false: nothing deletes a

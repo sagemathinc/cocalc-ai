@@ -1098,7 +1098,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       "--project <project_id>",
       "grant the project SSH access after creation",
     )
-    .option("--provider <provider>", "gcp, nebius, hyperstack or runpod", "gcp")
+    .option(
+      "--provider <provider>",
+      "gcp, nebius, hyperstack or runpod (default: the first provider this site has turned on)",
+    )
     .option("--os <operating_system>", "linux or windows", "linux")
     .option(
       "--region <region>",
@@ -1108,8 +1111,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     .option("--architecture <arch>", "x86_64 or arm64", "x86_64")
     .option(
       "--machine <machine_type>",
-      "allowlisted machine type",
-      "e2-standard-2",
+      "allowlisted machine type (default: e2-standard-2 on GCP, or the site's default machine for its default provider; required otherwise)",
     )
     .option(
       "--provider-platform <platform>",
@@ -1184,7 +1186,14 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       const idempotencyKey = randomUUID();
       await withContext(command, "vm create", async (ctx) => {
         requireAccountAuth(ctx, "vm create");
+        opts.provider = await resolveCliProvider(ctx, opts.provider);
         opts.region = await resolveCliRegion(ctx, opts.provider, opts.region);
+        // (before anything is created, e.g. a /home volume below)
+        opts.machine = await resolveCliMachine(
+          ctx,
+          opts.provider,
+          opts.machine,
+        );
         const fundingSource = courseFundingSource(opts);
         // before anything is created (a /home volume, below)
         const bootDiskGb = parseBootDiskGb(opts.bootDiskGb);
@@ -1844,7 +1853,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     .command("create <name>")
     .description("create a persistent /home/user volume")
     .option("--project <project_id>", "legacy project association")
-    .option("--provider <provider>", "gcp, nebius, hyperstack or runpod", "gcp")
+    .option(
+      "--provider <provider>",
+      "gcp, nebius, hyperstack or runpod (default: the first provider this site has turned on)",
+    )
     .option(
       "--region <region>",
       "provider region (default us-central1 for GCP; required otherwise)",
@@ -1877,6 +1889,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       const idempotencyKey = randomUUID();
       await withContext(command, "vm volume create", async (ctx) => {
         requireAccountAuth(ctx, "vm volume create");
+        opts.provider = await resolveCliProvider(ctx, opts.provider);
         opts.region = await resolveCliRegion(ctx, opts.provider, opts.region);
         const fundingSource = courseFundingSource(opts);
         if (fundingSource) {
@@ -2195,6 +2208,36 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
 /** The region to use: --region, else GCP's long-standing default for a
  * zoned provider; any other provider must be told, so the CLI never quietly
  * targets a region the provider doesn't have. */
+/** --machine, or a default that belongs to the provider: e2-standard-2 on
+ * GCP, else the site's default machine when the provider is the site's
+ * default one. Otherwise --machine is required, before anything is created. */
+export async function resolveCliMachine(
+  ctx: { hub: { compute: { getCatalog: (opts: any) => Promise<any> } } },
+  provider: string,
+  machine: string | undefined,
+): Promise<string> {
+  if (machine) return machine;
+  if (provider === "gcp") return "e2-standard-2";
+  const catalog = await ctx.hub.compute.getCatalog({});
+  const defaults = catalog?.defaults;
+  if (defaults?.provider === provider && defaults?.machine_type) {
+    return `${defaults.machine_type}`;
+  }
+  throw Error(`--machine is required for ${provider}`);
+}
+
+/** --provider, or the site's default: the first provider it has turned on. */
+export async function resolveCliProvider(
+  ctx: { hub: { compute: { getCatalog: (opts: any) => Promise<any> } } },
+  provider: string | undefined,
+): Promise<string> {
+  if (provider) return provider;
+  const catalog = await ctx.hub.compute.getCatalog({});
+  const chosen = catalog?.defaults?.provider ?? catalog?.providers?.[0];
+  if (!chosen) throw Error("no VM provider is turned on on this site");
+  return `${chosen}`;
+}
+
 export async function resolveCliRegion(
   ctx: { hub: { compute: { getCatalog: (opts: any) => Promise<any> } } },
   provider: string,

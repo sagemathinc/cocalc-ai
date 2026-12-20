@@ -27,7 +27,14 @@ const SUPPORT = "11111111-1111-4111-8111-111111111111";
 const ADMIN = "22222222-2222-4222-8222-222222222222";
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   __esModule: true,
-  getServerSettings: async () => ({ support_account_id: SUPPORT }),
+  getServerSettings: async () => ({
+    support_account_id: SUPPORT,
+    // (every managed VM provider's switch on, as on a site that uses them)
+    compute_vm_gcp_enabled: true,
+    project_hosts_nebius_enabled: true,
+    compute_vm_hyperstack_enabled: true,
+    compute_vm_runpod_enabled: true,
+  }),
 }));
 jest.mock("@cocalc/backend/logger", () => {
   const logger = () => ({
