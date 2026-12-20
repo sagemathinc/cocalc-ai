@@ -758,7 +758,11 @@ describe("a volume still settling is pending, not failed (the work is retried)",
         expect(err).toBeInstanceOf(RetryableComputeWorkError);
         expect(err.failureState).toBeNull();
         expect(err.retryAt.valueOf()).toBeGreaterThan(Date.now());
-        expect(err.pending).toEqual({ state: status, deadline_ms: deadline });
+        expect(err.pending).toEqual({
+          state: status,
+          deadline_ms: deadline,
+          op: deadline === 24 * 60 * 60_000 ? "delete" : "create",
+        });
       }
       expect(mockVolumeCreates).toEqual([]);
       expect(mockDeletes).toEqual([]);

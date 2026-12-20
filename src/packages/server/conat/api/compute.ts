@@ -4978,6 +4978,60 @@ export async function resolveOrphan(opts: {
   return resolved;
 }
 
+/** Site admins: settle a volume that never became ready and failed, after
+ * checking the provider's console that no disk was made for it (see
+ * settleNeverCreatedComputeVolume). On the bay that owns it; audited. */
+export async function settleNeverCreatedCloudVolume(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  bay_id: string;
+  volume_id: string;
+  reason: string;
+}): Promise<{ volume_id: string; state: string }> {
+  const accountId = requireAccount(opts.account_id);
+  if (!(await isAdmin(accountId))) throw new Error("not authorized");
+  const { cloudVolumeRouteAddress } =
+    await import("@cocalc/conat/hub/api/routes");
+  const address = cloudVolumeRouteAddress([opts]);
+  if (!address || address.bay_id !== getConfiguredBayId()) {
+    throw new Error(
+      "a volume is settled on the bay that owns it, addressed by that bay and the volume's id",
+    );
+  }
+  await requireDangerousSessionAuth({
+    account_id: accountId,
+    browser_id: opts.browser_id,
+    session_hash: opts.session_hash,
+    require_second_factor: "if_enabled",
+  });
+  await centralLog({
+    event: "managed_compute_volume_settle_never_created",
+    value: {
+      account_id: accountId,
+      volume_id: opts.volume_id,
+      reason: `${opts.reason ?? ""}`.slice(0, 1000),
+      status: "requested",
+    },
+  });
+  const { settleNeverCreatedComputeVolume } =
+    await import("@cocalc/server/compute/worker");
+  const settled = await settleNeverCreatedComputeVolume({
+    volume_id: opts.volume_id,
+    actor_account_id: accountId,
+    reason: opts.reason,
+  });
+  await centralLog({
+    event: "managed_compute_volume_settle_never_created",
+    value: {
+      account_id: accountId,
+      volume_id: settled.id,
+      status: "completed",
+    },
+  });
+  return { volume_id: settled.id, state: settled.state };
+}
+
 /** Site admins: a dry run of the repair of a cloud /home volume's saved
  * copy, on the bay that owns it (compute/cloud-home/repair-rpc.ts). */
 export async function planCloudVolumeRepair(opts: {

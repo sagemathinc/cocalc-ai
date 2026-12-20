@@ -163,6 +163,7 @@ const HUB_API_ROUTES: Record<string, HubApiRoute> = {
   // An admin's repair of a cloud /home volume's saved copy: on the bay that
   // owns the volume, addressed explicitly
   "compute.planCloudVolumeRepair": cloudVolumeFromOpts,
+  "compute.settleNeverCreatedCloudVolume": cloudVolumeFromOpts,
   "compute.getCloudVolumeRepairPlan": cloudVolumeFromOpts,
   "compute.applyCloudVolumeRepairPlan": cloudVolumeFromOpts,
   "lro.get": hostLroScope,

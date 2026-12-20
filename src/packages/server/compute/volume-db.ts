@@ -241,11 +241,14 @@ export async function updateComputeVolume(
   // binding or metering checkpoint carried in an older metadata snapshot.
   // The explicit deletion marker (delete_requested_by) is server-owned:
   // written only by markComputeVolumeDeleteRequested and account deletion,
-  // never taken from a snapshot (the row's value is kept).
+  // never taken from a snapshot (the row's value is kept). So is the record
+  // of a provider state still pending (provider_pending): set and cleared
+  // only by setComputeVolumeProviderPending / clearComputeVolumeProviderPending.
   const incoming = (i: number) =>
-    `((COALESCE($${i}::jsonb,'{}'::jsonb) - 'delete_requested_by')
-      || jsonb_strip_nulls(jsonb_build_object('delete_requested_by',
-           compute_volumes.metadata->'delete_requested_by')))`;
+    `((COALESCE($${i}::jsonb,'{}'::jsonb) - 'delete_requested_by' - 'provider_pending')
+      || jsonb_strip_nulls(jsonb_build_object(
+           'delete_requested_by', compute_volumes.metadata->'delete_requested_by',
+           'provider_pending', compute_volumes.metadata->'provider_pending')))`;
   const assignments = entries.map(([key], index) =>
     key === "metadata"
       ? `metadata=CASE WHEN metadata#>'{billing,course_funding}' IS NOT NULL
@@ -345,4 +348,50 @@ export async function enqueueComputeVolumeReconciliation(limit = 100) {
     });
   }
   return rows.length;
+}
+
+/** Record a provider state still pending for the volume (its single key, on
+ * the current row). For a create, only while the volume isn't ready: a
+ * stale or reclaimed worker never marks a ready volume. */
+export async function setComputeVolumeProviderPending(
+  id: string,
+  marker: { state: string; since: string; last_seen: string; op: string },
+  opts: { onlyIfNotReady: boolean },
+): Promise<boolean> {
+  const { rowCount } = await pool().query(
+    `UPDATE compute_volumes
+        SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{provider_pending}',$2::jsonb,true),
+            updated_at=NOW()
+      WHERE id=$1 AND deleted_at IS NULL${opts.onlyIfNotReady ? " AND ready_at IS NULL" : ""}`,
+    [id, JSON.stringify(marker)],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/** The pending state is resolved (the volume is ready): its record dropped. */
+export async function clearComputeVolumeProviderPending(
+  id: string,
+): Promise<void> {
+  await pool().query(
+    `UPDATE compute_volumes
+        SET metadata=metadata - 'provider_pending', updated_at=NOW()
+      WHERE id=$1 AND metadata ? 'provider_pending'`,
+    [id],
+  );
+}
+
+/** A volume's billing enforcement state, patched on the current row: no
+ * other metadata is rewritten (the provider's record, a pending state). */
+export async function setComputeVolumeBillingEnforcement(
+  id: string,
+  enforcement: Record<string, any>,
+): Promise<void> {
+  await pool().query(
+    `UPDATE compute_volumes
+        SET metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('billing',
+              COALESCE(metadata->'billing','{}'::jsonb) || jsonb_build_object('enforcement',$2::jsonb)),
+            updated_at=NOW()
+      WHERE id=$1`,
+    [id, JSON.stringify(enforcement)],
+  );
 }

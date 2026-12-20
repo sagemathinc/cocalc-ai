@@ -8,7 +8,6 @@ import {
   pendingSince,
   PROVIDER_PENDING_KEY,
   RetryableComputeWorkError,
-  withoutProviderPending,
 } from "./retryable-error";
 import {
   effectiveVmCapabilities,
@@ -263,10 +262,13 @@ import {
 import { evaluateDedicatedHostBillingEnforcement } from "@cocalc/server/project-host/spend-enforcement";
 import {
   appendComputeVolumeEvent,
+  clearComputeVolumeProviderPending,
   detachComputeVolumeFromVm,
   enqueueComputeVolumeReconciliation,
   getComputeVolumeById,
   listComputeVolumesForInventory,
+  setComputeVolumeBillingEnforcement,
+  setComputeVolumeProviderPending,
   updateComputeVolume,
 } from "./volume-db";
 import {
@@ -896,17 +898,11 @@ export async function enforceComputeVolumeFunding() {
     const previous = volume.metadata?.billing?.enforcement;
     if (laneAllowed) {
       if (previous?.state === "unfunded") {
-        await updateComputeVolume(volume.id, {
-          metadata: {
-            ...volume.metadata,
-            billing: {
-              ...volume.metadata.billing,
-              enforcement: {
-                state: "ok",
-                recovered_at: new Date().toISOString(),
-              },
-            },
-          },
+        // (only the enforcement state, on the current row: an older
+        //  snapshot of the rest is never written back)
+        await setComputeVolumeBillingEnforcement(volume.id, {
+          state: "ok",
+          recovered_at: new Date().toISOString(),
         });
       }
       continue;
@@ -935,12 +931,7 @@ export async function enforceComputeVolumeFunding() {
       delete_after: deleteAfter.toISOString(),
       estimated_exposure_usd: exposureUsd.toFixed(6),
     };
-    await updateComputeVolume(volume.id, {
-      metadata: {
-        ...volume.metadata,
-        billing: { ...volume.metadata.billing, enforcement },
-      },
-    });
+    await setComputeVolumeBillingEnforcement(volume.id, enforcement);
     void adminAlert({
       subject: `Managed compute volume is unfunded: ${volume.name}`,
       body: `Volume ${volume.id} (${volume.size_gb} GB, account ${volume.owner_account_id}, project ${volume.project_id}) is unfunded. Estimated storage is $${(hourlyCost * 730).toFixed(2)}/month; current unfunded exposure is $${exposureUsd.toFixed(2)}${shouldDelete ? " (past the old automatic-deletion threshold)" : ""}. It is kept: CoCalc no longer deletes unfunded volumes automatically (stop first, never delete first); deletion follows the cushion rule once built. Attachment state: ${volume.attachment_state}.`,
@@ -4190,8 +4181,10 @@ async function provisionVolume(volume: ComputeVolumeRow) {
     effective_size_gb: disk.size_gb,
     ready_at: volume.ready_at ?? new Date(),
     error: null,
-    metadata: { ...withoutProviderPending(volume.metadata), provider: disk },
+    metadata: { ...(volume.metadata ?? {}), provider: disk },
   }))!;
+  // (resolved: the pending record, if any, is dropped)
+  await clearComputeVolumeProviderPending(volume.id);
   await appendComputeVolumeEvent({
     volume: next,
     actor_kind: "worker",
@@ -4377,6 +4370,52 @@ async function deleteVolume(volume: ComputeVolumeRow) {
   await closeVolumeBilling(next);
 }
 
+/** An operator's settlement of a volume that never became ready and failed
+ * (e.g. stuck creating past its deadline): after checking the provider's
+ * console that no disk was made for it, the operator records it deleted, so
+ * its funding settles (a course reservation is released; nothing is charged,
+ * since it was never ready). Refused unless the volume never became ready,
+ * is failed, not deleted and not attached. An audit event records who did it
+ * and why. It never calls the provider: whether a disk exists is the
+ * operator's finding. */
+export async function settleNeverCreatedComputeVolume(opts: {
+  volume_id: string;
+  actor_account_id: string;
+  reason: string;
+}): Promise<ComputeVolumeRow> {
+  const reason = `${opts.reason ?? ""}`.trim();
+  if (!reason) throw new Error("a reason is required");
+  const {
+    rows: [settled],
+  } = await getPool().query<ComputeVolumeRow>(
+    `UPDATE compute_volumes
+        SET state='deleted', desired_state='deleted', deleted_at=NOW(),
+            error=NULL, metadata=metadata - 'provider_pending', updated_at=NOW()
+      WHERE id=$1 AND ready_at IS NULL AND deleted_at IS NULL
+        AND state='failed' AND attached_vm_id IS NULL
+      RETURNING *`,
+    [opts.volume_id],
+  );
+  if (!settled) {
+    throw new Error(
+      "only a failed volume that never became ready, and isn't deleted or attached, can be settled this way",
+    );
+  }
+  await appendComputeVolumeEvent({
+    volume: settled,
+    actor_account_id: opts.actor_account_id,
+    actor_kind: "admin",
+    action: "settle_never_created",
+    idempotency_key: `volume-settle-never-created:${settled.id}`,
+    old_state: "failed",
+    new_state: "deleted",
+    status: "success",
+    details: { reason },
+  });
+  await closeVolumeBilling(settled);
+  return (await getComputeVolumeById(settled.id)) ?? settled;
+}
+
 async function reconcileVolume(volume: ComputeVolumeRow) {
   if (volume.desired_state === "deleted") return await deleteVolume(volume);
   if (hasCourseVolumeFunding(volume)) {
@@ -4421,11 +4460,10 @@ async function reconcileVolume(volume: ComputeVolumeRow) {
           ? "reserved"
           : "detached",
     error: null,
-    metadata: {
-      ...withoutProviderPending(volume.metadata),
-      provider: observed,
-    },
+    metadata: { ...(volume.metadata ?? {}), provider: observed },
   });
+  // (resolved: the pending record, if any, is dropped)
+  await clearComputeVolumeProviderPending(volume.id);
   if (next && hasCourseVolumeFunding(next)) await reconcileVolumeBilling(next);
 }
 
@@ -5088,29 +5126,36 @@ export async function processComputeWorkWithLease(
         row.resource_kind === "volume"
           ? await getComputeVolumeById(row.resource_id)
           : undefined;
+      const op = err.pending.op;
       const since = pendingSince(
         volume
           ? (volume.metadata as any)?.[PROVIDER_PENDING_KEY]
           : row.payload?.[PROVIDER_PENDING_KEY],
+        op,
         now,
       );
       const marker = {
         state: err.pending.state,
         since: new Date(since).toISOString(),
         last_seen: new Date(now).toISOString(),
+        op,
       };
       if (volume) {
-        await updateComputeVolume(volume.id, {
-          metadata: {
-            ...(volume.metadata ?? {}),
-            [PROVIDER_PENDING_KEY]: marker,
-          },
+        // (its single key, on the current row; a create's never on a volume
+        //  that is ready meanwhile)
+        await setComputeVolumeProviderPending(volume.id, marker, {
+          onlyIfNotReady: op === "create",
         });
       }
       const next = boundedPendingRetry({ since, attempts }, err.pending, now);
       if (next.give_up) {
         retrying = false;
-        error = `${next.message}: ${error}`.slice(0, 4000);
+        // (a volume never created: what releases anything reserved for it)
+        const release =
+          volume && op === "create" && !volume.ready_at
+            ? ". A site admin can settle it once the provider is confirmed to have no disk for it, which releases any funds reserved for it"
+            : "";
+        error = `${next.message}: ${error}${release}`.slice(0, 4000);
       } else {
         retryAt = next.retryAt;
         retryPayload = {

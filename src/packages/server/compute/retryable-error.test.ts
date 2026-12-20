@@ -5,11 +5,9 @@
 
 import {
   boundedPendingRetry,
-  PENDING_EPISODE_GAP_MS,
   PENDING_RETRY_FIRST_MS,
   PENDING_RETRY_MAX_MS,
   pendingSince,
-  withoutProviderPending,
 } from "./retryable-error";
 
 const HOUR = 60 * 60_000;
@@ -63,34 +61,32 @@ describe("a pending provider state is retried with backoff, then given up", () =
 });
 
 describe("the pending episode", () => {
-  it("continues while it is seen again within the gap, whatever restarts the work", () => {
+  it("continues while the same operation is pending, however long nothing was seen", () => {
     expect(
       pendingSince(
-        { since: iso(now - 2 * HOUR), last_seen: iso(now - 60_000) },
+        {
+          since: iso(now - 30 * HOUR),
+          last_seen: iso(now - 10 * HOUR),
+          op: "delete",
+        },
+        "delete",
         now,
       ),
-    ).toBe(now - 2 * HOUR);
+    ).toBe(now - 30 * HOUR);
   });
 
-  it("starts again after a longer gap, or with no record", () => {
+  it("starts again for a different operation, or with no record", () => {
     expect(
       pendingSince(
         {
           since: iso(now - 2 * HOUR),
-          last_seen: iso(now - PENDING_EPISODE_GAP_MS - 1),
+          last_seen: iso(now - 60_000),
+          op: "create",
         },
+        "delete",
         now,
       ),
     ).toBe(now);
-    expect(pendingSince(undefined, now)).toBe(now);
-  });
-
-  it("is dropped from the metadata when the resource is ready", () => {
-    expect(
-      withoutProviderPending({
-        provider: { id: "1" },
-        provider_pending: { state: "creating" },
-      }),
-    ).toEqual({ provider: { id: "1" } });
+    expect(pendingSince(undefined, "create", now)).toBe(now);
   });
 });

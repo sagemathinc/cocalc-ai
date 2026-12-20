@@ -9,11 +9,19 @@ import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { withFundingAccountTransaction } from "./backing";
 import { createCourseFundingPoolInTransaction } from "./pools";
 import { setPolicy } from "./__tests__/policy-source";
-import { handleComputeWork, processComputeWorkWithLease } from "../worker";
+import {
+  enforceComputeVolumeFunding,
+  handleComputeWork,
+  processComputeWorkWithLease,
+  settleNeverCreatedComputeVolume,
+} from "../worker";
+import { finalizeClosingCourseFundingPoolInTransaction } from "./pool-lifecycle";
 import { RetryableComputeWorkError } from "../retryable-error";
 import {
+  clearComputeVolumeProviderPending,
   getComputeVolumeById,
   markComputeVolumeDeleteRequested,
+  setComputeVolumeProviderPending,
   updateComputeVolume,
 } from "../volume-db";
 import {
@@ -775,7 +783,7 @@ describe("a volume the provider reports as still settling (pending, not failed)"
       "a Hyperstack volume is still creating",
       new Date(Date.now() + 30_000),
       null,
-      { state: "creating", deadline_ms: HOUR },
+      { state: "creating", deadline_ms: HOUR, op: "create" },
     );
   const retryRows = async (id: string) =>
     (
@@ -815,18 +823,25 @@ describe("a volume the provider reports as still settling (pending, not failed)"
     });
   });
 
-  const markPending = async (id: string, since: number, lastSeen: number) => {
-    const v = (await getComputeVolumeById(id))!;
-    await updateComputeVolume(id, {
-      metadata: {
-        ...(v.metadata ?? {}),
-        provider_pending: {
-          state: "creating",
+  const markPending = async (
+    id: string,
+    since: number,
+    lastSeen: number,
+    op = "create",
+    state = "creating",
+  ) => {
+    await getPool().query(
+      `UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{provider_pending}',$2::jsonb,true) WHERE id=$1`,
+      [
+        id,
+        JSON.stringify({
+          state,
+          op,
           since: new Date(since).toISOString(),
           last_seen: new Date(lastSeen).toISOString(),
-        },
-      },
-    });
+        }),
+      ],
+    );
   };
 
   it("past its deadline since it was first pending (recorded on the volume): failed with how long it was stuck, no retry, and the course is charged nothing", async () => {
@@ -842,6 +857,7 @@ describe("a volume the provider reports as still settling (pending, not failed)"
     expect(failed.error).toMatch(
       `stuck in creating since ${new Date(since).toISOString()}`,
     );
+    expect(failed.error).toMatch(/settle it .* releases any funds reserved/);
     expect(await retryRows(f.id)).toEqual([]);
     // (it never became ready, so nothing is metered for it)
     await meterCourseVolume(failed);
@@ -887,9 +903,26 @@ describe("a volume the provider reports as still settling (pending, not failed)"
     expect(await retryRows(f.id)).toEqual([]);
   });
 
-  it("(control) a recorded episode last seen long ago is a new one: retried, not failed", async () => {
+  it("silence doesn't restart the clock: last seen long ago (an outage, or scans after a failure), still past the deadline, fails at once", async () => {
     const f = await fixture("gcp");
     await markPending(f.id, Date.now() - 3 * HOUR, Date.now() - 2 * HOUR);
+    (ensureProviderComputeVolume as jest.Mock).mockRejectedValueOnce(
+      creating(),
+    );
+    await processComputeWorkWithLease(await leased(f.id), "worker-1");
+    expect((await getComputeVolumeById(f.id))!.state).toBe("failed");
+    expect(await retryRows(f.id)).toEqual([]);
+  });
+
+  it("(control) a different operation pending (a create after an old delete record) starts its own clock: retried", async () => {
+    const f = await fixture("gcp");
+    await markPending(
+      f.id,
+      Date.now() - 3 * HOUR,
+      Date.now() - 60_000,
+      "delete",
+      "reserved",
+    );
     (ensureProviderComputeVolume as jest.Mock).mockRejectedValueOnce(
       creating(),
     );
@@ -900,11 +933,14 @@ describe("a volume the provider reports as still settling (pending, not failed)"
 
   it("(control) a delete pending for 2 hours is still retried: its deadline is 24 hours", async () => {
     const f = await fixture("gcp");
-    await markPending(f.id, Date.now() - 2 * HOUR, Date.now() - 60_000);
-    await markComputeVolumeDeleteRequested({
-      id: f.id,
-      account_id: f.student,
-    } as any).catch(() => undefined);
+    await markPending(
+      f.id,
+      Date.now() - 2 * HOUR,
+      Date.now() - 60_000,
+      "delete",
+      "reserved",
+    );
+    await markComputeVolumeDeleteRequested(f.id, "human");
     await getPool().query(
       "UPDATE compute_volumes SET desired_state='deleted' WHERE id=$1",
       [f.id],
@@ -914,7 +950,7 @@ describe("a volume the provider reports as still settling (pending, not failed)"
         "a Hyperstack volume is still reserved",
         new Date(Date.now() + 30_000),
         null,
-        { state: "reserved", deadline_ms: 24 * HOUR },
+        { state: "reserved", deadline_ms: 24 * HOUR, op: "delete" },
       ),
     );
     const workId = randomUUID();
@@ -1010,5 +1046,250 @@ describe("a volume the provider reports as still settling (pending, not failed)"
     await processComputeWorkWithLease(await leased(f.id), "worker-1");
     expect((await getComputeVolumeById(f.id))!.state).toBe("failed");
     expect(await retries(f.id)).toEqual([]);
+  });
+
+  it("a delete failed at its 24 h deadline, then scanned again after a long gap: still failed, the clock isn't restarted", async () => {
+    const f = await fixture("gcp");
+    await markPending(
+      f.id,
+      Date.now() - 25 * HOUR,
+      Date.now() - 31 * 60_000,
+      "delete",
+      "reserved",
+    );
+    await markComputeVolumeDeleteRequested(f.id, "human");
+    await getPool().query(
+      "UPDATE compute_volumes SET desired_state='deleted', state='failed', error='stuck' WHERE id=$1",
+      [f.id],
+    );
+    (deleteProviderComputeVolume as jest.Mock).mockRejectedValueOnce(
+      new RetryableComputeWorkError(
+        "a Hyperstack volume is still reserved",
+        new Date(Date.now() + 30_000),
+        null,
+        { state: "reserved", deadline_ms: 24 * HOUR, op: "delete" },
+      ),
+    );
+    const workId = randomUUID();
+    await getPool().query(
+      `INSERT INTO compute_resource_work
+        (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
+       VALUES ($1,'volume',$2,'reconcile_volume',$3,'{}','in_progress',1,'worker-1',NOW(),NOW(),NOW())`,
+      [workId, f.id, `scan:${workId}`],
+    );
+    await processComputeWorkWithLease(
+      {
+        id: workId,
+        resource_kind: "volume",
+        resource_id: f.id,
+        action: "reconcile_volume",
+        idempotency_key: `scan:${workId}`,
+        payload: {},
+        attempt: 1,
+      } as any,
+      "worker-1",
+    );
+    const after = (await getComputeVolumeById(f.id))!;
+    expect(after.state).toBe("failed");
+    expect(after.error).toMatch(/stuck in reserved since/);
+    expect(await retryRows(f.id)).toEqual([]);
+    expect((after.metadata as any).provider_pending.since).toBe(
+      new Date(
+        Date.parse((after.metadata as any).provider_pending.since),
+      ).toISOString(),
+    );
+  });
+});
+
+describe("other writers never disturb the pending record or the provider's", () => {
+  const plainVolume = async () => {
+    const owner = randomUUID();
+    const id = randomUUID();
+    await getPool().query("INSERT INTO accounts (account_id) VALUES ($1)", [
+      owner,
+    ]);
+    await getPool().query(
+      `INSERT INTO compute_volumes (id,name,owner_account_id,owning_bay_id,provider,region,zone,role,funding_mode,
+      size_gb,desired_size_gb,effective_size_gb,state,desired_state,attachment_state,attachment_generation,created_at,metadata)
+      VALUES ($1,'plain-home',$2,$3,'gcp','us-central1','us-central1-a','home','account-prepaid',10,10,10,'provisioning','ready','detached',0,NOW(),
+      '{"billing":{"rate":{"hourly_cost_usd":"0.01"}}}')`,
+      [id, owner, getConfiguredBayId()],
+    );
+    return id;
+  };
+  const marker = {
+    state: "creating",
+    op: "create",
+    since: "2026-12-20T00:00:00.000Z",
+    last_seen: "2026-12-20T00:01:00.000Z",
+  };
+  // (the owner's lane isn't allowed, so the sweep records the volume as
+  //  unfunded; set on the mocked module, removed after each test)
+  const admission = () =>
+    jest.requireMock("@cocalc/server/project-host/admission") as any;
+  const unfunded = (snapshot: () => Promise<any> = async () => ({})) => {
+    admission().getDedicatedHostPolicySnapshotForAccount = snapshot;
+    admission().applyDedicatedHostFundingModeOverride = (s: any) => s;
+    admission().selectDedicatedHostFundingLane = () => "none";
+  };
+  afterEach(() => {
+    delete admission().getDedicatedHostPolicySnapshotForAccount;
+    delete admission().applyDedicatedHostFundingModeOverride;
+    delete admission().selectDedicatedHostFundingLane;
+  });
+
+  it("an unfunded-volume sweep writes only its enforcement state: the pending record stays", async () => {
+    const id = await plainVolume();
+    await setComputeVolumeProviderPending(id, marker, { onlyIfNotReady: true });
+    unfunded();
+    await enforceComputeVolumeFunding();
+    const v = (await getComputeVolumeById(id))!;
+    expect((v.metadata as any).provider_pending).toEqual(marker);
+    expect((v.metadata as any).billing.enforcement.state).toBe("unfunded");
+  });
+
+  it("a sweep that read the volume before it became ready leaves it ready, with the provider's record and no pending record", async () => {
+    const id = await plainVolume();
+    await setComputeVolumeProviderPending(id, marker, { onlyIfNotReady: true });
+    let release!: () => void;
+    const paused = new Promise<void>((r) => (release = r));
+    let reached!: () => void;
+    const atPolicy = new Promise<void>((r) => (reached = r));
+    unfunded(async () => {
+      reached();
+      await paused;
+      return {};
+    });
+    const sweep = enforceComputeVolumeFunding();
+    await atPolicy;
+    // meanwhile the volume becomes ready (as reconcile records it)
+    const v = (await getComputeVolumeById(id))!;
+    await updateComputeVolume(id, {
+      state: "ready",
+      ready_at: new Date(),
+      metadata: { ...(v.metadata ?? {}), provider: { id: "91", size_gb: 10 } },
+    } as any);
+    await clearComputeVolumeProviderPending(id);
+    release();
+    await sweep;
+    const after = (await getComputeVolumeById(id))!;
+    expect(after.state).toBe("ready");
+    expect((after.metadata as any).provider).toMatchObject({ id: "91" });
+    expect((after.metadata as any).provider_pending).toBeUndefined();
+  });
+
+  it("a whole-metadata write from an old snapshot neither erases nor brings back the pending record", async () => {
+    const id = await plainVolume();
+    const old = (await getComputeVolumeById(id))!;
+    await setComputeVolumeProviderPending(id, marker, { onlyIfNotReady: true });
+    await updateComputeVolume(id, { metadata: old.metadata });
+    expect(
+      ((await getComputeVolumeById(id))!.metadata as any).provider_pending,
+    ).toEqual(marker);
+    const withRecord = (await getComputeVolumeById(id))!;
+    await clearComputeVolumeProviderPending(id);
+    await updateComputeVolume(id, { metadata: withRecord.metadata });
+    expect(
+      ((await getComputeVolumeById(id))!.metadata as any).provider_pending,
+    ).toBeUndefined();
+  });
+
+  it("a create's pending record is never written on a volume that is ready", async () => {
+    const id = await plainVolume();
+    await updateComputeVolume(id, { ready_at: new Date() } as any);
+    expect(
+      await setComputeVolumeProviderPending(id, marker, {
+        onlyIfNotReady: true,
+      }),
+    ).toBe(false);
+    expect(
+      ((await getComputeVolumeById(id))!.metadata as any).provider_pending,
+    ).toBeUndefined();
+  });
+});
+
+describe("an operator settles a failed volume that never became ready", () => {
+  it("its course reservation is released (nothing charged), and the course pool can then close", async () => {
+    const f = await fixture("gcp");
+    (ensureProviderComputeVolume as jest.Mock).mockRejectedValueOnce(
+      new Error("stuck in creating since earlier"),
+    );
+    await expect(work(f.id, "provision_volume")).rejects.toThrow();
+    await getPool().query(
+      "UPDATE compute_volumes SET state='failed' WHERE id=$1",
+      [f.id],
+    );
+    const admin = randomUUID();
+    const settled = await settleNeverCreatedComputeVolume({
+      volume_id: f.id,
+      actor_account_id: admin,
+      reason: "no such volume in the provider console",
+    });
+    expect(settled.deleted_at).toBeTruthy();
+    const {
+      rows: [reservation],
+    } = await getPool().query(
+      "SELECT state,spent_usd,released_usd FROM compute_funding_reservations WHERE resource_id=$1",
+      [f.id],
+    );
+    expect(reservation.state).toBe("settled");
+    expect(Number(reservation.spent_usd)).toBe(0);
+    expect(Number(reservation.released_usd)).toBeGreaterThan(0);
+    const {
+      rows: [pool],
+    } = await getPool().query(
+      "SELECT reserved_usd FROM compute_funding_pools WHERE id=$1",
+      [f.source.pool_id],
+    );
+    expect(Number(pool.reserved_usd)).toBe(0);
+    await getPool().query(
+      "UPDATE compute_funding_pools SET state='closing' WHERE id=$1",
+      [f.source.pool_id],
+    );
+    const closed = await withFundingAccountTransaction(f.payer, (db) =>
+      finalizeClosingCourseFundingPoolInTransaction(db, {
+        payer_account_id: f.payer,
+        pool_id: f.source.pool_id,
+        operation_id: randomUUID(),
+        home_bay_by_account_id: {
+          [f.payer]: getConfiguredBayId(),
+          [f.student]: getConfiguredBayId(),
+        },
+      }),
+    );
+    expect(closed).toBe(true);
+    const events = await getPool().query(
+      `SELECT actor_account_id, details FROM compute_resource_events
+        WHERE resource_kind='volume' AND resource_id=$1 AND action='settle_never_created'`,
+      [f.id],
+    );
+    expect(events.rows).toEqual([
+      {
+        actor_account_id: admin,
+        details: { reason: "no such volume in the provider console" },
+      },
+    ]);
+  });
+
+  it.each([
+    [
+      "became ready",
+      "UPDATE compute_volumes SET state='failed', ready_at=NOW() WHERE id=$1",
+    ],
+    [
+      "isn't failed",
+      "UPDATE compute_volumes SET state='provisioning' WHERE id=$1",
+    ],
+  ])("refused for a volume that %s", async (_what, sql) => {
+    const f = await fixture("gcp");
+    await getPool().query(sql, [f.id]);
+    await expect(
+      settleNeverCreatedComputeVolume({
+        volume_id: f.id,
+        actor_account_id: randomUUID(),
+        reason: "checked",
+      }),
+    ).rejects.toThrow("only a failed volume that never became ready");
+    expect((await getComputeVolumeById(f.id))!.deleted_at).toBeFalsy();
   });
 });

@@ -74,6 +74,7 @@ export const HYPERSTACK_VOLUME_DELETE_PENDING_DEADLINE_MS = 24 * 60 * 60_000;
 async function pendingIsRetryable<T>(
   f: () => Promise<T>,
   deadline_ms = HYPERSTACK_VOLUME_PENDING_DEADLINE_MS,
+  op: "create" | "delete" = "create",
 ): Promise<T> {
   try {
     return await f();
@@ -83,7 +84,7 @@ async function pendingIsRetryable<T>(
         (err as Error).message,
         new Date(Date.now() + HYPERSTACK_VOLUME_PENDING_RETRY_MS),
         null,
-        { state: (err as any).state ?? "a pending state", deadline_ms },
+        { state: (err as any).state ?? "a pending state", deadline_ms, op },
       );
     }
     throw err;
@@ -488,27 +489,31 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
     // fresh read the delete makes; a volume adopted without a recorded id
     // also keeps its size.
     delete: async (volume, creds) =>
-      await pendingIsRetryable(async () => {
-        const id = recordedVolumeId(volume);
-        if (id != null) {
-          const found = await findVolume(volume, creds); // (identity check)
-          if (found)
-            await hyperstackCloud.deleteVolume(id, creds, {
-              name: volume.provider_disk_id,
-            });
-          return;
-        }
-        const found = await findVolume(volume, creds);
-        if (!found) {
-          throw new Error(
-            `Hyperstack volume '${volume.provider_disk_id}' has no recorded id and isn't found by name; it is not taken as deleted`,
-          );
-        }
-        await hyperstackCloud.deleteVolume(found.id, creds, {
-          name: volume.provider_disk_id,
-          size_gb: volume.desired_size_gb,
-        });
-      }, HYPERSTACK_VOLUME_DELETE_PENDING_DEADLINE_MS),
+      await pendingIsRetryable(
+        async () => {
+          const id = recordedVolumeId(volume);
+          if (id != null) {
+            const found = await findVolume(volume, creds); // (identity check)
+            if (found)
+              await hyperstackCloud.deleteVolume(id, creds, {
+                name: volume.provider_disk_id,
+              });
+            return;
+          }
+          const found = await findVolume(volume, creds);
+          if (!found) {
+            throw new Error(
+              `Hyperstack volume '${volume.provider_disk_id}' has no recorded id and isn't found by name; it is not taken as deleted`,
+            );
+          }
+          await hyperstackCloud.deleteVolume(found.id, creds, {
+            name: volume.provider_disk_id,
+            size_gb: volume.desired_size_gb,
+          });
+        },
+        HYPERSTACK_VOLUME_DELETE_PENDING_DEADLINE_MS,
+        "delete",
+      ),
     // A stopped Hyperstack VM has no instance to detach from.
     detachFromStoppedVm: async () => {},
     attachToRunningVm: async (vm, volume, creds) => {
