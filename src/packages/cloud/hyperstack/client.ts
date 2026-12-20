@@ -221,6 +221,10 @@ export async function listAllPages<T extends { id?: number }>(
   url: string,
   field: string,
   extra: Record<string, unknown> = {},
+  /** each page's items as they arrive, before the rest is read: what a page
+   * shows is known even if a later page fails (absence still needs the
+   * complete list, which is only what this returns) */
+  onPage?: (items: T[]) => Promise<void>,
 ): Promise<T[]> {
   const all: T[] = [];
   const ids = new Set<number>();
@@ -233,6 +237,10 @@ export async function listAllPages<T extends { id?: number }>(
     });
     const items = reply?.[field];
     const count = reply?.count;
+    // (what this page shows is reported first, before any check of the list
+    //  as a whole: a match is known even if the listing is then refused as
+    //  incomplete, which never proves absence)
+    if (Array.isArray(items)) await onPage?.(items as T[]);
     if (!Array.isArray(items) || typeof count !== "number" || count < 0) {
       throw Error(
         `Hyperstack returned an incomplete ${field} list (page ${page} without its ${Array.isArray(items) ? "count" : field}); nothing is taken from it`,
@@ -770,11 +778,15 @@ export async function getVolume(id: number): Promise<VolumeDetails> {
  * case-insensitive), across all pages of GET core/volumes, never cached. */
 /** Every volume, or those matching `search` (all pages, the count checked:
  * see listAllPages). */
-export async function searchVolumes(search?: string): Promise<VolumeDetails[]> {
+export async function searchVolumes(
+  search?: string,
+  onPage?: (volumes: VolumeDetails[]) => Promise<void>,
+): Promise<VolumeDetails[]> {
   return await listAllPages<VolumeDetails>(
     "core/volumes",
     "volumes",
     search == null ? {} : { search },
+    onPage,
   );
 }
 

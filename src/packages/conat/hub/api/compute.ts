@@ -528,6 +528,7 @@ export const compute = {
   listCloudVolumes: authFirstRequireAccount,
   deleteCloudVolume: authFirstRequireAccount,
   planCloudVolumeRepair: authFirstRequireAccount,
+  settleNeverCreatedCloudVolume: authFirstRequireAccount,
   getCloudVolumeRepairPlan: authFirstRequireAccount,
   applyCloudVolumeRepairPlan: authFirstRequireAccount,
   renewCloudVolume: authFirstRequireAccount,
@@ -714,6 +715,34 @@ export interface ComputeApi
     id: string;
     idempotency_key: string;
   }) => Promise<ComputeCloudVolume[]>;
+  /** Site admins only, fresh auth with a second factor: settle a volume
+   * that never became ready and failed, and that the provider never
+   * reported (no pending provider state, no recorded provider id), after the
+   * admin has checked the provider that no disk was made for it. The volume
+   * is recorded deleted and its funding settles (a course reservation is
+   * released; nothing is charged). On the bay that owns it, addressed by
+   * that bay and the volume's id; audited with the evidence. */
+  settleNeverCreatedCloudVolume: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    bay_id: string;
+    volume_id: string;
+    /** what the admin checked: the volume's provider, region and provider
+     * name, and when (ISO time, within the last 7 days) */
+    evidence: {
+      provider: string;
+      region: string;
+      searched: string;
+      checked_at: string;
+      note?: string;
+    };
+  }) => Promise<{
+    volume_id: string;
+    state: string;
+    /** false: settled, its funding left to the recovery sweep */
+    billing_closed: boolean;
+  }>;
   /** Site admins only, fresh auth with a second factor: a dry run of the
    * repair of a cloud /home volume's saved copy (HEAD), on the bay that owns
    * it, addressed by that bay and the volume's id. Returns the plan

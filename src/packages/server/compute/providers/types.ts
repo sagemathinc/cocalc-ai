@@ -68,6 +68,14 @@ export interface ProviderInventoryRequest {
   includeVmName: (name?: string) => boolean;
   includeDiskName: (name?: string) => boolean;
   includeAddress: (opts: { name?: string; id: string }) => boolean;
+  /** told of each disk as its page of the listing arrives, before any
+   * other page or service is waited on */
+  onDiskSeen?: (disk: {
+    provider: ManagedComputeProviderId;
+    name: string;
+    id?: string;
+    status?: string;
+  }) => Promise<void>;
 }
 
 export interface ProviderInventory {
@@ -107,15 +115,53 @@ export interface ProviderVolumeSpec {
   labels: Record<string, string>;
 }
 
+/** Told of a positive sighting of a volume that may be the row's (its name
+ * listed, its recorded id read, a create's response): kept on the row before
+ * any further request that could fail. Throws (retryably) when it can't be
+ * kept, so nothing proceeds on an unrecorded sighting. */
+export type ProviderVolumeSeenHook = (seen: {
+  state: string;
+  id?: string;
+  name?: string;
+}) => Promise<void>;
+
 export interface ProviderComputeVolumeOps {
-  ensure(volume: ComputeVolumeRow, spec: ProviderVolumeSpec, creds: any): any;
-  inspect(volume: ComputeVolumeRow, creds: any): any;
+  /** `beforeCreate` records the create attempt (and throws when it can't be
+   * recorded): awaited immediately before the call that may create, after
+   * any lookup, adoption or deferral the adapter does itself. Never on a
+   * path that defers: a deferral that recorded an attempt would move its
+   * own window forward and never create. (Where the lookup and the create
+   * are one provider call, it is awaited before that call.) */
+  ensure(
+    volume: ComputeVolumeRow,
+    spec: ProviderVolumeSpec,
+    creds: any,
+    beforeCreate: () => Promise<void>,
+    onSeen?: ProviderVolumeSeenHook,
+  ): any;
+  inspect(
+    volume: ComputeVolumeRow,
+    creds: any,
+    onSeen?: ProviderVolumeSeenHook,
+  ): any;
+  /** For settling a volume that never became ready: true only on an
+   * explicit, complete, authoritative answer that the provider has no
+   * volume of its name; false when any volume of its name is found (no
+   * proof of identity needed); throws on anything ambiguous (an incomplete
+   * list, an error, a malformed reply). Read-only: it makes its own provider
+   * context and refuses rather than do any first-use setup there. A provider
+   * without it can't have a volume settled that way. */
+  settlementAbsent?(volume: ComputeVolumeRow): Promise<boolean>;
   resize(
     volume: ComputeVolumeRow,
     spec: { name: string; size_gb: number },
     creds: any,
   ): Promise<void>;
-  delete(volume: ComputeVolumeRow, creds: any): Promise<void>;
+  delete(
+    volume: ComputeVolumeRow,
+    creds: any,
+    onSeen?: ProviderVolumeSeenHook,
+  ): Promise<void>;
   /** capabilities.homeVolumeAttach "after-create": attach the VM's home
    * volume to its running instance and return the /dev/disk/by-id path the
    * provider reports for it. */

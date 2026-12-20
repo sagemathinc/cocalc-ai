@@ -294,6 +294,9 @@ function addVolume(status = "available", extra: Partial<FakeVolume> = {}) {
   return id;
 }
 
+// (the caller's record of the attempt, required before any create)
+const recordAttempt = { beforeCreate: async () => {} };
+
 describe("status mapping", () => {
   it.each([
     ["ACTIVE", "1.2.3.4", "running", "ACTIVE", false],
@@ -885,6 +888,7 @@ describe("volumes", () => {
     const created = await cloud.createVolume(
       { name: "cocalc-vol-abc", size_gb: 50, region: "CANADA-1" },
       creds,
+      recordAttempt,
     );
     expect(created).toMatchObject({
       name: "cocalc-vol-abc",
@@ -894,6 +898,7 @@ describe("volumes", () => {
     const again = await cloud.createVolume(
       { name: "cocalc-vol-abc", size_gb: 50, region: "CANADA-1" },
       creds,
+      recordAttempt,
     );
     expect(again.id).toBe(created.id);
     expect(
@@ -918,6 +923,7 @@ describe("volumes", () => {
         cloud.createVolume(
           { name: "cocalc-vol-abc", size_gb: 50, region: "CANADA-1" },
           creds,
+          recordAttempt,
         ),
       ).rejects.toThrow("it was not adopted, and no volume was created");
       expect(
@@ -950,6 +956,7 @@ describe("volumes", () => {
       const create = cloud.createVolume(
         { name: "cocalc-vol-race", size_gb: 50, region: "CANADA-1" },
         creds,
+        recordAttempt,
       );
       if (adopted) {
         expect((await create).id).toBe(raced.id);
@@ -1406,6 +1413,7 @@ describe("a volume is adopted only on positive evidence that it is free", () => 
     cloud.createVolume(
       { name: "cocalc-vol-adopt", size_gb: 50, region: "CANADA-1" },
       creds,
+      recordAttempt,
     );
   const existing = (status: any) =>
     addVolume("available", {

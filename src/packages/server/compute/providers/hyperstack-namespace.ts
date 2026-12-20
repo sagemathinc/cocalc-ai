@@ -214,7 +214,14 @@ async function accountHoldsPrefix(prefix: string): Promise<string[]> {
  * account already holds anything under the prefix, or another's claim).
  * Throws, so nothing is done on Hyperstack, otherwise. The caller has set
  * the API key. */
-export async function requireHyperstackNamespace(): Promise<HyperstackNamespace> {
+export async function requireHyperstackNamespace(
+  opts: {
+    /** only an existing, verified binding and claim: refused, before any
+     * change on Hyperstack or here, when this hub hasn't bound one yet (for
+     * read-only checks, e.g. a settlement's strict read) */
+    existingOnly?: boolean;
+  } = {},
+): Promise<HyperstackNamespace> {
   const settings: Record<string, any> = await getServerSettings();
   const namespace = `${settings[HYPERSTACK_NAMESPACE_SETTING] ?? ""}`.trim();
   if (!HYPERSTACK_NAMESPACE_PATTERN.test(namespace)) {
@@ -244,6 +251,11 @@ export async function requireHyperstackNamespace(): Promise<HyperstackNamespace>
       );
     }
     return { namespace, prefix };
+  }
+  if (opts.existingOnly) {
+    throw new Error(
+      `this hub has no Hyperstack namespace binding yet, and this read-only check doesn't make one; nothing was done`,
+    );
   }
   // first use
   const claim = await readClaim(prefix);

@@ -7,6 +7,13 @@
 // delegated to the adapter from ./providers (see ./providers/types.ts); this
 // file must not branch on provider ids.
 
+import {
+  recordComputeVolumeCreateAttempt,
+  recordComputeVolumeProviderSeen,
+} from "./volume-db";
+import { ProviderSightingUnrecordedError } from "./retryable-error";
+import { keepVolumeSighting } from "./provider-sighting";
+import type { ProviderVolumeSeenHook } from "./providers/types";
 import type { HostRuntime, HostSpec, RemoteInstance } from "@cocalc/cloud";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -796,6 +803,7 @@ export async function getProviderComputePublicEgressBytes(opts: {
 export async function listProviderComputeInventory(opts: {
   vms: ComputeVmRow[];
   volumes: ComputeVolumeRow[];
+  onDiskSeen?: import("./providers/types").ProviderInventoryRequest["onDiskSeen"];
 }) {
   const instances: ProviderInventoryInstance[] = [];
   const disks: ProviderInventoryDisk[] = [];
@@ -841,6 +849,7 @@ export async function listProviderComputeInventory(opts: {
       includeVmName,
       includeDiskName,
       includeAddress,
+      onDiskSeen: opts.onDiskSeen,
     });
     if (!observed) continue;
     instances.push(...observed.instances);
@@ -1439,12 +1448,107 @@ export async function ensureProviderComputeVolume(volume: ComputeVolumeRow) {
       owner: volume.owner_account_id.replaceAll("-", "").slice(0, 40),
     },
   };
-  return await requireVolumeOps(volume.provider).ensure(volume, spec, creds);
+  // (recorded by every provider's ensure immediately before its create call,
+  //  never on a lookup, adoption or deferral: a create whose result is lost
+  //  leaves this, so its outcome isn't taken as known, and an ensure that
+  //  creates nothing leaves the earlier attempt's time as it was)
+  const beforeCreate = async () => {
+    if (!(await recordComputeVolumeCreateAttempt(volume.id))) {
+      // (stopped before the provider is asked: nothing is created)
+      throw new Error(
+        `volume ${volume.id} wasn't recorded as being created (its work no longer holds it, or it is deleted or being deleted): nothing was created`,
+      );
+    }
+  };
+  const onSeen = providerVolumeSeenRecorder(volume);
+  const disk = await requireVolumeOps(volume.provider).ensure(
+    volume,
+    spec,
+    creds,
+    beforeCreate,
+    onSeen,
+  );
+  // (the provider's answer, e.g. a create's response, is a sighting too:
+  //  kept before the caller does anything else with it)
+  if (disk) await onSeen(sightingOf(disk));
+  return disk;
+}
+
+/** Keeps every positive sighting of the volume on its row (provider_seen)
+ * as soon as it happens, before any further request that could fail; a
+ * settlement never settles a volume with one. When it can't be kept, the
+ * work is retried rather than failed, so a failure is never final on an
+ * unrecorded sighting. (Never a ready or deleted row: see
+ * recordComputeVolumeProviderSeen.) */
+function providerVolumeSeenRecorder(
+  volume: ComputeVolumeRow,
+): ProviderVolumeSeenHook {
+  return async (seen) => {
+    // (a ready volume is resolved: a sighting adds nothing)
+    if (volume.ready_at) return;
+    const sighting = {
+      state: `${seen.state}`,
+      ...(seen.id != null ? { id: `${seen.id}` } : {}),
+      ...(seen.name ? { name: `${seen.name}` } : {}),
+      at: new Date().toISOString(),
+    };
+    let recorded: boolean;
+    try {
+      recorded = await recordComputeVolumeProviderSeen(volume.id, sighting);
+    } catch (err) {
+      // (carried by the retry until it is recorded)
+      throw new ProviderSightingUnrecordedError(
+        `the provider reported volume ${volume.id}, but that couldn't be recorded yet (retried): ${err}`,
+        sighting,
+        volume.id,
+      );
+    }
+    // (not written although the volume is unresolved, e.g. this work's lease
+    //  was lost: handed to the volume's own carrier)
+    if (!recorded)
+      await keepVolumeSighting(volume.id, sighting, { recordFirst: false });
+  };
+}
+
+function sightingOf(disk: any): {
+  state: string;
+  id?: string;
+  name?: string;
+} {
+  return {
+    state: `${disk?.status ?? "reported"}`,
+    ...(disk?.id != null ? { id: `${disk.id}` } : {}),
+    ...(disk?.name ? { name: `${disk.name}` } : {}),
+  };
+}
+
+/** The strict provider read a settlement needs (see settlementAbsent):
+ * true only when the provider authoritatively has no volume of the name.
+ * Throws for a provider without such a read. */
+export async function providerComputeVolumeSettlementAbsent(
+  volume: ComputeVolumeRow,
+): Promise<boolean> {
+  const ops = requireVolumeOps(volume.provider);
+  if (!ops.settlementAbsent) {
+    throw new Error(
+      `${getComputeProviderAdapter(volume.provider).capabilities.label} has no strict read that can prove a volume absent, so its volumes aren't settled this way; resolve it at the provider`,
+    );
+  }
+  // (no shared context: that can do a provider's first-use setup; the strict
+  //  read makes its own, read-only)
+  return await ops.settlementAbsent(volume);
 }
 
 export async function inspectProviderComputeVolume(volume: ComputeVolumeRow) {
   const { creds } = await context(volume.provider, volume.region);
-  return await requireVolumeOps(volume.provider).inspect(volume, creds);
+  const onSeen = providerVolumeSeenRecorder(volume);
+  const disk = await requireVolumeOps(volume.provider).inspect(
+    volume,
+    creds,
+    onSeen,
+  );
+  if (disk) await onSeen(sightingOf(disk));
+  return disk;
 }
 
 export async function resizeProviderComputeVolume(volume: ComputeVolumeRow) {
@@ -1459,7 +1563,11 @@ export async function resizeProviderComputeVolume(volume: ComputeVolumeRow) {
 
 export async function deleteProviderComputeVolume(volume: ComputeVolumeRow) {
   const { creds } = await context(volume.provider, volume.region);
-  await requireVolumeOps(volume.provider).delete(volume, creds);
+  await requireVolumeOps(volume.provider).delete(
+    volume,
+    creds,
+    providerVolumeSeenRecorder(volume),
+  );
 }
 
 /** Funded volume cleanup must preserve the VM boot disk and prove detachment

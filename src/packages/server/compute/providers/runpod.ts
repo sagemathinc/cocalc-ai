@@ -372,13 +372,15 @@ export const runpodComputeProviderAdapter: ManagedComputeProviderAdapter = {
   publicEgressBytes: async () => 0,
 
   volumes: {
-    ensure: async (volume, spec, creds) =>
-      runpodVolumeObservation(
+    ensure: async (volume, spec, creds, beforeCreate) => {
+      await beforeCreate();
+      return runpodVolumeObservation(
         await runpodCloud.createVolume(
           { name: spec.name, size_gb: spec.size_gb, region: volume.region },
           creds,
         ),
-      ),
+      );
+    },
     inspect: async (volume, creds) => {
       const found = await findVolume(volume, creds);
       return found

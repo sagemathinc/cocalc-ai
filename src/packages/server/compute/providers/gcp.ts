@@ -939,12 +939,14 @@ chmod 0600 /home/user/.ssh/authorized_keys
   publicEgressBytes: getGcpPublicEgressBytes,
 
   volumes: {
-    ensure: async (volume, spec, creds) => {
+    ensure: async (volume, spec, creds, beforeCreate) => {
       if (volume.disk_type !== "balanced") {
         throw new Error(
           `managed GCP volume '${volume.id}' has invalid disk type '${volume.disk_type}'`,
         );
       }
+      // (one call looks up and creates: recorded before it)
+      await beforeCreate();
       return await gcpProvider.ensurePersistentDisk(
         { ...spec, disk_type: "balanced", zone: requireGcpZone(volume) },
         creds,

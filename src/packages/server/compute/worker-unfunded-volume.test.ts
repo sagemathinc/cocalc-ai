@@ -19,6 +19,10 @@ jest.mock("./volume-db", () => ({
     volumeUpdates.push({ id, patch });
     return { ...volumes.find((v) => v.id === id), ...patch };
   },
+  // (the sweep writes only the enforcement state, on the current row)
+  setComputeVolumeBillingEnforcement: async (id: string, enforcement: any) => {
+    volumeUpdates.push({ id, patch: { metadata: { billing: { enforcement } } } });
+  },
 }));
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),

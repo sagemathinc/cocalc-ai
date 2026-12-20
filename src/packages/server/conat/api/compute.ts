@@ -2402,22 +2402,28 @@ async function resizeVolumeLocal(opts: {
       `compute volume funding transition to '${pendingFundingMode}' is already pending`,
     );
   }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_size_gb: sizeGb,
-    monthly_price_per_gb: (monthlyCost / effectiveSizeGb).toFixed(6),
-    authorized_monthly_cost: monthlyCost.toFixed(6),
-    state: sizeGb === volume.size_gb ? volume.state : "resizing",
-    error: null,
-    metadata: {
-      ...volume.metadata,
-      billing: {
-        ...volume.metadata?.billing,
-        funding_mode: volume.funding_mode,
-        pending_funding_mode: fundingChanging ? fundingMode : null,
-        rate: volumeRate,
+  // (fenced: never on a volume deleted or being deleted meanwhile)
+  const next = await updateComputeVolume(
+    volume.id,
+    {
+      desired_size_gb: sizeGb,
+      monthly_price_per_gb: (monthlyCost / effectiveSizeGb).toFixed(6),
+      authorized_monthly_cost: monthlyCost.toFixed(6),
+      state: sizeGb === volume.size_gb ? volume.state : "resizing",
+      error: null,
+      metadata: {
+        ...volume.metadata,
+        billing: {
+          ...volume.metadata?.billing,
+          funding_mode: volume.funding_mode,
+          pending_funding_mode: fundingChanging ? fundingMode : null,
+          rate: volumeRate,
+        },
       },
     },
-  }))!;
+    { fence: "live" },
+  );
+  if (!next) throw new Error("the volume is deleted or being deleted");
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,
@@ -4976,6 +4982,66 @@ export async function resolveOrphan(opts: {
   );
   if (!resolved) throw new Error("managed compute orphan audit row vanished");
   return resolved;
+}
+
+/** Site admins: settle a volume that never became ready and failed, after
+ * checking the provider's console that no disk was made for it (see
+ * settleNeverCreatedComputeVolume). On the bay that owns it; audited. */
+export async function settleNeverCreatedCloudVolume(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  bay_id: string;
+  volume_id: string;
+  evidence: {
+    provider: string;
+    region: string;
+    searched: string;
+    checked_at: string;
+    note?: string;
+  };
+}): Promise<{ volume_id: string; state: string; billing_closed: boolean }> {
+  const accountId = requireAccount(opts.account_id);
+  if (!(await isAdmin(accountId))) throw new Error("not authorized");
+  const { cloudVolumeRouteAddress } =
+    await import("@cocalc/conat/hub/api/routes");
+  const address = cloudVolumeRouteAddress([opts]);
+  if (!address || address.bay_id !== getConfiguredBayId()) {
+    throw new Error(
+      "a volume is settled on the bay that owns it, addressed by that bay and the volume's id",
+    );
+  }
+  await requireDangerousSessionAuth({
+    account_id: accountId,
+    browser_id: opts.browser_id,
+    session_hash: opts.session_hash,
+    require_second_factor: "if_enabled",
+  });
+  const log = async (value: Record<string, unknown>) =>
+    await centralLog({
+      event: "managed_compute_volume_settle_never_created",
+      value: { account_id: accountId, volume_id: opts.volume_id, ...value },
+    });
+  await log({ status: "requested", evidence: opts.evidence ?? null });
+  const { settleNeverCreatedComputeVolume, SettleNeverCreatedRefused } =
+    await import("@cocalc/server/compute/worker");
+  try {
+    const { volume, billing_closed } = await settleNeverCreatedComputeVolume({
+      volume_id: opts.volume_id,
+      actor_account_id: accountId,
+      evidence: opts.evidence,
+    });
+    await log({ status: "completed", billing_closed });
+    return { volume_id: volume.id, state: volume.state, billing_closed };
+  } catch (err) {
+    // (a refusal changed nothing; any other failure is logged as such: the
+    //  deletion and its audit event commit together or not at all)
+    await log({
+      status: err instanceof SettleNeverCreatedRefused ? "refused" : "failed",
+      error: `${err}`.slice(0, 1000),
+    });
+    throw err;
+  }
 }
 
 /** Site admins: a dry run of the repair of a cloud /home volume's saved

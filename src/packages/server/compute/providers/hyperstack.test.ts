@@ -43,7 +43,9 @@ jest.mock("@cocalc/cloud", () => {
     async getVolume(id: number) {
       return mockVolumesById.get(id);
     }
-    async createVolume(opts: any) {
+    async createVolume(opts: any, _creds: any, hooks: any = {}) {
+      // (as the real class: the attempt recorded right before the request)
+      await hooks.beforeCreate?.();
       mockVolumeCreates.push(opts);
       return {
         id: 99,
@@ -101,6 +103,11 @@ import {
   isHyperstackNoCapacityError,
 } from "./hyperstack";
 import { isComputeCapacityError } from "./types";
+import {
+  ProviderVolumeObservedError,
+  RetryableComputeWorkError,
+  UNKNOWN_CREATE_OUTCOME_STATE,
+} from "../retryable-error";
 
 const creds = { apiKey: "k", prefix: "cocalc-vm" };
 const rule = (port: number, extra: any = {}) => ({
@@ -669,10 +676,19 @@ describe("a create whose outcome was never recorded is resolved before any new c
       attemptedAgoMs == null
         ? {}
         : {
-            hyperstack_create_attempted_at: new Date(
-              Date.now() - attemptedAgoMs,
-            ).toISOString(),
+            provider_create_attempt: {
+              op: "create",
+              at: new Date(Date.now() - attemptedAgoMs).toISOString(),
+            },
           },
+  });
+  // (the generic layer's record of the attempt: when, relative to creates)
+  const recorded: number[] = [];
+  const beforeCreate = async () => {
+    recorded.push(mockVolumeCreates.length);
+  };
+  beforeEach(() => {
+    recorded.length = 0;
   });
   const made = {
     id: 90,
@@ -683,36 +699,286 @@ describe("a create whose outcome was never recorded is resolved before any new c
     attachments: [],
   };
 
-  it("a first create: the attempt is recorded before the create, then it creates once", async () => {
-    await adapter.volumes!.ensure(row(), spec, creds);
-    expect(mockVolumeUpdates).toEqual([
-      {
-        metadata: {
-          hyperstack_create_attempted_at: expect.any(String),
-        },
-      },
-    ]);
+  it("a first create (no earlier attempt recorded): the attempt is recorded immediately before it, and it creates once", async () => {
+    await adapter.volumes!.ensure(row(), spec, creds, beforeCreate);
+    expect(mockVolumeUpdates).toEqual([]);
     expect(mockVolumeCreates).toHaveLength(1);
+    // (recorded once, when no create had been sent yet)
+    expect(recorded).toEqual([0]);
   });
 
-  it("an earlier attempt, recent, and nothing found yet: refused, nothing created again", async () => {
+  it("an attempt that can't be recorded: nothing is created", async () => {
     await expect(
-      adapter.volumes!.ensure(row(60_000), spec, creds),
-    ).rejects.toThrow("has no known outcome yet");
+      adapter.volumes!.ensure(row(), spec, creds, async () => {
+        throw new Error("nothing was created");
+      }),
+    ).rejects.toThrow("nothing was created");
     expect(mockVolumeCreates).toEqual([]);
-    expect(mockVolumeUpdates).toEqual([]);
+  });
+
+  it("an earlier attempt, recent, and nothing found yet: deferred as a bounded pending create; nothing created, no attempt recorded", async () => {
+    const err = await adapter
+      .volumes!.ensure(row(60_000), spec, creds, beforeCreate)
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(RetryableComputeWorkError);
+    expect(`${err.message}`).toMatch("has no known outcome yet");
+    expect(err.pending).toEqual({
+      state: UNKNOWN_CREATE_OUTCOME_STATE,
+      deadline_ms: 60 * 60_000,
+      op: "create",
+    });
+    expect(mockVolumeCreates).toEqual([]);
+    expect(recorded).toEqual([]);
   });
 
   it("an earlier attempt that did make the volume: adopted (through the adoption checks), no second create", async () => {
     mockVolumes = [made];
     await expect(
-      adapter.volumes!.ensure(row(60_000), spec, creds),
+      adapter.volumes!.ensure(row(60_000), spec, creds, beforeCreate),
     ).resolves.toMatchObject({ id: "90" });
     expect(mockVolumeCreates).toEqual([]);
+    expect(recorded).toEqual([]);
   });
 
   it("an earlier attempt long enough ago, still nothing found: created", async () => {
-    await adapter.volumes!.ensure(row(11 * 60_000), spec, creds);
+    await adapter.volumes!.ensure(row(11 * 60_000), spec, creds, beforeCreate);
     expect(mockVolumeCreates).toHaveLength(1);
+    expect(recorded).toEqual([0]);
+  });
+});
+
+describe("a volume still settling is pending, not failed (the work is retried)", () => {
+  const creds = { apiKey: "k", prefix: "cocalc-hs-abcdef" } as any;
+  const row: any = {
+    id: "vol-row",
+    provider_disk_id: "cocalc-vol-z",
+    region: "CANADA-1",
+    desired_size_gb: 50,
+    metadata: {},
+  };
+  const made = (status: string) => ({
+    id: 91,
+    name: "cocalc-vol-z",
+    size: 50,
+    status,
+    environment: { name: "cocalc-hs-abcdef-canada-1" },
+    attachments: [],
+  });
+
+  it.each(["creating", "reserved"])(
+    "%s: inspect, ensure and delete throw a retryable error that leaves the volume as it is",
+    async (status) => {
+      // (each bounded: 1 hour to create or adopt it, 24 hours to delete it)
+      for (const [call, deadline] of [
+        [() => adapter.volumes!.inspect(row, creds), 60 * 60_000],
+        [
+          () =>
+            adapter.volumes!.ensure(
+              row,
+              { name: "cocalc-vol-z", size_gb: 50 } as any,
+              creds,
+              async () => {
+                throw new Error("no create may be attempted while pending");
+              },
+            ),
+          60 * 60_000,
+        ],
+        [() => adapter.volumes!.delete(row, creds), 24 * 60 * 60_000],
+      ] as const) {
+        mockVolumes = [made(status)];
+        const err = await call().catch((e) => e);
+        expect(err).toBeInstanceOf(RetryableComputeWorkError);
+        expect(err.failureState).toBeNull();
+        expect(err.retryAt.valueOf()).toBeGreaterThan(Date.now());
+        expect(err.pending).toEqual({
+          state: status,
+          deadline_ms: deadline,
+          op: deadline === 24 * 60 * 60_000 ? "delete" : "create",
+        });
+      }
+      expect(mockVolumeCreates).toEqual([]);
+      expect(mockDeletes).toEqual([]);
+    },
+  );
+
+  it("(control) an error state is a refusal, not retryable", async () => {
+    mockVolumes = [made("error")];
+    const err = await adapter.volumes!.inspect(row, creds).catch((e) => e);
+    expect(err).not.toBeInstanceOf(RetryableComputeWorkError);
+    expect(`${err}`).toMatch("not free");
+  });
+
+  it("an earlier create with no known outcome: retryable, at the end of its window", async () => {
+    const attempted = Date.now() - 60_000;
+    const err = await adapter
+      .volumes!.ensure(
+        {
+          ...row,
+          metadata: {
+            provider_create_attempt: {
+              op: "create",
+              at: new Date(attempted).toISOString(),
+            },
+          },
+        },
+        { name: "cocalc-vol-z", size_gb: 50 } as any,
+        creds,
+        async () => {
+          throw new Error("no create may be attempted while deferred");
+        },
+      )
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(RetryableComputeWorkError);
+    expect(err.failureState).toBeNull();
+    expect(err.retryAt.valueOf()).toBe(attempted + 10 * 60_000);
+    expect(mockVolumeCreates).toEqual([]);
+  });
+});
+
+describe("the strict read a settlement needs", () => {
+  const creds = { apiKey: "k", prefix: "cocalc-hs-abcdef" } as any;
+  const row: any = {
+    provider_disk_id: "cocalc-vol-s",
+    region: "CANADA-1",
+    metadata: {},
+  };
+  const absent = () => adapter.volumes!.settlementAbsent!(row);
+
+  it("no volume of the name in the complete list: absent", async () => {
+    mockVolumes = [
+      { id: 1, name: "cocalc-vol-other", environment: { name: "e" } },
+    ];
+    await expect(absent()).resolves.toBe(true);
+  });
+
+  it.each([
+    ["in another site's environment", { environment: { name: "other-env" } }],
+    ["with no environment at all", {}],
+    ["differing only in case", { name: "COCALC-VOL-S" }],
+    ["padded with whitespace", { name: " cocalc-vol-s " }],
+    ["shortened by the provider", { name: "cocalc-vol" }],
+    ["with a suffix appended", { name: "cocalc-vol-s-clone" }],
+  ])("a volume of the name %s: present (blocks)", async (_what, extra) => {
+    mockVolumes = [{ id: 2, name: "cocalc-vol-s", ...extra }];
+    await expect(absent()).resolves.toBe(false);
+  });
+
+  it.each([
+    ["no name", null],
+    ["a number", 42],
+    ["whitespace only", "   "],
+    ["padded", " cocalc-vol-s"],
+    ["upper case", "COCALC-VOL-S"],
+  ])(
+    "a target name that is %s: refused before any read, never absent",
+    async (_what, name) => {
+      await expect(
+        adapter.volumes!.settlementAbsent!({ ...row, provider_disk_id: name }),
+      ).rejects.toThrow("can't be proved absent");
+    },
+  );
+
+  it("an incomplete or malformed list: refused, never taken as absent", async () => {
+    const client = jest.requireMock("@cocalc/cloud/hyperstack/client") as any;
+    const real = client.searchVolumes;
+    client.searchVolumes = async () => {
+      throw new Error("Hyperstack returned an incomplete volumes list");
+    };
+    try {
+      await expect(absent()).rejects.toThrow("incomplete");
+    } finally {
+      client.searchVolumes = real;
+    }
+  });
+});
+
+describe("a volume of this row's name or id that can't be used is a report, kept by the worker", () => {
+  const creds = { apiKey: "k", prefix: "cocalc-hs-abcdef" } as any;
+  const spec = { name: "cocalc-vol-o", size_gb: 50 } as any;
+  const row = (metadata: any = {}): any => ({
+    id: "vol-o",
+    provider_disk_id: "cocalc-vol-o",
+    region: "CANADA-1",
+    desired_size_gb: 50,
+    metadata,
+  });
+  const volume = (extra: any = {}) => ({
+    id: 456,
+    name: "cocalc-vol-o",
+    size: 50,
+    status: "available",
+    environment: { name: "cocalc-hs-abcdef-canada-1" },
+    attachments: [],
+    ...extra,
+  });
+  const noCreate = async () => {
+    throw new Error("no create may be attempted");
+  };
+
+  it.each([
+    ["in state error", [volume({ status: "error" })], "error"],
+    ["in state deleting", [volume({ status: "deleting" })], "deleting"],
+    ["at another size", [volume({ size: 60 })], "elsewhere or another size"],
+    ["twice", [volume(), volume({ id: 457 })], "more than one of the name"],
+  ])(
+    "found %s: an observation (state and id), nothing created",
+    async (_what, volumes, state) => {
+      mockVolumes = volumes;
+      for (const v of volumes) mockVolumesById.set(v.id, v);
+      const err = await adapter
+        .volumes!.ensure(row(), spec, creds, noCreate)
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(ProviderVolumeObservedError);
+      expect(err.observed).toMatchObject({ state, id: "456" });
+      expect(mockVolumeCreates).toEqual([]);
+    },
+  );
+
+  it("found but not readable again as this one: an observation", async () => {
+    mockVolumes = [volume()];
+    mockVolumesById.set(456, volume({ name: "someone-else" }));
+    const err = await adapter
+      .volumes!.ensure(row(), spec, creds, noCreate)
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderVolumeObservedError);
+    expect(err.observed).toMatchObject({
+      state: "not readable again",
+      id: "456",
+    });
+  });
+
+  it("the recorded id now holds another volume: an observation", async () => {
+    mockVolumesById.set(456, volume({ name: "cocalc-vol-other" }));
+    const err = await adapter
+      .volumes!.inspect(row({ provider: { id: "456" } }), creds)
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderVolumeObservedError);
+    expect(err.observed).toMatchObject({
+      state: "recorded id holds another volume",
+      id: "456",
+      name: "cocalc-vol-other",
+    });
+  });
+
+  it("(control) nothing of the name: no observation, created", async () => {
+    const err = await adapter
+      .volumes!.ensure(row(), spec, creds, async () => {})
+      .catch((e) => e);
+    expect(err).not.toBeInstanceOf(Error);
+    expect(mockVolumeCreates).toHaveLength(1);
+  });
+});
+
+describe("the observation of a Hyperstack volume", () => {
+  it("attachments that aren't a list are read as none", () => {
+    expect(
+      hyperstackVolumeObservation({
+        id: 1,
+        name: "cocalc-vol-a",
+        size: 10,
+        status: "available",
+        attachments: { instance_id: 5 },
+      } as any),
+    ).toMatchObject({ id: "1", users: [] });
   });
 });

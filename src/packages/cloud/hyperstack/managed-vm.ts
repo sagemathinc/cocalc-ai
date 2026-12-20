@@ -408,8 +408,20 @@ async function waitForActive(
 }
 
 /** The volumes with exactly this name, from every page of the list. */
-async function findVolumesByName(name: string): Promise<VolumeDetails[]> {
-  return (await searchVolumes(name)).filter((v) => v.name === name);
+async function findVolumesByName(
+  name: string,
+  // (each exact match told as its page arrives, before later pages)
+  onMatch?: (volume: VolumeDetails) => Promise<void>,
+): Promise<VolumeDetails[]> {
+  return (
+    await searchVolumes(
+      name,
+      onMatch &&
+        (async (page) => {
+          for (const v of page) if (v?.name === name) await onMatch(v);
+        }),
+    )
+  ).filter((v) => v.name === name);
 }
 
 function isFree(volume: VolumeDetails | undefined): boolean {
@@ -586,13 +598,34 @@ export async function adoptableVolume(
    * create: never make a second of the name), or "ignore" (a lookup of this
    * site's volume: another site's is not it, and never blocks it) */
   elsewhere: "refuse" | "ignore" = "refuse",
+  /** told of the first positive sighting (a volume of the name listed),
+   * before any further request that could fail */
+  onSeen?: (seen: {
+    state: string;
+    id?: number;
+    name?: string;
+  }) => Promise<void>,
 ): Promise<VolumeDetails | undefined> {
-  const named = (await findVolumesByName(opts.name)).filter(
-    (v) =>
-      elsewhere === "refuse" ||
-      `${v.environment?.name ?? ""}`.toLowerCase() ===
-        environment_name.toLowerCase(),
-  );
+  const counts = (v: VolumeDetails) =>
+    elsewhere === "refuse" ||
+    `${v.environment?.name ?? ""}`.toLowerCase() ===
+      environment_name.toLowerCase();
+  // (each sighting told as its page arrives: a later page that fails can't
+  //  lose it)
+  const named = (
+    await findVolumesByName(
+      opts.name,
+      onSeen &&
+        (async (v) => {
+          if (!counts(v)) return;
+          await onSeen({
+            state: `${v.status ?? "listed"}`,
+            id: v.id,
+            name: opts.name,
+          });
+        }),
+    )
+  ).filter(counts);
   if (named.length === 0) return undefined;
   const ours = named.filter(
     (v) =>
@@ -600,12 +633,20 @@ export async function adoptableVolume(
         environment_name.toLowerCase() && Number(v.size) === opts.size_gb,
   );
   if (ours.length !== 1 || named.length !== 1) {
-    throw new Error(
+    throw new HyperstackVolumeObservedError(
       `a Hyperstack volume named '${opts.name}' already exists ${
         ours.length === 0
           ? "outside this deployment's environment or at another size"
           : "more than once"
       }; it was not adopted, and no volume was created`,
+      {
+        state:
+          ours.length === 0
+            ? "elsewhere or another size"
+            : "more than one of the name",
+        id: named[0]?.id,
+        name: opts.name,
+      },
     );
   }
   // (read fresh by id, identity checked again: a volume this create made is
@@ -620,8 +661,9 @@ export async function adoptableVolume(
       ? read.value
       : undefined;
   if (!fresh) {
-    throw new Error(
+    throw new HyperstackVolumeObservedError(
       `a Hyperstack volume named '${opts.name}' already exists but couldn't be read again as this one; it was not adopted, and no volume was created`,
+      { state: "not readable again", id: ours[0].id, name: opts.name },
     );
   }
   // (adopted only on POSITIVE evidence that it is free: "available", with no
@@ -630,13 +672,53 @@ export async function adoptableVolume(
   if (confirmedFreeOf(fresh)) return fresh;
   const status = `${fresh.status ?? ""}`.toLowerCase();
   if (ADOPTION_PENDING_STATES.has(status)) {
-    throw new Error(
+    throw new HyperstackVolumePendingError(
       `a Hyperstack volume named '${opts.name}' is still ${status}; it is adopted once available (retried), and no volume was created`,
+      status,
     );
   }
-  throw new Error(
+  throw new HyperstackVolumeObservedError(
     `a Hyperstack volume named '${opts.name}' already exists in state '${fresh.status ?? "(none)"}', not free; it was not adopted, and no volume was created`,
+    { state: `${fresh.status ?? "(none)"}`, id: fresh.id, name: opts.name },
   );
+}
+
+/** A volume of this name (or recorded id) found at Hyperstack that can't be
+ * used (not free, a duplicate, the wrong size, unreadable): a positive
+ * report the caller keeps, not a retryable state. */
+export class HyperstackVolumeObservedError extends Error {
+  readonly code = "hyperstack_volume_observed";
+  constructor(
+    message: string,
+    readonly observed: { state: string; id?: number; name?: string },
+  ) {
+    super(message);
+    this.name = "HyperstackVolumeObservedError";
+  }
+}
+
+export function isHyperstackVolumeObservedError(
+  err: unknown,
+): err is HyperstackVolumeObservedError {
+  return (err as any)?.code === "hyperstack_volume_observed";
+}
+
+/** A volume still settling (creating, reserved): not a failure; the work is
+ * tried again. */
+export class HyperstackVolumePendingError extends Error {
+  readonly code = "hyperstack_volume_pending";
+  constructor(
+    message: string,
+    /** the volume's state, e.g. "creating" */
+    readonly state?: string,
+  ) {
+    super(message);
+    this.name = "HyperstackVolumePendingError";
+  }
+}
+
+export function isHyperstackVolumePendingError(err: unknown): boolean {
+  return (err as any)?.code === "hyperstack_volume_pending";
 }
 
 // (states a volume passes through on its own to "available": just created,
@@ -832,15 +914,35 @@ export class HyperstackManagedVmCloud implements CloudProvider {
   async createVolume(
     opts: { name: string; size_gb: number; region: string },
     creds: HyperstackManagedVmCreds,
+    hooks: {
+      /** awaited immediately before the create request itself, after this
+       * method's own lookup (an existing volume is adopted, or a pending one
+       * throws) and the environment's setup: never when nothing is sent.
+       * Required: no create is sent without its attempt being recorded. */
+      beforeCreate: () => Promise<void>;
+      /** told of a volume of the name found by this method's own lookup,
+       * before any further request */
+      onSeen?: (seen: {
+        state: string;
+        id?: number;
+        name?: string;
+      }) => Promise<void>;
+    },
   ): Promise<VolumeDetails> {
     useApiKey(creds);
     const environment_name = hyperstackManagedEnvironmentName(
       creds.prefix,
       opts.region,
     );
-    const existing = await adoptableVolume(opts, environment_name);
+    const existing = await adoptableVolume(
+      opts,
+      environment_name,
+      "refuse",
+      hooks.onSeen,
+    );
     if (existing) return existing;
     await ensureEnvironmentNamed(environment_name, opts.region);
+    await hooks.beforeCreate();
     try {
       return await createVolume({
         name: opts.name,
@@ -849,7 +951,12 @@ export class HyperstackManagedVmCloud implements CloudProvider {
       });
     } catch (err) {
       if (!isAlreadyExists(err)) throw err;
-      const created = await adoptableVolume(opts, environment_name);
+      const created = await adoptableVolume(
+        opts,
+        environment_name,
+        "refuse",
+        hooks.onSeen,
+      );
       if (!created) throw err;
       return created;
     }

@@ -580,8 +580,11 @@ export const nebiusComputeProviderAdapter: ManagedComputeProviderAdapter = {
   publicEgressBytes: async () => 0,
 
   volumes: {
-    ensure: async (_volume, spec, creds) =>
-      await nebiusProvider.ensurePersistentDisk(spec, creds),
+    ensure: async (_volume, spec, creds, beforeCreate) => {
+      // (one call looks up and creates: recorded before it)
+      await beforeCreate();
+      return await nebiusProvider.ensurePersistentDisk(spec, creds);
+    },
     inspect: async (volume, creds) =>
       await nebiusProvider.inspectPersistentDisk(
         { name: volume.provider_disk_id },

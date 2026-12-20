@@ -9,6 +9,10 @@ import { COMPUTE_VOLUME_V2_SQL } from "./contract";
 import { enqueueComputeWork } from "./db";
 import type { ComputeVolumeRow } from "./types";
 import { computeWorkLeaseSql, requireFencedResourceUpdate } from "./work-lease";
+import {
+  PROVIDER_PENDING_KEY,
+  UNKNOWN_CREATE_OUTCOME_STATE,
+} from "./retryable-error";
 
 const pool = () => getPool();
 
@@ -212,6 +216,15 @@ export async function listComputeVolumesForInventory() {
 export async function updateComputeVolume(
   id: string,
   updates: Partial<ComputeVolumeRow>,
+  opts: {
+    /** "not-deleted": only while the row isn't deleted (deleted_at null);
+     * "live": nor being deleted (desired_state not 'deleted'). The row is
+     * left as it is, and undefined returned, otherwise. */
+    fence?: "not-deleted" | "live";
+    /** the pending record dropped in this same write (the volume is ready:
+     * resolved) */
+    dropProviderPending?: boolean;
+  } = {},
 ) {
   const allowed = new Set([
     "project_id",
@@ -241,11 +254,25 @@ export async function updateComputeVolume(
   // binding or metering checkpoint carried in an older metadata snapshot.
   // The explicit deletion marker (delete_requested_by) is server-owned:
   // written only by markComputeVolumeDeleteRequested and account deletion,
-  // never taken from a snapshot (the row's value is kept).
+  // never taken from a snapshot (the row's value is kept). So is the record
+  // of a provider state still pending (provider_pending): set and cleared
+  // only by setComputeVolumeProviderPending / clearComputeVolumeProviderPending.
+  // So is the record of the last provider create attempt
+  // (provider_create_attempt), written before every provider create and
+  // dropped with the pending record when the volume is ready, and the record
+  // of any positive provider report (provider_seen,
+  // recordComputeVolumeProviderSeen), dropped likewise.
+  const kept = (key: string) =>
+    opts.dropProviderPending
+      ? "NULL::jsonb"
+      : `compute_volumes.metadata->'${key}'`;
   const incoming = (i: number) =>
-    `((COALESCE($${i}::jsonb,'{}'::jsonb) - 'delete_requested_by')
-      || jsonb_strip_nulls(jsonb_build_object('delete_requested_by',
-           compute_volumes.metadata->'delete_requested_by')))`;
+    `((COALESCE($${i}::jsonb,'{}'::jsonb) - 'delete_requested_by' - 'provider_pending' - 'provider_create_attempt' - 'provider_seen')
+      || jsonb_strip_nulls(jsonb_build_object(
+           'delete_requested_by', compute_volumes.metadata->'delete_requested_by',
+           'provider_pending', ${kept("provider_pending")},
+           'provider_create_attempt', ${kept("provider_create_attempt")},
+           'provider_seen', ${kept("provider_seen")})))`;
   const assignments = entries.map(([key], index) =>
     key === "metadata"
       ? `metadata=CASE WHEN metadata#>'{billing,course_funding}' IS NOT NULL
@@ -255,11 +282,26 @@ export async function updateComputeVolume(
         : `${key}=$${index + 2}`,
   );
   const lease = computeWorkLeaseSql(values.length + 2);
+  const fence =
+    opts.fence == null
+      ? ""
+      : opts.fence === "live"
+        ? " AND deleted_at IS NULL AND desired_state <> 'deleted'"
+        : " AND deleted_at IS NULL";
   const { rows } = await pool().query<ComputeVolumeRow>(
     `${lease.cte} UPDATE compute_volumes SET ${assignments.join(", ")}, updated_at=NOW()
-     WHERE id=$1${lease.clause} RETURNING *`,
+     WHERE id=$1${fence}${lease.clause} RETURNING *`,
     [id, ...values, ...lease.values],
   );
+  if (!rows[0] && fence) {
+    // (the deletion fence, not the lease, refused it: undefined, as for any
+    //  write that doesn't apply)
+    const { rows: fenced } = await pool().query(
+      `SELECT 1 FROM compute_volumes WHERE id=$1 AND NOT (TRUE${fence})`,
+      [id],
+    );
+    if (fenced.length) return undefined;
+  }
   return requireFencedResourceUpdate(rows[0]);
 }
 
@@ -306,8 +348,10 @@ export async function appendComputeVolumeEvent(opts: {
   new_state?: string;
   status: string;
   details?: Record<string, any>;
+  /** in this client's open transaction (e.g. with the change it records) */
+  db?: { query: (sql: string, params?: any[]) => Promise<any> };
 }) {
-  await pool().query(
+  await (opts.db ?? pool()).query(
     `INSERT INTO compute_resource_events (
        id, resource_kind, resource_id, owner_account_id, project_id,
        actor_account_id, actor_kind, action, idempotency_key, old_state,
@@ -345,4 +389,122 @@ export async function enqueueComputeVolumeReconciliation(limit = 100) {
     });
   }
   return rows.length;
+}
+
+/** Record a provider state still pending for the volume (its single key, on
+ * the current row). For a create, only while the volume isn't ready: a
+ * stale or reclaimed worker never marks a ready volume. */
+/** A positive report by the provider of a volume that may be this row's (by
+ * name or recorded id), in any state: kept on the row (provider_seen) until
+ * the volume is ready, through every retry and snapshot write, so a
+ * settlement refuses it. Server-owned and lease-fenced, like the pending
+ * record; never on a row that is ready or deleted. The first report's time
+ * is kept (first_at). */
+export async function recordComputeVolumeProviderSeen(
+  id: string,
+  seen: { state: string; id?: string; name?: string; at: string },
+): Promise<boolean> {
+  const lease = computeWorkLeaseSql(3);
+  const { rowCount } = await pool().query(
+    `${lease.cte} UPDATE compute_volumes
+        SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{provider_seen}',
+              $2::jsonb || jsonb_build_object('first_at',
+                COALESCE(metadata#>'{provider_seen,first_at}', $2::jsonb->'at')),
+              true),
+            updated_at=NOW()
+      WHERE id=$1 AND deleted_at IS NULL AND ready_at IS NULL${lease.clause}`,
+    [id, JSON.stringify(seen), ...lease.values],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+export async function setComputeVolumeProviderPending(
+  id: string,
+  marker: { state: string; since: string; last_seen: string; op: string },
+  opts: { onlyIfNotReady: boolean },
+): Promise<boolean> {
+  // (fenced by the current work lease, like updateComputeVolume: a stale
+  //  attempt writes nothing)
+  // An unknown create outcome never replaces a state the provider reported
+  // (e.g. "creating"), checked on the stored row: that report is kept as it
+  // is, with its own start (so its deadline), and only last_seen moves. Only
+  // an unknown record is ever dropped when the next create is sent (see
+  // recordComputeVolumeCreateAttempt), so a provider's report stays until
+  // the volume is ready.
+  const lease = computeWorkLeaseSql(4);
+  const { rowCount } = await pool().query(
+    `${lease.cte} UPDATE compute_volumes
+        SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{${PROVIDER_PENDING_KEY}}',
+              CASE WHEN $2::jsonb->>'state' = $3
+                    AND COALESCE(metadata#>>'{${PROVIDER_PENDING_KEY},state}','') NOT IN ('', $3)
+                THEN (metadata->'${PROVIDER_PENDING_KEY}')
+                     || jsonb_build_object('last_seen', $2::jsonb->'last_seen')
+                ELSE $2::jsonb END,
+              true),
+            updated_at=NOW()
+      WHERE id=$1 AND deleted_at IS NULL${opts.onlyIfNotReady ? " AND ready_at IS NULL" : ""}${lease.clause}`,
+    [id, JSON.stringify(marker), UNKNOWN_CREATE_OUTCOME_STATE, ...lease.values],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/** The pending state is resolved (the volume is ready): its record dropped. */
+export async function clearComputeVolumeProviderPending(
+  id: string,
+): Promise<void> {
+  const lease = computeWorkLeaseSql(2);
+  await pool().query(
+    `${lease.cte} UPDATE compute_volumes
+        SET metadata=metadata - 'provider_pending', updated_at=NOW()
+      WHERE id=$1 AND metadata ? 'provider_pending'${lease.clause}`,
+    [id, ...lease.values],
+  );
+}
+
+/** A volume's billing enforcement state, patched on the current row: no
+ * other metadata is rewritten (the provider's record, a pending state). */
+export async function setComputeVolumeBillingEnforcement(
+  id: string,
+  enforcement: Record<string, any>,
+): Promise<void> {
+  await pool().query(
+    `UPDATE compute_volumes
+        SET metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('billing',
+              COALESCE(metadata->'billing','{}'::jsonb) || jsonb_build_object('enforcement',$2::jsonb)),
+            updated_at=NOW()
+      WHERE id=$1`,
+    [id, JSON.stringify(enforcement)],
+  );
+}
+
+/** Record, on its own key, that a create of the volume is being sent to the
+ * provider now: called immediately before the create itself, never on an
+ * ensure that only looks up, adopts or defers (so a deferral can't keep
+ * moving its own window). Its outcome is unknown until the volume is ready
+ * (the ready write drops this) or a provider read after it finds nothing
+ * (see settleNeverCreatedComputeVolume). A deferral's pending record (state
+ * UNKNOWN_CREATE_OUTCOME_STATE) ends here, in the same write. Fenced by the
+ * work lease. */
+export async function recordComputeVolumeCreateAttempt(
+  id: string,
+): Promise<boolean> {
+  // (false: not recorded, so the create must not be sent: the work's lease
+  //  is lost, or the volume is deleted or being deleted)
+  const lease = computeWorkLeaseSql(3);
+  const { rows } = await pool().query(
+    `${lease.cte} UPDATE compute_volumes
+        SET metadata=jsonb_set(
+              CASE WHEN metadata#>>'{${PROVIDER_PENDING_KEY},state}'=$2
+                 AND metadata#>>'{${PROVIDER_PENDING_KEY},op}'='create'
+                THEN metadata - '${PROVIDER_PENDING_KEY}'
+                ELSE COALESCE(metadata,'{}'::jsonb) END,
+              '{provider_create_attempt}',
+              jsonb_build_object('op','create','at',to_jsonb(clock_timestamp())),true),
+            updated_at=NOW()
+      WHERE id=$1 AND deleted_at IS NULL
+        AND desired_state IS DISTINCT FROM 'deleted'${lease.clause}
+      RETURNING id`,
+    [id, UNKNOWN_CREATE_OUTCOME_STATE, ...lease.values],
+  );
+  return rows.length > 0;
 }
