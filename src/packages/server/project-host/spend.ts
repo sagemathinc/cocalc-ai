@@ -834,7 +834,7 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
 }: AccountLocalReconcileDedicatedHostPurchaseSessionRequest & {
   client: PoolClient;
 }): Promise<void> {
-  const periodStart =
+  let periodStart =
     started_at == null
       ? new Date()
       : new Date(started_at as string | number | Date);
@@ -870,10 +870,15 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
     }
     return;
   }
+  // (the purchase replaced ends, and the new one starts, at the change; never
+  //  before the open purchase began, so no time is charged twice)
+  if (newest?.period_start && new Date(newest.period_start) > periodStart) {
+    periodStart = new Date(newest.period_start);
+  }
   await closeDedicatedHostPurchaseSessionUnlocked({
     account_id,
     host_id,
-    ended_at: started_at ?? null,
+    ended_at: periodStart,
     client,
   });
   const description: DedicatedHostPurchase = {

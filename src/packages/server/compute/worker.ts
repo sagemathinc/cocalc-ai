@@ -159,6 +159,7 @@ import {
   listComputeVolumesForInventory,
   updateComputeVolume,
 } from "./volume-db";
+import { volumeBillingTermsStart } from "./volume-billing-terms";
 import {
   computeOrphanId,
   observeComputeOrphan,
@@ -437,7 +438,9 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
     funding_lane: fundingLane(volume),
     hourly_cost_usd: rate.hourly_cost_usd,
     pricing_snapshot: rate.pricing_snapshot,
-    started_at: volume.ready_at ?? new Date(),
+    // (a purchase for these terms starts when they began: ready_at for the
+    //  first, the change time for any later one, kept across retries)
+    started_at: volumeBillingTermsStart(volume),
   });
   await updateComputeVolume(volume.id, {
     billing_state: "storage",
@@ -555,16 +558,20 @@ async function transitionVolumeFunding(
     } else {
       await closeVolumeBilling(volume);
     }
+    // (the switch time, kept on the row: the new funding's purchase starts
+    //  then, on this run or any retry)
+    const switchedAt = new Date();
     volume = (await updateComputeVolume(volume.id, {
       funding_mode: target,
       billing_state: "transitioning",
-      billing_updated_at: new Date(),
+      billing_updated_at: switchedAt,
       metadata: {
         ...volume.metadata,
         billing: {
           ...volume.metadata?.billing,
           funding_mode: target,
           pending_funding_mode: null,
+          funding_since: switchedAt.toISOString(),
         },
       },
     }))!;

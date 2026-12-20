@@ -130,6 +130,7 @@ import {
   resolveOwnedComputeVolume,
   updateComputeVolume,
 } from "@cocalc/server/compute/volume-db";
+import { billingWithVolumeRate } from "@cocalc/server/compute/volume-billing-terms";
 import {
   effectiveComputeVolumeSizeGb,
   validComputeVolumeSizeIncrement,
@@ -1809,10 +1810,14 @@ async function resizeVolumeLocal(opts: {
     metadata: {
       ...volume.metadata,
       billing: {
-        ...volume.metadata?.billing,
+        // (a new rate or snapshot takes effect now: rate_since)
+        ...billingWithVolumeRate(
+          volume.metadata?.billing,
+          volumeRate,
+          new Date(),
+        ),
         funding_mode: volume.funding_mode,
         pending_funding_mode: fundingChanging ? fundingMode : null,
-        rate: volumeRate,
       },
     },
   }))!;
