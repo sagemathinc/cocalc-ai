@@ -1111,8 +1111,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     .option("--architecture <arch>", "x86_64 or arm64", "x86_64")
     .option(
       "--machine <machine_type>",
-      "allowlisted machine type",
-      "e2-standard-2",
+      "allowlisted machine type (default: e2-standard-2 on GCP, or the site's default machine for its default provider; required otherwise)",
     )
     .option(
       "--provider-platform <platform>",
@@ -1189,6 +1188,12 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         requireAccountAuth(ctx, "vm create");
         opts.provider = await resolveCliProvider(ctx, opts.provider);
         opts.region = await resolveCliRegion(ctx, opts.provider, opts.region);
+        // (before anything is created, e.g. a /home volume below)
+        opts.machine = await resolveCliMachine(
+          ctx,
+          opts.provider,
+          opts.machine,
+        );
         const fundingSource = courseFundingSource(opts);
         // before anything is created (a /home volume, below)
         const bootDiskGb = parseBootDiskGb(opts.bootDiskGb);
@@ -2203,6 +2208,24 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
 /** The region to use: --region, else GCP's long-standing default for a
  * zoned provider; any other provider must be told, so the CLI never quietly
  * targets a region the provider doesn't have. */
+/** --machine, or a default that belongs to the provider: e2-standard-2 on
+ * GCP, else the site's default machine when the provider is the site's
+ * default one. Otherwise --machine is required, before anything is created. */
+export async function resolveCliMachine(
+  ctx: { hub: { compute: { getCatalog: (opts: any) => Promise<any> } } },
+  provider: string,
+  machine: string | undefined,
+): Promise<string> {
+  if (machine) return machine;
+  if (provider === "gcp") return "e2-standard-2";
+  const catalog = await ctx.hub.compute.getCatalog({});
+  const defaults = catalog?.defaults;
+  if (defaults?.provider === provider && defaults?.machine_type) {
+    return `${defaults.machine_type}`;
+  }
+  throw Error(`--machine is required for ${provider}`);
+}
+
 /** --provider, or the site's default: the first provider it has turned on. */
 export async function resolveCliProvider(
   ctx: { hub: { compute: { getCatalog: (opts: any) => Promise<any> } } },

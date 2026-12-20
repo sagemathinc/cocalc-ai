@@ -1476,6 +1476,8 @@ export async function createVm(
       `provider must be ${MANAGED_COMPUTE_PROVIDER_IDS.join(" or ")}`,
     );
   }
+  // (before any funding check, volume or row)
+  await assertComputeVmProviderEnabled(provider);
   const capabilities = getManagedComputeProviderCapabilities(provider);
   const operatingSystem = opts.operating_system ?? "linux";
   if (operatingSystem !== "linux" && operatingSystem !== "windows") {

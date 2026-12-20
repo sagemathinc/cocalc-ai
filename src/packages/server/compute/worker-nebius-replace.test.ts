@@ -27,6 +27,15 @@ const nebiusComputeSpotPriceStopCap = jest.fn();
 const stopProviderComputeVm = jest.fn(async () => undefined);
 
 // the stop's intent check reads the VM as the lock would (here: the mocked db)
+// (every provider's switch on)
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: async () => ({
+    compute_vm_gcp_enabled: true,
+    project_hosts_nebius_enabled: true,
+    compute_vm_hyperstack_enabled: true,
+    compute_vm_runpod_enabled: true,
+  }),
+}));
 jest.mock("./scheduled-stop", () => {
   const actual = jest.requireActual("./scheduled-stop");
   return {

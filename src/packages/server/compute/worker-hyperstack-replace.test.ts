@@ -22,6 +22,15 @@ const inspectProviderComputeVm = jest.fn();
 const replaceProviderComputeInstance = jest.fn(async () => undefined);
 const startProviderComputeVm = jest.fn(async () => undefined);
 
+// (every provider's switch on)
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: async () => ({
+    compute_vm_gcp_enabled: true,
+    project_hosts_nebius_enabled: true,
+    compute_vm_hyperstack_enabled: true,
+    compute_vm_runpod_enabled: true,
+  }),
+}));
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
   // (updateComputeVmIf: the check and the write, against this mock)

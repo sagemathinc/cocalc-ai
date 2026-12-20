@@ -9,6 +9,7 @@ import { Command } from "commander";
 import {
   buildVmSshConfigBlock,
   vmSshPort,
+  resolveCliMachine,
   resolveCliProvider,
   resolveCliRegion,
   isTransientVmPollError,
@@ -1941,6 +1942,34 @@ describe("vm create --provider default", () => {
     await assert.rejects(
       resolveCliProvider(ctx({ providers: [] }), undefined),
       /no VM provider is turned on/,
+    );
+  });
+});
+
+describe("vm create --machine default", () => {
+  const ctx = (catalog: any) => ({
+    hub: { compute: { getCatalog: async () => catalog } },
+  });
+  it("an explicit --machine is used as given", async () => {
+    assert.equal(await resolveCliMachine(ctx({}), "nebius", "x"), "x");
+  });
+  it("GCP keeps e2-standard-2", async () => {
+    assert.equal(
+      await resolveCliMachine(ctx({}), "gcp", undefined),
+      "e2-standard-2",
+    );
+  });
+  it("the site's default machine, only for the site's default provider", async () => {
+    const catalog = {
+      defaults: { provider: "nebius", machine_type: "cpu-d3-4vcpu-16gb" },
+    };
+    assert.equal(
+      await resolveCliMachine(ctx(catalog), "nebius", undefined),
+      "cpu-d3-4vcpu-16gb",
+    );
+    await assert.rejects(
+      resolveCliMachine(ctx(catalog), "hyperstack", undefined),
+      /--machine is required for hyperstack/,
     );
   });
 });

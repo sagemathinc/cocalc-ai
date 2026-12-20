@@ -43,8 +43,15 @@ jest.mock("@cocalc/util/compute-vm-providers", () => {
     }),
   };
 });
+// (every provider's switch on; a test may turn one off)
+const mockSettings: Record<string, unknown> = {
+  compute_vm_gcp_enabled: true,
+  project_hosts_nebius_enabled: true,
+  compute_vm_hyperstack_enabled: true,
+  compute_vm_runpod_enabled: true,
+};
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({}),
+  getServerSettings: async () => ({ ...mockSettings }),
 }));
 let mockGenerationEnded = false;
 jest.mock("./db", () => ({
@@ -111,6 +118,7 @@ jest.mock("./provider", () => ({
     address: "1.2.3.4",
   }),
   createProviderComputeVm: async () => {
+    providerCalls.push("create");
     if (createError) throw createError;
     return { instance_id: "i-1", public_ip: "1.2.3.4" };
   },
@@ -238,7 +246,7 @@ describe.each([
     // what the start may have left is deleted the way the provider's stops
     // delete it, unless its stop keeps the instance (GCP)
     if (provider === "gcp" && !("stopKeepsInstance" in capabilities)) {
-      expect(providerCalls).toEqual([]);
+      expect(providerCalls.filter((call) => call !== "create")).toEqual([]);
     } else {
       expect(providerCalls).toContain("stop");
     }
@@ -266,6 +274,41 @@ describe.each([
     await expect(startWork(spaced(2))).rejects.toThrow();
     expect(vmRow.desired_state).toBe("running");
     expect(vmRow.metadata.provision_failures.count).toBe(1);
+  });
+});
+
+describe("a provider switched off", () => {
+  it.each(["gcp", "nebius", "hyperstack"])(
+    "%s: a VM requested to run creates nothing; it is stopped with the reason",
+    async (provider) => {
+      vmRow = vm(provider);
+      const key = {
+        gcp: "compute_vm_gcp_enabled",
+        nebius: "project_hosts_nebius_enabled",
+        hyperstack: "compute_vm_hyperstack_enabled",
+      }[provider]!;
+      mockSettings[key] = false;
+      try {
+        await startWork(spaced(0));
+        expect(providerCalls).not.toContain("create");
+        expect(providerCalls).not.toContain("start");
+        expect(vmRow).toMatchObject({
+          desired_state: "stopped",
+          error: expect.stringMatching(
+            /is turned off on this site, so nothing was created on it/,
+          ),
+        });
+        expect(vmRow.metadata.provision_failures).toBeUndefined();
+      } finally {
+        mockSettings[key] = true;
+      }
+    },
+  );
+
+  it("(control) with the switch on, the same start reaches the provider", async () => {
+    vmRow = vm("hyperstack");
+    await expect(startWork(spaced(0))).rejects.toThrow("provider exploded");
+    expect(providerCalls).toContain("create");
   });
 });
 

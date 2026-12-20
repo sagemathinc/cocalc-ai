@@ -6,7 +6,10 @@
 import {
   effectiveVmCapabilities,
   getManagedComputeProviderCapabilities,
+  isComputeVmProviderEnabled,
+  isManagedComputeProviderId,
 } from "@cocalc/util/compute-vm-providers";
+import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import { nebiusSpotPriceStopMessage } from "@cocalc/util/nebius-spot-pricing";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -2754,6 +2757,22 @@ async function provisionOnce(
     return;
   }
   if (runningVmWorkAlreadySatisfied(vm, opts)) return;
+  // A provider switched off creates nothing more: a VM requested just before,
+  // or one whose instance is gone, is stopped with the reason instead (on a
+  // provider whose stop deletes the instance, each such start would be a new
+  // paid instance). A VM that is already running isn't touched.
+  if (await providerSwitchedOff(vm.provider)) {
+    logger.info("managed compute VM's provider is turned off; stopping it", {
+      vm: vm.id.slice(0, 8),
+      provider: vm.provider,
+    });
+    await stopWithError(
+      vm,
+      providerTurnedOffMessage(vm.provider),
+      "provider_turned_off",
+    );
+    return;
+  }
   await refreshCourseVmForProvider(vm);
   const replacingReadyGeneration =
     !!vm.ready_at && vm.metadata?.provider_generation_provisioning !== true;
@@ -3999,8 +4018,31 @@ async function remove(vm: ComputeVmRow) {
   }
 }
 
+/** Whether the site has switched this provider off (see
+ * COMPUTE_VM_PROVIDER_ENABLED_SETTING): then nothing new is created on it. */
+async function providerSwitchedOff(provider: string): Promise<boolean> {
+  if (!isManagedComputeProviderId(provider)) return false;
+  return !isComputeVmProviderEnabled(provider, await getServerSettings());
+}
+
+export function providerTurnedOffMessage(provider: string): string {
+  const label = isManagedComputeProviderId(provider)
+    ? getManagedComputeProviderCapabilities(provider).label
+    : provider;
+  return `${label} is turned off on this site, so nothing was created on it.`;
+}
+
 async function provisionVolume(volume: ComputeVolumeRow) {
   if (volume.desired_state === "deleted") return await deleteVolume(volume);
+  // (a volume requested just before its provider was switched off is never
+  //  created there, and nothing is reserved for it)
+  if (!volume.ready_at && (await providerSwitchedOff(volume.provider))) {
+    await updateComputeVolume(volume.id, {
+      state: "failed",
+      error: providerTurnedOffMessage(volume.provider),
+    });
+    return;
+  }
   if (hasCourseVolumeFunding(volume)) {
     volume = await reserveCourseVolume(volume);
     if (volume.ready_at) return await reconcileVolume(volume);
