@@ -7,14 +7,19 @@
 // several sites (with different API keys, which don't isolate anything), and
 // every Hyperstack name (environments, VMs, volumes, key pairs) is matched by
 // prefix. So each site uses its own prefix, cocalc-hs-<namespace>, from the
-// site setting compute_vm_hyperstack_namespace, and guards it two ways:
-// - on the hub: the first use binds (namespace, bay id, site name) in
+// site setting compute_vm_hyperstack_namespace, and guards it:
+// - this site's identity, COCALC_HYPERSTACK_SITE_IDENTITY, from the hub's
+//   process environment (set per deployment, never in the database): a
+//   staging hub restored from a production database copies every setting,
+//   the binding below and the API key, but not this;
+// - on the hub: the first use binds (namespace, bay id, identity) in
 //   server_settings; every later operation refuses if any of the three
-//   differs (e.g. a staging site restored from a production database);
+//   differs;
 // - on the account: a claim, the key pair <prefix>-owner, whose public key
-//   carries sha256(site name, bay id). It is written on first use (refused if
+//   carries sha256(identity, bay id). It is written on first use (refused if
 //   the account already holds anything under the prefix, or another site's
 //   claim) and checked on every operation.
+// Nothing is done on Hyperstack while the identity is unset.
 // There is no automatic reset: changing a used namespace means editing the
 // binding by hand, which the docs forbid while the account or CoCalc still
 // holds anything under the old prefix.
@@ -40,6 +45,9 @@ const logger = getLogger("server:compute:providers:hyperstack-namespace");
 export const HYPERSTACK_NAMESPACE_SETTING = "compute_vm_hyperstack_namespace";
 export const HYPERSTACK_NAMESPACE_BINDING = "compute_vm_hyperstack_binding";
 export const HYPERSTACK_NAMESPACE_PATTERN = /^[a-z0-9]{6,12}$/;
+export const HYPERSTACK_SITE_IDENTITY_ENV = "COCALC_HYPERSTACK_SITE_IDENTITY";
+// e.g. "cocalc-ai-prod", "cocalc-ai-staging": lowercase, unique per site
+export const HYPERSTACK_SITE_IDENTITY_PATTERN = /^[a-z0-9][a-z0-9.-]{2,62}$/;
 // where the claim's key pair lives (key pairs belong to an environment)
 const CLAIM_REGION = "CANADA-1";
 
@@ -62,9 +70,9 @@ export function isUnderHyperstackPrefix(
   return `${name ?? ""}`.toLowerCase().startsWith(`${prefix}-`);
 }
 
-function claimHash(site: string, bay: string): string {
+function claimHash(identity: string, bay: string): string {
   return createHash("sha256")
-    .update(JSON.stringify([site, bay]))
+    .update(JSON.stringify([identity, bay]))
     .digest("hex");
 }
 
@@ -76,17 +84,22 @@ function claimEnvironment(prefix: string): string {
   return `${prefix}-claim`;
 }
 
-function siteName(settings: Record<string, any>): string {
-  return `${settings.dns ?? ""}`
-    .trim()
-    .replace(/^https?:\/\//, "")
-    .toLowerCase();
+/** This site's identity from the hub's process environment (never from
+ * the database); throws, so nothing is done, while unset or malformed. */
+export function hyperstackSiteIdentity(): string {
+  const identity = `${process.env[HYPERSTACK_SITE_IDENTITY_ENV] ?? ""}`.trim();
+  if (!HYPERSTACK_SITE_IDENTITY_PATTERN.test(identity)) {
+    throw new Error(
+      `Hyperstack needs this site's identity in the hub's environment: set ${HYPERSTACK_SITE_IDENTITY_ENV} (3-63 lowercase letters, digits, '.' or '-', unique per site, set per deployment, never copied from another site); nothing was done`,
+    );
+  }
+  return identity;
 }
 
 interface Binding {
   namespace: string;
   bay_id: string;
-  site: string;
+  identity: string;
 }
 
 async function readBinding(): Promise<Binding | undefined> {
@@ -96,7 +109,7 @@ async function readBinding(): Promise<Binding | undefined> {
   );
   if (!rows[0]?.value) return undefined;
   const parsed = JSON.parse(rows[0].value);
-  if (!parsed?.namespace || !parsed?.bay_id || !parsed?.site) {
+  if (!parsed?.namespace || !parsed?.bay_id || !parsed?.identity) {
     throw new Error(
       "the recorded Hyperstack namespace binding is malformed; nothing was done",
     );
@@ -155,8 +168,9 @@ async function accountHoldsPrefix(prefix: string): Promise<string[]> {
   ];
 }
 
-/** This site's Hyperstack namespace, checked: the setting is valid, the hub
- * binding matches it, the bay and the site name, and the account's claim is
+/** This site's Hyperstack namespace, checked: the setting is valid, the
+ * site identity is set in the environment, the hub binding matches the
+ * namespace, the bay and the identity, and the account's claim is
  * this site's. The first use writes the claim and the binding (refused if the
  * account already holds anything under the prefix, or another's claim).
  * Throws, so nothing is done on Hyperstack, otherwise. The caller has set
@@ -169,24 +183,19 @@ export async function requireHyperstackNamespace(): Promise<HyperstackNamespace>
       "Hyperstack needs this site's own namespace: set the site setting 'Managed VMs: Hyperstack namespace' (6-12 lowercase letters or digits, unique per site); nothing was done",
     );
   }
-  const site = siteName(settings);
-  if (!site) {
-    throw new Error(
-      "Hyperstack needs the site's External Domain Name (dns) to be set; nothing was done",
-    );
-  }
+  const identity = hyperstackSiteIdentity();
   const bay = getConfiguredBayId();
   const prefix = hyperstackPrefix(namespace);
-  const hash = claimHash(site, bay);
+  const hash = claimHash(identity, bay);
   const binding = await readBinding();
   if (binding) {
     if (
       binding.namespace !== namespace ||
       binding.bay_id !== bay ||
-      binding.site !== site
+      binding.identity !== identity
     ) {
       throw new Error(
-        `this hub's Hyperstack namespace is bound to (${binding.namespace}, ${binding.bay_id}, ${binding.site}), not (${namespace}, ${bay}, ${site}); nothing was done`,
+        `this hub's Hyperstack namespace is bound to (${binding.namespace}, ${binding.bay_id}, ${binding.identity}), not (${namespace}, ${bay}, ${identity}); nothing was done`,
       );
     }
     const claim = await readClaim(prefix);
@@ -225,7 +234,7 @@ export async function requireHyperstackNamespace(): Promise<HyperstackNamespace>
       );
     }
   }
-  if (!(await writeBinding({ namespace, bay_id: bay, site }))) {
+  if (!(await writeBinding({ namespace, bay_id: bay, identity }))) {
     // (another hub process bound first: check against what it wrote)
     return await requireHyperstackNamespace();
   }
@@ -233,7 +242,7 @@ export async function requireHyperstackNamespace(): Promise<HyperstackNamespace>
     namespace,
     prefix,
     bay,
-    site,
+    identity,
   });
   return { namespace, prefix };
 }

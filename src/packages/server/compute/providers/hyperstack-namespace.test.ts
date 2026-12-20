@@ -73,12 +73,20 @@ import {
   managedComputeVolumeProviderName,
 } from "../resource-names";
 
-function reset(namespace = "abcdef", site = "cocalc.example") {
+const savedIdentity = process.env.COCALC_HYPERSTACK_SITE_IDENTITY;
+afterAll(() => {
+  if (savedIdentity == null) delete process.env.COCALC_HYPERSTACK_SITE_IDENTITY;
+  else process.env.COCALC_HYPERSTACK_SITE_IDENTITY = savedIdentity;
+});
+
+function reset(namespace = "abcdef", identity = "site-prod") {
   for (const k of Object.keys(mockSettings)) delete mockSettings[k];
   Object.assign(mockSettings, {
     compute_vm_hyperstack_namespace: namespace,
-    dns: site,
+    dns: "cocalc.example",
+    hyperstack_api_key: "synthetic-key",
   });
+  process.env.COCALC_HYPERSTACK_SITE_IDENTITY = identity;
   mockBay = "bay-0";
   mockRows.clear();
   mockAccount.keypairs = [];
@@ -117,6 +125,75 @@ describe("the Hyperstack namespace setting", () => {
   });
 });
 
+describe("the site identity comes from the hub's environment, never the database", () => {
+  it.each([
+    ["unset", undefined],
+    ["empty", ""],
+    ["malformed", "Site Prod"],
+  ])("%s: every operation is refused, nothing done", async (_what, value) => {
+    if (value === undefined) delete process.env.COCALC_HYPERSTACK_SITE_IDENTITY;
+    else process.env.COCALC_HYPERSTACK_SITE_IDENTITY = value;
+    await expect(requireHyperstackNamespace()).rejects.toThrow(
+      "COCALC_HYPERSTACK_SITE_IDENTITY",
+    );
+    expect(mockAccount.imports).toEqual([]);
+    expect(mockRows.size).toBe(0);
+  });
+
+  it("unset on a hub already bound: refused too", async () => {
+    await requireHyperstackNamespace();
+    delete process.env.COCALC_HYPERSTACK_SITE_IDENTITY;
+    await expect(requireHyperstackNamespace()).rejects.toThrow(
+      "COCALC_HYPERSTACK_SITE_IDENTITY",
+    );
+  });
+
+  it("a staging hub restored from production (binding, namespace, dns and API key all copied) with its own identity: refused, nothing done", async () => {
+    // production's first use: the account claim and the hub binding
+    await requireHyperstackNamespace();
+    const claim = mockAccount.keypairs[0].public_key;
+    const copied = {
+      settings: { ...mockSettings },
+      rows: new Map(mockRows),
+    };
+    // the restored copy: every database value is production's
+    reset("abcdef", "site-staging");
+    Object.assign(mockSettings, copied.settings);
+    for (const [k, v] of copied.rows) mockRows.set(k, v);
+    mockAccount.keypairs = [
+      { name: "cocalc-hs-abcdef-owner", public_key: claim },
+    ];
+    await expect(requireHyperstackNamespace()).rejects.toThrow(
+      "is bound to (abcdef, bay-0, site-prod), not (abcdef, bay-0, site-staging)",
+    );
+    expect(mockAccount.imports).toEqual([]);
+    expect(mockRows.get(HYPERSTACK_NAMESPACE_BINDING)).toBe(
+      copied.rows.get(HYPERSTACK_NAMESPACE_BINDING),
+    );
+  });
+
+  it("the same copy without the binding (deleted by hand): the account claim is production's, refused", async () => {
+    await requireHyperstackNamespace();
+    const claim = mockAccount.keypairs[0].public_key;
+    reset("abcdef", "site-staging");
+    mockAccount.keypairs = [
+      { name: "cocalc-hs-abcdef-owner", public_key: claim },
+    ];
+    await expect(requireHyperstackNamespace()).rejects.toThrow(
+      "another site's claim",
+    );
+    expect(mockAccount.imports).toEqual([]);
+    expect(mockRows.size).toBe(0);
+  });
+
+  it("(control) production itself, the same values and its own identity: it proceeds", async () => {
+    await requireHyperstackNamespace();
+    await expect(requireHyperstackNamespace()).resolves.toMatchObject({
+      prefix: "cocalc-hs-abcdef",
+    });
+  });
+});
+
 describe("first use", () => {
   it("claims the account and binds the hub, once", async () => {
     await requireHyperstackNamespace();
@@ -131,7 +208,7 @@ describe("first use", () => {
     expect(JSON.parse(mockRows.get(HYPERSTACK_NAMESPACE_BINDING)!)).toEqual({
       namespace: "abcdef",
       bay_id: "bay-0",
-      site: "cocalc.example",
+      identity: "site-prod",
     });
     // (later operations check, they don't claim again)
     await requireHyperstackNamespace();
@@ -219,8 +296,8 @@ describe("every later operation", () => {
     ],
     ["the bay", () => (mockBay = "bay-1")],
     [
-      "the site name (e.g. a staging hub restored from production)",
-      () => (mockSettings.dns = "staging.example"),
+      "the site identity in the environment",
+      () => (process.env.COCALC_HYPERSTACK_SITE_IDENTITY = "site-other"),
     ],
   ])("a change of %s refuses: nothing is done", async (_what, change) => {
     change();
@@ -265,6 +342,41 @@ describe("delimiter-exact names", () => {
 });
 
 describe("GCP and Nebius names don't depend on the Hyperstack namespace", () => {
+  const savedDeployment = process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
+  afterEach(() => {
+    if (savedDeployment == null)
+      delete process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
+    else process.env.COCALC_COMPUTE_DEPLOYMENT_ID = savedDeployment;
+  });
+
+  it.each([
+    ["unset", undefined],
+    ["set", "deployment-1"],
+  ])(
+    "with COCALC_COMPUTE_DEPLOYMENT_ID %s: the same ids give the same names whatever the Hyperstack namespace and identity",
+    async (_what, deployment) => {
+      if (deployment === undefined)
+        delete process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
+      else process.env.COCALC_COMPUTE_DEPLOYMENT_ID = deployment;
+      const id = "0123456789abcdef0123456789abcdef";
+      const names = () => [
+        managedComputeVmProviderName(id, "production"),
+        managedComputeVolumeProviderName(id, "production"),
+        managedComputeVmProviderName(id, "staging"),
+        managedComputeVolumeProviderName(id, "staging"),
+      ];
+      const before = names();
+      // (and they are what the deployment setting alone makes them)
+      expect(before[0].startsWith("cocalc-vm-")).toBe(deployment === undefined);
+      await requireHyperstackNamespace();
+      reset("zzzzzz", "site-other");
+      expect(names()).toEqual(before);
+      delete mockSettings.compute_vm_hyperstack_namespace;
+      delete process.env.COCALC_HYPERSTACK_SITE_IDENTITY;
+      expect(names()).toEqual(before);
+    },
+  );
+
   it("the same ids give the same names with or without it set", async () => {
     const id = "0123456789abcdef0123456789abcdef";
     const names = () => [

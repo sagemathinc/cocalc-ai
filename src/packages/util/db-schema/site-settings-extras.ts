@@ -2299,7 +2299,7 @@ export const EXTRAS: SettingsExtras = {
   },
   compute_vm_hyperstack_namespace: {
     name: "Managed Compute VMs: Hyperstack namespace",
-    desc: "This site's own namespace on the Hyperstack account (6-12 lowercase letters or digits, different on every site that uses the same Hyperstack account): its VMs, volumes and environments are named cocalc-hs-<namespace>-... Required before anything is done on Hyperstack. It is fixed by the first use: the account is claimed for this site, and a different value later makes every Hyperstack operation refuse.",
+    desc: "This site's own namespace on the Hyperstack account (6-12 lowercase letters or digits, different on every site that uses the same Hyperstack account): its environments, which hold its VMs and volumes, are named cocalc-hs-<namespace>-... Required before anything is done on Hyperstack, together with the site's identity COCALC_HYPERSTACK_SITE_IDENTITY in the hub's environment (set per deployment, never copied between sites). It is fixed by the first use: the account is claimed for this site, and a different value later makes every Hyperstack operation refuse.",
     default: "",
     valid: (value: string) =>
       value === "" || /^[a-z0-9]{6,12}$/.test(`${value}`.trim()),
