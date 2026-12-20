@@ -11,12 +11,13 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { RotatingLogFile } from "./logger";
+import { parseDebugFileMaxBytes, RotatingLogFile } from "./logger";
 
 // Size and identity come from stat() of the path, which only sees flushed
 // bytes, so every test flushes before it asks the writer to check.
@@ -179,22 +180,139 @@ describe("RotatingLogFile", () => {
     ]);
   });
 
-  test("a rotation lock left by a dead writer is removed, then rotation proceeds", async () => {
+  test("an idle writer follows two rotations by another writer before its next line", async () => {
+    // B is idle while A rotates twice: the second rotation removes the file B
+    // still has open. B's next line must not go into that removed file.
+    let now = 1_000_000;
+    const a = new RotatingLogFile(file, 5, undefined, MANUAL);
+    const b = new RotatingLogFile(file, 5, undefined, {
+      checkIntervalMs: 1000,
+      now: () => now,
+    });
+    b.write("b-before 0123456789\n"); // B checks now (first write)
+    await flush(b);
+    a.check(); // rotation 1: B's file becomes log.1
+    a.write("a-gen2 0123456789\n");
+    await flush(a);
+    a.check(); // rotation 2: log.1 replaced, B's file is removed
+    now += 1000; // B's check is due
+    b.write("after-idle\n");
+    await close(a, b);
+    const all = [...lines(file), ...lines(`${file}.1`)];
+    expect(all).toContain("after-idle");
+    expect(lines(file)).toEqual(["after-idle"]);
+  });
+
+  async function deadPid(): Promise<number> {
+    const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    await new Promise((resolve) => child.once("exit", resolve));
+    return child.pid!;
+  }
+
+  test("a lock whose writer is gone is never removed: rotation pauses, reported once", async () => {
     writeFileSync(file, "x".repeat(40) + "\n");
     const lock = `${file}.rotate-lock`;
-    writeFileSync(lock, "");
-    const log = new RotatingLogFile(file, 20, undefined, MANUAL);
-    log.check(); // a fresh lock: another writer is rotating, so back off
-    expect(() => statSync(`${file}.1`)).toThrow();
-    const old = Date.now() / 1000 - 120;
-    utimesSync(lock, old, old);
-    log.check(); // stale: removed
-    expect(() => statSync(lock)).toThrow();
-    log.check(); // rotates
+    writeFileSync(lock, `${await deadPid()}\n`);
+    const errors: string[] = [];
+    const log = new RotatingLogFile(
+      file,
+      20,
+      (err) => errors.push(err.message),
+      MANUAL,
+    );
+    log.check();
+    log.check();
+    expect(readFileSync(lock, "utf8")).toMatch(/^[0-9]+\n$/); // still there
+    expect(() => statSync(`${file}.1`)).toThrow(); // no rotation
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("log rotation is paused");
+    // the offline recovery: with no writer running, remove the lock
+    unlinkSync(lock);
+    log.check(); // rotates again
     log.write("after\n");
     await close(log);
     expect(lines(`${file}.1`)).toEqual(["x".repeat(40)]);
     expect(lines(file)).toEqual(["after"]);
+  });
+
+  test("an aged LIVE holder keeps its lock: a paused rotation loses nothing", async () => {
+    // A pauses inside its rotation (its lock looks 70 s old). B checks twice
+    // meanwhile. B must neither take A's lock nor rotate; when A resumes, the
+    // rotated generation is intact.
+    writeFileSync(file, "gen-1 0123456789012345678901234567890\n");
+    const lock = `${file}.rotate-lock`;
+    let b: RotatingLogFile | undefined;
+    const errors: string[] = [];
+    const a = new RotatingLogFile(file, 20, undefined, {
+      ...MANUAL,
+      hooks: {
+        beforeRename: () => {
+          const old = Date.now() / 1000 - 70;
+          utimesSync(lock, old, old);
+          b!.check();
+          b!.check();
+          expect(readFileSync(lock, "utf8")).toBe(`${process.pid}\n`);
+        },
+      },
+    });
+    b = new RotatingLogFile(
+      file,
+      20,
+      (err) => errors.push(err.message),
+      MANUAL,
+    );
+    a.check(); // A rotates, paused in the middle
+    b.check(); // B follows
+    a.write("a-new\n");
+    b.write("b-new\n");
+    await close(a, b);
+    expect(lines(`${file}.1`)).toEqual([
+      "gen-1 0123456789012345678901234567890",
+    ]);
+    expect(lines(file).sort()).toEqual(["a-new", "b-new"]);
+    expect(() => statSync(lock)).toThrow(); // A released its own lock
+    expect(errors).toEqual([]); // a live holder is not reported
+  });
+
+  test("a lock without a pid is never removed, and is reported once it is old", async () => {
+    writeFileSync(file, "x".repeat(40) + "\n");
+    const lock = `${file}.rotate-lock`;
+    writeFileSync(lock, "");
+    const errors: string[] = [];
+    const log = new RotatingLogFile(
+      file,
+      20,
+      (err) => errors.push(err.message),
+      MANUAL,
+    );
+    log.check(); // fresh: its writer may be about to write its pid
+    expect(errors).toEqual([]);
+    const old = Date.now() / 1000 - 120;
+    utimesSync(lock, old, old);
+    log.check();
+    expect(() => statSync(lock)).not.toThrow();
+    expect(errors).toHaveLength(1);
+    await close(log);
+  });
+
+  test("a writer releases only its own lock, never a newer holder's", async () => {
+    // A held the lock, was considered gone, and its lock was replaced by a
+    // newer holder's (simulated inside A's rotation). A's release must leave
+    // the newer lock in place.
+    writeFileSync(file, "x".repeat(40) + "\n");
+    const lock = `${file}.rotate-lock`;
+    const a = new RotatingLogFile(file, 20, undefined, {
+      ...MANUAL,
+      hooks: {
+        beforeRename: () => {
+          unlinkSync(lock);
+          writeFileSync(lock, "newer holder\n");
+        },
+      },
+    });
+    a.check();
+    expect(readFileSync(lock, "utf8")).toBe("newer holder\n");
+    await close(a);
   });
 
   test("rotation while another process holds the file open", async () => {
@@ -274,6 +392,16 @@ describe("RotatingLogFile", () => {
     expect(lines(file)).toEqual(["after"]);
   });
 
+  test("COCALC_DEBUG_FILE_MAX_BYTES: unset is the default; blank or invalid disables rotation", () => {
+    expect(parseDebugFileMaxBytes(undefined)).toBe(100 * 1024 * 1024);
+    expect(parseDebugFileMaxBytes("52428800")).toBe(52428800);
+    expect(parseDebugFileMaxBytes(" 1000 ")).toBe(1000);
+    expect(parseDebugFileMaxBytes("0")).toBe(0);
+    for (const raw of ["", "  ", "abc", "-5", "1e9", "12.5", "100MB"]) {
+      expect(parseDebugFileMaxBytes(raw)).toBe(0);
+    }
+  });
+
   test("a writer checks the path at most once per interval", async () => {
     let now = 1_000_000;
     const clock = { checkIntervalMs: 1000, now: () => now };
@@ -286,14 +414,13 @@ describe("RotatingLogFile", () => {
     follower.write("f2 within the interval\n"); // no check: old file
     await flush(follower);
     now += 500;
-    follower.write("f3 after the interval\n"); // checks after writing, follows
+    follower.write("f3 after the interval\n"); // checks BEFORE writing: follows
     follower.write("f4\n"); // new file
     await close(follower, rotator);
     expect(lines(`${file}.1`)).toEqual([
       "f1 0123456789",
       "f2 within the interval",
-      "f3 after the interval",
     ]);
-    expect(lines(file)).toEqual(["f4"]);
+    expect(lines(file)).toEqual(["f3 after the interval", "f4"]);
   });
 });

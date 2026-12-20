@@ -19,9 +19,11 @@ import {
   fstatSync,
   mkdirSync,
   openSync,
+  readFileSync,
   renameSync,
   statSync,
   unlinkSync,
+  writeSync,
   type Stats,
   type WriteStream,
 } from "fs";
@@ -32,19 +34,38 @@ import { logs } from "./data";
 // The debug log file is rotated when it grows past this size: the current
 // file is renamed to "<file>.1" (replacing an older one) and a new file is
 // started, so a long-running process keeps at most about twice this on disk.
-// Override with COCALC_DEBUG_FILE_MAX_BYTES (0 disables rotation).
+// Override with COCALC_DEBUG_FILE_MAX_BYTES: a whole number of bytes, 0
+// disables rotation, and a blank or invalid value also disables it (an
+// explicit setting never silently selects the default). Only an unset
+// variable selects the default.
 const DEFAULT_MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100MB
 
-function maxFileSizeBytes(): number {
-  const raw = `${process.env.COCALC_DEBUG_FILE_MAX_BYTES ?? ""}`.trim();
-  if (!raw) return DEFAULT_MAX_FILE_SIZE_BYTES;
-  const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_MAX_FILE_SIZE_BYTES;
+export function parseDebugFileMaxBytes(raw: string | undefined): number {
+  if (raw == null) return DEFAULT_MAX_FILE_SIZE_BYTES;
+  const value = raw.trim();
+  if (!/^[0-9]+$/.test(value)) return 0;
+  const n = Number(value);
+  return Number.isSafeInteger(n) ? n : 0;
 }
 
-// A rotation lock older than this was left by a writer that died while
-// rotating (a rotation takes milliseconds); the next writer removes it.
-const STALE_ROTATE_LOCK_MS = 60_000;
+function maxFileSizeBytes(): number {
+  return parseDebugFileMaxBytes(process.env.COCALC_DEBUG_FILE_MAX_BYTES);
+}
+
+// A rotation lock is reported as stuck when the writer that holds it is gone
+// (its pid, written into the lock, no longer exists), or when it has no
+// readable pid and is older than this (its writer died between creating it
+// and writing the pid). It is never removed automatically.
+const UNOWNED_ROTATE_LOCK_MS = 60_000;
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
 
 const COCALC = debug("cocalc");
 
@@ -74,8 +95,13 @@ function isTestRuntime(): boolean {
 //   (replacing an older one) and recreates the path with the old file's
 //   mode. A writer that finds the lock taken follows at its next check.
 // - Lines still buffered in a replaced stream land in the renamed file in
-//   order; lines from up to one interval after another writer's rotation
-//   land in "<file>.1". No line is dropped.
+//   order. A writer checks before it writes once a check is due, so a writer
+//   that was idle follows the path before its next line. Between two checks
+//   (at most one interval) a writer's lines go to the file it has open: after
+//   another writer's rotation that is "<file>.1", and if the path rotates a
+//   second time within that interval, those lines are in the rotated-away
+//   generation, which is replaced. With the 100MB default that needs two
+//   rotations within a second.
 // - maxBytes <= 0 disables rotation (writers still follow a rotated path).
 //
 // Child process stdout/stderr must NOT be opened on this path: an inherited
@@ -87,6 +113,8 @@ export class RotatingLogFile {
   private dev?: number;
   private mode = 0o600;
   private lastCheck = 0;
+  // the stuck lock (dev:ino) already reported, so it is reported once
+  private reportedStuckLock?: string;
   private readonly checkIntervalMs: number;
   private readonly now: () => number;
   // test-only: beforeLock runs when a rotation starts, before the lock;
@@ -103,7 +131,10 @@ export class RotatingLogFile {
     opts: {
       checkIntervalMs?: number;
       now?: () => number;
-      hooks?: { beforeLock?: () => void; beforeRename?: () => void };
+      hooks?: {
+        beforeLock?: () => void;
+        beforeRename?: () => void;
+      };
     } = {},
   ) {
     this.checkIntervalMs = opts.checkIntervalMs ?? 1000;
@@ -118,7 +149,7 @@ export class RotatingLogFile {
   private open(createMode?: number): boolean {
     // Open synchronously, so the identity we record is the file this stream
     // writes to (createWriteStream alone opens the path later).
-    let fd: number;
+    let fd: number | undefined;
     let st: Stats;
     try {
       let existed = true;
@@ -133,6 +164,14 @@ export class RotatingLogFile {
       }
       st = fstatSync(fd);
     } catch (err) {
+      // do not leak the fd when fchmod or fstat fails after the open
+      if (fd != null) {
+        try {
+          closeSync(fd);
+        } catch (_) {
+          // ignore
+        }
+      }
       this.onError(err as Error);
       return false;
     }
@@ -165,10 +204,13 @@ export class RotatingLogFile {
 
   write(line: string): void {
     if (this.stream == null) return;
-    this.stream.write(line);
+    // Check BEFORE writing when a check is due: a writer that was idle while
+    // another rotated (possibly twice, unlinking the file it still holds)
+    // must reopen the path first, or its line goes into a removed file.
     if (this.now() - this.lastCheck >= this.checkIntervalMs) {
       this.check();
     }
+    this.stream?.write(line);
   }
 
   // Follow a rotation done by another writer, and rotate if the path is too
@@ -207,12 +249,24 @@ export class RotatingLogFile {
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
         // Another writer is rotating: follow it at the next check. A lock
-        // left by a writer that died mid-rotation is removed after a while.
-        this.removeStaleLock(lock);
+        // is never taken away from its holder (see reportStuckLock).
+        this.reportStuckLock(lock);
         return;
       }
       this.onError(err as Error);
       return;
+    }
+    try {
+      writeSync(lockFd, `${process.pid}\n`);
+    } catch (_) {
+      // an unowned lock is removed after UNOWNED_ROTATE_LOCK_MS
+    }
+    let lockId: { ino: number; dev: number } | undefined;
+    try {
+      const lst = fstatSync(lockFd);
+      lockId = { ino: lst.ino, dev: lst.dev };
+    } catch (_) {
+      // unknown identity: the lock is then left for stale removal
     }
     try {
       let st: Stats;
@@ -243,22 +297,49 @@ export class RotatingLogFile {
       } catch (_) {
         // ignore
       }
+      // release only the lock this writer created (never a newer holder's)
       try {
-        unlinkSync(lock);
+        const cur = statSync(lock);
+        if (lockId && cur.ino === lockId.ino && cur.dev === lockId.dev) {
+          unlinkSync(lock);
+        }
       } catch (_) {
         // ignore
       }
     }
   }
 
-  private removeStaleLock(lock: string): void {
+  // A lock is never removed automatically: every automatic way to take a
+  // lock away from its holder can race with that holder (paused, not dead)
+  // or with a newer holder, and lose a rotated generation. While a lock
+  // exists, rotation simply does not happen (the log keeps growing, as with
+  // rotation off) and writers keep following the path. A lock whose writer
+  // is gone (its pid no longer exists, or it has no pid and is old) is
+  // reported once through onError; remove it by hand while no writer runs
+  // (e.g. with the project-host daemon stopped).
+  private reportStuckLock(lock: string): void {
+    let st: Stats;
+    let content: string;
     try {
-      if (Date.now() - statSync(lock).mtimeMs > STALE_ROTATE_LOCK_MS) {
-        unlinkSync(lock);
-      }
+      st = statSync(lock);
+      content = readFileSync(lock, "utf8");
     } catch (_) {
-      // gone already, or not ours to remove
+      return; // released meanwhile
     }
+    const id = `${st.dev}:${st.ino}`;
+    if (this.reportedStuckLock === id) return;
+    const pid = Number.parseInt(content, 10);
+    const stuck =
+      Number.isInteger(pid) && pid > 0
+        ? !processAlive(pid)
+        : Date.now() - st.mtimeMs >= UNOWNED_ROTATE_LOCK_MS;
+    if (!stuck) return;
+    this.reportedStuckLock = id;
+    this.onError(
+      new Error(
+        `log rotation is paused: ${lock} is held by a writer that is gone; remove it while no writer runs`,
+      ),
+    );
   }
 
   end(): void {
