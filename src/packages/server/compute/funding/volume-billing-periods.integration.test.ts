@@ -16,6 +16,7 @@ import { before, after } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { enqueueUnappliedVolumeTerms, handleComputeWork } from "../worker";
 import * as computeDb from "../db";
+import * as spend from "@cocalc/server/project-host/spend";
 import {
   getComputeVolumeById,
   setComputeVolumeBillingRate,
@@ -41,10 +42,17 @@ jest.mock("@cocalc/server/bay-directory", () => ({
     home_bay_id: require("@cocalc/server/bay-config").getConfiguredBayId(),
   }),
 }));
-jest.mock("@cocalc/server/project-host/spend", () => ({
-  ...jest.requireActual("@cocalc/server/project-host/spend"),
-  estimateDedicatedHostRate: jest.fn(),
-}));
+jest.mock("@cocalc/server/project-host/spend", () => {
+  const actual = jest.requireActual("@cocalc/server/project-host/spend");
+  return {
+    ...actual,
+    estimateDedicatedHostRate: jest.fn(),
+    // (the real one, replaceable per test)
+    closeDedicatedHostPurchaseSessionForAccount: jest.fn((...args: any[]) =>
+      actual.closeDedicatedHostPurchaseSessionForAccount(...args),
+    ),
+  };
+});
 jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
   ...jest.requireActual("@cocalc/server/compute/owner-resource-mutation"),
   routeComputeOwnerMutation: async () => undefined,
@@ -615,4 +623,40 @@ describe("an accepted rate is always applied, and stored terms survive", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].lane).toBe("credit");
   });
+});
+
+it("a funding switch that fails before it is recorded: its pending request is dropped, so another can be made", async () => {
+  const { id, owner } = await volume("account-prepaid");
+  await reconcile(id, "account-prepaid");
+  await setVolumeFundingMode({
+    account_id: owner,
+    id_or_name: id,
+    funding_mode: "account-postpaid",
+    idempotency_key: randomUUID(),
+  } as any);
+  (
+    spend.closeDedicatedHostPurchaseSessionForAccount as jest.Mock
+  ).mockRejectedValueOnce(new Error("the old purchase couldn't be closed"));
+  await runQueued(id).catch(() => {});
+  jest.restoreAllMocks();
+  const after = (await getComputeVolumeById(id))!;
+  expect(after.funding_mode).toBe("account-prepaid");
+  expect(after.metadata.billing.pending_funding_mode ?? null).toBeNull();
+  // (a switch to another target is accepted again)
+  await expect(
+    setVolumeFundingMode({
+      account_id: owner,
+      id_or_name: id,
+      funding_mode: "site-funded",
+      idempotency_key: randomUUID(),
+    } as any),
+  ).rejects.toThrow(/site admin/);
+  await expect(
+    setVolumeFundingMode({
+      account_id: owner,
+      id_or_name: id,
+      funding_mode: "account-postpaid",
+      idempotency_key: randomUUID(),
+    } as any),
+  ).resolves.toBeTruthy();
 });

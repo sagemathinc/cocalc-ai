@@ -1803,15 +1803,9 @@ async function resizeVolumeLocal(opts: {
       `compute volume funding transition to '${pendingFundingMode}' is already pending`,
     );
   }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_size_gb: sizeGb,
-    monthly_price_per_gb: (monthlyCost / effectiveSizeGb).toFixed(6),
-    authorized_monthly_cost: monthlyCost.toFixed(6),
-    state: sizeGb === volume.size_gb ? volume.state : "resizing",
-    error: null,
-  }))!;
-  // (a funding change: marked pending on the stored row, refused if a switch
-  //  to another target is pending meanwhile)
+  // (a funding change: marked pending on the stored row first, refused if a
+  //  switch to another target is pending meanwhile, before anything else is
+  //  written)
   if (
     fundingChanging &&
     !(await beginComputeVolumeFundingTransition(volume.id, fundingMode))
@@ -1820,6 +1814,13 @@ async function resizeVolumeLocal(opts: {
       "the volume is deleted or being deleted, or another funding switch is pending",
     );
   }
+  const next = (await updateComputeVolume(volume.id, {
+    desired_size_gb: sizeGb,
+    monthly_price_per_gb: (monthlyCost / effectiveSizeGb).toFixed(6),
+    authorized_monthly_cost: monthlyCost.toFixed(6),
+    state: sizeGb === volume.size_gb ? volume.state : "resizing",
+    error: null,
+  }))!;
   // (the rate, on the stored row: a new rate or snapshot takes effect now,
   //  rate_since; the same one changes nothing)
   const repriced = await setComputeVolumeBillingRate(volume.id, volumeRate);

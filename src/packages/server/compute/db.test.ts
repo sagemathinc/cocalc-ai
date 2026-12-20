@@ -34,6 +34,7 @@ import {
 import type { ComputeVmRow } from "./types";
 import type { ComputeVolumeRow } from "./types";
 import {
+  beginComputeVolumeFundingTransition,
   getComputeVolumeById,
   insertComputeVolume,
   enqueueComputeVolumeReconciliation,
@@ -1088,5 +1089,29 @@ describe("compute volume durable state", () => {
       resource_id: volume.id,
       action: "provision_volume",
     });
+  });
+});
+
+describe("one funding switch at a time", () => {
+  it("a switch to another target while one is pending: refused, nothing written; the same target is accepted", async () => {
+    const volume = await insertComputeVolume(volumeInput());
+    await updateComputeVolume(volume.id, {
+      metadata: { billing: { rate: { hourly_cost_usd: "1" } } },
+    });
+    expect(
+      await beginComputeVolumeFundingTransition(volume.id, "account-postpaid"),
+    ).toBeTruthy();
+    const before = await getComputeVolumeById(volume.id);
+    await expect(
+      beginComputeVolumeFundingTransition(volume.id, "account-prepaid"),
+    ).resolves.toBeUndefined();
+    const after = await getComputeVolumeById(volume.id);
+    expect(after?.metadata).toEqual(before?.metadata);
+    expect(after?.metadata?.billing?.pending_funding_mode).toBe(
+      "account-postpaid",
+    );
+    await expect(
+      beginComputeVolumeFundingTransition(volume.id, "account-postpaid"),
+    ).resolves.toBeTruthy();
   });
 });

@@ -161,6 +161,7 @@ import {
   setComputeVolumeBillingEnforcement,
   markComputeVolumeTermsApplied,
   computeVolumeTermsUnapplied,
+  clearComputeVolumePendingFundingMode,
   updateComputeVolume,
 } from "./volume-db";
 import { volumeBillingTermsStart } from "./volume-billing-terms";
@@ -598,12 +599,25 @@ async function transitionVolumeFunding(
     //  kept on the row so a retry of the new funding's purchase starts then
     //  too)
     const switchedAt = new Date();
-    await closeVolumeBilling(volume, switchedAt);
-    volume = await recordComputeVolumeFundingSwitch(
-      volume.id,
-      target,
-      switchedAt,
-    );
+    try {
+      await closeVolumeBilling(volume, switchedAt);
+      volume = await recordComputeVolumeFundingSwitch(
+        volume.id,
+        target,
+        switchedAt,
+      );
+    } catch (err) {
+      // (failed before the switch was recorded: the request is dropped, so
+      //  it doesn't block every later switch; the owner may ask again)
+      await clearComputeVolumePendingFundingMode(volume.id, target).catch(
+        (clearErr) =>
+          logger.warn("couldn't clear a failed funding switch", {
+            volume_id: volume.id,
+            err: `${clearErr}`,
+          }),
+      );
+      throw err;
+    }
   }
   await reconcileVolumeBilling(volume);
 }
@@ -787,6 +801,10 @@ export async function enforceComputeVmFunding() {
   }
 }
 
+// (a new rate still unapplied this long after it took effect: an operator is
+//  told)
+const UNAPPLIED_TERMS_ALERT_MS = 60 * 60_000;
+
 async function enforceComputeVolumeFunding() {
   const [volumes, config] = await Promise.all([
     listComputeVolumesForInventory(),
@@ -798,6 +816,35 @@ async function enforceComputeVolumeFunding() {
   >();
   for (const volume of volumes) {
     if (!isComputeVolumeV2(volume)) continue;
+    // (a stored rate not yet applied to billing: queued again here too, so it
+    //  can't stay unapplied whatever lost its work; an operator is told if it
+    //  stays unapplied for an hour)
+    if (
+      volume.ready_at &&
+      !volume.deleted_at &&
+      !hasCourseVolumeFunding(volume) &&
+      computeVolumeTermsUnapplied(volume)
+    ) {
+      await enqueueUnappliedVolumeTerms(volume.id).catch((err) =>
+        logger.warn("couldn't queue a volume's unapplied billing terms", {
+          volume_id: volume.id,
+          err: `${err}`,
+        }),
+      );
+      const since = Date.parse(
+        `${(volume.metadata as any).billing.rate_since}`,
+      );
+      if (
+        Number.isFinite(since) &&
+        Date.now() - since > UNAPPLIED_TERMS_ALERT_MS
+      ) {
+        void adminAlert({
+          subject: `A compute volume's new rate isn't billed yet: ${volume.name}`,
+          body: `Volume ${volume.id} has had a new rate since ${new Date(since).toISOString()} that its billing hasn't applied yet. Its billing work keeps being queued; check why it fails.`,
+          dedupMinutes: 4 * 60,
+        });
+      }
+    }
     const fundingMode = volume.funding_mode;
     if (hasCourseVolumeFunding(volume)) {
       try {

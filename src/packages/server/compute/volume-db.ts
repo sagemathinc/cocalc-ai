@@ -338,6 +338,22 @@ export async function markComputeVolumeTermsApplied(
   );
 }
 
+/** A pending funding switch to `target` dropped (the switch failed before
+ * it was recorded): only while that is still the pending target, so a later
+ * switch can be requested. */
+export async function clearComputeVolumePendingFundingMode(
+  id: string,
+  target: string,
+): Promise<void> {
+  await pool().query(
+    `UPDATE compute_volumes
+        SET metadata=jsonb_set(metadata,'{billing,pending_funding_mode}','null'::jsonb),
+            updated_at=NOW()
+      WHERE id=$1 AND metadata#>>'{billing,pending_funding_mode}' = $2`,
+    [id, target],
+  );
+}
+
 /** Whether the volume's stored rate isn't yet applied to its billing. */
 export function computeVolumeTermsUnapplied(volume: ComputeVolumeRow): boolean {
   const billing = (volume.metadata as any)?.billing;
