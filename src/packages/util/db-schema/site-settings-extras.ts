@@ -403,6 +403,7 @@ export type SiteSettingsExtrasKeys =
   | "compute_vm_unfunded_volume_max_exposure_usd"
   | "compute_vm_sweep_deleted_account_volumes"
   | "compute_vm_hyperstack_enabled"
+  | "compute_vm_hyperstack_namespace"
   | "compute_vm_runpod_enabled"
   | "lambda_cloud_api_key"
   | "project_hosts_lambda_prefix"
@@ -2292,6 +2293,17 @@ export const EXTRAS: SettingsExtras = {
     default: "no",
     valid: only_booleans,
     to_val: to_bool,
+    tags: ["Cloud", "Hyperstack"],
+    group: "Compute / Managed VMs",
+    subgroup: "Hyperstack",
+  },
+  compute_vm_hyperstack_namespace: {
+    name: "Managed Compute VMs: Hyperstack namespace",
+    desc: "This site's own namespace on the Hyperstack account (6-12 lowercase letters or digits, different on every site that uses the same Hyperstack account): its VMs, volumes and environments are named cocalc-hs-<namespace>-... Required before anything is done on Hyperstack. It is fixed by the first use: the account is claimed for this site, and a different value later makes every Hyperstack operation refuse.",
+    default: "",
+    valid: (value: string) =>
+      value === "" || /^[a-z0-9]{6,12}$/.test(`${value}`.trim()),
+    to_val: to_trimmed_str,
     tags: ["Cloud", "Hyperstack"],
     group: "Compute / Managed VMs",
     subgroup: "Hyperstack",

@@ -46,8 +46,14 @@ const mockState = {
   detachKeepsVmAttachment: false,
   // a volume another create made between the pre-check and this create
   createVolumeRace: undefined as FakeVolume | undefined,
+  // scripted replies to GET VM / GET volume, consumed in order (a function
+  // returns the reply or throws)
+  vmReplies: [] as Array<(id: number) => any>,
+  volumeReplies: [] as Array<(id: number) => any>,
 };
-const notFound = () => new Error("Virtual machine not_found");
+// (Hyperstack answers a missing resource with HTTP 404)
+const notFound = () =>
+  Object.assign(new Error("Virtual machine not_found"), { status: 404 });
 
 jest.mock("../hyperstack/client", () => ({
   getEnvironments: async () => mockState.envs,
@@ -76,6 +82,8 @@ jest.mock("../hyperstack/client", () => ({
   ],
   getVirtualMachines: async () => [...mockState.vms.values()],
   getVirtualMachine: async (id: number) => {
+    const scripted = mockState.vmReplies.shift();
+    if (scripted) return scripted(id);
     const vm = mockState.vms.get(id);
     if (!vm) throw notFound();
     return vm;
@@ -126,6 +134,8 @@ jest.mock("../hyperstack/client", () => ({
     else mockState.vms.get(id)!.status = "DELETING";
   },
   getVolume: async (id: number) => {
+    const scripted = mockState.volumeReplies.shift();
+    if (scripted) return scripted(id);
     if (mockState.volumeReadMissing.has(id)) throw notFound();
     const v = mockState.volumes.get(id);
     if (!v) throw notFound();
@@ -265,6 +275,8 @@ beforeEach(() => {
   mockState.volumeReadMissing.clear();
   mockState.detachKeepsVmAttachment = false;
   mockState.createVolumeRace = undefined;
+  mockState.vmReplies = [];
+  mockState.volumeReplies = [];
 });
 
 function addVolume(status = "available", extra: Partial<FakeVolume> = {}) {
@@ -698,8 +710,9 @@ describe.each([
 
     it("with two volumes, the first reappearing attached during the second detach refuses: no delete", async () => {
       const { id, vols } = await attached(2);
+      // (both become available: only the reappearance can block the delete)
       mockState.volumes.get(vols[0])!.reservedPolls = 0;
-      mockState.volumes.get(vols[1])!.reservedPolls = -1; // stays reserved
+      mockState.volumes.get(vols[1])!.reservedPolls = 2;
       await refusesWithoutDelete(id, () => {
         mockState.vms.get(id)!.volume_attachments!.push({
           volume: { id: vols[0] },
@@ -708,6 +721,106 @@ describe.each([
         });
         mockState.volumes.get(vols[0])!.status = "in-use";
       });
+    });
+
+    it("the first observation is kept: a volume it showed attached, then gone from the VM's list but still in use, blocks the delete", async () => {
+      const { id, vols } = await attached();
+      const vm = mockState.vms.get(id)!;
+      // the first read shows the volume attached; every later read, none
+      const firstRead = {
+        ...vm,
+        volume_attachments: [...(vm.volume_attachments ?? [])],
+      };
+      mockState.vmReplies.push(() => firstRead);
+      vm.volume_attachments = [];
+      await refusesWithoutDelete(id);
+      expect(mockState.volumes.get(vols[0])!.status).toBe("in-use");
+    });
+
+    it("a reply without a well-formed VM refuses: no detach, no delete", async () => {
+      const id = addVm("ACTIVE", { floating_ip: "1.2.3.4" });
+      for (const reply of [() => ({}), () => null, () => ({ id: id + 1 })]) {
+        mockState.vmReplies.push(reply);
+        await expect(remove(id)).rejects.toThrow("no well-formed VM");
+      }
+      expect(mockState.calls).toEqual([]);
+    });
+
+    it("a 503 that says 'not found' is not 'gone': no delete", async () => {
+      const id = addVm("ACTIVE", { floating_ip: "1.2.3.4" });
+      mockState.vmReplies.push(() => {
+        throw Object.assign(new Error("upstream not found"), { status: 503 });
+      });
+      await expect(remove(id)).rejects.toThrow("upstream not found");
+      expect(mockState.calls).toEqual([]);
+    });
+
+    it("a VM that reads as gone (404) during the confirmation is not deleted again", async () => {
+      const { id } = await attached();
+      jest.useFakeTimers();
+      const done = remove(id);
+      await jest.advanceTimersByTimeAsync(1);
+      mockState.vms.delete(id);
+      await jest.advanceTimersByTimeAsync(60_000);
+      await done;
+      expect(mockState.calls).not.toContain(`delete ${id}`);
+    });
+
+    it("a volume read that returns another volume refuses: no delete", async () => {
+      const { id, vols } = await attached();
+      mockState.volumes.get(vols[0])!.reservedPolls = 0;
+      mockState.volumeReplies.push(() => ({
+        ...mockState.volumes.get(vols[0])!,
+        id: vols[0] + 63,
+        status: "available",
+      }));
+      await expect(remove(id)).rejects.toThrow("no well-formed volume");
+      expect(mockState.calls).not.toContain(`delete ${id}`);
+    });
+
+    it("a volume the VM reports DETACHED is still read by id: if it shows an attachment to the VM, no delete", async () => {
+      const id = addVm("ACTIVE", { floating_ip: "1.2.3.4" });
+      const vol = addVolume("available");
+      mockState.vms.get(id)!.volume_attachments = [
+        { volume: { id: vol }, status: "DETACHED", device: "x" },
+      ];
+      (mockState.volumes.get(vol) as any).attachments = [
+        { instance_id: id, status: "ATTACHED" },
+      ];
+      await refusesWithoutDelete(id);
+    });
+
+    it("a VM under a longer namespace (cocalc-hs-abcdefg-) is not under cocalc-hs-abcdef: never touched", async () => {
+      const id = addVm("ACTIVE", {
+        environment: { name: "cocalc-hs-abcdefg-canada-1" },
+      });
+      const site = { apiKey: "k", prefix: "cocalc-hs-abcdef" };
+      await expect(
+        _entry === "stopHost"
+          ? cloud.stopHost(runtime(id), site)
+          : cloud.deleteHost(runtime(id), site),
+      ).rejects.toThrow("not this site's");
+      expect(mockState.calls).toEqual([]);
+    });
+
+    it("a VM in this site's environment whose name lacks the site's VM prefix is never touched", async () => {
+      const id = addVm("ACTIVE", { name: "someone-else-vm" });
+      const site = { ...creds, namePrefix: "cocalc-vm-" };
+      await expect(
+        _entry === "stopHost"
+          ? cloud.stopHost(runtime(id), site)
+          : cloud.deleteHost(runtime(id), site),
+      ).rejects.toThrow("not one of this site's");
+      expect(mockState.calls).toEqual([]);
+    });
+
+    it("a VM in another site's environment is never touched", async () => {
+      const id = addVm("ACTIVE", {
+        environment: { name: "other-site-canada-1" },
+      });
+      await expect(remove(id)).rejects.toThrow("not this site's");
+      expect(mockState.calls).toEqual([]);
+      expect(mockState.vms.has(id)).toBe(true);
     });
 
     it("(d) control: the detach clears the VM's attachments and the volumes become available: then the delete", async () => {
@@ -809,6 +922,31 @@ describe("volumes", () => {
       }
     },
   );
+
+  it("delete needs a positively free volume: available but still listing an attachment is not deleted", async () => {
+    const vol = addVolume("available");
+    (mockState.volumes.get(vol) as any).attachments = [
+      { instance_id: 5, status: "ATTACHED" },
+    ];
+    jest.useFakeTimers();
+    const done = cloud.deleteVolume(vol, creds);
+    const outcome = expect(done).rejects.toThrow("not free to delete");
+    await jest.advanceTimersByTimeAsync(
+      HYPERSTACK_MANAGED_VOLUME_WAIT_MS + 10_000,
+    );
+    await outcome;
+    expect(mockState.calls).not.toContain(`deleteVolume ${vol}`);
+  });
+
+  it("delete is done only when a read by id says the volume is gone", async () => {
+    const vol = addVolume("available");
+    jest.useFakeTimers();
+    const done = cloud.deleteVolume(vol, creds);
+    await jest.advanceTimersByTimeAsync(10_000);
+    await done;
+    expect(mockState.calls).toContain(`deleteVolume ${vol}`);
+    expect(mockState.volumes.has(vol)).toBe(false);
+  });
 
   it("attach returns the by-id device path, and is idempotent", async () => {
     const id = addVm("ACTIVE", { floating_ip: "1.2.3.4" });

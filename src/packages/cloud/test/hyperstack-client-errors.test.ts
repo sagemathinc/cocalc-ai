@@ -95,3 +95,23 @@ describe("Hyperstack API errors", () => {
     await expect(getVolumes()).rejects.toBe(network);
   });
 });
+
+describe("volume list pages", () => {
+  it("a page without its volumes list is an error, never an empty page", async () => {
+    const { searchVolumes } = jest.requireActual("../hyperstack/client");
+    fake.get.mockResolvedValueOnce({ data: { status: true, message: "ok" } });
+    await expect(searchVolumes("cocalc-vol-x")).rejects.toThrow(
+      "page without volumes",
+    );
+  });
+
+  it("(control) every page is read until a short one", async () => {
+    const { searchVolumes } = jest.requireActual("../hyperstack/client");
+    const page = (n: number, from: number) =>
+      Array.from({ length: n }, (_, k) => ({ id: from + k, name: "v" }));
+    fake.get
+      .mockResolvedValueOnce({ data: { status: true, volumes: page(100, 0) } })
+      .mockResolvedValueOnce({ data: { status: true, volumes: page(3, 100) } });
+    expect(await searchVolumes("v")).toHaveLength(103);
+  });
+});

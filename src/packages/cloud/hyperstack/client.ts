@@ -728,7 +728,11 @@ export async function searchVolumes(search?: string): Promise<VolumeDetails[]> {
           search == null ? { page, pageSize } : { search, page, pageSize },
       },
     });
-    const got: VolumeDetails[] = volumes ?? [];
+    // (a page without its list is an error, never an empty page)
+    if (!Array.isArray(volumes)) {
+      throw Error("Hyperstack returned a volume list page without volumes");
+    }
+    const got: VolumeDetails[] = volumes;
     all.push(...got);
     if (got.length < pageSize) return all;
   }

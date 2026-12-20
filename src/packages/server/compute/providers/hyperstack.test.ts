@@ -7,6 +7,10 @@ let mockCreateError: Error | undefined;
 const mockAttach = jest.fn();
 const mockCreate = jest.fn();
 let mockVolumes: any[] = [];
+// volumes as read by id, and the ids deleted
+const mockVolumesById = new Map<number, any>();
+const mockDeletes: number[] = [];
+let mockPrefix = "cocalc-hs-abcdef";
 let mockMachines: any[] | undefined;
 const mockMachineLoads: any[] = [];
 let mockStartError: Error | undefined;
@@ -25,6 +29,12 @@ jest.mock("@cocalc/cloud", () => {
     async startHost() {
       if (mockStartError) throw mockStartError;
     }
+    async getVolume(id: number) {
+      return mockVolumesById.get(id);
+    }
+    async deleteVolume(id: number) {
+      mockDeletes.push(id);
+    }
   }
   return { ...actual, HyperstackManagedVmCloud };
 });
@@ -36,6 +46,13 @@ jest.mock("@cocalc/cloud/hyperstack/client", () => ({
 jest.mock("../config", () => ({
   ...jest.requireActual("../config"),
   getComputeVmConfig: async () => ({ environment: "production" }),
+}));
+jest.mock("./hyperstack-namespace", () => ({
+  ...jest.requireActual("./hyperstack-namespace"),
+  requireHyperstackNamespace: async () => ({
+    namespace: mockPrefix.slice("cocalc-hs-".length),
+    prefix: mockPrefix,
+  }),
 }));
 jest.mock("./hyperstack-catalog", () => ({
   ...jest.requireActual("./hyperstack-catalog"),
@@ -74,6 +91,9 @@ beforeEach(() => {
   mockCreate.mockReset();
   mockAttach.mockReset();
   mockVolumes = [];
+  mockVolumesById.clear();
+  mockDeletes.length = 0;
+  mockPrefix = "cocalc-hs-abcdef";
   mockMachines = undefined;
   mockMachineLoads.length = 0;
   mockStartError = undefined;
@@ -372,28 +392,17 @@ describe("capabilities", () => {
 });
 
 describe("each site's own namespace on a shared Hyperstack account", () => {
-  const saved = process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
-  afterEach(() => {
-    if (saved == null) delete process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
-    else process.env.COCALC_COMPUTE_DEPLOYMENT_ID = saved;
+  it("the context's prefix is this site's Hyperstack namespace, and its VM names carry the site's VM prefix", async () => {
+    const { creds } = (await adapter.getContext!("CANADA-1")) as any;
+    expect(creds.prefix).toBe("cocalc-hs-abcdef");
+    expect(creds.namePrefix).toBe("cocalc-vm-");
   });
 
-  it("without COCALC_COMPUTE_DEPLOYMENT_ID nothing is done on Hyperstack", async () => {
-    delete process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
-    await expect(adapter.getContext!("CANADA-1")).rejects.toThrow(
-      "Hyperstack needs this site's own resource namespace",
-    );
-  });
-
-  it("two sites get distinct prefixes, never the shared legacy one, so neither finds the other's volume", async () => {
-    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "site-a";
+  it("two sites (abcdef, abcdefg) on one account: neither finds, attaches or deletes the other's volume", async () => {
+    mockPrefix = "cocalc-hs-abcdef";
     const a = (await adapter.getContext!("CANADA-1")).creds as any;
-    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "site-b";
+    mockPrefix = "cocalc-hs-abcdefg";
     const b = (await adapter.getContext!("CANADA-1")).creds as any;
-    expect(a.prefix).not.toBe(b.prefix);
-    expect(a.prefix).not.toBe("cocalc-vm");
-    expect(b.prefix).not.toBe("cocalc-vm");
-    // site A's volume, under site A's environment, as Hyperstack lists it
     const volume: any = {
       provider_disk_id: "cocalc-vol-shared-name",
       region: "CANADA-1",
@@ -404,7 +413,7 @@ describe("each site's own namespace on a shared Hyperstack account", () => {
         id: 61,
         name: "cocalc-vol-shared-name",
         size: 50,
-        environment: { name: `${a.prefix}-canada-1` },
+        environment: { name: "cocalc-hs-abcdef-canada-1" },
         attachments: [],
       },
     ];
@@ -412,9 +421,9 @@ describe("each site's own namespace on a shared Hyperstack account", () => {
       id: "61",
     });
     await expect(adapter.volumes!.inspect(volume, b)).resolves.toBeUndefined();
-    // (site B's delete finds nothing of its own: no delete call is made; the
-    //  mocked cloud has no deleteVolume, so a call would reject)
-    await expect(adapter.volumes!.delete(volume, b)).resolves.toBeUndefined();
+    await expect(adapter.volumes!.delete(volume, b)).rejects.toThrow(
+      "not taken as deleted",
+    );
     await expect(
       adapter.volumes!.attachToRunningVm!(
         { provider_instance_id: "1211" } as any,
@@ -423,5 +432,71 @@ describe("each site's own namespace on a shared Hyperstack account", () => {
       ),
     ).rejects.toThrow("is missing");
     expect(mockAttach).not.toHaveBeenCalled();
+    expect(mockDeletes).toEqual([]);
+  });
+});
+
+describe("volume delete and inspect go by the recorded Hyperstack id", () => {
+  const creds = { apiKey: "k", prefix: "cocalc-hs-abcdef" } as any;
+  const row = (id?: number): any => ({
+    provider_disk_id: "cocalc-vol-x",
+    region: "CANADA-1",
+    metadata: id ? { provider: { id: String(id) } } : {},
+  });
+  const ours = (id: number) => ({
+    id,
+    name: "cocalc-vol-x",
+    size: 50,
+    environment: { name: "cocalc-hs-abcdef-canada-1" },
+    attachments: [],
+  });
+
+  it("a volume missing from the name search but present by id is deleted by id", async () => {
+    mockVolumes = [];
+    mockVolumesById.set(77, ours(77));
+    await adapter.volumes!.delete(row(77), creds);
+    expect(mockDeletes).toEqual([77]);
+    await expect(
+      adapter.volumes!.inspect(row(77), creds),
+    ).resolves.toMatchObject({
+      id: "77",
+    });
+  });
+
+  it("a recorded id that is now some other volume refuses: nothing deleted", async () => {
+    mockVolumesById.set(77, { ...ours(77), name: "someone-else" });
+    await expect(adapter.volumes!.delete(row(77), creds)).rejects.toThrow(
+      "is no longer",
+    );
+    expect(mockDeletes).toEqual([]);
+  });
+
+  it("a recorded id that reads as gone is done (deleted by id), with no delete call", async () => {
+    await adapter.volumes!.delete(row(77), creds);
+    expect(mockDeletes).toEqual([]);
+  });
+
+  it("no recorded id and not found by name: the delete refuses, so the worker never marks it deleted", async () => {
+    mockVolumes = [];
+    await expect(adapter.volumes!.delete(row(), creds)).rejects.toThrow(
+      "it is not taken as deleted",
+    );
+    expect(mockDeletes).toEqual([]);
+  });
+
+  it("a malformed list page is an error, not an empty page: nothing deleted", async () => {
+    const client = jest.requireMock("@cocalc/cloud/hyperstack/client") as any;
+    const real = client.searchVolumes;
+    client.searchVolumes = async () => {
+      throw new Error("Hyperstack returned a volume list page without volumes");
+    };
+    try {
+      await expect(adapter.volumes!.delete(row(), creds)).rejects.toThrow(
+        "page without volumes",
+      );
+    } finally {
+      client.searchVolumes = real;
+    }
+    expect(mockDeletes).toEqual([]);
   });
 });
