@@ -101,6 +101,7 @@ import {
   isHyperstackNoCapacityError,
 } from "./hyperstack";
 import { isComputeCapacityError } from "./types";
+import { RetryableComputeWorkError } from "../retryable-error";
 
 const creds = { apiKey: "k", prefix: "cocalc-vm" };
 const rule = (port: number, extra: any = {}) => ({
@@ -714,5 +715,75 @@ describe("a create whose outcome was never recorded is resolved before any new c
   it("an earlier attempt long enough ago, still nothing found: created", async () => {
     await adapter.volumes!.ensure(row(11 * 60_000), spec, creds);
     expect(mockVolumeCreates).toHaveLength(1);
+  });
+});
+
+describe("a volume still settling is pending, not failed (the work is retried)", () => {
+  const creds = { apiKey: "k", prefix: "cocalc-hs-abcdef" } as any;
+  const row: any = {
+    id: "vol-row",
+    provider_disk_id: "cocalc-vol-z",
+    region: "CANADA-1",
+    desired_size_gb: 50,
+    metadata: {},
+  };
+  const made = (status: string) => ({
+    id: 91,
+    name: "cocalc-vol-z",
+    size: 50,
+    status,
+    environment: { name: "cocalc-hs-abcdef-canada-1" },
+    attachments: [],
+  });
+
+  it.each(["creating", "reserved"])(
+    "%s: inspect, ensure and delete throw a retryable error that leaves the volume as it is",
+    async (status) => {
+      for (const call of [
+        () => adapter.volumes!.inspect(row, creds),
+        () =>
+          adapter.volumes!.ensure(
+            row,
+            { name: "cocalc-vol-z", size_gb: 50 } as any,
+            creds,
+          ),
+        () => adapter.volumes!.delete(row, creds),
+      ]) {
+        mockVolumes = [made(status)];
+        const err = await call().catch((e) => e);
+        expect(err).toBeInstanceOf(RetryableComputeWorkError);
+        expect(err.failureState).toBeNull();
+        expect(err.retryAt.valueOf()).toBeGreaterThan(Date.now());
+      }
+      expect(mockVolumeCreates).toEqual([]);
+      expect(mockDeletes).toEqual([]);
+    },
+  );
+
+  it("(control) an error state is a refusal, not retryable", async () => {
+    mockVolumes = [made("error")];
+    const err = await adapter.volumes!.inspect(row, creds).catch((e) => e);
+    expect(err).not.toBeInstanceOf(RetryableComputeWorkError);
+    expect(`${err}`).toMatch("not free");
+  });
+
+  it("an earlier create with no known outcome: retryable, at the end of its window", async () => {
+    const attempted = Date.now() - 60_000;
+    const err = await adapter
+      .volumes!.ensure(
+        {
+          ...row,
+          metadata: {
+            hyperstack_create_attempted_at: new Date(attempted).toISOString(),
+          },
+        },
+        { name: "cocalc-vol-z", size_gb: 50 } as any,
+        creds,
+      )
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(RetryableComputeWorkError);
+    expect(err.failureState).toBeNull();
+    expect(err.retryAt.valueOf()).toBe(attempted + 10 * 60_000);
+    expect(mockVolumeCreates).toEqual([]);
   });
 });

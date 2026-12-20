@@ -630,13 +630,27 @@ export async function adoptableVolume(
   if (confirmedFreeOf(fresh)) return fresh;
   const status = `${fresh.status ?? ""}`.toLowerCase();
   if (ADOPTION_PENDING_STATES.has(status)) {
-    throw new Error(
+    throw new HyperstackVolumePendingError(
       `a Hyperstack volume named '${opts.name}' is still ${status}; it is adopted once available (retried), and no volume was created`,
     );
   }
   throw new Error(
     `a Hyperstack volume named '${opts.name}' already exists in state '${fresh.status ?? "(none)"}', not free; it was not adopted, and no volume was created`,
   );
+}
+
+/** A volume still settling (creating, reserved): not a failure; the work is
+ * tried again. */
+export class HyperstackVolumePendingError extends Error {
+  readonly code = "hyperstack_volume_pending";
+  constructor(message: string) {
+    super(message);
+    this.name = "HyperstackVolumePendingError";
+  }
+}
+
+export function isHyperstackVolumePendingError(err: unknown): boolean {
+  return (err as any)?.code === "hyperstack_volume_pending";
 }
 
 // (states a volume passes through on its own to "available": just created,

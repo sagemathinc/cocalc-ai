@@ -25,7 +25,9 @@ import {
 import {
   adoptableVolume,
   hyperstackManagedEnvironmentName,
+  isHyperstackVolumePendingError,
 } from "@cocalc/cloud/hyperstack/managed-vm";
+import { RetryableComputeWorkError } from "../retryable-error";
 import { setHyperstackConfig } from "@cocalc/cloud/hyperstack/config";
 import { MANAGED_COMPUTE_PROVIDER_CAPABILITIES } from "@cocalc/util/compute-vm-providers";
 import type { VolumeDetails } from "@cocalc/util/compute/cloud/hyperstack/api-types";
@@ -58,6 +60,25 @@ const ALLOWED_INGRESS = new Set(["tcp:22", "tcp:443"]);
 // (see volumes.ensure: an earlier create with no recorded outcome)
 const HYPERSTACK_CREATE_ATTEMPTED = "hyperstack_create_attempted_at";
 export const HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS = 10 * 60_000;
+// how soon a volume still settling (creating, reserved) is looked at again
+export const HYPERSTACK_VOLUME_PENDING_RETRY_MS = 30_000;
+
+/** A volume still settling is pending, not failed: the work is tried again
+ * (the volume's state and error are left as they are). */
+async function pendingIsRetryable<T>(f: () => Promise<T>): Promise<T> {
+  try {
+    return await f();
+  } catch (err) {
+    if (isHyperstackVolumePendingError(err)) {
+      throw new RetryableComputeWorkError(
+        (err as Error).message,
+        new Date(Date.now() + HYPERSTACK_VOLUME_PENDING_RETRY_MS),
+        null,
+      );
+    }
+    throw err;
+  }
+}
 
 async function context(_region?: string) {
   const config = await getComputeVmConfig();
@@ -407,39 +428,45 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
     // is found and the earlier attempt is recent, nothing is created again
     // (it may not be listed yet). The marker is written before each create;
     // the worker's success write, from the row read before it, drops it.
-    ensure: async (volume, spec, creds) => {
-      const existing = await findVolume(volume, creds);
-      if (existing) return hyperstackVolumeObservation(existing);
-      const attempted = Date.parse(
-        `${(volume.metadata as any)?.[HYPERSTACK_CREATE_ATTEMPTED] ?? ""}`,
-      );
-      if (
-        Number.isFinite(attempted) &&
-        Date.now() - attempted < HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS
-      ) {
-        throw new Error(
-          `an earlier create of Hyperstack volume '${volume.provider_disk_id}' has no known outcome yet; it isn't created again before ${new Date(
-            attempted + HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS,
-          ).toISOString()}`,
+    ensure: async (volume, spec, creds) =>
+      await pendingIsRetryable(async () => {
+        const existing = await findVolume(volume, creds);
+        if (existing) return hyperstackVolumeObservation(existing);
+        const attempted = Date.parse(
+          `${(volume.metadata as any)?.[HYPERSTACK_CREATE_ATTEMPTED] ?? ""}`,
         );
-      }
-      await updateComputeVolume(volume.id, {
-        metadata: {
-          ...(volume.metadata ?? {}),
-          [HYPERSTACK_CREATE_ATTEMPTED]: new Date().toISOString(),
-        },
-      });
-      return hyperstackVolumeObservation(
-        await hyperstackCloud.createVolume(
-          { name: spec.name, size_gb: spec.size_gb, region: volume.region },
-          creds,
-        ),
-      );
-    },
-    inspect: async (volume, creds) => {
-      const found = await findVolume(volume, creds);
-      return found ? hyperstackVolumeObservation(found) : undefined;
-    },
+        if (
+          Number.isFinite(attempted) &&
+          Date.now() - attempted < HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS
+        ) {
+          // (pending, not failed: looked at again once the window ends)
+          const retryAt = new Date(
+            attempted + HYPERSTACK_AMBIGUOUS_CREATE_SETTLE_MS,
+          );
+          throw new RetryableComputeWorkError(
+            `an earlier create of Hyperstack volume '${volume.provider_disk_id}' has no known outcome yet; it isn't created again before ${retryAt.toISOString()}`,
+            retryAt,
+            null,
+          );
+        }
+        await updateComputeVolume(volume.id, {
+          metadata: {
+            ...(volume.metadata ?? {}),
+            [HYPERSTACK_CREATE_ATTEMPTED]: new Date().toISOString(),
+          },
+        });
+        return hyperstackVolumeObservation(
+          await hyperstackCloud.createVolume(
+            { name: spec.name, size_gb: spec.size_gb, region: volume.region },
+            creds,
+          ),
+        );
+      }),
+    inspect: async (volume, creds) =>
+      await pendingIsRetryable(async () => {
+        const found = await findVolume(volume, creds);
+        return found ? hyperstackVolumeObservation(found) : undefined;
+      }),
     resize: async () => {
       throw new Error("Hyperstack volumes can't be enlarged");
     },
@@ -450,27 +477,28 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
     // Both: identity (name, this site's environment) checked again on every
     // fresh read the delete makes; a volume adopted without a recorded id
     // also keeps its size.
-    delete: async (volume, creds) => {
-      const id = recordedVolumeId(volume);
-      if (id != null) {
-        const found = await findVolume(volume, creds); // (identity check)
-        if (found)
-          await hyperstackCloud.deleteVolume(id, creds, {
-            name: volume.provider_disk_id,
-          });
-        return;
-      }
-      const found = await findVolume(volume, creds);
-      if (!found) {
-        throw new Error(
-          `Hyperstack volume '${volume.provider_disk_id}' has no recorded id and isn't found by name; it is not taken as deleted`,
-        );
-      }
-      await hyperstackCloud.deleteVolume(found.id, creds, {
-        name: volume.provider_disk_id,
-        size_gb: volume.desired_size_gb,
-      });
-    },
+    delete: async (volume, creds) =>
+      await pendingIsRetryable(async () => {
+        const id = recordedVolumeId(volume);
+        if (id != null) {
+          const found = await findVolume(volume, creds); // (identity check)
+          if (found)
+            await hyperstackCloud.deleteVolume(id, creds, {
+              name: volume.provider_disk_id,
+            });
+          return;
+        }
+        const found = await findVolume(volume, creds);
+        if (!found) {
+          throw new Error(
+            `Hyperstack volume '${volume.provider_disk_id}' has no recorded id and isn't found by name; it is not taken as deleted`,
+          );
+        }
+        await hyperstackCloud.deleteVolume(found.id, creds, {
+          name: volume.provider_disk_id,
+          size_gb: volume.desired_size_gb,
+        });
+      }),
     // A stopped Hyperstack VM has no instance to detach from.
     detachFromStoppedVm: async () => {},
     attachToRunningVm: async (vm, volume, creds) => {

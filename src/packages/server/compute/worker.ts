@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { RetryableComputeWorkError } from "./retryable-error";
 import {
   effectiveVmCapabilities,
   getManagedComputeProviderCapabilities,
@@ -1614,22 +1615,7 @@ export function stoppedVmHasNoBootDisk(
   );
 }
 
-export class RetryableComputeWorkError extends Error {
-  constructor(
-    message: string,
-    readonly retryAt: Date,
-    /** null: the VM's state and error are left as they are */
-    readonly failureState:
-      | "provisioning"
-      | "recovering"
-      | "ready"
-      | "stopping"
-      | null = "recovering",
-  ) {
-    super(message);
-    this.name = "RetryableComputeWorkError";
-  }
-}
+export { RetryableComputeWorkError };
 
 export function computeWorkFailureState(err: unknown) {
   return err instanceof RetryableComputeWorkError ? err.failureState : "failed";

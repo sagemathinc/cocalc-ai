@@ -9,7 +9,8 @@ import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { withFundingAccountTransaction } from "./backing";
 import { createCourseFundingPoolInTransaction } from "./pools";
 import { setPolicy } from "./__tests__/policy-source";
-import { handleComputeWork } from "../worker";
+import { handleComputeWork, processComputeWorkWithLease } from "../worker";
+import { RetryableComputeWorkError } from "../retryable-error";
 import {
   getComputeVolumeById,
   markComputeVolumeDeleteRequested,
@@ -747,4 +748,59 @@ it("cannot stop a freshly renewed volume using a stale deadline snapshot", async
   await expect(
     requireCourseVolumeService({ ...old, owner_account_id: randomUUID() }),
   ).rejects.toThrow(/pending or stale/);
+});
+
+describe("a volume the provider reports as still settling (pending, not failed)", () => {
+  const leased = async (id: string) => {
+    const workId = randomUUID();
+    await getPool().query(
+      `INSERT INTO compute_resource_work
+        (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
+       VALUES ($1,'volume',$2,'provision_volume',$3,'{}','in_progress',1,'worker-1',NOW(),NOW(),NOW())`,
+      [workId, id, `provision:${id}:${workId}`],
+    );
+    return {
+      id: workId,
+      resource_kind: "volume",
+      resource_id: id,
+      action: "provision_volume",
+      idempotency_key: `provision:${id}:${workId}`,
+      payload: {},
+      attempt: 1,
+    } as any;
+  };
+  const retries = async (id: string) =>
+    (
+      await getPool().query(
+        `SELECT state, not_before FROM compute_resource_work
+          WHERE resource_id=$1 AND idempotency_key LIKE 'retry:%'`,
+        [id],
+      )
+    ).rows;
+
+  it("stays pending: not marked failed, its error unchanged, and the work is queued again for later", async () => {
+    const f = await fixture("gcp");
+    const before = (await getComputeVolumeById(f.id))!;
+    const retryAt = new Date(Date.now() + 30_000);
+    (ensureProviderComputeVolume as jest.Mock).mockRejectedValueOnce(
+      new RetryableComputeWorkError("still creating", retryAt, null),
+    );
+    await processComputeWorkWithLease(await leased(f.id), "worker-1");
+    const after = (await getComputeVolumeById(f.id))!;
+    expect(after.state).not.toBe("failed");
+    expect(after.error ?? null).toBe(before.error ?? null);
+    const queued = await retries(f.id);
+    expect(queued).toHaveLength(1);
+    expect(new Date(queued[0].not_before).valueOf()).toBe(retryAt.valueOf());
+  });
+
+  it("(control) an ordinary error marks the volume failed", async () => {
+    const f = await fixture("gcp");
+    (ensureProviderComputeVolume as jest.Mock).mockRejectedValueOnce(
+      new Error("provider exploded"),
+    );
+    await processComputeWorkWithLease(await leased(f.id), "worker-1");
+    expect((await getComputeVolumeById(f.id))!.state).toBe("failed");
+    expect(await retries(f.id)).toEqual([]);
+  });
 });
