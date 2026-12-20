@@ -1186,3 +1186,29 @@ describe("the writers of a volume's billing terms, on the stored row", () => {
     ).toBeUndefined();
   });
 });
+
+describe("a failed switch's clear, from a stale work attempt", () => {
+  it("is refused when the work's lease has passed to another attempt", async () => {
+    const volume = await insertComputeVolume(volumeInput());
+    await beginComputeVolumeFundingTransition(volume.id, "account-postpaid");
+    const workId = randomUUID();
+    // (the work is now held by another worker's newer attempt)
+    await getPool().query(
+      `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
+       VALUES ($1,'volume',$2,'funding_transition',$3,'{}','in_progress',2,'worker-2',NOW(),NOW(),NOW())`,
+      [workId, volume.id, `stale:${workId}`],
+    );
+    await runWithComputeWorkLease(
+      { id: workId, worker_id: "worker-1", attempt: 1 },
+      async () =>
+        await clearComputeVolumePendingFundingMode(
+          volume.id,
+          "account-postpaid",
+        ),
+    );
+    expect(
+      (await getComputeVolumeById(volume.id))?.metadata?.billing
+        ?.pending_funding_mode,
+    ).toBe("account-postpaid");
+  });
+});

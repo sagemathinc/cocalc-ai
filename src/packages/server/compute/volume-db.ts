@@ -253,6 +253,7 @@ export async function updateComputeVolume(
     "rate_applied_since",
     "funding_since",
     "pending_funding_mode",
+    "pending_since",
   ];
   const storedTerms = termKeys
     .map(
@@ -356,6 +357,23 @@ export async function clearComputeVolumePendingFundingMode(
   );
 }
 
+/** A pending switch equal to the funding the volume already has is dropped
+ * (after its billing is reconciled): only if that is still the pending
+ * target, so a different pending request is kept. Fenced by the work
+ * lease. */
+export async function healComputeVolumeEqualModePending(
+  id: string,
+): Promise<void> {
+  const lease = computeWorkLeaseSql(2);
+  await pool().query(
+    `${lease.cte} UPDATE compute_volumes
+        SET metadata=jsonb_set(metadata,'{billing,pending_funding_mode}','null'::jsonb),
+            updated_at=NOW()
+      WHERE id=$1 AND metadata#>>'{billing,pending_funding_mode}' = funding_mode${lease.clause}`,
+    [id, ...lease.values],
+  );
+}
+
 /** Whether the volume's stored rate isn't yet applied to its billing. */
 export function computeVolumeTermsUnapplied(volume: ComputeVolumeRow): boolean {
   const billing = (volume.metadata as any)?.billing;
@@ -369,8 +387,9 @@ export function computeVolumeTermsUnapplied(volume: ComputeVolumeRow): boolean {
  * pending request (billing.pending_funding_mode = funding_mode): the funding
  * mode, the time it took effect (funding_since: the new funding's purchase
  * starts then, on this run or any retry), and the pending switch cleared. A
- * request superseded meanwhile is never applied (switched: false, nothing
- * written). No other metadata is written. Fenced by the work lease. */
+ * request superseded meanwhile, or a volume deleted or being deleted, is
+ * never switched (switched: false; no field of the row changes). No other
+ * metadata is written. Fenced by the work lease. */
 export async function recordComputeVolumeFundingSwitch(
   id: string,
   funding_mode: ComputeVolumeRow["funding_mode"],
@@ -380,7 +399,10 @@ export async function recordComputeVolumeFundingSwitch(
   const { rows } = await pool().query(
     `${lease.cte ? `${lease.cte},` : "WITH"} old AS (
        SELECT id,
-              metadata#>>'{billing,pending_funding_mode}' = $2 AS applies
+              (metadata#>>'{billing,pending_funding_mode}' = $2
+               -- (never on a volume deleted or being deleted)
+               AND deleted_at IS NULL
+               AND desired_state IS DISTINCT FROM 'deleted') AS applies
          FROM compute_volumes WHERE id=$1 FOR UPDATE)
      UPDATE compute_volumes v
         SET funding_mode=CASE WHEN old.applies THEN $2 ELSE v.funding_mode END,
@@ -393,7 +415,7 @@ export async function recordComputeVolumeFundingSwitch(
                   'pending_funding_mode',NULL,
                   'funding_since',to_jsonb($3::timestamptz)))
               ELSE v.metadata END,
-            updated_at=NOW()
+            updated_at=CASE WHEN old.applies THEN NOW() ELSE v.updated_at END
        FROM old WHERE v.id=old.id${lease.clause}
      RETURNING v.*, COALESCE(old.applies,false) AS switched`,
     [id, funding_mode, at, ...lease.values],
@@ -430,12 +452,24 @@ export async function beginComputeVolumeFundingTransition(
   pending_funding_mode: string,
 ): Promise<ComputeVolumeRow | undefined> {
   const { rows } = await pool().query<ComputeVolumeRow>(
+    // (a request for the funding the volume already has leaves nothing
+    //  pending, and drops an equal pending left behind; decided on the
+    //  locked row. pending_since is when the request was first marked.)
     `UPDATE compute_volumes
-     SET billing_state='transitioning',
+     SET billing_state=CASE WHEN funding_mode = $2 THEN billing_state
+                            ELSE 'transitioning' END,
          metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object(
            'billing',
            COALESCE(metadata->'billing','{}'::jsonb)
-             || jsonb_build_object('pending_funding_mode',$2::text)),
+             || CASE WHEN funding_mode = $2
+                  THEN jsonb_build_object('pending_funding_mode', NULL)
+                  ELSE jsonb_build_object(
+                    'pending_funding_mode', $2::text,
+                    'pending_since', COALESCE(
+                      CASE WHEN metadata#>>'{billing,pending_funding_mode}' = $2
+                        THEN metadata#>'{billing,pending_since}' END,
+                      to_jsonb(NOW())))
+                END),
          updated_at=NOW()
      WHERE id=$1 AND deleted_at IS NULL
        AND desired_state IS DISTINCT FROM 'deleted'

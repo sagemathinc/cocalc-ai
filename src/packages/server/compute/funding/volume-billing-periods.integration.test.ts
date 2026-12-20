@@ -823,6 +823,122 @@ describe("funding switches: one at a time, applied only as requested, never stra
     },
   );
 
+  // (the volume deleted: requested, then its delete work run first)
+  const deleteNow = async (id: string) => {
+    await getPool().query(
+      `UPDATE compute_volumes SET desired_state='deleted',
+         metadata=jsonb_set(metadata,'{delete_requested_by}','"human"') WHERE id=$1`,
+      [id],
+    );
+    await work(id, "delete_volume");
+    expect((await getComputeVolumeById(id))!.deleted_at).toBeTruthy();
+  };
+  const openPurchases = async (id: string) =>
+    (await purchases(id)).filter((r) => r.cost == null);
+
+  it("a recovery transition queued, then the volume deleted before it runs: no purchase reopened", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    await request(id, owner, "account-postpaid");
+    (
+      spend.reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mockRejectedValueOnce(new Error("the purchase couldn't be opened"));
+    await runQueued(id, 1).catch(() => {});
+    // (its recovery is queued, then the delete runs first)
+    await enqueueVolumeBillingFollowUps(id);
+    await deleteNow(id);
+    const before = (await purchases(id)).length;
+    await runQueued(id);
+    expect(await openPurchases(id)).toEqual([]);
+    // (none even opened and closed again)
+    expect(await purchases(id)).toHaveLength(before);
+  });
+
+  it("a switch requested, then the volume deleted before its work runs: no purchase opened", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    await request(id, owner, "account-postpaid");
+    await deleteNow(id);
+    const before = (await purchases(id)).length;
+    await runQueued(id);
+    expect(await openPurchases(id)).toEqual([]);
+    expect(await purchases(id)).toHaveLength(before);
+    expect((await getComputeVolumeById(id))!.funding_mode).toBe(
+      "account-prepaid",
+    );
+  });
+
+  it("a switch whose close fails retryably, the volume deleted while the retry waits, then the retry: no purchase opened", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    await request(id, owner, "account-postpaid");
+    (
+      spend.closeDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mockRejectedValueOnce(
+      new RetryableComputeWorkError(
+        "the account bay is busy",
+        new Date(Date.now() + 60_000),
+      ),
+    );
+    await runQueued(id, 1).catch(() => {});
+    await deleteNow(id);
+    const before = (await purchases(id)).length;
+    const deleted = (await getComputeVolumeById(id))!;
+    // (the delayed retry comes due)
+    await runQueued(id);
+    expect(await openPurchases(id)).toEqual([]);
+    expect(await purchases(id)).toHaveLength(before);
+    // (left to its deletion: its billing isn't touched again)
+    const after = (await getComputeVolumeById(id))!;
+    expect(after.billing_state).toBe(deleted.billing_state);
+    expect(new Date(after.billing_updated_at!).valueOf()).toBe(
+      new Date(deleted.billing_updated_at!).valueOf(),
+    );
+  });
+
+  it("a second request for the same target, resumed after the first was applied: nothing left pending, and another switch succeeds", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    await request(id, owner, "account-postpaid");
+    await runQueued(id);
+    expect((await getComputeVolumeById(id))!.funding_mode).toBe(
+      "account-postpaid",
+    );
+    // (the second request passed the API's checks before the first was
+    //  applied, and marks its target only now)
+    await beginComputeVolumeFundingTransition(id, "account-postpaid");
+    const resumed = (await getComputeVolumeById(id))!;
+    expect(resumed.metadata.billing.pending_funding_mode ?? null).toBeNull();
+    // (and its billing isn't marked as mid-switch)
+    expect(resumed.billing_state).toBe("storage");
+    await request(id, owner, "account-prepaid");
+    await runQueued(id);
+    expect((await getComputeVolumeById(id))!.funding_mode).toBe(
+      "account-prepaid",
+    );
+  });
+
+  it("a pending target equal to the funding already billed is healed after billing; a different one is kept", async () => {
+    const { id } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    const setPending = (mode: string) =>
+      getPool().query(
+        "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,pending_funding_mode}',to_jsonb($2::text)) WHERE id=$1",
+        [id, mode],
+      );
+    await setPending("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    expect(
+      (await getComputeVolumeById(id))!.metadata.billing.pending_funding_mode ??
+        null,
+    ).toBeNull();
+    await setPending("account-postpaid");
+    await reconcile(id, "account-prepaid");
+    expect(
+      (await getComputeVolumeById(id))!.metadata.billing.pending_funding_mode,
+    ).toBe("account-postpaid");
+  });
+
   it("transition work for a target nobody requested (stale or superseded): skipped, nothing closed", async () => {
     const { id } = await volume("account-prepaid");
     await reconcile(id, "account-prepaid");

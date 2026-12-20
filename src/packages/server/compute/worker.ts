@@ -163,6 +163,7 @@ import {
   markComputeVolumeTermsApplied,
   computeVolumeTermsUnapplied,
   clearComputeVolumePendingFundingMode,
+  healComputeVolumeEqualModePending,
   updateComputeVolume,
 } from "./volume-db";
 import { volumeBillingTermsStart } from "./volume-billing-terms";
@@ -412,8 +413,18 @@ async function closeVmBilling(vm: ComputeVmRow) {
   });
 }
 
+async function volumeDeletedOrDeleting(id: string): Promise<boolean> {
+  const current = await getComputeVolumeById(id);
+  return (
+    !current || !!current.deleted_at || current.desired_state === "deleted"
+  );
+}
+
 async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
   if (hasCourseVolumeFunding(volume)) return await meterCourseVolume(volume);
+  // (no billing is opened for a volume deleted or being deleted, checked on
+  //  the stored row right before: its deletion closes its billing)
+  if (await volumeDeletedOrDeleting(volume.id)) return;
   if (volume.funding_mode === "site-funded") {
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: volume.owner_account_id,
@@ -425,6 +436,7 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
       billing_updated_at: endedAt,
     });
     await markVolumeTermsApplied(volume);
+    await healComputeVolumeEqualModePending(volume.id);
     return;
   }
   const rate = volume.metadata?.billing?.rate;
@@ -449,11 +461,21 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
     //  first, the change time for any later one, kept across retries)
     started_at: volumeBillingTermsStart(volume),
   });
+  // (deleted while it was being opened: closed again at once)
+  if (await volumeDeletedOrDeleting(volume.id)) {
+    await closeDedicatedHostPurchaseSessionForAccount({
+      account_id: volume.owner_account_id,
+      host_id: volume.id,
+    });
+    return;
+  }
   await updateComputeVolume(volume.id, {
     billing_state: "storage",
     billing_updated_at: new Date(),
   });
   await markVolumeTermsApplied(volume);
+  // (a pending request equal to the funding just billed is done)
+  await healComputeVolumeEqualModePending(volume.id);
 }
 
 // (the rate this reconcile billed is applied: recorded only if it is still
@@ -623,6 +645,9 @@ async function transitionVolumeFunding(
       "Volume payer changes require separately approved funding terms",
     );
   const target = requireFundingTransitionTarget(targetValue);
+  // (checked when it runs, not when it was queued: a volume deleted or being
+  //  deleted meanwhile is left to its deletion, which closes its billing)
+  if (await volumeDeletedOrDeleting(volume.id)) return;
   if (volume.funding_mode !== target) {
     // (only the request still pending is applied: one superseded or never
     //  requested is skipped before anything is closed, and the stored
@@ -887,14 +912,19 @@ export async function enforceComputeVolumeFunding() {
         computeVolumeTermsUnapplied(volume) &&
         Number.isFinite(rateSince) &&
         Date.now() - rateSince > UNAPPLIED_TERMS_ALERT_MS;
+      // (a pending request's age, from when it was marked; billing left
+      //  mid-switch or closed, from its last billing update)
+      const pendingSince = Date.parse(`${billing.pending_since ?? ""}`);
       const switching =
-        (volume.billing_state === "transitioning" ||
-          volume.billing_state === "closed" ||
-          (billing.pending_funding_mode &&
-            billing.pending_funding_mode !== volume.funding_mode)) &&
-        volume.billing_updated_at != null &&
-        Date.now() - new Date(volume.billing_updated_at).valueOf() >
-          UNAPPLIED_TERMS_ALERT_MS;
+        (billing.pending_funding_mode &&
+          billing.pending_funding_mode !== volume.funding_mode &&
+          Number.isFinite(pendingSince) &&
+          Date.now() - pendingSince > UNAPPLIED_TERMS_ALERT_MS) ||
+        ((volume.billing_state === "transitioning" ||
+          volume.billing_state === "closed") &&
+          volume.billing_updated_at != null &&
+          Date.now() - new Date(volume.billing_updated_at).valueOf() >
+            UNAPPLIED_TERMS_ALERT_MS);
       if (unapplied || switching) {
         void adminAlert({
           subject: `A compute volume's billing change isn't applied yet: ${volume.name}`,
