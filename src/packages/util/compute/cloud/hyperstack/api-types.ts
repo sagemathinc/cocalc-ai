@@ -89,7 +89,8 @@ export interface Environment {
 export interface KeyPair {
   id: number;
   name: string;
-  environment: string;
+  // (as the API returns it, Dec 2026: the environment the key belongs to)
+  environment?: { id?: number; name?: string } | string;
   public_key: string;
   fingerprint: string;
   created_at: string;

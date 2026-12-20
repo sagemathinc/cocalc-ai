@@ -28,6 +28,19 @@ const mockAccount = {
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({ ...mockSettings }),
 }));
+// what the module logs at error level (the stray-key report)
+const mockErrors: any[] = [];
+jest.mock("@cocalc/backend/logger", () => {
+  const actual = jest.requireActual("@cocalc/backend/logger");
+  return {
+    ...actual,
+    __esModule: true,
+    default: (name: string) => ({
+      ...actual.default(name),
+      error: (_message: string, details: any) => mockErrors.push(details),
+    }),
+  };
+});
 jest.mock("@cocalc/server/bay-config", () => ({
   getConfiguredBayId: () => mockBay,
 }));
@@ -58,17 +71,25 @@ jest.mock("@cocalc/cloud/hyperstack/client", () => ({
     const race = mockAccount.race;
     mockAccount.race = undefined;
     race?.();
+    const stored = {
+      ...key,
+      environment: { name: key.environment_name },
+    };
     if (
       mockAccount.duplicates === "reject" &&
-      mockAccount.keypairs.some((k) => k.name === key.name)
+      mockAccount.keypairs.some(
+        (k) =>
+          `${k.name}`.toLowerCase() === `${key.name}`.toLowerCase() &&
+          k.environment?.name === key.environment_name,
+      )
     ) {
       throw Object.assign(new Error("key pair name already exists"), {
         status: 409,
       });
     }
     mockAccount.imports.push(key);
-    mockAccount.keypairs.push(key);
-    return key;
+    mockAccount.keypairs.push(stored);
+    return stored;
   },
 }));
 jest.mock("@cocalc/cloud/hyperstack/shared", () => ({
@@ -111,6 +132,7 @@ function reset(namespace = "abcdef", identity = "site-prod") {
   mockAccount.vms = [];
   mockAccount.volumes = [];
   mockAccount.imports = [];
+  mockErrors.length = 0;
   mockAccount.duplicates = "reject";
   mockAccount.race = undefined;
 }
@@ -180,7 +202,11 @@ describe("the site identity comes from the hub's environment, never the database
     Object.assign(mockSettings, copied.settings);
     for (const [k, v] of copied.rows) mockRows.set(k, v);
     mockAccount.keypairs = [
-      { name: "cocalc-hs-abcdef-owner", public_key: claim },
+      {
+        name: "cocalc-hs-abcdef-owner",
+        environment: { name: "cocalc-hs-abcdef-claim" },
+        public_key: claim,
+      },
     ];
     await expect(requireHyperstackNamespace()).rejects.toThrow(
       "is bound to (abcdef, bay-0, site-prod), not (abcdef, bay-0, site-staging)",
@@ -196,7 +222,11 @@ describe("the site identity comes from the hub's environment, never the database
     const claim = mockAccount.keypairs[0].public_key;
     reset("abcdef", "site-staging");
     mockAccount.keypairs = [
-      { name: "cocalc-hs-abcdef-owner", public_key: claim },
+      {
+        name: "cocalc-hs-abcdef-owner",
+        environment: { name: "cocalc-hs-abcdef-claim" },
+        public_key: claim,
+      },
     ];
     await expect(requireHyperstackNamespace()).rejects.toThrow(
       "another site's claim",
@@ -256,6 +286,14 @@ describe("first use", () => {
           environment: { name: "e" },
         }),
     ],
+    [
+      "a generically named volume (cocalc-vol-...) in an environment under the prefix",
+      () =>
+        mockAccount.volumes.push({
+          name: "cocalc-vol-0123456789abcdef01234567",
+          environment: { name: "cocalc-hs-abcdef-canada-1" },
+        }),
+    ],
   ])(
     "is refused when the account already holds %s under the prefix: no claim, no binding",
     async (_what, add) => {
@@ -271,6 +309,7 @@ describe("first use", () => {
   it("is refused when the account has another site's claim", async () => {
     mockAccount.keypairs.push({
       name: "cocalc-hs-abcdef-owner",
+      environment: { name: "cocalc-hs-abcdef-claim" },
       public_key: `ssh-ed25519 AAAA cocalc-hs-claim:${"0".repeat(64)}`,
     });
     await expect(requireHyperstackNamespace()).rejects.toThrow(
@@ -281,8 +320,9 @@ describe("first use", () => {
 });
 
 describe("a race to claim (both ways Hyperstack may treat a duplicate key pair name)", () => {
-  const claimOf = (hash: string) => ({
+  const claimOf = (hash: string, environment = "cocalc-hs-abcdef-claim") => ({
     name: "cocalc-hs-abcdef-owner",
+    environment: { name: environment },
     public_key: `ssh-ed25519 AAAA cocalc-hs-claim:${hash}`,
   });
   // this site's claim hash, as its own first use writes it
@@ -338,6 +378,50 @@ describe("a race to claim (both ways Hyperstack may treat a duplicate key pair n
       /none found; the claim's import failed: Error: Hyperstack unavailable/,
     );
     expect(mockRows.size).toBe(0);
+  });
+});
+
+describe("a key named like the claim in ANOTHER environment (Hyperstack accepts it there)", () => {
+  const stray = (hash: string) => ({
+    id: 4242,
+    name: "cocalc-hs-abcdef-owner",
+    environment: { name: "someone-elses-env" },
+    public_key: `ssh-ed25519 AAAA cocalc-hs-claim:${hash}`,
+  });
+
+  it("isn't a claim: first use still claims in the claim environment, and the stray is logged", async () => {
+    mockAccount.keypairs.push(stray("3".repeat(64)));
+    await expect(requireHyperstackNamespace()).resolves.toMatchObject({
+      prefix: "cocalc-hs-abcdef",
+    });
+    expect(mockAccount.imports).toHaveLength(1);
+    expect(mockErrors).toContainEqual(
+      expect.objectContaining({
+        key_pair_id: 4242,
+        environment: "someone-elses-env",
+        claim_environment: "cocalc-hs-abcdef-claim",
+      }),
+    );
+  });
+
+  it("added after the claim: later operations proceed (no denial of service), the stray is logged", async () => {
+    await requireHyperstackNamespace();
+    mockAccount.keypairs.push(stray("3".repeat(64)));
+    await expect(requireHyperstackNamespace()).resolves.toMatchObject({
+      prefix: "cocalc-hs-abcdef",
+    });
+    expect(mockErrors.length).toBeGreaterThan(0);
+  });
+
+  it("carrying THIS site's hash, it still isn't the claim: a hub whose claim is missing refuses", async () => {
+    const hash = await (async () => {
+      await requireHyperstackNamespace();
+      return mockAccount.keypairs[0].public_key.split(":").pop();
+    })();
+    mockAccount.keypairs = [stray(hash)];
+    await expect(requireHyperstackNamespace()).rejects.toThrow(
+      "claim on cocalc-hs-abcdef is missing",
+    );
   });
 });
 

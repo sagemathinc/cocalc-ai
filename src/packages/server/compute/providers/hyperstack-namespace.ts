@@ -131,15 +131,42 @@ function claimHashOf(key: { public_key?: string }): string | null {
   return match ? match[1] : null;
 }
 
-/** The claim key pair's hash, if the account has one for this prefix: null
- * if it is unreadable, or there are several that don't all carry the same
- * hash (two sites raced to claim; never anyone's). Several with one hash
- * are one site's (two of its hub processes raced, on an account that
- * allows duplicate key pair names). */
+function keyEnvironmentName(key: { environment?: unknown }): string {
+  const environment = key.environment as any;
+  return `${
+    typeof environment === "string" ? environment : (environment?.name ?? "")
+  }`.toLowerCase();
+}
+
+/** The claim key pair's hash, if the account has one for this prefix. Only
+ * the key in the claim's own environment, <prefix>-claim, counts: Hyperstack
+ * refuses a second key pair of the same name in one environment (HTTP 409,
+ * case-insensitive; verified on the API, Dec 2026), which makes that claim
+ * exclusive. A key of the same name in any other environment is accepted by
+ * Hyperstack but is not a claim: it is ignored, and logged loudly with its
+ * environment so an operator can remove it. Null if the claim is
+ * unreadable, or (should Hyperstack ever accept duplicates there) there are
+ * several that don't all carry the same hash. Several with one hash are one
+ * site's. */
 async function readClaim(prefix: string): Promise<string | null | undefined> {
   const name = claimName(prefix);
-  const keys = (await getKeyPairs(false)) ?? [];
-  const claims = keys.filter((k) => `${k.name ?? ""}`.toLowerCase() === name);
+  const environment = claimEnvironment(prefix);
+  // (complete: every page, or it throws; see listAllPages)
+  const named = (await getKeyPairs(false)).filter(
+    (k) => `${k.name ?? ""}`.toLowerCase() === name,
+  );
+  const claims = named.filter((k) => keyEnvironmentName(k) === environment);
+  for (const stray of named.filter((k) => !claims.includes(k))) {
+    logger.error(
+      "a Hyperstack key pair named like this site's claim is in another environment: it is not a claim and is ignored; remove it",
+      {
+        key_pair_id: stray.id,
+        name: stray.name,
+        environment: keyEnvironmentName(stray) || "(none)",
+        claim_environment: environment,
+      },
+    );
+  }
   if (claims.length === 0) return undefined;
   const hashes = new Set(claims.map(claimHashOf));
   if (hashes.size > 1) return null;
@@ -150,24 +177,27 @@ async function readClaim(prefix: string): Promise<string | null | undefined> {
  * this site's own claim). */
 async function accountHoldsPrefix(prefix: string): Promise<string[]> {
   const claimEnv = claimEnvironment(prefix);
+  // (complete lists, every page, or it throws; every volume, matched by
+  //  name OR environment: a volume named cocalc-vol-... in an environment
+  //  under the prefix counts too)
   const [envs, vms, volumes] = await Promise.all([
     getEnvironments(false),
     getVirtualMachines(),
-    searchVolumes(`${prefix}-`),
+    searchVolumes(),
   ]);
   return [
-    ...(envs ?? [])
+    ...envs
       .map((e) => `${e.name ?? ""}`)
       .filter((n) => isUnderHyperstackPrefix(n, prefix))
       .filter((n) => n.toLowerCase() !== claimEnv),
-    ...(vms ?? [])
+    ...vms
       .filter(
         (vm) =>
           isUnderHyperstackPrefix(vm.name, prefix) ||
           isUnderHyperstackPrefix(vm.environment?.name, prefix),
       )
       .map((vm) => `${vm.name}`),
-    ...(volumes ?? [])
+    ...volumes
       .filter(
         (v) =>
           isUnderHyperstackPrefix(v.name, prefix) ||
