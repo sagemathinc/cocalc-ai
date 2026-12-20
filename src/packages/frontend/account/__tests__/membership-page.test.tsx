@@ -19,14 +19,20 @@ const mockClaimableMembershipPackagesPanel = jest.fn();
 const mockMembershipPurchaseModal = jest.fn();
 const getSiteLicenseAffiliationReverificationStatus = jest.fn();
 const refreshSiteLicenseAffiliationVerification = jest.fn();
+const getClaimableMembershipPackages = jest.fn();
+const mockEducatorOffersCard = jest.fn();
 const refresh = jest.fn();
 const setAccountState = jest.fn();
 const setOtherSettings = jest.fn();
 let planChooserRequested = false;
+let impersonation: unknown = undefined;
 let siteLicenseReminderDismissals: Record<string, number> = {};
 
 jest.mock("../educator-offers", () => ({
-  EducatorOffersCard: () => null,
+  EducatorOffersCard: (props: unknown) => {
+    mockEducatorOffersCard(props);
+    return null;
+  },
 }));
 
 jest.mock("../membership-settings-data", () => ({
@@ -41,6 +47,9 @@ jest.mock("@cocalc/frontend/app-framework", () => ({
   useTypedRedux: (store: string, key: string) => {
     if (store === "account" && key === "membership_plan_chooser_requested") {
       return planChooserRequested;
+    }
+    if (store === "account" && key === "impersonation") {
+      return impersonation;
     }
     if (store === "account" && key === "other_settings") {
       return { get: () => siteLicenseReminderDismissals };
@@ -101,6 +110,8 @@ jest.mock("../balance-toward-subs", () => ({
 }));
 
 jest.mock("@cocalc/frontend/purchases/api", () => ({
+  getClaimableMembershipPackages: (...args: any[]) =>
+    getClaimableMembershipPackages(...args),
   getSiteLicenseAffiliationReverificationStatus: (...args: any[]) =>
     getSiteLicenseAffiliationReverificationStatus(...args),
   refreshSiteLicenseAffiliationVerification: (...args: any[]) =>
@@ -187,6 +198,8 @@ function baseData(overrides: Record<string, unknown>) {
         state: "Active",
       },
     ],
+    claimablePackages: [],
+    dataVersion: 0,
     details: { candidates: [], selected: overrides.membership },
     error: "",
     loading: false,
@@ -200,6 +213,7 @@ describe("MembershipPage", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     planChooserRequested = false;
+    impersonation = undefined;
     siteLicenseReminderDismissals = {};
     getSiteLicenseAffiliationReverificationStatus.mockResolvedValue({
       grace_expired_count: 0,
@@ -207,6 +221,7 @@ describe("MembershipPage", () => {
       seats: [],
     });
     refreshSiteLicenseAffiliationVerification.mockResolvedValue([]);
+    getClaimableMembershipPackages.mockResolvedValue([]);
   });
 
   it("offers the navigation visibility setting", () => {
@@ -1081,5 +1096,186 @@ describe("MembershipPage", () => {
     render(<MembershipPage />);
 
     expect(await screen.findByText("Reverify now")).toBeTruthy();
+  });
+
+  const UNIVERSITY_OFFERS = [
+    {
+      kind: "site",
+      package_id: "pool-student",
+      seat_status: "claimable",
+      site_license_name: "Example University",
+    },
+    {
+      kind: "site",
+      package_id: "pool-instructor",
+      pending_request_id: null,
+      requires_approval: true,
+      site_license_name: "Example University",
+    },
+  ];
+
+  it("shows claimable site-license memberships inline instead of behind a button", async () => {
+    useMembershipSettingsData.mockReturnValue(
+      baseData({
+        claimablePackages: UNIVERSITY_OFFERS,
+        membership: { class: "free", source: "free" },
+      }),
+    );
+
+    render(<MembershipPage />);
+
+    const region = await screen.findByRole("region", {
+      name: "Available through Example University",
+    });
+    expect(within(region).getByText("site license panel")).toBeTruthy();
+    expect(
+      screen.queryByRole("button", {
+        name: "Manage site license and reserved seats",
+      }),
+    ).toBeNull();
+
+    // the educational card points at the inline options and moves focus there
+    const educatorProps = mockEducatorOffersCard.mock.calls.at(-1)?.[0] as {
+      siteLicenseOffers?: { institution?: string; onShow: () => void };
+    };
+    expect(educatorProps.siteLicenseOffers?.institution).toBe(
+      "Example University",
+    );
+    act(() => educatorProps.siteLicenseOffers?.onShow());
+    expect(document.activeElement).toBe(region);
+  });
+
+  it("reloads the inline panel when membership data changes elsewhere", async () => {
+    useMembershipSettingsData.mockReturnValue(
+      baseData({
+        claimablePackages: UNIVERSITY_OFFERS,
+        dataVersion: 0,
+        membership: { class: "free", source: "free" },
+      }),
+    );
+    const { rerender } = render(<MembershipPage />);
+    await screen.findByRole("region", {
+      name: "Available through Example University",
+    });
+    const inlinePanelToken = () =>
+      (
+        mockClaimableMembershipPackagesPanel.mock.calls.at(-1)?.[0] as {
+          refreshToken: number;
+        }
+      ).refreshToken;
+    const before = inlinePanelToken();
+
+    // e.g. an app banner requested the instructor pool: the settings data
+    // reloads on cocalc:membership-changed and a student offer remains
+    useMembershipSettingsData.mockReturnValue(
+      baseData({
+        claimablePackages: [
+          UNIVERSITY_OFFERS[0],
+          { ...UNIVERSITY_OFFERS[1], seat_status: "pending" },
+        ],
+        dataVersion: 1,
+        membership: { class: "free", source: "free" },
+      }),
+    );
+    rerender(<MembershipPage />);
+
+    expect(
+      screen.getByRole("region", {
+        name: "Available through Example University",
+      }),
+    ).toBeTruthy();
+    expect(inlinePanelToken()).not.toBe(before);
+  });
+
+  it("removes the card and keeps focus on the page when the last offer is taken", async () => {
+    useMembershipSettingsData.mockReturnValue(
+      baseData({
+        claimablePackages: [UNIVERSITY_OFFERS[0]],
+        membership: { class: "free", source: "free" },
+      }),
+    );
+    const { rerender } = render(<MembershipPage />);
+    const region = await screen.findByRole("region", {
+      name: "Available through Example University",
+    });
+    act(() => region.focus());
+
+    useMembershipSettingsData.mockReturnValue(
+      baseData({
+        claimablePackages: [
+          { ...UNIVERSITY_OFFERS[0], seat_status: "claimed" },
+        ],
+        dataVersion: 1,
+        membership: { class: "free", source: "free" },
+      }),
+    );
+    rerender(<MembershipPage />);
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Available through Example University",
+      }),
+    ).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole("region", { name: "Memberships" }),
+      ),
+    );
+  });
+
+  it("does not show unsolicited offers while impersonating", async () => {
+    impersonation = { account_id: "admin-1" };
+    useMembershipSettingsData.mockReturnValue(
+      baseData({
+        claimablePackages: UNIVERSITY_OFFERS,
+        membership: { class: "free", source: "free" },
+      }),
+    );
+
+    render(<MembershipPage />);
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Manage site license and reserved seats",
+      }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("region", {
+        name: "Available through Example University",
+      }),
+    ).toBeNull();
+    expect(
+      mockEducatorOffersCard.mock.calls.at(-1)?.[0]?.siteLicenseOffers,
+    ).toBeUndefined();
+  });
+
+  it("keeps only the small manage button when nothing is claimable", async () => {
+    useMembershipSettingsData.mockReturnValue(
+      baseData({
+        claimablePackages: [
+          {
+            kind: "site",
+            package_id: "pool-instructor",
+            pending_request_id: "request-1",
+            site_license_name: "Example University",
+          },
+        ],
+        membership: { class: "free", source: "free" },
+      }),
+    );
+
+    render(<MembershipPage />);
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Manage site license and reserved seats",
+      }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("region", { name: /Available through/ }),
+    ).toBeNull();
+    expect(
+      mockEducatorOffersCard.mock.calls.at(-1)?.[0]?.siteLicenseOffers,
+    ).toBeUndefined();
   });
 });

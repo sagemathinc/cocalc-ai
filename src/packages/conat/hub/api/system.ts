@@ -116,6 +116,9 @@ export const system = {
   logClientError: authFirstRequireAccount,
   webappError: authFirstRequireAccount,
   manageApiKeys: authFirstRequireAccount,
+  mintHostMonitoringApiKey: authFirstRequireAccount,
+  listHostMonitoringApiKeys: authFirstRequireAccount,
+  revokeHostMonitoringApiKey: authFirstRequireAccount,
   createImpersonationGrant: authFirstRequireAccount,
   adminBanUser: authFirstRequireAccount,
   userSearch: authFirstRequireAccount,
@@ -250,6 +253,25 @@ export interface ExternalCredentialInfo {
 }
 
 export type ChatSpeechFundingSource = "project" | "account" | "site";
+
+export interface HostMonitoringApiKeyMinted {
+  id: number;
+  key_id: string;
+  /** shown once */
+  secret: string;
+  /** the server's expiry (ISO) */
+  expire: string;
+}
+
+export interface HostMonitoringApiKeyInfo {
+  id: number;
+  key_id: string;
+  owner_account_id: string;
+  name: string;
+  created: string | null;
+  expire: string | null;
+  last_used: string | null;
+}
 
 export interface ChatSpeechCapabilities {
   input: {
@@ -481,7 +503,9 @@ export interface ProjectCryptominingEvidence {
 }
 
 export type ProjectBandwidthRelaySignalKind =
-  "tunnel_process" | "bulk_transfer_process" | "automated_uploader_process";
+  | "tunnel_process"
+  | "bulk_transfer_process"
+  | "automated_uploader_process";
 
 export interface ProjectBandwidthRelaySignal {
   kind: ProjectBandwidthRelaySignalKind;
@@ -630,7 +654,10 @@ export interface CloudflareTunnelApplyResult {
 }
 
 export type CloudflareTeardownClassification =
-  "safe_owned" | "probably_owned" | "unknown" | "protected";
+  | "safe_owned"
+  | "probably_owned"
+  | "unknown"
+  | "protected";
 
 export interface CloudflareTeardownResource {
   kind: "tunnel" | "dns_record" | "r2_bucket" | "api_token";
@@ -1335,7 +1362,10 @@ export interface SiteSettingsReadResult {
 }
 
 export type GlobalConfigPropagationBayState =
-  "current" | "stale" | "missing" | "error";
+  | "current"
+  | "stale"
+  | "missing"
+  | "error";
 
 export interface GlobalConfigPropagationBayStatus {
   bay_id: string;
@@ -1362,7 +1392,11 @@ export interface GlobalConfigPropagationStatus {
 }
 
 export type SiteSetupStepState =
-  "done" | "blocked" | "warning" | "optional" | "manual";
+  | "done"
+  | "blocked"
+  | "warning"
+  | "optional"
+  | "manual";
 
 export interface SiteSetupStep {
   id: string;
@@ -1756,7 +1790,11 @@ export interface BayRestoreReadinessStatus {
   latest_backup_set_id: string | null;
   latest_backup_format: "pg_basebackup" | "pg_dumpall" | null;
   latest_backup_restore_test_status:
-    "no-backup" | "not-run" | "stale" | "passed" | "failed";
+    | "no-backup"
+    | "not-run"
+    | "stale"
+    | "passed"
+    | "failed";
   latest_backup_restore_tested: boolean;
   latest_backup_restore_tested_at: string | null;
   latest_backup_pitr_test_status:
@@ -2540,6 +2578,31 @@ export interface System {
     password_generated: boolean;
     generated_password?: string;
   }>;
+
+  /** Admin only, fresh auth: a read-only, expiring API key for host
+   * monitoring (its secret is returned once). */
+  mintHostMonitoringApiKey: (opts: {
+    account_id?: string;
+    browser_id?: string | null;
+    session_hash?: string | null;
+    name: string;
+    /** ISO time, at most 90 days from now */
+    expire: string;
+  }) => Promise<HostMonitoringApiKeyMinted>;
+
+  /** Admin only: the host monitoring keys of this server's accounts (never
+   * a secret). */
+  listHostMonitoringApiKeys: (opts?: {
+    account_id?: string;
+  }) => Promise<HostMonitoringApiKeyInfo[]>;
+
+  /** Admin only, fresh auth: revoke any host monitoring key. */
+  revokeHostMonitoringApiKey: (opts: {
+    account_id?: string;
+    browser_id?: string | null;
+    session_hash?: string | null;
+    key_id: string;
+  }) => Promise<void>;
 
   adminBanUser: (opts: {
     account_id?: string;

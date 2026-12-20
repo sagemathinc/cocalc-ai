@@ -10,6 +10,7 @@ export type AdminSection =
   | "bay-ops"
   | "codex-pools"
   | "customers"
+  | "host-monitoring-keys"
   | "managed-cpu"
   | "managed-egress"
   | "revenue-analytics"
@@ -36,6 +37,7 @@ const ADMIN_SECTIONS = new Set<AdminSection>([
   "bay-ops",
   "codex-pools",
   "customers",
+  "host-monitoring-keys",
   "managed-cpu",
   "managed-egress",
   "revenue-analytics",

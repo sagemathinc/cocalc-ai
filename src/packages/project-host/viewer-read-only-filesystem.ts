@@ -5,6 +5,11 @@
 
 import type { Filesystem as ConatFilesystem } from "@cocalc/conat/files/fs";
 import {
+  validateFileRange,
+  type FileRangeOptions,
+  type FileRangeResult,
+} from "@cocalc/conat/files/chunked-transfer";
+import {
   normalizeProjectViewerPolicyPath,
   viewerReadPolicyAllowsPath,
   viewerReadPolicyMayAllowDescendant,
@@ -18,6 +23,13 @@ import { trimTrailingSlashes } from "@cocalc/util/linear-text";
 // read returns (the read, serialization and transport each hold copies); it is
 // high enough for large published notebooks.
 export const VIEWER_READ_MAX_BYTES = 20 * 1024 * 1024;
+
+// Largest file (total size) a read-only grant may read through chunked ranged
+// reads (readFileRange, used by `cocalc project file get`).  Each chunk is
+// separately bounded; this caps the file as a whole, so read-only access keeps
+// the same per-file limit as a whole-file read.  Raise it here to allow
+// read-only grants to download larger files.
+export const VIEWER_READ_MAX_FILE_BYTES = 20 * 1024 * 1024;
 
 function viewerAccessDenied(path: string): NodeJS.ErrnoException {
   const err = new Error(
@@ -218,6 +230,40 @@ export function createViewerReadOnlyFilesystem({
         maxBytes: VIEWER_READ_MAX_BYTES,
         encoding,
         lock,
+      });
+    },
+    // Every chunk is a fresh, separately authorized read: the opened file's
+    // canonical identity is checked against the read policy and the per-file
+    // cap is applied before any byte of that chunk is read.
+    readFileRange: async (
+      path: string,
+      options: FileRangeOptions,
+    ): Promise<FileRangeResult> => {
+      const range = validateFileRange(options);
+      const readRangeAuthorized = (
+        fs as ConatFilesystem & {
+          readFileRangeAuthorized?: (
+            opts: FileRangeOptions & {
+              path: string;
+              authorizeCanonicalIdentity: (identity: string) => void;
+              maxFileBytes: number;
+            },
+          ) => Promise<FileRangeResult>;
+        }
+      ).readFileRangeAuthorized;
+      if (!readRangeAuthorized) {
+        throw new Error("viewer filesystem requires descriptor-anchored reads");
+      }
+      return await readRangeAuthorized({
+        ...range,
+        path,
+        authorizeCanonicalIdentity: (canonicalIdentity) =>
+          assertViewerCanonicalPathAllowed({
+            canonicalIdentity,
+            readPolicy,
+            path,
+          }),
+        maxFileBytes: VIEWER_READ_MAX_FILE_BYTES,
       });
     },
     readdir: async (path: string, options?: any) => {

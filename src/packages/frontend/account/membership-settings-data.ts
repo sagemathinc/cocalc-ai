@@ -63,6 +63,12 @@ export type MembershipCandidateRow = {
 export function useMembershipSettingsData(): {
   account_id?: string;
   candidateRows: MembershipCandidateRow[];
+  // the account's claimable packages, including claimed site-license pools;
+  // reset on an account switch
+  claimablePackages: ClaimableMembershipPackage[];
+  // bumps on every reload (refresh() or cocalc:membership-changed), so
+  // dependent panels can reload with this data
+  dataVersion: number;
   details: MembershipDetails | null;
   error: string;
   loading: boolean;
@@ -76,9 +82,18 @@ export function useMembershipSettingsData(): {
   );
   const [tiers, setTiers] = useState<MembershipTier[]>([]);
   const [details, setDetails] = useState<MembershipDetails | null>(null);
-  const [claimablePackages, setClaimablePackages] = useState<
-    ClaimableMembershipPackage[]
-  >([]);
+  const [claimableState, setClaimableState] = useState<{
+    accountId?: string;
+    rows: ClaimableMembershipPackage[];
+  }>({ rows: [] });
+  // only ever expose the claimables loaded for the current account
+  const claimablePackages = useMemo(
+    () =>
+      account_id != null && claimableState.accountId === account_id
+        ? claimableState.rows
+        : [],
+    [account_id, claimableState],
+  );
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string>("");
   const [refreshToken, setRefreshToken] = useState<number>(0);
@@ -101,6 +116,7 @@ export function useMembershipSettingsData(): {
         setMembership(null);
         setTiers([]);
         setDetails(null);
+        setClaimableState({ rows: [] });
         setLoading(false);
         return;
       }
@@ -108,7 +124,7 @@ export function useMembershipSettingsData(): {
         setMembership(null);
         setTiers([]);
         setDetails(null);
-        setClaimablePackages([]);
+        setClaimableState({ rows: [] });
       }
       setLoading(true);
       setError("");
@@ -129,7 +145,7 @@ export function useMembershipSettingsData(): {
         setMembership(membershipResult as MembershipResolution);
         setTiers((tiersResult as MembershipTiersResponse)?.tiers ?? []);
         setDetails(nextDetails);
-        setClaimablePackages(claimableResult);
+        setClaimableState({ accountId: account_id, rows: claimableResult });
         if (nextDetails) {
           dispatchMembershipDetailsRefreshed(nextDetails);
         }
@@ -207,6 +223,8 @@ export function useMembershipSettingsData(): {
   return {
     account_id,
     candidateRows,
+    claimablePackages,
+    dataVersion: refreshToken,
     details,
     error,
     loading,

@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -2675,6 +2676,241 @@ describe("host reads across bays", () => {
        return rows[0]?.dismissed ?? null;`,
     );
     assert.equal(dismissed, true, "dismissed on the host's bay");
+  });
+});
+
+describe("a host monitoring key across bays", () => {
+  // A read-only, expiring key minted by an admin homed on the seed. It lists
+  // every bay's hosts (five fields each) through either bay's HTTP hub
+  // route, is refused everywhere else, and fails the whole call when a bay
+  // doesn't answer.
+  const SENTINEL = "SENTINEL-must-not-leave-the-server";
+  const seedHosts = Array.from({ length: 14 }, () => randomUUID());
+  const attachedHost = randomUUID();
+  const REJECTED = {
+    error:
+      "must be signed in and MUST provide an api key (cookies are not allowed)",
+    code: "api_key_rejected",
+  };
+  let admin;
+
+  const mint = async () =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const { mintHostMonitoringApiKey } = server("api/host-monitoring-key.js");
+       const key = await mintHostMonitoringApiKey({
+         actor_account_id: ${JSON.stringify(admin.account_id)},
+         name: "multibay monitor",
+         expire: new Date(Date.now() + 7 * 24 * 3600 * 1000),
+       });
+       return { key_id: key.key_id, secret: key.secret };`,
+    );
+
+  // (the admin list, on the admin's home bay)
+  const lastUsed = async (key_id) =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const { listHostMonitoringApiKeys } = server("api/host-monitoring-key.js");
+       const keys = await listHostMonitoringApiKeys({
+         actor_account_id: ${JSON.stringify(admin.account_id)},
+       });
+       const key = keys.find((k) => k.key_id === ${JSON.stringify(key_id)});
+       if (!key) throw new Error("key not listed");
+       return key.last_used ? new Date(key.last_used).toISOString() : null;`,
+    );
+
+  const listVia = async (bay, secret) => {
+    const response = await fetch(`${cluster.url(bay)}/api/conat/hub`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "hosts.listHosts",
+        args: [{ admin_view: true }],
+      }),
+      signal: AbortSignal.timeout(120_000),
+    });
+    assert.equal(response.status, 200);
+    return await response.json();
+  };
+
+  const setAdmin = async (on) =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         "UPDATE accounts SET groups=${on ? "ARRAY['admin']" : "ARRAY[]::TEXT[]"} WHERE account_id=$1",
+         [${JSON.stringify(admin.account_id)}]);`,
+    );
+
+  const mine = (rows) =>
+    rows.filter((row) => [...seedHosts, attachedHost].includes(row.id));
+
+  before(async () => {
+    admin = await createAccount(cluster, { home_bay_id: SEED, name: "mona" });
+    await setAdmin(true);
+    const metadata = {
+      owner: admin.account_id,
+      machine: { startup_script: SENTINEL, metadata: { token: SENTINEL } },
+      runtime: { public_ip: SENTINEL },
+    };
+    for (const [bay, ids] of [
+      [SEED, seedHosts],
+      [ATTACHED, [attachedHost]],
+    ]) {
+      await runInBay(
+        cluster,
+        bay,
+        `const getPool = require("@cocalc/database/pool").default;
+         for (const id of ${JSON.stringify(ids)}) {
+           await getPool().query(
+             "INSERT INTO project_hosts (id, name, status, metadata, created, updated, bay_id) VALUES ($1, $2, 'running', $3, NOW(), NOW(), $4)",
+             [id, "monitored-" + id.slice(0, 8), ${JSON.stringify(metadata)}, ${JSON.stringify(bay)}]);
+         }`,
+      );
+    }
+  });
+
+  it("lists every bay's hosts, five fields each, through either bay; a use through the other bay counts as used", async () => {
+    const key = await mint();
+    assert.equal(await lastUsed(key.key_id), null);
+    for (const bay of [ATTACHED, SEED]) {
+      const rows = await listVia(bay, key.secret);
+      assert.ok(Array.isArray(rows), JSON.stringify(rows).slice(0, 300));
+      const found = mine(rows);
+      assert.equal(found.length, 15, `via ${bay}`);
+      assert.deepEqual(
+        found.find((row) => row.id === attachedHost),
+        {
+          id: attachedHost,
+          name: `monitored-${attachedHost.slice(0, 8)}`,
+          status: "running",
+          funding_mode: null,
+          bay_id: ATTACHED,
+        },
+      );
+      for (const row of rows) {
+        assert.deepEqual(Object.keys(row).sort(), [
+          "bay_id",
+          "funding_mode",
+          "id",
+          "name",
+          "status",
+        ]);
+      }
+      assert.ok(!JSON.stringify(rows).includes(SENTINEL));
+      if (bay === ATTACHED) {
+        // (before any use on the seed could mask it)
+        assert.notEqual(await lastUsed(key.key_id), null);
+      }
+    }
+  });
+
+  it("is refused on a v2 route and on the socket at a bay that isn't its home, and that isn't a use", async () => {
+    const key = await mint();
+    const response = await fetch(
+      `${cluster.url(ATTACHED)}/api/v2/accounts/profile`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${key.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      },
+    );
+    assert.equal(response.status, 200);
+    // (no account: the private profile of nobody)
+    assert.deepEqual(await response.json(), { profile: {} });
+    const require = createRequire(
+      path.join(SRC, "packages/backend/package.json"),
+    );
+    const { connect } = require("@cocalc/conat/core/client");
+    const { API_COOKIE_NAME } = require("@cocalc/backend/auth/cookie-names");
+    const socket = connect({
+      address: cluster.url(ATTACHED),
+      noCache: true,
+      reconnection: false,
+      extraHeaders: { Cookie: `${API_COOKIE_NAME}=${key.secret}` },
+    });
+    try {
+      await assert.rejects(socket.waitUntilSignedIn({ timeout: 15_000 }));
+      assert.notEqual(socket.info?.user?.account_id, admin.account_id);
+    } finally {
+      socket.close();
+    }
+    assert.equal(await lastUsed(key.key_id), null);
+  });
+
+  it("a revoked key is rejected (its owner still an admin)", async () => {
+    const key = await mint();
+    assert.ok(Array.isArray(await listVia(SEED, key.secret)));
+    await runInBay(
+      cluster,
+      SEED,
+      `const { revokeHostMonitoringApiKey } = server("api/host-monitoring-key.js");
+       await revokeHostMonitoringApiKey({
+         actor_account_id: ${JSON.stringify(admin.account_id)},
+         key_id: ${JSON.stringify(key.key_id)},
+       });`,
+    );
+    for (const bay of [ATTACHED, SEED]) {
+      assert.deepEqual(
+        await eventually(
+          async () => {
+            const r = await listVia(bay, key.secret);
+            return r?.code === "api_key_rejected" ? r : undefined;
+          },
+          { timeoutMs: 90_000, intervalMs: 31_000, what: `revoked via ${bay}` },
+        ),
+        REJECTED,
+      );
+    }
+  });
+
+  it("a working key is rejected once its owner is no longer an admin", async () => {
+    const key = await mint();
+    assert.ok(Array.isArray(await listVia(ATTACHED, key.secret)));
+    const usedBefore = await lastUsed(key.key_id);
+    assert.notEqual(usedBefore, null);
+    await setAdmin(false);
+    try {
+      assert.deepEqual(
+        await eventually(
+          async () => {
+            const r = await listVia(ATTACHED, key.secret);
+            return r?.code === "api_key_rejected" ? r : undefined;
+          },
+          { timeoutMs: 120_000, intervalMs: 31_000, what: "demoted owner" },
+        ),
+        REJECTED,
+      );
+    } finally {
+      await setAdmin(true);
+    }
+    // refused calls (rate-limited or rejected) are not uses (read once the
+    // owner is an admin again: the list is admin-only)
+    assert.equal(await lastUsed(key.key_id), usedBefore);
+  });
+
+  it("fails the whole call when a bay with monitored hosts doesn't answer (14 healthy hosts are not a partial answer)", async () => {
+    const key = await mint();
+    cluster.signal(ATTACHED, "SIGSTOP");
+    let reply;
+    try {
+      reply = await listVia(SEED, key.secret);
+    } finally {
+      cluster.signal(ATTACHED, "SIGCONT");
+    }
+    assert.deepEqual(reply, {
+      error: "the host inventory is incomplete: a bay didn't answer",
+      code: "host_inventory_incomplete",
+    });
   });
 });
 
@@ -6426,5 +6662,162 @@ describe("automatic snapshot and backup schedules across bays", () => {
       /Only project owners can change snapshot schedules/,
     );
     assert.equal((await scheduleRows())[SEED].snapshots.disabled, true);
+  });
+});
+
+describe("commercial receivables reads from the attached bay", () => {
+  // Commercial orders and the CRM are seed-global. An admin homed on the
+  // attached bay reads them through its home hub; the read is routed to the
+  // seed and returns the per-currency fields alongside the legacy USD-only
+  // ones that older clients still read during a rolling upgrade.
+  const START = "2031-03-01";
+  const END = "2031-03-11";
+  let admin;
+  let organization_id;
+
+  it("routes CRM and site-license revenue reads to the seed", async () => {
+    admin = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "gus",
+    });
+    await runInBay(
+      cluster,
+      ATTACHED,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         "UPDATE accounts SET groups=ARRAY['admin'] WHERE account_id=$1",
+         [${JSON.stringify(admin.account_id)}]);`,
+    );
+    for (const bay of [SEED, ATTACHED]) {
+      const names = ["commercial_receivables_visible", "crm_visible"];
+      if (bay === SEED) names.push("commercial_receivables_gbp_enabled");
+      await runInBay(
+        cluster,
+        bay,
+        `const getPool = require("@cocalc/database/pool").default;
+         for (const name of ${JSON.stringify(names)}) {
+           await getPool().query(
+             "INSERT INTO server_settings (name, value) VALUES ($1, 'yes') ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value",
+             [name]);
+         }`,
+      );
+    }
+    admin.client = await client(admin);
+
+    // Wait (read-only) until the seed's worker sees the GBP setting, which it
+    // caches briefly. The fixture writes below then run exactly once, outside
+    // any retry loop, so a retry can never add a second organization or
+    // double-count the period.
+    await eventually(
+      async () =>
+        await runInBay(
+          cluster,
+          SEED,
+          `const { assertCommercialCurrencyEnabled } =
+             server("commercial-orders/feature-flags.js");
+           await assertCommercialCurrencyEnabled("gbp");
+           return true;`,
+        ),
+      { timeoutMs: 30_000, what: "the seed to see the GBP setting" },
+    );
+
+    // Fixture on the seed: one customer with an approved, invoiced site-license
+    // order in each of USD and GBP. All idempotency keys derive from one id
+    // fixed for this test run.
+    const fixture = randomUUID();
+    organization_id = await runInBay(
+      cluster,
+      SEED,
+      `const crm = server("crm/store.js");
+       const orders = server("commercial-orders/store.js");
+       const fixture = ${JSON.stringify(fixture)};
+       const actor = ${JSON.stringify(alice.account_id)};
+       const reason = "multibay commercial currency fixture";
+       const display_name = "Multibay GBP University " + fixture;
+       const org = { account_id: actor, display_name,
+         organization_type: "university", lifecycle_stage: "pilot", reason };
+       const preview = await crm.createOrganization(org);
+       const created = await crm.createOrganization({ ...org, commit: true,
+         expected_version: 0, idempotency_key: preview.idempotency_key });
+       const crm_organization_id = created.result.id;
+       for (const [currency, amount] of [["gbp", "500"], ["usd", "1000"]]) {
+         const order = await orders.createCommercialOrder({
+           account_id: actor, reason, source: "cli",
+           idempotency_key: "multibay-order-" + currency + "-" + fixture,
+           organization_name: display_name, crm_organization_id,
+           collection_mode: "manual_invoice", currency,
+           agreed_subtotal: amount, agreed_total: amount,
+           next_action: "Approve agreement",
+           next_action_due_at: "${START}T00:00:00Z",
+           items: [{ description: "Site license", quantity: "1",
+             unit_amount: amount, subtotal: amount,
+             product_kind: "site_license",
+             service_start: "${START}T00:00:00Z",
+             service_end: "${END}T00:00:00Z" }],
+           contacts: [{ role: "billing", name_snapshot: "Accounts Payable",
+             email_snapshot: "ap@example.edu" }],
+         });
+         const approved = await orders.approveCommercialOrder({
+           account_id: actor, id: order.id,
+           expected_version: order.version, reason });
+         await orders.issueManualCommercialInvoice({
+           account_id: actor, id: approved.id,
+           expected_version: approved.version, reason,
+           idempotency_key: "multibay-invoice-" + currency + "-" + fixture,
+           invoice_reference: "MB-" + currency + "-" + fixture.slice(0, 8),
+           issued_at: "${START}T00:00:00Z",
+           due_at: "${END}T00:00:00Z",
+           evidence_reference: "multibay-ledger-" + currency + "-" + fixture });
+       }
+       return crm_organization_id;`,
+    );
+
+    // CRM queue read, from the attached bay (the seed caches settings briefly).
+    const summary = await eventually(
+      async () => {
+        const { organizations } = await admin.client.call(
+          "adminCrm.listOrganizations",
+          { reason: "multibay per-currency receivables", limit: 200 },
+        );
+        const row = organizations.find(({ id }) => id === organization_id);
+        if (row == null) throw new Error("organization not listed yet");
+        return row;
+      },
+      { timeoutMs: 30_000, what: "the attached bay to read the seed's CRM" },
+    );
+    assert.equal(summary.outstanding_receivables, "1000.0000000000");
+    assert.deepEqual(summary.outstanding_receivables_by_currency, {
+      gbp: "500.0000000000",
+      usd: "1000.0000000000",
+    });
+
+    // Revenue analytics: legacy default is USD only; the opt-in returns all.
+    const request = {
+      start: START,
+      end: END,
+      reason: "multibay site-license revenue",
+    };
+    const legacy = await eventually(
+      async () =>
+        await admin.client.call(
+          "commercialOrders.siteLicenseRevenueAnalytics",
+          request,
+        ),
+      { timeoutMs: 30_000, what: "commercial receivables visibility" },
+    );
+    const currencies = (rows) => [...new Set(rows.map((r) => r.currency))];
+    assert.deepEqual(currencies(legacy.rows), ["usd"]);
+    const all = await admin.client.call(
+      "commercialOrders.siteLicenseRevenueAnalytics",
+      { ...request, include_all_currencies: true },
+    );
+    assert.deepEqual(currencies(all.rows).sort(), ["gbp", "usd"]);
+    const total = (rows, currency, measure) =>
+      rows
+        .filter((r) => r.currency === currency && r.measure === measure)
+        .reduce((sum, r) => sum + r.amount_cents, 0);
+    assert.equal(total(all.rows, "gbp", "contracted"), 50_000);
+    assert.equal(total(all.rows, "usd", "contracted"), 100_000);
+    assert.equal(total(legacy.rows, "usd", "contracted"), 100_000);
   });
 });

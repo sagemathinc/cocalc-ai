@@ -132,9 +132,14 @@ describe("commercial order state", () => {
     );
   });
 
-  it("enforces USD-only commercial orders for the initial release", () => {
+  it("restricts commercial orders to the supported currencies", () => {
     expect(normalizeCurrency("USD")).toBe("usd");
-    expect(() => normalizeCurrency("eur")).toThrow("support USD only");
+    expect(normalizeCurrency(undefined)).toBe("usd");
+    expect(normalizeCurrency(" GBP ")).toBe("gbp");
+    expect(() => normalizeCurrency("eur")).toThrow(
+      "commercial receivables support only these currencies: USD, GBP",
+    );
+    expect(() => normalizeCurrency("pounds")).toThrow("three-letter ISO code");
   });
 
   it("derives paid, partial, overdue, and open collection states", () => {

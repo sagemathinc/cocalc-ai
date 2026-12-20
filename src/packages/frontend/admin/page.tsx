@@ -22,6 +22,7 @@ import { set_url_with_search } from "@cocalc/frontend/history";
 import { COLORS } from "@cocalc/util/theme";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import { useAppearance } from "@cocalc/frontend/appearance/use-appearance";
+import { HostMonitoringKeys } from "./host-monitoring-keys";
 import { RegistrationToken } from "./registration-token";
 import { RevenueAnalyticsAdmin } from "./revenue-analytics";
 import { MembershipTiers } from "./membership-tiers";
@@ -72,7 +73,9 @@ const STAR_HIDDEN_ADMIN_SECTIONS = new Set<string>([
 ]);
 
 type AdminMenuKey =
-  AdminSection | typeof NEWS_MENU_KEY | typeof OVERVIEW_MENU_KEY;
+  | AdminSection
+  | typeof NEWS_MENU_KEY
+  | typeof OVERVIEW_MENU_KEY;
 
 interface AdminSectionDefinition {
   component: () => ReactNode;
@@ -94,7 +97,11 @@ interface AdminNavigationItem {
 }
 
 type AdminGroupKey =
-  "launch" | "operations" | "access" | "content" | "commercial";
+  | "launch"
+  | "operations"
+  | "access"
+  | "content"
+  | "commercial";
 
 const ADMIN_GROUPS: Record<AdminGroupKey, { icon: IconName; title: string }> = {
   launch: { icon: "check-square", title: "Launch Readiness" },
@@ -635,6 +642,15 @@ function getAdminSections({
       icon: "database",
       group: "operations",
       component: () => <RootfsAdmin />,
+    },
+    {
+      key: "host-monitoring-keys",
+      title: "Host Monitoring Keys",
+      description:
+        "Read-only, expiring API keys for host monitoring: list and revoke.",
+      icon: "key",
+      group: "access",
+      component: () => <HostMonitoringKeys />,
     },
     {
       key: "sso",

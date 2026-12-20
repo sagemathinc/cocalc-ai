@@ -1680,6 +1680,18 @@ export const DANGEROUS_RPC_DECISIONS: Record<string, DangerousRpcDecision> = {
     decision: "fresh-auth-required",
     reason: "admin account creation with password issuance",
   },
+  "system.mintHostMonitoringApiKey": {
+    decision: "fresh-auth-required",
+    reason: "admin issues a credential that reads the host inventory",
+  },
+  "system.listHostMonitoringApiKeys": {
+    decision: "fresh-auth-not-required",
+    reason: "admin-only read of key metadata (never a secret)",
+  },
+  "system.revokeHostMonitoringApiKey": {
+    decision: "fresh-auth-required",
+    reason: "admin revokes another admin's host monitoring credential",
+  },
   "system.adminBanUser": {
     decision: "fresh-auth-required",
     reason: "admin account ban and security-resource quarantine",

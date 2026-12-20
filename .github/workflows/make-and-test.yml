@@ -236,15 +236,7 @@ jobs:
           bun-version-file: src/packages/plus/bun/.bun-version
 
       - name: Install system packages
-        run: |
-          .github/scripts/ci-apt-mirror.sh
-          APT_RETRY=(
-            -o Acquire::Retries=3
-            -o Acquire::http::Timeout=15
-            -o Acquire::https::Timeout=15
-          )
-          sudo timeout 3m apt-get "${APT_RETRY[@]}" update
-          sudo timeout 3m apt-get "${APT_RETRY[@]}" install -y attr btrfs-progs python3
+        run: .github/scripts/ci-apt-install.sh attr btrfs-progs python3
 
       - name: Install workspace dependencies
         run: pnpm -C src/packages install --frozen-lockfile

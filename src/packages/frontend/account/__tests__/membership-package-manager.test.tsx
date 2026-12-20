@@ -2524,6 +2524,76 @@ describe("ClaimableMembershipPackagesPanel", () => {
     sendVerificationEmail.mockResolvedValue(undefined);
   });
 
+  const approvalPool = (id: string, name: string, pending = false) => ({
+    package_id: id,
+    kind: "site",
+    membership_class: "member",
+    owner_account_id: "owner-1",
+    available_seat_count: 3,
+    matched_email_address: "ada@example.edu",
+    reason: "domain-match",
+    pool_name: name,
+    requires_approval: true,
+    ...(pending
+      ? { seat_status: "pending", pending_request_id: `request-${id}` }
+      : {}),
+  });
+
+  it("ignores a slow earlier load that resolves after a newer one", async () => {
+    let resolveFirst: (rows: unknown[]) => void = () => {};
+    getClaimableMembershipPackages
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+      )
+      .mockResolvedValueOnce([
+        approvalPool("pool-1", "Instructor", true),
+        approvalPool("pool-2", "Researcher"),
+      ]);
+
+    const { rerender } = render(
+      <ClaimableMembershipPackagesPanel refreshToken={0} />,
+    );
+    // a request made elsewhere bumps the token before the first load returns
+    rerender(<ClaimableMembershipPackagesPanel refreshToken={1} />);
+    expect(
+      await screen.findByRole("button", { name: "Cancel request" }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      resolveFirst([
+        approvalPool("pool-1", "Instructor"),
+        approvalPool("pool-2", "Researcher"),
+      ]);
+    });
+
+    expect(screen.getByRole("button", { name: "Cancel request" })).toBeTruthy();
+    expect(
+      screen.getAllByRole("button", { name: "Request access" }),
+    ).toHaveLength(1);
+  });
+
+  it("drops the previous actions when a refresh fails", async () => {
+    getClaimableMembershipPackages
+      .mockResolvedValueOnce([approvalPool("pool-1", "Instructor")])
+      .mockRejectedValueOnce(new Error("temporarily unavailable"));
+
+    const { rerender } = render(
+      <ClaimableMembershipPackagesPanel refreshToken={0} />,
+    );
+    expect(
+      await screen.findByRole("button", { name: "Request access" }),
+    ).toBeTruthy();
+
+    rerender(<ClaimableMembershipPackagesPanel refreshToken={1} />);
+
+    expect(
+      await screen.findByText("Error: temporarily unavailable"),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Request access" })).toBeNull();
+  });
+
   it("can limit the shared manager to site-license opportunities", async () => {
     getClaimableMembershipPackages.mockResolvedValue([]);
 
