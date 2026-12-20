@@ -420,12 +420,15 @@ async function waitForVolume(
   id: number,
   done: (volume: VolumeDetails) => boolean,
   what: string,
+  /** run on EVERY read (e.g. the volume's identity): throws to stop */
+  check?: (volume: VolumeDetails) => void,
 ): Promise<VolumeDetails> {
   const deadline = Date.now() + HYPERSTACK_MANAGED_VOLUME_WAIT_MS;
   for (;;) {
     const read = await readVolume(id);
     if (read.gone) throw new Error(`Hyperstack volume ${id} is gone`);
     const volume = read.value;
+    check?.(volume);
     if (done(volume)) return volume;
     if (Date.now() >= deadline) {
       throw new Error(
@@ -616,20 +619,29 @@ export async function adoptableVolume(
     Number(read.value.size) === opts.size_gb
       ? read.value
       : undefined;
-  const attached = (fresh?.attachments ?? []).some(
-    (a) => `${a?.status ?? ""}`.toUpperCase() !== "DETACHED",
-  );
-  if (
-    !fresh ||
-    attached ||
-    `${fresh.status ?? ""}`.toLowerCase() === "in-use"
-  ) {
+  if (!fresh) {
     throw new Error(
-      `a Hyperstack volume named '${opts.name}' already exists and is attached or unreadable; it was not adopted, and no volume was created`,
+      `a Hyperstack volume named '${opts.name}' already exists but couldn't be read again as this one; it was not adopted, and no volume was created`,
     );
   }
-  return fresh;
+  // (adopted only on POSITIVE evidence that it is free: "available", with no
+  //  attachment that isn't DETACHED; one still settling is retried later;
+  //  any other state refuses)
+  if (confirmedFreeOf(fresh)) return fresh;
+  const status = `${fresh.status ?? ""}`.toLowerCase();
+  if (ADOPTION_PENDING_STATES.has(status)) {
+    throw new Error(
+      `a Hyperstack volume named '${opts.name}' is still ${status}; it is adopted once available (retried), and no volume was created`,
+    );
+  }
+  throw new Error(
+    `a Hyperstack volume named '${opts.name}' already exists in state '${fresh.status ?? "(none)"}', not free; it was not adopted, and no volume was created`,
+  );
 }
+
+// (states a volume passes through on its own to "available": just created,
+//  or reserved for a while after a detach)
+const ADOPTION_PENDING_STATES = new Set(["creating", "reserved"]);
 
 /** The name CoCalc recorded for the instance (the VM row's, or an orphan's
  * as listed), passed in the runtime's metadata. */
@@ -873,18 +885,31 @@ export class HyperstackManagedVmCloud implements CloudProvider {
       prefix: creds.prefix,
       name: opts.instance_name,
     });
+    const owner = { prefix: creds.prefix, name: opts.instance_name };
+    // (the volume's identity, checked on every read it is waited through)
+    const ownVolume = (v: VolumeDetails) =>
+      assertOwnedVolume(v, opts.volume_id, creds.prefix, {
+        name: opts.volume_name,
+      });
     const volumeRead = await readVolume(opts.volume_id);
     if (volumeRead.gone) {
       throw new Error(`Hyperstack volume ${opts.volume_id} is missing`);
     }
-    assertOwnedVolume(volumeRead.value, opts.volume_id, creds.prefix, {
-      name: opts.volume_name,
-    });
+    ownVolume(volumeRead.value);
     const attached = vm.volume_attachments?.find(
       (a: any) => Number(a?.volume?.id) === opts.volume_id,
     ) as any;
     if (attached?.device) return { device: attached.device };
-    await waitForVolume(opts.volume_id, (v) => isFree(v), "free to attach");
+    await waitForVolume(
+      opts.volume_id,
+      (v) => isFree(v),
+      "free to attach",
+      ownVolume,
+    );
+    // (the VM read again right before the attach: still this site's VM)
+    const current = await getVmOrUndefined(instanceId);
+    if (!current) throw new Error(`Hyperstack VM ${instanceId} is missing`);
+    assertOwnedVm(current, instanceId, owner);
     const result: any[] = await attachVolume({
       virtual_machine_id: instanceId,
       volume_ids: [opts.volume_id],
@@ -893,6 +918,7 @@ export class HyperstackManagedVmCloud implements CloudProvider {
       opts.volume_id,
       (v) => v?.status === "in-use",
       "attached",
+      ownVolume,
     );
     const device = result?.find(
       (a) => Number(a?.volume_id) === opts.volume_id,

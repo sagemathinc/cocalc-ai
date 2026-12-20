@@ -1326,3 +1326,129 @@ describe("ownership is checked on the fresh read every operation acts on", () =>
     expect(listed.map((i) => i.instance_id)).toEqual([String(ours)]);
   });
 });
+
+describe("attach checks identity on every read it waits through", () => {
+  afterEach(() => jest.useRealTimers());
+  const attach = (id: number, vol: number) =>
+    cloud.attachVolume(
+      {
+        instance_id: String(id),
+        instance_name: `vm-${id}`,
+        volume_id: vol,
+        volume_name: `vol-${vol}`,
+      },
+      creds,
+    );
+
+  it.each([
+    ["renamed", { name: "someone-elses-vol" }],
+    [
+      "in another site's environment",
+      { environment: { name: "other-site-canada-1" } },
+    ],
+  ])(
+    "the volume, first reserved, then read %s while waiting to be free: zero attach calls",
+    async (_what, extra) => {
+      const id = addVm("ACTIVE");
+      const vol = addVolume("reserved");
+      mockState.volumeReplies = [
+        (v) => mockState.volumes.get(v), // the first identity read
+        (v) => mockState.volumes.get(v), // the wait's first poll: reserved
+        (v) => ({ ...mockState.volumes.get(v), status: "available", ...extra }),
+        (v) => ({ ...mockState.volumes.get(v), status: "in-use" }),
+      ];
+      jest.useFakeTimers();
+      const done = attach(id, vol).catch((e) => e);
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(`${await done}`).toMatch("nothing was done");
+      expect(mockState.calls.filter((c) => c.startsWith("attach"))).toEqual([]);
+    },
+  );
+
+  it("the VM, no longer this site's when read again right before the attach: zero attach calls", async () => {
+    const id = addVm("ACTIVE");
+    const vol = addVolume("available");
+    mockState.vmReplies = [
+      (v) => mockState.vms.get(v),
+      (v) => ({ ...mockState.vms.get(v), name: "someone-else" }),
+    ];
+    await expect(attach(id, vol)).rejects.toThrow("nothing was done");
+    expect(mockState.calls.filter((c) => c.startsWith("attach"))).toEqual([]);
+  });
+
+  it("the volume, renamed when read after the attach: the device isn't accepted", async () => {
+    const id = addVm("ACTIVE");
+    const vol = addVolume("available");
+    mockState.volumeReplies = [
+      (v) => mockState.volumes.get(v),
+      (v) => mockState.volumes.get(v),
+      (v) => ({
+        ...mockState.volumes.get(v),
+        status: "in-use",
+        name: "someone-elses-vol",
+      }),
+    ];
+    await expect(attach(id, vol)).rejects.toThrow("nothing was done");
+  });
+
+  it("(control) this site's VM and volume: attached once", async () => {
+    const id = addVm("ACTIVE");
+    const vol = addVolume("available");
+    await attach(id, vol);
+    expect(mockState.calls.filter((c) => c.startsWith("attach"))).toEqual([
+      `attach ${id} ${vol}`,
+    ]);
+  });
+});
+
+describe("a volume is adopted only on positive evidence that it is free", () => {
+  const create = () =>
+    cloud.createVolume(
+      { name: "cocalc-vol-adopt", size_gb: 50, region: "CANADA-1" },
+      creds,
+    );
+  const existing = (status: any) =>
+    addVolume("available", {
+      // (the status as given, absent included)
+      status,
+      name: "cocalc-vol-adopt",
+      size: 50,
+      environment: { name: "cocalc-vm-canada-1" },
+    });
+  const creates = () =>
+    mockState.calls.filter((c) => c.startsWith("createVolume"));
+
+  it("(control) available, attached to nothing: adopted, no create", async () => {
+    const id = existing("available");
+    expect((await create()).id).toBe(id);
+    expect(creates()).toEqual([]);
+  });
+
+  it.each(["creating", "reserved"])(
+    "%s (still settling): not adopted yet, retried; no create",
+    async (status) => {
+      existing(status);
+      await expect(create()).rejects.toThrow("is adopted once available");
+      expect(creates()).toEqual([]);
+    },
+  );
+
+  it.each(["error", "deleting", undefined, "something-new"])(
+    "state %s: refused; no create",
+    async (status) => {
+      existing(status);
+      await expect(create()).rejects.toThrow("not free; it was not adopted");
+      expect(creates()).toEqual([]);
+    },
+  );
+
+  it("available in the list but in error on the fresh read by id: refused", async () => {
+    const id = existing("available");
+    mockState.volumeReplies = [
+      (v) => ({ ...mockState.volumes.get(v), status: "error" }),
+    ];
+    await expect(create()).rejects.toThrow("not free");
+    expect(creates()).toEqual([]);
+    expect(mockState.volumes.has(id)).toBe(true);
+  });
+});

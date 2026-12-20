@@ -749,13 +749,10 @@ export async function getVolumeTypes(cache = true): Promise<VolumeType[]> {
   return volume_types;
 }
 
-export async function getVolumes(cache = true): Promise<VolumeDetails[]> {
-  const { volumes } = await call({
-    method: "get",
-    url: "core/volumes",
-    cache,
-  });
-  return volumes;
+/** Every volume (all pages, always read fresh; `cache` is ignored): see
+ * listAllPages. */
+export async function getVolumes(_cache = true): Promise<VolumeDetails[]> {
+  return await listAllPages<VolumeDetails>("core/volumes", "volumes");
 }
 
 /** One volume by id (GET core/volumes/{volume_id}), never cached. */

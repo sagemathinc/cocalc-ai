@@ -295,6 +295,7 @@ describe("volumes and the home device", () => {
         id: 57,
         name: "cocalc-vol-abc",
         size: 50,
+        status: "available",
         environment: { name: "cocalc-vm-canada-1" },
         attachments: [],
       },
@@ -455,6 +456,7 @@ describe("each site's own namespace on a shared Hyperstack account", () => {
         id: 61,
         name: "cocalc-vol-shared-name",
         size: 50,
+        status: "available",
         environment: { name: environment },
         attachments: [],
       },
@@ -585,6 +587,22 @@ describe("a volume whose create succeeded but whose id was never recorded (the h
       mockVolumes = [made(extra)];
       await expect(adapter.volumes!.inspect(row, creds)).rejects.toThrow(
         "was not adopted",
+      );
+    },
+  );
+
+  it.each([
+    ["creating", "is adopted once available"],
+    ["reserved", "is adopted once available"],
+    ["error", "not free"],
+    ["deleting", "not free"],
+    [undefined, "not free"],
+  ])(
+    "reconciliation: a volume of this name in state %s is never recorded as this row's (no ready write)",
+    async (status, message) => {
+      mockVolumes = [made({ status })];
+      await expect(adapter.volumes!.inspect(row, creds)).rejects.toThrow(
+        message,
       );
     },
   );
