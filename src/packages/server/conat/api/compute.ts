@@ -49,6 +49,7 @@ import {
   CLOUD_HOME_DEFAULT_BOOT_DISK_GB,
   effectiveVmCapabilities,
   getManagedComputeProviderCapabilities,
+  isComputeVmProviderEnabled,
   isManagedComputeProviderId,
   MANAGED_COMPUTE_PROVIDER_IDS,
   type ManagedComputeProviderId,
@@ -1057,9 +1058,30 @@ const COMPUTE_MACHINE_CATALOGS: Record<
   },
 };
 
+/** Refuses a new VM, machine change, move, volume or start on a provider
+ * whose switch is off (its credentials don't matter). Stopping and deleting
+ * existing VMs don't come here. */
+export async function assertComputeVmProviderEnabled(
+  provider: ManagedComputeProviderId,
+  settings?: Record<string, unknown>,
+): Promise<void> {
+  if (
+    isComputeVmProviderEnabled(
+      provider,
+      settings ?? (await getServerSettings()),
+    )
+  )
+    return;
+  throw new Error(
+    `${getManagedComputeProviderCapabilities(provider).label} VMs are turned off on this site`,
+  );
+}
+
 async function getComputeMachine(
   opts: ComputeMachineRequest & { provider: ManagedComputeProviderId },
 ): Promise<ComputeMachine> {
+  // (every new VM, machine change and move resolves its machine here)
+  await assertComputeVmProviderEnabled(opts.provider);
   return await COMPUTE_MACHINE_CATALOGS[opts.provider].resolveMachine(opts);
 }
 
@@ -1237,9 +1259,13 @@ export async function getCatalog(opts: {
   const providerErrors: NonNullable<ComputeCatalog["provider_errors"]> = {};
   // One provider failing (a rejected API key, an outage) must not take the
   // others down with it: its machines are left out and the error reported.
+  // (a provider whose switch is off isn't loaded, so it isn't offered)
+  const settings = await getServerSettings();
   const loaded = await Promise.allSettled(
     MANAGED_COMPUTE_PROVIDER_IDS.map((provider) =>
-      COMPUTE_MACHINE_CATALOGS[provider].loadCatalog(accountId, config),
+      isComputeVmProviderEnabled(provider, settings)
+        ? COMPUTE_MACHINE_CATALOGS[provider].loadCatalog(accountId, config)
+        : undefined,
     ),
   );
   MANAGED_COMPUTE_PROVIDER_IDS.forEach((provider, i) => {
@@ -2043,6 +2069,7 @@ export async function createVolume(
       `provider must be ${MANAGED_COMPUTE_PROVIDER_IDS.join(" or ")}`,
     );
   }
+  await assertComputeVmProviderEnabled(provider);
   const capabilities = getManagedComputeProviderCapabilities(provider);
   const fundingMode = fundingSource
     ? normalizeFundingMode(opts.funding_mode ?? "account-prepaid")
@@ -3273,6 +3300,9 @@ async function requestState(opts: {
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (opts.desired_state === "running") {
+    // a VM whose provider was turned off can be stopped, not started
+    if (isManagedComputeProviderId(vm.provider))
+      await assertComputeVmProviderEnabled(vm.provider);
     // a VM created earlier may still be Nebius Spot
     assertNebiusSpotOffered(vm.provider, vm.desired_pricing_model);
     // a start of a machine the provider can't run now (a quota of ours with

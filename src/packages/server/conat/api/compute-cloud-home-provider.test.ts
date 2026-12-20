@@ -122,8 +122,15 @@ jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
   routeComputeOwnerMutation: async () => undefined,
   requireComputeOwnerFreshAuth: async () => undefined,
 }));
+// (every provider's switch on; a test may turn one off)
+const mockSettings: Record<string, unknown> = {
+  compute_vm_gcp_enabled: true,
+  project_hosts_nebius_enabled: true,
+  compute_vm_hyperstack_enabled: true,
+  compute_vm_runpod_enabled: true,
+};
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({}),
+  getServerSettings: async () => ({ ...mockSettings }),
 }));
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
@@ -430,6 +437,19 @@ describe("a stopped cloud /home VM moving to another provider", () => {
       "cloud /home isn't available on this site",
     );
     expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("is refused to a provider whose switch is off, whatever its API key", async () => {
+    ownedVm = stoppedVm();
+    mockSettings.compute_vm_hyperstack_enabled = false;
+    try {
+      await expect(setVmMachineType(request())).rejects.toThrow(
+        "Hyperstack VMs are turned off on this site",
+      );
+      expect(updateComputeVm).not.toHaveBeenCalled();
+    } finally {
+      mockSettings.compute_vm_hyperstack_enabled = true;
+    }
   });
 
   it("is refused for an unknown provider", async () => {

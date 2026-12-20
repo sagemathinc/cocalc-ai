@@ -9,6 +9,7 @@ import { Command } from "commander";
 import {
   buildVmSshConfigBlock,
   vmSshPort,
+  resolveCliProvider,
   resolveCliRegion,
   isTransientVmPollError,
   parseTtlMinutes,
@@ -1914,5 +1915,32 @@ describe("vm ssh-config", () => {
     assert.match(block, /HostName 203\.0\.113\.7\n {2}Port 31022\n/);
     assert.equal(vmSshPort({ public_ssh_port: null }), 22);
     assert.equal(vmSshPort({}), 22);
+  });
+});
+
+describe("vm create --provider default", () => {
+  const ctx = (catalog: any) => ({
+    hub: { compute: { getCatalog: async () => catalog } },
+  });
+  it("an explicit --provider is used as given", async () => {
+    assert.equal(
+      await resolveCliProvider(ctx({ providers: ["nebius"] }), "hyperstack"),
+      "hyperstack",
+    );
+  });
+  it("without one: the site's default provider (the first turned on), never GCP by itself", async () => {
+    assert.equal(
+      await resolveCliProvider(
+        ctx({ defaults: { provider: "nebius" }, providers: ["nebius"] }),
+        undefined,
+      ),
+      "nebius",
+    );
+  });
+  it("refuses when the site has no provider turned on", async () => {
+    await assert.rejects(
+      resolveCliProvider(ctx({ providers: [] }), undefined),
+      /no VM provider is turned on/,
+    );
   });
 });

@@ -389,6 +389,7 @@ export type SiteSettingsExtrasKeys =
   | "credit_transfers_enabled"
   | "compute_vm_emergency_stop"
   | "compute_vm_admin_allowlist"
+  | "compute_vm_gcp_enabled"
   | "compute_vm_gcp_service_account_json"
   | "compute_vm_gcp_network"
   | "compute_vm_gcp_network_tag"
@@ -2124,6 +2125,16 @@ export const EXTRAS: SettingsExtras = {
     group: "Compute / Managed VMs",
     subgroup: "Admission",
   },
+  compute_vm_gcp_enabled: {
+    name: "Managed Compute VMs: GCP - Enabled",
+    desc: "Offer Google Cloud VMs. Needs the GCP service account JSON below. Turning a provider off hides it and refuses new VMs, new volumes and starts on it; its existing VMs can still be stopped and deleted.",
+    default: "yes",
+    valid: only_booleans,
+    to_val: to_bool,
+    tags: ["Cloud"],
+    group: "Compute / Managed VMs",
+    subgroup: "Admission",
+  },
   compute_vm_gcp_service_account_json: {
     name: "Managed Compute VMs: GCP Service Account JSON",
     desc: "Dedicated credentials for the isolated hostile-guest compute project. Production VM operations fail closed when this is absent and never fall back to project-host credentials.",
@@ -2277,7 +2288,7 @@ export const EXTRAS: SettingsExtras = {
   },
   compute_vm_hyperstack_enabled: {
     name: "Managed Compute VMs: Hyperstack - Enabled",
-    desc: "Offer Hyperstack VMs (GPU and CPU machines; stopping deletes the instance, and /home lives on a network volume). Needs the Hyperstack API key.",
+    desc: "Offer Hyperstack VMs (GPU and CPU machines; stopping deletes the instance, and /home lives on a network volume). Needs the Hyperstack API key. Turned off, Hyperstack is hidden and new VMs, new volumes and starts on it are refused, whether or not the key is set; existing VMs can still be stopped and deleted.",
     default: "no",
     valid: only_booleans,
     to_val: to_bool,
@@ -2296,7 +2307,7 @@ export const EXTRAS: SettingsExtras = {
   },
   compute_vm_runpod_enabled: {
     name: "Managed Compute VMs: RunPod - Enabled",
-    desc: "Offer RunPod VMs (Secure Cloud pods with GPUs or CPUs; stopping deletes the pod, and /home lives on a RunPod network volume in the pod's data center). Needs the RunPod API key.",
+    desc: "Offer RunPod VMs (Secure Cloud pods with GPUs or CPUs; stopping deletes the pod, and /home lives on a RunPod network volume in the pod's data center). Needs the RunPod API key. Turned off, RunPod is hidden and new VMs, new volumes and starts on it are refused, whether or not the key is set; existing VMs can still be stopped and deleted.",
     default: "no",
     valid: only_booleans,
     to_val: to_bool,

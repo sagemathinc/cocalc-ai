@@ -115,11 +115,17 @@ jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
   routeComputeOwnerMutation: async () => undefined,
   requireComputeOwnerFreshAuth: async () => undefined,
 }));
+// (every provider's switch on; a test may turn one off)
+const mockSettings: Record<string, unknown> = {
+  compute_vm_gcp_enabled: true,
+  project_hosts_nebius_enabled: true,
+  compute_vm_hyperstack_enabled: true,
+  compute_vm_runpod_enabled: true,
+  project_hosts_nebius_surcharge_percent: 10,
+  nebius_spot_headroom_percent: 20,
+};
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({
-    project_hosts_nebius_surcharge_percent: 10,
-    nebius_spot_headroom_percent: 20,
-  }),
+  getServerSettings: async () => ({ ...mockSettings }),
 }));
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
@@ -792,6 +798,25 @@ describe("a Nebius quota with no room", () => {
       idempotency_key: "start-again",
     } as any);
     expect(mockQuotaRefusalCalls).toEqual([]);
+  });
+
+  it("refuses a start when the VM's provider is turned off, before any check", async () => {
+    mockQuotaRefusal = undefined;
+    ownedVm = stoppedVm();
+    mockSettings.project_hosts_nebius_enabled = false;
+    try {
+      await expect(
+        startVm({
+          account_id: ACCOUNT,
+          id_or_name: ownedVm.id,
+          idempotency_key: "start-off",
+        } as any),
+      ).rejects.toThrow("Nebius VMs are turned off on this site");
+      expect(mockQuotaRefusalCalls).toEqual([]);
+      expect(mockSetProvisionFailures).not.toHaveBeenCalled();
+    } finally {
+      mockSettings.project_hosts_nebius_enabled = true;
+    }
   });
 
   it("(control) a start with room goes ahead", async () => {

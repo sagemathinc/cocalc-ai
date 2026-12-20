@@ -34,8 +34,15 @@ jest.mock("@cocalc/server/accounts/is-admin", () => ({
   __esModule: true,
   default: async () => false,
 }));
+// (every provider's switch on; a test may turn one off)
+const mockSettings: Record<string, unknown> = {
+  compute_vm_gcp_enabled: true,
+  project_hosts_nebius_enabled: true,
+  compute_vm_hyperstack_enabled: true,
+  compute_vm_runpod_enabled: true,
+};
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({}),
+  getServerSettings: async () => ({ ...mockSettings }),
 }));
 jest.mock("@cocalc/server/compute/funding/vm-funding", () => ({
   ...jest.requireActual("@cocalc/server/compute/funding/vm-funding"),
@@ -166,6 +173,24 @@ it.each([false, undefined])(
     expect(insertComputeVolume).not.toHaveBeenCalled();
   },
 );
+it("refuses a volume on a provider whose switch is off, before anything is reserved", async () => {
+  const key = {
+    gcp: "compute_vm_gcp_enabled",
+    nebius: "project_hosts_nebius_enabled",
+    hyperstack: "compute_vm_hyperstack_enabled",
+    runpod: "compute_vm_runpod_enabled",
+  }[(request as any).provider as string]!;
+  mockSettings[key] = false;
+  try {
+    await expect(api.createVolume(request)).rejects.toThrow(
+      /VMs are turned off on this site/,
+    );
+    expect(reserveCourseVolume).not.toHaveBeenCalled();
+    expect(insertComputeVolume).not.toHaveBeenCalled();
+  } finally {
+    mockSettings[key] = true;
+  }
+});
 it("does not queue provider work when payer reservation fails", async () => {
   jest
     .mocked(reserveCourseVolume)
