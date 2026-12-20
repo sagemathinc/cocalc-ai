@@ -802,6 +802,7 @@ export async function getProviderComputePublicEgressBytes(opts: {
 export async function listProviderComputeInventory(opts: {
   vms: ComputeVmRow[];
   volumes: ComputeVolumeRow[];
+  onDiskSeen?: import("./providers/types").ProviderInventoryRequest["onDiskSeen"];
 }) {
   const instances: ProviderInventoryInstance[] = [];
   const disks: ProviderInventoryDisk[] = [];
@@ -847,6 +848,7 @@ export async function listProviderComputeInventory(opts: {
       includeVmName,
       includeDiskName,
       includeAddress,
+      onDiskSeen: opts.onDiskSeen,
     });
     if (!observed) continue;
     instances.push(...observed.instances);
@@ -1496,6 +1498,7 @@ function providerVolumeSeenRecorder(
       throw new ProviderSightingUnrecordedError(
         `the provider reported volume ${volume.id}, but that couldn't be recorded yet (retried): ${err}`,
         sighting,
+        volume.id,
       );
     }
   };

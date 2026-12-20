@@ -57,6 +57,8 @@ export class ProviderSightingUnrecordedError extends RetryableComputeWorkError {
   constructor(
     message: string,
     readonly seen: { state: string; id?: string; name?: string; at: string },
+    /** the volume it is about (work on a VM can sight its home volume) */
+    readonly volume_id?: string,
   ) {
     super(message, new Date(Date.now() + 30_000), null);
     this.name = "ProviderSightingUnrecordedError";

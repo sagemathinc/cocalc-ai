@@ -50,6 +50,9 @@ import {
   enqueueComputeReconciliation,
   enqueueComputeEmergencyStops,
   enqueueComputeWork,
+  insertProviderSightingWork,
+  RECORD_PROVIDER_SIGHTING_ACTION,
+  requeueComputeWorkWithPayload,
   BILLING_STOP_KEY,
   enqueueExpiredComputeVms,
   listExpiredStopsGivenUp,
@@ -1221,17 +1224,73 @@ async function enforceCourseVmLiveEgress() {
   );
 }
 
+/** A sighting kept outside any work item (the inventory): recorded on the
+ * volume, or else carried by work that always gets written (never dropped as
+ * a duplicate) and that a settlement waits for. Never throws, so the pass
+ * goes on; if nothing durable could be written, an operator is alerted. */
+async function keepVolumeSighting(
+  volumeId: string,
+  sighting: { state: string; id?: string; name?: string; at: string },
+  // (false: its record already failed; only the carrier is written)
+  { recordFirst = true }: { recordFirst?: boolean } = {},
+) {
+  if (recordFirst) {
+    try {
+      await recordComputeVolumeProviderSeen(volumeId, sighting);
+      return;
+    } catch (err) {
+      logger.warn("couldn't record a provider sighting; carried by work", {
+        volume_id: volumeId,
+        err: `${err}`,
+      });
+    }
+  }
+  let written = false;
+  let failure: unknown;
+  try {
+    written = await insertProviderSightingWork(volumeId, {
+      [PROVIDER_SEEN_UNRECORDED_KEY]: sighting,
+    });
+  } catch (err) {
+    failure = err;
+  }
+  if (!written) {
+    void adminAlert({
+      subject: `A provider's sighting of compute volume ${volumeId} couldn't be kept`,
+      body: `The provider lists the disk of volume ${volumeId}, which never became ready, but neither recording that nor writing work that carries it worked${failure ? `: ${failure}` : ""}. Don't settle this volume as never created; check the database.`,
+      dedupMinutes: 60,
+    });
+  }
+}
+
 export async function reconcileComputeProviderInventory() {
   const inventoryConfig = await getComputeVmConfig();
   const [vms, volumes] = await Promise.all([
     listComputeVmsForInventory(),
     listComputeVolumesForInventory(),
   ]);
+  const providerKey = (provider: string, id: string) => `${provider}:${id}`;
+  // (volumes never ready, by their disk's name: a disk listed under one is a
+  //  sighting, kept as its page arrives)
+  const neverReady = new Map(
+    volumes
+      .filter((v) => !v.ready_at && !v.deleted_at && v.provider_disk_id)
+      .map((v) => [providerKey(v.provider, v.provider_disk_id), v]),
+  );
   const providerInventory = await listProviderComputeInventory({
     vms,
     volumes,
+    onDiskSeen: async (disk) => {
+      const volume = neverReady.get(providerKey(disk.provider, disk.name));
+      if (!volume) return;
+      await keepVolumeSighting(volume.id, {
+        state: `${disk.status ?? "listed in the provider's inventory"}`,
+        ...(disk.id ? { id: disk.id } : {}),
+        name: disk.name,
+        at: new Date().toISOString(),
+      });
+    },
   });
-  const providerKey = (provider: string, id: string) => `${provider}:${id}`;
   const providerInstances = new Set(
     providerInventory.instances.map(({ provider, instance_id }) =>
       providerKey(provider, instance_id),
@@ -1303,35 +1362,11 @@ export async function reconcileComputeProviderInventory() {
       volume.provider_disk_id &&
       providerDisks.has(providerKey(volume.provider, volume.provider_disk_id))
     ) {
-      const sighting = {
+      await keepVolumeSighting(volume.id, {
         state: "listed in the provider's inventory",
         name: volume.provider_disk_id,
         at: new Date().toISOString(),
-      };
-      try {
-        await recordComputeVolumeProviderSeen(volume.id, sighting);
-      } catch (err) {
-        // (not lost, and the pass goes on: work that records it first, and
-        //  that a settlement waits for)
-        logger.warn("couldn't record an inventory sighting; carried by work", {
-          volume_id: volume.id,
-          err: `${err}`,
-        });
-        await enqueueComputeWork({
-          resource_kind: "volume",
-          resource_id: volume.id,
-          action: "reconcile_volume",
-          idempotency_key: `inventory-sighting:${volume.id}:${sighting.at}`,
-          payload: { [PROVIDER_SEEN_UNRECORDED_KEY]: sighting },
-        }).catch(
-          (enqueueErr) =>
-            void adminAlert({
-              subject: `A provider's sighting of compute volume ${volume.id} couldn't be recorded or queued`,
-              body: `The provider's inventory lists the disk of volume ${volume.id}, which never became ready, but neither recording that nor queuing it worked: ${enqueueErr}. Don't settle this volume as never created; check the database.`,
-              dedupMinutes: 60,
-            }),
-        );
-      }
+      });
     }
     if (
       providerInventory.disks_observed &&
@@ -4655,6 +4690,11 @@ export async function settleNeverCreatedComputeVolume(opts: {
           --  provider record of any kind)
           AND NOT (COALESCE(v.metadata,'{}'::jsonb) ? 'provider_pending')
           AND NOT (COALESCE(v.metadata,'{}'::jsonb) ? 'provider_seen')
+          -- (nor any work, in any state, carrying a sighting not recorded)
+          AND NOT EXISTS (
+            SELECT 1 FROM compute_resource_work c
+             WHERE c.resource_kind='volume' AND c.resource_id=v.id
+               AND c.payload ? 'provider_seen_unrecorded')
           AND COALESCE(v.metadata->'provider','null'::jsonb) = 'null'::jsonb
           -- (no create attempted since the checks above: those refused a
           --  create whose outcome may still be unknown, within
@@ -5237,6 +5277,9 @@ export async function handleComputeWork(row: ComputeWorkRow) {
       }
     }
     switch (row.action) {
+      case RECORD_PROVIDER_SIGHTING_ACTION:
+        // (its sighting was recorded first, from its payload)
+        return;
       case "provision_volume":
         return await provisionVolume(volume);
       case "resize_volume":
@@ -5573,7 +5616,16 @@ export async function processComputeWorkWithLease(
     // (a sighting not yet recorded: carried in the retry's payload, in the
     //  same write that schedules it, with backoff; an operator is told if it
     //  keeps failing)
-    if (err instanceof ProviderSightingUnrecordedError) {
+    // (a sighting of a volume made by other work, e.g. a VM's teardown
+    //  inspecting its home volume: carried by work of that volume's own,
+    //  always written; this work is then handled as any retryable failure)
+    if (
+      err instanceof ProviderSightingUnrecordedError &&
+      err.volume_id &&
+      !(row.resource_kind === "volume" && row.resource_id === err.volume_id)
+    ) {
+      await keepVolumeSighting(err.volume_id, err.seen, { recordFirst: false });
+    } else if (err instanceof ProviderSightingUnrecordedError) {
       const attempts = Number(row.payload?.seen_record_attempts) || 0;
       retrying = true;
       retryAt = new Date(
@@ -5595,6 +5647,34 @@ export async function processComputeWorkWithLease(
           dedupMinutes: 60,
         });
       }
+      // (this same row, queued again with the sighting in its payload, in
+      //  one statement fenced by this attempt: nothing separate to fail or be
+      //  dropped as a duplicate; until then, the claimed row is reclaimed with
+      //  the payload it had)
+      const requeued = await requeueComputeWorkWithPayload({
+        id: row.id,
+        worker_id: workerId,
+        attempt: row.attempt,
+        payload: retryPayload,
+        not_before: retryAt,
+        error,
+      }).catch((requeueErr) => {
+        logger.warn("couldn't requeue work carrying a provider sighting", {
+          id: row.id,
+          err: `${requeueErr}`,
+        });
+        return false;
+      });
+      if (!requeued) {
+        void adminAlert({
+          subject: `A provider's sighting of compute volume ${row.resource_id} may be unrecorded`,
+          body: `Work ${row.id} couldn't record a provider's sighting of volume ${row.resource_id} (${error}) nor requeue itself carrying it. Don't settle this volume as never created until it is resolved; check the database.`,
+          dedupMinutes: 60,
+        });
+        return;
+      }
+      markCurrentComputeWorkLeaseCompleted();
+      return;
     }
     if (retrying && err instanceof RetryableComputeWorkError && retryAt) {
       const vm =

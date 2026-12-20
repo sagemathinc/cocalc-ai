@@ -968,3 +968,17 @@ describe("a volume of this row's name or id that can't be used is a report, kept
     expect(mockVolumeCreates).toHaveLength(1);
   });
 });
+
+describe("the observation of a Hyperstack volume", () => {
+  it("attachments that aren't a list are read as none", () => {
+    expect(
+      hyperstackVolumeObservation({
+        id: 1,
+        name: "cocalc-vol-a",
+        size: 10,
+        status: "available",
+        attachments: { instance_id: 5 },
+      } as any),
+    ).toMatchObject({ id: "1", users: [] });
+  });
+});

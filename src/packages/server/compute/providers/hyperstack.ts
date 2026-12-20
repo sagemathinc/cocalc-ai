@@ -377,7 +377,25 @@ async function listHyperstackInventory(
     isUnderHyperstackPrefix(environment, prefix);
   const [vms, volumes] = await Promise.all([
     getVirtualMachines(),
-    searchVolumes(),
+    searchVolumes(
+      undefined,
+      request.onDiskSeen &&
+        (async (page) => {
+          for (const v of page) {
+            if (
+              !ours(v?.environment?.name) ||
+              !request.includeDiskName(v?.name)
+            )
+              continue;
+            await request.onDiskSeen!({
+              provider: "hyperstack",
+              name: `${v.name}`,
+              id: String(v.id),
+              status: v.status,
+            });
+          }
+        }),
+    ),
   ]);
   return {
     instances: vms

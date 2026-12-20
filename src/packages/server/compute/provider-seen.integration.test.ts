@@ -37,6 +37,8 @@ const mockFail: {
 } = {};
 // (a create's response in place of the normal one)
 let mockCreateResponse: ((volume: any) => any) | undefined;
+// (a volume-list reply changed before it is returned)
+let mockVolumeListReply: ((page: number, data: any) => any) | undefined;
 let mockNextId = 1000;
 
 const FIELD_OF: Record<string, string> = {
@@ -72,12 +74,16 @@ const mockHttp = {
       );
     const size = pageSize ?? 10;
     const from = ((page ?? 1) - 1) * size;
+    const data = {
+      status: true,
+      [field]: all.slice(from, from + size),
+      count: all.length,
+    };
     return {
-      data: {
-        status: true,
-        [field]: all.slice(from, from + size),
-        count: all.length,
-      },
+      data:
+        field === "volumes" && mockVolumeListReply
+          ? mockVolumeListReply(page ?? 1, data)
+          : data,
     };
   }),
   post: jest.fn(async (url: string, body: any) => {
@@ -145,6 +151,7 @@ jest.mock("./providers/hyperstack-catalog", () => ({
 
 import * as volumeDb from "./volume-db";
 import * as providerModule from "./provider";
+import * as computeDb from "./db";
 import {
   processComputeWorkWithLease,
   reconcileComputeProviderInventory,
@@ -152,6 +159,7 @@ import {
   SettleNeverCreatedRefused,
 } from "./worker";
 import { runWithComputeWorkLease } from "./work-lease";
+import { ProviderSightingUnrecordedError } from "./retryable-error";
 import { requireHyperstackNamespace } from "./providers/hyperstack-namespace";
 
 const ENV = "cocalc-hs-abcdef-canada-1";
@@ -176,6 +184,7 @@ beforeEach(() => {
   delete mockFail.volumesPage2;
   delete mockFail.createVolume;
   mockCreateResponse = undefined;
+  mockVolumeListReply = undefined;
   jest.restoreAllMocks();
 });
 
@@ -331,9 +340,14 @@ async function expectSettlementBlockedByTheReport(id: string) {
   // (refused by the conditional write, for the recorded report)
   expect(`${refused.message}`).toMatch("no recorded report of it");
   expect((await volumeDb.getComputeVolumeById(id))!.deleted_at).toBeFalsy();
-  // (control: without the report, the same row settles)
+  // (control: without any evidence of it, recorded or carried by work, the
+  //  same row settles)
   await getPool().query(
     "UPDATE compute_volumes SET metadata=metadata - 'provider_seen' WHERE id=$1",
+    [id],
+  );
+  await getPool().query(
+    "UPDATE compute_resource_work SET payload=payload - 'provider_seen_unrecorded' WHERE resource_id=$1",
     [id],
   );
   await expect(settle()).resolves.toMatchObject({
@@ -501,15 +515,210 @@ describe("every positive sighting is kept before any further step", () => {
     await expectSettlementBlockedByTheReport(id);
   });
 
-  it("a create's response with malformed attachments: its id and name are kept", async () => {
+  it("a create's response whose further reading throws: its raw id and name were already kept", async () => {
     const { id } = await row();
-    mockCreateResponse = (volume) => ({ ...volume, attachments: {} });
-    rejectReadyWriteOnce();
+    // (a size that can't be read as a number: the conversion throws)
+    mockCreateResponse = (volume) => ({
+      ...volume,
+      size: { toString: null, valueOf: null },
+    });
     await work(id, "provision_volume").catch(() => {});
     expect(await seen(id)).toMatchObject({
       id: `${mockStore.volumes[0].id}`,
+      name: mockStore.volumes[0].name,
     });
+    await expectSettlementBlockedByTheReport(id);
+  });
+
+  it("a create's response with malformed attachments ({}): read as having none, and the volume is ready", async () => {
+    const { id } = await row();
+    mockCreateResponse = (volume) => ({ ...volume, attachments: {} });
+    await work(id, "provision_volume");
+    expect((await volumeDb.getComputeVolumeById(id))!.ready_at).toBeTruthy();
+  });
+
+  it("the record fails and the requeue fails too: the claimed work stays, so nothing can settle", async () => {
+    const { id, name } = await row();
+    disk(name, { status: "error" });
+    jest
+      .spyOn(volumeDb, "recordComputeVolumeProviderSeen")
+      .mockRejectedValue(new Error("the report write was rejected"));
+    jest
+      .spyOn(computeDb, "requeueComputeWorkWithPayload")
+      .mockRejectedValue(new Error("the requeue was rejected"));
+    await work(id, "provision_volume").catch(() => {});
     jest.restoreAllMocks();
+    const { rows } = await getPool().query(
+      "SELECT state FROM compute_resource_work WHERE resource_id=$1",
+      [id],
+    );
+    expect(rows.map((r) => r.state)).toEqual(["in_progress"]);
+    expect((await volumeDb.getComputeVolumeById(id))!.state).not.toBe("failed");
+  });
+
+  it("the record fails while the same action is already queued: the work requeues itself carrying the sighting", async () => {
+    const { id, name } = await row();
+    disk(name, { status: "error" });
+    await computeDb.enqueueComputeWork({
+      resource_kind: "volume",
+      resource_id: id,
+      action: "provision_volume",
+      idempotency_key: `competitor:${id}`,
+    });
+    jest
+      .spyOn(volumeDb, "recordComputeVolumeProviderSeen")
+      .mockRejectedValue(new Error("the report write was rejected"));
+    await work(id, "provision_volume").catch(() => {});
+    jest.restoreAllMocks();
+    const payloads = await queuedPayloads(id);
+    expect(
+      payloads.filter((p) => p.provider_seen_unrecorded?.state === "error"),
+    ).toHaveLength(1);
+    renameAway();
+    mockFail.createVolume = new Error("socket hang up");
+    await runQueued(id);
+    expect(await seen(id)).toMatchObject({ state: "error" });
+    await expectSettlementBlockedByTheReport(id);
+  });
+
+  it("the inventory's record fails while a reconcile is already queued: its own carrier is still written", async () => {
+    const { id, name } = await row({ state: "failed" });
+    await computeDb.enqueueComputeWork({
+      resource_kind: "volume",
+      resource_id: id,
+      action: "reconcile_volume",
+      idempotency_key: `competitor:${id}`,
+    });
+    jest
+      .spyOn(providerModule, "listProviderComputeInventory")
+      .mockResolvedValue({
+        instances: [],
+        disks: [{ provider: "hyperstack", name, region: "CANADA-1" }],
+        addresses: [],
+        disks_observed: true,
+      } as any);
+    jest
+      .spyOn(volumeDb, "recordComputeVolumeProviderSeen")
+      .mockRejectedValueOnce(new Error("the report write was rejected"));
+    await reconcileComputeProviderInventory();
+    jest.restoreAllMocks();
+    const payloads = await queuedPayloads(id);
+    expect(
+      payloads.filter((p) => p.provider_seen_unrecorded?.name === name),
+    ).toHaveLength(1);
+  });
+
+  it("a finished or failed work row still carrying an unrecorded sighting keeps settlement refused", async () => {
+    const { id, name } = await row({ state: "failed" });
+    await getPool().query(
+      `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,created_at,updated_at)
+       VALUES ($1,'volume',$2,'reconcile_volume',$3,$4,'failed',1,NOW(),NOW())`,
+      [
+        randomUUID(),
+        id,
+        `old:${id}`,
+        JSON.stringify({
+          provider_seen_unrecorded: {
+            state: "error",
+            name,
+            at: new Date().toISOString(),
+          },
+        }),
+      ],
+    );
+    const refused = await settleNeverCreatedComputeVolume({
+      volume_id: id,
+      actor_account_id: randomUUID(),
+      evidence: {
+        provider: "hyperstack",
+        region: "CANADA-1",
+        searched: name,
+        checked_at: new Date().toISOString(),
+      },
+    }).catch((err) => err);
+    expect(refused).toBeInstanceOf(SettleNeverCreatedRefused);
+    expect((await volumeDb.getComputeVolumeById(id))!.deleted_at).toBeFalsy();
+  });
+
+  it("our disk on page 1 of a list reply without its count", async () => {
+    const { id, name } = await row();
+    const ours = disk(name);
+    mockVolumeListReply = (page, data) =>
+      page === 1 ? { ...data, count: undefined } : data;
+    await work(id, "provision_volume").catch(() => {});
+    expect(await seen(id)).toMatchObject({ id: `${ours.id}` });
+    mockVolumeListReply = undefined;
+    await expectSettlementBlockedByTheReport(id);
+  });
+
+  it("our disk first on page 2, where the list's count changes (101, then 102)", async () => {
+    const { id, name } = await row();
+    for (let i = 0; i < 100; i++) disk(`${name}-other-${i}`);
+    const ours = disk(name);
+    mockVolumeListReply = (page, data) =>
+      page === 2 ? { ...data, count: 102 } : data;
+    await work(id, "provision_volume").catch(() => {});
+    expect(await seen(id)).toMatchObject({ id: `${ours.id}` });
+    mockVolumeListReply = undefined;
+    await expectSettlementBlockedByTheReport(id);
+  });
+
+  it("a sighting other work (a VM's) couldn't record: carried by work of the volume's own", async () => {
+    const { id, name } = await row({ state: "failed" });
+    const vmId = randomUUID();
+    // (the VM's work fails with an unrecorded sighting of this volume)
+    jest
+      .spyOn(computeDb, "getComputeVmById")
+      .mockRejectedValueOnce(
+        new ProviderSightingUnrecordedError(
+          "the provider reported the volume, but that couldn't be recorded yet",
+          { state: "available", name, at: new Date().toISOString() },
+          id,
+        ),
+      );
+    const workId = randomUUID();
+    await getPool().query(
+      `INSERT INTO compute_resource_work
+        (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
+       VALUES ($1,'vm',$2,'delete',$3,'{}','in_progress',1,'worker-1',NOW(),NOW(),NOW())`,
+      [workId, vmId, `delete:${vmId}`],
+    );
+    const lease = { id: workId, worker_id: "worker-1", attempt: 1 };
+    await runWithComputeWorkLease(lease, () =>
+      processComputeWorkWithLease(
+        {
+          ...lease,
+          resource_kind: "vm",
+          resource_id: vmId,
+          action: "delete",
+          idempotency_key: `delete:${vmId}`,
+          payload: {},
+        } as any,
+        "worker-1",
+      ),
+    ).catch(() => {});
+    jest.restoreAllMocks();
+    const payloads = await queuedPayloads(id);
+    expect(
+      payloads.filter((p) => p.provider_seen_unrecorded?.name === name),
+    ).toHaveLength(1);
+    renameAway();
+    await runQueued(id);
+    expect(await seen(id)).toMatchObject({ name });
+    await expectSettlementBlockedByTheReport(id);
+  });
+
+  it("the inventory listing has our disk on page 1, then page 2 times out", async () => {
+    const { id, name } = await row({ state: "failed" });
+    const ours = disk(name);
+    for (let i = 0; i < 100; i++) disk(`cocalc-vol-unrelated-${i}`);
+    mockFail.volumesPage2 = Object.assign(
+      new Error("timeout of 30000ms exceeded"),
+      { code: "ECONNABORTED" },
+    );
+    await reconcileComputeProviderInventory().catch(() => {});
+    expect(await seen(id)).toMatchObject({ id: `${ours.id}`, name });
+    delete mockFail.volumesPage2;
     await expectSettlementBlockedByTheReport(id);
   });
 

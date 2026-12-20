@@ -237,6 +237,10 @@ export async function listAllPages<T extends { id?: number }>(
     });
     const items = reply?.[field];
     const count = reply?.count;
+    // (what this page shows is reported first, before any check of the list
+    //  as a whole: a match is known even if the listing is then refused as
+    //  incomplete, which never proves absence)
+    if (Array.isArray(items)) await onPage?.(items as T[]);
     if (!Array.isArray(items) || typeof count !== "number" || count < 0) {
       throw Error(
         `Hyperstack returned an incomplete ${field} list (page ${page} without its ${Array.isArray(items) ? "count" : field}); nothing is taken from it`,
@@ -248,7 +252,6 @@ export async function listAllPages<T extends { id?: number }>(
         `Hyperstack's ${field} list changed while it was read (${total}, then ${count}); try again`,
       );
     }
-    await onPage?.(items as T[]);
     for (const item of items as T[]) {
       const id = item?.id;
       if (typeof id !== "number" || ids.has(id)) {

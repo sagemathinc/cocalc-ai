@@ -1092,6 +1092,57 @@ export async function claimComputeWork(opts: {
   }
 }
 
+/** The same work row queued again, carrying `payload`, in one statement
+ * fenced by this attempt's lease: no separate insert that could fail or be
+ * dropped as a duplicate. False when the lease no longer holds it. */
+export async function requeueComputeWorkWithPayload(opts: {
+  id: string;
+  worker_id: string;
+  attempt: number;
+  payload: Record<string, any>;
+  not_before: Date;
+  error?: string;
+}): Promise<boolean> {
+  const result = await pool().query(
+    `UPDATE compute_resource_work
+     SET state='queued', payload=$2, not_before=$3, error=$4,
+         locked_by=NULL, locked_at=NULL, attempt=attempt+1, updated_at=NOW()
+     WHERE id=$1 AND state='in_progress' AND locked_by=$5 AND attempt=$6`,
+    [
+      opts.id,
+      opts.payload,
+      opts.not_before,
+      opts.error?.slice(0, 4000) ?? null,
+      opts.worker_id,
+      opts.attempt,
+    ],
+  );
+  return result.rowCount === 1;
+}
+
+/** The action of work that only records a provider's sighting of a volume
+ * (carried in its payload; recorded first, as for any volume work). */
+export const RECORD_PROVIDER_SIGHTING_ACTION = "record_provider_sighting";
+
+/** Work carrying a provider's sighting that couldn't be recorded: always
+ * inserted (never dropped as a duplicate of other work), so the sighting is
+ * kept durably; a settlement refuses while any work row carries one. True
+ * if the row was written. */
+export async function insertProviderSightingWork(
+  volume_id: string,
+  payload: Record<string, any>,
+): Promise<boolean> {
+  const id = randomUUID();
+  const result = await pool().query(
+    `INSERT INTO compute_resource_work (
+       id, resource_kind, resource_id, action, idempotency_key, payload,
+       state, attempt, created_at, updated_at
+     ) VALUES ($1,'volume',$2,$3,$4,$5,'queued',0,NOW(),NOW())`,
+    [id, volume_id, RECORD_PROVIDER_SIGHTING_ACTION, `sighting:${id}`, payload],
+  );
+  return result.rowCount === 1;
+}
+
 export async function finishComputeWork(opts: {
   id: string;
   worker_id: string;

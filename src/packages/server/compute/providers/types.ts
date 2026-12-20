@@ -68,6 +68,14 @@ export interface ProviderInventoryRequest {
   includeVmName: (name?: string) => boolean;
   includeDiskName: (name?: string) => boolean;
   includeAddress: (opts: { name?: string; id: string }) => boolean;
+  /** told of each disk as its page of the listing arrives, before any
+   * other page or service is waited on */
+  onDiskSeen?: (disk: {
+    provider: ManagedComputeProviderId;
+    name: string;
+    id?: string;
+    status?: string;
+  }) => Promise<void>;
 }
 
 export interface ProviderInventory {
