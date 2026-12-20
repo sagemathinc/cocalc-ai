@@ -55,6 +55,7 @@ const REVENUE_CSV_COLUMNS = [
   "distinct_running_units",
   "revenue_cents",
   "amount_cents",
+  "currency",
   "source_count",
   "purchase_count",
   "fact_count",
@@ -227,16 +228,23 @@ export function revenueAnalyticsDailyExportCsv(
       ...row,
       previous_membership_class: row.previous_membership_class ?? null,
       previous_billing_interval: row.previous_billing_interval ?? null,
+      currency: "usd",
     });
   }
+  // Membership and compute revenue are USD purchases; site-license rows carry
+  // their own currency. Amounts in different currencies must not be summed.
   for (const row of payload.compute_revenue_rows) {
-    rows.push({ record_type: "compute-revenue", ...row });
+    rows.push({ record_type: "compute-revenue", ...row, currency: "usd" });
   }
   for (const row of payload.compute_usage_rows) {
     rows.push({ record_type: "compute-usage", ...row });
   }
   for (const row of payload.site_license_revenue_rows) {
-    rows.push({ record_type: "site-license-accounting", ...row });
+    rows.push({
+      record_type: "site-license-accounting",
+      ...row,
+      currency: row.currency ?? "usd",
+    });
   }
   return csvStringify(rows, {
     header: true,

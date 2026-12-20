@@ -154,6 +154,11 @@ describe("host readiness worker result persistence", () => {
             reason: "missing_pre_operation_identity",
           });
           expect(summary.progress_summary.phase).toBe("readiness-unverified");
+          // the step it was waiting in survives the failure
+          expect(summary.progress_summary.failed_during).toMatchObject({
+            phase: expect.any(String),
+            message: expect.any(String),
+          });
         }
         expect(stream.publishLroSummary).toHaveBeenCalledWith(
           expect.objectContaining({
