@@ -189,12 +189,14 @@ jest.mock("./vm-ssh-identity", () => {
   const actual = jest.requireActual("./vm-ssh-identity");
   return {
     ...actual,
-    withComputeVmControllerIdentity: async (vm: any, fn: any) => {
+    withComputeVmControllerIdentity: async (_vm: any, _fn: any) => {
       if (sshDenied) {
         sshDenied();
         throw new Error("user@1.2.3.4: Permission denied (publickey).");
       }
-      return await actual.withComputeVmControllerIdentity(vm, fn);
+      // (no real SSH in this harness: a readiness check fails at once,
+      //  never waiting on a connection to a test address)
+      throw new Error("SSH is not reachable in this test harness");
     },
   };
 });

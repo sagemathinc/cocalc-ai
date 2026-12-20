@@ -58,7 +58,13 @@ jest.mock("node:child_process", () => {
   };
 });
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({}),
+  getServerSettings: async () => ({
+    // (every managed VM provider's switch on, as on a site that uses them)
+    compute_vm_gcp_enabled: true,
+    project_hosts_nebius_enabled: true,
+    compute_vm_hyperstack_enabled: true,
+    compute_vm_runpod_enabled: true,
+  }),
 }));
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
