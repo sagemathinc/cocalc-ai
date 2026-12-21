@@ -62,7 +62,7 @@ function DetailLabel({ detail }: { detail: MembershipTierDetail }) {
 }
 
 export function MembershipTierDetails({
-  includedAi = true,
+  includedAi = false,
   showNotice = true,
   tier,
 }: {
@@ -148,7 +148,7 @@ function detailValue(
 
 export function MembershipTierComparison({
   currentTierId,
-  includedAi = true,
+  includedAi = false,
   showNotice = true,
   showTitle = true,
   tiers,
