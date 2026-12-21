@@ -159,6 +159,7 @@ import {
 import {
   enqueueScheduledComputeStops,
   scheduledStopLockKey,
+  START_AWAITING_READY,
 } from "./scheduled-stop";
 import {
   closeDedicatedHostPurchaseSessionForAccount,
@@ -2202,8 +2203,9 @@ async function reconcileVmSshAccess(vm: ComputeVmRow): Promise<void> {
 }
 
 /** A ready VM's metadata: the observed runtime, no generation in progress,
- * no provision failures (its next failures count from zero), and no
- * readiness-loss alert (a later loss alerts again). */
+ * no start awaiting readiness, no provision failures (its next failures
+ * count from zero), and no readiness-loss alert (a later loss alerts
+ * again). */
 export function readyVmMetadata(
   metadata: ComputeVmRow["metadata"] | undefined,
   runtime: ObservedRuntime,
@@ -2211,6 +2213,7 @@ export function readyVmMetadata(
   const {
     provision_failures: _cleared,
     readiness_lost_alerted_generation: _alerted,
+    [START_AWAITING_READY]: _started,
     ...rest
   } = metadata ?? {};
   return {
@@ -2356,13 +2359,19 @@ async function provision(
   return await countProvisionFailures(vm, () => provisionOnce(vm, opts));
 }
 
-// The current generation is being brought up: the VM never became ready, or
-// a new generation (a replacement instance) is being provisioned. A session
-// that was ready and then lost its readiness is not.
+// The current generation is being brought up: the VM never became ready, a
+// new generation (a replacement instance) is being provisioned, or an
+// owner's new start has not become ready yet (START_AWAITING_READY, set by
+// the start's own write and cleared when ready). A session that was ready in
+// this start and then lost its readiness is not.
 export function bringingUpCurrentGeneration(
   vm: Pick<ComputeVmRow, "ready_at" | "metadata">,
 ): boolean {
-  return !vm.ready_at || vm.metadata?.provider_generation_provisioning === true;
+  return (
+    !vm.ready_at ||
+    vm.metadata?.provider_generation_provisioning === true ||
+    vm.metadata?.[START_AWAITING_READY] === true
+  );
 }
 
 async function countProvisionFailures<T>(
@@ -2926,6 +2935,8 @@ async function start(vm: ComputeVmRow) {
         `provider VM did not enter a running state after start (status=${observed.status})`,
       );
     }
+    // the instance runs again: billed as running from now, ready or not
+    await reconcileVmBilling(vm, "running");
     if (vm.home_volume_id) {
       const volume = await getComputeVolumeById(vm.home_volume_id);
       if (!volume) throw new Error("attached compute volume is unavailable");

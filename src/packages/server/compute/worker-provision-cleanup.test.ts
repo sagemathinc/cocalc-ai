@@ -28,6 +28,8 @@ let createdIp = "1.2.3.4";
 // id unlike the name; "unreported": assigned, but the create does not return it
 let instanceIds: "name" | "assigned" | "unreported" = "name";
 let providerStopError: Error | undefined;
+// the readiness check over SSH succeeds (else it never does)
+let readinessOk = false;
 // the next call that bills the VM as stopped fails with this
 let stoppedBillingError: Error | undefined;
 let inspectError: Error | undefined;
@@ -142,7 +144,7 @@ jest.mock("./vm-ssh-identity", () => ({
   ...jest.requireActual("./vm-ssh-identity"),
   // the readiness check over SSH never succeeds
   withComputeVmControllerIdentity: async () => {
-    throw new Error(READINESS_ERROR);
+    if (!readinessOk) throw new Error(READINESS_ERROR);
   },
   deleteComputeVmSshIdentity: async () => undefined,
 }));
@@ -238,6 +240,16 @@ jest.mock("./provider", () => {
       }
     },
     detachNebiusComputeVmForIntentionalStop: async () => undefined,
+    // a start of the stopped instance
+    nebiusComputeInstanceReplacementReason: async () => undefined,
+    setProviderComputeMachineType: async () => undefined,
+    ensureProviderComputePublicAddressAttached: async () => undefined,
+    ensureProviderComputeSshAccess: async () => undefined,
+    startProviderComputeVm: async (vm: ComputeVmRow) => {
+      log.push("provider:start");
+      const instance = instanceOf(vm);
+      if (instance) instance.status = "running";
+    },
     deleteProviderComputeVm: async (vm: ComputeVmRow) => {
       deletedProviderVms.push(vm.id);
       instances = instances.filter((i) => i !== instanceOf(vm));
@@ -353,6 +365,7 @@ beforeEach(() => {
   createdIp = "1.2.3.4";
   instanceIds = "name";
   providerStopError = undefined;
+  readinessOk = false;
   stoppedBillingError = undefined;
   inspectError = undefined;
   beforeNextConditionalUpdate = undefined;
@@ -943,4 +956,87 @@ describe("a give-up whose stopped billing fails", () => {
       ).toHaveLength(1);
     },
   );
+});
+
+describe("an owner's restart of a VM that was ready", () => {
+  // a GCP VM that was ready, then stopped: its instance is kept, stopped
+  function stoppedAfterReady() {
+    vmRow = vm("gcp", {
+      state: "stopped",
+      desired_state: "stopped",
+      ready_at: new Date(T0 - 3_600_000),
+      billing_state: "stopped",
+      stop_generation: 2,
+      metadata: { provider_generation_provisioning: false, runtime: {} },
+    });
+    instances = [
+      {
+        id: "box-instance",
+        name: "box-instance",
+        status: "stopped",
+        ip: "1.2.3.4",
+      },
+    ];
+  }
+  // the start request's own write (requestScheduledVmState)
+  const ownerRestarts = () => {
+    const { provision_failures: _reset, ...metadata } = vmRow.metadata;
+    vmRow = {
+      ...vmRow,
+      desired_state: "running",
+      state: "starting",
+      error: null,
+      stop_generation: vmRow.stop_generation + 1,
+      metadata: { ...metadata, start_awaiting_ready: true },
+    };
+  };
+
+  it("that never comes up gives up after the limit, stopping the instance first", async () => {
+    stoppedAfterReady();
+    ownerRestarts();
+    await expect(work("start", spaced(0), "start-1")).rejects.toThrow(
+      READINESS_ERROR,
+    );
+    // the instance runs again, and is billed as running
+    expect(log).toContain("provider:start");
+    expect(vmRow.billing_state).toBe("running");
+    for (let i = 1; i <= 2; i += 1) {
+      await expect(work("reconcile", spaced(i))).rejects.toThrow(
+        READINESS_ERROR,
+      );
+      expect(vmRow.metadata.provision_failures.count).toBe(i);
+    }
+    // a replay of the same start work neither resets nor adds
+    await expect(work("start", spaced(3), "start-1")).rejects.toThrow(
+      READINESS_ERROR,
+    );
+    expect(vmRow.metadata.provision_failures.count).toBe(2);
+    await work("reconcile", spaced(4));
+    expectProviderFirstStop({ stopKeepsInstance: true });
+    expect(alerts).toEqual([]);
+  });
+
+  it("that comes up is billed as running; losing readiness later in the same start only alerts", async () => {
+    stoppedAfterReady();
+    ownerRestarts();
+    readinessOk = true;
+    await work("start", spaced(0), "start-1");
+    expect(vmRow).toMatchObject({ state: "ready", billing_state: "running" });
+    expect(vmRow.metadata.start_awaiting_ready).toBeUndefined();
+    // later, its private address changes and its readiness check fails
+    readinessOk = false;
+    instances[0].privateIp = "10.0.0.9";
+    for (let i = 1; i <= PROVISION_FAILURE_LIMIT; i += 1) {
+      await expect(work("reconcile", spaced(i))).rejects.toThrow(
+        READINESS_ERROR,
+      );
+    }
+    expect(vmRow).toMatchObject({
+      desired_state: "running",
+      billing_state: "running",
+    });
+    expect(vmRow.metadata.provision_failures).toBeUndefined();
+    expect(providerStops()).toBe(0);
+    expect(alerts).toHaveLength(1);
+  });
 });
