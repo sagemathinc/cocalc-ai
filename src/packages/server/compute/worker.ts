@@ -2478,19 +2478,45 @@ async function countProvisionFailures<T>(
 // provision failure.
 const TRANSIENT_LOCK_SQLSTATES = new Set(["40P01", "40001"]);
 
+function isTransientLockConflict(err: unknown): boolean {
+  return TRANSIENT_LOCK_SQLSTATES.has(`${(err as any)?.code ?? ""}`);
+}
+
+function retryableLockConflict(err: unknown): unknown {
+  return isTransientLockConflict(err)
+    ? new RetryableComputeWorkError(
+        `managed compute VM update conflicted with another transaction: ${err}`,
+        new Date(Date.now() + 2_000),
+      )
+    : err;
+}
+
 async function updateVmIf(
   ...args: Parameters<typeof updateComputeVmIf>
 ): ReturnType<typeof updateComputeVmIf> {
   try {
     return await updateComputeVmIf(...args);
   } catch (err) {
-    if (TRANSIENT_LOCK_SQLSTATES.has(`${(err as any)?.code ?? ""}`)) {
-      throw new RetryableComputeWorkError(
-        `managed compute VM update conflicted with another transaction: ${err}`,
-        new Date(Date.now() + 2_000),
-      );
+    throw retryableLockConflict(err);
+  }
+}
+
+// updateVmIf, with a lock conflict retried in place a few times (a conflict
+// aborts the transaction without writing): for a write of a value that a
+// later retry of the whole work could not capture again, such as the time
+// the provider confirmed a stop.
+const LOCK_CONFLICT_RETRIES = 3;
+async function updateVmIfRetryingLockConflicts(
+  ...args: Parameters<typeof updateComputeVmIf>
+): ReturnType<typeof updateComputeVmIf> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await updateComputeVmIf(...args);
+    } catch (err) {
+      if (!isTransientLockConflict(err) || attempt >= LOCK_CONFLICT_RETRIES) {
+        throw retryableLockConflict(err);
+      }
     }
-    throw err;
   }
 }
 
@@ -2605,18 +2631,21 @@ async function recordGiveUpStopBoundary(
   stillCurrent: (row: ComputeVmRow) => boolean,
   confirmedAt: Date,
 ): Promise<Date> {
-  const { vm: row } = await updateVmIf(vm.id, stillCurrent, (row) =>
-    row.metadata?.provision_failures?.stopped_at
-      ? {}
-      : {
-          metadata: {
-            ...(row.metadata ?? {}),
-            provision_failures: {
-              ...row.metadata!.provision_failures,
-              stopped_at: confirmedAt.toISOString(),
+  const { vm: row } = await updateVmIfRetryingLockConflicts(
+    vm.id,
+    stillCurrent,
+    (row) =>
+      row.metadata?.provision_failures?.stopped_at
+        ? {}
+        : {
+            metadata: {
+              ...(row.metadata ?? {}),
+              provision_failures: {
+                ...row.metadata!.provision_failures,
+                stopped_at: confirmedAt.toISOString(),
+              },
             },
           },
-        },
   );
   const recorded = row?.metadata?.provision_failures?.stopped_at;
   return recorded ? new Date(recorded) : confirmedAt;
@@ -2656,9 +2685,11 @@ async function finishStopAfterProvisionFailures(
 ) {
   const stillCurrent = giveUpStillCurrent(vm.instance_generation);
   let instanceMayExist = true;
+  let alreadyStopped = false;
   try {
-    instanceMayExist =
-      (await inspectProviderComputeVm(vm)).status !== "missing";
+    const { status } = await inspectProviderComputeVm(vm);
+    instanceMayExist = status !== "missing";
+    alreadyStopped = status === "stopped";
   } catch (err) {
     logger.warn("managed compute VM inspection failed; stopping it anyway", {
       vm: vm.id.slice(0, 8),
@@ -2684,8 +2715,14 @@ async function finishStopAfterProvisionFailures(
   if (instanceMayExist) {
     // (stopCurrentVm itself follows an intent that changes during the stop)
     await stopCurrentVm(current, error, {
+      // (an instance an earlier try already stopped, whose stop time was
+      // never recorded: from when this give-up began, never from now)
       stopBoundary: (confirmedAt) =>
-        recordGiveUpStopBoundary(current, stillCurrent, confirmedAt),
+        recordGiveUpStopBoundary(
+          current,
+          stillCurrent,
+          alreadyStopped ? new Date(failedAt) : confirmedAt,
+        ),
     });
     const claim = await updateVmIf(vm.id, stillCurrent, () => ({}));
     if (!claim.applied) return;
@@ -2698,10 +2735,12 @@ async function finishStopAfterProvisionFailures(
   } else {
     // no instance (e.g. every create failed, or an earlier try of this
     // give-up stopped one that its provider deleted): nothing to stop
+    // (when an earlier try stopped an instance that its provider then
+    // deleted, without recording when: from when this give-up began)
     const stoppedAt = await recordGiveUpStopBoundary(
       current,
       stillCurrent,
-      new Date(),
+      new Date(failedAt),
     );
     const claim = await updateVmIf(vm.id, stillCurrent, () => ({
       state: "stopped",

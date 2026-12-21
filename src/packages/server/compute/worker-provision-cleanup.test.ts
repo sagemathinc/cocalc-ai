@@ -55,7 +55,8 @@ let onGiveUpRecheck: (() => void) | undefined;
 let onProviderStop: (() => void) | undefined;
 // the next conditional VM update that would change this metadata key fails
 // with this SQLSTATE
-let lockConflict: { code: string; writing: string } | undefined;
+// (`times` conflicts in a row, one by default)
+let lockConflict: { code: string; writing: string; times?: number } | undefined;
 
 const READINESS_ERROR = "SSH readiness timed out: connection refused";
 const STOP_ERROR = "provider stop unavailable";
@@ -124,7 +125,8 @@ jest.mock("./db", () => ({
     const patch = updates(vmRow);
     if (lockConflict && changes(patch, lockConflict.writing)) {
       const { code } = lockConflict;
-      lockConflict = undefined;
+      lockConflict.times = (lockConflict.times ?? 1) - 1;
+      if (lockConflict.times <= 0) lockConflict = undefined;
       throw Object.assign(new Error(`lock conflict ${code}`), { code });
     }
     return { vm: writeVm(patch), applied: true };
@@ -1166,4 +1168,37 @@ it("a stop and new start during a readiness check: the old check does not mark t
   expect(vmRow.state).not.toBe("ready");
   expect(vmRow.ready_at).toBeUndefined();
   expect(vmRow.metadata.start_awaiting_ready).toBe(true);
+});
+
+describe("a lock conflict on recording when the give-up's stop took effect", () => {
+  const HOUR = 3_600_000;
+  // the failure is counted at spaced(2); the provider stops 30 s later
+  // (when the write commits, the stopped billing fails once instead, so
+  // that it too is retried an hour later)
+  async function giveUpWithConflicts(times: number) {
+    vmRow = vm("gcp");
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    onProviderStop = () => {
+      onProviderStop = undefined;
+      jest.setSystemTime(spaced(2) + 30_000);
+      lockConflict = { code: "40001", writing: "provision_failures", times };
+    };
+    if (times < 3) stoppedBillingError = new Error("purchases unavailable");
+    await expect(work("reconcile", spaced(2))).rejects.toThrow();
+    await work("reconcile", spaced(2) + HOUR);
+    return billingCalls.filter((c) => c.billing_state === "stopped");
+  }
+
+  it("is retried in place with the same time: billed stopped from the stop", async () => {
+    expect(await giveUpWithConflicts(1)).toEqual([
+      { billing_state: "stopped", started_at: new Date(spaced(2) + 30_000) },
+    ]);
+  });
+
+  it("if it never commits, a later retry bills from when the give-up began, never from its own time", async () => {
+    expect(await giveUpWithConflicts(3)).toEqual([
+      { billing_state: "stopped", started_at: new Date(spaced(2)) },
+    ]);
+  });
 });
