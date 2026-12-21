@@ -6,7 +6,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-import { AIUsageWarning } from "./ai-usage-warning";
+import { AIUsageWarning, aiUsageWarningText } from "./ai-usage-warning";
 
 let mockStatus: any;
 
@@ -57,7 +57,7 @@ describe("AIUsageWarning pill", () => {
     const dialog = await screen.findByRole("dialog");
     expect(dialog.textContent).toContain("AI usage nearing limit");
     expect(dialog.textContent).toContain(
-      "Higher CoCalc memberships include more AI usage.",
+      "connect your own ChatGPT plan or OpenAI API key",
     );
     expect(dialog.textContent).not.toContain("do not currently include");
 
@@ -97,5 +97,18 @@ describe("AIUsageWarning pill", () => {
     const warningStyle = warning.firstElementChild?.getAttribute("style") ?? "";
     expect(warningStyle).toContain("background: var(--cocalc-ui-warningBg)");
     expect(warningStyle).toContain("color: var(--cocalc-ui-warning)");
+  });
+});
+
+describe("the AI usage warning's explanation follows site-funded Codex", () => {
+  it("ON: explains included AI usage", () => {
+    expect(aiUsageWarningText(true)).toMatch(/^Included AI usage is limited/);
+  });
+
+  it("OFF: scopes the limits to CoCalc-paid AI, not included AI", () => {
+    const text = aiUsageWarningText(false);
+    expect(text).not.toMatch(/Included AI usage/);
+    expect(text).toMatch(/apply only to AI usage that CoCalc pays for/);
+    expect(text).toMatch(/Codex and Claude Code use your own subscription/);
   });
 });

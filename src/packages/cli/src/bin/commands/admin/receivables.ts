@@ -34,6 +34,7 @@ import type {
 import {
   COMMERCIAL_COLLECTION_STATES,
   COMMERCIAL_ORDER_DOCUMENT_MAX_BYTES,
+  COMMERCIAL_CURRENCIES,
   COMMERCIAL_FULFILLMENT_STATES,
   COMMERCIAL_NEXT_ACTIONS,
   COMMERCIAL_PAYMENT_METHODS,
@@ -221,8 +222,8 @@ function requirePositiveMoney(value: string | undefined, name: string): string {
   return amount;
 }
 
-function parseCurrency(value: string | undefined): string {
-  const currency = `${value ?? "usd"}`.trim().toLowerCase();
+function parseCurrency(value: string): string {
+  const currency = `${value}`.trim().toLowerCase();
   if (!/^[a-z]{3}$/.test(currency)) {
     throw new Error("--currency must be a three-letter ISO currency code");
   }
@@ -271,6 +272,27 @@ function updateFields(body: JsonObject): JsonObject {
         ...(body.contacts !== undefined ? { contacts: body.contacts } : {}),
       }
     : { changes: body };
+}
+
+// A currency change must be explicit: older clients resend the whole order
+// (including a hardcoded "usd"), so the server rejects any currency change
+// that is not confirmed. Only --change-currency confirms it.
+function withCurrencyChange(
+  order: CommercialOrder,
+  fields: JsonObject,
+  confirmed: boolean | undefined,
+): JsonObject {
+  const changes = (fields.changes ?? {}) as JsonObject;
+  if (changes.currency == null) return fields;
+  const currency = parseCurrency(`${changes.currency}`);
+  const result = { ...fields, changes: { ...changes, currency } };
+  if (currency === order.currency) return result;
+  if (!confirmed) {
+    throw new Error(
+      `changing the order currency from ${order.currency.toUpperCase()} to ${currency.toUpperCase()} requires --change-currency`,
+    );
+  }
+  return { ...result, currency_change_confirmed: true };
 }
 
 function normalizeHttpsUrl(
@@ -541,8 +563,18 @@ function registerReadCommands(
       "--next-action-due-before <iso>",
       "orders whose explicit next action is due before this time",
     )
-    .option("--min-amount <amount>", "minimum agreed total")
-    .option("--max-amount <amount>", "maximum agreed total")
+    .option(
+      "--currency <code>",
+      `only orders in this currency (${COMMERCIAL_CURRENCIES.join(", ")})`,
+    )
+    .option(
+      "--min-amount <amount>",
+      "minimum agreed total, in each order's own currency (no conversion; combine with --currency)",
+    )
+    .option(
+      "--max-amount <amount>",
+      "maximum agreed total, in each order's own currency (no conversion; combine with --currency)",
+    )
     .option("--search <text>", "free-text order search")
     .option("--cursor <cursor>", "pagination cursor")
     .option("--limit <n>", "maximum rows (1-500)", "100")
@@ -592,6 +624,9 @@ function registerReadCommands(
             opts.nextActionDueBefore,
             "--next-action-due-before",
           ),
+          ...(opts.currency != null
+            ? { currency: parseCurrency(opts.currency) }
+            : {}),
           min_amount: parseMoney(opts.minAmount, "--min-amount"),
           max_amount: parseMoney(opts.maxAmount, "--max-amount"),
           search: `${opts.search ?? ""}`.trim() || undefined,
@@ -689,12 +724,17 @@ function registerOrderMutationCommands(
     receivables
       .command("update <order>")
       .description("preview or update commercial order terms")
-      .requiredOption("--file <path>", "changes JSON file"),
+      .requiredOption("--file <path>", "changes JSON file")
+      .option(
+        "--change-currency",
+        "confirm that changes.currency intentionally changes the order currency",
+        false,
+      ),
     "update the commercial order",
   ).action(
     async (
       orderRef: string,
-      opts: MutationOptions & { file: string },
+      opts: MutationOptions & { file: string; changeCurrency?: boolean },
       command: Command,
     ) => {
       await deps.withContext(
@@ -706,7 +746,11 @@ function registerOrderMutationCommands(
             reason: requireReason(opts.reason),
           });
           const body = requireObject(await readJsonFile(opts.file), "--file");
-          const fields = updateFields(body);
+          const fields = withCurrencyChange(
+            order,
+            updateFields(body),
+            opts.changeCurrency,
+          );
           const request = {
             id: order.id,
             ...commonMutationRequest("update", order, opts, fields),
@@ -726,12 +770,17 @@ function registerOrderMutationCommands(
       .description(
         "preview or explicitly revise approved commercial order terms",
       )
-      .requiredOption("--file <path>", "revised terms JSON file"),
+      .requiredOption("--file <path>", "revised terms JSON file")
+      .option(
+        "--change-currency",
+        "confirm that changes.currency intentionally changes the order currency",
+        false,
+      ),
     "revise the approved commercial order terms and reset approval",
   ).action(
     async (
       orderRef: string,
-      opts: MutationOptions & { file: string },
+      opts: MutationOptions & { file: string; changeCurrency?: boolean },
       command: Command,
     ) => {
       await deps.withContext(
@@ -746,7 +795,16 @@ function registerOrderMutationCommands(
           const body = requireObject(await readJsonFile(opts.file), "--file");
           const request = {
             id: order.id,
-            ...commonMutationRequest("revise", order, opts, updateFields(body)),
+            ...commonMutationRequest(
+              "revise",
+              order,
+              opts,
+              withCurrencyChange(
+                order,
+                updateFields(body),
+                opts.changeCurrency,
+              ),
+            ),
           } as unknown as CommercialOrderRevisionRequest;
           if (!opts.commit) {
             return preview("revise", order, request as unknown as JsonObject, {
@@ -1822,7 +1880,10 @@ function registerPaymentCommands(
         `payment method: ${COMMERCIAL_PAYMENT_METHODS.join(", ")}`,
       )
       .requiredOption("--reference <text>", "non-sensitive evidence reference")
-      .option("--currency <code>", "three-letter currency code", "usd")
+      .option(
+        "--currency <code>",
+        "three-letter currency code; defaults to the order's currency and must match it",
+      )
       .option("--received-at <iso>", "payment receipt time")
       .option("--invoice-id <uuid>", "specific internal commercial invoice id"),
     "record the manual payment",
@@ -1842,7 +1903,7 @@ function registerPaymentCommands(
               ? { commercial_invoice_id: `${opts.invoiceId}`.trim() }
               : {}),
             amount: requirePositiveMoney(opts.amount, "--amount"),
-            currency: parseCurrency(opts.currency),
+            currency: parseCurrency(opts.currency ?? order.currency),
             method: parsePaymentMethod(opts.method),
             evidence_reference: `${opts.reference ?? ""}`.trim(),
             ...(opts.receivedAt

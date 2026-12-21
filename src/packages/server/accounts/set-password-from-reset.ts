@@ -25,8 +25,10 @@ export default async function setPasswordFromReset({
     account_id,
     action: "redeem password reset",
     fn: async (db) => {
+      // The home-bay row is authoritative: refuse here too if the account is
+      // banned (a concurrent ban, or a directory flag that lags behind).
       const result = await db.query(
-        "UPDATE accounts SET password_hash=$1 WHERE account_id=$2 AND lower(email_address)=$3",
+        "UPDATE accounts SET password_hash=$1 WHERE account_id=$2 AND lower(email_address)=$3 AND banned IS NOT TRUE",
         [password_hash, account_id, expectedEmail],
       );
       if (result.rowCount !== 1) {

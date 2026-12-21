@@ -1,4 +1,3 @@
-import { liveVoice as liveVoiceLocal } from "@cocalc/server/ai/live-voice";
 /*
  *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
  *  License: MS-RSL – see LICENSE.md for details
@@ -27,6 +26,10 @@ import { createInterBayPersonalLibraryHandler } from "@cocalc/conat/inter-bay/pe
 import { personalLibraryHomeControl } from "@cocalc/server/artifacts/personal-library-api";
 import { createInterBayUsernamesHandler } from "@cocalc/conat/inter-bay/usernames";
 import { usernameSeedControl } from "@cocalc/server/accounts/usernames";
+import { createInterBayReleaseApprovalsHandler } from "@cocalc/conat/inter-bay/release-approvals";
+import { releaseApprovalSeedControl } from "@cocalc/server/release-approvals/index";
+import { createInterBayReleasesHandler } from "@cocalc/conat/inter-bay/releases";
+import { releaseSeedControl } from "@cocalc/server/releases/index";
 import { createInterBayPersonalUrlAliasesHandler } from "@cocalc/conat/inter-bay/personal-url-aliases";
 import { personalUrlAliasHomeControl } from "@cocalc/server/personal-url-aliases";
 import { createAgentRpcControlHandler } from "@cocalc/conat/inter-bay/agent-rpc";
@@ -734,6 +737,18 @@ export async function initInterBayServices(): Promise<void> {
         bayId: getConfiguredBayId(),
         parallel: true,
         impl: usernameSeedControl,
+      }),
+      createInterBayReleaseApprovalsHandler({
+        client: getInterBayFabricServiceClient(),
+        bayId: getConfiguredBayId(),
+        parallel: true,
+        impl: releaseApprovalSeedControl,
+      }),
+      createInterBayReleasesHandler({
+        client: getInterBayFabricServiceClient(),
+        bayId: getConfiguredBayId(),
+        parallel: true,
+        impl: releaseSeedControl,
       }),
       createInterBayPersonalUrlAliasesHandler({
         client: getInterBayFabricServiceClient(),
@@ -1454,7 +1469,6 @@ async function startAccountLocalService(): Promise<void> {
         project_id,
         challenge_id,
       }),
-    liveVoice: async (opts) => await liveVoiceLocal(opts),
     getChatSpeechCapabilities: async (opts) =>
       await getChatSpeechCapabilitiesLocal(opts),
     transcribeChatAudio: async (opts) => await transcribeChatAudioLocal(opts),

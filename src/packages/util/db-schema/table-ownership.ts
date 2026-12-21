@@ -118,6 +118,20 @@ export const TABLE_OWNERSHIP = {
     notes:
       "Global username reservations, current names, redirects, and transactional release audits. All operations route to the seed; account rehome must not move or delete this state.",
   }),
+  ...entries(["release_approvals", "release_approval_events"], {
+    ownership: "seed-global",
+    authority: "seed",
+    portability: "stable",
+    notes:
+      "Site-wide release approvals and their transactional audit. Created under admin fresh auth and consumed at most once, all on the seed, so no bay can use an approval separately; account rehome must not move this state.",
+  }),
+  ...entries(["release_records", "release_events"], {
+    ownership: "seed-global",
+    authority: "seed",
+    portability: "stable",
+    notes:
+      "Site-wide release records (each release's immutable resolved plan) and their append-only event timeline, all on the seed with the release approvals they reference; account rehome must not move this state.",
+  }),
   ...entries(["compute_funding_exposure_policy"], {
     ownership: "stable-bay",
     authority: "bay_id",
@@ -172,6 +186,7 @@ export const TABLE_OWNERSHIP = {
       "account_second_factor_recovery_codes",
       "account_second_factors",
       "admin_membership_package_intents",
+      "api_key_directory_cleanups",
       "api_keys",
       "membership_grants",
       "membership_package_assignments",
@@ -464,7 +479,8 @@ export const TABLE_OWNERSHIP = {
     authority: "account_id",
     portability: "unsupported",
     secondary_reference_fields: {
-      project_id: "Agent locator for usage telemetry, not project placement authority.",
+      project_id:
+        "Agent locator for usage telemetry, not project placement authority.",
       host_id: "Reporting host, informational.",
     },
     notes:
@@ -1032,6 +1048,7 @@ export const TABLE_OWNERSHIP = {
       "compute_vms",
       "compute_vm_project_access",
       "compute_vm_instances",
+      "compute_vm_ssh_identities",
       "compute_volumes",
     ],
     {
@@ -1045,7 +1062,7 @@ export const TABLE_OWNERSHIP = {
           "Revocable project access controls discovery and SSH data-plane access, but not authority.",
       },
       notes:
-        "Managed resources remain at their owning bay across account rehome. Instance records inherit authority from their VM. Owner API calls route to this bay; funding is checked separately at the payer home. Revocable project access confers neither lifecycle nor billing authority.",
+        "Managed resources remain at their owning bay across account rehome. Instance records and per-VM SSH identities inherit authority from their VM. Owner API calls route to this bay; funding is checked separately at the payer home. Revocable project access confers neither lifecycle nor billing authority.",
     },
   ),
 
@@ -1136,19 +1153,19 @@ export const AD_HOC_POSTGRES_TABLE_OWNERSHIP = {
     secondary_reference_fields: {
       project_id: "Project context for the call, not lifecycle ownership.",
     },
-    source: "server live-voice session schema bootstrap",
+    source: "legacy: created by the removed live-voice feature",
     migrate_to_schema: true,
     notes:
-      "Account-home provider lifecycle state. Unconfirmed sessions and their funding holds must remain durable for closure retries; account rehome needs explicit active-session handling.",
+      "Legacy. Live voice was removed in December 2026; no code reads or writes this table, and its existing rows are kept. Account-home provider lifecycle state while the feature existed.",
   }),
   ...adHocEntries(["live_voice_start_limits"], {
     ownership: "stable-bay",
     authority: "local",
     portability: "stable",
-    source: "server live-voice admission schema bootstrap",
+    source: "legacy: created by the removed live-voice feature",
     migrate_to_schema: true,
     notes:
-      "Per-bay rolling admission and provider-failure counters. Account and credential identifiers are rate-limit scopes; rows expire after the admission window.",
+      "Legacy. Live voice was removed in December 2026; no code reads or writes this table, and its existing rows are kept. Per-bay rolling admission and provider-failure counters while the feature existed.",
   }),
   ...adHocEntries(["notification_course_credit_states"], {
     ownership: "account-home",

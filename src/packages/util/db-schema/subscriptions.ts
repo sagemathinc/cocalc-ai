@@ -61,6 +61,7 @@ export interface Subscription {
   resumed_at?: Date;
   metadata: Metadata;
   renewal_email?: Date;
+  renewal_reminder_retry_at?: Date;
   notes?: string;
   cost_per_hour?: MoneyValue;
   payment?: SubscriptionPayment;
@@ -131,6 +132,10 @@ Table({
     renewal_email: {
       type: "timestamp",
       desc: "Timestamp when we last sent a reminder that this subscription will renew soon.",
+    },
+    renewal_reminder_retry_at: {
+      type: "timestamp",
+      desc: "After a failed renewal reminder: don't try again before this time (backoff).",
     },
     notes: NOTES, // for admins to make notes about this subscription
     payment: {

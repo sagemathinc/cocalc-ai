@@ -70,7 +70,7 @@ of each row describes that capability, not Claude Code as a whole.
 | [Preview/edit a generated prompt before submission](/docs/ai/editor-agent) | Supported | Unverified | Agent Prompt appears only for workflows that prepare one; it is not the complete runtime instruction set. |
 | [Answer structured blocking questions](/docs/ai/codex-goals) | Supported | Limited | ACP supports a bounded subset of form questions when the adapter requests it; not all provider question tools map to it. |
 | [Answer asynchronous questions while work continues](/docs/ai/codex-goals) | Supported | Not supported | Codex's durable question cards guide active work or resume the conversation after its turn finishes. Claude Code in the project does not have this tool. |
-| [Dictate or use voice controls](/docs/ai/codex-chat) | Conditional | Unverified | Depends on the site's voice service, browser permission, and UI mode; a microphone icon is not evidence of provider feature parity. |
+| [Dictate a message](/docs/ai/codex-chat) | Conditional | Unverified | Depends on the site's speech service, browser permission, and UI mode; a microphone icon is not evidence of provider feature parity. |
 
 ## Project work and tools
 

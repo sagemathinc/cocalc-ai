@@ -20,8 +20,6 @@ import { usePalette } from "../../../ui/palette";
 import NetInfo from "@react-native-community/netinfo";
 import { posix } from "path-browserify";
 import { Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
-import { useLiveVoice } from "../../../live/use-live";
-import { LiveVoiceControls } from "../../../live/controls";
 import { useSpeech } from "../../../speech/use-speech";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import {
@@ -572,10 +570,8 @@ export default function ChatScreen() {
     const before = draftRef.current.text;
     changeDraft(`${before}${before && !/\s$/.test(before) ? " " : ""}${text}`);
   });
-  const live = useLiveVoice(profileId, projectId, threadId, client, snapshot);
-  const [voiceOptionsOpen, setVoiceOptionsOpen] = useState(false);
   const [recordingElapsedSeconds, setRecordingElapsedSeconds] = useState(0);
-  const speechBusy = speech.state.phase !== "idle" || live.phase !== "idle";
+  const speechBusy = speech.state.phase !== "idle";
 
   useEffect(() => {
     if (speech.state.phase !== "recording" || !speech.state.startedAt) {
@@ -967,20 +963,6 @@ export default function ChatScreen() {
           )}
         />
         <View style={styles.composer}>
-          <LiveVoiceControls
-            live={live}
-            profileId={profileId}
-            open={voiceOptionsOpen}
-            onClose={() => setVoiceOptionsOpen(false)}
-            onDictate={() => void speech.controller.start()}
-            dictationBusy={speech.state.phase !== "idle"}
-            disabled={
-              speech.state.phase !== "idle" ||
-              submitting ||
-              attaching ||
-              snapshot.connection !== "connected"
-            }
-          />
           {speech.state.error ? (
             <Text accessibilityRole="alert" style={styles.errorText}>
               {speech.state.error}
@@ -1071,59 +1053,51 @@ export default function ChatScreen() {
               {attachmentError}
             </Text>
           ) : null}
-          {live.phase === "idle" ? (
-            <TextInput
-              accessibilityLabel={`Message ${agent}`}
-              editable={draftLoaded && !submitting && !attaching}
-              multiline
-              onChangeText={changeDraft}
-              placeholder={`Message ${agent}`}
-              placeholderTextColor={colors.muted}
-              style={styles.input}
-              value={draft.text}
-            />
-          ) : null}
+          <TextInput
+            accessibilityLabel={`Message ${agent}`}
+            editable={draftLoaded && !submitting && !attaching}
+            multiline
+            onChangeText={changeDraft}
+            placeholder={`Message ${agent}`}
+            placeholderTextColor={colors.muted}
+            style={styles.input}
+            value={draft.text}
+          />
           <View style={styles.actions}>
-            {live.phase === "idle" ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Attach photo or file"
-                accessibilityState={{
-                  disabled:
-                    !draftLoaded ||
-                    submitting ||
-                    attaching ||
-                    isPreviewProfile(profileId),
-                }}
-                disabled={
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Attach photo or file"
+              accessibilityState={{
+                disabled:
                   !draftLoaded ||
                   submitting ||
                   attaching ||
-                  isPreviewProfile(profileId)
-                }
-                onPress={() => setAttachmentMenuOpen(true)}
-                style={styles.messageAction}
-              >
-                <Text style={styles.link}>Attach</Text>
-              </Pressable>
-            ) : null}
-            {live.phase === "idle" ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Voice options"
-                accessibilityState={{
-                  expanded: voiceOptionsOpen,
-                  disabled:
-                    speechBusy || !draftLoaded || submitting || attaching,
-                }}
-                disabled={speechBusy || !draftLoaded || submitting || attaching}
-                onPress={() => setVoiceOptionsOpen((open) => !open)}
-                style={styles.messageAction}
-              >
-                <Text style={styles.link}>Voice</Text>
-              </Pressable>
-            ) : null}
-            {running && live.phase === "idle" ? (
+                  isPreviewProfile(profileId),
+              }}
+              disabled={
+                !draftLoaded ||
+                submitting ||
+                attaching ||
+                isPreviewProfile(profileId)
+              }
+              onPress={() => setAttachmentMenuOpen(true)}
+              style={styles.messageAction}
+            >
+              <Text style={styles.link}>Attach</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Dictate message"
+              accessibilityState={{
+                disabled: speechBusy || !draftLoaded || submitting || attaching,
+              }}
+              disabled={speechBusy || !draftLoaded || submitting || attaching}
+              onPress={() => void speech.controller.start()}
+              style={styles.messageAction}
+            >
+              <Text style={styles.link}>Dictate</Text>
+            </Pressable>
+            {running ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Send guidance to running agent"
@@ -1151,23 +1125,21 @@ export default function ChatScreen() {
                 </Text>
               </Pressable>
             ) : null}
-            {live.phase === "idle" ? (
-              <Pressable
-                accessibilityLabel={`Send message to ${agent}`}
-                accessibilityRole="button"
-                disabled={!canSend}
-                onPress={() => void send()}
-                style={({ pressed }) => [
-                  styles.sendButton,
-                  !canSend && styles.disabled,
-                  pressed && styles.pressed,
-                ]}
-              >
-                <Text style={styles.sendText}>
-                  {submitting ? "Sending…" : "Send"}
-                </Text>
-              </Pressable>
-            ) : null}
+            <Pressable
+              accessibilityLabel={`Send message to ${agent}`}
+              accessibilityRole="button"
+              disabled={!canSend}
+              onPress={() => void send()}
+              style={({ pressed }) => [
+                styles.sendButton,
+                !canSend && styles.disabled,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text style={styles.sendText}>
+                {submitting ? "Sending…" : "Send"}
+              </Text>
+            </Pressable>
           </View>
         </View>
       </KeyboardAvoidingView>

@@ -108,8 +108,7 @@
     "random-key": "^0.3.2",
     "safe-json-stringify": "^1.2.0",
     "stripe": "^22.1.1",
-    "uuid": "^11.1.1",
-    "ws": "^8.23.0"
+    "uuid": "^11.1.1"
   },
   "homepage": "https://github.com/sagemathinc/cocalc/tree/master/src/packages/server",
   "repository": {
@@ -127,7 +126,6 @@
     "@types/node": "^22.10.10",
     "@types/node-zendesk": "^2.0.15",
     "@types/passport": "^1.0.9",
-    "@types/ws": "^8.18.1",
     "axe-core": "^4.12.1",
     "pg": "^8.16.3",
     "playwright-core": "^1.57.0",
