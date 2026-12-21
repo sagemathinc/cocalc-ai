@@ -59,14 +59,14 @@ jest.mock("./db", () => ({
     vmRow = { ...vmRow, metadata };
     return vmRow;
   },
-  requestComputeVmStopAfterProvisionFailures: async (
+  updateComputeVmIf: async (
     _id: string,
-    error: string,
+    applies: (vm: any) => boolean,
+    updates: (vm: any) => any,
   ) => {
-    if (vmRow.desired_state === "running") {
-      vmRow = { ...vmRow, desired_state: "stopped", state: "stopping", error };
-    }
-    return vmRow;
+    if (!applies(vmRow)) return { vm: vmRow, applied: false };
+    vmRow = { ...vmRow, ...updates(vmRow) };
+    return { vm: vmRow, applied: true };
   },
   updateComputeVmProviderObservation: async () => vmRow,
   insertComputeInstance: async () => undefined,
