@@ -46,7 +46,10 @@ import {
   hyperstackSpendLimits,
   hyperstackSpendProblems,
   HYPERSTACK_SPEND_CHECK_INTERVAL_MS,
+  HYPERSTACK_SPEND_ERROR_BODY,
   HYPERSTACK_SPEND_READ_TIMEOUT_MS,
+  READ_ERROR_ALERT_AFTER_MS,
+  REMINDER_MINUTES,
   resetHyperstackSpendMonitorState,
   runHyperstackSpendCheck,
   runHyperstackSpendMonitorOnce,
@@ -333,6 +336,47 @@ describe("the default read, through the billing client", () => {
     ],
     ["a row without active", { usage: () => [{ bill_per_minute: 1 }] }],
     [
+      "a row without exclude_billing",
+      { usage: () => [{ active: true, bill_per_minute: 1 }] },
+    ],
+    [
+      "a null exclude_billing",
+      {
+        usage: () => [
+          { active: true, exclude_billing: null, bill_per_minute: 1 },
+        ],
+      },
+    ],
+    [
+      "a credit too large to be a number",
+      {
+        credit: () => ({
+          credit: "9".repeat(320),
+          threshold: -4000,
+          can_create_instance: true,
+        }),
+      },
+    ],
+    [
+      "a threshold too large to be a number",
+      {
+        credit: () => ({
+          credit: -20,
+          threshold: "-" + "9".repeat(320),
+          can_create_instance: true,
+        }),
+      },
+    ],
+    [
+      "rates whose hourly total overflows",
+      {
+        usage: () => [
+          { active: true, exclude_billing: false, bill_per_minute: 1e307 },
+          { active: true, exclude_billing: false, bill_per_minute: 1e307 },
+        ],
+      },
+    ],
+    [
       "a malformed exclude_billing",
       {
         usage: () => [
@@ -370,7 +414,8 @@ describe("the default read, through the billing client", () => {
     await runHyperstackSpendCheck({ now: t0 });
     await runHyperstackSpendCheck({ now: t0 + 61 * 60_000 });
     const body = mockAlert.mock.calls[0][0].body;
-    expect(body).toContain("HTTP error (HTTP 500)");
+    // (one fixed body, whatever failed: the class is in the log)
+    expect(body).toBe(HYPERSTACK_SPEND_ERROR_BODY);
     expect(body).not.toContain(MARKER);
     expect(body).not.toContain(FAKE_KEY);
   });
@@ -387,7 +432,7 @@ describe("the default read, through the billing client", () => {
       await jest.advanceTimersByTimeAsync(HYPERSTACK_SPEND_READ_TIMEOUT_MS + 1);
       await later;
       expect(mockAlert).toHaveBeenCalledTimes(1);
-      expect(mockAlert.mock.calls[0][0].body).toContain("timed out");
+      expect(mockAlert.mock.calls[0][0].body).toBe(HYPERSTACK_SPEND_ERROR_BODY);
     } finally {
       jest.useRealTimers();
     }
@@ -446,5 +491,96 @@ describe("the monitor's runs", () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+describe("amounts, durations and the outstanding reads", () => {
+  it("reads the exponent form (a true 0E-9) and signed amounts", async () => {
+    mockBilling.credit = () => ({
+      credit: "-2E1",
+      threshold: "-4.0e3",
+      can_create_instance: true,
+    });
+    mockBilling.usage = () => [
+      { active: true, exclude_billing: false, bill_per_minute: "0E-9" },
+    ];
+    expect(await runHyperstackSpendCheck()).toBe(0);
+  });
+
+  it("the durations: 15 min checks, 60 s reads, 1 h before alerting, 6 h reminders", async () => {
+    expect(HYPERSTACK_SPEND_CHECK_INTERVAL_MS).toBe(15 * 60_000);
+    expect(HYPERSTACK_SPEND_READ_TIMEOUT_MS).toBe(60_000);
+    expect(READ_ERROR_ALERT_AFTER_MS).toBe(60 * 60_000);
+    expect(REMINDER_MINUTES).toBe(360);
+    mockBilling.usage = () => [
+      { active: true, exclude_billing: false, bill_per_minute: 1 },
+    ];
+    await runHyperstackSpendCheck();
+    expect(mockAlert.mock.calls[0][0].reminderMinutes).toBe(360);
+  });
+
+  it("at most one set of reads at a time: a hung read and 3 more runs make 3 requests in all", async () => {
+    jest.useFakeTimers();
+    try {
+      const calls = { credit: 0, lastDay: 0, usage: 0 };
+      const good = { ...mockBilling };
+      mockBilling = {
+        credit: () => (calls.credit++, good.credit()),
+        lastDay: () => (calls.lastDay++, good.lastDay()),
+        usage: () => (calls.usage++, new Promise(() => {})),
+      };
+      const t0 = 1_000_000_000_000;
+      for (let i = 0; i < 4; i++) {
+        const run = runHyperstackSpendCheck({ now: t0 + i * 60_000 });
+        await jest.advanceTimersByTimeAsync(
+          HYPERSTACK_SPEND_READ_TIMEOUT_MS + 1,
+        );
+        expect(await run).toBeUndefined();
+      }
+      expect(calls).toEqual({ credit: 1, lastDay: 1, usage: 1 });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("an early failure: no new reads until its siblings settle, then a good run succeeds", async () => {
+    let release!: (v: unknown) => void;
+    const calls = { usage: 0 };
+    const good = { ...mockBilling };
+    mockBilling.credit = () => {
+      throw new Error("refused");
+    };
+    mockBilling.usage = () => (
+      calls.usage++,
+      new Promise((resolve) => (release = resolve))
+    );
+    expect(await runHyperstackSpendCheck()).toBeUndefined();
+    // (the usage read still runs: a new check starts no reads)
+    mockBilling.credit = good.credit;
+    expect(await runHyperstackSpendCheck()).toBeUndefined();
+    expect(calls.usage).toBe(1);
+    release(good.usage());
+    await new Promise((r) => setImmediate(r));
+    mockBilling.usage = good.usage;
+    expect(await runHyperstackSpendCheck()).toBe(0);
+  });
+
+  it("one clock for every unsuccessful check: lock unavailable and read errors interleaved alert after an hour", async () => {
+    const t0 = 1_000_000_000_000;
+    mockBilling.credit = () => undefined;
+    for (let minute = 0; minute <= 105; minute += 15) {
+      if ((minute / 15) % 2 === 0) {
+        mockLock.mockImplementation(async () => undefined);
+      } else {
+        mockLock.mockImplementation(async ({ fn }) => fn());
+      }
+      await runHyperstackSpendMonitorOnce(t0 + minute * 60_000);
+    }
+    expect(mockAlert).toHaveBeenCalled();
+    expect(
+      mockAlert.mock.calls.every(
+        (c) => c[0].subject === HYPERSTACK_SPEND_ERROR_SUBJECT,
+      ),
+    ).toBe(true);
   });
 });

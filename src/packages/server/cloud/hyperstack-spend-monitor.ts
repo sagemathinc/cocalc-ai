@@ -34,9 +34,9 @@ export const HYPERSTACK_SPEND_CHECK_INTERVAL_MS = 15 * 60_000;
 export const HYPERSTACK_SPEND_ALERT_SUBJECT = "Hyperstack spend";
 export const HYPERSTACK_SPEND_ERROR_SUBJECT =
   "Hyperstack spend monitor cannot read billing";
-const REMINDER_MINUTES = 6 * 60;
+export const REMINDER_MINUTES = 6 * 60;
 // A failing read is alerted only once it has lasted this long.
-const READ_ERROR_ALERT_AFTER_MS = 60 * 60_000;
+export const READ_ERROR_ALERT_AFTER_MS = 60 * 60_000;
 // Alert when the balance is this close (as a fraction) to Hyperstack's limit.
 const THRESHOLD_MARGIN = 0.1;
 // A billing read that takes longer than this has failed.
@@ -75,13 +75,18 @@ function record(value: unknown, what: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-/** An amount: a finite number, or a decimal string; never null as 0. */
+const DECIMAL = /^[-+]?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$/;
+
+/** An amount: a finite number, or a decimal string (an exponent allowed,
+ * e.g. "0E-9") that converts to a finite number; never null as 0. */
 function amount(value: unknown, what: string): number {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && /^-?[0-9]+(\.[0-9]+)?$/.test(value.trim())) {
-    return Number(value);
-  }
-  return unreadable(what);
+  const n =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && DECIMAL.test(value.trim())
+        ? Number(value.trim())
+        : NaN;
+  return Number.isFinite(n) ? n : unreadable(what);
 }
 
 /** The spend from the three billing answers, checked: anything missing or
@@ -111,12 +116,7 @@ export function hyperstackSpendFromBilling({
   for (const entry of usage) {
     const row = record(entry, "usage row");
     if (typeof row.active !== "boolean") unreadable("usage row");
-    if (
-      row.exclude_billing != null &&
-      typeof row.exclude_billing !== "boolean"
-    ) {
-      unreadable("usage row");
-    }
+    if (typeof row.exclude_billing !== "boolean") unreadable("usage row");
     // (only active, billed resources make up the current rate)
     if (!row.active || row.exclude_billing === true) continue;
     if (row.bill_per_minute == null) {
@@ -126,6 +126,10 @@ export function hyperstackSpendFromBilling({
     const rate = amount(row.bill_per_minute, "usage rate");
     if (rate < 0) unreadable("usage rate");
     perMinute += rate;
+  }
+  // (a sum or an hourly figure that overflows is no figure)
+  if (!Number.isFinite(perMinute) || !Number.isFinite(perMinute * 60)) {
+    unreadable("usage rate");
   }
   return {
     credit: creditUsd,
@@ -254,14 +258,29 @@ function withinTime<T>(promise: Promise<T>, ms: number): Promise<T> {
   ]).finally(() => clearTimeout(timer));
 }
 
+// The last set of billing reads, until all of them settled.
+let outstandingReads: Promise<unknown> | undefined;
+
 /** The account's current spend, read from the Hyperstack billing API. */
 export async function readHyperstackSpend(
   apiKey: string,
 ): Promise<HyperstackSpendSnapshot> {
   // merges into the client's config (only the key; nothing else is reset)
+  // at most one set of reads at a time: a read given up on (timed out, or
+  // a sibling failed first) may still be running, so no new one starts
+  // until all of the last set settled
+  if (outstandingReads) {
+    throw new HyperstackSpendReadError("previous read still pending");
+  }
   setHyperstackConfig({ apiKey });
+  const reads = [getCredit(), getLastDayCost(), getUsageCostHistory()] as const;
+  const settled = Promise.allSettled(reads);
+  outstandingReads = settled;
+  void settled.then(() => {
+    if (outstandingReads === settled) outstandingReads = undefined;
+  });
   const [credit, lastDay, usage] = await withinTime(
-    Promise.all([getCredit(), getLastDayCost(), getUsageCostHistory()]),
+    Promise.all(reads),
     HYPERSTACK_SPEND_READ_TIMEOUT_MS,
   );
   return hyperstackSpendFromBilling({ credit, lastDay, usage });
@@ -272,7 +291,25 @@ export async function readHyperstackSpend(
 // hub replicas taking the advisory lock in turn, each keeps its own clock:
 // the error alert can come late, or (if another replica's success went
 // unseen) early. A shared first-failure time would fix that if needed.
-let readFailingSince: number | undefined;
+let unsuccessfulSince: number | undefined;
+
+/** The error alert's body: the same whatever failed (details are in the
+ * log), so a changing failure keeps one alert and its dedup holds. */
+export const HYPERSTACK_SPEND_ERROR_BODY =
+  "The Hyperstack spend check has not succeeded for over an hour (billing couldn't be read, or the check couldn't run), so the Hyperstack spend alerts are not working. The hub log says why.";
+
+/** One unsuccessful check (a read error, or the lock held elsewhere): one
+ * clock for all of them, reset only by a valid read or no key. */
+async function checkUnsuccessful(now: number): Promise<void> {
+  unsuccessfulSince ??= now;
+  if (now - unsuccessfulSince >= READ_ERROR_ALERT_AFTER_MS) {
+    await conditionAlert({
+      subject: HYPERSTACK_SPEND_ERROR_SUBJECT,
+      body: HYPERSTACK_SPEND_ERROR_BODY,
+      reminderMinutes: REMINDER_MINUTES,
+    });
+  }
+}
 
 /** One check: alert while a limit is crossed, clear the alert once none is,
  * and alert when billing has been unreadable for an hour. Returns the number
@@ -287,7 +324,7 @@ export async function runHyperstackSpendCheck({
   const settings = await getServerSettings();
   const apiKey = `${settings.hyperstack_api_key ?? ""}`.trim();
   if (!apiKey) {
-    readFailingSince = undefined;
+    unsuccessfulSince = undefined;
     await conditionCleared(HYPERSTACK_SPEND_ALERT_SUBJECT);
     await conditionCleared(HYPERSTACK_SPEND_ERROR_SUBJECT);
     return undefined;
@@ -296,22 +333,13 @@ export async function runHyperstackSpendCheck({
   try {
     snapshot = await read(apiKey);
   } catch (err) {
-    const text = hyperstackSpendErrorText(err);
-    readFailingSince ??= now;
-    logger.warn("could not read Hyperstack billing", { err: text });
-    if (now - readFailingSince >= READ_ERROR_ALERT_AFTER_MS) {
-      await conditionAlert({
-        subject: HYPERSTACK_SPEND_ERROR_SUBJECT,
-        body: [
-          "The Hyperstack billing API has failed for over an hour, so the Hyperstack spend alerts are not working.",
-          `Last error: ${text}`,
-        ].join("\n"),
-        reminderMinutes: REMINDER_MINUTES,
-      });
-    }
+    logger.warn("could not read Hyperstack billing", {
+      err: hyperstackSpendErrorText(err),
+    });
+    await checkUnsuccessful(now);
     return undefined;
   }
-  readFailingSince = undefined;
+  unsuccessfulSince = undefined;
   await conditionCleared(HYPERSTACK_SPEND_ERROR_SUBJECT);
   const problems = hyperstackSpendProblems(
     snapshot,
@@ -342,7 +370,6 @@ export function runsHyperstackSpendMonitor(): boolean {
 }
 
 // When the check last couldn't run because another process held its lock.
-let lockUnavailableSince: number | undefined;
 
 /** One run under the lock. A lock held elsewhere for longer than a read may
  * fail is alerted like an unreadable bill: a hung check elsewhere must not
@@ -362,20 +389,12 @@ export async function runHyperstackSpendMonitorOnce(
         return true as const;
       },
     });
-    if (ran) {
-      lockUnavailableSince = undefined;
-      return;
-    }
-    lockUnavailableSince ??= now;
-    if (now - lockUnavailableSince >= READ_ERROR_ALERT_AFTER_MS) {
-      await conditionAlert({
-        subject: HYPERSTACK_SPEND_ERROR_SUBJECT,
-        body: [
-          "The Hyperstack spend check has not been able to run for over an hour (another process holds its lock), so the Hyperstack spend alerts are not working.",
-        ].join("\n"),
-        reminderMinutes: REMINDER_MINUTES,
-      });
-    }
+    // (the check ran: it kept its own clock, reset only by a valid read)
+    if (ran) return;
+    logger.warn(
+      "Hyperstack spend check skipped: another process holds its lock",
+    );
+    await checkUnsuccessful(now);
   } catch (err) {
     logger.warn("Hyperstack spend check failed", {
       err: hyperstackSpendErrorText(err),
@@ -385,8 +404,8 @@ export async function runHyperstackSpendMonitorOnce(
 
 /** Tests only. */
 export function resetHyperstackSpendMonitorState(): void {
-  readFailingSince = undefined;
-  lockUnavailableSince = undefined;
+  unsuccessfulSince = undefined;
+  outstandingReads = undefined;
   started = false;
 }
 
