@@ -676,13 +676,58 @@ export async function getVolumeTypes(cache = true): Promise<VolumeType[]> {
   return volume_types;
 }
 
+/** Volumes asked for per page (pages are numbered from 1). */
+export const VOLUME_LIST_PAGE_SIZE = 100;
+const VOLUME_LIST_MAX_PAGES = 1000;
+
+/** Every volume, page by page. The list is complete or this throws: a
+ * failed or unreadable page, a count that changes while it is read, or
+ * pages that don't add up to the count are never read as "the others are
+ * gone", so a volume missing from a partial list is never taken as
+ * deleted. */
 export async function getVolumes(cache = true): Promise<VolumeDetails[]> {
-  const { volumes } = await call({
-    method: "get",
-    url: "core/volumes",
-    cache,
-  });
-  return volumes;
+  const all: VolumeDetails[] = [];
+  const ids = new Set<unknown>();
+  let count: number | undefined;
+  for (let page = 1; page <= VOLUME_LIST_MAX_PAGES; page++) {
+    const r = await call({
+      method: "get",
+      url: "core/volumes",
+      params: { params: { page, pageSize: VOLUME_LIST_PAGE_SIZE } },
+      cache,
+    });
+    const volumes = r?.volumes;
+    if (!Array.isArray(volumes)) {
+      throw Error("Hyperstack volume list: an unreadable page");
+    }
+    if (r.count != null) {
+      if (!Number.isSafeInteger(r.count) || r.count < 0) {
+        throw Error("Hyperstack volume list: an unreadable count");
+      }
+      if (count != null && count !== r.count) {
+        throw Error(
+          "Hyperstack volume list: the list changed while it was read",
+        );
+      }
+      count = r.count;
+    }
+    for (const volume of volumes) {
+      if (ids.has(volume?.id)) continue;
+      ids.add(volume?.id);
+      all.push(volume);
+    }
+    // the end: the count is reached, or (without a count) an empty page
+    if (count != null ? ids.size >= count : volumes.length === 0) {
+      if (count != null && ids.size !== count) {
+        throw Error("Hyperstack volume list: more volumes than its count");
+      }
+      return all;
+    }
+    if (volumes.length === 0) {
+      throw Error("Hyperstack volume list: incomplete (fewer than its count)");
+    }
+  }
+  throw Error("Hyperstack volume list: too many pages");
 }
 
 export async function createVolume(params: {

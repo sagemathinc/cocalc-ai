@@ -42,22 +42,67 @@ const CPU_ONLY_LOCAL_STORAGE = "hypervisor-local-storage (cpu-only-flavors)";
 const PUBLIC_IP = "PublicIP";
 const VOLUME = "Cloud-SSD";
 
-/** Hourly USD per unit by price name, from the entries active at `now`. */
+const DECIMAL = /^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$/;
+const PRICEBOOK_TIME =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/;
+
+/** A rate: a decimal (or a finite number), never blank or null as 0. */
+function parseRate(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 ? value : undefined;
+  }
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  return DECIMAL.test(text) ? Number(text) : undefined;
+}
+
+/** A pricebook time in ms: absent is null, malformed is "invalid". The
+ * pricebook's times carry no zone and are UTC, whatever the hub's zone. */
+export function parsePricebookTime(
+  value: string | null | undefined,
+): number | null | "invalid" {
+  const text = `${value ?? ""}`.trim();
+  if (!text) return null;
+  if (!PRICEBOOK_TIME.test(text)) return "invalid";
+  const ms = Date.parse(/(Z|[+-]\d{2}:?\d{2})$/.test(text) ? text : `${text}Z`);
+  return Number.isFinite(ms) ? ms : "invalid";
+}
+
+/** Hourly USD per unit by price name, from the entries active at `now`.
+ * A name is left out (so whatever needs it is unpriced, and not offered or
+ * billed) when any of its entries has malformed or reversed bounds, an
+ * active entry has no valid rate, or two active entries disagree. */
 export function hyperstackPriceIndex(
   entries: HyperstackPriceEntry[],
   basis: HyperstackPriceBasis = "original_value",
   now = Date.now(),
 ): Map<string, number> {
   const index = new Map<string, number>();
+  const refused = new Set<string>();
   for (const entry of entries ?? []) {
-    const start = Date.parse(`${entry.start_time ?? ""}`);
-    const end = Date.parse(`${entry.end_time ?? ""}`);
-    if (Number.isFinite(start) && start > now) continue;
-    if (Number.isFinite(end) && end <= now) continue;
-    const price = Number(entry[basis]);
-    if (!entry.name || !Number.isFinite(price) || price < 0) continue;
-    index.set(entry.name, price);
+    const name = entry?.name;
+    if (!name) continue;
+    const start = parsePricebookTime(entry.start_time);
+    const end = parsePricebookTime(entry.end_time);
+    if (
+      start === "invalid" ||
+      end === "invalid" ||
+      (start != null && end != null && end <= start)
+    ) {
+      refused.add(name);
+      continue;
+    }
+    if (start != null && start > now) continue;
+    if (end != null && end <= now) continue;
+    const price = parseRate(entry[basis]);
+    const prior = index.get(name);
+    if (price == null || (prior != null && prior !== price)) {
+      refused.add(name);
+      continue;
+    }
+    index.set(name, price);
   }
+  for (const name of refused) index.delete(name);
   return index;
 }
 
@@ -106,6 +151,8 @@ export function hyperstackVolumeUsdPerHour(
   prices: Map<string, number>,
 ): number | undefined {
   const rate = prices.get(VOLUME);
-  if (rate == null || !Number.isFinite(sizeGb) || sizeGb <= 0) return undefined;
+  if (rate == null || !(rate > 0) || !Number.isFinite(sizeGb) || sizeGb <= 0) {
+    return undefined;
+  }
   return rate * sizeGb;
 }

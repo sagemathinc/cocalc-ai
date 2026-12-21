@@ -1892,7 +1892,7 @@ export const site_settings_conf: SiteSettings = {
   },
   project_hosts_hyperstack_surcharge_percent: {
     name: "Managed Compute VMs: Hyperstack - Site Surcharge (%)",
-    desc: "Percentage markup applied to Hyperstack VM and volume prices shown in the UI and used for billing. Prices start from Hyperstack's list price (the pricebook's original value), not any discount on this account.",
+    desc: "Percentage markup applied to Hyperstack VM and volume prices shown in the UI and used for billing. Prices start from Hyperstack's list price (the pricebook's original value).",
     default: "0",
     valid: onlyNonnegFloat,
     to_val: toFloat,
