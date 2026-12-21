@@ -423,7 +423,7 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
         [],
       );
       await endMeterWriter(v.id, writer);
-      let started: string | undefined;
+      let started: MeterWriter | undefined;
       expect(
         await measureCloudVolumeStorage({
           sizer: async () => {

@@ -261,6 +261,19 @@ describePostgres(
           id,
         ])
       ).rows[0];
+    /** milliseconds from the database's NOW() to a timestamp column of the
+     * volume: computed in the database, so the test doesn't depend on the
+     * time zones of Node and the server */
+    const msFromNow = async (id: string, column: string) =>
+      Number(
+        (
+          await pool.query(
+            `SELECT EXTRACT(EPOCH FROM ${column} - NOW()) * 1000 AS ms
+               FROM compute_cloud_volumes WHERE id=$1`,
+            [id],
+          )
+        ).rows[0].ms,
+      );
     const events = async (id: string) =>
       (
         await pool.query(
@@ -322,9 +335,9 @@ describePostgres(
       // live and ours: extended
       await set("NOW() + interval '1 minute'", mine);
       expect(await renewRetentionHold(v.id, mine)).toBe(true);
-      expect(
-        (await row(v.id)).retention_running_until.valueOf(),
-      ).toBeGreaterThan(Date.now() + 5 * 60_000);
+      expect(await msFromNow(v.id, "retention_running_until")).toBeGreaterThan(
+        5 * 60_000,
+      );
       // expired: never extended (a save may have been admitted meanwhile)
       await set("NOW() - interval '1 second'", mine);
       expect(await renewRetentionHold(v.id, mine)).toBe(false);
@@ -456,13 +469,13 @@ describePostgres(
       let held: any;
       d.mint = (async (opts: any) => {
         await setVm(v.vm_id!, "stopped", "running");
-        held = (await row(v.id)).retention_running_until;
+        held = await msFromNow(v.id, "retention_running_until");
         return await (mint as any)(opts);
       }) as any;
       expect(await runCloudVolumeRetention(d)).toEqual({ outcomes: [] });
-      expect(held.valueOf()).toBeGreaterThan(Date.now());
+      expect(held).toBeGreaterThan(0);
       // (a short hold, renewed while the run lasts: not the claim's hours)
-      expect(held.valueOf()).toBeLessThanOrEqual(Date.now() + 10 * 60_000);
+      expect(held).toBeLessThanOrEqual(10 * 60_000);
       // released after the run
       expect((await row(v.id)).retention_running_until).toBeNull();
       expect(mints.length).toBe(1);
@@ -579,7 +592,7 @@ describePostgres(
         ).rowCount,
       ).toBe(0);
       // next run: a day later, so nothing is due now
-      expect(r.retention_next_at.valueOf() - Date.now()).toBeGreaterThan(
+      expect(await msFromNow(v.id, "retention_next_at")).toBeGreaterThan(
         23 * 3600_000,
       );
       expect(await runCloudVolumeRetention(deps())).toEqual({ outcomes: [] });
@@ -866,7 +879,7 @@ describePostgres(
           ],
         });
         const r = await row(v.id);
-        const wait = r.retention_next_at.valueOf() - Date.now();
+        const wait = await msFromNow(v.id, "retention_next_at");
         expect(wait).toBeGreaterThan(50 * 60_000);
         expect(wait).toBeLessThanOrEqual(60 * 60_000 + 5_000);
         expect(r.retention_blocked).toBeNull();
@@ -915,7 +928,7 @@ describePostgres(
       });
       const r = await row(v.id);
       expect(r.retention_error).toBe("sb-cloud forget failed (exit 1, failed)");
-      expect(r.retention_next_at.valueOf() - Date.now()).toBeGreaterThan(
+      expect(await msFromNow(v.id, "retention_next_at")).toBeGreaterThan(
         5 * 3600_000,
       );
       expect(JSON.stringify([r, await events(v.id)])).not.toContain("SECRET");
