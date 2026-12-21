@@ -6497,16 +6497,30 @@ describe("cloud /home volumes on a bay other than the owner's home", () => {
     assert.equal(listed?.owning_bay_id, ATTACHED);
     assert.equal(listed.stored_bytes, 3000000000);
 
-    // the attached bay's reminder reaches the owner's home bay
-    const sent = await runInBay(
+    // the attached bay's reminder reaches the owner's home bay (only this
+    // volume is due: the earlier tests' kept volumes are deferred, or the
+    // oldest-first batch would take them first)
+    const reminded = await runInBay(
       cluster,
       ATTACHED,
-      `const { remindKeptCloudVolumes } =
+      `const getPool = require("@cocalc/database/pool").default;
+       const id = ${JSON.stringify(id)};
+       await getPool().query(
+         \`UPDATE compute_cloud_volumes
+             SET kept_remind_next_at = NOW() + interval '1 day'
+           WHERE id <> $1\`,
+         [id]);
+       const { remindKeptCloudVolumes } =
          server("compute/cloud-home/expiry.js");
-       return await remindKeptCloudVolumes();`,
+       const sent = await remindKeptCloudVolumes();
+       const { rows } = await getPool().query(
+         \`SELECT kept_reminded_at IS NOT NULL AS reminded
+            FROM compute_cloud_volumes WHERE id=$1\`,
+         [id]);
+       return { sent, reminded: rows[0].reminded };`,
       { timeoutMs: 120_000 },
     );
-    assert.ok(sent >= 1);
+    assert.deepEqual(reminded, { sent: 1, reminded: true });
     // the owner sees it (delivered to the owner's home bay)
     const reminders = async () =>
       (await gus.client.call("notifications.list", { limit: 50 })).filter(
@@ -6522,18 +6536,12 @@ describe("cloud /home volumes on a bay other than the owner's home", () => {
     const again = await runInBay(
       cluster,
       ATTACHED,
-      `const getPool = require("@cocalc/database/pool").default;
-       const { rows } = await getPool().query(
-         \`SELECT kept_reminded_at IS NOT NULL AS reminded
-            FROM compute_cloud_volumes WHERE id=$1\`,
-         [${JSON.stringify(id)}]);
-       const { remindKeptCloudVolumes } =
+      `const { remindKeptCloudVolumes } =
          server("compute/cloud-home/expiry.js");
-       await remindKeptCloudVolumes();
-       return rows[0].reminded;`,
+       return await remindKeptCloudVolumes();`,
       { timeoutMs: 120_000 },
     );
-    assert.equal(again, true);
+    assert.equal(again, 0);
     await sleep(3_000);
     assert.equal((await reminders()).length, 1);
   });
