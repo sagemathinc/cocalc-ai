@@ -1,10 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { after, before, getPool } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import {
-  getComputeVmById,
-  requestComputeVmStopAfterProvisionFailures,
-} from "./db";
+import { getComputeVmById, updateComputeVmIf } from "./db";
 import { ensureComputeScheduledStopSchema } from "./schema";
 import {
   createStopSchedule,
@@ -277,23 +274,36 @@ describe("durable scheduled stops", () => {
       (await getComputeVmById(due.id))!.metadata?.provision_failures?.count,
     ).toBe(2);
   });
-  it("the stop after provision failures leaves a newer delete or stop alone", async () => {
+  it("a conditional VM update applies only while its condition holds on the locked row", async () => {
     const running = await vm(getConfiguredBayId(), null);
-    expect(
-      await requestComputeVmStopAfterProvisionFailures(running.id, "gave up"),
-    ).toMatchObject({
+    const stopIfRunning = (id: string) =>
+      updateComputeVmIf(
+        id,
+        (row) => row.desired_state === "running",
+        (row) => ({
+          desired_state: "stopped",
+          state: "stopping",
+          error: "gave up",
+          metadata: { ...(row.metadata ?? {}), marked: true },
+        }),
+      );
+    const stopped = await stopIfRunning(running.id);
+    expect(stopped.applied).toBe(true);
+    expect(stopped.vm).toMatchObject({
       desired_state: "stopped",
       state: "stopping",
       error: "gave up",
+      metadata: { marked: true },
     });
     const deleting = await vm(getConfiguredBayId(), null);
     await getPool().query(
       "UPDATE compute_vms SET desired_state='deleted', state='deleting' WHERE id=$1",
       [deleting.id],
     );
-    expect(
-      await requestComputeVmStopAfterProvisionFailures(deleting.id, "gave up"),
-    ).toMatchObject({
+    const left = await stopIfRunning(deleting.id);
+    expect(left.applied).toBe(false);
+    expect(left.vm).toMatchObject({ desired_state: "deleted", error: null });
+    expect(await getComputeVmById(deleting.id)).toMatchObject({
       desired_state: "deleted",
       state: "deleting",
       error: null,

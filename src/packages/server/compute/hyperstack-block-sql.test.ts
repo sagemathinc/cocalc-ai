@@ -143,6 +143,8 @@ describe("the provider id normalization", () => {
       "\u00a0hyperstack",
       "hyperstack\v",
       "hyper stack",
+      "hyperstac\u212a",
+      "HYPERSTAC\u212a",
       "nebius",
       "",
     ];

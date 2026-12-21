@@ -31,14 +31,20 @@ export function isProviderBlockedError(err: unknown): boolean {
 }
 
 // The provider id is compared with spaces, tabs, carriage returns and
-// newlines trimmed from both ends, then lowercased: exactly the same in
-// TypeScript and in SQL (btrim with these characters), so the two can't
+// newlines trimmed from both ends, then with ASCII A-Z lowercased (only
+// those: full Unicode lowercasing differs between JavaScript and PostgreSQL,
+// e.g. for the Kelvin sign). Exactly the same in TypeScript and in SQL
+// (btrim with these characters, translate for A-Z), so the two can't
 // disagree about a row.
 const PROVIDER_TRIM = /^[ \t\r\n]+|[ \t\r\n]+$/g;
 const PROVIDER_TRIM_SQL = "E' \\t\\r\\n'";
+const ASCII_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const ASCII_LOWER = "abcdefghijklmnopqrstuvwxyz";
 
 function normalizedProviderId(provider: unknown): string {
-  return `${provider ?? ""}`.replace(PROVIDER_TRIM, "").toLowerCase();
+  return `${provider ?? ""}`
+    .replace(PROVIDER_TRIM, "")
+    .replace(/[A-Z]/g, (c) => c.toLowerCase());
 }
 
 /** Whether every path of this provider is blocked in code (only Hyperstack,
@@ -64,7 +70,7 @@ export function notBlockedProviderSql(
   param: string,
   column = "provider",
 ): string {
-  return `NOT (lower(btrim(COALESCE(${column},''), ${PROVIDER_TRIM_SQL})) = ANY(${param}::text[]))`;
+  return `NOT (translate(btrim(COALESCE(${column},''), ${PROVIDER_TRIM_SQL}), '${ASCII_UPPER}', '${ASCII_LOWER}') = ANY(${param}::text[]))`;
 }
 
 /** Throws before anything is read or changed if the provider is blocked. */
