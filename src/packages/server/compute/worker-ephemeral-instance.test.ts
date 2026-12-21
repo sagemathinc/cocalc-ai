@@ -201,7 +201,7 @@ beforeEach(() => {
 });
 
 describe("instance generations", () => {
-  // seen on lite2b: a start after a failed one reused the failed instance's
+  // seen on the dev site: a start after a failed one reused the failed instance's
   // row, so the UI counted "782m elapsed" from the old creation time
   it("begin anew after a generation whose instance ended", async () => {
     mockGenerationEnded = true;

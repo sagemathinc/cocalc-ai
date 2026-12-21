@@ -3,20 +3,19 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// Hyperstack prices from its pricebook (pure; tested with live numbers).
+// Hyperstack prices from its pricebook (pure).
 //
-// Checked live on Dec 12 2026: Hyperstack bills a CPU-only flavor as
+// Checked live on Dec 12 2026: Hyperstack prices a CPU-only flavor as
 //   vCPU (cpu-only-flavors) x cpu + RAM (cpu-only-flavors) x ram
-//   + hypervisor-local-storage (cpu-only-flavors) x disk
-// (n1-cpu-small: 4 x 0.0215 + 4 x 0.025 + 100 x 0.000483871 = 0.2344/h, with
-// the pricebook's discounted `value`), a GPU flavor as its GPU model's price
-// x GPU count (vCPU, RAM and local storage are free there), a public IP
-// separately, and a volume as Cloud-SSD x GB.
+//   + hypervisor-local-storage (cpu-only-flavors) x disk,
+// a GPU flavor as its GPU model's price x GPU count (vCPU, RAM and local
+// storage are free there), a public IP separately, and a volume as
+// Cloud-SSD x GB.
 //
-// Customer prices start from the LIST price (`original_value`), not this
-// account's discount (design v2): a discount can end, the list price is what
-// Hyperstack publishes. A flavor without a price entry for its GPU is
-// unpriced, and so not offered.
+// Customer prices start from the LIST price (`original_value`), never from
+// the pricebook's `value` (design v2): `value` can differ per account and
+// change; the list price is what Hyperstack publishes. A flavor without a
+// price entry for its GPU is unpriced, and so not offered.
 
 export interface HyperstackPriceEntry {
   name: string;

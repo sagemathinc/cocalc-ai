@@ -9,7 +9,9 @@ import {
   hyperstackVolumeUsdPerHour,
 } from "./hyperstack-pricing";
 
-// Pricebook entries as read live on Dec 12 2026 (subset).
+// Pricebook entries (a subset). `original_value` is the list price as
+// Hyperstack publishes it; every `value` here is made up, to test that the
+// list price is what is used unless `value` is asked for.
 const PRICEBOOK = [
   { name: "vCPU", value: "0E-9", original_value: "0E-9" },
   { name: "RAM", value: "0E-9", original_value: "0E-9" },
@@ -19,12 +21,12 @@ const PRICEBOOK = [
     value: "1.400000000",
     original_value: "1.400000000",
   },
-  { name: "L40", value: "0.930000007", original_value: "1.000000000" },
-  { name: "Cloud-SSD", value: "0.000047945", original_value: "0.000096774" },
-  { name: "PublicIP", value: "0.003561640", original_value: "0.006720430" },
+  { name: "L40", value: "0.800000000", original_value: "1.000000000" },
+  { name: "Cloud-SSD", value: "0.000050000", original_value: "0.000096774" },
+  { name: "PublicIP", value: "0.004000000", original_value: "0.006720430" },
   {
     name: "vCPU (cpu-only-flavors)",
-    value: "0.021500001",
+    value: "0.030000000",
     original_value: "0.050000000",
   },
   {
@@ -46,14 +48,14 @@ const NOW = Date.parse("2026-12-12T00:00:00Z");
 const n1CpuSmall = { name: "n1-cpu-small", cpu: 4, ram: 4, disk: 100 };
 
 describe("hyperstackFlavorPrice", () => {
-  it("matches the bill for a CPU flavor (discounted value)", () => {
-    // Hyperstack billed n1-cpu-small at 0.2344/h (IP billed separately)
+  it("prices a CPU flavor from `value` when asked", () => {
+    // 4 x 0.03 + 4 x 0.025 + 100 x 0.000483871 (the IP separately)
     const price = hyperstackFlavorPrice(
       n1CpuSmall,
       hyperstackPriceIndex(PRICEBOOK, "value", NOW),
     )!;
-    expect(price.instance_usd_per_hour).toBeCloseTo(0.2344, 4);
-    expect(price.public_ip_usd_per_hour).toBeCloseTo(0.00356164, 8);
+    expect(price.instance_usd_per_hour).toBeCloseTo(0.12 + 0.1 + 0.0483871, 7);
+    expect(price.public_ip_usd_per_hour).toBeCloseTo(0.004, 8);
   });
 
   it("quotes the list price (original_value) by default", () => {
@@ -81,7 +83,7 @@ describe("hyperstackFlavorPrice", () => {
     expect(hyperstackFlavorPrice(a100x2, prices)?.instance_usd_per_hour).toBe(
       2.8,
     );
-    // list price, not the discounted 0.93
+    // the list price, not `value`
     expect(
       hyperstackFlavorPrice({ ...a100x2, gpu: "L40", gpu_count: 1 }, prices)
         ?.instance_usd_per_hour,
@@ -149,13 +151,13 @@ describe("hyperstackVolumeUsdPerHour", () => {
       50 * 0.000096774,
       9,
     );
-    // live: a 10 GB volume billed 0.000479/h at the discounted value
+    // from `value` when asked
     expect(
       hyperstackVolumeUsdPerHour(
         10,
         hyperstackPriceIndex(PRICEBOOK, "value", NOW),
       ),
-    ).toBeCloseTo(0.00047945, 8);
+    ).toBeCloseTo(0.0005, 8);
     expect(hyperstackVolumeUsdPerHour(0, prices)).toBeUndefined();
   });
 });

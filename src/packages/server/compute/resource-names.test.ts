@@ -125,7 +125,7 @@ describe("managed compute provider resource names", () => {
 
 describe("provider name length limits", () => {
   it("fits a namespaced deployment's names into Hyperstack's 50 characters", () => {
-    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "lite2b-like";
+    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "devsite-xyz";
     process.env.COCALC_BAY_ID = "bay-0";
     for (const environment of [
       "development",
@@ -157,14 +157,14 @@ describe("provider name length limits", () => {
     expect(managedComputeVmProviderName(ID, "production", 50)).toBe(
       managedComputeVmProviderName(ID, "production"),
     );
-    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "lite2b-like";
+    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "devsite-xyz";
     const unlimited = managedComputeVmProviderName(ID, "development");
     expect(unlimited).toMatch(/[a-f0-9]{24}$/);
     expect(computeResourceIsOwned(unlimited, "development")).toBe(true);
   });
 
   it("refuses a limit that leaves no room for a unique id", () => {
-    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "lite2b-like";
+    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "devsite-xyz";
     expect(() => managedComputeVmProviderName(ID, "development", 40)).toThrow(
       "leaves no room for a unique id",
     );
