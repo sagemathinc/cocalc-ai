@@ -21,7 +21,12 @@ import {
 } from "./schema";
 import { requestScheduledVmState } from "./scheduled-stop";
 import type { ComputeVmRow, ComputeWorkRow } from "./types";
-import { handleComputeWork, PROVISION_FAILURE_LIMIT } from "./worker";
+import {
+  enforceComputeVmFunding,
+  handleComputeWork,
+  PROVISION_FAILURE_LIMIT,
+} from "./worker";
+import { reconcileDedicatedHostPurchaseSessionForAccount } from "@cocalc/server/project-host/spend";
 import { inspectProviderComputeVm, stopProviderComputeVm } from "./provider";
 
 // runs once, just before the attempt's failure is recorded
@@ -102,6 +107,29 @@ jest.mock("@cocalc/server/cloud/dns", () => ({
   ...jest.requireActual("@cocalc/server/cloud/dns"),
   deleteHostDns: jest.fn(async () => {}),
 }));
+// runs once, while funding enforcement reads the owner's policy snapshot
+let duringFundingSnapshot: (() => Promise<void>) | undefined;
+jest.mock("@cocalc/server/project-host/admission", () => ({
+  ...jest.requireActual("@cocalc/server/project-host/admission"),
+  getDedicatedHostPolicySnapshotForAccount: async () => {
+    const inject = duringFundingSnapshot;
+    duringFundingSnapshot = undefined;
+    await inject?.();
+    return {};
+  },
+  applyDedicatedHostFundingModeOverride: (snapshot: any) => snapshot,
+  selectDedicatedHostFundingLane: () => "prepaid",
+}));
+// the funding decision: the account is at risk (marked, nothing stopped)
+jest.mock("@cocalc/server/project-host/spend-enforcement", () => ({
+  ...jest.requireActual("@cocalc/server/project-host/spend-enforcement"),
+  evaluateDedicatedHostBillingEnforcement: () => ({
+    action: "mark_at_risk",
+    state: "at_risk",
+    reason_code: "test",
+    reason: "low balance",
+  }),
+}));
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
   reconcileDedicatedHostPurchaseSessionForAccount: jest.fn(async () => {}),
@@ -120,6 +148,7 @@ beforeEach(async () => {
   jest.clearAllMocks();
   beforeFailureIsRecorded = undefined;
   duringProjectAccessSync = undefined;
+  duringFundingSnapshot = undefined;
   markClearConflict = undefined;
   jest.mocked(inspectProviderComputeVm).mockResolvedValue({
     status: "missing",
@@ -303,5 +332,45 @@ postgresIt(
       [vm.id],
     );
     expect(rows).toHaveLength(1);
+  },
+);
+
+postgresIt(
+  "funding enforcement does not put back a copy read before a give-up",
+  async () => {
+    const vm = await failingVm();
+    // while enforcement reads the snapshot (from the count-2 row), the last
+    // attempt fails and gives up, and its stopped billing fails once
+    duringFundingSnapshot = async () => {
+      jest
+        .mocked(reconcileDedicatedHostPurchaseSessionForAccount)
+        .mockRejectedValueOnce(new Error("purchases unavailable"));
+      await expect(work(vm, "provision")).rejects.toThrow(
+        "purchases unavailable",
+      );
+    };
+    await enforceComputeVmFunding();
+    const marked = (await getComputeVmById(vm.id))!;
+    expect(marked.metadata?.billing?.enforcement?.state).toBe("at_risk");
+    expect(marked.metadata?.provision_failures).toMatchObject({
+      count: PROVISION_FAILURE_LIMIT,
+      stop_requested: true,
+    });
+    expect(marked.metadata?.provision_failures?.stopped_at).toBeTruthy();
+    expect(marked.desired_state).toBe("stopped");
+    // so the next reconcile finishes the give-up and bills it as stopped
+    jest.mocked(reconcileDedicatedHostPurchaseSessionForAccount).mockClear();
+    await work(marked, "reconcile");
+    const after = (await getComputeVmById(vm.id))!;
+    expect(after).toMatchObject({
+      state: "stopped",
+      billing_state: "stopped",
+    });
+    expect(after.metadata?.provision_failures).toBeUndefined();
+    expect(
+      jest
+        .mocked(reconcileDedicatedHostPurchaseSessionForAccount)
+        .mock.calls.map(([opts]: any) => opts.billing_state),
+    ).toEqual(["stopped"]);
   },
 );

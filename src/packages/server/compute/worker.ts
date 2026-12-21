@@ -571,19 +571,15 @@ async function transitionVmFunding(
     } else {
       await closeVmBilling(vm);
     }
-    vm = (await updateComputeVm(vm.id, {
-      funding_mode: target,
-      billing_state: "transitioning",
-      billing_updated_at: new Date(),
-      metadata: {
-        ...vm.metadata,
-        billing: {
-          ...vm.metadata?.billing,
-          funding_mode: target,
-          pending_funding_mode: null,
-        },
+    vm = (await updateVmPatchingBilling(
+      vm.id,
+      {
+        funding_mode: target,
+        billing_state: "transitioning",
+        billing_updated_at: new Date(),
       },
-    }))!;
+      () => ({ funding_mode: target, pending_funding_mode: null }),
+    ))!;
   }
   await reconcileVmBilling(
     vm,
@@ -715,32 +711,19 @@ export async function enforceComputeVmFunding() {
     const now = new Date();
     if (decision.action === "none") {
       if (previous?.state && previous.state !== "ok") {
-        await updateComputeVm(vm.id, {
-          metadata: {
-            ...vm.metadata,
-            billing: {
-              ...vm.metadata.billing,
-              enforcement: { state: "ok", recovered_at: now.toISOString() },
-            },
-          },
-        });
+        await updateVmPatchingBilling(vm.id, {}, () => ({
+          enforcement: { state: "ok", recovered_at: now.toISOString() },
+        }));
       }
       continue;
     }
     if (decision.action === "mark_at_risk") {
-      await updateComputeVm(vm.id, {
-        metadata: {
-          ...vm.metadata,
-          billing: {
-            ...vm.metadata.billing,
-            enforcement: {
-              ...decision,
-              first_detected_at:
-                previous?.first_detected_at ?? now.toISOString(),
-            },
-          },
+      await updateVmPatchingBilling(vm.id, {}, () => ({
+        enforcement: {
+          ...decision,
+          first_detected_at: previous?.first_detected_at ?? now.toISOString(),
         },
-      });
+      }));
       continue;
     }
     const deprovisionAfter =
@@ -752,21 +735,17 @@ export async function enforceComputeVmFunding() {
       vm.state === "stopped" &&
       new Date(deprovisionAfter).getTime() <= now.getTime()
     ) {
-      await updateComputeVm(vm.id, {
-        desired_state: "deleted",
-        state: "deleting",
-        metadata: {
-          ...vm.metadata,
-          billing: {
-            ...vm.metadata.billing,
-            enforcement: {
-              ...decision,
-              state: "deprovision_pending",
-              deprovision_after: deprovisionAfter,
-            },
+      await updateVmPatchingBilling(
+        vm.id,
+        { desired_state: "deleted", state: "deleting" },
+        () => ({
+          enforcement: {
+            ...decision,
+            state: "deprovision_pending",
+            deprovision_after: deprovisionAfter,
           },
-        },
-      });
+        }),
+      );
       await enqueueComputeWork({
         resource_id: vm.id,
         action: "delete",
@@ -774,26 +753,25 @@ export async function enforceComputeVmFunding() {
       });
       continue;
     }
-    await updateComputeVm(vm.id, {
-      desired_state: "stopped",
-      state: vm.state === "stopped" ? "stopped" : "stopping",
-      metadata: {
-        ...vm.metadata,
-        billing: {
-          ...vm.metadata.billing,
-          enforcement: {
-            ...decision,
-            state: "stopped_billing_blocked",
-            first_detected_at: previous?.first_detected_at ?? now.toISOString(),
-            stopped_at:
-              vm.state === "stopped"
-                ? (previous?.stopped_at ?? now.toISOString())
-                : previous?.stopped_at,
-            deprovision_after: deprovisionAfter,
-          },
-        },
+    await updateVmPatchingBilling(
+      vm.id,
+      {
+        desired_state: "stopped",
+        state: vm.state === "stopped" ? "stopped" : "stopping",
       },
-    });
+      () => ({
+        enforcement: {
+          ...decision,
+          state: "stopped_billing_blocked",
+          first_detected_at: previous?.first_detected_at ?? now.toISOString(),
+          stopped_at:
+            vm.state === "stopped"
+              ? (previous?.stopped_at ?? now.toISOString())
+              : previous?.stopped_at,
+          deprovision_after: deprovisionAfter,
+        },
+      }),
+    );
     if (vm.state !== "stopped" && vm.state !== "stopping") {
       await enqueueComputeWork({
         resource_id: vm.id,
@@ -2537,6 +2515,22 @@ async function updateVmPatchingMetadata(
     (row) => ({ ...updates, metadata: patch(row.metadata ?? {}) }),
   );
   return vm;
+}
+
+// The VM's billing.* keys from `billing`, patched on the locked row (see
+// updateVmPatchingMetadata): funding and enforcement write only these.
+async function updateVmPatchingBilling(
+  id: string,
+  updates: Partial<ComputeVmRow>,
+  billing: (current: Record<string, any>) => Record<string, any>,
+): Promise<ComputeVmRow | undefined> {
+  return await updateVmPatchingMetadata(id, updates, (metadata) => ({
+    ...metadata,
+    billing: {
+      ...(metadata.billing ?? {}),
+      ...billing(metadata.billing ?? {}),
+    },
+  }));
 }
 
 // An admin alert, sent once per VM generation for a given kind (the
