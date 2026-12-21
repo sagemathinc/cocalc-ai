@@ -7,6 +7,7 @@ import { PDFDocument, StandardFonts, rgb, type PDFFont } from "pdf-lib";
 
 import type { CommercialQuotePreview } from "@cocalc/conat/hub/api/commercial-orders";
 import { BILLING_EMAIL, BILLING_TAXID, COMPANY_NAME } from "@cocalc/util/theme";
+import { SUPPLIER_UK_VAT_FIELD_NAME } from "@cocalc/util/commercial-orders";
 
 const PAGE_WIDTH = 612;
 const PAGE_HEIGHT = 792;
@@ -86,6 +87,8 @@ export async function renderCommercialQuotePdf(opts: {
   issued_at: string;
   valid_until: string;
   preview: CommercialQuotePreview;
+  // the seller's UK VAT registration number, shown when set
+  supplier_uk_vat_number?: string;
 }): Promise<Buffer> {
   const pdf = await PDFDocument.create();
   const regular = await pdf.embedFont(StandardFonts.Helvetica);
@@ -156,10 +159,21 @@ export async function renderCommercialQuotePdf(opts: {
     color: rgb(0.12, 0.31, 0.56),
   });
   y -= 24;
-  drawLines(`${BILLING_EMAIL}  |  ${BILLING_TAXID}`, {
-    size: 9,
-    color: rgb(0.35, 0.4, 0.48),
-  });
+  drawLines(
+    [
+      BILLING_EMAIL,
+      BILLING_TAXID,
+      opts.supplier_uk_vat_number
+        ? `${SUPPLIER_UK_VAT_FIELD_NAME} ${opts.supplier_uk_vat_number}`
+        : undefined,
+    ]
+      .filter(Boolean)
+      .join("  |  "),
+    {
+      size: 9,
+      color: rgb(0.35, 0.4, 0.48),
+    },
+  );
   y -= 14;
   page.drawLine({
     start: { x: MARGIN, y },

@@ -45,6 +45,7 @@ import { getUsageStatusItems } from "./usage-status-items";
 import { openAccountSettings } from "./settings-routing";
 import { dispatchAccountUsageOverviewRefreshed } from "./membership-usage-events";
 import { UsageMeterDashboard } from "./usage-meter-dashboard";
+import { useIncludedAiEnabled } from "@cocalc/frontend/misc/use-included-ai";
 
 const { Paragraph, Text, Title } = Typography;
 
@@ -403,6 +404,7 @@ function renderAlertsGrid({
 function UsageLimitsSettingsContent(): ReactElement | null {
   const { account_id, details, error, loading, membership, refresh } =
     useMembershipSettingsData();
+  const includedAi = useIncludedAiEnabled();
   const [overviewRefreshToken, setOverviewRefreshToken] = useState(0);
   const {
     error: overviewError,
@@ -554,7 +556,10 @@ function UsageLimitsSettingsContent(): ReactElement | null {
           <Title level={4} style={{ marginBottom: 0 }}>
             Usage by resource
           </Title>
-          <UsageMeterDashboard meters={overview.meters} />
+          <UsageMeterDashboard
+            includedAi={includedAi}
+            meters={overview.meters}
+          />
         </>
       ) : overviewLoading ? (
         <Card size="small">

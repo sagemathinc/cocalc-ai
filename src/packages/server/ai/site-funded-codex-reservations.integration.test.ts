@@ -20,6 +20,8 @@ import {
   recordSiteFundedCodexUsageEvent,
   reconcileTerminalSiteFundedCodexReservations,
   reserveSiteFundedCodexTurn,
+  SITE_AI_GLOBAL_POOL_ID,
+  siteAiFundingPeriodBounds,
 } from "./site-funded-codex-reservations";
 
 beforeAll(async () => {
@@ -99,6 +101,45 @@ describe("site-funded Codex reservations", () => {
     await getPool().query("DELETE FROM site_ai_funding_periods");
     await getPool().query("DELETE FROM site_ai_account_holds");
     await getPool().query("DELETE FROM ai_sessions");
+  });
+
+  it("expires a leftover speech hold with no expiry when admitting a turn", async () => {
+    // Removed live voice made speech holds with expires_at 'infinity'.
+    await getPool().query("DELETE FROM site_ai_speech_reservations");
+    await reserveSiteFundedCodexTurn(options({ poolLimitMicrousd: 1_000_000 }));
+    const { start } = siteAiFundingPeriodBounds();
+    const reserved = async () =>
+      Number(
+        (
+          await getPool().query(
+            `SELECT reserved_microusd FROM site_ai_funding_periods
+             WHERE pool_id=$1 AND period_start=$2`,
+            [SITE_AI_GLOBAL_POOL_ID, start],
+          )
+        ).rows[0].reserved_microusd,
+      );
+    const requestId = uuid();
+    await getPool().query(
+      `INSERT INTO site_ai_speech_reservations
+         (request_id, account_id, period_start, reserved_microusd, status,
+          expires_at)
+       VALUES ($1, $2, $3, 100, 'active', 'infinity')`,
+      [requestId, uuid(), start],
+    );
+    await getPool().query(
+      `UPDATE site_ai_funding_periods SET reserved_microusd=reserved_microusd+100
+       WHERE pool_id=$1 AND period_start=$2`,
+      [SITE_AI_GLOBAL_POOL_ID, start],
+    );
+    const before = await reserved();
+    const opts = options({ poolLimitMicrousd: 1_000_000 });
+    expect((await reserveSiteFundedCodexTurn(opts)).allowed).toBe(true);
+    const hold = await getPool().query(
+      "SELECT status FROM site_ai_speech_reservations WHERE request_id=$1",
+      [requestId],
+    );
+    expect(hold.rows[0].status).toBe("expired");
+    expect(await reserved()).toBe(before - 100 + poolReservation(opts));
   });
 
   it("atomically refuses reservations beyond the global pool", async () => {

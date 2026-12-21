@@ -37,12 +37,10 @@ export async function reserveSiteFundedSpeechGlobalLocal({
   requestId,
   accountId,
   reservedMicrousd,
-  persistent = false,
 }: {
   requestId: string;
   accountId: string;
   reservedMicrousd: number;
-  persistent?: boolean;
 }): Promise<SiteFundedSpeechGlobalReservation> {
   if (!Number.isSafeInteger(reservedMicrousd) || reservedMicrousd <= 0) {
     throw new Error("reservedMicrousd must be a positive safe integer");
@@ -74,10 +72,13 @@ export async function reserveSiteFundedSpeechGlobalLocal({
        WHERE pool_id=$1 AND period_start=$2 FOR UPDATE`,
       [SITE_AI_GLOBAL_POOL_ID, start],
     );
+    // Holds without an expiry ('infinity') were made only by the removed live
+    // voice feature, whose own cleanup released them; expire any left over.
     const expired = await client.query(
       `UPDATE site_ai_speech_reservations SET
          status='expired', completed_at=NOW()
-       WHERE period_start=$1 AND status='active' AND expires_at<=NOW()
+       WHERE period_start=$1 AND status='active'
+         AND (expires_at<=NOW() OR expires_at='infinity')
        RETURNING reserved_microusd`,
       [start],
     );
@@ -149,7 +150,7 @@ export async function reserveSiteFundedSpeechGlobalLocal({
         accountId,
         start,
         reservedMicrousd,
-        persistent ? "infinity" : new Date(Date.now() + RESERVATION_TTL_MS),
+        new Date(Date.now() + RESERVATION_TTL_MS),
       ],
     );
     await client.query(

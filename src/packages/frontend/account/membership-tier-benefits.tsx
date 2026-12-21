@@ -10,6 +10,7 @@ import {
   type MembershipTierPresentation,
   type MembershipTierPresentationInput,
 } from "@cocalc/util/membership-tier-presentation";
+import { useIncludedAiEnabled } from "@cocalc/frontend/misc/use-included-ai";
 
 const { Text } = Typography;
 
@@ -19,8 +20,13 @@ export type MembershipTierWithPresentation = MembershipTierPresentationInput & {
 
 function getPresentation(
   tier: MembershipTierWithPresentation,
+  includedAi: boolean,
 ): MembershipTierPresentation {
-  return tier.presentation ?? buildMembershipTierPresentation(tier);
+  // A server-built presentation assumes the site funds AI.
+  if (!includedAi) return buildMembershipTierPresentation(tier, { includedAi });
+  return (
+    tier.presentation ?? buildMembershipTierPresentation(tier, { includedAi })
+  );
 }
 
 function BulletList({ items, limit }: { items: string[]; limit?: number }) {
@@ -61,7 +67,7 @@ export function MembershipTierBenefitTags({
   limit?: number;
   tier: MembershipTierWithPresentation;
 }) {
-  const presentation = getPresentation(tier);
+  const presentation = getPresentation(tier, useIncludedAiEnabled());
   const items = presentation.benefits.slice(0, limit);
   if (items.length === 0) return null;
   return (
@@ -82,7 +88,7 @@ export function MembershipTierBenefits({
   showBilling?: boolean;
   tier: MembershipTierWithPresentation;
 }) {
-  const presentation = getPresentation(tier);
+  const presentation = getPresentation(tier, useIncludedAiEnabled());
 
   if (compact) {
     const benefits =

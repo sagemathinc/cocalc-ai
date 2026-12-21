@@ -3,6 +3,7 @@ import {
   buildCodexOnboardingPrompt,
   codexAvailableForOnboarding,
   codexOnboardingFundingDescription,
+  codexOnboardingUnavailableMessage,
 } from "./codex";
 
 function source(
@@ -110,5 +111,27 @@ describe("Codex onboarding availability", () => {
         source({ source: "site-api-key", hasSiteApiKey: true }),
       ),
     ).toContain("no per-prompt CoCalc charges");
+  });
+});
+
+describe("Codex onboarding when Codex cannot start", () => {
+  it("OFF: says AI uses your own subscription or API key", () => {
+    for (const value of [
+      source({ siteFundedCodex: { enabled: false } as any }),
+      source({}),
+      undefined,
+    ]) {
+      expect(codexOnboardingUnavailableMessage(value)).toMatch(
+        /^AI in CoCalc uses your own subscription or API key\./,
+      );
+    }
+  });
+
+  it("ON: does not say AI is bring-your-own only", () => {
+    const message = codexOnboardingUnavailableMessage(
+      source({ siteFundedCodex: { enabled: true } as any }),
+    );
+    expect(message).not.toMatch(/uses your own subscription/);
+    expect(message).toMatch(/not available for this account/);
   });
 });

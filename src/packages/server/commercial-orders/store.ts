@@ -53,6 +53,7 @@ import type {
 } from "@cocalc/conat/hub/api/commercial-orders";
 import type {
   CommercialCollectionState,
+  CommercialCurrency,
   CommercialEventSource,
   CommercialFulfillmentState,
   CommercialInvoice,
@@ -68,6 +69,7 @@ import type {
   CommercialWorkflowState,
 } from "@cocalc/util/commercial-orders";
 import { getDiagnosticAmounts } from "./diagnostic-amounts";
+import { assertCommercialCurrencyEnabled } from "./feature-flags";
 import { COMMERCIAL_ORDER_DOCUMENT_MAX_BYTES } from "@cocalc/util/commercial-orders";
 import { registerCommercialOrderBillingAccount } from "./billing-authority";
 import {
@@ -97,6 +99,7 @@ import {
 } from "./state";
 import { recordCommercialOperator } from "./observability";
 import { renderCommercialQuotePdf } from "./quote-document";
+import { supplierUkVatNumber } from "./supplier-tax";
 
 type Queryable = PoolClient | ReturnType<typeof getPool>;
 
@@ -806,6 +809,9 @@ export async function createCommercialOrder(
       return await loadOrder(client, replay);
     }
     if (!opts.account_id) throw Error("account_id is required");
+    await assertCommercialCurrencyEnabled(
+      normalized.currency as CommercialCurrency,
+    );
     const id = randomUUID();
     const orderNumber = `AR-${new Date().getUTCFullYear()}-${id.slice(0, 8).toUpperCase()}`;
     await client.query(
@@ -962,6 +968,9 @@ export async function listCommercialOrders(
     add("o.updated_at < ?::timestamptz", opts.stale_before);
   if (opts.next_action_due_before)
     add("o.next_action_due_at < ?::timestamptz", opts.next_action_due_before);
+  if (`${opts.currency ?? ""}`.trim())
+    add("o.currency=?", normalizeCurrency(opts.currency));
+  // Amounts compare within each order's own currency; there is no conversion.
   if (opts.min_amount)
     add(
       "o.agreed_total >= ?::numeric",
@@ -1235,6 +1244,32 @@ function assertNoActiveStripeQuote(
   }
 }
 
+// Quotes, invoices and payments carry their own currency and are never
+// converted, so an order's currency may only change while no live quote,
+// invoice or payment exists in the old one.
+function assertCurrencyChangeAllowed(order: CommercialOrder): void {
+  const quote = order.quotes.find(({ status }) => status !== "void");
+  const invoice = order.invoices.find(
+    ({ status }) => !["void", "failed"].includes(status),
+  );
+  const payment = order.payments.find(
+    ({ status }) => !["failed", "canceled"].includes(status),
+  );
+  if (quote) {
+    throw Error(
+      `currency cannot change while quote ${quote.quote_number} is ${quote.status}; void it first`,
+    );
+  }
+  if (invoice) {
+    throw Error(
+      "currency cannot change while the order has a non-void invoice; void it first",
+    );
+  }
+  if (payment) {
+    throw Error("currency cannot change after a payment has been recorded");
+  }
+}
+
 async function assertNoUnresolvedProviderOperations(
   client: Queryable,
   orderId: string,
@@ -1337,6 +1372,19 @@ async function applyCommercialOrderUpdate(
       ) {
         throw Error(
           "financial terms are locked after an invoice is created; void it before revising the order",
+        );
+      }
+      if (changes.currency != null && changes.currency !== before.currency) {
+        // Older clients resend every field with a hardcoded "usd", so a
+        // currency change is only applied when the caller confirms it.
+        if (opts.currency_change_confirmed !== true) {
+          throw Error(
+            `this request would change the order currency from ${before.currency.toUpperCase()} to ${`${changes.currency}`.toUpperCase()}; reload the order and confirm the currency change (an outdated client may be resending a stale currency)`,
+          );
+        }
+        assertCurrencyChangeAllowed(before);
+        await assertCommercialCurrencyEnabled(
+          changes.currency as CommercialCurrency,
         );
       }
       if (approvedTermsChange && before.approved_at && !revision) {
@@ -1699,11 +1747,13 @@ export async function issueCommercialQuote(
     const sequence = Number(rows[0]?.count ?? 0) + 1;
     const quoteNumber = `Q-${before.order_number.replace(/^AR-/i, "")}-${`${sequence}`.padStart(2, "0")}`;
     const issuedAt = new Date().toISOString();
+    const supplierUkVat = await supplierUkVatNumber(preview.currency);
     const document = await renderCommercialQuotePdf({
       quote_number: quoteNumber,
       issued_at: issuedAt,
       valid_until: validUntil,
       preview,
+      supplier_uk_vat_number: supplierUkVat,
     });
     if (!document.length || document.length > 2_097_152) {
       throw Error("generated quote document exceeds the 2 MiB storage limit");
@@ -1727,6 +1777,8 @@ export async function issueCommercialQuote(
       po_number: preview.po_number ?? null,
       customer_reference: preview.customer_reference ?? null,
       quote_memo: preview.quote_memo ?? null,
+      // what the document shows (GBP only)
+      ...(supplierUkVat ? { supplier_uk_vat_number: supplierUkVat } : {}),
     };
     const idempotencyKey = commercialIdempotencyKey(
       "quote-document",
@@ -2649,7 +2701,11 @@ export async function recordManualCommercialPayment(
 ): Promise<CommercialOrder> {
   assertProviderMutationEnums({ source: opts.source, method: opts.method });
   const amount = normalizePositiveMoney(opts.amount, "payment amount");
-  const currency = normalizeCurrency(opts.currency);
+  // An omitted currency means "the order's currency"; an explicit one must
+  // match it. Payments are never converted between currencies.
+  const requestedCurrency = `${opts.currency ?? ""}`.trim()
+    ? normalizeCurrency(opts.currency)
+    : undefined;
   const reference = `${opts.evidence_reference ?? ""}`.trim();
   if (!reference) throw Error("a non-sensitive evidence reference is required");
   return await mutateOrder(
@@ -2663,8 +2719,11 @@ export async function recordManualCommercialPayment(
       if (before.collection_mode === "complimentary") {
         throw Error("a complimentary order cannot accept payment");
       }
+      const currency = requestedCurrency ?? before.currency;
       if (currency !== before.currency)
-        throw Error("payment currency does not match the order");
+        throw Error(
+          `payment currency ${currency.toUpperCase()} does not match the order currency ${before.currency.toUpperCase()}`,
+        );
       const alreadyPaid = before.payments
         .filter(({ status }) => status === "succeeded")
         .reduce(
@@ -4370,7 +4429,7 @@ export async function backfillCommercialOrders(
           "record_payment",
         ),
         amount: payment.amount,
-        currency: entry.candidate.currency ?? "usd",
+        currency: entry.candidate.currency,
         received_at: payment.received_at,
         method: payment.method,
         evidence_reference: payment.evidence_reference,

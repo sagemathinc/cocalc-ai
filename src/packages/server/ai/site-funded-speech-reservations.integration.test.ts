@@ -6,6 +6,7 @@
 import getPool from "@cocalc/database/pool";
 import { after, before } from "@cocalc/server/test";
 import { uuid } from "@cocalc/util/misc";
+import { SITE_AI_GLOBAL_POOL_ID } from "./site-funded-codex-reservations";
 import {
   finishSiteFundedSpeechGlobalLocal,
   reserveSiteFundedSpeechGlobalLocal,
@@ -143,23 +144,34 @@ describe("site-funded speech global reservations", () => {
     });
   });
 
-  it("keeps a live reservation active until closure is reconciled", async () => {
-    const requestId = uuid();
+  it("expires a legacy hold with no expiry when the next hold is made", async () => {
+    // Removed live voice made holds with expires_at 'infinity'.
+    const legacy = uuid();
     await reserveSiteFundedSpeechGlobalLocal({
-      requestId,
+      requestId: legacy,
       accountId: uuid(),
       reservedMicrousd: 100,
-      persistent: true,
     });
-    const { rows } = await getPool().query(
-      `SELECT status, expires_at::text AS expires_at
-       FROM site_ai_speech_reservations WHERE request_id=$1`,
-      [requestId],
+    await getPool().query(
+      `UPDATE site_ai_speech_reservations SET expires_at='infinity'
+       WHERE request_id=$1`,
+      [legacy],
     );
-    expect(rows[0]).toMatchObject({ status: "active", expires_at: "infinity" });
-    await finishSiteFundedSpeechGlobalLocal({
-      requestId,
-      status: "released",
+    await reserveSiteFundedSpeechGlobalLocal({
+      requestId: uuid(),
+      accountId: uuid(),
+      reservedMicrousd: 200,
     });
+    const hold = await getPool().query(
+      "SELECT status FROM site_ai_speech_reservations WHERE request_id=$1",
+      [legacy],
+    );
+    expect(hold.rows[0].status).toBe("expired");
+    const period = await getPool().query(
+      `SELECT reserved_microusd FROM site_ai_funding_periods
+       WHERE pool_id=$1`,
+      [SITE_AI_GLOBAL_POOL_ID],
+    );
+    expect(Number(period.rows[0].reserved_microusd)).toBe(200);
   });
 });

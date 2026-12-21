@@ -22,6 +22,7 @@ const setOtherSettings = jest.fn();
 const localStorage = new globalThis.Map<string, unknown>();
 
 let accountId = "account-1";
+let impersonation: unknown = null;
 let activeProjectTab: string | undefined;
 let dismissals: Record<string, number> = {};
 let projectMap = Map<string, any>();
@@ -71,7 +72,7 @@ jest.mock("@cocalc/frontend/app-framework", () => ({
     if (store === "account" && field === "account_id") return accountId;
     if (store === "account" && field === "is_ready") return true;
     if (store === "account" && field === "is_logged_in") return true;
-    if (store === "account" && field === "impersonation") return null;
+    if (store === "account" && field === "impersonation") return impersonation;
     if (store === "account" && field === "other_settings") {
       return { get: () => dismissals };
     }
@@ -137,6 +138,7 @@ describe("SiteLicenseClaimBanner", () => {
     jest.clearAllMocks();
     localStorage.clear();
     accountId = "account-1";
+    impersonation = null;
     activeProjectTab = undefined;
     dismissals = {};
     projectMap = Map<string, any>();
@@ -156,6 +158,20 @@ describe("SiteLicenseClaimBanner", () => {
       }),
     );
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(getClaimableMembershipPackages).toHaveBeenCalledWith({
+      include_claimed_site_license_pools: true,
+      site_only: true,
+    });
+  });
+
+  it("shows the same banner while an admin impersonates the user", async () => {
+    impersonation = { active: true, subject_account_id: "account-1" };
+    getClaimableMembershipPackages.mockResolvedValue([opportunity()]);
+    render(<Harness />);
+
+    expect(
+      await screen.findByRole("button", { name: "Claim now" }),
+    ).toBeTruthy();
     expect(getClaimableMembershipPackages).toHaveBeenCalledWith({
       include_claimed_site_license_pools: true,
       site_only: true,

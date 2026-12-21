@@ -4,6 +4,7 @@
  */
 
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
+import type { CommercialCurrency } from "@cocalc/util/commercial-orders";
 
 export const COMMERCIAL_RECEIVABLES_FLAGS = {
   visible: "commercial_receivables_visible",
@@ -27,6 +28,8 @@ export const COMMERCIAL_ACTION_CAPABILITIES = {
   listAssignees: "visible",
   get: "visible",
   events: "visible",
+  // Read-only report; attached bays forward it to the seed like any other read.
+  siteLicenseRevenueAnalytics: "visible",
   stripeQuotePreview: "visible",
   quotePreview: "visible",
   quoteDocument: "visible",
@@ -103,4 +106,30 @@ export async function getCommercialReceivablesCapabilities(): Promise<
       settings[setting] === true,
     ]),
   ) as Record<CommercialReceivablesCapability, boolean>;
+}
+
+// Rollout fence for currencies other than USD. While a currency's setting is
+// off, no order may be created in it or changed to it; existing orders in that
+// currency are still readable and workable. Enable only after the seed bay's
+// schema sync has run and every hub and admin frontend is on a version that
+// understands the currency (older code would misreport or refuse its rows).
+export const COMMERCIAL_CURRENCY_FLAGS: Partial<
+  Record<CommercialCurrency, "commercial_receivables_gbp_enabled">
+> = {
+  gbp: "commercial_receivables_gbp_enabled",
+};
+
+export async function assertCommercialCurrencyEnabled(
+  currency: CommercialCurrency,
+): Promise<void> {
+  const setting = COMMERCIAL_CURRENCY_FLAGS[currency];
+  if (setting == null) return;
+  const settings = await getServerSettings();
+  if (settings[setting] === true) return;
+  throw Object.assign(
+    Error(
+      `new ${currency.toUpperCase()} commercial orders are disabled: enable the site setting '${setting}' (only after every hub and admin frontend runs a ${currency.toUpperCase()}-capable version); existing ${currency.toUpperCase()} orders are unaffected`,
+    ),
+    { code: 503 },
+  );
 }
