@@ -9,6 +9,7 @@ import userEvent from "@testing-library/user-event";
 import { ConfigProvider } from "antd";
 import type { ReactElement } from "react";
 import KeptCloudHomes, {
+  focusKeptCloudHomes,
   KeptCloudHomesBanner,
   KEPT_HOME_DELETE_TEXT,
   listAllKeptCloudHomes,
@@ -449,6 +450,49 @@ describe("KeptCloudHomesBanner", () => {
       />,
     );
     expect(screen.getByText(/You are keeping/)).toBeInTheDocument();
+  });
+
+  it("by keyboard: the review action moves the focus to the kept /home heading, and the banner closes", async () => {
+    const scrolled = jest.fn();
+    Element.prototype.scrollIntoView = scrolled;
+    render(
+      <>
+        <KeptCloudHomesBanner
+          volumes={[{ ...base, stored_bytes: null }]}
+          onReview={focusKeptCloudHomes}
+          storage={store()}
+        />
+        <KeptCloudHomes
+          api={
+            {
+              listCloudVolumes: async () => [
+                { ...kept, expires_at: null, renew_days: null },
+              ],
+            } as any
+          }
+          runFreshAuthAction={async () => true}
+          newIdempotencyKey={() => "k"}
+        />
+      </>,
+    );
+    const heading = await screen.findByRole("heading", {
+      name: "Kept /home data",
+    });
+    const review = screen.getByRole("button", {
+      name: "Review kept /home data",
+    });
+    await userEvent.tab();
+    // (the banner's controls come first)
+    while (document.activeElement !== review) await userEvent.tab();
+    await userEvent.keyboard("{Enter}");
+    expect(heading).toHaveFocus();
+    expect(scrolled).toHaveBeenCalledWith({ block: "start" });
+    // the close control, by keyboard too
+    review.focus();
+    const close = screen.getByRole("button", { name: /close/i });
+    while (document.activeElement !== close) await userEvent.tab();
+    await userEvent.keyboard("{Enter}");
+    expect(screen.queryByText(/You are keeping/)).toBeNull();
   });
 
   it("shows nothing without kept /home, and no size when none is measured", () => {

@@ -326,9 +326,16 @@ export default function KeptCloudHomes({
   ];
 
   return (
-    <section aria-labelledby="kept-cloud-home-title" style={{ marginTop: 28 }}>
+    <section aria-labelledby={KEPT_HOMES_TITLE_ID} style={{ marginTop: 28 }}>
       {modalContextHolder}
-      <Title level={4} id="kept-cloud-home-title" style={{ marginBottom: 4 }}>
+      <Title
+        level={4}
+        id={KEPT_HOMES_TITLE_ID}
+        // (focusable by script only: the banner's review action moves the
+        //  focus here)
+        tabIndex={-1}
+        style={{ marginBottom: 4 }}
+      >
         Kept /home data
       </Title>
       <Paragraph style={{ color: UI_COLORS.secondary }}>
@@ -370,6 +377,19 @@ const BANNER_KEY = "cocalc-kept-cloud-home-banner-dismissed";
 /** The reminder at the top of the VMs page that kept /home data is still
  * stored, and billed, until deleted (it is never deleted automatically).
  * Dismissing it hides it for two weeks, on this browser. */
+const KEPT_HOMES_TITLE_ID = "kept-cloud-home-title";
+
+/** Bring the kept /home section into view and move the focus to its
+ * heading (keyboard and screen reader users land where they were sent). */
+export function focusKeptCloudHomes(): boolean {
+  const title = document.getElementById(KEPT_HOMES_TITLE_ID);
+  if (!title) return false;
+  // (no smooth scroll: it is motion, and the focus moves anyway)
+  title.scrollIntoView?.({ block: "start" });
+  title.focus({ preventScroll: true });
+  return true;
+}
+
 export function KeptCloudHomesBanner({
   volumes,
   onReview,

@@ -208,7 +208,10 @@ import { CloudDriveBackupNote } from "./compute-vm-cloud-drive";
 import ComputeVmDeleteDialog, {
   type CloudHomeOnDelete,
 } from "./compute-vm-delete-dialog";
-import KeptCloudHomes, { KeptCloudHomesBanner } from "./compute-vm-kept-homes";
+import KeptCloudHomes, {
+  focusKeptCloudHomes,
+  KeptCloudHomesBanner,
+} from "./compute-vm-kept-homes";
 import CloudHomeSaveStatus, {
   canSaveCloudHomeNow,
 } from "./compute-vm-cloud-home-status";
@@ -6136,11 +6139,7 @@ export function ProjectComputeVms({
         )}
       <KeptCloudHomesBanner
         volumes={keptHomes}
-        onReview={() =>
-          document
-            .getElementById("kept-cloud-home-title")
-            ?.scrollIntoView({ behavior: "smooth", block: "start" })
-        }
+        onReview={() => void focusKeptCloudHomes()}
       />
       {notice && (
         <Alert
