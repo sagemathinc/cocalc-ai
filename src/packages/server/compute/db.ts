@@ -1011,7 +1011,10 @@ export async function enqueueComputeReconciliation(limit = 100) {
        -- An intentional stop on a provider whose stop does not keep the
        -- instance (e.g. Nebius) deletes it while retaining its disks.
        -- Provider inventory still detects an unexpected live instance.
-       AND NOT (provider = ANY($2::text[]) AND desired_state='stopped' AND state='stopped')
+       -- A stop after provision failures that is not finished (still
+       -- marked) is always reconciled, so that it finishes.
+       AND NOT (provider = ANY($2::text[]) AND desired_state='stopped' AND state='stopped'
+                AND COALESCE(metadata->'provision_failures'->>'stop_requested', '') <> 'true')
      ORDER BY updated_at ASC LIMIT $1`,
     [
       limit,

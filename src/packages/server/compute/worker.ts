@@ -2581,6 +2581,9 @@ async function followNewerIntent(vm: ComputeVmRow | undefined) {
 // billing unchanged.
 // The terminal writes are fenced on this give-up's mark: an owner's delete
 // or new start meanwhile (e.g. during the inspection) is followed instead.
+// The mark is cleared last, after billing and the event: a failure before
+// that (e.g. the billing call) leaves the give-up marked, and reconcile,
+// which always includes a marked VM, finishes it. Every step repeats safely.
 async function finishStopAfterProvisionFailures(
   vm: ComputeVmRow,
   error: string,
@@ -2613,9 +2616,7 @@ async function finishStopAfterProvisionFailures(
   if (instanceMayExist) {
     // (stopCurrentVm itself follows an intent that changes during the stop)
     await stopCurrentVm(current, error);
-    const claim = await updateVmIf(vm.id, stillCurrent, (row) => ({
-      metadata: withoutProvisionFailures(row.metadata),
-    }));
+    const claim = await updateVmIf(vm.id, stillCurrent, () => ({}));
     if (!claim.applied) return;
     stopped = claim.vm!;
     await updateComputeInstance(stopped, {
@@ -2629,7 +2630,6 @@ async function finishStopAfterProvisionFailures(
       state: "stopped",
       stopped_at: row.stopped_at ?? new Date(),
       error,
-      metadata: withoutProvisionFailures(row.metadata),
     }));
     if (!claim.applied) return await followNewerIntent(claim.vm);
     stopped = claim.vm!;
@@ -2645,12 +2645,16 @@ async function finishStopAfterProvisionFailures(
     vm: stopped,
     actor_kind: "worker",
     action: "provision_failed",
-    idempotency_key: `provision-failed:${vm.id}:${vm.instance_generation}:${Date.now()}`,
+    // (the same key when a resumed give-up records it again)
+    idempotency_key: `provision-failed:${vm.id}:${vm.instance_generation}:${current.metadata?.provision_failures?.last_at ?? ""}`,
     old_state: oldState,
     new_state: "stopped",
     status: "failure",
     details: { attempts, error },
   });
+  await updateVmIf(vm.id, stillCurrent, (row) => ({
+    metadata: withoutProvisionFailures(row.metadata),
+  }));
 }
 
 async function provisionOnce(

@@ -28,6 +28,8 @@ let createdIp = "1.2.3.4";
 // id unlike the name; "unreported": assigned, but the create does not return it
 let instanceIds: "name" | "assigned" | "unreported" = "name";
 let providerStopError: Error | undefined;
+// the next call that bills the VM as stopped fails with this
+let stoppedBillingError: Error | undefined;
 let inspectError: Error | undefined;
 let vmRow: any;
 // one ordered log of provider calls and the writes that follow a stop
@@ -152,6 +154,11 @@ jest.mock("../cloud/dns", () => ({
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
   reconcileDedicatedHostPurchaseSessionForAccount: async (opts: any) => {
+    if (opts.billing_state === "stopped" && stoppedBillingError) {
+      const err = stoppedBillingError;
+      stoppedBillingError = undefined;
+      throw err;
+    }
     log.push(`billing:${opts.billing_state}`);
   },
   closeDedicatedHostPurchaseSessionForAccount: async () => {
@@ -346,6 +353,7 @@ beforeEach(() => {
   createdIp = "1.2.3.4";
   instanceIds = "name";
   providerStopError = undefined;
+  stoppedBillingError = undefined;
   inspectError = undefined;
   beforeNextConditionalUpdate = undefined;
   onGiveUpInspect = undefined;
@@ -873,4 +881,66 @@ describe("admin alerts", () => {
     ]);
     expect(alerts).toHaveLength(1);
   });
+});
+
+describe("a give-up whose stopped billing fails", () => {
+  it.each(["gcp", "nebius"] as const)(
+    "%s: is finished by later reconciles, billed stopped, recorded once",
+    async (provider) => {
+      vmRow = vm(provider);
+      createFailures = PROVISION_FAILURE_LIMIT;
+      await expect(work("provision", spaced(0))).rejects.toThrow();
+      await expect(work("reconcile", spaced(1))).rejects.toThrow();
+      stoppedBillingError = new Error("purchases unavailable");
+      await expect(work("reconcile", spaced(2))).rejects.toThrow(
+        "purchases unavailable",
+      );
+      expect(vmRow.billing_state).toBe("pending");
+      // still marked, so reconcile finishes it
+      expect(vmRow.metadata.provision_failures.stop_requested).toBe(true);
+      expect(events.map((e) => e.action)).not.toContain("provision_failed");
+      for (let i = 3; i <= 5; i += 1) {
+        await work("reconcile", spaced(i));
+      }
+      expect(vmRow).toMatchObject({
+        state: "stopped",
+        desired_state: "stopped",
+        billing_state: "stopped",
+        error: `could not start after ${PROVISION_FAILURE_LIMIT} attempts: Error: provider exploded`,
+      });
+      expect(vmRow.metadata.provision_failures).toBeUndefined();
+      expect(
+        events.filter((e) => e.action === "provision_failed"),
+      ).toHaveLength(1);
+      expect(providerStops()).toBe(0);
+    },
+  );
+
+  it.each(["gcp", "nebius"] as const)(
+    "%s: with an instance stopped at the provider, too",
+    async (provider) => {
+      vmRow = vm(provider);
+      await expect(work("provision", spaced(0))).rejects.toThrow();
+      await expect(work("reconcile", spaced(1))).rejects.toThrow();
+      stoppedBillingError = new Error("purchases unavailable");
+      await expect(work("reconcile", spaced(2))).rejects.toThrow(
+        "purchases unavailable",
+      );
+      expect(vmRow.billing_state).toBe("running");
+      expect(vmRow.metadata.provision_failures.stop_requested).toBe(true);
+      for (let i = 3; i <= 5; i += 1) {
+        await work("reconcile", spaced(i));
+      }
+      expect(vmRow).toMatchObject({
+        state: "stopped",
+        desired_state: "stopped",
+        billing_state: "stopped",
+        error: giveUpError,
+      });
+      expect(vmRow.metadata.provision_failures).toBeUndefined();
+      expect(
+        events.filter((e) => e.action === "provision_failed"),
+      ).toHaveLength(1);
+    },
+  );
 });

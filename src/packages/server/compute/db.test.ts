@@ -996,6 +996,17 @@ describe("compute VM durable state", () => {
     expect(work.rows).toEqual([]);
   });
 
+  it("reconciles a stopped Nebius VM whose stop after provision failures is unfinished", async () => {
+    const vm = await insertComputeVm(vmInput({ provider: "nebius" }));
+    await getPool().query(
+      `UPDATE compute_vms SET state='stopped', desired_state='stopped',
+         metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb), '{provision_failures}', $2::jsonb)
+       WHERE id=$1`,
+      [vm.id, { count: 3, stop_requested: true }],
+    );
+    expect(await enqueueComputeReconciliation()).toBe(1);
+  });
+
   it("turns running leases into durable emergency-stop reconciliation", async () => {
     const vm = await insertComputeVm(vmInput());
     expect(await enqueueComputeEmergencyStops()).toBe(1);
