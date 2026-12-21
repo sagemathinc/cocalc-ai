@@ -20,6 +20,7 @@ export function getApiKey(req: Request): string {
 
 export async function getAccountFromApiKey(
   req: Request,
+  opts: { allowHostMonitoringKey?: boolean } = {},
 ): Promise<ApiKeyPrincipal | undefined> {
-  return await getAccountWithApiKey(getApiKey(req));
+  return await getAccountWithApiKey(getApiKey(req), opts);
 }

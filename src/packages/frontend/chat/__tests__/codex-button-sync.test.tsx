@@ -246,6 +246,10 @@ jest.mock("../use-codex-payment-source", () => ({
     jest
       .requireActual("../use-codex-payment-source")
       .getCodexModelPayer(...args),
+  displayedCodexPaymentSource: (...args: any[]) =>
+    jest
+      .requireActual("../use-codex-payment-source")
+      .displayedCodexPaymentSource(...args),
 }));
 
 describe("CodexConfigButton", () => {

@@ -75,3 +75,49 @@ describe("nebius_spot_headroom_percent (#684)", () => {
     }
   });
 });
+
+describe("commercial_receivables_uk_vat_number", () => {
+  const valid = site_settings_conf.commercial_receivables_uk_vat_number
+    .valid as (val: string) => boolean;
+
+  test("is off unless set", () => {
+    expect(
+      site_settings_conf.commercial_receivables_uk_vat_number.default,
+    ).toBe("");
+    expect(valid("")).toBe(true);
+    expect(valid("  ")).toBe(true);
+  });
+
+  test("accepts the HMRC formats, with or without group spaces", () => {
+    for (const value of [
+      "GB123456789",
+      "GB 123 4567 89",
+      " GB 123 4567 89 ",
+      "GB123456789012",
+      "GB 123 4567 89 012",
+      "GBGD123",
+      "GBGD 123",
+      "GBHA456",
+      "GB HA 456",
+    ]) {
+      expect(valid(value)).toBe(true);
+    }
+  });
+
+  test("rejects anything else", () => {
+    for (const value of [
+      "123456789",
+      "gb123456789",
+      "GB12345678",
+      "GB1234567890",
+      "GB  123456789",
+      "GBXX123",
+      "GBGD1234",
+      "DE123456789",
+      "GB 123 4567 89\nInjected line",
+      "GB 123 4567 89 – x",
+    ]) {
+      expect(valid(value)).toBe(false);
+    }
+  });
+});

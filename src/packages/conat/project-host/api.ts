@@ -216,8 +216,12 @@ export interface HostPodmanSnapshotResponse {
 
 export const HOST_RUNTIME_LOG_SOURCES = [
   "project-host",
+  // stdout/stderr (crash traces) of the components whose debug log rotates
+  "project-host-stdio",
   "conat-router",
+  "conat-router-stdio",
   "conat-persist",
+  "conat-persist-stdio",
   "host-agent",
   "acp-worker",
   "cloudflared",

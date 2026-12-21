@@ -36,6 +36,30 @@ describe("billing authority account attribution", () => {
     expect(billingAuthorityAccountIds(command)).toEqual([TARGET, ACTOR]);
   });
 
+  it("does not govern a site-license request by the package owner", () => {
+    const call = (name: string) => ({
+      kind: "hub-api" as const,
+      call: {
+        name,
+        args: [
+          { account_id: ACTOR, owner_account_id: TARGET, package_id: "p" },
+        ],
+      },
+    });
+    // the requester only: the package owner's billing state isn't theirs
+    expect(
+      billingAuthorityAccountIds(
+        call("purchases.requestSiteLicensePool") as any,
+      ),
+    ).toEqual([ACTOR]);
+    // other calls still govern an owner they act for
+    expect(
+      billingAuthorityAccountIds(
+        call("purchases.updateMembershipPackage") as any,
+      ),
+    ).toEqual([TARGET, ACTOR]);
+  });
+
   it("does not trust business metadata as actor or account identity", () => {
     const command = {
       kind: "http" as const,

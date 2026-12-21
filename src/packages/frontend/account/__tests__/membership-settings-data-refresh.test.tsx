@@ -10,11 +10,12 @@ import { useMembershipSettingsData } from "../membership-settings-data";
 const api = jest.fn();
 const getClaimableMembershipPackages = jest.fn();
 const getMembershipDetails = jest.fn();
+let accountId = "account-1";
 
 jest.mock("@cocalc/frontend/app-framework", () => {
   const React = jest.requireActual("react");
   return {
-    useTypedRedux: () => "account-1",
+    useTypedRedux: () => accountId,
     useAsyncEffect: (effect: any, dependencies: unknown[]) => {
       React.useEffect(() => {
         let mounted = true;
@@ -68,6 +69,7 @@ describe("useMembershipSettingsData refresh events", () => {
       selected: { class: "free", source: "free" },
     });
     getClaimableMembershipPackages.mockResolvedValue([]);
+    accountId = "account-1";
   });
 
   it("reloads membership details when membership changes elsewhere", async () => {
@@ -79,5 +81,61 @@ describe("useMembershipSettingsData refresh events", () => {
     });
 
     await waitFor(() => expect(getMembershipDetails).toHaveBeenCalledTimes(2));
+  });
+
+  it("reloads claimable packages on cocalc:membership-changed", async () => {
+    getClaimableMembershipPackages.mockResolvedValueOnce([
+      { kind: "site", package_id: "pool-1", seat_status: "claimable" },
+    ]);
+    const { result } = renderHook(() => useMembershipSettingsData());
+    await waitFor(() =>
+      expect(result.current.claimablePackages[0]?.seat_status).toBe(
+        "claimable",
+      ),
+    );
+    const version = result.current.dataVersion;
+
+    getClaimableMembershipPackages.mockResolvedValueOnce([
+      { kind: "site", package_id: "pool-1", seat_status: "pending" },
+    ]);
+    act(() => {
+      window.dispatchEvent(new Event("cocalc:membership-changed"));
+    });
+
+    await waitFor(() =>
+      expect(result.current.claimablePackages[0]?.seat_status).toBe("pending"),
+    );
+    expect(result.current.dataVersion).toBeGreaterThan(version);
+  });
+
+  it("never exposes one account's claimables for another account", async () => {
+    getClaimableMembershipPackages.mockResolvedValueOnce([
+      { kind: "site", package_id: "pool-a", seat_status: "claimable" },
+    ]);
+    const { result, rerender } = renderHook(() => useMembershipSettingsData());
+    await waitFor(() =>
+      expect(result.current.claimablePackages).toHaveLength(1),
+    );
+
+    let resolveB: (rows: unknown[]) => void = () => {};
+    getClaimableMembershipPackages.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveB = resolve;
+      }),
+    );
+    accountId = "account-2";
+    rerender();
+
+    expect(result.current.account_id).toBe("account-2");
+    expect(result.current.claimablePackages).toEqual([]);
+
+    await act(async () => {
+      resolveB([
+        { kind: "site", package_id: "pool-b", seat_status: "claimable" },
+      ]);
+    });
+    await waitFor(() =>
+      expect(result.current.claimablePackages[0]?.package_id).toBe("pool-b"),
+    );
   });
 });

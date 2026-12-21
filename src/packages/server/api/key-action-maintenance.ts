@@ -75,6 +75,14 @@ export function startApiKeyActionMaintenance(): () => void {
     } catch (error) {
       log.warn("API approval history maintenance failed", { error });
     }
+    try {
+      // (directory entries of ended keys whose removal failed after commit)
+      const { flushApiKeyDirectoryCleanups } =
+        await import("./monitoring-key-end");
+      await flushApiKeyDirectoryCleanups();
+    } catch (error) {
+      log.warn("API key directory cleanup retry failed", { error });
+    }
     if (!stopped) schedule(delay);
   };
   stopRunning = () => {

@@ -77,6 +77,8 @@ jest.mock("@cocalc/frontend/misc/ai-usage-status", () => ({
   AIUsageStatus: () => <div>AIUsageStatus</div>,
 }));
 
+let mockSiteFundedCodex: boolean | undefined = undefined;
+
 describe("AccountPreferencesAI", () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -89,6 +91,9 @@ describe("AccountPreferencesAI", () => {
       }
       if (store === "customize" && key === "platform_mode") {
         return "launchpad";
+      }
+      if (store === "customize" && key === "site_funded_codex_enabled") {
+        return mockSiteFundedCodex;
       }
       return undefined;
     });
@@ -105,15 +110,31 @@ describe("AccountPreferencesAI", () => {
     }
   });
 
-  it("shows AI usage in non-lite AI preferences", () => {
+  it("with site-funded Codex ON, shows included usage, not bring-your-own only", () => {
+    mockSiteFundedCodex = true;
+    try {
+      render(<AccountPreferencesAI />);
+      expect(screen.getByText("AI usage")).toBeTruthy();
+      expect(screen.queryByText("Your AI subscription")).toBeNull();
+      expect(
+        screen.queryByText(/AI in CoCalc uses your own subscription/i),
+      ).toBeNull();
+      expect(
+        screen.getByText(/You can also use your own subscription or API key/),
+      ).toBeTruthy();
+    } finally {
+      mockSiteFundedCodex = undefined;
+    }
+  });
+
+  it("explains bring-your-own AI in non-lite AI preferences (site-funded Codex OFF)", () => {
     render(<AccountPreferencesAI />);
 
-    expect(screen.getByText("AI usage")).toBeTruthy();
+    expect(screen.getByText("Your AI subscription")).toBeTruthy();
     expect(
-      screen.getByText(
-        /These limits apply even when you use CoCalc's shared API access/i,
-      ),
+      screen.getByText(/AI in CoCalc uses your own subscription or API key/i),
     ).toBeTruthy();
+    expect(screen.getByText(/Configure Claude Code/)).toBeTruthy();
     expect(screen.getByText("AIUsageStatus")).toBeTruthy();
     // Agent messaging controls moved to Settings > Connectors.
     expect(

@@ -132,7 +132,7 @@ export type AcpInterruptRequest = {
   account_id: string;
   threadId?: string;
   chat?: AcpChatContext;
-  // Voice stops only the turn that was active when the user spoke.
+  // Stop only the turn that was active when the user asked to stop.
   expected_message_id?: string;
   expected_session_id?: string;
   note?: string;

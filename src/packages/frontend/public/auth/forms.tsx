@@ -1251,7 +1251,10 @@ export function PublicEmailFirstForm({
             <div style={LABEL_STYLE}>Email address</div>
             <TextInput
               ariaLabel="Email address"
-              autoComplete="email"
+              // "username" lets password managers offer the saved login for
+              // this site on sign-in; "email" makes some browsers offer
+              // unrelated addresses instead.
+              autoComplete={view === "sign-up" ? "email" : "username"}
               autoFocus={view !== "sign-up" || requiresToken === false}
               name="email"
               placeholder="you@example.com"

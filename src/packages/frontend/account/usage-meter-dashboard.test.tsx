@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import type { AccountUsageMeter } from "@cocalc/conat/hub/api/purchases";
 import {
+  AI_WINDOWS_SCOPE_NOTE,
   formatUsageMeterValue,
   groupUsageMeters,
   UsageMeterDashboard,
@@ -129,6 +130,29 @@ describe("usage meter presentation", () => {
     expect(html).toContain("Remaining");
     expect(html).not.toContain("units");
     expect(html).not.toContain("25 of 100");
+  });
+
+  it("scopes the AI limits to CoCalc-paid AI when site-funded Codex is off", () => {
+    const ai = [
+      meter({
+        id: "ai-5h",
+        category: "ai",
+        label: "AI usage, 5 hours",
+        limit: 100,
+        remaining: 75,
+        unit: "units",
+        used: 25,
+        window: "5h",
+      }),
+    ];
+    expect(
+      renderToStaticMarkup(
+        <UsageMeterDashboard includedAi={false} meters={ai} />,
+      ),
+    ).toContain(AI_WINDOWS_SCOPE_NOTE);
+    expect(
+      renderToStaticMarkup(<UsageMeterDashboard includedAi meters={ai} />),
+    ).not.toContain(AI_WINDOWS_SCOPE_NOTE);
   });
 
   it("distinguishes a missing allowance from zero usage", () => {

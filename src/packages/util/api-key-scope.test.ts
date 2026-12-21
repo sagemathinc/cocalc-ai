@@ -3,6 +3,7 @@ import {
   legacyApiKeyScope,
   normalizeApiKeyScopeV1,
   viewerPolicyForApiKeyGrant,
+  isHostMonitoringApiKeyScope,
 } from "./api-key-scope";
 import { viewerReadPolicyAllowsPath } from "./project-access";
 
@@ -192,4 +193,50 @@ test("rejects ambiguous and dangerous grants", () => {
       ],
     }),
   ).toThrow(/broader grants/);
+});
+
+test("the host monitoring capability stands alone", () => {
+  const scope = normalizeApiKeyScopeV1({
+    version: 1,
+    account: ["hosts:read-admin-view"],
+    projects: [],
+  });
+  expect(isHostMonitoringApiKeyScope(scope)).toBe(true);
+  for (const bad of [
+    {
+      version: 1,
+      account: ["hosts:read-admin-view", "account:read"],
+      projects: [],
+    },
+    {
+      version: 1,
+      account: ["hosts:read-admin-view"],
+      projects: [
+        {
+          project_id: "22222222-2222-4222-8222-222222222222",
+          capabilities: ["project:read"],
+        },
+      ],
+    },
+    {
+      version: 1,
+      account: ["hosts:read-admin-view"],
+      projects: [],
+      all_projects: { capabilities: ["project:read"] },
+    },
+  ]) {
+    expect(() => normalizeApiKeyScopeV1(bad)).toThrow(/can't be combined/);
+  }
+  expect(() =>
+    normalizeApiKeyScopeV1({
+      version: 1,
+      account: [],
+      projects: [
+        {
+          project_id: "22222222-2222-4222-8222-222222222222",
+          capabilities: ["hosts:read-admin-view"],
+        },
+      ],
+    }),
+  ).toThrow(/not valid for project/);
 });
