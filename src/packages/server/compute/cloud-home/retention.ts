@@ -30,14 +30,17 @@
 //   exit 1 (another run holds the volume's prune lease) are retried within
 //   the hour. snapshots-unreadable and rescue-unverified (exit 3), any
 //   other class at exit 1 or 2 (e.g. a prune that failed after retention
-//   changes were applied), a HEAD problem (exit 5) and any other exit (a
-//   run killed, a panic, a run that couldn't start) alert the admins at
-//   once. Any failure that repeats (3 runs in a row, 2 for
+//   changes were applied), a HEAD problem (exit 5), a summary too long to
+//   read at exit 3, and any other exit (a run killed, a panic) alert the
+//   admins at once; only a run that provably never started alerts on repeat
+//   alone. Any failure that repeats (3 runs in a row, 2 for
 //   reclaim-inconclusive, or 24 hours of them) alerts too; a successful run
 //   resets the count and clears the alert.
 //   history-orphaned (HEAD no longer reaches most of the history) stops
 //   retention for that volume until an operator clears retention_blocked;
-//   --allow-orphaned-history is never passed.
+//   --allow-orphaned-history is never passed. It alerts at once, and every
+//   sweep repeats the alert of every blocked volume (the daily reminder, and
+//   a retry of a failed delivery), without running sb-cloud.
 // - Only while no push can be in flight (sagebrush-agent #1183, interim
 //   rule): the volume is detached, its VM deleted, or its VM stopped and
 //   meant to stay stopped; checked at the claim and again before each phase.
@@ -297,7 +300,9 @@ export type RetentionOutcome =
   | { kind: "orphaned" }
   | {
       kind: "error";
-      error_class: RetentionErrorClass;
+      /** sb-cloud's, or the hub's own "output-overflow" (the summary went
+       *  past its bound) */
+      error_class: RetentionErrorClass | "output-overflow";
       exit_code: number;
       /** alert the admins now, not only when it repeats */
       alert?: true;
@@ -323,7 +328,13 @@ function parseSummary(stdout: string): any {
 export function classifyRetentionResult(result: {
   exit_code: number;
   stdout: string;
+  not_started?: true;
+  stdout_overflow?: true;
 }): RetentionOutcome {
+  // (provably nothing ran: alerts only when it repeats)
+  if (result.not_started) {
+    return { kind: "error", error_class: "failed", exit_code: -1 };
+  }
   const json = parseSummary(result.stdout);
   const error: RetentionErrorClass | undefined =
     typeof json?.error === "string" &&
@@ -341,6 +352,16 @@ export function classifyRetentionResult(result: {
     return { kind: "error", error_class: "head", exit_code: 5, alert: true };
   }
   if (result.exit_code === 3) {
+    // (a summary too long to read, e.g. a big plan before the class: it may
+    //  hide a class that needs a person, so a person looks)
+    if (result.stdout_overflow) {
+      return {
+        kind: "error",
+        error_class: "output-overflow",
+        exit_code: 3,
+        alert: true,
+      };
+    }
     if (error && ALERT_AT_ONCE.includes(error)) {
       return { kind: "error", error_class: error, exit_code: 3, alert: true };
     }
@@ -366,10 +387,10 @@ export function classifyRetentionResult(result: {
     error_class: error ?? "failed",
     exit_code: result.exit_code,
     // (exit 1 or 2 with any other class, or any other exit: a run killed
-    //  (-1), a panic (101), …: the run may have stopped after retention
-    //  changes were applied, so a person looks at once. A hub that exits
-    //  kills its runs as it goes and records no outcome, so a shutdown never
-    //  gets here.)
+    //  (-1: its hold, its timeout, a signal), a panic (101), …: the run may
+    //  have stopped after retention changes were applied, so a person looks
+    //  at once. The hub's exit hook kills active runs without recording an
+    //  outcome.)
     alert: true,
   };
 }
@@ -377,9 +398,13 @@ export function classifyRetentionResult(result: {
 // ---------- running sb-cloud on the hub ----------
 
 export interface RetentionProcessResult {
-  /** -1: killed (timeout) or couldn't start */
+  /** -1: killed (timeout, abort, a signal) or couldn't start */
   exit_code: number;
   stdout: string;
+  /** the process never started: nothing ran */
+  not_started?: true;
+  /** stdout went past its bound (and is then "") */
+  stdout_overflow?: true;
 }
 
 export type RetentionRunner = (opts: {
@@ -525,6 +550,8 @@ export async function runCloudVolumeRetention(
   overrides: Partial<RetentionDeps> = {},
 ): Promise<RetentionSweepResult> {
   const deps = { ...defaultDeps, ...overrides };
+  // (even with retention off: a blocked volume still needs a person)
+  await remindBlockedRetention();
   if (!(await deps.enabled())) return { skipped: "disabled" };
   const config = await deps.config();
   if (!config) return { skipped: "not-configured" };
@@ -773,7 +800,8 @@ async function retainOne(
         300,
       ),
     });
-    return { kind: "error", error_class: "failed", exit_code: -1, alert: true };
+    // (provably before the start: nothing ran, so it alerts only on repeat)
+    return { kind: "error", error_class: "failed", exit_code: -1 };
   } finally {
     if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
     if (creds) {
@@ -847,6 +875,58 @@ async function alertRetention(
   }
 }
 
+/** Count a failed run (whatever its class) and say whether the failures now
+ * repeat: RETENTION_ALERT_AFTER_FAILURES runs in a row (2 when this one is a
+ * reclaim-inconclusive: a reclaim is retried once), or failures for
+ * RETENTION_ALERT_AFTER_MS (the database's own clock on both ends). */
+async function countRetentionFailure(
+  volume: RetentionVolume,
+  failure_class: string,
+): Promise<boolean> {
+  const { rows } = await getPool().query<{ repeated: boolean }>(
+    `UPDATE compute_cloud_volumes
+        SET retention_failures=COALESCE(retention_failures, 0) + 1,
+            retention_failing_since=COALESCE(retention_failing_since, NOW())
+      WHERE id=$1
+      RETURNING retention_failures >= $2
+             OR retention_failing_since <= NOW() - $3 * interval '1 millisecond'
+             AS repeated`,
+    [
+      volume.id,
+      failure_class === "reclaim-inconclusive"
+        ? RETENTION_RECLAIM_ALERT_AFTER_FAILURES
+        : RETENTION_ALERT_AFTER_FAILURES,
+      RETENTION_ALERT_AFTER_MS,
+    ],
+  );
+  return rows[0]?.repeated === true;
+}
+
+/** Remind the admins of every volume whose retention is blocked (e.g.
+ * history-orphaned), without running sb-cloud: a blocked volume is never
+ * claimed again, so this is what repeats its alert (the daily reminder) and
+ * retries one whose delivery failed. Never throws. */
+export async function remindBlockedRetention(): Promise<number> {
+  try {
+    const { rows } = await getPool().query<RetentionVolume>(
+      `SELECT id, role, bucket, owning_bay_id, vm_id, retention_blocked,
+              '' AS run_id
+         FROM compute_cloud_volumes
+        WHERE retention_blocked IS NOT NULL AND state <> 'deleting'
+        ORDER BY id`,
+    );
+    for (const row of rows) {
+      await alertRetention(row, `${(row as any).retention_blocked}`, "at once");
+    }
+    return rows.length;
+  } catch (err) {
+    logger.error("cloud /home retention: blocked volumes not checked", {
+      err: `${err}`.slice(0, 300),
+    });
+    return 0;
+  }
+}
+
 async function clearRetentionAlert(volume: RetentionVolume): Promise<void> {
   await conditionCleared(retentionAlertSubject(volume)).catch(() => {});
 }
@@ -892,6 +972,7 @@ async function recordRetentionOutcome(
         "cloud /home retention STOPPED for a volume: history-orphaned (an operator must check it; never run with --allow-orphaned-history automatically)",
         { volume_id: volume.id, role: volume.role, vm_id: volume.vm_id },
       );
+      await countRetentionFailure(volume, "history-orphaned");
       await alertRetention(volume, "history-orphaned", "at once");
       break;
     default:
@@ -918,29 +999,12 @@ async function recordRetentionOutcome(
       {
         // (every failed run counts, whatever its class: one that repeats is
         //  never retried silently forever)
-        // (the elapsed time is the database's own clock on both ends)
-        const { rows } = await getPool().query<{ repeated: boolean }>(
-          `UPDATE compute_cloud_volumes
-              SET retention_failures=COALESCE(retention_failures, 0) + 1,
-                  retention_failing_since=COALESCE(retention_failing_since, NOW())
-            WHERE id=$1
-            RETURNING retention_failures >= $2
-                   OR retention_failing_since <= NOW() - $3 * interval '1 millisecond'
-                   AS repeated`,
-          [
-            volume.id,
-            outcome.kind === "retry" &&
-            outcome.reason === "reclaim-inconclusive"
-              ? RETENTION_RECLAIM_ALERT_AFTER_FAILURES
-              : RETENTION_ALERT_AFTER_FAILURES,
-            RETENTION_ALERT_AFTER_MS,
-          ],
-        );
         const why =
           outcome.kind === "retry" ? outcome.reason : outcome.error_class;
+        const repeated = await countRetentionFailure(volume, why);
         if (outcome.kind === "error" && outcome.alert) {
           await alertRetention(volume, why, "at once");
-        } else if (rows[0]?.repeated) {
+        } else if (repeated) {
           await alertRetention(volume, why, "repeated");
         }
       }

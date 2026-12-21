@@ -114,6 +114,8 @@ case "$(cat "$d/mode")" in
   head5) printf '{"error": "head"}\\n'; exit 5 ;;
   reclaim) printf '{"error": "reclaim-inconclusive"}\\n'; exit 3 ;;
   panic) echo "thread 'main' panicked" >&2; exit 101 ;;
+  sigkill) kill -9 $$ ;;
+  bigplan) head -c 17000000 /dev/zero | tr '\\0' ' '; printf '{"plan": [], "error": "rescue-unverified"}\\n'; exit 3 ;;
   lease) printf '{"error": "lease-held"}\\n'; exit 1 ;;
   orphaned) printf '{"error": "history-orphaned"}\\n'; exit 1 ;;
   raw) printf '{"error": "s3 said: token=SECRET-IN-ERROR"}\\n'; exit 1 ;;
@@ -273,6 +275,19 @@ describePostgres(
           id,
         ])
       ).rows[0];
+    /** milliseconds from the database's NOW() to a timestamp column of the
+     * volume: computed in the database, so the test doesn't depend on the
+     * time zones of Node and the server */
+    const msFromNow = async (id: string, column: string) =>
+      Number(
+        (
+          await pool.query(
+            `SELECT EXTRACT(EPOCH FROM ${column} - NOW()) * 1000 AS ms
+               FROM compute_cloud_volumes WHERE id=$1`,
+            [id],
+          )
+        ).rows[0].ms,
+      );
     const events = async (id: string) =>
       (
         await pool.query(
@@ -334,9 +349,9 @@ describePostgres(
       // live and ours: extended
       await set("NOW() + interval '1 minute'", mine);
       expect(await renewRetentionHold(v.id, mine)).toBe(true);
-      expect(
-        (await row(v.id)).retention_running_until.valueOf(),
-      ).toBeGreaterThan(Date.now() + 5 * 60_000);
+      expect(await msFromNow(v.id, "retention_running_until")).toBeGreaterThan(
+        5 * 60_000,
+      );
       // expired: never extended (a save may have been admitted meanwhile)
       await set("NOW() - interval '1 second'", mine);
       expect(await renewRetentionHold(v.id, mine)).toBe(false);
@@ -439,13 +454,13 @@ describePostgres(
       let held: any;
       d.mint = (async (opts: any) => {
         await setVm(v.vm_id!, "stopped", "running");
-        held = (await row(v.id)).retention_running_until;
+        held = await msFromNow(v.id, "retention_running_until");
         return await (mint as any)(opts);
       }) as any;
       expect(await runCloudVolumeRetention(d)).toEqual({ outcomes: [] });
-      expect(held.valueOf()).toBeGreaterThan(Date.now());
+      expect(held).toBeGreaterThan(0);
       // (a short hold, renewed while the run lasts: not the claim's hours)
-      expect(held.valueOf()).toBeLessThanOrEqual(Date.now() + 10 * 60_000);
+      expect(held).toBeLessThanOrEqual(10 * 60_000);
       // released after the run
       expect((await row(v.id)).retention_running_until).toBeNull();
       expect(mints.length).toBe(1);
@@ -544,7 +559,7 @@ describePostgres(
       expect(r.retention_last_at).toBeInstanceOf(Date);
       expect(r.retention_error).toBeNull();
       // next run: a day later, so nothing is due now
-      expect(r.retention_next_at.valueOf() - Date.now()).toBeGreaterThan(
+      expect(await msFromNow(v.id, "retention_next_at")).toBeGreaterThan(
         23 * 3600_000,
       );
       expect(await runCloudVolumeRetention(deps())).toEqual({ outcomes: [] });
@@ -698,7 +713,7 @@ describePostgres(
         // (one failed run: counted, no alert yet)
         expect(mockAlerts).toEqual([]);
         const r = await row(v.id);
-        const wait = r.retention_next_at.valueOf() - Date.now();
+        const wait = await msFromNow(v.id, "retention_next_at");
         expect(wait).toBeGreaterThan(50 * 60_000);
         expect(wait).toBeLessThanOrEqual(60 * 60_000 + 5_000);
         expect(r.retention_blocked).toBeNull();
@@ -783,7 +798,7 @@ describePostgres(
       expect(mockAlerts).toEqual([]);
     });
 
-    test("a run killed (-1) or a panic (101) alerts at once", async () => {
+    test("a run killed (-1) or a panic (101) alerts at once; one provably never started only on repeat", async () => {
       const v = await readyVolume();
       mode("panic");
       expect(await runCloudVolumeRetention(deps())).toEqual({
@@ -802,15 +817,11 @@ describePostgres(
       expect((await row(v.id)).retention_failures).toBe(1);
       await pool.query("DELETE FROM compute_cloud_volumes");
 
-      // killed: the runner reports -1 (as hub-run.ts does for a kill)
+      // killed by a signal, through the real runner: -1
       const w = await readyVolume();
       mockAlerts.length = 0;
-      expect(
-        await runCloudVolumeRetention({
-          ...deps(),
-          runner: withPolicy(async () => ({ exit_code: -1, stdout: "" })),
-        }),
-      ).toEqual({
+      mode("sigkill");
+      expect(await runCloudVolumeRetention(deps())).toEqual({
         outcomes: [
           {
             id: w.id,
@@ -824,7 +835,8 @@ describePostgres(
       expect(mockAlerts.length).toBe(1);
       await pool.query("DELETE FROM compute_cloud_volumes");
 
-      // couldn't start (the hub's own failure, e.g. the mint): -1 too
+      // couldn't start (the hub's own failure before the run, e.g. the
+      // mint): -1, no alert until it repeats
       const x = await readyVolume();
       mockAlerts.length = 0;
       expect(
@@ -841,11 +853,49 @@ describePostgres(
             kind: "error",
             error_class: "failed",
             exit_code: -1,
+          },
+        ],
+      });
+      expect(mockAlerts).toEqual([]);
+      expect((await row(x.id)).retention_failures).toBe(1);
+      await pool.query("DELETE FROM compute_cloud_volumes");
+
+      // the runner says the process never started: the same
+      const y = await readyVolume();
+      expect(
+        await runCloudVolumeRetention({
+          ...deps(),
+          runner: withPolicy(async () => ({
+            exit_code: -1,
+            stdout: "",
+            not_started: true,
+          })),
+        }),
+      ).toEqual({
+        outcomes: [
+          { id: y.id, kind: "error", error_class: "failed", exit_code: -1 },
+        ],
+      });
+      expect(mockAlerts).toEqual([]);
+    });
+
+    test("exit 3 whose summary is past the bound (a big plan before the class) alerts at once, through the real runner", async () => {
+      const v = await readyVolume();
+      mode("bigplan");
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        outcomes: [
+          {
+            id: v.id,
+            kind: "error",
+            error_class: "output-overflow",
+            exit_code: 3,
             alert: true,
           },
         ],
       });
       expect(mockAlerts.length).toBe(1);
+      expect(mockAlerts[0].body).toContain("class: output-overflow");
+      // (an ok next doesn't hide it: the alert was already sent)
     });
 
     test("failures that last 24 hours alert, even fewer than 3 runs", async () => {
@@ -917,6 +967,7 @@ describePostgres(
       expect(mockErrors.some((m) => /history-orphaned/.test(m))).toBe(true);
       expect(mockAlerts.length).toBe(1);
       expect(mockAlerts[0].body).toContain("class: history-orphaned");
+      expect(r.retention_failures).toBe(1);
       // never --allow-orphaned-history
       expect(runLog()).not.toContain("allow-orphaned");
       // not retried, even when due
@@ -926,6 +977,24 @@ describePostgres(
       );
       mode("ok");
       expect(await runCloudVolumeRetention(deps())).toEqual({ outcomes: [] });
+      // but every sweep repeats its alert, unchanged (the condition alert's
+      // daily reminder, and a retry if a delivery failed), without running
+      // sb-cloud, even with retention turned off
+      expect(mockAlerts.length).toBe(2);
+      expect(mockAlerts[1]).toEqual(mockAlerts[0]);
+      mockSettings.managed_vm_home_retention_enabled = false;
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        skipped: "disabled",
+      });
+      expect(mockAlerts.length).toBe(3);
+      expect(mockAlerts[2]).toEqual(mockAlerts[0]);
+      // (once an operator clears the block: no more)
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET retention_blocked=NULL, retention_next_at=now() + interval '1 day' WHERE id=$1",
+        [v.id],
+      );
+      await runCloudVolumeRetention(deps());
+      expect(mockAlerts.length).toBe(3);
       const ev = await events(v.id);
       expect(
         ev.find((e) => e.action === "cloud_home_retention_failed"),
@@ -954,7 +1023,7 @@ describePostgres(
       expect(JSON.stringify(mockAlerts)).not.toContain("SECRET");
       const r = await row(v.id);
       expect(r.retention_error).toBe("sb-cloud forget failed (exit 1, failed)");
-      expect(r.retention_next_at.valueOf() - Date.now()).toBeGreaterThan(
+      expect(await msFromNow(v.id, "retention_next_at")).toBeGreaterThan(
         5 * 3600_000,
       );
       expect(JSON.stringify([r, await events(v.id)])).not.toContain("SECRET");

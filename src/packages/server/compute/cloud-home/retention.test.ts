@@ -193,6 +193,35 @@ describe("reading a run's result", () => {
     });
   });
 
+  test("a run that never started alerts only on repeat", () => {
+    expect(
+      classifyRetentionResult({ exit_code: -1, stdout: "", not_started: true }),
+    ).toEqual({ kind: "error", error_class: "failed", exit_code: -1 });
+  });
+
+  test("exit 3 with a summary past its bound alerts at once (it may hide a class that needs a person)", () => {
+    expect(
+      classifyRetentionResult({
+        exit_code: 3,
+        stdout: "",
+        stdout_overflow: true,
+      }),
+    ).toEqual({
+      kind: "error",
+      error_class: "output-overflow",
+      exit_code: 3,
+      alert: true,
+    });
+    // (exit 0: ok, only without the size)
+    expect(
+      classifyRetentionResult({
+        exit_code: 0,
+        stdout: "",
+        stdout_overflow: true,
+      }),
+    ).toEqual({ kind: "ok" });
+  });
+
   test("any other exit (a run killed, a panic, …) alerts at once", () => {
     for (const exit_code of [-1, 101, 4, 137]) {
       expect(classifyRetentionResult({ exit_code, stdout: "" })).toEqual({
