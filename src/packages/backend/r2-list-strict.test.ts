@@ -182,6 +182,36 @@ const structural: Array<[string, string, RegExp]> = [
     /stray <\/Contents>/,
   ],
   [
+    "a Key and Size outside any entry",
+    page([]).replace(
+      "<IsTruncated>false</IsTruncated>",
+      "<IsTruncated>false</IsTruncated><Key>p/a</Key><Size>100</Size>",
+    ),
+    /misplaced Key/,
+  ],
+  [
+    "a Size outside any entry, beside a valid one",
+    page([entry("p/b", 20)]).replace(
+      "<IsTruncated>false</IsTruncated>",
+      "<IsTruncated>false</IsTruncated><Size>100</Size>",
+    ),
+    /misplaced Size/,
+  ],
+  [
+    "a Key under an Owner",
+    page([
+      "<Contents><Key>p/a</Key><Size>1</Size><Owner><Key>p/b</Key></Owner></Contents>",
+    ]),
+    /misplaced Key/,
+  ],
+  [
+    "a Size under an Owner",
+    page([
+      "<Contents><Key>p/a</Key><Size>1</Size><Owner><Size>9</Size></Owner></Contents>",
+    ]),
+    /misplaced Size/,
+  ],
+  [
     "a non-numeric KeyCount",
     page([]).replace("<KeyCount>0</KeyCount>", "<KeyCount>x</KeyCount>"),
     /KeyCount/,
@@ -198,4 +228,15 @@ const structural: Array<[string, string, RegExp]> = [
 
 it.each(structural)("%s: refused", (_name, xml, why) => {
   expect(() => parseR2ListPageStrict(xml, "p/")).toThrow(why);
+});
+
+it("several ChecksumAlgorithm fields in an entry are allowed (and not read)", () => {
+  expect(
+    parseR2ListPageStrict(
+      page([
+        "<Contents><Key>p/a</Key><Size>3</Size><ChecksumAlgorithm>CRC32</ChecksumAlgorithm><ChecksumAlgorithm>SHA256</ChecksumAlgorithm></Contents>",
+      ]),
+      "p/",
+    ).entries,
+  ).toMatchObject([{ key: "p/a", size: 3 }]);
 });

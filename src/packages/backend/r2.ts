@@ -1047,6 +1047,9 @@ function extractR2ObjectListEntries(xml: string): R2ObjectListEntry[] {
  * repeated on the page, and an integer size). Anything else throws: a page
  * cut short, garbled or padded must never read as fewer, smaller or more
  * objects than it lists. */
+/** An entry's own fields: never outside a Contents entry. */
+const ENTRY_ONLY = new Set(["Key", "Size"]);
+
 export function parseR2ListPageStrict(
   xml: string,
   prefix?: string,
@@ -1119,6 +1122,8 @@ export function parseR2ListPageStrict(
       if (tag.tag === "ListBucketResult" || tag.tag === "CommonPrefixes") {
         bad(`an unexpected ${tag.tag}`);
       }
+      // (an entry's own fields outside an entry: a lost Contents wrapper)
+      if (ENTRY_ONLY.has(tag.tag)) bad(`a misplaced ${tag.tag}`);
       if (top.has(tag.tag)) bad(`${tag.tag} more than once`);
       top.set(tag.tag, simple(tag.tag, tag));
       continue;
@@ -1134,6 +1139,11 @@ export function parseR2ListPageStrict(
         if (field.tag !== "Contents") bad(`a stray </${field.tag}>`);
         break;
       }
+      // (an object may list several checksum algorithms: kept, not read)
+      if (field.tag === "ChecksumAlgorithm") {
+        simple(field.tag, field);
+        continue;
+      }
       if (fields.has(field.tag)) bad(`${field.tag} more than once in an entry`);
       if (field.tag === "Owner" && !field.empty) {
         // (simple fields only)
@@ -1146,6 +1156,7 @@ export function parseR2ListPageStrict(
             if (of.tag !== "Owner") bad(`a stray </${of.tag}>`);
             break;
           }
+          if (ENTRY_ONLY.has(of.tag)) bad(`a misplaced ${of.tag}`);
           simple(of.tag, of);
         }
         fields.set("Owner", "");

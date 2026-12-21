@@ -172,6 +172,25 @@ const malformed: Array<[string, string[]]> = [
     ],
   ],
   [
+    "a Key and Size outside any entry (a lost Contents wrapper)",
+    [
+      page(VOLS, [], undefined, `<Key>${VOLS}a</Key><Size>100</Size>`),
+      page(LOCK, []),
+    ],
+  ],
+  [
+    "a Key and Size outside any entry, beside a valid entry",
+    [
+      page(
+        VOLS,
+        [entry(`${VOLS}b`, 20)],
+        undefined,
+        `<Key>${VOLS}a</Key><Size>100</Size>`,
+      ),
+      page(LOCK, []),
+    ],
+  ],
+  [
     "a key repeated on the next page",
     [
       page(VOLS, [entry(`${VOLS}a`, 100)], "tok1"),
