@@ -7,6 +7,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { managedComputeProviderIdsWhere } from "@cocalc/util/compute-vm-providers";
 import { COMPUTE_VM_V2_SQL } from "./contract";
+import { hyperstackBlocked } from "./providers/hyperstack-block";
 import { computeVmDnsLabelPrefix } from "./resource-names";
 import type {
   ComputeVmInstanceTimingRow,
@@ -1002,12 +1003,17 @@ export async function enqueueComputeReconciliation(limit = 100) {
        -- instance (e.g. Nebius) deletes it while retaining its disks.
        -- Provider inventory still detects an unexpected live instance.
        AND NOT (provider = ANY($2::text[]) AND desired_state='stopped' AND state='stopped')
+       -- A provider blocked in code (./providers/hyperstack-block) isn't
+       -- queued: its work would only fail, once per pass, and its rows
+       -- (never updated) would stay first in this order.
+       AND NOT (provider = ANY($3::text[]))
      ORDER BY updated_at ASC LIMIT $1`,
     [
       limit,
       managedComputeProviderIdsWhere(
         ({ stopKeepsInstance }) => !stopKeepsInstance,
       ),
+      hyperstackBlocked() ? ["hyperstack"] : [],
     ],
   );
   for (const { id } of rows) {
