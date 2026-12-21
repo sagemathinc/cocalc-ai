@@ -207,6 +207,29 @@ describe("minting at the gateway", () => {
         fetch_impl: answer(200, { accessKeyId: "x" }) as any,
       }),
     ).rejects.toThrow(/incomplete/);
+    // (a malformed success: empty keys, a missing endpoint, an expiry that is
+    //  past or not a whole number of seconds)
+    for (const bad of [
+      { accessKeyId: "" },
+      { secretAccessKey: "" },
+      { endpoint: "" },
+      { endpoint: undefined },
+      { expires: Math.floor(NOW.getTime() / 1000) },
+      { expires: 1.5 },
+      { sessionToken: 7 },
+    ]) {
+      await expect(
+        mintStoreToken({
+          store,
+          volume_id: VOL,
+          bucket: "pfx-vmhome-weur",
+          mode: "rw",
+          ttl_seconds: 60,
+          now,
+          fetch_impl: answer(200, tokenAnswer(bad)) as any,
+        }),
+      ).rejects.toThrow(/incomplete/);
+    }
     // (the endpoint goes into the VM's credentials file: https only)
     for (const endpoint of [
       "http://store.test/s3",
@@ -349,6 +372,44 @@ describe("cloud /home credentials through the gateway", () => {
     expect(c.credential_id).toMatch(/^[0-9a-f]{16}$/);
     expect(mockAuditEvents.length).toBe(1);
     expect(JSON.stringify(mockAuditEvents)).not.toContain("secret-SECRET");
+  });
+
+  it("a malformed success from the gateway is never audited or used, and the file never falls back to R2's endpoint", async () => {
+    mockAuditEvents.length = 0;
+    const r2 = {
+      account_id: "acct",
+      api_token: "api-token",
+      parent_access_key_id: "parent",
+      store,
+    };
+    await expect(
+      mintCloudVolumeCredentials({
+        r2,
+        bucket: "pfx-vmhome-weur",
+        volume_id: VOL,
+        role: "home",
+        vm_id: "vm-1",
+        reason: "start",
+        now,
+        fetch_impl: answer(200, tokenAnswer({ endpoint: "" })) as any,
+        log: () => {},
+      }),
+    ).rejects.toThrow(/incomplete/);
+    // (only the failure is audited: no credential was recorded as minted)
+    expect(mockAuditEvents.map((e) => e.status)).toEqual(["failure"]);
+    for (const endpoint of ["", "http://store.test/s3"]) {
+      expect(() =>
+        sbCloudCredsFile({
+          account_id: "acct",
+          credentials: {
+            access_key_id: "A",
+            secret_access_key: "S",
+            session_token: "",
+            endpoint,
+          },
+        }),
+      ).toThrow(/isn't https/);
+    }
   });
 
   it("sb-cloud's credentials file: the gateway's endpoint, and no session token line when there is none", () => {

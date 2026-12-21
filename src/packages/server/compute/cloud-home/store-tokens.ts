@@ -182,11 +182,19 @@ export async function mintStoreToken({
     now,
     fetch_impl,
   });
+  // (a malformed success is refused before it is audited or used: empty keys,
+  //  a missing or non-https endpoint, or an expiry that isn't in the future)
+  const nowS = Math.floor(now().getTime() / 1000);
   if (
     typeof r.accessKeyId !== "string" ||
+    !r.accessKeyId ||
     typeof r.secretAccessKey !== "string" ||
+    !r.secretAccessKey ||
     typeof r.endpoint !== "string" ||
-    typeof r.expires !== "number"
+    !r.endpoint ||
+    !Number.isSafeInteger(r.expires) ||
+    r.expires <= nowS ||
+    (r.sessionToken !== undefined && typeof r.sessionToken !== "string")
   ) {
     throw new Error("storage gateway /v1/tokens: an incomplete credential");
   }

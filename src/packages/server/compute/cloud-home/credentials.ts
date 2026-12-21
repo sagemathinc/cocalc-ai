@@ -154,6 +154,18 @@ export function cloudCredentialId(session_token: string): string {
   return createHash("sha256").update(session_token).digest("hex").slice(0, 16);
 }
 
+/** Who issues the volume's credentials under this configuration: R2 with a
+ * given parent key, or a given storage gateway and admin key. A credential
+ * cached under one issuer is never reused under another (a gateway turned on,
+ * off or changed): the next use mints from the current one. */
+export function credentialIssuer(r2: CloudHomeR2Parent): string {
+  if (r2.store) {
+    const key = createHash("sha256").update(r2.store.adminKey).digest("hex");
+    return `store:${r2.store.url}|${r2.store.adminKeyId ?? ""}|${key.slice(0, 16)}`;
+  }
+  return `r2:${r2.account_id}|${r2.parent_access_key_id}`;
+}
+
 /** R2's S3 endpoint for the account. */
 export function r2Endpoint(account_id: string): string {
   return `https://${account_id}.r2.cloudflarestorage.com`;

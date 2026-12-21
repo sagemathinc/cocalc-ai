@@ -138,6 +138,85 @@ describe("readCloudVolumeHeadOnHub", () => {
     expect(seen.mints).toBe(2);
   });
 
+  it("a credential cached under one issuer is never reused under another: the gateway turned on, changed, or the mint refused", async () => {
+    const seen: any = { runs: 0 };
+    const direct = {
+      account_id: "acct",
+      api_token: "t",
+      parent_access_key_id: "p",
+    };
+    const gateway = (id: string) => ({
+      ...direct,
+      store: {
+        url: "https://store.test",
+        adminKey: Buffer.alloc(32, 1),
+        adminKeyId: id,
+      },
+    });
+    let r2: any = direct;
+    let refuse = false;
+    const d: Partial<HubHeadDeps> = {
+      ...deps({ exit_code: 0, stdout: '{"head": null}' }, seen),
+      config: async () => ({ r2, bucketPrefix: "pfx" }) as any,
+      mint: (async (opts: any) => {
+        if (refuse) throw new Error("storage gateway /v1/tokens: AccessDenied");
+        seen.mints = (seen.mints ?? 0) + 1;
+        seen.mintedWith = opts.r2;
+        return {
+          access_key_id: `AK${seen.mints}`,
+          secret_access_key: "S",
+          session_token: "",
+          endpoint: opts.r2.store
+            ? "https://store.test/s3"
+            : "https://acct.r2.cloudflarestorage.com",
+          expires_in_seconds: 900,
+          prefixes: [],
+          expires_at: new Date(Date.now() + 900_000),
+          credential_id: `c${seen.mints}`,
+        };
+      }) as any,
+      runner: async ({ env }) => {
+        seen.runs++;
+        seen.creds = readFileSync(env.SBCLOUD_CREDS, "utf8");
+        return { exit_code: 0, stdout: '{"head": null}' };
+      },
+    };
+    await readCloudVolumeHeadOnHub(volume, "vm-1", d);
+    expect(seen.mints).toBe(1);
+    expect(seen.creds).toContain(
+      "s3_endpoint=https://acct.r2.cloudflarestorage.com",
+    );
+    // the gateway turned on, and it refuses: no read with the direct credential
+    r2 = gateway("hub1");
+    refuse = true;
+    const runsBefore = seen.runs;
+    expect(await readCloudVolumeHeadOnHub(volume, "vm-1", d)).toEqual({
+      kind: "unknown",
+    });
+    expect(seen.runs).toBe(runsBefore);
+    expect(seen.retired).toMatchObject({ reason: "verify" });
+    // it answers: a fresh credential from it, its endpoint in the file
+    refuse = false;
+    await readCloudVolumeHeadOnHub(volume, "vm-1", d);
+    expect(seen.mints).toBe(2);
+    expect(seen.mintedWith.store.adminKeyId).toBe("hub1");
+    expect(seen.creds).toContain("s3_endpoint=https://store.test/s3");
+    // the same configuration: reused
+    await readCloudVolumeHeadOnHub(volume, "vm-1", d);
+    expect(seen.mints).toBe(2);
+    // the gateway's key changed: a fresh one again
+    r2 = gateway("hub2");
+    await readCloudVolumeHeadOnHub(volume, "vm-1", d);
+    expect(seen.mints).toBe(3);
+    // and for another bucket of the same volume id: never the cached one
+    await readCloudVolumeHeadOnHub(
+      { ...volume, bucket: "other-bucket" },
+      "vm-1",
+      d,
+    );
+    expect(seen.mints).toBe(4);
+  });
+
   it("an explicit 'no HEAD' is none; anything else is unknown, never none", async () => {
     expect(
       await readCloudVolumeHeadOnHub(

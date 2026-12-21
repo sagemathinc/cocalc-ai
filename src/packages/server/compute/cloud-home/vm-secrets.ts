@@ -213,6 +213,14 @@ export function sbCloudCredsFile({
     endpoint?: string;
   };
 }): string {
+  // (a credential that names its endpoint is used only with it: an empty or
+  //  non-https one is an error, never a quiet fall back to R2's)
+  if (
+    credentials.endpoint !== undefined &&
+    !/^https:\/\/[^/\s]+(\/\S*)?$/.test(credentials.endpoint)
+  ) {
+    throw new Error("the credential's S3 endpoint isn't https");
+  }
   return [
     `access_key_id=${credentials.access_key_id}`,
     `secret_access_key=${credentials.secret_access_key}`,
@@ -220,7 +228,7 @@ export function sbCloudCredsFile({
     ...(credentials.session_token
       ? [`session_token=${credentials.session_token}`]
       : []),
-    `s3_endpoint=${credentials.endpoint || `https://${account_id}.r2.cloudflarestorage.com`}`,
+    `s3_endpoint=${credentials.endpoint ?? `https://${account_id}.r2.cloudflarestorage.com`}`,
     "",
   ].join("\n");
 }
