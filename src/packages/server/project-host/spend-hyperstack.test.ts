@@ -12,13 +12,13 @@ jest.mock("@cocalc/database/settings/server-settings", () => ({
     project_hosts_hyperstack_surcharge_percent: 10,
   }),
 }));
+let mockPricebook: Array<{ name: string; original_value: unknown }> = [];
 jest.mock("@cocalc/server/compute/providers/hyperstack-catalog", () => ({
+  // the real index, from raw pricebook entries
   loadHyperstackPriceIndex: async () =>
-    new Map([
-      ["A100-80G-PCIe", 1.4],
-      ["PublicIP", 0.0067],
-      ["Cloud-SSD", 0.0001],
-    ]),
+    jest
+      .requireActual("@cocalc/server/compute/providers/hyperstack-pricing")
+      .hyperstackPriceIndex(mockPricebook),
   findHyperstackFlavor: async (name: string, region: string) =>
     name === "n3-A100x1" && region === "CANADA-1"
       ? {
@@ -35,6 +35,14 @@ jest.mock("@cocalc/server/compute/providers/hyperstack-catalog", () => ({
 import { estimateDedicatedHostRate } from "./spend";
 
 const base = { provider: "hyperstack", region: "CANADA-1" } as const;
+const PRICEBOOK = [
+  { name: "A100-80G-PCIe", original_value: "1.4" },
+  { name: "PublicIP", original_value: "0.0067" },
+  { name: "Cloud-SSD", original_value: "0.0001" },
+];
+beforeEach(() => {
+  mockPricebook = PRICEBOOK;
+});
 
 it("a running VM is its GPUs and IP, plus the surcharge", async () => {
   const rate = await estimateDedicatedHostRate({
@@ -73,4 +81,21 @@ it("an unknown flavor has no rate", async () => {
   await expect(
     estimateDedicatedHostRate({ ...base, machine_type: "nope" }),
   ).resolves.toBeUndefined();
+});
+
+it("an absent or blank price is no rate, never a zero line", async () => {
+  for (const original_value of [null, "", "  "]) {
+    mockPricebook = PRICEBOOK.map((p) =>
+      p.name === "Cloud-SSD" ? { ...p, original_value } : p,
+    );
+    await expect(
+      estimateDedicatedHostRate({ ...base, disk_gb: 50 }),
+    ).resolves.toBeUndefined();
+    mockPricebook = PRICEBOOK.map((p) =>
+      p.name === "PublicIP" ? { ...p, original_value } : p,
+    );
+    await expect(
+      estimateDedicatedHostRate({ ...base, machine_type: "n3-A100x1" }),
+    ).resolves.toBeUndefined();
+  }
 });

@@ -4,21 +4,23 @@
  */
 
 import {
+  parsePricebookTime,
   hyperstackFlavorPrice,
   hyperstackPriceIndex,
   hyperstackVolumeUsdPerHour,
 } from "./hyperstack-pricing";
 
 // Pricebook entries (a subset). `original_value` is the list price as
-// Hyperstack publishes it; every `value` here is made up, to test that the
-// list price is what is used unless `value` is asked for.
+// Hyperstack publishes it; every `value` here is made up (and differs from
+// the list price), to test that the list price is used unless `value` is
+// asked for.
 const PRICEBOOK = [
   { name: "vCPU", value: "0E-9", original_value: "0E-9" },
   { name: "RAM", value: "0E-9", original_value: "0E-9" },
-  { name: "RTX-A6000", value: "0.500000000", original_value: "0.500000000" },
+  { name: "RTX-A6000", value: "0.400000000", original_value: "0.500000000" },
   {
     name: "A100-80G-PCIe",
-    value: "1.400000000",
+    value: "1.100000000",
     original_value: "1.400000000",
   },
   { name: "L40", value: "0.800000000", original_value: "1.000000000" },
@@ -31,12 +33,12 @@ const PRICEBOOK = [
   },
   {
     name: "RAM (cpu-only-flavors)",
-    value: "0.025000000",
+    value: "0.020000000",
     original_value: "0.025000000",
   },
   {
     name: "hypervisor-local-storage (cpu-only-flavors)",
-    value: "0.000483871",
+    value: "0.000400000",
     original_value: "0.000483871",
   },
 ].map((entry) => ({
@@ -49,12 +51,12 @@ const n1CpuSmall = { name: "n1-cpu-small", cpu: 4, ram: 4, disk: 100 };
 
 describe("hyperstackFlavorPrice", () => {
   it("prices a CPU flavor from `value` when asked", () => {
-    // 4 x 0.03 + 4 x 0.025 + 100 x 0.000483871 (the IP separately)
+    // 4 x 0.03 + 4 x 0.02 + 100 x 0.0004 (the IP separately)
     const price = hyperstackFlavorPrice(
       n1CpuSmall,
       hyperstackPriceIndex(PRICEBOOK, "value", NOW),
     )!;
-    expect(price.instance_usd_per_hour).toBeCloseTo(0.12 + 0.1 + 0.0483871, 7);
+    expect(price.instance_usd_per_hour).toBeCloseTo(0.12 + 0.08 + 0.04, 7);
     expect(price.public_ip_usd_per_hour).toBeCloseTo(0.004, 8);
   });
 
@@ -143,21 +145,65 @@ describe("hyperstackPriceIndex", () => {
     expect([...prices.keys()]).toEqual(["Z"]);
   });
 
-  it("takes the higher price when a name has two active entries, in either order", () => {
-    const a = {
-      name: "L40",
-      original_value: "1.2",
-      start_time: null,
-      end_time: null,
-    };
-    const b = {
-      name: "L40",
-      original_value: "1.0",
-      start_time: null,
-      end_time: null,
-    };
-    expect(hyperstackPriceIndex([a, b], undefined, NOW).get("L40")).toBe(1.2);
-    expect(hyperstackPriceIndex([b, a], undefined, NOW).get("L40")).toBe(1.2);
+  const at = (over: object) => ({
+    name: "L40",
+    original_value: "1.0",
+    start_time: null,
+    end_time: null,
+    ...over,
+  });
+
+  it("refuses a name whose active entries disagree, in either order; identical ones are fine", () => {
+    const a = at({ original_value: "1.2" });
+    const b = at({ original_value: "1.0" });
+    expect(hyperstackPriceIndex([a, b], undefined, NOW).has("L40")).toBe(false);
+    expect(hyperstackPriceIndex([b, a], undefined, NOW).has("L40")).toBe(false);
+    expect(hyperstackPriceIndex([b, at({})], undefined, NOW).get("L40")).toBe(
+      1,
+    );
+  });
+
+  it("never reads a missing, empty or blank rate as 0", () => {
+    for (const original_value of [null, undefined, "", "   ", "abc", "-1"]) {
+      expect(
+        hyperstackPriceIndex([at({ original_value })], undefined, NOW).has(
+          "L40",
+        ),
+      ).toBe(false);
+    }
+    expect(
+      hyperstackPriceIndex(
+        [at({ original_value: "0E-9" })],
+        undefined,
+        NOW,
+      ).get("L40"),
+    ).toBe(0);
+  });
+
+  it("refuses malformed or reversed bounds, even beside a valid entry", () => {
+    for (const over of [
+      { end_time: "soon" },
+      { end_time: "Dec 1 2026" },
+      { start_time: "2026-13-45T99:00:00" },
+      { start_time: "2026-12-10T00:00:00", end_time: "2026-12-01T00:00:00" },
+    ]) {
+      // (the valid entry alone would price L40)
+      expect(
+        hyperstackPriceIndex([at({}), at(over)], undefined, NOW).has("L40"),
+      ).toBe(false);
+    }
+    expect(hyperstackPriceIndex([at({})], undefined, NOW).get("L40")).toBe(1);
+  });
+
+  it("reads zone-less pricebook times as UTC, whatever the hub's time zone", () => {
+    expect(parsePricebookTime("2026-12-12T00:00:00")).toBe(
+      Date.UTC(2026, 11, 12),
+    );
+    expect(parsePricebookTime("2026-12-12T00:00:00-08:00")).toBe(
+      Date.UTC(2026, 11, 12, 8),
+    );
+    expect(parsePricebookTime(null)).toBeNull();
+    expect(parsePricebookTime("Dec 1 2026")).toBe("invalid");
   });
 });
 
@@ -176,5 +222,9 @@ describe("hyperstackVolumeUsdPerHour", () => {
       ),
     ).toBeCloseTo(0.0005, 8);
     expect(hyperstackVolumeUsdPerHour(0, prices)).toBeUndefined();
+    // a zero rate is no price, never a free volume
+    expect(
+      hyperstackVolumeUsdPerHour(10, new Map([["Cloud-SSD", 0]])),
+    ).toBeUndefined();
   });
 });
