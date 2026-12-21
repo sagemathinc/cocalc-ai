@@ -210,10 +210,21 @@ it("the provider id is compared trimmed and lowercased", () => {
     "Hyperstack",
     " HYPERSTACK ",
     "hyperstack\n",
+    "\thyperstack\r\n",
   ]) {
     expect(computeProviderBlocked(id)).toBe(true);
   }
-  for (const id of ["nebius", "gcp", "", undefined, null, "hyperstack-x"]) {
+  // (only spaces, tabs, carriage returns and newlines are trimmed, as in SQL)
+  for (const id of [
+    "nebius",
+    "gcp",
+    "",
+    undefined,
+    null,
+    "hyperstack-x",
+    "\u00a0hyperstack",
+    "hyperstack\v",
+  ]) {
     expect(computeProviderBlocked(id)).toBe(false);
   }
 });

@@ -31,7 +31,12 @@ import {
 } from "./funding/vm-funding";
 import { endCourseVolumeService } from "./funding/volume-funding";
 import { enqueuePersonalTransition } from "./funding/vm-personal-cutover";
-import { HYPERSTACK_BLOCKED } from "./providers/hyperstack-switch";
+import {
+  HYPERSTACK_BLOCKED,
+  blockedComputeProviderIds,
+  computeProviderBlocked,
+  notBlockedProviderSql,
+} from "./providers/hyperstack-switch";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
 
 const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
@@ -126,6 +131,29 @@ beforeEach(async () => {
   ]) {
     await getPool().query(`DELETE FROM ${table}`);
   }
+});
+
+describe("the provider id normalization", () => {
+  it("is the same in SQL as in TypeScript", async () => {
+    const ids = [
+      "hyperstack",
+      " HyperStack",
+      "\thyperstack\r\n",
+      "HYPERSTACK\n\n",
+      "\u00a0hyperstack",
+      "hyperstack\v",
+      "hyper stack",
+      "nebius",
+      "",
+    ];
+    for (const id of ids) {
+      const { rows } = await getPool().query(
+        `SELECT ${notBlockedProviderSql("$2", "$1::text")} AS allowed`,
+        [id, blockedComputeProviderIds()],
+      );
+      expect([id, rows[0].allowed]).toEqual([id, !computeProviderBlocked(id)]);
+    }
+  });
 });
 
 describe("expiration", () => {
