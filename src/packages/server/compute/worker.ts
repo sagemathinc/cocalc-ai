@@ -4,6 +4,7 @@
  */
 
 import {
+  MANAGED_COMPUTE_PROVIDER_IDS,
   findManagedComputeProviderCapabilities,
   getManagedComputeProviderCapabilities,
 } from "@cocalc/util/compute-vm-providers";
@@ -37,6 +38,7 @@ import {
   heartbeatComputeWork,
   renewCurrentComputeWorkLease,
   getComputeVmById,
+  computeInstanceGenerationEnded,
   insertComputeInstance,
   listComputeVmsForBillingEnforcement,
   listComputeVmsForEgressMetering,
@@ -109,6 +111,24 @@ import {
 import { isComputeVmV2, isComputeVolumeV2 } from "./contract";
 import { getComputeProviderAdapter } from "./providers";
 import { isComputeCapacityError } from "./providers/types";
+import {
+  HYPERSTACK_TURNED_OFF,
+  assertComputeProviderNotBlocked,
+  assertProviderSwitchedOn,
+  computeProviderBlocked,
+  isProviderBlockedError,
+  isProviderTurnedOffError,
+} from "./providers/hyperstack-switch";
+
+async function providerSwitchedOn(provider: string): Promise<boolean> {
+  try {
+    await assertProviderSwitchedOn(provider);
+    return true;
+  } catch (err) {
+    if (isProviderTurnedOffError(err)) return false;
+    throw err;
+  }
+}
 import {
   assertStoppedVmChangeSupported,
   INCOMPLETE_STOP_ERROR,
@@ -742,6 +762,15 @@ export async function enforceComputeVmFunding() {
       });
       continue;
     }
+    if (computeProviderBlocked(vm.provider)) {
+      // blocked in code: nothing can be stopped or deleted there, so the VM
+      // is not marked stopping or deleting either
+      logger.warn("unfunded VM on a blocked provider is left as it is", {
+        vm_id: vm.id,
+        provider: vm.provider,
+      });
+      continue;
+    }
     const deprovisionAfter =
       previous?.deprovision_after ??
       new Date(
@@ -918,7 +947,9 @@ async function enforceComputeVolumeFunding() {
     if (
       shouldDelete &&
       !volume.attached_vm_id &&
-      volume.attachment_state === "detached"
+      volume.attachment_state === "detached" &&
+      // blocked in code: not marked deleting, since it can't be deleted
+      !computeProviderBlocked(volume.provider)
     ) {
       await updateComputeVolume(volume.id, {
         desired_state: "deleted",
@@ -938,6 +969,7 @@ async function meterComputeVmPublicEgress() {
   const watermark = new Date(Date.now() - COMPUTE_EGRESS_FINALIZATION_DELAY_MS);
   const rows = await listComputeVmsForEgressMetering();
   for (const vm of rows) {
+    if (computeProviderBlocked(vm.provider)) continue;
     if (
       hasCourseVmFunding(vm) &&
       (!vm.metadata?.billing?.course_funding?.binding ||
@@ -1117,10 +1149,16 @@ async function enforceCourseVmLiveEgress() {
 
 export async function reconcileComputeProviderInventory() {
   const inventoryConfig = await getComputeVmConfig();
-  const [vms, volumes] = await Promise.all([
-    listComputeVmsForInventory(),
-    listComputeVolumesForInventory(),
-  ]);
+  // A blocked provider (./providers/hyperstack-block) is neither listed nor
+  // reconciled: its VMs and volumes are left as they are.
+  const [vms, volumes] = (
+    await Promise.all([
+      listComputeVmsForInventory(),
+      listComputeVolumesForInventory(),
+    ])
+  ).map((rows: Array<ComputeVmRow | ComputeVolumeRow>) =>
+    rows.filter(({ provider }) => !computeProviderBlocked(provider)),
+  ) as [ComputeVmRow[], ComputeVolumeRow[]];
   const providerInventory = await listProviderComputeInventory({
     vms,
     volumes,
@@ -1360,11 +1398,11 @@ export async function reconcileComputeProviderInventory() {
       },
     );
   }
-  await resolveAbsentComputeOrphans(observedOrphanIds, [
-    "instance",
-    "boot_disk",
-    "address",
-  ]);
+  await resolveAbsentComputeOrphans(
+    observedOrphanIds,
+    ["instance", "boot_disk", "address"],
+    MANAGED_COMPUTE_PROVIDER_IDS.filter(computeProviderBlocked),
+  );
   let orphanDnsRecordCount: number | undefined;
   try {
     const managedDnsRecords = await listManagedVmDnsRecords();
@@ -1728,6 +1766,7 @@ export function stoppedVmProviderInstanceNeedsReconciliation(
 async function refreshComputeProviderObservations() {
   const candidates = (await listComputeVmsForInventory())
     .filter(isComputeVmV2)
+    .filter((vm) => !computeProviderBlocked(vm.provider))
     .filter(computeVmNeedsProviderObservation)
     .sort(
       (left, right) =>
@@ -1767,16 +1806,18 @@ async function refreshComputeProviderObservations() {
 async function waitForSsh(
   vm: ComputeVmRow,
   host: string,
-  timeoutMs = (vm.operating_system ?? "linux") === "windows"
-    ? 12 * 60_000
-    : 180_000,
+  opts: { timeoutMs?: number; checkHome?: boolean } = {},
 ) {
+  const timeoutMs =
+    opts.timeoutMs ??
+    ((vm.operating_system ?? "linux") === "windows" ? 12 * 60_000 : 180_000);
   const deadline = Date.now() + timeoutMs;
   let lastError = "SSH is not ready";
-  const homeVolume = vm.home_volume_id
-    ? await getComputeVolumeById(vm.home_volume_id)
-    : undefined;
-  if (vm.home_volume_id && !homeVolume) {
+  const homeVolume =
+    vm.home_volume_id && opts.checkHome !== false
+      ? await getComputeVolumeById(vm.home_volume_id)
+      : undefined;
+  if (vm.home_volume_id && opts.checkHome !== false && !homeVolume) {
     throw new Error("managed VM home volume row is missing");
   }
   const expectedHomeDevice = homeVolume
@@ -1818,9 +1859,43 @@ async function waitForSsh(
         await new Promise((resolve) => setTimeout(resolve, 2000));
       }
     }
-    throw new Error(`SSH readiness timed out: ${lastError}`);
+    const diagnostics = await bootDiagnostics(vm, host, identity);
+    throw new Error(
+      `SSH readiness timed out: ${lastError}${
+        diagnostics ? `\nBoot diagnostics:\n${diagnostics}` : ""
+      }`,
+    );
   });
 }
+
+/** What a Linux VM's boot reports, for a readiness failure's error: the
+ * cloud-init status and the end of its output (the bootstrap's own output
+ * is there). Best effort and bounded. */
+async function bootDiagnostics(
+  vm: ComputeVmRow,
+  host: string,
+  identity: { privateKeyPath: string },
+): Promise<string | undefined> {
+  if ((vm.operating_system ?? "linux") === "windows") return undefined;
+  try {
+    const { stdout } = await execFileAsync(
+      "ssh",
+      managedVmReadinessSshArgs({
+        privateKeyPath: identity.privateKeyPath,
+        destination: `${vm.ssh_user || "user"}@${host}`,
+        command: MANAGED_VM_BOOT_DIAGNOSTICS_COMMAND,
+      }),
+      { timeout: 15_000 },
+    );
+    return `${stdout}`.trim().slice(-3000) || undefined;
+  } catch (err) {
+    return `(unavailable: ${`${err}`.slice(0, 300)})`;
+  }
+}
+
+export const MANAGED_VM_BOOT_DIAGNOSTICS_COMMAND = `bash -lc ${shellQuote(
+  "sudo -n cloud-init status --long 2>&1 | head -n 15; echo '--- cloud-init output'; sudo -n tail -n 25 /var/log/cloud-init-output.log 2>&1",
+)}`;
 
 export function managedVmReadinessSshArgs(opts: {
   privateKeyPath: string;
@@ -2160,7 +2235,10 @@ async function syncVmProjectAccess(
           project_id: grant.project_id,
           vm_id: vm.id,
           vm_name: vm.name,
-          hostname: vm.public_hostname,
+          // the address itself: it changes on every start where a stop
+          // deletes the server, and a DNS name would lag or be cached
+          // missing (the name is published only once the VM is ready)
+          hostname: vm.public_ip ?? vm.public_hostname,
           enabled: shouldEnableConfig,
         }),
       );
@@ -2228,6 +2306,12 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
     getManagedComputeProviderCapabilities(vm.provider).homeVolumeAttach ===
       "after-create"
   ) {
+    // The bootstrap finishes first: mounting /home over SSH while it still
+    // runs would race it (it creates the user, installs the keys the mount
+    // script restores, and only then records that it is done).
+    await observeVmPhase(vm, "wait_bootstrap", async () =>
+      waitForSsh(vm, publicIp, { checkHome: false }),
+    );
     // idempotent: an attached volume reports its device again, and the
     // mount script leaves a correctly mounted /home alone
     const volume = await getComputeVolumeById(vm.home_volume_id);
@@ -2664,10 +2748,16 @@ async function provisionOnce(
   }
   if (runningVmWorkAlreadySatisfied(vm, opts)) return;
   await refreshCourseVmForProvider(vm);
-  const beginningNewGeneration =
+  const replacingReadyGeneration =
     !!vm.ready_at && vm.metadata?.provider_generation_provisioning !== true;
-  if (beginningNewGeneration)
+  if (replacingReadyGeneration)
     denyCourseVmMutation(vm, "Provider generation replacement");
+  // A generation that never became ready but whose instance is gone (a failed
+  // start, or a stop that deleted it) is not continued: its instance row
+  // would carry the old instance's creation time (seen on the dev site as "Taking
+  // longer than usual · 782m elapsed").
+  const beginningNewGeneration =
+    replacingReadyGeneration || (await computeInstanceGenerationEnded(vm));
   let provisioning = (await updateComputeVm(vm.id, {
     state: "provisioning",
     instance_generation:
@@ -2684,6 +2774,14 @@ async function provisionOnce(
   // This timestamp is the user-visible beginning of provider provisioning,
   // not the later point when the provider creation call returns.
   await insertComputeInstance(provisioning);
+  // queued work for a provider turned off meanwhile creates nothing
+  if (!(await providerSwitchedOn(provisioning.provider))) {
+    return await stopWithError(
+      provisioning,
+      HYPERSTACK_TURNED_OFF,
+      "provider_turned_off",
+    );
+  }
   let volume: ComputeVolumeRow | undefined;
   if (provisioning.home_volume_id) {
     volume = await getComputeVolumeById(provisioning.home_volume_id);
@@ -2725,6 +2823,13 @@ async function provisionOnce(
     }
     if (isComputeCapacityError(err)) {
       return await stopForNoCapacity(provisioning, err);
+    }
+    if (isProviderTurnedOffError(err)) {
+      return await stopWithError(
+        provisioning,
+        HYPERSTACK_TURNED_OFF,
+        "provider_turned_off",
+      );
     }
     throw err;
   }
@@ -2789,7 +2894,7 @@ async function provisionOnce(
     }))!;
     await insertComputeInstance(waiting);
     throw new RetryableComputeWorkError(
-      "Nebius accepted the VM and is still assigning its public IP",
+      `${getManagedComputeProviderCapabilities(vm.provider).label} accepted the VM and is still assigning its public IP`,
       new Date(Date.now() + 5_000),
       "provisioning",
     );
@@ -2898,6 +3003,14 @@ async function start(vm: ComputeVmRow) {
     });
     return await provision(vm);
   }
+  // starting a stopped instance is new spend: not on a provider turned off
+  if (!(await providerSwitchedOn(vm.provider))) {
+    return await stopWithError(
+      vm,
+      HYPERSTACK_TURNED_OFF,
+      "provider_turned_off",
+    );
+  }
   await observeVmPhase(vm, "provider_set_machine_type", async () =>
     setProviderComputeMachineType(vm),
   );
@@ -2942,6 +3055,13 @@ async function start(vm: ComputeVmRow) {
     if (current?.desired_state === "deleted") return await remove(current);
     if (shouldRecoverSpotCapacityFailure(vm, err)) {
       return await recoverFromSpotCapacityFailure(vm, err);
+    }
+    if (isProviderTurnedOffError(err)) {
+      return await stopWithError(
+        vm,
+        HYPERSTACK_TURNED_OFF,
+        "provider_turned_off",
+      );
     }
     throw err;
   }
@@ -3255,6 +3375,14 @@ async function provisionVolume(volume: ComputeVolumeRow) {
     throw new Error(
       `refusing to recreate previously ready compute volume '${volume.name}'`,
     );
+  }
+  // a volume queued before its provider was turned off is never created
+  if (!(await providerSwitchedOn(volume.provider))) {
+    await updateComputeVolume(volume.id, {
+      state: "failed",
+      error: HYPERSTACK_TURNED_OFF,
+    });
+    return;
   }
   const provisioning = (await updateComputeVolume(volume.id, {
     state: "provisioning",
@@ -3819,6 +3947,8 @@ export async function handleComputeWork(row: ComputeWorkRow) {
   if (row.resource_kind === "volume") {
     let volume = await getComputeVolumeById(row.resource_id);
     if (!isComputeVolumeV2(volume)) return;
+    // the temporary code block: refused before any provider call or write
+    assertComputeProviderNotBlocked(volume.provider);
     if (hasCourseVolumeFunding(volume)) {
       if (
         row.payload?.funding_epoch &&
@@ -3868,6 +3998,8 @@ export async function handleComputeWork(row: ComputeWorkRow) {
   }
   const vm = await getComputeVmById(row.resource_id);
   if (!isComputeVmV2(vm)) return;
+  // the temporary code block: refused before any provider call or write
+  assertComputeProviderNotBlocked(vm.provider);
   if (
     row.payload?.funding_epoch &&
     row.payload.funding_epoch !==
@@ -4024,6 +4156,19 @@ export function startComputeVmWorker(
         duration_ms: Date.now() - startedAt,
         err,
       });
+      if (isProviderBlockedError(err)) {
+        // Blocked in code (./providers/hyperstack-block): the work fails with
+        // the reason, and the VM or volume row is left exactly as it was.
+        const finished = await finishComputeWork({
+          id: row.id,
+          worker_id: workerId,
+          attempt: row.attempt,
+          state: "failed",
+          error,
+        });
+        if (finished) markCurrentComputeWorkLeaseCompleted();
+        return;
+      }
       if (err instanceof RetryableComputeWorkError) {
         const vm =
           row.resource_kind === "vm"

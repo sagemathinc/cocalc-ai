@@ -400,6 +400,7 @@ export type SiteSettingsExtrasKeys =
   | "compute_vm_max_volume_gb"
   | "compute_vm_unfunded_volume_delete_days"
   | "compute_vm_unfunded_volume_max_exposure_usd"
+  | "compute_vm_hyperstack_enabled"
   | "hyperstack_spend_alert_hourly_usd"
   | "hyperstack_spend_alert_daily_usd"
   | "hyperstack_spend_alert_balance_usd"
@@ -2187,6 +2188,16 @@ export const EXTRAS: SettingsExtras = {
     tags: ["Pay as you Go"],
     group: "Payments & Billing",
     subgroup: "Pay as you Go",
+  },
+  compute_vm_hyperstack_enabled: {
+    name: "Managed Compute VMs: Hyperstack - Enabled",
+    desc: "Offer Hyperstack VMs (GPU and CPU machines; stopping deletes the instance, and /home lives on a network volume). Needs the Hyperstack API key.",
+    default: "no",
+    valid: only_booleans,
+    to_val: to_bool,
+    tags: ["Cloud", "Hyperstack"],
+    group: "Compute / Managed VMs",
+    subgroup: "Hyperstack",
   },
   hyperstack_api_key: {
     name: "Managed Compute VMs: Hyperstack API Key",

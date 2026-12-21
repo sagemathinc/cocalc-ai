@@ -16,6 +16,7 @@ import {
   type ManagedComputeProviderId,
 } from "@cocalc/util/compute-vm-providers";
 import { gcpComputeProviderAdapter } from "./gcp";
+import { hyperstackComputeProviderAdapter } from "./hyperstack";
 import { nebiusComputeProviderAdapter } from "./nebius";
 import type { ManagedComputeProviderAdapter } from "./types";
 
@@ -44,6 +45,7 @@ function getRegistry() {
   registry ??= {
     gcp: gcpComputeProviderAdapter,
     nebius: nebiusComputeProviderAdapter,
+    hyperstack: hyperstackComputeProviderAdapter,
   };
   return registry;
 }

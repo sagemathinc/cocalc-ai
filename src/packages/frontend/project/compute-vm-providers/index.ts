@@ -8,9 +8,12 @@
 
 import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
 import {
+  findManagedComputeProviderCapabilities,
   MANAGED_COMPUTE_PROVIDER_IDS,
   type ManagedComputeProviderId,
 } from "@cocalc/util/compute-vm-providers";
+import { isKnownProvider } from "@cocalc/frontend/hosts/providers/registry";
+import type { HostProvider } from "@cocalc/frontend/hosts/types";
 import { gcpComputeVmUi } from "./gcp";
 import { nebiusComputeVmUi } from "./nebius";
 import type { ComputeVmProviderUi } from "./types";
@@ -22,8 +25,10 @@ export {
   selectablePlacementOptions,
 } from "./options";
 
+// Partial: a provider the server offers before this page has its dialog
+// (e.g. Hyperstack until its UI lands) is shown as an unknown provider.
 const ADAPTERS: Readonly<
-  Record<ManagedComputeProviderId, ComputeVmProviderUi>
+  Partial<Record<ManagedComputeProviderId, ComputeVmProviderUi>>
 > = {
   gcp: gcpComputeVmUi,
   nebius: nebiusComputeVmUi,
@@ -212,4 +217,16 @@ export function egressPriceLabel(id: ManagedComputeProviderId): string {
   return ui.capabilities.egressBilled
     ? `$${ui.egressUsdPerGb.toFixed(2)}/GB on ${ui.label}`
     : `$0/GB on ${ui.label}`;
+}
+
+/** The provider's display name, for any id (rows from providers without a
+ * dialog here included). */
+export function computeVmProviderLabel(id: unknown): string {
+  return findManagedComputeProviderCapabilities(id)?.label ?? `${id ?? ""}`;
+}
+
+/** The project-host provider whose option and price helpers the VM dialogs
+ * reuse, or undefined for a provider without them. */
+export function hostProviderForVm(id: unknown): HostProvider | undefined {
+  return typeof id === "string" && isKnownProvider(id) ? id : undefined;
 }

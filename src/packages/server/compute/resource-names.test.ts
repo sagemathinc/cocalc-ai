@@ -122,3 +122,51 @@ describe("managed compute provider resource names", () => {
     }
   });
 });
+
+describe("provider name length limits", () => {
+  it("fits a namespaced deployment's names into Hyperstack's 50 characters", () => {
+    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "devsite-xyz";
+    process.env.COCALC_BAY_ID = "bay-0";
+    for (const environment of [
+      "development",
+      "staging",
+      "production",
+    ] as const) {
+      const vm = managedComputeVmProviderName(ID, environment, 50);
+      const vol = managedComputeVolumeProviderName(ID, environment, 50);
+      expect(vm.length).toBeLessThanOrEqual(50);
+      expect(vol.length).toBeLessThanOrEqual(50);
+      // the deployment prefix is kept, so ownership still holds
+      expect(computeResourceIsOwned(vm, environment)).toBe(true);
+      expect(computeResourceIsOwned(vol, environment, "vol")).toBe(true);
+      expect(
+        managedComputeVmResourceBelongsToEnvironment(vm, environment),
+      ).toBe(true);
+      // and the unlimited name only differs by a shorter random part
+      expect(managedComputeVmProviderName(ID, environment)).toContain(vm);
+      // a truncated shortened name is still not claimed
+      if (vm.length < managedComputeVmProviderName(ID, environment).length) {
+        expect(computeResourceIsOwned(vm.slice(0, -1), environment)).toBe(
+          false,
+        );
+      }
+    }
+  });
+
+  it("(control) leaves names unchanged when they fit or there is no limit", () => {
+    expect(managedComputeVmProviderName(ID, "production", 50)).toBe(
+      managedComputeVmProviderName(ID, "production"),
+    );
+    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "devsite-xyz";
+    const unlimited = managedComputeVmProviderName(ID, "development");
+    expect(unlimited).toMatch(/[a-f0-9]{24}$/);
+    expect(computeResourceIsOwned(unlimited, "development")).toBe(true);
+  });
+
+  it("refuses a limit that leaves no room for a unique id", () => {
+    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "devsite-xyz";
+    expect(() => managedComputeVmProviderName(ID, "development", 40)).toThrow(
+      "leaves no room for a unique id",
+    );
+  });
+});

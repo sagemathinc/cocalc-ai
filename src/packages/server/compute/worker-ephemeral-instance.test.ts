@@ -41,8 +41,10 @@ jest.mock("@cocalc/util/compute-vm-providers", () => {
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({}),
 }));
+let mockGenerationEnded = false;
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
+  computeInstanceGenerationEnded: async () => mockGenerationEnded,
   getComputeVmById: async () => vmRow,
   updateComputeVm: async (_id: string, patch: any) => {
     vmRow = { ...vmRow, ...patch };
@@ -106,6 +108,7 @@ jest.mock("./provider", () => ({
     return { instance_id: "i-1", public_ip: "1.2.3.4" };
   },
   inspectProviderComputeVolume: async () => ({ users: [], size_gb: 50 }),
+  ensureProviderComputeSshAccess: async () => undefined,
   attachProviderComputeHomeVolume: async () => {
     calls.push("attach");
     return "/dev/disk/by-id/virtio-abc";
@@ -116,7 +119,29 @@ jest.mock("./provider", () => ({
     device: string,
   ) => {
     calls.push(`mount ${host} ${device}`);
-    throw new Error(MOUNT_REACHED);
+    if (mountFails) throw new Error(MOUNT_REACHED);
+  },
+}));
+// The readiness waits run inside the worker's SSH identity: recorded, and
+// skipped (no real SSH in this test).
+jest.mock("./vm-ssh-identity", () => ({
+  ...jest.requireActual("./vm-ssh-identity"),
+  withComputeVmControllerIdentity: async () => {
+    calls.push("ssh readiness wait");
+  },
+}));
+let mountFails = true;
+let mockGrants: any[] = [];
+const sshConfigSyncs: any[] = [];
+jest.mock("./project-access", () => ({
+  ...jest.requireActual("./project-access"),
+  listComputeVmProjectAccess: async () => mockGrants,
+  updateComputeVmProjectAccessState: async () => undefined,
+}));
+jest.mock("@cocalc/server/projects/managed-vm-ssh-config", () => ({
+  syncManagedVmProjectSshConfig: async (opts: any) => {
+    sshConfigSyncs.push(opts);
+    return { alias: opts.vm_name, changed: true };
   },
 }));
 // billing is covered elsewhere
@@ -167,6 +192,10 @@ const startWork = () =>
   } as any);
 
 beforeEach(() => {
+  mockGenerationEnded = false;
+  mountFails = true;
+  mockGrants = [];
+  sshConfigSyncs.length = 0;
   volumeLookups = 0;
   stopOnSecondVolumeLookup = false;
   mockCapabilities = {};
@@ -180,12 +209,33 @@ beforeEach(() => {
   };
 });
 
+describe("instance generations", () => {
+  // seen on the dev site: a start after a failed one reused the failed instance's
+  // row, so the UI counted "782m elapsed" from the old creation time
+  it("begin anew after a generation whose instance ended", async () => {
+    mockGenerationEnded = true;
+    vmRow = vm({ instance_generation: 3, ready_at: null });
+    observed = { status: "missing" };
+    await startWork().catch(() => undefined);
+    expect(vmRow.instance_generation).toBe(4);
+  });
+
+  it("(control) continue a generation still being provisioned", async () => {
+    vmRow = vm({ instance_generation: 3, ready_at: null });
+    observed = { status: "missing" };
+    await startWork().catch(() => undefined);
+    expect(vmRow.instance_generation).toBe(3);
+  });
+});
+
 describe("an after-create /home volume", () => {
-  it("is attached and mounted with the reported device before readiness", async () => {
+  it("is attached and mounted with the reported device once the bootstrap is done", async () => {
     mockCapabilities = { homeVolumeAttach: "after-create" };
     vmRow = vm();
     await expect(startWork()).rejects.toThrow(MOUNT_REACHED);
+    // mounting while the bootstrap still runs would race it
     expect(calls).toEqual([
+      "ssh readiness wait",
       "attach",
       "mount 1.2.3.4 /dev/disk/by-id/virtio-abc",
     ]);
@@ -196,6 +246,26 @@ describe("an after-create /home volume", () => {
           attached_device: "/dev/disk/by-id/virtio-abc",
         }),
       }),
+    );
+  });
+
+  it("points the projects' SSH config at the new server's address", async () => {
+    mockCapabilities = { homeVolumeAttach: "after-create" };
+    mountFails = false;
+    mockGrants = [
+      {
+        vm_id: vmRow?.id,
+        project_id: "44444444-4444-4444-8444-444444444444",
+        ssh_public_key: "ssh-ed25519 AAAAproject",
+        state: "ready",
+        revoked_at: null,
+        metadata: {},
+      },
+    ];
+    vmRow = vm({ public_hostname: "vmd-x.example.test" });
+    await startWork().catch(() => undefined);
+    expect(sshConfigSyncs).toContainEqual(
+      expect.objectContaining({ hostname: "1.2.3.4", enabled: true }),
     );
   });
 

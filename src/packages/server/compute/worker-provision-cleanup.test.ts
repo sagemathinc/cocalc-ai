@@ -109,6 +109,7 @@ jest.mock("./db", () => ({
   },
   updateComputeVmProviderObservation: async () => vmRow,
   insertComputeInstance: async () => undefined,
+  computeInstanceGenerationEnded: async () => false,
   updateComputeInstance: async (_vm: any, patch: any) => {
     instanceUpdates.push(patch);
     if (patch.terminal_reason) log.push("instance:terminal");

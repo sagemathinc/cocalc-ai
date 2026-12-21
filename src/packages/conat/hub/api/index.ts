@@ -320,6 +320,17 @@ export function transformArgs({
   });
 }
 
+function isComputeResource(resp: unknown): boolean {
+  if (resp == null || typeof resp !== "object") return false;
+  const r = resp as Record<string, unknown>;
+  return (
+    typeof r.id === "string" &&
+    typeof r.provider === "string" &&
+    typeof r.state === "string" &&
+    typeof r.owner_account_id === "string"
+  );
+}
+
 export function initHubApi(callHubApi): HubApi {
   function extractProjectId(args: any[]): string | undefined {
     const project_id = args?.[0]?.project_id;
@@ -354,6 +365,12 @@ export function initHubApi(callHubApi): HubApi {
           typeof resp.scope_type === "string" &&
           typeof resp.status === "string"
         ) {
+          return resp;
+        }
+        // A managed compute VM or volume carries its last provider error in
+        // a top-level `error` field too (e.g. "no capacity for ..."); a
+        // successful call that returns one must not be turned into a failure.
+        if (group === "compute" && isComputeResource(resp)) {
           return resp;
         }
         return handleErrorMessage(resp);

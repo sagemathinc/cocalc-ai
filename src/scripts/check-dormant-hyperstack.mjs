@@ -15,7 +15,13 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 
 /** paths, relative to src/, allowed to use the library */
-export const ALLOWED = Object.freeze([]);
+export const ALLOWED = Object.freeze([
+  // the managed-VM adapter, blocked in code (hyperstack-block.ts) until the
+  // reviewed fresh-proof fixes ship, and its tests
+  "packages/server/compute/providers/hyperstack.ts",
+  "packages/server/compute/providers/hyperstack.test.ts",
+  "packages/server/compute/provider-inventory-isolation.test.ts",
+]);
 
 const ROOTS = ["packages", "scripts"];
 const SKIP_DIRS = new Set([
