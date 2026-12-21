@@ -275,6 +275,91 @@ describe("FreshAuthModal", () => {
     });
   });
 
+  it("keeps a longer duration chosen before or while typing the authenticator code", async () => {
+    jest.mocked(postAuthApi).mockImplementation(async ({ endpoint }: any) => {
+      if (endpoint === "auth/fresh-auth-status") {
+        return {
+          mode: "account",
+          enabled: true,
+          methods: ["totp"],
+          email_address: "user@example.com",
+        };
+      }
+      if (endpoint === "auth/fresh-auth") {
+        return {};
+      }
+      throw new Error(`unexpected endpoint ${endpoint}`);
+    });
+    render(
+      <FreshAuthModal
+        open
+        onCancel={jest.fn()}
+        onSuccess={jest.fn(async () => undefined)}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText("123456")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByLabelText("8 hours"));
+    // typed one digit at a time: a partial code is not a recovery code
+    const input = screen.getByPlaceholderText("123456");
+    for (const value of ["4", "47", "472", "4729", "47291", "472913"]) {
+      fireEvent.change(input, { target: { value } });
+      expect(
+        (screen.getByLabelText("8 hours") as HTMLInputElement).checked,
+      ).toBe(true);
+      expect(
+        (screen.getByLabelText("8 hours") as HTMLInputElement).disabled,
+      ).toBe(false);
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Verify" }));
+    await waitFor(() => {
+      expect(postAuthApi).toHaveBeenCalledWith(
+        expect.objectContaining({
+          endpoint: "auth/fresh-auth",
+          body: expect.objectContaining({
+            method: "totp",
+            code: "472913",
+            // 8 hours
+            duration: "extended",
+          }),
+        }),
+      );
+    });
+  });
+
+  it("(control) a recovery code still allows only the default duration", async () => {
+    jest.mocked(postAuthApi).mockImplementation(async ({ endpoint }: any) => {
+      if (endpoint === "auth/fresh-auth-status") {
+        return {
+          mode: "account",
+          enabled: true,
+          methods: ["totp"],
+          email_address: "user@example.com",
+        };
+      }
+      throw new Error(`unexpected endpoint ${endpoint}`);
+    });
+    render(
+      <FreshAuthModal
+        open
+        onCancel={jest.fn()}
+        onSuccess={jest.fn(async () => undefined)}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText("123456")).toBeTruthy();
+    });
+    fireEvent.change(screen.getByPlaceholderText("123456"), {
+      target: { value: "abcd-efgh-1234" },
+    });
+    await waitFor(() => {
+      expect(
+        (screen.getByLabelText("8 hours") as HTMLInputElement).disabled,
+      ).toBe(true);
+    });
+  });
+
   it("does not carry a longer duration over to the next opening", async () => {
     jest.mocked(postAuthApi).mockImplementation(async ({ endpoint }: any) => {
       if (endpoint === "auth/fresh-auth-status") {
