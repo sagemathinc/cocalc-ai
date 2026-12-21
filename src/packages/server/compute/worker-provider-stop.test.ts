@@ -50,6 +50,10 @@ jest.mock("@cocalc/util/compute-vm-providers", () => {
     }),
   };
 });
+// any query a mock below misses fails, instead of reaching real SQL
+jest.mock("@cocalc/database/pool", () =>
+  require("@cocalc/server/test/unmocked-sql").unmockedSqlPoolModule(),
+);
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
   getComputeVmById: async () => vmRow,

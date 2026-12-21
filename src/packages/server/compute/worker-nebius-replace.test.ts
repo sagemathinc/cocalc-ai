@@ -26,6 +26,10 @@ const enqueueComputeWork = jest.fn(async () => undefined);
 const nebiusComputeSpotPriceStopCap = jest.fn();
 const stopProviderComputeVm = jest.fn(async () => undefined);
 
+// any query a mock below misses fails, instead of reaching real SQL
+jest.mock("@cocalc/database/pool", () =>
+  require("@cocalc/server/test/unmocked-sql").unmockedSqlPoolModule(),
+);
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
   getComputeVmById: async () => vmRow,
@@ -169,6 +173,7 @@ describe("Nebius stale-instance replacement at start (#684)", () => {
     );
     await expect(startWork(vmRow)).rejects.toThrow(PROVISION_REACHED);
     expect(replaceProviderComputeInstance).toHaveBeenCalledTimes(1);
+    expect(vmRow.metadata.provision_failures).toMatchObject({ count: 1 });
     expect(updateComputeInstance).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -196,6 +201,12 @@ describe("Nebius stale-instance replacement at start (#684)", () => {
       expect.objectContaining({ terminal_reason: "replaced_spot_cap" }),
     );
     expect(startProviderComputeVm).not.toHaveBeenCalled();
+    // the replacement's failure counts toward its bring-up, once
+    const counted = vmRow.metadata.provision_failures;
+    expect(counted).toMatchObject({ count: 1 });
+    expect(counted.stop_requested).toBeUndefined();
+    await expect(startWork(vmRow)).rejects.toThrow(PROVISION_REACHED);
+    expect(vmRow.metadata.provision_failures).toEqual(counted);
   });
 
   it("starts a matching instance in place", async () => {

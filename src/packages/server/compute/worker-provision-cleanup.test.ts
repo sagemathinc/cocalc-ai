@@ -74,6 +74,10 @@ jest.mock("@cocalc/server/messages/admin-alert", () => ({
     alerts.push(alert);
   },
 }));
+// any query a mock below misses fails, instead of reaching real SQL
+jest.mock("@cocalc/database/pool", () =>
+  require("@cocalc/server/test/unmocked-sql").unmockedSqlPoolModule(),
+);
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
   getComputeVmById: async () => {

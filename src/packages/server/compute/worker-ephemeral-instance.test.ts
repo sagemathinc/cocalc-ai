@@ -41,6 +41,10 @@ jest.mock("@cocalc/util/compute-vm-providers", () => {
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({}),
 }));
+// any query a mock below misses fails, instead of reaching real SQL
+jest.mock("@cocalc/database/pool", () =>
+  require("@cocalc/server/test/unmocked-sql").unmockedSqlPoolModule(),
+);
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
   getComputeVmById: async () => vmRow,
@@ -247,6 +251,16 @@ describe("no capacity at start", () => {
     createError = new Error("provider exploded");
     await expect(startWork()).rejects.toThrow("provider exploded");
     expect(vmRow.desired_state).toBe("running");
+    // the failure is counted, once
+    const counted = vmRow.metadata.provision_failures;
+    expect(counted).toMatchObject({
+      count: 1,
+      last_error: "Error: provider exploded",
+    });
+    expect(counted.stop_requested).toBeUndefined();
+    // a failure right after it (closer than a reconcile pass) is not counted
+    await expect(startWork()).rejects.toThrow("provider exploded");
+    expect(vmRow.metadata.provision_failures).toEqual(counted);
   });
 
   it("suggests another machine only where a stopped VM can change to one", () => {
