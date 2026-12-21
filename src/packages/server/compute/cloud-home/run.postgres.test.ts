@@ -536,6 +536,15 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
       ok: true,
     });
     expect(mints()).toBe(m0 + 2);
+    // the volume's bucket changed (an operator's repair): never the cached one
+    await pool.query(
+      "UPDATE compute_cloud_volumes SET bucket='other-bucket' WHERE id=$1",
+      [volume.id],
+    );
+    expect(await pushCloudVolume(ctx, "home", "refresh")).toMatchObject({
+      ok: true,
+    });
+    expect(mints()).toBe(m0 + 3);
   });
 
   test("secrets deleted between sessions (logind RemoveIPC) don't break periodic saves", async () => {

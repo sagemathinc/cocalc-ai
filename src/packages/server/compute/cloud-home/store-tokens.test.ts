@@ -400,7 +400,6 @@ describe("cloud /home credentials through the gateway", () => {
     for (const endpoint of ["", "http://store.test/s3"]) {
       expect(() =>
         sbCloudCredsFile({
-          account_id: "acct",
           credentials: {
             access_key_id: "A",
             secret_access_key: "S",
@@ -414,7 +413,6 @@ describe("cloud /home credentials through the gateway", () => {
 
   it("sb-cloud's credentials file: the gateway's endpoint, and no session token line when there is none", () => {
     const file = sbCloudCredsFile({
-      account_id: "acct",
       credentials: {
         access_key_id: "A",
         secret_access_key: "S",
@@ -427,11 +425,11 @@ describe("cloud /home credentials through the gateway", () => {
     );
     expect(
       sbCloudCredsFile({
-        account_id: "acct",
         credentials: {
           access_key_id: "A",
           secret_access_key: "S",
           session_token: "T",
+          endpoint: "https://acct.r2.cloudflarestorage.com",
         },
       }),
     ).toBe(

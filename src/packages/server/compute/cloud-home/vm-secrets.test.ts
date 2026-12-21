@@ -45,11 +45,11 @@ const maybe = canRun ? test : test.skip;
 const maybeSudo = canRun && sudo ? test : test.skip;
 
 const input = vmSecretsInput({
-  account_id: "acct",
   credentials: {
     access_key_id: "AKID",
     secret_access_key: "SECRET-1",
     session_token: "TOKEN-1",
+    endpoint: "https://acct.r2.cloudflarestorage.com",
   },
   password: "PW-1",
 });
@@ -101,11 +101,11 @@ maybe(
     r = run(
       writeVmSecretsCommand("home", top),
       vmSecretsInput({
-        account_id: "acct",
         credentials: {
           access_key_id: "AKID2",
           secret_access_key: "SECRET-2",
           session_token: "TOKEN-2",
+          endpoint: "https://acct.r2.cloudflarestorage.com",
         },
       }),
     );

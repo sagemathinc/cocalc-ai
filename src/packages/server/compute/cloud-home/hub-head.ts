@@ -133,10 +133,7 @@ export async function readCloudVolumeHeadOnHub(
     const creds = await verifyCredential(volume, vm_id, config, deps);
     await writeFile(
       env.SBCLOUD_CREDS,
-      sbCloudCredsFile({
-        account_id: config.r2.account_id,
-        credentials: creds,
-      }),
+      sbCloudCredsFile({ credentials: creds }),
       { mode: 0o600, flag: "wx" },
     );
     await writeFile(env.SBCLOUD_PASSWORD_FILE, await deps.password(volume), {
@@ -225,7 +222,8 @@ async function retireVerifyCredential(
     await deps.retire({
       credentials: cached.creds,
       parent_access_key_id: cached.parent,
-      bucket: volume.bucket,
+      // (the bucket it was minted for, which may not be the volume's now)
+      bucket: cached.bucket,
       volume_id: volume.id,
       role: volume.role,
       vm_id: cached.vm_id,

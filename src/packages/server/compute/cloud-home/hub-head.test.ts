@@ -47,6 +47,7 @@ function deps(
         access_key_id: "AK",
         secret_access_key: "SECRET-KEY",
         session_token: "SESSION",
+        endpoint: "https://acct.r2.cloudflarestorage.com",
         expires_in_seconds: 900,
         prefixes: [],
         expires_at: new Date(Date.now() + 900_000),
@@ -208,13 +209,26 @@ describe("readCloudVolumeHeadOnHub", () => {
     r2 = gateway("hub2");
     await readCloudVolumeHeadOnHub(volume, "vm-1", d);
     expect(seen.mints).toBe(3);
-    // and for another bucket of the same volume id: never the cached one
+    // and for another bucket of the same volume id: never the cached one, and the
+    // old one's retirement names the bucket it was minted for
     await readCloudVolumeHeadOnHub(
       { ...volume, bucket: "other-bucket" },
       "vm-1",
       d,
     );
     expect(seen.mints).toBe(4);
+    expect(seen.retired).toMatchObject({ bucket: volume.bucket });
+    // the same key id with new key bytes (a rotation): a fresh one again
+    r2 = {
+      ...gateway("hub2"),
+      store: { ...gateway("hub2").store, adminKey: Buffer.alloc(32, 9) },
+    };
+    await readCloudVolumeHeadOnHub(
+      { ...volume, bucket: "other-bucket" },
+      "vm-1",
+      d,
+    );
+    expect(seen.mints).toBe(5);
   });
 
   it("an explicit 'no HEAD' is none; anything else is unknown, never none", async () => {

@@ -268,7 +268,6 @@ async function prepareCredentials(
     reused,
     secrets: {
       stdin: vmSecretsInput({
-        account_id: ctx.r2.account_id,
         credentials: credential,
         password,
       }),
@@ -296,7 +295,8 @@ async function retirePrevious(
   await retireCloudVolumeCredentials({
     credentials: previous,
     parent_access_key_id: ctx.r2.parent_access_key_id,
-    bucket: volume.bucket,
+    // (the bucket it was minted for, which may not be the volume's now)
+    bucket: previous.bucket,
     volume_id: volume.id,
     role: volume.role,
     vm_id: ctx.vm.id,

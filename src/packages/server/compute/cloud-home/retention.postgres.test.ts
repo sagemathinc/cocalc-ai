@@ -116,6 +116,7 @@ describePostgres(
           access_key_id: "AKID-FAKE",
           secret_access_key: "R2-SECRET-VALUE",
           session_token: "R2-SESSION-TOKEN",
+          endpoint: "https://acct.r2.cloudflarestorage.com",
           expires_in_seconds: 10800,
           prefixes: [],
           expires_at: new Date(Date.now() + 10800_000),

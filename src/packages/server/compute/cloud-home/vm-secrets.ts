@@ -201,24 +201,19 @@ function vmSecretsCommand(
 /** The stdin for writeVmSecretsCommand. */
 /** The content of sb-cloud's SBCLOUD_CREDS file (key=value lines). */
 export function sbCloudCredsFile({
-  account_id,
   credentials,
 }: {
-  account_id: string;
   credentials: {
     access_key_id: string;
     secret_access_key: string;
     session_token: string;
-    /** the credential's S3 endpoint (the storage gateway's); default R2's */
-    endpoint?: string;
+    /** the credential's S3 endpoint (R2's, or the storage gateway's) */
+    endpoint: string;
   };
 }): string {
-  // (a credential that names its endpoint is used only with it: an empty or
-  //  non-https one is an error, never a quiet fall back to R2's)
-  if (
-    credentials.endpoint !== undefined &&
-    !/^https:\/\/[^/\s]+(\/\S*)?$/.test(credentials.endpoint)
-  ) {
+  // (an empty or non-https endpoint is an error: the credential is used only
+  //  with the endpoint it was minted for)
+  if (!/^https:\/\/[^/\s]+(\/\S*)?$/.test(credentials.endpoint)) {
     throw new Error("the credential's S3 endpoint isn't https");
   }
   return [
@@ -228,26 +223,24 @@ export function sbCloudCredsFile({
     ...(credentials.session_token
       ? [`session_token=${credentials.session_token}`]
       : []),
-    `s3_endpoint=${credentials.endpoint ?? `https://${account_id}.r2.cloudflarestorage.com`}`,
+    `s3_endpoint=${credentials.endpoint}`,
     "",
   ].join("\n");
 }
 
 export function vmSecretsInput({
-  account_id,
   credentials,
   password,
 }: {
-  account_id: string;
   credentials: {
     access_key_id: string;
     secret_access_key: string;
     session_token: string;
-    endpoint?: string;
+    endpoint: string;
   };
   password?: string;
 }): string {
-  const creds = sbCloudCredsFile({ account_id, credentials });
+  const creds = sbCloudCredsFile({ credentials });
   return JSON.stringify(password == null ? { creds } : { creds, password });
 }
 
