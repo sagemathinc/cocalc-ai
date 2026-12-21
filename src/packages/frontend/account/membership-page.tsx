@@ -45,6 +45,7 @@ import {
   summarizeClaimableOffers,
 } from "./site-license-offers";
 import { UseBalance } from "./balance-toward-subs";
+import { useIncludedAiEnabled } from "@cocalc/frontend/misc/use-included-ai";
 
 const { Paragraph, Text } = Typography;
 
@@ -117,6 +118,7 @@ function MembershipSettingsContent() {
     siteLicenseReminderDismissals,
   ).length;
   const stripeEnabled = !!useTypedRedux("customize", "stripe_enabled");
+  const includedAi = useIncludedAiEnabled();
   const [purchaseOpen, setPurchaseOpen] = useState<boolean>(false);
   const [purchaseCurrentClass, setPurchaseCurrentClass] = useState<
     string | undefined
@@ -595,7 +597,7 @@ function MembershipSettingsContent() {
           title={`${tier.label ?? tier.id} membership details`}
           width={960}
         >
-          <MembershipTierDetails tier={tier} />
+          <MembershipTierDetails includedAi={includedAi} tier={tier} />
         </Modal>
       ) : null}
     </Space>
@@ -603,7 +605,9 @@ function MembershipSettingsContent() {
 }
 
 function EffectiveTierDescription({ tier }: { tier: MembershipTier }) {
-  const presentation = buildMembershipTierPresentation(tier);
+  const presentation = buildMembershipTierPresentation(tier, {
+    includedAi: useIncludedAiEnabled(),
+  });
   const description = tier.store_description?.trim() || presentation.tagline;
   const highlights = effectiveTierHighlights(tier, presentation);
 

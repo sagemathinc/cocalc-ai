@@ -158,6 +158,8 @@ export function ChatLiveVoice({
     "site",
   );
   const [capabilities, setCapabilities] = useState<LiveVoiceResult>();
+  // the site refused included voice: don't offer switching back to it
+  const [siteRefused, setSiteRefused] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [phase, setPhase] = useState<"idle" | "connecting" | "live">("idle");
   const [muted, setMuted] = useState(false);
@@ -251,7 +253,9 @@ export function ChatLiveVoice({
     setCapabilities(undefined);
     void rpc({ action: "capabilities" })
       .then((value) => {
-        if (active) setCapabilities(value);
+        if (!active) return;
+        setCapabilities(value);
+        if (fundingPreference === "site") setSiteRefused(!value?.enabled);
       })
       .catch((cause) => {
         if (active) setError(String(cause));
@@ -259,7 +263,7 @@ export function ChatLiveVoice({
     return () => {
       active = false;
     };
-  }, [rpc]);
+  }, [rpc, fundingPreference]);
   useEffect(() => {
     callRef.current?.bridge.observe(messages);
   }, [messages]);
@@ -589,7 +593,9 @@ export function ChatLiveVoice({
     );
   }
   const choice =
-    capabilities.own_key_available && phase === "idle" ? (
+    capabilities.own_key_available &&
+    phase === "idle" &&
+    !(fundingPreference === "own" && siteRefused) ? (
       <Button
         type="link"
         onClick={() =>
@@ -598,13 +604,20 @@ export function ChatLiveVoice({
       >
         {fundingPreference === "site"
           ? "Use my OpenAI key"
-          : "Use included AI instead"}
+          : "Use included live voice instead"}
       </Button>
     ) : null;
   const included = capabilities.funding_source === "site";
   const active = phase !== "idle";
-  const needsMembership =
+  // The server says how live voice can be funded: a paid membership (the
+  // site funds voice) or only the user's own key (the site does not).
+  const upgradeIncludesVoice =
     !capabilities.enabled && !!capabilities.reason?.includes("paid membership");
+  const needsOwnKey =
+    !capabilities.enabled &&
+    !upgradeIncludesVoice &&
+    !!capabilities.reason?.includes("your own OpenAI API key");
+  const needsMembership = upgradeIncludesVoice || needsOwnKey;
   const heading = !capabilities.enabled
     ? needsMembership
       ? "Talk with your agent"
@@ -656,9 +669,9 @@ export function ChatLiveVoice({
           </div>
         ) : confirming ? (
           <div className="cocalc-live-voice-detail">
-            Uses {included ? "included AI" : "your OpenAI key"}. CoCalc asks the
-            voice service to stop after two minutes. Agent work may use a
-            separate payment source and continue after you hang up.
+            Uses {included ? "included live voice" : "your OpenAI key"}. CoCalc
+            asks the voice service to stop after two minutes. Agent work may use
+            a separate payment source and continue after you hang up.
           </div>
         ) : !capabilities.enabled ? (
           <div className="cocalc-live-voice-detail">
@@ -688,7 +701,7 @@ export function ChatLiveVoice({
       {included && !!capabilities.allowance?.length && (
         <div
           className="cocalc-live-voice-meters"
-          aria-label="Included AI allowance"
+          aria-label="Included live voice allowance"
         >
           {capabilities.allowance.map((window) => (
             <div className="cocalc-live-voice-meter" key={window.window}>
@@ -810,27 +823,35 @@ export function ChatLiveVoice({
         )}
       </div>
       <Modal
-        title="Live voice needs a paid plan or your own API key"
+        title={
+          upgradeIncludesVoice
+            ? "Live voice needs a paid plan or your own API key"
+            : "Live voice uses your own OpenAI API key"
+        }
         open={needsMembership && confirming}
         onCancel={() => setConfirming(false)}
         footer={null}
         destroyOnHidden
       >
         <p>
-          Included live voice is available with a paid CoCalc membership. You
-          can also use your own OpenAI API key and pay OpenAI directly.
+          {upgradeIncludesVoice
+            ? "Included live voice is available with a paid CoCalc membership. You can also use your own OpenAI API key and pay OpenAI directly."
+            : "AI in CoCalc uses your own subscription or API key. Live voice runs on your own OpenAI API key, and you pay OpenAI directly."}
         </p>
         <div className="cocalc-live-voice-modal-actions">
+          {upgradeIncludesVoice ? (
+            <Button
+              type="primary"
+              onClick={() => {
+                setConfirming(false);
+                openAccountSettings({ page: "membership" });
+              }}
+            >
+              View membership plans
+            </Button>
+          ) : null}
           <Button
-            type="primary"
-            onClick={() => {
-              setConfirming(false);
-              openAccountSettings({ page: "membership" });
-            }}
-          >
-            View membership plans
-          </Button>
-          <Button
+            type={upgradeIncludesVoice ? "default" : "primary"}
             onClick={() => {
               setConfirming(false);
               if (capabilities.own_key_available) {

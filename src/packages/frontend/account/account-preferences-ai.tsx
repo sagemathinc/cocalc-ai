@@ -27,6 +27,7 @@ import { CodexSubagentConcurrencyField } from "./codex-subagent-concurrency";
 import CodexSessionsPanel from "./codex-sessions-panel";
 import LiteAISettings from "./lite-ai-settings";
 import { AIUsageStatus } from "@cocalc/frontend/misc/ai-usage-status";
+import { useIncludedAiEnabled } from "@cocalc/frontend/misc/use-included-ai";
 import type { SettingsPageDefinition } from "./settings-page";
 import { Panel } from "@cocalc/frontend/antd-bootstrap";
 
@@ -59,6 +60,8 @@ export const ACCOUNT_PREFERENCES_AI_PAGE = {
 export function AccountPreferencesAI() {
   const other_settings = useTypedRedux("account", "other_settings");
   const stripe_customer = useTypedRedux("account", "stripe_customer");
+  // whether the site funds AI (site-funded Codex on)
+  const includedAi = useIncludedAiEnabled();
   const [codexSessionsOpen, setCodexSessionsOpen] = useState(false);
   const codexSessionsSection = (
     <Panel header={CODEX_SESSIONS_TITLE}>
@@ -118,10 +121,15 @@ export function AccountPreferencesAI() {
         }
         mode="ai"
       />
-      <Panel header="AI usage">
+      <Panel header={includedAi ? "AI usage" : "Your AI subscription"}>
         <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
-          Current 5-hour and 7-day AI usage for your account. These limits apply
-          even when you use CoCalc&apos;s shared API access.
+          {includedAi
+            ? "Current 5-hour and 7-day AI usage included with your membership. You can also use your own subscription or API key: "
+            : "AI in CoCalc uses your own subscription or API key. "}
+          Connect a ChatGPT plan or an OpenAI API key below to use Codex. To use
+          Claude Code, connect your Claude Pro or Max subscription with
+          &ldquo;Configure Claude Code&rdquo; when you set up a Claude Code
+          agent.
         </Typography.Paragraph>
         <AIUsageStatus variant="full" showHelp />
       </Panel>

@@ -16,7 +16,6 @@ import type { ProviderId } from "@cocalc/cloud";
 import { getProviderContext, getProviderPrefix } from "./provider-context";
 import { DisksClient } from "@google-cloud/compute";
 import { NebiusClient } from "@cocalc/cloud/nebius/client";
-import { getVolumes } from "@cocalc/cloud/hyperstack/client";
 import { enqueueCloudVmWorkOnce } from "./db";
 import { getServerProvider, listServerProviders } from "./providers";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
@@ -45,10 +44,13 @@ async function releaseLostAddressContentDns(row: any): Promise<void> {
   try {
     await releaseHostContentDns(row);
   } catch (err) {
-    logger.warn("could not release project content DNS of a host that lost its address", {
-      host_id: row?.id,
-      err: `${err}`,
-    });
+    logger.warn(
+      "could not release project content DNS of a host that lost its address",
+      {
+        host_id: row?.id,
+        err: `${err}`,
+      },
+    );
   }
 }
 
@@ -565,23 +567,11 @@ export async function dataDiskStatus(
     }
   }
   if (provider === "hyperstack") {
-    const volumeId = Number(runtimeMeta.data_volume_id);
-    if (!Number.isFinite(volumeId) || volumeId <= 0) return "unknown";
-    try {
-      const volumes = await getVolumes(false);
-      const volume = volumes.find((item) => item.id === volumeId);
-      if (!volume) return "missing";
-      const status = String(volume.status ?? "").toLowerCase();
-      if (status === "deleted") return "missing";
-      return "present";
-    } catch (err) {
-      logger.warn("cloud reconcile: hyperstack volume lookup failed", {
-        host_id: row.id,
-        volumeId,
-        err,
-      });
-      return "unknown";
-    }
+    // Never "missing" from a list read: Hyperstack's list calls are paged,
+    // and the first page alone can leave a volume out. Hyperstack project
+    // hosts are turned off in this version (HYPERSTACK_PROJECT_HOSTS_DISABLED),
+    // so nothing here is decided from Hyperstack's lists.
+    return "unknown";
   }
   if (provider === "nebius") {
     const diskId = runtimeMeta.diskIds?.data;

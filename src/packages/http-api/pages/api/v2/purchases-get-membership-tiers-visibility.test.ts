@@ -21,6 +21,10 @@ jest.mock("@cocalc/server/accounts/is-in-group", () => ({
   default: (...args: any[]) => mockUserIsInGroup(...args),
 }));
 
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: async () => ({ site_funded_codex_enabled: false }),
+}));
+
 jest.mock("@cocalc/server/membership/tiers", () => ({
   getSeedMembershipTiers: (...args: any[]) => mockGetMembershipTiers(...args),
 }));

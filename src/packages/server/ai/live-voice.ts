@@ -245,6 +245,21 @@ async function credentialForLease(row: Lease) {
   return credential;
 }
 
+// True if the account's membership includes no AI usage (no window with a
+// positive limit), as opposed to an allowance that is used up.
+async function includesNoAI(account_id: string): Promise<boolean> {
+  const status = await getAIUsageStatus({ account_id });
+  return !status.windows.some(
+    (window) => typeof window.limit === "number" && window.limit > 0,
+  );
+}
+
+function ownKeyGuidance(own_key_available: boolean): string {
+  return own_key_available
+    ? "Select your own OpenAI API key to continue."
+    : "Add your own OpenAI API key in AI settings to continue.";
+}
+
 async function allowance(
   account_id: string,
 ): Promise<LiveVoiceResult["allowance"]> {
@@ -285,8 +300,18 @@ async function eligibility(
       reason: own ? undefined : "Connect an account or project OpenAI API key.",
     };
   }
-  const membership = await resolveMembershipForAccount(account_id);
+  const site = await siteCredential();
   const usage = await allowance(account_id);
+  if (!site) {
+    // The site does not fund voice: no membership includes it.
+    return {
+      credential: undefined,
+      own_key_available,
+      allowance: usage,
+      reason: `Live voice uses your own OpenAI API key. ${ownKeyGuidance(own_key_available)}`,
+    };
+  }
+  const membership = await resolveMembershipForAccount(account_id);
   if (membership.class === "free") {
     return {
       credential: undefined,
@@ -297,21 +322,15 @@ async function eligibility(
         : "Live voice requires a paid membership or your own OpenAI API key.",
     };
   }
-  const site = await siteCredential();
-  if (!site) {
-    return {
-      credential: undefined,
-      own_key_available,
-      allowance: usage,
-      reason: "Included live voice is unavailable right now.",
-    };
-  }
   if (usage?.some((window) => window.remaining_percent <= 0)) {
+    const none = await includesNoAI(account_id).catch(() => false);
     return {
       credential: undefined,
       own_key_available,
       allowance: usage,
-      reason: "Your included AI allowance is exhausted.",
+      reason: none
+        ? `Live voice uses your own OpenAI API key. ${ownKeyGuidance(own_key_available)}`
+        : `Your included AI allowance is exhausted. ${ownKeyGuidance(own_key_available)}`,
     };
   }
   return { credential: site, own_key_available, allowance: usage };

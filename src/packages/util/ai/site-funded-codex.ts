@@ -407,7 +407,7 @@ export function formatSiteFundedTurnUsageWarning({
     `The ${WINDOW_NAME[window]} included AI allowance of the account running this turn is over ${threshold}% used.` +
     // Collaborators read this too: address the account's owner, not "you".
     ` When it runs out, that account's agent turns are refused until the window resets.` +
-    ` The account's owner can see the details in their top bar, and can upgrade their membership or use their own API key.`
+    ` The account's owner can see the details in their top bar, and can connect their own ChatGPT plan or OpenAI API key.`
   );
 }
 
