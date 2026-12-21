@@ -43,7 +43,7 @@ import {
   vmSecretsInput,
   withVmSecretsCommand,
 } from "./vm-secrets";
-import { endMeterWriter, startMeterWriter } from "./meter";
+import { endMeterWriter, readMeterGeneration, startMeterWriter } from "./meter";
 import {
   cloudVolumePushAllowed,
   cloudVolumeRetentionRunning,
@@ -660,6 +660,10 @@ async function pushCloudVolumeOnce(
     "push",
     PUSH_TIMEOUT_MS + 10 * 60_000,
   );
+  // (before the upload: the record compares it, so a measurement meanwhile
+  //  is never counted twice, however long the record waits)
+  const meterGeneration =
+    writer?.generation ?? (await readMeterGeneration(volume.id));
   try {
     const prepared = await prepareCredentials(ctx, volume, reason);
     reused = prepared.reused;
@@ -743,7 +747,7 @@ async function pushCloudVolumeOnce(
       bytes_added: push.added ?? 0,
       duration_ms: ms,
       // (whether a measurement may already have counted this save's bytes)
-      meter_fence: { writer, started_ms_ago: Date.now() - started },
+      meter_fence: { writer, generation: meterGeneration },
     });
     if (recorded === "recorded") return { ok: true, ms };
     return await pushNotRecordedFailure(volume, recorded);

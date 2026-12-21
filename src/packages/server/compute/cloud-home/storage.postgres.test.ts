@@ -36,6 +36,7 @@ import {
   endMeterWriter,
   inTransaction,
   recordMeterEvent,
+  readMeterGeneration,
   renewMeterWriter,
   rollMeterDays,
   startMeterWriter,
@@ -183,18 +184,19 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
     );
     for (const id of ids) await due(id);
   }
-  /** a save as run.ts records it: its meter writer registered at its start
-   * (or, with `writer` given, that one, e.g. undefined: not registered) */
+  /** a save as run.ts records it: its meter writer registered at its start,
+   * and the volume's meter generation then (or, with `writer` given, that
+   * writer and the generation given, e.g. both undefined: neither known) */
   const push = async (
     id: string,
     generation: number,
     bytes_added: number,
-    opts: { writer?: MeterWriter; started_ms_ago?: number } = {},
+    opts: { writer?: MeterWriter; generation?: string } = {},
   ) => {
-    const writer =
-      "writer" in opts
-        ? opts.writer
-        : await startMeterWriter(id, "push", 60_000);
+    const own = !("writer" in opts);
+    const writer = own
+      ? await startMeterWriter(id, "push", 60_000)
+      : opts.writer;
     try {
       return await recordCloudVolumePush({
         id,
@@ -204,10 +206,13 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
         head_generation: generation,
         bytes_added,
         duration_ms: 10,
-        meter_fence: { writer, started_ms_ago: opts.started_ms_ago ?? 10 },
+        meter_fence: {
+          writer,
+          generation: own ? writer?.generation : opts.generation,
+        },
       });
     } finally {
-      if (!("writer" in opts)) await endMeterWriter(id, writer);
+      if (own) await endMeterWriter(id, writer);
     }
   };
 
@@ -571,40 +576,128 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
       return await measureCloudVolumeStorage({ sizer: async () => bytes });
     };
 
-    test("registering failed, a measurement counted the upload before the record: no false peak, measured again now", async () => {
-      const v = await volume({ stored_bytes: 100 });
-      // registering the writer fails (its table is briefly gone)
-      await pool.query(
+    const hideWriters = () =>
+      pool.query(
         "ALTER TABLE compute_cloud_volume_meter_writers RENAME TO mw_gone",
       );
-      const writer = await startMeterWriter(v.id, "push", 60_000);
-      await pool.query(
+    const restoreWriters = () =>
+      pool.query(
         "ALTER TABLE mw_gone RENAME TO compute_cloud_volume_meter_writers",
       );
-      expect(writer).toBeUndefined();
-      // the upload is in R2; a measurement lists it, before the record
-      expect(await measureNow(v.id, 160)).toEqual([
-        { id: v.id, outcome: "measured", bytes: 160 },
-      ]);
-      // the save is recorded (its HEAD), without adding its 60 bytes again
-      expect(await push(v.id, 2, 60, { writer, started_ms_ago: 5_000 })).toBe(
-        "recorded",
-      );
-      expect(await days(v.id)).toEqual([
-        { d: 0, max: 160, closing: 160, measured: 160, kept: false },
-      ]);
+
+    test("registering failed, a measurement counted the upload before the record: no false peak, measured again now", async () => {
+      const v = await volume({ stored_bytes: 100 });
+      // registering the writer fails (its table is gone, and stays gone
+      // through the record: the HEAD is recorded all the same)
+      await hideWriters();
+      try {
+        const writer = await startMeterWriter(v.id, "push", 60_000);
+        expect(writer).toBeUndefined();
+        // read before the upload, as run.ts does
+        const generation = await readMeterGeneration(v.id);
+        expect(generation).toBeDefined();
+        // the upload is in R2; a measurement lists it, before the record
+        // (the measurement itself can't see the writers table either: done
+        //  here as the worker's accept would, moving the generation)
+        await pool.query(
+          `UPDATE compute_cloud_volumes
+              SET stored_bytes=160, stored_bytes_at=NOW(), measured_at=NOW(),
+                  pushed_bytes_since_measured=0,
+                  meter_generation=COALESCE(meter_generation, 0) + 1
+            WHERE id=$1`,
+          [v.id],
+        );
+        expect(await push(v.id, 2, 60, { writer, generation })).toBe(
+          "recorded",
+        );
+      } finally {
+        await restoreWriters();
+      }
       const r = await row(v.id);
       expect(Number(r.head_generation)).toBe(2);
       expect(Number(r.last_push_bytes)).toBe(60);
       expect(Number(r.pushed_bytes_since_measured)).toBe(0);
-      // due for a measurement now, which keeps the day right
+      // due for a measurement now
       expect(await secondsUntil(v.id, "measure_next_at")).toBeLessThanOrEqual(
         0,
       );
+    });
+
+    test("the real worker measures during an unregistered upload: the record adds nothing, the day stays at the real size", async () => {
+      const v = await volume({ stored_bytes: 100 });
+      await hideWriters();
+      const writer = await startMeterWriter(v.id, "push", 60_000);
+      await restoreWriters();
+      expect(writer).toBeUndefined();
+      const generation = await readMeterGeneration(v.id);
+      expect(await measureNow(v.id, 160)).toEqual([
+        { id: v.id, outcome: "measured", bytes: 160 },
+      ]);
+      expect(await push(v.id, 2, 60, { writer, generation })).toBe("recorded");
+      expect(await days(v.id)).toEqual([
+        { d: 0, max: 160, closing: 160, measured: 160, kept: false },
+      ]);
       expect(await measureNow(v.id, 160)).toEqual([
         { id: v.id, outcome: "measured", bytes: 160 },
       ]);
       expect((await days(v.id))[0].max).toBe(160);
+    });
+
+    test("a writer that expired during the save, then a measurement: the same", async () => {
+      const v = await volume({ stored_bytes: 100 });
+      const writer = await startMeterWriter(v.id, "push", 1);
+      expect(writer).toBeDefined();
+      await new Promise((r) => setTimeout(r, 20));
+      // (expired: no longer holds measurements off)
+      expect(await measureNow(v.id, 160)).toEqual([
+        { id: v.id, outcome: "measured", bytes: 160 },
+      ]);
+      expect(
+        await push(v.id, 2, 60, { writer, generation: writer!.generation! }),
+      ).toBe("recorded");
+      expect((await days(v.id))[0]).toMatchObject({ max: 160, closing: 160 });
+      expect(Number((await row(v.id)).pushed_bytes_since_measured)).toBe(0);
+    });
+
+    test("the writers table gone at the record, generation moved: HEAD recorded, bytes not added", async () => {
+      const v = await volume({ stored_bytes: 100 });
+      const writer = await startMeterWriter(v.id, "push", 60_000);
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET meter_generation=meter_generation + 1 WHERE id=$1",
+        [v.id],
+      );
+      await hideWriters();
+      try {
+        expect(
+          await push(v.id, 2, 60, { writer, generation: writer!.generation! }),
+        ).toBe("recorded");
+      } finally {
+        await restoreWriters();
+      }
+      const r = await row(v.id);
+      expect(Number(r.head_generation)).toBe(2);
+      expect(Number(r.pushed_bytes_since_measured)).toBe(0);
+    });
+
+    test("nothing measured since the upload began: its bytes are added, also with no writer", async () => {
+      const v = await volume({ stored_bytes: 100 });
+      const generation = await readMeterGeneration(v.id);
+      expect(await push(v.id, 2, 60, { writer: undefined, generation })).toBe(
+        "recorded",
+      );
+      expect((await days(v.id))[0]).toMatchObject({ max: 160, closing: 160 });
+      expect(Number((await row(v.id)).pushed_bytes_since_measured)).toBe(60);
+    });
+
+    test("neither a writer nor the generation known: not added (uncertain), measured again now", async () => {
+      const v = await volume({ stored_bytes: 100 });
+      expect(
+        await push(v.id, 2, 60, { writer: undefined, generation: undefined }),
+      ).toBe("recorded");
+      expect(Number((await row(v.id)).pushed_bytes_since_measured)).toBe(0);
+      expect(await secondsUntil(v.id, "measure_next_at")).toBeLessThanOrEqual(
+        0,
+      );
     });
 
     test("a writer is renewed only while live, never revived", async () => {
@@ -623,56 +716,20 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
       expect(await renewMeterWriter(v.id, undefined, 1_000)).toBe(false);
     });
 
-    test("a writer that expired during the save: the same", async () => {
+    test("a writer live for the whole save: added, even if the generation moved", async () => {
       const v = await volume({ stored_bytes: 100 });
-      const writer = await startMeterWriter(v.id, "push", 1);
-      expect(writer).toBeDefined();
-      await new Promise((r) => setTimeout(r, 20));
-      // (expired: no longer holds measurements off)
-      expect(await measureNow(v.id, 160)).toEqual([
-        { id: v.id, outcome: "measured", bytes: 160 },
-      ]);
-      expect(await push(v.id, 2, 60, { writer, started_ms_ago: 5_000 })).toBe(
-        "recorded",
-      );
-      expect((await days(v.id))[0]).toMatchObject({ max: 160, closing: 160 });
-      expect(Number((await row(v.id)).pushed_bytes_since_measured)).toBe(0);
-    });
-
-    test("no measurement since the save started: its bytes are added as usual", async () => {
-      // (registering failed, but the last size was set before the save)
-      const v = await volume({ stored_bytes: 100 });
+      const writer = await startMeterWriter(v.id, "push", 60_000);
+      // (moved by something that isn't a measurement: none is accepted
+      //  while the writer is live)
       await pool.query(
-        "UPDATE compute_cloud_volumes SET stored_bytes_at=NOW() - interval '2 minutes' WHERE id=$1",
+        "UPDATE compute_cloud_volumes SET meter_generation=meter_generation + 1 WHERE id=$1",
         [v.id],
       );
       expect(
-        await push(v.id, 2, 60, { writer: undefined, started_ms_ago: 1_000 }),
+        await push(v.id, 2, 60, { writer, generation: writer!.generation! }),
       ).toBe("recorded");
       expect((await days(v.id))[0]).toMatchObject({ max: 160, closing: 160 });
-      expect(Number((await row(v.id)).pushed_bytes_since_measured)).toBe(60);
-      // (a measurement within the save's time plus the margin would count)
-      const w = await volume({ stored_bytes: 100 });
-      await pool.query(
-        "UPDATE compute_cloud_volumes SET stored_bytes_at=NOW() - interval '2 minutes' WHERE id=$1",
-        [w.id],
-      );
-      expect(
-        await push(w.id, 2, 60, {
-          writer: undefined,
-          started_ms_ago: 90_000,
-        }),
-      ).toBe("recorded");
-      expect(Number((await row(w.id)).pushed_bytes_since_measured)).toBe(0);
-    });
-
-    test("a writer live for the whole save: added, even right after a measurement", async () => {
-      const v = await volume({ stored_bytes: 100 });
-      expect(await measureNow(v.id, 100)).toEqual([
-        { id: v.id, outcome: "measured", bytes: 100 },
-      ]);
-      expect(await push(v.id, 2, 60)).toBe("recorded");
-      expect((await days(v.id))[0]).toMatchObject({ max: 160, closing: 160 });
+      await endMeterWriter(v.id, writer);
     });
   });
 

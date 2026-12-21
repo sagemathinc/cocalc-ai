@@ -401,6 +401,24 @@ export async function startMeterWriter(
   }
 }
 
+/** The volume's meter_generation now, or undefined if it can't be read:
+ * a save that couldn't register its writer reads it before its upload, so
+ * its record can tell whether anything was measured meanwhile. */
+export async function readMeterGeneration(
+  volume_id: string,
+): Promise<string | undefined> {
+  try {
+    const { rows } = await getPool().query(
+      `SELECT COALESCE(meter_generation, 0)::text AS generation
+         FROM compute_cloud_volumes WHERE id=$1`,
+      [volume_id],
+    );
+    return rows[0]?.generation;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface MeterWriter {
   writer_id: string;
   /** the volume's meter_generation right after the writer started */

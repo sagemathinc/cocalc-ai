@@ -60,10 +60,15 @@ import {
   requestCloudHomeDiscard,
   setCloudVolumeError,
 } from "./volumes";
+import { readMeterGeneration } from "./meter";
 import { METER_TEST_DDL } from "./test/meter-schema";
 
-/** a save whose meter writer wasn't registered (no measurement here) */
-const NO_WRITER = { writer: undefined, started_ms_ago: 0 };
+/** a save whose meter writer wasn't registered: the volume's meter
+ * generation read before its upload (nothing is measured here) */
+const fenceNow = async (id: string) => ({
+  writer: undefined,
+  generation: await readMeterGeneration(id),
+});
 
 describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
   beforeAll(async () => {
@@ -199,7 +204,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     await recordCloudVolumeInitialized(v.id);
     expect(
       await recordCloudVolumePush({
-        meter_fence: NO_WRITER,
+        meter_fence: await fenceNow(v.id),
         id: v.id,
         instance: i1(v),
         base_generation: null,
@@ -223,7 +228,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(cloudVolumePushAllowed(row, i2(v))).toBe(false);
     expect(
       await recordCloudVolumePush({
-        meter_fence: NO_WRITER,
+        meter_fence: await fenceNow(v.id),
         id: v.id,
         instance: i1(v),
         base_generation: null,
@@ -236,7 +241,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     // another instance can't record a push
     expect(
       await recordCloudVolumePush({
-        meter_fence: NO_WRITER,
+        meter_fence: await fenceNow(v.id),
         id: v.id,
         instance: i2(v),
         base_generation: 1,
@@ -252,7 +257,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(cloudVolumePushAllowed(row, i1(v))).toBe(false);
     expect(
       await recordCloudVolumePush({
-        meter_fence: NO_WRITER,
+        meter_fence: await fenceNow(v.id),
         id: v.id,
         instance: i1(v),
         base_generation: 1,
@@ -278,9 +283,9 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       head_snapshot: null,
       head_generation: null,
     });
-    const push = (base: number | null, gen: number) =>
+    const push = async (base: number | null, gen: number) =>
       recordCloudVolumePush({
-        meter_fence: NO_WRITER,
+        meter_fence: await fenceNow(v.id),
         id: v.id,
         instance: i1(v),
         base_generation: base,
@@ -307,7 +312,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       head_generation: null,
     });
     await recordCloudVolumePush({
-      meter_fence: NO_WRITER,
+      meter_fence: await fenceNow(v.id),
       id: v.id,
       instance: i1(v),
       base_generation: null,
@@ -355,7 +360,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       head_generation: null,
     });
     await recordCloudVolumePush({
-      meter_fence: NO_WRITER,
+      meter_fence: await fenceNow(v.id),
       id: v.id,
       instance: i1(v),
       base_generation: null,
@@ -444,7 +449,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(cloudVolumePushAllowed(row, i1(v))).toBe(false);
     expect(
       await recordCloudVolumePush({
-        meter_fence: NO_WRITER,
+        meter_fence: await fenceNow(v.id),
         id: v.id,
         instance: i1(v),
         base_generation: 1,
@@ -538,7 +543,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(rows[0].n).toBe(1);
     // a successful save clears it
     await recordCloudVolumePush({
-      meter_fence: NO_WRITER,
+      meter_fence: await fenceNow(neverSaved.volume_id),
       id: neverSaved.volume_id,
       instance: `${neverSaved.id}:g1`,
       base_generation: null,
@@ -638,7 +643,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       head_generation: null,
     });
     await recordCloudVolumePush({
-      meter_fence: NO_WRITER,
+      meter_fence: await fenceNow(v.id),
       id: v.id,
       instance: i1(v),
       base_generation: null,
@@ -777,9 +782,15 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       [v.id],
     );
     const again = (await beginCloudHomeFinalSave(v.vm_id!, i1(v)))!;
-    expect(Date.now() - again.stop_requested_at!.valueOf()).toBeGreaterThan(
-      19 * 60_000,
+    expect(again.stop_requested_at).toBeInstanceOf(Date);
+    // (kept, not restarted: compared in the database, so the time zones of
+    //  Node and the server don't matter)
+    const { rows: age } = await pool.query(
+      `SELECT EXTRACT(EPOCH FROM NOW() - stop_requested_at) AS s
+         FROM compute_cloud_volumes WHERE id=$1`,
+      [v.id],
     );
+    expect(Number(age[0].s)).toBeGreaterThan(19 * 60);
     // waiting for the owner: told once per reason
     expect(await blockCloudHomeFinalSave(v.vm_id!, i1(v), "budget", "x")).toBe(
       true,
