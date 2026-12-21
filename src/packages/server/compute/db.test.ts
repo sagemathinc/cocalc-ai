@@ -202,6 +202,30 @@ describe("marking a volume for deletion", () => {
       10,
     );
     expect(await markComputeVolumeDeleting(uncertain.id)).toBeUndefined();
+    // (and so is "detached" while a VM id is still recorded)
+    const detachedWithVm = await insertComputeVolume(
+      volumeInput({
+        name: "detached-with-vm",
+        owner_account_id: vm.owner_account_id,
+        attached_vm_id: vm.id,
+      }),
+      10,
+    );
+    expect(await markComputeVolumeDeleting(detachedWithVm.id)).toBeUndefined();
+    // an already deleted volume is never marked again
+    const gone = await insertComputeVolume(volumeInput(), 10);
+    await getPool().query(
+      "UPDATE compute_volumes SET state='deleted', desired_state='deleted', deleted_at=NOW() WHERE id=$1",
+      [gone.id],
+    );
+    expect(await markComputeVolumeDeleting(gone.id)).toBeUndefined();
+    expect(
+      (
+        await getPool().query("SELECT state FROM compute_volumes WHERE id=$1", [
+          gone.id,
+        ])
+      ).rows[0].state,
+    ).toBe("deleted");
     const free = await insertComputeVolume(volumeInput(), 10);
     expect(await markComputeVolumeDeleting(free.id)).toMatchObject({
       state: "deleting",

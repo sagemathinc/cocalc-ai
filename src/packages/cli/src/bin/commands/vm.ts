@@ -824,8 +824,8 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
                 ? resolvePublicKey(opts.sshPublicKey)
                 : { key: undefined, path: undefined };
         let homeVolume: string | undefined = opts.homeVolume;
-        // the /home volume made here: attached and cleaned up by its
-        // immutable id, never by its name (names can be reused)
+        // the /home volume made here: attached by its immutable id, never by
+        // its name (names can be reused), and never deleted here
         let newHomeVolume: { id: string; name: string } | undefined;
         if (opts.homeSizeGb != null) {
           const volumeName = homeVolumeNameFor(name);

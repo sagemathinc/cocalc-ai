@@ -172,6 +172,7 @@ import {
   evaluateDedicatedHostBillingEnforcement,
 } from "@cocalc/server/project-host/spend-enforcement";
 import {
+  markComputeVolumeDeleting,
   appendComputeVolumeEvent,
   detachComputeVolumeFromVm,
   enqueueComputeVolumeReconciliation,
@@ -771,7 +772,7 @@ export async function enforceComputeVmFunding() {
   }
 }
 
-async function enforceComputeVolumeFunding() {
+export async function enforceComputeVolumeFunding() {
   const [volumes, config] = await Promise.all([
     listComputeVolumesForInventory(),
     getComputeVmConfig(),
@@ -888,16 +889,16 @@ async function enforceComputeVolumeFunding() {
       !volume.attached_vm_id &&
       volume.attachment_state === "detached"
     ) {
-      await updateComputeVolume(volume.id, {
-        desired_state: "deleted",
-        state: "deleting",
-      });
-      await enqueueComputeWork({
-        resource_kind: "volume",
-        resource_id: volume.id,
-        action: "delete_volume",
-        idempotency_key: `billing-delete-volume:${volume.id}:${deleteAfter.toISOString()}`,
-      });
+      // (checked again in the update itself: a VM may reserve the volume
+      //  meanwhile, and then it is not deleted)
+      if (await markComputeVolumeDeleting(volume.id)) {
+        await enqueueComputeWork({
+          resource_kind: "volume",
+          resource_id: volume.id,
+          action: "delete_volume",
+          idempotency_key: `billing-delete-volume:${volume.id}:${deleteAfter.toISOString()}`,
+        });
+      }
     }
   }
 }

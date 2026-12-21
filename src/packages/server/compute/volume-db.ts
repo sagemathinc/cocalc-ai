@@ -267,7 +267,8 @@ export async function markComputeVolumeDeleting(
     `UPDATE compute_volumes
         SET desired_state='deleted', state='deleting', error=NULL,
             updated_at=NOW()
-      WHERE id=$1 AND attachment_state='detached' AND attached_vm_id IS NULL
+      WHERE id=$1 AND deleted_at IS NULL
+        AND attachment_state='detached' AND attached_vm_id IS NULL
       RETURNING *`,
     [id],
   );

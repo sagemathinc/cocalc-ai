@@ -1053,6 +1053,9 @@ export async function createVm(
   const { accountId, actorKind } = resolveComputeActor(opts, opts.project_id);
   const placed = await routeVmToHomeVolume(opts);
   if (placed !== undefined) return placed;
+  // (a repeat with the same idempotency key finds the first VM only inside
+  //  insertComputeVm, after the admission checks below: replaying a create
+  //  safely needs that lookup to come first)
   const fundingSource = normalizeVmFundingSource(opts.funding_source);
   if (fundingSource) {
     await requireSponsoredVmAdmission();

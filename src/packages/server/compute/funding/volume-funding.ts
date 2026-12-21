@@ -441,6 +441,10 @@ export async function endCourseVolumeService(
     new Date(volumeFundingDeadline(volume, "storage_delete_at")).valueOf() <=
     Date.now()
   )
+    // (intended: a course volume past its storage deadline is deleted even
+    //  while attached; the update is guarded by its funding epoch and its
+    //  owning bay; the delete work waits for the VM to stop and detaches the
+    //  volume first)
     await getPool().query(
       `WITH expired AS (UPDATE compute_volumes SET desired_state='deleted',state='deleting',updated_at=NOW()
       WHERE id=$1 AND owning_bay_id=$2 AND metadata#>>'{billing,course_funding,funding_epoch}'=$3 AND deleted_at IS NULL RETURNING id)
