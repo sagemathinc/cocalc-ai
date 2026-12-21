@@ -59,7 +59,13 @@ export function parseStoreConfig({
   url = url.trim().replace(/\/+$/, "");
   adminKey = adminKey.trim();
   adminKeyId = adminKeyId?.trim() || undefined;
-  if (!url || !adminKey) return undefined;
+  if (!url && !adminKey && !adminKeyId) return undefined;
+  // (half set up is an error, never a quiet fall back to minting from R2)
+  if (!url || !adminKey) {
+    throw new Error(
+      "the storage gateway is half-configured: set both its URL and the hub's admin key, or neither",
+    );
+  }
   if (!/^https:\/\/[^/\s]+(\/[^\s]*)?$/.test(url)) {
     throw new Error("the storage gateway's URL must be https://…");
   }
@@ -183,6 +189,10 @@ export async function mintStoreToken({
     typeof r.expires !== "number"
   ) {
     throw new Error("storage gateway /v1/tokens: an incomplete credential");
+  }
+  // (the endpoint goes into the VM's credentials file: https only)
+  if (!/^https:\/\/[^/\s]+(\/\S*)?$/.test(r.endpoint)) {
+    throw new Error("storage gateway /v1/tokens: the endpoint isn't https");
   }
   if (r.bucket !== bucket) {
     throw new Error(

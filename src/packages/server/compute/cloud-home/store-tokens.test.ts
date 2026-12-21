@@ -68,11 +68,8 @@ const tokenAnswer = (o: Record<string, unknown> = {}) => ({
 });
 
 describe("the storage gateway's settings", () => {
-  it("is off without a URL or a key, and checks both when set", () => {
-    expect(parseStoreConfig({ url: "", adminKey: KEY_B64U })).toBeUndefined();
-    expect(
-      parseStoreConfig({ url: "https://s", adminKey: "" }),
-    ).toBeUndefined();
+  it("is off with nothing set, and checks the URL, the key and the key id when set", () => {
+    expect(parseStoreConfig({ url: "", adminKey: "" })).toBeUndefined();
     expect(() =>
       parseStoreConfig({ url: "http://s", adminKey: KEY_B64U }),
     ).toThrow(/https/);
@@ -93,6 +90,32 @@ describe("the storage gateway's settings", () => {
         adminKeyId: "hub1",
       }),
     ).toEqual({ url: "https://s", adminKey: KEY, adminKeyId: "hub1" });
+  });
+
+  it("half set up is an error, never a quiet fall back to R2: a URL, a key or a key id alone", () => {
+    for (const half of [
+      { url: "https://store.test", adminKey: "" },
+      { url: "", adminKey: KEY_B64U },
+      { url: "", adminKey: "", adminKeyId: "hub1" },
+      { url: "https://store.test", adminKey: "", adminKeyId: "hub1" },
+    ]) {
+      expect(() => parseStoreConfig(half)).toThrow(/half-configured/);
+    }
+    expect(
+      parseStoreConfig({ url: " ", adminKey: "", adminKeyId: "" }),
+    ).toBeUndefined();
+    const base = {
+      r2_account_id: "acct",
+      r2_api_token: "tok",
+      managed_vm_home_r2_access_key_id: "vm-home-key",
+      r2_bucket_prefix: "pfx",
+    };
+    expect(() =>
+      cloudHomeConfigFromSettings({
+        ...base,
+        managed_vm_home_store_url: "https://store.test",
+      }),
+    ).toThrow(/half-configured/);
   });
 
   it("is part of the cloud /home configuration when set", () => {
@@ -184,6 +207,24 @@ describe("minting at the gateway", () => {
         fetch_impl: answer(200, { accessKeyId: "x" }) as any,
       }),
     ).rejects.toThrow(/incomplete/);
+    // (the endpoint goes into the VM's credentials file: https only)
+    for (const endpoint of [
+      "http://store.test/s3",
+      "file:///etc",
+      "https://",
+    ]) {
+      await expect(
+        mintStoreToken({
+          store,
+          volume_id: VOL,
+          bucket: "pfx-vmhome-weur",
+          mode: "rw",
+          ttl_seconds: 60,
+          now,
+          fetch_impl: answer(200, tokenAnswer({ endpoint })) as any,
+        }),
+      ).rejects.toThrow(/isn't https/);
+    }
     const err = await mintStoreToken({
       store,
       volume_id: VOL,
