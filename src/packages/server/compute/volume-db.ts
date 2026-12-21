@@ -6,6 +6,10 @@
 import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { COMPUTE_VOLUME_V2_SQL } from "./contract";
+import {
+  blockedComputeProviderIds,
+  notBlockedProviderSql,
+} from "./providers/hyperstack-switch";
 import { enqueueComputeWork } from "./db";
 import type { ComputeVolumeRow } from "./types";
 import { computeWorkLeaseSql, requireFencedResourceUpdate } from "./work-lease";
@@ -256,6 +260,26 @@ export async function updateComputeVolume(
   return requireFencedResourceUpdate(rows[0]);
 }
 
+/** Mark a volume for deletion only while it is detached with no VM,
+ * checked in the same statement: a VM create that reserves it meanwhile
+ * (e.g. one whose reply was lost) makes this fail, never a reserved volume
+ * marked deleting. Undefined when it wasn't marked. */
+export async function markComputeVolumeDeleting(
+  id: string,
+): Promise<ComputeVolumeRow | undefined> {
+  const { rows } = await pool().query<ComputeVolumeRow>(
+    `UPDATE compute_volumes
+        SET desired_state='deleted', state='deleting', error=NULL,
+            updated_at=NOW()
+      WHERE id=$1 AND deleted_at IS NULL
+        AND attachment_state='detached' AND attached_vm_id IS NULL
+        AND ${notBlockedProviderSql("$2")}
+      RETURNING *`,
+    [id, blockedComputeProviderIds()],
+  );
+  return rows[0];
+}
+
 /** Marks a funding switch as pending, only on a live volume: not deleted and
  * not being deleted, checked in the write itself (a delete can begin while
  * the request is being authorized). Returns undefined when the volume is
@@ -328,8 +352,10 @@ export async function enqueueComputeVolumeReconciliation(limit = 100) {
   const { rows } = await pool().query<{ id: string }>(
     `SELECT id FROM compute_volumes
      WHERE deleted_at IS NULL AND ${COMPUTE_VOLUME_V2_SQL}
+       -- (a provider blocked in code isn't queued; see enqueueComputeReconciliation)
+       AND ${notBlockedProviderSql("$2")}
      ORDER BY updated_at ASC LIMIT $1`,
-    [limit],
+    [limit, blockedComputeProviderIds()],
   );
   for (const { id } of rows) {
     await enqueueComputeWork({

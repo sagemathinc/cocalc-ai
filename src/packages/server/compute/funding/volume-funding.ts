@@ -17,6 +17,10 @@ import {
 } from "./vm-funding";
 import { fundingConflict } from "./vm-reservations";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
+import {
+  blockedComputeProviderIds,
+  notBlockedProviderSql,
+} from "../providers/hyperstack-switch";
 
 export const volumeFunding = (v: ComputeVolumeRow) =>
   v.metadata.billing.course_funding;
@@ -424,6 +428,7 @@ export async function endCourseVolumeService(
   await getPool().query(
     `WITH stopped AS (UPDATE compute_vms SET desired_state='stopped',state='stopping',updated_at=NOW()
     WHERE home_volume_id=$1 AND owner_account_id=$2 AND owning_bay_id=$3 AND desired_state='running'
+      AND ${notBlockedProviderSql("$7")}
       AND EXISTS (SELECT 1 FROM compute_volumes WHERE id=$1 AND metadata#>>'{billing,course_funding,funding_epoch}'=$4
         AND metadata#>>'{billing,course_funding,service_ended_at}' IS NOT NULL) RETURNING id)
     INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,not_before,created_at,updated_at)
@@ -435,15 +440,21 @@ export async function endCourseVolumeService(
       epoch,
       randomUUID(),
       `volume-funding-stop:${volume.id}:${epoch}`,
+      blockedComputeProviderIds(),
     ],
   );
   if (
     new Date(volumeFundingDeadline(volume, "storage_delete_at")).valueOf() <=
     Date.now()
   )
+    // (intended: a course volume past its storage deadline is deleted even
+    //  while attached; the update is guarded by its funding epoch and its
+    //  owning bay; the delete work waits for the VM to stop and detaches the
+    //  volume first)
     await getPool().query(
       `WITH expired AS (UPDATE compute_volumes SET desired_state='deleted',state='deleting',updated_at=NOW()
-      WHERE id=$1 AND owning_bay_id=$2 AND metadata#>>'{billing,course_funding,funding_epoch}'=$3 AND deleted_at IS NULL RETURNING id)
+      WHERE id=$1 AND owning_bay_id=$2 AND metadata#>>'{billing,course_funding,funding_epoch}'=$3 AND deleted_at IS NULL
+        AND ${notBlockedProviderSql("$6")} RETURNING id)
       INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,not_before,created_at,updated_at)
       SELECT $4,'volume',id,'delete_volume',$5,jsonb_build_object('funding_epoch',$3::text),'queued',0,NOW(),NOW(),NOW() FROM expired
       WHERE NOT EXISTS (SELECT 1 FROM compute_resource_work WHERE resource_id=$1 AND action='delete_volume' AND state IN ('queued','in_progress'))`,
@@ -453,6 +464,7 @@ export async function endCourseVolumeService(
         epoch,
         randomUUID(),
         `course-volume-delete:${volume.id}:${epoch}`,
+        blockedComputeProviderIds(),
       ],
     );
 }

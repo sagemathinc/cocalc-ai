@@ -4,7 +4,10 @@ import {
   getProviderOptions,
   getProviderPriceEstimate,
 } from "@cocalc/frontend/hosts/providers/registry";
-import { findComputeVmProviderUi } from "@cocalc/frontend/project/compute-vm-providers";
+import {
+  findComputeVmProviderUi,
+  hostProviderForVm,
+} from "@cocalc/frontend/project/compute-vm-providers";
 import { MANAGED_COMPUTE_PROVIDER_IDS } from "@cocalc/util/compute-vm-providers";
 import type {
   HostFieldOption,
@@ -129,10 +132,13 @@ export function quoteCourseVmTemplate(
       option.config.provider_platform === config.provider_platform &&
       option.config.gpu_count === config.gpu_count,
   );
-  const options = getProviderOptions(config.provider, host, {
-    ...selection,
-    machine_type: undefined,
-  });
+  const hostProvider = hostProviderForVm(config.provider);
+  const options = hostProvider
+    ? getProviderOptions(hostProvider, host, {
+        ...selection,
+        machine_type: undefined,
+      })
+    : {};
   const available =
     !!machine &&
     catalog.operating_systems.some(
@@ -155,14 +161,10 @@ export function quoteCourseVmTemplate(
       )) &&
     config.boot_disk_gb >= (machine?.config.boot_disk_gb ?? 0) &&
     config.boot_disk_gb <= catalog.limits.max_boot_disk_gb;
-  const price = available
-    ? getProviderPriceEstimate(
-        config.provider,
-        host,
-        selection,
-        pricingSettings,
-      )
-    : undefined;
+  const price =
+    available && hostProvider
+      ? getProviderPriceEstimate(hostProvider, host, selection, pricingSettings)
+      : undefined;
   let alternatives = choices.filter((option) => option !== machine);
   if (!available && !alternatives.length) {
     if (
@@ -185,8 +187,10 @@ export function quoteCourseVmTemplate(
           gpu_type,
         };
         const regions = (
-          getProviderOptions(config.provider, host, templateSelection(base))
-            .region ?? []
+          (hostProvider
+            ? getProviderOptions(hostProvider, host, templateSelection(base))
+                .region
+            : undefined) ?? []
         ).filter(templateOptionAvailable);
         regions.sort(
           (a, b) =>
@@ -196,11 +200,13 @@ export function quoteCourseVmTemplate(
         for (const region of regions.slice(0, 3)) {
           const regional = { ...base, region: region.value };
           const zones = (
-            getProviderOptions(
-              config.provider,
-              host,
-              templateSelection(regional),
-            ).zone ?? []
+            (hostProvider
+              ? getProviderOptions(
+                  hostProvider,
+                  host,
+                  templateSelection(regional),
+                ).zone
+              : undefined) ?? []
           ).filter(templateOptionAvailable);
           const zone =
             zones.find((item) => item.value === config.zone)?.value ??

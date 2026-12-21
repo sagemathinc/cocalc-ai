@@ -37,6 +37,7 @@ import {
   beginComputeVolumeFundingTransition,
   getComputeVolumeById,
   insertComputeVolume,
+  markComputeVolumeDeleting,
   enqueueComputeVolumeReconciliation,
   listComputeVolumesForInventory,
   listOwnedComputeVolumes,
@@ -177,6 +178,68 @@ function volumeInput(
     metadata: {},
   };
 }
+
+describe("marking a volume for deletion", () => {
+  it("only while it is detached with no VM, checked in the update itself", async () => {
+    const vm = await insertComputeVm(vmInput());
+    // reserved by a VM create that committed after a stale read saw it free
+    const reserved = await insertComputeVolume(
+      volumeInput({
+        owner_account_id: vm.owner_account_id,
+        attached_vm_id: vm.id,
+        attachment_state: "reserved" as any,
+      }),
+      10,
+    );
+    expect(await markComputeVolumeDeleting(reserved.id)).toBeUndefined();
+    const { rows } = await getPool().query(
+      "SELECT state, desired_state FROM compute_volumes WHERE id=$1",
+      [reserved.id],
+    );
+    expect(rows[0]).toEqual({ state: "ready", desired_state: "ready" });
+    // (an attachment state without a VM id is uncertain too)
+    const uncertain = await insertComputeVolume(
+      volumeInput({ attachment_state: "attaching" as any }),
+      10,
+    );
+    expect(await markComputeVolumeDeleting(uncertain.id)).toBeUndefined();
+    // (and so is "detached" while a VM id is still recorded)
+    const detachedWithVm = await insertComputeVolume(
+      volumeInput({
+        name: "detached-with-vm",
+        owner_account_id: vm.owner_account_id,
+        attached_vm_id: vm.id,
+      }),
+      10,
+    );
+    expect(await markComputeVolumeDeleting(detachedWithVm.id)).toBeUndefined();
+    // an already deleted volume is never marked again
+    const gone = await insertComputeVolume(volumeInput(), 10);
+    await getPool().query(
+      "UPDATE compute_volumes SET state='deleted', desired_state='deleted', deleted_at=NOW() WHERE id=$1",
+      [gone.id],
+    );
+    expect(await markComputeVolumeDeleting(gone.id)).toBeUndefined();
+    expect(
+      (
+        await getPool().query("SELECT state FROM compute_volumes WHERE id=$1", [
+          gone.id,
+        ])
+      ).rows[0].state,
+    ).toBe("deleted");
+    // a provider blocked in code: never marked
+    const blocked = await insertComputeVolume(
+      volumeInput({ provider: "hyperstack", name: "blocked-volume" }),
+      10,
+    );
+    expect(await markComputeVolumeDeleting(blocked.id)).toBeUndefined();
+    const free = await insertComputeVolume(volumeInput(), 10);
+    expect(await markComputeVolumeDeleting(free.id)).toMatchObject({
+      state: "deleting",
+      desired_state: "deleted",
+    });
+  });
+});
 
 describe("compute VM durable state", () => {
   it("persists a scheduled stop separately from deletion and does not refresh it on create retry", async () => {
@@ -980,6 +1043,32 @@ describe("compute VM durable state", () => {
       [vm.id],
     );
     expect(work.rows).toEqual([{ action: "reconcile", state: "queued" }]);
+  });
+
+  it("doesn't queue reconciliation for Hyperstack VMs and volumes while Hyperstack is blocked in code", async () => {
+    // (one of each besides, so the query itself is shown to queue work)
+    const hs = await insertComputeVm(
+      vmInput({ provider: "hyperstack", name: "hs-vm" }),
+    );
+    const gcp = await insertComputeVm(vmInput({ name: "gcp-vm" }));
+    const hsVol = await insertComputeVolume(
+      volumeInput({ provider: "hyperstack", name: "hs-vol" }),
+      10,
+    );
+    const gcpVol = await insertComputeVolume(
+      volumeInput({ name: "gcp-vol" }),
+      10,
+    );
+    expect(await enqueueComputeReconciliation()).toBe(1);
+    expect(await enqueueComputeVolumeReconciliation()).toBe(1);
+    const { rows } = await getPool().query(
+      "SELECT resource_id FROM compute_resource_work ORDER BY resource_id",
+    );
+    expect(rows.map((r) => r.resource_id).sort()).toEqual(
+      [gcp.id, gcpVol.id].sort(),
+    );
+    expect(rows.map((r) => r.resource_id)).not.toContain(hs.id);
+    expect(rows.map((r) => r.resource_id)).not.toContain(hsVol.id);
   });
 
   it("does not continuously reconcile intentionally stopped Nebius VMs", async () => {

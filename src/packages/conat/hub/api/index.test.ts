@@ -30,6 +30,41 @@ describe("hub API response handling", () => {
   });
 });
 
+describe("compute resources with a provider error", () => {
+  // seen on the dev site: changing a stopped VM's machine succeeded, but the VM's
+  // previous "no capacity" error made the dialog report a failure
+  const vm = {
+    id: "vm-1",
+    name: "hs2",
+    provider: "hyperstack",
+    state: "stopped",
+    owner_account_id: "acct",
+    error: "no capacity for n3-RTX-A6000x1 in CANADA-1 right now.",
+  };
+
+  it("returns the VM instead of throwing its error", async () => {
+    const api = initHubApi(async () => vm);
+    await expect(
+      api.compute.setVmMachineType({
+        id_or_name: "hs2",
+        machine_type: "n3-L40x1",
+        idempotency_key: "k",
+      } as any),
+    ).resolves.toBe(vm);
+  });
+
+  it("(control) still throws an RPC error envelope", async () => {
+    const api = initHubApi(async () => ({ error: "not authorized" }));
+    await expect(
+      api.compute.setVmMachineType({
+        id_or_name: "hs2",
+        machine_type: "n3-L40x1",
+        idempotency_key: "k",
+      } as any),
+    ).rejects.toThrow("not authorized");
+  });
+});
+
 describe("hub API argument transforms", () => {
   it.each([
     "apiKeys.decideAction",

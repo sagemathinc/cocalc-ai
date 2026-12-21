@@ -46,7 +46,12 @@ import {
   FreshAuthModal,
   useFreshAuthAction,
 } from "@cocalc/frontend/auth/fresh-auth";
-import { CopyToClipBoard, Icon, TimeAgo } from "@cocalc/frontend/components";
+import {
+  CopyToClipBoard,
+  Icon,
+  TimeAgo,
+  Tooltip,
+} from "@cocalc/frontend/components";
 import { openAppDocs, openProjectDocs } from "@cocalc/frontend/docs/navigation";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { mapCountryRegionToR2Region } from "@cocalc/util/consts";
@@ -79,10 +84,15 @@ import {
   normalizedVolumeSizeGb,
   regionFromZone,
   volumeIncrementNote,
+  volumeResizeNote,
+  stopKeepsHomeOnlyNote,
   volumeSizeInput,
   volumeSizeProblem,
   UNKNOWN_PROVIDER_ACTION_REASON,
+  computeVmProviderLabel,
+  hostProviderForVm,
 } from "./compute-vm-providers";
+import { findManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import {
   markRecommendedRegionOption,
   sortRegionOptionsByPreference,
@@ -284,8 +294,18 @@ function vmStoredRunningPriceEstimate(
             "The Windows Server license is charged only while this VM is running. It does not accrue while the VM is stopped.",
           ]
         : []),
-      "The persistent boot disk continues to cost money while the VM is stopped.",
+      findManagedComputeProviderCapabilities(vm.provider)
+        ?.stoppedVmKeepsBootDisk === false
+        ? "Stopping deletes the server and its boot disk; only the /home volume costs money while the VM is stopped."
+        : "The persistent boot disk continues to cost money while the VM is stopped.",
     ],
+  );
+}
+
+/** The VM's provider offers Spot pricing at all (Hyperstack does not). */
+function vmOffersSpot(vm: Pick<ComputeVm, "provider">): boolean {
+  return (
+    findManagedComputeProviderCapabilities(vm.provider)?.supportsSpot !== false
   );
 }
 
@@ -297,10 +317,71 @@ function vmStoredPriceEstimate(
 
 function vmStoredStoppedPriceEstimate(
   vm: ComputeVm,
+  homeVolume?: ComputeVolume,
 ): ProviderPriceEstimate | undefined {
+  // A provider whose stop deletes the boot disk bills a stopped VM only for
+  // its /home volume (billed as a volume, so not in the VM's own rate).
+  if (
+    findManagedComputeProviderCapabilities(vm.provider)
+      ?.stoppedVmKeepsBootDisk === false
+  ) {
+    return storedPriceEstimate(homeVolume?.metadata?.billing?.rate, [
+      "A stopped VM keeps only its /home volume; the server and its boot disk are deleted.",
+    ]);
+  }
   return storedPriceEstimate(vm.metadata?.billing?.stopped_rate, [
     "Stopped VMs retain their persistent boot disk. Compute and Windows Server licensing do not accrue while stopped.",
   ]);
+}
+
+/** The prices a VM draft shows. An existing /home volume is shown at its
+ * STORED rate, the one it is billed at (never repriced from today's
+ * catalog), and a VM that requires /home has no total until that volume's
+ * price is known (never the server's price alone). */
+export function vmDraftPrices({
+  machinePrice,
+  homeVolumeRequired,
+  newVolumeEstimate,
+  existingVolume,
+}: {
+  machinePrice?: ProviderPriceEstimate;
+  homeVolumeRequired: boolean;
+  newVolumeEstimate?: ProviderPriceEstimate;
+  existingVolume?: Pick<ComputeVolume, "metadata">;
+}): {
+  homeVolumeEstimate?: ProviderPriceEstimate;
+  price?: ProviderPriceEstimate;
+} {
+  const homeVolumeEstimate =
+    newVolumeEstimate ??
+    (existingVolume
+      ? storedPriceEstimate(existingVolume.metadata?.billing?.rate, [])
+      : undefined);
+  if (!homeVolumeRequired) return { homeVolumeEstimate, price: machinePrice };
+  return {
+    homeVolumeEstimate,
+    price:
+      machinePrice && homeVolumeEstimate
+        ? combinedPriceEstimate(machinePrice, homeVolumeEstimate)
+        : undefined,
+  };
+}
+
+/** Two price estimates added together, e.g. a server and its /home volume. */
+function combinedPriceEstimate(
+  a: ProviderPriceEstimate,
+  b?: ProviderPriceEstimate,
+): ProviderPriceEstimate {
+  if (!b) return a;
+  const usd = a.usd_per_hour + b.usd_per_hour;
+  return {
+    usd_per_hour: usd,
+    usd_per_month: usd * VM_MONTHLY_HOURS,
+    hourly_label: formatVmPrice(usd, "hr"),
+    monthly_label: formatVmPrice(usd * VM_MONTHLY_HOURS, "mo"),
+    line_items: [...a.line_items, ...b.line_items],
+    notes: [...a.notes, ...b.notes],
+  };
 }
 
 function providerErrorSummary(error: string): string {
@@ -513,7 +594,12 @@ export function VmCreateModal({
     unknownProvider ||
     fundingUnavailable ||
     recommendationPending ||
-    volumeUnsupported;
+    volumeUnsupported ||
+    (providerUi.capabilities.homeVolume === "required" &&
+      operatingSystem === "linux" &&
+      !recommendationMode &&
+      !draft.create_home_volume &&
+      !draft.home_volume);
   const courseProjectIds = useMemo(
     () => defaultCourseConnectedProjectIds(connectedProjects),
     [connectedProjects],
@@ -536,7 +622,7 @@ export function VmCreateModal({
     price_display: "hourly",
     pricing_settings: pricingSettings,
   };
-  const descriptor = getProviderDescriptor(provider);
+  const hostProvider = hostProviderForVm(provider);
   const rankRegions = (options: HostFieldOption[]) =>
     sortRegionOptionsByPreference({
       options,
@@ -553,18 +639,30 @@ export function VmCreateModal({
       sortMachinesByPrice ? "price" : "type",
     ) ?? [];
   const gpuOptions = compatibleOptions(
-    descriptor.getOptions(hostCatalog, selection).gpu_type ?? [],
+    (hostProvider
+      ? getProviderDescriptor(hostProvider).getOptions(hostCatalog, selection)
+          .gpu_type
+      : undefined) ?? [],
   );
-  const price = getProviderPriceEstimate(
-    provider,
-    hostCatalog,
-    selection,
-    pricingSettings,
-  );
+  const machinePrice =
+    providerUi.machinePriceEstimate?.(
+      hostCatalog,
+      selection,
+      pricingSettings,
+    ) ??
+    (hostProvider
+      ? getProviderPriceEstimate(
+          hostProvider,
+          hostCatalog,
+          selection,
+          pricingSettings,
+        )
+      : undefined);
   const standardFallbackPrice =
     draft.pricing_model === "spot" && draft.allow_on_demand_fallback
-      ? getProviderPriceEstimate(
-          provider,
+      ? hostProvider &&
+        getProviderPriceEstimate(
+          hostProvider,
           hostCatalog,
           { ...selection, pricing_model: "on_demand" },
           pricingSettings,
@@ -589,6 +687,23 @@ export function VmCreateModal({
   const newVolumePrice = newVolumeEstimate?.line_items.find(
     (item) => item.key === "disk",
   );
+  // A provider that requires /home: the VM's price includes its volume, and
+  // a stopped VM (no boot disk kept) costs only the volume.
+  const homeVolumeRequired =
+    providerUi.capabilities.homeVolume === "required" &&
+    operatingSystem === "linux";
+  const { homeVolumeEstimate, price } = vmDraftPrices({
+    machinePrice,
+    homeVolumeRequired,
+    newVolumeEstimate: draft.create_home_volume ? newVolumeEstimate : undefined,
+    existingVolume: draft.create_home_volume ? undefined : selectedVolume,
+  });
+  const stoppedPrice = !providerUi.capabilities.stoppedVmKeepsBootDisk
+    ? homeVolumeEstimate
+    : undefined;
+  const homeSizeGb = draft.create_home_volume
+    ? newVolumeEffectiveSizeGb
+    : selectedVolume?.effective_size_gb;
   const maximumSpend =
     draft.ttl_minutes && (standardFallbackPrice ?? price)
       ? ((standardFallbackPrice ?? price)!.usd_per_hour * draft.ttl_minutes) /
@@ -599,16 +714,57 @@ export function VmCreateModal({
       ? 50
       : providerUi.minimumBootDiskGb(hostCatalog, selection);
 
+  const bootDiskFixed = providerUi.capabilities.bootDiskFixedByMachine;
   useEffect(() => {
     if (!open) return;
     const current = Number(form.getFieldValue("boot_disk_gb") ?? 0);
-    if (current >= minimumBootDiskGb) return;
+    // a machine-fixed boot disk is exactly the machine's
+    if (
+      bootDiskFixed
+        ? current === minimumBootDiskGb
+        : current >= minimumBootDiskGb
+    )
+      return;
     form.setFieldValue("boot_disk_gb", minimumBootDiskGb);
     setDraft((value) => ({
       ...value,
       boot_disk_gb: minimumBootDiskGb,
     }));
-  }, [form, minimumBootDiskGb, open]);
+  }, [bootDiskFixed, form, minimumBootDiskGb, open]);
+
+  // A provider that requires /home starts with a new /home volume.
+  useEffect(() => {
+    if (
+      !open ||
+      recommendationMode ||
+      providerUi.capabilities.homeVolume !== "required" ||
+      operatingSystem !== "linux" ||
+      draft.create_home_volume ||
+      draft.home_volume
+    ) {
+      return;
+    }
+    setUsePersistentHomeVolume(true);
+    const patch = {
+      home_volume: undefined,
+      create_home_volume: true,
+      new_home_volume_size_gb: normalizedVolumeSizeGb(
+        provider,
+        draft.new_home_volume_size_gb,
+      ),
+    };
+    form.setFieldsValue(patch);
+    setDraft((current) => ({ ...current, ...patch }));
+  }, [
+    draft.create_home_volume,
+    draft.home_volume,
+    form,
+    open,
+    operatingSystem,
+    provider,
+    providerUi.capabilities.homeVolume,
+    recommendationMode,
+  ]);
 
   const patchDraft = (patch: Partial<VmDraft>) => {
     setConfirmedDraft(undefined);
@@ -1064,7 +1220,7 @@ export function VmCreateModal({
                 )
                 .map((value) => ({
                   value,
-                  label: getProviderDescriptor(value).label,
+                  label: computeVmProviderLabel(value),
                 }))}
               onChange={(nextProvider: ManagedComputeProviderId) => {
                 const placement = getComputeVmProviderUi(
@@ -1263,7 +1419,7 @@ export function VmCreateModal({
               rules={[{ required: providerUi.capabilities.supportsZones }]}
               style={{ flex: "1 1 280px" }}
             >
-              {!descriptor.supports.zone ? (
+              {!providerUi.capabilities.supportsZones ? (
                 <Input disabled placeholder="Provider-managed location" />
               ) : zoneOptions.length ? (
                 <HostOptionsSelect
@@ -1286,7 +1442,8 @@ export function VmCreateModal({
             </Form.Item>
           </Flex>
         )}
-        {descriptor.supports.gpuType &&
+        {!!hostProvider &&
+          getProviderDescriptor(hostProvider).supports.gpuType &&
           operatingSystem === "linux" &&
           draft.architecture !== "arm64" &&
           gpuOptions.length > 0 && (
@@ -1388,15 +1545,29 @@ export function VmCreateModal({
               />
             </Form.Item>
           )}
+          {bootDiskFixed && (
+            <Text style={{ flex: "0 1 220px", marginTop: 31 }}>
+              Boot disk: {minimumBootDiskGb} GB (fixed by the machine type)
+            </Text>
+          )}
           <Form.Item
             name="boot_disk_gb"
             label="Boot disk (GB)"
+            hidden={bootDiskFixed}
             required={false}
             rules={[
               { required: true },
               {
                 validator: async (_rule, value) => {
                   const size = Number(value);
+                  if (bootDiskFixed) {
+                    if (size !== minimumBootDiskGb) {
+                      throw new Error(
+                        `The boot disk of this machine is ${minimumBootDiskGb} GB.`,
+                      );
+                    }
+                    return;
+                  }
                   if (
                     !Number.isInteger(size) ||
                     size < minimumBootDiskGb ||
@@ -1432,6 +1603,7 @@ export function VmCreateModal({
             >
               <Checkbox
                 checked={usePersistentHomeVolume}
+                disabled={homeVolumeRequired}
                 onChange={(event) => {
                   if (event.target.checked) {
                     setUsePersistentHomeVolume(true);
@@ -1453,8 +1625,17 @@ export function VmCreateModal({
                 }}
               >
                 Persistent home volume mounted at <Text code>/home/user</Text>
+                {homeVolumeRequired && ` (required for ${providerUi.label})`}
               </Checkbox>
             </Form.Item>
+            {stopKeepsHomeOnlyNote(provider, homeSizeGb) && (
+              <Alert
+                showIcon
+                type="info"
+                title={stopKeepsHomeOnlyNote(provider, homeSizeGb)}
+                style={{ marginBottom: 12 }}
+              />
+            )}
             {usePersistentHomeVolume && (
               <Form.Item
                 label="Home volume"
@@ -1594,6 +1775,9 @@ export function VmCreateModal({
                       {volumeIncrementNote(provider) && (
                         <Text strong>{volumeIncrementNote(provider)}</Text>
                       )}
+                      {volumeResizeNote(provider) && (
+                        <Text strong>{volumeResizeNote(provider)}</Text>
+                      )}
                     </Space>
                   }
                   style={{ marginBottom: 16 }}
@@ -1631,10 +1815,18 @@ export function VmCreateModal({
                   {standardFallbackPrice.monthly_label}).
                 </Text>
               )}
+              {stoppedPrice && (
+                <HostPriceBreakdown
+                  estimate={stoppedPrice}
+                  title="Stopped cost (/home volume only)"
+                  compact
+                />
+              )}
               <Text type="secondary">
-                The persistent boot disk continues to cost money while the VM is
-                stopped. Public Internet egress costs{" "}
-                {egressPriceLabel(provider)}
+                {providerUi.capabilities.stoppedVmKeepsBootDisk
+                  ? "The persistent boot disk continues to cost money while the VM is stopped. "
+                  : "While stopped, only the /home volume is charged. "}
+                Public Internet egress costs {egressPriceLabel(provider)}
                 {!providerUi.capabilities.egressBilled
                   ? "."
                   : draft.funding_mode === "site-funded"
@@ -1656,7 +1848,11 @@ export function VmCreateModal({
         >
           <Button style={{ marginBottom: 8 }}>
             {price
-              ? `Estimated price: ${price.hourly_label} (${price.monthly_label})`
+              ? `Estimated price: ${price.hourly_label} (${price.monthly_label})${
+                  stoppedPrice
+                    ? ` · stopped: ${stoppedPrice.monthly_label}`
+                    : ""
+                }`
               : "Price estimate unavailable for this selection"}
           </Button>
         </Popover>
@@ -2048,7 +2244,7 @@ export function VolumeCreateModal({
                 )
                 .map((value) => ({
                   value,
-                  label: getProviderDescriptor(value).label,
+                  label: computeVmProviderLabel(value),
                 }))}
               onChange={(nextProvider: ManagedComputeProviderId) => {
                 patchDraft({
@@ -2096,7 +2292,8 @@ export function VolumeCreateModal({
             rules={[{ required: providerUi.capabilities.supportsZones }]}
             style={{ flex: "1 1 220px" }}
           >
-            {!getProviderDescriptor(provider).supports.zone ? (
+            {!findManagedComputeProviderCapabilities(provider)
+              ?.supportsZones ? (
               <Input disabled placeholder="Provider-managed location" />
             ) : zoneOptions.length ? (
               <HostOptionsSelect options={zoneOptions} />
@@ -2136,6 +2333,9 @@ export function VolumeCreateModal({
             {volumeIncrementNote(provider) && (
               <Text strong>{volumeIncrementNote(provider)}</Text>
             )}
+            {volumeResizeNote(provider) && (
+              <Text strong>{volumeResizeNote(provider)}</Text>
+            )}
           </Space>
         }
       />
@@ -2150,6 +2350,53 @@ export function VolumeCreateModal({
         />
       )}
     </Modal>
+  );
+}
+
+/** The Enlarge action of a volume: disabled, with the reason, for a
+ * provider this page doesn't know or whose volumes can't be enlarged. */
+export function VolumeEnlargeButton({
+  volume,
+  onClick,
+}: {
+  volume: ComputeVolume;
+  onClick: () => void;
+}) {
+  const unknown = findComputeVmProviderUi(volume.provider) == null;
+  const noResize = volumeResizeNote(volume.provider);
+  const reason = unknown ? UNKNOWN_PROVIDER_ACTION_REASON : noResize;
+  const button = (
+    <Button
+      size="small"
+      disabled={
+        volume.state !== "ready" ||
+        volumeFundingUnavailable(volume) ||
+        unknown ||
+        noResize != null
+      }
+      aria-label={reason ? `Enlarge ${volume.name}: ${reason}` : undefined}
+      onClick={onClick}
+    >
+      Enlarge
+    </Button>
+  );
+  if (!reason) return button;
+  // a disabled button gets neither pointer events nor focus: the wrapper
+  // shows the reason, on hover and when focused from the keyboard
+  return (
+    <Tooltip title={reason} trigger={["hover", "focus"]}>
+      <span
+        tabIndex={0}
+        aria-describedby={`enlarge-reason-text-${volume.id}`}
+        data-testid={`enlarge-reason-${volume.id}`}
+        style={{ display: "inline-block" }}
+      >
+        {button}
+        <span id={`enlarge-reason-text-${volume.id}`} hidden>
+          {reason}
+        </span>
+      </span>
+    </Tooltip>
   );
 }
 
@@ -2373,7 +2620,7 @@ function VmTtlModal({
   );
 }
 
-function VmMachineTypeModal({
+export function VmMachineTypeModal({
   vm,
   catalog,
   saving,
@@ -2431,14 +2678,25 @@ function VmMachineTypeModal({
     providerUi.machineChangeOptions(hostCatalog, selection, vm),
     sortByPrice ? "price" : "type",
   );
-  const estimate = machineType
-    ? getProviderPriceEstimate(
-        vm.provider,
+  const vmHostProvider = hostProviderForVm(vm.provider);
+  // the provider's own estimate first (Hyperstack has no host provider), as
+  // in the create dialog
+  const estimate = !machineType
+    ? undefined
+    : (providerUi.machinePriceEstimate?.(
         hostCatalog,
         selection,
         pricingSettings,
-      )
-    : undefined;
+      ) ??
+      (vmHostProvider
+        ? getProviderPriceEstimate(
+            vmHostProvider,
+            hostCatalog,
+            selection,
+            pricingSettings,
+          )
+        : undefined));
+  const keepsBootDisk = providerUi.capabilities.stoppedVmKeepsBootDisk;
 
   return (
     <Modal
@@ -2457,7 +2715,11 @@ function VmMachineTypeModal({
         showIcon
         type="info"
         title={`This VM remains in ${vm.zone ?? vm.region}`}
-        description="The persistent boot disk contains the VM's data and is tied to this location. Changing location requires a separate disk-migration workflow."
+        description={
+          keepsBootDisk
+            ? "The persistent boot disk contains the VM's data and is tied to this location. Changing location requires a separate disk-migration workflow."
+            : "Its /home volume is tied to this location. The next start creates a new server of the chosen type with a fresh system disk and attaches /home."
+        }
         style={{ marginBottom: 16 }}
       />
       <Flex align="center" justify="space-between" gap={12}>
@@ -2656,8 +2918,7 @@ export function VmDetailsModal({
           </Text>
           <div>
             <Text type="secondary">
-              {getProviderDescriptor(vm.provider).label} ·{" "}
-              {vm.zone ?? vm.region}
+              {computeVmProviderLabel(vm.provider)} · {vm.zone ?? vm.region}
             </Text>
           </div>
           <div style={{ marginTop: 8 }}>
@@ -3265,7 +3526,7 @@ export function ProjectComputeVms({
   const openSimilar = (vm: ComputeVm) => {
     if (!catalog?.providers.includes(vm.provider)) {
       setError(
-        `${getProviderDescriptor(vm.provider).label} is not configured for new managed compute VMs.`,
+        `${computeVmProviderLabel(vm.provider)} is not configured for new managed compute VMs.`,
       );
       return;
     }
@@ -4102,7 +4363,7 @@ export function ProjectComputeVms({
             <HostConfigChip
               icon={<EnvironmentOutlined />}
               label={vm.zone ?? vm.region}
-              detail={getProviderDescriptor(vm.provider).label}
+              detail={computeVmProviderLabel(vm.provider)}
               tone="blue"
               ariaLabel={`View location for ${vm.name}`}
               onClick={() => setDetailsVm(vm)}
@@ -4122,7 +4383,10 @@ export function ProjectComputeVms({
         const estimate = vmStoredPriceEstimate(vm);
         const standardEstimate = vmStoredRunningPriceEstimate(vm, "on_demand");
         const spotEstimate = vmStoredRunningPriceEstimate(vm, "spot");
-        const stoppedEstimate = vmStoredStoppedPriceEstimate(vm);
+        const stoppedEstimate = vmStoredStoppedPriceEstimate(
+          vm,
+          vm.home_volume_id ? volumesById.get(vm.home_volume_id) : undefined,
+        );
         const egressLabel = egressRateLabel(vm);
         const freeEgress = providerEgressIsFree(vm.provider);
         return (
@@ -4203,17 +4467,25 @@ export function ProjectComputeVms({
                     }
                     estimate={standardEstimate}
                   />
-                  <PriceSummaryRow
-                    label="Spot"
-                    current={
-                      vm.state !== "stopped" &&
-                      vm.effective_pricing_model === "spot"
-                    }
-                    estimate={spotEstimate}
-                  />
+                  {(vmOffersSpot(vm) ||
+                    vm.effective_pricing_model === "spot") && (
+                    <PriceSummaryRow
+                      label="Spot"
+                      current={
+                        vm.state !== "stopped" &&
+                        vm.effective_pricing_model === "spot"
+                      }
+                      estimate={spotEstimate}
+                    />
+                  )}
                   <PriceSummaryRow
                     label="Stopped"
-                    note="disk only"
+                    note={
+                      findManagedComputeProviderCapabilities(vm.provider)
+                        ?.stoppedVmKeepsBootDisk === false
+                        ? "/home only"
+                        : "disk only"
+                    }
                     current={vm.state === "stopped"}
                     estimate={stoppedEstimate}
                   />
@@ -4410,6 +4682,11 @@ export function ProjectComputeVms({
               vm={vm}
               accountMode={accountMode}
               accountId={accountId}
+              homeGb={
+                vm.home_volume_id
+                  ? volumesById.get(vm.home_volume_id)?.effective_size_gb
+                  : undefined
+              }
               disabledReason={
                 findComputeVmProviderUi(vm.provider) == null
                   ? UNKNOWN_PROVIDER_ACTION_REASON
@@ -4451,16 +4728,20 @@ export function ProjectComputeVms({
                             ? "Change machine type"
                             : "Change machine type (stop first)",
                     },
-                    {
-                      key: "pricing-model",
-                      disabled: vm.state !== "stopped",
-                      label:
-                        vm.state === "stopped"
-                          ? vm.desired_pricing_model === "spot"
-                            ? "Use Standard pricing"
-                            : "Use Spot pricing"
-                          : "Change pricing (stop first)",
-                    },
+                    ...(vmOffersSpot(vm) || vm.desired_pricing_model === "spot"
+                      ? [
+                          {
+                            key: "pricing-model",
+                            disabled: vm.state !== "stopped",
+                            label:
+                              vm.state === "stopped"
+                                ? vm.desired_pricing_model === "spot"
+                                  ? "Use Standard pricing"
+                                  : "Use Spot pricing"
+                                : "Change pricing (stop first)",
+                          },
+                        ]
+                      : []),
                     {
                       key: "deadline",
                       label: vm.expires_at
@@ -4601,22 +4882,10 @@ export function ProjectComputeVms({
           !!volume.attached_vm_id || volume.attachment_state !== "detached";
         return (
           <Flex gap={4} wrap>
-            <Button
-              size="small"
-              disabled={
-                volume.state !== "ready" ||
-                volumeFundingUnavailable(volume) ||
-                findComputeVmProviderUi(volume.provider) == null
-              }
-              title={
-                findComputeVmProviderUi(volume.provider) == null
-                  ? UNKNOWN_PROVIDER_ACTION_REASON
-                  : undefined
-              }
+            <VolumeEnlargeButton
+              volume={volume}
               onClick={() => setResizeVolumeTarget(volume)}
-            >
-              Enlarge
-            </Button>
+            />
             <Button size="small" onClick={() => changeVolumeFunding(volume)}>
               Funding
             </Button>

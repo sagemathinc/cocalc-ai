@@ -46,6 +46,7 @@ export {
   nebiusSpotSpecMetadata,
   quoteNebiusComputeSpotPrice,
 } from "./providers/nebius";
+import { computeProviderBlocked } from "./providers/hyperstack-switch";
 
 const execFileAsync = promisify(execFile);
 
@@ -279,7 +280,41 @@ cat /home/user/.ssh/authorized_keys >"$keys" 2>/dev/null || true
 ${managedVmHomeVolumeSetup(device)}
 ${managedVmHomeSshKeysRestore()}
 rm -f "$keys"
+${managedVmHomeSshHostKeysPersist()}
 `;
+}
+
+/** The server behind an "after-create" /home is new on every start, system
+ * disk included, so its SSH host keys would change each time and clients
+ * that trusted it once would refuse it. The first start saves its keys on
+ * /home (root-only); later starts put them back. Invalid saved keys are
+ * skipped, so a damaged copy costs only the identity, never SSH access.
+ * The identity belongs to the volume: a /home later attached to another VM
+ * brings it along (harmless; the VM's user has root on it anyway). */
+export function managedVmHomeSshHostKeysPersist(): string {
+  return `saved=/home/user/.cocalc-managed-vm/ssh-host-keys
+live=/var/lib/cocalc-managed-vm/ssh-host-keys
+restored=no
+if compgen -G "$saved/ssh_host_*_key" >/dev/null; then
+  for key in "$saved"/ssh_host_*_key; do
+    if ssh-keygen -y -f "$key" >/dev/null 2>&1; then
+      install -m 0600 "$key" "$live/$(basename "$key")"
+      restored=yes
+    fi
+  done
+fi
+if test "$restored" = yes; then
+  if /usr/sbin/sshd -t 2>/dev/null; then
+    systemctl reload ssh.service 2>/dev/null || systemctl reload sshd.service 2>/dev/null || true
+  fi
+else
+  install -d -m 0700 /home/user/.cocalc-managed-vm "$saved"
+  for key in "$live"/ssh_host_*_key; do
+    if test -s "$key"; then
+      install -m 0600 "$key" "$saved/$(basename "$key")"
+    fi
+  done
+fi`;
 }
 
 /** After /home is mounted, its authorized_keys is REPLACED by the
@@ -324,9 +359,11 @@ export function managedVmBootstrapScript(
   const encodedKeys = Buffer.from(`${keys}\n`, "utf8").toString("base64");
   const adapter = getComputeProviderAdapter(vm.provider);
   const sshKeyInstall = adapter.bootstrapSshKeysScript(encodedKeys);
-  const volumeDevice = volume
-    ? adapter.homeVolumeDevicePath(volume)
-    : undefined;
+  // "after-create" providers learn the device only when they attach it
+  const volumeDevice =
+    volume && adapter.capabilities.homeVolumeAttach === "in-spec"
+      ? adapter.homeVolumeDevicePath(volume)
+      : undefined;
   const preserveSshHostIdentity = adapter.bootstrapSshHostIdentityScript();
   const volumeSetup =
     volume && adapter.capabilities.homeVolumeAttach === "in-spec"
@@ -568,6 +605,8 @@ export async function listProviderComputeInventory(opts: {
   let disks_observed = false;
   let addresses_observed = false;
   for (const adapter of listComputeProviderAdapters()) {
+    // blocked in code (./providers/hyperstack-block): not listed at all
+    if (computeProviderBlocked(adapter.id)) continue;
     const observed = await adapter.listInventory({
       vms: opts.vms,
       volumes: opts.volumes,

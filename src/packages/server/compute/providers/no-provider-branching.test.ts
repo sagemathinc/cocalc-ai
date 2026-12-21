@@ -28,20 +28,18 @@ const SCANNED_FILES = [
 const EXEMPT_DIRS = ["server/compute/providers"];
 
 const PATTERNS: RegExp[] = [
-  /[!=]==\s*["'](gcp|nebius)["']/,
-  /["'](gcp|nebius)["']\s*[!=]==/,
+  /[!=]==\s*["'](gcp|nebius|hyperstack)["']/,
+  /["'](gcp|nebius|hyperstack)["']\s*[!=]==/,
   /\?\s*(gcp|nebius)Provider\b/,
   /\b(gcp|nebius)Provider\s*:/,
-  /\bcase\s+["'](gcp|nebius)["']\s*:/,
-  /provider\s*=\s*'(gcp|nebius)'/,
+  /\bcase\s+["'](gcp|nebius|hyperstack)["']\s*:/,
+  /provider\s*=\s*'(gcp|nebius|hyperstack)'/,
   /\[\s*["'](gcp)["']\s*,\s*["'](nebius)["']/,
 ];
 
 // Sites that still compare provider ids, as "path:trimmed line". Each needs a
 // reason; remove the entry when the site is converted.
 const ALLOWLIST = new Set<string>([
-  // The single list of provider ids that everything else derives from.
-  'util/compute-vm-providers.ts:export const MANAGED_COMPUTE_PROVIDER_IDS = ["gcp", "nebius"] as const;',
   // Production rollout credentials include Cloudflare (DNS), so this is a
   // list of credential kinds, not of managed compute providers.
   'server/compute/funding/production-rollout-manifest.ts:if (!["gcp", "nebius", "cloudflare"].includes(credential.provider))',
@@ -50,6 +48,7 @@ const ALLOWLIST = new Set<string>([
   // no rate for any other provider instead of falling into one of these.
   'server/project-host/spend.ts:case "gcp":',
   'server/project-host/spend.ts:case "nebius":',
+  'server/project-host/spend.ts:case "hyperstack":',
 ]);
 
 function sourceFiles(dir: string): string[] {

@@ -139,8 +139,12 @@ function hasExactSshHostAlias(content: string, alias: string): boolean {
   });
 }
 
+function shortManagedVmId(vmId: string): string {
+  return vmId.replaceAll("-", "").slice(0, 8).toLowerCase();
+}
+
 function managedVmMarkers(vmId: string) {
-  const shortId = vmId.replaceAll("-", "").slice(0, 8).toLowerCase();
+  const shortId = shortManagedVmId(vmId);
   return {
     start: `# >>> cocalc managed vm ${shortId} >>>`,
     end: `# <<< cocalc managed vm ${shortId} <<<`,
@@ -181,6 +185,7 @@ export function updateManagedVmSshConfig(opts: {
   const block = `${markers.start}
 Host ${alias}
   HostName ${hostname}
+  HostKeyAlias cocalc-managed-vm-${shortManagedVmId(opts.vm_id)}
   User user
   IdentityFile ~/.ssh/id_ed25519
   IdentitiesOnly yes

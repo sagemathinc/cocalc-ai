@@ -123,6 +123,7 @@ import {
   requireComputeVmStartAllowed,
 } from "@cocalc/server/compute/config";
 import {
+  markComputeVolumeDeleting,
   appendComputeVolumeEvent,
   beginComputeVolumeFundingTransition,
   insertComputeVolume,
@@ -161,6 +162,18 @@ import {
   isSupportedCatalogGcpMachineType,
 } from "@cocalc/util/project-host-pricing";
 import { getCatalog as getHostCatalog } from "./hosts";
+import {
+  hyperstackCatalogMachines,
+  hyperstackHostCatalog,
+  loadHyperstackMachines,
+  loadHyperstackPriceIndex,
+} from "@cocalc/server/compute/providers/hyperstack-catalog";
+import { hyperstackVolumeUsdPerHour } from "@cocalc/server/compute/providers/hyperstack-pricing";
+import {
+  assertComputeProviderNotBlocked,
+  assertProviderSwitchedOn,
+} from "@cocalc/server/compute/providers/hyperstack-switch";
+
 import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
 import { getManagedVmProjectSshPublicKey } from "@cocalc/server/projects/managed-vm-ssh-config";
@@ -783,11 +796,67 @@ const COMPUTE_MACHINE_CATALOGS: Record<
     supportsMachineType: () => true,
     minimumBootDiskGbForMachineChange: () => 10,
   },
+  hyperstack: {
+    // Empty (undefined) unless the API key is set and Hyperstack VMs are
+    // enabled: that gates new VMs, while existing ones stay manageable.
+    loadCatalog: async () => {
+      const machines = await loadHyperstackMachines();
+      if (!machines?.length) return undefined;
+      const surcharge = getDedicatedHostSurchargeFraction(
+        "hyperstack",
+        await getServerSettings(),
+      );
+      const prices = await loadHyperstackPriceIndex();
+      return hyperstackHostCatalog(
+        machines,
+        surcharge,
+        prices ? hyperstackVolumeUsdPerHour(1, prices) : undefined,
+      );
+    },
+    defaults: (catalog) => {
+      const machines = hyperstackCatalogMachines(catalog);
+      const choice =
+        machines.find((m) => m.in_stock && m.gpu_count === 0) ??
+        machines.find((m) => m.in_stock) ??
+        machines[0];
+      return {
+        region: choice?.region ?? "",
+        zone: "",
+        machine_type: choice?.name ?? "",
+      };
+    },
+    resolveMachine: async (opts) => {
+      const machine = (await loadHyperstackMachines())?.find(
+        (m) => m.name === opts.machine_type && m.region === opts.region,
+      );
+      if (!machine) {
+        throw new Error(
+          `machine '${opts.machine_type}' is not available in ${opts.region}`,
+        );
+      }
+      return {
+        machine_type: machine.name,
+        architecture: "x86_64" as const,
+        cpu: machine.cpu,
+        ram_gb: machine.ram_gb,
+        gpu_type: machine.gpu_type,
+        gpu_count: machine.gpu_count,
+        // the flavor's root disk (bootDiskFixedByMachine)
+        minimum_boot_disk_gb: machine.disk_gb,
+        provider_spec: { ephemeral_gb: machine.ephemeral_gb },
+      };
+    },
+    supportsMachineType: () => true,
+    minimumBootDiskGbForMachineChange: (machine) =>
+      machine.minimum_boot_disk_gb,
+  },
 };
 
 async function getComputeMachine(
   opts: ComputeMachineRequest & { provider: ManagedComputeProviderId },
 ): Promise<ComputeMachine> {
+  // (new VMs, machine changes and moves all resolve their machine here)
+  await assertProviderSwitchedOn(opts.provider);
   return await COMPUTE_MACHINE_CATALOGS[opts.provider].resolveMachine(opts);
 }
 
@@ -998,6 +1067,11 @@ export async function createVm(
   const { accountId, actorKind } = resolveComputeActor(opts, opts.project_id);
   const placed = await routeVmToHomeVolume(opts);
   if (placed !== undefined) return placed;
+  // (a repeat with the same idempotency key finds the first VM only inside
+  //  insertComputeVm, after the admission checks below: replaying a create
+  //  safely needs that lookup to come first)
+  // nothing new on a provider turned off (checked before any other answer)
+  await assertProviderSwitchedOn(opts.provider);
   const fundingSource = normalizeVmFundingSource(opts.funding_source);
   if (fundingSource) {
     await requireSponsoredVmAdmission();
@@ -1328,6 +1402,7 @@ export async function createVm(
   const providerInstanceId = managedComputeVmProviderName(
     id,
     config.environment,
+    capabilities.maxResourceNameLength,
   );
   let vm = await insertComputeVm(
     {
@@ -1518,6 +1593,7 @@ export async function createVolume(
       `provider must be ${MANAGED_COMPUTE_PROVIDER_IDS.join(" or ")}`,
     );
   }
+  await assertProviderSwitchedOn(provider);
   const capabilities = getManagedComputeProviderCapabilities(provider);
   const fundingMode = fundingSource
     ? normalizeFundingMode(opts.funding_mode ?? "account-prepaid")
@@ -1615,6 +1691,7 @@ export async function createVolume(
       provider_disk_id: managedComputeVolumeProviderName(
         id,
         config.environment,
+        getManagedComputeProviderCapabilities(provider).maxResourceNameLength,
       ),
       state: "requested",
       desired_state: "ready",
@@ -1738,6 +1815,7 @@ async function resizeVolumeLocal(opts: {
   const config = await getComputeVmConfig();
   requireComputeVmCreateAllowed(config, accountId);
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(volume.provider);
   if (
     getManagedComputeProviderCapabilities(volume.provider).volumeResize ===
     "unsupported"
@@ -1901,6 +1979,7 @@ async function setVolumeFundingModeLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(volume.provider);
   if (hasCourseVolumeFunding(volume))
     throw new Error(
       "Volume funding changes require separately approved personal terms",
@@ -1977,6 +2056,7 @@ async function deleteVolumeLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(volume.provider);
   const { actorKind } = resolveComputeActor(opts, volume.project_id ?? "");
   await authorizeComputeMutation({
     actor: opts,
@@ -1996,11 +2076,11 @@ async function deleteVolumeLocal(opts: {
   if (volume.attached_vm_id || volume.attachment_state !== "detached") {
     throw new Error("cannot delete an attached or uncertain compute volume");
   }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_state: "deleted",
-    state: "deleting",
-    error: null,
-  }))!;
+  // (checked again in the update itself: a create may reserve it meanwhile)
+  const next = await markComputeVolumeDeleting(volume.id);
+  if (!next) {
+    throw new Error("cannot delete an attached or uncertain compute volume");
+  }
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,
@@ -2105,6 +2185,7 @@ export async function grantVmProjectAccess(opts: {
   });
   await requireProjectMembership(accountId, projectId);
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const projectKey = normalizeManagedVmSshPublicKey(
     opts.ssh_public_key ??
       (await getManagedVmProjectSshPublicKey({
@@ -2156,6 +2237,7 @@ export async function revokeVmProjectAccess(opts: {
   const projectId = `${opts.project_id ?? ""}`.trim();
   if (!projectId) throw new Error("project_id is required");
   const vm = await resolveOwned(accountId, opts.id_or_name, true);
+  assertComputeProviderNotBlocked(vm.provider);
   const access = await revokeComputeVmProjectAccess({
     owner_account_id: accountId,
     vm_id: vm.id,
@@ -2407,6 +2489,7 @@ export async function revokeSshKey(opts: {
   const key = normalizeManagedVmSshPublicKey(opts.ssh_public_key);
   if (!key) throw new Error("ssh_public_key is required");
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const result = await removeComputeVmSshPublicKey({
     id: vm.id,
     owner_account_id: accountId,
@@ -2492,6 +2575,7 @@ async function authorizeSshKeyForVm(opts: {
   beforeAdd?: () => Promise<void>;
 }) {
   const { vm, key } = opts;
+  assertComputeProviderNotBlocked(vm.provider);
   const providerReady = vm.state === "ready" && !!vm.public_ip;
   const existingKeys = Array.from(
     new Set(
@@ -2618,6 +2702,7 @@ async function authorizeVerifiedProjectSshKey(opts: {
     id_or_name: discovered?.id ?? `${opts.id_or_name ?? ""}`.trim(),
   });
   if (!vm) throw new Error(`compute VM '${opts.id_or_name}' not found`);
+  assertComputeProviderNotBlocked(vm.provider);
   await requireAgentComputeGrant({
     auth: opts.agent_auth,
     action: "data-plane",
@@ -2729,8 +2814,11 @@ async function requestState(opts: {
     requireComputeVmStartAllowed(await getComputeVmConfig(), accountId);
   }
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (opts.desired_state === "running") {
+    // a start creates a paid instance on a provider turned off
+    await assertProviderSwitchedOn(vm.provider);
     // a VM created earlier may still be Nebius Spot
     assertNebiusSpotOffered(vm.provider, vm.desired_pricing_model);
     if (hasCourseVmFunding(vm)) {
@@ -2857,6 +2945,7 @@ async function setVmTtlLocal(opts: {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const config = await getComputeVmConfig();
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   denyCourseVmMutation(vm, "Deletion deadline change");
   if (vm.desired_state === "deleted" || vm.state === "deleting") {
@@ -2982,6 +3071,7 @@ async function setVmFundingModeLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   denyCourseVmMutation(vm, "Funding source change");
   if (actorKind === "agent" && !vm.expires_at) {
@@ -3083,6 +3173,7 @@ async function setVmMachineTypeLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   denyCourseVmMutation(vm, "Machine or pricing change");
   if (vm.state !== "stopped" || vm.desired_state !== "stopped") {
@@ -3313,6 +3404,7 @@ async function setVmPricingModelLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (vm.state !== "stopped" || vm.desired_state !== "stopped") {
     throw new Error("stop the VM before changing its pricing model");
@@ -3440,6 +3532,7 @@ async function deleteVmLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   await authorizeComputeMutation({
     actor: opts,

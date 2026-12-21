@@ -56,12 +56,15 @@ import {
   getKeyPairs,
   getVirtualMachine,
   getVirtualMachines,
-  getVolumes,
   importKeyPair,
   restoreHibernatedVirtualMachine,
   startVirtualMachine,
 } from "./client";
 import { setHyperstackConfig } from "./config";
+import {
+  listVirtualMachinesConfirmed,
+  findVolumeConfirmed,
+} from "./volume-lookup";
 import {
   ensureEnvironmentNamed,
   hyperstackSafeName,
@@ -97,6 +100,33 @@ const VOLUME_POLL_MS = 5000;
 export const HYPERSTACK_MANAGED_VM_START_WAIT_MS = 15 * 60 * 1000;
 const START_POLL_MS = 10000;
 const DELETE_POLL_MS = 5000;
+
+/** The VM a create with this name already made in this environment, if
+ * any. A same-name VM whose environment can't be told, or more than one in
+ * this environment, is ambiguous: this throws rather than create another. */
+export function hyperstackAdoptableVm(
+  vms: VirtualMachine[],
+  name: string,
+  environment_name: string,
+): VirtualMachine | undefined {
+  const sameName = vms.filter((vm) => vm.name === name);
+  for (const vm of sameName) {
+    if (!`${vm.environment?.name ?? ""}`.trim()) {
+      throw new Error(
+        `a Hyperstack VM named '${name}' has no readable environment: nothing was created (check it in the Hyperstack console)`,
+      );
+    }
+  }
+  const ours = sameName.filter(
+    (vm) => `${vm.environment?.name ?? ""}`.toLowerCase() === environment_name,
+  );
+  if (ours.length > 1) {
+    throw new Error(
+      `${ours.length} Hyperstack VMs are named '${name}' in ${environment_name}: nothing was created (check them in the Hyperstack console)`,
+    );
+  }
+  return ours[0];
+}
 
 export function hyperstackManagedEnvironmentName(
   prefix: string,
@@ -269,13 +299,13 @@ async function waitForActive(id: number): Promise<VirtualMachine | undefined> {
 async function getVolumeOrUndefined(
   id: number,
 ): Promise<VolumeDetails | undefined> {
-  return (await getVolumes(false)).find((v) => v.id === id);
+  return await findVolumeConfirmed((v) => v.id === id);
 }
 
 async function findVolumeByName(
   name: string,
 ): Promise<VolumeDetails | undefined> {
-  return (await getVolumes(false)).find((v) => v.name === name);
+  return await findVolumeConfirmed((v) => v.name === name);
 }
 
 function isFree(volume: VolumeDetails | undefined): boolean {
@@ -365,11 +395,19 @@ export class HyperstackManagedVmCloud implements CloudProvider {
       region,
     );
     // Idempotent by name: a retried create adopts the VM it already made.
-    const existing = (await getVirtualMachines()).find(
-      (vm) =>
-        vm.name === spec.name &&
-        `${vm.environment?.name ?? ""}`.toLowerCase() === environment_name,
-    );
+    // (absence needs two complete reads that agree: a page shift during one
+    //  read must not hide the VM and make a second one; a failed read throws)
+    const existing =
+      hyperstackAdoptableVm(
+        await getVirtualMachines(),
+        spec.name,
+        environment_name,
+      ) ??
+      hyperstackAdoptableVm(
+        await getVirtualMachines(),
+        spec.name,
+        environment_name,
+      );
     if (existing) {
       logger.info("createHost: adopting existing VM", {
         name: spec.name,
@@ -388,6 +426,7 @@ export class HyperstackManagedVmCloud implements CloudProvider {
               (await getImages(true, { region: region as Region })),
             region,
             !!spec.gpu,
+            flavor_name,
           );
     const user_data =
       typeof spec.metadata?.startup_script === "string"
@@ -591,7 +630,7 @@ export class HyperstackManagedVmCloud implements CloudProvider {
     opts?: { namePrefix?: string },
   ): Promise<RemoteInstance[]> {
     useApiKey(creds);
-    return (await getVirtualMachines())
+    return (await listVirtualMachinesConfirmed())
       .filter((vm) =>
         opts?.namePrefix ? vm.name?.startsWith(opts.namePrefix) : true,
       )
