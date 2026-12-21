@@ -14,6 +14,8 @@ import {
   membershipBreakdownOptions,
   revenueBreakdownOptions,
   siteLicenseAnalyticsTableRowExplanation,
+  siteLicenseNonUsdSummary,
+  siteLicenseRevenueAnalyticsRequest,
 } from "./revenue-analytics-dashboard";
 
 describe("membership analytics breakdown choices", () => {
@@ -21,6 +23,16 @@ describe("membership analytics breakdown choices", () => {
     expect(formatRevenueAnalyticsTableMoney(0)).toBe("-");
     expect(formatRevenueAnalyticsTableMoney(14)).toBe("$0");
     expect(formatRevenueAnalyticsTableMoney(100)).toBe("$1");
+  });
+
+  it("summarizes non-USD site-license totals per currency without converting", () => {
+    expect(
+      siteLicenseNonUsdSummary([
+        { currency: "gbp", measure: "contracted", amount_cents: 1_666_600 },
+        { currency: "gbp", measure: "collected", amount_cents: 50_000 },
+      ]),
+    ).toEqual(["GBP: Contracted £16,666.00 · Cash collected (gross) £500.00"]);
+    expect(siteLicenseNonUsdSummary([])).toEqual([]);
   });
 
   it("explains site-license tier and aggregate rows without positional wording", () => {
@@ -129,5 +141,17 @@ describe("membership analytics breakdown choices", () => {
     ).toBeInTheDocument();
     expect(screen.queryByTitle("Average running")).not.toBeInTheDocument();
     expect(screen.queryByTitle("Distinct used")).not.toBeInTheDocument();
+  });
+});
+
+describe("site-license revenue analytics request", () => {
+  it("opts in to rows in every currency (the server defaults to USD only)", () => {
+    expect(
+      siteLicenseRevenueAnalyticsRequest("2026-01-01", "2026-02-01"),
+    ).toMatchObject({
+      start: "2026-01-01",
+      end: "2026-02-01",
+      include_all_currencies: true,
+    });
   });
 });

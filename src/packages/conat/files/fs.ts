@@ -35,6 +35,18 @@ import type { CompressedPatch } from "@cocalc/util/dmp";
 import sha256js from "sha256";
 import { delay } from "awaiting";
 import { FsAdmission, withFsAdmission } from "./fs-admission";
+import {
+  FILE_HASH_TIMEOUT_MS,
+  FileChunkLimiter,
+  sharedFileChunkLimiter,
+  validateFileChunkWrite,
+  validateFileRange,
+  type FileChunkWriteOptions,
+  type FileChunkWriteResult,
+  type FileHashResult,
+  type FileRangeOptions,
+  type FileRangeResult,
+} from "./chunked-transfer";
 
 const logger = getLogger("files:fs");
 
@@ -424,6 +436,43 @@ export interface Filesystem {
   ) => Promise<ExecOutput>;
 
   rustic: (args: string[]) => Promise<ExecOutput>;
+
+  // Bounded chunked transfer (see chunked-transfer.ts): optional on the
+  // underlying implementation; the fs services validate the bounds, limit
+  // concurrency and refuse (ENOSYS) when the implementation lacks them.
+  // A ranged read of a regular file: at most FILE_CHUNK_MAX_BYTES.
+  readFileRange?: (
+    path: string,
+    options: FileRangeOptions,
+  ) => Promise<FileRangeResult>;
+  // Write a chunk at offset (at most the current size; creates the file at
+  // offset 0): at most FILE_CHUNK_MAX_BYTES.
+  writeFileChunk?: (
+    path: string,
+    options: FileChunkWriteOptions,
+  ) => Promise<FileChunkWriteResult>;
+  // sha256 and size of a whole regular file, computed by the server.
+  sha256File?: (path: string) => Promise<FileHashResult>;
+}
+
+function notImplemented(method: string): NodeJS.ErrnoException {
+  const err = new Error(
+    `ENOSYS: ${method} is not supported by this filesystem`,
+  ) as NodeJS.ErrnoException;
+  err.code = "ENOSYS";
+  return err;
+}
+
+async function readFileRangeVia(
+  filesystem: Filesystem,
+  path: string,
+  options: unknown,
+): Promise<FileRangeResult> {
+  const range = validateFileRange(options);
+  if (typeof filesystem.readFileRange !== "function") {
+    throw notImplemented("readFileRange");
+  }
+  return await filesystem.readFileRange(path, range);
 }
 
 interface IDirent {
@@ -559,6 +608,8 @@ interface Options {
   jupyter: FilesystemJupyterHandlers;
   // Board hosts; without them, board calls fail as not implemented.
   board?: FilesystemBoardHandlers;
+  // Concurrency limit for chunk operations (default: shared by the process).
+  chunkLimiter?: FileChunkLimiter;
 }
 
 interface ReadOnlyOptions {
@@ -567,6 +618,8 @@ interface ReadOnlyOptions {
   fs: (subject?: string) => Promise<Filesystem>;
   project_id?: string;
   cacheTtlMs?: number;
+  // Concurrency limit for chunk operations (default: shared by the process).
+  chunkLimiter?: FileChunkLimiter;
 }
 
 export type ReadOnlyFilesystem = Pick<
@@ -577,6 +630,7 @@ export type ReadOnlyFilesystem = Pick<
   | "getListing"
   | "lstat"
   | "readFile"
+  | "readFileRange"
   | "readdir"
   | "readlink"
   | "realpath"
@@ -601,6 +655,7 @@ export async function fsReadOnlyServer({
   client,
   project_id,
   cacheTtlMs = DEFAULT_READ_ONLY_FILESYSTEM_CACHE_TTL_MS,
+  chunkLimiter = sharedFileChunkLimiter,
 }: ReadOnlyOptions) {
   const resolvedClient = requireClient(client, "fsReadOnlyServer");
   const subject = project_id
@@ -646,6 +701,14 @@ export async function fsReadOnlyServer({
     async readFile(path: string, encoding?, lock?) {
       rejectReadOnlyLock(lock);
       return await (await fs(this.subject)).readFile(path, encoding);
+    },
+    async readFileRange(path: string, options: FileRangeOptions) {
+      const range = validateFileRange(options);
+      // read-only services share their own, smaller per-project budget
+      return await chunkLimiter.run(
+        { subject: this.subject, serviceClass: "read-only" },
+        async () => readFileRangeVia(await fs(this.subject), path, range),
+      );
     },
     async readdir(path: string, options?) {
       const files = await (await fs(this.subject)).readdir(path, options);
@@ -713,6 +776,7 @@ export async function fsServer({
   onMutation,
   jupyter,
   board,
+  chunkLimiter = sharedFileChunkLimiter,
 }: Options) {
   const resolvedClient = requireClient(client, "fsServer");
   if (jupyter == null) {
@@ -834,6 +898,50 @@ export async function fsServer({
         },
         async readFile(path: string, encoding?, lock?) {
           return await (await fs(this.subject)).readFile(path, encoding, lock);
+        },
+        async readFileRange(path: string, options: FileRangeOptions) {
+          const range = validateFileRange(options);
+          return await chunkLimiter.run(
+            {
+              subject: this.subject,
+              caller: this.caller?.file_mutation_authority,
+            },
+            async () => readFileRangeVia(await fs(this.subject), path, range),
+          );
+        },
+        async writeFileChunk(path: string, options: FileChunkWriteOptions) {
+          const chunk = validateFileChunkWrite(options);
+          const result = await chunkLimiter.run(
+            {
+              subject: this.subject,
+              caller: this.caller?.file_mutation_authority,
+            },
+            async () => {
+              const filesystem = await fs(this.subject);
+              if (typeof filesystem.writeFileChunk !== "function") {
+                throw notImplemented("writeFileChunk");
+              }
+              return await filesystem.writeFileChunk(path, chunk);
+            },
+          );
+          void reportMutation(this.subject, "writeFileChunk", path);
+          return result;
+        },
+        async sha256File(path: string) {
+          return await chunkLimiter.run(
+            {
+              subject: this.subject,
+              caller: this.caller?.file_mutation_authority,
+              timeoutMs: FILE_HASH_TIMEOUT_MS,
+            },
+            async () => {
+              const filesystem = await fs(this.subject);
+              if (typeof filesystem.sha256File !== "function") {
+                throw notImplemented("sha256File");
+              }
+              return await filesystem.sha256File(path);
+            },
+          );
         },
         async lockFile(path: string, lock?: number) {
           return await (await fs(this.subject)).lockFile(path, lock);
@@ -1076,10 +1184,25 @@ export async function fsServer({
 
 export type FilesystemClient = Omit<
   Filesystem,
-  "stat" | "lstat" | "jupyterImportIpynb" | "jupyterSaveIpynb"
+  | "stat"
+  | "lstat"
+  | "jupyterImportIpynb"
+  | "jupyterSaveIpynb"
+  | "readFileRange"
+  | "writeFileChunk"
+  | "sha256File"
 > &
   FileWriteReceipts &
-  Required<Pick<Filesystem, "jupyterImportIpynb" | "jupyterSaveIpynb">> & {
+  Required<
+    Pick<
+      Filesystem,
+      | "jupyterImportIpynb"
+      | "jupyterSaveIpynb"
+      | "readFileRange"
+      | "writeFileChunk"
+      | "sha256File"
+    >
+  > & {
     listing: (path: string) => Promise<Listing>;
     stat: (path: string) => Promise<Stats>;
     lstat: (path: string) => Promise<Stats>;

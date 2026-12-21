@@ -86,9 +86,10 @@ The cocalc.com site now redirects to cocalc.ai. If you used cocalc.com, see
 
 - For prices, limits, and what each membership includes, see
   [Pricing](/pricing).
-- Codex can use a membership's included AI allowance when the site and your
-  account provide one. Claude Code can use your personal Claude Pro or Max
-  subscription or your own Anthropic API key.
+- AI in CoCalc uses your own subscription or API key: Codex uses your ChatGPT
+  plan or OpenAI API key, and Claude Code uses your Claude Pro or Max
+  subscription or your own Anthropic API key. On sites whose memberships
+  include AI usage, Codex can also use that allowance.
 
 ## Find a page by task
 

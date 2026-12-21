@@ -119,4 +119,28 @@ describe("EducatorOffersCard", () => {
     await waitFor(() => expect(getEducatorOffers).toHaveBeenCalled());
     expect(container.textContent).toBe("");
   });
+
+  it("points to site-license memberships the account can claim instead", async () => {
+    getEducatorOffers.mockResolvedValue({
+      eligibility: {
+        eligible: true,
+        reason: "academic_domain",
+        email_address: "prof@example.edu",
+      },
+      tiers: [TIER],
+    });
+    const onShow = jest.fn();
+    render(
+      <EducatorOffersCard
+        siteLicenseOffers={{ institution: "Example University", onShow }}
+      />,
+    );
+    expect(
+      await screen.findByText(
+        "Your institution, Example University, provides CoCalc memberships.",
+      ),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "See options" }));
+    expect(onShow).toHaveBeenCalledTimes(1);
+  });
 });

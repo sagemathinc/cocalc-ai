@@ -7,7 +7,7 @@ import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import { Alert, Button, Col, Input, Row } from "antd";
 import { Set } from "immutable";
 import { isEqual } from "lodash";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { FormattedMessage, useIntl } from "react-intl";
 import {
   AppRedux,
@@ -31,6 +31,12 @@ import {
 } from "../membership-packages";
 import { getCoursePaymentOverview } from "../payment-api";
 import {
+  useIsActiveInFrame,
+  useRefreshOnReturn,
+} from "./use-refresh-on-return";
+import { useLatestRequest } from "./use-latest-request";
+import { PaymentRefreshButton } from "./payment-refresh-button";
+import {
   AssignmentsMap,
   IsGradingMap,
   NBgraderRunInfo,
@@ -42,6 +48,7 @@ import * as util from "../util";
 import { ManageSeats } from "./manage-seats";
 import { Student, StudentNameDescription } from "./students-panel-student";
 
+const PAYMENT_REFRESH_MIN_MS = 60 * 1000;
 interface StudentsPanelReactProps {
   frame_id?: string; // used for state caching
   actions: CourseActions;
@@ -146,13 +153,31 @@ export function StudentsPanel({
   const studentProjectIdsKey = studentProjectIds.join(",");
   const runQuotaVersion = useProjectRunQuotaPrefetch(studentProjectIds);
 
+  // Payment status also changes outside this course file: a student buys a
+  // membership, or gets a seat from a team package or a site license.  Check
+  // again when the instructor comes back to this tab.
+  const panelRef = useRef<HTMLDivElement>(null);
+  const panelIsActive = useIsActiveInFrame(panelRef);
+  const { noteRefreshed } = useRefreshOnReturn({
+    enabled: paymentEnabled,
+    refresh: () => refreshCoursePaymentOverview(),
+    minMs: PAYMENT_REFRESH_MIN_MS,
+    isActive: panelIsActive,
+    deps: [project_id, studentProjectIdsKey],
+  });
+  // fetches can overlap (mount, student changes, focus, the button)
+  const paymentRequests = useLatestRequest();
+
   async function refreshCoursePaymentOverview() {
+    noteRefreshed();
+    const request = paymentRequests.begin();
     try {
-      setCoursePaymentError("");
       const overview = await getCoursePaymentOverview({
         course_project_id: project_id,
         student_project_ids: studentProjectIds,
       });
+      if (!paymentRequests.isLatest(request)) return;
+      setCoursePaymentError("");
       setCoursePaymentOverview(overview);
       if (overview.package_errors.length > 0) {
         setCoursePaymentError(
@@ -160,6 +185,7 @@ export function StudentsPanel({
         );
       }
     } catch (err) {
+      if (!paymentRequests.isLatest(request)) return;
       setCoursePaymentError(`${err}`);
     }
   }
@@ -381,7 +407,12 @@ export function StudentsPanel({
           <Col md={paymentEnabled ? 6 : 8}>
             {render_sort_link("last_active", lastActive)}
           </Col>
-          {paymentEnabled && <Col md={4}>Paid seat</Col>}
+          {paymentEnabled && (
+            <Col md={4}>
+              Paid seat{" "}
+              <PaymentRefreshButton refresh={refreshCoursePaymentOverview} />
+            </Col>
+          )}
           <Col md={3}>{render_sort_link("hosting", projectStatus)}</Col>
           <Col md={paymentEnabled ? 2 : 3}>
             {num_deleted ? render_show_deleted(num_deleted) : undefined}
@@ -594,7 +625,7 @@ export function StudentsPanel({
   {
     const { students, num_omitted, num_deleted } = student_list;
     return (
-      <div className="smc-vfill" style={{ margin: "0" }}>
+      <div ref={panelRef} className="smc-vfill" style={{ margin: "0" }}>
         {render_header(num_omitted)}
         {render_student_info(students, num_deleted)}
         <ManageSeats

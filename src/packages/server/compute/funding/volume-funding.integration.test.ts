@@ -555,3 +555,78 @@ it("cannot stop a freshly renewed volume using a stale deadline snapshot", async
     requireCourseVolumeService({ ...old, owner_account_id: randomUUID() }),
   ).rejects.toThrow(/pending or stale/);
 });
+
+describe("site-funded usage is recorded only while a volume exists", () => {
+  // a site-funded volume never ready, whose funding was switched to the site
+  // 600 s ago (billing_updated_at then)
+  const siteVolume = async () => {
+    const owner = randomUUID();
+    const id = randomUUID();
+    await getPool().query("INSERT INTO accounts (account_id) VALUES ($1)", [
+      owner,
+    ]);
+    await getPool().query(
+      `INSERT INTO compute_volumes (id,name,owner_account_id,owning_bay_id,provider,region,zone,role,funding_mode,provider_disk_id,
+      size_gb,desired_size_gb,effective_size_gb,state,desired_state,attachment_state,attachment_generation,created_at,
+      billing_state,billing_updated_at,metadata)
+      VALUES ($1,'site-home',$2,$3,'gcp','us-central1','us-central1-a','home','site-funded','cocalc-vol-site',10,10,10,'failed','ready','detached',0,NOW(),
+      'transitioning', NOW() - interval '600 seconds',
+      '{"billing":{"funding_mode":"site-funded","rate":{"hourly_cost_usd":"0.36","pricing_snapshot":{"version":1,"components":[]}}}}')`,
+      [id, owner, getConfiguredBayId()],
+    );
+    return id;
+  };
+  const usage = async (id: string) =>
+    (
+      await getPool().query(
+        "SELECT quantity FROM compute_site_funded_usage WHERE resource_id=$1",
+        [id],
+      )
+    ).rows.map((r) => Number(r.quantity));
+
+  it("a volume never ready, deleted: no site usage at all", async () => {
+    const id = await siteVolume();
+    await getPool().query(
+      "UPDATE compute_volumes SET desired_state='deleted', metadata=jsonb_set(metadata,'{delete_requested_by}','\"human\"') WHERE id=$1",
+      [id],
+    );
+    await work(id, "delete_volume");
+    expect((await getComputeVolumeById(id))!.deleted_at).toBeTruthy();
+    expect(await usage(id)).toEqual([]);
+  });
+
+  it("a volume provisioned 600 s after its switch to site funding: nothing from before it was ready", async () => {
+    const id = await siteVolume();
+    await getPool().query(
+      "UPDATE compute_volumes SET state='requested' WHERE id=$1",
+      [id],
+    );
+    await work(id, "provision_volume");
+    expect((await getComputeVolumeById(id))!.ready_at).toBeTruthy();
+    for (const seconds of await usage(id)) expect(seconds).toBeLessThan(5);
+  });
+
+  it("a volume deleted 100 s ago: usage ends at the deletion, once, however often its delete work runs", async () => {
+    // ready 500 s ago, billed through 600 s ago, deleted 100 s ago: the site
+    // paid for 400 s (ready to deleted), not 500 s (ready to now)
+    const id = await siteVolume();
+    await getPool().query(
+      `UPDATE compute_volumes SET state='deleted', desired_state='deleted', billing_state='active',
+       ready_at=NOW() - interval '500 seconds', deleted_at=NOW() - interval '100 seconds',
+       metadata=jsonb_set(metadata,'{delete_requested_by}','"human"') WHERE id=$1`,
+      [id],
+    );
+    const deletedAt = (await getComputeVolumeById(id))!.deleted_at!;
+    for (let run = 0; run < 2; run++) {
+      await work(id, "delete_volume");
+      const row = (await getComputeVolumeById(id))!;
+      expect(row.billing_state).toBe("closed");
+      expect(new Date(row.billing_updated_at!).valueOf()).toBe(
+        new Date(deletedAt).valueOf(),
+      );
+      const recorded = await usage(id);
+      expect(recorded).toHaveLength(1);
+      expect(recorded[0]).toBeCloseTo(400, 0);
+    }
+  });
+});

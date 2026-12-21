@@ -36,6 +36,8 @@ import {
   ManagedEgressTopProjectsSummary,
 } from "@cocalc/frontend/purchases/managed-egress-history";
 import { capitalize, humanSize, round2 } from "@cocalc/util/misc";
+import { AI_BRING_YOUR_OWN_TIER_VALUE } from "@cocalc/util/membership-tier-presentation";
+import { useIncludedAiEnabled } from "@cocalc/frontend/misc/use-included-ai";
 import type {
   MembershipDetails,
   MembershipResolution,
@@ -174,6 +176,16 @@ function extractLimit(
     }
   }
   return undefined;
+}
+
+export function formatIncludedAiLimit(
+  limit: number | undefined,
+  includedAi: boolean,
+): string {
+  // when the site does not fund AI, no membership includes any
+  if (!includedAi) return AI_BRING_YOUR_OWN_TIER_VALUE;
+  if (limit == null) return "No limit";
+  return limit > 0 ? `${limit} units` : AI_BRING_YOUR_OWN_TIER_VALUE;
 }
 
 function formatFeatureTag(key: string, value: unknown): string | null {
@@ -807,6 +819,7 @@ export function MembershipStatusPanel({
   showHeader?: boolean;
 }): ReactElement | null {
   const account_id = useTypedRedux("account", "account_id");
+  const includedAi = useIncludedAiEnabled();
   const intl = useIntl();
   const projectLabel = intl.formatMessage(labels.project);
   const projectLabelLower = projectLabel.toLowerCase();
@@ -1085,10 +1098,10 @@ export function MembershipStatusPanel({
             <Text strong>AI limits</Text>
             <Descriptions size="small" column={1} style={{ marginTop: "6px" }}>
               <Descriptions.Item label="5-hour window">
-                {limit5h != null ? `${limit5h} units` : "No limit"}
+                {formatIncludedAiLimit(limit5h, includedAi)}
               </Descriptions.Item>
               <Descriptions.Item label="7-day window">
-                {limit7d != null ? `${limit7d} units` : "No limit"}
+                {formatIncludedAiLimit(limit7d, includedAi)}
               </Descriptions.Item>
             </Descriptions>
             <div style={{ marginTop: "8px" }}>

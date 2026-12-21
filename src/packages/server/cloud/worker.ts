@@ -206,6 +206,9 @@ export async function enqueueMissingRuntimeRefresh(opts: { limit?: number }) {
             AND COALESCE(metadata->'runtime'->>'public_ip', '') = ''
           )
         )
+        -- (Hyperstack project hosts are turned off: their refresh would only be
+        --  refused, again every scan)
+        AND COALESCE(metadata->'machine'->>'cloud', '') <> 'hyperstack'
         AND deleted IS NULL
       LIMIT $1
     `,

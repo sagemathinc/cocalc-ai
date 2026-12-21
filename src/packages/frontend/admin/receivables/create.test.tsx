@@ -10,6 +10,7 @@ import { ReceivableOrderCreate } from "./create";
 import {
   commercialOrderInitialValues,
   prepareCommercialOrder,
+  prepareCommercialRevision,
 } from "./order-form";
 
 const createOrder = jest.fn();
@@ -110,7 +111,11 @@ describe("commercial order creation", () => {
 
     const prepared = prepareCommercialOrder(values);
 
+    expect(values.currency).toBe("usd");
     expect(prepared.currency).toBe("usd");
+    expect(
+      prepareCommercialOrder({ ...values, currency: "gbp" }).currency,
+    ).toBe("gbp");
     expect(prepared.zendesk_ticket_ids).toEqual([20529, 20102]);
     expect(prepared.items).toEqual([
       expect.objectContaining({
@@ -136,6 +141,30 @@ describe("commercial order creation", () => {
         ]),
       }),
     );
+  });
+
+  it("confirms a currency change in a revision only when the currency changed", () => {
+    const values = commercialOrderInitialValues();
+    Object.assign(values, {
+      organization_name: "Example University",
+      agreed_subtotal: "3900.00",
+      agreed_total: "3900.00",
+      next_action: "Send invoice",
+      reason: "Correct the order",
+      currency: "gbp",
+    });
+    values.items[0].unit_amount = "3900.00";
+    values.items[0].subtotal = "3900.00";
+    values.contacts[0].name_snapshot = "Billing Contact";
+    values.contacts[0].email_snapshot = "billing@example.edu";
+
+    const unchanged = prepareCommercialRevision(values, { currency: "gbp" });
+    expect(unchanged.changes.currency).toBe("gbp");
+    expect(unchanged.currency_change_confirmed).toBeUndefined();
+
+    const changed = prepareCommercialRevision(values, { currency: "usd" });
+    expect(changed.changes.currency).toBe("gbp");
+    expect(changed.currency_change_confirmed).toBe(true);
   });
 
   it("previews and fresh-authenticates an explicit order submission", async () => {
@@ -211,6 +240,69 @@ describe("commercial order creation", () => {
     );
     expect(onCreated).toHaveBeenCalledWith(
       "11111111-1111-4111-8111-111111111111",
+    );
+  }, 15_000);
+
+  it("creates a GBP order when GBP is chosen as the currency", async () => {
+    render(<ReceivableOrderCreate onBack={jest.fn()} onCreated={jest.fn()} />);
+
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: "Currency" }));
+    fireEvent.click(await screen.findByText("GBP"));
+
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Organization name" }),
+      { target: { value: "Example UK University" } },
+    );
+    fireEvent.change(
+      await screen.findByRole("textbox", { name: "Agreed subtotal (GBP)" }),
+      { target: { value: "16666.00" } },
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Agreed total (GBP)" }),
+      { target: { value: "16666.00" } },
+    );
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: "Next action" }));
+    fireEvent.click(await screen.findByText("Send invoice"));
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Unit amount (GBP)" }),
+      { target: { value: "16666.00" } },
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "Subtotal (GBP)" }), {
+      target: { value: "16666.00" },
+    });
+    expect(
+      screen.queryByRole("textbox", { name: "Agreed total (USD)" }),
+    ).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), {
+      target: { value: "Billing Contact" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Email" }), {
+      target: { value: "billing@example.ac.uk" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Audit reason" }), {
+      target: { value: "Reviewed GBP offer and billing recipient" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Review new order" }));
+
+    let title: HTMLElement | null = null;
+    await waitFor(() => {
+      title = document.getElementById("receivables-create-review-title");
+      expect(title).toHaveFocus();
+    });
+    const dialog = title?.closest('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(within(dialog!).getAllByText("£16,666.00").length).toBeGreaterThan(
+      0,
+    );
+
+    fireEvent.click(
+      within(dialog!).getByRole("button", {
+        name: "Create order (fresh authentication required)",
+      }),
+    );
+    await waitFor(() => expect(createOrder).toHaveBeenCalledTimes(1));
+    expect(createOrder).toHaveBeenCalledWith(
+      expect.objectContaining({ currency: "gbp", agreed_total: "16666.00" }),
     );
   }, 15_000);
 

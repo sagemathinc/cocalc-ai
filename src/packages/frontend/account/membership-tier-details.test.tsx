@@ -79,4 +79,28 @@ describe("membership tier details", () => {
     expect(screen.getAllByText("No").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Yes").length).toBeGreaterThan(0);
   });
+
+  it("fails closed: without includedAi, no tier is shown as including AI", () => {
+    render(<MembershipTierDetails tier={member} />);
+    expect(
+      screen.getAllByText("None: bring your own subscription").length,
+    ).toBe(2);
+    expect(screen.queryByText("100 units")).toBeNull();
+  });
+
+  it("shows a tier's included AI when the site funds it", () => {
+    render(<MembershipTierDetails includedAi tier={member} />);
+    expect(screen.getByText("100 units")).toBeTruthy();
+    expect(screen.queryByText("None: bring your own subscription")).toBeNull();
+  });
+
+  it("compares without included AI unless the site funds it", () => {
+    const { unmount } = render(
+      <MembershipTierComparison tiers={[free, member]} />,
+    );
+    expect(screen.queryByText("100 units")).toBeNull();
+    unmount();
+    render(<MembershipTierComparison includedAi tiers={[free, member]} />);
+    expect(screen.getAllByText("100 units").length).toBeGreaterThan(0);
+  });
 });

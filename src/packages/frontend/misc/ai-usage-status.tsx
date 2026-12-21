@@ -2,7 +2,7 @@ import { Button, Popover, Space } from "antd";
 import { BaseType } from "antd/es/typography/Base";
 
 import { CSS } from "@cocalc/frontend/app-framework";
-import { A, HelpIcon, Paragraph, Text } from "@cocalc/frontend/components";
+import { HelpIcon, Paragraph, Text } from "@cocalc/frontend/components";
 import type {
   AIUsageStatus as AIUsageStatusResponse,
   AIUsageWindowStatus,
@@ -12,7 +12,10 @@ import { round2down, round2up } from "@cocalc/util/misc";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { useEffect, useState } from "react";
 import { lite } from "@cocalc/frontend/lite";
+import { openAccountSettings } from "@cocalc/frontend/account/settings-routing";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
+import { AI_BRING_YOUR_OWN_TEXT } from "@cocalc/util/ai/included-ai";
+import { useIncludedAiEnabled } from "./use-included-ai";
 import {
   UsageWindowMeters,
   type UsageWindowMeter,
@@ -94,18 +97,64 @@ export function calculateUsageEstimateRange(
 }
 
 export function AIUsageHelpContent() {
+  const includedAi = useIncludedAiEnabled();
   return (
     <>
+      {includedAi ? (
+        <Paragraph>
+          Your CoCalc membership determines the AI usage included with it, shown
+          here. Usage resets automatically with the displayed windows.
+        </Paragraph>
+      ) : null}
       <Paragraph>
-        Your CoCalc membership determines the site-provided AI allowance shown
-        here. Usage resets automatically with the displayed windows.
-      </Paragraph>
-      <Paragraph>
-        To use AI in CoCalc, sign up for a ChatGPT plan at{" "}
-        <A href="https://chatgpt.com/pricing">chatgpt.com/pricing</A>, then
-        connect it in <A href="/settings/account/ai">CoCalc AI settings</A>.
+        {includedAi
+          ? "You can also use your own subscription or API key"
+          : "AI in CoCalc uses your own subscription or API key"}
+        : a ChatGPT plan or OpenAI API key for Codex (connect it in{" "}
+        <Button
+          type="link"
+          size="small"
+          style={{ padding: 0, height: "auto" }}
+          onClick={() => openAccountSettings({ page: "ai" })}
+        >
+          AI settings
+        </Button>
+        ), and a Claude Pro or Max subscription for Claude Code (connect it with
+        &ldquo;Configure Claude Code&rdquo; when you set up a Claude Code
+        agent).
       </Paragraph>
     </>
+  );
+}
+
+// True if the account's membership includes any AI usage (a positive limit in
+// some window). Otherwise AI runs only on the user's own subscription or key.
+export function hasIncludedAIUsage(
+  status?: AIUsageStatusResponse | null,
+): boolean {
+  return !!status?.windows?.some((w) => (w.limit ?? 0) > 0);
+}
+
+export { AI_BRING_YOUR_OWN_TEXT };
+
+// No AI usage is included (the site does not fund AI, or the membership
+// includes none): AI runs on the user's own subscription or API key.
+function BringYourOwnAI({ variant }: { variant: "full" | "compact" }) {
+  if (variant === "compact") {
+    return <Text type="secondary">Your own subscription</Text>;
+  }
+  return (
+    <Text type="secondary">
+      {AI_BRING_YOUR_OWN_TEXT}{" "}
+      <Button
+        type="link"
+        size="small"
+        style={{ padding: 0, height: "auto" }}
+        onClick={() => openAccountSettings({ page: "ai" })}
+      >
+        Open AI settings
+      </Button>
+    </Text>
   );
 }
 
@@ -120,6 +169,8 @@ export function AIUsageStatus({
   compactWidth?: number;
   compactSingle?: boolean;
 }) {
+  // whether the site funds AI at all (site-funded Codex on)
+  const includedAi = useIncludedAiEnabled();
   const [status, setStatus] = useState<AIUsageStatusResponse | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [loading, setLoading] = useState(true);
@@ -152,11 +203,17 @@ export function AIUsageStatus({
 
   if (lite) return null;
 
+  if (!includedAi) return <BringYourOwnAI variant={variant} />;
+
   if (error) {
     return <Text type="secondary">AI usage unavailable.</Text>;
   }
   if (loading || !status) {
     return <Text type="secondary">Loading usage…</Text>;
+  }
+
+  if (!hasIncludedAIUsage(status)) {
+    return <BringYourOwnAI variant={variant} />;
   }
 
   const window5h = status.windows.find((w) => w.window === "5h");

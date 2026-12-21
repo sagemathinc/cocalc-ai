@@ -52,13 +52,24 @@ function dayKey(value: Date | string): string {
   return date.toISOString().slice(0, 10);
 }
 
+// Every chart and total on the revenue dashboard is in USD (memberships and
+// compute are USD purchases). Site-license rows carry their own currency and
+// are never converted, so only USD rows are merged into those figures; other
+// currencies are reported separately by siteLicenseNonUsdTotals.
+export function isUsdSiteLicenseRevenueRow(
+  row: SiteLicenseRevenueAnalyticsRow,
+): boolean {
+  // Rows from servers that predate per-currency rows are USD.
+  return (row.currency ?? "usd") === "usd";
+}
+
 function revenueByDay(
   rows: SiteLicenseRevenueAnalyticsRow[],
   measure: SiteLicenseRevenueMeasure,
 ): Map<string, number> {
   const values = new Map<string, number>();
   for (const row of rows) {
-    if (row.measure !== measure) continue;
+    if (row.measure !== measure || !isUsdSiteLicenseRevenueRow(row)) continue;
     const day = dayKey(row.day);
     values.set(day, (values.get(day) ?? 0) + Number(row.amount_cents || 0));
   }
@@ -300,9 +311,52 @@ export function siteLicenseAccountingTotals({
   };
   for (const row of rows) {
     const day = dayKey(row.day);
-    if (day >= start && day <= end) {
+    if (day >= start && day <= end && isUsdSiteLicenseRevenueRow(row)) {
       totals[row.measure] += Number(row.amount_cents || 0);
     }
   }
   return totals;
+}
+
+export interface SiteLicenseNonUsdTotal {
+  currency: string;
+  measure: SiteLicenseRevenueMeasure;
+  amount_cents: number;
+}
+
+/**
+ * Site-license amounts in currencies other than USD within [start, end],
+ * per currency and measure. These are excluded from every USD chart and total.
+ */
+export function siteLicenseNonUsdTotals({
+  rows,
+  start,
+  end,
+}: {
+  rows: SiteLicenseRevenueAnalyticsRow[];
+  start: string;
+  end: string;
+}): SiteLicenseNonUsdTotal[] {
+  const totals = new Map<string, SiteLicenseNonUsdTotal>();
+  for (const row of rows) {
+    if (isUsdSiteLicenseRevenueRow(row)) continue;
+    const day = dayKey(row.day);
+    if (day < start || day > end) continue;
+    const key = `${row.currency}\0${row.measure}`;
+    const total = totals.get(key) ?? {
+      currency: row.currency,
+      measure: row.measure,
+      amount_cents: 0,
+    };
+    total.amount_cents += Number(row.amount_cents || 0);
+    totals.set(key, total);
+  }
+  const order = SITE_LICENSE_REVENUE_MEASURES.map(({ measure }) => measure);
+  return [...totals.values()]
+    .filter(({ amount_cents }) => amount_cents !== 0)
+    .sort(
+      (a, b) =>
+        a.currency.localeCompare(b.currency) ||
+        order.indexOf(a.measure) - order.indexOf(b.measure),
+    );
 }

@@ -407,6 +407,21 @@ async function closeVmBilling(vm: ComputeVmRow) {
 
 async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
   if (hasCourseVolumeFunding(volume)) return await meterCourseVolume(volume);
+  // Billing is only for a volume that exists: ready (ready_at set) and not
+  // deleted. A deleted volume only has its billing closed. One never ready
+  // has no disk to bill for: a session already open for it (e.g. from a
+  // funding mode switch before it was created) is closed, and none is opened.
+  // Its billing opens on its first ready write.
+  if (!volume.ready_at) {
+    // (never ready, deleted or not: nothing was used, so no interval is
+    //  recorded either)
+    await closeDedicatedHostPurchaseSessionForAccount({
+      account_id: volume.owner_account_id,
+      host_id: volume.id,
+    });
+    return;
+  }
+  if (volume.deleted_at) return await closeVolumeBilling(volume);
   if (volume.funding_mode === "site-funded") {
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: volume.owner_account_id,
@@ -472,8 +487,20 @@ async function closeVolumeBilling(volume: ComputeVolumeRow) {
 async function recordSiteFundedVolumeInterval(
   volume: ComputeVolumeRow,
 ): Promise<Date> {
-  const endedAt = new Date();
-  const startedAt = volume.billing_updated_at ?? endedAt;
+  const now = new Date();
+  // Site usage is only for a volume that existed: from when it became ready
+  // (never before, e.g. from a funding switch before it was created) to its
+  // deletion. A volume never ready records nothing.
+  if (!volume.ready_at) return now;
+  const readyAt = new Date(volume.ready_at);
+  const endedAt =
+    volume.deleted_at && new Date(volume.deleted_at) < now
+      ? new Date(volume.deleted_at)
+      : now;
+  const from = volume.billing_updated_at ?? endedAt;
+  const startedAt = new Date(
+    Math.min(endedAt.valueOf(), Math.max(from.valueOf(), readyAt.valueOf())),
+  );
   const rate = volume.metadata?.billing?.rate;
   const seconds = Math.max(0, (endedAt.valueOf() - startedAt.valueOf()) / 1000);
   await recordSiteFundedUsage({
@@ -544,6 +571,8 @@ async function transitionVolumeFunding(
   volume: ComputeVolumeRow,
   targetValue: unknown,
 ): Promise<void> {
+  // (a deleted volume's funding isn't switched: its billing is closed)
+  if (volume.deleted_at) return;
   if (hasCourseVolumeFunding(volume))
     throw new Error(
       "Volume payer changes require separately approved funding terms",
@@ -2757,6 +2786,9 @@ async function resizeVolume(volume: ComputeVolumeRow) {
       volume.desired_size_gb,
     ),
     resized_at: new Date(),
+    // (a resize the provider confirmed means the disk exists: a volume marked
+    //  ready has ready_at, so its billing opens; an earlier value is kept)
+    ready_at: volume.ready_at ?? new Date(),
     error: null,
     metadata: {
       ...(volume.metadata ?? {}),

@@ -47,7 +47,13 @@ const ROLLOUT_DIAGNOSTIC_LINES = 25;
 const PROJECT_HOST_ROLLOUT_SETTLE_TIMEOUT_MS = 150_000;
 const PROJECT_HOST_ROLLOUT_POLL_MS = 5_000;
 const PROJECT_HOST_ROLLOUT_MIN_OBSERVATION_MS = 30_000;
-const HOST_UPGRADE_CONTROL_PREFLIGHT_TIMEOUT_MS = 8_000;
+// waitFor retries a ping until it answers or this budget runs out, so an
+// answering host passes at once. The budget covers a project-host that was
+// just restarted (for example by the previous step of the same rollout) and
+// whose host-control service is still coming up: 8s was not enough there,
+// and a rollout then failed with "host-control service unavailable" seconds
+// before the host would have answered.
+const HOST_UPGRADE_CONTROL_PREFLIGHT_TIMEOUT_MS = 90_000;
 const MANAGED_COMPONENT_ROLLOUT_RPC_TIMEOUT_MS = 30_000;
 // Creating a host-control client resolves routes and may wait on a connection
 // to a host that is restarting; it must not block a rollout indefinitely.
@@ -75,16 +81,18 @@ export type HostSoftwareRolloutProgressUpdate = {
   rollout_elapsed_ms?: number;
 };
 
-const RUNTIME_LOG_SOURCE_BY_COMPONENT: Partial<
+// A component's debug log, then its stdout/stderr file, which holds a crash
+// trace when the component exits before becoming healthy.
+const RUNTIME_LOG_SOURCES_BY_COMPONENT: Partial<
   Record<
     HostManagedComponentRolloutRequest["components"][number],
-    HostRuntimeLogSource
+    HostRuntimeLogSource[]
   >
 > = {
-  "project-host": "project-host",
-  "conat-router": "conat-router",
-  "conat-persist": "conat-persist",
-  "acp-worker": "acp-worker",
+  "project-host": ["project-host", "project-host-stdio"],
+  "conat-router": ["conat-router", "conat-router-stdio"],
+  "conat-persist": ["conat-persist", "conat-persist-stdio"],
+  "acp-worker": ["acp-worker"],
 };
 
 function uniqueRuntimeLogSourcesForComponents(
@@ -92,8 +100,9 @@ function uniqueRuntimeLogSourcesForComponents(
 ): HostRuntimeLogSource[] {
   const requested = new Set<HostRuntimeLogSource>(["supervision-events"]);
   for (const component of components) {
-    const source = RUNTIME_LOG_SOURCE_BY_COMPONENT[component];
-    if (source) requested.add(source);
+    for (const source of RUNTIME_LOG_SOURCES_BY_COMPONENT[component] ?? []) {
+      requested.add(source);
+    }
   }
   return [...requested];
 }
@@ -1033,6 +1042,19 @@ export async function upgradeHostSoftwareInternalHelper({
         rollout_phase_label: "Project-host control service reachable",
         rollout_phase_owner: "host-control preflight",
         rollout_elapsed_ms: Date.now() - preflightStarted,
+      });
+    }
+    if (directTargets.length > 0) {
+      // The host now downloads, checks and installs every direct target in
+      // one call. Report it as its own step, so a timeout here is not
+      // attributed to the preflight that just passed.
+      await onProgress?.({
+        rollout_phase: "artifact.host_upgrade_call",
+        rollout_phase_label: "Host downloading and installing artifacts",
+        rollout_phase_owner: "artifact installation",
+        rollout_deadline_at: new Date(
+          Date.now() + HOST_UPGRADE_RPC_TIMEOUT_MS,
+        ).toISOString(),
       });
     }
     response =

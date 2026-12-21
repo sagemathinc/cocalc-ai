@@ -23,6 +23,12 @@ jest.mock("@cocalc/server/accounts/security-state", () => ({
   isAccountBannedCached: (...args) => bannedMock(...args),
 }));
 jest.mock("./manage", () => ({ ensureApiKeysV2Schema: async () => {} }));
+const recordEndsMock = jest.fn();
+const flushMock = jest.fn();
+jest.mock("./monitoring-key-end", () => ({
+  recordHostMonitoringKeyEnds: (...args) => recordEndsMock(...args),
+  flushApiKeyDirectoryCleanups: (...args) => flushMock(...args),
+}));
 
 const describeDb =
   process.env.COCALC_TEST_USE_PGLITE === "1" ? describe : describe.skip;
@@ -66,6 +72,17 @@ describeDb("manual-key revocation action authority", () => {
     freshMock.mockReset().mockResolvedValue({});
     tombstoneMock.mockReset().mockResolvedValue(undefined);
     bannedMock.mockReset().mockReturnValue(false);
+    // (as the real helper: the monitoring keys among the deleted rows)
+    recordEndsMock
+      .mockReset()
+      .mockImplementation(async (_db, rows) =>
+        rows
+          .filter((row) =>
+            row.scope?.account?.includes("hosts:read-admin-view"),
+          )
+          .map((row) => row.key_id),
+      );
+    flushMock.mockReset().mockResolvedValue({ done: 1, failed: 0 });
     await pool.query("DELETE FROM api_keys");
     await pool.query("DELETE FROM agent_cocalc_connector_turns");
     await pool.query("DELETE FROM account_financial_handoffs");
@@ -313,6 +330,44 @@ describeDb("manual-key revocation action authority", () => {
       (await pool.query("SELECT * FROM api_keys WHERE key_id='target-key'"))
         .rows,
     ).toHaveLength(1);
+    expect(tombstoneMock).not.toHaveBeenCalled();
+  });
+
+  it("a host monitoring key's revocation records its end in the decision and leaves the directory to the queue", async () => {
+    await pool.query(
+      "UPDATE api_keys SET scope=$1::JSONB WHERE key_id='target-key'",
+      [
+        JSON.stringify({
+          version: 1,
+          account: ["hosts:read-admin-view"],
+          projects: [],
+        }),
+      ],
+    );
+    const reviewed = await requestApiKeyActionLocal(principal, input());
+    flushMock.mockRejectedValueOnce(new Error("database unavailable"));
+    expect(
+      (
+        await decideApiKeyActionLocal({
+          account_id,
+          session_hash: "human-session",
+          reviewed,
+          decision: "execute",
+        })
+      ).status,
+    ).toBe("executed");
+    expect(recordEndsMock).toHaveBeenCalledWith(
+      expect.anything(),
+      [expect.objectContaining({ key_id: "target-key" })],
+      {
+        account_id,
+        home_bay_id: "bay-0",
+        actor_account_id: account_id,
+        reason: "owner_approved_revocation",
+      },
+    );
+    expect(flushMock).toHaveBeenCalledWith(["target-key"]);
+    // (no second, direct directory call that could fail the decision)
     expect(tombstoneMock).not.toHaveBeenCalled();
   });
 

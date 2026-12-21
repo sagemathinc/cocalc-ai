@@ -97,18 +97,25 @@ function quote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-function providerUrl(output: string): string | undefined {
-  const match = output.match(/https:\/\/[^\s<>"']+(?=\s)/);
-  if (!match) return;
-  try {
-    const url = new URL(match[0]);
-    if (
-      url.protocol === "https:" &&
-      (url.hostname === "claude.com" || url.hostname === "platform.claude.com")
-    )
-      return url.toString();
-  } catch {
-    // Incomplete output is normal while the CLI is still writing.
+// Hosts Claude Code's setup-token sends the user to. Claude Code 2.1.331
+// moved the sign-in link from claude.com to claude.ai.
+const SIGN_IN_HOSTS = new Set([
+  "claude.ai",
+  "claude.com",
+  "platform.claude.com",
+]);
+
+/** The first complete Claude sign-in link in the CLI output, if any. */
+export function providerUrl(output: string): string | undefined {
+  // Check every link: the CLI may print others (docs, help) before it.
+  for (const match of output.matchAll(/https:\/\/[^\s<>"']+(?=\s)/g)) {
+    try {
+      const url = new URL(match[0]);
+      if (url.protocol === "https:" && SIGN_IN_HOSTS.has(url.hostname))
+        return url.toString();
+    } catch {
+      // Incomplete output is normal while the CLI is still writing.
+    }
   }
 }
 

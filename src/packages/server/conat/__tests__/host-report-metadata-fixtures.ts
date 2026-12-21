@@ -511,8 +511,8 @@ export const REVIEWED_METADATA_WRITE_TEMPLATES: readonly string[] = [
   "server/cloud/smoke-runner/project-host.ts#33898f3b5f0479da4ee0558c3a2eaf946dda8d4a1becae7f6f6c8492e180f8be",
   // READ (pinned because detection is over-inclusive): SELECT metadata FROM project_hosts WHERE id=$1 AND deleted IS NU
   "server/cloud/smoke-runner/self-host.ts#f0c3c8a22489bdb6ae7e2a98f20511369b299f3702f8ebc4834744fc1b883bd0",
-  // READ (pinned because detection is over-inclusive): SELECT id, metadata FROM project_hosts WHERE metadata->'runtime'
-  "server/cloud/worker.ts#2155dd0a7b24c3a3213cfdba6bcfeabc6df50e4859582a5c0d66cae85c1c99b5",
+  // READ (pinned because detection is over-inclusive): SELECT id, metadata FROM project_hosts WHERE metadata->'runtime' (the runtime refresh scan; Hyperstack project hosts left out)
+  "server/cloud/worker.ts#cce54502babab3c9986893e2c211ca654d222e4a69f9a467bff4c315303f2dac",
   // READ (pinned because detection is over-inclusive): SELECT id AS host_id, name, bay_id, region, status, last_seen, n
   "server/conat/api/admin-db.ts#3d2a5976a2b7f72af7d0e381b218d8bfc5e1d5ee4bce74ae9155c63628512563",
   // READ (pinned because detection is over-inclusive): SELECT status, deleted, metadata FROM project_hosts WHERE id=$1

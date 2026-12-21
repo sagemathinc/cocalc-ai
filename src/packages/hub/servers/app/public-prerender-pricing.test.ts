@@ -5,6 +5,7 @@
 
 import {
   getPublicPricingCustomerOperated,
+  PUBLIC_PRICING_BRING_YOUR_OWN_AI_ALERT,
   PUBLIC_PRICING_INCLUDED_AI_ALERT,
   PUBLIC_PRICING_NO_TIERS,
   PUBLIC_PRICING_ORGANIZATION_LICENSING,
@@ -70,12 +71,13 @@ function renderPricing(
   pricingTiers?: readonly PublicPricingTier[],
   cocalc_product = "launchpad",
   basePath = "/",
+  pricingIncludedAi = true,
 ): string {
   return renderPublicRoutePrerender(
     { section: "pricing" },
     basePath,
     { cocalc_product },
-    { pricingTiers },
+    { pricingTiers, pricingIncludedAi },
   );
 }
 
@@ -124,6 +126,18 @@ describe("pricing initial HTML from membership tier data", () => {
     expect(html).not.toContain("$13");
     expect(html).not.toContain("appear on this page when it loads");
     expect(html).toContain(`<p>${PUBLIC_PRICING_INCLUDED_AI_ALERT}</p>`);
+  });
+
+  it("with site-funded Codex OFF, says AI is bring-your-own, whatever the tiers", () => {
+    const html = renderPricing(TIERS, "launchpad", "/", false);
+    expect(html).not.toContain(PUBLIC_PRICING_INCLUDED_AI_ALERT);
+    expect(html).toContain(`<p>${PUBLIC_PRICING_BRING_YOUR_OWN_AI_ALERT}</p>`);
+  });
+
+  it("with site-funded Codex ON, does not say AI is bring-your-own only", () => {
+    expect(renderPricing(TIERS)).not.toContain(
+      PUBLIC_PRICING_BRING_YOUR_OWN_AI_ALERT,
+    );
   });
 
   it("shows the AI alert only when a listed tier includes AI usage", () => {
