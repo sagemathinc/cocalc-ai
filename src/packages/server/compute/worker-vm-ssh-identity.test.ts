@@ -25,6 +25,16 @@ jest.mock("./db", () => ({
     vmRow = { ...vmRow, ...patch };
     return vmRow;
   },
+  updateComputeVmIf: async (
+    _id: string,
+    applies: (vm: any) => boolean,
+    updates: (vm: any) => any,
+  ) => {
+    // (the conditional update, on the in-memory row)
+    if (!applies(vmRow)) return { vm: vmRow, applied: false };
+    vmRow = { ...vmRow, ...updates(vmRow) };
+    return { vm: vmRow, applied: true };
+  },
   updateComputeInstance: async () => undefined,
   appendComputeEvent: async () => undefined,
   enqueueComputeWork: async () => undefined,

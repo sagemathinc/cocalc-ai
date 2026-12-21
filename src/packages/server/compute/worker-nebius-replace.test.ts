@@ -190,6 +190,20 @@ describe("Nebius stale-instance replacement at start (#684)", () => {
   });
 
   it("replaces an instance whose policy cap is not the billed cap", async () => {
+    // a fake clock, so the second attempt is a second later
+    jest.useFakeTimers({
+      doNotFake: [
+        "nextTick",
+        "setImmediate",
+        "setTimeout",
+        "setInterval",
+        "clearTimeout",
+        "clearInterval",
+        "queueMicrotask",
+      ],
+    });
+    const t0 = Date.parse("2026-12-12T00:00:00Z");
+    jest.setSystemTime(t0);
     vmRow = nebiusVm();
     inspectProviderComputeVm.mockResolvedValue(
       observedStopped("1gpu-32vcpu-400gb"),
@@ -205,8 +219,13 @@ describe("Nebius stale-instance replacement at start (#684)", () => {
     const counted = vmRow.metadata.provision_failures;
     expect(counted).toMatchObject({ count: 1 });
     expect(counted.stop_requested).toBeUndefined();
-    await expect(startWork(vmRow)).rejects.toThrow(PROVISION_REACHED);
-    expect(vmRow.metadata.provision_failures).toEqual(counted);
+    jest.setSystemTime(t0 + 1000);
+    try {
+      await expect(startWork(vmRow)).rejects.toThrow(PROVISION_REACHED);
+      expect(vmRow.metadata.provision_failures).toEqual(counted);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("starts a matching instance in place", async () => {

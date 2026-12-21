@@ -37,6 +37,8 @@ let vmRow: any;
 // one ordered log of provider calls and the writes that follow a stop
 const log: string[] = [];
 const instanceUpdates: any[] = [];
+// the purchase calls that bill the VM: the state and the time billed from
+const billingCalls: { billing_state: string; started_at: Date }[] = [];
 const events: any[] = [];
 const alerts: any[] = [];
 let alertAttempts = 0;
@@ -44,13 +46,14 @@ let alertFailures = 0;
 const deletedProviderVms: string[] = [];
 const desiredStateWrites: string[] = [];
 // owner writes injected at a given point of the work
-let beforeNextConditionalUpdate: (() => void) | undefined;
+// (before the conditional update that records a failure)
+let beforeFailureIsRecorded: (() => void) | undefined;
 let onGiveUpInspect: (() => void) | undefined;
 let onGiveUpRecheck: (() => void) | undefined;
 let onProviderStop: (() => void) | undefined;
-// the next conditional VM update (or, with `writing`, the next one that would
-// write that metadata key) fails with this SQLSTATE
-let lockConflict: { code: string; writing?: string } | undefined;
+// the next conditional VM update that would change this metadata key fails
+// with this SQLSTATE
+let lockConflict: { code: string; writing: string } | undefined;
 
 const READINESS_ERROR = "SSH readiness timed out: connection refused";
 const STOP_ERROR = "provider stop unavailable";
@@ -100,15 +103,24 @@ jest.mock("./db", () => ({
     applies: (vm: any) => boolean,
     updates: (vm: any) => any,
   ) => {
-    const inject = beforeNextConditionalUpdate;
-    beforeNextConditionalUpdate = undefined;
-    inject?.();
+    const changes = (patch: any, key: string) =>
+      patch?.metadata !== undefined &&
+      JSON.stringify(patch.metadata[key]) !==
+        JSON.stringify(vmRow.metadata?.[key]);
+    // (applies and updates have no effects but their result: probing them
+    // first finds the write that records a failure)
+    if (
+      beforeFailureIsRecorded &&
+      applies(vmRow) &&
+      changes(updates(vmRow), "provision_failures")
+    ) {
+      const inject = beforeFailureIsRecorded;
+      beforeFailureIsRecorded = undefined;
+      inject();
+    }
     if (!applies(vmRow)) return { vm: vmRow, applied: false };
     const patch = updates(vmRow);
-    if (
-      lockConflict &&
-      (!lockConflict.writing || patch.metadata?.[lockConflict.writing] != null)
-    ) {
+    if (lockConflict && changes(patch, lockConflict.writing)) {
       const { code } = lockConflict;
       lockConflict = undefined;
       throw Object.assign(new Error(`lock conflict ${code}`), { code });
@@ -122,6 +134,12 @@ jest.mock("./db", () => ({
     if (patch.terminal_reason) log.push("instance:terminal");
   },
   appendComputeEvent: async (event: any) => {
+    if (
+      event.once &&
+      events.some((e) => e.idempotency_key === event.idempotency_key)
+    ) {
+      return;
+    }
     events.push(event);
   },
   enqueueComputeWork: async (work: any) => {
@@ -162,6 +180,10 @@ jest.mock("@cocalc/server/project-host/spend", () => ({
       throw err;
     }
     log.push(`billing:${opts.billing_state}`);
+    billingCalls.push({
+      billing_state: opts.billing_state,
+      started_at: opts.started_at,
+    });
   },
   closeDedicatedHostPurchaseSessionForAccount: async () => {
     log.push("billing:closed");
@@ -368,13 +390,14 @@ beforeEach(() => {
   readinessOk = false;
   stoppedBillingError = undefined;
   inspectError = undefined;
-  beforeNextConditionalUpdate = undefined;
+  beforeFailureIsRecorded = undefined;
   onGiveUpInspect = undefined;
   onGiveUpRecheck = undefined;
   onProviderStop = undefined;
   lockConflict = undefined;
   log.length = 0;
   instanceUpdates.length = 0;
+  billingCalls.length = 0;
   events.length = 0;
   alerts.length = 0;
   alertAttempts = 0;
@@ -656,7 +679,7 @@ describe("an owner's newer intent wins over the give-up", () => {
     await expect(work("provision", spaced(0))).rejects.toThrow();
     await expect(work("reconcile", spaced(1))).rejects.toThrow();
     desiredStateWrites.length = 0;
-    beforeNextConditionalUpdate = ownerRequest;
+    beforeFailureIsRecorded = ownerRequest;
     await expect(work("reconcile", spaced(2))).rejects.toThrow(
       "provider exploded",
     );
@@ -807,7 +830,7 @@ describe.each(["40P01", "40001"])(
       await expect(work("reconcile", spaced(1))).rejects.toThrow();
       const before = vmRow.metadata.provision_failures;
       // the last attempt's count (and stop request) conflicts
-      lockConflict = { code };
+      lockConflict = { code, writing: "provision_failures" };
       const failed = work("reconcile", spaced(2));
       await expect(failed).rejects.toBeInstanceOf(RetryableComputeWorkError);
       await expect(failed).rejects.toThrow(code);
@@ -1038,5 +1061,83 @@ describe("an owner's restart of a VM that was ready", () => {
     expect(vmRow.metadata.provision_failures).toBeUndefined();
     expect(providerStops()).toBe(0);
     expect(alerts).toHaveLength(1);
+  });
+});
+
+describe("a give-up's stop is billed from when the provider stopped", () => {
+  const HOUR = 3_600_000;
+  const stoppedBilling = () =>
+    billingCalls.filter((c) => c.billing_state === "stopped");
+
+  it.each(["gcp", "nebius"] as const)(
+    "%s: a stopped-billing call retried an hour later bills from the stop",
+    async (provider) => {
+      vmRow = vm(provider);
+      await expect(work("provision", spaced(0))).rejects.toThrow();
+      await expect(work("reconcile", spaced(1))).rejects.toThrow();
+      stoppedBillingError = new Error("purchases unavailable");
+      // the provider stops the instance at spaced(2)
+      await expect(work("reconcile", spaced(2))).rejects.toThrow(
+        "purchases unavailable",
+      );
+      expect(stoppedBilling()).toEqual([]);
+      await work("reconcile", spaced(2) + HOUR);
+      expect(stoppedBilling()).toEqual([
+        { billing_state: "stopped", started_at: new Date(spaced(2)) },
+      ]);
+      expect(vmRow).toMatchObject({
+        state: "stopped",
+        billing_state: "stopped",
+        stopped_at: new Date(spaced(2)),
+      });
+      expect(vmRow.metadata.provision_failures).toBeUndefined();
+    },
+  );
+
+  it("a restart's give-up bills from its own stop, not from an earlier stopped_at", async () => {
+    // stopped at T0 - 1 h, restarted at spaced(0), never ready
+    vmRow = vm("gcp", {
+      state: "stopped",
+      desired_state: "stopped",
+      ready_at: new Date(T0 - 2 * HOUR),
+      stopped_at: new Date(T0 - HOUR),
+      billing_state: "stopped",
+      stop_generation: 2,
+      metadata: { provider_generation_provisioning: false, runtime: {} },
+    });
+    instances = [
+      {
+        id: "box-instance",
+        name: "box-instance",
+        status: "stopped",
+        ip: "1.2.3.4",
+      },
+    ];
+    const { provision_failures: _reset, ...metadata } = vmRow.metadata;
+    vmRow = {
+      ...vmRow,
+      desired_state: "running",
+      state: "starting",
+      stop_generation: 3,
+      metadata: { ...metadata, start_awaiting_ready: true },
+    };
+    await expect(work("start", spaced(0), "start-1")).rejects.toThrow(
+      READINESS_ERROR,
+    );
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    await expect(work("reconcile", spaced(2))).rejects.toThrow();
+    stoppedBillingError = new Error("purchases unavailable");
+    await expect(work("reconcile", spaced(3))).rejects.toThrow(
+      "purchases unavailable",
+    );
+    await work("reconcile", spaced(3) + HOUR);
+    expect(stoppedBilling()).toEqual([
+      { billing_state: "stopped", started_at: new Date(spaced(3)) },
+    ]);
+    expect(vmRow).toMatchObject({
+      state: "stopped",
+      billing_state: "stopped",
+      stopped_at: new Date(spaced(3)),
+    });
   });
 });

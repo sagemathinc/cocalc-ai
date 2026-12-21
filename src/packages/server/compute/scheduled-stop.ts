@@ -10,7 +10,9 @@ export const DEFAULT_STOP_AFTER_MINUTES = 360;
 
 /** VM metadata key: a new start has not become ready yet. While it is set,
  * a failed bring-up counts toward the provision failure limit; the worker
- * clears it when the VM is ready. */
+ * clears it when the VM is ready. If the VM is stopped first, the mark
+ * stays, which is harmless: nothing counts failures of a VM that is not
+ * meant to run, and the next new start sets it anyway. */
 export const START_AWAITING_READY = "start_awaiting_ready";
 
 export function scheduledStopLockKey(id: string) {

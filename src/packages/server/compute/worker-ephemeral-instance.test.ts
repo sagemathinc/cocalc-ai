@@ -246,6 +246,20 @@ describe("no capacity at start", () => {
   });
 
   it("(control) other errors still fail the work", async () => {
+    // a fake clock, so the second attempt is a second later
+    jest.useFakeTimers({
+      doNotFake: [
+        "nextTick",
+        "setImmediate",
+        "setTimeout",
+        "setInterval",
+        "clearTimeout",
+        "clearInterval",
+        "queueMicrotask",
+      ],
+    });
+    const t0 = Date.parse("2026-12-12T00:00:00Z");
+    jest.setSystemTime(t0);
     vmRow = vm({ home_volume_id: null, state: "stopped" });
     observed = { status: "missing", instance: undefined };
     createError = new Error("provider exploded");
@@ -259,8 +273,13 @@ describe("no capacity at start", () => {
     });
     expect(counted.stop_requested).toBeUndefined();
     // a failure right after it (closer than a reconcile pass) is not counted
-    await expect(startWork()).rejects.toThrow("provider exploded");
-    expect(vmRow.metadata.provision_failures).toEqual(counted);
+    jest.setSystemTime(t0 + 1000);
+    try {
+      await expect(startWork()).rejects.toThrow("provider exploded");
+      expect(vmRow.metadata.provision_failures).toEqual(counted);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("suggests another machine only where a stopped VM can change to one", () => {
