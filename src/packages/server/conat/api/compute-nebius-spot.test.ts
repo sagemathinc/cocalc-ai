@@ -101,10 +101,13 @@ jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
   routeComputeOwnerMutation: async () => undefined,
   requireComputeOwnerFreshAuth: async () => undefined,
 }));
+let mockHyperstackEnabled = false;
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({
     project_hosts_nebius_surcharge_percent: 10,
     nebius_spot_headroom_percent: 20,
+    hyperstack_api_key: "synthetic-key",
+    compute_vm_hyperstack_enabled: mockHyperstackEnabled,
   }),
 }));
 jest.mock("@cocalc/database/pool", () => ({
@@ -177,8 +180,10 @@ jest.mock("@cocalc/server/compute/volume-db", () => ({
 
 import {
   createVm,
+  createVolume,
   resizeVolume,
   startVm,
+  stopVm,
   setVmMachineType,
   setVmPricingModel,
 } from "./compute";
@@ -605,5 +610,100 @@ describe("compute API provider change modes", () => {
       idempotency_key: "start-fresh",
     } as any);
     expect(mockSetProvisionFailures).toHaveBeenCalledWith(ownedVm.id, null);
+  });
+});
+
+describe("compute API with Hyperstack turned off (key set)", () => {
+  const OFF = "Hyperstack is turned off";
+  const hyperstackVm = () =>
+    stoppedVm({
+      provider: "hyperstack",
+      region: "CANADA-1",
+      machine_type: "n3-A100x1",
+      provider_spec: {},
+    });
+  beforeEach(() => {
+    mockHyperstackEnabled = false;
+    insertComputeVm.mockClear();
+    updateComputeVm.mockClear();
+  });
+  afterEach(() => {
+    mockHyperstackEnabled = false;
+  });
+
+  it("create VM: refused before any row", async () => {
+    await expect(
+      createVm(
+        createRequest({
+          provider: "hyperstack",
+          region: "CANADA-1",
+          machine_type: "n3-A100x1",
+          provider_spec: {},
+          pricing_model: "on_demand",
+        }),
+      ),
+    ).rejects.toThrow(OFF);
+    expect(insertComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("machine change: refused before any write", async () => {
+    ownedVm = hyperstackVm();
+    await expect(
+      setVmMachineType({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        machine_type: "n3-L40x1",
+        idempotency_key: "machine-1",
+      } as any),
+    ).rejects.toThrow(OFF);
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("start: refused before any write; stop still works", async () => {
+    ownedVm = hyperstackVm();
+    await expect(
+      startVm({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        idempotency_key: "start-1",
+      } as any),
+    ).rejects.toThrow(OFF);
+    expect(updateComputeVm).not.toHaveBeenCalled();
+    ownedVm = hyperstackVm({ state: "running", desired_state: "running" });
+    // (the stop isn't refused by the switch)
+    const stopped = await stopVm({
+      account_id: ACCOUNT,
+      id_or_name: ownedVm.id,
+      idempotency_key: "stop-1",
+    } as any).catch((e) => e);
+    expect(`${stopped}`).not.toContain(OFF);
+  });
+
+  it("create volume: refused before anything", async () => {
+    await expect(
+      createVolume({
+        account_id: ACCOUNT,
+        name: "home",
+        provider: "hyperstack",
+        region: "CANADA-1",
+        size_gb: 50,
+        funding_mode: "account-prepaid",
+        idempotency_key: "vol-1",
+      } as any),
+    ).rejects.toThrow(OFF);
+  });
+
+  it("(control) on: the create passes the switch (it stops later, at the catalog)", async () => {
+    mockHyperstackEnabled = true;
+    const err = await createVm(
+      createRequest({
+        provider: "hyperstack",
+        region: "CANADA-1",
+        machine_type: "n3-A100x1",
+        provider_spec: {},
+        pricing_model: "on_demand",
+      }),
+    ).catch((e) => e);
+    expect(`${err}`).not.toContain(OFF);
   });
 });

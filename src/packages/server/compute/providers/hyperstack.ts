@@ -39,6 +39,7 @@ import {
   managedVmSshKeysBootstrapScript,
   syncManagedVmSshKeys,
 } from "./shared-ssh";
+import { assertProviderSwitchedOn } from "./hyperstack-switch";
 import {
   ComputeCapacityError,
   type ManagedComputeProviderAdapter,
@@ -83,10 +84,13 @@ export function isHyperstackNoCapacityError(err: unknown): boolean {
 /** The managed VM cloud, plus a stock pre-check and capacity classification
  * at create, so the worker can leave the VM stopped with a clear error. */
 export class HyperstackComputeCloud extends HyperstackManagedVmCloud {
+  // Every entry point that creates, starts or attaches a paid resource
+  // refuses first while Hyperstack is turned off (stop and delete don't).
   async createHost(
     spec: HostSpec,
     creds: HyperstackManagedVmCreds,
   ): Promise<HostRuntime> {
+    await assertProviderSwitchedOn("hyperstack");
     const flavor = `${spec.metadata?.machine_type ?? ""}`;
     const machines = await loadHyperstackMachines().catch(() => undefined);
     const machine = machines?.find(
@@ -103,6 +107,30 @@ export class HyperstackComputeCloud extends HyperstackManagedVmCloud {
       }
       throw err;
     }
+  }
+
+  async startHost(
+    runtime: HostRuntime,
+    creds: HyperstackManagedVmCreds,
+  ): Promise<void> {
+    await assertProviderSwitchedOn("hyperstack");
+    return await super.startHost(runtime, creds);
+  }
+
+  async createVolume(
+    opts: Parameters<HyperstackManagedVmCloud["createVolume"]>[0],
+    creds: HyperstackManagedVmCreds,
+  ) {
+    await assertProviderSwitchedOn("hyperstack");
+    return await super.createVolume(opts, creds);
+  }
+
+  async attachVolume(
+    opts: Parameters<HyperstackManagedVmCloud["attachVolume"]>[0],
+    creds: HyperstackManagedVmCreds,
+  ) {
+    await assertProviderSwitchedOn("hyperstack");
+    return await super.attachVolume(opts, creds);
   }
 }
 

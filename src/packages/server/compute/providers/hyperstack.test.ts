@@ -6,6 +6,11 @@
 let mockCreateError: Error | undefined;
 const mockAttach = jest.fn();
 const mockCreate = jest.fn();
+const mockStart = jest.fn();
+const mockCreateVolume = jest.fn();
+const mockStop = jest.fn();
+const mockDeleteVolume = jest.fn();
+let mockEnabled = true;
 let mockVolumes: any[] = [];
 let mockMachines: any[] | undefined;
 
@@ -20,6 +25,27 @@ jest.mock("@cocalc/cloud", () => {
     async attachVolume(opts: any) {
       return mockAttach(opts);
     }
+    async startHost(runtime: any) {
+      mockStart(runtime);
+    }
+    async createVolume(opts: any) {
+      mockCreateVolume(opts);
+      return {
+        id: 9,
+        name: opts.name,
+        size: opts.size_gb,
+        status: "available",
+      };
+    }
+    async stopHost(runtime: any) {
+      mockStop(runtime);
+    }
+    async deleteHost(runtime: any) {
+      mockStop(runtime);
+    }
+    async deleteVolume(id: any) {
+      mockDeleteVolume(id);
+    }
   }
   return { ...actual, HyperstackManagedVmCloud };
 });
@@ -31,7 +57,10 @@ jest.mock("@cocalc/cloud/hyperstack/client", () => ({
 jest.mock("./hyperstack-catalog", () => ({
   ...jest.requireActual("./hyperstack-catalog"),
   loadHyperstackMachines: async () => mockMachines,
-  getHyperstackComputeSettings: async () => ({ apiKey: "k", enabled: true }),
+  getHyperstackComputeSettings: async () => ({
+    apiKey: "k",
+    enabled: mockEnabled,
+  }),
 }));
 
 import {
@@ -58,6 +87,10 @@ const spec = {
 } as any;
 
 beforeEach(() => {
+  mockEnabled = true;
+  for (const m of [mockStart, mockCreateVolume, mockStop, mockDeleteVolume]) {
+    m.mockReset();
+  }
   mockCreateError = undefined;
   mockCreate.mockReset();
   mockAttach.mockReset();
@@ -312,5 +345,58 @@ describe("absence needs two complete reads that agree", () => {
       cloud.deleteVolume = original;
     }
     expect(deleted).toEqual([7]);
+  });
+});
+
+describe("Hyperstack turned off (the adapter's backstop)", () => {
+  const runtime = { provider: "hyperstack", instance_id: "1" } as any;
+  const volume = {
+    provider_disk_id: "cocalc-vol-x",
+    region: "CANADA-1",
+  } as any;
+  const vm = { provider_instance_id: "1" } as any;
+
+  it("create (incl. adoption), start, volume create and attach refuse before any provider call", async () => {
+    mockEnabled = false;
+    await expect(adapter.cloud.createHost(spec, creds)).rejects.toThrow(
+      "Hyperstack is turned off",
+    );
+    expect(mockCreate).not.toHaveBeenCalled();
+    await expect(adapter.cloud.startHost(runtime, creds)).rejects.toThrow(
+      "Hyperstack is turned off",
+    );
+    expect(mockStart).not.toHaveBeenCalled();
+    await expect(
+      adapter.volumes.ensure(volume, { name: "v", size_gb: 10 } as any, creds),
+    ).rejects.toThrow("Hyperstack is turned off");
+    expect(mockCreateVolume).not.toHaveBeenCalled();
+    mockVolumes = [{ id: 5, name: "cocalc-vol-x", size: 10 }];
+    await expect(
+      adapter.volumes.attachToRunningVm(vm, volume, creds),
+    ).rejects.toThrow("Hyperstack is turned off");
+    expect(mockAttach).not.toHaveBeenCalled();
+  });
+
+  it("stop and delete still work while it is off", async () => {
+    mockEnabled = false;
+    await adapter.deleteInstanceOnly(runtime, creds);
+    await adapter.deleteVm(runtime, creds);
+    expect(mockStop).toHaveBeenCalledTimes(2);
+    mockVolumes = [{ id: 5, name: "cocalc-vol-x", size: 10 }];
+    await adapter.volumes.delete(volume, creds);
+    expect(mockDeleteVolume).toHaveBeenCalledWith(5);
+  });
+
+  it("(control) on: each entry point reaches the provider", async () => {
+    await adapter.cloud.createHost(spec, creds);
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    await adapter.cloud.startHost(runtime, creds);
+    expect(mockStart).toHaveBeenCalledTimes(1);
+    await adapter.volumes.ensure(
+      volume,
+      { name: "v", size_gb: 10 } as any,
+      creds,
+    );
+    expect(mockCreateVolume).toHaveBeenCalledTimes(1);
   });
 });

@@ -165,6 +165,7 @@ import {
   hyperstackHostCatalog,
   loadHyperstackMachines,
 } from "@cocalc/server/compute/providers/hyperstack-catalog";
+import { assertProviderSwitchedOn } from "@cocalc/server/compute/providers/hyperstack-switch";
 
 import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
@@ -835,6 +836,8 @@ const COMPUTE_MACHINE_CATALOGS: Record<
 async function getComputeMachine(
   opts: ComputeMachineRequest & { provider: ManagedComputeProviderId },
 ): Promise<ComputeMachine> {
+  // (new VMs, machine changes and moves all resolve their machine here)
+  await assertProviderSwitchedOn(opts.provider);
   return await COMPUTE_MACHINE_CATALOGS[opts.provider].resolveMachine(opts);
 }
 
@@ -1045,6 +1048,8 @@ export async function createVm(
   const { accountId, actorKind } = resolveComputeActor(opts, opts.project_id);
   const placed = await routeVmToHomeVolume(opts);
   if (placed !== undefined) return placed;
+  // nothing new on a provider turned off (checked before any other answer)
+  await assertProviderSwitchedOn(opts.provider);
   const fundingSource = normalizeVmFundingSource(opts.funding_source);
   if (fundingSource) {
     await requireSponsoredVmAdmission();
@@ -1566,6 +1571,7 @@ export async function createVolume(
       `provider must be ${MANAGED_COMPUTE_PROVIDER_IDS.join(" or ")}`,
     );
   }
+  await assertProviderSwitchedOn(provider);
   const capabilities = getManagedComputeProviderCapabilities(provider);
   const fundingMode = fundingSource
     ? normalizeFundingMode(opts.funding_mode ?? "account-prepaid")
@@ -2781,6 +2787,8 @@ async function requestState(opts: {
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (opts.desired_state === "running") {
+    // a start creates a paid instance on a provider turned off
+    await assertProviderSwitchedOn(vm.provider);
     // a VM created earlier may still be Nebius Spot
     assertNebiusSpotOffered(vm.provider, vm.desired_pricing_model);
     if (hasCourseVmFunding(vm)) {

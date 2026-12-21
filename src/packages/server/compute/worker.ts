@@ -107,6 +107,21 @@ import { isComputeVmV2, isComputeVolumeV2 } from "./contract";
 import { getComputeProviderAdapter } from "./providers";
 import { isComputeCapacityError } from "./providers/types";
 import {
+  HYPERSTACK_TURNED_OFF,
+  assertProviderSwitchedOn,
+  isProviderTurnedOffError,
+} from "./providers/hyperstack-switch";
+
+async function providerSwitchedOn(provider: string): Promise<boolean> {
+  try {
+    await assertProviderSwitchedOn(provider);
+    return true;
+  } catch (err) {
+    if (isProviderTurnedOffError(err)) return false;
+    throw err;
+  }
+}
+import {
   assertStoppedVmChangeSupported,
   INCOMPLETE_STOP_ERROR,
   INCOMPLETE_STOP_RETRY_LIMIT,
@@ -2432,6 +2447,14 @@ async function provisionOnce(
   // This timestamp is the user-visible beginning of provider provisioning,
   // not the later point when the provider creation call returns.
   await insertComputeInstance(provisioning);
+  // queued work for a provider turned off meanwhile creates nothing
+  if (!(await providerSwitchedOn(provisioning.provider))) {
+    return await stopWithError(
+      provisioning,
+      HYPERSTACK_TURNED_OFF,
+      "provider_turned_off",
+    );
+  }
   let volume: ComputeVolumeRow | undefined;
   if (provisioning.home_volume_id) {
     volume = await getComputeVolumeById(provisioning.home_volume_id);
@@ -2473,6 +2496,13 @@ async function provisionOnce(
     }
     if (isComputeCapacityError(err)) {
       return await stopForNoCapacity(provisioning, err);
+    }
+    if (isProviderTurnedOffError(err)) {
+      return await stopWithError(
+        provisioning,
+        HYPERSTACK_TURNED_OFF,
+        "provider_turned_off",
+      );
     }
     throw err;
   }
@@ -2625,6 +2655,14 @@ async function start(vm: ComputeVmRow) {
     });
     return await provision(vm);
   }
+  // starting a stopped instance is new spend: not on a provider turned off
+  if (!(await providerSwitchedOn(vm.provider))) {
+    return await stopWithError(
+      vm,
+      HYPERSTACK_TURNED_OFF,
+      "provider_turned_off",
+    );
+  }
   await observeVmPhase(vm, "provider_set_machine_type", async () =>
     setProviderComputeMachineType(vm),
   );
@@ -2669,6 +2707,13 @@ async function start(vm: ComputeVmRow) {
     if (current?.desired_state === "deleted") return await remove(current);
     if (shouldRecoverSpotCapacityFailure(vm, err)) {
       return await recoverFromSpotCapacityFailure(vm, err);
+    }
+    if (isProviderTurnedOffError(err)) {
+      return await stopWithError(
+        vm,
+        HYPERSTACK_TURNED_OFF,
+        "provider_turned_off",
+      );
     }
     throw err;
   }
@@ -2982,6 +3027,14 @@ async function provisionVolume(volume: ComputeVolumeRow) {
     throw new Error(
       `refusing to recreate previously ready compute volume '${volume.name}'`,
     );
+  }
+  // a volume queued before its provider was turned off is never created
+  if (!(await providerSwitchedOn(volume.provider))) {
+    await updateComputeVolume(volume.id, {
+      state: "failed",
+      error: HYPERSTACK_TURNED_OFF,
+    });
+    return;
   }
   const provisioning = (await updateComputeVolume(volume.id, {
     state: "provisioning",
