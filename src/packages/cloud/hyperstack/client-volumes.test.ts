@@ -114,3 +114,8 @@ it("without a count, a page that repeats earlier entries throws", async () => {
   mockPages = [page([1, 2]), page([1, 2]), page([])];
   await expect(getVolumes(false)).rejects.toThrow("repeats");
 });
+
+it("with a count, a page that repeats earlier entries throws too (no endless reads)", async () => {
+  mockPages = [page([1], 2), page([1], 2), page([1], 2)];
+  await expect(getVolumes(false)).rejects.toThrow("repeats");
+});
