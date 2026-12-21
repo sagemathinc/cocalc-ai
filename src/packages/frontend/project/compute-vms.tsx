@@ -2381,10 +2381,17 @@ export function VolumeEnlargeButton({
     </Button>
   );
   if (!reason) return button;
-  // a disabled button gets no pointer events: the wrapper shows the reason
+  // a disabled button gets neither pointer events nor focus: the wrapper
+  // shows the reason, on hover and when focused from the keyboard
   return (
-    <Tooltip title={reason}>
-      <span style={{ display: "inline-block" }}>{button}</span>
+    <Tooltip title={reason} trigger={["hover", "focus"]}>
+      <span
+        tabIndex={0}
+        data-testid={`enlarge-reason-${volume.id}`}
+        style={{ display: "inline-block" }}
+      >
+        {button}
+      </span>
     </Tooltip>
   );
 }
