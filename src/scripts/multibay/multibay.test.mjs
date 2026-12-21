@@ -6507,20 +6507,18 @@ describe("cloud /home volumes on a bay other than the owner's home", () => {
       { timeoutMs: 120_000 },
     );
     assert.ok(sent >= 1);
-    const targets = (bay) =>
-      runInBay(
-        cluster,
-        bay,
-        `const getPool = require("@cocalc/database/pool").default;
-         const { rows } = await getPool().query(
-           \`SELECT COUNT(*)::int AS n FROM notification_targets
-             WHERE target_account_id=$1\`,
-           [${JSON.stringify(gus.account_id)}]);
-         return rows[0].n;`,
+    // the owner sees it (delivered to the owner's home bay)
+    const reminders = async () =>
+      (await gus.client.call("notifications.list", { limit: 50 })).filter(
+        (row) =>
+          row.summary?.notice_type === "billing_compute_resource_lifecycle" &&
+          row.summary?.resource_id === id,
       );
-    assert.equal(await targets(SEED), 1);
-    assert.equal(await targets(ATTACHED), 0);
-    // marked sent on the owning bay: not sent again
+    await eventually(async () => (await reminders()).length === 1, {
+      timeoutMs: 60_000,
+      what: "the kept reminder to reach the owner",
+    });
+    // marked sent on the owning bay: a second pass sends nothing
     const again = await runInBay(
       cluster,
       ATTACHED,
@@ -6536,7 +6534,8 @@ describe("cloud /home volumes on a bay other than the owner's home", () => {
       { timeoutMs: 120_000 },
     );
     assert.equal(again, true);
-    assert.equal(await targets(SEED), 1);
+    await sleep(3_000);
+    assert.equal((await reminders()).length, 1);
   });
 
   it("refuses an unknown volume", async () => {
