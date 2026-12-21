@@ -1038,11 +1038,15 @@ function extractR2ObjectListEntries(xml: string): R2ObjectListEntry[] {
   return entries;
 }
 
-/** One page of a listing, checked to be complete and well formed: a whole
- * ListBucketResult with an explicit IsTruncated, every Contents entry closed
- * and with a key inside the prefix and an integer size, and KeyCount (when
- * given) equal to the entries read. Throws otherwise: a page cut short or
- * garbled must never read as fewer or smaller objects. */
+/** One page of a listing, checked to be complete and well formed, by a
+ * strict reading of its structure: one ListBucketResult holding only simple
+ * fields (each at most once; IsTruncated exactly once, true or false;
+ * KeyCount, when given, equal to the entries) and Contents entries (each
+ * holding only simple fields, each at most once, Key and Size exactly once,
+ * and optionally an Owner of simple fields; a key inside the prefix, not
+ * repeated on the page, and an integer size). Anything else throws: a page
+ * cut short, garbled or padded must never read as fewer, smaller or more
+ * objects than it lists. */
 export function parseR2ListPageStrict(
   xml: string,
   prefix?: string,
@@ -1054,19 +1058,103 @@ export function parseR2ListPageStrict(
   const bad = (why: string): never => {
     throw new Error(`R2 object list: an incomplete or malformed page (${why})`);
   };
-  const body = xml.trim();
-  if (!/^(<\?xml[^>]*\?>\s*)?<ListBucketResult[\s>]/.test(body)) {
+  const body = xml.trim().replace(/^<\?xml[^>]*\?>\s*/, "");
+  // tokens: tags (name, closing, self-closing) and text
+  type Token =
+    | { tag: string; close: boolean; empty: boolean }
+    | { text: string };
+  const tokens: Token[] = [];
+  const re = /<(\/?)([A-Za-z][A-Za-z0-9]*)(?:\s[^<>]*?)?(\/?)>|([^<]+)|(<)/gy;
+  let m: RegExpExecArray | null;
+  while (re.lastIndex < body.length && (m = re.exec(body))) {
+    if (m[5]) bad("a stray <");
+    if (m[4] != null) tokens.push({ text: m[4] });
+    else tokens.push({ tag: m[2], close: m[1] === "/", empty: m[3] === "/" });
+  }
+  let pos = 0;
+  const next = () => tokens[pos++];
+  const isTag = (t: Token | undefined): t is Extract<Token, { tag: string }> =>
+    t != null && "tag" in t;
+  const blank = (t: Token | undefined) =>
+    t != null && "text" in t && !t.text.trim();
+  const skipBlank = () => {
+    while (blank(tokens[pos])) pos++;
+  };
+  /** a simple field, its opening tag already read: its text */
+  const simple = (name: string, open: { empty: boolean }): string => {
+    if (open.empty) return "";
+    let text = "";
+    const t = tokens[pos];
+    if (t != null && "text" in t) {
+      text = t.text;
+      pos++;
+    }
+    const c = next();
+    if (!isTag(c) || !c.close || c.tag !== name) bad(`${name} not closed`);
+    return decodeXmlEntity(text);
+  };
+  skipBlank();
+  const root = next();
+  if (
+    !isTag(root) ||
+    root.close ||
+    root.empty ||
+    root.tag !== "ListBucketResult"
+  ) {
     bad("no ListBucketResult");
   }
-  if (!body.endsWith("</ListBucketResult>")) bad("not closed");
-  const truncated = extractXmlTag(body, "IsTruncated");
-  if (truncated !== "true" && truncated !== "false") bad("IsTruncated");
-  const opened = body.split("<Contents>").length - 1;
-  const closed = body.split("</Contents>").length - 1;
+  const top = new Map<string, string>();
   const entries: R2ObjectListEntry[] = [];
-  for (const match of body.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
-    const scope = match[1] ?? "";
-    const rawKey = extractXmlTag(scope, "Key");
+  const keys = new Set<string>();
+  for (;;) {
+    skipBlank();
+    const t = next();
+    if (!isTag(t)) bad("not closed");
+    const tag = t as Extract<Token, { tag: string }>;
+    if (tag.close) {
+      if (tag.tag !== "ListBucketResult") bad(`a stray </${tag.tag}>`);
+      break;
+    }
+    if (tag.tag !== "Contents") {
+      if (tag.tag === "ListBucketResult" || tag.tag === "CommonPrefixes") {
+        bad(`an unexpected ${tag.tag}`);
+      }
+      if (top.has(tag.tag)) bad(`${tag.tag} more than once`);
+      top.set(tag.tag, simple(tag.tag, tag));
+      continue;
+    }
+    if (tag.empty) bad("an empty Contents");
+    const fields = new Map<string, string>();
+    for (;;) {
+      skipBlank();
+      const f = next();
+      if (!isTag(f)) bad("an unclosed entry");
+      const field = f as Extract<Token, { tag: string }>;
+      if (field.close) {
+        if (field.tag !== "Contents") bad(`a stray </${field.tag}>`);
+        break;
+      }
+      if (fields.has(field.tag)) bad(`${field.tag} more than once in an entry`);
+      if (field.tag === "Owner" && !field.empty) {
+        // (simple fields only)
+        for (;;) {
+          skipBlank();
+          const o = next();
+          if (!isTag(o)) bad("an unclosed Owner");
+          const of = o as Extract<Token, { tag: string }>;
+          if (of.close) {
+            if (of.tag !== "Owner") bad(`a stray </${of.tag}>`);
+            break;
+          }
+          simple(of.tag, of);
+        }
+        fields.set("Owner", "");
+        continue;
+      }
+      if (field.tag === "Contents") bad("an unclosed entry");
+      fields.set(field.tag, simple(field.tag, field));
+    }
+    const rawKey = fields.get("Key");
     if (!rawKey) bad("an entry without a key");
     let key = "";
     try {
@@ -1075,7 +1163,9 @@ export function parseR2ListPageStrict(
       bad("a key that doesn't decode");
     }
     if (prefix && !key.startsWith(prefix)) bad("a key outside the prefix");
-    const rawSize = extractXmlTag(scope, "Size");
+    if (keys.has(key)) bad("a key listed twice");
+    keys.add(key);
+    const rawSize = fields.get("Size");
     const size = Number(rawSize);
     if (
       rawSize == null ||
@@ -1087,21 +1177,24 @@ export function parseR2ListPageStrict(
     entries.push({
       key,
       size,
-      lastModified: extractXmlTag(scope, "LastModified") ?? undefined,
-      etag: extractXmlTag(scope, "ETag") ?? undefined,
-      storageClass: extractXmlTag(scope, "StorageClass") ?? undefined,
+      lastModified: fields.get("LastModified"),
+      etag: fields.get("ETag"),
+      storageClass: fields.get("StorageClass"),
     });
   }
-  if (opened !== closed || opened !== entries.length) bad("unbalanced entries");
-  const keyCount = extractXmlTag(
-    body.replace(/<Contents>[\s\S]*?<\/Contents>/g, ""),
-    "KeyCount",
-  );
-  if (keyCount != null && Number(keyCount) !== entries.length) {
+  skipBlank();
+  if (pos !== tokens.length) bad("not closed");
+  const truncated = top.get("IsTruncated");
+  if (truncated !== "true" && truncated !== "false") bad("IsTruncated");
+  const keyCount = top.get("KeyCount");
+  if (
+    keyCount != null &&
+    (!/^\d+$/.test(keyCount) || Number(keyCount) !== entries.length)
+  ) {
     bad("KeyCount doesn't match");
   }
   const isTruncated = truncated === "true";
-  const nextToken = extractXmlTag(body, "NextContinuationToken") ?? undefined;
+  const nextToken = top.get("NextContinuationToken") || undefined;
   if (isTruncated && !nextToken) bad("truncated without a continuation token");
   return { entries, isTruncated, nextToken };
 }
@@ -1125,6 +1218,7 @@ export async function scanR2Objects({
   let objectCount = 0;
   let totalSize = 0;
   let continuationToken: string | undefined;
+  const seen = strict ? new Set<string>() : undefined;
   while (true) {
     throwIfAborted(signal);
     const response = await sendR2Request({
@@ -1155,6 +1249,17 @@ export async function scanR2Objects({
           nextToken: extractXmlTag(xml, "NextContinuationToken") ?? undefined,
         };
     const { entries } = page;
+    if (seen) {
+      // (a key on two pages would be counted twice)
+      for (const { key } of entries) {
+        if (seen.has(key)) {
+          throw new Error(
+            "R2 object list: an incomplete or malformed page (a key listed twice)",
+          );
+        }
+        seen.add(key);
+      }
+    }
     objectCount += entries.length;
     totalSize += entries.reduce((sum, entry) => sum + entry.size, 0);
     await onPage(entries);

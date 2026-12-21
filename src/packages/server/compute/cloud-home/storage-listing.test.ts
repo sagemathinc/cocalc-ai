@@ -172,6 +172,14 @@ const malformed: Array<[string, string[]]> = [
     ],
   ],
   [
+    "a key repeated on the next page",
+    [
+      page(VOLS, [entry(`${VOLS}a`, 100)], "tok1"),
+      page(VOLS, [entry(`${VOLS}a`, 100)]),
+      page(LOCK, []),
+    ],
+  ],
+  [
     "a bad second prefix",
     [
       page(VOLS, [entry(`${VOLS}a`, 100)]),

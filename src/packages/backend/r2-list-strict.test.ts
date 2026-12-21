@@ -33,6 +33,12 @@ it("a well-formed page", () => {
 it("something before the listing", () => {
   expect(() =>
     parseR2ListPageStrict(`garbage${page([entry("p/a", 3)])}`, "p/"),
+  ).toThrow(/incomplete or malformed/);
+  expect(() =>
+    parseR2ListPageStrict(
+      `<Other/>${page([entry("p/a", 3)]).replace(/^<\?xml[^>]*\?>/, "")}`,
+      "p/",
+    ),
   ).toThrow(/no ListBucketResult/);
 });
 
@@ -63,4 +69,133 @@ it("truncated without a continuation token", () => {
       ),
     ),
   ).toThrow(/continuation token/);
+});
+
+it("a valid empty listing, with or without KeyCount, and an Owner in an entry", () => {
+  expect(parseR2ListPageStrict(page([]), "p/").entries).toEqual([]);
+  expect(
+    parseR2ListPageStrict(page([], { keyCount: false }), "p/").entries,
+  ).toEqual([]);
+  // (an empty Prefix may be written either way)
+  expect(
+    parseR2ListPageStrict(
+      page([]).replace("<Name>b</Name>", "<Name>b</Name><Prefix/>"),
+    ).entries,
+  ).toEqual([]);
+  expect(
+    parseR2ListPageStrict(
+      page([
+        "<Contents><Key>p/a</Key><Size>3</Size><Owner><ID>x</ID><DisplayName>y</DisplayName></Owner></Contents>",
+      ]),
+      "p/",
+    ).entries,
+  ).toMatchObject([{ key: "p/a", size: 3 }]);
+});
+
+const structural: Array<[string, string, RegExp]> = [
+  [
+    "a key listed twice (KeyCount 2)",
+    page([entry("p/a", 100), entry("p/a", 100)]),
+    /listed twice/,
+  ],
+  [
+    "two sizes in one entry",
+    page(["<Contents><Key>p/a</Key><Size>0</Size><Size>100</Size></Contents>"]),
+    /Size more than once/,
+  ],
+  [
+    "two keys in one entry",
+    page(["<Contents><Key>p/a</Key><Key>p/b</Key><Size>1</Size></Contents>"]),
+    /Key more than once/,
+  ],
+  [
+    "IsTruncated true after false",
+    page([]).replace(
+      "<IsTruncated>false</IsTruncated>",
+      "<IsTruncated>false</IsTruncated><IsTruncated>true</IsTruncated>",
+    ),
+    /IsTruncated more than once/,
+  ],
+  [
+    "two KeyCounts",
+    page([entry("p/a", 1)]).replace(
+      "<KeyCount>1</KeyCount>",
+      "<KeyCount>1</KeyCount><KeyCount>1</KeyCount>",
+    ),
+    /KeyCount more than once/,
+  ],
+  ["an empty Contents", page(["<Contents/>"]), /empty Contents/],
+  [
+    "a dangling Contents before the root closes",
+    page([entry("p/a", 1), "<Contents>"]),
+    /unclosed entry|not closed|stray/,
+  ],
+  [
+    "an entry nested in an entry",
+    page([
+      "<Contents><Key>p/a</Key><Size>1</Size><Contents><Key>p/b</Key><Size>2</Size></Contents></Contents>",
+    ]),
+    /unclosed entry/,
+  ],
+  [
+    "a second root",
+    page([]) + page([]).replace(/^<\?xml[^>]*\?>/, ""),
+    /not closed/,
+  ],
+  [
+    "the root closed by another tag",
+    page([entry("p/a", 1)]).replace("</ListBucketResult>", "</Other>"),
+    /stray <\/Other>/,
+  ],
+  [
+    "a stray < between fields",
+    page(["<Contents><Key>p/a</Key>< <Size>1</Size></Contents>"]),
+    /stray </,
+  ],
+  [
+    "a mismatched closing tag",
+    page(["<Contents><Key>p/a</Key><Size>1</Key></Contents>"]),
+    /Size not closed/,
+  ],
+  [
+    "text inside an entry",
+    page(["<Contents>junk<Key>p/a</Key><Size>1</Size></Contents>"]),
+    /unclosed entry/,
+  ],
+  [
+    "a stray closing tag inside an entry",
+    page(["<Contents><Key>p/a</Key><Size>1</Size></Owner></Contents>"]),
+    /stray <\/Owner>/,
+  ],
+  [
+    "text inside an Owner",
+    page([
+      "<Contents><Key>p/a</Key><Size>1</Size><Owner>junk<ID>x</ID></Owner></Contents>",
+    ]),
+    /unclosed Owner/,
+  ],
+  [
+    "an Owner closed by another tag",
+    page([
+      "<Contents><Key>p/a</Key><Size>1</Size><Owner><ID>x</ID></Contents></Contents>",
+    ]),
+    /stray <\/Contents>/,
+  ],
+  [
+    "a non-numeric KeyCount",
+    page([]).replace("<KeyCount>0</KeyCount>", "<KeyCount>x</KeyCount>"),
+    /KeyCount/,
+  ],
+  [
+    "CommonPrefixes (no delimiter was asked)",
+    page([]).replace(
+      "<Name>b</Name>",
+      "<Name>b</Name><CommonPrefixes><Prefix>p/</Prefix></CommonPrefixes>",
+    ),
+    /unexpected CommonPrefixes/,
+  ],
+];
+
+it.each(structural)("%s: refused", (_name, xml, why) => {
+  expect(() => parseR2ListPageStrict(xml, "p/")).toThrow(why);
 });
