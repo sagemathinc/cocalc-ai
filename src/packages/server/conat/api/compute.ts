@@ -2175,6 +2175,7 @@ export async function grantVmProjectAccess(opts: {
   });
   await requireProjectMembership(accountId, projectId);
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const projectKey = normalizeManagedVmSshPublicKey(
     opts.ssh_public_key ??
       (await getManagedVmProjectSshPublicKey({
@@ -2226,6 +2227,7 @@ export async function revokeVmProjectAccess(opts: {
   const projectId = `${opts.project_id ?? ""}`.trim();
   if (!projectId) throw new Error("project_id is required");
   const vm = await resolveOwned(accountId, opts.id_or_name, true);
+  assertComputeProviderNotBlocked(vm.provider);
   const access = await revokeComputeVmProjectAccess({
     owner_account_id: accountId,
     vm_id: vm.id,
@@ -2477,6 +2479,7 @@ export async function revokeSshKey(opts: {
   const key = normalizeManagedVmSshPublicKey(opts.ssh_public_key);
   if (!key) throw new Error("ssh_public_key is required");
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const result = await removeComputeVmSshPublicKey({
     id: vm.id,
     owner_account_id: accountId,
@@ -2562,6 +2565,7 @@ async function authorizeSshKeyForVm(opts: {
   beforeAdd?: () => Promise<void>;
 }) {
   const { vm, key } = opts;
+  assertComputeProviderNotBlocked(vm.provider);
   const providerReady = vm.state === "ready" && !!vm.public_ip;
   const existingKeys = Array.from(
     new Set(
@@ -2688,6 +2692,7 @@ async function authorizeVerifiedProjectSshKey(opts: {
     id_or_name: discovered?.id ?? `${opts.id_or_name ?? ""}`.trim(),
   });
   if (!vm) throw new Error(`compute VM '${opts.id_or_name}' not found`);
+  assertComputeProviderNotBlocked(vm.provider);
   await requireAgentComputeGrant({
     auth: opts.agent_auth,
     action: "data-plane",

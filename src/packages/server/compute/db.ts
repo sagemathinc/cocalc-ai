@@ -7,7 +7,10 @@ import { randomBytes, randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { managedComputeProviderIdsWhere } from "@cocalc/util/compute-vm-providers";
 import { COMPUTE_VM_V2_SQL } from "./contract";
-import { hyperstackBlocked } from "./providers/hyperstack-block";
+import {
+  blockedComputeProviderIds,
+  notBlockedProviderSql,
+} from "./providers/hyperstack-switch";
 import { computeVmDnsLabelPrefix } from "./resource-names";
 import type {
   ComputeVmInstanceTimingRow,
@@ -955,10 +958,13 @@ export async function enqueueExpiredComputeVms(limit = 100) {
        WHERE deleted_at IS NULL AND expires_at IS NOT NULL
          AND expires_at <= NOW()
          AND ${COMPUTE_VM_V2_SQL}
+         -- a provider blocked in code is neither selected (before the LIMIT)
+         -- nor marked deleting
+         AND ${notBlockedProviderSql("$2")}
        ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED
      )
      RETURNING id`,
-    [limit],
+    [limit, blockedComputeProviderIds()],
   );
   for (const { id } of rows) {
     await enqueueComputeWork({
@@ -979,10 +985,12 @@ export async function enqueueComputeEmergencyStops(limit = 100) {
        SELECT id FROM compute_vms
        WHERE deleted_at IS NULL AND desired_state='running'
          AND ${COMPUTE_VM_V2_SQL}
+         -- (a provider blocked in code is neither selected nor stopped)
+         AND ${notBlockedProviderSql("$2")}
        ORDER BY updated_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED
      )
      RETURNING id`,
-    [limit],
+    [limit, blockedComputeProviderIds()],
   );
   for (const { id } of rows) {
     await enqueueComputeWork({
@@ -1006,14 +1014,14 @@ export async function enqueueComputeReconciliation(limit = 100) {
        -- A provider blocked in code (./providers/hyperstack-block) isn't
        -- queued: its work would only fail, once per pass, and its rows
        -- (never updated) would stay first in this order.
-       AND NOT (provider = ANY($3::text[]))
+       AND ${notBlockedProviderSql("$3")}
      ORDER BY updated_at ASC LIMIT $1`,
     [
       limit,
       managedComputeProviderIdsWhere(
         ({ stopKeepsInstance }) => !stopKeepsInstance,
       ),
-      hyperstackBlocked() ? ["hyperstack"] : [],
+      blockedComputeProviderIds(),
     ],
   );
   for (const { id } of rows) {

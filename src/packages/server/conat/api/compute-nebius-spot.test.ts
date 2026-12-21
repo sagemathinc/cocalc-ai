@@ -176,12 +176,21 @@ jest.mock("@cocalc/server/compute/db", () => ({
   updateComputeVm: (...a: any[]) => (updateComputeVm as any)(...a),
   allocateComputeVmPublicHostname: async () => "vm.example",
   resolveOwnedComputeVm: async () => ownedVm,
+  resolveProjectComputeVm: async () => ownedVm,
   setComputeVmProvisionFailures: (...a: any[]) =>
     mockSetProvisionFailures(...a),
   appendComputeEvent: async () => undefined,
   enqueueComputeWork: async () => undefined,
 }));
 
+jest.mock("@cocalc/server/conat/project-remote-access", () => ({
+  ...jest.requireActual("@cocalc/server/conat/project-remote-access"),
+  resolveProjectReferenceAllowRemote: async () => ({ project_id: "p" }),
+}));
+jest.mock("@cocalc/server/compute/host-authorization", () => ({
+  ...jest.requireActual("@cocalc/server/compute/host-authorization"),
+  assertComputeProjectAssignedToHost: async () => undefined,
+}));
 jest.mock("@cocalc/server/compute/scheduled-stop", () => ({
   ...jest.requireActual("@cocalc/server/compute/scheduled-stop"),
   requestScheduledVmState: async () => ({
@@ -195,9 +204,14 @@ jest.mock("@cocalc/server/compute/volume-db", () => ({
 }));
 
 import {
+  authorizeProjectSshKeyFromHost,
+  authorizeSshKey,
   createVm,
   createVolume,
   deleteVm,
+  grantVmProjectAccess,
+  revokeSshKey,
+  revokeVmProjectAccess,
   deleteVolume,
   resizeVolume,
   setVmFundingMode,
@@ -753,6 +767,7 @@ describe("compute API with the Hyperstack code block (key set, turned on)", () =
     metadata: {},
   };
   const id = { account_id: ACCOUNT, idempotency_key: "op-1" };
+  const SSH_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGx test";
   beforeEach(() => {
     mockRealBlock = true;
     mockHyperstackEnabled = true;
@@ -827,6 +842,54 @@ describe("compute API with the Hyperstack code block (key set, turned on)", () =
           ...id,
           id_or_name: ownedVm.id,
           funding_mode: "account-postpaid",
+        } as any),
+    ],
+    [
+      "SSH key authorization",
+      () =>
+        authorizeSshKey({
+          ...id,
+          id_or_name: ownedVm.id,
+          ssh_public_key: SSH_KEY,
+        } as any),
+    ],
+    [
+      "SSH key revocation",
+      () =>
+        revokeSshKey({
+          ...id,
+          id_or_name: ownedVm.id,
+          ssh_public_key: SSH_KEY,
+        } as any),
+    ],
+    [
+      "project access grant",
+      () =>
+        grantVmProjectAccess({
+          ...id,
+          id_or_name: ownedVm.id,
+          project_id: "33333333-3333-4333-8333-333333333334",
+          ssh_public_key: SSH_KEY,
+        } as any),
+    ],
+    [
+      "project access revocation",
+      () =>
+        revokeVmProjectAccess({
+          ...id,
+          id_or_name: ownedVm.id,
+          project_id: "33333333-3333-4333-8333-333333333334",
+        } as any),
+    ],
+    [
+      "project key authorization (from its host)",
+      () =>
+        authorizeProjectSshKeyFromHost({
+          host_id: "host-1",
+          project_id: "33333333-3333-4333-8333-333333333334",
+          id_or_name: ownedVm.id,
+          ssh_public_key: SSH_KEY,
+          idempotency_key: "op-1",
         } as any),
     ],
   ];

@@ -44,6 +44,11 @@ import { settleComputeVmFundingLocal } from "./vm-settlement";
 import { lookupComputeVmFundingLocal } from "./vm-lookup";
 import { getComputeVmFallbackDecisionLocal } from "./vm-fallback-reason";
 import { moneyToDbString, toDecimal } from "@cocalc/util/money";
+import {
+  assertComputeProviderNotBlocked,
+  blockedComputeProviderIds,
+  notBlockedProviderSql,
+} from "../providers/hyperstack-switch";
 
 export {
   checkComputeVmFundingLocal,
@@ -253,6 +258,9 @@ export function denyCourseVmMutation(
 export async function reserveCourseVmLaunch(
   vm: ComputeVmRow,
 ): Promise<ComputeVmRow> {
+  // a provider blocked in code: no reservation, and the VM isn't marked
+  // stopped or failed by an admission rejection below
+  assertComputeProviderNotBlocked(vm.provider);
   if (!hasCourseVmFunding(vm)) return vm;
   await requireSponsoredVmAdmission();
   const course = vm.metadata.billing.course_funding;
@@ -680,6 +688,7 @@ export async function queueCourseVmEnforcement(
     WHERE id=$1 AND owning_bay_id=$2 AND metadata#>>'{billing,course_funding,funding_epoch}'=$3
       AND instance_generation=$6 AND deleted_at IS NULL AND desired_state<>'deleted'
       AND metadata#>>'{billing,course_funding,binding,authorized_until}' IS NOT DISTINCT FROM $10::text
+      AND ${notBlockedProviderSql("$11")}
     RETURNING id
   ) INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,not_before,created_at,updated_at)
     SELECT $7,'vm',id,$8,$9,jsonb_build_object('funding_epoch',$3::text),'queued',0,NOW(),NOW(),NOW() FROM changed
@@ -699,18 +708,23 @@ export async function queueCourseVmEnforcement(
       action,
       key,
       vm.metadata?.billing?.course_funding?.binding?.authorized_until ?? null,
+      blockedComputeProviderIds(),
     ],
   );
 }
 
-export async function enqueueCourseFundingDeadlines(): Promise<void> {
+export async function enqueueCourseFundingDeadlines(
+  limit = 100,
+): Promise<void> {
   const { rows } = await getPool().query<ComputeVmRow>(
     `SELECT * FROM compute_vms
     WHERE owning_bay_id=$1 AND deleted_at IS NULL AND metadata#>'{billing,course_funding,binding}' IS NOT NULL
+      -- (a provider blocked in code isn't selected, before the LIMIT)
+      AND ${notBlockedProviderSql("$2")}
       AND (metadata#>>'{billing,course_funding,binding,resource_generation}')::integer=instance_generation
       AND ((metadata#>>'{billing,course_funding,binding,storage_delete_at}')::timestamptz<=NOW()
-        OR (desired_state='running' AND (metadata#>>'{billing,course_funding,binding,stop_at}')::timestamptz<=NOW())) LIMIT 100`,
-    [getConfiguredBayId()],
+        OR (desired_state='running' AND (metadata#>>'{billing,course_funding,binding,stop_at}')::timestamptz<=NOW())) LIMIT $3`,
+    [getConfiguredBayId(), blockedComputeProviderIds(), limit],
   );
   for (const vm of rows) {
     const binding = courseVmBinding(vm);

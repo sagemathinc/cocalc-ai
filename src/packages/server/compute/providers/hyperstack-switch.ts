@@ -40,6 +40,25 @@ export function computeProviderBlocked(provider: unknown): boolean {
   );
 }
 
+/** The provider ids blocked in code, for SQL (bind it to the placeholder of
+ * notBlockedProviderSql). Removed together with the block. */
+export function blockedComputeProviderIds(): string[] {
+  return hyperstackBlocked() ? ["hyperstack"] : [];
+}
+
+/** A SQL condition true when `column` (a provider id) is not blocked in
+ * code, compared trimmed and lowercased like computeProviderBlocked. `param`
+ * is the placeholder bound to blockedComputeProviderIds(), e.g. "$2". Every
+ * SQL path that changes a VM's or volume's state or deletion intent, or
+ * queues work for it, outside the guarded worker dispatch uses it, so a
+ * blocked row is never selected (before any LIMIT) nor changed. */
+export function notBlockedProviderSql(
+  param: string,
+  column = "provider",
+): string {
+  return `NOT (lower(trim(COALESCE(${column},''))) = ANY(${param}::text[]))`;
+}
+
 /** Throws before anything is read or changed if the provider is blocked. */
 export function assertComputeProviderNotBlocked(provider: unknown): void {
   if (computeProviderBlocked(provider)) throw new HyperstackBlockedError();
