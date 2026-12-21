@@ -25,11 +25,12 @@ import { trimTrailingSlashes } from "@cocalc/util/linear-text";
 export const VIEWER_READ_MAX_BYTES = 20 * 1024 * 1024;
 
 // Largest file (total size) a read-only grant may read through chunked ranged
-// reads (readFileRange, used by `cocalc project file get`).  Each chunk is
-// separately bounded; this caps the file as a whole, so read-only access keeps
-// the same per-file limit as a whole-file read.  Raise it here to allow
-// read-only grants to download larger files.
-export const VIEWER_READ_MAX_FILE_BYTES = 20 * 1024 * 1024;
+// reads (readFileRange, used by `cocalc project file get`); undefined means
+// no per-file limit.  Each chunk is still separately bounded, the read policy
+// is checked on every chunk, and chunk operations are admission-limited, so a
+// large download is many small bounded reads.  Read-only grants may download
+// files of any size (owner decision, Dec 16 2026); set a number here to cap it.
+export const VIEWER_READ_MAX_FILE_BYTES: number | undefined = undefined;
 
 function viewerAccessDenied(path: string): NodeJS.ErrnoException {
   const err = new Error(
@@ -233,8 +234,8 @@ export function createViewerReadOnlyFilesystem({
       });
     },
     // Every chunk is a fresh, separately authorized read: the opened file's
-    // canonical identity is checked against the read policy and the per-file
-    // cap is applied before any byte of that chunk is read.
+    // canonical identity is checked against the read policy (and the per-file
+    // cap, if one is set) before any byte of that chunk is read.
     readFileRange: async (
       path: string,
       options: FileRangeOptions,
@@ -246,7 +247,7 @@ export function createViewerReadOnlyFilesystem({
             opts: FileRangeOptions & {
               path: string;
               authorizeCanonicalIdentity: (identity: string) => void;
-              maxFileBytes: number;
+              maxFileBytes?: number;
             },
           ) => Promise<FileRangeResult>;
         }
@@ -263,7 +264,9 @@ export function createViewerReadOnlyFilesystem({
             readPolicy,
             path,
           }),
-        maxFileBytes: VIEWER_READ_MAX_FILE_BYTES,
+        ...(VIEWER_READ_MAX_FILE_BYTES == null
+          ? {}
+          : { maxFileBytes: VIEWER_READ_MAX_FILE_BYTES }),
       });
     },
     readdir: async (path: string, options?: any) => {
