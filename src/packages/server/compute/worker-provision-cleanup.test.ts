@@ -35,15 +35,18 @@ const log: string[] = [];
 const instanceUpdates: any[] = [];
 const events: any[] = [];
 const alerts: any[] = [];
+let alertAttempts = 0;
+let alertFailures = 0;
 const deletedProviderVms: string[] = [];
 const desiredStateWrites: string[] = [];
 // owner writes injected at a given point of the work
-let onProvisionFailureCount: ((count: number) => void) | undefined;
+let beforeNextConditionalUpdate: (() => void) | undefined;
 let onGiveUpInspect: (() => void) | undefined;
 let onGiveUpRecheck: (() => void) | undefined;
 let onProviderStop: (() => void) | undefined;
-// the next conditional VM update fails with this SQLSTATE
-let lockConflict: string | undefined;
+// the next conditional VM update (or, with `writing`, the next one that would
+// write that metadata key) fails with this SQLSTATE
+let lockConflict: { code: string; writing?: string } | undefined;
 
 const READINESS_ERROR = "SSH readiness timed out: connection refused";
 const STOP_ERROR = "provider stop unavailable";
@@ -63,6 +66,11 @@ jest.mock("@cocalc/database/settings/server-settings", () => ({
 jest.mock("@cocalc/server/messages/admin-alert", () => ({
   __esModule: true,
   default: async (alert: any) => {
+    alertAttempts += 1;
+    if (alertFailures > 0) {
+      alertFailures -= 1;
+      throw new Error("messages unavailable");
+    }
     alerts.push(alert);
   },
 }));
@@ -84,21 +92,20 @@ jest.mock("./db", () => ({
     applies: (vm: any) => boolean,
     updates: (vm: any) => any,
   ) => {
-    if (lockConflict) {
-      const code = lockConflict;
+    const inject = beforeNextConditionalUpdate;
+    beforeNextConditionalUpdate = undefined;
+    inject?.();
+    if (!applies(vmRow)) return { vm: vmRow, applied: false };
+    const patch = updates(vmRow);
+    if (
+      lockConflict &&
+      (!lockConflict.writing || patch.metadata?.[lockConflict.writing] != null)
+    ) {
+      const { code } = lockConflict;
       lockConflict = undefined;
       throw Object.assign(new Error(`lock conflict ${code}`), { code });
     }
-    if (!applies(vmRow)) return { vm: vmRow, applied: false };
-    return { vm: writeVm(updates(vmRow)), applied: true };
-  },
-  setComputeVmProvisionFailures: async (_id: string, value: any) => {
-    const metadata = { ...(vmRow.metadata ?? {}) };
-    if (value == null) delete metadata.provision_failures;
-    else metadata.provision_failures = value;
-    vmRow = { ...vmRow, metadata };
-    if (value?.count != null) onProvisionFailureCount?.(value.count);
-    return vmRow;
+    return { vm: writeVm(patch), applied: true };
   },
   updateComputeVmProviderObservation: async () => vmRow,
   insertComputeInstance: async () => undefined,
@@ -285,10 +292,15 @@ const nebiusWithReservedAddress = () =>
 const ownerDeletes = () => {
   vmRow = { ...vmRow, desired_state: "deleted", state: "deleting" };
 };
+// (from a VM meant to run, the owner stops it first: each request moves
+// the start epoch, stop_generation)
 const ownerStartsAgain = () => {
   const { provision_failures: _reset, ...metadata } = vmRow.metadata;
   vmRow = {
     ...vmRow,
+    stop_generation:
+      (vmRow.stop_generation ?? 0) +
+      (vmRow.desired_state === "running" ? 2 : 1),
     desired_state: "running",
     state: "starting",
     error: null,
@@ -331,7 +343,7 @@ beforeEach(() => {
   instanceIds = "name";
   providerStopError = undefined;
   inspectError = undefined;
-  onProvisionFailureCount = undefined;
+  beforeNextConditionalUpdate = undefined;
   onGiveUpInspect = undefined;
   onGiveUpRecheck = undefined;
   onProviderStop = undefined;
@@ -340,6 +352,8 @@ beforeEach(() => {
   instanceUpdates.length = 0;
   events.length = 0;
   alerts.length = 0;
+  alertAttempts = 0;
+  alertFailures = 0;
   deletedProviderVms.length = 0;
   desiredStateWrites.length = 0;
 });
@@ -608,21 +622,33 @@ describe("an owner's newer intent wins over the give-up", () => {
     expectNothingTerminal();
   }
 
-  it("a delete before the stop request", async () => {
-    onProvisionFailureCount = (count) => {
-      if (count === PROVISION_FAILURE_LIMIT) ownerDeletes();
-    };
-    await failThreeCreates();
+  // The owner's request lands after the last attempt failed and before its
+  // failure is recorded: nothing is recorded, and the attempt's error
+  // propagates as any failed attempt's does.
+  async function lastAttemptRacesWith(ownerRequest: () => void) {
+    vmRow = vm("gcp");
+    createFailures = PROVISION_FAILURE_LIMIT;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    desiredStateWrites.length = 0;
+    beforeNextConditionalUpdate = ownerRequest;
+    await expect(work("reconcile", spaced(2))).rejects.toThrow(
+      "provider exploded",
+    );
     expect(desiredStateWrites).not.toContain("stopped");
-    expectDeleted();
+    expectNothingTerminal();
+  }
+
+  it("a delete before the failure is recorded: left to the delete", async () => {
+    await lastAttemptRacesWith(ownerDeletes);
+    expect(vmRow).toMatchObject({ desired_state: "deleted" });
+    expect(vmRow.metadata.provision_failures.count).toBe(
+      PROVISION_FAILURE_LIMIT - 1,
+    );
   });
 
-  it("a new start before the stop request", async () => {
-    onProvisionFailureCount = (count) => {
-      if (count === PROVISION_FAILURE_LIMIT) ownerStartsAgain();
-    };
-    await failThreeCreates();
-    expect(desiredStateWrites).not.toContain("stopped");
+  it("a stop and new start before the failure is recorded: the new start does not inherit it", async () => {
+    await lastAttemptRacesWith(ownerStartsAgain);
     expectLeftToRun();
   });
 
@@ -754,21 +780,16 @@ describe.each(["40P01", "40001"])(
       createFailures = PROVISION_FAILURE_LIMIT;
       await expect(work("provision", spaced(0))).rejects.toThrow();
       await expect(work("reconcile", spaced(1))).rejects.toThrow();
-      let counted: any;
-      onProvisionFailureCount = (count) => {
-        if (count !== PROVISION_FAILURE_LIMIT) return;
-        counted = vmRow.metadata.provision_failures;
-        lockConflict = code; // the give-up's stop request conflicts
-      };
+      const before = vmRow.metadata.provision_failures;
+      // the last attempt's count (and stop request) conflicts
+      lockConflict = { code };
       const failed = work("reconcile", spaced(2));
       await expect(failed).rejects.toBeInstanceOf(RetryableComputeWorkError);
       await expect(failed).rejects.toThrow(code);
-      expect(vmRow.metadata.provision_failures).toEqual(counted);
+      expect(vmRow.metadata.provision_failures).toEqual(before);
       expect(vmRow.desired_state).toBe("running");
       expect(providerStops()).toBe(0);
       // the retry gives up as usual
-      onProvisionFailureCount = undefined;
-      createFailures = 1;
       await work("reconcile", spaced(3));
       expect(vmRow).toMatchObject({
         state: "stopped",
@@ -777,3 +798,75 @@ describe.each(["40P01", "40001"])(
     });
   },
 );
+
+describe("admin alerts", () => {
+  it("an alert that could not be sent is tried again on the next occurrence", async () => {
+    vmRow = vm("gcp", {
+      state: "ready",
+      ready_at: new Date(T0 - 3_600_000),
+      public_ip: "1.2.3.4",
+      billing_state: "running",
+      metadata: {
+        provider_generation_provisioning: false,
+        runtime: { private_ip: "10.0.0.1" },
+      },
+    });
+    instances = [
+      {
+        id: "box-instance",
+        name: "box-instance",
+        status: "running",
+        ip: "1.2.3.4",
+        privateIp: "10.0.0.2",
+      },
+    ];
+    alertFailures = 1;
+    for (let i = 0; i < 3; i += 1) {
+      await expect(work("reconcile", spaced(i))).rejects.toThrow(
+        READINESS_ERROR,
+      );
+    }
+    expect(alertAttempts).toBe(2);
+    expect(alerts).toHaveLength(1);
+    expect(vmRow.metadata.readiness_lost_alerted_generation).toBe(1);
+  });
+
+  it("an unconfirmed instance id alerts even when the inspection fails", async () => {
+    vmRow = nebiusWithReservedAddress();
+    createFailures = PROVISION_FAILURE_LIMIT;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    onGiveUpInspect = () => {
+      inspectError = new Error("provider API unavailable");
+    };
+    await work("reconcile", spaced(2));
+    expect(vmRow).toMatchObject({ desired_state: "stopped", state: "stopped" });
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].body).toContain("'box-instance'");
+  });
+
+  it("a lock conflict on the unconfirmed-instance alert is retried, and the alert is not lost", async () => {
+    vmRow = nebiusWithReservedAddress();
+    createFailures = PROVISION_FAILURE_LIMIT;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    // the count and stop request apply; the alert's write conflicts
+    lockConflict = {
+      code: "40P01",
+      writing: "unconfirmed_instance_alerted_generation",
+    };
+    await expect(work("reconcile", spaced(2))).rejects.toBeInstanceOf(
+      RetryableComputeWorkError,
+    );
+    expect(alerts).toEqual([]);
+    expect(vmRow.desired_state).toBe("stopped");
+    expect(instanceUpdates.filter((u) => u.terminal_reason)).toEqual([]);
+    // the retry finishes the give-up, alerting once
+    await work("reconcile", spaced(3));
+    expect(vmRow).toMatchObject({ desired_state: "stopped", state: "stopped" });
+    expect(instanceUpdates.filter((u) => u.terminal_reason)).toEqual([
+      { deleted: true, terminal_reason: "provision_failed" },
+    ]);
+    expect(alerts).toHaveLength(1);
+  });
+});

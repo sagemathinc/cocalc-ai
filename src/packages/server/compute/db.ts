@@ -468,27 +468,6 @@ export async function updateComputeVmProviderObservation(
   return requireFencedResourceUpdate(rows[0]);
 }
 
-/** Record (or with null, clear) a VM's consecutive provision failures. */
-export async function setComputeVmProvisionFailures(
-  id: string,
-  value: Record<string, unknown> | null,
-): Promise<ComputeVmRow | undefined> {
-  const lease = computeWorkLeaseSql(3);
-  const { rows } = await pool().query<ComputeVmRow>(
-    `${lease.cte} UPDATE compute_vms
-        SET metadata=CASE WHEN $2::jsonb IS NULL
-                THEN COALESCE(metadata, '{}'::jsonb) - 'provision_failures'
-                ELSE jsonb_set(COALESCE(metadata, '{}'::jsonb),
-                               '{provision_failures}', $2::jsonb, true)
-              END,
-            updated_at=NOW()
-      WHERE id=$1${lease.clause}
-      RETURNING *`,
-    [id, value, ...lease.values],
-  );
-  return requireFencedResourceUpdate(rows[0]);
-}
-
 const UPDATABLE_COMPUTE_VM_COLUMNS = new Set([
   "state",
   "desired_state",

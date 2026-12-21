@@ -50,13 +50,6 @@ jest.mock("./db", () => ({
     vmRow = { ...vmRow, ...patch };
     return vmRow;
   },
-  setComputeVmProvisionFailures: async (_id: string, value: any) => {
-    const metadata = { ...(vmRow.metadata ?? {}) };
-    if (value == null) delete metadata.provision_failures;
-    else metadata.provision_failures = value;
-    vmRow = { ...vmRow, metadata };
-    return vmRow;
-  },
   updateComputeVmIf: async (
     _id: string,
     applies: (vm: any) => boolean,
