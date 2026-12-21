@@ -1,4 +1,3 @@
-import { liveVoice as liveVoiceLocal } from "@cocalc/server/ai/live-voice";
 import { isFederatedProtectedSetting } from "@cocalc/util/ai/federated-connectors";
 import { createInterBayFederatedGateClient } from "@cocalc/conat/inter-bay/federated-gate";
 import {
@@ -479,6 +478,8 @@ import type {
   BillingAuthorityStatus,
   ProjectBackupShardAdminStatus,
   SiteSettingsSyncResult,
+  HostMonitoringApiKeyInfo,
+  HostMonitoringApiKeyMinted,
 } from "@cocalc/conat/hub/api/system";
 import { getInterBayBridge } from "@cocalc/server/inter-bay/bridge";
 import { resolveProjectBay } from "@cocalc/server/inter-bay/directory";
@@ -1683,6 +1684,76 @@ export async function manageApiKeys({
     scope,
     id,
   });
+}
+
+export async function mintHostMonitoringApiKey({
+  account_id,
+  browser_id,
+  session_hash,
+  name,
+  expire,
+}: {
+  account_id?: string;
+  browser_id?: string | null;
+  session_hash?: string | null;
+  name: string;
+  expire: string;
+}): Promise<HostMonitoringApiKeyMinted> {
+  await assertAdmin(account_id);
+  await requireDangerousSessionAuth({
+    account_id: account_id!,
+    browser_id,
+    session_hash,
+    require_second_factor: true,
+    allow_actor_impersonation: false,
+  });
+  const when = new Date(`${expire ?? ""}`);
+  if (!Number.isFinite(when.valueOf())) throw Error("expire must be a time");
+  const { mintHostMonitoringApiKey: mint } =
+    await import("@cocalc/server/api/host-monitoring-key");
+  const key = await mint({ actor_account_id: account_id!, name, expire: when });
+  return { ...key, expire: key.expire.toISOString() };
+}
+
+export async function listHostMonitoringApiKeys({
+  account_id,
+}: {
+  account_id?: string;
+} = {}): Promise<HostMonitoringApiKeyInfo[]> {
+  await assertAdmin(account_id);
+  const { listHostMonitoringApiKeys: list } =
+    await import("@cocalc/server/api/host-monitoring-key");
+  const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null);
+  return (await list({ actor_account_id: account_id! })).map((k) => ({
+    ...k,
+    created: iso(k.created),
+    expire: iso(k.expire),
+    last_used: iso(k.last_used),
+  }));
+}
+
+export async function revokeHostMonitoringApiKey({
+  account_id,
+  browser_id,
+  session_hash,
+  key_id,
+}: {
+  account_id?: string;
+  browser_id?: string | null;
+  session_hash?: string | null;
+  key_id: string;
+}): Promise<void> {
+  await assertAdmin(account_id);
+  await requireDangerousSessionAuth({
+    account_id: account_id!,
+    browser_id,
+    session_hash,
+    require_second_factor: true,
+    allow_actor_impersonation: false,
+  });
+  const { revokeHostMonitoringApiKey: revoke } =
+    await import("@cocalc/server/api/host-monitoring-key");
+  await revoke({ actor_account_id: account_id!, key_id });
 }
 
 export async function syncSiteSettingsToBays({
@@ -7963,7 +8034,8 @@ export async function getSiteFundedClaudeAvailability({
   if (!(limit("5h") > 0 && limit("7d") > 0)) {
     return {
       available: false,
-      reason: "Your CoCalc membership does not include AI usage.",
+      reason:
+        "Your CoCalc membership does not include AI usage for Claude Code. Claude Code uses your own Claude subscription or API key.",
     };
   }
   return { available: true };
@@ -9371,12 +9443,4 @@ export async function clearProviderSetupChallenge({
     throw Error("must be an admin");
   }
   return await clearProviderSetupChallenge0({ account_id, id });
-}
-
-export async function liveVoice(opts: Parameters<typeof liveVoiceLocal>[0]) {
-  if (!opts.account_id) throw Error("must be signed in");
-  const client = await getChatSpeechHomeClient(opts.account_id);
-  return client
-    ? await client.liveVoice({ ...opts, account_id: opts.account_id })
-    : await liveVoiceLocal(opts);
 }

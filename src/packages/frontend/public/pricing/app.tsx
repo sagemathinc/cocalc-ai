@@ -6,6 +6,7 @@
 import { useEffect } from "react";
 
 import { getSiteName, type PublicConfig, PublicSectionShell } from "../common";
+import { isIncludedAiEnabled } from "@cocalc/util/ai/included-ai";
 import PricingPage from "./page";
 
 export default function PublicPricingApp({
@@ -25,6 +26,7 @@ export default function PublicPricingApp({
       <PricingPage
         cocalcProduct={config?.cocalc_product}
         helpEmail={config?.help_email}
+        includedAi={isIncludedAiEnabled(config?.site_funded_codex_enabled)}
         isAuthenticated={!!config?.is_authenticated}
         zendesk={!!config?.zendesk}
       />

@@ -185,24 +185,20 @@ No IPA was produced, and nothing was uploaded to Apple or offered to testers.
    ```
 
 4. The IPA's bundle ID, version, signing, and embedded bundle were inspected.
-   Build 2 has not yet been installed on an iPhone. Repeat the sign-in, chat,
-   attachment, live voice, progress, guidance, interrupt, and dictation smoke
-   tests after TestFlight installs build 2. This internal-only build cannot be
-   added to external testing.
+   Build 2 has not yet been installed on an iPhone. It still contains live
+   voice, which has since been removed from CoCalc; make the next candidate
+   from current source. Repeat the sign-in, chat, attachment, progress,
+   guidance, interrupt, and dictation smoke tests on it. This internal-only
+   build cannot be added to external testing.
 
 Suggested **What to Test** text:
 
 > Sign in to your CoCalc site, open and create agents, read and send messages,
-> and attach a photo and a PDF. Start a live voice call in an agent thread,
-> speak a task, and confirm it appears in chat. During a long-running turn,
-> ask for recent progress, send guidance, and ask voice to interrupt the turn.
-> Check that guidance appears in the correct place in the message stream. End
-> a voice call while the agent continues. Check a long conversation, background
-> and reopen the app, and report any lost draft, scroll jump, audio-routing,
-> or payment-setting mismatch.
-
-Qualify the matching **Live voice** control in the web agent workspace against
-the same staging home-bay service before widening the beta.
+> and attach a photo and a PDF. Dictate a task and send it. During a
+> long-running turn, send guidance and interrupt the turn. Check that guidance
+> appears in the correct place in the message stream. Check a long
+> conversation, background and reopen the app, and report any lost draft,
+> scroll jump, audio-routing, or payment-setting mismatch.
 
 The local archive is a temporary build artifact; make a new one from the
 committed source for a later candidate. This runbook does not claim App Store

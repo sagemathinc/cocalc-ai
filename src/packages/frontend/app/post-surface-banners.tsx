@@ -10,6 +10,7 @@ import {
   SiteLicenseClaimBanner,
   useSiteLicenseClaimBannerState,
 } from "./site-license-claim-banner";
+import { ReservedSeatBanner } from "./reserved-seat-banner";
 import { TeamLicenseWarningBanner } from "./team-license-warning-banner";
 import { VerifyEmail } from "./verify-email-banner";
 import { CookieWarning, LocalStorageWarning } from "./warnings";
@@ -37,6 +38,7 @@ export function PostSurfaceBanners({
       {!fullscreen ? (
         <SiteLicenseClaimBanner state={siteLicenseBanner} />
       ) : undefined}
+      {!fullscreen ? <ReservedSeatBanner /> : undefined}
       {!fullscreen &&
       !siteLicenseBanner.loading &&
       !siteLicenseBanner.suppressTrial ? (

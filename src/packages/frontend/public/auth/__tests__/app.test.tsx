@@ -487,6 +487,30 @@ describe("PublicAuthApp", () => {
     expect(screen.queryByText(/Send me occasional platform tips/)).toBeNull();
   });
 
+  it("marks the email-first address as the login on sign-in and as an email on sign-up", () => {
+    const { unmount } = render(
+      <PublicAuthApp
+        config={config({ email_authentication_mode: "email_first" })}
+        initialRoute={{ kind: "auth-form", view: "sign-in" }}
+      />,
+    );
+    expect(screen.getByLabelText("Email address")).toHaveAttribute(
+      "autocomplete",
+      "username",
+    );
+    unmount();
+    render(
+      <PublicAuthApp
+        config={config({ email_authentication_mode: "email_first" })}
+        initialRoute={{ kind: "auth-form", view: "sign-up" }}
+      />,
+    );
+    expect(screen.getByLabelText("Email address")).toHaveAttribute(
+      "autocomplete",
+      "email",
+    );
+  });
+
   it("uses email first without requesting a password", () => {
     render(
       <PublicAuthApp

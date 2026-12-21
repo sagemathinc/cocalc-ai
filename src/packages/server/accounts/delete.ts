@@ -23,6 +23,12 @@ import {
 } from "./admin-audit";
 import { deleteClusterAccountDirectoryEntry } from "./cluster-directory";
 import { CLEAR_DELETED_ACCOUNT_FIELDS_SQL } from "./deleted-account-retention";
+import { HOST_MONITORING_API_KEY_CAPABILITY } from "@cocalc/util/api-key-scope";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import {
+  flushApiKeyDirectoryCleanups,
+  recordHostMonitoringKeyEnds,
+} from "@cocalc/server/api/monitoring-key-end";
 import {
   dropOnHosts,
   revokeComputersForAccount,
@@ -112,6 +118,7 @@ export async function markAccountDeleted(
   const email_address_before_delete = rows[0].email_address ?? "";
   await ensureAccountAdminAuditLogSchema();
   let revoked: Awaited<ReturnType<typeof revokeComputersForAccount>> = [];
+  let queuedKeyCleanups: string[] = [];
   await withAccountRehomeWriteFence({
     account_id,
     action: "delete account",
@@ -119,6 +126,20 @@ export async function markAccountDeleted(
       // Before deleted=true, in the same transaction: every computer of the
       // account is revoked (its host drops it; its connector stops).
       revoked = await revokeComputersForAccount(db, account_id);
+      // ... and its host monitoring keys end, each with its audit events,
+      // in this transaction (other keys stop working with the account)
+      const { rows: deletedKeys } = await db.query(
+        `DELETE FROM api_keys
+          WHERE account_id=$1 AND (scope->'account' ? $2 OR $2 = ANY(capabilities))
+          RETURNING id, key_id, capabilities, scope`,
+        [account_id, HOST_MONITORING_API_KEY_CAPABILITY],
+      );
+      queuedKeyCleanups = await recordHostMonitoringKeyEnds(db, deletedKeys, {
+        account_id,
+        home_bay_id: getConfiguredBayId(),
+        actor_account_id: context.actor_account_id ?? null,
+        reason: "account_deleted",
+      });
       // A retry after a partly failed deletion must keep the former email and
       // the original deletion time; the email is already cleared by then.
       await db.query(
@@ -143,6 +164,9 @@ export async function markAccountDeleted(
     },
   });
   await dropOnHosts(revoked);
+  // (after commit; never fails the deletion: a failure stays queued and is
+  //  retried)
+  await flushApiKeyDirectoryCleanups(queuedKeyCleanups).catch(() => {});
 }
 
 export async function cancelStripeEverything(

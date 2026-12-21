@@ -1,6 +1,7 @@
 import { render, screen } from "@testing-library/react";
 
 import {
+  formatReceivableAmount,
   formatReceivablesError,
   IndependentStateAlerts,
   StateTriplet,
@@ -64,5 +65,47 @@ describe("receivables independent states", () => {
         "commercial receivables capability 'stripeSend' is disabled by site settings",
       ),
     ).toContain("Admin → Site Settings");
+  });
+});
+
+describe("receivable amounts by currency", () => {
+  it("shows each currency separately and never sums across currencies", () => {
+    const diagnostics = {
+      amounts: { open_amount: "3900.00" },
+      amounts_by_currency: {
+        usd: {
+          invoice_outstanding: "3900.00",
+          invoice_overdue: "0",
+          fulfilled_invoice_outstanding: "0",
+          uninvoiced_pipeline: "0",
+          paid_unfulfilled_order_value: "0",
+          open_order_value: "3900.00",
+        },
+        gbp: {
+          invoice_outstanding: "16666.00",
+          invoice_overdue: "100.00",
+          fulfilled_invoice_outstanding: "0",
+          uninvoiced_pipeline: "0",
+          paid_unfulfilled_order_value: "0",
+          open_order_value: "16666.00",
+        },
+      },
+    };
+    const open = formatReceivableAmount(diagnostics, "invoice_outstanding");
+    expect(open).toContain("£16,666.00");
+    expect(open).toContain("$3,900.00");
+    expect(open).not.toContain("20,566");
+    expect(formatReceivableAmount(diagnostics, "invoice_overdue")).toBe(
+      "£100.00",
+    );
+  });
+
+  it("falls back to the legacy USD amounts from older servers", () => {
+    expect(
+      formatReceivableAmount(
+        { amounts: { open_amount: "3900.00" } },
+        "invoice_outstanding",
+      ),
+    ).toBe("$3,900.00");
   });
 });

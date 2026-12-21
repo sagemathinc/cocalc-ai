@@ -67,8 +67,8 @@ export function ConnectorsPage() {
         Connectors let your agents use services beyond their own project. Turn
         one on for an agent, and choose what it can reach, from the connectors
         list (+) in that agent&apos;s message box. Agents use connectors only
-        during their turns, through CoCalc. The Claude and ChatGPT subscriptions
-        agents run on are in{" "}
+        during their turns, through CoCalc. The ChatGPT plan or OpenAI API key
+        that Codex agents run on is in{" "}
         <Button
           type="link"
           style={{ padding: 0, height: "auto" }}
@@ -76,7 +76,8 @@ export function ConnectorsPage() {
         >
           AI settings
         </Button>
-        .
+        ; a Claude subscription is connected with &ldquo;Configure Claude
+        Code&rdquo; when you set up a Claude Code agent.
       </Typography.Paragraph>
       <CocalcAccessSection />
       <CliConnectorSection connector="github" />
