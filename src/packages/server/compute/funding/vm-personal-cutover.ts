@@ -8,6 +8,10 @@ import type { ComputeVmFundingBinding } from "@cocalc/util/compute-vm-funding";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
 import { insertComputeInstance } from "../db";
 import { applyPersonalVolumeBinding } from "./volume-personal";
+import {
+  blockedComputeProviderIds,
+  notBlockedProviderSql,
+} from "../providers/hyperstack-switch";
 
 /** The caller holds the VM row lock, including on retries of the same command. */
 export async function enqueuePersonalTransition(
@@ -18,23 +22,28 @@ export async function enqueuePersonalTransition(
   operation: string,
 ): Promise<void> {
   await db.query(
-    `UPDATE compute_vms SET desired_state=$2,state=CASE WHEN state='stopped' AND $2='stopped' THEN state ELSE $3 END,updated_at=clock_timestamp() WHERE id=$1 AND desired_state<>'deleted'`,
+    `UPDATE compute_vms SET desired_state=$2,state=CASE WHEN state='stopped' AND $2='stopped' THEN state ELSE $3 END,updated_at=clock_timestamp() WHERE id=$1 AND desired_state<>'deleted'
+       AND ${notBlockedProviderSql("$4")}`,
     [
       vmId,
       action === "stop" ? "stopped" : "running",
       action === "stop" ? "stopping" : "starting",
+      blockedComputeProviderIds(),
     ],
   );
   await db.query(
     `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,not_before,created_at,updated_at)
      SELECT $1,'vm',$2,$3,$4,$5,'queued',0,NOW(),NOW(),NOW()
-     WHERE NOT EXISTS (SELECT 1 FROM compute_resource_work WHERE resource_id=$2 AND idempotency_key=$4)`,
+     WHERE NOT EXISTS (SELECT 1 FROM compute_resource_work WHERE resource_id=$2 AND idempotency_key=$4)
+       -- (no work for a VM of a provider blocked in code)
+       AND EXISTS (SELECT 1 FROM compute_vms WHERE id=$2 AND ${notBlockedProviderSql("$6")})`,
     [
       randomUUID(),
       vmId,
       action,
       `personal-${action}:${operation}`,
       { funding_epoch: epoch },
+      blockedComputeProviderIds(),
     ],
   );
 }

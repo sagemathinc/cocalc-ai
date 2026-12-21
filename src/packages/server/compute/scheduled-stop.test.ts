@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { after, before, getPool } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { getComputeVmById } from "./db";
+import {
+  getComputeVmById,
+  requestComputeVmStopAfterProvisionFailures,
+} from "./db";
 import { ensureComputeScheduledStopSchema } from "./schema";
 import {
   createStopSchedule,
@@ -233,6 +236,68 @@ describe("durable scheduled stops", () => {
     });
     expect(started.stop_at).toBeNull();
     expect(started.stop_after_minutes).toBeNull();
+  });
+  it("a new start resets the provision failure count in its own write; a replay or a repeated start does not", async () => {
+    const failures = (count: number) => ({
+      count,
+      last_at: new Date().toISOString(),
+      last_error: "Error: provider exploded",
+    });
+    const setFailures = async (id: string, count: number) =>
+      await getPool().query(
+        `UPDATE compute_vms SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{provision_failures}',$2::jsonb) WHERE id=$1`,
+        [id, failures(count)],
+      );
+    const due = await vm();
+    await enqueueScheduledComputeStops();
+    await setFailures(due.id, 3);
+    const stopped = (await getComputeVmById(due.id))!;
+    const opts = {
+      vm: stopped,
+      desired_state: "running" as const,
+      actor_kind: "human",
+      idempotency_key: randomUUID(),
+    };
+    const started = await requestScheduledVmState(opts);
+    expect(started.desired_state).toBe("running");
+    expect(started.metadata?.provision_failures).toBeUndefined();
+    // later attempts fail again; a replay of the same start keeps the count
+    await setFailures(due.id, 2);
+    await requestScheduledVmState(opts);
+    expect(
+      (await getComputeVmById(due.id))!.metadata?.provision_failures?.count,
+    ).toBe(2);
+    // so does a further start of a VM that is already meant to run
+    await requestScheduledVmState({
+      ...opts,
+      vm: (await getComputeVmById(due.id))!,
+      idempotency_key: randomUUID(),
+    });
+    expect(
+      (await getComputeVmById(due.id))!.metadata?.provision_failures?.count,
+    ).toBe(2);
+  });
+  it("the stop after provision failures leaves a newer delete or stop alone", async () => {
+    const running = await vm(getConfiguredBayId(), null);
+    expect(
+      await requestComputeVmStopAfterProvisionFailures(running.id, "gave up"),
+    ).toMatchObject({
+      desired_state: "stopped",
+      state: "stopping",
+      error: "gave up",
+    });
+    const deleting = await vm(getConfiguredBayId(), null);
+    await getPool().query(
+      "UPDATE compute_vms SET desired_state='deleted', state='deleting' WHERE id=$1",
+      [deleting.id],
+    );
+    expect(
+      await requestComputeVmStopAfterProvisionFailures(deleting.id, "gave up"),
+    ).toMatchObject({
+      desired_state: "deleted",
+      state: "deleting",
+      error: null,
+    });
   });
   it("fences authorization against concurrent schedule changes", async () => {
     const running = await vm();

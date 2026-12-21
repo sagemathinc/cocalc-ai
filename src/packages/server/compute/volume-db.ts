@@ -6,7 +6,10 @@
 import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { COMPUTE_VOLUME_V2_SQL } from "./contract";
-import { hyperstackBlocked } from "./providers/hyperstack-block";
+import {
+  blockedComputeProviderIds,
+  notBlockedProviderSql,
+} from "./providers/hyperstack-switch";
 import { enqueueComputeWork } from "./db";
 import type { ComputeVolumeRow } from "./types";
 import { computeWorkLeaseSql, requireFencedResourceUpdate } from "./work-lease";
@@ -349,9 +352,9 @@ export async function enqueueComputeVolumeReconciliation(limit = 100) {
     `SELECT id FROM compute_volumes
      WHERE deleted_at IS NULL AND ${COMPUTE_VOLUME_V2_SQL}
        -- (a provider blocked in code isn't queued; see enqueueComputeReconciliation)
-       AND NOT (provider = ANY($2::text[]))
+       AND ${notBlockedProviderSql("$2")}
      ORDER BY updated_at ASC LIMIT $1`,
-    [limit, hyperstackBlocked() ? ["hyperstack"] : []],
+    [limit, blockedComputeProviderIds()],
   );
   for (const { id } of rows) {
     await enqueueComputeWork({

@@ -4,6 +4,11 @@ import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { COMPUTE_VM_V2_SQL } from "./contract";
 import type { ComputeVmRow } from "./types";
 import { applyPreparedCourseRestart } from "./funding/vm-restart";
+import {
+  assertComputeProviderNotBlocked,
+  blockedComputeProviderIds,
+  notBlockedProviderSql,
+} from "./providers/hyperstack-switch";
 import type { PreparedCourseRestart } from "./funding/vm-restart";
 
 export const DEFAULT_STOP_AFTER_MINUTES = 360;
@@ -109,6 +114,8 @@ export async function requestScheduledVmState(opts: {
     let vm = rows[0];
     if (!vm || vm.deleted_at || vm.desired_state === "deleted")
       throw new Error("compute VM is deleted or belongs to another bay");
+    // a provider blocked in code: nothing is written (rolled back below)
+    assertComputeProviderNotBlocked(vm.provider);
     const action = opts.desired_state === "running" ? "start" : "stop";
     const replay = await client.query(
       `SELECT 1 FROM compute_resource_events WHERE resource_id=$1 AND action=$2 AND idempotency_key=$3 AND status='requested' LIMIT 1`,
@@ -147,9 +154,18 @@ export async function requestScheduledVmState(opts: {
           ? vm.state
           : "starting"
         : "stopping";
+    // A new start (not a replay, which returned above, and not a repeated
+    // start of a VM already meant to run) gets a fresh set of provisioning
+    // attempts, in the same write that begins it.
+    const newStart =
+      opts.desired_state === "running" && vm.desired_state !== "running";
     const updated = await client.query<ComputeVmRow>(
       `UPDATE compute_vms SET desired_state=$2, state=$3, stop_at=$4,
-       stop_after_minutes=$5, stop_generation=$6, error=NULL, updated_at=NOW()
+       stop_after_minutes=$5, stop_generation=$6, error=NULL,
+       metadata=CASE WHEN $7::boolean
+         THEN COALESCE(metadata, '{}'::jsonb) - 'provision_failures'
+         ELSE metadata END,
+       updated_at=NOW()
        WHERE id=$1 RETURNING *`,
       [
         vm.id,
@@ -158,6 +174,7 @@ export async function requestScheduledVmState(opts: {
         schedule.stop_at,
         schedule.stop_after_minutes,
         schedule.stop_generation,
+        newStart,
       ],
     );
     await client.query(
@@ -204,6 +221,9 @@ export async function enqueueScheduledComputeStops(
          AND deleted_at IS NULL AND desired_state='running'
          AND stop_at <= NOW() AND ${COMPUTE_VM_V2_SQL}
          AND ($3::uuid IS NULL OR id=$3)
+         -- a provider blocked in code is neither selected (before the LIMIT)
+         -- nor stopped
+         AND ${notBlockedProviderSql("$4")}
        ORDER BY stop_at LIMIT $2 FOR UPDATE SKIP LOCKED
      ), stopped AS (
        UPDATE compute_vms SET desired_state='stopped', state='stopping',
@@ -220,7 +240,7 @@ export async function enqueueScheduledComputeStops(
      SELECT gen_random_uuid(),'vm',id,'reconcile',
        'scheduled-stop:' || id || ':' || COALESCE(stop_generation,0),
        '{}','queued',0,NOW(),NOW() FROM stopped RETURNING resource_id AS id`,
-    [getConfiguredBayId(), limit, vmId ?? null],
+    [getConfiguredBayId(), limit, vmId ?? null, blockedComputeProviderIds()],
   );
   return rows.length;
 }

@@ -31,9 +31,32 @@ export function isProviderBlockedError(err: unknown): boolean {
 }
 
 /** Whether every path of this provider is blocked in code (only Hyperstack,
- * while ./hyperstack-block says so). */
+ * while ./hyperstack-block says so). The id is compared trimmed and
+ * lowercased, so a differently written id is never let through. */
 export function computeProviderBlocked(provider: unknown): boolean {
-  return provider === "hyperstack" && hyperstackBlocked();
+  return (
+    `${provider ?? ""}`.trim().toLowerCase() === "hyperstack" &&
+    hyperstackBlocked()
+  );
+}
+
+/** The provider ids blocked in code, for SQL (bind it to the placeholder of
+ * notBlockedProviderSql). Removed together with the block. */
+export function blockedComputeProviderIds(): string[] {
+  return hyperstackBlocked() ? ["hyperstack"] : [];
+}
+
+/** A SQL condition true when `column` (a provider id) is not blocked in
+ * code, compared trimmed and lowercased like computeProviderBlocked. `param`
+ * is the placeholder bound to blockedComputeProviderIds(), e.g. "$2". Every
+ * SQL path that changes a VM's or volume's state or deletion intent, or
+ * queues work for it, outside the guarded worker dispatch uses it, so a
+ * blocked row is never selected (before any LIMIT) nor changed. */
+export function notBlockedProviderSql(
+  param: string,
+  column = "provider",
+): string {
+  return `NOT (lower(trim(COALESCE(${column},''))) = ANY(${param}::text[]))`;
 }
 
 /** Throws before anything is read or changed if the provider is blocked. */
@@ -71,7 +94,7 @@ function guardMethods<T extends object>(target: T, check: () => void): T {
 
 /** The Hyperstack adapter with the block checked first in every entry
  * point: getContext and each operation, each volume operation, and every
- * method of its cloud. A blocked call makes no Hyperstack call. */
+ * method of its cloud. A blocked call makes no Hyperstack call at all. */
 export function guardHyperstackAdapter(
   adapter: ManagedComputeProviderAdapter,
 ): ManagedComputeProviderAdapter {
