@@ -142,6 +142,23 @@ describe("hyperstackPriceIndex", () => {
     );
     expect([...prices.keys()]).toEqual(["Z"]);
   });
+
+  it("takes the higher price when a name has two active entries, in either order", () => {
+    const a = {
+      name: "L40",
+      original_value: "1.2",
+      start_time: null,
+      end_time: null,
+    };
+    const b = {
+      name: "L40",
+      original_value: "1.0",
+      start_time: null,
+      end_time: null,
+    };
+    expect(hyperstackPriceIndex([a, b], undefined, NOW).get("L40")).toBe(1.2);
+    expect(hyperstackPriceIndex([b, a], undefined, NOW).get("L40")).toBe(1.2);
+  });
 });
 
 describe("hyperstackVolumeUsdPerHour", () => {

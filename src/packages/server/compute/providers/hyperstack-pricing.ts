@@ -56,7 +56,9 @@ export function hyperstackPriceIndex(
     if (Number.isFinite(end) && end <= now) continue;
     const price = Number(entry[basis]);
     if (!entry.name || !Number.isFinite(price) || price < 0) continue;
-    index.set(entry.name, price);
+    // (two active entries for one name: the higher price, never the last
+    //  one read, so a customer price never depends on the pricebook's order)
+    index.set(entry.name, Math.max(price, index.get(entry.name) ?? price));
   }
   return index;
 }
