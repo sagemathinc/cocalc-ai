@@ -191,18 +191,29 @@ describe("reading a run's result", () => {
       exit_code: 1,
       alert: true,
     });
-    // (a run that ended another way, e.g. killed by the hub: alert on repeat)
-    expect(classifyRetentionResult({ exit_code: -1, stdout: "" })).toEqual({
-      kind: "error",
-      error_class: "failed",
-      exit_code: -1,
-    });
+  });
+
+  test("any other exit (a run killed, a panic, …) alerts at once", () => {
+    for (const exit_code of [-1, 101, 4, 137]) {
+      expect(classifyRetentionResult({ exit_code, stdout: "" })).toEqual({
+        kind: "error",
+        error_class: "failed",
+        exit_code,
+        alert: true,
+      });
+    }
+    // (a class it printed is kept, and alerts at once too)
     expect(
       classifyRetentionResult({
-        exit_code: 4,
-        stdout: out({ error: "failed" }),
+        exit_code: 101,
+        stdout: out({ error: "stale" }),
       }),
-    ).toEqual({ kind: "error", error_class: "failed", exit_code: 4 });
+    ).toEqual({
+      kind: "error",
+      error_class: "stale",
+      exit_code: 101,
+      alert: true,
+    });
   });
 
   test("exit 1 or 2 with any class but a lease alerts at once", () => {

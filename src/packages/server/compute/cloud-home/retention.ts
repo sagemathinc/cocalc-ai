@@ -30,10 +30,11 @@
 //   exit 1 (another run holds the volume's prune lease) are retried within
 //   the hour. snapshots-unreadable and rescue-unverified (exit 3), any
 //   other class at exit 1 or 2 (e.g. a prune that failed after retention
-//   changes were applied) and a HEAD problem (exit 5) alert the admins at
-//   once. Any failure that
-//   repeats (3 runs in a row, or 24 hours of them) alerts too; a successful
-//   run resets the count and clears the alert.
+//   changes were applied), a HEAD problem (exit 5) and any other exit (a
+//   run killed, a panic, a run that couldn't start) alert the admins at
+//   once. Any failure that repeats (3 runs in a row, 2 for
+//   reclaim-inconclusive, or 24 hours of them) alerts too; a successful run
+//   resets the count and clears the alert.
 //   history-orphaned (HEAD no longer reaches most of the history) stops
 //   retention for that volume until an operator clears retention_blocked;
 //   --allow-orphaned-history is never passed.
@@ -284,6 +285,8 @@ const ALERT_AT_ONCE: readonly RetentionErrorClass[] = [
  * alerted, whatever the class (a failure that repeats forever is never
  * silent). A successful run resets both. */
 export const RETENTION_ALERT_AFTER_FAILURES = 3;
+/** reclaim-inconclusive is retried once: its 2nd failed run in a row alerts */
+export const RETENTION_RECLAIM_ALERT_AFTER_FAILURES = 2;
 export const RETENTION_ALERT_AFTER_MS = 24 * 3600_000;
 
 export type RetentionOutcome =
@@ -362,12 +365,12 @@ export function classifyRetentionResult(result: {
     kind: "error",
     error_class: error ?? "failed",
     exit_code: result.exit_code,
-    // (exit 1 or 2 with any other class: the run may have applied changes
-    //  and then failed, so a person looks at once; anything else, e.g. a
-    //  run the hub killed, alerts only when it repeats)
-    ...(result.exit_code === 1 || result.exit_code === 2
-      ? { alert: true as const }
-      : {}),
+    // (exit 1 or 2 with any other class, or any other exit: a run killed
+    //  (-1), a panic (101), …: the run may have stopped after retention
+    //  changes were applied, so a person looks at once. A hub that exits
+    //  kills its runs as it goes and records no outcome, so a shutdown never
+    //  gets here.)
+    alert: true,
   };
 }
 
@@ -770,7 +773,7 @@ async function retainOne(
         300,
       ),
     });
-    return { kind: "error", error_class: "failed", exit_code: -1 };
+    return { kind: "error", error_class: "failed", exit_code: -1, alert: true };
   } finally {
     if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
     if (creds) {
@@ -831,7 +834,7 @@ async function alertRetention(
         // (a repeat's class may change from run to run: it isn't in the body,
         //  so the alert stays one alert; the volume's retention_error has it)
         when === "repeated"
-          ? `- it failed ${RETENTION_ALERT_AFTER_FAILURES} times in a row, or for ${RETENTION_ALERT_AFTER_MS / 3600_000} hours; it is still retried`
+          ? `- it failed ${RETENTION_ALERT_AFTER_FAILURES} runs in a row (${RETENTION_RECLAIM_ALERT_AFTER_FAILURES} when a reclaim was inconclusive), or for ${RETENTION_ALERT_AFTER_MS / 3600_000} hours; it is still retried`
           : `- class: ${error_class}`,
       ].join("\n"),
       reminderMinutes: 24 * 60,
@@ -924,7 +927,14 @@ async function recordRetentionOutcome(
             RETURNING retention_failures >= $2
                    OR retention_failing_since <= NOW() - $3 * interval '1 millisecond'
                    AS repeated`,
-          [volume.id, RETENTION_ALERT_AFTER_FAILURES, RETENTION_ALERT_AFTER_MS],
+          [
+            volume.id,
+            outcome.kind === "retry" &&
+            outcome.reason === "reclaim-inconclusive"
+              ? RETENTION_RECLAIM_ALERT_AFTER_FAILURES
+              : RETENTION_ALERT_AFTER_FAILURES,
+            RETENTION_ALERT_AFTER_MS,
+          ],
         );
         const why =
           outcome.kind === "retry" ? outcome.reason : outcome.error_class;

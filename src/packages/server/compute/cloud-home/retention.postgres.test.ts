@@ -112,6 +112,8 @@ case "$(cat "$d/mode")" in
   unknown3) printf '{"error": "something-new"}\\n'; exit 3 ;;
   silent3) exit 3 ;;
   head5) printf '{"error": "head"}\\n'; exit 5 ;;
+  reclaim) printf '{"error": "reclaim-inconclusive"}\\n'; exit 3 ;;
+  panic) echo "thread 'main' panicked" >&2; exit 101 ;;
   lease) printf '{"error": "lease-held"}\\n'; exit 1 ;;
   orphaned) printf '{"error": "history-orphaned"}\\n'; exit 1 ;;
   raw) printf '{"error": "s3 said: token=SECRET-IN-ERROR"}\\n'; exit 1 ;;
@@ -752,6 +754,98 @@ describePostgres(
       r = await row(v.id);
       expect(r.retention_failures).toBe(2);
       expect(mockAlerts).toEqual([]);
+    });
+
+    test("reclaim-inconclusive is retried once: its 2nd failed run in a row alerts", async () => {
+      const v = await readyVolume();
+      mode("reclaim");
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        outcomes: [{ id: v.id, kind: "retry", reason: "reclaim-inconclusive" }],
+      });
+      expect(mockAlerts).toEqual([]);
+      await due(v.id);
+      await runCloudVolumeRetention(deps());
+      expect((await row(v.id)).retention_failures).toBe(2);
+      expect(mockAlerts.length).toBe(1);
+      expect(mockAlerts[0].body).toMatch(/keeps failing/);
+      // (two runs of another retry class don't)
+      const w = await readyVolume();
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET retention_next_at=now() + interval '1 day' WHERE id=$1",
+        [v.id],
+      );
+      mockAlerts.length = 0;
+      mode("stale");
+      await runCloudVolumeRetention(deps());
+      await due(w.id);
+      await runCloudVolumeRetention(deps());
+      expect((await row(w.id)).retention_failures).toBe(2);
+      expect(mockAlerts).toEqual([]);
+    });
+
+    test("a run killed (-1) or a panic (101) alerts at once", async () => {
+      const v = await readyVolume();
+      mode("panic");
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        outcomes: [
+          {
+            id: v.id,
+            kind: "error",
+            error_class: "failed",
+            exit_code: 101,
+            alert: true,
+          },
+        ],
+      });
+      expect(mockAlerts.length).toBe(1);
+      expect(mockAlerts[0].body).toContain("class: failed");
+      expect((await row(v.id)).retention_failures).toBe(1);
+      await pool.query("DELETE FROM compute_cloud_volumes");
+
+      // killed: the runner reports -1 (as hub-run.ts does for a kill)
+      const w = await readyVolume();
+      mockAlerts.length = 0;
+      expect(
+        await runCloudVolumeRetention({
+          ...deps(),
+          runner: withPolicy(async () => ({ exit_code: -1, stdout: "" })),
+        }),
+      ).toEqual({
+        outcomes: [
+          {
+            id: w.id,
+            kind: "error",
+            error_class: "failed",
+            exit_code: -1,
+            alert: true,
+          },
+        ],
+      });
+      expect(mockAlerts.length).toBe(1);
+      await pool.query("DELETE FROM compute_cloud_volumes");
+
+      // couldn't start (the hub's own failure, e.g. the mint): -1 too
+      const x = await readyVolume();
+      mockAlerts.length = 0;
+      expect(
+        await runCloudVolumeRetention({
+          ...deps(),
+          mint: (async () => {
+            throw new Error("mint failed");
+          }) as any,
+        }),
+      ).toEqual({
+        outcomes: [
+          {
+            id: x.id,
+            kind: "error",
+            error_class: "failed",
+            exit_code: -1,
+            alert: true,
+          },
+        ],
+      });
+      expect(mockAlerts.length).toBe(1);
     });
 
     test("failures that last 24 hours alert, even fewer than 3 runs", async () => {
