@@ -30,14 +30,22 @@ export function isProviderBlockedError(err: unknown): boolean {
   return (err as any)?.code === "provider_blocked";
 }
 
+// The provider id is compared with spaces, tabs, carriage returns and
+// newlines trimmed from both ends, then lowercased: exactly the same in
+// TypeScript and in SQL (btrim with these characters), so the two can't
+// disagree about a row.
+const PROVIDER_TRIM = /^[ \t\r\n]+|[ \t\r\n]+$/g;
+const PROVIDER_TRIM_SQL = "E' \\t\\r\\n'";
+
+function normalizedProviderId(provider: unknown): string {
+  return `${provider ?? ""}`.replace(PROVIDER_TRIM, "").toLowerCase();
+}
+
 /** Whether every path of this provider is blocked in code (only Hyperstack,
- * while ./hyperstack-block says so). The id is compared trimmed and
- * lowercased, so a differently written id is never let through. */
+ * while ./hyperstack-block says so). The id is normalized as above, so a
+ * differently written id is never let through. */
 export function computeProviderBlocked(provider: unknown): boolean {
-  return (
-    `${provider ?? ""}`.trim().toLowerCase() === "hyperstack" &&
-    hyperstackBlocked()
-  );
+  return normalizedProviderId(provider) === "hyperstack" && hyperstackBlocked();
 }
 
 /** The provider ids blocked in code, for SQL (bind it to the placeholder of
@@ -47,7 +55,7 @@ export function blockedComputeProviderIds(): string[] {
 }
 
 /** A SQL condition true when `column` (a provider id) is not blocked in
- * code, compared trimmed and lowercased like computeProviderBlocked. `param`
+ * code, normalized exactly like computeProviderBlocked. `param`
  * is the placeholder bound to blockedComputeProviderIds(), e.g. "$2". Every
  * SQL path that changes a VM's or volume's state or deletion intent, or
  * queues work for it, outside the guarded worker dispatch uses it, so a
@@ -56,7 +64,7 @@ export function notBlockedProviderSql(
   param: string,
   column = "provider",
 ): string {
-  return `NOT (lower(trim(COALESCE(${column},''))) = ANY(${param}::text[]))`;
+  return `NOT (lower(btrim(COALESCE(${column},''), ${PROVIDER_TRIM_SQL})) = ANY(${param}::text[]))`;
 }
 
 /** Throws before anything is read or changed if the provider is blocked. */
