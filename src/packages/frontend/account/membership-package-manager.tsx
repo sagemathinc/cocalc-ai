@@ -1023,7 +1023,13 @@ export function ClaimableMembershipPackagesPanel({
   const [claimables, setClaimables] = useState<ClaimableMembershipPackage[]>(
     [],
   );
+  // Each load gets a generation; only the newest one may update the panel,
+  // so a slow earlier response can't bring back actions that a later load
+  // (e.g. after a request made elsewhere) already replaced.
+  const claimablesGenerationRef = useRef(0);
   async function refreshClaimables() {
+    const generation = ++claimablesGenerationRef.current;
+    const isLatest = () => generation === claimablesGenerationRef.current;
     if (!account_id) {
       setClaimables([]);
       setLoading(false);
@@ -1037,14 +1043,20 @@ export function ClaimableMembershipPackagesPanel({
         include_claimed_site_license_pools: true,
         ...(siteOnly ? { site_only: true } : {}),
       });
+      if (!isLatest()) return;
       setClaimables(nextClaimables);
       onSiteLicenseTitleChange?.(
         getClaimableSiteLicenseDisplayName(nextClaimables[0]),
       );
     } catch (err) {
+      if (!isLatest()) return;
+      // don't keep offering actions from an older, possibly stale load
+      setClaimables([]);
       setError(`${err}`);
     } finally {
-      setLoading(false);
+      if (isLatest()) {
+        setLoading(false);
+      }
     }
   }
 

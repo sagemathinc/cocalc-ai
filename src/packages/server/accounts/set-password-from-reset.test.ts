@@ -50,6 +50,24 @@ it("updates only when the reset email is still current", async () => {
   });
 });
 
+it("never sets the password of a banned account on its home row", async () => {
+  // a banned row matches nothing, so the update changes zero rows
+  query.mockResolvedValue({ rowCount: 0 });
+
+  await expect(
+    setPasswordFromReset({
+      account_id: "00000000-0000-4000-8000-000000000001",
+      email_address: "user@example.com",
+      password: "not-used-by-mock",
+    }),
+  ).rejects.toThrow("Password reset no longer valid");
+  expect(query).toHaveBeenCalledWith(
+    expect.stringContaining("AND banned IS NOT TRUE"),
+    expect.any(Array),
+  );
+  expect(endOtherSessions).not.toHaveBeenCalled();
+});
+
 it("rejects a reset after the account email changes", async () => {
   query.mockResolvedValue({ rowCount: 0 });
 

@@ -1,6 +1,9 @@
 /** @jest-environment jsdom */
 
-import { getProjectDefaultsItems } from "../membership-status";
+import {
+  formatIncludedAiLimit,
+  getProjectDefaultsItems,
+} from "../membership-status";
 
 describe("membership status project defaults", () => {
   it("shows only cocalc-ai project runtime defaults", () => {
@@ -31,5 +34,22 @@ describe("membership status project defaults", () => {
         value: "10 GB",
       },
     ]);
+  });
+});
+
+describe("membership AI limits follow the site-funded Codex setting", () => {
+  it("ON: shows the tier's included AI units", () => {
+    expect(formatIncludedAiLimit(50, true)).toBe("50 units");
+    expect(formatIncludedAiLimit(0, true)).toBe(
+      "None: bring your own subscription",
+    );
+  });
+
+  it("OFF: never shows AI as included, whatever the tier", () => {
+    for (const limit of [50, 0, undefined]) {
+      expect(formatIncludedAiLimit(limit, false)).toBe(
+        "None: bring your own subscription",
+      );
+    }
   });
 });

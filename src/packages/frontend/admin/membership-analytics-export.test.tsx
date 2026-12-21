@@ -153,7 +153,15 @@ describe("membership analytics export", () => {
         {
           day: "2026-08-10",
           measure: "contracted",
+          currency: "usd",
           amount_cents: 900,
+          source_count: 1,
+        },
+        {
+          day: "2026-08-10",
+          measure: "contracted",
+          currency: "gbp",
+          amount_cents: 700,
           source_count: 1,
         },
       ],
@@ -173,10 +181,25 @@ describe("membership analytics export", () => {
       compute_revenue_rows: [{ day: "2026-08-10", revenue_cents: 1250 }],
       compute_usage_rows: [{ day: "2026-08-10", running_unit_seconds: 86_400 }],
       site_license_revenue_rows: [
-        { day: "2026-08-10", measure: "contracted", amount_cents: 900 },
+        {
+          day: "2026-08-10",
+          measure: "contracted",
+          currency: "usd",
+          amount_cents: 900,
+        },
+        {
+          day: "2026-08-10",
+          measure: "contracted",
+          currency: "gbp",
+          amount_cents: 700,
+        },
       ],
     });
     const csv = revenueAnalyticsDailyExportCsv(combined);
+    // Every money row names its currency; GBP is exported as-is, not converted.
+    expect(csv.split("\n")[0]).toContain("amount_cents,currency");
+    expect(csv).toMatch(/site-license-accounting,2026-08-10,.*,700,gbp,/);
+    expect(csv).toMatch(/compute-revenue,2026-08-10,.*,usd,/);
     expect(csv).toContain("compute-revenue");
     expect(csv).toContain("compute-usage");
     expect(csv).toContain("site-license-accounting");

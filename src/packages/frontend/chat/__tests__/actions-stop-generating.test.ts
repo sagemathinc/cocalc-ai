@@ -181,7 +181,7 @@ describe("shouldOptimisticallyStopGeneratingLocally", () => {
     expect(actions.store.setState).not.toHaveBeenCalled();
   });
 
-  it("does not target a replacement turn after a voice stop becomes stale", async () => {
+  it("does not target a replacement turn after a targeted stop becomes stale", async () => {
     const message = runningCodexMessage();
     const actions = makeActions(message);
     await expect(
@@ -194,7 +194,7 @@ describe("shouldOptimisticallyStopGeneratingLocally", () => {
     expect(actions.syncdb.set).not.toHaveBeenCalled();
   });
 
-  it("passes the spoken turn identity to the backend for an atomic stop", async () => {
+  it("passes the targeted turn identity to the backend for an atomic stop", async () => {
     const message = runningCodexMessage();
     const actions = makeActions(message);
     mockInterruptAcp.mockResolvedValueOnce({ ok: false, state: "stale" });

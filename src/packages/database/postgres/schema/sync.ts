@@ -29,6 +29,10 @@ import {
   ensureCommercialQuoteLifecycleSchema,
 } from "./commercial-quote-lifecycle";
 import {
+  commercialCurrencySchemaNeedsSync,
+  ensureCommercialCurrencySchema,
+} from "./commercial-currency";
+import {
   ensureSiteLicenseSchemaData,
   siteLicenseSchemaDataNeedsSync,
 } from "./site-licenses";
@@ -494,6 +498,21 @@ export async function syncSchema(
     if (dbSchema.agent_identities != null) {
       await ensureAgentIdentityRecoverySchema(db);
     }
+    if (
+      dbSchema.commercial_orders != null &&
+      dbSchema.commercial_quotes != null &&
+      dbSchema.commercial_invoices != null &&
+      dbSchema.commercial_payments != null
+    ) {
+      // Must run BEFORE the generic constraint convergence below: the named
+      // currency allowlist checks are also declared as pg_constraints, and the
+      // generic pass would otherwise add them with a plain, immediately
+      // validated ADD CHECK outside a transaction and without lock_timeout.
+      // This step adds, validates and swaps out the legacy USD-only guards on
+      // all four tables in one transaction, so the generic pass then finds
+      // the named checks already present and does nothing.
+      await ensureCommercialCurrencySchema(db);
+    }
     // Constraints are synchronized after all tables and columns exist. This
     // supports cross-table references without coupling correctness to import
     // order and keeps application request paths free of schema mutations.
@@ -707,6 +726,16 @@ export async function schemaNeedsSync(
       (await commercialQuoteLifecycleSchemaNeedsSync(db))
     ) {
       dbg("detected stale commercial quote lifecycle guard");
+      return true;
+    }
+    if (
+      dbSchema.commercial_orders != null &&
+      dbSchema.commercial_quotes != null &&
+      dbSchema.commercial_invoices != null &&
+      dbSchema.commercial_payments != null &&
+      (await commercialCurrencySchemaNeedsSync(db))
+    ) {
+      dbg("detected legacy USD-only commercial currency guard");
       return true;
     }
     if (

@@ -24,6 +24,7 @@ describe("commercial receivables action capabilities", () => {
   it("classifies every public seed action except the internal Stripe webhook", () => {
     expect(Object.keys(COMMERCIAL_ACTION_CAPABILITIES).sort()).toEqual(
       [
+        "acceptStripeQuote",
         "addNote",
         "approve",
         "assign",
@@ -31,8 +32,8 @@ describe("commercial receivables action capabilities", () => {
         "cancel",
         "cancelStripeQuote",
         "create",
-        "createPreview",
         "createInvoiceDraft",
+        "createPreview",
         "createStripeQuote",
         "diagnostics",
         "downloadDocument",
@@ -42,10 +43,9 @@ describe("commercial receivables action capabilities", () => {
         "fulfillmentPreview",
         "get",
         "invoicePreview",
+        "issueManualInvoice",
         "issueQuote",
         "issueQuoteLink",
-        "revokeQuoteLink",
-        "issueManualInvoice",
         "linkExistingInvoice",
         "list",
         "listAssignees",
@@ -57,12 +57,14 @@ describe("commercial receivables action capabilities", () => {
         "reconcileStripeQuote",
         "recordManualPayment",
         "recordMembershipFulfillment",
-        "revise",
         "resolveProviderOperation",
         "retryStripeEvent",
+        "revise",
+        "revokeQuoteLink",
         "sendInvoice",
-        "stripeQuotePreview",
+        "siteLicenseRevenueAnalytics",
         "stripeBillingPreview",
+        "stripeQuotePreview",
         "syncStripeBilling",
         "update",
         "updateBillingDetails",
@@ -71,7 +73,6 @@ describe("commercial receivables action capabilities", () => {
         "voidDocument",
         "voidInvoice",
         "voidQuote",
-        "acceptStripeQuote",
       ].sort(),
     );
   });
@@ -101,5 +102,19 @@ describe("commercial receivables action capabilities", () => {
       "reconciliation",
     );
     expect(COMMERCIAL_ACTION_CAPABILITIES.stripeQuotePreview).toBe("visible");
+  });
+});
+
+describe("commercial action coverage", () => {
+  it("classifies every action the seed dispatcher handles, except the internal Stripe webhook", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const source = readFileSync(join(__dirname, "dispatch.ts"), "utf8");
+    const dispatched = [...source.matchAll(/case "([A-Za-z]+)"/g)]
+      .map((match) => match[1])
+      .filter((action) => action !== "stripeWebhook");
+    for (const action of new Set(dispatched)) {
+      expect(COMMERCIAL_ACTION_CAPABILITIES).toHaveProperty(action);
+    }
   });
 });

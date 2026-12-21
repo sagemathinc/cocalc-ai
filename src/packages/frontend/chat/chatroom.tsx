@@ -38,9 +38,6 @@ import { artifactFeedbackPrompt } from "@cocalc/chat";
 import { ChatRoomComposer } from "./composer";
 import { AgentMemoryOffer } from "@cocalc/frontend/account/agent-memory-offer";
 import { ChatSpeechPlayer } from "./audio/chat-speech-player";
-import { ChatLiveVoice } from "./live-voice";
-import { projectLiveVoiceMessages } from "./live-voice-messages";
-import { waitForCommentAcceptance } from "./comment-send-status";
 import { SpeechPaneContext } from "./audio/speech-pane-context";
 import { ChatRoomLayout } from "./chatroom-layout";
 import { ChatRoomSidebarContent } from "./chatroom-sidebar";
@@ -72,10 +69,7 @@ import {
   readerReplyContext,
   readerTurnKey,
 } from "./reader-viewed-turn";
-import {
-  ChatRoomThreadPanel,
-  resolveSelectedThreadRunningCodexMessage,
-} from "./chatroom-thread-panel";
+import { ChatRoomThreadPanel } from "./chatroom-thread-panel";
 import { ChatFontSizeControls } from "./chat-font-size-controls";
 import {
   getDefaultNewThreadSetup,
@@ -898,16 +892,6 @@ function ChatPanelContent({
   ]);
 
   const [composerSession, setComposerSession] = useState(0);
-  const [voiceOptionsOpen, setVoiceOptionsOpen] = useState(false);
-  const [dictationBusy, setDictationBusy] = useState(false);
-  const [dictationAvailable, setDictationAvailable] = useState(false);
-  const dictationStartRef = useRef<(() => void) | undefined>(undefined);
-  const registerDictationStart = useCallback(
-    (start: (() => void) | undefined) => {
-      dictationStartRef.current = start;
-    },
-    [],
-  );
   const codexNewChatDefaultsSetting = useAccountOtherSetting(
     OTHER_SETTINGS_CODEX_NEW_CHAT_DEFAULTS,
   );
@@ -1373,7 +1357,6 @@ function ChatPanelContent({
     () => normalizeThreadKey(selectedThreadKey),
     [selectedThreadKey],
   );
-  useEffect(() => setVoiceOptionsOpen(false), [selectedThreadId]);
   const selectedAttentionRecords = useMemo(
     () =>
       selectedThreadId
@@ -1534,15 +1517,6 @@ function ChatPanelContent({
         ? (actions.getMessagesInThread(selectedThreadLookupKey) ?? [])
         : [],
     [actions, selectedThreadLookupKey, messages],
-  );
-  const liveVoiceMessages = useMemo(
-    () =>
-      projectLiveVoiceMessages(
-        selectedThreadMessages,
-        selectedThreadId ?? "",
-        acpState,
-      ),
-    [selectedThreadMessages, selectedThreadId, acpState],
   );
   const hasRunningAcpTurn = useMemo(() => {
     return hasActiveAcpTurnForComposer({
@@ -1962,122 +1936,6 @@ function ChatPanelContent({
       };
     };
     return resolveFromThreadKey(selectedThreadKey);
-  }
-
-  async function sendVoiceTask(
-    text: string,
-    isCurrentThread: () => boolean,
-    signal: AbortSignal,
-  ): Promise<{ message_id: string; kind: "guidance" | "work" }> {
-    if (
-      readOnly ||
-      !selectedThreadId ||
-      !isCurrentThread() ||
-      selectedThreadMetadata?.agent_kind !== "acp" ||
-      !aiAgentPolicyAllowed
-    ) {
-      throw new Error(
-        "Select an available Codex thread before speaking a task.",
-      );
-    }
-    if (isCodexPaymentSourceNeedsUserConfiguration(codexPaymentSource)) {
-      refreshCodexPaymentSource?.();
-      setCodexPaymentConfigOpen(true);
-      throw new Error("Configure this agent's payment source in chat first.");
-    }
-    await ensureProjectRunningForCodex({ project_id, redux });
-    if (!isCurrentThread())
-      throw new Error("The selected agent changed. Start a new voice call.");
-    const guidance = hasRunningAcpTurn;
-    const { parent_message_id } = resolveReplyTarget(guidance);
-    const chatIdentity = actions.reserveChatSendIdentity({
-      reply_thread_id: selectedThreadId,
-    });
-    const sent = actions.sendChat({
-      reply_thread_id: selectedThreadId,
-      parent_message_id,
-      input: text,
-      send_mode: guidance ? "immediate" : undefined,
-      acpConfigOverride: selectedThreadMetadata.acp_config ?? undefined,
-      chatIdentity,
-      skipDraftDelete: true,
-    });
-    if (!sent) throw new Error("The agent did not accept the spoken task.");
-    await waitForCommentAcceptance(actions, chatIdentity.message_id, signal);
-    return {
-      message_id: chatIdentity.message_id,
-      kind: guidance ? ("guidance" as const) : ("work" as const),
-    };
-  }
-
-  async function interruptVoiceTurn(
-    target: { message_id: string; message_date: string; session_id?: string },
-    isCurrentThread: () => boolean,
-    signal: AbortSignal,
-  ): Promise<boolean> {
-    if (
-      readOnly ||
-      !selectedThreadId ||
-      !isCurrentThread() ||
-      signal.aborted ||
-      selectedThreadMetadata?.agent_kind !== "acp"
-    )
-      throw new Error("The selected agent changed.");
-    const running = resolveSelectedThreadRunningCodexMessage(
-      selectedThreadMessages,
-      acpState,
-    );
-    if (!running || field<string>(running, "message_id") !== target.message_id)
-      return false;
-    const date = dateValue(running);
-    if (!date || date.toISOString() !== target.message_date) return false;
-    const sessionId =
-      field<string>(running, "acp_thread_id") ??
-      resolveAgentSessionIdForThread({
-        actions,
-        threadId: selectedThreadId,
-        threadKey: selectedThreadKey ?? selectedThreadId,
-        persistedSessionId: selectedThreadMetadata?.acp_config?.sessionId,
-      });
-    if (
-      !sessionId ||
-      (target.session_id && target.session_id !== sessionId) ||
-      !isCurrentThread() ||
-      signal.aborted
-    )
-      throw new Error("The selected agent changed.");
-    const accepted = await actions.languageModelStopGenerating(date, {
-      threadId: sessionId,
-      senderId: field<string>(running, "sender_id"),
-      expectedMessageId: target.message_id,
-      expectedSessionId: target.session_id,
-    });
-    if (!accepted) throw new Error("The interrupt was not accepted.");
-    return true;
-  }
-
-  function captureVoiceInterruptTarget() {
-    if (!selectedThreadId) return undefined;
-    const running = resolveSelectedThreadRunningCodexMessage(
-      selectedThreadMessages,
-      acpState,
-    );
-    if (!running) return undefined;
-    const date = dateValue(running);
-    const message_id = field<string>(running, "message_id");
-    if (!date || !message_id) return undefined;
-    return {
-      message_id,
-      message_date: date.toISOString(),
-      session_id:
-        field<string>(running, "acp_thread_id") ??
-        resolveAgentSessionIdForThread({
-          actions,
-          threadId: selectedThreadId,
-          threadKey: selectedThreadKey ?? selectedThreadId,
-          persistedSessionId: selectedThreadMetadata?.acp_config?.sessionId,
-        }),
-    };
   }
 
   async function sendMessage(
@@ -2836,24 +2694,6 @@ function ChatPanelContent({
         projectId={project_id}
         threadId={selectedThreadId ?? undefined}
       />
-      {selectedThreadMetadata?.agent_kind === "acp" && !effectiveReadOnly && (
-        <ChatLiveVoice
-          projectId={project_id}
-          threadId={selectedThreadId ?? ""}
-          messages={liveVoiceMessages}
-          threadRunning={hasRunningAcpTurn}
-          onDelegate={sendVoiceTask}
-          onInterrupt={interruptVoiceTurn}
-          onInterruptTarget={captureVoiceInterruptTarget}
-          visible={isVisible && tabIsVisible && isChatForeground}
-          panelOpen={voiceOptionsOpen && selectedThreadResolved == null}
-          onClose={() => setVoiceOptionsOpen(false)}
-          onDictate={
-            dictationAvailable ? () => dictationStartRef.current?.() : undefined
-          }
-          dictationBusy={dictationBusy}
-        />
-      )}
       {selectedThreadResolved != null ? (
         <ResolvedThreadNotice resolved={selectedThreadResolved} />
       ) : !readOnly ? (
@@ -2912,15 +2752,6 @@ function ChatPanelContent({
             codexPaymentSource={codexPaymentSource}
             codexPaymentSourceLoading={codexPaymentSourceLoading}
             refreshCodexPaymentSource={refreshCodexPaymentSource}
-            voiceOptionsOpen={voiceOptionsOpen}
-            onToggleVoiceOptions={
-              selectedThreadMetadata?.agent_kind === "acp"
-                ? () => setVoiceOptionsOpen((open) => !open)
-                : undefined
-            }
-            onDictationStartReady={registerDictationStart}
-            onDictationBusyChange={setDictationBusy}
-            onDictationAvailabilityChange={setDictationAvailable}
             onOpenCodexPaymentConfig={() => {
               refreshCodexPaymentSource?.();
               setCodexPaymentConfigOpen(true);

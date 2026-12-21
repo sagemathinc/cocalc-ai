@@ -63,6 +63,13 @@ MANUAL PAYMENTS:
 
 import maintainSubscriptionRenewals from "./subscription-renewal-worker";
 import send, { url } from "@cocalc/server/messages/send";
+import { getSupportAccountId } from "@cocalc/server/messages/support-account";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { getTransactionClient } from "@cocalc/database/pool";
+import {
+  createNotificationEventGraphInTransaction,
+  resolveNotificationTargetHomeBays,
+} from "@cocalc/database/postgres/notifications-core";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import getPool from "@cocalc/database/pool";
@@ -118,22 +125,25 @@ export default async function maintainSubscriptions({
 
 // UPCOMING NOTIFICATIONS (see above)
 
+// The reminder is a billing notice: always emailed, like other billing
+// email (product decision, Dec 2026).
+export const RENEWAL_REMINDER_NOTICE_TYPE = "billing_subscription_renewal";
+// After a failed reminder, wait this long before trying that subscription
+// again (so one failing subscription can't retry every few minutes).
+const RENEWAL_REMINDER_RETRY = "1 hour";
+
 export async function sendUpcomingRenewalNotifications({
   limit = Number.POSITIVE_INFINITY,
 }: { limit?: number } = {}) {
   logger.debug("sendUpcomingRenewalNotifications");
-  const { support_account_id: from_id, site_name } = await getServerSettings();
-  if (from_id == null) {
-    throw Error("configure the support account_id in admin settings.");
-  }
+  const { site_name } = await getServerSettings();
 
   // Find each subscription that has status not 'canceled' and current_period_end
-  // is within the next 7 days.
+  // is within the next 7 days, and isn't waiting out a failed attempt.
 
   const pool = getPool();
   const { billingAccountsTable } = await import("./billing-account");
   const accountTable = billingAccountsTable();
-  const cutoff = "1 week";
   const bounded = Number.isFinite(limit);
   const query = `
     SELECT id, cost, interval, metadata, account_id, current_period_end
@@ -149,9 +159,8 @@ export async function sendUpcomingRenewalNotifications({
         SELECT 1 FROM billing_authority_account_fences AS fence
         WHERE fence.account_id=subscriptions.account_id AND fence.frozen
       ) AND
-      current_period_end > NOW() AND
-      current_period_end <= NOW() + INTERVAL '${cutoff}' AND
-      (renewal_email IS NULL OR renewal_email < NOW() - INTERVAL '${cutoff}')
+      ${REMINDER_DUE_SQL} AND
+      (renewal_reminder_retry_at IS NULL OR renewal_reminder_retry_at <= NOW())
     ORDER BY current_period_end, id
     ${bounded ? "LIMIT $1" : ""}
   `;
@@ -165,23 +174,67 @@ export async function sendUpcomingRenewalNotifications({
     "subscriptions",
   );
 
-  for (const {
-    id,
-    cost,
-    interval,
-    metadata,
+  // One failing subscription must not stop the others: each is tried on its
+  // own, a failure sets its backoff, and the run reports one count at the end.
+  const failed: number[] = [];
+  for (const row of rows) {
+    try {
+      await sendRenewalReminder({ ...row, site_name });
+    } catch (err) {
+      failed.push(row.id);
+      logger.warn("renewal reminder failed; will retry later", {
+        subscription_id: row.id,
+      });
+      await pool
+        .query(
+          `UPDATE subscriptions
+              SET renewal_reminder_retry_at = NOW() + INTERVAL '${RENEWAL_REMINDER_RETRY}'
+            WHERE id=$1`,
+          [row.id],
+        )
+        .catch(() => undefined);
+    }
+  }
+  if (failed.length > 0) {
+    throw Error(
+      `${failed.length} renewal ${failed.length == 1 ? "reminder" : "reminders"} failed (subscription ids ${failed.join(", ")}); each retries after ${RENEWAL_REMINDER_RETRY}`,
+    );
+  }
+}
+
+// A reminder is due when the period ends within a week and none was sent in
+// the last week.
+const REMINDER_DUE_SQL = `
+  current_period_end > NOW() AND
+  current_period_end <= NOW() + INTERVAL '1 week' AND
+  (renewal_email IS NULL OR renewal_email < NOW() - INTERVAL '1 week')`;
+
+async function sendRenewalReminder({
+  id,
+  cost,
+  interval,
+  metadata,
+  account_id,
+  current_period_end,
+  site_name,
+}: {
+  id: number;
+  cost;
+  interval;
+  metadata;
+  account_id: string;
+  current_period_end: Date;
+  site_name: string;
+}): Promise<void> {
+  const subject = `Upcoming ${site_name} Subscription Renewal - Id ${id}`;
+  const { name } = await getUser(account_id);
+  const renewalDate = formatRenewalDate(current_period_end);
+  const paymentNotice = await getRenewalPaymentNotice({
     account_id,
+    cost,
     current_period_end,
-  } of rows) {
-    const subject = `Upcoming ${site_name} Subscription Renewal - Id ${id}`;
-    const { name } = await getUser(account_id);
-    const renewalDate = formatRenewalDate(current_period_end);
-    const paymentNotice = await getRenewalPaymentNotice({
-      account_id,
-      cost,
-      current_period_end,
-    });
-    const body = `
+  });
+  const body = `
 Hello ${name},
 
 Your ${interval}ly subscription will **automatically renew** on ${renewalDate}.
@@ -195,18 +248,85 @@ You can also cancel or change your subscription:
 ### Details
 
 - ${interval == "month" ? "Monthly" : "Yearly"} Subscription (id=${
-      id
-    }) for ${moneyToCurrency(cost)}/${interval}
+    id
+  }) for ${moneyToCurrency(cost)}/${interval}
 - ${await describeSubscription(metadata)}
 `;
 
-    logger.debug("sendUpcomingRenewalNotifications to ", name);
-    //console.log(subject, "\n", body);
-    await send({ to_ids: [account_id], from_id, subject, body });
-    await pool.query(
-      "UPDATE subscriptions SET renewal_email=NOW() WHERE id=$1",
+  // Exactly once per reminder: the billing notice (which is what gets
+  // emailed) and the renewal_email stamp are written in one transaction,
+  // with the subscription row locked and the reminder re-checked as still
+  // due.  A retry after any failure finds either both or neither.
+  const source_bay_id = getConfiguredBayId();
+  const target_home_bays = await resolveNotificationTargetHomeBays({
+    account_ids: [account_id],
+    default_bay_id: source_bay_id,
+  });
+  const support_account_id = await getSupportAccountId();
+  const db = await getTransactionClient();
+  let sent = false;
+  try {
+    const { rows } = await db.query(
+      `SELECT id FROM subscriptions
+        WHERE id=$1 AND status != 'canceled' AND ${REMINDER_DUE_SQL}
+        FOR UPDATE`,
       [id],
     );
+    if (rows.length > 0) {
+      const summary = {
+        title: subject,
+        body_markdown: body,
+        severity: "info",
+        notice_type: RENEWAL_REMINDER_NOTICE_TYPE,
+        origin_label: "Billing",
+        subscription_id: id,
+      };
+      await createNotificationEventGraphInTransaction({
+        db,
+        input: {
+          kind: "account_notice",
+          source_bay_id,
+          source_project_id: null,
+          actor_account_id: support_account_id ?? null,
+          origin_kind: "system",
+          payload_json: summary,
+          targets: [
+            {
+              target_account_id: account_id,
+              target_home_bay_id: target_home_bays[account_id],
+              dedupe_key: `renewal-reminder:${id}:${new Date(current_period_end).toISOString()}:${account_id}`,
+              summary_json: summary,
+            },
+          ],
+        },
+      });
+      await db.query(
+        `UPDATE subscriptions
+            SET renewal_email=NOW(), renewal_reminder_retry_at=NULL
+          WHERE id=$1`,
+        [id],
+      );
+      sent = true;
+    }
+    await db.query("COMMIT");
+  } catch (err) {
+    await db.query("ROLLBACK").catch(() => undefined);
+    throw err;
+  } finally {
+    db.release();
+  }
+  if (!sent) return;
+  logger.debug("sendRenewalReminder sent", { subscription_id: id });
+  // The same text in the CoCalc inbox.  An explicit sender makes it a plain
+  // message, so it isn't mirrored into a second notice (or a second email).
+  // Best effort: the notice above is what must not be lost.
+  if (support_account_id) {
+    await send({
+      to_ids: [account_id],
+      from_id: support_account_id,
+      subject,
+      body,
+    }).catch(() => undefined);
   }
 }
 

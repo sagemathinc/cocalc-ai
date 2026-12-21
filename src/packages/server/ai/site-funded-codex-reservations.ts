@@ -185,10 +185,13 @@ async function expireCurrentPeriodSpeechReservations({
   client: DbClient;
   periodStart: Date;
 }): Promise<void> {
+  // Holds without an expiry ('infinity') were made only by the removed live
+  // voice feature, whose own cleanup released them; expire any left over.
   const { rows } = await client.query(
     `UPDATE site_ai_speech_reservations SET
        status='expired', completed_at=NOW()
-     WHERE period_start=$1 AND status='active' AND expires_at<=NOW()
+     WHERE period_start=$1 AND status='active'
+       AND (expires_at<=NOW() OR expires_at='infinity')
      RETURNING reserved_microusd`,
     [periodStart],
   );
@@ -627,8 +630,8 @@ export async function reserveSiteFundedCodexTurn(
       return denied(
         weeklyExhausted ? "account_limit_7d" : "account_limit_5h",
         weeklyExhausted
-          ? `You have used your weekly included AI allowance. Wait for usage to reset, upgrade your CoCalc membership, or ${words.alternative}.`
-          : `You have used your 5-hour included AI allowance. Wait for usage to reset, upgrade your CoCalc membership, or ${words.alternative}.`,
+          ? `You have used your weekly included AI allowance. Wait for usage to reset, or ${words.alternative}.`
+          : `You have used your 5-hour included AI allowance. Wait for usage to reset, or ${words.alternative}.`,
       );
     }
     // A rolling turn's policy keeps its ceiling: it holds `requested` now
@@ -648,7 +651,7 @@ export async function reserveSiteFundedCodexTurn(
       await client.query("ROLLBACK");
       return denied(
         "global_pool",
-        `CoCalc's included ${words.product} capacity is temporarily exhausted. Try again after the weekly pool resets, upgrade your CoCalc membership for more included ${words.model} usage, or ${words.alternative}.`,
+        `CoCalc's included ${words.product} capacity is temporarily exhausted. Try again after the weekly pool resets, or ${words.alternative}.`,
       );
     }
     if (
@@ -661,7 +664,7 @@ export async function reserveSiteFundedCodexTurn(
       return denied(
         "global_pool",
         opts.poolId === "site-funded-codex-free"
-          ? `Free included ${words.product} capacity is temporarily exhausted. Try again after the weekly pool resets, upgrade your CoCalc membership for more included ${words.model} usage, or ${words.alternative}.`
+          ? `Free included ${words.product} capacity is temporarily exhausted. Try again after the weekly pool resets, or ${words.alternative}.`
           : `Included ${words.product} capacity for paid memberships is temporarily exhausted. Try again after the weekly pool resets or ${words.alternative}.`,
       );
     }
@@ -1158,13 +1161,13 @@ export async function extendSiteFundedCodexTurn(
     if (remaining7d <= 0) {
       return await denied(
         "account_limit_7d",
-        `You have used your weekly included AI allowance. Wait for usage to reset, upgrade your CoCalc membership, or ${words.alternative}.`,
+        `You have used your weekly included AI allowance. Wait for usage to reset, or ${words.alternative}.`,
       );
     }
     if (remaining5h <= 0) {
       return await denied(
         "account_limit_5h",
-        `You have used your 5-hour included AI allowance. Wait for usage to reset, upgrade your CoCalc membership, or ${words.alternative}.`,
+        `You have used your 5-hour included AI allowance. Wait for usage to reset, or ${words.alternative}.`,
       );
     }
     const periods = await client.query(
@@ -1184,7 +1187,7 @@ export async function extendSiteFundedCodexTurn(
     if (poolRoom <= 0) {
       return await denied(
         "global_pool",
-        `CoCalc's included ${words.product} capacity is temporarily exhausted. Try again after the weekly pool resets, upgrade your CoCalc membership for more included ${words.model} usage, or ${words.alternative}.`,
+        `CoCalc's included ${words.product} capacity is temporarily exhausted. Try again after the weekly pool resets, or ${words.alternative}.`,
       );
     }
     let keyRoom = Number.MAX_SAFE_INTEGER;

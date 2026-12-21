@@ -19,6 +19,12 @@ const mockReserveCommercialProviderOperation = jest.fn();
 const mockSetCommercialProviderOperationStatus = jest.fn();
 const mockUpdateCommercialInvoiceProvider = jest.fn();
 const mockRecordManualCommercialPayment = jest.fn();
+const mockGetCommercialProviderOperationByIdempotencyKey = jest.fn();
+const mockGetServerSettings = jest.fn();
+
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: (...args: any[]) => mockGetServerSettings(...args),
+}));
 
 jest.mock("@cocalc/server/stripe/connection", () => ({
   __esModule: true,
@@ -58,6 +64,8 @@ jest.mock("../store", () => ({
     mockCreateCommercialInvoiceIntent(...args),
   getCommercialInvoice: (...args: any[]) => mockGetCommercialInvoice(...args),
   getCommercialOrder: (...args: any[]) => mockGetCommercialOrder(...args),
+  getCommercialProviderOperationByIdempotencyKey: (...args: any[]) =>
+    mockGetCommercialProviderOperationByIdempotencyKey(...args),
   normalizeInvoiceRow: jest.fn(),
   recordManualCommercialPayment: (...args: any[]) =>
     mockRecordManualCommercialPayment(...args),
@@ -284,6 +292,10 @@ describe("commercial Stripe invoices", () => {
       operation: { id: "op_1", status: "pending" },
     });
     mockSetCommercialProviderOperationStatus.mockResolvedValue(undefined);
+    mockGetCommercialProviderOperationByIdempotencyKey.mockResolvedValue(
+      undefined,
+    );
+    mockGetServerSettings.mockResolvedValue({});
     mockUpdateCommercialInvoiceProvider.mockResolvedValue({
       ...order,
       collection_state: "draft_invoice",
@@ -396,6 +408,48 @@ describe("commercial Stripe invoices", () => {
     );
     expect(mockSetCommercialProviderOperationStatus).toHaveBeenLastCalledWith(
       expect.objectContaining({ id: "op_1", status: "succeeded" }),
+    );
+  });
+
+  it("creates a GBP Stripe draft with card and UK bank transfer only", async () => {
+    const gbSettings = {
+      payment_method_types: ["card", "customer_balance"],
+      payment_method_options: {
+        customer_balance: {
+          funding_type: "bank_transfer",
+          bank_transfer: { type: "gb_bank_transfer" },
+        },
+      },
+    };
+    const invoice = invoiceFixture({ currency: "gbp" });
+    const order = orderFixture({ currency: "gbp" });
+    const stripeInvoice = stripeInvoiceFixture({
+      currency: "gbp",
+      payment_settings: gbSettings,
+    });
+    mockGetCommercialOrder.mockResolvedValue(order);
+    mockCreateCommercialInvoiceIntent.mockResolvedValue({ order, invoice });
+    stripe.invoices.create.mockResolvedValue(stripeInvoice);
+    stripe.invoices.retrieve.mockResolvedValue(stripeInvoice);
+    stripe.invoices.listLineItems.mockResolvedValueOnce({ data: [] });
+
+    await createStripeCommercialInvoiceDraft({
+      id: "co_1",
+      account_id: "admin-1",
+      expected_version: 4,
+      reason: "UK customer accepted the GBP quote",
+    });
+
+    expect(stripe.invoices.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        currency: "gbp",
+        payment_settings: gbSettings,
+      }),
+      expect.anything(),
+    );
+    expect(stripe.invoiceItems.create).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: 390000, currency: "gbp" }),
+      expect.anything(),
     );
   });
 
@@ -1713,6 +1767,379 @@ describe("commercial Stripe invoices", () => {
       expect(stripe.invoices.finalizeInvoice).not.toHaveBeenCalled();
     },
   );
+
+  describe("seller UK VAT number on GBP invoices", () => {
+    const VAT = "GB 123 4567 89";
+    const vatField = { name: "UK VAT reg. no.", value: VAT };
+    const gbSettings = {
+      payment_method_types: ["card", "customer_balance"],
+      payment_method_options: {
+        customer_balance: {
+          funding_type: "bank_transfer",
+          bank_transfer: { type: "gb_bank_transfer" },
+        },
+      },
+    };
+    const gbpLines = {
+      data: [
+        {
+          amount: 390000,
+          currency: "gbp",
+          description: "Campus adoption pilot",
+          metadata: { commercial_order_item_id: "item_1" },
+        },
+      ],
+    };
+
+    function gbpStripeInvoice(changes: Record<string, unknown> = {}) {
+      const { metadata, ...rest } = changes;
+      return stripeInvoiceFixture({
+        currency: "gbp",
+        payment_settings: gbSettings,
+        ...rest,
+        metadata: {
+          ...stripeInvoiceFixture().metadata,
+          ...(metadata as Record<string, string> | undefined),
+        },
+      });
+    }
+
+    // replay: a retry of the same command finds its "creating" invoice
+    function setupGbpCreate({ replay = false } = {}) {
+      const invoice = invoiceFixture({
+        currency: "gbp",
+        ...(replay ? { idempotency_key: "invoice-draft:key" } : {}),
+      });
+      const order = orderFixture({
+        currency: "gbp",
+        ...(replay ? { invoices: [invoice] } : {}),
+      });
+      mockGetCommercialOrder.mockResolvedValue(order);
+      mockCreateCommercialInvoiceIntent.mockResolvedValue({ order, invoice });
+      stripe.invoices.create.mockResolvedValue(gbpStripeInvoice());
+      stripe.invoices.retrieve.mockResolvedValue(gbpStripeInvoice());
+      stripe.invoices.listLineItems.mockResolvedValueOnce({ data: [] });
+    }
+
+    function setupGbpSend(stripeInvoice: any, finalized?: any) {
+      const invoice = invoiceFixture({ status: "draft", currency: "gbp" });
+      mockGetCommercialOrder.mockResolvedValue(
+        orderFixture({ currency: "gbp", invoices: [invoice] }),
+      );
+      mockGetCommercialInvoice.mockResolvedValue(invoice);
+      stripe.invoices.retrieve.mockResolvedValue(stripeInvoice);
+      stripe.invoices.listLineItems.mockResolvedValue(gbpLines);
+      const open = finalized ?? { ...stripeInvoice, status: "open" };
+      stripe.invoices.finalizeInvoice.mockResolvedValue(open);
+      stripe.invoices.sendInvoice.mockResolvedValue({
+        ...open,
+        hosted_invoice_url: "https://invoice.test/in_1",
+      });
+    }
+
+    const send = () =>
+      sendStripeCommercialInvoice({
+        id: "co_1",
+        commercial_invoice_id: "ci_1",
+        account_id: "admin-1",
+        expected_version: 4,
+        reason: "Send approved invoice",
+      });
+
+    const createDraft = () =>
+      createStripeCommercialInvoiceDraft({
+        id: "co_1",
+        account_id: "admin-1",
+        expected_version: 4,
+        reason: "UK customer accepted the GBP quote",
+      });
+
+    it("adds the number and records it on a direct GBP draft", async () => {
+      mockGetServerSettings.mockResolvedValue({
+        commercial_receivables_uk_vat_number: VAT,
+      });
+      setupGbpCreate();
+
+      await createDraft();
+
+      expect(mockReserveCommercialProviderOperation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          operation: "create-invoice",
+          request: {
+            order_version: 4,
+            invoice_id: "ci_1",
+            supplier_uk_vat_number: VAT,
+          },
+        }),
+      );
+      expect(stripe.invoices.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          currency: "gbp",
+          custom_fields: [vatField],
+          metadata: expect.objectContaining({
+            commercial_supplier_uk_vat: VAT,
+          }),
+        }),
+        expect.objectContaining({
+          idempotencyKey: expect.stringMatching(/:v1:invoice$/),
+        }),
+      );
+    });
+
+    it("records explicit absence on a GBP draft when the number is not set", async () => {
+      setupGbpCreate();
+
+      await createDraft();
+
+      expect(stripe.invoices.create.mock.calls[0][0].custom_fields).toEqual([]);
+      expect(stripe.invoices.create.mock.calls[0][0].metadata).toMatchObject({
+        commercial_supplier_uk_vat: "none",
+      });
+      expect(
+        mockReserveCommercialProviderOperation.mock.calls[0][0].request,
+      ).toMatchObject({ supplier_uk_vat_number: "" });
+    });
+
+    it.each([
+      ["a changed", "GB 987 6543 21"],
+      ["an invalid", "not a VAT number"],
+    ])(
+      "replays a lost create with the captured number, not %s setting",
+      async (_label, setting) => {
+        mockGetServerSettings.mockResolvedValue({
+          commercial_receivables_uk_vat_number: setting,
+        });
+        mockGetCommercialProviderOperationByIdempotencyKey.mockResolvedValue({
+          status: "indeterminate",
+          request: {
+            order_version: 4,
+            invoice_id: "ci_1",
+            supplier_uk_vat_number: VAT,
+          },
+        });
+        setupGbpCreate({ replay: true });
+
+        await createDraft();
+
+        expect(
+          mockGetCommercialProviderOperationByIdempotencyKey,
+        ).toHaveBeenCalledWith(
+          expect.stringMatching(
+            /:commercial-invoice:ci_1:v1:operation:create$/,
+          ),
+        );
+        expect(mockGetServerSettings).not.toHaveBeenCalled();
+        expect(mockCreateCommercialInvoiceIntent).not.toHaveBeenCalled();
+        expect(
+          mockReserveCommercialProviderOperation.mock.calls[0][0].request,
+        ).toEqual({
+          order_version: 4,
+          invoice_id: "ci_1",
+          supplier_uk_vat_number: VAT,
+        });
+        expect(stripe.invoices.create.mock.calls[0][0]).toMatchObject({
+          custom_fields: [vatField],
+          metadata: { commercial_supplier_uk_vat: VAT },
+        });
+      },
+    );
+
+    it("refuses a fresh GBP draft before writing an invoice intent while the setting is invalid", async () => {
+      mockGetServerSettings.mockResolvedValue({
+        commercial_receivables_uk_vat_number: "not a VAT number",
+      });
+      setupGbpCreate();
+
+      await expect(createDraft()).rejects.toThrow(
+        "the UK VAT registration number site setting is not a valid UK VAT number",
+      );
+      expect(mockCreateCommercialInvoiceIntent).not.toHaveBeenCalled();
+      expect(mockReserveCommercialProviderOperation).not.toHaveBeenCalled();
+      expect(stripe.invoices.create).not.toHaveBeenCalled();
+
+      // Once the setting is corrected, a retry goes through.
+      mockGetServerSettings.mockResolvedValue({
+        commercial_receivables_uk_vat_number: VAT,
+      });
+      await createDraft();
+
+      expect(mockCreateCommercialInvoiceIntent).toHaveBeenCalledTimes(1);
+      expect(stripe.invoices.create.mock.calls[0][0]).toMatchObject({
+        custom_fields: [vatField],
+        metadata: { commercial_supplier_uk_vat: VAT },
+      });
+    });
+
+    it("never adds the number to a USD draft or its operation", async () => {
+      mockGetServerSettings.mockResolvedValue({
+        commercial_receivables_uk_vat_number: VAT,
+      });
+      stripe.invoices.listLineItems.mockResolvedValueOnce({ data: [] });
+
+      await createStripeCommercialInvoiceDraft({
+        id: "co_1",
+        account_id: "admin-1",
+        expected_version: 4,
+        reason: "Customer accepted the pilot",
+      });
+
+      expect(mockGetServerSettings).not.toHaveBeenCalled();
+      expect(
+        mockReserveCommercialProviderOperation.mock.calls[0][0].request,
+      ).toEqual({ order_version: 4, invoice_id: "ci_1" });
+      const params = stripe.invoices.create.mock.calls[0][0];
+      expect(params.custom_fields).toEqual([]);
+      expect(params.metadata).not.toHaveProperty("commercial_supplier_uk_vat");
+    });
+
+    it("sends a GBP draft carrying exactly its recorded number", async () => {
+      mockGetServerSettings.mockResolvedValue({
+        commercial_receivables_uk_vat_number: VAT,
+      });
+      setupGbpSend(
+        gbpStripeInvoice({
+          custom_fields: [vatField],
+          metadata: { commercial_supplier_uk_vat: VAT },
+        }),
+      );
+
+      await send();
+
+      expect(stripe.invoices.update).not.toHaveBeenCalled();
+      expect(stripe.invoices.finalizeInvoice).toHaveBeenCalled();
+      expect(stripe.invoices.sendInvoice).toHaveBeenCalled();
+    });
+
+    it.each([
+      ["missing", []],
+      ["duplicated", [vatField, vatField]],
+      ["wrong", [{ name: "UK VAT reg. no.", value: "GB 000 0000 00" }]],
+    ])(
+      "rejects a GBP invoice whose recorded number is %s",
+      async (_label, custom_fields) => {
+        mockGetServerSettings.mockResolvedValue({
+          commercial_receivables_uk_vat_number: VAT,
+        });
+        setupGbpSend(
+          gbpStripeInvoice({
+            custom_fields,
+            metadata: { commercial_supplier_uk_vat: VAT },
+          }),
+        );
+
+        await expect(send()).rejects.toThrow("custom fields");
+        expect(stripe.invoices.update).not.toHaveBeenCalled();
+        expect(stripe.invoices.finalizeInvoice).not.toHaveBeenCalled();
+      },
+    );
+
+    it("rejects a GBP invoice with a number its metadata does not record", async () => {
+      setupGbpSend(gbpStripeInvoice({ custom_fields: [vatField] }));
+
+      await expect(send()).rejects.toThrow("custom fields");
+      expect(stripe.invoices.finalizeInvoice).not.toHaveBeenCalled();
+    });
+
+    it("rejects the number on a USD invoice, even with GBP-style metadata", async () => {
+      const invoice = invoiceFixture({ status: "draft" });
+      mockGetCommercialOrder.mockResolvedValue(
+        orderFixture({ invoices: [invoice] }),
+      );
+      mockGetCommercialInvoice.mockResolvedValue(invoice);
+      stripe.invoices.retrieve.mockResolvedValue(
+        stripeInvoiceFixture({
+          custom_fields: [vatField],
+          metadata: {
+            ...stripeInvoiceFixture().metadata,
+            commercial_supplier_uk_vat: VAT,
+          },
+        }),
+      );
+
+      await expect(send()).rejects.toThrow("custom fields");
+      expect(stripe.invoices.finalizeInvoice).not.toHaveBeenCalled();
+    });
+
+    it("updates a GBP draft written without the number before sending it", async () => {
+      mockGetServerSettings.mockResolvedValue({
+        commercial_receivables_uk_vat_number: VAT,
+      });
+      const draft = gbpStripeInvoice({
+        custom_fields: [],
+        metadata: { commercial_supplier_uk_vat: "none" },
+      });
+      const normalized = gbpStripeInvoice({
+        custom_fields: [vatField],
+        metadata: { commercial_supplier_uk_vat: VAT },
+      });
+      setupGbpSend(draft, { ...normalized, status: "open" });
+      stripe.invoices.update.mockResolvedValue(normalized);
+
+      await send();
+
+      expect(
+        mockReserveCommercialProviderOperation.mock.calls[0][0].request,
+      ).toEqual({ provider_invoice_id: "in_1", supplier_uk_vat_number: VAT });
+      expect(stripe.invoices.update).toHaveBeenCalledWith(
+        "in_1",
+        expect.objectContaining({
+          custom_fields: [vatField],
+          metadata: { commercial_supplier_uk_vat: VAT },
+        }),
+        { idempotencyKey: "invoice-send:key:supplier-tax" },
+      );
+      expect(stripe.invoices.update.mock.invocationCallOrder[0]).toBeLessThan(
+        stripe.invoices.finalizeInvoice.mock.invocationCallOrder[0],
+      );
+      expect(stripe.invoices.sendInvoice).toHaveBeenCalled();
+    });
+
+    it("replays the draft update with the captured number after a setting change", async () => {
+      mockGetServerSettings.mockResolvedValue({
+        commercial_receivables_uk_vat_number: "GB 987 6543 21",
+      });
+      mockGetCommercialProviderOperationByIdempotencyKey.mockResolvedValue({
+        status: "indeterminate",
+        request: { provider_invoice_id: "in_1", supplier_uk_vat_number: VAT },
+      });
+      const normalized = gbpStripeInvoice({
+        custom_fields: [vatField],
+        metadata: { commercial_supplier_uk_vat: VAT },
+      });
+      setupGbpSend(gbpStripeInvoice(), { ...normalized, status: "open" });
+      stripe.invoices.update.mockResolvedValue(normalized);
+
+      await send();
+
+      expect(mockGetServerSettings).not.toHaveBeenCalled();
+      expect(stripe.invoices.update).toHaveBeenCalledWith(
+        "in_1",
+        expect.objectContaining({
+          custom_fields: [vatField],
+          metadata: { commercial_supplier_uk_vat: VAT },
+        }),
+        { idempotencyKey: "invoice-send:key:supplier-tax" },
+      );
+    });
+
+    it("never rewrites a finalized GBP invoice after the setting changes", async () => {
+      mockGetServerSettings.mockResolvedValue({
+        commercial_receivables_uk_vat_number: "GB 987 6543 21",
+      });
+      const open = gbpStripeInvoice({
+        status: "open",
+        custom_fields: [vatField],
+        metadata: { commercial_supplier_uk_vat: VAT },
+      });
+      setupGbpSend(open, open);
+
+      await send();
+
+      expect(stripe.invoices.update).not.toHaveBeenCalled();
+      expect(stripe.invoices.finalizeInvoice).not.toHaveBeenCalled();
+      expect(stripe.invoices.sendInvoice).toHaveBeenCalled();
+    });
+  });
 
   it("rejects reconciliation across Stripe test/live modes before updating state", async () => {
     const invoice = invoiceFixture({ status: "open" });

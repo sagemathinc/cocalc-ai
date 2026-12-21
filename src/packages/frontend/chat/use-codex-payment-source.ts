@@ -11,20 +11,59 @@ export type CodexPaymentSourceOption = {
   disabled?: boolean;
 };
 
+// Whether the CoCalc Membership can pay for Codex for this account: the site
+// funds Codex (site-funded Codex on) and the membership includes AI usage.
+// The payment choices, the composer's label, its tooltip and its accessible
+// name all use this, so none promises membership funding that is not there.
+export function membershipCodexAvailable(
+  paymentSource?: CodexPaymentSourceInfo,
+): boolean {
+  return (
+    paymentSource?.hasSiteApiKey === true &&
+    paymentSource.siteFundedCodex?.enabled === true &&
+    paymentSource.siteAiUsageLimitPositive !== false
+  );
+}
+
+// The payment source to show for the next turn. The server reports the site
+// key as the automatic fallback even when the membership cannot pay (the
+// turn is then refused before it starts), so that is shown as no source.
+export function displayedCodexPaymentSource(
+  paymentSource?: CodexPaymentSourceInfo,
+): CodexPaymentSourceInfo["source"] | undefined {
+  if (paymentSource == null) return undefined;
+  if (
+    !lite &&
+    paymentSource.source === "site-api-key" &&
+    !membershipCodexAvailable(paymentSource)
+  ) {
+    return "none";
+  }
+  return paymentSource.source;
+}
+
+// Why the membership cannot pay, and what to do instead.
+function membershipUnavailableText(
+  paymentSource?: CodexPaymentSourceInfo,
+): string {
+  return paymentSource?.siteFundedCodex?.enabled === true
+    ? "Your CoCalc Membership cannot pay for Codex for this account. Connect your own ChatGPT plan or OpenAI API key in AI settings."
+    : "No membership includes AI on this site. AI in CoCalc uses your own ChatGPT plan or OpenAI API key; connect one in AI settings.";
+}
+
 export function getCodexPaymentSourceOptions(
   paymentSource?: CodexPaymentSourceInfo,
 ): CodexPaymentSourceOption[] {
-  const includedAvailable =
-    paymentSource?.hasSiteApiKey === true &&
-    paymentSource.siteFundedCodex?.enabled === true &&
-    paymentSource.siteAiUsageLimitPositive !== false;
+  const includedAvailable = membershipCodexAvailable(paymentSource);
   return [
     {
       value: "auto",
       label: "Automatic",
       description: lite
         ? "Use the designated local ChatGPT subscription, then configured API keys."
-        : "Prefer your ChatGPT Plan, then project or account API keys, then your CoCalc Membership.",
+        : includedAvailable
+          ? "Prefer your ChatGPT Plan, then project or account API keys, then your CoCalc Membership."
+          : "Prefer your ChatGPT Plan, then project or account API keys.",
     },
     ...(lite
       ? paymentSource?.hasSiteApiKey
@@ -42,7 +81,11 @@ export function getCodexPaymentSourceOptions(
             label: "CoCalc Membership",
             description: includedAvailable
               ? "Use the Codex allowance provided by your CoCalc membership."
-              : "Membership-funded Codex usage is not currently available for this account.",
+              : paymentSource?.siteFundedCodex?.enabled === false
+                ? "No membership includes AI on this site. AI in CoCalc uses your own ChatGPT plan or OpenAI API key."
+                : paymentSource?.siteAiUsageLimitPositive === false
+                  ? "Not included with your membership. AI in CoCalc uses your own ChatGPT plan or OpenAI API key."
+                  : "CoCalc Membership usage is unavailable right now.",
             disabled: !includedAvailable,
           },
         ]),
@@ -342,33 +385,36 @@ export function getCodexPaymentSourceTooltip(
   if (!paymentSource) {
     return "Checking likely payment source for the next Codex turn...";
   }
+  const membership = membershipCodexAvailable(paymentSource);
+  const source = displayedCodexPaymentSource(paymentSource);
   const parts = [
-    `Source for the next turn: ${getCodexPaymentSourceLongLabel(paymentSource.source)}.`,
+    `Source for the next turn: ${getCodexPaymentSourceLongLabel(source)}.`,
   ];
   if ((paymentSource.preference ?? "auto") === "auto") {
     parts.push(
-      "Automatic order: ChatGPT Plan → Project OpenAI API key → Account OpenAI API key → CoCalc Membership.",
+      membership
+        ? "Automatic order: ChatGPT Plan → Project OpenAI API key → Account OpenAI API key → CoCalc Membership."
+        : "Automatic order: ChatGPT Plan → Project OpenAI API key → Account OpenAI API key.",
     );
   }
   if (paymentSource.unavailableReason) {
     parts.push(paymentSource.unavailableReason);
   }
-  if (paymentSource.source === "site-api-key") {
-    if (paymentSource.siteFundedCodex?.enabled) {
-      if (
-        !paymentSource.hasSubscription &&
-        !paymentSource.hasProjectApiKey &&
-        !paymentSource.hasAccountApiKey
-      ) {
-        parts.push(
-          "Connect a personal ChatGPT plan or API key to choose other settings.",
-        );
-      }
-    } else {
+  if (source === "site-api-key") {
+    if (
+      !paymentSource.hasSubscription &&
+      !paymentSource.hasProjectApiKey &&
+      !paymentSource.hasAccountApiKey
+    ) {
       parts.push(
-        "Membership-funded Codex usage is currently unavailable on this site.",
+        "Connect a personal ChatGPT plan or API key to choose other settings.",
       );
     }
+  } else if (
+    source === "none" ||
+    (paymentSource.preference ?? "auto") === "site-api-key"
+  ) {
+    if (!membership) parts.push(membershipUnavailableText(paymentSource));
   }
   return parts.join(" ");
 }
@@ -456,11 +502,12 @@ export function useCodexPaymentSource({
     resolvedKey === currentKey && enabled ? paymentSource : undefined;
   const currentError = resolvedKey === currentKey && enabled ? error : "";
   const currentLoading = enabled && (loading || resolvedKey !== currentKey);
-  const isSiteBilled = currentPaymentSource?.source === "site-api-key";
+  const displayedSource = displayedCodexPaymentSource(currentPaymentSource);
+  const isSiteBilled = displayedSource === "site-api-key";
 
   const shortLabel = useMemo(
-    () => getCodexPaymentSourceShortLabel(currentPaymentSource?.source),
-    [currentPaymentSource?.source],
+    () => getCodexPaymentSourceShortLabel(displayedSource),
+    [displayedSource],
   );
 
   const tooltip = useMemo(
