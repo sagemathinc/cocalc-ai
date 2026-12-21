@@ -742,6 +742,8 @@ async function pushCloudVolumeOnce(
       // the new data the save added (not the bytes it read or sent)
       bytes_added: push.added ?? 0,
       duration_ms: ms,
+      // (whether a measurement may already have counted this save's bytes)
+      meter_fence: { writer, started_ms_ago: Date.now() - started },
     });
     if (recorded === "recorded") return { ok: true, ms };
     return await pushNotRecordedFailure(volume, recorded);

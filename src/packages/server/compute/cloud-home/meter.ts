@@ -430,6 +430,24 @@ export async function endMeterWriter(
     );
 }
 
+/** Extend a live writer to at least `ms` from now (a retention run's
+ * writer is renewed with its hold). An expired one is never revived: a
+ * measurement may have been accepted since. */
+export async function renewMeterWriter(
+  volume_id: string,
+  writer: MeterWriter | undefined,
+  ms: number,
+): Promise<boolean> {
+  if (!writer) return false;
+  const { rowCount } = await getPool().query(
+    `UPDATE compute_cloud_volume_meter_writers
+        SET until=GREATEST(until, NOW() + ($3::int * interval '1 millisecond'))
+      WHERE volume_id=$1 AND writer_id=$2 AND until > clock_timestamp()`,
+    [volume_id, writer.writer_id, Math.round(ms)],
+  );
+  return !!rowCount;
+}
+
 /** Writers that expired (their process died) are removed. */
 export async function pruneMeterWriters(): Promise<number> {
   const { rowCount } = await getPool().query(

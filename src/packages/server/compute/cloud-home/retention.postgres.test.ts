@@ -369,6 +369,35 @@ describePostgres(
       expect((await row(v.id)).retention_running_until).toBeNull();
     });
 
+    test("the run's meter writer lasts as long as the hold: renewed with it, past its first length", async () => {
+      const v = await readyVolume();
+      const live = async () =>
+        (
+          await pool.query(
+            `SELECT 1 FROM compute_cloud_volume_meter_writers
+              WHERE volume_id=$1 AND kind='retention'
+                AND until > clock_timestamp()`,
+            [v.id],
+          )
+        ).rowCount;
+      let seen: number | null = null;
+      const result = await runCloudVolumeRetention({
+        ...deps(),
+        holdMs: 1_500,
+        holdRenewMs: 200,
+        runner: withPolicy(async () => {
+          // (well past the writer's first 1.5 s: still holds measurements off)
+          await new Promise((r) => setTimeout(r, 2_500));
+          seen = await live();
+          return { exit_code: 0, stdout: "{}" };
+        }),
+      });
+      expect(result).toEqual({ outcomes: [{ id: v.id, kind: "ok" }] });
+      expect(seen).toBe(1);
+      // (ended with the run)
+      expect(await live()).toBe(0);
+    });
+
     test("a renewal that never settles: a local deadline kills the run anyway (SA W4 r13 SHOULD-B)", async () => {
       const v = await readyVolume();
       let killedAfter = -1;

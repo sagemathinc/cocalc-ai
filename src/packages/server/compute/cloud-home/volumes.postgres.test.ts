@@ -62,6 +62,9 @@ import {
 } from "./volumes";
 import { METER_TEST_DDL } from "./test/meter-schema";
 
+/** a save whose meter writer wasn't registered (no measurement here) */
+const NO_WRITER = { writer: undefined, started_ms_ago: 0 };
+
 describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
   beforeAll(async () => {
     const admin = new Pool({ database });
@@ -196,6 +199,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     await recordCloudVolumeInitialized(v.id);
     expect(
       await recordCloudVolumePush({
+        meter_fence: NO_WRITER,
         id: v.id,
         instance: i1(v),
         base_generation: null,
@@ -219,6 +223,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(cloudVolumePushAllowed(row, i2(v))).toBe(false);
     expect(
       await recordCloudVolumePush({
+        meter_fence: NO_WRITER,
         id: v.id,
         instance: i1(v),
         base_generation: null,
@@ -231,6 +236,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     // another instance can't record a push
     expect(
       await recordCloudVolumePush({
+        meter_fence: NO_WRITER,
         id: v.id,
         instance: i2(v),
         base_generation: 1,
@@ -246,6 +252,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(cloudVolumePushAllowed(row, i1(v))).toBe(false);
     expect(
       await recordCloudVolumePush({
+        meter_fence: NO_WRITER,
         id: v.id,
         instance: i1(v),
         base_generation: 1,
@@ -273,6 +280,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     });
     const push = (base: number | null, gen: number) =>
       recordCloudVolumePush({
+        meter_fence: NO_WRITER,
         id: v.id,
         instance: i1(v),
         base_generation: base,
@@ -299,6 +307,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       head_generation: null,
     });
     await recordCloudVolumePush({
+      meter_fence: NO_WRITER,
       id: v.id,
       instance: i1(v),
       base_generation: null,
@@ -346,6 +355,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       head_generation: null,
     });
     await recordCloudVolumePush({
+      meter_fence: NO_WRITER,
       id: v.id,
       instance: i1(v),
       base_generation: null,
@@ -434,6 +444,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(cloudVolumePushAllowed(row, i1(v))).toBe(false);
     expect(
       await recordCloudVolumePush({
+        meter_fence: NO_WRITER,
         id: v.id,
         instance: i1(v),
         base_generation: 1,
@@ -527,6 +538,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
     expect(rows[0].n).toBe(1);
     // a successful save clears it
     await recordCloudVolumePush({
+      meter_fence: NO_WRITER,
       id: neverSaved.volume_id,
       instance: `${neverSaved.id}:g1`,
       base_generation: null,
@@ -626,6 +638,7 @@ describePostgres("compute_cloud_volumes (real PostgreSQL)", () => {
       head_generation: null,
     });
     await recordCloudVolumePush({
+      meter_fence: NO_WRITER,
       id: v.id,
       instance: i1(v),
       base_generation: null,

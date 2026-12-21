@@ -72,6 +72,7 @@ import {
   endMeterWriter,
   inTransaction,
   recordMeterEvent,
+  renewMeterWriter,
   startMeterWriter,
   VOLUME_ESTIMATE_SQL,
   type MeterWriter,
@@ -504,6 +505,9 @@ export async function runCloudVolumeRetention(
     //  run is killed, even if a renewal hangs and never settles; SA W4 r13
     //  SHOULD-B. The hold was set at the claim, after `claimedAt`.)
     let renewedAt = claimedAt;
+    // (the run's meter writer: registered for the hold's length and renewed
+    //  with it, so a measurement waits exactly as long as the run may)
+    let writer: MeterWriter | undefined;
     const deadlineMs = deps.holdMs - 2 * deps.holdRenewMs;
     const renew = setInterval(() => {
       if (abort.signal.aborted) return;
@@ -517,9 +521,17 @@ export async function runCloudVolumeRetention(
       const started = performance.now();
       deps
         .renewHold(volume.id, volume.run_id, deps.holdMs)
-        .then((held) => {
-          if (held) renewedAt = Math.max(renewedAt, started);
-          else if (!abort.signal.aborted) abort.abort();
+        .then(async (held) => {
+          if (held) {
+            renewedAt = Math.max(renewedAt, started);
+            await renewMeterWriter(volume.id, writer, deps.holdMs).catch(
+              (err) =>
+                logger.warn("retention's meter writer not renewed", {
+                  volume_id: volume.id,
+                  err: `${err}`.slice(0, 200),
+                }),
+            );
+          } else if (!abort.signal.aborted) abort.abort();
         })
         .catch(() => {
           if (!abort.signal.aborted) abort.abort();
@@ -528,11 +540,7 @@ export async function runCloudVolumeRetention(
     renew.unref?.();
     try {
       // the storage meter doesn't measure the volume while it is pruned
-      const writer = await startMeterWriter(
-        volume.id,
-        "retention",
-        RETENTION_CLAIM_MS,
-      );
+      writer = await startMeterWriter(volume.id, "retention", deps.holdMs);
       try {
         const outcome = await retainOne(volume, {
           deps,

@@ -21,8 +21,14 @@
 //   can't replace its successor's marker.
 
 import { randomBytes, randomUUID } from "node:crypto";
+import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
-import { inTransaction, recordMeterEvent, VOLUME_ESTIMATE_SQL } from "./meter";
+import {
+  inTransaction,
+  recordMeterEvent,
+  VOLUME_ESTIMATE_SQL,
+  type MeterWriter,
+} from "./meter";
 import {
   decryptSecretStorageValue,
   encryptSecretStorageValue,
@@ -457,9 +463,24 @@ export type RecordPushResult =
   | "not-restored"
   | "head-moved";
 
+const logger = getLogger("server:compute:cloud-home:volumes");
+
+/** The window in which a measurement could have listed a save's upload,
+ * beyond the save's own duration (the record's transaction, clock steps). */
+export const PUSH_METER_FENCE_MARGIN_MS = 60_000;
+
 /** Record a confirmed push. It is applied only if the push started from
  * the HEAD the hub last confirmed (base_generation), went forward, and came
- * from the instance that restored the volume. */
+ * from the instance that restored the volume.
+ *
+ * The storage meter: the save's bytes are added to the volume's estimate
+ * (and its day) unless a measurement may already have counted them. That is
+ * when the save's meter writer wasn't registered for the whole save (it
+ * failed to register, or expired) AND the volume's size was set since the
+ * save started (the database's clock, the save's elapsed time plus a
+ * margin). The save is then recorded without adding its bytes, and the
+ * volume is due for a measurement now: never a false peak, and the next
+ * measurement counts what is really stored. */
 export async function recordCloudVolumePush({
   id,
   instance,
@@ -468,6 +489,7 @@ export async function recordCloudVolumePush({
   head_generation,
   bytes_added,
   duration_ms,
+  meter_fence,
 }: {
   id: string;
   instance: string;
@@ -478,17 +500,47 @@ export async function recordCloudVolumePush({
   bytes_added: number;
   /** how long the push took */
   duration_ms: number;
+  /** the save's meter writer (startMeterWriter; undefined if it wasn't
+   * registered) and how long ago, right now, the save started */
+  meter_fence: { writer: MeterWriter | undefined; started_ms_ago: number };
 }): Promise<RecordPushResult> {
   const added = Math.max(0, Math.round(Number(bytes_added) || 0));
   // the record and the storage meter's day (meter.ts) in one transaction:
   // the save's size is bound to the day it committed
   const recorded = await inTransaction(async (client) => {
+    // (under the volume's row lock: no measurement is accepted meanwhile)
+    const { rows: fence } = await client.query(
+      `SELECT EXISTS (SELECT 1 FROM compute_cloud_volume_meter_writers w
+                       WHERE w.volume_id=v.id AND w.writer_id::text=$2::text
+                         AND w.until > clock_timestamp()) AS live,
+              COALESCE(v.stored_bytes_at >=
+                NOW() - ($3::bigint * interval '1 millisecond'), false)
+                AS measured_since
+         FROM compute_cloud_volumes v WHERE v.id=$1 FOR UPDATE`,
+      [
+        id,
+        meter_fence.writer?.writer_id ?? null,
+        Math.max(0, Math.round(meter_fence.started_ms_ago || 0)) +
+          PUSH_METER_FENCE_MARGIN_MS,
+      ],
+    );
+    const counted =
+      !fence[0] || fence[0].live === true || fence[0].measured_since !== true;
+    if (!counted) {
+      logger.warn(
+        "a save's bytes may already be in a measurement: not added, measured again now",
+        { volume_id: id },
+      );
+    }
     const { rows } = await client.query(
       `UPDATE compute_cloud_volumes
           SET head_snapshot=$4, head_generation=$5, last_push_at=NOW(),
               last_push_bytes=$6, last_push_ms=$7, error=NULL,
               pushed_bytes_since_measured=
-                COALESCE(pushed_bytes_since_measured, 0) + $6,
+                COALESCE(pushed_bytes_since_measured, 0)
+                  + CASE WHEN $8::boolean THEN $6::bigint ELSE 0 END,
+              measure_next_at=CASE WHEN $8::boolean THEN measure_next_at
+                                   ELSE NOW() END,
               meter_generation=COALESCE(meter_generation, 0) + 1,
               push_skipped_since=NULL, updated_at=NOW()
         WHERE id=$1 AND role <> 'base' AND state='ready'
@@ -504,12 +556,16 @@ export async function recordCloudVolumePush({
         head_generation,
         added,
         durationMs(duration_ms),
+        counted,
       ],
     );
     if (!rows[0]) return false;
     const after = Number(rows[0].estimate);
     // never fails the save: a failed day write is kept on the volume
-    await recordMeterEvent(client, id, { before: after - added, after });
+    await recordMeterEvent(client, id, {
+      before: after - (counted ? added : 0),
+      after,
+    });
     return true;
   });
   if (recorded) return "recorded";

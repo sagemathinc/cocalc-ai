@@ -36,9 +36,11 @@ import {
   endMeterWriter,
   inTransaction,
   recordMeterEvent,
+  renewMeterWriter,
   rollMeterDays,
   startMeterWriter,
   storageMeterStatus,
+  type MeterWriter,
 } from "./meter";
 import {
   claimDue,
@@ -127,6 +129,17 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
     (await pool.query("SELECT * FROM compute_cloud_volumes WHERE id=$1", [id]))
       .rows[0];
   /** the volume's day rows, oldest first, days relative to today */
+  const secondsUntilWriter = async (volume_id: string, writer_id: string) =>
+    Number(
+      (
+        await pool.query(
+          `SELECT EXTRACT(EPOCH FROM until - clock_timestamp()) AS s
+             FROM compute_cloud_volume_meter_writers
+            WHERE volume_id=$1 AND writer_id=$2`,
+          [volume_id, writer_id],
+        )
+      ).rows[0].s,
+    );
   const days = async (id: string) =>
     (
       await pool.query(
@@ -170,16 +183,33 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
     );
     for (const id of ids) await due(id);
   }
-  const push = (id: string, generation: number, bytes_added: number) =>
-    recordCloudVolumePush({
-      id,
-      instance: "inst-1",
-      base_generation: generation - 1,
-      head_snapshot: `snap-${generation}`,
-      head_generation: generation,
-      bytes_added,
-      duration_ms: 10,
-    });
+  /** a save as run.ts records it: its meter writer registered at its start
+   * (or, with `writer` given, that one, e.g. undefined: not registered) */
+  const push = async (
+    id: string,
+    generation: number,
+    bytes_added: number,
+    opts: { writer?: MeterWriter; started_ms_ago?: number } = {},
+  ) => {
+    const writer =
+      "writer" in opts
+        ? opts.writer
+        : await startMeterWriter(id, "push", 60_000);
+    try {
+      return await recordCloudVolumePush({
+        id,
+        instance: "inst-1",
+        base_generation: generation - 1,
+        head_snapshot: `snap-${generation}`,
+        head_generation: generation,
+        bytes_added,
+        duration_ms: 10,
+        meter_fence: { writer, started_ms_ago: opts.started_ms_ago ?? 10 },
+      });
+    } finally {
+      if (!("writer" in opts)) await endMeterWriter(id, writer);
+    }
+  };
 
   describe("the ledger", () => {
     test("a save is a day event on the real save path: before and after, in the save's transaction", async () => {
@@ -190,7 +220,8 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
       ]);
       const r = await row(v.id);
       expect(Number(r.pushed_bytes_since_measured)).toBe(500);
-      expect(Number(r.meter_generation)).toBe(1);
+      // (the save's writer starting, then its record)
+      expect(Number(r.meter_generation)).toBe(2);
       // a refused save (head moved) changes nothing
       expect(await push(v.id, 2, 700)).not.toBe("recorded");
       expect((await days(v.id))[0].max).toBe(1_500);
@@ -530,6 +561,118 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
       expect(await secondsUntil(bad.id, "measure_next_at")).toBeGreaterThan(
         15 * 60,
       );
+    });
+  });
+
+  describe("a save whose meter writer wasn't registered for all of it", () => {
+    /** a measurement now, by the real worker, that lists `bytes` */
+    const measureNow = async (id: string, bytes: number) => {
+      await onlyDue(id);
+      return await measureCloudVolumeStorage({ sizer: async () => bytes });
+    };
+
+    test("registering failed, a measurement counted the upload before the record: no false peak, measured again now", async () => {
+      const v = await volume({ stored_bytes: 100 });
+      // registering the writer fails (its table is briefly gone)
+      await pool.query(
+        "ALTER TABLE compute_cloud_volume_meter_writers RENAME TO mw_gone",
+      );
+      const writer = await startMeterWriter(v.id, "push", 60_000);
+      await pool.query(
+        "ALTER TABLE mw_gone RENAME TO compute_cloud_volume_meter_writers",
+      );
+      expect(writer).toBeUndefined();
+      // the upload is in R2; a measurement lists it, before the record
+      expect(await measureNow(v.id, 160)).toEqual([
+        { id: v.id, outcome: "measured", bytes: 160 },
+      ]);
+      // the save is recorded (its HEAD), without adding its 60 bytes again
+      expect(await push(v.id, 2, 60, { writer, started_ms_ago: 5_000 })).toBe(
+        "recorded",
+      );
+      expect(await days(v.id)).toEqual([
+        { d: 0, max: 160, closing: 160, measured: 160, kept: false },
+      ]);
+      const r = await row(v.id);
+      expect(Number(r.head_generation)).toBe(2);
+      expect(Number(r.last_push_bytes)).toBe(60);
+      expect(Number(r.pushed_bytes_since_measured)).toBe(0);
+      // due for a measurement now, which keeps the day right
+      expect(await secondsUntil(v.id, "measure_next_at")).toBeLessThanOrEqual(
+        0,
+      );
+      expect(await measureNow(v.id, 160)).toEqual([
+        { id: v.id, outcome: "measured", bytes: 160 },
+      ]);
+      expect((await days(v.id))[0].max).toBe(160);
+    });
+
+    test("a writer is renewed only while live, never revived", async () => {
+      const v = await volume({ stored_bytes: 100 });
+      const live = await startMeterWriter(v.id, "retention", 60_000);
+      expect(await renewMeterWriter(v.id, live, 3_600_000)).toBe(true);
+      expect(await secondsUntilWriter(v.id, live!.writer_id)).toBeGreaterThan(
+        3_000,
+      );
+      const expired = await startMeterWriter(v.id, "retention", 1);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(await renewMeterWriter(v.id, expired, 3_600_000)).toBe(false);
+      expect(await secondsUntilWriter(v.id, expired!.writer_id)).toBeLessThan(
+        0,
+      );
+      expect(await renewMeterWriter(v.id, undefined, 1_000)).toBe(false);
+    });
+
+    test("a writer that expired during the save: the same", async () => {
+      const v = await volume({ stored_bytes: 100 });
+      const writer = await startMeterWriter(v.id, "push", 1);
+      expect(writer).toBeDefined();
+      await new Promise((r) => setTimeout(r, 20));
+      // (expired: no longer holds measurements off)
+      expect(await measureNow(v.id, 160)).toEqual([
+        { id: v.id, outcome: "measured", bytes: 160 },
+      ]);
+      expect(await push(v.id, 2, 60, { writer, started_ms_ago: 5_000 })).toBe(
+        "recorded",
+      );
+      expect((await days(v.id))[0]).toMatchObject({ max: 160, closing: 160 });
+      expect(Number((await row(v.id)).pushed_bytes_since_measured)).toBe(0);
+    });
+
+    test("no measurement since the save started: its bytes are added as usual", async () => {
+      // (registering failed, but the last size was set before the save)
+      const v = await volume({ stored_bytes: 100 });
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET stored_bytes_at=NOW() - interval '2 minutes' WHERE id=$1",
+        [v.id],
+      );
+      expect(
+        await push(v.id, 2, 60, { writer: undefined, started_ms_ago: 1_000 }),
+      ).toBe("recorded");
+      expect((await days(v.id))[0]).toMatchObject({ max: 160, closing: 160 });
+      expect(Number((await row(v.id)).pushed_bytes_since_measured)).toBe(60);
+      // (a measurement within the save's time plus the margin would count)
+      const w = await volume({ stored_bytes: 100 });
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET stored_bytes_at=NOW() - interval '2 minutes' WHERE id=$1",
+        [w.id],
+      );
+      expect(
+        await push(w.id, 2, 60, {
+          writer: undefined,
+          started_ms_ago: 90_000,
+        }),
+      ).toBe("recorded");
+      expect(Number((await row(w.id)).pushed_bytes_since_measured)).toBe(0);
+    });
+
+    test("a writer live for the whole save: added, even right after a measurement", async () => {
+      const v = await volume({ stored_bytes: 100 });
+      expect(await measureNow(v.id, 100)).toEqual([
+        { id: v.id, outcome: "measured", bytes: 100 },
+      ]);
+      expect(await push(v.id, 2, 60)).toBe("recorded");
+      expect((await days(v.id))[0]).toMatchObject({ max: 160, closing: 160 });
     });
   });
 
