@@ -94,6 +94,57 @@ function escapeRegExp(text: string) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/** Whether an error leaves the outcome of a request unknown (it may have
+ * been done, its reply lost), rather than a refusal. */
+export function isUnknownOutcome(err: unknown): boolean {
+  return (
+    isTransientVmPollError(err) ||
+    /time(d)? ?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|disconnect|network|\b50[234]\b/i.test(
+      `${(err as any)?.message ?? err}`,
+    )
+  );
+}
+
+/** Create the VM. If that fails, ask once more with the same idempotency
+ * key: a VM created before a lost reply is returned then. Only after a
+ * definite refusal is the /home volume made for it deleted (by its id);
+ * when the outcome stays unknown the volume is kept, and the error says how
+ * to check and clean up. */
+export async function createVmOrCleanUp<T>({
+  createVm,
+  newHomeVolume,
+  deleteVolume,
+}: {
+  createVm: () => Promise<T>;
+  newHomeVolume?: { id: string; name: string };
+  deleteVolume: (volume: { id: string; name: string }) => Promise<unknown>;
+}): Promise<T> {
+  try {
+    return await createVm();
+  } catch {
+    // (the first failure may be a lost reply: the same key tells)
+  }
+  try {
+    return await createVm();
+  } catch (err) {
+    if (!newHomeVolume) throw err;
+    const { id, name } = newHomeVolume;
+    if (isUnknownOutcome(err)) {
+      throw Error(
+        `${err}; it isn't known whether the VM was created, so its new /home volume '${name}' (id ${id}) was kept: check with cocalc vm list, and only if no VM uses it, delete it with cocalc vm volume delete ${id} --confirm ${name}`,
+      );
+    }
+    try {
+      await deleteVolume(newHomeVolume);
+    } catch (cleanupErr) {
+      throw Error(
+        `${err}; the new /home volume '${name}' (id ${id}) was not deleted (${cleanupErr}): delete it with cocalc vm volume delete ${id} --confirm ${name}`,
+      );
+    }
+    throw err;
+  }
+}
+
 export function removeVmSshConfigBlock(content: string, alias: string) {
   const { start, end } = sshConfigMarkers(alias);
   const pattern = new RegExp(
@@ -802,6 +853,9 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
                 ? resolvePublicKey(opts.sshPublicKey)
                 : { key: undefined, path: undefined };
         let homeVolume: string | undefined = opts.homeVolume;
+        // the /home volume made here: attached and cleaned up by its
+        // immutable id, never by its name (names can be reused)
+        let newHomeVolume: { id: string; name: string } | undefined;
         if (opts.homeSizeGb != null) {
           const volumeName = homeVolumeNameFor(name);
           progress(
@@ -816,7 +870,8 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
             funding_mode: opts.fundingMode,
             idempotency_key: `${idempotencyKey}:home`,
           });
-          homeVolume = created.name;
+          newHomeVolume = { id: created.id, name: created.name };
+          homeVolume = created.id;
         }
         progress(
           `[vm create] Submitting '${name}' (${opts.provider}, ${opts.os}, ${opts.machine}, ${opts.zone ?? opts.region})...`,
@@ -865,26 +920,18 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
               opts.configureProjectSsh !== false,
             idempotency_key: idempotencyKey,
           });
-        let created;
-        try {
-          created = await createVm();
-        } catch (err) {
-          // a /home volume made for this VM must not be left behind
-          if (opts.homeSizeGb != null && homeVolume) {
-            try {
-              await ctx.hub.compute.deleteVolume({
-                id_or_name: homeVolume,
-                confirm_name: homeVolume,
-                idempotency_key: `${idempotencyKey}:home-cleanup`,
-              });
-            } catch (cleanupErr) {
-              throw Error(
-                `${err}; the new /home volume '${homeVolume}' was not deleted (${cleanupErr}): delete it with cocalc vm volume delete ${homeVolume} --confirm ${homeVolume}`,
-              );
-            }
-          }
-          throw err;
-        }
+        const created = await createVmOrCleanUp<
+          Awaited<ReturnType<typeof createVm>>
+        >({
+          createVm,
+          newHomeVolume,
+          deleteVolume: (volume) =>
+            ctx.hub.compute.deleteVolume({
+              id_or_name: volume.id,
+              confirm_name: volume.name,
+              idempotency_key: `${idempotencyKey}:home-cleanup`,
+            }),
+        });
         progress(
           `[vm create] Provider provisioning queued for '${name}' (id ${created.id}).`,
         );
