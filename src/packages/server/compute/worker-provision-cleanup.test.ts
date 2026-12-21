@@ -42,6 +42,8 @@ let onProvisionFailureCount: ((count: number) => void) | undefined;
 let onGiveUpInspect: (() => void) | undefined;
 let onGiveUpRecheck: (() => void) | undefined;
 let onProviderStop: (() => void) | undefined;
+// the next conditional VM update fails with this SQLSTATE
+let lockConflict: string | undefined;
 
 const READINESS_ERROR = "SSH readiness timed out: connection refused";
 const STOP_ERROR = "provider stop unavailable";
@@ -82,6 +84,11 @@ jest.mock("./db", () => ({
     applies: (vm: any) => boolean,
     updates: (vm: any) => any,
   ) => {
+    if (lockConflict) {
+      const code = lockConflict;
+      lockConflict = undefined;
+      throw Object.assign(new Error(`lock conflict ${code}`), { code });
+    }
     if (!applies(vmRow)) return { vm: vmRow, applied: false };
     return { vm: writeVm(updates(vmRow)), applied: true };
   },
@@ -224,6 +231,7 @@ import {
   handleComputeWork,
   PROVISION_FAILURE_LIMIT,
   PROVISION_FAILURE_SPACING_MS,
+  RetryableComputeWorkError,
 } from "./worker";
 
 const rate = {
@@ -327,6 +335,7 @@ beforeEach(() => {
   onGiveUpInspect = undefined;
   onGiveUpRecheck = undefined;
   onProviderStop = undefined;
+  lockConflict = undefined;
   log.length = 0;
   instanceUpdates.length = 0;
   events.length = 0;
@@ -454,6 +463,8 @@ describe.each([
     expect(instanceUpdates.filter((u) => u.terminal_reason)).toEqual([
       { deleted: true, terminal_reason: "provision_failed" },
     ]);
+    // the instance id was confirmed (it is its name): nothing to check
+    expect(alerts).toEqual([]);
   });
 });
 
@@ -702,3 +713,67 @@ describe("giving up", () => {
     expect(vmRow.desired_state).toBe("stopped");
   });
 });
+
+describe("a give-up without a confirmed instance id", () => {
+  it("alerts once that an instance may exist under its name", async () => {
+    vmRow = nebiusWithReservedAddress();
+    createFailures = PROVISION_FAILURE_LIMIT;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    await work("reconcile", spaced(2));
+    expect(vmRow).toMatchObject({
+      state: "stopped",
+      desired_state: "stopped",
+      provider_instance_id: "box-instance",
+    });
+    // a later pass does not alert again
+    await work("reconcile", spaced(3));
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].subject).toContain(vmRow.id);
+    expect(alerts[0].body).toContain("'box-instance'");
+    expect(alerts[0].body).toContain(vmRow.owner_account_id);
+    expect(alerts[0].body).toContain("check the provider console");
+  });
+
+  it("(control) a confirmed id sends no alert", async () => {
+    vmRow = nebiusWithReservedAddress();
+    instanceIds = "assigned";
+    await expect(work("provision", spaced(0))).rejects.toThrow(READINESS_ERROR);
+    await expect(work("reconcile", spaced(1))).rejects.toThrow(READINESS_ERROR);
+    await work("reconcile", spaced(2));
+    expectProviderFirstStop({ stopKeepsInstance: false });
+    expect(alerts).toEqual([]);
+  });
+});
+
+describe.each(["40P01", "40001"])(
+  "a lock conflict (SQLSTATE %s) in a conditional VM update",
+  (code) => {
+    it("makes the work retryable and is not counted", async () => {
+      vmRow = vm("gcp");
+      createFailures = PROVISION_FAILURE_LIMIT;
+      await expect(work("provision", spaced(0))).rejects.toThrow();
+      await expect(work("reconcile", spaced(1))).rejects.toThrow();
+      let counted: any;
+      onProvisionFailureCount = (count) => {
+        if (count !== PROVISION_FAILURE_LIMIT) return;
+        counted = vmRow.metadata.provision_failures;
+        lockConflict = code; // the give-up's stop request conflicts
+      };
+      const failed = work("reconcile", spaced(2));
+      await expect(failed).rejects.toBeInstanceOf(RetryableComputeWorkError);
+      await expect(failed).rejects.toThrow(code);
+      expect(vmRow.metadata.provision_failures).toEqual(counted);
+      expect(vmRow.desired_state).toBe("running");
+      expect(providerStops()).toBe(0);
+      // the retry gives up as usual
+      onProvisionFailureCount = undefined;
+      createFailures = 1;
+      await work("reconcile", spaced(3));
+      expect(vmRow).toMatchObject({
+        state: "stopped",
+        desired_state: "stopped",
+      });
+    });
+  },
+);
