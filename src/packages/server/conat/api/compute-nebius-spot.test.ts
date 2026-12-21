@@ -3,6 +3,22 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+// TEST-ONLY SEAM: every Hyperstack path is blocked in code (see
+// compute/providers/hyperstack-block); most tests here exercise the logic
+// behind the block, so they bypass it. The block's own describe below sets
+// mockRealBlock and gets the real block.
+let mockRealBlock = false;
+jest.mock("@cocalc/server/compute/providers/hyperstack-block", () => {
+  const actual = jest.requireActual(
+    "@cocalc/server/compute/providers/hyperstack-block",
+  );
+  return {
+    ...actual,
+    hyperstackBlocked: () =>
+      mockRealBlock ? actual.hyperstackBlocked() : false,
+  };
+});
+
 // Nebius Spot max-price mode (#684) through the real compute API entry
 // points, with NEBIUS_SPOT_OFFERED on: what gets billed is the live-quoted
 // cap, and course-sponsored compute never gets Spot.
@@ -101,10 +117,13 @@ jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
   routeComputeOwnerMutation: async () => undefined,
   requireComputeOwnerFreshAuth: async () => undefined,
 }));
+let mockHyperstackEnabled = false;
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({
     project_hosts_nebius_surcharge_percent: 10,
     nebius_spot_headroom_percent: 20,
+    hyperstack_api_key: "synthetic-key",
+    compute_vm_hyperstack_enabled: mockHyperstackEnabled,
   }),
 }));
 jest.mock("@cocalc/database/pool", () => ({
@@ -177,11 +196,19 @@ jest.mock("@cocalc/server/compute/volume-db", () => ({
 
 import {
   createVm,
+  createVolume,
+  deleteVm,
+  deleteVolume,
   resizeVolume,
+  setVmFundingMode,
+  setVmTtl,
+  setVolumeFundingMode,
   startVm,
+  stopVm,
   setVmMachineType,
   setVmPricingModel,
 } from "./compute";
+import { HYPERSTACK_BLOCKED } from "@cocalc/server/compute/providers/hyperstack-switch";
 
 const ACCOUNT = "22222222-2222-4222-8222-222222222222";
 
@@ -605,5 +632,242 @@ describe("compute API provider change modes", () => {
       idempotency_key: "start-fresh",
     } as any);
     expect(mockSetProvisionFailures).toHaveBeenCalledWith(ownedVm.id, null);
+  });
+});
+
+describe("compute API with Hyperstack turned off (key set)", () => {
+  const OFF = "Hyperstack is turned off";
+  const hyperstackVm = () =>
+    stoppedVm({
+      provider: "hyperstack",
+      region: "CANADA-1",
+      machine_type: "n3-A100x1",
+      provider_spec: {},
+    });
+  beforeEach(() => {
+    mockHyperstackEnabled = false;
+    insertComputeVm.mockClear();
+    updateComputeVm.mockClear();
+  });
+  afterEach(() => {
+    mockHyperstackEnabled = false;
+  });
+
+  it("create VM: refused before any row", async () => {
+    await expect(
+      createVm(
+        createRequest({
+          provider: "hyperstack",
+          region: "CANADA-1",
+          machine_type: "n3-A100x1",
+          provider_spec: {},
+          pricing_model: "on_demand",
+        }),
+      ),
+    ).rejects.toThrow(OFF);
+    expect(insertComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("machine change: refused before any write", async () => {
+    ownedVm = hyperstackVm();
+    await expect(
+      setVmMachineType({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        machine_type: "n3-L40x1",
+        idempotency_key: "machine-1",
+      } as any),
+    ).rejects.toThrow(OFF);
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("start: refused before any write; stop still works", async () => {
+    ownedVm = hyperstackVm();
+    await expect(
+      startVm({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        idempotency_key: "start-1",
+      } as any),
+    ).rejects.toThrow(OFF);
+    expect(updateComputeVm).not.toHaveBeenCalled();
+    ownedVm = hyperstackVm({ state: "running", desired_state: "running" });
+    // (the stop isn't refused by the switch)
+    const stopped = await stopVm({
+      account_id: ACCOUNT,
+      id_or_name: ownedVm.id,
+      idempotency_key: "stop-1",
+    } as any).catch((e) => e);
+    expect(`${stopped}`).not.toContain(OFF);
+  });
+
+  it("create volume: refused before anything", async () => {
+    await expect(
+      createVolume({
+        account_id: ACCOUNT,
+        name: "home",
+        provider: "hyperstack",
+        region: "CANADA-1",
+        size_gb: 50,
+        funding_mode: "account-prepaid",
+        idempotency_key: "vol-1",
+      } as any),
+    ).rejects.toThrow(OFF);
+  });
+
+  it("(control) on: the create passes the switch (it stops later, at the catalog)", async () => {
+    mockHyperstackEnabled = true;
+    const err = await createVm(
+      createRequest({
+        provider: "hyperstack",
+        region: "CANADA-1",
+        machine_type: "n3-A100x1",
+        provider_spec: {},
+        pricing_model: "on_demand",
+      }),
+    ).catch((e) => e);
+    expect(`${err}`).not.toContain(OFF);
+  });
+});
+
+describe("compute API with the Hyperstack code block (key set, turned on)", () => {
+  const hyperstackVm = (overrides: any = {}) =>
+    stoppedVm({
+      provider: "hyperstack",
+      region: "CANADA-1",
+      machine_type: "n3-A100x1",
+      provider_spec: {},
+      ...overrides,
+    });
+  const hyperstackVolume = {
+    id: "33333333-3333-4333-8333-333333333333",
+    name: "home",
+    owner_account_id: ACCOUNT,
+    project_id: null,
+    provider: "hyperstack",
+    region: "CANADA-1",
+    size_gb: 50,
+    state: "ready",
+    desired_state: "ready",
+    funding_mode: "account-prepaid",
+    metadata: {},
+  };
+  const id = { account_id: ACCOUNT, idempotency_key: "op-1" };
+  beforeEach(() => {
+    mockRealBlock = true;
+    mockHyperstackEnabled = true;
+    insertComputeVm.mockClear();
+    updateComputeVm.mockClear();
+    ownedVm = hyperstackVm({ state: "running", desired_state: "running" });
+    mockOwnedVolume = hyperstackVolume;
+  });
+  afterEach(() => {
+    mockRealBlock = false;
+    mockHyperstackEnabled = false;
+  });
+
+  it("create VM: refused before any row", async () => {
+    await expect(
+      createVm(
+        createRequest({
+          provider: "hyperstack",
+          region: "CANADA-1",
+          machine_type: "n3-A100x1",
+          provider_spec: {},
+          pricing_model: "on_demand",
+        }),
+      ),
+    ).rejects.toThrow(HYPERSTACK_BLOCKED);
+    expect(insertComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("create volume: refused", async () => {
+    await expect(
+      createVolume({
+        ...id,
+        name: "home",
+        provider: "hyperstack",
+        region: "CANADA-1",
+        size_gb: 50,
+        funding_mode: "account-prepaid",
+      } as any),
+    ).rejects.toThrow(HYPERSTACK_BLOCKED);
+  });
+
+  const vmPaths: Array<[string, () => Promise<unknown>]> = [
+    ["start", () => startVm({ ...id, id_or_name: ownedVm.id } as any)],
+    ["stop", () => stopVm({ ...id, id_or_name: ownedVm.id } as any)],
+    ["delete", () => deleteVm({ ...id, id_or_name: ownedVm.id } as any)],
+    [
+      "machine change",
+      () =>
+        setVmMachineType({
+          ...id,
+          id_or_name: ownedVm.id,
+          machine_type: "n3-L40x1",
+        } as any),
+    ],
+    [
+      "pricing change",
+      () =>
+        setVmPricingModel({
+          ...id,
+          id_or_name: ownedVm.id,
+          pricing_model: "spot",
+        } as any),
+    ],
+    [
+      "TTL change",
+      () => setVmTtl({ ...id, id_or_name: ownedVm.id, ttl_minutes: 60 } as any),
+    ],
+    [
+      "funding change",
+      () =>
+        setVmFundingMode({
+          ...id,
+          id_or_name: ownedVm.id,
+          funding_mode: "account-postpaid",
+        } as any),
+    ],
+  ];
+  it.each(vmPaths)("VM %s: refused before any write", async (_name, call) => {
+    await expect(call()).rejects.toThrow(HYPERSTACK_BLOCKED);
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  const volumePaths: Array<[string, () => Promise<unknown>]> = [
+    [
+      "resize",
+      () =>
+        resizeVolume({
+          ...id,
+          id_or_name: hyperstackVolume.id,
+          size_gb: 100,
+        } as any),
+    ],
+    [
+      "delete",
+      () => deleteVolume({ ...id, id_or_name: hyperstackVolume.id } as any),
+    ],
+    [
+      "funding change",
+      () =>
+        setVolumeFundingMode({
+          ...id,
+          id_or_name: hyperstackVolume.id,
+          funding_mode: "account-postpaid",
+        } as any),
+    ],
+  ];
+  it.each(volumePaths)("volume %s: refused", async (_name, call) => {
+    await expect(call()).rejects.toThrow(HYPERSTACK_BLOCKED);
+  });
+
+  it("(control) a Nebius VM's stop is not refused by the block", async () => {
+    ownedVm = stoppedVm({ state: "running", desired_state: "running" });
+    const err = await stopVm({ ...id, id_or_name: ownedVm.id } as any).catch(
+      (e) => e,
+    );
+    expect(`${err}`).not.toContain(HYPERSTACK_BLOCKED);
   });
 });

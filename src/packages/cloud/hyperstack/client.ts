@@ -760,7 +760,8 @@ async function readAllPages<T extends { id?: unknown; name?: unknown }>({
     if (entries.length === 0) {
       throw Error(`Hyperstack ${what} list: incomplete (fewer than its count)`);
     }
-    if (count == null && added === 0) {
+    // (a page with no new entry makes no progress, count or no count)
+    if (added === 0) {
       throw Error(`Hyperstack ${what} list: a page repeats earlier entries`);
     }
   }

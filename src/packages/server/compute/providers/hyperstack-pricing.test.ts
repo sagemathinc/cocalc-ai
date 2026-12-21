@@ -260,6 +260,12 @@ describe("hyperstackPriceIndex", () => {
     );
     expect(parsePricebookTime("2026-12-12T24:00:00")).toBe("invalid");
     expect(parsePricebookTime("2026-12-12T00:00:00+15:00")).toBe("invalid");
+    // (offsets run from -14:00 to +14:00)
+    expect(parsePricebookTime("2026-12-12T00:00:00+14:59")).toBe("invalid");
+    expect(parsePricebookTime("2026-12-12T00:00:00-14:01")).toBe("invalid");
+    expect(parsePricebookTime("2026-12-12T00:00:00+14:00")).toBe(
+      Date.UTC(2026, 11, 11, 10),
+    );
     expect(parsePricebookTime("2026-12-12T00:00:00.5")).toBe(
       Date.UTC(2026, 11, 12, 0, 0, 0, 500),
     );

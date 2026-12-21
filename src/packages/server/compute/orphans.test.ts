@@ -67,5 +67,13 @@ it("resolves absent resources only within the observed resource classes", async 
   expect(query.mock.calls[0][1]).toEqual([
     ["still-present"],
     ["instance", "address"],
+    [],
   ]);
+});
+
+it("never resolves the orphans of a provider that wasn't listed", async () => {
+  query.mockResolvedValueOnce({ rows: [] });
+  await resolveAbsentComputeOrphans([], ["instance"], ["hyperstack"]);
+  expect(query.mock.calls[0][0]).toContain("NOT (provider = ANY($3::text[]))");
+  expect(query.mock.calls[0][1][2]).toEqual(["hyperstack"]);
 });

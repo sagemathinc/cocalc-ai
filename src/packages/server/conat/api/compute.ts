@@ -170,6 +170,10 @@ import {
   loadHyperstackPriceIndex,
 } from "@cocalc/server/compute/providers/hyperstack-catalog";
 import { hyperstackVolumeUsdPerHour } from "@cocalc/server/compute/providers/hyperstack-pricing";
+import {
+  assertComputeProviderNotBlocked,
+  assertProviderSwitchedOn,
+} from "@cocalc/server/compute/providers/hyperstack-switch";
 
 import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
@@ -852,6 +856,8 @@ const COMPUTE_MACHINE_CATALOGS: Record<
 async function getComputeMachine(
   opts: ComputeMachineRequest & { provider: ManagedComputeProviderId },
 ): Promise<ComputeMachine> {
+  // (new VMs, machine changes and moves all resolve their machine here)
+  await assertProviderSwitchedOn(opts.provider);
   return await COMPUTE_MACHINE_CATALOGS[opts.provider].resolveMachine(opts);
 }
 
@@ -1065,6 +1071,8 @@ export async function createVm(
   // (a repeat with the same idempotency key finds the first VM only inside
   //  insertComputeVm, after the admission checks below: replaying a create
   //  safely needs that lookup to come first)
+  // nothing new on a provider turned off (checked before any other answer)
+  await assertProviderSwitchedOn(opts.provider);
   const fundingSource = normalizeVmFundingSource(opts.funding_source);
   if (fundingSource) {
     await requireSponsoredVmAdmission();
@@ -1586,6 +1594,7 @@ export async function createVolume(
       `provider must be ${MANAGED_COMPUTE_PROVIDER_IDS.join(" or ")}`,
     );
   }
+  await assertProviderSwitchedOn(provider);
   const capabilities = getManagedComputeProviderCapabilities(provider);
   const fundingMode = fundingSource
     ? normalizeFundingMode(opts.funding_mode ?? "account-prepaid")
@@ -1807,6 +1816,7 @@ async function resizeVolumeLocal(opts: {
   const config = await getComputeVmConfig();
   requireComputeVmCreateAllowed(config, accountId);
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(volume.provider);
   if (
     getManagedComputeProviderCapabilities(volume.provider).volumeResize ===
     "unsupported"
@@ -1970,6 +1980,7 @@ async function setVolumeFundingModeLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(volume.provider);
   if (hasCourseVolumeFunding(volume))
     throw new Error(
       "Volume funding changes require separately approved personal terms",
@@ -2046,6 +2057,7 @@ async function deleteVolumeLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(volume.provider);
   const { actorKind } = resolveComputeActor(opts, volume.project_id ?? "");
   await authorizeComputeMutation({
     actor: opts,
@@ -2798,8 +2810,11 @@ async function requestState(opts: {
     requireComputeVmStartAllowed(await getComputeVmConfig(), accountId);
   }
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (opts.desired_state === "running") {
+    // a start creates a paid instance on a provider turned off
+    await assertProviderSwitchedOn(vm.provider);
     // a VM created earlier may still be Nebius Spot
     assertNebiusSpotOffered(vm.provider, vm.desired_pricing_model);
     if (hasCourseVmFunding(vm)) {
@@ -2927,6 +2942,7 @@ async function setVmTtlLocal(opts: {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const config = await getComputeVmConfig();
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   denyCourseVmMutation(vm, "Deletion deadline change");
   if (vm.desired_state === "deleted" || vm.state === "deleting") {
@@ -3052,6 +3068,7 @@ async function setVmFundingModeLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   denyCourseVmMutation(vm, "Funding source change");
   if (actorKind === "agent" && !vm.expires_at) {
@@ -3153,6 +3170,7 @@ async function setVmMachineTypeLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   denyCourseVmMutation(vm, "Machine or pricing change");
   if (vm.state !== "stopped" || vm.desired_state !== "stopped") {
@@ -3383,6 +3401,7 @@ async function setVmPricingModelLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (vm.state !== "stopped" || vm.desired_state !== "stopped") {
     throw new Error("stop the VM before changing its pricing model");
@@ -3510,6 +3529,7 @@ async function deleteVmLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   await authorizeComputeMutation({
     actor: opts,

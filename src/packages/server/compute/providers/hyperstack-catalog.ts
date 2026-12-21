@@ -23,6 +23,7 @@ import type {
   Price,
   Stock,
 } from "@cocalc/util/compute/cloud/hyperstack/api-types";
+import { hyperstackBlocked } from "./hyperstack-block";
 import {
   hyperstackFlavorPrice,
   hyperstackPriceIndex,
@@ -193,6 +194,8 @@ export function hyperstackMachines(
 export async function loadHyperstackMachines(): Promise<
   HyperstackMachine[] | undefined
 > {
+  // the temporary code block (./hyperstack-block): no machine is offered
+  if (hyperstackBlocked()) return undefined;
   const { apiKey, enabled } = await getHyperstackComputeSettings();
   if (!apiKey || !enabled) return undefined;
   return hyperstackMachines(await loadHyperstackCatalogData(apiKey));

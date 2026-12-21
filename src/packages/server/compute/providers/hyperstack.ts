@@ -40,6 +40,10 @@ import {
   syncManagedVmSshKeys,
 } from "./shared-ssh";
 import {
+  assertProviderSwitchedOn,
+  guardHyperstackAdapter,
+} from "./hyperstack-switch";
+import {
   ComputeCapacityError,
   type ManagedComputeProviderAdapter,
   type ProviderInventory,
@@ -53,7 +57,9 @@ async function context(_region?: string) {
   const { apiKey } = await getHyperstackComputeSettings();
   // Not gated on compute_vm_hyperstack_enabled: an admin who turns Hyperstack
   // off must still be able to stop and delete existing VMs. New VMs are
-  // gated by the catalog, which is empty while it is off.
+  // gated by the catalog, which is empty while it is off. (The temporary
+  // code block in ./hyperstack-block overrides this: while it is on, this
+  // is never reached; see guardHyperstackAdapter.)
   if (!apiKey) {
     throw new Error("the Hyperstack API key is not configured");
   }
@@ -83,10 +89,13 @@ export function isHyperstackNoCapacityError(err: unknown): boolean {
 /** The managed VM cloud, plus a stock pre-check and capacity classification
  * at create, so the worker can leave the VM stopped with a clear error. */
 export class HyperstackComputeCloud extends HyperstackManagedVmCloud {
+  // Every entry point that creates, starts or attaches a paid resource
+  // refuses first while Hyperstack is turned off (stop and delete don't).
   async createHost(
     spec: HostSpec,
     creds: HyperstackManagedVmCreds,
   ): Promise<HostRuntime> {
+    await assertProviderSwitchedOn("hyperstack");
     const flavor = `${spec.metadata?.machine_type ?? ""}`;
     const machines = await loadHyperstackMachines().catch(() => undefined);
     const machine = machines?.find(
@@ -103,6 +112,30 @@ export class HyperstackComputeCloud extends HyperstackManagedVmCloud {
       }
       throw err;
     }
+  }
+
+  async startHost(
+    runtime: HostRuntime,
+    creds: HyperstackManagedVmCreds,
+  ): Promise<void> {
+    await assertProviderSwitchedOn("hyperstack");
+    return await super.startHost(runtime, creds);
+  }
+
+  async createVolume(
+    opts: Parameters<HyperstackManagedVmCloud["createVolume"]>[0],
+    creds: HyperstackManagedVmCreds,
+  ) {
+    await assertProviderSwitchedOn("hyperstack");
+    return await super.createVolume(opts, creds);
+  }
+
+  async attachVolume(
+    opts: Parameters<HyperstackManagedVmCloud["attachVolume"]>[0],
+    creds: HyperstackManagedVmCreds,
+  ) {
+    await assertProviderSwitchedOn("hyperstack");
+    return await super.attachVolume(opts, creds);
   }
 }
 
@@ -223,7 +256,7 @@ async function listHyperstackInventory(
   };
 }
 
-export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
+const unguardedHyperstackAdapter: ManagedComputeProviderAdapter = {
   id: "hyperstack",
   capabilities: MANAGED_COMPUTE_PROVIDER_CAPABILITIES.hyperstack,
   cloud: hyperstackCloud,
@@ -320,3 +353,8 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
   deleteOrphanAddress: async () => {},
   deleteOrphanBootDisk: async () => {},
 };
+
+// Every entry point checks the temporary code block first (see
+// ./hyperstack-block): while it is on, nothing here reaches Hyperstack.
+export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter =
+  guardHyperstackAdapter(unguardedHyperstackAdapter);
