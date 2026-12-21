@@ -566,13 +566,6 @@ export async function dataDiskStatus(
       return "unknown";
     }
   }
-  if (provider === "hyperstack") {
-    // Never "missing" from a list read: Hyperstack's list calls are paged,
-    // and the first page alone can leave a volume out. Hyperstack project
-    // hosts are turned off in this version (HYPERSTACK_PROJECT_HOSTS_DISABLED),
-    // so nothing here is decided from Hyperstack's lists.
-    return "unknown";
-  }
   if (provider === "nebius") {
     const diskId = runtimeMeta.diskIds?.data;
     if (!diskId) return "unknown";

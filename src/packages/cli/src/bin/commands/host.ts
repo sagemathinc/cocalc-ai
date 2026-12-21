@@ -1843,7 +1843,7 @@ export function registerHostCommand(
     .description("show cloud host catalog entries")
     .option(
       "--provider <provider>",
-      "provider id: gcp, nebius, hyperstack, lambda, self-host",
+      "provider id: gcp, nebius, lambda, self-host",
       "gcp",
     )
     .option("--kind <kind...>", "filter catalog entries by kind")
@@ -2115,7 +2115,7 @@ export function registerHostCommand(
     .description("list provider VMs that are not owned by an active host row")
     .option(
       "--provider <provider>",
-      "provider id: gcp, nebius, hyperstack, lambda",
+      "provider id: gcp, nebius, lambda",
       "gcp",
     )
     .action(async (opts: { provider?: string }, command: Command) => {

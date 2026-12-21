@@ -3,9 +3,11 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// Hyperstack project hosts are turned off in this version: every operation
-// through the provider context refuses, whatever the settings say, and the
-// reconcile never decides a host's data volume is missing from a list read.
+// Hyperstack is no longer a project-host provider (only a managed VM
+// provider): the provider context refuses it, whatever the settings say, and
+// the reconcile never decides a host's data volume is missing from a list
+// read. (Actions on a leftover Hyperstack host row are refused before
+// anything changes: project-host-provider-offered.ts.)
 
 const mockSettings: Record<string, unknown> = {};
 jest.mock("@cocalc/database/settings/server-settings", () => ({
@@ -21,10 +23,7 @@ jest.mock("@cocalc/cloud/hyperstack/client", () => ({
 }));
 
 import { getProviderContext } from "./provider-context";
-import {
-  getServerProvider,
-  HYPERSTACK_PROJECT_HOSTS_DISABLED,
-} from "./providers";
+import { getServerProvider } from "./providers";
 import { dataDiskStatus } from "./reconcile";
 
 describe("Hyperstack project hosts are turned off", () => {
@@ -38,13 +37,12 @@ describe("Hyperstack project hosts are turned off", () => {
 
   it("the provider context refuses, even with the setting on and a key set", async () => {
     await expect(getProviderContext("hyperstack")).rejects.toThrow(
-      HYPERSTACK_PROJECT_HOSTS_DISABLED,
+      "unsupported cloud provider hyperstack",
     );
   });
 
-  it("no catalog is fetched (as with no key)", () => {
-    const provider = getServerProvider("hyperstack") as any;
-    expect(provider.getCatalogFetchOptions(mockSettings)).toBeUndefined();
+  it("no project-host provider entry, so no catalog is fetched", () => {
+    expect(getServerProvider("hyperstack")).toBeUndefined();
   });
 
   it("the reconcile never reports a host's data volume missing from a list read", async () => {

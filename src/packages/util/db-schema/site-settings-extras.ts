@@ -104,8 +104,6 @@ const project_hosts_nebius_enabled = (conf: SiteSettings) =>
   to_bool(conf["project_hosts_nebius_enabled"]);
 const project_hosts_google_cloud_enabled = (conf: SiteSettings) =>
   to_bool(conf["project_hosts_google-cloud_enabled"]);
-const project_hosts_hyperstack_enabled = (conf: SiteSettings) =>
-  to_bool(conf["project_hosts_hyperstack_enabled"]);
 const project_hosts_lambda_enabled = (conf: SiteSettings) =>
   to_bool(conf["project_hosts_lambda_enabled"]);
 export const project_hosts_local_enabled = (conf: SiteSettings) =>
@@ -401,7 +399,6 @@ export type SiteSettingsExtrasKeys =
   | "nebius_region_config_json"
   | "project_hosts_nebius_prefix"
   | "hyperstack_api_key"
-  | "project_hosts_hyperstack_prefix"
   | "project_hosts_ssh_public_keys"
   | "google_cloud_service_account_json"
   | "project_hosts_google_prefix"
@@ -2182,28 +2179,14 @@ export const EXTRAS: SettingsExtras = {
     group: "Payments & Billing",
     subgroup: "Pay as you Go",
   },
-  project_hosts_hyperstack_prefix: {
-    name: "Project Hosts: Hyperstack - Resource Prefix",
-    desc: "Prepend this string to all Hyperstack resources that are created, e.g., VM names, disks, etc. Experimental: Hyperstack support has not been actively tested recently.",
-    default: "cocalc",
-    to_val: to_trimmed_str,
-    show: project_hosts_hyperstack_enabled,
-    tags: ["Project Hosts", "Cloud", "Hyperstack"],
-    group: "Compute / Project Hosts",
-    subgroup: "Hyperstack",
-    hidden: true,
-  },
   hyperstack_api_key: {
-    name: "Project Hosts: Hyperstack - API Key",
-    desc: "Your [Hyperstack API Key](https://console.hyperstack.cloud/api-keys). Experimental: Hyperstack support has not been actively tested recently and may be broken.",
+    name: "Managed Compute VMs: Hyperstack API Key",
+    desc: "Your [Hyperstack API Key](https://console.hyperstack.cloud/api-keys), used for Hyperstack managed compute VMs (in development).",
     default: "",
     password: true,
-    show: project_hosts_hyperstack_enabled,
-    tags: ["Project Hosts", "Cloud", "Hyperstack"],
-    group: "Compute / Project Hosts",
+    tags: ["Cloud", "Hyperstack"],
+    group: "Compute / Managed VMs",
     subgroup: "Hyperstack",
-    required_when: [{ key: "project_hosts_hyperstack_enabled", equals: "yes" }],
-    hidden: true,
   },
   project_hosts_ssh_public_keys: {
     name: "Project Hosts: SSH Public Keys",

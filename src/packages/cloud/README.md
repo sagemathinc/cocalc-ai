@@ -16,7 +16,7 @@ operations; available settings depend on the adapter.
 ## What is here now
 
 - A provider\-agnostic interface (`CloudProvider`, `HostSpec`, `HostRuntime`).
-- Provider adapters for GCP, Hyperstack, Lambda, Nebius, SelfHost, and Local.
+- Provider adapters for GCP, Lambda, Nebius, SelfHost, and Local.
 - Catalog fetchers for GCP, Hyperstack, Lambda, and Nebius
   \(regions/zones/flavors/images, etc.\).
 - Catalog normalization helpers and a provider registry that describes
@@ -40,7 +40,7 @@ provider and from installing a complete CoCalc Star site.
 
 ## Scope and design constraints
 
-- **Image selection is provider-specific**: GCP, Hyperstack, Lambda, and Nebius
+- **Image selection is provider-specific**: GCP, Lambda, and Nebius
   accept explicit source-image metadata. Check `supportsCustomImage` in the
   registry and the adapter's image-selection rules; this capability does not
   establish that an arbitrary image will work with the project-host bootstrap.
