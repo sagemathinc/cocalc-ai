@@ -31,9 +31,13 @@ export function isProviderBlockedError(err: unknown): boolean {
 }
 
 /** Whether every path of this provider is blocked in code (only Hyperstack,
- * while ./hyperstack-block says so). */
+ * while ./hyperstack-block says so). The id is compared trimmed and
+ * lowercased, so a differently written id is never let through. */
 export function computeProviderBlocked(provider: unknown): boolean {
-  return provider === "hyperstack" && hyperstackBlocked();
+  return (
+    `${provider ?? ""}`.trim().toLowerCase() === "hyperstack" &&
+    hyperstackBlocked()
+  );
 }
 
 /** Throws before anything is read or changed if the provider is blocked. */
@@ -71,7 +75,7 @@ function guardMethods<T extends object>(target: T, check: () => void): T {
 
 /** The Hyperstack adapter with the block checked first in every entry
  * point: getContext and each operation, each volume operation, and every
- * method of its cloud. A blocked call makes no Hyperstack call. */
+ * method of its cloud. A blocked call makes no Hyperstack call at all. */
 export function guardHyperstackAdapter(
   adapter: ManagedComputeProviderAdapter,
 ): ManagedComputeProviderAdapter {

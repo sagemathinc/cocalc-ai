@@ -355,6 +355,7 @@ const unguardedHyperstackAdapter: ManagedComputeProviderAdapter = {
 };
 
 // Every entry point checks the temporary code block first (see
-// ./hyperstack-block): while it is on, nothing here reaches Hyperstack.
+// ./hyperstack-block): while it is on, nothing in this adapter reaches
+// Hyperstack (read-only price estimates elsewhere still may; see there).
 export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter =
   guardHyperstackAdapter(unguardedHyperstackAdapter);

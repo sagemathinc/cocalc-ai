@@ -66,6 +66,7 @@ import {
   HYPERSTACK_BLOCKED,
   HyperstackBlockedError,
   assertProviderSwitchedOn,
+  computeProviderBlocked,
   isProviderBlockedError,
 } from "./hyperstack-switch";
 import { isProviderNotFound, listProviderComputeInventory } from "../provider";
@@ -201,6 +202,20 @@ it("every function of the adapter, its volumes and its cloud is refused", async 
     if (!isProviderBlockedError(await refused(call))) notRefused.push(name);
   }
   expect(notRefused).toEqual([]);
+});
+
+it("the provider id is compared trimmed and lowercased", () => {
+  for (const id of [
+    "hyperstack",
+    "Hyperstack",
+    " HYPERSTACK ",
+    "hyperstack\n",
+  ]) {
+    expect(computeProviderBlocked(id)).toBe(true);
+  }
+  for (const id of ["nebius", "gcp", "", undefined, null, "hyperstack-x"]) {
+    expect(computeProviderBlocked(id)).toBe(false);
+  }
 });
 
 it("the catalog offers no Hyperstack machine", async () => {

@@ -5,9 +5,13 @@
 
 // TEMPORARY MERGE PRECONDITION: every Hyperstack path is blocked in code.
 //
-// While this is true, CoCalc makes no Hyperstack call and changes no
-// Hyperstack resource state, whatever the site settings say (the API key and
-// compute_vm_hyperstack_enabled don't matter):
+// While this is true, CoCalc creates, changes and deletes nothing at
+// Hyperstack and changes no Hyperstack resource state, whatever the site
+// settings say (the API key and compute_vm_hyperstack_enabled don't matter).
+// With an API key set, read-only calls still happen: the pricebook and flavor
+// reads behind price estimates (loadHyperstackPriceIndex,
+// findHyperstackFlavor), and the admin spend monitor's billing reads.
+//
 //   - the adapter refuses at every entry point (getContext, each operation,
 //     its volume operations and every method of its cloud), see
 //     guardHyperstackAdapter in ./hyperstack-switch;
