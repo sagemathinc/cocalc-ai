@@ -224,6 +224,8 @@ it("the provider id is compared trimmed and lowercased", () => {
     "hyperstack-x",
     "\u00a0hyperstack",
     "hyperstack\v",
+    // (the Kelvin sign: only ASCII A-Z is lowercased, as in SQL)
+    "hyperstac\u212a",
   ]) {
     expect(computeProviderBlocked(id)).toBe(false);
   }
