@@ -2387,10 +2387,14 @@ export function VolumeEnlargeButton({
     <Tooltip title={reason} trigger={["hover", "focus"]}>
       <span
         tabIndex={0}
+        aria-describedby={`enlarge-reason-text-${volume.id}`}
         data-testid={`enlarge-reason-${volume.id}`}
         style={{ display: "inline-block" }}
       >
         {button}
+        <span id={`enlarge-reason-text-${volume.id}`} hidden>
+          {reason}
+        </span>
       </span>
     </Tooltip>
   );

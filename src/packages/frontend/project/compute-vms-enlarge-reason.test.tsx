@@ -27,7 +27,10 @@ it("tab reaches the reason of a disabled Enlarge", async () => {
   const button = screen.getByRole("button", { name: /Enlarge gpu-home/ });
   expect(button).toBeDisabled();
   await user.tab();
-  expect(screen.getByTestId("enlarge-reason-vol-1")).toHaveFocus();
+  const wrapper = screen.getByTestId("enlarge-reason-vol-1");
+  expect(wrapper).toHaveFocus();
+  // (described by the reason, for screen readers)
+  expect(wrapper).toHaveAccessibleDescription(reason!);
   await waitFor(() =>
     expect(screen.getByRole("tooltip")).toHaveTextContent(reason!),
   );
