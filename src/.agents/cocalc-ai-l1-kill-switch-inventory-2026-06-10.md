@@ -32,6 +32,14 @@ These settings are dynamic server settings, not environment variables, so they c
 | Limit new signups by domain/Google SSO       | Google SSO signup mode and allowed-domain settings                                                                                                                                                               |
 | Egress/usage pressure controls               | Existing admin limits and monitoring settings                                                                                                                                                                    |
 
+### Hyperstack project hosts are turned off in code
+
+In this version Hyperstack project hosts are refused at admission, regardless of the setting, and the lifecycle and provider actions on an existing Hyperstack project host (start, stop, restart, delete, deprovision, machine change, and queued host work) are refused before anything is changed. The old provider read only the first page of Hyperstack's paged list calls, so its lookups could be incomplete. The replacement Hyperstack support (managed VMs) reads every page. Until then:
+
+- Turn `project_hosts_hyperstack_enabled` off on every site: while it is on, the host creation dialog still offers Hyperstack, and every attempt is refused.
+- Before removing a Hyperstack project host in the console, first back up or move every project on it (on a version of CoCalc before this one, or by hand), and confirm the backups exist. Removing a host in the console destroys the projects on it, and this version refuses the host's project backup. Only then remove the host in the Hyperstack console; CoCalc no longer acts on it.
+- Never delete a Hyperstack resource that a CoCalc host record calls "deprovisioned", or that looks orphaned, without first reading that resource by its id. A missing entry in a list read is not proof that a resource is gone, nor that it is unused.
+
 ## Still Gaps After First Pass
 
 | Gap                          | Why it is not covered yet                                                                                                                                                                     | Proposed next step                                                                     |

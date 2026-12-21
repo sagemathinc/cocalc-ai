@@ -20,8 +20,7 @@ import { appBasePath } from "@cocalc/frontend/customize/app-base-path";
 import { getPublicFeaturePage } from "@cocalc/util/public-feature-pages";
 import {
   getPublicPricingCustomerOperated,
-  membershipTiersIncludeAi,
-  PUBLIC_PRICING_INCLUDED_AI_ALERT,
+  getPublicPricingAiAlert,
   PUBLIC_PRICING_NO_TIERS,
   PUBLIC_PRICING_ORGANIZATION_LICENSING,
   PUBLIC_PRICING_PLUS_TEAMS_TITLE,
@@ -94,11 +93,14 @@ async function loadMembershipTiers(): Promise<
 export default function PricingPage({
   cocalcProduct,
   helpEmail,
+  includedAi = false,
   isAuthenticated = false,
   zendesk = false,
 }: {
   cocalcProduct?: string;
   helpEmail?: string;
+  // whether the site funds AI (site-funded Codex on)
+  includedAi?: boolean;
   isAuthenticated?: boolean;
   zendesk?: boolean;
 }) {
@@ -122,7 +124,7 @@ export default function PricingPage({
   }, []);
 
   const publicTiers = publicStoreMembershipTiers(tiers ?? []);
-  const hasIncludedAi = membershipTiersIncludeAi(publicTiers);
+  const aiAlert = getPublicPricingAiAlert(publicTiers, includedAi);
   const visibleTiers = filterMembershipTiersForBillingInterval(
     publicTiers,
     billingInterval,
@@ -154,11 +156,11 @@ export default function PricingPage({
             ? getPublicPlusPricingIntro()
             : "The right setup depends on where CoCalc runs and how your team buys. The membership grid below applies to the hosted service on this site. For local, single-VM, and customer-operated paths, continue through the relevant product or contact page."}
         </Paragraph>
-        {!isPlusProduct && hasIncludedAi ? (
+        {!isPlusProduct && aiAlert ? (
           <Alert
             showIcon
             style={{ maxWidth: 720 }}
-            title={PUBLIC_PRICING_INCLUDED_AI_ALERT}
+            title={aiAlert}
             type="info"
           />
         ) : null}
@@ -207,6 +209,7 @@ export default function PricingPage({
                     {
                       children: (
                         <MembershipTierComparison
+                          includedAi={includedAi}
                           showTitle={false}
                           tiers={visibleTiers}
                         />

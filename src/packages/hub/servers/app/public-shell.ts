@@ -11,6 +11,8 @@ import { join } from "path";
 import basePath from "@cocalc/backend/base-path";
 import { getNewsItem } from "@cocalc/database/postgres/news";
 import getCustomize from "@cocalc/database/settings/customize";
+import { getServerSettings } from "@cocalc/database/settings/server-settings";
+import { isIncludedAiEnabled } from "@cocalc/util/ai/included-ai";
 import { getLogger } from "@cocalc/hub/logger";
 import { withTimeout } from "@cocalc/util/async-utils";
 import { buildMembershipTierPresentation } from "@cocalc/util/membership-tier-presentation";
@@ -264,10 +266,17 @@ const anonymousRootfsImages = reuseInFlight(
 // the React page still loads them itself.
 const PRICING_TIERS_TTL_MS = 60_000;
 const PRICING_TIERS_WAIT_MS = 2_000;
-let pricingTiersCache: { at: number; tiers: PublicPricingTier[] } | undefined;
+interface PricingData {
+  tiers: PublicPricingTier[];
+  // whether the site funds AI (site-funded Codex on)
+  includedAi: boolean;
+}
+let pricingTiersCache: ({ at: number } & PricingData) | undefined;
 
+// The tiers are built for the site's current setting (the cache is keyed on
+// it), so a change shows on the next request, not after the cache expires.
 const loadPricingTiers = reuseInFlight(
-  async (): Promise<PublicPricingTier[]> => {
+  async (includedAi: boolean): Promise<PricingData> => {
     // Like the RootFS catalog above, load the membership module only when a
     // pricing page needs it.
     const { getSeedMembershipTiers } =
@@ -276,17 +285,32 @@ const loadPricingTiers = reuseInFlight(
       await getSeedMembershipTiers({ includeDisabled: false }),
     ).map((tier) => ({
       ...tier,
-      presentation: buildMembershipTierPresentation(tier),
+      presentation: buildMembershipTierPresentation(tier, { includedAi }),
     }));
-    pricingTiersCache = { at: Date.now(), tiers };
-    return tiers;
+    pricingTiersCache = { at: Date.now(), tiers, includedAi };
+    return { tiers, includedAi };
   },
 );
+
+// AI is presented as included only while the site funds it.
+async function loadPricingData(): Promise<PricingData> {
+  const includedAi = isIncludedAiEnabled(
+    (await getServerSettings()).site_funded_codex_enabled,
+  );
+  if (
+    pricingTiersCache != null &&
+    pricingTiersCache.includedAi === includedAi &&
+    Date.now() - pricingTiersCache.at <= PRICING_TIERS_TTL_MS
+  ) {
+    return pricingTiersCache;
+  }
+  return await loadPricingTiers(includedAi);
+}
 
 async function resolvePricingTiers(
   route: ReturnType<typeof getPublicMetadataRouteFromPath>,
   config: PublicRouteMetadataConfig,
-): Promise<PublicPricingTier[] | undefined> {
+): Promise<PricingData | undefined> {
   if (
     route.section !== "pricing" ||
     config.cocalc_product === "plus" ||
@@ -294,14 +318,8 @@ async function resolvePricingTiers(
   ) {
     return undefined;
   }
-  if (
-    pricingTiersCache != null &&
-    Date.now() - pricingTiersCache.at <= PRICING_TIERS_TTL_MS
-  ) {
-    return pricingTiersCache.tiers;
-  }
   try {
-    return await withTimeout(loadPricingTiers(), PRICING_TIERS_WAIT_MS);
+    return await withTimeout(loadPricingData(), PRICING_TIERS_WAIT_MS);
   } catch (err) {
     logger.warn("loading membership tiers for the pricing page failed", {
       err: `${err}`,
@@ -418,7 +436,7 @@ async function buildHead(req: Request): Promise<{
   });
   metadata = await resolveNewsMetadata(req, route, metadata);
   metadata = await resolveRootfsMetadata(req, route, metadata);
-  const pricingTiers = await resolvePricingTiers(route, config);
+  const pricing = await resolvePricingTiers(route, config);
   // A URL that moved for good, such as a team profile that is no longer
   // published, redirects permanently. Unlike the news aliases, this includes
   // static-shell requests: the old page is not served at any URL.
@@ -528,7 +546,10 @@ async function buildHead(req: Request): Promise<{
   const prerender =
     renderPublicDocsPrerender(route, basePath, config) ||
     renderPublicPoliciesPrerender(route, config) ||
-    renderPublicRoutePrerender(route, basePath, config, { pricingTiers });
+    renderPublicRoutePrerender(route, basePath, config, {
+      pricingTiers: pricing?.tiers,
+      pricingIncludedAi: pricing?.includedAi,
+    });
   return {
     // Only pages with crawler content get the footer's page links.
     body: prerender

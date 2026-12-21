@@ -3,7 +3,10 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
+import {
+  findManagedComputeProviderCapabilities,
+  getManagedComputeProviderCapabilities,
+} from "@cocalc/util/compute-vm-providers";
 import { nebiusSpotPriceStopMessage } from "@cocalc/util/nebius-spot-pricing";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -99,6 +102,14 @@ import {
 } from "./provider";
 import { isComputeVmV2, isComputeVolumeV2 } from "./contract";
 import { getComputeProviderAdapter } from "./providers";
+import {
+  assertStoppedVmChangeSupported,
+  INCOMPLETE_STOP_ERROR,
+  INCOMPLETE_STOP_RETRY_LIMIT,
+  incompleteStopAttempts,
+  incompleteStopDecision,
+  providerStopIncomplete,
+} from "./provider-change-modes";
 import {
   hasCourseVolumeFunding,
   reserveCourseVolume,
@@ -412,6 +423,21 @@ async function closeVmBilling(vm: ComputeVmRow) {
 
 async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
   if (hasCourseVolumeFunding(volume)) return await meterCourseVolume(volume);
+  // Billing is only for a volume that exists: ready (ready_at set) and not
+  // deleted. A deleted volume only has its billing closed. One never ready
+  // has no disk to bill for: a session already open for it (e.g. from a
+  // funding mode switch before it was created) is closed, and none is opened.
+  // Its billing opens on its first ready write.
+  if (!volume.ready_at) {
+    // (never ready, deleted or not: nothing was used, so no interval is
+    //  recorded either)
+    await closeDedicatedHostPurchaseSessionForAccount({
+      account_id: volume.owner_account_id,
+      host_id: volume.id,
+    });
+    return;
+  }
+  if (volume.deleted_at) return await closeVolumeBilling(volume);
   if (volume.funding_mode === "site-funded") {
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: volume.owner_account_id,
@@ -477,8 +503,20 @@ async function closeVolumeBilling(volume: ComputeVolumeRow) {
 async function recordSiteFundedVolumeInterval(
   volume: ComputeVolumeRow,
 ): Promise<Date> {
-  const endedAt = new Date();
-  const startedAt = volume.billing_updated_at ?? endedAt;
+  const now = new Date();
+  // Site usage is only for a volume that existed: from when it became ready
+  // (never before, e.g. from a funding switch before it was created) to its
+  // deletion. A volume never ready records nothing.
+  if (!volume.ready_at) return now;
+  const readyAt = new Date(volume.ready_at);
+  const endedAt =
+    volume.deleted_at && new Date(volume.deleted_at) < now
+      ? new Date(volume.deleted_at)
+      : now;
+  const from = volume.billing_updated_at ?? endedAt;
+  const startedAt = new Date(
+    Math.min(endedAt.valueOf(), Math.max(from.valueOf(), readyAt.valueOf())),
+  );
   const rate = volume.metadata?.billing?.rate;
   const seconds = Math.max(0, (endedAt.valueOf() - startedAt.valueOf()) / 1000);
   await recordSiteFundedUsage({
@@ -549,6 +587,8 @@ async function transitionVolumeFunding(
   volume: ComputeVolumeRow,
   targetValue: unknown,
 ): Promise<void> {
+  // (a deleted volume's funding isn't switched: its billing is closed)
+  if (volume.deleted_at) return;
   if (hasCourseVolumeFunding(volume))
     throw new Error(
       "Volume payer changes require separately approved funding terms",
@@ -1002,14 +1042,22 @@ async function meterComputeVmPublicEgress() {
  * delayed billing watermark and never advances it: late Monitoring samples
  * are therefore picked up by a later live pass and by finalized billing.
  */
+export function courseVmNeedsLiveEgressCheck(vm: ComputeVmRow): boolean {
+  return (
+    // an unknown provider (an old or foreign row) is skipped, never allowed
+    // to stop the pass for every other VM
+    findManagedComputeProviderCapabilities(vm.provider)?.egressBilled ===
+      true &&
+    vm.desired_state === "running" &&
+    !vm.deleted_at &&
+    hasCourseVmFunding(vm) &&
+    !!vm.metadata?.billing?.course_funding?.binding
+  );
+}
+
 async function enforceCourseVmLiveEgress() {
   const candidates = (await listComputeVmsForEgressMetering()).filter(
-    (vm) =>
-      getManagedComputeProviderCapabilities(vm.provider).egressBilled &&
-      vm.desired_state === "running" &&
-      !vm.deleted_at &&
-      hasCourseVmFunding(vm) &&
-      !!vm.metadata?.billing?.course_funding?.binding,
+    courseVmNeedsLiveEgressCheck,
   );
   let cursor = 0;
   const observeNext = async () => {
@@ -1649,10 +1697,15 @@ export function computeVmProviderObservationAge(
 export function computeVmNeedsProviderObservation(
   vm: Pick<ComputeVmRow, "provider" | "desired_state" | "state">,
 ): boolean {
-  // Nebius implements an intentional stop by deleting the instance while
-  // retaining its disks. Provider inventory independently detects cloud drift.
+  // A provider that deletes the instance on an intentional stop (keeping its
+  // disks) has nothing to observe while stopped; provider inventory detects
+  // cloud drift independently. An unknown provider (an old or foreign row)
+  // is not observed either: its observation would throw and stop the pass
+  // for every other VM.
+  const capabilities = findManagedComputeProviderCapabilities(vm.provider);
+  if (capabilities == null) return false;
   return !(
-    !getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance &&
+    !capabilities.stopKeepsInstance &&
     vm.desired_state === "stopped" &&
     vm.state === "stopped"
   );
@@ -2343,6 +2396,12 @@ async function start(vm: ComputeVmRow) {
     return await remove(vm);
   }
   if (vm.desired_state === "stopped") return await reconcile(vm);
+  if (incompleteStopAttempts(vm)) {
+    // a new run; its next stop gets the full number of retries
+    await updateComputeVmProviderObservation(vm.id, {
+      incomplete_stop_attempts: 0,
+    });
+  }
   await refreshCourseVmForProvider(vm);
   if (runningVmWorkAlreadySatisfied(vm)) return;
   let observed = await inspectAndRecordProviderComputeVm(vm);
@@ -2475,6 +2534,7 @@ async function switchToOnDemand(vm: ComputeVmRow) {
   if (!vm.allow_on_demand_fallback) {
     throw new Error("Standard fallback is not authorized");
   }
+  assertStoppedVmChangeSupported(vm.provider, "pricing model");
   const policy =
     normalizeSpotRecoveryPolicy(vm.spot_recovery_policy) ??
     DEFAULT_SPOT_RECOVERY_POLICY;
@@ -2497,19 +2557,26 @@ async function switchToOnDemand(vm: ComputeVmRow) {
     },
     error: null,
   }))!;
+  await startAfterPricingChange(fallback);
+}
+
+// After a pricing change, an instance changed in place is started; otherwise
+// the instance was deleted and is provisioned again.
+async function startAfterPricingChange(vm: ComputeVmRow) {
   if (
-    !getManagedComputeProviderCapabilities(fallback.provider)
-      .pricingModelChangeInPlace
+    getManagedComputeProviderCapabilities(vm.provider).pricingModelChange ===
+    "in-place"
   ) {
-    await provision(fallback);
+    await start(vm);
   } else {
-    await start(fallback);
+    await provision(vm);
   }
 }
 
 async function probeAndReturnToSpot(vm: ComputeVmRow) {
   denyCourseVmMutation(vm, "Spot pricing switch");
   if (spotStandardHoldIsActive(spotState(vm))) return;
+  assertStoppedVmChangeSupported(vm.provider, "pricing model");
   const available = await probeProviderComputeSpot(vm);
   await renewCurrentComputeWorkLease();
   if (!available) {
@@ -2547,14 +2614,7 @@ async function probeAndReturnToSpot(vm: ComputeVmRow) {
     state: "starting",
     effective_pricing_model: "spot",
   }))!;
-  if (
-    !getManagedComputeProviderCapabilities(spot.provider)
-      .pricingModelChangeInPlace
-  ) {
-    await provision(spot);
-  } else {
-    await start(spot);
-  }
+  await startAfterPricingChange(spot);
 }
 
 export function computePostStopTransition(
@@ -2647,8 +2707,10 @@ async function remove(vm: ComputeVmRow) {
     state: "deleting",
     desired_state: "deleted",
   });
-  await stopProviderComputeVm(vm);
-  await renewCurrentComputeWorkLease();
+  if (getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete) {
+    await stopProviderComputeVm(vm);
+    await renewCurrentComputeWorkLease();
+  }
   vm = await syncVmProjectAccess((await getComputeVmById(vm.id)) ?? vm, false);
   await observeVmPhase(vm, "provider_delete", async () =>
     deleteProviderComputeVm(vm),
@@ -2773,6 +2835,9 @@ async function resizeVolume(volume: ComputeVolumeRow) {
       volume.desired_size_gb,
     ),
     resized_at: new Date(),
+    // (a resize the provider confirmed means the disk exists: a volume marked
+    //  ready has ready_at, so its billing opens; an earlier value is kept)
+    ready_at: volume.ready_at ?? new Date(),
     error: null,
     metadata: {
       ...(volume.metadata ?? {}),
@@ -2983,6 +3048,27 @@ async function reconcileRetainedVolume(volume: ComputeVolumeRow) {
   );
 }
 
+// The provider reports the instance stopped but not fully released (and so
+// still billed); stop it again, a bounded number of times.
+async function retryIncompleteStop(vm: ComputeVmRow) {
+  const decision = incompleteStopDecision(incompleteStopAttempts(vm));
+  if (decision.action === "give-up") {
+    if (vm.error !== decision.error) {
+      logger.warn("managed compute provider stop did not complete", {
+        vm: vm.id.slice(0, 8),
+        provider: vm.provider,
+        attempts: INCOMPLETE_STOP_RETRY_LIMIT,
+      });
+      await updateComputeVm(vm.id, { error: decision.error });
+    }
+    return;
+  }
+  await updateComputeVmProviderObservation(vm.id, {
+    incomplete_stop_attempts: decision.attempt,
+  });
+  await stop(vm);
+}
+
 async function reconcile(vm: ComputeVmRow) {
   if (
     (vm.expires_at && vm.expires_at.valueOf() <= Date.now()) ||
@@ -2995,6 +3081,18 @@ async function reconcile(vm: ComputeVmRow) {
     if (observed.status === "stopping") return;
     if (observed.status === "running" || observed.status === "starting") {
       return await stop(vm);
+    }
+    if (providerStopIncomplete(observed.instance)) {
+      return await retryIncompleteStop(vm);
+    }
+    if (incompleteStopAttempts(vm)) {
+      await updateComputeVmProviderObservation(vm.id, {
+        incomplete_stop_attempts: 0,
+      });
+    }
+    if (vm.error === INCOMPLETE_STOP_ERROR) {
+      // the provider finished the stop after all
+      vm = (await updateComputeVm(vm.id, { error: null })) ?? vm;
     }
     if (vm.public_address_id || vm.dns_record_id || vm.public_ip) {
       vm = await releaseVmNetwork(vm);

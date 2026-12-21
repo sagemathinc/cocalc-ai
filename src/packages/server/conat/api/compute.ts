@@ -8,6 +8,7 @@ import {
   NEBIUS_SPOT_UNAVAILABLE_MESSAGE,
 } from "@cocalc/util/consts/nebius-spot";
 import {
+  findManagedComputeProviderCapabilities,
   getManagedComputeProviderCapabilities,
   isManagedComputeProviderId,
   MANAGED_COMPUTE_PROVIDER_IDS,
@@ -123,6 +124,7 @@ import {
 } from "@cocalc/server/compute/config";
 import {
   appendComputeVolumeEvent,
+  beginComputeVolumeFundingTransition,
   insertComputeVolume,
   listOwnedComputeVolumes,
   listProjectComputeVolumes,
@@ -137,6 +139,11 @@ import {
 import { assertDedicatedHostAdmissionForAccount } from "@cocalc/server/project-host/admission";
 import type { DedicatedHostFundingMode } from "@cocalc/server/project-host/admission";
 import { estimateDedicatedHostRate } from "@cocalc/server/project-host/spend";
+import {
+  assertStoppedVmChangeSupported,
+  pricingModelChangeSupported,
+  resolveNewVmBootDiskGb,
+} from "@cocalc/server/compute/provider-change-modes";
 import {
   assertNebiusSpotFundingAllowed,
   nebiusSpotRunningRate,
@@ -362,14 +369,23 @@ function normalizeIdempotencyKey(value: string) {
   return key;
 }
 
+/** Egress is free for this VM: its provider doesn't bill egress, or the
+ * site pays. An unknown provider (an old or foreign row) is shown as
+ * billed, so one such row never fails a whole VM list. */
+function egressIsFree(vm: ComputeVmRow): boolean {
+  const capabilities = findManagedComputeProviderCapabilities(vm.provider);
+  return (
+    (capabilities != null && !capabilities.egressBilled) ||
+    vm.funding_mode === "site-funded"
+  );
+}
+
 function cachedEgressSummary(vm: ComputeVmRow) {
   const egress = vm.metadata?.billing?.egress ?? {};
   const updatedAt = egress.metered_through_at ?? null;
   const stale =
     !updatedAt || Date.now() - new Date(updatedAt).valueOf() > 20 * 60_000;
-  const free =
-    !getManagedComputeProviderCapabilities(vm.provider).egressBilled ||
-    vm.funding_mode === "site-funded";
+  const free = egressIsFree(vm);
   return {
     current_month_bytes: Number(
       egress.current_month_bytes ?? egress.total_bytes ?? 0,
@@ -411,9 +427,7 @@ async function egressSummary(vm: ComputeVmRow) {
     );
     const row = rows[0] ?? {};
     const completeThrough = row.complete_through ?? null;
-    const free =
-      !getManagedComputeProviderCapabilities(vm.provider).egressBilled ||
-      vm.funding_mode === "site-funded";
+    const free = egressIsFree(vm);
     return {
       current_month_bytes: Number(row.month_bytes ?? 0),
       current_month_cost_usd: free ? "0" : `${row.month_cost ?? "0"}`,
@@ -1147,20 +1161,14 @@ export async function createVm(
       `ttl_minutes must be an integer from 5 to ${config.max_ttl_minutes}`,
     );
   }
-  const bootDiskGb = Number(
-    opts.boot_disk_gb ?? (operatingSystem === "windows" ? 80 : 20),
-  );
-  const minimumBootDiskGb =
-    operatingSystem === "windows" ? 50 : machine.minimum_boot_disk_gb;
-  if (
-    !Number.isInteger(bootDiskGb) ||
-    bootDiskGb < minimumBootDiskGb ||
-    bootDiskGb > config.max_boot_disk_gb
-  ) {
-    throw new Error(
-      `boot_disk_gb must be an integer from ${minimumBootDiskGb} to ${config.max_boot_disk_gb} for ${machine.machine_type}`,
-    );
-  }
+  const bootDiskGb = resolveNewVmBootDiskGb({
+    requested: opts.boot_disk_gb,
+    operating_system: operatingSystem,
+    machine_type: machine.machine_type,
+    minimum_boot_disk_gb: machine.minimum_boot_disk_gb,
+    max_boot_disk_gb: config.max_boot_disk_gb,
+    boot_disk_fixed_by_machine: capabilities.bootDiskFixedByMachine,
+  });
   const rateInput = {
     provider,
     region,
@@ -1200,8 +1208,11 @@ export async function createVm(
       `pricing is unavailable for ${machine.machine_type} in ${region}`,
     );
   }
+  // The fallback changes the pricing model of a running VM's instance.
   const allowOnDemandFallback =
-    pricingModel === "spot" && opts.allow_on_demand_fallback === true;
+    pricingModel === "spot" &&
+    opts.allow_on_demand_fallback === true &&
+    pricingModelChangeSupported(provider, capabilities);
   const authorizedFallbackHours = allowOnDemandFallback ? 24 : 0;
   const id = randomUUID();
   const settings = await getServerSettings();
@@ -1895,16 +1906,15 @@ async function setVolumeFundingModeLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = (await updateComputeVolume(volume.id, {
-    billing_state: "transitioning",
-    metadata: {
-      ...volume.metadata,
-      billing: {
-        ...volume.metadata?.billing,
-        pending_funding_mode: fundingMode,
-      },
-    },
-  }))!;
+  // (a deleted volume's funding isn't switched: refused before any write)
+  if (volume.deleted_at || volume.desired_state === "deleted")
+    throw new Error("the volume is deleted or being deleted");
+  // (and again in the write: a delete may have begun during authorization)
+  const next = await beginComputeVolumeFundingTransition(
+    volume.id,
+    fundingMode,
+  );
+  if (!next) throw new Error("the volume is deleted or being deleted");
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,
@@ -3045,6 +3055,7 @@ async function setVmMachineTypeLocal(opts: {
     throw new Error("stop the VM before changing its machine type");
   }
   if (vm.machine_type === opts.machine_type) return await publicVm(vm);
+  assertStoppedVmChangeSupported(vm.provider, "machine type");
   const machine = await getComputeMachine({
     account_id: accountId,
     provider: vm.provider,
@@ -3267,6 +3278,7 @@ async function setVmPricingModelLocal(opts: {
   if (vm.desired_pricing_model === opts.pricing_model) {
     return await publicVm(vm);
   }
+  assertStoppedVmChangeSupported(vm.provider, "pricing model");
   if (
     opts.pricing_model === "spot" &&
     !getManagedComputeProviderCapabilities(vm.provider).supportsSpot

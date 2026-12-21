@@ -37,6 +37,7 @@ import {
   setCodexRateLimitRecorder,
 } from "..";
 import { AppServerClient, readLinesBackward } from "../codex-app-server";
+import { QUESTION_POSTED_NOTICE } from "../harness-questions";
 
 class FakeCodexAppServerProc extends EventEmitter {
   public readonly stdout = new PassThrough();
@@ -865,7 +866,11 @@ describe("CodexAppServerAgent", () => {
               "thread/tokenUsage/updated",
               tokens(
                 "thr-usage",
-                { inputTokens: 1300, cachedInputTokens: 500, outputTokens: 120 },
+                {
+                  inputTokens: 1300,
+                  cachedInputTokens: 500,
+                  outputTokens: 120,
+                },
                 { inputTokens: 300, cachedInputTokens: 100, outputTokens: 20 },
               ),
             );
@@ -895,7 +900,12 @@ describe("CodexAppServerAgent", () => {
             fake.sendNotification("item/completed", {
               threadId: "thr-usage",
               turnId: "turn-usage",
-              item: { type: "agentMessage", id: "m1", text: "done", phase: null },
+              item: {
+                type: "agentMessage",
+                id: "m1",
+                text: "done",
+                phase: null,
+              },
             });
             fake.sendNotification("turn/completed", {
               turn: { id: "turn-usage", status: "completed" },
@@ -1063,7 +1073,12 @@ describe("CodexAppServerAgent", () => {
             fake.sendNotification("item/completed", {
               threadId: "thr-main",
               turnId: "turn-main",
-              item: { type: "agentMessage", id: "m1", text: "done", phase: null },
+              item: {
+                type: "agentMessage",
+                id: "m1",
+                text: "done",
+                phase: null,
+              },
             });
             fake.sendNotification("turn/completed", {
               turn: { id: "turn-main", status: "completed" },
@@ -1101,7 +1116,10 @@ describe("CodexAppServerAgent", () => {
           thread_id: "thread-1",
         } as any,
         stream: async () => {},
-        config: { workingDirectory: "/tmp/project", model: "gpt-6.1-sol" } as any,
+        config: {
+          workingDirectory: "/tmp/project",
+          model: "gpt-6.1-sol",
+        } as any,
       });
     } finally {
       setAgentTurnUsageRecorder();
@@ -8153,11 +8171,12 @@ describe("CodexAppServerAgent", () => {
     expect(threadStartRequests[0].config).toEqual({
       "features.default_mode_request_user_input": true,
     });
-    expect(requestSyncQuestion).toHaveBeenCalledWith(
+    // request_user_input never waits: it is posted like an async question
+    // and Codex gets the notice at once.
+    expect(requestSyncQuestion).not.toHaveBeenCalled();
+    expect(createAsyncQuestion).toHaveBeenCalledWith(
       expect.objectContaining({
-        requestId: "901",
         itemId: "question-attention-1",
-        isBlocking: false,
         questions: [
           {
             id: "region",
@@ -8185,12 +8204,12 @@ describe("CodexAppServerAgent", () => {
     expect(syncResponses).toEqual([
       {
         id: 901,
-        result: { answers: { region: { answers: ["EU"] } } },
+        result: {
+          answers: { region: { answers: [QUESTION_POSTED_NOTICE] } },
+        },
       },
     ]);
-    expect(serverRequestResolved).toHaveBeenCalledWith(
-      expect.objectContaining({ requestId: "901" }),
-    );
+    expect(serverRequestResolved).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -8338,42 +8357,30 @@ describe("CodexAppServerAgent", () => {
     ]);
   });
 
-  it("keeps request attention context after a later turn becomes active", async () => {
-    let answerQuestion!: (
-      answers: Record<string, { answers: string[] }>,
-    ) => void;
-    let noteRequestStarted!: () => void;
-    const requestStarted = new Promise<void>((resolve) => {
-      noteRequestStarted = resolve;
+  it("posts request_user_input with the asking turn's context and answers at once", async () => {
+    const responses: any[] = [];
+    let noteResponse!: () => void;
+    const responded = new Promise<void>((resolve) => {
+      noteResponse = resolve;
     });
-    let noteRequestResolved!: (value: any) => void;
-    const requestResolved = new Promise<any>((resolve) => {
-      noteRequestResolved = resolve;
+    const requestSyncQuestion = jest.fn(async () => {
+      throw new Error("questions must never wait for an answer");
     });
-    const requestSyncQuestion = jest.fn(
-      async () =>
-        await new Promise<Record<string, { answers: string[] }>>((resolve) => {
-          answerQuestion = resolve;
-          noteRequestStarted();
-        }),
-    );
-    const serverRequestResolved = jest.fn(async (value) => {
-      noteRequestResolved(value);
-    });
+    const createAsyncQuestion = jest.fn(async () => ({}) as any);
     const proc = new FakeCodexAppServerProc((fake, message) => {
       if (message.method === "initialize") {
         fake.sendResponse(message.id, { userAgent: "codex_cli_rs/0.151.0" });
-      } else if (message.id === 901 && message.result) {
-        fake.sendNotification("serverRequest/resolved", { requestId: 901 });
+      } else if (message.id === 901) {
+        responses.push(message);
+        noteResponse();
       }
     });
     const client = new AppServerClient(proc as any, undefined, {
       requestSyncQuestion,
-      createAsyncQuestion: jest.fn(async () => ({}) as any),
-      serverRequestResolved,
+      createAsyncQuestion,
     });
     await client.initialize();
-    const firstContext = {
+    const context = {
       projectId: "00000000-0000-4000-8000-000000000000",
       accountId: "00000000-0000-4000-8000-000000000001",
       threadId: "thread-shared",
@@ -8387,12 +8394,12 @@ describe("CodexAppServerAgent", () => {
       },
       stream: async () => {},
     };
-    client.setAttentionContext(firstContext);
+    client.setAttentionContext(context);
     proc.sendRequest(901, "item/tool/requestUserInput", {
-      threadId: firstContext.threadId,
-      turnId: firstContext.turnId,
+      threadId: context.threadId,
+      turnId: context.turnId,
       itemId: "question-first",
-      isBlocking: false,
+      isBlocking: true,
       questions: [
         {
           id: "choice",
@@ -8402,19 +8409,19 @@ describe("CodexAppServerAgent", () => {
         },
       ],
     });
-    await requestStarted;
-
-    client.setAttentionContext({
-      ...firstContext,
-      turnId: "turn-second",
-    });
-    answerQuestion({ choice: { answers: ["One"] } });
-
-    await expect(requestResolved).resolves.toMatchObject({
-      requestId: "901",
-      context: firstContext,
-    });
-    expect(serverRequestResolved).toHaveBeenCalledTimes(1);
+    await responded;
+    expect(requestSyncQuestion).not.toHaveBeenCalled();
+    expect(createAsyncQuestion).toHaveBeenCalledTimes(1);
+    expect(createAsyncQuestion).toHaveBeenCalledWith(
+      expect.objectContaining({ itemId: "question-first", context }),
+    );
+    // Even a question Codex marks as blocking is answered at once.
+    expect(responses).toEqual([
+      {
+        id: 901,
+        result: { answers: { choice: { answers: [QUESTION_POSTED_NOTICE] } } },
+      },
+    ]);
     proc.kill();
   });
 });

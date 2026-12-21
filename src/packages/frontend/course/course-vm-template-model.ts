@@ -1,16 +1,11 @@
 import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
 import type { CourseVmTemplateConfig } from "@cocalc/util/course-vm-template";
 import {
-  gcpMachineArchitecture,
-  gcpMachineGpu,
-  gcpMinimumBootDiskGb,
-} from "@cocalc/util/project-host-pricing";
-import {
   getProviderOptions,
   getProviderPriceEstimate,
-  getNebiusPlacementOptions,
-  getNebiusMinimumBootDiskGb,
 } from "@cocalc/frontend/hosts/providers/registry";
+import { findComputeVmProviderUi } from "@cocalc/frontend/project/compute-vm-providers";
+import { MANAGED_COMPUTE_PROVIDER_IDS } from "@cocalc/util/compute-vm-providers";
 import type {
   HostFieldOption,
   ProviderSelection,
@@ -31,7 +26,9 @@ export function templateSelection(
   return {
     ...config,
     storage_mode: "persistent",
-    disk_type: config.provider === "nebius" ? "ssd" : "balanced",
+    disk_type:
+      findComputeVmProviderUi(config.provider)?.capabilities
+        .defaultVolumeDiskType ?? "balanced",
     disk_gb: config.boot_disk_gb,
     funding_mode: fundingMode,
     pricing_settings: pricingSettings,
@@ -43,17 +40,19 @@ export function templateMachineChoices(
   catalog: ComputeCatalog,
   config: Partial<CourseVmTemplateConfig>,
 ): Array<{ value: string; label: string; config: CourseVmTemplateConfig }> {
-  const provider = config.provider ?? "gcp";
-  if (!catalog.providers.includes(provider)) return [];
+  const provider = config.provider ?? MANAGED_COMPUTE_PROVIDER_IDS[0];
+  const ui = findComputeVmProviderUi(provider);
+  if (ui == null || !catalog.providers.includes(provider)) return [];
   const host = catalog.provider_catalogs[provider];
   const selection = templateSelection(config);
-  if (provider === "nebius") {
-    return (["gpu", "cpu"] as const)
-      .flatMap((kind) => getNebiusPlacementOptions(host, selection, kind))
+  if (ui.placementPicker === "capacity-picker") {
+    // the machines that can be created now, in any region
+    return ui
+      .listPlacements(host, selection)
       .filter((option) => !config.region || option.region === config.region)
       .map((option) => ({
         value: option.key,
-        label: `${option.platformLabel}: ${option.machineType} (${option.region})`,
+        label: option.label,
         config: {
           provider,
           operating_system: "linux",
@@ -66,7 +65,7 @@ export function templateMachineChoices(
           pricing_model: config.pricing_model ?? "on_demand",
           boot_disk_gb: Math.max(
             config.boot_disk_gb ?? 40,
-            getNebiusMinimumBootDiskGb(host, {
+            ui.minimumBootDiskGb(host, {
               ...selection,
               region: option.region,
               machine_type: option.machineType,
@@ -75,21 +74,17 @@ export function templateMachineChoices(
         } satisfies CourseVmTemplateConfig,
       }));
   }
-  return (
-    getProviderOptions(provider, host, {
-      ...selection,
-      machine_type: undefined,
-    }).machine_type ?? []
-  )
-    .filter(
-      (option) =>
-        templateOptionAvailable(option) &&
-        gcpMachineArchitecture(option.value) ===
-          (config.architecture ?? "x86_64") &&
-        (config.operating_system !== "windows" || !gcpMachineGpu(option.value)),
-    )
+  const machineSelection: ProviderSelection = {
+    ...selection,
+    architecture: config.architecture ?? "x86_64",
+    machine_type: undefined,
+  };
+  return ui
+    .machineOptions(host, machineSelection, { includeUnpriced: true })
     .map((option) => {
-      const gpu = gcpMachineGpu(option.value);
+      const patch = ui.machinePatch(host, machineSelection, option.value, {
+        bootDiskGb: config.boot_disk_gb ?? 20,
+      });
       return {
         value: option.value,
         label: option.label,
@@ -100,15 +95,10 @@ export function templateMachineChoices(
           region: config.region ?? "",
           zone: config.zone,
           machine_type: option.value,
-          gpu_type: gpu?.type,
-          gpu_count: gpu?.count ?? 0,
+          gpu_type: ui.machineGpu(option.value)?.type,
+          gpu_count: patch.gpu_count ?? 0,
           pricing_model: config.pricing_model ?? "on_demand",
-          boot_disk_gb: Math.max(
-            config.boot_disk_gb ?? 20,
-            config.operating_system === "windows"
-              ? 50
-              : gcpMinimumBootDiskGb(option.value),
-          ),
+          boot_disk_gb: patch.boot_disk_gb ?? config.boot_disk_gb ?? 20,
         } satisfies CourseVmTemplateConfig,
       };
     });
@@ -119,7 +109,16 @@ export function quoteCourseVmTemplate(
   config: CourseVmTemplateConfig,
   fundingMode?: string,
   pricingSettings?: ProviderSelection["pricing_settings"],
-) {
+): {
+  available: boolean;
+  price: ReturnType<typeof getProviderPriceEstimate>;
+  alternatives: ReturnType<typeof templateMachineChoices>;
+} {
+  // A template for a provider this page doesn't know (a newer server) is
+  // unavailable here, with no alternatives.
+  if (findComputeVmProviderUi(config.provider) == null) {
+    return { available: false, price: undefined, alternatives: [] };
+  }
   const selection = templateSelection(config, fundingMode, pricingSettings);
   const host = catalog.provider_catalogs[config.provider];
   const choices = templateMachineChoices(catalog, config);
@@ -166,7 +165,10 @@ export function quoteCourseVmTemplate(
     : undefined;
   let alternatives = choices.filter((option) => option !== machine);
   if (!available && !alternatives.length) {
-    if (config.provider === "nebius") {
+    if (
+      findComputeVmProviderUi(config.provider)?.placementPicker ===
+      "capacity-picker"
+    ) {
       alternatives = templateMachineChoices(catalog, {
         ...config,
         region: undefined,
@@ -183,7 +185,8 @@ export function quoteCourseVmTemplate(
           gpu_type,
         };
         const regions = (
-          getProviderOptions("gcp", host, templateSelection(base)).region ?? []
+          getProviderOptions(config.provider, host, templateSelection(base))
+            .region ?? []
         ).filter(templateOptionAvailable);
         regions.sort(
           (a, b) =>
@@ -193,8 +196,11 @@ export function quoteCourseVmTemplate(
         for (const region of regions.slice(0, 3)) {
           const regional = { ...base, region: region.value };
           const zones = (
-            getProviderOptions("gcp", host, templateSelection(regional)).zone ??
-            []
+            getProviderOptions(
+              config.provider,
+              host,
+              templateSelection(regional),
+            ).zone ?? []
           ).filter(templateOptionAvailable);
           const zone =
             zones.find((item) => item.value === config.zone)?.value ??

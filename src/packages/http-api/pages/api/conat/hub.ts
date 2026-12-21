@@ -11,16 +11,26 @@ import getParams from "@cocalc/http-api/lib/api/get-params";
 import { assertHttpHubApiKeyAllowed } from "@cocalc/server/api/http-api-key-policy";
 import { listProjectSummariesForApiKey } from "@cocalc/server/conat/api/projects";
 import { sendAdmissionError } from "@cocalc/http-api/lib/api/admission-error";
+import { isHostMonitoringApiKeyPrincipal } from "@cocalc/server/api/api-key-scope";
+import {
+  apiKeyRejectedError,
+  callHubWithHostMonitoringKey,
+} from "@cocalc/server/api/host-monitoring-key";
 
 export default async function handle(req, res) {
   try {
-    const principal = await getAccountFromApiKey(req);
+    // (the one route that accepts a host monitoring key: for its one method)
+    const principal = await getAccountFromApiKey(req, {
+      allowHostMonitoringKey: true,
+    });
     if (!principal?.account_id) {
-      throw Error(
-        "must be signed in and MUST provide an api key (cookies are not allowed)",
-      );
+      throw apiKeyRejectedError();
     }
     const { name, args, timeout } = getParams(req);
+    if (isHostMonitoringApiKeyPrincipal(principal)) {
+      res.json(await callHubWithHostMonitoringKey({ principal, name, args }));
+      return;
+    }
     await assertHttpHubApiKeyAllowed({ principal, name, args });
     if (name === "projects.listProjectSummaries") {
       res.json(await listProjectSummariesForApiKey(principal, args?.[0] ?? {}));
@@ -36,6 +46,7 @@ export default async function handle(req, res) {
     res.json(resp);
   } catch (err) {
     if (sendAdmissionError(res, err)) return;
-    res.json({ error: err.message });
+    const code = typeof err?.code === "string" ? err.code : undefined;
+    res.json({ error: err.message, ...(code ? { code } : {}) });
   }
 }

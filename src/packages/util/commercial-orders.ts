@@ -70,6 +70,32 @@ export const COMMERCIAL_FULFILLMENT_STATES = [
 export type CommercialFulfillmentState =
   (typeof COMMERCIAL_FULFILLMENT_STATES)[number];
 
+// Currencies a commercial order (and its quotes, invoices and payments) may be
+// denominated in. Amounts are never converted or summed across currencies.
+// Adding a currency also requires a Stripe payment-method configuration in
+// server/commercial-orders/payment-settings.ts (EUR, for example, needs an
+// eu_bank_transfer country and VAT handling before it can be enabled here).
+export const COMMERCIAL_CURRENCIES = ["usd", "gbp"] as const;
+
+export type CommercialCurrency = (typeof COMMERCIAL_CURRENCIES)[number];
+
+export const DEFAULT_COMMERCIAL_CURRENCY: CommercialCurrency = "usd";
+
+export function isCommercialCurrency(
+  value: unknown,
+): value is CommercialCurrency {
+  return (
+    typeof value === "string" &&
+    (COMMERCIAL_CURRENCIES as readonly string[]).includes(value)
+  );
+}
+
+// SQL expression enforced by the named currency check on every commercial
+// receivables table.
+export const COMMERCIAL_CURRENCY_CHECK_EXPRESSION = `currency IN (${COMMERCIAL_CURRENCIES.map(
+  (currency) => `'${currency}'`,
+).join(",")})`;
+
 export const COMMERCIAL_CONTACT_ROLES = [
   "primary",
   "billing",
@@ -389,8 +415,13 @@ export interface CommercialUnlinkedStripeInvoice {
 export interface CommercialOrderDiagnostics {
   generated_at: string;
   counts: Record<string, number>;
-  /** USD-only invoice balances for older clients. Use amounts_by_currency. */
+  /**
+   * Deprecated: USD invoice balances only, kept for older clients. Non-USD
+   * balances are NOT included or converted. UI, CLI and metrics must use
+   * amounts_by_currency.
+   */
   amounts: Record<string, string>;
+  /** Balances keyed by lowercase ISO currency; never summed across keys. */
   amounts_by_currency?: Record<string, CommercialReceivableAmounts>;
   /** Linked local invoices only; excludes undiscovered provider invoices. */
   amount_scope?: "linked_local_invoices";
@@ -472,4 +503,31 @@ export interface CommercialLegacyInvoiceScan {
     site_metadata: string | null;
     site_match: "current" | "other" | "unknown";
   }>;
+}
+
+// The seller's UK VAT registration number is shown on GBP quotes and invoices
+// (site setting commercial_receivables_uk_vat_number). It is informational,
+// not part of an order's approved terms.
+export const SUPPLIER_UK_VAT_FIELD_NAME = "UK VAT reg. no.";
+
+// HMRC formats: GB + 9 digits (standard), GB + 12 digits (branch traders),
+// GBGD/GBHA + 3 digits (government departments/health authorities). Single
+// spaces may separate the groups, e.g. "GB 123 4567 89". Printable ASCII only,
+// so the quote PDF's standard fonts can always render it.
+const UK_VAT_NUMBER =
+  /^GB ?(?:\d{3} ?\d{4} ?\d{2}(?: ?\d{3})?|(?:GD|HA) ?\d{3})$/;
+
+/** An empty value (the number is not shown) or a well-formed UK VAT number. */
+export function isValidUkVatNumberSetting(value: unknown): boolean {
+  const trimmed = `${value ?? ""}`.trim();
+  return !trimmed || UK_VAT_NUMBER.test(trimmed);
+}
+
+export function supplierUkVatNumberFor(
+  currency: string | null | undefined,
+  ukVatNumber: string | null | undefined,
+): string | undefined {
+  const value = `${ukVatNumber ?? ""}`.trim();
+  if (!value) return undefined;
+  return `${currency ?? ""}`.trim().toLowerCase() === "gbp" ? value : undefined;
 }

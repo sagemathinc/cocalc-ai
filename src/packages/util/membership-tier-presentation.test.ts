@@ -1,4 +1,7 @@
-import { buildMembershipTierPresentation } from "./membership-tier-presentation";
+import {
+  AI_BRING_YOUR_OWN_TIER_VALUE,
+  buildMembershipTierPresentation,
+} from "./membership-tier-presentation";
 import { applyMembershipTierTemplateFallbacks } from "./membership-tier-templates";
 
 describe("buildMembershipTierPresentation", () => {
@@ -126,18 +129,21 @@ describe("buildMembershipTierPresentation", () => {
   });
 
   it("formats exact rolling usage limits for user-facing comparisons", () => {
-    const presentation = buildMembershipTierPresentation({
-      id: "measured",
-      ai_limits: { units_5h: 12.5, units_7d: 50 },
-      project_defaults: { disk_quota: 25_000, memory: 12_000 },
-      usage_limits: {
-        cpu_5h_seconds: 18_000,
-        cpu_7d_seconds: 252_000,
-        egress_5h_bytes: 12_000_000_000,
-        egress_7d_bytes: 125_000_000_000,
-        total_storage_hard_bytes: 250_000_000_000,
+    const presentation = buildMembershipTierPresentation(
+      {
+        id: "measured",
+        ai_limits: { units_5h: 12.5, units_7d: 50 },
+        project_defaults: { disk_quota: 25_000, memory: 12_000 },
+        usage_limits: {
+          cpu_5h_seconds: 18_000,
+          cpu_7d_seconds: 252_000,
+          egress_5h_bytes: 12_000_000_000,
+          egress_7d_bytes: 125_000_000_000,
+          total_storage_hard_bytes: 250_000_000_000,
+        },
       },
-    });
+      { includedAi: true },
+    );
     const details = presentation.detailGroups.flatMap((group) => group.details);
 
     expect(details).toEqual(
@@ -168,5 +174,51 @@ describe("buildMembershipTierPresentation", () => {
         }),
       ]),
     );
+  });
+
+  describe("included AI follows the site's site-funded Codex setting", () => {
+    const tier = {
+      id: "measured",
+      ai_limits: { units_5h: 12.5, units_7d: 50 },
+    };
+    const aiValues = (includedAi: boolean) =>
+      buildMembershipTierPresentation(tier, { includedAi })
+        .detailGroups.flatMap((group) => group.details)
+        .filter((detail) => detail.key.startsWith("ai_units_"))
+        .map((detail) => detail.value);
+
+    it("fails closed: without the site's setting, no tier includes AI", () => {
+      expect(
+        buildMembershipTierPresentation(tier)
+          .detailGroups.flatMap((group) => group.details)
+          .filter((detail) => detail.key.startsWith("ai_units_"))
+          .map((detail) => detail.value),
+      ).toEqual([AI_BRING_YOUR_OWN_TIER_VALUE, AI_BRING_YOUR_OWN_TIER_VALUE]);
+    });
+
+    it("ON: shows the tier's included AI units", () => {
+      const presentation = buildMembershipTierPresentation(tier, {
+        includedAi: true,
+      });
+      expect(aiValues(true)).toEqual(["12.5 units", "50 units"]);
+      expect(presentation.benefits).toContain("Included AI usage allowance.");
+      expect(presentation.limits).toContain("AI: 12.5 units per 5 hours");
+    });
+
+    it("OFF: no tier includes AI; members bring their own subscription", () => {
+      const presentation = buildMembershipTierPresentation(tier, {
+        includedAi: false,
+      });
+      expect(aiValues(false)).toEqual([
+        AI_BRING_YOUR_OWN_TIER_VALUE,
+        AI_BRING_YOUR_OWN_TIER_VALUE,
+      ]);
+      expect(presentation.benefits).not.toContain(
+        "Included AI usage allowance.",
+      );
+      expect(
+        presentation.limits.filter((line) => line.startsWith("AI:")),
+      ).toEqual([]);
+    });
   });
 });

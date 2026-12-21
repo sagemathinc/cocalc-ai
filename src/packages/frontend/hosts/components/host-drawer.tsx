@@ -434,8 +434,11 @@ const DAEMON_COMPONENTS: Array<{
 ];
 const RUNTIME_LOG_SOURCE_LABELS: Record<HostRuntimeLogSource, string> = {
   "project-host": "Project host daemon",
+  "project-host-stdio": "Project host daemon (stdout/stderr)",
   "conat-router": "Conat router",
+  "conat-router-stdio": "Conat router (stdout/stderr)",
   "conat-persist": "Conat persist",
+  "conat-persist-stdio": "Conat persist (stdout/stderr)",
   "host-agent": "Host agent",
   "acp-worker": "ACP worker",
   cloudflared: "Cloudflared",

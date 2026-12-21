@@ -105,6 +105,17 @@ export function codexAvailableForOnboarding(
   );
 }
 
+// Why Codex cannot start, and what to do. With site-funded Codex off, no
+// membership includes AI, so the only way is the user's own subscription or
+// API key.
+export function codexOnboardingUnavailableMessage(
+  paymentSource?: CodexPaymentSourceInfo,
+): string {
+  return paymentSource?.siteFundedCodex?.enabled === true
+    ? "Codex is not available for this account right now. Connect a ChatGPT plan or an OpenAI API key in AI settings, or choose another project type."
+    : "AI in CoCalc uses your own subscription or API key. Connect a ChatGPT plan or an OpenAI API key in AI settings, or choose another project type.";
+}
+
 export function codexOnboardingFundingDescription(
   paymentSource?: CodexPaymentSourceInfo,
 ): string {

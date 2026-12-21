@@ -848,6 +848,30 @@ describe("account security-state websocket authorization", () => {
     expect(ensureAccountSecurityStateReadyMock).toHaveBeenCalled();
   });
 
+  it("gives a host monitoring key no subject at all, not even its own inbox or hub API", async () => {
+    for (const subject of ["_INBOX.reply", `hub.account.${account_id}.api`]) {
+      await expect(
+        isAllowed({
+          user: {
+            account_id,
+            auth_method: "api_key" as const,
+            api_key_id: 7,
+            key_id: "key-mon",
+            capabilities: [],
+            allowed_project_ids: [],
+            scope: {
+              version: 1,
+              account: ["hosts:read-admin-view"],
+              projects: [],
+            },
+          } as any,
+          type: "pub",
+          subject,
+        }),
+      ).resolves.toBe(false);
+    }
+  });
+
   it("denies already-connected banned API key users before common subjects", async () => {
     isAccountBannedCachedMock.mockReturnValue(true);
 

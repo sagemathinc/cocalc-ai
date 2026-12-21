@@ -7,6 +7,7 @@ import { join } from "node:path";
 import {
   ClaudeSubscriptionLoginService,
   claudeSubscriptionSaveError,
+  providerUrl,
   terminalText,
 } from "./claude-subscription-login";
 
@@ -447,4 +448,42 @@ test("shutdown cancels pending sign-in and rejects new login attempts", async ()
     "Unknown",
   );
   await expect(service.start(projectId, accountId)).rejects.toThrow("closed");
+});
+
+describe("providerUrl", () => {
+  test("accepts the claude.ai link printed by Claude Code 2.1.331", () => {
+    const output = [
+      "Welcome to Claude Code v2.1.331",
+      " Browser didn't open? Use the URL below to sign in",
+      "https://claude.ai/oauth/authorize?code=true&state=fixture",
+      " Paste code here if prompted",
+    ].join("\n");
+    expect(providerUrl(output)).toBe(
+      "https://claude.ai/oauth/authorize?code=true&state=fixture",
+    );
+  });
+
+  test("still accepts the older claude.com link", () => {
+    expect(
+      providerUrl("x https://claude.com/cai/oauth/authorize?state=a \n"),
+    ).toBe("https://claude.com/cai/oauth/authorize?state=a");
+  });
+
+  test("skips other links printed before the sign-in link", () => {
+    const output =
+      "Docs: https://docs.example.com/setup \n" +
+      "https://claude.ai/oauth/authorize?state=b \n";
+    expect(providerUrl(output)).toBe(
+      "https://claude.ai/oauth/authorize?state=b",
+    );
+  });
+
+  test("rejects links on other hosts and incomplete links", () => {
+    expect(
+      providerUrl("https://claude.ai.evil.example/oauth \n"),
+    ).toBeUndefined();
+    expect(providerUrl("http://claude.ai/oauth/authorize \n")).toBeUndefined();
+    // No whitespace yet: the CLI is still writing the link.
+    expect(providerUrl("https://claude.ai/oauth/auth")).toBeUndefined();
+  });
 });
