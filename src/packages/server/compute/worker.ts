@@ -2408,32 +2408,69 @@ async function countProvisionFailures<T>(
   }
 }
 
-// Once per generation, until the VM is ready again (readyVmMetadata).
-async function alertReadinessLost(vm: ComputeVmRow, err: unknown) {
-  const { applied } = await updateComputeVmIf(
+// A lock conflict (deadlock or serialization failure) in a conditional VM
+// update is transient: the work is retried shortly, and never counted as a
+// provision failure.
+const TRANSIENT_LOCK_SQLSTATES = new Set(["40P01", "40001"]);
+
+async function updateVmIf(
+  ...args: Parameters<typeof updateComputeVmIf>
+): ReturnType<typeof updateComputeVmIf> {
+  try {
+    return await updateComputeVmIf(...args);
+  } catch (err) {
+    if (TRANSIENT_LOCK_SQLSTATES.has(`${(err as any)?.code ?? ""}`)) {
+      throw new RetryableComputeWorkError(
+        `managed compute VM update conflicted with another transaction: ${err}`,
+        new Date(Date.now() + 2_000),
+      );
+    }
+    throw err;
+  }
+}
+
+// An admin alert, sent once per VM generation for a given kind (the
+// generation is recorded under `key` in the VM's metadata).
+async function alertOncePerGeneration(
+  vm: ComputeVmRow,
+  key: string,
+  alert: { subject: string; body: string },
+) {
+  const { applied } = await updateVmIf(
     vm.id,
     (row) =>
       row.instance_generation === vm.instance_generation &&
-      row.metadata?.readiness_lost_alerted_generation !==
-        row.instance_generation,
+      row.metadata?.[key] !== row.instance_generation,
     (row) => ({
-      metadata: {
-        ...(row.metadata ?? {}),
-        readiness_lost_alerted_generation: row.instance_generation,
-      },
+      metadata: { ...(row.metadata ?? {}), [key]: row.instance_generation },
     }),
   );
   if (!applied) return;
+  void adminAlert({ ...alert, dedupMinutes: 24 * 60, dedupBySubject: true });
+}
+
+// Once per generation, until the VM is ready again (readyVmMetadata).
+async function alertReadinessLost(vm: ComputeVmRow, err: unknown) {
   logger.warn("managed compute VM that was ready lost its readiness", {
     vm: vm.id.slice(0, 8),
     provider: vm.provider,
     err: `${err}`.slice(0, 300),
   });
-  void adminAlert({
+  await alertOncePerGeneration(vm, "readiness_lost_alerted_generation", {
     subject: `Managed compute VM lost readiness: ${vm.id}`,
     body: `VM ${vm.id} (${vm.provider}, generation ${vm.instance_generation}) was ready, and its readiness check now fails. It is left running and billed; it is not stopped automatically. Last error: ${`${err}`.slice(0, 1000)}`,
-    dedupMinutes: 24 * 60,
-    dedupBySubject: true,
+  });
+}
+
+// A give-up without a confirmed instance id: the provider uses provisional
+// ids and never reported one, so an instance may exist that inspection
+// cannot see (and a stop cannot reach).
+async function alertUnconfirmedInstance(vm: ComputeVmRow) {
+  const instanceName =
+    vm.metadata?.provider_instance_name ?? vm.provider_instance_id;
+  await alertOncePerGeneration(vm, "unconfirmed_instance_alerted_generation", {
+    subject: `Managed compute VM gave up without a confirmed provider instance: ${vm.id}`,
+    body: `VM ${vm.id.slice(0, 8)} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}, generation ${vm.instance_generation}) was stopped after failed provisioning, but the provider never reported an instance id. An instance named '${instanceName}' may exist; check the provider console.`,
   });
 }
 
@@ -2477,7 +2514,7 @@ async function stopAfterProvisionFailures(
   // the failure just counted (a new start resets the count; a delete changes
   // the desired state). Desired "stopped" with the reason shown, and the
   // mark that the stop is under way.
-  const { vm: stopping, applied } = await updateComputeVmIf(
+  const { vm: stopping, applied } = await updateVmIf(
     vm.id,
     (row) =>
       row.desired_state === "running" &&
@@ -2536,7 +2573,7 @@ async function finishStopAfterProvisionFailures(
   if (instanceMayExist) {
     // (stopCurrentVm itself follows an intent that changes during the stop)
     await stopCurrentVm(current, error);
-    const claim = await updateComputeVmIf(vm.id, stillCurrent, (row) => ({
+    const claim = await updateVmIf(vm.id, stillCurrent, (row) => ({
       metadata: withoutProvisionFailures(row.metadata),
     }));
     if (!claim.applied) return;
@@ -2548,7 +2585,7 @@ async function finishStopAfterProvisionFailures(
     });
   } else {
     // no instance (e.g. every create failed): nothing to stop at the provider
-    const claim = await updateComputeVmIf(vm.id, stillCurrent, (row) => ({
+    const claim = await updateVmIf(vm.id, stillCurrent, (row) => ({
       state: "stopped",
       stopped_at: row.stopped_at ?? new Date(),
       error,
@@ -2562,6 +2599,9 @@ async function finishStopAfterProvisionFailures(
     });
     if (!hasCourseVmFunding(stopped)) {
       await reconcileVmBilling(stopped, "stopped");
+    }
+    if (providerInstanceIdIsProvisional(stopped)) {
+      await alertUnconfirmedInstance(stopped);
     }
   }
   await appendComputeEvent({
