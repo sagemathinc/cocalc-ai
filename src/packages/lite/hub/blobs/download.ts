@@ -40,6 +40,10 @@ export default function init(app, conatClient) {
   logger.debug("initialized blob download service");
 
   app.get("/blobs/*path", async (req, res) => {
+    // public by uuid, without credentials: see setBlobCrossOriginHeaders in
+    // src/packages/hub/servers/app/blobs.ts
+    res.set("Access-Control-Allow-Origin", "*");
+    res.set("Cross-Origin-Resource-Policy", "cross-origin");
     logger.debug(`${JSON.stringify(req.query)}, ${req.path}`);
     const uuid = `${req.query.uuid}`;
     if (req.headers["if-none-match"] === uuid) {

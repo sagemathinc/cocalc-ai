@@ -78,6 +78,11 @@ import { listVisibleRootfsImages } from "@cocalc/server/rootfs/catalog";
 
 const mockedListVisibleRootfsImages = jest.mocked(listVisibleRootfsImages);
 
+const mockServerSettings = { site_funded_codex_enabled: true };
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  getServerSettings: jest.fn(async () => mockServerSettings),
+}));
+
 jest.mock("@cocalc/server/membership/tiers", () => ({
   getSeedMembershipTiers: jest.fn(async () => [
     {
@@ -985,6 +990,23 @@ describe("pricing tiers in the initial HTML", () => {
     );
     expect(html).not.toContain("Course Term");
     expect(html).toContain("Some memberships on this site include AI usage.");
+  });
+
+  it("says AI is bring-your-own while site-funded Codex is off", async () => {
+    // a cached page from while it was on is not reused
+    await renderPublicShell(request("/pricing"));
+    mockServerSettings.site_funded_codex_enabled = false;
+    try {
+      const { html } = await renderPublicShell(request("/pricing"));
+      expect(html).not.toContain(
+        "Some memberships on this site include AI usage.",
+      );
+      expect(html).toContain(
+        "AI in CoCalc uses your own subscription or API key",
+      );
+    } finally {
+      mockServerSettings.site_funded_codex_enabled = true;
+    }
   });
 
   it("reuses a successful read for a minute", async () => {

@@ -6,6 +6,7 @@
 const mockRedeemReset = jest.fn();
 const mockSetClusterAccountPasswordFromReset = jest.fn();
 const mockGetStrategies = jest.fn();
+const mockGetClusterAccountById = jest.fn();
 
 jest.mock("@cocalc/server/auth/password-reset", () => ({
   redeemReset: (...args) => mockRedeemReset(...args),
@@ -14,6 +15,7 @@ jest.mock("@cocalc/server/auth/password-reset", () => ({
 jest.mock("@cocalc/server/inter-bay/accounts", () => ({
   setClusterAccountPasswordFromReset: (...args) =>
     mockSetClusterAccountPasswordFromReset(...args),
+  getClusterAccountById: (...args) => mockGetClusterAccountById(...args),
 }));
 
 jest.mock("@cocalc/database/settings/get-sso-strategies", () => ({
@@ -33,6 +35,30 @@ describe("redeemPasswordReset", () => {
       .mockReset()
       .mockResolvedValue(undefined);
     mockGetStrategies.mockReset().mockResolvedValue([]);
+    mockGetClusterAccountById.mockReset().mockResolvedValue({
+      account_id: "00000000-0000-4000-8000-000000000001",
+      email_address: "user@example.com",
+      home_bay_id: "bay-0",
+    });
+  });
+
+  it("does not set a password for an account banned after the reset was issued", async () => {
+    mockGetClusterAccountById.mockResolvedValue({
+      account_id: "00000000-0000-4000-8000-000000000001",
+      email_address: "user@example.com",
+      home_bay_id: "bay-0",
+      banned: true,
+    });
+    const { default: redeemPasswordReset } =
+      await import("./redeem-password-reset");
+
+    await expect(
+      redeemPasswordReset("correct horse battery staple 12345!", "reset-id"),
+    ).rejects.toThrow("banned");
+    expect(mockGetClusterAccountById).toHaveBeenCalledWith(
+      "00000000-0000-4000-8000-000000000001",
+    );
+    expect(mockSetClusterAccountPasswordFromReset).not.toHaveBeenCalled();
   });
 
   it("does not set a password when SSO is required for the reset email", async () => {

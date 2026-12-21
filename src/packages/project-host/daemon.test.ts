@@ -132,6 +132,82 @@ describe("project-host daemon stop", () => {
     ).toHaveLength(2);
   });
 
+  it("gives a component's stdout/stderr their own file, never its rotating debug log", () => {
+    const dataDir = mkTempDir("cocalc-project-host-daemon-");
+    const logPath = path.join(dataDir, "log");
+    fs.writeFileSync(`${logPath}.stdio`, "previous crash trace\n");
+    const old = process.umask(0o022);
+    try {
+      const { stdout, stderr, stdioPath } = __test__.openComponentStdio({
+        dataDir,
+        logPath,
+        archivePrefix: __test__.PROJECT_HOST_STDIO_HISTORY_PREFIX,
+      });
+      try {
+        expect(stdioPath).toBe(`${logPath}.stdio`);
+        const stdio = fs.statSync(stdioPath);
+        const log = fs.statSync(logPath);
+        // both fds are the stdio file, not the DEBUG_FILE the logger rotates
+        for (const fd of [stdout, stderr]) {
+          expect(fs.fstatSync(fd).ino).toBe(stdio.ino);
+          expect(fs.fstatSync(fd).ino).not.toBe(log.ino);
+        }
+        expect(stdio.mode & 0o777).toBe(0o600);
+        expect(log.mode & 0o777).toBe(0o600);
+        // a rotation of the debug log does not move the stdio file
+        fs.renameSync(logPath, `${logPath}.1`);
+        fs.writeSync(stdout, "crash trace\n");
+        expect(fs.readFileSync(stdioPath, "utf8")).toBe("crash trace\n");
+      } finally {
+        fs.closeSync(stdout);
+        fs.closeSync(stderr);
+      }
+    } finally {
+      process.umask(old);
+    }
+    // the previous stdio file was archived under its own prefix
+    const archived = fs.readdirSync(path.join(dataDir, "log-history"));
+    expect(archived).toHaveLength(1);
+    expect(archived[0]).toMatch(/^stdio-project-host-.*\.log$/);
+    expect(
+      fs.readFileSync(path.join(dataDir, "log-history", archived[0]), "utf8"),
+    ).toBe("previous crash trace\n");
+  });
+
+  it("keeps archived stdio files out of the project-host log retention count", () => {
+    const dataDir = mkTempDir("cocalc-project-host-daemon-");
+    const logPath = path.join(dataDir, "log");
+    process.env.COCALC_PROJECT_HOST_LOG_HISTORY_LIMIT = "1";
+    fs.writeFileSync(logPath, "debug log\n", { mode: 0o600 });
+    __test__.archivePreviousComponentLog(dataDir, logPath);
+    fs.writeFileSync(`${logPath}.stdio`, "stdio\n", { mode: 0o600 });
+    const { stdout, stderr } = __test__.openComponentStdio({
+      dataDir,
+      logPath,
+      archivePrefix: __test__.PROJECT_HOST_STDIO_HISTORY_PREFIX,
+    });
+    fs.closeSync(stdout);
+    fs.closeSync(stderr);
+    const archived = fs.readdirSync(path.join(dataDir, "log-history")).sort();
+    expect(archived).toHaveLength(2);
+    expect(archived[0]).toMatch(/^project-host-/);
+    expect(archived[1]).toMatch(/^stdio-project-host-/);
+  });
+
+  it("removes the old stdio file when the component truncates its log on start", () => {
+    const dataDir = mkTempDir("cocalc-project-host-daemon-");
+    const logPath = path.join(dataDir, "conat-router.log");
+    fs.writeFileSync(`${logPath}.stdio`, "old router output\n");
+    const { stdout, stderr, stdioPath } = __test__.openComponentStdio({
+      dataDir,
+      logPath,
+    });
+    fs.closeSync(stdout);
+    fs.closeSync(stderr);
+    expect(fs.readFileSync(stdioPath, "utf8")).toBe("");
+    expect(fs.existsSync(path.join(dataDir, "log-history"))).toBe(false);
+  });
+
   it("retains persist logs separately from project-host logs", () => {
     const dataDir = mkTempDir("cocalc-project-host-daemon-");
     const projectHostLog = path.join(dataDir, "log");
@@ -2044,6 +2120,16 @@ describe("project-host daemon stop", () => {
 
     expect(resolved.env.COCALC_FILE_SERVER_MOUNTPOINT).toBeUndefined();
     expect(resolved.env.COCALC_PROJECT_RUNNER_MOUNTPOINT).toBeUndefined();
+  });
+
+  it("turns debug log size rotation off on project hosts unless the host env sets it", () => {
+    process.env.COCALC_DATA = mkTempDir("cocalc-project-host-daemon-");
+    delete process.env.COCALC_DEBUG_FILE_MAX_BYTES;
+    expect(__test__.resolveEnv(0).env.COCALC_DEBUG_FILE_MAX_BYTES).toBe("0");
+    process.env.COCALC_DEBUG_FILE_MAX_BYTES = "52428800";
+    expect(__test__.resolveEnv(0).env.COCALC_DEBUG_FILE_MAX_BYTES).toBe(
+      "52428800",
+    );
   });
 
   it("uses /mnt/cocalc for both file-server and runner when it is btrfs", () => {

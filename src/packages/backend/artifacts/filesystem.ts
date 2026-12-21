@@ -58,6 +58,7 @@ export function journalArtifactFilesystem(
   };
   for (const name of [
     "writeFile",
+    "writeFileChunk",
     "appendFile",
     "unlink",
     "rm",

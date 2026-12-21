@@ -4,7 +4,6 @@
  * Handles list/cat/put/get/rm/mkdir plus search and benchmarks, with support
  * for both direct hub calls and daemon-transported file operations.
  */
-import { dirname } from "node:path";
 import { Command } from "commander";
 
 import type { ProjectCommandDeps } from "../project";
@@ -28,12 +27,9 @@ export function registerProjectFileCommands(
     projectFileListData,
     projectFileCatData,
     emitProjectFileCatHumanContent,
-    readFileLocal,
     asObject,
-    projectFilePutData,
-    mkdirLocal,
-    writeFileLocal,
-    projectFileGetData,
+    projectFilePutFileData,
+    projectFileGetFileData,
     projectFileRmData,
     projectFileMkdirData,
     projectFileRgData,
@@ -171,9 +167,33 @@ export function registerProjectFileCommands(
       },
     );
 
+  // Ctrl-C during a transfer aborts it between chunks, so the partial file is
+  // cleaned up; a second Ctrl-C exits at once.
+  const withInterrupt = async (
+    run: (signal: AbortSignal) => Promise<void>,
+  ): Promise<void> => {
+    const controller = new AbortController();
+    const onSigint = () => {
+      if (controller.signal.aborted) process.exit(130);
+      controller.abort();
+    };
+    process.on("SIGINT", onSigint);
+    try {
+      await run(controller.signal);
+    } finally {
+      process.off("SIGINT", onSigint);
+      if (controller.signal.aborted) process.exitCode = 130;
+    }
+  };
+
+  // put and get stream the file in bounded chunks over the project's own
+  // filesystem connection (never through the file-ops daemon, whose protocol
+  // carries whole files), reporting bytes and sha256.
   file
     .command("put <src> <dest>")
-    .description("upload a local file to a project path")
+    .description(
+      "upload a local file to a project path (chunked, verified by sha256)",
+    )
     .option("-w, --project <project>", "project id or name")
     .option("--no-parents", "do not create destination parent directories")
     .action(
@@ -183,68 +203,24 @@ export function registerProjectFileCommands(
         opts: { project?: string; parents?: boolean },
         command: Command,
       ) => {
-        const globals = globalsFrom(command);
-        const data = await readFileLocal(src);
-        if (shouldUseDaemonForFileOps(globals)) {
-          try {
-            const response = await runDaemonRequestFromCommand(command, {
-              action: "project.file.put",
-              payload: {
-                project: opts.project,
-                dest,
-                parents: opts.parents !== false,
-                content_base64: data.toString("base64"),
-              },
+        await withInterrupt(async (signal) => {
+          await withContext(command, "project file put", async (ctx) => {
+            return await projectFilePutFileData({
+              ctx,
+              projectIdentifier: opts.project,
+              src,
+              dest,
+              parents: opts.parents !== false,
+              signal,
             });
-            if (!response.ok) {
-              throw new Error(response.error ?? "daemon request failed");
-            }
-            const result = asObject(response.data);
-            result.src = src;
-            result.dest = dest;
-            emitSuccess(
-              {
-                globals,
-                apiBaseUrl: response.meta?.api ?? undefined,
-                accountId: response.meta?.account_id ?? undefined,
-              },
-              "project file put",
-              result,
-            );
-            return;
-          } catch (err) {
-            if (!isDaemonTransportError(err)) {
-              emitError({ globals }, "project file put", err);
-              process.exitCode = 1;
-              return;
-            }
-            cliDebug(
-              "project file put daemon unavailable; falling back to direct mode",
-              {
-                err: err instanceof Error ? err.message : `${err}`,
-              },
-            );
-          }
-        }
-        await withContext(command, "project file put", async (ctx) => {
-          const result = await projectFilePutData({
-            ctx,
-            projectIdentifier: opts.project,
-            dest,
-            data,
-            parents: opts.parents !== false,
           });
-          return {
-            ...result,
-            src,
-          };
         });
       },
     );
 
   file
     .command("get <src> <dest>")
-    .description("download a project file to a local path")
+    .description("download a project file to a local path (chunked)")
     .option("-w, --project <project>", "project id or name")
     .option("--no-parents", "do not create destination parent directories")
     .action(
@@ -254,79 +230,17 @@ export function registerProjectFileCommands(
         opts: { project?: string; parents?: boolean },
         command: Command,
       ) => {
-        const globals = globalsFrom(command);
-        if (shouldUseDaemonForFileOps(globals)) {
-          try {
-            const response = await runDaemonRequestFromCommand(command, {
-              action: "project.file.get",
-              payload: {
-                project: opts.project,
-                src,
-              },
+        await withInterrupt(async (signal) => {
+          await withContext(command, "project file get", async (ctx) => {
+            return await projectFileGetFileData({
+              ctx,
+              projectIdentifier: opts.project,
+              src,
+              dest,
+              parents: opts.parents !== false,
+              signal,
             });
-            if (!response.ok) {
-              throw new Error(response.error ?? "daemon request failed");
-            }
-            const data = asObject(response.data);
-            const encoded =
-              typeof data.content_base64 === "string"
-                ? data.content_base64
-                : "";
-            const buffer = Buffer.from(encoded, "base64");
-            if (opts.parents !== false) {
-              await mkdirLocal(dirname(dest), { recursive: true });
-            }
-            await writeFileLocal(dest, buffer);
-            emitSuccess(
-              {
-                globals,
-                apiBaseUrl: response.meta?.api ?? undefined,
-                accountId: response.meta?.account_id ?? undefined,
-              },
-              "project file get",
-              {
-                project_id: data.project_id ?? null,
-                src,
-                dest,
-                bytes: buffer.length,
-                status: data.status ?? "downloaded",
-              },
-            );
-            return;
-          } catch (err) {
-            if (!isDaemonTransportError(err)) {
-              emitError({ globals }, "project file get", err);
-              process.exitCode = 1;
-              return;
-            }
-            cliDebug(
-              "project file get daemon unavailable; falling back to direct mode",
-              {
-                err: err instanceof Error ? err.message : `${err}`,
-              },
-            );
-          }
-        }
-        await withContext(command, "project file get", async (ctx) => {
-          const data = await projectFileGetData({
-            ctx,
-            projectIdentifier: opts.project,
-            src,
           });
-          const encoded =
-            typeof data.content_base64 === "string" ? data.content_base64 : "";
-          const buffer = Buffer.from(encoded, "base64");
-          if (opts.parents !== false) {
-            await mkdirLocal(dirname(dest), { recursive: true });
-          }
-          await writeFileLocal(dest, buffer);
-          return {
-            project_id: data.project_id ?? null,
-            src,
-            dest,
-            bytes: buffer.length,
-            status: data.status ?? "downloaded",
-          };
         });
       },
     );

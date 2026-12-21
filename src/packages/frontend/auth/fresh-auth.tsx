@@ -82,10 +82,31 @@ function getFreshAuthEmail(status: FreshAuthStatus | null): string {
   return `${status?.email_address ?? ""}`.trim();
 }
 
+const TWO_FACTOR_SETUP_ALERT_ID = "fresh-auth-two-factor-setup";
+
+/** Digits only, at most 6: an authenticator code still being typed. */
+export function partialAuthenticatorCode(code: string): boolean {
+  return /^\d{1,6}$/.test(`${code ?? ""}`.replace(/\s+/g, ""));
+}
+
 export function isFreshAuthRequiredError(err: unknown): boolean {
   const code = `${(err as any)?.code ?? ""}`.trim().toLowerCase();
   const message = `${(err as any)?.message ?? err ?? ""}`.toLowerCase();
   return code === "fresh_auth_required" || message.includes("fresh auth");
+}
+
+// The action needs a second factor (an authenticator code, a recovery code or
+// a passkey), not just a fresh sign-in: Google or an email code can't satisfy
+// it.  The server keeps code fresh_auth_required for a stale second factor
+// (other clients rely on it), so this also reads its message.
+export function isSecondFactorRequiredError(err: unknown): boolean {
+  const code = `${(err as any)?.code ?? ""}`.trim().toLowerCase();
+  const message = `${(err as any)?.message ?? err ?? ""}`.toLowerCase();
+  return (
+    code === "two_factor_required" ||
+    message.includes("two-factor verification is required") ||
+    message.includes("two-factor authentication is required")
+  );
 }
 
 export function FreshAuthModal({
@@ -95,7 +116,11 @@ export function FreshAuthModal({
   onCancel,
   onSuccess,
   origin,
+  secondFactorOnly = false,
 }: {
+  // Only a second factor satisfies the action (see isSecondFactorRequiredError):
+  // don't offer Google, and without 2FA say how to enable it.
+  secondFactorOnly?: boolean;
   // The duration selected when the dialog opens (e.g., what a CLI asked for).
   defaultDuration?: FreshAuthDuration;
   // Same as defaultDuration="extended"; kept for existing callers.
@@ -128,16 +153,25 @@ export function FreshAuthModal({
     (method) => method.provider === "google",
   );
   const canUseGoogleFreshAuth =
-    status?.mode === "account" && googleFreshAuth != null;
+    !secondFactorOnly && status?.mode === "account" && googleFreshAuth != null;
+  const needsTwoFactorSetup = secondFactorOnly && factorEnabled === false;
   const hasPassword = status?.has_password !== false;
-  const showPassword = factorEnabled === false && hasPassword;
+  const showPassword =
+    !needsTwoFactorSetup && factorEnabled === false && hasPassword;
   const emailAuthAvailable =
+    !needsTwoFactorSetup &&
     status?.mode === "account" &&
     status.has_password === false &&
     expectedEmailAddress.length > 0;
   const emailAuthPending = emailAuthAvailable && !emailProofComplete;
   const canUseSecondFactor =
-    factorEnabled === true && (usePasskey || inferredMethod === "totp");
+    factorEnabled === true &&
+    (usePasskey ||
+      inferredMethod === "totp" ||
+      // a 6-digit code being typed: while it is partial (e.g. "472") it is
+      // not a recovery code yet, so the longer choices must not switch off
+      // (and reset to 15 minutes) under the user's fingers
+      partialAuthenticatorCode(code));
   const canUseExtended = canUseGoogleFreshAuth || canUseSecondFactor;
   const emailMismatch =
     expectedEmailAddress.length > 0 &&
@@ -436,9 +470,13 @@ export function FreshAuthModal({
       }
       zIndex={FRESH_AUTH_MODAL_Z_INDEX}
       okButtonProps={{
+        "aria-describedby": needsTwoFactorSetup
+          ? TWO_FACTOR_SETUP_ALERT_ID
+          : undefined,
         disabled:
           saving ||
           factorEnabled == null ||
+          needsTwoFactorSetup ||
           emailMismatch ||
           (emailAuthPending &&
             emailChallenge != null &&
@@ -463,7 +501,26 @@ export function FreshAuthModal({
             title={`You are verifying the admin account "${`${status.actor_name ?? ""}`.trim() || `${status.actor_email_address ?? ""}`.trim() || "unknown"}" while acting as this user.`}
           />
         ) : undefined}
-        {factorEnabled === false ? (
+        {needsTwoFactorSetup ? (
+          <Alert
+            id={TWO_FACTOR_SETUP_ALERT_ID}
+            type="warning"
+            showIcon
+            title="This action needs two-factor authentication"
+            description="Enable an authenticator app or a passkey in Account Settings, Profile, Security, then try again. A password, Google or an email code can't confirm it."
+          />
+        ) : secondFactorOnly && factorEnabled === true ? (
+          <Alert
+            type="info"
+            showIcon
+            title={
+              emailAuthPending
+                ? "First approve by email, then confirm with your authenticator app, a passkey, or a recovery code. Google can't confirm this action."
+                : "Confirm with your authenticator app, a passkey, or a recovery code. Google or an email code alone can't confirm this action."
+            }
+          />
+        ) : undefined}
+        {factorEnabled === false && !needsTwoFactorSetup ? (
           <Alert
             type="info"
             showIcon
@@ -474,24 +531,26 @@ export function FreshAuthModal({
             }
           />
         ) : undefined}
-        <div>
-          <div>Email address</div>
-          <Input
-            name="username"
-            autoComplete="username"
-            type="email"
-            value={emailAddress}
-            status={emailMismatch ? "error" : undefined}
-            placeholder="Signed-in account email"
-            onChange={(e) => setEmailAddress(e.target.value)}
-            onPressEnter={submit}
-          />
-          {emailMismatch ? (
-            <div style={{ color: COLORS.ANTD_RED, marginTop: "4px" }}>
-              This must match the signed-in account email.
-            </div>
-          ) : undefined}
-        </div>
+        {needsTwoFactorSetup ? undefined : (
+          <div>
+            <div>Email address</div>
+            <Input
+              name="username"
+              autoComplete="username"
+              type="email"
+              value={emailAddress}
+              status={emailMismatch ? "error" : undefined}
+              placeholder="Signed-in account email"
+              onChange={(e) => setEmailAddress(e.target.value)}
+              onPressEnter={submit}
+            />
+            {emailMismatch ? (
+              <div style={{ color: COLORS.ANTD_RED, marginTop: "4px" }}>
+                This must match the signed-in account email.
+              </div>
+            ) : undefined}
+          </div>
+        )}
         {canUseGoogleFreshAuth ? (
           <Button
             block
@@ -640,6 +699,7 @@ export function useFreshAuthAction({
   // converting them into ordinary results, or this wrapper cannot open the
   // verification modal and retry the action.
   const [open, setOpen] = useState(false);
+  const [secondFactorOnly, setSecondFactorOnly] = useState(false);
   const pendingActionsRef = useRef<PendingFreshAuthAction[]>([]);
 
   const cancelFreshAuth = useCallback(() => {
@@ -648,6 +708,7 @@ export function useFreshAuthAction({
       item.resolve(false);
     }
     setOpen(false);
+    setSecondFactorOnly(false);
   }, []);
 
   const runFreshAuthAction = useCallback(
@@ -659,8 +720,14 @@ export function useFreshAuthAction({
         await action();
         return true;
       } catch (err) {
-        if (!isFreshAuthRequiredError(err)) {
+        if (
+          !isFreshAuthRequiredError(err) &&
+          !isSecondFactorRequiredError(err)
+        ) {
           throw err;
+        }
+        if (isSecondFactorRequiredError(err)) {
+          setSecondFactorOnly(true);
         }
         return await new Promise<boolean>((resolve, reject) => {
           pendingActionsRef.current.push({ action, resolve, reject });
@@ -678,12 +745,19 @@ export function useFreshAuthAction({
       return;
     }
     setOpen(false);
+    setSecondFactorOnly(false);
     await Promise.all(
       pending.map(async (item) => {
         try {
           await item.action();
           item.resolve(true);
         } catch (err) {
+          if (isSecondFactorRequiredError(err)) {
+            // verified, but not with a second factor: ask for exactly that
+            setSecondFactorOnly(true);
+            pendingActionsRef.current.push(item);
+            return;
+          }
           item.reject(err);
         }
       }),
@@ -702,6 +776,7 @@ export function useFreshAuthAction({
       origin,
       onCancel: cancelFreshAuth,
       onSuccess: handleFreshAuthSuccess,
+      secondFactorOnly,
     },
   };
 }

@@ -3,7 +3,9 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
+import { COMMERCIAL_CURRENCY_CHECK_EXPRESSION } from "../commercial-orders";
 import { Table } from "./types";
+import type { PgTableConstraint } from "./types";
 
 export const COMMERCIAL_QUOTE_LIFECYCLE_CONSTRAINT =
   "commercial_quotes_lifecycle_v2_check";
@@ -16,6 +18,41 @@ export const COMMERCIAL_QUOTE_LIFECYCLE_EXPRESSION =
   "AND (status <> 'void' OR " +
   "(voided_at IS NOT NULL AND voided_by_account_id IS NOT NULL))";
 
+// Tables whose currency column is restricted to COMMERCIAL_CURRENCIES. The
+// check is named (not a column pg_check) so deployed databases can be migrated
+// in place by database/postgres/schema/commercial-currency.ts.
+export const COMMERCIAL_CURRENCY_TABLES = [
+  "commercial_orders",
+  "commercial_quotes",
+  "commercial_invoices",
+  "commercial_payments",
+] as const;
+
+export type CommercialCurrencyTable =
+  (typeof COMMERCIAL_CURRENCY_TABLES)[number];
+
+export function commercialCurrencyConstraintName(
+  table: CommercialCurrencyTable,
+): string {
+  return `${table}_currency_allowlist_check`;
+}
+
+// PostgreSQL's auto-generated name for the original column-level
+// CHECK (currency = 'usd').
+export function legacyCommercialCurrencyConstraintName(
+  table: CommercialCurrencyTable,
+): string {
+  return `${table}_currency_check`;
+}
+
+function currencyConstraint(table: CommercialCurrencyTable): PgTableConstraint {
+  return {
+    name: commercialCurrencyConstraintName(table),
+    type: "check",
+    expression: COMMERCIAL_CURRENCY_CHECK_EXPRESSION,
+  };
+}
+
 const money = {
   type: "number" as const,
   pg_type: "numeric(20,10)",
@@ -27,6 +64,7 @@ Table({
   name: "commercial_orders",
   rules: {
     primary_key: "id",
+    pg_constraints: [currencyConstraint("commercial_orders")],
     pg_indexes: [
       "crm_organization_id",
       "customer_account_id",
@@ -118,7 +156,7 @@ Table({
       pg_type: "VARCHAR(3)",
       not_null: true,
       pg_default: "'usd'::character varying",
-      pg_check: "CHECK (currency = 'usd')",
+      // Allowed values: see currencyConstraint / COMMERCIAL_CURRENCIES.
     },
     agreed_subtotal: {
       ...money,
@@ -276,6 +314,7 @@ Table({
       "download_token_hash",
     ],
     pg_constraints: [
+      currencyConstraint("commercial_quotes"),
       {
         name: COMMERCIAL_QUOTE_LIFECYCLE_CONSTRAINT,
         type: "check",
@@ -326,7 +365,7 @@ Table({
       type: "string",
       pg_type: "VARCHAR(3)",
       not_null: true,
-      pg_check: "CHECK (currency = 'usd')",
+      // Allowed values: see currencyConstraint / COMMERCIAL_CURRENCIES.
     },
     subtotal: { ...money, pg_check: "CHECK (subtotal > 0)" },
     total: { ...money, pg_check: "CHECK (total >= subtotal)" },
@@ -457,6 +496,7 @@ Table({
   name: "commercial_invoices",
   rules: {
     primary_key: "id",
+    pg_constraints: [currencyConstraint("commercial_invoices")],
     pg_indexes: [
       "commercial_order_id",
       "status",
@@ -508,7 +548,7 @@ Table({
       type: "string",
       pg_type: "VARCHAR(3)",
       not_null: true,
-      pg_check: "CHECK (currency = 'usd')",
+      // Allowed values: see currencyConstraint / COMMERCIAL_CURRENCIES.
     },
     subtotal: { ...money, pg_check: "CHECK (subtotal >= 0)" },
     tax: { ...money, pg_check: "CHECK (tax >= 0)" },
@@ -550,6 +590,7 @@ Table({
   name: "commercial_payments",
   rules: {
     primary_key: "id",
+    pg_constraints: [currencyConstraint("commercial_payments")],
     pg_indexes: [
       "commercial_order_id",
       "commercial_invoice_id",
@@ -577,7 +618,7 @@ Table({
       type: "string",
       pg_type: "VARCHAR(3)",
       not_null: true,
-      pg_check: "CHECK (currency = 'usd')",
+      // Allowed values: see currencyConstraint / COMMERCIAL_CURRENCIES.
     },
     status: {
       type: "string",

@@ -1,3 +1,4 @@
+import { assertHostProviderNotTurnedOff } from "./project-host-provider-offered";
 import getLogger from "@cocalc/backend/logger";
 import { AsyncLocalStorage } from "node:async_hooks";
 import getPool, { type PoolClient } from "@cocalc/database/pool";
@@ -4171,7 +4172,13 @@ function withHostSnapshotScopes(
   return Object.fromEntries(
     Object.entries(handlers).map(([action, handler]) => [
       action,
-      (row: any) => hostSnapshots.run(new Map(), () => handler(row)),
+      async (row: any) => {
+        // (work queued for a host whose provider is turned off is refused
+        //  before anything is changed: no cleanup, no state or error write)
+        const host = await loadHostRow(row.vm_id);
+        if (host) assertHostProviderNotTurnedOff(host.metadata?.machine?.cloud);
+        return await hostSnapshots.run(new Map(), () => handler(row));
+      },
     ]),
   ) as CloudVmWorkHandlers;
 }
