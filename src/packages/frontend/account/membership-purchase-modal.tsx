@@ -46,6 +46,7 @@ import {
   type MembershipPricingTier,
 } from "./membership-pricing-chooser";
 import { MembershipTierComparison } from "./membership-tier-details";
+import { useIncludedAiEnabled } from "@cocalc/frontend/misc/use-included-ai";
 import { MEMBERSHIP_CHANGE } from "@cocalc/util/db-schema/purchases";
 import { sortMembershipTiersByDisplayOrder } from "@cocalc/util/membership-tier-order";
 import { currency } from "@cocalc/util/misc";
@@ -217,6 +218,7 @@ function MembershipPurchaseModalInner({
   >("choose");
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
   const stripeEnabled = !!useTypedRedux("customize", "stripe_enabled");
+  const includedAi = useIncludedAiEnabled();
 
   const load = async ({ showLoading = true } = {}) => {
     if (showLoading) {
@@ -610,6 +612,7 @@ function MembershipPurchaseModalInner({
                   children: (
                     <MembershipTierComparison
                       currentTierId={currentPersonalClass}
+                      includedAi={includedAi}
                       showTitle={false}
                       tiers={visibleTiers}
                     />

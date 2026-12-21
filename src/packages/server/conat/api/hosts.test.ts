@@ -813,7 +813,7 @@ describe("site-funded Codex account directory routing", () => {
         allowed: false,
         code: "account_limit_7d",
         reason:
-          "You have used your weekly included AI allowance. Wait for usage to reset, upgrade your CoCalc membership, or use your own key.",
+          "You have used your weekly included AI allowance. Wait for usage to reset, or use your own key.",
       });
 
     const { reserveSiteFundedCodexTurn } = await import("./hosts");
@@ -824,7 +824,7 @@ describe("site-funded Codex account directory routing", () => {
       resetAt: resets7d,
     });
     expect(!admission.allowed && admission.reason).toMatch(
-      /^You have used your weekly included AI allowance\. It resets in about 3 d, at .+ UTC\. Wait for usage to reset, upgrade your CoCalc membership, or use your own key\.$/,
+      /^You have used your weekly included AI allowance\. It resets in about 3 d, at .+ UTC\. Wait for usage to reset, or use your own key\.$/,
     );
   });
 
@@ -2064,6 +2064,49 @@ describe("hosts.createHost", () => {
     }
     expect(queryMock).not.toHaveBeenCalled();
   });
+
+  it.each([
+    "startHost",
+    "startHostInternal",
+    "queueHostStop",
+    "stopHostInternal",
+    "restartHostInternal",
+  ])(
+    "%s of a Hyperstack project host (turned off in this version): refused before anything is changed",
+    async (fn) => {
+      getServerSettingsMock = jest.fn(async () => ({
+        project_hosts_hyperstack_enabled: true,
+      }));
+      const writes: string[] = [];
+      queryMock = jest.fn(async (sql: string) => {
+        if (sql.includes("SELECT * FROM project_hosts WHERE id=$1")) {
+          return {
+            rows: [
+              {
+                id: HOST_ID,
+                name: "hs",
+                region: "CANADA-1",
+                status: "running",
+                metadata: {
+                  owner: ACCOUNT_ID,
+                  machine: { cloud: "hyperstack" },
+                },
+              },
+            ],
+          };
+        }
+        if (!/^\s*SELECT/i.test(sql)) writes.push(sql);
+        return { rows: [] };
+      });
+      const api = (await import("./hosts")) as any;
+      await expect(
+        api[fn]({ account_id: ACCOUNT_ID, id: HOST_ID }),
+      ).rejects.toThrow(/Hyperstack project hosts are turned off/);
+      expect(createLroMock).not.toHaveBeenCalled();
+      expect(eraseActiveExamRunBeforeHostStopLocalMock).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+    },
+  );
 
   it("refuses to start a local host for non-admins (057)", async () => {
     isAdminMock = jest.fn(async () => false);

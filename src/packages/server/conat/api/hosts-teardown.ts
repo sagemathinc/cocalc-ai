@@ -25,6 +25,7 @@ This keeps the destructive host lifecycle path separate from the rest of the
 large hosts API implementation.
 */
 
+import { assertHostProviderNotTurnedOff } from "@cocalc/server/cloud/project-host-provider-offered";
 import type { HostMachine } from "@cocalc/conat/hub/api/hosts";
 import { removeHostSshKnownHostAlias } from "@cocalc/server/cloud/host-ssh-known-hosts";
 
@@ -282,6 +283,8 @@ export async function deleteHostInternalHelper({
   clearHostRuntimeDeployments: (opts: { host_id: string }) => Promise<void>;
 }): Promise<void> {
   const row = await loadOwnedHost(id, account_id);
+  // (before anything is changed)
+  assertHostProviderNotTurnedOff(row.metadata?.machine?.cloud);
   const machineCloud = normalizeProviderId(row.metadata?.machine?.cloud);
   const managedCloud =
     machineCloud && machineCloud !== "self-host" && machineCloud !== "local";

@@ -387,7 +387,7 @@ function boundedProviderRequest({
   if (turn.requestSequence >= turn.policy.maxRequestsPerTurn) {
     throw Object.assign(
       new Error(
-        "This included Codex turn reached its emergency request limit. Start a new turn, upgrade your CoCalc membership, or connect a ChatGPT plan or personal OpenAI API key.",
+        "This included Codex turn reached its emergency request limit. Start a new turn, or connect a ChatGPT plan or personal OpenAI API key.",
       ),
       { statusCode: 403 },
     );
@@ -814,7 +814,7 @@ class SiteFundedCodexProxy {
       turn.costMicrousd >= turn.policy.maxTurnCostMicrousd
     ) {
       turn.blockedReason =
-        "This included Codex turn reached its emergency cost limit. Start a new turn, upgrade your CoCalc membership, or connect a ChatGPT plan or personal OpenAI API key.";
+        "This included Codex turn reached its emergency cost limit. Start a new turn, or connect a ChatGPT plan or personal OpenAI API key.";
     }
     try {
       await turn.onUsage(event);
