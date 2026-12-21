@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from "react";
 import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
+import { withKnownComputeVmProviders } from "./compute-vm-providers";
 
 // Catalog availability is independent of VM/volume list requests. In
 // particular, an unfinished request is not evidence of disabled compute.
@@ -16,7 +17,8 @@ export function useComputeVmCatalog() {
     try {
       const next = await webapp_client.conat_client.hub.compute.getCatalog({});
       if (id !== request.current) return;
-      setCatalog(next);
+      // providers this page has no adapter for are left out (see there)
+      setCatalog(withKnownComputeVmProviders(next));
       setStatus("ready");
     } catch {
       if (id !== request.current) return;
