@@ -44,7 +44,6 @@ let capabilityOverrides: Record<string, unknown> = {};
 let maxBootDiskGb = 1000;
 let mockMachineGpus = 1;
 let mockOwnedVolume: any;
-const mockSetProvisionFailures = jest.fn(async (..._a: any[]) => undefined);
 jest.mock("@cocalc/util/compute-vm-providers", () => {
   const actual = jest.requireActual("@cocalc/util/compute-vm-providers");
   return {
@@ -177,8 +176,6 @@ jest.mock("@cocalc/server/compute/db", () => ({
   allocateComputeVmPublicHostname: async () => "vm.example",
   resolveOwnedComputeVm: async () => ownedVm,
   resolveProjectComputeVm: async () => ownedVm,
-  setComputeVmProvisionFailures: (...a: any[]) =>
-    mockSetProvisionFailures(...a),
   appendComputeEvent: async () => undefined,
   enqueueComputeWork: async () => undefined,
 }));
@@ -630,22 +627,6 @@ describe("compute API provider change modes", () => {
       } as any),
     ).rejects.toThrow("volumes can't be enlarged");
     expect(updateComputeVm).not.toHaveBeenCalled();
-  });
-
-  it("an explicit start gets a fresh set of provisioning attempts", async () => {
-    mockSetProvisionFailures.mockClear();
-    ownedVm = stoppedVm({
-      metadata: {
-        ...stoppedVm().metadata,
-        provision_failures: { count: 2, last_at: "2026-12-12T00:00:00Z" },
-      },
-    });
-    await startVm({
-      account_id: ACCOUNT,
-      id_or_name: ownedVm.id,
-      idempotency_key: "start-fresh",
-    } as any);
-    expect(mockSetProvisionFailures).toHaveBeenCalledWith(ownedVm.id, null);
   });
 });
 

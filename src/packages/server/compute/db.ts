@@ -472,6 +472,30 @@ export async function updateComputeVmProviderObservation(
   return requireFencedResourceUpdate(rows[0]);
 }
 
+/** After a VM's last allowed provision failure: in one write, a VM still
+ * meant to run becomes desired "stopped" (state "stopping") with the reason
+ * shown. A newer intent, a delete or a stop, is left as it is; the caller
+ * reads it from the returned row. */
+export async function requestComputeVmStopAfterProvisionFailures(
+  id: string,
+  error: string,
+): Promise<ComputeVmRow | undefined> {
+  const lease = computeWorkLeaseSql(3);
+  const { rows } = await pool().query<ComputeVmRow>(
+    `${lease.cte} UPDATE compute_vms
+        SET desired_state=CASE WHEN desired_state='running'
+                THEN 'stopped' ELSE desired_state END,
+            state=CASE WHEN desired_state='running'
+                THEN 'stopping' ELSE state END,
+            error=CASE WHEN desired_state='running' THEN $2 ELSE error END,
+            updated_at=NOW()
+      WHERE id=$1${lease.clause}
+      RETURNING *`,
+    [id, error, ...lease.values],
+  );
+  return requireFencedResourceUpdate(rows[0]);
+}
+
 /** Record (or with null, clear) a VM's consecutive provision failures. */
 export async function setComputeVmProvisionFailures(
   id: string,
