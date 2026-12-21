@@ -1007,6 +1007,34 @@ describe("compute VM durable state", () => {
     expect(await enqueueComputeReconciliation()).toBe(1);
   });
 
+  it("reconciles a stopped Nebius VM still billed as running, and no other stopped one", async () => {
+    const vmIn = async (billing_state: string, metadata: any = {}) => {
+      const vm = await insertComputeVm(vmInput({ provider: "nebius" }));
+      await getPool().query(
+        `UPDATE compute_vms SET state='stopped', desired_state='stopped',
+           billing_state=$2, metadata=COALESCE(metadata,'{}'::jsonb) || $3::jsonb
+         WHERE id=$1`,
+        [vm.id, billing_state, metadata],
+      );
+      return vm.id;
+    };
+    const unfinished = await vmIn("running");
+    const siteFunded = await vmIn("site-funded-running");
+    await vmIn("stopped");
+    await vmIn("site-funded-stopped");
+    await vmIn("pending");
+    await vmIn("running", {
+      billing: { course_funding: { funding_epoch: "e" } },
+    });
+    expect(await enqueueComputeReconciliation()).toBe(2);
+    const work = await getPool().query(
+      "SELECT resource_id FROM compute_resource_work ORDER BY resource_id",
+    );
+    expect(work.rows.map((r) => r.resource_id).sort()).toEqual(
+      [unfinished, siteFunded].sort(),
+    );
+  });
+
   it("turns running leases into durable emergency-stop reconciliation", async () => {
     const vm = await insertComputeVm(vmInput());
     expect(await enqueueComputeEmergencyStops()).toBe(1);

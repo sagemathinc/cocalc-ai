@@ -320,8 +320,8 @@ function previousSiteFundedVmUsageKind(
 async function recordSiteFundedVmInterval(
   vm: ComputeVmRow,
   fallback: "running" | "stopped",
+  endedAt = new Date(),
 ): Promise<Date> {
-  const endedAt = new Date();
   const intervalStart = vm.billing_updated_at ?? endedAt;
   const usageKind = previousSiteFundedVmUsageKind(vm, fallback);
   const rate =
@@ -362,7 +362,12 @@ async function reconcileVmBilling(
       account_id: vm.owner_account_id,
       host_id: vm.id,
     });
-    const endedAt = await recordSiteFundedVmInterval(vm, billingState);
+    // (the interval so far ends where the new billing state starts)
+    const endedAt = await recordSiteFundedVmInterval(
+      vm,
+      billingState,
+      startedAt,
+    );
     await updateComputeVm(vm.id, {
       billing_state: `site-funded-${billingState}`,
       billing_updated_at: endedAt,
@@ -3231,6 +3236,77 @@ async function stop(vm: ComputeVmRow, keepError = false) {
   await stopCurrentVm(vm, error);
 }
 
+// A stop's boundary: the time the provider confirmed it, kept on the VM
+// (metadata.stop_confirmed, with the stop_generation of the stop it belongs
+// to) the first time, and reused by a retried stop and by the billing repair
+// (repairStopBilling), so the stop is billed as stopped from then however
+// late. A later stop has a later stop_generation (a start in between moves
+// it), so it records its own.
+async function recordStopBoundary(
+  vm: ComputeVmRow,
+  confirmedAt: Date,
+): Promise<Date> {
+  const { vm: row } = await updateVmIf(
+    vm.id,
+    (row) => row.desired_state !== "running",
+    (row) =>
+      stopBoundaryOf(row)
+        ? {}
+        : {
+            metadata: {
+              ...(row.metadata ?? {}),
+              stop_confirmed: {
+                at: confirmedAt.toISOString(),
+                stop_generation: row.stop_generation ?? 0,
+              },
+            },
+          },
+  );
+  return (row && stopBoundaryOf(row)) ?? confirmedAt;
+}
+
+function stopBoundaryOf(vm: ComputeVmRow): Date | undefined {
+  const recorded = vm.metadata?.stop_confirmed;
+  if (!recorded?.at || recorded.stop_generation !== (vm.stop_generation ?? 0)) {
+    return undefined;
+  }
+  return new Date(recorded.at);
+}
+
+/** A stopped VM still billed as running: its stop's stopped billing failed
+ * (the VM is marked stopped before it is billed as stopped). Course-funded
+ * VMs are metered elsewhere and never billed here. The enqueuer selects the
+ * same VMs (enqueueComputeReconciliation). */
+export function stopBillingUnfinished(
+  vm: Pick<
+    ComputeVmRow,
+    "desired_state" | "state" | "billing_state" | "metadata"
+  >,
+): boolean {
+  return (
+    vm.desired_state === "stopped" &&
+    vm.state === "stopped" &&
+    (vm.billing_state === "running" ||
+      vm.billing_state === "site-funded-running") &&
+    !hasCourseVmFunding(vm)
+  );
+}
+
+// Bills a stopped VM that is still billed as running as stopped, from when
+// its stop took effect, never from now: the recorded boundary, else (a stop
+// recorded before boundaries were) its stopped_at.
+async function repairStopBilling(vm: ComputeVmRow) {
+  if (!stopBillingUnfinished(vm)) return;
+  const from = stopBoundaryOf(vm) ?? vm.stopped_at ?? new Date();
+  logger.warn("billing a stopped managed compute VM as stopped", {
+    vm: vm.id.slice(0, 8),
+    provider: vm.provider,
+    billing_state: vm.billing_state,
+    from: from.toISOString(),
+  });
+  await reconcileVmBilling(vm, "stopped", from);
+}
+
 async function stopCurrentVm(
   vm: ComputeVmRow,
   error: string | null = null,
@@ -3246,7 +3322,7 @@ async function stopCurrentVm(
   );
   const stoppedAt = opts?.stopBoundary
     ? await opts.stopBoundary(new Date())
-    : new Date();
+    : await recordStopBoundary(vm, new Date());
   const current = await getComputeVmById(vm.id);
   if (!current) return;
   const transition = computePostStopTransition(current.desired_state);
@@ -3720,13 +3796,15 @@ async function reconcile(vm: ComputeVmRow) {
       vm = await syncVmProjectAccess(vm, false);
     }
     if (vm.state !== "stopped") {
-      await updateComputeVm(vm.id, {
-        state: "stopped",
-        public_ip: null,
-        stopped_at: vm.stopped_at ?? new Date(),
-      });
+      vm =
+        (await updateComputeVm(vm.id, {
+          state: "stopped",
+          public_ip: null,
+          stopped_at: vm.stopped_at ?? new Date(),
+        })) ?? vm;
     }
-    return;
+    // (a stop whose stopped billing failed is still billed as running)
+    return await repairStopBilling((await getComputeVmById(vm.id)) ?? vm);
   }
   const nextRetryAt = vm.spot_recovery_state?.next_retry_at;
   if (
