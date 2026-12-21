@@ -25,6 +25,8 @@ describe("cloud vm worker loop", () => {
       erroredNebius: "9a5e2209-bafc-44f2-a632-d217903a64a0",
       startingNebius: "77fb4c70-b05c-43b2-8319-aec3822fc13a",
       gcpWithoutPublicIp: "07ca7741-7be2-41ac-85f2-f410481166b6",
+      // (turned off in this version: never queued, so never refused again)
+      hyperstackWithoutPublicIp: "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
     };
     const insertHost = async ({
       id,
@@ -86,6 +88,12 @@ describe("cloud vm worker loop", () => {
         cloud: "gcp",
         status: "running",
         runtime: { private_ip: "10.0.0.11" },
+      });
+      await insertHost({
+        id: hostIds.hyperstackWithoutPublicIp,
+        cloud: "hyperstack",
+        status: "running",
+        runtime: { private_ip: "10.0.0.12" },
       });
 
       expect(await enqueueMissingRuntimeRefresh({ limit: 50 })).toBe(2);

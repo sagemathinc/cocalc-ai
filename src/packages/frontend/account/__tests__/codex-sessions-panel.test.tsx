@@ -89,6 +89,7 @@ jest.mock("antd", () => {
   return {
     Button,
     Card,
+    Popconfirm: jest.requireActual("antd").Popconfirm,
     Space,
     Table,
     Tag,
@@ -194,7 +195,16 @@ describe("CodexSessionsPanel", () => {
 
     render(<CodexSessionsPanel />);
 
+    // A tap only asks: "Keep running" sends nothing.
     fireEvent.click(await screen.findByRole("button", { name: "Stop all" }));
+    expect(
+      await screen.findByText("Stop this session's running work?"),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep running" }));
+    expect(interruptMock).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop all" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop" }));
 
     await waitFor(() =>
       expect(interruptMock).toHaveBeenCalledWith({
@@ -236,6 +246,14 @@ describe("CodexSessionsPanel", () => {
         name: "Stop all active or uncertain",
       }),
     );
+    expect(
+      await screen.findByText("Stop every active or uncertain session?"),
+    ).toBeInTheDocument();
+    expect(interruptAllMock).not.toHaveBeenCalled();
+    // The row's own "Stop all" trigger stays; the confirm button is the
+    // second one with that name, inside the confirmation.
+    const confirm = screen.getAllByRole("button", { name: "Stop all" }).at(-1)!;
+    fireEvent.click(confirm);
 
     await waitFor(() =>
       expect(interruptAllMock).toHaveBeenCalledWith({

@@ -20,6 +20,7 @@ import type {
   Image as HyperstackImage,
 } from "@cocalc/util/compute/cloud/hyperstack/api-types";
 import { sendSelfHostCommand } from "@cocalc/server/self-host/commands";
+import { HYPERSTACK_PROJECT_HOSTS_DISABLED } from "./project-host-provider-offered";
 
 export type ProviderCredsContext = {
   settings: Awaited<ReturnType<typeof getServerSettings>>;
@@ -174,15 +175,14 @@ function getGcpCatalogFetchOptions(settings: ProviderCredsContext["settings"]) {
   return { projectId: parsed.project_id, credentials: parsed };
 }
 
+export { HYPERSTACK_PROJECT_HOSTS_DISABLED };
+
+// (no catalog is fetched, as with no API key: see
+//  HYPERSTACK_PROJECT_HOSTS_DISABLED)
 function getHyperstackCatalogFetchOptions(
-  settings: ProviderCredsContext["settings"],
-) {
-  const { hyperstack_api_key } = settings;
-  if (!hyperstack_api_key) {
-    return undefined;
-  }
-  const prefix = getProviderPrefix("hyperstack", settings);
-  return { apiKey: hyperstack_api_key, prefix };
+  _settings: ProviderCredsContext["settings"],
+): undefined {
+  return undefined;
 }
 
 function getLambdaCatalogFetchOptions(
@@ -253,19 +253,8 @@ const SERVER_PROVIDER_OVERRIDES: Record<ProviderId, ServerProviderOverrides> = {
       `/dev/disk/by-id/google-${spec.name}-scratch`,
   },
   hyperstack: {
-    getCreds: async ({ settings, sshPublicKeys, prefix }) => {
-      const { hyperstack_api_key } = settings;
-      if (!hyperstack_api_key) {
-        throw new Error("hyperstack_api_key is not configured");
-      }
-      const sshPublicKey = requireSshPublicKey(sshPublicKeys, "Hyperstack");
-      const catalog = await loadHyperstackCatalog();
-      return {
-        apiKey: hyperstack_api_key,
-        sshPublicKey,
-        prefix,
-        catalog,
-      };
+    getCreds: async () => {
+      throw new Error(HYPERSTACK_PROJECT_HOSTS_DISABLED);
     },
     getCatalogFetchOptions: getHyperstackCatalogFetchOptions,
     getBootstrapDataDiskDevices: () =>

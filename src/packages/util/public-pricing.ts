@@ -34,6 +34,22 @@ export interface PublicPricingTier extends MembershipTierOrderInput {
 export const PUBLIC_PRICING_INCLUDED_AI_ALERT =
   "Some memberships on this site include AI usage. Compare the current tier limits below; availability and models depend on this site's configuration.";
 
+// When the site does not fund AI (site-funded Codex off), no membership
+// includes AI usage, whatever the tiers' AI limits.
+export const PUBLIC_PRICING_BRING_YOUR_OWN_AI_ALERT =
+  "AI in CoCalc uses your own subscription or API key: a ChatGPT plan or OpenAI API key for Codex, and a Claude Pro or Max subscription for Claude Code. Memberships on this site do not include AI usage.";
+
+// The pricing page's AI notice, if any. includedAi: whether the site funds AI.
+export function getPublicPricingAiAlert(
+  tiers: readonly PublicPricingTier[],
+  includedAi: boolean,
+): string | undefined {
+  if (!includedAi) return PUBLIC_PRICING_BRING_YOUR_OWN_AI_ALERT;
+  return membershipTiersIncludeAi(tiers)
+    ? PUBLIC_PRICING_INCLUDED_AI_ALERT
+    : undefined;
+}
+
 export const PUBLIC_PRICING_NO_TIERS =
   "No public membership tiers are currently configured.";
 

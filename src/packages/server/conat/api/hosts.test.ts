@@ -813,7 +813,7 @@ describe("site-funded Codex account directory routing", () => {
         allowed: false,
         code: "account_limit_7d",
         reason:
-          "You have used your weekly included AI allowance. Wait for usage to reset, upgrade your CoCalc membership, or use your own key.",
+          "You have used your weekly included AI allowance. Wait for usage to reset, or use your own key.",
       });
 
     const { reserveSiteFundedCodexTurn } = await import("./hosts");
@@ -824,7 +824,7 @@ describe("site-funded Codex account directory routing", () => {
       resetAt: resets7d,
     });
     expect(!admission.allowed && admission.reason).toMatch(
-      /^You have used your weekly included AI allowance\. It resets in about 3 d, at .+ UTC\. Wait for usage to reset, upgrade your CoCalc membership, or use your own key\.$/,
+      /^You have used your weekly included AI allowance\. It resets in about 3 d, at .+ UTC\. Wait for usage to reset, or use your own key\.$/,
     );
   });
 
@@ -2064,6 +2064,49 @@ describe("hosts.createHost", () => {
     }
     expect(queryMock).not.toHaveBeenCalled();
   });
+
+  it.each([
+    "startHost",
+    "startHostInternal",
+    "queueHostStop",
+    "stopHostInternal",
+    "restartHostInternal",
+  ])(
+    "%s of a Hyperstack project host (turned off in this version): refused before anything is changed",
+    async (fn) => {
+      getServerSettingsMock = jest.fn(async () => ({
+        project_hosts_hyperstack_enabled: true,
+      }));
+      const writes: string[] = [];
+      queryMock = jest.fn(async (sql: string) => {
+        if (sql.includes("SELECT * FROM project_hosts WHERE id=$1")) {
+          return {
+            rows: [
+              {
+                id: HOST_ID,
+                name: "hs",
+                region: "CANADA-1",
+                status: "running",
+                metadata: {
+                  owner: ACCOUNT_ID,
+                  machine: { cloud: "hyperstack" },
+                },
+              },
+            ],
+          };
+        }
+        if (!/^\s*SELECT/i.test(sql)) writes.push(sql);
+        return { rows: [] };
+      });
+      const api = (await import("./hosts")) as any;
+      await expect(
+        api[fn]({ account_id: ACCOUNT_ID, id: HOST_ID }),
+      ).rejects.toThrow(/Hyperstack project hosts are turned off/);
+      expect(createLroMock).not.toHaveBeenCalled();
+      expect(eraseActiveExamRunBeforeHostStopLocalMock).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+    },
+  );
 
   it("refuses to start a local host for non-admins (057)", async () => {
     isAdminMock = jest.fn(async () => false);
@@ -8778,6 +8821,38 @@ describe("hosts.listHosts bootstrap normalization", () => {
       admin_view: true,
       include_deleted: true,
     });
+  });
+
+  it("the strict all-bays listing fails the whole call when a bay doesn't answer", async () => {
+    process.env.COCALC_CLUSTER_BAY_IDS = "bay-0,bay-1,bay-2";
+    process.env.COCALC_BAY_ID = "bay-0";
+    hostConnectionListMock = jest.fn(async () => {
+      throw new Error("bay-2 timed out");
+    });
+    const { listHosts, listHostsFromAllBays } = await import("./hosts");
+    // (the general listing still skips a bay that fails)
+    expect(
+      (await listHosts({ account_id: ACCOUNT_ID, admin_view: true })).map(
+        (host) => host.id,
+      ),
+    ).toEqual([HOST_ID]);
+    await expect(
+      listHostsFromAllBays({ account_id: ACCOUNT_ID, admin_view: true }),
+    ).rejects.toMatchObject({
+      code: "host_inventory_incomplete",
+      message: "the host inventory is incomplete: a bay didn't answer",
+    });
+    // and it never forwards trusted options
+    hostConnectionListMock = jest.fn(async () => []);
+    isAdminMock = jest.fn(async () => false);
+    await expect(
+      listHostsFromAllBays({
+        account_id: ACCOUNT_ID,
+        admin_view: true,
+        trusted_admin_view: true,
+      } as any),
+    ).rejects.toThrow("not authorized");
+    expect(hostConnectionListMock).not.toHaveBeenCalled();
   });
 
   it("allows trusted inter-bay admin_view without a local admin row", async () => {

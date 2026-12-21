@@ -80,6 +80,7 @@ import { isAcpSubject, parseAcpSubject } from "@cocalc/conat/ai/acp/subjects";
 import { isValidUUID } from "@cocalc/util/misc";
 import {
   hasApiKeyProjectCapability,
+  isHostMonitoringApiKeyPrincipal,
   type ApiKeyPrincipal,
 } from "@cocalc/server/api/api-key-scope";
 import type { ApiKeyCapability } from "@cocalc/util/db-schema/api-keys";
@@ -1011,6 +1012,9 @@ async function isApiKeyAllowed({
 }): Promise<boolean> {
   const account_id = user.account_id;
   if (!account_id || user.auth_method !== "api_key") return false;
+  // (the resolver already refuses a host monitoring key on the socket; this
+  //  is the second line: it gets no subject at all)
+  if (isHostMonitoringApiKeyPrincipal(user)) return false;
   if (type === "pub" && subject.startsWith("_INBOX.")) {
     return true;
   }

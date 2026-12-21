@@ -4,6 +4,7 @@ import type {
 } from "@cocalc/util/db-schema/api-keys";
 import { API_KEY_CAPABILITIES } from "@cocalc/util/db-schema/api-keys";
 import {
+  HOST_MONITORING_API_KEY_CAPABILITY,
   apiKeyScopeAllows,
   legacyApiKeyScope,
   normalizeApiKeyScopeV1,
@@ -173,4 +174,17 @@ export function requireApiKeyProjectCapability(
       },
     );
   }
+}
+
+/** A key of the host-monitoring class (whatever else a stored row claims):
+ * refused everywhere an API key is resolved except the one hub route that
+ * opts in. */
+export function isHostMonitoringApiKeyPrincipal(principal: {
+  capabilities?: readonly ApiKeyCapability[] | null;
+  scope?: ApiKeyScope | null;
+}): boolean {
+  return (
+    !!principal.capabilities?.includes(HOST_MONITORING_API_KEY_CAPABILITY) ||
+    !!principal.scope?.account?.includes(HOST_MONITORING_API_KEY_CAPABILITY)
+  );
 }

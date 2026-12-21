@@ -9,10 +9,14 @@ import {
   COMMERCIAL_CONTACT_ROLES,
   COMMERCIAL_EVENT_SOURCES,
   COMMERCIAL_FULFILLMENT_STATES,
+  COMMERCIAL_CURRENCIES,
   COMMERCIAL_NEXT_ACTIONS,
+  DEFAULT_COMMERCIAL_CURRENCY,
+  isCommercialCurrency,
   COMMERCIAL_PAYMENT_METHODS,
   COMMERCIAL_WORKFLOW_STATES,
   type CommercialCollectionState,
+  type CommercialCurrency,
   type CommercialInvoice,
   type CommercialNextAction,
   type CommercialOrder,
@@ -121,13 +125,21 @@ export function normalizeNextAction(value: unknown): CommercialNextAction {
   return nextAction;
 }
 
-export function normalizeCurrency(currency: string | undefined): string {
-  const value = `${currency ?? "usd"}`.trim().toLowerCase();
+export function normalizeCurrency(
+  currency: string | undefined,
+): CommercialCurrency {
+  const value = `${currency ?? DEFAULT_COMMERCIAL_CURRENCY}`
+    .trim()
+    .toLowerCase();
   if (!/^[a-z]{3}$/.test(value)) {
     throw Error("currency must be a three-letter ISO code");
   }
-  if (value !== "usd") {
-    throw Error("commercial receivables currently support USD only");
+  if (!isCommercialCurrency(value)) {
+    throw Error(
+      `commercial receivables support only these currencies: ${COMMERCIAL_CURRENCIES.map(
+        (code) => code.toUpperCase(),
+      ).join(", ")}`,
+    );
   }
   return value;
 }

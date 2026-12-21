@@ -112,3 +112,38 @@ describe("admin routing", () => {
     expect(getAdminTargetPath(route)).toBe("admin/news/new");
   });
 });
+
+describe("release routes", () => {
+  it("parses the list and a numbered release", () => {
+    expect(parseAdminRoute("admin/releases")).toEqual({
+      kind: "index",
+      section: "releases",
+    });
+    expect(parseAdminRoute("admin/releases/12")).toEqual({
+      kind: "release-detail",
+      number: 12,
+    });
+  });
+
+  it.each(["0", "-1", "01", "1.5", "abc", "99999999999"])(
+    "rejects release number %p",
+    (id) => {
+      expect(parseAdminRoute(`admin/releases/${id}`)).toBeUndefined();
+    },
+  );
+
+  it("round-trips through normalize and the target path", () => {
+    expect(getAdminTargetPath({ kind: "release-detail", number: 7 })).toBe(
+      "admin/releases/7",
+    );
+    expect(
+      normalizeAdminRoute({
+        get: (key: string) =>
+          ({ kind: "release-detail", number: 7 })[key] as unknown,
+      }),
+    ).toEqual({ kind: "release-detail", number: 7 });
+    expect(
+      normalizeAdminRoute({ kind: "release-detail", number: "x" } as any),
+    ).toEqual({ kind: "index", section: "releases" });
+  });
+});

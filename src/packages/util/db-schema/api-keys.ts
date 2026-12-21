@@ -18,6 +18,9 @@ export const API_KEY_CAPABILITIES = [
   "file:write",
   "project:exec",
   "codex:run",
+  // Read-only host inventory for monitoring (a key of its own: see
+  // HOST_MONITORING_API_KEY_CAPABILITY in util/api-key-scope).
+  "hosts:read-admin-view",
 ] as const;
 
 export type ApiKeyCapability = (typeof API_KEY_CAPABILITIES)[number];

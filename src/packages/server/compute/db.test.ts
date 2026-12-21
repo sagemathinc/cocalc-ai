@@ -34,6 +34,7 @@ import {
 import type { ComputeVmRow } from "./types";
 import type { ComputeVolumeRow } from "./types";
 import {
+  beginComputeVolumeFundingTransition,
   getComputeVolumeById,
   insertComputeVolume,
   enqueueComputeVolumeReconciliation,
@@ -1088,5 +1089,44 @@ describe("compute volume durable state", () => {
       resource_id: volume.id,
       action: "provision_volume",
     });
+  });
+});
+
+describe("a funding switch begins only on a live volume", () => {
+  async function volumeWith(patch: Partial<ComputeVolumeRow>) {
+    const volume = await insertComputeVolume(volumeInput());
+    await updateComputeVolume(volume.id, {
+      ...patch,
+      metadata: { billing: { rate: { hourly_cost_usd: "1" } } },
+    });
+    return volume;
+  }
+
+  it("a live volume: marked transitioning, other billing metadata kept", async () => {
+    const volume = await volumeWith({});
+    const next = await beginComputeVolumeFundingTransition(
+      volume.id,
+      "account-postpaid",
+    );
+    expect(next?.billing_state).toBe("transitioning");
+    expect(next?.metadata?.billing).toEqual({
+      rate: { hourly_cost_usd: "1" },
+      pending_funding_mode: "account-postpaid",
+    });
+  });
+
+  it.each([
+    ["deleted", { deleted_at: new Date(), desired_state: "deleted" }],
+    ["deleted, desired state not yet recorded", { deleted_at: new Date() }],
+    ["being deleted", { desired_state: "deleted" }],
+  ])("a volume %s: nothing written", async (_what, patch) => {
+    const volume = await volumeWith(patch as Partial<ComputeVolumeRow>);
+    const before = await getComputeVolumeById(volume.id);
+    await expect(
+      beginComputeVolumeFundingTransition(volume.id, "account-postpaid"),
+    ).resolves.toBeUndefined();
+    const after = await getComputeVolumeById(volume.id);
+    expect(after?.billing_state).toBe(before?.billing_state);
+    expect(after?.metadata).toEqual(before?.metadata);
   });
 });

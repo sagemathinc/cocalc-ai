@@ -11,7 +11,9 @@ import type {
   CommercialCollectionState,
   CommercialFulfillmentState,
   CommercialOrder,
+  CommercialOrderDiagnostics,
   CommercialOrderSummary,
+  CommercialReceivableAmounts,
   CommercialWorkflowState,
 } from "@cocalc/util/commercial-orders";
 
@@ -55,6 +57,43 @@ export function formatMoney(amount: string, currency: string): string {
   } catch {
     return `${amount} ${currency.toUpperCase()}`;
   }
+}
+
+// Receivable balances keyed by currency. Older servers only send the
+// USD-only legacy `amounts`, so map those onto the per-currency shape.
+export function receivableAmountsByCurrency(
+  diagnostics: Pick<
+    CommercialOrderDiagnostics,
+    "amounts" | "amounts_by_currency"
+  >,
+): Record<string, Partial<CommercialReceivableAmounts>> {
+  if (diagnostics.amounts_by_currency) return diagnostics.amounts_by_currency;
+  return {
+    usd: {
+      invoice_outstanding: diagnostics.amounts.open_amount,
+      invoice_overdue: diagnostics.amounts.overdue_amount,
+      fulfilled_invoice_outstanding:
+        diagnostics.amounts.fulfilled_unpaid_amount,
+    },
+  };
+}
+
+/**
+ * One receivable balance in every currency that has it, side by side
+ * (e.g. "$3,900.00 + £16,666.00"). Never converts or sums across currencies.
+ */
+export function formatReceivableAmount(
+  diagnostics: Pick<
+    CommercialOrderDiagnostics,
+    "amounts" | "amounts_by_currency"
+  >,
+  field: keyof CommercialReceivableAmounts,
+): string {
+  const parts = Object.entries(receivableAmountsByCurrency(diagnostics))
+    .filter(([, amounts]) => Number(amounts[field] ?? 0) !== 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([currency, amounts]) => formatMoney(amounts[field]!, currency));
+  return parts.length ? parts.join(" + ") : formatMoney("0", "usd");
 }
 
 export function formatDate(value?: string | null): string {

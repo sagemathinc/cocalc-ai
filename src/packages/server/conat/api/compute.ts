@@ -124,6 +124,7 @@ import {
 } from "@cocalc/server/compute/config";
 import {
   appendComputeVolumeEvent,
+  beginComputeVolumeFundingTransition,
   insertComputeVolume,
   listOwnedComputeVolumes,
   listProjectComputeVolumes,
@@ -1903,16 +1904,15 @@ async function setVolumeFundingModeLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = (await updateComputeVolume(volume.id, {
-    billing_state: "transitioning",
-    metadata: {
-      ...volume.metadata,
-      billing: {
-        ...volume.metadata?.billing,
-        pending_funding_mode: fundingMode,
-      },
-    },
-  }))!;
+  // (a deleted volume's funding isn't switched: refused before any write)
+  if (volume.deleted_at || volume.desired_state === "deleted")
+    throw new Error("the volume is deleted or being deleted");
+  // (and again in the write: a delete may have begun during authorization)
+  const next = await beginComputeVolumeFundingTransition(
+    volume.id,
+    fundingMode,
+  );
+  if (!next) throw new Error("the volume is deleted or being deleted");
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,

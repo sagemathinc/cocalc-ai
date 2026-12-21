@@ -9,7 +9,16 @@ import type {
   AiSessionRecord,
   AiSessionState,
 } from "@cocalc/conat/hub/api/ai-sessions";
-import { Button, Card, Space, Table, Tag, Typography, message } from "antd";
+import {
+  Button,
+  Card,
+  Popconfirm,
+  Space,
+  Table,
+  Tag,
+  Typography,
+  message,
+} from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useMemo, useState } from "react";
 
@@ -496,15 +505,24 @@ export default function CodexSessionsPanel() {
         const session = group.interruptTarget;
         const key = session ? sessionId(session) : "";
         return (
-          <Button
-            danger
+          <Popconfirm
+            title="Stop this session's running work?"
+            description="Its agent stops what it is doing and is told that it was interrupted."
+            okText="Stop"
+            cancelText="Keep running"
+            okButtonProps={{ danger: true }}
             disabled={!session || !key}
-            loading={key ? interrupting.has(key) : false}
-            onClick={() => session && void interruptSession(session)}
-            size="small"
+            onConfirm={() => session && void interruptSession(session)}
           >
-            Stop all
-          </Button>
+            <Button
+              danger
+              disabled={!session || !key}
+              loading={key ? interrupting.has(key) : false}
+              size="small"
+            >
+              Stop all
+            </Button>
+          </Popconfirm>
         );
       },
       width: 120,
@@ -519,14 +537,19 @@ export default function CodexSessionsPanel() {
           <Button onClick={refresh} loading={loading}>
             Refresh
           </Button>
-          <Button
-            danger
+          <Popconfirm
+            title="Stop every active or uncertain session?"
+            description="All of your agents that are working now stop and are told that they were interrupted."
+            okText="Stop all"
+            cancelText="Keep running"
+            okButtonProps={{ danger: true }}
             disabled={moneyRisk.length === 0}
-            loading={stopping}
-            onClick={stopAll}
+            onConfirm={stopAll}
           >
-            Stop all active or uncertain
-          </Button>
+            <Button danger disabled={moneyRisk.length === 0} loading={stopping}>
+              Stop all active or uncertain
+            </Button>
+          </Popconfirm>
         </Space>
       }
       style={{ marginTop: 24 }}

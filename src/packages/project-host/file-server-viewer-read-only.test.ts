@@ -7,14 +7,24 @@ import { DEFAULT_PROJECT_VIEWER_FULL_READ_POLICY } from "@cocalc/util/project-ac
 import { SandboxedFilesystem } from "@cocalc/backend/sandbox";
 import type { Filesystem } from "@cocalc/conat/files/fs";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  rename,
+  rm,
+  symlink,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   assertViewerCanonicalPathAllowed,
   createViewerReadOnlyFilesystem,
   VIEWER_READ_MAX_BYTES,
+  VIEWER_READ_MAX_FILE_BYTES,
 } from "./viewer-read-only-filesystem";
+import { FILE_CHUNK_MAX_BYTES } from "@cocalc/conat/files/chunked-transfer";
 
 function mockFilesystem(
   overrides: Partial<Filesystem> = {},
@@ -331,5 +341,197 @@ describe("viewer read-only filesystem boundary", () => {
     expect(viewerFs.mkdir).toBeUndefined();
     expect(viewerFs.rm).toBeUndefined();
     expect(viewerFs.rename).toBeUndefined();
+    // chunked transfer: ranged reads only
+    expect(typeof viewerFs.readFileRange).toBe("function");
+    expect(viewerFs.writeFileChunk).toBeUndefined();
+    expect(viewerFs.sha256File).toBeUndefined();
+    expect(viewerFs.appendFile).toBeUndefined();
+    expect(viewerFs.truncate).toBeUndefined();
+  });
+});
+
+describe("viewer ranged reads", () => {
+  const withRoot = async (fn: (root: string) => Promise<void>) => {
+    const root = await mkdtemp(join(tmpdir(), "cocalc-viewer-range-"));
+    try {
+      await fn(root);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  };
+
+  it("reads a file in chunks through the viewer policy", async () => {
+    await withRoot(async (root) => {
+      await mkdir(join(root, "public"));
+      await writeFile(join(root, "public", "a.txt"), "0123456789");
+      const viewerFs = createViewerReadOnlyFilesystem({
+        fs: new SandboxedFilesystem(root),
+        readPolicy: { rules: [{ action: "include", path: "public/**" }] },
+      });
+      const chunks: string[] = [];
+      for (let offset = 0; ; offset += 4) {
+        const { data, size, eof } = await viewerFs.readFileRange!(
+          "public/a.txt",
+          { offset, length: 4 },
+        );
+        expect(size).toBe(10);
+        chunks.push(Buffer.from(data).toString());
+        if (eof) break;
+      }
+      expect(chunks).toEqual(["0123", "4567", "89"]);
+    });
+  });
+
+  it("checks the policy on every chunk: a file swapped for a symlink to a denied path is refused on the next chunk", async () => {
+    await withRoot(async (root) => {
+      await mkdir(join(root, "public"));
+      await mkdir(join(root, "private"));
+      await writeFile(join(root, "public", "a.txt"), "public-data");
+      await writeFile(join(root, "private", "secret.txt"), "secret-data");
+      const viewerFs = createViewerReadOnlyFilesystem({
+        fs: new SandboxedFilesystem(root),
+        readPolicy: { rules: [{ action: "include", path: "public/**" }] },
+      });
+      await expect(
+        viewerFs.readFileRange!("public/a.txt", { offset: 0, length: 4 }),
+      ).resolves.toMatchObject({ size: 11, eof: false });
+      // between chunks, the allowed path becomes a link to a denied file
+      await rename(
+        join(root, "public", "a.txt"),
+        join(root, "public", "old.txt"),
+      );
+      await symlink(
+        join(root, "private", "secret.txt"),
+        join(root, "public", "a.txt"),
+      );
+      await expect(
+        viewerFs.readFileRange!("public/a.txt", { offset: 4, length: 4 }),
+      ).rejects.toMatchObject({ code: "EACCES" });
+      // and denied paths are refused outright
+      await expect(
+        viewerFs.readFileRange!("private/secret.txt", {
+          offset: 0,
+          length: 4,
+        }),
+      ).rejects.toMatchObject({ code: "EACCES" });
+    });
+  });
+
+  it("refuses a symlink escape out of the project on a later chunk", async () => {
+    const outside = await mkdtemp(join(tmpdir(), "cocalc-viewer-outside-"));
+    try {
+      await writeFile(join(outside, "host.txt"), "host-secret");
+      await withRoot(async (root) => {
+        await writeFile(join(root, "a.txt"), "abcdefgh");
+        const viewerFs = createViewerReadOnlyFilesystem({
+          fs: new SandboxedFilesystem(root),
+          readPolicy: DEFAULT_PROJECT_VIEWER_FULL_READ_POLICY,
+        });
+        await expect(
+          viewerFs.readFileRange!("a.txt", { offset: 0, length: 4 }),
+        ).resolves.toMatchObject({ size: 8 });
+        await rm(join(root, "a.txt"));
+        await symlink(join(outside, "host.txt"), join(root, "a.txt"));
+        await expect(
+          viewerFs.readFileRange!("a.txt", { offset: 4, length: 4 }),
+        ).rejects.toThrow();
+      });
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses default sensitive paths", async () => {
+    await withRoot(async (root) => {
+      await mkdir(join(root, ".ssh"));
+      await writeFile(join(root, ".ssh", "id_ed25519"), "key");
+      const viewerFs = createViewerReadOnlyFilesystem({
+        fs: new SandboxedFilesystem(root),
+        readPolicy: DEFAULT_PROJECT_VIEWER_FULL_READ_POLICY,
+      });
+      await expect(
+        viewerFs.readFileRange!(".ssh/id_ed25519", { offset: 0, length: 3 }),
+      ).rejects.toMatchObject({ code: "EACCES" });
+    });
+  });
+
+  it("read-only grants can read files of any size in bounded chunks", async () => {
+    expect(VIEWER_READ_MAX_FILE_BYTES).toBeUndefined();
+    await withRoot(async (root) => {
+      const viewerFs = createViewerReadOnlyFilesystem({
+        fs: new SandboxedFilesystem(root),
+        readPolicy: DEFAULT_PROJECT_VIEWER_FULL_READ_POLICY,
+      });
+      // larger than the whole-file viewer read limit (sparse, so cheap)
+      const size = 3 * VIEWER_READ_MAX_BYTES + 5;
+      await writeFile(join(root, "big"), "");
+      await truncate(join(root, "big"), size);
+      for (const offset of [0, VIEWER_READ_MAX_BYTES, size - 10]) {
+        const chunk = await viewerFs.readFileRange!("big", {
+          offset,
+          length: 100,
+        });
+        expect(chunk.size).toBe(size);
+        expect(chunk.data).toHaveLength(Math.min(100, size - offset));
+      }
+      // each chunk is still bounded
+      await expect(
+        viewerFs.readFileRange!("big", {
+          offset: 0,
+          length: FILE_CHUNK_MAX_BYTES + 1,
+        }),
+      ).rejects.toMatchObject({ code: "EINVAL" });
+    });
+  });
+
+  it("bounds the chunk length", async () => {
+    const fs = mockFilesystem();
+    (fs as any).readFileRangeAuthorized = jest.fn();
+    const viewerFs = createViewerReadOnlyFilesystem({
+      fs,
+      readPolicy: DEFAULT_PROJECT_VIEWER_FULL_READ_POLICY,
+    });
+    for (const range of [
+      { offset: 0, length: FILE_CHUNK_MAX_BYTES + 1 },
+      { offset: -1, length: 1 },
+      { offset: NaN, length: 1 },
+      { offset: "0", length: 1 },
+    ]) {
+      await expect(
+        viewerFs.readFileRange!("README.md", range as any),
+      ).rejects.toMatchObject({ code: "EINVAL" });
+    }
+    expect((fs as any).readFileRangeAuthorized).not.toHaveBeenCalled();
+  });
+
+  it("passes the policy check and the per-file cap with each chunk", async () => {
+    const fs = mockFilesystem();
+    const calls: any[] = [];
+    (fs as any).readFileRangeAuthorized = jest.fn(async (opts) => {
+      calls.push(opts);
+      opts.authorizeCanonicalIdentity(
+        await fs.canonicalSyncIdentityPath!(opts.path),
+      );
+      return { data: Buffer.from("x"), size: 2, eof: opts.offset >= 1 };
+    });
+    let allowed = true;
+    fs.canonicalSyncIdentityPath = jest.fn(async () =>
+      allowed ? "docs/a.txt" : "private/a.txt",
+    );
+    const viewerFs = createViewerReadOnlyFilesystem({
+      fs,
+      readPolicy: { rules: [{ action: "include", path: "docs/**" }] },
+    });
+    await expect(
+      viewerFs.readFileRange!("docs/a.txt", { offset: 0, length: 1 }),
+    ).resolves.toMatchObject({ size: 2 });
+    allowed = false;
+    await expect(
+      viewerFs.readFileRange!("docs/a.txt", { offset: 1, length: 1 }),
+    ).rejects.toMatchObject({ code: "EACCES" });
+    expect(calls).toHaveLength(2);
+    for (const opts of calls) {
+      expect(opts.maxFileBytes).toBeUndefined();
+    }
   });
 });
