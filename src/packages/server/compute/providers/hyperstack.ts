@@ -23,6 +23,7 @@ import {
   getVolumes,
 } from "@cocalc/cloud/hyperstack/client";
 import { setHyperstackConfig } from "@cocalc/cloud/hyperstack/config";
+import { findVolumeConfirmed } from "@cocalc/cloud/hyperstack/volume-lookup";
 import { MANAGED_COMPUTE_PROVIDER_CAPABILITIES } from "@cocalc/util/compute-vm-providers";
 import type { VolumeDetails } from "@cocalc/util/compute/cloud/hyperstack/api-types";
 import { getComputeVmConfig } from "../config";
@@ -151,7 +152,7 @@ async function findVolume(
   creds: HyperstackManagedVmCreds,
 ): Promise<VolumeDetails | undefined> {
   useApiKey(creds);
-  return (await getVolumes(false)).find((v) => v.name === name);
+  return await findVolumeConfirmed((v) => v.name === name);
 }
 
 /** A Hyperstack volume in the shape the generic volume code records. */
@@ -180,16 +181,25 @@ async function requireVolume(
   return found;
 }
 
+/** Entries of either read, once each (by id; the later read's copy). */
+export function unionById<T extends { id: unknown }>(a: T[], b: T[]): T[] {
+  const byId = new Map<unknown, T>();
+  for (const entry of [...a, ...b]) byId.set(entry.id, entry);
+  return [...byId.values()];
+}
+
 async function listHyperstackInventory(
   request: ProviderInventoryRequest,
 ): Promise<ProviderInventory | undefined> {
   const { apiKey } = await getHyperstackComputeSettings();
   if (!apiKey) return undefined;
   setHyperstackConfig({ apiKey });
-  const [vms, volumes] = await Promise.all([
-    getVirtualMachines(),
-    getVolumes(false),
-  ]);
+  // two complete reads, united: what the inventory leaves out is taken as
+  // gone, and a paged list isn't a snapshot, so absence needs both reads
+  const read = () => Promise.all([getVirtualMachines(), getVolumes(false)]);
+  const [first, second] = [await read(), await read()];
+  const vms = unionById(first[0], second[0]);
+  const volumes = unionById(first[1], second[1]);
   return {
     instances: vms
       .filter((vm) => request.includeVmName(vm.name))

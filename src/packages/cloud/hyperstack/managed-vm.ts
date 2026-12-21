@@ -56,12 +56,12 @@ import {
   getKeyPairs,
   getVirtualMachine,
   getVirtualMachines,
-  getVolumes,
   importKeyPair,
   restoreHibernatedVirtualMachine,
   startVirtualMachine,
 } from "./client";
 import { setHyperstackConfig } from "./config";
+import { findVolumeConfirmed } from "./volume-lookup";
 import {
   ensureEnvironmentNamed,
   hyperstackSafeName,
@@ -269,13 +269,13 @@ async function waitForActive(id: number): Promise<VirtualMachine | undefined> {
 async function getVolumeOrUndefined(
   id: number,
 ): Promise<VolumeDetails | undefined> {
-  return (await getVolumes(false)).find((v) => v.id === id);
+  return await findVolumeConfirmed((v) => v.id === id);
 }
 
 async function findVolumeByName(
   name: string,
 ): Promise<VolumeDetails | undefined> {
-  return (await getVolumes(false)).find((v) => v.name === name);
+  return await findVolumeConfirmed((v) => v.name === name);
 }
 
 function isFree(volume: VolumeDetails | undefined): boolean {

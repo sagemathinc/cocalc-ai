@@ -1,0 +1,41 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// A volume is "not found" only when two complete reads in a row agree.
+
+jest.mock("./client", () => ({ getVolumes: jest.fn() }));
+
+import { findVolumeConfirmed } from "./volume-lookup";
+
+const vol = (id: number) => ({ id, name: `v${id}` }) as any;
+
+it("found on the first read: one read", async () => {
+  const read = jest.fn(async () => [vol(1), vol(2)]);
+  expect(await findVolumeConfirmed((v) => v.id === 2, read)).toEqual(vol(2));
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it("missed by one read (the list shifted between pages): found by the second", async () => {
+  const reads = [[vol(1)], [vol(1), vol(2)]];
+  const read = jest.fn(async () => reads.shift()!);
+  expect(await findVolumeConfirmed((v) => v.id === 2, read)).toEqual(vol(2));
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("absent from two reads in a row: not found", async () => {
+  const read = jest.fn(async () => [vol(1)]);
+  expect(await findVolumeConfirmed((v) => v.id === 2, read)).toBeUndefined();
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("a failed read throws (never 'not found')", async () => {
+  const read = jest
+    .fn()
+    .mockResolvedValueOnce([vol(1)])
+    .mockRejectedValueOnce(new Error("page 2 failed"));
+  await expect(findVolumeConfirmed((v) => v.id === 2, read)).rejects.toThrow(
+    "page 2 failed",
+  );
+});

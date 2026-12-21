@@ -23,8 +23,9 @@ jest.mock("@cocalc/cloud", () => {
   }
   return { ...actual, HyperstackManagedVmCloud };
 });
+let mockVolumeReads: any[][] | undefined;
 jest.mock("@cocalc/cloud/hyperstack/client", () => ({
-  getVolumes: async () => mockVolumes,
+  getVolumes: async () => mockVolumeReads?.shift() ?? mockVolumes,
   getVirtualMachines: async () => [],
 }));
 jest.mock("./hyperstack-catalog", () => ({
@@ -275,5 +276,41 @@ describe("capabilities", () => {
       egressBilled: false,
       windowsSupported: false,
     });
+  });
+});
+
+describe("absence needs two complete reads that agree", () => {
+  afterEach(() => (mockVolumeReads = undefined));
+
+  it("the inventory keeps a volume either read saw", async () => {
+    mockVolumeReads = [
+      [{ id: 1, name: "cocalc-vm-a" }],
+      [{ id: 2, name: "cocalc-vm-b" }],
+    ];
+    const inventory = await adapter.listInventory!({
+      includeVmName: () => true,
+      includeDiskName: () => true,
+    } as any);
+    expect(inventory!.disks.map((d) => d.id).sort()).toEqual(["1", "2"]);
+  });
+
+  it("a volume missed by one read is found by the second, and deleted", async () => {
+    mockVolumeReads = [
+      [],
+      [{ id: 7, name: "cocalc-vm-x", status: "available" }],
+    ];
+    const deleted: any[] = [];
+    const cloud = adapter.cloud as any;
+    const original = cloud.deleteVolume;
+    cloud.deleteVolume = async (id: any) => deleted.push(id);
+    try {
+      await adapter.volumes!.delete(
+        { provider_disk_id: "cocalc-vm-x" } as any,
+        creds as any,
+      );
+    } finally {
+      cloud.deleteVolume = original;
+    }
+    expect(deleted).toEqual([7]);
   });
 });
