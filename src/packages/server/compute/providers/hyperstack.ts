@@ -39,7 +39,10 @@ import {
   managedVmSshKeysBootstrapScript,
   syncManagedVmSshKeys,
 } from "./shared-ssh";
-import { assertProviderSwitchedOn } from "./hyperstack-switch";
+import {
+  assertProviderSwitchedOn,
+  guardHyperstackAdapter,
+} from "./hyperstack-switch";
 import {
   ComputeCapacityError,
   type ManagedComputeProviderAdapter,
@@ -54,7 +57,9 @@ async function context(_region?: string) {
   const { apiKey } = await getHyperstackComputeSettings();
   // Not gated on compute_vm_hyperstack_enabled: an admin who turns Hyperstack
   // off must still be able to stop and delete existing VMs. New VMs are
-  // gated by the catalog, which is empty while it is off.
+  // gated by the catalog, which is empty while it is off. (The temporary
+  // code block in ./hyperstack-block overrides this: while it is on, this
+  // is never reached; see guardHyperstackAdapter.)
   if (!apiKey) {
     throw new Error("the Hyperstack API key is not configured");
   }
@@ -251,7 +256,7 @@ async function listHyperstackInventory(
   };
 }
 
-export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
+const unguardedHyperstackAdapter: ManagedComputeProviderAdapter = {
   id: "hyperstack",
   capabilities: MANAGED_COMPUTE_PROVIDER_CAPABILITIES.hyperstack,
   cloud: hyperstackCloud,
@@ -348,3 +353,8 @@ export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter = {
   deleteOrphanAddress: async () => {},
   deleteOrphanBootDisk: async () => {},
 };
+
+// Every entry point checks the temporary code block first (see
+// ./hyperstack-block): while it is on, nothing here reaches Hyperstack.
+export const hyperstackComputeProviderAdapter: ManagedComputeProviderAdapter =
+  guardHyperstackAdapter(unguardedHyperstackAdapter);

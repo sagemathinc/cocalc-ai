@@ -3,6 +3,14 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+// TEST-ONLY SEAM: every Hyperstack path is blocked in code (see
+// compute/providers/hyperstack-block); these tests exercise the logic behind
+// the block, so they replace it here. The block's own tests don't.
+jest.mock("@cocalc/server/compute/providers/hyperstack-block", () => ({
+  HYPERSTACK_BLOCKED_UNTIL_FRESH_PROOF_FIXES: false,
+  hyperstackBlocked: () => false,
+}));
+
 // Work queued for Hyperstack while its switch is off creates nothing: a VM
 // requested to run is stopped with the reason, and a volume not created yet
 // is marked failed with it. With the switch on, the same work reaches the

@@ -46,6 +46,7 @@ export {
   nebiusSpotSpecMetadata,
   quoteNebiusComputeSpotPrice,
 } from "./providers/nebius";
+import { computeProviderBlocked } from "./providers/hyperstack-switch";
 
 const execFileAsync = promisify(execFile);
 
@@ -604,6 +605,8 @@ export async function listProviderComputeInventory(opts: {
   let disks_observed = false;
   let addresses_observed = false;
   for (const adapter of listComputeProviderAdapters()) {
+    // blocked in code (./providers/hyperstack-block): not listed at all
+    if (computeProviderBlocked(adapter.id)) continue;
     const observed = await adapter.listInventory({
       vms: opts.vms,
       volumes: opts.volumes,

@@ -3,6 +3,14 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+// TEST-ONLY SEAM: every Hyperstack path is blocked in code (see
+// compute/providers/hyperstack-block); these tests exercise the logic behind
+// the block, so they replace it here. The block's own tests don't.
+jest.mock("@cocalc/server/compute/providers/hyperstack-block", () => ({
+  HYPERSTACK_BLOCKED_UNTIL_FRESH_PROOF_FIXES: false,
+  hyperstackBlocked: () => false,
+}));
+
 // A Hyperstack instance found at start that should not be started: one left
 // shut off or hibernated (e.g. from the console), or one on the old flavor
 // after a machine change while stopped. It is replaced (deleted, volumes

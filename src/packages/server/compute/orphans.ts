@@ -109,6 +109,8 @@ export async function updateComputeOrphan(
 export async function resolveAbsentComputeOrphans(
   observedIds: string[],
   resourceTypes: ComputeOrphanResourceType[],
+  /** providers that weren't listed, so absence says nothing about them */
+  unlistedProviders: string[] = [],
 ): Promise<void> {
   await getPool().query(
     `UPDATE compute_vm_orphans
@@ -116,8 +118,9 @@ export async function resolveAbsentComputeOrphans(
             resolved_at=COALESCE(resolved_at,NOW()), last_error=NULL
       WHERE resolved_at IS NULL
         AND resource_type = ANY($2::text[])
-        AND NOT (id = ANY($1::text[]))`,
-    [observedIds, resourceTypes],
+        AND NOT (id = ANY($1::text[]))
+        AND NOT (provider = ANY($3::text[]))`,
+    [observedIds, resourceTypes, unlistedProviders],
   );
 }
 

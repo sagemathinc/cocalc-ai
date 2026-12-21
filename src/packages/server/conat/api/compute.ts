@@ -167,7 +167,10 @@ import {
   hyperstackHostCatalog,
   loadHyperstackMachines,
 } from "@cocalc/server/compute/providers/hyperstack-catalog";
-import { assertProviderSwitchedOn } from "@cocalc/server/compute/providers/hyperstack-switch";
+import {
+  assertComputeProviderNotBlocked,
+  assertProviderSwitchedOn,
+} from "@cocalc/server/compute/providers/hyperstack-switch";
 
 import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
@@ -1802,6 +1805,7 @@ async function resizeVolumeLocal(opts: {
   const config = await getComputeVmConfig();
   requireComputeVmCreateAllowed(config, accountId);
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(volume.provider);
   if (
     getManagedComputeProviderCapabilities(volume.provider).volumeResize ===
     "unsupported"
@@ -1965,6 +1969,7 @@ async function setVolumeFundingModeLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(volume.provider);
   if (hasCourseVolumeFunding(volume))
     throw new Error(
       "Volume funding changes require separately approved personal terms",
@@ -2041,6 +2046,7 @@ async function deleteVolumeLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(volume.provider);
   const { actorKind } = resolveComputeActor(opts, volume.project_id ?? "");
   await authorizeComputeMutation({
     actor: opts,
@@ -2793,6 +2799,7 @@ async function requestState(opts: {
     requireComputeVmStartAllowed(await getComputeVmConfig(), accountId);
   }
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (opts.desired_state === "running") {
     // a start creates a paid instance on a provider turned off
@@ -2924,6 +2931,7 @@ async function setVmTtlLocal(opts: {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const config = await getComputeVmConfig();
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   denyCourseVmMutation(vm, "Deletion deadline change");
   if (vm.desired_state === "deleted" || vm.state === "deleting") {
@@ -3049,6 +3057,7 @@ async function setVmFundingModeLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   denyCourseVmMutation(vm, "Funding source change");
   if (actorKind === "agent" && !vm.expires_at) {
@@ -3150,6 +3159,7 @@ async function setVmMachineTypeLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   denyCourseVmMutation(vm, "Machine or pricing change");
   if (vm.state !== "stopped" || vm.desired_state !== "stopped") {
@@ -3380,6 +3390,7 @@ async function setVmPricingModelLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (vm.state !== "stopped" || vm.desired_state !== "stopped") {
     throw new Error("stop the VM before changing its pricing model");
@@ -3507,6 +3518,7 @@ async function deleteVmLocal(opts: {
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  assertComputeProviderNotBlocked(vm.provider);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   await authorizeComputeMutation({
     actor: opts,

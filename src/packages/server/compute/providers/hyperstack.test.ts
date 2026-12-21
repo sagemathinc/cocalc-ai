@@ -3,6 +3,14 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+// TEST-ONLY SEAM: every Hyperstack path is blocked in code (see
+// compute/providers/hyperstack-block); these tests exercise the logic behind
+// the block, so they replace it here. The block's own tests don't.
+jest.mock("@cocalc/server/compute/providers/hyperstack-block", () => ({
+  HYPERSTACK_BLOCKED_UNTIL_FRESH_PROOF_FIXES: false,
+  hyperstackBlocked: () => false,
+}));
+
 let mockCreateError: Error | undefined;
 const mockAttach = jest.fn();
 const mockCreate = jest.fn();
