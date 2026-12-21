@@ -334,6 +334,39 @@ function vmStoredStoppedPriceEstimate(
   ]);
 }
 
+/** The prices a VM draft shows. An existing /home volume is shown at its
+ * STORED rate, the one it is billed at (never repriced from today's
+ * catalog), and a VM that requires /home has no total until that volume's
+ * price is known (never the server's price alone). */
+export function vmDraftPrices({
+  machinePrice,
+  homeVolumeRequired,
+  newVolumeEstimate,
+  existingVolume,
+}: {
+  machinePrice?: ProviderPriceEstimate;
+  homeVolumeRequired: boolean;
+  newVolumeEstimate?: ProviderPriceEstimate;
+  existingVolume?: Pick<ComputeVolume, "metadata">;
+}): {
+  homeVolumeEstimate?: ProviderPriceEstimate;
+  price?: ProviderPriceEstimate;
+} {
+  const homeVolumeEstimate =
+    newVolumeEstimate ??
+    (existingVolume
+      ? storedPriceEstimate(existingVolume.metadata?.billing?.rate, [])
+      : undefined);
+  if (!homeVolumeRequired) return { homeVolumeEstimate, price: machinePrice };
+  return {
+    homeVolumeEstimate,
+    price:
+      machinePrice && homeVolumeEstimate
+        ? combinedPriceEstimate(machinePrice, homeVolumeEstimate)
+        : undefined,
+  };
+}
+
 /** Two price estimates added together, e.g. a server and its /home volume. */
 function combinedPriceEstimate(
   a: ProviderPriceEstimate,
@@ -659,23 +692,12 @@ export function VmCreateModal({
   const homeVolumeRequired =
     providerUi.capabilities.homeVolume === "required" &&
     operatingSystem === "linux";
-  const homeVolumeEstimate = draft.create_home_volume
-    ? newVolumeEstimate
-    : selectedVolume
-      ? providerUi.persistentDiskPriceEstimate(
-          hostCatalog,
-          {
-            region: selectedVolume.region,
-            zone: selectedVolume.zone ?? undefined,
-            disk_gb: selectedVolume.effective_size_gb,
-          },
-          pricingSettings,
-        )
-      : undefined;
-  const price =
-    machinePrice && homeVolumeRequired
-      ? combinedPriceEstimate(machinePrice, homeVolumeEstimate)
-      : machinePrice;
+  const { homeVolumeEstimate, price } = vmDraftPrices({
+    machinePrice,
+    homeVolumeRequired,
+    newVolumeEstimate: draft.create_home_volume ? newVolumeEstimate : undefined,
+    existingVolume: draft.create_home_volume ? undefined : selectedVolume,
+  });
   const stoppedPrice = !providerUi.capabilities.stoppedVmKeepsBootDisk
     ? homeVolumeEstimate
     : undefined;
