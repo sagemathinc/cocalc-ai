@@ -512,6 +512,8 @@ describePostgres("cloud /home storage meter (real PostgreSQL)", () => {
       const r = await row(bad.id);
       expect(r.measure_failures).toBe(1);
       expect(r.measure_error).toMatch(/R2 unreachable/);
+      // (the last figure stays: a failed listing is never read as a size)
+      expect(Number(r.stored_bytes)).toBe(1);
       expect(r.measure_claim).toBeNull();
       expect(await secondsUntil(bad.id, "measure_next_at")).toBeGreaterThan(
         5 * 60,

@@ -169,6 +169,9 @@ export const sizeVolumeInR2: VolumeSizer = async (
         // cancels a request in flight (a stalled page) at the deadline
         signal,
         onPage: checkDeadline,
+        // (billed: a page cut short or garbled fails the measurement, which
+        //  keeps the last one and is retried later; never read as less)
+        strict: true,
       });
       total += totalSize;
     }

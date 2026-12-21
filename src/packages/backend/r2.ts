@@ -1038,17 +1038,89 @@ function extractR2ObjectListEntries(xml: string): R2ObjectListEntry[] {
   return entries;
 }
 
+/** One page of a listing, checked to be complete and well formed: a whole
+ * ListBucketResult with an explicit IsTruncated, every Contents entry closed
+ * and with a key inside the prefix and an integer size, and KeyCount (when
+ * given) equal to the entries read. Throws otherwise: a page cut short or
+ * garbled must never read as fewer or smaller objects. */
+export function parseR2ListPageStrict(
+  xml: string,
+  prefix?: string,
+): {
+  entries: R2ObjectListEntry[];
+  isTruncated: boolean;
+  nextToken?: string;
+} {
+  const bad = (why: string): never => {
+    throw new Error(`R2 object list: an incomplete or malformed page (${why})`);
+  };
+  const body = xml.trim();
+  if (!/^(<\?xml[^>]*\?>\s*)?<ListBucketResult[\s>]/.test(body)) {
+    bad("no ListBucketResult");
+  }
+  if (!body.endsWith("</ListBucketResult>")) bad("not closed");
+  const truncated = extractXmlTag(body, "IsTruncated");
+  if (truncated !== "true" && truncated !== "false") bad("IsTruncated");
+  const opened = body.split("<Contents>").length - 1;
+  const closed = body.split("</Contents>").length - 1;
+  const entries: R2ObjectListEntry[] = [];
+  for (const match of body.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+    const scope = match[1] ?? "";
+    const rawKey = extractXmlTag(scope, "Key");
+    if (!rawKey) bad("an entry without a key");
+    let key = "";
+    try {
+      key = decodeURIComponent(rawKey!);
+    } catch {
+      bad("a key that doesn't decode");
+    }
+    if (prefix && !key.startsWith(prefix)) bad("a key outside the prefix");
+    const rawSize = extractXmlTag(scope, "Size");
+    const size = Number(rawSize);
+    if (
+      rawSize == null ||
+      !/^\d+$/.test(rawSize) ||
+      !Number.isSafeInteger(size)
+    ) {
+      bad("an invalid size");
+    }
+    entries.push({
+      key,
+      size,
+      lastModified: extractXmlTag(scope, "LastModified") ?? undefined,
+      etag: extractXmlTag(scope, "ETag") ?? undefined,
+      storageClass: extractXmlTag(scope, "StorageClass") ?? undefined,
+    });
+  }
+  if (opened !== closed || opened !== entries.length) bad("unbalanced entries");
+  const keyCount = extractXmlTag(
+    body.replace(/<Contents>[\s\S]*?<\/Contents>/g, ""),
+    "KeyCount",
+  );
+  if (keyCount != null && Number(keyCount) !== entries.length) {
+    bad("KeyCount doesn't match");
+  }
+  const isTruncated = truncated === "true";
+  const nextToken = extractXmlTag(body, "NextContinuationToken") ?? undefined;
+  if (isTruncated && !nextToken) bad("truncated without a continuation token");
+  return { entries, isTruncated, nextToken };
+}
+
 export async function scanR2Objects({
   auth,
   prefix,
   onPage,
   signal,
+  strict = false,
 }: {
   auth: R2ObjectStoreAuth;
   prefix?: string;
   onPage: (entries: R2ObjectListEntry[]) => void | Promise<void>;
   /** cancels the listing, also in the middle of a page */
   signal?: AbortSignal;
+  /** every page must be complete and well formed (parseR2ListPageStrict),
+   * or the listing throws: for figures that are billed */
+  strict?: boolean;
 }): Promise<{ objectCount: number; totalSize: number }> {
   let objectCount = 0;
   let totalSize = 0;
@@ -1075,16 +1147,21 @@ export async function scanR2Objects({
       throw createHttpStatusError(response.statusCode, response.body);
     }
     const xml = response.body.toString("utf8");
-    const entries = extractR2ObjectListEntries(xml);
+    const page = strict
+      ? parseR2ListPageStrict(xml, prefix)
+      : {
+          entries: extractR2ObjectListEntries(xml),
+          isTruncated: extractXmlTag(xml, "IsTruncated") === "true",
+          nextToken: extractXmlTag(xml, "NextContinuationToken") ?? undefined,
+        };
+    const { entries } = page;
     objectCount += entries.length;
     totalSize += entries.reduce((sum, entry) => sum + entry.size, 0);
     await onPage(entries);
-    const isTruncated = extractXmlTag(xml, "IsTruncated") === "true";
-    if (!isTruncated) {
+    if (!page.isTruncated) {
       return { objectCount, totalSize };
     }
-    continuationToken =
-      extractXmlTag(xml, "NextContinuationToken") ?? undefined;
+    continuationToken = page.nextToken;
     if (!continuationToken) {
       throw new Error("R2 object list truncated without continuation token");
     }
