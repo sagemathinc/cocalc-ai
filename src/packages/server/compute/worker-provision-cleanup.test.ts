@@ -30,6 +30,8 @@ let instanceIds: "name" | "assigned" | "unreported" = "name";
 let providerStopError: Error | undefined;
 // the readiness check over SSH succeeds (else it never does)
 let readinessOk = false;
+// runs once, during the next readiness check
+let duringReadinessCheck: (() => void) | undefined;
 // the next call that bills the VM as stopped fails with this
 let stoppedBillingError: Error | undefined;
 let inspectError: Error | undefined;
@@ -162,6 +164,9 @@ jest.mock("./vm-ssh-identity", () => ({
   ...jest.requireActual("./vm-ssh-identity"),
   // the readiness check over SSH never succeeds
   withComputeVmControllerIdentity: async () => {
+    const inject = duringReadinessCheck;
+    duringReadinessCheck = undefined;
+    inject?.();
     if (!readinessOk) throw new Error(READINESS_ERROR);
   },
   deleteComputeVmSshIdentity: async () => undefined,
@@ -388,6 +393,7 @@ beforeEach(() => {
   instanceIds = "name";
   providerStopError = undefined;
   readinessOk = false;
+  duringReadinessCheck = undefined;
   stoppedBillingError = undefined;
   inspectError = undefined;
   beforeFailureIsRecorded = undefined;
@@ -1140,4 +1146,24 @@ describe("a give-up's stop is billed from when the provider stopped", () => {
       stopped_at: new Date(spaced(3)),
     });
   });
+});
+
+it("a stop and new start during a readiness check: the old check does not mark the new start ready", async () => {
+  vmRow = vm("gcp", { stop_generation: 1 });
+  readinessOk = true;
+  duringReadinessCheck = () => {
+    // the owner stops (stop_generation 2) and starts again (3)
+    const { provision_failures: _reset, ...metadata } = vmRow.metadata;
+    vmRow = {
+      ...vmRow,
+      desired_state: "running",
+      state: "starting",
+      stop_generation: 3,
+      metadata: { ...metadata, start_awaiting_ready: true },
+    };
+  };
+  await work("provision", spaced(0));
+  expect(vmRow.state).not.toBe("ready");
+  expect(vmRow.ready_at).toBeUndefined();
+  expect(vmRow.metadata.start_awaiting_ready).toBe(true);
 });

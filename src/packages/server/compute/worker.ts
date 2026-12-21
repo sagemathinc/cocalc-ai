@@ -2220,6 +2220,9 @@ export function readyVmMetadata(
 }
 
 async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
+  // the start and instance this readiness check is for, as on entry: a stop
+  // and new start during the check must not be marked ready by it
+  const checkedStart = vm.stop_generation ?? 0;
   const publicIp = runtime.public_ip;
   if (!publicIp) throw new Error("provider VM has no public IPv4 address");
   if (
@@ -2267,15 +2270,14 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
     }
     throw err;
   }
-  const checked = await getComputeVmById(vm.id);
-  // Ready only for the start and instance that were just checked: written
-  // from the locked row, never over an owner's newer stop or start.
+  // Ready only for the start and instance that were checked: written from
+  // the locked row, never over an owner's newer stop or start (a start that
+  // only changed the shutdown timer just costs one more check).
   const readyWrite = await updateVmIf(
     vm.id,
     (row) =>
       row.desired_state === "running" &&
-      !!checked &&
-      (row.stop_generation ?? 0) === (checked.stop_generation ?? 0) &&
+      (row.stop_generation ?? 0) === checkedStart &&
       row.instance_generation === vm.instance_generation,
     (row) => ({
       state: "ready",
