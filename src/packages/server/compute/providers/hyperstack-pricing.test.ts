@@ -161,6 +161,10 @@ describe("hyperstackPriceIndex", () => {
     expect(hyperstackPriceIndex([b, at({})], undefined, NOW).get("L40")).toBe(
       1,
     );
+    // (a third row that agrees with the first doesn't revive the name)
+    expect(hyperstackPriceIndex([a, b, a], undefined, NOW).has("L40")).toBe(
+      false,
+    );
   });
 
   it("never reads a missing, empty or blank rate as 0", () => {
