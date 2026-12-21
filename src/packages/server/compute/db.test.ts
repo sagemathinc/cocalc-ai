@@ -227,6 +227,12 @@ describe("marking a volume for deletion", () => {
         ])
       ).rows[0].state,
     ).toBe("deleted");
+    // a provider blocked in code: never marked
+    const blocked = await insertComputeVolume(
+      volumeInput({ provider: "hyperstack", name: "blocked-volume" }),
+      10,
+    );
+    expect(await markComputeVolumeDeleting(blocked.id)).toBeUndefined();
     const free = await insertComputeVolume(volumeInput(), 10);
     expect(await markComputeVolumeDeleting(free.id)).toMatchObject({
       state: "deleting",

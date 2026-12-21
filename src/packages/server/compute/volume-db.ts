@@ -273,8 +273,9 @@ export async function markComputeVolumeDeleting(
             updated_at=NOW()
       WHERE id=$1 AND deleted_at IS NULL
         AND attachment_state='detached' AND attached_vm_id IS NULL
+        AND ${notBlockedProviderSql("$2")}
       RETURNING *`,
-    [id],
+    [id, blockedComputeProviderIds()],
   );
   return rows[0];
 }
