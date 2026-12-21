@@ -256,6 +256,24 @@ export async function updateComputeVolume(
   return requireFencedResourceUpdate(rows[0]);
 }
 
+/** Mark a volume for deletion only while it is detached with no VM,
+ * checked in the same statement: a VM create that reserves it meanwhile
+ * (e.g. one whose reply was lost) makes this fail, never a reserved volume
+ * marked deleting. Undefined when it wasn't marked. */
+export async function markComputeVolumeDeleting(
+  id: string,
+): Promise<ComputeVolumeRow | undefined> {
+  const { rows } = await pool().query<ComputeVolumeRow>(
+    `UPDATE compute_volumes
+        SET desired_state='deleted', state='deleting', error=NULL,
+            updated_at=NOW()
+      WHERE id=$1 AND attachment_state='detached' AND attached_vm_id IS NULL
+      RETURNING *`,
+    [id],
+  );
+  return rows[0];
+}
+
 export async function detachComputeVolumeFromVm(vmId: string) {
   const { rows } = await pool().query<ComputeVolumeRow>(
     `UPDATE compute_volumes

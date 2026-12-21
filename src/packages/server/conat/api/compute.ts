@@ -123,6 +123,7 @@ import {
   requireComputeVmStartAllowed,
 } from "@cocalc/server/compute/config";
 import {
+  markComputeVolumeDeleting,
   appendComputeVolumeEvent,
   insertComputeVolume,
   listOwnedComputeVolumes,
@@ -2053,11 +2054,11 @@ async function deleteVolumeLocal(opts: {
   if (volume.attached_vm_id || volume.attachment_state !== "detached") {
     throw new Error("cannot delete an attached or uncertain compute volume");
   }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_state: "deleted",
-    state: "deleting",
-    error: null,
-  }))!;
+  // (checked again in the update itself: a create may reserve it meanwhile)
+  const next = await markComputeVolumeDeleting(volume.id);
+  if (!next) {
+    throw new Error("cannot delete an attached or uncertain compute volume");
+  }
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,

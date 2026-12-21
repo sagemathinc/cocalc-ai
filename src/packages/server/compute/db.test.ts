@@ -36,6 +36,7 @@ import type { ComputeVolumeRow } from "./types";
 import {
   getComputeVolumeById,
   insertComputeVolume,
+  markComputeVolumeDeleting,
   enqueueComputeVolumeReconciliation,
   listComputeVolumesForInventory,
   listOwnedComputeVolumes,
@@ -176,6 +177,38 @@ function volumeInput(
     metadata: {},
   };
 }
+
+describe("marking a volume for deletion", () => {
+  it("only while it is detached with no VM, checked in the update itself", async () => {
+    const vm = await insertComputeVm(vmInput());
+    // reserved by a VM create that committed after a stale read saw it free
+    const reserved = await insertComputeVolume(
+      volumeInput({
+        owner_account_id: vm.owner_account_id,
+        attached_vm_id: vm.id,
+        attachment_state: "reserved" as any,
+      }),
+      10,
+    );
+    expect(await markComputeVolumeDeleting(reserved.id)).toBeUndefined();
+    const { rows } = await getPool().query(
+      "SELECT state, desired_state FROM compute_volumes WHERE id=$1",
+      [reserved.id],
+    );
+    expect(rows[0]).toEqual({ state: "ready", desired_state: "ready" });
+    // (an attachment state without a VM id is uncertain too)
+    const uncertain = await insertComputeVolume(
+      volumeInput({ attachment_state: "attaching" as any }),
+      10,
+    );
+    expect(await markComputeVolumeDeleting(uncertain.id)).toBeUndefined();
+    const free = await insertComputeVolume(volumeInput(), 10);
+    expect(await markComputeVolumeDeleting(free.id)).toMatchObject({
+      state: "deleting",
+      desired_state: "deleted",
+    });
+  });
+});
 
 describe("compute VM durable state", () => {
   it("persists a scheduled stop separately from deletion and does not refresh it on create retry", async () => {
